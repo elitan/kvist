@@ -1112,7 +1112,8 @@ impl Session {
             let mut seen = HashSet::new();
             for (rk, row) in rows {
                 self.interrupt.tick()?;
-                if unique_prefix(self, schema, &idx, row)?.is_some_and(|p| !seen.insert(p)) {
+                let key = unique_prefix(self, schema, &idx, &as_column_types(schema, row))?;
+                if key.is_some_and(|p| !seen.insert(p)) {
                     let key = describe_index_key(self, schema, &idx, row)?;
                     return Err(SqlError::Pg {
                         code: "23505",
