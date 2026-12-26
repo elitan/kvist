@@ -3,6 +3,7 @@
 use chrono::{DateTime, LocalResult, NaiveDateTime, Offset, TimeZone};
 use chrono_tz::{TZ_VARIANTS, Tz};
 
+use crate::clock::PgTimeTz;
 use crate::error::{SqlError, SqlResult};
 use crate::types::{DataType, Value};
 
@@ -40,12 +41,17 @@ const ABBREVIATIONS: &[(&str, i64)] = &[
     ("pdt", -7),
 ];
 
+/// Seconds east of UTC of a zone like `PST`.
+pub(crate) fn abbreviation_offset(name: &str) -> Option<i64> {
+    let (_, hours) = (ABBREVIATIONS.iter()).find(|(short, _)| short.eq_ignore_ascii_case(name))?;
+    Some(hours * 3600)
+}
+
 impl Zone {
     fn parse(name: &str) -> SqlResult<Self> {
         let name = name.trim();
-        let abbreviation = |(short, _): &&(&str, i64)| short.eq_ignore_ascii_case(name);
-        if let Some((_, hours)) = ABBREVIATIONS.iter().find(abbreviation) {
-            return Ok(Self::Fixed(hours * 3600));
+        if let Some(offset) = abbreviation_offset(name) {
+            return Ok(Self::Fixed(offset));
         }
         if let Ok(zone) = name.parse::<Tz>() {
             return Ok(Self::Named(zone));
@@ -139,13 +145,19 @@ fn naive(us: i64) -> SqlResult<NaiveDateTime> {
 }
 
 /// `timezone(zone, v)`: what clocks in `zone` show at a point in time, or the other way around for
-/// a `timestamp without time zone`.
+/// a `timestamp without time zone`. For a time of day, the offset of the zone is the one of today.
 pub(crate) fn at_time_zone(zone: &Value, v: Value) -> SqlResult<Value> {
     if zone.is_null() || v.is_null() {
         return Ok(Value::Null);
     }
     let zone = Zone::of(zone)?;
+    let time_of_day = |t: PgTimeTz| {
+        let offset = zone.offset_at(crate::eval::effective_now_us())?;
+        t.at_offset(offset).map(Value::Timetz)
+    };
     let v = match v {
+        Value::Time(us) => return time_of_day(PgTimeTz::utc(us)),
+        Value::Timetz(t) => return time_of_day(t),
         v @ (Value::Timestamp(_) | Value::LocalTimestamp(_)) => v,
         v @ (Value::Date(_) | Value::Text(_)) => v.cast_to(&DataType::Timestamptz)?,
         other => {

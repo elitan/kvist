@@ -95,6 +95,8 @@ fn hashable_kind(v: &Value) -> Option<Kind> {
         Value::Text(_)
         | Value::Uuid(_)
         | Value::Date(_)
+        | Value::Time(_)
+        | Value::Timetz(_)
         | Value::Timestamp(_)
         | Value::LocalTimestamp(_) => Some(discriminant(v)),
         _ => None,

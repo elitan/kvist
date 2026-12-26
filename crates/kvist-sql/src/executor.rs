@@ -7406,6 +7406,7 @@ impl Session {
                         ("date", false) => 1082,
                         ("date", true) => 1182,
                         ("time" | "time without time zone", false) => 1083,
+                        ("time" | "time without time zone", true) => 1183,
                         ("timestamp" | "timestamp without time zone", false) => 1114,
                         ("timestamp" | "timestamp without time zone", true) => 1115,
                         ("timestamptz" | "timestamp with time zone", false) => 1184,
@@ -7413,6 +7414,7 @@ impl Session {
                         ("interval", false) => 1186,
                         ("interval", true) => 1187,
                         ("timetz" | "time with time zone", false) => 1266,
+                        ("timetz" | "time with time zone", true) => 1270,
                         ("numeric" | "decimal", false) => 1700,
                         ("numeric" | "decimal", true) => 1231,
                         ("uuid", false) => 2950,
@@ -9175,6 +9177,11 @@ pub(crate) fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
             let exact = us.rem_euclid(86_400_000_000) == 0;
             Ok((Value::Timestamp(us).cast_to(dt)?, exact))
         }
+        (Value::Timetz(t), DataType::Time) => Ok(match t.offset {
+            0 => (Value::Time(t.micros), true),
+            // At the same moment, those further east come first.
+            offset => (Value::Time(t.utc_micros() - i64::from(offset > 0)), false),
+        }),
         // A value that the modifiers of the column forbid just matches nothing.
         (v, dt) => Ok((v.into_type(&dt.without_spatial_modifiers())?, true)),
     }
@@ -9236,7 +9243,7 @@ fn failed_check(
     let env = RowEnv {
         col_names: &names,
         values: row,
-        types: &[],
+        types: &column_types(schema),
         params,
         active_branch: branch,
         outer: &[],
@@ -9538,7 +9545,7 @@ fn eval_on_row(schema: &TableSchema, expr: &Expr, row: &[Value]) -> SqlResult<Va
     let env = RowEnv {
         col_names: &column_bindings(schema, &schema.name),
         values: row,
-        types: &[],
+        types: &column_types(schema),
         params: &[],
         active_branch: "",
         outer: &[],
@@ -10275,6 +10282,8 @@ fn type_name(t: &DataType) -> String {
         DataType::Int8 => "int8",
         DataType::Float4 => "float4",
         DataType::Float8 => "float8",
+        DataType::Time => "time",
+        DataType::Timetz => "timetz",
         DataType::Timestamp => "timestamp",
         DataType::Timestamptz => "timestamptz",
         DataType::Vector(_) => "vector",

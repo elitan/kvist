@@ -1185,6 +1185,7 @@ pub(super) fn settle_types(columns: Columns, rows: &mut [Vec<Value>]) -> Vec<Col
                 | (Value::Numeric(_), DataType::Float4 | DataType::Float8)
                 | (Value::Date(_), DataType::Timestamp | DataType::Timestamptz)
                 | (Value::LocalTimestamp(_), DataType::Timestamptz)
+                | (Value::Time(_), DataType::Timetz)
                 | (Value::Timestamp(_), DataType::Timestamp)
                 | (Value::Numeric(_), DataType::Int8)
                 | (Value::Array(_), DataType::Array(_)) => v.cast_to(&data_type).ok(),

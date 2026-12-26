@@ -1510,13 +1510,15 @@ impl Session {
 
     /// Trigram classes only take texts, and other GiST indexes only spatial types.
     fn check_index_types(&self, schema: &TableSchema, idx: &IndexSchema) -> SqlResult<()> {
-        if idx.method == IndexMethod::Gist {
+        let method = idx.method_name();
+        // `gist_trgm_ops` makes a `gin` index, which checks its class below.
+        if idx.method == IndexMethod::Gist || method == "brin" {
             for e in &idx.expressions {
                 let ty = self.check_table_expr(e, TableExpr::Index, schema)?;
-                check_gist_type(&ty.unwrap_or(DataType::Text))?;
+                check_default_class(&ty.unwrap_or(DataType::Text), method)?;
             }
             for &c in &idx.columns {
-                check_gist_type(&schema.columns[c].data_type)?;
+                check_default_class(&schema.columns[c].data_type, method)?;
             }
         }
         for (i, class) in idx.operator_classes.iter().enumerate() {
@@ -1653,10 +1655,11 @@ impl Session {
                 "bm25 indexes cover text columns; use a gin index for tsvector",
             ));
         }
-        if ci.unique && ci.method == IndexMethod::Gist {
-            return Err(SqlError::feature_not_supported(
-                "access method \"gist\" does not support unique indexes",
-            ));
+        if ci.unique && ci.method_name() != "btree" {
+            return Err(SqlError::feature_not_supported(format!(
+                "access method \"{}\" does not support unique indexes",
+                ci.method_name()
+            )));
         }
         // Between expressions, a column is one, too.
         let plain = ci.expressions.iter().filter_map(|e| match e {
@@ -2091,10 +2094,23 @@ fn trigram_keys(schema: &TableSchema, idx: &IndexSchema) -> Vec<u8> {
         .collect()
 }
 
-fn check_gist_type(ty: &DataType) -> SqlResult<()> {
-    match ty {
-        DataType::Spatial(_) => Ok(()),
-        ty => Err(no_operator_class(ty, "gist")),
+/// Fails if `method`, which is `gist` or `brin`, can't index values of type `ty`.
+fn check_default_class(ty: &DataType, method: &str) -> SqlResult<()> {
+    let is_known = match method {
+        "gist" => matches!(ty, DataType::Spatial(_)),
+        _ => !matches!(
+            ty,
+            DataType::Bool
+                | DataType::Jsonb
+                | DataType::Array(_)
+                | DataType::Vector(_)
+                | DataType::TsVector
+                | DataType::TsQuery
+        ),
+    };
+    match is_known {
+        true => Ok(()),
+        false => Err(no_operator_class(ty, method)),
     }
 }
 

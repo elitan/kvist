@@ -40,6 +40,8 @@ pub enum Token {
     SimilarBy,       // %>
     StrictSimilar,   // <<%
     StrictSimilarBy, // %>>
+    ShiftLeft,       // <<
+    ShiftRight,      // >>
     AtAt,            // @@
     BangBang,        // !!
     Concat,          // ||
@@ -303,6 +305,16 @@ pub fn tokenize(input: &str) -> SqlResult<Vec<Token>> {
             }
             Some((b'%', b'>')) => {
                 tokens.push(Token::SimilarBy);
+                i += 2;
+                continue;
+            }
+            Some((b'<', b'<')) => {
+                tokens.push(Token::ShiftLeft);
+                i += 2;
+                continue;
+            }
+            Some((b'>', b'>')) => {
+                tokens.push(Token::ShiftRight);
                 i += 2;
                 continue;
             }

@@ -138,14 +138,7 @@ impl IndexSchema {
 
     /// The access method as PostgreSQL shows it.
     pub fn method_name(&self) -> &str {
-        match (&self.access_method, self.method) {
-            (Some(name), _) => name,
-            (None, IndexMethod::BTree) => "btree",
-            (None, IndexMethod::Gin) => "gin",
-            (None, IndexMethod::Bm25) => "bm25",
-            (None, IndexMethod::Hnsw) => "hnsw",
-            (None, IndexMethod::Gist) => "gist",
-        }
+        self.access_method.as_deref().unwrap_or(self.method.name())
     }
 
     /// Is there a trigram class for the first column or expression? Then the index holds neither
@@ -2021,7 +2014,11 @@ pub fn format_expr_sql(expr: &Expr) -> String {
             Value::Numeric(n) => n.to_pg_text(),
             Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
             Value::Interval(iv) => format!("'{}'::interval", iv.to_pg_text()),
-            Value::TsVector(_) | Value::TsQuery(_) | Value::Spatial(_) => format!(
+            Value::TsVector(_)
+            | Value::TsQuery(_)
+            | Value::Spatial(_)
+            | Value::Time(_)
+            | Value::Timetz(_) => format!(
                 "'{}'::{}",
                 v.to_pg_text().replace('\'', "''"),
                 v.data_type().pg_name()

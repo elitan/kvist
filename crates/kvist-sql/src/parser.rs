@@ -1438,6 +1438,11 @@ impl Parser {
                 method = match m.as_str() {
                     "btree" => IndexMethod::BTree,
                     "gin" => IndexMethod::Gin,
+                    // Queries give the same results with a B-Tree, only faster.
+                    "brin" => {
+                        access_method = Some(m.clone());
+                        IndexMethod::BTree
+                    }
                     // The same inverted index. The keys decide below if it can stand in for these.
                     "gist" | "rum" => {
                         access_method = Some(m.clone());
@@ -1487,11 +1492,7 @@ impl Parser {
                 if method == IndexMethod::Hnsw && !class.is_empty() {
                     metric = VectorMetric::from_operator_class(&class)?;
                 }
-                let method_name = match (&access_method, method) {
-                    (Some(name), _) => name,
-                    (None, IndexMethod::Gin) => "gin",
-                    (None, _) => "btree",
-                };
+                let method_name = access_method.as_deref().unwrap_or(method.name());
                 if is_trigram_class(&class) && class != format!("{method_name}_trgm_ops") {
                     return Err(SqlError::Pg {
                         code: "42704",
@@ -1531,14 +1532,10 @@ impl Parser {
             if access_method.as_deref() == Some("gist") {
                 include.clear();
             }
-            if !include.is_empty() && !matches!(method, IndexMethod::BTree | IndexMethod::Gist) {
-                let name = access_method.as_deref().unwrap_or(match method {
-                    IndexMethod::Gin => "gin",
-                    IndexMethod::Bm25 => "bm25",
-                    _ => "hnsw",
-                });
+            let method_name = access_method.as_deref().unwrap_or(method.name());
+            if !include.is_empty() && !matches!(method_name, "btree" | "gist") {
                 return Err(SqlError::feature_not_supported(format!(
-                    "access method \"{name}\" does not support included columns"
+                    "access method \"{method_name}\" does not support included columns"
                 )));
             }
             // Storage parameters
@@ -2524,19 +2521,25 @@ impl Parser {
             "date" => DataType::Date,
             "timestamp" => {
                 self.skip_type_modifiers();
-                if self.eat_kw("WITH") {
-                    let _ = self.eat_kw("TIME") && self.eat_kw("ZONE");
-                    DataType::Timestamptz
-                } else if self.eat_kw("WITHOUT") {
-                    let _ = self.eat_kw("TIME") && self.eat_kw("ZONE");
-                    DataType::Timestamp
-                } else {
-                    DataType::Timestamp
+                match self.eat_time_zone()? {
+                    true => DataType::Timestamptz,
+                    false => DataType::Timestamp,
                 }
             }
             "timestamptz" => {
                 self.skip_type_modifiers();
                 DataType::Timestamptz
+            }
+            "time" => {
+                self.skip_type_modifiers();
+                match self.eat_time_zone()? {
+                    true => DataType::Timetz,
+                    false => DataType::Time,
+                }
+            }
+            "timetz" => {
+                self.skip_type_modifiers();
+                DataType::Timetz
             }
             "interval" => {
                 self.skip_type_modifiers();
@@ -2610,6 +2613,18 @@ impl Parser {
             numeric_scale,
             type_name,
         })
+    }
+
+    /// `WITH TIME ZONE`, or an optional `WITHOUT TIME ZONE`, after the name of a type. Returns
+    /// whether it was the first one.
+    fn eat_time_zone(&mut self) -> SqlResult<bool> {
+        let with = self.is_kw("WITH");
+        if !(with || self.is_kw("WITHOUT")) || !self.is_kw_at(1, "TIME") {
+            return Ok(false);
+        }
+        self.pos += 2;
+        self.expect_kw("ZONE")?;
+        Ok(with)
     }
 
     fn skip_type_modifiers(&mut self) {
@@ -4814,6 +4829,8 @@ impl Parser {
             Token::SimilarBy => BinaryOp::HasSimilarWord,
             Token::StrictSimilar => BinaryOp::StrictWordSimilar,
             Token::StrictSimilarBy => BinaryOp::HasStrictSimilarWord,
+            Token::ShiftLeft => BinaryOp::ShiftLeft,
+            Token::ShiftRight => BinaryOp::ShiftRight,
             Token::VecL2 => BinaryOp::VecL2,
             Token::VecCosine => BinaryOp::VecCosine,
             Token::VecIp => BinaryOp::VecIp,
@@ -4892,6 +4909,8 @@ impl Parser {
             Token::SimilarBy => Some((BinaryOp::HasSimilarWord, 40, 41)),
             Token::StrictSimilar => Some((BinaryOp::StrictWordSimilar, 40, 41)),
             Token::StrictSimilarBy => Some((BinaryOp::HasStrictSimilarWord, 40, 41)),
+            Token::ShiftLeft => Some((BinaryOp::ShiftLeft, 40, 41)),
+            Token::ShiftRight => Some((BinaryOp::ShiftRight, 40, 41)),
             Token::Plus => Some((BinaryOp::Add, 50, 51)),
             Token::Minus => Some((BinaryOp::Sub, 50, 51)),
             Token::Star => Some((BinaryOp::Mul, 60, 61)),
@@ -5180,6 +5199,8 @@ impl Parser {
             "varchar",
             "uuid",
             "date",
+            "time",
+            "timetz",
             "timestamp",
             "timestamptz",
             "json",
@@ -5211,7 +5232,7 @@ impl Parser {
     }
 
     /// The rest of a call with keywords between the arguments: `substring(s FROM 2 FOR 3)`,
-    /// `trim(LEADING 'x' FROM s)` and `position('x' IN s)`. For ordinary arguments, this is the
+    /// `overlay(s PLACING 'x' FROM 2 FOR 3)`, `trim(LEADING 'x' FROM s)` and `position('x' IN s)`. For ordinary arguments, this is the
     /// first of them, if it had to be parsed to find that out.
     fn parse_keyword_call(&mut self, name: &str) -> SqlResult<KeywordCall> {
         let args = match name {
@@ -5231,6 +5252,19 @@ impl Parser {
                     return Ok(KeywordCall::Ordinary(Some(needle)));
                 }
                 return self.finish_call("position", |p| Ok(vec![p.parse_expr()?, needle]));
+            }
+            "overlay" => {
+                let text = self.parse_expr()?;
+                if !self.eat_kw("PLACING") {
+                    return Ok(KeywordCall::Ordinary(Some(text)));
+                }
+                let new = self.parse_expr()?;
+                self.expect_kw("FROM")?;
+                let mut args = vec![text, new, self.parse_expr()?];
+                if self.eat_kw("FOR") {
+                    args.push(self.parse_expr()?);
+                }
+                args
             }
             "substring" => {
                 let text = self.parse_expr()?;

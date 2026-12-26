@@ -1,0 +1,380 @@
+-- Shifts
+SELECT 2 << 4, 16 >> 2, -16 >> 2, (-1) >> 40, 1 << 31, 1 << 32, 1 << -1, 1 << -2
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["32","4","-4","-1","-2147483648","1","-2147483648","1073741824"]],"types":[23,23,23,23,23,23,23,23]}
+SELECT 1::bigint << 63, 1::bigint << 64, 1::bigint << 40, (-1)::bigint >> 63, 5000000000 >> 1
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?"],"rows":[["-9223372036854775808","1","1099511627776","-1","2500000000"]],"types":[20,20,20,20,20]}
+SELECT 1::smallint << 15, 1::smallint << 16, 1::smallint << 32, (-4)::smallint >> 1, 1::bigint << 2::smallint
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?"],"rows":[["-32768","0","1","-2","4"]],"types":[21,21,21,21,20]}
+SELECT 1 + 1 << 2, 1 << 2 + 1, 1 << 2 << 3, 6 & 3 << 1, 1 << 2 > 3, 2 * 3 >> 1, -1 << 2
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["8","8","32","4","t","3","-4"]],"types":[23,23,23,23,16,23,23]}
+SELECT '1' << 2, 1 << '2', null << 1, 1 << null, null::bigint << 2, 1::smallint << null
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["4","4",null,null,null,null]],"types":[23,23,23,23,20,21]}
+SELECT 1 operator(pg_catalog.<<) 3, 16 operator(pg_catalog.>>) 2, 1 + 1 operator(pg_catalog.<<) 3
+=> {"affected":1,"names":["?column?","?column?","?column?"],"rows":[["8","4","16"]],"types":[23,23,23]}
+SELECT int4shl(1, 33), int8shr(16, 2), int2shl(1::smallint, 15), int2shr(8::smallint, 1), int4shr(-8, 1), int8shl(1, 33)
+=> {"affected":1,"names":["int4shl","int8shr","int2shl","int2shr","int4shr","int8shl"],"rows":[["2","4","-32768","4","-4","8589934592"]],"types":[23,20,21,21,23,20]}
+SELECT 1 << 2::bigint
+=> {"error":"42883"}
+SELECT '1' << 2::bigint
+=> {"error":"42883"}
+SELECT 1.5 << 2
+=> {"error":"42883"}
+SELECT 1.5::float8 >> 2
+=> {"error":"42883"}
+SELECT 'a'::text << 2
+=> {"error":"42883"}
+SELECT 1 << true
+=> {"error":"42883"}
+SELECT 1 || 2 << 1
+=> {"error":"42883"}
+SELECT 1 << any(array[1,2])
+=> {"error":"42809"}
+SELECT 1 + all(array[1,2])
+=> {"error":"42809"}
+SELECT 1 <<
+=> {"error":"42601"}
+CREATE TABLE sh (id int primary key, s smallint, i int, b bigint, by int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO sh VALUES (1, 1, 1, 1, 4), (2, -300, -300, -300, 2), (3, 16384, 1073741824, 4611686018427387904, 1), (4, null, 7, null, null)
+=> {"affected":4,"names":[],"rows":[],"types":[]}
+SELECT id, s << by, i << by, b << by, s >> by, i >> by, b >> by FROM sh ORDER BY id
+=> {"affected":4,"names":["id","?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["1","16","16","16","0","0","0"],["2","-1200","-1200","-1200","-75","-75","-75"],["3","-32768","-2147483648","-9223372036854775808","8192","536870912","2305843009213693952"],["4",null,null,null,null,null,null]],"types":[23,21,23,20,21,23,20]}
+SELECT id FROM sh WHERE i >> 1 = 0 OR b << 1 < -500 ORDER BY id
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["3"]],"types":[23]}
+SELECT i >> 1, count(*) FROM sh GROUP BY i >> 1 ORDER BY i >> 1
+=> {"affected":4,"names":["?column?","count"],"rows":[["-150","1"],["0","1"],["3","1"],["536870912","1"]],"types":[23,20]}
+SELECT sum(i >> by), max(b << 1) FROM sh
+=> {"affected":1,"names":["sum","max"],"rows":[["536870837","2"]],"types":[20,20]}
+SELECT id, case when i << 1 > 0 then 'up' else 'down' end FROM sh ORDER BY i << 1, id
+=> {"affected":4,"names":["id","case"],"rows":[["3","down"],["2","down"],["1","up"],["4","up"]],"types":[23,25]}
+UPDATE sh SET i = i >> 1 WHERE id = 3 RETURNING i
+=> {"affected":1,"names":["i"],"rows":[["536870912"]],"types":[23]}
+SELECT (SELECT o.i << 1), coalesce(o.s << 1, 0) FROM sh o ORDER BY id
+=> {"affected":4,"names":["?column?","coalesce"],"rows":[["2","2"],["-600","-600"],["1073741824","-32768"],["14","0"]],"types":[23,23]}
+-- overlay
+SELECT overlay('abcdef' placing '45' from 4), overlay('yabadoo' placing 'daba' from 5), overlay('yabadoo' placing 'daba' from 5 for 0), overlay('abc' placing 'X' from 10)
+=> {"affected":1,"names":["overlay","overlay","overlay","overlay"],"rows":[["abc45f","yabadaba","yabadabadoo","abcX"]],"types":[25,25,25,25]}
+SELECT OVERLAY('Txxxxas' PLACING 'hom' FROM 2 FOR 4), overlay('abc' placing 'X' from 2 for 100), overlay('abc' placing 'X' from 3 for -1), overlay('abc' placing 'X' from 3 for -10), overlay('' placing 'x' from 1)
+=> {"affected":1,"names":["overlay","overlay","overlay","overlay","overlay"],"rows":[["Thomas","aX","abXbc","abXabc","x"]],"types":[25,25,25,25,25]}
+SELECT overlay('åäöü' placing '…' from 2 for 2), overlay('abc' placing '' from 2 for 1), overlay('abc' placing 'X' from 1 + 1 for 2 - 1), overlay('a' || 'bc' placing upper('x') from '2')
+=> {"affected":1,"names":["overlay","overlay","overlay","overlay"],"rows":[["å…ü","ac","aXc","aXc"]],"types":[25,25,25,25]}
+SELECT overlay('\x0102030405'::bytea placing '\xffff'::bytea from 2), overlay('\x0102030405'::bytea placing '\xffff'::bytea from 2 for 3), overlay('\x0102'::bytea placing '\xff' from 1), overlay('\x0102' placing '\xff'::bytea from 1)
+=> {"affected":1,"names":["overlay","overlay","overlay","overlay"],"rows":[["\\x01ffff0405","\\x01ffff05","\\xff02","\\xff02"]],"types":[17,17,17,17]}
+SELECT overlay(null placing 'a' from 1), overlay('a' placing null from 1), overlay('a' placing 'b' from null), overlay('a' placing 'b' from 1 for null), overlay(null::bytea placing '\x00' from 1)
+=> {"affected":1,"names":["overlay","overlay","overlay","overlay","overlay"],"rows":[[null,null,null,null,null]],"types":[25,25,25,25,17]}
+SELECT overlay('abc', 'X', 2), overlay('abc', 'X', 2, 0)
+=> {"affected":1,"names":["overlay","overlay"],"rows":[["aXc","aXbc"]],"types":[25,25]}
+SELECT overlay('abc' placing 'X' from 0)
+=> {"error":"22011"}
+SELECT overlay('abc' placing 'X' from -1 for 1)
+=> {"error":"22011"}
+SELECT overlay('abc' placing 'X' from 2147483647 for 1)
+=> {"error":"22003"}
+SELECT overlay('abc' placing 'X' from 1::bigint)
+=> {"error":"42883"}
+SELECT overlay(1 placing 'X' from 1)
+=> {"error":"42883"}
+SELECT overlay('abc'::text placing '\x00'::bytea from 1)
+=> {"error":"42883"}
+SELECT overlay('abc' placing 'X')
+=> {"error":"42601"}
+SELECT overlay('abc' placing 'X' for 1)
+=> {"error":"42601"}
+SELECT overlay('abc')
+=> {"error":"42883"}
+CREATE TABLE ov (id int primary key, t text, v varchar(20), b bytea, n int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO ov VALUES (1, 'hello', 'world', '\x010203', 2), (2, null, 'x', null, 1), (3, '', '', '', 1)
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+SELECT id, overlay(t placing '**' from n), overlay(v placing t from n for 1), overlay(b placing '\xaa' from n) FROM ov ORDER BY id
+=> {"affected":3,"names":["id","overlay","overlay","overlay"],"rows":[["1","h**lo","whellorld","\\x01aa03"],["2",null,null,null],["3","**","","\\xaa"]],"types":[23,25,25,17]}
+SELECT id FROM ov WHERE overlay(v placing 'W' from 1) = 'World'
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+UPDATE ov SET t = overlay(t placing 'J' from 1) WHERE id = 1 RETURNING t
+=> {"affected":1,"names":["t"],"rows":[["Jello"]],"types":[25]}
+-- num_nulls and num_nonnulls
+SELECT num_nonnulls(1, null, 'a', true, null::text), num_nulls(1, null, 'a', true, null::text), num_nulls(null), num_nonnulls(null)
+=> {"affected":1,"names":["num_nonnulls","num_nulls","num_nulls","num_nonnulls"],"rows":[["3","2","1","0"]],"types":[23,23,23,23]}
+SELECT num_nonnulls('{}'::int[], array[null]::int[], '{}'::jsonb, 'null'::jsonb), num_nulls('{}'::int[], array[null]::int[])
+=> {"affected":1,"names":["num_nonnulls","num_nulls"],"rows":[["4","0"]],"types":[23,23]}
+SELECT num_nulls(variadic array[1, null, 3]), num_nonnulls(variadic array[1, null, 3]), num_nulls(variadic null::int[]), num_nonnulls(variadic '{}'::int[])
+=> {"affected":1,"names":["num_nulls","num_nonnulls","num_nulls","num_nonnulls"],"rows":[["1","2",null,"0"]],"types":[23,23,23,23]}
+SELECT num_nulls()
+=> {"error":"42883"}
+SELECT num_nonnulls()
+=> {"error":"42883"}
+SELECT num_nulls(variadic 1)
+=> {"error":"42804"}
+SELECT id, num_nulls(t, v, b, n), num_nonnulls(t, v, b, n) FROM ov ORDER BY id
+=> {"affected":3,"names":["id","num_nulls","num_nonnulls"],"rows":[["1","0","4"],["2","2","2"],["3","0","4"]],"types":[23,23,23]}
+SELECT id FROM ov WHERE num_nonnulls(t, b) = 0
+=> {"affected":1,"names":["id"],"rows":[["2"]],"types":[23]}
+SELECT num_nulls(t, b), count(*) FROM ov GROUP BY 1 ORDER BY 1
+=> {"affected":2,"names":["num_nulls","count"],"rows":[["0","2"],["2","1"]],"types":[23,20]}
+SELECT sum(num_nonnulls(t, b)) FROM ov
+=> {"affected":1,"names":["sum"],"rows":[["4"]],"types":[20]}
+CREATE TABLE contact (id int primary key, email text, phone text, at date, CONSTRAINT one_way CHECK (num_nonnulls(email, phone, at) = 1))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO contact VALUES (1, 'a@b.c', null, null), (2, null, '1', null)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+INSERT INTO contact VALUES (3, null, null, null)
+=> {"error":"23514"}
+INSERT INTO contact VALUES (3, 'a', 'b', null)
+=> {"error":"23514"}
+UPDATE contact SET phone = '2' WHERE id = 1
+=> {"error":"23514"}
+UPDATE contact SET phone = '2', email = null WHERE id = 1
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM contact ORDER BY id
+=> {"affected":2,"names":["id","email","phone","at"],"rows":[["1",null,"2",null],["2",null,"1",null]],"types":[23,25,25,1082]}
+-- time and timetz
+SELECT TIME '12:34:56.789', time '24:00', Time '04:05 PM', time '040506', time 'allballs', time without time zone '10:00', time '2024-01-05 11:22'
+=> {"affected":1,"names":["time","time","time","time","time","time","time"],"rows":[["12:34:56.789","24:00:00","16:05:00","04:05:06","00:00:00","10:00:00","11:22:00"]],"types":[1083,1083,1083,1083,1083,1083,1083]}
+SELECT TIMETZ '12:00+02', timetz '12:00', timetz '12:00 PST', time with time zone '12:00-03:30', timetz '2024-07-01 12:00+02', timetz '12:00:00.5+01:02:03'
+=> {"affected":1,"names":["timetz","timetz","timetz","timetz","timetz","timetz"],"rows":[["12:00:00+02","12:00:00+00","12:00:00-08","12:00:00-03:30","12:00:00+02","12:00:00.5+01:02:03"]],"types":[1266,1266,1266,1266,1266,1266]}
+SELECT DATE '2024-02-29', date '2024-02-29' + 1, Timestamp '2024-01-05 10:00', TIMESTAMPTZ '2024-01-05 10:00+02', timestamp with time zone '2024-01-05 10:00+02', timestamp without time zone '2024-01-05 10:00+02'
+=> {"affected":1,"names":["date","?column?","timestamp","timestamptz","timestamptz","timestamp"],"rows":[["2024-02-29","2024-03-01","2024-01-05 10:00:00","2024-01-05 08:00:00+00","2024-01-05 08:00:00+00","2024-01-05 10:00:00"]],"types":[1082,1082,1114,1184,1184,1114]}
+SELECT time '25:00'
+=> {"error":"22008"}
+SELECT time '12:60'
+=> {"error":"22008"}
+SELECT time 'x'
+=> {"error":"22007"}
+SELECT time ''
+=> {"error":"22007"}
+SELECT timetz '12:00+16'
+=> {"error":"22009"}
+SELECT date '2024-02-30'
+=> {"error":"22008"}
+SELECT '12:00'::time, '12:00+02'::timetz, cast('1:2:3' as time), cast(null as time), '{10:00,NULL}'::time[]
+=> {"affected":1,"names":["time","timetz","time","time","time"],"rows":[["12:00:00","12:00:00+02","01:02:03",null,"{10:00:00,NULL}"]],"types":[1083,1266,1083,1083,1183]}
+SELECT date '2024-01-05' + time '10:30', time '10:30' + date '2024-01-05', date '2024-01-05' + timetz '10:30+02', timestamp '2024-01-05 10:00' + time '01:00', timestamptz '2024-01-05 10:00+00' - time '01:00', date '2024-01-05' - time '01:00'
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["2024-01-05 10:30:00","2024-01-05 10:30:00","2024-01-05 08:30:00+00","2024-01-05 11:00:00","2024-01-05 09:00:00+00","2024-01-04 23:00:00"]],"types":[1114,1114,1184,1114,1184,1114]}
+SELECT time '23:00' + interval '2 hours', time '01:00' - interval '2 hours', interval '1 day 1 hour' + time '10:00', timetz '23:00+02' + interval '2 hours', timetz '01:00+02' - interval '1 mon 2 hours', time '10:00' - time '11:30'
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["01:00:00","23:00:00","11:00:00","01:00:00+02","23:00:00+02","-01:30:00"]],"types":[1083,1083,1083,1266,1266,1186]}
+SELECT time '10:00' * 2, time '10:00' / 4, 2 * time '10:00', - time '01:00', interval '3 hours' - time '01:00'
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?"],"rows":[["20:00:00","02:30:00","20:00:00","-01:00:00","02:00:00"]],"types":[1186,1186,1186,1186,1186]}
+SELECT time '12:00' + '1 hour', time '12:00' - '11:00', timetz '12:00+02' - '1 hour'
+=> {"affected":1,"names":["?column?","?column?","?column?"],"rows":[["13:00:00","01:00:00","11:00:00+02"]],"types":[1083,1186,1266]}
+SELECT timetz '10:00' - timetz '10:00'
+=> {"error":"42883"}
+SELECT date '2024-01-05' - timetz '10:00'
+=> {"error":"42883"}
+SELECT timestamp '2024-01-05' + timetz '10:00'
+=> {"error":"42883"}
+SELECT time '10:00' + 1
+=> {"error":"42883"}
+SELECT time '10:00' < time '11:00', time '10:00' = '10:00', timetz '12:00+02' < timetz '10:00+00', timetz '12:00+02' = timetz '10:00+00', timetz '12:00+00' = time '12:00', time '24:00' > time '23:59:59'
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["t","t","t","f","t","t"]],"types":[16,16,16,16,16,16]}
+SELECT time '10:00' = date '2024-01-05'
+=> {"error":"42883"}
+SELECT time '10:00' = 1
+=> {"error":"42883"}
+SELECT time '10:00' BETWEEN time '09:00' AND '11:00', time '10:00' IN ('10:00', '11:00'), greatest(time '10:00', '11:00'), nullif(time '10:00', '10:00')
+=> {"affected":1,"names":["?column?","?column?","greatest","nullif"],"rows":[["t","t","11:00:00",null]],"types":[16,16,1083,1083]}
+SELECT extract(hour from time '12:34:56.789'), extract(minute from time '12:34:56.789'), extract(second from time '12:34:56.789'), extract(epoch from time '12:34:56.789'), extract(ms from time '12:34:56.789'), extract(us from time '12:34:56.789')
+=> {"affected":1,"names":["extract","extract","extract","extract","extract","extract"],"rows":[["12","34","56.789000","45296.789000","56789.000","56789000"]],"types":[1700,1700,1700,1700,1700,1700]}
+SELECT extract(epoch from timetz '12:00+02'), extract(timezone from timetz '12:00+02'), extract(timezone_hour from timetz '12:00-03:30'), extract(timezone_minute from timetz '12:00-03:30'), date_part('hour', time '10:00')
+=> {"affected":1,"names":["extract","extract","extract","extract","date_part"],"rows":[["36000.000000","7200","-3","-30","10"]],"types":[1700,1700,1700,1700,701]}
+SELECT extract(day from time '10:00')
+=> {"error":"0A000"}
+SELECT extract(nonsense from time '10:00')
+=> {"error":"22023"}
+SELECT date_trunc('hour', time '12:34:56')
+=> {"affected":1,"names":["date_trunc"],"rows":[["12:00:00"]],"types":[1186]}
+SELECT date_trunc('hour', timetz '12:34:56')
+=> {"error":"42883"}
+SELECT time '10:00'::interval, timetz '10:00+02'::time, time '10:00'::timetz, timestamp '2024-01-05 10:11:12'::time, timestamptz '2024-01-05 10:11:12+02'::time, interval '1 day 25 hours'::time, timestamptz '2024-01-05 10:11:12+02'::timetz, time '10:00'::text
+=> {"affected":1,"names":["interval","time","timetz","time","time","time","timetz","text"],"rows":[["10:00:00","10:00:00","10:00:00+00","10:11:12","08:11:12","01:00:00","08:11:12+00","10:00:00"]],"types":[1186,1083,1266,1083,1083,1083,1266,25]}
+SELECT timestamp '2024-01-05'::timetz
+=> {"error":"42846"}
+SELECT date '2024-01-05'::time
+=> {"error":"42846"}
+SELECT time '10:00'::date
+=> {"error":"42846"}
+SELECT timetz '10:00'::interval
+=> {"error":"42846"}
+SELECT time '10:00'::timestamp
+=> {"error":"42846"}
+SELECT 1::time
+=> {"error":"42846"}
+SELECT timetz '10:00+02' at time zone 'UTC', timetz '10:00+02' at time zone interval '-3 hours', time '10:00' at time zone 'UTC', timetz '01:00+02' at time zone 'UTC'
+=> {"affected":1,"names":["timezone","timezone","timezone","timezone"],"rows":[["08:00:00+00","05:00:00-03","10:00:00+00","23:00:00+00"]],"types":[1266,1266,1266,1266]}
+SELECT (date '2024-07-01' + time '00:00') at time zone 'Europe/Stockholm', (timestamp '2024-01-05 12:00' at time zone 'Europe/Stockholm')::time
+=> {"affected":1,"names":["timezone","timezone"],"rows":[["2024-06-30 22:00:00+00","11:00:00"]],"types":[1184,1083]}
+SELECT to_json(time '10:00'), jsonb_build_object('t', timetz '10:00+02'), array[time '10:00', '11:00'], coalesce(null, time '10:00')
+=> {"affected":1,"names":["to_json","jsonb_build_object","array","coalesce"],"rows":[["\"10:00:00\"","{\"t\": \"10:00:00+02\"}","{10:00:00,11:00:00}","10:00:00"]],"types":[114,3802,1183,1083]}
+SELECT case when true then time '10:00' else timetz '11:00' end, array[time '10:00', timetz '11:00']
+=> {"affected":1,"names":["case","array"],"rows":[["10:00:00+00","{10:00:00+00,11:00:00+00}"]],"types":[1266,1270]}
+SELECT time '10:00' UNION SELECT time '09:00' ORDER BY 1
+=> {"affected":2,"names":["time"],"rows":[["09:00:00"],["10:00:00"]],"types":[1083]}
+CREATE TABLE shift (id int primary key, day date, opens time, closes time without time zone, tz timetz default '08:00+01')
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO shift (id, day, opens, closes) VALUES (1, '2024-01-05', '08:00', '16:30'), (2, '2024-07-01', time '07:15:30.25', '15:00'), (3, null, null, null)
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+INSERT INTO shift VALUES (4, '2024-07-01', '08:00', '08:00', '08:00+02'), (5, '2024-07-01', timestamp '2024-01-01 09:00', interval '10 hours', timestamptz '2024-01-01 09:00+00')
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+INSERT INTO shift (id, opens) VALUES (6, date '2024-07-01')
+=> {"error":"42804"}
+INSERT INTO shift (id, tz) VALUES (6, interval '1 hour')
+=> {"error":"42804"}
+INSERT INTO shift (id, opens) VALUES (6, 1)
+=> {"error":"42804"}
+SELECT * FROM shift ORDER BY id
+=> {"affected":5,"names":["id","day","opens","closes","tz"],"rows":[["1","2024-01-05","08:00:00","16:30:00","08:00:00+01"],["2","2024-07-01","07:15:30.25","15:00:00","08:00:00+01"],["3",null,null,null,"08:00:00+01"],["4","2024-07-01","08:00:00","08:00:00","08:00:00+02"],["5","2024-07-01","09:00:00","10:00:00","09:00:00+00"]],"types":[23,1082,1083,1083,1266]}
+SELECT id, day + opens, closes - opens, opens + interval '1 hour' FROM shift ORDER BY id
+=> {"affected":5,"names":["id","?column?","?column?","?column?"],"rows":[["1","2024-01-05 08:00:00","08:30:00","09:00:00"],["2","2024-07-01 07:15:30.25","07:44:29.75","08:15:30.25"],["3",null,null,null],["4","2024-07-01 08:00:00","00:00:00","09:00:00"],["5","2024-07-01 09:00:00","01:00:00","10:00:00"]],"types":[23,1114,1186,1083]}
+SELECT opens, count(*) FROM shift GROUP BY opens ORDER BY opens
+=> {"affected":4,"names":["opens","count"],"rows":[["07:15:30.25","1"],["08:00:00","2"],["09:00:00","1"],[null,"1"]],"types":[1083,20]}
+SELECT min(opens), max(opens), sum(closes - opens), count(distinct opens) FROM shift
+=> {"affected":1,"names":["min","max","sum","count"],"rows":[["07:15:30.25","09:00:00","17:14:29.75","3"]],"types":[1083,1083,1186,20]}
+SELECT min(tz), max(tz) FROM shift
+=> {"affected":1,"names":["min","max"],"rows":[["08:00:00+02","09:00:00+00"]],"types":[1266,1266]}
+SELECT a.id, b.id FROM shift a JOIN shift b ON a.opens = b.closes ORDER BY 1, 2
+=> {"affected":2,"names":["id","id"],"rows":[["1","4"],["4","4"]],"types":[23,23]}
+SELECT id FROM shift ORDER BY tz DESC, id
+=> {"affected":5,"names":["id"],"rows":[["5"],["1"],["2"],["3"],["4"]],"types":[23]}
+CREATE INDEX shift_opens ON shift (opens)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX shift_tz ON shift (tz)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT id FROM shift WHERE opens = '08:00' ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["1"],["4"]],"types":[23]}
+SELECT id FROM shift WHERE opens > time '07:30' AND opens <= '09:00' ORDER BY id
+=> {"affected":3,"names":["id"],"rows":[["1"],["4"],["5"]],"types":[23]}
+SELECT id FROM shift WHERE tz = '08:00+01' ORDER BY id
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["3"]],"types":[23]}
+SELECT id FROM shift WHERE tz < timetz '07:00+00' ORDER BY id
+=> {"affected":4,"names":["id"],"rows":[["1"],["2"],["3"],["4"]],"types":[23]}
+CREATE INDEX shift_start ON shift (((day + time '00:00') at time zone 'Europe/Stockholm'))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT id, (day + TIME '00:00') AT TIME ZONE 'Europe/Stockholm' FROM shift WHERE (day + time '00:00') at time zone 'Europe/Stockholm' = '2024-06-30 22:00:00+00' ORDER BY id
+=> {"affected":3,"names":["id","timezone"],"rows":[["2","2024-06-30 22:00:00+00"],["4","2024-06-30 22:00:00+00"],["5","2024-06-30 22:00:00+00"]],"types":[23,1184]}
+SELECT column_name::text, data_type::text, udt_name::text, datetime_precision FROM information_schema.columns WHERE table_name = 'shift' ORDER BY ordinal_position
+=> {"affected":5,"names":["column_name","data_type","udt_name","datetime_precision"],"rows":[["id","integer","int4",null],["day","date","date","0"],["opens","time without time zone","time","6"],["closes","time without time zone","time","6"],["tz","time with time zone","timetz","6"]],"types":[25,25,25,23]}
+SELECT format_type(atttypid, null) FROM pg_attribute WHERE attrelid = 'shift'::regclass AND attnum > 0 ORDER BY attnum
+=> {"affected":5,"names":["format_type"],"rows":[["integer"],["date"],["time without time zone"],["time without time zone"],["time with time zone"]],"types":[25]}
+SELECT pg_typeof(time '10:00'), pg_typeof(timetz '10:00'), pg_typeof(array[time '10:00']), pg_typeof(1::smallint << 1), pg_typeof(num_nulls(1))
+=> {"affected":1,"names":["pg_typeof","pg_typeof","pg_typeof","pg_typeof","pg_typeof"],"rows":[["time without time zone","time with time zone","time without time zone[]","smallint","integer"]],"types":[2206,2206,2206,2206,2206]}
+CREATE TABLE timekey (t time primary key, z timetz unique, CHECK (t < '20:00'), CHECK (z >= timetz '01:00+00'))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO timekey VALUES ('10:00', '10:00+00'), ('09:00', '12:00+02')
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+INSERT INTO timekey VALUES ('10:00:00', '11:00+00')
+=> {"error":"23505"}
+INSERT INTO timekey VALUES ('11:00', '12:00+02:00')
+=> {"error":"23505"}
+INSERT INTO timekey VALUES ('21:00', '13:00')
+=> {"error":"23514"}
+INSERT INTO timekey VALUES ('12:00', '02:00+02')
+=> {"error":"23514"}
+SELECT * FROM timekey ORDER BY t
+=> {"affected":2,"names":["t","z"],"rows":[["09:00:00","12:00:00+02"],["10:00:00","10:00:00+00"]],"types":[1083,1266]}
+SELECT time FROM (SELECT 1 AS time) x
+=> {"affected":1,"names":["time"],"rows":[["1"]],"types":[23]}
+SELECT x.time, x.overlay FROM (SELECT 1 AS time, 2 AS overlay) x
+=> {"affected":1,"names":["time","overlay"],"rows":[["1","2"]],"types":[23,23]}
+-- CHECK constraints, defaults, generated columns and index expressions
+CREATE TABLE bits (id int primary key, s smallint, i int, b bigint, g bigint GENERATED ALWAYS AS (b << 4) STORED, h int GENERATED ALWAYS AS (i << 31) STORED, CHECK (s << 15 >= -32768), CHECK (i << 31 <= 0), CHECK (b << 31 >= 0), CHECK (1 << 31 < 0))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO bits (id, s, i, b) VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, null, null, null)
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+INSERT INTO bits (id, s, i, b) VALUES (4, 1, 1, 4294967296)
+=> {"error":"23514"}
+SELECT * FROM bits ORDER BY id
+=> {"affected":3,"names":["id","s","i","b","g","h"],"rows":[["1","1","1","1","16","-2147483648"],["2","2","2","2","32","0"],["3",null,null,null,null,null]],"types":[23,21,23,20,20,23]}
+CREATE UNIQUE INDEX bits_i ON bits ((i << 31))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO bits (id, i) VALUES (5, 3)
+=> {"error":"23505"}
+INSERT INTO bits (id, i) VALUES (5, 4)
+=> {"error":"23505"}
+CREATE INDEX bits_b ON bits ((b << 40)) WHERE b >> 1 = 0
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT id FROM bits WHERE b << 40 = 1099511627776 AND b >> 1 = 0
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+CREATE UNIQUE INDEX ov_i ON ov ((overlay(v placing '-' from 1 for 1)))
+=> {"error":"23505"}
+INSERT INTO ov VALUES (4, null, 'World', null, 1)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+CREATE INDEX ov_n ON ov (num_nulls(t, b)) WHERE num_nonnulls(t, b) > 0
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT id FROM ov WHERE num_nulls(t, b) = 0 ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["1"],["3"]],"types":[23]}
+-- PL/pgSQL
+CREATE FUNCTION bits_of(n int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r text := ''; m int := 1 << 3; BEGIN WHILE m > 0 LOOP r := r || CASE WHEN n & m > 0 THEN '1' ELSE '0' END; m := m >> 1; END LOOP; RETURN r; END $$
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT bits_of(5), bits_of(12)
+=> {"affected":1,"names":["bits_of","bits_of"],"rows":[["0101","1100"]],"types":[25,25]}
+CREATE FUNCTION wide(n bigint, by int) RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN n << by; END $$
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT wide(1, 40), wide(1, 64), wide(null, 1)
+=> {"affected":1,"names":["wide","wide","wide"],"rows":[["1099511627776","1",null]],"types":[20,20,20]}
+CREATE FUNCTION narrow(n smallint) RETURNS int LANGUAGE plpgsql AS $$ DECLARE x smallint := n; BEGIN x := x << 15; RETURN x; END $$
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT narrow(1::smallint), narrow(2::smallint)
+=> {"affected":1,"names":["narrow","narrow"],"rows":[["-32768","0"]],"types":[23,23]}
+CREATE FUNCTION mask(t text) RETURNS text LANGUAGE plpgsql AS $$ BEGIN IF num_nulls(t) = 1 THEN RETURN 'none'; END IF; RETURN overlay(t placing '****' from 2 for length(t) - 2); END $$
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT mask('secret'), mask(null)
+=> {"affected":1,"names":["mask","mask"],"rows":[["s****t","none"]],"types":[25,25]}
+CREATE FUNCTION is_open(at time) RETURNS boolean LANGUAGE plpgsql AS $$ DECLARE opens time := time '08:00'; closes constant time := opens + interval '9 hours'; BEGIN RETURN at >= opens AND at < closes; END $$
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT is_open('07:59'), is_open('08:00'), is_open(time '16:59'), is_open('17:00')
+=> {"affected":1,"names":["is_open","is_open","is_open","is_open"],"rows":[["f","t","t","f"]],"types":[16,16,16,16]}
+CREATE FUNCTION starts(d date) RETURNS timestamptz LANGUAGE sql IMMUTABLE AS $$ SELECT (d + time '00:00') AT TIME ZONE 'Europe/Stockholm' $$
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT starts('2024-07-01'), starts('2024-01-01')
+=> {"affected":1,"names":["starts","starts"],"rows":[["2024-06-30 22:00:00+00","2023-12-31 23:00:00+00"]],"types":[1184,1184]}
+-- Views keep these expressions
+CREATE VIEW syntax_view AS SELECT id, i << 1 AS up, overlay(s::text placing 'x' from 1) AS o, num_nulls(s, i) AS n, time '10:00' + interval '1 hour' AS t, timetz '10:00+02' AS z FROM bits
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT * FROM syntax_view ORDER BY id
+=> {"affected":3,"names":["id","up","o","n","t","z"],"rows":[["1","2","x","0","11:00:00","10:00:00+02"],["2","4","x","0","11:00:00","10:00:00+02"],["3",null,null,"2","11:00:00","10:00:00+02"]],"types":[23,23,25,23,1083,1266]}
+-- brin
+CREATE TABLE readings (id int primary key, at timestamptz, day date, t time, v float8, n numeric, u uuid, s text, b boolean, j jsonb, a int[], raw bytea)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO readings (id, at, s) VALUES (1, '2024-01-05 10:00+00', 'a'), (2, '2024-01-06 10:00+00', 'b'), (3, null, null)
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+CREATE INDEX readings_at ON readings USING brin (at)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX readings_many ON readings USING BRIN (at, day, t, v, n, u, s, raw)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX readings_part ON readings USING brin (at) WITH (pages_per_range = 32, autosummarize = on) WHERE id > 1
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX readings_expr ON readings USING brin (upper(s), ((day + time '00:00') at time zone 'UTC'))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX readings_ops ON readings USING brin (at timestamptz_minmax_multi_ops, s text_bloom_ops)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX IF NOT EXISTS readings_at ON readings USING brin (at)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX ON readings USING brin (day)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE UNIQUE INDEX ON readings USING brin (id)
+=> {"error":"0A000"}
+CREATE UNIQUE INDEX ON readings USING gin (j)
+=> {"error":"0A000"}
+CREATE INDEX ON readings USING brin (id) INCLUDE (s)
+=> {"error":"0A000"}
+CREATE INDEX ON readings USING brin (b)
+=> {"error":"42704"}
+CREATE INDEX ON readings USING brin (j)
+=> {"error":"42704"}
+CREATE INDEX ON readings USING brin (a)
+=> {"error":"42704"}
+CREATE INDEX ON readings USING brin (nope)
+=> {"error":"42703"}
+SELECT id FROM readings WHERE at >= '2024-01-05 12:00+00' ORDER BY at
+=> {"affected":1,"names":["id"],"rows":[["2"]],"types":[23]}
+SELECT id FROM readings WHERE upper(s) = 'A'
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'readings' AND indexname IN ('readings_at', 'readings_many', 'readings_day_idx') ORDER BY 1
+=> {"affected":3,"names":["indexname","indexdef"],"rows":[["readings_at","CREATE INDEX readings_at ON public.readings USING brin (at)"],["readings_day_idx","CREATE INDEX readings_day_idx ON public.readings USING brin (day)"],["readings_many","CREATE INDEX readings_many ON public.readings USING brin (at, day, t, v, n, u, s, raw)"]],"types":[19,25]}
+SELECT c.relname, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname LIKE 'readings_%' AND c.relkind = 'i' ORDER BY 1
+=> {"affected":7,"names":["relname","amname"],"rows":[["readings_at","brin"],["readings_day_idx","brin"],["readings_expr","brin"],["readings_many","brin"],["readings_ops","brin"],["readings_part","brin"],["readings_pkey","btree"]],"types":[19,19]}
+SELECT oid::int, amname::text, amtype::text FROM pg_am WHERE amname = 'brin'
+=> {"affected":1,"names":["oid","amname","amtype"],"rows":[["3580","brin","i"]],"types":[23,25,25]}
+DROP INDEX readings_at
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT count(*) FROM pg_indexes WHERE indexname = 'readings_at'
+=> {"affected":1,"names":["count"],"rows":[["0"]],"types":[20]}
