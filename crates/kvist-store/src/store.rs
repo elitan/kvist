@@ -533,13 +533,19 @@ impl StoreShared {
         if !self.config.background_checkpoints
             || wal_bytes / 2 >= self.config.auto_checkpoint_wal_bytes
         {
-            return self.checkpoint_if_due();
+            return self.checkpoint_if_due().map_err(|e| match e {
+                // `Poisoned` means that nothing was written, but the caller's op is in the WAL.
+                StoreError::Poisoned(e) => StoreError::Io(std::io::Error::other(e)),
+                e => e,
+            });
         }
         self.checkpointer.request(|| {
             let core = Arc::clone(&self.core);
             move || {
-                // After a failure, the next commit reports it.
-                let _ = core.checkpoint_if_due();
+                // Nobody waits for this, and the commits that fail from now on don't know the cause.
+                if let Err(e) = core.checkpoint_if_due() {
+                    tracing::error!(error = %e, "automatic checkpoint failed");
+                }
             }
         });
         Ok(())
