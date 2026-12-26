@@ -44,6 +44,7 @@ mod ddl;
 mod describe;
 mod enums;
 mod fast;
+mod first_table;
 mod levels;
 #[cfg(test)]
 mod savepoint_tests;
@@ -59,6 +60,7 @@ use describe::{series_name, settle_types, unnest_names, values_types};
 pub(crate) use enums::enum_call_argument;
 use enums::{EnumType, label_position};
 pub use fast::{CompiledFor, PkUpdate, RowLockWait};
+use first_table::EarlyFilter;
 pub(crate) use levels::for_each_column;
 use select::{
     Grouping, OutputPlan, SortKey, check_unambiguous, collect_aggregates, collect_srfs,
@@ -5175,8 +5177,7 @@ impl Session {
                 .iter()
                 .any(|i| matches!(i, SelectItem::Expr { expr, .. } if contains_srf(expr)));
             let limit_hint = limit_hint.filter(|_| !has_srf);
-            let can_pushdown_left =
-                !sel.joins.is_empty() && sel.joins.iter().all(|j| j.join_type == JoinType::Inner);
+            let early = EarlyFilter::new(sel, order_by, &conjuncts, &outer, params, ctes);
             // Resolve bare ORDER BY aliases against the projection list before scan planning so
             // `SELECT v AS id FROM t ORDER BY id LIMIT 1` never pushes LIMIT down on `t.id`.
             let scan_order_by: Vec<OrderByExpr> = if can_use_order_limit_hint {
@@ -5184,15 +5185,8 @@ impl Session {
             } else {
                 Vec::new()
             };
-            let (mut names, mut types, mut cur_rows) = if can_pushdown_left
-                && let Some(fast_l) = self.try_streaming_filtered_scan(
-                    &sel.from[0],
-                    &conjuncts,
-                    &mut used_conjuncts,
-                    params,
-                    ctes,
-                )? {
-                fast_l
+            let (mut names, mut types, mut cur_rows) = if let Some(early) = &early {
+                self.scan_first_table(early, &mut used_conjuncts)?
             } else {
                 self.scan_table_factor(
                     &sel.from[0],
@@ -5217,13 +5211,7 @@ impl Session {
             };
 
             for (join_idx, join) in sel.joins.iter().enumerate() {
-                let is_lateral = matches!(
-                    &join.right,
-                    TableFactor::Subquery { lateral: true, .. }
-                        | TableFactor::GenerateSeries { lateral: true, .. }
-                        | TableFactor::Unnest { lateral: true, .. }
-                );
-                if is_lateral {
+                if is_lateral(&join.right) {
                     let (new_names, new_types, new_rows) =
                         self.eval_lateral_join(&names, &types, &cur_rows, join, params, ctes)?;
                     names = new_names;
@@ -5572,13 +5560,7 @@ impl Session {
         let (mut names, mut types, mut cur_rows) =
             self.scan_table_factor(&from[0], None, &[], None, params, ctes)?;
         for join in joins {
-            let is_lateral = matches!(
-                &join.right,
-                TableFactor::Subquery { lateral: true, .. }
-                    | TableFactor::GenerateSeries { lateral: true, .. }
-                    | TableFactor::Unnest { lateral: true, .. }
-            );
-            if is_lateral {
+            if is_lateral(&join.right) {
                 let (nn, nt, nr) =
                     self.eval_lateral_join(&names, &types, &cur_rows, join, params, ctes)?;
                 names = nn;
@@ -7598,6 +7580,10 @@ fn scan_table_candidates(
             let (val, true) = key_bound(eval_expr(&key_expr, &env)?, &col.data_type)? else {
                 return Ok(Vec::new());
             };
+            // Nothing equals NULL.
+            if val.is_null() {
+                return Ok(Vec::new());
+            }
             if val.has_other_keys() {
                 *was_full_scan = true;
                 return all_rows(view, schema);
@@ -8272,6 +8258,22 @@ fn resolve_scan_order_by(order_by: &[OrderByExpr], projection: &[SelectItem]) ->
         .collect()
 }
 
+/// The value of a column of an enclosing query, from the innermost one that has it.
+fn outer_value(outer: &[OuterRow], qual: Option<&str>, col: &str) -> Option<Value> {
+    let matches = |(q, c): &(Option<String>, String)| {
+        c.eq_ignore_ascii_case(col)
+            && qual.is_none_or(|qual| q.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(qual)))
+    };
+    for row in outer.iter().rev() {
+        let mut found = (row.names.iter().zip(&row.values)).filter(|(name, _)| matches(name));
+        if let Some((_, value)) = found.next() {
+            // An ambiguous name is not resolved here.
+            return found.next().is_none().then(|| value.clone());
+        }
+    }
+    None
+}
+
 /// Substitute bound outer-scope column values into `expr` (leaving references to `schema`/`alias`
 /// untouched) so the physical planner can use indexes for correlated subqueries (`WHERE o.uid = u.id`).
 fn bind_outer_refs(
@@ -8283,39 +8285,15 @@ fn bind_outer_refs(
     if extract_col_for_scan(expr, schema, alias).is_some() {
         return expr.clone();
     }
-    let lookup_outer = |qual: Option<&str>, col: &str| -> Option<Value> {
-        for row in outer.iter().rev() {
-            let mut found = None;
-            let mut count = 0usize;
-            for ((t, c), v) in row.names.iter().zip(&row.values) {
-                let name_ok = c.eq_ignore_ascii_case(col);
-                let qual_ok = match qual {
-                    Some(q) => t.as_deref().is_some_and(|tn| tn.eq_ignore_ascii_case(q)),
-                    None => true,
-                };
-                if name_ok && qual_ok {
-                    found = Some(v.clone());
-                    count += 1;
-                }
-            }
-            if count == 1 {
-                return found;
-            }
-            if count > 1 {
-                return None;
-            }
-        }
-        None
-    };
     match expr {
-        Expr::Identifier(c) => lookup_outer(None, c)
-            .filter(|v| !v.is_null())
+        Expr::Identifier(c) => outer_value(outer, None, c)
             .map(Expr::Literal)
             .unwrap_or_else(|| expr.clone()),
-        Expr::CompoundIdent(parts) if parts.len() == 2 => lookup_outer(Some(&parts[0]), &parts[1])
-            .filter(|v| !v.is_null())
-            .map(Expr::Literal)
-            .unwrap_or_else(|| expr.clone()),
+        Expr::CompoundIdent(parts) if parts.len() == 2 => {
+            outer_value(outer, Some(&parts[0]), &parts[1])
+                .map(Expr::Literal)
+                .unwrap_or_else(|| expr.clone())
+        }
         Expr::Binary { left, op, right } => Expr::Binary {
             left: Box::new(bind_outer_refs(left, schema, alias, outer)),
             op: *op,
@@ -8647,6 +8625,15 @@ pub(crate) fn copy_ops(src: &WriteBatch, dst: &mut WriteBatch) {
             }
         }
     }
+}
+
+fn is_lateral(tf: &TableFactor) -> bool {
+    matches!(
+        tf,
+        TableFactor::Subquery { lateral: true, .. }
+            | TableFactor::GenerateSeries { lateral: true, .. }
+            | TableFactor::Unnest { lateral: true, .. }
+    )
 }
 
 fn resolve_equi_join_cols(
