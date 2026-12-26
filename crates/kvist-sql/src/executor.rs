@@ -10,12 +10,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use kvist_store::btree::sample_positions;
 use kvist_store::{
     AdvisoryKey, CommitId, DiffEntry, KeyRange, KvOp, KvistStore, ReadSet, ReadSnapshot,
-    RowLockGuard, StoreError, WalSyncFuture, WriteBatch, next_prefix,
+    RowLockGuard, Shorten, StoreError, ValueReader, WalSyncFuture, WriteBatch, next_prefix,
 };
 
 use crate::ast::*;
 use crate::catalog::*;
 use crate::catalog_lookup::CatalogLookup;
+use crate::columns::{RowColumnsView, RowFilter, UsedNames};
 use crate::commit::{Effects, LockSet, WriteSet, diff_key, merge_counters};
 use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
 use crate::error::{SqlError, SqlResult, describe_key};
@@ -37,7 +38,9 @@ use crate::planner::{
     plan_table_scan,
 };
 use crate::tsearch;
-use crate::types::{DataType, Value, encode_row, encode_sort_key, parse_as_of_timestamp_ms};
+use crate::types::{
+    Columns, DataType, Value, encode_row, encode_sort_key, parse_as_of_timestamp_ms,
+};
 use crate::typing::{
     check_assignable, common_type, comparable, series_type, static_type, undefined_operator,
     unify_or_fail,
@@ -319,6 +322,14 @@ impl TxState {
             && strip_db_namespace(key).first() != Some(&0x01)
     }
 
+    /// Remember a read of `key`, if this transaction tracks it.
+    fn record_key(&self, key: &[u8]) {
+        if self.track_reads || self.tracks_reads_of(key) {
+            self.read_keys.borrow_mut().insert(key.to_vec());
+        }
+    }
+
+    /// Remember a scan of `[start, end)`, if this transaction tracks it.
     fn record_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) {
         if self.track_reads
             || (self.isolation == IsolationLevel::Serializable
@@ -395,13 +406,18 @@ fn scan_with_overlay(
     start: Option<&[u8]>,
     end: Option<&[u8]>,
     limit: Option<usize>,
+    columns: Option<&Columns>,
 ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    let read_base = |limit| match columns {
+        Some(columns) => base.kv_range_columns(start, end, limit, columns),
+        None => base.kv_range_limit(start, end, limit),
+    };
     let pending = overlay_range(overlay, start, end).count();
     if pending == 0 {
-        return base.kv_range_limit(start, end, limit);
+        return read_base(limit);
     }
     // Each pending write hides at most one base entry.
-    let base_rows = base.kv_range_limit(start, end, limit.map(|l| l.saturating_add(pending)))?;
+    let base_rows = read_base(limit.map(|l| l.saturating_add(pending)))?;
     let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = base_rows.into_iter().collect();
     for (k, v) in overlay_range(overlay, start, end) {
         match v {
@@ -473,9 +489,7 @@ struct TxView<'a> {
 
 impl KvView for TxView<'_> {
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
-        if self.tx.track_reads || self.tx.tracks_reads_of(key) {
-            self.tx.read_keys.borrow_mut().insert(key.to_vec());
-        }
+        self.tx.record_key(key);
         if let Some(docs) = fts_docs_of_totals(key) {
             // Totals are only written on commit. Count what this transaction changed so far.
             let end = next_prefix(&docs);
@@ -511,7 +525,33 @@ impl KvView for TxView<'_> {
         limit: Option<usize>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
         self.tx.record_range(start, end);
-        scan_with_overlay(&*self.tx.snapshot, self.overlay, start, end, limit)
+        scan_with_overlay(&*self.tx.snapshot, self.overlay, start, end, limit, None)
+    }
+
+    fn kv_get_columns(&self, key: &[u8], columns: &Columns) -> SqlResult<Option<Vec<u8>>> {
+        self.tx.record_key(key);
+        match self.overlay.get(key) {
+            Some(written) => Ok(written.clone()),
+            None => self.tx.snapshot.kv_get_columns(key, columns),
+        }
+    }
+
+    fn kv_range_columns(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+        columns: &Columns,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.tx.record_range(start, end);
+        scan_with_overlay(
+            &*self.tx.snapshot,
+            self.overlay,
+            start,
+            end,
+            limit,
+            Some(columns),
+        )
     }
 
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
@@ -580,6 +620,26 @@ impl KvView for TrackingSnapshotView<'_> {
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         self.snap.kv_rough_size(start, end)
     }
+
+    fn kv_get_columns(&self, key: &[u8], columns: &Columns) -> SqlResult<Option<Vec<u8>>> {
+        if let Some(rs) = self.read_set.borrow_mut().as_mut() {
+            rs.record_key(key.to_vec());
+        }
+        self.snap.kv_get_columns(key, columns)
+    }
+
+    fn kv_range_columns(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+        columns: &Columns,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        if let Some(rs) = self.read_set.borrow_mut().as_mut() {
+            rs.record_range(start.map(Vec::from), end.map(Vec::from));
+        }
+        self.snap.kv_range_columns(start, end, limit, columns)
+    }
 }
 
 /// Read-write view that applies uncommitted `WriteBatch` ops immediately for intra-statement visibility.
@@ -640,7 +700,7 @@ impl KvView for OverlayView<'_> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        scan_with_overlay(self.base, &self.pending, start, end, limit)
+        scan_with_overlay(self.base, &self.pending, start, end, limit, None)
     }
 
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
@@ -795,6 +855,13 @@ pub struct Session {
     pending_locks: RefCell<PendingLocks>,
     /// The running query needs the `ctid` of every row to lock it.
     needs_ctid: Cell<bool>,
+    /// The running statement reads all columns, because it used one that was left out.
+    pub(crate) read_all_columns: Cell<bool>,
+    /// The running statement took or released a lock that it does not give back if it runs again.
+    changed_session_locks: Cell<bool>,
+    /// A column that scans leave out even though it is used, or `*`.
+    #[cfg(test)]
+    pub(crate) forget_column: Option<String>,
     /// Owner of this session's row locks and advisory locks.
     lock_owner: u64,
     used_sequences: RefCell<UsedSequences>,
@@ -971,6 +1038,10 @@ impl Session {
             in_subquery_cache: RefCell::default(),
             pending_locks: RefCell::default(),
             needs_ctid: Cell::new(false),
+            read_all_columns: Cell::new(false),
+            changed_session_locks: Cell::new(false),
+            #[cfg(test)]
+            forget_column: None,
             lock_owner: KvistStore::new_lock_owner(),
             used_sequences: RefCell::default(),
             inserting: Cell::default(),
@@ -1377,6 +1448,7 @@ impl Session {
         self.start_interrupt()?;
         let staged = self.tx.as_ref().map_or(0, |tx| tx.staged.len());
         let mut attempt = 0;
+        self.read_all_columns.set(false);
         let res = loop {
             attempt += 1;
             if attempt > 1 {
@@ -1385,6 +1457,7 @@ impl Session {
             self.subquery_cache.get_mut().clear();
             self.in_subquery_cache.get_mut().clear();
             self.retry.set(false);
+            self.changed_session_locks.set(false);
             self.needs_ctid.set(false);
             self.outer_scope.take();
             self.view_depth.set(0);
@@ -1395,6 +1468,12 @@ impl Session {
                 .and_then(|()| f(self));
             self.in_statement = false;
             self.keep_pending_locks(res.is_ok());
+            if matches!(res, Err(SqlError::ColumnNotRead)) && !self.read_all_columns.replace(true) {
+                self.report_missed_column();
+                if !self.changed_session_locks.get() {
+                    continue;
+                }
+            }
             if res.is_ok() || !self.retry.get() || attempt >= MAX_ATTEMPTS {
                 break res;
             }
@@ -1423,6 +1502,18 @@ impl Session {
             }
         }
         res
+    }
+
+    /// Tests fail here, so that no such bug stays unnoticed because the statement works anyway.
+    fn report_missed_column(&self) {
+        #[cfg(test)]
+        if self.forget_column.is_some() {
+            return;
+        }
+        if cfg!(debug_assertions) {
+            panic!("a scan left out a column that the statement uses");
+        }
+        tracing::warn!("a scan left out a column that the statement uses, reading all columns now");
     }
 
     /// Take back what the running statement added to the open transaction, except for row locks.
@@ -4863,6 +4954,11 @@ impl Session {
         let max_col = mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
         let pref = self.scope_physical_key(&row_prefix(schema.id));
         let decoder = RowDecoder::new(&schema);
+        #[cfg(test)]
+        if let Some(i) = (self.forget_column.as_ref()).and_then(|c| schema.col_index(c)) {
+            mask[i] = false;
+        }
+        let columns = Columns::new(mask.clone());
 
         if group_c.is_empty() {
             // Parallel Multi-Core Global Aggregation (TPC-H Q6!): lock-free B+Tree subtrees -> register accumulators!
@@ -4873,9 +4969,11 @@ impl Session {
             let where_ref = where_c.as_ref();
             let agg_args_ref = &agg_args_c;
             let mask_ref = &mask;
-            let scan_res = self.statement_snapshot()?.0.parallel_for_each_prefix(
+            let snapshot = self.statement_snapshot()?.0;
+            let scan_res = snapshot.parallel_for_each_prefix_shortened(
                 &pref,
-                || (vec![Value::Null; num_cols], init_states.clone()),
+                Some(&|row| columns.shorten(row)),
+                || (vec![Value::NotLoaded; num_cols], init_states.clone()),
                 |(scratch, states), _k, raw| {
                     interrupt.tick()?;
                     decoder.decode_into_mask(raw, mask_ref, max_col, scratch)?;
@@ -4962,10 +5060,12 @@ impl Session {
         let agg_args_ref = &agg_args_c;
         let mask_ref = &mask;
 
-        let scan_res = self.statement_snapshot()?.0.parallel_for_each_prefix(
+        let snapshot = self.statement_snapshot()?.0;
+        let scan_res = snapshot.parallel_for_each_prefix_shortened(
             &pref,
+            Some(&|row| columns.shorten(row)),
             || LocalGroupAcc {
-                scratch: vec![Value::Null; num_cols],
+                scratch: vec![Value::NotLoaded; num_cols],
                 gkey_vals: Vec::with_capacity(group_ref.len()),
                 small: Vec::new(),
                 big: None,
@@ -5142,6 +5242,7 @@ impl Session {
     fn try_streaming_filtered_scan(
         &self,
         tf: &TableFactor,
+        used: Option<&UsedNames<'_>>,
         conjuncts: &[&Expr],
         used_conjuncts: &mut [bool],
         params: &[Value],
@@ -5200,14 +5301,22 @@ impl Session {
         let interrupt = &*self.interrupt;
         let decoder = RowDecoder::new(&schema);
         let pref = self.scope_physical_key(&row_prefix(schema.id));
+        let columns = used.and_then(|u| u.columns_of(&qual, &schema));
+        let shorten = (columns.as_ref()).map(|c| |row: &mut ValueReader<'_>| c.shorten(row));
+        let shorten = shorten.as_ref().map(|s| s as &Shorten<'_>);
+        let decode = |raw: &[u8]| match &columns {
+            Some(c) => decoder.decode_columns(raw, c),
+            None => decoder.decode(raw),
+        };
         let mut out_rows: Vec<Vec<Value>> = Vec::new();
         if local_preds.is_empty() {
-            let res = self.statement_snapshot()?.0.parallel_for_each_prefix(
+            let res = (self.statement_snapshot()?.0).parallel_for_each_prefix_shortened(
                 &pref,
+                shorten,
                 Vec::new,
                 |buf, _k, raw| {
                     interrupt.tick()?;
-                    buf.push(decoder.decode(raw)?);
+                    buf.push(decode(raw)?);
                     Ok::<bool, SqlError>(true)
                 },
             );
@@ -5230,14 +5339,15 @@ impl Session {
             let max_col = pred_mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
             let pred_mask_ref = &pred_mask;
             let preds_ref = &local_preds;
-            let res = self.statement_snapshot()?.0.parallel_for_each_prefix(
+            let res = (self.statement_snapshot()?.0).parallel_for_each_prefix_shortened(
                 &pref,
-                || (vec![Value::Null; num_cols], Vec::new()),
+                shorten,
+                || (vec![Value::NotLoaded; num_cols], Vec::new()),
                 |(scratch, buf), _k, raw| {
                     interrupt.tick()?;
                     decoder.decode_into_mask(raw, pred_mask_ref, max_col, scratch)?;
                     if matches_all(preds_ref, scratch)? {
-                        buf.push(decoder.decode(raw)?);
+                        buf.push(decode(raw)?);
                     }
                     Ok::<bool, SqlError>(true)
                 },
@@ -5280,6 +5390,7 @@ impl Session {
         if !has_outer
             && has_aggs_early
             && outer_aggs.is_empty()
+            && !self.read_all_columns.get()
             && let Some(fast) = self.try_streaming_single_table_agg(sel, params, ctes)?
         {
             return Ok(fast);
@@ -5296,6 +5407,11 @@ impl Session {
         let (col_bindings, col_types, mut rows) = if sel.from.is_empty() {
             (Vec::new(), Vec::new(), vec![Vec::new()])
         } else {
+            let used =
+                (!self.read_all_columns.get()).then(|| UsedNames::of(sel, order_by, &outer_aggs));
+            #[cfg(test)]
+            let used = used.map(|u| u.without(self.forget_column.as_deref()));
+            let used = used.as_ref();
             let can_use_where_hint = sel.joins.is_empty();
             let can_use_order_limit_hint = sel.joins.is_empty() && sel.group_by.is_empty();
             // These need every matching row before LIMIT applies to their output.
@@ -5323,6 +5439,7 @@ impl Session {
             let (mut names, mut types, mut cur_rows) = if can_pushdown_left
                 && let Some(fast_l) = self.try_streaming_filtered_scan(
                     &sel.from[0],
+                    used,
                     &conjuncts,
                     &mut used_conjuncts,
                     params,
@@ -5332,6 +5449,7 @@ impl Session {
             } else {
                 self.scan_table_factor(
                     &sel.from[0],
+                    used,
                     if can_use_where_hint {
                         sel.where_clause.as_ref()
                     } else {
@@ -5358,6 +5476,7 @@ impl Session {
                 for join in &sel.joins[..commas] {
                     tables.push(self.scan_table_factor(
                         &join.right,
+                        used,
                         None,
                         &[],
                         None,
@@ -5397,6 +5516,7 @@ impl Session {
                     && join.using.is_empty()
                     && let Some(fast_r) = self.try_streaming_filtered_scan(
                         &join.right,
+                        used,
                         &conjuncts,
                         &mut used_conjuncts,
                         params,
@@ -5404,7 +5524,7 @@ impl Session {
                     )? {
                     fast_r
                 } else {
-                    self.scan_table_factor(&join.right, None, &[], None, params, ctes)?
+                    self.scan_table_factor(&join.right, used, None, &[], None, params, ctes)?
                 };
                 // For comma joins (Cross) and Inner joins with no later RIGHT/FULL join, extract
                 // WHERE equi-join predicates (`a.k = b.k`) into the hash join for O(N+M) speed!
@@ -5425,7 +5545,7 @@ impl Session {
                             && let Some((l, r)) =
                                 resolve_equi_join_cols(&names, &rnames, left, right)
                         {
-                            let keys = JoinKeys::for_columns(&cur_rows, l, &rrows, r);
+                            let keys = JoinKeys::for_columns(&cur_rows, l, &rrows, r)?;
                             extra_keys.push((l, r, keys));
                             used_conjuncts[ci] = true;
                         }
@@ -5627,7 +5747,7 @@ impl Session {
                     && let Some((l, r)) = resolve_equi_join_cols(&names, &rnames, left, right)
                 {
                     if !keys.iter().any(|k| (k.0, k.1) == (l, r)) {
-                        keys.push((l, r, JoinKeys::for_columns(&cur_rows, l, &rrows, r)));
+                        keys.push((l, r, JoinKeys::for_columns(&cur_rows, l, &rrows, r)?));
                     }
                 } else {
                     residual_on.push(c);
@@ -5716,7 +5836,7 @@ impl Session {
             return Ok((Vec::new(), Vec::new(), vec![Vec::new()]));
         }
         let (mut names, mut types, mut cur_rows) =
-            self.scan_table_factor(&from[0], None, &[], None, params, ctes)?;
+            self.scan_table_factor(&from[0], None, None, &[], None, params, ctes)?;
         for join in joins {
             let is_lateral = matches!(
                 &join.right,
@@ -5732,7 +5852,7 @@ impl Session {
                 cur_rows = nr;
                 continue;
             }
-            let right = self.scan_table_factor(&join.right, None, &[], None, params, ctes)?;
+            let right = self.scan_table_factor(&join.right, None, None, &[], None, params, ctes)?;
             (names, types, cur_rows) =
                 self.apply_join((names, types, cur_rows), right, join, params, ctes)?;
         }
@@ -5784,7 +5904,7 @@ impl Session {
                 types: left_types.to_vec(),
             };
             let rres = self.with_outer_row(&outer, row, || {
-                self.scan_table_factor(&join.right, None, &[], None, params, ctes)
+                self.scan_table_factor(&join.right, None, None, &[], None, params, ctes)
             });
             let (_, _, rrows) = rres?;
             let mut matched = false;
@@ -5825,6 +5945,8 @@ impl Session {
     fn scan_table_factor(
         &self,
         tf: &TableFactor,
+        // Leaves out the columns of a table that are not used. `None` reads all of them.
+        used: Option<&UsedNames<'_>>,
         where_clause: Option<&Expr>,
         order_by: &[OrderByExpr],
         limit_hint: Option<usize>,
@@ -6078,12 +6200,25 @@ impl Session {
                     };
                     order_by.iter().map(bind).collect()
                 });
+                let effective_where = bound_where.as_ref().or(where_clause);
+                let mut columns = used.and_then(|u| u.columns_of(&qual, &tbl));
+                if let Some(filter) = (effective_where.filter(|_| used.is_some()))
+                    .and_then(|w| RowFilter::new(w, &tbl, &names, params))
+                {
+                    let all = || Columns::new(vec![true; tbl.columns.len()]);
+                    columns = Some(columns.unwrap_or_else(all).with_filter(filter));
+                }
+                let columns_view = columns.map(|c| RowColumnsView::new(&scoped_view, &tbl, c));
+                let row_view: &dyn KvView = match &columns_view {
+                    Some(v) => v,
+                    None => &scoped_view,
+                };
                 let mut was_full_scan = false;
                 let scanned = scan_table_candidates(
-                    &scoped_view,
+                    row_view,
                     &tbl,
                     alias.as_deref(),
-                    bound_where.as_ref().or(where_clause),
+                    effective_where,
                     bound_order_by.as_deref().unwrap_or(order_by),
                     limit_hint,
                     params,
@@ -6303,7 +6438,7 @@ impl Session {
             if a.0 == b.0 {
                 continue;
             }
-            let keys = JoinKeys::for_columns(&tables[a.0].2, a.1, &tables[b.0].2, b.1);
+            let keys = JoinKeys::for_columns(&tables[a.0].2, a.1, &tables[b.0].2, b.1)?;
             equal.push((a, b, keys));
             used[i] = true;
         }
@@ -6966,6 +7101,7 @@ impl Session {
                     }
 
                     "pg_advisory_unlock_all" => {
+                        self.changed_session_locks.set(true);
                         self.store.advisory_unlock_all(self.lock_owner);
                         Ok(Value::Text(String::new()))
                     }
@@ -6980,6 +7116,9 @@ impl Session {
                         let name = name.to_ascii_lowercase();
                         let for_tx = name.contains("_xact_");
                         let owner = self.lock_owner;
+                        if !for_tx {
+                            self.changed_session_locks.set(true);
+                        }
                         Ok(match name.as_str() {
                             "pg_advisory_unlock" => {
                                 Value::Bool(self.store.advisory_unlock(&key, owner))
@@ -7834,14 +7973,16 @@ impl Session {
             for item in projection {
                 match item {
                     SelectItem::Wildcard => {
-                        prow.extend(star.iter().map(|&i| r[i].clone()));
+                        for &i in &star {
+                            prow.push(r[i].loaded()?.clone());
+                        }
                     }
                     SelectItem::QualifiedWildcard(q) => {
                         for (i, (tbl, cname)) in col_bindings.iter().enumerate() {
                             if cname != "ctid"
                                 && tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(q))
                             {
-                                prow.push(r[i].clone());
+                                prow.push(r[i].loaded()?.clone());
                             }
                         }
                     }
@@ -8751,11 +8892,11 @@ fn bind_outer_refs(
     };
     match expr {
         Expr::Identifier(c) => lookup_outer(None, c)
-            .filter(|v| !v.is_null())
+            .filter(|v| !v.is_null() && v.loaded().is_ok())
             .map(Expr::Literal)
             .unwrap_or_else(|| expr.clone()),
         Expr::CompoundIdent(parts) if parts.len() == 2 => lookup_outer(Some(&parts[0]), &parts[1])
-            .filter(|v| !v.is_null())
+            .filter(|v| !v.is_null() && v.loaded().is_ok())
             .map(Expr::Literal)
             .unwrap_or_else(|| expr.clone()),
         Expr::Binary { left, op, right } => Expr::Binary {
