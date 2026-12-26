@@ -719,6 +719,8 @@ pub struct Session {
     param_types: RefCell<Vec<Option<DataType>>>,
     /// Row locks of the running autocommit statement, kept across retries.
     statement_locks: LockSet,
+    /// The same for `run_atomic_stmt`, see [`Locker::earlier`].
+    earlier_locks: RefCell<LockSet>,
     /// The running statement lost a race and must be run again on a newer snapshot.
     retry: Cell<bool>,
     /// Views currently being expanded.
@@ -901,6 +903,7 @@ impl Session {
             statement: RefCell::default(),
             param_types: RefCell::default(),
             statement_locks: LockSet::default(),
+            earlier_locks: RefCell::default(),
             retry: Cell::new(false),
             view_depth: Cell::new(0),
             subquery_cache: RefCell::default(),
@@ -1345,6 +1348,7 @@ impl Session {
             sp.undo.record(done.replaced);
         }
         self.statement_locks.clear();
+        self.earlier_locks.get_mut().clear();
         if self.tx.is_none() {
             // Without a transaction block, the statement is the transaction.
             self.store.advisory_unlock_xact(self.lock_owner, &[]);
@@ -1412,6 +1416,7 @@ impl Session {
             branch_id: self.branch_id.unwrap_or(0),
             owner: self.lock_owner,
             interrupt: &self.interrupt,
+            earlier: &self.earlier_locks,
         }
     }
 
@@ -1581,6 +1586,9 @@ impl Session {
         let writes = match stmt {
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => true,
             Statement::Query(q) => q.with.iter().any(|c| !matches!(c.body, CteBody::Query(_))),
+            Statement::Explain { analyze, inner } => {
+                return *analyze && self.needs_transaction(inner);
+            }
             _ => false,
         };
         writes && self.default_isolation_level() == IsolationLevel::Serializable
@@ -1843,10 +1851,11 @@ impl Session {
     }
 
     /// Commit everything `tx` staged, unless a concurrent commit got in the way. With `cat_ver`,
-    /// any change of a schema since then counts. Returns what to wait for, if anything.
+    /// any change of a schema since then counts. Returns what to wait for, if anything. `tx` keeps
+    /// its row locks if it could not commit.
     fn commit_state(
         &mut self,
-        mut tx: TxState,
+        tx: &mut TxState,
         message: &str,
         cat_ver: Option<u64>,
     ) -> SqlResult<Option<WalSyncFuture>> {
@@ -1874,7 +1883,7 @@ impl Session {
         }
         // Detects Write-Write (G0/P4) AND Read-Write anti-dependencies (G2-item) atomically with
         // the commit itself.
-        let (commit, staged) = self.store.stage_commit(
+        let committed = self.store.stage_commit(
             wb,
             |head, ops| {
                 if cat_ver.is_some_and(|v| v != self.store.catalog_version()) {
@@ -1896,7 +1905,9 @@ impl Session {
                 merge_counters(head, ops)
             },
             || locks.clear(),
-        )?;
+        );
+        tx.held_locks = locks;
+        let (commit, staged) = committed?;
         self.used_sequences.get_mut().unsaved.clear();
         self.last_commit_id = Some(commit);
         Ok(Some(staged))
@@ -1926,15 +1937,23 @@ impl Session {
         ));
         let res = f(self);
         self.keep_pending_locks(res.is_ok());
-        let Some(tx) = self.tx.take() else {
+        let Some(mut tx) = self.tx.take() else {
             return Err(SqlError::internal("statement lost its transaction"));
         };
-        let out = res?;
-        let cat_ver = Some(tx.cat_ver);
-        let staged = (self.commit_state(tx, message, cat_ver)).inspect_err(|e| {
-            // Nothing was committed, so the whole statement can run again.
-            self.retry.set(e.sqlstate() == "40001");
-        })?;
+        let res = res.and_then(|out| {
+            self.earlier_locks.get_mut().clear();
+            let cat_ver = Some(tx.cat_ver);
+            let staged = (self.commit_state(&mut tx, message, cat_ver)).inspect_err(|e| {
+                // Nothing was committed, so the whole statement can run again.
+                self.retry.set(e.sqlstate() == "40001");
+            })?;
+            Ok((out, staged))
+        });
+        if res.is_err() && self.retry.get() && self.in_statement {
+            // Without its place in the queue, the next attempt would lose to everyone waiting.
+            self.earlier_locks.get_mut().extend(tx.held_locks);
+        }
+        let (out, staged) = res?;
         if let Some(staged) = staged {
             staged.wait()?;
         }
@@ -2527,6 +2546,7 @@ impl Session {
                 branch_id: self.branch_id.unwrap_or(0),
                 owner: self.lock_owner,
                 interrupt: &self.interrupt,
+                earlier: &self.earlier_locks,
             };
             ws.lock(&locker, &mut tx.held_locks)?;
             let head = self.store.read_branch(&self.branch)?;
@@ -3235,6 +3255,7 @@ impl Session {
                     branch_id: self.branch_id.unwrap_or(0),
                     owner: self.lock_owner,
                     interrupt: &self.interrupt,
+                    earlier: &self.earlier_locks,
                 };
                 let guard = locker.lock(&lock_key)?;
                 tx.held_locks.insert(lock_key, guard);
