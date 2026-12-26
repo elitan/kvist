@@ -96,6 +96,24 @@ SELECT * FROM greetings(5);
 
 Overloads, default and named arguments, `OUT`, `VARIADIC`, `STRICT` and `SETOF` work. `SECURITY DEFINER` changes nothing, as every connection to a branch can do everything on it. A function that returns `TRIGGER` is for [triggers](#triggers).
 
+A `CHECK` can call any function. Generated columns and indexes need functions that are `IMMUTABLE`:
+
+```sql
+CREATE FUNCTION slug(title TEXT) RETURNS TEXT LANGUAGE sql IMMUTABLE
+AS $$ SELECT lower(regexp_replace(title, '\W+', '-', 'g')) $$;
+
+CREATE TABLE posts (
+  id INT PRIMARY KEY,
+  title TEXT CHECK (slug(title) <> ''),
+  slug TEXT GENERATED ALWAYS AS (slug(title)) STORED
+);
+CREATE UNIQUE INDEX posts_slug ON posts (slug(title));
+
+SELECT * FROM posts WHERE slug(title) = 'hello-world'; -- uses the index
+```
+
+`DROP FUNCTION` fails while a table needs the function. With `CASCADE`, it also drops those constraints, generated columns and indexes. As in PostgreSQL, `CREATE OR REPLACE FUNCTION` does not compute stored values and index entries again.
+
 ## Triggers
 
 `CREATE TRIGGER` works like in PostgreSQL. Triggers are part of a branch, like their table.

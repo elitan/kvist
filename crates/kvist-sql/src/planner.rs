@@ -15,12 +15,13 @@
 use crate::ast::{
     BinaryOp, Expr, IndexMethod, OrderByExpr, Query, SelectStmt, SetExpr, TableFactor,
 };
+use crate::builtins::is_builtin;
 use crate::catalog::{IndexSchema, KvView, TableSchema, format_expr_sql};
 use crate::error::SqlResult;
 use crate::eval::RowEnv;
-use crate::executor::{explain_hints, plan_ordered_scan};
+use crate::executor::{explain_hints, for_each_child, plan_ordered_scan};
 use crate::interrupt::Interrupt;
-use crate::key_lookup::{KeyLookup, find_key_lookup};
+use crate::key_lookup::{KeyLookup, find_key_lookup, has_one_key_per_value};
 use crate::multimodal::VectorMetric;
 use crate::trgm;
 use crate::tsearch;
@@ -327,6 +328,25 @@ fn plan_by_rules(
                     index_name: idx.name.clone(),
                     index_id: idx.id,
                     key_expr: (*val_expr).clone(),
+                };
+            }
+        }
+    }
+
+    // 4b. The same for an index whose first key is an expression, like `lower(email)`
+    if let Some(w) = where_clause {
+        for idx in &schema.indexes {
+            if idx.method == IndexMethod::BTree
+                && idx.where_clause.is_none()
+                && idx.is_expression_index()
+                && idx.leading_type(schema).is_some_and(has_one_key_per_value)
+                && let Some(key_expr) = find_expression_key(w, idx, schema, alias)
+            {
+                return ScanPlan::IndexScan {
+                    table: schema.name.clone(),
+                    index_name: idx.name.clone(),
+                    index_id: idx.id,
+                    key_expr: key_expr.clone(),
                 };
             }
         }
@@ -646,6 +666,29 @@ fn find_text_query<'a>(
     }
 }
 
+/// What the first expression of `idx` has to be equal to for `expr` to be true.
+fn find_expression_key<'a>(
+    expr: &'a Expr,
+    idx: &IndexSchema,
+    schema: &TableSchema,
+    alias: Option<&str>,
+) -> Option<&'a Expr> {
+    let Expr::Binary { left, op, right } = expr else {
+        return None;
+    };
+    let find = |e| find_expression_key(e, idx, schema, alias);
+    match op {
+        BinaryOp::And => find(left).or_else(|| find(right)),
+        BinaryOp::Eq => [(left, right), (right, left)]
+            .into_iter()
+            .find(|(key, value)| {
+                is_const_or_param(value) && is_index_key(key, idx, 0, schema, alias)
+            })
+            .map(|(_, value)| &**value),
+        _ => None,
+    }
+}
+
 /// A condition that must hold for `expr` to be true and that trigrams help to check: the operator,
 /// and what it compares the column or expression at `position` with.
 fn find_trigram_query<'a>(
@@ -696,12 +739,24 @@ fn is_index_key(
             let sql = |e: &Expr| {
                 Some(format_expr_sql(&simplify(e, schema, alias))).filter(|s| !s.contains("..."))
             };
-            sql(expr).is_some_and(|s| Some(s) == sql(indexed))
+            // The SQL leaves out the schema `public`, but `f` may be a function in another one.
+            called_functions(expr) == called_functions(indexed)
+                && sql(expr).is_some_and(|s| Some(s) == sql(indexed))
         }
         (None, Some(column)) => extract_col_for_scan(expr, schema, alias)
             .is_some_and(|name| schema.col_index(name) == Some(*column)),
         _ => false,
     }
+}
+
+/// The names of the functions in `expr` that are not built in.
+fn called_functions(expr: &Expr) -> Vec<&str> {
+    let mut names = match expr {
+        Expr::Function { name, .. } if !is_builtin(name) => vec![name.as_str()],
+        _ => Vec::new(),
+    };
+    for_each_child(expr, &mut |e| names.extend(called_functions(e)));
+    names
 }
 
 /// Whether an index expression always gives a `tsvector`.
@@ -772,10 +827,17 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
     }
 }
 
+/// What `EXPLAIN` needs to know about tables.
+pub struct ExplainTables<'a> {
+    pub find: &'a dyn Fn(&str) -> Option<TableSchema>,
+    /// The `WHERE` that a scan of a table gets, which goes by a name.
+    pub condition: &'a dyn Fn(&TableSchema, &str, &Expr) -> Expr,
+}
+
 /// Produce human-readable EXPLAIN lines for a query.
 pub fn format_explain_query(
     query: &Query,
-    lookup_table: &dyn Fn(&str) -> Option<TableSchema>,
+    tables: &ExplainTables<'_>,
     planning: &Planning<'_>,
 ) -> SqlResult<Vec<String>> {
     let mut lines = Vec::new();
@@ -796,14 +858,14 @@ pub fn format_explain_query(
             format_explain_select(
                 sel,
                 explain_hints(&query.body, &query.order_by, wanted),
-                lookup_table,
+                tables,
                 planning,
                 &mut lines,
                 1,
             )?;
         }
         SetExpr::Query(q) => {
-            for line in format_explain_query(q, lookup_table, planning)? {
+            for line in format_explain_query(q, tables, planning)? {
                 lines.push(format!("  {line}"));
             }
         }
@@ -826,7 +888,7 @@ pub fn format_explain_query(
 fn format_explain_select(
     sel: &SelectStmt,
     (order_by, lim_hint): (Vec<OrderByExpr>, Option<usize>),
-    lookup_table: &dyn Fn(&str) -> Option<TableSchema>,
+    tables: &ExplainTables<'_>,
     planning: &Planning<'_>,
     lines: &mut Vec<String>,
     indent: usize,
@@ -862,8 +924,11 @@ fn format_explain_select(
             TableFactor::Table {
                 name, alias, as_of, ..
             } => {
-                let mut desc = if let Some(schema) = lookup_table(name) {
-                    let (alias, wc) = (alias.as_deref(), sel.where_clause.as_ref());
+                let mut desc = if let Some(schema) = (tables.find)(name) {
+                    let alias = alias.as_deref();
+                    let condition = |wc| (tables.condition)(&schema, alias.unwrap_or(name), wc);
+                    let wc = sel.where_clause.as_ref().map(condition);
+                    let wc = wc.as_ref();
                     let base = plan_table_scan(planning, &schema, alias, wc, &order_by, lim_hint)?;
                     plan_ordered_scan(&schema, alias, wc, &order_by, lim_hint, &base)
                         .map_or_else(|| base.describe(), |scan| scan.describe())

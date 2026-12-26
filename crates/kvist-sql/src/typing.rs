@@ -50,19 +50,6 @@ pub(crate) trait UserFunctions {
     ) -> Vec<Option<DataType>>;
 }
 
-/// For places that can only use built-in functions.
-pub(crate) struct NoFunctions;
-
-impl UserFunctions for NoFunctions {
-    fn result_type(&self, _: &str, _: &[Expr], _: &[Option<DataType>]) -> Option<DataType> {
-        None
-    }
-
-    fn argument_types(&self, _: &str, _: &[Expr], _: &[Option<DataType>]) -> Vec<Option<DataType>> {
-        Vec::new()
-    }
-}
-
 impl TypeEnv<'_> {
     fn column(&self, qualifier: Option<&str>, name: &str) -> Option<DataType> {
         let position = |names: &[(Option<String>, String)]| {
@@ -580,6 +567,8 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "ltrim"
         | "rtrim"
         | "replace"
+        | "regexp_replace"
+        | "md5"
         | "substring"
         | "substr"
         | "left"

@@ -566,7 +566,7 @@ pub(super) fn rename_text(value: &mut Value, from: &str, to: &str) {
 }
 
 /// The expressions of a table that are about its rows.
-fn row_exprs(schema: &mut TableSchema) -> impl Iterator<Item = &mut Expr> {
+pub(super) fn row_exprs(schema: &mut TableSchema) -> impl Iterator<Item = &mut Expr> {
     let generated = (schema.columns.iter_mut()).filter_map(|c| c.generated_expr.as_mut());
     let indexes = (schema.indexes.iter_mut())
         .flat_map(|i| i.expressions.iter_mut().chain(&mut i.where_clause));

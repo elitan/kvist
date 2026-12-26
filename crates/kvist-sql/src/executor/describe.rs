@@ -27,7 +27,7 @@ pub(super) enum TableExpr<'a> {
     Check,
     Default(&'a ColumnDef),
     Generated(&'a ColumnDef),
-    Index,
+    Index(IndexMethod),
     IndexPredicate,
 }
 
@@ -1339,7 +1339,7 @@ impl Session {
             TableExpr::Check => "check constraints",
             TableExpr::Default(_) => "DEFAULT expressions",
             TableExpr::Generated(_) => "column generation expressions",
-            TableExpr::Index => "index expressions",
+            TableExpr::Index(_) => "index expressions",
             TableExpr::IndexPredicate => "index predicates",
         };
         if has_real_subquery(expr) {
@@ -1349,21 +1349,10 @@ impl Session {
                 "cannot use subquery in {what}"
             )));
         }
-        // An index on a function that is not there is accepted, but no query uses it.
-        let has_user_call = functions::has_user_call(expr);
-        let is_unknown = has_user_call
-            && matches!(place, TableExpr::Index)
-            && self.check_functions(expr).is_err();
-        if has_user_call && !is_unknown && !matches!(place, TableExpr::Default(_)) {
-            return Err(SqlError::feature_not_supported(format!(
-                "cannot use functions made with CREATE FUNCTION in {what}"
-            )));
-        }
-        if contains_subquery(expr)
-            && !is_unknown
+        if uses_session(expr)
             && matches!(
                 place,
-                TableExpr::Check | TableExpr::Index | TableExpr::IndexPredicate
+                TableExpr::Check | TableExpr::Index(_) | TableExpr::IndexPredicate
             )
         {
             return Err(SqlError::feature_not_supported(format!(
@@ -1396,7 +1385,7 @@ impl Session {
         match place {
             TableExpr::Check => resolve_condition(&mut expr, &env, "CHECK"),
             TableExpr::IndexPredicate => resolve_condition(&mut expr, &env, "WHERE"),
-            TableExpr::Index => resolve(&mut expr, &env).map(|t| ty = t),
+            TableExpr::Index(_) => resolve(&mut expr, &env).map(|t| ty = t),
             TableExpr::Default(col) | TableExpr::Generated(col) => {
                 resolve_assigned(&mut expr, &env, &col.data_type, &col.name).map_err(|e| {
                     if e.sqlstate() != "42804" {
@@ -1413,19 +1402,37 @@ impl Session {
             }
         }?;
         // Only now `%` between texts differs from the one between numbers.
+        let mut is_immutable =
+            !crate::trgm::uses_limits(&expr) && !crate::time_zone::uses_today(&expr, &env);
+        if !matches!(place, TableExpr::Default(_)) {
+            let mut returns_set = false;
+            let found = self.for_each_call(&mut expr, &env, &mut |_, function| {
+                returns_set |= function.returns_set();
+                is_immutable &= function.options.volatility == Volatility::Immutable;
+            });
+            // A GIN index on a function that is not there is accepted, but no query uses it.
+            if !matches!(place, TableExpr::Index(IndexMethod::Gin)) {
+                found?;
+            }
+            if returns_set {
+                return Err(SqlError::feature_not_supported(format!(
+                    "set-returning functions are not allowed in {what}"
+                )));
+            }
+        }
         let message = match place {
             TableExpr::Generated(_) => "generation expression is not immutable",
-            TableExpr::Index => "functions in index expression must be marked IMMUTABLE",
+            TableExpr::Index(_) => "functions in index expression must be marked IMMUTABLE",
             TableExpr::IndexPredicate => "functions in index predicate must be marked IMMUTABLE",
             TableExpr::Check | TableExpr::Default(_) => return Ok(ty),
         };
-        if crate::trgm::uses_limits(&expr) || crate::time_zone::uses_today(&expr, &env) {
-            return Err(SqlError::Pg {
-                code: "42P17",
-                message: message.into(),
-            });
+        if is_immutable {
+            return Ok(ty);
         }
-        Ok(ty)
+        Err(SqlError::Pg {
+            code: "42P17",
+            message: message.into(),
+        })
     }
 
     /// Check the `WHEN` of a trigger, which has the columns of `old` and `new`.

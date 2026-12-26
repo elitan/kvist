@@ -7,6 +7,7 @@ use serde_json::Value as Json;
 use super::columns::enum_name;
 use super::describe::TableExpr;
 use super::enums::rename_text;
+use super::enums::row_exprs;
 use crate::eval::pg_quote_ident;
 use crate::extensions::list_extensions;
 use crate::foreign_keys::{has_unique_key, referenced_columns, resolve_new_key};
@@ -412,7 +413,7 @@ impl Session {
         for check in &schema.check_constraints {
             self.check_table_expr(check, TableExpr::Check, &schema)?;
         }
-        self.order_enums_in(&mut schema)?;
+        self.settle_exprs_in(&mut schema)?;
         let fks = std::mem::take(&mut schema.foreign_keys);
         schema.foreign_keys = self.resolve_new_keys(&schema, fks, &mut effects)?;
         save_table_to_batch(&mut wb, &schema)?;
@@ -498,10 +499,10 @@ impl Session {
             self.with_view(|v| resolve_new_key(v, schema, fk))?;
             let is_generated = |c: &usize| schema.columns[*c].generated_expr.is_some();
             if fk.columns.iter().any(is_generated) {
-                use ForeignKeyAction::{Cascade, SetNull};
+                use ForeignKeyAction::{Cascade, SetDefault, SetNull};
                 let action = match (fk.on_update, fk.on_delete) {
-                    (Cascade | SetNull, _) => Some("UPDATE"),
-                    (_, SetNull) => Some("DELETE"),
+                    (Cascade | SetNull | SetDefault, _) => Some("UPDATE"),
+                    (_, SetNull | SetDefault) => Some("DELETE"),
                     _ => None,
                 };
                 if let Some(action) = action {
@@ -993,7 +994,7 @@ impl Session {
         let mut rows = self.table_rows(schema)?;
         schema.columns.push(col);
         self.check_new_column(schema, c)?;
-        self.order_enums_in(schema)?;
+        self.settle_exprs_in(schema)?;
         new.add_column(c, &schema.columns[c])?;
 
         let sequence = match schema.columns[c].auto_increment {
@@ -1008,7 +1009,7 @@ impl Session {
                 None => self.default_value(col, params)?,
             });
         }
-        compute_generated(schema, rows.iter_mut().map(|(_, r)| r), &self.branch)?;
+        compute_generated(self, schema, rows.iter_mut().map(|(_, r)| r))?;
         let is_primary = col.primary_key;
         for (_, row) in &rows {
             if !col.nullable && row[c].is_null() {
@@ -1059,10 +1060,10 @@ impl Session {
         let (names, mut checks): (Vec<_>, Vec<_>) = new.checks.into_iter().unzip();
         for check in &mut checks {
             self.check_table_expr(check, TableExpr::Check, schema)?;
-            self.order_enums(schema, check)?;
+            self.settle_expr(schema, check)?;
         }
         for (_, row) in rows {
-            if let Some(i) = failed_check(schema, &checks, row, &[], &self.branch)? {
+            if let Some(i) = failed_check(self, schema, &checks, row, &[])? {
                 return Err(SqlError::Pg {
                     code: "23514",
                     message: format!(
@@ -1111,8 +1112,8 @@ impl Session {
             let mut seen = HashSet::new();
             for (rk, row) in rows {
                 self.interrupt.tick()?;
-                if unique_prefix(schema, &idx, row)?.is_some_and(|p| !seen.insert(p)) {
-                    let key = describe_index_key(schema, &idx, row)?;
+                if unique_prefix(self, schema, &idx, row)?.is_some_and(|p| !seen.insert(p)) {
+                    let key = describe_index_key(self, schema, &idx, row)?;
                     return Err(SqlError::Pg {
                         code: "23505",
                         message: format!("could not create unique index \"{}\"", idx.name),
@@ -1121,7 +1122,7 @@ impl Session {
                     .on_constraint(schema, &idx.name));
                 }
                 let mut step = WriteBatch::new(&self.branch);
-                insert_single_index_entry(&ov, &mut step, schema, &idx, rk, row)?;
+                insert_single_index_entry(self, &ov, &mut step, schema, &idx, rk, row)?;
                 if idx.method == IndexMethod::Hnsw {
                     ov.apply_batch(&step);
                 }
@@ -1172,10 +1173,10 @@ impl Session {
                     .with_detail(format!("Key {key} is duplicated."))
                     .on_constraint(schema, &name));
                 }
-                reject_conflict(&ov, schema, &rk, &row, &mut effects)?;
+                reject_conflict(self, &ov, schema, &rk, &row, &mut effects)?;
                 let mut step = WriteBatch::new(&self.branch);
                 step.put(rk.clone(), encode_row(&row));
-                insert_all_indexes(&ov, &mut step, schema, &rk, &row)?;
+                insert_all_indexes(self, &ov, &mut step, schema, &rk, &row)?;
                 ov.apply_batch(&step);
                 copy_ops(&step, wb);
                 out.push((rk, row));
@@ -1313,7 +1314,10 @@ impl Session {
         schema.columns.remove(c);
         for i in (schema.primary_key.iter_mut())
             .chain(schema.unique_constraints.iter_mut().flatten())
-            .chain(schema.foreign_keys.iter_mut().flat_map(|f| &mut f.columns))
+            .chain(
+                (schema.foreign_keys.iter_mut())
+                    .flat_map(|f| f.columns.iter_mut().chain(&mut f.on_delete_columns)),
+            )
             .chain(schema.indexes.iter_mut().flat_map(|i| &mut i.columns))
         {
             if *i > c {
@@ -1508,13 +1512,48 @@ impl Session {
         Ok(())
     }
 
+    /// Check the expressions and the predicate of an index. Returns the types of the expressions, but
+    /// not for those like `now()` whose entries may be out of date: nothing must look them up.
+    fn check_index_exprs(
+        &self,
+        schema: &TableSchema,
+        idx: &IndexSchema,
+    ) -> SqlResult<Vec<Option<DataType>>> {
+        if let Some(e) = &idx.where_clause {
+            self.check_table_expr(e, TableExpr::IndexPredicate, schema)?;
+        }
+        (idx.expressions.iter())
+            .map(|e| {
+                let ty = self.check_table_expr(e, TableExpr::Index(idx.method), schema)?;
+                Ok(ty.filter(|_| find_mutable_call(e).is_none()))
+            })
+            .collect()
+    }
+
+    /// Spell out what an expression of a table must not depend on later: which functions it means,
+    /// and the order of enums.
+    fn settle_expr(&self, schema: &TableSchema, expr: &mut Expr) -> SqlResult<()> {
+        self.order_enums(schema, expr)?;
+        match self.qualify_functions((schema, &schema.name), expr) {
+            // Only in a GIN index, which is not used then.
+            Err(e) if e.sqlstate() == "42883" => Ok(()),
+            result => result,
+        }
+    }
+
+    /// The same for the constraints, indexes and generated columns of a table.
+    fn settle_exprs_in(&self, schema: &mut TableSchema) -> SqlResult<()> {
+        let of_table = schema.clone();
+        row_exprs(schema).try_for_each(|e| self.settle_expr(&of_table, e))
+    }
+
     /// Trigram classes only take texts, and other GiST indexes only spatial types.
     fn check_index_types(&self, schema: &TableSchema, idx: &IndexSchema) -> SqlResult<()> {
         let method = idx.method_name();
         // `gist_trgm_ops` makes a `gin` index, which checks its class below.
         if idx.method == IndexMethod::Gist || method == "brin" {
             for e in &idx.expressions {
-                let ty = self.check_table_expr(e, TableExpr::Index, schema)?;
+                let ty = self.check_table_expr(e, TableExpr::Index(idx.method), schema)?;
                 check_default_class(&ty.unwrap_or(DataType::Text), method)?;
             }
             for &c in &idx.columns {
@@ -1526,7 +1565,7 @@ impl Session {
                 continue;
             }
             let ty = match (idx.expressions.get(i), idx.columns.get(i)) {
-                (Some(e), _) => self.check_table_expr(e, TableExpr::Index, schema)?,
+                (Some(e), _) => self.check_table_expr(e, TableExpr::Index(idx.method), schema)?,
                 (None, Some(&c)) => Some(schema.columns[c].data_type.clone()),
                 (None, None) => None,
             };
@@ -1589,22 +1628,30 @@ impl Session {
         for check in &schema.check_constraints {
             self.check_table_expr(check, TableExpr::Check, schema)?;
         }
-        for idx in &schema.indexes {
+        for i in 0..schema.indexes.len() {
+            let idx = &schema.indexes[i];
             self.check_index_types(schema, idx)?;
+            if !idx.expression_types.is_empty() {
+                schema.indexes[i].expression_types = self.check_index_exprs(schema, idx)?;
+            }
+            // Other functions may be meant for the new type.
+            let idx = &schema.indexes[i];
+            changed |=
+                (idx.expressions.iter().chain(&idx.where_clause)).any(functions::has_user_call);
         }
-        self.order_enums_in(schema)?;
+        self.settle_exprs_in(schema)?;
         let rules = self.row_rules(schema)?;
         if !changed && rules.is_empty() {
             return Ok(());
         }
         for (_, row) in &mut rows {
-            rules.apply(schema, None, row, &self.branch)?;
+            rules.apply(self, schema, None, row)?;
         }
         if !changed && !is_generated {
             return Ok(());
         }
         for (_, row) in &rows {
-            validate_row(schema, row, params, &self.branch)?;
+            validate_row(self, schema, row, params)?;
         }
         let rows = self.rewrite_rows(wb, schema, rows, false)?;
 
@@ -1686,6 +1733,7 @@ impl Session {
             unique: ci.unique,
             method: ci.method,
             expressions: ci.expressions.clone(),
+            expression_types: Vec::new(),
             where_clause: ci.where_clause.clone(),
             metric: ci.metric,
             text_expression: ci.method == IndexMethod::Gin
@@ -1694,18 +1742,18 @@ impl Session {
             operator_classes: ci.operator_classes.clone(),
             trigram_keys: Vec::new(),
             include_columns,
+            nulls_not_distinct: ci.nulls_not_distinct,
         };
-        for e in &idx.expressions {
-            self.check_table_expr(e, TableExpr::Index, &schema)?;
+        let types = self.check_index_exprs(&schema, &idx)?;
+        if idx.method == IndexMethod::Gin {
+            idx.text_expression |= types.first() == Some(&Some(DataType::TsVector));
         }
-        if let Some(e) = &idx.where_clause {
-            self.check_table_expr(e, TableExpr::IndexPredicate, &schema)?;
-        }
+        idx.expression_types = types;
         for e in idx.expressions.iter_mut().chain(&mut idx.where_clause) {
-            self.order_enums(&schema, e)?;
+            self.settle_expr(&schema, e)?;
         }
         self.check_index_types(&schema, &idx)?;
-        idx.trigram_keys = trigram_keys(&schema, &idx);
+        idx.trigram_keys = self.trigram_positions(&schema, &idx);
         if idx.method_name() == "rum" && !schema.is_text_index(&idx) {
             let column = idx
                 .columns
@@ -2077,26 +2125,25 @@ impl Session {
         done()
     }
 
+    /// The columns or expressions of a new index that it holds the trigrams of.
+    fn trigram_positions(&self, schema: &TableSchema, idx: &IndexSchema) -> Vec<u8> {
+        // Nothing can search for an unknown function either.
+        let is_unknown = |i: usize| {
+            let scope = (schema, schema.name.as_str());
+            (idx.expressions.get(i))
+                .is_some_and(|e| self.qualify_functions(scope, &mut e.clone()).is_err())
+        };
+        (idx.operator_classes.iter().enumerate())
+            .filter(|(i, class)| is_trigram_class(class) && !is_unknown(*i))
+            .filter_map(|(i, _)| u8::try_from(i).ok())
+            .collect()
+    }
+
     fn drop_catalog_entry(&mut self, key: Vec<u8>, message: String) -> SqlResult<()> {
         let mut wb = WriteBatch::new(&self.branch).with_message(message);
         wb.delete(key);
         self.commit_or_stage(wb, Effects::default())
     }
-}
-
-/// The columns or expressions of a new index that it holds the trigrams of.
-fn trigram_keys(schema: &TableSchema, idx: &IndexSchema) -> Vec<u8> {
-    let empty = vec![Value::Null; schema.columns.len()];
-    // Such as `unaccent(name)`, which nothing can search for either.
-    let is_unknown = |i: usize| {
-        idx.expressions
-            .get(i)
-            .is_some_and(|e| eval_on_row(schema, e, &empty).is_err_and(|e| e.sqlstate() == "42883"))
-    };
-    (idx.operator_classes.iter().enumerate())
-        .filter(|(i, class)| is_trigram_class(class) && !is_unknown(*i))
-        .filter_map(|(i, _)| u8::try_from(i).ok())
-        .collect()
 }
 
 /// Fails if `method`, which is `gist` or `brin`, can't index values of type `ty`.

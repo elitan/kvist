@@ -380,7 +380,10 @@ pub(crate) fn describe_key(
         }
     };
     let names: Vec<_> = columns.iter().map(name).collect();
-    let value = |&c: &usize| row[c].to_column_text(&table.columns[c].data_type);
+    let value = |&c: &usize| match &row[c] {
+        Value::Null => "null".to_string(),
+        v => v.to_column_text(&table.columns[c].data_type),
+    };
     let values: Vec<_> = columns.iter().map(value).collect();
     format!("({})=({})", names.join(", "), values.join(", "))
 }

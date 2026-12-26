@@ -598,6 +598,7 @@ pub enum ForeignKeyAction {
     Restrict,
     Cascade,
     SetNull,
+    SetDefault,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -627,6 +628,9 @@ pub enum TableConstraint {
         columns: Vec<String>,
         #[serde(default)]
         include: Vec<String>,
+        /// `NULLS NOT DISTINCT`
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        nulls_not_distinct: bool,
     },
     ForeignKey {
         name: Option<String>,
@@ -637,6 +641,9 @@ pub enum TableConstraint {
         ref_columns: Vec<String>,
         #[serde(default)]
         on_delete: ForeignKeyAction,
+        /// The columns of `ON DELETE SET ... (columns)`. Nothing if there is no such list.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        on_delete_columns: Vec<String>,
         #[serde(default)]
         on_update: ForeignKeyAction,
     },
@@ -748,6 +755,7 @@ pub struct CreateIndexStmt {
     pub expressions: Vec<Expr>,
     /// The columns of `INCLUDE`.
     pub include: Vec<String>,
+    pub nulls_not_distinct: bool,
     pub where_clause: Option<Expr>,
     pub unique: bool,
     pub if_not_exists: bool,

@@ -55,7 +55,7 @@ CI runs these against a real `kvistdb`:
 **Tables and types**
 
 - `DEFERRABLE INITIALLY DEFERRED` constraints are checked at the end of each statement, not at commit.
-- `ON DELETE SET DEFAULT`, `EXCLUDE`, `UNIQUE NULLS NOT DISTINCT` and virtual generated columns are missing.
+- `EXCLUDE` and virtual generated columns are missing, and so is `ON CONFLICT` with an expression.
 - `INET`, `CIDR`, `MONEY` and `BIT` are missing. `JSON` columns are stored like `JSONB`.
 - Times always keep microseconds: the precision in `TIME(0)` or `TIMESTAMP(3)` is ignored.
 - Indexes can be `btree`, `gin`, `rum`, `hnsw`, `bm25` or `brin`, but not `hash`. A `brin` index is stored like a `btree`, so it is not smaller, but finds rows faster. Its storage parameters are ignored. `gist` only works with `gist_trgm_ops`, and on `GEOMETRY` and `GEOGRAPHY`, where queries do not use it yet.
@@ -75,10 +75,11 @@ CI runs these against a real `kvistdb`:
 
 **Functions**
 
-- [Functions you make](sql.md#functions) can't be used in `CHECK`, indexes and generated columns, and can nest 64 calls deep.
+- [Functions you make](sql.md#functions) can nest 64 calls deep. In indexes and generated columns they have to be marked `IMMUTABLE`, also simple SQL functions that PostgreSQL would look into.
+- An index on an expression is only used for `=` with a constant or parameter, and only if it is not partial. `gin` indexes also work for text search and trigrams.
 - A function you make can't have the name of a built-in one, also not in another schema. It doesn't see the rows that the running `INSERT`, `UPDATE` or `DELETE` has written so far.
 - With `ORDER BY` and `LIMIT`, a function called in a subquery of the select list also runs for the rows that `LIMIT` leaves out.
-- Many less common ones are missing, such as `to_char()`, `regexp_replace()`, `age()` and `pg_sleep()`.
+- Many less common ones are missing, such as `to_char()`, `regexp_match()`, `age()` and `pg_sleep()`.
 - Regular expressions have no back references or lookaround.
 - Text search has the `english` and `simple` configurations. `ts_headline()` and binary `TSVECTOR` parameters are missing.
 

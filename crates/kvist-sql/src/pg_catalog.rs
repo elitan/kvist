@@ -47,6 +47,8 @@ fn estimate_rows<V: KvView + ?Sized>(view: &V, table_id: u32) -> f64 {
 
 mod functions;
 
+#[cfg(test)]
+pub(crate) use functions::builtin_names;
 pub(crate) use functions::function_oid;
 
 /// The `oid` of `LANGUAGE plpgsql`.
@@ -304,6 +306,7 @@ fn fk_action_code(act: ForeignKeyAction) -> &'static str {
         ForeignKeyAction::Restrict => "r",
         ForeignKeyAction::Cascade => "c",
         ForeignKeyAction::SetNull => "n",
+        ForeignKeyAction::SetDefault => "d",
     }
 }
 
@@ -313,6 +316,7 @@ fn fk_action_sql(act: ForeignKeyAction) -> Option<&'static str> {
         ForeignKeyAction::Restrict => Some("RESTRICT"),
         ForeignKeyAction::Cascade => Some("CASCADE"),
         ForeignKeyAction::SetNull => Some("SET NULL"),
+        ForeignKeyAction::SetDefault => Some("SET DEFAULT"),
     }
 }
 
@@ -473,7 +477,7 @@ impl TableIndex<'_> {
             Value::Int64(attnums.len() as i64),
             Value::Int64(key.len() as i64),
             Value::Bool(self.index.is_none_or(|idx| idx.unique)),
-            Value::Bool(false),
+            Value::Bool(self.index.is_some_and(|idx| idx.nulls_not_distinct)),
             Value::Bool(self.index.is_none()),
             Value::Bool(false),
             Value::Bool(true),
@@ -693,6 +697,9 @@ pub fn format_index_def(t: &TableSchema, idx: &crate::catalog::IndexSchema) -> S
         items.join(", "),
         include_clause(&idx.include_columns)
     );
+    if idx.nulls_not_distinct {
+        def.push_str(" NULLS NOT DISTINCT");
+    }
     if let Some(pred) = &idx.where_clause {
         def.push_str(&format!(" WHERE {}", format_expr_sql(pred)));
     }
@@ -757,8 +764,18 @@ pub struct ResolvedConstraint {
     pub confmatchtype: String,
     pub conkey: Vec<i64>,
     pub confkey: Vec<i64>,
+    /// The columns of `ON DELETE SET ... (columns)`.
+    pub confdelsetcols: Vec<i64>,
     pub conbin: Option<String>,
     pub definition: String,
+}
+
+/// `NULL` if there are none.
+fn attnum_array(attnums: Vec<i64>) -> Value {
+    match attnums.is_empty() {
+        true => Value::Null,
+        false => Value::Array(attnums.into_iter().map(Value::Int64).collect()),
+    }
 }
 
 fn attnums(columns: &[usize]) -> Vec<i64> {
@@ -788,6 +805,7 @@ pub fn resolve_all_constraints<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<Re
             confmatchtype: " ".into(),
             conkey: Vec::new(),
             confkey: Vec::new(),
+            confdelsetcols: Vec::new(),
             conbin: None,
             definition,
         };
@@ -807,7 +825,11 @@ pub fn resolve_all_constraints<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<Re
             let index =
                 (t.indexes.iter()).find(|idx| idx.unique && idx.name.eq_ignore_ascii_case(&uname));
             let include = index.map_or(String::new(), |idx| include_clause(&idx.include_columns));
-            let def = format!("UNIQUE {}{include}", column_list(t, ucols));
+            let nulls = match index {
+                Some(idx) if idx.nulls_not_distinct => "NULLS NOT DISTINCT ",
+                _ => "",
+            };
+            let def = format!("UNIQUE {nulls}{}{include}", column_list(t, ucols));
             out.push(ResolvedConstraint {
                 conindid: index.map_or(0, |idx| sec_index_oid(t.id, idx.id)),
                 conkey: attnums(ucols),
@@ -832,6 +854,9 @@ pub fn resolve_all_constraints<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<Re
             }
             if let Some(d) = fk_action_sql(fk.on_delete) {
                 def.push_str(&format!(" ON DELETE {d}"));
+                if !fk.on_delete_columns.is_empty() {
+                    def.push_str(&format!(" {}", column_list(t, &fk.on_delete_columns)));
+                }
             }
             let index = parent.and_then(|rt| referenced_index(rt, &key));
             out.push(ResolvedConstraint {
@@ -842,6 +867,7 @@ pub fn resolve_all_constraints<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<Re
                 confmatchtype: "s".into(),
                 conkey: attnums(&fk.columns),
                 confkey: attnums(&key),
+                confdelsetcols: attnums(&fk.on_delete_columns),
                 ..new(fk.constraint_name(&t.name), "f", def)
             });
         }
@@ -2284,6 +2310,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("connoinherit", DataType::Bool),
                     col("conkey", DataType::Array(Box::new(DataType::Int2))),
                     col("confkey", DataType::Array(Box::new(DataType::Int2))),
+                    col("confdelsetcols", DataType::Array(Box::new(DataType::Int2))),
                     col("conbin", DataType::Text),
                 ];
                 let resolved = resolve_all_constraints(view)?;
@@ -2309,16 +2336,9 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Bool(true),
                             Value::Int64(0),
                             Value::Bool(false),
-                            if c.conkey.is_empty() {
-                                Value::Null
-                            } else {
-                                Value::Array(c.conkey.into_iter().map(Value::Int64).collect())
-                            },
-                            if c.confkey.is_empty() {
-                                Value::Null
-                            } else {
-                                Value::Array(c.confkey.into_iter().map(Value::Int64).collect())
-                            },
+                            attnum_array(c.conkey),
+                            attnum_array(c.confkey),
+                            attnum_array(c.confdelsetcols),
                             c.conbin.map(Value::Text).unwrap_or(Value::Null),
                         ]
                     })

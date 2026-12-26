@@ -82,6 +82,11 @@ pub struct IndexSchema {
     pub method: IndexMethod,
     #[serde(default)]
     pub expressions: Vec<Expr>,
+    /// The type of each of `expressions`, which its values have in a B-Tree index. `None` if it is not
+    /// known, or if the values can change on their own. Nothing for indexes of older versions. The
+    /// planner does not look anything up in these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expression_types: Vec<Option<DataType>>,
     #[serde(default)]
     pub where_clause: Option<Expr>,
     /// Distance an HNSW index is built for. Indexes from before this field are all L2.
@@ -105,6 +110,9 @@ pub struct IndexSchema {
     /// row, so nothing more is stored for them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include_columns: Vec<String>,
+    /// Whether a unique index treats `NULL`s as equal: `NULLS NOT DISTINCT`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nulls_not_distinct: bool,
 }
 
 /// Is this an operator class of `pg_trgm`?
@@ -122,6 +130,7 @@ impl IndexSchema {
             unique: true,
             method: IndexMethod::BTree,
             expressions: Vec::new(),
+            expression_types: Vec::new(),
             where_clause: None,
             metric: VectorMetric::default(),
             text_expression: false,
@@ -129,6 +138,7 @@ impl IndexSchema {
             operator_classes: Vec::new(),
             trigram_keys: Vec::new(),
             include_columns: constraint.include.clone(),
+            nulls_not_distinct: constraint.nulls_not_distinct,
         }
     }
 
@@ -159,6 +169,14 @@ impl IndexSchema {
             && self.method == IndexMethod::BTree
             && self.expressions.is_empty()
             && self.where_clause.is_none()
+    }
+
+    /// The type of the first value in every entry of a B-Tree index of `table`.
+    pub(crate) fn leading_type<'a>(&'a self, table: &'a TableSchema) -> Option<&'a DataType> {
+        match self.is_expression_index() {
+            true => self.expression_types.first()?.as_ref(),
+            false => Some(&table.columns[*self.columns.first()?].data_type),
+        }
     }
 
     /// Number of values at the start of every entry of a B-Tree index.
@@ -230,11 +248,23 @@ pub struct ForeignKeyConstraint {
     pub ref_columns: Vec<String>,
     #[serde(default)]
     pub on_delete: ForeignKeyAction,
+    /// Those of `columns` that `ON DELETE SET NULL` or `SET DEFAULT` changes. Nothing if that is all
+    /// of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_delete_columns: Vec<usize>,
     #[serde(default)]
     pub on_update: ForeignKeyAction,
 }
 
 impl ForeignKeyConstraint {
+    /// The columns that `ON DELETE SET NULL` or `SET DEFAULT` changes.
+    pub fn set_on_delete(&self) -> &[usize] {
+        match self.on_delete_columns.is_empty() {
+            true => &self.columns,
+            false => &self.on_delete_columns,
+        }
+    }
+
     /// `table` is the one that has this constraint.
     pub fn constraint_name(&self, table: &str) -> String {
         (self.name.clone()).unwrap_or_else(|| format!("{table}_{}_fkey", self.ref_table))
@@ -689,6 +719,7 @@ pub(crate) struct NewUnique {
     pub name: String,
     pub columns: Vec<usize>,
     pub include: Vec<String>,
+    pub nulls_not_distinct: bool,
 }
 
 /// Constraints to add to a table, with columns given by position. All of them get a name.
@@ -755,6 +786,7 @@ impl NewConstraints {
                 name,
                 columns: vec![idx],
                 include: Vec::new(),
+                nulls_not_distinct: false,
             });
         }
         if let Some(fk) = &col.references {
@@ -766,6 +798,7 @@ impl NewConstraints {
                 ref_table: fk.table.clone(),
                 ref_columns: fk.column.iter().cloned().collect(),
                 on_delete: fk.on_delete,
+                on_delete_columns: Vec::new(),
                 on_update: fk.on_update,
             });
         }
@@ -788,6 +821,7 @@ impl NewConstraints {
                 name,
                 columns: cols,
                 include,
+                nulls_not_distinct,
             } => {
                 let all = [cols.as_slice(), &include].concat().join("_");
                 let name = self.name(name, &format!("{all}_key"))?;
@@ -798,6 +832,7 @@ impl NewConstraints {
                     name,
                     columns: positions,
                     include,
+                    nulls_not_distinct,
                 });
             }
             TableConstraint::ForeignKey {
@@ -807,21 +842,42 @@ impl NewConstraints {
                 ref_table,
                 ref_columns,
                 on_delete,
+                on_delete_columns,
                 on_update,
             } => {
                 let name = self.name(name, &format!("{}_fkey", cols.join("_")))?;
-                self.foreign_keys.push(ForeignKeyConstraint {
-                    name: Some(name),
-                    columns: column_positions(columns, &cols, |name| SqlError::Pg {
+                let positions = |names| {
+                    column_positions(columns, names, |name| SqlError::Pg {
                         code: "42703",
                         message: format!(
                             "column \"{name}\" referenced in foreign key constraint does not exist"
                         ),
-                    })?,
+                    })
+                };
+                let key = positions(&cols)?;
+                let mut set_on_delete = Vec::new();
+                for c in positions(&on_delete_columns)? {
+                    if !key.contains(&c) {
+                        return Err(SqlError::Pg {
+                            code: "42P10",
+                            message: format!(
+                                "column \"{}\" referenced in ON DELETE SET action must be part of foreign key",
+                                columns[c].name
+                            ),
+                        });
+                    }
+                    if !set_on_delete.contains(&c) {
+                        set_on_delete.push(c);
+                    }
+                }
+                self.foreign_keys.push(ForeignKeyConstraint {
+                    name: Some(name),
+                    columns: key,
                     ref_schema: ref_schema.unwrap_or_else(|| self.schema.clone()),
                     ref_table,
                     ref_columns,
                     on_delete,
+                    on_delete_columns: set_on_delete,
                     on_update,
                 });
             }

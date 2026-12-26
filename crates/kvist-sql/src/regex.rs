@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 
-use regex::{Regex, RegexBuilder};
+use regex::{Captures, Regex, RegexBuilder};
 
 use crate::error::{SqlError, SqlResult};
 
@@ -71,6 +71,109 @@ pub fn first_match(text: &str, pattern: &str) -> SqlResult<Option<String>> {
         let part = found.get(usize::from(found.len() > 1))?;
         Some(part.as_str().to_string())
     })
+}
+
+/// The flags of functions like `regexp_replace`.
+#[derive(Clone, Copy, Default)]
+pub struct Flags {
+    pub global: bool,
+    ignore_case: bool,
+}
+
+impl Flags {
+    pub fn parse(flags: &str) -> SqlResult<Self> {
+        let mut out = Self::default();
+        for c in flags.chars() {
+            match c {
+                'g' => out.global = true,
+                'i' => out.ignore_case = true,
+                'c' => out.ignore_case = false,
+                // That is what the others are, too.
+                's' => {}
+                'b' | 'e' | 'm' | 'n' | 'p' | 'q' | 't' | 'w' | 'x' => {
+                    return Err(SqlError::feature_not_supported(format!(
+                        "regular expression option \"{c}\""
+                    )));
+                }
+                _ => {
+                    return Err(SqlError::Pg {
+                        code: "22023",
+                        message: format!("invalid regular expression option: \"{c}\""),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Replace the `nth` match from the character `start` on, which counts from 1, or all if `nth` is 0.
+pub fn replace(
+    text: &str,
+    pattern: &str,
+    replacement: &str,
+    (start, nth): (usize, usize),
+    flags: Flags,
+) -> SqlResult<String> {
+    with_regex(pattern, flags.ignore_case, |re| {
+        let mut out = String::with_capacity(text.len());
+        // Up to where `text` is in `out`, and where to look for the next match.
+        let mut copied = 0;
+        let mut next = text.char_indices().nth(start - 1).map(|(at, _)| at);
+        if next.is_none() && start == text.chars().count() + 1 {
+            next = Some(text.len());
+        }
+        let mut count = 0;
+        while let Some(at) = next {
+            let Some(found) = re.captures_at(text, at) else {
+                break;
+            };
+            let whole = found.get_match();
+            next = match whole.is_empty() {
+                // The same one would be found again.
+                true => (text[whole.end()..].chars().next()).map(|c| whole.end() + c.len_utf8()),
+                false => Some(whole.end()),
+            };
+            count += 1;
+            if nth > 0 && count < nth {
+                continue;
+            }
+            out.push_str(&text[copied..whole.start()]);
+            expand(replacement, &found, &mut out);
+            copied = whole.end();
+            if nth > 0 {
+                break;
+            }
+        }
+        out.push_str(&text[copied..]);
+        out
+    })
+}
+
+/// `replacement` with what `\1` and `\&` stand for.
+fn expand(replacement: &str, found: &Captures<'_>, out: &mut String) {
+    let mut rest = replacement;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let group = match rest.as_bytes().first() {
+            Some(b'&') => 0,
+            Some(digit @ b'1'..=b'9') => usize::from(digit - b'0'),
+            Some(b'\\') => {
+                out.push('\\');
+                rest = &rest[1..];
+                continue;
+            }
+            // It stands for itself.
+            _ => {
+                out.push('\\');
+                continue;
+            }
+        };
+        out.push_str(found.get(group).map_or("", |m| m.as_str()));
+        rest = &rest[1..];
+    }
+    out.push_str(rest);
 }
 
 fn invalid(problem: &str) -> SqlError {

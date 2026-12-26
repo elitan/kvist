@@ -21,7 +21,7 @@ use crate::plpgsql::{
     self, Argument, ArgumentMode, Budget, Function, Notice, Params, PlPgSqlHost, Returned, Returns,
     ScalarType, Severity, Signature, TriggerCall, TypeSpec,
 };
-use crate::typing::UserFunctions;
+use crate::typing::{TypeEnv, UserFunctions};
 
 /// How many messages are kept for the client.
 const MAX_NOTICES: usize = 10_000;
@@ -69,6 +69,13 @@ enum Source {
 struct Match {
     function: Arc<UserFunction>,
     sources: Vec<Source>,
+}
+
+/// A part of a table that calls a function, by its name.
+enum TableUser {
+    Constraint(String),
+    Column(String),
+    Index(String),
 }
 
 fn invalid_definition(message: impl Into<String>) -> SqlError {
@@ -683,28 +690,68 @@ impl Session {
             let fires = |t: &TriggerSchema| t.function_schema == f.schema && t.function == f.name;
             self.drop_triggers_of_function(f, cascade, &fires)?;
         }
-        // Another function with the same name may do for those that use it.
-        if self
-            .functions()?
-            .by_name
-            .get(&f.name)
-            .is_none_or(|same_name| same_name.len() == 1)
-        {
-            self.drop_users_of_function(f, cascade)?;
-        }
+        self.drop_users_of_function(f, cascade)?;
         let message = format!("DROP FUNCTION {}", f.name);
         let mut wb = WriteBatch::new(&self.branch).with_message(message);
         wb.delete(f.key());
         self.commit_or_stage(wb, Effects::default())
     }
 
-    /// Column defaults and views that call a function.
+    /// The constraints, generated columns and indexes of `table` that call `f`.
+    fn table_users_of_function(
+        &self,
+        table: &TableSchema,
+        f: &FunctionSchema,
+        names: &[String],
+    ) -> Vec<TableUser> {
+        let uses = |e: &Expr| {
+            let mut found = false;
+            if calls(e, names) {
+                let mut is_it = |_: &mut String, called: &FunctionSchema| {
+                    found |= called.key() == f.key();
+                };
+                // One that means no function at all does not need this one either.
+                _ = self.for_each_call_on((table, &table.name), &mut e.clone(), &mut is_it);
+            }
+            found
+        };
+        let checks = (table.check_constraints.iter().enumerate())
+            .filter(|(_, e)| uses(e))
+            .map(|(i, _)| TableUser::Constraint(table.check_constraint_name(i)));
+        let columns = (table.columns.iter())
+            .filter(|c| c.generated_expr.as_ref().is_some_and(uses))
+            .map(|c| TableUser::Column(c.name.clone()));
+        let indexes = (table.indexes.iter())
+            .filter(|i| i.expressions.iter().chain(&i.where_clause).any(uses))
+            .map(|i| TableUser::Index(i.name.clone()));
+        checks.chain(columns).chain(indexes).collect()
+    }
+
+    /// The parts of tables, and the views, that call a function.
     fn drop_users_of_function(&mut self, f: &FunctionSchema, cascade: bool) -> SqlResult<()> {
         let names = [f.name.clone(), format!("{}.{}", f.schema, f.name)];
-        let in_condition =
-            |t: &TriggerSchema| t.condition.as_ref().is_some_and(|e| calls(e, &names));
-        self.drop_triggers_of_function(f, cascade, &in_condition)?;
-        let (tables, views) = self.with_view(|v| Ok((list_tables(v)?, list_views(v)?)))?;
+        // Another function with the same name may do for those that find it by its name alone.
+        let is_last =
+            (self.functions()?.by_name.get(&f.name)).is_none_or(|same_name| same_name.len() == 1);
+        if is_last {
+            let in_condition =
+                |t: &TriggerSchema| t.condition.as_ref().is_some_and(|e| calls(e, &names));
+            self.drop_triggers_of_function(f, cascade, &in_condition)?;
+        }
+        let (mut tables, mut views) = self.with_view(|v| Ok((list_tables(v)?, list_views(v)?)))?;
+        let mut users = Vec::new();
+        for t in &tables {
+            let found = self.table_users_of_function(t, f, &names);
+            users.extend(
+                found
+                    .into_iter()
+                    .map(|u| (t.schema.clone(), t.name.clone(), u)),
+            );
+        }
+        if !is_last {
+            tables.clear();
+            views.clear();
+        }
         let mut defaults = Vec::new();
         for t in &tables {
             for c in &t.columns {
@@ -717,7 +764,7 @@ impl Session {
             serde_json::to_value(&v.query).is_ok_and(|query| query_calls(&query, &names))
         };
         let views: Vec<&ViewSchema> = views.iter().filter(|v| uses(v)).collect();
-        if !cascade && !(defaults.is_empty() && views.is_empty()) {
+        if !cascade && !(users.is_empty() && defaults.is_empty() && views.is_empty()) {
             let what = format!("function {}", f.signature());
             let of_table = |(t, c): &(&TableSchema, &ColumnDef)| {
                 let (table, column) = (pg_quote_ident(&t.name), pg_quote_ident(&c.name));
@@ -725,7 +772,21 @@ impl Session {
             };
             let of_view =
                 |v: &&ViewSchema| format!("view {} depends on {what}", pg_quote_ident(&v.name));
-            let detail: Vec<String> = (defaults.iter().map(of_table))
+            let of_part = |(_, table, user): &(String, String, TableUser)| {
+                let table = pg_quote_ident(table);
+                let user = match user {
+                    TableUser::Constraint(c) => {
+                        format!("constraint {} on table {table}", pg_quote_ident(c))
+                    }
+                    TableUser::Column(c) => {
+                        format!("column {} of table {table}", pg_quote_ident(c))
+                    }
+                    TableUser::Index(i) => format!("index {}", pg_quote_ident(i)),
+                };
+                format!("{user} depends on {what}")
+            };
+            let detail: Vec<String> = (users.iter().map(of_part))
+                .chain(defaults.iter().map(of_table))
                 .chain(views.iter().map(of_view))
                 .collect();
             return Err(SqlError::still_needed(what, detail.join("\n")));
@@ -736,6 +797,27 @@ impl Session {
         }
         for v in views {
             self.exec_drop_view(Some(&v.schema), &v.name, true)?;
+        }
+        // Some may be gone by then, along with a column.
+        let if_exists = true;
+        for (schema, table, user) in users {
+            let action = match user {
+                TableUser::Index(name) => {
+                    self.exec_drop_index(Some(&schema), &name, if_exists)?;
+                    continue;
+                }
+                TableUser::Constraint(name) => AlterTableAction::DropConstraint {
+                    name,
+                    if_exists,
+                    cascade,
+                },
+                TableUser::Column(name) => AlterTableAction::DropColumn {
+                    name,
+                    if_exists,
+                    cascade,
+                },
+            };
+            self.exec_alter_table(Some(&schema), &table, &[action], &[])?;
         }
         Ok(())
     }
@@ -1040,6 +1122,79 @@ impl Session {
             }
         });
         result
+    }
+
+    /// Look at all calls in an expression that are not of built-in functions, and at the function
+    /// that each of them means. `f` may change the name in the call.
+    pub(super) fn for_each_call(
+        &self,
+        expr: &mut Expr,
+        env: &TypeEnv<'_>,
+        f: &mut dyn FnMut(&mut String, &FunctionSchema),
+    ) -> SqlResult<()> {
+        if let Expr::Function { name, args, .. } = expr
+            && !is_builtin(name)
+        {
+            let types: Vec<_> = args.iter().map(|a| static_type(a, env)).collect();
+            let found = self.find_function(name, &given(args, types))?;
+            f(name, &found.function.schema);
+        }
+        let mut result = Ok(());
+        for_each_child_mut(expr, &mut |e| {
+            if result.is_ok() {
+                result = self.for_each_call(e, env, f);
+            }
+        });
+        result
+    }
+
+    /// The same for an expression about the columns of `table`, which goes by `name`.
+    fn for_each_call_on(
+        &self,
+        (table, name): (&TableSchema, &str),
+        expr: &mut Expr,
+        f: &mut dyn FnMut(&mut String, &FunctionSchema),
+    ) -> SqlResult<()> {
+        let (names, types) = (column_bindings(table, name), column_types(table));
+        self.with_types(&names, &types, &CteMap::new(), |env| {
+            self.for_each_call(expr, env, f)
+        })
+    }
+
+    /// Write out the schemas of functions in an expression about the columns of `table`. For one
+    /// that becomes part of the table, so that it does not depend on the search path of whoever
+    /// writes a row.
+    pub(super) fn qualify_functions(
+        &self,
+        (table, name): (&TableSchema, &str),
+        expr: &mut Expr,
+    ) -> SqlResult<()> {
+        if !has_user_call(expr) {
+            return Ok(());
+        }
+        self.for_each_call_on((table, name), expr, &mut |name, function| {
+            *name = format!("{}.{}", function.schema, function.name);
+        })
+    }
+
+    /// `condition` as the planner needs it to find an index on what functions give for a row: with
+    /// the schemas of those functions, like in the index.
+    #[inline(never)]
+    pub(super) fn condition_for_indexes<'e>(
+        &self,
+        (table, name): (&TableSchema, &str),
+        condition: &'e Expr,
+    ) -> Cow<'e, Expr> {
+        let has_index = (table.indexes.iter()).any(|i| i.expressions.iter().any(has_user_call));
+        if !has_index || !has_user_call(condition) {
+            return Cow::Borrowed(condition);
+        }
+        let mut qualified = condition.clone();
+        // Columns of other tables may tell which function is meant. An index can't help then.
+        match self.qualify_functions((table, name), &mut qualified) {
+            Ok(()) => Cow::Owned(qualified),
+            Err(_) => Cow::Borrowed(condition),
+        }
     }
 
     /// The columns of a function in `FROM`, and their types.

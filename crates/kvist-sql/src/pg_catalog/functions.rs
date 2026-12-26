@@ -35,12 +35,26 @@ const BUILTINS: &[Builtin] = {
         (1598, "random", Float8, &[], "v", true),
         (2077, "current_setting", Text, &[Text], "s", true),
         (2078, "set_config", Text, &[Text, Text, Bool], "v", false),
+        (2284, "regexp_replace", Text, &[Text, Text, Text], "i", true),
+        (
+            2285,
+            "regexp_replace",
+            Text,
+            &[Text, Text, Text, Text],
+            "i",
+            true,
+        ),
         (2311, "md5", Text, &[Text], "i", true),
         (3432, "gen_random_uuid", Uuid, &[], "v", true),
         (3540, "format", Text, &[Text], "s", false),
         (3787, "to_jsonb", Jsonb, &[Text], "s", true),
     ]
 };
+
+#[cfg(test)]
+pub(crate) fn builtin_names() -> impl Iterator<Item = &'static str> {
+    BUILTINS.iter().map(|(_, name, ..)| *name)
+}
 
 fn type_oid(ty: &FunctionType, enums: &[EnumSchema]) -> i64 {
     match ty.name.as_deref() {

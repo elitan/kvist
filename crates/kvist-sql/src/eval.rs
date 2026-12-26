@@ -36,6 +36,7 @@ pub(crate) fn effective_now_us() -> i64 {
 
 use crate::ast::{BinaryOp, Expr, UnaryOp};
 use crate::error::{SqlError, SqlResult};
+use crate::extensions;
 use crate::helpers::{self, quote_literal};
 use crate::interval::PgInterval;
 use crate::multimodal::{
@@ -43,6 +44,7 @@ use crate::multimodal::{
 };
 use crate::numeric::PgNumeric;
 use crate::parser::{NAMED_ARG, VARIADIC_ARG};
+use crate::regex;
 use crate::time_zone::at_time_zone;
 use crate::tsearch;
 use crate::types::{DataType, Value};
@@ -1328,6 +1330,15 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 s.chars().skip(skip).take(keep).collect()
             }))
         }
+        "regexp_replace" => {
+            let args = (args.iter().map(|a| eval_expr(a, env))).collect::<SqlResult<Vec<_>>>()?;
+            regexp_replace(&args)
+        }
+        "md5" => Ok(match eval_arg(args, 0, env)? {
+            Value::Null => Value::Null,
+            Value::Bytea(data) => Value::Text(extensions::md5_hex(&data)),
+            other => Value::Text(extensions::md5_hex(other.to_pg_text().as_bytes())),
+        }),
         "split_part" => {
             let s = eval_arg(args, 0, env)?;
             let delim = eval_arg(args, 1, env)?;
@@ -2142,6 +2153,44 @@ fn spread(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Option<Vec<Expr>>> {
         }
     }
     Ok(Some(args))
+}
+
+/// `regexp_replace(text, pattern, replacement [, start [, n]] [, flags])`
+fn regexp_replace(args: &[Value]) -> SqlResult<Value> {
+    if args.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let (args, flags) = match args {
+        [args @ .., Value::Text(flags)] if matches!(args.len(), 3 | 5) => (args, flags.as_str()),
+        args => (args, ""),
+    };
+    let [text, pattern, replacement, numbers @ ..] = args else {
+        return Err(extensions::undefined_function("regexp_replace", args));
+    };
+    let flags = regex::Flags::parse(flags)?;
+    let (start, nth) = match numbers {
+        [] => (Some(1), Some(i64::from(!flags.global))),
+        [start] => (start.as_i64()?, Some(1)),
+        [start, nth] => (start.as_i64()?, nth.as_i64()?),
+        _ => return Err(extensions::undefined_function("regexp_replace", args)),
+    };
+    let number = |value: Option<i64>, least: i64, name: &str| {
+        let value = value.unwrap_or_default();
+        (usize::try_from(value).ok())
+            .filter(|_| value >= least)
+            .ok_or_else(|| SqlError::Pg {
+                code: "22023",
+                message: format!("invalid value for parameter \"{name}\": {value}"),
+            })
+    };
+    regex::replace(
+        &text.to_pg_text(),
+        &pattern.to_pg_text(),
+        &replacement.to_pg_text(),
+        (number(start, 1, "start")?, number(nth, 0, "n")?),
+        flags,
+    )
+    .map(Value::Text)
 }
 
 fn map_text<F: FnOnce(String) -> String>(v: Value, f: F) -> Value {
