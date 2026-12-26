@@ -26,7 +26,8 @@ const MAX_WRITE_PAGES: usize = 64;
 pub(crate) struct MetaWriter<'a, A> {
     write: &'a WriteAt<'a>,
     tx_id: u64,
-    /// Returns a page that nothing refers to.
+    /// Returns this many pages that nothing refers to, in the order to use them in. All of them get
+    /// written: an unused one would be a hole in the file, and look like damage to a backup.
     alloc: A,
     /// The page that the start of `pending` goes to.
     page_id: PageId,
@@ -60,7 +61,7 @@ impl ChainStart {
 
     /// Replace the first bytes of the chain, and go on with it. The caller must not have synced a
     /// reference to it yet.
-    pub fn resume<'a, A: FnMut() -> Result<PageId>>(
+    pub fn resume<'a, A: FnMut(usize) -> Vec<PageId>>(
         mut self,
         head: &[u8],
         write: &'a WriteAt<'a>,
@@ -80,7 +81,7 @@ impl ChainStart {
     }
 }
 
-impl<'a, A: FnMut() -> Result<PageId>> MetaWriter<'a, A> {
+impl<'a, A: FnMut(usize) -> Vec<PageId>> MetaWriter<'a, A> {
     /// The chain starts at page `first`.
     pub fn new(write: &'a WriteAt<'a>, tx_id: u64, first: PageId, alloc: A) -> Self {
         Self {
@@ -105,8 +106,12 @@ impl<'a, A: FnMut() -> Result<PageId>> MetaWriter<'a, A> {
         let mut pending = std::mem::take(&mut self.pending);
         let mut done = 0;
         // Something is always left over for `finish`, which knows where the last page links to.
-        while pending.len() - done > Page::OVERFLOW_CAPACITY {
-            let next = (self.alloc)()?;
+        let full_pages = pending.len().saturating_sub(1) / Page::OVERFLOW_CAPACITY;
+        if full_pages == 0 {
+            self.pending = pending;
+            return Ok(());
+        }
+        for next in (self.alloc)(full_pages) {
             self.put_page(&pending[done..done + Page::OVERFLOW_CAPACITY], next)?;
             self.page_id = next;
             done += Page::OVERFLOW_CAPACITY;

@@ -307,8 +307,6 @@ struct WrittenHistory {
     commits: usize,
     /// Commits from this id on are not included.
     end: u64,
-    /// Pages set aside for the history that it did not need.
-    unused_pages: Vec<PageId>,
 }
 
 /// Callback invoked in nanoseconds whenever a new `CommitId` lands on a branch.
@@ -1153,22 +1151,19 @@ impl StoreCore {
     fn write_history(&self) -> Result<WrittenHistory> {
         // Commits never change, and only GC removes them, which waits for us.
         let end = self.dag.read().next_commit_id;
-        let mut unused_pages: Vec<PageId> = Vec::new();
-        let mut alloc = || {
-            if unused_pages.is_empty() {
-                let mut ws = self.write_state.lock();
-                unused_pages.extend((0..256).map(|_| ws.alloc_page()));
-                // Handed out from the end. Neighbours can be written together.
-                unused_pages.sort_unstable_by(|a, b| b.cmp(a));
-            }
-            Ok(unused_pages.pop().expect("just filled"))
+        let mut alloc = |n: usize| {
+            let mut ws = self.write_state.lock();
+            let mut pages: Vec<PageId> = (0..n).map(|_| ws.alloc_page()).collect();
+            drop(ws);
+            // Neighbours can be written together.
+            pages.sort_unstable();
+            pages
         };
-        let tx_id = {
+        let (tx_id, first_page) = {
             let mut ws = self.write_state.lock();
             ws.next_tx_id += 1;
-            ws.next_tx_id - 1
+            (ws.next_tx_id - 1, ws.alloc_page())
         };
-        let first_page = alloc()?;
         let write = |offset: u64, bytes: &[u8]| {
             let _file = self.writeback.pause()?;
             self.data_io.write_at(offset, bytes)
@@ -1198,7 +1193,6 @@ impl StoreCore {
             head_len,
             commits,
             end: from,
-            unused_pages,
         })
     }
 
@@ -1207,13 +1201,10 @@ impl StoreCore {
     fn write_meta(
         &self,
         ws: &mut WriteState,
-        mut history: Option<WrittenHistory>,
+        history: Option<WrittenHistory>,
     ) -> Result<(PageId, u64, Vec<PageId>)> {
         let tx_id = ws.next_tx_id;
         ws.next_tx_id += 1;
-        if let Some(h) = &mut history {
-            ws.free_pages.append(&mut h.unused_pages);
-        }
         // In front, so that the metadata only gets these if there is nothing else.
         let has_freed = !ws.freed_meta.is_empty();
         ws.free_pages.splice(0..0, ws.freed_meta.drain(..));
@@ -1263,14 +1254,14 @@ impl StoreCore {
         let end = ws.superblock.next_page_id;
         pages.extend(end..end + new_pages as u64);
         ws.superblock.next_page_id += new_pages as u64;
-        pages.sort_unstable_by(|a, b| b.cmp(a));
+        pages.sort_unstable();
         dag.encode_tail(&ws.free_pages, &mut tail);
         drop(dag);
         if has_freed {
             sort_free_pages(&mut ws.free_pages);
         }
 
-        let mut alloc = || Ok(pages.pop().expect("enough pages were set aside"));
+        let mut alloc = |n: usize| pages.drain(..n).collect::<Vec<_>>();
         let write = |offset: u64, bytes: &[u8]| self.data_io.write_at(offset, bytes);
         let (first_page, mut out) = match history {
             Some(h) => {
@@ -1281,7 +1272,7 @@ impl StoreCore {
                 )
             }
             None => {
-                let first_page = alloc()?;
+                let first_page = alloc(1)[0];
                 let mut out = MetaWriter::new(&write, tx_id, first_page, &mut alloc);
                 out.append(|buf| *buf = head)?;
                 (first_page, out)
