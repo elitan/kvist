@@ -18,7 +18,7 @@ use crate::catalog::*;
 use crate::commit::{Effects, LockSet, WriteSet, diff_key, merge_counters};
 use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
 use crate::error::{SqlError, SqlResult, describe_key};
-use crate::eval::{OuterRow, RowEnv, eval_expr, pin_now_us};
+use crate::eval::{OuterRow, RowEnv, WasRead, count_volatile_call, eval_expr, pin_now_us};
 use crate::foreign_keys::{ParentChange, apply_parent_changes, check_references};
 use crate::interrupt::{ClientWait, Interrupt, Locker, parse_duration_ms};
 use crate::key_lookup::FEW_LOOKUPS;
@@ -56,6 +56,7 @@ mod savepoint_tests;
 mod select;
 mod sequences;
 mod settings;
+mod subquery;
 mod windows;
 
 pub(crate) use columns::compute_generated;
@@ -80,6 +81,7 @@ pub(crate) use select::{
 };
 pub(crate) use sequences::for_each_sequence_name;
 use sequences::{UsedSequences, is_sequence_function, save_sequence, sequence_columns};
+use subquery::Subquery;
 
 /// Results of `WITH` queries by lower-case name.
 type CteMap = HashMap<String, CteResult>;
@@ -773,10 +775,11 @@ pub struct Session {
     retry: Cell<bool>,
     /// Views currently being expanded.
     view_depth: Cell<usize>,
-    /// Results of subqueries that do not depend on an outer row, or `None` for those that do.
-    subquery_cache: RefCell<HashMap<QueryId, Option<Arc<QueryResult>>>>,
-    /// Hashed first-column value sets for uncorrelated `IN (SELECT ...)` subqueries (O(1) probe).
-    in_subquery_cache: RefCell<HashMap<QueryId, Arc<InSubqueryEntry>>>,
+    /// Those that the running search for enums has seen. Without this, views that name each other
+    /// several times would take exponential time.
+    enums_of_views: RefCell<Option<enums::EnumsOfViews>>,
+    /// Subqueries of the running statement, with the results that do not depend on an outer row.
+    subqueries: RefCell<HashMap<QueryId, Subquery>>,
     /// Rows locked by `SELECT ... FOR UPDATE` in the running statement.
     pending_locks: RefCell<PendingLocks>,
     /// The running query needs the `ctid` of every row to lock it.
@@ -787,15 +790,6 @@ pub struct Session {
     /// Position of the row that `insert_rows` is at, for errors of `COPY`.
     inserting: Cell<Option<usize>>,
     interrupt: Arc<Interrupt>,
-}
-
-/// The rows of an `IN` subquery with one column.
-struct InSubqueryEntry {
-    /// The kind of all values that are not NULL, if it is the same.
-    kind: Option<std::mem::Discriminant<Value>>,
-    has_null: bool,
-    keys: JoinKeys,
-    set: HashSet<HashableValue>,
 }
 
 #[derive(Default)]
@@ -953,8 +947,8 @@ impl Session {
             statement_locks: LockSet::default(),
             retry: Cell::new(false),
             view_depth: Cell::new(0),
-            subquery_cache: RefCell::default(),
-            in_subquery_cache: RefCell::default(),
+            enums_of_views: RefCell::default(),
+            subqueries: RefCell::default(),
             pending_locks: RefCell::default(),
             needs_ctid: Cell::new(false),
             lock_owner: KvistStore::new_lock_owner(),
@@ -1368,8 +1362,7 @@ impl Session {
             if attempt > 1 {
                 self.undo_statement(staged);
             }
-            self.subquery_cache.get_mut().clear();
-            self.in_subquery_cache.get_mut().clear();
+            self.subqueries.get_mut().clear();
             self.retry.set(false);
             self.needs_ctid.set(false);
             self.outer_scope.take();
@@ -1387,8 +1380,7 @@ impl Session {
             std::thread::yield_now();
         };
         self.interrupt.finish();
-        self.subquery_cache.get_mut().clear();
-        self.in_subquery_cache.get_mut().clear();
+        self.subqueries.get_mut().clear();
         let done = std::mem::take(self.statement.get_mut());
         if let Some(sp) = self.tx.as_mut().and_then(|tx| tx.savepoints.last_mut()) {
             // Also after an error: an aborted transaction keeps what the statement wrote so far.
@@ -4002,14 +3994,13 @@ impl Session {
             }
             step_ctes.insert(cte_key.clone(), CteResult::new(cols.clone(), working));
             // Subqueries may read the working table, which is different every time.
-            self.subquery_cache.borrow_mut().clear();
-            self.in_subquery_cache.borrow_mut().clear();
+            self.forget_subqueries_of_cte(&cte_key);
             (_, working) = self.exec_set_expr(rec_expr, params, &step_ctes, &[], None)?;
             settle_types(cols.iter().map(wanted).collect(), &mut working);
             working.retain(&mut is_new);
             all_rows.extend_from_slice(&working);
         }
-        self.subquery_cache.borrow_mut().clear();
+        self.forget_subqueries_of_cte(&cte_key);
 
         if outer_q.order_by.is_empty() && outer_q.limit.is_none() && outer_q.offset.is_none() {
             return Ok(QueryResult::rows(cols, all_rows));
@@ -4301,67 +4292,6 @@ impl Session {
         Ok(res)
     }
 
-    /// Run a subquery used in an expression, once per statement if it ignores the outer row.
-    fn exec_subquery(
-        &self,
-        sq: &Query,
-        env: &RowEnv<'_>,
-        ctes: &CteMap,
-    ) -> SqlResult<Arc<QueryResult>> {
-        let cached = self.subquery_cache.borrow().get(&sq.id).cloned();
-        match cached {
-            Some(Some(qr)) => return Ok(qr),
-            Some(None) => {}
-            None => {
-                // Without outer rows in scope this only fails to find a column if it needs one.
-                let outer = self.outer_scope.take();
-                let res = self.exec_query_with_ctes(sq, env.params, ctes);
-                self.outer_scope.replace(outer);
-                let res = match res {
-                    Ok(qr) => Some(Arc::new(qr)),
-                    Err(e) if e.sqlstate() == "42703" => None,
-                    Err(e) => return Err(e),
-                };
-                self.subquery_cache.borrow_mut().insert(sq.id, res.clone());
-                if let Some(qr) = res {
-                    return Ok(qr);
-                }
-            }
-        }
-        let row = OuterRow {
-            names: env.col_names.to_vec(),
-            values: env.values.to_vec(),
-            types: env.types.to_vec(),
-        };
-        self.with_outer_row(env.outer, row, || {
-            self.exec_query_with_ctes(sq, env.params, ctes)
-        })
-        .map(Arc::new)
-    }
-
-    /// Rows of the surrounding queries.
-    fn outer(&self) -> Arc<Vec<OuterRow>> {
-        Arc::clone(&self.outer_scope.borrow())
-    }
-
-    /// Run `f` with one more surrounding row, inside the rows in `outer`.
-    fn with_outer_row<T>(&self, outer: &[OuterRow], row: OuterRow, f: impl FnOnce() -> T) -> T {
-        let mut stack = outer.to_vec();
-        stack.push(row);
-        let before = self.outer_scope.replace(Arc::new(stack));
-        let res = f();
-        self.outer_scope.replace(before);
-        res
-    }
-
-    /// First column of a subquery's rows.
-    fn exec_array_subquery(&self, sq: &Query, env: &RowEnv<'_>, ctes: &CteMap) -> SqlResult<Value> {
-        let qr = self.exec_subquery(sq, env, ctes)?;
-        check_columns(&qr, 1)?;
-        let first = |r: &Vec<Value>| r.first().cloned().unwrap_or(Value::Null);
-        Value::array(qr.rows.iter().map(first).collect())
-    }
-
     /// Run a query inside another one, or one from a view, with the `WITH` queries in scope.
     fn exec_query_with_ctes(
         &self,
@@ -4381,6 +4311,7 @@ impl Session {
             };
             let qr = self.exec_cte(cte, q, query.recursive, params, &ctes)?;
             self.add_cte(&mut ctes, cte, qr)?;
+            self.forget_subqueries_of_cte(&cte.name);
         }
         self.exec_query_body(query, params, &ctes)
     }
@@ -4443,6 +4374,7 @@ impl Session {
             let types: Vec<DataType> = cols.iter().map(|c| c.data_type.clone()).collect();
             let mut keyed = Vec::with_capacity(rows.len());
             for row in rows {
+                self.interrupt.tick()?;
                 let env = RowEnv {
                     col_names: &names,
                     values: &row,
@@ -5731,8 +5663,9 @@ impl Session {
                 names: left_names.to_vec(),
                 values: lrow.clone(),
                 types: left_types.to_vec(),
+                was_read: WasRead::default(),
             };
-            let rres = self.with_outer_row(&outer, row, || {
+            let (rres, _) = self.with_outer_row(&outer, row, || {
                 self.scan_table_factor(&join.right, None, &[], None, params, ctes)
             });
             let (_, _, rrows) = rres?;
@@ -5963,6 +5896,7 @@ impl Session {
                 }
 
                 // Versioned SQL Views (`CREATE VIEW`)
+                let before_view = QueryId::default();
                 let sp = self.search_path();
                 let view_opt = if let Some(s) = schema.as_deref() {
                     load_view_in_schema(&scoped_view, s, name)?
@@ -5988,6 +5922,8 @@ impl Session {
                     // The view cannot see the `WITH` queries around it.
                     let res = self.exec_query_with_ctes(&vs.query, params, &CteMap::new());
                     self.view_depth.set(depth);
+                    // Reading the view again gives its subqueries new ids.
+                    (self.subqueries.borrow_mut()).retain(|id, _| *id < before_view);
                     let qr = res?;
                     let names = qr
                         .columns
@@ -6018,7 +5954,9 @@ impl Session {
                 // Bind outer-row column values (for correlated subqueries / LATERAL) into literals
                 // so `plan_table_scan` can use PK/secondary indexes instead of O(N*M) SeqScans.
                 let outer = self.outer();
-                let bind = |e: &Expr| bind_outer_refs(e, &tbl, alias.as_deref(), &outer);
+                let bound_rows = RefCell::new(Vec::new());
+                let bind =
+                    |e: &Expr| bind_outer_refs(e, &tbl, alias.as_deref(), &outer, &bound_rows);
                 let bound_where = where_clause.filter(|_| !outer.is_empty()).map(bind);
                 let bound_order_by: Option<Vec<OrderByExpr>> = (!outer.is_empty()).then(|| {
                     let bind = |o: &OrderByExpr| OrderByExpr {
@@ -6040,6 +5978,27 @@ impl Session {
                     &self.interrupt,
                     &mut was_full_scan,
                 )?;
+                let bound_rows = bound_rows.into_inner();
+                if !was_full_scan && !bound_rows.is_empty() {
+                    // Outer values that only take part in WHERE are looked up when it runs. Here
+                    // those count that decide what to read from the index.
+                    let planning = Planning {
+                        view: &scoped_view,
+                        env: &RowEnv::empty(params, &self.branch),
+                        interrupt: &self.interrupt,
+                        max_lookup_cost: u64::MAX,
+                    };
+                    let plan = |filter, order_by| {
+                        let alias = alias.as_deref();
+                        plan_table_scan(&planning, &tbl, alias, filter, order_by, limit_hint)
+                            .map(|plan| format!("{plan:?}"))
+                    };
+                    let bound_order_by = bound_order_by.as_deref().unwrap_or(order_by);
+                    if plan(bound_where.as_ref(), bound_order_by)? != plan(where_clause, order_by)?
+                    {
+                        bound_rows.iter().for_each(|row| row.was_read.set());
+                    }
+                }
                 if was_full_scan && self.is_tracking_reads() {
                     self.record_full_table_scan(&tbl.name);
                 }
@@ -6481,38 +6440,8 @@ impl Session {
                 let wanted = (wanted.iter())
                     .map(|e| self.eval_expr_full(e, env, ctes))
                     .collect::<SqlResult<Vec<_>>>()?;
-                let qr = self.exec_subquery(subquery, env, ctes)?;
-                check_columns(&qr, wanted.len())?;
-                if let ([v], false) = (&wanted[..], qr.rows.is_empty())
-                    && let Some(found) = self.probe_in_subquery(subquery.id, &qr.rows, v)
-                {
-                    return Ok(found.map_or(Value::Null, |f| Value::Bool(f != *negated)));
-                }
-                let mut unknown = false;
-                for r in &qr.rows {
-                    self.interrupt.tick()?;
-                    let mut equal = Some(true);
-                    for (v, item) in wanted.iter().zip(r) {
-                        let same = crate::eval::eval_binary(BinaryOp::Eq, v.clone(), item.clone())?;
-                        match same.as_bool()? {
-                            Some(true) => {}
-                            Some(false) => {
-                                equal = Some(false);
-                                break;
-                            }
-                            None => equal = None,
-                        }
-                    }
-                    match equal {
-                        Some(true) => return Ok(Value::Bool(!negated)),
-                        Some(false) => {}
-                        None => unknown = true,
-                    }
-                }
-                Ok(match unknown {
-                    true => Value::Null,
-                    false => Value::Bool(*negated),
-                })
+                let found = self.is_in_subquery(&wanted, subquery, env, ctes)?;
+                Ok(found.map_or(Value::Null, |found| Value::Bool(found != *negated)))
             }
             Expr::Case {
                 operand,
@@ -6550,6 +6479,16 @@ impl Session {
                 right,
             } => {
                 let lv = self.eval_expr_full(expr, env, ctes)?;
+                // The same as `IN` and `NOT IN`.
+                let negated = match (op, all) {
+                    (BinaryOp::Eq, false) => Some(false),
+                    (BinaryOp::Neq, true) => Some(true),
+                    _ => None,
+                };
+                if let (Some(negated), Expr::Subquery(sq)) = (negated, right.as_ref()) {
+                    let found = self.is_in_subquery(&[lv], sq, env, ctes)?;
+                    return Ok(found.map_or(Value::Null, |found| Value::Bool(found != negated)));
+                }
                 let rv = if let Expr::Subquery(sq) = right.as_ref() {
                     self.exec_array_subquery(sq, env, ctes)?
                 } else {
@@ -6857,6 +6796,7 @@ impl Session {
                         Ok(Value::Text(val))
                     }
                     "set_config" => {
+                        count_volatile_call();
                         let Some(key_v) = vals.first().filter(|v| !v.is_null()) else {
                             return Ok(Value::Null);
                         };
@@ -6915,6 +6855,7 @@ impl Session {
                     }
 
                     "pg_advisory_unlock_all" => {
+                        count_volatile_call();
                         self.store.advisory_unlock_all(self.lock_owner);
                         Ok(Value::Text(String::new()))
                     }
@@ -6923,6 +6864,7 @@ impl Session {
                     | "pg_advisory_xact_lock"
                     | "pg_try_advisory_lock"
                     | "pg_try_advisory_xact_lock" => {
+                        count_volatile_call();
                         let Some(key) = self.advisory_key(&vals)? else {
                             return Ok(Value::Null);
                         };
@@ -7118,49 +7060,6 @@ impl Session {
         }
     }
 
-    /// Look `v` up in the rows of an `IN` subquery that has one column and only runs once. The inner
-    /// `None` is `NULL`, and the outer one says that all rows have to be compared one by one.
-    fn probe_in_subquery(
-        &self,
-        id: QueryId,
-        rows: &[Vec<Value>],
-        v: &Value,
-    ) -> Option<Option<bool>> {
-        if !(self.subquery_cache.borrow().get(&id)).is_some_and(Option::is_some) {
-            return None;
-        }
-        if v.is_null() {
-            return Some(None);
-        }
-        let cached = self.in_subquery_cache.borrow().get(&id).cloned();
-        let entry = cached.unwrap_or_else(|| {
-            let known = || rows.iter().map(|r| &r[0]).filter(|x| !x.is_null());
-            let keys = JoinKeys::new(known());
-            let set: HashSet<_> = known().map(|x| keys.key(x)).collect();
-            // Values of other types are equal by rules that hashes do not know.
-            let kind = known().next().map(std::mem::discriminant);
-            let entry = Arc::new(InSubqueryEntry {
-                kind: kind.filter(|k| known().all(|x| std::mem::discriminant(x) == *k)),
-                has_null: known().count() < rows.len(),
-                keys,
-                set,
-            });
-            (self.in_subquery_cache.borrow_mut()).insert(id, Arc::clone(&entry));
-            entry
-        });
-        if entry.set.is_empty() {
-            return Some(None);
-        }
-        if entry.kind != Some(std::mem::discriminant(v)) {
-            return None;
-        }
-        Some(match entry.set.contains(&entry.keys.key(v)) {
-            true => Some(true),
-            false if entry.has_null => None,
-            false => Some(false),
-        })
-    }
-
     /// `None` if an argument is NULL.
     fn advisory_key(&self, args: &[Value]) -> SqlResult<Option<AdvisoryKey>> {
         let mut parts = Vec::new();
@@ -7190,6 +7089,7 @@ impl Session {
         env: &RowEnv<'_>,
         ctes: &CteMap,
     ) -> SqlResult<Value> {
+        count_volatile_call();
         match name.to_ascii_lowercase().as_str() {
             "kvist_current_commit" => {
                 let cid = self.active_commit_id()?;
@@ -7407,6 +7307,7 @@ impl Session {
             let mut gkey_buf = Vec::with_capacity(cg.len());
             for chunk in rows.chunks(crate::vectorized::CHUNK_SIZE) {
                 for r in chunk {
+                    self.interrupt.tick()?;
                     gkey_buf.clear();
                     for ge in cg {
                         let gv = ge.eval_val(r)?;
@@ -7440,6 +7341,7 @@ impl Session {
             // General path: supports FILTER (WHERE ...), aggregate ORDER BY, json_object_agg, subqueries!
             let mut grouped_rows: HashMap<GroupKey, Vec<usize>> = HashMap::new();
             for (r_idx, r) in rows.iter().enumerate() {
+                self.interrupt.tick()?;
                 let env = RowEnv {
                     col_names: col_bindings,
                     values: r,
@@ -7492,6 +7394,7 @@ impl Session {
                             let mut keyed: Vec<(Vec<Value>, usize)> =
                                 Vec::with_capacity(r_indices.len());
                             for &ri in r_indices {
+                                self.interrupt.tick()?;
                                 let env = RowEnv {
                                     col_names: col_bindings,
                                     values: &rows[ri],
@@ -7524,6 +7427,7 @@ impl Session {
                         };
 
                         for ri in ordered_indices {
+                            self.interrupt.tick()?;
                             let env = RowEnv {
                                 col_names: col_bindings,
                                 values: &rows[ri],
@@ -7771,6 +7675,7 @@ impl Session {
         let outer = self.outer();
         let mut out_rows = Vec::with_capacity(rows.len());
         for r in rows {
+            self.interrupt.tick()?;
             let env = RowEnv {
                 col_names: col_bindings,
                 values: r,
@@ -7921,7 +7826,7 @@ pub(crate) fn scan_table_candidates(
             };
             if val.has_other_keys() {
                 *was_full_scan = true;
-                return all_rows(view, schema);
+                return all_rows(view, schema, interrupt);
             }
             let rk = encode_row_key(schema.id, &[val]);
             if let Some(rv) = view.kv_get(&rk)? {
@@ -7944,12 +7849,13 @@ pub(crate) fn scan_table_candidates(
             };
             if val.has_other_keys() {
                 *was_full_scan = true;
-                return all_rows(view, schema);
+                return all_rows(view, schema, interrupt);
             }
             let pref = encode_index_lookup_prefix(schema.id, index_id, &[val]);
             let hits = view.kv_scan_prefix(&pref)?;
             let mut out = Vec::with_capacity(hits.len());
             for (ik, _) in hits {
+                interrupt.tick()?;
                 let rk = index_entry_row_key(&ik, idx.columns.len())?.to_vec();
                 if let Some(rv) = view.kv_get(&rk)? {
                     out.push((rk, rows.decode(&rv)?));
@@ -7969,6 +7875,7 @@ pub(crate) fn scan_table_candidates(
                 view.kv_range_limit(start_key.as_deref(), end_key.as_deref(), limit_pushdown)?;
             let mut out = Vec::with_capacity(hits.len());
             for (k, v) in hits {
+                interrupt.tick()?;
                 if index.is_none() {
                     out.push((k, rows.decode(&v)?));
                     continue;
@@ -8026,6 +7933,7 @@ pub(crate) fn scan_table_candidates(
             if let Some(row_keys) = gin_search_contains(view, schema.id, index_id, &needle_json)? {
                 let mut out = Vec::with_capacity(row_keys.len());
                 for rk in row_keys {
+                    interrupt.tick()?;
                     if let Some(rv) = view.kv_get(&rk)? {
                         out.push((rk, rows.decode(&rv)?));
                     }
@@ -8033,12 +7941,7 @@ pub(crate) fn scan_table_candidates(
                 Ok(out)
             } else {
                 *was_full_scan = true;
-                let raw = view.kv_scan_prefix(&row_prefix(schema.id))?;
-                let mut out = Vec::with_capacity(raw.len());
-                for (rk, rv) in raw {
-                    out.push((rk, rows.decode(&rv)?));
-                }
-                Ok(out)
+                all_rows(view, schema, interrupt)
             }
         }
         ScanPlan::GinTextScan {
@@ -8055,6 +7958,7 @@ pub(crate) fn scan_table_candidates(
                 Some(row_keys) => {
                     let mut out = Vec::with_capacity(row_keys.len());
                     for rk in row_keys {
+                        interrupt.tick()?;
                         if let Some(rv) = view.kv_get(&rk)? {
                             out.push((rk, rows.decode(&rv)?));
                         }
@@ -8063,7 +7967,7 @@ pub(crate) fn scan_table_candidates(
                 }
                 None => {
                     *was_full_scan = true;
-                    all_rows(view, schema)
+                    all_rows(view, schema, interrupt)
                 }
             }
         }
@@ -8113,12 +8017,7 @@ pub(crate) fn scan_table_candidates(
         } => {
             if where_clause.is_some() {
                 *was_full_scan = true;
-                let raw = view.kv_scan_prefix(&row_prefix(schema.id))?;
-                let mut out = Vec::with_capacity(raw.len());
-                for (rk, rv) in raw {
-                    out.push((rk, rows.decode(&rv)?));
-                }
-                return Ok(out);
+                return all_rows(view, schema, interrupt);
             }
             let q = eval_expr(&query_expr, &env)?.to_pg_text();
             let hits = fts_bm25_search(view, schema.id, index_id, &q, k)?;
@@ -8126,15 +8025,11 @@ pub(crate) fn scan_table_candidates(
                 // Fall back to exact scan when fewer than `k` rows match the inverted index
                 // so `ORDER BY bm25_score(...) DESC LIMIT k` still returns zero-score rows.
                 *was_full_scan = true;
-                let raw = view.kv_scan_prefix(&row_prefix(schema.id))?;
-                let mut out = Vec::with_capacity(raw.len());
-                for (rk, rv) in raw {
-                    out.push((rk, rows.decode(&rv)?));
-                }
-                return Ok(out);
+                return all_rows(view, schema, interrupt);
             }
             let mut out = Vec::with_capacity(hits.len());
             for (rk, _) in hits {
+                interrupt.tick()?;
                 if let Some(rv) = view.kv_get(&rk)? {
                     out.push((rk, rows.decode(&rv)?));
                 }
@@ -8148,6 +8043,7 @@ pub(crate) fn scan_table_candidates(
                 view.kv_range_limit(Some(&pref), next_prefix(&pref).as_deref(), limit_pushdown)?;
             let mut out = Vec::with_capacity(raw.len());
             for (rk, rv) in raw {
+                interrupt.tick()?;
                 out.push((rk, rows.decode(&rv)?));
             }
             Ok(out)
@@ -8155,11 +8051,18 @@ pub(crate) fn scan_table_candidates(
     }
 }
 
-fn all_rows(view: &dyn KvView, schema: &TableSchema) -> SqlResult<KeyedRows> {
+fn all_rows(
+    view: &dyn KvView,
+    schema: &TableSchema,
+    interrupt: &Interrupt,
+) -> SqlResult<KeyedRows> {
     let rows = RowDecoder::new(schema);
     view.kv_scan_prefix(&row_prefix(schema.id))?
         .into_iter()
-        .map(|(rk, rv)| Ok((rk, rows.decode(&rv)?)))
+        .map(|(rk, rv)| {
+            interrupt.tick()?;
+            Ok((rk, rows.decode(&rv)?))
+        })
         .collect()
 }
 
@@ -8665,56 +8568,52 @@ fn resolve_scan_order_by(order_by: &[OrderByExpr], projection: &[SelectItem]) ->
 
 /// Substitute bound outer-scope column values into `expr` (leaving references to `schema`/`alias`
 /// untouched) so the physical planner can use indexes for correlated subqueries (`WHERE o.uid = u.id`).
-fn bind_outer_refs(
+/// The rows they are from and that nothing read so far are added to `bound_rows`.
+fn bind_outer_refs<'a>(
     expr: &Expr,
     schema: &TableSchema,
     alias: Option<&str>,
-    outer: &[OuterRow],
+    outer: &'a [OuterRow],
+    bound_rows: &RefCell<Vec<&'a OuterRow>>,
 ) -> Expr {
     if extract_col_for_scan(expr, schema, alias).is_some() {
         return expr.clone();
     }
-    let lookup_outer = |qual: Option<&str>, col: &str| -> Option<Value> {
-        for row in outer.iter().rev() {
-            let mut found = None;
-            let mut count = 0usize;
-            for ((t, c), v) in row.names.iter().zip(&row.values) {
-                let name_ok = c.eq_ignore_ascii_case(col);
-                let qual_ok = match qual {
-                    Some(q) => t.as_deref().is_some_and(|tn| tn.eq_ignore_ascii_case(q)),
-                    None => true,
-                };
-                if name_ok && qual_ok {
-                    found = Some(v.clone());
-                    count += 1;
-                }
-            }
-            if count == 1 {
-                return found;
-            }
-            if count > 1 {
-                return None;
-            }
+    // Like `RowEnv::lookup`: the first match of the innermost query wins. NULL is bound too: it
+    // equals nothing, so the index finds that no row matches.
+    let lookup_outer = |qual: Option<&str>, col: &str| {
+        let is_table = |t: &str| qual.is_none_or(|q| t.eq_ignore_ascii_case(q));
+        if col.eq_ignore_ascii_case("ctid") && is_table(alias.unwrap_or(&schema.name)) {
+            // The table has this column too, but not in its schema.
+            return expr.clone();
         }
-        None
+        let is_column = |(t, c): &(Option<String>, String)| {
+            c.eq_ignore_ascii_case(col) && (qual.is_none() || t.as_deref().is_some_and(is_table))
+        };
+        let found = (outer.iter().rev()).find_map(|row| {
+            let i = row.names.iter().position(is_column)?;
+            Some((row, row.values.get(i)?))
+        });
+        let Some((row, value)) = found else {
+            return expr.clone();
+        };
+        if !row.was_read.get() {
+            bound_rows.borrow_mut().push(row);
+        }
+        Expr::Literal(value.clone())
     };
+    let bind = |e: &Expr| Box::new(bind_outer_refs(e, schema, alias, outer, bound_rows));
     match expr {
-        Expr::Identifier(c) => lookup_outer(None, c)
-            .filter(|v| !v.is_null())
-            .map(Expr::Literal)
-            .unwrap_or_else(|| expr.clone()),
-        Expr::CompoundIdent(parts) if parts.len() == 2 => lookup_outer(Some(&parts[0]), &parts[1])
-            .filter(|v| !v.is_null())
-            .map(Expr::Literal)
-            .unwrap_or_else(|| expr.clone()),
+        Expr::Identifier(c) => lookup_outer(None, c),
+        Expr::CompoundIdent(parts) if parts.len() == 2 => lookup_outer(Some(&parts[0]), &parts[1]),
         Expr::Binary { left, op, right } => Expr::Binary {
-            left: Box::new(bind_outer_refs(left, schema, alias, outer)),
+            left: bind(left),
             op: *op,
-            right: Box::new(bind_outer_refs(right, schema, alias, outer)),
+            right: bind(right),
         },
         Expr::Unary { op, expr: inner } => Expr::Unary {
             op: *op,
-            expr: Box::new(bind_outer_refs(inner, schema, alias, outer)),
+            expr: bind(inner),
         },
         Expr::Cast {
             expr: inner,
@@ -8723,7 +8622,7 @@ fn bind_outer_refs(
             numeric_scale,
             type_name,
         } => Expr::Cast {
-            expr: Box::new(bind_outer_refs(inner, schema, alias, outer)),
+            expr: bind(inner),
             data_type: data_type.clone(),
             numeric_precision: *numeric_precision,
             numeric_scale: *numeric_scale,
@@ -8735,9 +8634,9 @@ fn bind_outer_refs(
             high,
             negated,
         } => Expr::Between {
-            expr: Box::new(bind_outer_refs(e, schema, alias, outer)),
-            low: Box::new(bind_outer_refs(low, schema, alias, outer)),
-            high: Box::new(bind_outer_refs(high, schema, alias, outer)),
+            expr: bind(e),
+            low: bind(low),
+            high: bind(high),
             negated: *negated,
         },
         _ => expr.clone(),
