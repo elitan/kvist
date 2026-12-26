@@ -15,7 +15,7 @@ use rand::{Rng, SeedableRng};
 use crate::btree::DiffEntry;
 use crate::dag::MergeStrategy;
 use crate::io::{Clock, SimClock, SimIo};
-use crate::store::{KvistStore, StoreConfig, WriteBatch};
+use crate::store::{KvistStore, OnlineCheckpoint, StoreConfig, WriteBatch};
 
 /// Short enough that every vacuum drops something.
 const HISTORY_RETENTION: Duration = Duration::from_secs(2);
@@ -55,6 +55,7 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
         auto_checkpoint_wal_bytes: 32 * 1024, // Frequent checkpoints
         background_checkpoints: false,
         history_retention: Some(HISTORY_RETENTION),
+        online_checkpoint: OnlineCheckpoint::EARLY,
     };
 
     let mut store = KvistStore::open_with_io(

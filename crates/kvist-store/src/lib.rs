@@ -43,9 +43,9 @@ pub use locks::{AdvisoryKey, LOCK_POLL, RowLockFuture, RowLockGuard};
 pub use page::{PAGE_SIZE, PageId};
 pub use reactive::{CommitEvent, KeyRange, ReactiveRegistry, ReadSet, RegisterSummary};
 pub use store::{
-    CheckpointReader, DATABASE_KEY_PREFIX, KvistStore, MergeReport, PageAudit, ReadSnapshot,
-    SEQUENCE_KEY_PREFIX, SequenceState, StoreConfig, StoreStats, VacuumReport, WalSyncFuture,
-    WriteBatch, next_prefix, strip_database_prefix,
+    CheckpointReader, DATABASE_KEY_PREFIX, KvistStore, MergeReport, OnlineCheckpoint, PageAudit,
+    ReadSnapshot, SEQUENCE_KEY_PREFIX, SequenceState, StoreConfig, StoreStats, VacuumReport,
+    WalSyncFuture, WriteBatch, next_prefix, strip_database_prefix,
 };
 pub use superblock::FIRST_DATA_PAGE;
 pub use table_locks::{TableLockGuard, TableLockMode};

@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use kvist_store::{KvistStore, SimClock, SimIo, StorageIo, StoreConfig, WriteBatch};
+use kvist_store::{
+    KvistStore, OnlineCheckpoint, SimClock, SimIo, StorageIo, StoreConfig, WriteBatch,
+};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -73,6 +75,7 @@ impl Disks {
         let config = StoreConfig {
             cache_pages: Some(cache_pages),
             history_retention: Some(std::time::Duration::ZERO),
+            online_checkpoint: OnlineCheckpoint::EARLY,
             ..StoreConfig::default()
         };
         let (data, wal) = (self.data.clone(), self.wal.clone());
@@ -133,6 +136,7 @@ fn waiting_for_durability_writes_failed_records_again() {
 #[test]
 fn acknowledged_writes_survive_disk_errors_under_cache_pressure() {
     const WRITERS: u64 = 3;
+    let mut online = 0;
     for seed in 0..12 {
         let mut rng = StdRng::seed_from_u64(seed);
         let disks = Disks::new();
@@ -179,7 +183,10 @@ fn acknowledged_writes_survive_disk_errors_under_cache_pressure() {
                     .collect();
                 s.spawn(|| {
                     while !done.load(Ordering::SeqCst) {
-                        disks.clock.advance(1);
+                        // Otherwise the history gets long, and checkpoints write it differently.
+                        if seed % 2 == 0 {
+                            disks.clock.advance(1);
+                        }
                         let _ = store.checkpoint();
                         let _ = store.vacuum();
                         std::thread::yield_now();
@@ -197,6 +204,7 @@ fn acknowledged_writes_survive_disk_errors_under_cache_pressure() {
                 }
                 done.store(true, Ordering::SeqCst);
             });
+            online += store.stats().online_checkpoints;
             drop(store);
             disks.data.fail_sync.store(0, Ordering::SeqCst);
             disks.data.fail_write.store(0, Ordering::SeqCst);
@@ -213,6 +221,7 @@ fn acknowledged_writes_survive_disk_errors_under_cache_pressure() {
             }
         }
     }
+    assert!(online > 0);
 }
 
 /// Every row must be what its writer wrote last, up to the round it has committed.

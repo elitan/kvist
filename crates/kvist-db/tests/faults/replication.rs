@@ -23,13 +23,13 @@ fn rows(store: &KvistStore, branch: &str) -> Rows {
     snap.range(None, None).unwrap().into_iter().collect()
 }
 
-struct Primary {
+pub(crate) struct Primary {
     store: KvistStore,
-    addr: SocketAddr,
+    pub addr: SocketAddr,
     _stop: watch::Sender<bool>,
 }
 
-async fn serve(store: KvistStore) -> Primary {
+pub(crate) async fn serve(store: KvistStore) -> Primary {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = watch::channel(false);

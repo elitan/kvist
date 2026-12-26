@@ -54,6 +54,11 @@ pub(crate) struct ChainStart {
 }
 
 impl ChainStart {
+    /// Is any of it written yet?
+    pub fn has_pages(&self) -> bool {
+        !self.pages.is_empty()
+    }
+
     /// How many bytes are waiting for the rest of the chain.
     pub fn pending_len(&self) -> usize {
         self.pending.len()

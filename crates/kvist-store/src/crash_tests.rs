@@ -4,7 +4,7 @@
 //! every write and sync of a real multi-threaded run is recorded. Any prefix of that recording is
 //! a possible crash: what was synced is there, and anything later may be there, missing or torn.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -13,10 +13,19 @@ use parking_lot::Mutex;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use crate::{KvistStore, Result, SimIo, StorageIo, StoreConfig, SystemClock, WriteBatch};
+use crate::page::PAGE_SIZE;
+use crate::superblock::{SUPERBLOCK_A_PAGE, SUPERBLOCK_B_PAGE};
+use crate::{
+    Clock, KvistStore, OnlineCheckpoint, Result, SimClock, SimIo, StorageIo, StoreConfig,
+    SystemClock, WriteBatch,
+};
 
 const DATA: usize = 0;
 const WAL: usize = 1;
+const SUPERBLOCKS: [u64; 2] = [
+    SUPERBLOCK_A_PAGE * PAGE_SIZE as u64,
+    SUPERBLOCK_B_PAGE * PAGE_SIZE as u64,
+];
 
 enum Event {
     Write(usize, u64, Vec<u8>),
@@ -95,7 +104,9 @@ fn crash(before: &Files, log: &[Event], cut: usize, rng: &mut StdRng) -> Files {
                         continue;
                     }
                     if chance < 1.0 && rng.random_bool(0.3) {
-                        n = rng.random_range(0..n);
+                        // A superblock only uses the start of its page.
+                        let most = if rng.random() { n } else { n.min(100) };
+                        n = rng.random_range(0..most);
                     }
                 }
                 let (file, start) = (&mut files[*f], *offset as usize);
@@ -115,6 +126,17 @@ fn crash(before: &Files, log: &[Event], cut: usize, rng: &mut StdRng) -> Files {
 
 /// Open `files`, recording all changes to them.
 fn open(files: &Files, sync_time: Duration, retention: Option<Duration>) -> (KvistStore, Log) {
+    let clock = Arc::new(SystemClock);
+    open_with(files, sync_time, retention, 16 * 1024, clock)
+}
+
+fn open_with(
+    files: &Files,
+    sync_time: Duration,
+    retention: Option<Duration>,
+    auto_checkpoint_wal_bytes: u64,
+    clock: Arc<dyn Clock>,
+) -> (KvistStore, Log) {
     let log = Log::default();
     let io = |file: usize| {
         let inner = SimIo::new();
@@ -130,11 +152,11 @@ fn open(files: &Files, sync_time: Duration, retention: Option<Duration>) -> (Kvi
     };
     let config = StoreConfig {
         cache_pages: Some(64),
-        auto_checkpoint_wal_bytes: 16 * 1024,
+        auto_checkpoint_wal_bytes,
         history_retention: retention,
         ..StoreConfig::default()
     };
-    let store = KvistStore::open_with_io(io(DATA), io(WAL), Arc::new(SystemClock), config);
+    let store = KvistStore::open_with_io(io(DATA), io(WAL), clock, config);
     (store.expect("recovery failed"), log)
 }
 
@@ -181,11 +203,15 @@ fn verify(store: &KvistStore, writers: u32, acked: &BTreeMap<u32, u32>) -> Vec<u
 #[test]
 fn a_crash_at_any_moment_loses_nothing() {
     const WRITERS: u32 = 4;
-    for (seed, sync_us) in [(1, 0), (2, 300), (3, 3_000)] {
+    let mut online = 0;
+    // The longer the history, the more of it a checkpoint writes without locking out writers. How
+    // much 60 ms are depends on the machine, so the last one keeps everything.
+    for (seed, sync_us, keep_ms) in [(1, 0, Some(0)), (2, 300, Some(60)), (3, 3_000, None)] {
+        let retention = keep_ms.map(Duration::from_millis);
         let mut rng = StdRng::seed_from_u64(seed);
         let sync_time = Duration::from_micros(sync_us);
         let empty = [Vec::new(), Vec::new()];
-        let (store, log) = open(&empty, sync_time, Some(Duration::ZERO));
+        let (store, log) = open(&empty, sync_time, retention);
         store.create_branch("dev", "main").unwrap();
         let ready = log.lock().len();
         let stop = AtomicBool::new(false);
@@ -238,13 +264,27 @@ fn a_crash_at_any_moment_loses_nothing() {
             stop.store(true, Ordering::Relaxed);
         });
         assert!(store.stats().checkpoint_generation > 10);
+        online += store.stats().online_checkpoints;
+        // Checkpoints wrote pages while commits changed them.
+        store.checkpoint().unwrap();
+        store.check_cache();
         assert_eq!(store.audit().unwrap().leaked, []);
         drop(store);
 
         let log = log.lock();
         assert!(!log.iter().any(|ev| matches!(ev, Event::Overlap)));
-        for _ in 0..150 {
-            let cut = rng.random_range(ready..=log.len());
+        let is_superblock =
+            |i: &usize| matches!(&log[*i], Event::Write(DATA, o, _) if SUPERBLOCKS.contains(o));
+        let superblocks: Vec<usize> = (ready..log.len()).filter(is_superblock).collect();
+        for i in 0..200 {
+            // Half of them close to the most delicate moment: from before the first superblock of a
+            // checkpoint until after the reset of the WAL.
+            let cut = if i % 2 == 0 {
+                let near = superblocks[rng.random_range(0..superblocks.len())];
+                (near + rng.random_range(0..8)).clamp(ready + 2, log.len() + 2) - 2
+            } else {
+                rng.random_range(ready..=log.len())
+            };
             let mut acked = BTreeMap::new();
             for ev in &log[..cut] {
                 if let Event::Acked(t, n) = *ev {
@@ -275,6 +315,107 @@ fn a_crash_at_any_moment_loses_nothing() {
             }
         }
     }
+    assert!(online > 10, "{online}");
+}
+
+/// A vacuum makes a checkpoint without the old commits, then hands out the pages that only those
+/// used, and makes another checkpoint. In between, commits and the second checkpoint already write
+/// to these pages, while the superblock is still that of the first one.
+#[test]
+fn a_crash_between_the_checkpoints_of_a_vacuum_loses_nothing() {
+    const WRITERS: u32 = 3;
+    let (mut cuts, mut reused, mut acked_between) = (0, 0, 0);
+    for seed in 0..6 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let empty = [Vec::new(), Vec::new()];
+        let sync_time = Duration::from_micros(300);
+        // Only the vacuum makes checkpoints.
+        let clock = Arc::new(SimClock::new(1_000_000));
+        let (store, log) = open_with(&empty, sync_time, Some(Duration::ZERO), 0, clock.clone());
+        store.create_branch("dev", "main").unwrap();
+        for n in 1..=5 {
+            commit(&store, 0, n);
+            log.lock().push(Event::Acked(0, n));
+        }
+        store.create_snapshot("keep", "main").unwrap();
+        let kept = store.read_snapshot("keep").unwrap().range(None, None);
+        let kept = kept.unwrap();
+        let (stop, mut vacuums) = (AtomicBool::new(false), Vec::new());
+        std::thread::scope(|sc| {
+            for t in 0..WRITERS {
+                let (store, log, stop) = (&store, &log, &stop);
+                sc.spawn(move || {
+                    for n in if t == 0 { 6 } else { 1 }.. {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        commit(store, t, n);
+                        log.lock().push(Event::Acked(t, n));
+                    }
+                });
+            }
+            for _ in 0..4 {
+                // These are too new for the vacuum, and enough history to write some of it early.
+                clock.advance(10);
+                let enough = store.stats().wal_lsn + 200;
+                while store.stats().wal_lsn < enough {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let start = log.lock().len();
+                let freed = store.vacuum().unwrap().pages_freed;
+                vacuums.push((start, log.lock().len(), freed));
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(store.stats().online_checkpoints > 0);
+        drop(store);
+
+        let log = log.lock();
+        for (start, end, freed) in vacuums {
+            let superblocks: Vec<usize> = (start..end)
+                .filter(|&i| matches!(&log[i], Event::Write(DATA, o, _) if SUPERBLOCKS.contains(o)))
+                .collect();
+            // The first checkpoint is done, and the second one has not switched yet.
+            let &[_, first, second, ..] = &superblocks[..] else {
+                continue;
+            };
+            assert!(freed > 0);
+            let written = |events: &[Event]| -> BTreeSet<u64> {
+                let writes = events.iter().filter_map(|ev| match ev {
+                    Event::Write(DATA, o, data) => {
+                        Some(o / PAGE_SIZE as u64..(o + data.len() as u64) / PAGE_SIZE as u64)
+                    }
+                    _ => None,
+                });
+                writes.flatten().collect()
+            };
+            let (old, new) = (written(&log[..start]), written(&log[first + 1..second]));
+            reused += new.intersection(&old).count();
+            let acks = log[first..second].iter();
+            acked_between += acks.filter(|ev| matches!(ev, Event::Acked(..))).count();
+            for cut in first..=second + 1 {
+                cuts += 1;
+                let mut acked = BTreeMap::new();
+                for ev in &log[..cut] {
+                    if let Event::Acked(t, n) = *ev {
+                        acked.insert(t, n);
+                    }
+                }
+                let files = crash(&empty, &log, cut, &mut rng);
+                let (store, _) = open(&files, Duration::ZERO, Some(Duration::ZERO));
+                let last = verify(&store, WRITERS, &acked);
+                let snap = store.read_snapshot("keep").unwrap();
+                assert!(snap.range(None, None).unwrap() == kept);
+                store.audit().unwrap();
+                commit(&store, 1, last[1] + 1);
+                store.vacuum().unwrap();
+                verify(&store, WRITERS, &acked);
+                assert_eq!(store.audit().unwrap().leaked, []);
+            }
+        }
+    }
+    println!("{cuts} crashes, {reused} pages used again, {acked_between} commits in between");
+    assert!(cuts > 0 && reused > 0 && acked_between > 0);
 }
 
 /// Blocks the first write to the file after `armed` was set, until told to go on.
@@ -283,6 +424,21 @@ struct GatedIo {
     armed: AtomicBool,
     started: mpsc::Sender<()>,
     resume: Mutex<mpsc::Receiver<()>>,
+}
+
+impl GatedIo {
+    /// Also returns what tells that the write has started, and what lets it go on.
+    fn new() -> (Arc<Self>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (started, on_start) = mpsc::channel();
+        let (go, resume) = mpsc::channel();
+        let io = Self {
+            inner: SimIo::new(),
+            armed: AtomicBool::new(false),
+            started,
+            resume: Mutex::new(resume),
+        };
+        (Arc::new(io), on_start, go)
+    }
 }
 
 impl StorageIo for GatedIo {
@@ -310,14 +466,7 @@ impl StorageIo for GatedIo {
 /// Checkpoints used to keep everybody waiting while they wrote the whole history.
 #[test]
 fn reads_and_commits_go_on_during_a_checkpoint() {
-    let (started, on_start) = mpsc::channel();
-    let (go, resume) = mpsc::channel();
-    let data = Arc::new(GatedIo {
-        inner: SimIo::new(),
-        armed: AtomicBool::new(false),
-        started,
-        resume: Mutex::new(resume),
-    });
+    let (data, on_start, go) = GatedIo::new();
     let wal = Arc::new(SimIo::new());
     let open = || {
         let (clock, config) = (Arc::new(SystemClock), StoreConfig::default());
@@ -366,4 +515,43 @@ fn reads_and_commits_go_on_during_a_checkpoint() {
     assert_eq!(commits(&store), before);
     assert_eq!(verify(&store, 1, &BTreeMap::from([(0, 150)])), [150]);
     store.read_branch("late").unwrap();
+}
+
+/// The checkpoint has written the old commits without the writer lock, and still needs them.
+#[test]
+fn a_vacuum_removes_no_commits_during_a_checkpoint() {
+    let (data, on_start, go) = GatedIo::new();
+    let wal = Arc::new(SimIo::new());
+    let clock = Arc::new(SimClock::new(1_000_000));
+    let open = || {
+        let config = StoreConfig {
+            history_retention: Some(Duration::ZERO),
+            online_checkpoint: OnlineCheckpoint::EARLY,
+            ..StoreConfig::default()
+        };
+        KvistStore::open_with_io(data.clone(), wal.clone(), clock.clone(), config).unwrap()
+    };
+    let store = open();
+    for n in 1..=100 {
+        commit(&store, 0, n);
+    }
+    clock.advance(10);
+    let commits = store.stats().commits;
+    data.armed.store(true, Ordering::SeqCst);
+    std::thread::scope(|sc| {
+        let checkpoint = sc.spawn(|| store.checkpoint());
+        on_start.recv().unwrap();
+        let vacuum = sc.spawn(|| store.vacuum());
+        std::thread::sleep(Duration::from_millis(100));
+        let during = store.stats().commits;
+        go.send(()).unwrap();
+        checkpoint.join().unwrap().unwrap();
+        assert!(vacuum.join().unwrap().unwrap().commits_removed > 50);
+        assert_eq!(during, commits);
+    });
+    assert!(store.stats().online_checkpoints > 0);
+    drop(store);
+    data.inner.drop_unsynced();
+    wal.drop_unsynced();
+    assert_eq!(verify(&open(), 1, &BTreeMap::from([(0, 100)])), [100]);
 }

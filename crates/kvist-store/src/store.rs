@@ -36,6 +36,40 @@ use crate::table_locks::{TableLockGuard, TableLockMode};
 use crate::wal::{KvOp, Wal, WalOp, WalReader};
 use crate::writeback::Writeback;
 
+/// When a checkpoint does part of its work before it locks out writers. This is not a setting:
+/// tests make it lower, so that small databases get there too.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct OnlineCheckpoint {
+    /// Below this number of commits, and of changed pages, a checkpoint does all of its work at
+    /// once: it is quick, and doing it in advance costs another sync.
+    pub min_commits: usize,
+    pub min_dirty_pages: usize,
+    /// Commits encoded at once while the DAG is locked for reading, which holds up new commits.
+    pub commits_per_step: usize,
+}
+
+impl OnlineCheckpoint {
+    pub const EARLY: Self = Self {
+        min_commits: 20,
+        min_dirty_pages: 8,
+        commits_per_step: 3,
+    };
+}
+
+impl Default for OnlineCheckpoint {
+    fn default() -> Self {
+        if cfg!(test) {
+            return Self::EARLY;
+        }
+        Self {
+            min_commits: 4096,
+            min_dirty_pages: 1024,
+            commits_per_step: 1024,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StoreConfig {
     /// Size of the page cache. `None` shares one cache size with all other such stores of the
@@ -49,6 +83,8 @@ pub struct StoreConfig {
     /// How far back time travel reaches after a [`KvistStore::vacuum`]. `None` keeps everything.
     /// Snapshots and branch heads are always kept.
     pub history_retention: Option<Duration>,
+    #[doc(hidden)]
+    pub online_checkpoint: OnlineCheckpoint,
 }
 
 impl Default for StoreConfig {
@@ -59,6 +95,7 @@ impl Default for StoreConfig {
             auto_checkpoint_wal_bytes: 128 * 1024 * 1024, // 128 MB WAL auto-checkpoint
             background_checkpoints: true,
             history_retention: None,
+            online_checkpoint: OnlineCheckpoint::default(),
         }
     }
 }
@@ -77,6 +114,9 @@ pub struct StoreStats {
     pub wal_bytes: u64,
     pub wal_lsn: u64,
     pub checkpoint_generation: u64,
+    /// Checkpoints that wrote the commit history without locking out writers.
+    #[doc(hidden)]
+    pub online_checkpoints: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -291,13 +331,6 @@ impl WriteState {
         })
     }
 }
-
-/// Commits encoded at once while the DAG is locked for reading, which holds up new commits.
-const COMMITS_PER_STEP: usize = if cfg!(test) { 3 } else { 1024 };
-/// Below these numbers of commits and changed pages, a checkpoint does all of its work at once: it
-/// is quick, and doing it in advance costs another sync. Low in tests, so that they cover both.
-const MANY_COMMITS: usize = if cfg!(test) { 20 } else { 4096 };
-const MANY_DIRTY_PAGES: usize = if cfg!(test) { 8 } else { 1024 };
 
 /// The old part of the commit history, written before the checkpoint that it is for.
 struct WrittenHistory {
@@ -574,6 +607,7 @@ struct StoreCore {
     /// Held during a checkpoint. Commits can be added meanwhile, but none removed. Taken before
     /// `write_state`.
     checkpoint_lock: Mutex<()>,
+    online_checkpoints: AtomicU64,
     /// [`StoreConfig::history_retention`] in milliseconds; `u64::MAX` keeps everything.
     history_retention_ms: AtomicU64,
     /// Serialized write/checkpoint coordinator.
@@ -1096,17 +1130,22 @@ impl StoreCore {
     /// Write what a checkpoint can write without locking out writers, if it is worth it.
     fn write_in_advance(&self) -> Result<Option<WrittenHistory>> {
         let mut history = None;
-        if self.dag.read().commits.len() >= MANY_COMMITS {
-            history = Some(self.write_history()?);
+        if self.dag.read().commits.len() >= self.config.online_checkpoint.min_commits {
+            let written = self.write_history()?;
+            let any = u64::from(written.start.has_pages());
+            self.online_checkpoints.fetch_add(any, Ordering::Relaxed);
+            history = Some(written);
         }
         // Few pages are left after the first round, unless the disk is slow and commits are fast.
         for _ in 0..3 {
-            if history.is_none() && self.cache.dirty_count() < MANY_DIRTY_PAGES {
+            if history.is_none()
+                && self.cache.dirty_count() < self.config.online_checkpoint.min_dirty_pages
+            {
                 break;
             }
             let _file = self.writeback.pause()?;
             self.cache.flush_dirty(&*self.data_io)?;
-            if self.cache.dirty_count() < MANY_DIRTY_PAGES {
+            if self.cache.dirty_count() < self.config.online_checkpoint.min_dirty_pages {
                 break;
             }
         }
@@ -1187,7 +1226,8 @@ impl StoreCore {
             let mut step = (0, None);
             out.append(|buf| {
                 let dag = self.dag.read();
-                step = dag.encode_commits(from, COMMITS_PER_STEP, buf);
+                step =
+                    dag.encode_commits(from, self.config.online_checkpoint.commits_per_step, buf);
             })?;
             let (count, Some(last)) = step else { break };
             commits += count;
@@ -2257,6 +2297,7 @@ impl KvistStore {
             point_reads: PointReads(Default::default()),
             gc_lock: RwLock::default(),
             checkpoint_lock: Mutex::new(()),
+            online_checkpoints: AtomicU64::new(0),
             write_state: Mutex::new(ws),
             main_root_page: AtomicU64::new(init_main_root),
             locks: Arc::new(LockTable::new()),
@@ -3479,6 +3520,11 @@ impl KvistStore {
         self.shared.sync_wal()
     }
 
+    #[cfg(test)]
+    pub(crate) fn check_cache(&self) {
+        crate::cache::tests::check_cache(&self.shared.cache);
+    }
+
     pub fn checkpoint(&self) -> Result<()> {
         let running = self.shared.checkpoint_lock.lock();
         drop(self.shared.checkpoint(&running)?);
@@ -3620,6 +3666,7 @@ impl KvistStore {
             wal_bytes,
             wal_lsn,
             checkpoint_generation,
+            online_checkpoints: self.shared.online_checkpoints.load(Ordering::Relaxed),
         }
     }
 }
