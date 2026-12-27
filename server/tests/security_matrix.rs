@@ -23,6 +23,7 @@ fn any_input(project: &Target, branch: &Target) -> Value {
         "sql": "SELECT 1", "database": "postgres", "schema": "public", "table": "t", "pid": 1,
         "protected": false, "durable": true, "pinned": true, "walLevel": "replica",
         "mode": "new_branch", "targetTime": "2090-01-01T00:00:00Z",
+        "at": "2090-01-01T00:00:00Z", "bucket": "minute",
         "pitrRetentionHours": 1, "backupRetentionDays": 1, "scheduleIntervalHours": 1,
     })
 }
