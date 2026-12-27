@@ -23,7 +23,7 @@ jobs:
           - { name: pr296, sha: 1e887fd2f7bfb906eaade021735df9fd842c34c3 }
           - { name: pr281, sha: 2dd67b0d8bddbb08e92b1d72c3a203b0d9910dab }
           - { name: pr285, sha: 23a1d311d741d4780565ee47f4be66324f1e9490 }
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
