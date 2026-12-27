@@ -337,18 +337,6 @@ pub(crate) fn kinds(v: &Value) -> u32 {
 }
 
 impl JoinKeys {
-    /// Keys for values that are compared with those of any other column.
-    pub fn new<'a>(values: impl IntoIterator<Item = &'a Value>) -> Self {
-        let mut values = values.into_iter();
-        Self {
-            as_float: values.any(|v| matches!(v, Value::Float64(_))),
-            same_key: false,
-            exact: false,
-            ints: false,
-            keep_left_order: false,
-        }
-    }
-
     /// Keys for column `l` of `left` and column `r` of `right`.
     /// Fails if one of them was left out when the rows were read.
     pub fn for_columns(
