@@ -423,9 +423,10 @@ fn numbers_of_the_first_release_are_numeric() {
                 "5",
             ),
             ("SELECT count(*) FROM orders WHERE total = 9", "3"),
+            // 10.5 is there twice, 9 three times, and three others once.
             (
                 "SELECT count(*) FROM orders a JOIN orders b ON a.total = b.total",
-                "15",
+                "16",
             ),
             ("SELECT sum(total) = 0.3 FROM orders WHERE total < 1", "t"),
             // Expressions that are stored with the table.
@@ -460,6 +461,41 @@ fn numbers_of_the_first_release_are_numeric() {
     );
     let found = on(&db, "main", "UPDATE orders SET total = 7 WHERE id = 1");
     assert!(found.contains("some"), "{found}");
+
+    // This is another number than the old 1.5, although both are the same float.
+    const NEAR: &str = "1.5000000000000000001";
+    let near = |sql: &str| on(&db, "main", &sql.replace("NEAR", NEAR));
+    for (sql, rows) in [
+        ("SELECT NEAR::float8 = 1.5::float8", "t"),
+        ("INSERT INTO prices VALUES (NEAR, 'near')", ""),
+        ("SELECT label FROM prices WHERE amount = 1.5", "low"),
+        ("SELECT label FROM prices WHERE amount = NEAR", "near"),
+        (
+            "SELECT count(*) FROM prices a JOIN prices b ON a.amount = b.amount",
+            "5",
+        ),
+        (
+            "SELECT b.label FROM prices a JOIN prices b ON a.amount = b.amount WHERE a.label = 'low'",
+            "low",
+        ),
+        (
+            "SELECT b.label FROM prices a JOIN prices b ON a.amount = b.amount WHERE a.label = 'near'",
+            "near",
+        ),
+        (
+            "SELECT count(*) FROM (SELECT amount FROM prices GROUP BY amount) x",
+            "5",
+        ),
+        ("SELECT count(DISTINCT amount) FROM prices", "5"),
+    ] {
+        assert_eq!(near(sql), rows, "{sql}");
+    }
+    for sql in [
+        "INSERT INTO prices VALUES (1.50, 'again')",
+        "INSERT INTO prices VALUES (NEAR, 'again')",
+    ] {
+        assert!(near(sql).contains("prices_pkey"), "{sql}");
+    }
 }
 
 /// Several keys at once are made like the first version made them, or not used.
@@ -487,7 +523,6 @@ fn lists_and_composite_keys_find_the_rows_of_the_first_release() {
         for (table, condition, rows) in [
             // Stored as floats.
             ("prices", "amount IN (1.5, 2.750, 7)", 2),
-            ("prices", "amount IN (1.5::float8, 100, NULL)", 2),
             ("prices", "amount = ANY('{1.5,-3.25,100}')", 3),
             ("prices", "amount = ANY(ARRAY[[100, 2.75], [8, 9]])", 2),
             ("prices", "(amount = 1.5 OR amount = '100')", 2),
@@ -516,6 +551,9 @@ fn lists_and_composite_keys_find_the_rows_of_the_first_release() {
         }
         // The index is gone.
         assert_eq!(same(&db, branch, "moved", "u IN (2, 3)", false), 2);
+        // Numbers are compared with floats as floats, and several can be equal to one.
+        let floats = "amount IN (1.5::float8, 100, NULL)";
+        assert_eq!(same(&db, branch, "prices", floats, false), 2);
     }
 
     let by_index = &[

@@ -1698,7 +1698,7 @@ pub(crate) fn read_table(raw: &[u8]) -> SqlResult<TableSchema> {
     if table.schema.is_empty() {
         table.schema = default_public_schema();
         for col in &mut table.columns {
-            use_first_array_type(&mut col.data_type);
+            use_first_storage_type(&mut col.data_type);
         }
         move_keys_of_dropped_columns(&mut table);
     }
@@ -1788,14 +1788,15 @@ fn columns_of_key(columns: &[ColumnDef], mut name: &str, key: &[usize]) -> Optio
     Some(found)
 }
 
-/// The versions without schemas stored floats for `NUMERIC`. Rows and keys of such columns are read as
-/// numbers, see [`crate::old_keys`]. This does not work for arrays, which stay arrays of floats.
-fn use_first_array_type(data_type: &mut DataType) {
-    if let DataType::Array(element) = data_type {
-        match &mut **element {
-            DataType::Numeric => **element = DataType::Float8,
-            element => use_first_array_type(element),
-        }
+/// The versions without schemas took `NUMERIC` and `INTERVAL`, but stored floats and text, also in
+/// the keys of rows and indexes. Columns of floats can be `NUMERIC`: they are read as numbers, and
+/// [`crate::old_keys`] finds their keys. This does not work for intervals, or in arrays.
+fn use_first_storage_type(data_type: &mut DataType) {
+    match data_type {
+        DataType::Interval => *data_type = DataType::Text,
+        DataType::Array(element) if **element == DataType::Numeric => **element = DataType::Float8,
+        DataType::Array(element) => use_first_storage_type(element),
+        _ => {}
     }
 }
 
