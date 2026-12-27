@@ -245,6 +245,7 @@ impl Session {
     }
 
     fn insert_copied(&mut self, copy: &CopyIn) -> SqlResult<u64> {
+        self.note_query();
         let schema = self
             .resolve_table_cached(copy.schema.as_deref(), &copy.table)?
             .ok_or_else(|| SqlError::undefined_table(&copy.table))?;
@@ -322,26 +323,29 @@ impl Session {
         let Statement::CopyToStdout { source, format } = stmt else {
             return Err(SqlError::internal("not a COPY TO statement"));
         };
-        let (columns, rows) = self.run_statement(|s| match source {
-            CopySource::Query(q) => {
-                s.set_ctid_use(query_uses_ctid(q));
-                let stmt = Statement::Query((**q).clone());
-                s.check_statement(&stmt)?;
-                let (first, rest) = match s.can_stream_query(q) {
-                    true => s.read_first_part(q, &[], |s, offer| s.exec_query(q, &[], offer)),
-                    false => s.exec_query(q, &[], None).map(|r| (r, None)),
+        let (columns, rows) = self.run_statement(|s| {
+            s.note_query();
+            match source {
+                CopySource::Query(q) => {
+                    s.set_ctid_use(query_uses_ctid(q));
+                    let stmt = Statement::Query((**q).clone());
+                    s.check_statement(&stmt)?;
+                    let (first, rest) = match s.can_stream_query(q) {
+                        true => s.read_first_part(q, &[], |s, offer| s.exec_query(q, &[], offer)),
+                        false => s.exec_query(q, &[], None).map(|r| (r, None)),
+                    }
+                    .map_err(|e| s.explain_column(&stmt, e))?;
+                    Ok((
+                        first.columns,
+                        CopyRows::Query(first.rows, rest.map(Box::new)),
+                    ))
                 }
-                .map_err(|e| s.explain_column(&stmt, e))?;
-                Ok((
-                    first.columns,
-                    CopyRows::Query(first.rows, rest.map(Box::new)),
-                ))
+                CopySource::Table {
+                    schema,
+                    table,
+                    columns,
+                } => s.copy_out_table(schema.as_deref(), table, columns.as_deref()),
             }
-            CopySource::Table {
-                schema,
-                table,
-                columns,
-            } => s.copy_out_table(schema.as_deref(), table, columns.as_deref()),
         })?;
         let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
         if let Some(csv) = &format.csv {

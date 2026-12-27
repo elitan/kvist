@@ -644,7 +644,7 @@ impl Session {
 impl Session {
     /// Write what `writes` has, so that triggers can see it.
     pub(super) fn flush(&mut self, writes: &mut Writes<'_>) -> SqlResult<()> {
-        if writes.batch.is_empty() {
+        if writes.batch.is_empty() && writes.effects.locked.is_empty() {
             return Ok(());
         }
         let mut effects = Effects::on(writes.schema);
@@ -742,7 +742,8 @@ impl Session {
             None => return Ok(()),
             Some(Step::Update { key, old, new }) => {
                 let event = &events[events.len() - 1];
-                let Some(new) = self.fire_row(triggers, event, Some(&old), Some(new))? else {
+                let new = self.fire_row(triggers, event, Some(&old), Some(new));
+                let Some(new) = self.of_newest_row(&key, new)? else {
                     return Ok(());
                 };
                 meddling.look(self, table)?;

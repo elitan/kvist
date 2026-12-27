@@ -2522,6 +2522,19 @@ impl KvistStore {
         self.shared.locks.try_lock(&key, owner)
     }
 
+    /// Note whether `owner` is changing a row that it has locked, see `is_row_changed_by_other`.
+    pub fn set_row_changing(&self, branch_id: u64, key: &[u8], owner: u64, is_changing: bool) {
+        let key = LockKey::new(branch_id, key);
+        self.shared.locks.set_changing(&key, owner, is_changing);
+    }
+
+    /// Has a transaction of someone other than `owner` changed the row, and not ended yet? Not if
+    /// it only locked the row.
+    pub fn is_row_changed_by_other(&self, branch_id: u64, key: &[u8], owner: u64) -> bool {
+        let key = LockKey::new(branch_id, key);
+        self.shared.locks.is_changed_by_other(&key, owner)
+    }
+
     /// Lock the table that `key` stands for, waiting as long as `keep_waiting` allows. Unlike a row,
     /// an owner may lock it more than once.
     pub fn lock_table<E: From<StoreError>>(

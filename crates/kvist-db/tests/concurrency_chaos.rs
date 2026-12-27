@@ -199,7 +199,9 @@ fn repeatable_read_is_the_same_as_a_branch() {
             let who = rng.random_range(0..3);
             let s = &mut sessions[who];
             let Some((twin, start)) = &mut twins[who] else {
+                // The first query takes the snapshot.
                 run(s, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+                run(s, "SELECT 1");
                 let name = format!("twin{step}");
                 db.create_branch(&name, "main").unwrap();
                 twins[who] = Some((db.session_on(&name).unwrap(), table(&mut main)));

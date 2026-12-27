@@ -61,6 +61,8 @@ impl Hash for LockKey {
 struct LockEntry {
     /// `None` while the lock is on its way from one holder to the next.
     owner: Option<u64>,
+    /// The owner is changing the row, and does not only keep others from doing so.
+    is_changing: bool,
     /// Waiting futures by id, first come first served.
     waiters: VecDeque<(u64, Waker)>,
 }
@@ -130,7 +132,7 @@ impl LockTable {
             None => {
                 let entry = LockEntry {
                     owner: Some(owner),
-                    waiters: VecDeque::new(),
+                    ..LockEntry::default()
                 };
                 shard.insert(key.clone(), entry);
             }
@@ -139,6 +141,20 @@ impl LockTable {
             table: Arc::clone(self),
             key: key.clone(),
         })
+    }
+
+    /// Whether `owner`, if it holds the lock, is changing the row.
+    pub fn set_changing(&self, key: &LockKey, owner: u64, is_changing: bool) {
+        if let Some(entry) = self.shard(key).lock().get_mut(key)
+            && entry.owner == Some(owner)
+        {
+            entry.is_changing = is_changing;
+        }
+    }
+
+    pub fn is_changed_by_other(&self, key: &LockKey, owner: u64) -> bool {
+        (self.shard(key).lock().get(key))
+            .is_some_and(|e| e.is_changing && e.owner.is_some_and(|o| o != owner))
     }
 
     /// Keys of all rows of a branch that someone other than `owner` has locked.
@@ -454,6 +470,7 @@ impl Drop for RowLockGuard {
     fn drop(&mut self) {
         if let Some(entry) = self.table.shard(&self.key).lock().get_mut(&self.key) {
             entry.owner = None;
+            entry.is_changing = false;
         }
         self.table.pass_on(&self.key);
     }

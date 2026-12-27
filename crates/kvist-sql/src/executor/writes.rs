@@ -94,7 +94,10 @@ impl<'a> Writes<'a> {
     ) -> SqlResult<()> {
         match step {
             Step::Insert { key, row } => self.insert(ov, key, row, session),
-            Step::Update { key, old, new } => self.update(ov, &key, old, new, session),
+            Step::Update { key, old, new } => {
+                let result = self.update(ov, &key, old, new, session);
+                session.of_newest_row(&key, result)
+            }
         }
     }
 
@@ -259,7 +262,7 @@ impl Session {
             )?,
             None => None,
         };
-        let Some(Conflict { row_key: key, .. }) = conflict else {
+        let Some(conflict) = conflict else {
             reject_conflict(
                 self,
                 ov,
@@ -272,8 +275,10 @@ impl Session {
             return Ok(Some(Step::Insert { key, row }));
         };
         let Some(update) = upsert.and_then(|u| u.update.as_ref()) else {
+            self.settle_conflict(&conflict)?;
             return Ok(None);
         };
+        let key = conflict.row_key;
         if writes.touched.as_ref().is_some_and(|t| t.contains(&key)) {
             return Err(SqlError::Pg {
                 code: "21000",
@@ -297,12 +302,18 @@ impl Session {
             active_branch: &self.branch,
             outer: &[],
         };
-        if let Some(condition) = &update.condition
-            && self.eval_expr_full(condition, &env, ctes)?.as_bool()? != Some(true)
-        {
+        let is_wanted = match &update.condition {
+            Some(condition) => (self.eval_expr_full(condition, &env, ctes))
+                .and_then(|value| Ok(value.as_bool()? == Some(true))),
+            None => Ok(true),
+        };
+        if !self.of_newest_row(&key, is_wanted)? {
+            // It stays locked, and this has to hold for its newest version.
+            writes.effects.locked.push(key);
             return Ok(None);
         }
-        let new = self.assign(schema, &old, &update.assignments, &env, ctes)?;
+        let new = self.assign(schema, &old, &update.assignments, &env, ctes);
+        let new = self.of_newest_row(&key, new)?;
         Ok(Some(Step::Update { key, old, new }))
     }
 
