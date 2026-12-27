@@ -2230,6 +2230,16 @@ fn lookups_find_old_keys_of_zero_and_nan() {
             "SELECT id FROM uni WHERE g IN (1, 2) AND f IN (0, 5) ORDER BY 1",
             "1 4",
         ),
+        (
+            "WITH x AS (SELECT 0::float8 AS f UNION SELECT 'NaN')
+             SELECT one.id FROM one JOIN x ON one.f = x.f ORDER BY 1",
+            "1 2",
+        ),
+        (
+            "WITH x AS (SELECT 0::float8 AS f UNION SELECT 5)
+             SELECT uni.id FROM uni, x WHERE uni.f = x.f ORDER BY 1",
+            "1 4",
+        ),
         ("UPDATE one SET id = 9 WHERE f = 0 RETURNING id", "9"),
         ("UPDATE uni SET g = 9 WHERE f = 'NaN' RETURNING id", "2"),
         ("INSERT INTO one VALUES (0, 9)", DUPLICATE),

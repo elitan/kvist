@@ -6625,7 +6625,16 @@ impl Session {
                 // With a primary key, `ctid` is the position in a full scan.
                 && !self.needs_ctid.get()
             {
-                self.scan_first_table(early, used, &mut used_conjuncts, table_limit, ctes)?
+                let by_key = match table_limit {
+                    None => self.scan_first_by_cte(early, used, &mut read, ctes)?,
+                    Some(_) => None,
+                };
+                match by_key {
+                    Some(first) => first,
+                    None => {
+                        self.scan_first_table(early, used, &mut used_conjuncts, table_limit, ctes)?
+                    }
+                }
             } else {
                 self.scan_table_factor(
                     &sel.from[0],
