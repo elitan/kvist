@@ -756,6 +756,7 @@ impl Session {
             env: &RowEnv::empty(scan.params, &self.branch),
             interrupt: &self.interrupt,
             max_lookup_cost: u64::MAX,
+            known_rows: &[],
         };
         let min_entries = PART_BYTES.load(Relaxed) / BYTES_PER_ROW;
         let walk = plan_index_walk(scan, base, min_entries, (&planning, &self.db_prefix))?;

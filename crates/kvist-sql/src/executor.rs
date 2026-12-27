@@ -27,7 +27,9 @@ use crate::eval::{OuterRow, RowEnv, WasRead, count_volatile_call, eval_expr, pin
 use crate::foreign_keys::{ParentChange, check_references};
 use crate::interrupt::{ClientWait, Interrupt, Locker, parse_duration_ms};
 use crate::key_filter::{KeyFilter, KeyProbe};
-use crate::key_lookup::{FEW_LOOKUPS, FEW_PENDING_WRITES, KnownRows, estimate_cost, is_rounded, rough_size};
+use crate::key_lookup::{
+    FEW_LOOKUPS, FEW_PENDING_WRITES, KnownRows, estimate_cost, is_rounded, rough_size,
+};
 use crate::multimodal::{
     HnswSearch, VectorMetric, add_fts_changes, fts_bm25_search, fts_delete_doc, fts_docs_of_totals,
     fts_index_prefix, fts_insert_doc, gin_delete_doc, gin_delete_lexemes, gin_entry_row_key,

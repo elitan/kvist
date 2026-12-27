@@ -117,8 +117,17 @@ impl Session {
         } else if let Some(condition) = self.conditions_on_derived(first, early, used, ctes)? {
             // This runs again without them if it has to.
             let condition = Some(&condition);
-            let (names, types, mut rows) =
-                self.scan_table_factor(first, columns, condition, &[], None, params, ctes, None)?;
+            let (names, types, mut rows) = self.scan_table_factor(
+                first,
+                columns,
+                condition,
+                &[],
+                None,
+                params,
+                ctes,
+                None,
+                &[],
+            )?;
             filter(&mut rows, &names, &types, used)?;
             return Ok((names, types, rows));
         }
@@ -216,6 +225,7 @@ impl Session {
                 env: &RowEnv::empty(params, &self.branch),
                 interrupt: &self.interrupt,
                 max_lookup_cost: u64::MAX,
+                known_rows: &[],
             };
             estimate_cost(&planning, table, plan, false)
         })

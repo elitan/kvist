@@ -945,7 +945,8 @@ impl Session {
             let Some(mut list) = list else {
                 continue;
             };
-            let plan = self.plan_early_scan(&table, &table.name, Some(&list), early.params, max);
+            let plan =
+                self.plan_early_scan(&table, &table.name, Some(&list), early.params, max, &[]);
             if !matches!(plan, Ok((plan, true)) if self.has_one_key(&table, &plan, early.params)) {
                 continue;
             }
@@ -971,6 +972,7 @@ impl Session {
             params,
             ctes,
             None,
+            &[],
         );
         scan.map(Some)
     }

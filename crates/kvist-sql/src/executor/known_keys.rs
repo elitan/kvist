@@ -331,7 +331,7 @@ impl Session {
     }
 
     /// `column IN (values)`. `None` if there are more than `max` different ones.
-    fn value_list<'v>(
+    pub(super) fn value_list<'v>(
         &self,
         (table, qual): (&TableSchema, &str),
         column: usize,
