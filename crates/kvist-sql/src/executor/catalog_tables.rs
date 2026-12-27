@@ -47,8 +47,10 @@ struct Source<'a> {
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
 enum Gain {
     Some,
-    /// `column = 1`
+    /// `contype = 'f'`
     Much,
+    /// `relname = 't'` or `attrelid = 1`: about one object or its parts
+    More,
     /// The column equals one of the values found in another table.
     Most,
 }
@@ -345,8 +347,10 @@ impl Session {
                         own_reads.not_used();
                         continue;
                     };
-                    if bound.is_some_and(|c| is_equality(&c)) && gain < Gain::Much {
-                        gain = Gain::Much;
+                    if let Some(own) = bound.and_then(|c| gain_of_equality(&c, &source.names))
+                        && gain < own
+                    {
+                        gain = own;
                     }
                     reads.add(own_reads);
                     conditions.push(condition);
@@ -454,10 +458,43 @@ fn add_table_names(expr: &mut Expr, sources: Option<&Vec<Source<'_>>>) -> bool {
     true
 }
 
-/// `column = value`
-fn is_equality(expr: &Expr) -> bool {
+/// What `column = value` is likely to leave out.
+fn gain_of_equality(expr: &Expr, names: &Bindings) -> Option<Gain> {
+    let Expr::Binary {
+        left,
+        op: BinaryOp::Eq,
+        right,
+    } = expr
+    else {
+        return None;
+    };
     let is_value = |e: &Expr| matches!(e, Expr::Literal(_) | Expr::Param(_)) || is_constant_cast(e);
-    matches!(expr, Expr::Binary { left, op: BinaryOp::Eq, right } if is_value(left) || is_value(right))
+    let column = match (is_value(left), is_value(right)) {
+        (false, true) => left,
+        (true, _) => right,
+        _ => return None,
+    };
+    let is_of_object = |i: usize| {
+        let name = names[i].1.as_str();
+        // Not `attname`: many tables have an `id`.
+        let known = [
+            "oid",
+            "relname",
+            "conname",
+            "typname",
+            "proname",
+            "tablename",
+            "viewname",
+            "indexname",
+            "table_name",
+            "constraint_name",
+        ];
+        known.contains(&name) || name.ends_with("relid")
+    };
+    Some(match column_of(column, names).is_some_and(is_of_object) {
+        true => Gain::More,
+        false => Gain::Much,
+    })
 }
 
 /// If `condition` is `a.x = b.y` with a column of `source` and one of a table that was read, the
