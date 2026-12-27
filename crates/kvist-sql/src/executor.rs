@@ -71,6 +71,7 @@ mod ddl;
 mod deferrable_tests;
 #[cfg(test)]
 mod dependent_tests;
+mod dependents;
 mod describe;
 mod ends;
 mod enums;
@@ -2845,7 +2846,8 @@ impl Session {
             Statement::CreateSchema {
                 name,
                 if_not_exists,
-            } => self.exec_create_schema(name, *if_not_exists),
+                elements,
+            } => self.exec_create_schema(name, *if_not_exists, elements),
             Statement::DropSchema {
                 name,
                 if_exists,
@@ -3232,9 +3234,9 @@ impl Session {
         Ok(())
     }
 
-    /// The catalog keys of the enums in the tables that a statement writes to or defines, for
-    /// `schema_deps`. Rows and defaults hold the labels as text, and the schema of a table does not
-    /// change with them.
+    /// The catalog keys of the enums and composite types in the tables that a statement writes to or
+    /// defines, for `schema_deps`. Rows and defaults hold the labels as text, and the schema of a table
+    /// does not change with them.
     fn new_enum_deps(
         &self,
         batch: &WriteBatch,
@@ -3256,22 +3258,59 @@ impl Session {
                 tables.push(from_json(&raw)?);
             }
         }
+        let mut found = Vec::new();
         for op in batch.ops() {
-            if let KvOp::Put { key, value } = op
-                && strip_db_namespace(key).starts_with(PREFIX_CAT_TABLE)
-            {
-                tables.push(from_json(value)?);
+            if let KvOp::Put { key, value } = op {
+                let key = strip_db_namespace(key);
+                if key.starts_with(PREFIX_CAT_TABLE) {
+                    tables.push(from_json(value)?);
+                }
+                self.cast_types_in(key, value, &mut found)?;
             }
         }
-        let mut found = Vec::new();
         for table in tables {
             for c in &table.columns {
-                if let Some(ty) = self.enum_of(c.type_display.as_ref(), &c.data_type)? {
-                    found.push(enum_catalog_key_in_schema(&ty.schema, &ty.name));
+                if let Some(ty) = self.enum_type(c.type_display.as_ref(), &c.data_type)? {
+                    ty.add_keys(&mut found);
+                }
+            }
+        }
+        for key in used
+            .iter()
+            .filter(|k| k.starts_with(PREFIX_CAT_VIEW) && !known(k))
+        {
+            if let Some(raw) = self.with_view(|v| v.kv_get(key))? {
+                let view: ViewSchema = from_json(&raw)?;
+                for (_, ty) in self.outputs_of_relation(&view.schema, &view.name)? {
+                    ty.iter().for_each(|ty| ty.add_keys(&mut found));
                 }
             }
         }
         Ok(found)
+    }
+
+    /// The types that the expressions in a new entry of the catalog cast to.
+    fn cast_types_in(&self, key: &[u8], entry: &[u8], out: &mut Vec<Vec<u8>>) -> SqlResult<()> {
+        let mut add = |exprs: &mut dyn Iterator<Item = &Expr>| -> SqlResult<()> {
+            for e in exprs {
+                self.add_cast_types(e, out)?;
+            }
+            Ok(())
+        };
+        if key.starts_with(PREFIX_CAT_TABLE) {
+            let mut table: TableSchema = from_json(entry)?;
+            add(&mut (table.columns.iter()).filter_map(|c| c.default_expr.as_ref()))?;
+            add(&mut table.triggers.iter().filter_map(|t| t.condition.as_ref()))?;
+            add(&mut enums::row_exprs(&mut table).map(|e| &*e))
+        } else if key.starts_with(PREFIX_CAT_FUNCTION) {
+            let f: FunctionSchema = from_json(entry)?;
+            add(&mut f.args.iter().filter_map(|a| a.default.as_ref()))
+        } else if key.starts_with(PREFIX_CAT_VIEW) {
+            let view: ViewSchema = from_json(entry)?;
+            add(&mut view.triggers.iter().filter_map(|t| t.condition.as_ref()))
+        } else {
+            Ok(())
+        }
     }
 
     /// Add a statement's writes to the open transaction.
@@ -3500,7 +3539,7 @@ impl Session {
                     CteBody::Delete(del) => s.delete_with_ctes(del, params, &ctes)?,
                     CteBody::Query(q) => s.exec_cte(cte, q, recursive, params, &ctes)?,
                 };
-                s.add_cte(&mut ctes, cte, qr)?;
+                s.add_cte(&mut ctes, cte, recursive, qr)?;
             }
             let result = f(s, &ctes)?;
             s.fire_waiting()?;
@@ -5225,7 +5264,12 @@ impl Session {
         let mut iters = 0usize;
         let mut step_ctes = outer_ctes.clone();
 
-        step_ctes.insert(cte_key.clone(), CteResult::new(cols.clone(), Vec::new()));
+        let enums = self.enums_of_cte(cte, true, outer_ctes)?;
+        let result = |cols: &[ColumnInfo], rows| CteResult {
+            enums: enums.clone(),
+            ..CteResult::new(cols.to_vec(), rows)
+        };
+        step_ctes.insert(cte_key.clone(), result(&cols, Vec::new()));
         let (step_types, is_known) = self.known_types(rec_expr, &step_ctes);
         if step_types.len() != cols.len() && (is_known || !step_types.is_empty()) {
             return Err(unequal_width("UNION"));
@@ -5260,7 +5304,7 @@ impl Session {
                     ),
                 });
             }
-            step_ctes.insert(cte_key.clone(), CteResult::new(cols.clone(), working));
+            step_ctes.insert(cte_key.clone(), result(&cols, working));
             // Subqueries may read the working table, which is different every time.
             self.forget_subqueries_of_cte(&cte_key);
             let (step_cols, rows) =
@@ -5279,7 +5323,7 @@ impl Session {
             return Ok(QueryResult::rows(cols, all_rows));
         }
         let name = "__kvist_rec_tmp";
-        step_ctes.insert(name.into(), CteResult::new(cols, all_rows));
+        step_ctes.insert(name.into(), result(&cols, all_rows));
         let sorted = Query {
             with: Vec::new(),
             recursive: false,
@@ -5592,18 +5636,24 @@ impl Session {
                 ));
             };
             let qr = self.exec_cte(cte, q, query.recursive, params, &ctes)?;
-            self.add_cte(&mut ctes, cte, qr)?;
+            self.add_cte(&mut ctes, cte, query.recursive, qr)?;
             self.forget_subqueries_of_cte(&cte.name);
         }
         self.exec_query_body(query, params, &ctes, None)
     }
 
-    fn add_cte(&self, ctes: &mut CteMap, cte: &Cte, mut qr: QueryResult) -> SqlResult<()> {
+    fn add_cte(
+        &self,
+        ctes: &mut CteMap,
+        cte: &Cte,
+        recursive: bool,
+        mut qr: QueryResult,
+    ) -> SqlResult<()> {
         for (col, name) in qr.columns.iter_mut().zip(&cte.columns) {
             col.name.clone_from(name);
         }
         let mut res = CteResult::new(qr.columns, qr.rows);
-        res.enums = self.enums_of_cte(cte, ctes)?;
+        res.enums = self.enums_of_cte(cte, recursive, ctes)?;
         res.is_unreadable = match &cte.body {
             CteBody::Query(_) => false,
             CteBody::Insert(ins) => ins.returning.is_empty(),

@@ -8,9 +8,11 @@
 
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use super::ddl::ObjectName;
+use super::columns::enum_name;
 use super::ddl::undefined_object;
+use super::dependents::{Dependent, Dependents, TablePart};
 use super::describe::{Relation as Columns, view_too_deep};
+use super::enums::Outputs;
 use super::procedures::{not_a_procedure, wrong_kind};
 use super::select::item_name;
 use super::sequences::parse_object_name;
@@ -75,13 +77,6 @@ enum Source {
 struct Match {
     function: Arc<UserFunction>,
     sources: Vec<Source>,
-}
-
-/// A part of a table that calls a function, by its name.
-enum TableUser {
-    Constraint(String),
-    Column(String),
-    Index(String),
 }
 
 fn invalid_definition(message: impl Into<String>) -> SqlError {
@@ -539,7 +534,9 @@ impl Session {
             };
             return Ok(());
         }
-        if self.enum_named(name)? {
+        let (schema, base) = split_name(name);
+        if let Some(found) = self.lookup_enum(schema, base)? {
+            ty.name = Some(enum_name(&found));
             return Ok(());
         }
         if let Some(found) = self.find_composite(name)? {
@@ -548,8 +545,10 @@ impl Session {
             ty.data_type = composite_type(found, is_array);
             return Ok(());
         }
-        let (schema, base) = split_name(name);
         if self.columns_of_relation(schema, base)?.is_some() {
+            if let Some((schema, name)) = self.find_row_relation(schema, base)? {
+                ty.name = Some(type_name_in(&schema, &name));
+            }
             ty.data_type = match ty.data_type {
                 DataType::Array(_) => DataType::Array(Box::new(DataType::Jsonb)),
                 _ => DataType::Jsonb,
@@ -557,6 +556,202 @@ impl Session {
             return Ok(());
         }
         Err(undefined_object("42704", "type", name))
+    }
+
+    /// The table or view in one of the schemas that a name can mean, as `(schema, name)`.
+    fn find_row_relation(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+    ) -> SqlResult<Option<(String, String)>> {
+        let schemas = self.schemas_of(schema);
+        self.with_view(|v| {
+            for s in &schemas {
+                if let Some(t) = load_table_in_schema(v, s, name)? {
+                    return Ok(Some((t.schema, t.name)));
+                }
+                if let Some(v) = load_view_in_schema(v, s, name)? {
+                    return Ok(Some((v.schema, v.name)));
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    /// The table or view whose rows an argument or result has.
+    pub(super) fn relation_of_type(
+        &self,
+        ty: &FunctionType,
+    ) -> SqlResult<Option<(String, String)>> {
+        let is_row = match &ty.data_type {
+            DataType::Array(item) => **item == DataType::Jsonb,
+            item => *item == DataType::Jsonb,
+        };
+        let Some(name) = ty.name.as_deref().filter(|_| is_row && !ty.is("record")) else {
+            return Ok(None);
+        };
+        match split_name(name) {
+            // Only `public` is left out, but older versions could leave out any schema.
+            (None, name) => match self.find_row_relation(Some("public"), name)? {
+                None => self.find_row_relation(None, name),
+                found => Ok(found),
+            },
+            (schema, name) => self.find_row_relation(schema, name),
+        }
+    }
+
+    /// The type of an argument or result, if it is an enum or a composite type.
+    pub(super) fn type_of_argument(&self, ty: &FunctionType) -> SqlResult<Option<EnumType>> {
+        if ["record", "void", "trigger"].iter().any(|name| ty.is(name)) {
+            return Ok(None);
+        }
+        self.enum_type(ty.name.as_ref(), &ty.data_type)
+    }
+
+    /// The type that calls of a name have, if it is an enum or a composite type.
+    pub(super) fn type_of_call(
+        &self,
+        name: &str,
+        id: Option<u32>,
+        args: &[Expr],
+        of: &dyn Fn(&Expr) -> Option<EnumType>,
+    ) -> SqlResult<Option<EnumType>> {
+        match self.only_match(name, id, args, of)? {
+            Some((function, _)) => self.type_of_argument(function.schema.returns.ty()),
+            None => Ok(None),
+        }
+    }
+
+    /// The columns that a call has in `FROM`, or nothing if it is not clear which ones. `table` is
+    /// the name of the only one.
+    pub(super) fn outputs_of_call(
+        &self,
+        name: &str,
+        id: Option<u32>,
+        args: &[Expr],
+        of: &dyn Fn(&Expr) -> Option<EnumType>,
+        table: &str,
+    ) -> SqlResult<Outputs> {
+        let Some((function, _)) = self.only_match(name, id, args, of)? else {
+            return Ok(Outputs::new());
+        };
+        let f = &function.schema;
+        if let Some((schema, name)) = self.relation_of_type(f.returns.ty())? {
+            return self.outputs_of_relation(&schema, &name);
+        }
+        let Ok(columns) = self.columns_of_function(f, table) else {
+            return Ok(Outputs::new());
+        };
+        let outputs: Vec<_> = (f.args.iter().filter(|a| a.is_output()))
+            .map(|a| self.type_of_argument(&a.ty))
+            .collect::<SqlResult<_>>()?;
+        let types = match (&outputs[..], self.type_of_argument(f.returns.ty())?) {
+            ([], Some(ty)) => ty.fields().unwrap_or_else(|| vec![Some(ty)]),
+            ([], None) => vec![None],
+            _ => outputs,
+        };
+        let names = columns.into_iter().map(|c| c.name);
+        Ok(names.zip(types).collect())
+    }
+
+    /// The function that a call means, if that is clear from the number of its arguments and those that
+    /// are enums or composite types, and where it gets each of them from.
+    fn only_match(
+        &self,
+        name: &str,
+        id: Option<u32>,
+        args: &[Expr],
+        of: &dyn Fn(&Expr) -> Option<EnumType>,
+    ) -> SqlResult<Option<(Arc<UserFunction>, Vec<Source>)>> {
+        let functions = match id {
+            Some(id) => self
+                .functions()?
+                .by_id
+                .get(&id)
+                .cloned()
+                .into_iter()
+                .collect(),
+            None => self.functions_named(name)?,
+        };
+        let given = given(args, std::iter::repeat(None));
+        let found = functions.into_iter().filter_map(|f| {
+            let (sources, _) = f.matches(&given, &|ty| ty.data_type.clone())?;
+            Some((f, sources))
+        });
+        let mut found: Vec<_> = found.collect();
+        if found.len() > 1 {
+            let given: Vec<_> = args.iter().map(|a| of(argument_value(a))).collect();
+            found.retain(|(f, sources)| {
+                (f.schema.call_args().zip(sources)).all(|(arg, source)| {
+                    let Source::Given(i) = source else {
+                        return true;
+                    };
+                    match (&given[*i], self.type_of_argument(&arg.ty)) {
+                        (Some(given), Ok(Some(wanted))) => given.is_same(&wanted),
+                        (None, Ok(Some(_))) => {
+                            matches!(argument_value(&args[*i]), Expr::Literal(_) | Expr::Param(_))
+                        }
+                        (given, _) => given.is_none(),
+                    }
+                })
+            });
+        }
+        Ok(found.pop().filter(|_| found.is_empty()))
+    }
+
+    /// The same for each argument that a call passes.
+    pub(super) fn types_of_arguments(
+        &self,
+        name: &str,
+        id: Option<u32>,
+        args: &[Expr],
+        of: &dyn Fn(&Expr) -> Option<EnumType>,
+    ) -> SqlResult<Vec<Option<EnumType>>> {
+        let mut types = vec![None; args.len()];
+        let Some((function, sources)) = self.only_match(name, id, args, of)? else {
+            return Ok(types);
+        };
+        for (arg, source) in function.schema.call_args().zip(sources) {
+            let ty = self.type_of_argument(&arg.ty)?;
+            match source {
+                Source::Given(i) => types[i] = ty,
+                Source::Rest(i) => types[i..].fill(ty.and_then(|ty| ty.element())),
+                Source::Default(_) => {}
+            }
+        }
+        Ok(types)
+    }
+
+    /// Follow a new name of a table: functions may take or return its rows.
+    pub(super) fn rename_rows_in_functions(
+        &self,
+        wb: &mut WriteBatch,
+        table: &TableSchema,
+        new: &str,
+    ) -> SqlResult<()> {
+        for f in self.with_view(|v| list_functions(v))? {
+            let mut changed = f.clone();
+            for ty in changed.types_mut() {
+                if (self.relation_of_type(ty)?).is_some_and(|(s, n)| table.is_named(&s, &n)) {
+                    ty.name = Some(type_name_in(&table.schema, new));
+                }
+            }
+            replace_function(wb, &f, &changed)?;
+        }
+        Ok(())
+    }
+
+    /// The types of the arguments with their full names, which older versions could leave the schema
+    /// out of.
+    fn full_types<'f>(&self, args: impl Iterator<Item = &'f FunctionArg>) -> Vec<FunctionType> {
+        args.map(|a| {
+            let mut ty = a.ty.clone();
+            match self.resolve_function_type(&mut ty) {
+                Ok(()) => ty,
+                Err(_) => a.ty.clone(),
+            }
+        })
+        .collect()
     }
 
     fn enum_named(&self, name: &str) -> SqlResult<bool> {
@@ -635,7 +830,21 @@ impl Session {
             }
         }
         check_arguments(&args)?;
+        for default in args.iter_mut().filter_map(|a| a.default.as_mut()) {
+            self.qualify_types(default)?;
+        }
         let returns = self.result_of(create, &args)?;
+        // They must not change in the meantime.
+        for ty in args.iter().map(|a| &a.ty).chain([returns.ty()]) {
+            if let Some(ty) = self.type_of_argument(ty)? {
+                ty.add_keys(&mut effects.catalog);
+            } else if let Some((schema, name)) = self.relation_of_type(ty)? {
+                effects.catalog.extend([
+                    table_catalog_key_in_schema(&schema, &name),
+                    view_catalog_key_in_schema(&schema, &name),
+                ]);
+            }
+        }
         if returns.ty().is("trigger") {
             if create.language == "sql" {
                 let message = "SQL functions cannot return type trigger";
@@ -674,8 +883,16 @@ impl Session {
         compile(&function)?;
 
         let key = function.key();
-        let old = self.with_view(|v| v.kv_get(&key))?;
-        let old: Option<FunctionSchema> = old.map(|raw| from_json(&raw)).transpose()?;
+        let types = self.full_types(function.inputs());
+        let prefix = FunctionSchema::key_prefix(&function.schema, name);
+        let same_name = self.with_view(|v| v.kv_scan_prefix(&prefix))?;
+        let mut old = None;
+        for (_, entry) in &same_name {
+            let f: FunctionSchema = from_json(entry)?;
+            if self.full_types(f.inputs()) == types {
+                old = Some(f);
+            }
+        }
         let (kind, tag) = (create.kind.name(), tag("CREATE", Some(create.kind)));
         let mut wb = WriteBatch::new(&self.branch).with_message(format!("{tag} {name}"));
         match old {
@@ -688,8 +905,11 @@ impl Session {
                         ),
                     });
                 }
-                check_replacement(&old, &function)?;
+                self.check_function_replacement(&old, &function)?;
                 function.id = old.id;
+                if old.key() != key {
+                    wb.delete(old.key());
+                }
             }
             None => function.id = self.alloc_object_id(&mut wb, 1)?,
         }
@@ -788,8 +1008,10 @@ impl Session {
                 wanted.push(function_type_name(&ty));
             }
             let is_wanted = |f: &FunctionSchema, all: bool| {
-                let args = f.args.iter().filter(|a| all || a.is_input());
-                args.map(|a| function_type_name(&a.ty))
+                let types = self.full_types(f.args.iter().filter(|a| all || a.is_input()));
+                types
+                    .iter()
+                    .map(function_type_name)
                     .eq(wanted.iter().cloned())
             };
             // Without `OUT` in the list, it may still name all arguments of a procedure.
@@ -856,11 +1078,13 @@ impl Session {
     }
 
     pub(super) fn drop_function(&mut self, f: &FunctionSchema, cascade: bool) -> SqlResult<()> {
-        if f.is_trigger() {
-            let fires = |t: &TriggerSchema| t.function_schema == f.schema && t.function == f.name;
-            self.drop_triggers_of_function(f, cascade, &fires)?;
+        let users = self.users_of_function(f)?;
+        let what = format!("{} {}", f.kind.name(), f.reference());
+        if !cascade {
+            self.reject_dependents(&what, users)?;
+        } else {
+            self.drop_dependents(users)?;
         }
-        self.drop_users_of_function(f, cascade)?;
         let message = format!("{} {}", tag("DROP", Some(f.kind)), f.name);
         let mut wb = WriteBatch::new(&self.branch).with_message(message);
         wb.delete(f.key());
@@ -891,130 +1115,78 @@ impl Session {
         found
     }
 
-    /// The constraints, generated columns and indexes of `table` that call `f`.
-    fn table_users_of_function(
-        &self,
-        table: &TableSchema,
-        f: &FunctionSchema,
-        names: &[String],
-    ) -> Vec<TableUser> {
-        let uses = |e: &Expr| self.expr_uses_function(table, e, f, names);
-        let checks = (table.check_constraints.iter().enumerate())
-            .filter(|(_, e)| uses(e))
-            .map(|(i, _)| TableUser::Constraint(table.check_constraint_name(i)));
-        let columns = (table.columns.iter())
-            .filter(|c| c.generated_expr.as_ref().is_some_and(uses))
-            .map(|c| TableUser::Column(c.name.clone()));
-        let indexes = (table.indexes.iter())
-            .filter(|i| i.expressions.iter().chain(&i.where_clause).any(uses))
-            .map(|i| TableUser::Index(i.name.clone()));
-        checks.chain(columns).chain(indexes).collect()
-    }
-
-    /// The parts of tables, and the views, that call a function.
-    fn drop_users_of_function(&mut self, f: &FunctionSchema, cascade: bool) -> SqlResult<()> {
+    /// The parts of tables, the triggers and the views that call a function.
+    pub(super) fn users_of_function(&self, f: &FunctionSchema) -> SqlResult<Dependents> {
         let names = [f.name.clone(), format!("{}.{}", f.schema, f.name)];
         // Another function with the same name may do for those that find it by its name alone.
         let is_last =
             (self.functions()?.by_name.get(&f.name)).is_none_or(|same_name| same_name.len() == 1);
-        if is_last {
-            let in_condition =
-                |t: &TriggerSchema| t.condition.as_ref().is_some_and(|e| calls(e, &names));
-            self.drop_triggers_of_function(f, cascade, &in_condition)?;
-        }
-        let (by_name, by_id) = (
-            Names::new("\"name\":", names.iter().map(String::as_str))?,
-            HashSet::from([f.id]),
-        );
+        let names_in = |field| Names::new(field, names.iter().map(String::as_str));
+        let (called, run) = (names_in("\"name\":")?, names_in("\"function\":")?);
         let by_id = Ids {
             field: "\"function_id\":",
-            ids: &by_id,
+            ids: &HashSet::from([f.id]),
         };
-        let may_call = |raw: &[u8]| by_id.are_in(raw) || by_name.are_in(raw);
-        let (mut tables, mut views) =
+        let may_call = |raw: &[u8]| by_id.are_in(raw) || called.are_in(raw) || run.are_in(raw);
+        let (tables, views) =
             self.with_view(|v| Ok((tables_where(v, may_call)?, list_views(v)?)))?;
+        let uses_in_trigger = |t: &TriggerSchema| {
+            let fires = f.is_trigger() && t.function_schema == f.schema && t.function == f.name;
+            let is_called = || t.condition.as_ref().is_some_and(|e| calls(e, &names));
+            fires || (is_last && is_called())
+        };
+        let trigger = |kind, (schema, table): (&String, &String), t: &TriggerSchema| {
+            let (schema, table, name) = (schema.clone(), table.clone(), t.name.clone());
+            Dependent::Trigger {
+                kind,
+                schema,
+                table,
+                name,
+            }
+        };
         let mut users = Vec::new();
-        for t in &tables {
-            let found = self.table_users_of_function(t, f, &names);
-            users.extend(
-                found
-                    .into_iter()
-                    .map(|u| (t.schema.clone(), t.name.clone(), u)),
-            );
-        }
-        if !is_last {
-            tables.clear();
-            views.clear();
-        }
-        let mut defaults = Vec::new();
-        for t in &tables {
-            for c in &t.columns {
-                if c.default_expr.as_ref().is_some_and(|e| calls(e, &names)) {
-                    defaults.push((t, c));
-                }
+        for user in self.with_view(|v| list_functions(v))? {
+            let mut defaults = user.args.iter().filter_map(|a| a.default.as_ref());
+            if is_last && user.id != f.id && defaults.any(|e| calls(e, &names)) {
+                users.push(Dependent::Function(Box::new(user)));
             }
         }
-        let uses = |v: &ViewSchema| {
-            serde_json::to_value(&v.query).is_ok_and(|query| query_calls(&query, &names))
-        };
-        let views: Vec<&ViewSchema> = views.iter().filter(|v| uses(v)).collect();
-        if !cascade && !(users.is_empty() && defaults.is_empty() && views.is_empty()) {
-            let what = format!("{} {}", f.kind.name(), f.signature());
-            let of_table = |(t, c): &(&TableSchema, &ColumnDef)| {
-                let (table, column) = (pg_quote_ident(&t.name), pg_quote_ident(&c.name));
-                format!("default value for column {column} of table {table} depends on {what}")
-            };
-            let of_view =
-                |v: &&ViewSchema| format!("view {} depends on {what}", pg_quote_ident(&v.name));
-            let of_part = |(_, table, user): &(String, String, TableUser)| {
-                let table = pg_quote_ident(table);
-                let user = match user {
-                    TableUser::Constraint(c) => {
-                        format!("constraint {} on table {table}", pg_quote_ident(c))
-                    }
-                    TableUser::Column(c) => {
-                        format!("column {} of table {table}", pg_quote_ident(c))
-                    }
-                    TableUser::Index(i) => format!("index {}", pg_quote_ident(i)),
-                };
-                format!("{user} depends on {what}")
-            };
-            let detail: Vec<String> = (users.iter().map(of_part))
-                .chain(defaults.iter().map(of_table))
-                .chain(views.iter().map(of_view))
-                .collect();
-            return Err(SqlError::still_needed(what, detail.join("\n")));
+        for t in &tables {
+            let found = (t.triggers.iter()).filter(|trigger| uses_in_trigger(trigger));
+            users.extend(found.map(|tr| trigger("table", (&t.schema, &t.name), tr)));
         }
-        for (t, c) in defaults {
-            let drop = AlterTableAction::AlterColumnDropDefault(c.name.clone());
-            self.exec_alter_table(Some(&t.schema), &t.name, &[drop], &[])?;
+        for v in &views {
+            let found = (v.triggers.iter()).filter(|trigger| uses_in_trigger(trigger));
+            users.extend(found.map(|tr| trigger("view", (&v.schema, &v.name), tr)));
         }
-        let views: Vec<ObjectName> = (views.into_iter())
-            .map(|v| (Some(v.schema.clone()), v.name.clone()))
-            .collect();
-        self.exec_drop_views(&views, true, true)?;
-        // Some may be gone by then, along with a column.
-        let if_exists = true;
-        for (schema, table, user) in users {
-            let action = match user {
-                TableUser::Index(name) => {
-                    self.exec_drop_index(Some(&schema), &name, if_exists)?;
-                    continue;
-                }
-                TableUser::Constraint(name) => AlterTableAction::DropConstraint {
-                    name,
-                    if_exists,
-                    cascade,
-                },
-                TableUser::Column(name) => AlterTableAction::DropColumn {
-                    name,
-                    if_exists,
-                    cascade,
-                },
-            };
-            self.exec_alter_table(Some(&schema), &table, &[action], &[])?;
+        for t in &tables {
+            let uses = |e: &Expr| self.expr_uses_function(t, e, f, &names);
+            let checks = (t.check_constraints.iter().enumerate())
+                .filter(|(_, e)| uses(e))
+                .map(|(i, _)| TablePart::Constraint(t.check_constraint_name(i)));
+            let columns = (t.columns.iter())
+                .filter(|c| c.generated_expr.as_ref().is_some_and(uses))
+                .map(|c| TablePart::Column(c.name.clone()));
+            let indexes = (t.indexes.iter())
+                .filter(|i| i.expressions.iter().chain(&i.where_clause).any(uses))
+                .map(|i| TablePart::Index(i.name.clone()));
+            let defaults = (t.columns.iter())
+                .filter(|c| is_last && c.default_expr.as_ref().is_some_and(|e| calls(e, &names)))
+                .map(|c| TablePart::Default(c.name.clone()));
+            let parts = checks.chain(columns).chain(indexes).chain(defaults);
+            users.extend(
+                parts.map(|part| Dependent::OfTable(t.schema.clone(), t.name.clone(), part)),
+            );
         }
-        Ok(())
+        for v in views {
+            if is_last
+                && serde_json::to_value(&v.query).is_ok_and(|query| query_calls(&query, &names))
+            {
+                users.push(Dependent::View(Box::new(v)));
+            }
+        }
+        let what = format!("{} {}", f.kind.name(), f.reference());
+        Ok(users.into_iter().map(|d| (d, what.clone())).collect())
     }
 }
 
@@ -1139,39 +1311,80 @@ fn check_arguments(args: &[FunctionArg]) -> SqlResult<()> {
     Ok(())
 }
 
-/// Calls that exist already must still work the same way.
-fn check_replacement(old: &FunctionSchema, new: &FunctionSchema) -> SqlResult<()> {
-    if old.kind != new.kind {
-        return Err(SqlError::Pg {
-            code: "42809",
-            message: "cannot change routine kind".into(),
+impl Session {
+    /// Calls that exist already must still work the same way.
+    fn check_function_replacement(
+        &self,
+        old: &FunctionSchema,
+        new: &FunctionSchema,
+    ) -> SqlResult<()> {
+        if old.kind != new.kind {
+            return Err(SqlError::Pg {
+                code: "42809",
+                message: "cannot change routine kind".into(),
+            }
+            .with_detail(format!("\"{}\" is a {}.", old.name, old.kind.name())));
         }
-        .with_detail(format!("\"{}\" is a {}.", old.name, old.kind.name())));
+        let hint = format!(
+            "Use {} {} first.",
+            tag("DROP", Some(old.kind)),
+            old.reference()
+        );
+        // `RETURNS TABLE` with one column has that as its type.
+        let only_output = |f: &FunctionSchema| {
+            let mut outputs = f.args.iter().filter(|a| a.is_output());
+            let only = outputs.next().filter(|_| outputs.next().is_none())?;
+            (f.kind == FunctionKind::Function).then(|| only.ty.clone())
+        };
+        let full_type = |f: &FunctionSchema| {
+            let mut ty = only_output(f).unwrap_or_else(|| f.returns.ty().clone());
+            _ = self.resolve_function_type(&mut ty);
+            (f.returns_set(), ty)
+        };
+        let changes_type = || invalid_definition("cannot change return type of existing function");
+        if full_type(old) != full_type(new) {
+            return Err(changes_type().with_hint(hint));
+        }
+        // The names of the columns are part of the type of a row. A single `OUT` argument is a value.
+        let columns = |f: &FunctionSchema| -> Vec<_> {
+            let outputs = || f.args.iter().filter(|a| a.is_output());
+            let names = (outputs().enumerate())
+                .map(|(i, a)| (a.name.clone()).unwrap_or_else(|| format!("column{}", i + 1)));
+            names.zip(self.full_types(outputs())).collect()
+        };
+        if full_type(new).1.is("record") && columns(old) != columns(new) {
+            return Err(changes_type()
+                .with_detail("Row type defined by OUT parameters is different.")
+                .with_hint(hint));
+        }
+        for (old, new) in old.inputs().zip(new.inputs()) {
+            if let Some(name) = &old.name
+                && new.name.as_ref() != Some(name)
+            {
+                let message = format!("cannot change name of input parameter \"{name}\"");
+                return Err(invalid_definition(message).with_hint(hint));
+            }
+            if old.default.is_some() && new.default.is_none() {
+                let message = "cannot remove parameter defaults from existing function";
+                return Err(invalid_definition(message).with_hint(hint));
+            }
+        }
+        Ok(())
     }
-    let hint = format!(
-        "Use {} {} first.",
-        tag("DROP", Some(old.kind)),
-        old.signature()
-    );
-    let outputs = |f: &FunctionSchema| -> Vec<_> {
-        let outputs = f.args.iter().filter(|a| a.is_output());
-        outputs.map(|a| (a.name.clone(), a.ty.clone())).collect()
-    };
-    if old.returns != new.returns || outputs(old) != outputs(new) {
-        let e = invalid_definition("cannot change return type of existing function");
-        return Err(e.with_hint(hint));
-    }
-    for (old, new) in old.inputs().zip(new.inputs()) {
-        if let Some(name) = &old.name
-            && new.name.as_ref() != Some(name)
-        {
-            let message = format!("cannot change name of input parameter \"{name}\"");
-            return Err(invalid_definition(message).with_hint(hint));
+}
+
+/// Save a function whose types got other names. Those are part of its key.
+pub(super) fn replace_function(
+    wb: &mut WriteBatch,
+    old: &FunctionSchema,
+    new: &FunctionSchema,
+) -> SqlResult<()> {
+    let after = to_json(new)?;
+    if after != to_json(old)? {
+        if old.key() != new.key() {
+            wb.delete(old.key());
         }
-        if old.default.is_some() && new.default.is_none() {
-            let message = "cannot remove parameter defaults from existing function";
-            return Err(invalid_definition(message).with_hint(hint));
-        }
+        wb.put(new.key(), after);
     }
     Ok(())
 }

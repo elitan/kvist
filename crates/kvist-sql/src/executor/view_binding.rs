@@ -35,6 +35,8 @@ pub(super) enum Rename<'a> {
 pub(super) struct BoundQuery {
     pub(super) query: Query,
     pub(super) reads: Vec<ViewSource>,
+    /// The catalog keys of the types that it casts to.
+    pub(super) types: Vec<Vec<u8>>,
     /// The first name that could not be bound.
     pub(super) problem: Option<SqlError>,
 }
@@ -143,6 +145,7 @@ struct Binder<'a> {
     session: &'a Session,
     rename: Option<Rename<'a>>,
     reads: RefCell<BTreeMap<(String, String), BTreeSet<String>>>,
+    types: RefCell<Vec<Vec<u8>>>,
     problem: RefCell<Option<SqlError>>,
     /// All names without a table, in lower case. One of them may stand for a whole row.
     bare_names: HashSet<String>,
@@ -861,6 +864,24 @@ impl Binder<'_> {
                 return Ok(());
             }
         }
+        if let Some(ty) = self.session.qualify_type(expr)? {
+            ty.add_keys(&mut self.types.borrow_mut());
+        } else if let Expr::Cast {
+            type_name: Some(name),
+            ..
+        } = expr
+        {
+            // Rows of a table or view.
+            let (schema, base) = match name.split_once('.') {
+                Some((schema, base)) => (Some(schema), base),
+                None => (None, name.as_str()),
+            };
+            if let Some(source) = self.relation(schema, base)? {
+                let (schema, base) = self.new_relation(&source);
+                *name = type_name_in(&schema, &base);
+                self.reads.borrow_mut().entry((schema, base)).or_default();
+            }
+        }
         match expr {
             Expr::Identifier(name) => {
                 let is_output = |(o, _): &(String, _)| o.eq_ignore_ascii_case(name);
@@ -1070,6 +1091,7 @@ impl Session {
             session: self,
             rename,
             reads: RefCell::default(),
+            types: RefCell::default(),
             problem: RefCell::default(),
             bare_names,
         };
@@ -1086,6 +1108,7 @@ impl Session {
                     columns: columns.into_iter().collect(),
                 })
                 .collect(),
+            types: binder.types.take(),
             problem: binder.problem.take(),
         })
     }

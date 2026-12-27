@@ -1762,9 +1762,8 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         "txid_current" | "pg_current_xact_id" => Ok(Value::Int64(1)),
         "__kvist_enum_rank" | "__kvist_enum_label" => {
             let value = eval_arg(args, 0, env)?;
-            let labels = match args.get(1) {
-                Some(Expr::Literal(Value::Array(labels))) => labels,
-                _ => return Err(SqlError::invalid_value("expected the labels of an enum")),
+            let Some(Expr::Literal(labels)) = args.get(1) else {
+                return Err(SqlError::invalid_value("expected the labels of an enum"));
             };
             swap_enum_value(value, labels, &|| eval_arg(args, 2, env))
         }
@@ -3060,20 +3059,27 @@ pub(crate) fn has_outer_parens(sql: &str) -> bool {
 /// The position of a label, or the other way around. Arrays keep their form.
 fn swap_enum_value(
     value: Value,
-    labels: &[Value],
+    labels: &Value,
     name: &dyn Fn() -> SqlResult<Value>,
 ) -> SqlResult<Value> {
-    match value {
-        Value::Null => Ok(Value::Null),
-        Value::Int64(i) => {
-            let label = usize::try_from(i).ok().and_then(|i| labels.get(i));
-            Ok(label.cloned().unwrap_or(Value::Null))
-        }
-        Value::Array(items) => {
+    match (value, labels) {
+        (Value::Null, _) => Ok(Value::Null),
+        (Value::Array(items), labels) if !labels.is_null() => {
             let items = items.into_iter().map(|v| swap_enum_value(v, labels, name));
             items.collect::<SqlResult<_>>().map(Value::Array)
         }
-        value => match labels.iter().position(|l| *l == value) {
+        (Value::Row(row), Value::Row(labels)) => {
+            let ty = row.row_type().clone();
+            let labels = (labels.values().iter()).chain(std::iter::repeat(&Value::Null));
+            let values = (row.into_values().into_iter().zip(labels))
+                .map(|(v, labels)| swap_enum_value(v, labels, name));
+            Ok(Row::new(ty, values.collect::<SqlResult<_>>()?).into())
+        }
+        (Value::Int64(i), Value::Array(labels)) => {
+            let label = usize::try_from(i).ok().and_then(|i| labels.get(i));
+            Ok(label.cloned().unwrap_or(Value::Null))
+        }
+        (value, Value::Array(labels)) => match labels.iter().position(|l| *l == value) {
             Some(i) => Ok(Value::Int64(i as i64)),
             None => Err(SqlError::Pg {
                 code: "22P02",
@@ -3084,5 +3090,7 @@ fn swap_enum_value(
                 ),
             }),
         },
+        // A field that is no enum.
+        (value, _) => Ok(value),
     }
 }

@@ -1,33 +1,14 @@
 //! Columns that restrict or make their own values: enums and `GENERATED ALWAYS AS (...) STORED`.
 
+use super::enums::EnumType;
 use super::*;
 use crate::eval::pg_quote_ident;
 use crate::typing::resolve_assigned;
 
 /// What applies to new rows of a table before their constraints do.
 pub(super) struct RowRules {
-    enums: Vec<(usize, Labels)>,
+    enums: Vec<(usize, EnumType)>,
     generated: Vec<(usize, Expr)>,
-}
-
-/// Which labels a value may have.
-enum Labels {
-    Of(EnumSchema),
-    /// Those of the fields of a row, by position.
-    Fields(Vec<(usize, Labels)>),
-}
-
-impl Labels {
-    fn check(&self, value: &Value) -> SqlResult<()> {
-        match (self, value) {
-            (Self::Of(ty), value) => check_label(ty, value),
-            (Self::Fields(fields), Value::Row(row)) => (fields.iter())
-                .filter_map(|(i, labels)| Some((labels, row.values().get(*i)?)))
-                .try_for_each(|(labels, value)| labels.check(value)),
-            (Self::Fields(_), Value::Array(items)) => items.iter().try_for_each(|v| self.check(v)),
-            _ => Ok(()),
-        }
-    }
 }
 
 /// Whether the user may only write `DEFAULT` to a column.
@@ -72,10 +53,7 @@ pub(super) fn write_to_generated(col: &ColumnDef) -> SqlError {
 
 /// The name that columns have for an enum.
 pub(super) fn enum_name(e: &EnumSchema) -> String {
-    match e.schema.eq_ignore_ascii_case("public") {
-        true => e.name.clone(),
-        false => format!("{}.{}", e.schema, e.name),
-    }
+    type_name_in(&e.schema, &e.name)
 }
 
 /// The name for messages.
@@ -120,30 +98,6 @@ impl Session {
         })
     }
 
-    /// The enum that a column or field has as its type, or in an array. Composite types have a name
-    /// too, and an enum in another schema can have the same one.
-    pub(super) fn enum_of(
-        &self,
-        name: Option<&String>,
-        data_type: &DataType,
-    ) -> SqlResult<Option<EnumSchema>> {
-        match name {
-            Some(name) if data_type.composite().is_none() => self.find_enum(name),
-            _ => Ok(None),
-        }
-    }
-
-    /// Whether [`Session::enum_of`] is `ty`.
-    pub(super) fn is_of_enum(
-        &self,
-        name: Option<&String>,
-        data_type: &DataType,
-        ty: &EnumSchema,
-    ) -> SqlResult<bool> {
-        let key = |e: &EnumSchema| enum_catalog_key_in_schema(&e.schema, &e.name);
-        Ok((self.enum_of(name, data_type)?).is_some_and(|found| key(&found) == key(ty)))
-    }
-
     /// The generated columns of a table, with the conversions in their expressions spelled out.
     fn generated_columns(&self, schema: &TableSchema) -> SqlResult<Vec<(usize, Expr)>> {
         if schema.columns.iter().all(|c| c.generated_expr.is_none()) {
@@ -163,26 +117,11 @@ impl Session {
         })
     }
 
-    /// What a value of a type can have as labels, or `None` if there is no enum in it.
-    fn labels_of(&self, name: Option<&String>, ty: &DataType) -> SqlResult<Option<Labels>> {
-        if let Some(row) = ty.composite() {
-            let mut fields = Vec::new();
-            for (i, f) in row.fields().iter().enumerate() {
-                if let Some(labels) = self.labels_of(f.type_name.as_ref(), &f.data_type)? {
-                    fields.push((i, labels));
-                }
-            }
-            return Ok((!fields.is_empty()).then_some(Labels::Fields(fields)));
-        }
-        Ok(self.enum_of(name, ty)?.map(Labels::Of))
-    }
-
     pub(super) fn row_rules(&self, schema: &TableSchema) -> SqlResult<RowRules> {
         let mut enums = Vec::new();
         for (i, col) in schema.columns.iter().enumerate() {
-            if let Some(labels) = self.labels_of(col.type_display.as_ref(), &col.data_type)? {
-                enums.push((i, labels));
-            }
+            let ty = self.enum_type(col.type_display.as_ref(), &col.data_type)?;
+            enums.extend(ty.filter(EnumType::has_labels).map(|ty| (i, ty)));
         }
         Ok(RowRules {
             enums,
@@ -199,7 +138,7 @@ impl RowRules {
     /// Check a new value for column `c`.
     pub(super) fn check(&self, c: usize, value: &Value) -> SqlResult<()> {
         match self.enums.iter().find(|(e, _)| *e == c) {
-            Some((_, labels)) => labels.check(value),
+            Some((_, ty)) => ty.check(value),
             None => Ok(()),
         }
     }
@@ -212,9 +151,9 @@ impl RowRules {
         old: Option<&[Value]>,
         row: &mut [Value],
     ) -> SqlResult<()> {
-        for (c, labels) in &self.enums {
+        for (c, ty) in &self.enums {
             if old.is_none_or(|old| old[*c] != row[*c]) {
-                labels.check(&row[*c])?;
+                ty.check(&row[*c])?;
             }
         }
         compute(session, schema, &self.generated, row)

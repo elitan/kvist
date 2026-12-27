@@ -560,14 +560,7 @@ impl Session {
         let options = table.columns[column].sequence_options.take();
         let options = options.as_deref().cloned().unwrap_or_default();
         let col = &table.columns[column];
-        if !matches!(
-            col.data_type,
-            DataType::Int2 | DataType::Int4 | DataType::Int8
-        ) {
-            return Err(invalid(
-                "identity column type must be smallint, integer, or bigint".into(),
-            ));
-        }
+        check_identity_type(&col.data_type)?;
         let name = match &options.name {
             Some((_, name)) if self.relation_exists(&table.schema, name)? => {
                 return Err(SqlError::duplicate_table(name));
@@ -1155,5 +1148,14 @@ pub(super) fn parse_object_name(text: &str) -> SqlResult<(Option<String>, String
         _ => Err(SqlError::feature_not_supported(format!(
             "names with a database are not supported: \"{text}\""
         ))),
+    }
+}
+
+pub(super) fn check_identity_type(ty: &DataType) -> SqlResult<()> {
+    match ty {
+        DataType::Int2 | DataType::Int4 | DataType::Int8 => Ok(()),
+        _ => Err(invalid(
+            "identity column type must be smallint, integer, or bigint".into(),
+        )),
     }
 }

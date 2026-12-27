@@ -7,6 +7,7 @@ use super::*;
 use crate::eval::pg_quote_ident;
 
 /// Something that views may need.
+#[derive(Clone)]
 pub(super) struct Needed<'a> {
     /// The schema and name of a table, view or sequence.
     pub(super) relation: (Cow<'a, str>, Cow<'a, str>),
@@ -17,6 +18,10 @@ pub(super) struct Needed<'a> {
 }
 
 impl Needed<'_> {
+    pub(super) fn is(&self, schema: &str, name: &str) -> bool {
+        self.relation.0.eq_ignore_ascii_case(schema) && self.relation.1.eq_ignore_ascii_case(name)
+    }
+
     fn is_read_by(&self, sources: &[ViewSource]) -> bool {
         sources.iter().any(|s| {
             s.is(&self.relation.0, &self.relation.1) && self.column.is_none_or(|c| s.has_column(c))
@@ -88,6 +93,13 @@ impl Session {
             .collect()
     }
 
+    /// The views that use `needed` themselves.
+    pub(super) fn readers_of(&self, needed: &Needed<'_>) -> SqlResult<Vec<ViewSchema>> {
+        let views = self.views_with_sources()?.into_iter();
+        let readers = views.filter(|(_, sources)| needed.is_read_by(sources));
+        Ok(readers.map(|(view, _)| view).collect())
+    }
+
     /// The views that need one of `needed`, and those that need them in turn. Each comes with what
     /// it depends on, and before those that need it.
     pub(super) fn views_on(&self, needed: Vec<Needed<'_>>) -> SqlResult<Vec<(ViewSchema, String)>> {
@@ -95,11 +107,7 @@ impl Session {
         // One that reads itself is no reason to keep it.
         for view in &mut views {
             let is_dropped = |(v, _): &(ViewSchema, _)| {
-                (needed.iter()).any(|n| {
-                    n.column.is_none()
-                        && v.schema.eq_ignore_ascii_case(&n.relation.0)
-                        && v.name.eq_ignore_ascii_case(&n.relation.1)
-                })
+                (needed.iter()).any(|n| n.column.is_none() && n.is(&v.schema, &v.name))
             };
             view.take_if(|v| is_dropped(v));
         }
@@ -126,7 +134,8 @@ impl Session {
     }
 
     /// Drop the views that depend on `needed`. Without `cascade`, those make the `DROP` of `objects`
-    /// fail, and so do the other reasons in `detail`.
+    /// fail, and so do the other reasons in `detail`, and functions on the rows of what goes. With
+    /// it, the caller has to drop [`Self::functions_on`] `needed` after that.
     pub(super) fn drop_views_on(
         &self,
         wb: &mut WriteBatch,
@@ -137,15 +146,31 @@ impl Session {
         cascade: bool,
     ) -> SqlResult<()> {
         effects.leave_unread(&needed);
-        let views = self.views_on(needed)?;
         if !cascade {
-            detail.extend(views.into_iter().map(|(_, on)| on));
+            let mut known = HashSet::new();
+            for n in needed.iter().filter(|n| n.column.is_none()) {
+                let (schema, name) = &n.relation;
+                if let Some(t) = self.with_view(|v| load_table_in_schema(v, schema, name))? {
+                    known.extend(self.describe_parts_of(&t));
+                }
+            }
+            let functions = self.functions_on(&needed)?;
+            let functions = self.explain_dependents(functions, &mut known)?;
+            detail.extend(functions);
+            for (view, on) in self.views_on(needed)? {
+                if known.insert(format!(
+                    "view {}",
+                    self.shown_name(&view.schema, &view.name)
+                )) {
+                    detail.push(on);
+                }
+            }
             return match detail.is_empty() {
                 true => Ok(()),
                 false => Err(SqlError::all_still_needed(objects, detail.join("\n"))),
             };
         }
-        for (view, _) in views {
+        for (view, _) in self.views_on(needed)? {
             wb.delete(view_catalog_key_in_schema(&view.schema, &view.name));
             effects.unread.push((view.schema, view.name));
         }
@@ -231,6 +256,7 @@ impl Session {
             self.check_replacement(old, &bound.query)?;
         }
         // They must not change in the meantime.
+        effects.catalog.extend(bound.types);
         for source in &bound.reads {
             let (schema, name) = (&source.schema, &source.name);
             effects.catalog.extend([
@@ -312,11 +338,15 @@ impl Session {
             .map(|v| self.needed_relation("view", &v.schema, &v.name))
             .collect();
         let objects: Vec<String> = needed.iter().map(|n| n.what.clone()).collect();
+        let functions = match cascade {
+            true => self.functions_on(&needed)?,
+            false => Vec::new(),
+        };
         self.drop_views_on(&mut wb, &mut effects, needed, &objects, Vec::new(), cascade)?;
         for v in &dropped {
             wb.delete(view_catalog_key_in_schema(&v.schema, &v.name));
         }
-        self.commit_or_stage(wb, effects)?;
+        self.commit_and_drop(wb, effects, functions)?;
         Ok(QueryResult::empty("DROP VIEW"))
     }
 }

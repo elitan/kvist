@@ -1,0 +1,126 @@
+-- Labels are renamed wherever their type comes from something else.
+# CREATE TYPE mood AS ENUM ('sad','ok','happy','a')
+CREATE TYPE
+# CREATE FUNCTION vf(VARIADIC m mood[]) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT cardinality(m)'
+CREATE FUNCTION
+# CREATE FUNCTION nf(a int, b mood) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true'
+CREATE FUNCTION
+# CREATE TABLE vt (id int, k mood, ks mood[], j text, CONSTRAINT c1 CHECK (vf('sad','ok') = 2), CONSTRAINT c2 CHECK (vf(VARIADIC '{sad,ok}') = 2), CONSTRAINT c3 CHECK (nf(a => id, b => 'sad')), CONSTRAINT c4 CHECK (k IS DISTINCT FROM 'sad'), CONSTRAINT c5 CHECK (ks @> '{ok}'), CONSTRAINT c6 CHECK ('{ok}' <@ ks), CONSTRAINT c7 CHECK (ks && '{ok,sad}'), CONSTRAINT c8 CHECK (CASE WHEN id > 0 THEN k ELSE 'sad' END <> 'sad'), CONSTRAINT c9 CHECK (ARRAY['ok'::mood,'sad'] && ks))
+CREATE TABLE
+# CREATE FUNCTION sf() RETURNS SETOF mood LANGUAGE sql AS $$SELECT 'ok'::mood$$
+CREATE FUNCTION
+# CREATE FUNCTION tf() RETURNS TABLE (n int, a mood) LANGUAGE sql AS $$SELECT 1, 'happy'::mood$$
+CREATE FUNCTION
+# INSERT INTO vt VALUES (1,'happy','{ok}','x'),(2,'ok','{ok,sad}','y'),(3,'a','{ok}','z')
+INSERT 0 3
+# CREATE VIEW w1 AS SELECT 'sad' IN (SELECT k FROM vt) AS x, 'ok' IN (SELECT k FROM vt) AS y
+CREATE VIEW
+# CREATE VIEW w2 AS SELECT k FROM vt UNION ALL SELECT 'ok'
+CREATE VIEW
+# CREATE VIEW w3 AS WITH RECURSIVE r(k,n) AS (SELECT 'sad'::mood, 1 UNION ALL SELECT 'ok', n+1 FROM r WHERE n < 3) SELECT * FROM r WHERE k = 'ok'
+CREATE VIEW
+# CREATE VIEW w4 AS SELECT * FROM (VALUES ('sad'::mood), ('ok')) x(k) WHERE k <> 'happy'
+CREATE VIEW
+# CREATE VIEW w5 AS SELECT id, lag(k,1,'ok') OVER (ORDER BY id) AS p FROM vt
+CREATE VIEW
+# CREATE VIEW w6 AS SELECT * FROM tf() WHERE a = 'happy'
+CREATE VIEW
+# CREATE VIEW w7 AS SELECT * FROM sf() AS q WHERE q = 'ok'
+CREATE VIEW
+# CREATE VIEW w8 AS SELECT (id, 'ok') IN (SELECT id, k FROM vt) AS x FROM vt
+CREATE VIEW
+# CREATE VIEW w9 AS SELECT array_append(ks,'ok') AS a, array_position(ks,'ok') AS c FROM vt
+CREATE VIEW
+# CREATE VIEW w10 AS SELECT x.a FROM vt, LATERAL (SELECT CASE WHEN vt.k = 'ok' THEN 'yes' ELSE 'no' END AS a, vt.k AS kk) x WHERE x.kk <> 'happy'
+CREATE VIEW
+# CREATE VIEW w11 AS SELECT (SELECT k FROM vt WHERE id=2) = 'ok' AS x
+CREATE VIEW
+# ALTER TYPE mood ADD VALUE 'z'
+ALTER TYPE
+# ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'
+ALTER TYPE
+# ALTER TYPE mood RENAME VALUE 'sad' TO 'blue'
+ALTER TYPE
+# INSERT INTO vt VALUES (4,'happy','{fine}','x')
+INSERT 0 1
+# INSERT INTO vt VALUES (5,'blue','{fine}','x')
+ERROR 23514 new row for relation "vt" violates check constraint "c4"
+  detail: Failing row contains (5, blue, {fine}, x).
+  schema: public
+  table: vt
+  constraint: c4
+# INSERT INTO vt VALUES (6,'happy','{happy}','x')
+ERROR 23514 new row for relation "vt" violates check constraint "c5"
+  detail: Failing row contains (6, happy, {happy}, x).
+  schema: public
+  table: vt
+  constraint: c5
+# SELECT * FROM w1
+x|y
+ f|t
+SELECT 1
+# SELECT * FROM w2 ORDER BY k
+k
+ fine
+ fine
+ happy
+ happy
+ a
+SELECT 5
+# SELECT * FROM w3
+k|n
+ fine|2
+ fine|3
+SELECT 2
+# SELECT * FROM w4
+k
+ blue
+ fine
+SELECT 2
+# SELECT * FROM w5 ORDER BY id
+id|p
+ 1|fine
+ 2|happy
+ 3|fine
+ 4|a
+SELECT 4
+# SELECT * FROM w6
+n|a
+ 1|happy
+SELECT 1
+# SELECT * FROM w7
+ERROR 22P02 invalid input value for enum mood: "ok"
+# SELECT * FROM w8 ORDER BY 1
+x
+ f
+ f
+ f
+ t
+SELECT 4
+# SELECT * FROM w9
+a|c
+ {fine,fine}|1
+ {fine,blue,fine}|1
+ {fine,fine}|1
+ {fine,fine}|1
+SELECT 4
+# SELECT * FROM w10
+a
+ yes
+ no
+SELECT 2
+# SELECT * FROM w11
+x
+ t
+SELECT 1
+# DROP TYPE mood CASCADE
+DROP TYPE
+# SELECT * FROM w1
+ERROR 42P01 relation "w1" does not exist
+# SELECT id, j FROM vt ORDER BY id
+id|j
+ 1|x
+ 2|y
+ 3|z
+ 4|x
+SELECT 4

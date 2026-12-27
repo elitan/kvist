@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::ast::ColumnDef;
-use crate::catalog::ColumnInfo;
+use crate::catalog::{ColumnInfo, type_name_in};
 use crate::error::{SqlError, SqlResult};
 use crate::eval::{pg_quote_ident, value_to_json};
 use crate::types::{DataType, Value};
@@ -202,6 +202,22 @@ impl RowType {
         })
     }
 
+    /// The type as it is after `of`, which it may be or have in it, has lost a field.
+    pub(crate) fn without_field(&self, of: &CompositeSchema, position: usize) -> Self {
+        let Some(schema) = &self.0 else {
+            return self.clone();
+        };
+        let mut schema = CompositeSchema::clone(schema);
+        if self.is(of) {
+            schema.fields.remove(position);
+        } else {
+            for f in &mut schema.fields {
+                f.data_type = f.data_type.without_field(of, position);
+            }
+        }
+        Self::named(schema)
+    }
+
     /// The fields as columns of a query.
     pub(crate) fn columns(&self) -> Vec<ColumnInfo> {
         let column = |f: &RowField| ColumnInfo {
@@ -220,10 +236,7 @@ impl RowType {
 impl CompositeSchema {
     /// The name that columns and the like have for the type: without `public`.
     pub fn column_type_name(&self) -> String {
-        match self.schema.eq_ignore_ascii_case("public") {
-            true => self.name.clone(),
-            false => format!("{}.{}", self.schema, self.name),
-        }
+        type_name_in(&self.schema, &self.name)
     }
 }
 
@@ -247,6 +260,10 @@ impl Row {
 
     pub fn values(&self) -> &[Value] {
         &self.values
+    }
+
+    pub(crate) fn values_mut(&mut self) -> &mut [Value] {
+        &mut self.values
     }
 
     pub fn into_values(self) -> Vec<Value> {
@@ -369,6 +386,26 @@ pub(crate) fn restore_type(value: &mut Value, ty: &DataType) {
         }
         (Value::Array(items), DataType::Array(item)) => {
             items.iter_mut().for_each(|v| restore_type(v, item));
+        }
+        _ => {}
+    }
+}
+
+/// Take a field out of all rows of type `of` in `value`, which is of type `ty`. The rows have no type
+/// after that, see [`restore_type`].
+pub(crate) fn drop_field(value: &mut Value, ty: &DataType, of: &CompositeSchema, position: usize) {
+    match (value, ty) {
+        (Value::Row(row), DataType::Composite(ty)) => {
+            for (value, field) in row.values.iter_mut().zip(ty.fields()) {
+                drop_field(value, &field.data_type, of, position);
+            }
+            if ty.is(of) && position < row.values.len() {
+                row.values.remove(position);
+            }
+            row.ty = RowType::RECORD;
+        }
+        (Value::Array(items), DataType::Array(item)) => {
+            (items.iter_mut()).for_each(|v| drop_field(v, item, of, position));
         }
         _ => {}
     }

@@ -1,0 +1,83 @@
+-- CREATE SCHEMA with its owner and what is in it.
+CREATE SCHEMA one CREATE TABLE a (id int PRIMARY KEY) CREATE VIEW v AS SELECT id FROM a WHERE id > 0 CREATE INDEX i ON a (id) CREATE SEQUENCE s
+INSERT INTO one.a VALUES (1), (-1)
+SELECT * FROM one.v
+SELECT nextval('one.s')
+SELECT * FROM a
+CREATE SCHEMA two AUTHORIZATION CURRENT_USER CREATE VIEW v AS SELECT id FROM b CREATE TABLE b (id int)
+SELECT * FROM two.v
+CREATE SCHEMA IF NOT EXISTS two AUTHORIZATION CURRENT_USER
+CREATE SCHEMA IF NOT EXISTS two CREATE TABLE c (id int)
+CREATE SCHEMA three CREATE TABLE a (id int) CREATE TABLE a (id int)
+CREATE SCHEMA three CREATE TABLE one.t (id int)
+CREATE SCHEMA three garbage
+CREATE SCHEMA three CREATE TABLE a (id int) CREATE TYPE q AS ENUM ('a')
+SELECT nspname FROM pg_namespace WHERE nspname IN ('one', 'two', 'three') ORDER BY 1
+
+-- The sequence of an identity column takes its type.
+CREATE TABLE ident (id int GENERATED ALWAYS AS IDENTITY, x int)
+ALTER TABLE ident ALTER COLUMN id TYPE text
+ALTER TABLE ident ALTER COLUMN id TYPE bigint
+ALTER TABLE ident ALTER COLUMN id RESTART WITH 2147483647
+INSERT INTO ident (x) VALUES (1), (2)
+SELECT * FROM ident ORDER BY x
+SELECT data_type, min_value, max_value FROM pg_sequences WHERE sequencename = 'ident_id_seq'
+ALTER TABLE ident ALTER COLUMN id TYPE int USING 1
+CREATE TABLE bounded (id bigint GENERATED ALWAYS AS IDENTITY (MAXVALUE 100000))
+ALTER TABLE bounded ALTER COLUMN id TYPE smallint
+ALTER TABLE bounded ALTER COLUMN id TYPE int
+SELECT data_type, min_value, max_value FROM pg_sequences WHERE sequencename = 'bounded_id_seq'
+
+-- Other rows can match the predicate of an index after the type of a column changes.
+CREATE TABLE part (id int, f numeric)
+CREATE INDEX pi ON part (id) WHERE f > 1
+INSERT INTO part VALUES (1, 1.4), (2, 0.9), (3, 2)
+ALTER TABLE part ALTER COLUMN f TYPE int
+SELECT id FROM part WHERE f > 1
+SELECT id FROM part WHERE id = 1 AND f > 1
+ALTER TABLE part ALTER COLUMN f TYPE int USING f + 1
+SELECT id FROM part WHERE id = 1 AND f > 1
+CREATE UNIQUE INDEX one_only ON part ((id > 0)) WHERE f > 2
+ALTER TABLE part ALTER COLUMN f TYPE bigint USING 5
+CREATE TABLE flags (id int, b bool)
+CREATE INDEX fi ON flags (id) WHERE b
+ALTER TABLE flags ALTER COLUMN b TYPE int USING 1
+ALTER TABLE flags ALTER COLUMN b TYPE text
+
+-- Foreign keys need types that compare.
+CREATE TABLE p (id int PRIMARY KEY, n numeric UNIQUE)
+CREATE TABLE c1 (id text REFERENCES p)
+CREATE TABLE c1 (id numeric REFERENCES p)
+CREATE TABLE c1 (id bigint REFERENCES p, n int REFERENCES p (n))
+ALTER TABLE c1 ALTER COLUMN id TYPE text
+ALTER TABLE p ALTER COLUMN id TYPE text
+ALTER TABLE p ALTER COLUMN id TYPE smallint
+ALTER TABLE p ALTER COLUMN n TYPE int
+ALTER TABLE p ALTER COLUMN n TYPE text
+CREATE TABLE tree (id int PRIMARY KEY, up int REFERENCES tree)
+INSERT INTO tree VALUES (1, NULL), (2, 1)
+ALTER TABLE tree ALTER COLUMN id TYPE text
+ALTER TABLE tree ALTER COLUMN id TYPE text, ALTER COLUMN up TYPE text
+INSERT INTO tree VALUES ('3', '9')
+ALTER TABLE tree ALTER COLUMN up TYPE text USING up || 'x'
+CREATE TYPE k1 AS ENUM ('a')
+CREATE TYPE k2 AS ENUM ('a')
+CREATE TABLE pk (id k1 PRIMARY KEY)
+CREATE TABLE fk (id k2 REFERENCES pk)
+CREATE TABLE fk (id text REFERENCES pk)
+CREATE TABLE fk (id k1 REFERENCES pk)
+ALTER TABLE fk ALTER COLUMN id TYPE k2 USING 'a'
+
+-- A single OUT argument has no name that matters.
+CREATE FUNCTION o1(a int, OUT b int) LANGUAGE sql AS 'SELECT 1'
+CREATE OR REPLACE FUNCTION o1(a int, OUT c int) LANGUAGE sql AS 'SELECT 2'
+CREATE OR REPLACE FUNCTION o1(a int) RETURNS int LANGUAGE sql AS 'SELECT 3'
+SELECT o1(1)
+CREATE OR REPLACE FUNCTION o1(a int, OUT c text) LANGUAGE sql AS $$SELECT 'x'$$
+CREATE OR REPLACE FUNCTION o1(z int, OUT c int) LANGUAGE sql AS 'SELECT 2'
+CREATE FUNCTION o2(a int, OUT x int, OUT y int) LANGUAGE sql AS 'SELECT 1, 2'
+CREATE OR REPLACE FUNCTION o2(a int, OUT x int, OUT z int) LANGUAGE sql AS 'SELECT 1, 2'
+CREATE FUNCTION o3() RETURNS TABLE (x int) LANGUAGE sql AS 'SELECT 1'
+CREATE OR REPLACE FUNCTION o3() RETURNS TABLE (y int) LANGUAGE sql AS 'SELECT 1'
+CREATE OR REPLACE FUNCTION o3() RETURNS SETOF int LANGUAGE sql AS 'SELECT 1'
+SELECT * FROM o3()
