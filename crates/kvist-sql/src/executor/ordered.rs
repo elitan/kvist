@@ -607,9 +607,7 @@ impl Walk<'_> {
 pub(super) fn tag_with_odd_keys(dt: &DataType) -> Option<u8> {
     match dt {
         DataType::Float4 | DataType::Float8 => Some(old_keys::FLOAT),
-        DataType::Text => Some(old_keys::TEXT),
         DataType::Numeric => Some(old_keys::NUMERIC),
-        DataType::Interval => Some(old_keys::INTERVAL),
         _ => None,
     }
 }

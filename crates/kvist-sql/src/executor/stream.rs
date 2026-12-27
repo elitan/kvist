@@ -152,7 +152,7 @@ impl RowStream {
             settle_types(known.collect(), rows) == self.columns
         };
         if !has_right_types(&mut out) {
-            intervals_to_text(&self.columns, &mut out)?;
+            cast_intervals(&self.columns, &mut out)?;
             if !has_right_types(&mut out) {
                 return Err(SqlError::internal(
                     "a value does not have the type of its column",
@@ -163,23 +163,17 @@ impl RowStream {
     }
 }
 
-/// `INTERVAL` columns of the first release are `TEXT` now, but later versions stored intervals there.
-fn intervals_to_text(columns: &[ColumnInfo], rows: &mut [Vec<Value>]) -> SqlResult<()> {
-    for value in rows.iter_mut().flat_map(|row| row.iter_mut().zip(columns)) {
-        if let (value @ Value::Interval(_), DataType::Text) = (value.0, &value.1.data_type) {
-            *value = value.cast_to(&DataType::Text)?;
+/// A merge in an early version could leave texts in an `INTERVAL` column, or intervals in a `TEXT`
+/// one. All rows are still sent, with the type of the column.
+fn cast_intervals(columns: &[ColumnInfo], rows: &mut [Vec<Value>]) -> SqlResult<()> {
+    for (value, column) in rows.iter_mut().flat_map(|row| row.iter_mut().zip(columns)) {
+        if let (Value::Interval(_), dt @ DataType::Text)
+        | (Value::Text(_), dt @ DataType::Interval) = (&*value, &column.data_type)
+        {
+            *value = value.cast_to(dt)?;
         }
     }
     Ok(())
-}
-
-/// The first release stored `INTERVAL` as text, which is sent as it is.
-fn may_hold_texts(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Interval => true,
-        DataType::Array(element) => may_hold_texts(element),
-        _ => false,
-    }
 }
 
 /// What is left of a range after `key`.
@@ -401,7 +395,7 @@ fn is_untyped_text(expr: &Expr) -> bool {
 }
 
 /// The types of columns that an expression in a select list may use. `INTERVAL` is not one of them, see
-/// [`may_hold_texts`].
+/// [`cast_intervals`].
 fn is_plain_type(data_type: &DataType) -> bool {
     use DataType::*;
     matches!(
@@ -790,7 +784,6 @@ impl Session {
             .collect::<Option<Vec<_>>>()
             // The fields of a composite type have types of their own.
             .filter(|c| c.iter().all(|c| c.data_type.composite().is_none()))
-            .filter(|c| !c.iter().any(|c| may_hold_texts(&c.data_type)))
         else {
             return Ok(None);
         };

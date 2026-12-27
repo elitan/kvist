@@ -10784,7 +10784,7 @@ fn as_column_types(schema: &TableSchema, row: &[Value]) -> Vec<Value> {
 
 /// Give the values of a row that is written again the types that its columns have now. Then other
 /// sessions find it by its keys, see [`crate::commit::WriteSet::still_valid`]. This leaves out
-/// numbers that a float can't hold, and intervals in text columns: they are equal to several texts.
+/// numbers that a float can't hold.
 fn store_as_column_types(schema: &TableSchema, row: &mut [Value]) {
     for (v, c) in row.iter_mut().zip(&schema.columns) {
         if !is_other_type(v, &c.data_type) {
@@ -10794,7 +10794,6 @@ fn store_as_column_types(schema: &TableSchema, row: &mut [Value]) {
             continue;
         };
         let is_same = match v {
-            Value::Interval(_) => false,
             Value::Numeric(_) => cast.cast_to(&DataType::Numeric).is_ok_and(|n| n == *v),
             _ => true,
         };
