@@ -998,6 +998,54 @@ fn computed_columns_are_only_seen_by_the_join() {
     assert_eq!(names, ["id", "t", "id", "u"]);
 }
 
+/// Few values are looked up, if their type is one that a column could have for that.
+#[test]
+fn few_computed_values_take_few_pages() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE l (id INT PRIMARY KEY, i INT, n NUMERIC, f FLOAT8, t TEXT);
+         CREATE TABLE r (id INT PRIMARY KEY, n NUMERIC, u UUID, t TEXT, pad TEXT);
+         INSERT INTO l SELECT i, i * 1000, i * 1000 + 0.5, i * 1000, md5((i * 1000)::text)
+             FROM generate_series(1, 10) i;
+         INSERT INTO l VALUES (11, NULL, NULL, NULL, NULL), (12, 1000, 1000.5, 1000, md5('1000'));
+         INSERT INTO r SELECT i, i, md5(i::text)::uuid, 'T' || i, repeat('x', 50)
+             FROM generate_series(1, 20000) i;
+         CREATE INDEX r_n ON r (n); CREATE INDEX r_u ON r (u); CREATE INDEX r_t ON r (t)",
+    );
+    let mut pages = |sql: &str| {
+        let visited = || st.stats().cache_hits + st.stats().cache_misses;
+        let before = visited();
+        let found = q(&mut s, sql);
+        (found, visited() - before)
+    };
+    let (_, all) = pages("SELECT count(pad) FROM r");
+    for (on, is_lookup) in [
+        ("r.id = l.i + 0", true),
+        ("r.id = l.n - 0.5", true),
+        ("l.t::uuid = r.u", true),
+        ("r.t = 'T' || l.i", true),
+        ("r.n = l.i + 0", true),
+        ("r.n = l.n - 0.5", true),
+        ("r.id = l.f::int", true),
+        // A float can equal an integer that has another key.
+        ("r.id = l.f + 0", false),
+        ("r.n = l.f + 0", false),
+    ] {
+        for (join, want) in [("JOIN", "11|11|61000"), ("LEFT JOIN", "12|11|61000")] {
+            let sql = format!("SELECT count(*), count(r.pad), sum(r.id) FROM l {join} r ON {on}");
+            let (found, read) = pages(&sql);
+            assert_eq!(found, want, "{sql}");
+            assert_eq!(read < all / 3, is_lookup, "{sql}: {read} of {all} pages");
+        }
+    }
+    for on in ["r.u = l.t", "r.u = lower(l.t)", "r.id = lower(l.t)"] {
+        let sql = format!("SELECT count(*) FROM l JOIN r ON {on}");
+        assert_eq!(code(&mut s, &sql), "42883", "{sql}");
+    }
+}
+
 #[test]
 fn a_join_on_expressions_can_be_cancelled() {
     let mut s = session();

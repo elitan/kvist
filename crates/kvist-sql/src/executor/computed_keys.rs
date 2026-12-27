@@ -4,6 +4,7 @@
 use super::levels::for_each_column;
 use super::select::{Bindings, column_of};
 use super::*;
+use crate::typing::static_type;
 
 /// Which of `tables` has all columns of `expr`? `None` if it has no column, if a name could mean one
 /// of several tables, or if it matters how often or when `expr` runs.
@@ -150,6 +151,55 @@ impl Session {
             values.push(Value::Null);
         }
         Ok(Ok(values))
+    }
+
+    /// The values that `conjuncts` want for a column of the table on the right side of a join, if they
+    /// come from an expression on one table in `left`: after that column, as a table with one column.
+    pub(super) fn computed_values(
+        &self,
+        left: &[Relation],
+        conjuncts: &[&Expr],
+        (names, types): (&Bindings, &[DataType]),
+        max_rows: u64,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Vec<(usize, Relation)>> {
+        let mut found = Vec::new();
+        let tables: Vec<&Bindings> = (left.iter()).map(|t| &t.0[..]).chain([names]).collect();
+        for condition in conjuncts {
+            let Some([a, b]) = equal_sides(condition, &tables) else {
+                continue;
+            };
+            let Some(column) = column_of(b.1, names).filter(|_| b.0 == left.len()) else {
+                continue;
+            };
+            let (left_names, left_types, rows) = &left[a.0];
+            if column_of(a.1, left_names).is_some() || rows.len() as u64 > max_rows {
+                continue;
+            }
+            // How the side is computed can depend on the type of the other one.
+            let both = [&left_names[..], names].concat();
+            let both_types = [&left_types[..], types].concat();
+            let condition = self.resolve_condition(condition, "WHERE", &both, &both_types, ctes);
+            let sides = condition
+                .as_ref()
+                .ok()
+                .and_then(|c| equal_sides(c, &[left_names, names]));
+            let Some([(_, expr), _]) = sides else {
+                continue;
+            };
+            let Some(data_type) =
+                self.with_types(left_names, left_types, ctes, |env| static_type(expr, env))
+            else {
+                continue;
+            };
+            let from = (&left_names[..], &left_types[..], &rows[..]);
+            if let Ok(values) = self.key_values(expr, from, &[], params, ctes)? {
+                let rows = values.into_iter().map(|v| vec![v]).collect();
+                found.push((column, (Vec::new(), vec![data_type], rows)));
+            }
+        }
+        Ok(found)
     }
 
     /// Turn each of `conditions` that compares an expression on the left side with one on the right
