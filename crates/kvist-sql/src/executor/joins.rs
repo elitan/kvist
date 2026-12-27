@@ -400,6 +400,8 @@ pub(super) fn connected(edges: &[(usize, usize)], group: &[usize], left: &[usize
 thread_local! {
     /// The most rows that a step of a comma join has built, for tests.
     pub(super) static MOST_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many joined rows were copied from two rows.
+    pub(super) static COPIED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many rows the last scan with a filter kept.
     pub(super) static KEPT_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -418,7 +420,7 @@ mod tests {
     use crate::numeric::PgNumeric;
     use crate::types::{DataType, encode_row};
     use crate::typing::comparable;
-    use crate::vectorized::vectorized_hash_join_multi;
+    use crate::vectorized::{joined_row, vectorized_hash_join_multi};
 
     fn session() -> Session {
         let io = || Arc::new(SimIo::new());
@@ -596,6 +598,35 @@ mod tests {
             }
         }
         assert!(fewer > 100, "only {fewer} queries had a better order");
+    }
+
+    /// The key has three values, so many pairs have equal keys.
+    #[test]
+    fn only_pairs_that_meet_all_conditions_are_copied() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE l (id INT, x INT); CREATE TABLE r (id INT, y INT, z INT);
+             INSERT INTO l SELECT i, i FROM generate_series(1, 300) i;
+             INSERT INTO r SELECT i, i + 1, 1 FROM generate_series(1, 300) i;",
+        )
+        .unwrap();
+        for from in [
+            "l JOIN r ON l.id % 3 = r.id % 3 AND l.x + r.z = r.y + l.x - l.id",
+            "l JOIN r ON l.x + r.z = r.y + l.x - l.id WHERE l.id % 3 = r.id % 3",
+            "l LEFT JOIN r ON l.id % 3 = r.id % 3 AND l.x + r.z = r.y + l.x - l.id",
+            "(SELECT *, id % 3 AS k FROM l) l JOIN (SELECT *, id % 3 AS k FROM r) r
+             ON l.k = r.k AND l.x + r.z = r.y + l.x - l.id",
+        ] {
+            COPIED_ROWS.set(0);
+            let sql = format!("SELECT count(*) FROM {from}");
+            let rows: usize = count(&mut s, &sql).0.parse().unwrap();
+            assert_eq!(rows, 300, "{sql}");
+            assert!(
+                COPIED_ROWS.get() <= 300,
+                "{} rows: {sql}",
+                COPIED_ROWS.get()
+            );
+        }
     }
 
     /// Rows of the joined table that cannot match are dropped while they are read, in every part of
@@ -793,8 +824,16 @@ mod tests {
                 }
                 let int = Interrupt::default();
                 let keys = [(0, 0, keys)];
-                let joined =
-                    vectorized_hash_join_multi(left, right, &keys, 1, 1, JoinType::Inner, &int);
+                let joined = vectorized_hash_join_multi(
+                    left,
+                    right,
+                    &keys,
+                    1,
+                    1,
+                    JoinType::Inner,
+                    &mut |l, r| Ok(Some(joined_row(l, r))),
+                    &int,
+                );
                 assert_eq!(
                     sorted(joined.unwrap()),
                     sorted(want.clone()),

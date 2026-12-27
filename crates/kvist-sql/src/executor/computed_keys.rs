@@ -68,10 +68,15 @@ fn have_few_values(keys: &[JoinKey], left: &[Vec<Value>], right: &[Vec<Value>]) 
 #[derive(Default)]
 pub(super) struct WhereOfJoin<'a> {
     pub keys: Vec<JoinKey>,
-    /// Conditions that [`equal_sides`] knows. The join has to check them.
-    pub equal: Vec<&'a Expr>,
-    /// All conditions, if every row that does not meet one of them is left out.
-    pub all: &'a [&'a Expr],
+    pub conditions: &'a [&'a Expr],
+    /// Is every row that does not meet a condition left out?
+    pub drop_rows: bool,
+    /// The conditions that may become keys, if they compare the two sides.
+    pub equal: Vec<usize>,
+    /// Which conditions need no further check.
+    pub used: &'a mut [bool],
+    /// How many rows are enough, and the joins that follow.
+    pub limit: (JoinLimit, &'a [Join]),
 }
 
 /// How many columns were added to the end of each side of a join, and a row of one of the sides (0 or
@@ -202,17 +207,15 @@ impl Session {
         Ok(found)
     }
 
-    /// Turn each of `conditions` that compares an expression on the left side with one on the right
-    /// into a key on columns with their values. `where_` has conditions that all rows of the result
-    /// meet.
+    /// Turn each of the conditions in `on` that compares an expression on the left side with one on the
+    /// right into a key on columns with their values, and those of `where_`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn add_computed_keys(
         &self,
-        left: &mut Relation,
-        right: &mut Relation,
+        (left, right): (&mut Relation, &mut Relation),
         join_type: JoinType,
-        conditions: &mut Vec<&Expr>,
-        where_: &[&Expr],
+        on: &mut Vec<&Expr>,
+        where_: &mut WhereOfJoin<'_>,
         keys: &mut Vec<JoinKey>,
         params: &[Value],
         ctes: &CteMap,
@@ -224,56 +227,95 @@ impl Session {
         }
         // The conditions on one side alone, for the rows that are left out or have no match otherwise.
         let of_side = |side: usize| -> Vec<&Expr> {
-            let (on, where_) = match (join_type, side) {
-                (JoinType::Inner | JoinType::Cross, _) => (&conditions[..], where_),
-                (JoinType::Left, 0) => (&[][..], where_),
-                (JoinType::Left, _) | (JoinType::Right, 0) => (&conditions[..], &[][..]),
-                _ => (&[][..], &[][..]),
+            let all = where_.conditions.iter().filter(|_| where_.drop_rows);
+            let (from_on, from_where) = match (join_type, side) {
+                (JoinType::Inner | JoinType::Cross, _) => (true, true),
+                (JoinType::Left, 0) => (false, true),
+                (JoinType::Left, _) | (JoinType::Right, 0) => (true, false),
+                _ => (false, false),
             };
-            let is_own = |c: &&&Expr| only_table(c, &[&left.0, &right.0]) == Some(side);
-            on.iter().chain(where_).filter(is_own).copied().collect()
+            (on.iter().filter(|_| from_on))
+                .chain(all.filter(|_| from_where))
+                .filter(|c| only_table(c, &[&left.0, &right.0]) == Some(side))
+                .copied()
+                .collect()
         };
         let needed = [of_side(0), of_side(1)];
         let mut others = Vec::new();
-        for condition in std::mem::take(conditions) {
-            let Some(sides) = equal_sides(condition, &[&left.0, &right.0]) else {
-                others.push(condition);
-                continue;
-            };
-            let mut columns = [Ok(0), Ok(0)];
-            for (side, expr) in sides {
-                let (names, types, rows) = if side == 0 { &*left } else { &*right };
-                columns[side] = match column_of(expr, names) {
-                    Some(column) => Ok(column),
-                    None => {
-                        let needed = &needed[side];
-                        match self.key_values(expr, (names, types, rows), needed, params, ctes)? {
-                            Ok(values) => Err(values),
-                            Err(row) => {
-                                added.failed.get_or_insert((side, row));
-                                break;
-                            }
-                        }
-                    }
-                };
+        for condition in std::mem::take(on) {
+            match self.computed_key(left, right, condition, &needed, &mut added, params, ctes)? {
+                Some(Ok(key)) => keys.push(key),
+                Some(Err(failed)) => {
+                    added.failed.get_or_insert(failed);
+                    others.push(condition);
+                }
+                None => others.push(condition),
             }
-            if added.failed.is_some() {
-                others.push(condition);
-                continue;
-            }
-            let [l, r] = columns;
-            let mut column =
-                |side: usize, rel: &mut Relation, column: Result<usize, Vec<Value>>| {
-                    column.unwrap_or_else(|values| {
-                        added.columns[side] += 1;
-                        add_column(rel, values)
-                    })
-                };
-            let (l, r) = (column(0, left, l), column(1, right, r));
-            keys.push((l, r, JoinKeys::for_columns(&left.2, l, &right.2, r)?));
         }
-        *conditions = others;
+        *on = others;
+        for &i in &where_.equal {
+            let condition = where_.conditions[i];
+            if equal_sides(condition, &[&left.0, &right.0]).is_none() {
+                continue;
+            }
+            let names = [&left.0[..], &right.0].concat();
+            let types = [&left.1[..], &right.1].concat();
+            // If it is invalid or fails for a row, that is up to `WHERE`: another condition or join may
+            // leave out the row.
+            if let Ok(condition) = self.resolve_condition(condition, "WHERE", &names, &types, ctes)
+                && let Some(Ok(key)) =
+                    self.computed_key(left, right, &condition, &needed, &mut added, params, ctes)?
+            {
+                keys.push(key);
+                where_.used[i] = true;
+            }
+        }
         Ok(added)
+    }
+
+    /// The key for one condition, or the side and the row for which it fails. `None` if it does not
+    /// compare the two sides.
+    #[allow(clippy::too_many_arguments)]
+    fn computed_key(
+        &self,
+        left: &mut Relation,
+        right: &mut Relation,
+        condition: &Expr,
+        needed: &[Vec<&Expr>; 2],
+        added: &mut AddedKeys,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Option<Result<JoinKey, (usize, usize)>>> {
+        let Some(sides) = equal_sides(condition, &[&left.0, &right.0]) else {
+            return Ok(None);
+        };
+        let mut columns = [Ok(0), Ok(0)];
+        for (side, expr) in sides {
+            let (names, types, rows) = if side == 0 { &*left } else { &*right };
+            columns[side] = match column_of(expr, names) {
+                Some(column) => Ok(column),
+                None => {
+                    let from = (&names[..], &types[..], &rows[..]);
+                    match self.key_values(expr, from, &needed[side], params, ctes)? {
+                        Ok(values) => Err(values),
+                        Err(row) => return Ok(Some(Err((side, row)))),
+                    }
+                }
+            };
+        }
+        let [l, r] = columns;
+        let mut place = |side: usize, rel: &mut Relation, column: Result<usize, Vec<Value>>| {
+            column.unwrap_or_else(|values| {
+                added.columns[side] += 1;
+                add_column(rel, values)
+            })
+        };
+        let (l, r) = (place(0, left, l), place(1, right, r));
+        Ok(Some(Ok((
+            l,
+            r,
+            JoinKeys::for_columns(&left.2, l, &right.2, r)?,
+        ))))
     }
 }
 

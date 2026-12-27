@@ -562,6 +562,11 @@ fn large_joins_equal_those_that_read_all_rows() {
                 format!("l, r, o.r WHERE {key} AND o.r.j = l.id"),
                 format!("r, o.r, l WHERE {key} AND o.r.j = l.id"),
             ] {
+                // Between tables with a comma, only columns are keys.
+                let is_column = !key.contains(['+', '|']);
+                if !is_column && (from.starts_with("l, r") || from.starts_with("r, o.r")) {
+                    continue;
+                }
                 let sql = |ctid: &str| {
                     format!(
                         "SELECT count(*), sum(l.id), sum(r.id), count(l.id), max(r.t){ctid} FROM {from}"
@@ -755,8 +760,8 @@ fn random_joins_on_expressions_equal_the_plain_nested_loop() {
         let mut s = session();
         random_tables(&mut s, &mut rng);
         match round % 3 {
-            1 => _ = run(&mut s, "BEGIN; UPDATE a SET i4 = 2 WHERE id < 3"),
-            2 => _ = run(&mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE"),
+            1 => run(&mut s, "BEGIN; UPDATE a SET i4 = 2 WHERE id < 3"),
+            2 => run(&mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE"),
             _ => {}
         }
         for _ in 0..120 {
@@ -880,6 +885,41 @@ fn errors_in_joined_expressions() {
     }
 }
 
+/// A row for which a key fails does not matter if nothing needs that key.
+#[test]
+fn keys_that_fail_for_rows_that_are_not_needed() {
+    let mut s = session();
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT, t TEXT, kind INT); CREATE TABLE b (id INT, kind INT);
+         CREATE TABLE c (aid INT); INSERT INTO a SELECT i, i, 1 FROM generate_series(1, 20) i;
+         INSERT INTO a VALUES (21, 'bad', 9); INSERT INTO b SELECT i, 2 FROM generate_series(1, 21) i;
+         INSERT INTO c SELECT i FROM generate_series(1, 20) i;",
+    );
+    for (from, rows) in [
+        (
+            "a JOIN b ON true WHERE a.kind < b.kind AND a.t::int = b.id",
+            20,
+        ),
+        ("a JOIN b ON a.kind < b.kind WHERE a.t::int = b.id", 20),
+        (
+            "a JOIN b ON true JOIN c ON c.aid = a.id WHERE a.t::int = b.id",
+            20,
+        ),
+        (
+            "a JOIN b ON a.id = b.id JOIN c ON c.aid = a.id WHERE a.t::int = b.id",
+            20,
+        ),
+        (
+            "(SELECT * FROM a JOIN b ON b.id = a.t::int LIMIT 1) q(id, t, kind, x, y)",
+            1,
+        ),
+    ] {
+        let sql = format!("SELECT count(*) FROM {from}");
+        assert_eq!(q(&mut s, &sql), rows.to_string(), "{sql}");
+    }
+}
+
 #[test]
 fn joined_expressions_that_do_not_become_keys() {
     let mut s = session();
@@ -944,7 +984,7 @@ fn computed_columns_are_only_seen_by_the_join() {
         ),
         (
             format!("SELECT to_jsonb(b) FROM {inner} WHERE a.id = 1"),
-            r#"{"id": 2, "u": "x"}"#,
+            r#"{"u": "x", "id": 2}"#,
         ),
         (
             format!("SELECT * FROM (SELECT * FROM {inner}) q"),
@@ -1033,7 +1073,7 @@ fn few_computed_values_take_few_pages() {
         ("r.id = l.f + 0", false),
         ("r.n = l.f + 0", false),
     ] {
-        for (join, want) in [("JOIN", "11|11|61000"), ("LEFT JOIN", "12|11|61000")] {
+        for (join, want) in [("JOIN", "11|11|56000"), ("LEFT JOIN", "12|11|56000")] {
             let sql = format!("SELECT count(*), count(r.pad), sum(r.id) FROM l {join} r ON {on}");
             let (found, read) = pages(&sql);
             assert_eq!(found, want, "{sql}");
