@@ -455,6 +455,7 @@ impl JoinKeys {
 /// Vectorized Hash Join for equi-join predicates (`left_key_col = right_key_col`).
 /// Builds hash table on the smaller side and probes in 1,024-row batches!
 /// `join_pair` makes the row for a left and a right one with equal keys, or none if they do not match.
+/// Keys may be in columns after the first `left_width` or `right_width`, which are not in the result.
 #[allow(clippy::too_many_arguments)]
 pub fn vectorized_hash_join(
     left_rows: &[Vec<Value>],
@@ -564,7 +565,7 @@ pub fn vectorized_hash_join(
             }
             if !matched && matches!(join_type, JoinType::Left | JoinType::Full) {
                 let mut combined = Vec::with_capacity(left_width + right_width);
-                combined.extend_from_slice(lrow);
+                combined.extend_from_slice(&lrow[..left_width]);
                 combined.resize(left_width + right_width, Value::Null);
                 out.push(combined);
             }
@@ -575,7 +576,7 @@ pub fn vectorized_hash_join(
         for (ri, rrow) in right_rows.iter().enumerate() {
             if !matched_right[ri] {
                 let mut combined = vec![Value::Null; left_width];
-                combined.extend_from_slice(rrow);
+                combined.extend_from_slice(&rrow[..right_width]);
                 out.push(combined);
             }
         }
@@ -778,7 +779,7 @@ pub fn vectorized_hash_join_multi(
             }
             if !matched && matches!(join_type, JoinType::Left | JoinType::Full) {
                 let mut combined = Vec::with_capacity(left_width + right_width);
-                combined.extend_from_slice(lrow);
+                combined.extend_from_slice(&lrow[..left_width]);
                 combined.resize(left_width + right_width, Value::Null);
                 out.push(combined);
             }
@@ -789,7 +790,7 @@ pub fn vectorized_hash_join_multi(
         for (ri, rrow) in right_rows.iter().enumerate() {
             if !matched_right[ri] {
                 let mut combined = vec![Value::Null; left_width];
-                combined.extend_from_slice(rrow);
+                combined.extend_from_slice(&rrow[..right_width]);
                 out.push(combined);
             }
         }

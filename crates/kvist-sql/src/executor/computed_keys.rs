@@ -97,20 +97,12 @@ impl AddedKeys {
         self.columns == [0, 0] && self.failed.is_none()
     }
 
-    /// Remove the columns from the joined rows. The left side has `left_width` columns.
-    pub fn remove(&self, (names, types, rows): &mut Relation, left_width: usize) {
-        let [left, right] = self.columns;
-        if left + right == 0 {
-            return;
-        }
-        let (added, end) = (left_width - left..left_width, names.len() - right);
-        names.truncate(end);
-        names.drain(added.clone());
-        types.truncate(end);
-        types.drain(added.clone());
-        for row in rows {
-            row.truncate(end);
-            row.drain(added.clone());
+    /// Forget the names of the columns. Their values stay at the end of the rows, where the join finds
+    /// its keys, but it does not copy them.
+    pub fn hide(&self, left: &mut Relation, right: &mut Relation) {
+        for ((names, types, _), added) in [left, right].into_iter().zip(self.columns) {
+            names.truncate(names.len() - added);
+            types.truncate(types.len() - added);
         }
     }
 }

@@ -7324,6 +7324,7 @@ impl Session {
         }
         let (limit, later) = where_.limit;
         let limit = limit.before(later, where_.used);
+        added.hide(&mut left, &mut right);
         let ((names, types, mut cur_rows), (rnames, rtypes, rrows)) = (left, right);
         let (lwidth, rwidth) = (names.len(), rnames.len());
         let names = [names, rnames].concat();
@@ -7394,8 +7395,7 @@ impl Session {
         }
         #[cfg(test)]
         joins::MOST_ROWS.set(joins::MOST_ROWS.get().max(cur_rows.len()));
-        let mut joined = (names, types, cur_rows);
-        added.remove(&mut joined, lwidth);
+        let joined = (names, types, cur_rows);
         Ok(match join.using.is_empty() {
             true => joined,
             false => merge_using_columns(joined, join, lwidth),
@@ -8387,19 +8387,24 @@ impl Session {
             used[i] = true;
         }
         let ends = (starts[1..].iter().copied()).chain([names.len()]);
-        let mut widths: Vec<usize> = ends.zip(&starts).map(|(end, start)| end - start).collect();
+        let widths: Vec<usize> = ends.zip(&starts).map(|(end, start)| end - start).collect();
         let columns = (&names[..], &types[..], &starts[..]);
         self.add_comma_keys(&mut tables, columns, early, &mut equal, used, params, ctes)?;
         for (_, _, keys) in &mut equal {
             keys.keep_left_order = early.keeps_order;
         }
-        let added: Vec<usize> = (tables.iter_mut().zip(&mut widths))
-            .map(|(table, width)| {
-                // The names of real columns are in `names` by now.
-                *width += table.0.len();
-                table.0.len()
-            })
+        // The names of real columns are in `names` by now, those of the tables are for added keys. These
+        // come after the real columns, and the result does not have them.
+        let row_widths: Vec<usize> = (tables.iter().zip(&widths))
+            .map(|(table, width)| width + table.0.len())
             .collect();
+        let has_added = row_widths != widths;
+        // Where a joined row has its real columns.
+        let real_columns = |of: &Joined| -> Vec<usize> {
+            (of.at.iter())
+                .flat_map(|&(table, start)| start..start + widths[table])
+                .collect()
+        };
         let limit = limit.before(later, used);
         let edges: Vec<(usize, usize)> = equal.iter().map(|(a, b, _)| (a.0, b.0)).collect();
 
@@ -8416,7 +8421,12 @@ impl Session {
                 })
                 .collect()
         };
-        let join = |left: Joined, right: Joined, limit: Option<usize>| -> SqlResult<Joined> {
+        // The `last` join leaves out the added keys, if it looks up pairs by hash.
+        let join = |left: Joined,
+                    right: Joined,
+                    limit: Option<usize>,
+                    last: bool|
+         -> SqlResult<Joined> {
             let keys = keys_between(&left.at, &right.at);
             let (lrows, rrows) = (&left.rows, &right.rows);
             let (lwidth, rwidth) = (left.width, right.width);
@@ -8440,7 +8450,21 @@ impl Session {
                 )?
             } else {
                 let inner = JoinType::Inner;
-                let mut join_pair = |l: &[Value], r: &[Value]| Ok(Some(joined_row(l, r)));
+                let real = (last && has_added).then(|| [&left, &right].map(&real_columns));
+                let mut join_pair = |l: &[Value], r: &[Value]| {
+                    let row = match &real {
+                        None => joined_row(l, r),
+                        Some([from_left, from_right]) => {
+                            let mut row = Vec::with_capacity(from_left.len() + from_right.len());
+                            row.extend(from_left.iter().map(|i| l[*i].clone()));
+                            row.extend(from_right.iter().map(|i| r[*i].clone()));
+                            row
+                        }
+                    };
+                    #[cfg(test)]
+                    joins::COPIED_VALUES.set(joins::COPIED_VALUES.get() + row.len());
+                    Ok(Some(row))
+                };
                 let pair = &mut join_pair;
                 vectorized_hash_join_multi(lrows, rrows, &keys, lwidth, rwidth, inner, pair, int)?
             };
@@ -8451,7 +8475,7 @@ impl Session {
         // Groups of connected tables, so that only whole groups are multiplied.
         let mut tables: Vec<Vec<Vec<Value>>> = tables.into_iter().map(|t| t.2).collect();
         let mut done: Option<Joined> = None;
-        let mut group = Joined::new(0, widths[0], std::mem::take(&mut tables[0]));
+        let mut group = Joined::new(0, row_widths[0], std::mem::take(&mut tables[0]));
         let mut left: Vec<usize> = (1..tables.len()).collect();
         let mut reordered = false;
         while let Some(&first) = left.first() {
@@ -8478,7 +8502,7 @@ impl Session {
                 group.number_rows();
             }
             left.retain(|t| *t != next);
-            let mut table = Joined::new(next, widths[next], std::mem::take(&mut tables[next]));
+            let mut table = Joined::new(next, row_widths[next], std::mem::take(&mut tables[next]));
             if reordered {
                 table.number_rows();
             }
@@ -8488,33 +8512,28 @@ impl Session {
                 // result. Once rows have to be sorted, the first ones are not known.
                 let limit = limit.filter(|_| !reordered);
                 done = Some(match done {
-                    Some(done) => join(done, finished, limit)?,
+                    Some(done) => join(done, finished, limit, false)?,
                     None => finished,
                 });
             } else {
-                let limit = limit.filter(|_| !reordered && left.is_empty() && done.is_none());
-                group = join(group, table, limit)?;
+                let last = !reordered && left.is_empty() && done.is_none();
+                group = join(group, table, limit.filter(|_| last), last)?;
             }
             if group.rows.is_empty() {
                 return Ok((names, types, Vec::new()));
             }
         }
         let all = match done {
-            Some(done) => join(done, group, limit.filter(|_| !reordered))?,
+            Some(done) => join(done, group, limit.filter(|_| !reordered), false)?,
             None => group,
         };
+        let real = real_columns(&all);
         let mut rows = all.into_rows(&widths, &self.interrupt)?;
-        if added.iter().any(|n| *n > 0) {
-            let is_real = |(width, added): (&usize, &usize)| {
-                (0..*width)
-                    .map(|i| i + added < *width)
-                    .collect::<Vec<bool>>()
-            };
-            let is_real: Vec<bool> = widths.iter().zip(&added).flat_map(is_real).collect();
+        if rows.first().is_some_and(|row| row.len() > names.len()) {
             for row in &mut rows {
                 self.interrupt.tick()?;
-                let mut is_real = is_real.iter();
-                row.retain(|_| is_real.next() == Some(&true));
+                let take = |i: &usize| std::mem::replace(&mut row[*i], Value::Null);
+                *row = real.iter().map(take).collect();
             }
         }
         Ok((names, types, rows))
@@ -8566,7 +8585,7 @@ impl Session {
             }
             if !matched && matches!(join_type, JoinType::Left | JoinType::Full) {
                 let mut comb = Vec::with_capacity(lwidth + rwidth);
-                comb.extend_from_slice(lrow);
+                comb.extend_from_slice(&lrow[..lwidth]);
                 comb.resize(lwidth + rwidth, Value::Null);
                 out.push(comb);
             }
@@ -8576,7 +8595,7 @@ impl Session {
             for (ri, rrow) in right_rows.iter().enumerate() {
                 if !matched_right[ri] {
                     let mut comb = vec![Value::Null; lwidth];
-                    comb.extend_from_slice(rrow);
+                    comb.extend_from_slice(&rrow[..rwidth]);
                     out.push(comb);
                 }
             }
@@ -8585,7 +8604,8 @@ impl Session {
     }
 
     /// Makes the joined row of a left and a right one, or none if they do not meet `conditions`. The
-    /// rows must stay where they are in memory between the calls.
+    /// rows must stay where they are in memory between the calls. Any columns after those that `names`
+    /// has are left out.
     fn pair_joiner<'a>(
         &'a self,
         (left_width, right_width): (usize, usize),
@@ -8622,9 +8642,9 @@ impl Session {
                     }
                 }
             }
-            let joined = joined_row(left, right);
+            let joined = joined_row(&left[..left_width], &right[..right_width]);
             #[cfg(test)]
-            joins::COPIED_ROWS.set(joins::COPIED_ROWS.get() + 1);
+            joins::COPIED_VALUES.set(joins::COPIED_VALUES.get() + joined.len());
             if compiled.is_none() {
                 let env = RowEnv {
                     col_names: names,
