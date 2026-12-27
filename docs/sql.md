@@ -217,7 +217,7 @@ That works for `COPY ... TO`, and for queries on one table with:
 
 - any `WHERE` and `LIMIT`
 - columns, and expressions made of operators, `CASE`, casts and common built-in functions such as `coalesce`, `lower`, `date_trunc` or `->>`
-- `ORDER BY` primary key, or an indexed column whose order is close to that of the table, such as `created_at`. With a condition on the index, as in `WHERE user_id = 5 ORDER BY created_at` with an index on both, any order works
+- `ORDER BY` primary key, or an indexed column whose order is close to that of the table, such as `created_at`. With a condition that only this index covers, as in `WHERE user_id = 5 ORDER BY created_at` with one index on both, any order works
 
 Other queries, such as joins, `GROUP BY` or another `ORDER BY`, build the whole result in memory first.
 

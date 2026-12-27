@@ -1010,6 +1010,25 @@ fn an_index_has_the_rows_in_order() {
             "SELECT * FROM t WHERE name > 'name 02' ORDER BY name DESC",
             true,
         ),
+        // A page starts after a row.
+        (
+            "SELECT * FROM t WHERE near >= 100 AND (near > 100 OR near = 100 AND id > 301) ORDER BY near, id",
+            true,
+        ),
+        (
+            "SELECT * FROM t WHERE near <= 1500 AND (near < 1500 OR near = 1500 AND id < 4501)
+             ORDER BY near DESC, id DESC",
+            true,
+        ),
+        (
+            "SELECT * FROM t WHERE few = 1 AND (near > 200 OR near = 200 AND id > 601) ORDER BY near, id",
+            true,
+        ),
+        // Few rows are left after this one.
+        (
+            "SELECT * FROM t WHERE near >= 0 AND (near > 1600 OR near = 1600 AND id > 4801) ORDER BY near, id",
+            false,
+        ),
         // Each row would be on another page.
         ("SELECT * FROM t ORDER BY far", false),
         ("SELECT * FROM t ORDER BY tag", false),
