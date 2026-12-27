@@ -239,12 +239,14 @@ impl Session {
         let Cow::Owned(filled) = self.with_known_results(condition) else {
             return Ok(None);
         };
-        // An index on an expression can have another type than the value.
-        let is_same = plan(&filled).is_ok_and(|plan| match &by_key {
-            None => is_scan(&plan),
-            Some(by_key) => format!("{plan:?}") == format!("{by_key:?}"),
+        // An index on an expression can have another type than the value, so no other index than before.
+        // The planner compares an index with a scan only if no condition has a subquery.
+        let is_safe = plan(&filled).is_ok_and(|plan| {
+            is_scan(&plan)
+                || (by_key.as_ref())
+                    .is_some_and(|by_key| format!("{plan:?}") == format!("{by_key:?}"))
         });
-        Ok(is_same.then_some(filled))
+        Ok(is_safe.then_some(filled))
     }
 
     /// Run the subqueries that rows are compared with, up to one that maybe no row needs.

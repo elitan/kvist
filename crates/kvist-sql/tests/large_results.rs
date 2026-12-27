@@ -941,8 +941,14 @@ fn which_statements_run_in_parts() {
             "SELECT * FROM t WHERE n >= (SELECT 5) ORDER BY id DESC",
             true,
         ),
-        ("SELECT * FROM t WHERE n % 2 = (SELECT 0)", true),
-        ("SELECT * FROM t WHERE n * 2 > (SELECT avg(n) FROM t)", true),
+        ("SELECT * FROM t WHERE n % 2 >= (SELECT 0)", true),
+        // Half of the rows are few enough to come at once, as with a constant.
+        ("SELECT * FROM t WHERE n % 2 = 0", false),
+        ("SELECT * FROM t WHERE n % 2 = (SELECT 0)", false),
+        (
+            "SELECT * FROM t WHERE n * 4000 > (SELECT avg(n) FROM t)",
+            true,
+        ),
         ("SELECT * FROM t WHERE n = (SELECT 5)", false),
         ("SELECT * FROM t WHERE n % 2 = (SELECT 1 / 0)", false),
         (
