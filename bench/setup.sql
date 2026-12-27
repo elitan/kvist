@@ -1,0 +1,11 @@
+create table companies(id int primary key, name text not null, country text not null);
+create table users(id int primary key, email text not null, city text, company_id int);
+create table orders(id int primary key, user_id int, amount int not null, created_at int not null);
+insert into companies select i, 'company'||i, 'country'||(i % 50) from generate_series(1, :rows/1000) i;
+insert into users select i, 'u'||i||'@test', 'city'||(i % 1500), 1 + i % (:rows/1000) from generate_series(1, :rows/10) i;
+insert into orders select i, case when i % 20 = 0 then null else 1 + (i::bigint * 7919 % (:rows/10))::int end, i % 1000, (i::bigint * 104729 % :rows)::int from generate_series(1, :rows) i;
+create index on users(email);
+create index on orders(user_id);
+create index on orders(created_at);
+analyze;
+create view order_list as select o.id, o.amount, u.email, u.city from orders o left join users u on u.id = o.user_id;
