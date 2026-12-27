@@ -203,7 +203,8 @@ fn is_srf_call(expr: &Expr) -> bool {
     matches!(expr, Expr::Function { name, over: None, .. }
         if ["unnest", "generate_series", "generate_subscripts"]
             .iter()
-            .any(|n| name.eq_ignore_ascii_case(n)))
+            .any(|n| name.eq_ignore_ascii_case(n))
+            || super::srf::is_builtin_srf(name))
 }
 
 pub(super) fn contains_srf(expr: &Expr) -> bool {
@@ -475,7 +476,7 @@ impl<'a> Grouping<'a> {
                 self.fixed[i] && of_table(i) && self.bindings[i].1.eq_ignore_ascii_case(name)
             })
         };
-        if !schema.primary_key.is_empty() && schema.primary_key.iter().all(is_fixed) {
+        if schema.has_pk_row_key() && schema.primary_key.iter().all(is_fixed) {
             let columns: Vec<usize> = (0..self.fixed.len()).filter(|&i| of_table(i)).collect();
             columns.into_iter().for_each(|i| self.fixed[i] = true);
         }

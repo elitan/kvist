@@ -205,6 +205,11 @@ pub enum Statement {
         channel: String,
         payload: Option<String>,
     },
+    SetConstraints {
+        /// Empty means `ALL`.
+        names: Vec<(Option<String>, String)>,
+        deferred: bool,
+    },
     Explain {
         analyze: bool,
         inner: Box<Statement>,
@@ -671,6 +676,10 @@ pub enum TableConstraint {
         /// The columns of `INCLUDE`.
         #[serde(default)]
         include: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deferrable: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        initially_deferred: bool,
     },
     Unique {
         name: Option<String>,
@@ -680,6 +689,10 @@ pub enum TableConstraint {
         /// `NULLS NOT DISTINCT`
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         nulls_not_distinct: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deferrable: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        initially_deferred: bool,
     },
     ForeignKey {
         name: Option<String>,

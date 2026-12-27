@@ -14,10 +14,31 @@ const CACHED_BYTES: usize = 1 << 20;
 /// Of patterns that need more, like `\w{1,255}`, only two are kept.
 const MAX_BYTES: usize = 16 << 20;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CompileFlags {
+    ignore_case: bool,
+    multi_line: bool,
+    dot_matches_new_line: bool,
+    expanded: bool,
+    literal: bool,
+}
+
+impl From<Flags> for CompileFlags {
+    fn from(flags: Flags) -> Self {
+        Self {
+            ignore_case: flags.ignore_case,
+            multi_line: flags.multi_line,
+            dot_matches_new_line: flags.dot_matches_new_line,
+            expanded: flags.expanded,
+            literal: flags.literal,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Cache {
-    small: HashMap<(String, bool), Regex>,
-    large: VecDeque<((String, bool), Regex)>,
+    small: HashMap<(String, CompileFlags), Regex>,
+    large: VecDeque<((String, CompileFlags), Regex)>,
 }
 
 thread_local! {
@@ -25,17 +46,34 @@ thread_local! {
 }
 
 fn with_regex<T>(pattern: &str, ignore_case: bool, f: impl Fn(&Regex) -> T) -> SqlResult<T> {
+    with_regex_flags(
+        pattern,
+        Flags {
+            ignore_case,
+            ..Flags::default()
+        },
+        f,
+    )
+}
+
+fn with_regex_flags<T>(pattern: &str, flags: Flags, f: impl Fn(&Regex) -> T) -> SqlResult<T> {
+    let compile = CompileFlags::from(flags);
     CACHE.with_borrow_mut(|cache| {
-        let key = (pattern.to_string(), ignore_case);
+        let key = (pattern.to_string(), compile);
         let large = cache.large.iter().find(|(k, _)| *k == key);
         if let Some(re) = cache.small.get(&key).or(large.map(|(_, re)| re)) {
             return Ok(f(re));
         }
-        let translated = translate(pattern)?;
+        let translated = match compile.literal {
+            true => regex::escape(pattern),
+            false => translate(pattern, compile.expanded)?,
+        };
         let build = |max_bytes| {
             RegexBuilder::new(&translated)
-                .case_insensitive(ignore_case)
-                .dot_matches_new_line(true)
+                .case_insensitive(compile.ignore_case)
+                .multi_line(compile.multi_line)
+                .dot_matches_new_line(compile.dot_matches_new_line)
+                .ignore_whitespace(compile.expanded && !compile.literal)
                 .size_limit(max_bytes)
                 .build()
         };
@@ -73,11 +111,65 @@ pub fn first_match(text: &str, pattern: &str) -> SqlResult<Option<String>> {
     })
 }
 
-/// The flags of functions like `regexp_replace`.
-#[derive(Clone, Copy, Default)]
+fn extract_groups(re: &Regex, found: &Captures<'_>) -> Vec<Option<String>> {
+    if re.captures_len() > 1 {
+        (1..re.captures_len())
+            .map(|i| found.get(i).map(|m| m.as_str().to_string()))
+            .collect()
+    } else {
+        vec![found.get(0).map(|m| m.as_str().to_string())]
+    }
+}
+
+/// The capturing groups of the first match (or the whole match if there are none).
+pub fn match_first(
+    text: &str,
+    pattern: &str,
+    flags: Flags,
+) -> SqlResult<Option<Vec<Option<String>>>> {
+    with_regex_flags(pattern, flags, |re| {
+        let found = re.captures(text)?;
+        Some(extract_groups(re, &found))
+    })
+}
+
+/// All matches (or just the first if `!flags.global`), each as its capturing groups.
+pub fn match_all(text: &str, pattern: &str, flags: Flags) -> SqlResult<Vec<Vec<Option<String>>>> {
+    with_regex_flags(pattern, flags, |re| {
+        if !flags.global {
+            return re
+                .captures(text)
+                .map(|found| vec![extract_groups(re, &found)])
+                .unwrap_or_default();
+        }
+        re.captures_iter(text)
+            .map(|found| extract_groups(re, &found))
+            .collect()
+    })
+}
+
+/// The flags of functions like `regexp_replace`, `regexp_match`, and `regexp_matches`.
+#[derive(Clone, Copy)]
 pub struct Flags {
     pub global: bool,
     ignore_case: bool,
+    multi_line: bool,
+    dot_matches_new_line: bool,
+    expanded: bool,
+    literal: bool,
+}
+
+impl Default for Flags {
+    fn default() -> Self {
+        Self {
+            global: false,
+            ignore_case: false,
+            multi_line: false,
+            dot_matches_new_line: true,
+            expanded: false,
+            literal: false,
+        }
+    }
 }
 
 impl Flags {
@@ -88,9 +180,27 @@ impl Flags {
                 'g' => out.global = true,
                 'i' => out.ignore_case = true,
                 'c' => out.ignore_case = false,
-                // That is what the others are, too.
-                's' => {}
-                'b' | 'e' | 'm' | 'n' | 'p' | 'q' | 't' | 'w' | 'x' => {
+                's' => {
+                    out.multi_line = false;
+                    out.dot_matches_new_line = true;
+                }
+                'n' | 'm' => {
+                    out.multi_line = true;
+                    out.dot_matches_new_line = false;
+                }
+                'p' => {
+                    out.multi_line = false;
+                    out.dot_matches_new_line = false;
+                }
+                'w' => {
+                    out.multi_line = true;
+                    out.dot_matches_new_line = true;
+                }
+                'x' => out.expanded = true,
+                't' => out.expanded = false,
+                'e' => {}
+                'q' => out.literal = true,
+                'b' => {
                     return Err(SqlError::feature_not_supported(format!(
                         "regular expression option \"{c}\""
                     )));
@@ -115,7 +225,7 @@ pub fn replace(
     (start, nth): (usize, usize),
     flags: Flags,
 ) -> SqlResult<String> {
-    with_regex(pattern, flags.ignore_case, |re| {
+    with_regex_flags(pattern, flags, |re| {
         let mut out = String::with_capacity(text.len());
         // Up to where `text` is in `out`, and where to look for the next match.
         let mut copied = 0;
@@ -184,13 +294,21 @@ fn invalid(problem: &str) -> SqlError {
 }
 
 /// Rewrite PostgreSQL's syntax where the `regex` crate has another one.
-fn translate(pattern: &str) -> SqlResult<String> {
+fn translate(pattern: &str, expanded: bool) -> SqlResult<String> {
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut chars = pattern.chars().peekable();
     let mut in_class = false;
     // `*` and the like need something to repeat.
     let mut can_repeat = false;
     while let Some(c) = chars.next() {
+        if expanded && !in_class && c == '#' {
+            for comment_char in chars.by_ref() {
+                if comment_char == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
         let is_quantifier = matches!(c, '*' | '+' | '?')
             || c == '{' && chars.peek().is_some_and(char::is_ascii_digit);
         if !in_class && is_quantifier {

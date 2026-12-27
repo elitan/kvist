@@ -46,8 +46,9 @@ pub(crate) fn referenced_columns(
 pub(crate) fn has_unique_key(table: &TableSchema, cols: &[usize]) -> bool {
     let same = |key: &[usize]| key.len() == cols.len() && cols.iter().all(|c| key.contains(c));
     !cols.is_empty()
-        && (same(&table.primary_key)
-            || (table.indexes.iter()).any(|i| i.is_unique_key() && same(&i.columns)))
+        && ((table.has_pk_row_key() && same(&table.primary_key))
+            || (table.indexes.iter())
+                .any(|i| i.is_unique_key() && !i.deferrable && same(&i.columns)))
 }
 
 /// Check that a new foreign key references a unique key, and store the names of its columns.
@@ -96,7 +97,9 @@ fn lookup_prefix(table: &TableSchema, cols: &[usize], vals: &[Value]) -> Option<
             .map(|k| cols.iter().position(|c| c == k).map(|p| vals[p].clone()))
             .collect()
     };
-    if let Some(v) = ordered(&table.primary_key) {
+    if table.has_pk_row_key()
+        && let Some(v) = ordered(&table.primary_key)
+    {
         return Some(encode_row_key(table.id, &v));
     }
     table

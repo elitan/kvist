@@ -803,7 +803,7 @@ fn jsonb_path(j: serde_json::Value, path: &[String]) -> Option<serde_json::Value
 }
 
 /// Result of `->>`: strings without quotes, and `NULL` for a JSON null.
-fn jsonb_as_text(j: serde_json::Value) -> Value {
+pub(crate) fn jsonb_as_text(j: serde_json::Value) -> Value {
     match j {
         serde_json::Value::Null => Value::Null,
         serde_json::Value::String(s) => Value::Text(s),
@@ -1340,6 +1340,19 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 s.chars().skip(skip).take(keep).collect()
             }))
         }
+        "jsonb_array_elements"
+        | "jsonb_array_elements_text"
+        | "json_array_elements"
+        | "json_array_elements_text"
+        | "jsonb_each"
+        | "jsonb_each_text"
+        | "json_each"
+        | "json_each_text"
+        | "jsonb_object_keys"
+        | "json_object_keys"
+        | "regexp_matches"
+        | "string_to_table" => Err(srf_not_allowed()),
+        "regexp_match" => eval_regexp_match(args, env),
         "regexp_replace" => {
             let args = (args.iter().map(|a| eval_expr(a, env))).collect::<SqlResult<Vec<_>>>()?;
             regexp_replace(&args)
@@ -2164,6 +2177,49 @@ fn spread(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Option<Vec<Expr>>> {
         }
     }
     Ok(Some(args))
+}
+
+#[inline(never)]
+fn srf_not_allowed() -> SqlError {
+    SqlError::feature_not_supported("set-returning functions are not allowed in this context")
+}
+
+#[inline(never)]
+fn eval_regexp_match(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    let args = (args.iter().map(|a| eval_expr(a, env))).collect::<SqlResult<Vec<_>>>()?;
+    regexp_match(&args)
+}
+
+/// `regexp_match(text, pattern [, flags]) -> text[]`
+fn regexp_match(args: &[Value]) -> SqlResult<Value> {
+    let (text, pattern, flags) = match args {
+        [text, pattern] => (text, pattern, None),
+        [text, pattern, flags] => (text, pattern, Some(flags)),
+        _ => return Err(extensions::undefined_function("regexp_match", args)),
+    };
+    if text.is_null() || pattern.is_null() || flags.is_some_and(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let flags = match flags {
+        Some(f) => regex::Flags::parse(&f.to_pg_text())?,
+        None => regex::Flags::default(),
+    };
+    if flags.global {
+        return Err(SqlError::Pg {
+            code: "22023",
+            message: "regexp_match() does not support the global option".into(),
+        }
+        .with_hint("Use the regexp_matches function instead."));
+    }
+    match regex::match_first(&text.to_pg_text(), &pattern.to_pg_text(), flags)? {
+        None => Ok(Value::Null),
+        Some(groups) => Value::array(
+            groups
+                .into_iter()
+                .map(|g| g.map(Value::Text).unwrap_or(Value::Null))
+                .collect(),
+        ),
+    }
 }
 
 /// `regexp_replace(text, pattern, replacement [, start [, n]] [, flags])`

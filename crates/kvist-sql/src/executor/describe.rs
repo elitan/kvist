@@ -449,6 +449,24 @@ impl<'a> Describer<'a> {
             }
             TableFactor::Unnest {
                 exprs,
+                is_call: false,
+                without_unnest: true,
+                with_ordinality,
+                alias,
+                col_aliases,
+                ..
+            } if matches!(
+                exprs.as_slice(),
+                [Expr::Function { name, .. }] if srf::is_builtin_srf(name)
+            ) =>
+            {
+                let Some(Expr::Function { name, .. }) = exprs.first() else {
+                    return Relation::default();
+                };
+                srf::builtin_srf_columns(name, alias, col_aliases, *with_ordinality)
+            }
+            TableFactor::Unnest {
+                exprs,
                 with_ordinality,
                 alias,
                 col_aliases,
@@ -979,6 +997,36 @@ impl Describer<'_> {
             .for_each(|ob| self.visit_as(&ob.expr, None, &env));
     }
 
+    #[inline(never)]
+    fn visit_builtin_srf(&self, name: &str, args: &[Expr], env: &TypeEnv<'_>) {
+        if self.check_types
+            && let Some((min, max)) = srf::builtin_srf_arity(name)
+            && (args.len() < min || args.len() > max)
+        {
+            let types: Vec<String> = args
+                .iter()
+                .map(|a| {
+                    static_type(a, env)
+                        .map(|t| t.pg_name().to_string())
+                        .unwrap_or_else(|| "unknown".into())
+                })
+                .collect();
+            self.report(SqlError::Pg {
+                code: "42883",
+                message: format!("function {}({}) does not exist", name, types.join(", ")),
+            });
+        }
+        if srf::takes_json_first_arg(name) {
+            if let Some(first) = args.first() {
+                expect_type(first, Some(DataType::Jsonb), env);
+            }
+        } else {
+            args.iter()
+                .for_each(|e| expect_type(e, Some(DataType::Text), env));
+        }
+        args.iter().for_each(|e| self.visit_as(e, None, env));
+    }
+
     fn visit_row(&self, row: &[Expr], wanted: &[DataType], env: &TypeEnv<'_>) {
         for (i, e) in row.iter().enumerate() {
             self.visit_as(e, wanted.get(i).cloned(), env);
@@ -1002,6 +1050,20 @@ impl Describer<'_> {
             match tf {
                 TableFactor::Subquery { query, lateral, .. } => {
                     self.visit_query(query, if *lateral { Some(&env) } else { parent }, &[]);
+                }
+                TableFactor::Unnest {
+                    exprs,
+                    is_call: false,
+                    without_unnest: true,
+                    ..
+                } if matches!(
+                    exprs.as_slice(),
+                    [Expr::Function { name, .. }] if srf::is_builtin_srf(name)
+                ) =>
+                {
+                    if let [Expr::Function { name, args, .. }] = exprs.as_slice() {
+                        self.visit_builtin_srf(name, args, &env);
+                    }
                 }
                 TableFactor::Unnest { exprs, .. } => {
                     exprs.iter().for_each(|e| self.visit_as(e, None, &env));
@@ -1476,7 +1538,7 @@ impl Session {
         let mut is_immutable =
             !crate::trgm::uses_limits(&expr) && !crate::time_zone::uses_today(&expr, &env);
         if !matches!(place, TableExpr::Default(_)) {
-            let mut returns_set = false;
+            let mut returns_set = contains_srf(&expr);
             let found = self.for_each_call(&mut expr, &env, &mut |_, _, function| {
                 returns_set |= function.returns_set();
                 is_immutable &= function.options.volatility == Volatility::Immutable;

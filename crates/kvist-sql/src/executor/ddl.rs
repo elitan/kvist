@@ -781,13 +781,23 @@ impl Session {
             }
             AlterTableAction::RenameTable(new) => self.rename_table(wb, schema, new),
             AlterTableAction::AddPrimaryKey(columns) => {
-                self.add_primary_key(wb, schema, None, columns, &[])
+                self.add_primary_key(wb, schema, None, columns, &[], false, false)
             }
             AlterTableAction::AddConstraint(TableConstraint::PrimaryKey {
                 name,
                 columns,
                 include,
-            }) => self.add_primary_key(wb, schema, name.clone(), columns, include),
+                deferrable,
+                initially_deferred,
+            }) => self.add_primary_key(
+                wb,
+                schema,
+                name.clone(),
+                columns,
+                include,
+                *deferrable,
+                *initially_deferred,
+            ),
             AlterTableAction::AddConstraint(tc) => {
                 let mut new = NewConstraints::for_table(schema);
                 new.add_table_constraint(&schema.columns, tc.clone())?;
@@ -1031,11 +1041,22 @@ impl Session {
                 name,
                 columns,
                 include,
+                deferrable,
+                initially_deferred,
             } = tc
             {
                 save_table_to_batch(wb, schema)?;
                 let name = name.clone();
-                self.add_primary_key_to(wb, schema, name, columns, include, &mut rows)?;
+                self.add_primary_key_to(
+                    wb,
+                    schema,
+                    name,
+                    columns,
+                    include,
+                    *deferrable,
+                    *initially_deferred,
+                    &mut rows,
+                )?;
             } else {
                 new.add_table_constraint(&schema.columns, tc.clone())?;
             }
@@ -1165,7 +1186,7 @@ impl Session {
                     }
                     None => old_rk,
                 };
-                if !schema.primary_key.is_empty() && ov.kv_get(&rk)?.is_some() {
+                if schema.has_pk_row_key() && ov.kv_get(&rk)?.is_some() {
                     let name = schema.primary_key_constraint_name();
                     let key = describe_key(schema, &schema.primary_key, &row, true);
                     return Err(SqlError::Pg {
@@ -1175,7 +1196,7 @@ impl Session {
                     .with_detail(format!("Key {key} is duplicated."))
                     .on_constraint(schema, &name));
                 }
-                reject_conflict(self, &ov, schema, &rk, &row, &mut effects)?;
+                reject_conflict(self, &ov, schema, &rk, &row, &mut effects, None)?;
                 let mut step = WriteBatch::new(&self.branch);
                 step.put(rk.clone(), encode_row(&row));
                 insert_all_indexes(self, &ov, &mut step, schema, &rk, &row)?;
@@ -1187,6 +1208,7 @@ impl Session {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_primary_key(
         &self,
         wb: &mut WriteBatch,
@@ -1194,12 +1216,24 @@ impl Session {
         name: Option<String>,
         columns: &[String],
         include: &[String],
+        deferrable: bool,
+        initially_deferred: bool,
     ) -> SqlResult<()> {
         let mut rows = self.table_rows(schema)?;
-        self.add_primary_key_to(wb, schema, name, columns, include, &mut rows)
+        self.add_primary_key_to(
+            wb,
+            schema,
+            name,
+            columns,
+            include,
+            deferrable,
+            initially_deferred,
+            &mut rows,
+        )
     }
 
     /// `rows` get the new keys.
+    #[allow(clippy::too_many_arguments)]
     fn add_primary_key_to(
         &self,
         wb: &mut WriteBatch,
@@ -1207,6 +1241,8 @@ impl Session {
         name: Option<String>,
         columns: &[String],
         include: &[String],
+        deferrable: bool,
+        initially_deferred: bool,
         rows: &mut Rows,
     ) -> SqlResult<()> {
         if !schema.primary_key.is_empty() {
@@ -1224,6 +1260,27 @@ impl Session {
             schema.columns[c].nullable = false;
         }
         schema.pk_name = name;
+        schema.pk_deferrable = deferrable;
+        schema.pk_initially_deferred = initially_deferred;
+        if deferrable {
+            let idx_name = schema.primary_key_constraint_name();
+            if self.relation_exists(&schema.schema, &idx_name)?
+                || has_index(&schema.indexes, &idx_name)
+            {
+                return Err(SqlError::duplicate_table(&idx_name));
+            }
+            let id = self.alloc_object_id(wb, schema.next_index_id())?;
+            schema.pk_index_id = Some(id);
+            schema.indexes.push(IndexSchema::of_primary_key(
+                id,
+                idx_name,
+                schema.primary_key.clone(),
+                schema.pk_include.clone(),
+                initially_deferred,
+            ));
+        } else {
+            schema.pk_index_id = None;
+        }
         *rows = self.rewrite_rows(wb, schema, std::mem::take(rows), true)?;
         Ok(())
     }
@@ -1233,6 +1290,9 @@ impl Session {
         schema.primary_key.clear();
         schema.pk_name = None;
         schema.pk_include.clear();
+        schema.pk_deferrable = false;
+        schema.pk_initially_deferred = false;
+        schema.pk_index_id = None;
         for c in &mut schema.columns {
             c.primary_key = false;
         }
@@ -1393,7 +1453,14 @@ impl Session {
         let what = format!("constraint {} on table {table}", pg_quote_ident(name));
         let index = format!("index {}", pg_quote_ident(name));
         if !schema.primary_key.is_empty() && is_named(&schema.primary_key_constraint_name()) {
+            let pk_idx = schema.pk_index_id;
             Self::remove_primary_key(schema);
+            if let Some(id) = pk_idx
+                && let Some(pos) = schema.indexes.iter().position(|i| i.id == id)
+            {
+                let idx = schema.indexes.remove(pos);
+                self.with_view(|v| delete_index_entries(v, wb, schema.id, idx.id))?;
+            }
             self.drop_stale_references(wb, &before, schema, cascade, &what, &index)?;
             let rows = self.table_rows(schema)?;
             self.rewrite_rows(wb, schema, rows, true)?;
@@ -1752,6 +1819,8 @@ impl Session {
             trigram_keys: Vec::new(),
             include_columns,
             nulls_not_distinct: ci.nulls_not_distinct,
+            deferrable: false,
+            initially_deferred: false,
         };
         let types = self.check_index_exprs(&schema, &idx)?;
         if idx.method == IndexMethod::Gin {
@@ -1796,7 +1865,13 @@ impl Session {
             return Ok(QueryResult::empty("DROP INDEX"));
         };
         let constraints = before.unique_constraints.len();
-        if (0..constraints).any(|i| before.unique_constraint_name(i).eq_ignore_ascii_case(name)) {
+        let is_pk = !before.primary_key.is_empty()
+            && before
+                .primary_key_constraint_name()
+                .eq_ignore_ascii_case(name);
+        if is_pk
+            || (0..constraints).any(|i| before.unique_constraint_name(i).eq_ignore_ascii_case(name))
+        {
             return Err(SqlError::Pg {
                 code: "2BP01",
                 message: format!(

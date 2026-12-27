@@ -28,6 +28,8 @@ pub(super) struct Writes<'a> {
     pub touched: Option<HashSet<Vec<u8>>>,
     /// Rows that `AFTER` triggers want to know about.
     pub fired: Option<Vec<RowChange>>,
+    /// Deferrable unique/PK checks collected during this statement.
+    pub pending_unique: Vec<DeferredUniqueCheck>,
 }
 
 /// What to do with a row of `INSERT`.
@@ -73,6 +75,7 @@ impl<'a> Writes<'a> {
             all_changes: None,
             touched: None,
             fired: None,
+            pending_unique: Vec::new(),
         }
     }
 
@@ -140,8 +143,18 @@ impl<'a> Writes<'a> {
         let old = &values[..schema.columns.len()];
         self.rules.apply(session, schema, Some(old), &mut new)?;
         validate_row(session, schema, &new, self.params)?;
-        let (batch, effects) = (&mut self.batch, &mut self.effects);
-        let new_key = replace_row(session, ov, batch, effects, schema, (key, old), &new)?;
+        let (batch, effects, pending) =
+            (&mut self.batch, &mut self.effects, &mut self.pending_unique);
+        let new_key = replace_row(
+            session,
+            ov,
+            batch,
+            effects,
+            schema,
+            (key, old),
+            &new,
+            Some(pending),
+        )?;
         self.affected += 1;
         if let Some(returned) = &mut self.returned {
             returned.push([&new, &values[schema.columns.len()..]].concat());
@@ -234,11 +247,20 @@ impl Session {
                 &row,
                 effects,
                 upsert.arbiter.as_ref(),
+                true,
             )?,
             None => None,
         };
         let Some(Conflict { row_key: key, .. }) = conflict else {
-            reject_conflict(self, ov, schema, &key, &row, effects)?;
+            reject_conflict(
+                self,
+                ov,
+                schema,
+                &key,
+                &row,
+                effects,
+                Some(&mut writes.pending_unique),
+            )?;
             return Ok(Some(Step::Insert { key, row }));
         };
         let Some(update) = upsert.and_then(|u| u.update.as_ref()) else {
@@ -283,6 +305,7 @@ impl Session {
             session: self,
             ov,
             batch: &mut writes.batch,
+            pending_unique: &mut writes.pending_unique,
             referencing: &self.referencing_tables(),
         };
         cascade(&mut tables, &mut writes.effects, writes.schema, changes)?;
@@ -295,6 +318,7 @@ struct InBatch<'a, 'v> {
     session: &'a Session,
     ov: &'a mut OverlayView<'v>,
     batch: &'a mut WriteBatch,
+    pending_unique: &'a mut Vec<DeferredUniqueCheck>,
     /// Finds the tables with a foreign key to a table.
     referencing: &'a dyn Fn(&TableSchema) -> SqlResult<Vec<Arc<TableSchema>>>,
 }
@@ -335,7 +359,16 @@ impl Cascade for InBatch<'_, '_> {
             compute_generated(session, child, [&mut new])?;
             validate_row(session, child, &new, &[])?;
             let row = (&key[..], &old[..]);
-            let key = replace_row(session, self.ov, self.batch, effects, child, row, &new)?;
+            let key = replace_row(
+                session,
+                self.ov,
+                self.batch,
+                effects,
+                child,
+                row,
+                &new,
+                Some(self.pending_unique),
+            )?;
             let new = Some(new);
             changes.push((key, ParentChange { old, new }));
         }

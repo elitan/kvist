@@ -1006,6 +1006,35 @@ impl<'a> Binder<'a> {
                 }
             }
             TableFactor::Unnest {
+                exprs,
+                is_call: false,
+                without_unnest: true,
+                alias,
+                col_aliases,
+                with_ordinality,
+                ..
+            } if matches!(
+                exprs.as_slice(),
+                [Expr::Function { name, .. }] if crate::executor::is_builtin_srf(name)
+            ) =>
+            {
+                let Some(Expr::Function { name, .. }) = exprs.first() else {
+                    unreachable!();
+                };
+                let (names, _) = crate::executor::builtin_srf_columns(
+                    name,
+                    alias,
+                    col_aliases,
+                    *with_ordinality,
+                );
+                let qual = names.first().and_then(|(q, _)| q.clone());
+                let columns = names.into_iter().map(|(_, n)| Column::Named(n)).collect();
+                Source {
+                    alias: qual,
+                    columns,
+                }
+            }
+            TableFactor::Unnest {
                 alias,
                 col_aliases,
                 with_ordinality,

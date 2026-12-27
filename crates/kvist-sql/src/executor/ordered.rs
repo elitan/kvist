@@ -274,7 +274,9 @@ pub(crate) fn plan_ordered_scan(
     let access = |index: Option<&IndexSchema>| {
         let mut key = index.map_or(Vec::new(), |i| i.columns.clone());
         let index_width = key.len();
-        key.extend(&schema.primary_key);
+        if schema.has_pk_row_key() {
+            key.extend(&schema.primary_key);
+        }
         let name = |c: usize| schema.columns[c].name.as_str();
         // Older versions wrote other keys for `-0.0` than for `0.0`, see `has_odd_keys`.
         let values: Vec<Expr> = (key.iter())
@@ -390,7 +392,7 @@ fn follow_order(
     let key = &scan.key;
     let is_unique = |at: usize| {
         let pk = &schema.primary_key;
-        !pk.is_empty() && pk.iter().all(|c| key[..at].contains(c))
+        schema.has_pk_row_key() && pk.iter().all(|c| key[..at].contains(c))
     };
     let mut at = scan.eq.len();
     let mut desc = None;

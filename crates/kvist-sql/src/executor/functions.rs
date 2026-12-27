@@ -1773,6 +1773,9 @@ impl Session {
                 local_settings: tx.local_settings.clone(),
                 rollback_settings: tx.rollback_settings.clone(),
                 settings: settings.clone(),
+                constraints_all: tx.constraints_all,
+                constraint_modes: tx.constraint_modes.clone(),
+                deferred_unique: tx.deferred_unique.clone(),
             });
         // It notes what `f` replaces.
         let savepoint = tx.savepoint(String::new(), Vec::new());
@@ -2424,6 +2427,9 @@ impl PlPgSqlHost for Host<'_> {
             tx.staged.truncate(sp.staged);
             tx.held_locks.release_since(sp.locks);
             tx.channel_actions.truncate(sp.channel_actions);
+            tx.constraints_all = sp.constraints_all;
+            tx.constraint_modes = sp.constraint_modes;
+            tx.deferred_unique = sp.deferred_unique;
             tx.read_only = sp.read_only;
             tx.local_settings = sp.local_settings;
             tx.aborted = false;
@@ -2471,6 +2477,9 @@ impl TxState {
             track_reads: self.track_reads,
             read_only: self.read_only,
             channel_actions: self.channel_actions.len(),
+            constraints_all: self.constraints_all,
+            constraint_modes: self.constraint_modes.clone(),
+            deferred_unique: self.deferred_unique.clone(),
         }
     }
 
@@ -2487,6 +2496,9 @@ impl TxState {
             schema_deps: self.schema_deps.clone(),
             held_locks: self.held_locks.share(),
             channel_actions: self.channel_actions.clone(),
+            constraints_all: self.constraints_all,
+            constraint_modes: self.constraint_modes.clone(),
+            deferred_unique: self.deferred_unique.clone(),
             ..Self::new(self.isolation, self.read_only, snapshot, self.track_reads)
         }
     }
@@ -2791,6 +2803,9 @@ impl Session {
             local_settings: std::mem::replace(&mut tx.local_settings, done.local_settings),
             rollback_settings: std::mem::replace(&mut tx.rollback_settings, done.rollback_settings),
             settings: std::mem::replace(&mut self.settings, std::mem::take(&mut fork.settings)),
+            constraints_all: std::mem::replace(&mut tx.constraints_all, done.constraints_all),
+            constraint_modes: std::mem::replace(&mut tx.constraint_modes, done.constraint_modes),
+            deferred_unique: std::mem::replace(&mut tx.deferred_unique, done.deferred_unique),
         };
         if self.settings != before.settings {
             self.schema_cache.get_mut().1.clear();
@@ -2961,6 +2976,9 @@ pub(super) struct BeforeFunctions {
     local_settings: Vec<(String, Option<String>)>,
     rollback_settings: Vec<(String, Option<String>)>,
     settings: HashMap<String, String>,
+    constraints_all: Option<bool>,
+    constraint_modes: Vec<(u32, u32, bool)>,
+    deferred_unique: Vec<DeferredUniqueCheck>,
 }
 
 impl Session {
@@ -2972,6 +2990,9 @@ impl Session {
             tx.channel_actions = before.channel_actions;
             tx.local_settings = before.local_settings;
             tx.rollback_settings = before.rollback_settings;
+            tx.constraints_all = before.constraints_all;
+            tx.constraint_modes = before.constraint_modes;
+            tx.deferred_unique = before.deferred_unique;
             self.settings = before.settings;
             self.schema_cache.get_mut().1.clear();
         }

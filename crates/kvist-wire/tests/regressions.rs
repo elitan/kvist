@@ -1940,3 +1940,28 @@ async fn binary_spatial_values_are_ewkb() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].1, [&[0, 3][..], &raw, &raw, &array].concat());
 }
+
+#[tokio::test]
+async fn prepared_pk_lookup_on_deferrable_int_pk_uses_index_not_row_key() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    let setup = "CREATE TABLE dpk (id INT PRIMARY KEY DEFERRABLE INITIALLY DEFERRED, label TEXT);
+                 INSERT INTO dpk VALUES (10, 'ten'), (20, 'twenty');";
+    assert_eq!(c.query(setup).await.0, None);
+
+    // Extended query `SELECT label FROM dpk WHERE id = $1` with $1 = '20' (text param)
+    c.send(b'P', b"s1\0SELECT label FROM dpk WHERE id = $1\0\0\0")
+        .await;
+    c.send(b'B', b"\0s1\0\0\0\0\x01\0\0\0\x0220\0\0").await;
+    c.send(b'E', b"\0\0\0\0\0").await;
+    c.send(b'S', b"").await;
+    let msgs = c.until(b'Z').await;
+    let rows: Vec<_> = msgs.iter().filter(|m| m.0 == b'D').collect();
+    assert_eq!(
+        rows.len(),
+        1,
+        "expected 1 row from prepared deferrable PK lookup"
+    );
+    // 1 column, length 6, "twenty"
+    assert_eq!(rows[0].1, b"\0\x01\0\0\0\x06twenty");
+}

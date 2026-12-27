@@ -1220,6 +1220,24 @@ impl Parser {
             return Ok(Statement::ReleaseSavepoint(sp));
         }
         if self.eat_kw("SET") {
+            if self.eat_kw("CONSTRAINTS") {
+                let names = if self.eat_kw("ALL") {
+                    Vec::new()
+                } else {
+                    let mut names = vec![self.parse_object_name()?];
+                    while self.eat(&Token::Comma) {
+                        names.push(self.parse_object_name()?);
+                    }
+                    names
+                };
+                let deferred = if self.eat_kw("DEFERRED") {
+                    true
+                } else {
+                    self.expect_kw("IMMEDIATE")?;
+                    false
+                };
+                return Ok(Statement::SetConstraints { names, deferred });
+            }
             let is_local = if self.eat_kw("LOCAL") {
                 true
             } else {
@@ -2254,17 +2272,28 @@ impl Parser {
         };
         if self.eat_kw("PRIMARY") {
             self.expect_kw("KEY")?;
+            let columns = self.parse_ident_list()?;
+            let include = self.parse_include()?;
+            let (deferrable, initially_deferred) = self.parse_constraint_deferrability()?;
             Ok(TableConstraint::PrimaryKey {
                 name,
-                columns: self.parse_ident_list()?,
-                include: self.parse_include()?,
+                columns,
+                include,
+                deferrable,
+                initially_deferred,
             })
         } else if self.eat_kw("UNIQUE") {
+            let nulls_not_distinct = self.parse_nulls_not_distinct()?;
+            let columns = self.parse_ident_list()?;
+            let include = self.parse_include()?;
+            let (deferrable, initially_deferred) = self.parse_constraint_deferrability()?;
             Ok(TableConstraint::Unique {
                 name,
-                nulls_not_distinct: self.parse_nulls_not_distinct()?,
-                columns: self.parse_ident_list()?,
-                include: self.parse_include()?,
+                nulls_not_distinct,
+                columns,
+                include,
+                deferrable,
+                initially_deferred,
             })
         } else if self.eat_kw("FOREIGN") {
             self.expect_kw("KEY")?;
@@ -2298,6 +2327,54 @@ impl Parser {
                 self.peek()
             )))
         }
+    }
+
+    /// `[NOT] DEFERRABLE` and `INITIALLY { DEFERRED | IMMEDIATE }` in either order.
+    fn parse_constraint_deferrability(&mut self) -> SqlResult<(bool, bool)> {
+        let mut deferrable: Option<bool> = None;
+        let mut initially_deferred: Option<bool> = None;
+        loop {
+            if self.is_kw("NOT") && self.is_kw_at(1, "DEFERRABLE") {
+                self.next();
+                self.next();
+                if deferrable.is_some() {
+                    return Err(SqlError::syntax(
+                        "multiple DEFERRABLE/NOT DEFERRABLE specifications",
+                    ));
+                }
+                deferrable = Some(false);
+            } else if self.eat_kw("DEFERRABLE") {
+                if deferrable.is_some() {
+                    return Err(SqlError::syntax(
+                        "multiple DEFERRABLE/NOT DEFERRABLE specifications",
+                    ));
+                }
+                deferrable = Some(true);
+            } else if self.eat_kw("INITIALLY") {
+                if initially_deferred.is_some() {
+                    return Err(SqlError::syntax(
+                        "multiple INITIALLY IMMEDIATE/DEFERRED specifications",
+                    ));
+                }
+                if self.eat_kw("DEFERRED") {
+                    initially_deferred = Some(true);
+                } else {
+                    self.expect_kw("IMMEDIATE")?;
+                    initially_deferred = Some(false);
+                }
+            } else {
+                break;
+            }
+        }
+        let deferrable = deferrable.unwrap_or(false);
+        let initially_deferred = initially_deferred.unwrap_or(false);
+        if initially_deferred && !deferrable {
+            return Err(SqlError::Pg {
+                code: "42601",
+                message: "constraint declared INITIALLY DEFERRED must be DEFERRABLE".into(),
+            });
+        }
+        Ok((deferrable, initially_deferred))
     }
 
     /// `[ON DELETE action] [ON UPDATE action] [DEFERRABLE ...]`. Foreign keys are always checked at
@@ -2397,23 +2474,29 @@ impl Parser {
             } else if self.eat_kw("PRIMARY") {
                 self.expect_kw("KEY")?;
                 col.nullable = false;
+                let (deferrable, initially_deferred) = self.parse_constraint_deferrability()?;
                 match named {
-                    None => col.primary_key = true,
+                    None if !deferrable => col.primary_key = true,
                     name => constraints.push(TableConstraint::PrimaryKey {
                         name,
                         columns: vec![col.name.clone()],
                         include: Vec::new(),
+                        deferrable,
+                        initially_deferred,
                     }),
                 }
             } else if self.eat_kw("UNIQUE") {
                 let nulls_not_distinct = self.parse_nulls_not_distinct()?;
+                let (deferrable, initially_deferred) = self.parse_constraint_deferrability()?;
                 match named {
-                    None if !nulls_not_distinct => col.unique = true,
+                    None if !nulls_not_distinct && !deferrable => col.unique = true,
                     name => constraints.push(TableConstraint::Unique {
                         name,
                         columns: vec![col.name.clone()],
                         include: Vec::new(),
                         nulls_not_distinct,
+                        deferrable,
+                        initially_deferred,
                     }),
                 }
             } else if self.eat_kw("DEFAULT") {

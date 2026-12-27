@@ -247,7 +247,7 @@ fn plan_by_rules(
     }
 
     // 1. Primary Key single-column equality lookup (O(log N) fastest path!)
-    if schema.primary_key.len() == 1 {
+    if schema.has_pk_row_key() && schema.primary_key.len() == 1 {
         let pk_col = &schema.columns[schema.primary_key[0]].name;
         if let Some((_, val_expr)) = eq_preds
             .iter()
@@ -400,7 +400,8 @@ fn plan_by_rules(
     };
 
     // 6. Primary Key B-Tree Range Scan (`pk > a`, `pk BETWEEN a AND b`, etc.)
-    if schema.primary_key.len() == 1 && is_sorted(schema.primary_key[0]) {
+    if schema.has_pk_row_key() && schema.primary_key.len() == 1 && is_sorted(schema.primary_key[0])
+    {
         let pk_col = &schema.columns[schema.primary_key[0]].name;
         if let Some((low, high)) = build_range_bounds(pk_col, &range_preds) {
             return ScanPlan::IndexRangeScan {

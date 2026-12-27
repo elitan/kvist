@@ -258,6 +258,9 @@ impl Session {
         };
         TableSchema {
             pk_include: Vec::new(),
+            pk_deferrable: false,
+            pk_initially_deferred: false,
+            pk_index_id: None,
             id: VIEW_ID,
             schema: view.schema,
             name: view.name,

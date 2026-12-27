@@ -115,6 +115,12 @@ pub struct IndexSchema {
     /// Whether a unique index treats `NULL`s as equal: `NULLS NOT DISTINCT`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nulls_not_distinct: bool,
+    /// Whether this unique index backs a `DEFERRABLE` constraint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferrable: bool,
+    /// Whether this deferrable constraint is `INITIALLY DEFERRED`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub initially_deferred: bool,
 }
 
 /// Is this an operator class of `pg_trgm`?
@@ -141,6 +147,37 @@ impl IndexSchema {
             trigram_keys: Vec::new(),
             include_columns: constraint.include.clone(),
             nulls_not_distinct: constraint.nulls_not_distinct,
+            deferrable: constraint.deferrable,
+            initially_deferred: constraint.initially_deferred,
+        }
+    }
+
+    /// The backing unique B-Tree index of a `DEFERRABLE` primary key constraint.
+    pub(crate) fn of_primary_key(
+        id: u32,
+        name: String,
+        columns: Vec<usize>,
+        include_columns: Vec<String>,
+        initially_deferred: bool,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            columns,
+            unique: true,
+            method: IndexMethod::BTree,
+            expressions: Vec::new(),
+            expression_types: Vec::new(),
+            where_clause: None,
+            metric: VectorMetric::default(),
+            text_expression: false,
+            access_method: None,
+            operator_classes: Vec::new(),
+            trigram_keys: Vec::new(),
+            include_columns,
+            nulls_not_distinct: false,
+            deferrable: true,
+            initially_deferred,
         }
     }
 
@@ -205,6 +242,15 @@ pub struct TableSchema {
     /// The columns that the primary key has in `INCLUDE`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pk_include: Vec<String>,
+    /// Whether the primary key constraint is `DEFERRABLE`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pk_deferrable: bool,
+    /// Whether the deferrable primary key constraint is `INITIALLY DEFERRED`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pk_initially_deferred: bool,
+    /// Id of the backing unique B-Tree index in `indexes` when `pk_deferrable` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pk_index_id: Option<u32>,
     pub unique_constraints: Vec<Vec<usize>>,
     #[serde(default)]
     pub unique_names: Vec<String>,
@@ -551,6 +597,8 @@ impl TableSchema {
         let mut primary_key = Vec::new();
         let mut pk_name: Option<String> = None;
         let mut pk_include = Vec::new();
+        let mut pk_deferrable = false;
+        let mut pk_initially_deferred = false;
         let mut parts = NewConstraints::new(&schema, &name);
         for (idx, col) in columns.iter().enumerate() {
             if col.primary_key {
@@ -563,12 +611,16 @@ impl TableSchema {
                 name: cname,
                 columns: cols,
                 include,
+                deferrable,
+                initially_deferred,
             } = &tc
             {
                 pk_name.clone_from(cname);
                 primary_key = column_positions(&columns, cols, undefined_key_column)?;
                 pk_include =
                     included_columns(&columns, &primary_key, include, undefined_key_column)?;
+                pk_deferrable = *deferrable;
+                pk_initially_deferred = *initially_deferred;
                 for &idx in &primary_key {
                     columns[idx].nullable = false;
                     columns[idx].primary_key = true;
@@ -577,12 +629,30 @@ impl TableSchema {
             parts.add_table_constraint(&columns, tc)?;
         }
 
-        // Auto-create B-Tree indexes for every UNIQUE constraint
+        // Auto-create B-Tree indexes for a deferrable PRIMARY KEY and every UNIQUE constraint.
         let mut indexes: Vec<IndexSchema> = Vec::new();
-        for (id, constraint) in (1u32..).zip(&parts.unique) {
+        let mut next_idx_id = 1u32;
+        let pk_index_id = if pk_deferrable && !primary_key.is_empty() {
+            let idx_name = pk_name.clone().unwrap_or_else(|| format!("{name}_pkey"));
+            let id = next_idx_id;
+            next_idx_id += 1;
+            indexes.push(IndexSchema::of_primary_key(
+                id,
+                idx_name,
+                primary_key.clone(),
+                pk_include.clone(),
+                pk_initially_deferred,
+            ));
+            Some(id)
+        } else {
+            None
+        };
+        for constraint in &parts.unique {
             if has_index(&indexes, &constraint.name) {
                 return Err(SqlError::duplicate_table(&constraint.name));
             }
+            let id = next_idx_id;
+            next_idx_id += 1;
             indexes.push(IndexSchema::of_constraint(id, constraint));
         }
 
@@ -594,6 +664,9 @@ impl TableSchema {
             primary_key,
             pk_name,
             pk_include,
+            pk_deferrable,
+            pk_initially_deferred,
+            pk_index_id,
             unique_names: parts.unique.iter().map(|u| u.name.clone()).collect(),
             unique_constraints: parts.unique.into_iter().map(|u| u.columns).collect(),
             foreign_keys: parts.foreign_keys,
@@ -602,6 +675,16 @@ impl TableSchema {
             indexes,
             triggers: Vec::new(),
         })
+    }
+
+    /// Whether rows are keyed directly by `primary_key` in KV (false when keyless or deferrable PK).
+    pub fn has_pk_row_key(&self) -> bool {
+        !self.primary_key.is_empty() && !self.pk_deferrable
+    }
+
+    /// Whether rows are stored under implicit hidden rowids.
+    pub fn has_implicit_rowid(&self) -> bool {
+        !self.has_pk_row_key()
     }
 
     pub fn catalog_key(&self) -> Vec<u8> {
@@ -733,6 +816,8 @@ pub(crate) struct NewUnique {
     pub columns: Vec<usize>,
     pub include: Vec<String>,
     pub nulls_not_distinct: bool,
+    pub deferrable: bool,
+    pub initially_deferred: bool,
 }
 
 /// Constraints to add to a table, with columns given by position. All of them get a name.
@@ -800,6 +885,8 @@ impl NewConstraints {
                 columns: vec![idx],
                 include: Vec::new(),
                 nulls_not_distinct: false,
+                deferrable: false,
+                initially_deferred: false,
             });
         }
         if let Some(fk) = &col.references {
@@ -835,6 +922,8 @@ impl NewConstraints {
                 columns: cols,
                 include,
                 nulls_not_distinct,
+                deferrable,
+                initially_deferred,
             } => {
                 let all = [cols.as_slice(), &include].concat().join("_");
                 let name = self.name(name, &format!("{all}_key"))?;
@@ -846,6 +935,8 @@ impl NewConstraints {
                     columns: positions,
                     include,
                     nulls_not_distinct,
+                    deferrable,
+                    initially_deferred,
                 });
             }
             TableConstraint::ForeignKey {
