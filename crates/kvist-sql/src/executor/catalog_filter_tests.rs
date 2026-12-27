@@ -39,6 +39,13 @@ const SCHEMA: &str = r#"
         WHEN (NEW.id > 0) EXECUTE FUNCTION keep('a', 'b');
     CREATE TRIGGER last AFTER DELETE ON posts FOR EACH ROW EXECUTE FUNCTION keep();
     CREATE TRIGGER on_view INSTEAD OF INSERT ON recent FOR EACH ROW EXECUTE FUNCTION keep();
+    CREATE TYPE address AS (street TEXT, zip INT, mood mood);
+    CREATE TYPE app.pair AS (home address, tags TEXT[]);
+    CREATE TABLE deferred (id INT PRIMARY KEY DEFERRABLE INITIALLY DEFERRED, a INT UNIQUE DEFERRABLE,
+        b INT UNIQUE NULLS NOT DISTINCT, ip INET, net CIDR, at TIME, home address, pairs app.pair[],
+        FOREIGN KEY (a, b) REFERENCES empty_key ON DELETE SET NULL (b));
+    CREATE INDEX deferred_ip ON deferred USING brin (ip);
+    CREATE PROCEDURE app.tidy(INOUT n INT) LANGUAGE plpgsql AS 'BEGIN n := 1; END';
     INSERT INTO users (email) VALUES ('a'), ('b')
 "#;
 
@@ -123,7 +130,12 @@ const TABLES: &[Table] = &[
     (
         "pg_constraint",
         &["oid", "conrelid", "confrelid", "conindid", "connamespace"],
-        &["conname", "contype"],
+        &["conname", "contype", "confdeltype"],
+    ),
+    (
+        "pg_proc",
+        &["oid", "pronamespace", "prorettype"],
+        &["proname", "prokind"],
     ),
     ("pg_namespace", &["oid"], &["nspname"]),
     (
@@ -173,6 +185,10 @@ const TEXTS: &[&str] = &[
     "Mixed",
     "mixed",
     "empty_key",
+    "address",
+    "pair",
+    "deferred",
+    "deferred_pkey",
     "users_pkey",
     "posts_title",
     "email_idx",
@@ -226,7 +242,7 @@ impl Generator {
 
     fn int(&mut self) -> String {
         let n = self.number();
-        match self.rng.random_range(0..12) {
+        match self.rng.random_range(0..14) {
             0 => "NULL".into(),
             1 | 2 => self.param(Value::Int64(n)),
             3 => format!("'{n}'"),
@@ -234,6 +250,8 @@ impl Generator {
             5 => "'app.users'::regclass".into(),
             6 => "'\"Mixed\".\"Odd Name\"'::regclass".into(),
             7 => "'public'::regnamespace".into(),
+            8 => "'address'::regclass".into(),
+            9 => "'deferred_pkey'::regclass".into(),
             _ => n.to_string(),
         }
     }
