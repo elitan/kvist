@@ -11,7 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: pr308-new, sha: c554cb3f1efdcec8ca7ed47a5fb9b777bd5a6fc5, with: "" }
+          - { name: pr300-new, sha: f10e1077d4216e992b5a28ce144fb10066cd108a, with: "" }
+          - { name: pr312, sha: b7ac677f9e80ac25a5b92cb2cb732636e4e4fa81, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
