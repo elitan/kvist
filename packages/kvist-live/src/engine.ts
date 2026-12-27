@@ -22,6 +22,7 @@ import { LoadGate, loadLimit } from "./loads";
 import type {
   KvistBranchInfo,
   KvistCommitInfo,
+  KvistCommitRange,
   KvistReactiveNotification,
   LiveCommitBatchMessage,
   LiveQueryDefinition,
@@ -742,9 +743,14 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     );
   }
 
-  async listCommits(branch = this.defaultBranch, limit = 50): Promise<KvistCommitInfo[]> {
+  /** Newest commits first, at most 500 at a time. */
+  async listCommits(
+    branch = this.defaultBranch,
+    limit = 50,
+    range?: KvistCommitRange,
+  ): Promise<KvistCommitInfo[]> {
     const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
-    return this.branchAdmin.commits(sanitizeIdent(branch, "branch"), safeLimit);
+    return this.branchAdmin.commits(sanitizeIdent(branch, "branch"), safeLimit, range);
   }
 
   async listBranches(): Promise<KvistBranchInfo[]> {

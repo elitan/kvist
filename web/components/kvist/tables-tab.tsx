@@ -267,7 +267,7 @@ function TableRows({
 
   function openInEditor() {
     const name = [...(schema === "public" ? [] : [schema]), table].map(quoteIdent).join(".");
-    draftSql(branchId, `SELECT *\nFROM ${name}\nLIMIT 100;`, database);
+    draftSql(branchId, `SELECT *\nFROM ${name}\nLIMIT 100;`, { database });
     navigate("?tab=sql");
   }
 

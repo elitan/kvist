@@ -1,5 +1,6 @@
 //! Copy-on-Write PostgreSQL branch lifecycle, tree views, TTL cleanup cron, and latency events.
 
+mod history;
 mod jobs;
 mod procedures;
 pub mod types;
@@ -20,7 +21,10 @@ pub fn rpc() -> Rpc<AppState> {
         .query("branches.overview", procedures::overview)
         .query("branches.get", procedures::get)
         .query("branches.events", procedures::events)
-        .query("branches.commitDag", procedures::commit_dag)
+        .query("branches.history", history::commits)
+        .query("branches.historyGroups", history::groups)
+        .query("branches.historyHead", history::head)
+        .query("branches.recoveryPoint", history::recovery_point)
         .query("branches.dataDiff", procedures::data_diff)
         .query("branches.diffCommits", procedures::diff_commits)
         .mutation("branches.create", procedures::create)

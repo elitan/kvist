@@ -1,4 +1,4 @@
-import type { QueryResult } from "northstack";
+import type { HistoryCommit, QueryResult } from "northstack";
 
 export type SqlRequest = {
   sql: string;
@@ -11,6 +11,8 @@ export type SqlOutput = { request: SqlRequest } & ({ result: QueryResult } | { e
 type Session = {
   sql?: string;
   database?: string;
+  /** Queries read the data as it was at this point, or the latest. */
+  asOf?: HistoryCommit;
   output?: SqlOutput;
   /** Statements that were run, newest first. */
   history: string[];
@@ -36,10 +38,15 @@ export function remember(branchId: string, sql: string) {
 }
 
 /** Puts a query in a branch's editor, for links that lead there. What was there moves to history. */
-export function draftSql(branchId: string, sql: string, database?: string) {
+export function draftSql(
+  branchId: string,
+  sql: string,
+  { database, asOf }: Pick<Session, "database" | "asOf"> = {},
+) {
   const session = sqlSession(branchId);
   if (session.sql?.trim()) remember(branchId, session.sql);
   session.sql = sql;
   if (database) session.database = database;
+  session.asOf = asOf;
   session.output = undefined;
 }

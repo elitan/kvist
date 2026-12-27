@@ -1,6 +1,5 @@
 import type { QueryClient, QueryFilters, QueryKey } from "@tanstack/react-query";
 import type {
-  CommitDagInput,
   DataDiffInput,
   DataDiffOutput,
   DiffCommitsOutput,
@@ -47,15 +46,20 @@ export async function isDiffCurrent(
 
 const keyOf = (projectId: string, slug: string) => `${projectId}/${slug}`;
 
+/** Everything about the history of one branch. All of them have a `branchId`. */
+const HISTORY = new Set(["history", "historyGroups", "historyHead", "recoveryPoint"]);
+
+const isHistory = ([feature, name]: QueryKey) => feature === "branches" && HISTORY.has(String(name));
+
 /**
  * Brings the cache up to date after commits. Table lists and rows on screen
- * refetch, and the promise resolves when they have. Diffs and commit lists cost
- * more, so they are only marked stale: the tabs that show them decide when to
- * refetch, and one that is opened later does it then.
+ * refetch, and the promise resolves when they have. Diffs cost more, and a
+ * history on screen must not move under the reader, so they are only marked
+ * stale: the tabs that show them decide when to refetch, and one that is opened
+ * later does it then.
  */
 export async function refetchAfterCommits(client: QueryClient, commits: CommitsEvent): Promise<void> {
   const changed = new Set(commits.map((commit) => keyOf(commit.projectId, commit.branch)));
-  const projects = new Set(commits.map((commit) => commit.projectId));
   // Commits carry a slug, queries a branch id. Slugs never change.
   const list = getBranchList(client);
   const keys = new Map(
@@ -68,8 +72,8 @@ export async function refetchAfterCommits(client: QueryClient, commits: CommitsE
   }
 
   void markStale(client, {
-    queryKey: ["branches", "commitDag"],
-    predicate: ({ queryKey }) => projects.has((queryKey[2] as CommitDagInput).projectId),
+    predicate: ({ queryKey }) =>
+      isHistory(queryKey) && isChanged((queryKey[2] as { branchId: string }).branchId),
   });
   void markStale(client, {
     queryKey: ["branches", "dataDiff"],
@@ -92,7 +96,7 @@ const PATIENCE_MS = 5_000;
  * requests in flight finish, as `refetchInTurn` does, but each query on its own,
  * so a slow one doesn't hold back the others.
  *
- * Diffs and commit lists on screen are left to `useDiffSync` and `useCommitListSync`,
+ * Diffs and histories on screen are left to `useDiffSync` and `useHistorySync`,
  * which also run then. They only ask for a diff again if a commit was made.
  */
 export async function refetchAfterAbsence(client: QueryClient): Promise<void> {
@@ -117,8 +121,8 @@ export async function refetchAfterAbsence(client: QueryClient): Promise<void> {
   );
 }
 
-function isCostly({ queryKey: [feature, name] }: { queryKey: QueryKey }): boolean {
-  return feature === "branches" && (name === "dataDiff" || name === "commitDag");
+function isCostly({ queryKey }: { queryKey: QueryKey }): boolean {
+  return isHistory(queryKey) || (queryKey[0] === "branches" && queryKey[1] === "dataDiff");
 }
 
 /** An answer that arrives makes a query fresh again, so this waits for it too. */

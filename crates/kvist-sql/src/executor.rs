@@ -11031,30 +11031,6 @@ fn parse_bool_setting(raw: &str) -> SqlResult<bool> {
     }
 }
 
-/// True if `node` changed a table, view or enum definition.
-pub fn commit_touches_catalog(store: &KvistStore, node: &kvist_store::CommitNode) -> bool {
-    let Some(parent) = node.parent else {
-        return false;
-    };
-    let Ok((diffs, _)) = store.diff_commits(parent, node.id) else {
-        return false;
-    };
-    diffs.iter().any(|d| {
-        let key = match d {
-            DiffEntry::Added { key, .. }
-            | DiffEntry::Removed { key, .. }
-            | DiffEntry::Modified { key, .. } => strip_db_namespace(key),
-        };
-        key.starts_with(PREFIX_CAT_TABLE)
-            || key.starts_with(PREFIX_CAT_VIEW)
-            || key.starts_with(PREFIX_CAT_ENUM)
-            || key.starts_with(PREFIX_CAT_COMPOSITE)
-            || key.starts_with(PREFIX_CAT_FUNCTION)
-            || key.starts_with(PREFIX_CAT_SEQUENCE)
-            || key.starts_with(crate::extensions::PREFIX_CAT_EXTENSION)
-    })
-}
-
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

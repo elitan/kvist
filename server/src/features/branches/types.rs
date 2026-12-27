@@ -209,26 +209,151 @@ pub struct ListEventsOutput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct CommitDagInput {
-    pub project_id: Uuid,
+pub struct HistoryInput {
+    pub branch_id: Uuid,
+    /// Only commits older than this one. Give the `next` of a page here to get the page after it.
+    #[serde(default)]
+    #[ts(optional)]
+    pub before_commit: Option<i64>,
+    /// Only commits before this time.
+    #[serde(default)]
+    #[ts(optional)]
+    pub before: Option<DateTime<Utc>>,
+    /// Only commits at or after this time.
+    #[serde(default)]
+    #[ts(optional)]
+    pub since: Option<DateTime<Utc>>,
+    /// 50 if not given, 200 at most.
+    #[serde(default)]
+    #[ts(optional)]
+    pub limit: Option<i64>,
+    /// Only commits that a named snapshot was taken of.
+    #[serde(default)]
+    #[ts(optional)]
+    pub snapshots_only: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryCommitKind {
+    Write,
+    /// It changed the definition of a table, view, type, function or the like.
+    Schema,
+    /// It gave the branch the content of an earlier commit or a backup again.
+    Restore,
+}
+
+/// A commit, which is a point that a branch can be recovered to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct DagCommitView {
+pub struct HistoryCommit {
     pub id: i64,
     pub parent: Option<i64>,
-    pub second_parent: Option<i64>,
-    pub timestamp_ms: i64,
+    pub at: DateTime<Utc>,
     pub message: String,
-    pub branch_heads: Vec<String>,
+    pub kind: HistoryCommitKind,
+    /// Names of the snapshots that were taken of it.
+    pub snapshots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct CommitDagOutput {
-    pub available: bool,
-    pub commits: Vec<DagCommitView>,
+pub struct HistoryOutput {
+    /// Newest first.
+    pub commits: Vec<HistoryCommit>,
+    /// Where the next page starts, or null on the last one.
+    pub next: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryBucket {
+    Minute,
+    Hour,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryGroupsInput {
+    pub branch_id: Uuid,
+    /// Only commits older than this one. Give the `next` of a page here to get the page after it.
+    #[serde(default)]
+    #[ts(optional)]
+    pub before_commit: Option<i64>,
+    /// Only commits before this time.
+    #[serde(default)]
+    #[ts(optional)]
+    pub before: Option<DateTime<Utc>>,
+    /// Only commits at or after this time.
+    #[serde(default)]
+    #[ts(optional)]
+    pub since: Option<DateTime<Utc>>,
+    pub bucket: HistoryBucket,
+    /// 30 if not given, 100 at most.
+    #[serde(default)]
+    #[ts(optional)]
+    pub limit: Option<i64>,
+}
+
+/// The commits of one minute or hour.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryGroup {
+    pub start: DateTime<Utc>,
+    pub commits: i64,
+    pub newest: HistoryCommit,
+    /// Schema changes, restores and snapshots, newest first. A few of each at most.
+    pub highlights: Vec<HistoryCommit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryGroupsOutput {
+    /// Newest first. Times without commits have no group.
+    pub groups: Vec<HistoryGroup>,
+    /// Where the next page starts, or null on the last one.
+    pub next: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryHeadInput {
+    pub branch_id: Uuid,
+    /// The commit to count from.
+    #[serde(default)]
+    #[ts(optional)]
+    pub since_commit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryHeadOutput {
+    /// The newest commit of the branch.
+    pub commit: i64,
+    pub at: DateTime<Utc>,
+    /// Commits after `since_commit`.
+    pub newer: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryPointInput {
+    pub branch_id: Uuid,
+    /// The time to recover to.
+    pub at: DateTime<Utc>,
+}
+
+/// What recovering a branch to a time gives.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryPointOutput {
+    /// The nearest saved point: the newest one from that time or before. Null if the history does
+    /// not go back that far.
+    pub point: Option<HistoryCommit>,
+    /// The history of the branch starts here.
+    pub earliest_at: Option<DateTime<Utc>>,
+    /// The newest saved point.
+    pub latest_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

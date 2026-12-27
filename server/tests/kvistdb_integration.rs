@@ -12,7 +12,7 @@ use serde_json::json;
 use server::db::BranchEventType;
 use server::features::backups::types::RecoveryOutput;
 use server::features::branches::types::{
-    CommitDagOutput, CreateBranchOutput, ListEventsOutput, ResetBranchOutput,
+    CreateBranchOutput, HistoryCommit, HistoryOutput, ListEventsOutput, ResetBranchOutput,
 };
 use server::features::explorer::types::{ExplorerMetadataOutput, ExplorerRowsOutput, RunSqlOutput};
 use server::features::projects::types::CreateProjectOutput;
@@ -153,21 +153,20 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
     assert!(!diff.identical);
     assert!(diff.unified_diff.contains("branch_notes"));
 
-    // 7. Both branches are in the commit DAG, and creating one is an event
-    let dag: CommitDagOutput = client
-        .call(
-            "branches.commitDag",
-            &json!({ "projectId": proj.project.id }),
-        )
-        .await
-        .unwrap();
-    let heads: Vec<&str> = (dag.commits.iter())
-        .flat_map(|c| c.branch_heads.iter().map(String::as_str))
-        .collect();
-    assert!(
-        heads.contains(&"main") && heads.contains(&"feat-kvistdb"),
-        "{heads:?}"
-    );
+    // 7. A branch has its own history on top of the one of its parent, and creating it is an event
+    let mut histories = Vec::new();
+    for branch_id in [main_id, feat_id] {
+        let history: HistoryOutput = client
+            .call("branches.history", &json!({ "branchId": branch_id }))
+            .await
+            .unwrap();
+        histories.push(history.commits);
+    }
+    let [main, feat] = &histories[..] else {
+        unreachable!()
+    };
+    let ids = |commits: &[HistoryCommit]| commits.iter().map(|c| c.id).collect::<Vec<_>>();
+    assert_eq!(ids(&feat[2..]), ids(main));
 
     let events: ListEventsOutput = client
         .call(

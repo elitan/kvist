@@ -47,11 +47,11 @@ mod typing;
 pub mod vectorized;
 
 pub use catalog::{ColumnInfo, TableSchema, list_tables, load_table};
-pub use diff::{SqlDiffRow, compute_sql_diff, compute_sql_schema_diff};
+pub use diff::{SqlDiffRow, compute_sql_diff, compute_sql_schema_diff, schema_differs};
 pub use error::{ErrorFields, SqlError, SqlResult};
 pub use executor::{
     ChannelAction, CompiledFor, CopyIn, CopyOut, PART_BYTES, PkUpdate, QueryResult, RowLockWait,
-    RowStream, Session, commit_touches_catalog,
+    RowStream, Session,
 };
 pub use interrupt::{ClientWait, Interrupt, SESSION_TERMINATED};
 pub use interval::PgInterval;
@@ -781,8 +781,10 @@ mod tests {
 
         // Schema changes are told apart from data changes in the commit history.
         let commits = store.commit_history("main", 2).unwrap();
-        assert!(commit_touches_catalog(&store, &commits[0]), "ALTER TABLE");
-        assert!(!commit_touches_catalog(&store, &commits[1]), "UPDATE");
+        let is_ddl =
+            |c: &kvist_store::CommitNode| schema_differs(&store, c.parent.unwrap(), c.id).unwrap();
+        assert!(is_ddl(&commits[0]), "ALTER TABLE");
+        assert!(!is_ddl(&commits[1]), "UPDATE");
     }
 
     #[test]

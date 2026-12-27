@@ -24,6 +24,7 @@ use tokio::io::DuplexStream;
 use tokio::sync::watch;
 
 use crate::admin::BranchPasswords;
+use crate::history::BranchHistory;
 use crate::observability::BranchTelemetryMap;
 
 /// Folder name prefix of a backup that is still being written. Only a finished backup is renamed to
@@ -112,6 +113,8 @@ pub struct KvistDbManager {
     notify_hubs: DashMap<String, NotifyHub>,
     /// `branch_id` -> its PG wire server
     running: DashMap<String, RunningBranch>,
+    /// What was already read of the history of each project's branches.
+    histories: DashMap<String, Arc<BranchHistory>>,
     /// `project_id` -> when its store was last vacuumed
     last_vacuum: DashMap<String, Instant>,
     /// Projects that were deleted. Ids are never reused, so a late request for one of them must
@@ -138,6 +141,7 @@ impl KvistDbManager {
             password_versions: DashMap::new(),
             notify_hubs: DashMap::new(),
             running: DashMap::new(),
+            histories: DashMap::new(),
             last_vacuum: DashMap::new(),
             deleted_projects: DashSet::new(),
             commit_hook: None,
@@ -253,6 +257,8 @@ impl KvistDbManager {
         }
         self.notify_hubs
             .insert(project_id.to_string(), NotifyHub::for_store(&store));
+        let history = BranchHistory::new(store.clone());
+        (self.histories).insert(project_id.to_string(), Arc::new(history));
         slot.insert(store.clone());
         Ok(store)
     }
@@ -680,6 +686,7 @@ impl KvistDbManager {
         self.stores.remove(project_id);
         self.passwords.remove(project_id);
         self.notify_hubs.remove(project_id);
+        self.histories.remove(project_id);
         self.last_vacuum.remove(project_id);
 
         let proj_dir = self.project_dir(project_id);
@@ -879,21 +886,19 @@ impl KvistDbManager {
         steps
     }
 
-    /// The newest `limit` commits (newest first) and all branch heads of a project's KvistDB store.
-    pub fn commit_dag(
-        &self,
-        project_id: &str,
-        limit: usize,
-    ) -> Result<(Vec<kvist_store::CommitNode>, Vec<kvist_store::BranchInfo>)> {
-        let store = self.get_or_open_store(project_id)?;
-        let commits = store.latest_commits(limit);
-        let branches = store.list_branches();
-        Ok((commits, branches))
+    /// The histories of a project's branches. Reading one can take a while the first time, so
+    /// don't do it on an async thread.
+    pub fn history(&self, project_id: &str) -> Result<Arc<BranchHistory>> {
+        self.get_or_open_store(project_id)?;
+        let history = self.histories.get(project_id).map(|h| Arc::clone(&h));
+        history.ok_or_else(|| project_deleted(project_id))
     }
 
-    /// Time of the oldest commit a project still keeps, in milliseconds since the Unix epoch.
-    pub fn oldest_commit_ms(&self, project_id: &str) -> Result<Option<u64>> {
-        Ok(self.get_or_open_store(project_id)?.oldest_commit_ms())
+    /// Free the memory for histories that nobody looked at for a while.
+    pub fn forget_unused_histories(&self) {
+        for history in &self.histories {
+            history.forget_unused();
+        }
     }
 
     /// The commit a branch is at.
@@ -1194,6 +1199,7 @@ impl KvistDbManager {
         self.password_versions.clear();
         self.passwords.clear();
         self.notify_hubs.clear();
+        self.histories.clear();
         self.last_vacuum.clear();
         self.stores.clear();
     }

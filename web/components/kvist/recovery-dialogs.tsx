@@ -22,8 +22,10 @@ import { formatAge, formatDateTime, previewSlug } from "@/lib/format";
 import { offsetLabel, toWallInput, zoneName } from "@/lib/timezone";
 import { ConfirmDialog, FormError } from "./confirm-dialog";
 import { useOpenDialog } from "./dialogs";
+import { NearestPoint } from "./nearest-point";
 import { StatusDot } from "./status";
 import { useNow } from "./time";
+import { useIsNativeEngine } from "./use-native-engine";
 import { useTimeZone } from "./use-time-zone";
 import { sourceTime, useRecovery, useRecoveryBranches, type RecoverySource } from "./use-recovery";
 
@@ -200,8 +202,10 @@ export function RestoreInPlaceDialog({ source, open, onOpenChange }: Props) {
   );
 }
 
-/** The exact moment in the chosen time zone, and in UTC as the server gets it. */
+/** The exact moment in the chosen time zone and in UTC as the server gets it, and what that gives. */
 function SourceSummary({ source }: { source: RecoverySource }) {
+  const { origin } = useRecoveryBranches(source);
+  const isNative = useIsNativeEngine();
   const iso = sourceTime(source);
   const { zone } = useTimeZone();
   const secs = Math.floor(Date.parse(iso) / 1000);
@@ -220,7 +224,9 @@ function SourceSummary({ source }: { source: RecoverySource }) {
           <dd className="font-mono">#{source.commitId}</dd>
         </>
       ) : null}
-      <dt className="text-muted-foreground">Data from</dt>
+      <dt className="text-muted-foreground">
+        {source.kind === "pitr" ? "Recover to" : "Data from"}
+      </dt>
       <dd>
         {formatDateTime(iso, zone)}{" "}
         <span className="text-muted-foreground">({formatAge(age)})</span>
@@ -234,6 +240,11 @@ function SourceSummary({ source }: { source: RecoverySource }) {
       </dd>
       <dt className="text-muted-foreground">Exact UTC</dt>
       <dd className="font-mono">{new Date(iso).toISOString().replace(".000Z", "Z")}</dd>
+      {source.kind === "pitr" && isNative && origin ? (
+        <dd className="col-span-2 mt-1 border-t pt-2">
+          <NearestPoint branchId={origin.branch.id} at={iso} />
+        </dd>
+      ) : null}
     </dl>
   );
 }

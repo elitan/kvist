@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use kvist_store::{DiffEntry, DiffRange, KvistStore, ReadSnapshot, next_prefix};
+use kvist_store::{CommitId, DiffEntry, DiffRange, KvistStore, ReadSnapshot, next_prefix};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::*;
@@ -165,6 +165,41 @@ pub fn compute_sql_schema_diff(
         }));
     }
     Ok(out)
+}
+
+/// Catalog keys that make up the schema. Not all of them do: sequence counters move with writes.
+const SCHEMA_PREFIXES: [&[u8]; 8] = [
+    PREFIX_CAT_TABLE,
+    PREFIX_CAT_VIEW,
+    PREFIX_CAT_ENUM,
+    PREFIX_CAT_COMPOSITE,
+    PREFIX_CAT_FUNCTION,
+    PREFIX_CAT_SCHEMA,
+    PREFIX_CAT_SEQUENCE,
+    crate::extensions::PREFIX_CAT_EXTENSION,
+];
+
+/// Whether two commits differ in the definition of anything, in any database. Reads only the
+/// catalogs, so the cost does not depend on how far the commits or their rows are apart.
+pub fn schema_differs(store: &KvistStore, a: CommitId, b: CommitId) -> SqlResult<bool> {
+    let (a, b) = (store.read_commit(a)?, store.read_commit(b)?);
+    let mut databases = BTreeSet::from([Vec::new()]);
+    database_prefixes(&a, &mut databases)?;
+    database_prefixes(&b, &mut databases)?;
+    for database in &databases {
+        for prefix in SCHEMA_PREFIXES {
+            let start = [database, prefix].concat();
+            let end = next_prefix(&start);
+            let range = DiffRange {
+                start: Some(&start),
+                end: end.as_deref(),
+            };
+            if !store.diff_snapshots(&a, &b, range)?.0.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Compute structured table- and row-level SQL diffs between two branches in `O(delta)`.

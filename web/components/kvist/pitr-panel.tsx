@@ -13,10 +13,12 @@ import {
   formatSpan,
   plural,
 } from "@/lib/format";
-import { fromWallInput, momentsAt, offsetLabel, toUtcIso, toWall, toWallInput } from "@/lib/timezone";
+import { fromWallInput, offsetLabel, toUtcIso, toWallInput } from "@/lib/timezone";
 import { FormError } from "./confirm-dialog";
 import { toastBackedUp } from "./create-backup-dialog";
 import { useOpenDialog } from "./dialogs";
+import { ClocksWentBack, twinOf } from "./clocks-went-back";
+import { NearestPoint } from "./nearest-point";
 import { PanelBoundary, SkeletonRows } from "./panel-boundary";
 import { PitrLegend, PitrScrubber, type Anchor } from "./pitr-scrubber";
 import { Section, Stat } from "./section";
@@ -44,7 +46,7 @@ export function PitrPanel(props: PanelProps) {
   return (
     <Section
       title="Point-in-time recovery"
-      description={`Rewind ${props.rootSlug} to any second, like the one right before a bad migration.`}
+      description={`Take ${props.rootSlug} back to a saved point, like the last one before a bad migration.`}
     >
       <PanelBoundary fallback={<SkeletonRows rows={5} className="min-h-80" />}>
         <PitrBody {...props} />
@@ -102,10 +104,7 @@ function Recovery({
   const value = Math.min(end, Math.max(start, wanted));
   const iso = new Date(value * 1000).toISOString();
   const nearest = anchors.filter((anchor) => anchor.time <= value).at(-1);
-  // When clocks go back, one hour happens twice. Offer the other one.
-  const twin = momentsAt(toWall(value, zone), zone).find(
-    (time) => time !== value && time >= start && time <= end,
-  );
+  const twin = twinOf(value, zone);
   const source: RecoverySource = { kind: "pitr", projectId, targetTime: iso };
 
   return (
@@ -126,18 +125,14 @@ function Recovery({
                 {toUtcIso(value)}
               </time>
             </p>
-            {twin === undefined ? null : (
-              <p className="mt-1.5 text-xs text-warn">
-                Clocks went back, so this time happened twice.{" "}
-                <button
-                  type="button"
-                  className="rounded-sm underline underline-offset-4 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                  onClick={() => setSelection({ kind: "at", time: twin })}
-                >
-                  Use the {twin < value ? "first" : "second"} one ({offsetLabel(twin, zone)})
-                </button>
-              </p>
-            )}
+            {isNative && rootId ? <NearestPoint branchId={rootId} at={iso} className="mt-1.5" /> : null}
+            <ClocksWentBack
+              secs={value}
+              twin={twin !== undefined && twin >= start && twin <= end ? twin : undefined}
+              zone={zone}
+              onUse={(time) => setSelection({ kind: "at", time })}
+              className="mt-1.5"
+            />
           </div>
           <div className="flex w-full flex-wrap items-start gap-x-4 gap-y-3 sm:w-auto">
             <ExactTimeInput
@@ -189,13 +184,14 @@ function Recovery({
             <p className="text-xs text-muted-foreground tabular-nums">
               {isNative ? (
                 <>
-                  Opens the commit history at that second. There is nothing to replay.{" "}
+                  You get the nearest saved point from that time or before. There is nothing to
+                  replay.{" "}
                   {rootId ? (
                     <a
                       href={`/branches/${rootId}?tab=history`}
                       className="text-foreground underline decoration-foreground/30 underline-offset-4 hover:decoration-foreground"
                     >
-                      Pick a commit instead
+                      Pick one from the history
                     </a>
                   ) : null}
                 </>
@@ -332,8 +328,8 @@ function PitrStats({
         <span className="tabular-nums">{formatDuration(isFull ? retention : covered)}</span>
       </Stat>
       {isNative ? (
-        <Stat label="History" detail="No WAL to archive or replay">
-          Every commit
+        <Stat label="Precision" detail="Its exact time shows before you recover">
+          Nearest saved point
         </Stat>
       ) : (
         <Stat label="WAL archive" detail={formatBytes(status.walTotalBytes)}>
@@ -379,8 +375,8 @@ function PitrOff({ projectId, rootSlug }: { projectId: string; rootSlug: string 
       }
       error={enable.error?.message}
     >
-      Turn it on and Kvist keeps every change to {rootSlug}, so you can go back to any second. Until
-      then you can only recover from the backups below.
+      Turn it on and Kvist keeps saved points of {rootSlug} as it changes, so you can go back to one
+      from before a mistake. Until then you can only recover from the backups below.
     </EmptyPanel>
   );
 }
@@ -400,8 +396,7 @@ function NoAnchor({ status, rootSlug }: { status: BackupStatusOutput; rootSlug: 
       }
       error={backup.error?.message}
     >
-      Recovery needs one starting point. From that moment on, you can take {rootSlug} back to any
-      second.
+      Recovery needs one starting point. From then on, you can take {rootSlug} back to a saved point.
     </EmptyPanel>
   );
 }

@@ -222,18 +222,18 @@ pub async fn status(
     .fetch_one(&ctx.state.db)
     .await?;
 
-    let root_branch_id = sqlx::query_scalar!(
-        r#"SELECT id FROM branches WHERE project_id = $1 AND is_root = true LIMIT 1"#,
+    let root = sqlx::query!(
+        r#"SELECT id, slug FROM branches WHERE project_id = $1 AND is_root = true LIMIT 1"#,
         input.project_id
     )
     .fetch_optional(&ctx.state.db)
     .await?;
 
-    let anchor_snapshot_count = match root_branch_id {
-        Some(bid) => {
+    let anchor_snapshot_count = match &root {
+        Some(root) => {
             sqlx::query_scalar!(
                 r#"SELECT COUNT(*) AS "c!: i64" FROM snapshots WHERE branch_id = $1"#,
-                bid
+                root.id
             )
             .fetch_one(&ctx.state.db)
             .await?
@@ -245,19 +245,24 @@ pub async fn status(
     let now = Utc::now();
     let policy_floor = now - ChronoDuration::hours(policy.pitr_retention_hours);
 
-    // KvistDB zero-replay PITR covers every historical commit in the project's Commit DAG!
-    let oldest_commit_at = ctx
-        .state
-        .kvistdb
-        .oldest_commit_ms(&input.project_id.to_string())
-        .ok()
-        .flatten()
-        .and_then(|ms| DateTime::<Utc>::from_timestamp_millis(ms as i64));
-
-    let pitr_earliest_at = if pitr_enabled {
-        oldest_commit_at.map(|ts| ts.max(policy_floor))
-    } else {
-        None
+    // Point-in-time recovery follows the root branch.
+    let pitr_earliest_at = match root.filter(|_| pitr_enabled) {
+        Some(root) => {
+            let kvistdb = Arc::clone(&ctx.state.kvistdb);
+            let project_id = input.project_id.to_string();
+            let floor_ms = policy_floor.timestamp_millis().max(0) as u64;
+            let earliest_ms = tokio::task::spawn_blocking(move || {
+                let history = kvistdb.history(&project_id)?;
+                history.earliest_ms(&root.slug, floor_ms)
+            })
+            .await
+            .map_err(RpcError::internal)?;
+            earliest_ms
+                .ok()
+                .flatten()
+                .and_then(|ms| DateTime::<Utc>::from_timestamp_millis(ms as i64))
+        }
+        None => None,
     };
     let pitr_latest_at = if pitr_enabled && pitr_earliest_at.is_some() {
         Some(now)

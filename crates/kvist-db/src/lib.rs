@@ -6,6 +6,7 @@ pub mod cdc;
 pub mod cli;
 pub mod client;
 pub mod embed;
+pub mod history;
 mod http;
 pub mod manager;
 pub mod observability;
