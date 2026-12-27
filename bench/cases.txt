@@ -1,0 +1,20 @@
+01_city_left|select o.id, o.amount, u.email from orders o left join users u on u.id = o.user_id where u.city = 'city5'
+02_city_inner|select o.id, o.amount, u.email from orders o join users u on u.id = o.user_id where u.city = 'city5'
+03_key_left|select o.id, o.amount, u.email from orders o left join users u on u.id = o.user_id where u.id = 5
+04_key_inner|select o.id, o.amount, u.email from orders o join users u on u.id = o.user_id where u.id = 5
+05_email_left|select o.id, o.amount, u.city from orders o left join users u on u.id = o.user_id where u.email = 'u5@test'
+06_first_table_left|select o.*, u.email from orders o left join users u on u.id = o.user_id where u.email = 'u5@test'
+06_first_table_inner|select o.*, u.email from orders o join users u on u.id = o.user_id where u.email = 'u5@test'
+07_three_left|select o.id, u.email, c.name from orders o left join users u on u.id = o.user_id left join companies c on c.id = u.company_id where c.name = 'company7'
+08_three_inner|select o.id, u.email, c.name from orders o join users u on u.id = o.user_id join companies c on c.id = u.company_id where c.name = 'company7'
+09_page_left|select o.id, o.created_at, u.email from orders o left join users u on u.id = o.user_id where u.city = 'city5' order by o.created_at desc limit 20
+12_right|select o.id, u.email from users u right join orders o on u.id = o.user_id where u.city = 'city5'
+13_full|select o.id, u.email from orders o full join users u on u.id = o.user_id where u.city = 'city5' and o.amount > 10
+14_all_rows_left|select count(*) from orders o left join users u on u.id = o.user_id where u.city <> 'none'
+15_all_rows_inner|select count(*) from orders o join users u on u.id = o.user_id where u.city <> 'none'
+16_point_left|select o.id, u.email from orders o left join users u on u.id = o.user_id where o.id = 77 and u.city is not null
+18_runs_twice|select count(*) from orders o left join users u on u.id = o.user_id where 10 / (u.id - 21) >= 0
+20_same_isnull|select count(*) from orders o left join users u on u.id = o.user_id where u.id is null
+23_same_nofilter|select count(u.email) from orders o left join users u on u.id = o.user_id
+24_same_page|select o.id, u.email from orders o left join users u on u.id = o.user_id order by o.created_at desc limit 20
+26_view|select id, email from order_list where city = 'city5'
