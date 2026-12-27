@@ -25,9 +25,7 @@
   <a href="#docs">Docs</a>
 </p>
 
-<p align="center">
-  <img src="docs/assets/demo.svg" alt="An agent gets its own branch and deletes every user on it. The main branch still has all three users." width="860">
-</p>
+https://github.com/user-attachments/assets/a9b88ee4-426f-4358-81d9-6d080127ee7c
 
 Agents do better work with real data, but one bad command can ruin it. If they all share one test database, they also break each other's work.
 
@@ -35,18 +33,18 @@ With Kvist, every agent gets its own branch:
 
 - **Instant.** Creating 1,000 branches of a 100,000-row database took 59 ms on an M5 Mac.
 - **Tiny.** Those 1,000 branches added about 1 MB of disk. A branch only stores what the agent changes.
+- **Light.** A branch isn't another server. With 1,000 connections open, each writing to its own branch, one Kvist server used 68 MB of memory.
 - **Separate.** Each branch has its own connection string and password. An agent can't switch to another branch from SQL.
 - **Disposable.** Delete the branch when the task is done. There is nothing to restore.
 
+It works the same way for test runs, CI, preview environments and local development.
+
 ## Install
 
-> [!NOTE]
-> The first Kvist release is not published yet, so the installer, the Docker images and the Homebrew formula do not work today. Until then, build it with [Rust](https://rustup.rs) and a C compiler: `cargo install --locked --git https://github.com/elitan/kvist kvist-db`
-
-Install the prebuilt `kvistdb` binary (Linux x86\_64/arm64, Apple Silicon macOS) with SHA-256 verification:
+You need [Rust](https://rustup.rs) and a C compiler. The build takes a few minutes:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/elitan/kvist/main/scripts/install.sh | sh
+cargo install --locked --git https://github.com/elitan/kvist kvist-db
 kvistdb --listen 127.0.0.1:5433
 ```
 
@@ -56,7 +54,45 @@ Then connect from another terminal:
 psql "$(kvistdb branch url main)"
 ```
 
-Or run with Docker:
+### Or let your coding agent install it
+
+Paste this into Claude Code, Codex, Cursor or any other coding agent:
+
+```text
+Install Kvist on this machine. It is a Postgres-compatible database that
+gives every AI agent its own branch: https://github.com/elitan/kvist
+
+1. Install the kvistdb command. It needs Rust (https://rustup.rs) and a C
+   compiler, so ask me before you install those if they are missing:
+   cargo install --locked --git https://github.com/elitan/kvist kvist-db
+   Ensure ~/.cargo/bin is on PATH.
+2. Start this in the background: kvistdb --listen 127.0.0.1:5433
+   If the port is taken, use the next free one. Keep it on 127.0.0.1.
+3. Test it. Run "kvistdb branch create kvist_test", which prints a
+   connection string. Use it with psql to create a small table. Show me
+   that the table does not exist on main, using the connection string from
+   "kvistdb branch url main". Then run "kvistdb branch delete kvist_test".
+4. Tell me how to stop and restart it, and how to get the connection string
+   for main.
+5. Ask if I want you to add the Kvist instructions for agents, found in
+   README.md in the repo, to a project of mine.
+
+Do not change any of my existing projects or databases without asking.
+```
+
+<details>
+<summary>Installer, Docker and Homebrew (from the first release)</summary>
+
+> [!NOTE]
+> The first Kvist release is not published yet, so nothing in this section works today.
+
+The installer downloads a prebuilt `kvistdb` for Linux (x86\_64 and arm64) or macOS (Apple Silicon), and checks its SHA-256:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/elitan/kvist/main/scripts/install.sh | sh
+```
+
+With Docker:
 
 ```sh
 docker run -d --name kvistdb \
@@ -72,47 +108,6 @@ docker exec kvistdb kvistdb branch url main --data-dir /data
 ```
 
 To also install the full `kvist` server (dashboard, REST API and branch proxy), pass `--with-server` to the installer, use `ghcr.io/elitan/kvist:latest`, or use the [Homebrew formula](docs/self-hosting.md#homebrew).
-
-<details>
-<summary>Let your coding agent install it</summary>
-
-Paste this into Claude Code, Codex, Cursor or any other coding agent:
-
-```text
-Install Kvist on this machine. It is a Postgres-compatible database that
-gives every AI agent its own branch: https://github.com/elitan/kvist
-
-1. Install the prebuilt kvistdb binary with:
-   curl -fsSL https://raw.githubusercontent.com/elitan/kvist/main/scripts/install.sh | sh
-   Ensure ~/.local/bin is on PATH. If the download fails or this
-   OS/architecture has no prebuilt binary, ask me before cloning the repo to ~/kvist and running:
-   cargo install --locked --path crates/kvist-db
-2. Start this in the background: kvistdb --listen 127.0.0.1:5433
-   If the port is taken, use the next free one. Keep it on 127.0.0.1.
-3. Test it. Run "kvistdb branch create kvist_test", which prints a
-   connection string. Use it with psql to create a small table. Show me
-   that the table does not exist on main, using the connection string from
-   "kvistdb branch url main". Then run "kvistdb branch delete kvist_test".
-4. Tell me how to stop and restart it, and how to get the connection string
-   for main.
-5. Ask if I want you to add the Kvist instructions for agents, found in
-   README.md in the repo, to a project of mine.
-
-Do not change any of my existing projects or databases without asking.
-```
-
-</details>
-
-<details>
-<summary>Build from source (fallback)</summary>
-
-You need [Rust](https://rustup.rs) and a C compiler.
-
-```sh
-git clone https://github.com/elitan/kvist.git && cd kvist
-cargo install --locked --path crates/kvist-db
-kvistdb --listen 127.0.0.1:5433
-```
 
 </details>
 
@@ -205,6 +200,12 @@ The `kvistdb branch`, `kvistdb import` and `kvistdb mcp` commands work with the 
 ### Works with your tools
 
 Use `psql`, Prisma, Drizzle, Kysely, `node-postgres`, `postgres.js`, `sqlx` or `tokio-postgres`. [What we test with each of them](docs/sql.md#drivers-and-orms). [Vector and full-text search](docs/sql.md#full-text-and-vector-search) are built in, and the indexes branch with your data.
+
+## Why we built it
+
+We have used [Neon](https://neon.com) for around two years and love the branching. But CPU, network traffic and lots of branches add up, and we want to host our data closer to our users in Sweden.
+
+Our first versions ran a real PostgreSQL server for every branch. Copying the data was quick, but each branch was one more server to start and keep running. So we wrote an engine where one server holds all the branches.
 
 ## How is it that fast?
 
