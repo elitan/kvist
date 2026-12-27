@@ -128,8 +128,26 @@ const JOINS: &[(&str, &[&str])] = &[
         "LEFT JOIN (SELECT u_id, count(*) AS c FROM o GROUP BY u_id) s ON s.u_id = o.u_id",
         &["s.c > 5"],
     ),
+    // Without a join, a subquery decides which rows are left.
+    ("", SUBQUERIES),
+    ("", SUBQUERIES),
+    ("", SUBQUERIES),
     ("RIGHT JOIN u ON u.id = o.u_id", &["u.n = 2"]),
     ("FULL JOIN u ON u.id = o.u_id", &["u.n = 2"]),
+];
+
+const SUBQUERIES: &[&str] = &[
+    "EXISTS (SELECT 1 FROM t WHERE t.o_id = o.id)",
+    "EXISTS (SELECT 1 FROM t WHERE t.o_id = o.id AND t.tag = 9)",
+    "NOT EXISTS (SELECT 1 FROM t WHERE t.o_id = o.id)",
+    "EXISTS (SELECT 1 FROM u WHERE u.id = o.u_id AND u.n = 2)",
+    "EXISTS (SELECT 1 FROM o p WHERE p.parent = o.id)",
+    "EXISTS (SELECT 1 FROM u WHERE u.n > o.org)",
+    "o.u_id IN (SELECT u.id FROM u WHERE u.n < 3)",
+    "o.u_id IN (SELECT u.id FROM u WHERE u.id = 7)",
+    "o.u_id NOT IN (SELECT u.id FROM u WHERE u.n = 1)",
+    "o.org IN (SELECT t.tag FROM t WHERE t.o_id = o.id)",
+    "(SELECT count(*) FROM t WHERE t.o_id = o.id) > 1",
 ];
 
 const CONDITIONS: &[&str] = &[
@@ -156,7 +174,7 @@ const CONDITIONS: &[&str] = &[
 fn random_query(rng: &mut Rng) -> [String; 2] {
     let (join, conditions) = JOINS[rng.below(JOINS.len())];
     let mut filter = Vec::new();
-    if join.starts_with(',') || rng.one_in(4) {
+    if join.is_empty() || join.starts_with(',') || rng.one_in(4) {
         filter.push(rng.pick(conditions));
     }
     while rng.one_in(2) {
@@ -476,11 +494,41 @@ fn errors_are_those_of_the_whole_join() {
             "ok",
         ),
         (
+            "SELECT o.id FROM orders o WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = o.user_id AND 1 / (o.id - 9) = 0) ORDER BY o.at DESC LIMIT 5",
+            "ok",
+        ),
+        (
             "SELECT o.none FROM orders o LEFT JOIN users u ON u.id = o.user_id ORDER BY o.at DESC LIMIT 5",
             "42703",
         ),
     ] {
         assert_eq!(code(&mut s, sql), want, "{sql}");
+    }
+}
+
+#[test]
+fn explain_shows_the_walk_before_a_subquery() {
+    let mut s = sess(&store());
+    feed(&mut s);
+    let walk = "IndexRangeScan on orders using orders_at (LIMIT pushdown=20, backward)";
+    let scan = "SeqScan on orders (CoW B+Tree cursor scan)";
+    let of_user = "SELECT 1 FROM users u WHERE u.id = o.user_id";
+    for (filter, order, plan) in [
+        (format!("EXISTS ({of_user})"), "o.at DESC", walk),
+        (format!("NOT EXISTS ({of_user})"), "o.at DESC", walk),
+        (format!("EXISTS ({of_user})"), "o.user_id", scan),
+        (
+            format!("EXISTS ({of_user} AND random() >= 0)"),
+            "o.at DESC",
+            scan,
+        ),
+        // It may find the keys of the rows.
+        ("o.id IN (SELECT id FROM users)".into(), "o.at DESC", scan),
+    ] {
+        let sql =
+            format!("EXPLAIN SELECT o.id FROM orders o WHERE {filter} ORDER BY {order} LIMIT 20");
+        let lines = q(&mut s, &sql);
+        assert!(lines.contains(plan), "{sql}: {lines}");
     }
 }
 
@@ -513,7 +561,8 @@ fn a_change_to_the_first_page_is_a_conflict() {
     let feed =
         "SELECT * FROM orders o LEFT JOIN users u ON u.id = o.user_id ORDER BY o.at DESC LIMIT 20";
     let inner = "SELECT * FROM orders o JOIN users u ON u.id = o.user_id WHERE u.id <> 299 ORDER BY o.at DESC LIMIT 20";
-    for sql in [feed, inner] {
+    let exists = "SELECT * FROM orders o WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = o.user_id) ORDER BY o.at DESC LIMIT 20";
+    for sql in [feed, inner, exists] {
         for (write, expected) in [
             (
                 "INSERT INTO orders VALUES (9999, 1, 1, '2025-12-31')",

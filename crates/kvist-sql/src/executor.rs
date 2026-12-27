@@ -6796,20 +6796,26 @@ impl Session {
                     }
                 }
             } else {
-                self.scan_table_factor(
-                    &sel.from[0],
-                    used,
-                    if can_use_where_hint {
-                        sel.where_clause.as_ref()
-                    } else {
-                        None
-                    },
-                    order_by,
-                    limit_hint,
-                    params,
-                    ctes,
-                    offer.filter(|_| sel.joins.is_empty()),
-                )?
+                let mode = match first.is_sorted {
+                    true => ScanMode::TableOrder,
+                    false => ScanMode::Any,
+                };
+                self.scan_in_mode(mode, || {
+                    self.scan_table_factor(
+                        &sel.from[0],
+                        used,
+                        if can_use_where_hint {
+                            sel.where_clause.as_ref()
+                        } else {
+                            None
+                        },
+                        order_by,
+                        limit_hint,
+                        params,
+                        ctes,
+                        offer.filter(|_| sel.joins.is_empty()),
+                    )
+                })?
             };
             // The first table of a join has only seen the conditions that need no other table.
             if self.where_done.take() && sel.joins.is_empty() {

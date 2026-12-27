@@ -1,4 +1,5 @@
-//! `ORDER BY` and `LIMIT` above a join: join only the first rows of the first table.
+//! `ORDER BY` and `LIMIT` above a join, or above a subquery in `WHERE`: join or check only the first
+//! rows of the first table.
 //!
 //! If `ORDER BY` starts with columns of the first table that an index has in order, its first rows
 //! are joined alone. Those after them can only add rows to the end of the result. If too few rows are
@@ -111,10 +112,13 @@ impl Session {
         let Some(first) = self.sorted_first_table(sel, ctes, order_by, limit)? else {
             return Ok(Tried::Not { is_sorted: false });
         };
-        let run = || match self.plan_ordered_join(sel, first, params, ctes, order_by, limit)? {
-            Some(join) => self.try_first_rows(sel, &join, params, ctes, order_by, limit),
-            None => Ok(None),
-        };
+        let run =
+            || match self.plan_ordered_join(sel, first.clone(), params, ctes, order_by, limit)? {
+                Some(join) if !self.finds_by_list(sel, &first, params, ctes)? => {
+                    self.try_first_rows(sel, &join, params, ctes, order_by, limit)
+                }
+                _ => Ok(None),
+            };
         // It may be an error of a row that a join leaves out in the usual way.
         let res = run().or_else(|e| match &e.sqlstate()[..2] {
             // Out of resources, or the statement has to run again.
@@ -131,8 +135,8 @@ impl Session {
         })
     }
 
-    /// The first table of a join and how its columns are qualified, if `ORDER BY` starts with one of
-    /// them and there is a limit.
+    /// The first table of a join, or the only one if `WHERE` has a subquery, and how its columns are
+    /// qualified. Only if `ORDER BY` starts with one of them and there is a limit.
     fn sorted_first_table<'a>(
         &self,
         sel: &'a SelectStmt,
@@ -140,15 +144,38 @@ impl Session {
         order_by: &[OrderByExpr],
         limit: Option<usize>,
     ) -> SqlResult<Option<(&'a str, Arc<TableSchema>)>> {
-        let Some(key) = order_by.first().filter(|_| !sel.joins.is_empty()) else {
+        let Some(key) = order_by.first() else {
             return Ok(None);
         };
-        if rows_limit(sel, limit).is_none() {
+        // Without either, the scan of the table can stop by itself.
+        let drops_rows_later = !sel.joins.is_empty()
+            || sel.from.len() == 1 && sel.where_clause.as_ref().is_some_and(has_real_subquery);
+        if !drops_rows_later || rows_limit(sel, limit).is_none() {
             return Ok(None);
         }
         let alias = alias_of(&sel.from[0]);
         let first = self.plain_table(&sel.from[0], ctes)?;
         Ok(first.filter(|(_, t)| extract_col_for_scan(&key.expr, t, alias).is_some()))
+    }
+
+    /// Does the usual way look up the rows of its only table by the result of an `IN (SELECT ..)`?
+    fn finds_by_list(
+        &self,
+        sel: &SelectStmt,
+        (qual, table): &(&str, Arc<TableSchema>),
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<bool> {
+        let Some(wc) = sel.where_clause.as_ref().filter(|_| has_list(sel)) else {
+            return Ok(false);
+        };
+        if !self.outer().is_empty() {
+            return Ok(false);
+        }
+        let (names, types) = (column_bindings(table, qual), column_types(table));
+        let wc = self.resolve_condition(wc, "WHERE", &names, &types, ctes)?;
+        let known = self.plan_known_keys((table, qual), Some(&wc), None, params, ctes)?;
+        Ok(known.is_some())
     }
 
     #[allow(clippy::type_complexity)]
@@ -283,11 +310,11 @@ impl Session {
         let used = vec![false; conjuncts.len()];
         let early = self.early_where(sel, &conjuncts, &self.outer(), params, ctes);
         let names = column_bindings(&table, qual);
+        let types = column_types(&table);
         let on_first: Vec<&Expr> = early.on_last(&names, names.len(), &used).collect();
         let keeps_rows = on_first.len() == conjuncts.len()
             && sel.joins.iter().all(|j| j.join_type == JoinType::Left);
         let condition = on_first.into_iter().cloned().fold(None, first_table::and);
-        let types = column_types(&table);
         let bound = match &condition {
             Some(c) => {
                 let c = self.resolve_condition(c, "WHERE", &names, &types, ctes)?;
@@ -400,10 +427,11 @@ impl Session {
         order_by: &[OrderByExpr],
         limit: Option<usize>,
     ) -> SqlResult<Option<String>> {
-        if sel.joins.is_empty() || order_by.is_empty() {
+        let ctes = CteMap::new();
+        // Only running the subquery can tell.
+        if has_list(sel) {
             return Ok(None);
         }
-        let ctes = CteMap::new();
         let Some(first) = self.sorted_first_table(sel, &ctes, order_by, limit)? else {
             return Ok(None);
         };
@@ -412,6 +440,16 @@ impl Session {
         };
         Ok(Some(join.scan.describe()))
     }
+}
+
+/// Does a query on one table have a condition `IN (SELECT ..)`, which may tell the keys of its rows?
+fn has_list(sel: &SelectStmt) -> bool {
+    let mut conjuncts = Vec::new();
+    if let Some(wc) = sel.where_clause.as_ref().filter(|_| sel.joins.is_empty()) {
+        split_and_conjuncts(wc, &mut conjuncts);
+    }
+    let is_list = |c: &&Expr| matches!(c, Expr::InSubquery { negated: false, .. });
+    conjuncts.iter().any(is_list)
 }
 
 fn alias_of(tf: &TableFactor) -> Option<&str> {
@@ -568,6 +606,86 @@ mod tests {
             let (rows, tables) = tries.gave_up;
             assert!((1..=max_rows).contains(&rows), "{sql} read {rows} rows");
             assert_eq!(tables.len(), scans, "{sql} scanned {tables:?}");
+        }
+    }
+
+    /// Rows that have to pass a subquery in `WHERE` are tried in the same way.
+    #[test]
+    fn a_subquery_runs_for_a_few_rows() {
+        let mut s = session(
+            "CREATE TABLE orders (id INT8 PRIMARY KEY, at INT8);
+             CREATE TABLE tags (order_id INT8, tag INT, PRIMARY KEY (order_id, tag));
+             CREATE TABLE notes (order_id INT8, kind INT);
+             INSERT INTO orders SELECT i, i FROM generate_series(1, 20000) i;
+             INSERT INTO tags SELECT i, 1 FROM generate_series(10, 20000, 10) i;
+             INSERT INTO tags SELECT i, 7 FROM generate_series(1, 100) i;
+             INSERT INTO notes SELECT i, i % 2 FROM generate_series(1, 20000) i;
+             CREATE INDEX ON orders (at)",
+        );
+        let mut read = |filter: &str, limit: usize| {
+            let sql =
+                format!("SELECT * FROM orders o WHERE {filter} ORDER BY o.at DESC LIMIT {limit}");
+            let tries = run(&mut s, &sql);
+            let (rows, tables) = subquery::READS.take();
+            let (tried_rows, tried_tables) = tries.gave_up;
+            (
+                tries.joined,
+                rows + tried_rows,
+                tables.len() + tried_tables.len(),
+            )
+        };
+        let of_order = "WHERE t.order_id = o.id";
+        for (filter, joined, max_rows) in [
+            (
+                format!("EXISTS (SELECT 1 FROM tags t {of_order})"),
+                &[20, 301][..],
+                1_000,
+            ),
+            (
+                format!("NOT EXISTS (SELECT 1 FROM tags t {of_order} AND t.tag = 7)"),
+                &[20],
+                100,
+            ),
+            (
+                format!("(SELECT count(*) FROM tags t {of_order}) = 0"),
+                &[20, 34],
+                200,
+            ),
+            // None of the last ones has it.
+            (
+                format!("EXISTS (SELECT 1 FROM tags t {of_order} AND t.tag = 7)"),
+                &[20, 160],
+                usize::MAX,
+            ),
+        ] {
+            let (tried, rows, _) = read(&filter, 20);
+            assert_eq!(tried, joined, "{filter}");
+            assert!(rows <= max_rows, "{filter} read {rows} rows");
+        }
+        // No index finds the notes. What the tries learned about them is not read again.
+        for (kind, joined) in [(1, &[20, 61][..]), (3, &[20, 160])] {
+            let filter = format!(
+                "EXISTS (SELECT 1 FROM notes n WHERE n.order_id = o.id AND n.kind = {kind})"
+            );
+            let (tried, _, scans) = read(&filter, 20);
+            assert_eq!(tried, joined, "{filter}");
+            let (tried, _, usual) = read(&filter, 1_000_000);
+            assert!(tried.is_empty());
+            // One is for the orders.
+            assert!(scans <= usual, "{filter}: {scans} scans, not {usual}");
+        }
+        // The list of `IN` is made once, whoever needs it first.
+        for (list, joined, max_scans) in [
+            // It is short, so its values find the orders.
+            ("order_id FROM notes WHERE order_id < 10", &[][..], 1),
+            // It is too long for that, and the first try is enough.
+            ("order_id FROM notes", &[20], 1),
+            // Nothing matches, so the orders are scanned too.
+            ("order_id + 100000 FROM notes", &[20, 160], 2),
+        ] {
+            let (tried, _, scans) = read(&format!("o.id IN (SELECT {list})"), 20);
+            assert_eq!(tried, joined, "{list}");
+            assert_eq!(scans, max_scans, "{list}");
         }
     }
 }
