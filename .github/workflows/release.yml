@@ -121,7 +121,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.validate-tag.outputs.tag }}
         run: |
-          (cd release-assets && LC_ALL=C sha256sum *.tar.gz > SHA256SUMS.txt)
+          (cd release-assets && LC_ALL=C sha256sum -- *.tar.gz > SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
           sh scripts/render-homebrew-formula.sh \
             "$RELEASE_TAG" \
