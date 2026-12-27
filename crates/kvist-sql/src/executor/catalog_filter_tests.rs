@@ -361,6 +361,13 @@ impl Generator {
             false => format!("{} {alias}", table.0),
         };
         let mut from = named(&tables[0]);
+        if n > 1 && self.rng.random_bool(0.2) {
+            let (alias, table) = (tables[0].0.clone(), tables[0].1);
+            if !alias.contains('.') {
+                let condition = self.condition(("x", &table), 0);
+                from = format!("(SELECT * FROM {} x WHERE {condition}) {alias}", table.0);
+            }
+        }
         let mut wheres = Vec::new();
         for i in 1..n {
             let (alias, table) = &tables[i];
@@ -616,6 +623,8 @@ fn foreign_keys_of_one_table_are_found_from_its_name() {
         "SELECT conname, pg_get_constraintdef(c.oid) FROM pg_constraint c JOIN pg_class t ON c.conrelid = t.oid WHERE c.contype = 'c' AND t.relname = 't7'",
         "SELECT a.attname FROM pg_attribute a JOIN pg_class t ON a.attrelid = t.oid WHERE a.attname = 'n' AND 't7' = t.relname",
         "SELECT a1.attname, c2.relname, a2.attname, con.confdeltype FROM pg_constraint con LEFT JOIN pg_class c1 ON con.conrelid = c1.oid LEFT JOIN pg_class c2 ON con.confrelid = c2.oid LEFT JOIN pg_attribute a1 ON c1.oid = a1.attrelid AND a1.attnum = con.conkey[1] LEFT JOIN pg_attribute a2 ON c2.oid = a2.attrelid AND a2.attnum = con.confkey[1] WHERE c1.relname = 't7' AND con.contype = 'f' AND c1.relnamespace = c2.relnamespace AND pg_catalog.pg_table_is_visible(c1.oid)",
+        "SELECT a.attname FROM (SELECT indrelid, indkey, generate_subscripts(indkey, 1) idx FROM pg_index WHERE indrelid = 'p'::regclass AND indisprimary) i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[i.idx] ORDER BY i.idx",
+        "SELECT x.oid, a.attname FROM (SELECT oid FROM pg_class WHERE relname = 't7') x LEFT JOIN pg_attribute a ON x.oid = a.attrelid",
         "SELECT c.conname FROM pg_constraint c LEFT JOIN pg_class t ON c.conrelid = t.oid LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attrelid = c.conrelid WHERE a.attname = 'n' AND a.attrelid = 't7'::regclass",
     ] {
         let n = decoded(&mut s, sql);
