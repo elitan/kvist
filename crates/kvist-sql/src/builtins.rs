@@ -19,7 +19,7 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     jsonb_build_object jsonb_each jsonb_each_text jsonb_extract_path jsonb_extract_path_text jsonb_object_keys jsonb_path_query jsonb_path_query_array jsonb_path_query_first jsonb_set jsonb_strip_nulls
     jsonb_typeof kvist_branch kvist_current_commit kvist_last_commit kvist_register_read_set
     kvist_unregister_read_set kvist_unregister_read_sets_by_prefix lag last_value lastval lead least
-    left length log lower ltrim md5 nextval normalize now nth_value ntile nullif num_nonnulls num_nulls
+    left length log lower lpad ltrim md5 nextval normalize now nth_value ntile nullif num_nonnulls num_nulls
     obj_description octet_length overlay
     percent_rank pg_advisory_lock pg_advisory_unlock pg_advisory_unlock_all pg_advisory_xact_lock
     pg_backend_pid pg_collation_is_visible pg_current_wal_lsn pg_current_xact_id pg_database_size
@@ -30,8 +30,8 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     pg_partition_ancestors pg_partition_tree pg_postmaster_start_time pg_relation_is_publishable pg_relation_size
     pg_sequence_last_value pg_size_pretty pg_table_is_visible pg_table_size pg_total_relation_size
     pg_trigger_depth pg_try_advisory_lock pg_try_advisory_xact_lock pg_type_is_visible pg_typeof position pow power
-    quote_ident quote_literal quote_nullable random rank regexp_match regexp_matches regexp_replace regexp_split_to_array regexp_split_to_table replace right round row row_number
-    row_to_json rrf_score rtrim session_user set_byte set_config set_limit setval shobj_description split_part sqrt starts_with
+    quote_ident quote_literal quote_nullable random rank regexp_match regexp_matches regexp_replace regexp_split_to_array regexp_split_to_table repeat replace right round row row_number
+    row_to_json rpad rrf_score rtrim session_user set_byte set_config set_limit setval shobj_description split_part sqrt starts_with
     statement_timestamp string_to_array string_to_table strpos substr substring timezone to_json to_jsonb
     transaction_timestamp trim trunc txid_current unnest upper uuid_generate_v4 uuidv7 version"
         .split_whitespace()

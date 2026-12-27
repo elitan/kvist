@@ -29,10 +29,12 @@ impl Session {
         early: Option<&EarlyWhere<'_>>,
         columns: Option<&UsedNames<'_>>,
         filter: Option<(&[&Expr], &mut [bool])>,
+        // If any rows will do, this many are enough.
+        limit: Option<usize>,
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Relation> {
-        if let Some(early) = early
+        if let Some(early) = early.filter(|_| limit.is_none())
             && let Some(rel) = self.scan_joined_keys(left, join, early, columns, ctes)?
         {
             return Ok(rel);
@@ -44,7 +46,7 @@ impl Session {
         {
             return Ok(rel);
         }
-        self.scan_table_factor(right, columns, None, &[], None, params, ctes, None)
+        self.scan_table_factor(right, columns, None, &[], limit, params, ctes, None)
     }
 
     /// Read only the rows on the right side of `join` that can match those of the tables in `left`.

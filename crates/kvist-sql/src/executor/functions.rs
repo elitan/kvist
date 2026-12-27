@@ -1455,23 +1455,26 @@ impl Session {
         })
     }
 
-    /// `condition` as the planner needs it to find an index on what functions give for a row: with
-    /// the schemas of those functions, like in the index.
+    /// `condition` as the planner needs it to find an index: with computed constants, and with the
+    /// schemas of functions, like in an index on what they give for a row. `limited` is for
+    /// [`Self::fold_constants`].
     #[inline(never)]
     pub(super) fn condition_for_indexes<'e>(
         &self,
         (table, name): (&TableSchema, &str),
         condition: &'e Expr,
+        params: &[Value],
     ) -> Cow<'e, Expr> {
+        let condition = self.fold_constants(condition, params);
         let has_index = (table.indexes.iter()).any(|i| i.expressions.iter().any(has_user_call));
-        if !has_index || !has_user_call(condition) {
-            return Cow::Borrowed(condition);
+        if !has_index || !has_user_call(&condition) {
+            return condition;
         }
-        let mut qualified = condition.clone();
+        let mut qualified = condition.clone().into_owned();
         // Columns of other tables may tell which function is meant. An index can't help then.
         match self.qualify_functions((table, name), &mut qualified) {
             Ok(()) => Cow::Owned(qualified),
-            Err(_) => Cow::Borrowed(condition),
+            Err(_) => condition,
         }
     }
 
@@ -2207,7 +2210,8 @@ impl Session {
             .map(|row| arguments.iter().map(|&i| row[i].clone()).collect())
             .collect();
         let items = self.resolve_items(&calls.items, &names, &types, ctes)?;
-        let (columns, values) = self.project_rows(&items, &names, &types, &rows, params, ctes)?;
+        let (columns, values) =
+            self.project_rows(&items, &names, &types, &rows, None, params, ctes)?;
         for (&i, column) in places.iter().zip(columns) {
             result.columns[i] = column;
         }
