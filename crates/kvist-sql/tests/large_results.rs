@@ -975,7 +975,7 @@ fn a_subquery_has_the_snapshot_of_the_rows() {
     run(
         &mut s,
         "CREATE TABLE t (id INT PRIMARY KEY, n INT); CREATE INDEX t_n ON t (n);
-         INSERT INTO t SELECT i, i FROM generate_series(1, 50) i",
+         INSERT INTO t SELECT i, i FROM generate_series(1, 500) i",
     );
     for (i, sql) in [
         "SELECT id FROM t WHERE n >= (SELECT min(n) FROM t)",
@@ -997,17 +997,17 @@ fn a_subquery_has_the_snapshot_of_the_rows() {
                 "UPDATE t SET n = n + 100; DELETE FROM t WHERE id > 25",
             );
             let rest = all_rows(&s, &mut stream).unwrap();
-            assert_eq!(first.rows.len() + rest.len(), 50, "{i} {begin}");
+            assert_eq!(first.rows.len() + rest.len(), 500, "{i} {begin}");
             drop(running);
             run(
                 &mut other,
-                "DELETE FROM t; INSERT INTO t SELECT i, i FROM generate_series(1, 50) i",
+                "DELETE FROM t; INSERT INTO t SELECT i, i FROM generate_series(1, 500) i",
             );
             if !begin.is_empty() {
                 // Its own changes count, for the subquery and for the rows.
                 run(&mut s, "ROLLBACK; BEGIN; UPDATE t SET n = -n WHERE id < 10");
                 let (result, _) = in_parts(&mut s, &stmt, &[]);
-                assert_eq!(result.unwrap().1.len(), 50, "{sql}");
+                assert_eq!(result.unwrap().1.len(), 500, "{sql}");
                 run(&mut s, "ROLLBACK");
             }
         }

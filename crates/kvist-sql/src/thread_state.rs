@@ -35,6 +35,7 @@ mod tests {
     /// uses, and what tests set or count. One name per line, so that two changes rarely conflict.
     #[rustfmt::skip]
     const OWN: &[&str] = &[
+        "ASKED",
         "BUDGET",
         "CACHE",
         "COPIED_VALUES",

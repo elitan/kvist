@@ -18,6 +18,9 @@ use crate::planner::collect_predicates;
 /// Finding a row through an index costs about as much as this many rows of a scan with a compiled
 /// condition on one core.
 const SCANNED_ROWS_PER_VALUE_LOOKUP: u64 = 16;
+/// Up to this many, compiling a condition again takes longer than checking them. This is also how many
+/// of the first and the last rows tell whether a subquery is needed.
+pub(super) const FEW_ROWS: usize = 100;
 
 /// The table that a condition is for.
 #[derive(Clone, Copy)]
@@ -144,7 +147,11 @@ impl Session {
         if may_have_no_rows(&conjuncts, planning.env) {
             return Ok(None);
         }
-        if rough_table_size(planning, target.table)? == 0 {
+        let size = rough_table_size(planning, target.table)?;
+        if size <= FEW_ROWS as u64 {
+            values.clear();
+        }
+        if size == 0 || values.is_empty() && !has_operand(condition, target) {
             return Ok(None);
         }
         let own = self.condition_for_indexes((table, qual), condition, planning.env.params);
@@ -281,7 +288,6 @@ impl Session {
         target: Target<'_>,
         conditions: &[Cow<'_, Expr>],
     ) -> SqlResult<bool> {
-        const ROWS: usize = 100;
         if conditions.is_empty() {
             return Ok(true);
         }
@@ -308,8 +314,8 @@ impl Session {
         let (start, end) = (Some(&start[..]), end.as_deref());
         for backwards in [false, true] {
             let rows = match backwards {
-                false => view.kv_range_limit(start, end, Some(ROWS))?,
-                true => view.kv_range_rev_limit(start, end, ROWS)?,
+                false => view.kv_range_limit(start, end, Some(FEW_ROWS))?,
+                true => view.kv_range_rev_limit(start, end, FEW_ROWS)?,
             };
             for (_, raw) in &rows {
                 planning.interrupt.tick()?;
@@ -329,7 +335,7 @@ impl Session {
                     Err(e) => return self.if_retry_may_help(e).map(|()| false),
                 }
             }
-            if rows.len() < ROWS {
+            if rows.len() < FEW_ROWS {
                 break;
             }
         }
@@ -358,6 +364,8 @@ impl Session {
     /// The value of a subquery that has run, if it is the same for every row. `None` if it has several
     /// rows or columns: whoever needs it reports that.
     pub(super) fn known_value(&self, q: &Query) -> Option<Value> {
+        #[cfg(test)]
+        ASKED.set(ASKED.get() + 1);
         let result = self.known_result(q)?;
         (result.columns.len() == 1 && result.rows.len() <= 1)
             .then(|| result.rows.first().map_or(Value::Null, |r| r[0].clone()))
@@ -829,6 +837,8 @@ fn may_use_clock(session: &Session, query: &Query) -> bool {
 thread_local! {
     /// How often a condition was checked for a row without being compiled.
     pub(super) static INTERPRETED: Cell<usize> = const { Cell::new(0) };
+    /// How often [`Session::known_value`] looked for a value.
+    static ASKED: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -975,6 +985,64 @@ mod tests {
             assert_eq!(res[0].rows[0][0], Value::Int64(500), "{sql}");
             // Both conditions in one go for the rows up to there.
             assert!(INTERPRETED.get() <= 501, "{}: {sql}", INTERPRETED.get());
+        }
+    }
+
+    /// Rows that an earlier condition rejects cost nothing more, and never run the subquery.
+    #[test]
+    fn rejected_rows_do_not_ask_for_a_value() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT);
+             INSERT INTO t SELECT g, g FROM generate_series(1, 3000) g",
+        )
+        .unwrap();
+        for (condition, want) in [
+            ("v < 0 AND v + 1 > (SELECT 1 / 0)", 0),
+            ("v < 0 AND v + 1 > (SELECT max(id) FROM t)", 0),
+            // The first row in the middle runs it, and then it is a constant.
+            (
+                "v BETWEEN 1000 AND 1009 AND v + 1 > (SELECT min(id) FROM t)",
+                10,
+            ),
+        ] {
+            ASKED.set(0);
+            let sql = format!("SELECT * FROM t WHERE {condition}");
+            let res = s.execute_sql(&sql).unwrap();
+            assert_eq!(res[0].rows.len(), want, "{sql}");
+            assert!(ASKED.get() < 50, "{}: {sql}", ASKED.get());
+        }
+    }
+
+    /// Asking for the last rows must not read all of the table.
+    #[test]
+    fn the_last_rows_are_read_alone() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT);
+             INSERT INTO t SELECT g, g FROM generate_series(1, 3000) g;
+             BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 1 FROM t WHERE id = 1",
+        )
+        .unwrap();
+        let table = s.require_table(None, "t").unwrap();
+        s.tx.as_ref().unwrap().read_ranges.take();
+        let start = row_prefix(table.id);
+        let end = next_prefix(&start);
+        let (start, end) = (Some(&start[..]), end.as_deref());
+        let view = s.base_view().unwrap();
+        let columns = Columns::new(table.id, vec![true, false]);
+        let last = view.kv_range_rev_limit(start, end, 2).unwrap();
+        let with_columns = (view.kv_range_rev_columns(start, end, 2, &columns)).unwrap();
+        let keys = |rows: Vec<(Vec<u8>, _)>| rows.into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+        let want: Vec<_> = [3000, 2999]
+            .map(|id| encode_row_key(table.id, &[Value::Int64(id)]))
+            .into();
+        assert_eq!(keys(last), want);
+        assert_eq!(keys(with_columns), want);
+        let ranges = s.tx.as_ref().unwrap().read_ranges.take();
+        assert_eq!(ranges.len(), 2);
+        for (from, _) in ranges {
+            assert!(from.unwrap().ends_with(&want[1]));
         }
     }
 
