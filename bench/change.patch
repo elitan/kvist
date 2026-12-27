@@ -1,18 +1,18 @@
 diff --git a/crates/kvist-sql/src/executor.rs b/crates/kvist-sql/src/executor.rs
-index 6a0d81344..c49189d9f 100644
+index 05c2be1e9..9a1a1820e 100644
 --- a/crates/kvist-sql/src/executor.rs
 +++ b/crates/kvist-sql/src/executor.rs
-@@ -103,6 +103,9 @@ mod netting_tests;
+@@ -104,6 +104,9 @@ mod netting_tests;
  mod next_table;
  mod ordered;
  mod ordered_join;
 +#[cfg(test)]
 +mod outer_join_tests;
 +mod outer_joins;
+ mod parallel_filter;
  mod procedures;
  #[cfg(test)]
- mod relation_name_tests;
-@@ -1269,6 +1272,8 @@ pub struct Session {
+@@ -1298,6 +1301,8 @@ pub struct Session {
      as_written: Cell<bool>,
      /// The joins in the view or subquery that runs next must keep the order of their first table.
      keep_table_order: Cell<bool>,
@@ -21,7 +21,7 @@ index 6a0d81344..c49189d9f 100644
      /// Those that the running search for enums has seen. Without this, views that name each other
      /// several times would take exponential time.
      enums_of_views: RefCell<Option<enums::EnumsOfViews>>,
-@@ -1503,6 +1508,7 @@ impl Session {
+@@ -1530,6 +1535,7 @@ impl Session {
              visited_views: RefCell::default(),
              as_written: Cell::new(false),
              keep_table_order: Cell::new(false),
@@ -29,7 +29,7 @@ index 6a0d81344..c49189d9f 100644
              enums_of_views: RefCell::default(),
              index_use: Cell::default(),
              subqueries: RefCell::default(),
-@@ -6005,6 +6011,10 @@ impl Session {
+@@ -6089,6 +6095,10 @@ impl Session {
                  Ok((cols, rows))
              }
              SetExpr::Select(sel) => {
@@ -40,7 +40,7 @@ index 6a0d81344..c49189d9f 100644
                  let in_order = self.keep_table_order.take();
                  if let Some(found) =
                      self.exec_merged(sel, params, ctes, order_by, limit_hint, in_order)?
-@@ -10210,7 +10220,10 @@ impl Session {
+@@ -10387,7 +10397,10 @@ impl Session {
                      merge: &|sel, order_by, limit| {
                          self.explain_merged(sel, params, order_by, limit)
                      },
@@ -52,7 +52,7 @@ index 6a0d81344..c49189d9f 100644
                      depth: Cell::new(0),
                  };
                  let env = RowEnv::empty(params, &self.branch);
-@@ -10222,7 +10235,8 @@ impl Session {
+@@ -10399,7 +10412,8 @@ impl Session {
                          max_lookup_cost: u64::MAX,
                          known_rows: &[],
                      };
@@ -63,7 +63,7 @@ index 6a0d81344..c49189d9f 100644
                          lines.push("Subquery (runs first, for a key or a bound)".into());
                      }
 diff --git a/crates/kvist-sql/src/executor/derived.rs b/crates/kvist-sql/src/executor/derived.rs
-index 631d84f9f..7b7ccb214 100644
+index 11facfe06..c04c56864 100644
 --- a/crates/kvist-sql/src/executor/derived.rs
 +++ b/crates/kvist-sql/src/executor/derived.rs
 @@ -110,7 +110,7 @@ impl<'a> Purity<'a> {
@@ -76,10 +76,10 @@ index 631d84f9f..7b7ccb214 100644
      }
  
 diff --git a/crates/kvist-sql/src/executor/functions.rs b/crates/kvist-sql/src/executor/functions.rs
-index 6e0882df7..91772c69d 100644
+index 6f24586d0..01ad2884e 100644
 --- a/crates/kvist-sql/src/executor/functions.rs
 +++ b/crates/kvist-sql/src/executor/functions.rs
-@@ -3319,6 +3319,7 @@ impl Session {
+@@ -3333,6 +3333,7 @@ impl Session {
              view_depth: self.view_depth.clone(),
              as_written: Cell::new(false),
              keep_table_order: Cell::new(false),
@@ -1408,10 +1408,10 @@ index 16a7e6b7a..b27576f5e 100644
          if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
              entry.exists = state;
 diff --git a/crates/kvist-sql/src/thread_state.rs b/crates/kvist-sql/src/thread_state.rs
-index 4196b5fc3..677068ad7 100644
+index e4331c6eb..3730e98de 100644
 --- a/crates/kvist-sql/src/thread_state.rs
 +++ b/crates/kvist-sql/src/thread_state.rs
-@@ -37,6 +37,7 @@ mod tests {
+@@ -43,6 +43,7 @@ mod tests {
          "DECODE_ALL",
          "FOLDED",
          "FOUND",
