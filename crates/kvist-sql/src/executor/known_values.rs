@@ -9,6 +9,7 @@ use serde_json::Value as Json;
 use super::constants::{fixed_value, is_clock, is_constant, uses_clock};
 use super::joined_table::same_kind;
 use super::ordered::alternatives;
+use super::stream::{holds, mark_columns};
 use super::*;
 use crate::eval::eval_binary;
 use crate::key_lookup::is_in_lookup_key;
@@ -134,7 +135,7 @@ impl Session {
         split_and_conjuncts(condition, &mut conjuncts);
         let mut values = Vec::new();
         if run {
-            (conjuncts.iter()).for_each(|c| collect_values(c, &mut values));
+            (conjuncts.iter()).for_each(|c| collect_values(c, false, &mut values));
         }
         if values.is_empty() && !has_operand(condition, target) {
             return Ok(None);
@@ -169,9 +170,11 @@ impl Session {
             false => None,
         };
         if is_scan && !values.is_empty() {
-            let known = known.as_ref().unwrap_or(condition);
-            if let Some(filled) = self.with_values_for_scan(planning, target, known, &own, ctes)? {
-                return Ok(Some(filled));
+            let (now, has_values) = (known.as_ref().unwrap_or(condition), known.is_some());
+            let filled =
+                self.with_values_for_scan(planning, target, now, has_values, &own, ctes)?;
+            if filled.is_some() {
+                return Ok(filled);
             }
         }
         if known.is_none() {
@@ -187,20 +190,20 @@ impl Session {
         Ok(known)
     }
 
-    /// `condition` with the values of all subqueries that each row is compared with, if the whole table
-    /// is read. The scan can then check it by itself. `own` is the plan without any values.
+    /// `condition` with the values of subqueries that rows are compared with, if the whole table is
+    /// read. The scan can then check it by itself. `own` is the plan without any values, and also that
+    /// for `condition` unless it `has_values`.
     fn with_values_for_scan(
         &self,
         planning: &Planning<'_>,
         target: Target<'_>,
         condition: &Expr,
+        has_values: bool,
         own: &ScanPlan,
         ctes: &CteMap,
     ) -> SqlResult<Option<Expr>> {
-        let mut values = Vec::new();
-        collect_values(condition, &mut values);
         // A live query notes what it reads row by row anyway.
-        if values.is_empty() || self.is_tracking_reads() {
+        if self.is_tracking_reads() {
             return Ok(None);
         }
         let plan = |condition: &Expr| {
@@ -209,43 +212,155 @@ impl Session {
             let condition = self.condition_for_indexes((table, name), condition, params);
             plan_table_scan(planning, table, target.alias, Some(&condition), &[], None)
         };
-        let Ok(before) = plan(condition) else {
-            return Ok(None);
-        };
         let is_scan = |plan: &ScanPlan| matches!(plan, ScanPlan::SeqScan { .. });
-        if !is_scan(&before) && self.is_worth_values(planning, target.table, &before, own)? {
+        let by_key = match has_values {
+            true => match plan(condition) {
+                Ok(plan) => Some(plan).filter(|plan| !is_scan(plan)),
+                Err(_) => return Ok(None),
+            },
+            false => None,
+        };
+        if let Some(by_key) = &by_key
+            && self.is_worth_values(planning, target.table, by_key, own)?
+        {
             return Ok(None);
         }
         // Not for each row of an enclosing query again.
         if self.outer().is_empty() {
+            self.run_needed_subqueries(planning, target, condition, ctes)?;
+        }
+        let Cow::Owned(filled) = self.with_known_results(condition) else {
+            return Ok(None);
+        };
+        // An index on an expression can have another type than the value.
+        let is_same = plan(&filled).is_ok_and(|plan| match &by_key {
+            None => is_scan(&plan),
+            Some(by_key) => format!("{plan:?}") == format!("{by_key:?}"),
+        });
+        Ok(is_same.then_some(filled))
+    }
+
+    /// Run the subqueries that rows are compared with, up to one that maybe no row needs.
+    fn run_needed_subqueries(
+        &self,
+        planning: &Planning<'_>,
+        target: Target<'_>,
+        condition: &Expr,
+        ctes: &CteMap,
+    ) -> SqlResult<()> {
+        let mut conjuncts = Vec::new();
+        split_and_conjuncts(condition, &mut conjuncts);
+        let (open, mut known): (Vec<_>, Vec<_>) = (conjuncts.into_iter().map(Cow::Borrowed))
+            .partition(|c: &Cow<'_, Expr>| has_real_subquery(c));
+        for conjunct in open {
+            let Cow::Borrowed(conjunct) = conjunct else {
+                continue;
+            };
+            let mut values = Vec::new();
+            collect_values(conjunct, false, &mut values);
+            if values.is_empty() || !self.is_true_for_a_row(planning, target, &known)? {
+                return Ok(());
+            }
             for q in values {
                 self.run_subquery_early(q, planning.env.params, ctes)?;
             }
+            let conjunct = self.with_known_results(conjunct);
+            if has_real_subquery(&conjunct) {
+                return Ok(());
+            }
+            known.push(conjunct);
         }
-        let filled = self.with_known_results(condition);
-        // An index on an expression can have another type than the value.
-        let is_same =
-            plan(&filled).is_ok_and(|after| format!("{after:?}") == format!("{before:?}"));
-        Ok((is_same && matches!(filled, Cow::Owned(_))).then(|| filled.into_owned()))
+        Ok(())
+    }
+
+    /// Is there a row for which `conditions` are true? This looks at a few of the first and the last
+    /// ones, so there may be one if it says no. The table is not empty.
+    fn is_true_for_a_row(
+        &self,
+        planning: &Planning<'_>,
+        target: Target<'_>,
+        conditions: &[Cow<'_, Expr>],
+    ) -> SqlResult<bool> {
+        const ROWS: usize = 100;
+        if conditions.is_empty() {
+            return Ok(true);
+        }
+        if (conditions.iter()).any(|c| contains_subquery(c) || contains_volatile(c)) {
+            return Ok(false);
+        }
+        let Target {
+            table,
+            names,
+            types,
+            ..
+        } = target;
+        let mut used = vec![false; table.columns.len()];
+        let conditions: Vec<Condition<'_>> = (conditions.iter())
+            .map(|c| {
+                mark_columns(c, &names[..used.len()], &mut used);
+                (compile_expr(c, names, planning.env.params), &**c)
+            })
+            .collect();
+        let view = RowColumnsView::new(planning.view, table, Columns::new(table.id, used));
+        let decoder = RowDecoder::new(table);
+        let start = row_prefix(table.id);
+        let end = next_prefix(&start);
+        let (start, end) = (Some(&start[..]), end.as_deref());
+        for backwards in [false, true] {
+            let rows = match backwards {
+                false => view.kv_range_limit(start, end, Some(ROWS))?,
+                true => view.kv_range_rev_limit(start, end, ROWS)?,
+            };
+            for (_, raw) in &rows {
+                planning.interrupt.tick()?;
+                let row = decoder.decode_columns(raw, &view.columns)?;
+                let env = RowEnv {
+                    types,
+                    col_names: names,
+                    ..*planning.env
+                };
+                let holds = (conditions.iter()).try_fold(true, |all, (compiled, c)| {
+                    Ok::<_, SqlError>(all && holds(compiled.as_ref(), c, &row, &env)?)
+                });
+                match holds {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    // The scan reports it.
+                    Err(e) => return self.if_retry_may_help(e).map(|()| false),
+                }
+            }
+            if rows.len() < ROWS {
+                break;
+            }
+        }
+        Ok(false)
     }
 
     /// `condition` with the values of subqueries that have run and give the same for every row, so
     /// that it can be compiled.
     pub(super) fn with_known_results<'e>(&self, condition: &'e Expr) -> Cow<'e, Expr> {
-        let mut condition = Cow::Borrowed(condition);
-        if has_real_subquery(&condition) {
-            for_each_value(condition.to_mut(), &mut |e| {
-                if let Expr::Subquery(q) = e
-                    && let Some(result) = self.known_result(q)
-                    && result.columns.len() == 1
-                    && result.rows.len() <= 1
-                {
-                    let value = result.rows.first().map_or(Value::Null, |r| r[0].clone());
-                    *e = Expr::Literal(value);
-                }
-            });
+        let mut values = Vec::new();
+        collect_values(condition, true, &mut values);
+        if !values.iter().any(|q| self.known_value(q).is_some()) {
+            return Cow::Borrowed(condition);
         }
-        condition
+        let mut condition = condition.clone();
+        for_each_value(&mut condition, &mut |e| {
+            if let Expr::Subquery(q) = e
+                && let Some(value) = self.known_value(q)
+            {
+                *e = Expr::Literal(value);
+            }
+        });
+        Cow::Owned(condition)
+    }
+
+    /// The value of a subquery that has run, if it is the same for every row. `None` if it has several
+    /// rows or columns: whoever needs it reports that.
+    pub(super) fn known_value(&self, q: &Query) -> Option<Value> {
+        let result = self.known_result(q)?;
+        (result.columns.len() == 1 && result.rows.len() <= 1)
+            .then(|| result.rows.first().map_or(Value::Null, |r| r[0].clone()))
     }
 
     /// Is `plan`, which uses values of [`Self::with_known_values`], better than `own`, the plan
@@ -548,27 +663,21 @@ fn is_operand(e: &Expr) -> bool {
     !contains_volatile(&rest)
 }
 
-/// The subqueries that give a value which `condition` needs for each row that gets there. With `OR`,
-/// the other side may be enough.
-fn collect_values<'e>(condition: &'e Expr, out: &mut Vec<&'e Query>) {
+/// The subqueries of `condition` that stand for one value, see [`for_each_value`]. Without `any`, only
+/// those that each row needs which gets there: with `OR`, the other side may be enough.
+pub(super) fn collect_values<'e>(condition: &'e Expr, any: bool, out: &mut Vec<&'e Query>) {
     match condition {
         Expr::Subquery(q) => out.push(q),
         Expr::Binary {
-            left,
-            op: BinaryOp::And,
-            right,
-        } => {
-            collect_values(left, out);
-            collect_values(right, out);
-        }
-        Expr::Binary {
             op: BinaryOp::Or, ..
-        } => {}
+        } if !any => {}
         Expr::Binary { .. }
         | Expr::Unary { .. }
         | Expr::Cast { .. }
         | Expr::IsNull { .. }
-        | Expr::Between { .. } => for_each_child(condition, &mut |e| collect_values(e, out)),
+        | Expr::Between { .. } => {
+            for_each_child(condition, &mut |e| collect_values(e, any, out));
+        }
         _ => {}
     }
 }
@@ -856,6 +965,17 @@ mod tests {
             assert_eq!(res[0].rows[0][0], Value::Int64(want as i64), "{sql}");
             assert_eq!(INTERPRETED.get(), 0, "{sql}");
         }
+        // None of the first and the last rows needs the subquery. The value is there after one has.
+        for what in ["count(*)", "sum(1)"] {
+            INTERPRETED.set(0);
+            let sql = format!(
+                "SELECT {what} FROM t WHERE id + 0 BETWEEN 501 AND 1500 AND v > (SELECT avg(v) FROM t)"
+            );
+            let res = s.execute_sql(&sql).unwrap();
+            assert_eq!(res[0].rows[0][0], Value::Int64(500), "{sql}");
+            // Both conditions in one go for the rows up to there.
+            assert!(INTERPRETED.get() <= 501, "{}: {sql}", INTERPRETED.get());
+        }
     }
 
     /// Not once for the plan and once for `WHERE`, and not for each row of an outer query.
@@ -906,6 +1026,21 @@ mod tests {
             // The rows of `t` may be read each time.
             let n = count(&sql);
             assert!(n < once + 500_000, "{n} instead of {once}: {sql}");
+        }
+        // No row needs it, or only some in the middle.
+        for (condition, may_run) in [
+            ("v = 5 AND a + 1 >", false),
+            ("v = 5 AND v = (SELECT min(id) FROM few) AND a + 1 >", false),
+            ("v = (SELECT 5) AND a + 1 >", false),
+            ("a + 1 > (SELECT 9000) AND v <", false),
+            ("a + 0 = 500 AND a + 1 >", true),
+            ("v = 0 AND a + 1 >", true),
+        ] {
+            for what in ["*", "count(*)"] {
+                let n = count(&format!("SELECT {what} FROM t WHERE {condition} {slow}"));
+                let max = 5_000 + if may_run { once } else { 0 };
+                assert!(n < max, "{n} instead of {once}: {what}, {condition}");
+            }
         }
         // The error is kept too.
         let fails = "(SELECT 1 / (count(*) - 20000)::int FROM (SELECT id, v FROM slow ORDER BY v) x

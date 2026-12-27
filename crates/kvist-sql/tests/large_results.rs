@@ -1014,6 +1014,62 @@ fn a_subquery_has_the_snapshot_of_the_rows() {
     }
 }
 
+/// If a subquery has no value, the first row that needs it reports that, and nobody else.
+#[test]
+fn a_subquery_without_a_value_fails_before_the_first_part() {
+    let _alone = alone(1_000);
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT, v TEXT); CREATE INDEX t_n ON t (n);
+         INSERT INTO t SELECT i, i, 'text ' || i FROM generate_series(1, 500) i;
+         CREATE TABLE none (id INT PRIMARY KEY, n INT, v TEXT);
+         CREATE SEQUENCE q;
+         CREATE FUNCTION f() RETURNS INT LANGUAGE plpgsql AS 'BEGIN RETURN 5; END'",
+    );
+    for (subquery, want) in [
+        ("(SELECT 1 / 0)", Err("22012")),
+        ("(SELECT 1 / (count(*) - 500)::int FROM t)", Err("22012")),
+        ("(SELECT id FROM t)", Err("21000")),
+        (
+            "(SELECT 1 / (x.id - 400) FROM t x WHERE x.id = t.id)",
+            Err("22012"),
+        ),
+        // These have one, but cannot run early.
+        ("(SELECT nextval('q')::int * 0 + 5)", Ok(495)),
+        ("(SELECT f())", Ok(495)),
+        ("(SELECT x.id - 1 FROM t x WHERE x.id = t.id)", Ok(500)),
+        ("(SELECT 5)", Ok(495)),
+        ("(SELECT NULL::int)", Ok(0)),
+        ("(SELECT id FROM none)", Ok(0)),
+    ] {
+        for column in ["n", "n + 0", "0 + (SELECT 0) + n"] {
+            for order in ["", "ORDER BY id DESC", "ORDER BY n"] {
+                let mut check = |from: &str, want: std::result::Result<usize, &str>| {
+                    let sql = format!("SELECT * FROM {from} AND {column} > {subquery} {order}");
+                    let stmt = parse_one(&sql).unwrap();
+                    let results = [
+                        at_once(&mut s, &stmt, &[]),
+                        in_parts(&mut s, &stmt, &[]).0,
+                        // Whatever `can_stream` thinks.
+                        offered(&mut s, &stmt, &[]).0,
+                    ];
+                    for result in results {
+                        let got = result.map(|r| r.1.len());
+                        let got = got.as_ref().map(|n| *n).map_err(|e| e.sqlstate());
+                        assert_eq!(got, want, "{sql}");
+                    }
+                };
+                check("t WHERE true", want);
+                check("t WHERE v LIKE 'text%'", want);
+                check("t WHERE v = 'no'", Ok(0));
+                check("none t WHERE true", Ok(0));
+            }
+        }
+    }
+}
+
 /// The rows come from an index, in its order. This needs more entries than are read at once.
 #[test]
 fn an_index_has_the_rows_in_order() {

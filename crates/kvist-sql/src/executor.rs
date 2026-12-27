@@ -7331,38 +7331,47 @@ impl Session {
             return self.filter_rows(rows, (names, types), rest, None, params, ctes);
         }
         let outer = &self.outer()[..];
-        let conditions: Vec<_> = (conditions.iter())
-            .map(|e| self.with_known_results(e))
-            .collect();
-        let conditions = conditions.iter().map(|e| &**e).collect();
-        let conditions = self.compile_conditions(conditions, names, params);
         let limit = limit.unwrap_or(usize::MAX);
         let mut kept = Vec::with_capacity(rows.len().min(limit));
-        let all = rows.len();
-        for (i, r) in rows.into_iter().enumerate() {
-            self.interrupt.tick()?;
-            if kept.len() >= limit {
-                break;
+        let all = rows.len() as u64;
+        let mut rows = (0..).zip(rows);
+        'known: loop {
+            let conditions: Vec<_> = (conditions.iter())
+                .map(|e| self.with_known_results(e))
+                .collect();
+            let mut unknown = Vec::new();
+            (conditions.iter()).for_each(|e| known_values::collect_values(e, true, &mut unknown));
+            let conditions = conditions.iter().map(|e| &**e).collect();
+            let conditions = self.compile_conditions(conditions, names, params);
+            for (i, r) in rows.by_ref() {
+                self.interrupt.tick()?;
+                if kept.len() >= limit {
+                    break;
+                }
+                if first.is_some() {
+                    self.set_current_row(i, all);
+                }
+                let env = RowEnv {
+                    col_names: names,
+                    values: &r,
+                    types,
+                    params,
+                    active_branch: &self.branch,
+                    outer,
+                };
+                if self.all_true(&conditions, &env, ctes)? {
+                    kept.push(r);
+                }
+                // This row was the first one that needed a subquery.
+                if unknown.iter().any(|q| self.known_value(q).is_some()) {
+                    continue 'known;
+                }
             }
             if first.is_some() {
-                self.set_current_row(i as u64, all as u64);
+                self.set_current_row(0, 0);
             }
-            let env = RowEnv {
-                col_names: names,
-                values: &r,
-                types,
-                params,
-                active_branch: &self.branch,
-                outer,
-            };
-            if self.all_true(&conditions, &env, ctes)? {
-                kept.push(r);
-            }
+            return Ok(kept);
         }
-        if first.is_some() {
-            self.set_current_row(0, 0);
-        }
-        Ok(kept)
     }
 
     /// The result of a query with aggregates or `GROUP BY` for the rows of its `FROM`.
