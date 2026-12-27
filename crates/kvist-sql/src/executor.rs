@@ -4042,14 +4042,14 @@ impl Session {
                 continue;
             };
             let hits = view.kv_scan_prefix(&check.prefix)?;
-            let mut live_row: Option<Vec<Value>> = None;
+            let mut live_row: Option<(Vec<u8>, Vec<Value>)> = None;
             let mut count = 0usize;
             for (ik, _) in hits {
                 let hit_rk = index_entry_row_key(&ik, idx.key_len())?;
                 if let Some(raw) = view.kv_get(hit_rk)? {
                     count += 1;
                     if live_row.is_none() {
-                        live_row = Some(table.decode_row(&raw)?);
+                        live_row = Some((hit_rk.to_vec(), table.decode_row(&raw)?));
                     }
                     if count > 1 {
                         break;
@@ -4057,13 +4057,14 @@ impl Session {
                 }
             }
             if count == 1
-                && let Some(row) = &live_row
-                && find_old_entry(self, view, table, idx, (&check.prefix, row), &mut odd)?.is_some()
+                && let Some((rk, row)) = &live_row
+                && let key = (&check.prefix[..], &row[..])
+                && find_old_entry(self, view, table, idx, key, Some(rk), &mut odd)?.is_some()
             {
                 count += 1;
             }
             if count > 1
-                && let Some(row) = live_row
+                && let Some((_, row)) = live_row
             {
                 let key = describe_index_key(self, table, idx, &row)?;
                 return Err(SqlError::duplicate_key(table, &idx.name, &key));
@@ -10270,17 +10271,21 @@ struct Conflict {
 }
 
 /// Look for a row that an older version gave another key in `idx` than `prefix`, although it has the
-/// same values as `row`. Returns its row key.
+/// same values as `row`. Returns its row key, which is not `except`.
 fn find_old_entry(
     session: &Session,
     view: &dyn KvView,
     schema: &TableSchema,
     idx: &IndexSchema,
     (prefix, row): (&[u8], &[Value]),
+    except: Option<&[u8]>,
     odd: &mut OddKeys,
 ) -> SqlResult<Option<Vec<u8>>> {
     for (ik, _) in odd.next_to(view, prefix, INDEX_PREFIX_LEN)? {
         let row_key = index_entry_row_key(&ik, idx.key_len())?;
+        if except == Some(row_key) {
+            continue;
+        }
         let Some(raw) = view.kv_get(row_key)? else {
             continue;
         };
@@ -10353,6 +10358,7 @@ fn find_conflict(
             schema,
             idx,
             (&pref, row),
+            None,
             &mut effects.old_keys,
         )? {
             return Ok(Some(Conflict {

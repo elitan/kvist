@@ -206,7 +206,11 @@ fn find_key(
         if has_prefix(view, &prefix)? {
             return Ok(Some(prefix));
         }
-        for (key, value) in odd.next_to(view, &prefix, values_start(&prefix))? {
+        for (key, _) in odd.next_to(view, &prefix, values_start(&prefix))? {
+            // The statement may have changed or deleted the row since.
+            let Some(value) = view.kv_get(&key)? else {
+                continue;
+            };
             let row = row_of(view, table, (&key, &value))?;
             if row.is_some_and(|(_, row)| has_values(&row, cols, vals)) {
                 return Ok(Some(key));

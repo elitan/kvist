@@ -1466,7 +1466,7 @@ fn damaged_catalogs_and_rows_are_errors() {
     assert!(failed > 0);
 }
 
-/// Changes the types of the columns `n` and `w` in all tables, but no keys.
+/// Changes the types of the columns `n`, `w` and `p` in all tables, but no keys.
 fn set_key_types(db: &KvistDb, n: &str, w: &str) {
     let view = db.store().read_branch("main").unwrap();
     let mut batch = WriteBatch::new("main");
@@ -1475,7 +1475,7 @@ fn set_key_types(db: &KvistDb, n: &str, w: &str) {
         for column in table["columns"].as_array_mut().unwrap() {
             match column["name"].as_str().unwrap() {
                 "n" => column["data_type"] = n.into(),
-                "w" => column["data_type"] = w.into(),
+                "w" | "p" => column["data_type"] = w.into(),
                 _ => {}
             }
         }
@@ -2316,4 +2316,59 @@ fn many_parents_find_their_old_children() {
         let sql = "BEGIN; DELETE FROM par WHERE n <= 100; SELECT count(*), min(id) FROM child";
         assert_eq!(on(&db, "main", sql), "100|201", "{n}");
     }
+}
+
+/// One statement moves a row with an old key and lets another row reference that key.
+#[test]
+fn moved_parents_with_old_keys_are_gone() {
+    let mut wrong = Vec::new();
+    for action in [
+        "NO ACTION",
+        "RESTRICT",
+        "CASCADE",
+        "SET NULL",
+        "SET DEFAULT",
+    ] {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [old, new] = [0, 1].map(|i| KvistDb::open(dirs[i].path()).unwrap());
+        for (db, w) in [(&old, "TEXT"), (&new, "INTERVAL")] {
+            let sql = format!(
+                "CREATE TABLE t (w {w} PRIMARY KEY, id INT,
+                     p {w} REFERENCES t ON UPDATE {action} ON DELETE {action});
+                 INSERT INTO t SELECT (i || ' hours')::{w}, i FROM generate_series(1, 4) i"
+            );
+            assert_eq!(on(db, "main", &sql), "");
+        }
+        set_key_types(&old, "Numeric", "Interval");
+        let all = "SELECT id, w::interval, p::interval FROM t ORDER BY id, w::interval";
+        for [moved, child] in [[1, 2], [2, 1], [4, 1], [1, 4]] {
+            for sql in [
+                format!(
+                    "UPDATE t SET w = CASE id WHEN {moved} THEN INTERVAL '10 hours' ELSE w END,
+                         p = CASE id WHEN {child} THEN INTERVAL '{moved} hours' END"
+                ),
+                format!(
+                    "INSERT INTO t VALUES ('{child} hours', 7, '{moved} hours'),
+                         ('{moved} hours', 8, NULL), ('30 hours', 9, '{moved} hours')
+                     ON CONFLICT (w) DO UPDATE SET p = excluded.p,
+                         w = CASE WHEN t.id = {moved} THEN INTERVAL '10 hours' ELSE t.w END"
+                ),
+                format!(
+                    "INSERT INTO t VALUES ('{moved} hours', 8, NULL), ('30 hours', 9, '{moved} hours')
+                     ON CONFLICT (w) DO UPDATE SET w = '10 hours'"
+                ),
+            ] {
+                let [a, b] = [&old, &new].map(|db| on(db, "main", &format!("BEGIN; {sql}; {all}")));
+                if a != b {
+                    wrong.push(format!("{action}: {sql}:\n  {a}\n  {b}"));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }
