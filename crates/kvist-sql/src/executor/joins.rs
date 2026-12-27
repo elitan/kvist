@@ -23,7 +23,7 @@ pub(super) type JoinKey = (usize, usize, JoinKeys);
 /// Rows of the right side by the values of their join columns.
 pub(super) struct RowIndex {
     columns: Vec<JoinKey>,
-    rows: HashMap<Vec<HashableValue>, Vec<usize>>,
+    rows: HashMap<HashableValue, Vec<usize>>,
 }
 
 impl RowIndex {
@@ -166,12 +166,20 @@ impl Joined {
 }
 
 /// `None` if a value is NULL, which equals nothing.
-fn row_key<'v>(
-    values: impl Iterator<Item = (&'v Value, &'v JoinKeys)>,
-) -> Option<Vec<HashableValue>> {
-    values
-        .map(|(v, keys)| (!v.is_null()).then(|| keys.key(v)))
-        .collect()
+///
+/// The key of a single column is not in a list, which would take an allocation for each row. All
+/// keys of an index have the same columns, so an array can't be mistaken for several of them.
+fn row_key<'v>(values: impl Iterator<Item = (&'v Value, &'v JoinKeys)>) -> Option<HashableValue> {
+    let mut keys = values.map(|(v, keys)| (!v.is_null()).then(|| keys.key(v)));
+    let first = keys.next()??;
+    let Some(second) = keys.next() else {
+        return Some(first);
+    };
+    let mut list = vec![first, second?];
+    for key in keys {
+        list.push(key?);
+    }
+    Some(HashableValue::List(list))
 }
 
 /// The `AND`ed conditions of a `WHERE`, to leave out rows before a join.
