@@ -703,8 +703,8 @@ mod tests {
             assert_eq!(rows, 300, "{sql}");
             COPIED_VALUES.get() as f64 / 300.0
         });
-        // In the `LEFT JOIN` and the comma join, the scan of `l` also gives its `ctid`.
-        assert_eq!(columns, [5.0, 5.0, 6.0, 7.0, 6.0]);
+        // All columns of both tables. The subqueries have one more each.
+        assert_eq!(columns, [5.0, 5.0, 5.0, 7.0, 5.0]);
     }
 
     /// Rows of the joined table that cannot match are dropped while they are read, in every part of

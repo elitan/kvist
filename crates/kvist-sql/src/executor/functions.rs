@@ -3153,6 +3153,7 @@ impl Session {
             self.eval_expr_full(&expr, &env, &ctes)
         };
         self.apart(params, || {
+            self.set_ctid_use(expr_uses_ctid(expr));
             eval().map_err(|e| self.explain_expr(expr, &Default::default(), e))
         })
     }
