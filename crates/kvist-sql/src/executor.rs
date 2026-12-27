@@ -6086,7 +6086,7 @@ impl Session {
         let lookup = plan_table_scan(&planning, table, alias, Some(filter), &[], None)?;
         let is_cheap = || {
             estimate_cost(&planning, table, &lookup, false)
-                .is_ok_and(|cost| cost <= planning.max_lookup_cost)
+                .is_ok_and(|cost| cost <= (size / STREAMED_ROWS_PER_INDEX_ROW).max(FEW_LOOKUPS))
         };
         let is_faster = match &lookup {
             ScanPlan::KeyLookup(_) => true,
@@ -9637,6 +9637,11 @@ enum AggSource {
 /// One row found by its key costs about as much as this many in a scan that aggregates on all cores
 /// without copying rows.
 const STREAMED_ROWS_PER_LOOKUP: u64 = 64;
+
+/// The same for rows of one value or range of an index, which are all over the table. Reading them
+/// takes as long as a scan of about 170 times as many rows if all is in the cache, and 400 times if
+/// nothing is. The estimates can be wrong by a factor of two.
+const STREAMED_ROWS_PER_INDEX_ROW: u64 = 256;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_table_candidates(
