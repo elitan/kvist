@@ -36,7 +36,9 @@ use crate::multimodal::{
     trigram_keys,
 };
 use crate::numeric::PgNumeric;
-use crate::old_keys::{OddKeys, is_other_type, may_be_left_over, odd_entries, odd_keys};
+use crate::old_keys::{
+    OddKeys, has_odd_keys, is_other_type, may_be_left_over, odd_entries, odd_keys,
+};
 use crate::parser::{VARIADIC_ARG, argument_value, base_name, call, parse_sql};
 use crate::planner::{
     BoundExpr, ExplainTables, Planning, ScanPlan, extract_col_for_scan, format_explain_query,
@@ -6073,7 +6075,7 @@ impl Session {
         if let Some(range) = plan_primary_key_range(table, alias, filter)
             && let ScanPlan::IndexRangeScan { low, high, .. } = &range
             && let Ok(keys) = index_range(table, None, low, high, &env)
-            && odd_keys_of_range(&view, &keys, ROW_PREFIX_LEN)?.is_empty()
+            && !has_odd_entries(&view, &keys, ROW_PREFIX_LEN)?
         {
             (plan, rows) = (range, keys);
         }
@@ -6082,13 +6084,26 @@ impl Session {
         let size = rough_size(&view, from, to, FEW_PENDING_WRITES)?;
         let planning = planning((size / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS));
         let lookup = plan_table_scan(&planning, table, alias, Some(filter), &[], None)?;
+        let is_cheap = || {
+            estimate_cost(&planning, table, &lookup, false)
+                .is_ok_and(|cost| cost <= planning.max_lookup_cost)
+        };
         let is_faster = match &lookup {
             ScanPlan::KeyLookup(_) => true,
-            ScanPlan::PkLookup { .. }
-            | ScanPlan::IndexScan { .. }
-            | ScanPlan::IndexRangeScan { index: Some(_), .. } => {
-                estimate_cost(&planning, table, &lookup, false)
-                    .is_ok_and(|cost| cost <= planning.max_lookup_cost)
+            ScanPlan::PkLookup { .. } | ScanPlan::IndexScan { .. } => is_cheap(),
+            // The estimate does not know how many keys of older versions there are.
+            ScanPlan::IndexRangeScan {
+                index: index @ Some(_),
+                low,
+                high,
+                ..
+            } => {
+                is_cheap()
+                    && !has_odd_entries(
+                        &view,
+                        &index_range(table, index.as_ref(), low, high, &env)?,
+                        INDEX_PREFIX_LEN,
+                    )?
             }
             _ => false,
         };
@@ -9770,9 +9785,10 @@ fn run_table_scan(
                 None => ROW_PREFIX_LEN,
                 Some(_) => INDEX_PREFIX_LEN,
             };
-            let keys = (start_key, end_key);
-            let odd = odd_keys_of_range(view, &keys, prefix)?;
-            let (start_key, end_key) = keys;
+            let odd = match first_tag(&start_key, &end_key, prefix) {
+                Some((before, tag)) => odd_entries(view, before, tag)?,
+                None => Vec::new(),
+            };
             // Some of what is read can be for the same row then.
             let limit = limit_pushdown.filter(|_| odd.is_empty());
             let hits = view.kv_range_limit(start_key.as_deref(), end_key.as_deref(), limit)?;
@@ -10152,17 +10168,27 @@ pub(crate) fn index_range(
     Ok((start_key, end_key))
 }
 
-/// Entries that may belong to a range of keys but are not in it, see [`odd_entries`]. `prefix`: how
-/// much comes before the first value of a key.
-fn odd_keys_of_range(
+/// What comes before the first value in the keys of a range, which are `prefix` bytes, and the tag of
+/// that value.
+fn first_tag<'a>(
+    start: &'a Option<Vec<u8>>,
+    end: &'a Option<Vec<u8>>,
+    prefix: usize,
+) -> Option<(&'a [u8], u8)> {
+    // At least one of the two is the key of a value, so it has a tag.
+    let key = [start, end].into_iter().flatten().max_by_key(|k| k.len())?;
+    Some((&key[..prefix], *key.get(prefix)?))
+}
+
+/// Can rows of a range have keys of older versions, which are elsewhere?
+fn has_odd_entries(
     view: &dyn KvView,
     (start, end): &EncodedRange,
     prefix: usize,
-) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    // At least one of the two is the key of a value, so it has a tag.
-    match [start, end].into_iter().flatten().max_by_key(|k| k.len()) {
-        Some(key) if key.len() > prefix => odd_entries(view, &key[..prefix], key[prefix]),
-        _ => Ok(Vec::new()),
+) -> SqlResult<bool> {
+    match first_tag(start, end, prefix) {
+        Some((before, tag)) => has_odd_keys(view, before, tag),
+        None => Ok(false),
     }
 }
 

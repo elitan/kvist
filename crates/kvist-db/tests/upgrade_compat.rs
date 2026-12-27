@@ -1967,6 +1967,12 @@ fn wrong_lookups(db: &KvistDb, state: &str) -> Vec<String> {
 fn lookups_find_the_keys_of_all_versions() {
     let (_dir, db) = tables_with_both_kinds_of_keys();
     let mut wrong = wrong_lookups(&db, "NUMERIC");
+    // An aggregate does not look up all rows with old keys one by one.
+    for (condition, plan) in [("n > 13", "SeqScan"), ("n = 10", "IndexScan")] {
+        let sql = format!("EXPLAIN SELECT count(*) FROM plain WHERE {condition}");
+        let explained = on(&db, "main", &sql);
+        assert!(explained.contains(plan), "{sql}: {explained}");
+    }
     set_key_types(&db, "Float8", "Text");
     wrong.extend(wrong_lookups(&db, "FLOAT8"));
     assert!(
@@ -2178,6 +2184,16 @@ fn rows_with_two_index_entries_are_read_once() {
     for (sql, want) in [
         ("SELECT id FROM t WHERE g = 2 ORDER BY id", "1 3 5"),
         ("SELECT count(*), sum(f) FROM t WHERE g = 2", "3|9"),
+        ("SELECT count(*), sum(f) FROM t WHERE g > 1", "3|9"),
+        ("SELECT count(*), sum(f) FROM t WHERE g IN (1, 2)", "6|21"),
+        (
+            "SELECT g, count(*), sum(f) FROM t WHERE g = 2 GROUP BY g",
+            "2|3|9",
+        ),
+        (
+            "SELECT count(*), sum(f) FROM t WHERE g = 2 AND f > 0",
+            "3|9",
+        ),
         (
             "SELECT id FROM t WHERE g IN (1, 2) ORDER BY id",
             "1 2 3 4 5 6",
