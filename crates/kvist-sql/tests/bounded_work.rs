@@ -163,7 +163,7 @@ fn values_that_are_used_after_a_lateral_join_are_kept() {
         ("SELECT t.* FROM t, unnest(a) e WHERE e = 3", "2|{3}|y|20"),
         (
             "SELECT t, e FROM t, unnest(a) e WHERE e = 3",
-            r#"{"a": [3], "b": "y", "c": 20, "id": 2}|3"#,
+            "(2,{3},y,20)|3",
         ),
         ("SELECT e FROM t, unnest(a) e ORDER BY b DESC, e", "3\n1\n2"),
         ("SELECT e FROM t, unnest(a) e WHERE c + e > 11", "2\n3"),
