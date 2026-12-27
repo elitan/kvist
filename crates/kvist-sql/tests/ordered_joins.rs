@@ -186,6 +186,8 @@ const CONDITIONS: &[&str] = &[
     "1 = 0",
     "EXISTS (SELECT 1 FROM t e WHERE e.o_id = o.id)",
     "o.org = (SELECT 2)",
+    "o.at >= (SELECT max(p.at) - interval '20 days' FROM o p WHERE p.org = 2)",
+    "o.at <= (SELECT p.at FROM o p WHERE p.id = 40)",
 ];
 
 /// The query for the tables with indexes, and for those without.
