@@ -11,7 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: pr322-full, sha: 1a1bc18bdc142052324e3f639b8a0c4fcec72ca9, with: "" }
+          - { name: recovery2, sha: b379d4a9338be68a84949f9784ba43e38ebc129f, with: "" }
+          - { name: settings2, sha: 6fd294ab34554d3243adb6dcba6cda2e134c7a41, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
