@@ -36,10 +36,6 @@ With Kvist, every agent gets its own branch:
 - **Separate.** Each branch has its own connection string and password. An agent can't switch to another branch from SQL.
 - **Disposable.** Delete the branch when the task is done. There is nothing to restore.
 
-<p align="center">
-  <img src="docs/assets/demo.svg" alt="An agent gets its own branch and deletes every user on it. The main branch still has all three users." width="860">
-</p>
-
 ## Install
 
 > [!NOTE]
