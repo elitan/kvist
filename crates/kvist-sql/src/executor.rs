@@ -4989,6 +4989,7 @@ impl Session {
                     names: &names,
                     types: &types,
                 };
+                self.run_locking_subqueries(&planning, target, wc, ctes)?;
                 self.with_known_values(&planning, target, wc, ctes, true)?
             }
             _ => None,

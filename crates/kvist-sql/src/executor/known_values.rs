@@ -28,6 +28,84 @@ pub(super) struct Target<'a> {
 }
 
 impl Session {
+    /// Run the subqueries with `FOR UPDATE` that a key is compared with in `condition`, so that their
+    /// results are known when the plan is made: `UPDATE .. WHERE id = (SELECT .. FOR UPDATE SKIP
+    /// LOCKED)`. A second run would take other rows, so each result is kept.
+    ///
+    /// Such a statement runs them anyway for its first row, if there is one. As in PostgreSQL, the
+    /// other conditions do not matter for that, unless they are the same for all rows.
+    #[inline(never)]
+    pub(super) fn run_locking_subqueries(
+        &self,
+        planning: &Planning<'_>,
+        target: Target<'_>,
+        condition: &Expr,
+        ctes: &CteMap,
+    ) -> SqlResult<()> {
+        if !contains_subquery(condition) {
+            return Ok(());
+        }
+        let mut conjuncts = Vec::new();
+        split_and_conjuncts(condition, &mut conjuncts);
+        let of_key = |c: &&Expr| -> Option<Box<Query>> {
+            let (column, query) = match c {
+                Expr::Binary { left, op, right } if is_compared(*op) => match (&**left, &**right) {
+                    (column, Expr::Subquery(q)) | (Expr::Subquery(q), column) => (column, q),
+                    _ => return None,
+                },
+                Expr::InSubquery {
+                    expr,
+                    subquery,
+                    negated: false,
+                } => (&**expr, subquery),
+                Expr::AnyAll {
+                    expr,
+                    op: BinaryOp::Eq,
+                    all: false,
+                    right,
+                } => match &**right {
+                    Expr::Subquery(q) => (&**expr, q),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let is_key = key_column(column, target).is_some();
+            (is_key && query.only_locks_rows()).then(|| query.clone())
+        };
+        let queries: Vec<_> = conjuncts.iter().filter_map(of_key).collect();
+        if queries.is_empty() || may_have_no_rows(&conjuncts, planning.env) {
+            return Ok(());
+        }
+        let Target { table, alias, .. } = target;
+        let qual = alias.unwrap_or(&table.name);
+        let own = self.condition_for_indexes((table, qual), condition, planning.env.params);
+        let rows = row_prefix(table.id);
+        let end = next_prefix(&rows);
+        match plan_table_scan(planning, table, alias, Some(&own), &[], None) {
+            Ok(ScanPlan::SeqScan { .. }) => {}
+            // An index finds the rows that the first run is for.
+            Ok(_) => return Ok(()),
+            // The scan reports it.
+            Err(e) => return self.if_retry_may_help(e),
+        }
+        if (planning
+            .view
+            .kv_range_limit(Some(&rows), end.as_deref(), Some(1))?)
+        .is_empty()
+        {
+            return Ok(());
+        }
+        for query in queries {
+            if self
+                .query_needs(&query, ctes)?
+                .is_some_and(|n| !n.outer_row)
+            {
+                self.exec_subquery(&query, planning.env, ctes)?;
+            }
+        }
+        Ok(())
+    }
+
     /// `condition`, whose types are resolved, with the values of the subqueries that columns of a key
     /// are compared with. `None` if there are none, or if running them could be for nothing. For
     /// `EXPLAIN`, `run` is false, and each value is an unknown constant.
@@ -53,8 +131,7 @@ impl Session {
         // One of these may leave out all rows before a subquery has to run.
         let mut conjuncts = Vec::new();
         split_and_conjuncts(condition, &mut conjuncts);
-        let holds = |c: &Expr| matches!(fixed_value(c, planning.env), Some(Value::Bool(true)));
-        if (conjuncts.iter()).any(|c| is_constant(c, false) && !holds(c)) {
+        if may_have_no_rows(&conjuncts, planning.env) {
             return Ok(None);
         }
         if rough_table_size(planning, target.table)? == 0 {
@@ -292,6 +369,12 @@ impl Session {
             Err(e) => self.if_retry_may_help(e).map(|()| None),
         }
     }
+}
+
+/// Is one of `conjuncts` the same for all rows and not true, or can that not be told?
+fn may_have_no_rows(conjuncts: &[&Expr], env: &RowEnv<'_>) -> bool {
+    let holds = |c: &Expr| matches!(fixed_value(c, env), Some(Value::Bool(true)));
+    conjuncts.iter().any(|c| is_constant(c, false) && !holds(c))
 }
 
 fn cost_of(planning: &Planning<'_>, table: &TableSchema, plan: &ScanPlan) -> SqlResult<u64> {
@@ -553,6 +636,39 @@ mod tests {
                 assert_eq!(res[0].rows[0][0], Value::Int64(want), "{sql}");
                 let rows = ticks().wrapping_sub(before);
                 assert!(rows < 2_000, "{sql}: {rows} rows");
+            }
+        }
+    }
+
+    /// The queue is another table, so that only the scan of `jobs` counts.
+    #[test]
+    fn a_locked_row_finds_the_job() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE jobs (id INT PRIMARY KEY, status TEXT);
+             INSERT INTO jobs SELECT g, 'new' FROM generate_series(1, 20000) g;
+             CREATE TABLE queue (job INT PRIMARY KEY);
+             INSERT INTO queue SELECT g * 100 FROM generate_series(1, 20) g",
+        )
+        .unwrap();
+        let next = "(SELECT job FROM queue ORDER BY job LIMIT 1 FOR UPDATE SKIP LOCKED)";
+        for condition in [
+            format!("id = {next}"),
+            format!("{next} = id"),
+            format!("id IN {next}"),
+            format!("id = ANY {next}"),
+            format!("status = 'new' AND id = {next}"),
+        ] {
+            for sql in [
+                format!("UPDATE jobs SET status = 'new' WHERE {condition}"),
+                format!("DELETE FROM jobs WHERE {condition}"),
+            ] {
+                let before = ticks();
+                let res = s.execute_sql(&format!("BEGIN; {sql}")).unwrap();
+                let rows = ticks().wrapping_sub(before);
+                assert_eq!(res[1].rows_affected, 1, "{sql}");
+                assert!(rows < 2_000, "{sql}: {rows} rows");
+                s.execute_sql("ROLLBACK").unwrap();
             }
         }
     }
