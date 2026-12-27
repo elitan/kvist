@@ -79,17 +79,22 @@ impl Session {
         env: &RowEnv<'_>,
         value: impl Fn(&Expr) -> Option<Value>,
     ) -> Cow<'e, Expr> {
+        let mut condition = Cow::Borrowed(condition);
+        if has_optional_part(&condition, false) {
+            keep_needed(condition.to_mut(), &value);
+        }
         let mut found = false;
-        for_each_operand(condition, &mut |e, _| found |= is_foldable(e));
+        let mut look = |e: &Expr, _| found |= is_foldable(e) || is_default(e);
+        for_each_operand(&condition, &mut look);
         if !found {
-            return Cow::Borrowed(condition);
+            return condition;
         }
         // A live query reads what its conditions allow at the time. Rows that a growing lower bound
         // leaves out, like in `at > now() - interval '1 hour'`, will not come back. But a row of
         // tomorrow can come in with `day = current_date`.
         let is_live = self.is_tracking_reads();
-        let mut folded = condition.clone();
-        for_each_operand_mut(&mut folded, &mut |e, is_lower| {
+        let before = is_live.then(|| condition.clone());
+        for_each_operand_mut(condition.to_mut(), &mut |e, is_lower| {
             let is_fixed = !is_live || !uses_clock(e) || is_lower && grows(e, &value);
             // An error is left to the rows, as there may be none that gets this far.
             if is_fixed
@@ -97,13 +102,18 @@ impl Session {
                 && let Some(value) = value(e)
             {
                 *e = Expr::Literal(value);
+            } else if let Some(value) = first_known(e, &value) {
+                *e = Expr::Literal(value);
             }
         });
         // It would read nothing then, and so never run again, whatever a setting is later.
-        if is_live && is_never_true(&folded, env) && !is_never_true(condition, env) {
-            return Cow::Borrowed(condition);
+        if let Some(before) = before
+            && is_never_true(&condition, env)
+            && !is_never_true(&before, env)
+        {
+            return before;
         }
-        Cow::Owned(folded)
+        condition
     }
 }
 
@@ -142,6 +152,139 @@ pub(crate) fn is_never_true(condition: &Expr, env: &RowEnv<'_>) -> bool {
         }
     }
     decide(condition, env) == Some(true)
+}
+
+/// Is there an `AND` or `OR` with a side that is the same for all rows, below an `OR` or, without
+/// `in_or`, at the top?
+fn has_optional_part(e: &Expr, in_or: bool) -> bool {
+    match e {
+        Expr::Binary {
+            left,
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            right,
+        } => {
+            let in_or = in_or || *op == BinaryOp::Or;
+            has_optional_part(left, in_or) || has_optional_part(right, in_or)
+        }
+        _ => in_or && is_switch(e),
+    }
+}
+
+/// Can `e` turn a part of a condition on or off for all rows, like `$1 IS NULL`? This only has
+/// functions that need nothing but their arguments.
+fn is_switch(e: &Expr) -> bool {
+    match e {
+        Expr::Literal(_) | Expr::Param(_) => true,
+        Expr::Function { name, .. } => {
+            let known = [
+                "coalesce",
+                "nullif",
+                "cardinality",
+                "array_length",
+                "length",
+                "lower",
+                "upper",
+                "trim",
+                "btrim",
+            ];
+            let mut found = known.iter().any(|n| name.eq_ignore_ascii_case(n)) && is_constant(e);
+            for_each_child(e, &mut |e| found = found && is_switch(e));
+            found
+        }
+        _ => {
+            let mut found = is_constant(e);
+            for_each_child(e, &mut |e| found = found && is_switch(e));
+            found
+        }
+    }
+}
+
+/// Leave out what makes no difference in `condition` for any row: `$1 IS NULL OR a = $1` becomes
+/// `a = 5` or `true`. The rows that it is true for stay the same. NULL may become false.
+fn keep_needed(condition: &mut Expr, value: &dyn Fn(&Expr) -> Option<Value>) {
+    match condition {
+        // A side that is false stays next to the others, which may find few rows.
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            keep_needed(left, value);
+            keep_needed(right, value);
+            let is_true = |e: &Expr| matches!(e, Expr::Literal(Value::Bool(true)));
+            let needed = match (is_true(left), is_true(right)) {
+                (true, _) => right,
+                (_, true) => left,
+                _ => return,
+            };
+            *condition = take(needed);
+        }
+        Expr::Binary {
+            op: BinaryOp::Or, ..
+        } => {
+            if let Some(known) = decide(condition, value) {
+                *condition = Expr::Literal(Value::Bool(known));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Is `e` true for all rows, or for none? If neither, this leaves out sides that do not matter.
+fn decide(e: &mut Expr, value: &dyn Fn(&Expr) -> Option<Value>) -> Option<bool> {
+    let Expr::Binary {
+        left,
+        op: op @ (BinaryOp::And | BinaryOp::Or),
+        right,
+    } = e
+    else {
+        return match is_switch(e).then(|| value(e))?? {
+            Value::Bool(known) => Some(known),
+            Value::Null => Some(false),
+            _ => None,
+        };
+    };
+    // One side like this is enough.
+    let decides = *op == BinaryOp::Or;
+    let first = decide(left, value);
+    if first == Some(decides) {
+        return first;
+    }
+    let second = decide(right, value);
+    // What comes before it runs for each row, which can have effects.
+    if second == Some(decides) && !contains_volatile(left) && !contains_subquery(left) {
+        return second;
+    }
+    let needed = match (first, second) {
+        (Some(_), Some(_)) => return first,
+        (Some(_), None) => right,
+        (None, Some(known)) if known != decides => left,
+        _ => return None,
+    };
+    *e = take(needed);
+    None
+}
+
+fn take(e: &mut Expr) -> Expr {
+    std::mem::replace(e, Expr::Literal(Value::Null))
+}
+
+/// `COALESCE` that starts with a constant: `a = COALESCE($1, a)`.
+fn is_default(e: &Expr) -> bool {
+    matches!(e, Expr::Function { name, args, distinct: false, over: None, filter: None, .. }
+        if name.eq_ignore_ascii_case("coalesce") && args.first().is_some_and(is_switch))
+}
+
+/// The value of [`is_default`] if constants give it.
+fn first_known(e: &Expr, value: &dyn Fn(&Expr) -> Option<Value>) -> Option<Value> {
+    let Expr::Function { args, .. } = e else {
+        return None;
+    };
+    if !is_default(e) {
+        return None;
+    }
+    let constants = args.iter().map_while(|e| is_switch(e).then(|| value(e))?);
+    constants.into_iter().find(|v| !v.is_null())
 }
 
 /// Does `value` alone tell its type? An array without items does not.

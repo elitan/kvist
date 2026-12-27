@@ -705,6 +705,131 @@ fn computed_constants_read_few_rows() {
     );
 }
 
+/// Filters that a parameter turns on or off.
+#[test]
+fn optional_filters_use_an_index() {
+    let mut s = with_events();
+    let mut check = |condition: &str, params: &[Value], plan: &str| {
+        let sql = |c: &str| format!("SELECT count(*), min(id), max(id), sum(k) FROM e WHERE {c}");
+        let hidden = format!("({condition}) IS TRUE");
+        let mut run = |sql: &str| {
+            let res = s.execute_stmt(&parse_one(sql).unwrap(), params);
+            res.unwrap_or_else(|e| panic!("{sql}: {e}")).rows
+        };
+        let shown = run(&format!("EXPLAIN SELECT * FROM e WHERE {condition}"));
+        let shown = shown.iter().map(|r| r[0].to_pg_text()).collect::<String>();
+        assert!(shown.contains(plan), "{condition}: {shown}");
+        assert_eq!(run(&sql(condition)), run(&sql(&hidden)), "{condition}");
+        let join = |c: &str| {
+            format!("SELECT count(*), sum(f.k) FROM e JOIN e f ON f.id = e.id + 1 WHERE {c}")
+        };
+        let of_e = |c: &str| {
+            ["id", "day", "k", "note"]
+                .iter()
+                .fold(format!(" {c}"), |c, n| {
+                    c.replace(&format!(" {n}"), &format!(" e.{n}"))
+                        .replace(&format!("({n}"), &format!("(e.{n}"))
+                })
+        };
+        assert_eq!(
+            run(&join(&of_e(condition))),
+            run(&join(&of_e(&hidden))),
+            "{condition}"
+        );
+    };
+    let (int, none) = (Value::Int64, Value::Null);
+    let off = [Value::Null];
+    let text = |t: &str| Value::Text(t.into());
+    let user = "($1::int IS NULL OR k = $1::int)";
+    check(user, &[int(5)], "IndexScan on e using e_k");
+    check(user, &off, "SeqScan");
+    check("(k = $1::int OR $1::int IS NULL)", &[int(5)], "e_k");
+    check("(k = $1::int OR $1::int IS NULL)", &off, "SeqScan");
+    let two = "($1::int IS NULL OR id = $1::int) AND ($2::int IS NULL OR k = $2::int)";
+    check(two, &[int(5), none.clone()], "PkLookup");
+    check(two, &[none.clone(), int(5)], "e_k");
+    check(two, &[int(5), int(7)], "PkLookup");
+    check(two, &[none.clone(), none.clone()], "SeqScan");
+    let named = "($1::text = '' OR note = $1::text) AND id < 50";
+    check(
+        named,
+        &[text("n6")],
+        "IndexRangeScan on e using PRIMARY KEY",
+    );
+    check(named, &[text("")], "IndexRangeScan on e using PRIMARY KEY");
+    let list = "(cardinality($1::int[]) = 0 OR id = ANY($1::int[]))";
+    let ids = |ids: &[i64]| Value::Array(ids.iter().map(|&i| int(i)).collect());
+    check(list, &[ids(&[3, 9])], "KeyLookup");
+    check(list, &[ids(&[])], "SeqScan");
+    let kind = "($1::text = 'id' AND id = $2::int OR $1::text = 'k' AND k = $2::int)";
+    check(kind, &[text("id"), int(9)], "PkLookup");
+    check(kind, &[text("k"), int(9)], "e_k");
+    check(kind, &[none.clone(), int(9)], "SeqScan");
+    let default = "k = COALESCE($1::int, k)";
+    check(default, &[int(5)], "e_k");
+    check(default, &off, "SeqScan");
+    check("day >= COALESCE($1::date, '2000-01-01')", &off, "e_day");
+    check(
+        "id = 5 AND ($1::int IS NOT NULL OR k = 7)",
+        &off,
+        "PkLookup",
+    );
+    check(
+        "id = 5 AND ($1::int IS NOT NULL OR 1 = 2)",
+        &off,
+        "PkLookup",
+    );
+}
+
+/// These run for each row, or not at all, whatever the other side is.
+#[test]
+fn an_optional_filter_keeps_effects_and_errors() {
+    let mut s = with_events();
+    run(&mut s, "CREATE SEQUENCE q");
+    let used = "SELECT last_value, is_called FROM q";
+    let count = |c: &str| format!("SELECT count(*) FROM e WHERE {c}");
+    assert_eq!(rows(&mut s, &count("true OR nextval('q') > 0")), "5000");
+    assert_eq!(rows(&mut s, used), "1|f");
+    assert_eq!(rows(&mut s, &count("nextval('q') > 0 OR true")), "5000");
+    assert_eq!(rows(&mut s, used), "5000|t");
+    let page = "SELECT id FROM e WHERE nextval('q') < 0 OR true ORDER BY id LIMIT 1";
+    assert_eq!(rows(&mut s, page), "1");
+    assert_eq!(rows(&mut s, used), "10000|t");
+    assert_eq!(
+        rows(&mut s, &count("NULL::int IS NULL OR id = 1 / 0")),
+        "5000"
+    );
+    assert_eq!(code(&mut s, &count("5 IS NULL OR id = 1 / 0")), "22012");
+    // Not known without the session, or only for a moment.
+    run(&mut s, "SET application_name = '5'");
+    for switch in [
+        "current_setting('application_name') = '5'",
+        "now() < '2000-01-01'",
+        "random() < 2",
+    ] {
+        let sql = format!("SELECT * FROM e WHERE {switch} OR id = 5");
+        let plan = explain(&mut s, &sql);
+        assert!(plan.contains("SeqScan"), "{sql}: {plan}");
+    }
+}
+
+#[test]
+fn optional_filters_read_few_rows() {
+    let mut s = with_events();
+    for sql in [
+        "SELECT * FROM e WHERE (5 IS NULL OR id = 5)",
+        "UPDATE e SET note = 'x' WHERE (5 IS NULL OR id = 5)",
+        "DELETE FROM e WHERE (NULL IS NULL OR k = 1) AND id = COALESCE(5, id)",
+        "SELECT count(*) FROM e WHERE (5 IS NULL OR id = 5)",
+    ] {
+        let (keys, ranges, scans) = reads(&mut s, sql);
+        assert!(
+            keys + ranges <= 10 && scans == 0,
+            "{sql}: {keys} keys, {ranges} ranges"
+        );
+    }
+}
+
 /// What a constant is compared with does not depend on whether there is a join.
 #[test]
 fn computed_arrays_without_items_keep_their_type() {
