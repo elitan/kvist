@@ -1,6 +1,7 @@
 //! Finds rows by the values that `=`, `IN (..)` and `= ANY(..)` allow for the leading columns of the
 //! primary key or of an index.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
@@ -323,7 +324,7 @@ fn cheapest_key(
             continue;
         }
         // Use the first `matched` columns, if that is cheaper than what is known so far.
-        let mut consider = |keys: &[KeyRows<'_, Vec<u8>>], matched: usize| {
+        let mut consider = |keys: Cow<'_, [KeyRows<'_, Vec<u8>>]>, matched: usize| {
             let max = best.as_ref().map_or(Some(limit), |b| b.cost.checked_sub(1));
             let key_columns = index.map_or(&schema.primary_key, |i| &i.columns);
             let whole_row_key = index.is_none() && matched == key_columns.len();
@@ -331,7 +332,7 @@ fn cheapest_key(
                 && let Some(max) = max
                 && let Some(cost) = lookup_cost(
                     planning,
-                    keys,
+                    &keys,
                     index.is_none(),
                     whole_row_key,
                     max,
@@ -344,7 +345,9 @@ fn cheapest_key(
                     columns: (cols[..matched].iter())
                         .map(|&c| schema.columns[c].name.clone())
                         .collect(),
-                    keys: keys.iter().map(|(key, _)| key.clone()).collect(),
+                    keys: (keys.into_owned().into_iter())
+                        .map(|(key, _)| key)
+                        .collect(),
                     whole_row_key,
                     cost,
                 });
@@ -395,7 +398,7 @@ fn cheapest_key(
             };
             if combinations > keys.len() && combinations as u64 > FEW_LOOKUPS {
                 // Reading more rows for each of fewer keys may be cheaper.
-                consider(&keys, matched)?;
+                consider(Cow::Borrowed(&keys), matched)?;
                 let max = MAX_COMBINATIONS.max(rows.len());
                 if combinations as u64 > limit || keys.len() > 1 && combinations > max {
                     keys.clear();
@@ -429,7 +432,7 @@ fn cheapest_key(
             keys = longer;
             matched += 1;
         }
-        consider(&keys, matched)?;
+        consider(Cow::Owned(keys), matched)?;
         if best.as_ref().is_some_and(|b| b.cost == 0) {
             // No row can match.
             break;
