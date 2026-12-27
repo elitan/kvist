@@ -42,8 +42,8 @@ pub use manager::{
     PreparedRestore, check_disk_space, interrupted_restore, partial_backup_id,
 };
 pub use replication::{
-    ReplicaSyncReport, ReplicationClientTls, ReplicationPrimary, ReplicationReplica,
-    ReplicationServerTls,
+    ReplicaFollower, ReplicaHandle, ReplicaStatus, ReplicaSyncReport, ReplicationClientTls,
+    ReplicationPrimary, ReplicationReplica, ReplicationServerTls, StandbyWatermark,
 };
 pub use tiering::{
     LocalObjectStore, ObjectStore, RemoteBranchRef, S3Config, S3HttpObjectStore, TierError,

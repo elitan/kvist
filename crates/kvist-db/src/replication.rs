@@ -31,10 +31,20 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use crate::tiering::hmac_sha256;
 
 const REPL_MAGIC: &[u8; 4] = b"KREP";
+const ACK_MAGIC: &[u8; 4] = b"KACK";
+/// Wire size of a replica durable confirmation frame: `[4B "KACK"][8B generation][32B mac]`.
+const ACK_FRAME_LEN: usize = 4 + 8 + 32;
 /// A peer that does not finish the handshake in time is dropped.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Post-handshake idle read timeout to prevent Slowloris connections on the primary.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounded time the primary waits for a replica's optional durable `KACK` after flushing the page
+/// stream. Legacy replicas close immediately (EOF), so they do not incur this wait.
+const ACK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Minimum initial backoff when a continuous follower encounters a transient sync error.
+const MIN_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+/// Maximum backoff between follower retries after consecutive sync errors.
+const MAX_ERROR_BACKOFF: Duration = Duration::from_secs(5);
 /// Before it answers, the primary writes a checkpoint and reads all of its pages. A replica waits
 /// this many times longer for that than for anything else.
 const PREPARE_FACTOR: u32 = 60;
@@ -51,6 +61,26 @@ fn stream_mac(secret: &str, server: &[u8; 32], client: &[u8; 32], digest: Sha256
     hmac_sha256(
         secret.as_bytes(),
         &[b"stream", server.as_slice(), client, &digest].concat(),
+    )
+}
+
+/// Proof that a replica durably persisted `confirmed_generation` (after fsync, verification,
+/// atomic rename, and directory fsync), bound to the session nonces and shared secret.
+fn ack_mac(
+    secret: &str,
+    server: &[u8; 32],
+    client: &[u8; 32],
+    confirmed_generation: u64,
+) -> [u8; 32] {
+    hmac_sha256(
+        secret.as_bytes(),
+        &[
+            b"ack".as_slice(),
+            server.as_slice(),
+            client.as_slice(),
+            &confirmed_generation.to_be_bytes(),
+        ]
+        .concat(),
     )
 }
 
@@ -318,8 +348,180 @@ impl PrimaryEndpoint {
 #[derive(Debug, Clone)]
 pub struct ReplicaSyncReport {
     pub generation: u64,
+    pub commit_id: u64,
     pub pages_received: usize,
     pub total_pages: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WatermarkSnapshot {
+    generation: u64,
+    commit_id: u64,
+}
+
+struct StandbyWatermarkInner {
+    durable_generation: AtomicU64,
+    durable_commit_id: AtomicU64,
+    confirmed_syncs: AtomicU64,
+    /// Serializes atomic watermark updates with `watch::Sender` updates so concurrent replica
+    /// ACKs always publish monotonically non-decreasing `(generation, commit_id)` snapshots.
+    update_lock: parking_lot::Mutex<()>,
+    tx: watch::Sender<WatermarkSnapshot>,
+}
+
+/// Tracks the highest checkpoint generation and commit ID durably acknowledged (`KACK`) by at
+/// least one authenticated standby replica.
+///
+/// Obtain a cloneable handle via [`ReplicationPrimary::standby_watermark`] before calling
+/// [`ReplicationPrimary::serve`].
+#[derive(Clone)]
+pub struct StandbyWatermark {
+    inner: Arc<StandbyWatermarkInner>,
+}
+
+impl std::fmt::Debug for StandbyWatermark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StandbyWatermark")
+            .field("durable_generation", &self.durable_generation())
+            .field("durable_commit_id", &self.durable_commit_id())
+            .field("confirmed_syncs", &self.confirmed_syncs())
+            .finish()
+    }
+}
+
+impl StandbyWatermark {
+    fn new() -> Self {
+        let (tx, _rx) = watch::channel(WatermarkSnapshot::default());
+        Self {
+            inner: Arc::new(StandbyWatermarkInner {
+                durable_generation: AtomicU64::new(0),
+                durable_commit_id: AtomicU64::new(0),
+                confirmed_syncs: AtomicU64::new(0),
+                update_lock: parking_lot::Mutex::new(()),
+                tx,
+            }),
+        }
+    }
+
+    /// Highest checkpoint generation durably confirmed by a standby replica.
+    pub fn durable_generation(&self) -> u64 {
+        self.inner.durable_generation.load(Ordering::Acquire)
+    }
+
+    /// Highest commit ID durably confirmed by a standby replica.
+    pub fn durable_commit_id(&self) -> u64 {
+        self.inner.durable_commit_id.load(Ordering::Acquire)
+    }
+
+    /// Total number of authenticated durable `KACK` confirmations received from standbys.
+    pub fn confirmed_syncs(&self) -> u64 {
+        self.inner.confirmed_syncs.load(Ordering::Acquire)
+    }
+
+    /// Wait until at least one standby has durably acknowledged `commit_id >= target_commit_id`.
+    ///
+    /// Returns `Ok(durable_commit_id)` once reached, or `Err(ErrorKind::TimedOut)` if `timeout`
+    /// elapses before a standby confirms it.
+    pub async fn wait_for_commit(
+        &self,
+        target_commit_id: u64,
+        timeout: Duration,
+    ) -> std::io::Result<u64> {
+        let current = self.durable_commit_id();
+        if current >= target_commit_id {
+            return Ok(current);
+        }
+        let mut rx = self.inner.tx.subscribe();
+        let current = rx.borrow_and_update().commit_id;
+        if current >= target_commit_id {
+            return Ok(current);
+        }
+        match tokio::time::timeout(
+            timeout,
+            rx.wait_for(|snap| snap.commit_id >= target_commit_id),
+        )
+        .await
+        {
+            Ok(Ok(snap)) => Ok(snap.commit_id),
+            Ok(Err(_)) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "standby watermark channel closed",
+            )),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "timed out waiting for standby commit_id >= {target_commit_id} (durable={})",
+                    self.durable_commit_id()
+                ),
+            )),
+        }
+    }
+
+    /// Wait until at least one standby has durably acknowledged `generation >= target_generation`.
+    ///
+    /// Returns `Ok(durable_generation)` once reached, or `Err(ErrorKind::TimedOut)` if `timeout`
+    /// elapses before a standby confirms it.
+    pub async fn wait_for_generation(
+        &self,
+        target_generation: u64,
+        timeout: Duration,
+    ) -> std::io::Result<u64> {
+        let current = self.durable_generation();
+        if current >= target_generation {
+            return Ok(current);
+        }
+        let mut rx = self.inner.tx.subscribe();
+        let current = rx.borrow_and_update().generation;
+        if current >= target_generation {
+            return Ok(current);
+        }
+        match tokio::time::timeout(
+            timeout,
+            rx.wait_for(|snap| snap.generation >= target_generation),
+        )
+        .await
+        {
+            Ok(Ok(snap)) => Ok(snap.generation),
+            Ok(Err(_)) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "standby watermark channel closed",
+            )),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "timed out waiting for standby generation >= {target_generation} (durable={})",
+                    self.durable_generation()
+                ),
+            )),
+        }
+    }
+
+    fn record_ack(&self, generation: u64, commit_id: u64) {
+        let _guard = self.inner.update_lock.lock();
+        let new_gen = self
+            .inner
+            .durable_generation
+            .fetch_max(generation, Ordering::AcqRel)
+            .max(generation);
+        let new_commit = self
+            .inner
+            .durable_commit_id
+            .fetch_max(commit_id, Ordering::AcqRel)
+            .max(commit_id);
+        self.inner.confirmed_syncs.fetch_add(1, Ordering::AcqRel);
+        let next = WatermarkSnapshot {
+            generation: new_gen,
+            commit_id: new_commit,
+        };
+        self.inner.tx.send_if_modified(|current| {
+            if *current != next {
+                *current = next;
+                true
+            } else {
+                false
+            }
+        });
+    }
 }
 
 /// Primary replication server: serves incremental 4KB CoW page deltas over TCP (optionally TLS).
@@ -327,6 +529,8 @@ pub struct ReplicationPrimary {
     store: KvistStore,
     secret: String,
     tls: Option<TlsAcceptor>,
+    watermark: StandbyWatermark,
+    ack_timeout: Duration,
 }
 
 impl ReplicationPrimary {
@@ -335,7 +539,15 @@ impl ReplicationPrimary {
             store,
             secret: String::new(),
             tls: None,
+            watermark: StandbyWatermark::new(),
+            ack_timeout: ACK_TIMEOUT,
         }
+    }
+
+    /// Cloneable handle tracking the highest checkpoint generation and commit ID durably
+    /// acknowledged (`KACK`) by standby replicas.
+    pub fn standby_watermark(&self) -> StandbyWatermark {
+        self.watermark.clone()
     }
 
     /// Only serve replicas that know `secret`. Required to listen beyond loopback.
@@ -354,6 +566,13 @@ impl ReplicationPrimary {
     /// Require TLS on all incoming replication connections using a pre-built `rustls` config.
     pub fn with_tls_config(mut self, config: Arc<ServerConfig>) -> Self {
         self.tls = Some(TlsAcceptor::from(config));
+        self
+    }
+
+    /// Override how long the primary waits after flushing the page stream for a replica's
+    /// optional durable `KACK` frame. Default: 10 seconds.
+    pub fn with_ack_timeout(mut self, timeout: Duration) -> Self {
+        self.ack_timeout = timeout;
         self
     }
 
@@ -386,6 +605,8 @@ impl ReplicationPrimary {
                     let store = self.store.clone();
                     let secret = self.secret.clone();
                     let tls = self.tls.clone();
+                    let watermark = self.watermark.clone();
+                    let ack_timeout = self.ack_timeout;
                     tokio::spawn(async move {
                         let res = match tls {
                             Some(acceptor) => {
@@ -396,13 +617,23 @@ impl ReplicationPrimary {
                                 .await
                                 {
                                     Ok(Ok(tls_stream)) => {
-                                        handle_replica_conn(tls_stream, store, &secret).await
+                                        handle_replica_conn(
+                                            tls_stream,
+                                            store,
+                                            &secret,
+                                            watermark,
+                                            ack_timeout,
+                                        )
+                                        .await
                                     }
                                     Ok(Err(e)) => Err(e),
                                     Err(elapsed) => Err(elapsed.into()),
                                 }
                             }
-                            None => handle_replica_conn(stream, store, &secret).await,
+                            None => {
+                                handle_replica_conn(stream, store, &secret, watermark, ack_timeout)
+                                    .await
+                            }
                         };
                         if let Err(e) = res {
                             tracing::warn!(error = %e, "replication connection failed");
@@ -415,10 +646,48 @@ impl ReplicationPrimary {
     }
 }
 
+enum AckRead {
+    /// Peer closed the connection before sending any ACK byte (legacy replica or dropped).
+    Eof,
+    /// Received a complete 44-byte `KACK` frame.
+    Frame([u8; ACK_FRAME_LEN]),
+}
+
+async fn read_optional_ack<S>(stream: &mut S) -> std::io::Result<AckRead>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut buf = [0u8; ACK_FRAME_LEN];
+    let mut read = 0usize;
+    while read < ACK_FRAME_LEN {
+        match stream.read(&mut buf[read..]).await {
+            Ok(0) => {
+                if read == 0 {
+                    return Ok(AckRead::Eof);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("truncated replica KACK frame ({read}/{ACK_FRAME_LEN} bytes)"),
+                ));
+            }
+            Ok(n) => read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if read == 0 && e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                // TLS peer closed the TCP socket without close_notify before sending any ACK byte.
+                return Ok(AckRead::Eof);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(AckRead::Frame(buf))
+}
+
 async fn handle_replica_conn<S>(
     mut stream: S,
     store: KvistStore,
     secret: &str,
+    watermark: StandbyWatermark,
+    ack_timeout: Duration,
 ) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -473,7 +742,7 @@ where
 
     // Stream changed pages from a pinned checkpoint off the Tokio worker thread using a
     // bounded 64-page (256 KiB) channel so concurrent initial syncs use constant memory.
-    let (hdr_tx, hdr_rx) = tokio::sync::oneshot::channel::<std::io::Result<(u64, u64, u32)>>();
+    let (hdr_tx, hdr_rx) = tokio::sync::oneshot::channel::<std::io::Result<(u64, u64, u64, u32)>>();
     let (page_tx, mut page_rx) =
         tokio::sync::mpsc::channel::<std::io::Result<(PageId, [u8; PAGE_SIZE])>>(64);
     let producer = tokio::task::spawn_blocking(move || {
@@ -488,6 +757,31 @@ where
         let active_sb = checkpoint.active_superblock_page();
         let generation = checkpoint.generation();
         let total_pages = checkpoint.total_pages();
+        // Extract the exact commit ID covered by THIS pinned checkpoint snapshot from its encoded
+        // superblock (`commit_seq`, falling back to `main`'s pinned head for an initial commit-1
+        // checkpoint) so we never over-report commits that land after `read_checkpoint()`.
+        let sb_page = match checkpoint.read_page(active_sb).map_err(other) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = hdr_tx.send(Err(e));
+                return;
+            }
+        };
+        let sb = match Superblock::decode(&sb_page).map_err(other) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = hdr_tx.send(Err(e));
+                return;
+            }
+        };
+        let max_branch_head = store
+            .list_branches()
+            .into_iter()
+            .filter_map(|b| checkpoint.branch_head(&b.name).ok())
+            .map(|c| c.0)
+            .max()
+            .unwrap_or(0);
+        let checkpoint_commit_id = sb.commit_seq.max(max_branch_head);
         let mut changed_pids = Vec::new();
         for pid in 0..total_pages {
             if pid < FIRST_DATA_PAGE && pid != active_sb {
@@ -507,7 +801,12 @@ where
             }
         }
         if hdr_tx
-            .send(Ok((generation, total_pages, changed_pids.len() as u32)))
+            .send(Ok((
+                generation,
+                checkpoint_commit_id,
+                total_pages,
+                changed_pids.len() as u32,
+            )))
             .is_err()
         {
             return;
@@ -520,7 +819,7 @@ where
         }
     });
 
-    let (generation, total_pages, delta_count) = hdr_rx
+    let (generation, checkpoint_commit_id, total_pages, delta_count) = hdr_rx
         .await
         .map_err(|_| std::io::Error::other("replication producer aborted"))??;
 
@@ -555,9 +854,47 @@ where
         writer.flush().await
     })
     .await??;
-    let _ = tokio::time::timeout(REQUEST_TIMEOUT, writer.shutdown()).await;
+    drop(writer);
+    // Ensure `CheckpointReader` (and its GC read lock) is dropped before waiting for `KACK`.
     let _ = producer.await;
-    Ok(())
+
+    // Wait for optional authenticated durable confirmation frame from the replica:
+    //   [4B "KACK"][8B confirmed_generation][32B mac]
+    // Legacy replicas close the stream immediately after verifying the response MAC (EOF),
+    // which succeeds without advancing the durable standby watermark.
+    let ack_res = match tokio::time::timeout(ack_timeout, read_optional_ack(&mut stream)).await {
+        Ok(Ok(AckRead::Eof)) => Ok(()),
+        Ok(Ok(AckRead::Frame(frame))) => {
+            if &frame[0..4] != ACK_MAGIC {
+                Err(invalid("bad replica KACK magic"))
+            } else {
+                let confirmed_gen = u64::from_be_bytes(frame[4..12].try_into().unwrap());
+                let ack_tag: [u8; 32] = frame[12..44].try_into().unwrap();
+                let expected = ack_mac(secret, &server_nonce, &client_nonce, confirmed_gen);
+                if !mac_matches(&ack_tag, &expected) {
+                    Err(denied("replica sent a forged or corrupted KACK MAC"))
+                } else if confirmed_gen != generation {
+                    Err(invalid(format!(
+                        "replica KACK generation mismatch: expected {generation}, got {confirmed_gen}"
+                    )))
+                } else {
+                    watermark.record_ack(generation, checkpoint_commit_id);
+                    Ok(())
+                }
+            }
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_) => {
+            tracing::debug!(
+                generation,
+                "timed out waiting for replica KACK; leaving standby watermark unchanged"
+            );
+            Ok(())
+        }
+    };
+
+    let _ = tokio::time::timeout(REQUEST_TIMEOUT, stream.shutdown()).await;
+    ack_res
 }
 
 /// The next version of the data file. Deleted when dropped, unless it was renamed: also if the sync
@@ -624,10 +961,353 @@ impl StagedFile {
         self.file.seek(SeekFrom::Start(pid * PAGE_SIZE as u64))?;
         self.file.write_all(page)
     }
+
+    fn mark_renamed(&mut self) {
+        self.renamed = true;
+    }
 }
 
 fn invalid(what: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, what.into())
+}
+
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+enum ReplicationStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl ReplicationStream {
+    async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.write_all(buf).await,
+            Self::Tls(s) => s.write_all(buf).await,
+        }
+    }
+
+    async fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush().await,
+            Self::Tls(s) => s.flush().await,
+        }
+    }
+
+    async fn shutdown(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.shutdown().await,
+            Self::Tls(s) => s.shutdown().await,
+        }
+    }
+}
+
+struct PendingAck {
+    stream: ReplicationStream,
+    server_nonce: [u8; 32],
+    client_nonce: [u8; 32],
+    generation: u64,
+}
+
+async fn send_ack(mut pending: PendingAck, secret: &str, timeout: Duration) -> std::io::Result<()> {
+    let tag = ack_mac(
+        secret,
+        &pending.server_nonce,
+        &pending.client_nonce,
+        pending.generation,
+    );
+    let mut frame = [0u8; ACK_FRAME_LEN];
+    frame[0..4].copy_from_slice(ACK_MAGIC);
+    frame[4..12].copy_from_slice(&pending.generation.to_be_bytes());
+    frame[12..44].copy_from_slice(&tag);
+    tokio::time::timeout(timeout, async {
+        pending.stream.write_all(&frame).await?;
+        pending.stream.flush().await?;
+        let _ = pending.stream.shutdown().await;
+        Ok::<(), std::io::Error>(())
+    })
+    .await?
+}
+
+/// Snapshot of a [`ReplicaFollower`]'s health and replication progress.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplicaStatus {
+    pub sync_count: u64,
+    pub consecutive_errors: u64,
+    pub last_error: Option<String>,
+    pub latest_generation: u64,
+    pub latest_commit_id: u64,
+}
+
+struct ReplicaHandleInner {
+    store: std::sync::RwLock<Option<Arc<KvistStore>>>,
+    latest_generation: AtomicU64,
+    latest_commit_id: AtomicU64,
+    commit_tx: watch::Sender<u64>,
+    status: std::sync::RwLock<ReplicaStatus>,
+}
+
+/// Cloneable reader handle for a continuously running [`ReplicaFollower`].
+///
+/// Provides lock-free access to commit/generation watermarks, instant snapshots of the latest
+/// read-only `Arc<KvistStore>`, and read-your-writes [`Self::wait_for_commit`].
+#[derive(Clone)]
+pub struct ReplicaHandle {
+    inner: Arc<ReplicaHandleInner>,
+}
+
+impl std::fmt::Debug for ReplicaHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplicaHandle")
+            .field("has_store", &self.store().is_some())
+            .field("latest_generation", &self.latest_generation())
+            .field("latest_commit_id", &self.latest_commit_id())
+            .field("status", &self.status())
+            .finish()
+    }
+}
+
+impl ReplicaHandle {
+    fn new(initial_store: Option<KvistStore>, last_commit_id: u64) -> Self {
+        let (store, initial_gen, initial_commit) = match initial_store {
+            Some(s) => {
+                let generation = s.stats().checkpoint_generation;
+                let cid = s
+                    .latest_commits(1)
+                    .first()
+                    .map(|c| c.id.0)
+                    .unwrap_or(0)
+                    .max(last_commit_id);
+                (Some(Arc::new(s)), generation, cid)
+            }
+            None => (None, 0, last_commit_id),
+        };
+        let (commit_tx, _rx) = watch::channel(initial_commit);
+        Self {
+            inner: Arc::new(ReplicaHandleInner {
+                store: std::sync::RwLock::new(store),
+                latest_generation: AtomicU64::new(initial_gen),
+                latest_commit_id: AtomicU64::new(initial_commit),
+                commit_tx,
+                status: std::sync::RwLock::new(ReplicaStatus {
+                    sync_count: 0,
+                    consecutive_errors: 0,
+                    last_error: None,
+                    latest_generation: initial_gen,
+                    latest_commit_id: initial_commit,
+                }),
+            }),
+        }
+    }
+
+    /// Latest atomically installed read-only `KvistStore` snapshot, if at least one sync has
+    /// succeeded.
+    pub fn store(&self) -> Option<Arc<KvistStore>> {
+        self.inner
+            .store
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Highest commit ID installed in [`Self::store`].
+    pub fn latest_commit_id(&self) -> u64 {
+        self.inner.latest_commit_id.load(Ordering::Acquire)
+    }
+
+    /// Highest checkpoint generation installed in [`Self::store`].
+    pub fn latest_generation(&self) -> u64 {
+        self.inner.latest_generation.load(Ordering::Acquire)
+    }
+
+    /// Current sync health and error counters for the follower.
+    pub fn status(&self) -> ReplicaStatus {
+        self.inner
+            .status
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Wait until the follower has atomically installed a snapshot with
+    /// `commit_id >= target_commit_id` (providing read-your-writes visibility on [`Self::store`]).
+    ///
+    /// Valid KvistStore commit IDs start at `1`; passing `0` returns immediately with the current
+    /// watermark. Returns `Ok(latest_commit_id)` once reached, or `Err(ErrorKind::TimedOut)` if
+    /// `timeout` elapses first.
+    pub async fn wait_for_commit(
+        &self,
+        target_commit_id: u64,
+        timeout: Duration,
+    ) -> std::io::Result<u64> {
+        let current = self.latest_commit_id();
+        if current >= target_commit_id {
+            return Ok(current);
+        }
+        let mut rx = self.inner.commit_tx.subscribe();
+        let current = *rx.borrow_and_update();
+        if current >= target_commit_id {
+            return Ok(current);
+        }
+        match tokio::time::timeout(timeout, rx.wait_for(|&cid| cid >= target_commit_id)).await {
+            Ok(Ok(cid)) => Ok(*cid),
+            Ok(Err(_)) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "replica follower commit channel closed",
+            )),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "timed out waiting for replica commit_id >= {target_commit_id} (latest={})",
+                    self.latest_commit_id()
+                ),
+            )),
+        }
+    }
+
+    fn record_sync(&self, store: KvistStore, report: &ReplicaSyncReport) {
+        // Install the new store snapshot BEFORE advancing commit watermarks or notifying
+        // waiters so any caller waking from `wait_for_commit` immediately observes the new store.
+        {
+            let mut guard = self
+                .inner
+                .store
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(Arc::new(store));
+        }
+
+        let generation = self
+            .inner
+            .latest_generation
+            .fetch_max(report.generation, Ordering::AcqRel)
+            .max(report.generation);
+        let cid = self
+            .inner
+            .latest_commit_id
+            .fetch_max(report.commit_id, Ordering::AcqRel)
+            .max(report.commit_id);
+
+        {
+            let mut status = self
+                .inner
+                .status
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            status.sync_count += 1;
+            status.consecutive_errors = 0;
+            status.last_error = None;
+            status.latest_generation = generation;
+            status.latest_commit_id = cid;
+        }
+
+        self.inner.commit_tx.send_if_modified(|current| {
+            if cid > *current {
+                *current = cid;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn record_error(&self, err: &std::io::Error) -> u64 {
+        let mut status = self
+            .inner
+            .status
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        status.consecutive_errors += 1;
+        status.last_error = Some(err.to_string());
+        status.consecutive_errors
+    }
+}
+
+/// Continuously syncing background replica task created by [`ReplicationReplica::spawn_follower`].
+pub struct ReplicaFollower {
+    handle: ReplicaHandle,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl std::fmt::Debug for ReplicaFollower {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplicaFollower")
+            .field("handle", &self.handle)
+            .field("finished", &self.task.is_finished())
+            .finish()
+    }
+}
+
+impl ReplicaFollower {
+    /// Cloneable handle for querying the replica store, status, and commit watermarks.
+    pub fn handle(&self) -> ReplicaHandle {
+        self.handle.clone()
+    }
+
+    pub fn store(&self) -> Option<Arc<KvistStore>> {
+        self.handle.store()
+    }
+
+    pub fn latest_commit_id(&self) -> u64 {
+        self.handle.latest_commit_id()
+    }
+
+    pub fn latest_generation(&self) -> u64 {
+        self.handle.latest_generation()
+    }
+
+    pub fn status(&self) -> ReplicaStatus {
+        self.handle.status()
+    }
+
+    pub async fn wait_for_commit(
+        &self,
+        target_commit_id: u64,
+        timeout: Duration,
+    ) -> std::io::Result<u64> {
+        self.handle.wait_for_commit(target_commit_id, timeout).await
+    }
+
+    /// Immediately cancel the background follower task.
+    pub fn abort(&self) {
+        self.task.abort();
+    }
+
+    /// Wait for the follower task to exit cleanly after its shutdown signal fires.
+    pub async fn join(self) -> std::io::Result<()> {
+        self.task.await.map_err(std::io::Error::other)
+    }
+}
+
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        if shutdown.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn wait_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+    if *shutdown.borrow() {
+        return true;
+    }
+    if delay.is_zero() {
+        tokio::task::yield_now().await;
+        return *shutdown.borrow();
+    }
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown) => true,
+        () = tokio::time::sleep(delay) => *shutdown.borrow(),
+    }
 }
 
 /// Read-Replica client: pulls ONLY changed 4KB CoW pages from a `ReplicationPrimary` over TCP
@@ -638,6 +1318,7 @@ pub struct ReplicationReplica {
     endpoint: PrimaryEndpoint,
     local_dir: PathBuf,
     store: Option<KvistStore>,
+    last_commit_id: u64,
     secret: String,
     timeout: Duration,
     tls: Option<TlsConnector>,
@@ -650,6 +1331,7 @@ impl ReplicationReplica {
             endpoint: PrimaryEndpoint::Addr(primary_addr),
             local_dir: local_dir.into(),
             store: None,
+            last_commit_id: 0,
             secret: String::new(),
             timeout: REQUEST_TIMEOUT,
             tls: None,
@@ -675,6 +1357,7 @@ impl ReplicationReplica {
             endpoint: parsed,
             local_dir: local_dir.into(),
             store: None,
+            last_commit_id: 0,
             secret: String::new(),
             timeout: REQUEST_TIMEOUT,
             tls,
@@ -739,22 +1422,41 @@ impl ReplicationReplica {
         }
     }
 
-    /// Get the changed pages from the primary, and write them to `staged`.
+    /// Get the changed pages from the primary, write them to `staged`, and return the open
+    /// stream so `sync_once` can send the authenticated `KACK` only after local durability.
     async fn receive(
         &self,
         staged: &mut StagedFile,
         known: &HashMap<PageId, [u8; 32]>,
         tls_server_name: Option<ServerName<'static>>,
-    ) -> std::io::Result<ReplicaSyncReport> {
+    ) -> std::io::Result<(ReplicaSyncReport, PendingAck)> {
         let limit = self.timeout;
         let tcp = tokio::time::timeout(limit, self.endpoint.connect()).await??;
         match (&self.tls, tls_server_name) {
             (Some(connector), Some(server_name)) => {
                 let tls_stream =
                     tokio::time::timeout(limit, connector.connect(server_name, tcp)).await??;
-                self.receive_over(tls_stream, staged, known).await
+                let (report, stream, server_nonce, client_nonce) =
+                    self.receive_over(tls_stream, staged, known).await?;
+                let pending = PendingAck {
+                    stream: ReplicationStream::Tls(Box::new(stream)),
+                    server_nonce,
+                    client_nonce,
+                    generation: report.generation,
+                };
+                Ok((report, pending))
             }
-            (None, None) => self.receive_over(tcp, staged, known).await,
+            (None, None) => {
+                let (report, stream, server_nonce, client_nonce) =
+                    self.receive_over(tcp, staged, known).await?;
+                let pending = PendingAck {
+                    stream: ReplicationStream::Plain(stream),
+                    server_nonce,
+                    client_nonce,
+                    generation: report.generation,
+                };
+                Ok((report, pending))
+            }
             _ => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "inconsistent TLS configuration on replication replica",
@@ -767,7 +1469,7 @@ impl ReplicationReplica {
         mut stream: S,
         staged: &mut StagedFile,
         known: &HashMap<PageId, [u8; 32]>,
-    ) -> std::io::Result<ReplicaSyncReport>
+    ) -> std::io::Result<(ReplicaSyncReport, S, [u8; 32], [u8; 32])>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -853,19 +1555,31 @@ impl ReplicationReplica {
                 "the pages from the primary were damaged on the way",
             ));
         }
-        let _ = tokio::time::timeout(limit, stream.shutdown()).await;
-        staged.file.sync_all()?;
-        Ok(ReplicaSyncReport {
-            generation,
-            pages_received: delta_count as usize,
-            total_pages,
-        })
+        let inner_stream = stream.into_inner();
+        Ok((
+            ReplicaSyncReport {
+                generation,
+                commit_id: 0,
+                pages_received: delta_count as usize,
+                total_pages,
+            },
+            inner_stream,
+            server_nonce,
+            client_nonce,
+        ))
     }
 
-    /// Pull incremental 4KB CoW page deltas from primary and reopen the replica `KvistStore`!
-    ///
-    /// If this fails, or its future is dropped, the replica stays as it was.
-    pub async fn sync_once(&mut self) -> std::io::Result<ReplicaSyncReport> {
+    async fn sync_once_internal<F>(
+        &mut self,
+        mut shutdown: Option<&mut watch::Receiver<bool>>,
+        on_installed: F,
+    ) -> std::io::Result<Option<ReplicaSyncReport>>
+    where
+        F: FnOnce(&KvistStore, &ReplicaSyncReport),
+    {
+        if shutdown.as_deref().is_some_and(|rx| *rx.borrow()) {
+            return Ok(None);
+        }
         let tls_server_name = self.resolve_tls_server_name()?;
         let data_path = self.local_dir.join("kvist.data");
         let wal_path = self.local_dir.join("kvist.wal");
@@ -873,6 +1587,7 @@ impl ReplicationReplica {
 
         // Copy the existing `kvist.data` BEFORE opening the replication stream so
         // copying a large local file never stalls the primary's response write timeout.
+        // Always await this blocking task to completion so `DirLock` is never detached on shutdown.
         let (mut staged, known) = tokio::task::spawn_blocking({
             let (local_dir, data_path) = (self.local_dir.clone(), data_path.clone());
             move || {
@@ -887,54 +1602,183 @@ impl ReplicationReplica {
         })
         .await
         .map_err(std::io::Error::other)??;
-        let report = self.receive(&mut staged, &known, tls_server_name).await?;
 
-        // Never replace a working replica with something that cannot be opened.
-        let staged_io = OsFileIo::open(&staged.path);
-        let opened = staged_io.and_then(|io| {
-            let (wal, clock) = (Arc::new(SimIo::new()), Arc::new(SystemClock));
-            KvistStore::open_with_io(Arc::new(io), wal, clock, StoreConfig::default())
-        });
-        drop(opened.map_err(|e| invalid(format!("cannot open the pages from the primary: {e}")))?);
+        if shutdown.as_deref().is_some_and(|rx| *rx.borrow()) {
+            drop(staged);
+            return Ok(None);
+        }
 
-        // Park any existing WAL before atomic rename so a crash after rename never replays stale
-        // WAL records, while a failed rename restores the prior WAL cleanly.
-        let parked_wal = match fs::rename(&wal_path, &wal_bak) {
-            Ok(()) => {
-                #[cfg(unix)]
-                if let Ok(dir) = File::open(&self.local_dir) {
-                    let _ = dir.sync_all();
+        let (mut report, pending_ack) = match shutdown.as_deref_mut() {
+            Some(rx) => tokio::select! {
+                biased;
+                () = wait_for_shutdown(rx) => {
+                    drop(staged);
+                    return Ok(None);
                 }
-                true
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e),
+                res = self.receive(&mut staged, &known, tls_server_name) => res?,
+            },
+            None => self.receive(&mut staged, &known, tls_server_name).await?,
         };
 
-        if let Err(e) = fs::rename(&staged.path, &data_path) {
-            if parked_wal {
-                let _ = fs::rename(&wal_bak, &wal_path);
+        if shutdown.as_deref().is_some_and(|rx| *rx.borrow()) {
+            drop(pending_ack);
+            drop(staged);
+            return Ok(None);
+        }
+
+        // Complete fsync, openability verification, WAL parking, atomic rename, directory fsync,
+        // and read-only reopen BEFORE sending `KACK` to the primary. Always await this blocking
+        // task to completion so `DirLock` is released and `local_dir` is quiescent before any
+        // graceful shutdown (`follower.join()`) returns.
+        let (reopened, commit_id) = tokio::task::spawn_blocking({
+            let local_dir = self.local_dir.clone();
+            move || -> std::io::Result<(KvistStore, u64)> {
+                staged.file.sync_all()?;
+
+                // Never replace a working replica with something that cannot be opened.
+                let staged_io = Arc::new(OsFileIo::open(&staged.path).map_err(|e| {
+                    invalid(format!("cannot open the pages from the primary: {e}"))
+                })?);
+                let staged_sb = Superblock::load_latest(&*staged_io).map_err(|e| {
+                    invalid(format!("cannot read superblock from the primary: {e}"))
+                })?;
+                let (wal, clock) = (Arc::new(SimIo::new()), Arc::new(SystemClock));
+                let opened =
+                    KvistStore::open_with_io(staged_io, wal, clock, StoreConfig::default())
+                        .map_err(|e| {
+                            invalid(format!("cannot open the pages from the primary: {e}"))
+                        })?;
+                drop(opened);
+
+                // Park any existing WAL before atomic rename so a crash after rename never replays
+                // stale WAL records, while a failed rename restores the prior WAL cleanly.
+                let parked_wal = match fs::rename(&wal_path, &wal_bak) {
+                    Ok(()) => {
+                        sync_dir(&local_dir)?;
+                        true
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => return Err(e),
+                };
+
+                if let Err(e) = fs::rename(&staged.path, &data_path) {
+                    if parked_wal {
+                        let _ = fs::rename(&wal_bak, &wal_path);
+                    }
+                    return Err(e);
+                }
+                staged.mark_renamed();
+                sync_dir(&local_dir)?;
+                if parked_wal {
+                    let _ = fs::remove_file(&wal_bak);
+                    let _ = sync_dir(&local_dir);
+                }
+
+                // Open fresh read-only KvistStore pointing at the newly replicated inode!
+                let reopened = KvistStore::open_read_only(&local_dir, StoreConfig::default())
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                let reopened_latest = reopened
+                    .latest_commits(1)
+                    .first()
+                    .map(|c| c.id.0)
+                    .unwrap_or(0);
+                let sb_commit_seq = staged_sb.map(|sb| sb.commit_seq).unwrap_or(0);
+                let commit_id = sb_commit_seq.max(reopened_latest);
+                Ok((reopened, commit_id))
             }
-            return Err(e);
-        }
-        staged.renamed = true;
-        #[cfg(unix)]
-        if let Ok(dir) = File::open(&self.local_dir) {
-            let _ = dir.sync_all();
-        }
-        if parked_wal {
-            let _ = fs::remove_file(&wal_bak);
-            #[cfg(unix)]
-            if let Ok(dir) = File::open(&self.local_dir) {
-                let _ = dir.sync_all();
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+
+        report.commit_id = commit_id;
+        self.last_commit_id = self.last_commit_id.max(commit_id);
+        self.store = Some(reopened.clone());
+        on_installed(&reopened, &report);
+
+        // Send authenticated durable `KACK` only after fsync, verification, atomic rename,
+        // directory fsync, and handle publication. If the primary already closed or timed out,
+        // do NOT fail the already-committed local replica sync.
+        match shutdown {
+            Some(rx) => {
+                tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(rx) => {}
+                    res = send_ack(pending_ack, &self.secret, self.timeout) => {
+                        if let Err(e) = res {
+                            tracing::debug!(
+                                error = %e,
+                                generation = report.generation,
+                                "failed to send KACK after durable replica swap"
+                            );
+                        }
+                    }
+                }
+            }
+            None => {
+                if let Err(e) = send_ack(pending_ack, &self.secret, self.timeout).await {
+                    tracing::debug!(
+                        error = %e,
+                        generation = report.generation,
+                        "failed to send KACK after durable replica swap"
+                    );
+                }
             }
         }
 
-        // Open fresh read-only KvistStore pointing at the newly replicated inode!
-        let reopened = KvistStore::open_read_only(&self.local_dir, StoreConfig::default())
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        self.store = Some(reopened);
-        Ok(report)
+        Ok(Some(report))
+    }
+
+    /// Pull incremental 4KB CoW page deltas from primary and reopen the replica `KvistStore`!
+    ///
+    /// If this fails, or its future is dropped, the replica stays as it was.
+    pub async fn sync_once(&mut self) -> std::io::Result<ReplicaSyncReport> {
+        self.sync_once_internal(None, |_, _| {})
+            .await
+            .map(|opt| opt.expect("non-cancellable sync_once always returns a report"))
+    }
+
+    /// Spawn a background [`ReplicaFollower`] that continuously pulls deltas on `poll_interval`,
+    /// applies bounded exponential backoff on transient errors (resetting on success), installs
+    /// each new snapshot atomically, and exits cleanly when `shutdown` fires.
+    pub fn spawn_follower(
+        mut self,
+        poll_interval: Duration,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> ReplicaFollower {
+        let handle = ReplicaHandle::new(self.store.clone(), self.last_commit_id);
+        let task_handle = handle.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                let sync_res = self
+                    .sync_once_internal(Some(&mut shutdown), |store, report| {
+                        task_handle.record_sync(store.clone(), report);
+                    })
+                    .await;
+                let delay = match sync_res {
+                    Ok(Some(_)) => poll_interval,
+                    Ok(None) => break,
+                    Err(err) => {
+                        let consecutive = task_handle.record_error(&err);
+                        tracing::warn!(
+                            error = %err,
+                            consecutive_errors = consecutive,
+                            "replica follower sync failed"
+                        );
+                        let shift = consecutive.saturating_sub(1).min(16) as u32;
+                        let base = poll_interval.max(MIN_ERROR_BACKOFF);
+                        let max_backoff = MAX_ERROR_BACKOFF.max(poll_interval);
+                        base.saturating_mul(1u32 << shift).min(max_backoff)
+                    }
+                };
+                if wait_or_shutdown(delay, &mut shutdown).await {
+                    break;
+                }
+            }
+        });
+        ReplicaFollower { handle, task }
     }
 
     pub fn local_dir(&self) -> &Path {
