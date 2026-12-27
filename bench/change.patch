@@ -1,8 +1,8 @@
 diff --git a/crates/kvist-sql/src/executor.rs b/crates/kvist-sql/src/executor.rs
-index 7e1390d34..52a6263ca 100644
+index a2fcd230c..dcfee603e 100644
 --- a/crates/kvist-sql/src/executor.rs
 +++ b/crates/kvist-sql/src/executor.rs
-@@ -98,6 +98,9 @@ mod netting_tests;
+@@ -99,6 +99,9 @@ mod netting_tests;
  mod next_table;
  mod ordered;
  mod ordered_join;
@@ -12,7 +12,7 @@ index 7e1390d34..52a6263ca 100644
  mod procedures;
  #[cfg(test)]
  mod relation_name_tests;
-@@ -1255,6 +1258,8 @@ pub struct Session {
+@@ -1261,6 +1264,8 @@ pub struct Session {
      visited_views: RefCell<HashSet<Vec<u8>>>,
      /// Views and subqueries in `FROM` run as they are written, see `derived.rs`.
      as_written: Cell<bool>,
@@ -21,7 +21,7 @@ index 7e1390d34..52a6263ca 100644
      /// Those that the running search for enums has seen. Without this, views that name each other
      /// several times would take exponential time.
      enums_of_views: RefCell<Option<enums::EnumsOfViews>>,
-@@ -1488,6 +1493,7 @@ impl Session {
+@@ -1494,6 +1499,7 @@ impl Session {
              view_depth: Cell::new(0),
              visited_views: RefCell::default(),
              as_written: Cell::new(false),
@@ -29,7 +29,7 @@ index 7e1390d34..52a6263ca 100644
              enums_of_views: RefCell::default(),
              index_use: Cell::default(),
              subqueries: RefCell::default(),
-@@ -5975,6 +5981,10 @@ impl Session {
+@@ -5981,6 +5987,10 @@ impl Session {
                  Ok((cols, rows))
              }
              SetExpr::Select(sel) => {
@@ -40,7 +40,7 @@ index 7e1390d34..52a6263ca 100644
                  if let Some(found) = self.exec_merged(sel, params, ctes, order_by, limit_hint)? {
                      return Ok(found);
                  }
-@@ -10244,7 +10254,10 @@ impl Session {
+@@ -10250,7 +10260,10 @@ impl Session {
                          let merged = self.merge(sel, order_by, &CteMap::new())?;
                          Ok(merged.map(|m| (m.sel, m.order_by)))
                      },
@@ -52,7 +52,7 @@ index 7e1390d34..52a6263ca 100644
                      depth: Cell::new(0),
                  };
                  let env = RowEnv::empty(params, &self.branch);
-@@ -10256,7 +10269,8 @@ impl Session {
+@@ -10262,7 +10275,8 @@ impl Session {
                          max_lookup_cost: u64::MAX,
                          known_rows: &[],
                      };
@@ -1332,6 +1332,21 @@ index b3905cdb1..88bb96188 100644
      pub(super) fn set_exists_state(&self, sq: &Query, state: Exists) {
          if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
              entry.exists = state;
+diff --git a/crates/kvist-sql/src/thread_state.rs b/crates/kvist-sql/src/thread_state.rs
+index b519c59f5..d71284484 100644
+--- a/crates/kvist-sql/src/thread_state.rs
++++ b/crates/kvist-sql/src/thread_state.rs
+@@ -26,8 +26,8 @@ mod tests {
+     #[rustfmt::skip]
+     const OWN: &[&str] = &[
+         "BUDGET", "CACHE", "COPIED_ROWS", "DECODED_TABLES", "DECODED_VIEWS", "DECODE_ALL",
+-        "KEEP_WHOLE_BATCHES", "KEPT_ROWS", "LIMIT", "MOST_ROWS", "PUSHED_KEYS", "READS",
+-        "READ_EVERYTHING", "ROWS", "TRIES", "VIEW_LOADS", "VOLATILE_CALLS", "WORK", "ZONED",
++        "JOIN_SEARCHES", "KEEP_WHOLE_BATCHES", "KEPT_ROWS", "LIMIT", "MOST_ROWS", "PUSHED_KEYS",
++        "READS", "READ_EVERYTHING", "ROWS", "TRIES", "VIEW_LOADS", "VOLATILE_CALLS", "WORK", "ZONED",
+         // For the operators of `pg_trgm` and long calculations, which these scans leave to the
+         // thread of the statement or stop at the next row.
+         "LIMITS", "RUNNING",
 diff --git a/crates/kvist-sql/tests/joins.rs b/crates/kvist-sql/tests/joins.rs
 index d0bfe56fd..d1eca97f8 100644
 --- a/crates/kvist-sql/tests/joins.rs
