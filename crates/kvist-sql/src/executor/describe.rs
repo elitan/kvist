@@ -11,6 +11,7 @@ use super::*;
 use crate::builtins::is_builtin;
 use crate::parser::reject_calls;
 use crate::suggest::{Kind, Scopes};
+use crate::types::ShownType;
 use crate::typing::{
     TypeEnv, all_fields, expect_type, infer_params, needs_check, needs_resolve, resolve,
     resolve_assigned, resolve_condition, row_items, series_type, static_type, unify_or_fail,
@@ -608,7 +609,14 @@ impl<'a> Describer<'a> {
         if let Ok(Some(table)) = self.session.resolve_table_cached(schema, name) {
             return table.columns.iter().map(info).chain([ctid()]).collect();
         }
-        if let Ok(Some(columns)) = self.session.catalog_columns(schema, name) {
+        if let Ok(Some(mut columns)) = self.session.catalog_columns(schema, name) {
+            if self.shown.is_some() {
+                for c in &mut columns {
+                    if let Some(vector) = ShownType::of_vector_column(&c.name) {
+                        c.data_type = DataType::Shown(vector);
+                    }
+                }
+            }
             // Clients also ask for catalog columns that only PostgreSQL has.
             if !self.check_catalog {
                 self.unsure();

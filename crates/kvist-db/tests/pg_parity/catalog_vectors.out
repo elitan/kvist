@@ -1,0 +1,79 @@
+-- exact
+-- `int2vector` and `oidvector` look like `1 2`, and count from 0. Everything made from them is an array.
+# create table vec_t (a int, b text, c int, primary key (c, a))
+CREATE TABLE
+# create index vec_i on vec_t (b, a)
+CREATE INDEX
+# create index vec_e on vec_t (lower(b), c) include (a)
+CREATE INDEX
+# create function vec_f(int, text) returns int language sql as $$ select 1 $$
+CREATE FUNCTION
+# create function vec_n() returns int language sql as $$ select 1 $$
+CREATE FUNCTION
+# create table vec_own (id int, ns int[], ss smallint[])
+CREATE TABLE
+# insert into vec_own values (1, '{1,2}', '{3,4}')
+INSERT 0 1
+# select indexrelid::regclass::text, indkey, indclass, indoption from pg_index where indrelid = 'vec_t'::regclass order by 1
+indexrelid:25|indkey:22|indclass:30|indoption:22
+ vec_e|0 3 1|3126 1978|0 0
+ vec_i|2 1|3126 1978|0 0
+ vec_t_pkey|3 1|1978 1978|0 0
+SELECT 3
+# select i.indkey::text, i.indclass::text, i.indoption::text, 'k ' || i.indkey::text as k from pg_index i where i.indexrelid = 'vec_i'::regclass
+indkey:25|indclass:25|indoption:25|k:25
+ 2 1|3126 1978|0 0|k 2 1
+SELECT 1
+# select proname::text, proargtypes, proargtypes::text from pg_proc where proname in ('vec_f', 'vec_n') order by 1
+proname:25|proargtypes:30|proargtypes:25
+ vec_f|23 25|23 25
+ vec_n||
+SELECT 2
+# select string_to_array(indkey::text, ' ') as a, array_to_string(indkey, ',') as b from pg_index where indexrelid = 'vec_i'::regclass
+a:1009|b:25
+ {2,1}|2,1
+SELECT 1
+# select indkey[0], indkey[1], indkey[2], array_lower(indkey, 1), array_upper(indkey, 1), array_length(indkey, 1) from pg_index where indexrelid = 'vec_i'::regclass
+indkey:21|indkey:21|indkey:21|array_lower:23|array_upper:23|array_length:23
+ 2|1|\N|0|1|2
+SELECT 1
+# select unnest(indkey) as n, generate_subscripts(indkey, 1) as i from pg_index where indexrelid = 'vec_i'::regclass
+n:21|i:23
+ 2|0
+ 1|1
+SELECT 2
+# select array[indkey[0], indkey[1]] as a, array(select unnest(indkey)) as b from pg_index where indexrelid = 'vec_i'::regclass
+a:1005|b:1005
+ {2,1}|{2,1}
+SELECT 1
+# select attname::text from pg_attribute a join pg_index i on a.attrelid = i.indrelid and a.attnum = any(i.indkey) where i.indexrelid = 'vec_i'::regclass order by 1
+attname:25
+ a
+ b
+SELECT 2
+# select x.keys, x.indkey, x.n from (select indkey as keys, indkey, indnatts as n from pg_index where indexrelid = 'vec_i'::regclass) x
+keys:22|indkey:22|n:21
+ 2 1|2 1|2
+SELECT 1
+# with k as (select indkey as keys from pg_index where indexrelid = 'vec_i'::regclass) select keys from k
+keys:22
+ 2 1
+SELECT 1
+# select coalesce(indkey, indoption) as c, case when indisunique then indoption else indkey end as d from pg_index where indexrelid = 'vec_i'::regclass
+c:22|d:22
+ 2 1|2 1
+SELECT 1
+# select conkey, conkey::text from pg_constraint where conname = 'vec_t_pkey'
+conkey:1005|conkey:25
+ {3,1}|{3,1}
+SELECT 1
+# select ns, ss, ns[1], ss[1] from vec_own
+ns:1007|ss:1005|ns:23|ss:21
+ {1,2}|{3,4}|1|3
+SELECT 1
+# drop table vec_t, vec_own
+DROP TABLE
+# drop function vec_f(int, text)
+DROP FUNCTION
+# drop function vec_n()
+DROP FUNCTION

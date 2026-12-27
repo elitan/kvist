@@ -160,10 +160,12 @@ pub fn is_enum_oid(oid: i64) -> bool {
     (enum_type_oid(0)..enum_array_type_oid(0)).contains(&oid)
 }
 
-/// The type of the items of an array of an enum or of `varchar`.
+/// The type of the items of an array of an enum or of `varchar`, or of an `int2vector` or `oidvector`.
 pub fn own_item_oid(array: i64) -> Option<i64> {
     match array {
         1015 => Some(1043),
+        22 => Some(21),
+        30 => Some(26),
         oid if (enum_array_type_oid(0)..1_000_000).contains(&oid) => {
             Some(enum_type_oid((oid - enum_array_type_oid(0)) as usize))
         }

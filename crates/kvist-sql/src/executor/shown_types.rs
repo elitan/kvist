@@ -1,9 +1,10 @@
 //! Which columns of a result have a type of their own that Kvist stores as `text`: enums and
-//! `varchar`. Clients see it in the description of the result.
+//! `varchar`. Also `int2vector` and `oidvector` in the catalog, which are arrays in Kvist. Clients see it in the description of the result.
 
 use std::cell::OnceCell;
 
 use super::*;
+use crate::ctid::relations_in;
 use crate::pg_catalog::{enum_array_type_oid, enum_type_oid};
 use crate::types::ShownType;
 use crate::typing::NamedTypes;
@@ -59,6 +60,10 @@ fn is_text(t: &DataType) -> bool {
     }
 }
 
+fn is_int_list(t: &DataType) -> bool {
+    matches!(t, DataType::Array(item) if matches!(**item, DataType::Int2 | DataType::Int4))
+}
+
 impl Session {
     /// The columns that a statement returns, without running it. `params` has the types of its
     /// parameters.
@@ -75,7 +80,14 @@ impl Session {
         params: &[Option<DataType>],
         columns: &mut [ColumnInfo],
     ) {
-        if !columns.iter().any(|c| is_text(&c.data_type)) {
+        let reads_catalog = || match stmt {
+            Statement::Query(q) => (relations_in(q).iter())
+                .any(|(schema, name)| is_system_name(schema.as_deref(), name)),
+            _ => false,
+        };
+        if !columns.iter().any(|c| is_text(&c.data_type))
+            && !(columns.iter().any(|c| is_int_list(&c.data_type)) && reads_catalog())
+        {
             return;
         }
         let shown = self.shown_columns(stmt, params);
@@ -84,6 +96,10 @@ impl Session {
         }
         for (column, shown) in columns.iter_mut().zip(shown) {
             let oid = match &shown.data_type {
+                DataType::Shown(t) if t.is_vector() => {
+                    column.own_oid = Some(t.oid).filter(|_| is_int_list(&column.data_type));
+                    continue;
+                }
                 DataType::Shown(t) => Some(t.oid),
                 DataType::Array(item) => match &**item {
                     DataType::Shown(t) => Some(t.array),

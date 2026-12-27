@@ -84,6 +84,8 @@ pub(crate) trait NamedTypes {
 /// `t` without types that only the description of a result has.
 pub(crate) fn plain(t: &T) -> T {
     match t {
+        T::Shown(ShownType::INT2VECTOR) => T::Array(Box::new(T::Int2)),
+        T::Shown(ShownType::OIDVECTOR) => T::Array(Box::new(T::Int4)),
         T::Shown(_) => T::Text,
         T::Array(item) => T::Array(Box::new(plain(item))),
         t => t.clone(),
@@ -93,6 +95,15 @@ pub(crate) fn plain(t: &T) -> T {
 /// `type_of` for the description of a result. `None` if there is nothing special to it.
 fn shown_type_of(expr: &Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> Option<Option<T>> {
     let types = env.shown?;
+    let is_vector = |t: &Option<T>| matches!(t, Some(T::Shown(s)) if s.is_vector());
+    let keeps_type = match expr {
+        Expr::Function { name, .. } => name.eq_ignore_ascii_case("coalesce"),
+        Expr::Cast { .. } | Expr::Case { .. } => true,
+        _ => false,
+    };
+    if !keeps_type && kids.iter().any(is_vector) {
+        return Some(None);
+    }
     match expr {
         Expr::Cast {
             data_type,
