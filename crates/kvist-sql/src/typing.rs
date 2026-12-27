@@ -513,9 +513,11 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "num_nonnulls"
         | "int4shl"
         | "int4shr"
+        | "get_byte"
         | "pg_backend_pid" => T::Int4,
         "int2shl" | "int2shr" => T::Int2,
         "int8shl" | "int8shr" => T::Int8,
+        "set_byte" => T::Bytea,
         "overlay" => match args.iter().take(2).any(|t| *t == Some(T::Bytea)) {
             true => T::Bytea,
             false => T::Text,
@@ -533,6 +535,10 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         },
         // Unlike PostgreSQL, also for `numeric`.
         "sqrt" | "power" | "pow" => T::Float8,
+        "log" => match args {
+            [Some(T::Numeric)] | [_, _] => T::Numeric,
+            _ => T::Float8,
+        },
         "round" | "trunc" | "ceil" | "ceiling" | "floor" => {
             let is_float = |t: &T| matches!(t, T::Float4 | T::Float8);
             let all_exact = !args.iter().flatten().any(is_float);
@@ -639,9 +645,11 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
                 (None, array) => array?,
             }
         }
-        "string_to_array" | "current_schemas" | "regexp_match" | "regexp_matches" => {
-            T::Array(Box::new(T::Text))
-        }
+        "string_to_array"
+        | "current_schemas"
+        | "regexp_match"
+        | "regexp_matches"
+        | "regexp_split_to_array" => T::Array(Box::new(T::Text)),
         "string_agg"
         | "concat"
         | "acldefault"
@@ -669,6 +677,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "json_array_elements_text"
         | "jsonb_object_keys"
         | "json_object_keys"
+        | "regexp_split_to_table"
         | "string_to_table"
         | "jsonb_extract_path_text"
         | "json_extract_path_text"
@@ -1048,6 +1057,29 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                 "gen_random_bytes" => {
                     args.iter().for_each(|e| expect_type(e, Some(T::Int4), env));
                 }
+                "get_byte" | "set_byte" => {
+                    if let Some(e) = args.first() {
+                        expect_type(e, Some(T::Bytea), env);
+                    }
+                    args.iter()
+                        .skip(1)
+                        .for_each(|e| expect_type(e, Some(T::Int4), env));
+                }
+                "regexp_match"
+                | "regexp_matches"
+                | "regexp_split_to_array"
+                | "regexp_split_to_table" => {
+                    args.iter().for_each(|e| expect_type(e, Some(T::Text), env));
+                }
+                "log" => {
+                    let ty = if args.len() == 2 {
+                        T::Numeric
+                    } else {
+                        T::Float8
+                    };
+                    args.iter()
+                        .for_each(|e| expect_type(e, Some(ty.clone()), env));
+                }
                 "set_limit" => args
                     .iter()
                     .for_each(|e| expect_type(e, Some(T::Float4), env)),
@@ -1312,6 +1344,60 @@ fn resolve_shift(name: &str, value_ty: &T, args: &mut [Expr], kids: &[Option<T>]
     literal_to(&mut args[1], &Some(T::Int4))
 }
 
+/// Check the arguments of `get_byte(bytea, int4)` and `set_byte(bytea, int4, int4)`.
+#[inline(never)]
+fn resolve_byte_fn(name: &str, args: &mut [Expr], kids: &[Option<T>]) -> SqlResult<()> {
+    let expected_len = if name == "get_byte" { 2 } else { 3 };
+    let is_known = args.len() == expected_len
+        && matches!(kids.first(), Some(None | Some(T::Bytea)))
+        && kids[1..args.len()]
+            .iter()
+            .all(|t| matches!(t, None | Some(T::Int2 | T::Int4)));
+    if !is_known {
+        let show = |t: &Option<T>| t.as_ref().map_or("unknown".into(), T::pg_display_name);
+        let types: Vec<String> = kids[..args.len()].iter().map(show).collect();
+        return Err(SqlError::Pg {
+            code: "42883",
+            message: format!("function {name}({}) does not exist", types.join(", ")),
+        });
+    }
+    literal_to(&mut args[0], &Some(T::Bytea))?;
+    for arg in &mut args[1..] {
+        literal_to(arg, &Some(T::Int4))?;
+    }
+    Ok(())
+}
+
+/// Check the arguments of `log(x)` and `log(base, x)`.
+#[inline(never)]
+fn resolve_log(args: &mut [Expr], kids: &[Option<T>]) -> SqlResult<()> {
+    let fits = |t: &Option<T>| match args.len() {
+        1 => t.as_ref().is_none_or(is_number),
+        // PostgreSQL only defines 2-arg `log(numeric, numeric)`; float4/float8 do not implicitly
+        // cast to numeric.
+        2 => matches!(t, None | Some(T::Int2 | T::Int4 | T::Int8 | T::Numeric)),
+        _ => false,
+    };
+    let is_known = matches!(args.len(), 1 | 2) && kids[..args.len()].iter().all(fits);
+    if !is_known {
+        let show = |t: &Option<T>| t.as_ref().map_or("unknown".into(), T::pg_display_name);
+        let types: Vec<String> = kids[..args.len()].iter().map(show).collect();
+        return Err(SqlError::Pg {
+            code: "42883",
+            message: format!("function log({}) does not exist", types.join(", ")),
+        });
+    }
+    let lit_ty = if args.len() == 2 {
+        T::Numeric
+    } else {
+        T::Float8
+    };
+    for arg in args.iter_mut() {
+        literal_to(arg, &Some(lit_ty.clone()))?;
+    }
+    Ok(())
+}
+
 /// Check the arguments of `overlay`. Both strings are texts, or both are `bytea`.
 fn resolve_overlay(args: &mut [Expr], kids: &[Option<T>]) -> SqlResult<()> {
     let is_known = match &kids[..args.len()] {
@@ -1419,6 +1505,9 @@ pub(crate) fn needs_resolve(expr: &Expr) -> bool {
                 || (args.len() > 1 && !matches!(args[0], Expr::Wildcard))
                 || name.eq_ignore_ascii_case("abs")
                 || name.eq_ignore_ascii_case("pg_typeof")
+                || name.eq_ignore_ascii_case("get_byte")
+                || name.eq_ignore_ascii_case("set_byte")
+                || name.eq_ignore_ascii_case("log")
                 || shift_value_type(&name.to_ascii_lowercase()).is_some()
         }
         _ => false,
@@ -1543,6 +1632,12 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
             }
             if lname == "overlay" {
                 resolve_overlay(args, kids)?;
+            }
+            if matches!(lname.as_str(), "get_byte" | "set_byte") {
+                resolve_byte_fn(&lname, args, kids)?;
+            }
+            if lname == "log" {
+                resolve_log(args, kids)?;
             }
             if let Some(value_ty) = shift_value_type(&lname) {
                 resolve_shift(&lname, &value_ty, args, kids)?;

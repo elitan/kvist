@@ -148,6 +148,42 @@ pub fn match_all(text: &str, pattern: &str, flags: Flags) -> SqlResult<Vec<Vec<O
     })
 }
 
+/// Split `text` using `pattern` as delimiter, matching PostgreSQL's `regexp_split_to_array` /
+/// `regexp_split_to_table` semantics. Zero-length matches at the start of the current piece or at
+/// the end of `text` are skipped so e.g. `split("abc", "") == ["a", "b", "c"]` and
+/// `split("", "") == [""]`.
+pub fn split(text: &str, pattern: &str, flags: Flags) -> SqlResult<Vec<String>> {
+    with_regex_flags(pattern, flags, |re| {
+        let mut out = Vec::new();
+        let mut prev_end = 0;
+        let mut search = 0;
+        while search <= text.len() {
+            let Some(m) = re.find_at(text, search) else {
+                break;
+            };
+            if m.is_empty() && (m.start() == prev_end || m.start() == text.len()) {
+                let Some(c) = text[m.end()..].chars().next() else {
+                    break;
+                };
+                search = m.end() + c.len_utf8();
+                continue;
+            }
+            out.push(text[prev_end..m.start()].to_string());
+            prev_end = m.end();
+            if m.is_empty() {
+                let Some(c) = text[m.end()..].chars().next() else {
+                    break;
+                };
+                search = m.end() + c.len_utf8();
+            } else {
+                search = m.end();
+            }
+        }
+        out.push(text[prev_end..].to_string());
+        out
+    })
+}
+
 /// The flags of functions like `regexp_replace`, `regexp_match`, and `regexp_matches`.
 #[derive(Clone, Copy)]
 pub struct Flags {
@@ -437,6 +473,39 @@ mod tests {
                 found.as_ref().map_err(|e| e.sqlstate()),
                 expected.as_ref().map_err(|e| *e),
                 "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_works_like_in_postgres() {
+        for (text, pattern, flags, expected) in [
+            ("abc", "", "", vec!["a", "b", "c"]),
+            ("héllo🚀", "", "", vec!["h", "é", "l", "l", "o", "🚀"]),
+            ("", "", "", vec![""]),
+            ("", ",", "", vec![""]),
+            ("a,,b", ",", "", vec!["a", "", "b"]),
+            (",a,", ",", "", vec!["", "a", ""]),
+            ("abc", "x", "", vec!["abc"]),
+            ("ab", "a*", "", vec!["", "b"]),
+            ("aaa", "a*", "", vec!["", ""]),
+            ("aba", "b*", "", vec!["a", "a"]),
+            ("abcda", "b*", "", vec!["a", "c", "d", "a"]),
+            ("a,b,", ",*", "", vec!["a", "b", ""]),
+            ("a,,b", ",?", "", vec!["a", "", "b"]),
+            ("a  b", " *", "", vec!["a", "b"]),
+            ("abc", "^", "", vec!["abc"]),
+            ("abc", "$", "", vec!["abc"]),
+            ("a\n\nb", "^", "n", vec!["a\n", "\n", "b"]),
+            ("a\nb", "$", "n", vec!["a", "\nb"]),
+            ("a b", r"\y", "", vec!["a", " ", "b"]),
+            ("aXa", "x", "i", vec!["a", "a"]),
+        ] {
+            let parsed = Flags::parse(flags).unwrap();
+            let got = split(text, pattern, parsed).unwrap();
+            assert_eq!(
+                got, expected,
+                "text={text:?} pattern={pattern:?} flags={flags:?}"
             );
         }
     }

@@ -1287,6 +1287,8 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             }))
         }
         "overlay" => helpers::overlay(&eval_args(args, env)?),
+        "get_byte" => eval_get_byte(args, env),
+        "set_byte" => eval_set_byte(args, env),
         "int2shl" | "int2shr" | "int4shl" | "int4shr" | "int8shl" | "int8shr" => {
             helpers::shift(&fname, eval_arg(args, 0, env)?, eval_arg(args, 1, env)?)
         }
@@ -1352,8 +1354,10 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         | "jsonb_object_keys"
         | "json_object_keys"
         | "regexp_matches"
+        | "regexp_split_to_table"
         | "string_to_table" => Err(srf_not_allowed()),
         "regexp_match" => eval_regexp_match(args, env),
+        "regexp_split_to_array" => eval_regexp_split_to_array(args, env),
         "regexp_replace" => {
             let args = (args.iter().map(|a| eval_expr(a, env))).collect::<SqlResult<Vec<_>>>()?;
             regexp_replace(&args)
@@ -1457,6 +1461,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 Ok(Value::Float64(f.sqrt()))
             }
         },
+        "log" => eval_log(args, env),
         "power" | "pow" => {
             let a = eval_arg(args, 0, env)?;
             let b = eval_arg(args, 1, env)?;
@@ -2188,9 +2193,59 @@ fn srf_not_allowed() -> SqlError {
 }
 
 #[inline(never)]
+fn eval_get_byte(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    helpers::get_byte(&eval_args(args, env)?)
+}
+
+#[inline(never)]
+fn eval_set_byte(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    helpers::set_byte(&eval_args(args, env)?)
+}
+
+#[inline(never)]
+fn eval_log(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    helpers::log(&eval_args(args, env)?)
+}
+
+#[inline(never)]
 fn eval_regexp_match(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
     let args = (args.iter().map(|a| eval_expr(a, env))).collect::<SqlResult<Vec<_>>>()?;
     regexp_match(&args)
+}
+
+#[inline(never)]
+fn eval_regexp_split_to_array(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    let args = eval_args(args, env)?;
+    regexp_split_to_array(&args)
+}
+
+/// `regexp_split_to_array(text, pattern [, flags]) -> text[]`
+fn regexp_split_to_array(args: &[Value]) -> SqlResult<Value> {
+    let (text, pattern, flags) = match args {
+        [text, pattern] => (text, pattern, None),
+        [text, pattern, flags] => (text, pattern, Some(flags)),
+        _ => {
+            return Err(extensions::undefined_function(
+                "regexp_split_to_array",
+                args,
+            ));
+        }
+    };
+    if text.is_null() || pattern.is_null() || flags.is_some_and(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let flags = match flags {
+        Some(f) => regex::Flags::parse(&f.to_pg_text())?,
+        None => regex::Flags::default(),
+    };
+    if flags.global {
+        return Err(SqlError::Pg {
+            code: "22023",
+            message: "regexp_split_to_array() does not support the \"global\" option".into(),
+        });
+    }
+    let parts = regex::split(&text.to_pg_text(), &pattern.to_pg_text(), flags)?;
+    Value::array(parts.into_iter().map(Value::Text).collect())
 }
 
 /// `regexp_match(text, pattern [, flags]) -> text[]`
