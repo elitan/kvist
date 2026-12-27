@@ -58,6 +58,8 @@ thread_local! {
     static WORK: Cell<usize> = const { Cell::new(0) };
     /// How often [`with_budget`] still lets this thread look at the clock.
     static BUDGET: Cell<Option<u64>> = const { Cell::new(None) };
+    /// How many rows [`with_budget`] still lets scans on several cores go through.
+    static SCAN_BUDGET: Cell<u64> = const { Cell::new(u64::MAX) };
 }
 
 /// Restores what was there before for the statement that ran on this thread.
@@ -90,18 +92,51 @@ pub(crate) fn count_work(steps: usize) -> SqlResult<()> {
     }
 }
 
-/// Run `f`, but fail once it has gone through more than about `rows` rows. For work that may not pay
-/// off: [`Interrupt::check`] tells this from a statement that has to stop.
-pub(crate) fn with_budget<T>(rows: u64, f: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
-    struct Restore(Option<u64>);
+/// Run `f`, but fail once it has gone through more than about `rows` rows, or before scans on several
+/// cores go through more than `scanned`. For work that may not pay off: [`Interrupt::check`] tells this
+/// from a statement that has to stop.
+pub(crate) fn with_budget<T>(
+    rows: u64,
+    scanned: u64,
+    f: impl FnOnce() -> SqlResult<T>,
+) -> SqlResult<T> {
+    struct Restore(Option<u64>, u64);
     impl Drop for Restore {
         fn drop(&mut self) {
             BUDGET.set(self.0);
+            SCAN_BUDGET.set(self.1);
         }
     }
     let looks = rows / (WORK_PER_CHECK / WORK_PER_ROW) as u64 + 1;
-    let _restore = Restore(BUDGET.replace(Some(looks)));
+    let _restore = Restore(
+        BUDGET.replace(Some(looks)),
+        SCAN_BUDGET.replace(scanned.min(SCAN_BUDGET.get())),
+    );
     f()
+}
+
+/// Does [`with_budget`] limit the scans on several cores that this thread starts?
+#[inline]
+pub(crate) fn limits_scans() -> bool {
+    SCAN_BUDGET.get() != u64::MAX
+}
+
+/// Count the `rows` that such a scan is about to go through.
+pub(crate) fn spend_scan(rows: u64) -> SqlResult<()> {
+    match SCAN_BUDGET.get().checked_sub(rows) {
+        Some(left) => {
+            SCAN_BUDGET.set(left);
+            Ok(())
+        }
+        None => Err(too_long()),
+    }
+}
+
+fn too_long() -> SqlError {
+    SqlError::Pg {
+        code: "57014",
+        message: "canceling a calculation that takes too long".into(),
+    }
 }
 
 fn spend_budget() -> SqlResult<()> {
@@ -110,10 +145,7 @@ fn spend_budget() -> SqlResult<()> {
     };
     BUDGET.set(Some(left.saturating_sub(1)));
     match left {
-        0 => Err(SqlError::Pg {
-            code: "57014",
-            message: "canceling a calculation that takes too long".into(),
-        }),
+        0 => Err(too_long()),
         _ => Ok(()),
     }
 }

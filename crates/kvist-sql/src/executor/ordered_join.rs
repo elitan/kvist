@@ -8,7 +8,9 @@
 //! The rows of the first table go into the join in the order of the table, and joins keep that order.
 //! So the sort that follows returns rows that tie in the same order as for the whole join.
 
+use super::exists::EarlyCost;
 use super::joined_table::{conditions, equal_pairs, same_kind};
+use super::known_keys::list_query;
 use super::ordered::OrderedScan;
 use super::*;
 use crate::key_lookup::starts_lookup_key;
@@ -120,20 +122,17 @@ impl Session {
                 is_sorted = false;
                 return Ok(None);
             };
-            match self.plan_ordered_join(
-                sel,
-                first.clone(),
-                known,
-                params,
-                ctes,
-                order_by,
-                limit,
-            )? {
-                Some(join) if !self.finds_by_list(sel, &first, params, ctes)? => {
-                    self.try_first_rows(sel, &join, params, ctes, order_by, limit)
-                }
-                _ => Ok(None),
+            let plan =
+                self.plan_ordered_join(sel, first.clone(), known, params, ctes, order_by, limit)?;
+            let Some(join) = plan else {
+                return Ok(None);
+            };
+            // About what the first try may cost.
+            let few = join.wanted.saturating_mul(WASTE_PER_ROW);
+            if self.list_is_cheap(sel, &first, (few, 0), params, ctes)? {
+                return Ok(None);
             }
+            self.try_first_rows(sel, &first, &join, params, ctes, order_by, limit)
         };
         // It may be an error of a row that a join leaves out in the usual way.
         let res = run().or_else(|e| match &e.sqlstate()[..2] {
@@ -225,30 +224,45 @@ impl Session {
         Ok(Some(filled))
     }
 
-    /// Does the usual way look up the rows of its only table by the result of an `IN (SELECT ..)`?
-    fn finds_by_list(
+    /// Does the usual way look up at most `max_rows` rows of its only table, by the result of an
+    /// `IN (SELECT ..)` or of an `EXISTS` that costs at most `max_exists`?
+    fn list_is_cheap(
         &self,
         sel: &SelectStmt,
         (qual, table): &(&str, Arc<TableSchema>),
+        (max_rows, max_exists): (usize, usize),
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<bool> {
-        let Some(wc) = sel.where_clause.as_ref().filter(|_| has_list(sel)) else {
+        let may_find = match max_exists {
+            0 => has_list(sel),
+            _ => sel.joins.is_empty(),
+        };
+        let Some(wc) = sel.where_clause.as_ref().filter(|_| may_find) else {
             return Ok(false);
         };
         if !self.outer().is_empty() {
             return Ok(false);
         }
+        let max_exists = EarlyCost {
+            known: max_exists as u64,
+            unknown: 0,
+        };
         let (names, types) = (column_bindings(table, qual), column_types(table));
         let wc = self.resolve_condition(wc, "WHERE", &names, &types, ctes)?;
-        let known = self.plan_known_keys((table, qual), Some(&wc), None, params, ctes)?;
-        Ok(known.is_some())
+        let (target, max) = ((&**table, *qual), Some(max_exists));
+        let known = self.plan_known_keys(target, Some(&wc), None, max, params, ctes)?;
+        let Some((plan, _)) = known else {
+            return Ok(false);
+        };
+        Ok(self.lookup_cost(table, &plan, params)? <= max_rows as u64)
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn try_first_rows(
         &self,
         sel: &SelectStmt,
+        table: &(&str, Arc<TableSchema>),
         join: &OrderedJoin,
         params: &[Value],
         ctes: &CteMap,
@@ -267,6 +281,7 @@ impl Session {
             else {
                 return Ok(None);
             };
+            let is_first = n == join.wanted;
             let read = rows.2.len();
             #[cfg(test)]
             TRIES.with_borrow_mut(|tries| tries.joined.push(read));
@@ -277,7 +292,7 @@ impl Session {
             let few = join.wanted.saturating_mul(sel.joins.len());
             let left = max_cost
                 .saturating_sub(spent)
-                .max(if n == join.wanted { few } else { 0 });
+                .max(if is_first { few } else { 0 });
             let budget = ReadBudget(Cell::new(left));
             let first = FirstTable {
                 is_sorted: true,
@@ -298,7 +313,14 @@ impl Session {
                 _ => (read.saturating_mul(join.wanted) / found).saturating_mul(3) / 2 + 1,
             };
             let left = max_cost.saturating_sub(spent);
-            if n.saturating_mul(seen) / read > left {
+            let next = n.saturating_mul(seen) / read;
+            if next > left {
+                return Ok(None);
+            }
+            // The subquery may hold for a few keys only. If no row was left, the next try may be lost
+            // as well.
+            let max_rows = if found == 0 { left } else { next };
+            if self.list_is_cheap(sel, table, (max_rows, left), params, ctes)? {
                 return Ok(None);
             }
             max_waste = left - n;
@@ -521,14 +543,14 @@ impl Session {
     }
 }
 
-/// Does a query on one table have a condition `IN (SELECT ..)`, which may tell the keys of its rows?
+/// Does a query on one table have a condition `IN (SELECT ..)` or `= ANY (SELECT ..)`? That may tell
+/// the keys of its rows.
 fn has_list(sel: &SelectStmt) -> bool {
     let mut conjuncts = Vec::new();
     if let Some(wc) = sel.where_clause.as_ref().filter(|_| sel.joins.is_empty()) {
         split_and_conjuncts(wc, &mut conjuncts);
     }
-    let is_list = |c: &&Expr| matches!(c, Expr::InSubquery { negated: false, .. });
-    conjuncts.iter().any(is_list)
+    conjuncts.iter().any(|c| list_query(c).is_some())
 }
 
 fn alias_of(tf: &TableFactor) -> Option<&str> {
@@ -813,8 +835,9 @@ mod tests {
             assert_eq!(tried, joined, "{filter}");
             assert!(rows <= max_rows, "{filter} read {rows} rows");
         }
-        // No index finds the notes. What the tries learned about them is not read again.
-        for (kind, joined) in [(1, &[20, 61][..]), (3, &[20, 160])] {
+        // No index finds the notes. What the tries learned about them is not read again: with no note
+        // of kind 3, there is no order to look for.
+        for (kind, joined) in [(1, &[20, 61][..]), (3, &[20])] {
             let filter = format!(
                 "EXISTS (SELECT 1 FROM notes n WHERE n.order_id = o.id AND n.kind = {kind})"
             );
@@ -837,6 +860,45 @@ mod tests {
             let (tried, _, scans) = read(&format!("o.id IN (SELECT {list})"), 20);
             assert_eq!(tried, joined, "{list}");
             assert_eq!(scans, max_scans, "{list}");
+        }
+    }
+
+    /// The keys of an `EXISTS` find the rows, unless the next try is cheaper.
+    #[test]
+    fn a_page_takes_the_cheaper_of_keys_and_tries() {
+        let mut s = session(
+            "CREATE TABLE orders (id INT8 PRIMARY KEY, at INT8, org INT8);
+             INSERT INTO orders SELECT i, i, i % 10 FROM generate_series(1, 20000) i;
+             CREATE INDEX ON orders (at); CREATE INDEX ON orders (org);
+             CREATE TABLE members (org INT8, person INT8);
+             INSERT INTO members VALUES (1, 7), (4, 7);
+             CREATE TABLE marks (order_id INT8, kind INT);
+             INSERT INTO marks SELECT i, i / 100 FROM generate_series(0, 9999) i;
+             CREATE INDEX ON marks (kind); CREATE INDEX ON marks (order_id)",
+        );
+        for (subquery, joined, max_rows) in [
+            // Two keys, but 4,000 orders.
+            (
+                "members m WHERE m.org = o.org AND m.person = 7",
+                &[20, 151][..],
+                400,
+            ),
+            // None of the last orders has it, but 100 others.
+            (
+                "marks m WHERE m.order_id = o.id AND m.kind = 7",
+                &[20],
+                1_000,
+            ),
+        ] {
+            subquery::READS.take();
+            let sql = format!(
+                "SELECT * FROM orders o WHERE EXISTS (SELECT 1 FROM {subquery})
+                 ORDER BY o.at DESC LIMIT 20"
+            );
+            let tries = run(&mut s, &sql);
+            assert_eq!(tries.joined, joined, "{subquery}");
+            let rows = subquery::READS.take().0 + tries.gave_up.0;
+            assert!(rows <= max_rows, "{subquery}: read {rows} rows");
         }
     }
 }

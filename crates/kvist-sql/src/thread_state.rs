@@ -19,19 +19,42 @@ mod tests {
     use std::path::Path;
 
     /// Set by [`super::share`].
-    const SHARED: &[&str] = &["PINNED_NOW_US", "SESSION"];
+    #[rustfmt::skip]
+    const SHARED: &[&str] = &[
+        "PINNED_NOW_US",
+        "SESSION",
+    ];
 
     /// Each thread can have its own: caches and counters, what only the thread of the statement
-    /// uses, and what tests set or count.
+    /// uses, and what tests set or count. One name per line, so that two changes rarely conflict.
     #[rustfmt::skip]
     const OWN: &[&str] = &[
-        "BUDGET", "CACHE", "COPIED_VALUES", "DECODED_TABLES", "DECODED_VIEWS", "DECODE_ALL",
-        "KEEP_WHOLE_BATCHES", "KEPT_ROWS", "LIMIT", "MOST_ROWS", "PUSHED_KEYS", "READS",
-        "READ_EVERYTHING", "ROWS", "TRIES", "VALUES_MADE", "VIEW_LOADS", "VOLATILE_CALLS",
-        "WORK", "ZONED",
+        "BUDGET",
+        "CACHE",
+        "COPIED_VALUES",
+        "DECODED_TABLES",
+        "DECODED_VIEWS",
+        "DECODE_ALL",
+        "FOLDED",
+        "KEEP_WHOLE_BATCHES",
+        "KEPT_ROWS",
+        "LIMIT",
+        "MOST_ROWS",
+        "PUSHED_KEYS",
+        "READS",
+        "READ_EVERYTHING",
+        "ROWS",
+        "SCAN_BUDGET",
+        "TRIES",
+        "VALUES_MADE",
+        "VIEW_LOADS",
+        "VOLATILE_CALLS",
+        "WORK",
+        "ZONED",
         // For the operators of `pg_trgm` and long calculations, which these scans leave to the
         // thread of the statement or stop at the next row.
-        "LIMITS", "RUNNING",
+        "LIMITS",
+        "RUNNING",
     ];
 
     fn names(dir: &Path, found: &mut Vec<String>) {

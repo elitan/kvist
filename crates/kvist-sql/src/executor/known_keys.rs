@@ -1,16 +1,51 @@
 //! Finding the rows of `UPDATE`, `DELETE` and single-table queries by the values that other tables or
 //! subqueries have for their keys.
 
+use super::exists::EarlyCost;
 use super::first_table::{and, max_lookup_cost};
 use super::joined_table::{same_kind, uses_left};
 use super::*;
-use crate::key_lookup::{
-    KnownRows, MAX_COMBINATIONS, SCANNED_ROWS_PER_LOOKUP, columns_of_one_key, is_in_lookup_key,
-};
+use crate::key_lookup::{KnownRows, MAX_COMBINATIONS, columns_of_one_key, is_in_lookup_key};
 use crate::typing::row_items;
 
-/// A column of the table for each one that it has to equal.
-type Pairs = Vec<(usize, usize)>;
+/// A subquery with joins may go through one row for this many of the target, before it is known if
+/// that finds the rows of the target.
+const ROWS_PER_UNKNOWN_STEP: u64 = 10;
+
+/// A subquery that may tell the values of columns of the target.
+enum Source<'a> {
+    /// `(columns) IN (query)`, with `None` for what is not a column that a key can use.
+    List(Vec<Option<usize>>, &'a Query),
+    /// `EXISTS (query)`
+    Exists(&'a Query),
+}
+
+/// The query in `= ANY (query)` or `= ANY (ARRAY(query))`.
+fn any_query(op: BinaryOp, all: bool, right: &Expr) -> Option<&Query> {
+    match right {
+        _ if op != BinaryOp::Eq || all => None,
+        Expr::Subquery(query) => Some(query),
+        _ => array_query(right),
+    }
+}
+
+/// `x` and the query in `x IN (query)` and `x = ANY (query)`.
+pub(super) fn list_query(condition: &Expr) -> Option<(&Expr, &Query)> {
+    match condition {
+        Expr::InSubquery {
+            expr,
+            subquery,
+            negated: false,
+        } => Some((expr, subquery)),
+        Expr::AnyAll {
+            expr,
+            op,
+            all,
+            right,
+        } => any_query(*op, *all, right).map(|query| (&**expr, query)),
+        _ => None,
+    }
+}
 
 /// Rows of other tables, like those of `FROM` or `USING`.
 pub(super) struct OtherRows<'a> {
@@ -164,12 +199,13 @@ impl Session {
     /// is not slower, or if this can't tell.
     ///
     /// The rows still have to be checked. Without `others`, this is only for a condition that has no
-    /// constants to look up.
+    /// constants to look up. `max_exists` is what an `EXISTS` may cost, if not as much as usual.
     pub(super) fn plan_known_keys(
         &self,
         (table, qual): (&TableSchema, &str),
         condition: Option<&Expr>,
         others: Option<OtherRows<'_>>,
+        max_exists: Option<EarlyCost>,
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Option<(ScanPlan, Expr)>> {
@@ -178,25 +214,24 @@ impl Session {
             split_and_conjuncts(condition, &mut conjuncts);
         }
         let names = column_bindings(table, qual);
-        // Which columns have to equal which ones of the result, for `a IN (SELECT ..)` and
-        // `(a, b) IN (SELECT ..)`, and how many that has.
-        let subqueries: Vec<(Pairs, usize, &Query)> = (conjuncts.iter())
+        // The columns that a key can use. `ctid` follows them.
+        let key_column = |expr: &Expr| {
+            select::column_of(expr, &names).filter(|column| is_in_lookup_key(table, *column))
+        };
+        // With other tables, an `EXISTS` may need their columns.
+        let may_have_exists = others.is_none() && self.outer().is_empty();
+        let subqueries: Vec<Source<'_>> = (conjuncts.iter())
             .filter_map(|c| match c {
-                Expr::InSubquery {
-                    expr,
+                Expr::Exists {
                     subquery,
                     negated: false,
-                } => {
-                    let items = row_items(expr);
-                    let equal = (items.iter().enumerate())
-                        .filter_map(|(i, item)| Some((select::column_of(item, &names)?, i)))
-                        .collect();
-                    Some((equal, items.len(), &**subquery))
+                } if may_have_exists => Some(Source::Exists(subquery)),
+                _ => {
+                    let (expr, query) = list_query(c)?;
+                    let columns: Vec<_> = row_items(expr).iter().map(key_column).collect();
+                    let helps = columns.iter().any(Option::is_some);
+                    helps.then_some(Source::List(columns, query))
                 }
-                _ => None,
-            })
-            .filter(|(equal, ..): &(Pairs, _, _)| {
-                (equal.iter()).any(|(column, _)| is_in_lookup_key(table, *column))
             })
             .collect();
         if others.is_none() && subqueries.is_empty() {
@@ -240,24 +275,51 @@ impl Session {
             }
         }
         // They can take long, so only if nothing else finds the rows.
+        let max_exists = max_exists.unwrap_or(EarlyCost {
+            known: max_cost,
+            unknown: rows / ROWS_PER_UNKNOWN_STEP,
+        });
+        let mut all_names = names.clone();
+        all_names.push((Some(qual.to_string()), "ctid".into()));
+        let mut all_types = column_types(table);
+        all_types.push(DataType::Text);
         let mut is_known = false;
-        for (equal, width, subquery) in subqueries {
-            let Some(result) = self.run_subquery_early(subquery, params, ctes)? else {
-                continue;
+        for subquery in subqueries {
+            let (result, columns) = match subquery {
+                Source::List(columns, query) => {
+                    let Some(result) = self.run_subquery_early(query, params, ctes)? else {
+                        continue;
+                    };
+                    (result, columns)
+                }
+                Source::Exists(query) => {
+                    let helps = |keys: &[Expr]| keys.iter().any(|key| key_column(key).is_some());
+                    let target = (&all_names[..], &all_types[..]);
+                    let exists =
+                        self.exists_early(query, target, max_exists, helps, params, ctes)?;
+                    let Some(exists) = exists else {
+                        continue;
+                    };
+                    let columns = exists.keys.iter().map(key_column).collect();
+                    (Arc::clone(&exists.found), columns)
+                }
             };
-            let types: Vec<DataType> =
-                (result.columns.iter().map(|c| c.data_type.clone())).collect();
-            // That is an error, even if no row is left to check.
-            if types.len() != width {
+            // For a list, that is an error, even if no row is left to check.
+            if result.columns.len() != columns.len() {
                 continue;
             }
+            let types: Vec<DataType> =
+                (result.columns.iter().map(|c| c.data_type.clone())).collect();
+            let equal: Vec<(usize, usize)> = (columns.iter().enumerate())
+                .filter_map(|(i, column)| Some(((*column)?, i)))
+                .collect();
             let others = OtherRows {
                 types: &types,
                 rows: &result.rows,
                 equal: &equal,
             };
             // Reading the table is faster then.
-            if width > 1 && self.has_many_rows(table, &others, max_cost)? {
+            if columns.len() > 1 && self.has_many_rows(table, &others, max_cost)? {
                 continue;
             }
             let known = self.known_values((table, qual), &others, max_cost, max_cost)?;
@@ -573,7 +635,8 @@ mod tests {
                 rows: &rows,
                 equal: &[(0, 0), (1, 1)],
             };
-            let found = s.plan_known_keys((&table, "p"), None, Some(others), &[], &CteMap::new());
+            let found =
+                s.plan_known_keys((&table, "p"), None, Some(others), None, &[], &CteMap::new());
             let Some((ScanPlan::KeyLookup(lookup), _)) = found.unwrap() else {
                 panic!("not looked up");
             };

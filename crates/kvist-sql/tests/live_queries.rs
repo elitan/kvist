@@ -43,6 +43,7 @@ const QUERIES: &[&str] = &[
     "SELECT a.id, b.id, c.y FROM a, b, c WHERE b.a_id = a.id AND c.x = b.n ORDER BY 1, 2, 3",
     "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id AND n > 3) ORDER BY id",
     "SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b) ORDER BY id",
+    "SELECT id FROM a WHERE k = ANY (SELECT n FROM b WHERE a_id = 3) ORDER BY id",
     "SELECT id, (SELECT sum(n) FROM b WHERE b.a_id = a.id) FROM a WHERE k = 3 ORDER BY id",
     "SELECT y FROM c WHERE x = 2 ORDER BY y",
     "SELECT id FROM a WHERE k = 1 UNION SELECT x FROM c WHERE y = 1 ORDER BY 1",
@@ -240,6 +241,51 @@ fn every_write_that_changes_a_result_names_the_query() {
     }
     // It is not enough to name every query each time.
     assert!(changes > 300 && spared > 10 * changes, "{changes} {spared}");
+}
+
+/// The rows are found by the keys that the subquery gives. A new key counts, and a new row for a key.
+#[test]
+fn a_permission_check_only_depends_on_the_rows_with_permission() {
+    let (st, named) = setup();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE members (org INT, person INT, PRIMARY KEY (org, person));
+         CREATE INDEX ON members (person);
+         CREATE TABLE docs (id INT PRIMARY KEY, org INT); CREATE INDEX ON docs (org);
+         INSERT INTO docs SELECT i, i % 100 FROM generate_series(1, 2000) i;
+         INSERT INTO members SELECT i, 1 FROM generate_series(1, 99) i;
+         INSERT INTO members VALUES (7, 42)",
+    );
+    let sql = "SELECT count(*), sum(id) FROM docs d WHERE EXISTS
+               (SELECT 1 FROM members m WHERE m.org = d.org AND m.person = 42)";
+    let mut shown = load(&mut s, "docs", sql).0;
+    for (write, changes) in [
+        ("INSERT INTO members VALUES (8, 42)", true),
+        ("INSERT INTO docs VALUES (5001, 8)", true),
+        ("UPDATE docs SET org = 7 WHERE id = 1", true),
+        ("UPDATE docs SET org = 9 WHERE id = 7", true),
+        ("DELETE FROM members WHERE org = 8 AND person = 42", true),
+        // Now without permission.
+        ("INSERT INTO docs VALUES (5002, 8)", false),
+        ("UPDATE docs SET org = 10 WHERE id = 9", false),
+        ("INSERT INTO members VALUES (8, 43)", false),
+        ("DELETE FROM members WHERE person = 42", true),
+        ("INSERT INTO docs VALUES (5003, 7)", false),
+        ("INSERT INTO members VALUES (100, 42)", false),
+        ("INSERT INTO docs VALUES (5004, 100)", true),
+    ] {
+        named.lock().unwrap().clear();
+        run(&mut s, write);
+        let is_named = named.lock().unwrap().contains("docs");
+        let now = load(&mut s, "docs", sql).0;
+        assert_eq!(now != shown, changes, "{write}");
+        // A new key can turn out to have no rows.
+        let may_be_named = changes || write.contains("(100, 42)");
+        assert!(is_named || !changes, "{write} changed the result");
+        assert!(!is_named || may_be_named, "{write} changed nothing");
+        shown = now;
+    }
 }
 
 /// Queries that run while others write end up with the newest data, although the commit can come
