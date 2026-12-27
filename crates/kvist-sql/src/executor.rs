@@ -115,6 +115,7 @@ mod table_locks;
 mod topk;
 mod trigger_ddl;
 mod triggers;
+mod type_names;
 mod used_once;
 mod view_binding;
 mod view_deps;
@@ -8844,97 +8845,7 @@ impl Session {
                     }
                     return Ok(Value::Text(format_pg_type(oid as i32, -1, enums)));
                 }
-                let parse_regtype_oid = |raw: &str| -> SqlResult<i64> {
-                    let cleaned = raw.trim().trim_matches('"');
-                    if let Ok(oid) = cleaned.parse::<i64>() {
-                        return Ok(oid);
-                    }
-                    let lower = cleaned.to_ascii_lowercase();
-                    let (raw_base, is_arr) = match lower.strip_suffix("[]") {
-                        Some(b) => (b.trim().trim_matches('"'), true),
-                        None => (lower.trim_matches('"'), false),
-                    };
-                    let base = raw_base
-                        .strip_prefix("pg_catalog.")
-                        .or_else(|| raw_base.strip_prefix("public."))
-                        .unwrap_or(raw_base)
-                        .trim_matches('"');
-                    let oid = match (base, is_arr) {
-                        ("bool" | "boolean", false) => 16,
-                        ("bool" | "boolean", true) => 1000,
-                        ("bytea", false) => 17,
-                        ("bytea", true) => 1001,
-                        ("name", false) => 19,
-                        ("int8" | "bigint", false) => 20,
-                        ("int8" | "bigint", true) => 1016,
-                        ("int2" | "smallint", false) => 21,
-                        ("int2" | "smallint", true) => 1005,
-                        ("int2vector", false) => 22,
-                        ("int" | "int4" | "integer", false) => 23,
-                        ("int" | "int4" | "integer", true) => 1007,
-                        ("text", false) => 25,
-                        ("text", true) => 1009,
-                        ("oid", false) => 26,
-                        ("oid", true) => 1028,
-                        ("json", false) => 114,
-                        ("json", true) => 199,
-                        ("float4" | "real", false) => 700,
-                        ("float4" | "real", true) => 1021,
-                        ("float8" | "double precision", false) => 701,
-                        ("float8" | "double precision", true) => 1022,
-                        ("bpchar" | "char" | "character", false) => 1042,
-                        ("varchar" | "character varying", false) => 1043,
-                        ("varchar" | "character varying", true) => 1015,
-                        ("date", false) => 1082,
-                        ("date", true) => 1182,
-                        ("time" | "time without time zone", false) => 1083,
-                        ("time" | "time without time zone", true) => 1183,
-                        ("timestamp" | "timestamp without time zone", false) => 1114,
-                        ("timestamp" | "timestamp without time zone", true) => 1115,
-                        ("timestamptz" | "timestamp with time zone", false) => 1184,
-                        ("timestamptz" | "timestamp with time zone", true) => 1185,
-                        ("interval", false) => 1186,
-                        ("interval", true) => 1187,
-                        ("timetz" | "time with time zone", false) => 1266,
-                        ("timetz" | "time with time zone", true) => 1270,
-                        ("numeric" | "decimal", false) => 1700,
-                        ("numeric" | "decimal", true) => 1231,
-                        ("uuid", false) => 2950,
-                        ("uuid", true) => 2951,
-                        ("jsonb", false) => 3802,
-                        ("jsonb", true) => 3807,
-                        ("geometry", false) => DataType::GEOMETRY.pg_oid().into(),
-                        ("geography", false) => DataType::GEOGRAPHY.pg_oid().into(),
-                        ("geometry" | "geography", true) => {
-                            let item = match base {
-                                "geometry" => DataType::GEOMETRY,
-                                _ => DataType::GEOGRAPHY,
-                            };
-                            DataType::Array(Box::new(item)).pg_oid().into()
-                        }
-                        _ => {
-                            if let Some(found) = self.find_enum(raw_base)?
-                                && let Some(pos) = enums.iter().position(|e| {
-                                    e.schema.eq_ignore_ascii_case(&found.schema)
-                                        && e.name.eq_ignore_ascii_case(&found.name)
-                                })
-                            {
-                                match is_arr {
-                                    true => crate::pg_catalog::enum_array_type_oid(pos),
-                                    false => crate::pg_catalog::enum_type_oid(pos),
-                                }
-                            } else if let Some(ty) = self.find_composite(raw_base)? {
-                                crate::composite::composite_type(ty, is_arr).pg_oid().into()
-                            } else {
-                                return Err(SqlError::Pg {
-                                    code: "42704",
-                                    message: format!("type \"{cleaned}\" does not exist"),
-                                });
-                            }
-                        }
-                    };
-                    Ok(oid)
-                };
+                let parse_regtype_oid = |text: &str| self.type_oid(text, enums);
                 if name == "__kvist_regtype" {
                     Ok(Value::Int64(parse_regtype_oid(&v.to_pg_text())?))
                 } else {

@@ -247,6 +247,15 @@ const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 37] = [
     (GEOGRAPHY_OID, "geography", -1, "U", 0, 499_003),
 ];
 
+/// The OID of the built-in type with this name in the catalog, or of its array type.
+pub(crate) fn base_type_oid(name: &str, is_array: bool) -> Option<i64> {
+    let vector = ("vector", VECTOR_OID, VECTOR_ARRAY_OID);
+    let mut types = (BASE_TYPES.iter()).map(|t| (t.1, t.0, t.5)).chain([vector]);
+    let (_, oid, array) = types.find(|t| t.0 == name)?;
+    let oid = if is_array { array } else { oid };
+    (oid != 0).then_some(oid)
+}
+
 /// The position of the enum that a column has as its type. A name without a schema is in `public`.
 fn enum_of_column(c: &ColumnDef, enums: &[EnumSchema]) -> Option<usize> {
     let display = c.type_display.as_deref()?;
