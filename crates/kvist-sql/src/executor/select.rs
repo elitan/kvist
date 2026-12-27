@@ -425,7 +425,7 @@ pub(super) fn resolve_group_by(sel: &SelectStmt, bindings: &Bindings) -> SqlResu
 }
 
 /// Text that is the same for expressions that mean the same.
-fn canonical(expr: &Expr, bindings: &Bindings) -> String {
+pub(super) fn canonical(expr: &Expr, bindings: &Bindings) -> String {
     fn normalize(expr: &mut Expr, bindings: &Bindings) {
         if let Some(i) = column_of(expr, bindings) {
             *expr = Expr::Identifier(format!("\0{i}"));

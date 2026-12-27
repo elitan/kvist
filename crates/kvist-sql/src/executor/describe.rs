@@ -278,6 +278,17 @@ impl<'a> Describer<'a> {
         }
     }
 
+    /// Are the columns of some table not known?
+    pub(super) fn is_unsure(&self) -> bool {
+        self.problems.borrow().unsure
+    }
+
+    /// The columns of a select list, for the tables in `from`.
+    pub(super) fn outputs(&self, items: &[SelectItem], from: &Relation) -> Columns {
+        let subquery = |q: &Query, env: &TypeEnv<'_>| self.query_types_in(q, env);
+        self.select(items, &self.env(from, None, &subquery))
+    }
+
     fn report(&self, problem: SqlError) {
         let mut problems = self.problems.borrow_mut();
         if !problems.unsure {
@@ -361,7 +372,7 @@ impl<'a> Describer<'a> {
         self.ctes.contains_key(&name.to_ascii_lowercase())
     }
 
-    fn query(&self, q: &Query, parent: Option<&TypeEnv<'_>>) -> Columns {
+    pub(super) fn query(&self, q: &Query, parent: Option<&TypeEnv<'_>>) -> Columns {
         // The caller notices an interrupt itself.
         if self.depth > MAX_VIEW_DEPTH || self.session.interrupt.check().is_err() {
             self.unsure();

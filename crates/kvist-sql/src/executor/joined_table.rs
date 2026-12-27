@@ -121,6 +121,12 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<Relation> {
         let right = &join.right;
+        if limit.is_none()
+            && let Some(early) = early
+            && let Some(rel) = self.scan_joined_query(left, join, early, columns, ctes)?
+        {
+            return Ok(rel);
+        }
         // With a primary key, `ctid` is the position in a full scan.
         if limit.is_none()
             && !self.needs_ctid.get()

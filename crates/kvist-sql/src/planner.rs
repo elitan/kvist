@@ -12,6 +12,8 @@
 //! - `Bm25FtsScan` (CoW BM25 inverted-index top-K scan)
 //! - `SeqScan` (CoW B+Tree scan with optional early-stop `LIMIT` pushdown)
 
+use std::cell::Cell;
+
 use crate::ast::{
     BinaryOp, Expr, IndexMethod, OrderByExpr, Query, SelectStmt, SetExpr, TableFactor,
 };
@@ -955,6 +957,9 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
     }
 }
 
+/// How many views inside each other `EXPLAIN` shows.
+const MAX_DEPTH: usize = 16;
+
 /// What `EXPLAIN` needs to know about tables.
 pub struct ExplainTables<'a> {
     pub find: &'a dyn Fn(&str) -> Option<TableSchema>,
@@ -966,7 +971,16 @@ pub struct ExplainTables<'a> {
     #[allow(clippy::type_complexity)]
     pub first_of_join:
         &'a dyn Fn(&SelectStmt, &[OrderByExpr], Option<usize>) -> SqlResult<Option<String>>,
+    /// The `SELECT` and the order that run in place of these.
+    pub merge: &'a MergeFn<'a>,
+    /// The query that runs for the first item in `FROM`, if that is a view or subquery.
+    pub inside: &'a dyn Fn(&SelectStmt) -> SqlResult<Option<Query>>,
+    /// How many of those queries the current one is inside of.
+    pub depth: Cell<usize>,
 }
+
+pub type MergeFn<'a> =
+    dyn Fn(&SelectStmt, &[OrderByExpr]) -> SqlResult<Option<(SelectStmt, Vec<OrderByExpr>)>> + 'a;
 
 /// Produce human-readable EXPLAIN lines for a query.
 pub fn format_explain_query(
@@ -989,9 +1003,20 @@ pub fn format_explain_query(
         .and_then(|n| Some(n.saturating_add(query.offset.as_ref().map_or(Some(0), number)?)));
     match &query.body {
         SetExpr::Select(sel) => {
+            let (order_by, limit) = explain_hints(&query.body, &query.order_by, wanted);
+            // A `WITH` query can have the name of a view.
+            let merged = match query.with.is_empty() {
+                true => (tables.merge)(sel, &order_by)?,
+                false => None,
+            };
+            let (sel, order_by) = match &merged {
+                Some((sel, order_by)) => (sel, order_by.clone()),
+                None => (&**sel, order_by),
+            };
             format_explain_select(
                 sel,
-                explain_hints(&query.body, &query.order_by, wanted),
+                (order_by, limit),
+                query.with.is_empty(),
                 tables,
                 planning,
                 &mut lines,
@@ -1022,6 +1047,7 @@ pub fn format_explain_query(
 fn format_explain_select(
     sel: &SelectStmt,
     (order_by, lim_hint): (Vec<OrderByExpr>, Option<usize>),
+    follow: bool,
     tables: &ExplainTables<'_>,
     planning: &Planning<'_>,
     lines: &mut Vec<String>,
@@ -1052,6 +1078,24 @@ fn format_explain_select(
     }
     if sel.where_clause.is_some() {
         lines.push(format!("{pad}Filter"));
+    }
+    let inside = match follow && tables.depth.get() < MAX_DEPTH {
+        true => (tables.inside)(sel)?,
+        false => None,
+    };
+    if let Some(query) = inside {
+        let name = match &sel.from[0] {
+            TableFactor::Table { name, alias, .. } => alias.as_ref().or(Some(name)),
+            TableFactor::Subquery { alias, .. } => alias.as_ref(),
+            _ => None,
+        };
+        let name = name.map_or("anon", String::as_str);
+        lines.push(format!("{pad}  -> SubqueryScan ({name})"));
+        tables.depth.set(tables.depth.get() + 1);
+        let inner = format_explain_query(&query, tables, planning);
+        tables.depth.set(tables.depth.get() - 1);
+        lines.extend(inner?.iter().map(|line| format!("{pad}    {line}")));
+        return Ok(());
     }
     for tf in &sel.from {
         match tf {

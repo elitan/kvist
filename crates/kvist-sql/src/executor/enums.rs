@@ -118,6 +118,21 @@ const UNKNOWN: &str = "*";
 const RANK: &str = "__kvist_enum_rank";
 const LABEL: &str = "__kvist_enum_label";
 
+/// Whether what a function returns can be an enum because its arguments are.
+pub(super) fn may_return_enum(name: &str) -> bool {
+    is_any(
+        name,
+        &[
+            "coalesce",
+            "nullif",
+            "greatest",
+            "least",
+            "unnest",
+            "array_agg",
+        ],
+    ) || is_any(name, SAME_TYPE)
+}
+
 fn is_any(name: &str, of: &[&str]) -> bool {
     of.iter().any(|f| name.eq_ignore_ascii_case(f))
 }
