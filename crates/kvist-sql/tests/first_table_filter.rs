@@ -603,7 +603,7 @@ fn joined_tables_are_read_by_range() {
     let before = visited();
     run(&mut s, "SELECT count(pad) FROM r");
     let all = visited() - before;
-    let week = "r.at > now() - interval '7 days'";
+    let recent = "r.at > now() - interval '2 days'";
     for begin in [
         "",
         "BEGIN; UPDATE r SET pad = 'y' WHERE id = 20",
@@ -628,9 +628,9 @@ fn joined_tables_are_read_by_range() {
                 90,
             ),
             // The range is on another index.
-            (&*format!("l JOIN r ON r.t = l.t WHERE {week}"), 16),
-            (&*format!("l JOIN r ON r.u = l.t WHERE {week}"), 16),
-            (&*format!("r JOIN l ON r.u = l.t WHERE {week}"), 16),
+            (&*format!("l JOIN r ON r.t = l.t WHERE {recent}"), 4),
+            (&*format!("l JOIN r ON r.u = l.t WHERE {recent}"), 4),
+            (&*format!("r JOIN l ON r.u = l.t WHERE {recent}"), 4),
             // The first table.
             ("r JOIN l ON r.t = l.t WHERE r.id <= 1000", 100),
             ("r JOIN l ON r.t = l.t WHERE r.id < 0", 0),
@@ -721,6 +721,58 @@ fn rows_filtered_before_a_join_are_still_tracked() {
         run(&mut a, "UPDATE c SET email = 'none' WHERE id = 5");
         run(&mut b, &format!("INSERT INTO o VALUES (9001, {c_id}, 0)"));
         assert_eq!(code(&mut a, "COMMIT"), want, "insert for {c_id}");
+    }
+}
+
+/// Another transaction or a live query only has to know about new rows inside of the range.
+#[test]
+fn ranges_in_joins_are_tracked() {
+    for (from, inside, outside) in [
+        (
+            "o JOIN c ON c.id = o.c_id WHERE o.c_id < 2010",
+            "9001, 2005",
+            "9001, 3000",
+        ),
+        (
+            "o JOIN c ON c.id = o.c_id WHERE o.id < 10",
+            "0, 2005",
+            "9001, 2005",
+        ),
+        (
+            "c JOIN o ON o.v = c.id WHERE o.c_id < 2010",
+            "9001, 2005",
+            "9001, 3000",
+        ),
+        (
+            "c JOIN o ON o.v = c.id WHERE o.id < 10",
+            "0, 2005",
+            "9001, 2005",
+        ),
+    ] {
+        let sql = format!("SELECT count(*) FROM {from}");
+        for (row, is_inside) in [(inside, true), (outside, false)] {
+            let insert = format!("INSERT INTO o VALUES ({row}, 1)");
+            let st = orders(4000);
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = events.clone();
+            st.on_commit_event(move |ev| log.lock().unwrap().push(ev.clone()));
+            let mut s = sess(&st);
+            tracked(&mut s, &sql, "live");
+            run(&mut s, &insert);
+            let last = events.lock().unwrap().last().unwrap().clone();
+            let hit = !st.reactive().match_commit(&last).is_empty();
+            assert_eq!(hit, is_inside, "live query: {sql}: {insert}");
+
+            // Write skew.
+            let st = orders(4000);
+            let (mut a, mut b) = (sess(&st), sess(&st));
+            run(&mut a, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+            q(&mut a, &sql);
+            run(&mut a, "UPDATE o SET v = 2 WHERE id = 4000");
+            run(&mut b, &insert);
+            let want = if is_inside { "40001" } else { "ok" };
+            assert_eq!(code(&mut a, "COMMIT"), want, "write skew: {sql}: {insert}");
+        }
     }
 }
 
