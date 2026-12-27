@@ -268,6 +268,18 @@ impl SimIo {
         Self::default()
     }
 
+    /// A disk that already has these bytes.
+    pub fn with_contents(bytes: Vec<u8>) -> Self {
+        let state = SimIoState {
+            durable: bytes.clone(),
+            visible: bytes,
+            ..SimIoState::default()
+        };
+        Self {
+            state: Mutex::new(state),
+        }
+    }
+
     pub fn sync_count(&self) -> u64 {
         self.state.lock().unwrap().sync_count
     }

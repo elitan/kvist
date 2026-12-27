@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use kvist_store::page::{Page, PageKind};
 use kvist_store::{
-    FIRST_DATA_PAGE, KvistStore, OnlineCheckpoint, PAGE_SIZE, Result, SimClock, SimIo, StorageIo,
-    StoreConfig, StoreError, WriteBatch,
+    Clock, FIRST_DATA_PAGE, KvistStore, OnlineCheckpoint, PAGE_SIZE, Result, SimClock, SimIo,
+    StorageIo, StoreConfig, StoreError, WriteBatch,
 };
 use parking_lot::Mutex;
 use rand::prelude::*;
@@ -188,6 +188,54 @@ impl StorageIo for Disk {
     }
 }
 
+/// A database that every run starts from, as making it takes longer than the rest of a run.
+struct Start {
+    data: Vec<u8>,
+    wal: Vec<u8>,
+    now_ms: u64,
+    acked: Vec<u32>,
+    vacuumed: bool,
+}
+
+fn contents(io: &SimIo) -> Vec<u8> {
+    let mut bytes = vec![0; io.len().unwrap() as usize];
+    io.read_at(0, &mut bytes).unwrap();
+    bytes
+}
+
+impl Start {
+    fn new(seed: u64) -> Self {
+        let machine = Machine::new(4_096);
+        let store = machine.open();
+        let mut acked = vec![0; WRITERS];
+        let vacuumed = seed % 2 == 1;
+        if vacuumed {
+            // The checkpoint also uses pages that were free before.
+            fill(&store, &mut acked, 40);
+            machine.clock.advance(10);
+            assert!(store.vacuum().unwrap().pages_freed > 50);
+        }
+        fill(&store, &mut acked, 40);
+        drop(store);
+        Self {
+            data: contents(&machine.data.io),
+            wal: contents(&machine.wal.io),
+            now_ms: machine.clock.now_ms(),
+            acked,
+            vacuumed,
+        }
+    }
+}
+
+fn fill(store: &KvistStore, acked: &mut [u32], n: u32) {
+    for _ in 0..n {
+        for (w, acked) in acked.iter_mut().enumerate() {
+            *acked += 1;
+            commit(store, w, *acked).unwrap();
+        }
+    }
+}
+
 struct Machine {
     control: Arc<Mutex<Control>>,
     data: Arc<Disk>,
@@ -206,6 +254,22 @@ impl Machine {
             clock: Arc::new(SimClock::new(1_000_000)),
             cache_pages,
         }
+    }
+
+    /// A copy of `start` on other disks.
+    fn copy_of(start: &Start, cache_pages: usize) -> Self {
+        let mut machine = Self::new(cache_pages);
+        let disk = |bytes: &[u8], is_wal| {
+            Arc::new(Disk {
+                io: SimIo::with_contents(bytes.to_vec()),
+                is_wal,
+                allocated: Mutex::new((0..(bytes.len() as u64).div_ceil(4096)).collect()),
+                control: Arc::clone(&machine.control),
+            })
+        };
+        (machine.data, machine.wal) = (disk(&start.data, false), disk(&start.wal, true));
+        machine.clock.advance(start.now_ms - machine.clock.now_ms());
+        machine
     }
 
     fn open(&self) -> KvistStore {
@@ -256,7 +320,7 @@ fn verify(store: &KvistStore, acked: &[u32], ctx: &str) -> Vec<u32> {
 }
 
 /// Fail operation number `nth` of a checkpoint, or of only one step of it. Returns what that was, or `None` if there are fewer.
-fn run(fault: Fault, only: Option<Step>, nth: usize, seed: u64) -> Option<Step> {
+fn run(start: &Start, fault: Fault, only: Option<Step>, nth: usize, seed: u64) -> Option<Step> {
     let ctx = format!("{fault:?} {only:?} {nth} seed {seed}");
     let mut rng = StdRng::seed_from_u64(seed * 1_000 + nth as u64);
     // With a tiny cache, writeback always has something to do.
@@ -265,25 +329,10 @@ fn run(fault: Fault, only: Option<Step>, nth: usize, seed: u64) -> Option<Step> 
     } else {
         4_096
     };
-    let machine = Machine::new(cache_pages);
+    let machine = Machine::copy_of(start, cache_pages);
     let store = machine.open();
-    let mut acked = vec![0; WRITERS];
-    let mut fill = |store: &KvistStore, n: u32| {
-        for _ in 0..n {
-            for (w, acked) in acked.iter_mut().enumerate() {
-                *acked += 1;
-                commit(store, w, *acked).unwrap();
-            }
-        }
-    };
-    let vacuumed = seed % 2 == 1;
-    if vacuumed {
-        // The checkpoint also uses pages that were free before.
-        fill(&store, 40);
-        machine.clock.advance(10);
-        assert!(store.vacuum().unwrap().pages_freed > 50);
-    }
-    fill(&store, 80);
+    let (mut acked, vacuumed) = (start.acked.clone(), start.vacuumed);
+    fill(&store, &mut acked, 40);
 
     *machine.control.lock() = Control {
         armed: Some((fault, only, nth)),
@@ -295,11 +344,11 @@ fn run(fault: Fault, only: Option<Step>, nth: usize, seed: u64) -> Option<Step> 
             .map(|(w, &last)| {
                 let (store, stop) = (&store, &stop);
                 s.spawn(move || {
-                    let mut last = last;
-                    while !stop.load(SeqCst) && commit(store, w, last + 1).is_ok() {
-                        last += 1;
-                    }
-                    last
+                    // A limit, or a slow checkpoint gets more and more to write.
+                    (last + 1..=last + 100)
+                        .take_while(|&n| !stop.load(SeqCst) && commit(store, w, n).is_ok())
+                        .last()
+                        .unwrap_or(last)
                 })
             })
             .collect();
@@ -361,50 +410,60 @@ fn seeds(default: u64) -> std::ops::Range<u64> {
     0..seeds.map_or(default, |n| n.parse().unwrap())
 }
 
-#[test]
-fn a_disk_error_at_any_point_of_a_checkpoint_loses_nothing() {
-    let mut hits: BTreeMap<(Fault, Step), u32> = BTreeMap::new();
+/// Fail every operation of a checkpoint once, or every one of only one step. All of `steps` must have
+/// been hit.
+fn fail_everything(fault: Fault, only: Option<Step>, steps: &[Step]) {
+    let mut hits: BTreeMap<Step, u32> = BTreeMap::new();
     for seed in seeds(4) {
-        // The number of operations differs between runs, so counting from the start of a checkpoint
-        // rarely gets to the last ones.
-        for (fault, only) in [
-            (Fault::Write, None),
-            (Fault::Sync, None),
-            (Fault::Full, None),
-            (Fault::Write, Some(Step::Superblocks)),
-            (Fault::Sync, Some(Step::Superblocks)),
-        ] {
-            for nth in 0.. {
-                let Some(step) = run(fault, only, nth, seed) else {
-                    break;
-                };
-                *hits.entry((fault, step)).or_default() += 1;
-            }
+        let start = Start::new(seed);
+        for step in (0..).map_while(|nth| run(&start, fault, only, nth, seed)) {
+            *hits.entry(step).or_default() += 1;
         }
     }
-    println!("{hits:?}");
-    for (fault, steps) in [
-        (
-            Fault::Write,
-            &[Step::History, Step::OnlinePages, Step::Superblocks][..],
-        ),
-        (Fault::Full, &[Step::History, Step::OnlinePages]),
-        (Fault::Sync, &[Step::OnlineSync, Step::Superblocks]),
-    ] {
-        for step in steps {
-            assert!(
-                hits.contains_key(&(fault, *step)),
-                "{fault:?} {step:?}: {hits:?}"
-            );
-        }
+    println!("{fault:?} {hits:?}");
+    for step in steps {
+        assert!(hits.contains_key(step), "{fault:?} {step:?}: {hits:?}");
+    }
+}
+
+#[test]
+fn a_failed_write_of_a_checkpoint_loses_nothing() {
+    fail_everything(Fault::Write, None, &[Step::History, Step::OnlinePages]);
+}
+
+#[test]
+fn a_failed_sync_of_a_checkpoint_loses_nothing() {
+    fail_everything(Fault::Sync, None, &[Step::OnlineSync]);
+}
+
+#[test]
+fn a_disk_that_gets_full_during_a_checkpoint_loses_nothing() {
+    fail_everything(Fault::Full, None, &[Step::History, Step::OnlinePages]);
+}
+
+/// The number of operations differs between runs, so counting from the start of a checkpoint rarely
+/// gets to the last ones.
+#[test]
+fn a_disk_error_at_a_superblock_loses_nothing() {
+    for fault in [Fault::Write, Fault::Sync] {
+        fail_everything(fault, Some(Step::Superblocks), &[Step::Superblocks]);
     }
 }
 
 /// The error goes to the writeback thread, but the lost pages belong to the checkpoint.
 #[test]
 fn a_failed_background_sync_stops_the_checkpoint_that_lost_pages() {
-    let hits = seeds(30).filter(|&seed| run(Fault::WritebackSync, None, 0, seed).is_some());
-    let hits = hits.count();
+    let starts = [Start::new(0), Start::new(1)];
+    let run = |seed: u64| {
+        run(
+            &starts[seed as usize % 2],
+            Fault::WritebackSync,
+            None,
+            0,
+            seed,
+        )
+    };
+    let hits = seeds(30).filter(|&seed| run(seed).is_some()).count();
     println!("{hits} failed syncs between the history and the sync of the checkpoint");
     assert!(hits > 0);
 }
