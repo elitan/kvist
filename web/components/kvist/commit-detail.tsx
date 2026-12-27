@@ -29,7 +29,9 @@ export function CommitDetail({
   const openDialog = useOpenDialog();
   const { zone } = useTimeZone();
   const table = tableIn(commit.message);
-  const sql = `SELECT *\nFROM ${table?.split(".").map(quoteIdent).join(".") ?? "your_table"} AS OF '${commit.at}'\nLIMIT 100;`;
+  const query = `SELECT *\nFROM ${table?.split(".").map(quoteIdent).join(".") ?? "your_table"}\nLIMIT 100;`;
+  // Not `AS OF` its time: on a busy branch the next commit can be from the same millisecond.
+  const sql = `SET kvist.as_of_commit = ${commit.id};\n${query}`;
   return (
     <aside
       aria-label={`Commit ${commit.id}`}
@@ -94,7 +96,7 @@ export function CommitDetail({
             size="sm"
             className="self-start"
             onClick={() => {
-              draftSql(branch.id, sql);
+              draftSql(branch.id, query, { asOf: commit });
               navigate("?tab=sql");
             }}
           >

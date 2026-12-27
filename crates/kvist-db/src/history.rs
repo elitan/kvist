@@ -4,25 +4,30 @@
 //! The store links each commit to the one before it, so finding a time there means walking from
 //! the head. A [`BranchHistory`] remembers the walk: every commit is visited once, only as far back
 //! as somebody asked, and lookups after that are binary searches. The store's lock is only held
-//! for one commit at a time, so a long walk does not hold up writers.
+//! for one commit at a time, so a long walk does not hold up writers. Restores are the exception:
+//! the store itself looks up what was there before, which takes it a walk from the head.
 //!
 //! What counts as history is what time travel sees ([`KvistStore::read_branch_as_of`]): it goes on
 //! before a restore with what the restore undid, and it ignores the second parent of old merges.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kvist_core::{KvistError, Result};
 use kvist_sql::{SqlError, schema_differs};
 use kvist_store::{BranchInfo, CommitId, CommitNode, KvistStore, StoreError};
+use parking_lot::{Mutex, MutexGuard};
 
 use crate::manager::store_err;
 
 /// How long the walk of a branch that nobody looks at is remembered.
 const FORGET_AFTER: Duration = Duration::from_secs(10 * 60);
-/// How often to start over when the history is pruned or reset in the middle of a walk.
+/// How often to try again when the history is pruned or reset in the middle of a walk.
 const ATTEMPTS: usize = 8;
+/// After walking this many commits, others who want to read the same branch get a turn.
+const TURN: usize = 10_000;
 /// After walking this many commits, a page of groups ends early instead of keeping its reader
 /// waiting. The next page goes on from there.
 const MAX_WALK: usize = 1_000_000;
@@ -94,7 +99,22 @@ pub struct HistoryHead {
     pub newer: usize,
 }
 
-type Walked<T> = std::result::Result<T, StoreError>;
+/// Why a walk ended early. What is known by then stays good.
+enum Stop {
+    /// It is the turn of others.
+    Paused,
+    /// The branch changed in a way that the walk has to know about.
+    Moved,
+    Store(StoreError),
+}
+
+impl From<StoreError> for Stop {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+type Walked<T> = std::result::Result<T, Stop>;
 
 #[derive(Debug, Clone, Copy)]
 struct Point {
@@ -117,10 +137,14 @@ struct Timeline {
 /// One look at a branch.
 struct Walk<'a> {
     store: &'a KvistStore,
-    branch: &'a BranchInfo,
-    /// Changes with every reset and restore of the branch.
+    branch: BranchInfo,
+    /// Changes with every reset and restore of the branch, and with changes to its schema.
     version: u64,
     floor_ms: u64,
+    /// Commits that were walked to answer one question, in this look and the ones before.
+    walked: &'a Cell<usize>,
+    /// How far `walked` may go in this look.
+    turn: usize,
 }
 
 /// Time travel cannot go back further than this: older commits may have been pruned. It moves
@@ -139,13 +163,17 @@ fn is_restore(node: &CommitNode) -> bool {
 }
 
 impl<'a> Walk<'a> {
-    fn new(store: &'a KvistStore, branch: &'a BranchInfo) -> Self {
-        Self {
+    fn new(store: &'a KvistStore, name: &str, walked: &'a Cell<usize>) -> Option<Self> {
+        // The version first: with one that is newer than the head, a reset would go unnoticed.
+        let version = store.branch_info(name)?.catalog.get();
+        Some(Self {
             store,
-            branch,
-            version: branch.catalog.get(),
+            branch: store.branch_info(name)?,
+            version,
             floor_ms: floor_ms(store),
-        }
+            walked,
+            turn: walked.get() + TURN,
+        })
     }
 
     /// What the branch had before `node`, which is there from `ms` on.
@@ -155,7 +183,8 @@ impl<'a> Walk<'a> {
     /// millisecond, or from before the clock was set back. No point in time leads to those.
     fn before(&self, node: &CommitNode, ms: u64) -> Walked<Option<CommitNode>> {
         if !is_restore(node) || ms <= self.floor_ms {
-            return node.parent.map(|p| self.store.commit_node(p)).transpose();
+            let parent = node.parent.map(|p| self.store.commit_node(p));
+            return Ok(parent.transpose()?);
         }
         let id = (self.store.read_branch_as_of(&self.branch.name, ms - 1)?).commit_id();
         // The answer is about the branch as it is now, which may not have `node` any more.
@@ -165,7 +194,7 @@ impl<'a> Walk<'a> {
         // Without a commit from back then, the store gives the oldest one.
         let is_older = found.timestamp_ms < ms;
         if !is_same || (is_older && id >= node.id) {
-            return Err(StoreError::CommitNotFound(node.id.0));
+            return Err(Stop::Moved);
         }
         Ok(is_older.then_some(found))
     }
@@ -193,8 +222,8 @@ impl<'a> Walk<'a> {
 
     fn schema_differs(&self, a: CommitId, b: CommitId) -> Walked<bool> {
         schema_differs(self.store, a, b).map_err(|e| match e {
-            SqlError::Store(e) => e,
-            e => StoreError::Serialization(e.to_string()),
+            SqlError::Store(e) => Stop::Store(e),
+            e => Stop::Store(StoreError::Serialization(e.to_string())),
         })
     }
 }
@@ -203,7 +232,7 @@ impl Timeline {
     /// Take in what happened on the branch since the last time.
     fn sync(&mut self, walk: &Walk<'_>) -> Walked<()> {
         if self.floor_ms != walk.floor_ms {
-            *self = Self::default();
+            self.prune(walk)?;
         }
         let known = self.points.back().map(|p| p.id);
         let mut fresh = Self {
@@ -232,6 +261,30 @@ impl Timeline {
         Ok(())
     }
 
+    /// History was pruned. Everything after the commit that the branch had at the new floor is
+    /// still there, and what comes before that one may have changed.
+    fn prune(&mut self, walk: &Walk<'_>) -> Walked<()> {
+        let newer = self.points.partition_point(|p| p.ms <= walk.floor_ms);
+        self.points.drain(..newer.saturating_sub(1));
+        let Some(first) = self.points.front().copied() else {
+            *self = Self::default();
+            return Ok(());
+        };
+        let node = match walk.store.commit_node(first.id) {
+            Ok(node) => node,
+            // The branch was reset as well, and nothing else needs what it had.
+            Err(StoreError::CommitNotFound(_)) => {
+                *self = Self::default();
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        self.next = walk.before(&node, first.ms)?;
+        self.restores = self.restores.split_off(&first.id);
+        self.floor_ms = walk.floor_ms;
+        Ok(())
+    }
+
     /// Walk to the next older commit. False if there is none.
     fn extend(&mut self, walk: &Walk<'_>) -> Walked<bool> {
         let Some(node) = &self.next else {
@@ -250,7 +303,15 @@ impl Timeline {
 
     /// Walk until `enough`, or to the oldest commit.
     fn load(&mut self, walk: &Walk<'_>, enough: impl Fn(&Self) -> bool) -> Walked<()> {
-        while !enough(self) && self.extend(walk)? {}
+        while !enough(self) {
+            if walk.walked.get() == walk.turn {
+                return Err(Stop::Paused);
+            }
+            if !self.extend(walk)? {
+                break;
+            }
+            walk.walked.set(walk.walked.get() + 1);
+        }
         Ok(())
     }
 
@@ -366,9 +427,8 @@ impl BranchHistory {
     }
 
     fn timeline(&self, branch_id: u64) -> Arc<Mutex<Timeline>> {
-        let mut branches = (self.branches.lock()).unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
-        branches.retain(|id, slot| *id == branch_id || now - slot.used < FORGET_AFTER);
+        let mut branches = self.branches.lock();
         let slot = branches.entry(branch_id).or_insert_with(|| Slot {
             timeline: Arc::default(),
             used: now,
@@ -377,25 +437,49 @@ impl BranchHistory {
         Arc::clone(&slot.timeline)
     }
 
-    /// Run `read` on the up-to-date timeline of a branch.
+    /// Free the memory for branches that nobody looked at for a while. Call this now and then.
+    pub fn forget_unused(&self) {
+        let now = Instant::now();
+        (self.branches.lock()).retain(|_, slot| now - slot.used < FORGET_AFTER);
+    }
+
+    /// Run `read` on the up-to-date timeline of a branch. It runs again after a pause, which costs
+    /// little, as what was walked until then is known.
     fn read<T>(
         &self,
         branch: &str,
         read: impl Fn(&mut Timeline, &Walk<'_>) -> Walked<T>,
     ) -> Result<T> {
-        for _ in 0..ATTEMPTS {
-            let info = (self.store.branch_info(branch))
-                .ok_or_else(|| store_err(StoreError::BranchNotFound(branch.to_string())))?;
-            let timeline = self.timeline(info.id);
-            let mut timeline = timeline.lock().unwrap_or_else(PoisonError::into_inner);
-            let walk = Walk::new(&self.store, &info);
+        let missing = || store_err(StoreError::BranchNotFound(branch.to_string()));
+        let walked = Cell::new(0);
+        let mut failures = 0;
+        while failures < ATTEMPTS {
+            let id = self.store.branch_id(branch).ok_or_else(missing)?;
+            let timeline = self.timeline(id);
+            let mut timeline = timeline.lock();
+            // Only look at the branch now. While this waited, others may have read commits that
+            // were not there before.
+            let walk = Walk::new(&self.store, branch, &walked).ok_or_else(missing)?;
+            if walk.branch.id != id {
+                failures += 1;
+                continue;
+            }
+            let before = walked.get();
             match (timeline.sync(&walk)).and_then(|()| read(&mut timeline, &walk)) {
                 Ok(found) => return Ok(found),
-                // Pruned or reset since the walk began, or since the last one.
-                Err(StoreError::CommitNotFound(_) | StoreError::HistoryPruned { .. }) => {
-                    *timeline = Timeline::default();
+                Err(Stop::Paused) => MutexGuard::unlock_fair(timeline),
+                Err(Stop::Moved) if walked.get() > before => failures = 0,
+                Err(Stop::Moved) => failures += 1,
+                Err(Stop::Store(
+                    StoreError::CommitNotFound(_) | StoreError::HistoryPruned { .. },
+                )) => {
+                    failures += 1;
+                    // Pruned since the walk began. If not, what is known is wrong.
+                    if timeline.floor_ms == floor_ms(&self.store) {
+                        *timeline = Timeline::default();
+                    }
                 }
-                Err(e) => return Err(store_err(e)),
+                Err(Stop::Store(e)) => return Err(store_err(e)),
             }
         }
         Err(KvistError::Conflict(format!(
@@ -407,7 +491,10 @@ impl BranchHistory {
     pub fn commits(&self, branch: &str, range: HistoryRange, limit: usize) -> Result<HistoryPage> {
         self.read(branch, |timeline, walk| {
             timeline.load_range(walk, &range, limit.saturating_add(1))?;
-            let found = timeline.find(&range);
+            let found = match limit {
+                0 => 0..0,
+                _ => timeline.find(&range),
+            };
             let first = found.end.saturating_sub(limit).max(found.start);
             let commits = timeline.points.range(first..found.end).rev();
             Ok(HistoryPage {
@@ -463,7 +550,6 @@ impl BranchHistory {
     ) -> Result<HistoryGroups> {
         let since = range.since_ms.unwrap_or(0);
         self.read(branch, |timeline, walk| {
-            let known = timeline.points.len();
             timeline.load_range(walk, &range, 1)?;
             // Positions change with every commit that is loaded, but not when counted from the end.
             let mut newer = timeline.points.len() - timeline.find(&range).end;
@@ -480,14 +566,13 @@ impl BranchHistory {
                 if newest.ms < since {
                     return Ok(out);
                 }
-                if out.groups.len() == limit
-                    || (!out.groups.is_empty() && timeline.points.len() - known > MAX_WALK)
-                {
+                let start_ms = newest.ms - newest.ms % bucket_ms;
+                let from = start_ms.max(since);
+                let is_tired = walk.walked.get() > MAX_WALK && !timeline.starts_before(from);
+                if out.groups.len() == limit || (is_tired && !out.groups.is_empty()) {
                     out.next = out.groups.last().map(|group| group.oldest);
                     return Ok(out);
                 }
-                let start_ms = newest.ms - newest.ms % bucket_ms;
-                let from = start_ms.max(since);
                 // One more than the group, to compare its first commit with.
                 timeline.load(walk, |t| t.starts_before(from))?;
                 let end = timeline.points.len() - newer;

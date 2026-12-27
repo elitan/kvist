@@ -894,6 +894,13 @@ impl KvistDbManager {
         history.ok_or_else(|| project_deleted(project_id))
     }
 
+    /// Free the memory for histories that nobody looked at for a while.
+    pub fn forget_unused_histories(&self) {
+        for history in &self.histories {
+            history.forget_unused();
+        }
+    }
+
     /// The commit a branch is at.
     pub fn branch_head(&self, project_id: &str, branch: &str) -> Result<kvist_store::CommitId> {
         let store = self.get_or_open_store(project_id)?;

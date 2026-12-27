@@ -1224,6 +1224,7 @@ dependencies = [
  "kvist-store",
  "kvist-wire",
  "libc",
+ "parking_lot",
  "rand 0.9.5",
  "rust_decimal",
  "rustls",

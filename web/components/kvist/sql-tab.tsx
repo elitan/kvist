@@ -95,8 +95,7 @@ export function SqlTab({ view }: { view: BranchView }) {
   const canGoLive = useIsNativeEngine();
   const [sql, setSql] = useState(session.sql ?? PRESETS[0]?.sql ?? "");
   const [database, setDatabase] = useState(session.database);
-  // Queries read the data as it was at this point, or the latest.
-  const [asOf, setAsOf] = useState<HistoryCommit>();
+  const [asOf, setAsOf] = useState(session.asOf);
   const [output, setOutput] = useState(session.output);
   // The exact query being followed. Editing the text doesn't change it; running does.
   const [live, setLive] = useState<SqlRequest | null>(null);
@@ -187,8 +186,13 @@ export function SqlTab({ view }: { view: BranchView }) {
     void send(request);
   }
 
-  function travelTo(point: HistoryCommit | undefined) {
+  function pin(point: HistoryCommit | undefined) {
+    session.asOf = point;
     setAsOf(point);
+  }
+
+  function travelTo(point: HistoryCommit | undefined) {
+    pin(point);
     if (point) setLive(null);
     if (!run.isPending && isReadOnly(sql)) runAt(sql, point);
   }
@@ -198,7 +202,7 @@ export function SqlTab({ view }: { view: BranchView }) {
       setLive(null);
       return;
     }
-    setAsOf(undefined);
+    pin(undefined);
     const request: SqlRequest = { sql, database };
     remember(branch.id, sql);
     setLive(request);
@@ -238,7 +242,7 @@ export function SqlTab({ view }: { view: BranchView }) {
             <DatabaseLabel name={database} />
           )}
           <QueryMenu history={session.history} onPick={replaceWith} />
-          {canGoLive && branch.status === "running" ? (
+          {canGoLive && (asOf || branch.status === "running") ? (
             <TimeTravelPicker branch={branch} value={asOf} onChange={travelTo} />
           ) : null}
           {branch.status === "running" ? null : (

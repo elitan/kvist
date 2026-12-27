@@ -132,12 +132,19 @@ function CommitPage({ range, ...selection }: Selection & { range: HistoryRange }
   );
 }
 
+/** Takes over from the button that was pressed, so the next Tab goes to the first new row. */
+const focus = (page: HTMLElement | null) => page?.focus({ preventScroll: true });
+
 /** Each page renders the one after it, so the ones on screen stay as they are. */
 function Older({ next, children }: { next: number | null; children: (next: number) => ReactNode }) {
   const [isOpen, setIsOpen] = useState(false);
   if (next === null) return null;
   if (isOpen) {
-    return <PanelBoundary fallback={<SkeletonRows rows={3} />}>{children(next)}</PanelBoundary>;
+    return (
+      <div ref={focus} tabIndex={-1} className="outline-none">
+        <PanelBoundary fallback={<SkeletonRows rows={3} />}>{children(next)}</PanelBoundary>
+      </div>
+    );
   }
   return (
     <div className="px-3 py-1.5">

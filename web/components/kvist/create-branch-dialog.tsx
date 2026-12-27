@@ -35,6 +35,7 @@ import { offsetLabel, pastMoments, toWallInput, zoneName } from "@/lib/timezone"
 import { cn } from "@/lib/utils";
 import { FormError } from "./confirm-dialog";
 import { TTL_PRESETS } from "./expiry-dialog";
+import { ClocksWentBack } from "./clocks-went-back";
 import { NearestPoint } from "./nearest-point";
 import { Segmented } from "./segmented";
 import { StatusDot } from "./status";
@@ -346,7 +347,6 @@ function SourcePicker({
   const moments = pastMoments(at, zone, useNow() / 1000);
   const [first, second] = moments;
   const chosen = wantsFirst ? first : moments.at(-1);
-  const other = wantsFirst ? second : first;
   return (
     <div className="flex flex-col gap-2">
       <span id="branch-source" className="text-sm leading-none font-medium">
@@ -378,17 +378,13 @@ function SourcePicker({
           {chosen !== undefined && parentId ? (
             <NearestPoint branchId={parentId} at={new Date(chosen * 1000).toISOString()} />
           ) : null}
-          {second !== undefined && other !== undefined ? (
-            <p className="text-xs text-warn">
-              Clocks went back, so this time happened twice.{" "}
-              <button
-                type="button"
-                className="rounded-sm underline underline-offset-4 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                onClick={() => onWantsFirstChange(!wantsFirst)}
-              >
-                Use the {wantsFirst ? "second" : "first"} one ({offsetLabel(other, zone)})
-              </button>
-            </p>
+          {chosen !== undefined && second !== undefined ? (
+            <ClocksWentBack
+              secs={chosen}
+              twin={wantsFirst ? second : first}
+              zone={zone}
+              onUse={() => onWantsFirstChange(!wantsFirst)}
+            />
           ) : null}
         </>
       ) : null}

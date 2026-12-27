@@ -17,6 +17,7 @@ import { formatMoment, plural } from "@/lib/format";
 import { groupClock } from "@/lib/history";
 import { fromWallInput, toWallInput, zoneName } from "@/lib/timezone";
 import { cn } from "@/lib/utils";
+import { ClocksWentBack, twinOf } from "./clocks-went-back";
 import { nothingThatOld } from "./nearest-point";
 import { PanelBoundary, SkeletonRows } from "./panel-boundary";
 import { useTimeZone } from "./use-time-zone";
@@ -91,7 +92,10 @@ function TimeForm({ branchId, value, zone, onChoose }: PartProps) {
   const [text, setText] = useState(() =>
     toWallInput(Math.floor((value ? Date.parse(value.at) : Date.now()) / 1000), zone),
   );
-  const secs = fromWallInput(text, zone);
+  const [wantsTwin, setWantsTwin] = useState(false);
+  const typed = fromWallInput(text, zone);
+  const twin = twinOf(typed, zone);
+  const secs = wantsTwin ? (twin ?? typed) : typed;
   const find = useMutation<RecoveryPointOutput, RpcClientError, number>({
     mutationFn: (secs) =>
       call("branches.recoveryPoint", { branchId, at: new Date(secs * 1000).toISOString() }),
@@ -141,13 +145,22 @@ function TimeForm({ branchId, value, zone, onChoose }: PartProps) {
             type="datetime-local"
             step={1}
             value={text}
-            onChange={(event) => setText(event.target.value)}
+            onChange={(event) => {
+              setText(event.target.value);
+              setWantsTwin(false);
+            }}
             className="h-8 font-mono text-xs md:text-xs"
           />
           <Button type="submit" size="sm" disabled={Number.isNaN(secs) || find.isPending}>
             Go
           </Button>
         </div>
+        <ClocksWentBack
+          secs={secs}
+          twin={wantsTwin ? typed : twin}
+          zone={zone}
+          onUse={() => setWantsTwin(!wantsTwin)}
+        />
       </form>
       <p role="status" className="text-xs text-muted-foreground tabular-nums">
         {find.isPending ? (

@@ -16,6 +16,7 @@ import { Label } from "@/components/ui/label";
 import { newsSince } from "@/lib/history";
 import { fromWallInput, toWallInput } from "@/lib/timezone";
 import { cn } from "@/lib/utils";
+import { ClocksWentBack, twinOf } from "./clocks-went-back";
 import { CommitDetail } from "./commit-detail";
 import { useOpenDialog } from "./dialogs";
 import { GroupList } from "./history-list";
@@ -55,11 +56,17 @@ export function HistoryTab({ view }: { view: BranchView }) {
   return <History key={view.branch.id} view={view} />;
 }
 
+/** One look at the history: of what was saved up to a time, in Unix seconds, or of the newest. */
+type Look = { id: number; upTo: number | null };
+
+let looks = 0;
+const lookAt = (upTo: number | null): Look => ({ id: ++looks, upTo });
+
 function History({ view }: { view: BranchView }) {
   const { branch } = view;
   const [bucket, setBucket] = useState<HistoryBucket>("minute");
-  /** Show what was saved up to this time, in Unix seconds, instead of the newest. */
-  const [upTo, setUpTo] = useState<number | null>(null);
+  // Kept outside of what suspends, or loading would start over with another look.
+  const [look, setLook] = useState(() => lookAt(null));
   // Keeps the list on screen while the next one loads.
   const [isLoading, startTransition] = useTransition();
 
@@ -74,7 +81,7 @@ function History({ view }: { view: BranchView }) {
       }
     >
       <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3 border-b px-4 py-3">
-        <JumpForm onJump={(secs) => startTransition(() => setUpTo(secs))} />
+        <JumpForm onJump={(secs) => startTransition(() => setLook(lookAt(secs)))} />
         <Segmented
           aria-label="Group commits"
           value={bucket}
@@ -85,10 +92,11 @@ function History({ view }: { view: BranchView }) {
       <div aria-busy={isLoading} className={cn("transition-opacity", isLoading && "opacity-60")}>
         <PanelBoundary fallback={<SkeletonRows rows={6} />}>
           <PinnedHistory
+            key={look.id}
             view={view}
             bucket={bucket}
-            upTo={upTo}
-            onLatest={() => startTransition(() => setUpTo(null))}
+            look={look}
+            onLatest={() => startTransition(() => setLook(lookAt(null)))}
           />
         </PanelBoundary>
       </div>
@@ -99,7 +107,10 @@ function History({ view }: { view: BranchView }) {
 function JumpForm({ onJump }: { onJump: (secs: number) => void }) {
   const { zone } = useTimeZone();
   const [text, setText] = useState(() => toWallInput(Math.floor(Date.now() / 1000), zone));
-  const secs = fromWallInput(text, zone);
+  const [wantsTwin, setWantsTwin] = useState(false);
+  const typed = fromWallInput(text, zone);
+  const twin = twinOf(typed, zone);
+  const secs = wantsTwin ? (twin ?? typed) : typed;
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -116,24 +127,32 @@ function JumpForm({ onJump }: { onJump: (secs: number) => void }) {
           type="datetime-local"
           step={1}
           value={text}
-          onChange={(event) => setText(event.target.value)}
+          onChange={(event) => {
+            setText(event.target.value);
+            setWantsTwin(false);
+          }}
           className="h-8 w-56 font-mono text-xs md:text-xs"
         />
         <Button type="submit" variant="outline" size="sm" disabled={Number.isNaN(secs)}>
           Go
         </Button>
       </div>
+      <ClocksWentBack
+        secs={secs}
+        twin={wantsTwin ? typed : twin}
+        zone={zone}
+        onUse={() => setWantsTwin(!wantsTwin)}
+      />
     </form>
   );
 }
 
-/** Where the branch is right now. Asks again each time the tab opens, so it never starts out old. */
-function useNewestCommit(branchId: string): number {
+/** Where the branch is. Every look asks for itself, so none starts out with an old answer. */
+function useNewestCommit(branchId: string, look: Look): number {
   const input = { branchId };
   const { data } = useSuspenseQuery<HistoryHeadOutput, RpcClientError>({
-    queryKey: ["branches", "historyHead", input],
+    queryKey: ["branches", "historyHead", input, look.id],
     queryFn: ({ signal }) => call("branches.historyHead", input, { signal }),
-    gcTime: 0,
   });
   return data.commit;
 }
@@ -145,31 +164,31 @@ function useNewestCommit(branchId: string): number {
 function PinnedHistory({
   view,
   bucket,
-  upTo,
+  look,
   onLatest,
 }: {
   view: BranchView;
   bucket: HistoryBucket;
-  upTo: number | null;
+  look: Look;
   onLatest: () => void;
 }) {
   const { branch } = view;
-  const newest = useNewestCommit(branch.id);
+  const { upTo } = look;
+  const newest = useNewestCommit(branch.id, look);
+  useHistorySync({ projectId: branch.projectId, slug: branch.slug });
   const [top, setTop] = useState(newest);
   const [isRefreshing, startRefresh] = useTransition();
   // The commit itself, not its place in the list, so it stays whatever the list shows.
-  const [selected, setSelected] = useState<{ commit: HistoryCommit; upTo: number | null }>();
+  const [selected, setSelected] = useState<HistoryCommit>();
 
   const range = {
     branchId: branch.id,
     beforeCommit: top + 1,
-    // Up to and including that second.
-    before: upTo === null ? undefined : new Date((upTo + 1) * 1000).toISOString(),
+    // Up to and including that moment, as when recovering to it.
+    before: upTo === null ? undefined : new Date(upTo * 1000 + 1).toISOString(),
   };
   const page = api.branches.historyGroups.useQuery({ ...range, bucket });
-  // After going to another time, show what is there.
-  const chosen = selected?.upTo === upTo ? selected.commit : undefined;
-  const shown = chosen ?? page.groups[0]?.newest;
+  const shown = selected ?? page.groups[0]?.newest;
 
   return (
     <>
@@ -196,12 +215,12 @@ function PinnedHistory({
         <div className="grid lg:grid-cols-[minmax(0,1fr)_20rem]">
           <GroupList
             // Open groups and older pages belong to one list.
-            key={`${top} ${upTo} ${bucket}`}
+            key={`${top} ${bucket}`}
             page={page}
             range={range}
             bucket={bucket}
             selectedId={shown.id}
-            onSelect={(commit) => setSelected({ commit, upTo })}
+            onSelect={setSelected}
           />
           <CommitDetail
             key={shown.id}
@@ -229,7 +248,6 @@ function News({
   isPending: boolean;
   onRefresh: (commit: number) => void;
 }) {
-  useHistorySync({ projectId: branch.projectId, slug: branch.slug });
   const head = api.branches.historyHead.useQuery({ branchId: branch.id, sinceCommit: top });
   const news = newsSince(top, head);
   return (

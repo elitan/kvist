@@ -33,10 +33,12 @@ const SCHEDULED_BACKUP_WAIT: Duration = Duration::from_secs(60);
 /// 2. Takes fast local CoW anchor snapshots for root branches when PITR is enabled.
 /// 3. Prunes expired unpinned backups and stale automatic snapshots.
 /// 4. Drops commit history older than the PITR window.
+/// 5. Frees the memory for histories that nobody looks at.
 pub async fn run_backup_maintenance(
     state: AppState,
     _job: RunBackupMaintenance,
 ) -> anyhow::Result<()> {
+    state.kvistdb.forget_unused_histories();
     let projects = sqlx::query_as!(Project, r#"SELECT * FROM projects ORDER BY created_at ASC"#)
         .fetch_all(&state.db)
         .await?;

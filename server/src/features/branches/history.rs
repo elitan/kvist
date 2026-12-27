@@ -21,11 +21,12 @@ type SnapshotNames = HashMap<CommitId, Vec<String>>;
 
 pub async fn commits(ctx: Ctx<AppState>, input: HistoryInput) -> RpcResult<HistoryOutput> {
     let branch = open(&ctx, input.branch_id).await?;
-    let names = snapshot_names(&ctx.state, &branch).await?;
+    let snapshots = named_snapshots(&ctx.state, &branch).await?;
     let range = range(input.before_commit, input.before, input.since)?;
     let limit = limit(input.limit, 50, 200);
     let snapshots_only = input.snapshots_only.unwrap_or(false);
     read(&ctx.state, branch, move |history, slug| {
+        let names = by_commit(history, snapshots);
         let page = if snapshots_only {
             let wanted: BTreeSet<_> = names.keys().copied().collect();
             history.commits_among(slug, range, limit, &wanted)
@@ -46,7 +47,7 @@ pub async fn groups(
     input: HistoryGroupsInput,
 ) -> RpcResult<HistoryGroupsOutput> {
     let branch = open(&ctx, input.branch_id).await?;
-    let names = snapshot_names(&ctx.state, &branch).await?;
+    let snapshots = named_snapshots(&ctx.state, &branch).await?;
     let range = range(input.before_commit, input.before, input.since)?;
     let limit = limit(input.limit, 30, 100);
     let bucket_ms = match input.bucket {
@@ -54,6 +55,7 @@ pub async fn groups(
         HistoryBucket::Hour => 3_600_000,
     };
     read(&ctx.state, branch, move |history, slug| {
+        let names = by_commit(history, snapshots);
         let marked = names.keys().copied().collect();
         let page = history.groups(slug, range, bucket_ms, limit, &marked)?;
         let groups = page.groups.into_iter().map(|group| HistoryGroup {
@@ -91,8 +93,9 @@ pub async fn recovery_point(
     input: RecoveryPointInput,
 ) -> RpcResult<RecoveryPointOutput> {
     let branch = open(&ctx, input.branch_id).await?;
-    let names = snapshot_names(&ctx.state, &branch).await?;
+    let snapshots = named_snapshots(&ctx.state, &branch).await?;
     read(&ctx.state, branch, move |history, slug| {
+        let names = by_commit(history, snapshots);
         let point = history.commit_at(slug, millis(input.at))?;
         Ok(RecoveryPointOutput {
             point: point.map(|commit| view(commit, &names)),
@@ -124,26 +127,33 @@ async fn read<T: Send + 'static>(
     .map_err(map_kvist_err)
 }
 
-async fn snapshot_names(state: &AppState, branch: &Branch) -> RpcResult<SnapshotNames> {
+struct NamedSnapshot {
+    slot_id: String,
+    name: String,
+}
+
+async fn named_snapshots(state: &AppState, branch: &Branch) -> RpcResult<Vec<NamedSnapshot>> {
     // Branches share the history from before they split up, and with it the snapshots.
-    let snapshots = sqlx::query!(
+    let snapshots = sqlx::query_as!(
+        NamedSnapshot,
         r#"SELECT slot_id, name FROM snapshots WHERE project_id = $1 ORDER BY created_at"#,
         branch.project_id
-    )
-    .fetch_all(&state.db)
-    .await?;
+    );
+    Ok(snapshots.fetch_all(&state.db).await?)
+}
+
+fn by_commit(history: &BranchHistory, snapshots: Vec<NamedSnapshot>) -> SnapshotNames {
     let mut names = SnapshotNames::new();
     if snapshots.is_empty() {
-        return Ok(names);
+        return names;
     }
-    let history = (state.kvistdb.history(&branch.project_id.to_string())).map_err(map_kvist_err)?;
     let commits = history.snapshots();
     for snapshot in snapshots {
         if let Some(commit) = commits.get(&snapshot.slot_id) {
             names.entry(*commit).or_default().push(snapshot.name);
         }
     }
-    Ok(names)
+    names
 }
 
 fn range(

@@ -13,10 +13,11 @@ import {
   formatSpan,
   plural,
 } from "@/lib/format";
-import { fromWallInput, momentsAt, offsetLabel, toUtcIso, toWall, toWallInput } from "@/lib/timezone";
+import { fromWallInput, offsetLabel, toUtcIso, toWallInput } from "@/lib/timezone";
 import { FormError } from "./confirm-dialog";
 import { toastBackedUp } from "./create-backup-dialog";
 import { useOpenDialog } from "./dialogs";
+import { ClocksWentBack, twinOf } from "./clocks-went-back";
 import { NearestPoint } from "./nearest-point";
 import { PanelBoundary, SkeletonRows } from "./panel-boundary";
 import { PitrLegend, PitrScrubber, type Anchor } from "./pitr-scrubber";
@@ -103,10 +104,7 @@ function Recovery({
   const value = Math.min(end, Math.max(start, wanted));
   const iso = new Date(value * 1000).toISOString();
   const nearest = anchors.filter((anchor) => anchor.time <= value).at(-1);
-  // When clocks go back, one hour happens twice. Offer the other one.
-  const twin = momentsAt(toWall(value, zone), zone).find(
-    (time) => time !== value && time >= start && time <= end,
-  );
+  const twin = twinOf(value, zone);
   const source: RecoverySource = { kind: "pitr", projectId, targetTime: iso };
 
   return (
@@ -128,18 +126,13 @@ function Recovery({
               </time>
             </p>
             {isNative && rootId ? <NearestPoint branchId={rootId} at={iso} className="mt-1.5" /> : null}
-            {twin === undefined ? null : (
-              <p className="mt-1.5 text-xs text-warn">
-                Clocks went back, so this time happened twice.{" "}
-                <button
-                  type="button"
-                  className="rounded-sm underline underline-offset-4 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                  onClick={() => setSelection({ kind: "at", time: twin })}
-                >
-                  Use the {twin < value ? "first" : "second"} one ({offsetLabel(twin, zone)})
-                </button>
-              </p>
-            )}
+            <ClocksWentBack
+              secs={value}
+              twin={twin !== undefined && twin >= start && twin <= end ? twin : undefined}
+              zone={zone}
+              onUse={(time) => setSelection({ kind: "at", time })}
+              className="mt-1.5"
+            />
           </div>
           <div className="flex w-full flex-wrap items-start gap-x-4 gap-y-3 sm:w-auto">
             <ExactTimeInput

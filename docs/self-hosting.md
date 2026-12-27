@@ -215,7 +215,7 @@ For off-site copies, set `KVIST_S3_ACCESS_KEY_ID` and `KVIST_S3_SECRET_ACCESS_KE
 
 Full backups on a schedule and point-in-time restore cover the root branch (`main`), not its child branches.
 
-You can restore a backup or a moment in the past to a new branch, or in place. For a moment in the past you get the nearest saved point: the last commit at that time or before. The dashboard shows its exact time before you restore, and `branches.recoveryPoint` returns it with the earliest and latest time you can pick. Restoring in place first takes a snapshot of the current state, and is refused for protected branches. If the local copy of a backup is gone, it is downloaded from S3. The whole backup is checked with SHA-256 before anything is restored.
+You can restore a backup or a moment in the past to a new branch, or in place. For a moment in the past you get the nearest saved point: the last commit at that time or before. The dashboard shows its exact time before you restore, and `branches.recoveryPoint` returns it. `backups.status` has the earliest time you can pick (`pitrEarliestAt`). Restoring in place first takes a snapshot of the current state, and is refused for protected branches. If the local copy of a backup is gone, it is downloaded from S3. The whole backup is checked with SHA-256 before anything is restored.
 
 A restore that takes longer than about 20 s goes on in the background. The dashboard shows how it ends. If you use the API in a script, note that this answer also has HTTP status 200, so check `status` in the body. The key needs full access:
 

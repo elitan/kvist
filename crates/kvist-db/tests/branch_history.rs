@@ -115,6 +115,9 @@ fn a_busy_branch_hides_nothing_of_a_quiet_one() {
         assert_eq!(ids(&pages(&history, "busy", ALL, limit)), expected);
     }
 
+    let none = history.commits("busy", ALL, 0).unwrap();
+    assert_eq!((none.commits.len(), none.next), (0, None));
+
     let since = history.head("busy", Some(CommitId(busy[589]))).unwrap();
     assert_eq!((since.commit.0, since.newer), (busy[599], 10));
     let same = history.head("quiet", Some(own)).unwrap();
@@ -399,19 +402,55 @@ fn compare_with_the_store(is_steady: bool) {
     }
 }
 
-/// Readers while commits, restores and vacuums change the history under them.
+/// Readers of a long history take turns, and all of them get the whole answer.
+#[test]
+fn a_long_history_can_be_read_by_many_at_once() {
+    const COMMITS: usize = 25_000;
+    let (store, clock, history) = sim(HOUR);
+    for _ in 1..COMMITS {
+        clock.advance(6);
+        put(&store, "main");
+    }
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| assert_eq!(history.earliest_ms("main", 0).unwrap(), Some(HOUR)));
+            scope.spawn(|| {
+                let first = CommitId(1);
+                let head = history.head("main", Some(first)).unwrap();
+                assert_eq!(head.newer, COMMITS - 1);
+            });
+            scope.spawn(|| {
+                let groups = history.groups("main", ALL, MINUTE, 50, &BTreeSet::new());
+                let groups = groups.unwrap().groups;
+                assert_eq!(groups.iter().map(|g| g.commits).sum::<usize>(), COMMITS);
+            });
+        }
+    });
+    history.forget_unused();
+    assert_eq!(history.earliest_ms("main", 0).unwrap(), Some(HOUR));
+}
+
+/// Readers while commits, restores, resets, migrations and vacuums change the history under them.
 #[test]
 fn a_history_can_be_read_while_it_changes() {
     let dir = tempfile::tempdir().unwrap();
     let store = KvistStore::open(dir.path(), StoreConfig::default()).unwrap();
     store.set_history_retention(Some(Duration::from_millis(50)));
+    store.create_branch("other", "main").unwrap();
     let history = BranchHistory::new(store.clone());
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {
             for n in 0..600 {
                 put(&store, "main");
+                put(&store, "other");
                 let now = chrono::Utc::now().timestamp_millis() as u64;
+                if n % 7 == 6 {
+                    sql(&store, "main", &format!("CREATE TABLE t{n} (id INT)"));
+                }
+                if n % 30 == 29 {
+                    store.reset_branch_to_branch("other", "main").unwrap();
+                }
                 if n % 40 == 39 {
                     let _ = store.restore_branch_at_time("main", None, "main", now - 5);
                 }
@@ -425,6 +464,8 @@ fn a_history_can_be_read_while_it_changes() {
             scope.spawn(|| {
                 let mut newest = CommitId(0);
                 while !done.load(Ordering::Relaxed) {
+                    let other = pages(&history, "other", ALL, 50);
+                    assert!(other.is_sorted_by(|a, b| a.id > b.id));
                     let page = history.commits("main", ALL, 100).unwrap();
                     assert!(page.commits.is_sorted_by(|a, b| a.id > b.id));
                     assert!(page.commits[0].id >= newest);

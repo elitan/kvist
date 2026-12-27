@@ -613,7 +613,10 @@ impl AdminServer {
                 accepted = this.listener.accept() => accepted,
                 _ = reap.tick() => {
                     let this = Arc::clone(&this);
-                    let _ = tokio::task::spawn_blocking(move || this.reap_expired()).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        this.reap_expired();
+                        this.history.forget_unused();
+                    }).await;
                     continue;
                 }
             };

@@ -28,6 +28,7 @@ rustls.workspace = true
 webpki-roots.workspace = true
 dashmap.workspace = true
 chrono.workspace = true
+parking_lot.workspace = true
 libc.workspace = true
 tracing.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
