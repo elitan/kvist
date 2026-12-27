@@ -87,7 +87,7 @@ impl Session {
                 }
             }
         }
-        let scan = |c| self.scan_table_factor(first, columns, c, &[], None, params, ctes);
+        let scan = |c| self.scan_table_factor(first, columns, c, &[], None, params, ctes, None);
         let (names, types, mut rows) = match scan(condition.as_ref()) {
             // Maybe only the key is invalid, and other conditions leave out all rows. An outer value
             // in it still counts as read.

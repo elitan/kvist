@@ -222,7 +222,7 @@ fn operand(e: &Expr, dt: &DataType, env: &RowEnv<'_>) -> Option<(Value, bool)> {
 }
 
 /// Is the order of keys the order of values?
-fn is_sortable(dt: &DataType) -> bool {
+pub(super) fn is_sortable(dt: &DataType) -> bool {
     use DataType as T;
     !matches!(
         dt,
@@ -230,7 +230,7 @@ fn is_sortable(dt: &DataType) -> bool {
     )
 }
 
-fn is_float(dt: &DataType) -> bool {
+pub(super) fn is_float(dt: &DataType) -> bool {
     matches!(dt, DataType::Float4 | DataType::Float8)
 }
 

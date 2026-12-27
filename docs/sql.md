@@ -200,6 +200,12 @@ COPY (SELECT id, total FROM orders) TO STDOUT WITH (FORMAT csv, HEADER);
 
 One `COPY ... FROM` takes at most 256 MiB. Set `KVIST_MAX_COPY_BYTES` on the server to change that.
 
+## Large results
+
+Rows of `SELECT * FROM orders` are sent while they are read, so the first ones arrive at once and the server keeps only a small part of them in memory. That works for queries on one table, with any `WHERE`, `LIMIT` and `ORDER BY` primary key, and for `COPY ... TO`. The connection sees the table as it was when the query began.
+
+Other queries, such as joins, `GROUP BY` or another `ORDER BY`, and select lists with more than columns and casts of them, build the whole result in memory first.
+
 ## Live updates
 
 ```sql

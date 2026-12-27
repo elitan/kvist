@@ -44,7 +44,7 @@ impl Session {
         {
             return Ok(rel);
         }
-        self.scan_table_factor(right, columns, None, &[], None, params, ctes)
+        self.scan_table_factor(right, columns, None, &[], None, params, ctes, None)
     }
 
     /// Read only the rows on the right side of `join` that can match those of the tables in `left`.
@@ -91,6 +91,7 @@ impl Session {
                 None,
                 params,
                 ctes,
+                None,
             ),
             Ok((_, false)) => return Ok(None),
             Err(e) => Err(e),
