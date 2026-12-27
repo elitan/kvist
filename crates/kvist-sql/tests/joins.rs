@@ -1199,3 +1199,46 @@ fn on_does_not_see_other_tables() {
     store_views(&st, &[("old", &crossed)]);
     assert_eq!(q(&mut sess(&st), "SELECT count(*) FROM old"), "2");
 }
+
+/// A `LEFT JOIN` that runs as an inner join has read the rows that could have been in its result.
+#[test]
+fn left_joins_with_a_filter_notice_new_rows() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE u (id INT PRIMARY KEY, city TEXT); CREATE TABLE log (id INT PRIMARY KEY);
+         CREATE TABLE o (id INT PRIMARY KEY, u_id INT); CREATE INDEX ON o (u_id);
+         INSERT INTO u SELECT i, 'c' || i FROM generate_series(1, 50) i;
+         INSERT INTO o SELECT i, i FROM generate_series(1, 40) i",
+    );
+    let sql = "SELECT o.id FROM o LEFT JOIN u ON u.id = o.u_id WHERE";
+    for (filter, write, conflict) in [
+        ("u.city = 'c5'", "INSERT INTO o VALUES (99, 5)", true),
+        (
+            "u.city = 'c5'",
+            "UPDATE u SET city = 'c5' WHERE id = 7",
+            true,
+        ),
+        ("u.city = 'c77'", "INSERT INTO u VALUES (77, 'c77')", true),
+        ("u.id = 5", "INSERT INTO o VALUES (99, 5)", true),
+        ("u.id = 5", "DELETE FROM u WHERE id = 5", true),
+        ("u.id = 5", "INSERT INTO log VALUES (2)", false),
+    ] {
+        let mut other = sess(&st);
+        run(
+            &mut s,
+            &format!(
+                "BEGIN ISOLATION LEVEL SERIALIZABLE; {sql} {filter}; INSERT INTO log VALUES (1)"
+            ),
+        );
+        run(&mut other, write);
+        let want = if conflict { "40001" } else { "ok" };
+        assert_eq!(code(&mut s, "COMMIT"), want, "{filter} and {write}");
+        run(
+            &mut other,
+            "DELETE FROM o WHERE id = 99; DELETE FROM u WHERE id = 77; DELETE FROM log;
+             INSERT INTO u VALUES (5, 'c5') ON CONFLICT DO NOTHING; UPDATE u SET city = 'c' || id",
+        );
+    }
+}

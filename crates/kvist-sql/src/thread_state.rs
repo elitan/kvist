@@ -43,6 +43,7 @@ mod tests {
         "DECODE_ALL",
         "FOLDED",
         "FOUND",
+        "JOIN_SEARCHES",
         "KEEP_WHOLE_BATCHES",
         "KEPT_ROWS",
         "LIMIT",

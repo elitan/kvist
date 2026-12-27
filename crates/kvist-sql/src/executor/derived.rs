@@ -110,7 +110,7 @@ impl<'a> Purity<'a> {
         }
     }
 
-    fn select(&mut self, sel: &SelectStmt) -> SqlResult<bool> {
+    pub(super) fn select(&mut self, sel: &SelectStmt) -> SqlResult<bool> {
         Ok(self.exprs(outputs(sel))? && self.rows(sel)?)
     }
 

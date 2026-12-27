@@ -2,6 +2,7 @@
 
 use super::describe::Needs;
 use super::exists::Exists;
+use super::outer_joins::Joins;
 use super::*;
 use crate::eval::{any_all_items, eval_any_all, eval_binary, volatile_calls};
 use crate::vectorized::{ARRAY, kinds};
@@ -37,6 +38,7 @@ pub(super) struct Subquery {
     exists: Exists,
     /// `EXISTS` runs this instead, which ends at the first row.
     first_row: Option<Arc<Query>>,
+    joins: Joins,
 }
 
 /// How to run a subquery that has no result to reuse.
@@ -49,6 +51,7 @@ struct State {
     wasted: u64,
     /// See [`Exists::Runs`].
     counts_runs: bool,
+    joins: Joins,
 }
 
 impl Subquery {
@@ -60,6 +63,7 @@ impl Subquery {
             scans: self.scan_next,
             wasted: self.wasted,
             counts_runs: matches!(self.exists, Exists::Runs { .. }),
+            joins: self.joins.clone(),
         };
         (state, self.result.clone())
     }
@@ -341,6 +345,7 @@ impl Session {
             early_error: None,
             exists: Exists::default(),
             first_row: None,
+            joins: Joins::default(),
         };
         let state = new.state();
         self.subqueries.borrow_mut().insert(sq.id, new);
@@ -366,7 +371,7 @@ impl Session {
             drop(subqueries);
             // Some fast scans only run without outer rows.
             let outer = self.outer_scope.take();
-            let res = self.exec_query_with_ctes(sq, env.params, ctes);
+            let res = self.run_with_joins(sq, state.joins, env.params, ctes);
             self.outer_scope.replace(outer);
             let qr = Arc::new(res?);
             if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
@@ -395,7 +400,7 @@ impl Session {
             table_rows: 0,
         });
         let (res, rows) = self.with_outer_row(env.outer, row, || {
-            self.exec_query_with_ctes(sq, env.params, ctes)
+            self.run_with_joins(sq, state.joins, env.params, ctes)
         });
         let index_use = self.index_use.replace(before);
         // It may never get to where it needs an outer row, for example because WHERE left out all
@@ -528,6 +533,12 @@ impl Session {
             })
         });
         Some(Arc::clone(query))
+    }
+
+    pub(super) fn set_joins(&self, sq: &Query, joins: Joins) {
+        if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
+            entry.joins = joins;
+        }
     }
 
     pub(super) fn set_exists_state(&self, sq: &Query, state: Exists) {
