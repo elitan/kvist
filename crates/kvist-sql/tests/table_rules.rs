@@ -7,9 +7,11 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use kvist_sql::catalog::table_catalog_key_in_schema;
+use kvist_sql::catalog::{
+    encode_index_key, encode_row_key, load_table, table_catalog_key_in_schema,
+};
 use kvist_sql::{DataType, Session, Value, parse_one};
-use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
+use kvist_store::{KvistStore, RegisterSummary, SimIo, StoreConfig, SystemClock};
 
 fn error(s: &mut Session, sql: &str) -> String {
     let e = s.execute_sql(sql).expect_err(sql);
@@ -22,6 +24,15 @@ fn error(s: &mut Session, sql: &str) -> String {
 
 fn explain(s: &mut Session, sql: &str) -> String {
     q(s, &format!("EXPLAIN {sql}"))
+}
+
+fn full_scans(s: &mut Session, sql: &str) -> Vec<String> {
+    run(s, "BEGIN READ ONLY; SET LOCAL kvist.track_reads = on");
+    run(s, sql);
+    let raw = q(s, "SELECT kvist_register_read_set('test')");
+    run(s, "COMMIT");
+    let summary: RegisterSummary = serde_json::from_str(&raw).unwrap();
+    summary.full_table_scans
 }
 
 const RULES: &str = "
@@ -410,4 +421,352 @@ fn copy_and_large_inserts_follow_the_rules() {
     let odd = "INSERT INTO docs (id, title) SELECT i, 'x' || i FROM generate_series(1000, 1100) i";
     assert_eq!(code(&mut s, odd), "23514");
     assert_eq!(q(&mut s, "SELECT count(*) FROM docs"), "103");
+}
+
+#[test]
+fn new_overload_does_not_rebind_existing_table_rules() {
+    let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+    let open = || {
+        let (data, wal) = (Arc::clone(&data), Arc::clone(&wal));
+        let clock = Arc::new(SystemClock);
+        KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap()
+    };
+    {
+        let mut s = sess(&open());
+        run(
+            &mut s,
+            "CREATE FUNCTION kind(n numeric) RETURNS text LANGUAGE sql IMMUTABLE
+                 AS $$ SELECT 'num:' || n $$;
+             CREATE TABLE t (
+                 id INT PRIMARY KEY,
+                 a INT,
+                 g TEXT GENERATED ALWAYS AS (kind(a)) STORED,
+                 CONSTRAINT kind_check CHECK (kind(a) LIKE 'num:%')
+             );
+             CREATE UNIQUE INDEX t_kind ON t (kind(a));
+             INSERT INTO t (id, a) VALUES (1, 10);",
+        );
+    }
+
+    // Reopen to confirm bound function ids survive catalog serialization.
+    let mut s = sess(&open());
+    run(
+        &mut s,
+        "CREATE FUNCTION kind(n int) RETURNS text LANGUAGE sql IMMUTABLE
+             AS $$ SELECT 'int:' || n $$;",
+    );
+
+    // Existing generated column, CHECK, and unique index stay pinned to kind(numeric).
+    run(&mut s, "INSERT INTO t (id, a) VALUES (2, 20)");
+    assert_eq!(
+        code(&mut s, "INSERT INTO t (id, a) VALUES (3, 10)"),
+        "23505"
+    );
+    assert_eq!(
+        q(&mut s, "SELECT id, a, g FROM t ORDER BY id"),
+        "1|10|num:10;2|20|num:20"
+    );
+
+    // Adding or altering an unrelated column must not rebind kind(a) to kind(int).
+    run(&mut s, "ALTER TABLE t ADD COLUMN extra INT");
+    run(&mut s, "ALTER TABLE t ALTER COLUMN extra TYPE TEXT");
+    run(&mut s, "INSERT INTO t (id, a, extra) VALUES (4, 30, 'ok')");
+    assert_eq!(q(&mut s, "SELECT g FROM t WHERE id = 4"), "num:30");
+
+    // Queries now resolve kind(a) to kind(int), so they must NOT use the kind(numeric) index.
+    let q_int = "SELECT id FROM t WHERE kind(a) = 'int:10'";
+    assert_eq!(q(&mut s, q_int), "1");
+    assert!(explain(&mut s, q_int).contains("SeqScan"));
+    assert_eq!(full_scans(&mut s, q_int), ["t"]);
+
+    let q_num = "SELECT id FROM t WHERE kind(a) = 'num:10'";
+    assert_eq!(q(&mut s, q_num), "");
+    assert!(explain(&mut s, q_num).contains("SeqScan"));
+    assert_eq!(full_scans(&mut s, q_num), ["t"]);
+
+    // Dependency tracking stays pinned to kind(numeric), not kind(int).
+    let err = error(&mut s, "DROP FUNCTION kind(numeric)");
+    assert!(err.starts_with("2BP01 "), "{err}");
+    assert!(err.contains("constraint kind_check"), "{err}");
+    assert!(err.contains("column g"), "{err}");
+    assert!(err.contains("index t_kind"), "{err}");
+    assert_eq!(code(&mut s, "DROP FUNCTION kind(int)"), "ok");
+
+    // Once kind(int) is gone, queries bind back to kind(numeric) and use t_kind again.
+    assert_eq!(q(&mut s, q_num), "1");
+    assert!(explain(&mut s, q_num).contains("IndexScan on t using t_kind"));
+    assert!(full_scans(&mut s, q_num).is_empty());
+}
+
+#[test]
+fn replaced_or_broken_index_functions_do_not_leave_orphans_or_block_deletes() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE FUNCTION tag(n int) RETURNS text LANGUAGE sql IMMUTABLE
+             AS $$ SELECT 'v1_' || n $$;
+         CREATE TABLE t (id INT PRIMARY KEY, n INT);
+         CREATE UNIQUE INDEX t_tag ON t (tag(n));
+         INSERT INTO t VALUES (1, 10), (2, 20);
+         CREATE OR REPLACE FUNCTION tag(n int) RETURNS text LANGUAGE sql IMMUTABLE
+             AS $$ SELECT 'v2_' || n $$;",
+    );
+
+    // DELETE and UPDATE clean stale entries left by the old function body.
+    run(&mut s, "DELETE FROM t WHERE id = 1");
+    run(&mut s, "UPDATE t SET n = 20 WHERE id = 2");
+
+    // Switching back to v1_ must not collide with deleted row 1 or updated row 2.
+    run(
+        &mut s,
+        "CREATE OR REPLACE FUNCTION tag(n int) RETURNS text LANGUAGE sql IMMUTABLE
+             AS $$ SELECT 'v1_' || n $$;",
+    );
+    run(&mut s, "INSERT INTO t VALUES (3, 10), (4, 20)");
+    assert_eq!(
+        q(&mut s, "SELECT id, n FROM t ORDER BY id"),
+        "2|20;3|10;4|20"
+    );
+
+    // Even a pre-existing orphan index entry pointing to a nonexistent row is ignored by conflict checks.
+    let tbl = load_table(&st.read_branch("main").unwrap(), "t")
+        .unwrap()
+        .unwrap();
+    let idx = tbl.indexes.iter().find(|i| i.name == "t_tag").unwrap();
+    let ghost_rk = encode_row_key(tbl.id, &[Value::Int64(999)]);
+    let orphan_ik = encode_index_key(tbl.id, idx.id, &[Value::Text("v1_50".into())], &ghost_rk);
+    st.put("main", orphan_ik, Vec::new()).unwrap();
+    run(
+        &mut s,
+        "INSERT INTO t VALUES (5, 50) ON CONFLICT (id) DO UPDATE SET n = excluded.n",
+    );
+    assert_eq!(q(&mut s, "SELECT id FROM t WHERE id = 5"), "5");
+
+    // Partial index predicate changing from true to false still cleans stale entries on DELETE.
+    run(
+        &mut s,
+        "CREATE FUNCTION keep(n int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true';
+         CREATE TABLE p (id INT PRIMARY KEY, n INT);
+         CREATE UNIQUE INDEX p_n ON p (n) WHERE keep(n);
+         INSERT INTO p VALUES (1, 10);
+         CREATE OR REPLACE FUNCTION keep(n int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT false';
+         DELETE FROM p WHERE id = 1;
+         CREATE OR REPLACE FUNCTION keep(n int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true';
+         INSERT INTO p VALUES (2, 10);",
+    );
+    assert_eq!(q(&mut s, "SELECT id, n FROM p"), "2|10");
+
+    // Dropping a callee or making the index function error must not block DELETE.
+    run(
+        &mut s,
+        "CREATE FUNCTION helper(n int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT n + 1';
+         CREATE FUNCTION wrap(n int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT helper(n)';
+         CREATE TABLE b (id INT PRIMARY KEY, n INT);
+         CREATE UNIQUE INDEX b_wrap ON b (wrap(n));
+         INSERT INTO b VALUES (1, 10), (2, 20);
+         DROP FUNCTION helper(int);
+         DELETE FROM b WHERE id = 1;",
+    );
+    run(
+        &mut s,
+        "CREATE OR REPLACE FUNCTION wrap(n int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1 / 0';
+         DELETE FROM b WHERE id = 2;",
+    );
+    assert_eq!(q(&mut s, "SELECT count(*) FROM b"), "0");
+
+    // GIN index on a replaced or broken user function also deletes cleanly.
+    run(
+        &mut s,
+        "CREATE FUNCTION words(t text) RETURNS tsvector LANGUAGE sql IMMUTABLE
+             AS $$ SELECT to_tsvector('english', t) $$;
+         CREATE TABLE g (id INT PRIMARY KEY, body TEXT);
+         CREATE INDEX g_words ON g USING gin (words(body));
+         INSERT INTO g VALUES (1, 'fox dog'), (2, 'wolf');
+         CREATE OR REPLACE FUNCTION words(t text) RETURNS tsvector LANGUAGE sql IMMUTABLE
+             AS $$ SELECT to_tsvector('english', 'cat') $$;
+         DELETE FROM g WHERE id = 1;
+         CREATE OR REPLACE FUNCTION words(t text) RETURNS tsvector LANGUAGE sql IMMUTABLE
+             AS $$ SELECT to_tsvector('english', (1 / 0)::text) $$;
+         DELETE FROM g WHERE id = 2;",
+    );
+    assert_eq!(q(&mut s, "SELECT count(*) FROM g"), "0");
+}
+
+#[test]
+fn expression_index_matching_checks_literal_types() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT);
+         CREATE INDEX t_div ON t ((a / 2));
+         INSERT INTO t VALUES (1, 5), (2, 4);",
+    );
+
+    let int_sql = "SELECT id FROM t WHERE a / 2 = 2 ORDER BY id";
+    assert_eq!(q(&mut s, int_sql), "1;2");
+    assert!(explain(&mut s, int_sql).contains("IndexScan on t using t_div"));
+    assert!(full_scans(&mut s, int_sql).is_empty());
+
+    // `2.` (numeric) and `2e0` (float8) format as `2`, but must NOT match integer `a / 2`.
+    for sql in [
+        "SELECT id FROM t WHERE a / 2. = 2.5",
+        "SELECT id FROM t WHERE a / 2.0 = 2.5",
+        "SELECT id FROM t WHERE a / 2e0 = 2.5",
+    ] {
+        assert_eq!(q(&mut s, sql), "1", "{sql}");
+        assert!(explain(&mut s, sql).contains("SeqScan"), "{sql}");
+        assert_eq!(full_scans(&mut s, sql), ["t"], "{sql}");
+    }
+}
+
+#[test]
+fn update_from_and_delete_using_keep_joined_column_overloads() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE SCHEMA o;
+         CREATE FUNCTION o.pick(n int) RETURNS text LANGUAGE sql IMMUTABLE
+             AS $$ SELECT 'int:' || n $$;
+         CREATE FUNCTION public.pick(s text) RETURNS text LANGUAGE sql IMMUTABLE
+             AS $$ SELECT 'text:' || s $$;
+         SET search_path = o, public;
+         CREATE TABLE t (id INT PRIMARY KEY, x INT, v TEXT);
+         CREATE INDEX t_pick ON t (pick(x));
+         CREATE TABLE u (id INT PRIMARY KEY, n INT);
+         INSERT INTO t VALUES (1, 10, 'old'), (2, 20, 'old');
+         INSERT INTO u VALUES (1, 10), (2, 20);",
+    );
+
+    run(
+        &mut s,
+        "UPDATE t SET v = 'updated' FROM u WHERE t.id = u.id AND pick(u.n) = 'int:10'",
+    );
+    assert_eq!(
+        q(&mut s, "SELECT id, v FROM t ORDER BY id"),
+        "1|updated;2|old"
+    );
+
+    run(
+        &mut s,
+        "DELETE FROM t USING u WHERE t.id = u.id AND pick(u.n) = 'int:20'",
+    );
+    assert_eq!(q(&mut s, "SELECT id, v FROM t ORDER BY id"), "1|updated");
+
+    // Single-table UPDATE still uses the expression index and evaluates correctly.
+    run(&mut s, "UPDATE t SET v = 'direct' WHERE pick(x) = 'int:10'");
+    assert_eq!(q(&mut s, "SELECT id, v FROM t ORDER BY id"), "1|direct");
+}
+
+#[test]
+fn integer_arithmetic_expression_indexes_run_as_index_scans() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE FUNCTION bump(n int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT n * 2';
+         CREATE TABLE t (id INT PRIMARY KEY, n INT, s SMALLINT, f REAL);
+         INSERT INTO t SELECT i, i, i::smallint, i::real FROM generate_series(1, 500) i;
+         CREATE INDEX by_sum ON t ((n + 1));
+         CREATE INDEX by_small ON t ((s + 1::smallint));
+         CREATE INDEX by_neg ON t ((-n));
+         CREATE INDEX by_abs ON t (abs(n));
+         CREATE INDEX by_fn_sum ON t ((bump(n) + 1));
+         CREATE INDEX by_narrow_cast ON t (((n + 2)::smallint));",
+    );
+
+    for (sql, index, want) in [
+        ("SELECT id FROM t WHERE n + 1 = 8", "by_sum", "7"),
+        (
+            "SELECT id FROM t WHERE s + 1::smallint = 8",
+            "by_small",
+            "7",
+        ),
+        ("SELECT id FROM t WHERE -n = -7", "by_neg", "7"),
+        ("SELECT id FROM t WHERE abs(n) = 7", "by_abs", "7"),
+        ("SELECT id FROM t WHERE bump(n) + 1 = 15", "by_fn_sum", "7"),
+        (
+            "SELECT id FROM t WHERE (n + 2)::smallint = 9",
+            "by_narrow_cast",
+            "7",
+        ),
+    ] {
+        assert_eq!(q(&mut s, sql), want, "{sql}");
+        let plan = explain(&mut s, sql);
+        assert!(plan.contains(index), "{sql}: {plan}");
+        assert!(
+            full_scans(&mut s, sql).is_empty(),
+            "{sql} fell back to a full scan at runtime"
+        );
+    }
+
+    // Explicit casts that differ from the indexed expression must NOT use by_sum.
+    for sql in [
+        "SELECT id FROM t WHERE (n + 1)::bigint = 8",
+        "SELECT id FROM t WHERE (n + 1)::smallint = 8",
+    ] {
+        assert_eq!(q(&mut s, sql), "7", "{sql}");
+        assert!(explain(&mut s, sql).contains("SeqScan"), "{sql}");
+        assert_eq!(full_scans(&mut s, sql), ["t"], "{sql}");
+    }
+}
+
+#[test]
+fn on_conflict_qualifies_partial_index_predicate() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE SCHEMA s;
+         SET search_path = s, public;
+         CREATE FUNCTION s.ok(x int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT x > 0';
+         CREATE TABLE t (k INT, x INT, v TEXT);
+         CREATE UNIQUE INDEX t_k ON t (k) WHERE ok(x);
+         INSERT INTO t VALUES (1, 1, 'a');",
+    );
+
+    run(
+        &mut s,
+        "INSERT INTO t VALUES (1, 2, 'b') ON CONFLICT (k) WHERE ok(x) DO UPDATE SET v = excluded.v",
+    );
+    run(
+        &mut s,
+        "INSERT INTO t VALUES (1, 3, 'c') ON CONFLICT (k) WHERE s.ok(x) DO NOTHING",
+    );
+    run(
+        &mut s,
+        "INSERT INTO t VALUES (1, -1, 'd') ON CONFLICT (k) WHERE ok(x) DO NOTHING",
+    );
+    assert_eq!(
+        q(&mut s, "SELECT k, x, v FROM t ORDER BY x"),
+        "1|-1|d;1|1|b"
+    );
+
+    // A same-named function in another schema must NOT match s.ok(x).
+    run(
+        &mut s,
+        "CREATE FUNCTION public.ok(x int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT x > 0';
+         SET search_path = public;",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO s.t VALUES (1, 2, 'e') ON CONFLICT (k) WHERE ok(x) DO NOTHING"
+        ),
+        "42P10"
+    );
+
+    // Adding a new overload must NOT match an existing partial index bound to the older overload.
+    run(
+        &mut s,
+        "CREATE FUNCTION ov_ok(x numeric) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT x > 0';
+         CREATE TABLE p (k INT, x INT);
+         CREATE UNIQUE INDEX p_k ON p (k) WHERE ov_ok(x);
+         CREATE FUNCTION ov_ok(x int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT x < 0';",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO p VALUES (1, 1) ON CONFLICT (k) WHERE ov_ok(x) DO NOTHING"
+        ),
+        "42P10"
+    );
 }

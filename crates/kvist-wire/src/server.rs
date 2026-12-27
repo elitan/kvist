@@ -1472,6 +1472,7 @@ fn compile_keyless_insert(session: &Session, ins: &InsertStmt) -> Option<Keyless
             Expr::Literal(Value::Null) => InsertCol::Null,
             Expr::Function {
                 name,
+                function_id: _,
                 args,
                 distinct: false,
                 filter: None,

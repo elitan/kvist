@@ -530,6 +530,7 @@ fn call(function: &str, arg: Expr, ty: &EnumSchema) -> Expr {
     let labels = Expr::Literal(Value::Array(labels));
     Expr::Function {
         name: function.into(),
+        function_id: None,
         args: vec![arg, labels, Expr::Literal(Value::Text(shown_name(ty)))],
         distinct: false,
         over: None,

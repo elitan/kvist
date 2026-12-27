@@ -1622,7 +1622,14 @@ impl Session {
             row[c] = new;
         }
         let is_generated = col.generated_expr.is_some();
+        let old_name = schema.columns[c].name.clone();
         schema.columns[c] = col;
+        // Expressions that use the altered column may bind to another overload for its new type.
+        for expr in row_exprs(schema) {
+            if uses_column(expr, &old_name) {
+                functions::unbind_functions(expr);
+            }
+        }
         self.check_default(schema, c)?;
         self.check_generated(schema, c)?;
         for check in &schema.check_constraints {

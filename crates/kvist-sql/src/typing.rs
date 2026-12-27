@@ -37,6 +37,7 @@ pub(crate) trait UserFunctions {
     fn result_type(
         &self,
         name: &str,
+        function_id: Option<u32>,
         args: &[Expr],
         types: &[Option<DataType>],
     ) -> Option<DataType>;
@@ -45,9 +46,35 @@ pub(crate) trait UserFunctions {
     fn argument_types(
         &self,
         name: &str,
+        function_id: Option<u32>,
         args: &[Expr],
         types: &[Option<DataType>],
     ) -> Vec<Option<DataType>>;
+}
+
+/// For places that can only use built-in functions.
+struct NoFunctions;
+
+impl UserFunctions for NoFunctions {
+    fn result_type(
+        &self,
+        _: &str,
+        _: Option<u32>,
+        _: &[Expr],
+        _: &[Option<DataType>],
+    ) -> Option<DataType> {
+        None
+    }
+
+    fn argument_types(
+        &self,
+        _: &str,
+        _: Option<u32>,
+        _: &[Expr],
+        _: &[Option<DataType>],
+    ) -> Vec<Option<DataType>> {
+        Vec::new()
+    }
 }
 
 impl TypeEnv<'_> {
@@ -662,7 +689,12 @@ fn type_of(expr: &Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> Option<T> {
         Expr::Subquery(q) => (env.subquery)(q, env).into_iter().next()?,
         Expr::Cast { data_type, .. } => Some(data_type.clone()),
         Expr::Case { .. } => unify(case_results(expr, kids).into_iter()).ok()?,
-        Expr::Function { name, args, .. } => {
+        Expr::Function {
+            name,
+            function_id,
+            args,
+            ..
+        } => {
             if name == "__kvist_array_subquery"
                 && let Some(Expr::Subquery(_)) = args.first()
             {
@@ -670,7 +702,7 @@ fn type_of(expr: &Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> Option<T> {
             }
             // The operands after the arguments belong to `FILTER`, `ORDER BY` and `OVER`.
             if !is_builtin(name) {
-                return (env.functions).result_type(name, args, &kids[..args.len()]);
+                return (env.functions).result_type(name, *function_id, args, &kids[..args.len()]);
             }
             function(&name.to_ascii_lowercase(), &kids[..args.len()])
         }
@@ -811,9 +843,16 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
         }
         Expr::ArrayLiteral(items) => common(&items.iter().collect::<Vec<_>>()),
         Expr::Subscript { index, .. } => expect_type(index, Some(T::Int4), env),
-        Expr::Function { name, args, .. } if !is_builtin(name) => {
+        Expr::Function {
+            name,
+            function_id,
+            args,
+            ..
+        } if !is_builtin(name) => {
             let types: Vec<_> = args.iter().map(type_of).collect();
-            let wanted = env.functions.argument_types(name, args, &types);
+            let wanted = env
+                .functions
+                .argument_types(name, *function_id, args, &types);
             for (arg, t) in args.iter().zip(wanted) {
                 expect_type(argument_value(arg), t, env);
             }
@@ -1073,6 +1112,7 @@ fn wrap(expr: &mut Expr, data_type: &T) {
         numeric_precision: None,
         numeric_scale: None,
         type_name: None,
+        implicit: true,
     };
 }
 
@@ -1478,6 +1518,7 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
             let args = vec![take(left), take(right)];
             *expr = Expr::Function {
                 name: "similarity_dist".into(),
+                function_id: None,
                 args,
                 distinct: false,
                 over: None,
@@ -1504,6 +1545,7 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
                 let args = vec![take(left), take(right)];
                 *expr = Expr::Function {
                     name: name.into(),
+                    function_id: None,
                     args,
                     distinct: false,
                     over: None,

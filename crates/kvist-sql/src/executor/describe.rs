@@ -1406,7 +1406,7 @@ impl Session {
             !crate::trgm::uses_limits(&expr) && !crate::time_zone::uses_today(&expr, &env);
         if !matches!(place, TableExpr::Default(_)) {
             let mut returns_set = false;
-            let found = self.for_each_call(&mut expr, &env, &mut |_, function| {
+            let found = self.for_each_call(&mut expr, &env, &mut |_, _, function| {
                 returns_set |= function.returns_set();
                 is_immutable &= function.options.volatility == Volatility::Immutable;
             });

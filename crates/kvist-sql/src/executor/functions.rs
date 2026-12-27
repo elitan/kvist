@@ -43,6 +43,7 @@ pub(super) struct UserFunction {
 pub(super) struct Functions {
     entries: Vec<(Vec<u8>, Vec<u8>)>,
     by_name: HashMap<String, Vec<Arc<UserFunction>>>,
+    by_id: HashMap<u32, Arc<UserFunction>>,
 }
 
 /// The functions that the session saw last, and the version of the catalog if that has one.
@@ -334,12 +335,18 @@ impl Session {
             return Ok(Arc::clone(functions));
         }
         let mut by_name: HashMap<String, Vec<_>> = HashMap::new();
+        let mut by_id: HashMap<u32, _> = HashMap::new();
         for (_, entry) in &entries {
-            let function = UserFunction::new(from_json(entry)?);
+            let function = Arc::new(UserFunction::new(from_json(entry)?));
+            by_id.insert(function.schema.id, Arc::clone(&function));
             let same_name = by_name.entry(function.schema.name.clone()).or_default();
-            same_name.push(Arc::new(function));
+            same_name.push(function);
         }
-        let functions = Arc::new(Functions { entries, by_name });
+        let functions = Arc::new(Functions {
+            entries,
+            by_name,
+            by_id,
+        });
         *cache = Some((version, Arc::clone(&functions)));
         Ok(functions)
     }
@@ -372,6 +379,24 @@ impl Session {
             "No function matches the given name and argument types. You might need to add explicit \
              type casts.",
         )
+    }
+
+    /// The function that a call means, preferring a previously bound `function_id`.
+    fn find_bound_function(
+        &self,
+        name: &str,
+        function_id: Option<u32>,
+        given: &[Given],
+    ) -> SqlResult<Match> {
+        let Some(id) = function_id else {
+            return self.find_function(name, given);
+        };
+        let function = (self.functions()?.by_id.get(&id).cloned())
+            .ok_or_else(|| Self::undefined_function(name, given))?;
+        let (sources, _) = function
+            .matches(given)
+            .ok_or_else(|| Self::undefined_function(name, given))?;
+        Ok(Match { function, sources })
     }
 
     /// The function that a call with such arguments means.
@@ -697,6 +722,30 @@ impl Session {
         self.commit_or_stage(wb, Effects::default())
     }
 
+    /// Whether `expr` on `table` calls `f`. Bound calls are checked by id so new overloads
+    /// never shift dependency tracking; unbound calls from older catalogs fall back to resolution.
+    fn expr_uses_function(
+        &self,
+        table: &TableSchema,
+        expr: &Expr,
+        f: &FunctionSchema,
+        names: &[String],
+    ) -> bool {
+        if has_bound_call(expr, f.id) {
+            return true;
+        }
+        if !has_unbound_call_named(expr, names) {
+            return false;
+        }
+        let mut found = false;
+        let mut is_it = |_: &mut String, id: &mut Option<u32>, called: &FunctionSchema| {
+            found |= id.is_none() && called.key() == f.key();
+        };
+        // One that means no function at all does not need this one either.
+        _ = self.for_each_call_on((table, &table.name), &mut expr.clone(), &mut is_it);
+        found
+    }
+
     /// The constraints, generated columns and indexes of `table` that call `f`.
     fn table_users_of_function(
         &self,
@@ -704,17 +753,7 @@ impl Session {
         f: &FunctionSchema,
         names: &[String],
     ) -> Vec<TableUser> {
-        let uses = |e: &Expr| {
-            let mut found = false;
-            if calls(e, names) {
-                let mut is_it = |_: &mut String, called: &FunctionSchema| {
-                    found |= called.key() == f.key();
-                };
-                // One that means no function at all does not need this one either.
-                _ = self.for_each_call_on((table, &table.name), &mut e.clone(), &mut is_it);
-            }
-            found
-        };
+        let uses = |e: &Expr| self.expr_uses_function(table, e, f, names);
         let checks = (table.check_constraints.iter().enumerate())
             .filter(|(_, e)| uses(e))
             .map(|(i, _)| TableUser::Constraint(table.check_constraint_name(i)));
@@ -838,6 +877,41 @@ fn calls(expr: &Expr, names: &[String]) -> bool {
     let mut found = matches!(expr, Expr::Function { name, .. } if names.contains(name));
     for_each_child(expr, &mut |e| found = found || calls(e, names));
     found
+}
+
+fn has_bound_call(expr: &Expr, target_id: u32) -> bool {
+    let mut found = matches!(
+        expr,
+        Expr::Function {
+            function_id: Some(id),
+            ..
+        } if *id == target_id
+    );
+    for_each_child(expr, &mut |e| found = found || has_bound_call(e, target_id));
+    found
+}
+
+fn has_unbound_call_named(expr: &Expr, names: &[String]) -> bool {
+    let mut found = matches!(
+        expr,
+        Expr::Function {
+            name,
+            function_id: None,
+            ..
+        } if names.contains(name)
+    );
+    for_each_child(expr, &mut |e| {
+        found = found || has_unbound_call_named(e, names);
+    });
+    found
+}
+
+/// Clear bound function ids on calls in `expr` so they resolve fresh (for `ALTER COLUMN TYPE`).
+pub(super) fn unbind_functions(expr: &mut Expr) {
+    if let Expr::Function { function_id, .. } = expr {
+        *function_id = None;
+    }
+    for_each_child_mut(expr, &mut unbind_functions);
 }
 
 /// The same for a serialized query.
@@ -1034,11 +1108,12 @@ impl UserFunctions for Session {
     fn result_type(
         &self,
         name: &str,
+        function_id: Option<u32>,
         args: &[Expr],
         types: &[Option<DataType>],
     ) -> Option<DataType> {
         let found = self
-            .find_function(name, &given(args, types.iter().cloned()))
+            .find_bound_function(name, function_id, &given(args, types.iter().cloned()))
             .ok()?;
         Some(found.function.schema.returns.ty().data_type.clone())
     }
@@ -1046,10 +1121,13 @@ impl UserFunctions for Session {
     fn argument_types(
         &self,
         name: &str,
+        function_id: Option<u32>,
         args: &[Expr],
         types: &[Option<DataType>],
     ) -> Vec<Option<DataType>> {
-        let Ok(found) = self.find_function(name, &given(args, types.iter().cloned())) else {
+        let Ok(found) =
+            self.find_bound_function(name, function_id, &given(args, types.iter().cloned()))
+        else {
             return Vec::new();
         };
         let mut out = vec![None; args.len()];
@@ -1125,27 +1203,33 @@ impl Session {
     }
 
     /// Look at all calls in an expression that are not of built-in functions, and at the function
-    /// that each of them means. `f` may change the name in the call.
+    /// that each of them means. `f` may change the name and bound id in the call.
     pub(super) fn for_each_call(
         &self,
         expr: &mut Expr,
         env: &TypeEnv<'_>,
-        f: &mut dyn FnMut(&mut String, &FunctionSchema),
+        f: &mut dyn FnMut(&mut String, &mut Option<u32>, &FunctionSchema),
     ) -> SqlResult<()> {
-        if let Expr::Function { name, args, .. } = expr
-            && !is_builtin(name)
-        {
-            let types: Vec<_> = args.iter().map(|a| static_type(a, env)).collect();
-            let found = self.find_function(name, &given(args, types))?;
-            f(name, &found.function.schema);
-        }
         let mut result = Ok(());
         for_each_child_mut(expr, &mut |e| {
             if result.is_ok() {
                 result = self.for_each_call(e, env, f);
             }
         });
-        result
+        result?;
+        if let Expr::Function {
+            name,
+            function_id,
+            args,
+            ..
+        } = expr
+            && !is_builtin(name)
+        {
+            let types: Vec<_> = args.iter().map(|a| static_type(a, env)).collect();
+            let found = self.find_bound_function(name, *function_id, &given(args, types))?;
+            f(name, function_id, &found.function.schema);
+        }
+        Ok(())
     }
 
     /// The same for an expression about the columns of `table`, which goes by `name`.
@@ -1153,7 +1237,7 @@ impl Session {
         &self,
         (table, name): (&TableSchema, &str),
         expr: &mut Expr,
-        f: &mut dyn FnMut(&mut String, &FunctionSchema),
+        f: &mut dyn FnMut(&mut String, &mut Option<u32>, &FunctionSchema),
     ) -> SqlResult<()> {
         let (names, types) = (column_bindings(table, name), column_types(table));
         self.with_types(&names, &types, &CteMap::new(), |env| {
@@ -1161,9 +1245,9 @@ impl Session {
         })
     }
 
-    /// Write out the schemas of functions in an expression about the columns of `table`. For one
-    /// that becomes part of the table, so that it does not depend on the search path of whoever
-    /// writes a row.
+    /// Write out the schemas and bound ids of functions in an expression about the columns of
+    /// `table`. For one that becomes part of the table, so that it does not depend on the search
+    /// path or on later overloads.
     pub(super) fn qualify_functions(
         &self,
         (table, name): (&TableSchema, &str),
@@ -1172,8 +1256,9 @@ impl Session {
         if !has_user_call(expr) {
             return Ok(());
         }
-        self.for_each_call_on((table, name), expr, &mut |name, function| {
+        self.for_each_call_on((table, name), expr, &mut |name, id, function| {
             *name = format!("{}.{}", function.schema, function.name);
+            *id = Some(function.id);
         })
     }
 
@@ -1272,16 +1357,20 @@ impl Session {
     fn bind_call(
         &self,
         name: &str,
+        function_id: Option<u32>,
         args: &[Expr],
         types: impl FnOnce() -> Vec<Option<DataType>>,
         eval: Eval<'_>,
     ) -> SqlResult<(Arc<UserFunction>, Option<Vec<Value>>)> {
         // Finding out the types takes time, and only matters if there is a choice.
-        let types = match self.functions_named(name)?.len() {
-            0 | 1 => vec![None; args.len()],
-            _ => types(),
+        let types = match function_id {
+            Some(_) => vec![None; args.len()],
+            None => match self.functions_named(name)?.len() {
+                0 | 1 => vec![None; args.len()],
+                _ => types(),
+            },
         };
-        let found = self.find_function(name, &given(args, types))?;
+        let found = self.find_bound_function(name, function_id, &given(args, types))?;
         let mut given = Vec::with_capacity(args.len());
         for arg in args {
             given.push(eval(argument_value(arg))?);
@@ -1301,6 +1390,7 @@ impl Session {
     fn bind_call_in(
         &self,
         name: &str,
+        function_id: Option<u32>,
         args: &[Expr],
         env: &RowEnv<'_>,
         ctes: &CteMap,
@@ -1310,18 +1400,21 @@ impl Session {
                 args.iter().map(|a| static_type(a, types)).collect()
             })
         };
-        self.bind_call(name, args, types, &|e| self.eval_expr_full(e, env, ctes))
+        self.bind_call(name, function_id, args, types, &|e| {
+            self.eval_expr_full(e, env, ctes)
+        })
     }
 
     /// The value of a call in an expression.
     pub(super) fn call_function(
         &self,
         name: &str,
+        function_id: Option<u32>,
         args: &[Expr],
         env: &RowEnv<'_>,
         ctes: &CteMap,
     ) -> SqlResult<Value> {
-        let (function, values) = self.bind_call_in(name, args, env, ctes)?;
+        let (function, values) = self.bind_call_in(name, function_id, args, env, ctes)?;
         reject_set(&function)?;
         match values {
             Some(values) => call(Target::Shared(self), &function, values)?.into_value(),
@@ -1357,7 +1450,7 @@ impl Session {
         });
         let (names, types) = self.function_columns(name, &args, types, names, with_ordinality)?;
         let width = names.len() - usize::from(with_ordinality);
-        let (function, values) = self.bind_call_in(name, &args, &env, ctes)?;
+        let (function, values) = self.bind_call_in(name, None, &args, &env, ctes)?;
         let returns_set = function.schema.returns_set();
         let mut rows = match values {
             Some(values) => match call(Target::Shared(self), &function, values)? {
@@ -1641,6 +1734,7 @@ fn user_call(expr: &Expr) -> Option<(&str, &[Expr])> {
     match expr {
         Expr::Function {
             name,
+            function_id: _,
             args,
             distinct: false,
             over: None,
@@ -2258,7 +2352,7 @@ impl Session {
                     args.iter().map(|a| static_type(a, types)).collect()
                 })
             };
-            s.bind_call(name, args, types, &|e| s.eval_apart(e, params))
+            s.bind_call(name, None, args, types, &|e| s.eval_apart(e, params))
         })?;
         reject_set(&function)?;
         let Some(values) = values else {

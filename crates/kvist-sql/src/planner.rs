@@ -734,29 +734,60 @@ fn is_index_key(
     alias: Option<&str>,
 ) -> bool {
     match (idx.expressions.get(position), idx.columns.get(position)) {
-        (Some(indexed), _) => {
-            // Shown as `...` when there is no SQL for a part of it, which then may differ.
-            let sql = |e: &Expr| {
-                Some(format_expr_sql(&simplify(e, schema, alias))).filter(|s| !s.contains("..."))
-            };
-            // The SQL leaves out the schema `public`, but `f` may be a function in another one.
-            called_functions(expr) == called_functions(indexed)
-                && sql(expr).is_some_and(|s| Some(s) == sql(indexed))
-        }
+        (Some(indexed), _) => same_index_expr(expr, indexed, schema, alias),
         (None, Some(column)) => extract_col_for_scan(expr, schema, alias)
             .is_some_and(|name| schema.col_index(name) == Some(*column)),
         _ => false,
     }
 }
 
-/// The names of the functions in `expr` that are not built in.
-fn called_functions(expr: &Expr) -> Vec<&str> {
+/// Whether `expr` means the same table expression as the stored `indexed` expression:
+/// same SQL after simplifying column qualifiers and implicit casts, same user functions (including
+/// bound function ids when stored), and same literal types.
+pub(crate) fn same_index_expr(
+    expr: &Expr,
+    indexed: &Expr,
+    schema: &TableSchema,
+    alias: Option<&str>,
+) -> bool {
+    let expr = simplify(expr, schema, alias);
+    let indexed = simplify(indexed, schema, alias);
+    // Shown as `...` when there is no SQL for a part of it, which then may differ.
+    let sql = |e: &Expr| Some(format_expr_sql(e)).filter(|s| !s.contains("..."));
+    // The SQL leaves out the schema `public`, and prints `2` and `2.` the same way.
+    same_functions(&called_functions(&expr), &called_functions(&indexed))
+        && literal_types(&expr) == literal_types(&indexed)
+        && sql(&expr).is_some_and(|s| Some(s) == sql(&indexed))
+}
+
+/// The names and bound ids of the functions in `expr` that are not built in.
+fn called_functions(expr: &Expr) -> Vec<(&str, Option<u32>)> {
     let mut names = match expr {
-        Expr::Function { name, .. } if !is_builtin(name) => vec![name.as_str()],
+        Expr::Function {
+            name, function_id, ..
+        } if !is_builtin(name) => vec![(name.as_str(), *function_id)],
         _ => Vec::new(),
     };
     for_each_child(expr, &mut |e| names.extend(called_functions(e)));
     names
+}
+
+fn same_functions(query: &[(&str, Option<u32>)], indexed: &[(&str, Option<u32>)]) -> bool {
+    query.len() == indexed.len()
+        && query
+            .iter()
+            .zip(indexed)
+            .all(|((qn, qid), (inm, iid))| qn == inm && (iid.is_none() || qid == iid))
+}
+
+/// The runtime types of all literals in `expr`, so `2` (int) does not match `2.` (numeric).
+fn literal_types(expr: &Expr) -> Vec<(std::mem::Discriminant<Value>, DataType)> {
+    let mut types = match expr {
+        Expr::Literal(v) => vec![(std::mem::discriminant(v), v.data_type())],
+        _ => Vec::new(),
+    };
+    for_each_child(expr, &mut |e| types.extend(literal_types(e)));
+    types
 }
 
 /// Whether an index expression always gives a `tsvector`.
@@ -776,7 +807,8 @@ pub(crate) fn gives_text_vector(expr: &Expr) -> bool {
 }
 
 /// Removes differences in spelling between two uses of the same expression: table names, case,
-/// and casts of string literals to text (such as `'english'::regconfig`).
+/// implicit casts added by type resolution, and casts of string literals to text (such as
+/// `'english'::regconfig`).
 fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
     if let Some(name) = extract_col_for_scan(expr, schema, alias) {
         return Expr::Identifier(name.to_ascii_lowercase());
@@ -785,10 +817,16 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
     match expr {
         Expr::Cast {
             expr: inner,
+            implicit: true,
+            ..
+        } => simplify(inner),
+        Expr::Cast {
+            expr: inner,
             data_type,
             numeric_precision,
             numeric_scale,
             type_name,
+            implicit: false,
         } => match (&**inner, data_type) {
             (literal @ Expr::Literal(Value::Text(_)), DataType::Text) => literal.clone(),
             _ => Expr::Cast {
@@ -797,6 +835,7 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
                 numeric_precision: *numeric_precision,
                 numeric_scale: *numeric_scale,
                 type_name: type_name.clone(),
+                implicit: false,
             },
         },
         Expr::Binary { left, op, right } => Expr::Binary {
@@ -810,6 +849,7 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
         },
         Expr::Function {
             name,
+            function_id,
             args,
             distinct: false,
             over: None,
@@ -817,6 +857,7 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
             order_by,
         } if order_by.is_empty() => Expr::Function {
             name: name.to_ascii_lowercase(),
+            function_id: *function_id,
             args: args.iter().map(simplify).collect(),
             distinct: false,
             over: None,

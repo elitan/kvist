@@ -962,6 +962,7 @@ fn following(seq: &SequenceSchema, last: i64) -> SqlResult<i64> {
 fn nextval_of(seq: &SequenceSchema) -> Expr {
     Expr::Function {
         name: "nextval".into(),
+        function_id: None,
         args: vec![Expr::Literal(Value::Text(seq.qualified_name()))],
         distinct: false,
         over: None,

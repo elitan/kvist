@@ -307,6 +307,7 @@ struct Parser {
 pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
     Expr::Function {
         name: name.into(),
+        function_id: None,
         args,
         distinct: false,
         over: None,
@@ -825,6 +826,7 @@ fn select_no_rows(columns: &[(&str, DataType)]) -> Query {
                 numeric_precision: None,
                 numeric_scale: None,
                 type_name: None,
+                implicit: false,
             },
             alias: Some((*name).into()),
         })
@@ -2640,6 +2642,7 @@ impl Parser {
             numeric_precision,
             numeric_scale,
             type_name,
+            implicit: false,
         })
     }
 
@@ -4290,6 +4293,7 @@ impl Parser {
                 without_unnest: true,
                 exprs: vec![Expr::Function {
                     name,
+                    function_id: None,
                     args,
                     distinct: false,
                     over: None,
@@ -4656,6 +4660,7 @@ impl Parser {
                 } else {
                     "__kvist_regtype".into()
                 },
+                function_id: None,
                 args: vec![lhs],
                 distinct: false,
                 over: None,
@@ -5579,6 +5584,7 @@ impl Parser {
 
         Ok(Expr::Function {
             name,
+            function_id: None,
             args,
             distinct,
             over,

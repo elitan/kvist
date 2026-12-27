@@ -108,6 +108,7 @@ CREATE TABLE posts (
   slug TEXT GENERATED ALWAYS AS (slug(title)) STORED
 );
 CREATE UNIQUE INDEX posts_slug ON posts (slug(title));
+INSERT INTO posts (id, title) VALUES (1, 'Hello World');
 
 SELECT * FROM posts WHERE slug(title) = 'hello-world'; -- uses the index
 ```

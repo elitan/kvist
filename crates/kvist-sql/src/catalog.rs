@@ -2148,6 +2148,7 @@ pub fn format_expr_sql(expr: &Expr) -> String {
             numeric_precision,
             numeric_scale,
             type_name,
+            ..
         } => {
             let named = type_name.as_deref().map(|name| match name.split_once('.') {
                 Some((schema, name)) => relation_name(Some(schema), name),
@@ -2180,6 +2181,7 @@ pub fn format_expr_sql(expr: &Expr) -> String {
             over,
             filter,
             order_by,
+            ..
         } => {
             // These are not functions to PostgreSQL.
             let is_keyword = ["coalesce", "greatest", "least", "nullif"]

@@ -1274,6 +1274,9 @@ pub enum Expr {
         /// The name of a type that is not built in, so most likely an enum. Its values are text.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         type_name: Option<String>,
+        /// Added by `typing::resolve` (such as narrow arithmetic overflow checks), not written in SQL.
+        #[serde(skip)]
+        implicit: bool,
     },
     Case {
         operand: Option<Box<Expr>>,
@@ -1282,6 +1285,10 @@ pub enum Expr {
     },
     Function {
         name: String,
+        /// Bound user function id for table rules and index matching, so new overloads cannot
+        /// silently change which function a stored expression calls.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        function_id: Option<u32>,
         args: Vec<Expr>,
         distinct: bool,
         over: Option<WindowSpec>,
