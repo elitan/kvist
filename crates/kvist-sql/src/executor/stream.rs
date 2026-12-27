@@ -219,6 +219,15 @@ fn has_certain_type(expr: &Expr) -> bool {
     }
 }
 
+/// A column, or the position of one in the select list. Sort keys after the primary key are not
+/// computed, so others could not even fail.
+fn is_plain_key(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Identifier(_) | Expr::CompoundIdent(_) | Expr::Literal(Value::Int64(_))
+    )
+}
+
 /// Does the order of row keys satisfy `ORDER BY`? If so, whether that is from the last one.
 fn key_order(table: &TableSchema, alias: Option<&str>, order_by: &[OrderByExpr]) -> Option<bool> {
     let Some(first) = order_by.first() else {
@@ -230,11 +239,11 @@ fn key_order(table: &TableSchema, alias: Option<&str>, order_by: &[OrderByExpr])
         false => &[],
     };
     for (i, ob) in order_by.iter().enumerate() {
+        let name = extract_col_for_scan(&ob.expr, table, alias)?;
         let Some(&c) = key.get(i) else {
             // All rows differ in the columns before.
-            break;
+            continue;
         };
-        let name = extract_col_for_scan(&ob.expr, table, alias)?;
         let data_type = &table.columns[c].data_type;
         // Older versions wrote other keys for `-0.0` than for `0.0`.
         let in_key_order = is_sortable(data_type) && !is_float(data_type);
@@ -303,6 +312,7 @@ impl Session {
             && sel.projection.iter().all(is_certain)
             && sel.where_clause.as_ref().is_none_or(only_needs_row)
             // They are computed again when the stream begins.
+            && query.order_by.iter().all(|ob| is_plain_key(&ob.expr))
             && is_fixed(&query.limit)
             && is_fixed(&query.offset)
     }
