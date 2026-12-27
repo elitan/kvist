@@ -26,3 +26,6 @@ ts-rs.workspace = true
 [dev-dependencies]
 tokio.workspace = true
 tokio-postgres.workspace = true
+
+[lints]
+workspace = true

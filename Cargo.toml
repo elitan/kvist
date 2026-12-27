@@ -16,6 +16,17 @@ version = "0.3.0"
 edition = "2024"
 license = "MIT"
 
+[workspace.lints.rust]
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+let_underscore_future = "deny"
+let_underscore_lock = "deny"
+print_stdout = "allow"
+
 [workspace.dependencies]
 northstack = "=0.4.0"
 kvist-core = { path = "crates/kvist-core" }

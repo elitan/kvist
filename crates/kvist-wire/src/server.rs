@@ -32,8 +32,8 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
 use crate::auth::{
-    AuthMode, ScramServerState, random_password, write_auth_sasl, write_auth_sasl_continue,
-    write_auth_sasl_final,
+    AuthMode, MAX_SASL_MESSAGE_LEN, ScramServerState, random_password, write_auth_sasl,
+    write_auth_sasl_continue, write_auth_sasl_final,
 };
 use crate::client_stream::ClientStream;
 use crate::codec::*;
@@ -49,8 +49,6 @@ const BRANCH_DELETED: &str = "this branch was deleted";
 const CREDENTIALS_ROTATED: &str = "branch password was rotated";
 const LISTENER_STOPPED: &str = "terminating connection: branch listener stopped";
 const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
-/// As long as nobody knows who the client is.
-const MAX_LOGIN_MESSAGE_LEN: usize = 64 * 1024;
 /// Maximum concurrent client connections per `PgWireServer` instance (prevents task/FD exhaustion).
 pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 /// How much either side of a connection within the process can send before the other one reads it.
@@ -1683,6 +1681,8 @@ fn compile_pk_select(session: &Session, q: &Query) -> Option<PkSelectPlan> {
 fn run_sync<R>(f: impl FnOnce() -> R) -> R {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            // Single audited bridge from async wire tasks into sync SQL/store execution.
+            #[allow(clippy::disallowed_methods)]
             tokio::task::block_in_place(f)
         }
         _ => f(),
@@ -1747,7 +1747,7 @@ async fn read_pg_message(
     read_buf: &mut BytesMut,
 ) -> std::io::Result<Option<(u8, BytesMut)>> {
     let mut pos = 0usize;
-    match next_pg_frame(stream, read_buf, &mut pos, MAX_LOGIN_MESSAGE_LEN).await? {
+    match next_pg_frame(stream, read_buf, &mut pos, MAX_SASL_MESSAGE_LEN).await? {
         Some((t, start, end)) => {
             let mut frame = read_buf.split_to(end);
             let _ = frame.split_to(start);

@@ -10,6 +10,8 @@
 //! Which columns a table has is only known when the function runs, so what needs to be checked by
 //! then is noted as a [`Conflict`].
 
+#![deny(clippy::unreachable)]
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -1007,47 +1009,38 @@ impl<'a> Binder<'a> {
             }
             TableFactor::Unnest {
                 exprs,
-                is_call: false,
-                without_unnest: true,
-                alias,
-                col_aliases,
-                with_ordinality,
-                ..
-            } if matches!(
-                exprs.as_slice(),
-                [Expr::Function { name, .. }] if crate::executor::is_builtin_srf(name)
-            ) =>
-            {
-                let Some(Expr::Function { name, .. }) = exprs.first() else {
-                    unreachable!();
-                };
-                let (names, _) = crate::executor::builtin_srf_columns(
-                    name,
-                    alias,
-                    col_aliases,
-                    *with_ordinality,
-                );
-                let qual = names.first().and_then(|(q, _)| q.clone());
-                let columns = names.into_iter().map(|(_, n)| Column::Named(n)).collect();
-                Source {
-                    alias: qual,
-                    columns,
-                }
-            }
-            TableFactor::Unnest {
+                without_unnest,
                 alias,
                 col_aliases,
                 with_ordinality,
                 ..
             } => {
-                let alias = alias.clone().unwrap_or_else(|| "unnest".into());
-                let mut columns = vec![Column::Named(alias.clone())];
-                if *with_ordinality {
-                    columns.push(Column::Named("ordinality".into()));
-                }
-                Source {
-                    alias: Some(alias),
-                    columns: renamed(columns, col_aliases),
+                if *without_unnest
+                    && let [Expr::Function { name, .. }] = exprs.as_slice()
+                    && crate::executor::is_builtin_srf(name)
+                {
+                    let (names, _) = crate::executor::builtin_srf_columns(
+                        name,
+                        alias,
+                        col_aliases,
+                        *with_ordinality,
+                    );
+                    let qual = names.first().and_then(|(q, _)| q.clone());
+                    let columns = names.into_iter().map(|(_, n)| Column::Named(n)).collect();
+                    Source {
+                        alias: qual,
+                        columns,
+                    }
+                } else {
+                    let alias = alias.clone().unwrap_or_else(|| "unnest".into());
+                    let mut columns = vec![Column::Named(alias.clone())];
+                    if *with_ordinality {
+                        columns.push(Column::Named("ordinality".into()));
+                    }
+                    Source {
+                        alias: Some(alias),
+                        columns: renamed(columns, col_aliases),
+                    }
                 }
             }
         }
@@ -1177,16 +1170,25 @@ fn only_expression(stmt: Statement) -> Result<Expr, Box<Statement>> {
                     && s.having.is_none()
                     && matches!(s.projection[..], [SelectItem::Expr { .. }]))
     };
-    match stmt {
-        Statement::Query(q) if is_plain(&q) => {
-            let SetExpr::Select(mut s) = q.body else {
-                unreachable!("checked above")
-            };
-            match s.projection.pop() {
-                Some(SelectItem::Expr { expr, .. }) => Ok(expr),
-                _ => unreachable!("checked above"),
+    let Statement::Query(q) = stmt else {
+        return Err(Box::new(stmt));
+    };
+    if !is_plain(&q) {
+        return Err(Box::new(Statement::Query(q)));
+    }
+    let SetExpr::Select(mut s) = q.body else {
+        return Err(Box::new(Statement::Query(q)));
+    };
+    match s.projection.pop() {
+        Some(SelectItem::Expr { expr, .. }) => Ok(expr),
+        other => {
+            if let Some(item) = other {
+                s.projection.push(item);
             }
+            Err(Box::new(Statement::Query(Query {
+                body: SetExpr::Select(s),
+                ..q
+            })))
         }
-        stmt => Err(Box::new(stmt)),
     }
 }

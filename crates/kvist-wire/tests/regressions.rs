@@ -779,6 +779,8 @@ async fn stopping_a_branch_ends_sessions_of_clients_that_do_not_read() {
     let update = |lock_timeout: &str| {
         let mut s = Session::new(store.clone(), "main");
         let sql = format!("SET lock_timeout = '{lock_timeout}'; UPDATE t SET id = id");
+        // Test helper on a multi_thread test runtime.
+        #[allow(clippy::disallowed_methods)]
         tokio::task::block_in_place(|| s.execute_sql(&sql).map(|_| ()))
     };
     let mut s = Session::new(store.clone(), "main");

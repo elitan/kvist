@@ -1,5 +1,7 @@
 //! `format()`, `quote_literal()` and `jsonb_set()`
 
+#![deny(clippy::unreachable)]
+
 use serde_json::Value as Json;
 
 use crate::error::{SqlError, SqlResult};
@@ -41,13 +43,13 @@ pub(crate) fn overlay(args: &[Value]) -> SqlResult<Value> {
         (Value::Bytea(s), Value::Bytea(new)) => Value::Bytea(replace_range(s, new, start, count)?),
         (Value::Bytea(s), t @ Value::Text(_)) => {
             let Value::Bytea(new) = t.cast_to(&DataType::Bytea)? else {
-                unreachable!()
+                return Err(SqlError::internal("expected bytea after cast"));
             };
             Value::Bytea(replace_range(s, &new, start, count)?)
         }
         (t @ Value::Text(_), Value::Bytea(new)) => {
             let Value::Bytea(s) = t.cast_to(&DataType::Bytea)? else {
-                unreachable!()
+                return Err(SqlError::internal("expected bytea after cast"));
             };
             Value::Bytea(replace_range(&s, new, start, count)?)
         }
@@ -119,7 +121,7 @@ fn bytea_arg(name: &str, args: &[Value], v: &Value) -> SqlResult<Vec<u8>> {
         // Untyped string literal in an unresolved expression.
         Value::Text(_) => match v.cast_to(&DataType::Bytea)? {
             Value::Bytea(b) => Ok(b),
-            _ => unreachable!(),
+            _ => Err(SqlError::internal("expected bytea after cast")),
         },
         _ => Err(crate::extensions::undefined_function(name, args)),
     }
@@ -130,7 +132,7 @@ fn int4_arg(name: &str, args: &[Value], v: &Value) -> SqlResult<i32> {
         Value::Int64(n) => i32::try_from(*n).map_err(|_| SqlError::out_of_range("integer")),
         Value::Text(_) => match v.cast_to(&DataType::Int4)? {
             Value::Int64(n) => i32::try_from(n).map_err(|_| SqlError::out_of_range("integer")),
-            _ => unreachable!(),
+            _ => Err(SqlError::internal("expected integer after cast")),
         },
         _ => Err(crate::extensions::undefined_function(name, args)),
     }

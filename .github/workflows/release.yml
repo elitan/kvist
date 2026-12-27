@@ -62,7 +62,7 @@ jobs:
           - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             suffix: linux-aarch64
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             suffix: macos-aarch64
     runs-on: ${{ matrix.os }}
@@ -121,7 +121,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.validate-tag.outputs.tag }}
         run: |
-          (cd release-assets && LC_ALL=C sha256sum *.tar.gz > SHA256SUMS.txt)
+          (cd release-assets && LC_ALL=C sha256sum -- *.tar.gz > SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
           sh scripts/render-homebrew-formula.sh \
             "$RELEASE_TAG" \

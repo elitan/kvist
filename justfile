@@ -11,13 +11,19 @@ default:
 check:
     @{{ns}} check
 
+# Fast static checks for workflows, crate boundaries, and dev-proxy settings.
+guardrails:
+    @scripts/check-guardrails.sh
+
 # Everything: check + format + lint + tests + offline query cache + frontend build + SDK/ORM tests.
 verify:
+    @just guardrails
     @scripts/check.sh --full
     @just test-sdk
 
 # CI: like verify, but fails if generated files are stale.
 ci *args:
+    @just guardrails
     @scripts/check.sh --ci {{args}}
     @just test-sdk
 
@@ -26,6 +32,7 @@ ci *args:
 
 # `just ci` without the Rust tests (it does run doc tests) and `test-sdk`.
 ci-checks:
+    @just guardrails
     @KVIST_SKIP_TESTS=1 scripts/check.sh --ci
 
 # A part of the Rust tests: `storage` or `rest`. Needs cargo-nextest.

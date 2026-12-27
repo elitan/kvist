@@ -100,10 +100,36 @@ impl ShownType {
     }
 
     /// This type, or an array of it if `t` is one.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) fn of(self, t: &DataType) -> DataType {
         match t {
             DataType::Array(_) => DataType::Array(Box::new(DataType::Shown(self))),
-            _ => DataType::Shown(self),
+            DataType::Bool
+            | DataType::Int2
+            | DataType::Int4
+            | DataType::Int8
+            | DataType::Float4
+            | DataType::Float8
+            | DataType::Numeric
+            | DataType::Text
+            | DataType::Bytea
+            | DataType::Uuid
+            | DataType::Inet
+            | DataType::Cidr
+            | DataType::Date
+            | DataType::Time
+            | DataType::Timetz
+            | DataType::Timestamp
+            | DataType::Timestamptz
+            | DataType::Interval
+            | DataType::Jsonb
+            | DataType::Vector(_)
+            | DataType::TsVector
+            | DataType::TsQuery
+            | DataType::Spatial(_)
+            | DataType::Composite(_)
+            | DataType::Oid
+            | DataType::Shown(_) => DataType::Shown(self),
         }
     }
 }
@@ -132,42 +158,143 @@ impl DataType {
     pub const GEOGRAPHY: Self = Self::Spatial(GeometryTypeConstraint::any(SpatialKind::Geography));
 
     /// The PostGIS type that this one, or its items, are of.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub fn spatial(&self) -> Option<&GeometryTypeConstraint> {
         match self {
             Self::Spatial(t) => Some(t),
             Self::Array(inner) => inner.spatial(),
-            _ => None,
+            Self::Bool
+            | Self::Int2
+            | Self::Int4
+            | Self::Int8
+            | Self::Float4
+            | Self::Float8
+            | Self::Numeric
+            | Self::Text
+            | Self::Bytea
+            | Self::Uuid
+            | Self::Inet
+            | Self::Cidr
+            | Self::Date
+            | Self::Time
+            | Self::Timetz
+            | Self::Timestamp
+            | Self::Timestamptz
+            | Self::Interval
+            | Self::Jsonb
+            | Self::Vector(_)
+            | Self::TsVector
+            | Self::TsQuery
+            | Self::Composite(_)
+            | Self::Oid
+            | Self::Shown(_) => None,
         }
     }
 
     /// The composite type that this one, or its items, are of.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub fn composite(&self) -> Option<&RowType> {
         match self {
             Self::Composite(ty) => Some(ty),
             Self::Array(inner) => inner.composite(),
-            _ => None,
+            Self::Bool
+            | Self::Int2
+            | Self::Int4
+            | Self::Int8
+            | Self::Float4
+            | Self::Float8
+            | Self::Numeric
+            | Self::Text
+            | Self::Bytea
+            | Self::Uuid
+            | Self::Inet
+            | Self::Cidr
+            | Self::Date
+            | Self::Time
+            | Self::Timetz
+            | Self::Timestamp
+            | Self::Timestamptz
+            | Self::Interval
+            | Self::Jsonb
+            | Self::Vector(_)
+            | Self::TsVector
+            | Self::TsQuery
+            | Self::Spatial(_)
+            | Self::Oid
+            | Self::Shown(_) => None,
         }
     }
 
     /// The type as it is after a composite type has lost a field.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) fn without_field(&self, of: &CompositeSchema, position: usize) -> Self {
         match self {
             Self::Composite(ty) => Self::Composite(ty.without_field(of, position)),
             Self::Array(item) => Self::Array(Box::new(item.without_field(of, position))),
-            other => other.clone(),
+            Self::Bool
+            | Self::Int2
+            | Self::Int4
+            | Self::Int8
+            | Self::Float4
+            | Self::Float8
+            | Self::Numeric
+            | Self::Text
+            | Self::Bytea
+            | Self::Uuid
+            | Self::Inet
+            | Self::Cidr
+            | Self::Date
+            | Self::Time
+            | Self::Timetz
+            | Self::Timestamp
+            | Self::Timestamptz
+            | Self::Interval
+            | Self::Jsonb
+            | Self::Vector(_)
+            | Self::TsVector
+            | Self::TsQuery
+            | Self::Spatial(_)
+            | Self::Oid
+            | Self::Shown(_) => self.clone(),
         }
     }
 
     /// For comparisons, where the modifiers of a PostGIS type do not matter.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub fn without_spatial_modifiers(&self) -> Self {
         match self {
             Self::Spatial(t) => Self::Spatial(GeometryTypeConstraint::any(t.kind)),
             Self::Array(inner) => Self::Array(Box::new(inner.without_spatial_modifiers())),
-            t => t.clone(),
+            Self::Bool
+            | Self::Int2
+            | Self::Int4
+            | Self::Int8
+            | Self::Float4
+            | Self::Float8
+            | Self::Numeric
+            | Self::Text
+            | Self::Bytea
+            | Self::Uuid
+            | Self::Inet
+            | Self::Cidr
+            | Self::Date
+            | Self::Time
+            | Self::Timetz
+            | Self::Timestamp
+            | Self::Timestamptz
+            | Self::Interval
+            | Self::Jsonb
+            | Self::Vector(_)
+            | Self::TsVector
+            | Self::TsQuery
+            | Self::Composite(_)
+            | Self::Oid
+            | Self::Shown(_) => self.clone(),
         }
     }
 
     /// Standard PostgreSQL type OID from `pg_type.dat`.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub fn pg_oid(&self) -> i32 {
         match self {
             Self::Bool => 16,
@@ -227,11 +354,12 @@ impl DataType {
                     SpatialKind::Geography => GEOGRAPHY_ARRAY_OID,
                 },
                 Self::Composite(ty) => crate::pg_catalog::composite_array_type_oid(ty) as i32,
-                _ => 1009,
+                Self::Shown(_) | Self::Vector(_) | Self::Array(_) => 1009,
             },
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub fn pg_type_size(&self) -> i16 {
         match self {
             Self::Bool => 1,
@@ -240,10 +368,23 @@ impl DataType {
             Self::Int8 | Self::Float8 | Self::Time | Self::Timestamp | Self::Timestamptz => 8,
             Self::Timetz => 12,
             Self::Uuid | Self::Interval => 16,
-            _ => -1,
+            Self::Numeric
+            | Self::Text
+            | Self::Bytea
+            | Self::Inet
+            | Self::Cidr
+            | Self::Jsonb
+            | Self::Vector(_)
+            | Self::TsVector
+            | Self::TsQuery
+            | Self::Spatial(_)
+            | Self::Composite(_)
+            | Self::Array(_)
+            | Self::Shown(_) => -1,
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub fn pg_name(&self) -> String {
         match self {
             Self::Bool => "bool".into(),
@@ -276,6 +417,7 @@ impl DataType {
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub fn pg_display_name(&self) -> String {
         match self {
             Self::Bool => "boolean".into(),
@@ -418,6 +560,7 @@ impl Value {
         matches!(self, Self::Null)
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub fn data_type(&self) -> DataType {
         match self {
             Self::Null | Self::NotLoaded { .. } => DataType::Text,
@@ -868,6 +1011,7 @@ impl Value {
     }
 
     /// Format as PostgreSQL Wire Protocol v3 text representation.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub fn to_pg_text(&self) -> String {
         match self {
             Self::Null => String::new(),
@@ -902,23 +1046,66 @@ impl Value {
 
     /// Text sent to a client for a column of type `ty`. The value alone does not say whether it
     /// is a `REAL`, and old rows do not say whether a timestamp has a time zone.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub fn to_column_text(&self, ty: &DataType) -> String {
-        match (self, ty) {
-            (Self::Float64(f), DataType::Float4) => format::float4_text(*f as f32),
-            (Self::Timestamp(us) | Self::LocalTimestamp(us), DataType::Timestamp) => {
-                format::timestamp_text(*us, "")
+        match ty {
+            DataType::Float4 => {
+                if let Self::Float64(f) = self {
+                    return format::float4_text(*f as f32);
+                }
             }
-            (Self::Timestamp(us) | Self::LocalTimestamp(us), DataType::Timestamptz) => {
-                format::timestamp_text(*us, "+00")
+            DataType::Timestamp => {
+                if let Self::Timestamp(us) | Self::LocalTimestamp(us) = self {
+                    return format::timestamp_text(*us, "");
+                }
             }
-            (Self::Inet(net), DataType::Inet) => net.as_inet().to_pg_text(),
-            (Self::Inet(net), DataType::Cidr) => net.as_cidr().to_pg_text(),
-            (Self::Array(items), DataType::Array(inner)) => {
-                array_text(items, &|v| v.to_column_text(inner))
+            DataType::Timestamptz => {
+                if let Self::Timestamp(us) | Self::LocalTimestamp(us) = self {
+                    return format::timestamp_text(*us, "+00");
+                }
             }
-            (Self::Row(row), DataType::Composite(ty)) => row.to_text(ty),
-            _ => self.to_pg_text(),
+            DataType::Inet => {
+                if let Self::Inet(net) = self {
+                    return net.as_inet().to_pg_text();
+                }
+            }
+            DataType::Cidr => {
+                if let Self::Inet(net) = self {
+                    return net.as_cidr().to_pg_text();
+                }
+            }
+            DataType::Array(inner) => {
+                if let Self::Array(items) = self {
+                    return array_text(items, &|v| v.to_column_text(inner));
+                }
+            }
+            DataType::Composite(row_ty) => {
+                if let Self::Row(row) = self {
+                    return row.to_text(row_ty);
+                }
+            }
+            DataType::Bool
+            | DataType::Int2
+            | DataType::Int4
+            | DataType::Int8
+            | DataType::Float8
+            | DataType::Numeric
+            | DataType::Text
+            | DataType::Bytea
+            | DataType::Uuid
+            | DataType::Date
+            | DataType::Time
+            | DataType::Timetz
+            | DataType::Interval
+            | DataType::Jsonb
+            | DataType::Vector(_)
+            | DataType::TsVector
+            | DataType::TsQuery
+            | DataType::Spatial(_)
+            | DataType::Oid
+            | DataType::Shown(_) => {}
         }
+        self.to_pg_text()
     }
 
     /// JSON built from other values. Fails if it is nested deeper than JSON input may be.
@@ -941,6 +1128,7 @@ impl Value {
 
     /// Can an equal value have another index key? The keys of JSON and of arrays are texts, which
     /// tell `1` from `1.0`.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) fn has_other_keys(&self) -> bool {
         fn has_whole_number(j: &serde_json::Value) -> bool {
             match j {
@@ -950,7 +1138,9 @@ impl Value {
                 }
                 serde_json::Value::Array(items) => items.iter().any(has_whole_number),
                 serde_json::Value::Object(map) => map.values().any(has_whole_number),
-                _ => false,
+                serde_json::Value::Null
+                | serde_json::Value::Bool(_)
+                | serde_json::Value::String(_) => false,
             }
         }
         match self {
@@ -961,14 +1151,51 @@ impl Value {
                 // `1` and `1.0`, `1 day` and `24:00:00`, `0` and `-0`.
                 Self::Numeric(_) | Self::Interval(_) => true,
                 Self::Float64(f) => *f == 0.0,
-                _ => item.has_other_keys(),
+                Self::Jsonb(_) | Self::Vector(_) | Self::Array(_) | Self::Row(_) => {
+                    item.has_other_keys()
+                }
+                Self::Null
+                | Self::Bool(_)
+                | Self::Int64(_)
+                | Self::Text(_)
+                | Self::Bytea(_)
+                | Self::Uuid(_)
+                | Self::Inet(_)
+                | Self::Timestamp(_)
+                | Self::LocalTimestamp(_)
+                | Self::Date(_)
+                | Self::Time(_)
+                | Self::Timetz(_)
+                | Self::TsVector(_)
+                | Self::TsQuery(_)
+                | Self::Spatial(_)
+                | Self::NotLoaded { .. } => false,
             }),
             Self::Row(row) => row.values().iter().any(Self::has_other_keys),
-            _ => false,
+            Self::Null
+            | Self::Bool(_)
+            | Self::Int64(_)
+            | Self::Float64(_)
+            | Self::Numeric(_)
+            | Self::Text(_)
+            | Self::Bytea(_)
+            | Self::Uuid(_)
+            | Self::Inet(_)
+            | Self::Timestamp(_)
+            | Self::LocalTimestamp(_)
+            | Self::Date(_)
+            | Self::Time(_)
+            | Self::Timetz(_)
+            | Self::Interval(_)
+            | Self::TsVector(_)
+            | Self::TsQuery(_)
+            | Self::Spatial(_)
+            | Self::NotLoaded { .. } => false,
         }
     }
 
     /// Text inside index keys. It must never change: existing indexes contain it.
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn index_key_text(&self) -> String {
         match self {
             Self::Float64(f) => format!("{f}"),
@@ -985,51 +1212,162 @@ impl Value {
                 out
             }
             Self::Array(items) => array_text(items, &Self::index_key_text),
-            _ => self.to_pg_text(),
+            Self::Null
+            | Self::Bool(_)
+            | Self::Int64(_)
+            | Self::Numeric(_)
+            | Self::Text(_)
+            | Self::Bytea(_)
+            | Self::Uuid(_)
+            | Self::Date(_)
+            | Self::Time(_)
+            | Self::Timetz(_)
+            | Self::Vector(_)
+            | Self::TsVector(_)
+            | Self::TsQuery(_)
+            | Self::Spatial(_)
+            | Self::Row(_)
+            | Self::NotLoaded { .. } => self.to_pg_text(),
         }
     }
 
     /// Compare two non-null values with SQL semantics (int/float promotion supported).
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub fn cmp_sql(&self, other: &Self) -> Option<Ordering> {
         if self.is_null() || other.is_null() {
             return None;
         }
-        match (self, other) {
-            (Self::Bool(a), Self::Bool(b)) => Some(a.cmp(b)),
-            (Self::Int64(a), Self::Int64(b)) => Some(a.cmp(b)),
-            (Self::Float64(a), Self::Float64(b)) => Some(cmp_f64(*a, *b)),
-            (Self::Int64(a), Self::Float64(b)) => Some(cmp_f64(*a as f64, *b)),
-            (Self::Float64(a), Self::Int64(b)) => Some(cmp_f64(*a, *b as f64)),
-            (Self::Numeric(a), Self::Numeric(b)) => Some(a.cmp(b)),
-            (Self::Numeric(a), Self::Int64(b)) => Some(a.cmp(&PgNumeric::from_i64(*b))),
-            (Self::Int64(a), Self::Numeric(b)) => Some(PgNumeric::from_i64(*a).cmp(b)),
-            (Self::Numeric(a), Self::Float64(b)) => Some(cmp_f64(a.to_f64(), *b)),
-            (Self::Float64(a), Self::Numeric(b)) => Some(cmp_f64(*a, b.to_f64())),
-            (Self::Interval(a), Self::Interval(b)) => Some(a.cmp(b)),
-            (Self::Text(a), Self::Text(b)) => Some(a.cmp(b)),
-            (Self::Bytea(a), Self::Bytea(b)) => Some(a.cmp(b)),
-            (Self::Uuid(a), Self::Uuid(b)) => Some(a.cmp(b)),
-            (Self::Inet(a), Self::Inet(b)) => Some(a.cmp(b)),
-            (Self::Date(a), Self::Date(b)) => Some(a.cmp(b)),
-            (Self::Time(a), Self::Time(b)) => Some(a.cmp(b)),
-            (Self::Timetz(a), Self::Timetz(b)) => Some(a.cmp(b)),
-            (Self::Time(a), Self::Timetz(b)) => Some(PgTimeTz::utc(*a).cmp(b)),
-            (Self::Timetz(a), Self::Time(b)) => Some(a.cmp(&PgTimeTz::utc(*b))),
-            (Self::TsVector(a), Self::TsVector(b)) => Some(a.cmp(b)),
-            (Self::TsQuery(a), Self::TsQuery(b)) => Some(a.cmp(b)),
-            (Self::Spatial(a), Self::Spatial(b)) => Some(a.cmp_bytes(b)),
-            (Self::Jsonb(a), Self::Jsonb(b)) => Some(format::cmp_jsonb(a, b)),
-            (Self::Vector(a), Self::Vector(b)) => Some(cmp_vectors(a, b)),
-            // `NULL` items are equal to each other and larger than any value.
-            (Self::Array(a), Self::Array(b)) => Some(cmp_arrays(a, b)),
-            (Self::Row(a), Self::Row(b)) => Some(a.compare(b)),
-            (Self::Text(a), b) => b.cmp_literal(a).map(Ordering::reverse),
-            (a, Self::Text(b)) => a.cmp_literal(b),
-            (a, b) if a.as_timestamp_us().is_some() && b.as_timestamp_us().is_some() => {
-                Some(a.as_timestamp_us().cmp(&b.as_timestamp_us()))
+        // Exhaustive dispatch on `self` so any new `Value` variant must define its ordering here
+        // instead of silently falling back to text comparison.
+        match self {
+            Self::Null => return None,
+            Self::NotLoaded { .. } => unreachable!("a column was used but not read"),
+            Self::Bool(a) => {
+                if let Self::Bool(b) = other {
+                    return Some(a.cmp(b));
+                }
             }
-            _ => Some(self.to_pg_text().cmp(&other.to_pg_text())),
+            Self::Int64(a) => {
+                if let Self::Int64(b) = other {
+                    return Some(a.cmp(b));
+                } else if let Self::Float64(b) = other {
+                    return Some(cmp_f64(*a as f64, *b));
+                } else if let Self::Numeric(b) = other {
+                    return Some(PgNumeric::from_i64(*a).cmp(b));
+                }
+            }
+            Self::Float64(a) => {
+                if let Self::Float64(b) = other {
+                    return Some(cmp_f64(*a, *b));
+                } else if let Self::Int64(b) = other {
+                    return Some(cmp_f64(*a, *b as f64));
+                } else if let Self::Numeric(b) = other {
+                    return Some(cmp_f64(*a, b.to_f64()));
+                }
+            }
+            Self::Numeric(a) => {
+                if let Self::Numeric(b) = other {
+                    return Some(a.cmp(b));
+                } else if let Self::Int64(b) = other {
+                    return Some(a.cmp(&PgNumeric::from_i64(*b)));
+                } else if let Self::Float64(b) = other {
+                    return Some(cmp_f64(a.to_f64(), *b));
+                }
+            }
+            Self::Interval(a) => {
+                if let Self::Interval(b) = other {
+                    return Some(a.cmp(b));
+                }
+            }
+            Self::Text(a) => {
+                if let Self::Text(b) = other {
+                    return Some(a.cmp(b));
+                }
+                return other.cmp_literal(a).map(Ordering::reverse);
+            }
+            Self::Bytea(a) => {
+                if let Self::Bytea(b) = other {
+                    return Some(a.cmp(b));
+                }
+            }
+            Self::Uuid(a) => {
+                if let Self::Uuid(b) = other {
+                    return Some(a.cmp(b));
+                }
+            }
+            Self::Inet(a) => {
+                if let Self::Inet(b) = other {
+                    return Some(a.cmp(b));
+                }
+            }
+            Self::Date(a) => {
+                if let Self::Date(b) = other {
+                    return Some(a.cmp(b));
+                }
+            }
+            Self::Time(a) => {
+                if let Self::Time(b) = other {
+                    return Some(a.cmp(b));
+                } else if let Self::Timetz(b) = other {
+                    return Some(PgTimeTz::utc(*a).cmp(b));
+                }
+            }
+            Self::Timetz(a) => {
+                if let Self::Timetz(b) = other {
+                    return Some(a.cmp(b));
+                } else if let Self::Time(b) = other {
+                    return Some(a.cmp(&PgTimeTz::utc(*b)));
+                }
+            }
+            Self::Timestamp(_) | Self::LocalTimestamp(_) => {
+                if let (Some(a), Some(b)) = (self.as_timestamp_us(), other.as_timestamp_us()) {
+                    return Some(a.cmp(&b));
+                }
+            }
+            Self::TsVector(a) => {
+                if let Self::TsVector(b) = other {
+                    return Some(a.cmp(b));
+                }
+            }
+            Self::TsQuery(a) => {
+                if let Self::TsQuery(b) = other {
+                    return Some(a.cmp(b));
+                }
+            }
+            Self::Spatial(a) => {
+                if let Self::Spatial(b) = other {
+                    return Some(a.cmp_bytes(b));
+                }
+            }
+            Self::Jsonb(a) => {
+                if let Self::Jsonb(b) = other {
+                    return Some(format::cmp_jsonb(a, b));
+                }
+            }
+            Self::Vector(a) => {
+                if let Self::Vector(b) = other {
+                    return Some(cmp_vectors(a, b));
+                }
+            }
+            // `NULL` items are equal to each other and larger than any value.
+            Self::Array(a) => {
+                if let Self::Array(b) = other {
+                    return Some(cmp_arrays(a, b));
+                }
+            }
+            Self::Row(a) => {
+                if let Self::Row(b) = other {
+                    return Some(a.compare(b));
+                }
+            }
         }
+        if let Self::Text(b) = other {
+            return self.cmp_literal(b);
+        }
+        if let (Some(a), Some(b)) = (self.as_timestamp_us(), other.as_timestamp_us()) {
+            return Some(a.cmp(&b));
+        }
+        Some(self.to_pg_text().cmp(&other.to_pg_text()))
     }
 }
 
@@ -1077,6 +1415,7 @@ impl Value {
     }
 
     /// The literal as a value of the type of `self`. `None` if the two are compared as text.
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn parse_literal(&self, literal: &str) -> Option<Self> {
         match self {
             Self::Int64(_) | Self::Numeric(_) => PgNumeric::parse(literal).map(Self::Numeric).ok(),
@@ -1103,7 +1442,7 @@ impl Value {
             Self::Vector(_) => Self::Text(literal.to_string())
                 .cast_to(&DataType::Vector(0))
                 .ok(),
-            _ => None,
+            Self::Null | Self::Text(_) | Self::Bytea(_) | Self::NotLoaded { .. } => None,
         }
     }
 
@@ -1156,6 +1495,7 @@ impl fmt::Display for Value {
 }
 
 /// Order-preserving binary key encoder so `kvist-store`'s B+Tree natively sorts composite keys!
+#[deny(clippy::wildcard_enum_match_arm)]
 pub fn encode_sort_key(values: &[Value], out: &mut Vec<u8>) {
     for v in values {
         match v {
@@ -1233,9 +1573,15 @@ pub fn encode_sort_key(values: &[Value], out: &mut Vec<u8>) {
                 encode_sort_key(row.values(), &mut fields);
                 encode_escaped_bytes(&fields, out);
             }
-            other => {
+            Value::Jsonb(_)
+            | Value::Vector(_)
+            | Value::TsVector(_)
+            | Value::TsQuery(_)
+            | Value::Spatial(_)
+            | Value::Array(_)
+            | Value::NotLoaded { .. } => {
                 out.push(0x09);
-                encode_escaped_bytes(other.index_key_text().as_bytes(), out);
+                encode_escaped_bytes(v.index_key_text().as_bytes(), out);
             }
         }
     }
@@ -1606,12 +1952,36 @@ pub fn decode_row_single(src: &[u8], target_idx: usize) -> SqlResult<Value> {
 }
 
 /// Fails with SQLSTATE `22003` if `val` does not fit into an `INT2` or `INT4`.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub fn check_int_range(val: i64, dt: &DataType) -> SqlResult<()> {
     let fits = match dt {
         DataType::Int2 => i16::try_from(val).is_ok(),
         DataType::Int4 => i32::try_from(val).is_ok(),
         DataType::Oid => u32::try_from(val).is_ok(),
-        _ => true,
+        DataType::Bool
+        | DataType::Int8
+        | DataType::Float4
+        | DataType::Float8
+        | DataType::Numeric
+        | DataType::Text
+        | DataType::Bytea
+        | DataType::Uuid
+        | DataType::Inet
+        | DataType::Cidr
+        | DataType::Date
+        | DataType::Time
+        | DataType::Timetz
+        | DataType::Timestamp
+        | DataType::Timestamptz
+        | DataType::Interval
+        | DataType::Jsonb
+        | DataType::Vector(_)
+        | DataType::TsVector
+        | DataType::TsQuery
+        | DataType::Spatial(_)
+        | DataType::Composite(_)
+        | DataType::Array(_)
+        | DataType::Shown(_) => true,
     };
     if fits {
         Ok(())
@@ -1728,6 +2098,7 @@ fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
 
 /// Append a value of a row. See [`encode_row`].
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
     match v {
         Value::Null => out.push(0),
@@ -2395,5 +2766,76 @@ mod tests {
             }),
         ];
         assert_eq!(decode_row(&encode_row(&legacy)).unwrap(), legacy);
+    }
+
+    #[test]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn pg_oid_round_trips_every_data_type() {
+        let all = [
+            DataType::Bool,
+            DataType::Int2,
+            DataType::Int4,
+            DataType::Int8,
+            DataType::Float4,
+            DataType::Float8,
+            DataType::Numeric,
+            DataType::Text,
+            DataType::Bytea,
+            DataType::Uuid,
+            DataType::Inet,
+            DataType::Cidr,
+            DataType::Date,
+            DataType::Time,
+            DataType::Timetz,
+            DataType::Timestamp,
+            DataType::Timestamptz,
+            DataType::Interval,
+            DataType::Jsonb,
+            DataType::Vector(3),
+            DataType::TsVector,
+            DataType::TsQuery,
+            DataType::GEOMETRY,
+            DataType::GEOGRAPHY,
+            DataType::Composite(RowType::default()),
+            DataType::Array(Box::new(DataType::Int4)),
+            DataType::Oid,
+            DataType::Shown(ShownType::VARCHAR),
+        ];
+        for dt in &all {
+            match dt {
+                // Wire-transmitted as text or catalog-resolved OIDs.
+                DataType::Vector(_) | DataType::Composite(_) | DataType::Shown(_) => continue,
+                DataType::Array(_) => {
+                    assert_eq!(DataType::from_pg_oid(dt.pg_oid()), *dt, "{dt:?}");
+                }
+                DataType::Bool
+                | DataType::Int2
+                | DataType::Int4
+                | DataType::Int8
+                | DataType::Float4
+                | DataType::Float8
+                | DataType::Numeric
+                | DataType::Text
+                | DataType::Bytea
+                | DataType::Uuid
+                | DataType::Inet
+                | DataType::Cidr
+                | DataType::Date
+                | DataType::Time
+                | DataType::Timetz
+                | DataType::Timestamp
+                | DataType::Timestamptz
+                | DataType::Interval
+                | DataType::Jsonb
+                | DataType::TsVector
+                | DataType::TsQuery
+                | DataType::Spatial(_)
+                | DataType::Oid => {
+                    assert_eq!(DataType::from_pg_oid(dt.pg_oid()), *dt, "scalar {dt:?}");
+                    let arr = DataType::Array(Box::new(dt.clone()));
+                    assert_eq!(DataType::from_pg_oid(arr.pg_oid()), arr, "array {dt:?}");
+                }
+            }
+        }
     }
 }
