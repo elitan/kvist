@@ -1,0 +1,285 @@
+diff --git a/crates/kvist-sql/src/executor.rs b/crates/kvist-sql/src/executor.rs
+index 66c26b78c..ded5721be 100644
+--- a/crates/kvist-sql/src/executor.rs
++++ b/crates/kvist-sql/src/executor.rs
+@@ -1250,6 +1250,8 @@ pub struct Session {
+     visited_views: RefCell<HashSet<Vec<u8>>>,
+     /// Views and subqueries in `FROM` run as they are written, see `derived.rs`.
+     as_written: Cell<bool>,
++    /// The joins of the next `SELECT` are known to be right, see `outer_joins.rs`.
++    joins_are_known: Cell<bool>,
+     /// Those that the running search for enums has seen. Without this, views that name each other
+     /// several times would take exponential time.
+     enums_of_views: RefCell<Option<enums::EnumsOfViews>>,
+@@ -1481,6 +1483,7 @@ impl Session {
+             view_depth: Cell::new(0),
+             visited_views: RefCell::default(),
+             as_written: Cell::new(false),
++            joins_are_known: Cell::new(false),
+             enums_of_views: RefCell::default(),
+             index_use: Cell::default(),
+             subqueries: RefCell::default(),
+diff --git a/crates/kvist-sql/src/executor/functions.rs b/crates/kvist-sql/src/executor/functions.rs
+index 8563f7da6..6fcfce477 100644
+--- a/crates/kvist-sql/src/executor/functions.rs
++++ b/crates/kvist-sql/src/executor/functions.rs
+@@ -3300,6 +3300,7 @@ impl Session {
+             retry: Cell::new(false),
+             view_depth: self.view_depth.clone(),
+             as_written: Cell::new(false),
++            joins_are_known: Cell::new(false),
+             visited_views: RefCell::default(),
+             enums_of_views: RefCell::default(),
+             subqueries: RefCell::default(),
+diff --git a/crates/kvist-sql/src/executor/outer_join_tests.rs b/crates/kvist-sql/src/executor/outer_join_tests.rs
+index e5d923a6a..0530b30ad 100644
+--- a/crates/kvist-sql/src/executor/outer_join_tests.rs
++++ b/crates/kvist-sql/src/executor/outer_join_tests.rs
+@@ -7,7 +7,7 @@ use rand::rngs::StdRng;
+ use rand::seq::IndexedRandom;
+ use rand::{Rng, SeedableRng};
+ 
+-use super::outer_joins::STRICT_FUNCTIONS;
++use super::outer_joins::{Joins, STRICT_FUNCTIONS};
+ use super::*;
+ 
+ fn session() -> Session {
+@@ -424,6 +424,56 @@ fn queries_do_not_start_to_fail() {
+     assert_eq!(rows(&mut s, sql).unwrap_err().sqlstate(), "22012");
+ }
+ 
++/// How the subqueries of the last statement ran.
++fn joins_of_subqueries(s: &Session) -> Vec<&'static str> {
++    let subqueries = s.subqueries.borrow();
++    let names = subqueries.values().map(|sq| match sq.joins() {
++        Joins::Unknown => "unknown",
++        Joins::AsWritten => "as written",
++        Joins::Inner(_) => "inner",
++    });
++    names.collect()
++}
++
++#[test]
++fn subqueries_find_their_joins_once() {
++    let mut s = session();
++    s.execute_sql(TABLES).unwrap();
++    s.execute_sql(
++        "INSERT INTO a (id, b_id, x) VALUES (1, 1, 5), (2, NULL, 6), (3, 2, 7), (4, 1, 8);
++         INSERT INTO b (id, v, s, y) VALUES (1, 2, '7', 2), (2, 3, '8', 1), (3, 0, 'x', 0)",
++    )
++    .unwrap();
++    let from = "FROM a LEFT JOIN b ON b.id = a.b_id WHERE a.id >= o.id AND";
++    for (sql, joins) in [
++        (format!("(SELECT count(*) {from} b.v = 2)"), "inner"),
++        (format!("EXISTS (SELECT 1 {from} b.v = 2)"), "inner"),
++        (format!("o.x IN (SELECT a.x {from} b.v = 2)"), "inner"),
++        (
++            format!("ARRAY(SELECT a.x {from} b.v = 2 ORDER BY b.v + a.x)"),
++            "inner",
++        ),
++        (
++            format!("(SELECT count(*) {from} b.v IS NULL)"),
++            "as written",
++        ),
++        // These fail for a row of `b` that only the inner join looks at.
++        (
++            format!("(SELECT count(*) {from} 10 / b.y = 5)"),
++            "as written",
++        ),
++        (
++            format!("(SELECT max(a.id) {from} b.s::int = 7)"),
++            "as written",
++        ),
++    ] {
++        let sql = format!("SELECT o.id, {sql} FROM a o ORDER BY 1");
++        let expected = as_written(&mut s, &sql).unwrap();
++        assert_eq!(rows(&mut s, &sql).unwrap(), expected, "{sql}");
++        assert_eq!(joins_of_subqueries(&s), [joins], "{sql}");
++    }
++}
++
+ struct Gen(StdRng);
+ 
+ impl Gen {
+@@ -579,6 +629,17 @@ fn random_queries_give_the_same_rows() {
+                 assert_eq!(sorted(rows), expected, "seed {seed}: {hidden}");
+             }
+             let from = &sql[..sql.find(" ORDER BY").unwrap_or(sql.len())];
++            // The same for each row of another table.
++            let body = &from[from.find(" FROM ").unwrap()..];
++            let nested = format!(
++                "SELECT o.id, (SELECT count(*){body} AND o.id <> 2), \
++                 EXISTS (SELECT 1{body} AND t0.v >= o.id) FROM a o ORDER BY 1"
++            );
++            if let Ok(expected) = as_written(&mut s, &nested) {
++                let got = rows(&mut s, &nested);
++                let got = got.unwrap_or_else(|e| panic!("seed {seed}: {nested}: {e}"));
++                assert_eq!(got, expected, "seed {seed}: {nested}");
++            }
+             s.as_written.set(true);
+             let written = joins(&mut s, from);
+             s.as_written.set(false);
+diff --git a/crates/kvist-sql/src/executor/outer_joins.rs b/crates/kvist-sql/src/executor/outer_joins.rs
+index eee447a0f..589904eaa 100644
+--- a/crates/kvist-sql/src/executor/outer_joins.rs
++++ b/crates/kvist-sql/src/executor/outer_joins.rs
+@@ -24,6 +24,16 @@ enum Columns {
+     Other(Vec<(Option<String>, String)>),
+ }
+ 
++/// What to run in place of a subquery in an expression. This is found once, not for each outer row.
++#[derive(Clone, Default)]
++pub(super) enum Joins {
++    #[default]
++    Unknown,
++    AsWritten,
++    /// The subquery with inner joins in place of outer ones.
++    Inner(Arc<Query>),
++}
++
+ /// Finds the tables that a condition needs a row of.
+ struct Finder<'a> {
+     session: &'a Session,
+@@ -41,6 +51,9 @@ impl Session {
+         ctes: &CteMap,
+         run: impl Fn(&SelectStmt) -> SqlResult<T>,
+     ) -> SqlResult<T> {
++        if self.joins_are_known.replace(false) {
++            return run(sel);
++        }
+         if let Some(reduced) = self.reduce_outer_joins(sel, ctes) {
+             return match run(&reduced) {
+                 // An inner join may apply a condition to rows that the outer join leaves out before.
+@@ -54,6 +67,49 @@ impl Session {
+         run(sel)
+     }
+ 
++    /// Run a subquery of an expression, whose `joins` may be known from an earlier run.
++    pub(super) fn run_with_joins(
++        &self,
++        sq: &Query,
++        joins: Joins,
++        params: &[Value],
++        ctes: &CteMap,
++    ) -> SqlResult<QueryResult> {
++        let sel = match &sq.body {
++            SetExpr::Select(sel) if sq.with.is_empty() && !self.as_written.get() => sel,
++            _ => return self.exec_query_with_ctes(sq, params, ctes),
++        };
++        let joins = match joins {
++            Joins::Unknown => {
++                let joins = match self.reduce_outer_joins(sel, ctes) {
++                    Some(sel) => Joins::Inner(Arc::new(Query {
++                        body: SetExpr::Select(sel),
++                        ..sq.clone()
++                    })),
++                    None => Joins::AsWritten,
++                };
++                self.set_joins(sq, joins.clone());
++                joins
++            }
++            joins => joins,
++        };
++        let run = |query| {
++            self.joins_are_known.set(true);
++            let res = self.exec_query_with_ctes(query, params, ctes);
++            self.joins_are_known.set(false);
++            res
++        };
++        let Joins::Inner(reduced) = joins else {
++            return run(sq);
++        };
++        run(&reduced).or_else(|e| {
++            self.if_original_may_work(e)?;
++            // The next outer row would fail as well.
++            self.set_joins(sq, Joins::AsWritten);
++            self.run_as_written(|| self.exec_query_with_ctes(sq, params, ctes))
++        })
++    }
++
+     /// `sel` with inner joins in place of some outer ones, if there are any.
+     #[inline(never)]
+     pub(super) fn reduce_outer_joins(
+diff --git a/crates/kvist-sql/src/executor/subquery.rs b/crates/kvist-sql/src/executor/subquery.rs
+index 630fccf2f..ba0f10ddb 100644
+--- a/crates/kvist-sql/src/executor/subquery.rs
++++ b/crates/kvist-sql/src/executor/subquery.rs
+@@ -2,6 +2,7 @@
+ 
+ use super::describe::Needs;
+ use super::exists::Exists;
++use super::outer_joins::Joins;
+ use super::*;
+ use crate::eval::{any_all_items, eval_any_all, eval_binary, volatile_calls};
+ use crate::vectorized::{ARRAY, kinds};
+@@ -35,6 +36,7 @@ pub(super) struct Subquery {
+     exists: Exists,
+     /// `EXISTS` runs this instead, which ends at the first row.
+     first_row: Option<Arc<Query>>,
++    joins: Joins,
+ }
+ 
+ /// How to run a subquery that has no result to reuse.
+@@ -47,9 +49,15 @@ struct State {
+     wasted: u64,
+     /// See [`Exists::Runs`].
+     counts_runs: bool,
++    joins: Joins,
+ }
+ 
+ impl Subquery {
++    #[cfg(test)]
++    pub(super) fn joins(&self) -> &Joins {
++        &self.joins
++    }
++
+     fn state(&self) -> (State, Option<Arc<QueryResult>>) {
+         let state = State {
+             ignores_row: self.needs.as_ref().is_some_and(|n| !n.outer_row),
+@@ -58,6 +66,7 @@ impl Subquery {
+             scans: self.scan_next,
+             wasted: self.wasted,
+             counts_runs: matches!(self.exists, Exists::Runs { .. }),
++            joins: self.joins.clone(),
+         };
+         (state, self.result.clone())
+     }
+@@ -338,6 +347,7 @@ impl Session {
+             row_lists: Default::default(),
+             exists: Exists::default(),
+             first_row: None,
++            joins: Joins::default(),
+         };
+         let state = new.state();
+         self.subqueries.borrow_mut().insert(sq.id, new);
+@@ -358,7 +368,7 @@ impl Session {
+         if state.ignores_row {
+             // Some fast scans only run without outer rows.
+             let outer = self.outer_scope.take();
+-            let res = self.exec_query_with_ctes(sq, env.params, ctes);
++            let res = self.run_with_joins(sq, state.joins, env.params, ctes);
+             self.outer_scope.replace(outer);
+             let qr = Arc::new(res?);
+             if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
+@@ -387,7 +397,7 @@ impl Session {
+             table_rows: 0,
+         });
+         let (res, rows) = self.with_outer_row(env.outer, row, || {
+-            self.exec_query_with_ctes(sq, env.params, ctes)
++            self.run_with_joins(sq, state.joins, env.params, ctes)
+         });
+         let index_use = self.index_use.replace(before);
+         // It may never get to where it needs an outer row, for example because WHERE left out all
+@@ -507,6 +517,12 @@ impl Session {
+         Some(Arc::clone(query))
+     }
+ 
++    pub(super) fn set_joins(&self, sq: &Query, joins: Joins) {
++        if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
++            entry.joins = joins;
++        }
++    }
++
+     pub(super) fn set_exists_state(&self, sq: &Query, state: Exists) {
+         if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
+             entry.exists = state;
