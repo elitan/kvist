@@ -7,6 +7,10 @@ use super::*;
 use crate::key_lookup::{
     KnownRows, MAX_COMBINATIONS, SCANNED_ROWS_PER_LOOKUP, columns_of_one_key, is_in_lookup_key,
 };
+use crate::typing::row_items;
+
+/// A column of the table for each one that it has to equal.
+type Pairs = Vec<(usize, usize)>;
 
 /// Rows of other tables, like those of `FROM` or `USING`.
 pub(super) struct OtherRows<'a> {
@@ -174,16 +178,26 @@ impl Session {
             split_and_conjuncts(condition, &mut conjuncts);
         }
         let names = column_bindings(table, qual);
-        let subqueries: Vec<(usize, &Query)> = (conjuncts.iter())
+        // Which columns have to equal which ones of the result, for `a IN (SELECT ..)` and
+        // `(a, b) IN (SELECT ..)`, and how many that has.
+        let subqueries: Vec<(Pairs, usize, &Query)> = (conjuncts.iter())
             .filter_map(|c| match c {
                 Expr::InSubquery {
                     expr,
                     subquery,
                     negated: false,
-                } => select::column_of(expr, &names).map(|column| (column, &**subquery)),
+                } => {
+                    let items = row_items(expr);
+                    let equal = (items.iter().enumerate())
+                        .filter_map(|(i, item)| Some((select::column_of(item, &names)?, i)))
+                        .collect();
+                    Some((equal, items.len(), &**subquery))
+                }
                 _ => None,
             })
-            .filter(|(column, _)| is_in_lookup_key(table, *column))
+            .filter(|(equal, ..): &(Pairs, _, _)| {
+                (equal.iter()).any(|(column, _)| is_in_lookup_key(table, *column))
+            })
             .collect();
         if others.is_none() && subqueries.is_empty() {
             return Ok(None);
@@ -227,20 +241,29 @@ impl Session {
         }
         // They can take long, so only if nothing else finds the rows.
         let mut is_known = false;
-        for (column, subquery) in subqueries {
+        for (equal, width, subquery) in subqueries {
             let Some(result) = self.run_subquery_early(subquery, params, ctes)? else {
                 continue;
             };
-            let [only] = &result.columns[..] else {
+            let types: Vec<DataType> =
+                (result.columns.iter().map(|c| c.data_type.clone())).collect();
+            // That is an error, even if no row is left to check.
+            if types.len() != width {
                 continue;
-            };
-            if same_kind(&only.data_type, &table.columns[column].data_type) {
-                let values = result.rows.iter().map(|r| &r[0]);
-                if let Some(list) = self.value_list((table, qual), column, values, max_cost)? {
-                    lists = and(lists, list);
-                    is_known = true;
-                }
             }
+            let others = OtherRows {
+                types: &types,
+                rows: &result.rows,
+                equal: &equal,
+            };
+            // Reading the table is faster then.
+            if width > 1 && self.has_many_rows(table, &others, max_cost)? {
+                continue;
+            }
+            let known = self.known_values((table, qual), &others, max_cost, max_cost)?;
+            is_known |= !known.lists.is_empty();
+            lists = known.lists.into_iter().fold(lists, and);
+            known_rows.extend(known.rows);
         }
         if is_known {
             find(&lists, &known_rows)
@@ -302,6 +325,40 @@ impl Session {
             known.rows.extend(rows);
         }
         Ok(known)
+    }
+
+    /// Do `others` most likely have more different rows than lookups of that cost may find? A few of them
+    /// tell, as collecting all takes long.
+    fn has_many_rows(
+        &self,
+        table: &TableSchema,
+        others: &OtherRows<'_>,
+        max_cost: u64,
+    ) -> SqlResult<bool> {
+        let equal: Vec<_> = (others.equal.iter())
+            .filter(|(column, _)| is_in_lookup_key(table, *column))
+            .collect();
+        let is_row_key = |c: usize| table.has_pk_row_key() && table.primary_key.contains(&c);
+        // An index only leads to the row, which is another lookup.
+        let max = match equal.iter().any(|(column, _)| is_row_key(*column)) {
+            true => max_cost,
+            false => max_cost / 2,
+        };
+        if others.rows.len() as u64 <= max {
+            return Ok(false);
+        }
+        // If they are any of `2 * max` rows, about 16 of these came before.
+        let sample = 8 * max.isqrt() as usize;
+        let (mut seen, mut again) = (HashSet::new(), 0);
+        for row in others.rows.iter().take(sample) {
+            self.interrupt.tick()?;
+            let mut key = Vec::new();
+            for &&(_, other) in &equal {
+                encode_sort_key(std::slice::from_ref(row[other].loaded()?), &mut key);
+            }
+            again += usize::from(!seen.insert(key));
+        }
+        Ok(again < 16)
     }
 
     /// The different values that `rows` have for the columns of `table` in `equal`. `None` if there
@@ -419,6 +476,82 @@ mod tests {
             known(some.map(|i| row(i % 100, (i / 100 + i) % 100)).collect()),
             1
         );
+    }
+
+    #[test]
+    fn a_long_list_of_different_rows_is_not_collected() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE p (a INT8, b INT8, v INT8, w INT8, PRIMARY KEY (a, b)); CREATE INDEX ON p (v, w)",
+        )
+        .unwrap();
+        let table = s.load_table_cached("p").unwrap().unwrap();
+        let has_many = |columns: [usize; 2], count: i64, row: fn(i64) -> i64| {
+            let rows: Vec<Vec<Value>> = (0..count)
+                .map(|i| vec![Value::Int64(row(i) % 10), Value::Int64(row(i) / 10)])
+                .collect();
+            let others = OtherRows {
+                types: &[DataType::Int8, DataType::Int8],
+                rows: &rows,
+                equal: &[(columns[0], 0), (columns[1], 1)],
+            };
+            s.has_many_rows(&table, &others, 10_000).unwrap()
+        };
+        assert!(has_many([0, 1], 12_000, |i| i));
+        assert!(!has_many([0, 1], 10_000, |i| i));
+        // Two lookups for each row.
+        assert!(has_many([2, 3], 6_000, |i| i));
+        assert!(!has_many([2, 3], 5_000, |i| i));
+        // The same rows again and again, next to each other or not.
+        assert!(!has_many([0, 1], 100_000, |i| i / 20));
+        assert!(!has_many([0, 1], 100_000, |i| (i * i * 31 + i * 17) % 4_999));
+        assert!(!has_many([0, 1], 100_000, |i| i % 500));
+    }
+
+    /// Whatever the first rows of a list tell, the result is the same, and each table is read once.
+    #[test]
+    fn repeated_rows_of_a_list_only_change_how_the_table_is_read() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE p (a INT8, b INT8, PRIMARY KEY (a, b)); CREATE TABLE s (k INT8, n INT8);
+             INSERT INTO p SELECT i % 10, i / 10 FROM generate_series(0, 3999) i",
+        )
+        .unwrap();
+        let [p, list] = ["p", "s"].map(|t| s.load_table_cached(t).unwrap().unwrap().id);
+        for (rows, looks_up) in [
+            // All of them differ.
+            ("i", false),
+            // Sorted or grouped: each row comes 20 times in a row.
+            ("i / 20", true),
+            // All repeated rows are at the start, then too many others follow.
+            ("greatest(i, 1500)", false),
+            // They only come later. This could look up the keys, but does not know that.
+            ("least(i, 900)", false),
+        ] {
+            let fill = format!("INSERT INTO s SELECT i, {rows} FROM generate_series(0, 2999) i");
+            s.execute_sql(&format!("DELETE FROM s; {fill}")).unwrap();
+            let sql = |row: &str| {
+                format!(
+                    "SELECT a, b FROM p WHERE ({row}) IN (SELECT n % 10, n / 10 FROM s ORDER BY k)
+                     ORDER BY a, b"
+                )
+            };
+            let mut run = |sql: &str| {
+                subquery::READS.take();
+                let rows = s.execute_sql(sql).unwrap().pop().unwrap().rows;
+                (format!("{rows:?}"), rows.len(), subquery::READS.take().1)
+            };
+            let (want, count, _) = run(&sql("a + 0, b + 0"));
+            assert!(count > 100, "{rows}: {count}");
+            let (got, _, scanned) = run(&sql("a, b"));
+            assert_eq!(got, want, "{rows}");
+            let scans = |id: u32| scanned.iter().filter(|t| **t == id).count();
+            assert_eq!(
+                (scans(list), scans(p)),
+                (1, usize::from(!looks_up)),
+                "{rows}"
+            );
+        }
     }
 
     /// More pairs than a lookup may have combinations of separate lists.
