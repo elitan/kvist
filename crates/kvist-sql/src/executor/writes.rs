@@ -3,6 +3,7 @@
 use super::columns::RowRules;
 use super::triggers::RowChange;
 use super::*;
+use crate::foreign_keys::{Cascade, ChildRow, cascade};
 
 pub(super) type Row = Vec<Value>;
 
@@ -82,10 +83,15 @@ impl<'a> Writes<'a> {
         }
     }
 
-    pub fn apply(&mut self, ov: &mut OverlayView<'_>, step: Step, branch: &str) -> SqlResult<()> {
+    pub fn apply(
+        &mut self,
+        ov: &mut OverlayView<'_>,
+        step: Step,
+        session: &Session,
+    ) -> SqlResult<()> {
         match step {
-            Step::Insert { key, row } => self.insert(ov, key, row, branch),
-            Step::Update { key, old, new } => self.update(ov, &key, old, new, branch),
+            Step::Insert { key, row } => self.insert(ov, key, row, session),
+            Step::Update { key, old, new } => self.update(ov, &key, old, new, session),
         }
     }
 
@@ -95,11 +101,11 @@ impl<'a> Writes<'a> {
         ov: &mut OverlayView<'_>,
         key: Vec<u8>,
         row: Row,
-        branch: &str,
+        session: &Session,
     ) -> SqlResult<()> {
-        let mut step = WriteBatch::new(branch);
+        let mut step = WriteBatch::new(&session.branch);
         step.put(key.clone(), encode_row(&row));
-        insert_all_indexes(ov, &mut step, self.schema, &key, &row)?;
+        insert_all_indexes(session, ov, &mut step, self.schema, &key, &row)?;
         ov.apply_batch(&step);
         copy_ops(&step, &mut self.batch);
         self.affected += 1;
@@ -128,14 +134,14 @@ impl<'a> Writes<'a> {
         key: &[u8],
         mut values: Row,
         mut new: Row,
-        branch: &str,
+        session: &Session,
     ) -> SqlResult<()> {
         let schema = self.schema;
         let old = &values[..schema.columns.len()];
-        self.rules.apply(schema, Some(old), &mut new, branch)?;
-        validate_row(schema, &new, self.params, branch)?;
+        self.rules.apply(session, schema, Some(old), &mut new)?;
+        validate_row(session, schema, &new, self.params)?;
         let (batch, effects) = (&mut self.batch, &mut self.effects);
-        let new_key = replace_row(ov, batch, effects, schema, (key, old), &new, branch)?;
+        let new_key = replace_row(session, ov, batch, effects, schema, (key, old), &new)?;
         self.affected += 1;
         if let Some(returned) = &mut self.returned {
             returned.push([&new, &values[schema.columns.len()..]].concat());
@@ -169,14 +175,14 @@ impl<'a> Writes<'a> {
         ov: &mut OverlayView<'_>,
         key: Vec<u8>,
         mut values: Row,
-        branch: &str,
+        session: &Session,
     ) -> SqlResult<()> {
         if let Some(returned) = &mut self.returned {
             returned.push(values.clone());
         }
         values.truncate(self.schema.columns.len());
-        let mut step = WriteBatch::new(branch);
-        delete_all_indexes(ov, &mut step, self.schema, &key, &values)?;
+        let mut step = WriteBatch::new(&session.branch);
+        delete_all_indexes(session, ov, &mut step, self.schema, &key, &values)?;
         step.delete(key.clone());
         ov.apply_batch(&step);
         copy_ops(&step, &mut self.batch);
@@ -208,8 +214,8 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<Option<Step>> {
         let schema = writes.schema;
-        writes.rules.apply(schema, None, &mut row, &self.branch)?;
-        validate_row(schema, &row, writes.params, &self.branch)?;
+        writes.rules.apply(self, schema, None, &mut row)?;
+        validate_row(self, schema, &row, writes.params)?;
 
         // Compute row key (PK or implicit hidden rowid)
         let key = match primary_key_of(schema, &row) {
@@ -220,13 +226,19 @@ impl Session {
         // Detect PK or UNIQUE conflict
         let effects = &mut writes.effects;
         let conflict = match upsert {
-            Some(upsert) => {
-                find_conflict(ov, schema, &key, &row, effects, upsert.arbiter.as_ref())?
-            }
+            Some(upsert) => find_conflict(
+                self,
+                ov,
+                schema,
+                &key,
+                &row,
+                effects,
+                upsert.arbiter.as_ref(),
+            )?,
             None => None,
         };
         let Some(Conflict { row_key: key, .. }) = conflict else {
-            reject_conflict(ov, schema, &key, &row, effects)?;
+            reject_conflict(self, ov, schema, &key, &row, effects)?;
             return Ok(Some(Step::Insert { key, row }));
         };
         let Some(update) = upsert.and_then(|u| u.update.as_ref()) else {
@@ -266,15 +278,67 @@ impl Session {
         ov: &mut OverlayView<'_>,
         writes: &mut Writes<'_>,
     ) -> SqlResult<()> {
-        apply_parent_changes(
+        let changes = std::mem::take(&mut writes.changes);
+        let mut tables = InBatch {
+            session: self,
             ov,
-            &mut writes.batch,
-            &mut writes.effects,
-            writes.schema,
-            std::mem::take(&mut writes.changes),
-            &self.referencing_tables(),
-            (&self.branch, &self.interrupt),
-        )?;
+            batch: &mut writes.batch,
+            referencing: &self.referencing_tables(),
+        };
+        cascade(&mut tables, &mut writes.effects, writes.schema, changes)?;
         check_references(ov, &mut writes.effects, writes.schema, &writes.written)
+    }
+}
+
+/// Changes child tables in the batch of a statement.
+struct InBatch<'a, 'v> {
+    session: &'a Session,
+    ov: &'a mut OverlayView<'v>,
+    batch: &'a mut WriteBatch,
+    /// Finds the tables with a foreign key to a table.
+    referencing: &'a dyn Fn(&TableSchema) -> SqlResult<Vec<Arc<TableSchema>>>,
+}
+
+impl Cascade for InBatch<'_, '_> {
+    fn read(&self, f: &mut dyn FnMut(&dyn KvView) -> SqlResult<()>) -> SqlResult<()> {
+        f(&*self.ov)
+    }
+
+    fn children(&self, parent: &TableSchema) -> SqlResult<Vec<Arc<TableSchema>>> {
+        (self.referencing)(parent)
+    }
+
+    fn default_value(&self, table: &TableSchema, column: usize) -> SqlResult<Value> {
+        self.session.new_default(table, column, &[])
+    }
+
+    fn change(
+        &mut self,
+        child: &Arc<TableSchema>,
+        _: &[usize],
+        rows: Vec<ChildRow>,
+        effects: &mut Effects,
+    ) -> SqlResult<Vec<(Vec<u8>, ParentChange)>> {
+        let session = self.session;
+        let mut changes = Vec::with_capacity(rows.len());
+        for ChildRow { key, old, new } in rows {
+            session.interrupt.tick()?;
+            let Some(mut new) = new else {
+                let mut step = WriteBatch::new(&session.branch);
+                delete_all_indexes(session, self.ov, &mut step, child, &key, &old)?;
+                step.delete(key.clone());
+                self.ov.apply_batch(&step);
+                copy_ops(&step, self.batch);
+                changes.push((key, ParentChange { old, new: None }));
+                continue;
+            };
+            compute_generated(session, child, [&mut new])?;
+            validate_row(session, child, &new, &[])?;
+            let row = (&key[..], &old[..]);
+            let key = replace_row(session, self.ov, self.batch, effects, child, row, &new)?;
+            let new = Some(new);
+            changes.push((key, ParentChange { old, new }));
+        }
+        Ok(changes)
     }
 }

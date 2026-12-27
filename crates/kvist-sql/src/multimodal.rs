@@ -132,6 +132,16 @@ pub fn gin_index_prefix(table_id: u32, index_id: u32) -> Vec<u8> {
     k
 }
 
+/// Split the row key off a GIN index entry (JSON token, lexeme, or trigram).
+pub fn gin_entry_row_key(entry: &[u8]) -> Option<&[u8]> {
+    let rest = entry.get(9..)?;
+    if rest.first() == Some(&0xff) {
+        return rest.get(5..);
+    }
+    let end = rest.iter().position(|b| *b == 0x00)?;
+    Some(&rest[end + 1..])
+}
+
 fn gin_token_prefix(table_id: u32, index_id: u32, token: &str) -> Vec<u8> {
     let mut k = Vec::with_capacity(10 + token.len());
     k.push(PREFIX_GIN);

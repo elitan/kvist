@@ -161,7 +161,7 @@ fn foreign_keys_must_reference_a_unique_key() {
         ("REFERENCES nope", "42P01"),
         ("REFERENCES p (other)", "42830"),
         ("REFERENCES p (missing)", "42703"),
-        ("REFERENCES p ON DELETE SET DEFAULT", "0A000"),
+        ("REFERENCES p ON UPDATE SET NULL (p)", "0A000"),
         // Without a column list this is the primary key, whatever its name.
         ("REFERENCES p", "ok"),
     ] {

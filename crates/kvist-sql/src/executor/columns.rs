@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::eval::pg_quote_ident;
-use crate::typing::{NoFunctions, TypeEnv, resolve_assigned};
+use crate::typing::resolve_assigned;
 
 /// What applies to new rows of a table before their constraints do.
 pub(super) struct RowRules {
@@ -100,6 +100,25 @@ impl Session {
         })
     }
 
+    /// The generated columns of a table, with the conversions in their expressions spelled out.
+    fn generated_columns(&self, schema: &TableSchema) -> SqlResult<Vec<(usize, Expr)>> {
+        if schema.columns.iter().all(|c| c.generated_expr.is_none()) {
+            return Ok(Vec::new());
+        }
+        let (names, types) = (column_bindings(schema, &schema.name), column_types(schema));
+        self.with_types(&names, &types, &CteMap::new(), |env| {
+            let mut out = Vec::new();
+            for (i, col) in schema.columns.iter().enumerate() {
+                if let Some(expr) = &col.generated_expr {
+                    let mut expr = expr.clone();
+                    resolve_assigned(&mut expr, env, &col.data_type, &col.name)?;
+                    out.push((i, expr));
+                }
+            }
+            Ok(out)
+        })
+    }
+
     pub(super) fn row_rules(&self, schema: &TableSchema) -> SqlResult<RowRules> {
         let mut enums = Vec::new();
         for (i, col) in schema.columns.iter().enumerate() {
@@ -111,7 +130,7 @@ impl Session {
         }
         Ok(RowRules {
             enums,
-            generated: generated_columns(schema)?,
+            generated: self.generated_columns(schema)?,
         })
     }
 }
@@ -132,52 +151,25 @@ impl RowRules {
     /// Check the values in `row` that differ from `old`, and compute the generated ones.
     pub(super) fn apply(
         &self,
+        session: &Session,
         schema: &TableSchema,
         old: Option<&[Value]>,
         row: &mut [Value],
-        branch: &str,
     ) -> SqlResult<()> {
         for (c, ty) in &self.enums {
             if old.is_none_or(|old| old[*c] != row[*c]) {
                 check_label(ty, &row[*c])?;
             }
         }
-        compute(schema, &self.generated, row, branch)
+        compute(session, schema, &self.generated, row)
     }
-}
-
-/// The generated columns of a table, with the conversions in their expressions spelled out.
-fn generated_columns(schema: &TableSchema) -> SqlResult<Vec<(usize, Expr)>> {
-    if schema.columns.iter().all(|c| c.generated_expr.is_none()) {
-        return Ok(Vec::new());
-    }
-    let (names, types) = (column_bindings(schema, &schema.name), column_types(schema));
-    let params = RefCell::default();
-    let env = TypeEnv {
-        names: &names,
-        types: &types,
-        outer: &[],
-        parent: None,
-        params: &params,
-        subquery: &|_, _| Vec::new(),
-        functions: &NoFunctions,
-    };
-    let mut out = Vec::new();
-    for (i, col) in schema.columns.iter().enumerate() {
-        if let Some(expr) = &col.generated_expr {
-            let mut expr = expr.clone();
-            resolve_assigned(&mut expr, &env, &col.data_type, &col.name)?;
-            out.push((i, expr));
-        }
-    }
-    Ok(out)
 }
 
 fn compute(
+    session: &Session,
     schema: &TableSchema,
     generated: &[(usize, Expr)],
     row: &mut [Value],
-    branch: &str,
 ) -> SqlResult<()> {
     if generated.is_empty() {
         return Ok(());
@@ -189,32 +181,34 @@ fn compute(
             values: row,
             types: &types,
             params: &[],
-            active_branch: branch,
+            active_branch: &session.branch,
             outer: &[],
         };
         // They can't refer to each other, so the order does not matter.
-        let value = eval_expr(expr, &env)?;
+        let value = session.eval_table_expr(expr, &env)?;
         row[*i] = coerce_column_value(value, &schema.columns[*i])?;
     }
     Ok(())
 }
 
 /// Bring the generated columns of rows up to date.
-pub(crate) fn compute_generated<'a>(
+pub(super) fn compute_generated<'a>(
+    session: &Session,
     schema: &TableSchema,
     rows: impl IntoIterator<Item = &'a mut Vec<Value>>,
-    branch: &str,
 ) -> SqlResult<()> {
-    let generated = generated_columns(schema)?;
+    let generated = session.generated_columns(schema)?;
     if generated.is_empty() {
         return Ok(());
     }
-    (rows.into_iter()).try_for_each(|row| compute(schema, &generated, row, branch))
+    (rows.into_iter()).try_for_each(|row| compute(session, schema, &generated, row))
 }
 
-/// The first function in `expr` whose result can change, or depends on settings.
+/// The first built-in function in `expr` whose result can change, or depends on settings.
 pub(super) fn find_mutable_call(expr: &Expr) -> Option<String> {
-    if let Expr::Function { name, args, .. } = expr {
+    if let Expr::Function { name, args, .. } = expr
+        && is_builtin(name)
+    {
         let name = name.to_ascii_lowercase();
         let is_mutable = matches!(
             name.as_str(),

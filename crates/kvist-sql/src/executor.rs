@@ -24,13 +24,13 @@ use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
 use crate::ctid::{CtidUse, query_uses_ctid, statement_uses_ctid};
 use crate::error::{SqlError, SqlResult, describe_key};
 use crate::eval::{OuterRow, RowEnv, WasRead, count_volatile_call, eval_expr, pin_now_us};
-use crate::foreign_keys::{ParentChange, apply_parent_changes, check_references};
+use crate::foreign_keys::{ParentChange, check_references};
 use crate::interrupt::{ClientWait, Interrupt, Locker, parse_duration_ms};
 use crate::key_lookup::{FEW_LOOKUPS, FEW_PENDING_WRITES, rough_size};
 use crate::multimodal::{
     HnswSearch, VectorMetric, add_fts_changes, fts_bm25_search, fts_delete_doc, fts_docs_of_totals,
-    fts_index_prefix, fts_insert_doc, gin_delete_doc, gin_delete_lexemes, gin_index_prefix,
-    gin_insert_doc, gin_insert_lexemes, gin_search_contains, gin_search_trigrams,
+    fts_index_prefix, fts_insert_doc, gin_delete_doc, gin_delete_lexemes, gin_entry_row_key,
+    gin_index_prefix, gin_insert_doc, gin_insert_lexemes, gin_search_contains, gin_search_trigrams,
     gin_search_tsquery, hnsw_delete, hnsw_index_prefix, hnsw_insert, hnsw_search_width,
     trigram_keys,
 };
@@ -38,8 +38,8 @@ use crate::numeric::PgNumeric;
 use crate::parser::{VARIADIC_ARG, argument_value, base_name, call, parse_sql};
 use crate::pg_catalog::resolve_virtual_table;
 use crate::planner::{
-    BoundExpr, Planning, ScanPlan, extract_col_for_scan, format_explain_query, gives_text_vector,
-    plan_table_scan,
+    BoundExpr, ExplainTables, Planning, ScanPlan, extract_col_for_scan, format_explain_query,
+    gives_text_vector, plan_table_scan, same_index_expr,
 };
 use crate::plpgsql::{Budget, TriggerEvent};
 use crate::trgm;
@@ -81,8 +81,7 @@ mod triggers;
 mod windows;
 mod writes;
 
-pub(crate) use columns::compute_generated;
-use columns::find_mutable_call;
+use columns::{compute_generated, find_mutable_call};
 pub use copy::{CopyIn, CopyOut};
 use describe::{series_name, settle_types, unnest_names, values_types};
 pub(crate) use enums::enum_call_argument;
@@ -3698,7 +3697,7 @@ impl Session {
             Some(_) if is_view(schema) => {
                 return Err(SqlError::feature_not_supported("ON CONFLICT on a view"));
             }
-            Some(oc) => Arbiter::find(schema, oc)?,
+            Some(oc) => Arbiter::find(self, schema, oc)?,
             None => None,
         };
         let table = ins.alias.as_deref().unwrap_or(&schema.name);
@@ -3766,7 +3765,7 @@ impl Session {
                     false => fill(self, ri, raw)?,
                 };
                 if let Some(step) = self.prepare_insert(&ov, &mut writes, upsert, row, ctes)? {
-                    writes.apply(&mut ov, step, &branch)?;
+                    writes.apply(&mut ov, step, self)?;
                 }
             }
             self.inserting.set(None);
@@ -3834,6 +3833,20 @@ impl Session {
         }
     }
 
+    /// A new value for a column that is set to its default.
+    fn new_default(
+        &self,
+        schema: &TableSchema,
+        column: usize,
+        params: &[Value],
+    ) -> SqlResult<Value> {
+        let col = &schema.columns[column];
+        match self.default_sequence(schema, column)? {
+            Some(seq) => coerce_column_value(Value::Int64(self.next_value(&seq)?), col),
+            None => self.default_value(col, params),
+        }
+    }
+
     /// `old` with the assignments of `SET` applied.
     fn assign(
         &self,
@@ -3848,13 +3861,12 @@ impl Session {
             let cidx = schema
                 .col_index(name)
                 .ok_or_else(|| SqlError::undefined_column_of(&schema.name, name))?;
-            let col = &schema.columns[cidx];
-            row[cidx] = if !matches!(expr, Expr::Default) {
-                coerce_column_value(self.eval_expr_full(expr, env, ctes)?, col)?
-            } else if let Some(seq) = self.default_sequence(schema, cidx)? {
-                coerce_column_value(Value::Int64(self.next_value(&seq)?), col)?
-            } else {
-                self.default_value(col, env.params)?
+            row[cidx] = match expr {
+                Expr::Default => self.new_default(schema, cidx, env.params)?,
+                _ => {
+                    let value = self.eval_expr_full(expr, env, ctes)?;
+                    coerce_column_value(value, &schema.columns[cidx])?
+                }
             };
         }
         Ok(row)
@@ -4168,7 +4180,7 @@ impl Session {
                     Some(row) => row,
                     None => new_row(self, &values)?,
                 };
-                writes.update(&mut ov, &key, values, new_row, &branch)?;
+                writes.update(&mut ov, &key, values, new_row, self)?;
             }
             if !self.cascades_to_triggers(&writes)? {
                 self.follow_keys(&mut ov, &mut writes)?;
@@ -4236,7 +4248,7 @@ impl Session {
             let mut ov = OverlayView::new(&base);
             for (key, values) in rows {
                 self.interrupt.tick()?;
-                writes.delete(&mut ov, key, values, &branch)?;
+                writes.delete(&mut ov, key, values, self)?;
             }
             if !self.cascades_to_triggers(&writes)? {
                 self.follow_keys(&mut ov, &mut writes)?;
@@ -4329,6 +4341,11 @@ impl Session {
             None => None,
         };
         let where_clause = where_clause.as_deref();
+        // Only for index planning on this table alone: joined tables have columns whose types
+        // `condition_for_indexes` cannot see, so row evaluation must keep `where_clause`.
+        let scan_where = where_clause
+            .filter(|_| others.is_none() && !self.has_positional_ctid(schema, table))
+            .map(|condition| self.condition_for_indexes((schema, table), condition));
 
         let before = self.overlay_before();
         let mut base = self.base_view()?;
@@ -4341,9 +4358,7 @@ impl Session {
                 &base,
                 schema,
                 alias,
-                // The planner only knows about conditions on this table.
-                where_clause
-                    .filter(|_| others.is_none() && !self.has_positional_ctid(schema, table)),
+                scan_where.as_deref(),
                 &[],
                 None,
                 params,
@@ -6683,6 +6698,8 @@ impl Session {
             Some(wc) => Some(self.resolve_condition(wc, "WHERE", &names, &types, ctes)?),
             None => None,
         };
+        let where_clause = (where_clause.as_deref())
+            .map(|condition| self.condition_for_indexes((tbl, qual), condition));
         let where_clause = where_clause.as_deref();
         // Bind outer-row column values (for correlated subqueries / LATERAL) into literals
         // so `plan_table_scan` can use PK/secondary indexes instead of O(N*M) SeqScans.
@@ -7217,6 +7234,15 @@ impl Session {
         Ok(true)
     }
 
+    /// The value of an expression that belongs to a table, for one of its rows.
+    #[inline(never)]
+    fn eval_table_expr(&self, expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
+        match functions::has_user_call(expr) {
+            true => self.eval_expr_full(expr, env, &CteMap::new()),
+            false => eval_expr(expr, env),
+        }
+    }
+
     fn eval_expr_full(&self, expr: &Expr, env: &RowEnv<'_>, ctes: &CteMap) -> SqlResult<Value> {
         match expr {
             Expr::Subquery(sq) => {
@@ -7310,9 +7336,12 @@ impl Session {
                 };
                 crate::eval::eval_any_all(*op, *all, lv, rv)
             }
-            Expr::Function { name, args, .. } if !is_builtin(name) => {
-                self.call_function(name, args, env, ctes)
-            }
+            Expr::Function {
+                name,
+                function_id,
+                args,
+                ..
+            } if !is_builtin(name) => self.call_function(name, *function_id, args, env, ctes),
             Expr::Function { name, args, .. } if name == "__kvist_array_subquery" => {
                 if let Some(Expr::Subquery(sq)) = args.first() {
                     self.exec_array_subquery(sq, env, ctes)
@@ -7832,6 +7861,7 @@ impl Session {
                 }
                 let rewritten = Expr::Function {
                     name: name.clone(),
+                    function_id: None,
                     args: eval_args,
                     distinct: false,
                     over: None,
@@ -8080,6 +8110,7 @@ impl Session {
             _ => eval_expr(
                 &Expr::Function {
                     name: name.to_string(),
+                    function_id: None,
                     args: args.to_vec(),
                     distinct: false,
                     over: None,
@@ -8627,7 +8658,18 @@ impl Session {
                     .into_iter()
                     .map(|t| (t.name.to_ascii_lowercase(), t))
                     .collect();
-                let table = |name: &str| tables.get(&name.to_ascii_lowercase()).cloned();
+                let tables = ExplainTables {
+                    find: &|name| tables.get(&name.to_ascii_lowercase()).cloned(),
+                    condition: &|table, name, condition| {
+                        let names = column_bindings(table, name);
+                        let types = column_types(table);
+                        let resolved = self
+                            .resolve_condition(condition, "WHERE", &names, &types, &CteMap::new())
+                            .ok();
+                        let condition = resolved.as_deref().unwrap_or(condition);
+                        (self.condition_for_indexes((table, name), condition)).into_owned()
+                    },
+                };
                 let env = RowEnv::empty(params, &self.branch);
                 self.with_view(|view| {
                     let planning = Planning {
@@ -8636,7 +8678,7 @@ impl Session {
                         interrupt: &self.interrupt,
                         max_lookup_cost: u64::MAX,
                     };
-                    format_explain_query(q, &table, &planning)
+                    format_explain_query(q, &tables, &planning)
                 })?
             }
             other => vec![format!("Execute {:?}", std::mem::discriminant(other))],
@@ -8746,8 +8788,8 @@ fn run_table_scan(
                 .iter()
                 .find(|i| i.id == index_id)
                 .expect("planned index exists");
-            let col = &schema.columns[idx.columns[0]];
-            let (val, true) = key_bound(eval_expr(&key_expr, &env)?, &col.data_type)? else {
+            let data_type = idx.leading_type(schema).expect("planned index has a type");
+            let (val, true) = key_bound(eval_expr(&key_expr, &env)?, data_type)? else {
                 return Ok(Vec::new());
             };
             // Nothing equals NULL.
@@ -8763,7 +8805,7 @@ fn run_table_scan(
             let mut out = Vec::with_capacity(hits.len());
             for (ik, _) in hits {
                 interrupt.tick()?;
-                let rk = index_entry_row_key(&ik, idx.columns.len())?.to_vec();
+                let rk = index_entry_row_key(&ik, idx.key_len())?.to_vec();
                 if let Some(rv) = view.kv_get(&rk)? {
                     out.push((rk, rows.decode(&rv)?));
                 }
@@ -9200,18 +9242,18 @@ fn insert_columns(schema: &TableSchema, names: &[String]) -> SqlResult<Vec<usize
 }
 
 /// Check `NOT NULL` and `CHECK`. Foreign keys are checked at the end of the statement.
-pub(crate) fn validate_row(
+fn validate_row(
+    session: &Session,
     schema: &TableSchema,
     row: &[Value],
     params: &[Value],
-    branch: &str,
 ) -> SqlResult<()> {
     for (i, col) in schema.columns.iter().enumerate() {
         if !col.nullable && row[i].is_null() {
             return Err(SqlError::not_null_violation(schema, &col.name, row));
         }
     }
-    match failed_check(schema, &schema.check_constraints, row, params, branch)? {
+    match failed_check(session, schema, &schema.check_constraints, row, params)? {
         None => Ok(()),
         Some(first) => {
             // PostgreSQL checks them in the order of their names.
@@ -9219,7 +9261,7 @@ pub(crate) fn validate_row(
             for (i, check) in schema.check_constraints.iter().enumerate().skip(first + 1) {
                 let other = schema.check_constraint_name(i);
                 let check = std::slice::from_ref(check);
-                if other < name && failed_check(schema, check, row, params, branch)?.is_some() {
+                if other < name && failed_check(session, schema, check, row, params)?.is_some() {
                     name = other;
                 }
             }
@@ -9230,26 +9272,27 @@ pub(crate) fn validate_row(
 
 /// Position of the first of `checks` that `row` violates.
 fn failed_check(
+    session: &Session,
     schema: &TableSchema,
     checks: &[Expr],
     row: &[Value],
     params: &[Value],
-    branch: &str,
 ) -> SqlResult<Option<usize>> {
     if checks.is_empty() {
         return Ok(None);
     }
     let names = column_bindings(schema, &schema.name);
+    let types = column_types(schema);
     let env = RowEnv {
         col_names: &names,
         values: row,
-        types: &column_types(schema),
+        types: &types,
         params,
-        active_branch: branch,
+        active_branch: &session.branch,
         outer: &[],
     };
     for (i, chk) in checks.iter().enumerate() {
-        if eval_expr(chk, &env)?.as_bool()? == Some(false) {
+        if session.eval_table_expr(chk, &env)?.as_bool()? == Some(false) {
             return Ok(Some(i));
         }
     }
@@ -9282,7 +9325,7 @@ struct Arbiter {
 
 impl Arbiter {
     /// `None` means any unique key.
-    fn find(schema: &TableSchema, oc: &OnConflict) -> SqlResult<Option<Self>> {
+    fn find(session: &Session, schema: &TableSchema, oc: &OnConflict) -> SqlResult<Option<Self>> {
         let unique =
             || (schema.indexes.iter()).filter(|i| i.unique && i.method == IndexMethod::BTree);
         if let Some(name) = &oc.constraint_name {
@@ -9315,10 +9358,19 @@ impl Arbiter {
         )?;
         cols.sort_unstable();
         cols.dedup();
+        let target_where = oc
+            .target_where
+            .as_ref()
+            .map(|pred| {
+                let mut pred = pred.clone();
+                session.qualify_functions((schema, &schema.name), &mut pred)?;
+                Ok::<_, SqlError>(pred)
+            })
+            .transpose()?;
         // A partial index only counts if the target names the same rows.
-        let covers = |i: &IndexSchema| match (&i.where_clause, &oc.target_where) {
+        let covers = |i: &IndexSchema| match (&i.where_clause, &target_where) {
             (None, _) => true,
-            (Some(a), Some(b)) => format_expr_sql(a) == format_expr_sql(b),
+            (Some(a), Some(b)) => same_index_expr(b, a, schema, None),
             (Some(_), None) => false,
         };
         let found = Self {
@@ -9518,12 +9570,14 @@ fn bind_outer_refs<'a>(
             numeric_precision,
             numeric_scale,
             type_name,
+            implicit,
         } => Expr::Cast {
             expr: bind(inner),
             data_type: data_type.clone(),
             numeric_precision: *numeric_precision,
             numeric_scale: *numeric_scale,
             type_name: type_name.clone(),
+            implicit: *implicit,
         },
         Expr::Between {
             expr: e,
@@ -9541,7 +9595,12 @@ fn bind_outer_refs<'a>(
 }
 
 /// Evaluate an index expression or predicate.
-fn eval_on_row(schema: &TableSchema, expr: &Expr, row: &[Value]) -> SqlResult<Value> {
+fn eval_on_row(
+    session: &Session,
+    schema: &TableSchema,
+    expr: &Expr,
+    row: &[Value],
+) -> SqlResult<Value> {
     let env = RowEnv {
         col_names: &column_bindings(schema, &schema.name),
         values: row,
@@ -9550,42 +9609,58 @@ fn eval_on_row(schema: &TableSchema, expr: &Expr, row: &[Value]) -> SqlResult<Va
         active_branch: "",
         outer: &[],
     };
-    eval_expr(expr, &env)
+    session.eval_table_expr(expr, &env)
 }
 
 /// False if a partial index leaves out `row`.
-fn index_matches_where(schema: &TableSchema, idx: &IndexSchema, row: &[Value]) -> SqlResult<bool> {
+fn index_matches_where(
+    session: &Session,
+    schema: &TableSchema,
+    idx: &IndexSchema,
+    row: &[Value],
+) -> SqlResult<bool> {
     match &idx.where_clause {
-        Some(pred) => Ok(eval_on_row(schema, pred, row)?.as_bool()? == Some(true)),
+        Some(pred) => Ok(eval_on_row(session, schema, pred, row)?.as_bool()? == Some(true)),
         None => Ok(true),
     }
 }
 
 fn eval_index_values(
+    session: &Session,
     schema: &TableSchema,
     idx: &IndexSchema,
     row: &[Value],
 ) -> SqlResult<Vec<Value>> {
     if idx.is_expression_index() {
-        return (idx.expressions.iter())
-            .map(|e| eval_on_row(schema, e, row))
+        return (idx.expressions.iter().enumerate())
+            .map(|(i, e)| {
+                let value = eval_on_row(session, schema, e, row)?;
+                match idx.expression_types.get(i) {
+                    // As a lookup converts what it looks for.
+                    Some(Some(t)) => Ok(key_bound(value, t)?.0),
+                    _ => Ok(value),
+                }
+            })
             .collect();
     }
     Ok(idx.columns.iter().map(|&i| row[i].clone()).collect())
 }
 
 /// Lookup prefix for `row` in a unique index, or `None` if the index does not constrain it.
-pub(crate) fn unique_prefix(
+fn unique_prefix(
+    session: &Session,
     schema: &TableSchema,
     idx: &IndexSchema,
     row: &[Value],
 ) -> SqlResult<Option<Vec<u8>>> {
-    if !idx.unique || idx.method != IndexMethod::BTree || !index_matches_where(schema, idx, row)? {
+    if !idx.unique
+        || idx.method != IndexMethod::BTree
+        || !index_matches_where(session, schema, idx, row)?
+    {
         return Ok(None);
     }
-    let ivals = eval_index_values(schema, idx, row)?;
-    // Postgres semantics: NULLs are distinct in UNIQUE indexes
-    if ivals.iter().any(|v| v.is_null()) {
+    let ivals = eval_index_values(session, schema, idx, row)?;
+    if !idx.nulls_not_distinct && ivals.iter().any(Value::is_null) {
         return Ok(None);
     }
     Ok(Some(encode_index_lookup_prefix(schema.id, idx.id, &ivals)))
@@ -9600,7 +9675,9 @@ struct Conflict {
 
 /// Look for a row that `row` collides with, on the unique keys in `only` or on any. Records the
 /// checked unique values in `effects`, so a concurrent insert of the same value is caught at commit.
+#[allow(clippy::too_many_arguments)]
 fn find_conflict(
+    session: &Session,
     view: &dyn KvView,
     schema: &TableSchema,
     row_key: &[u8],
@@ -9619,15 +9696,18 @@ fn find_conflict(
     }
     let checked = |i: &&IndexSchema| only.is_none_or(|o| o.indexes.contains(&i.id));
     for idx in schema.indexes.iter().filter(checked) {
-        let Some(pref) = unique_prefix(schema, idx, row)? else {
+        let Some(pref) = unique_prefix(session, schema, idx, row)? else {
             continue;
         };
         let hits = view.kv_scan_prefix(&pref)?;
-        if let Some((ik, _)) = hits.first() {
-            return Ok(Some(Conflict {
-                row_key: index_entry_row_key(ik, idx.key_len())?.to_vec(),
-                index: Some(idx.id),
-            }));
+        for (ik, _) in hits {
+            let hit_rk = index_entry_row_key(&ik, idx.key_len())?;
+            if view.kv_get(hit_rk)?.is_some() {
+                return Ok(Some(Conflict {
+                    row_key: hit_rk.to_vec(),
+                    index: Some(idx.id),
+                }));
+            }
         }
         effects.unique.push(pref);
     }
@@ -9635,19 +9715,21 @@ fn find_conflict(
 }
 
 fn reject_conflict(
+    session: &Session,
     view: &dyn KvView,
     schema: &TableSchema,
     row_key: &[u8],
     row: &[Value],
     effects: &mut Effects,
 ) -> SqlResult<()> {
-    let Some(found) = find_conflict(view, schema, row_key, row, effects, None)? else {
+    let Some(found) = find_conflict(session, view, schema, row_key, row, effects, None)? else {
         return Ok(());
     };
     let index = (schema.indexes.iter()).find(|i| Some(i.id) == found.index);
     Err(match index {
         Some(idx) => {
-            SqlError::duplicate_key(schema, &idx.name, &describe_index_key(schema, idx, row)?)
+            let key = describe_index_key(session, schema, idx, row)?;
+            SqlError::duplicate_key(schema, &idx.name, &key)
         }
         None => SqlError::duplicate_key(
             schema,
@@ -9658,39 +9740,47 @@ fn reject_conflict(
 }
 
 /// `(a, lower(b))=(1, x)`
-fn describe_index_key(schema: &TableSchema, idx: &IndexSchema, row: &[Value]) -> SqlResult<String> {
+fn describe_index_key(
+    session: &Session,
+    schema: &TableSchema,
+    idx: &IndexSchema,
+    row: &[Value],
+) -> SqlResult<String> {
     if !idx.is_expression_index() {
         return Ok(describe_key(schema, &idx.columns, row, true));
     }
     let names: Vec<_> = idx.expressions.iter().map(format_expr_sql).collect();
-    let values: Vec<_> = (eval_index_values(schema, idx, row)?.iter())
-        .map(Value::to_pg_text)
+    let values: Vec<_> = (eval_index_values(session, schema, idx, row)?.iter())
+        .map(|v| match v {
+            Value::Null => "null".to_string(),
+            v => v.to_pg_text(),
+        })
         .collect();
     Ok(format!("({})=({})", names.join(", "), values.join(", ")))
 }
 
 /// Replace a row, moving it if its primary key changed. Returns its new key.
-pub(crate) fn replace_row(
+fn replace_row(
+    session: &Session,
     ov: &mut OverlayView<'_>,
     total_wb: &mut WriteBatch,
     effects: &mut Effects,
     schema: &TableSchema,
     (old_rk, old_row): (&[u8], &[Value]),
     new_row: &[Value],
-    branch: &str,
 ) -> SqlResult<Vec<u8>> {
     let new_rk = primary_key_of(schema, new_row).unwrap_or_else(|| old_rk.to_vec());
     if new_rk != old_rk || !schema.indexes.is_empty() {
-        let mut step = WriteBatch::new(branch);
-        delete_all_indexes(ov, &mut step, schema, old_rk, old_row)?;
+        let mut step = WriteBatch::new(&session.branch);
+        delete_all_indexes(session, ov, &mut step, schema, old_rk, old_row)?;
         step.delete(old_rk);
         ov.apply_batch(&step);
         copy_ops(&step, total_wb);
-        reject_conflict(ov, schema, &new_rk, new_row, effects)?;
+        reject_conflict(session, ov, schema, &new_rk, new_row, effects)?;
     }
-    let mut step = WriteBatch::new(branch);
+    let mut step = WriteBatch::new(&session.branch);
     step.put(new_rk.clone(), encode_row(new_row));
-    insert_all_indexes(ov, &mut step, schema, &new_rk, new_row)?;
+    insert_all_indexes(session, ov, &mut step, schema, &new_rk, new_row)?;
     ov.apply_batch(&step);
     copy_ops(&step, total_wb);
     Ok(new_rk)
@@ -9716,7 +9806,8 @@ pub(crate) fn delete_index_entries(
     Ok(())
 }
 
-pub(crate) fn insert_all_indexes(
+fn insert_all_indexes(
+    session: &Session,
     view: &dyn KvView,
     wb: &mut WriteBatch,
     schema: &TableSchema,
@@ -9724,12 +9815,13 @@ pub(crate) fn insert_all_indexes(
     row: &[Value],
 ) -> SqlResult<()> {
     for idx in &schema.indexes {
-        insert_single_index_entry(view, wb, schema, idx, row_key, row)?;
+        insert_single_index_entry(session, view, wb, schema, idx, row_key, row)?;
     }
     Ok(())
 }
 
-pub(crate) fn insert_single_index_entry(
+fn insert_single_index_entry(
+    session: &Session,
     view: &dyn KvView,
     wb: &mut WriteBatch,
     schema: &TableSchema,
@@ -9737,24 +9829,26 @@ pub(crate) fn insert_single_index_entry(
     row_key: &[u8],
     row: &[Value],
 ) -> SqlResult<()> {
-    if !index_matches_where(schema, idx, row)? {
+    if !index_matches_where(session, schema, idx, row)? {
         return Ok(());
     }
     let table_id = schema.id;
     match idx.method {
         IndexMethod::BTree => {
-            let ivals = eval_index_values(schema, idx, row)?;
+            let ivals = eval_index_values(session, schema, idx, row)?;
             let ik = encode_index_key(table_id, idx.id, &ivals, row_key);
             wb.put(ik, Vec::new());
         }
         IndexMethod::Gin => {
-            for key in row_trigram_keys(schema, idx, row_key, row)? {
+            for key in row_trigram_keys(session, schema, idx, row_key, row)? {
                 wb.put(key, Vec::new());
             }
             if idx.starts_with_trigrams() {
                 // That is all.
             } else if schema.is_text_index(idx) {
-                if let Some(Value::TsVector(v)) = eval_index_values(schema, idx, row)?.first() {
+                if let Some(Value::TsVector(v)) =
+                    eval_index_values(session, schema, idx, row)?.first()
+                {
                     gin_insert_lexemes(wb, table_id, idx.id, row_key, v);
                 }
             } else if let Some(&cidx) = idx.columns.first()
@@ -9785,6 +9879,7 @@ pub(crate) fn insert_single_index_entry(
 
 /// The entries of a row in an index with trigrams.
 fn row_trigram_keys(
+    session: &Session,
     schema: &TableSchema,
     idx: &IndexSchema,
     row_key: &[u8],
@@ -9794,7 +9889,7 @@ fn row_trigram_keys(
     for &position in &idx.trigram_keys {
         let at = usize::from(position);
         let value = match (idx.expressions.get(at), idx.columns.get(at)) {
-            (Some(e), _) => &eval_on_row(schema, e, row)?,
+            (Some(e), _) => &eval_on_row(session, schema, e, row)?,
             (None, Some(&c)) => &row[c],
             (None, None) => continue,
         };
@@ -9805,7 +9900,57 @@ fn row_trigram_keys(
     Ok(keys)
 }
 
-pub(crate) fn delete_all_indexes(
+fn idx_has_user_call(idx: &IndexSchema) -> bool {
+    idx.expressions
+        .iter()
+        .chain(&idx.where_clause)
+        .any(functions::has_user_call)
+}
+
+fn is_fatal_delete_error(session: &Session, e: &SqlError) -> bool {
+    session.interrupt.check().is_err() || matches!(e, SqlError::Store(_))
+}
+
+/// Remove every entry of `row_key` from `idx` by scanning it, for when a user function changed
+/// (`CREATE OR REPLACE`) or broke (`DROP FUNCTION` of a callee) after the row was indexed.
+#[inline(never)]
+fn delete_row_from_index(
+    session: &Session,
+    view: &dyn KvView,
+    wb: &mut WriteBatch,
+    schema: &TableSchema,
+    idx: &IndexSchema,
+    row_key: &[u8],
+) -> SqlResult<()> {
+    match idx.method {
+        IndexMethod::BTree => {
+            let prefix = index_prefix(schema.id, idx.id);
+            for (k, _) in view.kv_scan_prefix(&prefix)? {
+                session.interrupt.tick()?;
+                if index_entry_row_key(&k, idx.key_len()).ok() == Some(row_key) {
+                    wb.delete(k);
+                }
+            }
+        }
+        IndexMethod::Gin => {
+            let prefix = gin_index_prefix(schema.id, idx.id);
+            for (k, _) in view.kv_scan_prefix(&prefix)? {
+                session.interrupt.tick()?;
+                if gin_entry_row_key(&k) == Some(row_key) {
+                    wb.delete(k);
+                }
+            }
+        }
+        IndexMethod::Hnsw => {
+            hnsw_delete(view, wb, schema.id, idx.id, row_key)?;
+        }
+        IndexMethod::Bm25 | IndexMethod::Gist => {}
+    }
+    Ok(())
+}
+
+fn delete_all_indexes(
+    session: &Session,
     view: &dyn KvView,
     wb: &mut WriteBatch,
     schema: &TableSchema,
@@ -9813,24 +9958,52 @@ pub(crate) fn delete_all_indexes(
     old_row: &[Value],
 ) -> SqlResult<()> {
     for idx in &schema.indexes {
-        if !index_matches_where(schema, idx, old_row)? {
-            continue;
+        let has_udf = idx_has_user_call(idx);
+        match index_matches_where(session, schema, idx, old_row) {
+            Ok(false) => {
+                if idx
+                    .where_clause
+                    .as_ref()
+                    .is_some_and(functions::has_user_call)
+                {
+                    delete_row_from_index(session, view, wb, schema, idx, row_key)?;
+                }
+                continue;
+            }
+            Err(e) if has_udf && !is_fatal_delete_error(session, &e) => {
+                delete_row_from_index(session, view, wb, schema, idx, row_key)?;
+                continue;
+            }
+            Err(e) => return Err(e),
+            Ok(true) => {}
         }
         match idx.method {
-            IndexMethod::BTree => {
-                let ivals = eval_index_values(schema, idx, old_row)?;
-                let ik = encode_index_key(schema.id, idx.id, &ivals, row_key);
-                wb.delete(ik);
+            IndexMethod::BTree => match eval_index_values(session, schema, idx, old_row) {
+                Ok(ivals) => {
+                    let ik = encode_index_key(schema.id, idx.id, &ivals, row_key);
+                    if has_udf && view.kv_get(&ik)?.is_none() {
+                        delete_row_from_index(session, view, wb, schema, idx, row_key)?;
+                    } else {
+                        wb.delete(ik);
+                    }
+                }
+                Err(e) if has_udf && !is_fatal_delete_error(session, &e) => {
+                    delete_row_from_index(session, view, wb, schema, idx, row_key)?;
+                }
+                Err(e) => return Err(e),
+            },
+            IndexMethod::Gin if has_udf => {
+                delete_row_from_index(session, view, wb, schema, idx, row_key)?;
             }
             IndexMethod::Gin => {
-                for key in row_trigram_keys(schema, idx, row_key, old_row)? {
+                for key in row_trigram_keys(session, schema, idx, row_key, old_row)? {
                     wb.delete(key);
                 }
                 if idx.starts_with_trigrams() {
                     // That is all.
                 } else if schema.is_text_index(idx) {
                     if let Some(Value::TsVector(v)) =
-                        eval_index_values(schema, idx, old_row)?.first()
+                        eval_index_values(session, schema, idx, old_row)?.first()
                     {
                         gin_delete_lexemes(wb, schema.id, idx.id, row_key, v);
                     }
@@ -10029,6 +10202,13 @@ fn is_session_function(name: &str) -> bool {
     ) || is_sequence_function(name)
         || is_kvist_session_fn(name)
         || !is_builtin(name)
+}
+
+/// Whether `expr` calls a built-in function that needs the session.
+fn uses_session(expr: &Expr) -> bool {
+    let mut found = matches!(expr, Expr::Function { name, .. } if is_builtin(name) && is_session_function(name));
+    for_each_child(expr, &mut |e| found = found || uses_session(e));
+    found
 }
 
 /// Unlike `contains_subquery`, this does not count functions that need the session.

@@ -19,7 +19,8 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     jsonb_build_object jsonb_extract_path jsonb_extract_path_text jsonb_set jsonb_strip_nulls
     jsonb_typeof kvist_branch kvist_current_commit kvist_last_commit kvist_register_read_set
     kvist_unregister_read_set kvist_unregister_read_sets_by_prefix lag last_value lastval lead least
-    left length lower ltrim nextval now nth_value ntile nullif num_nonnulls num_nulls obj_description octet_length overlay
+    left length lower ltrim md5 nextval now nth_value ntile nullif num_nonnulls num_nulls
+    obj_description octet_length overlay
     percent_rank pg_advisory_lock pg_advisory_unlock pg_advisory_unlock_all pg_advisory_xact_lock
     pg_backend_pid pg_collation_is_visible pg_current_wal_lsn pg_current_xact_id pg_database_size
     pg_encoding_to_char pg_function_is_visible pg_get_constraintdef pg_get_expr
@@ -29,7 +30,7 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     pg_partition_ancestors pg_partition_tree pg_postmaster_start_time pg_relation_is_publishable pg_relation_size
     pg_sequence_last_value pg_size_pretty pg_table_is_visible pg_table_size pg_total_relation_size
     pg_trigger_depth pg_try_advisory_lock pg_try_advisory_xact_lock pg_type_is_visible pg_typeof position pow power
-    quote_ident quote_literal quote_nullable random rank replace right round row row_number
+    quote_ident quote_literal quote_nullable random rank regexp_replace replace right round row row_number
     row_to_json rrf_score rtrim session_user set_config set_limit setval shobj_description split_part sqrt
     statement_timestamp string_to_array strpos substr substring timezone to_json to_jsonb
     transaction_timestamp trim trunc txid_current unnest upper uuid_generate_v4 uuidv7 version"
@@ -58,30 +59,48 @@ pub(crate) fn is_builtin(name: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// A name that is missing above would be looked up in the catalog instead.
-    #[test]
-    fn all_functions_are_listed() {
-        let source = include_str!("eval.rs");
-        let start = source.find("fn eval_scalar_function").unwrap();
+    /// The names in the arms of the outermost `match` of a function: `"name"` or `| "name"`, each
+    /// after `indent` or more spaces.
+    fn names_in(source: &str, function: &str, indent: usize) -> Vec<String> {
+        let start = source.find(function).expect(function);
         let end = start + source[start..].find("\n}\n").unwrap();
-        // The arms of the outermost `match`: `"name"` or `| "name"` at its indentation.
-        let mut found = 0;
+        let mut found = Vec::new();
         for line in source[start..end].lines() {
-            let Some(arm) = line.strip_prefix("        ") else {
+            let Some(arm) = line.get(indent..) else {
                 continue;
             };
-            if !arm.starts_with(['"', '|']) {
+            if !line.starts_with(&" ".repeat(indent)) || !arm.starts_with(['"', '|']) {
                 continue;
             }
             for name in arm.split("=>").next().unwrap().split('|') {
                 let name = name.trim().trim_matches('"');
                 if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 {
-                    assert!(is_builtin(name), "{name} is not listed");
-                    found += 1;
+                    found.push(name.to_string());
                 }
             }
         }
-        assert!(found > 100, "found only {found} functions");
+        found
+    }
+
+    /// A name that is missing above would be looked up in the catalog instead.
+    #[test]
+    fn all_functions_are_listed() {
+        let evaluated = names_in(include_str!("eval.rs"), "fn eval_scalar_function", 8);
+        assert!(evaluated.len() > 100, "found only {}", evaluated.len());
+        let typed = names_in(include_str!("typing.rs"), "fn function(", 8);
+        assert!(typed.len() > 100, "found only {}", typed.len());
+        let of_session = names_in(include_str!("executor.rs"), "fn is_session_function(", 12);
+        assert!(of_session.len() > 20, "found only {}", of_session.len());
+        for name in [evaluated, typed, of_session].concat() {
+            assert!(is_builtin(&name), "{name} is not listed");
+        }
+    }
+
+    #[test]
+    fn what_the_catalog_shows_is_there() {
+        for name in crate::pg_catalog::builtin_names() {
+            assert!(is_builtin(name), "{name} is in pg_proc");
+        }
     }
 }

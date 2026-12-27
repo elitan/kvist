@@ -307,6 +307,7 @@ struct Parser {
 pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
     Expr::Function {
         name: name.into(),
+        function_id: None,
         args,
         distinct: false,
         over: None,
@@ -825,12 +826,21 @@ fn select_no_rows(columns: &[(&str, DataType)]) -> Query {
                 numeric_precision: None,
                 numeric_scale: None,
                 type_name: None,
+                implicit: false,
             },
             alias: Some((*name).into()),
         })
         .collect();
     let never = Expr::Literal(Value::Bool(false));
     simple_select(projection, Vec::new(), Vec::new(), Some(never))
+}
+
+/// What a foreign key does when the row that it references changes.
+#[derive(Default)]
+struct ForeignKeyActions {
+    on_delete: ForeignKeyAction,
+    on_delete_columns: Vec<String>,
+    on_update: ForeignKeyAction,
 }
 
 impl Parser {
@@ -1538,6 +1548,7 @@ impl Parser {
                     "access method \"{method_name}\" does not support included columns"
                 )));
             }
+            let nulls_not_distinct = self.parse_nulls_not_distinct()?;
             // Storage parameters
             if self.eat_kw("WITH") {
                 self.skip_type_modifiers();
@@ -1557,6 +1568,7 @@ impl Parser {
                 columns,
                 expressions,
                 include,
+                nulls_not_distinct,
                 where_clause,
                 unique,
                 if_not_exists,
@@ -2160,6 +2172,7 @@ impl Parser {
         } else if self.eat_kw("UNIQUE") {
             Ok(TableConstraint::Unique {
                 name,
+                nulls_not_distinct: self.parse_nulls_not_distinct()?,
                 columns: self.parse_ident_list()?,
                 include: self.parse_include()?,
             })
@@ -2173,15 +2186,16 @@ impl Parser {
             } else {
                 Vec::new()
             };
-            let (on_delete, on_update) = self.parse_fk_actions()?;
+            let actions = self.parse_fk_actions()?;
             Ok(TableConstraint::ForeignKey {
                 name,
                 columns: cols,
                 ref_schema,
                 ref_table,
                 ref_columns,
-                on_delete,
-                on_update,
+                on_delete: actions.on_delete,
+                on_delete_columns: actions.on_delete_columns,
+                on_update: actions.on_update,
             })
         } else if self.eat_kw("CHECK") {
             self.expect(&Token::LParen)?;
@@ -2198,33 +2212,45 @@ impl Parser {
 
     /// `[ON DELETE action] [ON UPDATE action] [DEFERRABLE ...]`. Foreign keys are always checked at
     /// the end of each statement, so a deferred one may only fail earlier than asked for.
-    fn parse_fk_actions(&mut self) -> SqlResult<(ForeignKeyAction, ForeignKeyAction)> {
-        let mut on_delete = ForeignKeyAction::NoAction;
-        let mut on_update = ForeignKeyAction::NoAction;
+    fn parse_fk_actions(&mut self) -> SqlResult<ForeignKeyActions> {
+        let mut actions = ForeignKeyActions::default();
         while self.eat_kw("ON") {
-            let slot = if self.eat_kw("DELETE") {
-                &mut on_delete
-            } else {
+            let is_delete = self.eat_kw("DELETE");
+            if !is_delete {
                 self.expect_kw("UPDATE")?;
-                &mut on_update
-            };
-            *slot = if self.eat_kw("CASCADE") {
+            }
+            let mut columns = Vec::new();
+            let action = if self.eat_kw("CASCADE") {
                 ForeignKeyAction::Cascade
             } else if self.eat_kw("RESTRICT") {
                 ForeignKeyAction::Restrict
             } else if self.eat_kw("SET") {
-                if self.eat_kw("DEFAULT") {
-                    return Err(SqlError::feature_not_supported(
-                        "foreign key action SET DEFAULT is not supported",
-                    ));
+                let (action, name) = if self.eat_kw("DEFAULT") {
+                    (ForeignKeyAction::SetDefault, "SET DEFAULT")
+                } else {
+                    self.expect_kw("NULL")?;
+                    (ForeignKeyAction::SetNull, "SET NULL")
+                };
+                if matches!(self.peek(), Token::LParen) {
+                    columns = self.parse_ident_list()?;
+                    if !is_delete {
+                        return Err(SqlError::feature_not_supported(format!(
+                            "a column list with {name} is only supported for ON DELETE actions"
+                        )));
+                    }
                 }
-                self.expect_kw("NULL")?;
-                ForeignKeyAction::SetNull
+                action
             } else {
                 self.expect_kw("NO")?;
                 self.expect_kw("ACTION")?;
                 ForeignKeyAction::NoAction
             };
+            if is_delete {
+                actions.on_delete = action;
+                actions.on_delete_columns = columns;
+            } else {
+                actions.on_update = action;
+            }
         }
         if (self.is_kw("NOT") && self.is_kw_at(1, "DEFERRABLE")) || self.is_kw("DEFERRABLE") {
             let _ = self.eat_kw("NOT");
@@ -2233,7 +2259,7 @@ impl Parser {
         if self.eat_kw("INITIALLY") {
             let _ = self.eat_kw("DEFERRED") || self.eat_kw("IMMEDIATE");
         }
-        Ok((on_delete, on_update))
+        Ok(actions)
     }
 
     /// A column, and those of its constraints that have a name of their own or come on top of
@@ -2290,12 +2316,14 @@ impl Parser {
                     }),
                 }
             } else if self.eat_kw("UNIQUE") {
+                let nulls_not_distinct = self.parse_nulls_not_distinct()?;
                 match named {
-                    None => col.unique = true,
+                    None if !nulls_not_distinct => col.unique = true,
                     name => constraints.push(TableConstraint::Unique {
                         name,
                         columns: vec![col.name.clone()],
                         include: Vec::new(),
+                        nulls_not_distinct,
                     }),
                 }
             } else if self.eat_kw("DEFAULT") {
@@ -2320,14 +2348,15 @@ impl Parser {
                 } else {
                     None
                 };
-                let (on_delete, on_update) = self.parse_fk_actions()?;
-                if named.is_none() && col.references.is_none() {
+                let actions = self.parse_fk_actions()?;
+                let is_simple = named.is_none() && actions.on_delete_columns.is_empty();
+                if is_simple && col.references.is_none() {
                     col.references = Some(ForeignKeyRef {
                         schema,
                         table,
                         column,
-                        on_delete,
-                        on_update,
+                        on_delete: actions.on_delete,
+                        on_update: actions.on_update,
                     });
                 } else {
                     constraints.push(TableConstraint::ForeignKey {
@@ -2336,8 +2365,9 @@ impl Parser {
                         ref_schema: schema,
                         ref_table: table,
                         ref_columns: column.into_iter().collect(),
-                        on_delete,
-                        on_update,
+                        on_delete: actions.on_delete,
+                        on_delete_columns: actions.on_delete_columns,
+                        on_update: actions.on_update,
                     });
                 }
             } else if self.eat_kw("GENERATED") {
@@ -2612,6 +2642,7 @@ impl Parser {
             numeric_precision,
             numeric_scale,
             type_name,
+            implicit: false,
         })
     }
 
@@ -2652,6 +2683,16 @@ impl Parser {
         } else {
             Ok(false)
         }
+    }
+
+    /// `[NULLS [NOT] DISTINCT]`
+    fn parse_nulls_not_distinct(&mut self) -> SqlResult<bool> {
+        if !self.eat_kw("NULLS") {
+            return Ok(false);
+        }
+        let not = self.eat_kw("NOT");
+        self.expect_kw("DISTINCT")?;
+        Ok(not)
     }
 
     /// `[INCLUDE (column, ...)]`
@@ -4252,6 +4293,7 @@ impl Parser {
                 without_unnest: true,
                 exprs: vec![Expr::Function {
                     name,
+                    function_id: None,
                     args,
                     distinct: false,
                     over: None,
@@ -4618,6 +4660,7 @@ impl Parser {
                 } else {
                     "__kvist_regtype".into()
                 },
+                function_id: None,
                 args: vec![lhs],
                 distinct: false,
                 over: None,
@@ -5541,6 +5584,7 @@ impl Parser {
 
         Ok(Expr::Function {
             name,
+            function_id: None,
             args,
             distinct,
             over,

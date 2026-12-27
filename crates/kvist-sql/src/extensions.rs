@@ -172,6 +172,12 @@ pub(crate) fn call(name: &str, args: &[Value]) -> SqlResult<Value> {
     }
 }
 
+/// `md5(data)`
+pub(crate) fn md5_hex(data: &[u8]) -> String {
+    let digits = md5::Md5::digest(data);
+    digits.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn digest(data: &[u8], kind: &str) -> SqlResult<Value> {
     Ok(Value::Bytea(match kind.to_ascii_lowercase().as_str() {
         "md5" => md5::Md5::digest(data).to_vec(),

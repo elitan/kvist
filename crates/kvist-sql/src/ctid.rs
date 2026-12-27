@@ -411,6 +411,7 @@ impl<'a> Finder<'a> {
                 numeric_precision: _,
                 numeric_scale: _,
                 type_name: _,
+                implicit: _,
             } => self.expr(expr),
             Expr::Between {
                 expr,
@@ -470,6 +471,7 @@ impl<'a> Finder<'a> {
             }
             Expr::Function {
                 name: _,
+                function_id: _,
                 args,
                 distinct: _,
                 over,

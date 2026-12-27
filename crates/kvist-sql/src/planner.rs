@@ -15,12 +15,13 @@
 use crate::ast::{
     BinaryOp, Expr, IndexMethod, OrderByExpr, Query, SelectStmt, SetExpr, TableFactor,
 };
+use crate::builtins::is_builtin;
 use crate::catalog::{IndexSchema, KvView, TableSchema, format_expr_sql};
 use crate::error::SqlResult;
 use crate::eval::RowEnv;
-use crate::executor::{explain_hints, plan_ordered_scan};
+use crate::executor::{explain_hints, for_each_child, plan_ordered_scan};
 use crate::interrupt::Interrupt;
-use crate::key_lookup::{KeyLookup, find_key_lookup};
+use crate::key_lookup::{KeyLookup, find_key_lookup, has_one_key_per_value};
 use crate::multimodal::VectorMetric;
 use crate::trgm;
 use crate::tsearch;
@@ -327,6 +328,25 @@ fn plan_by_rules(
                     index_name: idx.name.clone(),
                     index_id: idx.id,
                     key_expr: (*val_expr).clone(),
+                };
+            }
+        }
+    }
+
+    // 4b. The same for an index whose first key is an expression, like `lower(email)`
+    if let Some(w) = where_clause {
+        for idx in &schema.indexes {
+            if idx.method == IndexMethod::BTree
+                && idx.where_clause.is_none()
+                && idx.is_expression_index()
+                && idx.leading_type(schema).is_some_and(has_one_key_per_value)
+                && let Some(key_expr) = find_expression_key(w, idx, schema, alias)
+            {
+                return ScanPlan::IndexScan {
+                    table: schema.name.clone(),
+                    index_name: idx.name.clone(),
+                    index_id: idx.id,
+                    key_expr: key_expr.clone(),
                 };
             }
         }
@@ -646,6 +666,29 @@ fn find_text_query<'a>(
     }
 }
 
+/// What the first expression of `idx` has to be equal to for `expr` to be true.
+fn find_expression_key<'a>(
+    expr: &'a Expr,
+    idx: &IndexSchema,
+    schema: &TableSchema,
+    alias: Option<&str>,
+) -> Option<&'a Expr> {
+    let Expr::Binary { left, op, right } = expr else {
+        return None;
+    };
+    let find = |e| find_expression_key(e, idx, schema, alias);
+    match op {
+        BinaryOp::And => find(left).or_else(|| find(right)),
+        BinaryOp::Eq => [(left, right), (right, left)]
+            .into_iter()
+            .find(|(key, value)| {
+                is_const_or_param(value) && is_index_key(key, idx, 0, schema, alias)
+            })
+            .map(|(_, value)| &**value),
+        _ => None,
+    }
+}
+
 /// A condition that must hold for `expr` to be true and that trigrams help to check: the operator,
 /// and what it compares the column or expression at `position` with.
 fn find_trigram_query<'a>(
@@ -691,17 +734,60 @@ fn is_index_key(
     alias: Option<&str>,
 ) -> bool {
     match (idx.expressions.get(position), idx.columns.get(position)) {
-        (Some(indexed), _) => {
-            // Shown as `...` when there is no SQL for a part of it, which then may differ.
-            let sql = |e: &Expr| {
-                Some(format_expr_sql(&simplify(e, schema, alias))).filter(|s| !s.contains("..."))
-            };
-            sql(expr).is_some_and(|s| Some(s) == sql(indexed))
-        }
+        (Some(indexed), _) => same_index_expr(expr, indexed, schema, alias),
         (None, Some(column)) => extract_col_for_scan(expr, schema, alias)
             .is_some_and(|name| schema.col_index(name) == Some(*column)),
         _ => false,
     }
+}
+
+/// Whether `expr` means the same table expression as the stored `indexed` expression:
+/// same SQL after simplifying column qualifiers and implicit casts, same user functions (including
+/// bound function ids when stored), and same literal types.
+pub(crate) fn same_index_expr(
+    expr: &Expr,
+    indexed: &Expr,
+    schema: &TableSchema,
+    alias: Option<&str>,
+) -> bool {
+    let expr = simplify(expr, schema, alias);
+    let indexed = simplify(indexed, schema, alias);
+    // Shown as `...` when there is no SQL for a part of it, which then may differ.
+    let sql = |e: &Expr| Some(format_expr_sql(e)).filter(|s| !s.contains("..."));
+    // The SQL leaves out the schema `public`, and prints `2` and `2.` the same way.
+    same_functions(&called_functions(&expr), &called_functions(&indexed))
+        && literal_types(&expr) == literal_types(&indexed)
+        && sql(&expr).is_some_and(|s| Some(s) == sql(&indexed))
+}
+
+/// The names and bound ids of the functions in `expr` that are not built in.
+fn called_functions(expr: &Expr) -> Vec<(&str, Option<u32>)> {
+    let mut names = match expr {
+        Expr::Function {
+            name, function_id, ..
+        } if !is_builtin(name) => vec![(name.as_str(), *function_id)],
+        _ => Vec::new(),
+    };
+    for_each_child(expr, &mut |e| names.extend(called_functions(e)));
+    names
+}
+
+fn same_functions(query: &[(&str, Option<u32>)], indexed: &[(&str, Option<u32>)]) -> bool {
+    query.len() == indexed.len()
+        && query
+            .iter()
+            .zip(indexed)
+            .all(|((qn, qid), (inm, iid))| qn == inm && (iid.is_none() || qid == iid))
+}
+
+/// The runtime types of all literals in `expr`, so `2` (int) does not match `2.` (numeric).
+fn literal_types(expr: &Expr) -> Vec<(std::mem::Discriminant<Value>, DataType)> {
+    let mut types = match expr {
+        Expr::Literal(v) => vec![(std::mem::discriminant(v), v.data_type())],
+        _ => Vec::new(),
+    };
+    for_each_child(expr, &mut |e| types.extend(literal_types(e)));
+    types
 }
 
 /// Whether an index expression always gives a `tsvector`.
@@ -721,8 +807,12 @@ pub(crate) fn gives_text_vector(expr: &Expr) -> bool {
 }
 
 /// Removes differences in spelling between two uses of the same expression: table names, case,
-/// and casts of string literals to text (such as `'english'::regconfig`).
+/// enum-order wrappers, implicit casts added by type resolution, and casts of string literals to
+/// text (such as `'english'::regconfig`).
 fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
+    if let Some(value) = crate::executor::enum_call_argument(expr) {
+        return simplify(value, schema, alias);
+    }
     if let Some(name) = extract_col_for_scan(expr, schema, alias) {
         return Expr::Identifier(name.to_ascii_lowercase());
     }
@@ -730,10 +820,16 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
     match expr {
         Expr::Cast {
             expr: inner,
+            implicit: true,
+            ..
+        } => simplify(inner),
+        Expr::Cast {
+            expr: inner,
             data_type,
             numeric_precision,
             numeric_scale,
             type_name,
+            implicit: false,
         } => match (&**inner, data_type) {
             (literal @ Expr::Literal(Value::Text(_)), DataType::Text) => literal.clone(),
             _ => Expr::Cast {
@@ -742,6 +838,7 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
                 numeric_precision: *numeric_precision,
                 numeric_scale: *numeric_scale,
                 type_name: type_name.clone(),
+                implicit: false,
             },
         },
         Expr::Binary { left, op, right } => Expr::Binary {
@@ -753,8 +850,50 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
             op: *op,
             expr: Box::new(simplify(expr)),
         },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: Box::new(simplify(expr)),
+            negated: *negated,
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(simplify(expr)),
+            low: Box::new(simplify(low)),
+            high: Box::new(simplify(high)),
+            negated: *negated,
+        },
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => Expr::InList {
+            expr: Box::new(simplify(expr)),
+            list: list.iter().map(simplify).collect(),
+            negated: *negated,
+        },
+        Expr::ArrayLiteral(items) => Expr::ArrayLiteral(items.iter().map(simplify).collect()),
+        Expr::Subscript { expr, index } => Expr::Subscript {
+            expr: Box::new(simplify(expr)),
+            index: Box::new(simplify(index)),
+        },
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => Expr::Case {
+            operand: operand.as_deref().map(|e| Box::new(simplify(e))),
+            when_then: when_then
+                .iter()
+                .map(|(w, t)| (simplify(w), simplify(t)))
+                .collect(),
+            else_expr: else_expr.as_deref().map(|e| Box::new(simplify(e))),
+        },
         Expr::Function {
             name,
+            function_id,
             args,
             distinct: false,
             over: None,
@@ -762,6 +901,7 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
             order_by,
         } if order_by.is_empty() => Expr::Function {
             name: name.to_ascii_lowercase(),
+            function_id: *function_id,
             args: args.iter().map(simplify).collect(),
             distinct: false,
             over: None,
@@ -772,10 +912,17 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
     }
 }
 
+/// What `EXPLAIN` needs to know about tables.
+pub struct ExplainTables<'a> {
+    pub find: &'a dyn Fn(&str) -> Option<TableSchema>,
+    /// The `WHERE` that a scan of a table gets, which goes by a name.
+    pub condition: &'a dyn Fn(&TableSchema, &str, &Expr) -> Expr,
+}
+
 /// Produce human-readable EXPLAIN lines for a query.
 pub fn format_explain_query(
     query: &Query,
-    lookup_table: &dyn Fn(&str) -> Option<TableSchema>,
+    tables: &ExplainTables<'_>,
     planning: &Planning<'_>,
 ) -> SqlResult<Vec<String>> {
     let mut lines = Vec::new();
@@ -796,14 +943,14 @@ pub fn format_explain_query(
             format_explain_select(
                 sel,
                 explain_hints(&query.body, &query.order_by, wanted),
-                lookup_table,
+                tables,
                 planning,
                 &mut lines,
                 1,
             )?;
         }
         SetExpr::Query(q) => {
-            for line in format_explain_query(q, lookup_table, planning)? {
+            for line in format_explain_query(q, tables, planning)? {
                 lines.push(format!("  {line}"));
             }
         }
@@ -826,7 +973,7 @@ pub fn format_explain_query(
 fn format_explain_select(
     sel: &SelectStmt,
     (order_by, lim_hint): (Vec<OrderByExpr>, Option<usize>),
-    lookup_table: &dyn Fn(&str) -> Option<TableSchema>,
+    tables: &ExplainTables<'_>,
     planning: &Planning<'_>,
     lines: &mut Vec<String>,
     indent: usize,
@@ -862,8 +1009,11 @@ fn format_explain_select(
             TableFactor::Table {
                 name, alias, as_of, ..
             } => {
-                let mut desc = if let Some(schema) = lookup_table(name) {
-                    let (alias, wc) = (alias.as_deref(), sel.where_clause.as_ref());
+                let mut desc = if let Some(schema) = (tables.find)(name) {
+                    let alias = alias.as_deref();
+                    let condition = |wc| (tables.condition)(&schema, alias.unwrap_or(name), wc);
+                    let wc = sel.where_clause.as_ref().map(condition);
+                    let wc = wc.as_ref();
                     let base = plan_table_scan(planning, &schema, alias, wc, &order_by, lim_hint)?;
                     plan_ordered_scan(&schema, alias, wc, &order_by, lim_hint, &base)
                         .map_or_else(|| base.describe(), |scan| scan.describe())

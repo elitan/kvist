@@ -318,8 +318,9 @@ pub(crate) fn estimate_cost(
             index_id, key_expr, ..
         } => {
             let idx = schema.indexes.iter().find(|i| i.id == *index_id);
-            let col = &schema.columns[idx.expect("planned index exists").columns[0]];
-            let (key, _) = key_bound(eval_expr(key_expr, env)?, &col.data_type)?;
+            let data_type =
+                (idx.and_then(|i| i.leading_type(schema))).expect("planned index exists");
+            let (key, _) = key_bound(eval_expr(key_expr, env)?, data_type)?;
             let prefix = encode_index_lookup_prefix(schema.id, *index_id, &[key]);
             (prefix_range(prefix), 1)
         }
@@ -504,7 +505,7 @@ enum Equal {
 }
 
 /// Do equal values of a column of this type have the same key, apart from zero and NaN?
-fn has_one_key_per_value(dt: &DataType) -> bool {
+pub(crate) fn has_one_key_per_value(dt: &DataType) -> bool {
     !matches!(
         dt,
         DataType::Interval

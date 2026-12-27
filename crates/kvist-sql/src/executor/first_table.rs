@@ -129,6 +129,8 @@ impl Session {
         params: &[Value],
         max_lookup_cost: u64,
     ) -> SqlResult<(ScanPlan, bool)> {
+        let condition = condition.map(|c| self.condition_for_indexes((table, qual), c));
+        let condition = condition.as_deref();
         self.with_view(|view| {
             let planning = Planning {
                 view,

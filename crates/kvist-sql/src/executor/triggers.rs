@@ -655,7 +655,7 @@ impl Session {
                 self.interrupt.tick()?;
                 self.inserting.set(Some(i));
                 if let Some(step) = self.prepare_insert(&ov, writes, upsert, row, ctes)? {
-                    writes.apply(&mut ov, step, &self.branch)?;
+                    writes.apply(&mut ov, step, self)?;
                 }
             }
         }
@@ -715,7 +715,7 @@ impl Session {
         {
             let base = self.base_view()?;
             let mut ov = OverlayView::new(&base);
-            writes.apply(&mut ov, step, &self.branch)?;
+            writes.apply(&mut ov, step, self)?;
         }
         self.flush(writes)?;
         meddling.skip(self);
@@ -756,8 +756,8 @@ impl Session {
                 let base = self.base_view()?;
                 let mut ov = OverlayView::new(&base);
                 match is_delete {
-                    true => writes.delete(&mut ov, key, values, &self.branch)?,
-                    false => writes.update(&mut ov, &key, values, new, &self.branch)?,
+                    true => writes.delete(&mut ov, key, values, self)?,
+                    false => writes.update(&mut ov, &key, values, new, self)?,
                 }
             }
             self.flush(writes)?;
@@ -790,8 +790,8 @@ impl Session {
                 self.interrupt.tick()?;
                 meddling.check(self, &key)?;
                 match new {
-                    Some(new) => writes.update(&mut ov, &key, values, new, &self.branch)?,
-                    None => writes.delete(&mut ov, key, values, &self.branch)?,
+                    Some(new) => writes.update(&mut ov, &key, values, new, self)?,
+                    None => writes.delete(&mut ov, key, values, self)?,
                 }
             }
         }
@@ -846,6 +846,10 @@ impl Cascade for OneByOne<'_> {
 
     fn children(&self, parent: &TableSchema) -> SqlResult<Vec<Arc<TableSchema>>> {
         self.session.referencing_tables()(parent)
+    }
+
+    fn default_value(&self, table: &TableSchema, column: usize) -> SqlResult<Value> {
+        self.session.new_default(table, column, &[])
     }
 
     fn change(

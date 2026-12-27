@@ -145,7 +145,13 @@ impl Session {
                     index_id: id,
                     key_expr,
                     ..
-                } => return one_key(index_prefix(table.id, *id), index_columns(*id)[0], key_expr),
+                } => {
+                    // None if it is on an expression.
+                    let Some(&column) = index_columns(*id).first() else {
+                        return Ok(false);
+                    };
+                    return one_key(index_prefix(table.id, *id), column, key_expr);
+                }
                 ScanPlan::KeyLookup(lookup) => lookup,
                 _ => return Ok(false),
             };

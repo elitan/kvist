@@ -1,0 +1,491 @@
+-- UNIQUE NULLS [NOT] DISTINCT
+CREATE TABLE nn (a int, b int, c text, UNIQUE NULLS NOT DISTINCT (a, b))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO nn VALUES (1, NULL, 'x'), (NULL, NULL, 'y'), (NULL, 1, 'z')
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+INSERT INTO nn VALUES (1, NULL, 'again')
+=> {"error":"23505"}
+INSERT INTO nn VALUES (NULL, NULL, 'again')
+=> {"error":"23505"}
+INSERT INTO nn VALUES (2, NULL, 'p'), (2, NULL, 'q')
+=> {"error":"23505"}
+UPDATE nn SET a = 1, b = NULL WHERE c = 'z'
+=> {"error":"23505"}
+UPDATE nn SET c = 'x2' WHERE c = 'x'
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+INSERT INTO nn VALUES (1, NULL, 'upsert') ON CONFLICT (a, b) DO UPDATE SET c = excluded.c || '!'
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+INSERT INTO nn VALUES (NULL, NULL, 'skipped') ON CONFLICT DO NOTHING
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT * FROM nn ORDER BY c
+=> {"affected":3,"names":["a","b","c"],"rows":[["1",null,"upsert!"],[null,null,"y"],[null,"1","z"]],"types":[23,23,25]}
+SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'nn'::regclass ORDER BY 1
+=> {"affected":1,"names":["conname","contype","pg_get_constraintdef"],"rows":[["nn_a_b_key","u","UNIQUE NULLS NOT DISTINCT (a, b)"]],"types":[19,18,25]}
+SELECT c.relname, i.indisunique, i.indnullsnotdistinct, pg_get_indexdef(i.indexrelid) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'nn'::regclass
+=> {"affected":1,"names":["relname","indisunique","indnullsnotdistinct","pg_get_indexdef"],"rows":[["nn_a_b_key","t","t","CREATE UNIQUE INDEX nn_a_b_key ON public.nn USING btree (a, b) NULLS NOT DISTINCT"]],"types":[19,16,16,25]}
+DELETE FROM nn WHERE a = 1
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+INSERT INTO nn VALUES (1, NULL, 'back')
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+CREATE TABLE nd (a int UNIQUE NULLS DISTINCT, b int UNIQUE NULLS NOT DISTINCT, c int CONSTRAINT c_once UNIQUE NULLS NOT DISTINCT, UNIQUE NULLS DISTINCT (a, b))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO nd VALUES (NULL, 1, 1), (NULL, 2, 2)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+INSERT INTO nd VALUES (NULL, NULL, 3)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+INSERT INTO nd VALUES (NULL, NULL, 4)
+=> {"error":"23505"}
+INSERT INTO nd VALUES (NULL, 5, NULL)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+INSERT INTO nd VALUES (NULL, 6, NULL)
+=> {"error":"23505"}
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'nd'::regclass ORDER BY 1
+=> {"affected":4,"names":["conname","pg_get_constraintdef"],"rows":[["c_once","UNIQUE NULLS NOT DISTINCT (c)"],["nd_a_b_key","UNIQUE (a, b)"],["nd_a_key","UNIQUE (a)"],["nd_b_key","UNIQUE NULLS NOT DISTINCT (b)"]],"types":[19,25]}
+ALTER TABLE nd ADD UNIQUE NULLS NOT DISTINCT (a)
+=> {"error":"23505"}
+ALTER TABLE nd ADD CONSTRAINT more UNIQUE NULLS NOT DISTINCT (c) INCLUDE (a)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'more'
+=> {"affected":1,"names":["pg_get_constraintdef"],"rows":[["UNIQUE NULLS NOT DISTINCT (c) INCLUDE (a)"]],"types":[25]}
+ALTER TABLE nd ADD COLUMN d int UNIQUE NULLS NOT DISTINCT
+=> {"error":"23505"}
+CREATE TABLE ni (a int, b text, gone timestamp)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE UNIQUE INDEX ni_live ON ni (a, lower(b)) NULLS NOT DISTINCT WHERE gone IS NULL
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE UNIQUE INDEX ni_plain ON ni (a, b, gone) NULLS DISTINCT
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE UNIQUE INDEX ni_with ON ni (a) INCLUDE (b) NULLS NOT DISTINCT WHERE a > 100
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO ni VALUES (1, NULL, NULL), (1, NULL, '2024-01-01'), (1, NULL, '2024-01-01')
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+INSERT INTO ni VALUES (1, NULL, NULL)
+=> {"error":"23505"}
+UPDATE ni SET gone = NULL
+=> {"error":"23505"}
+SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'ni' ORDER BY 1
+=> {"affected":3,"names":["indexname","indexdef"],"rows":[["ni_live","CREATE UNIQUE INDEX ni_live ON public.ni USING btree (a, lower(b)) NULLS NOT DISTINCT WHERE (gone IS NULL)"],["ni_plain","CREATE UNIQUE INDEX ni_plain ON public.ni USING btree (a, b, gone)"],["ni_with","CREATE UNIQUE INDEX ni_with ON public.ni USING btree (a) INCLUDE (b) NULLS NOT DISTINCT WHERE (a > 100)"]],"types":[19,25]}
+CREATE TABLE dup (a int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO dup VALUES (NULL), (NULL)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+CREATE UNIQUE INDEX ON dup (a) NULLS NOT DISTINCT
+=> {"error":"23505"}
+CREATE UNIQUE INDEX ON dup (a) NULLS DISTINCT
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE dup ADD UNIQUE NULLS NOT DISTINCT (a)
+=> {"error":"23505"}
+CREATE TABLE bad (a int, UNIQUE NULLS (a))
+=> {"error":"42601"}
+CREATE TABLE np (a int, b int UNIQUE NULLS NOT DISTINCT)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE nc (id int PRIMARY KEY, b int REFERENCES np (b) ON DELETE CASCADE)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO np VALUES (1, NULL), (2, 2)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+INSERT INTO nc VALUES (1, NULL), (2, 2)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+DELETE FROM np
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT * FROM nc
+=> {"affected":1,"names":["id","b"],"rows":[["1",null]],"types":[23,23]}
+
+-- ON DELETE SET NULL / SET DEFAULT with columns
+CREATE TABLE tenants (id int PRIMARY KEY)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE users (tenant int REFERENCES tenants ON DELETE CASCADE, id int, PRIMARY KEY (tenant, id))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE posts (tenant int REFERENCES tenants ON DELETE CASCADE, id int, author int, editor int DEFAULT 0, PRIMARY KEY (tenant, id), FOREIGN KEY (tenant, author) REFERENCES users ON DELETE SET NULL (author), CONSTRAINT edited FOREIGN KEY (tenant, editor) REFERENCES users ON DELETE SET DEFAULT (editor))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO tenants VALUES (1), (2)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+INSERT INTO users VALUES (1, 0), (1, 10), (1, 11), (2, 0), (2, 10)
+=> {"affected":5,"names":[],"rows":[],"types":[]}
+INSERT INTO posts VALUES (1, 1, 10, 11), (1, 2, 11, 10), (2, 1, 10, 10)
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+DELETE FROM users WHERE tenant = 1 AND id = 10
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM posts ORDER BY tenant, id
+=> {"affected":3,"names":["tenant","id","author","editor"],"rows":[["1","1",null,"11"],["1","2","11","0"],["2","1","10","10"]],"types":[23,23,23,23]}
+DELETE FROM users WHERE tenant = 2 AND id = 0
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+DELETE FROM users WHERE tenant = 2 AND id = 10
+=> {"error":"23503"}
+SELECT * FROM posts ORDER BY tenant, id
+=> {"affected":3,"names":["tenant","id","author","editor"],"rows":[["1","1",null,"11"],["1","2","11","0"],["2","1","10","10"]],"types":[23,23,23,23]}
+DELETE FROM users WHERE tenant = 1 AND id = 0
+=> {"error":"23503"}
+SELECT conname, confdeltype, confupdtype, confdelsetcols, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'posts'::regclass AND contype = 'f' ORDER BY 1
+=> {"affected":3,"names":["conname","confdeltype","confupdtype","confdelsetcols","pg_get_constraintdef"],"rows":[["edited","d","a","{4}","FOREIGN KEY (tenant, editor) REFERENCES users(tenant, id) ON DELETE SET DEFAULT (editor)"],["posts_tenant_author_fkey","n","a","{3}","FOREIGN KEY (tenant, author) REFERENCES users(tenant, id) ON DELETE SET NULL (author)"],["posts_tenant_fkey","c","a",null,"FOREIGN KEY (tenant) REFERENCES tenants(id) ON DELETE CASCADE"]],"types":[19,18,18,1005,25]}
+SELECT constraint_name, update_rule, delete_rule FROM information_schema.referential_constraints WHERE constraint_name IN ('edited', 'posts_tenant_author_fkey') ORDER BY 1
+=> {"affected":2,"names":["constraint_name","update_rule","delete_rule"],"rows":[["edited","NO ACTION","SET DEFAULT"],["posts_tenant_author_fkey","NO ACTION","SET NULL"]],"types":[19,1043,1043]}
+DELETE FROM tenants WHERE id = 1
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM posts ORDER BY tenant, id
+=> {"affected":1,"names":["tenant","id","author","editor"],"rows":[["2","1","10","10"]],"types":[23,23,23,23]}
+CREATE TABLE p2 (a int, b int, PRIMARY KEY (a, b))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE f1 (x int, y int, z int, FOREIGN KEY (x, y) REFERENCES p2 ON DELETE SET NULL (z))
+=> {"error":"42P10"}
+CREATE TABLE f1 (x int, y int, z int, FOREIGN KEY (x, y) REFERENCES p2 ON DELETE SET NULL (nope))
+=> {"error":"42703"}
+CREATE TABLE f1 (x int, y int, z int, FOREIGN KEY (x, y) REFERENCES p2 ON UPDATE SET NULL (x))
+=> {"error":"0A000"}
+CREATE TABLE f1 (x int, y int, z int, FOREIGN KEY (x, y) REFERENCES p2 ON DELETE CASCADE (x))
+=> {"error":"42601"}
+CREATE TABLE f1 (x int, y int, z int, FOREIGN KEY (x, y) REFERENCES p2 ON DELETE SET NULL ())
+=> {"error":"42601"}
+CREATE TABLE f1 (x int DEFAULT 7, y int DEFAULT 8, z int, FOREIGN KEY (x, y) REFERENCES p2 ON DELETE SET DEFAULT ON UPDATE SET DEFAULT)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO p2 VALUES (1, 1), (7, 8), (2, 2)
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+INSERT INTO f1 VALUES (1, 1, 1), (2, 2, 2), (7, 8, 3)
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+DELETE FROM p2 WHERE a = 1
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+UPDATE p2 SET b = 3 WHERE a = 2
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM f1 ORDER BY z
+=> {"affected":3,"names":["x","y","z"],"rows":[["7","8","1"],["7","8","2"],["7","8","3"]],"types":[23,23,23]}
+DELETE FROM p2 WHERE a = 7
+=> {"error":"23503"}
+UPDATE p2 SET a = 70 WHERE a = 7
+=> {"error":"23503"}
+SELECT pg_get_constraintdef(oid), confdelsetcols FROM pg_constraint WHERE conrelid = 'f1'::regclass
+=> {"affected":1,"names":["pg_get_constraintdef","confdelsetcols"],"rows":[["FOREIGN KEY (x, y) REFERENCES p2(a, b) ON UPDATE SET DEFAULT ON DELETE SET DEFAULT",null]],"types":[25,1005]}
+CREATE TABLE f2 (x int, y int NOT NULL, FOREIGN KEY (x, y) REFERENCES p2 ON DELETE SET NULL (y, x, y))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO f2 VALUES (7, 8)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+ALTER TABLE f1 DROP CONSTRAINT f1_x_y_fkey
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM p2 WHERE a = 7
+=> {"error":"23502"}
+ALTER TABLE f2 ADD COLUMN w int
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE f2 ADD FOREIGN KEY (x, w) REFERENCES p2 ON DELETE SET NULL (w)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE f2 DROP COLUMN y
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO p2 VALUES (4, 4)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+INSERT INTO f2 VALUES (4, 4)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+DELETE FROM p2 WHERE a = 4
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM f2 ORDER BY x
+=> {"affected":2,"names":["x","w"],"rows":[["4",null],["7",null]],"types":[23,23]}
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'f2'::regclass
+=> {"affected":1,"names":["pg_get_constraintdef"],"rows":[["FOREIGN KEY (x, w) REFERENCES p2(a, b) ON DELETE SET NULL (w)"]],"types":[25]}
+CREATE TABLE one (id int PRIMARY KEY)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE col (a int DEFAULT 5 REFERENCES one ON DELETE SET DEFAULT, b int REFERENCES one ON DELETE SET NULL (b))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO one VALUES (1), (2)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+INSERT INTO col VALUES (1, 1)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+DELETE FROM one WHERE id = 1
+=> {"error":"23503"}
+INSERT INTO one VALUES (5)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+DELETE FROM one WHERE id = 1
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM col
+=> {"affected":1,"names":["a","b"],"rows":[["5",null]],"types":[23,23]}
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'col'::regclass ORDER BY 1
+=> {"affected":2,"names":["pg_get_constraintdef"],"rows":[["FOREIGN KEY (a) REFERENCES one(id) ON DELETE SET DEFAULT"],["FOREIGN KEY (b) REFERENCES one(id) ON DELETE SET NULL (b)"]],"types":[25]}
+CREATE TABLE fg (a int, b int GENERATED ALWAYS AS (a) STORED, FOREIGN KEY (b) REFERENCES one ON DELETE SET DEFAULT)
+=> {"error":"42601"}
+CREATE TABLE fg (a int, b int GENERATED ALWAYS AS (a) STORED, FOREIGN KEY (b) REFERENCES one ON UPDATE SET DEFAULT)
+=> {"error":"42601"}
+CREATE TABLE tree (id int PRIMARY KEY, up int DEFAULT 1 REFERENCES tree ON DELETE SET DEFAULT)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO tree VALUES (1, NULL), (2, 1), (3, 2), (4, 3)
+=> {"affected":4,"names":[],"rows":[],"types":[]}
+DELETE FROM tree WHERE id IN (2, 3)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT * FROM tree ORDER BY id
+=> {"affected":2,"names":["id","up"],"rows":[["1",null],["4","1"]],"types":[23,23]}
+DELETE FROM tree WHERE id = 1
+=> {"error":"23503"}
+
+-- Built-in functions
+SELECT num_nonnulls(1, NULL, 'a'), num_nulls(1, NULL, 'a', NULL), num_nulls(NULL), num_nonnulls(VARIADIC ARRAY[1, NULL, 3])
+=> {"affected":1,"names":["num_nonnulls","num_nulls","num_nulls","num_nonnulls"],"rows":[["2","2","1","2"]],"types":[23,23,23,23]}
+SELECT regexp_replace('foobarbaz', 'b..', 'X'), regexp_replace('foobarbaz', 'b..', 'X', 'g'), regexp_replace('foobarbaz', 'b(..)', 'X\1Y', 'g')
+=> {"affected":1,"names":["regexp_replace","regexp_replace","regexp_replace"],"rows":[["fooXbaz","fooXX","fooXarYXazY"]],"types":[25,25,25]}
+SELECT regexp_replace('Thomas', '.[mN]a.', 'M'), regexp_replace('AbC', '[a-z]', '-', 'gi'), regexp_replace('a.b', '\.', '\\\&\9\z', 'g')
+=> {"affected":1,"names":["regexp_replace","regexp_replace","regexp_replace"],"rows":[["ThM","---","a\\.\\zb"]],"types":[25,25,25]}
+SELECT regexp_replace('abc', 'b*', '-', 'g'), regexp_replace('abc', 'x*', '-', 'g'), regexp_replace('', '^', '-', 'g'), regexp_replace('åäö', '', '|', 'g')
+=> {"affected":1,"names":["regexp_replace","regexp_replace","regexp_replace","regexp_replace"],"rows":[["-a--c-","-a-b-c-","-","|å|ä|ö|"]],"types":[25,25,25,25]}
+SELECT regexp_replace('A PostgreSQL function', 'a|e|i|o|u', 'X', 1, 0, 'i'), regexp_replace('A PostgreSQL function', 'a|e|i|o|u', 'X', 1, 3, 'i'), regexp_replace('ababab', 'b', '-', 3), regexp_replace('ababab', 'b', '-', 3, 2)
+=> {"affected":1,"names":["regexp_replace","regexp_replace","regexp_replace","regexp_replace"],"rows":[["X PXstgrXSQL fXnctXXn","A PostgrXSQL function","aba-ab","ababa-"]],"types":[25,25,25,25]}
+SELECT regexp_replace(NULL, 'a', 'b'), regexp_replace('a', 'a', NULL), regexp_replace('a', 'a', 'b', NULL)
+=> {"affected":1,"names":["regexp_replace","regexp_replace","regexp_replace"],"rows":[[null,null,null]],"types":[25,25,25]}
+SELECT regexp_replace('a', 'a', 'b', 'z')
+=> {"error":"22023"}
+SELECT regexp_replace('a', 'a', 'b', 0)
+=> {"error":"22023"}
+SELECT regexp_replace('a', 'a', 'b', 1, -1)
+=> {"error":"22023"}
+SELECT regexp_replace('a', '(', 'b')
+=> {"error":"2201B"}
+SELECT regexp_replace('a', 'b')
+=> {"error":"42883"}
+SELECT md5('hello'), md5(''), md5('åäö'), md5('\x00ff'::bytea), md5(NULL)
+=> {"affected":1,"names":["md5","md5","md5","md5","md5"],"rows":[["5d41402abc4b2a76b9719d911017c592","d41d8cd98f00b204e9800998ecf8427e","118a1637a7233ce6e62aa296975b27b4","d07d34efac6328007ad67c7e0a985e00",null]],"types":[25,25,25,25,25]}
+SELECT nope('a')
+=> {"error":"42883"}
+CREATE TABLE cn (a int, b int, c text CHECK (nope(c) = 'x'))
+=> {"error":"42883"}
+CREATE TABLE cn (a int, b int, phone text, CHECK (num_nonnulls(a, b) = 1), digits text GENERATED ALWAYS AS (regexp_replace(phone, '\D', '', 'g')) STORED)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE UNIQUE INDEX ON cn (md5(phone))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO cn VALUES (1, NULL, '070-12 34'), (NULL, 1, NULL)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+INSERT INTO cn VALUES (1, 1, '1')
+=> {"error":"23514"}
+INSERT INTO cn VALUES (NULL, NULL, '1')
+=> {"error":"23514"}
+INSERT INTO cn VALUES (1, NULL, '070-12 34')
+=> {"error":"23505"}
+SELECT * FROM cn WHERE md5(phone) = '4ecd2b1f2ee4ecd5cd9a5cf11f7fd6fb'
+=> {"affected":0,"names":["a","b","phone","digits"],"rows":[],"types":[23,23,25,25]}
+SELECT a, b, digits FROM cn ORDER BY a
+=> {"affected":2,"names":["a","b","digits"],"rows":[["1",null,"0701234"],[null,"1",null]],"types":[23,23,25]}
+
+-- Functions made with CREATE FUNCTION
+CREATE FUNCTION is_even(n int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT n % 2 = 0'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION slug(s text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN lower(replace(s, ' ', '-')); END $$
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION loose(s text) RETURNS text LANGUAGE plpgsql AS 'BEGIN RETURN s; END'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION steady(s text) RETURNS text LANGUAGE plpgsql STABLE AS 'BEGIN RETURN s; END'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION many(n int) RETURNS SETOF int LANGUAGE sql IMMUTABLE AS 'SELECT n'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE uf (id int PRIMARY KEY, n int CONSTRAINT even CHECK (is_even(n)), title text CHECK (length(loose(title)) <> 2), s text GENERATED ALWAYS AS (slug(title)) STORED)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE UNIQUE INDEX uf_slug ON uf (slug(title))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX uf_part ON uf (n) WHERE is_even(id)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO uf VALUES (1, 2, 'Hello World'), (2, NULL, NULL), (3, 4, 'Other One')
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+INSERT INTO uf VALUES (4, 3, 'Odd')
+=> {"error":"23514"}
+INSERT INTO uf VALUES (4, 4, 'no')
+=> {"error":"23514"}
+INSERT INTO uf VALUES (4, 4, 'hello world')
+=> {"error":"23505"}
+UPDATE uf SET n = 5 WHERE id = 1
+=> {"error":"23514"}
+UPDATE uf SET title = 'other ONE' WHERE id = 1
+=> {"error":"23505"}
+UPDATE uf SET title = 'New Title' WHERE id = 1
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM uf ORDER BY id
+=> {"affected":3,"names":["id","n","title","s"],"rows":[["1","2","New Title","new-title"],["2",null,null,null],["3","4","Other One","other-one"]],"types":[23,23,25,25]}
+SELECT id FROM uf WHERE slug(title) = 'new-title'
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+SELECT id FROM uf WHERE slug(title) = 'hello-world'
+=> {"affected":0,"names":["id"],"rows":[],"types":[23]}
+SELECT id FROM uf u WHERE 'other-one' = slug(u.title) AND u.n = 4
+=> {"affected":1,"names":["id"],"rows":[["3"]],"types":[23]}
+SELECT id FROM uf WHERE slug(title) = NULL
+=> {"affected":0,"names":["id"],"rows":[],"types":[23]}
+INSERT INTO uf VALUES (5, 6, 'NEW title') ON CONFLICT DO NOTHING RETURNING id, n, s
+=> {"affected":0,"names":["id","n","s"],"rows":[],"types":[23,23,25]}
+DELETE FROM uf WHERE slug(title) = 'new-title'
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+INSERT INTO uf VALUES (6, 6, 'new title')
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT id, s FROM uf ORDER BY id
+=> {"affected":3,"names":["id","s"],"rows":[["2",null],["3","other-one"],["6","new-title"]],"types":[23,25]}
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'uf'::regclass AND contype = 'c' ORDER BY 1
+=> {"affected":2,"names":["conname","pg_get_constraintdef"],"rows":[["even","CHECK (is_even(n))"],["uf_title_check","CHECK ((length(loose(title)) <> 2))"]],"types":[19,25]}
+SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'uf' ORDER BY 1
+=> {"affected":3,"names":["indexname","indexdef"],"rows":[["uf_part","CREATE INDEX uf_part ON public.uf USING btree (n) WHERE is_even(id)"],["uf_pkey","CREATE UNIQUE INDEX uf_pkey ON public.uf USING btree (id)"],["uf_slug","CREATE UNIQUE INDEX uf_slug ON public.uf USING btree (slug(title))"]],"types":[19,25]}
+CREATE TABLE ug (a text, b text GENERATED ALWAYS AS (loose(a)) STORED)
+=> {"error":"42P17"}
+CREATE TABLE ug (a text, b text GENERATED ALWAYS AS (steady(a)) STORED)
+=> {"error":"42P17"}
+CREATE INDEX ON uf (loose(title))
+=> {"error":"42P17"}
+CREATE INDEX ON uf (steady(title))
+=> {"error":"42P17"}
+CREATE INDEX ON uf (n) WHERE loose(title) = 'x'
+=> {"error":"42P17"}
+CREATE TABLE ug (a int CHECK (many(a) > 1))
+=> {"error":"0A000"}
+CREATE TABLE ug (a int, b int GENERATED ALWAYS AS (many(a)) STORED)
+=> {"error":"0A000"}
+CREATE INDEX ON uf (many(n))
+=> {"error":"0A000"}
+CREATE INDEX ON uf (nope(n))
+=> {"error":"42883"}
+CREATE INDEX ON uf (is_even(title))
+=> {"error":"42883"}
+CREATE TABLE ug (a text CHECK (is_even(a)))
+=> {"error":"42883"}
+ALTER TABLE uf ADD CONSTRAINT later CHECK (is_even(id))
+=> {"error":"23514"}
+ALTER TABLE uf ADD CONSTRAINT later CHECK (is_even(id) OR id = 3)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE uf ADD COLUMN half bool GENERATED ALWAYS AS (is_even(n / 2)) STORED
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT id, half FROM uf ORDER BY id
+=> {"affected":3,"names":["id","half"],"rows":[["2",null],["3","t"],["6","f"]],"types":[23,16]}
+DROP FUNCTION is_even
+=> {"error":"2BP01"}
+DROP FUNCTION is_even(int)
+=> {"error":"2BP01"}
+DROP FUNCTION slug(text)
+=> {"error":"2BP01"}
+DROP FUNCTION many(int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DROP FUNCTION is_even(int) CASCADE
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT conname FROM pg_constraint WHERE conrelid = 'uf'::regclass AND contype = 'c' ORDER BY 1
+=> {"affected":1,"names":["conname"],"rows":[["uf_title_check"]],"types":[19]}
+SELECT indexname FROM pg_indexes WHERE tablename = 'uf' ORDER BY 1
+=> {"affected":2,"names":["indexname"],"rows":[["uf_pkey"],["uf_slug"]],"types":[19]}
+INSERT INTO uf (id, n, title) VALUES (9, 9, 'nine')
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM uf ORDER BY id
+=> {"affected":4,"names":["id","n","title","s"],"rows":[["2",null,null,null],["3","4","Other One","other-one"],["6","6","new title","new-title"],["9","9","nine","nine"]],"types":[23,23,25,25]}
+DROP FUNCTION slug(text) CASCADE
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT indexname FROM pg_indexes WHERE tablename = 'uf' ORDER BY 1
+=> {"affected":1,"names":["indexname"],"rows":[["uf_pkey"]],"types":[19]}
+SELECT * FROM uf ORDER BY id
+=> {"affected":4,"names":["id","n","title"],"rows":[["2",null,null],["3","4","Other One"],["6","6","new title"],["9","9","nine"]],"types":[23,23,25]}
+
+-- Changed columns
+CREATE TABLE ch (id int, a int, b text)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION tag(a int) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'i' || a $$
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION tag(a numeric) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'n' || a $$
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE UNIQUE INDEX ch_tag ON ch (tag(a))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO ch VALUES (1, 1, 'x'), (2, 2, 'y')
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+ALTER TABLE ch ALTER COLUMN a TYPE numeric
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT id FROM ch WHERE tag(a) = 'n1'
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+SELECT id FROM ch WHERE tag(a) = 'i1'
+=> {"affected":0,"names":["id"],"rows":[],"types":[23]}
+ALTER TABLE ch RENAME COLUMN a TO aa
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE ch RENAME TO changed
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT indexdef FROM pg_indexes WHERE indexname = 'ch_tag'
+=> {"affected":1,"names":["indexdef"],"rows":[["CREATE UNIQUE INDEX ch_tag ON public.changed USING btree (tag(aa))"]],"types":[25]}
+INSERT INTO changed VALUES (3, 2, 'z')
+=> {"error":"23505"}
+SELECT id FROM changed WHERE tag(aa) = 'n2'
+=> {"affected":1,"names":["id"],"rows":[["2"]],"types":[23]}
+ALTER TABLE changed ALTER COLUMN aa TYPE text
+=> {"error":"42883"}
+ALTER TABLE changed DROP COLUMN aa
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT count(*) FROM pg_indexes WHERE indexname = 'ch_tag'
+=> {"affected":1,"names":["count"],"rows":[["0"]],"types":[20]}
+DROP FUNCTION tag(numeric)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+
+-- Overloads and schemas
+CREATE FUNCTION kind(a int) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'int' $$
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION kind(a text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'text' $$
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE ov (i int, t text, ki text GENERATED ALWAYS AS (kind(i)) STORED, kt text GENERATED ALWAYS AS (kind(t)) STORED, CHECK (kind(i) = 'int'))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO ov VALUES (1, 'a')
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM ov
+=> {"affected":1,"names":["i","t","ki","kt"],"rows":[["1","a","int","text"]],"types":[23,25,25,25]}
+CREATE INDEX ov_kind ON ov (kind(t))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DROP FUNCTION kind(int)
+=> {"error":"2BP01"}
+DROP FUNCTION kind(int) CASCADE
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT * FROM ov
+=> {"affected":1,"names":["i","t","kt"],"rows":[["1","a","text"]],"types":[23,25,25]}
+DROP FUNCTION kind(text)
+=> {"error":"2BP01"}
+CREATE SCHEMA other
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION other.pick(a int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT a * 100'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION pick(a int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT a'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE sp (a int, b int GENERATED ALWAYS AS (pick(a)) STORED, CHECK (other.pick(a) < 1000))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX sp_pick ON sp (pick(a))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO sp VALUES (1), (2)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SET search_path = other, public
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO sp VALUES (3)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM sp ORDER BY a
+=> {"affected":3,"names":["a","b"],"rows":[["1","1"],["2","2"],["3","3"]],"types":[23,23]}
+SELECT a FROM sp WHERE pick(a) = 100
+=> {"affected":1,"names":["a"],"rows":[["1"]],"types":[23]}
+SELECT a FROM sp WHERE pick(a) = 1
+=> {"affected":0,"names":["a"],"rows":[],"types":[23]}
+SELECT a FROM sp WHERE public.pick(a) = 1
+=> {"affected":1,"names":["a"],"rows":[["1"]],"types":[23]}
+RESET search_path
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT a FROM sp WHERE pick(a) = 1
+=> {"affected":1,"names":["a"],"rows":[["1"]],"types":[23]}
+SELECT a FROM sp WHERE other.pick(a) = 100
+=> {"affected":1,"names":["a"],"rows":[["1"]],"types":[23]}
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'sp'::regclass
+=> {"affected":1,"names":["pg_get_constraintdef"],"rows":[["CHECK ((other.pick(a) < 1000))"]],"types":[25]}
+DROP SCHEMA other CASCADE
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT count(*) FROM pg_constraint WHERE conrelid = 'sp'::regclass
+=> {"affected":1,"names":["count"],"rows":[["0"]],"types":[20]}
+SELECT * FROM sp ORDER BY a
+=> {"affected":3,"names":["a","b"],"rows":[["1","1"],["2","2"],["3","3"]],"types":[23,23]}
+
+-- Expression indexes on built-in functions
+CREATE TABLE ei (id int PRIMARY KEY, email text, n numeric, d timestamp)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX ON ei (lower(email))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX ON ei ((n * 2), id)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX ON ei ((d::date))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO ei VALUES (1, 'A@x', 1.50, '2024-01-01 10:00'), (2, 'b@X', 2, '2024-01-01 23:00'), (3, NULL, NULL, NULL), (4, 'a@X', 1.5, '2024-01-02')
+=> {"affected":4,"names":[],"rows":[],"types":[]}
+SELECT id FROM ei WHERE lower(email) = 'a@x' ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["1"],["4"]],"types":[23]}
+SELECT id FROM ei WHERE lower(email) = 'A@x' ORDER BY id
+=> {"affected":0,"names":["id"],"rows":[],"types":[23]}
+SELECT id FROM ei WHERE n * 2 = 3 ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["1"],["4"]],"types":[23]}
+SELECT id FROM ei WHERE n * 2 = 3.000 AND id > 1 ORDER BY id
+=> {"affected":1,"names":["id"],"rows":[["4"]],"types":[23]}
+SELECT id FROM ei WHERE d::date = '2024-01-01' ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+SELECT id FROM ei WHERE lower(email) = 'a@x' OR id = 3 ORDER BY id
+=> {"affected":3,"names":["id"],"rows":[["1"],["3"],["4"]],"types":[23]}
+SELECT id FROM ei WHERE lower(email) = 'a@x' ORDER BY id DESC LIMIT 1
+=> {"affected":1,"names":["id"],"rows":[["4"]],"types":[23]}
+UPDATE ei SET email = 'c' WHERE lower(email) = 'a@x'
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT id, email FROM ei WHERE lower(email) = 'c' ORDER BY id
+=> {"affected":2,"names":["id","email"],"rows":[["1","c"],["4","c"]],"types":[23,25]}

@@ -310,7 +310,8 @@ pub(crate) fn plan_ordered_scan(
     let (base, base_cols) = match base {
         ScanPlan::SeqScan { .. } => (Ok(access(None)), Vec::new()),
         ScanPlan::IndexScan { index_id, .. } => {
-            let scan = access(by_id(*index_id));
+            let index = by_id(*index_id).filter(|i| !i.is_expression_index())?;
+            let scan = access(Some(index));
             if scan.eq.is_empty() {
                 return None;
             }

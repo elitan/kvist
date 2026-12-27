@@ -1653,6 +1653,7 @@ fn coerce(host: &mut dyn PlPgSqlHost, value: Datum, ty: &Type) -> SqlResult<Datu
                         numeric_precision: ty.precision,
                         numeric_scale: ty.scale,
                         type_name: Some(name.clone()),
+                        implicit: false,
                     };
                     let params = Params {
                         values: vec![value],
