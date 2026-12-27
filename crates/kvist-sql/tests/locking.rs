@@ -574,6 +574,43 @@ fn skipped_rows_of_a_join_stay_unlocked() {
 }
 
 #[test]
+fn rows_found_by_a_filter_on_another_table_are_locked() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(
+        &mut a,
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT UNIQUE);
+         CREATE TABLE orders (id INT PRIMARY KEY, user_id INT);
+         CREATE INDEX ON orders (user_id);
+         INSERT INTO users SELECT i, 'u' || i FROM generate_series(1, 500) i;
+         INSERT INTO orders SELECT i, 1 + i % 500 FROM generate_series(1, 1500) i",
+    );
+    let sql = "SELECT o.id FROM orders o JOIN users u ON u.id = o.user_id
+               WHERE u.email = 'u5' ORDER BY o.id FOR UPDATE OF o";
+    run(&mut a, "BEGIN");
+    assert_eq!(q(&mut a, sql), "4;504;1004");
+    for id in [4, 504, 1004] {
+        let sql = format!("SELECT 1 FROM orders WHERE id = {id} FOR UPDATE NOWAIT");
+        assert_eq!(code(&mut b, &sql), "55P03", "{id}");
+    }
+    run(
+        &mut b,
+        "SELECT 1 FROM orders WHERE id IN (3, 5, 505) FOR UPDATE NOWAIT",
+    );
+    run(&mut b, "SELECT 1 FROM users WHERE id = 5 FOR UPDATE NOWAIT");
+
+    // The other session waits, and then sees which orders the user has now.
+    run(&mut a, "UPDATE orders SET user_id = 6 WHERE id = 504");
+    std::thread::scope(|sc| {
+        let (tx, rx) = mpsc::channel();
+        sc.spawn(move || tx.send(q(&mut b, sql)).unwrap());
+        assert!(rx.recv_timeout(ms(300)).is_err(), "it must wait");
+        run(&mut a, "COMMIT");
+        assert_eq!(rx.recv_timeout(ms(5_000)).unwrap(), "4;1004");
+    });
+}
+
+#[test]
 fn commits_that_wait_for_locks_time_out() {
     let st = store();
     let (mut a, mut b) = (sess(&st), sess(&st));

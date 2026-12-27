@@ -90,6 +90,7 @@ mod enums;
 mod exists;
 mod extensions;
 mod fast;
+mod filtered_first;
 mod first_table;
 mod functions;
 mod joined_table;
@@ -6883,6 +6884,12 @@ impl Session {
             };
             if let Some(first) = first.rows {
                 read.insert(0, first.rows);
+            } else if let Some(early) = &early
+                && table_limit.is_none()
+                // With a primary key, `ctid` is the position in a full scan.
+                && !self.needs_ctid.get()
+            {
+                self.read_filtered_first(early, used, &mut read, ctes)?;
             }
             let (mut names, mut types, mut cur_rows) = if let Some(first) = read.take(0) {
                 first
@@ -6890,16 +6897,7 @@ impl Session {
                 // With a primary key, `ctid` is the position in a full scan.
                 && !self.needs_ctid.get()
             {
-                let by_key = match table_limit {
-                    None => self.scan_first_by_cte(early, used, &mut read, ctes)?,
-                    Some(_) => None,
-                };
-                match by_key {
-                    Some(first) => first,
-                    None => {
-                        self.scan_first_table(early, used, &mut used_conjuncts, table_limit, ctes)?
-                    }
-                }
+                self.scan_first_table(early, used, &mut used_conjuncts, table_limit, ctes)?
             } else {
                 let mode = match first.is_sorted {
                     true => ScanMode::TableOrder,

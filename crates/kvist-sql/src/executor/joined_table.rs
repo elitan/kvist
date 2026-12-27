@@ -2,14 +2,12 @@
 
 use std::iter::repeat;
 
-use super::catalog_tables::ReadBefore;
 use super::first_table::{and, max_lookup_cost};
 use super::known_keys::OtherRows;
-use super::select::{column_of, for_each_child};
+use super::select::{Bindings, column_of, for_each_child};
 use super::*;
 use crate::key_filter::KeyColumn;
 use crate::key_lookup::{KnownRows, has_one_key};
-use crate::parser::may_be_named;
 
 /// Can equal values of these types be compared by key? Others may need a conversion first.
 pub(super) fn same_kind(a: &DataType, b: &DataType) -> bool {
@@ -54,16 +52,17 @@ pub(super) fn uses_left(expr: &Expr, left: &[Relation], schema: &str) -> bool {
     found
 }
 
-/// Table in `left`, its column, and the column on the right side of `join` that has to be equal. A
-/// name that several tables have means the first of them, as everywhere.
+/// Table in `left`, its column, and the column on the right side of the join that has to be equal: those
+/// of `USING`, and those in `conjuncts`. A name that several tables have means the first of them, as
+/// everywhere.
 pub(super) fn equal_pairs(
     left: &[Relation],
-    join: &Join,
+    using: &[String],
     conjuncts: &[&Expr],
     names: &[(Option<String>, String)],
 ) -> Vec<(usize, usize, usize)> {
     let mut pairs = Vec::new();
-    for name in &join.using {
+    for name in using {
         let position = |of: &[(Option<String>, String)]| {
             of.iter().position(|(_, c)| c.eq_ignore_ascii_case(name))
         };
@@ -98,19 +97,26 @@ pub(super) fn equal_pairs(
 }
 
 /// The table on the right side of a join.
-struct RightTable<'a> {
-    factor: &'a TableFactor,
-    qual: &'a str,
-    table: &'a TableSchema,
-    names: Vec<(Option<String>, String)>,
+pub(super) struct RightTable<'a> {
+    pub factor: &'a TableFactor,
+    pub qual: &'a str,
+    pub table: &'a TableSchema,
+    pub names: &'a Bindings,
     /// Roughly how many it has.
-    rows: u64,
+    pub rows: u64,
     /// See [`conditions`].
-    conjuncts: Vec<&'a Expr>,
+    pub conjuncts: Vec<&'a Expr>,
     /// See [`equal_pairs`].
-    pairs: Vec<(usize, usize, usize)>,
+    pub pairs: Vec<(usize, usize, usize)>,
     /// More tables on the left side for `pairs`, see [`Session::computed_values`].
-    computed: Vec<Relation>,
+    pub computed: Vec<Relation>,
+}
+
+/// How to find the rows of a table that can match those of other tables.
+pub(super) struct JoinedKeys {
+    condition: Expr,
+    known_rows: Vec<KnownRows>,
+    pub plan: ScanPlan,
 }
 
 impl Session {
@@ -144,7 +150,7 @@ impl Session {
         {
             let names = column_bindings(&table, qual);
             let conjuncts = conditions(join, early);
-            let mut pairs = equal_pairs(left, join, &conjuncts, &names);
+            let mut pairs = equal_pairs(left, &join.using, &conjuncts, &names);
             let rows = self.rough_rows(&table)?;
             let mut computed = Vec::new();
             if !matches!(join.join_type, JoinType::Right | JoinType::Full) {
@@ -165,11 +171,13 @@ impl Session {
                 rows,
                 pairs,
                 computed,
-                names,
+                names: &names,
                 conjuncts,
             };
             if let Some(early) = early
-                && let Some(rel) = self.scan_joined_keys(left, &table, early, columns, ctes)?
+                && let Some(keys) =
+                    self.plan_joined_keys(left, &table, early, max_lookup_cost(rows))?
+                && let Some(rel) = self.scan_joined_keys(&table, keys, early, columns, ctes)?
             {
                 return Ok(rel);
             }
@@ -177,7 +185,10 @@ impl Session {
                 budget.spend(table.rows / STREAMED_ROWS_PER_LOOKUP)?;
             }
             if !self.is_tracking_reads() {
-                let keys = self.key_filters(left, join, &table)?;
+                let keys = match join.join_type {
+                    JoinType::Right | JoinType::Full => Vec::new(),
+                    _ => self.key_filters(left, &table)?,
+                };
                 let of_joins = early.filter(|_| filter.is_some()).map(|e| &e.of_joins);
                 let of_joins = of_joins.into_iter().flatten().map(|c| &**c);
                 let (conjuncts, used) = filter.unwrap_or_default();
@@ -220,17 +231,13 @@ impl Session {
         self.scan_table_factor(right, columns, None, &[], limit, params, ctes, None, &[])
     }
 
-    /// What tells for a row of `table`, the right side of `join`, that it has no match in `left`.
-    /// Empty if the join keeps such rows, or if a lookup for each row is not worth it.
-    fn key_filters(
+    /// What tells for a row of the table `right` that it has no match in `left`. Empty if a lookup for
+    /// each row is not worth it.
+    pub(super) fn key_filters(
         &self,
         left: &[Relation],
-        join: &Join,
         right: &RightTable<'_>,
     ) -> SqlResult<Vec<KeyFilter>> {
-        if matches!(join.join_type, JoinType::Right | JoinType::Full) {
-            return Ok(Vec::new());
-        }
         let mut filters = Vec::new();
         for (t, (_, types, rows)) in left.iter().chain(&right.computed).enumerate() {
             let columns: Vec<KeyColumn> = (right.pairs.iter())
@@ -247,161 +254,81 @@ impl Session {
         Ok(filters)
     }
 
-    /// Read the first table of the query by the keys that a table of `WITH` in a later join has, like
-    /// the last level of a recursive query. The rows of that are in memory already, and go to `read`.
-    /// `None` if there is no such table, or if this is not faster than reading the first table.
-    pub(super) fn scan_first_by_cte(
-        &self,
-        early: &EarlyWhere<'_>,
-        columns: Option<&UsedNames<'_>>,
-        read: &mut ReadBefore,
-        ctes: &CteMap,
-    ) -> SqlResult<Option<Relation>> {
-        let (sel, params) = (early.sel, early.params);
-        let first = &sel.from[0];
-        let mut plain = None;
-        for (i, join) in sel.joins.iter().enumerate() {
-            // An outer join also keeps rows without a match.
-            if !matches!(join.join_type, JoinType::Inner | JoinType::Cross) {
-                continue;
-            }
-            let TableFactor::Table {
-                schema: None,
-                name,
-                as_of: None,
-                alias,
-            } = &join.right
-            else {
-                continue;
-            };
-            let Some(cte) = ctes.get(&name.to_ascii_lowercase()) else {
-                continue;
-            };
-            if plain.is_none() {
-                let Some((qual, table)) = self.plain_table(first, ctes)? else {
-                    return Ok(None);
-                };
-                let rows = self.rough_rows(&table)?;
-                plain = Some((qual, table, rows));
-            }
-            let (qual, table, rows) = plain.as_ref().expect("was set");
-            if cte.rows.len() as u64 > max_lookup_cost(*rows) {
-                continue;
-            }
-            // With two tables of one name, it is not clear which of them a condition is on. The same
-            // goes for `USING` after another join.
-            let is_only = |name: &str| {
-                let tables = (sel.from.iter()).chain(sel.joins.iter().map(|j| &j.right));
-                tables.filter(|t| may_be_named(t, name)).count() == 1
-            };
-            if !is_only(qual)
-                || !is_only(alias.as_ref().unwrap_or(name))
-                || i > 0 && !join.using.is_empty()
-            {
-                continue;
-            }
-
-            let right = &join.right;
-            let cte =
-                self.scan_table_factor(right, columns, None, &[], None, params, ctes, None, &[])?;
-            let names = column_bindings(table, qual);
-            // A name without a table can be of any of them.
-            let is_clear = |e: &Expr| match e {
-                Expr::Identifier(_) => {
-                    let is_on_both =
-                        column_of(e, &names).is_some() && column_of(e, &cte.0).is_some();
-                    sel.joins.len() == 1 && !is_on_both
-                }
-                _ => true,
-            };
-            let conjuncts = conditions(join, Some(early));
-            let clear: Vec<&Expr> = (conjuncts.iter().copied())
-                .filter(|c| match c {
-                    Expr::Binary { left, right, .. } => is_clear(left) && is_clear(right),
-                    _ => false,
-                })
-                .collect();
-            let left = [cte];
-            let table = RightTable {
-                factor: first,
-                qual,
-                table,
-                rows: *rows,
-                pairs: equal_pairs(&left, join, &clear, &names),
-                computed: Vec::new(),
-                names,
-                conjuncts,
-            };
-            let found = match table.pairs.is_empty() {
-                true => None,
-                false => self.scan_joined_keys(&left, &table, early, columns, ctes)?,
-            };
-            let [cte] = left;
-            read.insert(i + 1, cte);
-            if found.is_some() {
-                return Ok(found);
-            }
-        }
-        Ok(None)
-    }
-
-    /// Read only the rows of the table `right` that can match those of the tables in `left`.
-    /// `None` if finding them by key is not faster than reading the table.
-    fn scan_joined_keys(
+    /// How to find only the rows of the table `right` that can match those of the tables in `left`.
+    /// `None` if finding them by key is not faster than reading the table, or if it costs more than
+    /// `max_cost`.
+    pub(super) fn plan_joined_keys(
         &self,
         left: &[Relation],
         right: &RightTable<'_>,
         early: &EarlyWhere<'_>,
-        columns: Option<&UsedNames<'_>>,
-        ctes: &CteMap,
-    ) -> SqlResult<Option<Relation>> {
+        mut max_cost: u64,
+    ) -> SqlResult<Option<JoinedKeys>> {
         let (qual, table) = (right.qual, right.table);
-        let mut max_lookup_cost = max_lookup_cost(right.rows);
         if let Some(budget) = early.budget {
-            max_lookup_cost = max_lookup_cost.min(budget.left());
+            max_cost = max_cost.min(budget.left());
         }
-        let condition = self.joined_rows_condition(left, right, early, max_lookup_cost)?;
+        let condition = self.joined_rows_condition(left, right, early, max_cost)?;
         let Some((condition, known_rows)) = condition else {
             return Ok(None);
         };
         let params = early.params;
         let reads = OuterReads::default();
         let bound = bind_outer_refs(&condition, table, Some(qual), &early.outer, &reads);
-        let plan = self.plan_early_scan(
-            table,
-            qual,
-            Some(&bound),
-            params,
-            max_lookup_cost,
-            &known_rows,
-        );
-        match &plan {
-            // The scan notes itself what it uses the values for.
-            Ok(_) => reads.not_used(),
-            // That may be due to the values.
-            Err(_) => drop(reads),
+        let plan =
+            match self.plan_early_scan(table, qual, Some(&bound), params, max_cost, &known_rows) {
+                Ok((plan, finds_few_rows)) => {
+                    // The scan notes itself what it uses the values for.
+                    reads.not_used();
+                    if !finds_few_rows {
+                        return Ok(None);
+                    }
+                    plan
+                }
+                // A key could not be computed. That may be due to the values.
+                Err(e) => {
+                    drop(reads);
+                    return self.if_retry_may_help(e).map(|()| None);
+                }
+            };
+        if let Some(budget) = early.budget {
+            budget.spend(self.lookup_cost(table, &plan, params)?)?;
         }
-        if let (Some(budget), Ok((plan, true))) = (early.budget, &plan) {
-            budget.spend(self.lookup_cost(table, plan, params)?)?;
-        }
-        let scan = match plan {
-            Ok((plan, true)) if !self.has_one_key(table, &plan, params) => return Ok(None),
-            Ok((_, true)) => self.scan_in_mode(early.scan_mode(), || {
-                self.scan_table_factor(
-                    right.factor,
-                    columns,
-                    Some(&condition),
-                    &[],
-                    None,
-                    params,
-                    ctes,
-                    None,
-                    &known_rows,
-                )
-            }),
-            Ok((_, false)) => return Ok(None),
-            Err(e) => Err(e),
-        };
+        let has_one_key = self.has_one_key(table, &plan, params);
+        Ok(has_one_key.then_some(JoinedKeys {
+            condition,
+            known_rows,
+            plan,
+        }))
+    }
+
+    /// Read the rows of the table `right` by `keys`. `None` if that does not work.
+    pub(super) fn scan_joined_keys(
+        &self,
+        right: &RightTable<'_>,
+        JoinedKeys {
+            condition,
+            known_rows,
+            ..
+        }: JoinedKeys,
+        early: &EarlyWhere<'_>,
+        columns: Option<&UsedNames<'_>>,
+        ctes: &CteMap,
+    ) -> SqlResult<Option<Relation>> {
+        let (factor, params) = (right.factor, early.params);
+        let scan = self.scan_in_mode(early.scan_mode(), || {
+            self.scan_table_factor(
+                factor,
+                columns,
+                Some(&condition),
+                &[],
+                None,
+                params,
+                ctes,
+                None,
+                &known_rows,
+            )
+        });
         let (names, types, mut rows) = match scan {
             Ok(rel) => rel,
             // A key could not be computed.
@@ -468,7 +395,7 @@ impl Session {
                 continue;
             }
             let reads = OuterReads::default();
-            let is_early = early.compile(c, &right.names, &reads).is_some()
+            let is_early = early.compile(c, right.names, &reads).is_some()
                 && (reads.is_empty() || self.may_use_outer(&early.outer));
             // This only looks at the names.
             reads.not_used();
