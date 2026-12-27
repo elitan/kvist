@@ -12,7 +12,9 @@ use rand::{Rng, SeedableRng};
 const ROWS: u32 = 100_000;
 
 fn main() {
-    let mut args = std::env::args().skip(1).map(|a| a.parse().unwrap());
+    let mut args = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().parse().unwrap());
     let rounds: u32 = args.next().unwrap_or(4);
     let commits: u32 = args.next().unwrap_or(20_000);
     let dir = std::env::temp_dir().join(format!("kvist-vacuum-bench-{}", std::process::id()));

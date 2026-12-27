@@ -1,5 +1,7 @@
 //! PostgreSQL `inet` and `cidr` network address types and built-in functions.
 
+#![deny(clippy::unreachable)]
+
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -60,43 +62,40 @@ impl PgInet {
         }
     }
 
+    fn mask_v4(bits: u8) -> u32 {
+        if bits == 0 {
+            0
+        } else {
+            u32::MAX << (32 - bits)
+        }
+    }
+
+    fn mask_v6(bits: u8) -> u128 {
+        if bits == 0 {
+            0
+        } else {
+            u128::MAX << (128 - bits)
+        }
+    }
+
     pub fn netmask_addr(self) -> IpAddr {
         match self.addr {
-            IpAddr::V4(_) => {
-                let mask = if self.bits == 0 {
-                    0u32
-                } else {
-                    u32::MAX << (32 - self.bits)
-                };
-                IpAddr::V4(Ipv4Addr::from(mask))
-            }
-            IpAddr::V6(_) => {
-                let mask = if self.bits == 0 {
-                    0u128
-                } else {
-                    u128::MAX << (128 - self.bits)
-                };
-                IpAddr::V6(Ipv6Addr::from(mask))
-            }
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::from(Self::mask_v4(self.bits))),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::from(Self::mask_v6(self.bits))),
         }
     }
 
     pub fn hostmask_addr(self) -> IpAddr {
-        match self.netmask_addr() {
-            IpAddr::V4(m) => IpAddr::V4(Ipv4Addr::from(!u32::from(m))),
-            IpAddr::V6(m) => IpAddr::V6(Ipv6Addr::from(!u128::from(m))),
+        match self.addr {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::from(!Self::mask_v4(self.bits))),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::from(!Self::mask_v6(self.bits))),
         }
     }
 
     pub fn network_addr(self) -> IpAddr {
-        match (self.addr, self.netmask_addr()) {
-            (IpAddr::V4(a), IpAddr::V4(m)) => {
-                IpAddr::V4(Ipv4Addr::from(u32::from(a) & u32::from(m)))
-            }
-            (IpAddr::V6(a), IpAddr::V6(m)) => {
-                IpAddr::V6(Ipv6Addr::from(u128::from(a) & u128::from(m)))
-            }
-            _ => unreachable!(),
+        match self.addr {
+            IpAddr::V4(a) => IpAddr::V4(Ipv4Addr::from(u32::from(a) & Self::mask_v4(self.bits))),
+            IpAddr::V6(a) => IpAddr::V6(Ipv6Addr::from(u128::from(a) & Self::mask_v6(self.bits))),
         }
     }
 
@@ -311,18 +310,19 @@ impl PgInet {
     /// Excludes `is_cidr` so equal `inet` and `cidr` values produce identical keys.
     pub(crate) fn encode_sort_key(self, out: &mut Vec<u8>) {
         out.push(self.family_byte());
-        match (self.network_addr(), self.addr) {
-            (IpAddr::V4(net), IpAddr::V4(addr)) => {
+        match self.addr {
+            IpAddr::V4(addr) => {
+                let net = Ipv4Addr::from(u32::from(addr) & Self::mask_v4(self.bits));
                 out.extend_from_slice(&net.octets());
                 out.push(self.bits);
                 out.extend_from_slice(&addr.octets());
             }
-            (IpAddr::V6(net), IpAddr::V6(addr)) => {
+            IpAddr::V6(addr) => {
+                let net = Ipv6Addr::from(u128::from(addr) & Self::mask_v6(self.bits));
                 out.extend_from_slice(&net.octets());
                 out.push(self.bits);
                 out.extend_from_slice(&addr.octets());
             }
-            _ => unreachable!(),
         }
     }
 
@@ -597,27 +597,47 @@ pub(crate) fn compare_networks(op: BinaryOp, l: &Value, r: &Value) -> SqlResult<
 /// Marked `#[inline(never)]` to keep `eval_scalar_function` stack frame small.
 #[inline(never)]
 pub(crate) fn call(name: &str, args: &[Value]) -> SqlResult<Value> {
-    match (name, args) {
-        ("host" | "family" | "masklen" | "network" | "abbrev" | "hostmask" | "netmask", [v]) => {
-            if v.is_null() {
-                return Ok(Value::Null);
-            }
-            let net = match v {
-                Value::Inet(net) => *net,
-                Value::Text(s) => PgInet::parse_inet(s)?,
-                _ => return Err(undefined_function(name, args)),
-            };
-            Ok(match name {
-                "host" => Value::Text(net.host_text()),
-                "family" => Value::Int64(i64::from(net.family())),
-                "masklen" => Value::Int64(i64::from(net.bits)),
-                "network" => Value::Inet(net.as_cidr()),
-                "abbrev" => Value::Text(net.abbrev_text()),
-                "hostmask" => Value::Inet(net.hostmask()),
-                "netmask" => Value::Inet(net.netmask()),
-                _ => unreachable!(),
-            })
+    enum InetUnaryOp {
+        Host,
+        Family,
+        Masklen,
+        Network,
+        Abbrev,
+        Hostmask,
+        Netmask,
+    }
+
+    let unary_op = match name {
+        "host" => Some(InetUnaryOp::Host),
+        "family" => Some(InetUnaryOp::Family),
+        "masklen" => Some(InetUnaryOp::Masklen),
+        "network" => Some(InetUnaryOp::Network),
+        "abbrev" => Some(InetUnaryOp::Abbrev),
+        "hostmask" => Some(InetUnaryOp::Hostmask),
+        "netmask" => Some(InetUnaryOp::Netmask),
+        _ => None,
+    };
+    if let (Some(op), [v]) = (unary_op, args) {
+        if v.is_null() {
+            return Ok(Value::Null);
         }
+        let net = match v {
+            Value::Inet(net) => *net,
+            Value::Text(s) => PgInet::parse_inet(s)?,
+            _ => return Err(undefined_function(name, args)),
+        };
+        return Ok(match op {
+            InetUnaryOp::Host => Value::Text(net.host_text()),
+            InetUnaryOp::Family => Value::Int64(i64::from(net.family())),
+            InetUnaryOp::Masklen => Value::Int64(i64::from(net.bits)),
+            InetUnaryOp::Network => Value::Inet(net.as_cidr()),
+            InetUnaryOp::Abbrev => Value::Text(net.abbrev_text()),
+            InetUnaryOp::Hostmask => Value::Inet(net.hostmask()),
+            InetUnaryOp::Netmask => Value::Inet(net.netmask()),
+        });
+    }
+
+    match (name, args) {
         ("set_masklen", [v, bits]) => {
             if v.is_null() || bits.is_null() {
                 return Ok(Value::Null);

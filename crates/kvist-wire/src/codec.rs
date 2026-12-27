@@ -1,5 +1,8 @@
 //! PostgreSQL Wire Protocol v3 message framing and Text/Binary value codecs.
 
+#![deny(clippy::wildcard_enum_match_arm)]
+#![deny(clippy::unreachable)]
+
 use bytes::{BufMut, BytesMut};
 use kvist_sql::clock::{PgTimeTz, time_from_pg_binary};
 use kvist_sql::composite::{Row, RowType};
@@ -218,9 +221,10 @@ pub fn decode_binary(bytes: &[u8], oid: i32, dt: &DataType) -> SqlResult<Value> 
                     .filter(|us| (MIN_TIMESTAMP..i64::MAX).contains(us))
                     .ok_or_else(|| SqlError::datetime_range("timestamp out of range"))?,
             };
-            Ok(match dt {
-                DataType::Timestamp => Value::LocalTimestamp(us),
-                _ => Value::Timestamp(us),
+            Ok(if matches!(dt, DataType::Timestamp) {
+                Value::LocalTimestamp(us)
+            } else {
+                Value::Timestamp(us)
             })
         }
         DataType::Jsonb => {
@@ -242,7 +246,9 @@ pub fn decode_binary(bytes: &[u8], oid: i32, dt: &DataType) -> SqlResult<Value> 
             "binary {} parameters; send them as text",
             dt.pg_name()
         ))),
-        _ => utf8(bytes).map(|s| Value::Text(s.into())),
+        DataType::Text | DataType::Shown(_) | DataType::Vector(_) => {
+            utf8(bytes).map(|s| Value::Text(s.into()))
+        }
     }
 }
 
@@ -294,54 +300,69 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> SqlResult<
             let f = val.as_f64()?.ok_or_else(mismatch)?;
             Ok(Some(f.to_be_bytes().to_vec()))
         }
-        DataType::Numeric => match val {
-            Value::Numeric(n) => Ok(Some(n.to_pg_binary())),
-            other => Ok(Some(
-                other.as_numeric()?.ok_or_else(mismatch)?.to_pg_binary(),
-            )),
-        },
-        DataType::Interval => match val {
-            Value::Interval(iv) => Ok(Some(iv.to_pg_binary().to_vec())),
-            other => Ok(Some(
-                other
-                    .as_interval()?
-                    .ok_or_else(mismatch)?
-                    .to_pg_binary()
-                    .to_vec(),
-            )),
-        },
-        DataType::Time => match val.cast_to(col_type)? {
-            Value::Time(us) => Ok(Some(us.to_be_bytes().to_vec())),
-            _ => Err(mismatch()),
-        },
-        DataType::Timetz => match val.cast_to(col_type)? {
-            Value::Timetz(t) => Ok(Some(t.to_pg_binary().to_vec())),
-            _ => Err(mismatch()),
-        },
-        DataType::Bytea => match val {
-            Value::Bytea(b) => Ok(Some(b.clone())),
-            other => Ok(Some(other.to_pg_text().into_bytes())),
-        },
-        DataType::Uuid => match val {
-            Value::Uuid(u) => Ok(Some(u.as_bytes().to_vec())),
-            other => {
-                let u = Uuid::parse_str(&other.to_pg_text()).map_err(|_| mismatch())?;
+        DataType::Numeric => {
+            if let Value::Numeric(n) = val {
+                Ok(Some(n.to_pg_binary()))
+            } else {
+                Ok(Some(val.as_numeric()?.ok_or_else(mismatch)?.to_pg_binary()))
+            }
+        }
+        DataType::Interval => {
+            if let Value::Interval(iv) = val {
+                Ok(Some(iv.to_pg_binary().to_vec()))
+            } else {
+                Ok(Some(
+                    val.as_interval()?
+                        .ok_or_else(mismatch)?
+                        .to_pg_binary()
+                        .to_vec(),
+                ))
+            }
+        }
+        DataType::Time => {
+            let Value::Time(us) = val.cast_to(col_type)? else {
+                return Err(mismatch());
+            };
+            Ok(Some(us.to_be_bytes().to_vec()))
+        }
+        DataType::Timetz => {
+            let Value::Timetz(t) = val.cast_to(col_type)? else {
+                return Err(mismatch());
+            };
+            Ok(Some(t.to_pg_binary().to_vec()))
+        }
+        DataType::Bytea => {
+            if let Value::Bytea(b) = val {
+                Ok(Some(b.clone()))
+            } else {
+                Ok(Some(val.to_pg_text().into_bytes()))
+            }
+        }
+        DataType::Uuid => {
+            if let Value::Uuid(u) = val {
+                Ok(Some(u.as_bytes().to_vec()))
+            } else {
+                let u = Uuid::parse_str(&val.to_pg_text()).map_err(|_| mismatch())?;
                 Ok(Some(u.as_bytes().to_vec()))
             }
-        },
-        DataType::Inet | DataType::Cidr => match val.cast_to(col_type)? {
-            Value::Inet(net) => Ok(Some(net.to_pg_binary())),
-            _ => Err(mismatch()),
-        },
-        DataType::Date => match val {
-            Value::Date(d) => Ok(Some(pg_days(*d).to_be_bytes().to_vec())),
-            other => {
-                let Value::Date(d) = other.cast_to(&DataType::Date)? else {
+        }
+        DataType::Inet | DataType::Cidr => {
+            let Value::Inet(net) = val.cast_to(col_type)? else {
+                return Err(mismatch());
+            };
+            Ok(Some(net.to_pg_binary()))
+        }
+        DataType::Date => {
+            let d = if let Value::Date(d) = val {
+                *d
+            } else {
+                let Value::Date(d) = val.cast_to(&DataType::Date)? else {
                     return Err(mismatch());
                 };
-                Ok(Some(pg_days(d).to_be_bytes().to_vec()))
-            }
-        },
+                d
+            };
+            Ok(Some(pg_days(d).to_be_bytes().to_vec()))
+        }
         DataType::Timestamp | DataType::Timestamptz => {
             let us = val.as_timestamp_us().ok_or_else(mismatch)?;
             let us = pg_micros(us);
@@ -354,30 +375,43 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> SqlResult<
             out.extend_from_slice(s.as_bytes());
             Ok(Some(out))
         }
-        DataType::Array(inner) => match val {
-            Value::Array(items) => Ok(Some(encode_pg_binary_array(items, inner)?)),
-            _ => Err(mismatch()),
-        },
-        DataType::TsVector => match val.cast_to(col_type)? {
-            Value::TsVector(v) => Ok(Some(v.encode_wire())),
-            _ => Err(mismatch()),
-        },
-        DataType::TsQuery => match val.cast_to(col_type)? {
-            Value::TsQuery(q) => Ok(Some(q.encode_wire())),
-            _ => Err(mismatch()),
-        },
-        DataType::Spatial(_) => match val.cast_to(col_type)? {
-            Value::Spatial(s) => Ok(Some(s.to_ewkb())),
-            _ => Err(mismatch()),
-        },
-        DataType::Composite(ty) => match val {
-            Value::Row(row) => Ok(Some(encode_pg_binary_composite(row, ty)?)),
-            other => match other.cast_to(col_type)? {
-                Value::Row(row) => Ok(Some(encode_pg_binary_composite(&row, ty)?)),
-                _ => Err(mismatch()),
-            },
-        },
-        _ => Ok(Some(val.to_pg_text().into_bytes())),
+        DataType::Array(inner) => {
+            let Value::Array(items) = val else {
+                return Err(mismatch());
+            };
+            Ok(Some(encode_pg_binary_array(items, inner)?))
+        }
+        DataType::TsVector => {
+            let Value::TsVector(v) = val.cast_to(col_type)? else {
+                return Err(mismatch());
+            };
+            Ok(Some(v.encode_wire()))
+        }
+        DataType::TsQuery => {
+            let Value::TsQuery(q) = val.cast_to(col_type)? else {
+                return Err(mismatch());
+            };
+            Ok(Some(q.encode_wire()))
+        }
+        DataType::Spatial(_) => {
+            let Value::Spatial(s) = val.cast_to(col_type)? else {
+                return Err(mismatch());
+            };
+            Ok(Some(s.to_ewkb()))
+        }
+        DataType::Composite(ty) => {
+            if let Value::Row(row) = val {
+                Ok(Some(encode_pg_binary_composite(row, ty)?))
+            } else {
+                let Value::Row(row) = val.cast_to(col_type)? else {
+                    return Err(mismatch());
+                };
+                Ok(Some(encode_pg_binary_composite(&row, ty)?))
+            }
+        }
+        DataType::Text | DataType::Shown(_) | DataType::Vector(_) => {
+            Ok(Some(val.to_pg_text().into_bytes()))
+        }
     }
 }
 
@@ -448,14 +482,38 @@ fn decode_pg_binary_composite(bytes: &[u8], ty: &RowType) -> SqlResult<Value> {
 fn is_oid_of(oid: i32, dt: &DataType) -> bool {
     let is_text = |dt: &DataType| matches!(dt, DataType::Text | DataType::Vector(_));
     match dt {
-        _ if is_text(dt) => oid != 0 && is_text_in_binary(oid),
+        DataType::Text | DataType::Vector(_) => oid != 0 && is_text_in_binary(oid),
         // Their OIDs are not known without the catalog.
-        _ if dt.composite().is_some() => oid == dt.pg_oid(),
+        DataType::Composite(_) => oid == dt.pg_oid(),
+        DataType::Array(item) if item.composite().is_some() => oid == dt.pg_oid(),
         DataType::Array(item) if is_text(item) => {
             let given = DataType::from_pg_oid(oid);
             oid >= FIRST_OTHER_OID || given == DataType::Array(Box::new(DataType::Text))
         }
-        _ => DataType::from_pg_oid(oid) == dt.without_spatial_modifiers(),
+        DataType::Array(_)
+        | DataType::Bool
+        | DataType::Int2
+        | DataType::Int4
+        | DataType::Int8
+        | DataType::Float4
+        | DataType::Float8
+        | DataType::Numeric
+        | DataType::Bytea
+        | DataType::Uuid
+        | DataType::Inet
+        | DataType::Cidr
+        | DataType::Date
+        | DataType::Time
+        | DataType::Timetz
+        | DataType::Timestamp
+        | DataType::Timestamptz
+        | DataType::Interval
+        | DataType::Jsonb
+        | DataType::TsVector
+        | DataType::TsQuery
+        | DataType::Spatial(_)
+        | DataType::Oid
+        | DataType::Shown(_) => DataType::from_pg_oid(oid) == dt.without_spatial_modifiers(),
     }
 }
 
@@ -561,9 +619,12 @@ fn encode_pg_binary_array(items: &[Value], inner: &DataType) -> SqlResult<Vec<u8
     };
     for _ in 1..dims.len() {
         elements = (elements.into_iter())
-            .flat_map(|v| match v {
-                Value::Array(row) => row.as_slice(),
-                v => std::slice::from_ref(v),
+            .flat_map(|v| {
+                if let Value::Array(row) = v {
+                    row.as_slice()
+                } else {
+                    std::slice::from_ref(v)
+                }
             })
             .collect();
     }
@@ -711,6 +772,7 @@ pub fn write_row_description(buf: &mut BytesMut, cols: &[ColumnInfo], formats: &
 
 /// Ultra-tight zero-alloc `DataRow` writer for single-column point lookups (`pgbench -S` hot path!).
 #[inline]
+#[allow(clippy::wildcard_enum_match_arm)] // Fast-path specialization; all other cases delegate to `write_data_row` -> `encode_field`.
 pub fn write_single_col_data_row(
     buf: &mut BytesMut,
     val: &Value,
@@ -786,6 +848,7 @@ fn format_i64_stack(n: i64, buf: &mut [u8; 24]) -> &[u8] {
 }
 
 /// Leaves `buf` as it was if a value cannot be encoded as the described column type.
+#[allow(clippy::wildcard_enum_match_arm)] // Fast-path specialization; all other cases delegate to `encode_field`.
 pub fn write_data_row(
     buf: &mut BytesMut,
     row: &[Value],

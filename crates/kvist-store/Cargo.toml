@@ -11,3 +11,6 @@ rand.workspace = true
 serde.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
+
+[lints]
+workspace = true

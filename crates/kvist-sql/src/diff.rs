@@ -1,6 +1,9 @@
 //! What a branch changed compared to another one: changed definitions as line diffs, and changed rows
 //! as counts with a few samples.
 
+#![deny(clippy::wildcard_enum_match_arm)]
+#![deny(clippy::unreachable)]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -270,17 +273,101 @@ impl<'a> Side<'a> {
 
 // ---- Schema
 
-const KINDS: [(&[u8], &str); 9] = [
-    (PREFIX_CAT_TABLE, "table"),
-    (PREFIX_CAT_VIEW, "view"),
-    (PREFIX_CAT_FUNCTION, "function"),
-    (PREFIX_CAT_ENUM, "enum"),
-    (PREFIX_CAT_COMPOSITE, "composite type"),
-    (PREFIX_CAT_SEQUENCE, "sequence"),
-    (PREFIX_CAT_SCHEMA, "schema"),
-    (PREFIX_CAT_EXTENSION, "extension"),
-    (PREFIX_CAT_DB, "database"),
-];
+/// Every catalog key prefix under `\x01cat/`. Exhaustive dispatch here ensures any new catalog
+/// prefix added to the engine is explicitly classified as a diffed schema object or ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CatalogPrefix {
+    Object(CatalogKind),
+    Meta,
+    SeqCounter,
+}
+
+/// Every schema object kind included in branch diffs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CatalogKind {
+    Table,
+    View,
+    Function,
+    Enum,
+    Composite,
+    Sequence,
+    Schema,
+    Extension,
+    Database,
+}
+
+impl CatalogKind {
+    const fn prefix(self) -> &'static [u8] {
+        match self {
+            Self::Table => PREFIX_CAT_TABLE,
+            Self::View => PREFIX_CAT_VIEW,
+            Self::Function => PREFIX_CAT_FUNCTION,
+            Self::Enum => PREFIX_CAT_ENUM,
+            Self::Composite => PREFIX_CAT_COMPOSITE,
+            Self::Sequence => PREFIX_CAT_SEQUENCE,
+            Self::Schema => PREFIX_CAT_SCHEMA,
+            Self::Extension => PREFIX_CAT_EXTENSION,
+            Self::Database => PREFIX_CAT_DB,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::View => "view",
+            Self::Function => "function",
+            Self::Enum => "enum",
+            Self::Composite => "composite type",
+            Self::Sequence => "sequence",
+            Self::Schema => "schema",
+            Self::Extension => "extension",
+            Self::Database => "database",
+        }
+    }
+
+    const fn is_list(self) -> bool {
+        match self {
+            Self::View | Self::Function => false,
+            Self::Table
+            | Self::Enum
+            | Self::Composite
+            | Self::Sequence
+            | Self::Schema
+            | Self::Extension
+            | Self::Database => true,
+        }
+    }
+}
+
+impl CatalogPrefix {
+    const ALL: [Self; 11] = [
+        Self::Object(CatalogKind::Table),
+        Self::Object(CatalogKind::View),
+        Self::Object(CatalogKind::Function),
+        Self::Object(CatalogKind::Enum),
+        Self::Object(CatalogKind::Composite),
+        Self::Object(CatalogKind::Sequence),
+        Self::Object(CatalogKind::Schema),
+        Self::Object(CatalogKind::Extension),
+        Self::Object(CatalogKind::Database),
+        Self::Meta,
+        Self::SeqCounter,
+    ];
+
+    const fn prefix(self) -> &'static [u8] {
+        match self {
+            Self::Object(kind) => kind.prefix(),
+            Self::Meta => PREFIX_CAT_META,
+            Self::SeqCounter => PREFIX_CAT_SEQ,
+        }
+    }
+
+    fn classify(key: &[u8]) -> Option<(Self, &[u8])> {
+        Self::ALL
+            .into_iter()
+            .find_map(|entry| key.strip_prefix(entry.prefix()).map(|rest| (entry, rest)))
+    }
+}
 
 /// Whether two commits differ in the definition of anything, in any database. Reads only the
 /// catalogs, so the cost does not depend on how far the commits or their rows are apart.
@@ -290,8 +377,12 @@ pub fn schema_differs(store: &KvistStore, a: CommitId, b: CommitId) -> SqlResult
     database_prefixes(&a, &mut prefixes)?;
     database_prefixes(&b, &mut prefixes)?;
     for prefix in &prefixes {
-        // Not the whole catalog: the counters of sequences move with writes.
-        for (kind, _) in KINDS {
+        // Not the whole catalog: metadata and sequence counters move with writes.
+        for entry in CatalogPrefix::ALL {
+            let kind = match entry {
+                CatalogPrefix::Object(kind) => kind.prefix(),
+                CatalogPrefix::Meta | CatalogPrefix::SeqCounter => continue,
+            };
             let start = [prefix, kind].concat();
             let end = next_prefix(&start);
             let range = DiffRange {
@@ -378,7 +469,9 @@ impl Database<'_> {
                 } => (key, Some(old_value), Some(new_value)),
             };
             let key = &key[self.prefix.len()..];
-            if key.starts_with(PREFIX_CAT_META) || key.starts_with(PREFIX_CAT_SEQ) {
+            if let Some((CatalogPrefix::Meta | CatalogPrefix::SeqCounter, _)) =
+                CatalogPrefix::classify(key)
+            {
                 continue;
             }
             let old = read_object(key, old.as_deref(), &self.old);
@@ -454,10 +547,21 @@ fn join_renamed(pairs: &mut Vec<(Option<Object>, Option<Object>)>) {
 
 /// The entry at `key`, or `None` if there is no such object.
 fn read_object(key: &[u8], raw: Option<&[u8]>, side: &Side<'_>) -> Option<Object> {
-    let kind = KINDS.iter().find(|(prefix, _)| key.starts_with(prefix));
-    let (prefix, kind) = kind.copied().unwrap_or((b"\x01cat/", "object"));
-    let key = String::from_utf8_lossy(&key[prefix.len()..]);
-    if kind == "extension" {
+    let Some((CatalogPrefix::Object(kind), suffix)) = CatalogPrefix::classify(key) else {
+        let raw = raw?;
+        let suffix = key.strip_prefix(b"\x01cat/").unwrap_or(key);
+        let key = String::from_utf8_lossy(suffix);
+        return Some(Object {
+            kind: "object",
+            name: key.replace('\0', " ").trim_end().into(),
+            id: None,
+            lines: text_lines(&String::from_utf8_lossy(raw)),
+            is_list: false,
+            stored: Json::Null,
+        });
+    };
+    let key = String::from_utf8_lossy(suffix);
+    if kind == CatalogKind::Extension {
         // One of them is there without an entry, and dropping it adds one.
         let extension = match raw {
             Some(raw) => from_json(raw),
@@ -465,11 +569,11 @@ fn read_object(key: &[u8], raw: Option<&[u8]>, side: &Side<'_>) -> Option<Object
         };
         if raw.is_none() || extension.is_ok() {
             return extension.ok().filter(|e| !e.dropped).map(|e| Object {
-                kind,
+                kind: kind.label(),
                 name: e.name.clone(),
                 id: None,
                 lines: extension_lines(&e),
-                is_list: true,
+                is_list: kind.is_list(),
                 stored: json(&e),
             });
         }
@@ -477,7 +581,7 @@ fn read_object(key: &[u8], raw: Option<&[u8]>, side: &Side<'_>) -> Option<Object
     let raw = raw?;
     // A damaged entry is no reason to hide the others, nor is it one to hide that it changed.
     let object = object_of(kind, raw, side).unwrap_or_else(|_| Object {
-        kind,
+        kind: kind.label(),
         name: key.replace('\0', " ").trim_end().into(),
         id: None,
         lines: text_lines(&String::from_utf8_lossy(raw)),
@@ -487,17 +591,17 @@ fn read_object(key: &[u8], raw: Option<&[u8]>, side: &Side<'_>) -> Option<Object
     Some(object)
 }
 
-fn object_of(kind: &'static str, raw: &[u8], side: &Side<'_>) -> SqlResult<Object> {
+fn object_of(kind: CatalogKind, raw: &[u8], side: &Side<'_>) -> SqlResult<Object> {
     let mut object = Object {
-        kind,
+        kind: kind.label(),
         name: String::new(),
         id: None,
         lines: Vec::new(),
-        is_list: !matches!(kind, "view" | "function"),
+        is_list: kind.is_list(),
         stored: Json::Null,
     };
     match kind {
-        "table" => {
+        CatalogKind::Table => {
             let mut t = read_table(raw)?;
             t.fill_names();
             sort_parts(&mut t);
@@ -506,7 +610,7 @@ fn object_of(kind: &'static str, raw: &[u8], side: &Side<'_>) -> SqlResult<Objec
             object.lines = table_lines(&t, side)?;
             object.stored = json(&t);
         }
-        "view" => {
+        CatalogKind::View => {
             let mut v: ViewSchema = from_json(raw)?;
             v.triggers.sort_by(|a, b| a.name.cmp(&b.name));
             let name = relation(&v.schema, &v.name);
@@ -525,14 +629,14 @@ fn object_of(kind: &'static str, raw: &[u8], side: &Side<'_>) -> SqlResult<Objec
                 .extend(trigger_lines(&v.triggers, &v.schema, &v.name));
             object.stored = json(&v);
         }
-        "function" => {
+        CatalogKind::Function => {
             let f: FunctionSchema = from_json(raw)?;
             object.kind = f.kind.name();
             object.name = label(&f.schema, &f.signature());
             object.lines = text_lines(function_definition(&f).trim_end_matches('\n'));
             object.stored = json(&f);
         }
-        "enum" => {
+        CatalogKind::Enum => {
             let e: EnumSchema = from_json(raw)?;
             let name = relation(&e.schema, &e.name);
             let labels = e.variants.iter().map(|v| quote(v)).collect();
@@ -540,7 +644,7 @@ fn object_of(kind: &'static str, raw: &[u8], side: &Side<'_>) -> SqlResult<Objec
             object.lines = block(format!("CREATE TYPE {name} AS ENUM ("), labels, ");");
             object.stored = json(&e);
         }
-        "composite type" => {
+        CatalogKind::Composite => {
             let c: CompositeSchema = from_json(raw)?;
             let name = relation(&c.schema, &c.name);
             let fields = c.fields.iter().map(|f| {
@@ -552,24 +656,29 @@ fn object_of(kind: &'static str, raw: &[u8], side: &Side<'_>) -> SqlResult<Objec
             object.lines = block(format!("CREATE TYPE {name} AS ("), fields.collect(), ");");
             object.stored = json(&c);
         }
-        "sequence" => {
+        CatalogKind::Sequence => {
             let s: SequenceSchema = from_json(raw)?;
             object.name = label(&s.schema, &s.name);
             object.id = Some(s.id);
             object.lines = sequence_lines(&s, side);
             object.stored = json(&s);
         }
-        "schema" => {
+        CatalogKind::Schema => {
             let s: SchemaMeta = from_json(raw)?;
             object.lines = vec![format!("CREATE SCHEMA {};", pg_quote_ident(&s.name)).into()];
             object.name = s.name;
         }
-        "database" => {
+        CatalogKind::Extension => {
+            let e: InstalledExtension = from_json(raw)?;
+            object.name = e.name.clone();
+            object.lines = extension_lines(&e);
+            object.stored = json(&e);
+        }
+        CatalogKind::Database => {
             let d: DatabaseMeta = from_json(raw)?;
             object.lines = vec![format!("CREATE DATABASE {};", pg_quote_ident(&d.name)).into()];
             object.name = d.name;
         }
-        _ => return Err(SqlError::internal("an entry of a newer version")),
     }
     Ok(object)
 }
@@ -622,11 +731,11 @@ fn table_lines(t: &TableSchema, side: &Side<'_>) -> SqlResult<Vec<Line>> {
         match (col_default_sql(t, i), c.identity) {
             (_, Some(Identity::Always)) => item.push_str(" GENERATED ALWAYS AS IDENTITY"),
             (_, Some(Identity::ByDefault)) => item.push_str(" GENERATED BY DEFAULT AS IDENTITY"),
-            (Some(e), _) if c.generated_expr.is_some() => {
+            (Some(e), None) if c.generated_expr.is_some() => {
                 item.push_str(&format!(" GENERATED ALWAYS AS ({e}) STORED"));
             }
-            (Some(e), _) => item.push_str(&format!(" DEFAULT {e}")),
-            (None, _) => {}
+            (Some(e), None) => item.push_str(&format!(" DEFAULT {e}")),
+            (None, None) => {}
         }
         items.push(item);
     }
@@ -781,6 +890,7 @@ fn line_diff<'a>(mut old: &'a [Line], mut new: &'a [Line]) -> Vec<(char, &'a Lin
 }
 
 /// Where two entries differ first, and what they have there.
+#[allow(clippy::wildcard_enum_match_arm)] // Mismatched `serde_json::Value` pairs fall through to direct equality.
 fn first_difference(old: &Json, new: &Json) -> Option<(String, String, String)> {
     let inside = |key: &str, old: &Json, new: &Json| {
         let (path, old, new) = first_difference(old, new)?;
@@ -849,32 +959,31 @@ impl Database<'_> {
         let mut rows = RowDiff::new(old, new, options);
         let (a, b) = (self.old.view.inner, self.new.view.inner);
         let start_of = |t: &TableSchema| [self.prefix, &row_prefix(t.id)].concat();
-        match (old, new) {
-            (Some(old), Some(new)) if old.id == new.id => {
-                let start = start_of(old);
-                let end = next_prefix(&start);
-                let range = DiffRange {
-                    start: Some(&start),
-                    end: end.as_deref(),
-                };
-                self.store.for_each_difference(a, b, range, |d| {
-                    rows.add(d.old.map(RawRow::Shared), d.new.map(RawRow::Shared))
-                })?;
-            }
+        if let (Some(old), Some(new)) = (old, new)
+            && old.id == new.id
+        {
+            let start = start_of(old);
+            let end = next_prefix(&start);
+            let range = DiffRange {
+                start: Some(&start),
+                end: end.as_deref(),
+            };
+            self.store.for_each_difference(a, b, range, |d| {
+                rows.add(d.old.map(RawRow::Shared), d.new.map(RawRow::Shared))
+            })?;
+        } else {
             // Different tables: all rows of one are gone, and all of the other are new.
-            _ => {
-                for (table, snap) in [(old, a), (new, b)] {
-                    let Some(table) = table else { continue };
-                    let is_old = std::ptr::eq(snap, a);
-                    let read = snap.for_each_prefix(&start_of(table), |_, raw| {
-                        let row = Some(RawRow::Bytes(raw));
-                        match is_old {
-                            true => rows.add(row, None),
-                            false => rows.add(None, row),
-                        }
-                    });
-                    read.map_err(|e| e.map_or_else(|e| e, SqlError::from))?;
-                }
+            for (table, snap) in [(old, a), (new, b)] {
+                let Some(table) = table else { continue };
+                let is_old = std::ptr::eq(snap, a);
+                let read = snap.for_each_prefix(&start_of(table), |_, raw| {
+                    let row = Some(RawRow::Bytes(raw));
+                    match is_old {
+                        true => rows.add(row, None),
+                        false => rows.add(None, row),
+                    }
+                });
+                read.map_err(|e| e.map_or_else(|e| e, SqlError::from))?;
             }
         }
         Ok(rows.finish(&self.name))
@@ -893,12 +1002,11 @@ impl RawRow<'_> {
             Self::Shared(value) => value.read()?,
             Self::Bytes(raw) => raw.to_vec(),
         };
-        let row = table.as_ref().map(|(_, decoder)| decoder.decode(&raw));
+        let row = table
+            .as_ref()
+            .and_then(|(_, decoder)| decoder.decode(&raw).ok());
         // Show what is there if a row is damaged.
-        Ok(match row {
-            Some(Ok(row)) => row,
-            _ => vec![Value::Bytea(raw)],
-        })
+        Ok(row.unwrap_or_else(|| vec![Value::Bytea(raw)]))
     }
 }
 
@@ -989,7 +1097,7 @@ impl<'a> RowDiff<'a> {
         }
         let not_compared = match &self.columns {
             Some(columns) if self.seen > 0 => columns.unknown.clone(),
-            _ => Vec::new(),
+            Some(_) | None => Vec::new(),
         };
         let [added, removed, modified] = self.counts;
         if added + removed + modified == 0 && !self.truncated && not_compared.is_empty() {

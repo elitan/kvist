@@ -6,3 +6,6 @@ publish = false
 
 [dependencies]
 northstack.workspace = true
+
+[lints]
+workspace = true

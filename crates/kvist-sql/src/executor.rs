@@ -8987,7 +8987,9 @@ impl Session {
                             _ => Value::Bool(self.store.try_advisory_lock(&key, owner, for_tx)),
                         })
                     }
-                    _ => unreachable!(),
+                    _ => Err(SqlError::internal(format!(
+                        "unhandled session function: {lname}"
+                    ))),
                 }
             }
             Expr::Function { name, args, .. }

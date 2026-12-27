@@ -119,6 +119,8 @@ async fn copies_of_a_long_history_are_complete_while_commits_go_on() {
     let runtime = tokio::runtime::Handle::current();
     let mut acked = [HISTORY; WRITERS];
 
+    // Fault test bridging sync writer threads and async calls on a multi_thread test runtime.
+    #[allow(clippy::disallowed_methods)]
     tokio::task::block_in_place(|| {
         for audit in [false, true] {
             let to = |kind: &str| dir.path().join(kind);

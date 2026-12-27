@@ -14,8 +14,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// The longest message of a client that logs in, not counting the byte for its type.
 ///
-/// Must stay equal to the limit in `server.rs`. `kvist-proxy` uses this one where it answers for
-/// branches that don't exist, and its tests compare the two.
+/// Shared by `kvist-wire` (`server.rs`) and `kvist-proxy` so the pre-auth message limit cannot drift.
 pub const MAX_SASL_MESSAGE_LEN: usize = 64 * 1024;
 
 /// Looks up the password for a branch; `None` if the branch does not exist.

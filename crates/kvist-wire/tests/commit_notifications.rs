@@ -497,6 +497,8 @@ async fn commits_are_announced_after_the_queue_was_replaced() {
     srv.store.create_branch("dev", "main").unwrap();
     let store = srv.store.clone();
     let delete = tokio::task::spawn_blocking(move || store.delete_branch("dev").unwrap());
+    // Test synchronization on a multi_thread test runtime.
+    #[allow(clippy::disallowed_methods)]
     tokio::task::block_in_place(|| deleted.recv().unwrap());
     srv.store.create_branch("dev", "main").unwrap();
     let mut on_dev = srv.listen("dev", &DEV).await;

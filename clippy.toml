@@ -2,4 +2,6 @@
 # writes fails with "database is locked" when another write happens in between.
 disallowed-methods = [
   { path = "sqlx::Pool::begin", reason = "use northstack::db::begin(&pool) (BEGIN IMMEDIATE), see `just guide` -> Database" },
+  { path = "std::env::args", reason = "panics on non-UTF-8 arguments; use std::env::args_os instead" },
+  { path = "tokio::task::block_in_place", reason = "can exhaust Tokio's blocking pool; use the audited run_sync helper in kvist-wire/src/server.rs or spawn_blocking" },
 ]
