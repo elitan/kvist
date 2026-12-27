@@ -125,12 +125,8 @@ impl Session {
                 *e = Expr::Literal(value);
             }
         });
-        // It would read nothing then, and so never run again, whatever a setting is later.
-        if let Some(before) = before
-            && is_never_true(&condition, env)
-            && !is_never_true(&before, env)
-        {
-            return before;
+        if let Some(before) = before {
+            keep_what_is_empty_now(&before, condition.to_mut(), env);
         }
         condition
     }
@@ -213,6 +209,28 @@ fn shorten_null_tests(
             };
         }
         _ => {}
+    }
+}
+
+/// Undo folding where it shows that no row matches now. A live query would read nothing for that, and
+/// so never run again for those rows, whatever a setting is later. This also holds for one side of an
+/// `OR`, as each can have a plan of its own.
+fn keep_what_is_empty_now(before: &Expr, folded: &mut Expr, env: &RowEnv<'_>) {
+    if is_never_true(folded, env) && !is_never_true(before, env) {
+        *folded = before.clone();
+        return;
+    }
+    if let (
+        Expr::Binary {
+            left: left_before,
+            op: BinaryOp::And | BinaryOp::Or,
+            right: right_before,
+        },
+        Expr::Binary { left, right, .. },
+    ) = (before, folded)
+    {
+        keep_what_is_empty_now(left_before, left, env);
+        keep_what_is_empty_now(right_before, right, env);
     }
 }
 

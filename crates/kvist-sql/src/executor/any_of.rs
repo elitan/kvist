@@ -1,6 +1,6 @@
 //! Finding the rows for `a = 1 OR b = 2` with a plan of its own for each side.
 
-use super::ordered::{alternatives, is_or};
+use super::ordered::{alternatives, is_or, plan_ordered_scan};
 use super::*;
 use crate::key_lookup::{SCANNED_ROWS_PER_LOOKUP, estimate_cost, is_one_column};
 use crate::old_keys::{odd_entries, odd_keys};
@@ -39,8 +39,8 @@ pub(crate) fn find_any_of(
     schema: &TableSchema,
     alias: Option<&str>,
     filter: &Expr,
+    (order_by, limit): (&[OrderByExpr], Option<usize>),
     other: &ScanPlan,
-    limit: Option<usize>,
 ) -> SqlResult<Option<AnyOf>> {
     let is_scan = matches!(other, ScanPlan::SeqScan { .. });
     let is_index = matches!(
@@ -64,6 +64,15 @@ pub(crate) fn find_any_of(
         .collect();
     if ors.is_empty() {
         return Ok(None);
+    }
+    // The page after a row, `a > 5 OR a = 5 AND id > 7`: the index has the rows in order from there on,
+    // so nobody has to sort them, or keep all of them in memory.
+    if is_index && !order_by.is_empty() {
+        let all = Some(usize::MAX);
+        let walk = plan_ordered_scan(schema, alias, Some(filter), order_by, all, other);
+        if walk.is_some_and(|w| w.starts_after_a_row()) {
+            return Ok(None);
+        }
     }
 
     let rows = row_prefix(schema.id);
@@ -319,14 +328,14 @@ impl Found<'_> {
                 index, eq, low, high, ..
             } => {
                 let (start, end) = index_range(schema, index.as_ref(), eq, low, high, env)?;
-                let prefix = match index {
-                    None => ROW_PREFIX_LEN,
-                    Some(_) => INDEX_PREFIX_LEN,
+                let Some(prefix) = equal_prefix(schema, index.as_ref(), eq, env)? else {
+                    return Ok(true);
                 };
-                let odd = match first_tag(&start, &end, prefix) {
+                let mut odd = match first_tag(&start, &end, prefix.len()) {
                     Some((before, tag)) => odd_entries(self.view, before, tag)?,
                     None => Vec::new(),
                 };
+                odd.extend(odd_keys(self.view, &prefix, key_start(index.as_ref()))?);
                 let (start, end) = (start.as_deref(), end.as_deref());
                 let Some(entries) = self.range(start, end, index.is_some())? else {
                     return Ok(false);

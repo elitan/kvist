@@ -299,7 +299,7 @@ pub fn plan_table_scan(
         return Ok(plan);
     };
     let limit = limit_hint.filter(|_| order_by.is_empty());
-    let any_of = find_any_of(planning, schema, alias, filter, &plan, limit)?;
+    let any_of = find_any_of(planning, schema, alias, filter, (order_by, limit), &plan)?;
     Ok(any_of.map_or(plan, ScanPlan::AnyOf))
 }
 

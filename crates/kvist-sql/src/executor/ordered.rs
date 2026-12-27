@@ -90,6 +90,12 @@ impl OrderedScan {
         matches!(self.other, Some(Other::Lookups(_))) && !self.ors.is_empty()
     }
 
+    /// Does an `OR` tell where to start in the index that is used anyway, and are the rows in order
+    /// from there on?
+    pub(super) fn starts_after_a_row(&self) -> bool {
+        self.within_base && self.sorted && !self.whole_groups && !self.ors.is_empty()
+    }
+
     fn has_range(&self) -> bool {
         let bounds = (&self.low, &self.high);
         !matches!(bounds, (BoundExpr::Unbounded, BoundExpr::Unbounded)) || !self.ors.is_empty()

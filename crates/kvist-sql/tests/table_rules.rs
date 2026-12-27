@@ -173,7 +173,7 @@ fn lookups_use_expression_indexes() {
         ),
         (
             "SELECT id FROM t WHERE slug(title) = 't7' OR id = 9 ORDER BY id",
-            "SeqScan",
+            "by_slug",
             "7;9",
         ),
         (

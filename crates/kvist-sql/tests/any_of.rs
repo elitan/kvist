@@ -338,6 +338,17 @@ fn a_scan_stays_if_it_is_better() {
     let any = "SELECT * FROM docs WHERE owner < 20 OR reader < 20";
     assert!(explain(&mut s, any).contains("AnyOf"));
     assert!(!explain(&mut s, &format!("{any} LIMIT 1")).contains("AnyOf"));
+    // The page after a row: the index that is used anyway has the rows in order from there on.
+    let page = "SELECT * FROM docs WHERE reader >= 1900 AND (reader > 1990 OR reader = 1990 AND id > 19905)";
+    let sorted = explain(&mut s, &format!("{page} ORDER BY reader, id"));
+    assert!(
+        sorted.contains("docs_reader") && !sorted.contains("AnyOf"),
+        "{sorted}"
+    );
+    for order in ["", "ORDER BY note", "ORDER BY reader, note"] {
+        let plan = explain(&mut s, &format!("{page} {order}"));
+        assert!(plan.contains("AnyOf"), "{order}: {plan}");
+    }
     // One column has a list of values.
     let plan = explain(&mut s, "SELECT * FROM docs WHERE owner = 7 OR owner = 8");
     assert!(plan.contains("KeyLookup"), "{plan}");
