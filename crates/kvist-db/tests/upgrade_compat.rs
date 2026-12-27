@@ -6,13 +6,14 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use kvist_db::{KvistDb, KvistDbManager, LocalObjectStore, StoreConfig};
-use kvist_sql::Session;
 use kvist_sql::catalog::{encode_row_key, index_prefix};
 use kvist_sql::numeric::PgNumeric;
 use kvist_sql::types::{Value, encode_row};
+use kvist_sql::{PART_BYTES, Session, SqlResult, parse_one};
 use kvist_store::{KvistStore, PAGE_SIZE, SimClock, SimIo, WriteBatch};
 use rand::prelude::*;
 use rand::rngs::StdRng;
@@ -62,6 +63,55 @@ fn on(db: &KvistDb, branch: &str, sql: &str) -> String {
         }
         Err(e) => format!("ERROR {e}"),
     }
+}
+
+/// The rows of a query that the server can send while it reads them, or the error, and whether it
+/// did so. A part ends after `part_bytes`. `setup` runs before it.
+fn in_parts(db: &KvistDb, setup: &str, query: &str, part_bytes: usize) -> (String, bool) {
+    // The size belongs to all tests.
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _alone = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut s = db.session_on("main").unwrap();
+    s.execute_sql(setup).unwrap();
+    let stmt = parse_one(query).unwrap();
+    assert!(s.can_stream(&stmt), "{query}");
+    let copy = parse_one(&format!("COPY ({query}) TO STDOUT")).unwrap();
+    let mut streams = false;
+    let mut read = || -> SqlResult<_> {
+        let (first, rest) = s.execute_in_parts(&stmt, &[], Vec::new(), |_| Ok(()))?;
+        let mut rows = first.rows;
+        streams = rest.is_some();
+        if let Some((mut stream, _running)) = rest {
+            while !stream.is_done() {
+                rows.extend(s.next_rows(&mut stream)?);
+            }
+        }
+        let mut copy = s.begin_copy_out(&copy)?;
+        let mut copied = Vec::new();
+        while let Some(part) = s.copy_out_rows(&mut copy)? {
+            copied.extend(part);
+        }
+        assert_eq!(rows, copied, "{query}");
+        Ok(rows)
+    };
+    let usual = PART_BYTES.swap(part_bytes, Relaxed);
+    let rows = read();
+    PART_BYTES.store(usual, Relaxed);
+    let row = |r: &Vec<Value>| r.iter().map(Value::to_string).collect::<Vec<_>>().join("|");
+    let rows = match rows {
+        Ok(rows) => rows.iter().map(row).collect::<Vec<_>>().join(" "),
+        Err(e) => format!("ERROR {e}"),
+    };
+    (rows, streams)
+}
+
+/// One row for each part, and the usual size.
+const PART_SIZES: [usize; 2] = [1, 256 * 1024];
+
+fn sorted(rows: &str) -> String {
+    let mut rows: Vec<&str> = rows.split(' ').collect();
+    rows.sort_unstable();
+    rows.join(" ")
 }
 
 #[track_caller]
@@ -1605,6 +1655,15 @@ fn wrong_lookups(db: &KvistDb, state: &str) -> Vec<String> {
                 );
                 compare(q.clone(), on(db, "main", &q), all.clone());
             }
+            for size in PART_SIZES {
+                let q = format!("SELECT {id} FROM {table} WHERE {c}");
+                let found = in_parts(db, "SELECT 1", &q, size).0;
+                compare(
+                    format!("in parts of {size}: {q}"),
+                    sorted(&found),
+                    sorted(&all),
+                );
+            }
             for write in [
                 format!("UPDATE {table} SET {id} = {id} + 1000 WHERE {c}"),
                 format!("DELETE FROM {table} WHERE {c}"),
@@ -1831,6 +1890,34 @@ fn old_index_entries_go_away_with_their_rows() {
     }
 }
 
+fn float_key(bits: u64) -> Vec<u8> {
+    [&[0x03][..], &bits.to_be_bytes()].concat()
+}
+
+/// Gives all zeros and NaNs the keys that older versions had for `-0` and for a NaN with a sign.
+fn use_old_float_keys(db: &KvistDb) -> usize {
+    let mut batch = WriteBatch::new("main");
+    let mut moved = 0;
+    let all = db.store().read_branch("main").unwrap();
+    for (key, value) in all.range(None, None).unwrap() {
+        for (new, old) in [
+            (float_key(1 << 63), float_key(0x7FFF_FFFF_FFFF_FFFF)),
+            (
+                float_key(0xFFF8_0000_0000_0000),
+                float_key(0x0007_FFFF_FFFF_FFFF),
+            ),
+        ] {
+            if let Some(at) = key.windows(9).position(|w| w == new) {
+                batch.delete(key.clone());
+                batch.put([&key[..at], &old, &key[at + 9..]].concat(), value.clone());
+                moved += 1;
+            }
+        }
+    }
+    db.store().commit(batch).unwrap();
+    moved
+}
+
 /// Older versions had another key for `-0`, and for a NaN with a sign. They left the entry of `-0`
 /// in an index when the row got another value.
 #[test]
@@ -1845,31 +1932,14 @@ fn lookups_find_old_keys_of_zero_and_nan() {
          INSERT INTO one VALUES (0, 1), ('NaN', 2), (1, 3);
          INSERT INTO uni VALUES (1, 1, 0), (2, 1, 'NaN'), (3, 1, 1), (4, 2, 0);
          INSERT INTO refs VALUES (1, 0), (2, 'NaN')");
-    let float = |bits: u64| [&[0x03][..], &bits.to_be_bytes()].concat();
-    let mut batch = WriteBatch::new("main");
-    let mut moved = 0;
-    let all = db.store().read_branch("main").unwrap();
-    for (key, value) in all.range(None, None).unwrap() {
-        for (new, old) in [
-            (float(1 << 63), float(0x7FFF_FFFF_FFFF_FFFF)),
-            (float(0xFFF8_0000_0000_0000), float(0x0007_FFFF_FFFF_FFFF)),
-        ] {
-            if let Some(at) = key.windows(9).position(|w| w == new) {
-                batch.delete(key.clone());
-                batch.put([&key[..at], &old, &key[at + 9..]].concat(), value.clone());
-                moved += 1;
-            }
-        }
-    }
     // Two rows of `one`, and three of `uni` in both indexes.
-    assert_eq!(moved, 8);
-    db.store().commit(batch).unwrap();
+    assert_eq!(use_old_float_keys(&db), 8);
     // The row gets a new key, and the old one stays in both indexes.
     let entries = |db: &KvistDb| {
         let view = db.store().read_branch("main").unwrap();
         let all = view.range(None, None).unwrap();
         (all.into_iter())
-            .filter(|(k, _)| k.windows(9).any(|w| w == float(0x7FFF_FFFF_FFFF_FFFF)))
+            .filter(|(k, _)| k.windows(9).any(|w| w == float_key(0x7FFF_FFFF_FFFF_FFFF)))
             .collect::<Vec<_>>()
     };
     let before = entries(&db);
@@ -1929,6 +1999,158 @@ fn lookups_find_old_keys_of_zero_and_nan() {
             };
             assert!(is_right, "{begin}{sql}: {found:?}, not {want:?}");
         }
+    }
+}
+
+/// Compares queries that read the primary key `key` of `table` in parts with ones that can't use it.
+/// Every row has another `v`. What differs goes to `wrong`.
+fn check_parts(db: &KvistDb, table: &str, key: &[&str], ranges: &[&str], wrong: &mut Vec<String>) {
+    for direction in ["ASC", "DESC"] {
+        for columns in 0..=key.len() {
+            let order = |by: &dyn Fn(&str) -> String| {
+                let keys = key[..columns].iter().map(|c| by(c) + " " + direction);
+                match columns {
+                    0 => String::new(),
+                    _ => format!("ORDER BY {}", keys.collect::<Vec<_>>().join(", ")),
+                }
+            };
+            for range in ["true"].iter().chain(ranges) {
+                // Rows that tie can come in any order.
+                let output = match columns == key.len() {
+                    true => "v".to_string(),
+                    false => key[..columns.max(1)].join(", "),
+                };
+                let slow = format!(
+                    "SELECT {output} FROM {table} WHERE CASE WHEN {range} THEN true ELSE false END {}",
+                    order(&|c| format!("CASE WHEN true THEN {c} END"))
+                );
+                let mut want = on(db, "main", &slow);
+                assert!(
+                    !want.is_empty() && !want.starts_with("ERROR"),
+                    "{slow}: {want}"
+                );
+                let query = format!(
+                    "SELECT {output} FROM {table} WHERE {range} {}",
+                    order(&|c| c.into())
+                );
+                for setup in ["SELECT 1", "BEGIN"] {
+                    for size in PART_SIZES {
+                        let mut found = in_parts(db, setup, &query, size).0;
+                        if columns == 0 {
+                            (found, want) = (sorted(&found), sorted(&want));
+                        }
+                        if found != want {
+                            wrong
+                                .push(format!("{setup}, {size}: {query}: {found:?}, not {want:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Large results are read in the order of the keys, which is not that of the values if there are
+/// keys of several versions.
+#[test]
+fn results_in_parts_have_the_rows_with_old_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = KvistDb::open(dir.path()).unwrap();
+    let run = |sql: &str| assert_eq!(on(&db, "main", sql), "", "{sql}");
+    run("CREATE TABLE n1 (n FLOAT8 PRIMARY KEY, v INT);
+         CREATE TABLE w1 (w TEXT PRIMARY KEY, v INT);
+         CREATE TABLE ng (n FLOAT8, g INT, v INT, PRIMARY KEY (n, g));
+         CREATE TABLE gn (g INT, n FLOAT8, v INT, PRIMARY KEY (g, n));
+         CREATE TABLE wg (w TEXT, g INT, v INT, PRIMARY KEY (w, g));
+         CREATE TABLE gw (g INT, w TEXT, v INT, PRIMARY KEY (g, w))");
+    // Old and new keys take turns.
+    let fill = |rest: u32, w: &str| {
+        let rows = format!("FROM generate_series(1, 24) i WHERE i % 2 = {rest}");
+        let w = format!("(right('0' || i, 2) || ':00:00')::{w}");
+        run(&format!(
+            "INSERT INTO n1 SELECT i * 0.5, i {rows}; INSERT INTO w1 SELECT {w}, i {rows};
+             INSERT INTO ng SELECT i * 0.5, i % 3, i {rows}; INSERT INTO wg SELECT {w}, i % 3, i {rows};
+             INSERT INTO gn SELECT i % 3, i * 0.5, i {rows}; INSERT INTO gw SELECT i % 3, {w}, i {rows}"
+        ));
+    };
+    fill(0, "text");
+    set_key_types(&db, "Numeric", "Interval");
+    fill(1, "interval");
+
+    let mut wrong = Vec::new();
+    for (n, w) in [("Numeric", "Interval"), ("Float8", "Text")] {
+        set_key_types(&db, n, w);
+        let ns = &["n > 3", "n <= 4", "n >= 3 AND n < 8"][..];
+        let ws = &[
+            "w > '05:00:00'",
+            "w <= '08:00:00'",
+            "w >= '03:00:00' AND w < '09:00:00'",
+        ][..];
+        let gs = &["g > 0", "g <= 1"][..];
+        for (table, key, ranges) in [
+            ("n1", &["n"][..], ns),
+            ("w1", &["w"], ws),
+            ("ng", &["n", "g"], ns),
+            ("wg", &["w", "g"], ws),
+            ("gn", &["g", "n"], gs),
+            ("gw", &["g", "w"], gs),
+        ] {
+            check_parts(&db, table, key, ranges, &mut wrong);
+            // The columns hold values of both types.
+            let query = format!("SELECT * FROM {table}");
+            let (found, streams) = in_parts(&db, "SELECT 1", &query, 1);
+            let want = on(&db, "main", &query);
+            if sorted(&found) != sorted(&want) {
+                wrong.push(format!("{n}, {w}: {query}: {found:?}, not {want:?}"));
+            }
+            // As text, `9 hours` and `09:00:00` differ.
+            if !streams && (w == "Text" || !table.contains('w')) {
+                wrong.push(format!("{n}, {w}: {query} was not sent in parts"));
+            }
+        }
+    }
+
+    // The same for `-0.0` and NaN.
+    run("CREATE TABLE f1 (f FLOAT8 PRIMARY KEY, v INT);
+         CREATE TABLE fg (f FLOAT8, g INT, v INT, PRIMARY KEY (f, g));
+         CREATE TABLE gf (g INT, f FLOAT8, v INT, PRIMARY KEY (g, f));
+         INSERT INTO f1 VALUES (0, 1), ('NaN', 2), (1, 3), (-1, 4), ('Infinity', 5);
+         INSERT INTO fg SELECT f, g, v + 10 * g FROM f1, generate_series(1, 2) g;
+         INSERT INTO gf SELECT g, f, v + 10 * g FROM f1, generate_series(1, 2) g");
+    assert_eq!(use_old_float_keys(&db), 10);
+    let fs = &[
+        "f >= 0",
+        "f > 0",
+        "f <= 0",
+        "f < 1",
+        "f >= 'NaN'",
+        "f >= 0 AND f < 1",
+    ][..];
+    check_parts(&db, "f1", &["f"], fs, &mut wrong);
+    check_parts(&db, "fg", &["f", "g"], fs, &mut wrong);
+    check_parts(&db, "gf", &["g", "f"], &["g > 1"], &mut wrong);
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+
+    // Without old keys, the order of the first column is that of its values.
+    run(
+        "CREATE TABLE fresh_n (n NUMERIC, g INT, PRIMARY KEY (n, g));
+         CREATE TABLE fresh_w (w TEXT, g INT, PRIMARY KEY (w, g));
+         INSERT INTO fresh_n SELECT i, i FROM generate_series(1, 9) i;
+         INSERT INTO fresh_w SELECT i || ' h', i FROM generate_series(1, 9) i",
+    );
+    for query in [
+        "SELECT g FROM fresh_n ORDER BY n",
+        "SELECT g FROM fresh_n WHERE n > 0 ORDER BY n DESC, g DESC",
+        "SELECT g FROM fresh_w WHERE w > '0' ORDER BY w, g",
+        "SELECT v FROM gn ORDER BY g",
+        "SELECT v FROM gn WHERE g >= 0",
+    ] {
+        assert!(in_parts(&db, "SELECT 1", query, 1).1, "{query}");
     }
 }
 

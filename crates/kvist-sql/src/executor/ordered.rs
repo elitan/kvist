@@ -588,15 +588,23 @@ impl Walk<'_> {
     }
 }
 
-/// Are there keys that are not where the values of a column belong? See [`crate::old_keys`].
-/// `column` is the key up to the column.
-fn has_odd_keys(view: &dyn KvView, column: &[u8], dt: &DataType) -> SqlResult<bool> {
-    let tag = match dt {
-        DataType::Float4 | DataType::Float8 => old_keys::FLOAT,
-        DataType::Text => old_keys::TEXT,
-        DataType::Numeric => old_keys::NUMERIC,
-        DataType::Interval => old_keys::INTERVAL,
-        _ => return Ok(false),
+/// What the keys of a column start with, if older versions wrote others too. See
+/// [`crate::old_keys`].
+pub(super) fn tag_with_odd_keys(dt: &DataType) -> Option<u8> {
+    match dt {
+        DataType::Float4 | DataType::Float8 => Some(old_keys::FLOAT),
+        DataType::Text => Some(old_keys::TEXT),
+        DataType::Numeric => Some(old_keys::NUMERIC),
+        DataType::Interval => Some(old_keys::INTERVAL),
+        _ => None,
+    }
+}
+
+/// Are there keys that are not where the values of a column belong? `column` is the key up to the
+/// column.
+pub(super) fn has_odd_keys(view: &dyn KvView, column: &[u8], dt: &DataType) -> SqlResult<bool> {
+    let Some(tag) = tag_with_odd_keys(dt) else {
+        return Ok(false);
     };
     for (from, to) in old_keys::odd_ranges(column, tag) {
         if !(view.kv_range_limit(Some(&from), Some(&to), Some(1))?).is_empty() {

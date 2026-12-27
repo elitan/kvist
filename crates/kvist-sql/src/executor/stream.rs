@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::describe::{columns_of, settle_types};
-use super::ordered::{is_float, is_sortable};
+use super::ordered::{has_odd_keys, is_float, is_sortable, tag_with_odd_keys};
 use super::select::star_columns;
 use super::*;
 
@@ -145,13 +145,38 @@ impl RowStream {
             .map_err(scan_error)?;
         self.range = (last.filter(|_| self.limit != Some(0)))
             .map(|key| rest_of(start, end, key, self.backwards));
-        let known = (self.columns.iter()).map(|c| (c.name.clone(), Some(c.data_type.clone())));
-        if settle_types(known.collect(), &mut out) != self.columns {
-            return Err(SqlError::internal(
-                "a value does not have the type of its column",
-            ));
+        let has_right_types = |rows: &mut [Vec<Value>]| {
+            let known = (self.columns.iter()).map(|c| (c.name.clone(), Some(c.data_type.clone())));
+            settle_types(known.collect(), rows) == self.columns
+        };
+        if !has_right_types(&mut out) {
+            intervals_to_text(&self.columns, &mut out)?;
+            if !has_right_types(&mut out) {
+                return Err(SqlError::internal(
+                    "a value does not have the type of its column",
+                ));
+            }
         }
         Ok(out)
+    }
+}
+
+/// `INTERVAL` columns of the first release are `TEXT` now, but later versions stored intervals there.
+fn intervals_to_text(columns: &[ColumnInfo], rows: &mut [Vec<Value>]) -> SqlResult<()> {
+    for value in rows.iter_mut().flat_map(|row| row.iter_mut().zip(columns)) {
+        if let (value @ Value::Interval(_), DataType::Text) = (value.0, &value.1.data_type) {
+            *value = value.cast_to(&DataType::Text)?;
+        }
+    }
+    Ok(())
+}
+
+/// The first release stored `INTERVAL` as text, which is sent as it is.
+fn may_hold_texts(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Interval => true,
+        DataType::Array(element) => may_hold_texts(element),
+        _ => false,
     }
 }
 
@@ -225,7 +250,8 @@ fn is_plain_key(expr: &Expr) -> bool {
     )
 }
 
-/// Does the order of row keys satisfy `ORDER BY`? If so, whether that is from the last one.
+/// Does the order of row keys satisfy `ORDER BY`? If so, whether that is from the last one. Only
+/// certain if the first column has no odd keys.
 fn key_order(table: &TableSchema, alias: Option<&str>, order_by: &[OrderByExpr]) -> Option<bool> {
     let Some(first) = order_by.first() else {
         return Some(false);
@@ -243,7 +269,10 @@ fn key_order(table: &TableSchema, alias: Option<&str>, order_by: &[OrderByExpr])
         };
         let data_type = &table.columns[c].data_type;
         // Older versions wrote other keys for `-0.0` than for `0.0`.
-        let in_key_order = is_sortable(data_type) && !is_float(data_type);
+        // Odd keys of a later column can be behind any value of those before it.
+        let in_key_order = is_sortable(data_type)
+            && !is_float(data_type)
+            && (i == 0 || tag_with_odd_keys(data_type).is_none());
         if table.col_index(name) != Some(c) || ob.asc != first.asc || !in_key_order {
             return None;
         }
@@ -255,6 +284,7 @@ fn key_order(table: &TableSchema, alias: Option<&str>, order_by: &[OrderByExpr])
 
 /// The scan of a statement that may stop after one part.
 pub(super) struct FirstPart<'a> {
+    pub(super) view: &'a dyn KvView,
     pub(super) table: &'a TableSchema,
     pub(super) alias: Option<&'a str>,
     pub(super) names: &'a [(Option<String>, String)],
@@ -412,6 +442,17 @@ impl Session {
             Some(backwards) if !stops_early && !has_other_needs => backwards,
             _ => return Ok(None),
         };
+        let needs_key_order =
+            !scan.order_by.is_empty() || matches!(base, ScanPlan::IndexRangeScan { .. });
+        if let (true, Some(&first)) = (needs_key_order, table.primary_key.first())
+            && has_odd_keys(
+                scan.view,
+                &row_prefix(table.id),
+                &table.columns[first].data_type,
+            )?
+        {
+            return Ok(None);
+        }
         let scope = |key: Vec<u8>| [&self.db_prefix[..], &key].concat();
         let (start, end) = (start.map(scope), end.map(scope));
         let range = (start.as_deref(), end.as_deref());
@@ -429,7 +470,8 @@ impl Session {
         let decoder = RowDecoder::new(table);
         let (mut rows, mut bytes) = (KeyedRows::new(), 0);
         let mut is_too_large = false;
-        let shorten = |row: &mut ValueReader<'_>| match scan.columns {
+        let columns = scan.columns;
+        let shorten = |row: &mut ValueReader<'_>| match columns {
             Some(columns) => columns.shorten(row),
             None => Ok(None),
         };
@@ -527,6 +569,7 @@ impl Session {
             .filter(|c| c.len() == stream.outputs.len())
             // The fields of a composite type have types of their own.
             .filter(|c| c.iter().all(|c| c.data_type.composite().is_none()))
+            .filter(|c| !c.iter().any(|c| may_hold_texts(&c.data_type)))
         else {
             return Ok(None);
         };

@@ -7222,6 +7222,7 @@ impl Session {
                 offer,
                 &base,
                 &stream::FirstPart {
+                    view,
                     table: tbl,
                     alias,
                     names: &names,
