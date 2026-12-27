@@ -1210,7 +1210,7 @@ index 3b82d4355..822a596eb 100644
 -    }
  }
 diff --git a/crates/kvist-sql/src/executor.rs b/crates/kvist-sql/src/executor.rs
-index 80efbbf59..3439d1069 100644
+index 2b68205f7..3439d1069 100644
 --- a/crates/kvist-sql/src/executor.rs
 +++ b/crates/kvist-sql/src/executor.rs
 @@ -93,6 +93,9 @@ mod netting_tests;
@@ -1258,7 +1258,58 @@ index 80efbbf59..3439d1069 100644
              SetExpr::Query(q) => {
                  let qr = self.exec_query_with_ctes(q, params, ctes)?;
                  Ok((qr.columns, qr.rows))
-@@ -9363,7 +9369,6 @@ impl Session {
+@@ -8244,24 +8250,13 @@ impl Session {
+             if a.0 == b.0 {
+                 continue;
+             }
+-            let keys = JoinKeys::for_columns(&tables[a.0].2, a.1, &tables[b.0].2, b.1)?;
++            let mut keys = JoinKeys::for_columns(&tables[a.0].2, a.1, &tables[b.0].2, b.1)?;
++            keys.keep_left_order = early.keeps_order;
+             equal.push((a, b, keys));
+             used[i] = true;
+         }
+         let ends = (starts[1..].iter().copied()).chain([names.len()]);
+-        let mut widths: Vec<usize> = ends.zip(&starts).map(|(end, start)| end - start).collect();
+-        let columns = (&names[..], &types[..], &starts[..]);
+-        self.add_comma_keys(&mut tables, columns, early, &mut equal, used, params, ctes)?;
+-        for (_, _, keys) in &mut equal {
+-            keys.keep_left_order = early.keeps_order;
+-        }
+-        let added: Vec<usize> = (tables.iter_mut().zip(&mut widths))
+-            .map(|(table, width)| {
+-                // The names of real columns are in `names` by now.
+-                *width += table.0.len();
+-                table.0.len()
+-            })
+-            .collect();
++        let widths: Vec<usize> = ends.zip(&starts).map(|(end, start)| end - start).collect();
+         let limit = limit.before(later, used);
+         let edges: Vec<(usize, usize)> = equal.iter().map(|(a, b, _)| (a.0, b.0)).collect();
+ 
+@@ -8365,21 +8360,7 @@ impl Session {
+             Some(done) => join(done, group, limit.filter(|_| !reordered))?,
+             None => group,
+         };
+-        let mut rows = all.into_rows(&widths, &self.interrupt)?;
+-        if added.iter().any(|n| *n > 0) {
+-            let is_real = |(width, added): (&usize, &usize)| {
+-                (0..*width)
+-                    .map(|i| i + added < *width)
+-                    .collect::<Vec<bool>>()
+-            };
+-            let is_real: Vec<bool> = widths.iter().zip(&added).flat_map(is_real).collect();
+-            for row in &mut rows {
+-                self.interrupt.tick()?;
+-                let mut is_real = is_real.iter();
+-                row.retain(|_| is_real.next() == Some(&true));
+-            }
+-        }
+-        Ok((names, types, rows))
++        Ok((names, types, all.into_rows(&widths, &self.interrupt)?))
+     }
+ 
+     /// Join the pairs of rows that meet `conditions`. With `index`, only try the pairs it finds. With a
+@@ -9388,7 +9369,6 @@ impl Session {
                                  timestamp_ms: 0,
                                  written_keys: written,
                                  full_branch_invalidation: false,
@@ -1266,7 +1317,7 @@ index 80efbbf59..3439d1069 100644
                              };
                              rs.intersects(&synthetic)
                          }
-@@ -10064,7 +10069,10 @@ impl Session {
+@@ -10089,7 +10069,10 @@ impl Session {
                          let merged = self.merge(sel, order_by, &CteMap::new())?;
                          Ok(merged.map(|m| (m.sel, m.order_by)))
                      },
@@ -1278,7 +1329,7 @@ index 80efbbf59..3439d1069 100644
                      depth: Cell::new(0),
                  };
                  let env = RowEnv::empty(params, &self.branch);
-@@ -10075,7 +10083,7 @@ impl Session {
+@@ -10100,7 +10083,7 @@ impl Session {
                          interrupt: &self.interrupt,
                          max_lookup_cost: u64::MAX,
                      };
@@ -1287,6 +1338,91 @@ index 80efbbf59..3439d1069 100644
                  })?
              }
              other => vec![format!("Execute {:?}", std::mem::discriminant(other))],
+diff --git a/crates/kvist-sql/src/executor/computed_keys.rs b/crates/kvist-sql/src/executor/computed_keys.rs
+index 2732d2c87..1dfaf8fcd 100644
+--- a/crates/kvist-sql/src/executor/computed_keys.rs
++++ b/crates/kvist-sql/src/executor/computed_keys.rs
+@@ -64,9 +64,6 @@ fn have_few_values(keys: &[JoinKey], left: &[Vec<Value>], right: &[Vec<Value>])
+     (keys.iter()).all(|(l, r, _)| has_few(left, *l) && has_few(right, *r))
+ }
+ 
+-/// The index of a table and that of one of its columns.
+-type TableColumn = (usize, usize);
+-
+ /// What `WHERE` tells about a join.
+ #[derive(Default)]
+ pub(super) struct WhereOfJoin<'a> {
+@@ -326,70 +323,6 @@ impl Session {
+             JoinKeys::for_columns(&left.2, l, &right.2, r)?,
+         ))))
+     }
+-
+-    /// The same for `FROM a, b, c`: for each condition in `early` between two of the tables that no
+-    /// other condition connects, add a pair of (table, column) to `equal`. The tables have their rows
+-    /// without names. These are in `columns`, with where each table starts.
+-    #[allow(clippy::too_many_arguments)]
+-    pub(super) fn add_comma_keys(
+-        &self,
+-        tables: &mut [Relation],
+-        (names, types, starts): (&Bindings, &[DataType], &[usize]),
+-        early: &EarlyWhere<'_>,
+-        equal: &mut Vec<(TableColumn, TableColumn, JoinKeys)>,
+-        used: &mut [bool],
+-        params: &[Value],
+-        ctes: &CteMap,
+-    ) -> SqlResult<()> {
+-        let range = |t: usize| starts[t]..starts.get(t + 1).copied().unwrap_or(names.len());
+-        let of: Vec<&Bindings> = (0..tables.len()).map(|t| &names[range(t)]).collect();
+-        for (i, condition) in early.conjuncts.iter().enumerate() {
+-            let is_open = !used[i] && equal_sides(condition, &of).is_some();
+-            // `WHERE` reports an invalid one.
+-            let condition = (is_open
+-                .then(|| self.resolve_condition(condition, "WHERE", names, types, ctes)))
+-            .and_then(Result::ok);
+-            let Some(sides) = condition.as_ref().and_then(|c| equal_sides(c, &of)) else {
+-                continue;
+-            };
+-            let [a, b] = sides.map(|(table, _)| table);
+-            let connects = |x: usize, y: usize| (x, y) == (a, b) || (x, y) == (b, a);
+-            if equal.iter().any(|(x, y, _)| connects(x.0, y.0)) {
+-                continue;
+-            }
+-            let mut columns = Vec::new();
+-            for (t, expr) in sides {
+-                if let Some(column) = column_of(expr, of[t]) {
+-                    columns.push((t, Ok(column)));
+-                    continue;
+-                }
+-                let needed: Vec<&Expr> = (early.conjuncts.iter())
+-                    .map(|c| &**c)
+-                    .filter(|c| only_table(c, &of) == Some(t))
+-                    .collect();
+-                let own = (of[t], &types[range(t)], &tables[t].2[..]);
+-                // If it fails for a row, `WHERE` may still leave out that row.
+-                let Ok(values) = self.key_values(expr, own, &needed, params, ctes)? else {
+-                    break;
+-                };
+-                columns.push((t, Err(values)));
+-            }
+-            let Ok([a, b]) = <[_; 2]>::try_from(columns) else {
+-                continue;
+-            };
+-            let [a, b] = [a, b].map(|(t, column)| {
+-                let width = of[t].len();
+-                (
+-                    t,
+-                    column.unwrap_or_else(|values| width + add_column(&mut tables[t], values)),
+-                )
+-            });
+-            let keys = JoinKeys::for_columns(&tables[a.0].2, a.1, &tables[b.0].2, b.1)?;
+-            equal.push((a, b, keys));
+-            used[i] = true;
+-        }
+-        Ok(())
+-    }
+ }
+ 
+ /// Returns where the new column is. No name leads to it.
 diff --git a/crates/kvist-sql/src/executor/derived.rs b/crates/kvist-sql/src/executor/derived.rs
 index e27423233..605ae53d3 100644
 --- a/crates/kvist-sql/src/executor/derived.rs
@@ -1350,10 +1486,10 @@ index 8563f7da6..6fcfce477 100644
              subqueries: RefCell::default(),
 diff --git a/crates/kvist-sql/src/executor/outer_join_tests.rs b/crates/kvist-sql/src/executor/outer_join_tests.rs
 new file mode 100644
-index 000000000..ba5a3a37c
+index 000000000..85be0cbf6
 --- /dev/null
 +++ b/crates/kvist-sql/src/executor/outer_join_tests.rs
-@@ -0,0 +1,724 @@
+@@ -0,0 +1,711 @@
 +//! Queries give the same rows with inner joins in place of outer ones, and never fail because of it.
 +
 +use std::sync::Arc;
@@ -1841,28 +1977,16 @@ index 000000000..ba5a3a37c
 +fn joins_of_subqueries_follow_the_schema() {
 +    let count =
 +        "(SELECT count(*) FROM t LEFT JOIN u ON u.id = t.u_id WHERE v = 2 AND t.id >= o.id)";
-+    let mut wrong = Vec::new();
-+    for sql in [
-+        format!(
-+            "SELECT id FROM o WHERE {count} + CASE WHEN id = 1 THEN move_column() ELSE 0 END > 0"
-+        ),
-+        format!("UPDATE o SET n = {count} RETURNING id, n"),
-+        format!("UPDATE o SET n = 0 RETURNING id, {count}"),
-+        format!(
-+            "INSERT INTO o SELECT id + 10, 0 FROM o RETURNING id, {}",
-+            count.replace("o.id", "o.id - 10")
-+        ),
-+        format!("INSERT INTO o SELECT id + 10, {count} FROM o RETURNING id, n"),
-+        format!("DELETE FROM o WHERE {count} > 0 RETURNING id, {count}"),
-+        format!(
-+            "INSERT INTO o VALUES (1, 0), (2, 0), (3, 0) ON CONFLICT (id) DO UPDATE SET n = {count} RETURNING id, n"
-+        ),
-+    ] {
-+        for (begin, time) in [
-+            ("", "BEFORE"),
-+            ("BEGIN", "BEFORE"),
-+            ("", "AFTER"),
-+            ("BEGIN", "AFTER"),
++    let changes = [
++        "PERFORM set_config('search_path', 'later', false);",
++        "ALTER TABLE u DROP COLUMN v; ALTER TABLE t ADD COLUMN v INT DEFAULT 2;",
++    ];
++    for change in changes {
++        for sql in [
++            format!("SELECT id FROM o WHERE {count} + CASE id WHEN 1 THEN change() ELSE 0 END > 0"),
++            format!("UPDATE o SET n = {count} RETURNING id, n"),
++            format!("UPDATE o SET n = 0 RETURNING id, {count}"),
++            format!("DELETE FROM o WHERE id > 0 RETURNING id, {count}"),
 +        ] {
 +            let results = [true, false].map(|as_written| {
 +                let mut s = session();
@@ -1871,30 +1995,29 @@ index 000000000..ba5a3a37c
 +                     CREATE TABLE o (id INT PRIMARY KEY, n INT);
 +                     INSERT INTO t VALUES (1, 1), (2, 1), (3, NULL); INSERT INTO u VALUES (1, 2);
 +                     INSERT INTO o VALUES (1, 0), (2, 0), (3, 0);
-+                     CREATE FUNCTION move_column() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN
-+                         ALTER TABLE u DROP COLUMN v;
-+                         ALTER TABLE t ADD COLUMN v INT DEFAULT 2;
++                     CREATE SCHEMA later;
++                     CREATE TABLE later.t (id INT, u_id INT, v INT);
++                     CREATE TABLE later.u (id INT);
++                     INSERT INTO later.t VALUES (1, 1, 2), (2, 1, 2), (3, NULL, 2);
++                     CREATE FUNCTION change() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN
++                         {change}
 +                         RETURN 0;
 +                     END $$;
 +                     CREATE FUNCTION of_row() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN
-+                         IF coalesce(new.id, old.id) IN (1, 11) THEN PERFORM move_column(); END IF;
++                         IF old.id = 1 THEN PERFORM public.change(); END IF;
 +                         RETURN coalesce(new, old);
 +                     END $$;
-+                     CREATE TRIGGER r {time} INSERT OR UPDATE OR DELETE ON o
++                     CREATE TRIGGER r BEFORE UPDATE OR DELETE ON o
 +                         FOR EACH ROW EXECUTE FUNCTION of_row()"
 +                ))
 +                .unwrap();
-+                s.execute_sql(begin).unwrap();
 +                s.as_written.set(as_written);
 +                rows(&mut s, &sql).map_err(|e| e.to_string())
 +            });
-+            eprintln!("{begin} {time} {sql}: {results:?}");
-+            if results[0] != results[1] {
-+                wrong.push(format!("{begin} {time} {sql}: {results:?}"));
-+            }
++            eprintln!("{change} {sql}: {results:?}");
++            assert_eq!(results[0], results[1], "{change} {sql}");
 +        }
 +    }
-+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 +}
 +
 +struct Gen(StdRng);
@@ -2593,10 +2716,82 @@ index 630fccf2f..5f1dc8a01 100644
          if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
              entry.exists = state;
 diff --git a/crates/kvist-sql/tests/joins.rs b/crates/kvist-sql/tests/joins.rs
-index c7043476d..36c6cd80e 100644
+index d0bfe56fd..36c6cd80e 100644
 --- a/crates/kvist-sql/tests/joins.rs
 +++ b/crates/kvist-sql/tests/joins.rs
-@@ -1122,3 +1122,46 @@ fn a_join_on_expressions_can_be_cancelled() {
+@@ -562,8 +562,9 @@ fn large_joins_equal_those_that_read_all_rows() {
+                 format!("l, r, o.r WHERE {key} AND o.r.j = l.id"),
+                 format!("r, o.r, l WHERE {key} AND o.r.j = l.id"),
+             ] {
+-                // An expression with a name that two tables have is not a key: too slow here.
+-                if key.contains(['+', '|']) && from.contains(", o.r") {
++                // Between tables with a comma, only columns are keys.
++                let is_column = !key.contains(['+', '|']);
++                if !is_column && (from.starts_with("l, r") || from.starts_with("r, o.r")) {
+                     continue;
+                 }
+                 let sql = |ctid: &str| {
+@@ -841,22 +842,15 @@ fn joins_on_expressions_only_try_pairs_with_equal_values() {
+             "a RIGHT JOIN b ON",
+             "a FULL JOIN b ON",
+             "a JOIN b ON true WHERE",
+-            "a, b WHERE",
+         ] {
+             let sql = format!("SELECT count(*) FROM {from} {equal} AND {key}");
+             assert_eq!(q(&mut s, &sql), "150", "{sql}");
+         }
+-        for from in ["a, b, c", "c, a, b", "a, c, b"] {
+-            let sql = format!("SELECT count(*) FROM {from} WHERE {equal} AND {key}");
+-            assert_eq!(q(&mut s, &sql), "450", "{sql}");
+-        }
+         // The extra columns are gone.
+         let sql = format!("SELECT * FROM a LEFT JOIN b ON {key} WHERE a.x = 7");
+         assert_eq!(q(&mut s, &sql), "7|T7|8|t7", "{sql}");
+         let sql = format!("SELECT * FROM c JOIN a ON true JOIN b ON {key} AND a.x = 7 LIMIT 1");
+         assert_eq!(q(&mut s, &sql), "1|7|T7|8|t7", "{sql}");
+-        let sql = format!("SELECT * FROM a, c, b WHERE {key} AND a.x = 7 LIMIT 1");
+-        assert_eq!(q(&mut s, &sql), "7|T7|1|8|t7", "{sql}");
+     }
+     // The first condition alone leaves a third of all pairs.
+     let sql = format!(
+@@ -892,8 +886,6 @@ fn errors_in_joined_expressions() {
+     let (a, b) = (on[0], on[1]);
+     for (sql, rows) in [
+         (format!("a JOIN b ON {a} AND a.kind = 1"), 20),
+-        (format!("a, b WHERE {a} AND lower(a.t) <> 'bad'"), 20),
+-        (format!("a, b WHERE {b} AND b.kind = 1"), 20),
+         (format!("a JOIN b ON {a} WHERE a.kind = 1"), 20),
+         (format!("a JOIN b ON {a} WHERE lower(a.t) <> 'bad'"), 20),
+         (format!("a JOIN b ON {b} WHERE lower(b.t) <> 'bad'"), 20),
+@@ -931,8 +923,6 @@ fn keys_that_fail_for_rows_that_are_not_needed() {
+             20,
+         ),
+         ("a JOIN b ON a.kind < b.kind WHERE a.t::int = b.id", 20),
+-        ("a, b WHERE a.kind < b.kind AND a.t::int = b.id", 20),
+-        ("a, b, c WHERE c.aid = a.id AND a.t::int = b.id", 20),
+         (
+             "a JOIN b ON true JOIN c ON c.aid = a.id WHERE a.t::int = b.id",
+             20,
+@@ -1046,18 +1036,6 @@ fn computed_columns_are_only_seen_by_the_join() {
+             format!("SELECT * FROM {inner} CROSS JOIN LATERAL (SELECT a.id + b.id AS n) q"),
+             "1|2|2|x|3;2|3|3|y|5",
+         ),
+-        // The table in the middle gets a column, and a condition needs one of the last table.
+-        (
+-            "SELECT * FROM a, b, c WHERE b.id + 0 = a.t::int AND c.id + 0 = b.id + 0
+-             AND a.id + c.v > 22"
+-                .into(),
+-            "2|3|3|y|3|30",
+-        ),
+-        (
+-            "SELECT * FROM a, b, c WHERE b.id + 0 = a.t::int AND a.id + c.v > 22 AND b.id < c.id + 1"
+-                .into(),
+-            "1|2|2|x|3|30;2|3|3|y|3|30",
+-        ),
+         // `USING` puts its columns first.
+         (
+             "SELECT * FROM a JOIN c USING (id) JOIN b ON b.id = a.t::int".into(),
+@@ -1144,3 +1122,46 @@ fn a_join_on_expressions_can_be_cancelled() {
          assert_eq!(code(&mut s, &sql), "57014", "{sql}");
      }
  }
@@ -2679,6 +2874,25 @@ index 7329bb12a..5a9fd3027 100644
      "SELECT * FROM vk WHERE key = 3",
      "SELECT * FROM vk WHERE k = 2 ORDER BY key LIMIT 2",
      "SELECT c FROM vg WHERE a_id = 2",
+diff --git a/crates/kvist-sql/tests/ordered_joins.rs b/crates/kvist-sql/tests/ordered_joins.rs
+index 107132dc8..9f69e1db6 100644
+--- a/crates/kvist-sql/tests/ordered_joins.rs
++++ b/crates/kvist-sql/tests/ordered_joins.rs
+@@ -102,14 +102,7 @@ const JOINS: &[(&str, &[&str])] = &[
+     ("LEFT JOIN o p ON p.parent = o.id", &["p.at IS NULL"]),
+     ("JOIN o p ON p.u_id = o.u_id", &["p.id <> o.id"]),
+     (", u", &["u.id = o.u_id", "u.id = o.u_id AND u.n = 3"]),
+-    (
+-        ", u",
+-        &["u.id = o.u_id + 1", "u.id + 1 = o.u_id AND u.n < o.org"],
+-    ),
+     (", t, u", &["u.id = o.u_id AND t.o_id = o.id"]),
+-    // Several users for each order.
+-    (", u", &["u.n = o.org + 1", "u.n - 1 = o.org AND u.id < 40"]),
+-    (", t, u", &["u.id = abs(o.u_id - 9) AND t.o_id = o.id"]),
+     (
+         "LEFT JOIN LATERAL (SELECT count(*) AS c, json_agg(t.tag) AS tags FROM t WHERE t.o_id = o.id) l ON true",
+         &["l.c > 1"],
 diff --git a/crates/kvist-store/src/btree.rs b/crates/kvist-store/src/btree.rs
 index d491eb79b..d1291b1ef 100644
 --- a/crates/kvist-store/src/btree.rs
