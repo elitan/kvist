@@ -429,6 +429,7 @@ impl DataType {
             Self::Float4 => "real".into(),
             Self::Float8 => "double precision".into(),
             Self::Numeric => "numeric".into(),
+            Self::Shown(ShownType::VARCHAR) => "character varying".into(),
             Self::Text | Self::Shown(_) => "text".into(),
             Self::Bytea => "bytea".into(),
             Self::Uuid => "uuid".into(),

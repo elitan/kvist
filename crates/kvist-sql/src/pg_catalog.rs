@@ -19,7 +19,9 @@ use crate::catalog_reader::{
     CatalogReader, RowFilter, count_indexes, index_name, index_names, index_oid,
 };
 use crate::composite::{CompositeSchema, RowField, RowType};
-use crate::deparse::{format_view_sql, quoted_list, regclass_literal, relation_name};
+use crate::deparse::{
+    format_view_sql, has_default, quoted_list, regclass_literal, relation_name, show_types,
+};
 use crate::error::SqlResult;
 use crate::eval::{has_outer_parens, pg_quote_ident};
 use crate::executor::for_each_sequence_name;
@@ -1014,21 +1016,24 @@ pub(crate) fn resolve_constraints(
 /// What `pg_get_expr` gives for the default or the generation expression of a column.
 pub(crate) fn col_default_sql(t: &TableSchema, position: usize) -> Option<String> {
     let c = &t.columns[position];
-    if c.identity.is_some() {
+    if c.identity.is_some() || (c.generated_expr.is_none() && !has_default(c)) {
         return None;
     }
     if c.auto_increment {
         let sequence = SequenceSchema::implicit(t, position).qualified_name();
         return Some(format!("nextval({})", regclass_literal(&sequence)));
     }
-    let mut expr = c
-        .default_expr
-        .as_ref()
-        .or(c.generated_expr.as_ref())?
-        .clone();
+    let expr = c.default_expr.as_ref().or(c.generated_expr.as_ref())?;
+    Some(format_expr_sql(&shown_expr(expr, c)))
+}
+
+/// The default or the generation expression of a column in the form that is shown.
+pub(crate) fn shown_expr(expr: &Expr, c: &ColumnDef) -> Expr {
+    let mut expr = expr.clone();
     // Older versions have stored the names of sequences with a cast.
     for_each_sequence_name(&mut expr, &mut |_| ());
-    Some(format_expr_sql(&expr))
+    show_types(&mut expr, c);
+    expr
 }
 
 /// The last value of a sequence that is part of a commit.
@@ -1971,7 +1976,7 @@ pub(crate) fn resolve_virtual_table(
                             Value::Int64(typmod),
                             Value::Bool(!c.nullable),
                             Value::Bool(
-                                (c.default_expr.is_some() && c.identity.is_none())
+                                (has_default(c) && c.identity.is_none())
                                     || c.generated_expr.is_some()
                                     || c.auto_increment,
                             ),

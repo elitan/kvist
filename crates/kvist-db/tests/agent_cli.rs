@@ -552,7 +552,7 @@ fn mcp_inspects_a_schema() {
         json!([
             { "name": "id", "type": "bigint", "nullable": false, "identity": "always" },
             { "name": "email", "type": "character varying(200)", "nullable": false },
-            { "name": "moods", "type": "mood[]", "nullable": true, "default": "'{ok}'" },
+            { "name": "moods", "type": "mood[]", "nullable": true, "default": "'{ok}'::mood[]" },
             { "name": "home", "type": "addr", "nullable": true },
             { "name": "age", "type": "integer", "nullable": true },
             { "name": "low", "type": "text", "nullable": true, "generated": "lower(email)" },

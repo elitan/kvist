@@ -302,7 +302,7 @@ fn types_defaults_and_keys_are_complete() {
         WHERE a.attrelid = 'app.users'::regclass ORDER BY a.attnum";
     assert_eq!(
         q(&mut s, types),
-        "id|integer|a||NULL;team_id|integer|||NULL;mood|app.mood|||'up';moods|app.mood[]|||NULL;\
+        "id|integer|a||NULL;team_id|integer|||NULL;mood|app.mood|||'up'::app.mood;moods|app.mood[]|||NULL;\
          email|text|||NULL;email_low|text||s|lower(email);price|numeric(10,2)|||1.5;place|vector(3)|||NULL"
     );
     assert_eq!(
