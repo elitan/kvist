@@ -1,0 +1,3 @@
+1_join_all_rows|select count(*) from orders o join users u on u.id = o.user_id where u.city <> 'none'
+2_join_no_where|select count(u.email) from orders o join users u on u.id = o.user_id
+3_left_no_where|select count(u.email) from orders o left join users u on u.id = o.user_id
