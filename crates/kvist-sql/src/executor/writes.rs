@@ -141,6 +141,7 @@ impl<'a> Writes<'a> {
     ) -> SqlResult<()> {
         let schema = self.schema;
         let old = &values[..schema.columns.len()];
+        store_as_column_types(schema, &mut new);
         self.rules.apply(session, schema, Some(old), &mut new)?;
         validate_row(session, schema, &new, self.params)?;
         let (batch, effects, pending) =
@@ -360,6 +361,7 @@ impl Cascade for InBatch<'_, '_> {
                 changes.push((key, ParentChange { old, new: None }));
                 continue;
             };
+            store_as_column_types(child, &mut new);
             compute_generated(session, child, [&mut new])?;
             validate_row(session, child, &new, &[])?;
             let row = (&key[..], &old[..]);

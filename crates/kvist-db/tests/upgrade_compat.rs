@@ -2035,6 +2035,94 @@ fn old_numbers_are_only_equal_to_themselves() {
     );
 }
 
+/// Other sessions must notice a row with old values that is moved to other keys.
+#[test]
+fn moved_rows_with_old_values_are_seen_by_other_sessions() {
+    // What the first session does, what the other one does with a row of an older version, and what
+    // to count after that, with how many there may be.
+    let cases = [
+        (
+            "DELETE FROM two WHERE v = 12",
+            "UPDATE empty SET g = 1 WHERE id = 12",
+            "SELECT count(*) FROM empty e LEFT JOIN two t ON t.g = e.g AND t.w = e.w
+             WHERE t.v IS NULL",
+            0,
+        ),
+        (
+            "INSERT INTO uni VALUES (999, 5, '10 hours')",
+            "UPDATE uni SET g = 5 WHERE id = 10",
+            "SELECT count(*) FROM uni WHERE g = 5",
+            1,
+        ),
+        (
+            "INSERT INTO pair VALUES (999, 5, 2.5)",
+            "UPDATE pair SET g = 5 WHERE id = 1",
+            "SELECT count(*) FROM pair WHERE g = 5",
+            1,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (n, w) in [("Numeric", "Interval"), ("Float8", "Text")] {
+        for (first, other, count, most) in cases {
+            // Intervals in a text column stay as they are, because they are equal to several texts.
+            if w == "Text" && !first.contains("INTO pair") {
+                continue;
+            }
+            for order in [[0, 1], [1, 0]] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = KvistDb::open(dir.path()).unwrap();
+                let run = |sql: &str| assert_eq!(on(&db, "main", sql), "", "{sql}");
+                run(
+                    "CREATE TABLE two (g INT, w TEXT, v INT, PRIMARY KEY (g, w));
+                     CREATE TABLE uni (id INT PRIMARY KEY, g INT, w TEXT, UNIQUE (g, w));
+                     CREATE TABLE pair (id INT PRIMARY KEY, g INT, n FLOAT8, UNIQUE (g, n));
+                     CREATE TABLE empty (id INT PRIMARY KEY, g INT, w TEXT,
+                         FOREIGN KEY (g, w) REFERENCES two)",
+                );
+                if n == "Float8" {
+                    set_key_types(&db, "Numeric", "Interval");
+                }
+                run(
+                    "INSERT INTO two VALUES (0, '12 hours', 11), (1, '12 hours', 12);
+                     INSERT INTO uni VALUES (10, 0, '10 hours');
+                     INSERT INTO pair VALUES (1, 0, 2.5);
+                     INSERT INTO empty VALUES (12, 0, '12 hours')",
+                );
+                set_key_types(&db, n, w);
+                let mut sessions = [0, 1].map(|_| Session::new(db.store().clone(), "main"));
+                let mut execute = |i: usize, sql: &str| {
+                    let done = sessions[i].execute_sql(sql);
+                    done.map(drop).map_err(|e| e.to_string())
+                };
+                let mut done = Vec::new();
+                for (i, sql) in [(0, first), (1, other)] {
+                    execute(i, "SET lock_timeout = '50ms'").unwrap();
+                    execute(i, "BEGIN").unwrap();
+                    done.push(execute(i, sql));
+                }
+                for i in order {
+                    match done[i].is_ok() {
+                        true => done[i] = execute(i, "COMMIT"),
+                        false => execute(i, "ROLLBACK").unwrap(),
+                    }
+                }
+                let found: i64 = on(&db, "main", count).parse().unwrap();
+                if found > most || done.iter().all(Result::is_err) {
+                    wrong.push(format!(
+                        "{n} {order:?}: {first} / {other}: {found} {done:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// Keys that are checked at the end of a statement or transaction, keys in which `NULL` counts as a
 /// value, and foreign keys with a list of columns to another schema.
 #[test]
