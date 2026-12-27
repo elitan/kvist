@@ -1,6 +1,8 @@
 //! Statements that create, change or drop databases, schemas, tables, indexes, views and types.
 
 use super::composites::undefined_type;
+use super::view_binding::Rename;
+use super::view_deps::Needed;
 use super::*;
 
 use serde_json::Value as Json;
@@ -237,11 +239,13 @@ impl Session {
             for e in &enums {
                 sess.exec_drop_type(Some(&e.schema), &e.name, false, true)?;
             }
+            // Some are gone along with what they read.
+            let names: Vec<ObjectName> = (views.into_iter())
+                .map(|v| (Some(v.schema), v.name))
+                .collect();
+            sess.exec_drop_views(&names, true, true)?;
             let mut wb = WriteBatch::new(&sess.branch).with_message(&message);
             wb.delete(schema_catalog_key(&name));
-            for v in views {
-                wb.delete(view_catalog_key_in_schema(&v.schema, &v.name));
-            }
             sess.commit_or_stage(wb, Effects::default())
         })?;
         Ok(QueryResult::empty("DROP SCHEMA"))
@@ -517,41 +521,56 @@ impl Session {
         let list: Vec<&str> = dropped.iter().map(|t| t.name.as_str()).collect();
         let mut wb =
             WriteBatch::new(&self.branch).with_message(format!("DROP TABLE {}", list.join(", ")));
+        let mut effects = Effects {
+            scanned: dropped.iter().map(|t| t.id).collect(),
+            rekeyed: dropped.iter().map(|t| t.id).collect(),
+            ..Effects::default()
+        };
+        let mut detail = Vec::new();
         let goes = |fk: &ForeignKeyConstraint| dropped.iter().any(|t| fk.references(t));
         for mut other in self.with_view(|v| list_tables(v))? {
             if dropped.iter().any(|t| t.id == other.id) {
                 continue;
             }
-            let Some(fk) = other.foreign_keys.iter().find(|fk| goes(fk)) else {
+            if !other.foreign_keys.iter().any(goes) {
                 continue;
-            };
-            if !cascade {
-                let parent = pg_quote_ident(&fk.ref_table);
-                let detail = format!(
-                    "constraint {} on table {} depends on table {parent}",
-                    pg_quote_ident(&fk.constraint_name(&other.name)),
-                    pg_quote_ident(&other.name),
-                );
-                return Err(SqlError::still_needed(format!("table {parent}"), detail));
             }
-            other.foreign_keys.retain(|fk| !goes(fk));
-            save_table_to_batch(&mut wb, &other)?;
+            detail.extend(other.foreign_keys.iter().filter(|fk| goes(fk)).map(|fk| {
+                format!(
+                    "constraint {} on table {} depends on table {}",
+                    pg_quote_ident(&fk.constraint_name(&other.name)),
+                    self.shown_name(&other.schema, &other.name),
+                    self.shown_name(&fk.ref_schema, &fk.ref_table),
+                )
+            }));
+            if cascade {
+                other.foreign_keys.retain(|fk| !goes(fk));
+                save_table_to_batch(&mut wb, &other)?;
+            }
         }
+        let needed: Vec<Needed<'_>> = (dropped.iter())
+            .map(|t| self.needed_relation("table", &t.schema, &t.name))
+            .collect();
+        let objects: Vec<String> = needed.iter().map(|n| n.what.clone()).collect();
+        self.drop_views_on(&mut wb, &mut effects, needed, &objects, detail, cascade)?;
         let ids: Vec<u32> = dropped.iter().map(|t| t.id).collect();
         for t in &dropped {
             let sequences = self.owned_sequences(t.id, None)?;
-            let what = format!("table {}", pg_quote_ident(&t.name));
-            self.drop_sequences(&mut wb, &sequences, Some(what), &ids, None, cascade)?;
+            let what = format!("table {}", self.shown_name(&t.schema, &t.name));
+            self.drop_sequences(
+                &mut wb,
+                &mut effects,
+                &sequences,
+                Some(what),
+                &ids,
+                None,
+                cascade,
+            )?;
         }
         for t in &dropped {
             wb.delete(t.catalog_key());
             self.delete_table_data(&mut wb, t)?;
         }
-        let effects = Effects {
-            scanned: dropped.iter().map(|t| t.id).collect(),
-            rekeyed: dropped.iter().map(|t| t.id).collect(),
-            ..Effects::default()
-        };
         self.commit_or_stage(wb, effects)?;
         Ok(QueryResult::empty("DROP TABLE"))
     }
@@ -730,20 +749,18 @@ impl Session {
                         })
                         .map(|o| o.name.clone())
                         .collect::<Vec<_>>();
-                    if !cascade && !dependents.is_empty() {
-                        let table = pg_quote_ident(&schema.name);
-                        let what = format!("column {} of table {table}", pg_quote_ident(&name));
-                        let depends = |d: &String| {
-                            format!(
-                                "column {} of table {table} depends on {what}",
-                                pg_quote_ident(d)
-                            )
-                        };
-                        let detail: Vec<String> = dependents.iter().map(depends).collect();
-                        return Err(SqlError::still_needed(what, detail.join("\n")));
-                    }
+                    let what = self.needed_column(schema, &name).what;
+                    let detail = (dependents.iter())
+                        .map(|d| {
+                            format!("{} depends on {what}", self.needed_column(schema, d).what)
+                        })
+                        .collect();
                     dependents.push(name);
-                    self.drop_columns(wb, schema, &dependents, *cascade)
+                    let needed = (dependents.iter())
+                        .map(|c| self.needed_column(schema, c))
+                        .collect();
+                    self.drop_views_on(wb, effects, needed, &[what], detail, *cascade)?;
+                    self.drop_columns(wb, effects, schema, &dependents, *cascade)
                 }
                 None if *if_exists => Ok(()),
                 None => Err(SqlError::undefined_column_of(&schema.name, name)),
@@ -755,9 +772,9 @@ impl Session {
                 if schema.col_index(new).is_some_and(|i| i != c) {
                     return Err(SqlError::duplicate_column_of(&schema.name, new));
                 }
-                self.rename_column(wb, schema, c, new)
+                self.rename_column(wb, effects, schema, c, new)
             }
-            AlterTableAction::RenameTable(new) => self.rename_table(wb, schema, new),
+            AlterTableAction::RenameTable(new) => self.rename_table(wb, effects, schema, new),
             AlterTableAction::AddPrimaryKey(columns) => {
                 self.add_primary_key(wb, schema, None, columns, &[], false, false)
             }
@@ -866,8 +883,7 @@ impl Session {
                 schema.columns[c].identity = None;
                 schema.columns[c].default_expr = None;
                 let sequences = self.owned_sequences(schema.id, Some(name))?;
-                let what = format!("column {}", pg_quote_ident(name));
-                self.drop_sequences(wb, &sequences, Some(what), &[], Some(schema), true)
+                self.drop_sequences(wb, effects, &sequences, None, &[], Some(schema), false)
             }
             AlterTableAction::AlterColumnAddIdentity {
                 name,
@@ -961,6 +977,7 @@ impl Session {
                         col.name
                     )));
                 }
+                self.check_no_view_uses(effects, schema, &col.name)?;
                 self.change_column_type(wb, effects, schema, c, col, using.as_ref(), params)
             }
         }
@@ -1286,6 +1303,7 @@ impl Session {
     fn drop_columns(
         &self,
         wb: &mut WriteBatch,
+        effects: &mut Effects,
         schema: &mut TableSchema,
         names: &[String],
         cascade: bool,
@@ -1297,7 +1315,15 @@ impl Session {
                 let (column, table) = (pg_quote_ident(name), pg_quote_ident(&schema.name));
                 rows = self.drop_column(wb, schema, c, rows, cascade)?;
                 let what = format!("column {column} of table {table}");
-                self.drop_sequences(wb, &sequences, Some(what), &[], Some(schema), cascade)?;
+                self.drop_sequences(
+                    wb,
+                    effects,
+                    &sequences,
+                    Some(what),
+                    &[],
+                    Some(schema),
+                    cascade,
+                )?;
             }
         }
         Ok(())
@@ -1480,11 +1506,19 @@ impl Session {
     fn rename_column(
         &self,
         wb: &mut WriteBatch,
+        effects: &mut Effects,
         schema: &mut TableSchema,
         c: usize,
         new: &str,
     ) -> SqlResult<()> {
-        let old = std::mem::replace(&mut schema.columns[c].name, new.to_string());
+        let old = schema.columns[c].name.clone();
+        let rename = Rename::Column {
+            of: (&schema.schema, &schema.name),
+            old: &old,
+            new,
+        };
+        self.rename_in_views(wb, effects, rename)?;
+        schema.columns[c].name = new.to_string();
         rename_in_triggers(schema, &old, new)?;
         let included = schema.indexes.iter_mut().map(|i| &mut i.include_columns);
         for column in included.chain([&mut schema.pk_include]).flatten() {
@@ -1515,12 +1549,18 @@ impl Session {
     fn rename_table(
         &self,
         wb: &mut WriteBatch,
+        effects: &mut Effects,
         schema: &mut TableSchema,
         new: &str,
     ) -> SqlResult<()> {
         if self.relation_exists(&schema.schema, new)? {
             return Err(SqlError::duplicate_table(new));
         }
+        let rename = Rename::Relation {
+            old: (&schema.schema, &schema.name),
+            new: (&schema.schema, new),
+        };
+        self.rename_in_views(wb, effects, rename)?;
         wb.delete(schema.catalog_key());
         // The generated name includes the old table name.
         if !schema.primary_key.is_empty() {
@@ -1890,36 +1930,14 @@ impl Session {
 
     // ---- Views and types ----
 
-    pub(super) fn exec_create_view(
-        &mut self,
-        schema: Option<&str>,
-        name: &str,
-        or_replace: bool,
-        query: &Query,
-    ) -> SqlResult<QueryResult> {
-        let mut effects = Effects::default();
-        let schema = self.schema_for_new(schema, &mut effects)?;
-        let old = self.with_view(|v| load_view_in_schema(v, &schema, name))?;
-        if !(old.is_some() && or_replace) && self.relation_exists(&schema, name)? {
-            return Err(SqlError::duplicate_table(name));
-        }
-        self.check_query(query)?;
-        self.check_view_cycle(&schema, name, query)?;
-        let mut wb = WriteBatch::new(&self.branch).with_message(format!("CREATE VIEW {name}"));
-        let view = ViewSchema {
-            schema: schema.clone(),
-            name: name.to_string(),
-            query: query.clone(),
-            triggers: old.map(|v| v.triggers).unwrap_or_default(),
-        };
-        wb.put(view_catalog_key_in_schema(&schema, name), to_json(&view)?);
-        self.commit_or_stage(wb, effects)?;
-        Ok(QueryResult::empty("CREATE VIEW"))
-    }
-
     /// Fails if a new view would read itself, maybe through other views. PostgreSQL does so when
     /// the view is used, with the same error.
-    fn check_view_cycle(&self, schema: &str, name: &str, query: &Query) -> SqlResult<()> {
+    pub(super) fn check_view_cycle(
+        &self,
+        schema: &str,
+        name: &str,
+        query: &Query,
+    ) -> SqlResult<()> {
         let new = view_catalog_key_in_schema(schema, name);
         let mut seen = HashSet::new();
         let mut names = relations_in(query);
@@ -1956,27 +1974,6 @@ impl Session {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn exec_drop_view(
-        &mut self,
-        schema: Option<&str>,
-        name: &str,
-        if_exists: bool,
-    ) -> SqlResult<QueryResult> {
-        let found = self.with_view(|v| {
-            for s in self.schemas_of(schema) {
-                if load_view_in_schema(v, &s, name)?.is_some() {
-                    return Ok(Some(view_catalog_key_in_schema(&s, name)));
-                }
-            }
-            Ok(None)
-        })?;
-        match found {
-            Some(key) => self.drop_catalog_entry(key, format!("DROP VIEW {name}"))?,
-            None => self.missing_relation("view", schema, name, if_exists)?,
-        }
-        Ok(QueryResult::empty("DROP VIEW"))
     }
 
     /// The columns that have an enum as their type, as `(table, column)`.
@@ -2476,7 +2473,7 @@ fn retain_named<T, N>(items: &mut Vec<T>, names: &mut Vec<N>, keep: impl Fn(&T) 
 }
 
 /// Call `f` with the parts of every (qualified) identifier in a serialized expression.
-fn visit_identifiers(node: &mut Json, f: &mut impl FnMut(&mut [Json])) {
+pub(super) fn visit_identifiers(node: &mut Json, f: &mut impl FnMut(&mut [Json])) {
     match node {
         Json::Object(map) => {
             for (tag, inner) in map {

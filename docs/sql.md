@@ -115,7 +115,6 @@ Event triggers, two-phase commit (`PREPARE TRANSACTION`), logical replication sl
 - Numbers with a fraction in `JSON` and `JSONB` have the precision of `DOUBLE PRECISION`: `100.00` becomes `100.0`, and only about 16 digits are kept. Store exact amounts as text, or in a `NUMERIC` column.
 - `SET TIME ZONE` is accepted, but times are always read and shown in UTC. Use `AT TIME ZONE` for others.
 - The name of a table is a type for arguments, results and variables of functions, but not for columns and casts.
-- `DROP TABLE` does not fail if a view still uses the table.
 - In `FROM generate_series(1, 2) AS s(n)`, `s` is a row with the column `n`, not a number. Use `n`.
 - Times always keep microseconds: the precision in `TIME(0)` or `TIMESTAMP(3)` is ignored.
 - Views are read-only without an `INSTEAD OF` trigger, also simple ones that PostgreSQL can update.

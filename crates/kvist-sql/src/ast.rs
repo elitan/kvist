@@ -124,10 +124,10 @@ pub enum Statement {
         or_replace: bool,
         query: Box<Query>,
     },
-    DropView {
-        schema: Option<String>,
-        name: String,
+    DropViews {
+        names: Vec<(Option<String>, String)>,
         if_exists: bool,
+        cascade: bool,
     },
     CreateEnum {
         schema: Option<String>,

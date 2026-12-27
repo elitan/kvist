@@ -1,6 +1,7 @@
 //! `CREATE TYPE name AS (...)`, and what depends on such a type.
 
 use super::columns::enum_name;
+use super::ddl::ObjectName;
 use super::*;
 use crate::composite::{CompositeSchema, RowField, composite_type};
 use crate::eval::pg_quote_ident;
@@ -154,9 +155,10 @@ impl Session {
             for f in &users.functions {
                 sess.drop_function(f, true)?;
             }
-            for v in &users.views {
-                sess.exec_drop_view(Some(&v.schema), &v.name, true)?;
-            }
+            let views: Vec<ObjectName> = (users.views.iter())
+                .map(|v| (Some(v.schema.clone()), v.name.clone()))
+                .collect();
+            sess.exec_drop_views(&views, true, true)?;
             for (t, c) in &users.columns {
                 let drop = AlterTableAction::DropColumn {
                     name: t.columns[*c].name.clone(),

@@ -327,9 +327,35 @@ pub struct ViewSchema {
     #[serde(default = "default_public_schema")]
     pub schema: String,
     pub name: String,
+    /// See [`ViewSchema::reads`].
     pub query: Query,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub triggers: Vec<TriggerSchema>,
+    /// The tables and views that `query` names. Its names are bound to them: they include the schema
+    /// or the table, and no `*` is left. `None` if an older version made the view, whose query is as
+    /// it was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<Vec<ViewSource>>,
+}
+
+/// A table or view that a view reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewSource {
+    pub schema: String,
+    pub name: String,
+    /// The columns that the view uses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<String>,
+}
+
+impl ViewSource {
+    pub fn is(&self, schema: &str, name: &str) -> bool {
+        self.schema.eq_ignore_ascii_case(schema) && self.name.eq_ignore_ascii_case(name)
+    }
+
+    pub fn has_column(&self, column: &str) -> bool {
+        self.columns.iter().any(|c| c.eq_ignore_ascii_case(column))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

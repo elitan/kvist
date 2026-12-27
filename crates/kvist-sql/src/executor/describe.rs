@@ -16,7 +16,7 @@ use crate::typing::{
 };
 
 /// Output columns; the type is `None` where only the values can tell.
-type Columns = Vec<(String, Option<DataType>)>;
+pub(super) type Columns = Vec<(String, Option<DataType>)>;
 
 /// Names and types of the columns of a `FROM` item.
 pub(super) type Relation = (Vec<(Option<String>, String)>, Vec<DataType>);
@@ -236,6 +236,17 @@ impl<'a> Describer<'a> {
         }
     }
 
+    /// For the query of a view, which has no parameters.
+    pub(super) fn of_view(
+        session: &'a Session,
+        params: &'a RefCell<Vec<Option<DataType>>>,
+    ) -> Self {
+        Self {
+            params,
+            ..Self::new(session, None)
+        }
+    }
+
     /// Let the statement read the transition tables of the running trigger.
     fn add_transitions(&mut self) {
         for (name, table) in self.session.transitions.borrow().iter() {
@@ -295,7 +306,7 @@ impl<'a> Describer<'a> {
         }
     }
 
-    fn add_cte(&mut self, cte: &Cte, recursive: bool, parent: Option<&TypeEnv<'_>>) {
+    pub(super) fn add_cte(&mut self, cte: &Cte, recursive: bool, parent: Option<&TypeEnv<'_>>) {
         let mut columns = match &cte.body {
             CteBody::Query(q) => match &q.body {
                 // The other branch reads the query itself.
@@ -340,6 +351,10 @@ impl<'a> Describer<'a> {
             .insert(cte.name.to_ascii_lowercase(), known(columns));
     }
 
+    pub(super) fn has_cte(&self, name: &str) -> bool {
+        self.ctes.contains_key(&name.to_ascii_lowercase())
+    }
+
     fn query(&self, q: &Query, parent: Option<&TypeEnv<'_>>) -> Columns {
         // The caller notices an interrupt itself.
         if self.depth > MAX_VIEW_DEPTH || self.session.interrupt.check().is_err() {
@@ -351,14 +366,14 @@ impl<'a> Describer<'a> {
         inner.body(&q.body, parent)
     }
 
-    fn query_types_in(&self, q: &Query, env: &TypeEnv<'_>) -> Vec<Option<DataType>> {
+    pub(super) fn query_types_in(&self, q: &Query, env: &TypeEnv<'_>) -> Vec<Option<DataType>> {
         self.query(q, Some(env))
             .into_iter()
             .map(|(_, t)| t)
             .collect()
     }
 
-    fn env<'e>(
+    pub(super) fn env<'e>(
         &'e self,
         relation: &'e Relation,
         parent: Option<&'e TypeEnv<'e>>,
@@ -375,7 +390,7 @@ impl<'a> Describer<'a> {
         }
     }
 
-    fn body(&self, body: &SetExpr, parent: Option<&TypeEnv<'_>>) -> Columns {
+    pub(super) fn body(&self, body: &SetExpr, parent: Option<&TypeEnv<'_>>) -> Columns {
         let subquery = |q: &Query, env: &TypeEnv<'_>| self.query_types_in(q, env);
         match body {
             SetExpr::Select(sel) => {
@@ -435,7 +450,12 @@ impl<'a> Describer<'a> {
         relation
     }
 
-    fn factor(&self, tf: &TableFactor, left: &Relation, parent: Option<&TypeEnv<'_>>) -> Relation {
+    pub(super) fn factor(
+        &self,
+        tf: &TableFactor,
+        left: &Relation,
+        parent: Option<&TypeEnv<'_>>,
+    ) -> Relation {
         let subquery = |q: &Query, env: &TypeEnv<'_>| self.query_types_in(q, env);
         let env = self.env(left, parent, &subquery);
         if let Some((from, joins)) = tf.as_joins() {
@@ -1742,8 +1762,7 @@ impl Session {
     /// `check_statement` for the query of a view.
     pub(super) fn check_query(&self, q: &Query) -> SqlResult<()> {
         let params = RefCell::default();
-        let mut describer = Describer::new(self, None);
-        describer.params = &params;
+        let mut describer = Describer::of_view(self, &params);
         describer.check_types = true;
         describer.visit_query(q, None, &[]);
         self.interrupt.check()?;
@@ -1779,11 +1798,16 @@ impl Session {
         problems.unsure || problems.first.is_some()
     }
 
+    /// The names and types of the columns of the query of a view.
+    pub(super) fn output_of_view(&self, q: &Query) -> Columns {
+        let params = RefCell::default();
+        Describer::of_view(self, &params).query(q, None)
+    }
+
     /// The columns of a view, as `pg_attribute` shows them.
     pub(super) fn view_columns(&self, query: &Query) -> Vec<ColumnDef> {
         let params = RefCell::default();
-        let mut describer = Describer::new(self, None);
-        describer.params = &params;
+        let describer = Describer::of_view(self, &params);
         let columns = known(describer.query(query, None));
         let sources = describer.source_columns(query);
         // They can differ for queries that `source_columns` does not follow.

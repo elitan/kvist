@@ -4,6 +4,8 @@
 use kvist_store::SequenceState;
 
 use super::ddl::ObjectName;
+use super::view_binding::Rename;
+use super::view_deps::Needed;
 use super::*;
 use crate::eval::pg_quote_ident;
 use crate::pg_catalog::table_oid;
@@ -745,6 +747,11 @@ impl Session {
                             save_table_to_batch(&mut wb, &t)?;
                         }
                     }
+                    let rename = Rename::Relation {
+                        old: (&old.schema, &old.name),
+                        new: (&seq.schema, &seq.name),
+                    };
+                    sess.rename_in_views(&mut wb, &mut effects, rename)?;
                 }
             }
             save_sequence(&mut wb, &seq)?;
@@ -770,17 +777,20 @@ impl Session {
             }
         }
         let mut wb = WriteBatch::new(&self.branch).with_message("DROP SEQUENCE");
-        self.drop_sequences(&mut wb, &dropped, None, &[], None, cascade)?;
-        self.commit_or_stage(wb, Effects::default())?;
+        let mut effects = Effects::default();
+        self.drop_sequences(&mut wb, &mut effects, &dropped, None, &[], None, cascade)?;
+        self.commit_or_stage(wb, effects)?;
         Ok(QueryResult::empty("DROP SEQUENCE"))
     }
 
-    /// Drop sequences. Defaults that use them go too with `cascade`, or else make this fail.
+    /// Drop sequences. Defaults and views that use them go too with `cascade`, or else make this fail.
     /// The tables with the ids in `dropped_tables` need no care, as they are dropped as well.
     /// `altered` is saved by the caller. `owner` is what they are dropped with, if anything.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn drop_sequences(
         &self,
         wb: &mut WriteBatch,
+        effects: &mut Effects,
         dropped: &[SequenceSchema],
         owner: Option<String>,
         dropped_tables: &[u32],
@@ -790,6 +800,7 @@ impl Session {
         if dropped.is_empty() {
             return Ok(());
         }
+        let mut detail = Vec::new();
         for mut t in self.with_view(|v| list_tables(v))? {
             if dropped_tables.contains(&t.id) {
                 continue;
@@ -820,12 +831,12 @@ impl Session {
                     .with_hint(format!("You can drop {column} instead.")));
                 }
                 if !cascade {
-                    let sequence = format!("sequence {}", pg_quote_ident(&seq.name));
-                    let detail = format!(
-                        "default value for column {} of table {table} depends on {sequence}",
-                        pg_quote_ident(&col.name)
-                    );
-                    return Err(SqlError::still_needed(owner.unwrap_or(sequence), detail));
+                    let sequence = self.shown_name(&seq.schema, &seq.name);
+                    detail.push(format!(
+                        "default value for column {} of table {table} depends on sequence {sequence}",
+                        col.name
+                    ));
+                    continue;
                 }
                 col.default_expr = None;
                 col.auto_increment = false;
@@ -835,6 +846,14 @@ impl Session {
                 save_table_to_batch(wb, t)?;
             }
         }
+        let relations: Vec<Needed<'_>> = (dropped.iter())
+            .map(|s| self.needed_relation("sequence", &s.schema, &s.name))
+            .collect();
+        let objects = match owner {
+            Some(owner) => vec![owner],
+            None => relations.iter().map(|r| r.what.clone()).collect(),
+        };
+        self.drop_views_on(wb, effects, relations, &objects, detail, cascade)?;
         for seq in dropped {
             if seq.implicit.is_none() {
                 wb.delete(seq.catalog_key());
@@ -971,22 +990,32 @@ fn nextval_of(seq: &SequenceSchema) -> Expr {
     }
 }
 
-/// Call `f` with every constant name of a sequence in `expr`, as text without a cast.
-pub(crate) fn for_each_sequence_name(expr: &mut Expr, f: &mut dyn FnMut(&mut String)) {
-    if let Expr::Function { name, args, .. } = expr
-        && is_sequence_function(name)
-        && let Some(first) = args.first_mut()
+/// The constant name of the sequence that `expr` calls a function with, as text without a cast.
+pub(super) fn sequence_name(expr: &mut Expr) -> Option<&mut String> {
+    let Expr::Function { name, args, .. } = expr else {
+        return None;
+    };
+    if !is_sequence_function(name) {
+        return None;
+    }
+    let first = args.first_mut()?;
+    *name = name.to_ascii_lowercase();
+    if let Expr::Function { name, args, .. } = first
+        && name == "__kvist_regclass"
+        && let [Expr::Literal(Value::Text(_))] = &args[..]
     {
-        *name = name.to_ascii_lowercase();
-        if let Expr::Function { name, args, .. } = first
-            && name == "__kvist_regclass"
-            && let [Expr::Literal(Value::Text(_))] = &args[..]
-        {
-            *first = args.remove(0);
-        }
-        if let Expr::Literal(Value::Text(name)) = first {
-            f(name);
-        }
+        *first = args.remove(0);
+    }
+    match first {
+        Expr::Literal(Value::Text(name)) => Some(name),
+        _ => None,
+    }
+}
+
+/// Call `f` with every name that [`sequence_name`] finds in `expr`.
+pub(crate) fn for_each_sequence_name(expr: &mut Expr, f: &mut dyn FnMut(&mut String)) {
+    if let Some(name) = sequence_name(expr) {
+        f(name);
     }
     for_each_child_mut(expr, &mut |e| for_each_sequence_name(e, f));
 }
@@ -1010,7 +1039,7 @@ fn rename_in(expr: &mut Expr, old: &SequenceSchema, new: &SequenceSchema) -> boo
     found
 }
 
-pub(super) fn is_sequence_function(name: &str) -> bool {
+pub(crate) fn is_sequence_function(name: &str) -> bool {
     [
         "nextval",
         "currval",

@@ -447,7 +447,10 @@ fn definitions_of_views_can_be_run_again() {
         "SELECT 'n'::regclass, interval '1 day', n.* FROM n ORDER BY id",
     ] {
         let direct = q(&mut s, query);
-        run(&mut s, &format!("CREATE OR REPLACE VIEW v AS {query}"));
+        run(
+            &mut s,
+            &format!("DROP VIEW IF EXISTS v; CREATE VIEW v AS {query}"),
+        );
         let sql = q(&mut s, "SELECT pg_get_viewdef('v'::regclass)");
         assert!(!sql.contains("...") && !sql.contains("__kvist"), "{sql}");
         let shown = q(&mut s, "SELECT * FROM v");
@@ -665,7 +668,7 @@ fn views_and_types_work_with_functions() {
             "a-b",
         ),
     ] {
-        run(&mut s, &format!("CREATE OR REPLACE VIEW v AS {query}"));
+        run(&mut s, &format!("CREATE VIEW v AS {query}"));
         assert_eq!(q(&mut s, "SELECT * FROM v"), rows, "{query}");
         let sql = q(&mut s, "SELECT pg_get_viewdef('v'::regclass)");
         assert!(!sql.contains("__kvist"), "{sql}");

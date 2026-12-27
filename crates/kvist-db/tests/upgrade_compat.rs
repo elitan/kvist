@@ -281,6 +281,13 @@ fn views_of_the_first_release_still_work() {
                 "",
             ),
             (counts, "1|2 2|1"),
+            (
+                "ALTER TABLE users DROP COLUMN email",
+                "ERROR cannot drop column email of table users because other objects depend on it",
+            ),
+            ("ALTER TABLE users RENAME COLUMN email TO contact", ""),
+            ("ALTER TABLE users RENAME TO people", ""),
+            ("SELECT id, email FROM v_simple WHERE id < 4", "2|b@x 3|c@x"),
             ("DROP VIEW v_cte", ""),
             (views, "2"),
         ],

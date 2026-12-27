@@ -19,7 +19,7 @@ use crate::catalog_reader::{
     CatalogReader, RowFilter, count_indexes, index_name, index_names, index_oid,
 };
 use crate::composite::{CompositeSchema, RowField, RowType};
-use crate::deparse::{format_view_sql, quoted_list, relation_name};
+use crate::deparse::{format_view_sql, quoted_list, regclass_literal, relation_name};
 use crate::error::SqlResult;
 use crate::eval::{has_outer_parens, pg_quote_ident};
 use crate::executor::for_each_sequence_name;
@@ -999,21 +999,9 @@ fn col_default_sql(t: &TableSchema, position: usize) -> Option<String> {
         .as_ref()
         .or(c.generated_expr.as_ref())?
         .clone();
-    // Shown as PostgreSQL does, but stored without the cast.
-    let mut names = Vec::new();
-    for_each_sequence_name(&mut expr, &mut |name| {
-        names.push(std::mem::replace(name, format!("\u{0}{}", names.len())));
-    });
-    let mut sql = format_expr_sql(&expr);
-    for (i, name) in names.iter().enumerate() {
-        sql = sql.replacen(&format!("'\u{0}{i}'"), &regclass_literal(name), 1);
-    }
-    Some(sql)
-}
-
-fn regclass_literal(sequence: &str) -> String {
-    let short = sequence.strip_prefix("public.").unwrap_or(sequence);
-    format!("'{}'::regclass", short.replace('\'', "''"))
+    // Older versions have stored the names of sequences with a cast.
+    for_each_sequence_name(&mut expr, &mut |_| ());
+    Some(format_expr_sql(&expr))
 }
 
 /// The last value of a sequence that is part of a commit.
