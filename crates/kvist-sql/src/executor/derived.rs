@@ -933,13 +933,18 @@ impl Session {
             if !same_kind(&left_types[l], &types[r]) {
                 continue;
             }
-            let Some((table, column)) = self.source_of(&describer, &query, r, ctes)? else {
+            let Some((table, column, sel)) = self.source_of(&describer, &query, r, ctes)? else {
                 continue;
             };
             if !is_in_lookup_key(&table, column) || table.columns[column].data_type != types[r] {
                 continue;
             }
-            let max = max_lookup_cost(self.rough_rows(&table)?);
+            let mut max = max_lookup_cost(self.rough_rows(&table)?);
+            // Checking the keys costs about as much as finding the rows. So if the query finds few by
+            // its own conditions, there have to be fewer keys than that.
+            if let Some(own) = self.own_lookup_cost(&table, &sel, early.params, max)? {
+                max = own / 2;
+            }
             let values = rows.iter().map(|row| &row[l]);
             let list = self.value_list((&table, &table.name), column, values, max)?;
             let Some(mut list) = list else {
@@ -949,6 +954,10 @@ impl Session {
                 self.plan_early_scan(&table, &table.name, Some(&list), early.params, max, &[]);
             if !matches!(plan, Ok((plan, true)) if self.has_one_key(&table, &plan, early.params)) {
                 continue;
+            }
+            #[cfg(test)]
+            if let Expr::InList { list, .. } = &list {
+                PUSHED_KEYS.set(list.len());
             }
             if let Expr::InList { expr, .. } = &mut list {
                 let (qualifier, name) = names[r].clone();
@@ -977,15 +986,37 @@ impl Session {
         scan.map(Some)
     }
 
-    /// The table that a query reads first, and its column that output column `i` shows. Only if a
-    /// condition on it gets there.
+    /// What it costs to find the rows of `table`, the first one of `sel`, by the conditions there. `None`
+    /// if that is more than `max`.
+    pub(super) fn own_lookup_cost(
+        &self,
+        table: &TableSchema,
+        sel: &SelectStmt,
+        params: &[Value],
+        max: u64,
+    ) -> SqlResult<Option<u64>> {
+        let (Some(condition), [TableFactor::Table { name, alias, .. }, ..]) =
+            (&sel.where_clause, &sel.from[..])
+        else {
+            return Ok(None);
+        };
+        let qual = alias.as_ref().unwrap_or(name);
+        // If a key is not valid, reading the table tells.
+        match self.plan_early_scan(table, qual, Some(condition), params, max) {
+            Ok((plan, true)) => self.lookup_cost(table, &plan, params).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// The table that a query reads first, its column that output column `i` shows, and the `SELECT`
+    /// that reads it. Only if a condition on it gets there.
     fn source_of(
         &self,
         describer: &Describer<'_>,
         query: &Query,
         i: usize,
         ctes: &CteMap,
-    ) -> SqlResult<Option<(Arc<TableSchema>, usize)>> {
+    ) -> SqlResult<Option<(Arc<TableSchema>, usize, SelectStmt)>> {
         self.check_stack()?;
         if !may_filter(query) || !query.with.is_empty() {
             return Ok(None);
@@ -1017,7 +1048,7 @@ impl Session {
                 && from.0[column]
                     .1
                     .eq_ignore_ascii_case(&table.columns[column].name);
-            return Ok(is_column.then_some((table, column)));
+            return Ok(is_column.then(|| (table, column, sel.as_ref().clone())));
         }
         match self.derived_table(first, ctes)? {
             Some(query) if sel.joins.iter().all(|j| j.using.is_empty()) => {
@@ -1387,4 +1418,57 @@ fn simple_select(query: &Query) -> Option<&SelectStmt> {
         && !has_other_calls(sel)
         && !(outputs(sel).chain(&sel.where_clause)).any(has_real_subquery);
     is_simple.then_some(sel)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many keys of the other tables a query in a join has got last.
+    static PUSHED_KEYS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kvist_store::{SimIo, StoreConfig, SystemClock};
+
+    /// Checking keys for a query that finds few rows without them would take longer than it saves.
+    #[test]
+    fn a_query_that_finds_few_rows_gets_no_more_keys_than_that() {
+        let store = KvistStore::open_with_io(
+            Arc::new(SimIo::new()),
+            Arc::new(SimIo::new()),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        );
+        let mut s = Session::new(store.unwrap(), "main");
+        s.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, k INT);
+             INSERT INTO t SELECT i, i / 10 FROM generate_series(1, 20000) i;
+             CREATE INDEX ON t (k)",
+        )
+        .unwrap();
+        // The query in the join reads all of `t`, or 100 rows. Each key finds 10 rows.
+        let (all, few) = ("", "WHERE k BETWEEN 1000 AND 1009");
+        for (condition, last, keys) in [(all, 1020, 20), (few, 1001, 1), (few, 1020, 0)] {
+            let q = format!("(SELECT k, count(*) AS n FROM t {condition} GROUP BY k)");
+            let ids = format!("o.id BETWEEN 1001 AND {last}");
+            for sql in [
+                format!("SELECT sum(g.n) FROM t o JOIN {q} g ON g.k = o.id WHERE {ids}"),
+                format!("SELECT sum(g.n) FROM t o LEFT JOIN {q} g ON g.k = o.id WHERE {ids}"),
+                format!(
+                    "WITH g AS {q} SELECT sum(g.n) FROM t o LEFT JOIN g ON g.k = o.id WHERE {ids}"
+                ),
+            ] {
+                PUSHED_KEYS.set(0);
+                let res = s.execute_sql(&sql).unwrap();
+                let want = match (condition, last) {
+                    ("", _) => "200",
+                    (_, 1001) => "10",
+                    _ => "90",
+                };
+                assert_eq!(res[0].rows[0][0].to_pg_text(), want, "{sql}");
+                assert_eq!(PUSHED_KEYS.get(), keys, "{sql}");
+            }
+        }
+    }
 }

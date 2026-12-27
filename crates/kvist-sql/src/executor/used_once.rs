@@ -89,6 +89,14 @@ fn replace(body: &mut SetExpr, name: &str, new: &mut Option<TableFactor>) {
     }
 }
 
+fn column_name(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Identifier(name) => Some(name),
+        Expr::CompoundIdent(parts) => parts.last().map(String::as_str),
+        _ => None,
+    }
+}
+
 impl Session {
     /// `query` with its `WITH` queries at the places where they are used, those for which that can
     /// help and gives the same result. `None` if there are none.
@@ -110,6 +118,7 @@ impl Session {
             !cte.materialized
                 && matches!(cte.body, CteBody::Query(_))
                 && (count(&used, &cte.name), count(&named, &cte.name)) == (1, 1)
+                && !self.reads_one_row(cte)
         };
         if !query.with.iter().any(is_candidate)
             // It can run a second time, see `run_as_written`.
@@ -210,7 +219,7 @@ impl Session {
                 return Ok(false);
             }
         }
-        self.helps_in_place(&place, params, ctes)
+        self.helps_in_place(&place, inner, params, ctes)
     }
 
     /// Will a condition or a `LIMIT` at this place reach what the query reads? If not, it is better to
@@ -218,6 +227,7 @@ impl Session {
     fn helps_in_place(
         &self,
         place: &Place<'_>,
+        inner: &Query,
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<bool> {
@@ -241,6 +251,62 @@ impl Session {
         };
         let max = max_lookup_cost(self.rough_rows(&table)?);
         let plan = self.plan_early_scan(&table, qual, sel.where_clause.as_ref(), params, max);
-        Ok(matches!(plan, Ok((_, true))))
+        if !matches!(plan, Ok((_, true))) {
+            return Ok(false);
+        }
+        // If the query finds few rows by its own conditions, these can find those of the first table.
+        let SetExpr::Select(inner) = &inner.body else {
+            return Ok(true);
+        };
+        let table = match inner.from.first() {
+            Some(first) => self.plain_table(first, ctes)?,
+            None => None,
+        };
+        let own = match table {
+            Some((_, table)) => self.own_lookup_cost(&table, inner, params, max)?,
+            None => None,
+        };
+        Ok(own.is_none())
+    }
+
+    /// Does it only look up one row of a table by its key? Then it is as fast at any place.
+    fn reads_one_row(&self, cte: &Cte) -> bool {
+        let CteBody::Query(q) = &cte.body else {
+            return false;
+        };
+        let SetExpr::Select(sel) = &q.body else {
+            return false;
+        };
+        let ([TableFactor::Table { schema, name, .. }], [], Some(condition)) =
+            (&sel.from[..], &sel.joins[..], &sel.where_clause)
+        else {
+            return false;
+        };
+        let mut conjuncts = Vec::new();
+        split_and_conjuncts(condition, &mut conjuncts);
+        let is_constant = |e: &Expr| matches!(e, Expr::Literal(_) | Expr::Param(_));
+        let is_given = |column: &str| {
+            conjuncts.iter().any(|c| match c {
+                Expr::Binary {
+                    left,
+                    op: BinaryOp::Eq,
+                    right,
+                } => {
+                    let name = match (&**left, &**right) {
+                        (e, value) | (value, e) if is_constant(value) => column_name(e),
+                        _ => None,
+                    };
+                    name.is_some_and(|n| same(n, column))
+                }
+                _ => false,
+            })
+        };
+        match self.resolve_table_cached(schema.as_deref(), name) {
+            Ok(Some(table)) => {
+                !table.primary_key.is_empty()
+                    && (table.primary_key.iter()).all(|&c| is_given(&table.columns[c].name))
+            }
+            _ => false,
+        }
     }
 }
