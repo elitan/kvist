@@ -610,18 +610,18 @@ fn table_names(node: &serde_json::Value) -> Vec<(Option<String>, String, bool)> 
     names
 }
 
-impl SelectStmt {
-    /// The tables and views that this reads, as in [`Query::table_names`], if it locks no rows and
-    /// calls only functions for which it makes no difference that they run again, or never. Also looks
-    /// into subqueries, but not into views.
-    pub(crate) fn reads_if_repeatable(&self) -> Option<Vec<(Option<String>, String, bool)>> {
-        // A function with a schema may only have the name of one that is built in.
-        let is_own = |name: &str| name.contains('.') && !name.starts_with("pg_catalog.");
-        let differs = |n: &str| is_own(n) || changes_state(n) || is_volatile_builtin(n);
-        // Like in `is_read_only`, this reaches every nested query.
-        let sel = serde_json::to_value(self).ok()?;
-        (!locks_or_calls(&sel, true, &differs)).then(|| table_names(&sel))
-    }
+/// The tables and views that a part of a query reads, as in [`Query::table_names`], if it locks no rows
+/// and calls only functions for which it makes no difference that they run again, or never. Also looks
+/// into subqueries, but not into views.
+pub(crate) fn reads_if_repeatable(
+    part: &impl Serialize,
+) -> Option<Vec<(Option<String>, String, bool)>> {
+    // A function with a schema may only have the name of one that is built in.
+    let is_own = |name: &str| name.contains('.') && !name.starts_with("pg_catalog.");
+    let differs = |n: &str| is_own(n) || changes_state(n) || is_volatile_builtin(n);
+    // Like in `is_read_only`, this reaches every nested query.
+    let part = serde_json::to_value(part).ok()?;
+    (!locks_or_calls(&part, true, &differs)).then(|| table_names(&part))
 }
 
 /// Whether a serialized query locks rows, if `locks` is true, or calls a function that `is_wanted` is

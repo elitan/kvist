@@ -38,6 +38,7 @@ const QUERIES: &[&str] = &[
     "SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id ORDER BY 1, 2",
     "SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id WHERE a.id = 4 ORDER BY 2",
     "SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id WHERE a.k = 1 ORDER BY 1, 2",
+    "SELECT b.id, a.v FROM b JOIN a ON a.id = b.a_id WHERE a.k = 2 ORDER BY 1",
     "SELECT a.id FROM a LEFT JOIN b ON b.a_id = a.id WHERE b.id IS NULL ORDER BY 1",
     "SELECT a.id, b.id FROM a FULL JOIN b ON b.a_id = a.id ORDER BY 1, 2",
     "SELECT a.id, b.id, c.y FROM a, b, c WHERE b.a_id = a.id AND c.x = b.n ORDER BY 1, 2, 3",
@@ -346,4 +347,43 @@ fn queries_that_load_during_writes_end_up_right() {
         }
         writing.store(false, Ordering::SeqCst);
     });
+}
+
+/// The user is read before the orders, though `orders` comes first.
+#[test]
+fn a_filter_on_the_second_table_is_enough_to_know_what_to_read() {
+    let (st, named) = setup();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT UNIQUE);
+         CREATE TABLE orders (id INT PRIMARY KEY, user_id INT);
+         CREATE INDEX ON orders (user_id);
+         INSERT INTO users SELECT i, 'u' || i FROM generate_series(1, 500) i;
+         INSERT INTO orders SELECT i, 1 + i % 500 FROM generate_series(1, 5000) i",
+    );
+    let sql = "SELECT o.id, u.email FROM orders o JOIN users u ON u.id = o.user_id
+               WHERE u.email = 'wanted' ORDER BY 1";
+    let mut shown = load(&mut s, "live", sql).0.unwrap();
+    for (write, is_named, changes) in [
+        ("INSERT INTO orders VALUES (9001, 8)", false, false),
+        ("UPDATE users SET email = 'wanted' WHERE id = 7", true, true),
+        ("INSERT INTO orders VALUES (9002, 7)", true, true),
+        ("INSERT INTO orders VALUES (9003, 8)", false, false),
+        ("UPDATE orders SET user_id = 7 WHERE id = 9003", true, true),
+        ("DELETE FROM orders WHERE id = 9002", true, true),
+        ("UPDATE users SET email = 'other' WHERE id = 7", true, true),
+        ("INSERT INTO users VALUES (900, 'wanted')", true, false),
+        ("INSERT INTO orders VALUES (9004, 900)", true, true),
+    ] {
+        named.lock().unwrap().clear();
+        run(&mut s, write);
+        assert_eq!(named.lock().unwrap().contains("live"), is_named, "{write}");
+        let (now, reads) = load(&mut s, "live", sql);
+        let (now, reads) = (now.unwrap(), reads.unwrap());
+        assert_eq!(now != shown, changes, "{write}");
+        assert!(reads.full_table_scans.is_empty(), "{write}: {reads:?}");
+        assert!(reads.keys < 50, "{write}: {reads:?}");
+        shown = now;
+    }
 }

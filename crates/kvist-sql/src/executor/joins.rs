@@ -241,16 +241,17 @@ pub(crate) fn on_one_table(sel: &SelectStmt) -> Vec<&Expr> {
         conjuncts.retain(|c| {
             let (mut place, mut is_clear) = (None, true);
             for_each_column(c, &mut |table, _| match table.map(place_of) {
-                Some((Some(p), false)) if p <= i + 1 && place.is_none_or(|other| other == p) => {
-                    place = Some(p);
-                }
+                Some((Some(p), false)) if place.is_none_or(|other| other == p) => place = Some(p),
                 // A column of an enclosing query.
                 Some((None, _)) => {}
                 _ => is_clear = false,
             });
             // A LEFT join may have no row of its table.
             let is_optional = |p: usize| p > 0 && sel.joins[p - 1].join_type == JoinType::Left;
-            is_clear && place.is_some_and(|p| !is_optional(p)) && !contains_volatile(c)
+            is_clear
+                && place.is_some_and(|p| !is_optional(p))
+                && !names_later_table(c, sel, i + 1)
+                && !contains_volatile(c)
         });
         found.append(&mut conjuncts);
     }

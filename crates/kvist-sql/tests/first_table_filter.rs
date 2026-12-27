@@ -997,6 +997,12 @@ fn conditions_in_on_leave_out_rows_like_where() {
             "o.id = 7",
             "1",
         ),
+        ("o JOIN c ON c.id = o.c_id", "c.email = 'u1007'", "1"),
+        (
+            "o JOIN c ON c.id = o.c_id JOIN p ON p.o_id = o.id",
+            "c.email = 'u1007'",
+            "1",
+        ),
     ] {
         for word in ["AND", "WHERE"] {
             let sql = format!("SELECT count(*) FROM {from} {word} {on}");

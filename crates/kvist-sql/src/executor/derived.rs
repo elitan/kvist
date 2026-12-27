@@ -1018,7 +1018,7 @@ impl Session {
                 condition = and(condition, c.clone());
             }
         }
-        for (t, l, r) in equal_pairs(left, join, &conjuncts, &names) {
+        for (t, l, r) in equal_pairs(left, &join.using, &conjuncts, &names) {
             let (_, left_types, rows) = &left[t];
             if !same_kind(&left_types[l], &types[r]) {
                 continue;

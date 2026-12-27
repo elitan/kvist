@@ -13,6 +13,7 @@ use super::joined_table::{conditions, equal_pairs, same_kind};
 use super::known_keys::list_query;
 use super::ordered::OrderedScan;
 use super::*;
+use crate::ast::reads_if_repeatable;
 use crate::key_lookup::starts_lookup_key;
 use crate::parser::may_be_named;
 
@@ -20,6 +21,8 @@ use crate::parser::may_be_named;
 /// what the usual way costs at least, and not more than a fixed number.
 const TRIES_PART: usize = 10;
 const MAX_TRIES_COST: usize = 10_000;
+/// Counting more rows than this makes no difference.
+const FAR: usize = MAX_TRIES_COST * TRIES_PART;
 /// Rows that the first try may leave out per wanted row, in any case.
 const WASTE_PER_ROW: usize = 8;
 /// Joining a narrow row in the usual way costs about as much as this part of a lookup.
@@ -39,6 +42,8 @@ struct OrderedJoin {
     /// Roughly how many rows that table has, and how many the keys leave without a limit.
     table_rows: usize,
     found: usize,
+    /// [`MAX_TRIES_COST`], or less.
+    max_tries_cost: usize,
     /// The part of `WHERE` that needs no other table.
     condition: Option<Expr>,
     /// Is there a row in the result for each one of the first table that meets `condition`?
@@ -51,7 +56,7 @@ impl OrderedJoin {
     fn max_cost(&self, share: f64) -> usize {
         let find = (self.table_rows / STREAMED_ROWS_PER_LOOKUP as usize).min(self.found);
         let usual = find + (self.found as f64 * share) as usize / JOINED_ROWS_PER_LOOKUP;
-        self.wanted + (usual / TRIES_PART).min(MAX_TRIES_COST)
+        self.wanted + (usual / TRIES_PART).min(self.max_tries_cost)
     }
 }
 
@@ -440,43 +445,76 @@ impl Session {
             if !scan.may_pay_off(view, &table, &env)? {
                 return Ok(None);
             }
-            let far = MAX_TRIES_COST * TRIES_PART;
-            let found = scan.rows_without_limit(view, &table, &env, far)?;
+            let found = scan.rows_without_limit(view, &table, &env, FAR)?;
             Ok(Some((scan, found)))
         })?;
         let Some((scan, found)) = plan.filter(|(_, found)| *found >= MIN_FOUND) else {
             return Ok(None);
         };
 
-        let Some(reads) = sel.reads_if_repeatable() else {
+        if !self.is_repeatable(sel)? {
             return Ok(None);
-        };
-        for (schema, name, _) in reads {
-            // It may call any function.
-            if self.is_view(schema.as_deref(), &name)? {
+        }
+        // The usual way reads nothing then.
+        if self.is_always_false(&early, ctes)? {
+            return Ok(None);
+        }
+        let table_rows = self.rough_rows(&table)? as usize;
+        // Or it finds the rows of the first table by the filter of another one.
+        let mut max_tries_cost = MAX_TRIES_COST;
+        if !keeps_rows
+            && let Some(cost) = self.cost_of_filtered_first(&early, MIN_FOUND as u64, ctes)?
+        {
+            let cost = cost as usize;
+            if cost < MIN_FOUND {
                 return Ok(None);
             }
-        }
-        // The usual way reads nothing if a condition is false for all rows.
-        let constant = self.early_filter(&early, (&[], &[]), 0, &used, ctes);
-        let mut any_row = vec![Vec::new()];
-        constant.keep_own(&mut any_row, &self.interrupt)?;
-        constant.outer_reads.not_used();
-        if any_row.is_empty() {
-            return Ok(None);
+            // If those are all over the index, this many of its rows have as many of them as wanted.
+            let all = if found < FAR { found } else { table_rows };
+            let expected = wanted.saturating_mul(all) / cost;
+            max_tries_cost = match expected <= cost / 4 {
+                true => cost / 2,
+                false => cost / TRIES_PART,
+            }
+            .min(max_tries_cost);
         }
 
         let join = OrderedJoin {
             wanted,
             scan,
-            table_rows: self.rough_rows(&table)? as usize,
+            table_rows,
             found,
+            max_tries_cost,
             condition,
             keeps_rows,
         };
         let may_repeat =
             keeps_rows || self.is_cheap_to_repeat(&early, (&table, names), ctes, &join)?;
         Ok(may_repeat.then_some(join))
+    }
+
+    /// Does it make no difference how often this part of a query runs? See [`reads_if_repeatable`].
+    pub(super) fn is_repeatable(&self, part: &impl serde::Serialize) -> SqlResult<bool> {
+        let Some(reads) = reads_if_repeatable(part) else {
+            return Ok(false);
+        };
+        for (schema, name, _) in reads {
+            // It may call any function.
+            if self.is_view(schema.as_deref(), &name)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Is there a condition in `WHERE` that is false for all rows?
+    pub(super) fn is_always_false(&self, early: &EarlyWhere<'_>, ctes: &CteMap) -> SqlResult<bool> {
+        let used = vec![false; early.conjuncts.len()];
+        let constant = self.early_filter(early, (&[], &[]), 0, &used, ctes);
+        let mut any_row = vec![Vec::new()];
+        constant.keep_own(&mut any_row, &self.interrupt)?;
+        constant.outer_reads.not_used();
+        Ok(any_row.is_empty())
     }
 
     /// Do the joins read only a few rows for a few rows of the first `table`?
@@ -500,7 +538,7 @@ impl Session {
             };
             let names = column_bindings(&right, qual);
             let conditions = conditions(join, Some(early));
-            let has_key = (equal_pairs(&left, join, &conditions, &names).iter()).any(
+            let has_key = (equal_pairs(&left, &join.using, &conditions, &names).iter()).any(
                 |&(t, l, r): &(usize, usize, usize)| {
                     starts_lookup_key(&right, r)
                         && same_kind(&left[t].1[l], &right.columns[r].data_type)
@@ -708,6 +746,35 @@ mod tests {
             let found = done.as_ref().map_or_else(|e| e.sqlstate(), |_| "");
             assert_eq!(found, code, "{sql}");
             assert!(!s.keep_table_order.get(), "{sql}");
+        }
+    }
+
+    /// The filter of another table finds the rows as well. With only a few of them, that is faster.
+    #[test]
+    fn the_index_is_used_if_the_filter_finds_many_rows() {
+        let mut s = session(
+            "CREATE TABLE users (id INT PRIMARY KEY, email TEXT UNIQUE);
+             CREATE TABLE orders (id INT8 PRIMARY KEY, user_id INT, at INT8);
+             INSERT INTO users SELECT i, 'u' || i FROM generate_series(1, 5000) i;
+             INSERT INTO orders SELECT i, CASE WHEN i % 66 = 60 THEN 1 ELSE 2 + i % 4000 END, i
+                 FROM generate_series(1, 20000) i;
+             CREATE INDEX ON orders (at); CREATE INDEX ON orders (user_id)",
+        );
+        for (user, is_tried) in [(1, true), (7, false)] {
+            let sql = format!(
+                "SELECT * FROM orders o JOIN users u ON u.id = o.user_id WHERE u.email = 'u{user}'
+                 ORDER BY o.at DESC LIMIT 1"
+            );
+            let tries = run(&mut s, &sql);
+            assert_eq!(
+                !tries.joined.is_empty(),
+                is_tried,
+                "{sql}: {:?}",
+                tries.joined
+            );
+            if is_tried {
+                assert_eq!(tries.gave_up.0, 0, "it gave up: {sql}");
+            }
         }
     }
 
