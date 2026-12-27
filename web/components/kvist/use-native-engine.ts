@@ -98,10 +98,10 @@ export function useHistorySync({ projectId, slug }: { projectId: string; slug: s
 type Side = { id: string; slug: string };
 
 /** Refetches the diff of two branches once the commits on them settle. */
-export function useDiffSync(projectId: string, source: Side, target: Side | undefined) {
+export function useDiffSync(projectId: string, branch: Side, base: Side) {
   const client = useQueryClient();
-  const request = useSettled(() => refetchInTurn(client, { queryKey: ["branches", "dataDiff"] }));
-  const slugs = target ? [source.slug, target.slug] : [];
+  const request = useSettled(() => refetchInTurn(client, { queryKey: ["branches", "diff"] }));
+  const slugs = [branch.slug, base.slug];
   const hasAsked = useRef(false);
   const status = useCommitEvents({ projectId, slugs }, () => {
     hasAsked.current = true;
@@ -110,14 +110,14 @@ export function useDiffSync(projectId: string, source: Side, target: Side | unde
 
   // Commits may have been missed before the stream opened, or while the first diff
   // was loading. A diff can take seconds, so don't ask for another without a reason.
-  const sourceBranchId = source.id;
-  const targetBranchId = target?.id;
+  const branchId = branch.id;
+  const baseBranchId = base.id;
   useEffect(
     function catchUpIfMoved() {
-      if (status !== "open" || !targetBranchId) return;
+      if (status !== "open") return;
       let isWanted = true;
       hasAsked.current = false;
-      const input = { sourceBranchId, targetBranchId };
+      const input = { branchId, baseBranchId };
       isDiffCurrent(client, input, (input) => call("branches.diffCommits", input))
         .catch(() => false)
         .then((isCurrent) => {
@@ -128,7 +128,7 @@ export function useDiffSync(projectId: string, source: Side, target: Side | unde
         isWanted = false;
       };
     },
-    [client, status, sourceBranchId, targetBranchId, request],
+    [client, status, branchId, baseBranchId, request],
   );
 }
 

@@ -8,9 +8,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::{Backend, Branch, Diff, DiffRow, rfc3339, without_secrets};
+use super::{Backend, Branch, rfc3339, without_secrets};
 use crate::http;
-use crate::{SchemaDiffResult, WireQueryResult};
+use crate::{BranchDiff, WireQueryResult};
 
 /// Longer than the server's own limit for a query.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -95,15 +95,6 @@ impl From<View> for Branch {
             url: Some(v.connection.uri),
         }
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DiffReply {
-    source_slug: String,
-    target_slug: String,
-    rows: Vec<DiffRow>,
-    truncated: bool,
 }
 
 #[derive(Deserialize)]
@@ -241,11 +232,6 @@ impl Remote {
     fn one(&self, name: &str, action: &str) -> String {
         format!("{}/{}{action}", self.all(), encode(&slug(name)))
     }
-
-    fn compare(&self, name: &str, action: &str, base: Option<&str>) -> String {
-        let query = base.map(|b| format!("?base={}", encode(&slug(b))));
-        self.one(name, action) + &query.unwrap_or_default()
-    }
 }
 
 impl Backend for Remote {
@@ -345,18 +331,17 @@ impl Backend for Remote {
         Ok(())
     }
 
-    fn diff(&self, name: &str, base: Option<&str>) -> Result<Diff, String> {
-        let reply: DiffReply = self.call("GET", &self.compare(name, "/data-diff", base), None)?;
-        Ok(Diff {
-            name: reply.source_slug,
-            base: reply.target_slug,
-            rows: reply.rows,
-            truncated: reply.truncated,
-        })
-    }
-
-    fn schema_diff(&self, name: &str, base: Option<&str>) -> Result<SchemaDiffResult, String> {
-        Ok(self.call("GET", &self.compare(name, "/schema-diff", base), None)?)
+    fn diff(
+        &self,
+        name: &str,
+        base: Option<&str>,
+        samples: Option<usize>,
+    ) -> Result<BranchDiff, String> {
+        let base = base.map(|b| format!("base={}", encode(&slug(b))));
+        let samples = samples.map(|n| format!("samples={n}"));
+        let query: Vec<String> = base.into_iter().chain(samples).collect();
+        let path = self.one(name, "/diff?") + &query.join("&");
+        Ok(self.call("GET", &path, None)?)
     }
 
     fn query(&self, name: &str, sql: &str, read_only: bool) -> Result<WireQueryResult, String> {

@@ -12,9 +12,7 @@ use serde_json::json;
 
 use server::features::branches::types::{BranchView, CreateBranchOutput};
 use server::features::explorer::types::RunSqlOutput;
-use server::features::observability::types::{
-    ListDatabasesOutput, ListRolesOutput, MetricsOutput, SchemaDiffOutput,
-};
+use server::features::observability::types::{ListDatabasesOutput, ListRolesOutput, MetricsOutput};
 use server::features::projects::types::CreateProjectOutput;
 use server::{AppState, KvistRuntimeConfig, MIGRATOR};
 
@@ -81,17 +79,20 @@ async fn kvistdb_observability_schema_diff_roles_databases_and_protection() {
         .await
         .unwrap();
 
-    // 2. O(delta) Cross-branch Schema Diff (`feat-schema` vs `main`)
-    let diff: SchemaDiffOutput = client
+    // 2. Diff of `feat-schema` and `main`
+    let diff: kvist_db::BranchDiff = client
         .call(
-            "observability.schemaDiff",
-            &json!({ "branchId": child.branch.branch.id }),
+            "branches.diff",
+            &json!({
+                "branchId": child.branch.branch.id,
+                "baseBranchId": child.branch.branch.parent_branch_id,
+            }),
         )
         .await
         .unwrap();
     assert!(!diff.identical);
-    assert!(diff.added_lines > 0);
-    assert!(diff.unified_diff.contains("invoices"));
+    let table = diff.schema.iter().find(|c| c.name == "invoices").unwrap();
+    assert!(table.diff.contains("+    amount_cents integer NOT NULL"));
 
     // 3. Roles & Databases listing over KvistDB virtual pg_catalog
     let roles: ListRolesOutput = client

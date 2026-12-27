@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
+use kvist_db::BranchDiff;
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use uuid::Uuid;
 
@@ -1101,75 +1102,51 @@ pub(super) async fn load_branch(state: &AppState, id: Uuid, what: &str) -> RpcRe
         .ok_or_else(|| RpcError::not_found(format!("{what} not found")))
 }
 
-pub async fn data_diff(ctx: Ctx<AppState>, input: DataDiffInput) -> RpcResult<DataDiffOutput> {
+/// What a branch changed compared to another one.
+pub async fn diff(ctx: Ctx<AppState>, input: DiffInput) -> RpcResult<BranchDiff> {
+    /// More than the default of the API: they are for people to look through.
+    const SAMPLES: usize = 20;
     require_auth(&ctx).await?;
-    let src = load_branch(&ctx.state, input.source_branch_id, "source branch").await?;
-    let tgt = load_branch(&ctx.state, input.target_branch_id, "target branch").await?;
-    data_diff_inner(&ctx.state, &src, &tgt)
+    let (branch, base) = load_diff_sides(&ctx.state, &input).await?;
+    diff_inner(&ctx.state, &branch, &base, Some(SAMPLES)).await
 }
 
 /// Costs next to nothing, unlike the diff itself.
-pub async fn diff_commits(
-    ctx: Ctx<AppState>,
-    input: DataDiffInput,
-) -> RpcResult<DiffCommitsOutput> {
+pub async fn diff_commits(ctx: Ctx<AppState>, input: DiffInput) -> RpcResult<DiffCommitsOutput> {
     require_auth(&ctx).await?;
-    let src = load_branch(&ctx.state, input.source_branch_id, "source branch").await?;
-    let tgt = load_branch(&ctx.state, input.target_branch_id, "target branch").await?;
-    diff_commits_inner(&ctx.state, &src, &tgt)
-}
-
-fn diff_commits_inner(
-    state: &AppState,
-    src: &Branch,
-    tgt: &Branch,
-) -> RpcResult<DiffCommitsOutput> {
-    ensure!(
-        src.project_id == tgt.project_id,
-        "branches must belong to the same project"
-    );
-    let pid = src.project_id.to_string();
+    let (branch, base) = load_diff_sides(&ctx.state, &input).await?;
+    let project = branch.project_id.to_string();
     let head = |branch: &Branch| {
-        let head = state.kvistdb.branch_head(&pid, &branch.slug);
-        head.map(|commit| commit.0 as i64).map_err(map_kvist_err)
+        let head = ctx.state.kvistdb.branch_head(&project, &branch.slug);
+        head.map(|commit| commit.0).map_err(map_kvist_err)
     };
     Ok(DiffCommitsOutput {
-        source_commit: head(src)?,
-        target_commit: head(tgt)?,
+        branch_commit: head(&branch)?,
+        base_commit: head(&base)?,
     })
 }
 
-/// What `src` changed compared to `tgt`.
-pub fn data_diff_inner(state: &AppState, src: &Branch, tgt: &Branch) -> RpcResult<DataDiffOutput> {
-    const MAX_ROWS: usize = 500;
-    let t0 = std::time::Instant::now();
-    // Read before the diff, so a commit that lands meanwhile makes it look old, never current.
-    let commits = diff_commits_inner(state, src, tgt)?;
-    let pid = src.project_id.to_string();
-    let rows = state
-        .kvistdb
-        .sql_data_diff(&pid, &tgt.slug, &src.slug)
-        .map_err(map_kvist_err)?;
-    let duration_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+async fn load_diff_sides(state: &AppState, input: &DiffInput) -> RpcResult<(Branch, Branch)> {
+    let branch = load_branch(state, input.branch_id, "compared branch").await?;
+    let base = load_branch(state, input.base_branch_id, "base branch").await?;
+    if branch.project_id != base.project_id {
+        return Err(RpcError::not_found("base branch not found"));
+    }
+    Ok((branch, base))
+}
 
-    Ok(DataDiffOutput {
-        available: true,
-        source_slug: src.slug.clone(),
-        target_slug: tgt.slug.clone(),
-        source_commit: commits.source_commit,
-        target_commit: commits.target_commit,
-        duration_ms,
-        truncated: rows.len() > MAX_ROWS,
-        rows: rows
-            .into_iter()
-            .take(MAX_ROWS)
-            .map(|r| DataDiffRowView {
-                kind: r.kind,
-                table_name: r.table_name,
-                change: r.change,
-                old_value: r.old_value,
-                new_value: r.new_value,
-            })
-            .collect(),
-    })
+/// What `branch` changed compared to `base`, a branch of the same project.
+pub async fn diff_inner(
+    state: &AppState,
+    branch: &Branch,
+    base: &Branch,
+    samples: Option<usize>,
+) -> RpcResult<BranchDiff> {
+    let kvistdb = state.kvistdb.clone();
+    let project = branch.project_id.to_string();
+    let (base, branch) = (base.slug.clone(), branch.slug.clone());
+    tokio::task::spawn_blocking(move || kvistdb.branch_diff(&project, &base, &branch, samples))
+        .await
+        .map_err(RpcError::internal)?
+        .map_err(map_kvist_err)
 }

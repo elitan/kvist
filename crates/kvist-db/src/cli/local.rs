@@ -6,9 +6,9 @@ use std::time::Duration;
 use kvist_core::naming::normalize_slug;
 use serde::de::DeserializeOwned;
 
-use super::{Backend, Branch, Diff, rfc3339};
-use crate::admin::{BranchCommand, BranchDetails, BranchEntry, DiffReply, send_command};
-use crate::{SchemaDiffResult, WireQueryResult, check_syntax, execute_sql_url, is_mutating_sql};
+use super::{Backend, Branch, rfc3339};
+use crate::admin::{BranchCommand, BranchDetails, BranchEntry, send_command};
+use crate::{BranchDiff, WireQueryResult, check_syntax, execute_sql_url, is_mutating_sql};
 
 const MAIN: &str = "main";
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -125,23 +125,16 @@ impl Backend for Local {
         Ok(())
     }
 
-    fn diff(&self, name: &str, base: Option<&str>) -> Result<Diff, String> {
-        let reply: DiffReply = self.send(&BranchCommand::Diff {
+    fn diff(
+        &self,
+        name: &str,
+        base: Option<&str>,
+        samples: Option<usize>,
+    ) -> Result<BranchDiff, String> {
+        self.send(&BranchCommand::Diff {
             name: name.into(),
             base: base.unwrap_or(MAIN).into(),
-        })?;
-        Ok(Diff {
-            name: reply.name,
-            base: reply.base,
-            rows: reply.rows.into_iter().map(Into::into).collect(),
-            truncated: reply.truncated,
-        })
-    }
-
-    fn schema_diff(&self, name: &str, base: Option<&str>) -> Result<SchemaDiffResult, String> {
-        self.send(&BranchCommand::SchemaDiff {
-            name: name.into(),
-            base: base.unwrap_or(MAIN).into(),
+            samples,
         })
     }
 

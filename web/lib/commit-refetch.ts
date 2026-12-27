@@ -1,8 +1,8 @@
 import type { QueryClient, QueryFilters, QueryKey } from "@tanstack/react-query";
 import type {
-  DataDiffInput,
-  DataDiffOutput,
+  BranchDiff,
   DiffCommitsOutput,
+  DiffInput,
   ExplorerMetadataInput,
 } from "northstack";
 import { getBranchList } from "./branch-list";
@@ -32,16 +32,16 @@ function requestsInFlight(client: QueryClient, filters: QueryFilters): Promise<u
  */
 export async function isDiffCurrent(
   client: QueryClient,
-  input: DataDiffInput,
-  askCommits: (input: DataDiffInput) => Promise<DiffCommitsOutput>,
+  input: DiffInput,
+  askCommits: (input: DiffInput) => Promise<DiffCommitsOutput>,
 ): Promise<boolean> {
-  const queryKey = ["branches", "dataDiff", input];
+  const queryKey = ["branches", "diff", input];
   await requestsInFlight(client, { queryKey, exact: true });
   const now = await askCommits(input);
-  const shown = client.getQueryData<DataDiffOutput>(queryKey);
+  const shown = client.getQueryData<BranchDiff>(queryKey);
   // Without an answer there is an error on screen, with its own way to try again.
   if (!shown) return true;
-  return shown.sourceCommit === now.sourceCommit && shown.targetCommit === now.targetCommit;
+  return shown.branchCommit === now.branchCommit && shown.baseCommit === now.baseCommit;
 }
 
 const keyOf = (projectId: string, slug: string) => `${projectId}/${slug}`;
@@ -76,10 +76,10 @@ export async function refetchAfterCommits(client: QueryClient, commits: CommitsE
       isHistory(queryKey) && isChanged((queryKey[2] as { branchId: string }).branchId),
   });
   void markStale(client, {
-    queryKey: ["branches", "dataDiff"],
+    queryKey: ["branches", "diff"],
     predicate: ({ queryKey }) => {
-      const { sourceBranchId, targetBranchId } = queryKey[2] as DataDiffInput;
-      return isChanged(sourceBranchId) || isChanged(targetBranchId);
+      const { branchId, baseBranchId } = queryKey[2] as DiffInput;
+      return isChanged(branchId) || isChanged(baseBranchId);
     },
   });
   await refetchInTurn(client, {
@@ -122,7 +122,7 @@ export async function refetchAfterAbsence(client: QueryClient): Promise<void> {
 }
 
 function isCostly({ queryKey }: { queryKey: QueryKey }): boolean {
-  return isHistory(queryKey) || (queryKey[0] === "branches" && queryKey[1] === "dataDiff");
+  return isHistory(queryKey) || (queryKey[0] === "branches" && queryKey[1] === "diff");
 }
 
 /** An answer that arrives makes a query fresh again, so this waits for it too. */

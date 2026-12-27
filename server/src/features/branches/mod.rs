@@ -6,9 +6,9 @@ mod procedures;
 pub mod types;
 
 pub use procedures::{
-    BranchPatch, branch_slug, create_branch_inner, data_diff_inner, delete_branch_if,
-    delete_branch_inner, expiry_from_ttl_hours, get_branch_inner, list_branches_inner,
-    reset_branch_inner, rotate_branch_password_inner, update_branch_inner,
+    BranchPatch, branch_slug, create_branch_inner, delete_branch_if, delete_branch_inner,
+    diff_inner, expiry_from_ttl_hours, get_branch_inner, list_branches_inner, reset_branch_inner,
+    rotate_branch_password_inner, update_branch_inner,
 };
 
 use northstack::{Cron, Jobs, Rpc};
@@ -25,7 +25,7 @@ pub fn rpc() -> Rpc<AppState> {
         .query("branches.historyGroups", history::groups)
         .query("branches.historyHead", history::head)
         .query("branches.recoveryPoint", history::recovery_point)
-        .query("branches.dataDiff", procedures::data_diff)
+        .query("branches.diff", procedures::diff)
         .query("branches.diffCommits", procedures::diff_commits)
         .mutation("branches.create", procedures::create)
         .mutation("branches.delete", procedures::delete)

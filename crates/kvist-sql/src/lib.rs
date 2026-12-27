@@ -50,7 +50,10 @@ mod typing;
 pub mod vectorized;
 
 pub use catalog::{ColumnInfo, TableSchema, list_tables, load_table};
-pub use diff::{SqlDiffRow, compute_sql_diff, compute_sql_schema_diff, schema_differs};
+pub use diff::{
+    BranchDiff, Change, DiffOptions, MAX_SAMPLES, RowSample, SchemaChange, TableDiff, branch_diff,
+    schema_differs,
+};
 pub use error::{ErrorFields, SqlError, SqlResult};
 pub use executor::{
     ChannelAction, CompiledFor, CopyIn, CopyOut, PART_BYTES, PkUpdate, QueryResult, RowLockWait,
@@ -329,8 +332,9 @@ mod tests {
         assert_eq!(on_main[0].rows[0][0], Value::Text("v1".into()));
         assert_eq!(on_feat[0].rows[0][0], Value::Text("feat-v2".into()));
 
-        let diff = compute_sql_diff(sess.store(), "main", "feat", Some("items")).unwrap();
-        assert_eq!(diff.len(), 2);
+        let diff = branch_diff(sess.store(), "main", "feat", DiffOptions::default()).unwrap();
+        let items = &diff.tables[0];
+        assert_eq!((items.added, items.removed, items.modified), (1, 0, 1));
 
         sess.execute_sql("INSERT INTO items VALUES (4, 'main-only');")
             .unwrap();

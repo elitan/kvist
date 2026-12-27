@@ -216,30 +216,6 @@ pub struct DatabaseInfo {
     pub encoding: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct DiffLine {
-    /// `"context"`, `"added"`, or `"removed"`.
-    pub kind: String,
-    pub content: String,
-    pub base_line: Option<usize>,
-    pub target_line: Option<usize>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaDiffResult {
-    pub base_label: String,
-    pub target_label: String,
-    pub database: String,
-    pub identical: bool,
-    pub added_lines: usize,
-    pub removed_lines: usize,
-    pub duration_ms: f64,
-    pub lines: Vec<DiffLine>,
-    pub unified_diff: String,
-}
-
 /// Inspect filesystem free/total disk space for `path` using POSIX `statvfs(2)`.
 pub fn disk_usage_for_path(path: &Path) -> Result<DiskUsage> {
     #[cfg(unix)]

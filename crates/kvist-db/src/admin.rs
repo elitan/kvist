@@ -15,13 +15,13 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt,
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use kvist_core::naming::normalize_slug;
-use kvist_sql::SqlDiffRow;
 use kvist_sql::types::parse_as_of_timestamp_ms;
+use kvist_sql::{DiffOptions, branch_diff};
 use kvist_store::{BranchInfo, CommitId, KvistStore, StoreError};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,6 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 
 use crate::history::{BranchHistory, CommitKind, HistoryCommit, HistoryRange};
-use crate::manager::schema_diff_result;
 use crate::tiering::hmac_sha256;
 
 const SOCKET_FILE: &str = "kvistdb.sock";
@@ -43,8 +42,6 @@ const MAX_REQUEST_BYTES: u64 = 16 * 1024;
 const MAX_DRAIN_BYTES: u64 = 4 << 20;
 /// Commits in one answer to [`BranchCommand::Commits`].
 pub const MAX_COMMITS: usize = 500;
-/// Changes returned by [`BranchCommand::Diff`].
-const MAX_DIFF_ROWS: usize = 500;
 const REAP_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_BRANCH: &str = "main";
 
@@ -105,14 +102,11 @@ pub enum BranchCommand {
         #[serde(default)]
         id: Option<u64>,
     },
-    /// What `name` changed compared to `base`.
+    /// What `name` changed compared to `base`, as a [`kvist_sql::BranchDiff`].
     Diff {
         name: String,
         base: String,
-    },
-    SchemaDiff {
-        name: String,
-        base: String,
+        samples: Option<usize>,
     },
 }
 
@@ -151,15 +145,6 @@ impl std::fmt::Debug for BranchDetails {
             .field("entry", &self.entry)
             .finish_non_exhaustive()
     }
-}
-
-/// Reply to [`BranchCommand::Diff`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DiffReply {
-    pub base: String,
-    pub name: String,
-    pub rows: Vec<SqlDiffRow>,
-    pub truncated: bool,
 }
 
 /// Entry in the reply to [`BranchCommand::Commits`], newest first.
@@ -849,25 +834,15 @@ impl AdminServer {
                 self.delete(&name, id)?;
                 Ok(format!("Deleted {name}").into())
             }
-            BranchCommand::Diff { name, base } => {
+            BranchCommand::Diff {
+                name,
+                base,
+                samples,
+            } => {
                 let (name, base) = (self.find(name), self.find(base));
-                let mut rows = kvist_sql::compute_sql_diff(&self.store, &base, &name, None)
-                    .map_err(|e| e.to_string())?;
-                let truncated = rows.len() > MAX_DIFF_ROWS;
-                rows.truncate(MAX_DIFF_ROWS);
-                to_value(&DiffReply {
-                    base,
-                    name,
-                    rows,
-                    truncated,
-                })
-            }
-            BranchCommand::SchemaDiff { name, base } => {
-                let started = Instant::now();
-                let (name, base) = (self.find(name), self.find(base));
-                let rows = kvist_sql::compute_sql_schema_diff(&self.store, &base, &name)
-                    .map_err(|e| e.to_string())?;
-                to_value(&schema_diff_result(rows, &base, &name, "postgres", started))
+                let diff = DiffOptions::with_samples(samples)
+                    .and_then(|options| branch_diff(&self.store, &base, &name, options));
+                to_value(&diff.map_err(|e| e.to_string())?)
             }
         }
     }

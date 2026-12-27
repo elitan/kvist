@@ -11,12 +11,12 @@ use std::time::Duration;
 use parking_lot::{Mutex, ReentrantMutex, RwLock, RwLockReadGuard};
 
 use crate::btree::{
-    BTreeCursor, DiffEntry, DiffRange, DiffStats, MergeConflict, PageAlloc, Shorten,
+    BTreeCursor, DiffEntry, DiffRange, DiffStats, Difference, MergeConflict, PageAlloc, Shorten,
     btree_bulk_put_sorted, btree_collect_range_subtrees, btree_delete, btree_diff,
-    btree_estimate_range, btree_flatten_if_high, btree_for_each_range, btree_for_each_range_rev,
-    btree_get, btree_get_with, btree_is_short_scan, btree_put, btree_range_limit,
-    btree_range_rev_limit, btree_rough_range_size, btree_three_way_merge, btree_verify,
-    collect_reachable_pages, read_meta_blob,
+    btree_estimate_range, btree_flatten_if_high, btree_for_each_difference, btree_for_each_range,
+    btree_for_each_range_rev, btree_get, btree_get_with, btree_is_short_scan, btree_put,
+    btree_range_limit, btree_range_rev_limit, btree_rough_range_size, btree_three_way_merge,
+    btree_verify, collect_reachable_pages, read_meta_blob,
 };
 use crate::cache::{CacheBudget, FxHashMap, PageCache};
 use crate::dag::{
@@ -2986,6 +2986,25 @@ impl KvistStore {
             a.root_page,
             b.root_page,
             range,
+        )
+    }
+
+    /// Call `found` for each key in `range` that differs, in order, until it returns `false`. For
+    /// differences that may be too many for [`Self::diff_snapshots`], which collects all of them.
+    pub fn for_each_difference<E: From<StoreError>>(
+        &self,
+        a: &ReadSnapshot,
+        b: &ReadSnapshot,
+        range: DiffRange<'_>,
+        found: impl FnMut(Difference<'_>) -> std::result::Result<bool, E>,
+    ) -> std::result::Result<(), E> {
+        btree_for_each_difference(
+            &*self.shared.data_io,
+            &self.shared.cache,
+            a.root_page,
+            b.root_page,
+            range,
+            found,
         )
     }
 

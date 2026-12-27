@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::{Backend, Branch, parse_ttl};
+use crate::{DiffOptions, MAX_SAMPLES};
 
 /// Newest first.
 const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -30,7 +31,7 @@ const INSTRUCTIONS: &str = "\
 Kvist is a Postgres-compatible database that branches instantly. A branch is a full copy of the \
 data that you can change or break without affecting any other branch. Do not experiment on `main`: \
 create a branch with a `ttl`, work there with `query_sql` or its connection string, check the \
-result with `schema_diff`, and delete the branch when you are done.";
+result with `branch_diff`, and delete the branch when you are done.";
 
 pub struct McpServer {
     backend: Box<dyn Backend>,
@@ -74,9 +75,10 @@ struct QueryArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SchemaDiffArgs {
+struct DiffArgs {
     branch: String,
     base: Option<String>,
+    samples: Option<usize>,
 }
 
 struct RpcError {
@@ -112,9 +114,13 @@ fn tool(
         }
         let mut field = json!({ "type": kind, "description": description });
         if *kind == "integer" {
-            field["minimum"] = json!(1);
-            field["maximum"] = json!(MAX_ROWS);
-            field["default"] = json!(DEFAULT_ROWS);
+            let (min, max, default) = match key {
+                "samples" => (0, MAX_SAMPLES, DiffOptions::default().samples),
+                _ => (1, MAX_ROWS, DEFAULT_ROWS),
+            };
+            field["minimum"] = json!(min);
+            field["maximum"] = json!(max);
+            field["default"] = json!(default);
         }
         fields.insert(key.into(), field);
     }
@@ -220,9 +226,9 @@ fn tools() -> Value {
             true,
         ),
         tool(
-            "schema_diff",
-            "Compare schemas",
-            "Show how the tables of a branch differ from those of another branch.",
+            "branch_diff",
+            "Compare branches",
+            "Show what a branch changed compared to another one: every changed definition as a line diff, and for each table how many rows were added, removed and modified, with a few of them.",
             &[
                 ("branch*", "string", "Branch with the changes"),
                 (
@@ -230,6 +236,7 @@ fn tools() -> Value {
                     "string",
                     "Branch to compare with. Default: main, or the parent on a remote server"
                 ),
+                ("samples", "integer", "Most rows to show of each table"),
             ],
             true,
             false,
@@ -455,15 +462,13 @@ impl McpServer {
                     "command": result.command,
                 }))
             }
-            "schema_diff" => {
-                let a: SchemaDiffArgs = args(arguments)?;
-                let diff = backend.schema_diff(&a.branch, a.base.as_deref())?;
-                Ok(json!({
-                    "branch": diff.target_label,
-                    "base": diff.base_label,
-                    "identical": diff.identical,
-                    "diff": diff.unified_diff,
-                }))
+            "branch_diff" => {
+                let a: DiffArgs = args(arguments)?;
+                Ok(json!(backend.diff(
+                    &a.branch,
+                    a.base.as_deref(),
+                    a.samples
+                )?))
             }
             _ => Err(format!("unknown tool: {tool}")),
         }

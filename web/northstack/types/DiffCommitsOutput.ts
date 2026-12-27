@@ -3,4 +3,4 @@
 /**
  * The commits two branches are at now, to tell whether a diff of them is still right.
  */
-export type DiffCommitsOutput = { sourceCommit: number, targetCommit: number, };
+export type DiffCommitsOutput = { branchCommit: number, baseCommit: number, };

@@ -8,9 +8,10 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use kvist_store::{
-    AdvisoryKey, Clock, DiffEntry, DiffRange, KvOp, KvistStore, MergeStrategy, PAGE_SIZE,
-    ReadSnapshot, SimClock, SimIo, StorageIo, StoreConfig, StoreError, WriteBatch,
+    AdvisoryKey, Clock, DiffEntry, DiffRange, DiffValue, KvOp, KvistStore, MergeStrategy,
+    PAGE_SIZE, ReadSnapshot, SimClock, SimIo, StorageIo, StoreConfig, StoreError, WriteBatch,
 };
+use rand::{Rng, SeedableRng};
 
 type Kv = (Vec<u8>, Vec<u8>);
 
@@ -1075,6 +1076,9 @@ fn a_diff_of_a_key_range_reads_only_that_range() {
                 } else {
                     assert_eq!(got, want, "{lo} {hi:?}");
                 }
+                if i % 5 == 1 {
+                    assert_eq!(one_by_one(&store, x, y, range), got, "{lo} {hi:?}");
+                }
             }
         }
     }
@@ -1084,6 +1088,85 @@ fn a_diff_of_a_key_range_reads_only_that_range() {
     };
     let (_, stats) = store.diff_snapshots(&a, &b, narrow).unwrap();
     assert!(stats.pages_visited <= 20, "{stats:?}");
+}
+
+/// What `diff_snapshots` gives, without collecting it in the store.
+fn one_by_one(
+    st: &KvistStore,
+    a: &ReadSnapshot,
+    b: &ReadSnapshot,
+    range: DiffRange<'_>,
+) -> Vec<DiffEntry> {
+    let mut all = Vec::new();
+    st.for_each_difference::<StoreError>(a, b, range, |d| {
+        let key = d.key.to_vec();
+        let read = |v: Option<DiffValue<'_>>| v.map(|v| v.read()).transpose();
+        all.push(match (read(d.old)?, read(d.new)?) {
+            (Some(old_value), Some(new_value)) => DiffEntry::Modified {
+                key,
+                old_value,
+                new_value,
+            },
+            (Some(old_value), None) => DiffEntry::Removed { key, old_value },
+            (None, Some(value)) => DiffEntry::Added { key, value },
+            (None, None) => panic!("no difference at {key:?}"),
+        });
+        Ok(true)
+    })
+    .unwrap();
+    all
+}
+
+/// Trees of any shape and height, also when one is empty or grew by whole levels.
+#[test]
+fn differences_come_one_by_one() {
+    let st = open(&Arc::new(SimIo::new()), &Arc::new(SimIo::new()));
+    let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+    st.create_branch("dev", "main").unwrap();
+    let mut seen = 0;
+    for step in 0..60 {
+        let branch = ["main", "dev"][rng.random_range(0..2)];
+        let mut batch = WriteBatch::new(branch);
+        let start = rng.random_range(0..4_000);
+        let len = [1, 30, 1_000][rng.random_range(0..3)];
+        let is_delete = rng.random_bool(0.4);
+        for i in start..start + len {
+            let key = format!("k{i:06}");
+            // The same value on both branches, now and then.
+            let size = [10, 300, 9_000][rng.random_range(0..100_usize).saturating_sub(97)];
+            match is_delete {
+                true => batch.delete(key),
+                false => batch.put(key, format!("{}", i % 7 + step % 2).repeat(size)),
+            };
+        }
+        st.commit(batch).unwrap();
+        if step % 20 == 19 {
+            st.merge_branch("dev", "main", MergeStrategy::SourceWins)
+                .unwrap();
+        }
+        let (a, b) = (
+            st.read_branch("main").unwrap(),
+            st.read_branch("dev").unwrap(),
+        );
+        for (a, b) in [(&a, &b), (&b, &a)] {
+            let want = st.diff_snapshots(a, b, DiffRange::default()).unwrap().0;
+            assert_eq!(one_by_one(&st, a, b, DiffRange::default()), want, "{step}");
+            seen += want.len();
+        }
+    }
+    assert!(seen > 20_000, "{seen}");
+
+    // One changed key takes a few pages, wherever it is.
+    st.create_branch("near", "dev").unwrap();
+    st.put("near", "k002000", "new").unwrap();
+    let (a, b) = (
+        st.read_branch("dev").unwrap(),
+        st.read_branch("near").unwrap(),
+    );
+    let reads = |st: &KvistStore| st.stats().cache_hits + st.stats().cache_misses;
+    let before = reads(&st);
+    assert_eq!(one_by_one(&st, &a, &b, DiffRange::default()).len(), 1);
+    assert!(reads(&st) - before < 100, "{}", reads(&st) - before);
 }
 
 /// Every change of what a branch looks like must be noticed there, and nowhere else.

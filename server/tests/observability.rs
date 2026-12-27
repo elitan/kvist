@@ -303,7 +303,7 @@ async fn a_project_cannot_see_or_stop_the_sessions_of_another() {
     // Nor can a schema be read by comparing it.
     let e = srv
         .error(
-            "observability.schemaDiff",
+            "branches.diff",
             json!({ "branchId": b.branch_id, "baseBranchId": a.branch_id }),
         )
         .await;
@@ -364,13 +364,13 @@ async fn observability_needs_a_login() {
         "observability.queryStats",
         "observability.resetQueryStats",
         "observability.logs",
-        "observability.schemaDiff",
+        "branches.diff",
         "observability.listRoles",
         "observability.listDatabases",
         "observability.cancelQuery",
         "observability.terminateSession",
     ] {
-        let input = json!({ "projectId": id, "branchId": id, "pid": 1 });
+        let input = json!({ "projectId": id, "branchId": id, "baseBranchId": id, "pid": 1 });
         let e = srv.error(name, input).await;
         assert!(e.contains("Unauthorized"), "{name}: {e}");
     }

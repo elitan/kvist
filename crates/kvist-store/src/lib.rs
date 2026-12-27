@@ -29,7 +29,8 @@ pub mod wal;
 mod writeback;
 
 pub use btree::{
-    BTreeCursor, DiffEntry, DiffRange, DiffStats, MergeConflict, Shorten, ValueReader,
+    BTreeCursor, DiffEntry, DiffRange, DiffStats, DiffValue, Difference, MergeConflict, Shorten,
+    ValueReader,
 };
 pub use cache::share_part_of_memory;
 pub use dag::{BranchInfo, CatalogVersion, CommitId, CommitNode, MergeStrategy, SnapshotInfo};

@@ -17,7 +17,7 @@ use dashmap::{DashMap, DashSet, Entry};
 use kvist_core::{
     BranchLifecycleState, ComputeHandle, KvistError, PhaseTimings, Result, StorageUsage,
 };
-use kvist_sql::SqlError;
+use kvist_sql::{BranchDiff, DiffOptions, SqlError};
 use kvist_store::{CommitId, KvistStore, StoreConfig, StoreError, VacuumReport};
 use kvist_wire::{AuthMode, NotifyHub, PgWireServer, PinnedBranchResolver};
 use tokio::io::DuplexStream;
@@ -199,27 +199,6 @@ impl KvistDbManager {
 
     pub fn check_disk_headroom(&self) -> Result<()> {
         check_disk_space(&self.root_dir, 0)
-    }
-
-    /// Compute a Git-style schema diff between two KvistDB branches. Reads no table rows.
-    pub fn compute_schema_diff(
-        &self,
-        project_id: &str,
-        base_branch: &str,
-        target_branch: &str,
-        database: &str,
-    ) -> Result<crate::client::SchemaDiffResult> {
-        let started = Instant::now();
-        let store = self.get_or_open_store(project_id)?;
-        let rows = kvist_sql::compute_sql_schema_diff(&store, base_branch, target_branch)
-            .map_err(sql_err)?;
-        Ok(schema_diff_result(
-            rows,
-            base_branch,
-            target_branch,
-            database,
-            started,
-        ))
     }
 
     pub fn project_dir(&self, project_id: &str) -> PathBuf {
@@ -907,15 +886,18 @@ impl KvistDbManager {
         store.branch_head(branch).map_err(store_err)
     }
 
-    /// Compute O(delta) structured SQL schema + row diffs between two branches.
-    pub fn sql_data_diff(
+    /// What `branch` changed compared to `base`. Can take seconds if that is a lot.
+    pub fn branch_diff(
         &self,
         project_id: &str,
-        base_branch: &str,
-        head_branch: &str,
-    ) -> Result<Vec<kvist_sql::SqlDiffRow>> {
+        base: &str,
+        branch: &str,
+        samples: Option<usize>,
+    ) -> Result<BranchDiff> {
         let store = self.get_or_open_store(project_id)?;
-        kvist_sql::compute_sql_diff(&store, base_branch, head_branch, None).map_err(sql_err)
+        let options = DiffOptions::with_samples(samples)
+            .map_err(|e| KvistError::InvalidInput(e.to_string()))?;
+        kvist_sql::branch_diff(&store, base, branch, options).map_err(sql_err)
     }
 
     pub fn backup_vault_dir(&self, project_id: &str, backup_id: &str) -> PathBuf {
@@ -1283,92 +1265,6 @@ fn benchmark_steps(store: &KvistStore, tag: i64) -> Result<Vec<KvistDbBenchStep>
     });
 
     Ok(steps)
-}
-
-/// Turn the schema rows of a branch diff into a Git-style line diff.
-pub(crate) fn schema_diff_result(
-    schema_diffs: Vec<kvist_sql::SqlDiffRow>,
-    base_branch: &str,
-    target_branch: &str,
-    database: &str,
-    started: Instant,
-) -> crate::client::SchemaDiffResult {
-    let mut added = 0usize;
-    let mut removed = 0usize;
-    let mut diff_lines = Vec::new();
-    let mut unified = vec![format!("--- {base_branch}\n+++ {target_branch}")];
-    let mut base_ln = 1usize;
-    let mut target_ln = 1usize;
-    for d in &schema_diffs {
-        match d.change.as_str() {
-            "ADDED" => {
-                added += 1;
-                let ddl = format!(
-                    "CREATE TABLE {};",
-                    d.new_value.as_deref().unwrap_or(&d.table_name)
-                );
-                unified.push(format!("+ {ddl}"));
-                diff_lines.push(crate::client::DiffLine {
-                    kind: "added".into(),
-                    content: ddl,
-                    base_line: None,
-                    target_line: Some(target_ln),
-                });
-                target_ln += 1;
-            }
-            "REMOVED" => {
-                removed += 1;
-                let ddl = format!(
-                    "DROP TABLE {}; -- was {}",
-                    d.table_name,
-                    d.old_value.as_deref().unwrap_or("")
-                );
-                unified.push(format!("- {ddl}"));
-                diff_lines.push(crate::client::DiffLine {
-                    kind: "removed".into(),
-                    content: ddl,
-                    base_line: Some(base_ln),
-                    target_line: None,
-                });
-                base_ln += 1;
-            }
-            _ => {
-                if let Some(before) = &d.old_value {
-                    removed += 1;
-                    unified.push(format!("- {before}"));
-                    diff_lines.push(crate::client::DiffLine {
-                        kind: "removed".into(),
-                        content: before.clone(),
-                        base_line: Some(base_ln),
-                        target_line: None,
-                    });
-                    base_ln += 1;
-                }
-                if let Some(after) = &d.new_value {
-                    added += 1;
-                    unified.push(format!("+ {after}"));
-                    diff_lines.push(crate::client::DiffLine {
-                        kind: "added".into(),
-                        content: after.clone(),
-                        base_line: None,
-                        target_line: Some(target_ln),
-                    });
-                    target_ln += 1;
-                }
-            }
-        }
-    }
-    crate::client::SchemaDiffResult {
-        base_label: base_branch.to_string(),
-        target_label: target_branch.to_string(),
-        database: database.to_string(),
-        identical: schema_diffs.is_empty(),
-        added_lines: added,
-        removed_lines: removed,
-        duration_ms: round4(started.elapsed().as_secs_f64() * 1000.0),
-        lines: diff_lines,
-        unified_diff: unified.join("\n"),
-    }
 }
 
 fn project_deleted(project_id: &str) -> KvistError {

@@ -34,8 +34,8 @@ export const api = {
   },
   branches: {
     create: mutation("branches.create"),
-    dataDiff: query("branches.dataDiff"),
     delete: mutation("branches.delete"),
+    diff: query("branches.diff"),
     diffCommits: query("branches.diffCommits"),
     events: query("branches.events"),
     freeze: mutation("branches.freeze"),
@@ -72,7 +72,6 @@ export const api = {
     queryStats: query("observability.queryStats"),
     resetQueryStats: mutation("observability.resetQueryStats"),
     resetRolePassword: mutation("observability.resetRolePassword"),
-    schemaDiff: query("observability.schemaDiff"),
     sessions: query("observability.sessions"),
     terminateSession: mutation("observability.terminateSession"),
   },

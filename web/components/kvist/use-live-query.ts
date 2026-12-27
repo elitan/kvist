@@ -37,14 +37,7 @@ export function useLiveQuery<I, O>(
   procedure: Procedure<I, O>,
   input: I,
   branches: BranchListItem[],
-  {
-    pollMs,
-    manual = false,
-  }: {
-    pollMs?: number;
-    /** Only refetch when asked, for answers that are expensive to compute. */
-    manual?: boolean;
-  } = {},
+  { pollMs }: { pollMs?: number } = {},
 ) {
   const client = useQueryClient();
   const awake = branches.every(isAwake);
@@ -55,7 +48,7 @@ export function useLiveQuery<I, O>(
       return procedure.call(input);
     },
     // Static queries ignore the refetch that follows every mutation.
-    staleTime: awake && !manual ? 10_000 : "static",
+    staleTime: awake ? 10_000 : "static",
     refetchInterval: awake && pollMs !== undefined ? pollMs : false,
   });
 
@@ -63,10 +56,10 @@ export function useLiveQuery<I, O>(
   const { refetch } = query;
   useEffect(
     function catchUpAfterWake() {
-      if (awake && !wasAwake.current && !manual) void refetch();
+      if (awake && !wasAwake.current) void refetch();
       wasAwake.current = awake;
     },
-    [awake, manual, refetch],
+    [awake, refetch],
   );
   return query;
 }

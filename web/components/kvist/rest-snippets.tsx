@@ -86,11 +86,11 @@ function buildEndpoints(origin: string, project: string): Endpoint[] {
       ].join("\n"),
     },
     {
-      id: "data-diff",
+      id: "diff",
       method: "GET",
-      path: "/api/v1/branches/{slug}/data-diff",
-      about: "The rows a branch changed compared to its parent.",
-      curl: [`curl ${branch("/data-diff")} \\`, auth].join("\n"),
+      path: "/api/v1/branches/{slug}/diff",
+      about: "What a branch changed compared to its parent: definitions, and rows of each table.",
+      curl: [`curl ${branch("/diff")} \\`, auth].join("\n"),
     },
     {
       id: "update",

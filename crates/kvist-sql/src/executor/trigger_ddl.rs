@@ -346,7 +346,7 @@ impl Session {
 }
 
 /// The command that makes a trigger.
-fn definition(
+pub(crate) fn definition(
     trigger: &TriggerSchema,
     (schema, table): (&str, &str),
     search_path: &[String],

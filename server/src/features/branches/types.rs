@@ -358,40 +358,17 @@ pub struct RecoveryPointOutput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct DataDiffInput {
-    pub source_branch_id: Uuid,
-    pub target_branch_id: Uuid,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct DataDiffRowView {
-    pub kind: String,
-    pub table_name: String,
-    pub change: String,
-    pub old_value: Option<String>,
-    pub new_value: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct DataDiffOutput {
-    pub available: bool,
-    pub source_slug: String,
-    pub target_slug: String,
-    /// The commits the branches were at. The rows may include a later one that landed meanwhile.
-    pub source_commit: i64,
-    pub target_commit: i64,
-    pub duration_ms: f64,
-    pub rows: Vec<DataDiffRowView>,
-    /// There are more changes than `rows` lists.
-    pub truncated: bool,
+pub struct DiffInput {
+    /// The branch with the changes.
+    pub branch_id: Uuid,
+    /// What to compare it with.
+    pub base_branch_id: Uuid,
 }
 
 /// The commits two branches are at now, to tell whether a diff of them is still right.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffCommitsOutput {
-    pub source_commit: i64,
-    pub target_commit: i64,
+    pub branch_commit: u64,
+    pub base_commit: u64,
 }

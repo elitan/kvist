@@ -100,12 +100,14 @@ mod windows;
 mod writes;
 
 use catalog_tables::{ReadBefore, is_system_name};
-use columns::{compute_generated, find_mutable_call};
+use columns::compute_generated;
+pub(crate) use columns::find_mutable_call;
 pub use copy::{CopyIn, CopyOut};
 use describe::{series_name, settle_types, unnest_names, values_types};
 pub(crate) use enums::enum_call_argument;
 use enums::{EnumType, label_position};
 pub use fast::{CompiledFor, PkUpdate, RowLockWait};
+pub(crate) use functions::definition as function_definition;
 use functions::{FunctionsCache, Notices};
 use joins::{
     EarlyFilter, EarlyWhere, JoinKey, Joined, RowIndex, connected, equal_columns, is_constant_cast,
@@ -129,6 +131,7 @@ pub(crate) use srf::{builtin_srf_columns, is_builtin_srf};
 use stream::Offer;
 pub use stream::{PART_BYTES, RowStream};
 use subquery::{IndexUse, OuterReads, Subquery};
+pub(crate) use trigger_ddl::definition as trigger_definition;
 use triggers::{Event, assigned_columns, is_view};
 use writes::{DoUpdate, Upsert, Writes};
 

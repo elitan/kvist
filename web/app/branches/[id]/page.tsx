@@ -96,11 +96,8 @@ export default function BranchPage({ params, searchParams }: PageProps<{ id: str
         <TabsContent value="diff">
           <DiffTab
             view={view}
-            location={{
-              // Links from before the two diffs shared a tab say `into`.
-              base: searchParams.base ?? searchParams.into,
-              database: searchParams.database,
-            }}
+            // Links from before the two diffs shared a tab say `into`.
+            baseId={searchParams.base ?? searchParams.into}
           />
         </TabsContent>
         <TabsContent value="history">

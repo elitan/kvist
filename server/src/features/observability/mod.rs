@@ -1,5 +1,4 @@
-//! Live sessions, query statistics, slow and failed queries, storage metrics, cross-branch Schema
-//! Diff, and per-branch Roles & Databases.
+//! Live sessions, query statistics, slow and failed queries, storage metrics, and per-branch Roles & Databases.
 
 mod procedures;
 pub mod types;
@@ -25,7 +24,6 @@ pub fn rpc() -> Rpc<AppState> {
             procedures::reset_query_stats,
         )
         .query("observability.logs", procedures::logs)
-        .query("observability.schemaDiff", procedures::schema_diff)
         .query("observability.listRoles", procedures::list_roles)
         .mutation("observability.createRole", procedures::create_role)
         .mutation(

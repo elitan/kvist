@@ -985,7 +985,7 @@ pub(crate) fn resolve_constraints(
 }
 
 /// What `pg_get_expr` gives for the default or the generation expression of a column.
-fn col_default_sql(t: &TableSchema, position: usize) -> Option<String> {
+pub(crate) fn col_default_sql(t: &TableSchema, position: usize) -> Option<String> {
     let c = &t.columns[position];
     if c.identity.is_some() {
         return None;

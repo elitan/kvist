@@ -157,8 +157,7 @@ curl -X POST http://localhost:3000/api/v1/branches \
 | `POST` | `/api/v1/branches/{slug}/reset` | Make the branch a fresh copy of its parent |
 | `GET` | `/api/v1/branches/{slug}/logs` | Latest slow and failed queries |
 | `GET` `POST` | `/api/v1/branches/{slug}/snapshots` | List or take snapshots |
-| `GET` | `/api/v1/branches/{slug}/schema-diff` | Changed tables against the parent, or `?base=` |
-| `GET` | `/api/v1/branches/{slug}/data-diff` | Changed rows against the parent, or `?base=` |
+| `GET` | `/api/v1/branches/{slug}/diff` | Changed definitions and rows against the parent, or `?base=` |
 | `POST` | `/api/v1/branches/{slug}/query` | Run SQL |
 | `GET` | `/api/v1/branches/{slug}/metrics` | Storage and activity of the branch, with its sessions |
 | `GET` | `/api/v1/branches/{slug}/roles` | List roles |

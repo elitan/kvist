@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kvist_db::{KvistDbManager, SchemaDiffResult};
+use kvist_db::{BranchDiff, KvistDbManager};
 use kvist_proxy::BranchRouteTable;
 use northstack::Realtime;
 use northstack::testing::Client;
@@ -132,7 +132,7 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
     assert_eq!(cnt_main.result.rows[0][0].as_deref(), Some("3"));
     assert_eq!(cnt_feat.result.rows[0][0].as_deref(), Some("4"));
 
-    // 6. Instant O(delta) Schema Diff between `main` and `feat-kvistdb`
+    // 6. Diff between `main` and `feat-kvistdb`
     let _: RunSqlOutput = client
         .call(
             "explorer.runSql",
@@ -143,15 +143,15 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
         )
         .await
         .unwrap();
-    let diff: SchemaDiffResult = client
+    let diff: BranchDiff = client
         .call(
-            "observability.schemaDiff",
+            "branches.diff",
             &json!({ "branchId": feat_id, "baseBranchId": main_id }),
         )
         .await
         .unwrap();
     assert!(!diff.identical);
-    assert!(diff.unified_diff.contains("branch_notes"));
+    assert_eq!(diff.schema[0].name, "branch_notes");
 
     // 7. A branch has its own history on top of the one of its parent, and creating it is an event
     let mut histories = Vec::new();

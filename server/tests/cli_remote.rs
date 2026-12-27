@@ -180,12 +180,13 @@ async fn cli_and_mcp_drive_a_remote_server() {
         .unwrap();
     let diff = cli.json(&["diff", "agent-1"]).await;
     assert_eq!(diff["base"], "main");
-    assert!(!diff["rows"].as_array().unwrap().is_empty());
-    let diff = cli
-        .tool("schema_diff", json!({ "branch": "agent-1" }))
-        .await
-        .unwrap();
-    assert_eq!(diff["identical"], false);
+    assert_eq!(diff["schema"][0]["name"], "t");
+    assert_eq!(diff["tables"][0]["added"], 1);
+    // The same answer, whichever way it is asked for.
+    let by_tool = cli.tool("branch_diff", json!({ "branch": "agent-1" }));
+    assert_eq!(by_tool.await.unwrap(), diff);
+    let args = ["diff", "agent-1", "--base", "Main", "--samples", "0"];
+    assert_eq!(cli.json(&args).await["tables"][0]["samples"], json!([]));
     // The same change on `main`, which the reset below brings to the branch.
     let main = cli.json(&["info", "main"]).await;
     let on_main = json!({
