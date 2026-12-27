@@ -11,18 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: main, sha: e8793e4dba2fed6183a16d15a8f214a6d9e26ca4 }
-          - { name: pr286, sha: ffb18a55bffbae1353a06fe4abeebc895e9ec545 }
-          - { name: pr288, sha: 01f82c83b3034dd2be0960343bca5a0802cc30cb }
-          - { name: pr284, sha: 038d1531ecbf41ae10eb906b3c50f0dea6129137 }
-          - { name: pr287, sha: 1a9372095acfea79c096fe09a4eabd09135ea6d8 }
-          - { name: pr293, sha: 08074b4373bbae38abf24bfbd1409c92c7748593 }
-          - { name: pr275, sha: f0d11516104f402a5b79b85e9ca1f30c770d7fce }
-          - { name: pr267, sha: 643ce469621cdcc86e10f0436684604dd98b6e8a }
-          - { name: pr291, sha: 2a82e71d5762d6c23838b70159e8fb1e6518d245 }
-          - { name: pr296, sha: 1e887fd2f7bfb906eaade021735df9fd842c34c3 }
-          - { name: pr281, sha: 2dd67b0d8bddbb08e92b1d72c3a203b0d9910dab }
-          - { name: pr285, sha: 23a1d311d741d4780565ee47f4be66324f1e9490 }
+          - { name: pr299-with-292, sha: dfccfa7c77df4f9f23c313d313f106c172154b37, with: "aa323ed5307e9b87d9e959cab6d6fd7e7c647683" }
+          - { name: pr297, sha: 1418929bc66b5728e5e38a925ecf45525144a9fd, with: "" }
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -30,6 +20,11 @@ jobs:
         with:
           ref: ${{ matrix.sha }}
           persist-credentials: false
+          fetch-depth: 0
+      - if: matrix.with != ''
+        run: |
+          git fetch origin ${{ matrix.with }}
+          git -c user.name=build -c user.email=build@localhost merge --no-edit ${{ matrix.with }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
