@@ -510,6 +510,10 @@ fn part(rng: &mut StdRng, column: &str) -> String {
             "coalesce(n, 0) = 'NaN'",
             "abs(f) = '-0'",
             "abs(f) = 1",
+            "(k % 3 = 1 AND lower(t) = 'a')",
+            "(coalesce(n, 0) = 1 AND k = '9')",
+            "(k = 5.5 AND coalesce(n, 0) = 1)",
+            "(coalesce(n, 0) = 0.5 AND NULL = k)",
         ]
         .choose(rng)
         .unwrap()
@@ -1021,7 +1025,7 @@ fn expressions_are_looked_up_in_partial_indexes() {
     }
 }
 
-/// The index for all rows was used before there was a partial one.
+/// Not if a partial one has values for more of its keys.
 #[test]
 fn an_index_with_all_rows_is_still_used() {
     let st = store();
@@ -1030,12 +1034,68 @@ fn an_index_with_all_rows_is_still_used() {
         &mut s,
         "DROP INDEX by_email; CREATE INDEX whole ON people (lower(email))",
     );
-    for filter in ["", " AND org = 1"] {
+    for (filter, index) in [("", "whole"), (" AND org = 1", "by_org")] {
         let sql = format!(
             "SELECT id FROM people WHERE lower(email) = 'user70.x' AND gone IS NULL{filter}"
         );
         assert_eq!(q(&mut s, &sql), "141");
-        assert!(explain(&mut s, &sql).contains("using whole"), "{sql}");
+        let plan = explain(&mut s, &sql);
+        assert!(plan.contains(&format!("using {index}")), "{sql}: {plan}");
+    }
+}
+
+/// Each key makes the part of the index that is read smaller, whether or not it has all rows.
+#[test]
+fn all_keys_of_an_index_on_expressions_are_used() {
+    let st = store();
+    let mut s = people(&st, 20_000);
+    run(
+        &mut s,
+        "DROP INDEX by_email; DROP INDEX by_kind; CREATE INDEX whole ON people (lower(note), (id % 7), size)",
+    );
+    run(&mut s, "UPDATE people SET note = 'Same' WHERE id % 2 = 1");
+    let few = 60;
+    for (filter, index, found, max) in [
+        (
+            "lower(email) = 'user70.x' AND org = 1 AND gone IS NULL",
+            "by_org",
+            1,
+            few,
+        ),
+        (
+            "org = 1 AND gone IS NULL AND lower(email) = 'User70.x'",
+            "by_org",
+            0,
+            few,
+        ),
+        (
+            "lower(note) = 'same' AND id % 7 = 3 AND size = 'M'",
+            "whole",
+            0,
+            few,
+        ),
+        ("lower(note) = 'same' AND id % 7 = 3.5", "", 0, 40_000),
+        ("lower(note) = 'same' AND id % 7 = NULL", "", 0, 40_000),
+        (
+            "lower(note) = 'same' AND id % 7 = '3' AND size = 'S'",
+            "whole",
+            143,
+            1_000,
+        ),
+        // Nothing is known about the key in the middle.
+        (
+            "lower(note) = 'a longer note for row 8' AND size = 'L'",
+            "whole",
+            1,
+            few,
+        ),
+    ] {
+        let sql = format!("SELECT id FROM people WHERE {filter}");
+        assert_eq!(outcome(&mut s, &sql, false).unwrap().len(), found, "{sql}");
+        let plan = explain(&mut s, &sql);
+        assert!(plan.contains(index), "{sql}: {plan}");
+        let n = pages(&st, &mut s, &sql);
+        assert!(n <= max, "{sql}: {n} pages, not {max}");
     }
 }
 

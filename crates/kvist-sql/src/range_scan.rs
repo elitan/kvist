@@ -281,7 +281,7 @@ pub(crate) fn cheapest_scan(
         others.extend(partial.map(|(_, plan)| plan));
     }
     let equal_columns = |plan: &ScanPlan| match plan {
-        ScanPlan::IndexScan { .. } => 1,
+        ScanPlan::IndexScan { next_keys, .. } => 1 + next_keys.len(),
         ScanPlan::IndexRangeScan { eq, .. } => eq.len(),
         _ => 0,
     };

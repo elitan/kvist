@@ -31,8 +31,8 @@ use crate::interrupt::{
 use crate::interval::MICROS_PER_DAY;
 use crate::key_filter::{KeyFilter, KeyProbe};
 use crate::key_lookup::{
-    FEW_LOOKUPS, FEW_PENDING_WRITES, KnownRows, SCANNED_ROWS_PER_LOOKUP, estimate_cost, is_rounded,
-    rough_size,
+    FEW_LOOKUPS, FEW_PENDING_WRITES, KnownRows, SCANNED_ROWS_PER_LOOKUP, estimate_cost,
+    index_scan_prefix, is_rounded, rough_size,
 };
 use crate::multimodal::{
     HnswSearch, VectorMetric, add_fts_changes, fts_bm25_search, fts_delete_doc, fts_docs_of_totals,
@@ -10698,7 +10698,10 @@ fn run_table_scan(
             Ok(out)
         }
         ScanPlan::IndexScan {
-            index_id, key_expr, ..
+            index_id,
+            key_expr,
+            next_keys,
+            ..
         } => {
             let idx = schema
                 .indexes
@@ -10717,10 +10720,10 @@ fn run_table_scan(
                 *was_full_scan = true;
                 return all_rows(view, schema, interrupt);
             }
-            let pref = encode_index_lookup_prefix(schema.id, index_id, &[val]);
+            let pref = index_scan_prefix(schema.id, index_id, val, &next_keys);
             let odd = odd_keys(view, &pref, INDEX_PREFIX_LEN)?;
             let hits = view.kv_scan_prefix(&pref)?;
-            let may_repeat = idx.may_repeat_rows(schema, 1);
+            let may_repeat = idx.may_repeat_rows(schema, 1 + next_keys.len());
             read_entries(view, &rows, idx.key_len(), hits, odd, may_repeat, interrupt)
         }
         ScanPlan::IndexRangeScan {
