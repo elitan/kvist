@@ -789,17 +789,39 @@ fn output_column(expr: &Expr, projection: &[SelectItem], clause: &str) -> SqlRes
 
 /// How many rows of its only table are enough for `sel`, if its output may end after `limit` rows.
 pub(super) fn scan_limit(sel: &SelectStmt, limit: Option<usize>) -> Option<usize> {
+    rows_limit(sel, limit).filter(|_| sel.joins.is_empty())
+}
+
+/// How many rows that meet `WHERE` are enough for `sel`.
+fn rows_limit(sel: &SelectStmt, limit: Option<usize>) -> Option<usize> {
     // These need every matching row, or give none for some rows.
-    let needs_all =
-        |e: &Expr| contains_aggregate(e) || contains_window(e) || contains(e, is_srf_call);
+    let needs_all = |e: &Expr| contains_aggregate(e) || contains_window(e) || contains_srf(e);
     limit.filter(|_| {
-        sel.joins.is_empty()
-            && sel.group_by.is_empty()
+        sel.group_by.is_empty()
             && sel.having.is_none()
             && !sel.distinct
             && !(sel.projection.iter())
                 .any(|i| matches!(i, SelectItem::Expr { expr, .. } if needs_all(expr)))
     })
+}
+
+/// Where the joins of a `SELECT` may stop, if its output may end after some rows in any order.
+#[derive(Clone, Copy, Default)]
+pub(super) struct JoinLimit(Option<usize>);
+
+impl JoinLimit {
+    #[inline(never)]
+    pub(super) fn new(sel: &SelectStmt, order_by: &[OrderByExpr], limit: Option<usize>) -> Self {
+        Self(rows_limit(sel, limit).filter(|_| order_by.is_empty() && !sel.joins.is_empty()))
+    }
+
+    /// How many rows are enough for the join before those in `later`. `used` tells which
+    /// conditions of `WHERE` were applied: the others can still drop rows.
+    pub(super) fn before(self, later: &[Join], used: &[bool]) -> Option<usize> {
+        // These give one row or more for each one on the left, and keep their order.
+        let keeps_rows = |j: &Join| j.join_type == JoinType::Left;
+        (self.0).filter(|_| !used.contains(&false) && later.iter().all(keeps_rows))
+    }
 }
 
 /// For `EXPLAIN`: the order and the limit that the scan of a `SELECT` gets to know.

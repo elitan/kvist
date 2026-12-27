@@ -61,6 +61,7 @@ mod catalog_tables;
 mod catalog_tests;
 mod columns;
 mod composites;
+mod constants;
 mod copy;
 mod ddl;
 #[cfg(test)]
@@ -110,7 +111,7 @@ pub(crate) use levels::for_each_column;
 pub(crate) use ordered::plan_ordered_scan;
 pub(crate) use select::explain_hints;
 use select::{
-    Grouping, OutputPlan, SortKey, check_unambiguous, collect_aggregates, collect_srfs,
+    Grouping, JoinLimit, OutputPlan, SortKey, check_unambiguous, collect_aggregates, collect_srfs,
     collect_windows, contains_srf, merge_using_columns, placeholder, resolve_group_by,
     rewrite_aggregates, rewrite_srfs, rewrite_windows, scan_limit, star_columns,
 };
@@ -3946,7 +3947,7 @@ impl Session {
         if let Some(rows) = writes.returned.take() {
             let items = self.resolve_items(returning, names, types, ctes)?;
             (result.columns, result.rows) =
-                self.project_rows(&items, names, types, &rows, params, ctes)?;
+                self.project_rows(&items, names, types, &rows, None, params, ctes)?;
         }
         self.flush(writes)?;
         Ok(result)
@@ -4738,7 +4739,7 @@ impl Session {
         // `condition_for_indexes` cannot see, so row evaluation must keep `where_clause`.
         let scan_where = where_clause
             .filter(|_| others.is_none() && !self.has_positional_ctid(schema, table))
-            .map(|condition| self.condition_for_indexes((schema, table), condition));
+            .map(|condition| self.condition_for_indexes((schema, table), condition, params));
 
         let before = self.overlay_before();
         let mut base = self.base_view()?;
@@ -5798,6 +5799,8 @@ impl Session {
             }
             None => None,
         };
+        let where_clause = (where_clause.as_deref())
+            .map(|c| self.condition_for_indexes((&schema, &qual), c, params));
         // A few rows are better looked up, which the general path does. In a transaction or at a
         // pinned commit it also reads from indexes. That records only what was read, so that fewer
         // serializable transactions conflict.
@@ -6297,7 +6300,14 @@ impl Session {
             let used = used.map(|u| u.without(self.forget_column.as_deref()));
             let used = used.as_ref();
             let can_use_where_hint = sel.joins.is_empty();
-            let limit_hint = scan_limit(sel, limit_hint).filter(|_| outer_aggs.is_empty());
+            let limit_hint = limit_hint.filter(|_| outer_aggs.is_empty());
+            // A live query has to know all rows that may belong to its result at a later time.
+            let join_limit = limit_hint.filter(|_| !self.is_tracking_reads());
+            let join_limit = JoinLimit::new(sel, order_by, join_limit);
+            let limit_hint = scan_limit(sel, limit_hint);
+            let commas = self.leading_commas(&sel.joins);
+            // Of a product, the first rows only need the first rows of each table.
+            let table_limit = join_limit.before(&sel.joins[commas..], &used_conjuncts);
             self.where_done.set(false);
             // RIGHT and FULL joins make up rows for those that are missing on the left.
             let makes_rows = |j: &Join| matches!(j.join_type, JoinType::Right | JoinType::Full);
@@ -6313,7 +6323,7 @@ impl Session {
                 // With a primary key, `ctid` is the position in a full scan.
                 && !self.needs_ctid.get()
             {
-                self.scan_first_table(early, used, &mut used_conjuncts, ctes)?
+                self.scan_first_table(early, used, &mut used_conjuncts, table_limit, ctes)?
             } else {
                 self.scan_table_factor(
                     &sel.from[0],
@@ -6335,7 +6345,6 @@ impl Session {
                 used_conjuncts.fill(true);
             }
 
-            let commas = self.leading_commas(&sel.joins);
             if let Some(early) = early.as_ref().filter(|_| commas > 0) {
                 let mut tables = vec![(names, types, cur_rows)];
                 for (i, join) in sel.joins[..commas].iter().enumerate() {
@@ -6349,22 +6358,28 @@ impl Session {
                         Some(early),
                         used,
                         None,
+                        table_limit,
                         params,
                         ctes,
                     )?;
                     tables.push(table);
                 }
+                let limit = (join_limit, &sel.joins[commas..]);
                 (names, types, cur_rows) =
-                    self.join_commas(tables, early, &mut used_conjuncts, params, ctes)?;
+                    self.join_commas(tables, early, &mut used_conjuncts, limit, params, ctes)?;
             }
 
             for (join_idx, join) in sel.joins.iter().enumerate().skip(commas) {
                 if is_lateral(&join.right) {
-                    let (new_names, new_types, new_rows) =
-                        self.eval_lateral_join(&names, &types, &cur_rows, join, params, ctes)?;
-                    names = new_names;
-                    types = new_types;
-                    cur_rows = new_rows;
+                    let left = (names, types, cur_rows);
+                    (names, types, cur_rows) = self.join_lateral_of(
+                        (sel, join_idx),
+                        left,
+                        (&conjuncts, &used_conjuncts),
+                        (order_by, &outer_aggs, join_limit),
+                        params,
+                        ctes,
+                    )?;
                     continue;
                 }
 
@@ -6386,6 +6401,7 @@ impl Session {
                         early.as_ref(),
                         used,
                         can_filter.then_some((&conjuncts[..], &mut used_conjuncts[..])),
+                        None,
                         params,
                         ctes,
                     )?,
@@ -6422,6 +6438,7 @@ impl Session {
                     right,
                     join,
                     &extra_keys,
+                    join_limit.before(&sel.joins[join_idx + 1..], &used_conjuncts),
                     params,
                     ctes,
                 )?;
@@ -6476,10 +6493,39 @@ impl Session {
             &col_bindings,
             &col_types,
             &rows,
+            limit_hint.filter(|_| order_by.is_empty() && !sel.distinct),
             params,
             ctes,
         )?;
         Ok((out_cols, apply_distinct(sel, out_rows)))
+    }
+
+    /// `eval_lateral_join` for the join of `sel` at position `at`, without the values and rows that
+    /// nothing needs afterwards.
+    ///
+    /// Not a part of `exec_select` for the same reason as `filter_rows`.
+    #[inline(never)]
+    fn join_lateral_of(
+        &self,
+        (sel, at): (&SelectStmt, usize),
+        left: Relation,
+        (conditions, applied): (&[&Expr], &[bool]),
+        (order_by, outer_aggs, limit): (&[OrderByExpr], &[Expr], JoinLimit),
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Relation> {
+        let keep = (!self.read_all_columns.get()).then(|| {
+            let left_conditions = (conditions.iter().zip(applied))
+                .filter(|(_, applied)| !**applied)
+                .map(|(c, _)| *c);
+            let used = UsedNames::after_join(sel, at, left_conditions, order_by, outer_aggs);
+            let is_used = |(table, name): &(Option<String>, String)| {
+                (table.as_ref()).is_none_or(|t| t.starts_with('\0') || used.uses(t, name))
+            };
+            left.0.iter().map(is_used).collect::<Vec<bool>>()
+        });
+        let limit = limit.before(&sel.joins[at + 1..], applied);
+        self.eval_lateral_join(left, &sel.joins[at], keep.as_deref(), limit, params, ctes)
     }
 
     /// The rows for which all conditions are true.
@@ -6552,15 +6598,18 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Relation> {
-        self.apply_join_with_extra(left, right, join, &[], params, ctes)
+        self.apply_join_with_extra(left, right, join, &[], None, params, ctes)
     }
 
+    /// With a `limit`, only the first rows.
+    #[allow(clippy::too_many_arguments)]
     fn apply_join_with_extra(
         &self,
         left: Relation,
         right: Relation,
         join: &Join,
         extra_keys: &[JoinKey],
+        limit: Option<usize>,
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Relation> {
@@ -6651,7 +6700,9 @@ impl Session {
         } else {
             join.join_type
         };
+        // The nested loop looks up the keys as well, and can stop.
         let can_hash_join = !keys.is_empty()
+            && limit.is_none()
             && !matches!(eff_join_type, JoinType::Cross)
             && (residual_on.is_empty() || eff_join_type == JoinType::Inner);
 
@@ -6704,6 +6755,7 @@ impl Session {
                 join.join_type,
                 &residual_on,
                 index.as_ref(),
+                limit,
                 &names,
                 &types,
                 params,
@@ -6731,11 +6783,9 @@ impl Session {
             self.scan_table_factor(&from[0], None, None, &[], None, params, ctes, None)?;
         for join in joins {
             if is_lateral(&join.right) {
-                let (nn, nt, nr) =
-                    self.eval_lateral_join(&names, &types, &cur_rows, join, params, ctes)?;
-                names = nn;
-                types = nt;
-                cur_rows = nr;
+                let left = (names, types, cur_rows);
+                (names, types, cur_rows) =
+                    self.eval_lateral_join(left, join, None, None, params, ctes)?;
                 continue;
             }
             let right =
@@ -6746,20 +6796,18 @@ impl Session {
         Ok((names, types, cur_rows))
     }
 
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    /// `keep` tells which columns of the left side are used afterwards. The others are left out: a
+    /// large value would be there once for each of its elements. With a `limit`, only the first rows.
     fn eval_lateral_join(
         &self,
-        left_names: &[(Option<String>, String)],
-        left_types: &[DataType],
-        left_rows: &[Vec<Value>],
+        (left_names, left_types, left_rows): Relation,
         join: &Join,
+        keep: Option<&[bool]>,
+        limit: Option<usize>,
         params: &[Value],
         ctes: &CteMap,
-    ) -> SqlResult<(
-        Vec<(Option<String>, String)>,
-        Vec<DataType>,
-        Vec<Vec<Value>>,
-    )> {
+    ) -> SqlResult<Relation> {
+        let (left_names, left_types) = (&left_names[..], &left_types[..]);
         let outer = self.outer();
         if !join.using.is_empty() {
             return Err(SqlError::feature_not_supported(
@@ -6782,9 +6830,13 @@ impl Session {
             .map(|on| self.resolve_condition(on, "JOIN/ON", &comb_names, &comb_types, ctes))
             .transpose()?;
         let mut out_rows = Vec::new();
+        let wanted = limit.unwrap_or(usize::MAX);
 
-        for lrow in left_rows {
+        for mut lrow in left_rows {
             self.interrupt.tick()?;
+            if out_rows.len() >= wanted {
+                break;
+            }
             let row = OuterRow {
                 names: left_names.to_vec(),
                 values: lrow.clone(),
@@ -6792,15 +6844,28 @@ impl Session {
                 was_read: WasRead::default(),
                 chose_rows: WasRead::default(),
             };
+            // `ON` may drop some.
+            let limit = limit.filter(|_| on.is_none()).map(|l| l - out_rows.len());
             let (rres, _) = self.with_outer_row(&outer, row, || {
-                self.scan_table_factor(&join.right, None, None, &[], None, params, ctes, None)
+                self.scan_table_factor(&join.right, None, None, &[], limit, params, ctes, None)
             });
             let (_, _, rrows) = rres?;
+            for (column, _) in (keep.into_iter().flatten().enumerate()).filter(|(_, k)| !**k) {
+                lrow[column] = Value::NotLoaded {
+                    table_id: 0,
+                    column: column as u16,
+                };
+            }
             let mut matched = false;
             for rrow in rrows {
+                // Not `tick`: a row can be large, and there can be many of them.
+                self.interrupt.check()?;
+                if out_rows.len() >= wanted {
+                    break;
+                }
                 let mut comb = Vec::with_capacity(lwidth + rwidth);
-                comb.extend_from_slice(lrow);
-                comb.extend_from_slice(&rrow);
+                comb.extend_from_slice(&lrow);
+                comb.extend(rrow);
                 let ok = if let Some(cond) = &on {
                     let env = RowEnv {
                         col_names: &comb_names,
@@ -6821,7 +6886,7 @@ impl Session {
             }
             if !matched && join.join_type == JoinType::Left {
                 let mut comb = Vec::with_capacity(lwidth + rwidth);
-                comb.extend_from_slice(lrow);
+                comb.extend(lrow);
                 comb.resize(lwidth + rwidth, Value::Null);
                 out_rows.push(comb);
             }
@@ -6873,7 +6938,8 @@ impl Session {
                     .into_iter()
                     .flatten()
                     .collect();
-                let (data_type, values) = self.generate_series(&args, &env, &[], ctes)?;
+                let limit = limit_hint.filter(|_| where_clause.is_none() && order_by.is_empty());
+                let (data_type, values) = self.generate_series(&args, &env, &[], limit, ctes)?;
                 let rows = values.into_iter().map(|v| vec![v]).collect();
                 Ok((vec![series_name(alias, column)], vec![data_type], rows))
             }
@@ -7161,8 +7227,12 @@ impl Session {
             Some(wc) => Some(self.resolve_condition(wc, "WHERE", &names, &types, ctes)?),
             None => None,
         };
-        let where_clause = (where_clause.as_deref())
-            .map(|condition| self.condition_for_indexes((tbl, qual), condition));
+        let limit_hint = limit_hint.filter(|_| {
+            let condition = where_clause.as_deref();
+            !self.limit_depends_on_time(condition, order_by, (tbl, alias), params)
+        });
+        let where_clause =
+            (where_clause.as_deref()).map(|c| self.condition_for_indexes((tbl, qual), c, params));
         let where_clause = where_clause.as_deref();
         // Bind outer-row column values (for correlated subqueries / LATERAL) into literals
         // so `plan_table_scan` can use PK/secondary indexes instead of O(N*M) SeqScans.
@@ -7308,12 +7378,14 @@ impl Session {
         Ok((names, types, rows))
     }
 
-    /// The values of `generate_series(start, stop [, step])`, and their type.
+    /// The values of `generate_series(start, stop [, step])`, and their type. With a `limit`, only
+    /// the first ones.
     fn generate_series(
         &self,
         args: &[&Expr],
         env: &RowEnv<'_>,
         types: &[DataType],
+        limit: Option<usize>,
         ctes: &CteMap,
     ) -> SqlResult<(DataType, Vec<Value>)> {
         let bad = |message: &str| SqlError::Pg {
@@ -7334,6 +7406,21 @@ impl Session {
             .collect();
         let data_type = series_type(&known);
         let mut out = Vec::new();
+        // Whether there may be another value.
+        let goes_on = |out: &Vec<Value>| {
+            self.interrupt.tick()?;
+            if limit.is_some_and(|l| out.len() >= l) {
+                return Ok(false);
+            }
+            if out.len() < MAX_SERIES {
+                return Ok(true);
+            }
+            Err(SqlError::Pg {
+                code: "54000",
+                message: format!("generate_series() can have at most {MAX_SERIES} rows"),
+            }
+            .with_hint("Use a LIMIT, or several shorter series."))
+        };
         if vals.iter().any(Value::is_null) {
             return Ok((data_type, out));
         }
@@ -7361,8 +7448,7 @@ impl Session {
             if dir == 0 {
                 return Err(zero_step());
             }
-            while if dir > 0 { cur <= end } else { cur >= end } {
-                self.interrupt.tick()?;
+            while (if dir > 0 { cur <= end } else { cur >= end }) && goes_on(&out)? {
                 out.push(match data_type {
                     DataType::Timestamp => Value::LocalTimestamp(cur),
                     _ => Value::Timestamp(cur),
@@ -7381,8 +7467,9 @@ impl Session {
                 return Err(zero_step());
             }
             let mut next = Some(start);
-            while let Some(cur) = next.filter(|c| if step > 0 { *c <= stop } else { *c >= stop }) {
-                self.interrupt.tick()?;
+            while let Some(cur) = next.filter(|c| if step > 0 { *c <= stop } else { *c >= stop })
+                && goes_on(&out)?
+            {
                 out.push(Value::Int64(cur));
                 next = cur.checked_add(step);
             }
@@ -7397,8 +7484,7 @@ impl Session {
             return Err(zero_step());
         }
         let up = step > PgNumeric::zero();
-        while if up { cur <= stop } else { cur >= stop } {
-            self.interrupt.tick()?;
+        while (if up { cur <= stop } else { cur >= stop }) && goes_on(&out)? {
             out.push(Value::Numeric(cur.clone()));
             cur = cur.add(&step)?;
         }
@@ -7437,7 +7523,7 @@ impl Session {
                         _ => Cow::Borrowed(c),
                     }
                 }
-                _ => Cow::Borrowed(c),
+                _ => self.fold_unresolved(c, params, ctes),
             })
             .collect();
         EarlyWhere {
@@ -7484,12 +7570,14 @@ impl Session {
 
     /// Join the tables of `FROM a, b, c` from left to right. Before building a product, look for a
     /// connected table that [`may_go_first`]. Columns, and rows if the order changed, come out as if
-    /// joined from left to right. Conditions that need no further check are marked in `used`.
+    /// joined from left to right. Conditions that need no further check are marked in `used`. The
+    /// limit comes with the joins that follow.
     fn join_commas(
         &self,
         mut tables: Vec<Relation>,
         early: &EarlyWhere<'_>,
         used: &mut [bool],
+        (limit, later): (JoinLimit, &[Join]),
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Relation> {
@@ -7531,6 +7619,7 @@ impl Session {
             equal.push((a, b, keys));
             used[i] = true;
         }
+        let limit = limit.before(later, used);
         let edges: Vec<(usize, usize)> = equal.iter().map(|(a, b, _)| (a.0, b.0)).collect();
         let ends = (starts[1..].iter().copied()).chain([names.len()]);
         let widths: Vec<usize> = ends.zip(&starts).map(|(end, start)| end - start).collect();
@@ -7548,13 +7637,14 @@ impl Session {
                 })
                 .collect()
         };
-        let join = |left: Joined, right: Joined| -> SqlResult<Joined> {
+        let join = |left: Joined, right: Joined, limit: Option<usize>| -> SqlResult<Joined> {
             let keys = keys_between(&left.at, &right.at);
             let (lrows, rrows) = (&left.rows, &right.rows);
             let (lwidth, rwidth) = (left.width, right.width);
             let int = &self.interrupt;
-            let rows = if keys.is_empty() {
+            let rows = if keys.is_empty() || limit.is_some() {
                 let cross = JoinType::Cross;
+                let index = RowIndex::new(keys, rrows, int)?;
                 self.nested_loop_join(
                     lrows,
                     rrows,
@@ -7562,7 +7652,8 @@ impl Session {
                     rwidth,
                     cross,
                     &[],
-                    None,
+                    index.as_ref(),
+                    limit,
                     &[],
                     &[],
                     params,
@@ -7612,25 +7703,30 @@ impl Session {
             }
             if candidates.is_empty() {
                 let finished = std::mem::replace(&mut group, table);
+                // No condition is left for `done`: all its rows, in this order, start those of the
+                // result. Once rows have to be sorted, the first ones are not known.
+                let limit = limit.filter(|_| !reordered);
                 done = Some(match done {
-                    Some(done) => join(done, finished)?,
+                    Some(done) => join(done, finished, limit)?,
                     None => finished,
                 });
             } else {
-                group = join(group, table)?;
+                let limit = limit.filter(|_| !reordered && left.is_empty() && done.is_none());
+                group = join(group, table, limit)?;
             }
             if group.rows.is_empty() {
                 return Ok((names, types, Vec::new()));
             }
         }
         let all = match done {
-            Some(done) => join(done, group)?,
+            Some(done) => join(done, group, limit.filter(|_| !reordered))?,
             None => group,
         };
         Ok((names, types, all.into_rows(&widths, &self.interrupt)?))
     }
 
-    /// Join the pairs of rows that meet `conditions`. With `index`, only try the pairs it finds.
+    /// Join the pairs of rows that meet `conditions`. With `index`, only try the pairs it finds. With a
+    /// `limit`, only the first rows.
     #[allow(clippy::too_many_arguments)]
     fn nested_loop_join(
         &self,
@@ -7641,6 +7737,7 @@ impl Session {
         join_type: JoinType,
         conditions: &[&Expr],
         index: Option<&RowIndex>,
+        limit: Option<usize>,
         combined_names: &[(Option<String>, String)],
         combined_types: &[DataType],
         params: &[Value],
@@ -7649,6 +7746,7 @@ impl Session {
         let outer = self.outer();
         let mut out = Vec::new();
         let mut matched_right = vec![false; right_rows.len()];
+        let wanted = limit.unwrap_or(usize::MAX);
 
         for lrow in left_rows {
             self.interrupt.tick()?;
@@ -7656,6 +7754,9 @@ impl Session {
             let hits = index.map(|index| index.matches(lrow));
             for i in 0..hits.map_or(right_rows.len(), <[usize]>::len) {
                 self.interrupt.tick()?;
+                if out.len() >= wanted {
+                    return Ok(out);
+                }
                 let ri = hits.map_or(i, |h| h[i]);
                 if index.is_some_and(|index| !index.equal(lrow, &right_rows[ri])) {
                     continue;
@@ -8936,16 +9037,20 @@ impl Session {
                 other => other.clone(),
             })
             .collect();
-        self.project_items(&items, &ext_names, &ext_types, &ext_rows, params, ctes)
+        self.project_items(
+            &items, &ext_names, &ext_types, &ext_rows, None, params, ctes,
+        )
     }
 
-    /// Compute a select list, with its window functions.
+    /// Compute a select list, with its window functions. With a `limit`, only the first rows.
+    #[allow(clippy::too_many_arguments)]
     fn project_items(
         &self,
         items: &[SelectItem],
         col_bindings: &[(Option<String>, String)],
         col_types: &[DataType],
         rows: &[Vec<Value>],
+        limit: Option<usize>,
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
@@ -8957,7 +9062,7 @@ impl Session {
             }
         }
         if win_exprs.is_empty() {
-            return self.project_rows(items, col_bindings, col_types, rows, params, ctes);
+            return self.project_rows(items, col_bindings, col_types, rows, limit, params, ctes);
         }
 
         let win_columns = (win_exprs.iter())
@@ -9001,24 +9106,26 @@ impl Session {
             &ext_names,
             &ext_types,
             &ext_rows,
+            limit,
             params,
             ctes,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn project_rows(
         &self,
         projection: &[SelectItem],
         col_bindings: &[(Option<String>, String)],
         col_types: &[DataType],
         rows: &[Vec<Value>],
+        limit: Option<usize>,
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
         let star = star_columns(col_bindings);
         let out_cols = self.select_columns(projection, col_bindings, col_types, ctes);
 
-        // `SELECT id, unnest(a), generate_series(1, 3)`: expand each row, then compute the rest.
         let mut calls = Vec::new();
         for item in projection {
             if let SelectItem::Expr { expr, .. } = item {
@@ -9026,52 +9133,12 @@ impl Session {
             }
         }
         if !calls.is_empty() {
-            let mut ext_names = col_bindings.to_vec();
-            let mut ext_types = col_types.to_vec();
-            for (i, call) in calls.iter().enumerate() {
-                let known =
-                    self.with_types(col_bindings, col_types, ctes, |env| static_type(call, env));
-                ext_names.push((None, placeholder("srf", i)));
-                ext_types.push(known.unwrap_or(DataType::Text));
-            }
-            let outer = self.outer();
-            let mut ext_rows = Vec::new();
-            for r in rows {
-                let env = RowEnv {
-                    col_names: col_bindings,
-                    values: r,
-                    types: col_types,
-                    params,
-                    active_branch: &self.branch,
-                    outer: &outer,
-                };
-                let lists = (calls.iter())
-                    .map(|call| self.eval_srf(call, &env, col_types, ctes))
-                    .collect::<SqlResult<Vec<_>>>()?;
-                for i in 0..lists.iter().map(Vec::len).max().unwrap_or(0) {
-                    self.interrupt.tick()?;
-                    let mut row = r.clone();
-                    row.extend(
-                        lists
-                            .iter()
-                            .map(|l| l.get(i).cloned().unwrap_or(Value::Null)),
-                    );
-                    ext_rows.push(row);
-                }
-            }
-            let items: Vec<SelectItem> = (projection.iter())
-                .map(|item| match item {
-                    SelectItem::Expr { expr, alias } => SelectItem::Expr {
-                        expr: rewrite_srfs(expr, &calls),
-                        alias: (alias.clone()).or_else(|| Some(default_expr_name(expr))),
-                    },
-                    other => other.clone(),
-                })
-                .collect();
-            return self.project_rows(&items, &ext_names, &ext_types, &ext_rows, params, ctes);
+            let from = (col_bindings, col_types, rows);
+            return self.project_sets(projection, &calls, from, limit, params, ctes);
         }
 
         let outer = self.outer();
+        let rows = &rows[..rows.len().min(limit.unwrap_or(usize::MAX))];
         let mut out_rows = Vec::with_capacity(rows.len());
         for r in rows {
             self.interrupt.tick()?;
@@ -9083,47 +9150,132 @@ impl Session {
                 active_branch: &self.branch,
                 outer: &outer,
             };
-            let mut prow = Vec::with_capacity(out_cols.len());
-            for item in projection {
-                match item {
-                    SelectItem::Wildcard => {
-                        for &i in &star {
-                            prow.push(r[i].loaded()?.clone());
-                        }
-                    }
-                    SelectItem::QualifiedWildcard(q) => {
-                        for (i, (tbl, cname)) in col_bindings.iter().enumerate() {
-                            if cname != "ctid"
-                                && tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(q))
-                            {
-                                prow.push(r[i].loaded()?.clone());
-                            }
-                        }
-                    }
-                    SelectItem::Expr { expr, .. } => {
-                        prow.push(self.eval_expr_full(expr, &env, ctes)?);
-                    }
-                }
-            }
-            out_rows.push(prow);
+            out_rows.push(self.project_row(projection, &star, &env, ctes)?);
         }
 
         let out_cols = settle_types(out_cols, &mut out_rows);
         Ok((out_cols, out_rows))
     }
 
-    /// The values of a set-returning function for one row.
+    /// `project_rows` for a select list with set-returning functions, the `calls`, such as
+    /// `SELECT id, unnest(a), generate_series(1, 3)`.
+    #[allow(clippy::type_complexity)]
+    fn project_sets(
+        &self,
+        projection: &[SelectItem],
+        calls: &[Expr],
+        (names, types, rows): (&[(Option<String>, String)], &[DataType], &[Vec<Value>]),
+        limit: Option<usize>,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
+        let mut ext_names = names.to_vec();
+        let mut ext_types = types.to_vec();
+        for (i, call) in calls.iter().enumerate() {
+            let known = self.with_types(names, types, ctes, |env| static_type(call, env));
+            ext_names.push((None, placeholder("srf", i)));
+            ext_types.push(known.unwrap_or(DataType::Text));
+        }
+        let items: Vec<SelectItem> = (projection.iter())
+            .map(|item| match item {
+                SelectItem::Expr { expr, alias } => SelectItem::Expr {
+                    expr: rewrite_srfs(expr, calls),
+                    alias: (alias.clone()).or_else(|| Some(default_expr_name(expr))),
+                },
+                other => other.clone(),
+            })
+            .collect();
+        let star = star_columns(&ext_names);
+        let out_cols = self.select_columns(&items, &ext_names, &ext_types, ctes);
+        let outer = self.outer();
+        let wanted = limit.unwrap_or(usize::MAX);
+        let mut out_rows = Vec::new();
+        for r in rows {
+            self.interrupt.tick()?;
+            if out_rows.len() >= wanted {
+                break;
+            }
+            let env = RowEnv {
+                col_names: names,
+                values: r,
+                types,
+                params,
+                active_branch: &self.branch,
+                outer: &outer,
+            };
+            let limit = limit.map(|l| l - out_rows.len());
+            let mut lists = (calls.iter())
+                .map(|call| Ok(self.eval_srf(call, &env, types, limit, ctes)?.into_iter()))
+                .collect::<SqlResult<Vec<_>>>()?;
+            // One copy for all rows that come from this one, which may be large.
+            let mut row = r.clone();
+            for _ in 0..lists.iter().map(ExactSizeIterator::len).max().unwrap_or(0) {
+                // Not `tick`: a row can be large, and there can be many of them.
+                self.interrupt.check()?;
+                if out_rows.len() >= wanted {
+                    break;
+                }
+                row.truncate(names.len());
+                row.extend(lists.iter_mut().map(|l| l.next().unwrap_or(Value::Null)));
+                let env = RowEnv {
+                    col_names: &ext_names,
+                    values: &row,
+                    types: &ext_types,
+                    ..env
+                };
+                out_rows.push(self.project_row(&items, &star, &env, ctes)?);
+            }
+        }
+        let out_cols = settle_types(out_cols, &mut out_rows);
+        Ok((out_cols, out_rows))
+    }
+
+    /// Compute a select list for one row. `star` are the columns that `*` stands for.
+    fn project_row(
+        &self,
+        projection: &[SelectItem],
+        star: &[usize],
+        env: &RowEnv<'_>,
+        ctes: &CteMap,
+    ) -> SqlResult<Vec<Value>> {
+        let mut out = Vec::with_capacity(projection.len());
+        for item in projection {
+            match item {
+                SelectItem::Wildcard => {
+                    for &i in star {
+                        out.push(env.values[i].loaded()?.clone());
+                    }
+                }
+                SelectItem::QualifiedWildcard(q) => {
+                    for (v, (tbl, cname)) in env.values.iter().zip(env.col_names) {
+                        if cname != "ctid"
+                            && tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(q))
+                        {
+                            out.push(v.loaded()?.clone());
+                        }
+                    }
+                }
+                SelectItem::Expr { expr, .. } => {
+                    out.push(self.eval_expr_full(expr, env, ctes)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The values of a set-returning function for one row. No more than `limit` are needed.
     fn eval_srf(
         &self,
         call: &Expr,
         env: &RowEnv<'_>,
         types: &[DataType],
+        limit: Option<usize>,
         ctes: &CteMap,
     ) -> SqlResult<Vec<Value>> {
         match call {
             Expr::Function { name, args, .. } if name.eq_ignore_ascii_case("generate_series") => {
                 let args: Vec<&Expr> = args.iter().collect();
-                Ok(self.generate_series(&args, env, types, ctes)?.1)
+                Ok(self.generate_series(&args, env, types, limit, ctes)?.1)
             }
             Expr::Function { name, args, .. } if name.eq_ignore_ascii_case("unnest") => {
                 match &args[..] {
@@ -9165,7 +9317,7 @@ impl Session {
                             .resolve_condition(condition, "WHERE", &names, &types, &CteMap::new())
                             .ok();
                         let condition = resolved.as_deref().unwrap_or(condition);
-                        (self.condition_for_indexes((table, name), condition)).into_owned()
+                        (self.condition_for_indexes((table, name), condition, params)).into_owned()
                     },
                 };
                 let env = RowEnv::empty(params, &self.branch);
@@ -9205,6 +9357,9 @@ impl Session {
 
 /// A part of a `WHERE`, compiled if that is possible.
 type Condition<'a> = (Option<CompiledExpr>, &'a Expr);
+
+/// The most rows of a `generate_series`, which are all in memory.
+const MAX_SERIES: usize = 10_000_000;
 
 /// One row found by its key costs about as much as this many in a scan that aggregates on all cores
 /// without copying rows.

@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::clock::PgTimeTz;
 use crate::error::{SqlError, SqlResult};
+use crate::helpers::check_text_size;
 use crate::interrupt::Interrupt;
 use crate::interval::{MICROS_PER_DAY, PgInterval};
 use crate::numeric::PgNumeric;
@@ -830,7 +831,7 @@ impl AggState {
                         Value::Null => String::new(),
                         s => s.to_pg_text(),
                     };
-                    add_text(text, skip, &separator, &first.to_pg_text());
+                    add_text(text, skip, &separator, &first.to_pg_text())?;
                 }
             }
             Self::Distinct { seen, inner, .. } => {
@@ -894,7 +895,7 @@ impl AggState {
             Self::JsonObjectAgg { .. } => {}
             Self::StringAgg { text, skip, delim } => {
                 if !val.is_null() {
-                    add_text(text, skip, delim, &val.to_pg_text());
+                    add_text(text, skip, delim, &val.to_pg_text())?;
                 }
             }
         }
@@ -949,7 +950,10 @@ impl AggState {
                     ..
                 },
             ) => match text {
-                Some(text) => text.push_str(&more),
+                Some(text) => {
+                    check_text_size(text.len().saturating_add(more.len()))?;
+                    text.push_str(&more);
+                }
                 None => (*text, *skip) = (Some(more), more_skip),
             },
             _ => {}
@@ -990,13 +994,22 @@ impl AggState {
 }
 
 /// Append `value` to the state of a `string_agg`.
-fn add_text(text: &mut Option<String>, skip: &mut usize, separator: &str, value: &str) {
+fn add_text(
+    text: &mut Option<String>,
+    skip: &mut usize,
+    separator: &str,
+    value: &str,
+) -> SqlResult<()> {
     let text = text.get_or_insert_with(|| {
         *skip = separator.len();
         String::new()
     });
+    let added = separator.len().saturating_add(value.len());
+    // The first separator is not part of the result.
+    check_text_size(text.len().saturating_add(added) - *skip)?;
     text.push_str(separator);
     text.push_str(value);
+    Ok(())
 }
 
 /// ARM64 NEON SIMD vectorized `f64` sum (4-wide dual-accumulator unrolled, portable fallback elsewhere).

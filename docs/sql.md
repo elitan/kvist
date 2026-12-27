@@ -139,6 +139,7 @@ Event triggers, two-phase commit (`PREPARE TRANSACTION`), logical replication sl
 - A cascade changes the rows of all levels before the first `AFTER` trigger runs. So an `AFTER` trigger does not see grandchildren that PostgreSQL would delete only later.
 - If two parts of a `WITH` change the same table in the same way, each has its own transition table. PostgreSQL has one for both.
 - The defaults of all rows of an `INSERT`, such as `nextval()`, are computed before the first `BEFORE` trigger runs.
+- A function or `||` can make a text or `BYTEA` of at most 100 MB, not 1 GB, and `generate_series` at most 10 million rows, unless a `LIMIT` ends it before.
 
 **Errors**
 

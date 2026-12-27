@@ -83,7 +83,10 @@ fn replace_range<T: Clone>(
         return Err(SqlError::out_of_range("integer"));
     }
     let position = |n: i64| usize::try_from(n - 1).unwrap_or(0).min(s.len());
-    Ok([&s[..position(start)], new, &s[position(end)..]].concat())
+    let parts = [&s[..position(start)], new, &s[position(end)..]];
+    // Each element is at least one byte.
+    check_text_size(parts.iter().map(|p| p.len()).sum())?;
+    Ok(parts.concat())
 }
 
 /// `int4shl(value, by)` and the like, which `<<` and `>>` stand for. As in PostgreSQL, only the
@@ -381,12 +384,7 @@ pub(crate) fn format(template: &str, args: &[Value]) -> SqlResult<String> {
         to_left |= width < 0;
         let wanted = usize::try_from(width.unsigned_abs()).unwrap_or(usize::MAX);
         let missing = wanted.saturating_sub(text.chars().count());
-        if out.len() + missing + text.len() > MAX_FORMATTED {
-            return Err(SqlError::Pg {
-                code: "54000",
-                message: "the result of format() is too long".into(),
-            });
-        }
+        check_text_size(out.len().saturating_add(missing).saturating_add(text.len()))?;
         let padding = std::iter::repeat_n(' ', missing);
         if to_left {
             out.push_str(&text);
@@ -399,8 +397,100 @@ pub(crate) fn format(template: &str, args: &[Value]) -> SqlResult<String> {
     Ok(out)
 }
 
-/// About as much as a text can have.
-const MAX_FORMATTED: usize = 100_000_000;
+/// How long a text or `bytea` can be that an expression builds, in bytes.
+const MAX_TEXT_BYTES: usize = 100_000_000;
+
+/// To be called before a text or `bytea` of this size is built.
+pub(crate) fn check_text_size(bytes: usize) -> SqlResult<()> {
+    if bytes <= MAX_TEXT_BYTES {
+        return Ok(());
+    }
+    Err(SqlError::Pg {
+        code: "54000",
+        message: format!("the result is longer than the maximum of {MAX_TEXT_BYTES} bytes"),
+    })
+}
+
+/// The same for the result of a function that did not check it. This stops a loop that makes a text
+/// longer each time.
+pub(crate) fn check_value_size(value: Value) -> SqlResult<Value> {
+    match &value {
+        Value::Text(s) => check_text_size(s.len())?,
+        Value::Bytea(b) => check_text_size(b.len())?,
+        _ => {}
+    }
+    Ok(value)
+}
+
+/// `a || b` for texts.
+pub(crate) fn concat_text(a: String, b: &str) -> SqlResult<Value> {
+    check_text_size(a.len().saturating_add(b.len()))?;
+    Ok(Value::Text(a + b))
+}
+
+/// `concat_ws` and `array_to_string`.
+#[inline(never)]
+pub(crate) fn join_texts(parts: &[String], separator: &str) -> SqlResult<Value> {
+    let separators = (parts.len().saturating_sub(1)).saturating_mul(separator.len());
+    let bytes = (parts.iter()).fold(separators, |sum, p| sum.saturating_add(p.len()));
+    check_text_size(bytes)?;
+    Ok(Value::Text(parts.join(separator)))
+}
+
+/// `replace(text, from, to)`
+#[inline(never)]
+pub(crate) fn replace(text: String, from: &str, to: &str) -> SqlResult<Value> {
+    if from.is_empty() {
+        return Ok(Value::Text(text));
+    }
+    if to.len() > from.len() {
+        let added = (text.matches(from).count()).saturating_mul(to.len() - from.len());
+        check_text_size(text.len().saturating_add(added))?;
+    }
+    Ok(Value::Text(text.replace(from, to)))
+}
+
+/// `repeat(text, count)`
+#[inline(never)]
+pub(crate) fn repeat(args: &[Value]) -> SqlResult<Value> {
+    let [text, count] = args else {
+        return Err(crate::extensions::undefined_function("repeat", args));
+    };
+    let (false, Some(count)) = (text.is_null(), count.as_i64()?) else {
+        return Ok(Value::Null);
+    };
+    let (text, count) = (text.to_pg_text(), usize::try_from(count).unwrap_or(0));
+    check_text_size(text.len().saturating_mul(count))?;
+    Ok(Value::Text(text.repeat(count)))
+}
+
+/// `lpad(text, length [, fill])` and `rpad`. A text that is too long loses its end.
+#[inline(never)]
+pub(crate) fn pad(name: &str, args: &[Value]) -> SqlResult<Value> {
+    let ([text, length] | [text, length, _]) = args else {
+        return Err(crate::extensions::undefined_function(name, args));
+    };
+    if args.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let text = text.to_pg_text();
+    let fill = args.get(2).map_or(" ".into(), Value::to_pg_text);
+    let length = usize::try_from(length.as_i64()?.unwrap_or(0)).unwrap_or(0);
+    let width = text.chars().count();
+    if width >= length || fill.is_empty() {
+        return Ok(Value::Text(text.chars().take(length).collect()));
+    }
+    let missing = length - width;
+    let fill_width = fill.chars().count();
+    let rest: String = fill.chars().take(missing % fill_width).collect();
+    let bytes = (missing / fill_width).saturating_mul(fill.len());
+    check_text_size(bytes.saturating_add(rest.len() + text.len()))?;
+    let padding = fill.repeat(missing / fill_width) + &rest;
+    Ok(Value::Text(match name {
+        "lpad" => padding + &text,
+        _ => text + &padding,
+    }))
+}
 
 /// `jsonb_set(target, path, new_value, create_if_missing)`. Nothing but the last step of the path
 /// is created.

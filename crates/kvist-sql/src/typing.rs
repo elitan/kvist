@@ -700,6 +700,9 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "ltrim"
         | "rtrim"
         | "replace"
+        | "repeat"
+        | "lpad"
+        | "rpad"
         | "regexp_replace"
         | "md5"
         | "normalize"
@@ -1049,6 +1052,11 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                 "left" | "right" | "substring" | "substr" | "split_part" | "round" => {
                     let numbers = args.iter().skip(if name == "split_part" { 2 } else { 1 });
                     numbers.for_each(|e| expect_type(e, Some(T::Int4), env));
+                }
+                "repeat" | "lpad" | "rpad" => {
+                    for (i, e) in args.iter().enumerate() {
+                        expect_type(e, Some(if i == 1 { T::Int4 } else { T::Text }), env);
+                    }
                 }
                 "overlay" => {
                     let is_bytea = args.iter().take(2).any(|e| type_of(e) == Some(T::Bytea));
@@ -1465,6 +1473,9 @@ fn is_core_builtin_resolved(name: &str) -> bool {
             | "jsonb_path_query"
             | "jsonb_path_query_array"
             | "jsonb_path_query_first"
+            | "repeat"
+            | "lpad"
+            | "rpad"
     )
 }
 
@@ -1534,6 +1545,17 @@ fn resolve_core_builtin(name: &str, args: &mut [Expr], kids: &[Option<T>]) -> Sq
             for arg in &mut args[1..] {
                 literal_to(arg, &int_arr)?;
             }
+        }
+        "repeat" | "lpad" | "rpad" => {
+            let has_fill = name != "repeat" && k.len() == 3;
+            if k.len() != 2 && !has_fill
+                || !is_text(&k[0])
+                || !matches!(k[1], None | Some(T::Int2 | T::Int4))
+                || !k[2..].iter().all(is_text)
+            {
+                return Err(bad());
+            }
+            literal_to(&mut args[1], &Some(T::Int4))?;
         }
         "tsvector_to_array" => {
             if k.len() != 1 || !matches!(k[0], None | Some(T::TsVector)) {

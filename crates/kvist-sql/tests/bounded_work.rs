@@ -1,0 +1,785 @@
+//! Statements that need little must not build much first: memory, rows and time are bounded.
+
+mod common;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::*;
+use kvist_sql::{Session, Value, parse_one};
+use kvist_store::RegisterSummary;
+
+const MB: usize = 1 << 20;
+
+/// Counts the memory of each thread, so that other tests do not matter.
+struct Counting;
+
+thread_local! {
+    static USED: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+fn count(bytes: isize) {
+    // Not while the thread ends.
+    let _ = USED.try_with(|used| {
+        used.set(used.get() + bytes);
+        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(used.get())));
+    });
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(layout.size() as isize);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        count(-(layout.size() as isize));
+        unsafe { System.dealloc(at, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// What `run` returns, and the most memory that this thread needed for it.
+fn peak<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    let before = USED.get();
+    PEAK.set(before);
+    let res = run();
+    (res, (PEAK.get() - before) as usize)
+}
+
+/// The rows of `sql`, which must not need more than `max` bytes.
+#[track_caller]
+fn small(s: &mut Session, sql: &str, max: usize) -> String {
+    let (res, used) = peak(|| rows(s, sql));
+    assert!(used < max, "{sql} needed {} MB", used / MB);
+    res
+}
+
+/// Fails with SQLSTATE `want`, without much memory.
+#[track_caller]
+fn stops(s: &mut Session, sql: &str, want: &str, max: usize) {
+    let (res, used) = peak(|| code(s, sql));
+    assert_eq!(res, want, "{sql}");
+    assert!(used < max, "{sql} needed {} MB", used / MB);
+}
+
+fn explain(s: &mut Session, sql: &str) -> String {
+    rows(s, &format!("EXPLAIN {sql}"))
+}
+
+/// Keys, ranges and full scans that a live query reads.
+fn reads(s: &mut Session, sql: &str) -> (usize, usize, usize) {
+    let res = s
+        .execute_sql(&format!(
+            "BEGIN; SET LOCAL kvist.track_reads = on; {sql};
+             SELECT kvist_register_read_set('reads'); COMMIT"
+        ))
+        .unwrap();
+    let summary = res[res.len() - 2].rows[0][0].to_pg_text();
+    let summary: RegisterSummary = serde_json::from_str(&summary).unwrap();
+    (summary.keys, summary.ranges, summary.full_table_scans.len())
+}
+
+// ---- Set-returning functions ----
+
+fn with_large_row() -> Session {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, tags TEXT[], body TEXT, n INT);
+         INSERT INTO t SELECT 1, array_agg('tag' || i), string_agg('bcda', ''), 3
+           FROM generate_series(1, 8000) i",
+    );
+    s
+}
+
+#[test]
+fn a_large_row_is_not_copied_for_each_of_its_elements() {
+    let mut s = with_large_row();
+    for (sql, count, first, last) in [
+        (
+            "SELECT id, unnest(tags) FROM t WHERE id = 1",
+            8000,
+            "1|tag1",
+            "1|tag8000",
+        ),
+        (
+            "SELECT id, regexp_split_to_table(body, 'a') FROM t",
+            8001,
+            "1|bcd",
+            "1|",
+        ),
+        (
+            "SELECT id, x FROM t, unnest(tags) x WHERE id = 1",
+            8000,
+            "1|tag1",
+            "1|tag8000",
+        ),
+        (
+            "SELECT id, x FROM t, regexp_split_to_table(body, 'a') x",
+            8001,
+            "1|bcd",
+            "1|",
+        ),
+        (
+            "SELECT t.id, x, y FROM t LEFT JOIN LATERAL unnest(t.tags) x ON x <> 'tag2',
+               generate_series(1, t.n) y",
+            7999 * 3,
+            "1|tag1|1",
+            "1|tag8000|3",
+        ),
+    ] {
+        let res = small(&mut s, sql, 30 * MB);
+        let res: Vec<&str> = res.split('\n').collect();
+        assert_eq!(
+            (res.len(), res[0], res[res.len() - 1]),
+            (count, first, last),
+            "{sql}"
+        );
+    }
+    let sql = "SELECT count(*), max(x) FROM t, unnest(tags) x";
+    assert_eq!(small(&mut s, sql, 30 * MB), "8000|tag999");
+}
+
+/// What a query uses after the join is still there.
+#[test]
+fn values_that_are_used_after_a_lateral_join_are_kept() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT[], b TEXT, c INT);
+         INSERT INTO t VALUES (1, '{1,2}', 'x', 10), (2, '{3}', 'y', 20), (3, '{}', 'z', 30);
+         CREATE TABLE u (id INT, d TEXT); INSERT INTO u VALUES (1, 'one'), (2, 'two');",
+    );
+    for (sql, want) in [
+        (
+            "SELECT * FROM t, unnest(a) e WHERE id = 1",
+            "1|{1,2}|x|10|1\n1|{1,2}|x|10|2",
+        ),
+        ("SELECT t.* FROM t, unnest(a) e WHERE e = 3", "2|{3}|y|20"),
+        (
+            "SELECT t, e FROM t, unnest(a) e WHERE e = 3",
+            "(2,{3},y,20)|3",
+        ),
+        ("SELECT e FROM t, unnest(a) e ORDER BY b DESC, e", "3\n1\n2"),
+        ("SELECT e FROM t, unnest(a) e WHERE c + e > 11", "2\n3"),
+        (
+            "SELECT e, d FROM t CROSS JOIN unnest(a) e JOIN u USING (id) ORDER BY e",
+            "1|one\n2|one\n3|two",
+        ),
+        (
+            "SELECT id, d, e FROM t JOIN u USING (id), unnest(a) e ORDER BY e",
+            "1|one|1\n1|one|2\n2|two|3",
+        ),
+        (
+            "SELECT e FROM t LEFT JOIN LATERAL unnest(a) e ON c > 10 ORDER BY 1",
+            "3\n~\n~",
+        ),
+        (
+            "SELECT f FROM t, unnest(a) e, generate_series(c, c + e) f WHERE e = 2",
+            "10\n11\n12",
+        ),
+        (
+            "SELECT b, sum(e) FROM t, unnest(a) e GROUP BY b HAVING max(c) < 20",
+            "x|3",
+        ),
+        (
+            "SELECT e, (SELECT d FROM u WHERE u.id = t.id) FROM t, unnest(a) e WHERE e < 2",
+            "1|one",
+        ),
+        (
+            "SELECT e, row_number() OVER (ORDER BY c DESC, e) FROM t, unnest(a) e",
+            "1|2\n2|3\n3|1",
+        ),
+        ("SELECT id, unnest(a), c FROM t", "1|1|10\n1|2|10\n2|3|20"),
+        (
+            "SELECT id, unnest(a), generate_series(1, 3) FROM t WHERE id = 2",
+            "2|3|1\n2|~|2\n2|~|3",
+        ),
+        (
+            "SELECT unnest(a) + c, * FROM t WHERE id = 2",
+            "23|2|{3}|y|20",
+        ),
+    ] {
+        assert_eq!(rows(&mut s, sql), want, "{sql}");
+    }
+}
+
+#[test]
+fn a_lateral_function_can_be_stopped() {
+    let mut s = with_large_row();
+    run(&mut s, "SET statement_timeout = '200ms'");
+    for sql in [
+        "SELECT count(*) FROM t, generate_series(1, 3000 * t.n) a, generate_series(1, 9000 + a) b",
+        "SELECT tags, x FROM t, unnest(tags || tags || tags || tags) x",
+        "SELECT count(*) FROM generate_series(1, 1000000000)",
+    ] {
+        let start = Instant::now();
+        let res = code(&mut s, sql);
+        // A fast machine may be done with the second one, or get the third one to its largest size.
+        let is_done = sql.starts_with("SELECT tags") && res == "ok"
+            || sql.contains("1000000000") && res == "54000";
+        assert!(res == "57014" || is_done, "{sql}: {res}");
+        assert!(start.elapsed() < Duration::from_secs(5), "{sql}");
+    }
+}
+
+// ---- LIMIT ----
+
+fn with_tables() -> Session {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT PRIMARY KEY, x INT);
+         CREATE TABLE b (id INT PRIMARY KEY, a_id INT);
+         INSERT INTO a SELECT i, i % 10 FROM generate_series(1, 5000) i;
+         INSERT INTO b SELECT i, i % 7 FROM generate_series(1, 5000) i;
+         CREATE TABLE empty (id INT)",
+    );
+    s
+}
+
+#[test]
+fn a_limit_stops_a_join() {
+    let mut s = with_tables();
+    for (sql, want) in [
+        ("SELECT * FROM a, b LIMIT 1", "1|1|1|1"),
+        (
+            "SELECT a.id, b.id FROM a, b LIMIT 2 OFFSET 4999",
+            "1|5000\n2|1",
+        ),
+        (
+            "SELECT a.id, b.id, c.id FROM a, b, a c LIMIT 2",
+            "1|1|1\n1|1|2",
+        ),
+        (
+            "SELECT a.id, i FROM a CROSS JOIN generate_series(1, 40) i LIMIT 2",
+            "1|1\n1|2",
+        ),
+        (
+            "SELECT a.id, i FROM a CROSS JOIN generate_series(1, 1000000000) i LIMIT 2",
+            "1|1\n1|2",
+        ),
+        (
+            "SELECT a.id, i FROM a, generate_series(a.id, 1000000000) i LIMIT 2",
+            "1|1\n1|2",
+        ),
+        (
+            "SELECT a.id, b.id FROM a JOIN b ON true LIMIT 2",
+            "1|1\n1|2",
+        ),
+        (
+            "SELECT a.id, b.id FROM a JOIN b ON a.id < b.id LIMIT 2",
+            "1|2\n1|3",
+        ),
+        (
+            "SELECT a.id, b.id FROM a JOIN b ON a.x = b.a_id AND a.id < b.id LIMIT 2",
+            "1|8\n1|15",
+        ),
+        (
+            "SELECT a.id, b.id FROM a LEFT JOIN b ON a.x > 1 LIMIT 3",
+            "1|~\n2|1\n2|2",
+        ),
+        (
+            "SELECT a.id, b.id FROM a FULL JOIN b ON true LIMIT 1",
+            "1|1",
+        ),
+        (
+            "SELECT a.id, b.id, c.id FROM a, b LEFT JOIN a c ON c.id = b.id + 1 LIMIT 2",
+            "1|1|2\n1|2|3",
+        ),
+        (
+            "SELECT a.id, b.id, c.id FROM a, b, a c WHERE b.id = c.id LIMIT 2",
+            "1|1|1\n1|2|2",
+        ),
+        ("SELECT * FROM a, b LIMIT 0", ""),
+        ("SELECT * FROM a, empty LIMIT 1", ""),
+        ("SELECT * FROM (SELECT a.id FROM a, b LIMIT 1) q", "1"),
+    ] {
+        let start = Instant::now();
+        assert_eq!(small(&mut s, sql, 20 * MB), want, "{sql}");
+        assert!(start.elapsed() < Duration::from_secs(2), "{sql}");
+    }
+}
+
+/// The rows with a limit are the first ones without it. This also covers all that must not stop.
+#[test]
+fn a_limit_does_not_change_which_rows_come_first() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT PRIMARY KEY, x INT);
+         CREATE TABLE b (id INT PRIMARY KEY, x INT);
+         CREATE TABLE c (id INT, x INT);
+         INSERT INTO a SELECT i, i % 4 FROM generate_series(1, 9) i;
+         INSERT INTO b SELECT i, i % 5 FROM generate_series(1, 8) i;
+         INSERT INTO c SELECT i, i % 3 FROM generate_series(3, 9) i; CREATE TABLE none (x INT)",
+    );
+    let from = [
+        "a, b",
+        "a, b, c",
+        "a, b, c WHERE a.x = c.x",
+        "a, b, c WHERE b.x = c.x",
+        "a, b, c WHERE a.x = b.x AND b.id = c.id",
+        "a, c, b WHERE a.x = b.x AND b.id = c.id",
+        "a, b WHERE a.id > 4",
+        "a, b WHERE b.id > 4",
+        "a, b WHERE a.id + b.id > 9",
+        "a JOIN b ON a.x = b.x",
+        "a JOIN b ON a.x = b.x AND a.id < b.id",
+        "a JOIN b ON a.x = b.x WHERE b.id > 2",
+        "a JOIN b USING (x)",
+        "a LEFT JOIN b ON a.x = b.id",
+        "a LEFT JOIN b ON a.x = b.id JOIN c ON c.x = a.x",
+        "a, b LEFT JOIN c ON c.id = b.id",
+        "a LEFT JOIN b USING (x) LEFT JOIN c USING (x)",
+        "a RIGHT JOIN b ON a.x = b.id",
+        "a FULL JOIN b ON a.x = b.id",
+        "a, b RIGHT JOIN c ON c.id = b.id",
+        "a, generate_series(1, a.x) g",
+        "a LEFT JOIN LATERAL generate_series(1, a.x) g ON g > 1",
+        "a, generate_series(1, a.x) g, b",
+        "a, none",
+        "a LEFT JOIN none ON true",
+    ];
+    let mut compared = 0;
+    for from in from {
+        for items in [
+            "*",
+            "a.id",
+            "DISTINCT a.x",
+            "a.x, count(*)",
+            "a.id, unnest(CASE WHEN a.x = 1 THEN '{}' ELSE '{7,8}' END::int[])",
+            "a.id, row_number() OVER ()",
+        ] {
+            let end = if items.contains("count") {
+                "GROUP BY a.x"
+            } else {
+                ""
+            };
+            let sql = format!("SELECT {items} FROM {from} {end}");
+            let all = rows(&mut s, &sql);
+            let all: Vec<&str> = all.split('\n').filter(|r| !r.is_empty()).collect();
+            for (limit, offset) in [(0, 0), (1, 0), (3, 0), (4, 5), (1000, 0)] {
+                let some = rows(&mut s, &format!("{sql} LIMIT {limit} OFFSET {offset}"));
+                let want: Vec<&str> = all.iter().skip(offset).take(limit).copied().collect();
+                assert_eq!(some, want.join("\n"), "{sql} LIMIT {limit} OFFSET {offset}");
+                compared += 1;
+            }
+            // Any order has to look at all rows.
+            if items == "*" {
+                continue;
+            }
+            let sql = format!("{sql} ORDER BY 1 DESC");
+            let all = rows(&mut s, &sql);
+            let some = rows(&mut s, &format!("{sql} LIMIT 2"));
+            assert!(all.starts_with(&some), "{sql}");
+        }
+    }
+    assert_eq!(compared, 25 * 6 * 5);
+}
+
+#[test]
+fn a_series_stops_at_the_limit() {
+    let mut s = sess(&store());
+    for (sql, want) in [
+        (
+            "SELECT * FROM generate_series(1, 1000000000) LIMIT 5",
+            "1\n2\n3\n4\n5",
+        ),
+        (
+            "SELECT * FROM generate_series(1, 1000000000) LIMIT 2 OFFSET 3",
+            "4\n5",
+        ),
+        ("SELECT generate_series(1, 1000000000) LIMIT 2", "1\n2"),
+        (
+            "SELECT * FROM generate_series(1.5, 1000000000) LIMIT 2",
+            "1.5\n2.5",
+        ),
+        (
+            "SELECT * FROM generate_series('2024-01-01'::timestamp, '9999-01-01', '1 day') LIMIT 2",
+            "2024-01-01 00:00:00\n2024-01-02 00:00:00",
+        ),
+        // These need more of it.
+        (
+            "SELECT * FROM generate_series(1, 9) i WHERE i > 5 LIMIT 2",
+            "6\n7",
+        ),
+        (
+            "SELECT * FROM generate_series(1, 9) i ORDER BY i DESC LIMIT 2",
+            "9\n8",
+        ),
+        ("SELECT count(*) FROM generate_series(1, 9) LIMIT 1", "9"),
+    ] {
+        assert_eq!(small(&mut s, sql, MB), want, "{sql}");
+    }
+    // Without a limit, it fails before the memory runs out.
+    let sql = "SELECT count(*) FROM generate_series(1, 1000000000)";
+    stops(&mut s, sql, "54000", 1000 * MB);
+}
+
+// ---- Large texts ----
+
+#[test]
+fn texts_have_a_largest_size() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE FUNCTION doubled(times INT) RETURNS INT LANGUAGE plpgsql AS $$
+         DECLARE s TEXT := 'x';
+         BEGIN
+           FOR i IN 1..times LOOP s := s || s; END LOOP;
+           RETURN length(s);
+         END $$;
+         CREATE TABLE big (s TEXT);
+         INSERT INTO big SELECT repeat('a', 1000000)",
+    );
+    assert_eq!(rows(&mut s, "SELECT doubled(20)"), "1048576");
+    for sql in [
+        "SELECT doubled(40)",
+        // This one has no check of its own.
+        "SELECT length(quote_literal(repeat('''', 60000000)))",
+        "SELECT repeat('a', 2000000000)",
+        "SELECT lpad('a', 2000000000)",
+        "SELECT rpad('a', 2000000000, 'xy')",
+        "SELECT length(replace(s, 'a', s)) FROM big",
+        "SELECT length(regexp_replace(s, 'a', s, 'g')) FROM big",
+        "SELECT length(regexp_replace(s, '.*', repeat('\\&', 1000))) FROM big",
+        "SELECT length(string_agg(s, '')) FROM big, generate_series(1, 200)",
+        "SELECT length(string_agg(s, i::text)) FROM big, generate_series(1, 200) i",
+        "SELECT length(concat_ws(s, VARIADIC array_fill('b'::text, ARRAY[1000]))) FROM big",
+        "SELECT length(array_to_string(array_fill('b'::text, ARRAY[1000]), s)) FROM big",
+        "SELECT length(concat(r, r, 'x')) FROM (SELECT repeat('a', 50000000) r) q",
+        "SELECT length(overlay(r placing r from 1 for 0)) FROM (SELECT repeat('😀', 13000000) r) q",
+        "SELECT length(b || b) FROM (SELECT convert_to(repeat('a', 60000000), 'UTF8') b) q",
+    ] {
+        stops(&mut s, sql, "54000", 1200 * MB);
+    }
+    stops(&mut s, "SELECT lpad('', 100000000, '😀')", "54000", MB);
+    // Only what is in the result counts.
+    let sql = "SELECT length(string_agg(r, r)) FROM (SELECT repeat('a', 60000000) r) q";
+    assert_eq!(rows(&mut s, sql), "60000000");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT length(string_agg(s, ',')) FROM big, generate_series(1, 3)"
+        ),
+        "3000002"
+    );
+}
+
+#[test]
+fn texts_are_repeated_and_padded() {
+    let mut s = sess(&store());
+    for (sql, want) in [
+        (
+            "SELECT repeat('ab', 3), repeat('ab', 0), repeat('ab', -1), repeat(NULL, 2)",
+            "ababab|||~",
+        ),
+        (
+            "SELECT lpad('hi', 5), lpad('hi', 5, 'xy'), lpad('hello', 2)",
+            "   hi|xyxhi|he",
+        ),
+        (
+            "SELECT rpad('hi', 5, 'xy'), rpad('hello', 2), rpad('hi', 5, '')",
+            "hixyx|he|hi",
+        ),
+        (
+            "SELECT lpad('hi', -1), lpad('hi', NULL), lpad('é', 3, 'ü'), lpad('7', '3', '0')",
+            "|~|üüé|007",
+        ),
+    ] {
+        assert_eq!(rows(&mut s, sql), want, "{sql}");
+    }
+    assert_eq!(code(&mut s, "SELECT lpad(7, 3, '0')"), "42883");
+    assert_eq!(code(&mut s, "SELECT repeat('a')"), "42883");
+}
+
+// ---- Constants ----
+
+fn with_events() -> Session {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE e (id INT PRIMARY KEY, ts TIMESTAMPTZ, day DATE, k INT, note TEXT);
+         CREATE INDEX e_ts ON e (ts); CREATE INDEX e_day ON e (day); CREATE INDEX e_k ON e (k);
+         INSERT INTO e SELECT i, now() - i * interval '10 minutes', current_date - i, i / 2, 'n' || i
+           FROM generate_series(1, 5000) i;",
+    );
+    s
+}
+
+#[test]
+fn computed_constants_use_an_index() {
+    let mut s = with_events();
+    for (condition, plan, want) in [
+        (
+            "ts > now() - interval '1 hour'",
+            "IndexRangeScan on e using e_ts",
+            "1,2,3,4,5",
+        ),
+        (
+            "now() - interval '1 hour' < ts",
+            "IndexRangeScan on e using e_ts",
+            "1,2,3,4,5",
+        ),
+        (
+            "ts BETWEEN now() - interval '35 min' AND now() - interval '15 min'",
+            "IndexRangeScan on e using e_ts",
+            "2,3",
+        ),
+        (
+            "day >= current_date - 2",
+            "IndexRangeScan on e using e_day",
+            "1,2",
+        ),
+        (
+            "day = current_date - 1 - 1",
+            "IndexScan on e using e_day",
+            "2",
+        ),
+        ("id = 2 + 3", "PkLookup", "5"),
+        ("id = abs(-5)", "PkLookup", "5"),
+        ("abs(-5) = id", "PkLookup", "5"),
+        (
+            "k = length('abc') AND note <> 'n6'",
+            "IndexScan on e using e_k",
+            "7",
+        ),
+        ("id IN (1 + 1, 3, abs(-4))", "KeyLookup", "2,3,4"),
+        ("id = ANY(ARRAY[1 + 1, 3])", "KeyLookup", "2,3"),
+        ("id = 1 + 1 OR id = 3 + 3", "KeyLookup", "2,6"),
+        ("id = 2 + NULL", "PkLookup", "~"),
+        ("id = 1.5 * 3", "PkLookup", "~"),
+    ] {
+        let sql = format!("SELECT * FROM e WHERE {condition}");
+        let shown = explain(&mut s, &sql);
+        assert!(shown.contains(plan), "{sql}: {shown}");
+        let sql = format!("SELECT string_agg(id::text, ',' ORDER BY id) FROM e WHERE {condition}");
+        assert_eq!(rows(&mut s, &sql), want, "{sql}");
+        let sql =
+            format!(
+            "SELECT string_agg(e.id::text, ',' ORDER BY e.id) FROM e LEFT JOIN e f ON f.id = e.id
+             WHERE {}",
+            ["id", "ts", "day", "k", "note"].iter().fold(format!(" {condition}"), |c, n| {
+                c.replace(&format!(" {n} "), &format!(" e.{n} "))
+            })
+        );
+        if !condition.ends_with("id") && !condition.ends_with("ts") {
+            assert_eq!(rows(&mut s, &sql), want, "{sql}");
+        }
+    }
+    // An `UPDATE` finds its rows the same way.
+    run(
+        &mut s,
+        "UPDATE e SET note = 'new' WHERE ts > now() - interval '1 hour'",
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM e WHERE note = 'new'"),
+        "5"
+    );
+}
+
+#[test]
+fn computed_constants_read_few_rows() {
+    let mut s = with_events();
+    let lookup = reads(&mut s, "SELECT * FROM e WHERE id = 5");
+    assert_eq!(reads(&mut s, "SELECT * FROM e WHERE id = 2 + 3"), lookup);
+    let (keys, _, scans) = reads(
+        &mut s,
+        "SELECT * FROM e WHERE ts > now() - interval '1 hour'",
+    );
+    assert!(keys <= 10 && scans == 0, "{keys} keys, {scans} scans");
+    assert_eq!(
+        reads(&mut s, "SELECT * FROM e WHERE id = floor(random() * 10)").2,
+        1
+    );
+}
+
+/// What a constant is compared with does not depend on whether there is a join.
+#[test]
+fn computed_arrays_without_items_keep_their_type() {
+    let mut s = with_events();
+    for (condition, want) in [
+        ("e.id = ANY(ARRAY[]::int[])", "0"),
+        ("e.k = ANY(ARRAY[NULL]::int[])", "0"),
+        ("e.k + 0 = ANY(string_to_array('', ',')::int[])", "0"),
+        ("e.k = ANY(string_to_array('2,3', ',')::int[])", "4"),
+        ("ARRAY[e.k] = ARRAY[]::int[]", "0"),
+        ("e.k IN (1 + 1, NULL)", "2"),
+        ("e.id = 5 AND e.day = ANY(ARRAY[]::date[])", "0"),
+    ] {
+        for from in [
+            "e",
+            "e JOIN e f ON f.id = e.id",
+            "e LEFT JOIN e f ON f.id = e.id",
+            "e, e f",
+        ] {
+            let end = if from == "e, e f" {
+                "AND f.id = e.id"
+            } else {
+                ""
+            };
+            let sql = format!("SELECT count(*) FROM {from} WHERE {condition} {end}");
+            assert_eq!(rows(&mut s, &sql), want, "{sql}");
+        }
+    }
+}
+
+/// The first rows can expire, and then others have to be known.
+#[test]
+fn a_live_query_with_a_limit_knows_the_rows_that_come_next() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE e (id INT PRIMARY KEY, ts TIMESTAMPTZ); CREATE INDEX e_ts ON e (ts);
+         INSERT INTO e SELECT i, now() - i * interval '1 minute' FROM generate_series(2, 400, 2) i",
+    );
+    let named = Arc::new(Mutex::new(false));
+    let log = named.clone();
+    st.on_commit_event_with_store(move |st, ev| {
+        *log.lock().unwrap() |= st
+            .reactive()
+            .match_commit(ev)
+            .iter()
+            .any(|id| id == "reads");
+    });
+    let recent = "WHERE e.ts > now() - interval '1 day'";
+    // Is the query told about a new row that is far from the first ones?
+    for (sql, want) in [
+        (format!("SELECT id FROM e {recent} LIMIT 2"), true),
+        (
+            format!("SELECT id FROM e {recent} ORDER BY id LIMIT 2"),
+            true,
+        ),
+        (
+            format!("SELECT id FROM e {recent} ORDER BY id DESC LIMIT 2"),
+            true,
+        ),
+        (
+            format!("SELECT id FROM e {recent} ORDER BY ts LIMIT 2"),
+            true,
+        ),
+        (
+            format!("SELECT e.id FROM e JOIN e f ON f.id = e.id {recent} LIMIT 2"),
+            true,
+        ),
+        (
+            format!("SELECT id FROM e {recent} AND ts < now() ORDER BY ts DESC LIMIT 2"),
+            true,
+        ),
+        // The last ones expire first, so what comes after them has expired as well.
+        (
+            format!("SELECT id FROM e {recent} ORDER BY ts DESC LIMIT 2"),
+            false,
+        ),
+        (
+            format!("SELECT id FROM e {recent} AND id + 0 > 0 ORDER BY ts DESC LIMIT 2"),
+            false,
+        ),
+    ] {
+        assert_eq!(rows(&mut s, &sql).lines().count(), 2, "{sql}");
+        reads(&mut s, &sql);
+        *named.lock().unwrap() = false;
+        run(
+            &mut s,
+            "INSERT INTO e VALUES (201, now() - interval '201 minutes')",
+        );
+        assert_eq!(*named.lock().unwrap(), want, "{sql}");
+        run(&mut s, "DELETE FROM e WHERE id = 201");
+    }
+}
+
+/// Nobody runs a live query again just because time goes on. So it may only leave out rows that
+/// cannot appear later.
+#[test]
+fn live_queries_do_not_depend_on_when_they_ran() {
+    let mut s = with_events();
+    for condition in [
+        "ts <= now()",
+        "ts < now() + interval '1 hour'",
+        "day = current_date",
+        "day IN (current_date, current_date - 1)",
+        "ts > now() - interval '1 month'",
+        "ts > '2100-01-01'::timestamptz - (now() - '2024-01-01'::timestamptz)",
+    ] {
+        let sql = format!("SELECT * FROM e WHERE {condition}");
+        assert_eq!(reads(&mut s, &sql).2, 1, "{sql}");
+        assert!(!explain(&mut s, &sql).contains("SeqScan"), "{sql}");
+    }
+}
+
+#[test]
+fn what_differs_between_rows_is_not_a_constant() {
+    let mut s = with_events();
+    run(
+        &mut s,
+        "CREATE SEQUENCE q; CREATE FUNCTION next() RETURNS INT LANGUAGE sql VOLATILE
+           AS $$ SELECT nextval('q')::int $$",
+    );
+    for constant in [
+        "floor(random() * 10)",
+        "floor(random() * 10)::int + 1",
+        "nextval('q')",
+        "next()",
+        "(SELECT 5)",
+        "k + 1",
+        "CASE WHEN true THEN 5 END",
+        "length(gen_random_uuid()::text)",
+        "extract(second FROM clock_timestamp())",
+    ] {
+        let sql = format!("SELECT * FROM e WHERE id = {constant}");
+        let plan = explain(&mut s, &sql);
+        assert!(plan.contains("SeqScan"), "{sql}: {plan}");
+    }
+    // Once per row, or it would be 1 for all of them.
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM e WHERE id = nextval('q')"),
+        "5000"
+    );
+    // An error only counts for a row that gets there.
+    run(&mut s, "CREATE TABLE empty (id INT PRIMARY KEY)");
+    assert_eq!(rows(&mut s, "SELECT * FROM empty WHERE id = 1 / 0"), "");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id FROM e WHERE id = 1 OR id < 1 AND id = 1 / 0"
+        ),
+        "1"
+    );
+    assert_eq!(code(&mut s, "SELECT * FROM e WHERE id = 1 / 0"), "22012");
+}
+
+#[test]
+fn a_prepared_statement_computes_its_constants_each_time() {
+    let mut s = with_events();
+    run(&mut s, "CREATE TABLE seen (at TIMESTAMPTZ PRIMARY KEY)");
+    let later = parse_one("SELECT count(*) FROM seen WHERE at > now() - interval '2 s'").unwrap();
+    let count = |s: &mut Session| s.execute_stmt(&later, &[]).unwrap().rows[0][0].to_pg_text();
+    // Each row leaves the range as time goes on.
+    run(
+        &mut s,
+        "INSERT INTO seen VALUES (now() + interval '1 hour'), (now())",
+    );
+    let start = Instant::now();
+    while count(&mut s) != "1" {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    run(
+        &mut s,
+        "INSERT INTO seen VALUES (now() + interval '2 hours')",
+    );
+    assert_eq!(count(&mut s), "2");
+
+    let sum = parse_one("SELECT id FROM e WHERE id = $1 + 1").unwrap();
+    for n in [4, 6] {
+        let res = s.execute_stmt(&sum, &[Value::Int64(n)]).unwrap();
+        assert_eq!(res.rows, [[Value::Int64(n + 1)]]);
+    }
+}

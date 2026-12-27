@@ -357,7 +357,7 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
             }
             Value::array(vals)
         }
-        Expr::Function { name, args, .. } => eval_scalar_function(name, args, env),
+        Expr::Function { name, args, .. } => eval_function(name, args, env),
         Expr::Wildcard => Err(SqlError::syntax("unexpected '*' in scalar expression")),
         Expr::Default => Err(SqlError::syntax("DEFAULT is not allowed in this context")),
         Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => {
@@ -901,10 +901,11 @@ fn concat(l: Value, r: Value) -> SqlResult<Value> {
         (l @ Value::Jsonb(_), r @ Value::Text(_)) | (l @ Value::Text(_), r @ Value::Jsonb(_)) => {
             match (l.cast_to(&DataType::Jsonb), r.cast_to(&DataType::Jsonb)) {
                 (Ok(Value::Jsonb(a)), Ok(Value::Jsonb(b))) => Value::jsonb(jsonb_concat(a, b)),
-                _ => Ok(Value::Text(l.to_pg_text() + &r.to_pg_text())),
+                _ => helpers::concat_text(l.to_pg_text(), &r.to_pg_text()),
             }
         }
         (Value::Bytea(mut a), Value::Bytea(b)) => {
+            helpers::check_text_size(a.len().saturating_add(b.len()))?;
             a.extend(b);
             Ok(Value::Bytea(a))
         }
@@ -916,7 +917,7 @@ fn concat(l: Value, r: Value) -> SqlResult<Value> {
             if !matches!((&l, &r), (Value::Text(_), _) | (_, Value::Text(_))) {
                 return Err(no_operator("||", &l, &r));
             }
-            Ok(Value::Text(text(l) + &text(r)))
+            helpers::concat_text(text(l), &text(r))
         }
     }
 }
@@ -1247,45 +1248,10 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             }
             Ok(Value::Text(out.to_string()))
         }
-        "concat" => {
-            let mut out = String::new();
-            for a in args {
-                let v = eval_expr(a, env)?;
-                if !v.is_null() {
-                    out.push_str(&v.to_pg_text());
-                }
-            }
-            Ok(Value::Text(out))
-        }
-        "concat_ws" => {
-            let sep = eval_arg(args, 0, env)?;
-            if sep.is_null() {
-                return Ok(Value::Null);
-            }
-            let sep_s = sep.to_pg_text();
-            let mut parts = Vec::new();
-            for a in args.iter().skip(1) {
-                let v = eval_expr(a, env)?;
-                if !v.is_null() {
-                    parts.push(v.to_pg_text());
-                }
-            }
-            Ok(Value::Text(parts.join(&sep_s)))
-        }
-        "replace" => {
-            let s = eval_arg(args, 0, env)?;
-            let from = eval_arg(args, 1, env)?;
-            let to = eval_arg(args, 2, env)?;
-            if s.is_null() || from.is_null() || to.is_null() {
-                return Ok(Value::Null);
-            }
-            let (s, from) = (s.to_pg_text(), from.to_pg_text());
-            Ok(Value::Text(if from.is_empty() {
-                s
-            } else {
-                s.replace(&from, &to.to_pg_text())
-            }))
-        }
+        "concat" => eval_concat(args, env),
+        "concat_ws" => eval_concat_ws(args, env),
+        "replace" => eval_replace(args, env),
+        "repeat" | "lpad" | "rpad" => eval_padding(&fname, args, env),
         "overlay" => helpers::overlay(&eval_args(args, env)?),
         "get_byte" => eval_get_byte(args, env),
         "set_byte" => eval_set_byte(args, env),
@@ -1949,7 +1915,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                         .filter(|x| !x.is_null())
                         .map(Value::to_pg_text)
                         .collect();
-                    Ok(Value::Text(parts.join(&delim.to_pg_text())))
+                    helpers::join_texts(&parts, &delim.to_pg_text())
                 }
                 Value::Null => Ok(Value::Null),
                 other => Ok(Value::Text(other.to_pg_text())),
@@ -2440,6 +2406,63 @@ fn spread(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Option<Vec<Expr>>> {
 #[inline(never)]
 fn srf_not_allowed() -> SqlError {
     SqlError::feature_not_supported("set-returning functions are not allowed in this context")
+}
+
+/// `eval_scalar_function`, whose result must not be too large. Its frame is large as well, so what
+/// only some functions need is not in there.
+#[inline(never)]
+fn eval_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    helpers::check_value_size(eval_scalar_function(name, args, env)?)
+}
+
+#[inline(never)]
+fn eval_concat(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    let mut out = String::new();
+    for a in args {
+        let v = eval_expr(a, env)?;
+        if !v.is_null() {
+            let text = v.to_pg_text();
+            helpers::check_text_size(out.len().saturating_add(text.len()))?;
+            out.push_str(&text);
+        }
+    }
+    Ok(Value::Text(out))
+}
+
+#[inline(never)]
+fn eval_concat_ws(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    let separator = eval_arg(args, 0, env)?;
+    if separator.is_null() {
+        return Ok(Value::Null);
+    }
+    let mut parts = Vec::new();
+    for a in args.iter().skip(1) {
+        let v = eval_expr(a, env)?;
+        if !v.is_null() {
+            parts.push(v.to_pg_text());
+        }
+    }
+    helpers::join_texts(&parts, &separator.to_pg_text())
+}
+
+#[inline(never)]
+fn eval_replace(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    let s = eval_arg(args, 0, env)?;
+    let from = eval_arg(args, 1, env)?;
+    let to = eval_arg(args, 2, env)?;
+    if s.is_null() || from.is_null() || to.is_null() {
+        return Ok(Value::Null);
+    }
+    helpers::replace(s.to_pg_text(), &from.to_pg_text(), &to.to_pg_text())
+}
+
+#[inline(never)]
+fn eval_padding(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    let args = eval_args(args, env)?;
+    match name {
+        "repeat" => helpers::repeat(&args),
+        _ => helpers::pad(name, &args),
+    }
 }
 
 #[inline(never)]

@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use regex::{Captures, Regex, RegexBuilder};
 
 use crate::error::{SqlError, SqlResult};
+use crate::helpers::check_text_size;
 
 /// Compiled patterns kept per thread.
 const CACHE_SIZE: usize = 32;
@@ -285,19 +286,19 @@ pub fn replace(
                 continue;
             }
             out.push_str(&text[copied..whole.start()]);
-            expand(replacement, &found, &mut out);
+            expand(replacement, &found, &mut out)?;
             copied = whole.end();
             if nth > 0 {
                 break;
             }
         }
         out.push_str(&text[copied..]);
-        out
-    })
+        Ok(out)
+    })?
 }
 
 /// `replacement` with what `\1` and `\&` stand for.
-fn expand(replacement: &str, found: &Captures<'_>, out: &mut String) {
+fn expand(replacement: &str, found: &Captures<'_>, out: &mut String) -> SqlResult<()> {
     let mut rest = replacement;
     while let Some(at) = rest.find('\\') {
         out.push_str(&rest[..at]);
@@ -317,9 +318,11 @@ fn expand(replacement: &str, found: &Captures<'_>, out: &mut String) {
             }
         };
         out.push_str(found.get(group).map_or("", |m| m.as_str()));
+        check_text_size(out.len())?;
         rest = &rest[1..];
     }
     out.push_str(rest);
+    check_text_size(out.len())
 }
 
 fn invalid(problem: &str) -> SqlError {

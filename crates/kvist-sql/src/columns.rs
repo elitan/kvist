@@ -42,6 +42,26 @@ impl<'a> UsedNames<'a> {
         used
     }
 
+    /// The same for what comes after the join at position `done`, starting with its `ON`.
+    /// `conditions` are those of `WHERE` that were not applied yet.
+    pub(crate) fn after_join(
+        select: &'a SelectStmt,
+        done: usize,
+        conditions: impl Iterator<Item = &'a Expr>,
+        order_by: &'a [OrderByExpr],
+        taken_out: &'a [Expr],
+    ) -> Self {
+        let mut used = Self::default();
+        used.output(select);
+        used.exprs(&select.joins[done].on);
+        used.joins(&select.joins[done + 1..]);
+        used.exprs(conditions);
+        used.order_by(order_by);
+        used.exprs(taken_out);
+        used.everything = (select.projection.iter()).any(|i| matches!(i, SelectItem::Wildcard));
+        used
+    }
+
     /// Makes a mistake on purpose: misses this column, or with `*` all columns that have no name here.
     #[cfg(test)]
     pub(crate) fn without(mut self, column: Option<&str>) -> Self {
@@ -147,13 +167,23 @@ impl<'a> UsedNames<'a> {
     }
 
     fn select(&mut self, s: &'a SelectStmt) {
+        for table in &s.from {
+            self.table(table);
+        }
+        self.joins(&s.joins);
+        self.exprs(&s.where_clause);
+        self.output(s);
+    }
+
+    /// All but `FROM` and `WHERE`.
+    fn output(&mut self, s: &'a SelectStmt) {
         let SelectStmt {
             distinct: _,
             distinct_on,
             projection,
-            from,
-            joins,
-            where_clause,
+            from: _,
+            joins: _,
+            where_clause: _,
             group_by,
             having,
         } = s;
@@ -165,9 +195,10 @@ impl<'a> UsedNames<'a> {
                 SelectItem::Expr { expr, alias: _ } => self.expr(expr),
             }
         }
-        for table in from {
-            self.table(table);
-        }
+        self.exprs(group_by.iter().chain(having));
+    }
+
+    fn joins(&mut self, joins: &'a [Join]) {
         for join in joins {
             let Join {
                 join_type: _,
@@ -179,7 +210,6 @@ impl<'a> UsedNames<'a> {
             self.exprs(on);
             self.names.extend(using.iter().map(|c| (None, c.as_str())));
         }
-        self.exprs(where_clause.iter().chain(group_by).chain(having));
     }
 
     fn table(&mut self, table: &'a TableFactor) {

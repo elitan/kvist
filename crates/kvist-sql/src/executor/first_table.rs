@@ -11,10 +11,15 @@ impl Session {
         early: &EarlyWhere<'_>,
         columns: Option<&UsedNames<'_>>,
         used: &mut [bool],
+        // If any rows will do, this many are enough.
+        limit: Option<usize>,
         ctes: &CteMap,
     ) -> SqlResult<Relation> {
         let (sel, params) = (early.sel, early.params);
         let first = &sel.from[0];
+        if limit.is_some() {
+            return self.scan_table_factor(first, columns, None, &[], limit, params, ctes, None);
+        }
         let use_outer = self.may_use_outer(&early.outer);
         // Drop the rows that `early` leaves out without other tables.
         let filter = |rows: &mut Vec<Vec<Value>>, names: &[_], types: &[_], used: &[bool]| {
@@ -129,7 +134,7 @@ impl Session {
         params: &[Value],
         max_lookup_cost: u64,
     ) -> SqlResult<(ScanPlan, bool)> {
-        let condition = condition.map(|c| self.condition_for_indexes((table, qual), c));
+        let condition = condition.map(|c| self.condition_for_indexes((table, qual), c, params));
         let condition = condition.as_deref();
         self.with_view(|view| {
             let planning = Planning {
