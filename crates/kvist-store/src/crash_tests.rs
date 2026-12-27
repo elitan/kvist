@@ -152,6 +152,7 @@ fn open_with(
         cache_pages: Some(64),
         auto_checkpoint_wal_bytes,
         history_retention: retention,
+        max_replay_steps: 100,
         ..StoreConfig::default()
     };
     let store = KvistStore::open_with_io(io(DATA), io(WAL), clock, config);

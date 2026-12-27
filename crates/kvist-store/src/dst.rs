@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rand::rngs::StdRng;
@@ -14,7 +15,8 @@ use rand::{Rng, SeedableRng};
 
 use crate::btree::DiffEntry;
 use crate::dag::MergeStrategy;
-use crate::io::{Clock, SimClock, SimFaultConfig, SimFaultStats, SimIo};
+use crate::error::Result;
+use crate::io::{Clock, SimClock, SimFaultConfig, SimFaultStats, SimIo, StorageIo};
 use crate::store::{KvistStore, OnlineCheckpoint, StoreConfig, WriteBatch};
 
 /// Short enough that every vacuum drops something.
@@ -25,10 +27,49 @@ pub struct DstReport {
     pub seed: u64,
     pub total_ops: usize,
     pub crashes_survived: usize,
+    /// Crashes before the recovery from the previous one was done.
+    pub crashes_in_recovery: usize,
     pub checkpoints: usize,
     pub merges: usize,
     pub diffs_verified: usize,
     pub pages_reclaimed: usize,
+}
+
+/// The power goes out again after a number of writes and syncs, counted over both files.
+struct PowerCut {
+    disk: Arc<SimIo>,
+    left: Arc<AtomicUsize>,
+}
+
+impl PowerCut {
+    fn step(&self) -> Result<()> {
+        let dec = |n: usize| n.checked_sub(1);
+        match (self.left).try_update(Ordering::Relaxed, Ordering::Relaxed, dec) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(std::io::Error::other("power cut").into()),
+        }
+    }
+}
+
+impl StorageIo for PowerCut {
+    fn read_at(&self, o: u64, b: &mut [u8]) -> Result<usize> {
+        self.disk.read_at(o, b)
+    }
+    fn write_at(&self, o: u64, b: &[u8]) -> Result<()> {
+        self.step()?;
+        self.disk.write_at(o, b)
+    }
+    fn sync(&self) -> Result<()> {
+        self.step()?;
+        self.disk.sync()
+    }
+    fn len(&self) -> Result<u64> {
+        self.disk.len()
+    }
+    fn truncate(&self, len: u64) -> Result<()> {
+        self.step()?;
+        self.disk.truncate(len)
+    }
 }
 
 /// An audit reads the trees of all commits. In long runs that gets slow, so only some steps do it
@@ -56,6 +97,7 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
         background_checkpoints: false,
         history_retention: Some(HISTORY_RETENTION),
         online_checkpoint: OnlineCheckpoint::EARLY,
+        max_replay_steps: 150,
     };
 
     let mut store = KvistStore::open_with_io(
@@ -78,6 +120,7 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
         seed,
         total_ops: num_ops,
         crashes_survived: 0,
+        crashes_in_recovery: 0,
         checkpoints: 0,
         merges: 0,
         diffs_verified: 0,
@@ -320,6 +363,27 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
                 wal_io.simulate_crash(&mut rng);
                 drop(store);
 
+                // The power can go out again, also in the middle of the recovery.
+                while rng.random_bool(0.4) {
+                    let left = Arc::new(AtomicUsize::new(rng.random_range(0..40)));
+                    let io = |disk: &Arc<SimIo>| {
+                        Arc::new(PowerCut {
+                            disk: Arc::clone(disk),
+                            left: Arc::clone(&left),
+                        })
+                    };
+                    let store = KvistStore::open_with_io(
+                        io(&data_io),
+                        io(&wal_io),
+                        clock.clone(),
+                        config.clone(),
+                    );
+                    report.crashes_in_recovery += usize::from(store.is_err());
+                    drop(store);
+                    data_io.simulate_crash(&mut rng);
+                    wal_io.simulate_crash(&mut rng);
+                }
+
                 store = KvistStore::open_with_io(
                     data_io.clone(),
                     wal_io.clone(),
@@ -445,6 +509,7 @@ pub fn run_fsyncgate_dst(seed: u64, rounds: usize) -> FsyncgateDstReport {
         background_checkpoints: false,
         history_retention: Some(HISTORY_RETENTION),
         online_checkpoint: OnlineCheckpoint::EARLY,
+        max_replay_steps: 100,
     };
 
     // Linear history of states that have been applied to the in-memory DAG during the current

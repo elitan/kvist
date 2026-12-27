@@ -461,9 +461,14 @@ impl SimIo {
                 if crashed.len() < end {
                     crashed.resize(end, 0);
                 }
-                crashed[pw.offset as usize..end].copy_from_slice(&pw.data[..cut]);
-                // Occasionally flip a byte at the tear boundary to simulate half-flushed sector
-                if rng.random_bool(0.3) {
+                let part = &mut crashed[pw.offset as usize..end];
+                let is_new = *part != pw.data[..cut];
+                part.copy_from_slice(&pw.data[..cut]);
+                // Occasionally flip a byte at the tear boundary to simulate half-flushed sector.
+                // Not if the disk had the same content before, as when recovery writes the log
+                // again: a disk writes each sector as a whole or not at all, and here both are the
+                // same. The rest of the store relies on such sectors too.
+                if rng.random_bool(0.3) && is_new {
                     crashed[end - 1] ^= 0xA5;
                 }
             } else {

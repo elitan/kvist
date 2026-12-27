@@ -466,7 +466,7 @@ mod tests {
         let mut total_reclaimed = 0usize;
         for seed in 1..=seeds {
             let rep = dst::run_dst(seed * 0x517c_c1b7, ops_per_seed);
-            assert!(rep.crashes_survived > 0);
+            assert!(rep.crashes_survived > 0 && rep.crashes_in_recovery > 0);
             assert!(rep.diffs_verified > 0);
             total_crashes += rep.crashes_survived;
             total_diffs += rep.diffs_verified;
