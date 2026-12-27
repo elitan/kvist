@@ -131,3 +131,41 @@ fn several_jobs() {
     }
     assert_eq!(free(&st), 4);
 }
+
+/// The second worker waits for the job of the first one, which commits then. PostgreSQL 18 gives the
+/// same rows.
+#[test]
+fn a_job_that_changed_while_waiting_is_checked_again() {
+    for (change, job, free_jobs) in [
+        // The next job, and no other one.
+        ("UPDATE jobs SET status = 'taken' WHERE id = 1", "2|1", 8),
+        ("DELETE FROM jobs WHERE id = 1", "2|1", 8),
+        // Still pending, with the new number of runs.
+        ("UPDATE jobs SET runs = runs + 1 WHERE id = 1", "1|2", 9),
+    ] {
+        for form in FORMS {
+            let form = form.replace("SKIP LOCKED", "");
+            for sql in [
+                format!("UPDATE jobs SET runs = runs + 1 WHERE {form} RETURNING id, runs"),
+                format!("DELETE FROM jobs WHERE {form} RETURNING id, runs + 1"),
+            ] {
+                let st = jobs(10);
+                let (mut a, mut b) = (sess(&st), sess(&st));
+                run(&mut a, "BEGIN");
+                run(&mut a, change);
+                run(&mut b, "BEGIN");
+                std::thread::scope(|sc| {
+                    let second = sc.spawn(|| q(&mut b, &sql));
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    assert!(!second.is_finished(), "{change}; {sql} does not wait");
+                    run(&mut a, "COMMIT");
+                    assert_eq!(second.join().unwrap(), job, "{change}; {sql}");
+                });
+                assert_eq!(free(&st), free_jobs, "{change}; {sql}");
+                run(&mut b, "COMMIT");
+                let twice = "SELECT count(*) FROM jobs WHERE runs > 0 AND id > 2";
+                assert_eq!(q(&mut a, twice), "0", "{change}; {sql}");
+            }
+        }
+    }
+}
