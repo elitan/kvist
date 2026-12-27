@@ -1766,7 +1766,10 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 _ => Ok(Value::Array(Vec::new())),
             }
         }
-        "txid_current" | "pg_current_xact_id" => Ok(Value::Int64(1)),
+        "txid_current" | "pg_current_xact_id" => {
+            count_volatile_call();
+            Ok(Value::Int64(1))
+        }
         "__kvist_enum_rank" | "__kvist_enum_label" => {
             let value = eval_arg(args, 0, env)?;
             let Some(Expr::Literal(labels)) = args.get(1) else {

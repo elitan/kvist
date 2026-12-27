@@ -475,6 +475,11 @@ pub(super) fn is_sortable(dt: &DataType) -> bool {
     )
 }
 
+/// Like [`is_sortable`], excluding enum columns (stored as `text`, ordered by declaration rank).
+pub(super) fn is_sortable_column(col: &ColumnDef) -> bool {
+    !(col.data_type == DataType::Text && col.type_display.is_some()) && is_sortable(&col.data_type)
+}
+
 pub(super) fn is_float(dt: &DataType) -> bool {
     matches!(dt, DataType::Float4 | DataType::Float8)
 }
@@ -674,7 +679,7 @@ fn follow_order(
         let nulls_fit = !has_nulls || ob.nulls_first.is_none_or(|first| first != ob.asc);
         // These only work for one range of keys, not again and again inside of groups.
         let is_special = !nulls_fit || is_float(&column.data_type);
-        if !is_sortable(&column.data_type) || desc.is_some_and(|d| d == ob.asc || is_special) {
+        if !is_sortable_column(column) || desc.is_some_and(|d| d == ob.asc || is_special) {
             complete = false;
             break;
         }

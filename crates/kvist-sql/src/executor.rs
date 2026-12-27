@@ -117,7 +117,7 @@ mod writes;
 
 use catalog_tables::{ReadBefore, is_system_name};
 use columns::compute_generated;
-pub(crate) use columns::find_mutable_call;
+pub use columns::find_mutable_call;
 use computed_keys::WhereOfJoin;
 pub(crate) use constants::is_never_true;
 pub use copy::{CopyIn, CopyOut};
@@ -153,7 +153,7 @@ pub(crate) use sequences::{for_each_sequence_name, is_sequence_function};
 use settings::Settings;
 pub(crate) use srf::{builtin_srf_columns, is_builtin_srf};
 use stream::Offer;
-pub use stream::{PART_BYTES, RowStream};
+pub use stream::{PART_BYTES, RowStream, is_pure_stream_function};
 use subquery::{IndexUse, OuterReads, Subquery};
 pub(crate) use trigger_ddl::definition as trigger_definition;
 use triggers::{Event, assigned_columns, is_view};
@@ -12097,7 +12097,7 @@ fn reads_same_rows_again(query: &Query) -> bool {
 }
 
 /// Whether evaluating `expr` again for the same row may give another result.
-pub(crate) fn contains_volatile(expr: &Expr) -> bool {
+pub fn contains_volatile(expr: &Expr) -> bool {
     let any = |exprs: &[Expr]| exprs.iter().any(contains_volatile);
     match expr {
         Expr::Literal(_) | Expr::Param(_) | Expr::Identifier(_) | Expr::CompoundIdent(_) => false,

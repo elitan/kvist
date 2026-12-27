@@ -15,7 +15,7 @@
 use std::cell::Cell;
 
 use crate::ast::{
-    BinaryOp, Expr, IndexMethod, OrderByExpr, Query, SelectStmt, SetExpr, TableFactor,
+    BinaryOp, ColumnDef, Expr, IndexMethod, OrderByExpr, Query, SelectStmt, SetExpr, TableFactor,
 };
 use crate::builtins::is_builtin;
 use crate::catalog::{IndexSchema, KvView, TableSchema, format_expr_sql};
@@ -272,7 +272,7 @@ fn primary_key_range(
         return None;
     };
     let pk = &schema.columns[pk];
-    if !schema.has_pk_row_key() || !has_sorted_keys(&pk.data_type) {
+    if !schema.has_pk_row_key() || !has_sorted_column_keys(pk) {
         return None;
     }
     let (low, high) = build_range_bounds(&pk.name, range_preds)?;
@@ -288,14 +288,28 @@ fn primary_key_range(
 /// The keys of the other types only tell if values are equal.
 fn has_sorted_keys(data_type: &DataType) -> bool {
     match data_type {
-        DataType::Jsonb | DataType::Array(_) | DataType::Vector(_) => false,
+        DataType::Jsonb
+        | DataType::Array(_)
+        | DataType::Vector(_)
+        | DataType::TsVector
+        | DataType::TsQuery => false,
         DataType::Composite(ty) => {
             // A `record` has no known fields.
             let fields = ty.fields();
-            !fields.is_empty() && fields.iter().all(|f| has_sorted_keys(&f.data_type))
+            !fields.is_empty()
+                && fields.iter().all(|f| {
+                    !(f.data_type == DataType::Text && f.type_name.is_some())
+                        && has_sorted_keys(&f.data_type)
+                })
         }
         _ => true,
     }
+}
+
+/// Like [`has_sorted_keys`], excluding enum columns (stored as `text`, ordered by declaration rank).
+fn has_sorted_column_keys(col: &ColumnDef) -> bool {
+    !(col.data_type == DataType::Text && col.type_display.is_some())
+        && has_sorted_keys(&col.data_type)
 }
 
 /// The first operator that fits, without looking at the data.
@@ -492,7 +506,7 @@ fn plan_by_rules(
             && idx.expressions.is_empty()
             && idx.columns.len() == 1
             && let Some(&cidx) = idx.columns.first()
-            && has_sorted_keys(&schema.columns[cidx].data_type)
+            && has_sorted_column_keys(&schema.columns[cidx])
         {
             let idx_col = &schema.columns[cidx].name;
             if let Some((low, high)) = build_range_bounds(idx_col, &range_preds) {

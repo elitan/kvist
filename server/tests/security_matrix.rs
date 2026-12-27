@@ -618,3 +618,463 @@ async fn odd_names_are_data() {
     }
     srv.settle("odd names").await;
 }
+
+/// With `KVIST_ALLOW_OPEN_API=1` and zero API keys configured, cross-origin mutating requests to
+/// EVERY `/api/v1/*` endpoint and EVERY `/rpc/*` procedure must be rejected (`403`) even with no
+/// body and no CORS preflight (#269).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_mode_blocks_cross_origin_mutations_on_rest_and_rpc() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let srv = Server::start_with(|c| {
+        c.allow_open_api = true;
+        c.auth_required = false;
+    })
+    .await;
+    let alpha = srv.project("Alpha").await;
+    srv.branch(&alpha, "dev").await;
+
+    // Confirm zero API keys exist so open mode is truly active.
+    let key_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_keys")
+        .fetch_one(&*srv.db)
+        .await
+        .unwrap();
+    assert_eq!(key_count, 0);
+
+    let before = fingerprint(&srv).await;
+
+    let send_cross_origin = async |method: &str, uri: &str, origin: &str| {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "localhost:8080")
+            .header("origin", origin)
+            .body(Body::empty())
+            .unwrap();
+        let resp = srv.router.clone().oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    };
+
+    // 1. Every mutating REST endpoint from OpenAPI.
+    let mutating_rest: Vec<(String, String)> = endpoints(&srv, "alpha", "dev")
+        .await
+        .into_iter()
+        .filter(|(m, _)| !matches!(m.as_str(), "GET" | "HEAD" | "OPTIONS"))
+        .collect();
+    assert!(
+        mutating_rest.len() >= 15,
+        "expected >= 15 mutating REST endpoints, got {}",
+        mutating_rest.len()
+    );
+    for (method, path) in &mutating_rest {
+        let uri = format!("/api/v1{path}");
+        for origin in ["https://evil.example", "null"] {
+            let (status, body) = send_cross_origin(method, &uri, origin).await;
+            assert_eq!(
+                status, 403,
+                "open-mode CSRF must block {method} {uri} from Origin={origin:?}: {body}"
+            );
+        }
+    }
+
+    // 2. Every RPC procedure from the router (POST /rpc/* with empty body / no preflight).
+    let rpc_names = server::build().rpc_ref().names();
+    assert!(rpc_names.len() > 50, "{rpc_names:?}");
+    for name in &rpc_names {
+        let uri = format!("/rpc/{name}");
+        for origin in ["https://evil.example", "null"] {
+            let (status, body) = send_cross_origin("POST", &uri, origin).await;
+            assert_eq!(
+                status, 403,
+                "open-mode CSRF must block POST {uri} from Origin={origin:?}: {body}"
+            );
+        }
+    }
+
+    // Zero state changed despite hitting every mutating REST and RPC route.
+    assert_eq!(fingerprint(&srv).await, before);
+
+    // Positive control: same-origin requests are NOT blocked by CSRF.
+    let (rest_status, rest_body) = send_cross_origin(
+        "POST",
+        "/api/v1/projects/alpha/branches/main/snapshots",
+        "http://localhost:8080",
+    )
+    .await;
+    assert_eq!(
+        rest_status, 201,
+        "same-origin REST mutation should succeed: {rest_body}"
+    );
+    let req = Request::builder()
+        .method("POST")
+        .uri("/rpc/system.overview")
+        .header("host", "localhost:8080")
+        .header("origin", "http://localhost:8080")
+        .header("content-type", "application/json")
+        .body(Body::from("null"))
+        .unwrap();
+    let rpc_resp = srv.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(
+        rpc_resp.status().as_u16(),
+        200,
+        "same-origin RPC should succeed"
+    );
+
+    srv.settle("open-mode csrf").await;
+}
+
+/// Unique canary secrets (DB password, API key, S3 keys, webhook URL/secret, metrics token) must
+/// NEVER leak in HTTP error bodies, read-only endpoints, failed S3 ops, debug formatting, or PG
+/// wire error messages (#198).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canary_secrets_never_leak_in_http_or_pg_errors() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tokio_postgres::NoTls;
+    use tower::ServiceExt;
+
+    let s3_key_id = "CANARY_S3_ACCESS_ID_9f8e7d6c";
+    let s3_secret = "CANARY_S3_SECRET_KEY_4b3a2c1d";
+    let webhook_token = "CANARY_WEBHOOK_TOKEN_7e6d5c4b";
+    let webhook_url = format!("https://hooks.invalid/{webhook_token}");
+    let webhook_secret = "CANARY_WEBHOOK_HMAC_3a2b1c0d";
+    let metrics_tok = "CANARY_METRICS_TOKEN_8c7b6a5f";
+
+    let srv = Server::start_with(|c| {
+        c.s3_access_key_id = Some(s3_key_id.into());
+        c.s3_secret_access_key = Some(s3_secret.into());
+        c.alert_webhook_url = Some(webhook_url.clone());
+        c.alert_webhook_secret = Some(webhook_secret.into());
+        c.metrics_token = Some(metrics_tok.into());
+    })
+    .await;
+
+    let alpha = srv.project("Alpha").await;
+    // Extract the generated branch DB password from its connection URI.
+    let db_password = alpha
+        .uri
+        .split("://")
+        .nth(1)
+        .and_then(|s| s.split('@').next())
+        .and_then(|u| u.split(':').nth(1))
+        .expect("password in connection URI")
+        .to_string();
+    assert!(db_password.len() >= 12);
+
+    let admin_key = srv.key(json!({ "name": "canary-admin" })).await;
+    let read_key = srv
+        .key(json!({ "name": "canary-read", "role": "read" }))
+        .await;
+
+    let canaries: Vec<(&str, String)> = vec![
+        ("s3_access_key_id", s3_key_id.into()),
+        ("s3_secret_access_key", s3_secret.into()),
+        ("alert_webhook_url", webhook_url.clone()),
+        ("webhook_token", webhook_token.into()),
+        ("alert_webhook_secret", webhook_secret.into()),
+        ("metrics_token", metrics_tok.into()),
+        ("db_password", db_password.clone()),
+        ("admin_api_key", admin_key.clone()),
+        ("read_api_key", read_key.clone()),
+    ];
+
+    let assert_no_leak = |context: &str, text: &str| {
+        for (label, secret) in &canaries {
+            assert!(
+                !text.contains(secret.as_str()),
+                "canary secret `{label}` leaked in {context}: {text}"
+            );
+        }
+    };
+
+    // 1. Debug representation of KvistRuntimeConfig must never print secrets.
+    assert_no_leak(
+        "KvistRuntimeConfig::Debug",
+        &format!("{:?}", srv.state.config),
+    );
+
+    // 2. Public & read-only HTTP / RPC surfaces must never expose secrets.
+    for (method, path, key) in [
+        ("GET", "/health", ""),
+        ("GET", "/projects", &read_key),
+        ("GET", "/branches", &read_key),
+        ("GET", "/branches/main/connection", &read_key),
+        ("GET", "/nope", &read_key),
+        ("POST", "/branches/main/query", &read_key),
+    ] {
+        let body = (method == "POST").then(|| json!({ "sql": "SELECT 1 / 0" }));
+        let (_, out) = srv.rest(method, path, key, body.as_ref()).await;
+        assert_no_leak(&format!("{method} /api/v1{path}"), &out.to_string());
+    }
+
+    // 3. Invalid auth headers & malformed bodies must never reflect secrets.
+    for raw_auth in [
+        format!("Bearer {admin_key}x"),
+        format!("Bearer {read_key}x"),
+        format!("Bearer {metrics_tok}x"),
+    ] {
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/projects")
+            .header("authorization", &raw_auth)
+            .body(Body::empty())
+            .unwrap();
+        let resp = srv.router.clone().oneshot(req).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_no_leak("invalid auth response", &String::from_utf8_lossy(&bytes));
+    }
+
+    // 4. System overview & bad SQL via RPC.
+    let ov = srv.call("system.overview", json!(null)).await;
+    assert_no_leak("system.overview", &ov.to_string());
+    for bad_sql in [
+        "SELECT * FROM does_not_exist",
+        "SELECT 1 / 0",
+        "THIS IS NOT SQL",
+        "SHOW ALL",
+    ] {
+        let res = srv
+            .try_call(
+                "explorer.runSql",
+                json!({ "branchId": alpha.id, "sql": bad_sql }),
+            )
+            .await;
+        assert_no_leak(&format!("explorer.runSql({bad_sql})"), &format!("{res:?}"));
+    }
+
+    // 5. Failed S3 operations (closed loopback port -> immediate ECONNREFUSED) must never leak S3 credentials.
+    let closed_port = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    srv.call(
+        "backups.updatePolicy",
+        json!({
+            "projectId": alpha.project_id,
+            "pitrRetentionHours": 24,
+            "backupRetentionDays": 7,
+            "scheduleIntervalHours": 0,
+            "s3Enabled": true,
+            "s3Bucket": "canary-bucket",
+            "s3Region": "us-east-1",
+            "s3Endpoint": format!("http://127.0.0.1:{closed_port}"),
+            "s3Prefix": "kvist-test"
+        }),
+    )
+    .await;
+    let s3_test = srv
+        .try_call("backups.testS3", json!({ "projectId": alpha.project_id }))
+        .await;
+    assert!(
+        s3_test.is_err() || s3_test.as_ref().is_ok_and(|v| v["ok"] == json!(false)),
+        "expected S3 test against unreachable endpoint to fail: {s3_test:?}"
+    );
+    assert_no_leak("backups.testS3", &format!("{s3_test:?}"));
+
+    // 6. Failed PG wire connections & SQL errors through the proxy must never leak secrets.
+    let port = srv.state.config.proxy_port;
+    for bad_uri in [
+        format!(
+            "postgresql://postgres%40alpha%2Fmain:wrong-pw@127.0.0.1:{port}/postgres?sslmode=disable"
+        ),
+        format!(
+            "postgresql://postgres%40no-such-branch:wrong-pw@127.0.0.1:{port}/postgres?sslmode=disable"
+        ),
+        format!(
+            "postgresql://postgres%40alpha%2Fmain:{db_password}@127.0.0.1:{port}/postgres?sslmode=disable&options=-c%20bogus_param%3D1"
+        ),
+    ] {
+        let err = tokio_postgres::connect(&bad_uri, NoTls)
+            .await
+            .err()
+            .expect("expected PG connection failure");
+        assert_no_leak("PG connect error", &format!("{err} {err:?}"));
+    }
+    let pg = alpha.connect().await;
+    for bad_sql in ["SELECT 1/0", "SELECT * FROM nope", "BAD SYNTAX"] {
+        let err = pg.batch_execute(bad_sql).await.unwrap_err();
+        assert_no_leak(
+            &format!("PG query error ({bad_sql})"),
+            &format!("{err} {err:?}"),
+        );
+    }
+
+    srv.settle("canary secrets").await;
+}
+
+/// Unknown `/api/v1/*` routes must ALWAYS return JSON `404`, never the SPA fallback HTML (#181).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_api_v1_paths_always_return_json_404_never_spa_html() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let srv = Server::start().await;
+    srv.project("Alpha").await;
+    let open = srv.router_with(|c| c.allow_open_api = true);
+    let key = srv.key(json!({})).await;
+    let auth = format!("Bearer {key}");
+
+    for path in [
+        "/api/v1",
+        "/api/v1/",
+        "/api/v1/nope",
+        "/api/v1/does/not/exist",
+        "/api/v1/branches/main/unknown",
+        "/api/v1/projects/alpha/nope",
+    ] {
+        for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+            for (label, router, header) in [
+                ("with key", &srv.router, Some(auth.as_str())),
+                ("closed no key", &srv.router, None),
+                ("open mode", &open, None),
+            ] {
+                let mut req = Request::builder().method(method).uri(path);
+                if let Some(h) = header {
+                    req = req.header("authorization", h);
+                }
+                let resp = router
+                    .clone()
+                    .oneshot(req.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let status = resp.status().as_u16();
+                let ct = resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let body = String::from_utf8_lossy(&bytes);
+                let lower = body.to_ascii_lowercase();
+
+                assert_eq!(
+                    status, 404,
+                    "{label}: {method} {path} must return 404 (not SPA 200): status={status} body={body}"
+                );
+                assert!(
+                    ct.contains("application/json"),
+                    "{label}: {method} {path} must return JSON content-type, got {ct:?}"
+                );
+                assert!(
+                    !lower.contains("<!doctype")
+                        && !lower.contains("<html")
+                        && !lower.contains("<script"),
+                    "{label}: {method} {path} served HTML instead of JSON 404: {body}"
+                );
+                let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|e| {
+                    panic!("{label}: {method} {path} invalid JSON: {e}: {body}")
+                });
+                assert!(
+                    parsed["error"].is_string(),
+                    "{label}: {method} {path} missing error field: {parsed}"
+                );
+            }
+        }
+    }
+}
+
+/// Startup/auth failure responses from the PostgreSQL wire proxy must NOT reveal whether a branch
+/// or project exists (#208, #212).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_does_not_enumerate_branches_on_auth_failure() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio_postgres::NoTls;
+
+    let srv = Server::start().await;
+    let alpha = srv.project("Alpha").await;
+    srv.branch(&alpha, "secret-branch").await;
+    let port = srv.state.config.proxy_port;
+
+    // 1. Compare high-level `tokio_postgres` SCRAM failure across known vs nonexistent targets.
+    let probe_pg = async |user: &str| {
+        let encoded_user = user.replace('@', "%40").replace('/', "%2F");
+        let uri = format!(
+            "postgresql://{encoded_user}:definitely-wrong-pw@127.0.0.1:{port}/postgres?sslmode=disable"
+        );
+        let err = tokio_postgres::connect(&uri, NoTls)
+            .await
+            .err()
+            .expect("expected PG auth rejection");
+        let db = err.as_db_error().expect("expected PG ErrorResponse");
+        (
+            db.code().code().to_string(),
+            db.message().to_string(),
+            db.detail().map(str::to_string),
+            db.hint().map(str::to_string),
+        )
+    };
+
+    let existing_main = probe_pg("postgres@alpha/main").await;
+    let existing_branch = probe_pg("postgres@alpha/secret-branch").await;
+    let missing_branch = probe_pg("postgres@alpha/does-not-exist-999").await;
+    let missing_project = probe_pg("postgres@no-such-project-999/main").await;
+
+    assert_eq!(existing_main.0, "28P01");
+    assert_eq!(
+        existing_main, existing_branch,
+        "known branches should return identical auth failures"
+    );
+    assert_eq!(
+        existing_main, missing_branch,
+        "missing branch must be indistinguishable from known branch with wrong password"
+    );
+    assert_eq!(
+        existing_main, missing_project,
+        "missing project must be indistinguishable from known branch with wrong password"
+    );
+    for forbidden in [
+        "alpha",
+        "secret-branch",
+        "does-not-exist",
+        "no-such-project",
+        "not found",
+    ] {
+        assert!(
+            !missing_branch.1.to_ascii_lowercase().contains(forbidden)
+                && !missing_project.1.to_ascii_lowercase().contains(forbidden),
+            "auth error leaked `{forbidden}`: {missing_branch:?} / {missing_project:?}"
+        );
+    }
+
+    // 2. Compare raw wire initial challenge (StartupMessage -> first backend frame).
+    // Both existing and nonexistent branches MUST challenge with AuthenticationSASL (tag 'R', code 10, SCRAM-SHA-256).
+    let probe_initial_frame = async |user: &str| -> (u8, Vec<u8>) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut body = (3u32 << 16).to_be_bytes().to_vec();
+        body.extend_from_slice(format!("user\0{user}\0database\0postgres\0\0").as_bytes());
+        let len = (body.len() as u32 + 4).to_be_bytes();
+        stream.write_all(&len).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        let kind = stream.read_u8().await.unwrap();
+        let frame_len = stream.read_u32().await.unwrap() as usize;
+        let mut payload = vec![0u8; frame_len - 4];
+        stream.read_exact(&mut payload).await.unwrap();
+        (kind, payload)
+    };
+
+    let known_frame = probe_initial_frame("postgres@alpha/main").await;
+    let unknown_frame = probe_initial_frame("postgres@alpha/nonexistent-branch-xyz").await;
+    assert_eq!(
+        known_frame, unknown_frame,
+        "initial SASL auth challenge frame must be byte-for-byte identical for known vs unknown branches"
+    );
+    assert_eq!(known_frame.0, b'R');
+    assert_eq!(
+        i32::from_be_bytes(known_frame.1[..4].try_into().unwrap()),
+        10,
+        "expected AuthenticationSASL (10)"
+    );
+}

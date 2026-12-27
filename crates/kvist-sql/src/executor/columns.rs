@@ -200,7 +200,7 @@ pub(super) fn compute_generated<'a>(
 }
 
 /// The first built-in function in `expr` whose result can change, or depends on settings.
-pub(crate) fn find_mutable_call(expr: &Expr) -> Option<String> {
+pub fn find_mutable_call(expr: &Expr) -> Option<String> {
     if let Expr::Function { name, args, .. } = expr
         && is_builtin(name)
     {
@@ -224,6 +224,8 @@ pub(crate) fn find_mutable_call(expr: &Expr) -> Option<String> {
                 | "localtime"
                 | "localtimestamp"
                 | "timeofday"
+                | "txid_current"
+                | "pg_current_xact_id"
                 | "current_user"
                 | "session_user"
                 | "version"

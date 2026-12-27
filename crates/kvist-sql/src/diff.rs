@@ -369,6 +369,40 @@ impl CatalogPrefix {
     }
 }
 
+/// Catalog prefixes tracked by `branch_diff` and `schema_differs`.
+pub const CATALOG_DIFF_KINDS: &[(&[u8], &str)] = &[
+    (CatalogKind::Table.prefix(), CatalogKind::Table.label()),
+    (CatalogKind::View.prefix(), CatalogKind::View.label()),
+    (
+        CatalogKind::Function.prefix(),
+        CatalogKind::Function.label(),
+    ),
+    (CatalogKind::Enum.prefix(), CatalogKind::Enum.label()),
+    (
+        CatalogKind::Composite.prefix(),
+        CatalogKind::Composite.label(),
+    ),
+    (
+        CatalogKind::Sequence.prefix(),
+        CatalogKind::Sequence.label(),
+    ),
+    (CatalogKind::Schema.prefix(), CatalogKind::Schema.label()),
+    (
+        CatalogKind::Extension.prefix(),
+        CatalogKind::Extension.label(),
+    ),
+    (
+        CatalogKind::Database.prefix(),
+        CatalogKind::Database.label(),
+    ),
+];
+
+/// Catalog prefixes intentionally omitted from `branch_diff` (internal counters and sequence states).
+pub const CATALOG_DIFF_IGNORED: &[&[u8]] = &[
+    CatalogPrefix::Meta.prefix(),
+    CatalogPrefix::SeqCounter.prefix(),
+];
+
 /// Whether two commits differ in the definition of anything, in any database. Reads only the
 /// catalogs, so the cost does not depend on how far the commits or their rows are apart.
 pub fn schema_differs(store: &KvistStore, a: CommitId, b: CommitId) -> SqlResult<bool> {
