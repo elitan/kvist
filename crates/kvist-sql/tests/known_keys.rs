@@ -826,6 +826,175 @@ fn many_keys_still_scan() {
     }
 }
 
+/// `jobs` with 1,000 rows for each of four states and 20 more for another one, and `picks` with the
+/// ids of jobs. `n` has ties.
+fn jobs() -> KvistStore {
+    let st = store();
+    run(
+        &mut sess(&st),
+        "CREATE TABLE jobs (id INT PRIMARY KEY, state INT, n INT);
+         INSERT INTO jobs SELECT i, i % 4, i % 3 FROM generate_series(1, 4000) i;
+         INSERT INTO jobs SELECT i, 9, i % 3 FROM generate_series(4001, 4020) i;
+         CREATE INDEX ON jobs (state);
+         CREATE TABLE picks (k INT PRIMARY KEY, job INT, v INT);
+         INSERT INTO picks SELECT i, i, 0 FROM generate_series(1, 4020) i",
+    );
+    st
+}
+
+/// Does `sql` depend on a new row of `jobs` with that `state`, so did it read them all?
+fn reads_state(st: &KvistStore, sql: &str, state: u32) -> bool {
+    let mut s = sess(st);
+    run(&mut s, "CREATE TABLE IF NOT EXISTS written (id INT)");
+    run(&mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    run(&mut s, sql);
+    let mut other = sess(st);
+    run(
+        &mut other,
+        &format!("INSERT INTO jobs VALUES (7777, {state}, 1)"),
+    );
+    let res = code(&mut s, "INSERT INTO written VALUES (1); COMMIT");
+    run(&mut other, "DELETE FROM jobs WHERE id = 7777");
+    assert!(["ok", "40001"].contains(&res), "{res}: {sql}");
+    res != "ok"
+}
+
+/// An index on another column finds the rows as well, but far more of them.
+#[test]
+fn the_shorter_of_a_list_and_an_index_is_used() {
+    let st = jobs();
+    for subquery in [
+        "id IN (SELECT job FROM picks WHERE LIMITS)",
+        "id = ANY (SELECT job FROM picks WHERE LIMITS)",
+        "EXISTS (SELECT 1 FROM picks p WHERE p.job = jobs.id AND LIMITS)",
+    ] {
+        for (state, limits, reads_index) in [
+            ("state = 1", "k <= 9", false),
+            ("state IN (1, 2)", "k <= 9", false),
+            ("state < 2", "k <= 9", false),
+            // The list has about as many rows.
+            ("state = 1", "k <= 900", true),
+            // The index finds only a few.
+            ("state = 9", "k <= 9", true),
+        ] {
+            let wc = format!("{state} AND {}", subquery.replace("LIMITS", limits));
+            let new_state = if state == "state = 9" { 9 } else { 1 };
+            for sql in [
+                format!("SELECT * FROM jobs WHERE {wc}"),
+                format!("SELECT * FROM jobs WHERE {wc} ORDER BY n, id LIMIT 5"),
+                format!("UPDATE jobs SET n = 5 WHERE {wc}"),
+                format!("DELETE FROM jobs WHERE {wc}"),
+            ] {
+                assert_eq!(reads_state(&st, &sql, new_state), reads_index, "{sql}");
+            }
+        }
+    }
+}
+
+/// The index finds rows, but the other conditions leave none of them.
+#[test]
+fn a_subquery_that_costs_more_than_the_index_waits_for_a_row() {
+    let st = jobs();
+    let reads_picks = |sql: &str| {
+        let mut s = sess(&st);
+        run(&mut s, "CREATE TABLE IF NOT EXISTS written (id INT)");
+        run(&mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+        run(&mut s, sql);
+        let change = "UPDATE picks SET v = v + 1 WHERE k = 4000";
+        run(&mut sess(&st), change);
+        code(&mut s, "INSERT INTO written VALUES (1); COMMIT") != "ok"
+    };
+    for subquery in [
+        "id IN (SELECT job FROM picks)",
+        "EXISTS (SELECT 1 FROM picks p WHERE p.job = jobs.id AND v = 0)",
+    ] {
+        let sql = |n: u32| format!("SELECT * FROM jobs WHERE state = 1 AND n = {n} AND {subquery}");
+        assert!(!reads_picks(&sql(7)), "{}", sql(7));
+        assert!(reads_picks(&sql(1)), "{}", sql(1));
+    }
+}
+
+/// Whichever way finds the rows of a page, rows that tie have the same order on all pages.
+#[test]
+fn pages_of_a_list_and_an_index_fit_together() {
+    let st = jobs();
+    let mut s = sess(&st);
+    let ids = |s: &mut Session, sql: &str| outcome(s, sql).unwrap();
+    for state in ["state = 1", "state < 3", "state IN (0, 2)", "state >= 0"] {
+        for limits in ["k <= 9", "k <= 200", "k > 3900", "k > 0"] {
+            for subquery in [
+                format!("id IN (SELECT job FROM picks WHERE {limits})"),
+                format!("EXISTS (SELECT 1 FROM picks p WHERE p.job = jobs.id AND {limits})"),
+            ] {
+                for order in ["n", "n DESC", "n, id DESC"] {
+                    let sql = |state: &str, page: &str| {
+                        format!(
+                            "SELECT id, n FROM jobs WHERE {state} AND {subquery} ORDER BY {order} {page}"
+                        )
+                    };
+                    let all = ids(&mut s, &sql(state, ""));
+                    let slow = ids(&mut s, &sql(&format!("COALESCE({state}, false)"), ""));
+                    let sorted = |rows: &str| {
+                        let mut rows: Vec<String> = rows.lines().map(Into::into).collect();
+                        rows.sort();
+                        rows
+                    };
+                    assert_eq!(sorted(&all), sorted(&slow), "{}", sql(state, ""));
+                    let pages: String = (0..4)
+                        .map(|i| ids(&mut s, &sql(state, &format!("LIMIT 7 OFFSET {}", i * 7))))
+                        .collect();
+                    let first = ids(&mut s, &sql(state, "LIMIT 28"));
+                    assert_eq!(pages, first, "{}", sql(state, "LIMIT 7"));
+                }
+            }
+        }
+    }
+}
+
+/// The index that finds the rows also has them in the order of the page. The keys do not.
+#[test]
+fn keys_keep_the_order_that_an_index_gives() {
+    let st = jobs();
+    let mut s = sess(&st);
+    // Not in the order of the ids, and each value about ten times for a state.
+    run(
+        &mut s,
+        "ALTER TABLE jobs ADD COLUMN at INT; UPDATE jobs SET at = id * 7919 % 101;
+         CREATE INDEX ON jobs (state, at)",
+    );
+    for limits in ["k <= 9", "k <= 200", "k > 3700", "k % 5 = 0", "k > 0"] {
+        for subquery in [
+            format!("EXISTS (SELECT 1 FROM picks p WHERE p.job = jobs.id AND {limits})"),
+            format!("id IN (SELECT job FROM picks WHERE {limits})"),
+        ] {
+            for order in ["at DESC", "at", "at DESC, id", "at, id DESC"] {
+                let sql = |state: &str, page: &str| {
+                    format!(
+                        "SELECT id, at FROM jobs WHERE {state} AND {subquery} ORDER BY {order} {page}"
+                    )
+                };
+                let all = outcome(&mut s, &sql("state = 1", "")).unwrap();
+                // Without the index. Rows that tie are in the order of the table.
+                let slow = outcome(&mut s, &sql("state + 0 = 1", "")).unwrap();
+                assert_eq!(all, slow, "{}", sql("state = 1", ""));
+                for (limit, offset) in [(20, 0), (20, 20), (7, 3)] {
+                    let page = format!("LIMIT {limit} OFFSET {offset}");
+                    let got = outcome(&mut s, &sql("state = 1", &page)).unwrap();
+                    let want: String = (all.lines().skip(offset).take(limit))
+                        .map(|r| format!("{r}\n"))
+                        .collect();
+                    assert_eq!(got, want, "{}", sql("state = 1", &page));
+                }
+            }
+        }
+    }
+    let page = "SELECT id FROM jobs WHERE state = 1 AND EXISTS (SELECT 1 FROM picks p
+                WHERE p.job = jobs.id AND k <= 9) ORDER BY at DESC LIMIT 20";
+    drop(s);
+    run(&mut sess(&st), "ALTER TABLE jobs DROP COLUMN n");
+    assert!(!reads_state(&st, page, 1), "the keys are not used");
+}
+
 /// With several key columns, only the pairs that the other table has are looked up, not every first
 /// value with every second one.
 #[test]

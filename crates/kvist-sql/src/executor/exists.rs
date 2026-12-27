@@ -76,6 +76,21 @@ pub(super) struct EarlyCost {
     pub unknown: u64,
 }
 
+impl EarlyCost {
+    /// How many steps the subquery may take, and how many rows its scans on several cores may go
+    /// through, if it has this `rough_cost`. `None` if it should not run.
+    fn steps(self, cost: Option<u64>) -> Option<(u64, u64)> {
+        match cost {
+            Some(cost) if cost <= self.known => {
+                Some((self.known * SCANNED_ROWS_PER_LOOKUP, u64::MAX))
+            }
+            Some(_) => None,
+            None if self.unknown == 0 => None,
+            None => Some((self.unknown, self.unknown * SCANNED_ROWS_PER_STEP)),
+        }
+    }
+}
+
 /// The rows that a subquery found, but for those with a NULL. For each column, whether its keys are
 /// floats.
 type KeySet = (Vec<bool>, Arc<HashSet<GroupKey>>);
@@ -238,14 +253,9 @@ impl Session {
             if !helps(&parts.keys) || !self.is_read_only_with_views(sq)? {
                 return Ok(None);
             }
-            let steps = match self.rough_cost(&parts.query, params, ctes)? {
-                Some(cost) if cost <= max.known => (max.known * SCANNED_ROWS_PER_LOOKUP, u64::MAX),
-                Some(_) => return Ok(None),
-                None => (max.unknown, max.unknown * SCANNED_ROWS_PER_STEP),
-            };
-            if steps.0 == 0 {
+            let Some(steps) = max.steps(self.rough_cost(&parts.query, params, ctes)?) else {
                 return Ok(None);
-            }
+            };
             self.hash_exists(parts, steps, &env, ctes)
         };
         let hashed = match run() {
@@ -257,6 +267,33 @@ impl Session {
             self.set_exists_state(sq, Exists::Hashed(Arc::clone(hashed)));
         }
         Ok(hashed)
+    }
+
+    /// [`Self::run_subquery_early`], but `None` if that costs more than `max`.
+    pub(super) fn run_subquery_within(
+        &self,
+        sq: &Query,
+        max: EarlyCost,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Option<Arc<QueryResult>>> {
+        if let Some(known) = self.known_result(sq) {
+            return Ok(Some(known));
+        }
+        let (steps, scanned) = match self.rough_cost(sq, params, ctes) {
+            Ok(cost) => match max.steps(cost) {
+                Some(limits) => limits,
+                None => return Ok(None),
+            },
+            // If a row needs it, that one reports this.
+            Err(e) => return self.if_retry_may_help(e).map(|()| None),
+        };
+        let result = with_budget(steps, scanned, || self.run_subquery_early(sq, params, ctes))?;
+        if result.is_none() {
+            // It may only have been too long for this.
+            self.forget_early_error(sq);
+        }
+        Ok(result)
     }
 
     /// Is it plain to see that `sq` without the outer row reads all of its only table, and that this
