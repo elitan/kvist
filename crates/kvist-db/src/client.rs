@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
-use kvist_core::{KvistError, Result, naming::quote_pg_ident, validate_identifier};
+use kvist_core::{KvistError, PgError, Result, naming::quote_pg_ident, validate_identifier};
 use kvist_sql::ast::Statement;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -503,9 +503,11 @@ async fn execute_sql_on(
             .map_err(|_| KvistError::Postgres(format!("query timed out after {timeout_ms}ms")))?
             .map_err(|e| match e.code() {
                 Some(&SqlState::READ_ONLY_SQL_TRANSACTION) => {
-                    KvistError::ReadOnly(format_pg_error(&e))
+                    KvistError::ReadOnly(Box::new(pg_error(&e)))
                 }
-                _ => KvistError::Postgres(format_pg_error(&e)),
+                Some(_) => KvistError::Sql(Box::new(pg_error(&e))),
+                // Not from the database.
+                None => KvistError::Postgres(e.to_string()),
             })?;
     result.duration_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(result)
@@ -910,17 +912,19 @@ pub async fn delete_database(
 }
 
 pub(crate) fn format_pg_error(err: &tokio_postgres::Error) -> String {
-    if let Some(db) = err.as_db_error() {
-        let mut msg = db.message().to_string();
-        if let Some(detail) = db.detail() {
-            msg.push_str(&format!(" ({detail})"));
-        }
-        if let Some(hint) = db.hint() {
-            msg.push_str(&format!(" — hint: {hint}"));
-        }
-        return msg;
+    pg_error(err).to_string()
+}
+
+fn pg_error(err: &tokio_postgres::Error) -> PgError {
+    match err.as_db_error() {
+        Some(db) => PgError {
+            code: Some(db.code().code().to_string()),
+            message: db.message().to_string(),
+            detail: db.detail().map(Into::into),
+            hint: db.hint().map(Into::into),
+        },
+        None => err.to_string().into(),
     }
-    err.to_string()
 }
 
 #[cfg(test)]

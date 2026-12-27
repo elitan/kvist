@@ -616,7 +616,7 @@ async fn run_query(
         confirm_protected_write: Some(body.confirm_protected_write),
         as_of_commit: body.as_of_commit,
     };
-    let out = run_sql_inner(&state, input, &caller.actor, read_only).await?;
+    let out = run_sql_inner(&state, input, &caller.actor, read_only).await??;
     Ok(Json(out).into_response())
 }
 

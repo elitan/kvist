@@ -174,7 +174,7 @@ curl -X POST http://localhost:3000/api/v1/branches/pr-42/query \
 
 The answer is `{"result": {"columns": [...], "rows": [...], ...}}`, with at most 5,000 rows or 10 MB. A query can take 30 seconds. Add `asOfCommit` to read the past. Writing to a protected branch needs `"confirmProtectedWrite": true`.
 
-Every branch path also exists as `/api/v1/projects/{slug}/branches/{branch}`. The short form uses the project of the key, or else the first one. Add `?project=` to choose another, or `"project"` to the body when you create a branch. `GET /api/v1/branches` lists the branches of all projects unless you choose one. Errors are `{"error": "..."}` with a matching status code.
+Every branch path also exists as `/api/v1/projects/{slug}/branches/{branch}`. The short form uses the project of the key, or else the first one. Add `?project=` to choose another, or `"project"` to the body when you create a branch. `GET /api/v1/branches` lists the branches of all projects unless you choose one. Errors are `{"error": "..."}` with a matching status code. If your SQL failed when it ran, there is also `postgres` with the `code`, `message`, `detail` and `hint` of PostgreSQL.
 
 You can also [use the `kvistdb` command](branching.md#manage-a-full-server) instead of calling the API yourself.
 

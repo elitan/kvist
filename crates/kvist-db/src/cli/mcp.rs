@@ -4,11 +4,18 @@
 //! of a local server, and whatever is protected on a remote one) can be read and copied, but not
 //! changed or deleted.
 
-use std::io::{BufRead, Read, Write};
+mod inspect;
+mod limit;
 
+use std::io::{BufRead, Read, Write};
+use std::time::Duration;
+
+use kvist_core::naming::branch_slug;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+
+use limit::{BUDGET, MAX_TEXT, cost, cut, diff_reply, fit, query_reply};
 
 use super::{Backend, Branch, parse_ttl};
 use crate::{DiffOptions, MAX_SAMPLES};
@@ -27,11 +34,16 @@ const INVALID_REQUEST: i32 = -32600;
 const METHOD_NOT_FOUND: i32 = -32601;
 const INVALID_PARAMS: i32 = -32602;
 
+/// The branch of `try_sql` is deleted when it is done, and after this time if that did not happen.
+const TRY_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Some clients cut this off after 512 characters.
 const INSTRUCTIONS: &str = "\
-Kvist is a Postgres-compatible database that branches instantly. A branch is a full copy of the \
-data that you can change or break without affecting any other branch. Do not experiment on `main`: \
-create a branch with a `ttl`, work there with `query_sql` or its connection string, check the \
-result with `branch_diff`, and delete the branch when you are done.";
+Kvist is a PostgreSQL-compatible database with instant branches: full copies that you can change \
+without affecting any other. `main` is read-only here. Find tables, columns and keys with \
+`inspect_schema`. Test a write or migration with `try_sql`: it runs on a throwaway branch and \
+returns the diff. For work in several steps, use `create_branch` with a `ttl`, run `query_sql` on \
+it, check it with `branch_diff`, then use `delete_branch`.";
 
 pub struct McpServer {
     backend: Box<dyn Backend>,
@@ -79,6 +91,21 @@ struct DiffArgs {
     branch: String,
     base: Option<String>,
     samples: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectArgs {
+    branch: String,
+    table: Option<String>,
+    search: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TryArgs {
+    sql: String,
+    from: Option<String>,
 }
 
 struct RpcError {
@@ -206,6 +233,41 @@ fn tools() -> Value {
             "Get one branch, with its connection string unless it is protected.",
             &[("name*", "string", "Branch to look up")],
             true,
+            false,
+        ),
+        tool(
+            "inspect_schema",
+            "Inspect schema",
+            "Without table: list tables, views, enums and functions. With table: its columns, keys, constraints, indexes, triggers, enum labels, and the foreign keys from and to it.",
+            &[
+                ("branch*", "string", "Branch to look at"),
+                (
+                    "table",
+                    "string",
+                    "Table or view to describe: name or schema.name. Default schema: public"
+                ),
+                (
+                    "search",
+                    "string",
+                    "List only what has this text in its name or schema. Not with table"
+                ),
+            ],
+            true,
+            false,
+        ),
+        tool(
+            "try_sql",
+            "Try SQL",
+            "Run SQL on a throwaway copy of a branch and see what it would do: its result or error, every changed definition, and the changed rows of each table. The copy is then deleted, so nothing is kept, also after a COMMIT. A transaction that is left open is rolled back.",
+            &[
+                ("sql*", "string", "One or more SQL statements"),
+                (
+                    "from",
+                    "string",
+                    "Branch to copy. Default: main. The copy is called <from>-try-..., so if your API key only allows some names, use a branch of your own"
+                ),
+            ],
+            false,
             false,
         ),
         tool(
@@ -368,15 +430,19 @@ impl McpServer {
                 }
                 // The agent can read and act on these errors, unlike protocol errors.
                 Ok(match self.call(&name, arguments) {
-                    Ok(value) => json!({
-                        "content": [{ "type": "text", "text": value.to_string() }],
-                        "structuredContent": value,
-                        "isError": false,
-                    }),
-                    Err(message) => json!({
-                        "content": [{ "type": "text", "text": message }],
+                    Err(Value::String(message)) => json!({
+                        "content": [{ "type": "text", "text": cut(message, MAX_TEXT) }],
                         "isError": true,
                     }),
+                    result => {
+                        let is_error = result.is_err();
+                        let value = result.unwrap_or_else(|e| e);
+                        json!({
+                            "content": [{ "type": "text", "text": value.to_string() }],
+                            "structuredContent": value,
+                            "isError": is_error,
+                        })
+                    }
                 })
             }
             _ => Err(RpcError::new(
@@ -398,12 +464,80 @@ impl McpServer {
         Ok(branch)
     }
 
-    fn call(&self, tool: &str, arguments: Value) -> Result<Value, String> {
+    /// Run SQL on a copy of `from`, and tell what it changed.
+    fn try_sql(&self, sql: &str, from: Option<&str>) -> Result<Value, Value> {
+        let backend = self.backend.as_ref();
+        if sql.trim().is_empty() {
+            return Err("sql is empty".into());
+        }
+        // A key that is limited to a prefix may use this name if it may create `from`.
+        let slug = branch_slug(from.unwrap_or("main")).map_err(|e| e.to_string())?;
+        let start = &slug[..slug.len().min(50)];
+        let name = format!("{start}-try-{:08x}", rand::random::<u32>());
+        let branch = backend
+            .create(&name, from, None, Some(TRY_TTL))
+            .inspect_err(|_| {
+                // It can exist all the same, for example if only the answer got lost.
+                let _ = backend.delete(&name, None);
+            })?;
+        // From here on, nothing may return before the branch is deleted.
+        let before = backend.diff(&branch.name, from, Some(0));
+        let ran = backend.query(&branch.name, sql, false);
+        let diff = backend.diff(&branch.name, from, None);
+        let deleted = backend.delete(&branch.name, Some(&branch.id));
+
+        let mut reply = json!({});
+        if let Err(e) = deleted {
+            let e = cut(e, MAX_TEXT / 4);
+            let left = json!({ "name": branch.name, "expires_at": branch.expires_at, "error": e });
+            reply["not_deleted"] = left;
+        }
+        // Writes to `from` in the meantime look like changes of this SQL.
+        if let (Ok(before), Ok(diff)) = (&before, &diff)
+            && (!before.identical || before.base_commit != diff.base_commit)
+        {
+            reply["from_changed"] = json!(format!(
+                "{} was changed by others in the meantime. The diff has these changes too, the other way around.",
+                diff.base
+            ));
+        }
+        let failed = ran.is_err();
+        match ran {
+            Ok(result) => reply["result"] = query_reply(result, DEFAULT_ROWS, BUDGET / 2),
+            Err(mut e) => {
+                e.message = cut(e.message, MAX_TEXT / 4);
+                e.detail = e.detail.map(|text| cut(text, MAX_TEXT / 4));
+                e.hint = e.hint.map(|text| cut(text, MAX_TEXT / 4));
+                reply["error"] = json!(e);
+            }
+        }
+        match diff {
+            // What was committed before the error.
+            Ok(diff) if !failed || !diff.identical => {
+                let hint = "Not everything is shown. Try fewer statements at a time, or run them on a branch of your own to look closer.";
+                let mut diff = diff_reply(diff, BUDGET.saturating_sub(cost(&reply)), hint);
+                // Of a branch that is gone.
+                for key in ["branch", "branchCommit", "baseCommit"] {
+                    diff.as_object_mut().and_then(|fields| fields.remove(key));
+                }
+                reply["diff"] = diff;
+            }
+            Err(e) => reply["diff_error"] = json!(cut(e, MAX_TEXT / 4)),
+            _ => {}
+        }
+        if failed { Err(reply) } else { Ok(reply) }
+    }
+
+    /// An error is a message, or an object for `structuredContent`.
+    fn call(&self, tool: &str, arguments: Value) -> Result<Value, Value> {
         let backend = self.backend.as_ref();
         match tool {
             "list_branches" => {
                 let NoArgs {} = args(arguments)?;
-                Ok(json!({ "branches": backend.list()? }))
+                let mut reply = json!({ "branches": backend.list()? });
+                let hint = "Not all branches are shown. Look up others by name with branch_info.";
+                fit(&mut reply, BUDGET, hint);
+                Ok(reply)
             }
             "create_branch" => {
                 let a: CreateArgs = args(arguments)?;
@@ -435,7 +569,7 @@ impl McpServer {
                 let a: QueryArgs = args(arguments)?;
                 let max_rows = a.max_rows.unwrap_or(DEFAULT_ROWS);
                 if !(1..=MAX_ROWS).contains(&max_rows) {
-                    return Err(format!("max_rows must be from 1 to {MAX_ROWS}"));
+                    return Err(format!("max_rows must be from 1 to {MAX_ROWS}").into());
                 }
                 let branch = backend.info(&a.branch)?;
                 let read_only = a.read_only || branch.protected;
@@ -449,28 +583,34 @@ impl McpServer {
                             branch.name
                         )
                     };
-                    return Err(format!("this SQL is not a plain read, and {why}"));
+                    return Err(format!("this SQL is not a plain read, and {why}").into());
                 }
-                let mut result = backend.query(&branch.name, &a.sql, read_only)?;
-                let truncated = result.truncated || result.rows.len() > max_rows;
-                result.rows.truncate(max_rows);
-                Ok(json!({
-                    "columns": result.columns,
-                    "rows": result.rows,
-                    "rowCount": result.row_count,
-                    "truncated": truncated,
-                    "command": result.command,
-                }))
+                let result = backend
+                    .query(&branch.name, &a.sql, read_only)
+                    .map_err(String::from)?;
+                Ok(query_reply(result, max_rows, BUDGET))
+            }
+            "inspect_schema" => {
+                let a: InspectArgs = args(arguments)?;
+                Ok(match (&a.table, &a.search) {
+                    (Some(_), Some(_)) => return Err("use either table or search".into()),
+                    (Some(table), None) => inspect::describe(backend, &a.branch, table)?,
+                    (None, search) => {
+                        inspect::list(backend, &a.branch, search.as_deref().unwrap_or_default())?
+                    }
+                })
+            }
+            "try_sql" => {
+                let a: TryArgs = args(arguments)?;
+                self.try_sql(&a.sql, a.from.as_deref())
             }
             "branch_diff" => {
                 let a: DiffArgs = args(arguments)?;
-                Ok(json!(backend.diff(
-                    &a.branch,
-                    a.base.as_deref(),
-                    a.samples
-                )?))
+                let diff = backend.diff(&a.branch, a.base.as_deref(), a.samples)?;
+                let hint = "Not everything is shown. Look closer at the branch with query_sql and inspect_schema.";
+                Ok(diff_reply(diff, BUDGET, hint))
             }
-            _ => Err(format!("unknown tool: {tool}")),
+            _ => Err(format!("unknown tool: {tool}").into()),
         }
     }
 }
@@ -509,8 +649,11 @@ fn answer(id: Value, result: Result<Value, RpcError>) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::super::Local;
     use super::*;
+    use crate::{BranchDiff, PgError, WireQueryResult};
 
     fn server() -> McpServer {
         // No server runs here, so tools fail but the protocol works.
@@ -560,6 +703,193 @@ mod tests {
                 { "jsonrpc": "2.0", "id": 2, "result": {} },
             ])
         );
+    }
+
+    #[test]
+    fn instructions_are_short() {
+        let hello = ask(json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize" })).unwrap();
+        let text = hello["result"]["instructions"].as_str().unwrap();
+        assert!(text.len() <= 512, "{} bytes", text.len());
+        let list = ask(json!({ "jsonrpc": "2.0", "id": 0, "method": "tools/list" })).unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        for name in text.split('`').skip(1).step_by(2) {
+            let is_tool = tools.iter().any(|t| t["name"] == name);
+            assert!(is_tool || ["main", "ttl"].contains(&name), "{name}");
+        }
+    }
+
+    /// A server where some calls fail, and where others may write to `main`.
+    #[derive(Clone, Default)]
+    struct Fake {
+        fails: Vec<&'static str>,
+        main_moves: bool,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Fake {
+        fn call(&self, name: &str, what: &str) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("{name} {what}"));
+            match self.fails.contains(&name) {
+                true => Err(format!("{name} failed")),
+                false => Ok(()),
+            }
+        }
+
+        /// The names of the calls that `try_sql` made, and its answer.
+        fn try_sql(self) -> (Vec<String>, Value) {
+            let calls = Arc::clone(&self.calls);
+            let params = json!({ "name": "try_sql", "arguments": { "sql": "DELETE FROM t" } });
+            let call =
+                json!({ "jsonrpc": "2.0", "id": 0, "method": "tools/call", "params": params });
+            let answer = McpServer::new(Box::new(self)).handle(call.to_string().as_bytes());
+            let calls = calls.lock().unwrap().clone();
+            (calls, answer.unwrap()["result"].take())
+        }
+    }
+
+    impl Backend for Fake {
+        fn find(&self, _: &str) -> Result<Option<Branch>, String> {
+            unreachable!()
+        }
+        fn list(&self) -> Result<Vec<Branch>, String> {
+            unreachable!()
+        }
+        fn create(
+            &self,
+            name: &str,
+            from: Option<&str>,
+            at: Option<&str>,
+            ttl: Option<Duration>,
+        ) -> Result<Branch, String> {
+            assert_eq!((from, at), (None, None));
+            // Without a time limit it would stay if this process is killed.
+            let ttl = ttl.unwrap().as_secs();
+            assert!((300..=600).contains(&ttl), "{ttl}");
+            assert!(name.starts_with("main-try-"), "{name}");
+            self.call("create", "")?;
+            Ok(Branch {
+                name: name.into(),
+                id: "7".into(),
+                parent: None,
+                created_at: String::new(),
+                expires_at: Some("soon".into()),
+                protected: false,
+                url: None,
+            })
+        }
+        fn set_ttl(&self, _: &str, _: Duration) -> Result<Branch, String> {
+            unreachable!()
+        }
+        fn url(&self, _: &str) -> Result<String, String> {
+            unreachable!()
+        }
+        fn reset(&self, _: &str, _: Option<&str>) -> Result<Branch, String> {
+            unreachable!()
+        }
+        fn delete(&self, name: &str, id: Option<&str>) -> Result<(), String> {
+            assert!(name.starts_with("main-try-"), "{name}");
+            self.call("delete", id.unwrap_or_default())
+        }
+        fn diff(
+            &self,
+            name: &str,
+            _: Option<&str>,
+            _: Option<usize>,
+        ) -> Result<BranchDiff, String> {
+            self.call("diff", "")?;
+            let commits = self.calls.lock().unwrap().len() as u64;
+            Ok(BranchDiff {
+                branch: name.into(),
+                base: "main".into(),
+                branch_commit: 1,
+                base_commit: if self.main_moves { commits } else { 1 },
+                identical: true,
+                truncated: false,
+                schema: Vec::new(),
+                tables: Vec::new(),
+            })
+        }
+        fn query(&self, name: &str, _: &str, read_only: bool) -> Result<WireQueryResult, PgError> {
+            assert!(name.starts_with("main-try-") && !read_only, "{name}");
+            self.call("query", "").map_err(|message| PgError {
+                code: Some("23505".into()),
+                message,
+                ..PgError::default()
+            })?;
+            Ok(WireQueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                row_count: 3,
+                truncated: false,
+                command: "3 rows affected".into(),
+                duration_ms: 0.0,
+            })
+        }
+    }
+
+    #[test]
+    fn try_sql_always_deletes_its_branch() {
+        let fails = |fails: &[&'static str]| Fake {
+            fails: fails.to_vec(),
+            ..Fake::default()
+        };
+        let all = ["create ", "diff ", "query ", "diff ", "delete 7"];
+        let (calls, good) = fails(&[]).try_sql();
+        assert_eq!(calls, all);
+        assert_eq!(good["isError"], false);
+        let value = &good["structuredContent"];
+        assert_eq!(value["result"]["rowCount"], 3);
+        assert_eq!(
+            value["diff"],
+            json!({
+                "base": "main", "identical": true, "schema": [], "tables": [], "truncated": false,
+            })
+        );
+        assert_eq!(value.as_object().unwrap().len(), 2);
+
+        let (calls, bad) = fails(&["query"]).try_sql();
+        assert_eq!(calls, all);
+        assert_eq!(bad["isError"], true);
+        let error = json!({ "code": "23505", "message": "query failed" });
+        assert_eq!(bad["structuredContent"], json!({ "error": error }));
+        let text = bad["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text).unwrap(),
+            bad["structuredContent"]
+        );
+
+        // A branch that is left does not hide what happened, and a diff that fails neither.
+        let (calls, both) = fails(&["query", "diff", "delete"]).try_sql();
+        assert_eq!(calls, all);
+        assert_eq!(both["structuredContent"]["error"], error);
+        assert_eq!(both["structuredContent"]["diff_error"], "diff failed");
+        let left = &both["structuredContent"]["not_deleted"];
+        assert_eq!(
+            (&left["error"], &left["expires_at"]),
+            (&json!("delete failed"), &json!("soon"))
+        );
+        let (calls, no_diff) = fails(&["diff"]).try_sql();
+        assert_eq!(calls, all);
+        assert_eq!(no_diff["isError"], false);
+        assert_eq!(no_diff["structuredContent"]["diff_error"], "diff failed");
+        assert_eq!(no_diff["structuredContent"]["result"]["rowCount"], 3);
+
+        let (calls, none) = fails(&["create"]).try_sql();
+        assert_eq!(calls, ["create ", "delete "]);
+        assert_eq!(none["content"][0]["text"], "create failed");
+    }
+
+    #[test]
+    fn try_sql_tells_about_writes_of_others() {
+        let fake = Fake {
+            main_moves: true,
+            ..Fake::default()
+        };
+        let (_, answer) = fake.try_sql();
+        let note = answer["structuredContent"]["from_changed"]
+            .as_str()
+            .unwrap();
+        assert!(note.starts_with("main was changed by others"), "{note}");
     }
 
     #[test]

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{Backend, Branch, rfc3339, without_secrets};
 use crate::http;
-use crate::{BranchDiff, WireQueryResult};
+use crate::{BranchDiff, PgError, WireQueryResult};
 
 /// Longer than the server's own limit for a query.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -31,6 +31,8 @@ struct Failure {
     /// `None` when there was no answer.
     status: Option<u16>,
     message: String,
+    /// Why SQL failed. Older servers only send the message.
+    postgres: Option<Box<PgError>>,
 }
 
 impl From<Failure> for String {
@@ -196,23 +198,29 @@ impl Remote {
         .map_err(|e| Failure {
             status: None,
             message: format!("cannot reach the Kvist server at {}: {e}", self.authority),
+            postgres: None,
         })?;
         let fail = |message: String| Failure {
             status: Some(status),
             message,
+            postgres: None,
         };
         if !(200..300).contains(&status) {
-            let reason = serde_json::from_slice::<Value>(&answer)
-                .ok()
-                .and_then(|v| v["error"].as_str().map(str::to_string));
-            return Err(fail(reason.unwrap_or_else(|| match status {
+            let mut body: Value = serde_json::from_slice(&answer).unwrap_or_default();
+            let reason = body["error"].as_str().map(str::to_string);
+            let postgres = body.get_mut("postgres").map(Value::take);
+            let failure = fail(reason.unwrap_or_else(|| match status {
                 // Not followed: the key would go to a server the user did not name.
                 300..400 => format!(
                     "{} answered with a redirect (HTTP {status}). Use the address it redirects to.",
                     self.authority
                 ),
                 _ => format!("{} answered HTTP {status}", self.authority),
-            })));
+            }));
+            return Err(Failure {
+                postgres: postgres.and_then(|v| serde_json::from_value(v).ok()),
+                ..failure
+            });
         }
         serde_json::from_slice(&answer).map_err(|e| {
             fail(format!(
@@ -344,10 +352,12 @@ impl Backend for Remote {
         Ok(self.call("GET", &path, None)?)
     }
 
-    fn query(&self, name: &str, sql: &str, read_only: bool) -> Result<WireQueryResult, String> {
+    fn query(&self, name: &str, sql: &str, read_only: bool) -> Result<WireQueryResult, PgError> {
         let body = json!({ "sql": sql, "readOnly": read_only });
-        let reply: QueryReply = self.call("POST", &self.one(name, "/query"), Some(body))?;
-        Ok(reply.result)
+        match self.call::<QueryReply>("POST", &self.one(name, "/query"), Some(body)) {
+            Ok(reply) => Ok(reply.result),
+            Err(f) => Err(f.postgres.map_or_else(|| f.message.into(), |e| *e)),
+        }
     }
 }
 

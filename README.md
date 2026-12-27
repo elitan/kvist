@@ -181,7 +181,7 @@ Never connect to the `main` database branch. For each task:
 
 ### Give agents tools instead
 
-`kvistdb mcp` is an [MCP](https://modelcontextprotocol.io) server with tools to create, query, compare, reset and delete branches. Agents can read and copy `main` with it, but not change it. For Claude Code:
+`kvistdb mcp` is an [MCP](https://modelcontextprotocol.io) server with tools to look at a schema, try out SQL, and create, query, compare, reset and delete branches. Agents can read and copy `main` with it, but not change it. For Claude Code:
 
 ```sh
 claude mcp add kvist -- kvistdb mcp

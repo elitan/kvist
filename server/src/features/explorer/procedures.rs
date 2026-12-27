@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use kvist_core::KvistError;
+use kvist_core::{KvistError, PgError};
 use kvist_db::{
     execute_sql_at_commit, get_table_rows, is_mutating_sql, list_databases, list_schemas,
     list_tables, redact_sql,
@@ -91,17 +91,19 @@ pub async fn rows(ctx: Ctx<AppState>, input: ExplorerRowsInput) -> RpcResult<Exp
 
 pub async fn run_sql(ctx: Ctx<AppState>, input: RunSqlInput) -> RpcResult<RunSqlOutput> {
     let actor = require_auth(&ctx).await?;
-    run_sql_inner(&ctx.state, input, &actor, false).await
+    let result = run_sql_inner(&ctx.state, input, &actor, false).await?;
+    result.map_err(RpcError::bad_request)
 }
 
 /// With `read_only`, SQL that looks like a read must not change anything through a view either. The
 /// caller has refused all other SQL. The same goes for a protected branch without a confirmation.
+/// The inner error is that of the SQL itself.
 pub async fn run_sql_inner(
     state: &AppState,
     input: RunSqlInput,
     actor: &str,
     read_only: bool,
-) -> RpcResult<RunSqlOutput> {
+) -> RpcResult<Result<RunSqlOutput, PgError>> {
     let sql = input.sql.trim();
     ensure!(!sql.is_empty(), "SQL query cannot be empty");
     ensure!(sql.len() <= 200_000, "SQL query is too large");
@@ -134,7 +136,7 @@ pub async fn run_sql_inner(
         .map_err(map_kvist_err)?;
     let db = input.database.as_deref().unwrap_or("postgres");
 
-    let result = execute_sql_at_commit(
+    let result = match execute_sql_at_commit(
         &ep.backend,
         db,
         ep.password.as_deref(),
@@ -144,10 +146,14 @@ pub async fn run_sql_inner(
         Duration::from_secs(30),
     )
     .await
-    .map_err(|e| match e {
-        KvistError::ReadOnly(_) if unconfirmed && !read_only => needs_confirmation(),
-        e => map_kvist_err(e),
-    })?;
+    {
+        Ok(result) => result,
+        Err(KvistError::ReadOnly(_)) if unconfirmed && !read_only => {
+            return Err(needs_confirmation());
+        }
+        Err(KvistError::Sql(e) | KvistError::ReadOnly(e)) => return Ok(Err(*e)),
+        Err(e) => return Err(map_kvist_err(e)),
+    };
     if mutating {
         state.realtime.invalidate("explorer");
     }
@@ -164,5 +170,5 @@ pub async fn run_sql_inner(
         )
         .await;
     }
-    Ok(RunSqlOutput { result })
+    Ok(Ok(RunSqlOutput { result }))
 }
