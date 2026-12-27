@@ -26,7 +26,7 @@ pub(crate) const SCANNED_ROWS_PER_LOOKUP: u64 = 4;
 /// query depend on fewer rows.
 pub(crate) const FEW_LOOKUPS: u64 = 16;
 /// Limit for combinations of several values of one column with several of another, for the memory
-/// they take. One value does not add any, however long the other list is.
+/// they take. One value does not add any, however long the other list is, nor do known rows.
 const MAX_COMBINATIONS: usize = 100_000;
 /// Usually, no more pending writes than this are counted in a range.
 pub(crate) const FEW_PENDING_WRITES: usize = 256;
@@ -79,7 +79,8 @@ pub(crate) struct KnownRows {
 }
 
 impl KnownRows {
-    /// `None` if a value may equal one with another key.
+    /// Leaves out columns with a value that may equal one with another key. `None` if there are no
+    /// others.
     pub fn new(
         schema: &TableSchema,
         columns: Vec<usize>,
@@ -87,27 +88,36 @@ impl KnownRows {
         interrupt: &Interrupt,
     ) -> SqlResult<Option<Self>> {
         let mut known = Vec::new();
+        let mut has_keys = vec![true; columns.len()];
         'rows: for row in rows {
             interrupt.tick()?;
             let mut keys = Vec::with_capacity(columns.len());
-            for (v, &c) in row.into_iter().zip(&columns) {
+            for (i, (v, &c)) in row.into_iter().zip(&columns).enumerate() {
                 if v.is_null() {
                     // `= NULL` is never true.
                     continue 'rows;
                 }
+                let mut key = Vec::new();
                 match equal_value(v, &schema.columns[c].data_type) {
-                    Equal::Unknown => return Ok(None),
+                    Equal::Unknown => has_keys[i] = false,
                     Equal::None => continue 'rows,
-                    Equal::One(v) => {
-                        let mut key = Vec::new();
-                        encode_sort_key(&[v], &mut key);
-                        keys.push(key);
-                    }
+                    Equal::One(v) => encode_sort_key(&[v], &mut key),
                 }
+                keys.push(key);
             }
             known.push(keys);
         }
-        Ok(Some(Self {
+        if has_keys.contains(&false) {
+            for keys in &mut known {
+                interrupt.tick()?;
+                let mut has_key = has_keys.iter();
+                keys.retain(|_| has_key.next() == Some(&true));
+            }
+        }
+        let columns: Vec<usize> = (columns.into_iter().zip(has_keys))
+            .filter_map(|(c, has_key)| has_key.then_some(c))
+            .collect();
+        Ok((!columns.is_empty()).then_some(Self {
             columns,
             rows: known,
         }))
@@ -148,6 +158,14 @@ pub(crate) fn is_in_lookup_key(schema: &TableSchema, column: usize) -> bool {
 pub(crate) fn starts_lookup_key(schema: &TableSchema, column: usize) -> bool {
     has_one_key_per_value(&schema.columns[column].data_type)
         && lookup_keys(schema).any(|(_, columns)| columns.first() == Some(&column))
+}
+
+/// Those of `columns` that belong to the same key, for each key with several of them.
+pub(crate) fn columns_of_one_key(schema: &TableSchema, columns: &[usize]) -> BTreeSet<Vec<usize>> {
+    lookup_keys(schema)
+        .map(|(_, key)| (columns.iter().copied().filter(|c| key.contains(c))).collect())
+        .filter(|shared: &Vec<usize>| shared.len() > 1)
+        .collect()
 }
 
 /// The cheapest key for the conditions in `filter`. `None` if `other` is cheaper.
@@ -378,8 +396,8 @@ fn cheapest_key(
             if combinations > keys.len() && combinations as u64 > FEW_LOOKUPS {
                 // Reading more rows for each of fewer keys may be cheaper.
                 consider(&keys, matched)?;
-                if combinations as u64 > limit || keys.len() > 1 && combinations > MAX_COMBINATIONS
-                {
+                let max = MAX_COMBINATIONS.max(rows.len());
+                if combinations as u64 > limit || keys.len() > 1 && combinations > max {
                     keys.clear();
                     matched = 0;
                     break;
@@ -552,7 +570,7 @@ fn collect_conditions<'a>(
 }
 
 /// The rows that `a = 1 AND b = 2 OR a = 3 AND b = 4` allows, which is also `(a, b) IN (..)`. Only
-/// the columns that every part compares with a constant.
+/// the columns of keys that every part compares with a constant.
 fn known_rows(
     planning: &Planning<'_>,
     schema: &TableSchema,
@@ -564,6 +582,9 @@ fn known_rows(
     if alternatives.len() < 2 {
         return Ok(None);
     }
+    let is_in_key: Vec<bool> = (0..schema.columns.len())
+        .map(|c| is_in_lookup_key(schema, c))
+        .collect();
     let mut columns: Option<Vec<usize>> = None;
     let mut rows = Vec::with_capacity(alternatives.len());
     for alternative in alternatives {
@@ -572,6 +593,7 @@ fn known_rows(
         split(alternative, BinaryOp::And, &mut parts);
         let equal: Vec<(usize, &Expr)> = (parts.into_iter())
             .filter_map(|part| equal_constant(part, schema, alias))
+            .filter(|(column, _)| is_in_key[*column])
             .collect();
         let has = |c: usize| equal.iter().any(|(e, _)| *e == c);
         match &mut columns {

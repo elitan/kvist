@@ -4,7 +4,7 @@
 use super::first_table::{and, max_lookup_cost};
 use super::joined_table::{same_kind, uses_left};
 use super::*;
-use crate::key_lookup::{KnownRows, SCANNED_ROWS_PER_LOOKUP, is_in_lookup_key};
+use crate::key_lookup::{KnownRows, SCANNED_ROWS_PER_LOOKUP, columns_of_one_key, is_in_lookup_key};
 
 /// Rows of other tables, like those of `FROM` or `USING`.
 pub(super) struct OtherRows<'a> {
@@ -19,8 +19,8 @@ pub(super) struct OtherRows<'a> {
 pub(super) struct KnownValues {
     /// A condition for each column.
     pub lists: Vec<Expr>,
-    /// The values that several columns have together. Few of all combinations may be there.
-    pub rows: Option<KnownRows>,
+    /// The values that several columns of a key have together. Few of all combinations may be there.
+    pub rows: Vec<KnownRows>,
 }
 
 impl Session {
@@ -263,24 +263,29 @@ impl Session {
                     && same_kind(&others.types[other], &table.columns[column].data_type)
             })
             .collect();
-        let (mut combinations, mut too_many) = (1usize, false);
+        equal.sort_unstable();
+        // How many values a column has.
+        let mut counts = HashMap::new();
         for &(column, other) in &equal {
             let values = others.rows.iter().map(|r| &r[other]);
-            let Some(list) = self.value_list((table, qual), column, values, max)? else {
-                too_many = true;
-                continue;
-            };
-            if let Expr::InList { list, .. } = &list {
-                combinations = combinations.saturating_mul(list.len());
+            let list = self.value_list((table, qual), column, values, max)?;
+            if let Some(Expr::InList { list, .. }) = &list {
+                counts.entry(column).or_insert(list.len() as u64);
             }
-            known.lists.push(list);
+            known.lists.extend(list);
         }
-        equal.sort_unstable();
         equal.dedup_by_key(|(column, _)| *column);
-        if equal.len() > 1 && !too_many {
+        // A column with too many values has too many together with others, too.
+        equal.retain(|(column, _)| counts.contains_key(column));
+        let columns: Vec<usize> = equal.iter().map(|(column, _)| *column).collect();
+        for columns in columns_of_one_key(table, &columns) {
+            let combinations = (columns.iter()).fold(1, |n: u64, c| n.saturating_mul(counts[c]));
             // The lists are enough if every combination is there.
-            let max = max.min((combinations as u64).saturating_sub(1));
-            known.rows = self.value_rows(table, others.rows, &equal, max)?;
+            let max = max.min(combinations.saturating_sub(1));
+            let mut equal = equal.clone();
+            equal.retain(|(column, _)| columns.contains(column));
+            let rows = self.value_rows(table, others.rows, &equal, max)?;
+            known.rows.extend(rows);
         }
         Ok(known)
     }

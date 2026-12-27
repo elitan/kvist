@@ -699,11 +699,13 @@ fn composite_keys_use_every_known_column() {
     let mut s = sess(&st);
     run(
         &mut s,
-        "CREATE TABLE m (org INT, u INT, r TEXT, v INT, PRIMARY KEY (org, u));
+        "CREATE TABLE m (org INT, u INT, r TEXT, v INT, score FLOAT8, zero FLOAT8,
+                         PRIMARY KEY (org, u));
+         CREATE INDEX m_zero ON m (zero);
          CREATE INDEX m_org ON m (org);
          CREATE INDEX m_r ON m (r);
          CREATE INDEX m_org_v ON m (org, v);
-         INSERT INTO m SELECT i % 2, i, 'r' || i % 3, i FROM generate_series(1, 6000) i",
+         INSERT INTO m SELECT i % 2, i, 'r' || i % 3, i, i, 0 FROM generate_series(1, 6000) i",
     );
     let mut plan = |cond: &str| {
         let plan = q(&mut s, &format!("EXPLAIN SELECT * FROM m WHERE {cond}"));
@@ -761,6 +763,17 @@ fn composite_keys_use_every_known_column() {
         (
             "org IN (0, 1) AND (u, r) IN ((5, 'r2'), (6, 'r0'))",
             "PRIMARY KEY (org, u; keys=4)",
+            "5;6",
+        ),
+        // Zero has several keys. That only matters for a key with that column.
+        (
+            "(org, u, score) IN ((1, 5, 0.0), (0, 6, 6))",
+            "PRIMARY KEY (org, u; keys=2)",
+            "6",
+        ),
+        (
+            "(org, u, zero) IN ((1, 5, 0.0), (0, 6, 0))",
+            "PRIMARY KEY (org, u; keys=2)",
             "5;6",
         ),
         // Not the first index that has the column, but the one that finds the fewest rows.
@@ -1150,4 +1163,84 @@ fn joins_on_several_columns_find_what_a_scan_finds() {
         }
     }
     assert!(with_rows > 75, "only {with_rows} joins had rows");
+}
+
+/// Two transactions that each read the same pairs and change one of them can't both commit. Rows
+/// with another combination of the values do not matter.
+#[test]
+fn serializable_pairs_conflict_on_these_pairs_only() {
+    let setup = "CREATE TABLE p (a INT, b INT, v INT, PRIMARY KEY (a, b));
+         INSERT INTO p SELECT i / 100, i % 100, 0 FROM generate_series(0, 4999) i;
+         CREATE TABLE l (a INT, b INT); INSERT INTO l VALUES (1, 5), (2, 6), (99, 1);
+         CREATE TABLE log (id INT PRIMARY KEY)";
+    for read in [
+        "SELECT sum(v) FROM p WHERE (a, b) IN ((1, 5), (2, 6), (99, 1))",
+        "SELECT sum(p.v) FROM l JOIN p ON p.a = l.a AND p.b = l.b",
+        "UPDATE p SET v = 5 FROM l WHERE p.a = l.a AND p.b = l.b AND p.v = 7",
+    ] {
+        for (change, want) in [
+            ("UPDATE p SET v = 1 WHERE a = 2 AND b = 6", "40001"),
+            // This one was missing.
+            ("INSERT INTO p VALUES (99, 1, 1)", "40001"),
+            ("UPDATE p SET v = 1 WHERE a = 1 AND b = 6", "ok"),
+            ("INSERT INTO p VALUES (99, 5, 1)", "ok"),
+        ] {
+            let st = store();
+            let (mut s, mut other) = (sess(&st), sess(&st));
+            run(&mut s, setup);
+            for s in [&mut s, &mut other] {
+                run(s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+                run(s, read);
+            }
+            run(&mut other, &format!("{change}; COMMIT"));
+            let mine = "UPDATE p SET v = 1 WHERE a = 1 AND b = 5; COMMIT";
+            assert_eq!(code(&mut s, mine), want, "{read}; {change}");
+        }
+    }
+}
+
+#[test]
+fn pairs_for_update_lock_these_rows_only() {
+    let st = store();
+    let (mut s, mut other) = (sess(&st), sess(&st));
+    run(
+        &mut s,
+        "CREATE TABLE p (a INT, b INT, v INT, PRIMARY KEY (a, b));
+         INSERT INTO p SELECT i / 100, i % 100, i FROM generate_series(0, 4999) i;
+         CREATE TABLE l (a INT, b INT); INSERT INTO l VALUES (1, 5), (2, 6)",
+    );
+    for sql in [
+        "SELECT v FROM p WHERE (a, b) IN ((2, 6), (1, 5)) ORDER BY v FOR UPDATE",
+        "SELECT v FROM l JOIN p ON p.a = l.a AND p.b = l.b ORDER BY v FOR UPDATE OF p",
+    ] {
+        run(&mut s, "BEGIN");
+        assert_eq!(q(&mut s, sql), "105;206", "{sql}");
+        for (a, b, want) in [(1, 5, "55P03"), (2, 6, "55P03"), (1, 6, "ok"), (2, 5, "ok")] {
+            let one = format!("SELECT v FROM p WHERE a = {a} AND b = {b} FOR UPDATE NOWAIT");
+            assert_eq!(code(&mut other, &one), want, "{sql}; {one}");
+        }
+        run(&mut s, "ROLLBACK");
+    }
+}
+
+/// More pairs than a lookup may have combinations of separate lists.
+#[test]
+fn many_pairs_are_still_looked_up() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE p (a INT, b INT, PRIMARY KEY (a, b));
+         INSERT INTO p SELECT i / 1000, i % 1000 FROM generate_series(0, 499999) i;
+         CREATE TABLE l (a INT, b INT);
+         INSERT INTO l SELECT i % 500, i * 7 % 1000 FROM generate_series(1, 110000) i",
+    );
+    let want = q(
+        &mut s,
+        "SELECT count(DISTINCT (i % 500) * 1000 + i * 7 % 1000) FROM generate_series(1, 110000) i",
+    );
+    let sql = "UPDATE p SET a = p.a FROM l WHERE p.a = l.a AND p.b = l.b";
+    assert_eq!(
+        s.execute_sql(sql).unwrap()[0].rows_affected.to_string(),
+        want
+    );
 }
