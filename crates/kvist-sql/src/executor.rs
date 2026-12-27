@@ -5465,12 +5465,13 @@ impl Session {
         let (limit, offset) = self.limit_and_offset(query, params, ctes)?;
         let mut inner = query.clone();
         inner.locking = None;
-        // Rows skipped by `OFFSET` are locked as well. With `SKIP LOCKED`, the limit counts only rows
-        // that could be locked.
+        // Rows skipped by `OFFSET` are locked as well.
         let wanted = limit.map(|l| l.saturating_add(offset));
+        // With `SKIP LOCKED`, the limit counts only rows that could be locked. So read more if some
+        // could not, or all at once if reading again may differ.
+        let in_steps = skip && tables.len() == 1 && reads_same_rows_again(query);
+        let mut max_rows = wanted.filter(|_| !skip || in_steps);
         inner.offset = None;
-        inner.limit = (wanted.filter(|_| !skip))
-            .map(|w| Expr::Literal(Value::Int64(i64::try_from(w).unwrap_or(i64::MAX))));
         if let SetExpr::Select(sel) = &mut inner.body {
             for (qual, _, key) in &tables {
                 for c in key {
@@ -5483,18 +5484,39 @@ impl Session {
         }
         let outer_needs_ctid = self.needs_ctid.get();
         let needs_ctid = outer_needs_ctid || tables.iter().any(|(_, t, _)| t.has_implicit_rowid());
-        self.needs_ctid.set(needs_ctid);
-        let res = self.exec_query_body(&inner, params, ctes, None);
-        self.needs_ctid.set(outer_needs_ctid);
-        let mut res = res?;
         let extra: usize = tables.iter().map(|(.., key)| key.len()).sum();
+        let mut read = || -> SqlResult<(QueryResult, bool)> {
+            inner.limit =
+                max_rows.map(|n| Expr::Literal(Value::Int64(i64::try_from(n).unwrap_or(i64::MAX))));
+            self.needs_ctid.set(needs_ctid);
+            let res = self.exec_query_body(&inner, params, ctes, None);
+            self.needs_ctid.set(outer_needs_ctid);
+            let res = res?;
+            let may_have_more = in_steps && max_rows.is_some_and(|n| res.rows.len() >= n);
+            // With so many locked, reading all at once is faster than another step.
+            max_rows = (max_rows.map(|n| n.saturating_mul(4).max(16))).filter(|n| *n <= 4096);
+            Ok((res, may_have_more))
+        };
+        let (mut res, mut may_have_more) = read()?;
         let width = res.columns.len() - extra;
         res.columns.truncate(width);
 
         let locker = self.locker();
         let mut locked = BTreeSet::new();
         let mut rows = Vec::new();
-        'rows: for mut row in std::mem::take(&mut res.rows) {
+        let mut found = std::mem::take(&mut res.rows).into_iter();
+        // The rows that were locked or skipped, if more may be read.
+        let mut tried: HashSet<Vec<u8>> = HashSet::new();
+        'rows: loop {
+            let Some(mut row) = found.next() else {
+                if !may_have_more || wanted.is_some_and(|w| rows.len() >= w) {
+                    break;
+                }
+                let more;
+                (more, may_have_more) = read()?;
+                found = more.rows.into_iter();
+                continue;
+            };
             if wanted.is_some_and(|w| rows.len() >= w) {
                 break;
             }
@@ -5515,6 +5537,9 @@ impl Session {
                     encode_row_key(table.id, &vals)
                 };
                 let key = self.scope_physical_key(&key);
+                if in_steps && !tried.insert(key.clone()) {
+                    continue 'rows;
+                }
                 if !self.holds_lock(&key) && !guards.contains_key(&key) {
                     let guard = match locking.wait {
                         LockWaitPolicy::Wait => Some(locker.lock(&key)?),
@@ -11705,6 +11730,25 @@ fn contains_subquery(expr: &Expr) -> bool {
 fn query_may_write(q: &Query) -> bool {
     q.with.iter().any(|c| !matches!(c.body, CteBody::Query(_)))
         || !Statement::Query(q.clone()).is_read_only()
+}
+
+/// Does `query` with a higher limit give the same rows again, each of them once, and then others? Not
+/// known for joins.
+fn reads_same_rows_again(query: &Query) -> bool {
+    let SetExpr::Select(sel) = &query.body else {
+        return false;
+    };
+    let is_table = |f: &TableFactor| matches!(f, TableFactor::Table { .. });
+    let is_fixed = |e: &Expr| !contains_volatile(e) && !contains_srf(e);
+    sel.from.len() == 1
+        && is_table(&sel.from[0])
+        && sel.joins.is_empty()
+        && sel.where_clause.iter().all(is_fixed)
+        && query.order_by.iter().all(|o| is_fixed(&o.expr))
+        && (sel.projection.iter()).all(|item| match item {
+            SelectItem::Expr { expr, .. } => is_fixed(expr),
+            _ => true,
+        })
 }
 
 /// Whether evaluating `expr` again for the same row may give another result.
