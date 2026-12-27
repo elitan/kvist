@@ -3,12 +3,13 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use kvist_core::KvistError;
 use kvist_core::naming::normalize_slug;
 use serde::de::DeserializeOwned;
 
 use super::{Backend, Branch, rfc3339};
 use crate::admin::{BranchCommand, BranchDetails, BranchEntry, send_command};
-use crate::{BranchDiff, WireQueryResult, check_syntax, execute_sql_url, is_mutating_sql};
+use crate::{BranchDiff, PgError, WireQueryResult, check_syntax, execute_sql_url, is_mutating_sql};
 
 const MAIN: &str = "main";
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -138,10 +139,10 @@ impl Backend for Local {
         })
     }
 
-    fn query(&self, name: &str, sql: &str, read_only: bool) -> Result<WireQueryResult, String> {
+    fn query(&self, name: &str, sql: &str, read_only: bool) -> Result<WireQueryResult, PgError> {
         if read_only && is_mutating_sql(sql) {
             check_syntax(sql).map_err(|e| e.to_string())?;
-            return Err("this SQL is not a plain read".into());
+            return Err("this SQL is not a plain read".to_string().into());
         }
         let url = self.url(name)?;
         tokio::runtime::Builder::new_current_thread()
@@ -149,6 +150,9 @@ impl Backend for Local {
             .build()
             .map_err(|e| e.to_string())?
             .block_on(execute_sql_url(&url, sql, read_only, QUERY_TIMEOUT))
-            .map_err(|e| e.to_string())
+            .map_err(|e| match e {
+                KvistError::Sql(e) | KvistError::ReadOnly(e) => *e,
+                e => e.to_string().into(),
+            })
     }
 }

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use kvist_db::cli::mcp::McpServer;
 use kvist_db::cli::{Backend, Branch};
-use kvist_db::{BranchDiff, WireQueryResult};
+use kvist_db::{BranchDiff, PgError, WireQueryResult};
 use serde_json::{Value, json};
 
 mod common;
@@ -585,7 +585,7 @@ impl Backend for Fake {
     fn diff(&self, _: &str, _: Option<&str>, _: Option<usize>) -> Result<BranchDiff, String> {
         Err("no\nschema \"here\"".into())
     }
-    fn query(&self, name: &str, sql: &str, read_only: bool) -> Result<WireQueryResult, String> {
+    fn query(&self, name: &str, sql: &str, read_only: bool) -> Result<WireQueryResult, PgError> {
         if name == "main" {
             assert!(read_only, "{sql}");
         }
@@ -653,6 +653,9 @@ fn mcp_answers_every_mangled_message() {
             json!({ "branch": "main", "sql": "DELETE FROM t" }),
         ),
         call("branch_diff", json!({ "branch": "a", "samples": 1 })),
+        call("inspect_schema", json!({ "branch": "main", "table": "t" })),
+        call("inspect_schema", json!({ "branch": "main", "search": "'" })),
+        call("try_sql", json!({ "sql": "DELETE FROM t", "from": "main" })),
         json!([{ "jsonrpc": "2.0", "id": 1, "method": "ping" }, 5]),
     ]
     .map(|m| m.to_string().into_bytes());

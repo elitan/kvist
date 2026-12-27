@@ -5,7 +5,7 @@ pub mod naming;
 pub mod traits;
 pub mod types;
 
-pub use error::{KvistError, Result};
+pub use error::{KvistError, PgError, Result};
 pub use naming::{
     build_proxy_connection_url, normalize_slug, parse_branch_route, validate_identifier,
 };

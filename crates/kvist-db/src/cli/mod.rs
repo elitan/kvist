@@ -29,7 +29,7 @@ pub use local::Local;
 pub use remote::Remote;
 pub use sync::SyncOptions;
 
-use crate::{BranchDiff, Change, RowSample, WireQueryResult};
+use crate::{BranchDiff, Change, PgError, RowSample, WireQueryResult};
 
 /// Which server to manage.
 #[derive(Clone)]
@@ -158,7 +158,7 @@ pub trait Backend: Send {
         samples: Option<usize>,
     ) -> Result<BranchDiff, String>;
     /// Run SQL. With `read_only`, refuse anything but plain reads.
-    fn query(&self, name: &str, sql: &str, read_only: bool) -> Result<WireQueryResult, String>;
+    fn query(&self, name: &str, sql: &str, read_only: bool) -> Result<WireQueryResult, PgError>;
 
     fn info(&self, name: &str) -> Result<Branch, String> {
         self.find(name)?

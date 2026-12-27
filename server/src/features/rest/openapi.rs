@@ -54,7 +54,22 @@ fn body(fields: &[(&str, Value, &str)]) -> Value {
 
 fn schemas() -> Value {
     json!({
-        "Error": object(&[("error", "string")]),
+        "Error": {
+            "type": "object",
+            "properties": { "error": ty("string"), "postgres": ty("PostgresError") },
+            "required": ["error"],
+        },
+        "PostgresError": {
+            "type": "object",
+            "description": "The parts of the error, if the SQL failed when it ran.",
+            "properties": {
+                "code": ty("string"),
+                "message": ty("string"),
+                "detail": ty("string"),
+                "hint": ty("string"),
+            },
+            "required": ["message"],
+        },
         "Project": {
             "type": "object",
             "properties": {

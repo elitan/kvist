@@ -7,7 +7,8 @@ pub fn map_kvist_err(err: KvistError) -> RpcError {
         KvistError::InvalidInput(msg) => RpcError::bad_request(msg),
         KvistError::NotFound(msg) => RpcError::not_found(msg),
         KvistError::AlreadyExists(msg) | KvistError::Conflict(msg) => RpcError::conflict(msg),
-        KvistError::Postgres(msg) | KvistError::ReadOnly(msg) => RpcError::bad_request(msg),
+        KvistError::Sql(err) | KvistError::ReadOnly(err) => RpcError::bad_request(*err),
+        KvistError::Postgres(msg) => RpcError::bad_request(msg),
         other => RpcError::internal(other),
     }
 }

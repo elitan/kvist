@@ -103,6 +103,8 @@ Add `--json` to `import` or any `branch` command to get JSON. Errors are printed
 | `list_branches` | List all branches and when they expire |
 | `create_branch` | Create a branch, also from the past (`at`) or with a time limit (`ttl`) |
 | `branch_info` | Show one branch and its connection string |
+| `inspect_schema` | List tables, views, enums and functions, with `search` for a part of a name. Or show all about one `table` and its foreign keys in both directions |
+| `try_sql` | Run SQL on a throwaway copy of `from` (default: `main`) and show the result or error, and what it changed. The copy is then deleted |
 | `query_sql` | Run SQL, with `read_only` if nothing may change. Returns 100 rows, or up to 1,000 with `max_rows` |
 | `branch_diff` | Show the definitions that a branch changed, and how many rows, with some `samples` |
 | `reset_branch` | Make a branch a fresh copy again |
@@ -111,6 +113,8 @@ Add `--json` to `import` or any `branch` command to get JSON. Errors are printed
 ```json
 { "mcpServers": { "kvist": { "command": "kvistdb", "args": ["mcp"] } } }
 ```
+
+Answers are at most about 32 KB. Longer ones have `"truncated": true`, the total counts, and a hint on how to get the rest.
 
 They don't change, reset or delete `main`, or protected branches on a full server, and don't give out their connection strings.
 

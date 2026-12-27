@@ -25,6 +25,7 @@ pub use client::{
     sha256_path, sha256_path_unless, verify_backup_sha256, verify_backup_sha256_unless,
 };
 pub use embed::KvistDb;
+pub use kvist_core::PgError;
 pub use kvist_sql::{
     BranchDiff, Change, DataType, DiffOptions, MAX_SAMPLES, QueryResult, RowSample, SchemaChange,
     Session, SqlError, SqlResult, TableDiff, Value,

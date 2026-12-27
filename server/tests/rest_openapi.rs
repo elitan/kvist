@@ -521,6 +521,10 @@ async fn roles_limit_what_a_key_can_do() {
     // A `write` key can work with branches, but not change protection or projects.
     s.call("POST", &query, w, sql("CREATE TABLE x (id INT)"), OK)
         .await;
+    let taken = sql("CREATE TABLE x (id INT)");
+    let error = s.call("POST", &query, w, taken, BAD_REQUEST).await;
+    assert_eq!(error["postgres"]["code"], "42P07");
+    assert_eq!(error["postgres"]["message"], error["error"]);
     let read_only = Some(json!({ "sql": "DROP TABLE x", "readOnly": true }));
     s.call("POST", &query, w, read_only, BAD_REQUEST).await;
     let ttl = Some(json!({ "ttlHours": 1 }));

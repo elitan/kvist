@@ -238,6 +238,31 @@ async fn cli_and_mcp_drive_a_remote_server() {
         .await;
     assert_eq!(rows.unwrap()["rows"], json!([["1"]]));
 
+    // The other tools work as on a local server.
+    let table = cli.tool("inspect_schema", json!({ "branch": "main", "table": "t" }));
+    let table = table.await.unwrap();
+    assert_eq!(table["columns"][0]["name"], "id");
+    assert_eq!(table["constraints"][0]["definition"], "PRIMARY KEY (id)");
+    let found = cli.tool("inspect_schema", json!({ "branch": "main", "search": "T" }));
+    assert_eq!(found.await.unwrap()["tables"], json!(["t"]));
+    let sql = "INSERT INTO t VALUES (2) RETURNING id";
+    let tried = cli.tool("try_sql", json!({ "sql": sql })).await.unwrap();
+    assert_eq!(tried["result"]["rows"], json!([["2"]]));
+    assert_eq!(tried["diff"]["tables"][0]["added"], 1);
+    assert!(tried.get("from_changed").is_none());
+    let sql = "INSERT INTO t VALUES (1)";
+    let error = cli.tool("try_sql", json!({ "sql": sql, "from": "Agent-1" }));
+    let error: Value = serde_json::from_str(&error.await.unwrap_err()).unwrap();
+    assert_eq!(
+        error,
+        json!({ "error": {
+            "code": "23505",
+            "message": "duplicate key value violates unique constraint \"t_pkey\"",
+            "detail": "Key (id)=(1) already exists.",
+        }})
+    );
+    assert_eq!(cli.text(&["list"]).await, "main\nagent-1");
+
     // The server decides what a key may do.
     let reader = login(json!({ "role": "read" })).await;
     assert_eq!(reader.text(&["list"]).await, "main\nagent-1");
@@ -251,6 +276,13 @@ async fn cli_and_mcp_drive_a_remote_server() {
     let scoped = login(json!({ "role": "write", "branchPrefix": "agent-" })).await;
     assert_eq!(scoped.text(&["list"]).await, "agent-1");
     scoped.fails(&["create", "x"], "outside the scope").await;
+    // The throwaway branch has the name of the branch it copies in front.
+    let sql = "DELETE FROM t";
+    let tried = scoped.tool("try_sql", json!({ "sql": sql, "from": "agent-1" }));
+    assert_eq!(tried.await.unwrap()["diff"]["tables"][0]["removed"], 1);
+    let refused = scoped.tool("try_sql", json!({ "sql": sql })).await;
+    assert!(refused.unwrap_err().contains("outside the scope"));
+    assert_eq!(cli.text(&["list"]).await, "main\nagent-1");
     assert_eq!(scoped.text(&["delete", "agent-1"]).await, "Deleted agent-1");
 
     kvistdb.shutdown_all().await;

@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
-use kvist_core::KvistError;
+use kvist_core::{KvistError, PgError};
 use northstack::{ErrorCode, RpcError};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -26,6 +26,7 @@ use crate::security::{Principal, authenticate_rest};
 pub struct RestError {
     status: StatusCode,
     message: String,
+    postgres: Option<Box<PgError>>,
 }
 
 pub type RestResult<T = Response> = Result<T, RestError>;
@@ -35,6 +36,7 @@ impl RestError {
         Self {
             status,
             message: message.into(),
+            postgres: None,
         }
     }
 
@@ -45,7 +47,11 @@ impl RestError {
 
 impl IntoResponse for RestError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "error": self.message }))).into_response()
+        let mut body = json!({ "error": self.message });
+        if let Some(e) = self.postgres {
+            body["postgres"] = json!(e);
+        }
+        (self.status, Json(body)).into_response()
     }
 }
 
@@ -66,6 +72,16 @@ impl From<RpcError> for RestError {
 impl From<KvistError> for RestError {
     fn from(err: KvistError) -> Self {
         map_kvist_err(err).into()
+    }
+}
+
+/// The SQL of the caller failed when it ran.
+impl From<PgError> for RestError {
+    fn from(err: PgError) -> Self {
+        Self {
+            postgres: Some(Box::new(err.clone())),
+            ..Self::bad_request(err)
+        }
     }
 }
 

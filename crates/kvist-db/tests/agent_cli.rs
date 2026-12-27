@@ -394,7 +394,7 @@ async fn mcp_tools_work_on_branches_and_protect_main() {
             .as_array()
             .unwrap()
             .len(),
-        7
+        9
     );
 
     let agent = mcp
@@ -468,6 +468,356 @@ async fn mcp_tools_work_on_branches_and_protect_main() {
     // The server stops when the client goes away.
     drop(mcp.child.stdin.take());
     assert!(mcp.child.wait().unwrap().success());
+}
+
+#[test]
+fn mcp_inspects_a_schema() {
+    let srv = Server::start("mcp-inspect", &[]);
+    let mut mcp = Mcp::start(&srv);
+    srv.branch(&["create", "dev"]);
+    let mut schema = String::from(
+        r#"CREATE SCHEMA billing;
+        CREATE TYPE mood AS ENUM ('sad', 'ok', 'it''s "fine"');
+        ALTER TYPE mood ADD VALUE 'so-so' BEFORE 'ok';
+        CREATE TYPE billing.status AS ENUM ('open', 'paid');
+        CREATE TYPE addr AS (street TEXT, zip VARCHAR(10));
+        CREATE TABLE users (
+            id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            email VARCHAR(200) NOT NULL UNIQUE,
+            moods mood[] DEFAULT '{ok}',
+            home addr,
+            age INT CHECK (age > 0),
+            low TEXT GENERATED ALWAYS AS (lower(email)) STORED,
+            gone_at TIMESTAMPTZ
+        );
+        CREATE INDEX users_live ON users (lower(email)) INCLUDE (age) WHERE gone_at IS NULL;
+        CREATE INDEX users_moods ON users USING gin (moods);
+        CREATE TABLE billing.users (id INT PRIMARY KEY, s billing.status);
+        CREATE TABLE billing.invoice (
+            a INT, b INT, user_id BIGINT REFERENCES users(id) ON DELETE CASCADE, PRIMARY KEY (a, b)
+        );
+        CREATE TABLE billing.line (
+            id INT PRIMARY KEY, a INT, b INT, FOREIGN KEY (a, b) REFERENCES billing.invoice(a, b)
+        );
+        CREATE TABLE "Odd ""Name" ("Col A" INT);
+        CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+        CREATE TRIGGER t_touch BEFORE UPDATE ON users FOR EACH ROW EXECUTE FUNCTION touch();
+        CREATE FUNCTION plus(a INT, b INT) RETURNS INT LANGUAGE sql AS $$ SELECT a + b $$;
+        CREATE VIEW live AS SELECT id, email FROM users WHERE gone_at IS NULL;"#,
+    );
+    for i in 0..230 {
+        let user = if i < 35 {
+            ", u BIGINT REFERENCES users(id)"
+        } else {
+            ""
+        };
+        schema += &format!("CREATE TABLE child_{i:03} (id INT PRIMARY KEY{user});");
+    }
+    mcp.call("query_sql", json!({ "branch": "dev", "sql": schema }))
+        .unwrap();
+    srv.branch(&["reset", "main", "--from", "dev"]);
+    let mut inspect = |mut arguments: Value| {
+        arguments["branch"] = json!("main");
+        mcp.call("inspect_schema", arguments)
+    };
+
+    let all = inspect(json!({})).unwrap();
+    let tables = all["tables"].as_array().unwrap();
+    assert_eq!((tables.len(), &all["tables_total"]), (200, &json!(235)));
+    assert_eq!(all["truncated"], true);
+    assert_eq!(all["views"], json!(["live"]));
+    assert_eq!(all["enums"], json!(["mood", "billing.status"]));
+    let functions = json!(["plus(a integer, b integer)", "touch()"]);
+    assert_eq!(all["functions"], functions);
+    assert_eq!(
+        inspect(json!({ "search": "BILL" })).unwrap(),
+        json!({
+            "tables": ["billing.invoice", "billing.line", "billing.users"],
+            "views": [], "enums": ["billing.status"], "functions": [],
+        })
+    );
+    // Neither a pattern nor a way out of the quotes.
+    for none in ["%", "_x", "' OR true --", "\\"] {
+        let found = inspect(json!({ "search": none })).unwrap();
+        assert_eq!(found["tables"], json!([]), "{none}");
+    }
+
+    let users = inspect(json!({ "table": "users" })).unwrap();
+    assert_eq!(
+        (&users["schema"], &users["name"], &users["kind"]),
+        (&json!("public"), &json!("users"), &json!("table"))
+    );
+    assert_eq!(
+        users["columns"],
+        json!([
+            { "name": "id", "type": "bigint", "nullable": false, "identity": "always" },
+            { "name": "email", "type": "character varying(200)", "nullable": false },
+            { "name": "moods", "type": "mood[]", "nullable": true, "default": "'{ok}'" },
+            { "name": "home", "type": "addr", "nullable": true },
+            { "name": "age", "type": "integer", "nullable": true },
+            { "name": "low", "type": "text", "nullable": true, "generated": "lower(email)" },
+            { "name": "gone_at", "type": "timestamp with time zone", "nullable": true },
+        ])
+    );
+    assert_eq!(
+        users["constraints"],
+        json!([
+            { "name": "users_age_check", "definition": "CHECK ((age > 0))" },
+            { "name": "users_email_key", "definition": "UNIQUE (email)" },
+            { "name": "users_pkey", "definition": "PRIMARY KEY (id)" },
+        ])
+    );
+    let index = |name: &str| {
+        let indexes = users["indexes"].as_array().unwrap();
+        indexes.iter().find(|i| i["name"] == name).unwrap().clone()
+    };
+    assert_eq!(users["indexes"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        index("users_live"),
+        json!({
+            "name": "users_live", "method": "btree", "unique": false,
+            "definition": "CREATE INDEX users_live ON public.users USING btree (lower(email)) \
+                           INCLUDE (age) WHERE (gone_at IS NULL)",
+        })
+    );
+    assert_eq!(index("users_moods")["method"], "gin");
+    assert_eq!(index("users_pkey")["unique"], true);
+    let trigger = users["triggers"][0]["definition"].as_str().unwrap();
+    assert!(
+        trigger.contains("BEFORE UPDATE ON public.users"),
+        "{trigger}"
+    );
+    let labels = json!(["sad", "so-so", "ok", "it's \"fine\""]);
+    assert_eq!(
+        users["enums"],
+        json!([{ "name": "mood", "labels": labels }])
+    );
+    let inbound = users["inbound_fks"].as_array().unwrap();
+    assert_eq!(
+        (inbound.len(), &users["inbound_fk_total"]),
+        (20, &json!(36))
+    );
+    assert_eq!(
+        inbound[0],
+        json!({
+            "name": "invoice_user_id_fkey", "table": "billing.invoice",
+            "definition": "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE",
+        })
+    );
+
+    let invoice = inspect(json!({ "table": "billing.invoice" })).unwrap();
+    assert_eq!(
+        invoice["constraints"][0]["definition"],
+        "PRIMARY KEY (a, b)"
+    );
+    assert_eq!(invoice["outbound_fks"][0]["table"], "users");
+    assert_eq!(invoice["inbound_fks"][0]["table"], "billing.line");
+    let totals = (&invoice["outbound_fk_total"], &invoice["inbound_fk_total"]);
+    assert_eq!(totals, (&json!(1), &json!(1)));
+    let live = inspect(json!({ "table": "live" })).unwrap();
+    assert_eq!(live["kind"], "view");
+    let definition = live["definition"].as_str().unwrap();
+    assert!(definition.contains("gone_at IS NULL"), "{definition}");
+
+    // `public` comes first, and any other schema when only that one has the table.
+    for (table, schema, name) in [
+        ("USERS", "public", "users"),
+        ("Billing.Users", "billing", "users"),
+        ("\"billing\".\"users\"", "billing", "users"),
+        ("line", "billing", "line"),
+        ("\"Odd \"\"Name\"", "public", "Odd \"Name"),
+        ("Odd \"Name", "public", "Odd \"Name"),
+    ] {
+        let got = inspect(json!({ "table": table })).unwrap();
+        assert_eq!(
+            (&got["schema"], &got["name"]),
+            (&json!(schema), &json!(name)),
+            "{table}"
+        );
+    }
+    for (bad, why) in [
+        (json!({ "table": "nope" }), "no table or view nope"),
+        (json!({ "table": "billing.live" }), "no table"),
+        (json!({ "table": "x' OR true --" }), "no table"),
+        (json!({ "table": "users", "search": "u" }), "either"),
+    ] {
+        let err = inspect(bad).unwrap_err();
+        assert!(err.contains(why), "{err}");
+    }
+    let countries: Vec<String> = (0..6000).map(|i| format!("'c{i}'")).collect();
+    let sql = format!(
+        "CREATE SCHEMA other; CREATE TABLE other.line (id INT); \
+         CREATE TYPE country AS ENUM ({}); \
+         CREATE TABLE places (c country, m mood, v VECTOR(3)); \
+         CREATE INDEX places_v ON places USING hnsw (v vector_cosine_ops); \
+         CREATE VIEW odd AS SELECT '{}' AS a",
+        countries.join(", "),
+        "\u{1}".repeat(4000),
+    );
+    mcp.call("query_sql", json!({ "branch": "dev", "sql": sql }))
+        .unwrap();
+    let places = json!({ "branch": "dev", "table": "places" });
+    let places = mcp.call("inspect_schema", places).unwrap();
+    assert_eq!(places["indexes"][0]["method"], "hnsw");
+    let labels_of = |name: &str| {
+        let enums = places["enums"].as_array().unwrap();
+        enums.iter().find(|e| e["name"] == name).unwrap().clone()
+    };
+    assert_eq!(
+        labels_of("mood"),
+        json!({ "name": "mood", "labels": labels })
+    );
+    let country = labels_of("country");
+    assert_eq!(country["labels"].as_array().unwrap().len(), 100);
+    assert_eq!(
+        (&country["labels"][99], &country["labels_total"]),
+        (&json!("c99"), &json!(6000))
+    );
+    let odd = json!({ "branch": "dev", "table": "odd" });
+    let odd = mcp.call("inspect_schema", odd).unwrap();
+    assert!(odd["definition"].as_str().unwrap().contains("truncated"));
+    assert_eq!(odd["columns"][0]["name"], "a");
+    assert!(json!([odd, odd.to_string()]).to_string().len() < 32 << 10);
+    let line = json!({ "branch": "dev", "table": "line" });
+    let err = mcp.call("inspect_schema", line).unwrap_err();
+    assert!(err.ends_with("billing.line, other.line"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_tries_sql_without_a_trace() {
+    let srv = Server::start("mcp-try", &[]);
+    seed(&srv).await;
+    let mut mcp = Mcp::start(&srv);
+    srv.branch(&["create", "dev"]);
+    let on_dev = json!({ "branch": "dev", "sql": "INSERT INTO t VALUES (2, 'dev')" });
+    mcp.call("query_sql", on_dev).unwrap();
+
+    let sql = "BEGIN; ALTER TABLE t ADD COLUMN w INT; INSERT INTO t VALUES (3, 'c', 4); COMMIT; \
+               UPDATE t SET v = 'z' WHERE id = 1; SELECT id, v FROM t ORDER BY id";
+    let tried = mcp.call("try_sql", json!({ "sql": sql })).unwrap();
+    assert_eq!(tried["result"]["columns"], json!(["id", "v"]));
+    assert_eq!(tried["result"]["rows"], json!([["1", "z"], ["3", "c"]]));
+    assert_eq!(tried["diff"]["base"], "main");
+    let schema = &tried["diff"]["schema"];
+    assert_eq!(
+        (&schema[0]["name"], schema.as_array().unwrap().len()),
+        (&json!("t"), 1)
+    );
+    assert!(
+        schema[0]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+    w integer")
+    );
+    let table = &tried["diff"]["tables"][0];
+    assert_eq!(
+        (&table["added"], &table["modified"], &table["removed"]),
+        (&json!(1), &json!(1), &json!(0))
+    );
+    assert_eq!(table["samples"][1]["after"], json!({ "id": "1", "v": "z" }));
+    assert!(tried.get("from_changed").is_none() && tried.get("not_deleted").is_none());
+
+    // From another branch, and compared with that one.
+    let tried = mcp.call("try_sql", json!({ "sql": "DELETE FROM t", "from": "dev" }));
+    let diff = &tried.unwrap()["diff"];
+    assert_eq!(
+        (&diff["base"], &diff["tables"][0]["removed"]),
+        (&json!("dev"), &json!(2))
+    );
+
+    let mut fails = |sql: &str| -> Value {
+        let err = mcp.call("try_sql", json!({ "sql": sql })).unwrap_err();
+        serde_json::from_str(&err).unwrap()
+    };
+    let duplicate = json!({
+        "code": "23505",
+        "message": "duplicate key value violates unique constraint \"t_pkey\"",
+        "detail": "Key (id)=(1) already exists.",
+    });
+    let failed = fails("INSERT INTO t VALUES (1, 'a')");
+    assert_eq!(failed, json!({ "error": duplicate }));
+    // What was committed before the error is in the diff.
+    let failed = fails("BEGIN; DELETE FROM t; COMMIT; INSERT INTO t VALUES (1, 'a'), (1, 'b')");
+    assert_eq!(failed["error"]["code"], "23505");
+    assert_eq!(failed["diff"]["tables"][0]["removed"], 1);
+    assert_eq!(fails("SELEC 1")["error"]["code"], "42601");
+    let failed = fails("BEGIN READ ONLY; DELETE FROM t");
+    assert_eq!(failed["error"]["code"], "25006");
+    assert_eq!(fails("SELECT nope FROM t")["error"]["code"], "42703");
+    for bad in [
+        json!({ "sql": " " }),
+        json!({ "sql": "SELECT 1", "from": "nope" }),
+        json!({ "sql": "SELECT 1", "from": "../x" }),
+    ] {
+        assert!(mcp.call("try_sql", bad.clone()).is_err(), "{bad}");
+    }
+
+    assert_eq!(names(&srv), "dev main");
+    let rows = json!({ "branch": "main", "sql": "SELECT * FROM t" });
+    assert_eq!(
+        mcp.call("query_sql", rows).unwrap()["rows"],
+        json!([["1", "a"]])
+    );
+    let rows = json!({ "branch": "dev", "sql": "SELECT count(*) FROM t" });
+    assert_eq!(mcp.call("query_sql", rows).unwrap()["rows"], json!([["2"]]));
+}
+
+#[test]
+fn mcp_answers_stay_small() {
+    let srv = Server::start("mcp-wide", &[]);
+    srv.branch(&["create", "dev"]);
+    let mut mcp = Mcp::start(&srv);
+    let wide = "CREATE TABLE wide (id INT PRIMARY KEY, body TEXT); \
+                INSERT INTO wide SELECT g, repeat('\"wide', 20000) FROM generate_series(1, 20) g";
+    let select = "SELECT * FROM wide ORDER BY id";
+    let mut call = |tool: &str, arguments: Value| {
+        let params = json!({ "name": tool, "arguments": arguments });
+        let result = mcp.request("tools/call", params);
+        // All of the line, but for a few bytes around the result.
+        assert!(
+            result.to_string().len() < 32 << 10,
+            "{}",
+            result.to_string().len()
+        );
+        assert_eq!(result["isError"], false, "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let value = result["structuredContent"].clone();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), value);
+        value
+    };
+    call("query_sql", json!({ "branch": "dev", "sql": wide }));
+    let got = call("query_sql", json!({ "branch": "dev", "sql": select }));
+    let rows = got["rows"].as_array().unwrap();
+    assert!((3..20).contains(&rows.len()), "{}", rows.len());
+    assert_eq!(got["returned_rows"], rows.len());
+    assert_eq!(
+        (&got["total_rows"], &got["truncated"]),
+        (&json!(20), &json!(true))
+    );
+    assert!(got["hint"].as_str().unwrap().contains("LIMIT"));
+    let cell = rows[0][1].as_str().unwrap();
+    assert!(
+        cell.ends_with("… [truncated, 100000 chars total]"),
+        "{cell}"
+    );
+    assert!(cell.len() < 1100);
+
+    let tried = call("try_sql", json!({ "sql": format!("{wide}; {select}") }));
+    assert_eq!(tried["diff"]["tables"][0]["added"], 20);
+    assert_eq!(tried["result"]["total_rows"], 20);
+    call("branch_diff", json!({ "branch": "dev", "samples": 100 }));
+
+    let many = "SELECT g, g AS h FROM generate_series(1, 1000) g";
+    let many = json!({ "branch": "dev", "sql": many, "max_rows": 1000 });
+    assert!(call("query_sql", many)["rows"].as_array().unwrap().len() > 500);
+    let columns: Vec<String> = (0..900).map(|i| format!("a_long_name_{i} TEXT")).collect();
+    let table = format!("CREATE TABLE many ({})", columns.join(", "));
+    call("query_sql", json!({ "branch": "dev", "sql": table }));
+    let many = call(
+        "inspect_schema",
+        json!({ "branch": "dev", "table": "many" }),
+    );
+    assert_eq!(many["columns_total"], 900);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
