@@ -11,6 +11,11 @@
 11_count_left|select count(*) from orders o left join users u on u.id = o.user_id where u.city = 'city5'
 12_right|select o.id, u.email from users u right join orders o on u.id = o.user_id where u.city = 'city5'
 13_full|select o.id, u.email from orders o full join users u on u.id = o.user_id where u.city = 'city5' and o.amount > 10
+14_all_rows_left|select count(*) from orders o left join users u on u.id = o.user_id where u.city <> 'none'
+15_all_rows_inner|select count(*) from orders o join users u on u.id = o.user_id where u.city <> 'none'
+16_point_left|select o.id, u.email from orders o left join users u on u.id = o.user_id where o.id = 77 and u.city is not null
+17_per_row|select count(*) from companies c where 0 < (select count(*) from orders o left join users u on u.id = o.user_id where o.id = c.id and u.city is not null)
+18_runs_twice|select count(*) from orders o left join users u on u.id = o.user_id where 10 / (u.id - 21) >= 0
 20_same_isnull|select count(*) from orders o left join users u on u.id = o.user_id where u.id is null
 21_same_first|select o.id, u.email from orders o left join users u on u.id = o.user_id where o.id = 77
 22_same_first_range|select count(u.email) from orders o left join users u on u.id = o.user_id where o.amount = 5

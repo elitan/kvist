@@ -2,7 +2,7 @@
 # Filters on the optional side of an outer join. One server at a time, in turns.
 set -u
 export PGUSER=postgres PGHOST=127.0.0.1 PGPASSWORD=postgres PGOPTIONS=
-SIZES=${SIZES:-"10000 1000000"}; ROUNDS=${ROUNDS:-3}
+SIZES=${SIZES:-"1000 1000000"}; ROUNDS=${ROUNDS:-3}
 builds=$(awk '{print $2}' bench/builds); mkdir -p out data q
 while IFS='|' read -r n sql; do echo "$sql;" > q/$n.sql; done < bench/cases.txt
 start() {
@@ -31,6 +31,7 @@ for rows in $SIZES; do
     done; stop $x
   done; done
 done
+for x in $builds; do sed 's/^/'$x' /' out/server-$x.txt | tail -3; done
 echo "-- different rows:"; awk '{k=$1" "$3; if(!(k in a))a[k]=$4; else if(a[k]!=$4)print k, $2}' out/rows.txt
 python3 - $builds <<'P'
 import sys, statistics as s, collections
