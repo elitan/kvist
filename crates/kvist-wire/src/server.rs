@@ -38,12 +38,12 @@ use crate::auth::{
 use crate::client_stream::ClientStream;
 use crate::codec::*;
 use crate::fingerprint::COPY_FAILED;
+use crate::startup::StartupParams;
 use crate::telemetry::{Affected, BranchTelemetry, Running, TrackedQuery, Tracker};
 
 const SSL_REQUEST_CODE: u32 = 80877103;
 const GSS_REQUEST_CODE: u32 = 80877104;
 const CANCEL_REQUEST_CODE: u32 = 80877102;
-const PROTOCOL_MAJOR: u32 = 3;
 const BRANCH_DELETED: &str = "this branch was deleted";
 const CREDENTIALS_ROTATED: &str = "branch password was rotated";
 const LISTENER_STOPPED: &str = "terminating connection: branch listener stopped";
@@ -808,17 +808,13 @@ impl PkSelectPlan {
             };
             row.map(|val| {
                 let fmt = *portal.result_formats.first().unwrap_or(&0);
-                write_single_col_data_row(out, &val?, &self.col_infos[0].data_type, fmt);
-                Ok(())
+                write_single_col_data_row(out, &val?, &self.col_infos[0].data_type, fmt)
             })
         } else {
             let Some(row) = session.fast_read(&key, ver, |raw| self.decode(raw))? else {
                 return Ok(None);
             };
-            row.map(|row| {
-                write_data_row(out, &row?, &self.col_infos, &portal.result_formats);
-                Ok(())
-            })
+            row.map(|row| write_data_row(out, &row?, &self.col_infos, &portal.result_formats))
         };
         let (tag, rows) = match found {
             Some(Ok(())) => ("SELECT 1", 1),
@@ -988,7 +984,7 @@ fn run_encodable_write(
         let cols = encoded_columns(session, ps, told, qr.columns.clone(), formats);
         qr.rows.iter().try_for_each(|row| {
             row_buf.clear();
-            write_data_row_checked(&mut row_buf, row, &cols, formats)
+            write_data_row(&mut row_buf, row, &cols, formats)
         })
     })
 }
@@ -1120,17 +1116,25 @@ fn same_columns(a: &[ColumnInfo], b: &[ColumnInfo]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(same)
 }
 
-fn write_description(out: &mut BytesMut, cols: &[ColumnInfo], formats: &[i16]) {
-    if cols.is_empty() {
-        write_no_data(out);
-    } else {
+/// Does it have a result, whatever its columns are? `SELECT FROM t` has rows without any.
+fn returns_rows(stmt: &Statement, cols: &[ColumnInfo]) -> bool {
+    !cols.is_empty() || matches!(stmt, Statement::Query(_))
+}
+
+fn write_description(out: &mut BytesMut, stmt: &Statement, cols: &[ColumnInfo], formats: &[i16]) {
+    if returns_rows(stmt, cols) {
         write_row_description(out, cols, formats);
+    } else {
+        write_no_data(out);
     }
 }
 
 /// The type that a client gave for a parameter. A text may still become anything.
-fn param_type(oid: i32) -> Option<DataType> {
-    Some(DataType::from_pg_oid(oid)).filter(|t| oid != 0 && *t != DataType::Text)
+fn param_type(session: &Session, oid: i32) -> SqlResult<Option<DataType>> {
+    match DataType::from_pg_oid(oid) {
+        DataType::Text => session.composite_with_oid(oid.into()),
+        known => Ok(Some(known)),
+    }
 }
 
 /// What a client asked for, and the types of its parameters.
@@ -1174,7 +1178,7 @@ impl PreparedStmt {
         let fast_plan = FastPlan::compile(session, &source.stmt);
         let describe = scope.map(|scope| {
             let mut text_wire = BytesMut::new();
-            write_description(&mut text_wire, &cols, &[0]);
+            write_description(&mut text_wire, &source.stmt, &cols, &[0]);
             DescribeCache { scope, text_wire }
         });
         Self {
@@ -1228,12 +1232,9 @@ impl PreparedStmt {
     /// A failed transaction can still describe what has no result, like `ROLLBACK`.
     fn check_describe(&self, session: &Session) -> SqlResult<()> {
         let check = session.check_not_aborted();
-        check.or_else(|e| {
-            if self.columns(session).is_empty() {
-                Ok(())
-            } else {
-                Err(e)
-            }
+        check.or_else(|e| match returns_rows(&self.stmt, &self.columns(session)) {
+            true => Err(e),
+            false => Ok(()),
         })
     }
 
@@ -1243,10 +1244,10 @@ impl PreparedStmt {
                 if formats.iter().all(|&f| f == 0) {
                     out.extend_from_slice(&cache.text_wire);
                 } else {
-                    write_description(out, &self.cols, formats);
+                    write_description(out, &self.stmt, &self.cols, formats);
                 }
             }
-            _ => write_description(out, &self.columns(session), formats),
+            _ => write_description(out, &self.stmt, &self.columns(session), formats),
         }
     }
 }
@@ -1729,17 +1730,17 @@ async fn log_in(
     // Only the proxy on this machine may speak for someone else.
     let may_be_proxy =
         matches!(stream, WireStream::Local(_)) || peer.is_some_and(|p| p.ip().is_loopback());
-    let Some(Startup {
-        mut stream,
-        database,
+    let Some((mut stream, params)) = read_startup(stream, tls).await? else {
+        return Ok(None);
+    };
+    let StartupParams {
         user,
+        database,
         route: route_token,
         settings,
         proxied_for,
-    }) = read_startup(stream, tls).await?
-    else {
-        return Ok(None);
-    };
+        ..
+    } = params;
     let addr = proxied_for
         .filter(|_| may_be_proxy)
         .or_else(|| peer.map(|p| p.to_string()));
@@ -1856,12 +1857,13 @@ async fn log_in(
         stream.write_all(&out).await?;
         return Ok(None);
     }
-    for (name, value) in settings {
-        if let Err(e) = session.set_at_startup(&name, &value) {
-            write_fatal_error_response(&mut out, e.sqlstate(), &e.to_string());
-            stream.write_all(&out).await?;
-            return Ok(None);
-        }
+    let applied = settings.and_then(|settings| {
+        (settings.iter()).try_for_each(|(name, value)| session.set_at_startup(name, value))
+    });
+    if let Err(e) = applied {
+        write_fatal_sql_error(&mut out, &e);
+        stream.write_all(&out).await?;
+        return Ok(None);
     }
     write_auth_ok(&mut out);
     stream.write_all(&out).await?;
@@ -2043,7 +2045,7 @@ impl Link {
         formats: &[i16],
     ) -> Result<(), Stop> {
         for row in rows {
-            write_data_row_checked(&mut self.out, &row, cols, formats)?;
+            write_data_row(&mut self.out, &row, cols, formats)?;
             if self.out.len() > MAX_BUFFERED_ANSWERS {
                 self.flush().await?;
             }
@@ -2277,7 +2279,13 @@ fn bind(
             let ints = portal.fast_i64_params[..i].iter();
             (portal.params).extend(ints.map(|n| n.map_or(Value::Null, Value::Int64)));
         }
-        portal.params.push(decode_param(raw, format, oid)?);
+        portal.params.push(match (raw, &ps.param_types[i]) {
+            // Their OIDs do not say what they consist of.
+            (Some(raw), Some(ty)) if format == 1 && ty.composite().is_some() => {
+                decode_binary(raw, oid, ty)?
+            }
+            _ => decode_param(raw, format, oid)?,
+        });
     }
     let results = msg.formats()?;
     msg.end()?;
@@ -2396,6 +2404,30 @@ struct Connection {
     idle_deadline: Option<Instant>,
     /// After an error in the extended protocol.
     skip_until_sync: bool,
+    reported: ReportedSettings,
+}
+
+/// What the client was told about the settings of its session.
+#[derive(Default)]
+struct ReportedSettings {
+    /// `Session::settings_version` at that time.
+    version: Option<u64>,
+    values: HashMap<&'static str, String>,
+}
+
+impl ReportedSettings {
+    /// Write a `ParameterStatus` for every setting with another value than before.
+    fn write_changes(&mut self, session: &Session, out: &mut BytesMut) {
+        if self.version.replace(session.settings_version()) == Some(session.settings_version()) {
+            return;
+        }
+        for (name, value) in session.reported_settings() {
+            if self.values.get(name).is_none_or(|told| told != value) {
+                write_parameter_status(out, name, value);
+                self.values.insert(name, value.to_string());
+            }
+        }
+    }
 }
 
 async fn handle_connection(
@@ -2418,14 +2450,13 @@ async fn handle_connection(
     // Send standard PostgreSQL v3 startup sequence
     write_parameter_status(&mut out, "server_version", "17.0 (KvistDB)");
     write_parameter_status(&mut out, "server_encoding", "UTF8");
-    write_parameter_status(&mut out, "client_encoding", "UTF8");
-    write_parameter_status(&mut out, "DateStyle", "ISO, MDY");
-    write_parameter_status(&mut out, "TimeZone", "UTC");
     write_parameter_status(&mut out, "integer_datetimes", "on");
-    write_parameter_status(&mut out, "standard_conforming_strings", "on");
+    write_parameter_status(&mut out, "in_hot_standby", "off");
     write_parameter_status(&mut out, "is_superuser", "on");
     write_parameter_status(&mut out, "session_authorization", &user);
     write_parameter_status(&mut out, "kvist.branch", session.branch());
+    let mut reported = ReportedSettings::default();
+    reported.write_changes(&session, &mut out);
     let cancel_key = CancelKey::register(&session);
     let pid = cancel_key.0;
     let tracker = Tracker::new(telemetry, &session, pid, &user, addr);
@@ -2472,6 +2503,7 @@ async fn handle_connection(
         savepoints: Vec::new(),
         idle_deadline: None,
         skip_until_sync: false,
+        reported,
     };
     match conn.serve().await {
         Ok(()) | Err(Stop::Closed) => Ok(()),
@@ -2641,6 +2673,7 @@ impl Connection {
         }
         self.check_revoked()?;
         self.link.tracker.ready(&self.session);
+        (self.reported).write_changes(&self.session, &mut self.link.out);
         write_ready_for_query(&mut self.link.out, status);
         self.link.flush().await?;
         self.idle_deadline = match status {
@@ -2829,7 +2862,7 @@ impl Connection {
             ),
         };
         self.check_revoked()?;
-        if !qr.columns.is_empty() || !qr.rows.is_empty() || qr.command_tag.starts_with("SELECT") {
+        if returns_rows(stmt, &qr.columns) {
             check_columns(&qr.columns)?;
             write_row_description(&mut self.link.out, &qr.columns, &[0]);
         }
@@ -2897,7 +2930,9 @@ impl Connection {
             check_can_run(&self.session, &stmt)?;
         }
         self.session.refresh_catalog();
-        let known: Vec<_> = oids.iter().map(|&oid| param_type(oid)).collect();
+        let known = (oids.iter())
+            .map(|&oid| param_type(&self.session, oid))
+            .collect::<SqlResult<Vec<_>>>()?;
         let param_types = self.session.parameter_types(&stmt, &known)?;
         oids.resize(param_types.len(), 0);
         for (oid, t) in oids.iter_mut().zip(&param_types) {
@@ -3184,7 +3219,7 @@ impl Connection {
         self.listener.apply(&mut self.session);
         let tag = qr.command_tag;
         let done = Affected::from_tag(&tag);
-        if qr.columns.is_empty() && qr.rows.is_empty() && !tag.starts_with("SELECT") {
+        if !returns_rows(&ps.stmt, &qr.columns) {
             portal.run = Run::Done(tag.is_empty().then_some(""));
             self.end_statement(&ps.stmt)?;
             self.link.write_tag(&tag);
@@ -3253,8 +3288,9 @@ impl Connection {
         } {
             for row in rows {
                 let fields = (row.iter().zip(&copy.columns)).map(|(v, c)| match v {
+                    Value::Null => None,
                     Value::Text(s) => Some(Cow::Borrowed(s.as_bytes())),
-                    v => encode_field(v, &c.data_type, 0).map(Cow::Owned),
+                    v => Some(Cow::Owned(v.to_column_text(&c.data_type).into_bytes())),
                 });
                 line.clear();
                 write_record(&mut line, &copy.format, fields, |i| forced[i]);
@@ -3347,32 +3383,10 @@ impl Connection {
 /// How often a `COPY` that waits for its client looks if it was cancelled.
 const COPY_CHECK_EVERY: Duration = Duration::from_millis(100);
 
-struct Startup {
-    stream: WireStream,
-    database: String,
-    user: String,
-    route: Option<String>,
-    settings: Vec<(String, String)>,
-    /// Address of the client behind the proxy.
-    proxied_for: Option<String>,
-}
-
-/// Settings a client can choose when it connects.
-const STARTUP_SETTINGS: [&str; 5] = [
-    "statement_timeout",
-    "lock_timeout",
-    "idle_in_transaction_session_timeout",
-    "client_connection_check_interval",
-    "application_name",
-];
-
-/// Startup parameter in which `kvist-proxy` passes on who it connects for.
-pub const CLIENT_ADDR_PARAM: &str = "kvist.client_addr";
-
 async fn read_startup(
     mut stream: WireStream,
     tls: Option<TlsAcceptor>,
-) -> std::io::Result<Option<Startup>> {
+) -> std::io::Result<Option<(WireStream, StartupParams)>> {
     for _ in 0..4 {
         let mut len_buf = [0u8; 4];
         match stream.read_exact(&mut len_buf).await {
@@ -3422,83 +3436,22 @@ async fn read_startup(
                 }
                 return Ok(None);
             }
-            _ if code >> 16 != PROTOCOL_MAJOR => {
-                let (major, minor) = (code >> 16, code & 0xffff);
-                let message = format!(
-                    "unsupported frontend protocol {major}.{minor}: server supports 3.0 to 3.0"
-                );
-                return refuse(stream, "0A000", &message).await;
+            _ if !is_supported_protocol(code) => {
+                return refuse(stream, "0A000", &unsupported_protocol(code)).await;
             }
             _ if body.last() != Some(&0) => {
                 let message = "invalid startup packet layout: expected terminator as last byte";
                 return refuse(stream, "08P01", message).await;
             }
             _ => {
-                let mut unknown = Vec::new();
-                let mut pos = 4;
-                let mut user = "postgres".to_string();
-                let mut database = "postgres".to_string();
-                let mut route: Option<String> = None;
-                let mut settings = Vec::new();
-                let mut proxied_for = None;
-
-                while pos < body.len() && body[pos] != 0 {
-                    let (k, p2) = read_cstr(&body, pos);
-                    let (v, p3) = read_cstr(&body, p2);
-                    pos = p3;
-                    match k.as_str() {
-                        "user" => {
-                            if let Some((real_u, br)) = v.split_once('@')
-                                && !real_u.is_empty()
-                                && !br.is_empty()
-                            {
-                                user = real_u.to_string();
-                                if route.is_none() {
-                                    route = Some(br.to_string());
-                                }
-                            } else {
-                                user = v;
-                            }
-                        }
-                        "database" => database = v,
-                        "options" => {
-                            for tok in v.split_whitespace() {
-                                // `-c name=value`, `-cname=value` or `--name=value`
-                                let opt = tok.trim_start_matches("--").trim_start_matches("-c");
-                                if let Some(br) = opt
-                                    .strip_prefix("endpoint=")
-                                    .or_else(|| opt.strip_prefix("kvist.branch="))
-                                    && !br.is_empty()
-                                {
-                                    route = Some(br.to_string());
-                                }
-                                if let Some((name, value)) = opt.split_once('=')
-                                    && STARTUP_SETTINGS.contains(&name)
-                                {
-                                    settings.push((name.to_string(), value.to_string()));
-                                }
-                            }
-                        }
-                        CLIENT_ADDR_PARAM => proxied_for = Some(v),
-                        k if STARTUP_SETTINGS.contains(&k) => settings.push((k.to_string(), v)),
-                        k if k.starts_with("_pq_.") => unknown.push(k.to_string()),
-                        _ => {}
-                    }
-                }
-                if code & 0xffff > 0 || !unknown.is_empty() {
+                let params = StartupParams::parse(&body[4..]);
+                if code != NEWEST_PROTOCOL || !params.unknown.is_empty() {
                     // The client decides whether 3.0 without these options is enough.
                     let mut out = BytesMut::new();
-                    write_negotiate_protocol_version(&mut out, 0, &unknown);
+                    write_negotiate_protocol_version(&mut out, &params.unknown);
                     stream.write_all(&out).await?;
                 }
-                return Ok(Some(Startup {
-                    stream,
-                    database,
-                    user,
-                    route,
-                    settings,
-                    proxied_for,
-                }));
+                return Ok(Some((stream, params)));
             }
         }
     }
@@ -3509,27 +3462,11 @@ async fn refuse(
     mut stream: WireStream,
     code: &str,
     message: &str,
-) -> std::io::Result<Option<Startup>> {
+) -> std::io::Result<Option<(WireStream, StartupParams)>> {
     let mut out = BytesMut::new();
     write_fatal_error_response(&mut out, code, message);
     stream.write_all(&out).await?;
     Ok(None)
-}
-
-fn read_cstr(buf: &[u8], start: usize) -> (String, usize) {
-    if start >= buf.len() {
-        return (String::new(), buf.len());
-    }
-    match buf[start..].iter().position(|&b| b == 0) {
-        Some(rel) => (
-            String::from_utf8_lossy(&buf[start..start + rel]).to_string(),
-            start + rel + 1,
-        ),
-        None => (
-            String::from_utf8_lossy(&buf[start..]).to_string(),
-            buf.len(),
-        ),
-    }
 }
 
 #[cfg(test)]

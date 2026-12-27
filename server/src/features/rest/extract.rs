@@ -82,7 +82,7 @@ impl FromRequestParts<AppState> for Caller {
     type Rejection = RestError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> RestResult<Self> {
-        Ok(Self(authenticate_rest(state, &parts.headers).await?))
+        Ok(Self(authenticate_rest(state, parts).await?))
     }
 }
 

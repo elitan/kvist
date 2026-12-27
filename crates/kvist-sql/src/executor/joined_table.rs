@@ -11,7 +11,7 @@ pub(super) fn same_kind(a: &DataType, b: &DataType) -> bool {
     let is_exact_number = |t: &DataType| {
         matches!(
             t,
-            DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric
+            DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Int8 | DataType::Numeric
         )
     };
     a == b || is_exact_number(a) && is_exact_number(b)

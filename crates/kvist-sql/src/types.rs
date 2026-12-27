@@ -49,6 +49,8 @@ pub enum DataType {
     /// A type made with `CREATE TYPE ... AS (...)`, or `record`.
     Composite(RowType),
     Array(Box<DataType>),
+    /// An unsigned `int4`: the number of a row in the catalog.
+    Oid,
 }
 
 /// PostGIS types have no fixed OIDs. These are below those of enums.
@@ -82,7 +84,7 @@ impl DataType {
     }
 
     /// For comparisons, where the modifiers of a PostGIS type do not matter.
-    pub(crate) fn without_spatial_modifiers(&self) -> Self {
+    pub fn without_spatial_modifiers(&self) -> Self {
         match self {
             Self::Spatial(t) => Self::Spatial(GeometryTypeConstraint::any(t.kind)),
             Self::Array(inner) => Self::Array(Box::new(inner.without_spatial_modifiers())),
@@ -98,6 +100,7 @@ impl DataType {
             Self::Int8 => 20,
             Self::Int2 => 21,
             Self::Int4 => 23,
+            Self::Oid => 26,
             Self::Text => 25,
             Self::Cidr => 650,
             Self::Float4 => 700,
@@ -126,6 +129,7 @@ impl DataType {
                 Self::Cidr => 651,
                 Self::Int2 => 1005,
                 Self::Int4 => 1007,
+                Self::Oid => 1028,
                 Self::Text => 1009,
                 Self::Int8 => 1016,
                 Self::Float4 => 1021,
@@ -156,7 +160,7 @@ impl DataType {
         match self {
             Self::Bool => 1,
             Self::Int2 => 2,
-            Self::Int4 | Self::Float4 | Self::Date => 4,
+            Self::Int4 | Self::Oid | Self::Float4 | Self::Date => 4,
             Self::Int8 | Self::Float8 | Self::Time | Self::Timestamp | Self::Timestamptz => 8,
             Self::Timetz => 12,
             Self::Uuid | Self::Interval => 16,
@@ -169,6 +173,7 @@ impl DataType {
             Self::Bool => "bool".into(),
             Self::Int2 => "int2".into(),
             Self::Int4 => "int4".into(),
+            Self::Oid => "oid".into(),
             Self::Int8 => "int8".into(),
             Self::Float4 => "float4".into(),
             Self::Float8 => "float8".into(),
@@ -200,6 +205,7 @@ impl DataType {
             Self::Bool => "boolean".into(),
             Self::Int2 => "smallint".into(),
             Self::Int4 => "integer".into(),
+            Self::Oid => "oid".into(),
             Self::Int8 => "bigint".into(),
             Self::Float4 => "real".into(),
             Self::Float8 => "double precision".into(),
@@ -233,7 +239,8 @@ impl DataType {
             17 => Self::Bytea,
             20 => Self::Int8,
             21 => Self::Int2,
-            23 | 26 => Self::Int4,
+            23 => Self::Int4,
+            26 => Self::Oid,
             650 => Self::Cidr,
             700 => Self::Float4,
             701 => Self::Float8,
@@ -268,7 +275,7 @@ impl DataType {
             1231 => Self::Array(Box::new(Self::Numeric)),
             2951 => Self::Array(Box::new(Self::Uuid)),
             199 | 3807 => Self::Array(Box::new(Self::Jsonb)),
-            1028 => Self::Array(Box::new(Self::Int4)),
+            1028 => Self::Array(Box::new(Self::Oid)),
             3643 => Self::Array(Box::new(Self::TsVector)),
             3645 => Self::Array(Box::new(Self::TsQuery)),
             GEOMETRY_OID => Self::GEOMETRY,
@@ -567,6 +574,20 @@ impl Value {
                 Ok(Value::Int64(v))
             }
             DataType::Int8 => Ok(Value::Int64(self.cast_int("bigint")?)),
+            DataType::Oid => {
+                let v = self.cast_int("oid")?;
+                // As in PostgreSQL, those that an `int4` has below zero are the upper half.
+                (i32::try_from(v).map(|n| n as u32))
+                    .or_else(|_| u32::try_from(v))
+                    .map(|n| Value::Int64(n.into()))
+                    .map_err(|_| match self {
+                        Self::Text(_) => self.int_out_of_range("oid"),
+                        _ => SqlError::Pg {
+                            code: "22003",
+                            message: "OID out of range".into(),
+                        },
+                    })
+            }
             DataType::Float4 => {
                 let f = self.as_f64()?.unwrap_or_default();
                 match self {
@@ -1454,6 +1475,7 @@ pub fn check_int_range(val: i64, dt: &DataType) -> SqlResult<()> {
     let fits = match dt {
         DataType::Int2 => i16::try_from(val).is_ok(),
         DataType::Int4 => i32::try_from(val).is_ok(),
+        DataType::Oid => u32::try_from(val).is_ok(),
         _ => true,
     };
     if fits {

@@ -1,15 +1,148 @@
 //! What a connection starts with, and going back to it.
 
+use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
 use super::*;
+use crate::parameters::{
+    REPORTED, check_custom_name, check_value, is_without_effect, not_at_startup,
+};
+use crate::plpgsql::{Notice, Severity};
+
+/// The settings of a session by their name in lower case.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Settings {
+    values: HashMap<String, String>,
+    /// Grows whenever a value may have changed.
+    version: u64,
+}
+
+impl Deref for Settings {
+    type Target = HashMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
+}
+
+impl DerefMut for Settings {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.version += 1;
+        &mut self.values
+    }
+}
+
+impl PartialEq for Settings {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
+}
+
+impl FromIterator<(String, String)> for Settings {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(settings: I) -> Self {
+        Self {
+            values: settings.into_iter().collect(),
+            version: 0,
+        }
+    }
+}
+
+/// Fails unless clients can choose this setting when they connect.
+fn check_startup_name(name: &str) -> SqlResult<()> {
+    let is_ours = matches!(
+        name,
+        "kvist.as_of_commit" | "kvist.branch" | "kvist.track_reads"
+    );
+    if is_ours || fixed_setting(name).is_some() || is_without_effect(name) {
+        Ok(())
+    } else if name.contains('.') && !name.starts_with("kvist.") {
+        check_custom_name(name)
+    } else {
+        Err(not_at_startup(name))
+    }
+}
 
 impl Session {
-    /// Set what `RESET` goes back to, as clients can when they connect.
+    /// Set what `RESET` goes back to, as clients can when they connect. Fails for a setting that
+    /// does not exist, unlike `SET`.
     pub fn set_at_startup(&mut self, name: &str, value: &str) -> SqlResult<()> {
-        self.exec_set(name, value, false)?;
-        (self.startup_settings).insert(name.to_ascii_lowercase(), value.to_string());
+        let name = name.to_ascii_lowercase();
+        check_startup_name(&name)?;
+        let value = match is_duration(&name) {
+            true => value.trim_matches('\''),
+            false => value,
+        };
+        if name == "intervalstyle" {
+            // Without the exception for `SET`.
+            check_value(&name, value)?;
+        }
+        let value = self.checked_setting(&name, value)?;
+        self.apply_set_config(&name, Some(&value), false)?;
+        self.startup_settings.insert(name, value);
         Ok(())
+    }
+
+    /// The form in which to keep a value for a setting, if it can have it. `name` is in lower case.
+    pub(super) fn checked_setting(&self, name: &str, value: &str) -> SqlResult<String> {
+        let trimmed = value.trim();
+        match name {
+            "kvist.branch" => {
+                return Err(SqlError::feature_not_supported(
+                    "a connection cannot change branch; connect to the other branch instead",
+                ));
+            }
+            "kvist.as_of_commit" => {
+                // Same error for unknown commits and other branches' commits, so a connection
+                // learns nothing about branches it cannot open.
+                if let Some(cid) = parse_as_of_commit_setting(trimmed)?
+                    && !self.store.branch_contains_commit(&self.branch, cid)?
+                {
+                    return Err(SqlError::invalid_value(format!(
+                        "commit {} is not in the history of this branch",
+                        cid.0
+                    )));
+                }
+            }
+            "kvist.track_reads" => drop(parse_bool_setting(trimmed)?),
+            "default_text_search_config" => tsearch::Config::check_default(trimmed)?,
+            _ if is_duration(name) => drop(parse_duration_ms(name, trimmed)?),
+            _ if trgm::is_threshold(name) => drop(trgm::parse_threshold(name, value)?),
+            _ => {
+                return check_value(name, value).or_else(|e| match (name, e.sqlstate()) {
+                    // Rails asks every connection for another style, whether or not it ever reads an
+                    // interval, so this only says that it stays the same.
+                    ("intervalstyle", "0A000") => {
+                        self.warn(e.to_string());
+                        Ok(self.setting(name).unwrap_or("postgres").to_string())
+                    }
+                    _ => Err(e),
+                });
+            }
+        }
+        Ok(value.to_string())
+    }
+
+    fn warn(&self, message: String) {
+        self.add_notice(Notice {
+            severity: Severity::Warning,
+            code: "0A000",
+            message,
+            fields: ErrorFields::default(),
+        });
+    }
+
+    /// Changes whenever one of `reported_settings` may have changed.
+    pub fn settings_version(&self) -> u64 {
+        self.settings.version
+    }
+
+    /// The settings that clients hear about, with the names that they know.
+    pub fn reported_settings(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        REPORTED.into_iter().map(|name| {
+            let key = name.to_ascii_lowercase();
+            let value = self.setting(&key).or_else(|| fixed_setting(&key));
+            (name, value.unwrap_or_default())
+        })
     }
 
     /// The value of a setting unless someone sets it.

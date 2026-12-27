@@ -1772,3 +1772,40 @@ B |s||1|0,0,0
 E |0
 S
 => parsed; ready I; done ALTER TABLE; ready I; ERROR 0A000; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- Rows can have no columns. That is still a result, unlike that of a write.
+P |SELECT FROM t WHERE id < 3|
+D S 
+B ||||
+D P 
+E |0
+P |SELECT FROM t WHERE id > 3|
+D S 
+B ||||
+E |0
+P |UPDATE t SET v = v|
+D S 
+B ||||
+E |0
+S
+Q SELECT FROM t
+=> parsed; parameters; columns; bound; columns; row; row; done SELECT 2; parsed; parameters; columns; bound; done SELECT 0; parsed; parameters; no data; bound; done UPDATE 3; ready I; columns; row; row; row; done SELECT 3; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- 4294967295 is an oid.
+P |SELECT $1::oid|
+D S 
+B ||1|\xffffffff|1
+E |0
+B ||0|4294967295|0
+E |0
+B ||0|4294967296|0
+S
+=> parsed; parameters 26; columns oid:26:0; bound; row \xffffffff; done SELECT 1; bound; row 4294967295; done SELECT 1; ERROR 22003; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- A tsvector is not text in an array either.
+P |SELECT ARRAY['a:1 b'::tsvector, NULL], ARRAY['a & !b'::tsquery]|
+D S 
+B ||||1
+E |0
+S
+=> parsed; parameters; columns array:3643:0 array:3645:0; bound; row \x000000010000000100000e1e00000002000000010000000e0000000261000001000162000000ffffffff \x000000010000000000000e1f000000010000000100000012000000040202020101000062000100006100; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I

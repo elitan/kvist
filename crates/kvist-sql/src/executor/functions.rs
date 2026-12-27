@@ -164,10 +164,11 @@ fn fit(
     let rank = |t: &DataType| match t {
         Int2 => 1,
         Int4 => 2,
-        Int8 => 3,
-        Numeric => 4,
-        Float4 => 5,
-        Float8 => 6,
+        DataType::Oid => 3,
+        Int8 => 4,
+        Numeric => 5,
+        Float4 => 6,
+        Float8 => 7,
         DataType::Date => 11,
         DataType::Timestamp => 12,
         DataType::Timestamptz => 13,
@@ -646,6 +647,11 @@ impl Session {
             }
         }
         let mut options = create.options.clone();
+        for (name, value) in &mut options.settings {
+            if !value.eq_ignore_ascii_case("default") {
+                *value = self.checked_setting(name, value)?;
+            }
+        }
         for name in &create.current_settings {
             options
                 .settings
@@ -1917,6 +1923,17 @@ impl Session {
         (self.notices.lock().unwrap_or_else(PoisonError::into_inner)).truncate(count);
     }
 
+    /// Keep a message for the client, if it wants to hear of it.
+    pub(super) fn add_notice(&self, notice: Notice) {
+        if self.wants_notice(notice.severity) {
+            let mut notices = (self.notices.lock()).unwrap_or_else(PoisonError::into_inner);
+            // Nobody reads more, and not every client reads them at all.
+            if notices.len() < MAX_NOTICES {
+                notices.push(notice);
+            }
+        }
+    }
+
     fn wants_notice(&self, severity: Severity) -> bool {
         let level = self.setting("client_min_messages").unwrap_or("notice");
         let least = match level.trim_matches('\'').to_ascii_lowercase().as_str() {
@@ -2564,17 +2581,7 @@ impl PlPgSqlHost for Host<'_> {
     }
 
     fn notice(&mut self, notice: Notice) {
-        let session = self.target.session();
-        if session.wants_notice(notice.severity) {
-            let mut notices = session
-                .notices
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            // Nobody reads more, and not every client reads them at all.
-            if notices.len() < MAX_NOTICES {
-                notices.push(notice);
-            }
-        }
+        self.target.session().add_notice(notice);
     }
 
     fn check_interrupt(&mut self) -> SqlResult<()> {
@@ -3148,7 +3155,7 @@ pub(super) struct BeforeFunctions {
     channel_actions: Vec<ChannelAction>,
     local_settings: Vec<(String, Option<String>)>,
     rollback_settings: Vec<(String, Option<String>)>,
-    settings: HashMap<String, String>,
+    settings: Settings,
     constraints_all: Option<bool>,
     constraint_modes: Vec<(u32, u32, bool)>,
     deferred_unique: Vec<DeferredUniqueCheck>,

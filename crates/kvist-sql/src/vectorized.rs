@@ -31,7 +31,7 @@ impl ColumnVector {
     pub fn from_rows(rows: &[Vec<Value>], col_idx: usize, hint: &DataType) -> Self {
         let n = rows.len();
         match hint {
-            DataType::Int2 | DataType::Int4 | DataType::Int8 => {
+            DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Int8 => {
                 let mut data = Vec::with_capacity(n);
                 let mut nulls = Vec::with_capacity(n);
                 for r in rows {

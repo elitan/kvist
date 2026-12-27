@@ -201,7 +201,7 @@ fn operand(e: &Expr, dt: &DataType, env: &RowEnv<'_>) -> Option<(Value, bool)> {
         (Value::Text(_), dt) => is_sortable(dt) && *dt != T::Bytea,
         (
             Value::Int64(_) | Value::Numeric(_),
-            T::Int2 | T::Int4 | T::Int8 | T::Numeric | T::Float8,
+            T::Int2 | T::Int4 | T::Oid | T::Int8 | T::Numeric | T::Float8,
         ) => true,
         (Value::Float64(_), T::Float4 | T::Float8) => true,
         (

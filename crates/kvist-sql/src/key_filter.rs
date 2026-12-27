@@ -25,7 +25,7 @@ impl KeyColumn {
         let is_float = |t: &DataType| matches!(t, DataType::Float4 | DataType::Float8);
         let is_number = |t: &DataType| {
             use DataType::*;
-            is_float(t) || matches!(t, Int2 | Int4 | Int8 | Numeric)
+            is_float(t) || matches!(t, Int2 | Int4 | Oid | Int8 | Numeric)
         };
         let alike = left_type == right_type || is_number(left_type) && is_number(right_type);
         alike.then(|| Self {

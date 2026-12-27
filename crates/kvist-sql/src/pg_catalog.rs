@@ -334,6 +334,7 @@ fn default_btree_opclass_oid(dt: &DataType) -> i64 {
     match dt {
         DataType::Int2 => 1979,
         DataType::Int4 => 1978,
+        DataType::Oid => 1981,
         DataType::Int8 => 3124,
         DataType::Bool => 3122,
         DataType::Numeric => 3125,
@@ -2681,6 +2682,7 @@ pub(crate) fn resolve_virtual_table(
                 let std_opclasses: &[(i64, &str, i64)] = &[
                     (1978, "int4_ops", 23),
                     (1979, "int2_ops", 21),
+                    (1981, "oid_ops", 26),
                     (3124, "int8_ops", 20),
                     (3126, "text_ops", 25),
                     (3122, "bool_ops", 16),

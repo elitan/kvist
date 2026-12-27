@@ -219,7 +219,7 @@ impl TypeEnv<'_> {
 use DataType as T;
 
 fn is_int(t: &T) -> bool {
-    matches!(t, T::Int2 | T::Int4 | T::Int8)
+    matches!(t, T::Int2 | T::Int4 | T::Oid | T::Int8)
 }
 
 fn is_number(t: &T) -> bool {
@@ -265,10 +265,11 @@ pub(crate) fn common_type(a: &T, b: &T) -> Option<T> {
     let rank = |t: &T| match t {
         T::Int2 => 1,
         T::Int4 => 2,
-        T::Int8 => 3,
-        T::Numeric => 4,
-        T::Float4 => 5,
-        T::Float8 => 6,
+        T::Oid => 3,
+        T::Int8 => 4,
+        T::Numeric => 5,
+        T::Float4 => 6,
+        T::Float8 => 7,
         T::Date => 11,
         T::Timestamp => 12,
         T::Timestamptz => 13,
@@ -392,6 +393,9 @@ fn arithmetic(op: BinaryOp, l: Option<&T>, r: Option<&T>) -> Option<T> {
         (T::Float4, T::Float4) => Some(T::Float4),
         (T::Float4 | T::Float8, r) if is_number(r) => Some(T::Float8),
         (l, T::Float4 | T::Float8) if is_number(l) => Some(T::Float8),
+        // Nobody calculates with those of the catalog, but the result may not fit.
+        (T::Oid, r) if is_int(r) => Some(T::Int8),
+        (l, T::Oid) if is_int(l) => Some(T::Int8),
         (l, r) if is_number(l) && is_number(r) => common_type(l, r),
         (T::Date, T::Date) if op == Sub => Some(T::Int4),
         (T::Date, r) if is_int(r) && matches!(op, Add | Sub) => Some(T::Date),
@@ -557,7 +561,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
             }
         }
         "sum" => match first? {
-            T::Int2 | T::Int4 => T::Int8,
+            T::Int2 | T::Int4 | T::Oid => T::Int8,
             T::Int8 => T::Numeric,
             t => t,
         },

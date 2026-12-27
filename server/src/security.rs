@@ -3,7 +3,8 @@
 use argon2::Argon2;
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHasher, SaltString};
-use axum::http::{HeaderMap, header::AUTHORIZATION};
+use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
+use axum::http::request::Parts;
 use chrono::Utc;
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use sqlx::SqlitePool;
@@ -176,7 +177,7 @@ pub async fn require_auth(ctx: &Ctx<AppState>) -> RpcResult<String> {
 
 /// Authenticate a `/api/v1` request. Only API keys work here, so a dashboard session cookie can not
 /// be used against it from another site.
-pub async fn authenticate_rest(state: &AppState, headers: &HeaderMap) -> RpcResult<Principal> {
+pub async fn authenticate_rest(state: &AppState, request: &Parts) -> RpcResult<Principal> {
     // Expired keys count: a server must not open up because its last key ran out.
     let keys = sqlx::query_scalar!(
         r#"SELECT COUNT(*) AS "c!: i64" FROM api_keys WHERE revoked_at IS NULL"#
@@ -185,19 +186,44 @@ pub async fn authenticate_rest(state: &AppState, headers: &HeaderMap) -> RpcResu
     .await?;
     if keys == 0 {
         if state.config.allow_open_api {
+            // A page of another site can make a browser send one, but not with this header.
+            let has_key = request.headers.contains_key(AUTHORIZATION);
+            if !has_key && !request.method.is_safe() && is_cross_origin(request) {
+                return Err(RpcError::forbidden("cross-origin request blocked"));
+            }
             return Ok(Principal::full_access("open_api"));
         }
         return Err(RpcError::unauthorized(
             "No API keys configured. Create an API key in the Kvist dashboard (or set KVIST_ALLOW_OPEN_API=1 for local dev).",
         ));
     }
-    let header = headers
+    let header = (request.headers)
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| RpcError::unauthorized("Missing Authorization: Bearer <token> header"))?;
     let token = bearer_token(header)
         .ok_or_else(|| RpcError::unauthorized("Invalid Authorization scheme"))?;
     authenticate_token(&state.db, token).await
+}
+
+/// Did the page of another site send this? Only browsers say where a request comes from.
+fn is_cross_origin(request: &Parts) -> bool {
+    let Some(origin) = request.headers.get(ORIGIN) else {
+        return false;
+    };
+    // HTTP/2 has the host in the URI.
+    let host = match request.headers.get(HOST) {
+        Some(host) => host.to_str().ok(),
+        None => request.uri.authority().map(|a| a.as_str()),
+    };
+    // "null" is a page without an origin, like a file.
+    let origin = (origin.to_str().ok())
+        .and_then(|origin| origin.split_once("://"))
+        .map(|(_, host)| host);
+    match (origin, host) {
+        (Some(origin), Some(host)) => !origin.eq_ignore_ascii_case(host),
+        _ => true,
+    }
 }
 
 /// The project and branch that an audit log entry is about.

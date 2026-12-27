@@ -134,6 +134,68 @@ fn posix_offset(name: &str) -> Option<i64> {
     parts.next().is_none().then_some(sign * seconds)
 }
 
+/// What `SHOW TimeZone` says once `value` is set, or `None` if it is not a time zone. Unlike for
+/// `AT TIME ZONE`, abbreviations like `PST` are not.
+pub(crate) fn canonical_name(value: &str) -> Option<String> {
+    // `INTERVAL '-08:00' HOUR TO MINUTE`, which counts to the east.
+    let mut words = value.split_whitespace();
+    if (words.next()).is_some_and(|w| w.eq_ignore_ascii_case("interval")) {
+        let offset = words.next()?.trim_matches('\'');
+        let digits = offset.trim_start_matches(['+', '-']);
+        let sign = if offset.starts_with('-') { '+' } else { '-' };
+        return posix_offset(&format!("{sign}{digits}")).map(fixed_name);
+    }
+    // Hours to the east.
+    if let Ok(hours) = value.parse::<f64>() {
+        let is_near = hours.abs() < 168.0;
+        return is_near.then(|| fixed_name((hours * 3600.0).round() as i64));
+    }
+    if let Some(zone) = (TZ_VARIANTS.iter()).find(|z| z.name().eq_ignore_ascii_case(value)) {
+        return Some(zone.name().to_string());
+    }
+    is_posix(value).then(|| value.to_string())
+}
+
+/// Is this like `<+03>-03`, `UTC+3` or `CET-1CEST`?
+fn is_posix(value: &str) -> bool {
+    let after_name = |s: &str| match s.strip_prefix('<') {
+        Some(quoted) => quoted.split_once('>').map(|(_, rest)| rest.to_string()),
+        None => Some(
+            s.trim_start_matches(|c: char| c.is_ascii_alphabetic())
+                .into(),
+        ),
+    };
+    let Some(rest) = after_name(value) else {
+        return false;
+    };
+    let end = rest.find(|c: char| !(c.is_ascii_digit() || "+-:".contains(c)));
+    let (offset, summer) = rest.split_at(end.unwrap_or(rest.len()));
+    let offset = match offset.starts_with(['+', '-']) {
+        true => offset.to_string(),
+        false => format!("+{offset}"),
+    };
+    let is_name = |c: char| c.is_ascii_alphabetic() || c == '<';
+    posix_offset(&offset).is_some() && (summer.is_empty() || summer.starts_with(is_name))
+}
+
+/// The POSIX name of a zone that is always `seconds` east of UTC, like `<+05:30>-05:30`.
+fn fixed_name(seconds: i64) -> String {
+    let (h, m, s) = (
+        seconds.abs() / 3600,
+        seconds.abs() / 60 % 60,
+        seconds.abs() % 60,
+    );
+    let mut offset = format!("{h:02}");
+    if m > 0 || s > 0 {
+        offset += &format!(":{m:02}");
+    }
+    if s > 0 {
+        offset += &format!(":{s:02}");
+    }
+    let (east, west) = if seconds < 0 { ('-', '+') } else { ('+', '-') };
+    format!("<{east}{offset}>{west}{offset}")
+}
+
 fn out_of_range() -> SqlError {
     SqlError::Pg {
         code: "22008",

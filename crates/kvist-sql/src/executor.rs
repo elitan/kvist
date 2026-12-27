@@ -22,7 +22,7 @@ use crate::commit::{Effects, LockSet, WriteSet, diff_key, merge_counters};
 use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
 use crate::composite::{RowType, eval_field};
 use crate::ctid::{CtidUse, query_uses_ctid, statement_uses_ctid};
-use crate::error::{SqlError, SqlResult, describe_key};
+use crate::error::{ErrorFields, SqlError, SqlResult, describe_key};
 use crate::eval::{OuterRow, RowEnv, WasRead, count_volatile_call, eval_expr, pin_now_us};
 use crate::foreign_keys::{ParentChange, check_references};
 use crate::interrupt::{ClientWait, Interrupt, Locker, parse_duration_ms};
@@ -127,6 +127,7 @@ pub(crate) use select::{
 };
 use sequences::{UsedSequences, save_sequence, sequence_columns};
 pub(crate) use sequences::{for_each_sequence_name, is_sequence_function};
+use settings::Settings;
 pub(crate) use srf::{builtin_srf_columns, is_builtin_srf};
 use stream::Offer;
 pub use stream::{PART_BYTES, RowStream};
@@ -1181,7 +1182,7 @@ pub struct Session {
     channel_actions: Vec<ChannelAction>,
     /// Last accumulated `ReadSet` for standalone auto-commit tracked queries.
     last_read_set: RefCell<Option<ReadSet>>,
-    settings: HashMap<String, String>,
+    settings: Settings,
     /// What `RESET` goes back to, where that is not the default of the server.
     startup_settings: HashMap<String, String>,
     /// Deferred `set_config(name, val, is_local)` updates collected while evaluating expressions.
@@ -1311,6 +1312,16 @@ fn fixed_setting(name: &str) -> Option<&'static str> {
         trgm::STRICT_WORD_THRESHOLD => "0.5",
         _ => return default_setting(name),
     })
+}
+
+fn is_duration(name: &str) -> bool {
+    matches!(
+        name,
+        "statement_timeout"
+            | "lock_timeout"
+            | "idle_in_transaction_session_timeout"
+            | "client_connection_check_interval"
+    )
 }
 
 fn no_savepoint(name: &str) -> SqlError {
@@ -3122,118 +3133,13 @@ impl Session {
                 self.set_read_only(parse_bool_setting(clean)?)?;
                 return Ok(QueryResult::empty("SET"));
             }
-            "default_transaction_isolation" => {
-                if !clean.eq_ignore_ascii_case("default") {
-                    let Some(iso) = parse_isolation_level(clean) else {
-                        return Err(SqlError::Pg {
-                            code: "22023",
-                            message: format!(
-                                "invalid value for parameter \"default_transaction_isolation\": \"{clean}\""
-                            ),
-                        });
-                    };
-                    let old = self.settings.insert(
-                        "default_transaction_isolation".into(),
-                        isolation_name(iso).into(),
-                    );
-                    if let Some(tx) = self.tx.as_mut() {
-                        tx.rollback_settings
-                            .push(("default_transaction_isolation".into(), old.clone()));
-                        if is_local {
-                            tx.local_settings
-                                .push(("default_transaction_isolation".into(), old));
-                        } else {
-                            tx.local_settings
-                                .retain(|(n, _)| n != "default_transaction_isolation");
-                        }
-                    }
-                    return Ok(QueryResult::empty("SET"));
-                }
-            }
-            "default_transaction_read_only" => {
-                if !clean.eq_ignore_ascii_case("default") {
-                    let ro = parse_bool_setting(clean)?;
-                    let old = self.settings.insert(
-                        "default_transaction_read_only".into(),
-                        if ro { "on" } else { "off" }.into(),
-                    );
-                    if let Some(tx) = self.tx.as_mut() {
-                        tx.rollback_settings
-                            .push(("default_transaction_read_only".into(), old.clone()));
-                        if is_local {
-                            tx.local_settings
-                                .push(("default_transaction_read_only".into(), old));
-                        } else {
-                            tx.local_settings
-                                .retain(|(n, _)| n != "default_transaction_read_only");
-                        }
-                    }
-                    return Ok(QueryResult::empty("SET"));
-                }
-            }
-            "kvist.branch" => {
-                return Err(SqlError::feature_not_supported(
-                    "a connection cannot change branch; connect to the other branch instead",
-                ));
-            }
-            "kvist.as_of_commit" => {
-                let target = parse_as_of_commit_setting(clean)?;
-                // Same error for unknown commits and other branches' commits, so a
-                // connection learns nothing about branches it cannot open.
-                if let Some(cid) = target
-                    && !self.store.branch_contains_commit(&self.branch, cid)?
-                {
-                    return Err(SqlError::invalid_value(format!(
-                        "commit {} is not in the history of this branch",
-                        cid.0
-                    )));
-                }
-                self.pin_commit(target, is_local)?;
-            }
-            "kvist.track_reads" => {
-                let on = parse_bool_setting(clean)?;
-                if let Some(tx) = self.tx.as_mut() {
-                    tx.track_reads = on;
-                }
-                if !is_local {
-                    self.track_reads = on;
-                    if !on {
-                        *self.last_read_set.borrow_mut() = None;
-                    }
-                }
-            }
-            "statement_timeout"
-            | "lock_timeout"
-            | "idle_in_transaction_session_timeout"
-            | "client_connection_check_interval" => {
-                parse_duration_ms(&lower, clean)?;
-            }
-            "default_text_search_config" => tsearch::Config::check_default(clean)?,
-            _ if trgm::is_threshold(&lower) && !clean.eq_ignore_ascii_case("default") => {
-                trgm::parse_threshold(&lower, clean)?;
-            }
             _ => {}
         }
-        if lower == "search_path" {
-            self.schema_cache.get_mut().1.clear();
-        }
-        let old = if clean.eq_ignore_ascii_case("default") {
-            match self.initial_setting(&lower) {
-                Some(v) => self.settings.insert(lower.clone(), v),
-                None => self.settings.remove(&lower),
-            }
-        } else {
-            self.settings.insert(lower.clone(), value.to_string())
+        let value = match clean.eq_ignore_ascii_case("default") {
+            true => self.initial_setting(&lower),
+            false => Some(self.checked_setting(&lower, value)?),
         };
-        if let Some(tx) = self.tx.as_mut() {
-            tx.rollback_settings.push((lower.clone(), old.clone()));
-            if is_local {
-                tx.local_settings.push((lower, old));
-            } else {
-                // Outlives the transaction, unlike an earlier `SET LOCAL`.
-                tx.local_settings.retain(|(n, _)| *n != lower);
-            }
-        }
+        self.apply_set_config(&lower, value.as_deref(), is_local)?;
         Ok(QueryResult::empty("SET"))
     }
 
@@ -8215,8 +8121,8 @@ impl Session {
                 if name == "__kvist_regtype"
                     && let Value::Int64(oid) = v
                 {
-                    if let Some(name) = self.composite_with_oid(oid)? {
-                        return Ok(Value::Text(name));
+                    if let Some(ty) = self.composite_with_oid(oid)? {
+                        return Ok(Value::Text(ty.pg_display_name()));
                     }
                     return Ok(Value::Text(format_pg_type(oid as i32, -1, enums)));
                 }
@@ -8464,8 +8370,8 @@ impl Session {
                             .get(1)
                             .and_then(|v| v.as_i64().ok().flatten())
                             .unwrap_or(-1) as i32;
-                        if let Some(name) = self.composite_with_oid(toid.into())? {
-                            return Ok(Value::Text(name));
+                        if let Some(ty) = self.composite_with_oid(toid.into())? {
+                            return Ok(Value::Text(ty.pg_display_name()));
                         }
                         self.with_catalog(|c, v| {
                             Ok(Value::Text(format_pg_type(toid, typmod, c.enums(v)?)))
@@ -8527,49 +8433,15 @@ impl Session {
                             .get(2)
                             .and_then(|v| v.as_bool().ok().flatten())
                             .unwrap_or(false);
-                        // Validate all special settings UPFRONT before any DML commits!
-                        if key == "kvist.branch" {
-                            return Err(SqlError::feature_not_supported(
-                                "a connection cannot change branch; connect to the other branch instead",
-                            ));
-                        }
-                        if let Some(ref raw) = raw_opt {
-                            match key.as_str() {
-                                "statement_timeout"
-                                | "lock_timeout"
-                                | "idle_in_transaction_session_timeout"
-                                | "client_connection_check_interval" => {
-                                    parse_duration_ms(&key, raw.trim())?;
-                                }
-                                "default_text_search_config" => {
-                                    tsearch::Config::check_default(raw.trim())?;
-                                }
-                                "kvist.as_of_commit" => {
-                                    let target = parse_as_of_commit_setting(raw.trim())?;
-                                    if let Some(cid) = target
-                                        && !self.store.branch_contains_commit(&self.branch, cid)?
-                                    {
-                                        return Err(SqlError::invalid_value(format!(
-                                            "commit {} is not in the history of this branch",
-                                            cid.0
-                                        )));
-                                    }
-                                    self.ensure_tx_can_move("kvist.as_of_commit")?;
-                                }
-                                "kvist.track_reads" => {
-                                    parse_bool_setting(raw.trim())?;
-                                }
-                                _ if trgm::is_threshold(&key) => {
-                                    trgm::parse_threshold(&key, raw)?;
-                                }
-                                _ => {}
-                            }
-                        } else if key == "kvist.as_of_commit" {
+                        if key == "kvist.as_of_commit" {
                             self.ensure_tx_can_move("kvist.as_of_commit")?;
                         }
-                        let returned = raw_opt
-                            .clone()
-                            .unwrap_or_else(|| self.initial_setting(&key).unwrap_or_default());
+                        // Checked before any changes of the statement are committed.
+                        let raw_opt = match raw_opt {
+                            Some(raw) => Some(self.checked_setting(&key, &raw)?),
+                            None => self.initial_setting(&key),
+                        };
+                        let returned = raw_opt.clone().unwrap_or_default();
                         self.pending_settings
                             .borrow_mut()
                             .push((key, raw_opt, is_local));
@@ -10129,15 +10001,17 @@ pub(crate) fn index_range(
 pub(crate) fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
     match (v, dt) {
         // NaN is greater than all numbers.
-        (Value::Float64(f), DataType::Int2 | DataType::Int4 | DataType::Int8) if f.is_nan() => {
+        (Value::Float64(f), DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Int8)
+            if f.is_nan() =>
+        {
             Ok((Value::Int64(i64::MAX), false))
         }
-        (Value::Float64(f), DataType::Int2 | DataType::Int4 | DataType::Int8) => {
+        (Value::Float64(f), DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Int8) => {
             let down = f.floor();
             let i = down as i64;
             Ok((Value::Int64(i), down == f && i as f64 == f))
         }
-        (Value::Numeric(n), DataType::Int2 | DataType::Int4 | DataType::Int8) => {
+        (Value::Numeric(n), DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Int8) => {
             let down = n.floor()?;
             Ok(match down.to_i64() {
                 Ok(i) => (Value::Int64(i), down == n),
@@ -10149,7 +10023,9 @@ pub(crate) fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
         // round what it stored.
         (v, DataType::Float4) => Ok((v.as_f64()?.map_or(Value::Null, Value::Float64), true)),
         // Out-of-range integers simply match nothing.
-        (v, DataType::Int2 | DataType::Int4) => Ok((v.cast_to(&DataType::Int8)?, true)),
+        (v, DataType::Int2 | DataType::Int4 | DataType::Oid) => {
+            Ok((v.cast_to(&DataType::Int8)?, true))
+        }
         (Value::Timestamp(us) | Value::LocalTimestamp(us), DataType::Date) => {
             let exact = us.rem_euclid(86_400_000_000) == 0;
             Ok((Value::Timestamp(us).cast_to(dt)?, exact))

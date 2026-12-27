@@ -77,6 +77,9 @@ pub fn extract_tls_sni(record: &[u8]) -> Option<String> {
 
 /// Convert an SNI hostname (`pr-42.acme.db.kvist.local` or `pr-42.db.kvist.local`)
 /// into a Kvist route key given an optional base domain (`db.kvist.local`).
+///
+/// `None` is for hosts outside of the domain. One in it with more labels than a branch can have is
+/// returned as it is, which no branch is called: that must not lead to a branch by accident.
 pub fn route_key_from_sni(hostname: &str, base_domain: Option<&str>) -> Option<String> {
     let host = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() {
@@ -101,7 +104,7 @@ pub fn route_key_from_sni(hostname: &str, base_domain: Option<&str>) -> Option<S
     match labels.as_slice() {
         [branch] => Some((*branch).to_string()),
         [branch, project] => Some(format!("{project}/{branch}")),
-        _ => Some(labels[0].to_string()),
+        _ => Some(prefix.to_string()),
     }
 }
 
@@ -164,6 +167,10 @@ mod tests {
             route_key_from_sni("feat-auth.db.kvist.local", Some("db.kvist.local")).as_deref(),
             Some("feat-auth")
         );
+        for host in ["a.b.c", "main.default.x", "main.default.x.y", "main..x"] {
+            let key = route_key_from_sni(&format!("{host}.db.kvist.local"), Some("db.kvist.local"));
+            assert_eq!(key.as_deref(), Some(host));
+        }
         assert_eq!(route_key_from_sni("db.example.com", None), None);
         assert_eq!(route_key_from_sni("db.example.com", Some("")), None);
     }

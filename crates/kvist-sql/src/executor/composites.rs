@@ -42,16 +42,15 @@ impl Session {
         Ok(found.map(RowType::named))
     }
 
-    /// How `format_type` shows a composite type, or an array of one.
-    pub(super) fn composite_with_oid(&self, oid: i64) -> SqlResult<Option<String>> {
+    /// The composite type, or array of one, that has this OID.
+    pub fn composite_with_oid(&self, oid: i64) -> SqlResult<Option<DataType>> {
         if !crate::pg_catalog::may_be_composite(oid) {
             return Ok(None);
         }
         let types = self.with_view(|v| list_composites(v))?;
         Ok(types.into_iter().map(RowType::named).find_map(|ty| {
             let is_array = oid == composite_array_type_oid(&ty);
-            (is_array || oid == composite_type_oid(&ty))
-                .then(|| composite_type(ty, is_array).pg_display_name())
+            (is_array || oid == composite_type_oid(&ty)).then(|| composite_type(ty, is_array))
         }))
     }
 
