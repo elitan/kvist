@@ -7274,31 +7274,40 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<Vec<Vec<Value>>> {
         let outer = &self.outer()[..];
-        let conditions: Vec<_> = (conditions.iter())
-            .map(|e| self.with_known_results(e))
-            .collect();
-        let conditions = conditions.iter().map(|e| &**e).collect();
-        let conditions = self.compile_conditions(conditions, names, params);
         let limit = limit.unwrap_or(usize::MAX);
         let mut kept = Vec::with_capacity(rows.len().min(limit));
-        for r in rows {
-            self.interrupt.tick()?;
-            if kept.len() >= limit {
-                break;
+        let mut rows = rows.into_iter();
+        'known: loop {
+            let conditions: Vec<_> = (conditions.iter())
+                .map(|e| self.with_known_results(e))
+                .collect();
+            let mut unknown = Vec::new();
+            (conditions.iter()).for_each(|e| known_values::collect_values(e, true, &mut unknown));
+            let conditions = conditions.iter().map(|e| &**e).collect();
+            let conditions = self.compile_conditions(conditions, names, params);
+            for r in rows.by_ref() {
+                self.interrupt.tick()?;
+                if kept.len() >= limit {
+                    break;
+                }
+                let env = RowEnv {
+                    col_names: names,
+                    values: &r,
+                    types,
+                    params,
+                    active_branch: &self.branch,
+                    outer,
+                };
+                if self.all_true(&conditions, &env, ctes)? {
+                    kept.push(r);
+                }
+                // This row was the first one that needed a subquery.
+                if unknown.iter().any(|q| self.known_value(q).is_some()) {
+                    continue 'known;
+                }
             }
-            let env = RowEnv {
-                col_names: names,
-                values: &r,
-                types,
-                params,
-                active_branch: &self.branch,
-                outer,
-            };
-            if self.all_true(&conditions, &env, ctes)? {
-                kept.push(r);
-            }
+            return Ok(kept);
         }
-        Ok(kept)
     }
 
     /// The result of a query with aggregates or `GROUP BY` for the rows of its `FROM`.

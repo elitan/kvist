@@ -45,6 +45,7 @@ mod tests {
         "FOLDED",
         "FOUND",
         "HASHED",
+        "INTERPRETED",
         "JOIN_SEARCHES",
         "KEEP_WHOLE_BATCHES",
         "KEPT_ROWS",
