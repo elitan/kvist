@@ -1302,7 +1302,6 @@ dependencies = [
  "rand 0.9.5",
  "serde",
  "thiserror",
- "tracing",
 ]
 
 [[package]]

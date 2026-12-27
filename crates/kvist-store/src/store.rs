@@ -575,9 +575,12 @@ impl StoreShared {
         self.checkpointer.request(|| {
             let core = Arc::clone(&self.core);
             move || {
-                // Nobody waits for this, and the commits that fail from now on don't know the cause.
+                // Nobody waits for this, and no change is accepted from now on. `kvistdb` has no
+                // `tracing` subscriber.
                 if let Err(e) = core.checkpoint_if_due() {
-                    tracing::error!(error = %e, "automatic checkpoint failed");
+                    eprintln!(
+                        "kvistdb: automatic checkpoint failed, read-only until a restart: {e}"
+                    );
                 }
             }
         });

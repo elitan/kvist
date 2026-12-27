@@ -11,4 +11,3 @@ rand.workspace = true
 serde.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
-tracing.workspace = true
