@@ -17,6 +17,8 @@ use server::{AppState, KvistRuntimeConfig};
 
 fn main() -> anyhow::Result<()> {
     let runtime_cfg = KvistRuntimeConfig::from_env();
+    // All projects are in this process. A `kvistdb` may be one of many on its machine.
+    kvist_db::share_part_of_memory();
     kvist_db::server_runtime(runtime_cfg.proxy_max_connections)?.block_on(run(runtime_cfg))
 }
 

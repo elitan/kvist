@@ -50,7 +50,7 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
     let clock = Arc::new(SimClock::new(1_700_000_000_000));
 
     let config = StoreConfig {
-        cache_pages: 128, // Small cache forces heavy eviction + disk reads!
+        cache_pages: Some(128), // Small cache forces heavy eviction + disk reads!
         sync_wal_on_commit: true,
         auto_checkpoint_wal_bytes: 32 * 1024, // Frequent checkpoints
         history_retention: Some(HISTORY_RETENTION),

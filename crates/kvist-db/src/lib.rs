@@ -28,6 +28,7 @@ pub use embed::KvistDb;
 pub use kvist_sql::{DataType, QueryResult, Session, SqlDiffRow, SqlError, SqlResult, Value};
 pub use kvist_store::{
     BranchInfo, CommitId, DiffEntry, PAGE_SIZE, SnapshotInfo, StoreConfig, StoreError,
+    share_part_of_memory,
 };
 pub use kvist_wire::telemetry::{CancelOutcome, MAX_LOG_ENTRIES, MAX_STATEMENTS};
 pub use kvist_wire::{redact_sql, server_runtime};

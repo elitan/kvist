@@ -84,6 +84,21 @@ Time travel and `--at` reach back 7 days. Older history is dropped every hour, o
 
 The full server has no such option. It uses the point-in-time window of each project instead (see [Backups](#backups-and-restore)), but always keeps the last hour, and cleans up at most every 6 hours.
 
+### Memory
+
+Kvist keeps data pages in memory, so that it does not have to read them again:
+
+- `kvistdb` uses up to 256 MB, also on large machines, because there can be many of them on one machine.
+- The full server uses a quarter of the memory of the machine, or of the container if that has a limit, but at least 256 MB and at most 1 GB. All projects share it.
+
+Set `KVIST_CACHE_MB` to choose another size for either of them. If your tables and indexes are larger than 256 MB, a larger size makes queries on them faster:
+
+```sh
+KVIST_CACHE_MB=2048 kvistdb
+```
+
+Leave room for the rest. Queries and connections need memory too, and so do changes that are not yet in the data file: up to 256 MB for each project.
+
 ## Connect
 
 All branches share one proxy port (`54320` by default). Put the branch name in the username and use that branch's password (from **Connect** in the dashboard, or `/api/v1/branches/{slug}/connection`):
@@ -279,6 +294,7 @@ All environment variables are optional (see [`.env.example`](../.env.example)):
 | `KVIST_PROXY_MAX_CONNECTIONS` / `KVIST_PROXY_MAX_CONNECTIONS_PER_BRANCH` | `1024` / `256` | Most open connections, in total and for one branch |
 | `KVIST_SHUTDOWN_DRAIN_SECS` | `5` | How long open connections get to finish when the server stops |
 | `KVIST_MIN_FREE_DISK_MB` | `100` | Report the server as unhealthy, and refuse backups and restores, when less disk space is free |
+| `KVIST_CACHE_MB` | a quarter of the memory, 256 to 1024 | Memory for data pages, shared by all projects. Also works for `kvistdb`, where the default is 256 (see [Memory](#memory)) |
 | `KVIST_MAX_COPY_BYTES` | `268435456` | Largest `COPY FROM STDIN` (256 MiB). Also works for `kvistdb` |
 | `BACKUP_SCHEDULE` / `BACKUP_KEEP` | daily / `14` | When to back up the control-plane database (`off` disables it), and how many to keep |
 | `BACKUP_DIR` | `data/backups` | Where those backups are stored |

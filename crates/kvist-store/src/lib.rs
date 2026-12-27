@@ -19,6 +19,7 @@ mod flush;
 mod gc;
 pub mod io;
 mod locks;
+mod memory;
 pub mod page;
 pub mod reactive;
 pub mod store;
@@ -30,6 +31,7 @@ mod writeback;
 pub use btree::{
     BTreeCursor, DiffEntry, DiffRange, DiffStats, MergeConflict, Shorten, ValueReader,
 };
+pub use cache::share_part_of_memory;
 pub use dag::{BranchInfo, CatalogVersion, CommitId, CommitNode, MergeStrategy, SnapshotInfo};
 pub use error::{Result, StoreError};
 pub use io::{Clock, DirLock, OsFileIo, SimClock, SimIo, StorageIo, SystemClock};
@@ -127,7 +129,10 @@ mod tests {
     fn rough_range_size_counts_leaves_next_to_internal_pages() {
         use btree::btree_rough_range_size;
         use page::{LeafValueOwned, Page};
-        let (io, cache) = (SimIo::new(), cache::PageCache::new(64));
+        let (io, cache) = (
+            SimIo::new(),
+            cache::PageCache::new(cache::CacheBudget::new(64)),
+        );
         let key = |i: u32| i.to_be_bytes().to_vec();
         let leaf = |pid: PageId, keys: std::ops::Range<u32>| {
             let entries: Vec<_> = keys

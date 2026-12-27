@@ -71,7 +71,7 @@ impl Disks {
 
     fn open(&self, cache_pages: usize) -> KvistStore {
         let config = StoreConfig {
-            cache_pages,
+            cache_pages: Some(cache_pages),
             history_retention: Some(std::time::Duration::ZERO),
             ..StoreConfig::default()
         };
