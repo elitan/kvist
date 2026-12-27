@@ -1587,6 +1587,7 @@ fn fits(v: &Value, t: &DataType) -> bool {
         (Value::Null, _) => true,
         (Value::Int64(_), DataType::Int8) => true,
         (Value::Int64(n), DataType::Int4) => i32::try_from(*n).is_ok(),
+        (Value::Int64(n), DataType::Oid) => u32::try_from(*n).is_ok(),
         (Value::Int64(n), DataType::Int2) => i16::try_from(*n).is_ok(),
         (Value::Float64(_), DataType::Float4 | DataType::Float8) => true,
         (Value::Timestamp(_), DataType::Timestamp) => true,
@@ -1633,7 +1634,7 @@ pub(super) fn settle_types(columns: Columns, rows: &mut [Vec<Value>]) -> Vec<Col
             match converted {
                 Some(v) => row[i] = v,
                 None if matches!(v, Value::Int64(_))
-                    && matches!(data_type, DataType::Int2 | DataType::Int4) =>
+                    && matches!(data_type, DataType::Int2 | DataType::Int4 | DataType::Oid) =>
                 {
                     data_type = DataType::Int8;
                 }

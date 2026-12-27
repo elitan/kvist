@@ -442,7 +442,7 @@ fn constants(
         Expr::AnyAll { right, .. } => {
             // The type of the column's values, which the filter goes by.
             let item = match dt {
-                DataType::Int2 | DataType::Int4 => DataType::Int8,
+                DataType::Int2 | DataType::Int4 | DataType::Oid => DataType::Int8,
                 DataType::Float4 => DataType::Float8,
                 dt => dt.clone(),
             };
@@ -529,7 +529,7 @@ pub(crate) fn has_one_key_per_value(dt: &DataType) -> bool {
 fn equal_value(v: Value, dt: &DataType) -> Equal {
     let at_most_one = match (&v, dt) {
         // From here on, several integers round to the same float.
-        (Value::Float64(f), DataType::Int2 | DataType::Int4 | DataType::Int8) => {
+        (Value::Float64(f), DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Int8) => {
             f.abs() < (1i64 << f64::MANTISSA_DIGITS) as f64
         }
         (Value::Float64(_), DataType::Numeric) => false,

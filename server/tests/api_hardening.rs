@@ -39,6 +39,72 @@ async fn open_server() -> Server {
     Server::start_with(|config| config.allow_open_api = true).await
 }
 
+/// Pages of other sites can send requests that no browser asks about first, like a form that posts
+/// text.
+#[tokio::test]
+async fn an_open_api_takes_no_writes_from_other_sites() {
+    let server = open_server().await;
+    server.project("Alpha").await;
+    let send = async |method: &str, path: &str, headers: &[(&str, &str)]| {
+        let mut req = Request::builder().method(method).uri(path);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let resp = (server.router.clone())
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let snapshots = "/api/v1/projects/alpha/branches/main/snapshots";
+    let host = ("host", "localhost:8080");
+    for origin in [
+        "https://evil.example",
+        "http://localhost",
+        "http://localhost:3000",
+        "http://localhost:8080.evil.example",
+        "null",
+        "",
+    ] {
+        for (method, path) in [
+            ("POST", snapshots),
+            ("POST", "/api/v1/branches/main/rotate-password"),
+            ("POST", "/api/v1/branches/main/query"),
+            ("DELETE", "/api/v1/branches/main"),
+        ] {
+            let (status, body) = send(method, path, &[host, ("origin", origin)]).await;
+            assert_eq!(status, 403, "{method} {path} from {origin:?}: {body}");
+            assert_eq!(body, r#"{"error":"cross-origin request blocked"}"#);
+        }
+        let (status, body) = send("GET", snapshots, &[host, ("origin", origin)]).await;
+        assert_eq!((status, body.as_str()), (200, r#"{"snapshots":[]}"#));
+    }
+    // It is not clear where these come from.
+    let (status, _) = send("POST", snapshots, &[("origin", "http://localhost:8080")]).await;
+    assert_eq!(status, 403);
+    for headers in [
+        &[host][..],
+        &[host, ("origin", "http://localhost:8080")],
+        &[host, ("origin", "https://LOCALHOST:8080")],
+        // Another site can't send this without asking first.
+        &[
+            host,
+            ("origin", "https://evil.example"),
+            ("authorization", "Bearer x"),
+        ],
+    ] {
+        let (status, body) = send("POST", snapshots, headers).await;
+        assert_eq!(status, 201, "{headers:?}: {body}");
+    }
+    let http2 = format!("http://localhost:8080{snapshots}");
+    let (status, _) = send("POST", &http2, &[("origin", "http://localhost:8080")]).await;
+    assert_eq!(status, 201);
+}
+
 /// Run SQL like the dashboard does. The root branch is protected, so it says that this is fine.
 async fn run(server: &Server, branch: &Target, sql: &str) -> Value {
     let input = json!({ "branchId": branch.id, "sql": sql, "confirmProtectedWrite": true });

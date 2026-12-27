@@ -430,7 +430,11 @@ async fn reject_before_startup(
 
 /// Tell a client why it can't log in. One that does not read must not keep its connection slot:
 /// what it was sent before, like the answer to its protocol options, can fill the buffers.
-async fn turn_away<S: AsyncWrite + Unpin>(client: &mut S, sqlstate: &str, message: &str) {
+pub(crate) async fn turn_away<S: AsyncWrite + Unpin>(
+    client: &mut S,
+    sqlstate: &str,
+    message: &str,
+) {
     let error = encode_pg_error(sqlstate, message);
     let _ = tokio::time::timeout(LINGER, client.write_all(&error)).await;
 }

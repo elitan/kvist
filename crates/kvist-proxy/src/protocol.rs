@@ -9,10 +9,13 @@ use kvist_wire::auth::{
     MAX_SASL_MESSAGE_LEN, ScramServerState, random_password, write_auth_sasl,
     write_auth_sasl_continue,
 };
-use kvist_wire::codec::write_negotiate_protocol_version;
+use kvist_wire::codec::{
+    NEWEST_PROTOCOL, is_supported_protocol, unsupported_protocol, write_negotiate_protocol_version,
+};
+use kvist_wire::startup::{CLIENT_ADDR_PARAM, PROTOCOL_OPTION_PREFIX, join_options, take_route};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
-use crate::server::relay;
+use crate::server::{relay, turn_away};
 
 /// As long as the server of a branch gives a client to log in.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -20,11 +23,6 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
 const SSL_REQUEST_CODE: u32 = 80877103;
 const GSS_REQUEST_CODE: u32 = 80877104;
 const CANCEL_REQUEST_CODE: u32 = 80877102;
-const PROTOCOL_V3_0: u32 = 196608;
-/// Startup parameter that tells the branch backend who the proxy connects for.
-const CLIENT_ADDR_PARAM: &str = "kvist.client_addr";
-/// Protocol options that a client may ask for, see `write_negotiate_protocol_version`.
-const PROTOCOL_OPTION_PREFIX: &str = "_pq_.";
 /// The longest startup packet, both from a client and for the server of a branch, which has the
 /// same limit in `kvist-wire`.
 pub(crate) const MAX_STARTUP_LEN: usize = 16 * 1024;
@@ -73,8 +71,8 @@ pub enum HandshakeStep {
 /// Declines `GSSENCRequest` with `'N'` automatically; returns `SslRequested` on
 /// `SSLRequest` so the caller can decide whether to upgrade to TLS or decline with `'N'`.
 ///
-/// Also declines protocol options. If that was left to the server of a branch, the answer would
-/// tell clients that the branch exists.
+/// Also declines protocol options and versions after 3.0. If that was left to the server of a
+/// branch, the answer would tell clients that the branch exists.
 pub async fn read_handshake_step<S>(stream: &mut S) -> Result<HandshakeStep>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -134,25 +132,25 @@ where
                     raw_bytes,
                 }));
             }
-            PROTOCOL_V3_0 => {
+            _ if is_supported_protocol(code) => {
                 let startup = parse_v3_startup(&body[4..])?;
-                if !startup.unknown_options.is_empty() {
+                if code != NEWEST_PROTOCOL || !startup.unknown_options.is_empty() {
                     let mut out = BytesMut::new();
-                    write_negotiate_protocol_version(&mut out, 0, &startup.unknown_options);
+                    write_negotiate_protocol_version(&mut out, &startup.unknown_options);
                     let sent = async {
                         stream.write_all(&out).await?;
                         stream.flush().await
                     };
                     sent.await.map_err(|e| {
-                        KvistError::Proxy(format!("failed declining protocol options: {e}"))
+                        KvistError::Proxy(format!("failed negotiating the protocol: {e}"))
                     })?;
                 }
                 return Ok(HandshakeStep::Startup(startup));
             }
-            other => {
-                return Err(KvistError::Proxy(format!(
-                    "unsupported PostgreSQL protocol code: {other}"
-                )));
+            _ => {
+                let message = unsupported_protocol(code);
+                turn_away(stream, "0A000", &message).await;
+                return Err(KvistError::Proxy(message));
             }
         }
     }
@@ -220,12 +218,12 @@ fn parse_v3_startup(payload: &[u8]) -> Result<ParsedStartup> {
 
     for (k, v) in params {
         if k == "options" {
-            let (extracted, cleaned_opts) = extract_route_from_options(&v);
-            if let Some(r) = extracted {
-                route = RouteResolution::Options(r);
+            let (branch, rest) = take_route(&v);
+            if let Some(branch) = branch {
+                route = RouteResolution::Options(branch);
             }
-            if !cleaned_opts.is_empty() {
-                rewritten_params.push((k, cleaned_opts));
+            if !rest.is_empty() {
+                rewritten_params.push((k, join_options(&rest)));
             }
         } else if k == "user" {
             if let Some((real_user, branch_token)) = v.split_once('@')
@@ -264,45 +262,6 @@ fn parse_v3_startup(payload: &[u8]) -> Result<ParsedStartup> {
     })
 }
 
-/// Extract `endpoint=<branch>` or `-c kvist.branch=<branch>` from PostgreSQL `options` string
-/// and return the remaining options cleanly stripped.
-fn extract_route_from_options(options: &str) -> (Option<String>, String) {
-    let tokens: Vec<&str> = options.split_whitespace().collect();
-    let mut extracted = None;
-    let mut kept: Vec<&str> = Vec::with_capacity(tokens.len());
-    let mut idx = 0;
-
-    while idx < tokens.len() {
-        let tok = tokens[idx];
-        let normalized = tok.trim_start_matches("--").trim_start_matches("-c");
-        if let Some(val) = normalized
-            .strip_prefix("endpoint=")
-            .or_else(|| normalized.strip_prefix("kvist.branch="))
-            && !val.is_empty()
-        {
-            extracted = Some(val.to_string());
-            idx += 1;
-            continue;
-        }
-        if tok == "-c" && idx + 1 < tokens.len() {
-            let next = tokens[idx + 1];
-            if let Some(val) = next
-                .strip_prefix("endpoint=")
-                .or_else(|| next.strip_prefix("kvist.branch="))
-                && !val.is_empty()
-            {
-                extracted = Some(val.to_string());
-                idx += 2;
-                continue;
-            }
-        }
-        kept.push(tok);
-        idx += 1;
-    }
-
-    (extracted, kept.join(" "))
-}
-
 /// Adds the client's address to a startup packet, for the backend's list of sessions.
 pub(crate) fn startup_with_client_addr(packet: &[u8], addr: &std::net::SocketAddr) -> Vec<u8> {
     let mut out = packet[..packet.len() - 1].to_vec();
@@ -328,7 +287,7 @@ pub fn encode_v3_startup(params: &[(String, String)]) -> Vec<u8> {
     let total_len = (4 + 4 + payload.len()) as u32;
     let mut out = Vec::with_capacity(total_len as usize);
     out.extend_from_slice(&total_len.to_be_bytes());
-    out.extend_from_slice(&PROTOCOL_V3_0.to_be_bytes());
+    out.extend_from_slice(&NEWEST_PROTOCOL.to_be_bytes());
     out.extend_from_slice(&payload);
     out
 }

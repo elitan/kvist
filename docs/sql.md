@@ -64,6 +64,8 @@ COPY users TO STDOUT WITH (FORMAT binary);
 COPY users FROM STDIN WITH (ON_ERROR ignore);
 COPY users FROM STDIN WHERE id > 1;
 COPY users TO '/tmp/users.csv';
+SET DateStyle = 'German';
+SET bytea_output = 'escape';
 
 -- Queries
 SELECT * FROM users NATURAL JOIN users AS u;
@@ -113,7 +115,7 @@ Event triggers, two-phase commit (`PREPARE TRANSACTION`), logical replication sl
 - Deferred foreign keys are checked at the end of each statement, not at commit. Deferred `UNIQUE` and `PRIMARY KEY` constraints are checked at commit or `SET CONSTRAINTS ... IMMEDIATE`.
 - `JSON` columns are stored like `JSONB`, and `CHAR(n)` like `VARCHAR(n)`: it is not padded, and spaces at the end count.
 - Numbers with a fraction in `JSON` and `JSONB` have the precision of `DOUBLE PRECISION`: `100.00` becomes `100.0`, and only about 16 digits are kept. Store exact amounts as text, or in a `NUMERIC` column.
-- `SET TIME ZONE` is accepted, but times are always read and shown in UTC. Use `AT TIME ZONE` for others.
+- `TimeZone` is checked and reported to clients, but times are always read and shown in UTC. Use `AT TIME ZONE` for others.
 - The name of a table is a type for arguments, results and variables of functions, but not for columns and casts.
 - In `FROM generate_series(1, 2) AS s(n)`, `s` is a row with the column `n`, not a number. Use `n`.
 - Times always keep microseconds: the precision in `TIME(0)` or `TIMESTAMP(3)` is ignored.

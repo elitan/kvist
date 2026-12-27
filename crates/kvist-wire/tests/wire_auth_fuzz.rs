@@ -771,12 +771,12 @@ fn other_protocol_versions() {
         bytes[4..8].copy_from_slice(&version);
         bytes
     };
-    // The newest minor version, and the options that the server does not know.
+    // The newest version, and the options that the server does not know.
     let mut c = Conn::raw(server.port);
     c.0.write_all(&hello([0, 3, 0, 2])).unwrap();
     assert_eq!(
         c.message().unwrap(),
-        (b'v', b"\0\0\0\0\0\0\0\x01_pq_.x\0".to_vec())
+        (b'v', b"\0\x03\0\0\0\0\0\x01_pq_.x\0".to_vec())
     );
     assert_eq!(c.until("ready"), ["ready I"]);
 

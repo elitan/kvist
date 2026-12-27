@@ -1278,7 +1278,23 @@ impl Parser {
                 let part = self.parse_ident()?;
                 name = format!("{name}.{part}");
             }
-            let _ = self.eat(&Token::Eq) || self.eat_kw("TO");
+            let is_time_zone = name.eq_ignore_ascii_case("time") && self.eat_kw("ZONE");
+            let is_encoding = name.eq_ignore_ascii_case("names");
+            if is_time_zone {
+                name = "timezone".into();
+            } else if is_encoding {
+                name = "client_encoding".into();
+            }
+            if is_time_zone && self.eat_kw("LOCAL")
+                || is_encoding && (self.at_eof() || matches!(self.peek(), Token::Semi))
+            {
+                return Ok(Statement::Set {
+                    name,
+                    value: "default".into(),
+                    is_local,
+                });
+            }
+            let _ = !is_time_zone && (self.eat(&Token::Eq) || self.eat_kw("TO"));
             let mut val_parts = Vec::new();
             while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
                 match self.next() {
@@ -1300,7 +1316,11 @@ impl Parser {
                         }
                         val_parts.push(format!("-{number}"));
                     }
-                    Token::Comma => val_parts.push(",".into()),
+                    // As in `a, b`.
+                    Token::Comma => match val_parts.last_mut() {
+                        Some(last) => last.push(','),
+                        None => val_parts.push(",".into()),
+                    },
                     _ => {}
                 }
             }
@@ -1347,6 +1367,8 @@ impl Parser {
                 let mut name = self.parse_ident()?;
                 if self.eat(&Token::Dot) {
                     name = format!("{name}.{}", self.parse_ident()?);
+                } else if name.eq_ignore_ascii_case("time") && self.eat_kw("ZONE") {
+                    name = "timezone".into();
                 }
                 return Ok(Statement::Set {
                     name,
@@ -2216,6 +2238,13 @@ impl Parser {
         }
         self.pos = start;
         let (mut data_type, is_serial, _, _, name, _) = self.parse_data_type_detailed()?;
+        // The types of its arguments are a part of the name of a function, and older versions
+        // called it that. Other oids can still be passed.
+        match &mut data_type {
+            DataType::Array(item) if **item == DataType::Oid => **item = DataType::Int4,
+            DataType::Oid => data_type = DataType::Int4,
+            _ => {}
+        }
         if self.eat_kw("ARRAY") && !matches!(data_type, DataType::Array(_)) {
             data_type = DataType::Array(Box::new(data_type));
         }
@@ -2781,7 +2810,8 @@ impl Parser {
                 }
                 DataType::Vector(dim)
             }
-            "oid" | "regclass" | "regtype" | "regnamespace" | "regproc" => DataType::Int4,
+            "oid" => DataType::Oid,
+            "regclass" | "regtype" | "regnamespace" | "regproc" => DataType::Int4,
             _ => {
                 self.skip_type_modifiers();
                 type_display = Some(match type_schema {

@@ -6,6 +6,7 @@ pub mod codec;
 mod fingerprint;
 mod runtime;
 pub mod server;
+pub mod startup;
 pub mod telemetry;
 mod tls;
 

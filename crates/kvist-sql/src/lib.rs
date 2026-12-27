@@ -36,6 +36,7 @@ pub mod multimodal;
 pub mod net;
 pub mod numeric;
 mod old_keys;
+mod parameters;
 pub mod parser;
 pub mod pg_catalog;
 pub mod planner;

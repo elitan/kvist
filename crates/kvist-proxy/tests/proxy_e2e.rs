@@ -519,7 +519,7 @@ fn generate_self_signed_cert(cert_path: &std::path::Path, key_path: &std::path::
             "-days",
             "1",
             "-subj",
-            &format!("/CN={cn}"),
+            &format!("/CN={}", cn.split(',').next().unwrap()),
             "-addext",
             "basicConstraints=CA:FALSE",
             "-addext",
@@ -947,14 +947,24 @@ async fn proxy_with_main_branch(
     dir: &std::path::Path,
     tls: Option<ProxyTlsConfig>,
 ) -> (u16, DropGuard) {
+    let config = ProxyConfig {
+        tls,
+        ..ProxyConfig::default()
+    };
+    let (port, _, stop) = proxy_with_config(dir, config).await;
+    (port, stop)
+}
+
+/// The same, with the password of the branch.
+async fn proxy_with_config(dir: &std::path::Path, config: ProxyConfig) -> (u16, String, DropGuard) {
     let kvistdb = Arc::new(KvistDbManager::new(dir).unwrap());
-    kvistdb.create_root_branch("proj", "b-main").await.unwrap();
+    let branch = kvistdb.create_root_branch("proj", "b-main").await.unwrap();
     let routes = Arc::new(BranchRouteTable::new());
     routes.upsert(BranchRoute {
         branch_id: "b-main".into(),
         project_slug: "acme".into(),
         branch_slug: "main".into(),
-        route_keys: vec!["main".into()],
+        route_keys: vec!["main".into(), "acme/main".into()],
         state: BranchLifecycleState::Running,
         is_root: true,
         auto_scale_to_zero: false,
@@ -970,8 +980,7 @@ async fn proxy_with_main_branch(
     let config = ProxyConfig {
         freeze_after: None,
         stop_after: None,
-        tls,
-        ..ProxyConfig::default()
+        ..config
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -979,7 +988,7 @@ async fn proxy_with_main_branch(
     let stopped = stop.clone();
     let server = ProxyServer::new(config, routes, controller);
     tokio::spawn(async move { server.serve_listener(listener, stopped).await });
-    (port, stop.drop_guard())
+    (port, branch.password.unwrap(), stop.drop_guard())
 }
 
 /// Nobody can find out which branches exist by sending odd logins: the proxy itself answers for
@@ -1174,7 +1183,7 @@ async fn odd_startups_do_not_tell_which_branches_exist() {
 
     let login = b"R\0\0\0\x17\0\0\0\x0aSCRAM-SHA-256\0\0";
     let unknown_options = |names: &[&str]| {
-        let mut body = [0i32.to_be_bytes(), (names.len() as i32).to_be_bytes()].concat();
+        let mut body = [196_608, names.len() as i32].map(i32::to_be_bytes).concat();
         names
             .iter()
             .for_each(|n| body.extend([n.as_bytes(), b"\0"].concat()));
@@ -1272,4 +1281,109 @@ async fn odd_startups_do_not_tell_which_branches_exist() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn newer_minor_versions_are_negotiated_down_before_the_login() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (port, _stop) = proxy_with_main_branch(tmp.path(), None).await;
+    let login = b"R\0\0\0\x17\0\0\0\x0aSCRAM-SHA-256\0\0";
+    // The newest version, 3.0, and how many options are unknown.
+    let negotiated = [&frame(b'v', b"\0\x03\0\0\0\0\0\0")[..], login].concat();
+    let refused = |version: &str| {
+        let message =
+            format!("unsupported frontend protocol {version}: server supports 3.0 to 3.0");
+        kvist_proxy::encode_pg_error("0A000", &message)
+    };
+    for (version, expected) in [
+        ([0, 3, 0, 0], login.to_vec()),
+        ([0, 3, 0, 2], negotiated.clone()),
+        ([0, 3, 0x27, 0x0f], negotiated),
+        ([0, 2, 0, 0], refused("2.0")),
+        ([0, 4, 0, 1], refused("4.1")),
+    ] {
+        for user in ["postgres@main", "postgres@nope"] {
+            let mut packet = startup_packet(user, &[]);
+            packet[4..8].copy_from_slice(&version);
+            let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (answers, _) = startup_answers(s, &packet).await;
+            assert_eq!(answers, expected, "{version:?} {user}");
+        }
+    }
+}
+
+/// Only a client that has logged in learns what is wrong with its settings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_settings_reach_the_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (port, password, _stop) = proxy_with_config(tmp.path(), ProxyConfig::default()).await;
+    let connect = async |password: &str, options: &str| {
+        let config = format!(
+            "host=127.0.0.1 port={port} user=postgres dbname=postgres password={password} \
+             options='-c kvist.branch=main {options}'"
+        );
+        let (client, connection) = tokio_postgres::connect(&config, NoTls).await?;
+        tokio::spawn(connection);
+        Ok::<_, tokio_postgres::Error>(client)
+    };
+    let code = |e: tokio_postgres::Error| e.code().map(|c| c.code().to_string()).unwrap();
+
+    // libpq reads a backslash in a connection string itself.
+    let options = r"-c default_transaction_read_only=on --application-name=a\\ b";
+    let client = connect(&password, options).await.unwrap();
+    let create = client.batch_execute("CREATE TABLE t (a int)").await;
+    assert_eq!(code(create.unwrap_err()), "25006");
+    let show = "SELECT current_setting('application_name')";
+    let name: String = client.query_one(show, &[]).await.unwrap().get(0);
+    assert_eq!(name, "a b");
+
+    for (options, expected) in [
+        ("-c foo=1", "42704"),
+        ("-c TimeZone=Mars/Base", "22023"),
+        ("-c DateStyle=German", "0A000"),
+        ("-c foo", "42601"),
+    ] {
+        let refused = connect(&password, options).await.err().unwrap();
+        assert_eq!(code(refused), expected, "{options}");
+        let refused = connect("wrong", options).await.err().unwrap();
+        assert_eq!(code(refused), "28P01", "{options}");
+    }
+}
+
+#[tokio::test]
+async fn a_host_with_too_many_labels_leads_to_no_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cert, key) = (tmp.path().join("tls.crt"), tmp.path().join("tls.key"));
+    let hosts = [
+        ("main.db.sni.local", true),
+        ("main.acme.db.sni.local", true),
+        ("nope.db.sni.local", false),
+        ("main.acme.x.db.sni.local", false),
+        ("main.default.x.y.db.sni.local", false),
+        ("x.main.acme.db.sni.local", false),
+    ];
+    // A certificate is good for one label only, so it has to name them all.
+    let names: Vec<_> = hosts.iter().map(|(host, _)| *host).collect();
+    generate_self_signed_cert(&cert, &key, &names.join(",DNS:"));
+    let config = ProxyConfig {
+        tls: Some(ProxyTlsConfig {
+            cert_path: cert.clone(),
+            key_path: key,
+            require_tls: false,
+            sni_base_domain: Some("db.sni.local".into()),
+        }),
+        // Otherwise it does not tell which branches there are.
+        require_branch_auth: false,
+        ..ProxyConfig::default()
+    };
+    let (port, _, _stop) = proxy_with_config(tmp.path(), config).await;
+    for (host, exists) in hosts {
+        let s = tls_connect(port, &cert, host).await.unwrap();
+        let (answers, _) = startup_answers(s, &startup_packet("postgres", &[])).await;
+        let text = answers.escape_ascii().to_string();
+        match exists {
+            true => assert_eq!(answers[0], b'R', "{host}: {text}"),
+            false => assert!(text.contains("C3D000"), "{host}: {text}"),
+        }
+    }
 }
