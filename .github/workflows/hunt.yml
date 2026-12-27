@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: ctid, sha: 2f7b22ad23ed11bb848f5718633eefaa2488e94f, with: "" }
+          - { name: pr319-scan, sha: fffeca334e0211a801e9f10741cdead52706aeb9, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
