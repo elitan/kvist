@@ -10,8 +10,8 @@ const LINE: usize = 76;
 
 pub fn result_type(name: &str) -> Option<DataType> {
     match name {
-        "encode" => Some(DataType::Text),
-        "decode" => Some(DataType::Bytea),
+        "encode" | "convert_from" => Some(DataType::Text),
+        "decode" | "convert_to" => Some(DataType::Bytea),
         _ => None,
     }
 }
@@ -19,7 +19,10 @@ pub fn result_type(name: &str) -> Option<DataType> {
 /// Calls a function that [`result_type`] knows.
 pub(crate) fn call(name: &str, args: &[Value]) -> SqlResult<Value> {
     match (name, args) {
-        ("encode" | "decode", [Value::Null, _] | [_, Value::Null]) => Ok(Value::Null),
+        (
+            "encode" | "decode" | "convert_from" | "convert_to",
+            [Value::Null, _] | [_, Value::Null],
+        ) => Ok(Value::Null),
         ("encode", [Value::Bytea(data), Value::Text(format)]) => {
             encode(data, format).map(Value::Text)
         }
@@ -29,6 +32,15 @@ pub(crate) fn call(name: &str, args: &[Value]) -> SqlResult<Value> {
         }
         ("decode", [Value::Text(data), Value::Text(format)]) => {
             decode(data, format).map(Value::Bytea)
+        }
+        ("convert_from", [Value::Bytea(data), Value::Text(enc)]) => {
+            convert_from(data, enc).map(Value::Text)
+        }
+        ("convert_from", [Value::Text(data), Value::Text(enc)]) => {
+            convert_from(&parse_bytea(data)?, enc).map(Value::Text)
+        }
+        ("convert_to", [Value::Text(data), Value::Text(enc)]) => {
+            convert_to(data, enc).map(Value::Bytea)
         }
         _ => Err(undefined_function(name, args)),
     }
@@ -49,6 +61,79 @@ fn decode(data: &str, format: &str) -> SqlResult<Vec<u8>> {
         "base64" => decode_base64(data),
         "escape" => decode_escape(data),
         _ => Err(unknown_format(format)),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CharEncoding {
+    Utf8,
+    SqlAscii,
+    Latin1,
+}
+
+fn parse_char_encoding(enc: &str) -> SqlResult<CharEncoding> {
+    let cleaned: String = enc
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match cleaned.as_str() {
+        "utf8" | "unicode" => Ok(CharEncoding::Utf8),
+        "sqlascii" => Ok(CharEncoding::SqlAscii),
+        "latin1" | "iso88591" => Ok(CharEncoding::Latin1),
+        _ => Err(unknown_format(enc)),
+    }
+}
+
+fn invalid_byte_sequence(encoding: &str) -> SqlError {
+    SqlError::Pg {
+        code: "22021",
+        message: format!("invalid byte sequence for encoding \"{encoding}\""),
+    }
+}
+
+fn convert_from(data: &[u8], src_encoding: &str) -> SqlResult<String> {
+    let enc = parse_char_encoding(src_encoding)?;
+    let label = match enc {
+        CharEncoding::Utf8 | CharEncoding::SqlAscii => "UTF8",
+        CharEncoding::Latin1 => "LATIN1",
+    };
+    if data.contains(&0) {
+        return Err(SqlError::Pg {
+            code: "22021",
+            message: format!("invalid byte sequence for encoding \"{label}\": 0x00"),
+        });
+    }
+    match enc {
+        CharEncoding::Utf8 | CharEncoding::SqlAscii => std::str::from_utf8(data)
+            .map(str::to_string)
+            .map_err(|_| invalid_byte_sequence("UTF8")),
+        CharEncoding::Latin1 => Ok(data.iter().map(|&b| char::from(b)).collect()),
+    }
+}
+
+fn convert_to(text: &str, dest_encoding: &str) -> SqlResult<Vec<u8>> {
+    match parse_char_encoding(dest_encoding)? {
+        CharEncoding::Utf8 | CharEncoding::SqlAscii => Ok(text.as_bytes().to_vec()),
+        CharEncoding::Latin1 => {
+            let mut out = Vec::with_capacity(text.len());
+            for ch in text.chars() {
+                if (ch as u32) <= 0xFF {
+                    out.push(ch as u8);
+                } else {
+                    let mut buf = [0u8; 4];
+                    let bytes = ch.encode_utf8(&mut buf).as_bytes();
+                    return Err(SqlError::Pg {
+                        code: "22P05",
+                        message: format!(
+                            "character with byte sequence 0x{} in encoding \"UTF8\" has no equivalent in encoding \"LATIN1\"",
+                            encode_hex(bytes)
+                        ),
+                    });
+                }
+            }
+            Ok(out)
+        }
     }
 }
 

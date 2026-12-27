@@ -998,28 +998,32 @@ impl Describer<'_> {
     fn visit_builtin_srf(&self, name: &str, args: &[Expr], env: &TypeEnv<'_>) {
         if self.check_types
             && let Some((min, max)) = srf::builtin_srf_arity(name)
-            && (args.len() < min || args.len() > max)
         {
-            let types: Vec<String> = args
-                .iter()
-                .map(|a| {
-                    static_type(a, env)
-                        .map(|t| t.pg_name().to_string())
-                        .unwrap_or_else(|| "unknown".into())
-                })
-                .collect();
-            self.report(SqlError::Pg {
-                code: "42883",
-                message: format!("function {}({}) does not exist", name, types.join(", ")),
-            });
-        }
-        if srf::takes_json_first_arg(name) {
-            if let Some(first) = args.first() {
-                expect_type(first, Some(DataType::Jsonb), env);
+            let type_mismatch = name.eq_ignore_ascii_case("jsonb_path_query")
+                && args.iter().enumerate().any(|(i, a)| {
+                    static_type(a, env).is_some_and(|actual| {
+                        srf::builtin_srf_param_type(name, i).is_none_or(|want| actual != want)
+                    })
+                });
+            if args.len() < min || args.len() > max || type_mismatch {
+                let types: Vec<String> = args
+                    .iter()
+                    .map(|a| {
+                        static_type(a, env)
+                            .map(|t| t.pg_display_name())
+                            .unwrap_or_else(|| "unknown".into())
+                    })
+                    .collect();
+                self.report(SqlError::Pg {
+                    code: "42883",
+                    message: format!("function {}({}) does not exist", name, types.join(", ")),
+                });
             }
-        } else {
-            args.iter()
-                .for_each(|e| expect_type(e, Some(DataType::Text), env));
+        }
+        for (i, e) in args.iter().enumerate() {
+            if let Some(ty) = srf::builtin_srf_param_type(name, i) {
+                expect_type(e, Some(ty), env);
+            }
         }
         args.iter().for_each(|e| self.visit_as(e, None, env));
     }

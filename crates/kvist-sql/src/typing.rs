@@ -493,7 +493,8 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "txid_current"
         | "kvist_current_commit"
         | "kvist_last_commit"
-        | "kvist_unregister_read_sets_by_prefix" => T::Int8,
+        | "kvist_unregister_read_sets_by_prefix"
+        | "hashtextextended" => T::Int8,
         "length"
         | "char_length"
         | "character_length"
@@ -514,6 +515,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "int4shl"
         | "int4shr"
         | "get_byte"
+        | "hashtext"
         | "pg_backend_pid" => T::Int4,
         "int2shl" | "int2shr" => T::Int2,
         "int8shl" | "int8shr" => T::Int8,
@@ -561,10 +563,24 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
             T::Float8
         }
         "extract" => T::Numeric,
-        "json_agg" | "jsonb_agg" | "json_object_agg" | "jsonb_object_agg" | "json_build_object"
-        | "jsonb_build_object" | "json_build_array" | "jsonb_build_array" | "to_json"
-        | "to_jsonb" | "row_to_json" | "jsonb_strip_nulls" | "json_strip_nulls"
-        | "jsonb_extract_path" | "json_extract_path" => T::Jsonb,
+        "json_agg"
+        | "jsonb_agg"
+        | "json_object_agg"
+        | "jsonb_object_agg"
+        | "json_build_object"
+        | "jsonb_build_object"
+        | "json_build_array"
+        | "jsonb_build_array"
+        | "to_json"
+        | "to_jsonb"
+        | "row_to_json"
+        | "jsonb_strip_nulls"
+        | "json_strip_nulls"
+        | "jsonb_extract_path"
+        | "json_extract_path"
+        | "jsonb_path_query"
+        | "jsonb_path_query_array"
+        | "jsonb_path_query_first" => T::Jsonb,
         "bool_and"
         | "bool_or"
         | "every"
@@ -584,6 +600,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "has_function_privilege"
         | "pg_relation_is_publishable"
         | "kvist_unregister_read_set"
+        | "starts_with"
         | "__kvist_distinct_from"
         | "__kvist_not_distinct_from" => T::Bool,
         "now"
@@ -633,6 +650,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
             t @ T::Array(_) => t,
             t => T::Array(Box::new(t)),
         },
+        "array_fill" => T::Array(Box::new(first.unwrap_or(T::Text))),
         "array_append" | "array_cat" | "array_prepend" => {
             let second = args.get(1).cloned().flatten();
             let (array, other) = match name {
@@ -665,6 +683,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "replace"
         | "regexp_replace"
         | "md5"
+        | "normalize"
         | "substring"
         | "substr"
         | "left"
@@ -1083,7 +1102,47 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                 "set_limit" => args
                     .iter()
                     .for_each(|e| expect_type(e, Some(T::Float4), env)),
-                "encode" => (args.iter().take(1)).for_each(|e| expect_type(e, Some(T::Bytea), env)),
+                "encode" | "convert_from" => {
+                    if let Some(e) = args.first() {
+                        expect_type(e, Some(T::Bytea), env);
+                    }
+                    if let Some(e) = args.get(1) {
+                        expect_type(e, Some(T::Text), env);
+                    }
+                }
+                "convert_to" | "starts_with" | "normalize" | "hashtext" => {
+                    args.iter().for_each(|e| expect_type(e, Some(T::Text), env));
+                }
+                "hashtextextended" => {
+                    if let Some(e) = args.first() {
+                        expect_type(e, Some(T::Text), env);
+                    }
+                    if let Some(e) = args.get(1) {
+                        expect_type(e, Some(T::Int8), env);
+                    }
+                }
+                "array_fill" => {
+                    let int_arr = Some(T::Array(Box::new(T::Int4)));
+                    for e in args.iter().skip(1) {
+                        expect_type(e, int_arr.clone(), env);
+                    }
+                }
+                "tsvector_to_array" => {
+                    if let Some(e) = args.first() {
+                        expect_type(e, Some(T::TsVector), env);
+                    }
+                }
+                "jsonb_path_query" | "jsonb_path_query_array" | "jsonb_path_query_first" => {
+                    for (i, e) in args.iter().enumerate() {
+                        let expected = match i {
+                            0 | 2 => Some(T::Jsonb),
+                            1 => Some(T::Text),
+                            3 => Some(T::Bool),
+                            _ => None,
+                        };
+                        expect_type(e, expected, env);
+                    }
+                }
                 name => {
                     for (i, e) in args.iter().enumerate() {
                         let expected = geo::functions::parameter_type(name, i)
@@ -1398,6 +1457,119 @@ fn resolve_log(args: &mut [Expr], kids: &[Option<T>]) -> SqlResult<()> {
     Ok(())
 }
 
+/// Check arguments and coerce untyped literals for core built-in functions.
+fn is_core_builtin_resolved(name: &str) -> bool {
+    matches!(
+        name,
+        "normalize"
+            | "starts_with"
+            | "convert_from"
+            | "convert_to"
+            | "hashtext"
+            | "hashtextextended"
+            | "array_fill"
+            | "tsvector_to_array"
+            | "jsonb_path_query"
+            | "jsonb_path_query_array"
+            | "jsonb_path_query_first"
+    )
+}
+
+#[inline(never)]
+fn resolve_core_builtin(name: &str, args: &mut [Expr], kids: &[Option<T>]) -> SqlResult<()> {
+    let k = &kids[..args.len()];
+    let bad = || {
+        let show = |t: &Option<T>| t.as_ref().map_or("unknown".into(), T::pg_display_name);
+        let types: Vec<String> = k.iter().map(show).collect();
+        SqlError::Pg {
+            code: "42883",
+            message: format!("function {name}({}) does not exist", types.join(", ")),
+        }
+    };
+    let is_text = |t: &Option<T>| matches!(t, None | Some(T::Text));
+    let is_bytea = |t: &Option<T>| matches!(t, None | Some(T::Bytea));
+    let is_jsonb = |t: &Option<T>| matches!(t, None | Some(T::Jsonb));
+    let is_bool = |t: &Option<T>| matches!(t, None | Some(T::Bool));
+    let is_int_arr =
+        |t: &Option<T>| t.is_none() || matches!(t, Some(T::Array(inner)) if **inner == T::Int4);
+
+    match name {
+        "normalize" => {
+            if !matches!(k.len(), 1 | 2) || !k.iter().all(is_text) {
+                return Err(bad());
+            }
+        }
+        "starts_with" | "convert_to" => {
+            if k.len() != 2 || !k.iter().all(is_text) {
+                return Err(bad());
+            }
+        }
+        "convert_from" => {
+            if k.len() != 2 || !is_bytea(&k[0]) || !is_text(&k[1]) {
+                return Err(bad());
+            }
+            literal_to(&mut args[0], &Some(T::Bytea))?;
+        }
+        "hashtext" => {
+            if k.len() != 1 || !is_text(&k[0]) {
+                return Err(bad());
+            }
+        }
+        "hashtextextended" => {
+            if k.len() != 2
+                || !is_text(&k[0])
+                || !matches!(k[1], None | Some(T::Int2 | T::Int4 | T::Int8))
+            {
+                return Err(bad());
+            }
+            literal_to(&mut args[1], &Some(T::Int8))?;
+        }
+        "array_fill" => {
+            if !matches!(k.len(), 2 | 3) || !k[1..].iter().all(is_int_arr) {
+                return Err(bad());
+            }
+            if let Some(t @ T::Array(_)) = &k[0] {
+                return Err(SqlError::Pg {
+                    code: "42704",
+                    message: format!(
+                        "could not find array type for data type {}",
+                        t.pg_display_name()
+                    ),
+                });
+            }
+            let int_arr = Some(T::Array(Box::new(T::Int4)));
+            for arg in &mut args[1..] {
+                literal_to(arg, &int_arr)?;
+            }
+        }
+        "tsvector_to_array" => {
+            if k.len() != 1 || !matches!(k[0], None | Some(T::TsVector)) {
+                return Err(bad());
+            }
+            literal_to(&mut args[0], &Some(T::TsVector))?;
+        }
+        "jsonb_path_query" | "jsonb_path_query_array" | "jsonb_path_query_first" => {
+            if !(2..=4).contains(&k.len())
+                || !is_jsonb(&k[0])
+                || !is_text(&k[1])
+                || !k.get(2).is_none_or(is_jsonb)
+                || !k.get(3).is_none_or(is_bool)
+            {
+                return Err(bad());
+            }
+            literal_to(&mut args[0], &Some(T::Jsonb))?;
+            if let Some(vars) = args.get_mut(2) {
+                literal_to(vars, &Some(T::Jsonb))?;
+            }
+            if let Some(silent) = args.get_mut(3) {
+                literal_to(silent, &Some(T::Bool))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Check the arguments of `overlay`. Both strings are texts, or both are `bytea`.
 fn resolve_overlay(args: &mut [Expr], kids: &[Option<T>]) -> SqlResult<()> {
     let is_known = match &kids[..args.len()] {
@@ -1508,6 +1680,7 @@ pub(crate) fn needs_resolve(expr: &Expr) -> bool {
                 || name.eq_ignore_ascii_case("get_byte")
                 || name.eq_ignore_ascii_case("set_byte")
                 || name.eq_ignore_ascii_case("log")
+                || is_core_builtin_resolved(&name.to_ascii_lowercase())
                 || shift_value_type(&name.to_ascii_lowercase()).is_some()
         }
         _ => false,
@@ -1638,6 +1811,9 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
             }
             if lname == "log" {
                 resolve_log(args, kids)?;
+            }
+            if is_core_builtin_resolved(&lname) {
+                resolve_core_builtin(&lname, args, kids)?;
             }
             if let Some(value_ty) = shift_value_type(&lname) {
                 resolve_shift(&lname, &value_ty, args, kids)?;
