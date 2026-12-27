@@ -1402,3 +1402,122 @@ fn joined_rows_depend_on_each_outer_row() {
         assert_eq!(q(&mut s, &sql), "1|10;2|11;3|NULL;4|NULL;5|10", "{sql}");
     }
 }
+
+/// The first table is found by a key, whatever comes behind it. `ON` of an outer join leaves out no
+/// rows of it, and `RIGHT` and `FULL JOIN` add rows without it.
+#[test]
+fn a_key_of_the_first_table_works_with_all_kinds_of_joins() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT PRIMARY KEY, k INT, x INT); CREATE INDEX ON a (k);
+         CREATE TABLE b (id INT PRIMARY KEY, a_id INT, y INT); CREATE INDEX ON b (a_id);
+         CREATE TABLE c (id INT PRIMARY KEY, z INT);
+         INSERT INTO a SELECT i, i % 100, i % 7 FROM generate_series(1, 2000) i;
+         INSERT INTO b SELECT i, i * 2, i % 5 FROM generate_series(1, 2000) i;
+         INSERT INTO c SELECT i, i % 3 FROM generate_series(1, 6) i",
+    );
+    // As in PostgreSQL 18.
+    for (from, condition, want) in [
+        (
+            "a RIGHT JOIN b ON b.a_id = a.id AND b.id < 60",
+            "a.k = 8",
+            "2|2|116|2|58",
+        ),
+        (
+            "a FULL JOIN b ON b.a_id = a.id AND b.id < 60",
+            "a.k = 8",
+            "20|20|19160|2|58",
+        ),
+        (
+            "a RIGHT JOIN b ON b.a_id = a.id AND a.k = 8",
+            "b.id < 60",
+            "59|2|116|59|1770",
+        ),
+        (
+            "a FULL JOIN b ON b.a_id = a.id AND a.k = 8",
+            "b.id < 60 OR a.k = 8",
+            "77|20|19160|77|11292",
+        ),
+        (
+            "a JOIN b ON b.a_id = a.id AND a.k = 8 RIGHT JOIN c ON c.id = b.id",
+            "c.z < 2",
+            "4|1|8|1|4",
+        ),
+        (
+            "a JOIN b ON b.a_id = a.id FULL JOIN c ON c.id = b.id AND a.k = 8",
+            "a.k = 8 OR a.k IS NULL",
+            "25|20|19160|20|9580",
+        ),
+        (
+            "a JOIN b ON b.a_id = a.id FULL JOIN c ON c.id = b.id",
+            "a.k = 8",
+            "20|20|19160|20|9580",
+        ),
+        (
+            "a LEFT JOIN b ON b.a_id = a.id AND a.id = 5",
+            "a.k IN (5, 8)",
+            "40|40|38260|0|NULL",
+        ),
+        (
+            "a LEFT JOIN b ON b.a_id = a.id AND a.k = 8",
+            "a.id < 20",
+            "19|19|190|1|4",
+        ),
+        (
+            "a LEFT JOIN b ON b.a_id = a.id AND a.id = 8",
+            "true",
+            "2000|2000|2001000|1|4",
+        ),
+        (
+            "a LEFT JOIN b ON b.a_id = a.id",
+            "a.k = 8 AND b.id IS NULL",
+            "0|0|NULL|0|NULL",
+        ),
+        (
+            "a LEFT JOIN b ON b.a_id = a.id AND b.y = 1",
+            "a.k = 8",
+            "20|20|19160|0|NULL",
+        ),
+        (
+            "a LEFT JOIN b ON b.a_id = a.id AND a.k = 8 JOIN c ON c.id = a.id",
+            "c.z < 2",
+            "4|4|14|0|NULL",
+        ),
+        (
+            "a LEFT JOIN b ON b.a_id = a.id JOIN c ON c.id = a.x AND a.k = 8",
+            "b.y IS NULL OR b.y < 3",
+            "0|0|NULL|0|NULL",
+        ),
+        (
+            "a, b LEFT JOIN c ON c.id = b.id",
+            "a.k = 8 AND b.a_id = a.id",
+            "20|20|19160|20|9580",
+        ),
+        (
+            "a, b LEFT JOIN c ON c.id = b.id AND c.z = 1",
+            "a.k = 8 AND b.id = 4",
+            "20|20|19160|20|80",
+        ),
+        (
+            "a, b RIGHT JOIN c ON c.id = b.id",
+            "a.k = 8 AND a.id < 300",
+            "18|18|1944|18|63",
+        ),
+        (
+            "a, b FULL JOIN c ON c.id = b.id AND b.y = 1",
+            "a.k = 8 AND a.id < 300 AND c.z = 1",
+            "6|6|648|3|3",
+        ),
+        ("a, b", "a.k = 8 AND b.a_id = a.id", "20|20|19160|20|9580"),
+    ] {
+        // Also next to a condition that says nothing about the tables.
+        for condition in [condition, &format!("(SELECT true) AND ({condition})")] {
+            let sql = format!(
+                "SELECT count(*), count(a.id), sum(a.id), count(b.id), sum(b.id) FROM {from} WHERE {condition}"
+            );
+            assert_eq!(q(&mut s, &sql), want, "{sql}");
+        }
+    }
+}

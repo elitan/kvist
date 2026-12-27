@@ -8,7 +8,7 @@
 use super::catalog_tables::ReadBefore;
 use super::exists::is_volatile;
 use super::first_table::max_lookup_cost;
-use super::joined_table::{RightTable, equal_pairs};
+use super::joined_table::{JoinedKeys, RightTable, equal_pairs};
 use super::joins::names_later_table;
 use super::select::{Bindings, column_of};
 use super::*;
@@ -38,6 +38,29 @@ struct Source<'a> {
     rows: u64,
     /// The conditions on this table alone.
     own: Vec<&'a Expr>,
+}
+
+impl Source<'_> {
+    /// The table with its own conditions, and without those that connect it to others.
+    fn alone(&self) -> RightTable<'_> {
+        RightTable {
+            factor: self.factor,
+            qual: self.qual,
+            table: &self.table,
+            names: &self.names,
+            rows: self.rows,
+            conjuncts: self.own.clone(),
+            pairs: Vec::new(),
+            computed: Vec::new(),
+        }
+    }
+}
+
+/// Where to start reading.
+enum Start<'a> {
+    /// The first table has only a few rows, which these keys find.
+    First(Box<(Source<'a>, JoinedKeys)>),
+    Any(Sources<'a>),
 }
 
 /// What a query joins, without the right side of outer joins: rows that are missing there would show
@@ -88,14 +111,8 @@ impl<'a> Sources<'a> {
             pairs.extend(of_using.into_iter().map(|(_, l, r)| (t, l, r)));
         }
         RightTable {
-            factor: source.factor,
-            qual: source.qual,
-            table: &source.table,
-            names: &source.names,
-            rows: source.rows,
-            conjuncts: source.own.clone(),
             pairs,
-            computed: Vec::new(),
+            ..source.alone()
         }
     }
 
@@ -178,13 +195,25 @@ impl Session {
         let res = (self.sources(early, columns, ctes)).and_then(|sources| match sources {
             // Then nothing is read at all.
             Some(_) if self.is_always_false(early, ctes)? => Ok(Reached::No),
-            Some(s) => self.follow_filter(s, early, columns, None, &mut found, ctes),
+            Some(Start::First(first)) => {
+                // It is not planned again.
+                let (source, keys) = *first;
+                if let Some(rel) =
+                    self.scan_joined_keys(&source.alone(), keys, early, columns, ctes)?
+                {
+                    found.add(0, rel);
+                }
+                Ok(Reached::Yes)
+            }
+            Some(Start::Any(s)) => self.follow_filter(s, early, columns, None, &mut found, ctes),
             None => Ok(Reached::No),
         });
         // It may be an error of a row that has no match in the tables before.
         res.map(|_| ()).or_else(|e| self.if_retry_may_help(e))?;
         #[cfg(test)]
-        tests::FOUND.set(tests::FOUND.get() + usize::from(found.places.contains(&0)));
+        if found.places.contains(&0) && found.places.len() > 1 {
+            tests::FOUND.set(tests::FOUND.get() + 1);
+        }
         for (place, table) in found.places.into_iter().zip(found.tables) {
             read.insert(place, table);
         }
@@ -206,8 +235,8 @@ impl Session {
         }
         let mut found = Found::default();
         let res = (self.sources(early, None, ctes)).and_then(|sources| match sources {
-            Some(s) => self.follow_filter(s, early, None, Some(max), &mut found, ctes),
-            None => Ok(Reached::No),
+            Some(Start::Any(s)) => self.follow_filter(s, early, None, Some(max), &mut found, ctes),
+            Some(Start::First(_)) | None => Ok(Reached::No),
         });
         match res {
             Ok(Reached::Yes) => Ok(Some(0)),
@@ -227,7 +256,7 @@ impl Session {
         early: &'a EarlyWhere<'_>,
         columns: Option<&UsedNames<'_>>,
         ctes: &CteMap,
-    ) -> SqlResult<Option<Sources<'a>>> {
+    ) -> SqlResult<Option<Start<'a>>> {
         let (sel, params) = (early.sel, early.params);
         let is_inner = |j: &Join| matches!(j.join_type, JoinType::Inner | JoinType::Cross);
         // With the last table that they see. `WHERE` sees all.
@@ -257,6 +286,8 @@ impl Session {
         // The columns of the tables that are not in `tables`, by their place, if they are known.
         let mut other_names = Vec::new();
         let mut knows_all = true;
+        // The conditions that name the first table, and what finding its rows by those costs.
+        let mut planned: (Vec<&Expr>, Option<u64>) = (Vec::new(), None);
         for (place, factor) in factors().enumerate() {
             let is_inner = place == 0 || is_inner(&sel.joins[place - 1]);
             if let Some((qual, table)) = self.plain_table(factor, ctes)? {
@@ -266,11 +297,19 @@ impl Session {
                 }
                 let own_names = column_bindings(&table, qual);
                 // Nothing is faster than finding one row of the first table.
+                let is_value = |e: &Expr| match e {
+                    Expr::Literal(_) | Expr::Param(_) => true,
+                    // One of an enclosing query.
+                    Expr::CompoundIdent(parts) if parts.len() == 2 => {
+                        !factors().any(|f| may_be_named(f, &parts[0]))
+                    }
+                    _ => false,
+                };
                 let is_one_row = |(_, c): &(usize, &Expr)| {
                     let has_table = |e: &Expr| matches!(e, Expr::CompoundIdent(_));
                     matches!(c, Expr::Binary { left, op: BinaryOp::Eq, right }
                         if has_table(left) && is_unique(left, &table, &own_names)
-                            && matches!(**right, Expr::Literal(_) | Expr::Param(_)))
+                            && is_value(right))
                 };
                 if place == 0 && conditions.iter().any(is_one_row) {
                     return Ok(None);
@@ -279,7 +318,7 @@ impl Session {
                     other_names.push((place, own_names));
                     continue;
                 }
-                tables.push(Source {
+                let mut source = Source {
                     place,
                     factor,
                     qual,
@@ -287,7 +326,37 @@ impl Session {
                     names: own_names,
                     rows: 0,
                     own: Vec::new(),
-                });
+                };
+                // Before any work for the other tables, as most of these queries are fast.
+                if place == 0 && ctes.is_empty() {
+                    source.rows = self.rough_rows(&source.table)?;
+                    let is_on_first = |c: &&Expr| {
+                        let (mut has_first, mut is_clear) = (false, true);
+                        for_each_column(c, &mut |table, _| match table {
+                            Some(t) if t.eq_ignore_ascii_case(qual) => has_first = true,
+                            // Otherwise it is one of an enclosing query.
+                            Some(t) => is_clear &= !factors().any(|f| may_be_named(f, t)),
+                            None => is_clear = false,
+                        });
+                        let reads = OuterReads::default();
+                        let is_own = has_first
+                            && is_clear
+                            && early.compile(c, &source.names, &reads).is_some();
+                        // This only looks at the names.
+                        reads.not_used();
+                        is_own
+                    };
+                    let on_first = conditions.iter().map(|(_, c)| *c).filter(is_on_first);
+                    source.own = on_first.collect();
+                    let found = self.find_alone(&source, early)?;
+                    planned = (source.own.clone(), found.as_ref().map(|(cost, _)| *cost));
+                    if let Some((cost, keys)) = found
+                        && cost < PART
+                    {
+                        return Ok(Some(Start::First(Box::new((source, keys)))));
+                    }
+                }
+                tables.push(source);
             } else if place == 0 {
                 return Ok(None);
             } else if let TableFactor::Table {
@@ -368,18 +437,19 @@ impl Session {
         };
         if sources.ctes.is_empty() {
             let first = &sources.tables[0];
-            if !first.own.is_empty() {
-                let table = sources.joined(first, &Found::default());
-                let most = max_lookup_cost(first.rows);
-                if let Some(keys) = self.plan_joined_keys(&[], &table, early, most)? {
-                    let cost = self.lookup_cost(&first.table, &keys.plan, params)?;
-                    // Too little to save anything.
-                    if cost < PART {
-                        return Ok(None);
-                    }
-                    sources.first_cost = Some(cost);
+            let is_planned = first.own.len() == planned.0.len()
+                && (first.own.iter().zip(&planned.0)).all(|(a, b)| std::ptr::eq(*a, *b));
+            sources.first_cost = if is_planned {
+                planned.1
+            } else if let Some((cost, keys)) = self.find_alone(first, early)? {
+                if cost < PART {
+                    let first = sources.tables.swap_remove(0);
+                    return Ok(Some(Start::First(Box::new((first, keys)))));
                 }
-            }
+                Some(cost)
+            } else {
+                None
+            };
             if self.has_effects(sel)? {
                 return Ok(None);
             }
@@ -387,7 +457,24 @@ impl Session {
         for source in &mut sources.tables[1..] {
             source.rows = self.rough_rows(&source.table)?;
         }
-        Ok(Some(sources))
+        Ok(Some(Start::Any(sources)))
+    }
+
+    /// How to find the rows of the table by its own conditions, and what that costs, if it is fast.
+    fn find_alone(
+        &self,
+        source: &Source<'_>,
+        early: &EarlyWhere<'_>,
+    ) -> SqlResult<Option<(u64, JoinedKeys)>> {
+        if source.own.is_empty() {
+            return Ok(None);
+        }
+        let most = max_lookup_cost(source.rows);
+        let Some(keys) = self.plan_joined_keys(&[], &source.alone(), early, most)? else {
+            return Ok(None);
+        };
+        let cost = self.lookup_cost(&source.table, &keys.plan, early.params)?;
+        Ok(Some((cost, keys)))
     }
 
     /// May the joins call a function that has an effect for each row? With fewer rows, it would run less
@@ -555,6 +642,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use super::super::first_table::EARLY_PLANS;
     use super::*;
     use kvist_store::{SimIo, StoreConfig, SystemClock};
 
@@ -583,6 +671,52 @@ mod tests {
                 .map(|r| format!("{r:?}"))
                 .collect()
         })
+    }
+
+    fn rows_of(n: i64) -> Vec<String> {
+        vec![format!("{:?}", [Value::Int64(n)])]
+    }
+
+    /// Looking for a filter on other tables does not plan the first one once more.
+    #[test]
+    fn a_filter_on_the_first_table_is_planned_once() {
+        let mut s = session(&store());
+        s.execute_sql(
+            "CREATE TABLE users (id INT PRIMARY KEY, kind TEXT);
+             INSERT INTO users SELECT i, CASE WHEN i % 2 = 0 THEN 'b' ELSE 'a' END
+                 FROM generate_series(1, 1000) i;
+             CREATE TABLE orders (id INT PRIMARY KEY, user_id INT);
+             INSERT INTO orders SELECT i, i % 1000 FROM generate_series(1, 5000) i;
+             CREATE INDEX ON orders (user_id)",
+        )
+        .unwrap();
+        let from = "SELECT o.id, u.kind FROM orders o JOIN users u ON u.id = o.user_id";
+        for (rest, found) in [
+            ("WHERE u.kind = 'b' AND o.user_id = 8", 5),
+            ("AND u.kind = 'b' AND o.user_id = 8", 5),
+            // Without a table, it is only known later that this is a column of `orders`.
+            ("WHERE u.kind = 'b' AND user_id = 8", 5),
+            ("WHERE o.user_id = 8", 5),
+            ("WHERE u.kind = 'a' AND o.user_id = 8", 0),
+            ("WHERE o.user_id = 8 AND o.id + random() > 0", 5),
+        ] {
+            EARLY_PLANS.set(0);
+            let rows = rows(&mut s, &format!("{from} {rest}")).unwrap();
+            assert_eq!(rows.len(), found, "{rest}");
+            assert_eq!(EARLY_PLANS.get(), 2, "one for each table: {rest}");
+        }
+        // For each row of the query around it
+        EARLY_PLANS.set(0);
+        let sql = "SELECT (SELECT count(*) FROM orders o JOIN users u ON u.id = o.user_id
+                       WHERE o.id = g.id AND u.kind = 'b') FROM users g WHERE g.id = 8";
+        assert_eq!(rows(&mut s, sql).unwrap(), rows_of(1));
+        assert_eq!(EARLY_PLANS.get(), 2);
+        // It runs for the rows that the key finds, and only once for each.
+        s.execute_sql("CREATE SEQUENCE calls").unwrap();
+        let counted = format!("{from} WHERE o.user_id = 8 AND o.id + nextval('calls') > 0");
+        assert_eq!(rows(&mut s, &counted).unwrap().len(), 5);
+        let next = rows(&mut s, "SELECT nextval('calls')").unwrap();
+        assert_eq!(next, rows_of(6));
     }
 
     fn sorted(s: &mut Session, sql: &str) -> Result<Vec<String>, String> {

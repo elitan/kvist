@@ -41,6 +41,7 @@ mod tests {
         "DECODED_TABLES",
         "DECODED_VIEWS",
         "DECODE_ALL",
+        "EARLY_PLANS",
         "FOLDED",
         "FOUND",
         "HASHED",
