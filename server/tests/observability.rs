@@ -478,6 +478,26 @@ async fn the_audit_log_can_be_filtered_and_paged() {
     assert_eq!((page.logs.len(), page.total), (1, 7));
     assert_eq!(page.logs[0].id, all.logs[6].id);
 
+    // Every filter with every other one.
+    let mut input = json!({ "projectId": alpha.project_id, "action": "branches." });
+    assert_eq!(log(input.clone()).await.total, 3);
+    input["search"] = json!("two");
+    let found = log(input.clone()).await;
+    assert_eq!((found.logs.len(), found.total), (1, 1));
+    input["action"] = json!("branches.create");
+    assert_eq!(log(input.clone()).await.total, 1);
+    input["search"] = json!(null);
+    input["limit"] = json!(2);
+    input["offset"] = json!(2);
+    let page = log(input.clone()).await;
+    assert_eq!((page.logs.len(), page.total), (1, 3));
+    assert_eq!(page.logs[0].target, "one");
+    input["action"] = json!("branches.delete");
+    assert_eq!(log(input).await.total, 0);
+
+    let out: AuditActionsOutput = srv.call("system.auditActions", json!({})).await;
+    let actions = ["branches.create", "branches.delete", "projects.create"];
+    assert_eq!(out.actions, actions);
     let input = json!({ "projectId": alpha.project_id });
     let out: AuditActionsOutput = srv.call("system.auditActions", input).await;
     assert_eq!(out.actions, ["branches.create", "projects.create"]);

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE backups\n               SET logical_bytes = $1, compressed_bytes = $2, wal_lsn = $3, duration_ms = $4,\n                   sha256 = $5, s3_key = $6, s3_endpoint = $7, s3_bucket = $8, s3_region = $9,\n                   s3_prefix = $10\n               WHERE id = $11",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 11
+    },
+    "nullable": []
+  },
+  "hash": "dd41853e6eee013e504ba574c235fa43bf1d24d3ef632792b3b0816157ddc12c"
+}

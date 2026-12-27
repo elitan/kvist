@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT DISTINCT action FROM audit_logs WHERE ($1 IS NULL OR project_id = $1) ORDER BY action",
+  "query": "SELECT DISTINCT action FROM audit_logs ORDER BY action",
   "describe": {
     "columns": [
       {
@@ -16,11 +16,11 @@
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 0
     },
     "nullable": [
       false
     ]
   },
-  "hash": "23193a1c4d92ee232c74e489cf2c50278b9a1c80e600cddfe6b960129e8c8475"
+  "hash": "ff59abed6ac5be75f307bab8245100eb958357f9939f813d1ae1148b5036de4f"
 }

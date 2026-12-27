@@ -17,7 +17,7 @@ use reqwest::Method;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::db::BackupPolicy;
+use crate::db::{Backup, BackupPolicy};
 use crate::state::KvistRuntimeConfig;
 
 /// Maximum uncompressed bytes accepted when unpacking an S3 tar.gz backup archive (64 GiB).
@@ -91,6 +91,25 @@ pub fn resolve_s3_storage_with_config(
         config.s3_secret_access_key.as_deref(),
         require_enabled,
     )
+}
+
+/// `current`, but with the bucket that has the object of this backup. The settings of the project may
+/// have changed since the upload.
+pub fn policy_of_upload(backup: &Backup, current: &BackupPolicy) -> BackupPolicy {
+    let mut policy = current.clone();
+    // Rows of older versions have none of these, so for them there is only the current policy.
+    if let (Some(endpoint), Some(bucket), Some(region), Some(prefix)) = (
+        &backup.s3_endpoint,
+        &backup.s3_bucket,
+        &backup.s3_region,
+        &backup.s3_prefix,
+    ) {
+        policy.s3_endpoint = Some(endpoint.clone());
+        policy.s3_bucket = Some(bucket.clone());
+        policy.s3_region = region.clone();
+        policy.s3_prefix = prefix.clone();
+    }
+    policy
 }
 
 /// The bucket and credentials of a project. `require_enabled` only changes the message for a missing

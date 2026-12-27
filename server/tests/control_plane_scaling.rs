@@ -15,6 +15,7 @@ use serde_json::json;
 use server::db::ApiKeyRole;
 use server::features::api_keys::authenticate_api_key;
 use server::features::branches::types::ListEventsOutput;
+use server::features::system::types::{AuditActionsOutput, ListAuditLogsOutput};
 use server::{AppState, KvistRuntimeConfig, MIGRATOR};
 use sha2::{Digest, Sha256};
 use sqlx::migrate::Migrator;
@@ -82,6 +83,15 @@ async fn assert_event_and_delete_plans(db: &SqlitePool) {
         (
             "SELECT * FROM branch_events ORDER BY created_at DESC LIMIT 20",
             "idx_branch_events_created",
+        ),
+        // system.prune_activity.
+        (
+            "SELECT id FROM branch_events WHERE created_at < '2026' ORDER BY created_at LIMIT 500",
+            "idx_branch_events_created",
+        ),
+        (
+            "SELECT id FROM audit_logs WHERE created_at < '2026' ORDER BY created_at LIMIT 500",
+            "idx_audit_logs_created",
         ),
     ] {
         let plan = plan(db, sql).await;
@@ -199,25 +209,49 @@ async fn index_migration_upgrades_existing_data() {
     assert_eq!(broken, ["ok"]);
 }
 
-/// Collects the statements that `branches.events` sends, from sqlx's own log.
-struct EventStatements;
+/// Collects the statements that lists send, from sqlx's own log.
+struct ListStatements;
 
 static EVENT_STATEMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static AUDIT_STATEMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-impl Visit for EventStatements {
+/// Only the first call in a process does something.
+fn collect_statements() {
+    let _ = tracing::subscriber::set_global_default(ListStatements);
+}
+
+/// The next `count` statements of a list. sqlx logs a statement just after its last row.
+async fn take_statements(of: &Mutex<Vec<String>>, count: usize) -> Vec<String> {
+    let mut statements = Vec::new();
+    for _ in 0..100 {
+        statements.append(&mut of.lock().unwrap());
+        if statements.len() == count {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(statements.len(), count, "{statements:?}");
+    statements
+}
+
+impl Visit for ListStatements {
     fn record_str(&mut self, field: &Field, sql: &str) {
+        // Other tests in this process look at query plans.
+        if field.name() != "db.statement" || sql.contains("EXPLAIN") {
+            return;
+        }
         // The filter on event types tells them from the other statements in this file.
-        if field.name() == "db.statement"
-            && sql.contains("FROM branch_events")
-            && sql.contains("json_each")
-        {
+        if sql.contains("FROM branch_events") && sql.contains("json_each") {
             EVENT_STATEMENTS.lock().unwrap().push(sql.to_owned());
+        }
+        if sql.contains("FROM audit_logs") {
+            AUDIT_STATEMENTS.lock().unwrap().push(sql.to_owned());
         }
     }
     fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
 }
 
-impl Subscriber for EventStatements {
+impl Subscriber for ListStatements {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         metadata.target() == "sqlx::query"
     }
@@ -227,7 +261,7 @@ impl Subscriber for EventStatements {
     fn record(&self, _: &Id, _: &Record<'_>) {}
     fn record_follows_from(&self, _: &Id, _: &Id) {}
     fn event(&self, event: &Event<'_>) {
-        event.record(&mut EventStatements);
+        event.record(&mut ListStatements);
     }
     fn enter(&self, _: &Id) {}
     fn exit(&self, _: &Id) {}
@@ -237,7 +271,7 @@ impl Subscriber for EventStatements {
 /// all events by time is very slow for a project or branch with few of them.
 #[tokio::test]
 async fn every_event_filter_uses_its_index() {
-    tracing::subscriber::set_global_default(EventStatements).unwrap();
+    collect_statements();
     let db = northstack::testing::db(&MIGRATOR).await;
     let tmp = tempfile::tempdir().unwrap();
     let realtime = Realtime::new().allow_anonymous();
@@ -298,16 +332,7 @@ async fn every_event_filter_uses_its_index() {
             (None, None) => 25,
         };
         assert_eq!((out.events.len(), out.total), (expected, expected as i64));
-        // sqlx logs a statement just after its last row.
-        let mut statements = Vec::new();
-        for _ in 0..100 {
-            statements.append(&mut EVENT_STATEMENTS.lock().unwrap());
-            if statements.len() == 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(statements.len(), 2, "{statements:?}");
+        let statements = take_statements(&EVENT_STATEMENTS, 2).await;
         cases.push((project, branch, index, statements));
     }
 
@@ -355,6 +380,134 @@ async fn every_event_filter_uses_its_index() {
                 }
                 // Sorting "the last term" only orders events of the same moment by id.
                 assert!(!plan.contains("TEMP B-TREE FOR ORDER BY"), "{context}");
+            }
+        }
+    }
+}
+
+/// No page of the audit log sorts all its entries, and no count reads more than an index.
+#[tokio::test]
+async fn every_audit_filter_uses_its_index() {
+    collect_statements();
+    let db = northstack::testing::db(&MIGRATOR).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let realtime = Realtime::new().allow_anonymous();
+    let state = AppState::new(
+        db.pool(),
+        Arc::new(KvistDbManager::new(tmp.path()).unwrap()),
+        Arc::new(BranchRouteTable::new()),
+        realtime.clone(),
+        KvistRuntimeConfig::default(),
+    );
+    let client = Client::new(server::build_with_realtime(realtime).router(
+        state,
+        db.pool(),
+        Duration::from_secs(30),
+    ));
+    let add = async |project: Uuid, action: &str, n: i64| {
+        sqlx::query(
+            "INSERT INTO audit_logs (id, actor, action, target, project_id)
+             WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < $1)
+             SELECT randomblob(16), 'a', $3, 't', $2 FROM s",
+        )
+        .bind(n)
+        .bind(project)
+        .bind(action)
+        .execute(&*db)
+        .await
+        .unwrap();
+    };
+    let (busy, quiet) = (Uuid::now_v7(), Uuid::now_v7());
+    add(busy, "branches.create", 20).await;
+    add(quiet, "branches.create", 3).await;
+    add(quiet, "branches.delete", 2).await;
+    // Right before and after the group `branches.`.
+    add(quiet, "branches-x", 1).await;
+    add(quiet, "branches/x", 1).await;
+
+    let (exact, group) = ("branches.create", "branches.");
+    // `action_created` is one of two: with few projects, SQLite may also skip through the index
+    // that starts with the project.
+    let mut cases = Vec::new();
+    for (project, action, total, index) in [
+        (None, None, 27, "idx_audit_logs_"),
+        (None, Some(exact), 23, "action_created"),
+        (None, Some(group), 25, "action_created"),
+        (Some(quiet), None, 7, "idx_audit_logs_project_"),
+        (
+            Some(quiet),
+            Some(exact),
+            3,
+            "idx_audit_logs_project_action_created",
+        ),
+        (
+            Some(quiet),
+            Some(group),
+            5,
+            "idx_audit_logs_project_action_created",
+        ),
+    ] {
+        let input = json!({ "projectId": project, "action": action });
+        let out: ListAuditLogsOutput = client.call("system.auditLogs", &input).await.unwrap();
+        assert_eq!((out.logs.len(), out.total), (total, total as i64));
+        let statements = take_statements(&AUDIT_STATEMENTS, 2).await;
+        cases.push((project, action, index, statements));
+    }
+    for project in [None, Some(quiet)] {
+        let input = json!({ "projectId": project });
+        let _: AuditActionsOutput = client.call("system.auditActions", &input).await.unwrap();
+        let statements = take_statements(&AUDIT_STATEMENTS, 1).await;
+        let index = match project {
+            None => "action_created",
+            Some(_) => "idx_audit_logs_project_action_created",
+        };
+        cases.push((project, None, index, statements));
+    }
+
+    let mut conn = db.acquire().await.unwrap();
+    for statistics in ["none", "current"] {
+        if statistics == "current" {
+            add(busy, "branches.create", 5_000).await;
+            sqlx::query("ANALYZE").execute(&mut *conn).await.unwrap();
+        }
+        for (project, action, index, statements) in &cases {
+            for sql in statements {
+                let explain = format!("EXPLAIN QUERY PLAN {sql}");
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(explain))
+                    .persistent(false)
+                    .bind(project);
+                let list = sql.contains("LIMIT");
+                if list || sql.contains("COUNT(*)") {
+                    let end = action.filter(|a| a.ends_with('.')).map(|_| "branches/");
+                    query = query.bind(action).bind(end);
+                }
+                if list {
+                    query = query.bind("[]").bind(50).bind(0);
+                }
+                let plan = query
+                    .fetch_all(&mut *conn)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.get::<String, _>("detail"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let context = format!("statistics: {statistics}\n{sql}\n{plan}");
+                if !list {
+                    assert!(plan.contains("COVERING INDEX"), "{context}");
+                    assert!(plan.contains(index), "{context}");
+                    assert!(!plan.contains("TEMP B-TREE"), "{context}");
+                } else {
+                    // Sorting "the last term" only orders entries of the same moment by id.
+                    assert!(!plan.contains("TEMP B-TREE FOR ORDER BY"), "{context}");
+                    // A group has many actions, so its entries are found by time.
+                    let index = match (project, *action == Some(group)) {
+                        (None, true) => "idx_audit_logs_created",
+                        (Some(_), true) => "idx_audit_logs_project_created",
+                        _ => index,
+                    };
+                    assert!(plan.contains(index), "{context}");
+                }
             }
         }
     }

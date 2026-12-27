@@ -256,6 +256,10 @@ pub struct Backup {
     pub sha256: Option<String>,
     pub s3_key: Option<String>,
     pub verified_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub s3_endpoint: Option<String>,
+    pub s3_bucket: Option<String>,
+    pub s3_region: Option<String>,
+    pub s3_prefix: Option<String>,
 }
 
 /// Latency and lifecycle timeline for every branch operation.

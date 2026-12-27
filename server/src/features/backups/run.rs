@@ -23,7 +23,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use super::leftovers::{delete_s3_objects_now, queue_failed_upload};
+use super::leftovers::{DeleteS3Object, delete_s3_objects_now, queue_failed_upload};
 use super::long_work::{BackupUses, LongWork};
 use super::procedures::ensure_backup_policy;
 use super::restore::Restores;
@@ -315,19 +315,27 @@ impl BackupPlan {
 
         // Saved before the upload starts, so that an object left by a crash can still be deleted.
         let s3_key = self.s3_key();
+        let s3 = self.s3.as_ref();
+        let (endpoint, bucket) = (s3.map(|s| &s.endpoint), s3.map(|s| &s.bucket));
+        let (region, prefix) = (s3.map(|s| &s.region), s3.map(|s| &s.prefix));
         let logical = export.logical_bytes as i64;
         let archived = export.archived_bytes as i64;
         let saved = sqlx::query!(
             r#"UPDATE backups
                SET logical_bytes = $1, compressed_bytes = $2, wal_lsn = $3, duration_ms = $4,
-                   sha256 = $5, s3_key = $6
-               WHERE id = $7"#,
+                   sha256 = $5, s3_key = $6, s3_endpoint = $7, s3_bucket = $8, s3_region = $9,
+                   s3_prefix = $10
+               WHERE id = $11"#,
             logical,
             archived,
             export.wal_lsn,
             export.duration_ms,
             export.sha256,
             s3_key,
+            endpoint,
+            bucket,
+            region,
+            prefix,
             self.id
         )
         .execute(&state.db)
@@ -445,14 +453,16 @@ impl BackupPlan {
     ) -> sqlx::Result<()> {
         let status = BackupStatus::Failed;
         let expires_at = failed_expiry(self.policy.backup_retention_days);
-        let object = self.s3_key().filter(|_| upload_started);
+        let object = (self.s3_key().filter(|_| upload_started))
+            .and_then(|key| DeleteS3Object::new(self.policy.clone(), key));
         let mut tx = northstack::db::begin(&state.db).await?;
-        if let Some(key) = &object {
-            queue_failed_upload(&mut tx, &self.policy, key.clone()).await?;
+        if let Some(object) = &object {
+            queue_failed_upload(&mut tx, object).await?;
         }
         sqlx::query!(
             r#"UPDATE backups
-               SET status = $1, error_message = $2, expires_at = $3, pinned = false, s3_key = NULL
+               SET status = $1, error_message = $2, expires_at = $3, pinned = false, s3_key = NULL,
+                   s3_endpoint = NULL, s3_bucket = NULL, s3_region = NULL, s3_prefix = NULL
                WHERE id = $4"#,
             status,
             message,
@@ -462,7 +472,7 @@ impl BackupPlan {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        delete_s3_objects_now(state, &self.policy, Vec::from_iter(object)).await;
+        delete_s3_objects_now(state, object.as_slice()).await;
         Ok(())
     }
 }

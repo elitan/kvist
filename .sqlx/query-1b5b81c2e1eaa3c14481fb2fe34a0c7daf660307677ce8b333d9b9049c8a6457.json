@@ -222,6 +222,50 @@
             "name": "verified_at"
           }
         }
+      },
+      {
+        "name": "s3_endpoint",
+        "ordinal": 20,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "s3_endpoint"
+          }
+        }
+      },
+      {
+        "name": "s3_bucket",
+        "ordinal": 21,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "s3_bucket"
+          }
+        }
+      },
+      {
+        "name": "s3_region",
+        "ordinal": 22,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "s3_region"
+          }
+        }
+      },
+      {
+        "name": "s3_prefix",
+        "ordinal": 23,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "s3_prefix"
+          }
+        }
       }
     ],
     "parameters": {
@@ -245,6 +289,10 @@
       true,
       true,
       false,
+      true,
+      true,
+      true,
+      true,
       true,
       true,
       true

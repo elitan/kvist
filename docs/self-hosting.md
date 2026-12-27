@@ -290,6 +290,7 @@ All environment variables are optional (see [`.env.example`](../.env.example)):
 | `KVIST_ALERT_WEBHOOK_URL` / `KVIST_ALERT_WEBHOOK_SECRET` | unset | Where to send alerts, and the secret to sign them |
 | `METRICS_TOKEN` / `KVIST_PUBLIC_METRICS` | unset / `false` | Bearer token for `/metrics`, or open it to everyone |
 | `KVIST_SLOW_QUERY_MS` | `250` | Log queries that take at least this long (`0` logs all, `-1` logs only failed ones) |
+| `KVIST_ACTIVITY_RETENTION_DAYS` | `90` | Delete entries of the audit log and branch events after this many days (`0` keeps them) |
 | `KVIST_IDLE_TIMEOUT_SECS` | `0` | Stop branches without connections after this time, except root branches (`0` keeps them running) |
 | `KVIST_PROXY_MAX_CONNECTIONS` / `KVIST_PROXY_MAX_CONNECTIONS_PER_BRANCH` | `1024` / `256` | Most open connections, in total and for one branch |
 | `KVIST_SHUTDOWN_DRAIN_SECS` | `5` | How long open connections get to finish when the server stops |
