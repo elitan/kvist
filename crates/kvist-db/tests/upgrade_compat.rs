@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use kvist_db::{KvistDb, KvistDbManager, LocalObjectStore, StoreConfig};
 use kvist_sql::catalog::{encode_row_key, index_prefix};
@@ -812,7 +813,56 @@ fn check_joins(db: &KvistDb, state: &str) -> usize {
             by_key += usize::from(scans.is_none_or(|s| !s.contains(&right.into())));
         }
     }
+    check_targets(db, state);
     by_key
+}
+
+/// The same for the rows that `UPDATE ... FROM`, `DELETE ... USING` and `IN (SELECT ...)` look for.
+/// `COALESCE` hides the keys, so that the whole table is read.
+fn check_targets(db: &KvistDb, state: &str) {
+    let mut found = 0;
+    for (start, condition, end) in [
+        (
+            "UPDATE orders b SET user_id = 1 FROM prices a WHERE",
+            "b.total = a.amount AND a.label IN ('p6', 'p66')",
+            "RETURNING b.id, a.label",
+        ),
+        (
+            "DELETE FROM prices b USING orders a WHERE",
+            "b.amount = a.total AND a.id IN (9, 69)",
+            "RETURNING b.label, a.id",
+        ),
+        (
+            "UPDATE orders b SET user_id = 1 FROM orders a WHERE",
+            "b.user_id = a.user_id AND b.total = a.total AND a.id IN (9, 69)",
+            "RETURNING b.id, a.id",
+        ),
+        (
+            "UPDATE orders SET user_id = 1 WHERE",
+            "total IN (SELECT amount FROM prices WHERE label IN ('p6', 'p66'))",
+            "RETURNING id",
+        ),
+        (
+            "SELECT id FROM orders WHERE",
+            "wait IN (SELECT wait FROM orders WHERE id IN (1, 9, 69))",
+            "",
+        ),
+        (
+            "SELECT label FROM prices WHERE",
+            "amount IN (SELECT total FROM orders WHERE id IN (9, 69))",
+            "",
+        ),
+    ] {
+        let run = |condition: &str| {
+            let sql = format!("BEGIN; {start} {condition} {end}; ROLLBACK");
+            let results = db.execute(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            format!("{:?}", results[1].rows)
+        };
+        let all = run(&format!("COALESCE({condition}, false)"));
+        assert_eq!(run(condition), all, "{state}: {start} {condition}");
+        found += usize::from(all != "[]");
+    }
+    assert!(found > 4, "{state}: only {found} found rows");
 }
 
 /// Joins must not look up only one of the keys that equal values have.
@@ -857,6 +907,67 @@ fn joins_of_tables_with_old_keys_have_the_right_rows() {
         assert_eq!(on(&db, "main", sql), "");
     }
     assert!(check_joins(&db, "new keys") > 8);
+}
+
+/// The keys that are there now tell nothing about those of an old snapshot.
+#[test]
+fn keys_of_old_snapshots_are_checked_there() {
+    let (_dir, db) = old_database();
+    for sql in [
+        "CREATE INDEX orders_user_total ON orders (user_id, total)",
+        "INSERT INTO orders (user_id, total, wait)
+         SELECT 2 + i % 2, i % 60 * 0.75, ((i % 30) || ' hours')::text
+         FROM generate_series(1, 300) i",
+    ] {
+        assert_eq!(on(&db, "main", sql), "");
+    }
+    set_types(&db, "Numeric", "Interval");
+    let tick = || std::thread::sleep(Duration::from_millis(20));
+    tick();
+    let before = on(&db, "main", "SELECT now()");
+    let head = db.store().branch_head("main").unwrap().0;
+    tick();
+    for sql in [
+        "ALTER TABLE orders ALTER COLUMN total TYPE NUMERIC(10,2)",
+        "ALTER TABLE prices ALTER COLUMN amount TYPE NUMERIC",
+    ] {
+        assert_eq!(on(&db, "main", sql), "");
+    }
+    let mut wrong = Vec::new();
+    for (pin, as_of) in [
+        (String::new(), format!(" AS OF '{before}'")),
+        (format!("SET kvist.as_of_commit = {head};"), String::new()),
+    ] {
+        for (start, condition) in [
+            (
+                format!("SELECT id FROM orders{as_of} WHERE"),
+                "total IN (SELECT 2.25 UNION SELECT 9)",
+            ),
+            (
+                format!("SELECT id FROM orders{as_of} WHERE"),
+                "user_id = 2 AND total IN (SELECT 2.25 UNION SELECT 9)",
+            ),
+            (
+                format!("SELECT label FROM prices{as_of} WHERE"),
+                "amount IN (SELECT 1.5 UNION SELECT 100)",
+            ),
+            (
+                format!("SELECT b.id FROM prices a JOIN orders{as_of} b ON"),
+                "b.total = a.amount + 0.75 AND a.label = 'low'",
+            ),
+        ] {
+            let all = on(
+                &db,
+                "main",
+                &format!("{pin} {start} COALESCE({condition}, false)"),
+            );
+            assert!(!all.is_empty(), "{start} {condition}");
+            if on(&db, "main", &format!("{pin} {start} {condition}")) != all {
+                wrong.push(format!("{pin} {start} {condition}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The first release did not round what it stored in `REAL` columns.

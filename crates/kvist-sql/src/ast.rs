@@ -561,6 +561,34 @@ impl Statement {
     }
 }
 
+impl Query {
+    /// Schema and name of the tables, views and `WITH` queries that this names, also in subqueries,
+    /// and whether it reads them `AS OF` another time.
+    pub fn table_names(&self) -> Vec<(Option<String>, String, bool)> {
+        fn collect(node: &serde_json::Value, out: &mut Vec<(Option<String>, String, bool)>) {
+            match node {
+                serde_json::Value::Array(items) => items.iter().for_each(|n| collect(n, out)),
+                serde_json::Value::Object(fields) => {
+                    if let Some(table) = fields.get("Table")
+                        && let Some(name) = table["name"].as_str()
+                    {
+                        let schema = table["schema"].as_str().map(Into::into);
+                        out.push((schema, name.into(), !table["as_of"].is_null()));
+                    }
+                    fields.values().for_each(|n| collect(n, out));
+                }
+                _ => {}
+            }
+        }
+        let mut names = Vec::new();
+        // Like in `is_read_only`, this reaches every nested query.
+        if let Ok(query) = serde_json::to_value(self) {
+            collect(&query, &mut names);
+        }
+        names
+    }
+}
+
 /// Whether a serialized query locks rows, or calls a function that changes shared state.
 fn has_side_effect(node: &serde_json::Value) -> bool {
     use serde_json::Value;

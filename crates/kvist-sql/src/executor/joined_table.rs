@@ -7,7 +7,7 @@ use crate::key_filter::KeyColumn;
 use crate::key_lookup::{has_one_key, is_in_lookup_key};
 
 /// Can equal values of these types be compared by key? Others may need a conversion first.
-fn same_kind(a: &DataType, b: &DataType) -> bool {
+pub(super) fn same_kind(a: &DataType, b: &DataType) -> bool {
     let is_exact_number = |t: &DataType| {
         matches!(
             t,
@@ -36,7 +36,7 @@ fn conditions<'a>(join: &'a Join, early: Option<&'a EarlyWhere<'_>>) -> Vec<&'a 
 /// Does `expr` use a column of the tables in `left`? The names of columns do not have the schema of
 /// their table, so with tables of the same name in two schemas, a column can seem to be on the right
 /// side as well. It means the first table, unless it is written with `schema`, that of the right one.
-fn uses_left(expr: &Expr, left: &[Relation], schema: &str) -> bool {
+pub(super) fn uses_left(expr: &Expr, left: &[Relation], schema: &str) -> bool {
     let is_on_right = matches!(expr, Expr::CompoundIdent(parts)
         if parts.len() > 2 && parts[parts.len() - 3].eq_ignore_ascii_case(schema));
     let mut found = !is_on_right && left.iter().any(|rel| column_of(expr, &rel.0).is_some());
@@ -259,7 +259,12 @@ impl Session {
     }
 
     /// Is there only one key for a value that `plan` looks up? For others it reads the whole table.
-    fn has_one_key(&self, table: &TableSchema, plan: &ScanPlan, params: &[Value]) -> bool {
+    pub(super) fn has_one_key(
+        &self,
+        table: &TableSchema,
+        plan: &ScanPlan,
+        params: &[Value],
+    ) -> bool {
         let (column, value) = match plan {
             ScanPlan::PkLookup { pk_expr, .. } => (table.primary_key[0], pk_expr),
             ScanPlan::IndexScan {
@@ -308,32 +313,9 @@ impl Session {
             if !is_in_lookup_key(table, r) || !same_kind(&types[l], &table.columns[r].data_type) {
                 continue;
             }
-            let mut values = BTreeMap::new();
-            let mut key = Vec::new();
-            for row in rows {
-                self.interrupt.tick()?;
-                if row[l].loaded()?.is_null() {
-                    continue;
-                }
-                key.clear();
-                encode_sort_key(&row[l..=l], &mut key);
-                if !values.contains_key(&key) {
-                    values.insert(key.clone(), &row[l]);
-                }
-                if values.len() as u64 > max_values {
-                    break;
-                }
-            }
-            if values.len() as u64 <= max_values {
-                let is_known = Expr::InList {
-                    expr: Box::new(Expr::CompoundIdent(vec![
-                        right.qual.to_string(),
-                        table.columns[r].name.clone(),
-                    ])),
-                    list: values.into_values().cloned().map(Expr::Literal).collect(),
-                    negated: false,
-                };
-                condition = and(condition, is_known);
+            let values = rows.iter().map(|row| &row[l]);
+            if let Some(list) = self.value_list((table, right.qual), r, values, max_values)? {
+                condition = and(condition, list);
             }
         }
         Ok(condition)

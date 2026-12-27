@@ -75,6 +75,7 @@ mod first_table;
 mod functions;
 mod joined_table;
 mod joins;
+mod known_keys;
 mod levels;
 #[cfg(test)]
 mod netting_tests;
@@ -110,6 +111,7 @@ use joins::{
     EarlyFilter, EarlyWhere, JoinKey, Joined, RowIndex, connected, equal_columns, is_constant_cast,
     may_go_first,
 };
+use known_keys::OtherRows;
 pub(crate) use levels::for_each_column;
 pub(crate) use ordered::plan_ordered_scan;
 pub(crate) use select::explain_hints;
@@ -3479,6 +3481,17 @@ impl Session {
         })
     }
 
+    /// Like `with_view`, but without what the running statement wrote to the tables, as in a scan.
+    fn with_scan_view<T>(&self, f: impl FnOnce(&dyn KvView) -> SqlResult<T>) -> SqlResult<T> {
+        let (Some(tx), Some(overlay)) = (&self.tx, &self.overlay_before()) else {
+            return self.with_view(f);
+        };
+        f(&DbScopedView {
+            inner: &TxView { tx, overlay },
+            prefix: &self.db_prefix,
+        })
+    }
+
     /// The decoded catalog of this session's database, shared by everything one statement does.
     fn catalog(&self) -> SqlResult<Arc<CatalogLookup>> {
         if !self.in_statement {
@@ -4674,6 +4687,12 @@ impl Session {
             ctes,
         )?;
         let rows = std::mem::take(&mut targets.rows);
+        if !upd.from.is_empty() {
+            for (_, value) in &upd.assignments {
+                select::check_unambiguous(value, &targets.names)?;
+            }
+            check_returning(&upd.returning, &targets.names)?;
+        }
 
         let (names, types) = (&targets.names, &targets.types);
         let table = upd.alias.as_deref().unwrap_or(&schema.name);
@@ -4789,6 +4808,9 @@ impl Session {
             params,
             ctes,
         )?;
+        if !del.using.is_empty() {
+            check_returning(&del.returning, &targets.names)?;
+        }
         self.end_functions_on(&schema, &targets.rows)?;
 
         let events = [(TriggerEvent::Delete, Vec::new())];
@@ -4865,23 +4887,27 @@ impl Session {
             types.push(DataType::Text);
         }
         let mut others = None;
+        let mut other_columns = 0;
         if !from.is_empty() {
-            let (from_names, from_types, rows) =
-                self.scan_from_and_joins(from, joins, params, ctes)?;
-            // Look the rows up by one `target.a = other.b` condition instead of trying all.
             let mut conjuncts = Vec::new();
             if let Some(wc) = where_clause {
                 split_and_conjuncts(wc, &mut conjuncts);
             }
-            let key = conjuncts.iter().find_map(|c| match c {
-                Expr::Binary {
-                    left,
-                    op: BinaryOp::Eq,
-                    right,
-                } => resolve_equi_join_cols(&names, &from_names, left, right),
-                _ => None,
-            });
-            let index = key.map(|(target_col, col)| {
+            let (from_names, from_types, rows) =
+                self.scan_other_tables(&names, (from, joins), &conjuncts, params, ctes)?;
+            other_columns = from_types.len();
+            // Look the rows up by one `target.a = other.b` condition instead of trying all.
+            let equal: Vec<(usize, usize)> = (conjuncts.iter())
+                .filter_map(|c| match c {
+                    Expr::Binary {
+                        left,
+                        op: BinaryOp::Eq,
+                        right,
+                    } => resolve_equi_join_cols(&names, &from_names, left, right),
+                    _ => None,
+                })
+                .collect();
+            let index = equal.first().map(|&(target_col, col)| {
                 // The table's own values join in once their type is known to be a float.
                 let float = matches!(types[target_col], DataType::Float4 | DataType::Float8);
                 let float = float.then_some(&Value::Float64(0.0));
@@ -4894,7 +4920,7 @@ impl Session {
             });
             names.extend(from_names);
             types.extend(from_types);
-            others = Some((rows, index));
+            others = Some((rows, index, equal));
         }
 
         let where_clause = match where_clause {
@@ -4902,10 +4928,15 @@ impl Session {
             None => None,
         };
         let where_clause = where_clause.as_deref();
+        let by_position = self.has_positional_ctid(schema, table);
+        if others.as_ref().is_some_and(|(rows, ..)| rows.is_empty()) && !is_view(schema) {
+            let rows = Vec::new();
+            return Ok(Targets { names, types, rows });
+        }
         // Only for index planning on this table alone: joined tables have columns whose types
         // `condition_for_indexes` cannot see, so row evaluation must keep `where_clause`.
         let scan_where = where_clause
-            .filter(|_| others.is_none() && !self.has_positional_ctid(schema, table))
+            .filter(|_| others.is_none() && !by_position)
             .map(|condition| self.condition_for_indexes((schema, table), condition, params));
 
         let before = self.overlay_before();
@@ -4913,15 +4944,51 @@ impl Session {
         if let (BaseSource::Tx(tx), Some(before)) = (&mut base.source, &before) {
             tx.overlay = before;
         }
-        let candidates = match is_view(schema) {
-            true => self.view_rows(schema)?,
-            false => scan_table_candidates(
+        let plan = match is_view(schema) {
+            true => None,
+            false => {
+                let planning = Planning {
+                    view: &base,
+                    env: &RowEnv::empty(params, &self.branch),
+                    interrupt: &self.interrupt,
+                    max_lookup_cost: u64::MAX,
+                };
+                let wc = scan_where.as_deref();
+                Some(plan_table_scan(&planning, schema, alias, wc, &[], None)?)
+            }
+        };
+        let known_keys = match plan {
+            Some(ScanPlan::SeqScan { .. }) if !by_position => {
+                let others = others.as_ref().map(|(rows, _, equal)| OtherRows {
+                    types: &types[types.len() - other_columns..],
+                    rows,
+                    equal,
+                });
+                let target = (schema, table);
+                self.plan_known_keys(target, where_clause, others, params, ctes)?
+            }
+            _ => None,
+        };
+        let by_key = match known_keys {
+            Some((plan, keys)) => {
+                let target = (schema, table);
+                match self.rows_by_key(plan, &base, target, Some(&keys), params) {
+                    Ok(rows) => Some(rows),
+                    Err(e) => self.if_retry_may_help(e).map(|()| None)?,
+                }
+            }
+            None => None,
+        };
+        let candidates = match (by_key, plan) {
+            (Some(rows), _) => rows,
+            (None, None) => self.view_rows(schema)?,
+            (None, Some(plan)) => run_table_scan(
+                plan,
                 &base,
                 schema,
                 alias,
                 scan_where.as_deref(),
                 &[],
-                None,
                 params,
                 &self.branch,
                 &self.interrupt,
@@ -4964,7 +5031,7 @@ impl Session {
                     continue;
                 }
             }
-            let Some((other_rows, index)) = &others else {
+            let Some((other_rows, index, _)) = &others else {
                 if matches(&row)? {
                     rows.push((rk, row));
                 }
@@ -7487,6 +7554,23 @@ impl Session {
                 walked.rows
             }
             (None, None) => {
+                // Not for each row of an enclosing query again.
+                let known_keys = match (&base, wc) {
+                    (
+                        ScanPlan::SeqScan {
+                            limit_pushdown: None,
+                            ..
+                        },
+                        Some(wc),
+                    ) if outer.is_empty() => {
+                        self.plan_known_keys((tbl, qual), Some(wc), None, params, ctes)?
+                    }
+                    _ => None,
+                };
+                let (base, wc) = match &known_keys {
+                    Some((plan, keys)) => (plan.clone(), Some(keys)),
+                    None => (base, wc),
+                };
                 let rows = run_table_scan(
                     base,
                     row_view,
@@ -10295,6 +10379,14 @@ struct Targets {
     names: Vec<(Option<String>, String)>,
     types: Vec<DataType>,
     rows: Vec<(Vec<u8>, Vec<Value>)>,
+}
+
+/// Fails if `RETURNING` has a column name that several tables share.
+fn check_returning(items: &[SelectItem], names: &select::Bindings) -> SqlResult<()> {
+    items.iter().try_for_each(|item| match item {
+        SelectItem::Expr { expr, .. } => select::check_unambiguous(expr, names),
+        _ => Ok(()),
+    })
 }
 
 fn column_types(schema: &TableSchema) -> Vec<DataType> {

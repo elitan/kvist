@@ -1,0 +1,726 @@
+//! `UPDATE ... FROM`, `DELETE ... USING` and `IN (SELECT ...)` find rows by key. They must change
+//! and return the same as when they read the whole table.
+
+mod common;
+
+use std::sync::mpsc::channel;
+use std::time::Duration;
+
+use common::{code, q, run, sess, store};
+use kvist_sql::Session;
+use kvist_store::{KvistStore, RegisterSummary};
+
+/// xorshift64*
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % n
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len() as u64) as usize]
+    }
+}
+
+/// SQL for a value of a column of `t` or `s`.
+fn value(rng: &mut Rng, column: &str, range: u64) -> String {
+    let i = rng.below(range);
+    if rng.below(12) == 0 {
+        return "NULL".into();
+    }
+    match (column, rng.below(10)) {
+        ("n", 0) => rng.pick(&["'NaN'", "0.00", "1.0", "1e20"]).into(),
+        ("n", _) => format!("{}.{}", i / 4, i % 4),
+        ("f", 0) => rng.pick(&["'NaN'", "'-0'", "0", "1e300"]).into(),
+        ("f", _) => format!("{}", i as f64 / 2.0),
+        ("x", 0) => rng.pick(&["''", "'K1'", "'k1 '"]).into(),
+        ("x", _) => format!("'k{i}'"),
+        ("b", _) => (i % 6).to_string(),
+        ("c", _) => format!("ROW({}, 'k{}')::pair", i % 20, i % 3),
+        // Equal lists that are written differently have different keys.
+        ("l", _) => format!(
+            "ROW({}, '{{{}}}')::list",
+            i % 20,
+            rng.pick(&["1", "1.0", "2"])
+        ),
+        _ => i.to_string(),
+    }
+}
+
+/// `t` has 300 rows and an index on every column but `v`, `s` has 30 rows.
+fn random_tables(rng: &mut Rng) -> KvistStore {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TYPE pair AS (i INT, x TEXT);
+         CREATE TYPE list AS (i INT, n NUMERIC[]);
+         CREATE TABLE t (id INT PRIMARY KEY, n NUMERIC, f FLOAT8, x TEXT, a INT, b INT, c pair,
+                         l list, v INT);
+         CREATE INDEX t_n ON t (n); CREATE INDEX t_f ON t (f); CREATE INDEX t_x ON t (x);
+         CREATE INDEX t_ab ON t (a, b); CREATE INDEX t_c ON t (c); CREATE INDEX t_l ON t (l);
+         CREATE TABLE s (k INT, id BIGINT, n NUMERIC, f FLOAT8, x TEXT, a SMALLINT, b INT, c pair,
+                         l list, v INT);
+         CREATE INDEX s_bv ON s (b, v)",
+    );
+    let mut rows = |table: &str, first: &dyn Fn(u64) -> String, columns: &[&str], n: u64| {
+        let rows: Vec<String> = (1..=n)
+            .map(|i| {
+                let values = columns.iter().map(|c| value(rng, c, 250));
+                format!("({}, {})", first(i), values.collect::<Vec<_>>().join(", "))
+            })
+            .collect();
+        run(
+            &mut s,
+            &format!("INSERT INTO {table} VALUES {}", rows.join(", ")),
+        );
+    };
+    rows(
+        "t",
+        &|i| i.to_string(),
+        &["n", "f", "x", "a", "b", "c", "l", "v"],
+        300,
+    );
+    rows(
+        "s",
+        &|i| i.to_string(),
+        &["id", "n", "f", "x", "a", "b", "c", "l", "v"],
+        30,
+    );
+    st
+}
+
+/// A condition that needs rows of `s`.
+fn joined(rng: &mut Rng) -> String {
+    let c = rng.pick(&["id", "n", "f", "x", "a", "a", "b", "c", "l"]);
+    match rng.below(12) {
+        0 => format!("t.{c} < s.{c}"),
+        1 => format!(
+            "t.{} = s.{}",
+            rng.pick(&["id", "n", "f"]),
+            rng.pick(&["id", "n", "f"])
+        ),
+        2 => "t.a = s.a AND t.b = s.b".into(),
+        3 => format!("s.{c} = t.{c}"),
+        _ => format!("t.{c} = s.{c}"),
+    }
+}
+
+/// A condition on `t` with a subquery.
+fn listed(rng: &mut Rng) -> String {
+    let c = rng.pick(&["id", "n", "f", "x", "a", "c", "l"]);
+    let not = if rng.below(6) == 0 { "NOT " } else { "" };
+    let filter = match rng.below(5) {
+        0 => "false".into(),
+        1 => "o.v = t.v".into(),
+        2 => format!("o.{c} IS NOT NULL"),
+        _ => format!("o.k <= {}", rng.below(30)),
+    };
+    let item = match rng.below(12) {
+        0 => "o.k".into(),
+        1 => "1 / (o.k - 7)".into(),
+        _ => format!("o.{c}"),
+    };
+    let more = rng.pick(&["", "", "", " ORDER BY o.k LIMIT 3"]);
+    format!("t.{c} {not}IN (SELECT {item} FROM s o WHERE {filter}{more})")
+}
+
+fn own(rng: &mut Rng) -> String {
+    let c = rng.pick(&["id", "a", "b", "v"]);
+    let i = value(rng, c, 250);
+    let op = rng.pick(&["<", ">", "<>", "="]);
+    match rng.below(6) {
+        0 => "10 / (t.v - 5) < 3".into(),
+        _ => format!("t.{c} {op} {i}"),
+    }
+}
+
+/// A condition on `s`. Several rows can have the same `b`.
+fn of_source(rng: &mut Rng) -> String {
+    match rng.below(4) {
+        0 => format!("s.k <= {}", rng.below(30)),
+        1 => format!("k <= {}", rng.below(30)),
+        // In both tables.
+        2 if rng.below(3) == 0 => format!("b = {}", rng.below(6)),
+        _ => format!("s.b = {}", rng.below(6)),
+    }
+}
+
+/// What the last statement gives, or its error.
+fn outcome(s: &mut Session, sql: &str) -> Result<String, &'static str> {
+    match s.execute_sql(sql) {
+        Ok(res) => {
+            let rows = res.last().unwrap().rows.iter();
+            Ok(rows.map(|r| format!("{r:?}\n")).collect())
+        }
+        Err(e) => Err(e.sqlstate()),
+    }
+}
+
+/// How many keys and ranges were read since `BEGIN`, if the reads are tracked. Reading a table in
+/// full is one range.
+fn reads(s: &mut Session) -> usize {
+    let summary = q(s, "SELECT kvist_register_read_set('known_keys')");
+    let summary: RegisterSummary = serde_json::from_str(&summary).unwrap();
+    summary.keys + summary.ranges
+}
+
+/// `COALESCE` hides the condition, so that every pair of rows is tried.
+#[test]
+fn rows_found_by_key_are_the_same_as_with_a_full_scan() {
+    let (mut by_key, mut with_rows, mut failed) = (0, 0, 0);
+    for seed in 1..=6 {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
+        let st = random_tables(&mut rng);
+        let mut s = sess(&st);
+        // What `AS OF` reads has other keys than now.
+        std::thread::sleep(Duration::from_millis(10));
+        let before = q(&mut s, "SELECT now()");
+        std::thread::sleep(Duration::from_millis(10));
+        run(
+            &mut s,
+            "UPDATE t SET a = a + 1, n = n + 1, c = NULL WHERE b < 3",
+        );
+        for i in 0..60 {
+            let kind = rng.below(5);
+            let mut conditions = vec![match kind {
+                0 | 1 => joined(&mut rng),
+                _ => listed(&mut rng),
+            }];
+            if kind == 1 && rng.below(3) == 0 {
+                conditions.push(listed(&mut rng));
+            }
+            if rng.below(3) == 0 {
+                conditions.push(own(&mut rng));
+            }
+            if kind < 2 && rng.below(2) == 0 {
+                conditions.push(of_source(&mut rng));
+            }
+            let wc = conditions.join(" AND ");
+            // Changes the columns that it looks for.
+            let set = rng.pick(&["v = 1", "a = t.a + 1, x = 'new'", "id = t.id + 10000"]);
+            let source = rng.pick(&["s", "(SELECT * FROM s ORDER BY k DESC) s"]);
+            let sql = |wc: &str| match (kind, i % 2) {
+                (0 | 1, 0) => format!(
+                    "UPDATE t SET {set}, v = s.v FROM {source} WHERE {wc} RETURNING t.*, s.k"
+                )
+                .replace("v = 1, ", ""),
+                (0 | 1, _) => format!("DELETE FROM t USING {source} WHERE {wc} RETURNING t.*, s.k"),
+                (2, _) => format!("UPDATE t SET {set} WHERE {wc} RETURNING *"),
+                (3, _) => format!("DELETE FROM t WHERE {wc} RETURNING *"),
+                (_, 0) => format!("SELECT * FROM t AS OF '{before}' WHERE {wc}"),
+                _ => format!("SELECT * FROM t WHERE {wc}"),
+            };
+            // Rows that this transaction has changed before.
+            let change = format!(
+                "BEGIN; SET LOCAL kvist.track_reads = on;
+                 UPDATE t SET a = {}, x = 'k3' WHERE id = {}; DELETE FROM t WHERE id = {};
+                 INSERT INTO t (id, a, b, x) VALUES (9000, 3, 3, 'k5')",
+                rng.below(250),
+                1 + rng.below(300),
+                1 + rng.below(300),
+            );
+            let mut results = Vec::new();
+            for sql in [sql(&wc), sql(&format!("COALESCE({wc}, false)"))] {
+                run(&mut s, &change);
+                let got = outcome(&mut s, &sql);
+                let reads = got.is_ok().then(|| reads(&mut s));
+                let after = got.is_ok().then(|| q(&mut s, "SELECT * FROM t"));
+                run(&mut s, "ROLLBACK");
+                results.push((sql, got, after, reads));
+            }
+            let (fast, slow) = (&results[0], &results[1]);
+            // Rows that are not read cause no errors.
+            if slow.1.is_ok() || fast.1.is_err() || slow.1 == Err("42702") {
+                assert_eq!((&fast.1, &fast.2), (&slow.1, &slow.2), "{}", fast.0);
+            }
+            failed += usize::from(slow.1.is_err());
+            if slow.3.is_some() && fast.3 > slow.3 {
+                by_key += 1;
+                with_rows += usize::from(fast.1.as_ref().is_ok_and(|r| !r.is_empty()));
+            }
+        }
+    }
+    assert!(
+        by_key > 125 && with_rows > 75 && failed < 75,
+        "{by_key} by key, {with_rows} of them with rows, {failed} failed"
+    );
+}
+
+/// `t` with the ids 1 to 2000, and `s` with every id twice.
+fn numbers() -> KvistStore {
+    let st = store();
+    run(
+        &mut sess(&st),
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, v INT);
+         CREATE INDEX t_a ON t (a);
+         INSERT INTO t SELECT i, i, 0 FROM generate_series(1, 2000) i;
+         CREATE TABLE s (k INT PRIMARY KEY, id INT, v INT);
+         INSERT INTO s SELECT i, 1 + (i - 1) % 1000, i FROM generate_series(1, 2000) i",
+    );
+    st
+}
+
+const STATEMENTS: [&str; 5] = [
+    "UPDATE t SET v = s.v FROM s WHERE t.id = s.id AND s.k <= 3",
+    "UPDATE t SET v = 7 WHERE a IN (SELECT id FROM s WHERE k <= 3)",
+    "DELETE FROM t USING s WHERE t.a = s.id AND s.k <= 3",
+    "DELETE FROM t WHERE id IN (SELECT id FROM s WHERE k <= 3)",
+    "SELECT * FROM t WHERE id IN (SELECT id FROM s WHERE k <= 3)",
+];
+
+/// Only a transaction that read the whole table depends on other rows of it.
+#[test]
+fn serializable_transactions_only_depend_on_the_keys() {
+    for sql in STATEMENTS {
+        for (other, want) in [
+            ("UPDATE t SET v = 1 WHERE id = 900", "ok"),
+            ("INSERT INTO t VALUES (5000, 5000, 1)", "ok"),
+            ("UPDATE t SET v = 1 WHERE id = 2", "40001"),
+            // This is what a key was looked up for.
+            ("UPDATE s SET id = 900 WHERE k = 3", "40001"),
+        ] {
+            let st = numbers();
+            let mut s = sess(&st);
+            run(&mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+            run(&mut s, sql);
+            run(&mut sess(&st), other);
+            let got = code(&mut s, "INSERT INTO s VALUES (9000, 1, 1); COMMIT");
+            assert_eq!(got, want, "{sql}; {other}");
+        }
+    }
+    // A key that is not there yet.
+    let st = numbers();
+    let mut s = sess(&st);
+    run(&mut s, "UPDATE s SET id = 7777 WHERE k = 3");
+    run(&mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    run(&mut s, STATEMENTS[0]);
+    run(&mut sess(&st), "INSERT INTO t VALUES (7777, 7777, 1)");
+    let got = code(&mut s, "INSERT INTO s VALUES (9000, 1, 1); COMMIT");
+    assert_eq!(got, "40001");
+}
+
+/// Another session changes a row, and commits while the statement waits for it.
+#[test]
+fn rows_changed_by_others_are_checked_again() {
+    for (level, sql, change, want) in [
+        ("READ COMMITTED", STATEMENTS[0], "v = v + 100", "3"),
+        ("READ COMMITTED", STATEMENTS[1], "a = 5000", "2"),
+        ("READ COMMITTED", STATEMENTS[2], "a = 5000", "2"),
+        ("READ COMMITTED", STATEMENTS[3], "v = 9", "3"),
+        ("REPEATABLE READ", STATEMENTS[0], "v = v + 100", "40001"),
+        ("REPEATABLE READ", STATEMENTS[3], "v = 9", "40001"),
+    ] {
+        let st = numbers();
+        let mut first = sess(&st);
+        run(
+            &mut first,
+            &format!("BEGIN; UPDATE t SET {change} WHERE id = 2"),
+        );
+        let (tx, started) = channel();
+        std::thread::scope(|scope| {
+            let st = &st;
+            let second = scope.spawn(move || {
+                let mut s = sess(st);
+                run(&mut s, "SET lock_timeout = '20s'");
+                run(
+                    &mut s,
+                    &format!("BEGIN ISOLATION LEVEL {level}; SELECT 1 FROM t WHERE id = 1"),
+                );
+                tx.send(()).unwrap();
+                let res = s.execute_sql(sql);
+                let done = res.map(|r| r.last().unwrap().rows_affected.to_string());
+                let done = done.unwrap_or_else(|e| e.sqlstate().into());
+                match code(&mut s, "COMMIT") {
+                    "ok" => done,
+                    e => e.into(),
+                }
+            });
+            started.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            run(&mut first, "COMMIT");
+            assert_eq!(second.join().unwrap(), want, "{level}: {sql}");
+        });
+    }
+}
+
+#[test]
+fn the_first_matching_row_wins() {
+    let st = numbers();
+    let mut s = sess(&st);
+    // Rows 3 and 1003 of `s` both have the id 3.
+    for (order, v) in [("k", 3), ("k DESC", 1003)] {
+        let sql = format!(
+            "UPDATE t SET v = o.v FROM (SELECT * FROM s WHERE id <= 3 ORDER BY {order}) o
+             WHERE o.id = t.id RETURNING t.id, t.v"
+        );
+        assert_eq!(q(&mut s, &sql).split(';').nth(2).unwrap(), format!("3|{v}"));
+    }
+}
+
+#[test]
+fn the_target_can_be_a_source_too() {
+    let st = numbers();
+    let mut s = sess(&st);
+    // Each row gets the value that the one before had at first.
+    run(&mut s, "UPDATE t SET v = id");
+    let sql = "UPDATE t SET v = o.v FROM t o WHERE t.id = o.id + 0 AND o.id <= 3 AND t.a = o.a";
+    run(&mut s, sql);
+    let sql = "UPDATE t x SET a = o.v FROM t o WHERE x.a = o.id AND o.id IN (4, 5)
+               RETURNING x.id, x.a";
+    assert_eq!(q(&mut s, sql), "4|4;5|5");
+    let sql = "DELETE FROM t WHERE id IN (SELECT max(id) FROM t) RETURNING id";
+    assert_eq!(q(&mut s, sql), "2000");
+    assert_eq!(q(&mut s, sql), "1999");
+    // Its own earlier changes count, and those of the same statement do not.
+    run(&mut s, "BEGIN; UPDATE t SET a = 9999 WHERE id = 10");
+    let sql = "WITH w AS (UPDATE t SET a = 8888 WHERE id = 11 RETURNING id)
+               UPDATE t SET v = -1 WHERE a IN (SELECT 9999 UNION SELECT 8888) RETURNING id";
+    assert_eq!(q(&mut s, sql), "10");
+    run(&mut s, "ROLLBACK");
+}
+
+/// A subquery only runs before the table is read if nobody can notice that.
+#[test]
+fn subqueries_that_no_row_needs_change_nothing() {
+    let st = numbers();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE SEQUENCE seq; CREATE TABLE e (id INT PRIMARY KEY)",
+    );
+    run(
+        &mut s,
+        "DELETE FROM e WHERE id IN (SELECT nextval('seq')::int)",
+    );
+    assert_eq!(q(&mut s, "SELECT nextval('seq')"), "1");
+    for (sql, want) in [
+        ("DELETE FROM e WHERE id IN (SELECT 1 / 0)", "ok"),
+        ("SELECT * FROM e WHERE id IN (SELECT 1 / 0)", "ok"),
+        ("DELETE FROM t WHERE id IN (SELECT 1 / 0)", "22012"),
+        ("SELECT * FROM t WHERE id IN (SELECT 1 / 0)", "22012"),
+        ("SELECT * FROM t WHERE id IN (SELECT id, k FROM s)", "42601"),
+    ] {
+        assert_eq!(code(&mut s, sql), want, "{sql}");
+    }
+    // `NOT IN` and NULL.
+    let sql = "SELECT count(*) FROM t WHERE id NOT IN (SELECT NULL::int)";
+    assert_eq!(q(&mut s, sql), "0");
+    let sql = "SELECT count(*) FROM t WHERE id IN (SELECT NULL::int UNION SELECT 4)";
+    assert_eq!(q(&mut s, sql), "1");
+}
+
+#[test]
+fn triggers_foreign_keys_and_generated_columns_still_work() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE p (id INT PRIMARY KEY, u INT UNIQUE, twice INT GENERATED ALWAYS AS (u * 2) STORED);
+         CREATE TABLE c (id INT PRIMARY KEY, p INT REFERENCES p ON DELETE CASCADE);
+         CREATE TABLE log (id INT);
+         CREATE TABLE s (id INT, u INT);
+         INSERT INTO p (id, u) SELECT i, i FROM generate_series(1, 500) i;
+         INSERT INTO c SELECT i, 1 + i % 500 FROM generate_series(1, 1000) i;
+         INSERT INTO s VALUES (3, 1003), (4, 1004), (4, 1), (NULL, 5);
+         CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN INSERT INTO log VALUES (OLD.id); RETURN OLD; END $$;
+         CREATE TRIGGER gone AFTER DELETE ON p FOR EACH ROW EXECUTE FUNCTION note()",
+    );
+    let sql = "UPDATE p SET u = s.u FROM s WHERE p.id = s.id RETURNING p.id, p.u, p.twice";
+    assert_eq!(q(&mut s, sql), "3|1003|2006;4|1004|2008");
+    let sql = "UPDATE p SET u = 1 FROM s WHERE p.id = s.id";
+    assert_eq!(code(&mut s, sql), "23505");
+    run(&mut s, "DELETE FROM p USING s WHERE p.id = s.id");
+    assert_eq!(q(&mut s, "SELECT id FROM log ORDER BY id"), "3;4");
+    assert_eq!(q(&mut s, "SELECT count(*) FROM c"), "996");
+}
+
+/// The place in the table is only known after reading all of it.
+#[test]
+fn ctid_is_still_the_position() {
+    let st = numbers();
+    let mut s = sess(&st);
+    for sql in [
+        "UPDATE t SET v = 1 FROM s WHERE t.id = s.id AND s.k = 3 RETURNING t.ctid",
+        "UPDATE t SET v = 1 WHERE id IN (SELECT id FROM s WHERE k = 3) RETURNING ctid",
+        "SELECT ctid FROM t WHERE id IN (SELECT id FROM s WHERE k = 3)",
+    ] {
+        let want = q(&mut s, "SELECT ctid FROM t WHERE id + 0 = 3");
+        assert_eq!(q(&mut s, sql), want, "{sql}");
+    }
+    run(
+        &mut s,
+        "CREATE TABLE r (a INT); CREATE INDEX r_a ON r (a);
+         INSERT INTO r SELECT i FROM generate_series(1, 500) i",
+    );
+    let sql = "UPDATE r SET a = a FROM s WHERE r.ctid = (SELECT ctid FROM r WHERE a = 7)
+               AND r.a = s.id AND s.k < 20 RETURNING r.a";
+    assert_eq!(q(&mut s, sql), "7");
+}
+
+/// PostgreSQL does not guess either.
+#[test]
+fn names_that_several_tables_have_are_ambiguous() {
+    let st = numbers();
+    let mut s = sess(&st);
+    let all = "SELECT count(*), sum(a), sum(v) FROM t";
+    let before = q(&mut s, all);
+    for sql in [
+        "DELETE FROM t USING s WHERE t.id = s.id AND v = 5",
+        "DELETE FROM t USING s WHERE t.id = s.id AND id = 5",
+        "DELETE FROM t USING s WHERE t.id = s.id AND s.k < 0 AND v = 5",
+        "DELETE FROM t USING (SELECT * FROM s) o WHERE t.id = o.id AND v = 5",
+        "DELETE FROM t USING s, s o WHERE t.id = s.id AND k = 5",
+        "DELETE FROM t USING s WHERE t.id = s.id RETURNING id + 1",
+        "UPDATE t SET v = 1 FROM s WHERE t.id = s.id AND s.k + v > 5",
+        "UPDATE t SET v = v + 1 FROM s WHERE t.id = s.id",
+        "UPDATE t SET v = 1 FROM s WHERE t.id = s.id RETURNING k, v",
+    ] {
+        assert_eq!(code(&mut s, sql), "42702", "{sql}");
+        assert_eq!(q(&mut s, all), before, "{sql}");
+    }
+    for (sql, want) in [
+        (
+            "UPDATE t SET v = k, a = a + 1 FROM s WHERE t.id = s.id AND k = 5 RETURNING a, k, t.v",
+            "6|5|5",
+        ),
+        (
+            "UPDATE t SET v = s.v FROM s JOIN s o USING (k) WHERE t.id = s.id AND k = 6
+             RETURNING k, t.v",
+            "6|6",
+        ),
+        (
+            "UPDATE t SET v = 9 FROM s WHERE t.id = s.id AND s.k = 7
+             AND EXISTS (SELECT 1 FROM s WHERE v = 3 AND id = 3) RETURNING *",
+            "7|7|9|7|7|7",
+        ),
+        (
+            "DELETE FROM t USING s WHERE t.id = s.id AND s.k = 8 RETURNING t.v, a",
+            "0|8",
+        ),
+        ("UPDATE t SET v = v + 1 WHERE id = 9 RETURNING v", "1"),
+    ] {
+        assert_eq!(q(&mut s, sql), want, "{sql}");
+    }
+}
+
+/// The names of columns do not tell the schema of their table.
+#[test]
+fn tables_with_the_same_name_are_not_mixed_up() {
+    for index in ["", "CREATE INDEX ON y.r (v); CREATE INDEX ON x.r (v)"] {
+        let st = store();
+        let mut s = sess(&st);
+        run(
+            &mut s,
+            &format!(
+                "CREATE SCHEMA x; CREATE SCHEMA y;
+                 CREATE TABLE x.r (k INT PRIMARY KEY, v INT, w INT);
+                 CREATE TABLE y.r (k INT PRIMARY KEY, v INT, u INT);
+                 CREATE TABLE o (id INT PRIMARY KEY);
+                 INSERT INTO x.r SELECT i, i % 100, 0 FROM generate_series(1, 1000) i;
+                 INSERT INTO y.r SELECT i, 1000 + i, i FROM generate_series(1, 500) i;
+                 INSERT INTO o SELECT i FROM generate_series(1, 500) i;
+                 {index}"
+            ),
+        );
+        for sql in [
+            "DELETE FROM x.r USING y.r WHERE x.r.k = y.r.k AND x.r.v = 5 RETURNING x.r.k",
+            "DELETE FROM x.r USING y.r WHERE x.r.k = y.r.k AND x.r.v IN (5, 1000) RETURNING x.r.k",
+            "UPDATE x.r SET w = u FROM y.r WHERE x.r.k = y.r.k AND x.r.v = 5 RETURNING x.r.k",
+            "UPDATE x.r SET w = 1 FROM y.r JOIN o ON o.id = u WHERE x.r.k = y.r.k AND x.r.v = 5
+             RETURNING x.r.k",
+            "UPDATE x.r SET w = 1 FROM o, y.r WHERE o.id = u AND x.r.k = o.id AND x.r.v = 5
+             RETURNING x.r.k",
+            "UPDATE x.r SET w = 1 FROM (SELECT * FROM y.r) r WHERE x.r.k = u AND x.r.v = 5
+             RETURNING x.r.k",
+        ] {
+            run(&mut s, "BEGIN");
+            assert_eq!(q(&mut s, sql), "5;105;205;305;405", "{index}: {sql}");
+            run(&mut s, "ROLLBACK");
+        }
+    }
+}
+
+/// An index of the source can have them in another order.
+#[test]
+fn the_first_matching_row_is_the_first_of_the_table() {
+    for key in ["PRIMARY KEY", ""] {
+        let st = numbers();
+        let mut s = sess(&st);
+        run(
+            &mut s,
+            &format!(
+                "CREATE TABLE o (k INT {key}, id INT, g INT, h INT);
+                 CREATE INDEX o_gh ON o (g, h);
+                 INSERT INTO o SELECT i, i % 10, i % 100, -i FROM generate_series(1, 2000) i"
+            ),
+        );
+        for (condition, want) in [
+            ("o.g = 1", "1|1"),
+            ("o.g IN (1, 12)", "1|1;2|12"),
+            ("o.g = 1 AND o.h < -500", "1|501"),
+        ] {
+            let sql = format!(
+                "UPDATE t SET v = o.k FROM o WHERE t.id = o.id AND {condition} RETURNING t.id, t.v"
+            );
+            assert_eq!(q(&mut s, &sql), want, "{key}: {sql}");
+        }
+    }
+}
+
+/// `{1.0}` equals `{1.00}`, but has another key. The same goes for a row with it.
+#[test]
+fn equal_rows_can_have_several_keys() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TYPE list AS (i INT, n NUMERIC[]);
+         CREATE TYPE outer_list AS (l list);
+         CREATE TYPE doc AS (j JSONB);
+         CREATE TABLE o (id INT PRIMARY KEY, l list, ol outer_list, d doc);
+         INSERT INTO o VALUES (1, ROW(1, '{1.0}'), ROW(ROW(1, '{1.0}')::list), ROW('{\"a\": 1.0}'));
+         CREATE TABLE p (id INT PRIMARY KEY, l list, ol outer_list, d doc, v INT);
+         CREATE INDEX p_l ON p (l); CREATE INDEX p_ol ON p (ol); CREATE INDEX p_d ON p (d);
+         INSERT INTO p (id, l) SELECT i, ROW(i, '{1.00}')::list FROM generate_series(1, 500) i;
+         UPDATE p SET ol = ROW(l)::outer_list;
+         UPDATE p SET d = ROW('{\"a\": 1}')::doc WHERE id = 1",
+    );
+    let mut wrong = Vec::new();
+    for c in ["l", "ol", "d"] {
+        for sql in [
+            format!("SELECT id FROM p WHERE {c} = (SELECT {c} FROM o)"),
+            format!("SELECT id FROM p WHERE {c} IN (SELECT {c} FROM o)"),
+            format!("SELECT p.id FROM o JOIN p ON p.{c} = o.{c}"),
+            format!("UPDATE p SET v = 1 WHERE {c} IN (SELECT {c} FROM o) RETURNING id"),
+            format!("UPDATE p SET v = 1 FROM o WHERE p.{c} = o.{c} RETURNING p.id"),
+        ] {
+            if q(&mut s, &sql) != "1" {
+                wrong.push(sql);
+            }
+        }
+    }
+    for (c, value) in [
+        ("l", "ROW(1, '{1.0}')::list"),
+        ("ol", "ROW(ROW(1, '{1.0}')::list)::outer_list"),
+        ("d", "ROW('{\"a\": 1.0}')::doc"),
+    ] {
+        for sql in [
+            format!("SELECT id FROM p WHERE {c} = {value}"),
+            format!("SELECT id FROM p WHERE {c} IN ({value}, {value})"),
+            format!("SELECT id FROM p WHERE {c} = {value} OR {c} = {value}"),
+            format!("SELECT id FROM p WHERE {c} = ANY(ARRAY[{value}])"),
+            format!("UPDATE p SET v = 1 WHERE {c} IN ({value}) RETURNING id"),
+        ] {
+            if q(&mut s, &sql) != "1" {
+                wrong.push(sql);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Does the statement depend on a new row of `table`?
+fn reads_all(st: &KvistStore, sql: &str, table: &str) -> bool {
+    let mut s = sess(st);
+    run(&mut s, "CREATE TABLE IF NOT EXISTS written (id INT)");
+    run(&mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    run(&mut s, sql);
+    let mut other = sess(st);
+    run(
+        &mut other,
+        &format!("INSERT INTO {table} VALUES (7777, 7777, 1)"),
+    );
+    let res = code(&mut s, "INSERT INTO written VALUES (1); COMMIT");
+    run(&mut other, &format!("DELETE FROM {table} WHERE id = 7777"));
+    assert!(["ok", "40001"].contains(&res), "{res}: {sql}");
+    res != "ok"
+}
+
+#[test]
+fn views_are_only_read_early_if_nobody_can_notice() {
+    let st = numbers();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE SEQUENCE seq; CREATE TABLE e (id INT PRIMARY KEY);
+         CREATE VIEW ids AS SELECT nextval('seq')::int AS id;
+         CREATE VIEW more_ids AS SELECT * FROM ids;
+         CREATE VIEW few AS SELECT id FROM s WHERE k <= 3;
+         CREATE VIEW fewer AS SELECT id FROM few WHERE id < 3",
+    );
+    for view in ["ids", "more_ids"] {
+        for sql in [
+            format!("DELETE FROM e WHERE id IN (SELECT id FROM {view})"),
+            format!("UPDATE e SET id = 1 WHERE id IN (SELECT id FROM {view})"),
+            format!("SELECT * FROM e WHERE id IN (SELECT id FROM {view})"),
+            format!(
+                "SELECT * FROM e WHERE id IN (WITH w AS (SELECT * FROM {view}) SELECT id FROM w)"
+            ),
+        ] {
+            run(&mut s, &sql);
+            assert_eq!(
+                q(&mut s, "SELECT last_value, is_called FROM seq"),
+                "1|f",
+                "{sql}"
+            );
+        }
+    }
+    for view in ["few", "fewer"] {
+        for sql in [
+            format!("UPDATE t SET v = 1 WHERE id IN (SELECT id FROM {view})"),
+            format!("SELECT * FROM t WHERE id IN (SELECT id FROM {view})"),
+        ] {
+            assert!(!reads_all(&st, &sql, "t"), "{sql}");
+        }
+    }
+}
+
+/// It can take long.
+#[test]
+fn subqueries_do_not_run_if_other_keys_find_the_rows() {
+    let st = numbers();
+    run(
+        &mut sess(&st),
+        "CREATE TABLE e (id INT PRIMARY KEY);
+         CREATE TABLE o (id INT PRIMARY KEY, a INT, v INT);
+         INSERT INTO o VALUES (1, 6000, 0), (2, 6001, 0)",
+    );
+    for sql in [
+        "SELECT * FROM t WHERE id = 5000 AND a IN (SELECT id FROM s)",
+        "UPDATE t SET v = 1 WHERE id = 5000 AND a IN (SELECT id FROM s)",
+        "DELETE FROM t WHERE id = 5000 AND a IN (SELECT id FROM s)",
+        "DELETE FROM t WHERE a IN (5000, 5001) AND id IN (SELECT id FROM s)",
+        "UPDATE t SET v = 1 FROM o WHERE t.id = 5000 AND t.v = o.v AND t.a IN (SELECT id FROM s)",
+        "UPDATE t SET v = 1 FROM o WHERE t.id = o.a AND t.a IN (SELECT id FROM s)",
+        "DELETE FROM t USING e WHERE t.v = e.id AND t.a IN (SELECT id FROM s)",
+        "DELETE FROM t USING o WHERE t.v = o.v AND o.id > 5 AND t.a IN (SELECT id FROM s)",
+        "DELETE FROM e WHERE id IN (SELECT id FROM s)",
+        "SELECT * FROM e WHERE id IN (SELECT id FROM s)",
+    ] {
+        assert!(!reads_all(&st, sql, "s"), "{sql}");
+    }
+}
+
+/// Reading most of the table one by one would be slower.
+#[test]
+fn many_keys_still_scan() {
+    for sql in STATEMENTS {
+        for (limit, want) in [(100, "ok"), (900, "40001")] {
+            let sql = sql.replace("k <= 3", &format!("k <= {limit}"));
+            let st = numbers();
+            let mut s = sess(&st);
+            run(&mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+            run(&mut s, &sql);
+            // Only a scan can have seen that this row was not there.
+            run(&mut sess(&st), "INSERT INTO t VALUES (7777, 7777, 1)");
+            let got = code(&mut s, "INSERT INTO s VALUES (9000, 1, 1); COMMIT");
+            assert_eq!(got, want, "{sql}");
+        }
+    }
+}
