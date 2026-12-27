@@ -6,7 +6,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { BranchListItem, BranchView, DagCommitView, Snapshot } from "northstack";
+import type { BranchListItem, BranchView, HistoryCommit, Snapshot } from "northstack";
 import { CreateBackupDialog } from "./create-backup-dialog";
 import { CreateBranchDialog } from "./create-branch-dialog";
 import {
@@ -27,7 +27,7 @@ export type DialogRequest =
       parentId?: string;
       snapshot?: Snapshot;
       /** Copy the parent as it was at this commit. */
-      commit?: DagCommitView;
+      commit?: HistoryCommit;
       /** Start with a time in the past instead of the latest data. */
       fromPast?: boolean;
     }

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use kvist_db::admin::{BranchCommand, BranchEntry, CommitEntry, send_command};
+use kvist_db::admin::{BranchCommand, BranchEntry, CommitEntry, MAX_COMMITS, send_command};
 use tokio_postgres::{AsyncMessage, NoTls};
 
 mod common;
@@ -15,9 +15,22 @@ use common::{BIN, Server, connect, count, spawn};
 
 /// Newest first.
 fn commits(srv: &Server, name: &str) -> Vec<CommitEntry> {
+    commit_page(srv, name, 50, None, [None, None])
+}
+
+fn commit_page(
+    srv: &Server,
+    name: &str,
+    limit: usize,
+    before_commit: Option<u64>,
+    [before, since]: [Option<&str>; 2],
+) -> Vec<CommitEntry> {
     let cmd = BranchCommand::Commits {
         name: name.into(),
-        limit: 50,
+        limit,
+        before_commit,
+        before: before.map(Into::into),
+        since: since.map(Into::into),
     };
     serde_json::from_value(send_command(&srv.dir, &cmd).unwrap()).unwrap()
 }
@@ -161,6 +174,53 @@ async fn notifications_stay_on_their_branch() {
     main.batch_execute("NOTIFY jobs, 'main'").await.unwrap();
     let got = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
     assert_eq!(got.unwrap().unwrap(), "main");
+}
+
+/// There used to be no way past the newest 500 commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_whole_history_can_be_listed_in_pages() {
+    let srv = Server::start("cp", &[]);
+    let main = connect(&srv.branch(&["url", "main"])).await.unwrap();
+    main.batch_execute("CREATE TABLE t (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    for id in 0..620 {
+        let sql = format!("INSERT INTO t VALUES ({id})");
+        main.batch_execute(&sql).await.unwrap();
+    }
+    let always = [None, None];
+    let first = commit_page(&srv, "main", 10_000, None, always);
+    assert_eq!(first.len(), MAX_COMMITS);
+    let last = first.last().unwrap();
+    let rest = commit_page(&srv, "main", 10_000, Some(last.commit_id), always);
+    // The table, and the commit that every store starts with.
+    assert_eq!(first.len() + rest.len(), 622);
+    assert_eq!(last.parent_id, Some(rest[0].commit_id));
+    let ddl: Vec<_> = rest.iter().filter(|c| c.is_ddl).collect();
+    assert_eq!(ddl.len(), 1);
+    let start = rest.last().unwrap().commit_id;
+    assert_eq!(commit_page(&srv, "main", 5, Some(start), always), []);
+
+    let one = &rest[7];
+    let time = |ms: u64| {
+        let time = chrono::DateTime::from_timestamp_millis(ms as i64).unwrap();
+        time.to_rfc3339()
+    };
+    let (from, to) = (time(one.timestamp_ms), time(one.timestamp_ms + 1));
+    let then = commit_page(&srv, "main", 50, None, [Some(&to), Some(&from)]);
+    assert!(then.contains(one), "{one:?} is not in {then:?}");
+    assert!(then.iter().all(|c| c.timestamp_ms == one.timestamp_ms));
+    let recent = commit_page(&srv, "main", 5, None, [None, Some("-1h")]);
+    assert_eq!(recent, first[..5]);
+    let old = commit_page(&srv, "main", 5, None, [Some("-1h"), None]);
+    assert_eq!(old, []);
+
+    // What the TypeScript package sent before there were pages.
+    let old: BranchCommand =
+        serde_json::from_str(r#"{"op":"commits","name":"main","limit":3}"#).unwrap();
+    let old: Vec<CommitEntry> =
+        serde_json::from_value(send_command(&srv.dir, &old).unwrap()).unwrap();
+    assert_eq!(old, first[..3]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

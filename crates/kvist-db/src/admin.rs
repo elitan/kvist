@@ -20,14 +20,15 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use kvist_core::naming::normalize_slug;
+use kvist_sql::SqlDiffRow;
 use kvist_sql::types::parse_as_of_timestamp_ms;
-use kvist_sql::{SqlDiffRow, commit_touches_catalog};
 use kvist_store::{BranchInfo, CommitId, KvistStore, StoreError};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 
+use crate::history::{BranchHistory, CommitKind, HistoryCommit, HistoryRange};
 use crate::manager::schema_diff_result;
 use crate::tiering::hmac_sha256;
 
@@ -40,7 +41,8 @@ const MAX_SOCKET_PATH: usize = if cfg!(target_os = "linux") { 107 } else { 103 }
 const MAX_REQUEST_BYTES: u64 = 16 * 1024;
 /// How much more of a request that is too long is read and thrown away.
 const MAX_DRAIN_BYTES: u64 = 4 << 20;
-const MAX_COMMITS: usize = 500;
+/// Commits in one answer to [`BranchCommand::Commits`].
+pub const MAX_COMMITS: usize = 500;
 /// Changes returned by [`BranchCommand::Diff`].
 const MAX_DIFF_ROWS: usize = 500;
 const REAP_INTERVAL: Duration = Duration::from_secs(1);
@@ -74,10 +76,21 @@ pub enum BranchCommand {
         #[serde(default)]
         ttl_secs: Option<u64>,
     },
-    /// The newest commits on one branch.
+    /// Commits of one branch, newest first, at most [`MAX_COMMITS`] at a time. For the next page,
+    /// send the id of the last one as `before_commit`. The last page is the one with less than
+    /// `limit`, or nothing.
     Commits {
         name: String,
         limit: usize,
+        /// Only commits older than this one.
+        #[serde(default)]
+        before_commit: Option<u64>,
+        /// Only commits before this time: `-5m`, `-2h` or a timestamp.
+        #[serde(default)]
+        before: Option<String>,
+        /// Only commits since this time.
+        #[serde(default)]
+        since: Option<String>,
     },
     Url {
         name: String,
@@ -159,6 +172,18 @@ pub struct CommitEntry {
     pub message: String,
     /// The commit changed a table, view or enum definition.
     pub is_ddl: bool,
+}
+
+impl From<HistoryCommit> for CommitEntry {
+    fn from(commit: HistoryCommit) -> Self {
+        Self {
+            commit_id: commit.id.0,
+            parent_id: commit.parent.map(|p| p.0),
+            timestamp_ms: commit.timestamp_ms,
+            message: commit.message,
+            is_ddl: commit.kind == CommitKind::Schema,
+        }
+    }
 }
 
 /// Derives one password per branch from a secret stored next to the data.
@@ -355,6 +380,7 @@ pub struct AdminServer {
     listener: UnixListener,
     path: PathBuf,
     store: KvistStore,
+    history: BranchHistory,
     passwords: Option<BranchPasswords>,
     pg_addr: SocketAddr,
     expiries: Expiries,
@@ -541,6 +567,7 @@ impl AdminServer {
         let this = Self {
             listener: UnixListener::from_std(listener)?,
             path,
+            history: BranchHistory::new(store.clone()),
             store,
             passwords,
             pg_addr,
@@ -777,21 +804,30 @@ impl AdminServer {
                 self.set_ttl(&mut self.expiries.lock(), &self.find(name), ttl_secs)?;
                 Ok(serde_json::Value::Null)
             }
-            BranchCommand::Commits { name, limit } => to_value(
-                &self
-                    .store
-                    .commit_history(&self.find(name), limit.min(MAX_COMMITS))
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .map(|c| CommitEntry {
-                        is_ddl: commit_touches_catalog(&self.store, &c),
-                        commit_id: c.id.0,
-                        parent_id: c.parent.map(|p| p.0),
-                        timestamp_ms: c.timestamp_ms,
-                        message: c.message,
-                    })
-                    .collect::<Vec<_>>(),
-            ),
+            BranchCommand::Commits {
+                name,
+                limit,
+                before_commit,
+                before,
+                since,
+            } => {
+                let now = now_ms();
+                let time = |at: Option<String>| {
+                    let ms = at.map(|at| parse_as_of_timestamp_ms(&at, now));
+                    ms.transpose().map_err(|e| e.to_string())
+                };
+                let range = HistoryRange {
+                    before_commit: before_commit.map(CommitId),
+                    before_ms: time(before)?,
+                    since_ms: time(since)?,
+                };
+                let limit = limit.min(MAX_COMMITS);
+                let page = (self.history)
+                    .commits(&self.find(name), range, limit)
+                    .map_err(|e| e.to_string())?;
+                let commits = page.commits.into_iter().map(CommitEntry::from);
+                to_value(&commits.collect::<Vec<_>>())
+            }
             BranchCommand::Url { name } => self.url(&self.find(name)).map(Into::into),
             BranchCommand::Reset { name, from } => {
                 let (name, from) = (self.find(name), self.find(from));

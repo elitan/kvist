@@ -78,6 +78,15 @@ export function formatSavings(compressed: number, logical: number): string | nul
 
 /** Time to the second, local unless given a zone. The year shows only when it isn't this one. */
 export function formatDateTime(iso: string, timeZone?: string): string {
+  return formatTime(iso, timeZone);
+}
+
+/** Like `formatDateTime`, to the millisecond. For saved points, which can be that close together. */
+export function formatMoment(iso: string, timeZone?: string): string {
+  return formatTime(iso, timeZone, 3);
+}
+
+function formatTime(iso: string, timeZone?: string, fractionalSecondDigits?: 3): string {
   const date = new Date(iso);
   const yearOf = (d: Date) => d.toLocaleDateString("en-US", { timeZone, year: "numeric" });
   return date.toLocaleString(undefined, {
@@ -88,6 +97,7 @@ export function formatDateTime(iso: string, timeZone?: string): string {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
+    fractionalSecondDigits,
   });
 }
 

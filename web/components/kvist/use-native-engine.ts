@@ -87,10 +87,12 @@ export function useSettledCommits(scope: Scope, job: () => unknown) {
   useCatchUp(useCommitEvents(scope, request), request);
 }
 
-/** Refetches the commit list once commits in scope settle. */
-export function useCommitListSync(scope: Scope) {
+/** Finds out how far a branch has moved once commits on it settle. Leaves the lists as they are. */
+export function useHistorySync({ projectId, slug }: { projectId: string; slug: string }) {
   const client = useQueryClient();
-  useSettledCommits(scope, () => refetchInTurn(client, { queryKey: ["branches", "commitDag"] }));
+  useSettledCommits({ projectId, slugs: [slug] }, () =>
+    refetchInTurn(client, { queryKey: ["branches", "historyHead"] }),
+  );
 }
 
 type Side = { id: string; slug: string };

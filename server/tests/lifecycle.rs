@@ -380,10 +380,7 @@ async fn a_deleted_project_does_not_come_back() {
                         for (name, input) in [
                             ("branches.wake", json!({ "id": main.id })),
                             ("branches.create", input),
-                            (
-                                "branches.commitDag",
-                                json!({ "projectId": main.project_id }),
-                            ),
+                            ("branches.history", json!({ "branchId": main.id })),
                         ] {
                             if let Err(e) = srv.try_call(name, input).await {
                                 assert!(
@@ -410,8 +407,8 @@ async fn a_deleted_project_does_not_come_back() {
     // Nor does one that never was.
     let e = srv
         .error(
-            "branches.commitDag",
-            json!({ "projectId": uuid::Uuid::now_v7() }),
+            "branches.history",
+            json!({ "branchId": uuid::Uuid::now_v7() }),
         )
         .await;
     assert!(e.starts_with("NotFound"), "{e}");

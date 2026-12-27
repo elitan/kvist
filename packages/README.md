@@ -101,6 +101,7 @@ await kvistLive.deleteBranch(branch);
 - The branch switcher, "fork" button and commit list in `KvistDevTools` need `branches` and `connect`, and `allowDevTools: true` in the `KvistLiveSession`. Set that only for people who may see every branch. Without `branches` and `connect`, the engine uses only the branch in `connectionString`.
 - Wrap `pg.Pool` instances passed to Kysely or Drizzle with `surviveLostConnections(pool)` so Node does not exit on an unhandled `error` event when a branch is deleted (`pgPoolAdapter` does this automatically).
 - `kvistdbBranches()` can open every branch. Keep it in your backend and give each agent only its own connection string (`branches.url("agent_1")`).
+- `branches.commits(name, limit)` returns at most 500 commits, newest first. For the next page, pass `{ beforeCommit }` with the last `commitId` you got. `{ since: "-1h", before: "-30m" }` picks a time range. `kvistLive.listCommits` takes the same options.
 - It needs `kvistdb` on the same machine. For another setup, pass your own object with the `KvistBranches` methods.
 
 ## Page loads and the connection pool

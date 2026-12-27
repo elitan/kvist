@@ -19,7 +19,7 @@ import {
 import net from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import type { KvistBranchInfo, KvistCommitInfo } from "./types";
+import type { KvistBranchInfo, KvistCommitInfo, KvistCommitRange } from "./types";
 
 export interface KvistBranches {
   list(): Promise<KvistBranchInfo[]>;
@@ -27,8 +27,8 @@ export interface KvistBranches {
   url(name: string): Promise<string>;
   /** Create a branch and return its connection string. `atCommit` must be in `from`'s history. */
   create(name: string, opts: { from: string; atCommit?: number }): Promise<string>;
-  /** Newest commits first. */
-  commits(name: string, limit: number): Promise<KvistCommitInfo[]>;
+  /** Newest commits first, at most 500 at a time. */
+  commits(name: string, limit: number, range?: KvistCommitRange): Promise<KvistCommitInfo[]>;
   /** Make `name` a fresh copy of `from`. */
   reset(name: string, opts: { from: string }): Promise<void>;
   delete(name: string): Promise<void>;
@@ -219,7 +219,8 @@ export function kvistdbBranches(opts: { dataDir?: string } = {}): KvistBranches 
     list: () => send({ op: "list" }),
     url: (name) => send({ op: "url", name }),
     create: (name, { from, atCommit }) => send({ op: "create", name, from, at_commit: atCommit }),
-    commits: (name, limit) => send({ op: "commits", name, limit }),
+    commits: (name, limit, { beforeCommit, before, since } = {}) =>
+      send({ op: "commits", name, limit, before_commit: beforeCommit, before, since }),
     reset: async (name, { from }) => void (await send({ op: "reset", name, from })),
     delete: async (name) => void (await send({ op: "delete", name })),
   };

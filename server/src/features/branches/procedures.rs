@@ -1094,55 +1094,17 @@ pub async fn get_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<Br
     })
 }
 
-pub async fn commit_dag(ctx: Ctx<AppState>, input: CommitDagInput) -> RpcResult<CommitDagOutput> {
-    require_auth(&ctx).await?;
-    sqlx::query_scalar!(r#"SELECT id FROM projects WHERE id = $1"#, input.project_id)
-        .fetch_optional(&ctx.state.db)
-        .await?
-        .ok_or_else(|| RpcError::not_found("project not found"))?;
-    let (commits, branches) = ctx
-        .state
-        .kvistdb
-        .commit_dag(&input.project_id.to_string(), 80)
-        .map_err(map_kvist_err)?;
-
-    let mut heads_by_commit: HashMap<u64, Vec<String>> = HashMap::new();
-    for b in branches {
-        heads_by_commit.entry(b.head.0).or_default().push(b.name);
-    }
-    let views: Vec<DagCommitView> = commits
-        .into_iter()
-        .map(|c| {
-            let mut heads = heads_by_commit.remove(&c.id.0).unwrap_or_default();
-            heads.sort();
-            DagCommitView {
-                id: c.id.0 as i64,
-                parent: c.parent.map(|p| p.0 as i64),
-                second_parent: c.second_parent.map(|p| p.0 as i64),
-                timestamp_ms: c.timestamp_ms as i64,
-                message: c.message,
-                branch_heads: heads,
-            }
-        })
-        .collect();
-
-    Ok(CommitDagOutput {
-        available: true,
-        commits: views,
-    })
-}
-
-async fn load_branch(state: &AppState, id: Uuid, what: &str) -> RpcResult<Branch> {
+pub(super) async fn load_branch(state: &AppState, id: Uuid, what: &str) -> RpcResult<Branch> {
     sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, id)
         .fetch_optional(&state.db)
         .await?
-        .ok_or_else(|| RpcError::not_found(format!("{what} branch not found")))
+        .ok_or_else(|| RpcError::not_found(format!("{what} not found")))
 }
 
 pub async fn data_diff(ctx: Ctx<AppState>, input: DataDiffInput) -> RpcResult<DataDiffOutput> {
     require_auth(&ctx).await?;
-    let src = load_branch(&ctx.state, input.source_branch_id, "source").await?;
-    let tgt = load_branch(&ctx.state, input.target_branch_id, "target").await?;
+    let src = load_branch(&ctx.state, input.source_branch_id, "source branch").await?;
+    let tgt = load_branch(&ctx.state, input.target_branch_id, "target branch").await?;
     data_diff_inner(&ctx.state, &src, &tgt)
 }
 
@@ -1152,8 +1114,8 @@ pub async fn diff_commits(
     input: DataDiffInput,
 ) -> RpcResult<DiffCommitsOutput> {
     require_auth(&ctx).await?;
-    let src = load_branch(&ctx.state, input.source_branch_id, "source").await?;
-    let tgt = load_branch(&ctx.state, input.target_branch_id, "target").await?;
+    let src = load_branch(&ctx.state, input.source_branch_id, "source branch").await?;
+    let tgt = load_branch(&ctx.state, input.target_branch_id, "target branch").await?;
     diff_commits_inner(&ctx.state, &src, &tgt)
 }
 

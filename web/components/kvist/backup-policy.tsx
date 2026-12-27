@@ -153,7 +153,7 @@ function PolicyForm({ projectId, rootSlug }: { projectId: string; rootSlug: stri
         <PolicyRow
           id="policy-pitr"
           label="Point-in-time window"
-          hint={`Recover ${rootSlug} to any second this far back.`}
+          hint={`How far back ${rootSlug} can go. You get the nearest saved point from the time you pick or before.`}
         >
           <div className="flex flex-wrap items-center gap-3">
             <Segmented

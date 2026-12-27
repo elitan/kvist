@@ -60,8 +60,8 @@ test("a refetch marks queries stale that no component shows", async () => {
 });
 
 const branch = (id: string, slug: string, projectId = "p") => ({ branch: { id, slug, projectId } });
-const DAG = ["branches", "commitDag", { projectId: "p" }];
-const OTHER_DAG = ["branches", "commitDag", { projectId: "q" }];
+const historyOf = (branchId: string) => ["branches", "historyGroups", { branchId, bucket: "minute" }];
+const headOf = (branchId: string) => ["branches", "historyHead", { branchId }];
 const diffOf = (sourceBranchId: string, targetBranchId: string) => [
   "branches",
   "dataDiff",
@@ -74,18 +74,28 @@ function dashboard() {
   client.setQueryData(BRANCH_LIST_KEY, {
     branches: [branch("1", "main"), branch("2", "dev"), branch("3", "test"), branch("4", "main", "q")],
   });
-  const keys = [DAG, OTHER_DAG, diffOf("2", "1"), diffOf("3", "1"), rowsOf("1"), rowsOf("2"), rowsOf("9")];
+  const keys = [historyOf("2"), historyOf("4"), headOf("1"), headOf("2"), diffOf("2", "1"), diffOf("3", "1"), rowsOf("1"), rowsOf("2"), rowsOf("9")];
   for (const key of keys) client.setQueryData(key, "old");
   const stale = () => keys.filter((key) => client.getQueryState(key)?.isInvalidated);
   return { client, stale };
 }
 
-test("a commit marks the diffs, commit list and tables of its branch stale", async () => {
+test("a commit marks the diffs, history and tables of its branch stale", async () => {
   const { client, stale } = dashboard();
   await refetchAfterCommits(client, [{ projectId: "p", branch: "dev", commitId: 1 }]);
   await settled();
   // Branch 9 isn't in the list yet, so it may be the one that changed.
-  expect(stale()).toEqual([DAG, diffOf("2", "1"), rowsOf("2"), rowsOf("9")]);
+  expect(stale()).toEqual([historyOf("2"), headOf("2"), diffOf("2", "1"), rowsOf("2"), rowsOf("9")]);
+  client.clear();
+});
+
+test("a history on screen stays as it is when commits arrive", async () => {
+  const { client } = dashboard();
+  const history = onScreen(client, historyOf("2"));
+  await refetchAfterCommits(client, [{ projectId: "p", branch: "dev", commitId: 1 }]);
+  await settled();
+  expect(history.asked.length).toBe(0);
+  expect(history.shown()).toBe("old");
   client.clear();
 });
 
@@ -93,7 +103,7 @@ test("the same branch name in another project is another branch", async () => {
   const { client, stale } = dashboard();
   await refetchAfterCommits(client, [{ projectId: "q", branch: "main", commitId: 1 }]);
   await settled();
-  expect(stale()).toEqual([OTHER_DAG, rowsOf("9")]);
+  expect(stale()).toEqual([historyOf("4"), rowsOf("9")]);
   client.clear();
 });
 
@@ -183,15 +193,23 @@ test("after an absence, a request in flight finishes and is made again, and hold
   client.clear();
 });
 
-test("after an absence, diffs and commit lists are left to the tabs that show them", async () => {
+test("after an absence, diffs and histories are left to the tabs that show them", async () => {
   const { client, stale } = dashboard();
   const diff = onScreen(client, diffOf("2", "1"));
-  const dag = onScreen(client, DAG);
+  const history = onScreen(client, historyOf("2"));
   await refetchAfterAbsence(client);
   await settled();
-  expect(diff.asked.length + dag.asked.length).toBe(0);
+  expect(diff.asked.length + history.asked.length).toBe(0);
   // The next focus must not ask for them just because of this.
-  expect(stale()).toEqual([OTHER_DAG, diffOf("3", "1"), rowsOf("1"), rowsOf("2"), rowsOf("9")]);
+  expect(stale()).toEqual([
+    historyOf("4"),
+    headOf("1"),
+    headOf("2"),
+    diffOf("3", "1"),
+    rowsOf("1"),
+    rowsOf("2"),
+    rowsOf("9"),
+  ]);
   client.clear();
 });
 

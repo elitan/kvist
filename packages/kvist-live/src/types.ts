@@ -33,6 +33,16 @@ export interface KvistCommitInfo {
   isDdl: boolean;
 }
 
+/** Which part of a branch's history to list. Without it, the newest commits. */
+export interface KvistCommitRange {
+  /** Only commits older than this one. For the next page, pass the last `commitId` you got. */
+  beforeCommit?: number;
+  /** Only commits before this time: `-5m`, `-2h` or a timestamp. */
+  before?: string;
+  /** Only commits since this time. */
+  since?: string;
+}
+
 export interface KvistBranchInfo {
   name: string;
   headCommit: number;

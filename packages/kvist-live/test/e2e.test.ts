@@ -1064,6 +1064,10 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
 
         const history = await longBranches.commits("main", 10);
         expect(history.length).toBeGreaterThanOrEqual(2);
+        const [newest, ...older] = history;
+        const rest = await longBranches.commits("main", 10, { beforeCommit: newest!.commitId });
+        expect(rest).toEqual(older);
+        expect(await longBranches.commits("main", 10, { since: "-1h", before: "-30m" })).toEqual([]);
 
         await longBranches.reset("agent_long", { from: "main" });
         expect(Number((await agentPool.query("SELECT COUNT(*) FROM items")).rows[0]?.count)).toBe(2);

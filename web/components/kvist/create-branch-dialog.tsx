@@ -5,7 +5,7 @@ import {
   navigate,
   type BranchCloneStrategy,
   type BranchListItem,
-  type DagCommitView,
+  type HistoryCommit,
   type Snapshot,
 } from "northstack";
 import { toast } from "sonner";
@@ -29,12 +29,13 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { describePhases, formatDateTime, formatMs, previewSlug } from "@/lib/format";
+import { describePhases, formatDateTime, formatMoment, formatMs, previewSlug } from "@/lib/format";
 import { refreshUntil } from "@/lib/steady-query";
 import { offsetLabel, pastMoments, toWallInput, zoneName } from "@/lib/timezone";
 import { cn } from "@/lib/utils";
 import { FormError } from "./confirm-dialog";
 import { TTL_PRESETS } from "./expiry-dialog";
+import { NearestPoint } from "./nearest-point";
 import { Segmented } from "./segmented";
 import { StatusDot } from "./status";
 import { useNow } from "./time";
@@ -88,7 +89,7 @@ export function CreateBranchDialog({
   projectId: string;
   parentId?: string;
   snapshot?: Snapshot;
-  commit?: DagCommitView;
+  commit?: HistoryCommit;
   fromPast?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -172,7 +173,7 @@ export function CreateBranchDialog({
               {snapshot
                 ? `A new branch with ${snapshotOwner?.branch.slug ?? "the branch"} as it was at ${formatDateTime(snapshot.createdAt)}.`
                 : commit
-                  ? `A new branch with ${selectedParent?.branch.slug ?? "the branch"} as it was at ${formatDateTime(new Date(commit.timestampMs).toISOString(), zone)}.`
+                  ? `A new branch with ${selectedParent?.branch.slug ?? "the branch"} as it was at ${formatMoment(commit.at, zone)}.`
                   : "A writable copy of the parent. Storage is shared until you change something."}
             </DialogDescription>
           </DialogHeader>
@@ -242,6 +243,7 @@ export function CreateBranchDialog({
                   wantsFirst={wantsFirst}
                   onWantsFirstChange={setWantsFirst}
                   zone={zone}
+                  parentId={parent}
                 />
               ) : (
                 <StrategyPicker value={strategy} onChange={setStrategy} parent={selectedParent} />
@@ -328,6 +330,7 @@ function SourcePicker({
   wantsFirst,
   onWantsFirstChange,
   zone,
+  parentId,
 }: {
   value: Source;
   onChange: (value: Source) => void;
@@ -338,6 +341,7 @@ function SourcePicker({
   wantsFirst: boolean;
   onWantsFirstChange: (value: boolean) => void;
   zone: string;
+  parentId: string;
 }) {
   const moments = pastMoments(at, zone, useNow() / 1000);
   const [first, second] = moments;
@@ -371,6 +375,9 @@ function SourcePicker({
             {chosen === undefined || zone === "UTC" ? "" : ` (${offsetLabel(chosen, zone)})`}. Reaches
             back as far as the recovery window of this project.
           </p>
+          {chosen !== undefined && parentId ? (
+            <NearestPoint branchId={parentId} at={new Date(chosen * 1000).toISOString()} />
+          ) : null}
           {second !== undefined && other !== undefined ? (
             <p className="text-xs text-warn">
               Clocks went back, so this time happened twice.{" "}
