@@ -12,7 +12,7 @@ jobs:
       matrix:
         include:
           - { name: pr311c, sha: bc4cb8ddcf91c4c2fa05218d926d654d3febce0f, with: "" }
-          - { name: joins-final, sha: bc4cb8ddcf91c4c2fa05218d926d654d3febce0f, with: "193fc6cff41f7679e95f5c48f2e21d566f2db2ea" }
+          - { name: joins-final, sha: 481cf580c18f442af5733f22afa49f82a501c899, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
