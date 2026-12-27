@@ -11,8 +11,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { name: main, sha: 59dda5f34c684eb52c8fd68c2cd92ecb59e007ad, with: "" }
+          - { name: pr275, sha: 6f86b29defedeeffb5dc54996e5180c719726b08, with: "" }
+          - { name: pr280, sha: c9327b5c226f4e0b9eb3b8742b7b8618cf9f74e3, with: "" }
+          - { name: pr297, sha: e0ad7bbf3c3c6fbc438d35240aef4c324a261b6e, with: "" }
+          - { name: pr303, sha: df8ff83e5a0055f8649048fd8aa4a40399d69d56, with: "" }
+          - { name: pr304, sha: d42a5845b91ab4b21194bea3f459a019b3b641d4, with: "" }
+          - { name: pr308, sha: 2c48f62b708a7d27aa2541e5db4c9dad14f51ee0, with: "" }
           - { name: pr309, sha: 1f9743ef20a545b545d3dcffe98a3f61792bba6a, with: "" }
-    runs-on: macos-latest
+          - { name: pr306-with-307, sha: 006cc0c30db8e081fb7f705d42f366b8622a5528, with: "390af7c9d9b26c00445bc3f255532c920d6c43f3" }
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -31,6 +39,6 @@ jobs:
       - run: mkdir out && cp target/release/kvistdb out/ && echo "${{ matrix.sha }}" > out/sha
       - uses: actions/upload-artifact@v4
         with:
-          name: kvistdb-${{ matrix.name }}
+          name: kvistdb-linux-${{ matrix.name }}
           path: out
           retention-days: 3
