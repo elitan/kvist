@@ -8284,7 +8284,8 @@ impl Session {
         Ok(out)
     }
 
-    /// Makes the joined row of a left and a right one, or none if they do not meet `conditions`.
+    /// Makes the joined row of a left and a right one, or none if they do not meet `conditions`. The
+    /// rows must stay where they are in memory between the calls.
     fn pair_joiner<'a>(
         &'a self,
         (left_width, right_width): (usize, usize),
@@ -8300,15 +8301,20 @@ impl Session {
         // A pair with only the columns that the conditions need, to try them before copying rows.
         let mut is_needed = vec![false; left_width + right_width];
         (compiled.iter().flatten()).for_each(|c| c.mark_cols(&mut is_needed));
-        let needed: Vec<usize> = (0..is_needed.len()).filter(|i| is_needed[*i]).collect();
+        let (from_left, from_right): (Vec<usize>, Vec<usize>) = (0..is_needed.len())
+            .filter(|i| is_needed[*i])
+            .partition(|i| *i < left_width);
         let mut pair = vec![Value::Null; is_needed.len()];
+        // Often many pairs in a row have the same left one.
+        let mut last_left = std::ptr::null();
         move |left, right| {
             if let Some(compiled) = &compiled {
-                for &i in &needed {
-                    pair[i] = match i.checked_sub(left_width) {
-                        Some(i) => right[i].clone(),
-                        None => left[i].clone(),
-                    };
+                if left.as_ptr() != last_left {
+                    last_left = left.as_ptr();
+                    from_left.iter().for_each(|i| pair[*i] = left[*i].clone());
+                }
+                for &i in &from_right {
+                    pair[i] = right[i - left_width].clone();
                 }
                 for c in compiled {
                     if !c.eval_bool(&pair)? {

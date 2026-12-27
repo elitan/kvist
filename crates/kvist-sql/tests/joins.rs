@@ -1026,7 +1026,7 @@ fn computed_columns_are_only_seen_by_the_join() {
             "1|2|2|x|1|10;2|3|3|y|2|20",
         ),
         (
-            "SELECT * FROM (SELECT b.id, a.t FROM a JOIN b ON b.id = a.t::int) q NATURAL JOIN c"
+            "SELECT * FROM (SELECT b.id, a.t FROM a JOIN b ON b.id = a.t::int) q JOIN c USING (id)"
                 .into(),
             "2|2|20;3|3|30",
         ),
