@@ -11,8 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: main-310, sha: dbbd442c3a58bcbab5a3e92d161154e4996bd09b, with: "" }
-          - { name: pr315, sha: cd092ae5b0ffe9d136673e7a410df679056653fe, with: "" }
+          - { name: queue, sha: 3af9af9fd9baaacfdc36252d32d3cf5b2ead3a7c, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
