@@ -89,6 +89,7 @@ mod known_keys;
 mod levels;
 #[cfg(test)]
 mod netting_tests;
+mod next_table;
 mod ordered;
 mod ordered_join;
 mod procedures;
@@ -131,6 +132,7 @@ use joins::{
 };
 use known_keys::OtherRows;
 pub(crate) use levels::for_each_column;
+use next_table::NextJoin;
 pub(crate) use ordered::plan_ordered_scan;
 use ordered_join::{FirstTable, Tried};
 pub(crate) use select::explain_hints;
@@ -6832,7 +6834,11 @@ impl Session {
                     self.join_commas(tables, early, &mut used_conjuncts, limit, params, ctes)?;
             }
 
+            let mut is_joined = false;
             for (join_idx, join) in sel.joins.iter().enumerate().skip(commas) {
+                if std::mem::take(&mut is_joined) {
+                    continue;
+                }
                 if is_lateral(&join.right) {
                     let left = (names, types, cur_rows);
                     (names, types, cur_rows) = self.join_lateral_of(
@@ -6899,6 +6905,28 @@ impl Session {
                     }
                 }
                 let right = (rnames, rtypes, rrows);
+                let is_plain = |j: &Join| {
+                    j.join_type == JoinType::Inner && j.on.is_some() && j.using.is_empty()
+                };
+                let next = match (sel.joins.get(join_idx + 1)).zip(early.as_ref()) {
+                    Some((next, early))
+                        if is_plain(join)
+                            && is_plain(next)
+                            && !is_lateral(&next.right)
+                            && join_limit.is_none()
+                            && !self.is_tracking_reads() =>
+                    {
+                        Some(NextJoin {
+                            join: next,
+                            place: join_idx + 2,
+                            read: &mut read,
+                            early,
+                            columns: used,
+                            is_done: &mut is_joined,
+                        })
+                    }
+                    _ => None,
+                };
                 (names, types, cur_rows) = self.apply_join_with_extra(
                     (names, types, cur_rows),
                     right,
@@ -6911,6 +6939,7 @@ impl Session {
                         equal: extra_equal,
                         used: &mut used_conjuncts,
                         limit: (join_limit, &sel.joins[join_idx + 1..]),
+                        next,
                     },
                     keeps_order,
                     params,
@@ -7179,6 +7208,27 @@ impl Session {
             params,
             ctes,
         )?;
+        if let Some(next) = where_.next.take()
+            && !keys.is_empty()
+            && residual_on.is_empty()
+            && added.is_empty()
+        {
+            let widths = (left.0.len(), right.0.len());
+            match self.join_unless_many(&left.2, &right.2, &keys, widths)? {
+                Ok(rows) => {
+                    left.0.append(&mut right.0);
+                    left.1.append(&mut right.1);
+                    return Ok((left.0, left.1, rows));
+                }
+                Err(pairs) => {
+                    let (tables, keys) = ([left, right], (&keys[..], pairs));
+                    match self.join_next_first(tables, keys, next, &mut where_, params, ctes)? {
+                        Ok(joined) => return Ok(joined),
+                        Err(tables) => [left, right] = tables,
+                    }
+                }
+            }
+        }
         let (limit, later) = where_.limit;
         let limit = limit.before(later, where_.used);
         let ((names, types, mut cur_rows), (rnames, rtypes, rrows)) = (left, right);
@@ -7249,6 +7299,8 @@ impl Session {
             }
             cur_rows = join_rows(&cur_rows, &rrows, join.join_type)?;
         }
+        #[cfg(test)]
+        joins::MOST_ROWS.set(joins::MOST_ROWS.get().max(cur_rows.len()));
         let mut joined = (names, types, cur_rows);
         added.remove(&mut joined, lwidth);
         Ok(match join.using.is_empty() {

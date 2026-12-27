@@ -77,6 +77,8 @@ pub(super) struct WhereOfJoin<'a> {
     pub used: &'a mut [bool],
     /// How many rows are enough, and the joins that follow.
     pub limit: (JoinLimit, &'a [Join]),
+    /// The join after this one, if both may trade places.
+    pub next: Option<NextJoin<'a>>,
 }
 
 /// How many columns were added to the end of each side of a join, and a row of one of the sides (0 or
@@ -88,6 +90,10 @@ pub(super) struct AddedKeys {
 }
 
 impl AddedKeys {
+    pub fn is_empty(&self) -> bool {
+        self.columns == [0, 0] && self.failed.is_none()
+    }
+
     /// Remove the columns from the joined rows. The left side has `left_width` columns.
     pub fn remove(&self, (names, types, rows): &mut Relation, left_width: usize) {
         let [left, right] = self.columns;
