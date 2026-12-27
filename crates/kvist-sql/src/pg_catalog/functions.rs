@@ -2,7 +2,9 @@
 
 use std::sync::LazyLock;
 
-use super::{PLPGSQL_OID, VirtualTable, col, enum_type_oid};
+use super::{
+    GEOGRAPHY_OID, GEOMETRY_OID, PLPGSQL_OID, VECTOR_OID, VirtualTable, col, enum_type_oid,
+};
 use crate::ast::{FunctionArgMode, FunctionKind, FunctionType, ParallelSafety, Volatility};
 use crate::catalog::{EnumSchema, KvView, format_pg_type, list_enums, list_functions, schema_oid};
 use crate::error::SqlResult;
@@ -136,6 +138,25 @@ const TYPE_FUNCTIONS: &[TypeFunctions] = {
         of(3615, "tsquery", [3612, 3613, 3641, 3640], ""),
         of(3802, "jsonb_", [3806, 3804, 3805, 3803], ""),
         of(4089, "regnamespace", [4084, 4085, 4087, 4088], ""),
+        // Types of extensions, which have no fixed OIDs in PostgreSQL.
+        of(
+            GEOMETRY_OID,
+            "geometry_",
+            [499_010, 499_011, 499_012, 499_013],
+            "",
+        ),
+        of(
+            GEOGRAPHY_OID,
+            "geography_",
+            [499_014, 499_015, 499_016, 499_017],
+            MODIFIER,
+        ),
+        of(
+            VECTOR_OID,
+            "vector_",
+            [499_018, 499_019, 499_020, 499_021],
+            MODIFIER,
+        ),
     ]
 };
 
@@ -156,8 +177,7 @@ pub(super) fn type_functions(oid: i64, name: &str, category: &str) -> [String; 4
             0 => "-".into(),
             _ => format!("{}{}", f.prefix, ENDS[i]),
         }),
-        // Types of extensions, whose functions have no fixed OID.
-        None => ENDS.map(|end| format!("{name}_{end}")),
+        None => ENDS.map(|_| "-".into()),
     }
 }
 

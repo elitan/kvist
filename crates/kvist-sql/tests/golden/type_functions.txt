@@ -29,8 +29,8 @@ SELECT typname FROM pg_type WHERE typinput = 'boolin'::regproc OR typname = 'pai
 => {"affected":2,"names":["typname"],"rows":[["bool"],["pair"]],"types":[19]}
 SELECT t.typname, e.typname FROM pg_type t LEFT JOIN pg_type e ON e.oid = t.typelem AND t.typinput = 'array_in'::regproc WHERE t.typname IN ('_int4', 'int4', 'name', '_feeling') ORDER BY 1
 => {"affected":4,"names":["typname","typname"],"rows":[["_feeling","feeling"],["_int4","int4"],["int4",null],["name",null]],"types":[19,19]}
-SELECT t.oid::int8, t.typname, t.typelem::int8, t.typdelim, t.typinput, r.rngsubtype, t.typtype, t.typbasetype::int8 FROM pg_type AS t LEFT JOIN pg_range AS r ON oid = rngtypid WHERE t.typname IN ('int4', 'text', '_text')
-=> {"affected":3,"names":["oid","typname","typelem","typdelim","typinput","rngsubtype","typtype","typbasetype"],"rows":[["23","int4","0",",","int4in",null,"b","0"],["25","text","0",",","textin",null,"b","0"],["1009","_text","25",",","array_in",null,"b","0"]],"types":[20,19,20,18,24,26,18,20]}
+SELECT t.oid::int8, t.typname, t.typelem::int8, t.typdelim, t.typinput, r.rngsubtype::int8, t.typtype, t.typbasetype::int8 FROM pg_type AS t LEFT JOIN pg_range AS r ON oid = rngtypid WHERE t.typname IN ('int4', 'text', '_text')
+=> {"affected":3,"names":["oid","typname","typelem","typdelim","typinput","rngsubtype","typtype","typbasetype"],"rows":[["23","int4","0",",","int4in",null,"b","0"],["25","text","0",",","textin",null,"b","0"],["1009","_text","25",",","array_in",null,"b","0"]],"types":[20,19,20,18,24,20,18,20]}
 SELECT typinput::regproc, count(*) FROM pg_type WHERE typname IN ('_int4', '_text', 'int4') GROUP BY typinput::regproc ORDER BY 2
 => {"affected":2,"names":["typinput","count"],"rows":[["int4in","1"],["array_in","2"]],"types":[24,20]}
 SELECT typinput::regproc::text, count(*) FROM pg_type WHERE typname IN ('_int4', '_text', 'int4') GROUP BY 1 ORDER BY 2

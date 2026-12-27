@@ -8273,8 +8273,13 @@ impl Session {
                     return Ok(Value::Null);
                 }
                 let with_args = name.starts_with("__kvist_regprocedure");
+                let is_given = matches!(args[0], Expr::Literal(_) | Expr::Param(_));
                 let oid = match v {
                     Value::Int64(oid) => oid,
+                    // `pg_type.typinput` and the like are names, also for `regprocedure`.
+                    Value::Text(name) if !is_given && !name.contains('(') => {
+                        self.function_with_name(&name, false)?
+                    }
                     v => self.function_with_name(&v.to_pg_text(), with_args)?,
                 };
                 Ok(match name.ends_with("_text") {

@@ -1207,7 +1207,6 @@ impl Session {
 /// A function that such a name can mean.
 struct Named {
     oid: i64,
-    schema: String,
     /// The types of its arguments, as `regprocedure` shows them.
     args: String,
     is_overloaded: bool,
@@ -1221,7 +1220,6 @@ impl Session {
             let known = KNOWN_BUILTINS.iter().filter(|f| f.name == name);
             found.extend(known.map(|f| Named {
                 oid: f.oid,
-                schema: "pg_catalog".into(),
                 args: f.args.clone(),
                 is_overloaded: f.is_overloaded,
             }));
@@ -1236,7 +1234,6 @@ impl Session {
             if found.iter().all(|other| other.args != args) {
                 found.push(Named {
                     oid: function_oid(f.schema.id),
-                    schema: f.schema.schema.clone(),
                     args,
                     is_overloaded: false,
                 });
