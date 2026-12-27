@@ -879,7 +879,8 @@ fn the_clock_stands_still() {
 
 #[test]
 fn which_statements_run_in_parts() {
-    let _alone = alone(256 * 1024);
+    // A result of 16 parts is large even if it takes reading the whole table to find it.
+    let _alone = alone(200 * 1024);
     let st = store();
     let mut s = sess(&st);
     let v = "x".repeat(2_000);
@@ -1322,4 +1323,31 @@ fn statements_that_cannot_run_in_parts() {
         "SET kvist.track_reads = off; BEGIN ISOLATION LEVEL SERIALIZABLE",
     );
     assert!(!can(&s, "SELECT * FROM t"));
+}
+
+/// Only parts of a large table match. Several threads look for them, unless they are many.
+#[test]
+fn few_rows_of_a_large_table_come_at_once() {
+    let _alone = alone(4096);
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, body TEXT);
+         INSERT INTO t SELECT i, 'Name ' || i, repeat('b', 200) FROM generate_series(1, 3000) i",
+    );
+    for (condition, is_large) in [
+        ("name ILIKE '%99'", false),
+        ("name ILIKE '%99' ORDER BY id DESC", false),
+        ("name ILIKE 'name%'", true),
+        ("name ILIKE 'name%' ORDER BY id DESC", true),
+    ] {
+        let stmt = parse_one(&format!("SELECT * FROM t WHERE {condition}")).unwrap();
+        let (parts, was_large) = in_parts(&mut s, &stmt, &[]);
+        assert_eq!(
+            text(&parts),
+            text(&at_once(&mut s, &stmt, &[])),
+            "{condition}"
+        );
+        assert_eq!(was_large, is_large, "{condition}");
+    }
 }

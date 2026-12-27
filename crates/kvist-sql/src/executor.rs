@@ -103,6 +103,7 @@ mod netting_tests;
 mod next_table;
 mod ordered;
 mod ordered_join;
+mod parallel_filter;
 mod procedures;
 #[cfg(test)]
 mod relation_name_tests;
@@ -720,14 +721,15 @@ fn estimate_existing(base: &dyn KvView, keys: &[&[u8]]) -> SqlResult<f64> {
 }
 
 /// Fold over every row from `start` to before `end` in `base` with the pending writes in `overlay`
-/// applied on top, on several cores. Returns the accumulators in key order. Only rows of `base` are shortened.
+/// applied on top, on several cores. `fold` gets the key and the row. Returns the accumulators in key
+/// order. Only rows of `base` are shortened.
 fn fold_rows<Acc: Send>(
     base: &ReadSnapshot,
     overlay: &OverlayMap,
     (start, end): (Option<&[u8]>, Option<&[u8]>),
     shorten: Option<&Shorten<'_>>,
     init: impl Fn() -> Acc + Sync,
-    fold: impl Fn(&mut Acc, &[u8]) -> SqlResult<()> + Sync,
+    fold: impl Fn(&mut Acc, &[u8], &[u8]) -> SqlResult<()> + Sync,
 ) -> SqlResult<Vec<Acc>> {
     let scan_error = |e| match e {
         Ok(e) => SqlError::from(e),
@@ -741,8 +743,8 @@ fn fold_rows<Acc: Send>(
     let mut writes = overlay_range(overlay, start, end).peekable();
     if writes.peek().is_none() {
         return base
-            .parallel_for_each_in_range((start, end), shorten, init, |acc, _k, raw| {
-                fold(acc, raw).map(|()| true)
+            .parallel_for_each_in_range((start, end), shorten, init, |acc, k, raw| {
+                fold(acc, k, raw).map(|()| true)
             })
             .map_err(scan_error);
     }
@@ -758,15 +760,15 @@ fn fold_rows<Acc: Send>(
                     let writes = overlay_range(overlay, Some(k), end).peekable();
                     (k.to_vec(), writes)
                 });
-                while let Some((_, v)) = writes.next_if(|(pk, _)| pk.as_slice() < k) {
+                while let Some((pk, v)) = writes.next_if(|(pk, _)| pk.as_slice() < k) {
                     if let Some(v) = v {
-                        fold(acc, v)?;
+                        fold(acc, pk, v)?;
                     }
                 }
                 match writes.next_if(|(pk, _)| pk.as_slice() == k) {
-                    Some((_, Some(v))) => fold(acc, v)?,
+                    Some((_, Some(v))) => fold(acc, k, v)?,
                     Some((_, None)) => {}
-                    None => fold(acc, raw)?,
+                    None => fold(acc, k, raw)?,
                 }
                 Ok(true)
             },
@@ -779,17 +781,17 @@ fn fold_rows<Acc: Send>(
         let Some((first_key, rest)) = state else {
             continue;
         };
-        while let Some((_, v)) = writes.next_if(|(pk, _)| **pk < first_key) {
+        while let Some((pk, v)) = writes.next_if(|(pk, _)| **pk < first_key) {
             if let (Some(v), Some(acc)) = (v, out.last_mut()) {
-                fold(acc, v)?;
+                fold(acc, pk, v)?;
             }
         }
         out.push(acc);
         writes = rest;
     }
-    for v in writes.filter_map(|(_, v)| v.as_ref()) {
-        if let Some(acc) = out.last_mut() {
-            fold(acc, v)?;
+    for (pk, v) in writes {
+        if let (Some(v), Some(acc)) = (v, out.last_mut()) {
+            fold(acc, pk, v)?;
         }
     }
     Ok(out)
@@ -3506,18 +3508,36 @@ impl Session {
         init: impl Fn() -> Acc + Sync,
         fold: impl Fn(&mut Acc, &[u8]) -> SqlResult<()> + Sync,
     ) -> SqlResult<Vec<Acc>> {
+        self.fold_keyed_range((start, end), None, columns, init, |acc, _, raw| {
+            fold(acc, raw)
+        })
+    }
+
+    /// [`Self::fold_key_range`] in `snapshot`, or in what the running statement reads. `fold` gets
+    /// the key as well, with the prefix of the database.
+    fn fold_keyed_range<Acc: Send>(
+        &self,
+        (start, end): EncodedRange,
+        snapshot: Option<&ReadSnapshot>,
+        columns: Option<&Columns<'_>>,
+        init: impl Fn() -> Acc + Sync,
+        fold: impl Fn(&mut Acc, &[u8], &[u8]) -> SqlResult<()> + Sync,
+    ) -> SqlResult<Vec<Acc>> {
         if limits_scans() || cfg!(test) {
             self.spend_scan((start.as_deref(), end.as_deref()))?;
         }
         let interrupt = &*self.interrupt;
-        let fold = |acc: &mut Acc, raw: &[u8]| {
+        let fold = |acc: &mut Acc, key: &[u8], raw: &[u8]| {
             interrupt.tick()?;
-            fold(acc, raw)
+            fold(acc, key, raw)
         };
         let shorten = columns.map(|c| |row: &mut ValueReader<'_>| c.shorten(row));
         let shorten = shorten.as_ref().map(|s| s as &Shorten<'_>);
         let [start, end] = [start, end].map(|k| k.map(|k| self.scope_physical_key(&k)));
         let range = (start.as_deref(), end.as_deref());
+        if let Some(snap) = snapshot {
+            return fold_rows(snap, &OverlayMap::new(), range, shorten, init, fold);
+        }
         match &self.tx {
             Some(tx) => {
                 tx.record_range(range.0, range.1);
@@ -5066,7 +5086,14 @@ impl Session {
             }
             None => None,
         };
-        let mut candidates = match (by_key, plan) {
+        let found = match (&by_key, &plan, scan_where.as_deref()) {
+            (None, Some(ScanPlan::SeqScan { .. }), Some(wc)) if !with_ctid => {
+                self.scan_matching((schema, &names, &types), wc, None, None, None, params)?
+            }
+            _ => None,
+        };
+        let is_checked = found.as_ref().is_some_and(|f| f.is_checked);
+        let mut candidates = match (by_key.or(found.map(|f| f.rows)), plan) {
             (Some(rows), _) => rows,
             (None, None) => self.view_rows(schema)?,
             (None, Some(plan)) => run_table_scan(
@@ -5087,7 +5114,7 @@ impl Session {
             candidates.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         }
         let mut conditions: Vec<Condition> = Vec::new();
-        match where_clause {
+        match where_clause.filter(|_| !is_checked) {
             // Not with several tables: a compiled name is not checked for being ambiguous.
             Some(wc) if others.is_none() => {
                 let mut conjuncts = Vec::new();
@@ -8006,7 +8033,32 @@ impl Session {
         if let (ScanMode::FirstRows(max_waste), Some(scan)) = (mode, &mut ordered) {
             scan.may_give_up(max_waste);
         }
-        let first_part = match offer.filter(|_| !by_position && !self.needs_ctid.get()) {
+        // The rows that match, if all of the table has to be read for them. Conditions with values of
+        // an enclosing query run later, which notes that the result depends on these.
+        let own_where = where_clause.filter(|_| !by_position);
+        let matching = |max_bytes| match (&base, own_where) {
+            (
+                ScanPlan::SeqScan {
+                    limit_pushdown: None,
+                    ..
+                },
+                Some(wc),
+            ) => {
+                let columns = columns_view.as_ref().map(|v| &v.columns);
+                let from = (tbl, &names[..], &types[..]);
+                self.scan_matching(from, wc, columns, snapshot, max_bytes, params)
+            }
+            _ => Ok(None),
+        };
+        let offer = offer.filter(|_| !by_position && !self.needs_ctid.get());
+        // Only a large result is worth sending in parts.
+        let few = match offer {
+            Some(_) if limit.is_none() && stream::is_key_order(tbl, alias, order_by) => {
+                matching(Some(stream::few_bytes()))?
+            }
+            _ => None,
+        };
+        let first_part = match offer.filter(|_| few.is_none()) {
             None => None,
             Some(offer) => self.scan_first_part(
                 offer,
@@ -8029,7 +8081,7 @@ impl Session {
         let tracks_reads = self.is_tracking_reads()
             || (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
         let walked = match &ordered {
-            _ if first_part.is_some() => None,
+            _ if first_part.is_some() || few.is_some() => None,
             // Rows that are read before a walk gives up count as read, too.
             Some(scan) if !tracks_reads || scan.other.is_none() || scan.starts_at_lookup() => {
                 self.try_plan(|| ordered::run(self, scan, row_view, tbl, alias, wc, params))?
@@ -8067,17 +8119,24 @@ impl Session {
                             ..
                         },
                         Some(wc),
-                    ) if outer.is_empty() => {
+                    ) if outer.is_empty() && few.is_none() => {
                         self.plan_known_keys((tbl, qual), Some(wc), None, None, params, ctes)?
                     }
                     _ => None,
+                };
+                // If many match, reading them for the first ones alone needs less memory.
+                let is_top_k = mode == ScanMode::Any && !order_by.is_empty();
+                let max_bytes = limit.filter(|_| is_top_k).map(|_| stream::few_bytes());
+                let found = match (few, &known_keys) {
+                    (None, None) => matching(max_bytes)?,
+                    (few, _) => few,
                 };
                 let (base, wc) = match &known_keys {
                     Some((plan, keys)) => (plan.clone(), Some(keys)),
                     None => (base, wc),
                 };
                 let streamed = match limit {
-                    Some(cap) if mode == ScanMode::Any && !order_by.is_empty() => {
+                    Some(cap) if is_top_k && found.is_none() => {
                         self.scan_top_k(topk::TopKScanParams {
                             view,
                             snapshot,
@@ -8109,18 +8168,24 @@ impl Session {
                     self.count_read(view, tbl.id, (!was_full_scan).then_some(topk_scan.seen))?;
                     topk_scan.rows
                 } else {
-                    let rows = run_table_scan(
-                        base,
-                        row_view,
-                        tbl,
-                        alias,
-                        wc,
-                        order_by,
-                        params,
-                        &self.branch,
-                        &self.interrupt,
-                        &mut was_full_scan,
-                    )?;
+                    let rows = if let Some(found) = found {
+                        was_full_scan = true;
+                        self.where_done.set(found.is_checked);
+                        found.rows
+                    } else {
+                        run_table_scan(
+                            base,
+                            row_view,
+                            tbl,
+                            alias,
+                            wc,
+                            order_by,
+                            params,
+                            &self.branch,
+                            &self.interrupt,
+                            &mut was_full_scan,
+                        )?
+                    };
                     self.count_read(view, tbl.id, (!was_full_scan).then_some(rows.len()))?;
                     // Outer values that only take part in WHERE are looked up when it runs. Here those
                     // count that may decide what to read from the index.

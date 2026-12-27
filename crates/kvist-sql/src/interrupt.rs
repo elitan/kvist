@@ -76,6 +76,16 @@ pub(crate) fn use_on_this_thread(interrupt: Arc<Interrupt>) -> RunningGuard {
     RunningGuard(RUNNING.replace(Some(interrupt)))
 }
 
+/// What stops the statement that runs on this thread.
+pub(crate) fn running() -> Option<Arc<Interrupt>> {
+    RUNNING.with_borrow(Clone::clone)
+}
+
+/// Let `interrupt` stop what runs on this thread, until the last [`RunningGuard`] is dropped.
+pub(crate) fn switch_running(interrupt: Option<Arc<Interrupt>>) {
+    RUNNING.set(interrupt);
+}
+
 /// Fails if the statement that runs on this thread has to stop.
 pub(crate) fn check_running() -> SqlResult<()> {
     RUNNING.with_borrow(|i| i.as_ref().map_or(Ok(()), |i| i.check()))
@@ -153,7 +163,7 @@ fn spend_budget() -> SqlResult<()> {
 #[cold]
 fn check_after_work() -> SqlResult<()> {
     spend_budget()?;
-    // The threads of a parallel scan do not know the statement. They look at the next `tick`.
+    // Without a statement, the next `tick` looks.
     if RUNNING.with_borrow(Option::is_some) {
         WORK.set(0);
     }

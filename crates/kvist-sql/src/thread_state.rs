@@ -1,16 +1,20 @@
-//! What an expression reads from the thread that runs the statement: the time zone and the clock.
-//! The threads of a parallel scan need the same.
+//! What an expression reads from the thread that runs the statement: the time zone, the clock, the
+//! limits of `pg_trgm`, and what stops a long calculation. The threads of a parallel scan need the
+//! same.
 
 use crate::eval::{pinned_now_us, switch_now_us};
-use crate::time_zone;
+use crate::{interrupt, time_zone, trgm};
 
 /// To be called first by each thread that helps this one with a statement. On this thread it
 /// changes nothing.
 pub(crate) fn share() -> impl Fn() + Sync {
     let (zone, now) = (time_zone::current(), pinned_now_us());
+    let (limits, running) = (trgm::limits(), interrupt::running());
     move || {
         time_zone::switch_to(zone.clone());
         switch_now_us(now);
+        trgm::switch_limits(limits);
+        interrupt::switch_running(running.clone());
     }
 }
 
@@ -21,7 +25,9 @@ mod tests {
     /// Set by [`super::share`].
     #[rustfmt::skip]
     const SHARED: &[&str] = &[
+        "LIMITS",
         "PINNED_NOW_US",
+        "RUNNING",
         "SESSION",
     ];
 
@@ -53,10 +59,6 @@ mod tests {
         "VOLATILE_CALLS",
         "WORK",
         "ZONED",
-        // For the operators of `pg_trgm` and long calculations, which these scans leave to the
-        // thread of the statement or stop at the next row.
-        "LIMITS",
-        "RUNNING",
     ];
 
     fn names(dir: &Path, found: &mut Vec<String>) {

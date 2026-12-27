@@ -28,6 +28,21 @@ const FEW_ROWS: usize = 1_000;
 /// makes for one part is read as usual.
 const BYTES_PER_ROW: usize = 256;
 
+/// A result up to this size is not sent in parts if finding its rows takes reading the whole table:
+/// several cores are then done sooner.
+pub(super) fn few_bytes() -> usize {
+    PART_BYTES.load(Relaxed).saturating_mul(16)
+}
+
+/// Can the rows be sent in this order while they are read?
+pub(super) fn is_key_order(
+    table: &TableSchema,
+    alias: Option<&str>,
+    order_by: &[OrderByExpr],
+) -> bool {
+    key_order(table, alias, order_by).is_some()
+}
+
 /// Allows one scan to end after one part, if its rows go on. It is handed down from the statement to
 /// the scan of the table in its `FROM`, and to nothing else, so no other scan can use it.
 #[derive(Default)]
@@ -223,7 +238,7 @@ fn rest_of(
     (Some(key), end)
 }
 
-fn holds(
+pub(super) fn holds(
     compiled: Option<&CompiledExpr>,
     expr: &Expr,
     row: &[Value],
@@ -457,7 +472,7 @@ fn has_plain_inputs(expr: &Expr, names: &[(Option<String>, String)], types: &[Da
 }
 
 /// Mark the columns that `expr` uses.
-fn mark_columns(expr: &Expr, names: &[(Option<String>, String)], used: &mut [bool]) {
+pub(super) fn mark_columns(expr: &Expr, names: &[(Option<String>, String)], used: &mut [bool]) {
     super::levels::for_each_column(expr, &mut |table, name| {
         let is_it = |(q, n): &(Option<String>, String)| {
             let of_table = |t| q.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(t));
