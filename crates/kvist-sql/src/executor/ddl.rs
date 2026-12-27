@@ -800,7 +800,12 @@ impl Session {
         actions: &[AlterTableAction],
         params: &[Value],
     ) -> SqlResult<QueryResult> {
-        let mut table = self.require_table(schema, name)?;
+        let mut table = match (self.require_table(schema, name), actions) {
+            (Err(e), [AlterTableAction::RenameTable(new)]) if e.sqlstate() == "42P01" => {
+                return self.rename_other(schema, name, new);
+            }
+            (table, _) => table?,
+        };
         table.fill_names();
         let message = format!("ALTER TABLE {name}");
         self.run_atomic_stmt(&message, |sess| {
@@ -2133,6 +2138,85 @@ impl Session {
         save_table_to_batch(&mut wb, &schema)?;
         self.commit_or_stage(wb, Effects::redefining(&schema))?;
         Ok(QueryResult::empty("DROP INDEX"))
+    }
+
+    /// `ALTER TABLE ... RENAME TO` also renames sequences and indexes.
+    fn rename_other(
+        &mut self,
+        schema: Option<&str>,
+        name: &str,
+        new: &str,
+    ) -> SqlResult<QueryResult> {
+        if self.lookup_sequence(schema, name)?.is_some() {
+            let action = AlterSequenceAction::Rename(new.to_string());
+            self.exec_alter_sequence(schema, name, false, &action)?;
+        } else if !self.rename_index(schema, name, new)? {
+            return Err(SqlError::undefined_table(name));
+        }
+        Ok(QueryResult::empty("ALTER TABLE"))
+    }
+
+    pub(super) fn exec_rename_index(
+        &mut self,
+        schema: Option<&str>,
+        name: &str,
+        if_exists: bool,
+        new: &str,
+    ) -> SqlResult<QueryResult> {
+        if !self.rename_index(schema, name, new)? {
+            for s in self.schemas_of(schema) {
+                if self.relation_exists(&s, name)? {
+                    return Err(SqlError::Pg {
+                        code: "42809",
+                        message: format!("\"{name}\" is not an index"),
+                    });
+                }
+            }
+            if !if_exists {
+                return Err(SqlError::undefined_table(name));
+            }
+        }
+        Ok(QueryResult::empty("ALTER INDEX"))
+    }
+
+    /// Rename an index, and with it the primary key or unique constraint that it belongs to. `false`
+    /// if there is none with this name.
+    fn rename_index(&mut self, schema: Option<&str>, name: &str, new: &str) -> SqlResult<bool> {
+        let tables = self.with_view(|v| tables_with_index_or_key(v, name))?;
+        let found = (self.schemas_of(schema).iter())
+            .find_map(|s| (tables.iter()).find(|t| t.schema.eq_ignore_ascii_case(s)));
+        let Some(mut table) = found.cloned() else {
+            return Ok(false);
+        };
+        table.fill_names();
+        let is_it = |n: &str| n.eq_ignore_ascii_case(name);
+        let is_key = table.is_primary_key_named(name);
+        let is_constraint = is_key || table.unique_names.iter().any(|n| is_it(n));
+        // Only its case may change.
+        let is_same = is_it(new) && !table.constraint_names().iter().any(|n| n == new);
+        if !is_same {
+            let users = self.with_view(|v| tables_with_index_or_key(v, new))?;
+            if (users.iter()).any(|t| t.schema.eq_ignore_ascii_case(&table.schema))
+                || self.relation_exists(&table.schema, new)?
+            {
+                return Err(SqlError::duplicate_table(new));
+            }
+            let mut names = table.constraint_names().into_iter();
+            if is_constraint && names.any(|n| n.eq_ignore_ascii_case(new)) {
+                return Err(SqlError::duplicate_constraint(new, &table.name));
+            }
+        }
+        if is_key {
+            table.pk_name = Some(new.to_string());
+        }
+        let indexes = table.indexes.iter_mut().map(|i| &mut i.name);
+        for n in indexes.chain(&mut table.unique_names).filter(|n| is_it(n)) {
+            *n = new.to_string();
+        }
+        let mut wb = WriteBatch::new(&self.branch).with_message(format!("ALTER INDEX {name}"));
+        save_table_to_batch(&mut wb, &table)?;
+        self.commit_or_stage(wb, Effects::redefining(&table))?;
+        Ok(true)
     }
 
     // ---- Views and types ----
