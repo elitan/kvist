@@ -199,8 +199,8 @@ impl Session {
     /// is not slower, or if this can't tell.
     ///
     /// The rows still have to be checked. `own` is the plan without all this, by the constants in
-    /// `condition`. If that is a range of an index, it has to be much slower. `max_exists` is what an
-    /// `EXISTS` may cost, if not as much as usual.
+    /// `condition`. If that finds the rows by an index, it has to be much slower. `max_exists` is what
+    /// an `EXISTS` may cost, if not as much as usual.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_known_keys(
         &self,
@@ -251,6 +251,7 @@ impl Session {
             known: max_cost,
             unknown: rows / ROWS_PER_UNKNOWN_STEP,
         };
+        let mut max_list = None;
         match own {
             None
             | Some(ScanPlan::SeqScan {
@@ -258,10 +259,12 @@ impl Session {
                 ..
             }) => {}
             Some(
-                plan @ ScanPlan::IndexRangeScan {
+                plan @ (ScanPlan::KeyLookup(_)
+                | ScanPlan::IndexScan { .. }
+                | ScanPlan::IndexRangeScan {
                     limit_pushdown: None,
                     ..
-                },
+                }),
             ) => {
                 let cost = self.lookup_cost(table, plan, params)?;
                 // These are estimates, so not for a small difference.
@@ -274,6 +277,8 @@ impl Session {
                     known: max_cost,
                     unknown: scanned / ROWS_PER_UNKNOWN_STEP,
                 };
+                // The other conditions may leave no row that needs it.
+                max_list = Some(max_early);
             }
             _ => return Ok(None),
         }
@@ -317,7 +322,11 @@ impl Session {
         for subquery in subqueries {
             let (result, columns) = match subquery {
                 Source::List(columns, query) => {
-                    let Some(result) = self.run_subquery_early(query, params, ctes)? else {
+                    let result = match max_list {
+                        None => self.run_subquery_early(query, params, ctes)?,
+                        Some(max) => self.run_subquery_within(query, max, params, ctes)?,
+                    };
+                    let Some(result) = result else {
                         continue;
                     };
                     (result, columns)

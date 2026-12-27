@@ -466,6 +466,13 @@ impl Session {
         Ok(None)
     }
 
+    /// Let the next row that needs the subquery run it again.
+    pub(super) fn forget_early_error(&self, sq: &Query) {
+        if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
+            entry.early_error = None;
+        }
+    }
+
     /// The result of a subquery that has run, if it is the same for all rows.
     pub(super) fn known_result(&self, sq: &Query) -> Option<Arc<QueryResult>> {
         self.subqueries.borrow().get(&sq.id)?.result.clone()
@@ -900,6 +907,45 @@ mod tests {
         assert_eq!(res[0].rows[0][0].to_string(), "2000");
         let steps = crate::interrupt::ticks() - before;
         assert!(steps < 50_000, "{steps} steps");
+    }
+
+    /// An index finds 500 jobs, and no other condition holds for any of them. The subquery would go
+    /// through far more rows, and nobody needs it.
+    #[test]
+    fn a_long_subquery_waits_for_a_row_that_an_index_finds() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE jobs (id INT PRIMARY KEY, state INT, n INT);
+             INSERT INTO jobs SELECT i, i % 40, 1 FROM generate_series(1, 20000) i;
+             CREATE INDEX ON jobs (state);
+             CREATE TABLE picks (id INT PRIMARY KEY, job INT, v INT);
+             INSERT INTO picks SELECT i, i, 0 FROM generate_series(1, 20000) i",
+        )
+        .unwrap();
+        for subquery in [
+            "id IN (SELECT job FROM picks)",
+            "id IN (SELECT p.job FROM picks p JOIN picks q ON q.id = p.job)",
+            "id IN (SELECT p.job FROM picks p JOIN picks q ON q.id = p.job WHERE p.v + q.v = 0)",
+            "EXISTS (SELECT 1 FROM picks p WHERE p.job = jobs.id)",
+            "EXISTS (SELECT 1 FROM picks p JOIN picks q ON q.id = p.job WHERE p.job = jobs.id)",
+        ] {
+            let mut run = |n: u32| {
+                let sql =
+                    format!("SELECT count(*) FROM jobs WHERE state = 1 AND n = {n} AND {subquery}");
+                let before = crate::interrupt::ticks();
+                FOLDED.take();
+                let res = s.execute_sql(&sql).unwrap();
+                let steps = crate::interrupt::ticks() - before;
+                (res[0].rows[0][0].clone(), steps, FOLDED.take())
+            };
+            let (count, steps, scanned) = run(2);
+            assert_eq!(count, Value::Int64(0), "{subquery}");
+            assert!(
+                steps < 3_000 && scanned < 5_000,
+                "{subquery}: {steps} steps, {scanned} rows scanned"
+            );
+            assert_eq!(run(1).0, Value::Int64(500), "{subquery}");
+        }
     }
 
     /// No row of `a` asks for the rows of `b` that fail, whatever the error is.
