@@ -158,7 +158,7 @@ fn a_vacuum_with_nothing_to_do_does_not_touch_the_disk() {
     }
 }
 
-/// New commits only add pages. Just the metadata of the checkpoints before the last is unused.
+/// New commits only add pages, and checkpoints free the metadata of earlier ones themselves.
 #[test]
 fn a_vacuum_after_new_commits_does_not_look_at_trees() {
     let disks = Disks::new(None);
@@ -175,10 +175,9 @@ fn a_vacuum_after_new_commits_does_not_look_at_trees() {
         // More commits, so that no unused page is the last one in the file.
         disks.commits(&store, "main", 10);
         let (report, reads, writes) = disks.count(|| store.vacuum().unwrap());
-        assert_eq!((report.commits_removed, reads, writes), (0, 0, 0));
-        assert!(report.pages_freed > 0, "{report:?}");
+        assert_eq!((report, reads, writes), (Default::default(), 0, 0));
         exact_audit(&store, "after new commits");
-        // They are used again, and are on the free list on disk from the next checkpoint on.
+        // Old metadata is on the free list on disk from the next checkpoint on.
         store.checkpoint().unwrap();
         let free = store.stats().free_pages;
         assert_eq!(disks.open().stats().free_pages, free);
