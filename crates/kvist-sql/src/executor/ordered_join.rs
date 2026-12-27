@@ -545,6 +545,13 @@ struct Tries {
     joined: Vec<usize>,
     /// What was read, as in [`subquery::READS`], when the usual way took over.
     gave_up: (usize, Vec<u32>),
+    /// How often a query ran again as it is written, because its changed form failed.
+    as_written: usize,
+}
+
+#[cfg(test)]
+pub(super) fn count_as_written() {
+    TRIES.with_borrow_mut(|tries| tries.as_written += 1);
 }
 
 #[cfg(test)]
@@ -623,6 +630,62 @@ mod tests {
                 let keys = keys(&s);
                 assert!(keys <= reads, "{sql} read {keys} rows");
             }
+        }
+    }
+
+    /// A view with joins only runs as it is written if its joins fail without it, but not after a
+    /// timeout. Its joins then keep the order of the first table, but not those of a later query.
+    #[test]
+    fn a_view_runs_as_written_after_an_error() {
+        let mut s = session(
+            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
+             CREATE TABLE orders (id INT8 PRIMARY KEY, user_id INT, at INT8);
+             INSERT INTO users SELECT i, 'user ' || i FROM generate_series(1, 500) i;
+             INSERT INTO orders SELECT i, 1 + i % 500, i FROM generate_series(1, 5000) i;
+             CREATE INDEX ON orders (at);
+             CREATE VIEW list AS SELECT o.id, o.at, 10 / (o.id - 9) AS n, u.name
+                 FROM orders o JOIN users u ON u.id = o.user_id;
+             UPDATE orders SET user_id = NULL WHERE id = 13;
+             CREATE VIEW joined AS SELECT o.id, o.at, u.name FROM orders o JOIN users u ON u.id = o.user_id;
+             CREATE VIEW names AS SELECT id, at, name FROM joined WHERE id > 0",
+        );
+        let cross =
+            "SELECT o.id, o.at, p.id AS other FROM orders o JOIN orders p ON p.at <> o.at + 1";
+        for (sql, code, as_written) in [
+            ("SELECT id FROM names ORDER BY at DESC LIMIT 20", "", 0),
+            // These join all rows.
+            (
+                "SELECT id FROM names WHERE name = 'x' ORDER BY at LIMIT 20",
+                "",
+                0,
+            ),
+            ("SELECT id FROM names ORDER BY at LIMIT 4000", "", 0),
+            // The order 13 has no user, so nothing divides by zero in the view as it is written.
+            (
+                "SELECT id FROM names WHERE 10 / (id - 13) >= 0 ORDER BY at LIMIT 4000",
+                "",
+                1,
+            ),
+            // The order 9 fails, inside of the view or in the condition on it.
+            ("SELECT * FROM list ORDER BY at LIMIT 4000", "22012", 1),
+            (
+                "SELECT id FROM names WHERE 1 / (id - 7) = 5 ORDER BY at LIMIT 20",
+                "22012",
+                1,
+            ),
+            (
+                &format!("SELECT id FROM ({cross}) x WHERE id + other < 0 ORDER BY at LIMIT 20"),
+                "57014",
+                0,
+            ),
+        ] {
+            s.execute_sql("SET statement_timeout = '4s'").unwrap();
+            TRIES.take();
+            let done = s.execute_sql(sql);
+            assert_eq!(TRIES.take().as_written, as_written, "{sql}");
+            let found = done.as_ref().map_or_else(|e| e.sqlstate(), |_| "");
+            assert_eq!(found, code, "{sql}");
+            assert!(!s.keep_table_order.get(), "{sql}");
         }
     }
 

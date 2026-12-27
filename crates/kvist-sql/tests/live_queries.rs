@@ -49,6 +49,8 @@ const QUERIES: &[&str] = &[
     "WITH big AS (SELECT * FROM b WHERE n > 2) SELECT count(*) FROM big JOIN a ON a.id = big.a_id",
     "SELECT * FROM va ORDER BY 1, 2",
     "SELECT * FROM va WHERE id = 4 ORDER BY 1, 2",
+    "SELECT * FROM va ORDER BY id DESC, n LIMIT 3",
+    "SELECT n FROM va WHERE n < 5 ORDER BY id, n LIMIT 2 OFFSET 1",
     "SELECT * FROM vk WHERE key = 3",
     "SELECT * FROM vk WHERE k = 2 ORDER BY key LIMIT 2",
     "SELECT c FROM vg WHERE a_id = 2",

@@ -202,8 +202,9 @@ fn statement(r: &mut Rng) -> String {
             condition(r, "w.")
         ),
         13 => format!("SELECT e.id, v.x FROM {{}} RIGHT JOIN e ON v.x = e.id WHERE {on_view}"),
+        // Rows that tie may come in any order, so these are all equal.
         14 => format!(
-            "SELECT upper({q}s), {q}x + 1 AS s FROM {{}} WHERE {c} ORDER BY {q}x DESC, {q}y, {q}s LIMIT 4 OFFSET 1"
+            "SELECT upper({q}s), {q}x + 1 AS s FROM {{}} WHERE {c} ORDER BY {q}x DESC, {q}y, {q}s, v.s LIMIT 4 OFFSET 1"
         ),
         _ => format!("SELECT {q}x FROM {{}} WHERE {c} UNION ALL SELECT k FROM e WHERE k = 1"),
     }
