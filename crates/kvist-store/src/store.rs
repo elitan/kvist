@@ -37,7 +37,7 @@ use crate::writeback::Writeback;
 #[derive(Debug, Clone)]
 pub struct StoreConfig {
     /// Size of the page cache. `None` shares one cache size with all other such stores of the
-    /// process: `KVIST_CACHE_MB`, or 256 MB.
+    /// process: `KVIST_CACHE_MB`, or 256 MB. See also [`crate::share_part_of_memory`].
     pub cache_pages: Option<usize>,
     pub sync_wal_on_commit: bool,
     pub auto_checkpoint_wal_bytes: u64,

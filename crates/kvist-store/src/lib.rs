@@ -31,6 +31,7 @@ mod writeback;
 pub use btree::{
     BTreeCursor, DiffEntry, DiffRange, DiffStats, MergeConflict, Shorten, ValueReader,
 };
+pub use cache::share_part_of_memory;
 pub use dag::{BranchInfo, CatalogVersion, CommitId, CommitNode, MergeStrategy, SnapshotInfo};
 pub use error::{Result, StoreError};
 pub use io::{Clock, DirLock, OsFileIo, SimClock, SimIo, StorageIo, SystemClock};
