@@ -68,7 +68,7 @@ impl Disks {
     fn open(&self) -> KvistStore {
         let config = StoreConfig {
             // Small, so that looking at a tree has to read the disk.
-            cache_pages: 512,
+            cache_pages: Some(512),
             sync_wal_on_commit: false,
             auto_checkpoint_wal_bytes: 0,
             history_retention: self.retention,
@@ -502,7 +502,7 @@ fn vacuums_run_while_branches_come_and_go() {
     let value = |key: u32, times: usize| format!("{key:05}").repeat(times);
     for retention_ms in [0, 30] {
         let config = StoreConfig {
-            cache_pages: 64,
+            cache_pages: Some(64),
             sync_wal_on_commit: false,
             auto_checkpoint_wal_bytes: 200_000,
             history_retention: Some(Duration::from_millis(retention_ms)),

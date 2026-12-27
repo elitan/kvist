@@ -539,7 +539,7 @@ mod tests {
                 panic!("{sql}");
             };
             s.subqueries.get_mut().clear();
-            let res = s.exec_query(&query, &[]).unwrap();
+            let res = s.exec_query(&query, &[], None).unwrap();
             assert_eq!(res.rows.len(), rows, "{sql}");
             let kept = s.subqueries.borrow().len();
             assert!(kept <= 1, "{sql}: {kept} results kept");

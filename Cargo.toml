@@ -34,6 +34,7 @@ chrono-tz = { version = "0.10", default-features = false }
 dashmap = "6"
 hmac = "0.13"
 libc = "0.2"
+memchr = "2"
 parking_lot = "0.12"
 rand = "0.9"
 rust-embed = "8"

@@ -46,7 +46,7 @@ fn disk(bytes: &[u8]) -> Arc<SimIo> {
 
 fn open(data: &Arc<SimIo>, wal: &Arc<SimIo>) -> Result<KvistStore> {
     let config = StoreConfig {
-        cache_pages: 512,
+        cache_pages: Some(512),
         history_retention: Some(Duration::ZERO),
         ..StoreConfig::default()
     };
