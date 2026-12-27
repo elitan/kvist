@@ -1,0 +1,38 @@
+-- An array without values gets its type from what it is compared with, also in joins.
+# CREATE TABLE t (id int, a int[], b text[])
+CREATE TABLE
+# INSERT INTO t VALUES (1, '{}', '{}'), (2, '{1}', NULL)
+INSERT 0 2
+# SELECT x.id, y.id FROM t x JOIN t y ON true WHERE x.a = '{}'::int[] ORDER BY y.id
+id|id
+ 1|1
+ 1|2
+SELECT 2
+# SELECT x.id, y.id FROM t x JOIN t y ON x.id = y.id WHERE x.a <> '{}'::int[]
+id|id
+ 2|2
+SELECT 1
+# SELECT x.id, y.id FROM t x JOIN t y ON x.id = y.id WHERE (x.id, x.a) = (1, '{}'::int[])
+id|id
+ 1|1
+SELECT 1
+# SELECT ARRAY[]::int[] = a, '{}'::int[] = a FROM t ORDER BY id
+?column?|?column?
+ t|t
+ f|f
+SELECT 2
+
+-- A constant is an array here, also if the other one is NULL.
+# SELECT (array_cat(b, '{z}'))[1], (array_cat('{y}', b))[1] FROM t ORDER BY id
+array_cat|array_cat
+ z|y
+ z|y
+SELECT 2
+# SELECT array_length(array_cat(a, '{5, 6}'), 1) FROM t ORDER BY id
+array_length
+ 2
+ 3
+SELECT 2
+# SELECT array_cat(a, 'x') FROM t
+ERROR 22P02 malformed array literal: "x"
+  detail: Array value must start with "{" or dimension information.
