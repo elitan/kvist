@@ -1,5 +1,5 @@
 diff --git a/crates/kvist-sql/src/executor.rs b/crates/kvist-sql/src/executor.rs
-index eddf49592..c8414e309 100644
+index ab8d1a641..976ed94c6 100644
 --- a/crates/kvist-sql/src/executor.rs
 +++ b/crates/kvist-sql/src/executor.rs
 @@ -95,6 +95,9 @@ mod netting_tests;
@@ -841,10 +841,10 @@ index 000000000..08f039f82
 +}
 diff --git a/crates/kvist-sql/src/executor/outer_joins.rs b/crates/kvist-sql/src/executor/outer_joins.rs
 new file mode 100644
-index 000000000..2024a01f7
+index 000000000..33eeb6004
 --- /dev/null
 +++ b/crates/kvist-sql/src/executor/outer_joins.rs
-@@ -0,0 +1,432 @@
+@@ -0,0 +1,447 @@
 +//! Outer joins whose extra rows a later condition leaves out.
 +//!
 +//! In `a LEFT JOIN b ON ... WHERE b.x = 1`, the condition is not true for a row of `a` without a `b`,
@@ -893,6 +893,8 @@ index 000000000..2024a01f7
 +    session: &'a Session,
 +    sel: &'a SelectStmt,
 +    ctes: &'a CteMap,
++    /// Those that a row can be without, as written. No others are of interest.
++    optional: Places,
 +    /// By the place of the table.
 +    columns: Vec<OnceCell<Columns>>,
 +}
@@ -996,12 +998,22 @@ index 000000000..2024a01f7
 +        {
 +            return None;
 +        }
++        let optional = |(i, join): (usize, &Join)| {
++            let right: Places = 1 << (i + 1);
++            match join.join_type {
++                JoinType::Left => right,
++                JoinType::Right => right - 1,
++                JoinType::Full => right | (right - 1),
++                JoinType::Inner | JoinType::Cross => 0,
++            }
++        };
 +        #[cfg(test)]
 +        JOIN_SEARCHES.set(JOIN_SEARCHES.get() + 1);
 +        let finder = Finder {
 +            session: self,
 +            sel,
 +            ctes,
++            optional: (sel.joins.iter().enumerate().map(optional)).fold(0, |all, one| all | one),
 +            columns: std::iter::repeat_with(OnceCell::new)
 +                .take(1 + sel.joins.len())
 +                .collect(),
@@ -1177,11 +1189,14 @@ index 000000000..2024a01f7
 +        if table.is_none() && self.sel.joins.iter().any(is_merged) {
 +            return 0;
 +        }
++        let may_be_it = |place: &usize| table.is_none_or(|t| may_be_named(self.factor(*place), t));
++        let places: Vec<usize> = (0..self.columns.len()).filter(may_be_it).collect();
++        // The columns of a view are not known without reading it.
++        if !places.iter().any(|place| self.optional & (1 << place) != 0) {
++            return 0;
++        }
 +        let mut found = 0;
-+        for place in 0..self.columns.len() {
-+            if table.is_some_and(|t| !may_be_named(self.factor(place), t)) {
-+                continue;
-+            }
++        for place in places {
 +            match (self.columns(place).count(table, name), found) {
 +                (0, _) => {}
 +                (1, 0) => found = 1 << place,
