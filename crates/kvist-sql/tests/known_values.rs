@@ -376,6 +376,25 @@ fn only_the_rows_with_the_value_are_read() {
             30,
             "2499;2498",
         ),
+        // Behind a filter that a parameter turns on.
+        (
+            format!("SELECT count(*) FROM orders WHERE (5 IS NULL OR user_id = {user})"),
+            200,
+            "50",
+        ),
+        (
+            format!(
+                "SELECT id FROM orders WHERE (NULL IS NULL OR note = 'x')
+                   AND (id = {user} OR 5 IS NULL)"
+            ),
+            10,
+            "77",
+        ),
+        (
+            format!("DELETE FROM orders WHERE (5 IS NULL OR id = {user}) RETURNING id"),
+            10,
+            "77",
+        ),
         // Nothing can match.
         (
             "SELECT id FROM orders WHERE at < (SELECT at FROM orders WHERE id = 9999)".into(),
@@ -586,6 +605,9 @@ fn a_subquery_does_not_run_if_it_is_not_needed() {
         format!("SELECT * FROM empty WHERE id = {never}"),
         format!("DELETE FROM empty WHERE id = {never}"),
         format!("SELECT * FROM orders WHERE 1 = 0 AND id = {never}"),
+        format!("SELECT * FROM orders WHERE (NULL IS NULL OR id = {never})"),
+        format!("SELECT count(*) FROM orders WHERE (NULL IS NULL OR id = {never})"),
+        format!("SELECT * FROM orders WHERE NULL IS NOT NULL AND id = {never}"),
         // No index helps with these.
         format!("SELECT * FROM orders WHERE note LIKE 'n%' OR user_id = {never}"),
         format!("SELECT * FROM orders WHERE org_id >= 0 OR user_id = {never} ORDER BY id LIMIT 3"),

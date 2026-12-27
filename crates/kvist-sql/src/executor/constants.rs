@@ -196,12 +196,13 @@ fn is_switch(e: &Expr) -> bool {
                 "trim",
                 "btrim",
             ];
-            let mut found = known.iter().any(|n| name.eq_ignore_ascii_case(n)) && is_constant(e);
+            let mut found =
+                known.iter().any(|n| name.eq_ignore_ascii_case(n)) && is_constant(e, false);
             for_each_child(e, &mut |e| found = found && is_switch(e));
             found
         }
         _ => {
-            let mut found = is_constant(e);
+            let mut found = is_constant(e, false);
             for_each_child(e, &mut |e| found = found && is_switch(e));
             found
         }

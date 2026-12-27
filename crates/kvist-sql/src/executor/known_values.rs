@@ -40,7 +40,14 @@ impl Session {
         ctes: &CteMap,
         run: bool,
     ) -> SqlResult<Option<Expr>> {
-        if !contains_subquery(condition) || !has_operand(condition, target) {
+        if !contains_subquery(condition) {
+            return Ok(None);
+        }
+        let Target { table, alias, .. } = target;
+        let qual = alias.unwrap_or(&table.name);
+        // This leaves out filters that are off: `$1 IS NULL OR id = (SELECT ..)`.
+        let condition = &*self.fold_constants((table, qual), condition, planning.env.params);
+        if !has_operand(condition, target) {
             return Ok(None);
         }
         // One of these may leave out all rows before a subquery has to run.
@@ -53,8 +60,6 @@ impl Session {
         if rough_table_size(planning, target.table)? == 0 {
             return Ok(None);
         }
-        let Target { table, alias, .. } = target;
-        let qual = alias.unwrap_or(&table.name);
         let own = self.condition_for_indexes((table, qual), condition, planning.env.params);
         let own = match plan_table_scan(planning, table, alias, Some(&own), &[], None) {
             Ok(plan) => plan,
