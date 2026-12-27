@@ -1960,6 +1960,7 @@ fn lookups_find_old_keys_of_zero_and_nan() {
 
     const DUPLICATE: &str = "duplicate key value violates unique constraint";
     const REFERENCED: &str = "violates foreign key constraint";
+    let mut wrong = Vec::new();
     for (sql, want) in [
         ("SELECT id FROM one WHERE f = 0", "1"),
         ("SELECT id FROM one WHERE f = 'NaN'", "2"),
@@ -1982,6 +1983,21 @@ fn lookups_find_old_keys_of_zero_and_nan() {
             "SELECT id FROM uni WHERE g IN (1, 2) AND f IN (0, 5) ORDER BY 1",
             "1 4",
         ),
+        // The row has two entries in the index on `(g, f)`.
+        ("SELECT id FROM uni WHERE g = 2", "4"),
+        ("SELECT count(*) FROM uni WHERE g = 2", "1"),
+        ("SELECT id FROM uni WHERE g = 2 ORDER BY f", "4"),
+        ("SELECT id FROM uni WHERE g = 2 LIMIT 5", "4"),
+        (
+            "SELECT id FROM uni WHERE g >= 1 ORDER BY g, id LIMIT 9",
+            "1 2 3 4",
+        ),
+        (
+            "SELECT u.id FROM refs r JOIN uni u ON u.g = r.id WHERE r.id = 2",
+            "4",
+        ),
+        ("UPDATE uni SET f = 6 WHERE g = 2 RETURNING id", "4"),
+        ("DELETE FROM uni WHERE g = 2 RETURNING id", "4"),
         ("UPDATE one SET id = 9 WHERE f = 0 RETURNING id", "9"),
         ("UPDATE uni SET g = 9 WHERE f = 'NaN' RETURNING id", "2"),
         ("INSERT INTO one VALUES (0, 9)", DUPLICATE),
@@ -2004,9 +2020,12 @@ fn lookups_find_old_keys_of_zero_and_nan() {
                 true => found == want,
                 false => found.contains(want),
             };
-            assert!(is_right, "{begin}{sql}: {found:?}, not {want:?}");
+            if !is_right {
+                wrong.push(format!("{begin}{sql}: {found:?}, not {want:?}"));
+            }
         }
     }
+    assert!(wrong.is_empty(), "wrong:\n{}", wrong.join("\n"));
 }
 
 /// Compares queries that read the primary key `key` of `table` in parts with ones that can't use it.
