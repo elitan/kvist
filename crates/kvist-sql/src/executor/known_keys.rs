@@ -4,7 +4,9 @@
 use super::first_table::{and, max_lookup_cost};
 use super::joined_table::{same_kind, uses_left};
 use super::*;
-use crate::key_lookup::{KnownRows, SCANNED_ROWS_PER_LOOKUP, columns_of_one_key, is_in_lookup_key};
+use crate::key_lookup::{
+    KnownRows, MAX_COMBINATIONS, SCANNED_ROWS_PER_LOOKUP, columns_of_one_key, is_in_lookup_key,
+};
 
 /// Rows of other tables, like those of `FROM` or `USING`.
 pub(super) struct OtherRows<'a> {
@@ -215,7 +217,7 @@ impl Session {
         let mut lists = None;
         let mut known_rows = Vec::new();
         if let Some(others) = &others {
-            let known = self.known_values((table, qual), others, max_cost)?;
+            let known = self.known_values((table, qual), others, max_cost, max_cost)?;
             lists = known.lists.into_iter().fold(None, and);
             known_rows.extend(known.rows);
             let found = find(&lists, &known_rows)?;
@@ -247,12 +249,14 @@ impl Session {
         }
     }
 
-    /// The values that `others` have for the keys of `table`, as far as there are at most `max`.
+    /// The values that `others` have for the keys of `table`, as far as there are at most `max` for a
+    /// column and `max_rows` for several together.
     pub(super) fn known_values(
         &self,
         (table, qual): (&TableSchema, &str),
         others: &OtherRows<'_>,
         max: u64,
+        max_rows: u64,
     ) -> SqlResult<KnownValues> {
         let mut known = KnownValues::default();
         let mut equal: Vec<(usize, usize)> = (others.equal.iter().copied())
@@ -281,7 +285,10 @@ impl Session {
         for columns in columns_of_one_key(table, &columns) {
             let combinations = (columns.iter()).fold(1, |n: u64, c| n.saturating_mul(counts[c]));
             // The lists are enough if every combination is there.
-            let max = max.min(combinations.saturating_sub(1));
+            let max = match combinations <= MAX_COMBINATIONS as u64 {
+                true => max_rows.min(combinations.saturating_sub(1)),
+                false => max_rows,
+            };
             let mut equal = equal.clone();
             equal.retain(|(column, _)| columns.contains(column));
             let rows = self.value_rows(table, others.rows, &equal, max)?;
@@ -355,5 +362,46 @@ impl Session {
             list: list.into_values().cloned().map(Expr::Literal).collect(),
             negated: false,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kvist_store::{SimIo, StoreConfig, SystemClock};
+
+    /// More pairs than a lookup may have combinations of separate lists.
+    #[test]
+    fn many_pairs_are_looked_up() {
+        let store = KvistStore::open_with_io(
+            Arc::new(SimIo::new()),
+            Arc::new(SimIo::new()),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let mut s = Session::new(store, "main");
+        let sql = "CREATE TABLE p (a INT8, b INT8, PRIMARY KEY (a, b));
+            INSERT INTO p SELECT i % 4, i / 4 FROM generate_series(0, 599999) i";
+        s.execute_sql(sql).unwrap();
+        let table = s.load_table_cached("p").unwrap().unwrap();
+        // The second one has every combination of its values.
+        let pairs: [fn(i64) -> [i64; 2]; 2] = [|i| [i % 4, i], |i| [i % 4, i / 4]];
+        for pair in pairs {
+            let rows: Vec<Vec<Value>> = (0..110_000)
+                .map(|i| pair(i).map(Value::Int64).to_vec())
+                .collect();
+            let others = OtherRows {
+                types: &[DataType::Int8, DataType::Int8],
+                rows: &rows,
+                equal: &[(0, 0), (1, 1)],
+            };
+            let found = s.plan_known_keys((&table, "p"), None, Some(others), &[], &CteMap::new());
+            let Some((ScanPlan::KeyLookup(lookup), _)) = found.unwrap() else {
+                panic!("not looked up");
+            };
+            let want = "KeyLookup on p using PRIMARY KEY (a, b; keys=110000)";
+            assert_eq!(lookup.describe(), want);
+        }
     }
 }

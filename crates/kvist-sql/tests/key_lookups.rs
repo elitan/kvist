@@ -1222,25 +1222,3 @@ fn pairs_for_update_lock_these_rows_only() {
         run(&mut s, "ROLLBACK");
     }
 }
-
-/// More pairs than a lookup may have combinations of separate lists.
-#[test]
-fn many_pairs_are_still_looked_up() {
-    let mut s = sess(&store());
-    run(
-        &mut s,
-        "CREATE TABLE p (a INT, b INT, PRIMARY KEY (a, b));
-         INSERT INTO p SELECT i / 1000, i % 1000 FROM generate_series(0, 499999) i;
-         CREATE TABLE l (a INT, b INT);
-         INSERT INTO l SELECT i % 500, i * 7 % 1000 FROM generate_series(1, 110000) i",
-    );
-    let want = q(
-        &mut s,
-        "SELECT count(DISTINCT (i % 500) * 1000 + i * 7 % 1000) FROM generate_series(1, 110000) i",
-    );
-    let sql = "UPDATE p SET a = p.a FROM l WHERE p.a = l.a AND p.b = l.b";
-    assert_eq!(
-        s.execute_sql(sql).unwrap()[0].rows_affected.to_string(),
-        want
-    );
-}

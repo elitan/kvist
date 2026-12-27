@@ -27,7 +27,7 @@ pub(crate) const SCANNED_ROWS_PER_LOOKUP: u64 = 4;
 pub(crate) const FEW_LOOKUPS: u64 = 16;
 /// Limit for combinations of several values of one column with several of another, for the memory
 /// they take. One value does not add any, however long the other list is, nor do known rows.
-const MAX_COMBINATIONS: usize = 100_000;
+pub(crate) const MAX_COMBINATIONS: usize = 100_000;
 /// Usually, no more pending writes than this are counted in a range.
 pub(crate) const FEW_PENDING_WRITES: usize = 256;
 

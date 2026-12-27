@@ -6,7 +6,7 @@ use super::known_keys::OtherRows;
 use super::select::{column_of, for_each_child};
 use super::*;
 use crate::key_filter::KeyColumn;
-use crate::key_lookup::{KnownRows, has_one_key, is_in_lookup_key};
+use crate::key_lookup::{KnownRows, has_one_key};
 use crate::parser::may_be_named;
 
 /// Can equal values of these types be compared by key? Others may need a conversion first.
@@ -452,6 +452,9 @@ impl Session {
                 condition = and(condition, c.clone());
             }
         }
+        // Collecting them and planning with them takes about as long as the lookups, and all of that
+        // runs on one core.
+        let max_rows = (max_values / 4).max(FEW_LOOKUPS);
         let mut known_rows = Vec::new();
         for (t, (_, types, rows)) in left.iter().chain(&right.computed).enumerate() {
             let equal: Vec<(usize, usize)> = (right.pairs.iter())
@@ -463,7 +466,7 @@ impl Session {
                 rows,
                 equal: &equal,
             };
-            let known = self.known_values((table, right.qual), &others, max_values)?;
+            let known = self.known_values((table, right.qual), &others, max_values, max_rows)?;
             condition = known.lists.into_iter().fold(condition, and);
             known_rows.extend(known.rows);
         }
