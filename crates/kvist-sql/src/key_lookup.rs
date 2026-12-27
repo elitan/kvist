@@ -18,7 +18,7 @@ use crate::planner::{Planning, ScanPlan, extract_col_for_scan, is_const_or_param
 use crate::types::{DataType, Value, encode_sort_key};
 
 /// Finding a row by its key costs about as much as reading this many rows of a scan.
-const SCANNED_ROWS_PER_LOOKUP: u64 = 4;
+pub(crate) const SCANNED_ROWS_PER_LOOKUP: u64 = 4;
 /// Up to this cost, lookups are not compared with a scan. They also let a transaction or a live
 /// query depend on fewer rows.
 pub(crate) const FEW_LOOKUPS: u64 = 16;
@@ -509,15 +509,20 @@ enum Equal {
 
 /// Do equal values of a column of this type have the same key, apart from zero and NaN?
 pub(crate) fn has_one_key_per_value(dt: &DataType) -> bool {
-    !matches!(
-        dt,
+    match dt {
         DataType::Interval
-            | DataType::Jsonb
-            | DataType::Vector(_)
-            | DataType::TsVector
-            | DataType::TsQuery
-            | DataType::Array(_)
-    )
+        | DataType::Jsonb
+        | DataType::Vector(_)
+        | DataType::TsVector
+        | DataType::TsQuery
+        | DataType::Array(_) => false,
+        // The fields of a `record` are not known.
+        DataType::Composite(row) => {
+            let mut fields = row.fields().iter();
+            !row.is_record() && fields.all(|f| has_one_key_per_value(&f.data_type))
+        }
+        _ => true,
+    }
 }
 
 /// Which values of a column of type `dt` does [`Value::cmp_sql`] call equal to `v`?

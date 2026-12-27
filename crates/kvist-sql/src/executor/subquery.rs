@@ -342,6 +342,51 @@ impl Session {
         Ok(qr)
     }
 
+    /// The result of a subquery that is the same for all rows, before it is known if a row needs it.
+    /// `None` if it is not the same, or if running it for nothing could be noticed.
+    pub(super) fn run_subquery_early(
+        &self,
+        sq: &Query,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Option<Arc<QueryResult>>> {
+        let (state, known) = self.subquery_state(sq, ctes)?;
+        if known.is_some() || !state.ignores_row {
+            return Ok(known);
+        }
+        if !self.is_read_only_with_views(sq)? {
+            return Ok(None);
+        }
+        match self.exec_subquery(sq, &RowEnv::empty(params, &self.branch), ctes) {
+            Ok(result) => Ok(Some(result)),
+            // The first row that needs it reports this.
+            Err(e) => self.if_retry_may_help(e).map(|()| None),
+        }
+    }
+
+    /// [`Statement::is_read_only`] for a query and the views that it reads.
+    fn is_read_only_with_views(&self, query: &Query) -> SqlResult<bool> {
+        let mut seen = HashSet::new();
+        let mut queries = vec![query.clone()];
+        while let Some(query) = queries.pop() {
+            for (schema, name, as_of) in query.table_names() {
+                // It could have been a view then.
+                if as_of {
+                    return Ok(false);
+                }
+                if let Some(view) = self.find_view(schema.as_deref(), &name)?
+                    && seen.insert((view.schema, view.name))
+                {
+                    queries.push(view.query);
+                }
+            }
+            if !Statement::Query(query).is_read_only() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// First column of a subquery's rows.
     pub(super) fn exec_array_subquery(
         &self,
