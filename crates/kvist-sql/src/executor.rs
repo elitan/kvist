@@ -72,6 +72,7 @@ mod deferrable_tests;
 #[cfg(test)]
 mod dependent_tests;
 mod describe;
+mod ends;
 mod enums;
 mod exists;
 mod extensions;
@@ -5977,9 +5978,17 @@ impl Session {
         let where_clause = (where_clause.as_deref())
             .map(|c| self.condition_for_indexes((&schema, &qual), c, params));
         let filter = where_clause.as_deref();
-        let Some(source) = self.plan_agg_source(&schema, alias.as_deref(), filter, params)? else {
-            return Ok(None);
+        let source = self.plan_agg_source(&schema, alias.as_deref(), filter, params)?;
+        let ends = match group_by.is_empty() {
+            true => {
+                let table = (&*schema, alias.as_deref());
+                self.plan_ends(table, filter, &agg_exprs, source.as_ref())?
+            }
+            false => None,
         };
+        if source.is_none() && ends.is_none() {
+            return Ok(None);
+        }
         let where_c = match where_clause.as_deref() {
             Some(wc) => {
                 let Some(c) = compile_expr(wc, &col_bindings, params) else {
@@ -6037,6 +6046,7 @@ impl Session {
             col_bindings,
             col_types,
             source,
+            ends,
             agg_exprs,
             where_c,
             group_c,
@@ -6125,14 +6135,14 @@ impl Session {
     /// what `row` returns.
     fn fold_agg_source<Acc: Send>(
         &self,
-        agg: &StreamingAgg<'_>,
+        (agg, source): (&StreamingAgg<'_>, &AggSource),
         params: &[Value],
         init: impl Fn() -> Acc + Sync,
         row: impl Fn(&mut Acc) -> &mut Vec<Value> + Sync,
         fold: impl Fn(&mut Acc) -> SqlResult<()> + Sync,
     ) -> SqlResult<Vec<Acc>> {
         let columns = Columns::new(agg.schema.id, agg.mask.clone());
-        match &agg.source {
+        match source {
             AggSource::Scan(_, keys) => {
                 let decoder = RowDecoder::new(&agg.schema);
                 let max_col = agg.mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
@@ -6167,13 +6177,14 @@ impl Session {
         }
     }
 
+    /// `None` if the general path has to run it after all.
     #[allow(clippy::type_complexity)]
     fn run_streaming_agg(
         &self,
         agg: &StreamingAgg<'_>,
         params: &[Value],
         ctes: &CteMap,
-    ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
+    ) -> SqlResult<Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>> {
         let StreamingAgg {
             schema,
             sel,
@@ -6197,39 +6208,50 @@ impl Session {
                 .collect();
             let where_ref = where_c.as_ref();
             let agg_args_ref = agg_args_c;
-            let partials = self.fold_agg_source(
-                agg,
-                params,
-                || (row_not_loaded(schema.id, num_cols), init_states.clone()),
-                |(scratch, _)| scratch,
-                |(scratch, states)| {
-                    if let Some(wc) = where_ref
-                        && !wc.eval_bool(scratch)?
-                    {
-                        return Ok(());
-                    }
-                    for (st, ac) in states.iter_mut().zip(agg_args_ref.iter()) {
-                        match ac {
-                            None => st.update(&Value::Int64(1))?,
-                            Some(ce) => {
-                                if let Some(n) = ce.eval_i64(scratch) {
-                                    st.update(&Value::Int64(n))?;
-                                } else {
-                                    let v = ce.eval_val(scratch)?;
-                                    st.update(&v)?;
+            let at_ends = match &agg.ends {
+                Some(ends) => self.read_ends(ends, schema, params, init_states.clone())?,
+                None => None,
+            };
+            let states = match (at_ends, &agg.source) {
+                (Some(states), _) => states,
+                (None, None) => return Ok(None),
+                (None, Some(source)) => {
+                    let partials = self.fold_agg_source(
+                        (agg, source),
+                        params,
+                        || (row_not_loaded(schema.id, num_cols), init_states.clone()),
+                        |(scratch, _)| scratch,
+                        |(scratch, states)| {
+                            if let Some(wc) = where_ref
+                                && !wc.eval_bool(scratch)?
+                            {
+                                return Ok(());
+                            }
+                            for (st, ac) in states.iter_mut().zip(agg_args_ref.iter()) {
+                                match ac {
+                                    None => st.update(&Value::Int64(1))?,
+                                    Some(ce) => {
+                                        if let Some(n) = ce.eval_i64(scratch) {
+                                            st.update(&Value::Int64(n))?;
+                                        } else {
+                                            let v = ce.eval_val(scratch)?;
+                                            st.update(&v)?;
+                                        }
+                                    }
                                 }
                             }
+                            Ok(())
+                        },
+                    )?;
+                    let mut states = init_states;
+                    for (_, p_states) in partials {
+                        for (dst, src) in states.iter_mut().zip(p_states) {
+                            dst.merge(src)?;
                         }
                     }
-                    Ok(())
-                },
-            )?;
-            let mut states = init_states;
-            for (_, p_states) in partials {
-                for (dst, src) in states.iter_mut().zip(p_states) {
-                    dst.merge(src)?;
+                    states
                 }
-            }
+            };
 
             let agg_results: Vec<Value> = states
                 .into_iter()
@@ -6258,9 +6280,12 @@ impl Session {
             }
             let cols = self.select_columns(&sel.projection, col_bindings, col_types, ctes);
             let mut rows = vec![proj_row];
-            return Ok((settle_types(cols, &mut rows), rows));
+            return Ok(Some((settle_types(cols, &mut rows), rows)));
         }
 
+        let Some(source) = &agg.source else {
+            return Ok(None);
+        };
         // Parallel Multi-Core GROUP BY streaming path (TPC-H Q1!):
         // Each core maintains its own zero-alloc small-group table (<=32 groups) or HashMap, then merges!
         struct LocalGroupAcc {
@@ -6281,7 +6306,7 @@ impl Session {
         let agg_args_ref = agg_args_c;
 
         let partial_accs = self.fold_agg_source(
-            agg,
+            (agg, source),
             params,
             || LocalGroupAcc {
                 scratch: row_not_loaded(schema.id, num_cols),
@@ -6444,7 +6469,7 @@ impl Session {
         }
         let cols = self.select_columns(&sel.projection, col_bindings, col_types, ctes);
         let final_cols = settle_types(cols, &mut out_rows);
-        Ok((final_cols, out_rows))
+        Ok(Some((final_cols, out_rows)))
     }
 
     /// Streaming zero-copy table scan with pushed-down `CompiledExpr` WHERE predicates!
@@ -6555,8 +6580,9 @@ impl Session {
         let outer = self.outer();
         if outer_aggs.is_empty()
             && let Some(agg) = self.plan_streaming_agg(sel, params, ctes)?
+            && let Some(res) = self.run_streaming_agg(&agg, params, ctes)?
         {
-            return self.run_streaming_agg(&agg, params, ctes);
+            return Ok(res);
         }
 
         // Split WHERE into AND-conjuncts so single-table filters push down BEFORE Hash Joins!
@@ -9664,9 +9690,16 @@ impl Session {
                     aggregate: &|sel| {
                         // Not if it would fail.
                         let agg = self.plan_streaming_agg(sel, params, &CteMap::new());
-                        Ok(agg.ok().flatten().map(|agg| match agg.source {
-                            AggSource::Scan(plan, _) | AggSource::Lookup(plan, _) => plan,
-                        }))
+                        Ok(
+                            (agg.ok().flatten()).and_then(|agg| match (agg.ends, agg.source) {
+                                (Some(ends), _) => Some(ends.describe()),
+                                (
+                                    _,
+                                    Some(AggSource::Scan(plan, _) | AggSource::Lookup(plan, _)),
+                                ) => Some(plan.describe()),
+                                (None, None) => None,
+                            }),
+                        )
                     },
                 };
                 let env = RowEnv::empty(params, &self.branch);
@@ -9717,7 +9750,10 @@ struct StreamingAgg<'a> {
     sel: Cow<'a, SelectStmt>,
     col_bindings: Vec<(Option<String>, String)>,
     col_types: Vec<DataType>,
-    source: AggSource,
+    /// `None` if the general path should read them.
+    source: Option<AggSource>,
+    /// What to try first.
+    ends: Option<ends::Ends>,
     agg_exprs: Vec<Expr>,
     where_c: Option<CompiledExpr>,
     group_c: Vec<CompiledExpr>,

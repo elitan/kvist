@@ -291,3 +291,192 @@ fn parts_of_a_table_have_the_same_aggregates_as_in_a_scan() {
         compare(&mut s, &mut rng, 15, "at an older commit");
     }
 }
+
+/// Like [`tables`], with more indexes, NULLs at both ends, and large groups of equal values.
+fn tables_with_ends(st: &KvistStore, rows: u64) -> Session {
+    let mut s = tables(st, "INT", rows);
+    run(
+        &mut s,
+        "CREATE INDEX x_ad ON x (a, d); CREATE INDEX x_bf ON x (b, f); CREATE INDEX x_text ON x (t);
+         INSERT INTO x VALUES (-1, 5, NULL, 'NaN', '1999-01-01', 'zz', NULL);
+         INSERT INTO y VALUES (-1, 5, NULL, 'NaN', '1999-01-01', 'zz', NULL)",
+    );
+    s
+}
+
+#[test]
+fn the_lowest_and_highest_values_are_at_the_ends_of_an_index() {
+    let st = store();
+    let mut s = tables_with_ends(&st, 20_000);
+    for (sql, plan) in [
+        (
+            "SELECT max(id) FROM x",
+            "PRIMARY KEY (LIMIT pushdown=1, backward)",
+        ),
+        ("SELECT min(id), max(id), min(b) FROM x", "x using x_b"),
+        ("SELECT COALESCE(max(id), 0) + 1 FROM x", "PRIMARY KEY"),
+        ("SELECT max(b), min(b) FROM x", "x using x_b"),
+        ("SELECT max(f), min(f) FROM x", "x using x_f"),
+        ("SELECT max(DISTINCT d) FROM x AS o", "x using x_d"),
+        ("SELECT max(t) FROM x", "x using x_text"),
+        ("SELECT max(d) FROM x WHERE a = 5", "x using x_ad"),
+        (
+            "SELECT min(d) FROM x WHERE a = 5 AND d > '2001-01-01'",
+            "x using x_ad",
+        ),
+        ("SELECT max(id) FROM x WHERE a = 5", "x using x_a"),
+        ("SELECT max(id) FROM x WHERE id < 700.5", "PRIMARY KEY"),
+        ("SELECT max(f) FROM x WHERE b = 2", "x using x_bf"),
+        ("SELECT max(d) FROM x WHERE a = 99999", "x using x_ad"),
+        ("SELECT max(b) FROM x WHERE b > 77", "x using x_b"),
+        ("SELECT min(a) FROM x WHERE a > 5 AND a > 70", "x using x_a"),
+    ] {
+        let want = rows(&mut s, &sql.replace(" x", " y"));
+        for start in ["BEGIN", "BEGIN ISOLATION LEVEL SERIALIZABLE", "SELECT 1"] {
+            run(&mut s, start);
+            let explained = rows(&mut s, &format!("EXPLAIN {sql}"));
+            assert!(explained.contains(plan), "{sql}\n{explained}");
+            assert_eq!(rows(&mut s, sql), want, "{sql}");
+            let read = pages(&st, &mut s, sql);
+            assert!(read < 40, "{sql}: {read} pages after {start}");
+            run(&mut s, "COMMIT");
+        }
+    }
+    // Finding the few rows is better than looking through many for the first one.
+    for (sql, plan) in [
+        ("SELECT max(d) FROM x WHERE id = 7 AND b = 1", "PkLookup"),
+        (
+            "SELECT max(f) FROM x WHERE a = 5",
+            "IndexScan on x using x_a",
+        ),
+        ("SELECT max(id), count(*) FROM x", "SeqScan"),
+        ("SELECT max(id) FROM x GROUP BY b", "SeqScan"),
+        ("SELECT max(id + 1) FROM x", "SeqScan"),
+        ("SELECT max(id) FROM x WHERE random() < 2", "SeqScan"),
+        ("SELECT max(f) FROM x WHERE b IS NULL AND b = 1", "x using"),
+    ] {
+        let explained = rows(&mut s, &format!("EXPLAIN {sql}"));
+        assert!(explained.contains(plan), "{sql}\n{explained}");
+        let mut got: Vec<String> = rows(&mut s, sql).lines().map(String::from).collect();
+        let mut want: Vec<String> = (rows(&mut s, &sql.replace(" x", " y")).lines())
+            .map(String::from)
+            .collect();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want, "{sql}");
+    }
+    // One row is read, whether by its key or by an index that also has the key.
+    for start in ["BEGIN", "SELECT 1"] {
+        run(&mut s, start);
+        let read = pages(&st, &mut s, "SELECT max(d) FROM x WHERE id = 7 AND b = 1");
+        assert!(read < 40, "{read} pages after {start}");
+        run(&mut s, "COMMIT");
+    }
+    // Nothing matches, and nothing is there.
+    run(&mut s, "CREATE TABLE nobody (id INT PRIMARY KEY)");
+    assert_eq!(rows(&mut s, "SELECT max(id), min(id) FROM nobody"), "~|~");
+    // A label comes where its type has it, not by its name.
+    run(
+        &mut s,
+        "CREATE TYPE size AS ENUM ('small', 'medium', 'large');
+         CREATE TABLE shirts (id INT PRIMARY KEY, size size); CREATE INDEX ON shirts (size);
+         INSERT INTO shirts VALUES (1, 'large'), (2, 'small'), (3, 'medium')",
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT max(size), min(size) FROM shirts"),
+        "large|small"
+    );
+}
+
+#[test]
+fn random_ends_are_those_of_a_scan() {
+    let mut rng = Rng(0xD1CE);
+    let compare = |s: &mut Session, rng: &mut Rng, times: usize, state: &str| {
+        for _ in 0..times {
+            let column = |rng: &mut Rng| rng.pick(&["id", "a", "b", "f", "d", "t"]);
+            let (one, other) = (column(rng), column(rng));
+            let select = match rng.below(3) {
+                0 => format!("min({one})"),
+                1 => format!("max({one})"),
+                _ => format!("max({one}), min({other})"),
+            };
+            let mut filter = match rng.below(4) {
+                0 => String::new(),
+                1 => format!("WHERE a = {}", rng.below(2600)),
+                _ => format!("WHERE {}", condition(rng)),
+            };
+            if !filter.is_empty() && rng.below(2) == 0 {
+                filter = format!("{filter} AND {}", condition(rng));
+            }
+            let [x, y] = ["x", "y"].map(|t| format!("SELECT {select} FROM {t} {filter}"));
+            assert_eq!(rows(s, &x), rows(s, &y), "{state}: {x}");
+        }
+    };
+    let st = store();
+    let mut s = tables_with_ends(&st, ROWS);
+    compare(&mut s, &mut rng, 150, "alone");
+    let then = s.active_commit_id().unwrap().0;
+    for level in ["READ COMMITTED", "SERIALIZABLE"] {
+        run(&mut s, &format!("BEGIN ISOLATION LEVEL {level}"));
+        for t in ["x", "y"] {
+            run(
+                &mut s,
+                &format!(
+                    "DELETE FROM {t} WHERE id > {ROWS} - 40 OR id < 30 OR d > '2033-01-01';
+                     UPDATE {t} SET a = 9999, b = NULL, f = -7 WHERE id % 101 = 0;
+                     SAVEPOINT a; DELETE FROM {t} WHERE a > 2000; ROLLBACK TO a;
+                     INSERT INTO {t} SELECT 100000 + i, 5, 7, 1e9, '2050-01-02', '', NULL
+                         FROM generate_series(0, 30) i"
+                ),
+            );
+        }
+        compare(&mut s, &mut rng, 60, level);
+        run(&mut s, "ROLLBACK");
+    }
+    for t in ["x", "y"] {
+        run(
+            &mut s,
+            &format!("DELETE FROM {t} WHERE id % 3 = 1 OR id > 4000"),
+        );
+    }
+    compare(&mut s, &mut rng, 60, "after a commit");
+    run(&mut s, &format!("SET kvist.as_of_commit = '{then}'"));
+    compare(&mut s, &mut rng, 60, "at an older commit");
+}
+
+/// Two transactions that each take the next number must not both commit.
+#[test]
+fn a_new_highest_value_is_a_conflict() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, org INT NOT NULL, n INT); CREATE INDEX ON t (org, n);
+         INSERT INTO t SELECT i, i % 3, i FROM generate_series(1, 300) i;
+         CREATE TABLE log (id INT)",
+    );
+    for (sql, row, conflict) in [
+        ("SELECT max(id) FROM t", "(999, 1, 1)", true),
+        ("SELECT max(id) FROM t", "(-5, 1, 1)", false),
+        ("SELECT min(id) FROM t", "(-5, 1, 1)", true),
+        ("SELECT max(n) FROM t WHERE org = 2", "(999, 2, 999)", true),
+        ("SELECT max(n) FROM t WHERE org = 2", "(999, 1, 999)", false),
+        ("SELECT max(n) FROM t WHERE org = 77", "(999, 77, 1)", true),
+        (
+            "SELECT min(n) FROM t WHERE org = 2 AND n > 400",
+            "(999, 2, 500)",
+            true,
+        ),
+    ] {
+        let mut other = sess(&st);
+        run(
+            &mut s,
+            &format!("BEGIN ISOLATION LEVEL SERIALIZABLE; {sql}"),
+        );
+        run(&mut s, "INSERT INTO log VALUES (1)");
+        run(&mut other, &format!("INSERT INTO t VALUES {row}"));
+        let want = if conflict { "40001" } else { "ok" };
+        assert_eq!(common::code(&mut s, "COMMIT"), want, "{sql} and {row}");
+        run(&mut other, "DELETE FROM t WHERE id = 999 OR id < 0");
+    }
+}

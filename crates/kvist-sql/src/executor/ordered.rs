@@ -57,6 +57,8 @@ pub(crate) struct OrderedScan {
     split_nulls: bool,
     /// Reads nothing that the scan it replaces would not read.
     within_base: bool,
+    /// How many rows it may read for nothing, if that is not up to [`max_waste`].
+    waste: Option<usize>,
     /// How another index finds the rows, which is better if they are few. It also depends on fewer
     /// rows that others may change.
     pub(super) other: Option<Other>,
@@ -78,6 +80,39 @@ impl OrderedScan {
     fn has_range(&self) -> bool {
         let bounds = (&self.low, &self.high);
         !matches!(bounds, (BoundExpr::Unbounded, BoundExpr::Unbounded)) || !self.ors.is_empty()
+    }
+
+    /// Any of the rows that come first will do. Gives up after `max_waste` rows that do not match.
+    pub(super) fn for_any_first_row(self, max_waste: usize) -> Self {
+        Self {
+            limit: 1,
+            // No need to know the others that tie with it.
+            whole_groups: false,
+            unique: true,
+            // A row that the condition fails for is left to the other plan.
+            within_base: false,
+            waste: Some(max_waste),
+            other: None,
+            ..self
+        }
+    }
+
+    /// Do all rows that it reads meet `filter`? If unsure, no.
+    pub(super) fn covers(&self, filter: &Expr, schema: &TableSchema, alias: Option<&str>) -> bool {
+        let (known, rest) = self.key.split_at(self.eq.len());
+        let is_in = |name: &str, columns: &[usize]| {
+            (schema.col_index(name)).is_some_and(|column| columns.contains(&column))
+        };
+        let mut conjuncts = Vec::new();
+        split_and_conjuncts(filter, &mut conjuncts);
+        conjuncts.into_iter().all(|e| {
+            let (mut eq, mut range) = (Vec::new(), Vec::new());
+            collect_predicates(e, schema, alias, &mut eq, &mut range, &mut Vec::new());
+            let next = rest.get(..1).unwrap_or_default();
+            !(eq.is_empty() && range.is_empty())
+                && eq.iter().all(|(name, _)| is_in(name, known))
+                && range.iter().all(|(name, ..)| is_in(name, next))
+        })
     }
 
     pub(crate) fn describe(&self) -> String {
@@ -467,6 +502,7 @@ pub(crate) fn plan_ordered_scan(
             desc: false,
             split_nulls: false,
             within_base: true,
+            waste: None,
             other: None,
         }
     };
@@ -800,6 +836,9 @@ fn max_waste(
     schema: &TableSchema,
     env: &RowEnv<'_>,
 ) -> SqlResult<Option<usize>> {
+    if scan.waste.is_some() {
+        return Ok(scan.waste);
+    }
     if scan.within_base {
         return Ok(Some(usize::MAX));
     }
