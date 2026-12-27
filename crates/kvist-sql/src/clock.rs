@@ -9,7 +9,10 @@ use crate::ast::BinaryOp;
 use crate::error::{SqlError, SqlResult};
 use crate::format::time_text;
 use crate::interval::{MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_SEC, PgInterval};
-use crate::time_zone::abbreviation_offset;
+use crate::time_zone::{
+    abbreviation_offset, offset_text, offset_today, session_abbreviation_offset,
+    session_offset_of_local,
+};
 use crate::types::{DataType, Value, parse_datetime};
 
 /// A `timetz`. As in PostgreSQL, two of them are only equal if they also have the same offset.
@@ -24,6 +27,14 @@ pub struct PgTimeTz {
 impl PgTimeTz {
     pub const fn utc(micros: i64) -> Self {
         Self { micros, offset: 0 }
+    }
+
+    /// The time for the clocks of the session today.
+    pub(crate) fn of_today(micros: i64) -> Self {
+        Self {
+            micros,
+            offset: offset_today() as i32,
+        }
     }
 
     /// The time in UTC. It can be before midnight, or after the end of the day.
@@ -46,16 +57,7 @@ impl PgTimeTz {
     }
 
     pub fn to_pg_text(self) -> String {
-        let sign = if self.offset < 0 { '-' } else { '+' };
-        let secs = self.offset.unsigned_abs();
-        let mut out = format!("{}{sign}{:02}", time_text(self.micros), secs / 3600);
-        if !secs.is_multiple_of(3600) {
-            out.push_str(&format!(":{:02}", secs / 60 % 60));
-        }
-        if !secs.is_multiple_of(60) {
-            out.push_str(&format!(":{:02}", secs % 60));
-        }
-        out
+        time_text(self.micros) + &offset_text(self.offset.into())
     }
 
     /// The time, and then the offset in seconds to the west.
@@ -181,9 +183,13 @@ fn micros(h: i64, m: i64, sec: i64, frac: i64) -> Result<i64, Problem> {
     Ok(((h * 60 + m) * 60 + sec) * MICROS_PER_SEC + frac)
 }
 
-/// Seconds east of UTC of `+02`, `+0230`, `+02:30`, `+02:30:15` or an abbreviation like `PST`.
-pub(crate) fn zone_offset(zone: &str) -> Result<i64, Problem> {
-    if let Some(offset) = abbreviation_offset(zone) {
+/// Seconds east of UTC of `+02`, `+0230`, `+02:30`, `+02:30:15` or an abbreviation like `PST`, when
+/// clocks show `local`.
+pub(crate) fn zone_offset(zone: &str, local: i64) -> Result<i64, Problem> {
+    if zone.starts_with(|c: char| c.is_ascii_alphabetic())
+        && let Some(offset) =
+            session_abbreviation_offset(zone, local).or_else(|| abbreviation_offset(zone))
+    {
         return Ok(offset);
     }
     let (sign, t) = match zone.split_at_checked(1) {
@@ -219,7 +225,7 @@ pub fn parse_time(s: &str) -> SqlResult<i64> {
     Ok(parse(s, "time")?.micros)
 }
 
-/// Parse a `timetz`. Without an offset it is in UTC.
+/// Parse a `timetz`. Without an offset it is in the time zone of the session.
 pub fn parse_timetz(s: &str) -> SqlResult<PgTimeTz> {
     parse(s, "time with time zone")
 }
@@ -244,7 +250,10 @@ fn parse(s: &str, ty: &str) -> SqlResult<PgTimeTz> {
         }
         return Ok(PgTimeTz {
             micros,
-            offset: (parsed.offset / MICROS_PER_SEC) as i32,
+            offset: match parsed.offset {
+                Some(offset) => (offset / MICROS_PER_SEC) as i32,
+                None => session_offset_of_local(parsed.local) as i32,
+            },
         });
     }
     parse_alone(t).map_err(|problem| problem.of(s, ty))
@@ -275,8 +284,8 @@ fn parse_alone(t: &str) -> Result<PgTimeTz, Problem> {
         return Err(Problem::Range);
     }
     let offset = match rest {
-        "" => 0,
-        zone => zone_offset(zone)? as i32,
+        "" => offset_today() as i32,
+        zone => zone_offset(zone, crate::eval::effective_now_us())? as i32,
     };
     Ok(PgTimeTz { micros, offset })
 }

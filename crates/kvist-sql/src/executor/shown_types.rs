@@ -68,6 +68,7 @@ impl Session {
     /// The columns that a statement returns, without running it. `params` has the types of its
     /// parameters.
     pub fn describe(&self, stmt: &Statement, params: &[Option<DataType>]) -> Vec<ColumnInfo> {
+        let _zone_guard = self.use_time_zone();
         let mut columns = self.columns_of(stmt, params);
         self.name_types(stmt, params, &mut columns);
         columns

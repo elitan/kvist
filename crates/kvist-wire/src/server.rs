@@ -19,6 +19,7 @@ use kvist_sql::catalog::{
 };
 use kvist_sql::copy::write_record;
 use kvist_sql::extensions::PREFIX_CAT_EXTENSION;
+use kvist_sql::time_zone::{SessionZone, use_zone};
 use kvist_sql::types::{check_int_range, decode_row_into_mask, decode_row_single, encode_value};
 use kvist_sql::{
     ChannelAction, ClientWait, ColumnInfo, CompiledFor, DataType, Interrupt, PkUpdate, QueryResult,
@@ -871,6 +872,7 @@ impl PkSelectPlan {
         };
         let key = encode_row_key_i64_stack(self.table_id, pk);
         let ver = self.scope.catalog_ver;
+        let _zone_guard = session.use_time_zone();
         let found = if let [col] = self.proj_cols[..] {
             let Some(row) = session.fast_read(&key, ver, |raw| decode_row_single(raw, col))? else {
                 return Ok(None);
@@ -963,7 +965,10 @@ impl KeylessInsertPlan {
                     _ => return Ok(None),
                 },
                 InsertCol::Now { zoned: true } => Value::Timestamp(now),
-                InsertCol::Now { zoned: false } => Value::LocalTimestamp(now),
+                InsertCol::Now { zoned: false } => {
+                    let _zone_guard = session.use_time_zone();
+                    Value::Timestamp(now).cast_to(&DataType::Timestamp)?
+                }
                 InsertCol::Null => Value::Null,
             };
             encode_value(&val, &mut row);
@@ -1055,6 +1060,7 @@ fn run_encodable_write(
         check_columns(&qr.columns)?;
         formats.iter().try_for_each(|&f| check_format(f))?;
         let cols = encoded_columns(session, ps, told, qr.columns.clone(), formats);
+        let _zone_guard = session.use_time_zone();
         qr.rows.iter().try_for_each(|row| {
             row_buf.clear();
             write_data_row(&mut row_buf, row, &cols, formats)
@@ -1420,7 +1426,8 @@ impl Portal {
         loop {
             let left = rows.len();
             let n = if max == 0 { left } else { left.min(max - sent) };
-            (link.write_rows(rows.by_ref().take(n), cols, &self.result_formats)).await?;
+            let zone = session.time_zone();
+            (link.write_rows(rows.by_ref().take(n), cols, &self.result_formats, zone)).await?;
             sent += n;
             if max > 0 && sent == max {
                 break;
@@ -2223,19 +2230,36 @@ impl Link {
         }
     }
 
+    /// Write rows as they are in `zone`.
     async fn write_rows(
         &mut self,
-        rows: impl Iterator<Item = Vec<Value>>,
+        mut rows: impl Iterator<Item = Vec<Value>>,
         cols: &[ColumnInfo],
         formats: &[i16],
+        zone: Option<Arc<SessionZone>>,
     ) -> Result<(), Stop> {
+        while !self.write_some_rows(&mut rows, cols, formats, zone.clone())? {
+            self.flush_chunk().await?;
+        }
+        Ok(())
+    }
+
+    /// Write rows until there are enough to send. Returns whether those were all.
+    fn write_some_rows(
+        &mut self,
+        rows: &mut impl Iterator<Item = Vec<Value>>,
+        cols: &[ColumnInfo],
+        formats: &[i16],
+        zone: Option<Arc<SessionZone>>,
+    ) -> SqlResult<bool> {
+        let _zone_guard = use_zone(zone);
         for row in rows {
             write_data_row(&mut self.out, &row, cols, formats)?;
             if self.out.len() > MAX_BUFFERED_ANSWERS {
-                self.flush_chunk().await?;
+                return Ok(false);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Read more rows of a large result once the client has taken those before, `sent` so far.
@@ -2433,6 +2457,7 @@ fn bind(
         )));
     }
     check_can_run(session, &ps.stmt)?;
+    let _zone_guard = session.use_time_zone();
     if portals.contains_key(portal_name) {
         return Err(SqlError::Pg {
             code: "42P03",
@@ -3107,7 +3132,9 @@ impl Connection {
         }
         let mut sent = qr.rows.len();
         let rows = qr.rows.into_iter();
-        self.link.write_rows(rows, &qr.columns, &[0]).await?;
+        let zone = self.session.time_zone();
+        let columns = &qr.columns;
+        (self.link.write_rows(rows, columns, &[0], zone.clone())).await?;
         let Some((mut stream, running)) = rest else {
             return Ok(qr.command_tag.into());
         };
@@ -3116,7 +3143,10 @@ impl Connection {
                 .next_part(&mut self.session, Some(&running), &mut stream, sent)
                 .await?;
             sent += part.len();
-            (self.link.write_rows(part.into_iter(), &qr.columns, &[0])).await?;
+            (self
+                .link
+                .write_rows(part.into_iter(), columns, &[0], zone.clone()))
+            .await?;
         }
         Ok(format!("SELECT {sent}").into())
     }
@@ -3536,7 +3566,10 @@ impl Connection {
                     v => Some(Cow::Owned(v.to_column_text(&c.data_type).into_bytes())),
                 });
                 line.clear();
-                write_record(&mut line, &copy.format, fields, |i| forced[i]);
+                {
+                    let _zone_guard = self.session.use_time_zone();
+                    write_record(&mut line, &copy.format, fields, |i| forced[i]);
+                }
                 write_copy_data(&mut self.link.out, &line);
                 sent += 1;
                 if self.link.out.len() > MAX_BUFFERED_ANSWERS {

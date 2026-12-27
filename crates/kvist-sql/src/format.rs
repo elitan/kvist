@@ -110,9 +110,14 @@ pub fn timestamp_text(us: i64, zone: &str) -> String {
     if let Some(positive) = infinity_of_micros(us) {
         return infinity_text(positive).into();
     }
-    let (date, era) = date_parts(us.div_euclid(MICROS_PER_DAY));
-    let time = time_text(us.rem_euclid(MICROS_PER_DAY));
-    format!("{date} {time}{zone}{era}")
+    let (days, time) = (us.div_euclid(MICROS_PER_DAY), us.rem_euclid(MICROS_PER_DAY));
+    clock_text_of((days, time), zone)
+}
+
+/// A day, as days since 1970, and a time of that day.
+pub(crate) fn clock_text_of((days, time): (i64, i64), zone: &str) -> String {
+    let (date, era) = date_parts(days);
+    format!("{date} {}{zone}{era}", time_text(time))
 }
 
 /// A time of day, from microseconds since midnight.

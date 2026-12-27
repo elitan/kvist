@@ -8,6 +8,7 @@ use std::cell::RefCell;
 
 use crate::ast::{BinaryOp, Expr, Query, UnaryOp};
 use crate::builtins::is_builtin;
+use crate::catalog::TableSchema;
 use crate::composite::{RowField, RowType, composite_type, not_composite, whole_row};
 use crate::error::{SqlError, SqlResult};
 use crate::eval::{OuterRow, RowEnv};
@@ -15,6 +16,7 @@ use crate::executor::{for_each_child, for_each_child_mut};
 use crate::geo::{self, SpatialKind};
 use crate::parser::argument_value;
 use crate::parser::optional_rows::marked;
+use crate::stored_times::note_literal;
 use crate::tsearch::functions::{operator_type, result_type};
 use crate::types::{DataType, ShownType, Value};
 
@@ -620,7 +622,8 @@ fn binary(op: BinaryOp, l: Option<&T>, r: Option<&T>) -> Option<T> {
 /// Element type of `generate_series` with arguments of these types.
 pub(crate) fn series_type(args: &[Option<DataType>]) -> DataType {
     let has = |t: T| args.contains(&Some(t));
-    if has(T::Timestamptz) || has(T::Date) {
+    if has(T::Timestamptz) || has(T::Date) || args.len() > 3 {
+        // With a time zone, it is always this one.
         T::Timestamptz
     } else if has(T::Timestamp) {
         T::Timestamp
@@ -768,6 +771,9 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "transaction_timestamp"
         | "pg_postmaster_start_time" => T::Timestamptz,
         "current_date" => T::Date,
+        "current_time" => T::Timetz,
+        "localtime" => T::Time,
+        "localtimestamp" => T::Timestamp,
         "__kvist_regclass"
         | "__kvist_regclass_oid"
         | "__kvist_regproc"
@@ -797,6 +803,8 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "pg_get_serial_sequence"
         | "pg_tablespace_location" => T::Text,
         "pg_partition_ancestors" => first?,
+        // With a time zone.
+        "date_trunc" if args.len() == 3 => T::Timestamptz,
         "date_trunc" => match args.get(1).cloned().flatten()? {
             T::Date => T::Timestamptz,
             T::Time => T::Interval,
@@ -1076,6 +1084,9 @@ pub(crate) fn static_type(expr: &Expr, env: &TypeEnv<'_>) -> Option<T> {
 /// `expr` stands where a value of type `t` belongs. If it is a parameter without a type, it gets
 /// this one.
 pub(crate) fn expect_type(expr: &Expr, t: Option<T>, env: &TypeEnv<'_>) {
+    if let (Expr::Literal(Value::Text(text)), Some(t)) = (expr, &t) {
+        note_literal(text, t);
+    }
     if let Expr::Param(n) = expr
         && let Some(i) = n.checked_sub(1)
     {
@@ -1484,6 +1495,9 @@ fn literal_to(expr: &mut Expr, to: &Option<T>) -> SqlResult<()> {
     if let (Expr::Literal(v @ Value::Text(_)), Some(to)) = (&*expr, to)
         && *to != T::Text
     {
+        if let Value::Text(text) = v {
+            note_literal(text, to);
+        }
         *expr = Expr::Literal(v.cast_to(&to.without_spatial_modifiers())?);
     }
     Ok(())
@@ -1840,6 +1854,35 @@ pub(crate) fn unresolved_shift(
     static_type(left, &env).map(|t| shift_function(op, &t))
 }
 
+/// Call `f` with the columns of a table, where no functions but built-in ones are known.
+pub(crate) fn in_table<R>(schema: &TableSchema, f: impl FnOnce(&TypeEnv<'_>) -> R) -> R {
+    in_rows(schema, &[&schema.name], f)
+}
+
+/// The same for rows of the table that have these names.
+pub(crate) fn in_rows<R>(
+    schema: &TableSchema,
+    rows: &[&str],
+    f: impl FnOnce(&TypeEnv<'_>) -> R,
+) -> R {
+    let (names, types): (Vec<_>, Vec<_>) = (rows.iter())
+        .flat_map(|row| {
+            (schema.columns.iter())
+                .map(|c| ((Some(row.to_string()), c.name.clone()), c.data_type.clone()))
+        })
+        .unzip();
+    f(&TypeEnv {
+        names: &names,
+        types: &types,
+        outer: &[],
+        parent: None,
+        params: &RefCell::default(),
+        subquery: &|_, _| Vec::new(),
+        functions: &NoFunctions,
+        shown: None,
+    })
+}
+
 /// The type of `NULLIF(a, b)`: that of `a`, after what `=` does to it.
 fn nullif_type(a: &Option<T>, b: &Option<T>) -> Option<T> {
     match (a, b) {
@@ -1859,6 +1902,9 @@ fn convert(expr: &mut Expr, from: &Option<T>, to: &T) {
     // The integer types only differ in what fits.
     let same_value = matches!((from, to), (Some(f), t) if is_int(f) && is_int(t));
     if differs && !same_value {
+        if let Expr::Literal(Value::Text(text)) = expr {
+            note_literal(text, to);
+        }
         wrap(expr, to);
     }
 }

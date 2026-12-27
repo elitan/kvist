@@ -26,6 +26,7 @@ use crate::error::{ErrorFields, SqlError, SqlResult, describe_key};
 use crate::eval::{OuterRow, RowEnv, WasRead, count_volatile_call, eval_expr, pin_now_us};
 use crate::foreign_keys::{ParentChange, check_references};
 use crate::interrupt::{ClientWait, Interrupt, Locker, parse_duration_ms};
+use crate::interval::MICROS_PER_DAY;
 use crate::key_filter::{KeyFilter, KeyProbe};
 use crate::key_lookup::{
     FEW_LOOKUPS, FEW_PENDING_WRITES, KnownRows, estimate_cost, is_rounded, rough_size,
@@ -47,6 +48,7 @@ use crate::planner::{
     gives_text_vector, plan_primary_key_range, plan_table_scan, same_index_expr,
 };
 use crate::plpgsql::{Budget, TriggerEvent};
+use crate::time_zone;
 use crate::trgm;
 use crate::tsearch;
 use crate::types::{
@@ -125,8 +127,8 @@ pub(crate) use constants::is_never_true;
 pub use copy::{CopyIn, CopyOut};
 use derived::Derived;
 use describe::{series_name, settle_types, unnest_names, values_types};
-pub(crate) use enums::enum_call_argument;
 use enums::{EnumType, label_position};
+pub(crate) use enums::{enum_call_argument, row_exprs};
 pub use fast::{CompiledFor, PkUpdate, RowLockWait};
 use first_table::and;
 pub(crate) use functions::definition as function_definition;
@@ -1298,6 +1300,8 @@ pub struct Session {
     stack_start: Cell<usize>,
     /// Another session in the same transaction, for functions that write. See `functions.rs`.
     fork: RefCell<Option<Box<Session>>>,
+    /// The next fork works in UTC. See `with_functions_in_utc`.
+    functions_in_utc: Cell<bool>,
     is_fork: bool,
     notices: Notices,
 }
@@ -1505,6 +1509,7 @@ impl Session {
             functions_cache: RefCell::default(),
             function_budget: RefCell::default(),
             function_may_write: Cell::new(false),
+            functions_in_utc: Cell::new(false),
             stack_start: Cell::new(0),
             fork: RefCell::default(),
             is_fork: false,
@@ -1944,6 +1949,7 @@ impl Session {
     fn run_statement<T>(&mut self, mut f: impl FnMut(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
         self.check_not_aborted()?;
         let _now_guard = pin_now_us(Some(self.now_us()));
+        let _zone_guard = self.use_time_zone();
         let _trgm_guard = trgm::use_session(
             trgm::Limits::from_settings(|n| self.setting(n)),
             self.interrupt.clone(),
@@ -7699,6 +7705,7 @@ impl Session {
                 let sp = self.search_path();
                 let view_opt = find_view_in(&scoped_view, schema.as_deref(), name, &sp)?;
                 if let Some(vs) = view_opt {
+                    let vs = self.with_offsets(vs)?;
                     let depth = self.view_depth.get();
                     // A few levels can fill the stack of a debug build.
                     if depth >= MAX_VIEW_DEPTH || self.check_stack().is_err() {
@@ -8075,6 +8082,7 @@ impl Session {
         };
         let (start, stop) = (start.cast_to(&data_type)?, stop.cast_to(&data_type)?);
         if let (Some(mut cur), Some(end)) = (start.as_timestamp_us(), stop.as_timestamp_us()) {
+            let step_and_zone = step;
             let step = match step.first() {
                 Some(v) => match v.cast_to(&DataType::Interval)? {
                     Value::Interval(iv) => iv,
@@ -8094,12 +8102,19 @@ impl Session {
             if dir == 0 {
                 return Err(zero_step());
             }
+            let _zone = match step_and_zone.get(1) {
+                Some(zone) => Some(time_zone::use_named(zone)?),
+                None => None,
+            };
             while (if dir > 0 { cur <= end } else { cur >= end }) && goes_on(&out)? {
                 out.push(match data_type {
                     DataType::Timestamp => Value::LocalTimestamp(cur),
                     _ => Value::Timestamp(cur),
                 });
-                cur = step.add_to_timestamp_us(cur)?;
+                cur = match data_type {
+                    DataType::Timestamp => step.add_to_timestamp_us(cur)?,
+                    _ => time_zone::add_interval(cur, step)?,
+                };
             }
             return Ok((data_type, out));
         }
@@ -10779,16 +10794,31 @@ pub(crate) fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
         (v, DataType::Int2 | DataType::Int4 | DataType::Oid) => {
             Ok((v.cast_to(&DataType::Int8)?, true))
         }
-        (Value::Timestamp(us) | Value::LocalTimestamp(us), DataType::Date) => {
-            let exact = us.rem_euclid(86_400_000_000) == 0
-                || crate::format::infinity_of_micros(us).is_some();
-            Ok((Value::Timestamp(us).cast_to(dt)?, exact))
+        (Value::Timestamp(us), DataType::Date) => {
+            let (midnight, exact) = time_zone::local_floor(us, MICROS_PER_DAY)?;
+            Ok((Value::LocalTimestamp(midnight).cast_to(dt)?, exact))
         }
-        (Value::Timetz(t), DataType::Time) => Ok(match t.offset {
-            0 => (Value::Time(t.micros), true),
-            // At the same moment, those further east come first.
-            offset => (Value::Time(t.utc_micros() - i64::from(offset > 0)), false),
-        }),
+        (Value::Timestamp(us), DataType::Timestamp) => {
+            let (local, exact) = time_zone::local_floor(us, 1)?;
+            Ok((Value::LocalTimestamp(local), exact))
+        }
+        (Value::LocalTimestamp(us), DataType::Date) => {
+            let exact = us.rem_euclid(MICROS_PER_DAY) == 0
+                || crate::format::infinity_of_micros(us).is_some();
+            Ok((Value::LocalTimestamp(us).cast_to(dt)?, exact))
+        }
+        (Value::Timetz(t), DataType::Time) => {
+            let today = time_zone::offset_today();
+            let offset = i64::from(t.offset);
+            Ok(match offset == today {
+                true => (Value::Time(t.micros), true),
+                // At the same moment, those further east come first.
+                false => {
+                    let local = t.utc_micros() + today * 1_000_000;
+                    (Value::Time(local - i64::from(offset > today)), false)
+                }
+            })
+        }
         // Keep exact host bits when comparing an `inet` against a `cidr` column so index lookups
         // follow PostgreSQL's `network_cmp_internal` total order.
         (Value::Inet(net), DataType::Inet | DataType::Cidr) => Ok((Value::Inet(net), true)),
@@ -11211,7 +11241,12 @@ fn eval_on_row(
         active_branch: "",
         outer: &[],
     };
-    session.eval_table_expr(expr, &env)
+    // Entries must not depend on who writes the row.
+    let eval = || session.eval_table_expr(expr, &env);
+    match !time_zone::is_utc() && functions::has_user_call(expr) {
+        true => session.with_functions_in_utc(eval),
+        false => time_zone::in_utc(eval),
+    }
 }
 
 /// False if a partial index leaves out `row`.
@@ -11239,7 +11274,7 @@ fn eval_index_values(
                 let value = eval_on_row(session, schema, e, row)?;
                 match idx.expression_types.get(i) {
                     // As a lookup converts what it looks for.
-                    Some(Some(t)) => Ok(key_bound(value, t)?.0),
+                    Some(Some(t)) => Ok(time_zone::in_utc(|| key_bound(value, t))?.0),
                     _ => Ok(value),
                 }
             })

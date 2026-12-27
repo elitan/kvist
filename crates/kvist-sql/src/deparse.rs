@@ -521,6 +521,10 @@ fn format_syntax(name: &str, args: &[Expr]) -> Option<String> {
             ))
         }
         ("current_date", []) => Some("CURRENT_DATE".into()),
+        (name @ ("current_time" | "localtime" | "localtimestamp"), decimals) => {
+            let decimals = decimals.first().map(|n| format!("({})", sql(n)));
+            Some(name.to_ascii_uppercase() + &decimals.unwrap_or_default())
+        }
         ("current_user", []) => Some("CURRENT_USER".into()),
         ("position", [text, part]) => Some(format!("POSITION({} IN {})", sql(part), sql(text))),
         ("normalize", [text]) => Some(format!("NORMALIZE({})", sql(text))),

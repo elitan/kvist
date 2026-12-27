@@ -10,6 +10,7 @@ use super::shown_types::ShownTypes;
 use super::*;
 use crate::builtins::is_builtin;
 use crate::parser::reject_calls;
+use crate::stored_times::{is_pinning, pin_times, uses_session_zone};
 use crate::suggest::{Kind, Scopes};
 use crate::types::ShownType;
 use crate::typing::{
@@ -1123,6 +1124,8 @@ impl Describer<'_> {
             SetExpr::Union { left, right, .. }
             | SetExpr::Intersect { left, right, .. }
             | SetExpr::Except { left, right, .. } => {
+                let shared = self.shared_types(body, parent, wanted);
+                let wanted = shared.as_deref().unwrap_or(wanted);
                 self.visit_branch(left, parent, wanted);
                 self.visit_branch(right, parent, wanted);
                 self.visit_result_keys(body, parent, order_by);
@@ -1131,11 +1134,27 @@ impl Describer<'_> {
             SetExpr::Values(rows) => {
                 let none = Relation::default();
                 let env = self.env(&none, parent, &subquery);
+                let shared = self.shared_types(body, parent, wanted);
+                let wanted = shared.as_deref().unwrap_or(wanted);
                 rows.iter().for_each(|r| self.visit_row(r, wanted, &env));
                 self.note_result("*VALUES*", || self.body(body, parent));
                 self.visit_result_keys(body, parent, order_by);
             }
         }
+    }
+
+    /// The types that the strings in `body` get from other rows, for [`pin_times`].
+    fn shared_types(
+        &self,
+        body: &SetExpr,
+        parent: Option<&TypeEnv<'_>>,
+        wanted: &[DataType],
+    ) -> Option<Vec<DataType>> {
+        let is_open = wanted.is_empty() && is_pinning();
+        is_open.then(|| {
+            let types = self.body(body, parent).into_iter();
+            types.map(|(_, t)| t.unwrap_or(DataType::Text)).collect()
+        })
     }
 
     /// Visit one side of a set operation.
@@ -1746,6 +1765,7 @@ impl Session {
         known: &[Option<DataType>],
     ) -> SqlResult<Vec<Option<DataType>>> {
         self.start_stack();
+        let _zone_guard = self.use_time_zone();
         let params = RefCell::new(known.to_vec());
         self.on_own_branch(self.visit_statement(stmt, &params, false))?;
         Ok(params.into_inner())
@@ -1984,8 +2004,9 @@ impl Session {
             }
         }?;
         // Only now `%` between texts differs from the one between numbers.
-        let mut is_immutable =
-            !crate::trgm::uses_limits(&expr) && !crate::time_zone::uses_today(&expr, &env);
+        let mut is_immutable = !crate::trgm::uses_limits(&expr)
+            && !time_zone::uses_today(&expr, &env)
+            && !uses_session_zone(&expr, &env);
         if !matches!(place, TableExpr::Default(_)) {
             let mut returns_set = contains_srf(&expr);
             let found = self.for_each_call(&mut expr, &env, &mut |_, _, function| {
@@ -2035,6 +2056,47 @@ impl Session {
         let subquery = |q: &Query, env: &TypeEnv<'_>| describer.query_types_in(q, env);
         let env = describer.env(relation, None, &subquery);
         resolve_condition(&mut condition.clone(), &env, "WHEN")
+    }
+
+    /// Add the offset to the times in an expression that is stored, for the rows of `relation` or as
+    /// the value of something with a type and a name.
+    pub(super) fn pin_times(
+        &self,
+        expr: &mut Expr,
+        relation: &Relation,
+        assigned: Option<(&DataType, &str)>,
+    ) -> SqlResult<()> {
+        let describer = Describer::new(self, None);
+        let subquery = |q: &Query, env: &TypeEnv<'_>| describer.query_types_in(q, env);
+        let env = describer.env(relation, None, &subquery);
+        // Whether it can be resolved is checked elsewhere.
+        pin_times(expr, |marked| {
+            // This knows the arguments of functions.
+            describer.visit(marked, &env);
+            match assigned {
+                Some((ty, name)) => drop(resolve_assigned(marked, &env, ty, name)),
+                None => drop(resolve(marked, &env)),
+            }
+        })
+    }
+
+    /// `view`, with offsets for the times of an older version.
+    #[inline(never)]
+    pub(super) fn with_offsets(&self, mut view: ViewSchema) -> SqlResult<ViewSchema> {
+        if !view.has_offsets {
+            time_zone::in_utc(|| self.pin_times_in_query(&mut view.query))?;
+            view.has_offsets = true;
+        }
+        Ok(view)
+    }
+
+    /// The same for the query of a view.
+    pub(super) fn pin_times_in_query(&self, query: &mut Query) -> SqlResult<()> {
+        let check = |q: &mut Query| {
+            let types = self.param_types.clone();
+            drop(self.visit_statement(&Statement::Query(q.clone()), &types, true));
+        };
+        pin_times(query, check)
     }
 
     /// Fails if `expr` has a name that is neither in `relation` nor in a query of its own.

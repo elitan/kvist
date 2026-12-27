@@ -112,7 +112,9 @@ Event triggers, two-phase commit (`PREPARE TRANSACTION`), logical replication sl
 - `GRANT` and `REVOKE` are accepted but do nothing.
 - Deferred foreign keys are checked at the end of each statement, not at commit. Deferred `UNIQUE` and `PRIMARY KEY` constraints are checked at commit or `SET CONSTRAINTS ... IMMEDIATE`.
 - `JSON` columns are stored like `JSONB`, and `CHAR(n)` like `VARCHAR(n)`: it is not padded, and spaces at the end count.
-- `TimeZone` is checked and reported to clients, but times are always read and shown in UTC. Use `AT TIME ZONE` for others.
+- `TIMESTAMPTZ '...'` in a prepared statement is read in the time zone of the session each time it runs. PostgreSQL reads it once, in `PREPARE`.
+- Indexes on functions of your own that take or return dates or times are only used by sessions in UTC.
+- POSIX time zones with their own summer time, such as `CET-1CEST`, are not supported. Use names like `Europe/Stockholm`.
 - The name of a table is a type for arguments, results and variables of functions, but not for columns and casts.
 - In `FROM generate_series(1, 2) AS s(n)`, `s` is a row with the column `n`, not a number. Use `n`.
 - Times always keep microseconds: the precision in `TIME(0)` or `TIMESTAMP(3)` is ignored.

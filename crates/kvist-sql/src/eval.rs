@@ -49,7 +49,7 @@ use crate::multimodal::{
 use crate::numeric::PgNumeric;
 use crate::parser::{NAMED_ARG, VARIADIC_ARG, is_row_star};
 use crate::regex;
-use crate::time_zone::at_time_zone;
+use crate::time_zone::{self, at_time_zone};
 use crate::tsearch;
 use crate::types::{DataType, ShownType, Value, vector_text};
 
@@ -533,7 +533,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
         BinaryOp::Add => match (lv, rv) {
             (Value::Timestamp(us), Value::Interval(iv))
             | (Value::Interval(iv), Value::Timestamp(us)) => {
-                Ok(Value::Timestamp(iv.add_to_timestamp_us(us)?))
+                Ok(Value::Timestamp(time_zone::add_interval(us, iv)?))
             }
             (Value::LocalTimestamp(us), Value::Interval(iv))
             | (Value::Interval(iv), Value::LocalTimestamp(us)) => {
@@ -559,7 +559,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
         },
         BinaryOp::Sub => match (lv, rv) {
             (Value::Timestamp(us), Value::Interval(iv)) => {
-                Ok(Value::Timestamp(iv.sub_from_timestamp_us(us)?))
+                Ok(Value::Timestamp(time_zone::add_interval(us, iv.neg()?)?))
             }
             (Value::LocalTimestamp(us), Value::Interval(iv)) => {
                 Ok(Value::LocalTimestamp(iv.sub_from_timestamp_us(us)?))
@@ -589,7 +589,9 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                     ) => r.cast_to(&l.data_type())?,
                     _ => r,
                 };
-                match (l.as_timestamp_us(), r.as_timestamp_us(), &l, &r) {
+                let is_zoned = |v: &Value| matches!(v, Value::Timestamp(_));
+                let zoned = is_zoned(&l) || is_zoned(&r);
+                match (l.time_point(zoned), r.time_point(zoned), &l, &r) {
                     (Some(_), Some(_), Value::Date(a), Value::Date(b)) => days_between(*a, *b),
                     (Some(a), Some(b), ..) => time_between(a, b).map(Value::Interval),
                     _ => arithmetic(op, l, r),
@@ -796,6 +798,22 @@ fn shift_name(op: BinaryOp, v: &Value) -> &'static str {
         DataType::Int8
     };
     crate::typing::shift_function(op, &ty)
+}
+
+/// `LOCALTIME`, `LOCALTIMESTAMP` or `CURRENT_TIME`, which can have a number of decimals.
+#[inline(never)]
+fn eval_now(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    let mut us = effective_now_us();
+    if !args.is_empty() {
+        let decimals = eval_arg(args, 0, env)?.as_i64()?.unwrap_or(6).clamp(0, 6);
+        let unit = 10_i64.pow(6 - decimals as u32);
+        us = (us + unit / 2).div_euclid(unit) * unit;
+    }
+    Value::Timestamp(us).cast_to(&match name {
+        "localtime" => DataType::Time,
+        "current_time" => DataType::Timetz,
+        _ => DataType::Timestamp,
+    })
 }
 
 /// Dates go further than timestamps.
@@ -1291,7 +1309,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             let val = match name.to_ascii_lowercase().as_str() {
                 "server_version" => "17.0 (KvistDB)",
                 "client_encoding" | "server_encoding" => "UTF8",
-                "timezone" => "UTC",
+                "timezone" => return Ok(Value::Text(time_zone::session_name())),
                 "standard_conforming_strings" => "on",
                 "default_text_search_config" => "pg_catalog.english",
                 _ => "",
@@ -1305,11 +1323,8 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         "now" | "statement_timestamp" | "transaction_timestamp" => {
             Ok(Value::Timestamp(effective_now_us()))
         }
-        "current_date" => {
-            let secs = effective_now_us().div_euclid(1_000_000);
-            let days = secs.div_euclid(86_400);
-            Ok(Value::Date(days as i32))
-        }
+        "current_date" => Value::Timestamp(effective_now_us()).cast_to(&DataType::Date),
+        "localtime" | "localtimestamp" | "current_time" => eval_now(&fname, args, env),
         "gen_random_uuid" | "uuid_generate_v4" => {
             count_volatile_call();
             Ok(Value::Uuid(Uuid::new_v4()))
@@ -2008,10 +2023,9 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 if zone.is_null() {
                     return Ok(Value::Null);
                 }
-                let local = at_time_zone(&zone, v.cast_to(&DataType::Timestamptz)?)?;
-                return at_time_zone(&zone, crate::datetime::date_trunc(&field, &local)?);
+                return crate::datetime::date_trunc(&field, &v, Some(&zone));
             }
-            crate::datetime::date_trunc(&field, &v)
+            crate::datetime::date_trunc(&field, &v, None)
         }
         "array_to_string" => {
             let v = eval_arg(args, 0, env)?;
@@ -2794,12 +2808,22 @@ pub fn value_to_json(v: Value) -> serde_json::Value {
         // Whole numbers have no decimals, and JSON cannot represent NaN or infinity.
         Value::Float64(f) if f.fract() == 0.0 && f.abs() < 1e15 => serde_json::json!(f as i64),
         Value::Float64(f) if f.is_finite() => serde_json::json!(f),
-        Value::Timestamp(us) | Value::LocalTimestamp(us) => {
-            let zone = match v {
-                Value::Timestamp(_) => "+00:00",
-                _ => "",
+        Value::Timestamp(us) => {
+            // The offset always has minutes in JSON.
+            let offset = time_zone::session_offset(us);
+            let zone = time_zone::offset_text(offset);
+            let minutes = if zone.contains(':') { "" } else { ":00" };
+            let text = match crate::format::infinity_of_micros(us) {
+                Some(_) => crate::format::timestamp_text(us, ""),
+                None => {
+                    let clock = time_zone::clock_parts(us, offset);
+                    crate::format::clock_text_of(clock, &(zone + minutes))
+                }
             };
-            let text = crate::format::timestamp_text(us, zone);
+            serde_json::Value::String(text.replacen(' ', "T", 1))
+        }
+        Value::LocalTimestamp(us) => {
+            let text = crate::format::timestamp_text(us, "");
             serde_json::Value::String(text.replacen(' ', "T", 1))
         }
         Value::Numeric(n) if n.is_finite() => json_number::from_numeric_text(&n.to_pg_text()),

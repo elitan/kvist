@@ -14,6 +14,7 @@ use crate::helpers::check_text_size;
 use crate::interrupt::Interrupt;
 use crate::interval::{MICROS_PER_DAY, PgInterval};
 use crate::numeric::PgNumeric;
+use crate::time_zone;
 use crate::types::{DataType, Value};
 
 pub const CHUNK_SIZE: usize = 1024;
@@ -281,7 +282,7 @@ impl HashableValue {
                 Self::Bytes(v.iter().flat_map(|x| (x + 0.0).to_be_bytes()).collect())
             }
             // A `time` can equal a `timetz`.
-            Value::Time(us) => Self::Bytes(PgTimeTz::utc(*us).to_pg_binary().to_vec()),
+            Value::Time(us) => Self::Bytes(PgTimeTz::of_today(*us).to_pg_binary().to_vec()),
             Value::Timetz(t) => Self::Bytes(t.to_pg_binary().to_vec()),
             Value::Inet(net) => Self::Bytes(net.hash_key_bytes()),
             other => Self::Text(other.to_pg_text()),
@@ -303,6 +304,8 @@ pub struct JoinKeys {
     ints: bool,
     /// An inner join has to return its rows in the order of those on the left.
     pub(crate) keep_left_order: bool,
+    /// Dates and timestamps are compared as points in time, as only some of them have a time zone.
+    zoned: bool,
 }
 
 const INT: u32 = 1;
@@ -310,6 +313,8 @@ const NUMERIC: u32 = 1 << 1;
 const FLOAT: u32 = 1 << 2;
 const TIME: u32 = 1 << 3;
 pub(crate) const ARRAY: u32 = 1 << 4;
+/// A `timestamptz`. In UTC it has the same keys as [`TIME`].
+const ZONED: u32 = 1 << 18;
 
 /// The type as a bit, with those of the items for an array. Types with the same keys share a bit.
 pub(crate) fn kinds(v: &Value) -> u32 {
@@ -318,7 +323,8 @@ pub(crate) fn kinds(v: &Value) -> u32 {
         Value::Int64(_) => INT,
         Value::Numeric(_) => NUMERIC,
         Value::Float64(_) => FLOAT,
-        Value::Date(_) | Value::Timestamp(_) | Value::LocalTimestamp(_) => TIME,
+        Value::Date(_) | Value::LocalTimestamp(_) => TIME,
+        Value::Timestamp(_) => ZONED,
         Value::Vector(_) => 1 << 5,
         Value::Array(items) => items.iter().fold(ARRAY, |all, item| all | kinds(item)),
         Value::Text(_) => 1 << 6,
@@ -354,7 +360,13 @@ impl JoinKeys {
 
     /// Keys for values with these `kinds` on either side.
     pub(crate) fn for_kinds(left: u32, right: u32) -> Self {
+        let is_utc = (left | right) & ZONED != 0 && time_zone::is_utc();
+        let [left, right] = [left, right].map(|kinds| match is_utc && kinds & ZONED != 0 {
+            true => kinds & !ZONED | TIME,
+            false => kinds,
+        });
         let all = left | right;
+        let zoned = all & (ZONED | TIME) == ZONED | TIME;
         let (left_items, right_items) = (left & !ARRAY, right & !ARRAY);
         let are_numbers = (left_items | right_items) & !(INT | NUMERIC | FLOAT) == 0;
         let has_keys = if left == 0 || right == 0 {
@@ -364,7 +376,11 @@ impl JoinKeys {
         } else if left_items == 0 || right_items == 0 {
             true
         } else {
-            are_numbers || (left_items == right_items && left_items.is_power_of_two())
+            let are_times = zoned && (left_items | right_items) == ZONED | TIME;
+            are_numbers
+                || (left_items == right_items || are_times)
+                    && left_items.is_power_of_two()
+                    && right_items.is_power_of_two()
         };
         // Only a float makes `=` compare as floats, but a `NUMERIC` column of the first versions can
         // have both floats and numerics.
@@ -376,12 +392,13 @@ impl JoinKeys {
             exact: has_keys && !mixes_floats,
             ints: all & !INT == 0,
             keep_left_order: false,
+            zoned,
         }
     }
 
     /// Are two values equal if and only if their keys are? If so, tells if the keys are floats.
     pub(crate) fn are_enough(&self) -> Option<bool> {
-        (self.exact && !self.same_key).then_some(self.as_float)
+        (self.exact && !self.same_key && !self.zoned).then_some(self.as_float)
     }
 
     /// Is `left = right`, for two values with the same key?
@@ -397,6 +414,7 @@ impl JoinKeys {
             exact: false,
             ints: false,
             keep_left_order: false,
+            zoned: false,
         }
     }
 
@@ -416,6 +434,9 @@ impl JoinKeys {
     pub fn key(&self, v: &Value) -> HashableValue {
         match v {
             _ if self.same_key => HashableValue::Null,
+            Value::Date(_) | Value::LocalTimestamp(_) if self.zoned => v
+                .time_point(true)
+                .map_or(HashableValue::Null, HashableValue::Int64),
             Value::Int64(i) if self.as_float => {
                 HashableValue::from_value(&Value::Float64(*i as f64))
             }

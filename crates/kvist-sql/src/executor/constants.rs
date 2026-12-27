@@ -428,37 +428,50 @@ fn is_clock(name: &str) -> bool {
         "transaction_timestamp",
         "clock_timestamp",
         "current_date",
+        "current_time",
+        "localtime",
+        "localtimestamp",
     ]
     .iter()
     .any(|n| name.eq_ignore_ascii_case(n))
 }
 
 fn uses_clock(e: &Expr) -> bool {
-    let mut found = matches!(e, Expr::Function { name, .. }
+    let mut found = match e {
         // The offset of a time zone can be the one of today.
-        if is_clock(name) || name.eq_ignore_ascii_case("timezone"));
+        Expr::Function { name, .. } => is_clock(name) || name.eq_ignore_ascii_case("timezone"),
+        Expr::Cast { data_type, .. } => *data_type == DataType::Timetz,
+        _ => false,
+    };
     for_each_child(e, &mut |e| found = found || uses_clock(e));
     found
 }
 
 /// Is the value of `e` never lower at a later time? If unsure, no.
 fn grows(e: &Expr, value: &dyn Fn(&Expr) -> Option<Value>) -> bool {
+    // Where clocks can be set back, what they show does not always grow.
+    let is_steady = time_zone::is_fixed();
     // The day before a month ago may be the same as a month ago, with a later time.
     let is_fixed_step = |e: &Expr| {
         !uses_clock(e)
             && match value(e) {
-                Some(Value::Interval(step)) => step.months == 0,
+                Some(Value::Interval(step)) => step.months == 0 && (is_steady || step.days == 0),
                 Some(Value::Int64(_)) => true,
                 _ => false,
             }
     };
     match e {
-        Expr::Function { name, args, .. } => is_clock(name) && args.is_empty(),
+        Expr::Function { name, args, .. } => {
+            let name = name.to_ascii_lowercase();
+            let is_local = matches!(&name[..], "current_date" | "localtimestamp");
+            let starts_over = matches!(&name[..], "current_time" | "localtime");
+            is_clock(&name) && args.is_empty() && !starts_over && (is_steady || !is_local)
+        }
         Expr::Cast {
             expr,
             data_type: DataType::Date | DataType::Timestamp | DataType::Timestamptz,
             ..
-        } => grows(expr, value),
+        } => is_steady && grows(expr, value),
         Expr::Binary {
             left,
             op: BinaryOp::Add | BinaryOp::Sub,

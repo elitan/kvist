@@ -282,6 +282,7 @@ impl Session {
             check_names: Vec::new(),
             indexes: Vec::new(),
             triggers: view.triggers,
+            has_offsets: view.has_offsets,
         }
     }
 

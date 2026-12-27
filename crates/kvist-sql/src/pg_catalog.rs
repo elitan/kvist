@@ -2462,7 +2462,10 @@ pub(crate) fn resolve_virtual_table(
                         Value::Text("standard_conforming_strings".into()),
                         Value::Text("on".into()),
                     ],
-                    vec![Value::Text("TimeZone".into()), Value::Text("UTC".into())],
+                    vec![
+                        Value::Text("TimeZone".into()),
+                        Value::Text(crate::time_zone::session_name()),
+                    ],
                 ];
                 return Ok(Some(VirtualTable {
                     columns: cols,

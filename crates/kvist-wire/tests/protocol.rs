@@ -186,13 +186,24 @@ impl Client {
     /// Prepare, describe, bind and execute a statement, with parameters and results in binary.
     /// `oids` are the types that the client gives, if any.
     async fn extended(&mut self, sql: &str, oids: &[i32], params: &[&[u8]]) -> Vec<Message> {
+        self.extended_as(1, sql, oids, params).await
+    }
+
+    /// The same with parameters and results in this format.
+    async fn extended_as(
+        &mut self,
+        format: u8,
+        sql: &str,
+        oids: &[i32],
+        params: &[&[u8]],
+    ) -> Vec<Message> {
         let mut parse = format!("\0{sql}\0").into_bytes();
         parse.extend((oids.len() as u16).to_be_bytes());
         parse.extend(oids.iter().flat_map(|oid| oid.to_be_bytes()));
-        let mut bind = b"\0\0\0\x01\0\x01".to_vec();
+        let mut bind = vec![0, 0, 0, 1, 0, format];
         bind.extend((params.len() as u16).to_be_bytes());
         bind.extend(params.iter().flat_map(|param| sized(param)));
-        bind.extend(b"\0\x01\0\x01");
+        bind.extend([0, 1, 0, format]);
         for (kind, body) in [
             (b'P', &parse[..]),
             (b'D', b"S\0"),
@@ -524,6 +535,93 @@ async fn clients_hear_of_every_change_of_a_reported_setting() {
     // Drivers can use the extended protocol for it.
     let messages = c.extended("SET application_name = 'x'", &[], &[]).await;
     assert_eq!(kinds(&messages), "1tn2CSZ");
+}
+
+/// The first column of all rows, as text.
+fn first_values(messages: &[Message]) -> Vec<String> {
+    let rows = messages.iter().filter(|m| m.0 == b'D');
+    rows.map(|m| String::from_utf8(fields(&m.1)[0].clone().unwrap()).unwrap())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn times_are_in_the_time_zone_of_the_session() {
+    let server = start().await;
+    for params in [
+        [("TimeZone", "Europe/Stockholm")],
+        [("options", "-c TimeZone=Europe/Stockholm")],
+    ] {
+        let mut c = server.connect(&params).await;
+        c.run("DROP TABLE IF EXISTS t, u; CREATE TABLE t (id int PRIMARY KEY, z timestamptz);")
+            .await;
+        // Text parameters are read in the zone, too.
+        let insert = "INSERT INTO t VALUES (1, $1::timestamptz) RETURNING z";
+        let noon = &b"2026-07-01 12:00"[..];
+        let messages = c.extended_as(0, insert, &[], &[noon]).await;
+        assert_eq!(first_values(&messages), ["2026-07-01 12:00:00+02"]);
+
+        // Tables with and without a fast path, and what was planned for another zone.
+        let by_key = "SELECT z FROM t WHERE id = 1";
+        for (zone, at, epoch) in [
+            ("Europe/Stockholm", "2026-07-01 12:00:00+02", "1782900000"),
+            ("America/New_York", "2026-07-01 06:00:00-04", "1782921600"),
+            ("UTC", "2026-07-01 10:00:00+00", "1782907200"),
+        ] {
+            c.run(&format!("SET TimeZone = '{zone}'")).await;
+            assert_eq!(first_values(&c.query(by_key).await), [at]);
+            assert_eq!(
+                first_values(&c.extended_as(0, by_key, &[], &[]).await),
+                [at]
+            );
+            assert_eq!(first_values(&c.query("SELECT z FROM t").await), [at]);
+            let sql = "SELECT extract(epoch FROM '2026-07-01 12:00:00'::timestamptz)::int";
+            assert_eq!(
+                first_values(&c.extended_as(0, sql, &[], &[]).await),
+                [epoch]
+            );
+            let sql = "SELECT extract(epoch FROM $1::timestamptz)::int";
+            assert_eq!(
+                first_values(&c.extended_as(0, sql, &[], &[noon]).await),
+                [epoch]
+            );
+        }
+
+        c.run("RESET TimeZone").await;
+        c.run("CREATE TABLE u (id int, l timestamp, z timestamptz)")
+            .await;
+        for _ in 0..3 {
+            let insert = "INSERT INTO u VALUES ($1, now(), now())";
+            c.extended_as(0, insert, &[], &[b"1"]).await;
+        }
+        c.run("INSERT INTO u VALUES (1, now(), now())").await;
+        let same = "SELECT count(*) FROM u WHERE l = z AND l::text || '+0' || extract(timezone_hour FROM z) = z::text";
+        assert_eq!(first_values(&c.query(same).await), ["4"]);
+        c.run("DISCARD ALL").await;
+        assert_eq!(c.show("SHOW TimeZone").await, "Europe/Stockholm");
+    }
+}
+
+/// The rows of a large result are read and sent in parts, with other statements in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_parts_of_a_result_have_the_same_time_zone() {
+    let server = start().await;
+    let mut c = server.connect(&[("TimeZone", "Asia/Tokyo")]).await;
+    c.run("CREATE TABLE t (id int PRIMARY KEY, z timestamptz, pad text)")
+        .await;
+    c.run(
+        "INSERT INTO t SELECT i, '2026-07-01 08:00', repeat('x', 100)
+         FROM generate_series(1, 20000) i",
+    )
+    .await;
+    for sql in [
+        "SELECT z, pad FROM t",
+        "SELECT z::text, pad FROM t",
+        "SELECT to_char(z, 'YYYY-MM-DD HH24:MI:SSOF'), pad FROM t",
+    ] {
+        let values = first_values(&c.query(sql).await);
+        assert_eq!(values.len(), 20_000);
+        assert!(values.iter().all(|v| v == "2026-07-01 08:00:00+09"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

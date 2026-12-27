@@ -248,13 +248,14 @@ impl Session {
         }
         self.check_query(query)?;
         self.check_view_cycle(&schema, name, query)?;
-        let bound = self.bind_view(query, None)?;
+        let mut bound = self.bind_view(query, None)?;
         if let Some(problem) = bound.problem {
             return Err(problem);
         }
         if let Some(old) = &old {
             self.check_replacement(old, &bound.query)?;
         }
+        self.pin_times_in_query(&mut bound.query)?;
         // They must not change in the meantime.
         effects.catalog.extend(bound.types);
         for source in &bound.reads {
@@ -272,6 +273,7 @@ impl Session {
             query: bound.query,
             triggers: old.map(|v| v.triggers).unwrap_or_default(),
             reads: Some(bound.reads),
+            has_offsets: true,
         };
         save_view(&mut wb, &view)?;
         self.commit_or_stage(wb, effects)?;

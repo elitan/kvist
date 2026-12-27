@@ -70,7 +70,11 @@ fn period_start(year: i64, len: i64) -> i64 {
     (year - 1).div_euclid(len) * len + 1
 }
 
-pub fn date_trunc(field: &str, v: &Value) -> SqlResult<Value> {
+/// `date_trunc(field, v [, zone])`. Without a zone, it is the one of the session.
+pub fn date_trunc(field: &str, v: &Value, zone: Option<&Value>) -> SqlResult<Value> {
+    if zone.is_some() {
+        return date_trunc_of(field, &v.cast_to(&DataType::Timestamptz)?, zone);
+    }
     if let Value::Interval(iv) = v {
         return trunc_interval(field, *iv).map(Value::Interval);
     }
@@ -83,6 +87,10 @@ pub fn date_trunc(field: &str, v: &Value) -> SqlResult<Value> {
             message: "function date_trunc(unknown, time with time zone) does not exist".into(),
         });
     }
+    date_trunc_of(field, v, None)
+}
+
+fn date_trunc_of(field: &str, v: &Value, zone: Option<&Value>) -> SqlResult<Value> {
     let local = matches!(v, Value::LocalTimestamp(_));
     let ty = if local {
         DataType::Timestamp
@@ -97,11 +105,33 @@ pub fn date_trunc(field: &str, v: &Value) -> SqlResult<Value> {
     let us = if infinite.is_some() { 0 } else { us };
     let ty = ty.pg_display_name();
     let unit = unit_name(field).ok_or_else(|| bad_unit(field, false, &ty))?;
+    let out = if local {
+        trunc_clock(field, unit, us, &ty)?
+    } else {
+        let is_short = matches!(
+            unit,
+            "microseconds" | "milliseconds" | "second" | "minute" | "hour"
+        );
+        crate::time_zone::on_clock(us, zone, is_short, |us| trunc_clock(field, unit, us, &ty))?
+    };
+    if out < MIN_TIMESTAMP {
+        return Err(SqlError::datetime_range("timestamp out of range"));
+    }
+    let out = infinite.unwrap_or(out);
+    Ok(if local {
+        Value::LocalTimestamp(out)
+    } else {
+        Value::Timestamp(out)
+    })
+}
+
+/// `date_trunc` for what a clock shows.
+fn trunc_clock(field: &str, unit: &str, us: i64, ty: &str) -> SqlResult<i64> {
     let days = us.div_euclid(MICROS_PER_DAY);
     let (y, m, _) = civil_from_days(days);
     let floor = |len: i64| Ok(us.div_euclid(len) * len);
     let start = |y, m| Ok(days_from_civil(y, m, 1)? * MICROS_PER_DAY);
-    let out: i64 = match unit {
+    match unit {
         "microseconds" => Ok(us),
         "milliseconds" => floor(1_000),
         "second" => floor(MICROS_PER_SEC),
@@ -116,17 +146,8 @@ pub fn date_trunc(field: &str, v: &Value) -> SqlResult<Value> {
         "decade" => start(y.div_euclid(10) * 10, 1),
         "century" => start(period_start(y, 100), 1),
         "millennium" => start(period_start(y, 1000), 1),
-        _ => Err(bad_unit(field, is_time_zone(unit), &ty)),
-    }?;
-    if out < MIN_TIMESTAMP {
-        return Err(SqlError::datetime_range("timestamp out of range"));
+        _ => Err(bad_unit(field, is_time_zone(unit), ty)),
     }
-    let out = infinite.unwrap_or(out);
-    Ok(if local {
-        Value::LocalTimestamp(out)
-    } else {
-        Value::Timestamp(out)
-    })
 }
 
 fn trunc_interval(field: &str, iv: PgInterval) -> SqlResult<PgInterval> {
@@ -192,12 +213,16 @@ pub fn extract(field: &str, v: &Value) -> SqlResult<Option<PgNumeric>> {
     };
     let unit = unit_name(field).ok_or_else(|| bad_unit(field, false, ty))?;
     let infinity = v.infinity().or(infinity_of_micros(us));
+    // What clocks show, unless this is a point in time.
+    let (instant, offset) = (us, crate::time_zone::session_offset(us));
+    let is_zoned = ty == "timestamp with time zone";
+    let offset = if is_zoned { offset } else { 0 };
+    let (days, time) = crate::time_zone::clock_parts(us, offset);
     let days = match v {
         _ if infinity.is_some() => 0,
         Value::Date(d) => i64::from(*d),
-        _ => us.div_euclid(MICROS_PER_DAY),
+        _ => days,
     };
-    let time = us.rem_euclid(MICROS_PER_DAY);
     let (y, m, d) = civil_from_days(days);
     let is_date = ty == "date";
     if is_date
@@ -252,11 +277,11 @@ pub fn extract(field: &str, v: &Value) -> SqlResult<Option<PgNumeric>> {
         "isodow" => int((days + 3).rem_euclid(7) + 1),
         "doy" => int(days - days_from_civil(y, 1, 1)? + 1),
         "epoch" if is_date => int(days * 86_400),
-        "epoch" => Ok(Some(decimal(us.into(), 6))),
+        "epoch" => Ok(Some(decimal(instant.into(), 6))),
         "julian" if is_date => int(days + 2_440_588),
-        "timezone" | "timezone_hour" | "timezone_minute" if matches!(v, Value::Timestamp(_)) => {
-            int(0)
-        }
+        "timezone" if is_zoned => int(offset),
+        "timezone_hour" if is_zoned => int(offset / 3600),
+        "timezone_minute" if is_zoned => int(offset / 60 % 60),
         _ => Err(bad_unit(field, true, ty)),
     }
 }

@@ -282,6 +282,9 @@ pub struct TableSchema {
     /// Sorted by name, which is the order they fire in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub triggers: Vec<TriggerSchema>,
+    /// Whether the times in expressions have an offset: see [`crate::stored_times`].
+    #[serde(default)]
+    pub has_offsets: bool,
 }
 
 /// A trigger of a table or view.
@@ -353,6 +356,9 @@ pub struct ViewSchema {
     /// it was written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads: Option<Vec<ViewSource>>,
+    /// Whether the times in `query` have an offset. Without one, they are in UTC.
+    #[serde(default)]
+    pub has_offsets: bool,
 }
 
 /// A table or view that a view reads.
@@ -811,6 +817,7 @@ impl TableSchema {
             check_constraints: parts.checks.into_iter().map(|(_, e)| e).collect(),
             indexes,
             triggers: Vec::new(),
+            has_offsets: true,
         })
     }
 
@@ -1747,6 +1754,10 @@ pub(crate) fn read_table(raw: &[u8]) -> SqlResult<TableSchema> {
         if fk.ref_schema.is_empty() {
             fk.ref_schema = table.schema.clone();
         }
+    }
+    if !table.has_offsets {
+        crate::stored_times::pin_first_times(&mut table)?;
+        table.has_offsets = true;
     }
     let keys = (table.unique_constraints.iter())
         .chain(table.indexes.iter().map(|i| &i.columns))

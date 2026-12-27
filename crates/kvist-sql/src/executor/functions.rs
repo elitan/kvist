@@ -830,8 +830,12 @@ impl Session {
             }
         }
         check_arguments(&args)?;
-        for default in args.iter_mut().filter_map(|a| a.default.as_mut()) {
-            self.qualify_types(default)?;
+        for arg in &mut args {
+            if let Some(default) = &mut arg.default {
+                let assigned = Some((&arg.ty.data_type, arg.name.as_deref().unwrap_or("")));
+                self.pin_times(default, &Default::default(), assigned)?;
+                self.qualify_types(default)?;
+            }
         }
         let returns = self.result_of(create, &args)?;
         // They must not change in the meantime.
@@ -2692,6 +2696,8 @@ struct Host<'a> {
     is_volatile: bool,
     /// What the caller sees, if the function can move on to a newer commit.
     callers_snapshot: Option<(Arc<ReadSnapshot>, u64)>,
+    /// Goes back to the time zone of the caller, which `change` can leave.
+    _zone_guard: time_zone::ZoneGuard,
 }
 
 impl<'a> Host<'a> {
@@ -2703,6 +2709,7 @@ impl<'a> Host<'a> {
             local_settings: Vec::new(),
             is_volatile: options.volatility == Volatility::Volatile,
             callers_snapshot: None,
+            _zone_guard: time_zone::use_zone(time_zone::current()),
         };
         if host.is_volatile {
             host.callers_snapshot = Some(host.target.session().visible_snapshot()?);
@@ -2814,6 +2821,12 @@ impl<'a> Host<'a> {
 
     /// Do something that needs a session of its own.
     fn change<T>(&mut self, f: impl FnOnce(&mut Session) -> SqlResult<T>) -> SqlResult<T> {
+        // Variables are converted outside of statements.
+        let f = |fork: &mut Session| {
+            let result = f(fork);
+            time_zone::switch_to(fork.time_zone());
+            result
+        };
         match &mut self.target {
             Target::Fork(session) => f(session),
             Target::Shared(session) => {
@@ -3193,6 +3206,7 @@ impl Session {
         self.index_use.take();
         self.set_ctid_use(CtidUse::default());
         // Earlier statements of the function could have changed them.
+        let _zone_guard = self.use_time_zone();
         let _trgm_guard = trgm::use_session(
             trgm::Limits::from_settings(|n| self.setting(n)),
             self.interrupt.clone(),
@@ -3284,7 +3298,10 @@ impl Session {
             last_commit_id: self.last_commit_id,
             channel_actions: Vec::new(),
             last_read_set: RefCell::new(None),
-            settings: self.settings.clone(),
+            settings: match self.functions_in_utc.get() {
+                true => self.settings.in_utc(),
+                false => self.settings.clone(),
+            },
             startup_settings: self.startup_settings.clone(),
             pending_settings: RefCell::default(),
             schema_cache: self.schema_cache.clone(),
@@ -3325,6 +3342,7 @@ impl Session {
             functions_cache: self.functions_cache.clone(),
             function_budget: RefCell::new(Some(self.budget())),
             function_may_write: Cell::new(false),
+            functions_in_utc: Cell::new(false),
             stack_start: self.stack_start.clone(),
             fork: RefCell::default(),
             is_fork: true,
@@ -3344,6 +3362,22 @@ impl Session {
         fork.used_sequences.swap(&self.used_sequences);
         fork.earlier_locks.swap(&self.earlier_locks);
         Ok(())
+    }
+
+    /// Evaluate an expression of an index in UTC, also in functions that need a fork.
+    #[inline(never)]
+    pub(super) fn with_functions_in_utc<R>(&self, f: impl FnOnce() -> R) -> R {
+        let settings_before = (self.fork.borrow_mut().as_mut()).map(|fork| {
+            let in_utc = fork.settings.in_utc();
+            std::mem::replace(&mut fork.settings, in_utc)
+        });
+        let outer = self.functions_in_utc.replace(true);
+        let result = time_zone::in_utc(f);
+        self.functions_in_utc.set(outer);
+        if let Some(fork) = self.fork.borrow_mut().as_mut() {
+            fork.settings = settings_before.unwrap_or_else(|| self.settings.clone());
+        }
+        result
     }
 
     /// Put a fork back after it was used.

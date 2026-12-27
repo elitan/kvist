@@ -249,6 +249,58 @@ async fn reset_goes_back_to_what_the_client_connected_with() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_statements_follow_the_time_zone() {
+    let server = start().await;
+    let c = server
+        .connect("options='-c TimeZone=Europe/Stockholm'")
+        .await;
+    c.batch_execute(
+        "CREATE TABLE times (id INT PRIMARY KEY, z TIMESTAMPTZ, l TIMESTAMP);
+         INSERT INTO times VALUES (1, '2026-07-01 12:00', '2026-07-01 12:00')",
+    )
+    .await
+    .unwrap();
+    let stmt = c
+        .prepare(
+            "SELECT $1::text::timestamptz::text, z::text, z::date::text, l::timestamptz::text,
+                 date_trunc('day', z)::text, to_char(z, 'HH24 TZ'), extract(hour FROM z)::text,
+                 (z + interval '1 day' > '2026-07-02 11:00')::text
+             FROM times WHERE z >= '2026-07-01' AND z < $1::text::timestamptz + interval '1 year'",
+        )
+        .await
+        .unwrap();
+    for (zone, expected) in [
+        (
+            "Europe/Stockholm",
+            "2026-07-01 23:30:00+02|2026-07-01 12:00:00+02|2026-07-01|2026-07-01 12:00:00+02|\
+             2026-07-01 00:00:00+02|12 CEST|12|true",
+        ),
+        (
+            "America/New_York",
+            "2026-07-01 23:30:00-04|2026-07-01 06:00:00-04|2026-07-01|2026-07-01 12:00:00-04|\
+             2026-07-01 00:00:00-04|06 EDT|6|false",
+        ),
+        (
+            "UTC",
+            "2026-07-01 23:30:00+00|2026-07-01 10:00:00+00|2026-07-01|2026-07-01 12:00:00+00|\
+             2026-07-01 00:00:00+00|10 UTC|10|false",
+        ),
+    ] {
+        let set = format!("SET TimeZone = '{zone}'");
+        c.batch_execute(&set).await.unwrap();
+        for _ in 0..2 {
+            let rows = c.query(&stmt, &[&"2026-07-01 23:30"]).await.unwrap();
+            let row: Vec<&str> = (0..8).map(|i| rows[0].get(i)).collect();
+            assert_eq!(row.join("|"), expected, "{zone}");
+        }
+    }
+    assert_eq!(
+        code(c.batch_execute("SET TimeZone = 'Mars/Base'")).await,
+        "22023"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn discard_all_leaves_nothing_to_the_next_user_of_a_connection() {
     let server = start().await;
     let (c, other) = (server.connect("").await, server.connect("").await);

@@ -905,6 +905,7 @@ mod tests {
             query,
             triggers: Vec::new(),
             reads: None,
+            has_offsets: false,
         };
         let key = view_catalog_key_in_schema("public", "w");
         s.store.put("main", key, to_json(&w).unwrap()).unwrap();
