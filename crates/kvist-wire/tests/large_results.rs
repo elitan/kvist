@@ -268,7 +268,13 @@ async fn clients_get_the_same_messages() {
              '2026-01-01'::timestamptz + i * interval '1 hour', ('{"i": ' || i || '}')::jsonb,
              ARRAY[i, NULL], decode('00ff', 'hex'), i % 3 = 0
              FROM generate_series(1, 40) i;
-         INSERT INTO t (id, v) SELECT 41, string_agg('0123456789', '') FROM generate_series(1, 2000)"#;
+         INSERT INTO t (id, v) SELECT 41, string_agg('0123456789', '') FROM generate_series(1, 2000);
+         CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
+         CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, note TEXT);
+         INSERT INTO users SELECT i, 'user ' || i FROM generate_series(1, 12) i;
+         INSERT INTO orders SELECT i, i % 40 % 12, 'order ' || i FROM generate_series(1, 200) i;
+         CREATE VIEW busy AS SELECT * FROM users u
+             WHERE (SELECT count(*) FROM orders o WHERE o.user_id = u.id) > 14"#;
     c.run(setup).await;
     let queries = [
         "SELECT * FROM t",
@@ -280,6 +286,25 @@ async fn clients_get_the_same_messages() {
         "SELECT v::int FROM t",
         "COPY t TO STDOUT",
         "COPY (SELECT id, v, a FROM t WHERE id <> 9) TO STDOUT WITH (FORMAT csv, HEADER)",
+        // With parts of 1,000 bytes, all users fit in one, but not the orders.
+        "SELECT * FROM users u ORDER BY
+             (SELECT count(*) FROM orders o WHERE o.user_id = u.id) DESC LIMIT 10",
+        "SELECT id FROM users u ORDER BY
+             (SELECT o.id FROM orders o WHERE o.user_id = u.id LIMIT 1), id",
+        "SELECT id, (SELECT max(o.id) FROM orders o WHERE o.user_id = u.id) FROM users u",
+        "SELECT * FROM users WHERE id IN (SELECT user_id FROM orders WHERE id > 190)",
+        "SELECT * FROM users u ORDER BY id, EXISTS (SELECT 1 FROM orders WHERE user_id = u.id)",
+        "SELECT * FROM users LIMIT (SELECT user_id FROM orders WHERE id = 199 OR note = 'x')",
+        "SELECT * FROM busy u ORDER BY (SELECT min(note) FROM orders WHERE user_id = u.id)",
+        "WITH c AS (SELECT * FROM orders) SELECT * FROM users u
+             ORDER BY COALESCE((SELECT count(*) FROM c WHERE c.user_id = u.id), 0), id",
+        "SELECT id FROM users UNION ALL SELECT user_id FROM orders WHERE id > 5",
+        "SELECT * FROM (SELECT * FROM orders WHERE id > 5) o ORDER BY abs(user_id - 5), id",
+        "COPY (SELECT * FROM users u ORDER BY
+             (SELECT count(*) FROM orders o WHERE o.user_id = u.id) DESC LIMIT 10) TO STDOUT",
+        "COPY (SELECT id FROM users u ORDER BY
+             CASE WHEN id IN (SELECT user_id FROM orders WHERE id > 190) THEN 1 ELSE 2 END, id)
+             TO STDOUT",
     ];
     for sql in queries {
         let mut want: Option<Vec<Vec<Message>>> = None;
@@ -316,6 +341,41 @@ async fn clients_get_the_same_messages() {
             }
         }
     }
+}
+
+/// The table of a subquery is the first one that does not fit in a part of the usual size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_subquery_does_not_replace_the_result() {
+    let _alone = alone(DEFAULT).await;
+    let srv = start().await;
+    let mut c = Raw::connect(&srv).await;
+    let setup = "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
+         CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, note TEXT);
+         INSERT INTO users SELECT i, 'user ' || i FROM generate_series(1, 20) i;
+         INSERT INTO orders SELECT i, 1 + i % 20 * (i % 3), 'order ' || i
+             FROM generate_series(1, 10000) i";
+    c.run(setup).await;
+    let order = "FROM users u
+         ORDER BY (SELECT count(*) FROM orders o WHERE o.user_id = u.id) DESC, id LIMIT 3";
+    let by_count = "SELECT user_id FROM orders GROUP BY user_id ORDER BY count(*) DESC, 1 LIMIT 3";
+    let want = ids(&c.ask(Batch::query(by_count)).await);
+    let star = format!("SELECT * {order}");
+    for sql in [&star, &format!("SELECT id {order}")] {
+        assert_eq!(ids(&c.ask(Batch::query(sql)).await), want, "{sql}");
+        let begin = || Batch::default().parse(sql).bind("", 0);
+        let msgs = c.ask(begin().execute("", 0).sync()).await;
+        assert_eq!(ids(&msgs), want, "{sql}");
+        let msgs = c.ask(begin().execute("", 2).execute("", 2).sync()).await;
+        assert_eq!(ids(&msgs), want, "{sql}");
+    }
+    let msgs = c
+        .ask(Batch::query(&format!("COPY ({star}) TO STDOUT")))
+        .await;
+    let lines: Vec<_> = (msgs.iter().filter(|m| m.0 == b'd'))
+        .map(|m| String::from_utf8(m.1.clone()).unwrap())
+        .collect();
+    let want: Vec<_> = want.iter().map(|id| format!("{id}\tuser {id}\n")).collect();
+    assert_eq!(lines, want);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
