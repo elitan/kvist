@@ -325,11 +325,13 @@ impl Session {
         let (columns, rows) = self.run_statement(|s| match source {
             CopySource::Query(q) => {
                 s.set_ctid_use(query_uses_ctid(q));
-                s.check_statement(&Statement::Query((**q).clone()))?;
+                let stmt = Statement::Query((**q).clone());
+                s.check_statement(&stmt)?;
                 let (first, rest) = match s.can_stream_query(q) {
-                    true => s.read_first_part(q, &[], |s, offer| s.exec_query(q, &[], offer))?,
-                    false => (s.exec_query(q, &[], None)?, None),
-                };
+                    true => s.read_first_part(q, &[], |s, offer| s.exec_query(q, &[], offer)),
+                    false => s.exec_query(q, &[], None).map(|r| (r, None)),
+                }
+                .map_err(|e| s.explain_column(&stmt, e))?;
                 Ok((
                     first.columns,
                     CopyRows::Query(first.rows, rest.map(Box::new)),

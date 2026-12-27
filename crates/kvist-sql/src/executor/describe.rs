@@ -8,6 +8,7 @@ use super::select::Bindings;
 use super::*;
 use crate::builtins::is_builtin;
 use crate::parser::reject_calls;
+use crate::suggest::{Kind, Scopes};
 use crate::typing::{
     TypeEnv, all_fields, expect_type, infer_params, needs_check, needs_resolve, resolve,
     resolve_assigned, resolve_condition, row_items, series_type, static_type, unify_or_fail,
@@ -20,6 +21,10 @@ type Columns = Vec<(String, Option<DataType>)>;
 pub(super) type Relation = (Vec<(Option<String>, String)>, Vec<DataType>);
 
 type ColumnsOfViews = HashMap<(Option<String>, String, usize), Vec<ColumnInfo>>;
+
+fn column_names(names: &Bindings) -> Vec<String> {
+    names.iter().map(|(_, name)| name.clone()).collect()
+}
 
 /// Where a table keeps an expression.
 #[derive(Clone, Copy)]
@@ -53,6 +58,8 @@ pub(super) struct Describer<'a> {
     check_types: bool,
     /// Report a catalog column that does not exist, too.
     check_catalog: bool,
+    /// Only while an error is explained, see `Session::explain_column`.
+    scopes: Option<Rc<Scopes>>,
 }
 
 /// What a subquery reads besides its own tables.
@@ -180,6 +187,7 @@ impl<'a> Describer<'a> {
             views: Rc::default(),
             check_types: false,
             check_catalog: false,
+            scopes: None,
         }
     }
 
@@ -203,6 +211,7 @@ impl<'a> Describer<'a> {
             views: Rc::clone(&self.views),
             check_types: self.check_types,
             check_catalog: self.check_catalog,
+            scopes: self.scopes.clone(),
         }
     }
 
@@ -820,9 +829,26 @@ impl Describer<'_> {
         call.args.iter().map(|a| static_type(a, &env)).collect()
     }
 
+    fn visit_statement(&self, mut stmt: &Statement) {
+        while let Statement::Explain { inner, .. } = stmt {
+            stmt = inner;
+        }
+        match stmt {
+            Statement::Query(q) => self.visit_query(q, None, &[]),
+            Statement::Insert(s) => self.visit_insert(s),
+            Statement::Update(s) => self.visit_update(s),
+            Statement::Delete(s) => self.visit_delete(s),
+            Statement::Call(call) => drop(self.call_types(call)),
+            _ => {}
+        }
+    }
+
     fn visit(&self, expr: &Expr, env: &TypeEnv<'_>) {
         for_each_child(expr, &mut |e| self.visit(e, env));
         if let Err(problem) = env.check_name(expr) {
+            if let Some(scopes) = &self.scopes {
+                scopes.explain(&problem, expr);
+            }
             self.report(problem);
         }
         if let Expr::Subquery(q)
@@ -900,6 +926,7 @@ impl Describer<'_> {
 
     /// `wanted` has the types of the columns that the result goes into.
     fn visit_query(&self, q: &Query, parent: Option<&TypeEnv<'_>>, wanted: &[DataType]) {
+        self.open_scope();
         let mut inner = self.nested();
         inner.visit_ctes(&q.with, q.recursive, parent);
         inner.visit_body(&q.body, parent, wanted, &q.order_by);
@@ -909,6 +936,7 @@ impl Describer<'_> {
         for e in q.limit.iter().chain(&q.offset) {
             inner.visit_as(e, Some(DataType::Int8), &env);
         }
+        self.close_scope();
     }
 
     fn visit_ctes(&mut self, ctes: &[Cte], recursive: bool, parent: Option<&TypeEnv<'_>>) {
@@ -961,8 +989,8 @@ impl Describer<'_> {
             SetExpr::Union { left, right, .. }
             | SetExpr::Intersect { left, right, .. }
             | SetExpr::Except { left, right, .. } => {
-                self.visit_body(left, parent, wanted, &[]);
-                self.visit_body(right, parent, wanted, &[]);
+                self.visit_branch(left, parent, wanted);
+                self.visit_branch(right, parent, wanted);
                 self.visit_result_keys(body, parent, order_by);
             }
             SetExpr::Query(q) => self.visit_query(q, parent, wanted),
@@ -970,9 +998,39 @@ impl Describer<'_> {
                 let none = Relation::default();
                 let env = self.env(&none, parent, &subquery);
                 rows.iter().for_each(|r| self.visit_row(r, wanted, &env));
+                self.note_result("*VALUES*", || self.body(body, parent));
                 self.visit_result_keys(body, parent, order_by);
             }
         }
+    }
+
+    /// Visit one side of a set operation.
+    fn visit_branch(&self, branch: &SetExpr, parent: Option<&TypeEnv<'_>>, wanted: &[DataType]) {
+        let Some(scopes) = &self.scopes else {
+            return self.visit_body(branch, parent, wanted, &[]);
+        };
+        // PostgreSQL drops parentheses that change nothing.
+        let mut inner = branch;
+        while let SetExpr::Query(q) = inner
+            && q.with.is_empty()
+            && q.order_by.is_empty()
+            && q.limit.is_none()
+            && q.offset.is_none()
+            && q.locking.is_none()
+        {
+            inner = &q.body;
+        }
+        if matches!(
+            inner,
+            SetExpr::Union { .. } | SetExpr::Intersect { .. } | SetExpr::Except { .. }
+        ) {
+            return self.visit_body(inner, parent, wanted, &[]);
+        }
+        scopes.open();
+        self.visit_body(inner, parent, wanted, &[]);
+        scopes.close();
+        let name = format!("*SELECT* {}", scopes.table_count() + 1);
+        self.note_result(&name, || self.body(inner, parent));
     }
 
     /// Visit an `ORDER BY` that only knows the result.
@@ -1034,71 +1092,190 @@ impl Describer<'_> {
         }
     }
 
+    fn open_scope(&self) {
+        if let Some(scopes) = &self.scopes {
+            scopes.open();
+        }
+    }
+
+    fn close_scope(&self) {
+        if let Some(scopes) = &self.scopes {
+            scopes.close();
+        }
+    }
+
+    /// The result of a query that is part of the innermost one, under the name that PostgreSQL gives
+    /// it.
+    fn note_result(&self, name: &str, columns: impl FnOnce() -> Columns) {
+        if let Some(scopes) = &self.scopes {
+            let names = columns().into_iter().map(|(name, _)| name).collect();
+            scopes.add(name, names, Kind::Result);
+        }
+    }
+
+    /// The table that a statement writes to.
+    fn note_target(&self, name: &str, table: &Relation) {
+        if let Some(scopes) = &self.scopes {
+            scopes.add(name, column_names(&table.0), Kind::Table);
+        }
+    }
+
+    /// The row that an `INSERT` could not add to `table`.
+    fn note_excluded(&self, table: &Relation) {
+        if let Some(scopes) = &self.scopes {
+            let mut columns = column_names(&table.0);
+            columns.retain(|c| c != "ctid");
+            scopes.add("excluded", columns, Kind::Result);
+        }
+    }
+
+    /// An item of `FROM`, after what it consists of was visited.
+    #[cold]
+    #[inline(never)]
+    fn note_factor(
+        &self,
+        scopes: &Scopes,
+        tf: &TableFactor,
+        left: &Relation,
+        parent: Option<&TypeEnv<'_>>,
+    ) {
+        let (alias, name) = match tf {
+            // It could have had other columns.
+            TableFactor::Table { as_of: Some(_), .. } => return,
+            TableFactor::Table { name, alias, .. } => (alias, name.as_str()),
+            TableFactor::Subquery { alias, .. } => (alias, "unnamed_subquery"),
+            TableFactor::GenerateSeries { alias, .. } => (alias, "generate_series"),
+            TableFactor::Unnest {
+                exprs,
+                without_unnest: true,
+                alias,
+                ..
+            } => match &exprs[..] {
+                [Expr::Function { name, .. }] => (alias, name.as_str()),
+                _ => return,
+            },
+            TableFactor::Unnest { alias, .. } => (alias, "unnest"),
+        };
+        let (names, _) = self.factor(tf, left, parent);
+        let is_with = |schema: &Option<String>, name: &str| {
+            schema.is_none() && self.ctes.contains_key(&name.to_ascii_lowercase())
+        };
+        let kind = match tf {
+            TableFactor::Table { schema, name, .. } if !is_with(schema, name) => Kind::Table,
+            _ => Kind::Result,
+        };
+        let name = alias.as_deref().unwrap_or(name);
+        scopes.add_from(name, column_names(&names), kind);
+    }
+
     fn visit_from(&self, from: &[TableFactor], joins: &[Join], parent: Option<&TypeEnv<'_>>) {
-        let subquery = |q: &Query, env: &TypeEnv<'_>| self.query_types_in(q, env);
+        let start = self.scopes.as_ref().map_or(0, |s| s.table_count());
         for i in 0..from.len() + joins.len() {
-            let (tables, joined) = match i.checked_sub(from.len()) {
-                None => (&from[..i], &joins[..0]),
-                Some(j) => (from, &joins[..j]),
-            };
-            let left = self.from(tables, joined, parent);
-            let env = self.env(&left, parent, &subquery);
-            let tf = from.get(i).unwrap_or_else(|| &joins[i - from.len()].right);
-            if let Some((from, joins)) = tf.as_joins() {
-                self.visit_from(from, joins, parent);
-                continue;
-            }
-            match tf {
-                TableFactor::Subquery { query, lateral, .. } => {
-                    self.visit_query(query, if *lateral { Some(&env) } else { parent }, &[]);
-                }
-                TableFactor::Unnest {
-                    exprs,
-                    is_call: false,
-                    without_unnest: true,
-                    ..
-                } if matches!(
-                    exprs.as_slice(),
-                    [Expr::Function { name, .. }] if srf::is_builtin_srf(name)
-                ) =>
+            let join = i.checked_sub(from.len()).map(|j| (j, &joins[j]));
+            let visit = || self.visit_factor(from, joins, i, parent);
+            match (&self.scopes, join) {
+                (Some(scopes), Some((_, join)))
+                    if matches!(join.join_type, JoinType::Right | JoinType::Full) =>
                 {
-                    if let [Expr::Function { name, args, .. }] = exprs.as_slice() {
-                        self.visit_builtin_srf(name, args, &env);
-                    }
+                    scopes.without_lateral(start, visit);
                 }
-                TableFactor::Unnest { exprs, .. } => {
-                    exprs.iter().for_each(|e| self.visit_as(e, None, &env));
+                _ => visit(),
+            }
+            // Before the next table, like PostgreSQL: only the first problem is reported.
+            if let Some((j, join)) = join
+                && let Some(on) = &join.on
+            {
+                let visit = || self.visit_on(on, from, &joins[..=j], parent);
+                match &self.scopes {
+                    Some(scopes) => scopes.without_lateral(0, visit),
+                    None => visit(),
                 }
-                TableFactor::GenerateSeries {
-                    start, stop, step, ..
-                } => {
-                    let args = || {
-                        [Some(start), Some(stop), step.as_ref()]
-                            .into_iter()
-                            .flatten()
-                    };
-                    args().for_each(|e| self.visit(e, &env));
-                    let types: Vec<_> = args().map(|e| static_type(e, &env)).collect();
-                    let t = series_type(&types);
-                    for (i, e) in args().enumerate() {
-                        let is_step = i == 2
-                            && !matches!(t, DataType::Int4 | DataType::Int8 | DataType::Numeric);
-                        let t = if is_step {
-                            DataType::Interval
-                        } else {
-                            t.clone()
-                        };
-                        expect_type(e, Some(t), &env);
-                    }
-                }
-                TableFactor::Table { .. } => {}
             }
         }
-        for (i, join) in joins.iter().enumerate() {
-            if let Some(on) = &join.on {
-                let all = self.from(from, &joins[..=i], parent);
-                self.visit_condition(on, "JOIN/ON", &self.env(&all, parent, &subquery));
+    }
+
+    fn visit_on(
+        &self,
+        on: &Expr,
+        from: &[TableFactor],
+        joins: &[Join],
+        parent: Option<&TypeEnv<'_>>,
+    ) {
+        let subquery = |q: &Query, env: &TypeEnv<'_>| self.query_types_in(q, env);
+        let all = self.from(from, joins, parent);
+        self.visit_condition(on, "JOIN/ON", &self.env(&all, parent, &subquery));
+    }
+
+    /// Visit an item of `FROM` or the right side of a join, whichever is number `i` of them.
+    fn visit_factor(
+        &self,
+        from: &[TableFactor],
+        joins: &[Join],
+        i: usize,
+        parent: Option<&TypeEnv<'_>>,
+    ) {
+        let subquery = |q: &Query, env: &TypeEnv<'_>| self.query_types_in(q, env);
+        let (tables, joined) = match i.checked_sub(from.len()) {
+            None => (&from[..i], &joins[..0]),
+            Some(j) => (from, &joins[..j]),
+        };
+        let left = self.from(tables, joined, parent);
+        let env = self.env(&left, parent, &subquery);
+        let tf = from.get(i).unwrap_or_else(|| &joins[i - from.len()].right);
+        if let Some((from, joins)) = tf.as_joins() {
+            return self.visit_from(from, joins, parent);
+        }
+        if let Some(scopes) = &self.scopes {
+            scopes.set_in_call(!matches!(tf, TableFactor::Subquery { .. }));
+        }
+        match tf {
+            TableFactor::Subquery { query, lateral, .. } => {
+                self.visit_query(query, if *lateral { Some(&env) } else { parent }, &[]);
             }
+            TableFactor::Unnest {
+                exprs,
+                is_call: false,
+                without_unnest: true,
+                ..
+            } if matches!(
+                exprs.as_slice(),
+                [Expr::Function { name, .. }] if srf::is_builtin_srf(name)
+            ) =>
+            {
+                if let [Expr::Function { name, args, .. }] = exprs.as_slice() {
+                    self.visit_builtin_srf(name, args, &env);
+                }
+            }
+            TableFactor::Unnest { exprs, .. } => {
+                exprs.iter().for_each(|e| self.visit_as(e, None, &env));
+            }
+            TableFactor::GenerateSeries {
+                start, stop, step, ..
+            } => {
+                let args = || {
+                    [Some(start), Some(stop), step.as_ref()]
+                        .into_iter()
+                        .flatten()
+                };
+                args().for_each(|e| self.visit(e, &env));
+                let types: Vec<_> = args().map(|e| static_type(e, &env)).collect();
+                let t = series_type(&types);
+                for (i, e) in args().enumerate() {
+                    let is_step =
+                        i == 2 && !matches!(t, DataType::Int4 | DataType::Int8 | DataType::Numeric);
+                    let t = if is_step {
+                        DataType::Interval
+                    } else {
+                        t.clone()
+                    };
+                    expect_type(e, Some(t), &env);
+                }
+            }
+            TableFactor::Table { .. } => {}
+        }
+        if let Some(scopes) = &self.scopes {
+            scopes.set_in_call(false);
+            self.note_factor(scopes, tf, &left, parent);
         }
     }
 
@@ -1109,15 +1286,20 @@ impl Describer<'_> {
         event: TriggerEvent,
         set: &[(String, Expr)],
     ) {
+        if self.scopes.is_some() {
+            return;
+        }
         // The statement finds out itself if this fails.
         let _ = (self.session).note_triggers(schema.as_deref(), table, event, set);
     }
 
     fn visit_insert(&self, s: &InsertStmt) {
+        self.open_scope();
         let mut inner = self.nested();
         inner.note_triggers(&s.schema, &s.table, TriggerEvent::Insert, &[]);
         inner.visit_ctes(&s.with, s.recursive, None);
         let table = inner.target(&s.schema, &s.table, s.alias.as_ref(), &[], &[]);
+        inner.note_target(s.alias.as_ref().unwrap_or(&s.table), &table);
         let type_of = |name: &str| {
             let i = table
                 .0
@@ -1135,12 +1317,30 @@ impl Describer<'_> {
         let env = inner.env(&table, None, &subquery);
         match &s.source {
             InsertSource::Values(rows) => {
+                // The columns of the table have no values yet.
+                let none = Relation::default();
+                let env = inner.env(&none, None, &subquery);
                 rows.iter().for_each(|r| inner.visit_row(r, &wanted, &env));
+                if let [first, _, ..] = &rows[..] {
+                    let column = |i| (format!("column{}", i + 1), None);
+                    inner.note_result("*VALUES*", || (0..first.len()).map(column).collect());
+                }
             }
-            InsertSource::Query(q) => inner.visit_query(q, None, &wanted),
+            InsertSource::Query(q) => {
+                inner.visit_query(q, None, &wanted);
+                inner.note_result("*SELECT*", || inner.query(q, None));
+            }
             InsertSource::DefaultValues => {}
         }
         if let Some(oc) = &s.on_conflict {
+            if matches!(oc.action, OnConflictAction::DoUpdate { .. }) {
+                inner.note_excluded(&table);
+            }
+            for name in &oc.target_columns {
+                if type_of(name).is_none() {
+                    inner.visit(&Expr::Identifier(name.clone()), &env);
+                }
+            }
             if let Some(e) = &oc.target_where {
                 inner.visit(e, &env);
             }
@@ -1167,12 +1367,18 @@ impl Describer<'_> {
             }
         }
         inner.visit_items(&s.returning, &env);
+        self.close_scope();
     }
 
     fn visit_update(&self, s: &UpdateStmt) {
+        self.open_scope();
         let mut inner = self.nested();
         inner.note_triggers(&s.schema, &s.table, TriggerEvent::Update, &s.assignments);
         inner.visit_ctes(&s.with, s.recursive, None);
+        if inner.scopes.is_some() {
+            let table = inner.target(&s.schema, &s.table, None, &[], &[]);
+            inner.note_target(s.alias.as_ref().unwrap_or(&s.table), &table);
+        }
         inner.visit_from(&s.from, &s.from_joins, None);
         let table = inner.target(
             &s.schema,
@@ -1194,12 +1400,18 @@ impl Describer<'_> {
             inner.visit_condition(e, "WHERE", &env);
         }
         inner.visit_items(&s.returning, &env);
+        self.close_scope();
     }
 
     fn visit_delete(&self, s: &DeleteStmt) {
+        self.open_scope();
         let mut inner = self.nested();
         inner.note_triggers(&s.schema, &s.table, TriggerEvent::Delete, &[]);
         inner.visit_ctes(&s.with, s.recursive, None);
+        if inner.scopes.is_some() {
+            let table = inner.target(&s.schema, &s.table, None, &[], &[]);
+            inner.note_target(s.alias.as_ref().unwrap_or(&s.table), &table);
+        }
         inner.visit_from(&s.using, &s.using_joins, None);
         let table = inner.target(
             &s.schema,
@@ -1214,6 +1426,7 @@ impl Describer<'_> {
             inner.visit_condition(e, "WHERE", &env);
         }
         inner.visit_items(&s.returning, &env);
+        self.close_scope();
     }
 }
 
@@ -1374,7 +1587,7 @@ impl Session {
 
     fn visit_statement(
         &self,
-        mut stmt: &Statement,
+        stmt: &Statement,
         params: &RefCell<Vec<Option<DataType>>>,
         check_types: bool,
     ) -> SqlResult<()> {
@@ -1382,20 +1595,50 @@ impl Session {
         describer.check_types = check_types;
         describer.params = params;
         describer.add_transitions();
-        while let Statement::Explain { inner, .. } = stmt {
-            stmt = inner;
-        }
-        match stmt {
-            Statement::Query(q) => describer.visit_query(q, None, &[]),
-            Statement::Insert(s) => describer.visit_insert(s),
-            Statement::Update(s) => describer.visit_update(s),
-            Statement::Delete(s) => describer.visit_delete(s),
-            Statement::Call(call) => drop(describer.call_types(call)),
-            _ => {}
-        }
+        describer.visit_statement(stmt);
         self.interrupt.check()?;
         let first = describer.problems.take().first;
-        first.map_or(Ok(()), Err)
+        first.map_or(Ok(()), |e| Err(self.explain_column(stmt, e)))
+    }
+
+    /// Add to the error of a statement what PostgreSQL says about a column that does not exist.
+    pub(super) fn explain_column(&self, stmt: &Statement, error: SqlError) -> SqlError {
+        self.explain_with(error, |d| d.visit_statement(stmt))
+    }
+
+    /// `explain_column` for an expression that belongs to a table.
+    pub(super) fn explain_expr(
+        &self,
+        expr: &Expr,
+        relation: &Relation,
+        error: SqlError,
+    ) -> SqlError {
+        self.explain_with(error, |d| {
+            d.open_scope();
+            for table in relation.0.chunk_by(|a, b| a.0 == b.0) {
+                if let (Some(scopes), Some(name)) = (&d.scopes, &table[0].0) {
+                    scopes.add(name.as_str(), column_names(table), Kind::Table);
+                }
+            }
+            let subquery = |q: &Query, env: &TypeEnv<'_>| d.query_types_in(q, env);
+            d.visit(expr, &d.env(relation, None, &subquery));
+        })
+    }
+
+    /// Only for an error that is certain, because `visit` looks at all names again.
+    #[inline(never)]
+    fn explain_with(&self, error: SqlError, visit: impl FnOnce(&Describer<'_>)) -> SqlError {
+        if error.sqlstate() != "42703" || error.fields().is_some() {
+            return error;
+        }
+        let scopes = Rc::new(Scopes::new(error.to_string()));
+        let params = self.param_types.clone();
+        let mut describer = Describer::new(self, None);
+        describer.params = &params;
+        describer.add_transitions();
+        describer.scopes = Some(Rc::clone(&scopes));
+        visit(&describer);
+        scopes.add_to(error)
     }
 
     /// What a query needs from around it, found by looking up its names without anything there.
@@ -1423,7 +1666,8 @@ impl Session {
         describer.visit_query(q, None, &[]);
         self.interrupt.check()?;
         let first = describer.problems.take().first;
-        first.map_or(Ok(()), Err)
+        let explain = |e| self.explain_with(e, |d| d.visit_query(q, None, &[]));
+        first.map_or(Ok(()), |e| Err(explain(e)))
     }
 
     /// Can there be a column or a function in `condition`, or in a query in it, that does not
@@ -1539,7 +1783,7 @@ impl Session {
                 TableExpr::Default(_) => SqlError::feature_not_supported(
                     "cannot use column reference in DEFAULT expression",
                 ),
-                _ => problem,
+                _ => self.explain_expr(expr, &relation, problem),
             });
         }
         let mut expr = expr.clone();
@@ -1610,12 +1854,20 @@ impl Session {
         }
         reject_calls(condition, "trigger WHEN conditions")?;
         self.check_functions(condition)?;
+        self.check_names(condition, relation)?;
         let describer = Describer::new(self, None);
         let subquery = |q: &Query, env: &TypeEnv<'_>| describer.query_types_in(q, env);
         let env = describer.env(relation, None, &subquery);
-        describer.visit(condition, &env);
-        describer.problems.take().first.map_or(Ok(()), Err)?;
         resolve_condition(&mut condition.clone(), &env, "WHEN")
+    }
+
+    /// Fails if `expr` has a name that is neither in `relation` nor in a query of its own.
+    pub(super) fn check_names(&self, expr: &Expr, relation: &Relation) -> SqlResult<()> {
+        let describer = Describer::new(self, None);
+        let subquery = |q: &Query, env: &TypeEnv<'_>| describer.query_types_in(q, env);
+        describer.visit(expr, &describer.env(relation, None, &subquery));
+        let first = describer.problems.take().first;
+        first.map_or(Ok(()), |e| Err(self.explain_expr(expr, relation, e)))
     }
 
     /// Call `f` with the types of the columns `names`.

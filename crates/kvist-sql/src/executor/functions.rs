@@ -2575,7 +2575,7 @@ impl Session {
 
     /// The value of `SELECT expr`.
     fn eval_apart(&self, expr: &Expr, params: &Params) -> SqlResult<Value> {
-        self.apart(params, || {
+        let eval = || {
             let ctes = self.initial_ctes();
             if contains_aggregate(expr) || contains_window(expr) || contains_srf(expr) {
                 let q = select_expr(expr.clone());
@@ -2586,6 +2586,9 @@ impl Session {
             let expr = self.resolve_expr(expr, &[], &[], &ctes)?;
             let env = RowEnv::empty(&params.values, &self.branch);
             self.eval_expr_full(&expr, &env, &ctes)
+        };
+        self.apart(params, || {
+            eval().map_err(|e| self.explain_expr(expr, &Default::default(), e))
         })
     }
 
@@ -2625,7 +2628,8 @@ impl Session {
                 }
                 _ => q,
             };
-            self.exec_query_with_ctes(q, &params.values, &ctes)
+            (self.exec_query_with_ctes(q, &params.values, &ctes))
+                .map_err(|e| self.explain_column(stmt, e))
         })
     }
 

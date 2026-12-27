@@ -1,0 +1,879 @@
+-- What is said about a column that does not exist: the name that was probably meant, or why one with
+-- that name cannot be used.
+# CREATE TABLE users (id INT PRIMARY KEY, name TEXT, email TEXT, created_at TIMESTAMPTZ);
+CREATE TABLE
+# CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, total INT, name TEXT, åäö TEXT, "Mixed Case" INT);
+CREATE TABLE
+# CREATE SCHEMA app; CREATE TABLE app.teams (id INT, title TEXT);
+CREATE SCHEMA
+CREATE TABLE
+# CREATE VIEW uv AS SELECT id, name AS label FROM users;
+CREATE VIEW
+# CREATE FUNCTION tf() RETURNS TABLE (alpha INT, beta INT) LANGUAGE sql AS 'SELECT 1, 2';
+CREATE FUNCTION
+
+-- Names of tables, and how close a name has to be
+# SELECT nme FROM users;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# SELECT nme FROM users AS u;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "u.name".
+# SELECT u.nme FROM users AS u;
+ERROR 42703 column u.nme does not exist
+  hint: Perhaps you meant to reference the column "u.name".
+# SELECT users.nme FROM users;
+ERROR 42703 column users.nme does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# SELECT 1 FROM users WHERE emial = 'x';
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# SELECT 1 FROM users ORDER BY emial;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# SELECT 1 FROM users GROUP BY emial;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# SELECT 1 FROM users GROUP BY id HAVING max(emial) = 'x';
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# SELECT name AS label FROM users ORDER BY labl;
+ERROR 42703 column "labl" does not exist
+# SELECT 1 FROM users u JOIN orders o ON u.id = o.usr_id;
+ERROR 42703 column o.usr_id does not exist
+  hint: Perhaps you meant to reference the column "o.user_id".
+# SELECT 1 FROM users u JOIN orders o ON u.idd = o.user_id;
+ERROR 42703 column u.idd does not exist
+  hint: Perhaps you meant to reference the column "u.id".
+# SELECT nme FROM users u JOIN orders o ON true;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "u.name" or the column "o.name".
+# SELECT nme FROM users u JOIN orders o USING (id);
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "u.name" or the column "o.name".
+# SELECT nme FROM users u, orders o, users v;
+ERROR 42703 column "nme" does not exist
+# SELECT totl FROM users u, orders o;
+ERROR 42703 column "totl" does not exist
+  hint: Perhaps you meant to reference the column "o.total".
+# SELECT 1 FROM users u JOIN orders o ON o.totl = 1 JOIN app.teams t ON true;
+ERROR 42703 column o.totl does not exist
+  hint: Perhaps you meant to reference the column "o.total".
+# SELECT 1 FROM users u JOIN orders o ON titl = 1 JOIN app.teams t ON true;
+ERROR 42703 column "titl" does not exist
+  hint: Perhaps you meant to reference the column "o.total".
+# SELECT 1 FROM users u JOIN orders o ON title = 'a' JOIN app.teams t ON true;
+ERROR 42703 column "title" does not exist
+# SELECT titl FROM app.teams;
+ERROR 42703 column "titl" does not exist
+  hint: Perhaps you meant to reference the column "teams.title".
+# SELECT app.teams.titl FROM app.teams;
+ERROR 42703 column teams.titl does not exist
+  hint: Perhaps you meant to reference the column "teams.title".
+# SELECT public.users.nme FROM users;
+ERROR 42703 column users.nme does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# SELECT nope FROM users;
+ERROR 42703 column "nope" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# SELECT xx FROM users;
+ERROR 42703 column "xx" does not exist
+# SELECT ix FROM users;
+ERROR 42703 column "ix" does not exist
+  hint: Perhaps you meant to reference the column "users.id".
+# SELECT i FROM users;
+ERROR 42703 column "i" does not exist
+# SELECT idx FROM users;
+ERROR 42703 column "idx" does not exist
+  hint: Perhaps you meant to reference the column "users.id".
+# SELECT idxy FROM users;
+ERROR 42703 column "idxy" does not exist
+  hint: Perhaps you meant to reference the column "users.id".
+# SELECT user_nme FROM users;
+ERROR 42703 column "user_nme" does not exist
+# SELECT creatd_at FROM users;
+ERROR 42703 column "creatd_at" does not exist
+  hint: Perhaps you meant to reference the column "users.created_at".
+# SELECT createdat FROM users;
+ERROR 42703 column "createdat" does not exist
+  hint: Perhaps you meant to reference the column "users.created_at".
+# SELECT created_on FROM users;
+ERROR 42703 column "created_on" does not exist
+  hint: Perhaps you meant to reference the column "users.created_at".
+# SELECT creation_at FROM users;
+ERROR 42703 column "creation_at" does not exist
+  hint: Perhaps you meant to reference the column "users.created_at".
+# SELECT aao FROM orders;
+ERROR 42703 column "aao" does not exist
+# SELECT åäx FROM orders;
+ERROR 42703 column "åäx" does not exist
+  hint: Perhaps you meant to reference the column "orders.åäö".
+# SELECT åax FROM orders;
+ERROR 42703 column "åax" does not exist
+  hint: Perhaps you meant to reference the column "orders.åäö".
+# SELECT åxx FROM orders;
+ERROR 42703 column "åxx" does not exist
+  hint: Perhaps you meant to reference the column "orders.åäö".
+# SELECT "Mixed Cas" FROM orders;
+ERROR 42703 column "Mixed Cas" does not exist
+  hint: Perhaps you meant to reference the column "orders.Mixed Case".
+# SELECT "Nme" FROM users;
+ERROR 42703 column "Nme" does not exist
+# SELECT NMEE FROM users;
+ERROR 42703 column "nmee" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+
+-- Subqueries, `WITH` and views
+# SELECT x FROM (SELECT id AS xy, name FROM users) s;
+ERROR 42703 column "x" does not exist
+# SELECT xyy FROM (SELECT id AS xy, name FROM users) s;
+ERROR 42703 column "xyy" does not exist
+  hint: Perhaps you meant to reference the column "s.xy".
+# SELECT xyy FROM (SELECT id AS xy, name FROM users);
+ERROR 42703 column "xyy" does not exist
+  hint: Perhaps you meant to reference the column "unnamed_subquery.xy".
+# SELECT nmae FROM (SELECT nme FROM users) s;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# WITH c AS (SELECT id AS ident FROM users) SELECT idnt FROM c;
+ERROR 42703 column "idnt" does not exist
+  hint: Perhaps you meant to reference the column "c.ident".
+# WITH c AS (SELECT idnt FROM users) SELECT idnt FROM c;
+ERROR 42703 column "idnt" does not exist
+  hint: Perhaps you meant to reference the column "users.id".
+# WITH c(ident) AS (SELECT id FROM users) SELECT idnt FROM c d;
+ERROR 42703 column "idnt" does not exist
+  hint: Perhaps you meant to reference the column "d.ident".
+# SELECT labl FROM uv;
+ERROR 42703 column "labl" does not exist
+  hint: Perhaps you meant to reference the column "uv.label".
+# SELECT (SELECT totl FROM orders o) FROM users u;
+ERROR 42703 column "totl" does not exist
+  hint: Perhaps you meant to reference the column "o.total".
+# SELECT (SELECT emial FROM orders o) FROM users u;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "u.email".
+# SELECT (SELECT nme FROM orders o) FROM users u;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "o.name" or the column "u.name".
+# SELECT 1 FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.usr_id = u.id);
+ERROR 42703 column o.usr_id does not exist
+  hint: Perhaps you meant to reference the column "o.user_id".
+# SELECT 1 FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.idd);
+ERROR 42703 column u.idd does not exist
+  hint: Perhaps you meant to reference the column "u.id".
+# SELECT 1 FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.emial);
+ERROR 42703 column u.emial does not exist
+  hint: Perhaps you meant to reference the column "u.email".
+
+-- The name of the table counts, too
+# SELECT u.totl FROM users u, orders o;
+ERROR 42703 column u.totl does not exist
+  hint: Perhaps you meant to reference the column "o.total".
+# SELECT u.total FROM users u, orders o;
+ERROR 42703 column u.total does not exist
+  hint: Perhaps you meant to reference the column "o.total".
+# SELECT u.total FROM users u, orders uu;
+ERROR 42703 column u.total does not exist
+  hint: Perhaps you meant to reference the column "uu.total".
+# SELECT u.totl FROM users u, orders uu;
+ERROR 42703 column u.totl does not exist
+  hint: Perhaps you meant to reference the column "uu.total".
+# SELECT u.total FROM users u, orders uuuu;
+ERROR 42703 column u.total does not exist
+  hint: Perhaps you meant to reference the column "uuuu.total".
+# SELECT u.total FROM users u, orders uuuuu;
+ERROR 42703 column u.total does not exist
+
+-- Tables that the name cannot refer to
+# SELECT 1 FROM users u, (SELECT emial) s;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "u.email".
+# SELECT 1 FROM users u, (SELECT email) s;
+ERROR 42703 column "email" does not exist
+  detail: There is a column named "email" in table "u", but it cannot be referenced from this part of the query.
+  hint: To reference that column, you must mark this subquery with LATERAL.
+# SELECT 1 FROM users u, LATERAL (SELECT emial) s;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "u.email".
+# SELECT 1 FROM (SELECT emial) s, users u;
+ERROR 42703 column "emial" does not exist
+# SELECT 1 FROM users u, (SELECT emial FROM orders) s;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "u.email".
+
+-- Writes
+# INSERT INTO users (id, nme) VALUES (1, 'a');
+ERROR 42703 column "nme" of relation "users" does not exist
+# INSERT INTO users (id, name) VALUES (1, nme);
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# INSERT INTO users (id, name) VALUES (1, name);
+ERROR 42703 column "name" does not exist
+  detail: There is a column named "name" in table "users", but it cannot be referenced from this part of the query.
+# INSERT INTO users (id, name) VALUES (1, 'a'), (2, nme);
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# INSERT INTO users (id, name) SELECT id, emial FROM orders;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# INSERT INTO users (id, name) SELECT id, email FROM orders;
+ERROR 42703 column "email" does not exist
+  detail: There is a column named "email" in table "users", but it cannot be referenced from this part of the query.
+# INSERT INTO users (id, name) SELECT id, usr_id FROM orders;
+ERROR 42703 column "usr_id" does not exist
+  hint: Perhaps you meant to reference the column "orders.user_id".
+# INSERT INTO users (id, name) SELECT id, nme FROM orders;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "orders.name" or the column "users.name".
+# INSERT INTO users (id, name) VALUES (1, 'a') RETURNING nme;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (idd) DO NOTHING;
+ERROR 42703 column "idd" does not exist
+  hint: Perhaps you meant to reference the column "users.id".
+# INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET nme = 'a';
+ERROR 42703 column "nme" of relation "users" does not exist
+# INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET name = nme;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name" or the column "excluded.name".
+# INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET name = excluded.nme;
+ERROR 42703 column excluded.nme does not exist
+  hint: Perhaps you meant to reference the column "excluded.name".
+# INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET name = users.nme;
+ERROR 42703 column users.nme does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET name = 'b' WHERE nme = 'c';
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name" or the column "excluded.name".
+# INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET name = 'b' RETURNING nme;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name" or the column "excluded.name".
+# INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (id) DO NOTHING RETURNING nme;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (id) WHERE nme = 'a' DO NOTHING;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# INSERT INTO users AS u (id, name) VALUES (1, 'a') RETURNING nme;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "u.name".
+# UPDATE users SET nme = 'a';
+ERROR 42703 column "nme" of relation "users" does not exist
+# UPDATE users SET name = emial;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# UPDATE users u SET name = emial;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "u.email".
+# UPDATE users u SET name = 'x' WHERE emial = 'a';
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "u.email".
+# UPDATE users u SET name = 'x' RETURNING emial;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "u.email".
+# UPDATE users u SET name = o.totl FROM orders o;
+ERROR 42703 column o.totl does not exist
+  hint: Perhaps you meant to reference the column "o.total".
+# UPDATE users u SET name = nme FROM orders o;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "u.name" or the column "o.name".
+# UPDATE users u SET name = 'x' FROM orders o JOIN app.teams t ON emial = 'a';
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "u.email".
+# UPDATE users u SET name = 'x' FROM orders o JOIN app.teams t ON email = 'a';
+ERROR 42703 column "email" does not exist
+  detail: There is a column named "email" in table "u", but it cannot be referenced from this part of the query.
+# UPDATE users u SET name = 'x' FROM (SELECT emial) s;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "u.email".
+# UPDATE users u SET name = 'x' FROM (SELECT email) s;
+ERROR 42703 column "email" does not exist
+  detail: There is a column named "email" in table "u", but it cannot be referenced from this part of the query.
+# UPDATE users u SET name = (SELECT totl FROM orders);
+ERROR 42703 column "totl" does not exist
+  hint: Perhaps you meant to reference the column "orders.total".
+# DELETE FROM users WHERE emial = 'a';
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# DELETE FROM users u WHERE u.emial = 'a';
+ERROR 42703 column u.emial does not exist
+  hint: Perhaps you meant to reference the column "u.email".
+# DELETE FROM users u USING orders o WHERE o.usr_id = u.id;
+ERROR 42703 column o.usr_id does not exist
+  hint: Perhaps you meant to reference the column "o.user_id".
+# DELETE FROM users u USING orders o WHERE nme = '';
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "u.name" or the column "o.name".
+# DELETE FROM users RETURNING emial;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+
+-- Functions in `FROM`
+# SELECT alpa FROM tf();
+ERROR 42703 column "alpa" does not exist
+  hint: Perhaps you meant to reference the column "tf.alpha".
+# SELECT bta FROM tf() AS f;
+ERROR 42703 column "bta" does not exist
+  hint: Perhaps you meant to reference the column "f.beta".
+# SELECT x.alpa FROM tf() AS x;
+ERROR 42703 column x.alpa does not exist
+  hint: Perhaps you meant to reference the column "x.alpha".
+# SELECT generate_serie FROM generate_series(1, 2);
+ERROR 42703 column "generate_serie" does not exist
+  hint: Perhaps you meant to reference the column "generate_series.generate_series".
+# SELECT nn FROM generate_series(1, 2) AS num;
+ERROR 42703 column "nn" does not exist
+# SELECT nu FROM generate_series(1, 2) AS num;
+ERROR 42703 column "nu" does not exist
+  hint: Perhaps you meant to reference the column "num.num".
+# SELECT nu FROM generate_series(1, 2) AS g(num);
+ERROR 42703 column "nu" does not exist
+  hint: Perhaps you meant to reference the column "g.num".
+# SELECT unnst FROM unnest(ARRAY[1]);
+ERROR 42703 column "unnst" does not exist
+  hint: Perhaps you meant to reference the column "unnest.unnest".
+# SELECT ordinalty FROM unnest(ARRAY[1]) WITH ORDINALITY;
+ERROR 42703 column "ordinalty" does not exist
+  hint: Perhaps you meant to reference the column "unnest.ordinality".
+# SELECT keyy FROM jsonb_each('{}');
+ERROR 42703 column "keyy" does not exist
+  hint: Perhaps you meant to reference the column "jsonb_each.key".
+# SELECT valu FROM jsonb_each('{}') AS e;
+ERROR 42703 column "valu" does not exist
+  hint: Perhaps you meant to reference the column "e.value".
+# SELECT * FROM lower('a') WHERE lowr = 'a';
+ERROR 42703 column "lowr" does not exist
+  hint: Perhaps you meant to reference the column "lower.lower".
+# SELECT unnst FROM round(1.2);
+ERROR 42703 column "unnst" does not exist
+# SELECT * FROM round(1.2);
+round
+ 1
+SELECT 1
+# SELECT column3 FROM (VALUES (1, 2)) v;
+ERROR 42703 column "column3" does not exist
+  hint: Perhaps you meant to reference the column "v.column1" or the column "v.column2".
+# SELECT colum1 FROM (VALUES (1, 2));
+ERROR 42703 column "colum1" does not exist
+  hint: Perhaps you meant to reference the column "unnamed_subquery.column1".
+# SELECT colum1 FROM (VALUES (1)) v;
+ERROR 42703 column "colum1" does not exist
+  hint: Perhaps you meant to reference the column "v.column1".
+# SELECT aa FROM (VALUES (1)) v(aab);
+ERROR 42703 column "aa" does not exist
+  hint: Perhaps you meant to reference the column "v.aab".
+
+-- Set operations and `VALUES`
+# SELECT 1 FROM users u UNION SELECT nme FROM users;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# SELECT id FROM users UNION SELECT id FROM orders ORDER BY idd;
+ERROR 42703 column "idd" does not exist
+  hint: Perhaps you meant to reference the column "*SELECT* 1.id" or the column "*SELECT* 2.id".
+# SELECT name FROM users UNION SELECT name FROM orders ORDER BY nme;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "*SELECT* 1.name" or the column "*SELECT* 2.name".
+# VALUES (1), (2) ORDER BY colum1;
+ERROR 42703 column "colum1" does not exist
+  hint: Perhaps you meant to reference the column "*VALUES*.column1".
+
+-- System columns and catalogs
+# SELECT ctd FROM users;
+ERROR 42703 column "ctd" does not exist
+# SELECT ctidd FROM users;
+ERROR 42703 column "ctidd" does not exist
+# SELECT 1 FROM users u, (SELECT ctid) s;
+ERROR 42703 column "ctid" does not exist
+  detail: There is a column named "ctid" in table "u", but it cannot be referenced from this part of the query.
+  hint: To reference that column, you must mark this subquery with LATERAL.
+# INSERT INTO users (id, name) VALUES (1, ctid);
+ERROR 42703 column "ctid" does not exist
+  detail: There is a column named "ctid" in table "users", but it cannot be referenced from this part of the query.
+# SELECT cti FROM (SELECT ctid FROM users) s;
+ERROR 42703 column "cti" does not exist
+  hint: Perhaps you meant to reference the column "s.ctid".
+# WITH c AS (SELECT ctid FROM users) SELECT cti FROM c;
+ERROR 42703 column "cti" does not exist
+  hint: Perhaps you meant to reference the column "c.ctid".
+# SELECT rlname FROM pg_class;
+ERROR 42703 column "rlname" does not exist
+  hint: Perhaps you meant to reference the column "pg_class.relname".
+# SELECT table_nme FROM information_schema.tables;
+ERROR 42703 column "table_nme" does not exist
+  hint: Perhaps you meant to reference the column "tables.table_name".
+# SELECT typnamee FROM pg_type t;
+ERROR 42703 column "typnamee" does not exist
+  hint: Perhaps you meant to reference the column "t.typname".
+# SELECT tablename FROM information_schema.tables;
+ERROR 42703 column "tablename" does not exist
+  hint: Perhaps you meant to reference the column "tables.table_name".
+
+-- Other places in a query
+# SELECT nme FROM users LIMIT emial;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# SELECT 1 FROM users LIMIT emial;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# SELECT sum(id) OVER (PARTITION BY emial) FROM users;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# SELECT emial, nme FROM users;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# SELECT nme FROM users u, LATERAL (SELECT emial) s;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "u.email".
+# SELECT nme FROM users ORDER BY emial;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# SELECT count(*) FILTER (WHERE emial = '') FROM users;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# SELECT 1 FROM users u JOIN (SELECT id, usr_id FROM orders) o ON true;
+ERROR 42703 column "usr_id" does not exist
+  hint: Perhaps you meant to reference the column "orders.user_id".
+# SELECT o.idd FROM users u JOIN (SELECT id, user_id FROM orders) o ON o.id = u.id;
+ERROR 42703 column o.idd does not exist
+  hint: Perhaps you meant to reference the column "o.id".
+
+-- Only columns of expressions have hints
+# SELECT 1 FROM users u JOIN orders o USING (naem);
+ERROR 42703 column "naem" specified in USING clause does not exist in left table
+# SELECT usr.name FROM users;
+ERROR 42P01 missing FROM-clause entry for table "usr"
+# SELECT nam.id FROM users;
+ERROR 42P01 missing FROM-clause entry for table "nam"
+
+-- Expressions of tables
+# ALTER TABLE users ADD CHECK (nme <> '');
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# CREATE INDEX ON users (nme);
+ERROR 42703 column "nme" does not exist
+# CREATE INDEX ON users (lower(nme));
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# CREATE INDEX ON users (id) WHERE nme = '';
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# ALTER TABLE users DROP COLUMN nme;
+ERROR 42703 column "nme" of relation "users" does not exist
+# ALTER TABLE users ADD COLUMN g INT GENERATED ALWAYS AS (idd + 1) STORED;
+ERROR 42703 column "idd" does not exist
+  hint: Perhaps you meant to reference the column "users.id".
+# CREATE TABLE zz (abcd INT CHECK (abc > 1));
+ERROR 42703 column "abc" does not exist
+  hint: Perhaps you meant to reference the column "zz.abcd".
+# CREATE TABLE zz (abcd INT, e INT GENERATED ALWAYS AS (abc) STORED);
+ERROR 42703 column "abc" does not exist
+  hint: Perhaps you meant to reference the column "zz.abcd".
+# CREATE TABLE zz (abcd INT DEFAULT abc);
+ERROR 0A000 cannot use column reference in DEFAULT expression
+# CREATE VIEW zz AS SELECT nme FROM users;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# EXPLAIN SELECT nme FROM users;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+
+-- Other statements
+# COPY (SELECT nme FROM users) TO STDOUT;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# COPY users (nme) FROM STDIN;
+ERROR 42703 column "nme" of relation "users" does not exist
+
+-- More of `WITH`
+# WITH n AS (SELECT 1 AS aaa), m AS (SELECT aab FROM n) SELECT 1;
+ERROR 42703 column "aab" does not exist
+  hint: Perhaps you meant to reference the column "n.aaa".
+# WITH m AS (UPDATE users SET name = 'a' RETURNING nme) SELECT 1;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# WITH m AS (DELETE FROM users WHERE nme = 'a') SELECT 1;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# WITH m AS (INSERT INTO users(id) VALUES (1) RETURNING idd) SELECT 1;
+ERROR 42703 column "idd" does not exist
+  hint: Perhaps you meant to reference the column "users.id".
+# WITH m AS (SELECT 1 AS totl) INSERT INTO users(id) SELECT tot FROM m;
+ERROR 42703 column "tot" does not exist
+  hint: Perhaps you meant to reference the column "m.totl".
+# WITH RECURSIVE r AS (SELECT 1 AS num UNION ALL SELECT nu + 1 FROM r) SELECT num FROM r;
+ERROR 42703 column "nu" does not exist
+  hint: Perhaps you meant to reference the column "r.num" or the column "*SELECT* 1.num".
+# SELECT nme FROM users, users u;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name" or the column "u.name".
+# SELECT nme FROM users u CROSS JOIN LATERAL (SELECT u.name AS nam) s;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "u.name".
+# SELECT emial FROM (SELECT email, name FROM users) s, (SELECT email AS emal FROM users) t;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "t.emal".
+
+-- More of set operations
+# SELECT id FROM users UNION SELECT idd FROM app.teams;
+ERROR 42703 column "idd" does not exist
+  hint: Perhaps you meant to reference the column "teams.id" or the column "*SELECT* 1.id".
+# SELECT 1 AS foo UNION SELECT foo;
+ERROR 42703 column "foo" does not exist
+  detail: There is a column named "foo" in table "*SELECT* 1", but it cannot be referenced from this part of the query.
+# SELECT 1 AS foo UNION SELECT fooo;
+ERROR 42703 column "fooo" does not exist
+  hint: Perhaps you meant to reference the column "*SELECT* 1.foo".
+# SELECT 1 AS foo UNION SELECT 2 UNION SELECT fooo;
+ERROR 42703 column "fooo" does not exist
+  hint: Perhaps you meant to reference the column "*SELECT* 1.foo".
+# SELECT 1 AS foo UNION (SELECT 2 AS fob UNION SELECT fooo);
+ERROR 42703 column "fooo" does not exist
+  hint: Perhaps you meant to reference the column "*SELECT* 1.foo".
+# SELECT 1 AS foo UNION SELECT 2 AS fooo UNION SELECT 3 ORDER BY fooz;
+ERROR 42703 column "fooz" does not exist
+  hint: Perhaps you meant to reference the column "*SELECT* 1.foo" or the column "*SELECT* 2.fooo".
+# SELECT 1 AS foo UNION SELECT 2 AS bar ORDER BY bar;
+ERROR 42703 column "bar" does not exist
+  detail: There is a column named "bar" in table "*SELECT* 2", but it cannot be referenced from this part of the query.
+# (SELECT 1 AS foo ORDER BY fooo) UNION SELECT 2;
+ERROR 42703 column "fooo" does not exist
+
+-- `LATERAL` and joins
+# SELECT 1 FROM users u, orders o, (SELECT name) s;
+ERROR 42703 column "name" does not exist
+  detail: There are columns named "name", but they are in tables that cannot be referenced from this part of the query.
+  hint: Try using a table-qualified name.
+# SELECT 1 FROM users u, orders o, (SELECT email) s;
+ERROR 42703 column "email" does not exist
+  detail: There is a column named "email" in table "u", but it cannot be referenced from this part of the query.
+  hint: To reference that column, you must mark this subquery with LATERAL.
+# SELECT 1 FROM users u JOIN (SELECT email) s ON true;
+ERROR 42703 column "email" does not exist
+  detail: There is a column named "email" in table "u", but it cannot be referenced from this part of the query.
+  hint: To reference that column, you must mark this subquery with LATERAL.
+# SELECT 1 FROM users u LEFT JOIN (SELECT email) s ON true;
+ERROR 42703 column "email" does not exist
+  detail: There is a column named "email" in table "u", but it cannot be referenced from this part of the query.
+  hint: To reference that column, you must mark this subquery with LATERAL.
+# SELECT 1 FROM users u RIGHT JOIN (SELECT email) s ON true;
+ERROR 42703 column "email" does not exist
+  detail: There is a column named "email" in table "u", but it cannot be referenced from this part of the query.
+# SELECT 1 FROM users u FULL JOIN (SELECT email) s ON true;
+ERROR 42703 column "email" does not exist
+  detail: There is a column named "email" in table "u", but it cannot be referenced from this part of the query.
+# SELECT 1 FROM users u, (orders o JOIN (SELECT email) s ON true);
+ERROR 42703 column "email" does not exist
+  detail: There is a column named "email" in table "u", but it cannot be referenced from this part of the query.
+  hint: To reference that column, you must mark this subquery with LATERAL.
+# SELECT 1 FROM users u, (SELECT 1 WHERE EXISTS (SELECT email)) s;
+ERROR 42703 column "email" does not exist
+  detail: There is a column named "email" in table "u", but it cannot be referenced from this part of the query.
+  hint: To reference that column, you must mark this subquery with LATERAL.
+# SELECT 1 FROM users u, (SELECT 1 FROM orders o, (SELECT email) x) s;
+ERROR 42703 column "email" does not exist
+  detail: There is a column named "email" in table "u", but it cannot be referenced from this part of the query.
+  hint: To reference that column, you must mark this subquery with LATERAL.
+# SELECT 1 FROM users u, (SELECT 1 FROM orders o, LATERAL (SELECT email) x) s;
+ERROR 42703 column "email" does not exist
+  detail: There is a column named "email" in table "u", but it cannot be referenced from this part of the query.
+  hint: To reference that column, you must mark this subquery with LATERAL.
+# SELECT 1 FROM users u, orders o JOIN app.teams t ON emial = 'a';
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "u.email".
+# SELECT 1 FROM users u, (orders o JOIN app.teams t ON emial = 'a');
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "u.email".
+# SELECT 1 FROM orders o JOIN app.teams t ON emial = 'a', users u;
+ERROR 42703 column "emial" does not exist
+# SELECT 1 FROM orders o JOIN app.teams t ON email = 'a', users u;
+ERROR 42703 column "email" does not exist
+# SELECT 1 FROM orders o JOIN app.teams t ON email = 'a' JOIN users u ON true;
+ERROR 42703 column "email" does not exist
+# SELECT 1 FROM (orders o JOIN app.teams t ON emial = 'a') JOIN users u ON true;
+ERROR 42703 column "emial" does not exist
+# SELECT 1 FROM (orders o JOIN app.teams t ON emial = 'a'), users u;
+ERROR 42703 column "emial" does not exist
+# SELECT 1 FROM users u, generate_series(1, idd);
+ERROR 42703 column "idd" does not exist
+  hint: Perhaps you meant to reference the column "u.id".
+# SELECT 1 FROM users u, generate_series(1, id) g, unnest(ARRAY[idd]);
+ERROR 42703 column "idd" does not exist
+  hint: Perhaps you meant to reference the column "u.id".
+# SELECT 1 FROM generate_series(1, idd), users u;
+ERROR 42703 column "idd" does not exist
+# SELECT 1 FROM users u, unnest(ARRAY[emial]);
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "u.email".
+# SELECT 1 FROM users u, (SELECT 1 FROM generate_series(1, id)) s;
+ERROR 42703 column "id" does not exist
+  detail: There is a column named "id" in table "u", but it cannot be referenced from this part of the query.
+# SELECT 1 FROM users u, (SELECT 1 FROM generate_series(1, (SELECT id))) s;
+ERROR 42703 column "id" does not exist
+  detail: There is a column named "id" in table "u", but it cannot be referenced from this part of the query.
+  hint: To reference that column, you must mark this subquery with LATERAL.
+# SELECT 1 FROM users u, (orders o RIGHT JOIN (SELECT email) s ON true);
+ERROR 42703 column "email" does not exist
+  detail: There is a column named "email" in table "u", but it cannot be referenced from this part of the query.
+  hint: To reference that column, you must mark this subquery with LATERAL.
+# SELECT 1 FROM users u, orders o RIGHT JOIN (SELECT total) s ON true;
+ERROR 42703 column "total" does not exist
+  detail: There is a column named "total" in table "o", but it cannot be referenced from this part of the query.
+
+-- Other tables that an `INSERT` has
+# INSERT INTO users (id, name) SELECT id, name FROM orders RETURNING nme;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name" or the column "*SELECT*.name".
+# INSERT INTO users (id, name) SELECT id, name FROM orders RETURNING totl;
+ERROR 42703 column "totl" does not exist
+# INSERT INTO users (id, name) VALUES (1, 'a'), (2, 'b') RETURNING colum1;
+ERROR 42703 column "colum1" does not exist
+  hint: Perhaps you meant to reference the column "*VALUES*.column1".
+# INSERT INTO users (id, name) VALUES (1, 'a') RETURNING colum1;
+ERROR 42703 column "colum1" does not exist
+# INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (idd) DO UPDATE SET name = 'b';
+ERROR 42703 column "idd" does not exist
+  hint: Perhaps you meant to reference the column "users.id" or the column "excluded.id".
+# INSERT INTO users (id, name) VALUES (1, 'a') ON CONFLICT (id) WHERE nme = 'a' DO UPDATE SET name = 'b';
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name" or the column "excluded.name".
+# INSERT INTO users (id, name) SELECT id, name FROM orders ON CONFLICT (id) DO UPDATE SET name = nme;
+ERROR 42703 column "nme" does not exist
+# INSERT INTO users (id, name) SELECT id, name AS nmae FROM orders ON CONFLICT (id) DO UPDATE SET name = nmae;
+ERROR 42703 column "nmae" does not exist
+  detail: There is a column named "nmae" in table "*SELECT*", but it cannot be referenced from this part of the query.
+# INSERT INTO users (id, name) VALUES (1, (SELECT emial FROM orders));
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# INSERT INTO users (id, name) VALUES (idd, 'a');
+ERROR 42703 column "idd" does not exist
+  hint: Perhaps you meant to reference the column "users.id".
+# INSERT INTO users (id, name) VALUES (id, 'a');
+ERROR 42703 column "id" does not exist
+  detail: There is a column named "id" in table "users", but it cannot be referenced from this part of the query.
+# INSERT INTO users VALUES (1, 'a', emial);
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# INSERT INTO users (id) SELECT x FROM (VALUES (1)) v(xy);
+ERROR 42703 column "x" does not exist
+# INSERT INTO users (id) (VALUES (1), (idd));
+ERROR 42703 column "idd" does not exist
+  hint: Perhaps you meant to reference the column "users.id".
+# INSERT INTO users (id) SELECT 1 UNION SELECT idd;
+ERROR 42703 column "idd" does not exist
+  hint: Perhaps you meant to reference the column "users.id".
+# UPDATE users SET (name, email) = (SELECT nme, 1 FROM orders);
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "orders.name" or the column "users.name".
+# UPDATE users SET (name, email) = (nme, 'x');
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# UPDATE users SET name = 'a' FROM users u WHERE nme = 'b';
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name" or the column "u.name".
+
+-- More places in a query
+# SELECT (SELECT emial) FROM users;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# SELECT (SELECT 1 FROM users WHERE totl = 1) FROM orders;
+ERROR 42703 column "totl" does not exist
+  hint: Perhaps you meant to reference the column "orders.total".
+# SELECT 1 FROM users u WHERE id IN (SELECT usr_id FROM orders);
+ERROR 42703 column "usr_id" does not exist
+  hint: Perhaps you meant to reference the column "orders.user_id".
+# SELECT 1 FROM users u WHERE id IN (SELECT o.usr_id FROM orders o WHERE o.id = u.id);
+ERROR 42703 column o.usr_id does not exist
+  hint: Perhaps you meant to reference the column "o.user_id".
+# SELECT 1 FROM users u WHERE id = ANY (SELECT usrid FROM orders);
+ERROR 42703 column "usrid" does not exist
+  hint: Perhaps you meant to reference the column "orders.user_id".
+# SELECT email FROM (SELECT id, nme FROM users) s WHERE emial = 1;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# SELECT nme.x FROM users nme;
+ERROR 42703 column nme.x does not exist
+# SELECT u FROM users uu;
+ERROR 42703 column "u" does not exist
+# SELECT uuu FROM users uu;
+ERROR 42703 column "uuu" does not exist
+# SELECT row_to_json(usr) FROM users;
+ERROR 42703 column "usr" does not exist
+# SELECT lower(emial) FROM users;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# SELECT CASE WHEN emial = '' THEN 1 END FROM users;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# SELECT DISTINCT ON (emial) id FROM users;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# SELECT emial::text, 1 FROM users;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# SELECT (emial) FROM users;
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# SELECT (u.emial).x FROM users u;
+ERROR 42703 column u.emial does not exist
+  hint: Perhaps you meant to reference the column "u.email".
+# SELECT (nme).x FROM users u;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "u.name".
+# SELECT * FROM users WHERE id = $1 AND nme = $2;
+ERROR 42P02 there is no parameter $1
+# SELECT nme FROM users FOR UPDATE;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# SELECT rank() OVER w FROM users WINDOW w AS (ORDER BY nme);
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# SELECT emial;
+ERROR 42703 column "emial" does not exist
+# SELECT idd FROM users WHERE false;
+ERROR 42703 column "idd" does not exist
+  hint: Perhaps you meant to reference the column "users.id".
+
+-- Too many or no matches
+# SELECT "NAM" FROM users;
+ERROR 42703 column "NAM" does not exist
+# SELECT nnn FROM (SELECT 1 AS nna, 2 AS nnb, 3 AS nnc) s;
+ERROR 42703 column "nnn" does not exist
+# SELECT nnn FROM (SELECT 1 AS nna, 2 AS nnb, 3 AS nnc, 4 AS nn) s;
+ERROR 42703 column "nnn" does not exist
+# SELECT nnnnn FROM (SELECT 1 AS nnnab, 2 AS nnncd, 3 AS nnnna) s;
+ERROR 42703 column "nnnnn" does not exist
+  hint: Perhaps you meant to reference the column "s.nnnna".
+# SELECT nnnnn FROM (SELECT 1 AS nnnab, 2 AS nnncd, 3 AS nnnef, 4 AS nnnna) s;
+ERROR 42703 column "nnnnn" does not exist
+  hint: Perhaps you meant to reference the column "s.nnnna".
+# SELECT nnnnn FROM (SELECT 1 AS nnnab, 2 AS nnncd, 3 AS nnnef, 4 AS nnngh) s;
+ERROR 42703 column "nnnnn" does not exist
+# SELECT "a.b" FROM (SELECT 1 AS "a.""c") s;
+ERROR 42703 column "a.b" does not exist
+
+-- Triggers and changes of tables
+# CREATE TABLE tt (id INT, name TEXT);
+CREATE TABLE
+# CREATE FUNCTION trf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+CREATE FUNCTION
+# CREATE TRIGGER tr BEFORE INSERT ON tt FOR EACH ROW WHEN (new.nme = '') EXECUTE FUNCTION trf();
+ERROR 42703 column new.nme does not exist
+  hint: Perhaps you meant to reference the column "new.name".
+# CREATE TRIGGER tr BEFORE INSERT ON tt FOR EACH ROW WHEN (nme = '') EXECUTE FUNCTION trf();
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "old.name" or the column "new.name".
+# CREATE TRIGGER tr BEFORE UPDATE OF nme ON tt FOR EACH ROW EXECUTE FUNCTION trf();
+ERROR 42703 column "nme" of relation "tt" does not exist
+# ALTER TABLE tt ADD COLUMN namee TEXT CHECK (nam <> '');
+ERROR 42703 column "nam" does not exist
+  hint: Perhaps you meant to reference the column "tt.name".
+# ALTER TABLE tt ADD COLUMN gg TEXT GENERATED ALWAYS AS (g) STORED;
+ERROR 42703 column "g" does not exist
+# ALTER TABLE tt ADD COLUMN ggg TEXT GENERATED ALWAYS AS (gggg) STORED;
+ERROR 42703 column "gggg" does not exist
+  hint: Perhaps you meant to reference the column "tt.ggg".
+# CREATE TABLE t2 (id INT, PRIMARY KEY (idd));
+ERROR 42703 column "idd" named in key does not exist
+# CREATE TABLE t2 (id INT, CHECK (t2.idd > 1));
+ERROR 42703 column t2.idd does not exist
+  hint: Perhaps you meant to reference the column "t2.id".
+# ALTER TABLE tt ADD UNIQUE (nme);
+ERROR 42703 column "nme" named in key does not exist
+
+-- More of catalogs
+# SELECT nspnme FROM pg_catalog.pg_namespace n;
+ERROR 42703 column "nspnme" does not exist
+  hint: Perhaps you meant to reference the column "n.nspname".
+# SELECT nspnme FROM pg_catalog.pg_namespace n JOIN pg_class c ON c.relnamespac = n.oid;
+ERROR 42703 column c.relnamespac does not exist
+  hint: Perhaps you meant to reference the column "c.relnamespace".
+# SELECT c.relnam FROM pg_catalog.pg_class c;
+ERROR 42703 column c.relnam does not exist
+  hint: Perhaps you meant to reference the column "c.relname" or the column "c.relam".
+# SELECT colum_name FROM information_schema.columns c WHERE table_name = 'users';
+ERROR 42703 column "colum_name" does not exist
+  hint: Perhaps you meant to reference the column "c.column_name".
+# SELECT column_nam FROM information_schema.columns c WHERE table_name = 'users';
+ERROR 42703 column "column_nam" does not exist
+  hint: Perhaps you meant to reference the column "c.column_name".
+
+-- Lookups by key, and aggregates
+# SELECT 1 FROM users WHERE nme = 'a' AND id = 1;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# SELECT 1 FROM users WHERE id = 1 AND users.nme = 'a';
+ERROR 42703 column users.nme does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# UPDATE users SET name = nme WHERE id = 1;
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# DELETE FROM users WHERE id = 1 AND nme = 'a';
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# SELECT count(idd) FROM users;
+ERROR 42703 column "idd" does not exist
+  hint: Perhaps you meant to reference the column "users.id".
+# SELECT max(u.idd) FROM users u;
+ERROR 42703 column u.idd does not exist
+  hint: Perhaps you meant to reference the column "u.id".
+# SELECT count(*) FROM users u WHERE u.idd = 1;
+ERROR 42703 column u.idd does not exist
+  hint: Perhaps you meant to reference the column "u.id".
+# BEGIN;
+BEGIN
+in transaction: T
+# SELECT 1 FROM users WHERE id = 1 AND nme = 'b';
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+in transaction: E
+# ROLLBACK;
+ROLLBACK
+
+-- Functions run their own statements
+# CREATE FUNCTION bad_plpgsql() RETURNS INT LANGUAGE plpgsql AS 'BEGIN PERFORM nme FROM users; RETURN 1; END';
+CREATE FUNCTION
+# SELECT bad_plpgsql();
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# CREATE FUNCTION bad_catalog() RETURNS INT LANGUAGE plpgsql AS 'BEGIN PERFORM rlname FROM pg_class; RETURN 1; END';
+CREATE FUNCTION
+# SELECT bad_catalog();
+ERROR 42703 column "rlname" does not exist
+  hint: Perhaps you meant to reference the column "pg_class.relname".
+# CREATE FUNCTION bad_write() RETURNS INT LANGUAGE plpgsql AS 'BEGIN UPDATE users SET name = emial; RETURN 1; END';
+CREATE FUNCTION
+# SELECT bad_write();
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# INSERT INTO users (id, name) VALUES (1, 'a');
+INSERT 0 1
+# CREATE FUNCTION bad_value() RETURNS INT LANGUAGE plpgsql AS 'DECLARE x TEXT; BEGIN x := (SELECT nme FROM users); RETURN 1; END';
+CREATE FUNCTION
+# SELECT bad_value();
+ERROR 42703 column "nme" does not exist
+  hint: Perhaps you meant to reference the column "users.name".
+# CREATE FUNCTION bad_condition() RETURNS INT LANGUAGE plpgsql AS 'BEGIN IF EXISTS (SELECT 1 FROM users WHERE emial = ''a'') THEN RETURN 1; END IF; RETURN 2; END';
+CREATE FUNCTION
+# SELECT bad_condition();
+ERROR 42703 column "emial" does not exist
+  hint: Perhaps you meant to reference the column "users.email".
+# CREATE FUNCTION bad_result() RETURNS TEXT LANGUAGE plpgsql AS 'BEGIN RETURN (SELECT rlname FROM pg_class LIMIT 1); END';
+CREATE FUNCTION
+# SELECT bad_result();
+ERROR 42703 column "rlname" does not exist
+  hint: Perhaps you meant to reference the column "pg_class.relname".
+# CREATE FUNCTION hint_of() RETURNS TEXT LANGUAGE plpgsql AS 'DECLARE h TEXT; BEGIN PERFORM nme FROM users; EXCEPTION WHEN undefined_column THEN GET STACKED DIAGNOSTICS h = PG_EXCEPTION_HINT; RETURN h; END';
+CREATE FUNCTION
+# SELECT hint_of();
+hint_of
+ Perhaps you meant to reference the column "users.name".
+SELECT 1
+# COPY (SELECT rlname FROM pg_class) TO STDOUT;
+ERROR 42703 column "rlname" does not exist
+  hint: Perhaps you meant to reference the column "pg_class.relname".
+# INSERT INTO tt VALUES (1, 'a');
+INSERT 0 1
+# ALTER TABLE tt ALTER COLUMN id TYPE BIGINT USING idd::bigint;
+ERROR 42703 column "idd" does not exist
+  hint: Perhaps you meant to reference the column "tt.id".

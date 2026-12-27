@@ -5,7 +5,7 @@ use crate::composite::RowField;
 use crate::error::{SqlError, SqlResult};
 use crate::executor::{
     contains_aggregate, contains_window, for_each_child, for_each_child_mut, for_each_column,
-    is_aggregate_call,
+    is_aggregate_call, is_builtin_srf,
 };
 use crate::geo::{GeometryTypeConstraint, SpatialKind};
 use crate::lexer::{Token, tokenize};
@@ -4516,7 +4516,8 @@ impl Parser {
                 });
             }
             let is_call = !is_builtin(&name);
-            if is_call && alias.is_none() {
+            // Those with other column names are left alone.
+            if alias.is_none() && !is_builtin_srf(&name) {
                 alias = Some(base_name(&name).to_string());
             }
             return Ok(TableFactor::Unnest {
