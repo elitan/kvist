@@ -674,5 +674,18 @@ mod tests {
             // One is for the orders.
             assert!(scans <= usual, "{filter}: {scans} scans, not {usual}");
         }
+        // The list of `IN` is made once, whoever needs it first.
+        for (list, joined, max_scans) in [
+            // It is short, so its values find the orders.
+            ("order_id FROM notes WHERE order_id < 10", &[][..], 1),
+            // It is too long for that, and the first try is enough.
+            ("order_id FROM notes", &[20], 1),
+            // Nothing matches, so the orders are scanned too.
+            ("order_id + 100000 FROM notes", &[20, 160], 2),
+        ] {
+            let (tried, _, scans) = read(&format!("o.id IN (SELECT {list})"), 20);
+            assert_eq!(tried, joined, "{list}");
+            assert_eq!(scans, max_scans, "{list}");
+        }
     }
 }
