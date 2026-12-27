@@ -9,6 +9,10 @@ description = "KvistDB embeddable library, standalone PG-wire branching server, 
 name = "kvistdb"
 path = "src/bin/kvistdb.rs"
 
+[features]
+default = ["jemalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+
 [dependencies]
 kvist-core.workspace = true
 kvist-store.workspace = true
@@ -33,6 +37,9 @@ libc.workspace = true
 tracing.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 ts-rs.workspace = true
+
+[target.'cfg(all(unix, not(target_env = "musl")))'.dependencies]
+tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }

@@ -8,6 +8,10 @@ publish = false
 name = "app"
 path = "src/main.rs"
 
+[features]
+default = ["jemalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+
 [dependencies]
 northstack.workspace = true
 kvist-core.workspace = true
@@ -37,6 +41,9 @@ tokio-util.workspace = true
 tracing.workspace = true
 ts-rs.workspace = true
 uuid.workspace = true
+
+[target.'cfg(all(unix, not(target_env = "musl")))'.dependencies]
+tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
 futures-util = "0.3"
