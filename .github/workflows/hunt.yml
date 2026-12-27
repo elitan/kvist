@@ -1,0 +1,42 @@
+# Test branch of the 10x Win Hunt: release builds of open pull requests, to measure them. Never merge.
+name: Hunt builds
+on:
+  push:
+    branches: [ "t3/10wh-mac-build" ]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: main, sha: e8793e4dba2fed6183a16d15a8f214a6d9e26ca4 }
+          - { name: pr286, sha: ffb18a55bffbae1353a06fe4abeebc895e9ec545 }
+          - { name: pr288, sha: 01f82c83b3034dd2be0960343bca5a0802cc30cb }
+          - { name: pr284, sha: 038d1531ecbf41ae10eb906b3c50f0dea6129137 }
+          - { name: pr287, sha: 1a9372095acfea79c096fe09a4eabd09135ea6d8 }
+          - { name: pr293, sha: 08074b4373bbae38abf24bfbd1409c92c7748593 }
+          - { name: pr275, sha: f0d11516104f402a5b79b85e9ca1f30c770d7fce }
+          - { name: pr267, sha: 643ce469621cdcc86e10f0436684604dd98b6e8a }
+          - { name: pr291, sha: 2a82e71d5762d6c23838b70159e8fb1e6518d245 }
+          - { name: pr296, sha: 1e887fd2f7bfb906eaade021735df9fd842c34c3 }
+          - { name: pr281, sha: 2dd67b0d8bddbb08e92b1d72c3a203b0d9910dab }
+          - { name: pr285, sha: 23a1d311d741d4780565ee47f4be66324f1e9490 }
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - run: cargo build --release --locked -p kvist-db --bin kvistdb
+      - run: mkdir out && cp target/release/kvistdb out/ && echo "${{ matrix.sha }}" > out/sha
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kvistdb-${{ matrix.name }}
+          path: out
+          retention-days: 3
