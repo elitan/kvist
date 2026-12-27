@@ -764,7 +764,7 @@ fn optional_filters_use_an_index() {
     let kind = "($1::text = 'id' AND id = $2::int OR $1::text = 'k' AND k = $2::int)";
     check(kind, &[text("id"), int(9)], "PkLookup");
     check(kind, &[text("k"), int(9)], "e_k");
-    check(kind, &[none.clone(), int(9)], "SeqScan");
+    check(kind, &[none.clone(), int(9)], "NoRows");
     let default = "k = COALESCE($1::int, k)";
     check(default, &[int(5)], "e_k");
     check(default, &off, "SeqScan");
@@ -774,11 +774,7 @@ fn optional_filters_use_an_index() {
         &off,
         "PkLookup",
     );
-    check(
-        "id = 5 AND ($1::int IS NOT NULL OR 1 = 2)",
-        &off,
-        "PkLookup",
-    );
+    check("id = 5 AND ($1::int IS NOT NULL OR 1 = 2)", &off, "NoRows");
 }
 
 /// These run for each row, or not at all, whatever the other side is.
@@ -813,6 +809,156 @@ fn an_optional_filter_keeps_effects_and_errors() {
     }
 }
 
+/// A name or a type that is wrong is an error, also in a filter that is off.
+#[test]
+fn an_optional_filter_does_not_hide_a_mistake() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE e (id INT PRIMARY KEY, k INT, note TEXT); CREATE INDEX e_k ON e (k);
+         INSERT INTO e SELECT i, i / 2, 'n' || i FROM generate_series(1, 60) i;
+         CREATE TABLE nothing (id INT PRIMARY KEY, k INT, note TEXT)",
+    );
+    let off = [Value::Null];
+    for mistake in [
+        "t.no_such_column = 5",
+        "no_such_column = 5",
+        "t.id = 'x'::text",
+        "t.id = 'x'",
+        "1 / (t.id - 5) = 5",
+        "no_such_function(t.id) = 5",
+        "t.note + 1 = 5",
+        "t.id = COALESCE(5, no_such_column)",
+        "t.id = COALESCE(5, t.note)",
+        "t.k",
+    ] {
+        for filter in [
+            format!("($1::int IS NULL OR {mistake})"),
+            format!("({mistake} OR $1::int IS NULL)"),
+            format!("t.k = 3 AND ($1::int IS NOT NULL AND {mistake} OR t.id = 5)"),
+            format!("({mistake} OR t.id = 5)"),
+        ] {
+            for sql in [
+                "SELECT * FROM e t WHERE ",
+                "SELECT count(*) FROM e t WHERE ",
+                "SELECT * FROM nothing t WHERE ",
+                "SELECT * FROM e t JOIN e f ON f.id = t.id WHERE ",
+                "SELECT * FROM e t LEFT JOIN nothing f ON f.id = t.id WHERE ",
+                "SELECT * FROM nothing f, e t WHERE f.id = t.id AND ",
+                "UPDATE e t SET note = 'x' WHERE ",
+                "UPDATE nothing t SET note = 'x' WHERE ",
+                "DELETE FROM e t WHERE ",
+            ] {
+                let mut outcome = |filter: &str| {
+                    let stmt = parse_one(&format!("{sql}{filter}")).unwrap();
+                    run(&mut s, "BEGIN");
+                    let res = s.execute_stmt(&stmt, &off);
+                    run(&mut s, "ROLLBACK");
+                    res.map(|r| (r.rows, r.rows_affected))
+                        .map_err(|e| (e.sqlstate(), e.to_string()))
+                };
+                // The planner does not look into this.
+                let want = outcome(&format!("({filter}) IS TRUE"));
+                assert_eq!(outcome(&filter), want, "{sql}{filter}");
+                // These can only fail for a row.
+                let is_certain = !matches!(mistake, "t.id = 'x'" | "1 / (t.id - 5) = 5");
+                assert!(want.is_err() || !is_certain, "{sql}{filter}");
+            }
+        }
+    }
+}
+
+/// All arguments of `COALESCE` decide how its value is compared.
+#[test]
+fn a_default_keeps_the_type_of_all_arguments() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+         CREATE TABLE v (id INT PRIMARY KEY, n NUMERIC, f FLOAT8, r FLOAT4, b BIGINT, d DATE,
+                         ts TIMESTAMPTZ, c CHAR(4), vc VARCHAR(4), t TEXT, m mood);
+         INSERT INTO v SELECT i, i, i, i, i, '2026-01-01'::date + i, '2026-01-01'::date + i,
+             'c' || i % 900, 'c' || i % 900, 'c' || i, 'sad' FROM generate_series(1, 2000) i;
+         UPDATE v SET n = 0.1, f = 0.1, r = 0.1, b = 9007199254740992, c = 'ab', vc = 'ab', t = 'ab',
+             m = 'ok' WHERE id = 1;
+         UPDATE v SET n = 0.10000000000000001, f = 0.5, b = 9007199254740993, t = 'ab  ',
+             m = 'happy' WHERE id = 2;
+         CREATE INDEX v_n ON v (n); CREATE INDEX v_f ON v (f); CREATE INDEX v_r ON v (r);
+         CREATE INDEX v_b ON v (b); CREATE INDEX v_d ON v (d); CREATE INDEX v_ts ON v (ts);
+         CREATE INDEX v_c ON v (c); CREATE INDEX v_vc ON v (vc); CREATE INDEX v_t ON v (t);
+         CREATE INDEX v_m ON v (m); CREATE TABLE one (x INT); INSERT INTO one VALUES (1)",
+    );
+    for (condition, want) in [
+        // As floats, both are 0.1.
+        ("v.n = COALESCE(0.1, v.f)", Some("1,2")),
+        ("v.n = COALESCE(0.1, v.n)", Some("1")),
+        ("v.n = COALESCE(0.1::float8, v.n)", Some("1,2")),
+        ("v.f = COALESCE(0.1, v.f)", Some("1")),
+        ("v.f = COALESCE(0.1, v.n)", None),
+        ("v.r = COALESCE(0.1, v.r)", None),
+        ("v.r = COALESCE(0.1::float4, v.r)", None),
+        ("v.b = COALESCE(9007199254740993, v.f)", Some("1,2")),
+        ("v.b = COALESCE(9007199254740993, v.b)", Some("2")),
+        ("v.b = COALESCE(9007199254740993, v.id)", Some("2")),
+        ("v.b = COALESCE(NULL, 9007199254740993, v.f)", Some("1,2")),
+        (
+            "v.b = COALESCE(NULL::float8, 9007199254740993, v.b)",
+            Some("1,2"),
+        ),
+        ("v.b = COALESCE('77', v.b)", Some("77")),
+        ("v.d = COALESCE('2026-01-08', v.d)", Some("7")),
+        ("v.d <= COALESCE('2026-01-03', v.d)", Some("1,2")),
+        ("v.d = COALESCE('2026-01-08', v.ts)", None),
+        ("v.ts = COALESCE('2026-01-08', v.d)", None),
+        ("v.ts = COALESCE('2026-01-08'::date, v.ts)", None),
+        ("v.c = COALESCE('ab  ', v.c)", None),
+        ("v.c = COALESCE('ab  ', v.t)", None),
+        ("v.t = COALESCE('ab  ', v.t)", Some("2")),
+        ("v.t = COALESCE('ab  ', v.c)", None),
+        ("v.vc = COALESCE('ab', v.vc)", None),
+        ("v.vc = COALESCE('ab and more', v.vc)", None),
+        ("v.m = COALESCE('ok', v.m)", Some("1")),
+        ("v.m >= COALESCE('ok', v.m)", Some("1,2")),
+        ("v.m > COALESCE('ok'::mood, v.m)", Some("2")),
+    ] {
+        for (from, end) in [
+            ("v", ""),
+            ("v JOIN one ON x = 1", ""),
+            ("one, v", "AND x = 1"),
+        ] {
+            let mut get = |condition: &str| {
+                let sql = format!(
+                    "SELECT string_agg(v.id::text, ',' ORDER BY v.id) FROM {from}
+                     WHERE {condition} {end}"
+                );
+                match s.execute_sql(&sql) {
+                    Ok(res) => res[0].rows[0][0].to_pg_text(),
+                    Err(e) => e.sqlstate().into(),
+                }
+            };
+            let got = get(condition);
+            assert_eq!(
+                got,
+                get(&format!("({condition}) IS TRUE")),
+                "{condition}: {from}"
+            );
+            if let Some(want) = want {
+                assert_eq!(got, want, "{condition}: {from}");
+            }
+        }
+    }
+    for (condition, index) in [
+        ("b = COALESCE(77, b)", "v_b"),
+        ("n = COALESCE(77, n)", "v_n"),
+        ("d = COALESCE('2026-01-08', d)", "v_d"),
+        ("t = COALESCE('c7', t)", "v_t"),
+        ("ts >= COALESCE(NULL, '2031-01-01', ts)", "v_ts"),
+    ] {
+        let plan = explain(&mut s, &format!("SELECT * FROM v WHERE {condition}"));
+        assert!(plan.contains(index), "{condition}: {plan}");
+    }
+}
+
 #[test]
 fn optional_filters_read_few_rows() {
     let mut s = with_events();
@@ -827,6 +973,53 @@ fn optional_filters_read_few_rows() {
             keys + ranges <= 10 && scans == 0,
             "{sql}: {keys} keys, {ranges} ranges"
         );
+    }
+}
+
+/// A parameter can make the condition false for all rows, but only for this run of the statement.
+#[test]
+fn a_filter_that_no_row_meets_reads_nothing_until_it_changes() {
+    let mut s = with_events();
+    for condition in [
+        "($1::text = 'id' AND id = 5 OR $1::text = 'k' AND k = 7)",
+        "($1::text IS NOT NULL AND id < 3 OR $1::text = 'k' AND k = 7) AND note <> ''",
+        "note <> '' AND ($1::text = 'id' OR $1::text = 'k')",
+    ] {
+        for from in ["e", "e JOIN (SELECT 1 AS one) o ON true"] {
+            let sql = format!("SELECT id FROM {from} WHERE {condition}");
+            let query = parse_one(&sql).unwrap();
+            let shown = parse_one(&format!("EXPLAIN {sql}")).unwrap();
+            let always = format!("SELECT id FROM {from} WHERE ({condition}) IS TRUE");
+            let always = parse_one(&always).unwrap();
+            for param in [None, Some("id"), None, Some("k"), Some("id"), None] {
+                let params = [param.map_or(Value::Null, |p| Value::Text(p.into()))];
+                run(&mut s, "BEGIN; SET LOCAL kvist.track_reads = on");
+                let mut found = s.execute_stmt(&query, &params).unwrap().rows;
+                let end = "SELECT kvist_register_read_set('reads'); COMMIT";
+                let summary = s.execute_sql(end).unwrap()[0].rows[0][0].to_pg_text();
+                let read: RegisterSummary = serde_json::from_str(&summary).unwrap();
+                let mut want = s.execute_stmt(&always, &params).unwrap().rows;
+                found.sort_by_key(|r| r[0].to_pg_text());
+                want.sort_by_key(|r| r[0].to_pg_text());
+                assert_eq!(found, want, "{sql} {param:?}");
+                assert_eq!(found.is_empty(), param.is_none(), "{sql} {param:?}");
+                let scans = read.full_table_scans.len();
+                if param.is_none() {
+                    // The keys are those of the table in the catalog.
+                    let few = read.keys < 5 && read.ranges == 0 && scans == 0;
+                    assert!(few, "{sql}: {} keys, {scans} scans", read.keys);
+                }
+                if from == "e" {
+                    let plan = s.execute_stmt(&shown, &params).unwrap().rows;
+                    let plan: String = plan.iter().map(|r| r[0].to_pg_text()).collect();
+                    assert_eq!(
+                        plan.contains("NoRows on e"),
+                        param.is_none(),
+                        "{sql}: {plan}"
+                    );
+                }
+            }
+        }
     }
 }
 

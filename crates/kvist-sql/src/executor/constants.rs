@@ -3,20 +3,26 @@
 //!
 //! This happens again each time a statement runs, so `now()` is never too old.
 
+use super::joined_table::same_kind;
 use super::*;
 use crate::eval::volatile_calls;
 use crate::planner::{extract_col_for_scan, is_const_or_param};
 
 impl Session {
-    /// `condition`, whose types are resolved, with values for the constants that it compares with.
+    /// `condition` with values for the constants that it compares columns of `table` with.
     #[inline(never)]
     pub(super) fn fold_constants<'e>(
         &self,
+        (table, name): (&TableSchema, &str),
         condition: &'e Expr,
         params: &[Value],
     ) -> Cow<'e, Expr> {
         let env = RowEnv::empty(params, &self.branch);
-        self.fold_with(condition, &env, |e| fixed_value(e, &env))
+        let column = |e: &Expr| {
+            let name = extract_col_for_scan(e, table, Some(name))?;
+            Some(table.columns[table.col_index(name)?].data_type.clone())
+        };
+        self.fold_with(condition, &env, |e| fixed_value(e, &env), column)
     }
 
     /// The same before the types of `condition` are resolved, for use before a join.
@@ -27,9 +33,10 @@ impl Session {
         ctes: &CteMap,
     ) -> Cow<'e, Expr> {
         let env = RowEnv::empty(params, &self.branch);
-        self.fold_with(condition, &env, |e| {
+        let value = |e: &Expr| {
             fixed_value(&*self.resolve_expr(e, &[], &[], ctes).ok()?, &env).filter(shows_type)
-        })
+        };
+        self.fold_with(condition, &env, value, |_| None)
     }
 
     /// A live query runs again only if something changes in what it has read. If its scan of `table`
@@ -78,6 +85,8 @@ impl Session {
         condition: &'e Expr,
         env: &RowEnv<'_>,
         value: impl Fn(&Expr) -> Option<Value>,
+        // The type of a column.
+        column: impl Fn(&Expr) -> Option<DataType>,
     ) -> Cow<'e, Expr> {
         let mut condition = Cow::Borrowed(condition);
         if has_optional_part(&condition, false) {
@@ -102,7 +111,7 @@ impl Session {
                 && let Some(value) = value(e)
             {
                 *e = Expr::Literal(value);
-            } else if let Some(value) = first_known(e, &value) {
+            } else if let Some(value) = first_known(e, &value, &column) {
                 *e = Expr::Literal(value);
             }
         });
@@ -251,8 +260,8 @@ fn decide(e: &mut Expr, value: &dyn Fn(&Expr) -> Option<Value>) -> Option<bool> 
         return first;
     }
     let second = decide(right, value);
-    // What comes before it runs for each row, which can have effects.
-    if second == Some(decides) && !contains_volatile(left) && !contains_subquery(left) {
+    // What comes before it runs for each row, which can fail or have effects.
+    if second == Some(decides) && only_compares(left, value) {
         return second;
     }
     let needed = match (first, second) {
@@ -265,6 +274,31 @@ fn decide(e: &mut Expr, value: &dyn Fn(&Expr) -> Option<Value>) -> Option<bool> 
     None
 }
 
+/// Does this only compare columns and constants, whose types are resolved? If unsure, no.
+fn only_compares(e: &Expr, value: &dyn Fn(&Expr) -> Option<Value>) -> bool {
+    use BinaryOp::*;
+    let is_plain = |e: &Expr| match e {
+        Expr::Identifier(_) | Expr::CompoundIdent(_) => true,
+        _ => is_switch(e) && value(e).is_some(),
+    };
+    match e {
+        Expr::Binary {
+            left,
+            op: And | Or,
+            right,
+        } => only_compares(left, value) && only_compares(right, value),
+        Expr::Binary {
+            left,
+            op: Eq | Neq | Lt | Lte | Gt | Gte,
+            right,
+        } => is_plain(left) && is_plain(right),
+        Expr::IsNull { expr, .. } => is_plain(expr),
+        Expr::InList { expr, list, .. } => is_plain(expr) && list.iter().all(is_plain),
+        Expr::AnyAll { expr, right, .. } => is_plain(expr) && is_plain(right),
+        _ => is_plain(e),
+    }
+}
+
 fn take(e: &mut Expr) -> Expr {
     std::mem::replace(e, Expr::Literal(Value::Null))
 }
@@ -275,8 +309,13 @@ fn is_default(e: &Expr) -> bool {
         if name.eq_ignore_ascii_case("coalesce") && args.first().is_some_and(is_switch))
 }
 
-/// The value of [`is_default`] if constants give it.
-fn first_known(e: &Expr, value: &dyn Fn(&Expr) -> Option<Value>) -> Option<Value> {
+/// The value of [`is_default`] if constants give it. All arguments decide which type it has, and so
+/// how it is compared. So this is only for a value of the type that all of them have.
+fn first_known(
+    e: &Expr,
+    value: &dyn Fn(&Expr) -> Option<Value>,
+    column: &dyn Fn(&Expr) -> Option<DataType>,
+) -> Option<Value> {
     let Expr::Function { args, .. } = e else {
         return None;
     };
@@ -284,7 +323,17 @@ fn first_known(e: &Expr, value: &dyn Fn(&Expr) -> Option<Value>) -> Option<Value
         return None;
     }
     let constants = args.iter().map_while(|e| is_switch(e).then(|| value(e))?);
-    constants.into_iter().find(|v| !v.is_null())
+    let known = constants.into_iter().find(|v| !v.is_null())?;
+    let data_type = known.data_type();
+    let fits = |e: &Expr| match e {
+        Expr::Literal(Value::Null) => true,
+        Expr::Cast { data_type: to, .. } => same_kind(to, &data_type),
+        _ if is_switch(e) => {
+            value(e).is_some_and(|v| !v.is_null() && same_kind(&v.data_type(), &data_type))
+        }
+        _ => column(e).is_some_and(|t| same_kind(&t, &data_type)),
+    };
+    args.iter().all(fits).then_some(known)
 }
 
 /// Does `value` alone tell its type? An array without items does not.
