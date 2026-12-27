@@ -1024,10 +1024,9 @@ fn an_index_has_the_rows_in_order() {
             "SELECT * FROM t WHERE few = 1 AND (near > 200 OR near = 200 AND id > 601) ORDER BY near, id",
             true,
         ),
-        // Few rows are left after this one.
         (
             "SELECT * FROM t WHERE near >= 0 AND (near > 1600 OR near = 1600 AND id > 4801) ORDER BY near, id",
-            false,
+            true,
         ),
         // Each row would be on another page.
         ("SELECT * FROM t ORDER BY far", false),
@@ -1166,7 +1165,9 @@ fn an_index_in_another_order_than_the_table_is_not_used() {
          CREATE INDEX t_tenant ON t (tenant); CREATE INDEX t_email ON t (tenant, email);
          CREATE INDEX t_at ON t (tenant, at);
          CREATE TABLE u (id INT PRIMARY KEY, tenant INT, email INT);
-         INSERT INTO u SELECT id, tenant, email FROM t; CREATE INDEX u_email ON u (tenant, email)",
+         INSERT INTO u SELECT id, tenant, email FROM t; CREATE INDEX u_email ON u (tenant, email);
+         CREATE TABLE v (id INT PRIMARY KEY, tenant INT, at INT);
+         INSERT INTO v SELECT id, tenant, at FROM t; CREATE INDEX v_tenant ON v (tenant)",
     );
     let mut wrong = Vec::new();
     for (sql, want_parts) in [
@@ -1181,16 +1182,17 @@ fn an_index_in_another_order_than_the_table_is_not_used() {
         // Random in the last quarter.
         ("SELECT * FROM t ORDER BY late", false),
         ("SELECT * FROM t ORDER BY late DESC", false),
-        // The index on `tenant` finds the rows in the order of the table.
-        ("SELECT * FROM t WHERE tenant = 1", true),
+        // The planner looks these up in an index with more columns.
+        ("SELECT * FROM t WHERE tenant = 1", false),
         ("SELECT * FROM t WHERE tenant = 1 ORDER BY at", true),
         ("SELECT * FROM t WHERE tenant = 1 ORDER BY email", false),
         (
             "SELECT * FROM t WHERE tenant = 1 ORDER BY email DESC",
             false,
         ),
-        // There is no other index.
-        ("SELECT * FROM u WHERE tenant = 1 ORDER BY email", true),
+        // A lookup reads in the order of the table, also if it uses the same index.
+        ("SELECT * FROM u WHERE tenant = 1 ORDER BY email", false),
+        ("SELECT * FROM v WHERE tenant = 1", true),
     ] {
         let stmt = parse_one(sql).unwrap();
         let want = at_once(&mut s, &stmt, &[]);

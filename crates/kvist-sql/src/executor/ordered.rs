@@ -1031,15 +1031,17 @@ pub(super) fn plan_index_walk(
     if (used..scan.key.len()).any(is_uncertain) || scan.has_odd_keys(view, schema, lo, 0..used)? {
         return Ok(None);
     }
-    let base_index = match base {
-        ScanPlan::IndexScan { index_id, .. } => Some(*index_id),
-        ScanPlan::KeyLookup(lookup) => lookup.index.as_ref().map(|(_, id)| *id),
-        ScanPlan::IndexRangeScan { index, .. } => index.as_ref().map(|(_, id, _)| *id),
-        _ => None,
+    let index = scan.index.as_ref().map(|(_, id)| *id);
+    let replaces_order = match base {
+        // This reads the rows in the order of the table, whichever index finds them.
+        ScanPlan::KeyLookup(_) => scan.eq.len() < scan.index_width,
+        ScanPlan::IndexScan { index_id, .. } => index != Some(*index_id),
+        ScanPlan::IndexRangeScan { index: other, .. } => index != other.as_ref().map(|i| i.1),
+        _ => true,
     };
     let desc = scan.desc;
     Ok(Some(IndexWalk {
-        replaces_order: scan.index.as_ref().map(|(_, id)| *id) != base_index,
+        replaces_order,
         scan,
         db_prefix: db_prefix.to_vec(),
         ranges: ranges.into_iter().map(|range| (range, desc)).collect(),
