@@ -1298,9 +1298,14 @@ impl Session {
             }
             args.push(function_type_name(&ty));
         }
-        let args = args.join(",");
         let found = self.all_named(function.schema.as_deref(), &function.name)?;
-        let function = found.iter().find(|f| f.args == args);
+        let is_wanted = |f: &&Named| {
+            let own = f.args.split(',').filter(|a| !a.is_empty());
+            // The parser takes the type `oid` of an argument for `integer`.
+            own.map(|a| if a == "oid" { "integer" } else { a })
+                .eq(args.iter().map(String::as_str))
+        };
+        let function = found.iter().find(is_wanted);
         function.map(|f| f.oid).ok_or_else(undefined)
     }
 

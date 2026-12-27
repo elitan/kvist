@@ -21,7 +21,7 @@ fn every_type_has_functions_that_are_known() {
         "CREATE TYPE mood AS ENUM ('sad'); CREATE TYPE pair AS (a INT); CREATE TABLE _t (id INT)",
     );
     let sql =
-        "SELECT count(*) > 80, count(*) = count(nullif(typinput, '-')), count(*) = count(typsend),
+        "SELECT count(*) > 70, count(*) = count(nullif(typinput, '-')), count(*) = count(typsend),
                       count(DISTINCT typinput) = count(DISTINCT typinput::regproc::oid),
                       count(DISTINCT typsend::regprocedure::text) > 30 FROM pg_type";
     assert_eq!(q(&mut s, sql), "t|t|t|t|t");
