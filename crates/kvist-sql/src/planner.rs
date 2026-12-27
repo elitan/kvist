@@ -278,10 +278,15 @@ fn primary_key_range(
 
 /// The keys of the other types only tell if values are equal.
 fn has_sorted_keys(data_type: &DataType) -> bool {
-    !matches!(
-        data_type,
-        DataType::Jsonb | DataType::Array(_) | DataType::Vector(_)
-    )
+    match data_type {
+        DataType::Jsonb | DataType::Array(_) | DataType::Vector(_) => false,
+        DataType::Composite(ty) => {
+            // A `record` has no known fields.
+            let fields = ty.fields();
+            !fields.is_empty() && fields.iter().all(|f| has_sorted_keys(&f.data_type))
+        }
+        _ => true,
+    }
 }
 
 /// The first operator that fits, without looking at the data.

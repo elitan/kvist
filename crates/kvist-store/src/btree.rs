@@ -836,6 +836,51 @@ pub fn btree_rough_range_size(
     }
 }
 
+/// Keys that cut `[start, end)` into parts of roughly the same size, in order. At least `parts - 1` if
+/// the range is that many pages long. Reads about one page per tree level, and at most `parts` more.
+pub fn btree_split_keys(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    parts: usize,
+) -> Result<Vec<Vec<u8>>> {
+    let mut nodes = vec![root];
+    // What lies between the nodes of a level.
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    let mut depth = 0;
+    while root != 0 && keys.len() + 1 < parts {
+        check_depth(root, depth)?;
+        depth += 1;
+        let (mut children, mut finer) = (Vec::new(), Vec::new());
+        for (i, &pid) in nodes.iter().enumerate() {
+            if i > 0 {
+                finer.push(keys[i - 1].clone());
+            }
+            let page = cache.get(io, pid)?;
+            if page.kind() != PageKind::Internal {
+                // Older versions could leave leaves next to internal pages.
+                children.push(pid);
+                continue;
+            }
+            let first = start.map_or(0, |s| page.internal_find_child(s).0);
+            let last = end.map_or(page.entry_count(), |e| page.internal_find_child(e).0);
+            for child in first..=last {
+                if child > first {
+                    finer.push(page.internal_entry(child - 1).0.to_vec());
+                }
+                children.push(page.internal_child_at(child));
+            }
+        }
+        if children == nodes {
+            break;
+        }
+        (nodes, keys) = (children, finer);
+    }
+    Ok(keys)
+}
+
 /// Zero-copy streaming prefix scan: visits every `(key, val)` in `[start, end)` directly from 4KB
 /// leaf pages without allocating `Vec<(Vec<u8>, Vec<u8>)>`! Return `Ok(false)` from `f` to stop early.
 /// `shorten` applies to values outside of the leaf only.
