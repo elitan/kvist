@@ -2,12 +2,13 @@
 
 mod common;
 
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use common::*;
 use kvist_sql::{Session, SqlResult, parse_one};
+use kvist_store::{KvistStore, RegisterSummary};
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -135,6 +136,194 @@ fn queue_workers_never_take_the_same_job() {
         ),
         "0|NULL"
     );
+}
+
+/// A queue with `n` jobs. Every other one is pending, and `at` has ties and does not follow `id`.
+fn backlog(st: &KvistStore, n: usize) {
+    let sql = format!(
+        "CREATE TABLE jobs (id INT PRIMARY KEY, state TEXT NOT NULL, at INT, runs INT NOT NULL DEFAULT 0);
+         INSERT INTO jobs SELECT i, CASE i % 2 WHEN 0 THEN 'pending' ELSE 'done' END, i * 7919 % 1000
+           FROM generate_series(1, {n}) i;
+         CREATE INDEX jobs_next ON jobs (state, at)"
+    );
+    run(&mut sess(st), &sql);
+}
+
+/// How many keys `sql` reads.
+fn keys_read(s: &mut Session, sql: &str) -> usize {
+    let res = s.execute_sql(&format!(
+        "BEGIN; SET LOCAL kvist.track_reads = on; {sql};
+         SELECT kvist_register_read_set('reads'); ROLLBACK"
+    ));
+    let res = res.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let summary = res[res.len() - 2].rows[0][0].to_pg_text();
+    let summary: RegisterSummary = serde_json::from_str(&summary).unwrap();
+    summary.keys
+}
+
+/// The backlog does not matter, only how many rows are locked.
+#[test]
+fn the_next_job_is_found_without_reading_the_queue() {
+    let st = store();
+    backlog(&st, 10_000);
+    let mut s = sess(&st);
+    let next = |limit: usize| {
+        format!(
+            "SELECT id FROM jobs WHERE state = 'pending' ORDER BY at, id LIMIT {limit}
+             FOR UPDATE SKIP LOCKED"
+        )
+    };
+    let any = "SELECT id FROM jobs WHERE state = 'pending' LIMIT 1 FOR UPDATE SKIP LOCKED";
+    assert!(keys_read(&mut s, &next(1)) < 10);
+    assert!(keys_read(&mut s, any) < 10);
+    // Other workers have the first 30.
+    let mut other = sess(&st);
+    run(&mut other, &format!("BEGIN; {}", next(30)));
+    let keys = keys_read(&mut s, &next(1));
+    assert!(keys < 200, "read {keys} keys");
+    let pending = "SELECT id FROM jobs WHERE state = 'pending' ORDER BY at, id";
+    let page = |s: &mut Session, from: usize, n: usize| {
+        q(s, &format!("{pending} LIMIT {n} OFFSET {from}"))
+    };
+    for n in [1, 5, 40, 200] {
+        run(&mut s, "BEGIN");
+        let want = page(&mut s, 30, n);
+        assert_eq!(q(&mut s, &next(n)), want, "{n} jobs");
+        run(&mut s, "ROLLBACK");
+    }
+    // Rows before `OFFSET` have to be locked, too.
+    let want = page(&mut s, 33, 2);
+    let sql = next(2).replace("FOR UPDATE", "OFFSET 3 FOR UPDATE");
+    assert_eq!(q(&mut s, &sql), want);
+    // More than there are.
+    let count = |s: &mut Session, sql: &str| q(s, sql).split(';').count();
+    assert_eq!(count(&mut s, &next(9_999)), 5_000 - 30);
+    assert_eq!(q(&mut s, &next(0)), "");
+    // All of them are taken.
+    run(&mut other, &next(9_999));
+    assert_eq!(q(&mut s, &next(1)), "");
+    assert_eq!(q(&mut s, any), "");
+}
+
+/// Reading a few rows more each time must not take much longer than reading all of them.
+#[test]
+fn a_job_behind_many_locked_ones_costs_little_more_than_reading_all() {
+    let st = store();
+    backlog(&st, 40_000);
+    let (mut s, mut other) = (sess(&st), sess(&st));
+    let pending = "SELECT id FROM jobs WHERE state = 'pending' ORDER BY at, id";
+    let pages = |s: &mut Session, sql: &str| {
+        let visited = || st.stats().cache_hits + st.stats().cache_misses;
+        let before = visited();
+        run(s, sql);
+        visited() - before
+    };
+    let per_row = pages(&mut s, &format!("{pending} LIMIT 1000")) / 1000 + 1;
+    for free in [1, 0] {
+        run(
+            &mut other,
+            &format!("BEGIN; {pending} LIMIT {} FOR UPDATE", 20_000 - free),
+        );
+        // Without a limit, it reads all of them once.
+        let all = pages(&mut s, &format!("{pending} FOR UPDATE SKIP LOCKED"));
+        let next = format!("{pending} LIMIT 1 FOR UPDATE SKIP LOCKED");
+        let read = pages(&mut s, &next);
+        assert!(
+            read < all + 6_000 * per_row,
+            "{read} pages with {free} free, {all} for all, {per_row} for a row"
+        );
+        let found = q(&mut s, &next);
+        assert_eq!(found.split_terminator(';').count(), free, "{found}");
+        run(&mut other, "ROLLBACK");
+    }
+}
+
+/// Reading more rows runs the query again, which must not change what it gives.
+#[test]
+fn skipping_locked_rows_gives_the_same_rows_as_reading_all() {
+    let st = store();
+    backlog(&st, 400);
+    let (mut s, mut other) = (sess(&st), sess(&st));
+    run(
+        &mut other,
+        "CREATE SEQUENCE seq; CREATE TABLE no_key (n INT);
+         INSERT INTO no_key SELECT generate_series(1, 100);
+         BEGIN; SELECT * FROM jobs WHERE id <= 30 OR at > 900 FOR UPDATE;
+         SELECT * FROM no_key WHERE n < 60 FOR UPDATE",
+    );
+    for (sql, limit) in [
+        ("SELECT id, state FROM jobs ORDER BY id", 3),
+        ("SELECT id AS i FROM jobs j ORDER BY at DESC, i", 20),
+        (
+            "SELECT * FROM jobs WHERE runs = 0 AND at % 3 = 1 ORDER BY at + id, id",
+            7,
+        ),
+        ("SELECT n FROM no_key ORDER BY n", 9),
+        ("SELECT id, unnest(ARRAY[1, 2]) FROM jobs ORDER BY id", 5),
+        ("SELECT id FROM jobs WHERE id > (SELECT 40) ORDER BY id", 5),
+        (
+            "SELECT a.id, b.id FROM jobs a JOIN jobs b ON b.at = a.at ORDER BY a.id, b.id",
+            9,
+        ),
+    ] {
+        run(&mut s, "BEGIN");
+        let all = q(&mut s, &format!("{sql} FOR UPDATE SKIP LOCKED"));
+        run(&mut s, "ROLLBACK");
+        let want: Vec<&str> = all.split(';').take(limit).collect();
+        let some = format!("{sql} LIMIT {limit} FOR UPDATE SKIP LOCKED");
+        assert_eq!(q(&mut s, &some), want.join(";"), "{sql}");
+    }
+    // Each row counts once.
+    run(
+        &mut other,
+        "ROLLBACK; BEGIN; SELECT * FROM jobs WHERE id < 9 FOR UPDATE",
+    );
+    let sql =
+        "SELECT id FROM jobs WHERE nextval('seq') > 0 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED";
+    assert_eq!(q(&mut s, sql), "9");
+    assert_eq!(q(&mut s, "SELECT nextval('seq')"), "401");
+}
+
+/// The ways to take a job in one statement, and in a transaction.
+#[test]
+fn many_workers_take_each_job_once_and_never_miss_one() {
+    const EACH: usize = 12;
+    let next =
+        "SELECT id FROM jobs WHERE state = 'pending' ORDER BY at LIMIT 1 FOR UPDATE SKIP LOCKED";
+    let take = "UPDATE jobs SET state = 'done', runs = runs + 1";
+    let pops = [
+        format!("{take} WHERE id = ({next}) RETURNING id"),
+        format!("{take} WHERE id IN ({next}) RETURNING id"),
+        format!("WITH j AS ({next}) {take} FROM j WHERE jobs.id = j.id RETURNING jobs.id"),
+    ];
+    for workers in [1, 8, 50] {
+        let st = store();
+        // As many as they take, and one for each that may be locked by another worker.
+        backlog(&st, 2 * workers * (EACH + 1));
+        let taken = Mutex::new(Vec::new());
+        parallel(&st, workers, |t, s| {
+            for i in 0..EACH {
+                let id = match pops.get((t + i) % 4) {
+                    Some(pop) => q(s, pop),
+                    None => {
+                        run(s, "BEGIN");
+                        let id = q(s, next);
+                        run(s, &format!("{take} WHERE id = {id}; COMMIT"));
+                        id
+                    }
+                };
+                assert!(!id.is_empty(), "no job for worker {t} of {workers}");
+                taken.lock().unwrap().push(id);
+            }
+        });
+        let mut taken = taken.into_inner().unwrap();
+        taken.sort();
+        taken.dedup();
+        assert_eq!(taken.len(), workers * EACH);
+        let done = "SELECT count(*), max(runs) FROM jobs WHERE runs > 0";
+        let want = format!("{}|1", workers * EACH);
+        assert_eq!(q(&mut sess(&st), done), want);
+    }
 }
 
 #[test]
