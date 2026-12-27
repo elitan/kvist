@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::builtins::is_builtin;
+use crate::builtins::{is_builtin, is_volatile_builtin};
 use crate::composite::RowField;
 use crate::multimodal::VectorMetric;
 use crate::plpgsql::{TriggerEvent, TriggerLevel, TriggerTime};
@@ -547,7 +547,7 @@ impl Statement {
                 q.with.iter().all(|c| matches!(c.body, CteBody::Query(_)))
                     // Going through the serialized form reaches every nested expression and query,
                     // also in parts of the syntax tree that are added later.
-                    && serde_json::to_value(q).is_ok_and(|q| !has_side_effect(&q))
+                    && serde_json::to_value(q).is_ok_and(|q| !locks_or_calls(&q, &changes_state))
             }
             Self::CopyToStdout {
                 source: CopySource::Query(q),
@@ -589,30 +589,47 @@ impl Query {
     }
 }
 
-/// Whether a serialized query locks rows, or calls a function that changes shared state.
-fn has_side_effect(node: &serde_json::Value) -> bool {
+impl SelectStmt {
+    /// Whether this locks no rows and calls only functions for which it makes no difference that they
+    /// run again, or never. Also looks into subqueries.
+    pub(crate) fn may_run_again(&self) -> bool {
+        // A function with a schema may only have the name of one that is built in.
+        let is_own = |name: &str| name.contains('.') && !name.starts_with("pg_catalog.");
+        let differs = |n: &str| is_own(n) || changes_state(n) || is_volatile_builtin(n);
+        // Like in `is_read_only`, this reaches every nested query.
+        serde_json::to_value(self).is_ok_and(|sel| !locks_or_calls(&sel, &differs))
+    }
+}
+
+/// Whether a serialized query locks rows, or calls a function that `is_wanted` is true for. That gets
+/// the name in lower case.
+fn locks_or_calls(node: &serde_json::Value, is_wanted: &dyn Fn(&str) -> bool) -> bool {
     use serde_json::Value;
     match node {
-        Value::Array(items) => items.iter().any(has_side_effect),
+        Value::Array(items) => items.iter().any(|n| locks_or_calls(n, is_wanted)),
         Value::Object(fields) => fields.iter().any(|(key, value)| {
             let here = match key.as_str() {
                 "locking" => !value.is_null(),
-                "Function" => value["name"].as_str().is_some_and(|name| {
-                    let name = name.to_ascii_lowercase();
-                    let name = name.rsplit('.').next().unwrap_or_default();
-                    name.contains("advisory_")
-                        || name.starts_with("kvist_register_")
-                        || name.starts_with("kvist_unregister_")
-                        || matches!(name, "nextval" | "setval" | "set_config" | "set_limit")
-                        // Only the catalog could tell.
-                        || !is_builtin(name)
-                }),
+                "Function" => value["name"]
+                    .as_str()
+                    .is_some_and(|name| is_wanted(&name.to_ascii_lowercase())),
                 _ => false,
             };
-            here || has_side_effect(value)
+            here || locks_or_calls(value, is_wanted)
         }),
         _ => false,
     }
+}
+
+/// Whether a function changes shared state.
+fn changes_state(name: &str) -> bool {
+    let name = name.rsplit('.').next().unwrap_or_default();
+    name.contains("advisory_")
+        || name.starts_with("kvist_register_")
+        || name.starts_with("kvist_unregister_")
+        || matches!(name, "nextval" | "setval" | "set_config" | "set_limit")
+        // Only the catalog could tell.
+        || !is_builtin(name)
 }
 
 #[derive(Debug, Clone)]

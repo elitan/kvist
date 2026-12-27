@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::select::{column_of, for_each_child_mut};
-use super::{OuterReads, OuterRow};
+use super::{OuterReads, OuterRow, ScanMode};
 use crate::ast::{BinaryOp, Expr, SelectStmt};
 use crate::compiled::{CompiledExpr, compile_expr};
 use crate::error::SqlResult;
@@ -183,9 +183,19 @@ pub(super) struct EarlyWhere<'a> {
     /// Rows of the enclosing queries
     pub outer: Arc<Vec<OuterRow>>,
     pub params: &'a [Value],
+    /// Joined rows have to come in the order of the tables, from left to right.
+    pub keeps_order: bool,
 }
 
 impl EarlyWhere<'_> {
+    /// How to read one of the tables if it is read through an index.
+    pub fn scan_mode(&self) -> ScanMode {
+        match self.keeps_order {
+            true => ScanMode::TableOrder,
+            false => ScanMode::Any,
+        }
+    }
+
     /// `expr` with the values of enclosing queries, if it needs no columns other than `names`.
     pub fn compile<'s>(
         &'s self,

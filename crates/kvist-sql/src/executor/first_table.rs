@@ -39,7 +39,9 @@ impl Session {
         };
         let all_inner = sel.joins.iter().all(|j| j.join_type == JoinType::Inner);
         let mut condition: Option<Expr> = None;
+        let mut mode = ScanMode::Any;
         if let Some((qual, table)) = self.plain_table(first, ctes)? {
+            mode = early.scan_mode();
             let names = column_bindings(&table, qual);
             // Conditions that are the same for all rows go first: a key may only be valid if they
             // hold.
@@ -103,7 +105,11 @@ impl Session {
                 }
             }
         }
-        let scan = |c| self.scan_table_factor(first, columns, c, &[], None, params, ctes, None);
+        let scan = |c| {
+            self.scan_in_mode(mode, || {
+                self.scan_table_factor(first, columns, c, &[], None, params, ctes, None)
+            })
+        };
         let (names, types, mut rows) = match scan(condition.as_ref()) {
             // Maybe only the key is invalid, and other conditions leave out all rows. An outer value
             // in it still counts as read.
@@ -124,6 +130,15 @@ impl Session {
             return Err(e);
         }
         self.interrupt.check()
+    }
+
+    /// Call `scan` for a plain table.
+    pub(super) fn scan_in_mode<T>(&self, mode: ScanMode, scan: impl FnOnce() -> T) -> T {
+        self.scan_mode.set(mode);
+        let res = scan();
+        // If it failed before it came to the table.
+        self.scan_mode.take();
+        res
     }
 
     /// Roughly how many rows `table` has.

@@ -301,6 +301,8 @@ pub struct JoinKeys {
     exact: bool,
     /// Both columns only have integers and NULLs.
     ints: bool,
+    /// An inner join has to return its rows in the order of those on the left.
+    pub(crate) keep_left_order: bool,
 }
 
 const INT: u32 = 1;
@@ -343,6 +345,7 @@ impl JoinKeys {
             same_key: false,
             exact: false,
             ints: false,
+            keep_left_order: false,
         }
     }
 
@@ -384,6 +387,7 @@ impl JoinKeys {
             same_key: !has_keys,
             exact: has_keys && !mixes_floats,
             ints: all & !INT == 0,
+            keep_left_order: false,
         }
     }
 
@@ -404,6 +408,7 @@ impl JoinKeys {
             same_key: false,
             exact: false,
             ints: false,
+            keep_left_order: false,
         }
     }
 
@@ -460,6 +465,24 @@ pub fn vectorized_hash_join(
                 if let Value::Int64(k) = lrow[left_key_idx] {
                     ht.entry(k).or_default().push(li);
                 }
+            }
+            if keys.keep_left_order {
+                let mut pairs = Vec::new();
+                for (ri, rrow) in right_rows.iter().enumerate() {
+                    if let Value::Int64(k) = rrow[right_key_idx] {
+                        for &li in ht.get(&k).into_iter().flatten() {
+                            interrupt.tick()?;
+                            pairs.push((li, ri));
+                        }
+                    }
+                }
+                pairs.sort_unstable();
+                let mut out = Vec::with_capacity(pairs.len());
+                for (li, ri) in pairs {
+                    interrupt.tick()?;
+                    out.push([&left_rows[li][..], &right_rows[ri]].concat());
+                }
+                return Ok(out);
             }
             let mut out = Vec::with_capacity(left_rows.len().max(right_rows.len() / 2));
             for rrow in right_rows {

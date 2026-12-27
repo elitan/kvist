@@ -962,6 +962,10 @@ pub struct ExplainTables<'a> {
     pub condition: &'a dyn Fn(&TableSchema, &str, &Expr) -> Expr,
     /// The plan of a query that computes its aggregates while it reads a table.
     pub aggregate: &'a dyn Fn(&SelectStmt) -> SqlResult<Option<String>>,
+    /// How a query with this order and limit reads its first table, if it joins only the first rows.
+    #[allow(clippy::type_complexity)]
+    pub first_of_join:
+        &'a dyn Fn(&SelectStmt, &[OrderByExpr], Option<usize>) -> SqlResult<Option<String>>,
 }
 
 /// Produce human-readable EXPLAIN lines for a query.
@@ -1056,11 +1060,14 @@ fn format_explain_select(
             } => {
                 let mut desc = if let Some(plan) = (tables.aggregate)(sel)? {
                     plan
+                } else if let Some(desc) = (tables.first_of_join)(sel, &order_by, lim_hint)? {
+                    desc
                 } else if let Some(schema) = (tables.find)(name) {
                     let alias = alias.as_deref();
                     let condition = |wc| (tables.condition)(&schema, alias.unwrap_or(name), wc);
                     let wc = sel.where_clause.as_ref().map(condition);
                     let wc = wc.as_ref();
+                    let lim_hint = lim_hint.filter(|_| sel.joins.is_empty());
                     let base = plan_table_scan(planning, &schema, alias, wc, &order_by, lim_hint)?;
                     plan_ordered_scan(&schema, alias, wc, &order_by, lim_hint, &base)
                         .map_or_else(|| base.describe(), |scan| scan.describe())

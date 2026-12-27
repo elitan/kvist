@@ -846,7 +846,7 @@ impl JoinLimit {
     }
 }
 
-/// For `EXPLAIN`: the order and the limit that the scan of a `SELECT` gets to know.
+/// For `EXPLAIN`: the order and the limit that the scan of a `SELECT` gets to know, or its join.
 pub(crate) fn explain_hints(
     body: &SetExpr,
     order_by: &[OrderByExpr],
@@ -861,7 +861,7 @@ pub(crate) fn explain_hints(
         plan.scan_order(body, order_by),
     ) {
         (SetExpr::Select(sel), Some(order)) if plan.distinct_on.is_empty() => {
-            (order, scan_limit(sel, limit))
+            (order, rows_limit(sel, limit))
         }
         _ => (Vec::new(), None),
     }

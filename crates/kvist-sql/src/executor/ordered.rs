@@ -130,6 +130,22 @@ impl OrderedScan {
         format!("{scan} on {table} using {index} (LIMIT pushdown={limit}{desc})")
     }
 
+    /// Another way to read all rows is there and fast, so do not go on for long without finding one.
+    /// It then also decides what fails.
+    pub(super) fn may_give_up(&mut self) {
+        self.within_base = false;
+    }
+
+    /// Will [`run`] try this?
+    pub(super) fn may_pay_off(
+        &self,
+        view: &dyn KvView,
+        schema: &TableSchema,
+        env: &RowEnv<'_>,
+    ) -> SqlResult<bool> {
+        Ok(self.ranges(schema, env).is_some() && max_waste(self, view, schema, env)?.is_some())
+    }
+
     /// To be called before key column `i` is added to `key`: row keys have a prefix of their own.
     fn start_column(&self, schema: &TableSchema, i: usize, key: &mut Vec<u8>) {
         if self.index.is_some() && i == self.index_width {
