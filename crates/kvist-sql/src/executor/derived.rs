@@ -1001,8 +1001,9 @@ impl Session {
             return Ok(None);
         };
         let qual = alias.as_ref().unwrap_or(name);
-        // If a key is not valid, reading the table tells.
-        match self.plan_early_scan(table, qual, Some(condition), params, max) {
+        // If a key is not valid, reading the table tells. Known rows are only those of other tables: the
+        // plan finds a list of pairs in the condition.
+        match self.plan_early_scan(table, qual, Some(condition), params, max, &[]) {
             Ok((plan, true)) => self.lookup_cost(table, &plan, params).map(Some),
             _ => Ok(None),
         }

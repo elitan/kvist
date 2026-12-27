@@ -1422,6 +1422,39 @@ fn conditions_reach_a_with_query_that_is_used_once() {
     assert!(plan.contains("Lookup on t"), "{plan}");
 }
 
+/// Inside of the query, around it, and for the table that is joined with it.
+#[test]
+fn lists_of_pairs_find_the_rows_of_a_with_query_that_is_used_once() {
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s, BIG);
+    run(
+        &mut s,
+        "CREATE TABLE p (a INT, b INT, v INT, PRIMARY KEY (a, b));
+         INSERT INTO p SELECT i % 100, i / 100, i FROM generate_series(1, 20000) i",
+    );
+    for (sql, want) in [
+        (
+            "WITH q AS (SELECT * FROM p) SELECT v FROM q WHERE (a, b) IN ((1, 2), (3, 4)) ORDER BY v",
+            "201,403",
+        ),
+        (
+            "WITH q AS (SELECT * FROM c) SELECT p.v, q.name FROM p JOIN q ON q.t_id = p.v
+             WHERE (p.a, p.b) IN ((1, 2), (3, 4)) ORDER BY 1",
+            "201|n201,403|n403",
+        ),
+        (
+            "WITH q AS (SELECT * FROM p WHERE (a, b) IN ((77, 0), (3, 4)))
+             SELECT f.id, coalesce(q.a, -1) FROM few f LEFT JOIN q ON q.v = f.t_id ORDER BY 1",
+            "1|77,2|-1,3|-1",
+        ),
+    ] {
+        assert_eq!(value(&mut s, sql), want, "{sql}");
+        let few = pages(&mut s, &st, sql);
+        assert!(few < 100, "{sql}: {few} pages");
+    }
+}
+
 #[test]
 fn with_queries_that_must_run_as_written() {
     let st = store();

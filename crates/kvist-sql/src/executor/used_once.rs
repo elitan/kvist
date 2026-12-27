@@ -250,7 +250,7 @@ impl Session {
             return Ok(false);
         };
         let max = max_lookup_cost(self.rough_rows(&table)?);
-        let plan = self.plan_early_scan(&table, qual, sel.where_clause.as_ref(), params, max);
+        let plan = self.plan_early_scan(&table, qual, sel.where_clause.as_ref(), params, max, &[]);
         if !matches!(plan, Ok((_, true))) {
             return Ok(false);
         }
