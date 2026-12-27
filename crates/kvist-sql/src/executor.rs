@@ -7331,6 +7331,9 @@ impl Session {
             return self.filter_rows(rows, (names, types), rest, None, params, ctes);
         }
         let outer = &self.outer()[..];
+        let conditions: Vec<_> = (conditions.iter())
+            .map(|e| self.with_known_results(e))
+            .collect();
         let conditions = conditions.iter().map(|e| &**e).collect();
         let conditions = self.compile_conditions(conditions, names, params);
         let limit = limit.unwrap_or(usize::MAX);
@@ -8981,7 +8984,11 @@ impl Session {
         for (compiled, expr) in conditions {
             let holds = match compiled {
                 Some(c) => c.eval_bool(env.values)?,
-                None => self.eval_expr_full(expr, env, ctes)?.as_bool()? == Some(true),
+                None => {
+                    #[cfg(test)]
+                    known_values::INTERPRETED.set(known_values::INTERPRETED.get() + 1);
+                    self.eval_expr_full(expr, env, ctes)?.as_bool()? == Some(true)
+                }
             };
             if !holds {
                 return Ok(false);

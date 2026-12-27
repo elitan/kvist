@@ -173,6 +173,25 @@ impl Session {
         Ok(known)
     }
 
+    /// `condition` with the values of subqueries that have run and give the same for every row, so
+    /// that it can be compiled.
+    pub(super) fn with_known_results<'e>(&self, condition: &'e Expr) -> Cow<'e, Expr> {
+        let mut condition = Cow::Borrowed(condition);
+        if has_real_subquery(&condition) {
+            for_each_value(condition.to_mut(), &mut |e| {
+                if let Expr::Subquery(q) = e
+                    && let Some(result) = self.known_result(q)
+                    && result.columns.len() == 1
+                    && result.rows.len() <= 1
+                {
+                    let value = result.rows.first().map_or(Value::Null, |r| r[0].clone());
+                    *e = Expr::Literal(value);
+                }
+            });
+        }
+        condition
+    }
+
     /// Is `plan`, which uses values of [`Self::with_known_values`], better than `own`, the plan
     /// without them?
     pub(super) fn is_worth_values(
@@ -473,6 +492,20 @@ fn is_operand(e: &Expr) -> bool {
     !contains_volatile(&rest)
 }
 
+/// Call `f` for each subquery of `condition` that stands for one value. In other expressions, like
+/// `= ANY (SELECT ..)`, it can be a list.
+fn for_each_value(condition: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+    match condition {
+        Expr::Subquery(_) => f(condition),
+        Expr::Binary { .. }
+        | Expr::Unary { .. }
+        | Expr::Cast { .. }
+        | Expr::IsNull { .. }
+        | Expr::Between { .. } => for_each_child_mut(condition, &mut |e| for_each_value(e, f)),
+        _ => {}
+    }
+}
+
 /// Does [`Session::fill_in`] have something to do?
 fn has_operand(condition: &Expr, target: Target<'_>) -> bool {
     let is_key = |e: &Expr| key_column(e, target).is_some();
@@ -596,6 +629,12 @@ fn may_use_clock(session: &Session, query: &Query) -> bool {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// How often a condition was checked for a row without being compiled.
+    pub(super) static INTERPRETED: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use kvist_store::{SimIo, StoreConfig, SystemClock};
 
@@ -688,6 +727,39 @@ mod tests {
             assert_eq!(res[1].rows_affected, 1, "{sql}");
             assert!(rows < 2_000, "{sql}: {rows} rows");
             s.execute_sql("ROLLBACK").unwrap();
+        }
+    }
+
+    #[test]
+    fn conditions_with_a_value_are_compiled() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, org INT, v INT);
+             CREATE INDEX t_org ON t (org);
+             INSERT INTO t SELECT g, g % 2, g % 100 FROM generate_series(1, 2000) g",
+        )
+        .unwrap();
+        for (condition, want) in [
+            // The index would not help.
+            ("org = (SELECT 1)", 1000),
+            ("org < (SELECT 1) AND v >= 50", 500),
+        ] {
+            for sql in [
+                format!("SELECT * FROM t WHERE {condition}"),
+                format!("SELECT * FROM t WHERE {condition} ORDER BY v DESC, id"),
+                format!("SELECT id FROM t WHERE {condition} FOR UPDATE"),
+                format!("UPDATE t SET v = v WHERE {condition} RETURNING id"),
+            ] {
+                INTERPRETED.set(0);
+                let res = s.execute_sql(&sql).unwrap();
+                assert_eq!(res[0].rows.len(), want, "{sql}");
+                assert_eq!(INTERPRETED.get(), 0, "{sql}");
+            }
+            INTERPRETED.set(0);
+            let sql = format!("SELECT count(*) FROM t WHERE {condition}");
+            let res = s.execute_sql(&sql).unwrap();
+            assert_eq!(res[0].rows[0][0], Value::Int64(want as i64), "{sql}");
+            assert_eq!(INTERPRETED.get(), 0, "{sql}");
         }
     }
 
