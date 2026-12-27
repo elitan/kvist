@@ -1886,7 +1886,7 @@ impl Session {
         condition: &'e Expr,
         params: &[Value],
     ) -> Cow<'e, Expr> {
-        let condition = self.fold_constants(condition, params);
+        let condition = self.fold_constants((table, name), condition, params);
         let has_index = (table.indexes.iter()).any(|i| i.expressions.iter().any(has_user_call));
         if !has_index || !has_user_call(&condition) {
             return condition;

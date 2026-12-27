@@ -3,20 +3,26 @@
 //!
 //! This happens again each time a statement runs, so `now()` is never too old.
 
+use super::joined_table::same_kind;
 use super::*;
 use crate::eval::volatile_calls;
 use crate::planner::{extract_col_for_scan, is_const_or_param};
 
 impl Session {
-    /// `condition`, whose types are resolved, with values for the constants that it compares with.
+    /// `condition` with values for the constants that it compares columns of `table` with.
     #[inline(never)]
     pub(super) fn fold_constants<'e>(
         &self,
+        (table, name): (&TableSchema, &str),
         condition: &'e Expr,
         params: &[Value],
     ) -> Cow<'e, Expr> {
         let env = RowEnv::empty(params, &self.branch);
-        self.fold_with(condition, &env, |e| fixed_value(e, &env))
+        let column = |e: &Expr| {
+            let name = extract_col_for_scan(e, table, Some(name))?;
+            Some(table.columns[table.col_index(name)?].data_type.clone())
+        };
+        self.fold_with(condition, &env, |e| fixed_value(e, &env), column)
     }
 
     /// The same before the types of `condition` are resolved, for use before a join.
@@ -27,9 +33,10 @@ impl Session {
         ctes: &CteMap,
     ) -> Cow<'e, Expr> {
         let env = RowEnv::empty(params, &self.branch);
-        self.fold_with(condition, &env, |e| {
+        let value = |e: &Expr| {
             fixed_value(&*self.resolve_expr(e, &[], &[], ctes).ok()?, &env).filter(shows_type)
-        })
+        };
+        self.fold_with(condition, &env, value, |_| None)
     }
 
     /// A live query runs again only if something changes in what it has read. If its scan of `table`
@@ -78,18 +85,25 @@ impl Session {
         condition: &'e Expr,
         env: &RowEnv<'_>,
         value: impl Fn(&Expr) -> Option<Value>,
+        // The type of a column.
+        column: impl Fn(&Expr) -> Option<DataType>,
     ) -> Cow<'e, Expr> {
+        let mut condition = Cow::Borrowed(condition);
+        if has_optional_part(&condition, false) {
+            keep_needed(condition.to_mut(), &value);
+        }
         let mut found = false;
-        for_each_operand(condition, &mut |e, _| found |= is_foldable(e));
+        let mut look = |e: &Expr, _: &Expr, _| found |= is_foldable(e) || is_default(e);
+        for_each_operand(&condition, &mut look);
         if !found {
-            return Cow::Borrowed(condition);
+            return condition;
         }
         // A live query reads what its conditions allow at the time. Rows that a growing lower bound
         // leaves out, like in `at > now() - interval '1 hour'`, will not come back. But a row of
         // tomorrow can come in with `day = current_date`.
         let is_live = self.is_tracking_reads();
-        let mut folded = condition.clone();
-        for_each_operand_mut(&mut folded, &mut |e, is_lower| {
+        let before = is_live.then(|| condition.clone());
+        for_each_operand_mut(condition.to_mut(), &mut |e, other, is_lower| {
             let is_fixed = !is_live || !uses_clock(e) || is_lower && grows(e, &value);
             // An error is left to the rows, as there may be none that gets this far.
             if is_fixed
@@ -97,13 +111,18 @@ impl Session {
                 && let Some(value) = value(e)
             {
                 *e = Expr::Literal(value);
+            } else if let Some(value) = first_known(e, other, &value, &column) {
+                *e = Expr::Literal(value);
             }
         });
         // It would read nothing then, and so never run again, whatever a setting is later.
-        if is_live && is_never_true(&folded, env) && !is_never_true(condition, env) {
-            return Cow::Borrowed(condition);
+        if let Some(before) = before
+            && is_never_true(&condition, env)
+            && !is_never_true(&before, env)
+        {
+            return before;
         }
-        Cow::Owned(folded)
+        condition
     }
 }
 
@@ -144,6 +163,184 @@ pub(crate) fn is_never_true(condition: &Expr, env: &RowEnv<'_>) -> bool {
     decide(condition, env) == Some(true)
 }
 
+/// Is there an `AND` or `OR` with a side that is the same for all rows, below an `OR` or, without
+/// `in_or`, at the top?
+fn has_optional_part(e: &Expr, in_or: bool) -> bool {
+    match e {
+        Expr::Binary {
+            left,
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            right,
+        } => {
+            let in_or = in_or || *op == BinaryOp::Or;
+            has_optional_part(left, in_or) || has_optional_part(right, in_or)
+        }
+        _ => in_or && is_switch(e),
+    }
+}
+
+/// Can `e` turn a part of a condition on or off for all rows, like `$1 IS NULL`? This only has
+/// functions that need nothing but their arguments.
+fn is_switch(e: &Expr) -> bool {
+    match e {
+        Expr::Literal(_) | Expr::Param(_) => true,
+        Expr::Function { name, .. } => {
+            let known = [
+                "coalesce",
+                "nullif",
+                "cardinality",
+                "array_length",
+                "length",
+                "lower",
+                "upper",
+                "trim",
+                "btrim",
+            ];
+            let mut found = known.iter().any(|n| name.eq_ignore_ascii_case(n)) && is_constant(e);
+            for_each_child(e, &mut |e| found = found && is_switch(e));
+            found
+        }
+        _ => {
+            let mut found = is_constant(e);
+            for_each_child(e, &mut |e| found = found && is_switch(e));
+            found
+        }
+    }
+}
+
+/// Leave out what makes no difference in `condition` for any row: `$1 IS NULL OR a = $1` becomes
+/// `a = 5` or `true`. The rows that it is true for stay the same. NULL may become false.
+fn keep_needed(condition: &mut Expr, value: &dyn Fn(&Expr) -> Option<Value>) {
+    match condition {
+        // A side that is false stays next to the others, which may find few rows.
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            keep_needed(left, value);
+            keep_needed(right, value);
+            let is_true = |e: &Expr| matches!(e, Expr::Literal(Value::Bool(true)));
+            let needed = match (is_true(left), is_true(right)) {
+                (true, _) => right,
+                (_, true) => left,
+                _ => return,
+            };
+            *condition = take(needed);
+        }
+        Expr::Binary {
+            op: BinaryOp::Or, ..
+        } => {
+            if let Some(known) = decide(condition, value) {
+                *condition = Expr::Literal(Value::Bool(known));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Is `e` true for all rows, or for none? If neither, this leaves out sides that do not matter.
+fn decide(e: &mut Expr, value: &dyn Fn(&Expr) -> Option<Value>) -> Option<bool> {
+    let Expr::Binary {
+        left,
+        op: op @ (BinaryOp::And | BinaryOp::Or),
+        right,
+    } = e
+    else {
+        return match is_switch(e).then(|| value(e))?? {
+            Value::Bool(known) => Some(known),
+            Value::Null => Some(false),
+            _ => None,
+        };
+    };
+    // One side like this is enough.
+    let decides = *op == BinaryOp::Or;
+    let first = decide(left, value);
+    if first == Some(decides) {
+        return first;
+    }
+    let second = decide(right, value);
+    // What comes before it runs for each row, which can fail or have effects.
+    if second == Some(decides) && only_compares(left, value) {
+        return second;
+    }
+    let needed = match (first, second) {
+        (Some(_), Some(_)) => return first,
+        (Some(_), None) => right,
+        (None, Some(known)) if known != decides => left,
+        _ => return None,
+    };
+    *e = take(needed);
+    None
+}
+
+/// Does this only compare columns and constants, whose types are resolved? If unsure, no.
+fn only_compares(e: &Expr, value: &dyn Fn(&Expr) -> Option<Value>) -> bool {
+    use BinaryOp::*;
+    let is_plain = |e: &Expr| match e {
+        Expr::Identifier(_) | Expr::CompoundIdent(_) => true,
+        _ => is_switch(e) && value(e).is_some(),
+    };
+    match e {
+        Expr::Binary {
+            left,
+            op: And | Or,
+            right,
+        } => only_compares(left, value) && only_compares(right, value),
+        Expr::Binary {
+            left,
+            op: Eq | Neq | Lt | Lte | Gt | Gte,
+            right,
+        } => is_plain(left) && is_plain(right),
+        Expr::IsNull { expr, .. } => is_plain(expr),
+        Expr::InList { expr, list, .. } => is_plain(expr) && list.iter().all(is_plain),
+        Expr::AnyAll { expr, right, .. } => is_plain(expr) && is_plain(right),
+        _ => is_plain(e),
+    }
+}
+
+fn take(e: &mut Expr) -> Expr {
+    std::mem::replace(e, Expr::Literal(Value::Null))
+}
+
+/// `COALESCE` that starts with a constant: `a = COALESCE($1, a)`.
+fn is_default(e: &Expr) -> bool {
+    matches!(e, Expr::Function { name, args, distinct: false, over: None, filter: None, .. }
+        if name.eq_ignore_ascii_case("coalesce") && args.first().is_some_and(is_switch))
+}
+
+/// The value of [`is_default`] if constants give it. All arguments decide which type it has, and so
+/// how it is compared. So this is only for a value of the type that all of them have, and the column
+/// `other` too: an index on NUMERIC does not find all values that are equal to a FLOAT8.
+fn first_known(
+    e: &Expr,
+    other: &Expr,
+    value: &dyn Fn(&Expr) -> Option<Value>,
+    column: &dyn Fn(&Expr) -> Option<DataType>,
+) -> Option<Value> {
+    let Expr::Function { args, .. } = e else {
+        return None;
+    };
+    if !is_default(e) {
+        return None;
+    }
+    let constants = args.iter().map_while(|e| is_switch(e).then(|| value(e))?);
+    let known = constants.into_iter().find(|v| !v.is_null())?;
+    let data_type = known.data_type();
+    if !column(other).is_some_and(|t| same_kind(&t, &data_type)) {
+        return None;
+    }
+    let fits = |e: &Expr| match e {
+        Expr::Literal(Value::Null) => true,
+        Expr::Cast { data_type: to, .. } => same_kind(to, &data_type),
+        _ if is_switch(e) => {
+            value(e).is_some_and(|v| !v.is_null() && same_kind(&v.data_type(), &data_type))
+        }
+        _ => column(e).is_some_and(|t| same_kind(&t, &data_type)),
+    };
+    args.iter().all(fits).then_some(known)
+}
+
 /// Does `value` alone tell its type? An array without items does not.
 fn shows_type(value: &Value) -> bool {
     match value {
@@ -152,13 +349,13 @@ fn shows_type(value: &Value) -> bool {
     }
 }
 
-/// Call `f` for all that the planner may look up in an index if it is a constant, and whether that
-/// is a lower bound of the other side.
+/// Call `f` for all that the planner may look up in an index if it is a constant, with the other side
+/// and whether it is a lower bound of that.
 macro_rules! operands {
     ($name:ident, $($mutable:tt)?) => {
-        fn $name<'e>(
-            condition: &'e $($mutable)? Expr,
-            f: &mut dyn FnMut(&'e $($mutable)? Expr, bool),
+        fn $name(
+            condition: &$($mutable)? Expr,
+            f: &mut dyn FnMut(&$($mutable)? Expr, &Expr, bool),
         ) {
             use BinaryOp::*;
             match condition {
@@ -171,19 +368,19 @@ macro_rules! operands {
                     op: op @ (Eq | Lt | Lte | Gt | Gte | JsonContains),
                     right,
                 } => {
-                    f(left, matches!(op, Lt | Lte));
-                    f(right, matches!(op, Gt | Gte));
+                    f(left, right, matches!(op, Lt | Lte));
+                    f(right, left, matches!(op, Gt | Gte));
                 }
-                Expr::Between { low, high, negated: false, .. } => {
-                    f(low, true);
-                    f(high, false);
+                Expr::Between { expr, low, high, negated: false } => {
+                    f(low, expr, true);
+                    f(high, expr, false);
                 }
-                Expr::InList { list, negated: false, .. } => {
+                Expr::InList { expr, list, negated: false } => {
                     for item in list {
-                        f(item, false);
+                        f(item, expr, false);
                     }
                 }
-                Expr::AnyAll { op: Eq, all: false, right, .. } => f(right, false),
+                Expr::AnyAll { expr, op: Eq, all: false, right } => f(right, expr, false),
                 _ => {}
             }
         }
