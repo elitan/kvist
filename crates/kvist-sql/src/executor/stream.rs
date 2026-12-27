@@ -20,15 +20,12 @@ pub static PART_BYTES: AtomicUsize = AtomicUsize::new(256 * 1024);
 /// A `WHERE` with a limit below this stops soon enough, and may use a better index.
 const FEW_ROWS: usize = 1_000;
 
-/// What the running statement would do with a scan that does not end within one part.
+/// Allows one scan to end after one part, if its rows go on. It is handed down from the statement to
+/// the scan of the table in its `FROM`, and to nothing else, so no other scan can use it.
 #[derive(Default)]
-pub(super) enum Parts {
-    /// Read all of it.
-    #[default]
-    No,
-    Offered,
-    /// It was too large, so the statement has failed and has to go on with this.
-    Found(Box<RowStream>),
+pub(super) struct Offer {
+    /// What has to take over. The statement has failed then.
+    taken: OnceCell<Box<RowStream>>,
 }
 
 /// The rows of a large result that were not read yet.
@@ -337,7 +334,9 @@ impl Session {
         self.channel_actions.clear();
         let (first, rest) = self.run_statement(|s| {
             s.check_tables(&check)?;
-            s.read_first_part(query, params, |s| s.execute_inner(stmt, params))
+            s.read_first_part(query, params, |s, offer| {
+                s.execute_offering(stmt, params, offer)
+            })
         })?;
         Ok((first, rest.map(|rest| (rest, running))))
     }
@@ -347,16 +346,16 @@ impl Session {
         &mut self,
         query: &Query,
         params: &[Value],
-        run: impl Fn(&mut Self) -> SqlResult<QueryResult>,
+        run: impl Fn(&mut Self, Option<&Offer>) -> SqlResult<QueryResult>,
     ) -> SqlResult<(QueryResult, Option<RowStream>)> {
-        *self.parts.get_mut() = Parts::Offered;
-        let res = run(self);
-        let Parts::Found(stream) = self.parts.take() else {
+        let offer = Offer::default();
+        let res = run(self, Some(&offer));
+        let Some(stream) = offer.taken.into_inner() else {
             return Ok((res?, None));
         };
         match self.start_stream(*stream, query, params)? {
             Some(started) => Ok(started),
-            None => Ok((run(self)?, None)),
+            None => Ok((run(self, None)?, None)),
         }
     }
 
@@ -386,12 +385,10 @@ impl Session {
     /// stream that has to take over. `None` if the scan has to run as usual.
     pub(super) fn scan_first_part(
         &self,
+        offer: &Offer,
         base: &ScanPlan,
         scan: &FirstPart<'_>,
     ) -> SqlResult<Option<KeyedRows>> {
-        if !matches!(*self.parts.borrow(), Parts::Offered) || self.view_depth.get() > 0 {
-            return Ok(None);
-        }
         let table = scan.table;
         let env = RowEnv::empty(scan.params, &self.branch);
         let (start, end) = match base {
@@ -454,7 +451,7 @@ impl Session {
         if !is_too_large {
             return Ok(Some(rows));
         }
-        *self.parts.borrow_mut() = Parts::Found(Box::new(RowStream {
+        let stream = Box::new(RowStream {
             snapshot,
             range: Some((start, end)),
             backwards,
@@ -473,7 +470,10 @@ impl Session {
             branch: self.branch.clone(),
             now_us: self.now_us(),
             trgm_limits: trgm::Limits::from_settings(|n| self.setting(n)),
-        }));
+        });
+        if offer.taken.set(stream).is_err() {
+            return Err(SqlError::internal("two scans got the same offer"));
+        }
         Err(SqlError::internal("this result has to be read in parts"))
     }
 

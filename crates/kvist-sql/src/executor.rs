@@ -114,6 +114,7 @@ pub(crate) use select::{
 pub(crate) use sequences::for_each_sequence_name;
 use sequences::{UsedSequences, is_sequence_function, save_sequence, sequence_columns};
 pub(crate) use srf::{builtin_srf_columns, is_builtin_srf};
+use stream::Offer;
 pub use stream::{PART_BYTES, RowStream};
 use subquery::{IndexUse, OuterReads, Subquery};
 use triggers::{Event, assigned_columns, is_view};
@@ -1162,8 +1163,6 @@ pub struct Session {
     ctid_use: RefCell<CtidUse>,
     /// The last table scan has applied the whole WHERE clause.
     where_done: Cell<bool>,
-    /// Whether the running statement may read its table in parts.
-    parts: RefCell<stream::Parts>,
     /// The running statement reads all columns, because it used one that was left out.
     pub(crate) read_all_columns: Cell<bool>,
     /// The running statement took or released a lock that it does not give back if it runs again.
@@ -1371,7 +1370,6 @@ impl Session {
             needs_ctid: Cell::new(false),
             ctid_use: RefCell::default(),
             where_done: Cell::new(false),
-            parts: RefCell::default(),
             read_all_columns: Cell::new(false),
             changed_session_locks: Cell::new(false),
             #[cfg(test)]
@@ -2606,6 +2604,16 @@ impl Session {
     }
 
     fn execute_inner(&mut self, stmt: &Statement, params: &[Value]) -> SqlResult<QueryResult> {
+        self.execute_offering(stmt, params, None)
+    }
+
+    /// `execute_inner`, where a query may end after its first part if there is an `offer`.
+    fn execute_offering(
+        &mut self,
+        stmt: &Statement,
+        params: &[Value],
+        offer: Option<&Offer>,
+    ) -> SqlResult<QueryResult> {
         let is_write_stmt = match stmt {
             Statement::Query(q) => q.with.iter().any(|c| !matches!(c.body, CteBody::Query(_))),
             Statement::Set { .. }
@@ -2873,7 +2881,7 @@ impl Session {
             Statement::Insert(ins) => self.exec_insert(ins, params),
             Statement::Update(upd) => self.exec_update(upd, params),
             Statement::Delete(del) => self.exec_delete(del, params),
-            Statement::Query(q) => self.exec_query(q, params),
+            Statement::Query(q) => self.exec_query(q, params, offer),
             Statement::Begin { .. }
             | Statement::Commit
             | Statement::Rollback { .. }
@@ -4985,7 +4993,8 @@ impl Session {
         params: &[Value],
         outer_ctes: &CteMap,
     ) -> SqlResult<QueryResult> {
-        let (mut cols, base_rows) = self.exec_set_expr(base_expr, params, outer_ctes, &[], None)?;
+        let (mut cols, base_rows) =
+            self.exec_set_expr(base_expr, params, outer_ctes, &[], None, None)?;
         for (col, name) in cols.iter_mut().zip(&cte.columns) {
             col.name.clone_from(name);
         }
@@ -5044,7 +5053,7 @@ impl Session {
             step_ctes.insert(cte_key.clone(), CteResult::new(cols.clone(), working));
             // Subqueries may read the working table, which is different every time.
             self.forget_subqueries_of_cte(&cte_key);
-            (_, working) = self.exec_set_expr(rec_expr, params, &step_ctes, &[], None)?;
+            (_, working) = self.exec_set_expr(rec_expr, params, &step_ctes, &[], None, None)?;
             settle_types(cols.iter().map(wanted).collect(), &mut working);
             working.retain(&mut is_new);
             all_rows.extend_from_slice(&working);
@@ -5080,10 +5089,15 @@ impl Session {
             locking: None,
             id: QueryId::default(),
         };
-        self.exec_query_body(&sorted, params, &step_ctes)
+        self.exec_query_body(&sorted, params, &step_ctes, None)
     }
 
-    fn exec_query(&mut self, query: &Query, params: &[Value]) -> SqlResult<QueryResult> {
+    fn exec_query(
+        &mut self,
+        query: &Query,
+        params: &[Value],
+        offer: Option<&Offer>,
+    ) -> SqlResult<QueryResult> {
         // Initialize standalone ReadSet accumulator when `SET kvist.track_reads = on` outside a tx.
         if self.tx.is_none() && self.track_reads && !is_reactive_meta_query(query) {
             let cid = self.active_commit_id()?;
@@ -5105,7 +5119,7 @@ impl Session {
         }
 
         self.run_with_ctes(&query.with, query.recursive, params, |s, ctes| {
-            s.exec_query_body(query, params, ctes)
+            s.exec_query_body(query, params, ctes, offer)
         })
     }
 
@@ -5255,7 +5269,7 @@ impl Session {
         let outer_needs_ctid = self.needs_ctid.get();
         let needs_ctid = outer_needs_ctid || tables.iter().any(|(_, t, _)| t.has_implicit_rowid());
         self.needs_ctid.set(needs_ctid);
-        let res = self.exec_query_body(&inner, params, ctes);
+        let res = self.exec_query_body(&inner, params, ctes, None);
         self.needs_ctid.set(outer_needs_ctid);
         let mut res = res?;
         let extra: usize = tables.iter().map(|(.., key)| key.len()).sum();
@@ -5353,7 +5367,7 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<QueryResult> {
         if query.with.is_empty() {
-            return self.exec_query_body(query, params, ctes);
+            return self.exec_query_body(query, params, ctes, None);
         }
         let mut ctes = ctes.clone();
         for cte in &query.with {
@@ -5366,7 +5380,7 @@ impl Session {
             self.add_cte(&mut ctes, cte, qr)?;
             self.forget_subqueries_of_cte(&cte.name);
         }
-        self.exec_query_body(query, params, &ctes)
+        self.exec_query_body(query, params, &ctes, None)
     }
 
     fn add_cte(&self, ctes: &mut CteMap, cte: &Cte, mut qr: QueryResult) -> SqlResult<()> {
@@ -5385,17 +5399,19 @@ impl Session {
         Ok(())
     }
 
-    /// Run a query whose own `WITH` queries are in `ctes` already.
+    /// Run a query whose own `WITH` queries are in `ctes` already. An `offer` is for the table in its
+    /// `FROM`.
     fn exec_query_body(
         &self,
         query: &Query,
         params: &[Value],
         ctes: &CteMap,
+        offer: Option<&Offer>,
     ) -> SqlResult<QueryResult> {
         let outer = self.outer();
         self.interrupt.check()?;
         if let Some((query, calls)) = functions::take_late_calls(query) {
-            let result = self.exec_query_body(&query, params, ctes)?;
+            let result = self.exec_query_body(&query, params, ctes, None)?;
             return self.run_late_calls(&calls, result, params, ctes);
         }
         if let Some(locking) = &query.locking {
@@ -5412,13 +5428,11 @@ impl Session {
         let scan_order = (plan.scan_order(&query.body, &query.order_by))
             .filter(|_| enum_keys.iter().all(Option::is_none));
         let limit_hint = limit_hint.filter(|_| scan_order.is_some());
-        if scan_order.is_none() {
-            // The scan would not know that its order matters.
-            self.parts.take();
-        }
+        // Without it, the scan does not know that its order matters.
+        let offer = offer.filter(|_| scan_order.is_some());
         let scan_order = scan_order.unwrap_or_default();
         let (mut cols, mut rows) =
-            self.exec_set_expr(body, params, ctes, &scan_order, limit_hint)?;
+            self.exec_set_expr(body, params, ctes, &scan_order, limit_hint, offer)?;
         let width = cols.len().saturating_sub(plan.hidden.len());
         if !cols.is_empty() {
             plan.check_width(width)?;
@@ -5502,6 +5516,7 @@ impl Session {
         ctes: &CteMap,
         order_by: &[OrderByExpr],
         limit_hint: Option<usize>,
+        offer: Option<&Offer>,
     ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
         match body {
             SetExpr::Values(vrows) => {
@@ -5575,7 +5590,9 @@ impl Session {
                 });
                 Ok((cols, rows))
             }
-            SetExpr::Select(sel) => self.exec_select(sel, params, ctes, order_by, limit_hint),
+            SetExpr::Select(sel) => {
+                self.exec_select(sel, params, ctes, order_by, limit_hint, offer)
+            }
             SetExpr::Query(q) => {
                 let qr = self.exec_query_with_ctes(q, params, ctes)?;
                 Ok((qr.columns, qr.rows))
@@ -5594,8 +5611,8 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>, Vec<Vec<Value>>)> {
-        let (mut lcols, mut lrows) = self.exec_set_expr(left, params, ctes, &[], None)?;
-        let (rcols, mut rrows) = self.exec_set_expr(right, params, ctes, &[], None)?;
+        let (mut lcols, mut lrows) = self.exec_set_expr(left, params, ctes, &[], None, None)?;
+        let (rcols, mut rrows) = self.exec_set_expr(right, params, ctes, &[], None, None)?;
         if lcols.len() != rcols.len() {
             return Err(SqlError::Pg {
                 code: "42601",
@@ -6195,6 +6212,7 @@ impl Session {
         ctes: &CteMap,
         order_by: &[OrderByExpr],
         limit_hint: Option<usize>,
+        offer: Option<&Offer>,
     ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
         let sel = self.with_enum_order(sel, params, ctes)?;
         let (sel, outer_aggs) = self.take_outer_aggregates(sel, ctes)?;
@@ -6264,6 +6282,7 @@ impl Session {
                     limit_hint,
                     params,
                     ctes,
+                    offer.filter(|_| sel.joins.is_empty()),
                 )?
             };
             // The first table of a join has only seen the conditions that need no other table.
@@ -6664,7 +6683,7 @@ impl Session {
             return Ok((Vec::new(), Vec::new(), vec![Vec::new()]));
         }
         let (mut names, mut types, mut cur_rows) =
-            self.scan_table_factor(&from[0], None, None, &[], None, params, ctes)?;
+            self.scan_table_factor(&from[0], None, None, &[], None, params, ctes, None)?;
         for join in joins {
             if is_lateral(&join.right) {
                 let (nn, nt, nr) =
@@ -6674,7 +6693,8 @@ impl Session {
                 cur_rows = nr;
                 continue;
             }
-            let right = self.scan_table_factor(&join.right, None, None, &[], None, params, ctes)?;
+            let right =
+                self.scan_table_factor(&join.right, None, None, &[], None, params, ctes, None)?;
             (names, types, cur_rows) =
                 self.apply_join((names, types, cur_rows), right, join, params, ctes)?;
         }
@@ -6728,7 +6748,7 @@ impl Session {
                 chose_rows: WasRead::default(),
             };
             let (rres, _) = self.with_outer_row(&outer, row, || {
-                self.scan_table_factor(&join.right, None, None, &[], None, params, ctes)
+                self.scan_table_factor(&join.right, None, None, &[], None, params, ctes, None)
             });
             let (_, _, rrows) = rres?;
             let mut matched = false;
@@ -6776,6 +6796,8 @@ impl Session {
         limit_hint: Option<usize>,
         params: &[Value],
         ctes: &CteMap,
+        // Only for `tf` itself, not for what a view or subquery in its place reads.
+        offer: Option<&Offer>,
     ) -> SqlResult<(
         Vec<(Option<String>, String)>,
         Vec<DataType>,
@@ -7051,6 +7073,7 @@ impl Session {
                     limit_hint,
                     params,
                     ctes,
+                    offer,
                 )
             }
         }
@@ -7083,6 +7106,8 @@ impl Session {
         limit_hint: Option<usize>,
         params: &[Value],
         ctes: &CteMap,
+        // Only for `tf` itself, not for what a view or subquery in its place reads.
+        offer: Option<&Offer>,
     ) -> SqlResult<(
         Vec<(Option<String>, String)>,
         Vec<DataType>,
@@ -7152,9 +7177,10 @@ impl Session {
         let ordered = (!by_position)
             .then(|| plan_ordered_scan(tbl, alias, wc, order_by, limit, &base))
             .flatten();
-        let first_part = match by_position || self.needs_ctid.get() {
-            true => None,
-            false => self.scan_first_part(
+        let first_part = match offer.filter(|_| !by_position && !self.needs_ctid.get()) {
+            None => None,
+            Some(offer) => self.scan_first_part(
+                offer,
                 &base,
                 &stream::FirstPart {
                     table: tbl,

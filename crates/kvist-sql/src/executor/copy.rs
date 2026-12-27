@@ -327,8 +327,8 @@ impl Session {
                 s.set_ctid_use(query_uses_ctid(q));
                 s.check_statement(&Statement::Query((**q).clone()))?;
                 let (first, rest) = match s.can_stream_query(q) {
-                    true => s.read_first_part(q, &[], |s| s.exec_query(q, &[]))?,
-                    false => (s.exec_query(q, &[])?, None),
+                    true => s.read_first_part(q, &[], |s, offer| s.exec_query(q, &[], offer))?,
+                    false => (s.exec_query(q, &[], None)?, None),
                 };
                 Ok((
                     first.columns,
@@ -375,7 +375,7 @@ impl Session {
             let (names, schema, table) = (names.join(", "), quote(&found.schema), &found.name);
             let sql = format!("SELECT {names} FROM {schema}.{}", quote(table));
             if let Statement::Query(q) = crate::parse_one(&sql)? {
-                let rows = self.exec_query(&q, &[])?.rows;
+                let rows = self.exec_query(&q, &[], None)?.rows;
                 return Ok((infos, CopyRows::Query(rows, None)));
             }
         }
