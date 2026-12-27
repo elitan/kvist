@@ -74,6 +74,30 @@ impl ShownType {
         oid: 2278,
         array: 0,
     };
+    pub const INT2VECTOR: Self = Self {
+        oid: 22,
+        array: 1006,
+    };
+    pub const OIDVECTOR: Self = Self {
+        oid: 30,
+        array: 1013,
+    };
+
+    /// The type of a column of the catalog that is a list like `1 2`. Kvist has an array there.
+    pub(crate) fn of_vector_column(name: &str) -> Option<Self> {
+        let is_one_of = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(name));
+        if is_one_of(&["indkey", "indoption", "tgattr", "stxkeys"]) {
+            Some(Self::INT2VECTOR)
+        } else if is_one_of(&["indclass", "indcollation", "proargtypes"]) {
+            Some(Self::OIDVECTOR)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn is_vector(self) -> bool {
+        is_vector_oid(self.oid)
+    }
 
     /// This type, or an array of it if `t` is one.
     pub(crate) fn of(self, t: &DataType) -> DataType {
@@ -82,6 +106,17 @@ impl ShownType {
             _ => DataType::Shown(self),
         }
     }
+}
+
+/// Whether this is `int2vector` or `oidvector`. PostgreSQL shows them like `1 2`, and counts from 0.
+pub fn is_vector_oid(oid: i32) -> bool {
+    [ShownType::INT2VECTOR.oid, ShownType::OIDVECTOR.oid].contains(&oid)
+}
+
+/// The text of a list that is an `int2vector` or `oidvector` in PostgreSQL.
+pub fn vector_text(items: &[Value]) -> String {
+    let items: Vec<String> = items.iter().map(Value::to_pg_text).collect();
+    items.join(" ")
 }
 
 /// PostGIS types have no fixed OIDs. These are below those of enums.

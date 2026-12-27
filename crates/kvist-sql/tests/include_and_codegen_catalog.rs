@@ -59,11 +59,11 @@ fn indexes_and_constraints_can_include_columns() {
     assert_eq!(
         q(&mut s, INDEXES).split(';').collect::<Vec<_>>(),
         [
-            "low|2|3|3|{0,2,4}|2|CREATE INDEX low ON public.t USING btree (lower(c), b) INCLUDE (d)",
-            "part|2|3|3|{3,2,1}|2|CREATE UNIQUE INDEX part ON public.t USING btree (c, b) INCLUDE (a) WHERE (b > 0)",
-            "t_b_c_d_key|1|3|3|{2,3,4}|1|CREATE UNIQUE INDEX t_b_c_d_key ON public.t USING btree (b) INCLUDE (c, d)",
-            "t_c_b_idx|1|2|2|{3,2}|1|CREATE INDEX t_c_b_idx ON public.t USING btree (c) INCLUDE (b)",
-            "t_pkey|1|2|2|{1,4}|1|CREATE UNIQUE INDEX t_pkey ON public.t USING btree (a) INCLUDE (d)",
+            "low|2|3|3|0 2 4|2|CREATE INDEX low ON public.t USING btree (lower(c), b) INCLUDE (d)",
+            "part|2|3|3|3 2 1|2|CREATE UNIQUE INDEX part ON public.t USING btree (c, b) INCLUDE (a) WHERE (b > 0)",
+            "t_b_c_d_key|1|3|3|2 3 4|1|CREATE UNIQUE INDEX t_b_c_d_key ON public.t USING btree (b) INCLUDE (c, d)",
+            "t_c_b_idx|1|2|2|3 2|1|CREATE INDEX t_c_b_idx ON public.t USING btree (c) INCLUDE (b)",
+            "t_pkey|1|2|2|1 4|1|CREATE UNIQUE INDEX t_pkey ON public.t USING btree (a) INCLUDE (d)",
         ]
     );
     assert_eq!(

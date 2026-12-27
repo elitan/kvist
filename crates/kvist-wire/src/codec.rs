@@ -6,7 +6,7 @@ use kvist_sql::composite::{Row, RowType};
 use kvist_sql::format::{DATE_RANGE, MIN_TIMESTAMP, infinity_of_days, infinity_of_micros};
 use kvist_sql::pg_catalog::{is_enum_oid, own_item_oid};
 use kvist_sql::plpgsql::{Notice, Severity};
-use kvist_sql::types::{ShownType, array_dimensions, uneven_array};
+use kvist_sql::types::{ShownType, array_dimensions, is_vector_oid, uneven_array, vector_text};
 use kvist_sql::{
     ColumnInfo, DataType, ErrorFields, PgInet, PgInterval, PgNumeric, SqlError, SqlResult, Value,
 };
@@ -676,7 +676,7 @@ pub fn write_parameter_description(buf: &mut BytesMut, oids: &[i32]) {
     write_framed(buf, b't', &p);
 }
 
-/// `typlen` of an enum, `varchar`, `void`, or an array of one.
+/// `typlen` of an enum, `varchar`, `void`, `int2vector`, `oidvector`, or an array of one.
 fn own_type_size(oid: i32) -> i16 {
     match is_enum_oid(oid.into()) || oid == ShownType::VOID.oid {
         true => 4,
@@ -805,6 +805,7 @@ pub fn write_data_row(
             *formats.get(i).unwrap_or(&0)
         };
         let dt = cols.get(i).map(|c| &c.data_type).unwrap_or(&DataType::Text);
+        let own_oid = cols.get(i).and_then(|c| c.own_oid);
         match (val, dt, fmt) {
             (Value::Null, _, _) => buf.put_i32(-1),
             (Value::Int64(n), DataType::Int4, 1) => {
@@ -830,10 +831,20 @@ pub fn write_data_row(
                 buf.put_i32(b.len() as i32);
                 buf.extend_from_slice(b);
             }
+            (Value::Array(items), _, 0) if own_oid.is_some_and(is_vector_oid) => {
+                let text = vector_text(items);
+                buf.put_i32(text.len() as i32);
+                buf.extend_from_slice(text.as_bytes());
+            }
             _ => match encode_field(val, dt, fmt) {
                 Ok(None) => buf.put_i32(-1),
                 Ok(Some(mut bytes)) => {
-                    let array = cols.get(i).and_then(|c| c.own_oid).filter(|_| fmt == 1);
+                    let array = own_oid.filter(|_| fmt == 1);
+                    if array.is_some_and(is_vector_oid)
+                        && let Some(first) = bytes.get_mut(16..20)
+                    {
+                        first.fill(0); // lower bound
+                    }
                     if let Some(item) = array.and_then(|oid| own_item_oid(oid.into()))
                         && let Some(oid) = bytes.get_mut(8..12)
                     {

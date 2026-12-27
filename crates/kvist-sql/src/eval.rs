@@ -51,7 +51,7 @@ use crate::parser::{NAMED_ARG, VARIADIC_ARG, is_row_star};
 use crate::regex;
 use crate::time_zone::at_time_zone;
 use crate::tsearch;
-use crate::types::{DataType, Value};
+use crate::types::{DataType, ShownType, Value, vector_text};
 
 /// Column names and values of a row from a surrounding query.
 #[derive(Debug, Clone)]
@@ -333,7 +333,14 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
             numeric_scale,
             ..
         } => {
-            let v = eval_expr(expr, env)?;
+            let v = match eval_expr(expr, env)? {
+                Value::Array(items)
+                    if *data_type == DataType::Text && is_pg_zero_based_vector_expr(Some(expr)) =>
+                {
+                    Value::Text(vector_text(&items))
+                }
+                v => v,
+            };
             eval_cast(v, data_type, *numeric_precision, *numeric_scale)
         }
         Expr::Subscript { expr, index } => eval_subscript(expr, index, env),
@@ -3021,11 +3028,7 @@ pub(crate) fn is_pg_zero_based_vector_expr(expr: Option<&Expr>) -> bool {
         Some(Expr::CompoundIdent(parts)) => parts.last().map(|s| s.as_str()).unwrap_or(""),
         _ => return false,
     };
-    col.eq_ignore_ascii_case("indkey")
-        || col.eq_ignore_ascii_case("indclass")
-        || col.eq_ignore_ascii_case("indcollation")
-        || col.eq_ignore_ascii_case("indoption")
-        || col.eq_ignore_ascii_case("proargtypes")
+    ShownType::of_vector_column(col).is_some()
 }
 
 /// `a + b` for `(a + b)`, but `(a) + (b)` stays as it is.

@@ -774,3 +774,25 @@ async fn binary_arrays_say_the_type_of_their_items() {
         }
     }
 }
+
+/// `int2vector` and `oidvector` are arrays that count from 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_catalog_vectors_count_from_zero() {
+    let server = start().await;
+    let mut c = server.connect(&[]).await;
+    c.run("CREATE TABLE t (a int, b int); CREATE INDEX i ON t (b, a)")
+        .await;
+    let head = |item: i32| [1, 0, item, 2, 0].map(i32::to_be_bytes).concat();
+    let indkey = [
+        head(21),
+        sized(&2i16.to_be_bytes()),
+        sized(&1i16.to_be_bytes()),
+    ]
+    .concat();
+    let class = sized(&1978i32.to_be_bytes());
+    let indclass = [head(26), class.clone(), class].concat();
+    for (column, raw) in [("indkey", indkey), ("indclass", indclass)] {
+        let sql = format!("SELECT {column} FROM pg_index WHERE indexrelid = 'i'::regclass");
+        assert_eq!(c.binary(&sql, &[]).await, raw, "{column}");
+    }
+}

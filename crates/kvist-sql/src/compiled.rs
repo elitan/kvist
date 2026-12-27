@@ -10,7 +10,9 @@ use std::sync::{Arc, OnceLock};
 
 use crate::ast::{BinaryOp, Expr, UnaryOp};
 use crate::error::SqlResult;
-use crate::eval::{RowEnv, any_all_items, eval_binary, eval_expr, is_array_text};
+use crate::eval::{
+    RowEnv, any_all_items, eval_binary, eval_expr, is_array_text, is_pg_zero_based_vector_expr,
+};
 use crate::key_lookup::is_const_list;
 use crate::types::{DataType, Value, check_int_range};
 use crate::vectorized::HashableValue;
@@ -238,10 +240,16 @@ pub fn compile_expr(
             numeric_precision: None,
             numeric_scale: None,
             ..
-        } => Some(CompiledExpr::Cast(
-            Box::new(compile_expr(expr, col_bindings, params)?),
-            data_type.clone(),
-        )),
+        } => {
+            // `indkey::text` is `1 2`, not `{1,2}`.
+            if *data_type == DataType::Text && is_pg_zero_based_vector_expr(Some(expr)) {
+                return None;
+            }
+            Some(CompiledExpr::Cast(
+                Box::new(compile_expr(expr, col_bindings, params)?),
+                data_type.clone(),
+            ))
+        }
         Expr::IsNull { expr, negated } => Some(CompiledExpr::IsNull {
             expr: Box::new(compile_expr(expr, col_bindings, params)?),
             negated: *negated,
