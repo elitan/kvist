@@ -242,6 +242,28 @@ fn filtered_early(sql: &str) -> String {
     sql.replace(&by_ctid("x"), "").replace(&by_ctid("t0"), "")
 }
 
+/// A condition on one table that needs no subquery.
+fn on_one_table(r: &mut Rng, alias: &str, table: &str) -> String {
+    let col = match table {
+        "a" | "b" => r.pick(&["id", "k", "num"]),
+        "c" => "k",
+        _ => "x",
+    };
+    let n = r.below(6);
+    match r.below(9) {
+        0 => format!("{alias}.{col} IS NULL"),
+        1 => format!("{alias}.{col} > {n}"),
+        2 => format!("{alias}.{col} IS NOT NULL"),
+        3 => format!("{alias}.{col} IN ({n}, 2)"),
+        4 => format!("{n}::int = {alias}.{col}"),
+        5 => format!("{} = {n}", guarded_cast(alias, table)),
+        // Fails for some rows.
+        6 => format!("10 / {alias}.{} > 1", if table == "d" { "x" } else { "k" }),
+        _ => format!("{alias}.{col} = {n}"),
+    }
+}
+
+/// Conditions on one table in `ON` are in `<<>>`.
 fn random_query(r: &mut Rng) -> String {
     let tables = NAMES;
     let first = r.pick(&tables);
@@ -261,7 +283,15 @@ fn random_query(r: &mut Rng) -> String {
         };
         let left = used[first + r.below((used.len() - first) as u64) as usize];
         let on = condition(r, left, (alias, table)).replace("t0.k = 1", "t0.v = 1");
-        let on = fix_columns(&on, &used, (alias, table));
+        let mut on = fix_columns(&on, &used, (alias, table));
+        if kind > 0 && r.below(2) == 0 {
+            let in_reach = used.len() - after_comma;
+            let (alias, table) = match r.below(in_reach as u64 + 1) as usize {
+                i if i < in_reach => used[after_comma + i],
+                _ => (alias, table),
+            };
+            on += &format!(" AND <<{}>>", on_one_table(r, alias, table));
+        }
         let with_k = used[after_comma..]
             .iter()
             .filter(|(_, t)| *t != "d")
@@ -365,13 +395,16 @@ fn rows(s: &mut Session, sql: &str) -> Vec<String> {
     }
 }
 
-/// Compare `s` with `plain`, which has the same rows but no keys or indexes. Returns how many queries
+/// Compare `s` with `plain`, which has the same rows but no keys or indexes, and only checks conditions
+/// in `ON` when it joins. Returns how many queries
 /// found rows, and how many failed.
 fn compare(s: &mut Session, plain: &mut Session, r: &mut Rng, queries: usize) -> (usize, usize) {
     let (mut matched, mut failed) = (0, 0);
     for _ in 0..queries {
         let sql = random_query(r);
-        let want = rows(plain, &sql);
+        let as_written = sql.replace("<<", "(").replace(">>", " OR random() < 0)");
+        let sql = sql.replace("<<", "(").replace(">>", ")");
+        let want = rows(plain, &as_written);
         let is_error = |rows: &[String]| rows.first().is_some_and(|r| r.starts_with("error"));
         let fails = is_error(&want);
         assert!(
@@ -925,6 +958,165 @@ fn joins_for_update_lock_rows_without_a_primary_key() {
     let lock = |v: i32| format!("SELECT 1 FROM o WHERE v = {v} FOR UPDATE NOWAIT");
     assert_eq!(code(&mut b, &lock(10)), "55P03");
     assert_eq!(code(&mut b, &lock(21)), "ok");
+}
+
+/// In a transaction, without reading a whole table.
+#[test]
+fn conditions_in_on_leave_out_rows_like_where() {
+    let st = orders(2000);
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE p (id INT PRIMARY KEY, o_id INT); CREATE INDEX p_o ON p (o_id);
+         INSERT INTO p SELECT g, g FROM generate_series(1, 2000) g; CREATE VIEW ov AS SELECT * FROM o",
+    );
+    for (from, on, want) in [
+        ("o JOIN c ON c.id = o.c_id", "o.id = 7", "1"),
+        ("o JOIN c ON c.id = o.c_id", "o.c_id IN (1007, 1008)", "2"),
+        ("o JOIN c ON c.id = o.c_id", "o.id < 9 AND o.v = 0", "8"),
+        ("public.o JOIN c ON c.id = o.c_id", "public.o.id = 7", "1"),
+        ("o x JOIN o y ON y.id = x.id", "x.c_id = 1007", "1"),
+        (
+            "o JOIN c ON c.id = o.c_id JOIN p ON p.o_id = o.id",
+            "o.id = 7",
+            "1",
+        ),
+        (
+            "p JOIN o ON o.id = p.o_id AND p.id < 20 JOIN c ON c.id = o.c_id",
+            "p.id > 10",
+            "9",
+        ),
+        (
+            "o LEFT JOIN c ON c.id = o.c_id JOIN p ON p.o_id = o.id",
+            "o.id = 1500",
+            "1",
+        ),
+        ("ov JOIN c ON c.id = ov.c_id", "ov.id = 7", "1"),
+        (
+            "o JOIN LATERAL (SELECT * FROM c WHERE c.id = o.c_id) l ON true",
+            "o.id = 7",
+            "1",
+        ),
+    ] {
+        for word in ["AND", "WHERE"] {
+            let sql = format!("SELECT count(*) FROM {from} {word} {on}");
+            assert_eq!(q(&mut s, &sql), want, "{sql}");
+            let scans = tracked(&mut s, &sql, "on").full_table_scans;
+            assert!(scans.is_empty(), "{sql}: {scans:?}");
+        }
+    }
+    let sql = "EXPLAIN SELECT 1 FROM o JOIN c ON c.id = o.c_id AND o.c_id = 7";
+    let plan = q(&mut s, sql);
+    assert!(plan.contains("IndexScan on o using o_c"), "{plan}");
+}
+
+/// A live query sees rows that meet the condition later on, and no others.
+#[test]
+fn rows_left_out_by_a_condition_in_on_are_tracked() {
+    let st = orders(2000);
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = events.clone();
+    st.on_commit_event(move |ev| log.lock().unwrap().push(ev.clone()));
+    let mut s = sess(&st);
+    let sql = "SELECT count(*) FROM o JOIN c ON c.id = o.c_id AND o.c_id = 5";
+    assert_eq!(q(&mut s, sql), "0");
+    tracked(&mut s, sql, "sub");
+    let mut hit = |sql: &str| {
+        run(&mut s, sql);
+        let last = events.lock().unwrap().last().unwrap().clone();
+        !st.reactive().match_commit(&last).is_empty()
+    };
+    assert!(!hit("INSERT INTO o VALUES (9001, 6, 0)"));
+    assert!(hit("INSERT INTO o VALUES (9002, 5, 0)"));
+}
+
+#[test]
+fn conditions_in_on_only_leave_out_rows_that_cannot_match() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT PRIMARY KEY, x INT); CREATE TABLE b (id INT PRIMARY KEY, y INT);
+         CREATE TABLE c (id INT PRIMARY KEY, z INT);
+         INSERT INTO a VALUES (1, 1), (2, 2), (3, 3); INSERT INTO b VALUES (1, 1), (2, 2);
+         INSERT INTO c VALUES (1, 1), (2, 2), (3, 3); CREATE SEQUENCE n;
+         CREATE SCHEMA w; CREATE TABLE w.a (id INT PRIMARY KEY, x INT);
+         INSERT INTO w.a VALUES (1, 7), (2, 1)",
+    );
+    for (from, want) in [
+        // Rows of outer joins stay.
+        ("a LEFT JOIN b ON b.id = a.id AND a.x = 1", "1:1, 2:-, 3:-"),
+        ("a RIGHT JOIN b ON b.id = a.id AND a.x = 1", "1:1, -:2"),
+        (
+            "a FULL JOIN b ON b.id = a.id AND a.x = 1",
+            "1:1, 2:-, 3:-, -:2",
+        ),
+        // A join after that makes up rows without the first tables.
+        (
+            "c JOIN a ON a.id = c.id AND c.z = 1 RIGHT JOIN b ON b.id = a.id",
+            "1:1, -:2",
+        ),
+        (
+            "c JOIN a ON a.id = c.id AND c.z = 1 FULL JOIN b ON b.id = a.id",
+            "1:1, -:2",
+        ),
+        (
+            "c RIGHT JOIN a ON a.id = c.id JOIN b ON b.id = a.id AND c.z = 1",
+            "1:1",
+        ),
+        // The right side of a LEFT JOIN has NULLs for some rows.
+        (
+            "a LEFT JOIN b ON b.id = a.id JOIN c ON c.id = a.id AND b.y IS NULL",
+            "3:-",
+        ),
+        (
+            "a LEFT JOIN b ON b.id = a.id JOIN c ON c.id = a.id AND b.y = 2",
+            "2:2",
+        ),
+        (
+            "a JOIN c ON c.id = a.id AND a.x > 1 LEFT JOIN b ON b.id = a.id",
+            "2:2, 3:-",
+        ),
+        // A comma comes last.
+        (
+            "c, a JOIN b ON b.id = a.id AND a.x = 1 WHERE c.id = 3",
+            "1:1",
+        ),
+        // Two tables with one name.
+        (
+            "w.a w JOIN a ON a.id = w.id AND a.x = 1 LEFT JOIN b ON b.id = a.id",
+            "1:1",
+        ),
+    ] {
+        let sql = format!(
+            "SELECT string_agg(coalesce(a.id::text, '-') || ':' || coalesce(b.id::text, '-'), ', '
+             ORDER BY a.id, b.id) FROM {from}"
+        );
+        assert_eq!(q(&mut s, &sql), want, "{sql}");
+    }
+    // `o` is a table of the enclosing query, and there also is one after the join.
+    let sql = "SELECT string_agg(o.id::text, ',' ORDER BY o.id) FROM a o WHERE EXISTS (
+               SELECT 1 FROM b JOIN c ON c.id = b.id AND o.x = 2 JOIN a o ON o.id = 1)";
+    assert_eq!(q(&mut s, sql), "2");
+    let sql = "SELECT string_agg(o.id::text || (SELECT count(*) FROM a JOIN b ON b.id = a.id AND a.x = o.x)
+               , ',' ORDER BY o.id) FROM a o";
+    assert_eq!(q(&mut s, sql), "11,21,30");
+
+    // An error only counts for a row that has a match, and a function runs once for each of these.
+    for from in [
+        "a JOIN b ON b.id = a.id AND 6 / (a.x - 3) < 0",
+        "a JOIN c ON c.id = a.id AND a.x < 3 JOIN b ON b.id = a.id AND 6 / (c.z - 3) < 0",
+        "b JOIN a ON a.id = b.id AND 6 / (a.x - 3) < 0",
+        "a JOIN b ON b.id = a.id AND a.x < 3 AND nextval('n') > 0",
+    ] {
+        let sql = format!("SELECT count(*) FROM {from}");
+        assert_eq!(q(&mut s, &sql), "2", "{sql}");
+        assert_eq!(q(&mut s, &format!("{sql} WHERE a.id < 3")), "2", "{sql}");
+    }
+    assert_eq!(q(&mut s, "SELECT nextval('n')"), "5");
+    let sql = "SELECT count(*) FROM a JOIN b ON b.id = a.id AND 6 / (a.x - 2) < 0";
+    let err = s.execute_sql(sql).unwrap_err().to_string();
+    assert!(err.contains("division by zero"), "{err}");
 }
 
 #[test]

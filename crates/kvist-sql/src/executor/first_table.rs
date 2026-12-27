@@ -83,27 +83,38 @@ impl Session {
                     Err(e) => self.if_retry_may_help(e).map(|()| None)?,
                 };
                 if !matches!(plan, Some((_, true))) {
-                    let conjuncts: Vec<&Expr> = early.conjuncts.iter().map(|c| &**c).collect();
-                    let before = used.to_vec();
-                    match self.try_streaming_filtered_scan(
-                        (qual, &table),
-                        columns,
-                        &conjuncts,
-                        used,
-                        &[],
-                        params,
-                        ctes,
-                    ) {
+                    let conjuncts: Vec<&Expr> = early.all().collect();
+                    let mut used_of_all = early.used_of_all(used);
+                    let scan = |conjuncts: &[&Expr], used: &mut [bool]| {
+                        let table = (qual, &*table);
+                        self.try_streaming_filtered_scan(
+                            table,
+                            columns,
+                            conjuncts,
+                            used,
+                            &[],
+                            params,
+                            ctes,
+                        )
+                    };
+                    let rows = match scan(&conjuncts, &mut used_of_all) {
+                        // Maybe for a row that `ON` is not checked for, which must not fail.
+                        Err(e) if !early.of_joins.is_empty() => {
+                            self.if_retry_may_help(e)?;
+                            used_of_all = early.used_of_all(used);
+                            scan(&conjuncts[..used.len()], &mut used_of_all[..used.len()])
+                        }
+                        rows => rows,
+                    };
+                    match rows {
                         Ok(None) => {}
                         Ok(Some((names, types, mut rows))) => {
-                            filter(&mut rows, &names, &types, used)?;
+                            filter(&mut rows, &names, &types, &used_of_all)?;
+                            used.copy_from_slice(&used_of_all[..used.len()]);
                             return Ok((names, types, rows));
                         }
                         // Maybe for a row without a match, which must not fail.
-                        Err(e) if !all_inner => {
-                            self.if_retry_may_help(e)?;
-                            used.copy_from_slice(&before);
-                        }
+                        Err(e) if !all_inner => self.if_retry_may_help(e)?,
                         Err(e) => return Err(e),
                     }
                 }
@@ -268,7 +279,7 @@ impl Session {
     }
 }
 
-pub(super) fn and(a: Option<Expr>, b: Expr) -> Option<Expr> {
+pub(crate) fn and(a: Option<Expr>, b: Expr) -> Option<Expr> {
     Some(match a {
         None => b,
         Some(a) => Expr::Binary {

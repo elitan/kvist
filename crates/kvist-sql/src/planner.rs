@@ -22,7 +22,8 @@ use crate::catalog::{IndexSchema, KvView, TableSchema, format_expr_sql};
 use crate::error::SqlResult;
 use crate::eval::{RowEnv, eval_expr};
 use crate::executor::{
-    contains_volatile, explain_hints, for_each_child, is_never_true, plan_ordered_scan,
+    and, contains_volatile, explain_hints, for_each_child, is_never_true, on_one_table,
+    plan_ordered_scan,
 };
 use crate::interrupt::Interrupt;
 use crate::key_lookup::{KeyLookup, KnownRows, find_key_lookup, has_one_key_per_value, is_rounded};
@@ -1195,7 +1196,9 @@ fn format_explain_select(
                 } else if let Some(schema) = (tables.find)(name) {
                     let alias = alias.as_deref();
                     let condition = |wc| (tables.condition)(&schema, alias.unwrap_or(name), wc);
-                    let wc = sel.where_clause.as_ref().map(condition);
+                    let of_joins = on_one_table(sel).into_iter().cloned();
+                    let wc = of_joins.fold(sel.where_clause.clone(), and);
+                    let wc = wc.as_ref().map(condition);
                     let wc = wc.as_ref();
                     let lim_hint = lim_hint.filter(|_| sel.joins.is_empty());
                     let base = plan_table_scan(planning, &schema, alias, wc, &order_by, lim_hint)?;

@@ -1,5 +1,7 @@
 //! Reading only the rows of a table in a join that can match, by key.
 
+use std::iter::repeat;
+
 use super::catalog_tables::ReadBefore;
 use super::first_table::{and, max_lookup_cost};
 use super::known_keys::OtherRows;
@@ -31,7 +33,12 @@ pub(super) fn conditions<'a>(join: &'a Join, early: Option<&'a EarlyWhere<'_>>) 
         && matches!(join.join_type, JoinType::Inner | JoinType::Cross)
         && join.using.is_empty()
     {
-        conjuncts.extend(early.conjuncts.iter().map(|c| &**c));
+        let own = conjuncts.len();
+        for c in early.all() {
+            if !conjuncts[..own].iter().any(|o| std::ptr::eq(*o, c)) {
+                conjuncts.push(c);
+            }
+        }
     }
     conjuncts
 }
@@ -171,24 +178,41 @@ impl Session {
             }
             if !self.is_tracking_reads() {
                 let keys = self.key_filters(left, join, &table)?;
+                let of_joins = early.filter(|_| filter.is_some()).map(|e| &e.of_joins);
+                let of_joins = of_joins.into_iter().flatten().map(|c| &**c);
                 let (conjuncts, used) = filter.unwrap_or_default();
-                let of_left: Vec<bool> = (conjuncts.iter())
+                let all: Vec<&Expr> = conjuncts.iter().copied().chain(of_joins).collect();
+                let of_left: Vec<bool> = (all.iter())
                     .map(|c| uses_left(c, left, &table.table.schema))
                     .collect();
-                let mut skip: Vec<bool> =
-                    (used.iter().zip(&of_left)).map(|(u, l)| *u || *l).collect();
-                if let Some(rel) = self.try_streaming_filtered_scan(
-                    (qual, table.table),
-                    columns,
-                    conjuncts,
-                    &mut skip,
-                    &keys,
-                    params,
-                    ctes,
-                )? {
-                    for ((used, done), of_left) in used.iter_mut().zip(skip).zip(of_left) {
-                        *used |= done && !of_left;
+                let scan = |all: &[&Expr], used: &mut [bool]| {
+                    let mut skip: Vec<bool> = (used.iter().chain(repeat(&false)))
+                        .zip(&of_left[..all.len()])
+                        .map(|(u, l)| *u || *l)
+                        .collect();
+                    let rel = self.try_streaming_filtered_scan(
+                        (qual, table.table),
+                        columns,
+                        all,
+                        &mut skip,
+                        &keys,
+                        params,
+                        ctes,
+                    )?;
+                    for ((used, done), of_left) in used.iter_mut().zip(skip).zip(&of_left) {
+                        *used |= rel.is_some() && done && !of_left;
                     }
+                    Ok(rel)
+                };
+                let rel = match scan(&all, used) {
+                    // Maybe for a row that `ON` is not checked for, which must not fail.
+                    Err(e) if all.len() > conjuncts.len() => {
+                        self.if_retry_may_help(e)?;
+                        scan(conjuncts, used)?
+                    }
+                    res => res?,
+                };
+                if let Some(rel) = rel {
                     return Ok(rel);
                 }
             }
