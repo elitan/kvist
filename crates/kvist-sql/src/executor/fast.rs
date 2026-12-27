@@ -119,12 +119,12 @@ impl Session {
         })
     }
 
-    /// Let an open `READ COMMITTED` transaction see schema changes that its next statement will
+    /// Let an open transaction see schema changes that its next statement will
     /// see, so that the columns described before that statement match its result.
     pub fn refresh_catalog(&mut self) {
         if (self.tx.as_ref()).is_some_and(|tx| tx.cat_ver != self.catalog_version()) {
             // If this fails, so will the statement, and it reports the error.
-            let _ = self.refresh_read_committed();
+            let _ = self.refresh_snapshot();
         }
     }
 
@@ -308,6 +308,8 @@ impl Session {
             }
         };
         self.interrupt.finish();
+        // Of rows that a deferred constraint had to wait for.
+        self.earlier_locks.get_mut().clear();
         self.store.advisory_unlock_xact(self.lock_owner, &[]);
         self.on_own_branch(res)
     }
@@ -316,7 +318,9 @@ impl Session {
     pub fn commit_may_block(&self) -> bool {
         self.tx.as_ref().is_some_and(|tx| {
             // The other levels lock their rows now, `READ COMMITTED` did it earlier.
-            tx.isolation != IsolationLevel::ReadCommitted || tx.overlay.len() > 64
+            tx.isolation != IsolationLevel::ReadCommitted
+                || tx.overlay.len() > 64
+                || !tx.deferred_unique.is_empty()
         })
     }
 }

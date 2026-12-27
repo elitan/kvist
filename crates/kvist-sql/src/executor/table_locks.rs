@@ -34,7 +34,8 @@ impl Session {
                 self.lock_table(&self.db_prefix.clone(), *id, lock.mode, !lock.nowait)?
                     .ok_or_else(|| not_available(name))?;
             }
-            self.see_newest()?;
+            // Go on with what the others have committed.
+            self.refresh_snapshot()?;
             // Someone could have replaced a table before we got the lock.
             let now = find(self)?;
             if now == tables {
@@ -63,22 +64,6 @@ impl Session {
         })
     }
 
-    /// After waiting for a lock, go on with what the others have committed. `REPEATABLE READ` only
-    /// can as long as it has read nothing.
-    fn see_newest(&mut self) -> SqlResult<()> {
-        self.refresh_read_committed()?;
-        let is_fresh = (self.tx.as_ref()).is_some_and(|tx| {
-            !tx.used && !tx.track_reads && tx.isolation != IsolationLevel::ReadCommitted
-        });
-        if is_fresh && !self.is_as_of_pinned() {
-            let (snapshot, cat_ver) = self.open_read_snapshot()?;
-            if let Some(tx) = &mut self.tx {
-                (tx.snapshot, tx.cat_ver) = (snapshot, cat_ver);
-            }
-        }
-        Ok(())
-    }
-
     /// Lock a table for the open transaction, or else for the statement. The result says whether
     /// it had to wait. It is `None` if that is not allowed, but needed.
     fn lock_table(
@@ -100,7 +85,7 @@ impl Session {
     }
 
     /// Whether the running statement reads the newest rows if it starts again.
-    fn has_fixed_snapshot(&self) -> bool {
+    pub(super) fn has_fixed_snapshot(&self) -> bool {
         (self.tx.as_ref())
             .is_some_and(|tx| tx.isolation != IsolationLevel::ReadCommitted || tx.track_reads)
     }
@@ -110,7 +95,12 @@ impl Session {
         if self.has_fixed_snapshot() {
             return Ok(());
         }
-        self.retry.set(true);
+        self.restart()
+    }
+
+    /// Run the statement again if it then reads something newer, or fail.
+    pub(super) fn restart<T>(&self) -> SqlResult<T> {
+        self.retry.set(!self.has_fixed_snapshot());
         Err(SqlError::serialization_failure())
     }
 
@@ -123,7 +113,7 @@ impl Session {
             waited |= self.lock_table(db_prefix, *id, mode, true)? == Some(true);
         }
         if waited {
-            self.see_newest()?;
+            self.refresh_snapshot()?;
             self.restart_after_waiting()?;
         }
         Ok(())

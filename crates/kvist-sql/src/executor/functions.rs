@@ -1744,11 +1744,11 @@ impl Session {
         let budget = self.budget();
         // A statement may change any number of rows, so the limit is for each of them.
         budget.restart_if_idle();
-        let settings = &function.schema.options.settings;
+        let options = &function.schema.options;
         let depth = self.trigger_depth.get();
         self.trigger_depth.set(depth + 1);
         let result = self.interrupted(|s| {
-            let mut host = Host::start(Target::Fork(s), settings)?;
+            let mut host = Host::start(Target::Fork(s), options)?;
             let result = body.fire(&mut host, trigger, &budget);
             host.finish(result)
         });
@@ -1973,8 +1973,7 @@ fn call(target: Target<'_>, function: &UserFunction, values: Vec<Value>) -> SqlR
             Target::Shared(session) => Target::Shared(session),
             Target::Fork(session) => Target::Fork(session),
         };
-        let mut host = Host::start(target, &function.schema.options.settings)?;
-        host.may_write = is_volatile;
+        let mut host = Host::start(target, &function.schema.options)?;
         let result = body.call(&mut host, values, &budget);
         host.finish(result)
     })();
@@ -2259,64 +2258,132 @@ struct Host<'a> {
     target: Target<'a>,
     /// Settings to go back to after the function.
     settings: Vec<(String, Option<String>)>,
-    /// Lengths of `tx.{rollback,local}_settings` before this call, so any `SET`/`SET LOCAL`
-    /// on a function-managed setting does not leak into the caller on COMMIT/ROLLBACK.
-    tx_settings_lens: (usize, usize),
-    /// Only `VOLATILE` functions may.
-    may_write: bool,
+    /// Length of `tx.rollback_settings` before this call.
+    rollback_settings_len: usize,
+    /// `tx.local_settings` before this call.
+    local_settings: Vec<(String, Option<String>)>,
+    /// Only such functions may write, and see what others commit while they run.
+    is_volatile: bool,
+    /// What the caller sees, if the function can move on to a newer commit.
+    callers_snapshot: Option<(Arc<ReadSnapshot>, u64)>,
 }
 
 impl<'a> Host<'a> {
-    fn start(target: Target<'a>, settings: &[(String, String)]) -> SqlResult<Self> {
-        let tx_settings_lens = target.session().tx.as_ref().map_or((0, 0), |tx| {
-            (tx.rollback_settings.len(), tx.local_settings.len())
-        });
+    fn start(target: Target<'a>, options: &FunctionOptions) -> SqlResult<Self> {
         let mut host = Self {
             target,
             settings: Vec::new(),
-            tx_settings_lens,
-            may_write: true,
+            rollback_settings_len: 0,
+            local_settings: Vec::new(),
+            is_volatile: options.volatility == Volatility::Volatile,
+            callers_snapshot: None,
         };
-        for (name, value) in settings {
+        if host.is_volatile {
+            host.callers_snapshot = Some(host.target.session().visible_snapshot()?);
+        }
+        for (name, value) in &options.settings {
             if name == "search_path" && !host.target.session().needs_search_path(value) {
                 continue;
             }
-            let old = host.change(|fork| {
+            let (old, before) = host.change(|fork| {
+                let tx = fork.own_tx()?;
+                let before = (tx.rollback_settings.len(), tx.local_settings.clone());
                 let old = fork.settings.insert(name.clone(), value.clone());
                 fork.schema_cache.get_mut().1.clear();
-                Ok(old)
+                Ok((old, before))
             })?;
+            (host.rollback_settings_len, host.local_settings) = before;
             host.settings.push((name.clone(), old));
         }
         Ok(host)
     }
 
     fn finish<T>(mut self, result: SqlResult<T>) -> SqlResult<T> {
-        let settings = std::mem::take(&mut self.settings);
-        let (rollback_len, local_len) = self.tx_settings_lens;
-        if !settings.is_empty() {
-            self.change(|fork| {
-                if let Some(tx) = &mut fork.tx {
-                    let is_managed = |n: &str| settings.iter().any(|(s, _)| s == n);
-                    let clean = |entries: &mut Vec<(String, Option<String>)>, start: usize| {
-                        let start = start.min(entries.len());
-                        let mut i = start;
-                        while i < entries.len() {
-                            if is_managed(&entries[i].0) {
-                                entries.remove(i);
-                            } else {
-                                i += 1;
-                            }
-                        }
-                    };
-                    clean(&mut tx.rollback_settings, rollback_len);
-                    clean(&mut tx.local_settings, local_len);
-                }
-                fork.restore_setting_entries(settings);
-                Ok(())
-            })?;
+        if let Some(before) = self.callers_snapshot.take() {
+            self.go_back_to(before);
         }
+        let settings = std::mem::take(&mut self.settings);
+        if settings.is_empty() {
+            return result;
+        }
+        let start = self.rollback_settings_len;
+        let local_before = std::mem::take(&mut self.local_settings);
+        let has_failed = result.is_err();
+        self.change(|fork| {
+            let tx = fork.own_tx()?;
+            let mut to_restore: Vec<(String, Option<String>)> = Vec::new();
+            for (name, old) in settings {
+                let count = |entries: &[(String, Option<String>)]| {
+                    entries.iter().filter(|(n, _)| *n == name).count()
+                };
+                let start = start.min(tx.rollback_settings.len());
+                let changes = count(&tx.rollback_settings[start..]);
+                let local = count(&tx.local_settings);
+                let known_local = count(&local_before);
+                // A `SET` without `LOCAL` forgets every `SET LOCAL` before it. It outlives the
+                // function, and `ROLLBACK` goes back to what was there before the call.
+                if !has_failed && local < known_local + changes {
+                    let mut new = tx.rollback_settings[start..].iter_mut();
+                    if let Some((_, before)) = new.find(|(n, _)| *n == name) {
+                        *before = old;
+                    }
+                    continue;
+                }
+                let mut i = 0;
+                tx.rollback_settings.retain(|(n, _)| {
+                    i += 1;
+                    i <= start || *n != name
+                });
+                let mut seen = 0;
+                tx.local_settings.retain(|(n, _)| {
+                    seen += usize::from(*n == name);
+                    *n != name || seen <= known_local
+                });
+                to_restore.push((name, old));
+            }
+            fork.restore_setting_entries(to_restore);
+            Ok(())
+        })?;
         result
+    }
+
+    /// Before each statement of a `VOLATILE` function: see what others have committed until now, as
+    /// a statement of its own would. Other functions see what the statement that calls them sees.
+    fn refresh_snapshot(&mut self) -> SqlResult<()> {
+        if !self.is_volatile || !self.target.session().is_behind()? {
+            return Ok(());
+        }
+        match &self.target {
+            Target::Shared(session) if session.tx.is_none() => {
+                session.see_for_now(session.open_read_snapshot()?);
+                Ok(())
+            }
+            _ => self.change(|fork| {
+                // The statement around it may be able to run again.
+                let result = fork.refresh_snapshot();
+                result.inspect_err(|e| fork.retry.set(e.sqlstate() == "40001"))
+            }),
+        }
+    }
+
+    fn go_back_to(&mut self, before: (Arc<ReadSnapshot>, u64)) {
+        // The function itself may have moved to another time.
+        let go_back = |session: &mut Session| {
+            if !session.is_as_of_pinned()
+                && let Some(tx) = &mut session.tx
+            {
+                (tx.snapshot, tx.cat_ver) = before.clone();
+            }
+        };
+        match &mut self.target {
+            Target::Fork(session) => go_back(session),
+            Target::Shared(session) if session.tx.is_none() => session.see_for_now(before),
+            Target::Shared(session) => {
+                if let Some(fork) = &mut *session.fork.borrow_mut() {
+                    go_back(fork);
+                }
+            }
+        }
     }
 
     /// Do something that needs a session of its own.
@@ -2338,7 +2405,7 @@ impl<'a> Host<'a> {
 
     fn check_may_write(&self, stmt: &Statement) -> SqlResult<()> {
         match written_by(stmt) {
-            Some(what) if !self.may_write => Err(SqlError::feature_not_supported(format!(
+            Some(what) if !self.is_volatile => Err(SqlError::feature_not_supported(format!(
                 "{what} is not allowed in a non-volatile function"
             ))),
             _ => Ok(()),
@@ -2360,6 +2427,7 @@ impl<'a> Host<'a> {
 
 impl PlPgSqlHost for Host<'_> {
     fn eval(&mut self, expr: &Expr, params: &Params) -> SqlResult<Value> {
+        self.refresh_snapshot()?;
         self.read(
             |session| session.eval_apart(expr, params),
             |fork| {
@@ -2380,6 +2448,7 @@ impl PlPgSqlHost for Host<'_> {
         max_rows: Option<usize>,
     ) -> SqlResult<QueryResult> {
         self.check_may_write(stmt)?;
+        self.refresh_snapshot()?;
         if let Statement::Query(q) = stmt
             && q.with.iter().all(|c| matches!(c.body, CteBody::Query(_)))
         {
@@ -2411,6 +2480,7 @@ impl PlPgSqlHost for Host<'_> {
         params: &Params,
     ) -> SqlResult<Vec<(Option<usize>, Value)>> {
         self.check_may_write(&Statement::Call(call.clone()))?;
+        self.refresh_snapshot()?;
         self.change(|fork| {
             *fork.param_types.get_mut() = params.types.clone();
             fork.nested(|s| Ok(s.call_procedure(call, params)?.values))
@@ -2466,12 +2536,14 @@ impl PlPgSqlHost for Host<'_> {
 
     fn rollback_subtransaction(&mut self) -> SqlResult<()> {
         self.change(|fork| {
+            let (store, owner) = (fork.store.clone(), fork.lock_owner);
+            let branch_id = fork.branch_id.unwrap_or(0);
             let tx = fork.own_tx()?;
             let Some(sp) = tx.savepoints.pop() else {
                 return Err(SqlError::internal("no subtransaction to roll back"));
             };
             sp.undo.undo(&mut tx.overlay);
-            tx.staged.truncate(sp.staged);
+            tx.forget_staged(sp.staged, &store, branch_id, owner);
             tx.held_locks.release_since(sp.locks);
             tx.channel_actions.truncate(sp.channel_actions);
             tx.constraints_all = sp.constraints_all;
@@ -2546,6 +2618,7 @@ impl TxState {
             constraints_all: self.constraints_all,
             constraint_modes: self.constraint_modes.clone(),
             deferred_unique: self.deferred_unique.clone(),
+            one_snapshot: self.one_snapshot,
             ..Self::new(self.isolation, self.read_only, snapshot, self.track_reads)
         }
     }
@@ -2561,6 +2634,43 @@ impl Session {
             .map(str::to_ascii_lowercase)
             .collect();
         !names.is_empty() && names != self.search_path()
+    }
+
+    /// Whether there is a newer commit than the running statement sees, and a statement that starts
+    /// now would see it.
+    fn is_behind(&self) -> SqlResult<bool> {
+        if let Some(fork) = &*self.fork.borrow() {
+            return fork.is_behind();
+        }
+        let seen = self.visible_snapshot()?.0.commit_id();
+        if seen == self.store.branch_head(&self.branch)? || self.is_as_of_pinned() {
+            return Ok(false);
+        }
+        Ok(match &self.tx {
+            Some(tx) => tx.sees_new_commits(),
+            None => {
+                !self.is_tracking_reads()
+                    && self.default_isolation_level() == IsolationLevel::ReadCommitted
+            }
+        })
+    }
+
+    /// What a function that runs now sees, with its catalog version.
+    fn visible_snapshot(&self) -> SqlResult<(Arc<ReadSnapshot>, u64)> {
+        if let Some(fork) = &*self.fork.borrow() {
+            return fork.visible_snapshot();
+        }
+        match &self.tx {
+            Some(tx) => Ok((Arc::clone(&tx.snapshot), tx.cat_ver)),
+            None => self.statement_snapshot(),
+        }
+    }
+
+    /// Change what the running statement sees while it has no transaction.
+    fn see_for_now(&self, (snapshot, ver): (Arc<ReadSnapshot>, u64)) {
+        let mut statement = self.statement.borrow_mut();
+        statement.cat_ver = Some(ver);
+        statement.snapshot = Some((snapshot, ver));
     }
 
     fn own_tx(&mut self) -> SqlResult<&mut TxState> {
@@ -2929,7 +3039,8 @@ impl Session {
                 return Err(table_changed_by_function());
             }
             let mut is_related = is_written
-                || effects.unique.iter().any(|p| changed_in(p, false))
+                || (effects.unique.iter().chain(&effects.deferrable)).any(|p| changed_in(p, false))
+                || effects.locked.iter().any(|p| changed_in(p, false))
                 || effects.parents.iter().any(|p| changed_in(p, true));
             for (key, value) in &changes {
                 if is_related || (effects.children.is_empty() && effects.scanned.is_empty()) {

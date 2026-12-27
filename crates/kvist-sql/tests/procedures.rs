@@ -323,8 +323,8 @@ fn single_composite_out_defaulted_inout_and_search_path_isolation() {
     assert_eq!(q(&mut s, "CALL bump_default()"), "15");
     assert_eq!(q(&mut s, "SELECT test_plpgsql_calls()"), "7:x7:null");
 
-    // Procedure with SET search_path running SET / SET LOCAL inside its body must not leak
-    // its function-level search_path on COMMIT or ROLLBACK.
+    // The search_path of a procedure ends with it. A SET in its body outlives it, unless the
+    // transaction is rolled back.
     run(
         &mut s,
         "CREATE SCHEMA app; CREATE SCHEMA other;
@@ -338,5 +338,5 @@ fn single_composite_out_defaulted_inout_and_search_path_isolation() {
     run(&mut s, "BEGIN; CALL mutate_path(); ROLLBACK;");
     assert_eq!(q(&mut s, "SHOW search_path"), before);
     run(&mut s, "BEGIN; CALL mutate_path(); COMMIT;");
-    assert_eq!(q(&mut s, "SHOW search_path"), before);
+    assert_eq!(q(&mut s, "SHOW search_path"), "other");
 }

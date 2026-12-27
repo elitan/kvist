@@ -530,7 +530,7 @@ fn schema_cache_is_not_poisoned_by_old_snapshots() {
         &mut a,
         "CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1);",
     );
-    run(&mut b, "BEGIN ISOLATION LEVEL REPEATABLE READ;");
+    run(&mut b, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;");
     run(&mut a, "ALTER TABLE t ADD COLUMN n INT DEFAULT 7;");
     assert_eq!(q(&mut b, "SELECT * FROM t WHERE id = 1"), "1");
     run(&mut b, "COMMIT;");

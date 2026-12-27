@@ -808,7 +808,7 @@ fn deferrable_savepoint_set_constraints_and_edge_cases() {
         &mut s2,
         "BEGIN ISOLATION LEVEL REPEATABLE READ; INSERT INTO sp_t VALUES (99, 2); COMMIT;",
     );
-    assert_eq!(code(&mut s1, "COMMIT"), "40001");
+    assert_eq!(code(&mut s1, "COMMIT"), "23505");
 
     // Built-in multi-column SRF in PL/pgSQL binds its own output columns, not PL/pgSQL variables
     run(

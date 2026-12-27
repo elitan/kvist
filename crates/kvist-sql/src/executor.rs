@@ -269,6 +269,8 @@ struct TxState {
     aborted: bool,
     /// Begun by `begin_implicit`, and no `BEGIN` has followed.
     implicit: bool,
+    /// Runs one statement of a session whose isolation level is higher than `isolation`.
+    one_snapshot: bool,
 }
 
 /// What a committed `LISTEN`, `UNLISTEN` or `NOTIFY` asks for.
@@ -392,6 +394,49 @@ impl TxState {
             deferred_unique: Vec::new(),
             aborted: false,
             implicit: false,
+            one_snapshot: false,
+        }
+    }
+
+    /// Whether the next statement sees what others have committed until then.
+    fn sees_new_commits(&self) -> bool {
+        // The queries behind one ReadSet must all see the same commit.
+        !self.track_reads
+            && !self.one_snapshot
+            // The other levels keep the snapshot of their first statement.
+            && (self.isolation == IsolationLevel::ReadCommitted || !self.used)
+    }
+
+    /// Fails if what the transaction has written does not fit `head` with catalog version `ver`.
+    fn check_fits(&self, store: &KvistStore, head: &ReadSnapshot, ver: u64) -> SqlResult<()> {
+        if ver == self.cat_ver {
+            return Ok(());
+        }
+        for (key, seen) in &self.schema_deps {
+            // Our own rows are still laid out for the old schema.
+            if is_outdated(key, seen.as_deref(), head.kv_get(key)?.as_deref()) {
+                return Err(SqlError::serialization_failure());
+            }
+        }
+        // Our row locks do not stop the branch from being reset or merged into, which changes the
+        // version too. Our writes may not fit the new rows.
+        for ws in &self.staged {
+            if !ws.still_valid(store, head, ver)? {
+                return Err(SqlError::serialization_failure());
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop all but the first `keep` write sets, whose writes were taken back already. The
+    /// transaction may keep the locks on their rows, but others need not wait for a change.
+    fn forget_staged(&mut self, keep: usize, store: &KvistStore, branch_id: u64, owner: u64) {
+        for ws in self.staged.drain(keep.min(self.staged.len())..) {
+            for key in ws.changed_rows() {
+                if !self.overlay.contains_key(key) {
+                    store.set_row_changing(branch_id, key, owner, false);
+                }
+            }
         }
     }
 
@@ -1873,7 +1918,7 @@ impl Session {
             *self.statement.get_mut() = StatementState::default();
             self.in_statement = true;
             let res = (self.interrupt.check())
-                .and_then(|()| self.refresh_read_committed())
+                .and_then(|()| self.refresh_snapshot())
                 .and_then(|()| f(self));
             let res = self.end_functions(res);
             self.in_statement = false;
@@ -1956,7 +2001,8 @@ impl Session {
         for key in done.new_deps.drain(..) {
             tx.schema_deps.remove(&key);
         }
-        tx.staged.truncate(staged);
+        let branch_id = self.branch_id.unwrap_or(0);
+        tx.forget_staged(staged, &self.store, branch_id, self.lock_owner);
         if let Some(saved) = saved_constraints {
             tx.constraints_all = saved.all;
             tx.constraint_modes.clone_from(&saved.modes);
@@ -2062,31 +2108,16 @@ impl Session {
         }
     }
 
-    /// PostgreSQL `READ COMMITTED`: each statement sees the latest committed snapshot!
-    fn refresh_read_committed(&mut self) -> SqlResult<()> {
+    /// PostgreSQL `READ COMMITTED`: each statement sees the latest committed snapshot! At the other
+    /// levels, only the first one does.
+    fn refresh_snapshot(&mut self) -> SqlResult<()> {
         let pinned = self.is_as_of_pinned();
         if let Some(tx) = &mut self.tx
-            && tx.isolation == IsolationLevel::ReadCommitted
-            // The queries behind one ReadSet must all see the same commit.
-            && !tx.track_reads
+            && tx.sees_new_commits()
             && !pinned
         {
             let (snap, ver) = self.store.read_branch_versioned(&self.branch)?;
-            if ver != tx.cat_ver {
-                for (key, seen) in &tx.schema_deps {
-                    // Our own rows are still laid out for the old schema.
-                    if is_outdated(key, seen.as_deref(), snap.kv_get(key)?.as_deref()) {
-                        return Err(SqlError::serialization_failure());
-                    }
-                }
-                // Our row locks do not stop the branch from being reset or merged into, which
-                // changes the version too. Our writes may not fit the new rows.
-                for ws in &tx.staged {
-                    if !ws.still_valid(&self.store, &snap, ver)? {
-                        return Err(SqlError::serialization_failure());
-                    }
-                }
-            }
+            tx.check_fits(&self.store, &snap, ver)?;
             tx.snapshot = Arc::new(snap);
             tx.cat_ver = ver;
         }
@@ -2197,6 +2228,14 @@ impl Session {
             } => query_may_write(q),
             Statement::Explain { analyze, inner } => *analyze && self.needs_transaction(inner),
             _ => false,
+        }
+    }
+
+    /// From now on, the open transaction keeps its isolation level, and above `READ COMMITTED` also
+    /// its snapshot.
+    fn note_query(&mut self) {
+        if let Some(tx) = &mut self.tx {
+            tx.used = true;
         }
     }
 
@@ -2324,6 +2363,7 @@ impl Session {
                 let as_of_changed;
                 {
                     let (store, owner) = (self.store.clone(), self.lock_owner);
+                    let branch_id = self.branch_id.unwrap_or(0);
                     let tx = self.transaction_block("ROLLBACK TO SAVEPOINT")?;
                     if let Some(pos) = tx
                         .savepoints
@@ -2335,8 +2375,8 @@ impl Session {
                             std::mem::take(&mut sp.undo).undo(&mut tx.overlay);
                         }
                         tx.savepoints.truncate(pos + 1);
+                        tx.forget_staged(tx.savepoints[pos].staged, &store, branch_id, owner);
                         let sp = &tx.savepoints[pos];
-                        tx.staged.truncate(sp.staged);
                         let locks = sp.locks;
                         let saved_as_of = sp.as_of_commit;
                         let saved_track = sp.track_reads;
@@ -2478,11 +2518,7 @@ impl Session {
             return self.stage_sequences();
         }
         if !tx.deferred_unique.is_empty() {
-            let view = BaseView {
-                source: BaseSource::Tx(tx.view()),
-                prefix: &self.db_prefix,
-            };
-            self.validate_deferred_unique_on_view(&view, &tx.deferred_unique)?;
+            self.check_deferred_unique(tx, &tx.deferred_unique)?;
             tx.deferred_unique.clear();
         }
         tx.savepoints = Vec::new();
@@ -2535,7 +2571,9 @@ impl Session {
                         return Err(SqlError::serialization_failure());
                     }
                 }
-                if tx.read_conflict(&self.store, head, &read_ranges)? {
+                if tx.read_conflict(&self.store, head, &read_ranges)?
+                    || WriteSet::leaves_duplicates(&tx.staged, head, ops)?
+                {
                     return Err(SqlError::serialization_failure());
                 }
                 merge_counters(head, ops)
@@ -2574,12 +2612,12 @@ impl Session {
         f: impl FnOnce(&mut Self) -> SqlResult<T>,
     ) -> SqlResult<T> {
         let snapshot = self.statement_snapshot()?;
-        self.tx = Some(TxState::new(
-            IsolationLevel::ReadCommitted,
-            self.is_read_only_tx(),
-            snapshot,
-            false,
-        ));
+        let one_snapshot = self.default_isolation_level() != IsolationLevel::ReadCommitted;
+        let (level, read_only) = (IsolationLevel::ReadCommitted, self.is_read_only_tx());
+        self.tx = Some(TxState {
+            one_snapshot,
+            ..TxState::new(level, read_only, snapshot, false)
+        });
         // Taken by an attempt to run it without a transaction.
         let locks = std::mem::take(&mut self.statement_locks);
         self.earlier_locks.get_mut().extend(locks);
@@ -2662,6 +2700,9 @@ impl Session {
                     | Statement::Show { .. }
                     | Statement::ResetAll
                     | Statement::LockTables(_)
+                    | Statement::Listen { .. }
+                    | Statement::Unlisten { .. }
+                    | Statement::Notify { .. }
             );
         }
         self.set_ctid_use(statement_uses_ctid(stmt));
@@ -3206,7 +3247,7 @@ impl Session {
         effects: Effects,
         db_prefix: &[u8],
     ) -> SqlResult<()> {
-        if batch.is_empty() {
+        if batch.is_empty() && effects.locked.is_empty() {
             return Ok(());
         }
         self.interrupt.check()?;
@@ -3224,6 +3265,8 @@ impl Session {
         }
         let (snap, cat_ver) = self.statement_snapshot()?;
         let ws = WriteSet::new((snap, cat_ver), db_prefix, &batch, effects);
+        // It may still have something to write that changes nothing. That is a commit, too.
+        let only_locks = batch.is_empty();
         if batch.len() > 1 {
             batch = ws.net_changes(batch, &self.interrupt)?;
         }
@@ -3232,6 +3275,12 @@ impl Session {
             // Never wait for a row while holding others from an earlier attempt.
             locks.clear_rows();
             ws.lock(&self.locker(), &mut locks)?;
+        }
+        if only_locks {
+            let (head, now) = self.store.read_branch_versioned(&self.branch)?;
+            let is_valid = ws.still_valid(&self.store, &head, now)?;
+            self.statement_locks = locks;
+            return if is_valid { Ok(()) } else { self.restart() };
         }
         if self.has_unsaved_sequences() {
             let written: HashSet<Vec<u8>> = (batch.ops().iter())
@@ -3338,6 +3387,9 @@ impl Session {
                 // A tracking transaction keeps its snapshot, so trying again cannot help.
                 self.retry.set(!tx.track_reads);
                 return Err(SqlError::serialization_failure());
+            }
+            for key in ws.changed_rows() {
+                (self.store).set_row_changing(locker.branch_id, key, locker.owner, true);
             }
         }
         let replaced = &mut self.statement.get_mut().replaced;
@@ -3752,15 +3804,26 @@ impl Session {
                     pk_vals.push(row[pi].clone());
                 }
                 let rk = encode_row_key(schema.id, &pk_vals);
-                let mut exists = !seen_pks.insert(rk.clone());
-                if !exists && !table_was_empty {
-                    exists = base.kv_get(&rk)?.is_some();
-                    for (_, raw) in odd.next_to(&base, &rk, row_pref.len())? {
+                let is_repeated = !seen_pks.insert(rk.clone());
+                let mut taken = None;
+                if !is_repeated && !table_was_empty {
+                    for (key, raw) in odd.next_to(&base, &rk, row_pref.len())? {
                         let old = schema.decode_row(&raw)?;
-                        exists |= schema.primary_key.iter().all(|&c| old[c] == row[c]);
+                        if schema.primary_key.iter().all(|&c| old[c] == row[c]) {
+                            taken = Some(key);
+                        }
+                    }
+                    if base.kv_get(&rk)?.is_some() {
+                        taken = Some(rk.clone());
                     }
                 }
-                if exists {
+                if is_repeated || taken.is_some() {
+                    if let Some(row_key) = taken {
+                        self.settle_conflict(&Conflict {
+                            row_key,
+                            index: None,
+                        })?;
+                    }
                     return Err(SqlError::duplicate_key(
                         schema,
                         &schema.primary_key_constraint_name(),
@@ -3991,8 +4054,11 @@ impl Session {
                 immediate.push(check);
             }
         }
-        if !immediate.is_empty() {
-            self.validate_deferred_unique_on_view(&ov, &immediate)?;
+        if let Some((rows, error)) = self.find_duplicate(&ov, &immediate)? {
+            for row in rows {
+                self.settle_conflict(&row)?;
+            }
+            return Err(error);
         }
         drop(ov);
         drop(base);
@@ -4026,15 +4092,116 @@ impl Session {
         tx.constraints_all.unwrap_or(initially_deferred)
     }
 
-    /// Verify that no `(table_id, index_id, prefix)` in `checks` has more than one live row in `view`.
+    /// Fails if two rows are in conflict on one of `checks`. As in PostgreSQL, that counts what
+    /// others have committed until now at every isolation level, and waits for those that are
+    /// changing one of the rows.
     #[inline(never)]
-    fn validate_deferred_unique_on_view(
+    fn check_deferred_unique(&self, tx: &TxState, checks: &[DeferredUniqueCheck]) -> SqlResult<()> {
+        loop {
+            self.interrupt.check()?;
+            let (head, ver) = self.store.read_branch_versioned(&self.branch)?;
+            tx.check_fits(&self.store, &head, ver)?;
+            let head = Arc::new(head);
+            // Reads for a check are not those of the transaction.
+            let newest = TxState::new(
+                IsolationLevel::ReadCommitted,
+                true,
+                (Arc::clone(&head), ver),
+                false,
+            );
+            let view = BaseView {
+                source: BaseSource::Tx(TxView {
+                    tx: &newest,
+                    overlay: &tx.overlay,
+                }),
+                prefix: &self.db_prefix,
+            };
+            let Some((rows, error)) = self.find_duplicate(&view, checks)? else {
+                return Ok(());
+            };
+            let mut has_changed = false;
+            for row in rows {
+                has_changed |= self.waited_out(&head, &row)?;
+            }
+            if !has_changed {
+                return Err(error);
+            }
+        }
+    }
+
+    /// Wait if a transaction of someone else is changing a row, given by its complete key.
+    fn wait_for_writer(&self, key: &[u8]) -> SqlResult<()> {
+        let locker = self.locker();
+        if (self.store).is_row_changed_by_other(locker.branch_id, key, self.lock_owner) {
+            let guard = locker.lock(key)?;
+            // To be first in line if the statement runs again.
+            self.earlier_locks.borrow_mut().insert(key.to_vec(), guard);
+        }
+        Ok(())
+    }
+
+    /// The newest commit, if that is not `seen`.
+    fn newer_than(&self, seen: &ReadSnapshot) -> SqlResult<Option<ReadSnapshot>> {
+        if self.store.branch_head(&self.branch)? == seen.commit_id() {
+            return Ok(None);
+        }
+        Ok(Some(self.store.read_branch(&self.branch)?))
+    }
+
+    /// Wait if someone else is changing the row of a conflict. Returns whether the row in `seen` has
+    /// lost or changed its key since then.
+    fn waited_out(&self, seen: &ReadSnapshot, conflict: &Conflict) -> SqlResult<bool> {
+        self.wait_for_writer(&self.scope_physical_key(&conflict.row_key))?;
+        let Some(head) = self.newer_than(seen)? else {
+            return Ok(false);
+        };
+        let key = self.scope_physical_key(conflict.taken_key());
+        Ok(seen.get(&key)?.is_some() && head.get(&key)?.is_none())
+    }
+
+    /// What the running statement reads, without what its transaction has written.
+    fn seen_snapshot(&self) -> SqlResult<Arc<ReadSnapshot>> {
+        match &self.tx {
+            Some(tx) => Ok(Arc::clone(&tx.snapshot)),
+            None => Ok(self.statement_snapshot()?.0),
+        }
+    }
+
+    /// The running statement would write a key that another row has. If somebody is changing that
+    /// row, wait for the outcome, and start again if the key is free now. After this, the conflict
+    /// is there to stay. With a fixed snapshot, starting again would not help.
+    fn settle_conflict(&self, conflict: &Conflict) -> SqlResult<()> {
+        if !self.has_fixed_snapshot() && self.waited_out(&*self.seen_snapshot()?, conflict)? {
+            return self.restart();
+        }
+        Ok(())
+    }
+
+    /// The result of computing the new version of a row that `ON CONFLICT DO UPDATE` has found.
+    /// PostgreSQL locks such a row first. Here that happens once the statement writes, for all rows
+    /// in the order of their keys. So an error only counts if it is one with the newest row, too.
+    fn of_newest_row<T>(&self, row_key: &[u8], result: SqlResult<T>) -> SqlResult<T> {
+        if result.is_ok() || self.retry.get() || self.has_fixed_snapshot() {
+            return result;
+        }
+        let key = self.scope_physical_key(row_key);
+        self.wait_for_writer(&key)?;
+        let seen = self.seen_snapshot()?;
+        match self.newer_than(&seen)? {
+            Some(head) if seen.get(&key)? != head.get(&key)? => self.restart(),
+            _ => result,
+        }
+    }
+
+    /// Two rows in `view` that are in conflict on one of `checks`, with the error for it.
+    #[inline(never)]
+    fn find_duplicate(
         &self,
         view: &dyn KvView,
         checks: &[DeferredUniqueCheck],
-    ) -> SqlResult<()> {
+    ) -> SqlResult<Option<([Conflict; 2], SqlError)>> {
         if checks.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let tables = tables_of_checks(view, checks)?;
         let by_id: HashMap<u32, &TableSchema> = tables.iter().map(|t| (t.id, t)).collect();
@@ -4052,35 +4219,38 @@ impl Session {
                 continue;
             };
             let hits = view.kv_scan_prefix(&check.prefix)?;
-            let mut live_row: Option<(Vec<u8>, Vec<Value>)> = None;
-            let mut count = 0usize;
+            let mut found: Vec<Conflict> = Vec::with_capacity(2);
+            let mut row = Vec::new();
             for (ik, _) in hits {
                 let hit_rk = index_entry_row_key(&ik, idx.key_len())?;
-                if let Some(raw) = view.kv_get(hit_rk)? {
-                    count += 1;
-                    if live_row.is_none() {
-                        live_row = Some((hit_rk.to_vec(), table.decode_row(&raw)?));
-                    }
-                    if count > 1 {
-                        break;
-                    }
+                let Some(raw) = view.kv_get(hit_rk)? else {
+                    continue;
+                };
+                if found.is_empty() {
+                    row = table.decode_row(&raw)?;
+                }
+                found.push(Conflict {
+                    row_key: hit_rk.to_vec(),
+                    index: Some((idx.id, ik)),
+                });
+                if found.len() == 2 {
+                    break;
                 }
             }
-            if count == 1
-                && let Some((rk, row)) = &live_row
-                && let key = (&check.prefix[..], &row[..])
-                && find_old_entry(self, view, table, idx, key, Some(rk), &mut odd)?.is_some()
-            {
-                count += 1;
+            if let [one] = &found[..] {
+                let key = (&check.prefix[..], &row[..]);
+                let except = Some(&one.row_key[..]);
+                found.extend(find_old_entry(
+                    self, view, table, idx, key, except, &mut odd,
+                )?);
             }
-            if count > 1
-                && let Some((_, row)) = live_row
-            {
+            if let Ok(rows) = <[Conflict; 2]>::try_from(found) {
                 let key = describe_index_key(self, table, idx, &row)?;
-                return Err(SqlError::duplicate_key(table, &idx.name, &key));
+                let error = SqlError::duplicate_key(table, &idx.name, &key);
+                return Ok(Some((rows, error)));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// `SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }`
@@ -4096,14 +4266,10 @@ impl Session {
                 tx.constraint_modes.clear();
             }
             if !deferred {
-                let to_check = self
-                    .tx
-                    .as_ref()
-                    .map(|tx| tx.deferred_unique.clone())
-                    .unwrap_or_default();
-                if !to_check.is_empty() {
-                    let base = self.base_view()?;
-                    self.validate_deferred_unique_on_view(&base, &to_check)?;
+                if let Some(tx) = &self.tx
+                    && !tx.deferred_unique.is_empty()
+                {
+                    self.check_deferred_unique(tx, &tx.deferred_unique)?;
                 }
                 if let Some(tx) = &mut self.tx {
                     tx.deferred_unique.clear();
@@ -4182,20 +4348,18 @@ impl Session {
             }
         }
         if !deferred && !target_indexes.is_empty() {
-            let to_check: Vec<DeferredUniqueCheck> = self
-                .tx
-                .as_ref()
-                .map(|tx| {
-                    tx.deferred_unique
-                        .iter()
-                        .filter(|c| target_indexes.contains(&(c.table_id, c.index_id)))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !to_check.is_empty() {
-                let base = self.base_view()?;
-                self.validate_deferred_unique_on_view(&base, &to_check)?;
+            if let Some(tx) = &self.tx {
+                let is_target =
+                    |c: &&DeferredUniqueCheck| target_indexes.contains(&(c.table_id, c.index_id));
+                let to_check: Vec<_> = tx
+                    .deferred_unique
+                    .iter()
+                    .filter(is_target)
+                    .cloned()
+                    .collect();
+                if !to_check.is_empty() {
+                    self.check_deferred_unique(tx, &to_check)?;
+                }
             }
             if let Some(tx) = &mut self.tx {
                 tx.deferred_unique
@@ -4354,7 +4518,7 @@ impl Session {
         if let Some(tx) = &mut self.tx {
             // A tracking transaction keeps one snapshot; staging detects a lost race instead.
             if tx.isolation == IsolationLevel::ReadCommitted
-                && !tx.track_reads
+                && tx.sees_new_commits()
                 && !tx.held_locks.contains_key(&lock_key)
             {
                 let locker = Locker {
@@ -10414,12 +10578,21 @@ fn store_as_column_types(schema: &TableSchema, row: &mut [Value]) {
 /// An existing row that a new one collides with.
 struct Conflict {
     row_key: Vec<u8>,
-    /// Id of the unique index, or `None` for the primary key.
-    index: Option<u32>,
+    /// Id of the unique index and the entry in it, or `None` for the primary key.
+    index: Option<(u32, Vec<u8>)>,
+}
+
+impl Conflict {
+    /// What is there as long as the row has the key.
+    fn taken_key(&self) -> &[u8] {
+        self.index
+            .as_ref()
+            .map_or(&self.row_key, |(_, entry)| entry)
+    }
 }
 
 /// Look for a row that an older version gave another key in `idx` than `prefix`, although it has the
-/// same values as `row`. Returns its row key, which is not `except`.
+/// same values as `row`. Its row key is not `except`.
 fn find_old_entry(
     session: &Session,
     view: &dyn KvView,
@@ -10428,7 +10601,7 @@ fn find_old_entry(
     (prefix, row): (&[u8], &[Value]),
     except: Option<&[u8]>,
     odd: &mut OddKeys,
-) -> SqlResult<Option<Vec<u8>>> {
+) -> SqlResult<Option<Conflict>> {
     for (ik, _) in odd.next_to(view, prefix, INDEX_PREFIX_LEN)? {
         let row_key = index_entry_row_key(&ik, idx.key_len())?;
         if except == Some(row_key) {
@@ -10442,7 +10615,10 @@ fn find_old_entry(
             && eval_index_values(session, schema, idx, &old)?
                 == eval_index_values(session, schema, idx, row)?
         {
-            return Ok(Some(row_key.to_vec()));
+            return Ok(Some(Conflict {
+                row_key: row_key.to_vec(),
+                index: Some((idx.id, ik)),
+            }));
         }
     }
     Ok(None)
@@ -10496,11 +10672,11 @@ fn find_conflict(
             if view.kv_get(hit_rk)?.is_some() {
                 return Ok(Some(Conflict {
                     row_key: hit_rk.to_vec(),
-                    index: Some(idx.id),
+                    index: Some((idx.id, ik)),
                 }));
             }
         }
-        if let Some(row_key) = find_old_entry(
+        if let Some(found) = find_old_entry(
             session,
             view,
             schema,
@@ -10509,10 +10685,7 @@ fn find_conflict(
             None,
             &mut effects.old_keys,
         )? {
-            return Ok(Some(Conflict {
-                row_key,
-                index: Some(idx.id),
-            }));
+            return Ok(Some(found));
         }
         effects.unique.push(pref);
     }
@@ -10540,7 +10713,9 @@ fn reject_conflict(
         None,
         defer_allowed,
     )? {
-        let index = (schema.indexes.iter()).find(|i| Some(i.id) == found.index);
+        session.settle_conflict(&found)?;
+        let index = found.index.map(|(id, _)| id);
+        let index = (schema.indexes.iter()).find(|i| Some(i.id) == index);
         return Err(match index {
             Some(idx) => {
                 let key = describe_index_key(session, schema, idx, row)?;
@@ -10558,7 +10733,7 @@ fn reject_conflict(
             let Some(pref) = unique_prefix(session, schema, idx, row)? else {
                 continue;
             };
-            effects.unique.push(pref.clone());
+            effects.deferrable.push(pref.clone());
             let table_key = match pending.last() {
                 Some(last) if last.table_id == schema.id => last.table_key.clone(),
                 _ => schema.catalog_key().into(),

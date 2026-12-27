@@ -4,6 +4,7 @@
 //! branch head, [`WriteSet::still_valid`] checks that nothing it depends on has changed.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ops::Bound;
 use std::sync::Arc;
 
 use kvist_store::{
@@ -155,6 +156,10 @@ pub(crate) struct Effects {
     pub catalog: Vec<Vec<u8>>,
     /// `unique index | value` prefixes for which no other entry may appear.
     pub unique: Vec<Vec<u8>>,
+    /// The same for deferrable constraints: others that are there already may stay for now.
+    pub deferrable: Vec<Vec<u8>>,
+    /// Keys of rows that were left alone because of what is in them.
+    pub locked: Vec<Vec<u8>>,
     /// Ids of tables that were read completely (DDL): none of their rows may change.
     pub scanned: Vec<u32>,
     /// Row key or `unique index | value` prefixes of referenced rows, which must keep existing.
@@ -215,6 +220,9 @@ pub(crate) struct WriteSet {
     db_prefix: Vec<u8>,
     keys: BTreeSet<Vec<u8>>,
     unique: BTreeSet<Vec<u8>>,
+    deferrable: BTreeSet<Vec<u8>>,
+    /// They are not written, but may not change either.
+    locked: BTreeSet<Vec<u8>>,
     scanned: Vec<u32>,
     parents: BTreeSet<Vec<u8>>,
     children: Vec<ChildRef>,
@@ -254,6 +262,8 @@ impl WriteSet {
             db_prefix: db_prefix.to_vec(),
             keys,
             unique: scope(effects.unique),
+            deferrable: scope(effects.deferrable),
+            locked: scope(effects.locked),
             scanned: effects.scanned,
             parents: scope(effects.parents),
             children: effects.children,
@@ -271,6 +281,8 @@ impl WriteSet {
             db_prefix: Vec::new(),
             keys,
             unique: BTreeSet::new(),
+            deferrable: BTreeSet::new(),
+            locked: BTreeSet::new(),
             scanned: Vec::new(),
             parents: BTreeSet::new(),
             children: Vec::new(),
@@ -319,12 +331,19 @@ impl WriteSet {
         Ok(())
     }
 
+    /// The rows that this changes, and that others may find. None if that takes no locks.
+    pub fn changed_rows(&self) -> impl Iterator<Item = &Vec<u8>> {
+        let is_row = |key: &&Vec<u8>| key.get(self.db_prefix.len()) == Some(&PREFIX_ROW);
+        let has_any = !self.only_new_rows && !self.is_bulk();
+        (self.keys.iter()).filter(move |key| has_any && is_row(key))
+    }
+
     pub fn is_locked_by(&self, held: &LockSet) -> bool {
         !self.is_bulk() && self.lock_keys().iter().all(|k| held.contains_key(k))
     }
 
     pub fn is_bulk(&self) -> bool {
-        self.keys.len() + self.unique.len() > MAX_LOCKS
+        self.keys.len() + self.unique.len() + self.deferrable.len() + self.locked.len() > MAX_LOCKS
     }
 
     /// Must a bulk write wait, because someone locked one of its rows since `lock`?
@@ -337,7 +356,11 @@ impl WriteSet {
             .store
             .rows_locked_by_others(locker.branch_id, locker.owner);
         (locked.into_iter())
-            .filter(|k| self.keys.contains(k) || self.unique.contains(k))
+            .filter(|k| {
+                [&self.keys, &self.unique, &self.deferrable, &self.locked]
+                    .iter()
+                    .any(|set| set.contains(k))
+            })
             .collect()
     }
 
@@ -350,7 +373,33 @@ impl WriteSet {
                 _ => k.clone(),
             })
             .chain(self.unique.iter().cloned())
+            .chain(self.deferrable.iter().cloned())
+            .chain(self.locked.iter().cloned())
             .collect()
+    }
+
+    /// Would `ops` on top of `head` leave two rows with the same key in a deferrable constraint? The
+    /// constraint was checked, but a row that was gone then could be back.
+    pub fn leaves_duplicates(sets: &[Self], head: &ReadSnapshot, ops: &[KvOp]) -> SqlResult<bool> {
+        let mut prefixes = sets.iter().flat_map(|ws| &ws.deferrable).peekable();
+        if prefixes.peek().is_none() {
+            return Ok(false);
+        }
+        let ops: BTreeMap<&[u8], bool> = (ops.iter())
+            .map(|op| (&op_key(op)[..], matches!(op, KvOp::Put { .. })))
+            .collect();
+        for prefix in prefixes {
+            let from = (Bound::Included(&prefix[..]), Bound::Unbounded);
+            let written = (ops.range::<[u8], _>(from))
+                .take_while(|(key, _)| key.starts_with(prefix))
+                .filter(|(_, is_put)| **is_put);
+            let others = head.scan_prefix(prefix)?;
+            let kept = others.iter().filter(|(key, _)| !ops.contains_key(&key[..]));
+            if written.count() + kept.count() > 1 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Would the statement have produced the same writes on `head`, with catalog version `cat_ver`?
@@ -364,13 +413,20 @@ impl WriteSet {
         if base.commit_id() == head.commit_id() {
             return Ok(true);
         }
-        for key in &self.keys {
+        for key in self.keys.iter().chain(&self.locked) {
             if base.get(key)? != head.get(key)? {
                 return Ok(false);
             }
         }
         for prefix in &self.unique {
             if base.scan_prefix(prefix)? != head.scan_prefix(prefix)? {
+                return Ok(false);
+            }
+        }
+        for prefix in &self.deferrable {
+            // Those that were there may be gone. `leaves_duplicates` looks at the rest.
+            let known = base.scan_prefix(prefix)?;
+            if !(head.scan_prefix(prefix)?.iter()).all(|entry| known.contains(entry)) {
                 return Ok(false);
             }
         }
