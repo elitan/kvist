@@ -32,4 +32,3 @@ pub use host::{Budget, Limits, Notice, Params, PlPgSqlHost};
 pub use interpreter::{Returned, TriggerCall, TriggerEvent, TriggerLevel, TriggerTime};
 pub use parser::{parse_do_block, parse_function, parse_sql_function, parse_type};
 pub use value::Record;
-pub(crate) use value::from_json as value_from_json;

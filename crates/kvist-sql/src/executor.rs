@@ -4043,9 +4043,6 @@ impl Session {
         names: &[(Option<String>, String)],
         deferred: bool,
     ) -> SqlResult<QueryResult> {
-        if self.tx.is_none() {
-            return Ok(QueryResult::empty("SET CONSTRAINTS"));
-        }
         if names.is_empty() {
             if let Some(tx) = &mut self.tx {
                 tx.constraints_all = Some(deferred);
@@ -4127,7 +4124,7 @@ impl Session {
             }
             if deferred && !found_deferrable {
                 return Err(SqlError::Pg {
-                    code: "55000",
+                    code: "42809",
                     message: format!("constraint \"{cname}\" is not deferrable"),
                 });
             }
@@ -9751,12 +9748,7 @@ impl Arbiter {
                     ),
                 });
             }
-            if (pk_matches && schema.pk_deferrable) || idx_matches.iter().any(|i| i.deferrable) {
-                return Err(SqlError::Pg {
-                    code: "55000",
-                    message: "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters".into(),
-                });
-            }
+            check_arbiters(schema, idx_matches.iter().copied())?;
             let found = Self {
                 primary_key: pk_matches,
                 indexes: idx_matches.into_iter().map(|i| i.id).collect(),
@@ -9764,6 +9756,7 @@ impl Arbiter {
             return Ok(Some(found));
         }
         if oc.target_columns.is_empty() {
+            check_arbiters(schema, unique())?;
             return Ok(None);
         }
         let mut cols = column_positions(
@@ -9788,17 +9781,13 @@ impl Arbiter {
             (Some(a), Some(b)) => same_index_expr(b, a, schema, None),
             (Some(_), None) => false,
         };
+        let matching: Vec<&IndexSchema> = unique()
+            .filter(|i| !i.is_expression_index() && same_columns(&cols, &i.columns) && covers(i))
+            .collect();
+        check_arbiters(schema, matching.iter().copied())?;
         let found = Self {
             primary_key: schema.has_pk_row_key() && same_columns(&cols, &schema.primary_key),
-            indexes: unique()
-                .filter(|i| {
-                    !i.deferrable
-                        && !i.is_expression_index()
-                        && same_columns(&cols, &i.columns)
-                        && covers(i)
-                })
-                .map(|i| i.id)
-                .collect(),
+            indexes: matching.into_iter().map(|i| i.id).collect(),
         };
         if !found.primary_key && found.indexes.is_empty() {
             return Err(SqlError::Pg {
@@ -9809,6 +9798,23 @@ impl Arbiter {
         }
         Ok(Some(found))
     }
+}
+
+/// `ON CONFLICT` has to know at once whether there is a conflict.
+fn check_arbiters<'a>(
+    table: &TableSchema,
+    mut indexes: impl Iterator<Item = &'a IndexSchema>,
+) -> SqlResult<()> {
+    let Some(index) = indexes.find(|i| i.deferrable) else {
+        return Ok(());
+    };
+    let e = SqlError::Pg {
+        code: "55000",
+        message: "ON CONFLICT does not support deferrable unique constraints/exclusion \
+                  constraints as arbiters"
+            .into(),
+    };
+    Err(e.on_constraint(table, &index.name))
 }
 
 fn check_width(columns: usize, values: usize) -> SqlResult<()> {

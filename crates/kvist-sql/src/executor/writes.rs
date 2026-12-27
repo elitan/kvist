@@ -270,7 +270,11 @@ impl Session {
             return Err(SqlError::Pg {
                 code: "21000",
                 message: "ON CONFLICT DO UPDATE command cannot affect row a second time".into(),
-            });
+            }
+            .with_hint(
+                "Ensure that no rows proposed for insertion within the same command have \
+                 duplicate constrained values.",
+            ));
         }
         let old = ov
             .kv_get(&key)?

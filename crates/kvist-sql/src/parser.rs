@@ -13,6 +13,7 @@ use crate::multimodal::VectorMetric;
 use crate::plpgsql::{TriggerLevel, TriggerTime};
 use crate::types::{DataType, Value};
 
+mod optional_rows;
 mod procedural;
 
 type ParsedDataType = (
@@ -1277,7 +1278,7 @@ impl Parser {
             }
             return Ok(Statement::Set {
                 name,
-                value: val_parts.join(" "),
+                value: val_parts.join(" ").replace(" ,", ","),
                 is_local,
             });
         }
@@ -4104,6 +4105,7 @@ impl Parser {
             query.locking = query.locking.or(inner.locking);
             query.body = inner.body;
         }
+        optional_rows::mark(&mut query);
         Ok(query)
     }
 
@@ -4904,9 +4906,13 @@ impl Parser {
             && self.is_kw("NULL")
         {
             self.next();
-            let each = values.iter().map(|e| Expr::IsNull {
-                expr: Box::new(e.clone()),
-                negated,
+            let each = values.iter().map(|e| match as_row(e) {
+                // A row in a row is not NULL, whatever is in it.
+                Some(_) => Expr::Literal(Value::Bool(negated)),
+                None => Expr::IsNull {
+                    expr: Box::new(e.clone()),
+                    negated,
+                },
             });
             lhs =
                 join_all(each.collect(), BinaryOp::And).unwrap_or(Expr::Literal(Value::Bool(true)));

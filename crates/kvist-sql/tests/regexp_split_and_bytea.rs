@@ -591,7 +591,7 @@ fn log_one_and_two_arg_semantics() {
             &mut s,
             "SELECT log(100), pg_typeof(log(100)), log(100.0), pg_typeof(log(100.0)), log(1000::float8), pg_typeof(log(1000::float8))"
         ),
-        "2|double precision|2|numeric|3|double precision"
+        "2|double precision|2.0000000000000000|numeric|3|double precision"
     );
     assert_eq!(
         rows(
@@ -607,16 +607,16 @@ fn log_one_and_two_arg_semantics() {
             &mut s,
             "SELECT log(2, 8), pg_typeof(log(2, 8)), log(10, 1000), log(2.0, 16.0), log(NULL, 8), log(2, NULL)"
         ),
-        "3|numeric|3|4|~|~"
+        "3.0000000000000000|numeric|3.0000000000000000|4.0000000000000000|~|~"
     );
 
     // Huge / tiny PgNumeric values beyond f64 range, bases near 1, NaN short-circuit, Infinity
     assert_eq!(
         rows(
             &mut s,
-            "SELECT log(1e400::numeric), log(1e-400::numeric), log(1e400::numeric, 1e800::numeric)"
+            "SELECT log(1e400::numeric), round(log(1e-400::numeric), 2), log(1e400::numeric, 1e800::numeric)"
         ),
-        "400|-400|2"
+        "400.00000000000000|-400.00|2.000000000000000"
     );
     assert_eq!(
         rows(

@@ -57,6 +57,10 @@ CI runs these against a real `kvistdb`:
 - `DEFERRABLE INITIALLY DEFERRED` foreign key constraints are checked at the end of each statement, not at commit (`UNIQUE` and `PRIMARY KEY` deferrable constraints are checked at commit or `SET CONSTRAINTS ... IMMEDIATE`).
 - `EXCLUDE` and virtual generated columns are missing, and so is `ON CONFLICT` with an expression.
 - `MONEY` and `BIT` are missing. `JSON` columns are stored like `JSONB`.
+- Numbers with a fraction in `JSON` and `JSONB` have the precision of `DOUBLE PRECISION`: `100.00` becomes `100.0`, and only about 16 digits are kept. Store exact amounts as text, or in a `NUMERIC` column.
+- `SET TIME ZONE` is accepted, but times are always read and shown in UTC. Use `AT TIME ZONE` for others.
+- The name of a table is a type for arguments, results and variables of functions, but not for columns and casts.
+- `DROP TABLE` does not fail if a view still uses the table.
 - Times always keep microseconds: the precision in `TIME(0)` or `TIMESTAMP(3)` is ignored.
 - Indexes can be `btree`, `gin`, `rum`, `hnsw`, `bm25` or `brin`, but not `hash`. A `brin` index is stored like a `btree`, so it is not smaller, but finds rows faster. Its storage parameters are ignored. `gist` only works with `gist_trgm_ops`, and on `GEOMETRY` and `GEOGRAPHY`, where queries do not use it yet.
 - `INCLUDE (...)` works on `btree` and `gist` indexes, `UNIQUE` and `PRIMARY KEY`. Every index already leads to the whole row, so it only changes the catalog. A column that is also in the key is an error.
@@ -71,7 +75,9 @@ CI runs these against a real `kvistdb`:
 
 - [Triggers](sql.md#triggers) can't be constraint triggers, event triggers or disabled with `ALTER TABLE`.
 - Views are read-only without an `INSTEAD OF` trigger, also simple ones that PostgreSQL can update.
-- `COPY ... FROM` fires `FOR EACH STATEMENT` triggers once for each part of the data, not once for all of it. A foreign key fires those of the other table once for all rows, not once for each parent row.
+- `COPY ... FROM` fires `FOR EACH STATEMENT` triggers once for each part of the data, not once for all of it. A foreign key fires those of the other table once for all rows, not once for each parent row, and not at all if there are none.
+- If two parts of a `WITH` change the same table in the same way, each has its own transition table. PostgreSQL has one for both.
+- The defaults of all rows of an `INSERT`, such as `nextval()`, are computed before the first `BEFORE` trigger runs.
 
 **Functions**
 
@@ -80,7 +86,7 @@ CI runs these against a real `kvistdb`:
 - A function you make can't have the name of a built-in one, also not in another schema. It doesn't see the rows that the running `INSERT`, `UPDATE` or `DELETE` has written so far.
 - With `ORDER BY` and `LIMIT`, a function called in a subquery of the select list also runs for the rows that `LIMIT` leaves out.
 - Many less common ones are missing, such as `to_char()`, `age()` and `pg_sleep()`.
-- Regular expressions have no back references or lookaround.
+- Regular expressions have no back references or lookaround. In `(x|xy)` the first alternative that matches wins, not the longest.
 - Text search has the `english` and `simple` configurations. `ts_headline()` and binary `TSVECTOR` parameters are missing.
 
 **Errors and locks**

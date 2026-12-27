@@ -21,7 +21,7 @@ use crate::parser::{NAMED_ARG, VARIADIC_ARG, argument_value};
 use crate::pg_catalog::function_oid;
 use crate::plpgsql::{
     self, Argument, ArgumentMode, Budget, Function, Notice, Params, PlPgSqlHost, Returned, Returns,
-    ScalarType, Severity, Signature, TriggerCall, TypeSpec,
+    ScalarType, Severity, Signature, TriggerCall, TriggerEvent, TypeSpec,
 };
 use crate::typing::{TypeEnv, UserFunctions};
 
@@ -118,6 +118,16 @@ fn given(args: &[Expr], types: impl IntoIterator<Item = Option<DataType>>) -> Ve
     args.iter().zip(types).map(one).collect()
 }
 
+/// Whether this is a row, or an array of rows, for a type that is the name of a table. The catalog
+/// has `jsonb` for it.
+fn is_table_row(from: &DataType, to: &DataType) -> bool {
+    match (from, to) {
+        (DataType::Composite(from), DataType::Jsonb) => from.schema().is_none_or(|s| s.id == 0),
+        (DataType::Array(from), DataType::Array(to)) => is_table_row(from, to),
+        _ => false,
+    }
+}
+
 /// How well a value of type `from` fits an argument, or `None` if it can't be passed.
 fn fit(from: Option<&DataType>, to: &FunctionType) -> Option<u32> {
     use DataType::{Float4, Float8, Int2, Int4, Int8, Numeric};
@@ -137,8 +147,7 @@ fn fit(from: Option<&DataType>, to: &FunctionType) -> Option<u32> {
         };
     }
     if to.name.is_some() {
-        let is_row = *from == DataType::Jsonb && to.data_type == DataType::Jsonb;
-        return (is_row || *from == to.data_type).then_some(3);
+        return (is_table_row(from, &to.data_type) || *from == to.data_type).then_some(3);
     }
     if *from == to.data_type {
         return Some(4);
@@ -1251,7 +1260,14 @@ impl UserFunctions for Session {
         let found = self
             .find_bound_function(name, function_id, &given(args, types.iter().cloned()))
             .ok()?;
-        Some(found.function.schema.returns.ty().data_type.clone())
+        let function = &found.function.schema;
+        let ty = function.returns.ty();
+        if ty.is("record") {
+            let columns = self.columns_of_function(function, "");
+            let row = columns.map_or(RowType::RECORD, |c| RowType::of_columns(&c));
+            return Some(DataType::Composite(row));
+        }
+        Some(self.type_in_sql(ty))
     }
 
     fn named_type(&self, name: &str) -> Option<RowType> {
@@ -1260,17 +1276,6 @@ impl UserFunctions for Session {
 
     fn is_enum(&self, name: &str) -> bool {
         self.find_enum(name).ok().flatten().is_some()
-    }
-
-    fn result_row(&self, name: &str, args: &[Expr], types: &[Option<DataType>]) -> Option<RowType> {
-        let found = self.find_function(name, &given(args, types.iter().cloned()));
-        let columns = self.columns_of_function(&found.ok()?.function.schema, "");
-        Some(RowType::named(CompositeSchema {
-            id: 0,
-            schema: "pg_catalog".into(),
-            name: "record".into(),
-            fields: columns.ok()?.iter().map(Into::into).collect(),
-        }))
     }
 
     fn argument_types(
@@ -1293,11 +1298,9 @@ impl UserFunctions for Session {
         };
         let mut out = vec![None; args.len()];
         for (source, arg) in found.sources.iter().zip(found.function.schema.call_args()) {
-            match (source, &arg.ty.data_type) {
-                (Source::Given(i), ty) => out[*i] = Some(ty.clone()),
-                (Source::Rest(i), DataType::Array(item)) => {
-                    out[*i..].fill(Some((**item).clone()));
-                }
+            match (source, self.type_in_sql(&arg.ty)) {
+                (Source::Given(i), ty) => out[*i] = Some(ty),
+                (Source::Rest(i), DataType::Array(item)) => out[*i..].fill(Some(*item)),
                 _ => {}
             }
         }
@@ -1306,6 +1309,23 @@ impl UserFunctions for Session {
 }
 
 impl Session {
+    /// The type of an argument or result, where the name of a table stands for its rows.
+    fn type_in_sql(&self, ty: &FunctionType) -> DataType {
+        let is_array = match &ty.data_type {
+            DataType::Jsonb => false,
+            DataType::Array(item) if **item == DataType::Jsonb => true,
+            other => return other.clone(),
+        };
+        let columns = ty.name.as_ref().and_then(|name| {
+            let (schema, base) = split_name(name);
+            self.columns_of_relation(schema, base).ok().flatten()
+        });
+        match columns {
+            Some(columns) => composite_type(RowType::of_columns(&columns), is_array),
+            None => ty.data_type.clone(),
+        }
+    }
+
     /// Fails if there is no such function, before any row needs it. Also notes that the statement
     /// may write.
     pub(super) fn check_function(
@@ -2832,7 +2852,7 @@ impl Session {
                 return Err(table_changed_by_function());
             }
             if rows.iter().any(|(key, _)| is_changed(key)) {
-                return Err(modified_by_function());
+                return Err(modified_by_function(TriggerEvent::Update));
             }
         }
         self.end_functions(Ok(()))
@@ -2898,7 +2918,7 @@ impl Session {
                 }
             }
             if is_related {
-                return Err(modified_by_function());
+                return Err(modified_by_function(TriggerEvent::Update));
             }
         }
         self.end_functions(Ok(()))
@@ -2941,13 +2961,22 @@ pub(super) fn table_changed_by_function() -> SqlError {
     }
 }
 
-pub(super) fn modified_by_function() -> SqlError {
+pub(super) fn modified_by_function(event: TriggerEvent) -> SqlError {
+    let doing = match event {
+        TriggerEvent::Delete => "deleted",
+        _ => "updated",
+    };
     SqlError::Pg {
         code: "27000",
-        message: "tuple to be updated was already modified by an operation triggered by the \
-                  current command"
-            .into(),
+        message: format!(
+            "tuple to be {doing} was already modified by an operation triggered by the current \
+             command"
+        ),
     }
+    .with_hint(
+        "Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other \
+         rows.",
+    )
 }
 
 /// What a statement does that only a `VOLATILE` function may do.

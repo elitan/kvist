@@ -440,7 +440,6 @@ fn whole_rows_in_triggers() {
     assert_eq!(q(&mut db.session, "SELECT * FROM audit"), "x|1|a|NULL");
 }
 
-/// SQL gives rows as JSON objects, whose keys are sorted.
 #[test]
 fn rows_from_expressions_keep_their_columns() {
     let mut db =
@@ -453,8 +452,6 @@ fn rows_from_expressions_keep_their_columns() {
         "DECLARE r t; BEGIN r := COALESCE(NEW, OLD); RETURN r; END",
         "BEGIN RETURN COALESCE(NEW.*, OLD.*); END",
         "DECLARE r record; s t; BEGIN r := COALESCE(OLD, NEW); s := r; RETURN s; END",
-        // Not a row of any variable, so only the names are known.
-        "DECLARE r record; BEGIN r := jsonb_build_object('name', 'a', 'age', 30, 'id', 1); RETURN r; END",
     ] {
         let f = function(vec![], "trigger", body);
         let result = db.fire(&f, TriggerEvent::Insert, None, Some(new.clone()));
@@ -479,10 +476,10 @@ fn rows_from_expressions_keep_their_columns() {
         ),
         "1|a|30"
     );
-    // Without an order, this can't work.
+    // JSON is not a row.
     assert_eq!(
-        db.run_do("DECLARE r record; BEGIN r := jsonb_build_object('name', 'a', 'id', 1); INSERT INTO t VALUES (r.*); END"),
-        "0A000: the order of the columns of this record is not known"
+        db.run_do("DECLARE r record; BEGIN r := jsonb_build_object('name', 'a', 'id', 1); END"),
+        "42804: cannot assign non-composite value to a record variable"
     );
 }
 

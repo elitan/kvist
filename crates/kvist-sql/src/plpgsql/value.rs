@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use super::ast::ScalarType;
 use crate::catalog::ColumnInfo;
-use crate::composite::{Row, RowType, row_text};
+use crate::composite::{Row, RowType};
 use crate::error::{SqlError, SqlResult};
-use crate::eval::{eval_cast, value_to_json};
+use crate::eval::eval_cast;
 use crate::types::{DataType, Value};
 
 /// The most elements that assigning to `a[i]` may give an array.
@@ -22,8 +22,6 @@ pub struct Record {
     pub values: Option<Vec<Value>>,
     /// The composite type that it has, unless it is a row of a table or query.
     pub(super) composite: Option<RowType>,
-    /// The order of the columns is not known, because the row was a JSON object in SQL.
-    pub(super) unordered: bool,
 }
 
 /// What an expression gives, or a variable holds.
@@ -53,45 +51,17 @@ impl Record {
             columns,
             values,
             composite: None,
-            unordered: false,
         }
     }
 
     /// Its values for a row with `columns`.
     pub(super) fn into_row(self, columns: &Columns) -> SqlResult<Option<Vec<Value>>> {
-        let Some(mut values) = self.values else {
-            return Ok(None);
-        };
-        if Arc::ptr_eq(&self.columns, columns) {
-            return Ok(Some(values));
-        }
-        if !self.unordered {
-            return row_by_position(values, columns).map(Some);
-        }
-        let get = |c: &ColumnInfo| {
-            let i = self.columns.iter().position(|known| known.name == c.name);
-            let i = i.ok_or_else(|| SqlError::Pg {
-                code: "42804",
-                message: format!("the assigned row has no column \"{}\"", c.name),
-            })?;
-            match std::mem::replace(&mut values[i], Value::Null) {
-                Value::Jsonb(json) => from_json(&json, &c.data_type),
-                Value::Text(s) => Value::Text(s).into_type(&c.data_type),
-                other => other.cast_to(&c.data_type),
+        match self.values {
+            Some(values) if !Arc::ptr_eq(&self.columns, columns) => {
+                row_by_position(values, columns).map(Some)
             }
-        };
-        columns.iter().map(get).collect::<SqlResult<_>>().map(Some)
-    }
-
-    /// For places that go by the order of the columns.
-    pub(super) fn check_order(&self) -> SqlResult<()> {
-        if !self.unordered || self.columns.len() < 2 {
-            return Ok(());
+            values => Ok(values),
         }
-        Err(
-            SqlError::feature_not_supported("the order of the columns of this record is not known")
-                .with_hint("Use a variable with the row type of a table instead of a RECORD."),
-        )
     }
 
     pub fn get(&self, column: &str) -> Option<&Value> {
@@ -102,33 +72,17 @@ impl Record {
         })
     }
 
-    /// How SQL sees it: as a JSON object, unless it has a composite type.
+    pub(super) fn row_type(&self) -> RowType {
+        (self.composite.clone()).unwrap_or_else(|| RowType::of_columns(&self.columns))
+    }
+
+    /// As a single value for SQL.
     pub(crate) fn to_value(&self) -> SqlResult<Value> {
         let Some(values) = &self.values else {
             return Ok(Value::Null);
         };
-        if let Some(ty) = &self.composite {
-            return Ok(Row::new(ty.clone(), values.clone()).into());
-        }
-        let mut object = serde_json::Map::new();
-        for (c, v) in self.columns.iter().zip(values) {
-            object.insert(c.name.clone(), value_to_json(v.loaded()?.clone()));
-        }
-        Value::jsonb(object.into())
-    }
-
-    /// Like `(1,"a b",)`.
-    fn to_text(&self) -> SqlResult<Value> {
-        let Some(values) = &self.values else {
-            return Ok(Value::Null);
-        };
-        for v in values {
-            v.loaded()?;
-        }
-        let fields = self.columns.iter().zip(values);
-        Ok(Value::Text(row_text(fields.map(|(c, v)| {
-            (!v.is_null()).then(|| v.to_column_text(&c.data_type))
-        }))))
+        values.iter().try_for_each(|v| v.loaded().map(drop))?;
+        Ok(Row::new(self.row_type(), values.clone()).into())
     }
 }
 
@@ -141,11 +95,9 @@ impl Datum {
         }
     }
 
-    /// As a single value. `text` is for places that take text rather than SQL.
-    pub fn into_value(self, text: bool) -> SqlResult<Value> {
+    pub fn into_value(self) -> SqlResult<Value> {
         match self {
             Self::Value(v) => Ok(v),
-            Self::Record(r) if text => r.to_text(),
             Self::Record(r) => r.to_value(),
             Self::Unassigned => Ok(Value::Null),
         }
@@ -201,19 +153,7 @@ pub(super) fn row_by_position(row: Vec<Value>, columns: &Columns) -> SqlResult<V
     columns.iter().map(cast).collect()
 }
 
-/// Values for `columns` from a JSON object with their names.
-pub(super) fn row_by_name(
-    object: &serde_json::Map<String, serde_json::Value>,
-    columns: &Columns,
-) -> SqlResult<Vec<Value>> {
-    let get = |c: &ColumnInfo| match object.get(&c.name) {
-        Some(json) => from_json(json, &c.data_type),
-        None => Ok(Value::Null),
-    };
-    columns.iter().map(get).collect()
-}
-
-pub(crate) fn from_json(json: &serde_json::Value, ty: &DataType) -> SqlResult<Value> {
+fn from_json(json: &serde_json::Value, ty: &DataType) -> SqlResult<Value> {
     use serde_json::Value as Json;
     match (json, ty) {
         (Json::Null, _) => Ok(Value::Null),

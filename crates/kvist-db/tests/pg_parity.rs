@@ -1,8 +1,9 @@
 //! Runs the scripts in `pg_parity/*.sql` and compares every answer, with all fields of its errors,
 //! to the one PostgreSQL 18 gave, which is in the `.out` file next to it.
 //!
-//! Each line of a script is one simple query. Lines after it that start with `<` are what the
-//! client sends for a `COPY ... FROM STDIN`, one message each. Lines with `--` are comments.
+//! Each line of a script is one simple query, which goes on in the lines after it that start with a
+//! space. Lines after it that start with `<` are what the client sends for a
+//! `COPY ... FROM STDIN`, one message each. Lines with `--` are comments.
 //!
 //! With PostgreSQL 18 or later installed, this also checks that the expected answers are right.
 //! To record them again: `KVIST_RECORD_PG=1 cargo test -p kvist-db --test pg_parity`.
@@ -194,17 +195,22 @@ fn run_script(script: &str, port: u16, database: &str) -> String {
     let mut c = Client::connect(port, database);
     let mut out = String::new();
     let mut lines = script.lines().peekable();
-    while let Some(sql) = lines.next() {
-        if sql.is_empty() || sql.starts_with("--") {
-            writeln!(out, "{sql}").unwrap();
+    while let Some(line) = lines.next() {
+        if line.is_empty() || line.starts_with("--") {
+            writeln!(out, "{line}").unwrap();
             continue;
+        }
+        let mut sql = line.to_string();
+        while let Some(line) = lines.next_if(|l| l.starts_with(' ')) {
+            sql.push('\n');
+            sql.push_str(line);
         }
         writeln!(out, "# {sql}").unwrap();
         let mut input = Vec::new();
         while let Some(line) = lines.next_if(|l| l.starts_with('<')) {
             input.push(unescape(line.strip_prefix("< ").unwrap_or_default()));
         }
-        c.run(sql, &input, &mut out);
+        c.run(&sql, &input, &mut out);
     }
     out
 }

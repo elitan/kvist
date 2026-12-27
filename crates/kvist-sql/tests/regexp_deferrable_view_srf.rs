@@ -95,7 +95,7 @@ fn regexp_match_semantics_and_flags() {
     assert_eq!(err.sqlstate(), "22023");
     assert!(
         err.to_string()
-            .contains("regexp_match() does not support the global option"),
+            .contains("regexp_match() does not support the \"global\" option"),
         "unexpected error: {err}"
     );
 
@@ -284,9 +284,9 @@ fn deferrable_unique_swap_commit_failure_rollback_and_catalog() {
         "1|10;2|20"
     );
 
-    // SET CONSTRAINTS errors: non-deferrable -> 55000, nonexistent -> 42704
+    // SET CONSTRAINTS errors: non-deferrable -> 42809, nonexistent -> 42704
     run(&mut s, "BEGIN");
-    assert_eq!(code(&mut s, "SET CONSTRAINTS items_pkey DEFERRED"), "55000");
+    assert_eq!(code(&mut s, "SET CONSTRAINTS items_pkey DEFERRED"), "42809");
     run(&mut s, "ROLLBACK");
     run(&mut s, "BEGIN");
     assert_eq!(
@@ -323,7 +323,7 @@ fn deferrable_unique_swap_commit_failure_rollback_and_catalog() {
             &mut s,
             "INSERT INTO items VALUES (4, 10, 'd') ON CONFLICT (pos) DO NOTHING"
         ),
-        "42P10"
+        "55000"
     );
 }
 

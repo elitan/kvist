@@ -160,7 +160,7 @@ impl PgInet {
                 out.push_str(&self.bits.to_string());
                 out
             }
-            IpAddr::V6(_) => self.to_pg_text(),
+            IpAddr::V6(ip) => abbrev_v6(ip, self.bits),
         }
     }
 
@@ -391,6 +391,64 @@ fn parse_prefixlen(part: &str, max_bits: u8) -> Option<u8> {
     }
     let bits: u8 = part.parse().ok()?;
     (bits <= max_bits).then_some(bits)
+}
+
+/// `abbrev()` of an IPv6 network, which leaves out the words after the mask, like
+/// `inet_cidr_ntop_ipv6` of PostgreSQL.
+fn abbrev_v6(ip: Ipv6Addr, bits: u8) -> String {
+    if bits == 0 {
+        return "::/0".into();
+    }
+    let all = ip.segments();
+    let words = &all[..usize::from(bits).div_ceil(16).max(2)];
+    // The longest run of zeros.
+    let (mut start, mut len) = (0, 0);
+    let (mut run_start, mut run) = (0, 0);
+    for (i, word) in words.iter().enumerate() {
+        if *word == 0 {
+            if run == 0 {
+                run_start = i;
+            }
+            run += 1;
+        } else if len < run {
+            (start, len) = (run_start, run);
+            run = 0;
+        }
+    }
+    if len < run {
+        (start, len) = (run_start, run);
+    }
+    let last = all[7].to_be_bytes();
+    let is_v4 = len != words.len()
+        && start == 0
+        && (len == 6
+            || (len == 5 && all[5] == 0xffff)
+            || (len == 7 && last[0] != 0 && last[1] != 1));
+    let mut out = String::new();
+    for (i, word) in words.iter().enumerate() {
+        if (start..start + len).contains(&i) {
+            if i == start {
+                out.push(':');
+            }
+            if i == words.len() - 1 {
+                out.push(':');
+            }
+        } else if is_v4 && i > 5 {
+            let [a, b] = word.to_be_bytes();
+            out.push(if i == 6 { ':' } else { '.' });
+            out.push_str(&a.to_string());
+            if i != 7 || bits > 120 {
+                out.push('.');
+                out.push_str(&b.to_string());
+            }
+        } else {
+            if !out.is_empty() {
+                out.push(':');
+            }
+            out.push_str(&format!("{word:x}"));
+        }
+    }
+    format!("{out}/{bits}")
 }
 
 fn parse_ipv4_octets(addr_part: &str, allow_abbrev: bool) -> Option<(Ipv4Addr, u8)> {

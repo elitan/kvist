@@ -159,13 +159,17 @@ pub fn enum_array_type_oid(idx: usize) -> i64 {
 /// Deterministic OID for a composite type. Its entry in `pg_class` has the same one, like that of
 /// a table.
 pub fn composite_type_oid(ty: &RowType) -> i64 {
-    ty.schema().map_or(2249, |s| table_oid(s.id))
+    named(ty).map_or(2249, |s| table_oid(s.id))
 }
 
 /// Deterministic OID for the array type of a composite type.
 pub fn composite_array_type_oid(ty: &RowType) -> i64 {
-    ty.schema()
-        .map_or(2287, |s| COMPOSITE_ARRAYS + i64::from(s.id))
+    named(ty).map_or(2287, |s| COMPOSITE_ARRAYS + i64::from(s.id))
+}
+
+/// The definition of a type with a name, unlike that of the rows of a query.
+fn named(ty: &RowType) -> Option<&CompositeSchema> {
+    ty.schema().filter(|s| s.id != 0)
 }
 
 const COMPOSITE_ARRAYS: i64 = 1_000_000_000;
