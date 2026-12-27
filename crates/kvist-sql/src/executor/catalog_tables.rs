@@ -322,6 +322,20 @@ impl Session {
             }
         }
         conjuncts.retain_mut(|(_, c)| add_table_names(c, only_catalog.then_some(&left)));
+        // `a LEFT JOIN b ... WHERE b.x = 1` leaves out the rows without a `b`, like an inner join. So
+        // the condition of that join holds for every row, too, and may do the same for other joins.
+        let is_needed = |s: &Source<'_>, conjuncts: &[(Option<usize>, Expr)]| {
+            let mut of_all = conjuncts.iter().filter(|(only_for, _)| only_for.is_none());
+            s.is_optional && of_all.any(|(_, c)| is_false_without(c, &s.names))
+        };
+        while let Some(source) = left.iter_mut().find(|s| is_needed(s, &conjuncts)) {
+            source.is_optional = false;
+            for (only_for, _) in &mut conjuncts {
+                if *only_for == Some(source.place) {
+                    *only_for = None;
+                }
+            }
+        }
         let use_outer = early.outer.is_empty() || self.may_use_outer(&early.outer);
         let mut done: Vec<Source<'_>> = Vec::new();
         while !left.is_empty() {
@@ -460,6 +474,31 @@ fn add_table_names(expr: &mut Expr, sources: Option<&Vec<Source<'_>>>) -> bool {
     };
     *expr = Expr::CompoundIdent(vec![source.qual.to_string(), std::mem::take(name)]);
     true
+}
+
+/// Whether `condition` is never true if all columns in `names` are NULL. If unsure, `false`.
+fn is_false_without(condition: &Expr, names: &Bindings) -> bool {
+    use BinaryOp::{Eq, Gt, Gte, Lt, Lte, Neq};
+    let is_column = |e: &Expr| column_of(e, names).is_some();
+    match condition {
+        Expr::Binary {
+            left,
+            op: Eq | Neq | Lt | Lte | Gt | Gte,
+            right,
+        } => is_column(left) || is_column(right),
+        Expr::IsNull {
+            expr,
+            negated: true,
+        }
+        | Expr::Between { expr, .. }
+        | Expr::AnyAll {
+            expr, all: false, ..
+        } => is_column(expr),
+        // `NULL NOT IN ()` is true.
+        Expr::InList { expr, list, .. } => !list.is_empty() && is_column(expr),
+        // `WHERE i.indisprimary`
+        condition => is_column(condition),
+    }
 }
 
 /// What `column = value` is likely to leave out.

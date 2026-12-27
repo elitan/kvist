@@ -615,6 +615,8 @@ fn foreign_keys_of_one_table_are_found_from_its_name() {
         "SELECT t2.oid::regclass::text, a1.attname, a2.attname FROM pg_constraint c JOIN pg_class t1 ON c.conrelid = t1.oid JOIN pg_class t2 ON c.confrelid = t2.oid JOIN pg_attribute a1 ON a1.attnum = c.conkey[1] AND a1.attrelid = t1.oid JOIN pg_attribute a2 ON a2.attnum = c.confkey[1] AND a2.attrelid = t2.oid JOIN pg_namespace t3 ON c.connamespace = t3.oid WHERE c.contype = 'f' AND t1.relname = 't7' AND t3.nspname = ANY (current_schemas(false))",
         "SELECT conname, pg_get_constraintdef(c.oid) FROM pg_constraint c JOIN pg_class t ON c.conrelid = t.oid WHERE c.contype = 'c' AND t.relname = 't7'",
         "SELECT a.attname FROM pg_attribute a JOIN pg_class t ON a.attrelid = t.oid WHERE a.attname = 'n' AND 't7' = t.relname",
+        "SELECT a1.attname, c2.relname, a2.attname, con.confdeltype FROM pg_constraint con LEFT JOIN pg_class c1 ON con.conrelid = c1.oid LEFT JOIN pg_class c2 ON con.confrelid = c2.oid LEFT JOIN pg_attribute a1 ON c1.oid = a1.attrelid AND a1.attnum = con.conkey[1] LEFT JOIN pg_attribute a2 ON c2.oid = a2.attrelid AND a2.attnum = con.confkey[1] WHERE c1.relname = 't7' AND con.contype = 'f' AND c1.relnamespace = c2.relnamespace AND pg_catalog.pg_table_is_visible(c1.oid)",
+        "SELECT c.conname FROM pg_constraint c LEFT JOIN pg_class t ON c.conrelid = t.oid LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attrelid = c.conrelid WHERE a.attname = 'n' AND a.attrelid = 't7'::regclass",
     ] {
         let n = decoded(&mut s, sql);
         assert!(n <= 3, "{n} tables decoded: {sql}");
@@ -642,6 +644,54 @@ fn tables_without_a_match_are_found() {
     let sql = "SELECT c.relname FROM pg_class c LEFT JOIN pg_index i ON i.indrelid = c.oid WHERE c.relkind = 'r' AND i.indexrelid IS NULL";
     let res = s.execute_sql(sql).unwrap();
     assert_eq!(res[0].rows, [[Value::Text("b".into())]]);
+}
+
+/// A condition on the right side of a left join makes that an inner join, unless it holds for NULL.
+#[test]
+fn conditions_on_optional_tables_keep_the_right_rows() {
+    let mut s = Session::new(store(), "main");
+    s.execute_sql(
+        "CREATE SCHEMA app; CREATE TABLE a (id INT PRIMARY KEY); CREATE TABLE b (id INT);
+         CREATE TABLE app.a (x INT); CREATE TABLE app.c (id INT PRIMARY KEY, a INT REFERENCES a)",
+    )
+    .unwrap();
+    for (condition, names) in [
+        ("i.indnatts = 1", "a, c"),
+        ("i.indnatts <> 1", ""),
+        ("i.indisprimary", "a, c"),
+        ("i.indrelid IS NOT NULL", "a, c"),
+        ("i.indnatts BETWEEN 1 AND 2", "a, c"),
+        ("i.indnatts IN (1, NULL)", "a, c"),
+        ("i.indnatts = ANY (ARRAY[1, 2])", "a, c"),
+        ("i.indexrelid = k.oid", "a, c"),
+        ("k.relname = 'c_pkey'", "c"),
+        ("k.relname = 'a_pkey' AND i.indexrelid IS NULL", ""),
+        ("k.relname = 'a_pkey' OR i.indexrelid IS NULL", "a, a, b"),
+        ("i.indrelid IS NULL", "a, b"),
+        ("k.oid IS NULL", "a, b"),
+        ("i.indnatts IS DISTINCT FROM 1", "a, b"),
+        ("(i.indnatts = 1) IS NOT TRUE", "a, b"),
+        ("coalesce(i.indnatts, 0) = 0", "a, b"),
+        ("i.indnatts <> ALL (ARRAY[]::int[])", "a, a, b, c"),
+        ("i.indnatts = NULL", ""),
+    ] {
+        let sql = format!(
+            "SELECT string_agg(c.relname, ', ' ORDER BY c.relname) FROM pg_class c LEFT JOIN pg_index i ON i.indrelid = c.oid
+             LEFT JOIN pg_class k ON k.oid = i.indexrelid AND k.relkind = 'i' WHERE c.relkind = 'r' AND ({condition})"
+        );
+        for everything in [true, false] {
+            READ_EVERYTHING.set(everything);
+            let res = s.execute_sql(&sql);
+            READ_EVERYTHING.set(false);
+            let found = res.unwrap_or_else(|e| panic!("{e}: {sql}"))[0].rows[0][0].clone();
+            let found = if found.is_null() {
+                String::new()
+            } else {
+                found.to_pg_text()
+            };
+            assert_eq!(found, names, "{condition}, everything: {everything}");
+        }
+    }
 }
 
 #[test]
