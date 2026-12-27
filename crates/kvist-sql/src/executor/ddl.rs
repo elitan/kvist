@@ -274,28 +274,7 @@ impl Session {
 
     /// Tables, views, sequences and indexes of a schema share their names.
     pub(super) fn relation_exists(&self, schema: &str, name: &str) -> SqlResult<bool> {
-        Ok(self.relation_kind(schema, name)?.is_some())
-    }
-
-    fn relation_kind(&self, schema: &str, name: &str) -> SqlResult<Option<&'static str>> {
-        self.with_view(|v| {
-            let is_index = |t: &TableSchema| {
-                t.schema.eq_ignore_ascii_case(schema) && has_index(&t.indexes, name)
-            };
-            Ok(if load_table_in_schema(v, schema, name)?.is_some() {
-                Some("table")
-            } else if load_view_in_schema(v, schema, name)?.is_some() {
-                Some("view")
-            } else if load_sequence(v, schema, name)?.is_some() {
-                Some("sequence")
-            } else if list_tables(v)?.iter().any(is_index) {
-                Some("index")
-            } else if load_composite(v, schema, name)?.is_some() {
-                Some("type")
-            } else {
-                None
-            })
-        })
+        self.with_view(|v| Ok(relation_kind(v, schema, name)?.is_some()))
     }
 
     /// For `DROP` of a `kind` that is not there: it is something else, or does not exist at all.
@@ -309,7 +288,7 @@ impl Session {
     ) -> SqlResult<()> {
         let article = |kind: &str| if kind == "index" { "an" } else { "a" };
         for s in self.schemas_of(schema) {
-            if let Some(found) = self.relation_kind(&s, name)? {
+            if let Some(found) = self.with_view(|v| relation_kind(v, &s, name))? {
                 return Err(SqlError::Pg {
                     code: "42809",
                     message: format!("\"{name}\" is not {} {kind}", article(kind)),
@@ -1853,11 +1832,9 @@ impl Session {
         name: &str,
         if_exists: bool,
     ) -> SqlResult<QueryResult> {
-        let tables = self.with_view(|v| list_tables(v))?;
-        let found = self.schemas_of(schema).into_iter().find_map(|s| {
-            (tables.iter())
-                .find(|t| t.schema.eq_ignore_ascii_case(&s) && has_index(&t.indexes, name))
-        });
+        let tables = self.with_view(|v| tables_with_index(v, name))?;
+        let found = (self.schemas_of(schema).into_iter())
+            .find_map(|s| (tables.iter()).find(|t| t.schema.eq_ignore_ascii_case(&s)));
         let Some(before) = found else {
             self.missing_relation("index", schema, name, if_exists)?;
             return Ok(QueryResult::empty("DROP INDEX"));

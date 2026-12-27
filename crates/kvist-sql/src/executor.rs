@@ -75,6 +75,8 @@ mod netting_tests;
 mod ordered;
 mod procedures;
 #[cfg(test)]
+mod relation_name_tests;
+#[cfg(test)]
 mod savepoint_tests;
 mod select;
 mod sequences;

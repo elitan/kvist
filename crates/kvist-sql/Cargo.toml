@@ -12,6 +12,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip", "unbounded_depth"] }
 chrono.workspace = true
 chrono-tz.workspace = true
+memchr.workspace = true
 regex.workspace = true
 uuid.workspace = true
 tracing.workspace = true
