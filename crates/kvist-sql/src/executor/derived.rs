@@ -869,6 +869,7 @@ impl Session {
                     return Ok(None);
                 }
                 let view = self.find_view(schema, name)?;
+                let view = view.map(|v| self.with_offsets(v)).transpose()?;
                 Ok(view.map(|v| Cow::Owned(v.query)))
             }
             _ => Ok(None),

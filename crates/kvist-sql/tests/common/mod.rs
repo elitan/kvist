@@ -56,6 +56,7 @@ pub fn store_views(st: &KvistStore, views: &[(&str, &str)]) {
             query,
             triggers: Vec::new(),
             reads: None,
+            has_offsets: false,
         };
         let key = kvist_sql::catalog::view_catalog_key(name);
         st.put("main", key, serde_json::to_vec(&view).unwrap())

@@ -15,6 +15,7 @@ use kvist_sql::format::{
 use kvist_sql::numeric::NumericSpecial;
 use kvist_sql::pg_catalog::{is_enum_oid, own_item_oid};
 use kvist_sql::plpgsql::{Notice, Severity};
+use kvist_sql::time_zone;
 use kvist_sql::types::{ShownType, array_dimensions, is_vector_oid, uneven_array};
 use kvist_sql::{
     ColumnInfo, DataType, ErrorFields, PgInet, PgInterval, PgNumeric, SqlError, SqlResult, Value,
@@ -540,6 +541,15 @@ fn write_timestamp_text_into(buf: &mut BytesMut, us: i64, zone: &str) {
     buf.extend_from_slice(era.as_bytes());
 }
 
+/// As the session shows it.
+fn write_timestamptz_text_into(buf: &mut BytesMut, us: i64) {
+    if time_zone::is_utc() {
+        write_timestamp_text_into(buf, us, "+00");
+    } else {
+        buf.extend_from_slice(time_zone::timestamptz_text(us).as_bytes());
+    }
+}
+
 fn write_timetz_text_into(buf: &mut BytesMut, t: PgTimeTz) {
     write_time_text_into(buf, t.micros);
     let sign = if t.offset < 0 { '-' } else { '+' };
@@ -756,7 +766,7 @@ fn write_pg_text_into(buf: &mut BytesMut, val: &Value) {
         Value::Date(days) => write_date_text_into(buf, *days),
         Value::Time(us) => write_time_text_into(buf, *us),
         Value::Timetz(t) => write_timetz_text_into(buf, *t),
-        Value::Timestamp(us) => write_timestamp_text_into(buf, *us, "+00"),
+        Value::Timestamp(us) => write_timestamptz_text_into(buf, *us),
         Value::LocalTimestamp(us) => write_timestamp_text_into(buf, *us, ""),
         Value::Vector(v) => {
             buf.put_u8(b'[');
@@ -792,7 +802,7 @@ fn write_column_text_into(buf: &mut BytesMut, val: &Value, col_type: &DataType) 
     } else if let (Value::Timestamp(us) | Value::LocalTimestamp(us), DataType::Timestamptz) =
         (val, col_type)
     {
-        write_timestamp_text_into(buf, *us, "+00");
+        write_timestamptz_text_into(buf, *us);
     } else if let (Value::Inet(net), DataType::Inet) = (val, col_type) {
         write_inet_text_into(buf, net.as_inet());
     } else if let (Value::Inet(net), DataType::Cidr) = (val, col_type) {
@@ -1609,6 +1619,8 @@ fn write_fields(
 
 #[cfg(test)]
 mod tests {
+    use kvist_sql::time_zone::{SessionZone, use_zone};
+
     use super::*;
 
     /// Items that are arrays themselves used to overflow the stack.
@@ -1969,6 +1981,15 @@ mod tests {
                 )])]),
                 DataType::Array(Box::new(DataType::Timestamp)),
             ),
+            (
+                Value::Array(vec![Value::Timestamp(1_700_000_000_000_000), Value::Null]),
+                DataType::Array(Box::new(DataType::Timestamptz)),
+            ),
+            (
+                Value::Timestamp(-62_200_000_000_000_000),
+                DataType::Timestamptz,
+            ),
+            (Value::Timestamp(i64::MAX), DataType::Timestamptz),
         ];
 
         for (val, dt) in &cases {
@@ -1978,17 +1999,22 @@ mod tests {
             if val.is_null() {
                 assert_eq!(&text_buf[..], &(-1i32).to_be_bytes());
             } else {
-                let expected_text = val.to_column_text(dt);
-                assert_eq!(
-                    &text_buf[..4],
-                    &(expected_text.len() as i32).to_be_bytes(),
-                    "text len mismatch for {val:?} as {dt:?}"
-                );
-                assert_eq!(
-                    std::str::from_utf8(&text_buf[4..]).unwrap(),
-                    expected_text,
-                    "text mismatch for {val:?} as {dt:?}"
-                );
+                for zone in ["UTC", "Europe/Stockholm", "America/St_Johns"] {
+                    let _zone_guard = use_zone(SessionZone::of_name(zone));
+                    let expected_text = val.to_column_text(dt);
+                    let mut text_buf = BytesMut::new();
+                    write_field_into(&mut text_buf, val, dt, 0, None).unwrap();
+                    assert_eq!(
+                        &text_buf[..4],
+                        &(expected_text.len() as i32).to_be_bytes(),
+                        "text len mismatch for {val:?} as {dt:?} in {zone}"
+                    );
+                    assert_eq!(
+                        std::str::from_utf8(&text_buf[4..]).unwrap(),
+                        expected_text,
+                        "text mismatch for {val:?} as {dt:?} in {zone}"
+                    );
+                }
             }
 
             // Binary format via write_data_row must match encode_field and round-trip cleanly.

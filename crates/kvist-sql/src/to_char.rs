@@ -1,12 +1,11 @@
 //! `to_char` for dates, intervals and numbers. This follows `formatting.c` of PostgreSQL, with the
-//! names of months and days in English and the time zone UTC.
+//! names of months and days in English.
 
 use crate::error::{SqlError, SqlResult};
 use crate::format::{civil_from_days, infinity_of_micros};
-use crate::interval::{
-    MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MIN, MICROS_PER_SEC, PgInterval,
-};
+use crate::interval::{MICROS_PER_HOUR, MICROS_PER_MIN, MICROS_PER_SEC, PgInterval};
 use crate::numeric::{MAX_DSCALE, PgNumeric};
+use crate::time_zone::{session_abbreviation, session_offset};
 use crate::types::{DataType, Value};
 
 /// `to_char(v, pattern)`. A float shows at most `float_digits` digits.
@@ -16,14 +15,16 @@ pub(crate) fn to_char(v: &Value, pattern: &str, float_digits: u32) -> SqlResult<
         Value::Interval(iv) if pattern.is_empty() || iv.infinity().is_some() => None,
         Value::Interval(iv) => Some(date_text(&Moment::of_interval(*iv), pattern)?),
         Value::Date(_) | Value::Timestamp(_) | Value::LocalTimestamp(_) => {
-            // PostgreSQL turns dates into a `timestamptz` here.
-            let Some(us) = v.as_timestamp_us() else {
-                unreachable!()
+            let v = match v {
+                // PostgreSQL does this too.
+                Value::Date(_) => v.cast_to(&DataType::Timestamptz)?,
+                v => v.clone(),
             };
+            let us = v.as_timestamp_us().unwrap_or(i64::MAX);
             match pattern.is_empty() || infinity_of_micros(us).is_some() {
                 true => None,
                 false => {
-                    let zoned = !matches!(v, Value::LocalTimestamp(_));
+                    let zoned = matches!(v, Value::Timestamp(_));
                     Some(date_text(&Moment::of_timestamp(us, zoned), pattern)?)
                 }
             }
@@ -224,6 +225,10 @@ struct Moment {
     micros: i64,
     day_of_year: i64,
     kind: MomentKind,
+    /// Seconds east of UTC.
+    offset: i64,
+    /// What the time zone is called, like `CET`.
+    zone: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -245,6 +250,8 @@ impl Moment {
             micros: us % MICROS_PER_SEC,
             day_of_year: 0,
             kind,
+            offset: 0,
+            zone: String::new(),
         }
     }
 
@@ -253,14 +260,21 @@ impl Moment {
             true => MomentKind::Timestamptz,
             false => MomentKind::Timestamp,
         };
-        let (year, month, day) = civil_from_days(us.div_euclid(MICROS_PER_DAY));
+        let (offset, zone) = match zoned {
+            true => (session_offset(us), session_abbreviation(us)),
+            false => (0, String::new()),
+        };
+        let (days, time) = crate::time_zone::clock_parts(us, offset);
+        let (year, month, day) = civil_from_days(days);
         let (month, day) = (i64::from(month), i64::from(day));
         Self {
             year,
             month,
             day,
             day_of_year: julian(year, month, day) - julian(year, 1, 1) + 1,
-            ..Self::with_time(us.rem_euclid(MICROS_PER_DAY), kind)
+            offset,
+            zone,
+            ..Self::with_time(time, kind)
         }
     }
 
@@ -361,6 +375,8 @@ fn write_date(t: &Moment, k: &DateKeyword, out: &mut String) -> SqlResult<()> {
     };
     let year = t.shown_year(t.year);
     let iso_year = t.shown_year(t.iso().0);
+    let sign = if t.offset < 0 { '-' } else { '+' };
+    let (hours, minutes) = (t.offset.abs() / 3600, t.offset.abs() / 60 % 60);
     let month_name = || (t.month != 0).then(|| MONTHS[t.month as usize - 1]);
     let text = match k.name {
         "A.M." | "P.M." => k
@@ -377,11 +393,21 @@ fn write_date(t: &Moment, k: &DateKeyword, out: &mut String) -> SqlResult<()> {
             }),
         "A.D." | "B.C." => k.case.apply(if t.year <= 0 { "B.C." } else { "A.D." }),
         "AD" | "BC" => k.case.apply(if t.year <= 0 { "BC" } else { "AD" }),
-        "TZ" if t.kind == MomentKind::Timestamptz => k.case.apply("UTC"),
-        "TZ" | "FX" => String::new(),
-        "TZH" => "+00".into(),
-        "TZM" => "00".into(),
-        "OF" => if k.fill { "+0" } else { "+00" }.into(),
+        "TZ" if k.case == Case::Lower => t.zone.to_ascii_lowercase(),
+        "TZ" => t.zone.clone(),
+        "FX" => String::new(),
+        "TZH" => format!("{sign}{hours:02}"),
+        "TZM" => format!("{minutes:02}"),
+        "OF" => {
+            let hours = match k.fill {
+                true => hours.to_string(),
+                false => format!("{hours:02}"),
+            };
+            match t.offset % 3600 {
+                0 => format!("{sign}{hours}"),
+                _ => format!("{sign}{hours}:{minutes:02}"),
+            }
+        }
         "MONTH" => month_name().map_or(String::new(), |m| name(m, 9)),
         "MON" => month_name().map_or(String::new(), |m| k.case.apply(&m[..3])),
         "DAY" => name(DAYS[t.day_of_week() as usize], 9),

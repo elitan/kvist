@@ -273,7 +273,7 @@ impl EnumType {
                 };
                 let found = self.rename(&mut row, ty, from, to);
                 if found {
-                    *value = Value::Text(row.to_pg_text());
+                    *value = Value::Text(time_zone::in_utc(|| row.to_pg_text()));
                 }
                 found
             }
@@ -1288,12 +1288,12 @@ fn drop_field_in_text(value: &mut Value, ty: &RowType, of: &CompositeSchema, pos
         let ty = DataType::Composite(ty.clone());
         drop_field(&mut row, &ty, of, position);
         restore_type(&mut row, &ty.without_field(of, position));
-        *value = Value::Text(row.to_pg_text());
+        *value = Value::Text(time_zone::in_utc(|| row.to_pg_text()));
     }
 }
 
 /// The expressions of a table that are about its rows.
-pub(super) fn row_exprs(schema: &mut TableSchema) -> impl Iterator<Item = &mut Expr> {
+pub(crate) fn row_exprs(schema: &mut TableSchema) -> impl Iterator<Item = &mut Expr> {
     let generated = (schema.columns.iter_mut()).filter_map(|c| c.generated_expr.as_mut());
     let indexes = (schema.indexes.iter_mut())
         .flat_map(|i| i.expressions.iter_mut().chain(&mut i.where_clause));

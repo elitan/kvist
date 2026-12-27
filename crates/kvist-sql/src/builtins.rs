@@ -11,7 +11,7 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     array_to_string array_upper bm25_score btrim cardinality ceil ceiling char_length
     character_length clock_timestamp coalesce col_description concat concat_ws cume_dist
     current_branch current_database current_date current_schema current_schemas current_setting
-    current_user currval date_part date_trunc dense_rank extract first_value floor format
+    current_time current_user currval date_part date_trunc dense_rank extract first_value floor format
     format_type fts_match gen_random_uuid gen_uuid_v7 generate_series generate_subscripts get_byte greatest
     has_database_privilege has_function_privilege has_schema_privilege has_sequence_privilege
     has_table_privilege hashtext hashtextextended int2shl int2shr int4shl int4shr int8shl int8shr json_array_elements json_array_elements_text json_array_length json_build_array json_build_object json_each json_each_text json_extract_path
@@ -19,7 +19,7 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     jsonb_build_object jsonb_each jsonb_each_text jsonb_extract_path jsonb_extract_path_text jsonb_object_keys jsonb_path_exists jsonb_path_query jsonb_path_query_array jsonb_path_query_first jsonb_set jsonb_strip_nulls
     jsonb_typeof kvist_branch kvist_current_commit kvist_last_commit kvist_register_read_set
     kvist_unregister_read_set kvist_unregister_read_sets_by_prefix lag last_value lastval lead least
-    left length log lower lpad ltrim md5 nextval normalize now nth_value ntile nullif num_nonnulls num_nulls
+    left length localtime localtimestamp log lower lpad ltrim md5 nextval normalize now nth_value ntile nullif num_nonnulls num_nulls
     obj_description octet_length overlay
     percent_rank pg_advisory_lock pg_advisory_unlock pg_advisory_unlock_all pg_advisory_xact_lock
     pg_backend_pid pg_collation_is_visible pg_current_wal_lsn pg_current_xact_id pg_database_size

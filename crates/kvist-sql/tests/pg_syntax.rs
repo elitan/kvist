@@ -291,6 +291,8 @@ fn unstable_clock_at_time_zone_is_rejected_in_indexes() {
         "CREATE INDEX ON t (id) WHERE (z AT TIME ZONE 'Europe/Stockholm') > timetz '10:00+00'",
         "CREATE INDEX ON t (id) WHERE (at AT TIME ZONE 'Europe/Stockholm') > timetz '10:00+00'",
         "ALTER TABLE t ADD COLUMN g timetz GENERATED ALWAYS AS (z AT TIME ZONE 'Europe/Stockholm') STORED",
+        // A `time` gets the offset of the session.
+        "CREATE INDEX ON t (id) WHERE (at AT TIME ZONE INTERVAL '-3 hours') > timetz '00:00+00'",
     ] {
         assert_eq!(code(&mut s, sql), "42P17", "{sql}");
     }
@@ -298,7 +300,7 @@ fn unstable_clock_at_time_zone_is_rejected_in_indexes() {
     run(
         &mut s,
         "CREATE INDEX ON t ((z AT TIME ZONE INTERVAL '2 hours'));
-         CREATE INDEX ON t (id) WHERE (at AT TIME ZONE INTERVAL '-3 hours') > timetz '00:00+00';
+         CREATE INDEX ON t (id) WHERE (z AT TIME ZONE INTERVAL '-3 hours') > timetz '00:00+00';
          CREATE INDEX ON t (((d + at) AT TIME ZONE 'Europe/Stockholm'))",
     );
 }

@@ -18,6 +18,7 @@ use crate::interval::{MICROS_PER_DAY, PgInterval};
 use crate::json_number;
 use crate::net::{PGSQL_AF_INET, PGSQL_AF_INET6, PgInet};
 use crate::numeric::PgNumeric;
+use crate::time_zone;
 use crate::tsearch::{TsQuery, TsVector};
 
 /// PostgreSQL-compatible SQL data types (80/20 + JSONB + Vector + exact Numeric + Interval).
@@ -686,6 +687,24 @@ impl Value {
         }
     }
 
+    /// The order of two dates or timestamps. `None` if one is something else.
+    fn cmp_times(&self, other: &Self) -> Option<Ordering> {
+        let zoned = matches!(self, Self::Timestamp(_)) || matches!(other, Self::Timestamp(_));
+        Some(self.time_point(zoned)?.cmp(&other.time_point(zoned)?))
+    }
+
+    /// A date or a timestamp as a number to compare with others: if one of them has a time zone, as
+    /// a point in time, where the session starts its days.
+    pub(crate) fn time_point(&self, zoned: bool) -> Option<i64> {
+        let us = self.as_timestamp_us()?;
+        let is_local = zoned && !matches!(self, Self::Timestamp(_));
+        Some(if is_local {
+            time_zone::instant_of_local(us)
+        } else {
+            us
+        })
+    }
+
     /// `Some(true)` if this is the date, timestamp or interval `infinity`, and `Some(false)` if it
     /// is `-infinity`.
     pub fn infinity(&self) -> Option<bool> {
@@ -879,13 +898,14 @@ impl Value {
             },
             DataType::Date => match self {
                 Self::Date(d) => Ok(Self::Date(*d)),
-                Self::Timestamp(us) | Self::LocalTimestamp(us) => {
-                    Ok(Self::Date(match self.infinity() {
-                        Some(true) => i32::MAX,
-                        Some(false) => i32::MIN,
-                        None => us.div_euclid(86_400_000_000) as i32,
-                    }))
+                Self::Timestamp(us) => {
+                    Self::LocalTimestamp(time_zone::to_local(*us)?).cast_to(target)
                 }
+                Self::LocalTimestamp(us) => Ok(Self::Date(match self.infinity() {
+                    Some(true) => i32::MAX,
+                    Some(false) => i32::MIN,
+                    None => us.div_euclid(MICROS_PER_DAY) as i32,
+                })),
                 Self::Text(s) => parse_date(s).map(Self::Date),
                 _ => Err(SqlError::invalid_value("cannot cast to date")),
             },
@@ -897,9 +917,10 @@ impl Value {
             DataType::Time => match self {
                 Self::Time(us) => Ok(Self::Time(*us)),
                 Self::Timetz(t) => Ok(Self::Time(t.micros)),
-                Self::Timestamp(us) | Self::LocalTimestamp(us) => {
-                    Ok(Self::Time(us.rem_euclid(MICROS_PER_DAY)))
+                Self::Timestamp(us) => {
+                    Self::LocalTimestamp(time_zone::to_local(*us)?).cast_to(target)
                 }
+                Self::LocalTimestamp(us) => Ok(Self::Time(us.rem_euclid(MICROS_PER_DAY))),
                 Self::Interval(iv) if iv.infinity().is_some() => Err(SqlError::datetime_range(
                     "cannot convert infinite interval to time",
                 )),
@@ -909,23 +930,31 @@ impl Value {
             },
             DataType::Timetz => match self {
                 Self::Timetz(t) => Ok(Self::Timetz(*t)),
-                Self::Time(us) => Ok(Self::Timetz(PgTimeTz::utc(*us))),
-                Self::Timestamp(us) => {
-                    let time = us.rem_euclid(MICROS_PER_DAY);
-                    Ok(Self::Timetz(PgTimeTz::utc(time)))
-                }
+                Self::Time(us) => Ok(Self::Timetz(PgTimeTz::of_today(*us))),
+                Self::Timestamp(us) => Ok(Self::Timetz(PgTimeTz {
+                    micros: time_zone::to_local(*us)?.rem_euclid(MICROS_PER_DAY),
+                    offset: time_zone::session_offset(*us) as i32,
+                })),
                 Self::Text(s) => parse_timetz(s).map(Self::Timetz),
                 _ => Err(self.cannot_cast(target)),
             },
             DataType::Timestamp | DataType::Timestamptz => {
                 let zoned = *target == DataType::Timestamptz;
                 let us = match self {
+                    Self::Timestamp(us) if !zoned => time_zone::to_local(*us)?,
+                    Self::LocalTimestamp(us) if zoned => time_zone::from_local(*us)?,
                     Self::Timestamp(us) | Self::LocalTimestamp(us) | Self::Int64(us) => *us,
                     Self::Date(_) if self.infinity().is_some() => {
                         self.as_timestamp_us().unwrap_or_default()
                     }
-                    Self::Date(d) => (i64::from(*d).checked_mul(86_400_000_000))
-                        .ok_or_else(|| SqlError::datetime_range("timestamp out of range"))?,
+                    Self::Date(d) => {
+                        let midnight = (i64::from(*d).checked_mul(MICROS_PER_DAY))
+                            .ok_or_else(|| SqlError::datetime_range("timestamp out of range"))?;
+                        match zoned {
+                            true => time_zone::from_local(midnight)?,
+                            false => midnight,
+                        }
+                    }
                     Self::Text(s) if zoned => parse_timestamp(s)?,
                     // The offset of a `TIMESTAMP` literal is ignored.
                     Self::Text(s) => parse_datetime(s, "timestamp")?.local,
@@ -1029,7 +1058,7 @@ impl Value {
             Self::Time(us) => format::time_text(*us),
             Self::Timetz(t) => t.to_pg_text(),
             Self::Interval(iv) => iv.to_pg_text(),
-            Self::Timestamp(us) => format::timestamp_text(*us, "+00"),
+            Self::Timestamp(us) => time_zone::timestamptz_text(*us),
             Self::LocalTimestamp(us) => format::timestamp_text(*us, ""),
             Self::Jsonb(j) => format::jsonb_text(j),
             Self::Vector(v) => {
@@ -1061,7 +1090,7 @@ impl Value {
             }
             DataType::Timestamptz => {
                 if let Self::Timestamp(us) | Self::LocalTimestamp(us) = self {
-                    return format::timestamp_text(*us, "+00");
+                    return time_zone::timestamptz_text(*us);
                 }
             }
             DataType::Inet => {
@@ -1226,8 +1255,8 @@ impl Value {
             | Self::TsVector(_)
             | Self::TsQuery(_)
             | Self::Spatial(_)
-            | Self::Row(_)
             | Self::NotLoaded { .. } => self.to_pg_text(),
+            Self::Row(_) => time_zone::in_utc(|| self.to_pg_text()),
         }
     }
 
@@ -1309,19 +1338,19 @@ impl Value {
                 if let Self::Time(b) = other {
                     return Some(a.cmp(b));
                 } else if let Self::Timetz(b) = other {
-                    return Some(PgTimeTz::utc(*a).cmp(b));
+                    return Some(PgTimeTz::of_today(*a).cmp(b));
                 }
             }
             Self::Timetz(a) => {
                 if let Self::Timetz(b) = other {
                     return Some(a.cmp(b));
                 } else if let Self::Time(b) = other {
-                    return Some(a.cmp(&PgTimeTz::utc(*b)));
+                    return Some(a.cmp(&PgTimeTz::of_today(*b)));
                 }
             }
             Self::Timestamp(_) | Self::LocalTimestamp(_) => {
-                if let (Some(a), Some(b)) = (self.as_timestamp_us(), other.as_timestamp_us()) {
-                    return Some(a.cmp(&b));
+                if let Some(order) = self.cmp_times(other) {
+                    return Some(order);
                 }
             }
             Self::TsVector(a) => {
@@ -1364,8 +1393,8 @@ impl Value {
         if let Self::Text(b) = other {
             return self.cmp_literal(b);
         }
-        if let (Some(a), Some(b)) = (self.as_timestamp_us(), other.as_timestamp_us()) {
-            return Some(a.cmp(&b));
+        if let Some(order) = self.cmp_times(other) {
+            return Some(order);
         }
         Some(self.to_pg_text().cmp(&other.to_pg_text()))
     }
@@ -2406,15 +2435,18 @@ pub fn parse_date(s: &str) -> SqlResult<i32> {
     Ok(parse_datetime(s, "date")?.day)
 }
 
-/// Parse a `TIMESTAMPTZ`. Without an offset it is in UTC.
+/// Parse a `TIMESTAMPTZ`. Without an offset it is in the time zone of the session.
 pub fn parse_timestamp(s: &str) -> SqlResult<i64> {
     let parsed = parse_datetime(s, "timestamp")?;
     if format::infinity_of_micros(parsed.local).is_some() {
         return Ok(parsed.local);
     }
-    (parsed.local.checked_sub(parsed.offset))
-        .filter(|us| (format::MIN_TIMESTAMP..i64::MAX).contains(us))
-        .ok_or_else(|| SqlError::datetime_range("timestamp out of range"))
+    let us = match parsed.offset {
+        Some(offset) => (parsed.local.checked_sub(offset))
+            .filter(|us| (format::MIN_TIMESTAMP..i64::MAX).contains(us)),
+        None => time_zone::from_local(parsed.local).ok(),
+    };
+    us.ok_or_else(|| SqlError::datetime_range(format!("timestamp out of range: \"{s}\"")))
 }
 
 pub(crate) struct DateTimeInput {
@@ -2422,8 +2454,8 @@ pub(crate) struct DateTimeInput {
     day: i32,
     /// The wall clock, in microseconds since 1970-01-01.
     pub local: i64,
-    /// Offset of the wall clock from UTC, in microseconds.
-    pub offset: i64,
+    /// Offset of the wall clock from UTC in microseconds, if the input has one.
+    pub offset: Option<i64>,
     /// The time of day, if the input included one (may be `24:00:00`).
     pub time_us: Option<i64>,
 }
@@ -2440,7 +2472,7 @@ pub(crate) fn parse_datetime(s: &str, ty: &str) -> SqlResult<DateTimeInput> {
         return Ok(DateTimeInput {
             day,
             local,
-            offset: 0,
+            offset: None,
             time_us: None,
         });
     }
@@ -2479,16 +2511,19 @@ pub(crate) fn parse_datetime(s: &str, ty: &str) -> SqlResult<DateTimeInput> {
         time_us = Some(us);
         rest = after;
     }
-    let offset_us = match rest.trim() {
-        "" => 0,
-        zone => zone_offset(zone).map_err(fail)? * 1_000_000,
-    };
-    let date = (i32::try_from(year).ok())
+    let days = (i32::try_from(year).ok())
         .and_then(|y| {
             NaiveDate::from_ymd_opt(y, u32::try_from(month).ok()?, u32::try_from(day).ok()?)
         })
-        .ok_or_else(range)?;
-    let days = (date - NaiveDate::default()).num_days();
+        .map(|date| (date - NaiveDate::default()).num_days());
+    let offset_us = match rest.trim() {
+        "" => None,
+        zone => {
+            let local = days.unwrap_or(0) * MICROS_PER_DAY + time_us.unwrap_or(0);
+            Some(zone_offset(zone, local).map_err(fail)? * 1_000_000)
+        }
+    };
+    let days = days.ok_or_else(range)?;
     (days.checked_mul(86_400_000_000))
         .and_then(|us| us.checked_add(time_us.unwrap_or(0)))
         .filter(|us| *us >= format::MIN_TIMESTAMP)

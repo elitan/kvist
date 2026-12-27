@@ -58,6 +58,7 @@ pub struct RowStream {
     params: Vec<Value>,
     branch: String,
     now_us: i64,
+    zone: Option<Arc<time_zone::SessionZone>>,
     trgm_limits: trgm::Limits,
 }
 
@@ -319,6 +320,7 @@ fn is_pure_function(name: &str) -> bool {
             | "concat"
             | "concat_ws"
             | "current_date"
+            | "current_time"
             | "date_part"
             | "date_trunc"
             | "extract"
@@ -334,6 +336,8 @@ fn is_pure_function(name: &str) -> bool {
             | "lower"
             | "ltrim"
             | "md5"
+            | "localtime"
+            | "localtimestamp"
             | "now"
             | "nullif"
             | "octet_length"
@@ -614,6 +618,7 @@ impl Session {
     /// More rows of a result, after the first ones were sent.
     pub fn next_rows(&self, stream: &mut RowStream) -> SqlResult<Vec<Vec<Value>>> {
         let _now_guard = pin_now_us(Some(stream.now_us));
+        let _zone_guard = time_zone::use_zone(stream.zone.clone());
         let _trgm_guard = trgm::use_session(stream.trgm_limits, self.interrupt());
         stream.next_part(&self.interrupt)
     }
@@ -811,6 +816,7 @@ impl Session {
             branch: self.branch.clone(),
             // The clock of the statement, also outside of a transaction.
             now_us: effective_now_us(),
+            zone: time_zone::current(),
             trgm_limits: trgm::Limits::from_settings(|n| self.setting(n)),
         });
         if offer.taken.set(stream).is_err() {

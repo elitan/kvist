@@ -1,0 +1,732 @@
+-- exact
+-- Which names are zones, and what they are called afterwards.
+# SET timezone = 'europe/stockholm'
+SET
+# SELECT current_setting('timezone')
+current_setting:25
+ Europe/Stockholm
+SELECT 1
+# SET TIME ZONE 'America/New_York'
+SET
+# SELECT current_setting('TimeZone')
+current_setting:25
+ America/New_York
+SELECT 1
+# SET timezone = '+02:00'
+SET
+# SELECT current_setting('timezone'), '2026-07-01 12:00'::timestamptz
+current_setting:25|timestamptz:1184
+ +02:00|2026-07-01 12:00:00-02
+SELECT 1
+# SET timezone = '-05'
+SET
+# SELECT current_setting('timezone'), '2026-07-01 12:00'::timestamptz
+current_setting:25|timestamptz:1184
+ <-05>+05|2026-07-01 12:00:00-05
+SELECT 1
+# SET timezone = 'UTC+2'
+SET
+# SELECT current_setting('timezone'), '2026-07-01 12:00'::timestamptz, to_char('2026-07-01 12:00'::timestamptz, 'TZ OF')
+current_setting:25|timestamptz:1184|to_char:25
+ UTC+2|2026-07-01 12:00:00-02|UTC -02
+SELECT 1
+# SET timezone = 'GMT-5'
+SET
+# SELECT current_setting('timezone'), '2026-07-01 12:00'::timestamptz
+current_setting:25|timestamptz:1184
+ GMT-5|2026-07-01 12:00:00+05
+SELECT 1
+# SET timezone = '<+0330>-03:30'
+SET
+# SELECT current_setting('timezone'), '2026-07-01 12:00'::timestamptz, to_char('2026-07-01 12:00'::timestamptz, 'TZ OF')
+current_setting:25|timestamptz:1184|to_char:25
+ <+0330>-03:30|2026-07-01 12:00:00+03:30|+0330 +03:30
+SELECT 1
+# SET TIME ZONE INTERVAL '+02:00' HOUR TO MINUTE
+SET
+# SELECT current_setting('timezone'), '2026-07-01 12:00'::timestamptz
+current_setting:25|timestamptz:1184
+ <+02>-02|2026-07-01 12:00:00+02
+SELECT 1
+# SET TIME ZONE 2
+SET
+# SELECT current_setting('timezone'), '2026-07-01 12:00'::timestamptz
+current_setting:25|timestamptz:1184
+ <+02>-02|2026-07-01 12:00:00+02
+SELECT 1
+# SET TIME ZONE -3.5
+SET
+# SELECT current_setting('timezone'), '2026-07-01 12:00'::timestamptz
+current_setting:25|timestamptz:1184
+ <-03:30>+03:30|2026-07-01 12:00:00-03:30
+SELECT 1
+# SET timezone = 'EST5EDT'
+SET
+# SELECT current_setting('timezone'), '2026-07-01 12:00'::timestamptz
+current_setting:25|timestamptz:1184
+ EST5EDT|2026-07-01 12:00:00-04
+SELECT 1
+# SET timezone = 'Foo/Bar'
+ERROR 22023 invalid value for parameter "TimeZone": "Foo/Bar"
+# SET TIME ZONE 'PST'
+ERROR 22023 invalid value for parameter "TimeZone": "PST"
+# SET timezone = 'UTC+168'
+ERROR 22023 invalid value for parameter "TimeZone": "UTC+168"
+# SET timezone = ''
+ERROR 22023 invalid value for parameter "TimeZone": ""
+# SELECT set_config('timezone', 'Mars/Base', false)
+ERROR 22023 invalid value for parameter "TimeZone": "Mars/Base"
+-- A failed SET changes nothing.
+# SELECT current_setting('timezone'), '2026-01-01 12:00'::timestamptz
+current_setting:25|timestamptz:1184
+ EST5EDT|2026-01-01 12:00:00-05
+SELECT 1
+-- SHOW and what RESET goes back to are in kvist-wire/tests/protocol.rs.
+# SELECT set_config('timezone', 'Asia/Kolkata', false)
+set_config:25
+ Asia/Kolkata
+SELECT 1
+# SELECT '2026-07-01 12:00'::timestamptz
+timestamptz:1184
+ 2026-07-01 12:00:00+05:30
+SELECT 1
+# SET TIME ZONE 'UTC'
+SET
+# SELECT '2026-07-01 12:00'::timestamptz
+timestamptz:1184
+ 2026-07-01 12:00:00+00
+SELECT 1
+-- What a transaction sets.
+# BEGIN; SET LOCAL timezone = 'Asia/Tokyo'; SELECT '2026-07-01 12:00+00'::timestamptz; COMMIT
+BEGIN
+SET
+timestamptz:1184
+ 2026-07-01 21:00:00+09
+SELECT 1
+COMMIT
+# SELECT '2026-07-01 12:00+00'::timestamptz
+timestamptz:1184
+ 2026-07-01 12:00:00+00
+SELECT 1
+# BEGIN; SET timezone = 'Asia/Tokyo'; ROLLBACK
+BEGIN
+SET
+ROLLBACK
+# SELECT '2026-07-01 12:00+00'::timestamptz
+timestamptz:1184
+ 2026-07-01 12:00:00+00
+SELECT 1
+
+-- Input and output.
+# SET timezone = 'Europe/Stockholm'
+SET
+# SELECT extract(epoch FROM '2026-07-01 12:00:00'::timestamptz), extract(epoch FROM '2026-01-01 12:00:00'::timestamptz)
+extract:1700|extract:1700
+ 1782900000.000000|1767265200.000000
+SELECT 1
+# SELECT '2026-07-01 12:00:00'::timestamptz, '2026-07-01 12:00:00.123456'::timestamptz, '2026-07-01'::timestamptz, '2026-07-01 24:00'::timestamptz
+timestamptz:1184|timestamptz:1184|timestamptz:1184|timestamptz:1184
+ 2026-07-01 12:00:00+02|2026-07-01 12:00:00.123456+02|2026-07-01 00:00:00+02|2026-07-02 00:00:00+02
+SELECT 1
+# SELECT '2026-07-01 12:00Z'::timestamptz, '2026-07-01 12:00-07'::timestamptz, '2026-07-01 12:00+05:30'::timestamptz, '2026-07-01T12:00:00+0230'::timestamptz
+timestamptz:1184|timestamptz:1184|timestamptz:1184|timestamptz:1184
+ 2026-07-01 14:00:00+02|2026-07-01 21:00:00+02|2026-07-01 08:30:00+02|2026-07-01 11:30:00+02
+SELECT 1
+# SELECT '2026-07-01 12:00 UTC'::timestamptz, '2026-07-01 12:00 PST'::timestamptz, '2026-07-01 12:00 CEST'::timestamptz, '2026-07-01 12:00 CET'::timestamptz
+timestamptz:1184|timestamptz:1184|timestamptz:1184|timestamptz:1184
+ 2026-07-01 14:00:00+02|2026-07-01 22:00:00+02|2026-07-01 12:00:00+02|2026-07-01 13:00:00+02
+SELECT 1
+# SELECT 'infinity'::timestamptz, '-infinity'::timestamptz, 'infinity'::timestamptz::timestamp, '-infinity'::timestamp::timestamptz, 'infinity'::timestamptz::date, 'infinity'::date::timestamptz
+timestamptz:1184|timestamptz:1184|timestamp:1114|timestamptz:1184|date:1082|timestamptz:1184
+ infinity|-infinity|infinity|-infinity|infinity|infinity
+SELECT 1
+# SELECT 'infinity'::timestamptz AT TIME ZONE 'Asia/Tokyo', date_trunc('day', 'infinity'::timestamptz), extract(hour FROM 'infinity'::timestamptz), extract(epoch FROM '-infinity'::timestamptz)
+timezone:1114|date_trunc:1184|extract:1700|extract:1700
+ infinity|infinity|\N|-Infinity
+SELECT 1
+# SELECT 'infinity'::timestamptz + interval '1 day', to_jsonb('infinity'::timestamptz), 'infinity'::timestamptz > now()
+?column?:1184|to_jsonb:3802|?column?:16
+ infinity|"infinity"|t
+SELECT 1
+-- Clocks go forward: 02:30 does not exist. Clocks go back: 02:30 is there twice.
+# SELECT '2026-03-29 01:59:59'::timestamptz, '2026-03-29 02:30'::timestamptz, '2026-03-29 03:00'::timestamptz
+timestamptz:1184|timestamptz:1184|timestamptz:1184
+ 2026-03-29 01:59:59+01|2026-03-29 03:30:00+02|2026-03-29 03:00:00+02
+SELECT 1
+# SELECT '2026-10-25 01:59:59'::timestamptz, '2026-10-25 02:30'::timestamptz, '2026-10-25 02:30+02'::timestamptz, '2026-10-25 03:00'::timestamptz
+timestamptz:1184|timestamptz:1184|timestamptz:1184|timestamptz:1184
+ 2026-10-25 01:59:59+02|2026-10-25 02:30:00+01|2026-10-25 02:30:00+02|2026-10-25 03:00:00+01
+SELECT 1
+# SELECT '1800-01-01 12:00'::timestamptz, '1850-07-01 12:00 BC'::timestamptz, '1916-07-01 12:00'::timestamptz, '1943-07-01 12:00'::timestamptz
+timestamptz:1184|timestamptz:1184|timestamptz:1184|timestamptz:1184
+ 1800-01-01 12:00:00+00:53:28|1850-07-01 12:00:00+00:53:28 BC|1916-07-01 12:00:00+02|1943-07-01 12:00:00+02
+SELECT 1
+# SELECT '2099-07-01 12:00'::timestamptz, '2100-01-01 00:30'::timestamptz, '2101-07-01 12:00'::timestamptz, '9999-12-31 12:00'::timestamptz
+timestamptz:1184|timestamptz:1184|timestamptz:1184|timestamptz:1184
+ 2099-07-01 12:00:00+02|2100-01-01 00:30:00+01|2101-07-01 12:00:00+02|9999-12-31 12:00:00+01
+SELECT 1
+# SELECT '2400-03-26 01:59'::timestamptz, '2400-03-26 03:00'::timestamptz, '2400-10-29 02:59:59'::timestamptz, '100000-08-01 12:00'::timestamptz
+timestamptz:1184|timestamptz:1184|timestamptz:1184|timestamptz:1184
+ 2400-03-26 01:59:00+01|2400-03-26 03:00:00+02|2400-10-29 02:59:59+01|100000-08-01 12:00:00+02
+SELECT 1
+# SELECT '4714-11-24 00:00 BC'::timestamptz
+ERROR 22008 timestamp out of range: "4714-11-24 00:00 BC"
+# SELECT '4714-11-24 00:00+00 BC'::timestamptz
+timestamptz:1184
+ 4714-11-24 00:53:28+00:53:28 BC
+SELECT 1
+
+-- Casts.
+# SELECT '2026-07-01 22:30+00'::timestamptz::timestamp, '2026-07-01 22:30+00'::timestamptz::date, '2026-07-01 22:30+00'::timestamptz::time, '2026-07-01 22:30+00'::timestamptz::timetz
+timestamp:1114|date:1082|time:1083|timetz:1266
+ 2026-07-02 00:30:00|2026-07-02|00:30:00|00:30:00+02
+SELECT 1
+# SELECT '2026-01-01 22:30+00'::timestamptz::timestamp, '2026-01-01 23:30+00'::timestamptz::date, '2026-01-01 22:30+00'::timestamptz::time, '2026-01-01 22:30+00'::timestamptz::timetz
+timestamp:1114|date:1082|time:1083|timetz:1266
+ 2026-01-01 23:30:00|2026-01-02|23:30:00|23:30:00+01
+SELECT 1
+# SELECT '2026-07-01 12:00'::timestamp::timestamptz, '2026-07-01'::date::timestamptz, '2026-03-29 02:30'::timestamp::timestamptz, '2026-10-25 02:30'::timestamp::timestamptz
+timestamptz:1184|timestamptz:1184|timestamptz:1184|timestamptz:1184
+ 2026-07-01 12:00:00+02|2026-07-01 00:00:00+02|2026-03-29 03:30:00+02|2026-10-25 02:30:00+01
+SELECT 1
+# SELECT '2026-07-01 12:00+00'::timestamp, '2026-07-01 23:00+00'::date, '2026-07-01 12:00+00'::time, '2026-07-01 12:00'::timetz, '2026-01-01 12:00'::timetz
+timestamp:1114|date:1082|time:1083|timetz:1266|timetz:1266
+ 2026-07-01 12:00:00|2026-07-01|12:00:00|12:00:00+02|12:00:00+01
+SELECT 1
+# SELECT '2026-07-01 12:00+00'::timestamptz::text, ARRAY['2026-07-01 12:00+00'::timestamptz], ROW('2026-07-01 12:00+00'::timestamptz), 'at ' || '2026-07-01 12:00+00'::timestamptz
+text:25|array:1185|row:2249|?column?:25
+ 2026-07-01 14:00:00+02|{"2026-07-01 14:00:00+02"}|("2026-07-01 14:00:00+02")|at 2026-07-01 14:00:00+02
+SELECT 1
+# SELECT '{2026-07-01 12:00,2026-01-01 12:00}'::timestamptz[], '{2026-07-01 12:00+00}'::timestamptz[]::date[]
+timestamptz:1185|date:1182
+ {"2026-07-01 12:00:00+02","2026-01-01 12:00:00+01"}|{2026-07-01}
+SELECT 1
+# SELECT to_jsonb('2026-07-01 12:00+00'::timestamptz), to_jsonb('2026-07-01 12:00+00'::timestamptz::timestamp), jsonb_build_object('at', '2026-01-01 12:00+00'::timestamptz), jsonb_build_array('2026-07-01'::date::timestamptz)
+to_jsonb:3802|to_jsonb:3802|jsonb_build_object:3802|jsonb_build_array:3802
+ "2026-07-01T14:00:00+02:00"|"2026-07-01T14:00:00"|{"at": "2026-01-01T13:00:00+01:00"}|["2026-07-01T00:00:00+02:00"]
+SELECT 1
+# SELECT '12:00'::timetz = '12:00'::time, '12:00'::time::timetz = '12:00'::time
+?column?:16|?column?:16
+ t|t
+SELECT 1
+
+-- What is in a time.
+# SELECT extract(epoch FROM t), extract(hour FROM t), extract(day FROM t), extract(dow FROM t), extract(isodow FROM t), extract(doy FROM t), extract(week FROM t), extract(month FROM t), extract(year FROM t), extract(quarter FROM t) FROM (VALUES ('2026-07-05 22:30+00'::timestamptz), ('2025-12-31 23:30+00'), ('2026-06-30 21:59:59.5+00')) v(t)
+extract:1700|extract:1700|extract:1700|extract:1700|extract:1700|extract:1700|extract:1700|extract:1700|extract:1700|extract:1700
+ 1783290600.000000|0|6|1|1|187|28|7|2026|3
+ 1767223800.000000|0|1|4|4|1|1|1|2026|1
+ 1782856799.500000|23|30|2|2|181|27|6|2026|2
+SELECT 3
+# SELECT extract(timezone FROM t), extract(timezone_hour FROM t), extract(timezone_minute FROM t), date_part('hour', t) FROM (VALUES ('2026-07-01 12:00+00'::timestamptz), ('2026-01-01 12:00+00')) v(t)
+extract:1700|extract:1700|extract:1700|date_part:701
+ 7200|2|0|14
+ 3600|1|0|13
+SELECT 2
+# SELECT extract(epoch FROM '2026-07-01 12:00'::timestamp), extract(epoch FROM '2026-07-01'::date), extract(hour FROM '2026-07-01 12:00'::timestamp)
+extract:1700|extract:1700|extract:1700
+ 1782907200.000000|1782864000|12
+SELECT 1
+# SELECT date_trunc('hour', t), date_trunc('day', t), date_trunc('week', t), date_trunc('month', t), date_trunc('year', t) FROM (VALUES ('2026-07-01 22:30+00'::timestamptz), ('2026-10-25 00:30+00'), ('2026-10-25 01:30+00'), ('2026-03-29 12:00+00')) v(t)
+date_trunc:1184|date_trunc:1184|date_trunc:1184|date_trunc:1184|date_trunc:1184
+ 2026-07-02 00:00:00+02|2026-07-02 00:00:00+02|2026-06-29 00:00:00+02|2026-07-01 00:00:00+02|2026-01-01 00:00:00+01
+ 2026-10-25 02:00:00+02|2026-10-25 00:00:00+02|2026-10-19 00:00:00+02|2026-10-01 00:00:00+02|2026-01-01 00:00:00+01
+ 2026-10-25 02:00:00+01|2026-10-25 00:00:00+02|2026-10-19 00:00:00+02|2026-10-01 00:00:00+02|2026-01-01 00:00:00+01
+ 2026-03-29 14:00:00+02|2026-03-29 00:00:00+01|2026-03-23 00:00:00+01|2026-03-01 00:00:00+01|2026-01-01 00:00:00+01
+SELECT 4
+# SELECT date_trunc('day', '2026-07-01 22:30+00'::timestamptz, 'UTC'), date_trunc('day', '2026-07-01 22:30+00'::timestamptz, 'America/New_York'), date_trunc('hour', '2026-10-25 05:30+00'::timestamptz, 'America/New_York')
+date_trunc:1184|date_trunc:1184|date_trunc:1184
+ 2026-07-01 02:00:00+02|2026-07-01 06:00:00+02|2026-10-25 06:00:00+01
+SELECT 1
+# SELECT date_trunc('hour', '2026-11-01 05:30+00'::timestamptz, 'America/New_York'), date_trunc('hour', '2026-11-01 06:30+00'::timestamptz, 'America/New_York'), date_trunc('day', '2026-11-01 06:30+00'::timestamptz, 'America/New_York')
+date_trunc:1184|date_trunc:1184|date_trunc:1184
+ 2026-11-01 06:00:00+01|2026-11-01 07:00:00+01|2026-11-01 05:00:00+01
+SELECT 1
+# SELECT date_trunc('day', '2026-07-01 12:00'::timestamp), date_trunc('month', '2026-07-15'::date)
+date_trunc:1114|date_trunc:1184
+ 2026-07-01 00:00:00|2026-07-01 00:00:00+02
+SELECT 1
+# SELECT date_trunc('eon', '2026-07-01 12:00'::timestamptz, 'UTC')
+ERROR 22023 unit "eon" not recognized for type timestamp with time zone
+# SELECT to_char(t, 'YYYY-MM-DD HH24:MI:SS TZ tz OF TZH:TZM'), to_char(t, 'Dy DD Mon HH12:MI AM FMOF') FROM (VALUES ('2026-07-01 22:30+00'::timestamptz), ('2026-01-01 23:30+00'), ('1700-01-01 12:00+00')) v(t)
+to_char:25|to_char:25
+ 2026-07-02 00:30:00 CEST cest +02 +02:00|Thu 02 Jul 12:30 AM +2
+ 2026-01-02 00:30:00 CET cet +01 +01:00|Fri 02 Jan 12:30 AM +1
+ 1700-01-01 12:53:28 LMT lmt +00:53 +00:53|Fri 01 Jan 12:53 PM +0:53
+SELECT 3
+# SELECT to_char('2026-07-01'::date, 'YYYY-MM-DD HH24 TZ OF'), to_char('2026-07-01 12:00'::timestamp, 'HH24 [TZ] OF TZH')
+to_char:25|to_char:25
+ 2026-07-01 00 CEST +02|12 [] +00 +00
+SELECT 1
+# SELECT '2026-07-01 12:00+00'::timestamptz AT TIME ZONE 'UTC', '2026-07-01 12:00+00'::timestamptz AT TIME ZONE 'America/New_York', '2026-07-01 12:00'::timestamp AT TIME ZONE 'America/New_York', '2026-07-01 12:00'::timestamp AT TIME ZONE 'UTC'
+timezone:1114|timezone:1114|timezone:1184|timezone:1184
+ 2026-07-01 12:00:00|2026-07-01 08:00:00|2026-07-01 18:00:00+02|2026-07-01 14:00:00+02
+SELECT 1
+# SELECT '2026-07-01 12:00' AT TIME ZONE 'UTC', '2026-07-01'::date AT TIME ZONE 'UTC', '2026-07-01 12:00' AT TIME ZONE INTERVAL '-08:00'
+timezone:1114|timezone:1114|timezone:1114
+ 2026-07-01 10:00:00|2026-06-30 22:00:00|2026-07-01 02:00:00
+SELECT 1
+
+-- Days of the calendar have 23 or 25 hours when clocks change.
+# SELECT '2026-03-28 12:00'::timestamptz + interval '1 day', '2026-03-28 12:00'::timestamptz + interval '24 hours', '2026-03-28 02:30'::timestamptz + interval '1 day', '2026-03-30 02:30'::timestamptz - interval '1 day'
+?column?:1184|?column?:1184|?column?:1184|?column?:1184
+ 2026-03-29 12:00:00+02|2026-03-29 13:00:00+02|2026-03-29 03:30:00+02|2026-03-29 03:30:00+02
+SELECT 1
+# SELECT '2026-10-24 12:00'::timestamptz + interval '1 day', '2026-10-24 12:00'::timestamptz + interval '24 hours', '2026-10-24 02:30'::timestamptz + interval '1 day', '2026-10-25 00:30+00'::timestamptz + interval '0'
+?column?:1184|?column?:1184|?column?:1184|?column?:1184
+ 2026-10-25 12:00:00+01|2026-10-25 11:00:00+01|2026-10-25 02:30:00+01|2026-10-25 02:30:00+02
+SELECT 1
+# SELECT '2026-02-28 12:00'::timestamptz + interval '1 month', '2026-03-31 12:00'::timestamptz - interval '1 month', '2026-01-31 12:00'::timestamptz + interval '1 month 1 day 1 hour', '2026-02-28 23:00+00'::timestamptz + interval '1 mon'
+?column?:1184|?column?:1184|?column?:1184|?column?:1184
+ 2026-03-28 12:00:00+01|2026-02-28 12:00:00+01|2026-03-01 13:00:00+01|2026-04-01 00:00:00+02
+SELECT 1
+# SELECT '2026-03-30'::timestamptz - '2026-03-29'::timestamptz, '2026-03-30'::timestamptz - '2026-03-29'::date, '2026-03-30'::date - '2026-03-29'::timestamptz, '2026-03-30'::timestamptz - '2026-03-29'
+?column?:1186|?column?:1186|?column?:1186|?column?:1186
+ 23:00:00|23:00:00|23:00:00|23:00:00
+SELECT 1
+# SELECT '2026-07-01'::date + interval '1 day', '2026-07-01'::date + time '12:00', '2026-07-01'::date + timetz '12:00+00'
+?column?:1114|?column?:1114|?column?:1184
+ 2026-07-02 00:00:00|2026-07-01 12:00:00|2026-07-01 14:00:00+02
+SELECT 1
+# SELECT generate_series('2026-03-28'::timestamptz, '2026-03-31', '1 day')
+generate_series:1184
+ 2026-03-28 00:00:00+01
+ 2026-03-29 00:00:00+01
+ 2026-03-30 00:00:00+02
+ 2026-03-31 00:00:00+02
+SELECT 4
+# SELECT generate_series('2026-03-28'::date, '2026-03-30'::date, '12 hours')
+generate_series:1184
+ 2026-03-28 00:00:00+01
+ 2026-03-28 12:00:00+01
+ 2026-03-29 00:00:00+01
+ 2026-03-29 13:00:00+02
+SELECT 4
+# SELECT generate_series('2026-03-28'::timestamptz, '2026-03-31', '1 day', 'UTC')
+generate_series:1184
+ 2026-03-28 00:00:00+01
+ 2026-03-29 00:00:00+01
+ 2026-03-30 01:00:00+02
+SELECT 3
+# SELECT generate_series('2026-03-28'::timestamp, '2026-03-30', '1 day')
+generate_series:1114
+ 2026-03-28 00:00:00
+ 2026-03-29 00:00:00
+ 2026-03-30 00:00:00
+SELECT 3
+
+-- The clock.
+# SELECT current_date = now()::date, localtimestamp = now()::timestamp, localtime = now()::time, current_time = now()::timetz, now() = localtimestamp, localtimestamp(0) = date_trunc('second', localtimestamp + interval '0.5 seconds')
+?column?:16|?column?:16|?column?:16|?column?:16|?column?:16|?column?:16
+ t|t|t|t|t|t
+SELECT 1
+# SELECT pg_typeof(current_date)::text, pg_typeof(localtimestamp)::text, pg_typeof(localtime)::text, pg_typeof(current_time)::text, pg_typeof(localtimestamp(3))::text
+pg_typeof:25|pg_typeof:25|pg_typeof:25|pg_typeof:25|pg_typeof:25
+ date|timestamp without time zone|time without time zone|time with time zone|timestamp without time zone
+SELECT 1
+# SELECT localtime AS a, localtimestamp AS b, current_time AS c WHERE false
+a:1083|b:1114|c:1266
+SELECT 0
+# SELECT * FROM (SELECT localtime, localtimestamp, current_time, current_date) t WHERE false
+localtime:1083|localtimestamp:1114|current_time:1266|current_date:1082
+SELECT 0
+
+-- Comparisons between times with and without a time zone.
+# SELECT '2026-07-01'::date = '2026-06-30 22:00+00'::timestamptz, '2026-07-01 12:00'::timestamp = '2026-07-01 10:00+00'::timestamptz, '2026-07-01'::date < '2026-06-30 22:00:01+00'::timestamptz, '2026-07-01 00:00+00'::timestamptz > '2026-07-01'::date
+?column?:16|?column?:16|?column?:16|?column?:16
+ t|t|t|t
+SELECT 1
+# CREATE TABLE t (id int PRIMARY KEY, z timestamptz, l timestamp, d date, UNIQUE (z), UNIQUE (l))
+CREATE TABLE
+# CREATE INDEX t_d ON t (d)
+CREATE INDEX
+# INSERT INTO t VALUES (1, '2026-07-01 12:00', '2026-07-01 12:00', '2026-07-01'), (2, '2026-07-01', '2026-07-01', '2026-07-01'), (3, '2026-10-25 02:30+02', '2026-10-25 02:30', '2026-10-25'), (4, '2026-10-25 02:30', '2026-10-25 01:59:59', '2026-10-24'), (5, 'infinity', 'infinity', 'infinity'), (6, '2026-07-02', '2026-07-02', '2026-07-02')
+INSERT 0 6
+# SELECT * FROM t ORDER BY id
+id:23|z:1184|l:1114|d:1082
+ 1|2026-07-01 12:00:00+02|2026-07-01 12:00:00|2026-07-01
+ 2|2026-07-01 00:00:00+02|2026-07-01 00:00:00|2026-07-01
+ 3|2026-10-25 02:30:00+02|2026-10-25 02:30:00|2026-10-25
+ 4|2026-10-25 02:30:00+01|2026-10-25 01:59:59|2026-10-24
+ 5|infinity|infinity|infinity
+ 6|2026-07-02 00:00:00+02|2026-07-02 00:00:00|2026-07-02
+SELECT 6
+# SELECT id FROM t WHERE z = l ORDER BY id
+id:23
+ 1
+ 2
+ 5
+ 6
+SELECT 4
+# SELECT id FROM t WHERE z = d ORDER BY id
+id:23
+ 2
+ 5
+ 6
+SELECT 3
+# SELECT id FROM t WHERE z = '2026-07-01 12:00'
+id:23
+ 1
+SELECT 1
+# SELECT id FROM t WHERE z = '2026-07-01'::date
+id:23
+ 2
+SELECT 1
+# SELECT id FROM t WHERE z >= '2026-07-01' AND z < '2026-07-02' ORDER BY id
+id:23
+ 1
+ 2
+SELECT 2
+# SELECT id FROM t WHERE z::date = '2026-07-01' ORDER BY id
+id:23
+ 1
+ 2
+SELECT 2
+# SELECT id FROM t WHERE l = '2026-07-01 10:00+00'::timestamptz
+id:23
+ 1
+SELECT 1
+# SELECT id FROM t WHERE l < '2026-10-25 00:30+00'::timestamptz ORDER BY id
+id:23
+ 1
+ 2
+ 4
+ 6
+SELECT 4
+# SELECT id FROM t WHERE l >= '2026-10-25 00:30+00'::timestamptz ORDER BY id
+id:23
+ 3
+ 5
+SELECT 2
+# SELECT id FROM t WHERE l = '2026-10-25 01:30+00'::timestamptz
+id:23
+ 3
+SELECT 1
+# SELECT id FROM t WHERE d = '2026-06-30 22:00+00'::timestamptz ORDER BY id
+id:23
+ 1
+ 2
+SELECT 2
+# SELECT id FROM t WHERE d > '2026-06-30 22:00+00'::timestamptz ORDER BY id
+id:23
+ 3
+ 4
+ 5
+ 6
+SELECT 4
+# SELECT id FROM t WHERE d <= '2026-07-01 12:00+00'::timestamptz ORDER BY id
+id:23
+ 1
+ 2
+SELECT 2
+# SELECT a.id, b.id FROM t a JOIN t b ON a.z = b.l ORDER BY 1, 2
+id:23|id:23
+ 1|1
+ 2|2
+ 4|3
+ 5|5
+ 6|6
+SELECT 5
+# SELECT a.id, b.id FROM t a JOIN t b ON a.z = b.d ORDER BY 1, 2
+id:23|id:23
+ 2|1
+ 2|2
+ 5|5
+ 6|6
+SELECT 4
+# SELECT a.id, b.id FROM t a JOIN t b ON a.l = b.d ORDER BY 1, 2
+id:23|id:23
+ 2|1
+ 2|2
+ 5|5
+ 6|6
+SELECT 4
+# SELECT id FROM t WHERE z IN (SELECT d FROM t) ORDER BY id
+id:23
+ 2
+ 5
+ 6
+SELECT 3
+# SELECT id FROM t WHERE z IN ('2026-07-01', '2026-07-02') ORDER BY id
+id:23
+ 2
+ 6
+SELECT 2
+# SELECT date_trunc('day', z) AS day, count(*) FROM t GROUP BY 1 ORDER BY 1
+day:1184|count:20
+ 2026-07-01 00:00:00+02|2
+ 2026-07-02 00:00:00+02|1
+ 2026-10-25 00:00:00+02|2
+ infinity|1
+SELECT 4
+# SELECT z AS at, l AS at_local FROM t WHERE id < 5 UNION SELECT d, d FROM t WHERE id < 5 ORDER BY 1, 2
+at:1184|at_local:1114
+ 2026-07-01 00:00:00+02|2026-07-01 00:00:00
+ 2026-07-01 12:00:00+02|2026-07-01 12:00:00
+ 2026-10-24 00:00:00+02|2026-10-24 00:00:00
+ 2026-10-25 00:00:00+02|2026-10-25 00:00:00
+ 2026-10-25 02:30:00+02|2026-10-25 02:30:00
+ 2026-10-25 02:30:00+01|2026-10-25 01:59:59
+SELECT 6
+# SELECT coalesce(NULL, z, '2026-01-01'), CASE WHEN id = 1 THEN z ELSE '2026-01-01' END, greatest(z, '2027-01-01') FROM t WHERE id < 3 ORDER BY id
+coalesce:1184|case:1184|greatest:1184
+ 2026-07-01 12:00:00+02|2026-07-01 12:00:00+02|2027-01-01 00:00:00+01
+ 2026-07-01 00:00:00+02|2026-01-01 00:00:00+01|2027-01-01 00:00:00+01
+SELECT 2
+# SELECT min(z), max(l), count(DISTINCT z::date) FROM t WHERE id < 5
+min:1184|max:1114|count:20
+ 2026-07-01 00:00:00+02|2026-10-25 02:30:00|2
+SELECT 1
+# COPY (SELECT id, z, l FROM t WHERE id < 5 ORDER BY id) TO STDOUT
+copy out, 3 columns
+ > 1\t2026-07-01 12:00:00+02\t2026-07-01 12:00:00\n
+ > 2\t2026-07-01 00:00:00+02\t2026-07-01 00:00:00\n
+ > 3\t2026-10-25 02:30:00+02\t2026-10-25 02:30:00\n
+ > 4\t2026-10-25 02:30:00+01\t2026-10-25 01:59:59\n
+COPY 4
+# COPY t (id, z) FROM STDIN
+COPY 2
+# SELECT id, z FROM t WHERE id > 9 ORDER BY id
+id:23|z:1184
+ 10|2026-08-01 12:00:00+02
+ 11|2026-08-01 14:00:00+02
+SELECT 2
+# UPDATE t SET l = z, d = z WHERE id = 11 RETURNING *
+id:23|z:1184|l:1114|d:1082
+ 11|2026-08-01 14:00:00+02|2026-08-01 14:00:00|2026-08-01
+UPDATE 1
+# SET timezone = 'America/New_York'
+SET
+# SELECT * FROM t ORDER BY id
+id:23|z:1184|l:1114|d:1082
+ 1|2026-07-01 06:00:00-04|2026-07-01 12:00:00|2026-07-01
+ 2|2026-06-30 18:00:00-04|2026-07-01 00:00:00|2026-07-01
+ 3|2026-10-24 20:30:00-04|2026-10-25 02:30:00|2026-10-25
+ 4|2026-10-24 21:30:00-04|2026-10-25 01:59:59|2026-10-24
+ 5|infinity|infinity|infinity
+ 6|2026-07-01 18:00:00-04|2026-07-02 00:00:00|2026-07-02
+ 10|2026-08-01 06:00:00-04|\N|\N
+ 11|2026-08-01 08:00:00-04|2026-08-01 14:00:00|2026-08-01
+SELECT 8
+# SELECT id FROM t WHERE z = l ORDER BY id
+id:23
+ 5
+SELECT 1
+# SELECT '2026-03-08 02:30'::timestamptz, '2026-11-01 01:30'::timestamptz, '2026-03-07 12:00'::timestamptz + interval '1 day', extract(timezone_hour FROM '2026-07-01 00:00+00'::timestamptz)
+timestamptz:1184|timestamptz:1184|?column?:1184|extract:1700
+ 2026-03-08 03:30:00-04|2026-11-01 01:30:00-05|2026-03-08 12:00:00-04|-4
+SELECT 1
+# SELECT to_char('2026-07-01 00:00+00'::timestamptz, 'YYYY-MM-DD HH24 TZ OF TZH'), '2026-07-01 00:00+00'::timestamptz::date, date_trunc('day', '2026-07-01 00:00+00'::timestamptz)
+to_char:25|date:1082|date_trunc:1184
+ 2026-06-30 20 EDT -04 -04|2026-06-30|2026-06-30 00:00:00-04
+SELECT 1
+
+-- Where the offset has minutes.
+# SET timezone = 'America/St_Johns'
+SET
+# SELECT t, to_char(t, 'TZ OF TZH TZM'), extract(timezone FROM t), extract(timezone_hour FROM t), extract(timezone_minute FROM t), to_jsonb(t), t::timetz FROM (VALUES ('2026-01-01 12:00'::timestamptz)) v(t)
+t:1184|to_char:25|extract:1700|extract:1700|extract:1700|to_jsonb:3802|t:1266
+ 2026-01-01 12:00:00-03:30|NST -03:30 -03 30|-12600|-3|-30|"2026-01-01T12:00:00-03:30"|12:00:00-03:30
+SELECT 1
+# SET timezone = 'Asia/Shanghai'
+SET
+# SELECT '2026-01-01 12:00 CST'::timestamptz, to_char('2026-01-01 12:00'::timestamptz, 'TZ')
+timestamptz:1184|to_char:25
+ 2026-01-01 12:00:00+08|CST
+SELECT 1
+# SET timezone = 'Asia/Kolkata'
+SET
+# SELECT '2026-01-01 12:00 IST'::timestamptz, '2026-01-01 12:00'::timestamptz
+timestamptz:1184|timestamptz:1184
+ 2026-01-01 12:00:00+05:30|2026-01-01 12:00:00+05:30
+SELECT 1
+# SET timezone = 'America/Sao_Paulo'
+SET
+# SELECT '2017-10-15 00:00'::timestamptz, '2017-10-15'::date::timestamptz, date_trunc('day', '2017-10-15 12:00'::timestamptz), '2026-01-01 12:00'::timestamptz, to_char('2026-01-01 12:00'::timestamptz, 'TZ')
+timestamptz:1184|timestamptz:1184|date_trunc:1184|timestamptz:1184|to_char:25
+ 2017-10-15 01:00:00-02|2017-10-15 01:00:00-02|2017-10-15 01:00:00-02|2026-01-01 12:00:00-03|-03
+SELECT 1
+# SET timezone = 'Australia/Lord_Howe'
+SET
+# SELECT '2026-01-01 12:00'::timestamptz, '2026-07-01 12:00'::timestamptz, '2200-07-01 12:00'::timestamptz, '2200-01-01 12:00'::timestamptz
+timestamptz:1184|timestamptz:1184|timestamptz:1184|timestamptz:1184
+ 2026-01-01 12:00:00+11|2026-07-01 12:00:00+10:30|2200-07-01 12:00:00+10:30|2200-01-01 12:00:00+11
+SELECT 1
+
+-- What is stored keeps the zone that it was written in.
+# SET timezone = 'Europe/Stockholm'
+SET
+# CREATE TABLE s (id int PRIMARY KEY, z timestamptz DEFAULT '2026-07-01', l timestamp DEFAULT now(), d date DEFAULT current_date, CHECK (z >= '2026-07-01'), CHECK (l > '2026-01-01'))
+CREATE TABLE
+# CREATE INDEX s_new ON s ((z > '2026-08-01'))
+CREATE INDEX
+# CREATE INDEX s_late ON s (id) WHERE z > '2026-08-01'
+CREATE INDEX
+# CREATE VIEW v AS SELECT id, z FROM s WHERE z > '2026-06-30 23:00' AND l > '2026-01-01' AND z < timestamptz '2030-01-01' AND coalesce(z, '2026-01-01') > '2026-01-02'
+CREATE VIEW
+# SELECT pg_get_viewdef('v'::regclass) LIKE '%2026-06-30 23:00:00+02%' OR pg_get_viewdef('v'::regclass) LIKE '%2026-06-30 21:00:00+00%'
+?column?:16
+ t
+SELECT 1
+# SET timezone = 'America/New_York'
+SET
+# INSERT INTO s (id) VALUES (1)
+INSERT 0 1
+# INSERT INTO s (id, z) VALUES (2, '2026-06-30 18:00')
+INSERT 0 1
+# INSERT INTO s VALUES (3, '2026-06-30 17:59', '2026-07-01', '2026-07-01')
+ERROR 23514 new row for relation "s" violates check constraint "s_z_check"
+  detail: Failing row contains (3, 2026-06-30 17:59:00-04, 2026-07-01 00:00:00, 2026-07-01).
+  schema: public
+  table: s
+  constraint: s_z_check
+# SELECT id, z, l = now()::timestamp, d = current_date FROM s ORDER BY id
+id:23|z:1184|?column?:16|?column?:16
+ 1|2026-06-30 18:00:00-04|f|t
+ 2|2026-06-30 18:00:00-04|f|t
+SELECT 2
+# SELECT * FROM v ORDER BY id
+id:23|z:1184
+ 1|2026-06-30 18:00:00-04
+ 2|2026-06-30 18:00:00-04
+SELECT 2
+# SELECT count(*) FROM s WHERE l > now()::timestamp - interval '1 minute' AND l <= localtimestamp
+count:20
+ 2
+SELECT 1
+-- And what depends on the zone cannot be in an index.
+# CREATE INDEX ON s ((z::date))
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+# CREATE INDEX ON s ((date_trunc('day', z)))
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+# CREATE INDEX ON s (id) WHERE z > l
+ERROR 42P17 functions in index predicate must be marked IMMUTABLE
+# CREATE INDEX ON s ((z + interval '1 day'))
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+# CREATE TABLE g (z timestamptz, d date GENERATED ALWAYS AS (z::date) STORED)
+ERROR 42P17 generation expression is not immutable
+# CREATE INDEX ON s ((date_trunc('day', z, 'UTC')))
+CREATE INDEX
+# CREATE INDEX ON s (((z AT TIME ZONE 'UTC')::date))
+CREATE INDEX
+# CREATE TABLE g (z timestamptz, d date GENERATED ALWAYS AS ((z AT TIME ZONE 'Europe/Stockholm')::date) STORED)
+CREATE TABLE
+# INSERT INTO g VALUES ('2026-07-01 23:00+00') RETURNING *
+z:1184|d:1082
+ 2026-07-01 19:00:00-04|2026-07-02
+INSERT 0 1
+
+-- Functions.
+# CREATE FUNCTION in_tokyo(t timestamptz) RETURNS text LANGUAGE sql STABLE SET timezone = 'Asia/Tokyo' AS $$ SELECT t::text $$
+CREATE FUNCTION
+# CREATE FUNCTION tokyo_day(t timestamptz) RETURNS text LANGUAGE plpgsql STABLE SET timezone = 'Asia/Tokyo' AS $$ DECLARE d date := t; BEGIN RETURN d || ' ' || t; END $$
+CREATE FUNCTION
+# CREATE FUNCTION move() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text := '2026-07-01 12:00+00'::timestamptz; BEGIN SET LOCAL timezone = 'Asia/Tokyo'; RETURN a || ' ' || '2026-07-01 12:00+00'::timestamptz; END $$
+CREATE FUNCTION
+# SELECT in_tokyo('2026-07-01 23:00+00'), tokyo_day('2026-07-01 23:00+00'), '2026-07-01 23:00+00'::timestamptz
+in_tokyo:25|tokyo_day:25|timestamptz:1184
+ 2026-07-02 08:00:00+09|2026-07-02 2026-07-02 08:00:00+09|2026-07-01 19:00:00-04
+SELECT 1
+# SELECT move()
+move:25
+ 2026-07-01 08:00:00-04 2026-07-01 21:00:00+09
+SELECT 1
+# SELECT '2026-07-01 23:00+00'::timestamptz
+timestamptz:1184
+ 2026-07-01 19:00:00-04
+SELECT 1
+
+-- Names of zones.
+# SET timezone = 'utc+2'
+SET
+# SELECT current_setting('timezone'), to_char('2026-07-01 12:00+00'::timestamptz, 'HH24 TZ OF')
+current_setting:25|to_char:25
+ UTC+2|10 UTC -02
+SELECT 1
+# SET timezone = 'Etc/UTC'
+SET
+# SELECT setting FROM pg_settings WHERE name = 'TimeZone'
+setting:25
+ Etc/UTC
+SELECT 1
+# SELECT '2026-07-01 12:00'::timestamptz, to_char('2026-07-01 12:00'::timestamptz, 'TZ')
+timestamptz:1184|to_char:25
+ 2026-07-01 12:00:00+00|UTC
+SELECT 1
+# SET TIME ZONE INTERVAL '90 minutes'
+SET
+# SELECT current_setting('timezone'), '2026-07-01 12:00+00'::timestamptz
+current_setting:25|timestamptz:1184
+ <+01:30>-01:30|2026-07-01 13:30:00+01:30
+SELECT 1
+# SET TIME ZONE INTERVAL '3' HOUR
+SET
+# SELECT current_setting('timezone')
+current_setting:25
+ <+03>-03
+SELECT 1
+# SET TIME ZONE INTERVAL '-08:00' HOUR TO MINUTE
+SET
+# SELECT current_setting('timezone')
+current_setting:25
+ <-08>+08
+SELECT 1
+# SET timezone = 'interval 90 minutes'
+ERROR 22023 invalid value for parameter "TimeZone": "interval 90 minutes"
+# SELECT current_setting('timezone')
+current_setting:25
+ <-08>+08
+SELECT 1
+
+-- Other times in definitions, and what else depends on the zone.
+# SET timezone = 'Europe/Stockholm'
+SET
+# SELECT date_trunc('day', '2026-07-01 22:30'::timestamp, 'UTC'), date_trunc('day', '2026-07-01'::date, 'Asia/Tokyo')
+date_trunc:1184|date_trunc:1184
+ 2026-07-01 02:00:00+02|2026-06-30 17:00:00+02
+SELECT 1
+# CREATE FUNCTION noon(t timestamptz DEFAULT '2026-07-01 12:00') RETURNS timestamptz LANGUAGE sql STABLE AS $$ SELECT t $$
+CREATE FUNCTION
+# CREATE TABLE k (id int, a timestamptz[] DEFAULT '{2026-07-01 12:00}', b timestamptz[] DEFAULT ARRAY['2026-07-01 12:00']::timestamptz[], CHECK (a <> '{2026-07-02}'))
+CREATE TABLE
+# CREATE VIEW all_times AS SELECT noon() AS z UNION ALL SELECT '2026-07-01 13:00' UNION ALL SELECT noon('2026-07-01 14:00') UNION ALL VALUES ('2026-07-01 15:00'::timestamptz), ('2026-07-01 16:00')
+CREATE VIEW
+# CREATE FUNCTION day(z timestamptz) RETURNS date LANGUAGE sql IMMUTABLE AS $$ SELECT z::date $$
+CREATE FUNCTION
+# CREATE TABLE days (z timestamptz, d date GENERATED ALWAYS AS (day(z)) STORED)
+CREATE TABLE
+# CREATE INDEX ON days (day(z))
+CREATE INDEX
+# INSERT INTO days VALUES ('2026-06-30 22:30+00') RETURNING d
+d:1082
+ 2026-07-01
+INSERT 0 1
+# SELECT * FROM days WHERE day(z) = '2026-07-01'
+z:1184|d:1082
+ 2026-07-01 00:30:00+02|2026-07-01
+SELECT 1
+# CREATE INDEX ON days ((d AT TIME ZONE 'UTC'))
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+# CREATE INDEX ON days ((date_trunc('day', d, 'UTC')))
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+# CREATE INDEX ON days ((quote_literal(z)))
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+# SET timezone = 'America/New_York'
+SET
+# INSERT INTO k (id) VALUES (1) RETURNING *
+id:23|a:1185|b:1185
+ 1|{"2026-07-01 06:00:00-04"}|{"2026-07-01 06:00:00-04"}
+INSERT 0 1
+# INSERT INTO k (id, a) VALUES (2, '{2026-07-01 18:00}')
+ERROR 23514 new row for relation "k" violates check constraint "k_a_check"
+  detail: Failing row contains (2, {"2026-07-01 18:00:00-04"}, {"2026-07-01 06:00:00-04"}).
+  schema: public
+  table: k
+  constraint: k_a_check
+# SELECT * FROM all_times ORDER BY z
+z:1184
+ 2026-07-01 06:00:00-04
+ 2026-07-01 07:00:00-04
+ 2026-07-01 08:00:00-04
+ 2026-07-01 09:00:00-04
+ 2026-07-01 10:00:00-04
+SELECT 5

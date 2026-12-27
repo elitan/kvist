@@ -198,6 +198,7 @@ impl Session {
             check_rows(create, condition, &table)
                 .map_err(|e| self.explain_expr(condition, &rows, e))?;
             self.check_trigger_condition(condition, &rows)?;
+            self.pin_times(condition, &rows, None)?;
             self.qualify_types(condition)?;
             self.trigger_condition_with_enum_order(condition, &table)?;
         }

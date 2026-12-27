@@ -224,6 +224,9 @@ pub(crate) fn check_value(name: &str, value: &str) -> SqlResult<String> {
             _ => return Err(invalid(name, value)),
         },
         "timezone" => {
+            if time_zone::has_posix_summer_time(value) {
+                return Err(unsupported("TimeZone", value));
+            }
             return time_zone::canonical_name(value).ok_or_else(|| invalid("TimeZone", value));
         }
         "extra_float_digits" => return float_digits(name, value),
@@ -429,12 +432,14 @@ mod tests {
             ("timezone", "-3", "<-03>+03"),
             ("timezone", "+3", "<+03>-03"),
             ("timezone", "5.5", "<+05:30>-05:30"),
-            ("timezone", "INTERVAL -08:00 HOUR TO MINUTE", "<-08>+08"),
+            ("timezone", "INTERVAL '-08:00' HOUR TO MINUTE", "<-08>+08"),
             ("timezone", "+02:00", "+02:00"),
             ("timezone", "UTC+3", "UTC+3"),
             ("timezone", "GMT-03:00", "GMT-03:00"),
             ("timezone", "<+03>-03", "<+03>-03"),
-            ("timezone", "CET-1CEST", "CET-1CEST"),
+            ("timezone", "CET-1CEST", "0A000"),
+            ("timezone", "est5edt", "EST5EDT"),
+            ("timezone", "UTC+100", "UTC+100"),
             ("timezone", "AAA4", "AAA4"),
             ("timezone", "200", "22023"),
             ("timezone", "PST", "22023"),

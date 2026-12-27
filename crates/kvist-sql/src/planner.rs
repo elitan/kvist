@@ -27,9 +27,12 @@ use crate::executor::{
 use crate::interrupt::Interrupt;
 use crate::key_lookup::{KeyLookup, KnownRows, find_key_lookup, has_one_key_per_value, is_rounded};
 use crate::multimodal::VectorMetric;
+use crate::stored_times::{has_times, is_time, passes_times, pin_times, uses_session_zone};
+use crate::time_zone;
 use crate::trgm;
 use crate::tsearch;
 use crate::types::{DataType, Value};
+use crate::typing::in_table;
 
 #[derive(Debug, Clone)]
 pub enum BoundExpr {
@@ -816,11 +819,26 @@ fn is_index_key(
     alias: Option<&str>,
 ) -> bool {
     match (idx.expressions.get(position), idx.columns.get(position)) {
-        (Some(indexed), _) => same_index_expr(expr, indexed, schema, alias),
+        (Some(indexed), _) => {
+            let result = idx.expression_types.get(position).and_then(Option::as_ref);
+            same_index_expr(expr, indexed, schema, alias) && has_entries_of(indexed, result, schema)
+        }
         (None, Some(column)) => extract_col_for_scan(expr, schema, alias)
             .is_some_and(|name| schema.col_index(name) == Some(*column)),
         _ => false,
     }
+}
+
+/// Are the entries for `indexed`, which are those of UTC, the ones that this session needs?
+/// `result` is the type of the expression.
+fn has_entries_of(indexed: &Expr, result: Option<&DataType>, schema: &TableSchema) -> bool {
+    time_zone::is_utc()
+        || in_table(schema, |env| {
+            // Older versions allowed what depends on the time zone.
+            !uses_session_zone(indexed, env)
+                && !passes_times(indexed, env)
+                && !(result.is_some_and(is_time) && !called_functions(indexed).is_empty())
+        })
 }
 
 /// Whether `expr` means the same table expression as the stored `indexed` expression:
@@ -837,9 +855,26 @@ pub(crate) fn same_index_expr(
     // Shown as `...` when there is no SQL for a part of it, which then may differ.
     let sql = |e: &Expr| Some(format_expr_sql(e)).filter(|s| !s.contains("..."));
     // The SQL leaves out the schema `public`, and prints `2` and `2.` the same way.
-    same_functions(&called_functions(&expr), &called_functions(&indexed))
-        && literal_types(&expr) == literal_types(&indexed)
-        && sql(&expr).is_some_and(|s| Some(s) == sql(&indexed))
+    let is_same = |expr: &Expr, indexed: &Expr| {
+        same_functions(&called_functions(expr), &called_functions(indexed))
+            && literal_types(expr) == literal_types(indexed)
+            && sql(expr).is_some_and(|s| Some(s) == sql(indexed))
+    };
+    if is_same(&expr, &indexed) {
+        true
+    } else if !has_times(&expr) {
+        false
+    } else {
+        // An index has the offset of its times.
+        let pinned = in_table(schema, |env| {
+            let mut pinned = (expr, indexed);
+            let resolve = |e: &mut Expr| drop(crate::typing::resolve(e, env));
+            pin_times(&mut pinned.0, resolve).ok()?;
+            pin_times(&mut pinned.1, resolve).ok()?;
+            Some(pinned)
+        });
+        pinned.is_some_and(|(expr, indexed)| is_same(&expr, &indexed))
+    }
 }
 
 /// The names and bound ids of the functions in `expr` that are not built in.

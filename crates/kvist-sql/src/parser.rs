@@ -1349,6 +1349,14 @@ impl Parser {
             }
             let _ = !is_time_zone && (self.eat(&Token::Eq) || self.eat_kw("TO"));
             let mut val_parts = Vec::new();
+            // `SET timezone = 'interval 1'` is not the same.
+            if is_time_zone
+                && self.is_kw("INTERVAL")
+                && let Some(Token::StringLit(interval)) = self.tokens.get(self.pos + 1)
+            {
+                val_parts.push(format!("INTERVAL '{interval}'"));
+                self.pos += 2;
+            }
             while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
                 match self.next() {
                     Token::StringLit(s) | Token::Ident(s) | Token::QuotedIdent(s) => {
@@ -5494,6 +5502,18 @@ impl Parser {
         }
     }
 
+    /// `LOCALTIME` or `LOCALTIME(2)`, after the name.
+    #[inline(never)]
+    fn parse_clock_precision(&mut self, name: &str) -> SqlResult<Expr> {
+        let mut args = Vec::new();
+        if self.eat(&Token::LParen) {
+            let decimals = self.parse_type_modifier()?;
+            args.push(Expr::Literal(Value::Int64(decimals)));
+            self.expect(&Token::RParen)?;
+        }
+        Ok(call(name, args))
+    }
+
     /// Constants, `INTERVAL`, `EXTRACT`, `CAST` and `CASE`.
     fn parse_keyword_expr(&mut self) -> SqlResult<Option<Expr>> {
         if self.eat_kw("NULL") {
@@ -5510,6 +5530,11 @@ impl Parser {
         }
         if self.eat_kw("CURRENT_DATE") {
             return Ok(Some(call("current_date", Vec::new())));
+        }
+        for name in ["localtime", "localtimestamp", "current_time"] {
+            if self.eat_kw(name) {
+                return self.parse_clock_precision(name).map(Some);
+            }
         }
         if self.eat_kw("CURRENT_SCHEMA") && !matches!(self.peek(), Token::LParen) {
             return Ok(Some(call("current_schema", Vec::new())));

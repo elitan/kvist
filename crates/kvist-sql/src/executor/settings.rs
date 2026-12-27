@@ -8,6 +8,7 @@ use crate::parameters::{
     REPORTED, check_custom_name, check_value, is_without_effect, not_at_startup,
 };
 use crate::plpgsql::{Notice, Severity};
+use crate::time_zone::{SessionZone, ZoneGuard, use_zone};
 
 /// The settings of a session by their name in lower case.
 #[derive(Debug, Clone, Default)]
@@ -15,6 +16,8 @@ pub(super) struct Settings {
     values: HashMap<String, String>,
     /// Grows whenever a value may have changed.
     version: u64,
+    /// The time zone that belongs to a name, so that it is not looked up for every statement.
+    zone: RefCell<Option<(String, Option<Arc<SessionZone>>)>>,
 }
 
 impl Deref for Settings {
@@ -43,6 +46,7 @@ impl FromIterator<(String, String)> for Settings {
         Self {
             values: settings.into_iter().collect(),
             version: 0,
+            zone: RefCell::default(),
         }
     }
 }
@@ -62,7 +66,41 @@ fn check_startup_name(name: &str) -> SqlResult<()> {
     }
 }
 
+impl Settings {
+    /// These settings, but with UTC as the time zone.
+    pub(super) fn in_utc(&self) -> Self {
+        let mut settings = self.clone();
+        settings.insert("timezone".into(), "UTC".into());
+        settings
+    }
+
+    /// What `timezone` is. `None` is UTC.
+    pub(super) fn time_zone(&self) -> Option<Arc<SessionZone>> {
+        let name = self.values.get("timezone").filter(|name| *name != "UTC")?;
+        let mut known = self.zone.borrow_mut();
+        match &*known {
+            Some((known, zone)) if known == name => zone.clone(),
+            _ => {
+                let zone = SessionZone::of_name(name);
+                *known = Some((name.clone(), zone.clone()));
+                zone
+            }
+        }
+    }
+}
+
 impl Session {
+    /// The time zone that values are read and shown in, for [`use_zone`]. `None` is UTC.
+    pub fn time_zone(&self) -> Option<Arc<SessionZone>> {
+        self.settings.time_zone()
+    }
+
+    /// Work in the time zone of this session on this thread until the guard is dropped. Statements
+    /// do that themselves.
+    pub fn use_time_zone(&self) -> ZoneGuard {
+        use_zone(self.time_zone())
+    }
+
     /// Set what `RESET` goes back to, as clients can when they connect. Fails for a setting that
     /// does not exist, unlike `SET`.
     pub fn set_at_startup(&mut self, name: &str, value: &str) -> SqlResult<()> {

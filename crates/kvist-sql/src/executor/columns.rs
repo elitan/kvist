@@ -180,7 +180,12 @@ fn compute(
             outer: &[],
         };
         // They can't refer to each other, so the order does not matter.
-        let value = session.eval_table_expr(expr, &env)?;
+        let eval = || session.eval_table_expr(expr, &env);
+        let value = match functions::has_user_call(expr) {
+            true => eval(),
+            // Only columns of older versions can depend on the time zone.
+            false => time_zone::in_utc(eval),
+        }?;
         row[*i] = coerce_column_value(value, &schema.columns[*i])?;
     }
     Ok(())
@@ -233,7 +238,6 @@ pub(crate) fn find_mutable_call(expr: &Expr) -> Option<String> {
                 | "concat_ws"
                 | "format"
                 | "array_to_string"
-                | "timezone"
                 | "to_json"
                 | "to_jsonb"
                 | "row_to_json"

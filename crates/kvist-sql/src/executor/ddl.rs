@@ -477,6 +477,10 @@ impl Session {
             return Ok(());
         };
         self.check_table_expr(expr, TableExpr::Default(col), schema)?;
+        let mut pinned = expr.clone();
+        let assigned = Some((&col.data_type, &col.name[..]));
+        self.pin_times(&mut pinned, &Default::default(), assigned)?;
+        schema.columns[c].default_expr = Some(pinned);
         Ok(())
     }
 
@@ -1761,9 +1765,11 @@ impl Session {
     }
 
     /// Spell out what an expression of a table must not depend on later: which functions it means,
-    /// and the order of enums.
+    /// the order of enums, and the time zone of times.
     fn settle_expr(&self, schema: &TableSchema, expr: &mut Expr) -> SqlResult<()> {
         self.order_enums(schema, expr)?;
+        let rows = (column_bindings(schema, &schema.name), column_types(schema));
+        self.pin_times(expr, &rows, None)?;
         match self.qualify_functions((schema, &schema.name), expr) {
             // Only in a GIN index, which is not used then.
             Err(e) if e.sqlstate() == "42883" => Ok(()),
