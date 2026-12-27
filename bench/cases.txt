@@ -1,0 +1,10 @@
+1a_filter_joined_left|select o.id, u.email from orders o left join users u on u.id = o.user_id where u.city = 'city1'
+1b_filter_joined_inner|select o.id, u.email from orders o join users u on u.id = o.user_id where u.city = 'city1'
+1c_filter_joined_found_left|select o.id, u.email from orders o left join users u on u.id = o.user_id where u.city = 'city2'
+1d_filter_joined_found_inner|select o.id, u.email from orders o join users u on u.id = o.user_id where u.city = 'city2'
+2a_key_left|select o.id, u.email from orders o left join users u on u.id = o.user_id where u.id = 5
+2b_key_inner|select o.id, u.email from orders o join users u on u.id = o.user_id where u.id = 5
+5a_both_left|select o.id, u.email from orders o left join users u on u.id = o.user_id where o.id = 7 and u.city is not null
+5b_both_inner|select o.id, u.email from orders o join users u on u.id = o.user_id where o.id = 7 and u.city is not null
+7a_per_row_left|select sum((select count(*) from many o left join users u on u.id = o.user_id where o.id = g.i and u.city is not null)) from generate_series(1, 10000) g(i)
+7b_per_row_inner|select sum((select count(*) from many o join users u on u.id = o.user_id where o.id = g.i and u.city is not null)) from generate_series(1, 10000) g(i)
