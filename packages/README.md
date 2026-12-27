@@ -1,22 +1,22 @@
-# KvistDB Reactive TypeScript & React SDK (`@kvist/live` + `@kvist/react`)
+# TypeScript SDK (`@kvist/live` and `@kvist/react`)
 
-Convex-grade whole-function reactivity, atomic commit snapshots, commit-aware optimistic updates, live UI time-travel scrubbing, and branch preview — over standard PostgreSQL wire with **Kysely, Drizzle, raw `pg`, and tRPC**.
+[← Back to the README](../README.md)
 
-## Architecture
+Live queries for Kvist: a query runs again when a commit changes the data that it read, and all queries on a page show the same commit. It works with Kysely, Drizzle, `pg` and tRPC. The packages are not on npm yet, so use them from this repository.
 
-KvistDB exposes 4 lightweight SQL primitives over standard PostgreSQL wire protocol:
+It is built on SQL that any client can use:
 
-- `SET [LOCAL] kvist.as_of_commit = <commit_id | 'latest'>` — pins every query in the transaction to one atomic `CommitId` snapshot and pins `NOW()` / `CURRENT_DATE` to that commit's timestamp. Only commits in the connection's own branch history are accepted. By default `kvistdb` keeps 7 days of history (pruned hourly; configure with `--retention-hours`, see [Self-hosting](../docs/self-hosting.md#the-kvistdb-server)), so time travel and `forkBranchAtCommit` only reach commits within the retention window.
-- `SET [LOCAL] kvist.track_reads = on` — accumulates all `PREFIX_ROW`, `PREFIX_IDX`, `PREFIX_FTS`, `PREFIX_GIN`, `PREFIX_VEC`, and `PREFIX_CAT_*` keys/ranges touched across all queries in the transaction.
-- `SELECT kvist_register_read_set($1)` / `kvist_unregister_read_set($1)` — registers the unioned `ReadSet` in KvistDB's in-memory matcher (returning key/range counts and any unindexed `fullTableScans`).
-- `LISTEN kvist_reactive` — for the connection's own branch only, pushes post-`fsync` invalidation batches `{ branch, commitId, invalidated, tables, ddl, resync }` only for subscriptions whose read data actually intersected the commit's writes.
+- `SET [LOCAL] kvist.as_of_commit = <commit id or 'latest'>` reads one commit from the branch's own history, up to [the history that the server keeps](../docs/self-hosting.md#the-kvistdb-server).
+- `SET [LOCAL] kvist.track_reads = on` records what the queries of a transaction read.
+- `SELECT kvist_register_read_set($1)` registers that under a name, and `kvist_unregister_read_set($1)` removes it.
+- `LISTEN kvist_reactive` tells which names a commit on this branch changed.
 
-## Quick Start (Kysely + React)
+## Quick start (Kysely and React)
 
 ```ts
 import { Kysely, PostgresDialect } from "kysely";
 import { Pool } from "pg";
-import { createKvistLive, kyselyAdapter, KvistLiveSession, surviveLostConnections } from "@kvist/live";
+import { createKvistLive, kyselyAdapter, surviveLostConnections } from "@kvist/live";
 
 const connectionString = process.env.DATABASE_URL!;
 const pool = surviveLostConnections(new Pool({ connectionString }));
@@ -28,7 +28,7 @@ export const kvistLive = createKvistLive({
   warnOnFullTableScan: process.env.NODE_ENV !== "production",
 });
 
-// Whole-function reactivity: auth + RBAC + indexed queries + TS logic share ONE ReadSet & CommitId!
+// Runs again when a commit changes anything that the whole function read.
 export const dashboardQuery = kvistLive.defineQuery(
   "orders.dashboard",
   async ({ trx, input, auth }: { trx: any; input: { orgId: string }; auth: { userId: string } }) => {
@@ -54,15 +54,15 @@ export const dashboardQuery = kvistLive.defineQuery(
 await kvistLive.start();
 ```
 
-In React:
+Connect a `KvistLiveSession` to each WebSocket on the server, and wrap the page in `KvistLiveProvider` with its URL. [`demo-simple`](demo-simple/server.ts) is a complete example. In React:
 
 ```tsx
-import { KvistLiveProvider, useLiveQuery, useLiveMutation, KvistDevTools } from "@kvist/react";
+import { useLiveQuery, KvistDevTools } from "@kvist/react";
 
 export function Dashboard({ orgId }: { orgId: string }) {
   const dash = useLiveQuery("orders.dashboard", { orgId });
   const unread = useLiveQuery("notifications.unreadCount", { orgId });
-  // Both hooks advance atomically on the exact same CommitId (zero UI tearing).
+  // Both always show the same commit.
   return (
     <>
       <pre>{JSON.stringify({ dash: dash.data, unread: unread.data })}</pre>
@@ -98,12 +98,12 @@ await kvistLive.mutate((trx) => trx.deleteFrom("orders").execute(), { branch });
 await kvistLive.deleteBranch(branch);
 ```
 
-- The branch switcher, "fork" button and commit list in `KvistDevTools` need `branches` and `connect`. Without them the engine uses only the branch in `connectionString`.
+- The branch switcher, "fork" button and commit list in `KvistDevTools` need `branches` and `connect`, and `allowDevTools: true` in the `KvistLiveSession`. Set that only for people who may see every branch. Without `branches` and `connect`, the engine uses only the branch in `connectionString`.
 - Wrap `pg.Pool` instances passed to Kysely or Drizzle with `surviveLostConnections(pool)` so Node does not exit on an unhandled `error` event when a branch is deleted (`pgPoolAdapter` does this automatically).
 - `kvistdbBranches()` can open every branch. Keep it in your backend and give each agent only its own connection string (`branches.url("agent_1")`).
 - It needs `kvistdb` on the same machine. For another setup, pass your own object with the `KvistBranches` methods.
 
-## Page Loads and the Connection Pool
+## Page loads and the connection pool
 
 The live queries on a page load in parallel if the engine knows the size of your connection pool. One page can then use up to just under half of the pool (4 of 10, at most 8). Extra queries of a page only start when no other page waits for its first one, and updates after a commit do not wait for them.
 
@@ -115,16 +115,11 @@ The live queries on a page load in parallel if the engine knows the size of your
 
 **Use only `trx` in a live query handler.** A query through `db` or the pool needs a second connection while the first one is held, so enough of them at once wait for each other forever. It also reads outside the snapshot, and changes to that data do not update the live query.
 
-## ORM Adapters
+## Adapters
 
 - **Kysely:** `kyselyAdapter(db)`
 - **Drizzle:** `drizzleAdapter(db, (sqlText, params) => ...)`. In `connect`, also pass `() => pool.end()` as the third argument.
 - **Raw `pg.Pool`:** `pgPoolAdapter(pool)`
 - **tRPC v11:** `toTrpcSubscription(kvistLive, queryDef, { input, auth, signal })`
 
-## Running Tests
-
-```bash
-cargo build -p kvist-db --bin kvistdb
-cd packages && bun install && bun run typecheck && bun test
-```
+Run the tests with `just test-sdk`, after `just setup`.

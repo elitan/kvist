@@ -48,7 +48,7 @@ kvistdb branch sync --reset               # start over with a fresh copy
 kvistdb branch sync --status              # only look, change nothing
 ```
 
-Run it after each checkout or `git worktree add`, for example from a setup script, and every worktree gets its own data. It replaces scripts that do this with the Neon CLI.
+Run it after each checkout or `git worktree add`, for example from a setup script, and every worktree gets its own data.
 
 - **Name:** `Feature/ABC-1` becomes `feature-abc-1`. Names over 63 characters are cut, and get a hash at the end. `feature/a` and `feature-a` give the same name, so they share a branch. Without a git branch, for example in CI, pass `--name`.
 - **`--env-file`** sets `DATABASE_URL` and `KVIST_BRANCH`, and leaves the other lines and comments as they are. Use `--env-var` for another name than `DATABASE_URL`. A new file can only be read by you. Keep it out of git, because it has a password in it. A symbolic link is refused, because worktrees that share the file would share the branch too.
@@ -75,7 +75,7 @@ The import skips what a dump has and Kvist does not need: settings of the restor
 
 A dump that is empty or cut off is an error, so you notice when `pg_dump` fails in a pipe. So is a file with more than one database, such as one from `pg_dumpall`.
 
-It stops at the first error, with the line number. Row level security is an error too, because your data may depend on it. See the [known gaps](compatibility.md#known-gaps). Statements before the error stay, unless the file has its own `BEGIN`, so import into a new branch and reset it before you try again. Tables over 64 MiB are copied in parts, and the parts before an error stay as well.
+It stops at the first error, with the line number. Row level security is an error too, because your data may depend on it. See [what is not supported](sql.md#not-supported). Statements before the error stay, unless the file has its own `BEGIN`, so import into a new branch and reset it before you try again. Tables over 64 MiB are copied in parts, and the parts before an error stay as well.
 
 With `--json`, the result is `{"branch": "main", "statements": 41, "copy_rows": 25000, "skipped": 19, "duration_ms": 310, "warnings": [...]}`. `warnings` has what was skipped, how often, and the first line.
 
@@ -129,6 +129,7 @@ Set `KVIST_PROJECT` or pass `--project` to choose a project. You can also pass `
 - `reset` and `diff` use the branch's parent instead of `main` by default, and `reset` only works with the parent.
 - A branch doesn't expire while it is protected or has child branches.
 - Time limits are checked once a minute, not every second.
+- The dashboard and [REST API](self-hosting.md#rest-api) can also change the password of a branch.
 - `--data-dir` always means a local `kvistdb`, also when `KVIST_URL` is set.
 
 ## Connection strings and passwords
@@ -143,8 +144,6 @@ postgresql://postgres%40agent_1:<password>@127.0.0.1:5433/postgres
 - Resetting a branch keeps its password.
 - If you delete a branch and create a new one with the same name, it gets a new password. Open connections to the old branch stop working.
 
-Neon works in a similar way for [protected branches](https://neon.com/docs/guides/protected-branches): their child branches get new passwords. Kvist does this for every branch.
-
 ## Keeping an agent on its branch
 
 An agent that only has a branch's connection string can't reach `main`. This holds as long as the agent can't do either of these:
@@ -155,7 +154,3 @@ An agent that only has a branch's connection string can't reach `main`. This hol
 `kvistdb mcp` keeps an agent off `main` only if the agent can't run other commands on that machine.
 
 Start the server with `--no-password` to turn passwords off. Every client that can connect can then open every branch.
-
-## The full server
-
-The [full Kvist server](self-hosting.md) also manages branches through its dashboard and REST API, using the same per-branch SCRAM-SHA-256 password and permanent branch ID isolation model (plus password rotation from the dashboard or `POST /api/v1/branches/{slug}/rotate-password`). The dashboard can also compare branches.

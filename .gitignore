@@ -19,3 +19,6 @@
 *.log
 
 *.tsbuildinfo
+
+# Written by `northstack upgrade`. Read it with `just guide`.
+/docs/northstack.md
