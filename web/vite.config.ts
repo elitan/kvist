@@ -4,6 +4,7 @@ import tailwindcss from "@tailwindcss/vite";
 
 declare const process: { env: Record<string, string | undefined> };
 const api = `http://localhost:${process.env.PORT ?? 3000}`;
+const apiProxy = { target: api, changeOrigin: false };
 
 export default defineConfig({
   resolve: {
@@ -17,14 +18,14 @@ export default defineConfig({
     strictPort: true,
     port: 5173,
     proxy: {
-      "/rpc": api,
-      "/api": api,
-      "/events": api,
-      "/files": api,
-      "/auth": api,
-      "/_admin": api,
-      "/healthz": api,
-      "/readyz": api,
+      "/rpc": apiProxy,
+      "/api": apiProxy,
+      "/events": apiProxy,
+      "/files": apiProxy,
+      "/auth": apiProxy,
+      "/_admin": apiProxy,
+      "/healthz": apiProxy,
+      "/readyz": apiProxy,
     },
   },
   build: { outDir: "dist", emptyOutDir: true },
