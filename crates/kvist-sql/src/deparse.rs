@@ -4,18 +4,19 @@
 use std::borrow::Cow;
 
 use crate::ast::{
-    Cte, CteBody, Expr, FrameBound, FrameExclusion, Join, JoinType, LockWaitPolicy, OrderByExpr,
-    Query, RowLockMode, SelectItem, SelectStmt, SetExpr, TableFactor, WindowSpec,
+    ColumnDef, Cte, CteBody, Expr, FrameBound, FrameExclusion, Join, JoinType, LockWaitPolicy,
+    OrderByExpr, Query, RowLockMode, SelectItem, SelectStmt, SetExpr, TableFactor, UnaryOp,
+    WindowSpec,
 };
 use crate::builtins::is_builtin;
 use crate::catalog::format_expr_sql;
-use crate::eval::pg_quote_ident;
+use crate::eval::{RowEnv, eval_expr, pg_quote_ident};
 use crate::executor::{
     default_expr_name, for_each_child_mut, is_ordered_set, is_sequence_function,
 };
 use crate::parser::optional_rows::marked;
 use crate::parser::{COMPARE_ROWS, NAMED_ARG, VARIADIC_ARG};
-use crate::types::Value;
+use crate::types::{DataType, ShownType, Value};
 
 fn list<T>(items: &[T], separator: &str, format: impl Fn(&T) -> String) -> String {
     items.iter().map(format).collect::<Vec<_>>().join(separator)
@@ -532,5 +533,221 @@ fn format_syntax(name: &str, args: &[Expr]) -> Option<String> {
             Some(format!("NORMALIZE({}, {form})", sql(text)))
         }
         _ => None,
+    }
+}
+
+/// Whether a column has a default to show. For PostgreSQL, `DEFAULT NULL` is none, unless the
+/// column has a length or a precision.
+pub(crate) fn has_default(c: &ColumnDef) -> bool {
+    let is_null = |e: &Expr| matches!(e, Expr::Literal(Value::Null));
+    let no_default = match &c.default_expr {
+        _ if c.auto_increment => false,
+        None => true,
+        Some(Expr::Cast { expr, .. }) => is_null(expr) && !has_length(c),
+        Some(expr) => is_null(expr) && !has_length(c),
+    };
+    !no_default
+}
+
+fn has_length(c: &ColumnDef) -> bool {
+    c.char_max_length.is_some() || c.numeric_precision.is_some()
+}
+
+/// A type without modifiers, and its name if it is not built in.
+type NamedType = (DataType, Option<String>);
+
+fn is_text(t: &DataType) -> bool {
+    match t {
+        DataType::Array(item) => is_text(item),
+        t => *t == DataType::Text,
+    }
+}
+
+/// Give the constants in the default of a column their types, as PostgreSQL shows them:
+/// `'x'::text`, `'-1'::integer`. Kvist stores them as they were written.
+///
+/// Strings in calls and next to operators stay without a type.
+pub(crate) fn show_types(expr: &mut Expr, c: &ColumnDef) {
+    let is_varchar = is_text(&c.data_type) && c.type_display.is_none() && has_length(c);
+    let data_type = match &c.data_type {
+        t if is_varchar => ShownType::VARCHAR.of(t),
+        DataType::Vector(_) => DataType::Vector(0),
+        t => t.without_spatial_modifiers(),
+    };
+    // Kvist has no `'x'::character varying`: it stores a cast to `text`.
+    if let Expr::Cast {
+        expr: text,
+        data_type: to,
+        numeric_precision: None,
+        type_name: None,
+        ..
+    } = &mut *expr
+        && *to == c.data_type
+        && is_varchar
+        && matches!(**text, Expr::Literal(Value::Text(_)))
+    {
+        *expr = std::mem::replace(&mut **text, Expr::Default);
+    }
+    let ty = (data_type, c.type_display.clone());
+    match expr {
+        Expr::Literal(Value::Text(_) | Value::Null) => show_literal(expr, &ty),
+        Expr::ArrayLiteral(items) => show_items(items, &ty),
+        _ => show_nested(expr),
+    }
+}
+
+fn show_nested(expr: &mut Expr) {
+    if let Some((shown, _)) = number(expr) {
+        *expr = shown;
+        return;
+    }
+    match expr {
+        // It has numbers that were not written.
+        Expr::Function { name, .. } if name == "__kvist_slice" => {}
+        Expr::Cast {
+            expr: inner,
+            data_type,
+            numeric_precision: None,
+            type_name,
+            ..
+        } if !matches!(data_type, DataType::Vector(_) | DataType::Spatial(_)) => {
+            let ty = (data_type.clone(), type_name.clone());
+            let is_plain = |e: &Expr| match number(e) {
+                Some((_, natural)) => DataType::Array(Box::new(natural)) == ty.0,
+                None => matches!(e, Expr::Literal(Value::Text(_) | Value::Null)),
+            };
+            let shown = match &mut **inner {
+                Expr::Literal(Value::Text(_)) => {
+                    show_literal(inner, &ty);
+                    true
+                }
+                Expr::ArrayLiteral(items) if !items.is_empty() && items.iter().all(is_plain) => {
+                    show_items(items, &ty);
+                    true
+                }
+                inner => {
+                    let is_same = number(inner).is_some_and(|(_, natural)| natural == ty.0);
+                    show_nested(inner);
+                    is_same
+                }
+            };
+            if shown {
+                *expr = std::mem::replace(&mut **inner, Expr::Default);
+            }
+        }
+        _ => for_each_child_mut(expr, &mut show_nested),
+    }
+}
+
+/// Show the items of an array of this type.
+fn show_items(items: &mut [Expr], ty: &NamedType) {
+    let item_type = match &ty.0 {
+        DataType::Array(item) => match &**item {
+            DataType::Shown(_) => DataType::Text,
+            item => item.clone(),
+        },
+        other => other.clone(),
+    };
+    let item_type = (item_type, ty.1.clone());
+    for item in items {
+        match item {
+            Expr::Literal(Value::Text(_) | Value::Null) => show_literal(item, &item_type),
+            Expr::ArrayLiteral(items) => show_items(items, ty),
+            _ => show_nested(item),
+        }
+    }
+}
+
+/// Show a string or NULL that stands for a value of this type.
+fn show_literal(expr: &mut Expr, ty: &NamedType) {
+    let Expr::Literal(literal) = &*expr else {
+        return;
+    };
+    let is_time = |t: &DataType| {
+        use DataType::*;
+        matches!(t, Date | Time | Timetz | Timestamp | Timestamptz)
+    };
+    let value = match (&ty.0, literal) {
+        // They are kept as written: `now` is another time for every row.
+        (t, Value::Text(s)) if is_time(t) && !s.starts_with(|c: char| c.is_ascii_digit()) => None,
+        (DataType::Array(item), Value::Text(s))
+            if is_time(item) && s.contains(|c: char| c.is_ascii_alphabetic()) =>
+        {
+            None
+        }
+        (DataType::Shown(_) | DataType::Composite(_) | DataType::Spatial(_), _) => None,
+        (DataType::Array(item), _)
+            if matches!(
+                **item,
+                DataType::Shown(_) | DataType::Composite(_) | DataType::Spatial(_)
+            ) =>
+        {
+            None
+        }
+        (t, literal) => literal.cast_to(t).ok(),
+    };
+    let value = value.unwrap_or_else(|| literal.clone());
+    let text = match value {
+        Value::Null => Value::Null,
+        Value::Bool(b) => {
+            *expr = Expr::Literal(Value::Bool(b));
+            return;
+        }
+        value => {
+            let text = value.to_pg_text();
+            if is_unquoted(&text, &ty.0) {
+                *expr = Expr::Literal(value);
+                return;
+            }
+            Value::Text(text)
+        }
+    };
+    *expr = typed(text, ty.clone());
+}
+
+/// Whether PostgreSQL shows this number without quotes and type.
+fn is_unquoted(number: &str, data_type: &DataType) -> bool {
+    number.starts_with(|c: char| c.is_ascii_digit())
+        && match data_type {
+            DataType::Int4 => true,
+            DataType::Numeric => number.contains('.'),
+            _ => false,
+        }
+}
+
+/// How PostgreSQL shows a number in an expression, and its type.
+fn number(expr: &Expr) -> Option<(Expr, DataType)> {
+    let value = match expr {
+        Expr::Literal(v) => v.clone(),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } if matches!(**inner, Expr::Literal(_)) => {
+            eval_expr(expr, &RowEnv::empty(&[], "")).ok()?
+        }
+        _ => return None,
+    };
+    let data_type = match &value {
+        Value::Int64(n) if i32::try_from(*n).is_ok() => DataType::Int4,
+        Value::Int64(_) => DataType::Int8,
+        Value::Numeric(_) | Value::Float64(_) => DataType::Numeric,
+        _ => return None,
+    };
+    let text = value.to_pg_text();
+    let shown = match is_unquoted(&text, &data_type) {
+        true => Expr::Literal(value),
+        false => typed(Value::Text(text), (data_type.clone(), None)),
+    };
+    Some((shown, data_type))
+}
+
+fn typed(literal: Value, (data_type, type_name): NamedType) -> Expr {
+    Expr::Cast {
+        expr: Box::new(Expr::Literal(literal)),
+        data_type,
+        numeric_precision: None,
+        numeric_scale: None,
+        type_name,
+        implicit: false,
     }
 }

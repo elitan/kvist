@@ -205,6 +205,8 @@ fn the_same_definition_made_again_is_the_same() {
          ALTER TABLE t RENAME TO t2; ALTER TABLE t2 RENAME TO t;
          ALTER TABLE t DROP CONSTRAINT t_pkey; ALTER TABLE t ADD CONSTRAINT t_pkey PRIMARY KEY (id);
          ALTER TABLE t ADD COLUMN extra INT DEFAULT 1; ALTER TABLE t DROP COLUMN extra;
+         ALTER TABLE t ALTER COLUMN s SET DEFAULT 'x'::character varying;
+         ALTER TABLE t ALTER COLUMN n SET DEFAULT NULL;
          SELECT nextval('seq')",
     );
     let d = diff(&st, "main", "dev");

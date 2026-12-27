@@ -31,7 +31,7 @@ added sequence extra_id_seq
 added table extra
 +CREATE TABLE public.extra (
 +id integer NOT NULL DEFAULT nextval('extra_id_seq'::regclass),
-+m mood[] DEFAULT '{ok}',
++m mood[] DEFAULT '{ok}'::mood[],
 +g integer GENERATED ALWAYS AS ((id * 2)) STORED,
 +i inet,
 +ts timestamp with time zone DEFAULT now(),
@@ -44,7 +44,7 @@ removed table t
 -id integer NOT NULL,
 -n integer,
 -m integer,
--s character varying(10) DEFAULT 'x',
+-s character varying(10) DEFAULT 'x'::character varying,
 -must text NOT NULL,
 -mood mood,
 -p pair,
@@ -73,8 +73,8 @@ modified view v
 +FROM t2;
 ### ALTER TABLE t RENAME COLUMN s TO s2
 modified table t
--s character varying(10) DEFAULT 'x',
-+s2 character varying(10) DEFAULT 'x',
+-s character varying(10) DEFAULT 'x'::character varying,
++s2 character varying(10) DEFAULT 'x'::character varying,
 ### ALTER TABLE t ADD COLUMN c TEXT
 modified table t
 +c text,
@@ -89,15 +89,15 @@ modified table t
 +c integer GENERATED ALWAYS AS ((n + 1)) STORED,
 ### ALTER TABLE t DROP COLUMN s
 modified table t
--s character varying(10) DEFAULT 'x',
+-s character varying(10) DEFAULT 'x'::character varying,
 ### ALTER TABLE t ALTER COLUMN n TYPE BIGINT
 modified table t
 -n integer,
 +n bigint,
 ### ALTER TABLE t ALTER COLUMN s TYPE VARCHAR(20)
 modified table t
--s character varying(10) DEFAULT 'x',
-+s character varying(20) DEFAULT 'x',
+-s character varying(10) DEFAULT 'x'::character varying,
++s character varying(20) DEFAULT 'x'::character varying,
 ### ALTER TABLE t ALTER COLUMN mood TYPE TEXT
 modified table t
 -mood mood,
@@ -116,11 +116,11 @@ modified table t
 +n integer DEFAULT 5,
 ### ALTER TABLE t ALTER COLUMN s SET DEFAULT 'y'
 modified table t
--s character varying(10) DEFAULT 'x',
-+s character varying(10) DEFAULT 'y',
+-s character varying(10) DEFAULT 'x'::character varying,
++s character varying(10) DEFAULT 'y'::character varying,
 ### ALTER TABLE t ALTER COLUMN s DROP DEFAULT
 modified table t
--s character varying(10) DEFAULT 'x',
+-s character varying(10) DEFAULT 'x'::character varying,
 +s character varying(10),
 ### ALTER TABLE t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY
 added sequence t_id_seq
@@ -374,7 +374,7 @@ modified table t
 modified table t
 -n integer,
 -m integer,
--s character varying(10) DEFAULT 'x',
+-s character varying(10) DEFAULT 'x'::character varying,
 -must text NOT NULL,
 -mood mood,
 -p pair,
@@ -406,12 +406,12 @@ modified function proc(integer)
 +AS $function$SELECT x$function$
 ### ALTER TABLE t ALTER COLUMN s SET DEFAULT ('x'::varchar(10))
 modified table t
--s character varying(10) DEFAULT 'x',
+-s character varying(10) DEFAULT 'x'::character varying,
 +s character varying(10) DEFAULT 'x'::character varying(10),
 ### ALTER TABLE t DROP COLUMN s; ALTER TABLE t ADD COLUMN s VARCHAR(10) DEFAULT 'x'
 modified table t
--s character varying(10) DEFAULT 'x',
-+s character varying(10) DEFAULT 'x', -- moved
+-s character varying(10) DEFAULT 'x'::character varying,
++s character varying(10) DEFAULT 'x'::character varying, -- moved
 ### CREATE INDEX n_fk ON t (m); CREATE INDEX other ON t (m)
 modified table t
 +CREATE INDEX n_fk ON public.t USING btree (m);
@@ -424,7 +424,7 @@ modified table parent
 -CONSTRAINT parent_a_b_key UNIQUE (a, b)
 +n integer,
 +m integer,
-+s character varying(10) DEFAULT 'x',
++s character varying(10) DEFAULT 'x'::character varying,
 +must text NOT NULL,
 +mood mood,
 +p pair,
@@ -438,7 +438,7 @@ modified table parent
 modified table t
 -n integer,
 -m integer,
--s character varying(10) DEFAULT 'x',
+-s character varying(10) DEFAULT 'x'::character varying,
 -must text NOT NULL,
 -mood mood,
 -p pair,

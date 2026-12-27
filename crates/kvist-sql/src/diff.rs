@@ -18,14 +18,14 @@ use ts_rs::TS;
 use crate::ast::{ColumnDef, Identity};
 use crate::catalog::*;
 use crate::composite::CompositeSchema;
-use crate::deparse::format_view_sql;
+use crate::deparse::{format_view_sql, has_default};
 use crate::error::{SqlError, SqlResult};
 use crate::eval::{RowEnv, eval_expr, pg_quote_ident};
 use crate::executor::{
     coerce_column_value, find_mutable_call, function_definition, trigger_definition,
 };
 use crate::extensions::{InstalledExtension, PREFIX_CAT_EXTENSION, implicit_extension};
-use crate::pg_catalog::{col_default_sql, format_index_def, resolve_constraints};
+use crate::pg_catalog::{col_default_sql, format_index_def, resolve_constraints, shown_expr};
 use crate::types::Value;
 
 /// The most rows of each table that a caller can ask to see.
@@ -642,6 +642,11 @@ fn object_of(kind: CatalogKind, raw: &[u8], side: &Side<'_>) -> SqlResult<Object
             object.name = label(&t.schema, &t.name);
             object.id = Some(t.id);
             object.lines = table_lines(&t, side)?;
+            // `'x'` and `'x'::text` are the same default, and so are NULL and none.
+            for c in &mut t.columns {
+                let default = c.default_expr.as_ref().filter(|_| has_default(c));
+                c.default_expr = default.map(|e| shown_expr(e, c));
+            }
             object.stored = json(&t);
         }
         CatalogKind::View => {

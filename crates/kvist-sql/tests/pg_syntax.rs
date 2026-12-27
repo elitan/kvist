@@ -385,3 +385,32 @@ fn direct_shift_functions_reject_narrowing_and_bad_argument_types() {
         "4|4|1099511627776|4"
     );
 }
+
+/// A table made with the defaults that are shown has the same ones, and the same values.
+#[test]
+fn shown_defaults_can_be_run_again() {
+    let mut s = sess(&store());
+    let golden = include_str!("golden/defaults.txt");
+    let created = (golden.lines()).filter(|l| l.starts_with("CREATE ") || l.starts_with("SET "));
+    for sql in created {
+        run(&mut s, sql);
+    }
+    for table in ["strings", "numbers", "casts", "arrays", "times"] {
+        let columns = |table: &str| {
+            format!(
+                "SELECT string_agg(column_name || ' ' || format_type(atttypid, atttypmod)
+                    || coalesce(' DEFAULT ' || column_default, ''), ', ' ORDER BY attnum)
+                 FROM information_schema.columns JOIN pg_attribute ON attname = column_name
+                 WHERE table_name = '{table}' AND attrelid = '{table}'::regclass"
+            )
+        };
+        let shown = q(&mut s, &columns(table));
+        run(&mut s, &format!("CREATE TABLE again_{table} ({shown})"));
+        assert_eq!(q(&mut s, &columns(&format!("again_{table}"))), shown);
+        for t in [table.to_string(), format!("again_{table}")] {
+            run(&mut s, &format!("INSERT INTO {t} DEFAULT VALUES"));
+        }
+        let first = q(&mut s, &format!("SELECT * FROM {table}"));
+        assert_eq!(q(&mut s, &format!("SELECT * FROM again_{table}")), first);
+    }
+}

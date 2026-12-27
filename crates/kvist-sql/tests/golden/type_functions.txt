@@ -105,3 +105,88 @@ SELECT spcname, pg_tablespace_location(oid) FROM pg_tablespace WHERE spcname = '
 => {"affected":1,"names":["spcname","pg_tablespace_location"],"rows":[["pg_default",""]],"types":[19,25]}
 SELECT pg_tablespace_location(99999)
 => {"error":"58P01"}
+-- Names of types, as Rails asks for them to quote a default
+CREATE TYPE shade AS ENUM ('dark')
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE SCHEMA names
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TYPE names.shade AS ENUM ('dark')
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TYPE names.pair AS (a int, b text)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT n, n::regtype::oid::int8, format_type(n::regtype, NULL) FROM unnest(ARRAY['bool', 'boolean', 'bytea', 'name', 'int8', 'bigint', 'int2', 'smallint', 'int4', 'int', 'integer', 'text', 'oid', 'json', 'jsonb', 'cidr', 'inet', 'float4', 'real', 'float8', 'double precision', 'float', 'bpchar', 'char', 'character', 'varchar', 'character varying', 'char varying', 'date', 'time', 'time without time zone', 'timestamp', 'timestamp without time zone', 'timestamptz', 'timestamp with time zone', 'interval', 'timetz', 'time with time zone', 'numeric', 'decimal', 'dec', 'uuid', 'tsvector', 'tsquery']) WITH ORDINALITY AS t (n, i) ORDER BY i
+=> {"affected":44,"names":["n","n","format_type"],"rows":[["bool","16","boolean"],["boolean","16","boolean"],["bytea","17","bytea"],["name","19","name"],["int8","20","bigint"],["bigint","20","bigint"],["int2","21","smallint"],["smallint","21","smallint"],["int4","23","integer"],["int","23","integer"],["integer","23","integer"],["text","25","text"],["oid","26","oid"],["json","114","json"],["jsonb","3802","jsonb"],["cidr","650","cidr"],["inet","869","inet"],["float4","700","real"],["real","700","real"],["float8","701","double precision"],["double precision","701","double precision"],["float","701","double precision"],["bpchar","1042","character"],["char","1042","character"],["character","1042","character"],["varchar","1043","character varying"],["character varying","1043","character varying"],["char varying","1043","character varying"],["date","1082","date"],["time","1083","time without time zone"],["time without time zone","1083","time without time zone"],["timestamp","1114","timestamp without time zone"],["timestamp without time zone","1114","timestamp without time zone"],["timestamptz","1184","timestamp with time zone"],["timestamp with time zone","1184","timestamp with time zone"],["interval","1186","interval"],["timetz","1266","time with time zone"],["time with time zone","1266","time with time zone"],["numeric","1700","numeric"],["decimal","1700","numeric"],["dec","1700","numeric"],["uuid","2950","uuid"],["tsvector","3614","tsvector"],["tsquery","3615","tsquery"]],"types":[25,20,25]}
+SELECT n, n::regtype::oid::int8, format_type(n::regtype, NULL) FROM unnest(ARRAY['bool[]', 'boolean[]', 'bytea[]', 'name[]', 'int8[]', 'bigint[]', 'int2[]', 'smallint[]', 'int4[]', 'int[]', 'integer[]', 'text[]', 'oid[]', 'json[]', 'jsonb[]', 'cidr[]', 'inet[]', 'float4[]', 'real[]', 'float8[]', 'double precision[]', 'float[]', 'bpchar[]', 'char[]', 'character[]', 'varchar[]', 'character varying[]', 'char varying[]', 'date[]', 'time[]', 'time without time zone[]', 'timestamp[]', 'timestamp without time zone[]', 'timestamptz[]', 'timestamp with time zone[]', 'interval[]', 'timetz[]', 'time with time zone[]', 'numeric[]', 'decimal[]', 'dec[]', 'uuid[]', 'tsvector[]', 'tsquery[]']) WITH ORDINALITY AS t (n, i) ORDER BY i
+=> {"affected":44,"names":["n","n","format_type"],"rows":[["bool[]","1000","boolean[]"],["boolean[]","1000","boolean[]"],["bytea[]","1001","bytea[]"],["name[]","1003","name[]"],["int8[]","1016","bigint[]"],["bigint[]","1016","bigint[]"],["int2[]","1005","smallint[]"],["smallint[]","1005","smallint[]"],["int4[]","1007","integer[]"],["int[]","1007","integer[]"],["integer[]","1007","integer[]"],["text[]","1009","text[]"],["oid[]","1028","oid[]"],["json[]","199","json[]"],["jsonb[]","3807","jsonb[]"],["cidr[]","651","cidr[]"],["inet[]","1041","inet[]"],["float4[]","1021","real[]"],["real[]","1021","real[]"],["float8[]","1022","double precision[]"],["double precision[]","1022","double precision[]"],["float[]","1022","double precision[]"],["bpchar[]","1014","character[]"],["char[]","1014","character[]"],["character[]","1014","character[]"],["varchar[]","1015","character varying[]"],["character varying[]","1015","character varying[]"],["char varying[]","1015","character varying[]"],["date[]","1182","date[]"],["time[]","1183","time without time zone[]"],["time without time zone[]","1183","time without time zone[]"],["timestamp[]","1115","timestamp without time zone[]"],["timestamp without time zone[]","1115","timestamp without time zone[]"],["timestamptz[]","1185","timestamp with time zone[]"],["timestamp with time zone[]","1185","timestamp with time zone[]"],["interval[]","1187","interval[]"],["timetz[]","1270","time with time zone[]"],["time with time zone[]","1270","time with time zone[]"],["numeric[]","1231","numeric[]"],["decimal[]","1231","numeric[]"],["dec[]","1231","numeric[]"],["uuid[]","2951","uuid[]"],["tsvector[]","3643","tsvector[]"],["tsquery[]","3645","tsquery[]"]],"types":[25,20,25]}
+SELECT n, n::regtype::oid::int8, format_type(n::regtype, NULL) FROM unnest(ARRAY['regclass', 'regtype', 'regnamespace', 'record', 'void', 'trigger', 'int2vector', 'oidvector', '"char"', '"char"[]', '"int4"']) WITH ORDINALITY AS t (n, i) ORDER BY i
+=> {"affected":11,"names":["n","n","format_type"],"rows":[["regclass","2205","regclass"],["regtype","2206","regtype"],["regnamespace","4089","regnamespace"],["record","2249","record"],["void","2278","void"],["trigger","2279","trigger"],["int2vector","22","int2vector"],["oidvector","30","oidvector"],["\"char\"","18","\"char\""],["\"char\"[]","1002","\"char\"[]"],["\"int4\"","23","integer"]],"types":[25,20,25]}
+SELECT n, n::regtype::oid::int8, format_type(n::regtype, NULL) FROM unnest(ARRAY['character varying(20)', 'varchar(5)[]', 'character varying (20) []', 'char(3)', 'character(3)', 'bpchar(5)', 'decimal(10,2)', 'numeric(10)', 'numeric (10 , 2)', 'numeric(10,2)[]', 'numeric(5,-2)', 'dec(4,1)', 'timestamp(3)', 'timestamp(6) without time zone', 'timestamp(0) with time zone', 'timestamptz(3)', 'time(3)', 'time(3) with time zone', 'interval(3)', 'float(1)', 'float(24)', 'float(25)', 'float(53)']) WITH ORDINALITY AS t (n, i) ORDER BY i
+=> {"affected":23,"names":["n","n","format_type"],"rows":[["character varying(20)","1043","character varying"],["varchar(5)[]","1015","character varying[]"],["character varying (20) []","1015","character varying[]"],["char(3)","1042","character"],["character(3)","1042","character"],["bpchar(5)","1042","character"],["decimal(10,2)","1700","numeric"],["numeric(10)","1700","numeric"],["numeric (10 , 2)","1700","numeric"],["numeric(10,2)[]","1231","numeric[]"],["numeric(5,-2)","1700","numeric"],["dec(4,1)","1700","numeric"],["timestamp(3)","1114","timestamp without time zone"],["timestamp(6) without time zone","1114","timestamp without time zone"],["timestamp(0) with time zone","1184","timestamp with time zone"],["timestamptz(3)","1184","timestamp with time zone"],["time(3)","1083","time without time zone"],["time(3) with time zone","1266","time with time zone"],["interval(3)","1186","interval"],["float(1)","700","real"],["float(24)","700","real"],["float(25)","701","double precision"],["float(53)","701","double precision"]],"types":[25,20,25]}
+SELECT n, n::regtype::oid::int8, format_type(n::regtype, NULL) FROM unnest(ARRAY['INT', '  int4 ', 'Double   Precision', 'pg_catalog.int4', 'pg_catalog.varchar(5)']) WITH ORDINALITY AS t (n, i) ORDER BY i
+=> {"affected":5,"names":["n","n","format_type"],"rows":[["INT","23","integer"],["  int4 ","23","integer"],["Double   Precision","701","double precision"],["pg_catalog.int4","23","integer"],["pg_catalog.varchar(5)","1043","character varying"]],"types":[25,20,25]}
+SELECT 'character varying(20)'::regtype::oid::int8
+=> {"affected":1,"names":["int8"],"rows":[["1043"]],"types":[20]}
+SELECT format_type('shade'::regtype, NULL), format_type('shade[]'::regtype, NULL), format_type('names.shade'::regtype, NULL), format_type('names.pair[]'::regtype, NULL)
+=> {"affected":1,"names":["format_type","format_type","format_type","format_type"],"rows":[["shade","shade[]","names.shade","names.pair[]"]],"types":[25,25,25,25]}
+SELECT 'nope'::regtype
+=> {"error":"42704"}
+SELECT 'nope[]'::regtype
+=> {"error":"42704"}
+SELECT 'nope(3)'::regtype
+=> {"error":"42704"}
+SELECT 'names.nope(2)'::regtype
+=> {"error":"42704"}
+SELECT 'shade(3)'::regtype
+=> {"error":"42601"}
+SELECT 'names.pair(3)'::regtype
+=> {"error":"42601"}
+SELECT 'text(3)'::regtype
+=> {"error":"42601"}
+SELECT 'int4(5)'::regtype
+=> {"error":"42601"}
+SELECT 'uuid(3)'::regtype
+=> {"error":"42601"}
+SELECT 'varchar(0)'::regtype
+=> {"error":"22023"}
+SELECT 'varchar(x)'::regtype
+=> {"error":"42601"}
+SELECT 'varchar(5,2)'::regtype
+=> {"error":"42601"}
+SELECT 'numeric(0)'::regtype
+=> {"error":"22023"}
+SELECT 'numeric(2000)'::regtype
+=> {"error":"22023"}
+SELECT 'numeric(5,2000)'::regtype
+=> {"error":"22023"}
+SELECT 'numeric(1,2,3)'::regtype
+=> {"error":"22023"}
+SELECT 'numeric()'::regtype
+=> {"error":"42601"}
+SELECT 'numeric(10'::regtype
+=> {"error":"42601"}
+SELECT 'numeric(10,2) x'::regtype
+=> {"error":"42601"}
+SELECT 'float(0)'::regtype
+=> {"error":"22023"}
+SELECT 'float(54)'::regtype
+=> {"error":"22023"}
+SELECT 'void[]'::regtype
+=> {"error":"42704"}
+SELECT format_type('time (3) with time zone []'::regtype, NULL), format_type('timestamp(3)[]'::regtype, NULL)
+=> {"affected":1,"names":["format_type","format_type"],"rows":[["time with time zone[]","timestamp without time zone[]"]],"types":[25,25]}
+CREATE TYPE inet AS ENUM ('own')
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT 'inet'::regtype::oid::int8, 'public.inet'::regtype::oid::int8 = 869
+=> {"affected":1,"names":["int8","?column?"],"rows":[["869","f"]],"types":[20,16]}
+CREATE TYPE "a(b)" AS ENUM ('x')
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TYPE "a  b" AS ENUM ('x')
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TYPE "a(3)" AS ENUM ('x')
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT format_type('"a(b)"'::regtype, NULL), format_type('"a(b)"[]'::regtype, NULL), format_type(' "a  b" '::regtype, NULL), format_type('"a(3)"'::regtype, NULL)
+=> {"affected":1,"names":["format_type","format_type","format_type","format_type"],"rows":[["\"a(b)\"","\"a(b)\"[]","\"a  b\"","\"a(3)\""]],"types":[25,25,25,25]}
+SELECT '"a(b)"(3)'::regtype
+=> {"error":"42601"}
+SELECT '"a(c)"'::regtype
+=> {"error":"42704"}

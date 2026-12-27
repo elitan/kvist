@@ -19,7 +19,9 @@ use crate::catalog_reader::{
     CatalogReader, RowFilter, count_indexes, index_name, index_names, index_oid,
 };
 use crate::composite::{CompositeSchema, RowField, RowType};
-use crate::deparse::{format_view_sql, quoted_list, regclass_literal, relation_name};
+use crate::deparse::{
+    format_view_sql, has_default, quoted_list, regclass_literal, relation_name, show_types,
+};
 use crate::error::SqlResult;
 use crate::eval::{has_outer_parens, pg_quote_ident};
 use crate::executor::for_each_sequence_name;
@@ -244,6 +246,15 @@ const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 37] = [
     (GEOMETRY_OID, "geometry", -1, "U", 0, 499_001),
     (GEOGRAPHY_OID, "geography", -1, "U", 0, 499_003),
 ];
+
+/// The OID of the built-in type with this name in the catalog, or of its array type.
+pub(crate) fn base_type_oid(name: &str, is_array: bool) -> Option<i64> {
+    let vector = ("vector", VECTOR_OID, VECTOR_ARRAY_OID);
+    let mut types = (BASE_TYPES.iter()).map(|t| (t.1, t.0, t.5)).chain([vector]);
+    let (_, oid, array) = types.find(|t| t.0 == name)?;
+    let oid = if is_array { array } else { oid };
+    (oid != 0).then_some(oid)
+}
 
 /// The position of the enum that a column has as its type. A name without a schema is in `public`.
 fn enum_of_column(c: &ColumnDef, enums: &[EnumSchema]) -> Option<usize> {
@@ -1014,21 +1025,24 @@ pub(crate) fn resolve_constraints(
 /// What `pg_get_expr` gives for the default or the generation expression of a column.
 pub(crate) fn col_default_sql(t: &TableSchema, position: usize) -> Option<String> {
     let c = &t.columns[position];
-    if c.identity.is_some() {
+    if c.identity.is_some() || (c.generated_expr.is_none() && !has_default(c)) {
         return None;
     }
     if c.auto_increment {
         let sequence = SequenceSchema::implicit(t, position).qualified_name();
         return Some(format!("nextval({})", regclass_literal(&sequence)));
     }
-    let mut expr = c
-        .default_expr
-        .as_ref()
-        .or(c.generated_expr.as_ref())?
-        .clone();
+    let expr = c.default_expr.as_ref().or(c.generated_expr.as_ref())?;
+    Some(format_expr_sql(&shown_expr(expr, c)))
+}
+
+/// The default or the generation expression of a column in the form that is shown.
+pub(crate) fn shown_expr(expr: &Expr, c: &ColumnDef) -> Expr {
+    let mut expr = expr.clone();
     // Older versions have stored the names of sequences with a cast.
     for_each_sequence_name(&mut expr, &mut |_| ());
-    Some(format_expr_sql(&expr))
+    show_types(&mut expr, c);
+    expr
 }
 
 /// The last value of a sequence that is part of a commit.
@@ -1971,7 +1985,7 @@ pub(crate) fn resolve_virtual_table(
                             Value::Int64(typmod),
                             Value::Bool(!c.nullable),
                             Value::Bool(
-                                (c.default_expr.is_some() && c.identity.is_none())
+                                (has_default(c) && c.identity.is_none())
                                     || c.generated_expr.is_some()
                                     || c.auto_increment,
                             ),

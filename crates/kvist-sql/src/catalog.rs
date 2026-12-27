@@ -2682,6 +2682,7 @@ pub fn format_expr_sql(expr: &Expr) -> String {
                 Expr::Literal(Value::Text(_) | Value::Null) => {
                     format!("{}::{dt}", format_expr_sql(expr))
                 }
+                Expr::ArrayLiteral(items) if items.is_empty() => format!("ARRAY[]::{dt}"),
                 expr => format!("({})::{dt}", format_expr_sql(expr)),
             }
         }

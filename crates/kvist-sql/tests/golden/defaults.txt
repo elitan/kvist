@@ -1,0 +1,81 @@
+-- How the defaults of columns are shown: constants have a type
+SET timezone = 'UTC'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TYPE mood AS ENUM ('ok', 'bad')
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE SCHEMA app
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TYPE app.kind AS ENUM ('a')
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TYPE pair AS (a int, b text)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE SEQUENCE sq
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE SEQUENCE app.sq
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+-- A string for each type
+CREATE TABLE strings (c00 text DEFAULT 'x', c01 text DEFAULT '', c02 text DEFAULT 'it''s', c03 varchar(5) DEFAULT 'x', c04 mood DEFAULT 'ok', c05 app.kind DEFAULT 'a', c06 pair DEFAULT '(1,x)', c07 bool DEFAULT 't', c08 smallint DEFAULT '7', c09 int DEFAULT '7', c10 int DEFAULT '-7', c11 bigint DEFAULT '7', c12 real DEFAULT '2', c13 float8 DEFAULT '1.5', c14 float8 DEFAULT 'Infinity', c15 numeric DEFAULT '2', c16 numeric DEFAULT '2.50', c17 numeric(10,2) DEFAULT '2', c18 numeric DEFAULT '-2.5', c19 numeric DEFAULT 'NaN', c20 numeric DEFAULT '1e3', c21 oid DEFAULT '5', c22 jsonb DEFAULT '{}', c23 jsonb DEFAULT '{"b":1,"a":2}', c24 uuid DEFAULT 'A0000000-0000-0000-0000-000000000000', c25 bytea DEFAULT '\x01', c26 bytea DEFAULT 'ab', c27 date DEFAULT '2024-1-2', c28 time DEFAULT '10:00', c29 timetz DEFAULT '10:00+00', c30 timestamp DEFAULT '2024-01-02 03:04:05', c31 timestamptz DEFAULT '2024-01-02 03:04:05+02', c32 interval DEFAULT '1 day', c33 interval DEFAULT '24:00', c34 inet DEFAULT '127.0.0.1', c35 cidr DEFAULT '10.0.0.0/8', c36 tsvector DEFAULT 'a b', c37 text[] DEFAULT '{}', c38 text[] DEFAULT '{a, b}', c39 int[] DEFAULT '{1,2}', c40 varchar(5)[] DEFAULT '{a}', c41 mood[] DEFAULT '{ok}', c42 uuid[] DEFAULT '{}', c43 jsonb[] DEFAULT '{}')
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'strings' ORDER BY ordinal_position
+=> {"affected":44,"names":["column_name","column_default"],"rows":[["c00","'x'::text"],["c01","''::text"],["c02","'it''s'::text"],["c03","'x'::character varying"],["c04","'ok'::mood"],["c05","'a'::app.kind"],["c06","'(1,x)'::pair"],["c07","true"],["c08","'7'::smallint"],["c09","7"],["c10","'-7'::integer"],["c11","'7'::bigint"],["c12","'2'::real"],["c13","'1.5'::double precision"],["c14","'Infinity'::double precision"],["c15","'2'::numeric"],["c16","2.50"],["c17","'2'::numeric"],["c18","'-2.5'::numeric"],["c19","'NaN'::numeric"],["c20","'1000'::numeric"],["c21","'5'::oid"],["c22","'{}'::jsonb"],["c23","'{\"a\": 2, \"b\": 1}'::jsonb"],["c24","'a0000000-0000-0000-0000-000000000000'::uuid"],["c25","'\\x01'::bytea"],["c26","'\\x6162'::bytea"],["c27","'2024-01-02'::date"],["c28","'10:00:00'::time without time zone"],["c29","'10:00:00+00'::time with time zone"],["c30","'2024-01-02 03:04:05'::timestamp without time zone"],["c31","'2024-01-02 01:04:05+00'::timestamp with time zone"],["c32","'1 day'::interval"],["c33","'24:00:00'::interval"],["c34","'127.0.0.1'::inet"],["c35","'10.0.0.0/8'::cidr"],["c36","'''a'' ''b'''::tsvector"],["c37","'{}'::text[]"],["c38","'{a,b}'::text[]"],["c39","'{1,2}'::integer[]"],["c40","'{a}'::character varying[]"],["c41","'{ok}'::mood[]"],["c42","'{}'::uuid[]"],["c43","'{}'::jsonb[]"]],"types":[19,1043]}
+-- Numbers
+CREATE TABLE numbers (c00 smallint DEFAULT 1, c01 smallint DEFAULT -1, c02 int DEFAULT 0, c03 int DEFAULT -5, c04 int DEFAULT -2147483648, c05 int DEFAULT (1+2), c06 int DEFAULT - 5 + 2, c07 int DEFAULT 2 * -3, c08 int DEFAULT -(5), c09 int DEFAULT -(-5), c10 bigint DEFAULT 5, c11 bigint DEFAULT -5, c12 bigint DEFAULT 9999999999, c13 bigint DEFAULT -9999999999, c14 bigint DEFAULT -9223372036854775808, c15 numeric DEFAULT 0, c16 numeric(10,2) DEFAULT 1.50, c17 numeric DEFAULT -1.5, c18 numeric DEFAULT -0.0, c19 numeric DEFAULT 99999999999999999999, c20 real DEFAULT 1.5, c21 float8 DEFAULT -1.5, c22 float8 DEFAULT 1e10, c23 int DEFAULT abs(-5), c24 bool DEFAULT true, c25 text DEFAULT 1)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'numbers' ORDER BY ordinal_position
+=> {"affected":26,"names":["column_name","column_default"],"rows":[["c00","1"],["c01","'-1'::integer"],["c02","0"],["c03","'-5'::integer"],["c04","'-2147483648'::integer"],["c05","(1 + 2)"],["c06","('-5'::integer + 2)"],["c07","(2 * '-3'::integer)"],["c08","'-5'::integer"],["c09","5"],["c10","5"],["c11","'-5'::integer"],["c12","'9999999999'::bigint"],["c13","'-9999999999'::bigint"],["c14","'-9223372036854775808'::bigint"],["c15","0"],["c16","1.50"],["c17","'-1.5'::numeric"],["c18","0.0"],["c19","'99999999999999999999'::numeric"],["c20","1.5"],["c21","'-1.5'::numeric"],["c22","'10000000000'::numeric"],["c23","abs('-5'::integer)"],["c24","true"],["c25","1"]],"types":[19,1043]}
+-- Casts
+CREATE TABLE casts (c00 mood DEFAULT 'ok'::mood, c01 text DEFAULT 'x'::text, c02 text DEFAULT 'x'::varchar(5), c03 jsonb DEFAULT '[]'::jsonb, c04 jsonb DEFAULT '{"b":1,"a":2}'::jsonb, c05 bool DEFAULT 't'::bool, c06 int DEFAULT '7'::int, c07 int DEFAULT '-7'::int, c08 int DEFAULT 5::int, c09 int DEFAULT (-5)::int, c10 bigint DEFAULT 5::bigint, c11 bigint DEFAULT (-5)::bigint, c12 numeric DEFAULT 1.5::numeric, c13 date DEFAULT '2024-1-2'::date, c14 date DEFAULT date '2024-01-02', c15 interval DEFAULT interval '1 day', c16 text[] DEFAULT '{}'::text[])
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'casts' ORDER BY ordinal_position
+=> {"affected":17,"names":["column_name","column_default"],"rows":[["c00","'ok'::mood"],["c01","'x'::text"],["c02","'x'::character varying(5)"],["c03","'[]'::jsonb"],["c04","'{\"a\": 2, \"b\": 1}'::jsonb"],["c05","true"],["c06","7"],["c07","'-7'::integer"],["c08","5"],["c09","'-5'::integer"],["c10","(5)::bigint"],["c11","('-5'::integer)::bigint"],["c12","1.5"],["c13","'2024-01-02'::date"],["c14","'2024-01-02'::date"],["c15","'1 day'::interval"],["c16","'{}'::text[]"]],"types":[19,1043]}
+-- Arrays
+CREATE TABLE arrays (c00 text[] DEFAULT ARRAY['a', 'b'], c01 text[] DEFAULT ARRAY['a', NULL], c02 varchar(5)[] DEFAULT ARRAY['a'], c03 text[] DEFAULT ARRAY['a']::text[], c04 text[] DEFAULT ARRAY[]::text[], c05 int[] DEFAULT ARRAY[]::int[], c06 int[] DEFAULT ARRAY[1, -2], c07 int[] DEFAULT ARRAY[1, 2]::int[], c08 int[] DEFAULT ARRAY[ARRAY[1, -2], ARRAY[3, 4]], c09 bigint[] DEFAULT ARRAY[1, 2], c10 numeric[] DEFAULT ARRAY[1.5, -2.5], c11 bool[] DEFAULT ARRAY[true, false], c12 mood[] DEFAULT ARRAY['ok', 'bad']::mood[], c13 mood[] DEFAULT ARRAY['ok'::mood, 'bad'::mood], c14 uuid[] DEFAULT ARRAY['a0000000-0000-0000-0000-000000000000']::uuid[])
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'arrays' ORDER BY ordinal_position
+=> {"affected":15,"names":["column_name","column_default"],"rows":[["c00","ARRAY['a'::text, 'b'::text]"],["c01","ARRAY['a'::text, NULL::text]"],["c02","ARRAY['a'::text]"],["c03","ARRAY['a'::text]"],["c04","ARRAY[]::text[]"],["c05","ARRAY[]::integer[]"],["c06","ARRAY[1, '-2'::integer]"],["c07","ARRAY[1, 2]"],["c08","ARRAY[ARRAY[1, '-2'::integer], ARRAY[3, 4]]"],["c09","ARRAY[1, 2]"],["c10","ARRAY[1.5, '-2.5'::numeric]"],["c11","ARRAY[true, false]"],["c12","ARRAY['ok'::mood, 'bad'::mood]"],["c13","ARRAY['ok'::mood, 'bad'::mood]"],["c14","ARRAY['a0000000-0000-0000-0000-000000000000'::uuid]"]],"types":[19,1043]}
+-- Calls
+CREATE TABLE calls (c00 timestamptz DEFAULT now(), c01 date DEFAULT CURRENT_DATE, c02 text DEFAULT current_user, c03 uuid DEFAULT gen_random_uuid(), c04 int DEFAULT nextval('sq'), c05 int DEFAULT nextval('app.sq'::regclass), c06 jsonb DEFAULT jsonb_build_object(), c07 text DEFAULT md5(random()::text), c08 timestamptz DEFAULT (now() + interval '1 day'), c09 bool DEFAULT (1 < 2 AND NOT false), c10 timestamp DEFAULT LOCALTIMESTAMP)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'calls' ORDER BY ordinal_position
+=> {"affected":11,"names":["column_name","column_default"],"rows":[["c00","now()"],["c01","CURRENT_DATE"],["c02","CURRENT_USER"],["c03","gen_random_uuid()"],["c04","nextval('sq'::regclass)"],["c05","nextval('app.sq'::regclass)"],["c06","jsonb_build_object()"],["c07","md5((random())::text)"],["c08","(now() + '1 day'::interval)"],["c09","((1 < 2) AND (NOT false))"],["c10","LOCALTIMESTAMP"]],"types":[19,1043]}
+-- NULL is no default, but for a type with a length
+CREATE TABLE nulls (c00 int DEFAULT NULL, c01 text DEFAULT NULL::text, c02 varchar(5) DEFAULT NULL, c03 numeric(10,2) DEFAULT NULL, c04 mood DEFAULT NULL)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'nulls' ORDER BY ordinal_position
+=> {"affected":5,"names":["column_name","column_default"],"rows":[["c00",null],["c01",null],["c02","NULL::character varying"],["c03","NULL::numeric"],["c04",null]],"types":[19,1043]}
+SELECT attname, atthasdef FROM pg_attribute WHERE attrelid = 'nulls'::regclass AND attnum > 0 ORDER BY attnum
+=> {"affected":5,"names":["attname","atthasdef"],"rows":[["c00","f"],["c01","f"],["c02","t"],["c03","t"],["c04","f"]],"types":[19,16]}
+-- The same with ALTER TABLE, and in pg_attrdef
+CREATE TABLE later (a mood, b int, c text DEFAULT 'x', d int GENERATED ALWAYS AS (-1) STORED)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE later ALTER a SET DEFAULT 'bad', ALTER b SET DEFAULT -1, ALTER c SET DEFAULT NULL
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE later ADD e jsonb NOT NULL DEFAULT '{}'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT adnum, pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'later'::regclass ORDER BY adnum
+=> {"affected":4,"names":["adnum","pg_get_expr"],"rows":[["1","'bad'::mood"],["2","'-1'::integer"],["4","'-1'::integer"],["5","'{}'::jsonb"]],"types":[21,25]}
+INSERT INTO later DEFAULT VALUES
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT a::text, b, c, d, e FROM later
+=> {"affected":1,"names":["a","b","c","d","e"],"rows":[["bad","-1",null,"-1","{}"]],"types":[25,23,25,23,3802]}
+-- Times are shown in the time zone of the session that looks, not of the one that wrote them
+SET timezone = 'America/New_York'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE times (a timestamptz DEFAULT '2026-07-01 12:00', b timestamptz DEFAULT '2026-01-01 12:00+02', c timestamptz DEFAULT '2026-07-01 12:00'::timestamptz, d timestamptz[] DEFAULT '{2026-07-01 12:00}', e timestamptz[] DEFAULT ARRAY['2026-07-01 12:00']::timestamptz[], f timetz DEFAULT '12:00+03', g timestamp DEFAULT '2026-07-01 12:00', h timestamp[] DEFAULT '{2026-07-01 12:00}', i date DEFAULT '2026-07-01', j date[] DEFAULT '{2026-7-1}', k time DEFAULT '12:00', l timestamptz DEFAULT 'infinity', m timestamptz DEFAULT '2026-07-01 12:00'::timestamptz + interval '1 day')
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'times' ORDER BY ordinal_position
+=> {"affected":13,"names":["column_name","column_default"],"rows":[["a","'2026-07-01 12:00:00-04'::timestamp with time zone"],["b","'2026-01-01 05:00:00-05'::timestamp with time zone"],["c","'2026-07-01 12:00:00-04'::timestamp with time zone"],["d","'{\"2026-07-01 12:00:00-04\"}'::timestamp with time zone[]"],["e","ARRAY['2026-07-01 12:00:00-04'::timestamp with time zone]"],["f","'12:00:00+03'::time with time zone"],["g","'2026-07-01 12:00:00'::timestamp without time zone"],["h","'{\"2026-07-01 12:00:00\"}'::timestamp without time zone[]"],["i","'2026-07-01'::date"],["j","'{2026-07-01}'::date[]"],["k","'12:00:00'::time without time zone"],["l","'infinity'::timestamp with time zone"],["m","('2026-07-01 12:00:00-04'::timestamp with time zone + '1 day'::interval)"]],"types":[19,1043]}
+SET timezone = 'Asia/Kolkata'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'times' ORDER BY ordinal_position
+=> {"affected":13,"names":["column_name","column_default"],"rows":[["a","'2026-07-01 21:30:00+05:30'::timestamp with time zone"],["b","'2026-01-01 15:30:00+05:30'::timestamp with time zone"],["c","'2026-07-01 21:30:00+05:30'::timestamp with time zone"],["d","'{\"2026-07-01 21:30:00+05:30\"}'::timestamp with time zone[]"],["e","ARRAY['2026-07-01 21:30:00+05:30'::timestamp with time zone]"],["f","'12:00:00+03'::time with time zone"],["g","'2026-07-01 12:00:00'::timestamp without time zone"],["h","'{\"2026-07-01 12:00:00\"}'::timestamp without time zone[]"],["i","'2026-07-01'::date"],["j","'{2026-07-01}'::date[]"],["k","'12:00:00'::time without time zone"],["l","'infinity'::timestamp with time zone"],["m","('2026-07-01 21:30:00+05:30'::timestamp with time zone + '1 day'::interval)"]],"types":[19,1043]}
+SELECT adnum, pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'times'::regclass AND adnum < 4 ORDER BY adnum
+=> {"affected":3,"names":["adnum","pg_get_expr"],"rows":[["1","'2026-07-01 21:30:00+05:30'::timestamp with time zone"],["2","'2026-01-01 15:30:00+05:30'::timestamp with time zone"],["3","'2026-07-01 21:30:00+05:30'::timestamp with time zone"]],"types":[21,25]}
+INSERT INTO times DEFAULT VALUES
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT a::text, b::text, c::text, d::text, e::text, f, g, h, i, j, k, l, m::text FROM times
+=> {"affected":1,"names":["a","b","c","d","e","f","g","h","i","j","k","l","m"],"rows":[["2026-07-01 21:30:00+05:30","2026-01-01 15:30:00+05:30","2026-07-01 21:30:00+05:30","{\"2026-07-01 21:30:00+05:30\"}","{\"2026-07-01 21:30:00+05:30\"}","12:00:00+03","2026-07-01 12:00:00","{\"2026-07-01 12:00:00\"}","2026-07-01","{2026-07-01}","12:00:00","infinity","2026-07-02 21:30:00+05:30"]],"types":[25,25,25,25,25,1266,1114,1115,1082,1182,1083,1184,25]}
+SET timezone = 'UTC'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'times' ORDER BY ordinal_position
+=> {"affected":13,"names":["column_name","column_default"],"rows":[["a","'2026-07-01 16:00:00+00'::timestamp with time zone"],["b","'2026-01-01 10:00:00+00'::timestamp with time zone"],["c","'2026-07-01 16:00:00+00'::timestamp with time zone"],["d","'{\"2026-07-01 16:00:00+00\"}'::timestamp with time zone[]"],["e","ARRAY['2026-07-01 16:00:00+00'::timestamp with time zone]"],["f","'12:00:00+03'::time with time zone"],["g","'2026-07-01 12:00:00'::timestamp without time zone"],["h","'{\"2026-07-01 12:00:00\"}'::timestamp without time zone[]"],["i","'2026-07-01'::date"],["j","'{2026-07-01}'::date[]"],["k","'12:00:00'::time without time zone"],["l","'infinity'::timestamp with time zone"],["m","('2026-07-01 16:00:00+00'::timestamp with time zone + '1 day'::interval)"]],"types":[19,1043]}
