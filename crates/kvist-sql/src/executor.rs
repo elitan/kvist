@@ -117,6 +117,7 @@ use describe::{series_name, settle_types, unnest_names, values_types};
 pub(crate) use enums::enum_call_argument;
 use enums::{EnumType, label_position};
 pub use fast::{CompiledFor, PkUpdate, RowLockWait};
+use first_table::and;
 pub(crate) use functions::definition as function_definition;
 use functions::{FunctionsCache, Notices};
 use joins::{
@@ -3396,6 +3397,28 @@ impl Session {
         }
     }
 
+    /// The keys of all rows of `table` that can meet `condition`.
+    fn primary_key_range(
+        &self,
+        (qual, table): (&str, &TableSchema),
+        condition: Option<&Expr>,
+        params: &[Value],
+    ) -> SqlResult<EncodedRange> {
+        // If a bound is no valid key, reading all rows tells what is wrong, if there are any.
+        if let Some(condition) = condition
+            && let Some(plan) = plan_primary_key_range(table, Some(qual), condition)
+            && let ScanPlan::IndexRangeScan { low, high, .. } = &plan
+            && let env = RowEnv::empty(params, &self.branch)
+            && let Ok(keys) = index_range(table, None, low, high, &env)
+            && !self.with_scan_view(|view| has_odd_entries(view, &keys, ROW_PREFIX_LEN))?
+        {
+            return Ok(keys);
+        }
+        let start = row_prefix(table.id);
+        let end = next_prefix(&start);
+        Ok((Some(start), end))
+    }
+
     /// Fold over all rows of a table the running statement sees, on several cores. Returns the
     /// accumulators in key order. Reads the same as `scan_table_factor`. Columns that are not in
     /// `columns` may be left out of the rows, `None` reads all of them.
@@ -6542,6 +6565,7 @@ impl Session {
 
         // Compile every WHERE conjunct that references ONLY this table's columns!
         let mut local_preds: Vec<CompiledExpr> = Vec::new();
+        let mut condition: Option<Expr> = None;
         for (ci, expr) in conjuncts.iter().enumerate() {
             if used_conjuncts[ci] || compile_expr(expr, &col_bindings, params).is_none() {
                 continue;
@@ -6550,6 +6574,7 @@ impl Session {
             if let Some(compiled) = compile_expr(&expr, &col_bindings, params) {
                 local_preds.push(compiled);
                 used_conjuncts[ci] = true;
+                condition = and(condition, expr.into_owned());
             }
         }
 
@@ -6583,8 +6608,9 @@ impl Session {
             let max_col = pred_mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
             let pred_mask_ref = &pred_mask;
             let preds_ref = &local_preds;
-            let chunks = self.fold_table(
-                schema,
+            let range = self.primary_key_range((qual, schema), condition.as_ref(), params)?;
+            let chunks = self.fold_key_range(
+                range,
                 columns.as_ref(),
                 || {
                     let scratch = row_not_loaded(schema.id, num_cols);

@@ -97,7 +97,7 @@ impl Session {
                 }
                 if matches!(
                     plan,
-                    None | Some((ScanPlan::IndexRangeScan { index: Some(_), .. }, _))
+                    None | Some((ScanPlan::IndexRangeScan { index: Some(_), .. }, false))
                 ) {
                     condition = None;
                 }
@@ -156,7 +156,7 @@ impl Session {
             let plan = plan_table_scan(&planning, table, Some(qual), condition, &[], None)?;
             let finds_few_rows = match &plan {
                 ScanPlan::PkLookup { .. } | ScanPlan::KeyLookup(_) => true,
-                ScanPlan::IndexScan { .. } => {
+                ScanPlan::IndexScan { .. } | ScanPlan::IndexRangeScan { .. } => {
                     estimate_cost(&planning, table, &plan, false)? <= max_lookup_cost
                 }
                 _ => false,

@@ -559,9 +559,9 @@ fn relational_queries_read_only_the_rows_they_need() {
     }
 }
 
-/// In a transaction. A range may be most of the table, which is slower to read through an index.
+/// In a transaction. A wide range is slower to read through an index.
 #[test]
-fn joins_read_the_first_table_by_key_but_not_by_range() {
+fn joins_read_the_first_table_by_key_or_by_a_narrow_range() {
     let st = orders(100);
     let mut s = sess(&st);
     for (filter, scanned) in [
@@ -569,7 +569,8 @@ fn joins_read_the_first_table_by_key_but_not_by_range() {
         ("o.c_id = 57", false),
         ("o.c_id IN (57, 58)", false),
         ("o.id < 9", false),
-        ("o.c_id < 59", true),
+        ("o.c_id < 59", false),
+        ("o.c_id > 59", true),
         ("o.v = 0", true),
     ] {
         for join in ["JOIN", "LEFT JOIN"] {
@@ -580,6 +581,68 @@ fn joins_read_the_first_table_by_key_but_not_by_range() {
                 scanned,
                 "{sql}: {scans:?}"
             );
+        }
+    }
+}
+
+/// Neither the first table nor a joined one is read whole if a condition gives a range of its keys.
+#[test]
+fn joined_tables_are_read_by_range() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE l (id INT PRIMARY KEY, t TEXT, r_id INT);
+         CREATE TABLE r (id INT PRIMARY KEY, t TEXT, u TEXT, at TIMESTAMPTZ, pad TEXT);
+         INSERT INTO l SELECT i, 't' || i * 10, i * 10 FROM generate_series(1, 200) i;
+         INSERT INTO r SELECT i, 't' || i, 't' || i, now() - i * interval '1 hour', repeat('x', 60)
+             FROM generate_series(1, 20000) i;
+         CREATE INDEX r_t ON r (t); CREATE INDEX r_at ON r (at)",
+    );
+    let visited = || st.stats().cache_hits + st.stats().cache_misses;
+    let before = visited();
+    run(&mut s, "SELECT count(pad) FROM r");
+    let all = visited() - before;
+    let week = "r.at > now() - interval '7 days'";
+    for begin in [
+        "",
+        "BEGIN; UPDATE r SET pad = 'y' WHERE id = 20",
+        "BEGIN ISOLATION LEVEL SERIALIZABLE",
+    ] {
+        run(&mut s, begin);
+        for (from, want) in [
+            // The column of the join has an index.
+            ("l JOIN r ON r.t = l.t WHERE r.id <= 100", 10),
+            ("l JOIN r ON r.t = l.t WHERE r.id <= 1000", 100),
+            ("l JOIN r ON r.t = l.t AND r.id <= 100", 10),
+            (
+                "l LEFT JOIN r ON r.t = l.t AND r.id <= 100 WHERE r.id > 0",
+                10,
+            ),
+            ("l, r WHERE r.t = l.t AND r.id BETWEEN 11 AND 100", 9),
+            ("l JOIN r ON r.t = l.t WHERE r.id <= 19000 AND l.id < 9", 8),
+            // It has none.
+            ("l JOIN r ON r.u = l.t WHERE r.id <= 100", 10),
+            (
+                "l JOIN r ON r.u = l.t WHERE r.id > 100 AND r.id <= 1000",
+                90,
+            ),
+            // The range is on another index.
+            (&*format!("l JOIN r ON r.t = l.t WHERE {week}"), 16),
+            (&*format!("l JOIN r ON r.u = l.t WHERE {week}"), 16),
+            (&*format!("r JOIN l ON r.u = l.t WHERE {week}"), 16),
+            // The first table.
+            ("r JOIN l ON r.t = l.t WHERE r.id <= 1000", 100),
+            ("r JOIN l ON r.t = l.t WHERE r.id < 0", 0),
+        ] {
+            let sql = format!("SELECT count(*), count(r.pad) FROM {from}");
+            let before = visited();
+            assert_eq!(q(&mut s, &sql), format!("{want}|{want}"), "{begin}: {sql}");
+            let read = visited() - before;
+            assert!(read < all / 2, "{begin}: {sql}: {read} of {all} pages");
+        }
+        if !begin.is_empty() {
+            run(&mut s, "ROLLBACK");
         }
     }
 }
