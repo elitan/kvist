@@ -343,9 +343,9 @@ enum Need {
 }
 
 /// Each checkpoint writes the whole history again. The commits before the next one must create this
-/// many times as many pages, so that this is only 3 % of what gets written. So recovery takes
+/// many times as many pages, so that this is only 5 % of what gets written. So recovery takes
 /// longer with a long history, but commits don't.
-const PAGES_PER_META_PAGE: u64 = 30;
+const PAGES_PER_META_PAGE: u64 = 20;
 
 impl WriteState {
     fn pages_in_use(&self) -> u64 {
