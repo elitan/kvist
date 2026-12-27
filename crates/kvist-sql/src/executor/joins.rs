@@ -643,7 +643,7 @@ mod tests {
         s.store().commit(batch).unwrap();
     }
 
-    /// A `NUMERIC` of the first versions is a `FLOAT8` now, but later ones stored numerics in it.
+    /// Some versions made a `NUMERIC` of the first one a `FLOAT8`, but others stored numerics in it.
     #[test]
     fn a_column_of_floats_and_numerics_is_looked_up() {
         let mut s = session();
