@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use super::levels::for_each_column;
 use super::ordered_join::ReadBudget;
-use super::select::{column_of, for_each_child_mut};
-use super::{OuterReads, OuterRow, ScanMode, contains_volatile};
-use crate::ast::{BinaryOp, Expr, Join, JoinType, SelectStmt};
+use super::select::{column_of, for_each_child, for_each_child_mut};
+use super::{CteMap, OuterReads, OuterRow, ScanMode, Session, contains_volatile, is_lateral};
+use crate::ast::{BinaryOp, Expr, Join, JoinType, Query, SelectStmt, TableFactor};
 use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
 use crate::error::SqlResult;
 use crate::interrupt::Interrupt;
@@ -201,6 +201,113 @@ pub(super) struct EarlyWhere<'a> {
     pub keeps_order: bool,
     /// What reading the other tables may cost, if this is only a try. See [`super::ordered_join::FirstRows`].
     pub budget: Option<&'a ReadBudget>,
+}
+
+/// The tables of a `FROM` list, with those of `(b JOIN c ON ..)` in place of the group.
+pub(super) fn tables_with_groups<'a>(
+    from: &'a [TableFactor],
+    joins: &'a [Join],
+) -> Vec<&'a TableFactor> {
+    let factors = from.iter().chain(joins.iter().map(|j| &j.right));
+    (factors.flat_map(|f| match f.as_joins() {
+        Some((from, joins)) => tables_with_groups(from, joins),
+        None => vec![f],
+    }))
+    .collect()
+}
+
+impl Session {
+    /// `a, b JOIN c ON ..` for `a, (b JOIN c ON ..)`, which is faster. Only if no `ON` in the
+    /// parentheses has a name that `a` has as well: there it means something else.
+    pub(super) fn open_groups<'s>(
+        &self,
+        sel: &'s SelectStmt,
+        ctes: &CteMap,
+    ) -> Cow<'s, SelectStmt> {
+        let mut sel = Cow::Borrowed(sel);
+        let mut i = 0;
+        while let Some(join) = sel.joins.get(i) {
+            if let (JoinType::Cross, Some(([first], own))) = (join.join_type, join.right.as_joins())
+                && self.can_open(&sel, i, (first, own), ctes)
+            {
+                let first = Join {
+                    right: first.clone(),
+                    ..join.clone()
+                };
+                let own: Vec<Join> = std::iter::once(first).chain(own.iter().cloned()).collect();
+                sel.to_mut().joins.splice(i..=i, own);
+            }
+            i += 1;
+        }
+        sel
+    }
+
+    /// Do the joins `own` of a group in place of the join `i` mean the same without parentheses?
+    fn can_open(
+        &self,
+        sel: &SelectStmt,
+        i: usize,
+        (first, own): (&TableFactor, &[Join]),
+        ctes: &CteMap,
+    ) -> bool {
+        let is_plain = |j: &Join| {
+            matches!(
+                j.join_type,
+                JoinType::Inner | JoinType::Left | JoinType::Cross
+            ) && !j.has_using()
+                && !is_lateral(&j.right)
+        };
+        if is_lateral(first) || !own.iter().all(is_plain) {
+            return false;
+        }
+        let mut names = Vec::new();
+        for on in own.iter().filter_map(|j| j.on.as_ref()) {
+            for_each_column(on, &mut |table, name| {
+                names.push((table.map(str::to_string), name.to_string()));
+            });
+            let mut subqueries = Vec::new();
+            add_subqueries(on, &mut subqueries);
+            for q in subqueries {
+                let Some(outer) = self.outer_names(q, ctes) else {
+                    return false;
+                };
+                names.extend(outer);
+            }
+        }
+        let Some(before) = self.columns_of_tables(&sel.from, &sel.joins[..i], ctes) else {
+            return false;
+        };
+        // Without an alias, a function has its own name in PostgreSQL. A subquery has none.
+        let tables = tables_with_groups(&sel.from, &sel.joins[..i]);
+        let functions = tables.iter().filter_map(|t| match t {
+            TableFactor::GenerateSeries { alias: None, .. } => Some("generate_series"),
+            TableFactor::Unnest { alias: None, .. } => Some("unnest"),
+            _ => None,
+        });
+        let functions: Vec<&str> = functions.collect();
+        !names.iter().any(|(table, name)| {
+            // A name without a table can also be that of a table, for its row.
+            let of = table.as_ref().unwrap_or(name);
+            let is_plain = table.is_none();
+            (is_plain && name.eq_ignore_ascii_case("ctid"))
+                || functions.iter().any(|f| f.eq_ignore_ascii_case(of))
+                || before.iter().any(|(t, column)| {
+                    t.as_ref().is_some_and(|t| t.eq_ignore_ascii_case(of))
+                        || (is_plain && column.eq_ignore_ascii_case(name))
+                })
+        })
+    }
+}
+
+/// The outermost subqueries in `expr`.
+fn add_subqueries<'e>(expr: &'e Expr, found: &mut Vec<&'e Query>) {
+    if let Expr::Subquery(q)
+    | Expr::Exists { subquery: q, .. }
+    | Expr::InSubquery { subquery: q, .. } = expr
+    {
+        found.push(q);
+    }
+    for_each_child(expr, &mut |e| add_subqueries(e, found));
 }
 
 /// Does the condition `on` of the join with the table at `place` name one that comes later? `ON` does not
@@ -495,10 +602,11 @@ mod tests {
 
     use super::*;
     use crate::Session;
-    use crate::ast::JoinType;
+    use crate::ast::{JoinType, SetExpr, Statement};
     use crate::catalog::{encode_row_key, load_table};
     use crate::key_filter::{KeyColumn, KeyFilter};
     use crate::numeric::PgNumeric;
+    use crate::parser::parse_one;
     use crate::types::{DataType, encode_row};
     use crate::typing::comparable;
     use crate::vectorized::{joined_row, vectorized_hash_join_multi};
@@ -517,6 +625,103 @@ mod tests {
         MOST_ROWS.set(0);
         let res = s.execute_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         (res.last().unwrap().rows[0][0].to_string(), MOST_ROWS.get())
+    }
+
+    /// Only what an `ON` could take for something else stays a group, which reads whole tables.
+    #[test]
+    fn joins_after_a_comma_are_opened_if_that_is_the_same() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE a (id INT, x INT); CREATE TABLE b (id INT, y INT);
+             CREATE TABLE c (id INT, z INT); CREATE VIEW v AS SELECT id, x FROM a;
+             CREATE FUNCTION two(n INT) RETURNS TABLE (p INT, q INT) LANGUAGE sql AS 'SELECT n, n'",
+        )
+        .unwrap();
+        for (from, joins) in [
+            ("a, b JOIN c ON y = z", 2),
+            ("v, b LEFT JOIN c ON y = z AND nope = 1", 2),
+            ("a, (b JOIN c ON b.id = c.id)", 2),
+            ("a, b JOIN c ON y = z, b d JOIN c e ON y = d.id", 3),
+            ("pg_class t, pg_index i JOIN pg_type ON indexrelid = 1", 2),
+            ("pg_class t, pg_index i JOIN pg_type ON relname = 'a'", 1),
+            ("a, b JOIN c ON y = x", 1),
+            ("v, b JOIN c ON y = x", 1),
+            ("a, b JOIN c ON y = id", 1),
+            ("a, b JOIN c ON a IS NULL", 1),
+            ("a, b JOIN c ON y = ctid", 1),
+            ("a, b JOIN c USING (id)", 1),
+            ("a, b NATURAL JOIN c", 1),
+            ("a, b JOIN c ON y = z NATURAL JOIN c e", 1),
+            ("a NATURAL JOIN c d, b JOIN c ON y = d.z", 2),
+            ("(SELECT x FROM a), b JOIN c ON y = z", 2),
+            ("(SELECT x FROM a), b JOIN c ON y = x", 1),
+            ("(SELECT a.x FROM a), b JOIN c ON y = a.x", 2),
+            ("a, (b JOIN c ON b.id = a.id)", 1),
+            ("a JOIN c d USING (id), b JOIN c ON y = d.id", 2),
+            ("a JOIN b d USING (id), b JOIN c ON b.y = z", 3),
+            ("generate_series(1, 2), b JOIN c ON y = z", 2),
+            ("generate_series(1, 2), b JOIN c ON y = generate_series", 1),
+            (
+                "generate_series(1, 2), b JOIN c ON y = generate_series.n",
+                1,
+            ),
+            ("(VALUES (1)), b JOIN c ON y = z", 2),
+            ("(VALUES (1)), b JOIN c ON y = column1", 1),
+            ("unnest(ARRAY[1]), b JOIN c ON y = z", 2),
+            ("unnest(ARRAY[1]), b JOIN c ON y = unnest", 1),
+            (
+                "unnest(ARRAY[1]) WITH ORDINALITY, b JOIN c ON y = unnest.z",
+                1,
+            ),
+            ("json_each('{}'), b JOIN c ON y = z", 2),
+            ("json_each('{}'), b JOIN c ON y = value", 1),
+            ("json_each('{}'), b JOIN c ON y = json_each.z", 1),
+            ("two(1), b JOIN c ON y = z", 2),
+            ("two(1), b JOIN c ON y = q", 1),
+            ("two(1), b JOIN c ON y = two.z", 1),
+            ("generate_series(1, 2) g, b JOIN c ON y = z", 2),
+            ("generate_series(1, 2) y, b JOIN c ON y = z", 1),
+            (
+                "unnest(ARRAY[1]) WITH ORDINALITY u (p, q), b JOIN c ON y = z",
+                2,
+            ),
+            (
+                "unnest(ARRAY[1]) WITH ORDINALITY u (p, y), b JOIN c ON y = z",
+                1,
+            ),
+            ("(SELECT id + 1 AS n FROM a) s, b JOIN c ON y = z", 2),
+            ("(SELECT id + 1 AS z FROM a) s, b JOIN c ON y = z", 1),
+            // Names of a subquery's own tables are not those of others.
+            ("a, b JOIN c ON y = z AND z < (SELECT max(x) FROM a)", 2),
+            (
+                "a, b JOIN c ON y = z AND EXISTS (SELECT 1 FROM a WHERE a.x = y)",
+                2,
+            ),
+            ("a, b JOIN c ON y = z AND b.id IN (SELECT id FROM a)", 2),
+            (
+                "a, (b JOIN c ON b.id = c.id AND y < (SELECT max(id) FROM a))",
+                2,
+            ),
+            (
+                "a, b JOIN c ON y = z AND EXISTS (SELECT 1 FROM b WHERE y = x)",
+                1,
+            ),
+            (
+                "a, b JOIN c ON y = z AND EXISTS (SELECT 1 FROM b WHERE y = a.x)",
+                1,
+            ),
+            ("a, (b JOIN c ON y = z AND (SELECT (SELECT x)) = 1)", 1),
+        ] {
+            let sql = format!("SELECT 1 FROM {from}");
+            let Statement::Query(query) = parse_one(&sql).unwrap() else {
+                panic!("{sql}");
+            };
+            let SetExpr::Select(sel) = &query.body else {
+                panic!("{sql}");
+            };
+            let opened = s.open_groups(sel, &CteMap::new());
+            assert_eq!(opened.joins.len(), joins, "{sql}");
+        }
     }
 
     #[test]

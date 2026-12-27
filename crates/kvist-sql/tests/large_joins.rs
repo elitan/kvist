@@ -187,6 +187,9 @@ fn the_rows_are_the_same_as_at_once() {
         "big b JOIN small s ON s.k = t.w JOIN tags t ON t.tag = b.tag",
         "big b LEFT JOIN small s ON s.id = b.small_id AND w = 1 JOIN tags t ON t.tag = b.tag",
         "big b RIGHT JOIN small s ON s.id = b.small_id",
+        // Names without a table after a comma
+        "tags t, big b JOIN small s ON s.id = small_id AND n = 3",
+        "tags t, big b LEFT JOIN small s ON s.id = small_id AND w = 1",
     ];
     let conditions = [
         "true",
@@ -344,12 +347,20 @@ fn which_joins_run_in_parts() {
     let st = store();
     let mut s = sess(&st);
     run(&mut s, LARGE);
+    run(
+        &mut s,
+        "CREATE TABLE nums (num INT PRIMARY KEY); INSERT INTO nums SELECT generate_series(0, 999)",
+    );
     let on = "events e JOIN users u ON u.id = e.user_id";
     for (rest, want) in [
         (on, true),
         ("users u JOIN events e ON u.id = e.user_id", true),
         ("events e, users u WHERE u.id = e.user_id", true),
         ("events e LEFT JOIN users u ON u.id = e.user_id", true),
+        (
+            "nums, events e JOIN users u ON u.id = user_id WHERE num = user_id",
+            true,
+        ),
         ("events e JOIN users u ON u.code = e.code", true),
         (
             "events e JOIN users u ON u.id = e.user_id ORDER BY e.id DESC",

@@ -312,17 +312,20 @@ struct Equal {
 }
 
 /// Can `query` be a join that is read in parts, from what it looks like?
-pub(super) fn may_stream_join(sel: &SelectStmt) -> bool {
+pub(super) fn may_stream_join(from: &[TableFactor], joins: &[Join]) -> bool {
     let is_table = |t: &TableFactor| matches!(t, TableFactor::Table { as_of: None, .. });
     let is_plain = |j: &Join| {
         matches!(
             j.join_type,
             JoinType::Inner | JoinType::Left | JoinType::Cross
         ) && !j.has_using()
-            && is_table(&j.right)
+            // Most groups after a comma can be opened, see `open_groups`.
+            && (is_table(&j.right)
+                || j.join_type == JoinType::Cross
+                    && (j.right.as_joins()).is_some_and(|(from, joins)| may_stream_join(from, joins)))
             && j.on.as_ref().is_none_or(only_needs_row)
     };
-    sel.from.len() == 1 && is_table(&sel.from[0]) && sel.joins.iter().all(is_plain)
+    from.len() == 1 && is_table(&from[0]) && joins.iter().all(is_plain)
 }
 
 /// Are all columns of `expr` in `names`? An `ON` cannot use those of a later table.
@@ -378,24 +381,29 @@ impl Session {
         let SetExpr::Select(sel) = &query.body else {
             return Ok(None);
         };
-        if self.needs_ctid.get() || !may_stream_join(sel) {
-            return Ok(None);
-        }
-        // This is before all other work, which a join of a few rows would notice.
-        if self.finds_one_row(sel)? {
+        if self.needs_ctid.get() || !may_stream_join(&sel.from, &sel.joins) {
             return Ok(None);
         }
         let ctes = CteMap::new();
+        let opened = self.open_groups(sel, &ctes);
+        // This is before all other work, which a join of a few rows would notice.
+        if self.finds_one_row(&opened)? {
+            return Ok(None);
+        }
         let (limit, skip) = self.limit_and_offset(query, params, &ctes)?;
         if limit.is_some_and(|l| l.saturating_add(skip) < stream::FEW_ROWS) {
             return Ok(None);
         }
         // The usual way runs these joins as well. With an inner join, it may start with another table.
-        let reduced = self.reduce_outer_joins(sel, &ctes).map(|sel| Query {
+        let changed = (self.reduce_outer_joins(&opened, &ctes)).or(match opened {
+            Cow::Owned(sel) => Some(Box::new(sel)),
+            Cow::Borrowed(_) => None,
+        });
+        let changed = changed.map(|sel| Query {
             body: SetExpr::Select(sel),
             ..query.clone()
         });
-        let query = reduced.as_ref().unwrap_or(query);
+        let query = changed.as_ref().unwrap_or(query);
         let SetExpr::Select(sel) = &query.body else {
             return Ok(None);
         };

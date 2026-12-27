@@ -1242,3 +1242,114 @@ fn left_joins_with_a_filter_notice_new_rows() {
         );
     }
 }
+
+/// A column without a table in `ON` is not one of a table before the comma either.
+#[test]
+fn on_does_not_see_columns_of_tables_before_a_comma() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT PRIMARY KEY, x INT); CREATE TABLE b (id INT PRIMARY KEY, y INT);
+         CREATE TABLE c (id INT PRIMARY KEY, z INT);
+         CREATE TABLE d (id INT PRIMARY KEY, x INT, z INT, arr INT[]);
+         INSERT INTO a VALUES (1, 1), (2, 2), (3, 3); INSERT INTO b VALUES (1, 1), (2, 2);
+         INSERT INTO c VALUES (1, 1), (2, 2), (3, 3);
+         INSERT INTO d VALUES (1, 7, 2, '{1,2}'), (2, 8, 1, '{2}'), (3, 9, 2, '{}');
+         CREATE VIEW v AS SELECT id, x FROM d",
+    );
+    // As in PostgreSQL 18, here and below.
+    let on = "b JOIN c ON c.id = b.id AND x = 2";
+    for (from, want) in [
+        (format!("d, {on} WHERE d.id = 1"), "1|0;2|2;3|0"),
+        (
+            "d, b JOIN c ON c.id = x WHERE d.id = 1".into(),
+            "1|2;2|2;3|2",
+        ),
+        (
+            "d, b LEFT JOIN c ON c.id = b.id AND x = 2 WHERE d.id = 1 AND c.id IS NULL".into(),
+            "1|2;2|0;3|2",
+        ),
+        (
+            "d, b JOIN c ON c.id = b.id AND z = 2 WHERE d.id = 1".into(),
+            "1|1;2|1;3|1",
+        ),
+        (format!("v, {on} WHERE v.id = 1"), "1|0;2|2;3|0"),
+        (format!("(SELECT 7 AS x) q, {on}"), "1|0;2|2;3|0"),
+        (format!("generate_series(7, 7) x, {on}"), "1|0;2|2;3|0"),
+        (format!("d JOIN b e ON e.id = d.id, {on}"), "1|0;2|4;3|0"),
+        (
+            "b, d, c JOIN b e ON e.id = c.id AND x = 2 WHERE b.id = 1".into(),
+            "1|0;2|6;3|0",
+        ),
+    ] {
+        let sql = format!("SELECT a.id, (SELECT count(*) FROM {from}) FROM a ORDER BY 1");
+        assert_eq!(q(&mut s, &sql), want, "{sql}");
+    }
+    for (sql, want) in [
+        (
+            format!("SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM d, {on})"),
+            "2",
+        ),
+        (
+            format!(
+                "SELECT a.id, (WITH w AS (SELECT 7 AS x) SELECT count(*) FROM w, {on}) FROM a ORDER BY 1"
+            ),
+            "1|0;2|2;3|0",
+        ),
+        (
+            "SELECT * FROM a, b JOIN c ON c.id = b.id AND y = 2 ORDER BY 1".into(),
+            "1|1|2|2|2|2;2|2|2|2|2|2;3|3|2|2|2|2",
+        ),
+        ("SELECT count(*) FROM d, b JOIN c ON y = z".into(), "6"),
+        (
+            "SELECT count(*) FROM a, d JOIN b ON d IS NOT NULL AND b.id = d.id".into(),
+            "6",
+        ),
+        // Those can use the tables before the comma.
+        (
+            "SELECT count(*) FROM d, b JOIN LATERAL (SELECT d.x AS q) l ON q = 7".into(),
+            "2",
+        ),
+        (
+            "SELECT count(*) FROM d, b JOIN LATERAL unnest(d.arr) u ON u = y".into(),
+            "3",
+        ),
+        (
+            "SELECT count(*) FROM d, unnest(d.arr) u JOIN b ON y = u".into(),
+            "3",
+        ),
+    ] {
+        assert_eq!(q(&mut s, &sql), want, "{sql}");
+    }
+    for (from, want) in [
+        ("d, b JOIN c ON c.id = b.id AND x = 7", "42703"),
+        ("d, b JOIN c ON d IS NOT NULL", "42703"),
+        ("a, b JOIN c ON nope = 1", "42703"),
+        ("d CROSS JOIN b JOIN c ON c.id = b.id AND z = 7", "42702"),
+    ] {
+        assert_eq!(
+            code(&mut s, &format!("SELECT 1 FROM {from}")),
+            want,
+            "{from}"
+        );
+    }
+    let crossed = "SELECT c.id FROM d CROSS JOIN b JOIN c ON c.id = b.id AND x = 7 ORDER BY 1";
+    assert_eq!(q(&mut s, crossed), "1;2");
+    // Views of older versions keep `d, b JOIN c` like this. They have the same rows as before.
+    store_views(&st, &[("old", crossed)]);
+    assert_eq!(q(&mut sess(&st), "SELECT count(*) FROM old"), "2");
+    // New ones keep what they mean.
+    run(
+        &mut s,
+        "CREATE VIEW new AS SELECT b.id FROM d, b JOIN c ON y = c.id WHERE d.id = 1",
+    );
+    assert_eq!(q(&mut s, "SELECT count(*) FROM new"), "2");
+    assert_eq!(
+        code(
+            &mut s,
+            "CREATE VIEW bad AS SELECT b.id FROM d, b JOIN c ON x = c.id"
+        ),
+        "42703"
+    );
+}

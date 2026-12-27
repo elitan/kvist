@@ -5358,7 +5358,20 @@ impl Parser {
                 matches!(j.join_type, JoinType::Right | JoinType::Full)
                     || j.has_using()
                     || j.on.as_ref().is_some_and(names_table_before)
-            });
+            }) || {
+                // Which table has a column without one is only known later. See `Session::open_groups`.
+                let mut is_bare = false;
+                for on in own.iter().filter_map(|j| j.on.as_ref()) {
+                    for_each_column(on, &mut |name, _| is_bare |= name.is_none());
+                }
+                // These may use the tables before the comma.
+                let is_call = |t: &TableFactor| match t {
+                    TableFactor::Subquery { lateral, .. } => *lateral,
+                    TableFactor::Table { .. } => false,
+                    _ => true,
+                };
+                is_bare && !is_call(&table) && !own.iter().any(|j| is_call(&j.right))
+            };
             let (right, rest) = match is_group {
                 true => {
                     imply_lateral(&table, &mut own);

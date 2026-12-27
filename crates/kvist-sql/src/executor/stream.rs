@@ -725,7 +725,7 @@ impl Session {
         let only_tables = query.with.is_empty()
             && match sel.joins.is_empty() {
                 true => matches!(&sel.from[..], [TableFactor::Table { .. }]),
-                false => may_stream_join(sel),
+                false => may_stream_join(&sel.from, &sel.joins),
             };
         // These need all rows before the first one comes out.
         let needs_all = sel.distinct

@@ -5784,7 +5784,7 @@ impl Session {
         // Qualifier, schema, and key columns of every table to lock.
         let mut tables: Vec<(String, Arc<TableSchema>, Vec<String>)> = Vec::new();
         let of = &locking.of_tables;
-        for tf in sel.from.iter().chain(sel.joins.iter().map(|j| &j.right)) {
+        for tf in joins::tables_with_groups(&sel.from, &sel.joins) {
             let qual = match tf {
                 TableFactor::Table { name, alias, .. } => alias.as_ref().or(Some(name)),
                 TableFactor::Subquery { alias, .. }
@@ -6196,6 +6196,7 @@ impl Session {
             }
             SetExpr::Select(sel) => {
                 let context = (order_by, limit_hint, offer);
+                let sel = &*self.open_groups(sel, ctes);
                 if let Some(done) = self.exec_inner_joins(body, sel, params, ctes, context) {
                     return done;
                 }

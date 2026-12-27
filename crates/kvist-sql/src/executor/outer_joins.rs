@@ -135,6 +135,9 @@ impl Session {
         ctes: &CteMap,
     ) -> Option<Box<SelectStmt>> {
         let is_outer = |t| matches!(t, JoinType::Left | JoinType::Right | JoinType::Full);
+        // Those in a group after a comma count as well.
+        let opened = self.open_groups(sel, ctes);
+        let sel = &*opened;
         if !sel.joins.iter().any(|j| is_outer(j.join_type)) || self.as_written.get() {
             return None;
         }

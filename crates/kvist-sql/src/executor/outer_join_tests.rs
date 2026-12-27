@@ -211,6 +211,8 @@ fn joins_that_change_and_those_that_stay() {
             "I",
         ),
         ("a, b LEFT JOIN c ON c.b_id = b.id WHERE c.z = a.x", "CI"),
+        // `a` has no columns with these names, see `open_groups`.
+        ("a, b LEFT JOIN c ON z = y WHERE c.v = a.x", "CI"),
         // A merged column is that of the left table.
         ("a LEFT JOIN b USING (id) WHERE id = 1", "L"),
         ("a LEFT JOIN b USING (id) WHERE b.id = 1", "I"),
@@ -462,6 +464,20 @@ fn a_filter_on_the_joined_table_leaves_few_rows_to_read() {
                  WHERE u.email = p.email) l WHERE p.id = 5",
             10,
             24,
+        ),
+        // Without the name of a table after a comma
+        (
+            "SELECT p.id, o.id FROM users p, orders o LEFT JOIN items i ON order_id = o.id
+             WHERE i.id = 7 AND p.id = o.user_id",
+            1,
+            6,
+        ),
+        (
+            "SELECT g.id, (SELECT max(o.id) FROM users p, orders o
+                 LEFT JOIN items i ON order_id = o.id WHERE i.id = g.id AND p.id = o.user_id)
+             FROM users g WHERE g.id = 7",
+            1,
+            7,
         ),
     ] {
         let expected = sorted(as_written(&mut s, sql).unwrap());

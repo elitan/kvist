@@ -86,6 +86,8 @@ pub(super) struct Needs {
 #[derive(Default)]
 struct Problems {
     first: Option<SqlError>,
+    /// The columns that were not found.
+    names: Vec<(Option<String>, String)>,
     /// The columns of some table are not known, so a missing name says nothing.
     unsure: bool,
 }
@@ -1077,6 +1079,10 @@ impl Describer<'_> {
             if let Some(scopes) = &self.scopes {
                 scopes.explain(&problem, expr);
             }
+            for_each_column(expr, &mut |table, name| {
+                let name = (table.map(str::to_string), name.to_string());
+                self.problems.borrow_mut().names.push(name);
+            });
             self.report(problem);
         }
         if let Expr::Subquery(q)
@@ -2039,6 +2045,36 @@ impl Session {
         describer.scopes = Some(Rc::clone(&scopes));
         visit(&describer);
         scopes.add_to(error)
+    }
+
+    /// The columns of these tables, with the names of the tables, if all of them are known.
+    pub(super) fn columns_of_tables(
+        &self,
+        from: &[TableFactor],
+        joins: &[Join],
+        ctes: &CteMap,
+    ) -> Option<Vec<(Option<String>, String)>> {
+        let mut describer = Describer::new(self, Some(ctes));
+        describer.check_catalog = true;
+        let (names, _) = describer.from(from, joins, None);
+        (!describer.is_unsure()).then_some(names)
+    }
+
+    /// The columns that a query needs from around it, with their tables if it names them. `None` if
+    /// the columns of some table are not known.
+    pub(super) fn outer_names(
+        &self,
+        q: &Query,
+        ctes: &CteMap,
+    ) -> Option<Vec<(Option<String>, String)>> {
+        let params = self.param_types.clone();
+        let mut describer = Describer::new(self, Some(ctes));
+        describer.outer = Arc::default();
+        describer.params = &params;
+        describer.check_catalog = true;
+        describer.visit_query(q, None, &[]);
+        let problems = describer.problems.take();
+        (!problems.unsure).then_some(problems.names)
     }
 
     /// What a query needs from around it, found by looking up its names without anything there.
