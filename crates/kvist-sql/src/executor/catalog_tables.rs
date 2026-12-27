@@ -56,7 +56,8 @@ enum Gain {
 impl Session {
     /// The decoded catalog for one statement.
     ///
-    /// What is small stays for the next one, unless reads are tracked: that has to see each of them.
+    /// What is small stays for the next one and for other sessions, unless reads are tracked: that
+    /// has to see each of them.
     pub(super) fn new_catalog(&self, version: Option<u64>) -> Arc<CatalogLookup> {
         let is_tracked = self.is_tracking_reads()
             || (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
@@ -69,7 +70,7 @@ impl Session {
         let directory = match &*kept {
             Some((v, directory)) if *v == version => Arc::clone(directory),
             _ => {
-                let directory = Arc::<Directory>::default();
+                let directory = Directory::shared(version, &self.db_prefix);
                 *kept = Some((version, Arc::clone(&directory)));
                 directory
             }

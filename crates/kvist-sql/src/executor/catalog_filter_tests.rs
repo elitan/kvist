@@ -591,3 +591,52 @@ fn a_condition_on_a_table_of_the_same_name_leaves_out_nothing() {
     );
     assert_eq!(of_x, all);
 }
+
+#[test]
+fn sessions_share_the_directory_of_a_version() {
+    let st = store();
+    let mut a = Session::new(st.clone(), "main");
+    let mut b = Session::new(st.clone(), "main");
+    a.execute_sql("CREATE TABLE t (id INT)").unwrap();
+    let look = |s: &mut Session| {
+        let res = s.execute_sql("SELECT count(*) FROM pg_class WHERE relkind = 'r'");
+        let kept = s.directory.borrow();
+        let directory = kept.as_ref().map(|(_, d)| Arc::clone(d));
+        (res.unwrap()[0].rows[0][0].clone(), directory)
+    };
+    let (one, two) = (look(&mut a), look(&mut b));
+    assert!(Arc::ptr_eq(&one.1.unwrap(), two.1.as_ref().unwrap()));
+    assert_eq!((one.0, two.0), (Value::Int64(1), Value::Int64(1)));
+
+    // Another database and another branch have their own.
+    a.execute_sql("CREATE DATABASE second").unwrap();
+    let kept = look(&mut a).1.unwrap();
+    let mut second = Session::new_for_database(st.clone(), "main", "second");
+    let (tables, other) = look(&mut second);
+    assert_eq!(tables, Value::Int64(0));
+    assert!(!Arc::ptr_eq(&kept, &other.unwrap()));
+    st.create_branch("other", "main").unwrap();
+    let mut branch = Session::new(st, "other");
+    branch.execute_sql("CREATE TABLE u (id INT)").unwrap();
+    assert_eq!(look(&mut branch).0, Value::Int64(2));
+    assert_eq!(look(&mut a).0, Value::Int64(1));
+
+    // Changes that are not committed are not for others, and a transaction keeps its version.
+    b.execute_sql("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 FROM pg_class")
+        .unwrap();
+    a.execute_sql("BEGIN; CREATE TABLE v (id INT)").unwrap();
+    assert_eq!(look(&mut a).0, Value::Int64(2));
+    assert_eq!(look(&mut b).0, Value::Int64(1));
+    a.execute_sql("COMMIT").unwrap();
+    assert_eq!(look(&mut a).0, Value::Int64(2));
+    assert_eq!(look(&mut b).0, Value::Int64(1));
+    b.execute_sql("COMMIT").unwrap();
+    assert_eq!(look(&mut b).0, Value::Int64(2));
+
+    // It is freed with the last session.
+    let last = Arc::downgrade(&look(&mut a).1.unwrap());
+    drop(a);
+    assert!(last.upgrade().is_some());
+    drop(b);
+    assert!(last.upgrade().is_none());
+}

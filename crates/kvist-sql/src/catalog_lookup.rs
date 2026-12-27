@@ -1,7 +1,7 @@
 //! Catalog lookups by oid or name for SQL functions that run once per row.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 
 use crate::ast::ColumnDef;
 use crate::catalog::{
@@ -32,7 +32,7 @@ pub(crate) struct CatalogLookup {
 }
 
 /// The part of [`CatalogLookup`] that is small enough to keep for as long as the catalog does not
-/// change.
+/// change. See [`Directory::shared`].
 #[derive(Default)]
 pub(crate) struct Directory {
     heads: OnceLock<Heads>,
@@ -81,7 +81,28 @@ fn get_or_load<T>(cell: &OnceLock<T>, load: impl FnOnce() -> SqlResult<T>) -> Sq
     Ok(cell.get_or_init(|| v))
 }
 
+/// The directories in use, by catalog version and database prefix.
+type Shared = HashMap<(u64, Vec<u8>), Weak<Directory>>;
+
+static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(Mutex::default);
+
 impl Directory {
+    /// The one of all sessions that see this version of a database. It is gone with the last one.
+    ///
+    /// No two branches or stores have the same version. Each part is still loaded by the first
+    /// session that needs it, without a lock.
+    pub(crate) fn shared(version: u64, db_prefix: &[u8]) -> Arc<Self> {
+        let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (version, db_prefix.to_vec());
+        if let Some(directory) = shared.get(&key).and_then(Weak::upgrade) {
+            return directory;
+        }
+        shared.retain(|_, directory| directory.strong_count() > 0);
+        let directory = Arc::default();
+        shared.insert(key, Arc::downgrade(&directory));
+        directory
+    }
+
     /// How many tables there are, if they were read.
     pub(crate) fn known_tables(&self) -> usize {
         self.heads.get().map_or(0, |h| h.tables.len())
