@@ -36,7 +36,7 @@ use crate::multimodal::{
     trigram_keys,
 };
 use crate::numeric::PgNumeric;
-use crate::old_keys::{OddKeys, is_other_type, odd_entries, odd_keys};
+use crate::old_keys::{OddKeys, is_other_type, may_be_left_over, odd_entries, odd_keys};
 use crate::parser::{VARIADIC_ARG, argument_value, base_name, call, parse_sql};
 use crate::planner::{
     BoundExpr, ExplainTables, Planning, ScanPlan, extract_col_for_scan, format_explain_query,
@@ -9511,23 +9511,35 @@ pub(crate) fn scan_table_candidates(
     )
 }
 
-/// The rows of index entries. Those in `odd` can be for the same rows: older versions left the
-/// entries of `-0.0` where they were.
+/// The rows of index entries. Those in `odd` can be for the same rows, see
+/// [`IndexSchema::may_repeat_rows`]. `may_repeat` tells if `hits` can too.
 fn read_entries(
     view: &dyn KvView,
     rows: &RowDecoder,
     columns: usize,
     hits: Vec<(Vec<u8>, Vec<u8>)>,
     odd: Vec<(Vec<u8>, Vec<u8>)>,
+    may_repeat: bool,
     interrupt: &Interrupt,
 ) -> SqlResult<Vec<(Vec<u8>, Vec<Value>)>> {
+    // Rows that may have two entries. Only those are remembered.
+    let mut left_over = HashSet::new();
+    for (entry, _) in hits.iter().filter(|_| may_repeat) {
+        interrupt.tick()?;
+        let rk = index_entry_row_key(entry, columns)?;
+        if may_be_left_over(entry, rk) {
+            left_over.insert(rk.to_vec());
+        }
+    }
+    for (entry, _) in &odd {
+        left_over.insert(index_entry_row_key(entry, columns)?.to_vec());
+    }
     let mut seen = HashSet::new();
-    let has_odd = !odd.is_empty();
     let mut out = Vec::with_capacity(hits.len());
     for (entry, _) in hits.into_iter().chain(odd) {
         interrupt.tick()?;
         let rk = index_entry_row_key(&entry, columns)?.to_vec();
-        if has_odd && !seen.insert(rk.clone()) {
+        if left_over.contains(&rk) && !seen.insert(rk.clone()) {
             continue;
         }
         if let Some(raw) = view.kv_get(&rk)? {
@@ -9597,7 +9609,8 @@ fn run_table_scan(
             let pref = encode_index_lookup_prefix(schema.id, index_id, &[val]);
             let odd = odd_keys(view, &pref, INDEX_PREFIX_LEN)?;
             let hits = view.kv_scan_prefix(&pref)?;
-            read_entries(view, &rows, idx.key_len(), hits, odd, interrupt)
+            let may_repeat = idx.may_repeat_rows(schema, 1);
+            read_entries(view, &rows, idx.key_len(), hits, odd, may_repeat, interrupt)
         }
         ScanPlan::IndexRangeScan {
             index,
@@ -9621,7 +9634,7 @@ fn run_table_scan(
             let limit = limit_pushdown.filter(|_| odd.is_empty());
             let hits = view.kv_range_limit(start_key.as_deref(), end_key.as_deref(), limit)?;
             if index.is_some() {
-                return read_entries(view, &rows, 1, hits, odd, interrupt);
+                return read_entries(view, &rows, 1, hits, odd, false, interrupt);
             }
             let was_read = |k: &Vec<u8>| {
                 start_key.as_ref().is_none_or(|s| k >= s) && end_key.as_ref().is_none_or(|e| k < e)

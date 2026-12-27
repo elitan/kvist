@@ -12,7 +12,7 @@ use crate::catalog::*;
 use crate::commit::{ChildRef, Effects};
 use crate::error::{SqlError, SqlResult, describe_key};
 use crate::interrupt::Interrupt;
-use crate::old_keys::{OddKeys, common_key, is_other_type};
+use crate::old_keys::{OddKeys, common_key, is_other_type, may_be_left_over};
 use crate::types::Value;
 
 /// Child tables larger than this many looked-up keys are scanned once instead.
@@ -353,29 +353,32 @@ fn referencing_rows<V>(
         if let Some(prefixes) = prefixes {
             let mut odd = OddKeys::default();
             let mut odd_entries = Vec::new();
+            // Rows that may have two entries. Only those are remembered.
+            let mut left_over = HashSet::new();
             for (enc, prefix) in prefixes {
                 for (k, v) in view.kv_scan_prefix(&prefix)? {
                     interrupt.tick()?;
                     let row = row_of(view, child, (&k, &v))?;
-                    out.extend(row.map(|(rk, row)| (rk, row, enc.clone())));
+                    let Some((rk, row)) = row else { continue };
+                    if may_be_left_over(&k, &rk) {
+                        left_over.insert(rk.clone());
+                    }
+                    out.push((rk, row, enc.clone()));
                 }
                 odd_entries.extend(odd.next_to(view, &prefix, values_start(&prefix))?);
             }
-            if odd_entries.is_empty() {
-                return Ok(out);
-            }
-            let mut seen: HashSet<Vec<u8>> = out.iter().map(|(rk, ..)| rk.clone()).collect();
             for (k, v) in odd_entries {
                 interrupt.tick()?;
                 let Some((rk, row)) = row_of(view, child, (&k, &v))? else {
                     continue;
                 };
-                if let Some(enc) = referenced.find(&row)
-                    && seen.insert(rk.clone())
-                {
+                if let Some(enc) = referenced.find(&row) {
+                    left_over.insert(rk.clone());
                     out.push((rk, row, enc));
                 }
             }
+            let mut seen = HashSet::new();
+            out.retain(|(rk, ..)| !left_over.contains(rk) || seen.insert(rk.clone()));
             return Ok(out);
         }
     }

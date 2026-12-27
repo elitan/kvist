@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use kvist_store::next_prefix;
 
-use crate::catalog::KvView;
+use crate::catalog::{INDEX_PREFIX_LEN, KvView};
 use crate::error::{SqlError, SqlResult};
 use crate::interval::PgInterval;
 use crate::numeric::PgNumeric;
@@ -20,6 +20,8 @@ use crate::types::{DataType, Value, encode_sort_key, sort_key_value_len};
 /// What `encode_sort_key` starts with.
 pub(crate) const FLOAT: u8 = 0x03;
 pub(crate) const TEXT: u8 = 0x04;
+/// Arrays, rows, and all types without a tag of their own.
+const OTHER: u8 = 0x09;
 pub(crate) const NUMERIC: u8 = 0x0A;
 pub(crate) const INTERVAL: u8 = 0x0B;
 const NULL: u8 = 0xFF;
@@ -58,6 +60,31 @@ pub(crate) fn odd_ranges(before: &[u8], tag: u8) -> Vec<KeyRange> {
         }
         _ => Vec::new(),
     }
+}
+
+/// Can the row of this index entry have other values now? `row_key` is the end of the entry. When a
+/// `-0.0` was replaced, older versions left its entry behind.
+pub(crate) fn may_be_left_over(entry: &[u8], row_key: &[u8]) -> bool {
+    let is_odd = |bits: u64| {
+        let [low, high] = ODD_NANS;
+        let mut ranges = [NEGATIVE_ZERO, low, high].into_iter();
+        bits > NAN || ranges.any(|(from, to)| (from..to).contains(&bits))
+    };
+    let values = entry.len() - row_key.len();
+    let mut key = entry.get(INDEX_PREFIX_LEN..values).unwrap_or_default();
+    while let Some(&tag) = key.first() {
+        let Some((value, rest)) = sort_key_value_len(key).and_then(|n| key.split_at_checked(n))
+        else {
+            return true;
+        };
+        match (tag, value[1..].try_into()) {
+            (FLOAT, Ok(bits)) if is_odd(u64::from_be_bytes(bits)) => return true,
+            // The floats of arrays and rows are not easy to see.
+            (OTHER, _) => return true,
+            _ => key = rest,
+        }
+    }
+    false
 }
 
 /// All entries in the [`odd_ranges`].
@@ -353,6 +380,31 @@ mod tests {
         let mut key = Vec::new();
         encode_sort_key(std::slice::from_ref(v), &mut key);
         key
+    }
+
+    #[test]
+    fn entries_with_a_negative_zero_may_be_left_over() {
+        let odd = |values: &[Vec<u8>]| {
+            let entry = [&[0; INDEX_PREFIX_LEN][..], &values.concat(), b"row"].concat();
+            may_be_left_over(&entry, b"row")
+        };
+        let int = sort_key(Value::Int64(3));
+        let text = sort_key(Value::Text("\u{3}\u{7f}".into()));
+        for f in [0.0, 1.5, -1.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert!(!odd(&[
+                int.clone(),
+                text.clone(),
+                sort_key(Value::Float64(f))
+            ]));
+        }
+        for bits in [0x7FFF_FFFF_FFFF_FFFF, 0, 0xFFF0_0000_0000_0001, NAN + 1] {
+            assert!(odd(&[int.clone(), float_key(bits)]));
+            assert!(odd(&[text.clone(), float_key(bits), int.clone()]));
+        }
+        assert!(odd(&[
+            int,
+            sort_key(Value::Array(vec![Value::Float64(0.0)]))
+        ]));
     }
 
     #[test]
