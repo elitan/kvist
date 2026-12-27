@@ -688,6 +688,7 @@ fn drops_decode_the_views_once_or_twice() {
             .unwrap();
     }
     for (sql, times) in [
+        ("DROP TABLE IF EXISTS nothing, app.nothing", 0),
         ("DROP TABLE p1", 1),
         ("DROP TABLE p2 CASCADE", 1),
         ("DROP TABLE s1", 2),

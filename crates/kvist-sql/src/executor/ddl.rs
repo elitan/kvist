@@ -520,6 +520,10 @@ impl Session {
                 Err(e) => return Err(e),
             }
         }
+        // Looking for what depends on nothing would read the whole catalog.
+        if dropped.is_empty() {
+            return Ok(QueryResult::empty("DROP TABLE"));
+        }
         let list: Vec<&str> = dropped.iter().map(|t| t.name.as_str()).collect();
         let mut wb =
             WriteBatch::new(&self.branch).with_message(format!("DROP TABLE {}", list.join(", ")));

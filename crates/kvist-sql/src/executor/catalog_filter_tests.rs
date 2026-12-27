@@ -602,6 +602,25 @@ fn queries_about_one_table_decode_no_others() {
     }
 }
 
+/// A condition on one object counts for more than one on its kind, wherever the tables are in `FROM`.
+#[test]
+fn foreign_keys_of_one_table_are_found_from_its_name() {
+    let mut s = Session::new(store(), "main");
+    let mut sql = String::from("BEGIN; CREATE TABLE p (id INT PRIMARY KEY);");
+    for i in 0..60 {
+        sql += &format!("CREATE TABLE t{i} (id INT REFERENCES p, n INT CHECK (n > {i}));");
+    }
+    s.execute_sql(&(sql + "COMMIT")).unwrap();
+    for sql in [
+        "SELECT t2.oid::regclass::text, a1.attname, a2.attname FROM pg_constraint c JOIN pg_class t1 ON c.conrelid = t1.oid JOIN pg_class t2 ON c.confrelid = t2.oid JOIN pg_attribute a1 ON a1.attnum = c.conkey[1] AND a1.attrelid = t1.oid JOIN pg_attribute a2 ON a2.attnum = c.confkey[1] AND a2.attrelid = t2.oid JOIN pg_namespace t3 ON c.connamespace = t3.oid WHERE c.contype = 'f' AND t1.relname = 't7' AND t3.nspname = ANY (current_schemas(false))",
+        "SELECT conname, pg_get_constraintdef(c.oid) FROM pg_constraint c JOIN pg_class t ON c.conrelid = t.oid WHERE c.contype = 'c' AND t.relname = 't7'",
+        "SELECT a.attname FROM pg_attribute a JOIN pg_class t ON a.attrelid = t.oid WHERE a.attname = 'n' AND 't7' = t.relname",
+    ] {
+        let n = decoded(&mut s, sql);
+        assert!(n <= 3, "{n} tables decoded: {sql}");
+    }
+}
+
 #[test]
 fn a_condition_that_fails_is_reported() {
     let mut s = Session::new(store(), "main");
