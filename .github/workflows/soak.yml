@@ -1,0 +1,105 @@
+name: Nightly Soak
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: 'Number of deterministic seeds per soak suite'
+        required: false
+        default: '25'
+        type: string
+
+concurrency:
+  group: soak-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Release codegen with debug assertions and overflow checks enabled via [profile.soak].
+  CARGO_PROFILE_SOAK_DEBUG: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: soak
+
+      - name: Compute deterministic soak seeds
+        id: seeds
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+          INPUT_SEEDS: ${{ inputs.seeds }}
+        run: |
+          set -euo pipefail
+          seeds="${INPUT_SEEDS:-25}"
+          if ! [[ "$seeds" =~ ^[1-9][0-9]*$ ]]; then
+            echo "invalid seeds input: $seeds" >&2
+            exit 1
+          fi
+          offset=$(( RUN_NUMBER * seeds ))
+          fuzz_end=$(( offset + seeds ))
+          {
+            echo "count=$seeds"
+            echo "offset=$offset"
+            echo "fuzz_range=${offset}..${fuzz_end}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Soak run #$RUN_NUMBER: seeds=$seeds offset=$offset fuzz_range=${offset}..${fuzz_end}"
+
+      - name: Run kvist-store DST, crash chaos, and corruption soak
+        env:
+          SEED_COUNT: ${{ steps.seeds.outputs.count }}
+          SEED_OFFSET: ${{ steps.seeds.outputs.offset }}
+        run: |
+          set -euo pipefail
+          echo "Replay DST: cargo test --profile soak -p kvist-store --lib dst_crash_and_torn_write_fuzz_suite"
+          cargo test --profile soak -p kvist-store --lib dst_crash_and_torn_write_fuzz_suite
+          echo "Replay crash_chaos: KVIST_CHAOS_SEED=$SEED_OFFSET KVIST_CHAOS_SEEDS=$SEED_COUNT cargo test --profile soak -p kvist-store --test crash_chaos"
+          KVIST_CHAOS_SEED="$SEED_OFFSET" KVIST_CHAOS_SEEDS="$SEED_COUNT" \
+            cargo test --profile soak -p kvist-store --test crash_chaos
+          echo "Replay corruption: KVIST_FUZZ_SEED=$SEED_OFFSET KVIST_FUZZ_SEEDS=$SEED_COUNT cargo test --profile soak -p kvist-store --test corruption"
+          KVIST_FUZZ_SEED="$SEED_OFFSET" KVIST_FUZZ_SEEDS="$SEED_COUNT" \
+            cargo test --profile soak -p kvist-store --test corruption
+
+      - name: Run kvist-db Elle SQL crash DST soak
+        env:
+          SEED_COUNT: ${{ steps.seeds.outputs.count }}
+          SEED_OFFSET: ${{ steps.seeds.outputs.offset }}
+        run: |
+          set -euo pipefail
+          echo "Replay elle_sql_dst: KVIST_ELLE_SEED=$SEED_OFFSET KVIST_ELLE_SEEDS=$SEED_COUNT cargo test --profile soak -p kvist-db --test elle_sql_dst"
+          KVIST_ELLE_SEED="$SEED_OFFSET" KVIST_ELLE_SEEDS="$SEED_COUNT" \
+            cargo test --profile soak -p kvist-db --test elle_sql_dst
+
+      - name: Run kvist-db concurrency chaos soak
+        env:
+          SEED_COUNT: ${{ steps.seeds.outputs.count }}
+          SEED_OFFSET: ${{ steps.seeds.outputs.offset }}
+        run: |
+          set -euo pipefail
+          echo "Replay concurrency_chaos: KVIST_CHAOS_SEED=$SEED_OFFSET KVIST_CHAOS_SEEDS=$SEED_COUNT cargo test --profile soak -p kvist-db --test concurrency_chaos"
+          KVIST_CHAOS_SEED="$SEED_OFFSET" KVIST_CHAOS_SEEDS="$SEED_COUNT" \
+            cargo test --profile soak -p kvist-db --test concurrency_chaos
+
+      - name: Run kvist-db pg_fuzz internal index, branch, and restart soak
+        env:
+          FUZZ_RANGE: ${{ steps.seeds.outputs.fuzz_range }}
+        run: |
+          set -euo pipefail
+          echo "Replay pg_fuzz: KVIST_FUZZ_SEEDS=$FUZZ_RANGE cargo test --profile soak -p kvist-db --test pg_fuzz look_for_differences -- --ignored --nocapture"
+          KVIST_FUZZ_SEEDS="$FUZZ_RANGE" \
+            cargo test --profile soak -p kvist-db --test pg_fuzz look_for_differences -- --ignored --nocapture
