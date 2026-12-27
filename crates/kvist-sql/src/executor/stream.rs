@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::describe::{columns_of, settle_types};
 use super::ordered::{
-    IndexWalk, has_odd_keys, is_float, is_sortable, plan_index_walk, tag_with_odd_keys,
+    IndexWalk, has_odd_keys, is_float, is_sortable_column, plan_index_walk, tag_with_odd_keys,
 };
 use super::select::star_columns;
 use super::*;
@@ -306,6 +306,10 @@ fn has_certain_type(expr: &Expr) -> bool {
 
 /// Built-in functions that only look at their arguments, or at the time that is pinned for the
 /// statement. A test runs each of them with all types of [`is_plain_type`].
+pub fn is_pure_stream_function(name: &str) -> bool {
+    is_pure_function(name)
+}
+
 fn is_pure_function(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -489,10 +493,11 @@ fn key_order(table: &TableSchema, alias: Option<&str>, order_by: &[OrderByExpr])
             // All rows differ in the columns before.
             continue;
         };
-        let data_type = &table.columns[c].data_type;
+        let col = &table.columns[c];
+        let data_type = &col.data_type;
         // Older versions wrote other keys for `-0.0` than for `0.0`.
         // Odd keys of a later column can be behind any value of those before it.
-        let in_key_order = is_sortable(data_type)
+        let in_key_order = is_sortable_column(col)
             && !is_float(data_type)
             && (i == 0 || tag_with_odd_keys(data_type).is_none());
         if table.col_index(name) != Some(c) || ob.asc != first.asc || !in_key_order {

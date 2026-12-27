@@ -39,7 +39,7 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
 });
 
 /// Whether `name`, which has no schema, is a function that needs no catalog.
-pub(crate) fn is_builtin(name: &str) -> bool {
+pub fn is_builtin(name: &str) -> bool {
     let known = |name: &str| {
         NAMES.contains(name)
             || name.starts_with("__kvist_")
@@ -67,11 +67,26 @@ pub(crate) fn is_volatile_builtin(name: &str) -> bool {
             | "uuidv7"
             | "gen_uuid_v7"
             | "clock_timestamp"
+            | "timeofday"
             | "gen_random_bytes"
             | "set_limit"
+            | "set_config"
             | "nextval"
             | "setval"
+            | "currval"
+            | "lastval"
+            | "txid_current"
+            | "pg_current_xact_id"
             | "pg_sleep"
+            | "pg_advisory_lock"
+            | "pg_advisory_xact_lock"
+            | "pg_try_advisory_lock"
+            | "pg_try_advisory_xact_lock"
+            | "pg_advisory_unlock"
+            | "pg_advisory_unlock_all"
+            | "kvist_register_read_set"
+            | "kvist_unregister_read_set"
+            | "kvist_unregister_read_sets_by_prefix"
     )
 }
 
