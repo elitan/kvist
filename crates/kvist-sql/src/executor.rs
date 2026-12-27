@@ -107,6 +107,7 @@ mod srf;
 mod stream;
 mod subquery;
 mod table_locks;
+mod topk;
 mod trigger_ddl;
 mod triggers;
 mod view_binding;
@@ -5764,7 +5765,6 @@ impl Session {
         ctes: &CteMap,
         offer: Option<&Offer>,
     ) -> SqlResult<QueryResult> {
-        let outer = self.outer();
         self.interrupt.check()?;
         if let Some((query, calls)) = functions::take_late_calls(query) {
             let result = self.exec_query_body(&query, params, ctes, None)?;
@@ -5800,40 +5800,22 @@ impl Session {
         };
 
         if !plan.sort.is_empty() {
-            let names: Vec<(Option<String>, String)> =
-                cols.iter().map(|c| (None, c.name.clone())).collect();
-            let types: Vec<DataType> = cols.iter().map(|c| c.data_type.clone()).collect();
-            let mut keyed = Vec::with_capacity(rows.len());
-            for row in rows {
-                self.interrupt.tick()?;
-                let env = RowEnv {
-                    col_names: &names,
-                    values: &row,
-                    types: &types,
-                    params,
-                    active_branch: &self.branch,
-                    outer: &outer,
-                };
-                let mut keys = Vec::with_capacity(plan.sort.len());
-                for (i, (key, ob)) in plan.sort.iter().zip(&query.order_by).enumerate() {
-                    let value = match key_column(key) {
-                        Some(i) => row.get(i).cloned().unwrap_or(Value::Null),
-                        None => self.eval_expr_full(&ob.expr, &env, ctes)?,
-                    };
-                    keys.push(match enum_keys.get(i) {
-                        Some(Some(ty)) => label_position(ty, &value),
-                        _ => value,
-                    });
-                }
-                keyed.push((keys, row));
-            }
-            keyed.sort_by(|(a, _), (b, _)| {
-                (query.order_by.iter().enumerate())
-                    .map(|(i, ob)| compare_order_values(&a[i], &b[i], ob.asc, ob.nulls_first))
-                    .find(|c| c.is_ne())
-                    .unwrap_or(Ordering::Equal)
-            });
-            rows = keyed.into_iter().map(|(_, row)| row).collect();
+            let bound = plan
+                .distinct_on
+                .is_empty()
+                .then_some(lim_val.map(|lim| (lim, off_val)))
+                .flatten();
+            rows = self.sort_query_rows(
+                rows,
+                &cols,
+                &plan.sort,
+                &query.order_by,
+                &enum_keys,
+                width,
+                bound,
+                params,
+                ctes,
+            )?;
         }
 
         if !plan.distinct_on.is_empty() {
@@ -7747,6 +7729,8 @@ impl Session {
                 self.scan_table(
                     &scoped_view,
                     time_snap.as_ref(),
+                    tracking_snap.is_some(),
+                    as_of.is_some(),
                     &tbl,
                     &qual,
                     alias,
@@ -7780,6 +7764,8 @@ impl Session {
         &self,
         view: &dyn KvView,
         snapshot: Option<&Arc<ReadSnapshot>>,
+        track_standalone: bool,
+        is_as_of: bool,
         tbl: &TableSchema,
         qual: &str,
         alias: Option<&str>,
@@ -7937,28 +7923,63 @@ impl Session {
                     Some((plan, keys)) => (plan.clone(), Some(keys)),
                     None => (base, wc),
                 };
-                let rows = run_table_scan(
-                    base,
-                    row_view,
-                    tbl,
-                    alias,
-                    wc,
-                    order_by,
-                    params,
-                    &self.branch,
-                    &self.interrupt,
-                    &mut was_full_scan,
-                )?;
-                self.count_read(view, tbl.id, (!was_full_scan).then_some(rows.len()))?;
-                // Outer values that only take part in WHERE are looked up when it runs. Here those
-                // count that may decide what to read from the index.
-                let own = || plan(where_clause, own_order_by).map(|own| format!("{own:?}"));
-                if was_full_scan || bound_plan.is_some_and(|b| own().is_ok_and(|own| own == b)) {
-                    reads.not_used();
+                let streamed = match limit {
+                    Some(cap) if mode == ScanMode::Any && !order_by.is_empty() => {
+                        self.scan_top_k(topk::TopKScanParams {
+                            view,
+                            snapshot,
+                            track_standalone,
+                            is_as_of,
+                            table: tbl,
+                            alias,
+                            names: &names,
+                            types: &types,
+                            columns: columns_view.as_ref().map(|v| &v.columns),
+                            base: &base,
+                            where_clause: wc,
+                            order_by,
+                            limit: cap,
+                            params,
+                            ctes,
+                        })?
+                    }
+                    _ => None,
+                };
+                if let Some(topk_scan) = streamed {
+                    was_full_scan = topk_scan.full_scan;
+                    self.where_done.set(true);
+                    if topk_scan.rows.is_empty() {
+                        reads.chose_rows();
+                    } else {
+                        drop(reads);
+                    }
+                    self.count_read(view, tbl.id, (!was_full_scan).then_some(topk_scan.seen))?;
+                    topk_scan.rows
                 } else {
-                    reads.chose_rows();
+                    let rows = run_table_scan(
+                        base,
+                        row_view,
+                        tbl,
+                        alias,
+                        wc,
+                        order_by,
+                        params,
+                        &self.branch,
+                        &self.interrupt,
+                        &mut was_full_scan,
+                    )?;
+                    self.count_read(view, tbl.id, (!was_full_scan).then_some(rows.len()))?;
+                    // Outer values that only take part in WHERE are looked up when it runs. Here those
+                    // count that may decide what to read from the index.
+                    let own = || plan(where_clause, own_order_by).map(|own| format!("{own:?}"));
+                    if was_full_scan || bound_plan.is_some_and(|b| own().is_ok_and(|own| own == b))
+                    {
+                        reads.not_used();
+                    } else {
+                        reads.chose_rows();
+                    }
+                    rows
                 }
-                rows
             }
         };
         if mode != ScanMode::Any || ordered.is_some_and(|scan| scan.sorted) {
