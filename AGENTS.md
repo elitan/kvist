@@ -1,7 +1,7 @@
 # Agent Notes — Kvist v3 (Rust + northstack)
 
 - Run `just guide` for the conventions of the web framework, northstack. It prints the guide of the version pinned in `Cargo.toml`.
-- Always run `just check` after schema, Rust, or React changes; run `just verify` before finishing.
+- Always run `just check` after schema, Rust, or React changes; use `just test-affected` for fast scoped tests and run `just verify` before finishing.
 - Never edit generated files by hand: `server/src/db/schema.rs`, `server/sqlx.toml`, `web/northstack/`, `.sqlx/`.
 - Use `northstack::db::begin(&pool)` (never `pool.begin()`) for SQLite write transactions (`BEGIN IMMEDIATE`).
 - Keep storage, SQL execution, wire protocol, and proxy logic inside `crates/kvist-{core,store,sql,wire,db,proxy}` (no Axum there).

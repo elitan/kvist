@@ -27,15 +27,16 @@ ci *args:
     @scripts/check.sh --ci {{args}}
     @just test-sdk
 
-# The CI workflow runs the parts of `just ci` as parallel jobs: `ci-checks`, `ci-tests storage`,
-# `ci-tests rest` and `test-sdk`. What you add to `ci` must also be in one of them.
+# The CI workflow runs the parts of `just ci` as parallel jobs: `ci-checks`, `ci-tests store`,
+# `ci-tests sql-1`, `ci-tests sql-2`, `ci-tests rest`, and `test-sdk`. What you add to `ci`
+# must also be in one of them.
 
 # `just ci` without the Rust tests (it does run doc tests) and `test-sdk`.
 ci-checks:
     @just guardrails
     @KVIST_SKIP_TESTS=1 scripts/check.sh --ci
 
-# A part of the Rust tests: `storage` or `rest`. Needs cargo-nextest.
+# A part of the Rust tests: `store`, `sql-1`, `sql-2`, or `rest`. Needs cargo-nextest.
 ci-tests part:
     @scripts/ci-tests.sh {{part}}
 
@@ -85,6 +86,10 @@ test-check:
 # Run all Rust tests across workspace crates.
 test-rust:
     cargo test --workspace
+
+# Run tests only for workspace crates and JS packages affected since base (default: origin/main, or HEAD~1 if clean).
+test-affected *args:
+    @scripts/test-affected.sh {{args}}
 
 # Run installer and Homebrew formula smoke tests.
 test-install:

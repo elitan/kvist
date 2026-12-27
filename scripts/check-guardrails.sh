@@ -66,4 +66,7 @@ if [[ -n "$axum_deps" ]]; then
   fail "core crates must not depend on axum (directly or transitively)"
 fi
 
+# 5. Verify scripts/test-affected.sh dependency graph selection deterministically.
+scripts/test-affected-check.sh
+
 echo "guardrails: ok"
