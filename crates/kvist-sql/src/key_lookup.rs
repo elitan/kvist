@@ -579,6 +579,7 @@ pub(crate) fn work_of(
             (range, rows_per_lookup)
         }
         ScanPlan::NoRows { .. } => return Ok(Work::Lookups(0)),
+        ScanPlan::AnyOf(any) => return Ok(Work::Lookups(any.cost)),
         // Unknown.
         _ => return Ok(Work::Lookups(FEW_LOOKUPS)),
     };
@@ -735,6 +736,11 @@ pub fn is_const_list(expr: &Expr) -> bool {
         Expr::Cast { expr, .. } => is_const_list(expr),
         _ => is_const_or_param(expr),
     }
+}
+
+/// Is `expr` about the values of one column, or of the same ones on each side of an `OR`?
+pub(crate) fn is_one_column(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> bool {
+    compared_column(expr, schema, alias).is_some()
 }
 
 /// The column that `expr` allows only some constants for: `c = 1`, `c IN (1, 2)`, `c = ANY($1)`,

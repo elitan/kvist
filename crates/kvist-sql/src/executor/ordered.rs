@@ -651,11 +651,14 @@ pub(crate) fn plan_ordered_scan(
             let cols = scan.key[..=eq.len()].to_vec();
             (Ok(scan), cols)
         }
+        // It looks for values of several columns, and a walk has no use for any of them.
+        ScanPlan::AnyOf(any) => (Err(any.cost), Vec::new()),
         _ => return None,
     };
     if order_by.is_empty() {
         return base.ok();
     }
+    let is_scan = base.is_ok() && base_cols.is_empty();
 
     let indexes = schema.indexes.iter().filter(|i| match planning {
         Some(planning) => lists_all(i, schema, alias, where_clause, planning.env),
@@ -699,7 +702,7 @@ pub(crate) fn plan_ordered_scan(
         };
         let is_own = own_partial.is_none_or(|own| index.is_some_and(|i| i.id == own.id));
         scan.within_base = match &base_cols[..] {
-            [] => index.is_none() || scan.is_partial && is_small(&scan),
+            [] => is_scan && (index.is_none() || scan.is_partial && is_small(&scan)),
             cols => {
                 let has_columns = || cols.iter().all(|c| scan.key[..read_by].contains(c));
                 is_own && (!has_bounds || has_columns())
@@ -722,7 +725,7 @@ pub(crate) fn plan_ordered_scan(
         }
     }
     let mut best = best?;
-    if !best.within_base && !base_cols.is_empty() {
+    if !best.within_base && !is_scan {
         best.other = Some(match base {
             Ok(scan) => Other::Scan(Box::new(scan)),
             Err(cost) => Other::Lookups(cost),

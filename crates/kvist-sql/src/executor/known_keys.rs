@@ -262,6 +262,7 @@ impl Session {
             Some(
                 plan @ (ScanPlan::KeyLookup(_)
                 | ScanPlan::IndexScan { .. }
+                | ScanPlan::AnyOf(_)
                 | ScanPlan::IndexRangeScan {
                     limit_pushdown: None,
                     ..

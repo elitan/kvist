@@ -4,6 +4,7 @@
 //! - `PkLookup` (O(log N) direct CoW B+Tree primary-key equality lookup)
 //! - `IndexScan` (O(log N) secondary B-Tree index equality scan)
 //! - `KeyLookup` (one lookup per combination of values for `a = 1 AND b IN (2, 3)`, through the best key)
+//! - `AnyOf` (one of the plans above or an `IndexRangeScan` for each side of `a = 1 OR b = 2`)
 //! - `IndexRangeScan` (O(log N + K) B-Tree range scan on PK or secondary index for `>`, `>=`, `<`, `<=`, `BETWEEN`, `LIKE 'prefix%'`)
 //! - `GinJsonbScan` (CoW GIN inverted path intersection for JSONB `@>`)
 //! - `GinTextScan` (CoW GIN lexeme postings for `tsvector @@ tsquery`)
@@ -23,8 +24,8 @@ use crate::compiled::split_and_conjuncts;
 use crate::error::SqlResult;
 use crate::eval::{RowEnv, eval_expr};
 use crate::executor::{
-    OrderedScan, and, contains_volatile, explain_hints, for_each_child, is_never_true, key_bound,
-    on_one_table, plan_ordered_scan,
+    AnyOf, OrderedScan, and, contains_volatile, explain_hints, find_any_of, for_each_child,
+    is_never_true, key_bound, on_one_table, plan_ordered_scan,
 };
 use crate::interrupt::Interrupt;
 use crate::key_lookup::{KeyLookup, KnownRows, find_key_lookup, has_one_key_per_value, is_rounded};
@@ -113,6 +114,7 @@ pub enum ScanPlan {
         next_keys: Vec<Value>,
     },
     KeyLookup(KeyLookup),
+    AnyOf(AnyOf),
     IndexRangeScan {
         table: String,
         /// `None` = Primary Key B+Tree, `Some((index_name, index_id, col_idx))` = Secondary B-Tree.
@@ -179,6 +181,7 @@ impl ScanPlan {
             Self::PkLookup { .. }
             | Self::IndexScan { .. }
             | Self::KeyLookup(_)
+            | Self::AnyOf(_)
             | Self::IndexRangeScan { .. }
             | Self::GinJsonbScan { .. }
             | Self::GinTextScan { .. }
@@ -200,6 +203,7 @@ impl ScanPlan {
                 table, index_name, ..
             } => format!("IndexScan on {table} using {index_name} (OLTP O(log N))"),
             Self::KeyLookup(k) => k.describe(),
+            Self::AnyOf(any) => any.describe(),
             Self::IndexRangeScan {
                 table,
                 index,
@@ -283,6 +287,24 @@ pub struct Planning<'a> {
 /// Only columns belonging to this scan are accepted, so outer-table predicates in correlated
 /// subqueries are never mistaken for predicates on the inner table.
 pub fn plan_table_scan(
+    planning: &Planning<'_>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    where_clause: Option<&Expr>,
+    order_by: &[OrderByExpr],
+    limit_hint: Option<usize>,
+) -> SqlResult<ScanPlan> {
+    let plan = plan_one_way(planning, schema, alias, where_clause, order_by, limit_hint)?;
+    let Some(filter) = where_clause else {
+        return Ok(plan);
+    };
+    let limit = limit_hint.filter(|_| order_by.is_empty());
+    let any_of = find_any_of(planning, schema, alias, filter, &plan, limit)?;
+    Ok(any_of.map_or(plan, ScanPlan::AnyOf))
+}
+
+/// [`plan_table_scan`] with one way to find all rows, whichever side of an `OR` they match.
+pub(crate) fn plan_one_way(
     planning: &Planning<'_>,
     schema: &TableSchema,
     alias: Option<&str>,
