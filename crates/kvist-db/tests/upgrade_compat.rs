@@ -1764,6 +1764,13 @@ fn wrong_lookups(db: &KvistDb, state: &str) -> Vec<String> {
                 compare(q.clone(), on(db, "main", &q), all.clone());
                 let q = format!("{begin}SELECT {id} FROM {table} WHERE {c} ORDER BY 1 LIMIT 50");
                 compare(q.clone(), on(db, "main", &q), all.clone());
+                // These are computed while the rows are read.
+                let q =
+                    format!("{begin}SELECT {id} FROM {table} WHERE {c} GROUP BY {id} ORDER BY 1");
+                compare(q.clone(), on(db, "main", &q), all.clone());
+                let q = format!("{begin}SELECT count(*) FROM {table} WHERE {c}");
+                let count = all.split(' ').count().to_string();
+                compare(q.clone(), on(db, "main", &q), count);
                 let q = format!(
                     "{begin}SELECT x.{id} FROM {table} x JOIN plain y ON y.id = 1
                      WHERE {} ORDER BY 1",
@@ -2089,6 +2096,12 @@ fn lookups_find_old_keys_of_zero_and_nan() {
             "3",
         ),
         ("SELECT id FROM uni WHERE g = 1 AND f = 0", "1"),
+        ("SELECT sum(id) FROM one WHERE f = 0", "1"),
+        ("SELECT sum(id) FROM one WHERE f >= 0 AND f < 1", "1"),
+        ("SELECT sum(id) FROM one WHERE f > 0", "5"),
+        ("SELECT sum(id) FROM uni WHERE f = 0", "1"),
+        ("SELECT sum(id) FROM uni WHERE f <= 5", "8"),
+        ("SELECT sum(id) FROM uni WHERE f = 'NaN'", "2"),
         (
             "SELECT id FROM uni WHERE g IN (1, 2) AND f IN (0, 5) ORDER BY 1",
             "1 4",

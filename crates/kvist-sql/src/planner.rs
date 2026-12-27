@@ -224,6 +224,48 @@ pub fn plan_table_scan(
     })
 }
 
+/// The part of the table that the conditions on its primary key leave, whatever index there is for
+/// the other conditions.
+pub(crate) fn plan_primary_key_range(
+    schema: &TableSchema,
+    alias: Option<&str>,
+    where_clause: &Expr,
+) -> Option<ScanPlan> {
+    let mut ranges = Vec::new();
+    let (mut eq, mut gin) = (Vec::new(), Vec::new());
+    collect_predicates(where_clause, schema, alias, &mut eq, &mut ranges, &mut gin);
+    primary_key_range(schema, &ranges)
+}
+
+fn primary_key_range(
+    schema: &TableSchema,
+    range_preds: &[(&str, BinaryOp, &Expr)],
+) -> Option<ScanPlan> {
+    let &[pk] = schema.primary_key.as_slice() else {
+        return None;
+    };
+    let pk = &schema.columns[pk];
+    if !schema.has_pk_row_key() || !has_sorted_keys(&pk.data_type) {
+        return None;
+    }
+    let (low, high) = build_range_bounds(&pk.name, range_preds)?;
+    Some(ScanPlan::IndexRangeScan {
+        table: schema.name.clone(),
+        index: None,
+        low,
+        high,
+        limit_pushdown: None,
+    })
+}
+
+/// The keys of the other types only tell if values are equal.
+fn has_sorted_keys(data_type: &DataType) -> bool {
+    !matches!(
+        data_type,
+        DataType::Jsonb | DataType::Array(_) | DataType::Vector(_)
+    )
+}
+
 /// The first operator that fits, without looking at the data.
 fn plan_by_rules(
     schema: &TableSchema,
@@ -391,27 +433,9 @@ fn plan_by_rules(
         }
     }
 
-    // The keys of these types only tell if values are equal.
-    let is_sorted = |col: usize| {
-        !matches!(
-            schema.columns[col].data_type,
-            DataType::Jsonb | DataType::Array(_) | DataType::Vector(_)
-        )
-    };
-
     // 6. Primary Key B-Tree Range Scan (`pk > a`, `pk BETWEEN a AND b`, etc.)
-    if schema.has_pk_row_key() && schema.primary_key.len() == 1 && is_sorted(schema.primary_key[0])
-    {
-        let pk_col = &schema.columns[schema.primary_key[0]].name;
-        if let Some((low, high)) = build_range_bounds(pk_col, &range_preds) {
-            return ScanPlan::IndexRangeScan {
-                table: schema.name.clone(),
-                index: None,
-                low,
-                high,
-                limit_pushdown: None,
-            };
-        }
+    if let Some(plan) = primary_key_range(schema, &range_preds) {
+        return plan;
     }
 
     // 7. Secondary B-Tree Range Scan (skip partial & expression indexes)
@@ -421,7 +445,7 @@ fn plan_by_rules(
             && idx.expressions.is_empty()
             && idx.columns.len() == 1
             && let Some(&cidx) = idx.columns.first()
-            && is_sorted(cidx)
+            && has_sorted_keys(&schema.columns[cidx].data_type)
         {
             let idx_col = &schema.columns[cidx].name;
             if let Some((low, high)) = build_range_bounds(idx_col, &range_preds) {
@@ -918,6 +942,8 @@ pub struct ExplainTables<'a> {
     pub find: &'a dyn Fn(&str) -> Option<TableSchema>,
     /// The `WHERE` that a scan of a table gets, which goes by a name.
     pub condition: &'a dyn Fn(&TableSchema, &str, &Expr) -> Expr,
+    /// The plan of a query that computes its aggregates while it reads a table.
+    pub aggregate: &'a dyn Fn(&SelectStmt) -> SqlResult<Option<ScanPlan>>,
 }
 
 /// Produce human-readable EXPLAIN lines for a query.
@@ -1010,7 +1036,9 @@ fn format_explain_select(
             TableFactor::Table {
                 name, alias, as_of, ..
             } => {
-                let mut desc = if let Some(schema) = (tables.find)(name) {
+                let mut desc = if let Some(plan) = (tables.aggregate)(sel)? {
+                    plan.describe()
+                } else if let Some(schema) = (tables.find)(name) {
                     let alias = alias.as_deref();
                     let condition = |wc| (tables.condition)(&schema, alias.unwrap_or(name), wc);
                     let wc = sel.where_clause.as_ref().map(condition);

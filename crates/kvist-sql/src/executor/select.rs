@@ -196,6 +196,14 @@ pub(crate) fn contains_aggregate(expr: &Expr) -> bool {
     contains(expr, is_aggregate_call)
 }
 
+/// Does this return one row per group, or one for all rows?
+pub(crate) fn has_aggregates(sel: &SelectStmt) -> bool {
+    !sel.group_by.is_empty()
+        || sel.having.is_some()
+        || (sel.projection.iter())
+            .any(|item| matches!(item, SelectItem::Expr { expr, .. } if contains_aggregate(expr)))
+}
+
 pub(crate) fn contains_window(expr: &Expr) -> bool {
     contains(expr, is_window_call)
 }
