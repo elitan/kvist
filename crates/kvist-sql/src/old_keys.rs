@@ -6,6 +6,8 @@
 //!
 //! A lookup reads the other keys of its values too, and compares what it finds.
 
+use std::collections::HashMap;
+
 use kvist_store::next_prefix;
 
 use crate::catalog::KvView;
@@ -118,8 +120,16 @@ fn other_floats(f: f64) -> Vec<KeyRange> {
     }
 }
 
+/// The key of the interval that a text stands for.
+fn interval_of(text_key: &[u8]) -> Option<Vec<u8>> {
+    // Bytes that are 0 have a mark after them, and two are at the end.
+    let text = text_key.strip_prefix(&[TEXT])?.strip_suffix(&[0, 0])?;
+    let interval = PgInterval::parse(std::str::from_utf8(text).ok()?).ok()?;
+    Some(sort_key(Value::Interval(interval)))
+}
+
 /// Where the keys of the [`other_tag`] are that can stand for the same value as `key`, and maybe
-/// some of other values. `None` if there are none.
+/// some of other values. `None` if there are none, or for an interval, see [`OtherType::Texts`].
 fn keys_of_other_type(key: &[u8]) -> Option<KeyRange> {
     let (from, last) = match key.split_first()? {
         // All numbers that are rounded to this float are between these.
@@ -132,17 +142,30 @@ fn keys_of_other_type(key: &[u8]) -> Option<KeyRange> {
             let key = sort_key(Value::Float64(float_of(key)?));
             (key.clone(), key)
         }
-        (&TEXT, text) => {
-            // Bytes that are 0 have a mark after them, and two are at the end.
-            let text = std::str::from_utf8(text.strip_suffix(&[0, 0])?).ok()?;
-            let key = sort_key(Value::Interval(PgInterval::parse(text).ok()?));
+        (&TEXT, _) => {
+            let key = interval_of(key)?;
             (key.clone(), key)
         }
-        // Many texts can be the same interval.
-        (&INTERVAL, _) => (vec![TEXT], vec![TEXT]),
         _ => return None,
     };
     Some((from, next_prefix(&last)?))
+}
+
+/// A key that is the same for equal values, whichever of the two types they have. Texts for the same
+/// interval have the same one too, although they differ.
+pub(crate) fn common_key<'a>(columns: impl Iterator<Item = (&'a Value, &'a DataType)>) -> Vec<u8> {
+    let mut key = Vec::new();
+    for (v, dt) in columns {
+        let common = match (v, dt) {
+            (Value::Numeric(n), DataType::Float8) => Some(Value::Float64(n.to_f64())),
+            (Value::Text(t), DataType::Interval | DataType::Text) => {
+                PgInterval::parse(t).ok().map(Value::Interval)
+            }
+            _ => None,
+        };
+        encode_sort_key(std::slice::from_ref(common.as_ref().unwrap_or(v)), &mut key);
+    }
+    key
 }
 
 /// Did the first version store `v` in a column that has the type `dt` now, or the other way around?
@@ -156,25 +179,42 @@ pub(crate) fn is_other_type(v: &Value, dt: &DataType) -> bool {
     )
 }
 
-/// Reads the other keys of the values in one or several keys.
-#[derive(Default)]
-pub(crate) struct OddKeys {
-    columns: Vec<Column>,
+/// May the text in this key be an interval? Those start with a number, or with `P` and a number.
+/// This is quick, as most texts are something else.
+fn may_be_interval(text: &[u8]) -> bool {
+    let is_number = |b: u8| b.is_ascii_digit() || b == b'.';
+    let start = text
+        .iter()
+        .position(|&b| b >= 0x80 || b.is_ascii_alphanumeric() || b == b'.');
+    match start.map(|i| &text[i..]) {
+        Some([b'P', next, ..]) => is_number(*next) || matches!(next, b'-' | b'T'),
+        Some([first, ..]) => is_number(*first) || *first >= 0x80,
+        _ => false,
+    }
 }
 
-/// What was found for the last key.
+/// Reads the other keys of the values in one or several keys. What it finds holds until something
+/// adds keys of the other type, and entries may be gone by then.
 #[derive(Default)]
-struct Column {
-    /// The key up to this column, and the tag of the other type.
-    start: Vec<u8>,
-    /// Does any key have that type?
-    has_other_type: bool,
-    last_read: Option<KeyRange>,
+pub(crate) struct OddKeys {
+    /// By the key up to a column and the tag of the other type.
+    starts: HashMap<Vec<u8>, OtherType>,
 }
+
+/// Which keys of the other type a column has.
+enum OtherType {
+    None,
+    Some,
+    /// Many texts can be the same interval, so this has all of them by the key of their interval.
+    Texts(HashMap<Vec<u8>, Vec<Entry>>),
+}
+
+/// How many different starts to remember.
+const MAX_STARTS: usize = 1000;
 
 impl OddKeys {
     /// All entries with another key for the same values as `key`, and maybe some with other values.
-    /// Those that were just read for the last key may be left out. The values begin at `start`.
+    /// The values begin at `start`.
     pub fn next_to(
         &mut self,
         view: &dyn KvView,
@@ -183,25 +223,20 @@ impl OddKeys {
     ) -> SqlResult<Vec<Entry>> {
         let mut found = Vec::new();
         let mut at = start;
-        let mut column = 0;
         while at < key.len() {
             let len = sort_key_value_len(&key[at..])
                 .ok_or_else(|| SqlError::internal("corrupt lookup key"))?;
             let (before, value) = (&key[..at], &key[at..at + len]);
-            if let Some(tag) = other_tag(value[0]) {
-                if self.columns.len() <= column {
-                    self.columns.resize_with(column + 1, Column::default);
-                }
-                self.columns[column].read(view, before, value, tag, &mut found)?;
+            if let Some(tag) = other_tag(value[0])
+                && (value[0] != TEXT || may_be_interval(&value[1..]))
+            {
+                self.read(view, before, value, tag, &mut found)?;
             }
             at += len;
-            column += 1;
         }
         Ok(found)
     }
-}
 
-impl Column {
     fn read(
         &mut self,
         view: &dyn KvView,
@@ -211,25 +246,52 @@ impl Column {
         found: &mut Vec<Entry>,
     ) -> SqlResult<()> {
         let after = |(from, to): KeyRange| ([before, &from].concat(), [before, &to].concat());
-        if self.start.split_last() != Some((&other_tag, before)) {
-            self.start = [before, &[other_tag]].concat();
-            let (from, to) = after((vec![other_tag], vec![other_tag + 1]));
-            self.has_other_type =
-                !(view.kv_range_limit(Some(&from), Some(&to), Some(1))?).is_empty();
+        let start = [before, &[other_tag]].concat();
+        if !self.starts.contains_key(&start) {
+            if self.starts.len() >= MAX_STARTS {
+                self.starts.clear();
+            }
+            self.starts.insert(start.clone(), other_type(view, &start)?);
         }
-        if value[0] == FLOAT || self.has_other_type {
+        let other = &self.starts[&start];
+        if value[0] == FLOAT || matches!(other, OtherType::Some) {
             let floats = float_of(value).map(other_floats).unwrap_or_default();
             found.extend(read(view, floats.into_iter().map(after).collect())?);
         }
-        if self.has_other_type
-            && let Some(range) = keys_of_other_type(value).map(after)
-            && self.last_read.as_ref() != Some(&range)
-        {
-            found.extend(read(view, vec![range.clone()])?);
-            self.last_read = Some(range);
+        match other {
+            OtherType::None => {}
+            OtherType::Some => {
+                let range = keys_of_other_type(value).map(after);
+                found.extend(read(view, range.into_iter().collect())?);
+            }
+            OtherType::Texts(texts) => {
+                found.extend(texts.get(value).into_iter().flatten().cloned())
+            }
         }
         Ok(())
     }
+}
+
+/// What is there after `start`, which ends with a tag.
+fn other_type(view: &dyn KvView, start: &[u8]) -> SqlResult<OtherType> {
+    let is_text = start.last() == Some(&TEXT);
+    let limit = (!is_text).then_some(1);
+    let entries = view.kv_range_limit(Some(start), next_prefix(start).as_deref(), limit)?;
+    if entries.is_empty() {
+        return Ok(OtherType::None);
+    }
+    if !is_text {
+        return Ok(OtherType::Some);
+    }
+    let mut texts: HashMap<_, Vec<_>> = HashMap::new();
+    for entry in entries {
+        let value = &entry.0[start.len() - 1..];
+        let interval = sort_key_value_len(value).and_then(|len| interval_of(&value[..len]));
+        if let Some(interval) = interval {
+            texts.entry(interval).or_default().push(entry);
+        }
+    }
+    Ok(OtherType::Texts(texts))
 }
 
 /// See [`OddKeys::next_to`].
@@ -320,11 +382,41 @@ mod tests {
                 if key == own || (is_text(a) && is_text(b)) {
                     continue;
                 }
-                let is_found = others.iter().any(|(from, to)| (from..to).contains(&&key));
+                let is_found = others.iter().any(|(from, to)| (from..to).contains(&&key))
+                    || interval_of(&key).is_some_and(|k| k == own);
                 assert!(is_found, "{a:?} {b:?}");
                 found += 1;
             }
         }
         assert!(found > 200, "{found}");
+    }
+    #[test]
+    fn texts_that_are_intervals_are_not_left_out() {
+        let parts = [
+            "", " ", "\u{a0}", "\u{b}", "P", "p", "T", "-", "+", ".", "@", "5", "1.5", "3:00",
+            "1-2", "day", "ago", "D", "H", "Y", "\0",
+        ];
+        let mut found = 0;
+        for a in parts {
+            for b in parts {
+                for c in parts {
+                    for d in parts {
+                        let text = [a, b, c, d].concat();
+                        if PgInterval::parse(&text).is_ok() {
+                            let key = new_key(&Value::Text(text.clone()));
+                            assert!(may_be_interval(&key[1..]), "{text:?}");
+                            found += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found > 1000, "{found}");
+        for text in ["user@example.com", "", "Peter", "abc-12", "(a)", "Zürich"] {
+            assert!(
+                !may_be_interval(&new_key(&Value::Text(text.into()))[1..]),
+                "{text:?}"
+            );
+        }
     }
 }

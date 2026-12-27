@@ -3722,7 +3722,6 @@ impl Session {
             let mut seen_pks: HashSet<Vec<u8>> = HashSet::with_capacity(input_rows.len());
             let mut pk_vals: Vec<Value> = Vec::with_capacity(schema.primary_key.len());
             let mut odd = OddKeys::default();
-            let mut odd_rows = Vec::new();
             let mut affected = 0u64;
 
             for (ri, mut row) in input_rows.into_iter().enumerate() {
@@ -3744,12 +3743,11 @@ impl Session {
                 let rk = encode_row_key(schema.id, &pk_vals);
                 let mut exists = !seen_pks.insert(rk.clone());
                 if !exists && !table_was_empty {
+                    exists = base.kv_get(&rk)?.is_some();
                     for (_, raw) in odd.next_to(&base, &rk, row_pref.len())? {
-                        odd_rows.push(schema.decode_row(&raw)?);
+                        let old = schema.decode_row(&raw)?;
+                        exists |= schema.primary_key.iter().all(|&c| old[c] == row[c]);
                     }
-                    let is_same =
-                        |old: &Vec<Value>| (schema.primary_key.iter()).all(|&c| old[c] == row[c]);
-                    exists = base.kv_get(&rk)?.is_some() || odd_rows.iter().any(is_same);
                 }
                 if exists {
                     return Err(SqlError::duplicate_key(
@@ -4030,6 +4028,7 @@ impl Session {
         let tables = tables_of_checks(view, checks)?;
         let by_id: HashMap<u32, &TableSchema> = tables.iter().map(|t| (t.id, t)).collect();
         let mut seen: HashSet<&DeferredUniqueCheck> = HashSet::with_capacity(checks.len());
+        let mut odd = OddKeys::default();
         for check in checks {
             if !seen.insert(check) {
                 continue;
@@ -4058,7 +4057,7 @@ impl Session {
             }
             if count == 1
                 && let Some(row) = &live_row
-                && find_old_entry(self, view, table, idx, &check.prefix, row)?.is_some()
+                && find_old_entry(self, view, table, idx, (&check.prefix, row), &mut odd)?.is_some()
             {
                 count += 1;
             }
@@ -10276,10 +10275,10 @@ fn find_old_entry(
     view: &dyn KvView,
     schema: &TableSchema,
     idx: &IndexSchema,
-    prefix: &[u8],
-    row: &[Value],
+    (prefix, row): (&[u8], &[Value]),
+    odd: &mut OddKeys,
 ) -> SqlResult<Option<Vec<u8>>> {
-    for (ik, _) in odd_keys(view, prefix, INDEX_PREFIX_LEN)? {
+    for (ik, _) in odd.next_to(view, prefix, INDEX_PREFIX_LEN)? {
         let row_key = index_entry_row_key(&ik, idx.key_len())?;
         let Some(raw) = view.kv_get(row_key)? else {
             continue;
@@ -10311,7 +10310,11 @@ fn find_conflict(
     if schema.has_pk_row_key() && only.is_none_or(|o| o.primary_key) {
         let mut found = view.kv_get(row_key)?.map(|_| row_key.to_vec());
         if found.is_none() {
-            for (k, raw) in odd_keys(view, row_key, ROW_PREFIX_LEN)? {
+            for (k, _) in effects.old_keys.next_to(view, row_key, ROW_PREFIX_LEN)? {
+                // The statement may have moved it.
+                let Some(raw) = view.kv_get(&k)? else {
+                    continue;
+                };
                 let old = schema.decode_row(&raw)?;
                 if schema.primary_key.iter().all(|&c| old[c] == row[c]) {
                     found = Some(k);
@@ -10343,7 +10346,14 @@ fn find_conflict(
                 }));
             }
         }
-        if let Some(row_key) = find_old_entry(session, view, schema, idx, &pref, row)? {
+        if let Some(row_key) = find_old_entry(
+            session,
+            view,
+            schema,
+            idx,
+            (&pref, row),
+            &mut effects.old_keys,
+        )? {
             return Ok(Some(Conflict {
                 row_key,
                 index: Some(idx.id),
@@ -10478,6 +10488,10 @@ fn replace_row(
     insert_all_indexes(session, ov, &mut step, schema, &new_rk, new_row)?;
     ov.apply_batch(&step);
     copy_ops(&step, total_wb);
+    let mut values = new_row.iter().zip(&schema.columns);
+    if values.any(|(v, c)| is_other_type(v, &c.data_type)) {
+        effects.old_keys = OddKeys::default();
+    }
     Ok(new_rk)
 }
 
