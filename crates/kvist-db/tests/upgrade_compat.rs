@@ -2120,6 +2120,203 @@ fn lookups_find_old_keys_of_zero_and_nan() {
     }
 }
 
+/// Older versions left the index entry of `-0` behind when its row got another value. An index that
+/// has the float after the columns that are looked up then has two entries for the row.
+#[test]
+fn rows_with_two_index_entries_are_read_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = KvistDb::open(dir.path()).unwrap();
+    let run = |sql: &str| assert_eq!(on(&db, "main", sql), "", "{sql}");
+    run("CREATE TABLE p (g INT PRIMARY KEY);
+         CREATE TABLE t (id INT PRIMARY KEY, g INT, f FLOAT8, n INT);
+         CREATE INDEX t_gf ON t (g, f);
+         CREATE TABLE c (id INT PRIMARY KEY, g INT REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, f FLOAT8);
+         CREATE INDEX c_gf ON c (g, f);
+         CREATE TABLE u (id INT PRIMARY KEY, g INT, f FLOAT8, n INT, UNIQUE (g, f));
+         CREATE TABLE log (what TEXT);
+         CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO log VALUES (TG_TABLE_NAME || TG_OP); RETURN NULL; END $$;
+         CREATE TRIGGER t_note AFTER UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION note();
+         CREATE TRIGGER c_note AFTER UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION note();
+         INSERT INTO p VALUES (1), (2);
+         INSERT INTO t SELECT i, 1 + i % 2, 0, 0 FROM generate_series(1, 6) i;
+         CREATE TABLE many (id INT PRIMARY KEY, g INT, f FLOAT8);
+         CREATE INDEX many_gf ON many (g, f);
+         INSERT INTO many SELECT i, i / 100, 0 FROM generate_series(1, 3000) i;
+         INSERT INTO c SELECT i, 1 + i % 2, 0 FROM generate_series(1, 6) i;
+         INSERT INTO u VALUES (1, 1, 0, 0), (2, 2, 0, 0)");
+    assert!(use_old_float_keys(&db) >= 14);
+    let old: Vec<_> = {
+        let view = db.store().read_branch("main").unwrap();
+        let all = view.range(None, None).unwrap().into_iter();
+        all.filter(|(k, _)| k.windows(9).any(|w| w == float_key(0x7FFF_FFFF_FFFF_FFFF)))
+            .collect()
+    };
+    run(
+        "UPDATE t SET f = id; UPDATE many SET f = -id; UPDATE c SET f = id; UPDATE u SET f = 5; DELETE FROM log",
+    );
+    let mut batch = WriteBatch::new("main");
+    for (key, value) in old {
+        batch.put(key, value);
+    }
+    db.store().commit(batch).unwrap();
+
+    let mut wrong = Vec::new();
+    for (sql, want) in [
+        ("SELECT id FROM t WHERE g = 2 ORDER BY id", "1 3 5"),
+        ("SELECT count(*), sum(f) FROM t WHERE g = 2", "3|9"),
+        (
+            "SELECT id FROM t WHERE g IN (1, 2) ORDER BY id",
+            "1 2 3 4 5 6",
+        ),
+        ("SELECT id FROM t WHERE g > 1 ORDER BY id", "1 3 5"),
+        (
+            "SELECT id FROM t WHERE g = 2 AND f > 0 ORDER BY id",
+            "1 3 5",
+        ),
+        (
+            "SELECT count(*) FROM (SELECT id FROM t WHERE g = 2 LIMIT 5) x",
+            "3",
+        ),
+        (
+            "SELECT count(*) FROM (SELECT id FROM t WHERE g > 0 LIMIT 50) x",
+            "6",
+        ),
+        (
+            "SELECT count(*) FROM (SELECT id FROM t ORDER BY g LIMIT 50) x",
+            "6",
+        ),
+        (
+            "SELECT count(*) FROM (SELECT id FROM t ORDER BY g DESC LIMIT 50) x",
+            "6",
+        ),
+        (
+            "SELECT count(DISTINCT id) FROM (SELECT id FROM t ORDER BY g LIMIT 3) x",
+            "3",
+        ),
+        (
+            "SELECT count(DISTINCT id) FROM (SELECT id FROM t ORDER BY g DESC LIMIT 5) x",
+            "5",
+        ),
+        ("SELECT f FROM t WHERE g = 2 ORDER BY f LIMIT 5", "1 3 5"),
+        (
+            "SELECT f FROM t WHERE g = 2 ORDER BY f DESC LIMIT 5",
+            "5 3 1",
+        ),
+        (
+            "SELECT p.g, t.id FROM p JOIN t ON t.g = p.g WHERE p.g = 2 ORDER BY 2",
+            "2|1 2|3 2|5",
+        ),
+        (
+            "SELECT g, (SELECT count(*) FROM t WHERE t.g = p.g) FROM p ORDER BY 1",
+            "1|3 2|3",
+        ),
+        // These stop early.
+        (
+            "SELECT id FROM many ORDER BY g DESC, f DESC LIMIT 5",
+            "3000 2900 2901 2902 2903",
+        ),
+        (
+            "SELECT id FROM many ORDER BY g, f LIMIT 5",
+            "99 98 97 96 95",
+        ),
+        (
+            "SELECT count(DISTINCT id) FROM (SELECT id FROM many ORDER BY g LIMIT 20) x",
+            "20",
+        ),
+        (
+            "SELECT count(DISTINCT id) FROM (SELECT id FROM many ORDER BY g DESC LIMIT 20) x",
+            "20",
+        ),
+        (
+            "SELECT count(DISTINCT id) FROM (SELECT id FROM many WHERE g > 3 ORDER BY g LIMIT 20) x",
+            "20",
+        ),
+        (
+            "SELECT count(DISTINCT id) FROM (SELECT id FROM many WHERE g = 7 LIMIT 20) x",
+            "20",
+        ),
+        (
+            "SELECT count(DISTINCT id) FROM (SELECT id FROM many WHERE id > 5 AND g < 9 ORDER BY g DESC LIMIT 20) x",
+            "20",
+        ),
+        ("SELECT id FROM t WHERE g = 2 FOR UPDATE", "1 3 5"),
+        (
+            "UPDATE t SET n = n + 1 WHERE g = 2 RETURNING id, n",
+            "1|1 3|1 5|1",
+        ),
+        (
+            "UPDATE t SET n = n + 1 FROM p WHERE t.g = p.g AND p.g = 2 RETURNING id, n",
+            "1|1 3|1 5|1",
+        ),
+        (
+            "UPDATE t SET n = 1 WHERE g = 2; SELECT count(*) FROM log",
+            "3",
+        ),
+        (
+            "WITH x AS (UPDATE t SET n = 1 WHERE g = 2 RETURNING id) SELECT count(*) FROM x",
+            "3",
+        ),
+        (
+            "UPDATE t SET g = 1 WHERE g = 2; SELECT count(*) FROM t WHERE g = 1",
+            "6",
+        ),
+        ("DELETE FROM t WHERE g = 2 RETURNING id", "1 3 5"),
+        ("DELETE FROM t WHERE g = 2; SELECT count(*) FROM log", "3"),
+        ("DELETE FROM p WHERE g = 2; SELECT count(*) FROM log", "3"),
+        (
+            "DELETE FROM p WHERE g = 2; SELECT id FROM c ORDER BY id",
+            "2 4 6",
+        ),
+        (
+            "UPDATE p SET g = 3 WHERE g = 2; SELECT count(*) FROM log",
+            "3",
+        ),
+        (
+            "UPDATE p SET g = 3 WHERE g = 2; SELECT id FROM c WHERE g = 3 ORDER BY id",
+            "1 3 5",
+        ),
+        (
+            "INSERT INTO u VALUES (9, 2, 5, 0) ON CONFLICT (g, f) DO UPDATE SET n = u.n + 1 RETURNING id, n",
+            "2|1",
+        ),
+        (
+            "INSERT INTO u VALUES (9, 2, 0, 0) ON CONFLICT (g, f) DO NOTHING RETURNING id",
+            "9",
+        ),
+        (
+            "INSERT INTO u VALUES (9, 2, 0, 0) ON CONFLICT DO NOTHING; SELECT id FROM u WHERE g = 2 ORDER BY id",
+            "2 9",
+        ),
+    ] {
+        for begin in ["BEGIN; ", "BEGIN ISOLATION LEVEL SERIALIZABLE; ", ""] {
+            if begin.is_empty() && !sql.starts_with("SELECT") {
+                continue;
+            }
+            let found = on(&db, "main", &format!("{begin}{sql}"));
+            if found != want {
+                wrong.push(format!("{begin}{sql}: {found:?}, not {want:?}"));
+            }
+        }
+    }
+    for sql in [
+        "UPDATE t SET n = 1 WHERE g = 2",
+        "DELETE FROM t WHERE g = 2",
+    ] {
+        let results = db.execute_on("main", &format!("BEGIN; {sql}")).unwrap();
+        let tag = &results.last().unwrap().command_tag;
+        if !tag.ends_with(" 3") {
+            wrong.push(format!("{sql}: {tag}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// Compares queries that read the primary key `key` of `table` in parts with ones that can't use it.
 /// Every row has another `v`. What differs goes to `wrong`.
 fn check_parts(db: &KvistDb, table: &str, key: &[&str], ranges: &[&str], wrong: &mut Vec<String>) {

@@ -479,6 +479,10 @@ struct Walk<'a> {
     rows: Rows,
     seen: usize,
     max_waste: usize,
+    /// See [`IndexSchema::may_repeat_rows`].
+    may_repeat: bool,
+    /// The keys of `rows` if they may repeat.
+    found: HashSet<Vec<u8>>,
 }
 
 enum Step {
@@ -546,7 +550,9 @@ impl Walk<'_> {
             }
             if desc && !exact && !self.scan.whole_groups {
                 // The group goes on. It may be large, and its first rows are at the far end.
-                self.rows.truncate(group_at);
+                for (row_key, _) in self.rows.drain(group_at..) {
+                    self.found.remove(&row_key);
+                }
                 match self.read(group.clone(), next_prefix(&group), false, true)? {
                     Step::End => hi = Some(std::mem::take(&mut group)),
                     stop => return Ok(stop),
@@ -572,6 +578,9 @@ impl Walk<'_> {
             (key, self.filter.read(value))
         } else {
             let row_key = index_entry_row_key(&key, self.scan.index_width)?.to_vec();
+            if self.may_repeat && self.found.contains(&row_key) {
+                return Ok(true);
+            }
             let Some(raw) = self.view.kv_get(&row_key)? else {
                 return Ok(true);
             };
@@ -583,7 +592,12 @@ impl Walk<'_> {
             Err(_) if !self.scan.within_base => return Ok(false),
             _ => {}
         }
-        self.rows.extend(row?.map(|r| (row_key, r)));
+        if let Some(row) = row? {
+            if self.may_repeat {
+                self.found.insert(row_key.clone());
+            }
+            self.rows.push((row_key, row));
+        }
         Ok(true)
     }
 }
@@ -727,6 +741,10 @@ pub(super) fn run(
         rows: Vec::new(),
         seen: 0,
         max_waste,
+        may_repeat: (scan.index.as_ref())
+            .and_then(|(_, id)| schema.indexes.iter().find(|i| i.id == *id))
+            .is_some_and(|i| i.may_repeat_rows(schema, used)),
+        found: HashSet::new(),
     };
     let exact = !scan.sorted || !scan.whole_groups && (!scan.desc || scan.unique);
     for (lo, hi) in ranges {

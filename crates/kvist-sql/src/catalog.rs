@@ -221,6 +221,23 @@ impl IndexSchema {
         }
     }
 
+    /// Can an index lookup by the first `columns` find a row twice? When a `-0.0` was replaced, older
+    /// versions left its entry behind.
+    pub(crate) fn may_repeat_rows(&self, table: &TableSchema, columns: usize) -> bool {
+        fn has_floats(data_type: &DataType) -> bool {
+            match data_type {
+                DataType::Float4 | DataType::Float8 => true,
+                DataType::Array(element) => has_floats(element),
+                _ => false,
+            }
+        }
+        let has_floats = |&c: &usize| has_floats(&table.columns[c].data_type);
+        match self.is_expression_index() {
+            true => columns < self.key_len(),
+            false => self.columns.iter().skip(columns).any(has_floats),
+        }
+    }
+
     /// Number of values at the start of every entry of a B-Tree index.
     pub fn key_len(&self) -> usize {
         match self.expressions.len() {
