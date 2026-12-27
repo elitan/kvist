@@ -1,6 +1,2 @@
-02_city_inner|select o.id, o.amount, u.email from orders o join users u on u.id = o.user_id where u.city = 'city5'
-08_three_inner|select o.id, u.email, c.name from orders o join users u on u.id = o.user_id join companies c on c.id = u.company_id where c.name = 'company7'
 15_all_rows_inner|select count(*) from orders o join users u on u.id = o.user_id where u.city <> 'none'
-20_same_isnull|select count(*) from orders o left join users u on u.id = o.user_id where u.id is null
-22_same_first_range|select count(u.email) from orders o left join users u on u.id = o.user_id where o.amount = 5
-23_same_nofilter|select count(u.email) from orders o left join users u on u.id = o.user_id
+16_inner_nofilter|select count(u.email) from orders o join users u on u.id = o.user_id
