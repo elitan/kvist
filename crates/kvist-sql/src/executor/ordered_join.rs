@@ -513,11 +513,11 @@ mod tests {
     #[test]
     fn giving_up_is_cheap() {
         let mut s = session(
-            "CREATE TABLE orders (id INT8 PRIMARY KEY, org INT, at INT8);
+            "CREATE TABLE orders (id INT8 PRIMARY KEY, org INT, at INT8, n INT8);
              CREATE TABLE few (id INT8 PRIMARY KEY, org INT, at INT8);
              CREATE TABLE tags (order_id INT8, tag INT, PRIMARY KEY (order_id, tag));
              CREATE TABLE events (id INT8 PRIMARY KEY, org INT, kind TEXT);
-             INSERT INTO orders SELECT i, i % 100, i FROM generate_series(1, 20000) i;
+             INSERT INTO orders SELECT i, i % 100, i, i % 9 FROM generate_series(1, 20000) i;
              INSERT INTO few SELECT i, i % 100, i FROM generate_series(1, 2000) i;
              INSERT INTO tags SELECT i, 1 FROM generate_series(1, 20000) i;
              INSERT INTO tags VALUES (19800, 8);
@@ -535,14 +535,14 @@ mod tests {
             ),
             // A filter keeps one of 9 rows, and one of the first 160 of those has a match.
             (
-                "orders o JOIN tags t ON t.order_id = o.id AND t.tag = 8 WHERE o.id % 9 = 0",
+                "orders o JOIN tags t ON t.order_id = o.id AND t.tag = 8 WHERE o.n = 0",
                 &[20],
                 214,
                 0,
             ),
             // No row passes the filter.
             (
-                "orders o LEFT JOIN tags t ON t.order_id = o.id WHERE o.id % 9 = 10",
+                "orders o LEFT JOIN tags t ON t.order_id = o.id WHERE o.n = 10",
                 &[],
                 192,
                 0,

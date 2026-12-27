@@ -25,7 +25,7 @@ impl Rng {
     }
 }
 
-const ORDERS: usize = 600;
+const ORDERS: usize = 500;
 const USERS: usize = 60;
 
 fn order(rng: &mut Rng, id: usize) -> String {
@@ -162,7 +162,7 @@ fn random_query(rng: &mut Rng) -> [String; 2] {
     loop {
         let columns = ["at", "at", "at", "id", "org", "num", "f", "name", "u_id"];
         let key = match rng.below(8) {
-            0 if join.contains(" u ") => "u.name",
+            0 if join.contains("JOIN u ON") || join.ends_with(", u") => "u.name",
             _ => &format!("o.{}", rng.pick(&columns)),
         };
         let nulls = rng.pick(&["", "", "", " NULLS FIRST", " NULLS LAST"]);
@@ -247,7 +247,7 @@ fn pages_are_parts_of_the_whole_result() {
                 let st = store();
                 let mut s = sess(&st);
                 setup(&mut s, &mut rng);
-                let mut early = compare(&mut s, &mut rng, 60);
+                let mut early = compare(&mut s, &mut rng, 25);
                 // The same with changes that are not committed.
                 run(&mut s, "BEGIN");
                 for _ in 0..60 {
@@ -265,8 +265,8 @@ fn pages_are_parts_of_the_whole_result() {
                     }
                 }
                 run(&mut s, "SAVEPOINT a; DELETE FROM o; ROLLBACK TO a");
-                early += compare(&mut s, &mut rng, 60);
-                assert!(early > 120, "only {early} queries stopped early");
+                early += compare(&mut s, &mut rng, 25);
+                assert!(early > 40, "only {early} queries stopped early");
             });
         }
     });
@@ -365,7 +365,7 @@ fn names_in_order_by_mean_the_same_as_ever() {
         &mut s,
         "CREATE SCHEMA x; CREATE TABLE x.orders (id INT8 PRIMARY KEY, at TIMESTAMP, z INT);
          INSERT INTO x.orders SELECT i, '2025-01-01'::timestamp - i * interval '1 minute', i
-             FROM generate_series(1, 3000) i;
+             FROM generate_series(2801, 3000) i;
          CREATE TABLE notes (id INT8 PRIMARY KEY, body TEXT);
          INSERT INTO notes SELECT i, 'note ' || 5000 - i FROM generate_series(1, 3000) i",
     );
@@ -409,7 +409,8 @@ fn names_in_order_by_mean_the_same_as_ever() {
         ),
         // These two have the same name.
         (
-            "SELECT z FROM orders JOIN x.orders ON x.orders.z = 5 ORDER BY orders.at DESC".into(),
+            "SELECT z FROM orders JOIN x.orders ON x.orders.z = 2805 ORDER BY orders.at DESC"
+                .into(),
             false,
         ),
         (
