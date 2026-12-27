@@ -1210,7 +1210,7 @@ index 3b82d4355..822a596eb 100644
 -    }
  }
 diff --git a/crates/kvist-sql/src/executor.rs b/crates/kvist-sql/src/executor.rs
-index 2b68205f7..3439d1069 100644
+index 2b68205f7..810d2f49a 100644
 --- a/crates/kvist-sql/src/executor.rs
 +++ b/crates/kvist-sql/src/executor.rs
 @@ -93,6 +93,9 @@ mod netting_tests;
@@ -1240,25 +1240,18 @@ index 2b68205f7..3439d1069 100644
              enums_of_views: RefCell::default(),
              index_use: Cell::default(),
              subqueries: RefCell::default(),
-@@ -5928,7 +5934,7 @@ impl Session {
-                 });
+@@ -5929,6 +5935,10 @@ impl Session {
                  Ok((cols, rows))
              }
--            SetExpr::Select(sel) => {
-+            SetExpr::Select(sel) => self.with_inner_joins(sel, ctes, |sel| {
+             SetExpr::Select(sel) => {
++                let context = (order_by, limit_hint, offer);
++                if let Some(done) = self.exec_inner_joins(body, sel, params, ctes, context) {
++                    return done;
++                }
                  if let Some(found) = self.exec_merged(sel, params, ctes, order_by, limit_hint)? {
                      return Ok(found);
                  }
-@@ -5942,7 +5948,7 @@ impl Session {
-                     rows: None,
-                 };
-                 self.exec_select(sel, params, ctes, order_by, limit_hint, offer, first)
--            }
-+            }),
-             SetExpr::Query(q) => {
-                 let qr = self.exec_query_with_ctes(q, params, ctes)?;
-                 Ok((qr.columns, qr.rows))
-@@ -8244,24 +8250,13 @@ impl Session {
+@@ -8244,24 +8254,13 @@ impl Session {
              if a.0 == b.0 {
                  continue;
              }
@@ -1286,7 +1279,7 @@ index 2b68205f7..3439d1069 100644
          let limit = limit.before(later, used);
          let edges: Vec<(usize, usize)> = equal.iter().map(|(a, b, _)| (a.0, b.0)).collect();
  
-@@ -8365,21 +8360,7 @@ impl Session {
+@@ -8365,21 +8364,7 @@ impl Session {
              Some(done) => join(done, group, limit.filter(|_| !reordered))?,
              None => group,
          };
@@ -1309,7 +1302,7 @@ index 2b68205f7..3439d1069 100644
      }
  
      /// Join the pairs of rows that meet `conditions`. With `index`, only try the pairs it finds. With a
-@@ -9388,7 +9369,6 @@ impl Session {
+@@ -9388,7 +9373,6 @@ impl Session {
                                  timestamp_ms: 0,
                                  written_keys: written,
                                  full_branch_invalidation: false,
@@ -1317,7 +1310,7 @@ index 2b68205f7..3439d1069 100644
                              };
                              rs.intersects(&synthetic)
                          }
-@@ -10089,7 +10069,10 @@ impl Session {
+@@ -10089,7 +10073,10 @@ impl Session {
                          let merged = self.merge(sel, order_by, &CteMap::new())?;
                          Ok(merged.map(|m| (m.sel, m.order_by)))
                      },
@@ -1329,7 +1322,7 @@ index 2b68205f7..3439d1069 100644
                      depth: Cell::new(0),
                  };
                  let env = RowEnv::empty(params, &self.branch);
-@@ -10100,7 +10083,7 @@ impl Session {
+@@ -10100,7 +10087,7 @@ impl Session {
                          interrupt: &self.interrupt,
                          max_lookup_cost: u64::MAX,
                      };
@@ -1486,7 +1479,7 @@ index 8563f7da6..6fcfce477 100644
              subqueries: RefCell::default(),
 diff --git a/crates/kvist-sql/src/executor/outer_join_tests.rs b/crates/kvist-sql/src/executor/outer_join_tests.rs
 new file mode 100644
-index 000000000..85be0cbf6
+index 000000000..08f039f82
 --- /dev/null
 +++ b/crates/kvist-sql/src/executor/outer_join_tests.rs
 @@ -0,0 +1,711 @@
@@ -1972,7 +1965,8 @@ index 000000000..85be0cbf6
 +    }
 +}
 +
-+/// A subquery must not keep the joins that it had before, as `v` is in another table then.
++/// A subquery keeps its joins, but afterwards `v` is in another table. No statement sees that between
++/// two runs of a subquery.
 +#[test]
 +fn joins_of_subqueries_follow_the_schema() {
 +    let count =
@@ -2014,7 +2008,6 @@ index 000000000..85be0cbf6
 +                s.as_written.set(as_written);
 +                rows(&mut s, &sql).map_err(|e| e.to_string())
 +            });
-+            eprintln!("{change} {sql}: {results:?}");
 +            assert_eq!(results[0], results[1], "{change} {sql}");
 +        }
 +    }
@@ -2203,10 +2196,10 @@ index 000000000..85be0cbf6
 +}
 diff --git a/crates/kvist-sql/src/executor/outer_joins.rs b/crates/kvist-sql/src/executor/outer_joins.rs
 new file mode 100644
-index 000000000..72dfbb0fb
+index 000000000..2024a01f7
 --- /dev/null
 +++ b/crates/kvist-sql/src/executor/outer_joins.rs
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,432 @@
 +//! Outer joins whose extra rows a later condition leaves out.
 +//!
 +//! In `a LEFT JOIN b ON ... WHERE b.x = 1`, the condition is not true for a row of `a` without a `b`,
@@ -2220,7 +2213,6 @@ index 000000000..72dfbb0fb
 +use super::derived::Purity;
 +use super::describe::Describer;
 +use super::*;
-+use crate::eval::volatile_calls;
 +use crate::parser::may_be_named;
 +use crate::parser::optional_rows::marked;
 +
@@ -2240,17 +2232,15 @@ index 000000000..72dfbb0fb
 +    Other(Vec<(Option<String>, String)>),
 +}
 +
-+/// What to run in place of a subquery in an expression. This is found once, not for each outer row.
++/// What to run in place of a subquery in an expression. This is found once, not for each outer row:
++/// it only depends on names, which stand for the same tables in all runs of a statement.
 +#[derive(Clone, Default)]
 +pub(super) enum Joins {
 +    #[default]
 +    Unknown,
-+    Known {
-+        /// The subquery with inner joins in place of outer ones. `None` if it runs as written.
-+        inner: Option<Arc<Query>>,
-+        /// The `volatile_calls` before. Later ones may have changed what the names stand for.
-+        calls: u64,
-+    },
++    AsWritten,
++    /// The subquery with inner joins in place of outer ones.
++    Inner(Arc<Query>),
 +}
 +
 +/// Finds the tables that a condition needs a row of.
@@ -2263,27 +2253,30 @@ index 000000000..72dfbb0fb
 +}
 +
 +impl Session {
-+    /// Call `run` for `sel`, with inner joins in place of outer ones where that gives the same rows.
-+    pub(super) fn with_inner_joins<T>(
++    /// Run a `SELECT` with inner joins in place of outer ones where that gives the same rows. `None`
++    /// if there are none, then the caller goes on. So queries without outer joins have the same code
++    /// as before: a second call of `exec_select` made their joins slower.
++    #[allow(clippy::type_complexity)]
++    #[inline(never)]
++    pub(super) fn exec_inner_joins(
 +        &self,
++        body: &SetExpr,
 +        sel: &SelectStmt,
++        params: &[Value],
 +        ctes: &CteMap,
-+        run: impl Fn(&SelectStmt) -> SqlResult<T>,
-+    ) -> SqlResult<T> {
++        (order_by, limit_hint, offer): (&[OrderByExpr], Option<usize>, Option<&Offer>),
++    ) -> Option<SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)>> {
 +        if self.joins_are_known.replace(false) {
-+            return run(sel);
++            return None;
 +        }
-+        if let Some(reduced) = self.reduce_outer_joins(sel, ctes) {
-+            return match run(&reduced) {
-+                // An inner join may apply a condition to rows that the outer join leaves out before.
-+                Err(e) => {
-+                    self.if_original_may_work(e)?;
-+                    self.run_as_written(|| run(sel))
-+                }
-+                res => res,
-+            };
-+        }
-+        run(sel)
++        let reduced = SetExpr::Select(self.reduce_outer_joins(sel, ctes)?);
++        let run = |body| self.exec_set_expr(body, params, ctes, order_by, limit_hint, offer);
++        self.joins_are_known.set(true);
++        // An inner join may apply a condition to rows that the outer join leaves out before.
++        Some(run(&reduced).or_else(|e| {
++            self.if_original_may_work(e)?;
++            self.run_as_written(|| run(body))
++        }))
 +    }
 +
 +    /// Run a subquery of an expression, whose `joins` may be known from an earlier run.
@@ -2298,13 +2291,10 @@ index 000000000..72dfbb0fb
 +            SetExpr::Select(sel) if sq.with.is_empty() && !self.as_written.get() => sel,
 +            _ => return self.exec_query_with_ctes(sq, params, ctes),
 +        };
-+        let now = volatile_calls();
-+        let set_joins = |inner| self.set_joins(sq, Joins::Known { inner, calls: now });
-+        let inner = match joins {
-+            Joins::Known { inner, calls } if calls == now => inner,
-+            _ => {
-+                let inner = self.reduce_outer_joins(sel, ctes).map(|sel| {
-+                    Arc::new(Query {
++        let joins = match joins {
++            Joins::Unknown => {
++                let joins = match self.reduce_outer_joins(sel, ctes) {
++                    Some(sel) => Joins::Inner(Arc::new(Query {
 +                        with: Vec::new(),
 +                        recursive: false,
 +                        body: SetExpr::Select(sel),
@@ -2313,11 +2303,13 @@ index 000000000..72dfbb0fb
 +                        offset: sq.offset.clone(),
 +                        locking: sq.locking.clone(),
 +                        id: sq.id,
-+                    })
-+                });
-+                set_joins(inner.clone());
-+                inner
++                    })),
++                    None => Joins::AsWritten,
++                };
++                self.set_joins(sq, joins.clone());
++                joins
 +            }
++            known => known,
 +        };
 +        let run = |query| {
 +            self.joins_are_known.set(true);
@@ -2325,13 +2317,13 @@ index 000000000..72dfbb0fb
 +            self.joins_are_known.set(false);
 +            res
 +        };
-+        let Some(inner) = inner else {
++        let Joins::Inner(inner) = joins else {
 +            return run(sq);
 +        };
 +        run(&inner).or_else(|e| {
 +            self.if_original_may_work(e)?;
 +            // The next outer row would fail as well.
-+            set_joins(None);
++            self.set_joins(sq, Joins::AsWritten);
 +            self.run_as_written(|| self.exec_query_with_ctes(sq, params, ctes))
 +        })
 +    }

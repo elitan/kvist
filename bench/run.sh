@@ -1,8 +1,8 @@
 #!/bin/bash
-# One test with and without the part that it is for.
+# The tests of this change, before it is pushed.
 set -u
 git clone -q --depth 1 --branch main https://github.com/elitan/kvist src
-cd src; git apply ../bench/change.patch || exit 1
-t() { cargo test -p kvist-sql --lib -- --nocapture --test-threads 1 joins_of_subqueries 2>&1 | grep -v "Compiling" | grep -v Downloaded | tail -60; }
-t; echo "== without the check of calls"
-sed -i 's/ if calls == now => inner/ if calls <= now => inner/' crates/kvist-sql/src/executor/outer_joins.rs; git diff --stat | tail -1; grep -c "calls <= now" crates/kvist-sql/src/executor/outer_joins.rs; t
+cd src; git log --oneline -1 | cat; git apply ../bench/change.patch || exit 1
+cargo clippy -q -p kvist-sql --all-targets -- -D warnings > ../out/clippy.txt 2>&1; echo "clippy: $?"; tail -40 ../out/clippy.txt
+cargo test -p kvist-sql --lib --test joins --test live_queries --test subqueries --test derived_tables --test bounded_work --no-fail-fast > ../out/all.txt 2>&1
+grep -E "^test result|FAILED|failed|panicked|^error|outer_join" ../out/all.txt | tail -60
