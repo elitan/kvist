@@ -69,6 +69,8 @@ mod copy;
 mod ddl;
 #[cfg(test)]
 mod deferrable_tests;
+#[cfg(test)]
+mod dependent_tests;
 mod describe;
 mod enums;
 mod extensions;

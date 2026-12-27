@@ -4,6 +4,7 @@ use super::columns::enum_name;
 use super::ddl::ObjectName;
 use super::*;
 use crate::composite::{CompositeSchema, RowField, composite_type};
+use crate::entry_search::{Ids, tables_where};
 use crate::eval::pg_quote_ident;
 use crate::pg_catalog::{composite_array_type_oid, composite_type_oid};
 
@@ -172,9 +173,14 @@ impl Session {
 
     fn users_of_composite(&self, ty: &CompositeSchema) -> SqlResult<Users> {
         let uses = |t: &DataType| t.composite().is_some_and(|t| t.is(ty) || t.contains(ty));
+        // Columns have the whole definition of their type, with those of its fields.
+        let ids = Ids {
+            field: "\"id\":",
+            ids: &HashSet::from([ty.id]),
+        };
         let (tables, types, mut functions, views) = self.with_view(|v| {
             Ok((
-                list_tables(v)?,
+                tables_where(v, |raw| ids.are_in(raw))?,
                 list_composites(v)?,
                 list_functions(v)?,
                 list_views(v)?,

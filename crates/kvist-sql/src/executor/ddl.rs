@@ -10,8 +10,13 @@ use serde_json::Value as Json;
 use super::columns::enum_name;
 use super::describe::TableExpr;
 use super::enums::{rename_text, row_exprs};
+use super::sequences::{delete_sequences, with_altered};
 use crate::composite::CompositeSchema;
 use crate::ctid::relations_in;
+use crate::entry_search::{
+    Children, Names, may_use_enum, sequences_in_schema, sequences_owned_by, tables_in_schema,
+    tables_referencing, tables_where, use_pending,
+};
 use crate::eval::pg_quote_ident;
 use crate::extensions::list_extensions;
 use crate::foreign_keys::{has_unique_key, referenced_columns, resolve_new_key};
@@ -183,13 +188,11 @@ impl Session {
             }
             return Err(undefined_schema(&name));
         }
-        let (mut tables, mut views, mut enums) =
-            self.with_view(|v| Ok((list_tables(v)?, list_views(v)?, list_enums(v)?)))?;
-        tables.retain(|t| t.schema.eq_ignore_ascii_case(&name));
+        let (tables, mut views, mut enums) =
+            self.with_view(|v| Ok((tables_in_schema(v, &name)?, list_views(v)?, list_enums(v)?)))?;
         views.retain(|v| v.schema.eq_ignore_ascii_case(&name));
         enums.retain(|e| e.schema.eq_ignore_ascii_case(&name));
-        let mut sequences = self.with_view(|v| list_sequences(v))?;
-        sequences.retain(|s| s.schema.eq_ignore_ascii_case(&name));
+        let sequences = self.with_view(|v| sequences_in_schema(v, &name))?;
         let mut functions = self.with_view(|v| list_functions(v))?;
         functions.retain(|f| f.schema.eq_ignore_ascii_case(&name));
         let mut composites = self.with_view(|v| list_composites(v))?;
@@ -227,9 +230,8 @@ impl Session {
                     .collect();
                 sess.exec_drop_tables(&names, false, true)?;
             }
-            let left = sess.with_view(|v| list_sequences(v))?;
+            let left = sess.with_view(|v| sequences_in_schema(v, &name))?;
             let names: Vec<ObjectName> = (left.into_iter())
-                .filter(|s| s.schema.eq_ignore_ascii_case(&name))
                 .map(|s| (Some(s.schema), s.name))
                 .collect();
             sess.exec_drop_sequences(&names, false, true)?;
@@ -521,17 +523,27 @@ impl Session {
         let list: Vec<&str> = dropped.iter().map(|t| t.name.as_str()).collect();
         let mut wb =
             WriteBatch::new(&self.branch).with_message(format!("DROP TABLE {}", list.join(", ")));
+        let ids: HashSet<u32> = dropped.iter().map(|t| t.id).collect();
         let mut effects = Effects {
             scanned: dropped.iter().map(|t| t.id).collect(),
             rekeyed: dropped.iter().map(|t| t.id).collect(),
             ..Effects::default()
         };
+        let sequences = self.with_view(|v| sequences_owned_by(v, &ids))?;
+        let parents = Names::of_parents(dropped.iter().map(|t| t.name.as_str()))?;
+        let defaults = Names::of_sequences(&sequences)?;
+        let mut others =
+            self.with_view(|v| tables_where(v, |raw| parents.are_in(raw) || defaults.are_in(raw)))?;
+        others.retain(|t| !ids.contains(&t.id));
+        let mut changed = HashSet::new();
+
+        let lower =
+            |schema: &str, name: &str| (schema.to_ascii_lowercase(), name.to_ascii_lowercase());
+        let names: HashSet<_> = dropped.iter().map(|t| lower(&t.schema, &t.name)).collect();
+        let goes =
+            |fk: &ForeignKeyConstraint| names.contains(&lower(&fk.ref_schema, &fk.ref_table));
         let mut detail = Vec::new();
-        let goes = |fk: &ForeignKeyConstraint| dropped.iter().any(|t| fk.references(t));
-        for mut other in self.with_view(|v| list_tables(v))? {
-            if dropped.iter().any(|t| t.id == other.id) {
-                continue;
-            }
+        for other in &mut others {
             if !other.foreign_keys.iter().any(goes) {
                 continue;
             }
@@ -545,7 +557,7 @@ impl Session {
             }));
             if cascade {
                 other.foreign_keys.retain(|fk| !goes(fk));
-                save_table_to_batch(&mut wb, &other)?;
+                changed.insert(other.id);
             }
         }
         let needed: Vec<Needed<'_>> = (dropped.iter())
@@ -553,19 +565,42 @@ impl Session {
             .collect();
         let objects: Vec<String> = needed.iter().map(|n| n.what.clone()).collect();
         self.drop_views_on(&mut wb, &mut effects, needed, &objects, detail, cascade)?;
-        let ids: Vec<u32> = dropped.iter().map(|t| t.id).collect();
+
+        // One search for the views on all of the sequences. Only an error is about a single table.
+        let needed = self.needed_sequences(&sequences);
+        let mut has_views = false;
+        if cascade && !sequences.is_empty() {
+            self.drop_views_on(&mut wb, &mut effects, needed, &[], Vec::new(), true)?;
+        } else if !sequences.is_empty() {
+            effects.leave_unread(&needed);
+            has_views = !self.views_on(needed)?.is_empty();
+        }
+        let mut owned: HashMap<u32, Vec<SequenceSchema>> = HashMap::new();
+        for seq in &sequences {
+            if let Some((table, _)) = &seq.owner {
+                owned.entry(*table).or_default().push(seq.clone());
+            }
+        }
         for t in &dropped {
-            let sequences = self.owned_sequences(t.id, None)?;
+            let Some(sequences) = owned.get(&t.id) else {
+                continue;
+            };
             let what = format!("table {}", self.shown_name(&t.schema, &t.name));
-            self.drop_sequences(
-                &mut wb,
-                &mut effects,
-                &sequences,
-                Some(what),
-                &ids,
-                None,
-                cascade,
-            )?;
+            let mut detail = Vec::new();
+            for other in &mut others {
+                if self.clear_defaults(other, sequences, Some(&what), cascade, &mut detail)? {
+                    changed.insert(other.id);
+                }
+            }
+            // Only without `cascade`.
+            if has_views || !detail.is_empty() {
+                let needed = self.needed_sequences(sequences);
+                self.drop_views_on(&mut wb, &mut effects, needed, &[what], detail, false)?;
+            }
+        }
+        delete_sequences(&mut wb, &sequences);
+        for other in others.iter().filter(|t| changed.contains(&t.id)) {
+            save_table_to_batch(&mut wb, other)?;
         }
         for t in &dropped {
             wb.delete(t.catalog_key());
@@ -637,16 +672,27 @@ impl Session {
                 out.push(t);
             }
         }
-        let mut rest = self.with_view(|v| list_tables(v))?;
-        rest.retain(|t| !out.iter().any(|o| o.id == t.id));
-        let refers = |t: &TableSchema, to: &[TableSchema]| {
-            (t.foreign_keys.iter()).any(|fk| to.iter().any(|p| fk.references(p)))
-        };
-        while let Some(i) = rest.iter().position(|t| refers(t, &out)) {
-            let t = rest.remove(i);
+        let entries = self.with_view(|v| v.kv_scan_prefix(PREFIX_CAT_TABLE))?;
+        let mut children = Children::new(&entries);
+        let mut ids: HashSet<u32> = out.iter().map(|t| t.id).collect();
+        // Those that refer to a table in `out`, by id.
+        let mut found = BTreeMap::new();
+        let mut next = 0;
+        loop {
+            while let Some(parent) = out.get(next) {
+                for t in children.of(parent)? {
+                    if !ids.contains(&t.id) {
+                        found.entry(t.id).or_insert_with(|| t.clone());
+                    }
+                }
+                next += 1;
+            }
+            let Some((_, t)) = found.pop_first() else {
+                return Ok(out);
+            };
             if !cascade {
-                let parent = out.iter().find(|p| refers(&t, std::slice::from_ref(p)));
-                let parent = parent.map_or("", |p| p.name.as_str());
+                let refers = |p: &&TableSchema| t.foreign_keys.iter().any(|fk| fk.references(p));
+                let parent = out.iter().find(refers).map_or("", |p| p.name.as_str());
                 return Err(SqlError::feature_not_supported(
                     "cannot truncate a table referenced in a foreign key constraint",
                 )
@@ -656,9 +702,9 @@ impl Session {
                     t.name
                 )));
             }
+            ids.insert(t.id);
             out.push(t);
         }
-        Ok(out)
     }
 
     fn delete_table_data(&self, wb: &mut WriteBatch, schema: &TableSchema) -> SqlResult<()> {
@@ -883,7 +929,7 @@ impl Session {
                 schema.columns[c].identity = None;
                 schema.columns[c].default_expr = None;
                 let sequences = self.owned_sequences(schema.id, Some(name))?;
-                self.drop_sequences(wb, effects, &sequences, None, &[], Some(schema), false)
+                self.drop_sequences(wb, effects, &sequences, None, Some(schema), false)
             }
             AlterTableAction::AlterColumnAddIdentity {
                 name,
@@ -1315,15 +1361,7 @@ impl Session {
                 let (column, table) = (pg_quote_ident(name), pg_quote_ident(&schema.name));
                 rows = self.drop_column(wb, schema, c, rows, cascade)?;
                 let what = format!("column {column} of table {table}");
-                self.drop_sequences(
-                    wb,
-                    effects,
-                    &sequences,
-                    Some(what),
-                    &[],
-                    Some(schema),
-                    cascade,
-                )?;
+                self.drop_sequences(wb, effects, &sequences, Some(&what), Some(schema), cascade)?;
             }
         }
         Ok(())
@@ -1427,9 +1465,9 @@ impl Session {
         let is_stale = |fk: &ForeignKeyConstraint| {
             fk.references(before) && is_valid(fk, before) && !is_valid(fk, &unchanged)
         };
-        for mut t in self.with_view(|v| list_tables(v))? {
-            let is_self = t.id == after.id;
-            let t = if is_self { &mut *after } else { &mut t };
+        let mut tables = self.with_view(|v| tables_referencing(v, before))?;
+        use_pending(wb, &mut tables)?;
+        for (t, is_self) in with_altered(&mut tables, Some(after)) {
             if !t.foreign_keys.iter().any(is_stale) {
                 continue;
             }
@@ -1586,7 +1624,7 @@ impl Session {
         schema: &mut TableSchema,
         f: impl Fn(&mut ForeignKeyConstraint),
     ) -> SqlResult<()> {
-        for mut other in self.with_view(|v| list_tables(v))? {
+        for mut other in self.with_view(|v| tables_referencing(v, schema))? {
             let mut fks = (other.foreign_keys.iter_mut())
                 .filter(|fk| fk.references(schema))
                 .peekable();
@@ -1771,9 +1809,8 @@ impl Session {
                 rows.iter().map(|(_, r)| r),
                 &self.interrupt,
             )?;
-            for child in list_tables(&ov)? {
-                if child.id != schema.id && child.foreign_keys.iter().any(|f| f.references(schema))
-                {
+            for child in tables_referencing(&ov, schema)? {
+                if child.id != schema.id {
                     let rows = (ov.kv_scan_prefix(&row_prefix(child.id))?.iter())
                         .map(|(_, raw)| child.decode_row(raw))
                         .collect::<Result<Vec<_>, _>>()?;
@@ -1976,10 +2013,16 @@ impl Session {
         Ok(())
     }
 
+    /// The tables that may have columns of an enum type or casts to it.
+    fn tables_with_enum(&self, ty: &EnumSchema) -> SqlResult<Vec<TableSchema>> {
+        let may_use = may_use_enum(&ty.name)?;
+        self.with_view(|v| tables_where(v, may_use))
+    }
+
     /// The columns that have an enum as their type, as `(table, column)`.
     fn columns_with_type(&self, ty: &EnumSchema) -> SqlResult<Vec<(TableSchema, usize)>> {
         let mut found = Vec::new();
-        for t in self.with_view(|v| list_tables(v))? {
+        for t in self.tables_with_enum(ty)? {
             let columns = self.columns_of_type(&t, ty)?;
             found.extend(columns.into_iter().map(|c| (t.clone(), c)));
         }
@@ -2064,7 +2107,7 @@ impl Session {
 
     /// Bring the order of a changed enum to the expressions that tables have about it.
     fn refresh_enum_order(&mut self, ty: &EnumSchema) -> SqlResult<()> {
-        for mut table in self.with_view(|v| list_tables(v))? {
+        for mut table in self.tables_with_enum(ty)? {
             if self.columns_of_type(&table, ty)?.is_empty() {
                 continue;
             }
@@ -2135,7 +2178,7 @@ impl Session {
         wb.delete(enum_catalog_key_in_schema(&ty.schema, &ty.name));
         wb.put(key, to_json(&renamed)?);
         let mut effects = Effects::default();
-        for mut table in self.with_view(|v| list_tables(v))? {
+        for mut table in self.tables_with_enum(ty)? {
             let columns = self.columns_of_type(&table, ty)?;
             let changed = with_renamed_casts(&table, &old, &new)?;
             let casts = changed.is_some();

@@ -7,6 +7,9 @@ use super::ddl::ObjectName;
 use super::view_binding::Rename;
 use super::view_deps::Needed;
 use super::*;
+use crate::entry_search::{
+    Ids, Names, sequences_owned_by, table_with_id, tables_where, use_pending,
+};
 use crate::eval::pg_quote_ident;
 use crate::pg_catalog::table_oid;
 
@@ -642,8 +645,7 @@ impl Session {
         let Some((table, column)) = &seq.owner else {
             return Ok(false);
         };
-        let tables = self.with_view(|v| list_tables(v))?;
-        let table = tables.iter().find(|t| t.id == *table);
+        let table = self.with_view(|v| table_with_id(v, *table))?;
         Ok(table.is_some_and(|t| {
             (t.col_index(column)).is_some_and(|c| t.columns[c].identity.is_some())
         }))
@@ -666,9 +668,9 @@ impl Session {
         let message = format!("ALTER SEQUENCE {name}");
         self.run_atomic_stmt(&message, |sess| {
             if seq.implicit.is_some() {
-                let tables = sess.with_view(|v| list_tables(v))?;
                 let owner = seq.owner.as_ref().map(|o| o.0);
-                for mut t in tables.into_iter().filter(|t| Some(t.id) == owner) {
+                let table = owner.map(|id| sess.with_view(|v| table_with_id(v, id)));
+                if let Some(mut t) = table.transpose()?.flatten() {
                     let mut wb = WriteBatch::new(&sess.branch).with_message(&message);
                     sess.adopt_implicit_sequences(&mut wb, &mut t)?;
                     save_table_to_batch(&mut wb, &t)?;
@@ -704,9 +706,7 @@ impl Session {
                         AlterSequenceAction::SetSchema(schema) => {
                             let schema = sess.schema_for_new(Some(schema), &mut effects)?;
                             if let Some((table, _)) = &seq.owner {
-                                let table = (sess.with_view(|v| list_tables(v))?)
-                                    .into_iter()
-                                    .find(|t| t.id == *table);
+                                let table = sess.with_view(|v| table_with_id(v, *table))?;
                                 return Err(SqlError::feature_not_supported(
                                     "cannot move an owned sequence into another schema",
                                 )
@@ -738,7 +738,9 @@ impl Session {
                     wb.delete(seq.catalog_key());
                     let old = seq.clone();
                     (seq.schema, seq.name) = (schema, new);
-                    for mut t in sess.with_view(|v| list_tables(v))? {
+                    let names = Names::of_sequences(std::slice::from_ref(&old))?;
+                    let users = sess.with_view(|v| tables_where(v, |raw| names.are_in(raw)))?;
+                    for mut t in users {
                         let mut changed = false;
                         for expr in (t.columns.iter_mut()).filter_map(|c| c.default_expr.as_mut()) {
                             changed |= rename_in(expr, &old, &seq);
@@ -778,89 +780,102 @@ impl Session {
         }
         let mut wb = WriteBatch::new(&self.branch).with_message("DROP SEQUENCE");
         let mut effects = Effects::default();
-        self.drop_sequences(&mut wb, &mut effects, &dropped, None, &[], None, cascade)?;
+        self.drop_sequences(&mut wb, &mut effects, &dropped, None, None, cascade)?;
         self.commit_or_stage(wb, effects)?;
         Ok(QueryResult::empty("DROP SEQUENCE"))
     }
 
     /// Drop sequences. Defaults and views that use them go too with `cascade`, or else make this fail.
-    /// The tables with the ids in `dropped_tables` need no care, as they are dropped as well.
     /// `altered` is saved by the caller. `owner` is what they are dropped with, if anything.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn drop_sequences(
         &self,
         wb: &mut WriteBatch,
         effects: &mut Effects,
         dropped: &[SequenceSchema],
-        owner: Option<String>,
-        dropped_tables: &[u32],
-        mut altered: Option<&mut TableSchema>,
+        owner: Option<&str>,
+        altered: Option<&mut TableSchema>,
         cascade: bool,
     ) -> SqlResult<()> {
         if dropped.is_empty() {
             return Ok(());
         }
+        let names = Names::of_sequences(dropped)?;
+        let implicit = dropped.iter().filter(|s| s.implicit.is_some());
+        let tables = implicit.flat_map(|s| &s.owner).map(|o| o.0).collect();
+        let ids = Ids {
+            field: "\"id\":",
+            ids: &tables,
+        };
+        let mut users =
+            self.with_view(|v| tables_where(v, |raw| names.are_in(raw) || ids.are_in(raw)))?;
+        use_pending(wb, &mut users)?;
         let mut detail = Vec::new();
-        for mut t in self.with_view(|v| list_tables(v))? {
-            if dropped_tables.contains(&t.id) {
-                continue;
-            }
-            let altered = altered.as_deref_mut().filter(|a| a.id == t.id);
-            let is_altered = altered.is_some();
-            let t = altered.unwrap_or(&mut t);
-            let table = pg_quote_ident(&t.name);
-            let mut changed = false;
-            for (c, col) in t.columns.iter_mut().enumerate() {
-                let used = dropped.iter().find(|s| match &col.default_expr {
-                    _ if col.auto_increment => {
-                        s.implicit == Some(c) && s.owner.as_ref().is_some_and(|o| o.0 == t.id)
-                    }
-                    Some(e) => uses_sequence(e, s),
-                    None => false,
-                });
-                let Some(seq) = used else { continue };
-                if col.identity.is_some() && owner.is_none() {
-                    let sequence = pg_quote_ident(&seq.name);
-                    let column = format!("column {} of table {table}", pg_quote_ident(&col.name));
-                    return Err(SqlError::Pg {
-                        code: "2BP01",
-                        message: format!(
-                            "cannot drop sequence {sequence} because {column} requires it"
-                        ),
-                    }
-                    .with_hint(format!("You can drop {column} instead.")));
-                }
-                if !cascade {
-                    let sequence = self.shown_name(&seq.schema, &seq.name);
-                    detail.push(format!(
-                        "default value for column {} of table {table} depends on sequence {sequence}",
-                        col.name
-                    ));
-                    continue;
-                }
-                col.default_expr = None;
-                col.auto_increment = false;
-                changed = true;
-            }
-            if changed && !is_altered {
+        for (t, is_altered) in with_altered(&mut users, altered) {
+            if self.clear_defaults(t, dropped, owner, cascade, &mut detail)? && !is_altered {
                 save_table_to_batch(wb, t)?;
             }
         }
-        let relations: Vec<Needed<'_>> = (dropped.iter())
-            .map(|s| self.needed_relation("sequence", &s.schema, &s.name))
-            .collect();
+        let needed = self.needed_sequences(dropped);
         let objects = match owner {
-            Some(owner) => vec![owner],
-            None => relations.iter().map(|r| r.what.clone()).collect(),
+            Some(owner) => vec![owner.to_string()],
+            None => needed.iter().map(|n| n.what.clone()).collect(),
         };
-        self.drop_views_on(wb, effects, relations, &objects, detail, cascade)?;
-        for seq in dropped {
-            if seq.implicit.is_none() {
-                wb.delete(seq.catalog_key());
-            }
-            wb.delete(seq.state_key());
-        }
+        self.drop_views_on(wb, effects, needed, &objects, detail, cascade)?;
+        delete_sequences(wb, dropped);
         Ok(())
+    }
+
+    pub(super) fn needed_sequences<'a>(&self, sequences: &'a [SequenceSchema]) -> Vec<Needed<'a>> {
+        (sequences.iter())
+            .map(|s| self.needed_relation("sequence", &s.schema, &s.name))
+            .collect()
+    }
+
+    /// Remove the defaults of `t` that use `dropped` sequences, see [`Session::drop_sequences`].
+    /// Returns whether there were any. Without `cascade` they stay, and are added to `detail`.
+    pub(super) fn clear_defaults(
+        &self,
+        t: &mut TableSchema,
+        dropped: &[SequenceSchema],
+        owner: Option<&str>,
+        cascade: bool,
+        detail: &mut Vec<String>,
+    ) -> SqlResult<bool> {
+        let table = pg_quote_ident(&t.name);
+        let mut changed = false;
+        for (c, col) in t.columns.iter_mut().enumerate() {
+            let used = dropped.iter().find(|s| match &col.default_expr {
+                _ if col.auto_increment => {
+                    s.implicit == Some(c) && s.owner.as_ref().is_some_and(|o| o.0 == t.id)
+                }
+                Some(e) => uses_sequence(e, s),
+                None => false,
+            });
+            let Some(seq) = used else { continue };
+            if col.identity.is_some() && owner.is_none() {
+                let sequence = pg_quote_ident(&seq.name);
+                let column = format!("column {} of table {table}", pg_quote_ident(&col.name));
+                return Err(SqlError::Pg {
+                    code: "2BP01",
+                    message: format!(
+                        "cannot drop sequence {sequence} because {column} requires it"
+                    ),
+                }
+                .with_hint(format!("You can drop {column} instead.")));
+            }
+            if !cascade {
+                let sequence = self.shown_name(&seq.schema, &seq.name);
+                detail.push(format!(
+                    "default value for column {} of table {table} depends on sequence {sequence}",
+                    col.name
+                ));
+                continue;
+            }
+            col.default_expr = None;
+            col.auto_increment = false;
+            changed = true;
+        }
+        Ok(changed)
     }
 
     /// The sequences that belong to a table, or to one of its columns.
@@ -869,13 +884,13 @@ impl Session {
         table: u32,
         column: Option<&str>,
     ) -> SqlResult<Vec<SequenceSchema>> {
-        let mut all = self.with_view(|v| list_sequences(v))?;
-        all.retain(|s| {
-            s.owner.as_ref().is_some_and(|(t, c)| {
-                *t == table && column.is_none_or(|name| c.eq_ignore_ascii_case(name))
-            })
+        let mut owned = self.with_view(|v| sequences_owned_by(v, &HashSet::from([table])))?;
+        owned.retain(|s| {
+            s.owner
+                .as_ref()
+                .is_some_and(|(_, c)| column.is_none_or(|name| c.eq_ignore_ascii_case(name)))
         });
-        Ok(all)
+        Ok(owned)
     }
 
     /// For `TRUNCATE ... RESTART IDENTITY`.
@@ -892,16 +907,14 @@ impl Session {
         let owned = self.with_view(|v| {
             let mut ov = OverlayView::new(v);
             ov.apply_batch(wb);
-            list_sequences(&ov)
+            sequences_owned_by(&ov, &HashSet::from([table.id]))
         })?;
         for mut seq in owned {
-            if seq.owner.as_ref().is_some_and(|o| o.0 == table.id) {
-                seq.state_id = self.alloc_object_id(wb, 1)?;
-                seq.state_column = 0;
-                seq.first = seq.start;
-                seq.first_is_called = false;
-                save_sequence(wb, &seq)?;
-            }
+            seq.state_id = self.alloc_object_id(wb, 1)?;
+            seq.state_column = 0;
+            seq.first = seq.start;
+            seq.first_is_called = false;
+            save_sequence(wb, &seq)?;
         }
         Ok(())
     }
@@ -935,6 +948,30 @@ impl Session {
             },
             _ => Ok(None),
         }
+    }
+}
+
+/// `tables` by id, with `altered` in place of the one that it is a new version of. Tells which one
+/// that is.
+pub(super) fn with_altered<'a>(
+    tables: &'a mut [TableSchema],
+    altered: Option<&'a mut TableSchema>,
+) -> Vec<(&'a mut TableSchema, bool)> {
+    let id = altered.as_ref().map(|t| t.id);
+    let others = (tables.iter_mut()).filter(|t| Some(t.id) != id);
+    let mut all: Vec<_> = (others.map(|t| (t, false)))
+        .chain(altered.map(|t| (t, true)))
+        .collect();
+    all.sort_by_key(|(t, _)| t.id);
+    all
+}
+
+pub(super) fn delete_sequences(wb: &mut WriteBatch, dropped: &[SequenceSchema]) {
+    for seq in dropped {
+        if seq.implicit.is_none() {
+            wb.delete(seq.catalog_key());
+        }
+        wb.delete(seq.state_key());
     }
 }
 

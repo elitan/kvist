@@ -466,3 +466,64 @@ fn views_follow_changes_in_their_own_transaction() {
     assert_eq!(q(&mut s, "SELECT a FROM w"), "2");
     assert_eq!(code(&mut s, "ALTER TABLE u DROP COLUMN b"), STILL_NEEDED);
 }
+
+/// Each error is about the first table that something else needs, with all that needs it.
+#[test]
+fn dropping_tables_whose_sequences_are_used() {
+    let session = || {
+        let mut s = sess(&store());
+        s.execute_sql(
+            "CREATE SCHEMA app; CREATE TABLE a (id SERIAL PRIMARY KEY);
+             CREATE TABLE app.b (id SERIAL PRIMARY KEY); CREATE TABLE plain (id INT);
+             CREATE TABLE c (x INT DEFAULT nextval('app.b_id_seq'), y INT DEFAULT nextval('a_id_seq'),
+                 z INT DEFAULT nextval('app.b_id_seq'));
+             CREATE VIEW v AS SELECT nextval('app.b_id_seq') AS n; CREATE VIEW w AS SELECT n FROM v;
+             CREATE VIEW other AS SELECT x FROM c",
+        )
+        .unwrap();
+        s
+    };
+    let error = |s: &mut Session, sql: &str| match s.execute_sql(sql).unwrap_err() {
+        e if e.sqlstate() == STILL_NEEDED => format!("{e:?}"),
+        e => panic!("{e:?}"),
+    };
+    let on_b = "default value for column x of table c depends on sequence app.b_id_seq
+default value for column z of table c depends on sequence app.b_id_seq
+view v depends on sequence app.b_id_seq
+view w depends on view v"
+        .replace('\n', "\\n");
+    let mut s = session();
+    for sql in ["DROP TABLE plain, app.b, a", "DROP TABLE app.b"] {
+        let e = error(&mut s, sql);
+        assert!(e.contains("cannot drop table app.b because"), "{e}");
+        assert!(e.contains(&on_b), "{e}");
+    }
+    let e = error(&mut s, "DROP TABLE plain, a, app.b");
+    assert!(e.contains("cannot drop table a because"), "{e}");
+    assert!(
+        e.contains("column y of table c depends on sequence a_id_seq"),
+        "{e}"
+    );
+    assert!(!e.contains("b_id_seq"), "{e}");
+    s.execute_sql("ALTER TABLE c ALTER x DROP DEFAULT, ALTER y DROP DEFAULT, ALTER z DROP DEFAULT")
+        .unwrap();
+    let e = error(&mut s, "DROP TABLE a, app.b");
+    assert!(e.contains("cannot drop table app.b because"), "{e}");
+    assert!(!e.contains("default value"), "{e}");
+    assert_eq!(views(&mut s), "other v w");
+
+    for sql in [
+        "DROP TABLE a, plain, app.b CASCADE",
+        "DROP SCHEMA app CASCADE",
+    ] {
+        let mut s = session();
+        s.execute_sql(sql).unwrap();
+        assert_eq!(views(&mut s), "other", "{sql}");
+        s.execute_sql("INSERT INTO c (y) VALUES (1)").unwrap();
+        assert_eq!(
+            q(&mut s, "SELECT x IS NULL AND z IS NULL FROM c"),
+            "t",
+            "{sql}"
+        );
+    }
+}
