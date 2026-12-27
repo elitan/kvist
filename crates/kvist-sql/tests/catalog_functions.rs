@@ -13,6 +13,32 @@ const TYPES: &str = "SELECT attrelid::regclass, attname, format_type(atttypid, a
                      FROM pg_attribute WHERE attname = 'm' ORDER BY 1";
 
 #[test]
+fn every_type_has_functions_that_are_known() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TYPE mood AS ENUM ('sad'); CREATE TYPE pair AS (a INT); CREATE TABLE _t (id INT)",
+    );
+    let sql =
+        "SELECT count(*) > 70, count(*) = count(nullif(typinput, '-')), count(*) = count(typsend),
+                      count(DISTINCT typinput) = count(DISTINCT typinput::regproc::oid),
+                      count(DISTINCT typsend::regprocedure::text) > 30 FROM pg_type";
+    assert_eq!(q(&mut s, sql), "t|t|t|t|t");
+    let sql =
+        "SELECT typname, typinput::regprocedure::text, typoutput::regprocedure::text FROM pg_type
+               WHERE typname IN ('geometry', 'geography', 'vector', '_vector', '_t') ORDER BY 1";
+    assert_eq!(
+        q(&mut s, sql),
+        "_t|record_in(cstring,oid,integer)|record_out(record);\
+         _vector|array_in(cstring,oid,integer)|array_out(anyarray);\
+         geography|geography_in(cstring,oid,integer)|geography_out(geography);\
+         geometry|geometry_in(cstring)|geometry_out(geometry);\
+         vector|vector_in(cstring,oid,integer)|vector_out(vector)"
+    );
+}
+
+#[test]
 fn catalog_functions_resolve_every_kind_of_object() {
     let st = store();
     let mut s = sess(&st);

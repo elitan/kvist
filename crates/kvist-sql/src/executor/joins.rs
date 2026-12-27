@@ -345,6 +345,10 @@ pub(super) fn is_constant_cast(expr: &Expr) -> bool {
                 name.as_str(),
                 "__kvist_regclass"
                     | "__kvist_regclass_oid"
+                    | "__kvist_regproc"
+                    | "__kvist_regproc_oid"
+                    | "__kvist_regprocedure"
+                    | "__kvist_regprocedure_oid"
                     | "__kvist_regtype"
                     | "__kvist_regtype_array"
                     | "__kvist_regnamespace"

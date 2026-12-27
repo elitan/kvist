@@ -323,12 +323,42 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
     }
 }
 
-/// A `regclass` is a number here, but its text is the name of the relation.
+/// A type like `regclass`: a number here, but its text is the name of an object. These functions
+/// stand for a cast to it.
+struct RegType {
+    cast: &'static str,
+    /// The name.
+    text: &'static str,
+    /// Always a number, also if it is made from one.
+    oid: &'static str,
+}
+
+const REGCLASS: RegType = RegType {
+    cast: "__kvist_regclass",
+    text: "__kvist_regclass_text",
+    oid: "__kvist_regclass_oid",
+};
+
+const REGPROC: RegType = RegType {
+    cast: "__kvist_regproc",
+    text: "__kvist_regproc_text",
+    oid: "__kvist_regproc_oid",
+};
+
+const REGPROCEDURE: RegType = RegType {
+    cast: "__kvist_regprocedure",
+    text: "__kvist_regprocedure_text",
+    oid: "__kvist_regprocedure_oid",
+};
+
+const REG_TYPES: [&RegType; 3] = [&REGCLASS, &REGPROC, &REGPROCEDURE];
+
+/// Show a `regclass` and the like as text.
 fn show_regclass(expr: &mut Expr) {
     if let Expr::Function { name, .. } = expr
-        && name == REGCLASS
+        && let Some(reg) = REG_TYPES.iter().find(|r| r.cast == name)
     {
-        *name = "__kvist_regclass_text".into();
+        *name = reg.text.into();
     }
 }
 
@@ -366,25 +396,31 @@ fn for_each_output(query: &mut Query, f: fn(&mut Expr)) {
     query.order_by.iter_mut().for_each(|o| f(&mut o.expr));
 }
 
-const REGCLASS: &str = "__kvist_regclass";
-/// Always a number, also if it is made from one.
-const REGCLASS_OID: &str = "__kvist_regclass_oid";
-
 /// Make a `regclass`, or the result of a subquery that is one, a number.
 fn regclass_to_oid(expr: &mut Expr) {
     match expr {
-        Expr::Function { name, .. } if name == REGCLASS => *name = REGCLASS_OID.into(),
+        Expr::Function { name, .. } => {
+            if let Some(reg) = REG_TYPES.iter().find(|r| r.cast == name) {
+                *name = reg.oid.into();
+            }
+        }
         Expr::Subquery(query) => for_each_output(query, regclass_to_oid),
         _ => {}
     }
 }
 
-fn is_regclass(expr: &Expr) -> bool {
+fn reg_type(expr: &Expr) -> Option<&'static RegType> {
     match expr {
-        Expr::Function { name, .. } => name == REGCLASS || name == REGCLASS_OID,
-        Expr::Subquery(query) => output(&query.body, 0).is_some_and(is_regclass),
-        _ => false,
+        Expr::Function { name, .. } => {
+            (REG_TYPES.into_iter()).find(|r| r.cast == name || r.oid == name)
+        }
+        Expr::Subquery(query) => output(&query.body, 0).and_then(reg_type),
+        _ => None,
     }
+}
+
+fn is_regclass(expr: &Expr) -> bool {
+    reg_type(expr).is_some()
 }
 
 /// The expression of an output column.
@@ -413,10 +449,13 @@ fn compare_regclasses_in(left: &mut Expr, query: &mut Query) {
         let found = output(&query.body, i);
         if is_regclass(item) {
             regclass_to_oid(item);
-        } else if found.is_some_and(|e| is_regclass(e) && !is_constant_regclass(e)) {
+        } else if let Some(found) = found
+            && let Some(reg) = reg_type(found)
+            && (!is_constant_regclass(found) || reg.cast != REGCLASS.cast)
+        {
             // It may be the name that another query made of a number.
             let operand = std::mem::replace(item, Expr::Default);
-            *item = call(REGCLASS_OID, vec![operand]);
+            *item = call(reg.oid, vec![operand]);
         }
     }
     for_each_output(query, regclass_to_oid);
@@ -437,16 +476,18 @@ fn is_constant_regclass(expr: &Expr) -> bool {
 fn compare_regclasses(left: &mut Expr, right: &mut Expr) {
     let varies = |e: &Expr| is_regclass(e) && !is_constant_regclass(e);
     let any_varies = varies(left) || varies(right);
-    if !is_regclass(left) && !is_regclass(right) {
+    let Some(reg) = reg_type(left).or_else(|| reg_type(right)) else {
         return;
-    }
+    };
+    // `pg_type.typinput` and the like are names of functions.
+    let any_varies = any_varies || reg.cast != REGCLASS.cast;
     for side in [left, right] {
         if is_regclass(side) {
             regclass_to_oid(side);
         } else if any_varies || matches!(side, Expr::Literal(Value::Text(_))) {
             // Not next to a constant: this would keep the other side from using an index.
             let operand = std::mem::replace(side, Expr::Default);
-            *side = call(REGCLASS_OID, vec![operand]);
+            *side = call(reg.oid, vec![operand]);
         }
     }
 }
@@ -4898,8 +4939,15 @@ impl Parser {
         if self.eat(&Token::Dot) {
             tname = self.parse_ident().unwrap_or_default();
         }
+        let is_array = matches!(self.peek(), Token::LBracket);
         if tname.eq_ignore_ascii_case("regclass") {
-            lhs = call(REGCLASS, vec![lhs]);
+            lhs = call(REGCLASS.cast, vec![lhs]);
+        } else if tname.eq_ignore_ascii_case("regproc") && !is_array {
+            regclass_to_oid(&mut lhs);
+            lhs = call(REGPROC.cast, vec![lhs]);
+        } else if tname.eq_ignore_ascii_case("regprocedure") && !is_array {
+            regclass_to_oid(&mut lhs);
+            lhs = call(REGPROCEDURE.cast, vec![lhs]);
         } else if tname.eq_ignore_ascii_case("regtype") {
             let is_array = if self.eat(&Token::LBracket) {
                 self.expect(&Token::RBracket)?;

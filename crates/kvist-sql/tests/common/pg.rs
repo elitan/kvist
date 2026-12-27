@@ -280,7 +280,7 @@ fn same_value(a: &Option<String>, b: &Option<String>) -> bool {
 fn same_types(pg: &[i32], kv: &[i32]) -> bool {
     // Kvist has no types of their own for these.
     let base = |oid: &i32| match oid {
-        18 | 19 | 26 | 705 | 1042 | 1043 | 2206 => 25,
+        18 | 19 | 24 | 26 | 705 | 1042 | 1043 | 2202 | 2206 => 25,
         114 => 3802,
         199 => 3807,
         1015 => 1009,

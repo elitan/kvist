@@ -746,6 +746,10 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         "current_date" => T::Date,
         "__kvist_regclass"
         | "__kvist_regclass_oid"
+        | "__kvist_regproc"
+        | "__kvist_regproc_oid"
+        | "__kvist_regprocedure"
+        | "__kvist_regprocedure_oid"
         | "__kvist_regnamespace"
         | "pg_current_xact_id"
         | "nextval"
@@ -757,7 +761,12 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
             Some(T::Array(_)) => T::Array(Box::new(T::Int4)),
             _ => T::Int4,
         },
-        "__kvist_enum_label" | "__kvist_regclass_text" | "pg_get_serial_sequence" => T::Text,
+        "__kvist_enum_label"
+        | "__kvist_regclass_text"
+        | "__kvist_regproc_text"
+        | "__kvist_regprocedure_text"
+        | "pg_get_serial_sequence"
+        | "pg_tablespace_location" => T::Text,
         "pg_partition_ancestors" => first?,
         "date_trunc" => match args.get(1).cloned().flatten()? {
             T::Date => T::Timestamptz,

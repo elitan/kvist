@@ -13,6 +13,7 @@ use super::ddl::undefined_object;
 use super::describe::{Relation as Columns, view_too_deep};
 use super::procedures::{not_a_procedure, wrong_kind};
 use super::select::item_name;
+use super::sequences::parse_object_name;
 use super::*;
 use crate::builtins::is_builtin;
 use crate::composite::{CompositeSchema, RowType, composite_type};
@@ -20,7 +21,7 @@ use crate::entry_search::{Ids, Names, tables_where};
 use crate::eval::pg_quote_ident;
 use crate::helpers::quote_literal;
 use crate::parser::{NAMED_ARG, VARIADIC_ARG, argument_value};
-use crate::pg_catalog::function_oid;
+use crate::pg_catalog::{KNOWN_BUILTINS, KnownBuiltin, function_oid};
 use crate::plpgsql::{
     self, Argument, ArgumentMode, Budget, Function, Notice, Params, PlPgSqlHost, Returned, Returns,
     ScalarType, Severity, Signature, TriggerCall, TriggerEvent, TypeSpec,
@@ -1199,6 +1200,173 @@ impl Session {
             _ => arguments_text(f, has_defaults),
         }))
     }
+}
+
+// ---- `regproc` and `regprocedure`
+
+/// A function that such a name can mean.
+struct Named {
+    oid: i64,
+    /// The types of its arguments, as `regprocedure` shows them.
+    args: String,
+    is_overloaded: bool,
+}
+
+impl Session {
+    /// The functions with a name, those of PostgreSQL first.
+    fn all_named(&self, schema: Option<&str>, name: &str) -> SqlResult<Vec<Named>> {
+        let mut found = Vec::new();
+        if schema.is_none_or(|s| s == "pg_catalog") {
+            let known = KNOWN_BUILTINS.iter().filter(|f| f.name == name);
+            found.extend(known.map(|f| Named {
+                oid: f.oid,
+                args: f.args.clone(),
+                is_overloaded: f.is_overloaded,
+            }));
+        }
+        let full_name = match schema {
+            Some(schema) => format!("{schema}.{name}"),
+            None => name.into(),
+        };
+        for f in self.functions_named(&full_name)? {
+            let args = input_types(&f.schema);
+            // One in an earlier schema hides those with the same arguments.
+            if found.iter().all(|other| other.args != args) {
+                found.push(Named {
+                    oid: function_oid(f.schema.id),
+                    args,
+                    is_overloaded: false,
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    /// The OID of `name`, or of `name(type, ...)` if `with_args`.
+    pub(super) fn function_with_name(&self, text: &str, with_args: bool) -> SqlResult<i64> {
+        let undefined = || SqlError::Pg {
+            code: "42883",
+            message: format!("function \"{text}\" does not exist"),
+        };
+        let text = text.trim();
+        if text == "-" {
+            return Ok(0);
+        }
+        if text.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(oid) = text.parse()
+        {
+            return Ok(oid);
+        }
+        if !with_args {
+            let (schema, name) = parse_object_name(text)?;
+            let found = self.all_named(schema.as_deref(), &name)?;
+            return match &found[..] {
+                [] => Err(undefined()),
+                [f] if !f.is_overloaded => Ok(f.oid),
+                _ => Err(SqlError::Pg {
+                    code: "42725",
+                    message: format!("more than one function named \"{text}\""),
+                }),
+            };
+        }
+        let invalid = |message: &str| SqlError::Pg {
+            code: "22P02",
+            message: message.into(),
+        };
+        if !text.contains('(') {
+            return Err(invalid("expected a left parenthesis"));
+        }
+        if !text.ends_with(')') {
+            return Err(invalid("expected a right parenthesis"));
+        }
+        // As `regprocedure` shows them. The parser does not tell all types of these apart.
+        let without_spaces = |s: &str| s.replace(' ', "");
+        let wanted = without_spaces(text.strip_prefix("pg_catalog.").unwrap_or(text));
+        let is_wanted =
+            |f: &&KnownBuiltin| wanted == format!("{}({})", f.name, without_spaces(&f.args));
+        if let Some(f) = KNOWN_BUILTINS.iter().find(is_wanted) {
+            return Ok(f.oid);
+        }
+        let function = parse_function_name(text)?;
+        let mut args = Vec::new();
+        for arg in function.args.iter().flatten() {
+            let mut ty = arg.ty.clone();
+            let is_internal =
+                |n: &String| ["cstring", "internal", "anyarray", "anyenum"].contains(&n.as_str());
+            if !ty.name.as_ref().is_some_and(is_internal) {
+                self.resolve_function_type(&mut ty)?;
+            }
+            args.push(function_type_name(&ty));
+        }
+        let found = self.all_named(function.schema.as_deref(), &function.name)?;
+        let is_wanted = |f: &&Named| {
+            let own = f.args.split(',').filter(|a| !a.is_empty());
+            // The parser takes the type `oid` of an argument for `integer`.
+            own.map(|a| if a == "oid" { "integer" } else { a })
+                .eq(args.iter().map(String::as_str))
+        };
+        let function = found.iter().find(is_wanted);
+        function.map(|f| f.oid).ok_or_else(undefined)
+    }
+
+    /// The name of a function, which has its schema only if it needs one.
+    pub(super) fn function_name(&self, oid: i64, with_args: bool) -> SqlResult<String> {
+        if oid == 0 {
+            return Ok("-".into());
+        }
+        let user_function = || -> SqlResult<_> {
+            let functions = self.functions()?;
+            let id = u32::try_from(oid - function_oid(0)).ok();
+            let f = id.and_then(|id| functions.by_id.get(&id));
+            Ok(f.map(|f| {
+                (
+                    f.schema.schema.clone(),
+                    f.schema.name.clone(),
+                    input_types(&f.schema),
+                )
+            }))
+        };
+        let found = match KNOWN_BUILTINS.iter().find(|f| f.oid == oid) {
+            Some(f) => Some(("pg_catalog".into(), f.name.clone(), f.args.clone())),
+            None => user_function()?,
+        };
+        let Some((schema, name, args)) = found else {
+            return Ok(oid.to_string());
+        };
+        let candidates = self.all_named(None, &name)?;
+        let is_clear = match &candidates[..] {
+            [f] => f.oid == oid && (with_args || !f.is_overloaded),
+            all => with_args && all.iter().any(|f| f.oid == oid),
+        };
+        let mut out = String::new();
+        if !is_clear {
+            out = format!("{}.", pg_quote_ident(&schema));
+        }
+        out.push_str(&pg_quote_ident(&name));
+        if with_args {
+            out.push_str(&format!("({args})"));
+        }
+        Ok(out)
+    }
+}
+
+fn input_types(f: &FunctionSchema) -> String {
+    let types: Vec<String> = f.inputs().map(|a| function_type_name(&a.ty)).collect();
+    types.join(",")
+}
+
+/// `name(type, ...)`
+fn parse_function_name(text: &str) -> SqlResult<FunctionRef> {
+    if let Ok(statements) = parse_sql(&format!("DROP FUNCTION {text}"))
+        && let [Statement::DropFunctions { functions, .. }] = &statements[..]
+        && let [function] = &functions[..]
+    {
+        return Ok(function.clone());
+    }
+    Err(SqlError::Pg {
+        code: "22P02",
+        message: format!("invalid name syntax: \"{text}\""),
+    })
 }
 
 fn argument_text(arg: &FunctionArg, has_default: bool) -> String {

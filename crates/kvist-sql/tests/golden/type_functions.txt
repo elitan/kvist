@@ -1,0 +1,107 @@
+-- The functions of types in `pg_type`, and `regproc` and `regprocedure`.
+SELECT typname, typinput, typoutput, typreceive, typsend FROM pg_type WHERE typname IN ('bool', 'bytea', 'char', 'name', 'int8', 'int2', 'int2vector', 'int4', 'text', 'oid', 'oidvector', 'json', 'cidr', 'float4', 'float8', 'inet', 'bpchar', 'varchar', 'date', 'time', 'timestamp', 'timestamptz', 'interval', 'timetz', 'numeric', 'regclass', 'regtype', 'record', 'void', 'trigger', 'uuid', 'tsvector', 'tsquery', 'jsonb', 'regnamespace') ORDER BY oid
+=> {"affected":35,"names":["typname","typinput","typoutput","typreceive","typsend"],"rows":[["bool","boolin","boolout","boolrecv","boolsend"],["bytea","byteain","byteaout","bytearecv","byteasend"],["char","charin","charout","charrecv","charsend"],["name","namein","nameout","namerecv","namesend"],["int8","int8in","int8out","int8recv","int8send"],["int2","int2in","int2out","int2recv","int2send"],["int2vector","int2vectorin","int2vectorout","int2vectorrecv","int2vectorsend"],["int4","int4in","int4out","int4recv","int4send"],["text","textin","textout","textrecv","textsend"],["oid","oidin","oidout","oidrecv","oidsend"],["oidvector","oidvectorin","oidvectorout","oidvectorrecv","oidvectorsend"],["json","json_in","json_out","json_recv","json_send"],["cidr","cidr_in","cidr_out","cidr_recv","cidr_send"],["float4","float4in","float4out","float4recv","float4send"],["float8","float8in","float8out","float8recv","float8send"],["inet","inet_in","inet_out","inet_recv","inet_send"],["bpchar","bpcharin","bpcharout","bpcharrecv","bpcharsend"],["varchar","varcharin","varcharout","varcharrecv","varcharsend"],["date","date_in","date_out","date_recv","date_send"],["time","time_in","time_out","time_recv","time_send"],["timestamp","timestamp_in","timestamp_out","timestamp_recv","timestamp_send"],["timestamptz","timestamptz_in","timestamptz_out","timestamptz_recv","timestamptz_send"],["interval","interval_in","interval_out","interval_recv","interval_send"],["timetz","timetz_in","timetz_out","timetz_recv","timetz_send"],["numeric","numeric_in","numeric_out","numeric_recv","numeric_send"],["regclass","regclassin","regclassout","regclassrecv","regclasssend"],["regtype","regtypein","regtypeout","regtyperecv","regtypesend"],["record","record_in","record_out","record_recv","record_send"],["void","void_in","void_out","void_recv","void_send"],["trigger","trigger_in","trigger_out","-","-"],["uuid","uuid_in","uuid_out","uuid_recv","uuid_send"],["tsvector","tsvectorin","tsvectorout","tsvectorrecv","tsvectorsend"],["tsquery","tsqueryin","tsqueryout","tsqueryrecv","tsquerysend"],["jsonb","jsonb_in","jsonb_out","jsonb_recv","jsonb_send"],["regnamespace","regnamespacein","regnamespaceout","regnamespacerecv","regnamespacesend"]],"types":[19,24,24,24,24]}
+SELECT typname, typinput, typoutput, typreceive, typsend FROM pg_type WHERE typname IN ('_bool', '_int2vector', '_int4', '_oidvector', '_text', '_record', '_jsonb') ORDER BY oid
+=> {"affected":7,"names":["typname","typinput","typoutput","typreceive","typsend"],"rows":[["_bool","array_in","array_out","array_recv","array_send"],["_int2vector","array_in","array_out","array_recv","array_send"],["_int4","array_in","array_out","array_recv","array_send"],["_text","array_in","array_out","array_recv","array_send"],["_oidvector","array_in","array_out","array_recv","array_send"],["_record","array_in","array_out","array_recv","array_send"],["_jsonb","array_in","array_out","array_recv","array_send"]],"types":[19,24,24,24,24]}
+SELECT typname, typinput::regprocedure::text, typoutput::regprocedure::text, typreceive::regprocedure::text, typsend::regprocedure::text FROM pg_type WHERE typname IN ('bool', 'char', 'name', 'int2vector', 'int4', 'int8', 'oid', 'oidvector', 'json', 'cidr', 'float4', 'float8', 'inet', 'bpchar', 'varchar', 'time', 'timestamp', 'timestamptz', 'interval', 'numeric', 'regclass', 'regtype', 'regnamespace', 'record', '_text', 'trigger', 'void', 'uuid', 'tsvector', 'tsquery', 'jsonb', 'date', 'timetz', 'text', 'bytea', 'int2') ORDER BY oid
+=> {"affected":36,"names":["typname","typinput","typoutput","typreceive","typsend"],"rows":[["bool","boolin(cstring)","boolout(boolean)","boolrecv(internal)","boolsend(boolean)"],["bytea","byteain(cstring)","byteaout(bytea)","bytearecv(internal)","byteasend(bytea)"],["char","charin(cstring)","charout(\"char\")","charrecv(internal)","charsend(\"char\")"],["name","namein(cstring)","nameout(name)","namerecv(internal)","namesend(name)"],["int8","int8in(cstring)","int8out(bigint)","int8recv(internal)","int8send(bigint)"],["int2","int2in(cstring)","int2out(smallint)","int2recv(internal)","int2send(smallint)"],["int2vector","int2vectorin(cstring)","int2vectorout(int2vector)","int2vectorrecv(internal)","int2vectorsend(int2vector)"],["int4","int4in(cstring)","int4out(integer)","int4recv(internal)","int4send(integer)"],["text","textin(cstring)","textout(text)","textrecv(internal)","textsend(text)"],["oid","oidin(cstring)","oidout(oid)","oidrecv(internal)","oidsend(oid)"],["oidvector","oidvectorin(cstring)","oidvectorout(oidvector)","oidvectorrecv(internal)","oidvectorsend(oidvector)"],["json","json_in(cstring)","json_out(json)","json_recv(internal)","json_send(json)"],["cidr","cidr_in(cstring)","cidr_out(cidr)","cidr_recv(internal)","cidr_send(cidr)"],["float4","float4in(cstring)","float4out(real)","float4recv(internal)","float4send(real)"],["float8","float8in(cstring)","float8out(double precision)","float8recv(internal)","float8send(double precision)"],["inet","inet_in(cstring)","inet_out(inet)","inet_recv(internal)","inet_send(inet)"],["_text","array_in(cstring,oid,integer)","array_out(anyarray)","array_recv(internal,oid,integer)","array_send(anyarray)"],["bpchar","bpcharin(cstring,oid,integer)","bpcharout(character)","bpcharrecv(internal,oid,integer)","bpcharsend(character)"],["varchar","varcharin(cstring,oid,integer)","varcharout(character varying)","varcharrecv(internal,oid,integer)","varcharsend(character varying)"],["date","date_in(cstring)","date_out(date)","date_recv(internal)","date_send(date)"],["time","time_in(cstring,oid,integer)","time_out(time without time zone)","time_recv(internal,oid,integer)","time_send(time without time zone)"],["timestamp","timestamp_in(cstring,oid,integer)","timestamp_out(timestamp without time zone)","timestamp_recv(internal,oid,integer)","timestamp_send(timestamp without time zone)"],["timestamptz","timestamptz_in(cstring,oid,integer)","timestamptz_out(timestamp with time zone)","timestamptz_recv(internal,oid,integer)","timestamptz_send(timestamp with time zone)"],["interval","interval_in(cstring,oid,integer)","interval_out(interval)","interval_recv(internal,oid,integer)","interval_send(interval)"],["timetz","timetz_in(cstring,oid,integer)","timetz_out(time with time zone)","timetz_recv(internal,oid,integer)","timetz_send(time with time zone)"],["numeric","numeric_in(cstring,oid,integer)","numeric_out(numeric)","numeric_recv(internal,oid,integer)","numeric_send(numeric)"],["regclass","regclassin(cstring)","regclassout(regclass)","regclassrecv(internal)","regclasssend(regclass)"],["regtype","regtypein(cstring)","regtypeout(regtype)","regtyperecv(internal)","regtypesend(regtype)"],["record","record_in(cstring,oid,integer)","record_out(record)","record_recv(internal,oid,integer)","record_send(record)"],["void","void_in(cstring)","void_out(void)","void_recv(internal)","void_send(void)"],["trigger","trigger_in(cstring)","trigger_out(trigger)","-","-"],["uuid","uuid_in(cstring)","uuid_out(uuid)","uuid_recv(internal)","uuid_send(uuid)"],["tsvector","tsvectorin(cstring)","tsvectorout(tsvector)","tsvectorrecv(internal)","tsvectorsend(tsvector)"],["tsquery","tsqueryin(cstring)","tsqueryout(tsquery)","tsqueryrecv(internal)","tsquerysend(tsquery)"],["jsonb","jsonb_in(cstring)","jsonb_out(jsonb)","jsonb_recv(internal)","jsonb_send(jsonb)"],["regnamespace","regnamespacein(cstring)","regnamespaceout(regnamespace)","regnamespacerecv(internal)","regnamespacesend(regnamespace)"]],"types":[19,25,25,25,25]}
+SELECT typname, typinput::regproc::oid::int8, typoutput::regproc::oid::int8, typreceive::regproc::oid::int8, typsend::regproc::oid::int8 FROM pg_type WHERE typname IN ('bool', 'bytea', 'char', 'name', 'int8', 'int2', 'int2vector', 'int4', 'text', 'oid', 'oidvector', 'json', 'cidr', 'float4', 'float8', 'inet', 'bpchar', 'varchar', 'date', 'time', 'timestamp', 'timestamptz', 'interval', 'timetz', 'numeric', 'regclass', 'regtype', 'record', 'void', 'trigger', 'uuid', 'tsvector', 'tsquery', 'jsonb', 'regnamespace', '_int4') ORDER BY oid
+=> {"affected":36,"names":["typname","typinput","typoutput","typreceive","typsend"],"rows":[["bool","1242","1243","2436","2437"],["bytea","1244","31","2412","2413"],["char","1245","33","2434","2435"],["name","34","35","2422","2423"],["int8","460","461","2408","2409"],["int2","38","39","2404","2405"],["int2vector","40","41","2410","2411"],["int4","42","43","2406","2407"],["text","46","47","2414","2415"],["oid","1798","1799","2418","2419"],["oidvector","54","55","2420","2421"],["json","321","322","323","324"],["cidr","1267","1427","2498","2499"],["float4","200","201","2424","2425"],["float8","214","215","2426","2427"],["inet","910","911","2496","2497"],["_int4","750","751","2400","2401"],["bpchar","1044","1045","2430","2431"],["varchar","1046","1047","2432","2433"],["date","1084","1085","2468","2469"],["time","1143","1144","2470","2471"],["timestamp","1312","1313","2474","2475"],["timestamptz","1150","1151","2476","2477"],["interval","1160","1161","2478","2479"],["timetz","1350","1351","2472","2473"],["numeric","1701","1702","2460","2461"],["regclass","2218","2219","2452","2453"],["regtype","2220","2221","2454","2455"],["record","2290","2291","2402","2403"],["void","2298","2299","3120","3121"],["trigger","2300","2301","0","0"],["uuid","2952","2953","2961","2962"],["tsvector","3610","3611","3639","3638"],["tsquery","3612","3613","3641","3640"],["jsonb","3806","3804","3805","3803"],["regnamespace","4084","4085","4087","4088"]],"types":[19,20,20,20,20]}
+CREATE TYPE feeling AS ENUM ('sad', 'ok')
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TYPE pair AS (a INT, b TEXT)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE with_types (id INT, f feeling)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT typname, typinput, typoutput, typreceive, typsend, typinput::regproc::oid::int8 FROM pg_type WHERE typname IN ('feeling', '_feeling', 'pair', '_pair', 'with_types') ORDER BY typname
+=> {"affected":5,"names":["typname","typinput","typoutput","typreceive","typsend","typinput"],"rows":[["_feeling","array_in","array_out","array_recv","array_send","750"],["_pair","array_in","array_out","array_recv","array_send","750"],["feeling","enum_in","enum_out","enum_recv","enum_send","3506"],["pair","record_in","record_out","record_recv","record_send","2290"],["with_types","record_in","record_out","record_recv","record_send","2290"]],"types":[19,24,24,24,24,20]}
+SELECT typname FROM pg_type WHERE typinput = 'array_in(cstring,oid,integer)'::regprocedure AND typname IN ('_int4', 'int4', '_feeling', 'pair', 'oidvector') ORDER BY typname
+=> {"affected":2,"names":["typname"],"rows":[["_feeling"],["_int4"]],"types":[19]}
+SELECT typname FROM pg_type WHERE typinput = 'array_in(cstring, oid, int4)'::regprocedure AND typname IN ('_int4', 'int4', '_feeling', 'pair') ORDER BY typname
+=> {"affected":2,"names":["typname"],"rows":[["_feeling"],["_int4"]],"types":[19]}
+SELECT typname FROM pg_type WHERE typinput <> 'array_in'::regproc AND typname IN ('_int4', 'int4', '_feeling', 'pair') ORDER BY typname
+=> {"affected":2,"names":["typname"],"rows":[["int4"],["pair"]],"types":[19]}
+SELECT typname FROM pg_type WHERE typinput::regproc::text <> 'array_in' AND typname IN ('_int4', 'int4', '_feeling', 'pair') ORDER BY typname
+=> {"affected":2,"names":["typname"],"rows":[["int4"],["pair"]],"types":[19]}
+SELECT typname FROM pg_type WHERE typinput IN ('int4in'::regproc, 'enum_in'::regproc) AND typname IN ('_int4', 'int4', 'feeling', 'pair') ORDER BY typname
+=> {"affected":2,"names":["typname"],"rows":[["feeling"],["int4"]],"types":[19]}
+SELECT typname FROM pg_type WHERE typinput = 'boolin'::regproc OR typname = 'pair' ORDER BY typname
+=> {"affected":2,"names":["typname"],"rows":[["bool"],["pair"]],"types":[19]}
+SELECT t.typname, e.typname FROM pg_type t LEFT JOIN pg_type e ON e.oid = t.typelem AND t.typinput = 'array_in'::regproc WHERE t.typname IN ('_int4', 'int4', 'name', '_feeling') ORDER BY 1
+=> {"affected":4,"names":["typname","typname"],"rows":[["_feeling","feeling"],["_int4","int4"],["int4",null],["name",null]],"types":[19,19]}
+SELECT t.oid::int8, t.typname, t.typelem::int8, t.typdelim, t.typinput, r.rngsubtype::int8, t.typtype, t.typbasetype::int8 FROM pg_type AS t LEFT JOIN pg_range AS r ON oid = rngtypid WHERE t.typname IN ('int4', 'text', '_text')
+=> {"affected":3,"names":["oid","typname","typelem","typdelim","typinput","rngsubtype","typtype","typbasetype"],"rows":[["23","int4","0",",","int4in",null,"b","0"],["25","text","0",",","textin",null,"b","0"],["1009","_text","25",",","array_in",null,"b","0"]],"types":[20,19,20,18,24,20,18,20]}
+SELECT typinput::regproc, count(*) FROM pg_type WHERE typname IN ('_int4', '_text', 'int4') GROUP BY typinput::regproc ORDER BY 2
+=> {"affected":2,"names":["typinput","count"],"rows":[["int4in","1"],["array_in","2"]],"types":[24,20]}
+SELECT typinput::regproc::text, count(*) FROM pg_type WHERE typname IN ('_int4', '_text', 'int4') GROUP BY 1 ORDER BY 2
+=> {"affected":2,"names":["typinput","count"],"rows":[["int4in","1"],["array_in","2"]],"types":[25,20]}
+SELECT typname FROM pg_type WHERE typinput::regproc IN (SELECT 'int4in'::regproc) OR typinput = NULL::regproc
+=> {"affected":1,"names":["typname"],"rows":[["int4"]],"types":[19]}
+SELECT typname FROM pg_type WHERE typinput IN (SELECT p.typinput FROM pg_type p WHERE p.typname = 'int4')
+=> {"affected":1,"names":["typname"],"rows":[["int4"]],"types":[19]}
+SELECT typname FROM pg_type WHERE typinput = ANY (ARRAY['int4in'::regproc, 'boolin'::regproc]) ORDER BY 1
+=> {"affected":2,"names":["typname"],"rows":[["bool"],["int4"]],"types":[19]}
+SELECT 'input: ' || typinput::regproc, coalesce(typinput::regproc::text, '') FROM pg_type WHERE typname = 'int4'
+=> {"affected":1,"names":["?column?","coalesce"],"rows":[["input: int4in","int4in"]],"types":[25,25]}
+CREATE FUNCTION one_of_them(INT) RETURNS INT LANGUAGE sql AS 'SELECT 1'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION has_two(INT) RETURNS INT LANGUAGE sql AS 'SELECT 1'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION has_two(TEXT, feeling) RETURNS INT LANGUAGE sql AS 'SELECT 1'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE SCHEMA fs
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION fs.inner_one() RETURNS INT LANGUAGE sql AS 'SELECT 1'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION fs."Odd name"(TEXT, INT[]) RETURNS INT LANGUAGE sql AS 'SELECT 1'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT 'one_of_them'::regproc::text, 'public.one_of_them'::regproc::text, 'ONE_OF_THEM'::regproc::text, 'one_of_them(int)'::regprocedure::text
+=> {"affected":1,"names":["text","text","text","text"],"rows":[["one_of_them","one_of_them","one_of_them","one_of_them(integer)"]],"types":[25,25,25,25]}
+SELECT 'has_two(int4)'::regprocedure::text, 'has_two(text, feeling)'::regprocedure::text, 'fs.inner_one'::regproc::text, 'fs.inner_one()'::regprocedure::text, 'fs."Odd name"(text, int[])'::regprocedure::text
+=> {"affected":1,"names":["text","text","text","text","text"],"rows":[["has_two(integer)","has_two(text,feeling)","fs.inner_one","fs.inner_one()","fs.\"Odd name\"(text,integer[])"]],"types":[25,25,25,25,25]}
+SELECT proname, oid::regproc::text, oid::regprocedure::text FROM pg_proc WHERE proname IN ('one_of_them', 'has_two', 'inner_one', 'Odd name') ORDER BY 1, 3
+=> {"affected":5,"names":["proname","oid","oid"],"rows":[["Odd name","fs.\"Odd name\"","fs.\"Odd name\"(text,integer[])"],["has_two","public.has_two","has_two(integer)"],["has_two","public.has_two","has_two(text,feeling)"],["inner_one","fs.inner_one","fs.inner_one()"],["one_of_them","one_of_them","one_of_them(integer)"]],"types":[19,25,25]}
+SELECT proname FROM pg_proc WHERE oid = 'one_of_them'::regproc
+=> {"affected":1,"names":["proname"],"rows":[["one_of_them"]],"types":[19]}
+SELECT proname FROM pg_proc WHERE oid = 'has_two(text,feeling)'::regprocedure
+=> {"affected":1,"names":["proname"],"rows":[["has_two"]],"types":[19]}
+SELECT proname FROM pg_proc WHERE oid IN ('has_two(int)'::regprocedure, 'fs.inner_one()'::regprocedure) ORDER BY 1
+=> {"affected":2,"names":["proname"],"rows":[["has_two"],["inner_one"]],"types":[19]}
+SELECT pg_get_function_result('one_of_them'::regproc), pg_get_function_arguments('has_two(text,feeling)'::regprocedure)
+=> {"affected":1,"names":["pg_get_function_result","pg_get_function_arguments"],"rows":[["integer","text, feeling"]],"types":[25,25]}
+SELECT p.oid::regproc::text, p.oid::regprocedure::text FROM pg_proc p WHERE p.oid IN (870, 1299, 3432) ORDER BY p.oid
+=> {"affected":3,"names":["oid","oid"],"rows":[["pg_catalog.lower","lower(text)"],["now","now()"],["gen_random_uuid","gen_random_uuid()"]],"types":[25,25]}
+SELECT 'now'::regproc::text, 'now()'::regprocedure::text, 'pg_catalog.lower(text)'::regprocedure::text, 'array_in'::regproc::oid::int8
+=> {"affected":1,"names":["text","text","text","int8"],"rows":[["now","now()","lower(text)","750"]],"types":[25,25,25,20]}
+CREATE VIEW readers AS SELECT typname, typinput::regproc::text AS f, typinput::regprocedure::text AS p FROM pg_type WHERE typinput IN ('int4in'::regproc, 'boolin(cstring)'::regprocedure)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT typname, f, p FROM readers ORDER BY 1
+=> {"affected":2,"names":["typname","f","p"],"rows":[["bool","boolin","boolin(cstring)"],["int4","int4in","int4in(cstring)"]],"types":[19,25,25]}
+SELECT 'json_out(json)'::regprocedure::text, 'bpcharout(character)'::regprocedure::text, 'timestamptz_in(cstring, oid, integer)'::regprocedure::oid::int8
+=> {"affected":1,"names":["text","text","int8"],"rows":[["json_out(json)","bpcharout(character)","1150"]],"types":[25,25,20]}
+SELECT 0::oid::regproc::text, 0::oid::regprocedure::text, 999999999::oid::regproc::text, 999999999::oid::regprocedure::text, '-'::regproc::text, '750'::regproc::text, NULL::regproc::text
+=> {"affected":1,"names":["text","text","text","text","text","text","text"],"rows":[["-","-","999999999","999999999","-","array_in",null]],"types":[25,25,25,25,25,25,25]}
+SELECT 'has_two'::regproc
+=> {"error":"42725"}
+SELECT 'lower'::regproc
+=> {"error":"42725"}
+SELECT 'nope'::regproc
+=> {"error":"42883"}
+SELECT 'inner_one'::regproc
+=> {"error":"42883"}
+SELECT 'nope(int)'::regprocedure
+=> {"error":"42883"}
+SELECT 'has_two(int, int)'::regprocedure
+=> {"error":"42883"}
+SELECT 'has_two(nope)'::regprocedure
+=> {"error":"42704"}
+SELECT 'has_two'::regprocedure
+=> {"error":"22P02"}
+SELECT 'has_two(int'::regprocedure
+=> {"error":"22P02"}
+SELECT pg_tablespace_location(0), pg_tablespace_location(1663), pg_tablespace_location(1664), pg_tablespace_location(NULL)
+=> {"affected":1,"names":["pg_tablespace_location","pg_tablespace_location","pg_tablespace_location","pg_tablespace_location"],"rows":[["","","",null]],"types":[25,25,25,25]}
+SELECT spcname, pg_tablespace_location(oid) FROM pg_tablespace WHERE spcname = 'pg_default'
+=> {"affected":1,"names":["spcname","pg_tablespace_location"],"rows":[["pg_default",""]],"types":[19,25]}
+SELECT pg_tablespace_location(99999)
+=> {"error":"58P01"}
