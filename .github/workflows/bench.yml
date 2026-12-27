@@ -1,0 +1,38 @@
+# Test branch of the 10x Win Hunt: compares release builds on a quiet machine. Never merge.
+name: Hunt benchmark
+on:
+  push:
+    branches: [ "t3/10wh-bench-*" ]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  bench:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Get the builds and PostgreSQL
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p bin out
+          while read -r run name; do
+            [ -n "$name" ] || continue
+            gh run download "$run" -R "$GITHUB_REPOSITORY" -n "kvistdb-$name" -D "bin/$name"
+            chmod +x "bin/$name/kvistdb"
+            echo "$name $(cat "bin/$name/sha")"
+          done < bench/builds
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install -q postgresql@18 > /dev/null
+          echo "$(brew --prefix postgresql@18)/bin" >> "$GITHUB_PATH"
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize vm.loadavg
+      - name: Measure
+        run: bash bench/run.sh 2>&1 | tee out/log.txt; exit "${PIPESTATUS[0]}"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results
+          path: out
+          retention-days: 3
