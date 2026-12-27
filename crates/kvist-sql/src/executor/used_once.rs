@@ -99,12 +99,19 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Option<Query>> {
-        let is_candidate = |cte: &Cte| !cte.materialized && matches!(cte.body, CteBody::Query(_));
-        if self.as_written.get()
-            || self.needs_ctid.get()
-            // The names in there can mean the query itself.
-            || query.recursive
-            || !query.with.iter().any(is_candidate)
+        // The names in a recursive one can mean the query itself.
+        if self.as_written.get() || self.needs_ctid.get() || query.recursive {
+            return Ok(None);
+        }
+        // Moving a query does not change how often the names of the others are there.
+        let (used, named) = names_in(query);
+        let count = |names: &[&str], name: &str| names.iter().filter(|n| same(n, name)).count();
+        let is_candidate = |cte: &Cte| {
+            !cte.materialized
+                && matches!(cte.body, CteBody::Query(_))
+                && (count(&used, &cte.name), count(&named, &cte.name)) == (1, 1)
+        };
+        if !query.with.iter().any(is_candidate)
             // It can run a second time, see `run_as_written`.
             || !Purity::new(self).query(query)?
         {
@@ -165,7 +172,7 @@ impl Session {
         }
     }
 
-    /// Can the `WITH` query `i` of `query` run where it is used?
+    /// Can the `WITH` query `i` of `query` run where it is used? That is one place.
     fn can_be_in_place(
         &self,
         query: &Query,
@@ -177,11 +184,6 @@ impl Session {
         let CteBody::Query(inner) = &cte.body else {
             return Ok(false);
         };
-        let (used, named) = names_in(query);
-        let count = |names: &[&str]| names.iter().filter(|n| same(n, &cte.name)).count();
-        if (count(&used), count(&named)) != (1, 1) {
-            return Ok(false);
-        }
         let mut place = None;
         for (k, later) in query.with.iter().enumerate().skip(i + 1) {
             if let CteBody::Query(q) = &later.body {
