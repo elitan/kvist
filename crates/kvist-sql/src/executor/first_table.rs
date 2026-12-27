@@ -3,6 +3,11 @@
 use super::*;
 use crate::key_lookup::estimate_cost;
 
+/// Up to which cost looking up rows of a table of this size is faster than reading it on all cores.
+pub(super) fn max_lookup_cost(rows: u64) -> u64 {
+    (rows / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS)
+}
+
 impl Session {
     /// Read the first table of the query, without the rows that fail a condition on that table alone.
     /// Conditions that need no further check are marked in `used`.
@@ -55,7 +60,7 @@ impl Session {
                 let bound = (condition.as_ref().filter(|_| use_outer))
                     .map(|c| bind_outer_refs(c, &table, Some(qual), &early.outer, &reads));
                 let bound = bound.as_ref().or(condition.as_ref());
-                let max_cost = self.max_lookup_cost(&table)?;
+                let max_cost = max_lookup_cost(self.rough_rows(&table)?);
                 let plan = match self.plan_early_scan(&table, qual, bound, params, max_cost) {
                     Ok(plan) => {
                         // Each way to read the table notes itself what it uses the values for.
@@ -68,9 +73,15 @@ impl Session {
                 if !matches!(plan, Some((_, true))) {
                     let conjuncts: Vec<&Expr> = early.conjuncts.iter().map(|c| &**c).collect();
                     let before = used.to_vec();
-                    match self
-                        .try_streaming_filtered_scan(first, columns, &conjuncts, used, params, ctes)
-                    {
+                    match self.try_streaming_filtered_scan(
+                        (qual, &table),
+                        columns,
+                        &conjuncts,
+                        used,
+                        &[],
+                        params,
+                        ctes,
+                    ) {
                         Ok(None) => {}
                         Ok(Some((names, types, mut rows))) => {
                             filter(&mut rows, &names, &types, used)?;
@@ -115,13 +126,12 @@ impl Session {
         self.interrupt.check()
     }
 
-    /// Up to which cost looking up rows of `table` is faster than reading all of it on all cores.
-    pub(super) fn max_lookup_cost(&self, table: &TableSchema) -> SqlResult<u64> {
+    /// Roughly how many rows `table` has.
+    pub(super) fn rough_rows(&self, table: &TableSchema) -> SqlResult<u64> {
         let start = row_prefix(table.id);
         let end = next_prefix(&start);
         let few = FEW_PENDING_WRITES;
-        let rows = self.with_view(|v| rough_size(v, Some(&start), end.as_deref(), few))?;
-        Ok((rows / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS))
+        self.with_view(|v| rough_size(v, Some(&start), end.as_deref(), few))
     }
 
     /// How to find the rows of `table` that meet `condition`, and whether that is faster than

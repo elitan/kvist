@@ -5,6 +5,7 @@
 //! efficiency over the exact same CoW B+Tree snapshots as the OLTP fast path!
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use crate::clock::PgTimeTz;
 use crate::error::{SqlError, SqlResult};
@@ -390,6 +391,29 @@ impl JoinKeys {
     /// Is `left = right`, for two values with the same key?
     pub fn equal(&self, left: &Value, right: &Value) -> bool {
         self.exact || left.cmp_sql(right) == Some(std::cmp::Ordering::Equal)
+    }
+
+    /// Keys for [`Self::hash`], as floats or not.
+    pub(crate) fn for_hashes(as_float: bool) -> Self {
+        Self {
+            as_float,
+            same_key: false,
+            exact: false,
+            ints: false,
+        }
+    }
+
+    /// Hash the key of `v`. Values with equal keys have the same hash.
+    pub(crate) fn hash(&self, v: &Value, state: &mut impl Hasher) {
+        match v {
+            Value::Int64(i) if !self.as_float => i.hash(state),
+            Value::Text(s) => s.hash(state),
+            _ => match self.key(v) {
+                HashableValue::Int64(i) => i.hash(state),
+                HashableValue::Text(s) => s.hash(state),
+                key => key.hash(state),
+            },
+        }
     }
 
     pub fn key(&self, v: &Value) -> HashableValue {

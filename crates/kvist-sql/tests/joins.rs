@@ -498,3 +498,162 @@ fn comma_joins_keep_the_order_of_rows_and_columns() {
     let sql = "SELECT count(*) FROM a, c, b, c WHERE c.x = 1 AND b.y = c.y AND a.x = c.x";
     assert_eq!(q(&mut s, sql), "20");
 }
+
+/// Queries on tables that are read in several parts, against the plan for `ctid`, which reads all
+/// rows of both sides. Most rows of `r` have no match.
+#[test]
+fn large_joins_equal_those_that_read_all_rows() {
+    let mut s = session();
+    run(&mut s, "SET statement_timeout = '60s'");
+    run(
+        &mut s,
+        "CREATE TABLE l (id INT PRIMARY KEY, k INT, n NUMERIC, f FLOAT8, t TEXT, x INT);
+         CREATE TABLE r (id INT PRIMARY KEY, k BIGINT, n NUMERIC, f FLOAT8, t TEXT, x INT);
+         CREATE TABLE m (id INT PRIMARY KEY, x INT);
+         INSERT INTO l SELECT i, nullif(i * 37 % 9000, 0), i * 37 % 9000, i * 37 % 9000,
+             't' || i * 37 % 9000, i % 10 FROM generate_series(1, 400) i;
+         INSERT INTO l SELECT i, i % 7, i % 7 + 0.5, 'NaN', NULL, NULL
+             FROM generate_series(401, 450) i;
+         INSERT INTO r SELECT i, nullif(i % 6000, 5), i % 6000 + 0.0, i % 6000, 't' || i % 6000, i % 10
+             FROM generate_series(1, 12000) i;
+         INSERT INTO r SELECT i, NULL, i % 7 + 0.5, 'NaN', NULL, 1 FROM generate_series(12001, 12020) i;
+         INSERT INTO m SELECT i, i % 10 FROM generate_series(1, 300) i;",
+    );
+    let keys = [
+        "r.k = l.k",
+        "r.n = l.n",
+        "r.f = l.f",
+        "r.t = l.t",
+        "r.f = l.k",
+        "l.n = r.k",
+        "r.n = l.f",
+        "r.k = l.k AND r.x = l.x",
+        "r.t = l.t AND r.id > l.id",
+        "r.k = l.k AND l.x > 3",
+        "r.t = l.t AND r.x < 5",
+    ];
+    let check = |s: &mut Session, begin: &str| {
+        run(s, begin);
+        let mut with_rows = 0;
+        for key in keys {
+            for from in [
+                format!("l JOIN r ON {key}"),
+                format!("l LEFT JOIN r ON {key}"),
+                format!("l RIGHT JOIN r ON {key}"),
+                format!("l FULL JOIN r ON {key}"),
+                format!("l, r WHERE {key}"),
+                format!("l JOIN r ON true WHERE {key} AND r.x <> 4"),
+                format!("l LEFT JOIN r ON {key} WHERE r.id IS NULL"),
+                format!("l LEFT JOIN r ON {key} WHERE NOT (r.x = 3)"),
+                format!("l LEFT JOIN r ON {key} LEFT JOIN m ON m.id = r.id"),
+                format!("l LEFT JOIN r ON {key} JOIN m ON m.x = r.x AND m.id < 20"),
+                format!("m JOIN l ON l.id = m.id LEFT JOIN r ON {key}"),
+                format!("l LEFT JOIN r ON {key} FULL JOIN m ON m.id = l.id"),
+                format!("m, l LEFT JOIN r ON {key} WHERE m.id = l.id"),
+            ] {
+                let sql = |ctid: &str| {
+                    format!(
+                        "SELECT count(*), sum(l.id), sum(r.id), count(l.id), max(r.t){ctid} FROM {from}"
+                    )
+                };
+                let got = q(s, &sql(""));
+                // The plan for `ctid` does not depend on where it is used.
+                let want = q(s, &sql(", count(l.ctid)"));
+                let want = want.rsplit_once('|').unwrap().0;
+                assert_eq!(got, want, "{begin}: {from}");
+                with_rows += usize::from(!got.starts_with("0|"));
+            }
+        }
+        assert!(with_rows > 100, "only {with_rows} joins had rows");
+    };
+    check(&mut s, "");
+    let changes = "UPDATE r SET k = 74, t = 't74' WHERE id % 1000 = 1;
+                   DELETE FROM r WHERE id % 37 = 0; UPDATE l SET k = 3 WHERE id < 20;
+                   INSERT INTO r SELECT i, 37, 37, 37, 't37', 2 FROM generate_series(20001, 20040) i";
+    check(&mut s, &format!("BEGIN; {changes}"));
+    run(&mut s, "ROLLBACK");
+    let begin = "BEGIN ISOLATION LEVEL SERIALIZABLE";
+    check(&mut s, &format!("{begin}; {changes}"));
+}
+
+/// Like a row that `WHERE` leaves out before a join, a row without a match causes no errors. One
+/// with a match still does.
+#[test]
+fn rows_that_are_left_out_while_reading_cause_no_errors() {
+    let mut s = session();
+    run(
+        &mut s,
+        "CREATE TABLE l (k INT); CREATE TABLE r (k INT, v INT, t TEXT);
+         INSERT INTO l SELECT i FROM generate_series(1, 5) i;
+         INSERT INTO r SELECT i, i - 9, 'x' FROM generate_series(1, 200) i;
+         UPDATE r SET t = '1' WHERE k < 6",
+    );
+    for from in [
+        "l JOIN r ON r.k = l.k",
+        "l LEFT JOIN r ON r.k = l.k",
+        "l, r",
+    ] {
+        let key = if from == "l, r" { "r.k = l.k AND" } else { "" };
+        for cond in ["10 / r.v < 0", "r.t::int = 1"] {
+            let sql = format!("SELECT count(*) FROM {from} WHERE {key} {cond}");
+            assert_eq!(q(&mut s, &sql), "5", "{sql}");
+        }
+        run(&mut s, "BEGIN; UPDATE r SET v = 0, t = 'x' WHERE k = 2");
+        for (cond, error) in [("10 / r.v < 0", "22012"), ("r.t::int = 1", "22P02")] {
+            let sql = format!("SELECT count(*) FROM {from} WHERE {key} {cond}");
+            run(&mut s, "SAVEPOINT a");
+            assert_eq!(code(&mut s, &sql), error, "{sql}");
+            run(&mut s, "ROLLBACK TO a");
+        }
+        run(&mut s, "ROLLBACK");
+    }
+}
+
+/// Which rows are left out depends on both tables, so all of them count as read.
+#[test]
+fn rows_that_are_left_out_while_reading_still_conflict() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE l (id INT PRIMARY KEY, k INT); CREATE TABLE r (id INT PRIMARY KEY, k INT);
+         INSERT INTO l SELECT i, i FROM generate_series(1, 5) i;
+         INSERT INTO r SELECT i, i FROM generate_series(100, 9000) i",
+    );
+    for join in ["JOIN", "LEFT JOIN"] {
+        let (mut a, mut b) = (sess(&st), sess(&st));
+        run(&mut a, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+        let sql = format!("SELECT count(r.id) FROM l {join} r ON r.k = l.k");
+        assert_eq!(q(&mut a, &sql), "0");
+        run(&mut a, "INSERT INTO l VALUES (50, 50)");
+        run(&mut b, "UPDATE r SET k = 3 WHERE id = 5000");
+        assert_eq!(code(&mut a, "COMMIT"), "40001", "{sql}");
+        run(&mut b, "UPDATE r SET k = id WHERE id = 5000");
+    }
+}
+
+#[test]
+fn a_join_that_leaves_out_rows_can_be_cancelled() {
+    let mut s = session();
+    run(
+        &mut s,
+        "CREATE TABLE l (k INT); CREATE TABLE r (k INT);
+         INSERT INTO l SELECT i FROM generate_series(1, 50) i;
+         INSERT INTO r SELECT i FROM generate_series(1, 60000) i",
+    );
+    let sql = "SELECT count(r.k) FROM l LEFT JOIN r ON r.k = l.k";
+    let handle = s.interrupt();
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            while !cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                handle.cancel();
+                std::thread::yield_now();
+            }
+        });
+        let codes: Vec<_> = (0..20).map(|_| code(&mut s, sql)).collect();
+        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(codes.contains(&"57014"), "{codes:?}");
+    });
+    assert_eq!(q(&mut s, sql), "50");
+}

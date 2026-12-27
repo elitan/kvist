@@ -383,6 +383,8 @@ pub(super) fn connected(edges: &[(usize, usize)], group: &[usize], left: &[usize
 thread_local! {
     /// The most rows that a step of a comma join has built, for tests.
     pub(super) static MOST_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many rows the last scan with a filter kept.
+    pub(super) static KEPT_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -395,6 +397,7 @@ mod tests {
     use crate::Session;
     use crate::ast::JoinType;
     use crate::catalog::{encode_row_key, load_table};
+    use crate::key_filter::{KeyColumn, KeyFilter};
     use crate::numeric::PgNumeric;
     use crate::types::{DataType, encode_row};
     use crate::typing::comparable;
@@ -457,16 +460,18 @@ mod tests {
              INSERT INTO i SELECT i, 1 + i % 30 FROM generate_series(1, 60) i;",
         )
         .unwrap();
-        // As in psql's `\d`
+        // As in psql's `\d`. Of the two rows that `i` has for `a`, one has no `b` and is not read.
         let sql = "SELECT count(*) FROM t a, t b, i WHERE a.id = 5 AND a.id = i.t AND i.id = b.id";
-        assert_eq!(count(&mut s, sql), ("1".into(), 2));
+        assert_eq!(count(&mut s, sql), ("1".into(), 1));
         // `a` has the same `t` as every `b`, so `a, i` is smaller than `a, b`.
         let sql = "SELECT count(*) FROM t a, i, t b
                    WHERE a.id < 4 AND i.id < 3 AND a.t = b.t AND b.id = i.id";
         assert_eq!(count(&mut s, sql), ("6".into(), 6));
         // A table of links, without a condition on what it links
         let sql = "SELECT count(*) FROM t a, t b, i WHERE a.id = i.t AND i.id = b.id";
-        assert_eq!(count(&mut s, sql), ("30".into(), 60));
+        let (rows, most) = count(&mut s, sql);
+        // Reading `i` may leave out rows without a `b`.
+        assert!(rows == "30" && most <= 60, "{rows}, {most}");
     }
 
     /// One tenant: `c` and `t` match every row, but the few rows that `b, c` have come first.
@@ -574,6 +579,57 @@ mod tests {
             }
         }
         assert!(fewer > 100, "only {fewer} queries had a better order");
+    }
+
+    /// Rows of the joined table that cannot match are dropped while they are read, in every part of
+    /// the table, and also those that the transaction has not committed.
+    #[test]
+    fn rows_without_a_match_are_left_out_of_the_scan() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE l (id INT PRIMARY KEY, k INT, t TEXT);
+             CREATE TABLE r (id INT PRIMARY KEY, k INT, t TEXT, k2 INT);
+             CREATE SCHEMA x; CREATE TABLE x.r (k INT);
+             INSERT INTO l SELECT i, i * 100, 't' || i * 100 FROM generate_series(1, 100) i;
+             INSERT INTO l VALUES (101, NULL, NULL);
+             INSERT INTO r SELECT i, i, 't' || i, i % 50 FROM generate_series(1, 20000) i;
+             INSERT INTO r VALUES (20001, NULL, NULL, NULL);
+             INSERT INTO x.r SELECT i FROM generate_series(1, 20000) i;",
+        )
+        .unwrap();
+        // With 100 keys in 2048 bits, 1 in 100 other rows may pass.
+        let few = 100..600;
+        let all = 20001..20002;
+        let staged =
+            "BEGIN; UPDATE r SET k = 0, t = '' WHERE id = 100; DELETE FROM r WHERE id = 200;
+                      INSERT INTO r VALUES (20002, 300, 't300', 0)";
+        for begin in ["", staged] {
+            s.execute_sql(begin).unwrap();
+            for (from, kept) in [
+                ("l JOIN r ON r.k = l.k", &few),
+                ("l JOIN r ON r.t = l.t", &few),
+                ("l JOIN r USING (k)", &few),
+                ("l JOIN r ON r.k = l.k AND r.id < l.id", &few),
+                ("l JOIN r ON r.k = l.k AND r.k2 = l.id - l.id", &few),
+                ("l JOIN x.r ON r.k = l.k", &few),
+                ("l LEFT JOIN r ON r.k = l.k", &few),
+                ("l LEFT JOIN r ON l.t = r.t AND r.id > 0", &few),
+                ("l LEFT JOIN r USING (t, k)", &few),
+                ("l, r WHERE r.k = l.k", &few),
+                ("l a, l b, r WHERE a.id = b.id AND r.k = b.k", &few),
+                ("l RIGHT JOIN r ON r.k = l.k", &all),
+                ("l FULL JOIN r ON r.k = l.k", &all),
+            ] {
+                KEPT_ROWS.set(0);
+                let sql = format!("SELECT count(*) FROM {from}");
+                let rows = count(&mut s, &sql).0;
+                let n = KEPT_ROWS.get();
+                assert!(kept.contains(&n), "{n} rows: {begin} {sql}");
+                // With `ctid`, all rows are read before the join.
+                let sql = format!("SELECT count(*), count(r.ctid) FROM {from}");
+                assert_eq!(count(&mut s, &sql).0, rows, "{begin} {sql}");
+            }
+        }
     }
 
     /// Write rows as an older version did. The first column is the primary key.
@@ -707,7 +763,7 @@ mod tests {
             rows.sort();
             rows
         };
-        let mut pairs = 0;
+        let (mut pairs, mut filtered) = (0, 0);
         for (lt, left) in &columns {
             for (rt, right) in columns.iter().filter(|(rt, _)| comparable(lt, rt)) {
                 pairs += 1;
@@ -722,9 +778,25 @@ mod tests {
                 let keys = [(0, 0, keys)];
                 let joined =
                     vectorized_hash_join_multi(left, right, &keys, 1, 1, JoinType::Inner, &int);
-                assert_eq!(sorted(joined.unwrap()), sorted(want), "{lt:?} {rt:?}");
+                assert_eq!(
+                    sorted(joined.unwrap()),
+                    sorted(want.clone()),
+                    "{lt:?} {rt:?}"
+                );
+                // Reading the right side leaves out no row that has a match.
+                if let Some(column) = KeyColumn::new((0, lt), (0, rt)) {
+                    filtered += 1;
+                    let filter = KeyFilter::new(vec![column], left, &int).unwrap();
+                    for row in want {
+                        assert!(filter.may_match(&row[1..]), "{lt:?} {rt:?} {row:?}");
+                    }
+                }
             }
         }
         assert!(pairs > columns.len() + 20, "only {pairs} pairs of types");
+        assert!(
+            filtered > columns.len(),
+            "only {filtered} pairs with a filter"
+        );
     }
 }
