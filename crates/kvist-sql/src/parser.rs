@@ -926,6 +926,7 @@ struct ForeignKeyActions {
     on_delete: ForeignKeyAction,
     on_delete_columns: Vec<String>,
     on_update: ForeignKeyAction,
+    not_valid: bool,
 }
 
 impl Parser {
@@ -1209,6 +1210,9 @@ impl Parser {
         }
         if self.eat_kw("CALL") {
             return self.parse_call();
+        }
+        if self.eat_kw("DO") {
+            return self.parse_do();
         }
         if self.eat_kw("LOCK") {
             return self.parse_lock();
@@ -2426,7 +2430,12 @@ impl Parser {
             self.expect_kw("KEY")?;
             let columns = self.parse_ident_list()?;
             let include = self.parse_include()?;
-            let (deferrable, initially_deferred) = self.parse_constraint_deferrability()?;
+            let (deferrable, initially_deferred, not_valid) = self.parse_constraint_attrs()?;
+            if not_valid {
+                return Err(SqlError::feature_not_supported(
+                    "PRIMARY KEY constraints cannot be marked NOT VALID",
+                ));
+            }
             Ok(TableConstraint::PrimaryKey {
                 name,
                 columns,
@@ -2438,7 +2447,12 @@ impl Parser {
             let nulls_not_distinct = self.parse_nulls_not_distinct()?;
             let columns = self.parse_ident_list()?;
             let include = self.parse_include()?;
-            let (deferrable, initially_deferred) = self.parse_constraint_deferrability()?;
+            let (deferrable, initially_deferred, not_valid) = self.parse_constraint_attrs()?;
+            if not_valid {
+                return Err(SqlError::feature_not_supported(
+                    "UNIQUE constraints cannot be marked NOT VALID",
+                ));
+            }
             Ok(TableConstraint::Unique {
                 name,
                 nulls_not_distinct,
@@ -2467,12 +2481,18 @@ impl Parser {
                 on_delete: actions.on_delete,
                 on_delete_columns: actions.on_delete_columns,
                 on_update: actions.on_update,
+                not_valid: actions.not_valid,
             })
         } else if self.eat_kw("CHECK") {
             self.expect(&Token::LParen)?;
             let expr = self.parse_expr()?;
             self.expect(&Token::RParen)?;
-            Ok(TableConstraint::Check { name, expr })
+            let not_valid = self.parse_check_attrs()?;
+            Ok(TableConstraint::Check {
+                name,
+                expr,
+                not_valid,
+            })
         } else {
             Err(SqlError::syntax(format!(
                 "unexpected table constraint token {:?}",
@@ -2481,10 +2501,11 @@ impl Parser {
         }
     }
 
-    /// `[NOT] DEFERRABLE` and `INITIALLY { DEFERRED | IMMEDIATE }` in either order.
-    fn parse_constraint_deferrability(&mut self) -> SqlResult<(bool, bool)> {
+    /// `[NOT] DEFERRABLE`, `INITIALLY { DEFERRED | IMMEDIATE }`, and `NOT VALID` in any order.
+    fn parse_constraint_attrs(&mut self) -> SqlResult<(bool, bool, bool)> {
         let mut deferrable: Option<bool> = None;
         let mut initially_deferred: Option<bool> = None;
+        let mut not_valid = false;
         loop {
             if self.is_kw("NOT") && self.is_kw_at(1, "DEFERRABLE") {
                 self.next();
@@ -2514,6 +2535,13 @@ impl Parser {
                     self.expect_kw("IMMEDIATE")?;
                     initially_deferred = Some(false);
                 }
+            } else if self.is_kw("NOT") && self.is_kw_at(1, "VALID") {
+                self.next();
+                self.next();
+                if not_valid {
+                    return Err(SqlError::syntax("multiple NOT VALID specifications"));
+                }
+                not_valid = true;
             } else {
                 break;
             }
@@ -2526,11 +2554,38 @@ impl Parser {
                 message: "constraint declared INITIALLY DEFERRED must be DEFERRABLE".into(),
             });
         }
-        Ok((deferrable, initially_deferred))
+        Ok((deferrable, initially_deferred, not_valid))
     }
 
-    /// `[ON DELETE action] [ON UPDATE action] [DEFERRABLE ...]`. Foreign keys are always checked at
-    /// the end of each statement, so a deferred one may only fail earlier than asked for.
+    /// `[NO INHERIT]` and `[NOT VALID]` on a `CHECK` constraint in either order.
+    fn parse_check_attrs(&mut self) -> SqlResult<bool> {
+        let mut no_inherit = false;
+        let mut not_valid = false;
+        loop {
+            if self.is_kw("NO") && self.is_kw_at(1, "INHERIT") {
+                self.next();
+                self.next();
+                if no_inherit {
+                    return Err(SqlError::syntax("multiple NO INHERIT specifications"));
+                }
+                no_inherit = true;
+            } else if self.is_kw("NOT") && self.is_kw_at(1, "VALID") {
+                self.next();
+                self.next();
+                if not_valid {
+                    return Err(SqlError::syntax("multiple NOT VALID specifications"));
+                }
+                not_valid = true;
+            } else {
+                break;
+            }
+        }
+        Ok(not_valid)
+    }
+
+    /// `[ON DELETE action] [ON UPDATE action] [DEFERRABLE ...] [NOT VALID]`. Foreign keys are
+    /// always checked at the end of each statement, so a deferred one may only fail earlier than
+    /// asked for.
     fn parse_fk_actions(&mut self) -> SqlResult<ForeignKeyActions> {
         let mut actions = ForeignKeyActions::default();
         while self.eat_kw("ON") {
@@ -2571,12 +2626,22 @@ impl Parser {
                 actions.on_update = action;
             }
         }
-        if (self.is_kw("NOT") && self.is_kw_at(1, "DEFERRABLE")) || self.is_kw("DEFERRABLE") {
-            let _ = self.eat_kw("NOT");
-            self.next();
-        }
-        if self.eat_kw("INITIALLY") {
-            let _ = self.eat_kw("DEFERRED") || self.eat_kw("IMMEDIATE");
+        loop {
+            if (self.is_kw("NOT") && self.is_kw_at(1, "DEFERRABLE")) || self.is_kw("DEFERRABLE") {
+                let _ = self.eat_kw("NOT");
+                self.next();
+            } else if self.eat_kw("INITIALLY") {
+                let _ = self.eat_kw("DEFERRED") || self.eat_kw("IMMEDIATE");
+            } else if self.is_kw("NOT") && self.is_kw_at(1, "VALID") {
+                self.next();
+                self.next();
+                if actions.not_valid {
+                    return Err(SqlError::syntax("multiple NOT VALID specifications"));
+                }
+                actions.not_valid = true;
+            } else {
+                break;
+            }
         }
         Ok(actions)
     }
@@ -2626,7 +2691,12 @@ impl Parser {
             } else if self.eat_kw("PRIMARY") {
                 self.expect_kw("KEY")?;
                 col.nullable = false;
-                let (deferrable, initially_deferred) = self.parse_constraint_deferrability()?;
+                let (deferrable, initially_deferred, not_valid) = self.parse_constraint_attrs()?;
+                if not_valid {
+                    return Err(SqlError::feature_not_supported(
+                        "PRIMARY KEY constraints cannot be marked NOT VALID",
+                    ));
+                }
                 match named {
                     None if !deferrable => col.primary_key = true,
                     name => constraints.push(TableConstraint::PrimaryKey {
@@ -2639,7 +2709,12 @@ impl Parser {
                 }
             } else if self.eat_kw("UNIQUE") {
                 let nulls_not_distinct = self.parse_nulls_not_distinct()?;
-                let (deferrable, initially_deferred) = self.parse_constraint_deferrability()?;
+                let (deferrable, initially_deferred, not_valid) = self.parse_constraint_attrs()?;
+                if not_valid {
+                    return Err(SqlError::feature_not_supported(
+                        "UNIQUE constraints cannot be marked NOT VALID",
+                    ));
+                }
                 match named {
                     None if !nulls_not_distinct && !deferrable => col.unique = true,
                     name => constraints.push(TableConstraint::Unique {
@@ -2663,7 +2738,12 @@ impl Parser {
                 self.expect(&Token::LParen)?;
                 let expr = self.parse_expr()?;
                 self.expect(&Token::RParen)?;
-                constraints.push(TableConstraint::Check { name: named, expr });
+                let not_valid = self.parse_check_attrs()?;
+                constraints.push(TableConstraint::Check {
+                    name: named,
+                    expr,
+                    not_valid,
+                });
             } else if self.eat_kw("REFERENCES") {
                 let (schema, table) = self.parse_object_name()?;
                 let column = if self.eat(&Token::LParen) {
@@ -2674,7 +2754,8 @@ impl Parser {
                     None
                 };
                 let actions = self.parse_fk_actions()?;
-                let is_simple = named.is_none() && actions.on_delete_columns.is_empty();
+                let is_simple =
+                    named.is_none() && actions.on_delete_columns.is_empty() && !actions.not_valid;
                 if is_simple && col.references.is_none() {
                     col.references = Some(ForeignKeyRef {
                         schema,
@@ -2693,6 +2774,7 @@ impl Parser {
                         on_delete: actions.on_delete,
                         on_delete_columns: actions.on_delete_columns,
                         on_update: actions.on_update,
+                        not_valid: actions.not_valid,
                     });
                 }
             } else if self.eat_kw("GENERATED") {
@@ -3397,10 +3479,20 @@ impl Parser {
             }
             return Err(SqlError::syntax("unsupported ALTER COLUMN action"));
         }
+        if self.eat_kw("VALIDATE") {
+            self.expect_kw("CONSTRAINT")?;
+            return Ok(AlterTableAction::ValidateConstraint(self.parse_ident()?));
+        }
         if self.eat_kw("RENAME") {
             if self.eat_kw("TO") {
                 let new_name = self.parse_ident()?;
                 return Ok(AlterTableAction::RenameTable(new_name));
+            }
+            if self.eat_kw("CONSTRAINT") {
+                let old = self.parse_ident()?;
+                self.expect_kw("TO")?;
+                let new = self.parse_ident()?;
+                return Ok(AlterTableAction::RenameConstraint { old, new });
             }
             let _ = self.eat_kw("COLUMN");
             let old = self.parse_ident()?;

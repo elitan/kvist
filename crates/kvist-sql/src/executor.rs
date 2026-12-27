@@ -2300,7 +2300,8 @@ impl Session {
             Statement::Insert(_)
             | Statement::Update(_)
             | Statement::Delete(_)
-            | Statement::Call(_) => true,
+            | Statement::Call(_)
+            | Statement::Do(_) => true,
             Statement::Query(q) => query_may_write(q),
             Statement::CopyToStdout {
                 source: CopySource::Query(q),
@@ -2763,6 +2764,7 @@ impl Session {
             | Statement::Analyze
             // Those are asked about the statements in it.
             | Statement::Call(_)
+            | Statement::Do(_)
             | Statement::LockTables(_) => false,
             _ => true,
         };
@@ -2998,6 +3000,7 @@ impl Session {
                 cascade,
             } => self.exec_drop_functions(*kind, functions, *if_exists, *cascade),
             Statement::Call(call) => self.exec_call(call, params),
+            Statement::Do(do_stmt) => self.exec_do(do_stmt),
             Statement::LockTables(lock) => self.exec_lock_tables(lock),
             Statement::CreateTrigger(create) => self.exec_create_trigger(create),
             Statement::DropTrigger {

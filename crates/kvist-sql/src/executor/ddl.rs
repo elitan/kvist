@@ -928,7 +928,14 @@ impl Session {
             AlterTableAction::AddConstraint(tc) => {
                 let mut new = NewConstraints::for_table(schema);
                 new.add_table_constraint(&schema.columns, tc.clone())?;
-                let rows = self.table_rows(schema)?;
+                let needs_rows = !new.unique.is_empty()
+                    || new.checks.iter().any(|c| c.validated)
+                    || new.foreign_keys.iter().any(|fk| fk.validated);
+                let rows = if needs_rows {
+                    self.table_rows(schema)?
+                } else {
+                    Vec::new()
+                };
                 self.add_constraints(wb, effects, schema, new, &rows)
             }
             AlterTableAction::DropConstraint {
@@ -947,6 +954,12 @@ impl Session {
                         schema.name
                     ),
                 })
+            }
+            AlterTableAction::ValidateConstraint(name) => {
+                self.validate_constraint(wb, effects, schema, name)
+            }
+            AlterTableAction::RenameConstraint { old, new } => {
+                self.rename_constraint(schema, old, new)
             }
             AlterTableAction::AlterColumnSetNotNull(name) => {
                 let c = column(schema, name)?;
@@ -1219,31 +1232,56 @@ impl Session {
             schema.unique_constraints.push(constraint.columns);
             schema.unique_names.push(constraint.name);
         }
-        let (names, mut checks): (Vec<_>, Vec<_>) = new.checks.into_iter().unzip();
+        let mut names = Vec::with_capacity(new.checks.len());
+        let mut checks = Vec::with_capacity(new.checks.len());
+        let mut validated = Vec::with_capacity(new.checks.len());
+        for check in new.checks {
+            names.push(check.name);
+            checks.push(check.expr);
+            validated.push(check.validated);
+        }
         for check in &mut checks {
             self.check_table_expr(check, TableExpr::Check, schema)?;
             self.settle_expr(schema, check)?;
         }
-        for (_, row) in rows {
-            if let Some(i) = failed_check(self, schema, &checks, row, &[])? {
-                return Err(SqlError::Pg {
-                    code: "23514",
-                    message: format!(
-                        "check constraint \"{}\" of relation \"{}\" is violated by some row",
-                        names[i], schema.name
-                    ),
+        let to_validate: Vec<usize> = validated
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| v.then_some(i))
+            .collect();
+        if !to_validate.is_empty() {
+            let checked: Vec<Expr> = to_validate.iter().map(|&i| checks[i].clone()).collect();
+            for (_, row) in rows {
+                if let Some(pos) = failed_check(self, schema, &checked, row, &[])? {
+                    let i = to_validate[pos];
+                    return Err(SqlError::Pg {
+                        code: "23514",
+                        message: format!(
+                            "check constraint \"{}\" of relation \"{}\" is violated by some row",
+                            names[i], schema.name
+                        ),
+                    }
+                    .on_constraint(schema, &names[i]));
                 }
-                .on_constraint(schema, &names[i]));
             }
         }
+        schema
+            .check_validated
+            .resize(schema.check_constraints.len(), true);
         schema.check_constraints.extend(checks);
         schema.check_names.extend(names);
+        schema.check_validated.extend(validated);
 
         let fks = self.resolve_new_keys(schema, new.foreign_keys, effects)?;
         schema.foreign_keys.extend(fks.iter().cloned());
-        let mut added = schema.clone();
-        added.foreign_keys = fks;
+        let validated_fks: Vec<ForeignKeyConstraint> =
+            fks.into_iter().filter(|fk| fk.validated).collect();
         save_table_to_batch(wb, schema)?;
+        if validated_fks.is_empty() {
+            return Ok(());
+        }
+        let mut added = schema.clone();
+        added.foreign_keys = validated_fks;
         self.with_view(|v| {
             let mut ov = OverlayView::new(v);
             ov.apply_batch(wb);
@@ -1509,11 +1547,17 @@ impl Session {
             &mut schema.unique_names,
             |cols| !cols.contains(&c),
         );
-        retain_named(
-            &mut schema.check_constraints,
-            &mut schema.check_names,
-            |e| !uses_column(e, name),
-        );
+        schema
+            .check_validated
+            .resize(schema.check_constraints.len(), true);
+        let kept_checks: Vec<bool> = schema
+            .check_constraints
+            .iter()
+            .map(|e| !uses_column(e, name))
+            .collect();
+        retain_by(&mut schema.check_constraints, &kept_checks);
+        retain_by(&mut schema.check_names, &kept_checks);
+        retain_by(&mut schema.check_validated, &kept_checks);
         schema.foreign_keys.retain(|fk| !fk.columns.contains(&c));
         let table = pg_quote_ident(&before.name);
         let what = format!("column {} of table {table}", pg_quote_ident(name));
@@ -1627,6 +1671,9 @@ impl Session {
         if let Some(i) = schema.check_names.iter().position(is_named) {
             schema.check_names.remove(i);
             schema.check_constraints.remove(i);
+            if i < schema.check_validated.len() {
+                schema.check_validated.remove(i);
+            }
             return Ok(true);
         }
         let found = schema.foreign_keys.iter().position(|fk| match &fk.name {
@@ -1638,6 +1685,187 @@ impl Session {
             schema.foreign_keys.remove(i);
         }
         Ok(found.is_some())
+    }
+
+    fn validate_constraint(
+        &self,
+        wb: &mut WriteBatch,
+        effects: &mut Effects,
+        schema: &mut TableSchema,
+        name: &str,
+    ) -> SqlResult<()> {
+        let is_named = |n: &str| n.eq_ignore_ascii_case(name);
+        if (!schema.primary_key.is_empty() && is_named(&schema.primary_key_constraint_name()))
+            || schema.unique_names.iter().any(|n| is_named(n))
+        {
+            return Err(SqlError::Pg {
+                code: "42809",
+                message: format!(
+                    "constraint \"{name}\" of relation \"{}\" is not a foreign key or check constraint",
+                    schema.name
+                ),
+            });
+        }
+        if let Some(i) = schema.check_names.iter().position(|n| is_named(n)) {
+            if schema.check_is_validated(i) {
+                return Ok(());
+            }
+            let rows = self.table_rows(schema)?;
+            let check = std::slice::from_ref(&schema.check_constraints[i]);
+            for (_, row) in &rows {
+                self.interrupt.tick()?;
+                if failed_check(self, schema, check, row, &[])?.is_some() {
+                    let cname = schema.check_constraint_name(i);
+                    return Err(SqlError::Pg {
+                        code: "23514",
+                        message: format!(
+                            "check constraint \"{cname}\" of relation \"{}\" is violated by some row",
+                            schema.name
+                        ),
+                    }
+                    .on_constraint(schema, &cname));
+                }
+            }
+            schema
+                .check_validated
+                .resize(schema.check_constraints.len(), true);
+            schema.check_validated[i] = true;
+            return Ok(());
+        }
+        if let Some(i) = schema
+            .foreign_keys
+            .iter()
+            .position(|fk| is_named(&fk.constraint_name(&schema.name)))
+        {
+            if schema.foreign_keys[i].validated {
+                return Ok(());
+            }
+            let rows = self.table_rows(schema)?;
+            let mut single = schema.clone();
+            single.foreign_keys = vec![schema.foreign_keys[i].clone()];
+            self.with_view(|v| {
+                let mut ov = OverlayView::new(v);
+                ov.apply_batch(wb);
+                check_references(
+                    &ov,
+                    effects,
+                    &single,
+                    rows.iter().map(|(_, r)| r),
+                    &self.interrupt,
+                )
+            })?;
+            schema.foreign_keys[i].validated = true;
+            return Ok(());
+        }
+        Err(SqlError::Pg {
+            code: "42704",
+            message: format!(
+                "constraint \"{name}\" of relation \"{}\" does not exist",
+                schema.name
+            ),
+        })
+    }
+
+    fn rename_constraint(&self, schema: &mut TableSchema, old: &str, new: &str) -> SqlResult<()> {
+        enum Found {
+            PrimaryKey(String),
+            Unique(usize, String),
+            Check(usize, String),
+            ForeignKey(usize, String),
+        }
+        let is_old = |n: &str| n.eq_ignore_ascii_case(old);
+        let found =
+            if !schema.primary_key.is_empty() && is_old(&schema.primary_key_constraint_name()) {
+                Found::PrimaryKey(schema.primary_key_constraint_name())
+            } else if let Some(i) = schema.unique_names.iter().position(|n| is_old(n)) {
+                Found::Unique(i, schema.unique_names[i].clone())
+            } else if let Some(i) = schema.check_names.iter().position(|n| is_old(n)) {
+                Found::Check(i, schema.check_names[i].clone())
+            } else if let Some(i) = schema
+                .foreign_keys
+                .iter()
+                .position(|fk| is_old(&fk.constraint_name(&schema.name)))
+            {
+                Found::ForeignKey(i, schema.foreign_keys[i].constraint_name(&schema.name))
+            } else {
+                return Err(SqlError::Pg {
+                    code: "42704",
+                    message: format!(
+                        "constraint \"{old}\" for table \"{}\" does not exist",
+                        schema.name
+                    ),
+                });
+            };
+
+        let old_exact = match &found {
+            Found::PrimaryKey(n)
+            | Found::Unique(_, n)
+            | Found::Check(_, n)
+            | Found::ForeignKey(_, n) => n.as_str(),
+        };
+        let is_case_only_rename = old_exact.eq_ignore_ascii_case(new) && old_exact != new;
+        let all_constraints = (!schema.primary_key.is_empty())
+            .then(|| schema.primary_key_constraint_name())
+            .into_iter()
+            .chain(schema.unique_names.iter().cloned())
+            .chain(schema.check_names.iter().cloned())
+            .chain(
+                schema
+                    .foreign_keys
+                    .iter()
+                    .map(|fk| fk.constraint_name(&schema.name)),
+            );
+        if !is_case_only_rename
+            && all_constraints
+                .into_iter()
+                .any(|n| n.eq_ignore_ascii_case(new))
+        {
+            return Err(SqlError::duplicate_constraint(new, &schema.name));
+        }
+
+        match found {
+            Found::PrimaryKey(_) => {
+                if !is_case_only_rename {
+                    let users = self.with_view(|v| tables_with_index_or_key(v, new))?;
+                    if (users.iter()).any(|t| t.schema.eq_ignore_ascii_case(&schema.schema))
+                        || self.relation_exists(&schema.schema, new)?
+                    {
+                        return Err(SqlError::duplicate_table(new));
+                    }
+                }
+                schema.pk_name = Some(new.to_string());
+                if let Some(id) = schema.pk_index_id
+                    && let Some(idx) = schema.indexes.iter_mut().find(|i| i.id == id)
+                {
+                    idx.name = new.to_string();
+                }
+            }
+            Found::Unique(i, old_name) => {
+                if !is_case_only_rename {
+                    let users = self.with_view(|v| tables_with_index_or_key(v, new))?;
+                    if (users.iter()).any(|t| t.schema.eq_ignore_ascii_case(&schema.schema))
+                        || self.relation_exists(&schema.schema, new)?
+                    {
+                        return Err(SqlError::duplicate_table(new));
+                    }
+                }
+                schema.unique_names[i] = new.to_string();
+                if let Some(idx) = schema.indexes.iter_mut().find(|idx| {
+                    schema.pk_index_id != Some(idx.id)
+                        && idx.unique
+                        && idx.name.eq_ignore_ascii_case(&old_name)
+                }) {
+                    idx.name = new.to_string();
+                }
+            }
+            Found::Check(i, _) => {
+                schema.check_names[i] = new.to_string();
+            }
+            Found::ForeignKey(i, _) => {
+                schema.foreign_keys[i].name = Some(new.to_string());
+            }
+        }
+        Ok(())
     }
 
     fn rename_column(
@@ -1900,8 +2128,33 @@ impl Session {
         if !changed && !is_generated {
             return Ok(());
         }
+        let validated_checks: Vec<(usize, Expr)> = schema
+            .check_constraints
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| schema.check_is_validated(i))
+            .map(|(i, e)| (i, e.clone()))
+            .collect();
+        let validated_exprs: Vec<Expr> = validated_checks.iter().map(|(_, e)| e.clone()).collect();
         for (_, row) in &rows {
-            validate_row(self, schema, row, params)?;
+            for (i, col) in schema.columns.iter().enumerate() {
+                if !col.nullable && row[i].is_null() {
+                    return Err(SqlError::not_null_violation(schema, &col.name, row));
+                }
+            }
+            if let Some(first) = failed_check(self, schema, &validated_exprs, row, params)? {
+                let mut name = schema.check_constraint_name(validated_checks[first].0);
+                for (orig_idx, check) in validated_checks.iter().skip(first + 1) {
+                    let other = schema.check_constraint_name(*orig_idx);
+                    if other < name
+                        && failed_check(self, schema, std::slice::from_ref(check), row, params)?
+                            .is_some()
+                    {
+                        name = other;
+                    }
+                }
+                return Err(SqlError::check_violation(schema, &name, row));
+            }
         }
         self.rewrite_rows(wb, schema, rows, false).map(drop)
     }
@@ -1947,12 +2200,16 @@ impl Session {
                     }
                 }
                 if has_other_rows {
-                    let rows = (ov.kv_scan_prefix(&row_prefix(child.id))?.iter())
-                        .map(|(_, raw)| child.decode_row(raw))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    check_references(&ov, effects, &child, &rows, &self.interrupt)?;
-                    if !is_own {
-                        effects.scanned.push(child.id);
+                    let mut validated_child = child;
+                    validated_child.foreign_keys.retain(|fk| fk.validated);
+                    if !validated_child.foreign_keys.is_empty() {
+                        let rows = (ov.kv_scan_prefix(&row_prefix(validated_child.id))?.iter())
+                            .map(|(_, raw)| validated_child.decode_row(raw))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        check_references(&ov, effects, &validated_child, &rows, &self.interrupt)?;
+                        if !is_own {
+                            effects.scanned.push(validated_child.id);
+                        }
                     }
                 }
             }
@@ -2660,10 +2917,13 @@ fn multiple_primary_keys(schema: &TableSchema) -> SqlError {
 /// `Vec::retain` that keeps the list of names in step.
 fn retain_named<T, N>(items: &mut Vec<T>, names: &mut Vec<N>, keep: impl Fn(&T) -> bool) {
     let kept: Vec<bool> = items.iter().map(keep).collect();
+    retain_by(items, &kept);
+    retain_by(names, &kept);
+}
+
+fn retain_by<T>(items: &mut Vec<T>, kept: &[bool]) {
     let mut flags = kept.iter();
     items.retain(|_| flags.next() == Some(&true));
-    let mut flags = kept.iter();
-    names.retain(|_| flags.next() == Some(&true));
 }
 
 /// Call `f` with the parts of every (qualified) identifier in a serialized expression.

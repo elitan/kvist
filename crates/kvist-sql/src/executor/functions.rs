@@ -218,6 +218,7 @@ impl UserFunction {
                         | "notify"
                         | "set"
                         | "call"
+                        | "do"
                         | "lock"
                 )
             });
@@ -2217,6 +2218,21 @@ impl Session {
         )
     }
 
+    pub(super) fn call_do_block(&mut self, block: &crate::plpgsql::Function) -> SqlResult<()> {
+        self.check_stack()?;
+        let budget = self.budget();
+        count_volatile_call();
+        let transitions = self.transitions.take();
+        let options = FunctionOptions::default();
+        let result = (|| {
+            let mut host = Host::start(Target::Fork(self), &options)?;
+            let result = block.call(&mut host, Vec::new(), &budget);
+            host.finish(result)
+        })();
+        self.transitions.replace(transitions);
+        result.map(drop)
+    }
+
     /// Allow as many steps again, unless a function is running.
     pub(super) fn restart_budget(&self) {
         self.budget().restart_if_idle();
@@ -3604,6 +3620,7 @@ fn written_by(stmt: &Statement) -> Option<&'static str> {
         Statement::Update(_) => "UPDATE",
         Statement::Delete(_) => "DELETE",
         Statement::Call(_) => "CALL",
+        Statement::Do(_) => "DO",
         Statement::LockTables(_) => "LOCK TABLE",
         Statement::Show { .. } | Statement::Explain { .. } => return None,
         _ => "this command",

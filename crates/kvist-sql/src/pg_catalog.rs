@@ -857,6 +857,7 @@ pub struct ResolvedConstraint {
     pub contype: String,
     pub condeferrable: bool,
     pub condeferred: bool,
+    pub convalidated: bool,
     pub conrelid: i64,
     pub conindid: i64,
     pub confrelid: i64,
@@ -914,6 +915,7 @@ pub(crate) fn resolve_constraints(
         contype: contype.into(),
         condeferrable: false,
         condeferred: false,
+        convalidated: true,
         conrelid: toid,
         conindid: 0,
         confrelid: 0,
@@ -988,8 +990,12 @@ pub(crate) fn resolve_constraints(
                 def.push_str(&format!(" {}", column_list(t, &fk.on_delete_columns)));
             }
         }
+        if !fk.validated {
+            def.push_str(" NOT VALID");
+        }
         let index = parent.and_then(|rt| referenced_index(rt, &key));
         out.push(ResolvedConstraint {
+            convalidated: fk.validated,
             conindid: index.map_or(0, |index| index.oid),
             confrelid: parent.map_or(0, |rt| table_oid(rt.id)),
             confupdtype: fk_action_code(fk.on_update).into(),
@@ -1008,8 +1014,14 @@ pub(crate) fn resolve_constraints(
         collect_column_names(chk, &mut used);
         let mut columns: Vec<usize> = used.iter().filter_map(|c| t.col_index(c)).collect();
         columns.sort_unstable();
-        let def = format!("CHECK ({expr_sql})");
+        let validated = t.check_is_validated(ci);
+        let def = if validated {
+            format!("CHECK ({expr_sql})")
+        } else {
+            format!("CHECK ({expr_sql}) NOT VALID")
+        };
         out.push(ResolvedConstraint {
+            convalidated: validated,
             conkey: attnums(&columns),
             conbin: Some(expr_sql),
             ..new(t.check_constraint_name(ci), "c", def)
@@ -2579,7 +2591,7 @@ pub(crate) fn resolve_virtual_table(
                             Value::Text(c.contype),
                             Value::Bool(c.condeferrable),
                             Value::Bool(c.condeferred),
-                            Value::Bool(true),
+                            Value::Bool(c.convalidated),
                             Value::Int64(c.conrelid),
                             Value::Int64(0),
                             Value::Int64(c.conindid),

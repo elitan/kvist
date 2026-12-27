@@ -731,7 +731,20 @@ fn sort_parts(t: &mut TableSchema) {
         (*names, *parts) = pairs.into_iter().unzip();
     }
     sort(&mut t.unique_names, &mut t.unique_constraints);
-    sort(&mut t.check_names, &mut t.check_constraints);
+    t.check_validated.resize(t.check_constraints.len(), true);
+    let mut checks: Vec<_> = t
+        .check_names
+        .drain(..)
+        .zip(t.check_constraints.drain(..))
+        .zip(t.check_validated.drain(..))
+        .map(|((name, expr), validated)| (name, expr, validated))
+        .collect();
+    checks.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, expr, validated) in checks {
+        t.check_names.push(name);
+        t.check_constraints.push(expr);
+        t.check_validated.push(validated);
+    }
     t.pk_name = (!t.primary_key.is_empty()).then(|| t.primary_key_constraint_name());
     for fk in &mut t.foreign_keys {
         fk.name = Some(fk.constraint_name(&t.name));
