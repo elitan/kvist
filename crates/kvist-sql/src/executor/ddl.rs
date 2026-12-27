@@ -1987,12 +1987,9 @@ impl Session {
     }
 
     fn columns_of_type(&self, table: &TableSchema, ty: &EnumSchema) -> SqlResult<Vec<usize>> {
-        let key = |e: &EnumSchema| enum_catalog_key_in_schema(&e.schema, &e.name);
         let mut found = Vec::new();
         for (c, col) in table.columns.iter().enumerate() {
-            if let Some(name) = &col.type_display
-                && self.find_enum(name)?.is_some_and(|e| key(&e) == key(ty))
-            {
+            if self.is_of_enum(col.type_display.as_ref(), &col.data_type, ty)? {
                 found.push(c);
             }
         }
@@ -2194,14 +2191,11 @@ impl Session {
 
     /// Composite types that have a field of this enum type.
     fn composites_with_enum(&self, ty: &EnumSchema) -> SqlResult<Vec<CompositeSchema>> {
-        let key = |e: &EnumSchema| enum_catalog_key_in_schema(&e.schema, &e.name);
         let mut found = Vec::new();
         for c in self.with_view(|v| list_composites(v))? {
             let mut uses = false;
             for f in &c.fields {
-                if let Some(name) = &f.type_name
-                    && self.find_enum(name)?.is_some_and(|e| key(&e) == key(ty))
-                {
+                if self.is_of_enum(f.type_name.as_ref(), &f.data_type, ty)? {
                     uses = true;
                     break;
                 }

@@ -3258,8 +3258,8 @@ impl Session {
         }
         let mut found = Vec::new();
         for table in tables {
-            for name in table.columns.iter().filter_map(|c| c.type_display.as_ref()) {
-                if let Some(ty) = self.find_enum(name)? {
+            for c in &table.columns {
+                if let Some(ty) = self.enum_of(c.type_display.as_ref(), &c.data_type)? {
                     found.push(enum_catalog_key_in_schema(&ty.schema, &ty.name));
                 }
             }

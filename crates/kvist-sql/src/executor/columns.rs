@@ -120,6 +120,30 @@ impl Session {
         })
     }
 
+    /// The enum that a column or field has as its type, or in an array. Composite types have a name
+    /// too, and an enum in another schema can have the same one.
+    pub(super) fn enum_of(
+        &self,
+        name: Option<&String>,
+        data_type: &DataType,
+    ) -> SqlResult<Option<EnumSchema>> {
+        match name {
+            Some(name) if data_type.composite().is_none() => self.find_enum(name),
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether [`Session::enum_of`] is `ty`.
+    pub(super) fn is_of_enum(
+        &self,
+        name: Option<&String>,
+        data_type: &DataType,
+        ty: &EnumSchema,
+    ) -> SqlResult<bool> {
+        let key = |e: &EnumSchema| enum_catalog_key_in_schema(&e.schema, &e.name);
+        Ok((self.enum_of(name, data_type)?).is_some_and(|found| key(&found) == key(ty)))
+    }
+
     /// The generated columns of a table, with the conversions in their expressions spelled out.
     fn generated_columns(&self, schema: &TableSchema) -> SqlResult<Vec<(usize, Expr)>> {
         if schema.columns.iter().all(|c| c.generated_expr.is_none()) {
@@ -150,8 +174,7 @@ impl Session {
             }
             return Ok((!fields.is_empty()).then_some(Labels::Fields(fields)));
         }
-        let Some(name) = name else { return Ok(None) };
-        Ok(self.find_enum(name)?.map(Labels::Of))
+        Ok(self.enum_of(name, ty)?.map(Labels::Of))
     }
 
     pub(super) fn row_rules(&self, schema: &TableSchema) -> SqlResult<RowRules> {

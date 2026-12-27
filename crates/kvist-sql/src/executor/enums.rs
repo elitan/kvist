@@ -608,11 +608,9 @@ impl Session {
         let mut out = Vec::with_capacity(schema.columns.len());
         for col in &schema.columns {
             let is_array = matches!(&col.data_type, DataType::Array(_));
-            let ty = match &col.type_display {
-                Some(name) if is_array || col.data_type == DataType::Text => {
-                    self.find_enum(name)?
-                }
-                _ => None,
+            let ty = match is_array || col.data_type == DataType::Text {
+                true => self.enum_of(col.type_display.as_ref(), &col.data_type)?,
+                false => None,
             };
             out.push(SourceColumn {
                 table: Some(table.into()),
@@ -1028,8 +1026,8 @@ impl Session {
             columns: Vec::new(),
             outer: None,
         };
-        let found = col.type_display.as_ref().map(|name| self.find_enum(name));
-        let ty = found.transpose()?.flatten().map(|ty| EnumType {
+        let found = self.enum_of(col.type_display.as_ref(), &col.data_type)?;
+        let ty = found.map(|ty| EnumType {
             ty: Arc::new(ty),
             is_array: matches!(col.data_type, DataType::Array(_)),
         });
