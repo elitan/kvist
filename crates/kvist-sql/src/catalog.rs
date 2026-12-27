@@ -599,7 +599,7 @@ impl TableSchema {
         let mut pk_include = Vec::new();
         let mut pk_deferrable = false;
         let mut pk_initially_deferred = false;
-        let mut parts = NewConstraints::new(&schema, &name);
+        let mut parts = NewConstraints::new(&name);
         for (idx, col) in columns.iter().enumerate() {
             if col.primary_key {
                 primary_key.push(idx);
@@ -823,7 +823,6 @@ pub(crate) struct NewUnique {
 /// Constraints to add to a table, with columns given by position. All of them get a name.
 #[derive(Default)]
 pub(crate) struct NewConstraints {
-    schema: String,
     table: String,
     /// Names already used by the table.
     taken: Vec<String>,
@@ -833,16 +832,15 @@ pub(crate) struct NewConstraints {
 }
 
 impl NewConstraints {
-    pub fn new(schema: &str, table: &str) -> Self {
+    pub fn new(table: &str) -> Self {
         Self {
-            schema: schema.to_string(),
             table: table.to_string(),
             ..Self::default()
         }
     }
 
     pub fn for_table(t: &TableSchema) -> Self {
-        let mut new = Self::new(&t.schema, &t.name);
+        let mut new = Self::new(&t.name);
         new.taken = t.constraint_names();
         new
     }
@@ -894,7 +892,8 @@ impl NewConstraints {
             self.foreign_keys.push(ForeignKeyConstraint {
                 name: Some(name),
                 columns: vec![idx],
-                ref_schema: fk.schema.clone().unwrap_or_else(|| self.schema.clone()),
+                // Empty string means unqualified and will be resolved via `search_path`.
+                ref_schema: fk.schema.clone().unwrap_or_default(),
                 ref_table: fk.table.clone(),
                 ref_columns: fk.column.iter().cloned().collect(),
                 on_delete: fk.on_delete,
@@ -977,7 +976,8 @@ impl NewConstraints {
                 self.foreign_keys.push(ForeignKeyConstraint {
                     name: Some(name),
                     columns: key,
-                    ref_schema: ref_schema.unwrap_or_else(|| self.schema.clone()),
+                    // Empty string means unqualified and will be resolved via `search_path`.
+                    ref_schema: ref_schema.unwrap_or_default(),
                     ref_table,
                     ref_columns,
                     on_delete,
@@ -1592,6 +1592,11 @@ pub(crate) fn read_table(raw: &[u8]) -> SqlResult<TableSchema> {
         }
         move_keys_of_dropped_columns(&mut table);
     }
+    for fk in &mut table.foreign_keys {
+        if fk.ref_schema.is_empty() {
+            fk.ref_schema = table.schema.clone();
+        }
+    }
     let keys = (table.unique_constraints.iter())
         .chain(table.indexes.iter().map(|i| &i.columns))
         .chain(table.foreign_keys.iter().map(|fk| &fk.columns))
@@ -2073,7 +2078,12 @@ impl References {
                 refs.with_triggers.insert(Self::key(&t.schema, &t.name));
             }
             for fk in &t.foreign_keys {
-                let parent = Self::key(&fk.ref_schema, &fk.ref_table);
+                let ref_schema = if fk.ref_schema.is_empty() {
+                    t.schema.as_str()
+                } else {
+                    fk.ref_schema.as_str()
+                };
+                let parent = Self::key(ref_schema, &fk.ref_table);
                 let children = refs.children.entry(parent).or_default();
                 children.push((t.id, t.schema.clone(), t.name.clone()));
             }
@@ -2210,7 +2220,8 @@ pub fn format_expr_sql(expr: &Expr) -> String {
             | Value::TsQuery(_)
             | Value::Spatial(_)
             | Value::Time(_)
-            | Value::Timetz(_) => format!(
+            | Value::Timetz(_)
+            | Value::Inet(_) => format!(
                 "'{}'::{}",
                 v.to_pg_text().replace('\'', "''"),
                 v.data_type().pg_name()
@@ -2435,8 +2446,12 @@ pub fn format_pg_type(type_oid: i32, typmod: i32, enums: &[EnumSchema]) -> Strin
         26 => "oid".into(),
         30 => "oidvector".into(),
         114 => "json".into(),
+        650 => "cidr".into(),
+        651 => "cidr[]".into(),
         700 => "real".into(),
         701 => "double precision".into(),
+        869 => "inet".into(),
+        1041 => "inet[]".into(),
         2249 => "record".into(),
         2278 => "void".into(),
         2279 => "trigger".into(),

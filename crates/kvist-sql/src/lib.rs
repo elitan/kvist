@@ -30,6 +30,7 @@ pub mod interval;
 mod key_lookup;
 pub mod lexer;
 pub mod multimodal;
+pub mod net;
 pub mod numeric;
 pub mod parser;
 pub mod pg_catalog;
@@ -52,6 +53,7 @@ pub use executor::{
 };
 pub use interrupt::{ClientWait, Interrupt, SESSION_TERMINATED};
 pub use interval::PgInterval;
+pub use net::PgInet;
 pub use numeric::PgNumeric;
 pub use parser::{parse_one, parse_sql};
 pub use types::{DataType, Value};

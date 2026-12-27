@@ -206,6 +206,10 @@ fn is_clock(t: &T) -> bool {
     matches!(t, T::Time | T::Timetz)
 }
 
+fn is_network(t: &T) -> bool {
+    matches!(t, T::Inet | T::Cidr)
+}
+
 /// The type that values of both types can be converted to without an explicit cast.
 pub(crate) fn common_type(a: &T, b: &T) -> Option<T> {
     if a == b {
@@ -241,10 +245,12 @@ pub(crate) fn common_type(a: &T, b: &T) -> Option<T> {
         T::Timestamptz => 13,
         T::Time => 21,
         T::Timetz => 22,
+        T::Cidr => 31,
+        T::Inet => 32,
         _ => 0,
     };
     let both = |test: fn(&T) -> bool| test(a) && test(b);
-    if both(is_number) || both(is_time) || both(is_clock) {
+    if both(is_number) || both(is_time) || both(is_clock) || both(is_network) {
         return Some(if rank(a) > rank(b) {
             a.clone()
         } else {
@@ -284,6 +290,7 @@ pub(crate) fn is_assignable(from: &T, to: &T) -> bool {
         (T::Array(from), T::Array(to)) => is_assignable(from, to),
         (T::Time, T::Interval) | (T::Timestamp | T::Timestamptz | T::Interval, T::Time) => true,
         (T::Timestamptz, T::Timetz) => true,
+        (T::Inet, T::Cidr) => true,
         _ => common_type(from, to).is_some(),
     }
 }
@@ -697,7 +704,8 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
             return result_type(name)
                 .or_else(|| crate::extensions::result_type(name))
                 .or_else(|| geo::functions::result_type(name, args))
-                .or_else(|| crate::encoding::result_type(name));
+                .or_else(|| crate::encoding::result_type(name))
+                .or_else(|| crate::net::result_type(name, args));
         }
     })
 }
@@ -1046,7 +1054,9 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                 "encode" => (args.iter().take(1)).for_each(|e| expect_type(e, Some(T::Bytea), env)),
                 name => {
                     for (i, e) in args.iter().enumerate() {
-                        expect_type(e, geo::functions::parameter_type(name, i), env);
+                        let expected = geo::functions::parameter_type(name, i)
+                            .or_else(|| crate::net::parameter_type(name, i));
+                        expect_type(e, expected, env);
                     }
                 }
             }

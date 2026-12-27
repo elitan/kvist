@@ -51,20 +51,63 @@ pub(crate) fn has_unique_key(table: &TableSchema, cols: &[usize]) -> bool {
                 .any(|i| i.is_unique_key() && !i.deferrable && same(&i.columns)))
 }
 
-/// Check that a new foreign key references a unique key, and store the names of its columns.
+/// Check that a new foreign key references a unique key, resolve an unqualified reference via
+/// `search_path`, and store the canonical schema, table, and column names.
+/// Returns the catalog keys checked so concurrent DDL can be tracked.
 pub(crate) fn resolve_new_key(
     view: &dyn KvView,
     schema: &TableSchema,
+    search_path: &[String],
     fk: &mut ForeignKeyConstraint,
-) -> SqlResult<()> {
-    let loaded;
-    let parent = if fk.references(schema) {
-        schema
-    } else {
-        loaded = load_table_in_schema(view, &fk.ref_schema, &fk.ref_table)?
-            .ok_or_else(|| SqlError::undefined_table(&fk.ref_table))?;
-        &loaded
+) -> SqlResult<Vec<Vec<u8>>> {
+    let not_a_table = |name: &str| SqlError::Pg {
+        code: "42809",
+        message: format!("referenced relation \"{name}\" is not a table"),
     };
+    let mut looked_up = Vec::new();
+    let loaded;
+    let parent = if !fk.ref_schema.is_empty() {
+        if schema.is_named(&fk.ref_schema, &fk.ref_table) {
+            schema
+        } else if let Some(tbl) = load_table_in_schema(view, &fk.ref_schema, &fk.ref_table)? {
+            loaded = tbl;
+            looked_up.push(loaded.catalog_key());
+            &loaded
+        } else if load_view_in_schema(view, &fk.ref_schema, &fk.ref_table)?.is_some() {
+            return Err(not_a_table(&fk.ref_table));
+        } else {
+            return Err(SqlError::undefined_table(&fk.ref_table));
+        }
+    } else {
+        let mut found = None;
+        let mut is_self = false;
+        for sp in search_path {
+            if schema.is_named(sp, &fk.ref_table) {
+                is_self = true;
+                break;
+            }
+            looked_up.push(table_catalog_key_in_schema(sp, &fk.ref_table));
+            looked_up.push(view_catalog_key_in_schema(sp, &fk.ref_table));
+            // A view in an earlier schema shadows a table of the same name in a later schema.
+            if load_view_in_schema(view, sp, &fk.ref_table)?.is_some() {
+                return Err(not_a_table(&fk.ref_table));
+            }
+            if let Some(tbl) = load_table_in_schema(view, sp, &fk.ref_table)? {
+                found = Some(tbl);
+                break;
+            }
+        }
+        if is_self {
+            schema
+        } else if let Some(tbl) = found {
+            loaded = tbl;
+            &loaded
+        } else {
+            return Err(SqlError::undefined_table(&fk.ref_table));
+        }
+    };
+    fk.ref_schema = parent.schema.clone();
+    fk.ref_table = parent.name.clone();
     let cols = referenced_columns(fk, parent)?;
     if cols.len() != fk.columns.len() {
         return Err(SqlError::Pg {
@@ -85,7 +128,7 @@ pub(crate) fn resolve_new_key(
         .iter()
         .map(|&i| parent.columns[i].name.clone())
         .collect();
-    Ok(())
+    Ok(looked_up)
 }
 
 /// Prefix of all row or index keys of rows with `cols = vals`, if the primary key or an index

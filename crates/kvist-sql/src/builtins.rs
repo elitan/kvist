@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use crate::executor::is_agg_name;
-use crate::{encoding, extensions, geo, tsearch};
+use crate::{encoding, extensions, geo, net, tsearch};
 
 static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     "abs acldefault aclexplode array_append array_cat array_length array_lower array_position array_prepend
@@ -48,6 +48,7 @@ pub(crate) fn is_builtin(name: &str) -> bool {
             || extensions::result_type(name).is_some()
             || encoding::result_type(name).is_some()
             || geo::functions::is_function(name)
+            || net::is_function(name)
     };
     match name.bytes().any(|b| b.is_ascii_uppercase()) {
         true => known(&name.to_ascii_lowercase()),

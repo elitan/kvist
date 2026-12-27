@@ -8,7 +8,7 @@ Kvist speaks the PostgreSQL protocol and aims for the SQL that most applications
 |---|---|
 | **Protocol:** simple and extended queries, pipelining, text and binary values, `COPY`, `LISTEN`/`NOTIFY`, query cancellation, SCRAM-SHA-256 and TLS | Procedures and functions in C |
 | **Errors:** SQLSTATE codes with the schema, table, column, constraint, detail and hint | C extensions |
-| **Types:** `SMALLINT`/`INT`/`BIGINT`, `REAL`/`DOUBLE PRECISION`, `NUMERIC`, `BOOL`, `TEXT`/`VARCHAR`/`CHAR`, `BYTEA`, `UUID`, `DATE`, `TIME`/`TIMETZ`, `TIMESTAMP`/`TIMESTAMPTZ`, `INTERVAL`, `JSON`/`JSONB`, arrays, enums, composite types, `TSVECTOR`/`TSQUERY`, `VECTOR(N)`, `GEOMETRY`/`GEOGRAPHY` | Table inheritance, rules, XML, range types, and the geometric types that PostgreSQL has itself |
+| **Types:** `SMALLINT`/`INT`/`BIGINT`, `REAL`/`DOUBLE PRECISION`, `NUMERIC`, `BOOL`, `TEXT`/`VARCHAR`/`CHAR`, `BYTEA`, `UUID`, `INET`/`CIDR`, `DATE`, `TIME`/`TIMETZ`, `TIMESTAMP`/`TIMESTAMPTZ`, `INTERVAL`, `JSON`/`JSONB`, arrays, enums, composite types, `TSVECTOR`/`TSQUERY`, `VECTOR(N)`, `GEOMETRY`/`GEOGRAPHY` | Table inheritance, rules, XML, range types, and the geometric types that PostgreSQL has itself |
 | **Tables:** `SERIAL`, identity and stored generated columns, sequences, views, schemas, primary, unique and foreign keys, `CHECK`, partial and expression indexes, `ALTER TABLE` | Two-phase commit and logical replication slots |
 | **Queries:** joins, `LATERAL`, CTEs (also recursive), subqueries, window functions, `DISTINCT ON`, `ON CONFLICT`, `RETURNING`, `ILIKE`, regular expressions, `EXPLAIN` | Autovacuum settings: Kvist drops old history by itself |
 | **Transactions:** `READ COMMITTED`, `REPEATABLE READ`, `SERIALIZABLE`, savepoints, row locks, table locks (`LOCK TABLE`), advisory locks and deadlock detection | |
@@ -56,7 +56,7 @@ CI runs these against a real `kvistdb`:
 
 - `DEFERRABLE INITIALLY DEFERRED` foreign key constraints are checked at the end of each statement, not at commit (`UNIQUE` and `PRIMARY KEY` deferrable constraints are checked at commit or `SET CONSTRAINTS ... IMMEDIATE`).
 - `EXCLUDE` and virtual generated columns are missing, and so is `ON CONFLICT` with an expression.
-- `INET`, `CIDR`, `MONEY` and `BIT` are missing. `JSON` columns are stored like `JSONB`.
+- `MONEY` and `BIT` are missing. `JSON` columns are stored like `JSONB`.
 - Times always keep microseconds: the precision in `TIME(0)` or `TIMESTAMP(3)` is ignored.
 - Indexes can be `btree`, `gin`, `rum`, `hnsw`, `bm25` or `brin`, but not `hash`. A `brin` index is stored like a `btree`, so it is not smaller, but finds rows faster. Its storage parameters are ignored. `gist` only works with `gist_trgm_ops`, and on `GEOMETRY` and `GEOGRAPHY`, where queries do not use it yet.
 - `INCLUDE (...)` works on `btree` and `gist` indexes, `UNIQUE` and `PRIMARY KEY`. Every index already leads to the whole row, so it only changes the catalog. A column that is also in the key is an error.

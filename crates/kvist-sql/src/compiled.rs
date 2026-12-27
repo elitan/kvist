@@ -94,6 +94,7 @@ fn hashable_kind(v: &Value) -> Option<Kind> {
         Value::Int64(_) | Value::Numeric(_) => Some(discriminant(&Value::Int64(0))),
         Value::Text(_)
         | Value::Uuid(_)
+        | Value::Inet(_)
         | Value::Date(_)
         | Value::Time(_)
         | Value::Timetz(_)

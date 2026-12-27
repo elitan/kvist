@@ -210,6 +210,7 @@ fn operand(e: &Expr, dt: &DataType, env: &RowEnv<'_>) -> Option<(Value, bool)> {
         (Value::Bool(_), T::Bool)
         | (Value::Bytea(_), T::Bytea)
         | (Value::Uuid(_), T::Uuid)
+        | (Value::Inet(_), T::Inet | T::Cidr)
         | (Value::Interval(_), T::Interval)
         | (Value::Time(_) | Value::Timetz(_), T::Time | T::Timetz) => true,
         _ => false,
