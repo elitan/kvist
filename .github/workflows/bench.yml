@@ -28,6 +28,14 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE=1 brew install -q postgresql@18 > /dev/null
           echo "$(brew --prefix postgresql@18)/bin" >> "$GITHUB_PATH"
           sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize vm.loadavg
+      - name: Wait until the machine is quiet
+        run: |
+          for _ in $(seq 24); do
+            busy=$(ps -A -o %cpu= | awk '{s+=$1} END {print int(s)}')
+            [ "$busy" -lt 30 ] && break
+            sleep 5
+          done
+          echo "busy: $busy %"; sysctl -n vm.loadavg
       - name: Measure
         run: bash bench/run.sh 2>&1 | tee out/log.txt; exit "${PIPESTATUS[0]}"
       - if: always()
