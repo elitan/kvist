@@ -57,6 +57,24 @@ pub(crate) fn is_builtin(name: &str) -> bool {
     }
 }
 
+/// Whether a function that is built in may give another result each time.
+pub(crate) fn is_volatile_builtin(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "random"
+            | "gen_random_uuid"
+            | "uuid_generate_v4"
+            | "uuidv7"
+            | "gen_uuid_v7"
+            | "clock_timestamp"
+            | "gen_random_bytes"
+            | "set_limit"
+            | "nextval"
+            | "setval"
+            | "pg_sleep"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -39,7 +39,9 @@ impl Session {
         };
         let all_inner = sel.joins.iter().all(|j| j.join_type == JoinType::Inner);
         let mut condition: Option<Expr> = None;
+        let mut mode = ScanMode::Any;
         if let Some((qual, table)) = self.plain_table(first, ctes)? {
+            mode = early.scan_mode();
             let names = column_bindings(&table, qual);
             // Conditions that are the same for all rows go first: a key may only be valid if they
             // hold.
@@ -103,7 +105,11 @@ impl Session {
                 }
             }
         }
-        let scan = |c| self.scan_table_factor(first, columns, c, &[], None, params, ctes, None);
+        let scan = |c| {
+            self.scan_in_mode(mode, || {
+                self.scan_table_factor(first, columns, c, &[], None, params, ctes, None)
+            })
+        };
         let (names, types, mut rows) = match scan(condition.as_ref()) {
             // Maybe only the key is invalid, and other conditions leave out all rows. An outer value
             // in it still counts as read.
@@ -124,6 +130,15 @@ impl Session {
             return Err(e);
         }
         self.interrupt.check()
+    }
+
+    /// Call `scan` for a plain table.
+    pub(super) fn scan_in_mode<T>(&self, mode: ScanMode, scan: impl FnOnce() -> T) -> T {
+        self.scan_mode.set(mode);
+        let res = scan();
+        // If it failed before it came to the table.
+        self.scan_mode.take();
+        res
     }
 
     /// Roughly how many rows `table` has.
@@ -165,6 +180,27 @@ impl Session {
         })
     }
 
+    /// What a `plan` that finds a few rows costs, as a number of rows found by their key.
+    pub(super) fn lookup_cost(
+        &self,
+        table: &TableSchema,
+        plan: &ScanPlan,
+        params: &[Value],
+    ) -> SqlResult<u64> {
+        if let ScanPlan::KeyLookup(lookup) = plan {
+            return Ok(lookup.cost);
+        }
+        self.with_view(|view| {
+            let planning = Planning {
+                view,
+                env: &RowEnv::empty(params, &self.branch),
+                interrupt: &self.interrupt,
+                max_lookup_cost: u64::MAX,
+            };
+            estimate_cost(&planning, table, plan, false)
+        })
+    }
+
     /// The table that `tf` names, if it is a plain table as of now, and the qualifier of its columns.
     pub(super) fn plain_table<'a>(
         &self,
@@ -183,18 +219,22 @@ impl Session {
         let schema = schema.as_deref();
         let is_system = is_system_name(schema, name)
             || schema.is_none() && ctes.contains_key(&name.to_ascii_lowercase());
-        if is_system {
-            return Ok(None);
-        }
         // Views hide tables.
-        let path = schema.map_or_else(|| self.search_path(), |s| vec![s.to_string()]);
-        for s in &path {
-            if self.with_view(|v| Ok(load_view_in_schema(v, s, name)?.is_some()))? {
-                return Ok(None);
-            }
+        if is_system || self.is_view(schema, name)? {
+            return Ok(None);
         }
         let table = self.resolve_table_cached(schema, name)?;
         Ok(table.map(|t| (alias.as_deref().unwrap_or(name), t)))
+    }
+
+    pub(super) fn is_view(&self, schema: Option<&str>, name: &str) -> SqlResult<bool> {
+        let path = schema.map_or_else(|| self.search_path(), |s| vec![s.to_string()]);
+        for s in &path {
+            if self.with_view(|v| Ok(load_view_in_schema(v, s, name)?.is_some()))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

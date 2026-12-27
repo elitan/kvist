@@ -86,6 +86,12 @@ pub(crate) fn is_in_lookup_key(schema: &TableSchema, column: usize) -> bool {
         && lookup_keys(schema).any(|(_, columns)| columns.contains(&column))
 }
 
+/// Is there a key that starts with `column`?
+pub(crate) fn starts_lookup_key(schema: &TableSchema, column: usize) -> bool {
+    has_one_key_per_value(&schema.columns[column].data_type)
+        && lookup_keys(schema).any(|(_, columns)| columns.first() == Some(&column))
+}
+
 /// The cheapest key for the conditions in `filter`. `None` if `other` is cheaper.
 pub fn find_key_lookup(
     planning: &Planning<'_>,

@@ -20,7 +20,7 @@ pub(super) fn same_kind(a: &DataType, b: &DataType) -> bool {
 }
 
 /// The conditions that a row on the right side of `join` has to meet together with one on the left.
-fn conditions<'a>(join: &'a Join, early: Option<&'a EarlyWhere<'_>>) -> Vec<&'a Expr> {
+pub(super) fn conditions<'a>(join: &'a Join, early: Option<&'a EarlyWhere<'_>>) -> Vec<&'a Expr> {
     let mut conjuncts = Vec::new();
     if let Some(on) = &join.on {
         split_and_conjuncts(on, &mut conjuncts);
@@ -48,7 +48,7 @@ pub(super) fn uses_left(expr: &Expr, left: &[Relation], schema: &str) -> bool {
 
 /// Table in `left`, its column, and the column on the right side of `join` that has to be equal. A
 /// name that several tables have means the first of them, as everywhere.
-fn equal_pairs(
+pub(super) fn equal_pairs(
     left: &[Relation],
     join: &Join,
     conjuncts: &[&Expr],
@@ -141,6 +141,9 @@ impl Session {
                 && let Some(rel) = self.scan_joined_keys(left, &table, early, columns, ctes)?
             {
                 return Ok(rel);
+            }
+            if let Some(budget) = early.and_then(|e| e.budget) {
+                budget.spend(table.rows / STREAMED_ROWS_PER_LOOKUP)?;
             }
             if !self.is_tracking_reads() {
                 let keys = self.key_filters(left, join, &table)?;
@@ -304,7 +307,10 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<Option<Relation>> {
         let (qual, table) = (right.qual, right.table);
-        let max_lookup_cost = max_lookup_cost(right.rows);
+        let mut max_lookup_cost = max_lookup_cost(right.rows);
+        if let Some(budget) = early.budget {
+            max_lookup_cost = max_lookup_cost.min(budget.left());
+        }
         let condition = self.joined_rows_condition(left, right, early, max_lookup_cost)?;
         let Some(condition) = condition else {
             return Ok(None);
@@ -319,18 +325,23 @@ impl Session {
             // That may be due to the values.
             Err(_) => drop(reads),
         }
+        if let (Some(budget), Ok((plan, true))) = (early.budget, &plan) {
+            budget.spend(self.lookup_cost(table, plan, params)?)?;
+        }
         let scan = match plan {
             Ok((plan, true)) if !self.has_one_key(table, &plan, params) => return Ok(None),
-            Ok((_, true)) => self.scan_table_factor(
-                right.factor,
-                columns,
-                Some(&condition),
-                &[],
-                None,
-                params,
-                ctes,
-                None,
-            ),
+            Ok((_, true)) => self.scan_in_mode(early.scan_mode(), || {
+                self.scan_table_factor(
+                    right.factor,
+                    columns,
+                    Some(&condition),
+                    &[],
+                    None,
+                    params,
+                    ctes,
+                    None,
+                )
+            }),
             Ok((_, false)) => return Ok(None),
             Err(e) => Err(e),
         };

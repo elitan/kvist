@@ -14,7 +14,7 @@ use kvist_store::{
 };
 
 use crate::ast::*;
-use crate::builtins::is_builtin;
+use crate::builtins::{is_builtin, is_volatile_builtin};
 use crate::catalog::*;
 use crate::catalog_lookup::{CatalogLookup, Directory};
 use crate::columns::{LazyFilter, RowColumnsView, UsedNames};
@@ -87,6 +87,7 @@ mod levels;
 #[cfg(test)]
 mod netting_tests;
 mod ordered;
+mod ordered_join;
 mod procedures;
 #[cfg(test)]
 mod relation_name_tests;
@@ -126,6 +127,7 @@ use joins::{
 use known_keys::OtherRows;
 pub(crate) use levels::for_each_column;
 pub(crate) use ordered::plan_ordered_scan;
+use ordered_join::{FirstTable, Tried};
 pub(crate) use select::explain_hints;
 use select::{
     Grouping, JoinLimit, OutputPlan, SortKey, check_unambiguous, collect_aggregates, collect_srfs,
@@ -170,6 +172,18 @@ impl CteResult {
             is_unreadable: false,
         }
     }
+}
+
+/// What a table scan returns besides the rows that match.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum ScanMode {
+    #[default]
+    Any,
+    /// They come in the order of the table, whichever way they were found.
+    TableOrder,
+    /// Only the first ones for `ORDER BY` and `LIMIT`, in the order of the table. If that takes
+    /// reading more than this many others, there are none, and `where_done` is not set.
+    FirstRows(usize),
 }
 
 /// Column names with their qualifiers, column types and rows.
@@ -1237,6 +1251,10 @@ pub struct Session {
     ctid_use: RefCell<CtidUse>,
     /// The last table scan has applied the whole WHERE clause.
     where_done: Cell<bool>,
+    /// What the next table scan has to return.
+    scan_mode: Cell<ScanMode>,
+    /// How many rows the last scan for [`ScanMode::FirstRows`] read.
+    first_rows_read: Cell<usize>,
     /// The running statement reads all columns, because it used one that was left out.
     pub(crate) read_all_columns: Cell<bool>,
     /// The running statement took or released a lock that it does not give back if it runs again.
@@ -1455,6 +1473,8 @@ impl Session {
             needs_ctid: Cell::new(false),
             ctid_use: RefCell::default(),
             where_done: Cell::new(false),
+            scan_mode: Cell::default(),
+            first_rows_read: Cell::default(),
             read_all_columns: Cell::new(false),
             changed_session_locks: Cell::new(false),
             #[cfg(test)]
@@ -5856,7 +5876,16 @@ impl Session {
                 Ok((cols, rows))
             }
             SetExpr::Select(sel) => {
-                self.exec_select(sel, params, ctes, order_by, limit_hint, offer)
+                let is_sorted =
+                    match self.first_rows_of_join(sel, params, ctes, order_by, limit_hint)? {
+                        Tried::Done(columns, rows) => return Ok((columns, rows)),
+                        Tried::Not { is_sorted } => is_sorted,
+                    };
+                let first = FirstTable {
+                    is_sorted,
+                    rows: None,
+                };
+                self.exec_select(sel, params, ctes, order_by, limit_hint, offer, first)
             }
             SetExpr::Query(q) => {
                 let qr = self.exec_query_with_ctes(q, params, ctes)?;
@@ -6613,7 +6642,8 @@ impl Session {
         Ok(Some((col_bindings, col_types, out_rows)))
     }
 
-    #[allow(clippy::type_complexity)]
+    /// `first` has rows of the first table, to be joined in place of all of them.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn exec_select(
         &self,
         sel: &SelectStmt,
@@ -6622,6 +6652,7 @@ impl Session {
         order_by: &[OrderByExpr],
         limit_hint: Option<usize>,
         offer: Option<&Offer>,
+        first: FirstTable<'_>,
     ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
         let sel = self.with_enum_order(sel, params, ctes)?;
         let (sel, outer_aggs) = self.take_outer_aggregates(sel, ctes)?;
@@ -6656,6 +6687,9 @@ impl Session {
             // A live query has to know all rows that may belong to its result at a later time.
             let join_limit = limit_hint.filter(|_| !self.is_tracking_reads());
             let join_limit = JoinLimit::new(sel, order_by, join_limit);
+            // If only the first rows may be joined for this query, those that tie must not depend on
+            // it, or another page could miss some.
+            let keeps_order = first.is_sorted;
             let limit_hint = scan_limit(sel, limit_hint);
             let commas = self.leading_commas(&sel.joins);
             // Of a product, the first rows only need the first rows of each table.
@@ -6663,12 +6697,19 @@ impl Session {
             self.where_done.set(false);
             // RIGHT and FULL joins make up rows for those that are missing on the left.
             let makes_rows = |j: &Join| matches!(j.join_type, JoinType::Right | JoinType::Full);
-            let early = (!sel.joins.is_empty() && !sel.joins.iter().any(makes_rows))
-                .then(|| self.early_where(sel, &conjuncts, &outer, params, ctes));
+            let early =
+                (!sel.joins.is_empty() && !sel.joins.iter().any(makes_rows)).then(|| EarlyWhere {
+                    keeps_order,
+                    budget: first.rows.as_ref().and_then(|f| f.budget),
+                    ..self.early_where(sel, &conjuncts, &outer, params, ctes)
+                });
             let mut read = match &early {
                 Some(early) => self.read_catalog_tables(early, used, ctes)?,
                 None => ReadBefore::default(),
             };
+            if let Some(first) = first.rows {
+                read.insert(0, first.rows);
+            }
             let (mut names, mut types, mut cur_rows) = if let Some(first) = read.take(0) {
                 first
             } else if let Some(early) = &early
@@ -6800,6 +6841,7 @@ impl Session {
                     join,
                     &extra_keys,
                     join_limit.before(&sel.joins[join_idx + 1..], &used_conjuncts),
+                    keeps_order,
                     params,
                     ctes,
                 )?;
@@ -6961,10 +7003,11 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Relation> {
-        self.apply_join_with_extra(left, right, join, &[], None, params, ctes)
+        self.apply_join_with_extra(left, right, join, &[], None, false, params, ctes)
     }
 
-    /// With a `limit`, only the first rows.
+    /// With a `limit`, only the first rows. If `keeps_order`, those of an inner join also come in the
+    /// order of `left`.
     #[allow(clippy::too_many_arguments)]
     fn apply_join_with_extra(
         &self,
@@ -6973,6 +7016,7 @@ impl Session {
         join: &Join,
         extra_keys: &[JoinKey],
         limit: Option<usize>,
+        keeps_order: bool,
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Relation> {
@@ -7071,6 +7115,9 @@ impl Session {
 
         let mut used_hash_join = false;
         if can_hash_join {
+            for (_, _, keys) in &mut keys {
+                keys.keep_left_order = keeps_order;
+            }
             cur_rows = vectorized_hash_join_multi(
                 &cur_rows,
                 &rrows,
@@ -7587,6 +7634,7 @@ impl Session {
         Vec<DataType>,
         Vec<Vec<Value>>,
     )> {
+        let mode = self.scan_mode.take();
         let mut names = column_bindings(tbl, qual);
         let mut types = column_types(tbl);
         let where_clause = match where_clause {
@@ -7652,9 +7700,12 @@ impl Session {
         let base = plan(wc, order_by)?;
         // If the plan alone tells which rows it reads, it can be compared.
         let bound_plan = (reads.are_news() && base.decides_rows()).then(|| format!("{base:?}"));
-        let ordered = (!by_position)
+        let mut ordered = (!by_position)
             .then(|| plan_ordered_scan(tbl, alias, wc, order_by, limit, &base))
             .flatten();
+        if let (ScanMode::FirstRows(max_waste), Some(scan)) = (mode, &mut ordered) {
+            scan.may_give_up(max_waste);
+        }
         let first_part = match offer.filter(|_| !by_position && !self.needs_ctid.get()) {
             None => None,
             Some(offer) => self.scan_first_part(
@@ -7685,6 +7736,13 @@ impl Session {
             _ => None,
         };
         self.where_done.set(walked.is_some());
+        if matches!(mode, ScanMode::FirstRows(_)) {
+            let Some(walked) = &walked else {
+                reads.not_used();
+                return Ok((names, types, Vec::new()));
+            };
+            self.first_rows_read.set(walked.seen);
+        }
         let mut scanned = match (first_part, walked) {
             (Some(rows), _) => rows,
             (None, Some(walked)) => {
@@ -7741,7 +7799,7 @@ impl Session {
                 rows
             }
         };
-        if ordered.is_some_and(|scan| scan.sorted) {
+        if mode != ScanMode::Any || ordered.is_some_and(|scan| scan.sorted) {
             // Rows that tie in `ORDER BY` stay in this order, whichever way they were found.
             scanned.sort_by(|(a, _), (b, _)| a.cmp(b));
         }
@@ -7917,6 +7975,8 @@ impl Session {
             conjuncts,
             outer: Arc::clone(outer),
             params,
+            keeps_order: false,
+            budget: None,
         }
     }
 
@@ -8001,7 +8061,8 @@ impl Session {
             if a.0 == b.0 {
                 continue;
             }
-            let keys = JoinKeys::for_columns(&tables[a.0].2, a.1, &tables[b.0].2, b.1)?;
+            let mut keys = JoinKeys::for_columns(&tables[a.0].2, a.1, &tables[b.0].2, b.1)?;
+            keys.keep_left_order = early.keeps_order;
             equal.push((a, b, keys));
             used[i] = true;
         }
@@ -9759,6 +9820,10 @@ impl Session {
                                 (None, None) => None,
                             }),
                         )
+                    },
+                    first_of_join: &|sel, order_by, limit| {
+                        let desc = self.explain_ordered_join(sel, params, order_by, limit);
+                        Ok(desc.ok().flatten())
                     },
                 };
                 let env = RowEnv::empty(params, &self.branch);
@@ -11792,20 +11857,7 @@ fn is_volatile_call(expr: &Expr) -> bool {
     let Expr::Function { name, .. } = expr else {
         return false;
     };
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "random"
-            | "gen_random_uuid"
-            | "uuid_generate_v4"
-            | "uuidv7"
-            | "gen_uuid_v7"
-            | "clock_timestamp"
-            | "gen_random_bytes"
-            | "set_limit"
-            | "nextval"
-            | "setval"
-            | "pg_sleep"
-    ) || !is_builtin(name)
+    is_volatile_builtin(name) || !is_builtin(name)
 }
 
 /// The separator of a `string_agg`, if it is the same for all rows.

@@ -3307,6 +3307,8 @@ impl Session {
             needs_ctid: Cell::new(false),
             ctid_use: RefCell::default(),
             where_done: Cell::new(false),
+            scan_mode: Cell::default(),
+            first_rows_read: Cell::default(),
             read_all_columns: self.read_all_columns.clone(),
             changed_session_locks: Cell::new(false),
             #[cfg(test)]

@@ -59,6 +59,8 @@ pub(crate) struct OrderedScan {
     within_base: bool,
     /// How many rows it may read for nothing, if that is not up to [`max_waste`].
     waste: Option<usize>,
+    /// Never read more rows for nothing than this.
+    waste_cap: usize,
     /// How another index finds the rows, which is better if they are few. It also depends on fewer
     /// rows that others may change.
     pub(super) other: Option<Other>,
@@ -128,6 +130,43 @@ impl OrderedScan {
         let index = self.index.as_ref().map_or("PRIMARY KEY", |(name, _)| name);
         let desc = if self.desc { ", backward" } else { "" };
         format!("{scan} on {table} using {index} (LIMIT pushdown={limit}{desc})")
+    }
+
+    /// Another way to read all rows is there and fast, so do not go on for long without finding one.
+    /// It then also decides what fails.
+    pub(super) fn may_give_up(&mut self, max_waste: usize) {
+        self.within_base = false;
+        self.waste_cap = max_waste;
+    }
+
+    /// Roughly how many rows match what the keys tell, or `far` if there are more.
+    pub(super) fn rows_without_limit(
+        &self,
+        view: &dyn KvView,
+        schema: &TableSchema,
+        env: &RowEnv<'_>,
+        far: usize,
+    ) -> SqlResult<usize> {
+        let scan = match &self.other {
+            Some(Other::Lookups(cost)) => return Ok((*cost as usize).min(far)),
+            Some(Other::Scan(other)) => other,
+            None => self,
+        };
+        let mut rows = 0;
+        for (lo, hi) in scan.ranges(schema, env).unwrap_or_default() {
+            rows += rough_size(view, Some(&lo), hi.as_deref(), far)? as usize;
+        }
+        Ok(rows.min(far))
+    }
+
+    /// Will [`run`] try this?
+    pub(super) fn may_pay_off(
+        &self,
+        view: &dyn KvView,
+        schema: &TableSchema,
+        env: &RowEnv<'_>,
+    ) -> SqlResult<bool> {
+        Ok(self.ranges(schema, env).is_some() && max_waste(self, view, schema, env)?.is_some())
     }
 
     /// To be called before key column `i` is added to `key`: row keys have a prefix of their own.
@@ -503,6 +542,7 @@ pub(crate) fn plan_ordered_scan(
             split_nulls: false,
             within_base: true,
             waste: None,
+            waste_cap: usize::MAX,
             other: None,
         }
     };
@@ -861,6 +901,7 @@ fn max_waste(
     for (lo, hi) in ranges {
         found += rough_size(view, Some(&lo), hi.as_deref(), far)? as usize;
     }
+    let waste = waste.min(scan.waste_cap);
     Ok(match scan.other {
         Some(_) if found < MIN_FOUND || limit > found / 8 => None,
         Some(_) => Some(waste.min(found / 4)),
@@ -959,7 +1000,11 @@ pub(super) fn run(
                     full_scan: false,
                 }));
             }
-            Step::GiveUp => return Ok(None),
+            Step::GiveUp => {
+                #[cfg(test)]
+                super::subquery::READS.with_borrow_mut(|reads| reads.0 += walk.seen);
+                return Ok(None);
+            }
         }
     }
     let full_scan = where_clause.is_some() && scan.is_unbounded() && scan.other.is_none();
