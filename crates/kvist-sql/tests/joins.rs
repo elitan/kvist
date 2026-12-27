@@ -562,9 +562,8 @@ fn large_joins_equal_those_that_read_all_rows() {
                 format!("l, r, o.r WHERE {key} AND o.r.j = l.id"),
                 format!("r, o.r, l WHERE {key} AND o.r.j = l.id"),
             ] {
-                // Between tables with a comma, only columns are keys.
-                let is_column = !key.contains(['+', '|']);
-                if !is_column && (from.starts_with("l, r") || from.starts_with("r, o.r")) {
+                // An expression with a name that two tables have is not a key: too slow here.
+                if key.contains(['+', '|']) && from.contains(", o.r") {
                     continue;
                 }
                 let sql = |ctid: &str| {
@@ -842,15 +841,22 @@ fn joins_on_expressions_only_try_pairs_with_equal_values() {
             "a RIGHT JOIN b ON",
             "a FULL JOIN b ON",
             "a JOIN b ON true WHERE",
+            "a, b WHERE",
         ] {
             let sql = format!("SELECT count(*) FROM {from} {equal} AND {key}");
             assert_eq!(q(&mut s, &sql), "150", "{sql}");
+        }
+        for from in ["a, b, c", "c, a, b", "a, c, b"] {
+            let sql = format!("SELECT count(*) FROM {from} WHERE {equal} AND {key}");
+            assert_eq!(q(&mut s, &sql), "450", "{sql}");
         }
         // The extra columns are gone.
         let sql = format!("SELECT * FROM a LEFT JOIN b ON {key} WHERE a.x = 7");
         assert_eq!(q(&mut s, &sql), "7|T7|8|t7", "{sql}");
         let sql = format!("SELECT * FROM c JOIN a ON true JOIN b ON {key} AND a.x = 7 LIMIT 1");
         assert_eq!(q(&mut s, &sql), "1|7|T7|8|t7", "{sql}");
+        let sql = format!("SELECT * FROM a, c, b WHERE {key} AND a.x = 7 LIMIT 1");
+        assert_eq!(q(&mut s, &sql), "7|T7|1|8|t7", "{sql}");
     }
     // The first condition alone leaves a third of all pairs.
     let sql = format!(
@@ -886,6 +892,8 @@ fn errors_in_joined_expressions() {
     let (a, b) = (on[0], on[1]);
     for (sql, rows) in [
         (format!("a JOIN b ON {a} AND a.kind = 1"), 20),
+        (format!("a, b WHERE {a} AND lower(a.t) <> 'bad'"), 20),
+        (format!("a, b WHERE {b} AND b.kind = 1"), 20),
         (format!("a JOIN b ON {a} WHERE a.kind = 1"), 20),
         (format!("a JOIN b ON {a} WHERE lower(a.t) <> 'bad'"), 20),
         (format!("a JOIN b ON {b} WHERE lower(b.t) <> 'bad'"), 20),
@@ -923,6 +931,8 @@ fn keys_that_fail_for_rows_that_are_not_needed() {
             20,
         ),
         ("a JOIN b ON a.kind < b.kind WHERE a.t::int = b.id", 20),
+        ("a, b WHERE a.kind < b.kind AND a.t::int = b.id", 20),
+        ("a, b, c WHERE c.aid = a.id AND a.t::int = b.id", 20),
         (
             "a JOIN b ON true JOIN c ON c.aid = a.id WHERE a.t::int = b.id",
             20,
@@ -1035,6 +1045,18 @@ fn computed_columns_are_only_seen_by_the_join() {
         (
             format!("SELECT * FROM {inner} CROSS JOIN LATERAL (SELECT a.id + b.id AS n) q"),
             "1|2|2|x|3;2|3|3|y|5",
+        ),
+        // The table in the middle gets a column, and a condition needs one of the last table.
+        (
+            "SELECT * FROM a, b, c WHERE b.id + 0 = a.t::int AND c.id + 0 = b.id + 0
+             AND a.id + c.v > 22"
+                .into(),
+            "2|3|3|y|3|30",
+        ),
+        (
+            "SELECT * FROM a, b, c WHERE b.id + 0 = a.t::int AND a.id + c.v > 22 AND b.id < c.id + 1"
+                .into(),
+            "1|2|2|x|3|30;2|3|3|y|3|30",
         ),
         // `USING` puts its columns first.
         (
