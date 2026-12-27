@@ -846,6 +846,28 @@ fn a_long_list_of_alternatives_bounds_the_scan() {
     assert!(sum.keys < 10, "read {} rows", sum.keys);
 }
 
+/// Then each value is looked up instead of reading what is between them.
+#[test]
+fn alternatives_that_are_far_apart_are_looked_up() {
+    let st = store();
+    let mut s = sess(&st);
+    posts(&mut s);
+    let any: Vec<String> = (1..=100)
+        .map(|i| format!("id = {0} OR at IS NULL AND id = {0}", i * 29))
+        .collect();
+    let any = any.join(" OR ");
+    for (end, want) in [
+        ("ORDER BY id LIMIT 3", "29;58;87"),
+        ("ORDER BY id DESC LIMIT 3", "2900;2871;2842"),
+        ("ORDER BY id LIMIT 3 OFFSET 96", "2813;2842;2871"),
+    ] {
+        let sql = format!("SELECT id FROM posts WHERE {any} {end}");
+        assert_eq!(q(&mut s, &sql), want, "{end}");
+        let sum = track(&mut s, &sql);
+        assert!(sum.keys < 140, "read {} rows", sum.keys);
+    }
+}
+
 #[test]
 fn a_row_that_enters_the_first_page_is_a_conflict() {
     let st = store();

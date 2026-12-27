@@ -266,6 +266,7 @@ impl Session {
                 params,
                 ctes,
                 None,
+                &[],
             )
         })?;
         Ok(self.where_done.take().then_some(rows))
@@ -334,6 +335,7 @@ impl Session {
                 env: &env,
                 interrupt: &self.interrupt,
                 max_lookup_cost: u64::MAX,
+                known_rows: &[],
             };
             let (bound, wanted) = (bound.as_ref(), Some(wanted));
             let base = plan_table_scan(&planning, &table, alias, bound, order_by, wanted)?;

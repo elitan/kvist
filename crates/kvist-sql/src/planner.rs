@@ -25,7 +25,7 @@ use crate::executor::{
     contains_volatile, explain_hints, for_each_child, is_never_true, plan_ordered_scan,
 };
 use crate::interrupt::Interrupt;
-use crate::key_lookup::{KeyLookup, find_key_lookup, has_one_key_per_value, is_rounded};
+use crate::key_lookup::{KeyLookup, KnownRows, find_key_lookup, has_one_key_per_value, is_rounded};
 use crate::multimodal::VectorMetric;
 use crate::trgm;
 use crate::tsearch;
@@ -203,6 +203,8 @@ pub struct Planning<'a> {
     pub interrupt: &'a Interrupt,
     /// Do not consider a `KeyLookup` that costs more than this.
     pub max_lookup_cost: u64,
+    /// The rows that are wanted match one of each of these, besides the condition.
+    pub(crate) known_rows: &'a [KnownRows],
 }
 
 /// Choose the optimal scan operator for a single table given `WHERE`, `ORDER BY`, and `LIMIT`.

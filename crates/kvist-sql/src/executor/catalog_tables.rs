@@ -348,6 +348,7 @@ impl Session {
                 early.params,
                 ctes,
                 None,
+                &[],
             )?;
             done.push(Source {
                 place: 0,

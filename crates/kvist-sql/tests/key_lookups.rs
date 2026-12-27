@@ -18,7 +18,7 @@ impl Rng {
         (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % n
     }
 
-    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
         items[self.below(items.len() as u64) as usize]
     }
 }
@@ -109,12 +109,65 @@ fn array_type(col: &str) -> &'static str {
 }
 
 fn condition(rng: &mut Rng) -> String {
-    let cond = list_condition(rng);
+    let cond = match rng.below(3) {
+        0 => row_condition(rng),
+        _ => list_condition(rng),
+    };
     match rng.below(4) {
         0 => format!("({cond}) AND g = {}", rng.below(13)),
         1 => format!("h = {} AND ({cond})", item(rng, "h")),
         2 => format!("({cond}) AND ({})", list_condition(rng)),
         _ => cond,
+    }
+}
+
+/// Several columns that are compared together, in any order and with or without an index.
+fn row_condition(rng: &mut Rng) -> String {
+    let cols = rng.pick(&[
+        &["g", "h"][..],
+        &["h", "g", "id"],
+        &["id", "g"],
+        &["id", "a", "h", "g"],
+        &["a", "t"],
+        &["t", "a", "b"],
+        &["f", "n"],
+        &["a", "n", "f"],
+        &["d", "k"],
+        &["t", "k", "d"],
+        &["n", "h"],
+        &["ts", "u"],
+    ]);
+    let len = 1 + rng.below(30);
+    let rows = (0..len).map(|_| {
+        let i = rng.below(450);
+        let mut row = Vec::new();
+        for col in cols {
+            row.push(match rng.below(12) {
+                0 => item(rng, col),
+                _ => value(col, if *col == "a" { i % 40 } else { i }),
+            });
+        }
+        row
+    });
+    let rows: Vec<Vec<String>> = rows.collect();
+    let list = rows.iter().map(|r| format!("({})", r.join(", ")));
+    let list = list.collect::<Vec<_>>().join(", ");
+    let names = cols.join(", ");
+    match rng.below(6) {
+        0 => format!("({names}) NOT IN ({list})"),
+        1..=3 => format!("({names}) IN ({list})"),
+        // Like some ORMs. Not every part has the same columns.
+        _ => {
+            let parts = rows.iter().map(|row| {
+                let equal = cols.iter().zip(row).map(|(c, v)| match rng.below(20) {
+                    0 => format!("{c} <> {v}"),
+                    1 => format!("{v} = {c}"),
+                    _ => format!("{c} = {v}"),
+                });
+                format!("({})", equal.collect::<Vec<_>>().join(" AND "))
+            });
+            format!("({})", parts.collect::<Vec<_>>().join(" OR "))
+        }
     }
 }
 
@@ -647,11 +700,13 @@ fn composite_keys_use_every_known_column() {
     let mut s = sess(&st);
     run(
         &mut s,
-        "CREATE TABLE m (org INT, u INT, r TEXT, v INT, PRIMARY KEY (org, u));
+        "CREATE TABLE m (org INT, u INT, r TEXT, v INT, score FLOAT8, zero FLOAT8,
+                         PRIMARY KEY (org, u));
+         CREATE INDEX m_zero ON m (zero);
          CREATE INDEX m_org ON m (org);
          CREATE INDEX m_r ON m (r);
          CREATE INDEX m_org_v ON m (org, v);
-         INSERT INTO m SELECT i % 2, i, 'r' || i % 3, i FROM generate_series(1, 6000) i",
+         INSERT INTO m SELECT i % 2, i, 'r' || i % 3, i, i, 0 FROM generate_series(1, 6000) i",
     );
     let mut plan = |cond: &str| {
         let plan = q(&mut s, &format!("EXPLAIN SELECT * FROM m WHERE {cond}"));
@@ -674,6 +729,54 @@ fn composite_keys_use_every_known_column() {
         ),
         ("org = 1.5 AND u = 5", "PRIMARY KEY (org, u; keys=0)", ""),
         ("org = NULL AND u = 5", "PRIMARY KEY (org, u; keys=0)", ""),
+        // Only the pairs in the list, in whichever order it has the columns.
+        (
+            "(org, u) IN ((1, 5), (0, 6), (1, 8), (0, 6), (7, NULL))",
+            "PRIMARY KEY (org, u; keys=3)",
+            "5;6",
+        ),
+        (
+            "(u, org) IN ((5, 1), (6, 0), (8, 1))",
+            "PRIMARY KEY (org, u; keys=3)",
+            "5;6",
+        ),
+        (
+            "(org = 1 AND u = 5) OR (u = 6 AND org = 0 AND v > 3) OR (org = 1 AND u = 8)",
+            "PRIMARY KEY (org, u; keys=3)",
+            "5;6",
+        ),
+        (
+            "(org, u) IN ((1, 5), (0, 6)) AND org = 1",
+            "PRIMARY KEY (org, u; keys=1)",
+            "5",
+        ),
+        (
+            "u < 8 AND (org, v) IN ((1, 5), (0, 6), (1, 9))",
+            "m_org_v (org, v; keys=3)",
+            "5;6",
+        ),
+        // The key has only some of the columns, or more.
+        (
+            "(r, v, org) IN (('r1', 7, 1), ('r2', 9, 1), ('r2', 8, 0))",
+            "m_org_v (org, v; keys=3)",
+            "7;8",
+        ),
+        (
+            "org IN (0, 1) AND (u, r) IN ((5, 'r2'), (6, 'r0'))",
+            "PRIMARY KEY (org, u; keys=4)",
+            "5;6",
+        ),
+        // Zero has several keys. That only matters for a key with that column.
+        (
+            "(org, u, score) IN ((1, 5, 0.0), (0, 6, 6))",
+            "PRIMARY KEY (org, u; keys=2)",
+            "6",
+        ),
+        (
+            "(org, u, zero) IN ((1, 5, 0.0), (0, 6, 0))",
+            "PRIMARY KEY (org, u; keys=2)",
+            "5;6",
+        ),
         // Not the first index that has the column, but the one that finds the fewest rows.
         ("org = 1 AND v = 7", "m_org_v (org, v; keys=1)", "7"),
         (
@@ -940,5 +1043,183 @@ fn lists_among_many_staged_rows() {
         }
         run(&mut s, "ROLLBACK");
         assert_eq!(check(&mut s, x, "a IN (200001, 200002)", true), 0);
+    }
+}
+
+/// A join on several columns looks up the pairs that the left rows have, not every first value with
+/// every second one.
+#[test]
+fn a_join_on_several_columns_reads_one_row_per_pair() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE p (a INT, b INT, v INT, PRIMARY KEY (a, b));
+         INSERT INTO p SELECT i / 200, i % 200, i FROM generate_series(0, 39999) i;
+         CREATE TABLE e (id INT PRIMARY KEY, a INT, b INT, v INT);
+         CREATE INDEX e_b_a_v ON e (b, a, v);
+         INSERT INTO e SELECT i, i / 200, i % 200, i % 3 FROM generate_series(0, 39999) i;
+         CREATE TABLE l (a INT, b INT);
+         INSERT INTO l SELECT i * 3, i * 7 % 200 FROM generate_series(1, 50) i;
+         INSERT INTO l VALUES (NULL, 3), (4, NULL), (NULL, NULL), (3, 7), (999, 1)",
+    );
+    for (from, rows) in [
+        ("l JOIN p ON p.a = l.a AND p.b = l.b", "51"),
+        ("l LEFT JOIN p ON l.b = p.b AND p.a = l.a", "55"),
+        ("l JOIN p USING (b, a)", "51"),
+        ("l, p WHERE p.a = l.a AND p.b = l.b", "51"),
+        ("l JOIN e ON e.a = l.a AND e.b = l.b", "51"),
+        (
+            "l JOIN e ON e.a = l.a AND e.b = l.b AND e.v IN (0, 1, 2)",
+            "51",
+        ),
+    ] {
+        let sql = format!("SELECT count(*) FROM {from}");
+        assert_eq!(q(&mut s, &sql), rows, "{from}");
+        let (keys, _, scans) = reads(&mut s, &sql);
+        assert!(
+            scans == 1 && keys < 250,
+            "{from}: {keys} keys, {scans} scans"
+        );
+    }
+}
+
+/// Joins on several columns, with keys that have them in another order or only some of them,
+/// compared with a table that can only be scanned.
+#[test]
+fn joins_on_several_columns_find_what_a_scan_finds() {
+    let mut s = sess(&store());
+    let columns = "a INT, b TEXT, c NUMERIC, d BIGINT, f FLOAT8, id INT";
+    run(
+        &mut s,
+        &format!(
+            "CREATE TABLE x ({columns}, PRIMARY KEY (id));
+             CREATE INDEX x_b_a ON x (b, a); CREATE INDEX x_a_c_d ON x (a, c, d);
+             CREATE INDEX x_f_d ON x (f, d);
+             CREATE TABLE z ({columns}, PRIMARY KEY (d, a, id)); CREATE INDEX z_c_b ON z (c, b);
+             CREATE TABLE y ({columns})"
+        ),
+    );
+    for t in TABLES {
+        run(
+            &mut s,
+            &format!(
+                "INSERT INTO {t} SELECT i % 60, nullif('t' || i % 70, 't5'), i % 50 + 0.50, i % 80,
+                     CASE WHEN i % 90 = 0 THEN 'NaN'::float8 WHEN i % 90 = 1 THEN '-0' ELSE i % 90 END, i
+                 FROM generate_series(1, 6000) i"
+            ),
+        );
+    }
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let mut with_rows = 0;
+    for round in 0..150 {
+        if round % 30 == 0 {
+            run(&mut s, "BEGIN");
+            for t in TABLES {
+                let changes = "SET a = 7, b = 't8', d = 9 WHERE id % 97 = 1";
+                run(
+                    &mut s,
+                    &format!("UPDATE {t} {changes}; DELETE FROM {t} WHERE id % 89 = 0"),
+                );
+            }
+        }
+        // Most rows have values that are in one row on the right.
+        run(&mut s, "DROP TABLE IF EXISTS l");
+        run(
+            &mut s,
+            &format!(
+                "CREATE TABLE l (a INT, b TEXT, c NUMERIC, d BIGINT, f FLOAT8, n INT);
+                 INSERT INTO l SELECT nullif(i % 60, 4), 't' || i % 70, i % 50 + 0.50, i % {},
+                     (i % 90)::float8, i % 9
+                 FROM (SELECT g * {} % 6000 AS i FROM generate_series(1, {}) g) s",
+                rng.pick(&["80", "80", "3"]),
+                1 + rng.below(700),
+                1 + rng.below(70),
+            ),
+        );
+        let on = rng.pick(&[
+            "TBL.a = l.a AND TBL.b = l.b",
+            "l.d = TBL.d AND TBL.a = l.a",
+            "TBL.c = l.c AND TBL.b = l.b AND TBL.d = l.d",
+            "TBL.a = l.a AND TBL.c = l.c AND TBL.d = l.d",
+            "TBL.f = l.f AND TBL.d = l.d",
+            "TBL.d = l.d AND TBL.a = l.a AND TBL.a = l.n",
+            "TBL.a = l.a AND TBL.b = l.b AND TBL.d IN (1, 5, 9, 14)",
+            "TBL.a = l.a AND TBL.d = l.d AND TBL.b > l.b",
+        ]);
+        let from = match rng.below(5) {
+            0 => format!("l LEFT JOIN TBL ON {on}"),
+            1 => format!("l, TBL WHERE {on}"),
+            2 => {
+                "l, l m JOIN TBL ON TBL.a = m.a AND TBL.d = m.d WHERE l.n = m.n AND l.a = 7".into()
+            }
+            3 => format!("l JOIN TBL ON {on} WHERE TBL.a IN (1, 2, 3, 7, 8, 9)"),
+            _ => format!("l JOIN TBL ON {on}"),
+        };
+        let sql = format!("SELECT count(*), sum(TBL.id), count(TBL.b) FROM {from}");
+        same(&mut s, &sql, false);
+        with_rows += usize::from(!q(&mut s, &sql.replace("TBL", "x")).starts_with("0|"));
+        if round % 30 == 14 {
+            run(&mut s, "ROLLBACK");
+        }
+    }
+    assert!(with_rows > 75, "only {with_rows} joins had rows");
+}
+
+/// Two transactions that each read the same pairs and change one of them can't both commit. Rows
+/// with another combination of the values do not matter.
+#[test]
+fn serializable_pairs_conflict_on_these_pairs_only() {
+    let setup = "CREATE TABLE p (a INT, b INT, v INT, PRIMARY KEY (a, b));
+         INSERT INTO p SELECT i / 100, i % 100, 0 FROM generate_series(0, 4999) i;
+         CREATE TABLE l (a INT, b INT); INSERT INTO l VALUES (1, 5), (2, 6), (99, 1);
+         CREATE TABLE log (id INT PRIMARY KEY)";
+    for read in [
+        "SELECT sum(v) FROM p WHERE (a, b) IN ((1, 5), (2, 6), (99, 1))",
+        "SELECT sum(p.v) FROM l JOIN p ON p.a = l.a AND p.b = l.b",
+        "UPDATE p SET v = 5 FROM l WHERE p.a = l.a AND p.b = l.b AND p.v = 7",
+    ] {
+        for (change, want) in [
+            ("UPDATE p SET v = 1 WHERE a = 2 AND b = 6", "40001"),
+            // This one was missing.
+            ("INSERT INTO p VALUES (99, 1, 1)", "40001"),
+            ("UPDATE p SET v = 1 WHERE a = 1 AND b = 6", "ok"),
+            ("INSERT INTO p VALUES (99, 5, 1)", "ok"),
+        ] {
+            let st = store();
+            let (mut s, mut other) = (sess(&st), sess(&st));
+            run(&mut s, setup);
+            for s in [&mut s, &mut other] {
+                run(s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+                run(s, read);
+            }
+            run(&mut other, &format!("{change}; COMMIT"));
+            let mine = "UPDATE p SET v = 1 WHERE a = 1 AND b = 5; COMMIT";
+            assert_eq!(code(&mut s, mine), want, "{read}; {change}");
+        }
+    }
+}
+
+#[test]
+fn pairs_for_update_lock_these_rows_only() {
+    let st = store();
+    let (mut s, mut other) = (sess(&st), sess(&st));
+    run(
+        &mut s,
+        "CREATE TABLE p (a INT, b INT, v INT, PRIMARY KEY (a, b));
+         INSERT INTO p SELECT i / 100, i % 100, i FROM generate_series(0, 4999) i;
+         CREATE TABLE l (a INT, b INT); INSERT INTO l VALUES (1, 5), (2, 6)",
+    );
+    for sql in [
+        "SELECT v FROM p WHERE (a, b) IN ((2, 6), (1, 5)) ORDER BY v FOR UPDATE",
+        "SELECT v FROM l JOIN p ON p.a = l.a AND p.b = l.b ORDER BY v FOR UPDATE OF p",
+    ] {
+        run(&mut s, "BEGIN");
+        assert_eq!(q(&mut s, sql), "105;206", "{sql}");
+        for (a, b, want) in [(1, 5, "55P03"), (2, 6, "55P03"), (1, 6, "ok"), (2, 5, "ok")] {
+            let one = format!("SELECT v FROM p WHERE a = {a} AND b = {b} FOR UPDATE NOWAIT");
+            assert_eq!(code(&mut other, &one), want, "{sql}; {one}");
+        }
+        run(&mut s, "ROLLBACK");
     }
 }

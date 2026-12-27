@@ -27,7 +27,9 @@ use crate::eval::{OuterRow, RowEnv, WasRead, count_volatile_call, eval_expr, pin
 use crate::foreign_keys::{ParentChange, check_references};
 use crate::interrupt::{ClientWait, Interrupt, Locker, parse_duration_ms};
 use crate::key_filter::{KeyFilter, KeyProbe};
-use crate::key_lookup::{FEW_LOOKUPS, FEW_PENDING_WRITES, estimate_cost, is_rounded, rough_size};
+use crate::key_lookup::{
+    FEW_LOOKUPS, FEW_PENDING_WRITES, KnownRows, estimate_cost, is_rounded, rough_size,
+};
 use crate::multimodal::{
     HnswSearch, VectorMetric, add_fts_changes, fts_bm25_search, fts_delete_doc, fts_docs_of_totals,
     fts_index_prefix, fts_insert_doc, gin_delete_doc, gin_delete_lexemes, gin_entry_row_key,
@@ -4976,6 +4978,7 @@ impl Session {
                     env: &RowEnv::empty(params, &self.branch),
                     interrupt: &self.interrupt,
                     max_lookup_cost: u64::MAX,
+                    known_rows: &[],
                 };
                 let wc = scan_where.as_deref();
                 Some(plan_table_scan(&planning, schema, alias, wc, &[], None)?)
@@ -6216,6 +6219,7 @@ impl Session {
             env: &env,
             interrupt: &self.interrupt,
             max_lookup_cost,
+            known_rows: &[],
         };
         // In a transaction or at a pinned commit, the general path reads from indexes. That records
         // only what was read, so that fewer serializable transactions conflict.
@@ -6804,6 +6808,7 @@ impl Session {
                         params,
                         ctes,
                         offer.filter(|_| sel.joins.is_empty()),
+                        &[],
                     )
                 })?
             };
@@ -7323,7 +7328,7 @@ impl Session {
             return Ok((Vec::new(), Vec::new(), vec![Vec::new()]));
         }
         let (mut names, mut types, mut cur_rows) =
-            self.scan_table_factor(&from[0], None, None, &[], None, params, ctes, None)?;
+            self.scan_table_factor(&from[0], None, None, &[], None, params, ctes, None, &[])?;
         for join in joins {
             if is_lateral(&join.right) {
                 let left = (names, types, cur_rows);
@@ -7331,8 +7336,17 @@ impl Session {
                     self.eval_lateral_join(left, join, None, None, params, ctes)?;
                 continue;
             }
-            let right =
-                self.scan_table_factor(&join.right, None, None, &[], None, params, ctes, None)?;
+            let right = self.scan_table_factor(
+                &join.right,
+                None,
+                None,
+                &[],
+                None,
+                params,
+                ctes,
+                None,
+                &[],
+            )?;
             (names, types, cur_rows) =
                 self.apply_join((names, types, cur_rows), right, join, params, ctes)?;
         }
@@ -7392,7 +7406,7 @@ impl Session {
             // `ON` may drop some.
             let limit = limit.filter(|_| on.is_none()).map(|l| l - out_rows.len());
             let (rres, _) = self.with_outer_row(&outer, row, || {
-                self.scan_table_factor(&join.right, None, None, &[], limit, params, ctes, None)
+                self.scan_table_factor(&join.right, None, None, &[], limit, params, ctes, None, &[])
             });
             let (_, _, rrows) = rres?;
             for (column, _) in (keep.into_iter().flatten().enumerate()).filter(|(_, k)| !**k) {
@@ -7451,8 +7465,9 @@ impl Session {
         limit_hint: Option<usize>,
         params: &[Value],
         ctes: &CteMap,
-        // Only for `tf` itself, not for what a view or subquery in its place reads.
+        // These are only for `tf` itself, not for what a view or subquery in its place reads.
         offer: Option<&Offer>,
+        known_rows: &[KnownRows],
     ) -> SqlResult<(
         Vec<(Option<String>, String)>,
         Vec<DataType>,
@@ -7741,6 +7756,7 @@ impl Session {
                     params,
                     ctes,
                     offer,
+                    known_rows,
                 )
             }
         }
@@ -7775,8 +7791,9 @@ impl Session {
         limit_hint: Option<usize>,
         params: &[Value],
         ctes: &CteMap,
-        // Only for `tf` itself, not for what a view or subquery in its place reads.
+        // These are only for `tf` itself, not for what a view or subquery in its place reads.
         offer: Option<&Offer>,
+        known_rows: &[KnownRows],
     ) -> SqlResult<(
         Vec<(Option<String>, String)>,
         Vec<DataType>,
@@ -7839,6 +7856,7 @@ impl Session {
             env: &RowEnv::empty(params, &self.branch),
             interrupt: &self.interrupt,
             max_lookup_cost: u64::MAX,
+            known_rows,
         };
         let plan = |wc, order_by| plan_table_scan(&planning, tbl, alias, wc, order_by, limit);
         let (wc, order_by) = match by_position {
@@ -7878,7 +7896,8 @@ impl Session {
             || (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
         let walked = match &ordered {
             _ if first_part.is_some() => None,
-            Some(scan) if !tracks_reads || scan.other.is_none() => {
+            // Rows that are read before a walk gives up count as read, too.
+            Some(scan) if !tracks_reads || scan.other.is_none() || scan.starts_at_lookup() => {
                 self.try_plan(|| ordered::run(self, scan, row_view, tbl, alias, wc, params))?
             }
             _ => None,
@@ -10099,6 +10118,7 @@ impl Session {
                         env: &env,
                         interrupt: &self.interrupt,
                         max_lookup_cost: u64::MAX,
+                        known_rows: &[],
                     };
                     format_explain_query(q, &tables, &planning)
                 })?
@@ -10186,6 +10206,7 @@ pub(crate) fn scan_table_candidates(
         env: &RowEnv::empty(params, branch),
         interrupt,
         max_lookup_cost: u64::MAX,
+        known_rows: &[],
     };
     let plan = plan_table_scan(&planning, schema, alias, where_clause, order_by, limit_hint)?;
     run_table_scan(

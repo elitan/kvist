@@ -1,9 +1,12 @@
 //! Finds rows by the values that `=`, `IN (..)` and `= ANY(..)` allow for the leading columns of the
 //! primary key or of an index.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
+use std::iter::repeat_n;
+use std::ops::Range;
 
 use kvist_store::next_prefix;
 
@@ -14,6 +17,7 @@ use crate::catalog::{
 use crate::error::{SqlError, SqlResult};
 use crate::eval::{RowEnv, any_all_items, eval_expr};
 use crate::executor::{index_range, key_bound};
+use crate::interrupt::Interrupt;
 use crate::planner::{Planning, ScanPlan, extract_col_for_scan, is_const_or_param};
 use crate::types::{DataType, Value, encode_sort_key};
 
@@ -23,8 +27,8 @@ pub(crate) const SCANNED_ROWS_PER_LOOKUP: u64 = 4;
 /// query depend on fewer rows.
 pub(crate) const FEW_LOOKUPS: u64 = 16;
 /// Limit for combinations of several values of one column with several of another, for the memory
-/// they take. One value does not add any, however long the other list is.
-const MAX_COMBINATIONS: usize = 100_000;
+/// they take. One value does not add any, however long the other list is, nor do known rows.
+pub(crate) const MAX_COMBINATIONS: usize = 100_000;
 /// Usually, no more pending writes than this are counted in a range.
 pub(crate) const FEW_PENDING_WRITES: usize = 256;
 
@@ -65,7 +69,72 @@ pub(crate) fn rough_size(
     Ok(view.kv_rough_size(start, end)? + view.kv_pending_writes(start, end, far) as u64)
 }
 
-type Candidate<'a> = (Option<&'a IndexSchema>, &'a Vec<usize>, usize);
+/// A key, and its leading columns whose values are known.
+type Candidate<'a> = (Option<&'a IndexSchema>, &'a [usize]);
+
+/// The values that several columns can have together, for `(a, b) IN ((1, 2), (3, 4))`.
+pub(crate) struct KnownRows {
+    columns: Vec<usize>,
+    /// The key encoding of each column.
+    rows: Vec<Vec<Vec<u8>>>,
+}
+
+impl KnownRows {
+    /// Leaves out columns with a value that may equal one with another key. `None` if there are no
+    /// others.
+    pub fn new(
+        schema: &TableSchema,
+        columns: Vec<usize>,
+        rows: impl IntoIterator<Item = Vec<Value>>,
+        interrupt: &Interrupt,
+    ) -> SqlResult<Option<Self>> {
+        let mut known = Vec::new();
+        let mut has_keys = vec![true; columns.len()];
+        'rows: for row in rows {
+            interrupt.tick()?;
+            let mut keys = Vec::with_capacity(columns.len());
+            for (i, (v, &c)) in row.into_iter().zip(&columns).enumerate() {
+                if v.is_null() {
+                    // `= NULL` is never true.
+                    continue 'rows;
+                }
+                let mut key = Vec::new();
+                match equal_value(v, &schema.columns[c].data_type) {
+                    Equal::Unknown => has_keys[i] = false,
+                    Equal::None => continue 'rows,
+                    Equal::One(v) => encode_sort_key(&[v], &mut key),
+                }
+                keys.push(key);
+            }
+            known.push(keys);
+        }
+        if has_keys.contains(&false) {
+            for keys in &mut known {
+                interrupt.tick()?;
+                let mut has_key = has_keys.iter();
+                keys.retain(|_| has_key.next() == Some(&true));
+            }
+        }
+        let columns: Vec<usize> = (columns.into_iter().zip(has_keys))
+            .filter_map(|(c, has_key)| has_key.then_some(c))
+            .collect();
+        Ok((!columns.is_empty()).then_some(Self {
+            columns,
+            rows: known,
+        }))
+    }
+
+    fn place(&self, column: usize) -> Option<usize> {
+        self.columns.iter().position(|&c| c == column)
+    }
+}
+
+/// What `filter` tells about the columns of the table.
+#[derive(Default)]
+struct Conditions<'a> {
+    by_column: HashMap<usize, Vec<&'a Expr>>,
+    rows: Vec<KnownRows>,
+}
 
 /// The columns of the primary key, and of the indexes that list all rows by their columns.
 fn lookup_keys(schema: &TableSchema) -> impl Iterator<Item = (Option<&IndexSchema>, &Vec<usize>)> {
@@ -92,6 +161,14 @@ pub(crate) fn starts_lookup_key(schema: &TableSchema, column: usize) -> bool {
         && lookup_keys(schema).any(|(_, columns)| columns.first() == Some(&column))
 }
 
+/// Those of `columns` that belong to the same key, for each key with several of them.
+pub(crate) fn columns_of_one_key(schema: &TableSchema, columns: &[usize]) -> BTreeSet<Vec<usize>> {
+    lookup_keys(schema)
+        .map(|(_, key)| (columns.iter().copied().filter(|c| key.contains(c))).collect())
+        .filter(|shared: &Vec<usize>| shared.len() > 1)
+        .collect()
+}
+
 /// The cheapest key for the conditions in `filter`. `None` if `other` is cheaper.
 pub fn find_key_lookup(
     planning: &Planning<'_>,
@@ -100,17 +177,22 @@ pub fn find_key_lookup(
     filter: &Expr,
     other: &ScanPlan,
 ) -> SqlResult<Option<KeyLookup>> {
-    let mut conditions: HashMap<usize, Vec<&Expr>> = HashMap::new();
-    collect_conditions(schema, alias, filter, &mut conditions);
-    if conditions.is_empty() {
+    let mut conditions = Conditions::default();
+    collect_conditions(planning, schema, alias, filter, &mut conditions)?;
+    let known_rows: Vec<&KnownRows> = conditions.rows.iter().chain(planning.known_rows).collect();
+    let conditions = &conditions.by_column;
+    if conditions.is_empty() && known_rows.is_empty() {
         return Ok(None);
     }
     let candidates: Vec<Candidate> = lookup_keys(schema)
         .map(|(index, cols)| {
-            let known = cols.iter().take_while(|c| conditions.contains_key(c));
-            (index, cols, known.count())
+            let is_known = |c: &&usize| {
+                conditions.contains_key(c) || known_rows.iter().any(|k| k.place(**c).is_some())
+            };
+            let known = cols.iter().take_while(is_known).count();
+            (index, &cols[..known])
         })
-        .filter(|(index, cols, known)| {
+        .filter(|(index, cols)| {
             let is_other = matches!(other, ScanPlan::IndexScan { index_id, .. }
                 if index.is_some_and(|i| i.id == *index_id));
             let is_eq = |c: &&Expr| {
@@ -123,7 +205,11 @@ pub fn find_key_lookup(
                 )
             };
             // Not what `other` does already.
-            *known > 1 || *known == 1 && !(is_other && conditions[&cols[0]].iter().any(is_eq))
+            match cols {
+                [] => false,
+                [col] => !(is_other && conditions.get(col).is_some_and(|c| c.iter().any(is_eq))),
+                _ => true,
+            }
         })
         .collect();
     if candidates.is_empty() {
@@ -136,7 +222,8 @@ pub fn find_key_lookup(
         cheapest_key(
             planning,
             schema,
-            &conditions,
+            conditions,
+            &known_rows,
             &candidates,
             other,
             values,
@@ -172,12 +259,49 @@ pub fn find_key_lookup(
     find(true)
 }
 
+/// The values of the next column of a key.
+enum Next<'a> {
+    /// All of these for each key.
+    List(&'a [Vec<u8>]),
+    /// Those in the known rows that start with the key, see [`next_in_rows`].
+    Rows(Vec<(usize, Vec<KeyRows<'a>>)>),
+}
+
+/// A key, or the next part of one, and the known rows that have it.
+type KeyRows<'a, K = &'a [u8]> = (K, Range<usize>);
+
+/// The values that `rows`, which are in order, have in `place` for each of `keys`, if they are also in
+/// `list`. Neighbors with the same rows are counted together.
+fn next_in_rows<'a>(
+    rows: &[&'a Vec<Vec<u8>>],
+    keys: &[KeyRows<'_, Vec<u8>>],
+    place: usize,
+    list: Option<&[Vec<u8>]>,
+) -> Vec<(usize, Vec<KeyRows<'a>>)> {
+    let same_rows = keys.chunk_by(|(_, a), (_, b)| a == b);
+    let next = same_rows.map(|same| {
+        let mut end = same[0].1.start;
+        let same_value = rows[same[0].1.clone()].chunk_by(|a, b| a[place] == b[place]);
+        let values = same_value.filter_map(|with_value| {
+            let value = &with_value[0][place];
+            let start = end;
+            end += with_value.len();
+            let is_in_list = list.is_none_or(|l| l.binary_search(value).is_ok());
+            is_in_list.then_some((value.as_slice(), start..end))
+        });
+        (same.len(), values.collect())
+    });
+    next.collect()
+}
+
 /// The cheapest of `candidates`. `None` if `other` is cheaper. `values` keeps the key encodings of the
 /// known values by column. `count_all`: as many pending writes as it takes to compare the costs.
+#[allow(clippy::too_many_arguments)]
 fn cheapest_key(
     planning: &Planning<'_>,
     schema: &TableSchema,
     conditions: &HashMap<usize, Vec<&Expr>>,
+    known_rows: &[&KnownRows],
     candidates: &[Candidate<'_>],
     other: &ScanPlan,
     values: &mut HashMap<usize, Option<Vec<Vec<u8>>>>,
@@ -191,11 +315,19 @@ fn cheapest_key(
     }
     let limit = limit.min(planning.max_lookup_cost);
     let mut best: Option<KeyLookup> = None;
-    for &(index, cols, known) in candidates {
+    // Rows first: they give fewer keys than all combinations of their values.
+    let ways = known_rows.iter().map(|k| Some(*k)).chain([None]);
+    let ways = ways.flat_map(|known| candidates.iter().map(move |c| (known, *c)));
+    for (known, (index, cols)) in ways {
+        let place = |col| known.and_then(|k| k.place(col));
+        if known.is_some() && !cols.iter().any(|&c| place(c).is_some()) {
+            continue;
+        }
         // Use the first `matched` columns, if that is cheaper than what is known so far.
-        let mut consider = |keys: Vec<Vec<u8>>, matched: usize| {
+        let mut consider = |keys: Cow<'_, [KeyRows<'_, Vec<u8>>]>, matched: usize| {
             let max = best.as_ref().map_or(Some(limit), |b| b.cost.checked_sub(1));
-            let whole_row_key = index.is_none() && matched == cols.len();
+            let key_columns = index.map_or(&schema.primary_key, |i| &i.columns);
+            let whole_row_key = index.is_none() && matched == key_columns.len();
             if matched > 0
                 && let Some(max) = max
                 && let Some(cost) = lookup_cost(
@@ -213,53 +345,94 @@ fn cheapest_key(
                     columns: (cols[..matched].iter())
                         .map(|&c| schema.columns[c].name.clone())
                         .collect(),
-                    keys,
+                    keys: (keys.into_owned().into_iter())
+                        .map(|(key, _)| key)
+                        .collect(),
                     whole_row_key,
                     cost,
                 });
             }
             Ok::<_, SqlError>(())
         };
-        let mut keys = vec![match index {
+        // The known rows in the order of the key, so that those that start with the same values are
+        // next to each other.
+        let places: Vec<usize> = cols.iter().filter_map(|&c| place(c)).collect();
+        let mut rows: Vec<&Vec<Vec<u8>>> = known.map_or(Vec::new(), |k| k.rows.iter().collect());
+        rows.sort_by(|a, b| {
+            let by = places.iter().map(|&p| a[p].cmp(&b[p]));
+            by.fold(Ordering::Equal, Ordering::then)
+        });
+        planning.interrupt.check()?;
+        let start = match index {
             None => row_prefix(schema.id),
             Some(i) => index_prefix(schema.id, i.id),
-        }];
+        };
+        // Each key, and which of `rows` start with it.
+        let mut keys = vec![(start, 0..rows.len())];
         let mut matched = 0;
-        for &col in &cols[..known] {
-            let values = match values.entry(col) {
-                Entry::Occupied(e) => e.into_mut(),
-                Entry::Vacant(e) => {
-                    let dt = &schema.columns[col].data_type;
-                    let mut lists = Vec::new();
-                    for c in &conditions[&col] {
-                        lists.extend(encoded_values(c, dt, planning)?);
+        for &col in cols {
+            let list = match conditions.get(&col) {
+                None => None,
+                Some(conditions) => match values.entry(col) {
+                    Entry::Occupied(e) => e.into_mut().as_ref(),
+                    Entry::Vacant(e) => {
+                        let dt = &schema.columns[col].data_type;
+                        let mut lists = Vec::new();
+                        for c in conditions {
+                            lists.extend(encoded_values(c, dt, planning)?);
+                        }
+                        e.insert(lists.into_iter().min_by_key(Vec::len)).as_ref()
                     }
-                    e.insert(lists.into_iter().min_by_key(Vec::len))
-                }
+                },
             };
-            let Some(values) = values else { break };
-            let combinations = keys.len().saturating_mul(values.len());
-            if values.len() > 1 && combinations as u64 > FEW_LOOKUPS {
+            let next = match (place(col), list) {
+                (Some(place), list) => {
+                    Next::Rows(next_in_rows(&rows, &keys, place, list.map(Vec::as_slice)))
+                }
+                (None, Some(list)) => Next::List(list.as_slice()),
+                (None, None) => break,
+            };
+            let combinations = match &next {
+                Next::Rows(next) => next.iter().map(|(keys, n)| keys * n.len()).sum(),
+                Next::List(list) => keys.len().saturating_mul(list.len()),
+            };
+            if combinations > keys.len() && combinations as u64 > FEW_LOOKUPS {
                 // Reading more rows for each of fewer keys may be cheaper.
-                consider(keys.clone(), matched)?;
-                if combinations as u64 > limit || keys.len() > 1 && combinations > MAX_COMBINATIONS
-                {
+                consider(Cow::Borrowed(&keys), matched)?;
+                let max = MAX_COMBINATIONS.max(rows.len());
+                if combinations as u64 > limit || keys.len() > 1 && combinations > max {
                     keys.clear();
                     matched = 0;
                     break;
                 }
             }
             let mut longer = Vec::with_capacity(combinations);
-            for k in &keys {
-                for v in values.iter() {
-                    planning.interrupt.tick()?;
-                    longer.push([k.as_slice(), v].concat());
+            let mut add = |key: &[u8], value: &[u8], rows: &Range<usize>| {
+                planning.interrupt.tick()?;
+                longer.push(([key, value].concat(), rows.clone()));
+                Ok::<_, SqlError>(())
+            };
+            match next {
+                Next::Rows(next) => {
+                    let next = next.iter().flat_map(|(count, n)| repeat_n(n, *count));
+                    for ((key, _), next) in keys.iter().zip(next) {
+                        for (value, rows) in next {
+                            add(key, value, rows)?;
+                        }
+                    }
+                }
+                Next::List(list) => {
+                    for (key, rows) in &keys {
+                        for value in list {
+                            add(key, value, rows)?;
+                        }
+                    }
                 }
             }
             keys = longer;
             matched += 1;
         }
-        consider(keys, matched)?;
+        consider(Cow::Owned(keys), matched)?;
         if best.as_ref().is_some_and(|b| b.cost == 0) {
             // No row can match.
             break;
@@ -271,7 +444,7 @@ fn cheapest_key(
 /// The cost of reading what is below all of `keys`. `None` if it is more than `max`.
 fn lookup_cost(
     planning: &Planning<'_>,
-    keys: &[Vec<u8>],
+    keys: &[KeyRows<'_, Vec<u8>>],
     primary_key: bool,
     whole_row_key: bool,
     max: u64,
@@ -285,7 +458,7 @@ fn lookup_cost(
     };
     let mut cost = keys.len() as u64 * per_key;
     if !whole_row_key {
-        for key in keys {
+        for (key, _) in keys {
             if cost > max {
                 break;
             }
@@ -373,26 +546,127 @@ pub(crate) fn estimate_cost(
     Ok(rows / rows_per_lookup + 1)
 }
 
-/// Add the parts of `filter` that compare a column with constants, by column.
+/// Add the parts of `filter` that compare columns with constants.
 fn collect_conditions<'a>(
+    planning: &Planning<'_>,
     schema: &TableSchema,
     alias: Option<&str>,
     filter: &'a Expr,
-    out: &mut HashMap<usize, Vec<&'a Expr>>,
-) {
+    out: &mut Conditions<'a>,
+) -> SqlResult<()> {
     if let Expr::Binary {
         left,
         op: BinaryOp::And,
         right,
     } = filter
     {
-        collect_conditions(schema, alias, left, out);
-        collect_conditions(schema, alias, right, out);
+        collect_conditions(planning, schema, alias, left, out)?;
+        collect_conditions(planning, schema, alias, right, out)?;
     } else if let Some(col) = compared_column(filter, schema, alias)
         && let Some(col) = schema.col_index(col)
     {
-        out.entry(col).or_default().push(filter);
+        out.by_column.entry(col).or_default().push(filter);
+    } else if let Some(rows) = known_rows(planning, schema, alias, filter)? {
+        out.rows.push(rows);
     }
+    Ok(())
+}
+
+/// The rows that `a = 1 AND b = 2 OR a = 3 AND b = 4` allows, which is also `(a, b) IN (..)`. Only
+/// the columns of keys that every part compares with a constant.
+fn known_rows(
+    planning: &Planning<'_>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    filter: &Expr,
+) -> SqlResult<Option<KnownRows>> {
+    let mut alternatives = Vec::new();
+    split(filter, BinaryOp::Or, &mut alternatives);
+    if alternatives.len() < 2 {
+        return Ok(None);
+    }
+    let is_in_key: Vec<bool> = (0..schema.columns.len())
+        .map(|c| is_in_lookup_key(schema, c))
+        .collect();
+    let mut columns: Option<Vec<usize>> = None;
+    let mut rows = Vec::with_capacity(alternatives.len());
+    for alternative in alternatives {
+        planning.interrupt.tick()?;
+        let mut parts = Vec::new();
+        split(alternative, BinaryOp::And, &mut parts);
+        let equal: Vec<(usize, &Expr)> = (parts.into_iter())
+            .filter_map(|part| equal_constant(part, schema, alias))
+            .filter(|(column, _)| is_in_key[*column])
+            .collect();
+        let has = |c: usize| equal.iter().any(|(e, _)| *e == c);
+        match &mut columns {
+            None => {
+                let mut first: Vec<usize> = equal.iter().map(|(c, _)| *c).collect();
+                first.sort_unstable();
+                first.dedup();
+                columns = Some(first);
+            }
+            Some(columns) => columns.retain(|&c| has(c)),
+        }
+        if columns.as_ref().is_none_or(Vec::is_empty) {
+            return Ok(None);
+        }
+        rows.push(equal);
+    }
+    let columns = columns.unwrap_or_default();
+    let value = |row: &[(usize, &Expr)], column: usize| {
+        let constant = row.iter().find(|(c, _)| *c == column);
+        let (_, constant) = constant.ok_or_else(|| SqlError::internal("unknown column"))?;
+        eval_expr(constant, planning.env)
+    };
+    let values: SqlResult<Vec<Vec<Value>>> = (rows.iter())
+        .map(|row| columns.iter().map(|&c| value(row, c)).collect())
+        .collect();
+    match values {
+        Ok(values) => KnownRows::new(schema, columns, values, planning.interrupt),
+        // Left to the filter, see `encoded_values`.
+        Err(_) => planning.interrupt.check().map(|()| None),
+    }
+}
+
+/// Add the parts of `expr` between which `op` stands, in order.
+fn split<'a>(expr: &'a Expr, op: BinaryOp, out: &mut Vec<&'a Expr>) {
+    let mut rest = vec![expr];
+    while let Some(expr) = rest.pop() {
+        match expr {
+            Expr::Binary {
+                left,
+                op: found,
+                right,
+            } if *found == op => rest.extend([&**right, &**left]),
+            _ => out.push(expr),
+        }
+    }
+}
+
+/// The column that has to equal a constant, and that constant.
+fn equal_constant<'a>(
+    expr: &'a Expr,
+    schema: &TableSchema,
+    alias: Option<&str>,
+) -> Option<(usize, &'a Expr)> {
+    let Expr::Binary {
+        left,
+        op: BinaryOp::Eq,
+        right,
+    } = expr
+    else {
+        return None;
+    };
+    let (column, constant) = if is_const_or_param(right) {
+        (left, right)
+    } else if is_const_or_param(left) {
+        (right, left)
+    } else {
+        return None;
+    };
+    let column = extract_col_for_scan(column, schema, alias)?;
+    Some((schema.col_index(column)?, constant))
 }
 
 /// Like [`is_const_or_param`], for what can stand in a list or be one.
@@ -596,7 +870,6 @@ mod tests {
     use crate::ast::{SetExpr, Statement};
     use crate::catalog::load_table;
     use crate::executor::scan_table_candidates;
-    use crate::interrupt::Interrupt;
     use crate::parser::parse_one;
     use kvist_store::{KvistStore, ReadSnapshot, SimIo, StoreConfig, SystemClock};
     use std::cell::Cell;
@@ -693,6 +966,7 @@ mod tests {
                     env: &RowEnv::empty(&[], "main"),
                     interrupt: &interrupt,
                     max_lookup_cost,
+                    known_rows: &[],
                 };
                 let other = ScanPlan::SeqScan {
                     table: "t".into(),

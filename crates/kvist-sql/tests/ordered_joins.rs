@@ -98,6 +98,17 @@ const JOINS: &[(&str, &[&str])] = &[
         "JOIN t ON t.o_id = o.id JOIN u ON u.id = o.u_id",
         &["t.tag = u.n", "u.n = 1"],
     ),
+    // Several columns, of one key or not.
+    ("JOIN t ON t.o_id = o.id AND t.tag = o.org", &["t.tag > 1"]),
+    ("JOIN t ON t.o_id = o.id AND t.tag > o.org", &["t.tag = 9"]),
+    (
+        "LEFT JOIN o p ON p.parent = o.id AND p.org = o.org",
+        &["p.at IS NULL", "p.id > o.id"],
+    ),
+    (
+        "JOIN o p ON p.u_id = o.u_id AND p.at = o.at AND p.id <> o.id",
+        &["p.org = 1"],
+    ),
     ("LEFT JOIN o p ON p.id = o.parent", &["p.org = 1"]),
     ("LEFT JOIN o p ON p.parent = o.id", &["p.at IS NULL"]),
     ("JOIN o p ON p.u_id = o.u_id", &["p.id <> o.id"]),
