@@ -3,6 +3,7 @@
 use std::net::TcpListener as StdTcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub struct TempPostgres {
     dir: PathBuf,
@@ -16,14 +17,11 @@ impl TempPostgres {
             return None;
         }
         // Use a short directory under /tmp so macOS 104-byte Unix socket path limit is never exceeded
-        let dir = PathBuf::from(format!("/tmp/vpg-oracle-{}", std::process::id()));
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+        let nth = STARTED.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!("/tmp/vpg-oracle-{}-{nth}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).ok()?;
-
-        // Pick a free TCP port
-        let probe = StdTcpListener::bind("127.0.0.1:0").ok()?;
-        let port = probe.local_addr().ok()?.port();
-        drop(probe);
 
         let init = Command::new("initdb")
             .args([
@@ -38,8 +36,14 @@ impl TempPostgres {
             .ok()?;
         if !init.status.success() {
             eprintln!("initdb failed: {}", String::from_utf8_lossy(&init.stderr));
+            let _ = std::fs::remove_dir_all(&dir);
             return None;
         }
+
+        // Pick a free TCP port
+        let probe = StdTcpListener::bind("127.0.0.1:0").ok()?;
+        let port = probe.local_addr().ok()?.port();
+        drop(probe);
 
         let log = dir.join("pg.log");
         let start = Command::new("pg_ctl")

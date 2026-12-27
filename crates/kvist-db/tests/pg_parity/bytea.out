@@ -1,0 +1,22 @@
+-- A part of a BYTEA is a BYTEA.
+# CREATE TABLE t (id int, a bytea)
+CREATE TABLE
+# INSERT INTO t VALUES (1, '\x616263')
+INSERT 0 1
+# UPDATE t SET a = substring(a from 2) RETURNING a
+a
+ \\x6263
+UPDATE 1
+# INSERT INTO t SELECT 2, substr(a, 1, 1) FROM t RETURNING a
+a
+ \\x62
+INSERT 0 1
+# SELECT id, coalesce(substring(a from 9), a) = '' FROM t ORDER BY id
+id|?column?
+ 1|t
+ 2|t
+SELECT 2
+# SELECT pg_typeof(substring(a from 2)), pg_typeof(substring('abc' from 2)) FROM t WHERE id = 1
+pg_typeof|pg_typeof
+ bytea|text
+SELECT 1

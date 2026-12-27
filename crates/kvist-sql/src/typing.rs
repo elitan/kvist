@@ -538,10 +538,12 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         "int2shl" | "int2shr" => T::Int2,
         "int8shl" | "int8shr" => T::Int8,
         "set_byte" => T::Bytea,
-        "overlay" => match args.iter().take(2).any(|t| *t == Some(T::Bytea)) {
-            true => T::Bytea,
-            false => T::Text,
-        },
+        "overlay" | "substring" | "substr" => {
+            match args.iter().take(2).any(|t| *t == Some(T::Bytea)) {
+                true => T::Bytea,
+                false => T::Text,
+            }
+        }
         "sum" => match first? {
             T::Int2 | T::Int4 => T::Int8,
             T::Int8 => T::Numeric,
@@ -706,8 +708,6 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "regexp_replace"
         | "md5"
         | "normalize"
-        | "substring"
-        | "substr"
         | "left"
         | "right"
         | "split_part"
@@ -770,6 +770,8 @@ fn type_of(expr: &Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> Option<T> {
         }),
         // A string can still become anything.
         Expr::Literal(Value::Null | Value::Text(_)) => None,
+        // So can an array without values: a cast of one that ran already leaves no type.
+        Expr::Literal(Value::Array(items)) if items.iter().all(Value::is_null) => None,
         Expr::Literal(v) => Some(v.data_type()),
         Expr::Param(n) => env.params.borrow().get(n.checked_sub(1)?)?.clone(),
         Expr::Wildcard | Expr::Default => None,
@@ -1847,6 +1849,13 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
                         convert(arg, from, &common);
                     }
                 }
+            }
+            if lname == "array_cat"
+                && let [a, b] = &mut args[..]
+            {
+                let array = |t: &Option<T>| t.clone().filter(|t| matches!(t, T::Array(_)));
+                literal_to(b, &array(&kids[0]))?;
+                literal_to(a, &array(&kids[1]))?;
             }
             if matches!(
                 lname.as_str(),
