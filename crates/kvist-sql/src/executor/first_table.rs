@@ -104,6 +104,13 @@ impl Session {
                     condition = None;
                 }
             }
+        } else if let Some(condition) = self.conditions_on_derived(first, early, used, ctes)? {
+            // This runs again without them if it has to.
+            let condition = Some(&condition);
+            let (names, types, mut rows) =
+                self.scan_table_factor(first, columns, condition, &[], None, params, ctes, None)?;
+            filter(&mut rows, &names, &types, used)?;
+            return Ok((names, types, rows));
         }
         let scan = |c| {
             self.scan_in_mode(mode, || {

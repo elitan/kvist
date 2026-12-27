@@ -19,7 +19,9 @@ const SCHEMA: &str = "
     CREATE TABLE b (id INT PRIMARY KEY, a_id INT, n INT);
     CREATE INDEX b_a ON b (a_id);
     CREATE TABLE c (x INT, y INT, PRIMARY KEY (x, y));
-    CREATE VIEW va AS SELECT a.id, b.n FROM a JOIN b ON b.a_id = a.id;";
+    CREATE VIEW va AS SELECT a.id, b.n FROM a JOIN b ON b.a_id = a.id;
+    CREATE VIEW vk AS SELECT id AS key, k, v FROM a WHERE k < 4;
+    CREATE VIEW vg AS SELECT a_id, count(*) AS c FROM b GROUP BY a_id;";
 
 const QUERIES: &[&str] = &[
     "SELECT * FROM a WHERE id = 3",
@@ -46,6 +48,12 @@ const QUERIES: &[&str] = &[
     "SELECT id FROM a WHERE k = 1 UNION SELECT x FROM c WHERE y = 1 ORDER BY 1",
     "WITH big AS (SELECT * FROM b WHERE n > 2) SELECT count(*) FROM big JOIN a ON a.id = big.a_id",
     "SELECT * FROM va ORDER BY 1, 2",
+    "SELECT * FROM va WHERE id = 4 ORDER BY 1, 2",
+    "SELECT * FROM vk WHERE key = 3",
+    "SELECT * FROM vk WHERE k = 2 ORDER BY key LIMIT 2",
+    "SELECT c FROM vg WHERE a_id = 2",
+    "SELECT a.id, vg.c FROM a LEFT JOIN vg ON vg.a_id = a.id WHERE a.k = 1 ORDER BY 1",
+    "SELECT id, (SELECT c FROM vg WHERE a_id = a.id) FROM a WHERE k = 3 ORDER BY id",
     "SELECT * FROM extra ORDER BY 1",
 ];
 

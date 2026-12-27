@@ -3299,6 +3299,7 @@ impl Session {
             earlier_locks: RefCell::default(),
             retry: Cell::new(false),
             view_depth: self.view_depth.clone(),
+            as_written: Cell::new(false),
             visited_views: RefCell::default(),
             enums_of_views: RefCell::default(),
             subqueries: RefCell::default(),

@@ -42,6 +42,15 @@ impl<'a> UsedNames<'a> {
         used
     }
 
+    /// The same for the expressions alone: without `FROM`, and `SELECT *` does not count.
+    pub(crate) fn in_expressions(select: &'a SelectStmt, order_by: &'a [OrderByExpr]) -> Self {
+        let mut used = Self::default();
+        used.output(select);
+        used.exprs(&select.where_clause);
+        used.order_by(order_by);
+        used
+    }
+
     /// The same for what comes after the join at position `done`, starting with its `ON`.
     /// `conditions` are those of `WHERE` that were not applied yet.
     pub(crate) fn after_join(

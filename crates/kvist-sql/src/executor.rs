@@ -75,6 +75,7 @@ mod deferrable_tests;
 #[cfg(test)]
 mod dependent_tests;
 mod dependents;
+mod derived;
 mod describe;
 mod ends;
 mod enums;
@@ -118,6 +119,7 @@ pub(crate) use columns::find_mutable_call;
 use computed_keys::WhereOfJoin;
 pub(crate) use constants::is_never_true;
 pub use copy::{CopyIn, CopyOut};
+use derived::Derived;
 use describe::{series_name, settle_types, unnest_names, values_types};
 pub(crate) use enums::enum_call_argument;
 use enums::{EnumType, label_position};
@@ -1241,6 +1243,8 @@ pub struct Session {
     view_depth: Cell<usize>,
     /// The catalog keys of the views whose columns are being looked up, see `visit_view`.
     visited_views: RefCell<HashSet<Vec<u8>>>,
+    /// Views and subqueries in `FROM` run as they are written, see `derived.rs`.
+    as_written: Cell<bool>,
     /// Those that the running search for enums has seen. Without this, views that name each other
     /// several times would take exponential time.
     enums_of_views: RefCell<Option<enums::EnumsOfViews>>,
@@ -1471,6 +1475,7 @@ impl Session {
             retry: Cell::new(false),
             view_depth: Cell::new(0),
             visited_views: RefCell::default(),
+            as_written: Cell::new(false),
             enums_of_views: RefCell::default(),
             index_use: Cell::default(),
             subqueries: RefCell::default(),
@@ -5934,6 +5939,9 @@ impl Session {
                 Ok((cols, rows))
             }
             SetExpr::Select(sel) => {
+                if let Some(found) = self.exec_merged(sel, params, ctes, order_by, limit_hint)? {
+                    return Ok(found);
+                }
                 let is_sorted =
                     match self.first_rows_of_join(sel, params, ctes, order_by, limit_hint)? {
                         Tried::Done(columns, rows) => return Ok((columns, rows)),
@@ -7529,7 +7537,12 @@ impl Session {
                 col_aliases,
                 ..
             } => {
-                let qr = self.exec_query_with_ctes(query, params, ctes)?;
+                let derived = Derived {
+                    query,
+                    qualifier: alias.as_deref(),
+                    columns: col_aliases,
+                };
+                let qr = self.exec_derived(derived, where_clause, params, ctes)?;
                 let names = qr
                     .columns
                     .iter()
@@ -7633,7 +7646,13 @@ impl Session {
                     let outer_needs_ctid = self.needs_ctid.get();
                     let outer_ctid_use = self.set_ctid_use(query_uses_ctid(&vs.query));
                     // The view cannot see the `WITH` queries around it.
-                    let res = self.exec_query_with_ctes(&vs.query, params, &CteMap::new());
+                    let derived = Derived {
+                        query: &vs.query,
+                        qualifier: Some(&qual),
+                        columns: &[],
+                    };
+                    let condition = where_clause.filter(|_| as_of.is_none());
+                    let res = self.exec_derived(derived, condition, params, &CteMap::new());
                     self.set_ctid_use(outer_ctid_use);
                     self.needs_ctid.set(outer_needs_ctid);
                     self.view_depth.set(depth);
@@ -9952,6 +9971,12 @@ impl Session {
                         let desc = self.explain_ordered_join(sel, params, order_by, limit);
                         Ok(desc.ok().flatten())
                     },
+                    merge: &|sel, order_by| {
+                        let merged = self.merge(sel, order_by, &CteMap::new())?;
+                        Ok(merged.map(|m| (m.sel, m.order_by)))
+                    },
+                    inside: &|sel| self.query_inside(sel, params),
+                    depth: Cell::new(0),
                 };
                 let env = RowEnv::empty(params, &self.branch);
                 self.with_view(|view| {
