@@ -51,6 +51,8 @@ pub(super) struct Describer<'a> {
     views: Rc<RefCell<ColumnsOfViews>>,
     /// Look for operators that do not fit their operands, too. Needs the types of all parameters.
     check_types: bool,
+    /// Report a catalog column that does not exist, too.
+    check_catalog: bool,
 }
 
 /// What a subquery reads besides its own tables.
@@ -177,6 +179,7 @@ impl<'a> Describer<'a> {
             read_ctes: Rc::default(),
             views: Rc::default(),
             check_types: false,
+            check_catalog: false,
         }
     }
 
@@ -199,6 +202,7 @@ impl<'a> Describer<'a> {
             read_ctes: Rc::clone(&self.read_ctes),
             views: Rc::clone(&self.views),
             check_types: self.check_types,
+            check_catalog: self.check_catalog,
         }
     }
 
@@ -511,7 +515,9 @@ impl<'a> Describer<'a> {
         }
         if let Ok(Some(columns)) = self.session.catalog_columns(schema, name) {
             // Clients also ask for catalog columns that only PostgreSQL has.
-            self.unsure();
+            if !self.check_catalog {
+                self.unsure();
+            }
             return columns;
         }
         if self.depth >= MAX_VIEW_DEPTH {
@@ -1414,6 +1420,33 @@ impl Session {
         self.interrupt.check()?;
         let first = describer.problems.take().first;
         first.map_or(Ok(()), Err)
+    }
+
+    /// Can there be a column or a function in `condition`, or in a query in it, that does not
+    /// exist?
+    pub(super) fn has_unknown_name(
+        &self,
+        condition: &Expr,
+        names: &Bindings,
+        types: &[DataType],
+        ctes: &CteMap,
+    ) -> bool {
+        if self.check_functions(condition).is_err() {
+            return true;
+        }
+        let params = RefCell::default();
+        let mut describer = Describer::new(self, Some(ctes));
+        describer.params = &params;
+        describer.check_catalog = true;
+        self.with_types(names, types, ctes, |env| {
+            let env = TypeEnv {
+                params: &params,
+                ..*env
+            };
+            describer.visit(condition, &env);
+        });
+        let problems = describer.problems.take();
+        problems.unsure || problems.first.is_some()
     }
 
     /// The columns of a view, as `pg_attribute` shows them.

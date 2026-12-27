@@ -142,6 +142,10 @@ impl Session {
             split_and_conjuncts(c, &mut conjuncts);
         }
         let (names, types) = bindings(columns, qual);
+        // That is an error, but only if the condition runs for any row.
+        if (conjuncts.iter()).any(|c| self.has_unknown_name(c, &names, &types, ctes)) {
+            return Vec::new();
+        }
         let outer = self.outer();
         let use_outer = self.may_use_outer(&outer);
         (conjuncts.into_iter())
@@ -303,6 +307,14 @@ impl Session {
             conjuncts.extend(on.into_iter().map(|c| (only_for, c.clone())));
         }
         let only_catalog = left.len() == 1 + sel.joins.len();
+        if only_catalog {
+            let names: Vec<_> = left.iter().flat_map(|s| s.names.clone()).collect();
+            let types: Vec<_> = left.iter().flat_map(|s| s.types.clone()).collect();
+            let is_unknown = |c: &Expr| self.has_unknown_name(c, &names, &types, ctes);
+            if conjuncts.iter().any(|(_, c)| is_unknown(c)) {
+                return Ok(read);
+            }
+        }
         conjuncts.retain_mut(|(_, c)| add_table_names(c, only_catalog.then_some(&left)));
         let use_outer = early.outer.is_empty() || self.may_use_outer(&early.outer);
         let mut done: Vec<Source<'_>> = Vec::new();

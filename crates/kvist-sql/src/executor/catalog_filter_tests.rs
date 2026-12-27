@@ -259,6 +259,16 @@ impl Generator {
             1 => format!("{alias}.\"{column}\""),
             _ => format!("{alias}.{column}"),
         };
+        if self.rng.random_bool(0.05) {
+            let unknown = [
+                "nothing",
+                "relhasoids",
+                "pg_nothing(1)",
+                "t0.nothing",
+                "(SELECT nothing FROM pg_class LIMIT 1)",
+            ];
+            return format!("{} IS NOT NULL", unknown.choose(&mut self.rng).unwrap());
+        }
         let value = |g: &mut Self| if is_int { g.int() } else { g.text() };
         let (a, b) = (value(self), value(self));
         match self.rng.random_range(0..14) {
@@ -405,7 +415,7 @@ impl Generator {
     }
 }
 
-/// Run random queries both ways, and return how many of them left out something early.
+/// Run random queries both ways, and return how many of them had an unknown name.
 fn compare(s: &mut Session, seed: u64, queries: usize) -> usize {
     let oids = s.execute_sql("SELECT oid FROM pg_class UNION ALL SELECT oid FROM pg_constraint UNION ALL SELECT oid FROM pg_namespace UNION ALL SELECT atttypid FROM pg_attribute").unwrap();
     let oids = (oids[0].rows.iter())
@@ -416,21 +426,39 @@ fn compare(s: &mut Session, seed: u64, queries: usize) -> usize {
         oids,
         params: Vec::new(),
     };
-    let mut worked = 0;
+    let (mut worked, mut unknown) = (0, 0);
+    let in_transaction = s.tx.is_some();
     for i in 0..queries {
         let sql = g.query();
         let parsed = parse_one(&sql).unwrap_or_else(|e| panic!("{e}: {sql}"));
         let mut run = |everything: bool| {
+            if in_transaction {
+                s.execute_sql("SAVEPOINT compare").unwrap();
+            }
             READ_EVERYTHING.set(everything);
             let res = s.execute_stmt(&parsed, &g.params);
             READ_EVERYTHING.set(false);
+            if in_transaction && res.is_err() {
+                s.execute_sql("ROLLBACK TO SAVEPOINT compare").unwrap();
+            }
             res
         };
-        // A condition that fails for a row may never see it if another one leaves it out.
-        let Ok(all) = run(true) else { continue };
-        worked += 1;
+        let (all, few) = (run(true), run(false));
         let about = || format!("query {i} of seed {seed}: {sql}\nwith {:?}", g.params);
-        let few = run(false).unwrap_or_else(|e| panic!("{e}\n{}", about()));
+        // A condition that fails for a row may never see it if another one leaves it out. But if a
+        // name is unknown, nothing is left out.
+        let all = match all {
+            Ok(all) => all,
+            Err(e) if ["42703", "42883"].contains(&e.sqlstate()) => {
+                let few = few.err().map(|e| e.to_string());
+                assert_eq!(few, Some(e.to_string()), "{}", about());
+                unknown += 1;
+                continue;
+            }
+            Err(_) => continue,
+        };
+        worked += 1;
+        let few = few.unwrap_or_else(|e| panic!("{e}\n{}", about()));
         let names = |r: &QueryResult| {
             r.columns
                 .iter()
@@ -453,7 +481,11 @@ fn compare(s: &mut Session, seed: u64, queries: usize) -> usize {
             all.len()
         );
     }
-    worked
+    assert!(
+        worked > queries / 2,
+        "only {worked} of {queries} queries worked"
+    );
+    unknown
 }
 
 #[test]
@@ -462,8 +494,8 @@ fn random_queries_find_the_same_rows() {
     let mut s = Session::new(st.clone(), "main");
     s.execute_sql(SCHEMA).unwrap();
     let before = st.branch_info("main").unwrap().head.0;
-    let worked = compare(&mut s, 1, 700);
-    assert!(worked > 400, "only {worked} queries worked");
+    let unknown = compare(&mut s, 1, 700);
+    assert!(unknown > 10, "only {unknown} queries had an unknown name");
 
     // The session has seen the catalog, and then it changes.
     s.execute_sql("CREATE TABLE late (id SERIAL PRIMARY KEY); DROP TABLE posts CASCADE; ALTER TABLE users ADD COLUMN extra INT DEFAULT 7; ALTER TABLE \"null\" RENAME TO t2").unwrap();
@@ -590,6 +622,41 @@ fn a_condition_on_a_table_of_the_same_name_leaves_out_nothing() {
         "app.columns JOIN information_schema.columns ON true WHERE app.columns.table_name = 'x'",
     );
     assert_eq!(of_x, all);
+}
+
+#[test]
+fn an_unknown_name_is_reported_although_no_row_is_wanted() {
+    let mut s = Session::new(store(), "main");
+    s.execute_sql(SCHEMA).unwrap();
+    for (sql, code) in [
+        (
+            "SELECT relname FROM pg_class WHERE relhasoids AND relname = 'absent'",
+            "42703",
+        ),
+        (
+            "SELECT relname FROM pg_class c WHERE c.relhasoids AND c.relname = 'absent'",
+            "42703",
+        ),
+        (
+            "SELECT relname FROM pg_class WHERE d.oid = 1 AND relname = 'absent'",
+            "42703",
+        ),
+        (
+            "SELECT relname FROM pg_class WHERE pg_nothing(oid) AND relname = 'absent'",
+            "42883",
+        ),
+        (
+            "SELECT relname FROM pg_class c WHERE EXISTS (SELECT 1 FROM pg_index WHERE indrelid = c.oid AND nothing) AND relname = 'absent'",
+            "42703",
+        ),
+        (
+            "SELECT column_name FROM information_schema.columns WHERE nothing = 1 AND table_name = 'absent'",
+            "42703",
+        ),
+    ] {
+        let err = s.execute_sql(sql).unwrap_err();
+        assert_eq!(err.sqlstate(), code, "{err}: {sql}");
+    }
 }
 
 #[test]
