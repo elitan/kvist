@@ -445,6 +445,7 @@ impl JoinKeys {
 
 /// Vectorized Hash Join for equi-join predicates (`left_key_col = right_key_col`).
 /// Builds hash table on the smaller side and probes in 1,024-row batches!
+/// `join_pair` makes the row for a left and a right one with equal keys, or none if they do not match.
 #[allow(clippy::too_many_arguments)]
 pub fn vectorized_hash_join(
     left_rows: &[Vec<Value>],
@@ -453,6 +454,7 @@ pub fn vectorized_hash_join(
     left_width: usize,
     right_width: usize,
     join_type: crate::ast::JoinType,
+    join_pair: &mut impl FnMut(&[Value], &[Value]) -> SqlResult<Option<Vec<Value>>>,
     interrupt: &Interrupt,
 ) -> SqlResult<Vec<Vec<Value>>> {
     use crate::ast::JoinType;
@@ -480,7 +482,7 @@ pub fn vectorized_hash_join(
                 let mut out = Vec::with_capacity(pairs.len());
                 for (li, ri) in pairs {
                     interrupt.tick()?;
-                    out.push([&left_rows[li][..], &right_rows[ri]].concat());
+                    out.extend(join_pair(&left_rows[li], &right_rows[ri])?);
                 }
                 return Ok(out);
             }
@@ -491,10 +493,7 @@ pub fn vectorized_hash_join(
                 {
                     for &li in l_indices {
                         interrupt.tick()?;
-                        let mut combined = Vec::with_capacity(left_width + right_width);
-                        combined.extend_from_slice(&left_rows[li]);
-                        combined.extend_from_slice(rrow);
-                        out.push(combined);
+                        out.extend(join_pair(&left_rows[li], rrow)?);
                     }
                 }
             }
@@ -513,10 +512,7 @@ pub fn vectorized_hash_join(
                 {
                     for &ri in r_indices {
                         interrupt.tick()?;
-                        let mut combined = Vec::with_capacity(left_width + right_width);
-                        combined.extend_from_slice(lrow);
-                        combined.extend_from_slice(&right_rows[ri]);
-                        out.push(combined);
+                        out.extend(join_pair(lrow, &right_rows[ri])?);
                     }
                 }
             }
@@ -549,12 +545,12 @@ pub fn vectorized_hash_join(
                     if !keys.equal(lv, &right_rows[ri][right_key_idx]) {
                         continue;
                     }
+                    let Some(joined) = join_pair(lrow, &right_rows[ri])? else {
+                        continue;
+                    };
                     matched = true;
                     matched_right[ri] = true;
-                    let mut combined = Vec::with_capacity(left_width + right_width);
-                    combined.extend_from_slice(lrow);
-                    combined.extend_from_slice(&right_rows[ri]);
-                    out.push(combined);
+                    out.push(joined);
                 }
             }
             if !matched && matches!(join_type, JoinType::Left | JoinType::Full) {
@@ -704,6 +700,7 @@ pub fn vectorized_hash_join_multi(
     left_width: usize,
     right_width: usize,
     join_type: crate::ast::JoinType,
+    join_pair: &mut impl FnMut(&[Value], &[Value]) -> SqlResult<Option<Vec<Value>>>,
     interrupt: &Interrupt,
 ) -> SqlResult<Vec<Vec<Value>>> {
     use crate::ast::JoinType;
@@ -715,6 +712,7 @@ pub fn vectorized_hash_join_multi(
             left_width,
             right_width,
             join_type,
+            join_pair,
             interrupt,
         );
     }
@@ -761,12 +759,12 @@ pub fn vectorized_hash_join_multi(
                     if !key_pairs.iter().all(equal) {
                         continue;
                     }
+                    let Some(joined) = join_pair(lrow, &right_rows[ri])? else {
+                        continue;
+                    };
                     matched = true;
                     matched_right[ri] = true;
-                    let mut combined = Vec::with_capacity(left_width + right_width);
-                    combined.extend_from_slice(lrow);
-                    combined.extend_from_slice(&right_rows[ri]);
-                    out.push(combined);
+                    out.push(joined);
                 }
             }
             if !matched && matches!(join_type, JoinType::Left | JoinType::Full) {
@@ -789,6 +787,14 @@ pub fn vectorized_hash_join_multi(
     }
 
     Ok(out)
+}
+
+/// The columns of both rows.
+pub(crate) fn joined_row(left: &[Value], right: &[Value]) -> Vec<Value> {
+    let mut row = Vec::with_capacity(left.len() + right.len());
+    row.extend_from_slice(left);
+    row.extend_from_slice(right);
+    row
 }
 
 /// Stateful accumulator for vectorized hash aggregation.

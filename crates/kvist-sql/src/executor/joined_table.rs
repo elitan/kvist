@@ -101,6 +101,8 @@ struct RightTable<'a> {
     conjuncts: Vec<&'a Expr>,
     /// See [`equal_pairs`].
     pairs: Vec<(usize, usize, usize)>,
+    /// More tables on the left side for `pairs`, see [`Session::computed_values`].
+    computed: Vec<Relation>,
 }
 
 impl Session {
@@ -128,12 +130,27 @@ impl Session {
         {
             let names = column_bindings(&table, qual);
             let conjuncts = conditions(join, early);
+            let mut pairs = equal_pairs(left, join, &conjuncts, &names);
+            let rows = self.rough_rows(&table)?;
+            let mut computed = Vec::new();
+            if !matches!(join.join_type, JoinType::Right | JoinType::Full) {
+                let columns = (&names[..], &column_types(&table)[..]);
+                // As for the key filters: with more rows, most of the table has a match.
+                let max = rows / 2;
+                for (column, values) in
+                    self.computed_values(left, &conjuncts, columns, max, params, ctes)?
+                {
+                    pairs.push((left.len() + computed.len(), 0, column));
+                    computed.push(values);
+                }
+            }
             let table = RightTable {
                 factor: right,
                 qual,
                 table: &table,
-                rows: self.rough_rows(&table)?,
-                pairs: equal_pairs(left, join, &conjuncts, &names),
+                rows,
+                pairs,
+                computed,
                 names,
                 conjuncts,
             };
@@ -184,7 +201,7 @@ impl Session {
             return Ok(Vec::new());
         }
         let mut filters = Vec::new();
-        for (t, (_, types, rows)) in left.iter().enumerate() {
+        for (t, (_, types, rows)) in left.iter().chain(&right.computed).enumerate() {
             let columns: Vec<KeyColumn> = (right.pairs.iter())
                 .filter(|(of, _, _)| *of == t)
                 .filter_map(|&(_, l, r)| {
@@ -280,6 +297,7 @@ impl Session {
                 table,
                 rows: *rows,
                 pairs: equal_pairs(&left, join, &clear, &names),
+                computed: Vec::new(),
                 names,
                 conjuncts,
             };
@@ -419,7 +437,7 @@ impl Session {
             }
         }
         for &(t, l, r) in &right.pairs {
-            let (_, types, rows) = &left[t];
+            let (_, types, rows) = (left.get(t)).unwrap_or_else(|| &right.computed[t - left.len()]);
             if !is_in_lookup_key(table, r) || !same_kind(&types[l], &table.columns[r].data_type) {
                 continue;
             }

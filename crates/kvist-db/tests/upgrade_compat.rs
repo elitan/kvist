@@ -1824,6 +1824,20 @@ fn wrong_lookups(db: &KvistDb, state: &str) -> Vec<String> {
             wrong.push(format!("{state}: {case}: {found:?}, not {want:?}"));
         }
     };
+    for value in ["6 + 4", "4 * 2.5", "'10'::text::int"] {
+        let want = on(
+            db,
+            "main",
+            &format!("SELECT id FROM plain WHERE CASE WHEN n = {value} THEN true END ORDER BY 1"),
+        );
+        assert!(!want.is_empty(), "{state}: {value}");
+        let value = value.replace("4 ", "q.four ").replace("+ 4", "+ q.four");
+        let value = value.replace("'10'", "q.ten");
+        let q = format!(
+            "SELECT p.id FROM (VALUES (4, '10')) q(four, ten) JOIN plain p ON p.n = {value} ORDER BY 1"
+        );
+        compare(q.clone(), on(db, "main", &q), want);
+    }
     for (table, id, conditions) in [
         (
             "plain",
@@ -2318,6 +2332,14 @@ fn rows_with_two_index_entries_are_read_once() {
         ("SELECT id FROM t WHERE g = 2 ORDER BY id", "1 3 5"),
         ("SELECT count(*), sum(f) FROM t WHERE g = 2", "3|9"),
         ("SELECT count(*), sum(f) FROM t WHERE g > 1", "3|9"),
+        (
+            "SELECT count(*), sum(t.f) FROM p JOIN t ON t.g = p.g + 0 WHERE p.g = 2",
+            "3|9",
+        ),
+        (
+            "SELECT count(*), sum(t.f) FROM p LEFT JOIN t ON t.g = p.g * 1.0",
+            "6|21",
+        ),
         ("SELECT count(*), sum(f) FROM t WHERE g IN (1, 2)", "6|21"),
         (
             "SELECT g, count(*), sum(f) FROM t WHERE g = 2 GROUP BY g",

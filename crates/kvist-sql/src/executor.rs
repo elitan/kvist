@@ -55,7 +55,9 @@ use crate::typing::{
     check_assignable, common_type, comparable, series_type, static_type, undefined_operator,
     unify_or_fail,
 };
-use crate::vectorized::{AggState, GroupKey, HashableValue, JoinKeys, vectorized_hash_join_multi};
+use crate::vectorized::{
+    AggState, GroupKey, HashableValue, JoinKeys, joined_row, vectorized_hash_join_multi,
+};
 
 #[cfg(test)]
 mod catalog_filter_tests;
@@ -64,6 +66,7 @@ mod catalog_tables;
 mod catalog_tests;
 mod columns;
 mod composites;
+mod computed_keys;
 mod constants;
 mod copy;
 mod ddl;
@@ -112,6 +115,7 @@ mod writes;
 use catalog_tables::{ReadBefore, is_system_name};
 use columns::compute_generated;
 pub(crate) use columns::find_mutable_call;
+use computed_keys::WhereOfJoin;
 pub(crate) use constants::is_never_true;
 pub use copy::{CopyIn, CopyOut};
 use describe::{series_name, settle_types, unnest_names, values_types};
@@ -6869,6 +6873,7 @@ impl Session {
                 // For comma joins (Cross) and Inner joins with no later RIGHT/FULL join, extract
                 // WHERE equi-join predicates (`a.k = b.k`) into the hash join for O(N+M) speed!
                 let mut extra_keys: Vec<JoinKey> = Vec::new();
+                let mut extra_equal: Vec<usize> = Vec::new();
                 if matches!(join.join_type, JoinType::Inner | JoinType::Cross)
                     && !has_later_right_or_full
                     && join.using.is_empty()
@@ -6888,6 +6893,8 @@ impl Session {
                             let keys = JoinKeys::for_columns(&cur_rows, l, &rrows, r)?;
                             extra_keys.push((l, r, keys));
                             used_conjuncts[ci] = true;
+                        } else {
+                            extra_equal.push(ci);
                         }
                     }
                 }
@@ -6896,8 +6903,15 @@ impl Session {
                     (names, types, cur_rows),
                     right,
                     join,
-                    &extra_keys,
-                    join_limit.before(&sel.joins[join_idx + 1..], &used_conjuncts),
+                    WhereOfJoin {
+                        keys: extra_keys,
+                        conditions: &conjuncts,
+                        // RIGHT and FULL joins make up rows that these do not hold for.
+                        drop_rows: early.is_some(),
+                        equal: extra_equal,
+                        used: &mut used_conjuncts,
+                        limit: (join_limit, &sel.joins[join_idx + 1..]),
+                    },
                     keeps_order,
                     params,
                     ctes,
@@ -7060,27 +7074,24 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Relation> {
-        self.apply_join_with_extra(left, right, join, &[], None, false, params, ctes)
+        let no_where = WhereOfJoin::default();
+        self.apply_join_with_extra(left, right, join, no_where, false, params, ctes)
     }
 
-    /// With a `limit`, only the first rows. If `keeps_order`, those of an inner join also come in the
-    /// order of `left`.
+    /// If `keeps_order`, the rows of an inner join come in the order of `left`.
     #[allow(clippy::too_many_arguments)]
     fn apply_join_with_extra(
         &self,
-        left: Relation,
-        right: Relation,
+        mut left: Relation,
+        mut right: Relation,
         join: &Join,
-        extra_keys: &[JoinKey],
-        limit: Option<usize>,
+        mut where_: WhereOfJoin<'_>,
         keeps_order: bool,
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Relation> {
-        let (mut names, mut types, mut cur_rows) = left;
-        let (rnames, rtypes, rrows) = right;
-        let lwidth = names.len();
-        let rwidth = rnames.len();
+        let (names, types, cur_rows) = &mut left;
+        let (rnames, rtypes, rrows) = &mut right;
 
         // Synthesize ON expression for `JOIN ... USING (c1, c2)`
         let synth_using_on: Option<Expr> = if !join.using.is_empty() {
@@ -7095,7 +7106,7 @@ impl Session {
                         ),
                     })
                 };
-                let (l, r) = (find("left", &names)?, find("right", &rnames)?);
+                let (l, r) = (find("left", names)?, find("right", rnames)?);
                 if !comparable(&types[l], &rtypes[r]) {
                     return Err(undefined_operator(&types[l], BinaryOp::Eq, &rtypes[r]));
                 }
@@ -7126,8 +7137,8 @@ impl Session {
         } else {
             None
         };
-        let all_names = [&names[..], &rnames].concat();
-        let all_types = [&types[..], &rtypes].concat();
+        let all_names = [&names[..], rnames].concat();
+        let all_types = [&types[..], rtypes].concat();
         let on = match &join.on {
             Some(on) => {
                 check_unambiguous(on, &all_names)?;
@@ -7138,7 +7149,7 @@ impl Session {
         let effective_on = on.as_deref().or(synth_using_on.as_ref());
 
         // Check for single- or multi-key Equi-Join fast path -> Vectorized Hash Join!
-        let mut keys = extra_keys.to_vec();
+        let mut keys = std::mem::take(&mut where_.keys);
         let mut residual_on: Vec<&Expr> = Vec::new();
         if let Some(on_expr) = effective_on {
             let mut on_conjuncts = Vec::new();
@@ -7149,16 +7160,31 @@ impl Session {
                     op: BinaryOp::Eq,
                     right,
                 } = c
-                    && let Some((l, r)) = resolve_equi_join_cols(&names, &rnames, left, right)
+                    && let Some((l, r)) = resolve_equi_join_cols(names, rnames, left, right)
                 {
                     if !keys.iter().any(|k| (k.0, k.1) == (l, r)) {
-                        keys.push((l, r, JoinKeys::for_columns(&cur_rows, l, &rrows, r)?));
+                        keys.push((l, r, JoinKeys::for_columns(cur_rows, l, rrows, r)?));
                     }
                 } else {
                     residual_on.push(c);
                 }
             }
         }
+        let added = self.add_computed_keys(
+            (&mut left, &mut right),
+            join.join_type,
+            &mut residual_on,
+            &mut where_,
+            &mut keys,
+            params,
+            ctes,
+        )?;
+        let (limit, later) = where_.limit;
+        let limit = limit.before(later, where_.used);
+        let ((names, types, mut cur_rows), (rnames, rtypes, rrows)) = (left, right);
+        let (lwidth, rwidth) = (names.len(), rnames.len());
+        let names = [names, rnames].concat();
+        let types = [types, rtypes].concat();
         let eff_join_type = if join.join_type == JoinType::Cross && !keys.is_empty() {
             JoinType::Inner
         } else {
@@ -7170,11 +7196,17 @@ impl Session {
             && !matches!(eff_join_type, JoinType::Cross)
             && (residual_on.is_empty() || eff_join_type == JoinType::Inner);
 
-        let mut used_hash_join = false;
         if can_hash_join {
             for (_, _, keys) in &mut keys {
                 keys.keep_left_order = keeps_order;
             }
+            let mut join_pair = self.pair_joiner(
+                (lwidth, rwidth),
+                &residual_on,
+                (&names, &types),
+                params,
+                ctes,
+            );
             cur_rows = vectorized_hash_join_multi(
                 &cur_rows,
                 &rrows,
@@ -7182,54 +7214,43 @@ impl Session {
                 lwidth,
                 rwidth,
                 eff_join_type,
+                &mut join_pair,
                 &self.interrupt,
             )?;
-            used_hash_join = true;
-        }
-
-        (names, types) = (all_names, all_types);
-        if used_hash_join {
-            if !residual_on.is_empty() {
-                let outer = self.outer();
-                let mut kept = Vec::with_capacity(cur_rows.len());
-                'rows: for r in cur_rows {
-                    self.interrupt.tick()?;
-                    let env = RowEnv {
-                        col_names: &names,
-                        values: &r,
-                        types: &types,
-                        params,
-                        active_branch: &self.branch,
-                        outer: &outer,
-                    };
-                    for pred in &residual_on {
-                        if self.eval_expr_full(pred, &env, ctes)?.as_bool()? != Some(true) {
-                            continue 'rows;
-                        }
-                    }
-                    kept.push(r);
-                }
-                cur_rows = kept;
-            }
         } else {
-            // An outer join has to check all of `ON` before it knows which rows have no match.
             let index = RowIndex::new(keys, &rrows, &self.interrupt)?;
-            cur_rows = self.nested_loop_join(
-                &cur_rows,
-                &rrows,
-                lwidth,
-                rwidth,
-                join.join_type,
-                &residual_on,
-                index.as_ref(),
-                limit,
-                &names,
-                &types,
-                params,
-                ctes,
-            )?;
+            let join_rows = |left: &[Vec<Value>], right: &[Vec<Value>], join_type| {
+                // An outer join has to check all of `ON` before it knows which rows have no match.
+                self.nested_loop_join(
+                    left,
+                    right,
+                    lwidth,
+                    rwidth,
+                    join_type,
+                    &residual_on,
+                    index.as_ref(),
+                    limit,
+                    &names,
+                    &types,
+                    params,
+                    ctes,
+                )
+            };
+            // This tries all pairs. If it is going to fail, that should not take long. With a limit, it
+            // may be done before that.
+            if index.is_none()
+                && limit.is_none()
+                && let Some((side, row)) = added.failed
+            {
+                match side {
+                    0 => join_rows(&cur_rows[row..=row], &rrows, JoinType::Inner)?,
+                    _ => join_rows(&cur_rows, &rrows[row..=row], JoinType::Inner)?,
+                };
+            }
+            cur_rows = join_rows(&cur_rows, &rrows, join.join_type)?;
         }
-        let joined = (names, types, cur_rows);
+        let mut joined = (names, types, cur_rows);
+        added.remove(&mut joined, lwidth);
         Ok(match join.using.is_empty() {
             true => joined,
             false => merge_using_columns(joined, join, lwidth),
@@ -8123,10 +8144,10 @@ impl Session {
             equal.push((a, b, keys));
             used[i] = true;
         }
-        let limit = limit.before(later, used);
-        let edges: Vec<(usize, usize)> = equal.iter().map(|(a, b, _)| (a.0, b.0)).collect();
         let ends = (starts[1..].iter().copied()).chain([names.len()]);
         let widths: Vec<usize> = ends.zip(&starts).map(|(end, start)| end - start).collect();
+        let limit = limit.before(later, used);
+        let edges: Vec<(usize, usize)> = equal.iter().map(|(a, b, _)| (a.0, b.0)).collect();
 
         // The conditions between two sets of tables, given where the columns of each start.
         let keys_between = |left: &[(usize, usize)], right: &[(usize, usize)]| -> Vec<JoinKey> {
@@ -8165,7 +8186,9 @@ impl Session {
                 )?
             } else {
                 let inner = JoinType::Inner;
-                vectorized_hash_join_multi(lrows, rrows, &keys, lwidth, rwidth, inner, int)?
+                let mut join_pair = |l: &[Value], r: &[Value]| Ok(Some(joined_row(l, r)));
+                let pair = &mut join_pair;
+                vectorized_hash_join_multi(lrows, rrows, &keys, lwidth, rwidth, inner, pair, int)?
             };
             #[cfg(test)]
             joins::MOST_ROWS.set(joins::MOST_ROWS.get().max(rows.len()));
@@ -8247,10 +8270,12 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Vec<Vec<Value>>> {
-        let outer = self.outer();
         let mut out = Vec::new();
         let mut matched_right = vec![false; right_rows.len()];
         let wanted = limit.unwrap_or(usize::MAX);
+        let widths = (lwidth, rwidth);
+        let names = (combined_names, combined_types);
+        let mut join_pair = self.pair_joiner(widths, conditions, names, params, ctes);
 
         for lrow in left_rows {
             self.interrupt.tick()?;
@@ -8265,25 +8290,10 @@ impl Session {
                 if index.is_some_and(|index| !index.equal(lrow, &right_rows[ri])) {
                     continue;
                 }
-                let mut comb = Vec::with_capacity(lwidth + rwidth);
-                comb.extend_from_slice(lrow);
-                comb.extend_from_slice(&right_rows[ri]);
-                let env = RowEnv {
-                    col_names: combined_names,
-                    values: &comb,
-                    types: combined_types,
-                    params,
-                    active_branch: &self.branch,
-                    outer: &outer,
-                };
-                let mut ok = true;
-                for cond in conditions {
-                    ok = ok && self.eval_expr_full(cond, &env, ctes)?.as_bool()? == Some(true);
-                }
-                if ok {
+                if let Some(joined) = join_pair(lrow, &right_rows[ri])? {
                     matched = true;
                     matched_right[ri] = true;
-                    out.push(comb);
+                    out.push(joined);
                 }
             }
             if !matched && matches!(join_type, JoinType::Left | JoinType::Full) {
@@ -8304,6 +8314,66 @@ impl Session {
             }
         }
         Ok(out)
+    }
+
+    /// Makes the joined row of a left and a right one, or none if they do not meet `conditions`. The
+    /// rows must stay where they are in memory between the calls.
+    fn pair_joiner<'a>(
+        &'a self,
+        (left_width, right_width): (usize, usize),
+        conditions: &'a [&'a Expr],
+        (names, types): (&'a [(Option<String>, String)], &'a [DataType]),
+        params: &'a [Value],
+        ctes: &'a CteMap,
+    ) -> impl FnMut(&[Value], &[Value]) -> SqlResult<Option<Vec<Value>>> + 'a {
+        let outer = self.outer();
+        let compiled: Option<Vec<CompiledExpr>> = (conditions.iter())
+            .map(|c| compile_expr(c, names, params))
+            .collect();
+        // A pair with only the columns that the conditions need, to try them before copying rows.
+        let mut is_needed = vec![false; left_width + right_width];
+        (compiled.iter().flatten()).for_each(|c| c.mark_cols(&mut is_needed));
+        let (from_left, from_right): (Vec<usize>, Vec<usize>) = (0..is_needed.len())
+            .filter(|i| is_needed[*i])
+            .partition(|i| *i < left_width);
+        let mut pair = vec![Value::Null; is_needed.len()];
+        // Often many pairs in a row have the same left one.
+        let mut last_left = std::ptr::null();
+        move |left, right| {
+            if let Some(compiled) = &compiled {
+                if left.as_ptr() != last_left {
+                    last_left = left.as_ptr();
+                    from_left.iter().for_each(|i| pair[*i] = left[*i].clone());
+                }
+                for &i in &from_right {
+                    pair[i] = right[i - left_width].clone();
+                }
+                for c in compiled {
+                    if !c.eval_bool(&pair)? {
+                        return Ok(None);
+                    }
+                }
+            }
+            let joined = joined_row(left, right);
+            #[cfg(test)]
+            joins::COPIED_ROWS.set(joins::COPIED_ROWS.get() + 1);
+            if compiled.is_none() {
+                let env = RowEnv {
+                    col_names: names,
+                    values: &joined,
+                    types,
+                    params,
+                    active_branch: &self.branch,
+                    outer: &outer,
+                };
+                for c in conditions {
+                    if self.eval_expr_full(c, &env, ctes)?.as_bool()? != Some(true) {
+                        return Ok(None);
+                    }
+                }
+            }
+            Ok(Some(joined))
+        }
     }
 
     fn all_true(
