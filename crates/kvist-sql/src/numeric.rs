@@ -14,6 +14,7 @@ use std::hash::{Hash, Hasher};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{SqlError, SqlResult};
+use crate::interrupt::count_work;
 use crate::types::strip_digit_groups;
 
 const NBASE: u32 = 10_000;
@@ -549,6 +550,7 @@ impl PgNumeric {
         let m = other.digits.len();
         let mut acc = vec![0u64; n + m];
         for (i, &da) in self.digits.iter().enumerate() {
+            count_work(m)?;
             let da = da as u64;
             for (j, &db) in other.digits.iter().enumerate() {
                 acc[i + j + 1] += da * (db as u64);
@@ -686,6 +688,7 @@ impl PgNumeric {
             let v0 = v[0] as u64;
             let v1 = v[1] as u64;
             for qi in 0..q_len {
+                count_work(dlen)?;
                 let u0 = u[qi] as u64;
                 let u1 = u[qi + 1] as u64;
                 let u2 = u[qi + 2] as u64;

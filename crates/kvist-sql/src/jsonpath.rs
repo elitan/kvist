@@ -810,7 +810,7 @@ impl<'a> Run<'a> {
             return Err(too_large());
         }
         if before / CHECK_EVERY != self.ops / CHECK_EVERY {
-            crate::trgm::check_interrupt()?;
+            crate::interrupt::check_running()?;
         }
         Ok(())
     }

@@ -1,6 +1,7 @@
 //! Window functions: `f(...) OVER (PARTITION BY ... ORDER BY ... ROWS BETWEEN ...)`.
 
 use super::select::Bindings;
+use super::sliding::Sliding;
 use super::*;
 use crate::ast::FrameExclusion;
 use crate::interval::PgInterval;
@@ -12,6 +13,9 @@ struct Partition<'a> {
     rows: &'a [usize],
     /// For each row, the range of rows that `ORDER BY` puts in the same place.
     peers: Vec<(usize, usize)>,
+    /// These ranges once each, and for each row, which one it is in. Only for `GROUPS`.
+    groups: Vec<(usize, usize)>,
+    group_of: Vec<usize>,
     /// For each row, the value of the first `ORDER BY` expression.
     keys: Vec<Value>,
 }
@@ -94,10 +98,17 @@ impl Session {
                     .unwrap_or(Ordering::Equal)
             };
             keyed.sort_by(|(a, _), (b, _)| compare(a, b));
+            let by_groups = spec.frame.as_ref().is_some_and(|f| f.by_groups);
             let mut peers = Vec::with_capacity(keyed.len());
+            let (mut groups, mut group_of) = (Vec::new(), Vec::new());
             for group in keyed.chunk_by(|(a, _), (b, _)| compare(a, b).is_eq()) {
                 let start = peers.len();
-                peers.resize(start + group.len(), (start, start + group.len()));
+                let range = (start, start + group.len());
+                peers.resize(range.1, range);
+                if by_groups {
+                    group_of.resize(range.1, groups.len());
+                    groups.push(range);
+                }
             }
             let (keys, sorted): (Vec<Value>, Vec<usize>) = (keyed.into_iter())
                 .map(|(keys, row)| (keys.into_iter().next().unwrap_or(Value::Null), row))
@@ -105,6 +116,8 @@ impl Session {
             let part = Partition {
                 rows: &sorted,
                 peers,
+                groups,
+                group_of,
                 keys,
             };
 
@@ -233,6 +246,9 @@ impl Session {
                 [value, ..] => state.update(&eval(value, row)?),
             }
         };
+        if let Some(frame) = Sliding::new(call, spec, &empty) {
+            return self.eval_sliding_aggregate((args, filter), part, spec, eval, frame, results);
+        }
         // Frames mostly grow at the end only, so go on from the state of the row before.
         let mut state = empty.clone();
         let mut covered = (0, 0);
@@ -258,6 +274,52 @@ impl Session {
                 }
                 covered = (start, end);
                 value = state.clone().finalize()?;
+            }
+            results[row] = value.clone();
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn eval_sliding_aggregate(
+        &self,
+        (args, filter): (&[Expr], &Option<Box<Expr>>),
+        part: &Partition<'_>,
+        spec: &WindowSpec,
+        eval: &dyn Fn(&Expr, usize) -> SqlResult<Value>,
+        mut frame: Sliding,
+        results: &mut [Value],
+    ) -> SqlResult<()> {
+        let value_of = |row: usize| -> SqlResult<Value> {
+            if let Some(f) = filter
+                && eval(f, row)?.as_bool()? != Some(true)
+            {
+                return Ok(Value::Null);
+            }
+            match args {
+                [] | [Expr::Wildcard] => Ok(Value::Int64(1)),
+                [value, ..] => eval(value, row),
+            }
+        };
+        let mut covered = (0, 0);
+        let mut value = frame.result()?;
+        for (pos, &row) in part.rows.iter().enumerate() {
+            self.interrupt.tick()?;
+            let (start, end) = part.frame(spec, pos, eval)?;
+            if (start, end) != covered {
+                if start < covered.0 || start >= covered.1 || end < covered.1 {
+                    frame.clear();
+                    covered = (start, start);
+                }
+                for _ in covered.0..start {
+                    frame.pop(&self.interrupt)?;
+                }
+                for &r in &part.rows[covered.1..end] {
+                    self.interrupt.tick()?;
+                    frame.push(value_of(r)?);
+                }
+                covered = (start, end);
+                value = frame.result()?;
             }
             results[row] = value.clone();
         }
@@ -328,20 +390,15 @@ impl Partition<'_> {
                 };
                 return Ok(target.min(n));
             }
-            // Go from group to group.
-            let mut group = peers;
-            for _ in 0..d {
-                let next = if following {
-                    group.1
-                } else {
-                    group.0.wrapping_sub(1)
-                };
-                let Some(peers) = self.peers.get(next) else {
-                    // The group before the first one ends at 0, the one after the last starts at n.
-                    return Ok(if following { n } else { 0 });
-                };
-                group = *peers;
-            }
+            let current = self.group_of[pos];
+            let group = match following {
+                true => current.checked_add(d),
+                false => current.checked_sub(d),
+            };
+            let Some(group) = group.and_then(|g| self.groups.get(g)) else {
+                // The group before the first one ends at 0, the one after the last starts at n.
+                return Ok(if following { n } else { 0 });
+            };
             Ok(if is_end { group.1 } else { group.0 })
         };
         let start = bound(&frame.start, false)?;

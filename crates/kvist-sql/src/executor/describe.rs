@@ -2074,6 +2074,18 @@ impl Session {
         columns.into_iter().map(|(_, t)| t).collect()
     }
 
+    /// `set_expr_types`, and whether the number of columns is right for sure.
+    pub(super) fn known_types(
+        &self,
+        body: &SetExpr,
+        ctes: &CteMap,
+    ) -> (Vec<Option<DataType>>, bool) {
+        let describer = Describer::new(self, Some(ctes));
+        let columns = describer.body(body, None);
+        let is_known = !describer.problems.take().unsure;
+        (columns.into_iter().map(|(_, t)| t).collect(), is_known)
+    }
+
     pub(super) fn select_columns(
         &self,
         items: &[SelectItem],

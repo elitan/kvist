@@ -1,9 +1,10 @@
 //! Subqueries in expressions: what they need from around them, and their results.
 
 use super::describe::Needs;
+use super::exists::Exists;
 use super::*;
-use crate::eval::{eval_binary, volatile_calls};
-use crate::vectorized::kinds;
+use crate::eval::{any_all_items, eval_any_all, eval_binary, volatile_calls};
+use crate::vectorized::{ARRAY, kinds};
 
 /// A subquery of the running statement.
 pub(super) struct Subquery {
@@ -21,10 +22,17 @@ pub(super) struct Subquery {
     scan_next: bool,
     /// Kept if it is the same for every row.
     result: Option<Arc<QueryResult>>,
+    /// For `= ANY (ARRAY(...)::type)`: one row for each item of the array, or `None` for NULL. This is
+    /// used in place of `result` then.
+    items: Option<Option<Arc<QueryResult>>>,
     /// The `kinds` of all values in the first column of `result`.
     kinds: Option<u32>,
     /// `result` as the list of `IN`, with keys that are floats or not.
     lists: [Option<Arc<InList>>; 2],
+    /// Only for the subquery of an `EXISTS`.
+    exists: Exists,
+    /// `EXISTS` runs this instead, which ends at the first row.
+    first_row: Option<Arc<Query>>,
 }
 
 /// How to run a subquery that has no result to reuse.
@@ -35,6 +43,8 @@ struct State {
     /// Without using outer values to find rows in indexes.
     scans: bool,
     wasted: u64,
+    /// See [`Exists::Runs`].
+    counts_runs: bool,
 }
 
 impl Subquery {
@@ -45,6 +55,7 @@ impl Subquery {
             chooses_rows: self.chooses_rows,
             scans: self.scan_next,
             wasted: self.wasted,
+            counts_runs: matches!(self.exists, Exists::Runs { .. }),
         };
         (state, self.result.clone())
     }
@@ -254,8 +265,11 @@ impl Session {
             wasted: 0,
             scan_next: false,
             result: None,
+            items: None,
             kinds: None,
             lists: Default::default(),
+            exists: Exists::default(),
+            first_row: None,
         };
         let state = new.state();
         self.subqueries.borrow_mut().insert(sq.id, new);
@@ -300,7 +314,7 @@ impl Session {
         let calls = volatile_calls();
         let before = self.index_use.replace(IndexUse {
             off_at: state.scans.then_some(env.outer.len() + 1),
-            counts: !state.reads_row && !state.scans,
+            counts: !state.reads_row && !state.scans || state.counts_runs,
             work: state.wasted,
             table_rows: 0,
         });
@@ -327,6 +341,8 @@ impl Session {
         let qr = Arc::new(res?);
         if let Some(entry) = entry {
             let innermost = rows.last();
+            let read = index_use.work.saturating_sub(state.wasted);
+            entry.exists.add_run(is_pure, read, index_use.table_rows);
             // Do not scan twice.
             entry.reads_row = state.scans || innermost.is_some_and(|r| r.was_read.get());
             entry.chooses_rows = innermost.is_some_and(|r| r.chose_rows.get());
@@ -387,6 +403,48 @@ impl Session {
         Ok(true)
     }
 
+    /// What is known about the subquery of an `EXISTS`. `None` if its result is known, or if it is
+    /// the same for every row.
+    pub(super) fn exists_state(&self, sq: &Query, ctes: &CteMap) -> SqlResult<Option<Exists>> {
+        let is_new = !self.subqueries.borrow().contains_key(&sq.id);
+        let (state, result) = self.subquery_state(sq, ctes)?;
+        if state.ignores_row || result.is_some() {
+            return Ok(None);
+        }
+        let mut subqueries = self.subqueries.borrow_mut();
+        let Some(entry) = subqueries.get_mut(&sq.id) else {
+            return Ok(None);
+        };
+        // Without the names, there is nothing to take apart.
+        if is_new && entry.needs.is_some() {
+            entry.exists = Exists::first();
+        }
+        Ok(Some(entry.exists.clone()))
+    }
+
+    /// The subquery of an `EXISTS` with a `LIMIT`, unless it has one.
+    pub(super) fn first_row_of(&self, sq: &Query) -> Option<Arc<Query>> {
+        // With `FOR UPDATE`, all rows are locked.
+        if sq.limit.is_some() || sq.locking.is_some() {
+            return None;
+        }
+        let mut subqueries = self.subqueries.borrow_mut();
+        let first_row = &mut subqueries.get_mut(&sq.id)?.first_row;
+        let query = first_row.get_or_insert_with(|| {
+            Arc::new(Query {
+                limit: Some(Expr::Literal(Value::Int64(1))),
+                ..sq.clone()
+            })
+        });
+        Some(Arc::clone(query))
+    }
+
+    pub(super) fn set_exists_state(&self, sq: &Query, state: Exists) {
+        if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
+            entry.exists = state;
+        }
+    }
+
     /// First column of a subquery's rows.
     pub(super) fn exec_array_subquery(
         &self,
@@ -402,6 +460,83 @@ impl Session {
         Value::array(qr.rows.iter().map(first).collect())
     }
 
+    /// `v = ANY (ARRAY(sq))`, or `v <> ALL (ARRAY(sq))` if `negated`.
+    #[inline(never)]
+    pub(super) fn eval_in_array(
+        &self,
+        v: Value,
+        negated: bool,
+        sq: &Query,
+        env: &RowEnv<'_>,
+        ctes: &CteMap,
+    ) -> SqlResult<Value> {
+        let qr = self.exec_subquery(sq, env, ctes)?;
+        check_columns(&qr, 1)?;
+        if self.kinds_of(sq, &qr) & ARRAY == 0 {
+            // The same as `IN` and `NOT IN`.
+            let found = self.find_in(&[v], sq, &qr)?;
+            return Ok(found.map_or(Value::Null, |found| Value::Bool(found != negated)));
+        }
+        // This compares with the items of these arrays, and copies them all.
+        self.interrupt.check()?;
+        let op = match negated {
+            true => BinaryOp::Neq,
+            false => BinaryOp::Eq,
+        };
+        let items = qr.rows.iter().map(|r| r[0].clone()).collect();
+        eval_any_all(op, negated, v, Value::array(items)?)
+    }
+
+    /// The same for an array that is made from the result of `sq` by casts, `right`.
+    #[inline(never)]
+    pub(super) fn eval_in_cast_array(
+        &self,
+        v: Value,
+        negated: bool,
+        (right, sq): (&Expr, &Query),
+        env: &RowEnv<'_>,
+        ctes: &CteMap,
+    ) -> SqlResult<Value> {
+        let known = |s: &Self| s.subqueries.borrow().get(&sq.id)?.items.clone();
+        let items = match known(self) {
+            Some(items) => items,
+            None => {
+                let list = self.eval_expr_full(right, env, ctes)?;
+                let op = match negated {
+                    true => BinaryOp::Neq,
+                    false => BinaryOp::Eq,
+                };
+                let mut subqueries = self.subqueries.borrow_mut();
+                let entry = (subqueries.get_mut(&sq.id)).filter(|s| s.result.is_some());
+                let (Some(entry), Value::Array(_) | Value::Null) = (entry, &list) else {
+                    drop(subqueries);
+                    return eval_any_all(op, negated, v, list);
+                };
+                let items = any_all_items(list, v.data_type())?.map(|items| {
+                    Arc::new(QueryResult {
+                        rows: items.into_iter().map(|item| vec![item]).collect(),
+                        ..QueryResult::empty("")
+                    })
+                });
+                entry.items.insert(items).clone()
+            }
+        };
+        let Some(items) = items else {
+            return Ok(Value::Null);
+        };
+        let found = self.find_in(&[v], sq, &items)?;
+        Ok(found.map_or(Value::Null, |found| Value::Bool(found != negated)))
+    }
+
+    /// The `kinds` of all values in the first column of `qr`, the result of `sq`.
+    fn kinds_of(&self, sq: &Query, qr: &QueryResult) -> u32 {
+        let all = || qr.rows.iter().fold(0, |all, r| all | kinds(&r[0]));
+        match self.subqueries.borrow_mut().get_mut(&sq.id) {
+            Some(entry) if entry.result.is_some() => *entry.kinds.get_or_insert_with(all),
+            _ => all(),
+        }
+    }
+
     /// `(a, b) IN (sq)`, with the values of `a` and `b` in `wanted`. `None` is SQL's NULL.
     pub(super) fn is_in_subquery(
         &self,
@@ -412,6 +547,11 @@ impl Session {
     ) -> SqlResult<Option<bool>> {
         let qr = self.exec_subquery(sq, env, ctes)?;
         check_columns(&qr, wanted.len())?;
+        self.find_in(wanted, sq, &qr)
+    }
+
+    /// `is_in_subquery` for the result `qr` of `sq`.
+    fn find_in(&self, wanted: &[Value], sq: &Query, qr: &QueryResult) -> SqlResult<Option<bool>> {
         if qr.rows.is_empty() {
             return Ok(Some(false));
         }
@@ -454,7 +594,8 @@ impl Session {
         let Some(entry) = subqueries.get_mut(&sq.id) else {
             return Ok(None);
         };
-        let Some(qr) = &entry.result else {
+        let items = entry.items.as_ref().and_then(Option::as_ref);
+        let Some(qr) = items.or(entry.result.as_ref()) else {
             return Ok(None);
         };
         let in_list = *(entry.kinds)
@@ -476,8 +617,12 @@ impl Session {
         for s in self.subqueries.borrow_mut().values_mut() {
             if s.needs.as_ref().is_none_or(|n| n.ctes.contains(&name)) {
                 s.result = None;
+                s.items = None;
                 s.kinds = None;
                 s.lists = Default::default();
+                if let Exists::Hashed(_) = s.exists {
+                    s.exists = Exists::first();
+                }
             }
         }
     }
@@ -516,6 +661,25 @@ mod tests {
             ("id IN (SELECT n + 1000 FROM a)", 2000),
             ("f IN (SELECT id + 1000 FROM a)", 2000),
             ("n NOT IN (SELECT f + 1000 FROM a)", 1000),
+            ("id = ANY (ARRAY(SELECT id + 1000 FROM a))", 2000),
+            ("id <> ALL (ARRAY(SELECT id + 1000 FROM a))", 1000),
+            ("id = ANY (ARRAY(SELECT id + 1000 FROM a)::INT[])", 2000),
+            (
+                "id <> ALL ((SELECT array_agg(id + 1000) FROM a)::INT[])",
+                1000,
+            ),
+            // No index has these.
+            ("EXISTS (SELECT 1 FROM a b WHERE b.n = a.n + 1000)", 2000),
+            (
+                "NOT EXISTS (SELECT 1 FROM a b WHERE b.n = a.n + 1000)",
+                1000,
+            ),
+            (
+                "a.id > 5 AND EXISTS (SELECT 1 FROM a b WHERE b.n = a.n + 1000 AND b.f = a.f + 1000)",
+                1995,
+            ),
+            // The first row is enough.
+            ("EXISTS (SELECT 1 FROM a b WHERE b.n <> a.n)", 3000),
             // This one is not hashed, so the counter works.
             ("(id, id) NOT IN (SELECT -id, id FROM a)", 3000),
         ] {
@@ -529,6 +693,84 @@ mod tests {
                 condition.starts_with('('),
                 "{sql}: {rows} rows"
             );
+        }
+    }
+
+    /// Without the outer row, these joins find millions of rows.
+    #[test]
+    fn exists_does_not_join_everything() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE a (id INT PRIMARY KEY);
+             INSERT INTO a SELECT generate_series(1, 20);
+             CREATE TABLE b (own INT, tag INT);
+             INSERT INTO b SELECT g, g % 2 FROM generate_series(1, 3000) g",
+        )
+        .unwrap();
+        for inner in [
+            "FROM b x, b y WHERE x.own = a.id AND y.own = a.id",
+            "FROM b x JOIN b y ON x.tag = y.tag WHERE x.own = a.id",
+            "FROM b x, b y WHERE x.own = a.id AND x.own + y.own > 0",
+            "FROM b x, LATERAL (SELECT 1 FROM b y WHERE y.tag = x.tag) z WHERE x.own = a.id",
+        ] {
+            let before = ticks();
+            let sql = format!("SELECT count(*) FROM a WHERE EXISTS (SELECT 1 {inner})");
+            let res = s.execute_sql(&sql).unwrap();
+            assert_eq!(res[0].rows[0][0], Value::Int64(20), "{sql}");
+            let rows = ticks().wrapping_sub(before);
+            assert!(rows < 700_000, "{sql}: {rows} rows");
+        }
+    }
+
+    /// No row of `a` asks for the rows of `b` that fail, whatever the error is.
+    #[test]
+    fn exists_does_not_fail_for_other_rows() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE a (id INT PRIMARY KEY);
+             INSERT INTO a SELECT generate_series(1, 40);
+             CREATE TABLE b (own INT);
+             INSERT INTO b SELECT generate_series(1, 60)",
+        )
+        .unwrap();
+        for (inner, want) in [
+            ("FROM b WHERE own = a.id AND 1 / (own - 50) < 1", 40),
+            (
+                "FROM b, generate_series(1, (own - 40) * 1000000000::BIGINT) g WHERE own = a.id",
+                0,
+            ),
+        ] {
+            let sql = format!("SELECT count(*) FROM a WHERE EXISTS (SELECT 1 {inner})");
+            let res = s.execute_sql(&sql).unwrap();
+            assert_eq!(res[0].rows[0][0], Value::Int64(want), "{sql}");
+        }
+    }
+
+    /// Reading all rows of a frame for each row would look at 4 million rows or more.
+    #[test]
+    fn frames_that_move_read_each_row_a_few_times() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE a (id INT PRIMARY KEY, n NUMERIC);
+             INSERT INTO a SELECT g, g / 4.0 FROM generate_series(1, 20000) g",
+        )
+        .unwrap();
+        for frame in [
+            "ROWS BETWEEN 200 PRECEDING AND CURRENT ROW",
+            "ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+            "ROWS BETWEEN 200 FOLLOWING AND UNBOUNDED FOLLOWING",
+            "RANGE BETWEEN 200 PRECEDING AND 200 FOLLOWING",
+            "GROUPS BETWEEN 5000 PRECEDING AND 5000 FOLLOWING",
+        ] {
+            for call in ["count(*)", "sum(id)", "avg(n)", "min(n)", "max(id)"] {
+                let before = ticks();
+                let sql = format!(
+                    "SELECT count(x) FROM (SELECT {call} OVER (ORDER BY id {frame}) x FROM a) t"
+                );
+                s.execute_sql(&sql).unwrap();
+                let rows = ticks().wrapping_sub(before);
+                assert!(rows < 200_000, "{sql}: {rows} rows");
+            }
         }
     }
 

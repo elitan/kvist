@@ -2,7 +2,7 @@
 //!
 //! Follows PostgreSQL's `trgm_op.c` step by step, so that the scores are the same to the last bit.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use crate::ast::{BinaryOp, Expr};
 use crate::error::{SqlError, SqlResult};
 use crate::eval::count_volatile_call;
 use crate::executor::for_each_child;
-use crate::interrupt::Interrupt;
+use crate::interrupt::{Interrupt, RunningGuard, check_running, use_on_this_thread};
 use crate::multimodal::TrigramSearch;
 use crate::types::{DataType, Value};
 
@@ -41,27 +41,25 @@ const DEFAULT_LIMITS: Limits = Limits {
 thread_local! {
     /// The limits in the settings of the session that runs a statement on this thread.
     static LIMITS: Cell<Limits> = const { Cell::new(DEFAULT_LIMITS) };
-    /// What stops that statement.
-    static INTERRUPT: RefCell<Option<Arc<Interrupt>>> = const { RefCell::new(None) };
 }
 
 /// Restores what the statement that ran before on this thread uses.
-pub(crate) struct SessionGuard(Limits, Option<Arc<Interrupt>>);
+pub(crate) struct SessionGuard {
+    limits: Limits,
+    _running: RunningGuard,
+}
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        LIMITS.set(self.0);
-        INTERRUPT.replace(self.1.take());
+        LIMITS.set(self.limits);
     }
 }
 
 pub(crate) fn use_session(limits: Limits, interrupt: Arc<Interrupt>) -> SessionGuard {
-    SessionGuard(LIMITS.replace(limits), INTERRUPT.replace(Some(interrupt)))
-}
-
-/// Fails if the statement has to stop.
-pub(crate) fn check_interrupt() -> SqlResult<()> {
-    INTERRUPT.with_borrow(|i| i.as_ref().map_or(Ok(()), |i| i.check()))
+    SessionGuard {
+        limits: LIMITS.replace(limits),
+        _running: use_on_this_thread(interrupt),
+    }
 }
 
 /// Does the result of an expression depend on the limits? Its types must be resolved.
@@ -372,7 +370,7 @@ pub fn word_similarity(needle: &str, text: &str, strict: bool) -> SqlResult<f32>
         work += last.len();
         if work >= CHECK_EVERY {
             work = 0;
-            check_interrupt()?;
+            check_running()?;
         }
         let mut score = share(common, needles.len(), last.len());
         // A part that starts later may be more similar. Only leaving out the last of a trigram

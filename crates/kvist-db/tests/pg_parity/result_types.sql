@@ -43,7 +43,7 @@ select v from oid_t union select t from oid_t
 select t from oid_t union select v from oid_t order by 1
 select v from oid_t union select 'x'
 select 'a' union select v from oid_t
-select m from oid_t union select 'sad'
+select m from oid_t union select 'sad' order by 1
 select 'ok' union select m from oid_t
 select null union all select m from oid_t
 select v from oid_t except select v from oid_u

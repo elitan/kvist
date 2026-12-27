@@ -1,0 +1,788 @@
+-- Frames whose start moves on: NULL, NaN, infinity, scales, ties, empty frames and partitions.
+# CREATE TABLE w (id int PRIMARY KEY, g int, o int, i int, b bigint, n numeric, f float8, iv interval, t text)
+CREATE TABLE
+# INSERT INTO w VALUES (1, 1, 1, 5, 9000000000000000000, 1.5, 1e16, '1 day', 'b'),
+  (2, 1, 1, NULL, 9000000000000000000, NULL, 1, NULL, 'a'),
+  (3, 1, 2, -7, -9000000000000000000, 'NaN', -1e16, '2 hours', NULL),
+  (4, 1, 2, 3, 1, 2.50, NULL, '1 mon', 'c'),
+  (5, 1, 4, 3, 2, -0.001, 'NaN', '-3 days', 'a'),
+  (6, 1, 7, NULL, NULL, 'Infinity', 3.3, NULL, 'B'),
+  (7, 2, 1, 1, 3, 1.0000, 'Infinity', '1 us', 'z'),
+  (8, 2, 1, 2, 4, '-Infinity', '-Infinity', '1 day', 'y'),
+  (9, 2, 1, 3, 5, 7, 0.1, '1 day', 'x'),
+  (10, 2, 3, 4, 6, 8.25, 0.2, NULL, 'x'),
+  (11, 2, NULL, 5, 7, 9.125, 0.3, '5 days', ''),
+  (12, 2, NULL, 6, 8, NULL, -0.1, '5 days', 'q')
+INSERT 0 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|1|1|5|5.0000000000000000|5|5|9000000000000000000|5|0|t
+ 2|2|1|5|5.0000000000000000|5|5|18000000000000000000|5|1|t
+ 3|3|2|-2|-1.00000000000000000000|-7|5|9000000000000000000|5|1|f
+ 4|3|2|-4|-2.0000000000000000|-7|3|1|3|1|f
+ 5|3|3|-1|-0.33333333333333333333|-7|3|-8999999999999999997|6|1|f
+ 6|3|2|6|3.0000000000000000|3|3|3|6|1|t
+ 7|3|2|4|2.0000000000000000|1|3|5|3|1|f
+ 8|3|2|3|1.5000000000000000|1|2|7|NULL|0|f
+ 9|3|3|6|2.0000000000000000|1|3|12|3|0|f
+ 10|3|3|9|3.0000000000000000|2|4|15|7|0|t
+ 11|3|3|12|4.0000000000000000|3|5|18|12|0|t
+ 12|3|3|15|5.0000000000000000|4|6|21|15|0|t
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc, sum(f) OVER w AS sf, avg(f) OVER w AS af FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc|sf|af
+ 1|1.5|1.50000000000000000000|1.5|1.5|1e+16|1e+16|1 day|1 day|b|5|1e+16|1e+16
+ 2|1.5|1.50000000000000000000|1.5|1.5|1|1e+16|1 day|1 day|a|5|1e+16|5e+15
+ 3|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 day 02:00:00|1 day|a|NaN|0|0
+ 4|NaN|NaN|2.50|NaN|-1e+16|1|1 mon 02:00:00|1 mon|a|NaN|-1e+16|-5e+15
+ 5|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -3 days +02:00:00|1 mon|a|NaN|NaN|NaN
+ 6|Infinity|Infinity|-0.001|Infinity|3.3|NaN|1 mon -3 days|1 mon|B|Infinity|NaN|NaN
+ 7|Infinity|Infinity|-0.001|Infinity|3.3|NaN|-3 days +00:00:00.000001|00:00:00.000001|B|Infinity|NaN|NaN
+ 8|NaN|NaN|-Infinity|Infinity|-Infinity|Infinity|1 day 00:00:00.000001|1 day|B|NaN|NaN|NaN
+ 9|-Infinity|-Infinity|-Infinity|7|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity|NaN|NaN
+ 10|-Infinity|-Infinity|-Infinity|8.25|-Infinity|0.2|2 days|1 day|x|-Infinity|-Infinity|-Infinity
+ 11|24.375|8.1250000000000000|7|9.125|0.1|0.3|6 days|5 days||12|0.6000000000000001|0.20000000000000004
+ 12|17.375|8.6875000000000000|8.25|9.125|-0.1|0.3|10 days|5 days||15|0.4|0.13333333333333333
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (PARTITION BY g ORDER BY o DESC, id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|3|3|1|0.33333333333333333333|-7|5|1|8|0|f
+ 2|3|2|8|4.0000000000000000|3|5|18000000000000000001|8|1|t
+ 3|3|2|-4|-2.0000000000000000|-7|3|-8999999999999999998|3|1|f
+ 4|3|3|-1|-0.33333333333333333333|-7|3|-8999999999999999997|6|1|f
+ 5|2|1|3|3.0000000000000000|3|3|2|3|1|t
+ 6|1|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 7|3|3|11|3.6666666666666667|1|6|17|10|0|f
+ 8|3|3|7|2.3333333333333333|1|4|13|4|0|f
+ 9|3|3|6|2.0000000000000000|1|3|12|3|0|f
+ 10|3|3|15|5.0000000000000000|4|6|21|15|0|t
+ 11|1|1|5|5.0000000000000000|5|5|7|5|0|t
+ 12|2|2|11|5.5000000000000000|5|6|15|11|0|t
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc, sum(f) OVER w AS sf, avg(f) OVER w AS af FROM w WINDOW w AS (PARTITION BY g ORDER BY o DESC, id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc|sf|af
+ 1|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 mon 1 day 02:00:00|1 mon|b|NaN|0|0
+ 2|4.00|2.0000000000000000|1.5|2.50|1|1e+16|1 mon 1 day|1 mon|a|8|1e+16|5e+15
+ 3|NaN|NaN|-0.001|NaN|-1e+16|NaN|-3 days +02:00:00|02:00:00|B|NaN|NaN|NaN
+ 4|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -3 days +02:00:00|1 mon|a|NaN|NaN|NaN
+ 5|Infinity|Infinity|-0.001|Infinity|3.3|NaN|-3 days|-3 days|B|Infinity|NaN|NaN
+ 6|Infinity|Infinity|Infinity|Infinity|3.3|3.3|NULL|NULL|B|Infinity|3.3|3.3
+ 7|9.2500|4.6250000000000000|1.0000|8.25|-0.1|Infinity|5 days 00:00:00.000001|5 days|q|11.0000|Infinity|Infinity
+ 8|-Infinity|-Infinity|-Infinity|8.25|-Infinity|Infinity|1 day 00:00:00.000001|1 day|x|-Infinity|NaN|NaN
+ 9|-Infinity|-Infinity|-Infinity|7|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity|NaN|NaN
+ 10|17.375|8.6875000000000000|8.25|9.125|-0.1|0.3|10 days|5 days||15|0.4|0.13333333333333333
+ 11|9.125|9.1250000000000000|9.125|9.125|0.3|0.3|5 days|5 days||5|0.3|0.3
+ 12|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11|0.19999999999999998|0.09999999999999999
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|2|1|5|5.0000000000000000|5|5|18000000000000000000|5|1|t
+ 2|3|2|-2|-1.00000000000000000000|-7|5|9000000000000000000|5|1|f
+ 3|3|2|-4|-2.0000000000000000|-7|3|1|3|1|f
+ 4|3|3|-1|-0.33333333333333333333|-7|3|-8999999999999999997|6|1|f
+ 5|3|2|6|3.0000000000000000|3|3|3|6|1|t
+ 6|3|2|4|2.0000000000000000|1|3|5|3|1|f
+ 7|3|2|3|1.5000000000000000|1|2|7|NULL|0|f
+ 8|3|3|6|2.0000000000000000|1|3|12|3|0|f
+ 9|3|3|9|3.0000000000000000|2|4|15|7|0|t
+ 10|3|3|12|4.0000000000000000|3|5|18|12|0|t
+ 11|3|3|15|5.0000000000000000|4|6|21|15|0|t
+ 12|2|2|11|5.5000000000000000|5|6|15|11|0|t
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc, sum(f) OVER w AS sf, avg(f) OVER w AS af FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc|sf|af
+ 1|1.5|1.50000000000000000000|1.5|1.5|1|1e+16|1 day|1 day|a|5|1e+16|5e+15
+ 2|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 day 02:00:00|1 day|a|NaN|0|0
+ 3|NaN|NaN|2.50|NaN|-1e+16|1|1 mon 02:00:00|1 mon|a|NaN|-1e+16|-5e+15
+ 4|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -3 days +02:00:00|1 mon|a|NaN|NaN|NaN
+ 5|Infinity|Infinity|-0.001|Infinity|3.3|NaN|1 mon -3 days|1 mon|B|Infinity|NaN|NaN
+ 6|Infinity|Infinity|-0.001|Infinity|3.3|NaN|-3 days +00:00:00.000001|00:00:00.000001|B|Infinity|NaN|NaN
+ 7|NaN|NaN|-Infinity|Infinity|-Infinity|Infinity|1 day 00:00:00.000001|1 day|B|NaN|NaN|NaN
+ 8|-Infinity|-Infinity|-Infinity|7|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity|NaN|NaN
+ 9|-Infinity|-Infinity|-Infinity|8.25|-Infinity|0.2|2 days|1 day|x|-Infinity|-Infinity|-Infinity
+ 10|24.375|8.1250000000000000|7|9.125|0.1|0.3|6 days|5 days||12|0.6000000000000001|0.20000000000000004
+ 11|17.375|8.6875000000000000|8.25|9.125|-0.1|0.3|10 days|5 days||15|0.4|0.13333333333333333
+ 12|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11|0.19999999999999998|0.09999999999999999
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (PARTITION BY g ORDER BY o DESC, id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|3|2|8|4.0000000000000000|3|5|18000000000000000001|8|1|t
+ 2|2|1|5|5.0000000000000000|5|5|18000000000000000000|5|1|t
+ 3|3|3|-1|-0.33333333333333333333|-7|3|-8999999999999999997|6|1|f
+ 4|3|3|1|0.33333333333333333333|-7|5|1|8|0|f
+ 5|3|2|-4|-2.0000000000000000|-7|3|-8999999999999999998|3|1|f
+ 6|2|1|3|3.0000000000000000|3|3|2|3|1|t
+ 7|3|3|7|2.3333333333333333|1|4|13|4|0|f
+ 8|3|3|6|2.0000000000000000|1|3|12|3|0|f
+ 9|2|2|5|2.5000000000000000|2|3|9|3|0|t
+ 10|3|3|11|3.6666666666666667|1|6|17|10|0|f
+ 11|2|2|11|5.5000000000000000|5|6|15|11|0|t
+ 12|3|3|15|5.0000000000000000|4|6|21|15|0|t
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc, sum(f) OVER w AS sf, avg(f) OVER w AS af FROM w WINDOW w AS (PARTITION BY g ORDER BY o DESC, id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc|sf|af
+ 1|4.00|2.0000000000000000|1.5|2.50|1|1e+16|1 mon 1 day|1 mon|a|8|1e+16|5e+15
+ 2|1.5|1.50000000000000000000|1.5|1.5|1|1e+16|1 day|1 day|a|5|1e+16|5e+15
+ 3|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -3 days +02:00:00|1 mon|a|NaN|NaN|NaN
+ 4|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 mon 1 day 02:00:00|1 mon|b|NaN|0|0
+ 5|NaN|NaN|-0.001|NaN|-1e+16|NaN|-3 days +02:00:00|02:00:00|B|NaN|NaN|NaN
+ 6|Infinity|Infinity|-0.001|Infinity|3.3|NaN|-3 days|-3 days|B|Infinity|NaN|NaN
+ 7|-Infinity|-Infinity|-Infinity|8.25|-Infinity|Infinity|1 day 00:00:00.000001|1 day|x|-Infinity|NaN|NaN
+ 8|-Infinity|-Infinity|-Infinity|7|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity|NaN|NaN
+ 9|-Infinity|-Infinity|-Infinity|7|-Infinity|0.1|2 days|1 day|x|-Infinity|-Infinity|-Infinity
+ 10|9.2500|4.6250000000000000|1.0000|8.25|-0.1|Infinity|5 days 00:00:00.000001|5 days|q|11.0000|Infinity|Infinity
+ 11|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11|0.19999999999999998|0.09999999999999999
+ 12|17.375|8.6875000000000000|8.25|9.125|-0.1|0.3|10 days|5 days||15|0.4|0.13333333333333333
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|12|10|25|2.5000000000000000|-7|6|9000000000000000036|29|2|f
+ 2|11|9|20|2.2222222222222222|-7|6|36|24|2|f
+ 3|10|9|20|2.2222222222222222|-7|6|-8999999999999999964|24|1|f
+ 4|9|8|27|3.3750000000000000|1|6|36|24|1|f
+ 5|8|7|24|3.4285714285714286|1|6|35|21|1|f
+ 6|7|6|21|3.5000000000000000|1|6|33|18|0|f
+ 7|6|6|21|3.5000000000000000|1|6|33|18|0|f
+ 8|5|5|20|4.0000000000000000|2|6|30|18|0|t
+ 9|4|4|18|4.5000000000000000|3|6|26|18|0|t
+ 10|3|3|15|5.0000000000000000|4|6|21|15|0|t
+ 11|2|2|11|5.5000000000000000|5|6|15|11|0|t
+ 12|1|1|6|6.0000000000000000|6|6|8|6|0|t
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc, sum(f) OVER w AS sf, avg(f) OVER w AS af FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc|sf|af
+ 1|NaN|NaN|-Infinity|NaN|-Infinity|NaN|1 mon 10 days 02:00:00.000001|1 mon||NaN|NaN|NaN
+ 2|NaN|NaN|-Infinity|NaN|-Infinity|NaN|1 mon 9 days 02:00:00.000001|1 mon||NaN|NaN|NaN
+ 3|NaN|NaN|-Infinity|NaN|-Infinity|NaN|1 mon 9 days 02:00:00.000001|1 mon||NaN|NaN|NaN
+ 4|NaN|NaN|-Infinity|Infinity|-Infinity|NaN|1 mon 9 days 00:00:00.000001|1 mon||NaN|NaN|NaN
+ 5|NaN|NaN|-Infinity|Infinity|-Infinity|NaN|9 days 00:00:00.000001|5 days||NaN|NaN|NaN
+ 6|NaN|NaN|-Infinity|Infinity|-Infinity|Infinity|12 days 00:00:00.000001|5 days||NaN|NaN|NaN
+ 7|-Infinity|-Infinity|-Infinity|9.125|-Infinity|Infinity|12 days 00:00:00.000001|5 days||-Infinity|NaN|NaN
+ 8|-Infinity|-Infinity|-Infinity|9.125|-Infinity|0.3|12 days|5 days||-Infinity|-Infinity|-Infinity
+ 9|24.375|8.1250000000000000|7|9.125|-0.1|0.3|11 days|5 days||18|0.5000000000000001|0.12500000000000003
+ 10|17.375|8.6875000000000000|8.25|9.125|-0.1|0.3|10 days|5 days||15|0.4|0.13333333333333333
+ 11|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11|0.19999999999999998|0.09999999999999999
+ 12|NULL|NULL|NULL|NULL|-0.1|-0.1|5 days|5 days|q|6|-0.1|-0.1
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (PARTITION BY g ORDER BY o DESC, id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|2|1|5|5.0000000000000000|5|5|18000000000000000000|5|1|t
+ 2|1|0|NULL|NULL|NULL|NULL|9000000000000000000|NULL|1|NULL
+ 3|4|3|1|0.33333333333333333333|-7|5|9000000000000000001|8|1|f
+ 4|3|2|8|4.0000000000000000|3|5|18000000000000000001|8|1|t
+ 5|5|4|4|1.00000000000000000000|-7|5|9000000000000000003|11|2|f
+ 6|6|4|4|1.00000000000000000000|-7|5|9000000000000000003|11|2|f
+ 7|3|3|6|2.0000000000000000|1|3|12|3|0|f
+ 8|2|2|5|2.5000000000000000|2|3|9|3|0|t
+ 9|1|1|3|3.0000000000000000|3|3|5|3|0|t
+ 10|4|4|10|2.5000000000000000|1|4|18|7|0|f
+ 11|6|6|21|3.5000000000000000|1|6|33|18|0|f
+ 12|5|5|16|3.2000000000000000|1|6|26|13|0|f
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc, sum(f) OVER w AS sf, avg(f) OVER w AS af FROM w WINDOW w AS (PARTITION BY g ORDER BY o DESC, id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc|sf|af
+ 1|1.5|1.50000000000000000000|1.5|1.5|1|1e+16|1 day|1 day|a|5|1e+16|5e+15
+ 2|NULL|NULL|NULL|NULL|1|1|NULL|NULL|a|NULL|1|1
+ 3|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 mon 1 day 02:00:00|1 mon|a|NaN|1|0.3333333333333333
+ 4|4.00|2.0000000000000000|1.5|2.50|1|1e+16|1 mon 1 day|1 mon|a|8|1e+16|5e+15
+ 5|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -2 days +02:00:00|1 mon|a|NaN|NaN|NaN
+ 6|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -2 days +02:00:00|1 mon|B|NaN|NaN|NaN
+ 7|-Infinity|-Infinity|-Infinity|7|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity|NaN|NaN
+ 8|-Infinity|-Infinity|-Infinity|7|-Infinity|0.1|2 days|1 day|x|-Infinity|-Infinity|-Infinity
+ 9|7|7.0000000000000000|7|7|0.1|0.1|1 day|1 day|x|3|0.1|0.1
+ 10|-Infinity|-Infinity|-Infinity|8.25|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity|NaN|NaN
+ 11|-Infinity|-Infinity|-Infinity|9.125|-Infinity|Infinity|12 days 00:00:00.000001|5 days||-Infinity|NaN|NaN
+ 12|-Infinity|-Infinity|-Infinity|8.25|-Infinity|Infinity|7 days 00:00:00.000001|5 days|q|-Infinity|NaN|NaN
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|10|9|20|2.2222222222222222|-7|6|-8999999999999999964|24|1|f
+ 2|9|8|27|3.3750000000000000|1|6|36|24|1|f
+ 3|8|7|24|3.4285714285714286|1|6|35|21|1|f
+ 4|7|6|21|3.5000000000000000|1|6|33|18|0|f
+ 5|6|6|21|3.5000000000000000|1|6|33|18|0|f
+ 6|5|5|20|4.0000000000000000|2|6|30|18|0|t
+ 7|4|4|18|4.5000000000000000|3|6|26|18|0|t
+ 8|3|3|15|5.0000000000000000|4|6|21|15|0|t
+ 9|2|2|11|5.5000000000000000|5|6|15|11|0|t
+ 10|1|1|6|6.0000000000000000|6|6|8|6|0|t
+ 11|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 12|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc, sum(f) OVER w AS sf, avg(f) OVER w AS af FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc|sf|af
+ 1|NaN|NaN|-Infinity|NaN|-Infinity|NaN|1 mon 9 days 02:00:00.000001|1 mon||NaN|NaN|NaN
+ 2|NaN|NaN|-Infinity|Infinity|-Infinity|NaN|1 mon 9 days 00:00:00.000001|1 mon||NaN|NaN|NaN
+ 3|NaN|NaN|-Infinity|Infinity|-Infinity|NaN|9 days 00:00:00.000001|5 days||NaN|NaN|NaN
+ 4|NaN|NaN|-Infinity|Infinity|-Infinity|Infinity|12 days 00:00:00.000001|5 days||NaN|NaN|NaN
+ 5|-Infinity|-Infinity|-Infinity|9.125|-Infinity|Infinity|12 days 00:00:00.000001|5 days||-Infinity|NaN|NaN
+ 6|-Infinity|-Infinity|-Infinity|9.125|-Infinity|0.3|12 days|5 days||-Infinity|-Infinity|-Infinity
+ 7|24.375|8.1250000000000000|7|9.125|-0.1|0.3|11 days|5 days||18|0.5000000000000001|0.12500000000000003
+ 8|17.375|8.6875000000000000|8.25|9.125|-0.1|0.3|10 days|5 days||15|0.4|0.13333333333333333
+ 9|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11|0.19999999999999998|0.09999999999999999
+ 10|NULL|NULL|NULL|NULL|-0.1|-0.1|5 days|5 days|q|6|-0.1|-0.1
+ 11|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+ 12|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (PARTITION BY g ORDER BY o DESC, id ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 2|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 3|2|1|5|5.0000000000000000|5|5|18000000000000000000|5|1|t
+ 4|1|0|NULL|NULL|NULL|NULL|9000000000000000000|NULL|1|NULL
+ 5|3|2|8|4.0000000000000000|3|5|18000000000000000001|8|1|t
+ 6|4|3|1|0.33333333333333333333|-7|5|9000000000000000001|8|1|f
+ 7|1|1|3|3.0000000000000000|3|3|5|3|0|t
+ 8|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 9|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 10|2|2|5|2.5000000000000000|2|3|9|3|0|t
+ 11|4|4|10|2.5000000000000000|1|4|18|7|0|f
+ 12|3|3|6|2.0000000000000000|1|3|12|3|0|f
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc, sum(f) OVER w AS sf, avg(f) OVER w AS af FROM w WINDOW w AS (PARTITION BY g ORDER BY o DESC, id ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc|sf|af
+ 1|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+ 2|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+ 3|1.5|1.50000000000000000000|1.5|1.5|1|1e+16|1 day|1 day|a|5|1e+16|5e+15
+ 4|NULL|NULL|NULL|NULL|1|1|NULL|NULL|a|NULL|1|1
+ 5|4.00|2.0000000000000000|1.5|2.50|1|1e+16|1 mon 1 day|1 mon|a|8|1e+16|5e+15
+ 6|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 mon 1 day 02:00:00|1 mon|a|NaN|1|0.3333333333333333
+ 7|7|7.0000000000000000|7|7|0.1|0.1|1 day|1 day|x|3|0.1|0.1
+ 8|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+ 9|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+ 10|-Infinity|-Infinity|-Infinity|7|-Infinity|0.1|2 days|1 day|x|-Infinity|-Infinity|-Infinity
+ 11|-Infinity|-Infinity|-Infinity|8.25|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity|NaN|NaN
+ 12|-Infinity|-Infinity|-Infinity|7|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity|NaN|NaN
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 2 PRECEDING) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 2|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 3|1|1|5|5.0000000000000000|5|5|9000000000000000000|5|0|t
+ 4|2|1|5|5.0000000000000000|5|5|18000000000000000000|5|1|t
+ 5|2|1|-7|-7.0000000000000000|-7|-7|0|NULL|1|f
+ 6|2|2|-4|-2.0000000000000000|-7|3|-8999999999999999999|3|0|f
+ 7|2|2|6|3.0000000000000000|3|3|3|6|1|t
+ 8|2|1|3|3.0000000000000000|3|3|2|3|1|t
+ 9|2|1|1|1.00000000000000000000|1|1|3|NULL|0|f
+ 10|2|2|3|1.5000000000000000|1|2|7|NULL|0|f
+ 11|2|2|5|2.5000000000000000|2|3|9|3|0|t
+ 12|2|2|7|3.5000000000000000|3|4|11|7|0|t
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc, sum(f) OVER w AS sf, avg(f) OVER w AS af FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 2 PRECEDING) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc|sf|af
+ 1|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+ 2|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+ 3|1.5|1.50000000000000000000|1.5|1.5|1e+16|1e+16|1 day|1 day|b|5|1e+16|1e+16
+ 4|1.5|1.50000000000000000000|1.5|1.5|1|1e+16|1 day|1 day|a|5|1e+16|5e+15
+ 5|NaN|NaN|NaN|NaN|-1e+16|1|02:00:00|02:00:00|a|NaN|-1e+16|-5e+15
+ 6|NaN|NaN|2.50|NaN|-1e+16|-1e+16|1 mon 02:00:00|1 mon|c|NaN|-1e+16|-1e+16
+ 7|2.499|1.24950000000000000000|-0.001|2.50|NaN|NaN|1 mon -3 days|1 mon|a|6|NaN|NaN
+ 8|Infinity|Infinity|-0.001|Infinity|3.3|NaN|-3 days|-3 days|B|Infinity|NaN|NaN
+ 9|Infinity|Infinity|1.0000|Infinity|3.3|Infinity|00:00:00.000001|00:00:00.000001|B|Infinity|Infinity|Infinity
+ 10|-Infinity|-Infinity|-Infinity|1.0000|-Infinity|Infinity|1 day 00:00:00.000001|1 day|y|-Infinity|NaN|NaN
+ 11|-Infinity|-Infinity|-Infinity|7|-Infinity|0.1|2 days|1 day|x|-Infinity|-Infinity|-Infinity
+ 12|15.25|7.6250000000000000|7|8.25|0.1|0.2|1 day|1 day|x|7|0.30000000000000004|0.15000000000000002
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (PARTITION BY g ORDER BY o DESC, id ROWS BETWEEN 3 PRECEDING AND 2 PRECEDING) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|2|2|-4|-2.0000000000000000|-7|3|-8999999999999999998|3|1|f
+ 2|2|2|-4|-2.0000000000000000|-7|3|-8999999999999999999|3|0|f
+ 3|1|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 4|2|1|3|3.0000000000000000|3|3|2|3|1|t
+ 5|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 6|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 7|2|2|11|5.5000000000000000|5|6|15|11|0|t
+ 8|2|2|10|5.0000000000000000|4|6|14|10|0|t
+ 9|2|2|5|2.5000000000000000|1|4|9|4|0|f
+ 10|1|1|5|5.0000000000000000|5|5|7|5|0|t
+ 11|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 12|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc, sum(f) OVER w AS sf, avg(f) OVER w AS af FROM w WINDOW w AS (PARTITION BY g ORDER BY o DESC, id ROWS BETWEEN 3 PRECEDING AND 2 PRECEDING) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc|sf|af
+ 1|NaN|NaN|-0.001|NaN|-1e+16|NaN|-3 days +02:00:00|02:00:00|a|NaN|NaN|NaN
+ 2|NaN|NaN|2.50|NaN|-1e+16|-1e+16|1 mon 02:00:00|1 mon|c|NaN|-1e+16|-1e+16
+ 3|Infinity|Infinity|Infinity|Infinity|3.3|3.3|NULL|NULL|B|Infinity|3.3|3.3
+ 4|Infinity|Infinity|-0.001|Infinity|3.3|NaN|-3 days|-3 days|B|Infinity|NaN|NaN
+ 5|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+ 6|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+ 7|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11|0.19999999999999998|0.09999999999999999
+ 8|8.25|8.2500000000000000|8.25|8.25|-0.1|0.2|5 days|5 days|q|10|0.1|0.05
+ 9|9.2500|4.6250000000000000|1.0000|8.25|0.2|Infinity|00:00:00.000001|00:00:00.000001|x|5.0000|Infinity|Infinity
+ 10|9.125|9.1250000000000000|9.125|9.125|0.3|0.3|5 days|5 days||5|0.3|0.3
+ 11|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+ 12|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|2|2|-4|-2.0000000000000000|-7|3|-8999999999999999999|3|0|f
+ 2|2|2|6|3.0000000000000000|3|3|3|6|1|t
+ 3|2|1|3|3.0000000000000000|3|3|2|3|1|t
+ 4|2|1|1|1.00000000000000000000|1|1|3|NULL|0|f
+ 5|2|2|3|1.5000000000000000|1|2|7|NULL|0|f
+ 6|2|2|5|2.5000000000000000|2|3|9|3|0|t
+ 7|2|2|7|3.5000000000000000|3|4|11|7|0|t
+ 8|2|2|9|4.5000000000000000|4|5|13|9|0|t
+ 9|2|2|11|5.5000000000000000|5|6|15|11|0|t
+ 10|1|1|6|6.0000000000000000|6|6|8|6|0|t
+ 11|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 12|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc, sum(f) OVER w AS sf, avg(f) OVER w AS af FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc|sf|af
+ 1|NaN|NaN|2.50|NaN|-1e+16|-1e+16|1 mon 02:00:00|1 mon|c|NaN|-1e+16|-1e+16
+ 2|2.499|1.24950000000000000000|-0.001|2.50|NaN|NaN|1 mon -3 days|1 mon|a|6|NaN|NaN
+ 3|Infinity|Infinity|-0.001|Infinity|3.3|NaN|-3 days|-3 days|B|Infinity|NaN|NaN
+ 4|Infinity|Infinity|1.0000|Infinity|3.3|Infinity|00:00:00.000001|00:00:00.000001|B|Infinity|Infinity|Infinity
+ 5|-Infinity|-Infinity|-Infinity|1.0000|-Infinity|Infinity|1 day 00:00:00.000001|1 day|y|-Infinity|NaN|NaN
+ 6|-Infinity|-Infinity|-Infinity|7|-Infinity|0.1|2 days|1 day|x|-Infinity|-Infinity|-Infinity
+ 7|15.25|7.6250000000000000|7|8.25|0.1|0.2|1 day|1 day|x|7|0.30000000000000004|0.15000000000000002
+ 8|17.375|8.6875000000000000|8.25|9.125|0.2|0.3|5 days|5 days||9|0.5|0.25
+ 9|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11|0.19999999999999998|0.09999999999999999
+ 10|NULL|NULL|NULL|NULL|-0.1|-0.1|5 days|5 days|q|6|-0.1|-0.1
+ 11|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+ 12|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (PARTITION BY g ORDER BY o DESC, id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 2|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 3|2|1|5|5.0000000000000000|5|5|18000000000000000000|5|1|t
+ 4|1|0|NULL|NULL|NULL|NULL|9000000000000000000|NULL|1|NULL
+ 5|2|2|8|4.0000000000000000|3|5|9000000000000000001|8|0|t
+ 6|2|2|-4|-2.0000000000000000|-7|3|-8999999999999999999|3|0|f
+ 7|1|1|3|3.0000000000000000|3|3|5|3|0|t
+ 8|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 9|0|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 10|2|2|5|2.5000000000000000|2|3|9|3|0|t
+ 11|2|2|5|2.5000000000000000|1|4|9|4|0|f
+ 12|2|2|3|1.5000000000000000|1|2|7|NULL|0|f
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc, sum(f) OVER w AS sf, avg(f) OVER w AS af FROM w WINDOW w AS (PARTITION BY g ORDER BY o DESC, id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc|sf|af
+ 1|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+ 2|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+ 3|1.5|1.50000000000000000000|1.5|1.5|1|1e+16|1 day|1 day|a|5|1e+16|5e+15
+ 4|NULL|NULL|NULL|NULL|1|1|NULL|NULL|a|NULL|1|1
+ 5|4.00|2.0000000000000000|1.5|2.50|1e+16|1e+16|1 mon 1 day|1 mon|b|8|1e+16|1e+16
+ 6|NaN|NaN|2.50|NaN|-1e+16|-1e+16|1 mon 02:00:00|1 mon|c|NaN|-1e+16|-1e+16
+ 7|7|7.0000000000000000|7|7|0.1|0.1|1 day|1 day|x|3|0.1|0.1
+ 8|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+ 9|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+ 10|-Infinity|-Infinity|-Infinity|7|-Infinity|0.1|2 days|1 day|x|-Infinity|-Infinity|-Infinity
+ 11|9.2500|4.6250000000000000|1.0000|8.25|0.2|Infinity|00:00:00.000001|00:00:00.000001|x|5.0000|Infinity|Infinity
+ 12|-Infinity|-Infinity|-Infinity|1.0000|-Infinity|Infinity|1 day 00:00:00.000001|1 day|y|-Infinity|NaN|NaN
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN 100 PRECEDING AND CURRENT ROW) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|1|1|5|5.0000000000000000|5|5|9000000000000000000|5|0|t
+ 2|2|1|5|5.0000000000000000|5|5|18000000000000000000|5|1|t
+ 3|3|2|-2|-1.00000000000000000000|-7|5|9000000000000000000|5|1|f
+ 4|4|3|1|0.33333333333333333333|-7|5|9000000000000000001|8|1|f
+ 5|5|4|4|1.00000000000000000000|-7|5|9000000000000000003|11|2|f
+ 6|6|4|4|1.00000000000000000000|-7|5|9000000000000000003|11|2|f
+ 7|7|5|5|1.00000000000000000000|-7|5|9000000000000000006|11|2|f
+ 8|8|6|7|1.1666666666666667|-7|5|9000000000000000010|11|2|f
+ 9|9|7|10|1.4285714285714286|-7|5|9000000000000000015|14|2|f
+ 10|10|8|14|1.7500000000000000|-7|5|9000000000000000021|18|2|f
+ 11|11|9|19|2.1111111111111111|-7|5|9000000000000000028|23|2|f
+ 12|12|10|25|2.5000000000000000|-7|6|9000000000000000036|29|2|f
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc, sum(f) OVER w AS sf, avg(f) OVER w AS af FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN 100 PRECEDING AND CURRENT ROW) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc|sf|af
+ 1|1.5|1.50000000000000000000|1.5|1.5|1e+16|1e+16|1 day|1 day|b|5|1e+16|1e+16
+ 2|1.5|1.50000000000000000000|1.5|1.5|1|1e+16|1 day|1 day|a|5|1e+16|5e+15
+ 3|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 day 02:00:00|1 day|a|NaN|0|0
+ 4|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 mon 1 day 02:00:00|1 mon|a|NaN|0|0
+ 5|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -2 days +02:00:00|1 mon|a|NaN|NaN|NaN
+ 6|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -2 days +02:00:00|1 mon|B|NaN|NaN|NaN
+ 7|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -2 days +02:00:00.000001|1 mon|B|NaN|NaN|NaN
+ 8|NaN|NaN|-Infinity|NaN|-Infinity|NaN|1 mon -1 days +02:00:00.000001|1 mon|B|NaN|NaN|NaN
+ 9|NaN|NaN|-Infinity|NaN|-Infinity|NaN|1 mon 02:00:00.000001|1 mon|B|NaN|NaN|NaN
+ 10|NaN|NaN|-Infinity|NaN|-Infinity|NaN|1 mon 02:00:00.000001|1 mon|B|NaN|NaN|NaN
+ 11|NaN|NaN|-Infinity|NaN|-Infinity|NaN|1 mon 5 days 02:00:00.000001|1 mon||NaN|NaN|NaN
+ 12|NaN|NaN|-Infinity|NaN|-Infinity|NaN|1 mon 10 days 02:00:00.000001|1 mon||NaN|NaN|NaN
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (PARTITION BY g ORDER BY o DESC, id ROWS BETWEEN 100 PRECEDING AND CURRENT ROW) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|5|4|4|1.00000000000000000000|-7|5|3|11|1|f
+ 2|6|4|4|1.00000000000000000000|-7|5|9000000000000000003|11|2|f
+ 3|3|2|-4|-2.0000000000000000|-7|3|-8999999999999999998|3|1|f
+ 4|4|3|-1|-0.33333333333333333333|-7|3|-8999999999999999997|6|1|f
+ 5|2|1|3|3.0000000000000000|3|3|2|3|1|t
+ 6|1|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 7|4|4|16|4.0000000000000000|1|6|24|15|0|f
+ 8|5|5|18|3.6000000000000000|1|6|28|15|0|f
+ 9|6|6|21|3.5000000000000000|1|6|33|18|0|f
+ 10|3|3|15|5.0000000000000000|4|6|21|15|0|t
+ 11|1|1|5|5.0000000000000000|5|5|7|5|0|t
+ 12|2|2|11|5.5000000000000000|5|6|15|11|0|t
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc, sum(f) OVER w AS sf, avg(f) OVER w AS af FROM w WINDOW w AS (PARTITION BY g ORDER BY o DESC, id ROWS BETWEEN 100 PRECEDING AND CURRENT ROW) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc|sf|af
+ 1|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -2 days +02:00:00|1 mon|B|NaN|NaN|NaN
+ 2|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -2 days +02:00:00|1 mon|B|NaN|NaN|NaN
+ 3|NaN|NaN|-0.001|NaN|-1e+16|NaN|-3 days +02:00:00|02:00:00|B|NaN|NaN|NaN
+ 4|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -3 days +02:00:00|1 mon|B|NaN|NaN|NaN
+ 5|Infinity|Infinity|-0.001|Infinity|3.3|NaN|-3 days|-3 days|B|Infinity|NaN|NaN
+ 6|Infinity|Infinity|Infinity|Infinity|3.3|3.3|NULL|NULL|B|Infinity|3.3|3.3
+ 7|18.3750|6.1250000000000000|1.0000|9.125|-0.1|Infinity|10 days 00:00:00.000001|5 days||16.0000|Infinity|Infinity
+ 8|-Infinity|-Infinity|-Infinity|9.125|-Infinity|Infinity|11 days 00:00:00.000001|5 days||-Infinity|NaN|NaN
+ 9|-Infinity|-Infinity|-Infinity|9.125|-Infinity|Infinity|12 days 00:00:00.000001|5 days||-Infinity|NaN|NaN
+ 10|17.375|8.6875000000000000|8.25|9.125|-0.1|0.3|10 days|5 days||15|0.4|0.13333333333333333
+ 11|9.125|9.1250000000000000|9.125|9.125|0.3|0.3|5 days|5 days||5|0.3|0.3
+ 12|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11|0.19999999999999998|0.09999999999999999
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (ORDER BY o RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|7|6|7|1.1666666666666667|-7|5|9000000000000000013|11|1|f
+ 2|7|6|7|1.1666666666666667|-7|5|9000000000000000013|11|1|f
+ 3|8|7|11|1.5714285714285714|-7|5|9000000000000000019|15|1|f
+ 4|8|7|11|1.5714285714285714|-7|5|9000000000000000019|15|1|f
+ 5|2|2|7|3.5000000000000000|3|4|8|7|1|t
+ 6|1|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 7|7|6|7|1.1666666666666667|-7|5|9000000000000000013|11|1|f
+ 8|7|6|7|1.1666666666666667|-7|5|9000000000000000013|11|1|f
+ 9|7|6|7|1.1666666666666667|-7|5|9000000000000000013|11|1|f
+ 10|4|4|3|0.75000000000000000000|-7|4|-8999999999999999991|10|1|f
+ 11|2|2|11|5.5000000000000000|5|6|15|11|0|t
+ 12|2|2|11|5.5000000000000000|5|6|15|11|0|t
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc FROM w WINDOW w AS (ORDER BY o RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc
+ 1|NaN|NaN|-Infinity|NaN|-Infinity|Infinity|1 mon 3 days 02:00:00.000001|1 mon|a|NaN
+ 2|NaN|NaN|-Infinity|NaN|-Infinity|Infinity|1 mon 3 days 02:00:00.000001|1 mon|a|NaN
+ 3|NaN|NaN|-Infinity|NaN|-Infinity|Infinity|1 mon 3 days 02:00:00.000001|1 mon|a|NaN
+ 4|NaN|NaN|-Infinity|NaN|-Infinity|Infinity|1 mon 3 days 02:00:00.000001|1 mon|a|NaN
+ 5|8.249|4.1245000000000000|-0.001|8.25|0.2|NaN|-3 days|-3 days|a|7
+ 6|Infinity|Infinity|Infinity|Infinity|3.3|3.3|NULL|NULL|B|Infinity
+ 7|NaN|NaN|-Infinity|NaN|-Infinity|Infinity|1 mon 3 days 02:00:00.000001|1 mon|a|NaN
+ 8|NaN|NaN|-Infinity|NaN|-Infinity|Infinity|1 mon 3 days 02:00:00.000001|1 mon|a|NaN
+ 9|NaN|NaN|-Infinity|NaN|-Infinity|Infinity|1 mon 3 days 02:00:00.000001|1 mon|a|NaN
+ 10|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -3 days +02:00:00|1 mon|a|NaN
+ 11|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11
+ 12|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (PARTITION BY g ORDER BY o RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|4|3|1|0.33333333333333333333|-7|5|9000000000000000001|8|1|f
+ 2|4|3|1|0.33333333333333333333|-7|5|9000000000000000001|8|1|f
+ 3|4|3|1|0.33333333333333333333|-7|5|9000000000000000001|8|1|f
+ 4|4|3|1|0.33333333333333333333|-7|5|9000000000000000001|8|1|f
+ 5|1|1|3|3.0000000000000000|3|3|2|3|1|t
+ 6|1|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 7|3|3|6|2.0000000000000000|1|3|12|3|0|f
+ 8|3|3|6|2.0000000000000000|1|3|12|3|0|f
+ 9|3|3|6|2.0000000000000000|1|3|12|3|0|f
+ 10|1|1|4|4.0000000000000000|4|4|6|4|0|t
+ 11|2|2|11|5.5000000000000000|5|6|15|11|0|t
+ 12|2|2|11|5.5000000000000000|5|6|15|11|0|t
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc FROM w WINDOW w AS (PARTITION BY g ORDER BY o RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc
+ 1|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 mon 1 day 02:00:00|1 mon|a|NaN
+ 2|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 mon 1 day 02:00:00|1 mon|a|NaN
+ 3|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 mon 1 day 02:00:00|1 mon|a|NaN
+ 4|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 mon 1 day 02:00:00|1 mon|a|NaN
+ 5|-0.001|-0.00100000000000000000|-0.001|-0.001|NaN|NaN|-3 days|-3 days|a|3
+ 6|Infinity|Infinity|Infinity|Infinity|3.3|3.3|NULL|NULL|B|Infinity
+ 7|-Infinity|-Infinity|-Infinity|7|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity
+ 8|-Infinity|-Infinity|-Infinity|7|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity
+ 9|-Infinity|-Infinity|-Infinity|7|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity
+ 10|8.25|8.2500000000000000|8.25|8.25|0.2|0.2|NULL|NULL|x|4
+ 11|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11
+ 12|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (ORDER BY o RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|12|10|25|2.5000000000000000|-7|6|9000000000000000036|29|2|f
+ 2|12|10|25|2.5000000000000000|-7|6|9000000000000000036|29|2|f
+ 3|7|6|14|2.3333333333333333|-7|6|-8999999999999999976|21|1|f
+ 4|7|6|14|2.3333333333333333|-7|6|-8999999999999999976|21|1|f
+ 5|4|3|14|4.6666666666666667|3|6|17|14|1|t
+ 6|3|2|11|5.5000000000000000|5|6|15|11|0|t
+ 7|12|10|25|2.5000000000000000|-7|6|9000000000000000036|29|2|f
+ 8|12|10|25|2.5000000000000000|-7|6|9000000000000000036|29|2|f
+ 9|12|10|25|2.5000000000000000|-7|6|9000000000000000036|29|2|f
+ 10|5|4|18|4.5000000000000000|3|6|23|18|1|t
+ 11|2|2|11|5.5000000000000000|5|6|15|11|0|t
+ 12|2|2|11|5.5000000000000000|5|6|15|11|0|t
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc FROM w WINDOW w AS (ORDER BY o RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc
+ 1|NaN|NaN|-Infinity|NaN|-Infinity|NaN|1 mon 10 days 02:00:00.000001|1 mon||NaN
+ 2|NaN|NaN|-Infinity|NaN|-Infinity|NaN|1 mon 10 days 02:00:00.000001|1 mon||NaN
+ 3|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon 7 days 02:00:00|1 mon||NaN
+ 4|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon 7 days 02:00:00|1 mon||NaN
+ 5|Infinity|Infinity|-0.001|Infinity|-0.1|NaN|7 days|5 days||Infinity
+ 6|Infinity|Infinity|9.125|Infinity|-0.1|3.3|10 days|5 days||Infinity
+ 7|NaN|NaN|-Infinity|NaN|-Infinity|NaN|1 mon 10 days 02:00:00.000001|1 mon||NaN
+ 8|NaN|NaN|-Infinity|NaN|-Infinity|NaN|1 mon 10 days 02:00:00.000001|1 mon||NaN
+ 9|NaN|NaN|-Infinity|NaN|-Infinity|NaN|1 mon 10 days 02:00:00.000001|1 mon||NaN
+ 10|Infinity|Infinity|-0.001|Infinity|-0.1|NaN|7 days|5 days||Infinity
+ 11|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11
+ 12|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (PARTITION BY g ORDER BY o RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|6|4|4|1.00000000000000000000|-7|5|9000000000000000003|11|2|f
+ 2|6|4|4|1.00000000000000000000|-7|5|9000000000000000003|11|2|f
+ 3|4|3|-1|-0.33333333333333333333|-7|3|-8999999999999999997|6|1|f
+ 4|4|3|-1|-0.33333333333333333333|-7|3|-8999999999999999997|6|1|f
+ 5|2|1|3|3.0000000000000000|3|3|2|3|1|t
+ 6|1|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 7|6|6|21|3.5000000000000000|1|6|33|18|0|f
+ 8|6|6|21|3.5000000000000000|1|6|33|18|0|f
+ 9|6|6|21|3.5000000000000000|1|6|33|18|0|f
+ 10|3|3|15|5.0000000000000000|4|6|21|15|0|t
+ 11|2|2|11|5.5000000000000000|5|6|15|11|0|t
+ 12|2|2|11|5.5000000000000000|5|6|15|11|0|t
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc FROM w WINDOW w AS (PARTITION BY g ORDER BY o RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc
+ 1|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -2 days +02:00:00|1 mon|B|NaN
+ 2|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -2 days +02:00:00|1 mon|B|NaN
+ 3|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -3 days +02:00:00|1 mon|B|NaN
+ 4|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -3 days +02:00:00|1 mon|B|NaN
+ 5|Infinity|Infinity|-0.001|Infinity|3.3|NaN|-3 days|-3 days|B|Infinity
+ 6|Infinity|Infinity|Infinity|Infinity|3.3|3.3|NULL|NULL|B|Infinity
+ 7|-Infinity|-Infinity|-Infinity|9.125|-Infinity|Infinity|12 days 00:00:00.000001|5 days||-Infinity
+ 8|-Infinity|-Infinity|-Infinity|9.125|-Infinity|Infinity|12 days 00:00:00.000001|5 days||-Infinity
+ 9|-Infinity|-Infinity|-Infinity|9.125|-Infinity|Infinity|12 days 00:00:00.000001|5 days||-Infinity
+ 10|17.375|8.6875000000000000|8.25|9.125|-0.1|0.3|10 days|5 days||15
+ 11|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11
+ 12|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (ORDER BY o GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|5|4|11|2.7500000000000000|1|5|18000000000000000012|8|1|f
+ 2|5|4|11|2.7500000000000000|1|5|18000000000000000012|8|1|f
+ 3|7|6|7|1.1666666666666667|-7|5|9000000000000000013|11|1|f
+ 4|7|6|7|1.1666666666666667|-7|5|9000000000000000013|11|1|f
+ 5|2|2|7|3.5000000000000000|3|4|8|7|1|t
+ 6|2|1|3|3.0000000000000000|3|3|2|3|1|t
+ 7|5|4|11|2.7500000000000000|1|5|18000000000000000012|8|1|f
+ 8|5|4|11|2.7500000000000000|1|5|18000000000000000012|8|1|f
+ 9|5|4|11|2.7500000000000000|1|5|18000000000000000012|8|1|f
+ 10|3|3|0|0.00000000000000000000|-7|4|-8999999999999999993|7|0|f
+ 11|3|2|11|5.5000000000000000|5|6|15|11|0|t
+ 12|3|2|11|5.5000000000000000|5|6|15|11|0|t
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc FROM w WINDOW w AS (ORDER BY o GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc
+ 1|-Infinity|-Infinity|-Infinity|7|-Infinity|Infinity|3 days 00:00:00.000001|1 day|a|-Infinity
+ 2|-Infinity|-Infinity|-Infinity|7|-Infinity|Infinity|3 days 00:00:00.000001|1 day|a|-Infinity
+ 3|NaN|NaN|-Infinity|NaN|-Infinity|Infinity|1 mon 3 days 02:00:00.000001|1 mon|a|NaN
+ 4|NaN|NaN|-Infinity|NaN|-Infinity|Infinity|1 mon 3 days 02:00:00.000001|1 mon|a|NaN
+ 5|8.249|4.1245000000000000|-0.001|8.25|0.2|NaN|-3 days|-3 days|a|7
+ 6|Infinity|Infinity|-0.001|Infinity|3.3|NaN|-3 days|-3 days|B|Infinity
+ 7|-Infinity|-Infinity|-Infinity|7|-Infinity|Infinity|3 days 00:00:00.000001|1 day|a|-Infinity
+ 8|-Infinity|-Infinity|-Infinity|7|-Infinity|Infinity|3 days 00:00:00.000001|1 day|a|-Infinity
+ 9|-Infinity|-Infinity|-Infinity|7|-Infinity|Infinity|3 days 00:00:00.000001|1 day|a|-Infinity
+ 10|NaN|NaN|2.50|NaN|-1e+16|0.2|1 mon 02:00:00|1 mon|c|NaN
+ 11|Infinity|Infinity|9.125|Infinity|-0.1|3.3|10 days|5 days||Infinity
+ 12|Infinity|Infinity|9.125|Infinity|-0.1|3.3|10 days|5 days||Infinity
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (PARTITION BY g ORDER BY o GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|2|1|5|5.0000000000000000|5|5|18000000000000000000|5|1|t
+ 2|2|1|5|5.0000000000000000|5|5|18000000000000000000|5|1|t
+ 3|4|3|1|0.33333333333333333333|-7|5|9000000000000000001|8|1|f
+ 4|4|3|1|0.33333333333333333333|-7|5|9000000000000000001|8|1|f
+ 5|3|3|-1|-0.33333333333333333333|-7|3|-8999999999999999997|6|1|f
+ 6|2|1|3|3.0000000000000000|3|3|2|3|1|t
+ 7|3|3|6|2.0000000000000000|1|3|12|3|0|f
+ 8|3|3|6|2.0000000000000000|1|3|12|3|0|f
+ 9|3|3|6|2.0000000000000000|1|3|12|3|0|f
+ 10|4|4|10|2.5000000000000000|1|4|18|7|0|f
+ 11|3|3|15|5.0000000000000000|4|6|21|15|0|t
+ 12|3|3|15|5.0000000000000000|4|6|21|15|0|t
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc FROM w WINDOW w AS (PARTITION BY g ORDER BY o GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc
+ 1|1.5|1.50000000000000000000|1.5|1.5|1|1e+16|1 day|1 day|a|5
+ 2|1.5|1.50000000000000000000|1.5|1.5|1|1e+16|1 day|1 day|a|5
+ 3|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 mon 1 day 02:00:00|1 mon|a|NaN
+ 4|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 mon 1 day 02:00:00|1 mon|a|NaN
+ 5|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -3 days +02:00:00|1 mon|a|NaN
+ 6|Infinity|Infinity|-0.001|Infinity|3.3|NaN|-3 days|-3 days|B|Infinity
+ 7|-Infinity|-Infinity|-Infinity|7|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity
+ 8|-Infinity|-Infinity|-Infinity|7|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity
+ 9|-Infinity|-Infinity|-Infinity|7|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity
+ 10|-Infinity|-Infinity|-Infinity|8.25|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity
+ 11|17.375|8.6875000000000000|8.25|9.125|-0.1|0.3|10 days|5 days||15
+ 12|17.375|8.6875000000000000|8.25|9.125|-0.1|0.3|10 days|5 days||15
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (ORDER BY o GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|7|6|7|1.1666666666666667|-7|5|9000000000000000013|11|1|f
+ 2|7|6|7|1.1666666666666667|-7|5|9000000000000000013|11|1|f
+ 3|3|3|0|0.00000000000000000000|-7|4|-8999999999999999993|7|0|f
+ 4|3|3|0|0.00000000000000000000|-7|4|-8999999999999999993|7|0|f
+ 5|2|1|3|3.0000000000000000|3|3|2|3|1|t
+ 6|3|2|11|5.5000000000000000|5|6|15|11|0|t
+ 7|7|6|7|1.1666666666666667|-7|5|9000000000000000013|11|1|f
+ 8|7|6|7|1.1666666666666667|-7|5|9000000000000000013|11|1|f
+ 9|7|6|7|1.1666666666666667|-7|5|9000000000000000013|11|1|f
+ 10|2|2|7|3.5000000000000000|3|4|8|7|1|t
+ 11|2|2|11|5.5000000000000000|5|6|15|11|0|t
+ 12|2|2|11|5.5000000000000000|5|6|15|11|0|t
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc FROM w WINDOW w AS (ORDER BY o GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc
+ 1|NaN|NaN|-Infinity|NaN|-Infinity|Infinity|1 mon 3 days 02:00:00.000001|1 mon|a|NaN
+ 2|NaN|NaN|-Infinity|NaN|-Infinity|Infinity|1 mon 3 days 02:00:00.000001|1 mon|a|NaN
+ 3|NaN|NaN|2.50|NaN|-1e+16|0.2|1 mon 02:00:00|1 mon|c|NaN
+ 4|NaN|NaN|2.50|NaN|-1e+16|0.2|1 mon 02:00:00|1 mon|c|NaN
+ 5|Infinity|Infinity|-0.001|Infinity|3.3|NaN|-3 days|-3 days|B|Infinity
+ 6|Infinity|Infinity|9.125|Infinity|-0.1|3.3|10 days|5 days||Infinity
+ 7|NaN|NaN|-Infinity|NaN|-Infinity|Infinity|1 mon 3 days 02:00:00.000001|1 mon|a|NaN
+ 8|NaN|NaN|-Infinity|NaN|-Infinity|Infinity|1 mon 3 days 02:00:00.000001|1 mon|a|NaN
+ 9|NaN|NaN|-Infinity|NaN|-Infinity|Infinity|1 mon 3 days 02:00:00.000001|1 mon|a|NaN
+ 10|8.249|4.1245000000000000|-0.001|8.25|0.2|NaN|-3 days|-3 days|a|7
+ 11|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11
+ 12|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (PARTITION BY g ORDER BY o GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|4|3|1|0.33333333333333333333|-7|5|9000000000000000001|8|1|f
+ 2|4|3|1|0.33333333333333333333|-7|5|9000000000000000001|8|1|f
+ 3|3|3|-1|-0.33333333333333333333|-7|3|-8999999999999999997|6|1|f
+ 4|3|3|-1|-0.33333333333333333333|-7|3|-8999999999999999997|6|1|f
+ 5|2|1|3|3.0000000000000000|3|3|2|3|1|t
+ 6|1|0|NULL|NULL|NULL|NULL|NULL|NULL|0|NULL
+ 7|4|4|10|2.5000000000000000|1|4|18|7|0|f
+ 8|4|4|10|2.5000000000000000|1|4|18|7|0|f
+ 9|4|4|10|2.5000000000000000|1|4|18|7|0|f
+ 10|3|3|15|5.0000000000000000|4|6|21|15|0|t
+ 11|2|2|11|5.5000000000000000|5|6|15|11|0|t
+ 12|2|2|11|5.5000000000000000|5|6|15|11|0|t
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc FROM w WINDOW w AS (PARTITION BY g ORDER BY o GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc
+ 1|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 mon 1 day 02:00:00|1 mon|a|NaN
+ 2|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 mon 1 day 02:00:00|1 mon|a|NaN
+ 3|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -3 days +02:00:00|1 mon|a|NaN
+ 4|NaN|NaN|-0.001|NaN|-1e+16|NaN|1 mon -3 days +02:00:00|1 mon|a|NaN
+ 5|Infinity|Infinity|-0.001|Infinity|3.3|NaN|-3 days|-3 days|B|Infinity
+ 6|Infinity|Infinity|Infinity|Infinity|3.3|3.3|NULL|NULL|B|Infinity
+ 7|-Infinity|-Infinity|-Infinity|8.25|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity
+ 8|-Infinity|-Infinity|-Infinity|8.25|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity
+ 9|-Infinity|-Infinity|-Infinity|8.25|-Infinity|Infinity|2 days 00:00:00.000001|1 day|x|-Infinity
+ 10|17.375|8.6875000000000000|8.25|9.125|-0.1|0.3|10 days|5 days||15
+ 11|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11
+ 12|9.125|9.1250000000000000|9.125|9.125|-0.1|0.3|10 days|5 days||11
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|1|0|NULL|NULL|NULL|NULL|9000000000000000000|NULL|1|NULL
+ 2|2|2|-2|-1.00000000000000000000|-7|5|0|5|0|f
+ 3|2|1|3|3.0000000000000000|3|3|9000000000000000001|3|1|t
+ 4|2|2|-4|-2.0000000000000000|-7|3|-8999999999999999998|3|1|f
+ 5|2|1|3|3.0000000000000000|3|3|1|3|0|t
+ 6|2|2|4|2.0000000000000000|1|3|5|3|1|f
+ 7|2|1|2|2.0000000000000000|2|2|4|NULL|0|t
+ 8|2|2|4|2.0000000000000000|1|3|8|3|0|f
+ 9|2|2|6|3.0000000000000000|2|4|10|4|0|t
+ 10|2|2|8|4.0000000000000000|3|5|12|8|0|t
+ 11|2|2|10|5.0000000000000000|4|6|14|10|0|t
+ 12|1|1|5|5.0000000000000000|5|5|7|5|0|t
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc, sum(f) OVER w AS sf, avg(f) OVER w AS af FROM w WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc|sf|af
+ 1|NULL|NULL|NULL|NULL|1|1|NULL|NULL|a|NULL|1|1
+ 2|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 day 02:00:00|1 day|b|NaN|0|0
+ 3|2.50|2.5000000000000000|2.50|2.50|1|1|1 mon|1 mon|a|3|1|1
+ 4|NaN|NaN|-0.001|NaN|-1e+16|NaN|-3 days +02:00:00|02:00:00|a|NaN|NaN|NaN
+ 5|Infinity|Infinity|2.50|Infinity|3.3|3.3|1 mon|1 mon|B|Infinity|3.3|3.3
+ 6|0.9990|0.49950000000000000000|-0.001|1.0000|Infinity|NaN|-3 days +00:00:00.000001|00:00:00.000001|a|4.0000|NaN|NaN
+ 7|NaN|NaN|-Infinity|Infinity|-Infinity|3.3|1 day|1 day|B|NaN|-Infinity|-Infinity
+ 8|8.0000|4.0000000000000000|1.0000|7|0.1|Infinity|1 day 00:00:00.000001|1 day|x|4.0000|Infinity|Infinity
+ 9|-Infinity|-Infinity|-Infinity|8.25|-Infinity|0.2|1 day|1 day|x|-Infinity|-Infinity|-Infinity
+ 10|16.125|8.0625000000000000|7|9.125|0.1|0.3|6 days|5 days||8|0.4|0.2
+ 11|8.25|8.2500000000000000|8.25|8.25|-0.1|0.2|5 days|5 days|q|10|0.1|0.05
+ 12|9.125|9.1250000000000000|9.125|9.125|0.3|0.3|5 days|5 days||5|0.3|0.3
+SELECT 12
+# SELECT id, count(*) OVER w AS c, count(i) OVER w AS ci, sum(i) OVER w AS si, avg(i) OVER w AS ai, min(i) OVER w AS mi, max(i) OVER w AS ma, sum(b) OVER w AS sb, sum(i) FILTER (WHERE i > 2) OVER w AS sf, count(*) FILTER (WHERE t = 'a') OVER w AS cf, bool_and(i > 1) OVER w AS ba FROM w WINDOW w AS (PARTITION BY g ORDER BY o DESC, id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) ORDER BY id
+id|c|ci|si|ai|mi|ma|sb|sf|cf|ba
+ 1|2|1|3|3.0000000000000000|3|3|9000000000000000001|3|1|t
+ 2|1|1|5|5.0000000000000000|5|5|9000000000000000000|5|0|t
+ 3|2|2|6|3.0000000000000000|3|3|3|6|1|t
+ 4|2|2|-2|-1.00000000000000000000|-7|5|0|5|0|f
+ 5|2|1|-7|-7.0000000000000000|-7|-7|-9000000000000000000|NULL|0|f
+ 6|1|1|3|3.0000000000000000|3|3|2|3|1|t
+ 7|2|2|6|3.0000000000000000|2|4|10|4|0|t
+ 8|2|2|4|2.0000000000000000|1|3|8|3|0|f
+ 9|1|1|2|2.0000000000000000|2|2|4|NULL|0|t
+ 10|2|2|7|3.5000000000000000|1|6|11|6|0|f
+ 11|1|1|6|6.0000000000000000|6|6|8|6|0|t
+ 12|2|2|9|4.5000000000000000|4|5|13|9|0|t
+SELECT 12
+# SELECT id, sum(n) OVER w AS sn, avg(n) OVER w AS an, min(n) OVER w AS mi, max(n) OVER w AS ma, min(f) OVER w AS mf, max(f) OVER w AS xf, sum(iv) OVER w AS si, max(iv) OVER w AS xi, min(t) OVER w AS mt, sum(CASE WHEN i > 2 THEN i ELSE n END) OVER w AS sc, sum(f) OVER w AS sf, avg(f) OVER w AS af FROM w WINDOW w AS (PARTITION BY g ORDER BY o DESC, id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) ORDER BY id
+id|sn|an|mi|ma|mf|xf|si|xi|mt|sc|sf|af
+ 1|2.50|2.5000000000000000|2.50|2.50|1|1|1 mon|1 mon|a|3|1|1
+ 2|1.5|1.50000000000000000000|1.5|1.5|1e+16|1e+16|1 day|1 day|b|5|1e+16|1e+16
+ 3|2.499|1.24950000000000000000|-0.001|2.50|NaN|NaN|1 mon -3 days|1 mon|a|6|NaN|NaN
+ 4|NaN|NaN|1.5|NaN|-1e+16|1e+16|1 day 02:00:00|1 day|b|NaN|0|0
+ 5|NaN|NaN|Infinity|NaN|-1e+16|3.3|02:00:00|02:00:00|B|NaN|-9.999999999999996e+15|-4.999999999999998e+15
+ 6|-0.001|-0.00100000000000000000|-0.001|-0.001|NaN|NaN|-3 days|-3 days|a|3|NaN|NaN
+ 7|-Infinity|-Infinity|-Infinity|8.25|-Infinity|0.2|1 day|1 day|x|-Infinity|-Infinity|-Infinity
+ 8|8.0000|4.0000000000000000|1.0000|7|0.1|Infinity|1 day 00:00:00.000001|1 day|x|4.0000|Infinity|Infinity
+ 9|-Infinity|-Infinity|-Infinity|-Infinity|-Infinity|-Infinity|1 day|1 day|y|-Infinity|-Infinity|-Infinity
+ 10|1.0000|1.00000000000000000000|1.0000|1.0000|-0.1|Infinity|5 days 00:00:00.000001|5 days|q|7.0000|Infinity|Infinity
+ 11|NULL|NULL|NULL|NULL|-0.1|-0.1|5 days|5 days|q|6|-0.1|-0.1
+ 12|17.375|8.6875000000000000|8.25|9.125|0.2|0.3|5 days|5 days||9|0.5|0.25
+SELECT 12
+-- The sum of the last rows alone is out of range.
+# SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM (VALUES (1, interval '0'), (2, interval '-2000000000 months'), (3, interval '1500000000 months'), (4, interval '1500000000 months'), (5, interval '-1 months')) v (id, v) ORDER BY id
+id|sum
+ 1|00:00:00
+ 2|-166666666 years -8 mons
+ 3|-41666666 years -8 mons
+ 4|83333333 years 4 mons
+ 5|83333333 years 3 mons
+SELECT 5
+# SELECT id, count(*) OVER (ORDER BY o GROUPS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS a, sum(id) OVER (ORDER BY o GROUPS BETWEEN 1 FOLLOWING AND 9223372036854775807 FOLLOWING) AS b, sum(id) OVER (ORDER BY o GROUPS BETWEEN 0 PRECEDING AND 0 FOLLOWING) AS c FROM w ORDER BY id
+id|a|b|c
+ 1|0|51|27
+ 2|0|51|27
+ 3|5|44|7
+ 4|5|44|7
+ 5|3|29|5
+ 6|2|23|6
+ 7|0|51|27
+ 8|0|51|27
+ 9|0|51|27
+ 10|7|34|10
+ 11|2|NULL|23
+ 12|2|NULL|23
+SELECT 12
+-- Rows outside of all frames are not looked at.
+# SELECT id, sum(1 / i) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING) FROM (VALUES (1, 0), (2, 1), (3, 1)) v (id, i) ORDER BY id
+id|sum
+ 1|1
+ 2|1
+ 3|NULL
+SELECT 3
+# SELECT id, sum(1 / i) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING) FROM (VALUES (1, 1), (2, 0), (3, 1)) v (id, i) ORDER BY id
+ERROR 22012 division by zero
+# SELECT max(s) FROM (SELECT sum(f) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM (VALUES (1, 1e308::float8), (2, 1e308), (3, 1)) v (id, f)) x
+ERROR 22003 value out of range: overflow
+# SELECT id, sum(f) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1, 1e308::float8), (2, 1), (3, 1e308), (4, -1e308), (5, 0.1)) v (id, f) ORDER BY id
+id|sum
+ 1|1e+308
+ 2|1e+308
+ 3|1e+308
+ 4|0
+ 5|-1e+308
+SELECT 5
+# SELECT id, sum(v) OVER w AS s, avg(v) OVER w AS a, max(v) OVER w AS m FROM (VALUES (1, interval 'infinity'), (2, interval '1 day'), (3, interval '2 days'), (4, interval '-infinity'), (5, interval '3 days'), (6, interval '4 days')) v (id, v) WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY id
+id|s|a|m
+ 1|infinity|infinity|infinity
+ 2|infinity|infinity|infinity
+ 3|3 days|1 day 12:00:00|2 days
+ 4|-infinity|-infinity|2 days
+ 5|-infinity|-infinity|3 days
+ 6|7 days|3 days 12:00:00|4 days
+SELECT 6

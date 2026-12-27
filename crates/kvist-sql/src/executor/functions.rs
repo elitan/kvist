@@ -2475,6 +2475,11 @@ impl PlPgSqlHost for Host<'_> {
         )
     }
 
+    fn type_of(&mut self, expr: &Expr, params: &Params) -> Option<DataType> {
+        let find = |session: &Session| Ok(session.type_apart(expr, params));
+        self.read(find, |fork| find(fork)).ok().flatten()
+    }
+
     fn execute(
         &mut self,
         stmt: &Statement,
@@ -2719,6 +2724,13 @@ impl Session {
         self.needs_ctid.set(needs_ctid);
         self.where_done.set(where_done);
         result
+    }
+
+    /// The static type of `SELECT expr`.
+    fn type_apart(&self, expr: &Expr, params: &Params) -> Option<DataType> {
+        let ctes = self.initial_ctes();
+        let known = || Ok(self.with_types(&[], &[], &ctes, |env| static_type(expr, env)));
+        self.apart(params, known).ok().flatten()
     }
 
     /// The value of `SELECT expr`.

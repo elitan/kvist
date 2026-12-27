@@ -19,11 +19,11 @@ use super::value::{
     Columns, Datum, Record, Type, assign_cast, cannot_subscript, dimensions, parts_at,
     row_by_position, set_element,
 };
-use crate::ast::{Expr, Statement};
+use crate::ast::{BinaryOp, Expr, Statement};
 use crate::catalog::ColumnInfo;
 use crate::composite::{Row, RowType};
 use crate::error::{DetailedError, ErrorFields, SqlError, SqlResult};
-use crate::eval::is_null_test;
+use crate::eval::{eval_binary, is_null_test};
 use crate::executor::QueryResult;
 use crate::parser::{argument_value, parse_one, parse_sql};
 use crate::types::{DataType, Value};
@@ -505,6 +505,87 @@ impl<'a, 'h> Frame<'a, 'h> {
         self.put(place.variable, place.field.as_deref(), &subscripts, value)
     }
 
+    /// `x := x || item`, `x := x || array` and the like, without a copy of the array `x`. Returns `false`, with nothing
+    /// done, for everything else.
+    fn extend_array(&mut self, place: &'a Place, sql: &'a Sql) -> SqlResult<bool> {
+        let variable = place.variable;
+        if place.field.is_some() || !place.subscripts.is_empty() {
+            return Ok(false);
+        }
+        let bound = match &sql.late {
+            None => &sql.bound,
+            Some(_) => return Ok(false),
+        };
+        let is_target = |e: &Expr| match e {
+            Expr::Param(n) => (n.checked_sub(1).and_then(|n| bound.params.get(n)))
+                .is_some_and(|r| *r == Reference::Whole(variable)),
+            _ => false,
+        };
+        let Plan::Expr(expr) = &bound.plan else {
+            return Ok(false);
+        };
+        let Some((added, at_end)) = added_item(expr, &is_target) else {
+            return Ok(false);
+        };
+        let Slot {
+            ty: Type::Scalar(ty @ ScalarType { name: None, .. }),
+            value: Datum::Value(Value::Array(items)),
+        } = &self.slots[variable]
+        else {
+            return Ok(false);
+        };
+        let DataType::Array(item_type) = &ty.data_type else {
+            return Ok(false);
+        };
+        if matches!(items.first(), Some(Value::Array(_))) {
+            return Ok(false);
+        }
+        let item_type = ScalarType {
+            data_type: (**item_type).clone(),
+            ..ty.clone()
+        };
+        // For any other type, the whole array may be converted.
+        self.binding(sql)?;
+        let typed = |host: &mut dyn PlPgSqlHost, params: &Params| Ok(host.type_of(added, params));
+        let added_type = self.with_params(bound, typed)?;
+        let is_int = |t: &DataType| matches!(t, DataType::Int2 | DataType::Int4 | DataType::Int8);
+        let fits = |t: &DataType| match &item_type.data_type {
+            own if t == own => true,
+            own => {
+                is_int(t) && (is_int(own) || matches!(own, DataType::Numeric | DataType::Float8))
+            }
+        };
+        let is_list = match &added_type {
+            Some(t) if fits(t) => false,
+            Some(DataType::Array(t)) if fits(t) && matches!(expr, Expr::Binary { .. }) => true,
+            _ => return Ok(false),
+        };
+        let value = self.with_params(bound, |host, params| host.eval(added, params))?;
+        let added = match value {
+            Value::Null if is_list => Vec::new(),
+            Value::Array(list) if is_list => {
+                if matches!(list.first(), Some(Value::Array(_))) {
+                    let own = self.slots[variable].value.clone().into_value()?;
+                    let list = Value::Array(list);
+                    let (left, right) = if at_end { (own, list) } else { (list, own) };
+                    let all = eval_binary(BinaryOp::Concat, left, right)?;
+                    self.assign(place, Datum::Value(all))?;
+                    return Ok(true);
+                }
+                list
+            }
+            item => vec![item],
+        };
+        let added = (added.into_iter())
+            .map(|item| assign_cast(item, &item_type))
+            .collect::<SqlResult<Vec<_>>>()?;
+        if let Datum::Value(Value::Array(items)) = &mut self.slots[variable].value {
+            let at = if at_end { items.len() } else { 0 };
+            items.splice(at..at, added);
+        }
+        Ok(true)
+    }
+
     /// Assign to `variable`, or to a field or an element in there.
     fn put(
         &mut self,
@@ -641,10 +722,39 @@ impl<'a, 'h> Frame<'a, 'h> {
         Ok(false)
     }
 
+    /// Run `f` with the variables that `bound` needs. They are not copied, as an array can be large:
+    /// `f` borrows them, whatever it returns.
+    fn with_params<T>(
+        &mut self,
+        bound: &Bound,
+        f: impl FnOnce(&mut dyn PlPgSqlHost, &Params) -> SqlResult<T>,
+    ) -> SqlResult<T> {
+        let name = |v: usize| self.function.variables[v].name.clone();
+        let mut params = params(&self.slots, &bound.params, &name, true)?;
+        self.swap_values(bound, &mut params);
+        let result = f(self.host, &params);
+        self.swap_values(bound, &mut params);
+        result
+    }
+
+    /// Exchange the values in `params` with those of the variables that they are for.
+    fn swap_values(&mut self, bound: &Bound, params: &mut Params) {
+        for (reference, value) in bound.params.iter().zip(&mut params.values) {
+            if let Reference::Whole(v) = reference
+                && let Datum::Value(own) = &mut self.slots[*v].value
+            {
+                std::mem::swap(own, value);
+            }
+        }
+    }
+
     fn params(&self, bound: &Bound) -> SqlResult<Params> {
-        params(&self.slots, &bound.params, &|v| {
-            self.function.variables[v].name.clone()
-        })
+        params(
+            &self.slots,
+            &bound.params,
+            &|v| self.function.variables[v].name.clone(),
+            false,
+        )
     }
 
     fn eval(&mut self, sql: &'a Sql) -> SqlResult<Datum> {
@@ -666,21 +776,19 @@ impl<'a, 'h> Frame<'a, 'h> {
                 return Ok((Datum::Value(value), params.types.pop().flatten()));
             }
             Plan::Row(fields) => {
-                let params = self.params(&bound)?;
-                let mut values = Vec::with_capacity(fields.len());
-                for field in fields {
-                    values.push(self.host.eval(field, &params)?);
-                }
+                let eval = |host: &mut dyn PlPgSqlHost, params: &Params| {
+                    fields.iter().map(|f| host.eval(f, params)).collect()
+                };
+                let values: Vec<Value> = self.with_params(&bound, eval)?;
                 let columns = unnamed_columns(&values);
                 return Ok((Datum::Record(Record::new(columns, Some(values))), None));
             }
-            Plan::Expr(expr) => {
-                let params = self.params(&bound)?;
-                self.host.eval(expr, &params)?
-            }
+            Plan::Expr(expr) => self.with_params(&bound, |host, params| host.eval(expr, params))?,
             Plan::Statement(stmt) => {
-                let params = self.params(&bound)?;
-                let mut result = self.host.execute(stmt, &params, Some(2))?;
+                let execute = |host: &mut dyn PlPgSqlHost, params: &Params| {
+                    host.execute(stmt, params, Some(2))
+                };
+                let mut result = self.with_params(&bound, execute)?;
                 if result.columns.len() != 1 {
                     return Err(SqlError::syntax(format!(
                         "query returned {} columns",
@@ -728,8 +836,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             return Err(SqlError::internal("expected an SQL command"));
         };
         check_command(stmt, false)?;
-        let params = self.params(&bound)?;
-        self.host.execute(stmt, &params, max_rows)
+        self.with_params(&bound, |host, params| host.execute(stmt, params, max_rows))
     }
 
     /// Run the text of `EXECUTE`. This gives the result of the last command in it, or the error
@@ -759,7 +866,7 @@ impl<'a, 'h> Frame<'a, 'h> {
         let has_record = args.iter().any(|s| matches!(s.value, Datum::Record(_)));
         let (stmts, params) = if has_record {
             let bound = bind_records(&text, &args)?;
-            let params = params(&args, &bound.params, &|v| format!("${}", v + 1))?;
+            let params = params(&args, &bound.params, &|v| format!("${}", v + 1), false)?;
             match bound.plan {
                 Plan::Statement(stmt) => (vec![*stmt], params),
                 _ => return Err(SqlError::internal("expected an SQL command")),
@@ -990,8 +1097,10 @@ impl<'a, 'h> Frame<'a, 'h> {
     fn simple_statement(&mut self, stmt: &'a StmtKind) -> SqlResult<()> {
         match stmt {
             StmtKind::Assign { target, value } => {
-                let value = self.eval(value)?;
-                self.assign(target, value)?;
+                if !self.extend_array(target, value)? {
+                    let value = self.eval(value)?;
+                    self.assign(target, value)?;
+                }
             }
             StmtKind::Perform(sql) => {
                 let result = self.run(sql, None)?;
@@ -1713,6 +1822,35 @@ impl Count for QueryResult {
     }
 }
 
+/// What `expr` adds to the array that `is_array` finds in it, and whether that is at the end.
+fn added_item<'e>(expr: &'e Expr, is_array: &dyn Fn(&Expr) -> bool) -> Option<(&'e Expr, bool)> {
+    let (name, first, second) = match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::Concat,
+            right,
+        } => ("||", &**left, &**right),
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+            over: None,
+            filter: None,
+            order_by,
+            ..
+        } if order_by.is_empty() => match &args[..] {
+            [first, second] => (name.as_str(), first, second),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match name {
+        "||" | "array_append" if is_array(first) => Some((second, true)),
+        "||" | "array_prepend" if is_array(second) => Some((first, false)),
+        _ => None,
+    }
+}
+
 /// Convert a value for a variable of type `ty`.
 fn coerce(host: &mut dyn PlPgSqlHost, value: Datum, ty: &Type) -> SqlResult<Datum> {
     let not_composite = || SqlError::Pg {
@@ -1802,11 +1940,12 @@ fn unnamed_columns(values: &[Value]) -> Columns {
     values.iter().enumerate().map(column).collect()
 }
 
-/// The current values of `references`.
+/// The current values of `references`. With `leave_values`, NULL stands for those of whole variables.
 fn params(
     slots: &[Slot],
     references: &[Reference],
     name: &dyn Fn(usize) -> String,
+    leave_values: bool,
 ) -> SqlResult<Params> {
     let mut params = Params::default();
     for reference in references {
@@ -1814,6 +1953,7 @@ fn params(
             Reference::Whole(v) => {
                 let slot = &slots[*v];
                 let value = match &slot.value {
+                    Datum::Value(_) if leave_values => Value::Null,
                     Datum::Value(v) => v.clone(),
                     Datum::Record(r) => r.to_value()?,
                     Datum::Unassigned => Value::Null,
