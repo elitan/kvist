@@ -43,6 +43,7 @@ pub mod parser;
 pub mod pg_catalog;
 pub mod planner;
 pub mod plpgsql;
+mod range_scan;
 mod regex;
 mod scalar;
 mod stored_times;

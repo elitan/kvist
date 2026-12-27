@@ -267,7 +267,7 @@ pub(super) fn scan_error(e: Result<StoreError, SqlError>) -> SqlError {
 /// subqueries, functions that write or give another result each time (`random`, `nextval`,
 /// `setval`, `currval`), all functions made with `CREATE FUNCTION`, and those that look at the
 /// session.
-fn only_needs_row(expr: &Expr) -> bool {
+pub(crate) fn only_needs_row(expr: &Expr) -> bool {
     !contains_subquery(expr) && !contains_volatile(expr)
 }
 
@@ -544,6 +544,14 @@ pub(super) struct FirstPart<'a> {
     pub(super) snapshot: Option<&'a Arc<ReadSnapshot>>,
 }
 
+/// Does this read an index, but return the rows in the order of the table?
+pub(super) fn keeps_table_order(plan: &ScanPlan) -> bool {
+    let ScanPlan::IndexRangeScan { in_table_order, .. } = plan else {
+        return false;
+    };
+    *in_table_order
+}
+
 impl Session {
     /// May the rows of `stmt` be read while the first ones are sent?
     pub fn can_stream(&self, stmt: &Statement) -> bool {
@@ -683,10 +691,11 @@ impl Session {
             }
             ScanPlan::IndexRangeScan {
                 index: None,
+                eq,
                 low,
                 high,
                 ..
-            } => index_range(table, None, low, high, &env)?,
+            } if eq.is_empty() => index_range(table, None, eq, low, high, &env)?,
             _ => return Ok(None),
         };
         let stops_early = scan.where_clause.is_some() && scan.limit.is_some_and(|l| l < FEW_ROWS);
@@ -696,13 +705,7 @@ impl Session {
         };
         let needs_key_order =
             !scan.order_by.is_empty() || matches!(base, ScanPlan::IndexRangeScan { .. });
-        if let (true, Some(&first)) = (needs_key_order, table.primary_key.first())
-            && has_odd_keys(
-                scan.view,
-                &row_prefix(table.id),
-                &table.columns[first].data_type,
-            )?
-        {
+        if needs_key_order && self.has_odd_row_keys(scan)? {
             return Ok(None);
         }
         let scope = |key: Vec<u8>| [&self.db_prefix[..], &key].concat();
@@ -758,6 +761,15 @@ impl Session {
         )
     }
 
+    /// Did older versions write keys that are elsewhere in the order of the rows?
+    fn has_odd_row_keys(&self, scan: &FirstPart<'_>) -> SqlResult<bool> {
+        let Some(&first) = scan.table.primary_key.first() else {
+            return Ok(false);
+        };
+        let data_type = &scan.table.columns[first].data_type;
+        has_odd_keys(scan.view, &row_prefix(scan.table.id), data_type)
+    }
+
     /// An index that has the rows in the right order, and what to read it from.
     fn index_walk(
         &self,
@@ -784,8 +796,21 @@ impl Session {
             known_rows: &[],
         };
         let min_entries = PART_BYTES.load(Relaxed) / BYTES_PER_ROW;
-        let walk = plan_index_walk(scan, base, min_entries, (&planning, &self.db_prefix))?;
-        let Some(walk) = walk else {
+        let table_order = match keeps_table_order(base) {
+            true => key_order(scan.table, scan.alias, scan.order_by),
+            false => None,
+        };
+        if table_order.is_some() && !scan.order_by.is_empty() && self.has_odd_row_keys(scan)? {
+            return Ok(None);
+        }
+        // The keys of the rows are sorted instead.
+        let order_by = match table_order {
+            Some(_) => &[],
+            None => scan.order_by,
+        };
+        let query = &FirstPart { order_by, ..*scan };
+        let walk = plan_index_walk(query, base, min_entries, (&planning, &self.db_prefix))?;
+        let Some(mut walk) = walk else {
             return Ok(None);
         };
         let mut snapshot = scan.snapshot.map(Arc::clone);
@@ -801,6 +826,10 @@ impl Session {
                     return Ok(None);
                 }
             }
+        }
+        if let (Some(backwards), Some(snapshot)) = (table_order, &snapshot) {
+            walk.sort_by_table(snapshot, backwards, &self.interrupt)?;
+            return Ok(Some((walk, Arc::clone(snapshot))));
         }
         match snapshot {
             Some(snapshot) if walk.is_worth_it(&snapshot, scan.table)? => {
@@ -867,9 +896,11 @@ impl Session {
         if let Some(w) = &stream.where_clause {
             split_and_conjuncts(w, &mut conjuncts);
         }
-        stream.conditions = (conjuncts.into_iter())
-            .map(|e| (compile(e), e.clone()))
-            .collect();
+        stream.conditions = (self
+            .compile_conditions(conjuncts, names, params)
+            .into_iter())
+        .map(|(compiled, e)| (compiled, e.clone()))
+        .collect();
         for item in &sel.projection {
             match item {
                 SelectItem::Wildcard => {

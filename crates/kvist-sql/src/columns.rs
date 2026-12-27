@@ -556,6 +556,10 @@ impl KvView for RowColumnsView<'_> {
         self.inner.kv_rough_size(start, end)
     }
 
+    fn tracks_reads(&self) -> bool {
+        self.inner.tracks_reads()
+    }
+
     fn kv_pending_writes(&self, start: Option<&[u8]>, end: Option<&[u8]>, far: usize) -> usize {
         self.inner.kv_pending_writes(start, end, far)
     }

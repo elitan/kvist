@@ -48,9 +48,10 @@ use crate::old_keys::{
 use crate::parser::{VARIADIC_ARG, argument_value, base_name, call, parse_sql};
 use crate::planner::{
     BoundExpr, ExplainTables, Planning, ScanPlan, extract_col_for_scan, format_explain_query,
-    gives_text_vector, plan_primary_key_range, plan_table_scan, same_index_expr,
+    gives_text_vector, is_const_or_param, plan_table_scan, same_index_expr,
 };
 use crate::plpgsql::{Budget, TriggerEvent};
+use crate::range_scan::plan_primary_key_range;
 use crate::thread_state;
 use crate::time_zone;
 use crate::trgm;
@@ -168,8 +169,10 @@ pub(crate) use sequences::{for_each_sequence_name, is_sequence_function};
 use settings::Settings;
 pub(crate) use srf::{builtin_srf_columns, is_builtin_srf};
 use stream::Offer;
+pub(crate) use stream::only_needs_row;
 pub use stream::{PART_BYTES, RowStream, is_pure_stream_function};
 use subquery::{IndexUse, OuterReads, Subquery};
+pub(crate) use topk::MAX_TOPK_CAP;
 pub(crate) use trigger_ddl::definition as trigger_definition;
 use triggers::{Event, assigned_columns, is_view};
 use writes::{DoUpdate, Upsert, Writes};
@@ -932,6 +935,10 @@ impl KvView for TxView<'_> {
         estimate_with_overlay(&*self.tx.snapshot, self.overlay, start, end)
     }
 
+    fn tracks_reads(&self) -> bool {
+        self.tx.track_reads || self.tx.isolation == IsolationLevel::Serializable
+    }
+
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         self.tx.snapshot.kv_rough_size(start, end)
     }
@@ -1007,6 +1014,10 @@ impl KvView for TrackingSnapshotView<'_> {
             rs.record_range(start.map(Vec::from), end.map(Vec::from));
         }
         self.snap.kv_estimate_range(start, end)
+    }
+
+    fn tracks_reads(&self) -> bool {
+        self.read_set.borrow().is_some()
     }
 
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
@@ -1116,6 +1127,10 @@ impl KvView for OverlayView<'_> {
         estimate_with_overlay(self.base, &self.pending, start, end)
     }
 
+    fn tracks_reads(&self) -> bool {
+        self.base.tracks_reads()
+    }
+
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         self.base.kv_rough_size(start, end)
     }
@@ -1177,6 +1192,10 @@ impl KvView for BaseView<'_> {
 
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         self.scoped().kv_estimate_range(start, end)
+    }
+
+    fn tracks_reads(&self) -> bool {
+        self.scoped().tracks_reads()
     }
 
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
@@ -3475,13 +3494,27 @@ impl Session {
         condition: Option<&Expr>,
         params: &[Value],
     ) -> SqlResult<EncodedRange> {
-        // If a bound is no valid key, reading all rows tells what is wrong, if there are any.
+        let env = RowEnv::empty(params, &self.branch);
+        let range = |view: &dyn KvView, condition| {
+            let planning = Planning {
+                view,
+                env: &env,
+                interrupt: &self.interrupt,
+                max_lookup_cost: u64::MAX,
+                known_rows: &[],
+            };
+            // If a bound is no valid key, reading all rows tells what is wrong, if there are any.
+            if let Some(plan) = plan_primary_key_range(&planning, table, Some(qual), condition)
+                && let ScanPlan::IndexRangeScan { eq, low, high, .. } = &plan
+                && let Ok(keys) = index_range(table, None, eq, low, high, &env)
+                && !has_odd_entries(view, table, (None, eq), &keys, &env)?
+            {
+                return Ok(Some(keys));
+            }
+            Ok(None)
+        };
         if let Some(condition) = condition
-            && let Some(plan) = plan_primary_key_range(table, Some(qual), condition)
-            && let ScanPlan::IndexRangeScan { low, high, .. } = &plan
-            && let env = RowEnv::empty(params, &self.branch)
-            && let Ok(keys) = index_range(table, None, low, high, &env)
-            && !self.with_scan_view(|view| has_odd_entries(view, &keys, ROW_PREFIX_LEN))?
+            && let Some(keys) = self.with_scan_view(|view| range(view, condition))?
         {
             return Ok(keys);
         }
@@ -5069,15 +5102,15 @@ impl Session {
                 })
             }
         };
-        let known_keys = match plan {
-            Some(ScanPlan::SeqScan { .. }) if !by_position => {
+        let known_keys = match &plan {
+            Some(own) if !by_position => {
                 let others = others.as_ref().map(|(rows, equal)| OtherRows {
                     types: &types[types.len() - other_columns..],
                     rows,
                     equal,
                 });
                 let target = (schema, table);
-                self.plan_known_keys(target, where_clause, others, None, params, ctes)?
+                self.plan_known_keys(target, Some(own), where_clause, others, None, params, ctes)?
             }
             _ => None,
         };
@@ -5098,9 +5131,15 @@ impl Session {
             _ => None,
         };
         let is_checked = found.as_ref().is_some_and(|f| f.is_checked);
+        let mut parts = None;
         let mut candidates = match (by_key.or(found.map(|f| f.rows)), plan) {
             (Some(rows), _) => rows,
             (None, None) => self.view_rows(schema)?,
+            // Not all of the table has to fit into memory.
+            (None, Some(ScanPlan::SeqScan { .. })) if others.is_none() && !base.tracks_reads() => {
+                parts = Some(rows_in_parts(&base, schema, &self.interrupt));
+                Vec::new()
+            }
             (None, Some(plan)) => run_table_scan(
                 plan,
                 &base,
@@ -5124,8 +5163,7 @@ impl Session {
             Some(wc) if others.is_none() => {
                 let mut conjuncts = Vec::new();
                 split_and_conjuncts(wc, &mut conjuncts);
-                let conjuncts = conjuncts.into_iter();
-                conditions.extend(conjuncts.map(|e| (compile_expr(e, &names, params), e)));
+                conditions = self.compile_conditions(conjuncts, &names, params);
             }
             wc => conditions.extend(wc.map(|e| (None, e))),
         }
@@ -5141,8 +5179,8 @@ impl Session {
             };
             self.all_true(&conditions, &env, ctes)
         };
+        let has_rowid = schema.has_implicit_rowid();
         if with_ctid {
-            let has_rowid = schema.has_implicit_rowid();
             for (i, (rk, row)) in candidates.iter_mut().enumerate() {
                 row.push(ctid(rk, has_rowid, i));
             }
@@ -5163,7 +5201,18 @@ impl Session {
             }
         };
         let mut rows = Vec::new();
-        for (rk, mut row) in candidates {
+        // These have no other rows to match.
+        let parts = parts.into_iter().flatten().enumerate();
+        let parts = parts.map(|(i, candidate)| {
+            candidate.map(|(rk, mut row): (Vec<u8>, Vec<Value>)| {
+                if with_ctid {
+                    row.push(ctid(&rk, has_rowid, i));
+                }
+                (rk, row)
+            })
+        });
+        for candidate in candidates.into_iter().map(Ok).chain(parts) {
+            let (rk, mut row) = candidate?;
             if let (Some(tx), Some(before)) = (&self.tx, &before) {
                 // Another part of the same statement was first.
                 let key = [&self.db_prefix, &rk[..]].concat();
@@ -6273,7 +6322,13 @@ impl Session {
         }
         let where_c = match where_clause.as_deref() {
             Some(wc) => {
-                let Some(c) = compile_expr(wc, &col_bindings, params) else {
+                let mut conjuncts = Vec::new();
+                split_and_conjuncts(wc, &mut conjuncts);
+                let all = (self
+                    .compile_conditions(conjuncts, &col_bindings, params)
+                    .into_iter())
+                .fold(None, |all, (_, c)| first_table::and(all, c.clone()));
+                let Some(c) = all.and_then(|wc| compile_expr(&wc, &col_bindings, params)) else {
                     return Ok(None);
                 };
                 Some(c)
@@ -6373,10 +6428,10 @@ impl Session {
             return Ok(is_scan.then_some(AggSource::Scan(plan, rows)));
         }
         // If a bound is no valid key, reading all rows tells what is wrong, if there are any.
-        if let Some(range) = plan_primary_key_range(table, alias, filter)
-            && let ScanPlan::IndexRangeScan { low, high, .. } = &range
-            && let Ok(keys) = index_range(table, None, low, high, &env)
-            && !has_odd_entries(&view, &keys, ROW_PREFIX_LEN)?
+        if let Some(range) = plan_primary_key_range(&planning(u64::MAX), table, alias, filter)
+            && let ScanPlan::IndexRangeScan { eq, low, high, .. } = &range
+            && let Ok(keys) = index_range(table, None, eq, low, high, &env)
+            && !has_odd_entries(&view, table, (None, eq), &keys, &env)?
         {
             (plan, rows) = (range, keys);
         }
@@ -6394,17 +6449,17 @@ impl Session {
             ScanPlan::PkLookup { .. } | ScanPlan::IndexScan { .. } => is_cheap(),
             // The estimate does not know how many keys of older versions there are.
             ScanPlan::IndexRangeScan {
-                index: index @ Some(_),
+                index,
+                eq,
                 low,
                 high,
                 ..
             } => {
-                is_cheap()
-                    && !has_odd_entries(
-                        &view,
-                        &index_range(table, index.as_ref(), low, high, &env)?,
-                        INDEX_PREFIX_LEN,
-                    )?
+                is_cheap() && {
+                    let index = index.as_ref();
+                    let keys = index_range(table, index, eq, low, high, &env)?;
+                    !has_odd_entries(&view, table, (index, eq), &keys, &env)?
+                }
             }
             _ => false,
         };
@@ -7193,9 +7248,8 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<Vec<Vec<Value>>> {
         let outer = &self.outer()[..];
-        let conditions: Vec<Condition> = (conditions.iter())
-            .map(|e| (compile_expr(e, names, params), &**e))
-            .collect();
+        let conditions = conditions.iter().map(|e| &**e).collect();
+        let conditions = self.compile_conditions(conditions, names, params);
         let limit = limit.unwrap_or(usize::MAX);
         let mut kept = Vec::with_capacity(rows.len().min(limit));
         for r in rows {
@@ -8122,15 +8176,10 @@ impl Session {
             }
             (None, None) => {
                 // Not for each row of an enclosing query again.
-                let known_keys = match (&base, wc) {
-                    (
-                        ScanPlan::SeqScan {
-                            limit_pushdown: None,
-                            ..
-                        },
-                        Some(wc),
-                    ) if outer.is_empty() && few.is_none() => {
-                        self.plan_known_keys((tbl, qual), Some(wc), None, None, params, ctes)?
+                let known_keys = match wc {
+                    Some(_) if outer.is_empty() && few.is_none() => {
+                        let target = (tbl, qual);
+                        self.plan_known_keys(target, Some(&base), wc, None, None, params, ctes)?
                     }
                     _ => None,
                 };
@@ -8149,6 +8198,7 @@ impl Session {
                     Some(cap) if is_top_k && found.is_none() => {
                         self.scan_top_k(topk::TopKScanParams {
                             view,
+                            row_view,
                             snapshot,
                             track_standalone,
                             is_as_of,
@@ -8161,6 +8211,7 @@ impl Session {
                             where_clause: wc,
                             order_by,
                             limit: cap,
+                            in_table_order: ordered.as_ref().is_some_and(|scan| scan.sorted),
                             params,
                             ctes,
                         })?
@@ -8771,6 +8822,51 @@ impl Session {
             }
             Ok(Some(joined))
         }
+    }
+
+    /// `conjuncts` in the order to check them. Those that compare a column with a constant come
+    /// first: some plans leave out the rows that do not meet them, and with other plans, the rest
+    /// must not fail for such a row either.
+    fn compile_conditions<'e>(
+        &self,
+        conjuncts: Vec<&'e Expr>,
+        names: &[(Option<String>, String)],
+        params: &[Value],
+    ) -> Vec<Condition<'e>> {
+        let mut conditions: Vec<Condition> = (conjuncts.into_iter())
+            .map(|e| (compile_expr(e, names, params), e))
+            .collect();
+        // A wrong name has to be reported, even if no row gets there. `cheapest_scan` does not read
+        // more rows for the other ones that cannot wait.
+        let can_wait = |(compiled, e): &Condition| {
+            compiled.is_some() || only_needs_row(e) && has_names(e, names)
+        };
+        if conditions.len() > 1 && conditions.iter().all(can_wait) {
+            conditions.sort_by_cached_key(|(_, e)| !self.is_comparison(e, params));
+        }
+        conditions
+    }
+
+    /// Does this compare a column with a constant?
+    fn is_comparison(&self, condition: &Expr, params: &[Value]) -> bool {
+        let is_column = |e: &Expr| matches!(e, Expr::Identifier(_) | Expr::CompoundIdent(_));
+        let is_value = |e: &Expr| match e {
+            Expr::Literal(_) | Expr::Param(_) => true,
+            _ => is_const_or_param(e) && eval_expr(e, &RowEnv::empty(params, &self.branch)).is_ok(),
+        };
+        let compares = |condition: &Expr| match condition {
+            Expr::Binary {
+                left,
+                op: BinaryOp::Eq | BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte,
+                right,
+            } => is_column(left) && is_value(right) || is_column(right) && is_value(left),
+            Expr::Between {
+                expr, low, high, ..
+            } => is_column(expr) && is_value(low) && is_value(high),
+            _ => false,
+        };
+        // Folding takes longer than all the rest for most conditions.
+        compares(condition) || compares(&self.fold_values(condition, params))
     }
 
     fn all_true(
@@ -10510,30 +10606,49 @@ fn run_table_scan(
         }
         ScanPlan::IndexRangeScan {
             index,
+            eq,
             low,
             high,
+            in_table_order,
             limit_pushdown,
             ..
         } => {
-            let (start_key, end_key) = index_range(schema, index.as_ref(), &low, &high, &env)?;
-            let prefix = match index {
-                None => ROW_PREFIX_LEN,
-                Some(_) => INDEX_PREFIX_LEN,
+            let index = index.as_ref();
+            let (start_key, end_key) = index_range(schema, index, &eq, &low, &high, &env)?;
+            let Some(prefix) = equal_prefix(schema, index, &eq, &env)? else {
+                return Ok(Vec::new());
             };
-            let odd = match first_tag(&start_key, &end_key, prefix) {
+            let mut odd = match first_tag(&start_key, &end_key, prefix.len()) {
                 Some((before, tag)) => odd_entries(view, before, tag)?,
                 None => Vec::new(),
             };
+            odd.extend(odd_keys(view, &prefix, key_start(index))?);
             // Some of what is read can be for the same row then.
             let limit = limit_pushdown.filter(|_| odd.is_empty());
-            let hits = view.kv_range_limit(start_key.as_deref(), end_key.as_deref(), limit)?;
-            if index.is_some() {
-                return read_entries(view, &rows, 1, hits, odd, false, interrupt);
+            let mut hits = view.kv_range_limit(start_key.as_deref(), end_key.as_deref(), limit)?;
+            if let Some((_, id, _)) = index {
+                let idx = schema.indexes.iter().find(|i| i.id == *id);
+                let idx = idx.expect("planned index exists");
+                let may_repeat = idx.may_repeat_rows(schema, eq.len() + 1);
+                let columns = idx.key_len();
+                if in_table_order {
+                    // This also reads each page of the table once.
+                    hits.sort_by_cached_key(|(entry, _)| {
+                        index_entry_row_key(entry, columns)
+                            .map_or_else(|_| Vec::new(), <[u8]>::to_vec)
+                    });
+                }
+                let mut found =
+                    read_entries(view, &rows, columns, hits, odd, may_repeat, interrupt)?;
+                if in_table_order {
+                    found.sort_by(|(a, _), (b, _)| a.cmp(b));
+                }
+                return Ok(found);
             }
             let was_read = |k: &Vec<u8>| {
                 start_key.as_ref().is_none_or(|s| k >= s) && end_key.as_ref().is_none_or(|e| k < e)
             };
-            let odd = odd.into_iter().filter(|(k, _)| !was_read(k));
+            let odd: BTreeMap<_, _> = odd.into_iter().filter(|(k, _)| !was_read(k)).collect();
             (hits.into_iter().chain(odd))
                 .map(|(k, v)| {
                     interrupt.tick()?;
@@ -10756,6 +10871,49 @@ fn all_rows(
         .collect()
 }
 
+/// Are all columns in `e` among `names`?
+fn has_names(e: &Expr, names: &[(Option<String>, String)]) -> bool {
+    match e {
+        Expr::Identifier(_) | Expr::CompoundIdent(_) => select::column_of(e, names).is_some(),
+        _ => {
+            let mut all = true;
+            for_each_child(e, &mut |e| all = all && has_names(e, names));
+            all
+        }
+    }
+}
+
+/// The rows of a table with their keys. Only some thousands are in memory at a time.
+fn rows_in_parts<'a>(
+    view: &'a dyn KvView,
+    schema: &'a TableSchema,
+    interrupt: &'a Interrupt,
+) -> impl Iterator<Item = SqlResult<(Vec<u8>, Vec<Value>)>> + 'a {
+    const ROWS: usize = 4096;
+    let rows = RowDecoder::new(schema);
+    let prefix = row_prefix(schema.id);
+    let end = next_prefix(&prefix);
+    let mut start = Some(prefix);
+    let mut part = Vec::<(Vec<u8>, Vec<u8>)>::new().into_iter();
+    std::iter::from_fn(move || {
+        loop {
+            if let Some((rk, rv)) = part.next() {
+                let row = interrupt.tick().and_then(|()| rows.decode(&rv));
+                return Some(row.map(|row| (rk, row)));
+            }
+            let from = start.take()?;
+            let next = match view.kv_range_limit(Some(&from), end.as_deref(), Some(ROWS)) {
+                Ok(next) => next,
+                Err(e) => return Some(Err(e)),
+            };
+            if let (ROWS, Some((last, _))) = (next.len(), next.last()) {
+                start = Some([&last[..], &[0]].concat());
+            }
+            part = next.into_iter();
+        }
+    })
+}
+
 /// Rows with their keys.
 type KeyedRows = Vec<(Vec<u8>, Vec<Value>)>;
 
@@ -10864,49 +11022,98 @@ impl NearestRows<'_> {
     }
 }
 
+/// Where the values start in the keys of an index, or of the rows.
+fn key_start(index: Option<&(String, u32, usize)>) -> usize {
+    match index {
+        None => ROW_PREFIX_LEN,
+        Some(_) => INDEX_PREFIX_LEN,
+    }
+}
+
+/// What the keys of an `IndexRangeScan` start with. `None` if nothing equals the values in `eq`.
+fn equal_prefix(
+    schema: &TableSchema,
+    index: Option<&(String, u32, usize)>,
+    eq: &[(String, Expr)],
+    env: &RowEnv<'_>,
+) -> SqlResult<Option<Vec<u8>>> {
+    let mut prefix = match index {
+        None => row_prefix(schema.id),
+        Some((_, index_id, _)) => index_prefix(schema.id, *index_id),
+    };
+    for (name, value) in eq {
+        let column = (schema.col_index(name))
+            .ok_or_else(|| SqlError::internal("a planned column is missing"))?;
+        let (v, exact) = key_bound(eval_expr(value, env)?, &schema.columns[column].data_type)?;
+        if v.is_null() || !exact {
+            return Ok(None);
+        }
+        encode_sort_key(&[v], &mut prefix);
+    }
+    Ok(Some(prefix))
+}
+
 /// The entries an `IndexRangeScan` reads.
 pub(crate) fn index_range(
     schema: &TableSchema,
     index: Option<&(String, u32, usize)>,
+    eq: &[(String, Expr)],
     low: &BoundExpr,
     high: &BoundExpr,
     env: &RowEnv<'_>,
 ) -> SqlResult<EncodedRange> {
-    let (cidx, pref) = match index {
-        None => (schema.primary_key[0], row_prefix(schema.id)),
-        Some((_, index_id, cidx)) => (*cidx, index_prefix(schema.id, *index_id)),
+    let nothing = |prefix: Vec<u8>| Ok((Some(prefix.clone()), Some(prefix)));
+    let Some(prefix) = equal_prefix(schema, index, eq, env)? else {
+        return nothing(row_prefix(schema.id));
     };
-    let dt = &schema.columns[cidx].data_type;
-    // Encoded bound and whether entries equal to it may match.
-    let bound = |b: &BoundExpr, next: fn(f64) -> f64| -> SqlResult<Option<(Vec<u8>, bool)>> {
-        let (e, inclusive) = match b {
-            BoundExpr::Unbounded => return Ok(None),
-            BoundExpr::Inclusive(e) => (e, true),
-            BoundExpr::Exclusive(e) => (e, false),
-        };
-        let v = match eval_expr(e, env)? {
+    let column = match index {
+        None => schema.primary_key[eq.len()],
+        Some((_, _, column)) => *column,
+    };
+    let dt = &schema.columns[column].data_type;
+    let mut start = prefix.clone();
+    // NULLs come last. No bound allows them.
+    let mut end = [&prefix[..], &[0xFF]].concat();
+    let low = low.parts().into_iter().map(|bound| (bound, true));
+    let high = high.parts().into_iter().map(|bound| (bound, false));
+    let (mut is_known, mut error) = (false, None);
+    for ((e, inclusive), is_low) in low.chain(high) {
+        let value = eval_expr(e, env);
+        let value = value.map(|v| match v {
             // What rounds to this float lies between the two next to it.
-            v @ Value::Float64(f) if inclusive && is_rounded(&v, dt) => Value::Float64(next(f)),
+            Value::Float64(f) if inclusive && is_rounded(&v, dt) => {
+                Value::Float64(if is_low { f.next_down() } else { f.next_up() })
+            }
             v => v,
+        });
+        let (v, exact) = match value.and_then(|v| key_bound(v, dt)) {
+            Ok(v) => v,
+            // The `WHERE` clause is checked again later, so the other bounds will do.
+            Err(e) => {
+                error = error.or(Some(e));
+                continue;
+            }
         };
-        let (v, exact) = key_bound(v, dt)?;
-        let mut k = pref.clone();
-        encode_sort_key(&[v], &mut k);
-        // `x < 1.5` must include 1. The WHERE clause is checked again later, so a bound
-        // that is slightly too wide is fine.
-        Ok(Some((k, inclusive || !exact)))
-    };
-    let start_key = match bound(low, f64::next_down)? {
-        None => Some(pref.clone()),
-        Some((k, true)) => Some(k),
-        Some((k, false)) => next_prefix(&k),
-    };
-    let end_key = match bound(high, f64::next_up)? {
-        None => next_prefix(&pref),
-        Some((k, true)) => next_prefix(&k),
-        Some((k, false)) => Some(k),
-    };
-    Ok((start_key, end_key))
+        is_known = true;
+        if v.is_null() {
+            return nothing(prefix);
+        }
+        let mut key = prefix.clone();
+        encode_sort_key(&[v], &mut key);
+        // `x < 1.5` must include 1. For the same reason, a bound that is slightly too wide is fine.
+        if is_low != (inclusive || !exact) {
+            key = next_prefix(&key).ok_or_else(|| SqlError::internal("corrupt lookup key"))?;
+        }
+        if is_low {
+            start = start.max(key);
+        } else {
+            end = end.min(key);
+        }
+    }
+    match error {
+        Some(e) if !is_known => Err(e),
+        _ => Ok((Some(start), Some(end))),
+    }
 }
 
 /// What comes before the first value in the keys of a range, which are `prefix` bytes, and the tag of
@@ -10921,16 +11128,26 @@ fn first_tag<'a>(
     Some((&key[..prefix], *key.get(prefix)?))
 }
 
+/// The index, and the values of its first columns.
+type KeyColumns<'a> = (Option<&'a (String, u32, usize)>, &'a [(String, Expr)]);
+
 /// Can rows of a range have keys of older versions, which are elsewhere?
 fn has_odd_entries(
     view: &dyn KvView,
+    schema: &TableSchema,
+    (index, eq): KeyColumns<'_>,
     (start, end): &EncodedRange,
-    prefix: usize,
+    env: &RowEnv<'_>,
 ) -> SqlResult<bool> {
-    match first_tag(start, end, prefix) {
-        Some((before, tag)) => has_odd_keys(view, before, tag),
-        None => Ok(false),
+    let Some(prefix) = equal_prefix(schema, index, eq, env)? else {
+        return Ok(false);
+    };
+    if let Some((before, tag)) = first_tag(start, end, prefix.len())
+        && has_odd_keys(view, before, tag)?
+    {
+        return Ok(true);
     }
+    OddKeys::default().has_other_type(view, &prefix, key_start(index)..prefix.len())
 }
 
 /// Convert a comparison operand to the type of an indexed column. The flag is `false` if the

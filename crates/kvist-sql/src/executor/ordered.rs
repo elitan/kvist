@@ -126,6 +126,15 @@ impl OrderedScan {
         })
     }
 
+    pub(crate) fn is_within_base(&self) -> bool {
+        self.within_base
+    }
+
+    /// Does this find the rows in the order that `ORDER BY` wants?
+    pub(crate) fn is_in_order(&self) -> bool {
+        self.sorted && !self.whole_groups
+    }
+
     pub(crate) fn describe(&self) -> String {
         let (table, limit) = (&self.table, self.limit);
         if self.index.is_none() && self.is_unbounded() && !self.sorted {
@@ -245,34 +254,28 @@ impl OrderedScan {
         let nulls = [&prefix[..], &[0xFF]].concat();
         let end = next_prefix(&prefix);
 
-        let mut bounds = [None, None];
-        for (bound, out) in [&self.low, &self.high].into_iter().zip(&mut bounds) {
-            let (e, inclusive) = match bound {
-                BoundExpr::Unbounded => continue,
-                BoundExpr::Inclusive(e) => (e, true),
-                BoundExpr::Exclusive(e) => (e, false),
-            };
-            let (v, exact) = operand(e, column(self.eq.len()), env)?;
-            if v.is_null() {
-                return Some(Vec::new());
-            }
-            let mut k = prefix.clone();
-            encode_sort_key(&[v], &mut k);
-            // A value that had to be rounded is no exact bound. The filter does the rest.
-            *out = Some((k, inclusive || !exact));
-        }
-        let [low, high] = bounds;
+        let (low, high) = (self.low.parts(), self.high.parts());
         if self.has_range() {
-            let mut lo = match low {
-                None => prefix.clone(),
-                Some((k, true)) => k,
-                Some((k, false)) => next_prefix(&k)?,
-            };
-            let mut hi = match high {
-                None => nulls,
-                Some((k, true)) => next_prefix(&k)?,
-                Some((k, false)) => k,
-            };
+            let (mut lo, mut hi) = (prefix.clone(), nulls);
+            let low = low.into_iter().map(|bound| (bound, true));
+            for ((e, inclusive), is_low) in low.chain(high.into_iter().map(|bound| (bound, false)))
+            {
+                let (v, exact) = operand(e, column(self.eq.len()), env)?;
+                if v.is_null() {
+                    return Some(Vec::new());
+                }
+                let mut k = prefix.clone();
+                encode_sort_key(&[v], &mut k);
+                // A value that had to be rounded is no exact bound. The filter does the rest.
+                if is_low != (inclusive || !exact) {
+                    k = next_prefix(&k)?;
+                }
+                if is_low {
+                    lo = lo.max(k);
+                } else {
+                    hi = hi.min(k);
+                }
+            }
             for e in &self.ors {
                 let Some((from, to)) = self.range_of(e, schema, env, &prefix, self.eq.len()) else {
                     return Some(Vec::new());
@@ -594,10 +597,13 @@ pub(crate) fn plan_ordered_scan(
             let is_scan = scan.eq.len() >= cols.len();
             (is_scan.then_some(scan).ok_or(lookup.cost), cols)
         }
-        ScanPlan::IndexRangeScan { index, .. } => {
+        ScanPlan::IndexRangeScan { index, eq, .. } => {
             let scan = access(index.as_ref().and_then(|(_, id, _)| by_id(*id)));
-            let col = scan.key[0];
-            (Ok(scan), vec![col])
+            if scan.eq.len() < eq.len() {
+                return None;
+            }
+            let cols = scan.key[..=eq.len()].to_vec();
+            (Ok(scan), cols)
         }
         _ => return None,
     };
@@ -978,9 +984,7 @@ pub(super) fn run(
     if let Some(wc) = where_clause {
         split_and_conjuncts(wc, &mut conjuncts);
     }
-    let conditions: Vec<Condition> = (conjuncts.iter())
-        .map(|e| (compile_expr(e, &names, params), *e))
-        .collect();
+    let conditions = session.compile_conditions(conjuncts, &names, params);
     let mut mask = Some(vec![false; names.len()]);
     for (compiled, _) in &conditions {
         mask = mask.zip(compiled.as_ref()).map(|(mut mask, c)| {
@@ -1131,7 +1135,11 @@ pub(super) fn plan_index_walk(
         // This reads the rows in the order of the table, whichever index finds them.
         ScanPlan::KeyLookup(_) => scan.eq.len() < scan.index_width,
         ScanPlan::IndexScan { index_id, .. } => index != Some(*index_id),
-        ScanPlan::IndexRangeScan { index: other, .. } => index != other.as_ref().map(|i| i.1),
+        ScanPlan::IndexRangeScan {
+            index: other,
+            in_table_order,
+            ..
+        } => *in_table_order || index != other.as_ref().map(|i| i.1),
         _ => true,
     };
     let desc = scan.desc;
@@ -1145,6 +1153,26 @@ pub(super) fn plan_index_walk(
 }
 
 impl IndexWalk {
+    /// Find all rows now, and read them in the order of the table. This takes memory for their
+    /// keys, not for the rows.
+    pub(super) fn sort_by_table(
+        &mut self,
+        snapshot: &ReadSnapshot,
+        backwards: bool,
+        interrupt: &Interrupt,
+    ) -> SqlResult<()> {
+        while let Some((range, desc)) = self.ranges.pop_front() {
+            interrupt.check()?;
+            self.read(snapshot, range, desc)?;
+        }
+        let rows = self.rows.make_contiguous();
+        rows.sort_unstable();
+        if backwards {
+            rows.reverse();
+        }
+        Ok(())
+    }
+
     /// Is this likely to read about as many pages of the table as the plan it replaces? Rows that
     /// follow each other in the index can each be on another page.
     pub(super) fn is_worth_it(

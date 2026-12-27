@@ -16,7 +16,7 @@ use crate::catalog::{
 };
 use crate::error::{SqlError, SqlResult};
 use crate::eval::{RowEnv, any_all_items, eval_expr};
-use crate::executor::{index_range, key_bound};
+use crate::executor::{EncodedRange, index_range, key_bound};
 use crate::interrupt::Interrupt;
 use crate::planner::{Planning, ScanPlan, extract_col_for_scan, is_const_or_param};
 use crate::types::{DataType, Value, encode_sort_key};
@@ -137,7 +137,9 @@ struct Conditions<'a> {
 }
 
 /// The columns of the primary key, and of the indexes that list all rows by their columns.
-fn lookup_keys(schema: &TableSchema) -> impl Iterator<Item = (Option<&IndexSchema>, &Vec<usize>)> {
+pub(crate) fn lookup_keys(
+    schema: &TableSchema,
+) -> impl Iterator<Item = (Option<&IndexSchema>, &Vec<usize>)> {
     let indexes = schema.indexes.iter().filter(|i| {
         let plain = i.where_clause.is_none() && i.expressions.is_empty();
         plain && i.method == IndexMethod::BTree
@@ -479,13 +481,19 @@ fn lookup_cost(
     Ok((cost <= max).then_some(cost))
 }
 
-/// What `plan` costs, as a number of rows found by their key.
-pub(crate) fn estimate_cost(
+/// What a plan reads.
+pub(crate) enum Work {
+    /// This costs as much as finding so many rows by their key.
+    Lookups(u64),
+    /// All in this range, and how many of its entries cost as much as finding a row by its key.
+    Range(EncodedRange, u64),
+}
+
+pub(crate) fn work_of(
     planning: &Planning<'_>,
     schema: &TableSchema,
     plan: &ScanPlan,
-    count_all: bool,
-) -> SqlResult<u64> {
+) -> SqlResult<Work> {
     let env = planning.env;
     let prefix_range = |p: Vec<u8>| {
         let end = next_prefix(&p);
@@ -495,13 +503,13 @@ pub(crate) fn estimate_cost(
         let range = prefix_range(row_prefix(schema.id));
         (range, SCANNED_ROWS_PER_LOOKUP)
     };
-    let ((start, end), rows_per_lookup) = match plan {
+    let (range, rows_per_lookup) = match plan {
         ScanPlan::SeqScan { .. } => all_rows(),
         ScanPlan::PkLookup { pk_expr, .. } => {
             let data_type = &schema.columns[schema.primary_key[0]].data_type;
             let (key, _) = key_bound(eval_expr(pk_expr, env)?, data_type)?;
             if !key.has_other_keys() {
-                return Ok(1);
+                return Ok(Work::Lookups(1));
             }
             all_rows()
         }
@@ -514,7 +522,7 @@ pub(crate) fn estimate_cost(
             let (key, _) = key_bound(eval_expr(key_expr, env)?, data_type)?;
             if key.is_null() {
                 // Nothing equals NULL.
-                return Ok(1);
+                return Ok(Work::Lookups(1));
             }
             if key.has_other_keys() {
                 all_rows()
@@ -524,18 +532,36 @@ pub(crate) fn estimate_cost(
             }
         }
         ScanPlan::IndexRangeScan {
-            index, low, high, ..
+            index,
+            eq,
+            low,
+            high,
+            ..
         } => {
-            let range = index_range(schema, index.as_ref(), low, high, env)?;
+            let range = index_range(schema, index.as_ref(), eq, low, high, env)?;
             let rows_per_lookup = match index {
                 None => SCANNED_ROWS_PER_LOOKUP,
                 Some(_) => 1,
             };
             (range, rows_per_lookup)
         }
-        ScanPlan::NoRows { .. } => return Ok(0),
+        ScanPlan::NoRows { .. } => return Ok(Work::Lookups(0)),
         // Unknown.
-        _ => return Ok(FEW_LOOKUPS),
+        _ => return Ok(Work::Lookups(FEW_LOOKUPS)),
+    };
+    Ok(Work::Range(range, rows_per_lookup))
+}
+
+/// What `plan` costs, as a number of rows found by their key.
+pub(crate) fn estimate_cost(
+    planning: &Planning<'_>,
+    schema: &TableSchema,
+    plan: &ScanPlan,
+    count_all: bool,
+) -> SqlResult<u64> {
+    let ((start, end), rows_per_lookup) = match work_of(planning, schema, plan)? {
+        Work::Lookups(cost) => return Ok(cost),
+        Work::Range(range, rows_per_lookup) => (range, rows_per_lookup),
     };
     let far = if count_all {
         usize::MAX

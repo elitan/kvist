@@ -28,6 +28,7 @@ use crate::executor::{
 use crate::interrupt::Interrupt;
 use crate::key_lookup::{KeyLookup, KnownRows, find_key_lookup, has_one_key_per_value, is_rounded};
 use crate::multimodal::VectorMetric;
+use crate::range_scan::cheapest_scan;
 use crate::stored_times::{has_times, is_time, passes_times, pin_times, uses_session_zone};
 use crate::time_zone;
 use crate::trgm;
@@ -40,6 +41,31 @@ pub enum BoundExpr {
     Unbounded,
     Inclusive(Expr),
     Exclusive(Expr),
+    /// All of these hold. Which one leaves the fewest keys is known once they are computed.
+    All(Vec<BoundExpr>),
+}
+
+impl BoundExpr {
+    /// What to compare with, and whether equal values are allowed.
+    pub(crate) fn parts(&self) -> Vec<(&Expr, bool)> {
+        match self {
+            Self::Unbounded => Vec::new(),
+            Self::Inclusive(e) => vec![(e, true)],
+            Self::Exclusive(e) => vec![(e, false)],
+            Self::All(bounds) => bounds.iter().flat_map(Self::parts).collect(),
+        }
+    }
+
+    fn add(&mut self, bound: BoundExpr) {
+        match self {
+            Self::Unbounded => *self = bound,
+            Self::All(bounds) => bounds.push(bound),
+            _ => {
+                let first = std::mem::replace(self, Self::Unbounded);
+                *self = Self::All(vec![first, bound]);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -61,8 +87,12 @@ pub enum ScanPlan {
         table: String,
         /// `None` = Primary Key B+Tree, `Some((index_name, index_id, col_idx))` = Secondary B-Tree.
         index: Option<(String, u32, usize)>,
+        /// Values of the first key columns. The bounds are for the column after those.
+        eq: Vec<(String, Expr)>,
         low: BoundExpr,
         high: BoundExpr,
+        /// Sort the rows by their keys, as the scan that this replaces would.
+        in_table_order: bool,
         limit_pushdown: Option<usize>,
     },
     GinJsonbScan {
@@ -143,13 +173,18 @@ impl ScanPlan {
             Self::IndexRangeScan {
                 table,
                 index,
+                eq,
                 limit_pushdown,
                 ..
             } => {
-                let target = match index {
+                let mut target = match index {
                     None => "PRIMARY KEY".to_string(),
                     Some((name, _, _)) => name.clone(),
                 };
+                if !eq.is_empty() {
+                    let columns: Vec<&str> = eq.iter().map(|(name, _)| name.as_str()).collect();
+                    target.push_str(&format!(" with one value of {}", columns.join(", ")));
+                }
                 if let Some(lim) = limit_pushdown {
                     format!("IndexRangeScan on {table} using {target} (LIMIT pushdown={lim})")
                 } else {
@@ -235,7 +270,7 @@ pub fn plan_table_scan(
             table: schema.name.clone(),
         });
     }
-    let plan = plan_by_rules(
+    let mut plan = plan_by_rules(
         planning.env,
         schema,
         alias,
@@ -243,6 +278,9 @@ pub fn plan_table_scan(
         order_by,
         limit_hint,
     );
+    if let Some(filter) = where_clause {
+        plan = cheapest_scan(planning, schema, alias, filter, order_by, limit_hint, plan)?;
+    }
     Ok(match (&plan, where_clause) {
         (
             ScanPlan::PkLookup { .. }
@@ -255,19 +293,6 @@ pub fn plan_table_scan(
             find_key_lookup(planning, schema, alias, wc, &plan)?.map_or(plan, ScanPlan::KeyLookup)
         }
     })
-}
-
-/// The part of the table that the conditions on its primary key leave, whatever index there is for
-/// the other conditions.
-pub(crate) fn plan_primary_key_range(
-    schema: &TableSchema,
-    alias: Option<&str>,
-    where_clause: &Expr,
-) -> Option<ScanPlan> {
-    let mut ranges = Vec::new();
-    let (mut eq, mut gin) = (Vec::new(), Vec::new());
-    collect_predicates(where_clause, schema, alias, &mut eq, &mut ranges, &mut gin);
-    primary_key_range(schema, &ranges)
 }
 
 fn primary_key_range(
@@ -285,8 +310,10 @@ fn primary_key_range(
     Some(ScanPlan::IndexRangeScan {
         table: schema.name.clone(),
         index: None,
+        eq: Vec::new(),
         low,
         high,
+        in_table_order: false,
         limit_pushdown: None,
     })
 }
@@ -313,12 +340,12 @@ fn has_sorted_keys(data_type: &DataType) -> bool {
 }
 
 /// Like [`has_sorted_keys`], excluding enum columns (stored as `text`, ordered by declaration rank).
-fn has_sorted_column_keys(col: &ColumnDef) -> bool {
+pub(crate) fn has_sorted_column_keys(col: &ColumnDef) -> bool {
     !(col.data_type == DataType::Text && col.type_display.is_some())
         && has_sorted_keys(&col.data_type)
 }
 
-/// The first operator that fits, without looking at the data.
+/// The first operator that fits, without looking at the data. [`cheapest_scan`] does that.
 fn plan_by_rules(
     env: &RowEnv<'_>,
     schema: &TableSchema,
@@ -519,8 +546,10 @@ fn plan_by_rules(
                 return ScanPlan::IndexRangeScan {
                     table: schema.name.clone(),
                     index: Some((idx.name.clone(), idx.id, cidx)),
+                    eq: Vec::new(),
                     low,
                     high,
+                    in_table_order: false,
                     limit_pushdown: None,
                 };
             }
@@ -570,10 +599,10 @@ pub(crate) fn build_range_bounds(
         }
         found = true;
         match op {
-            BinaryOp::Gt => low = BoundExpr::Exclusive(expr.clone()),
-            BinaryOp::Gte => low = BoundExpr::Inclusive(expr.clone()),
-            BinaryOp::Lt => high = BoundExpr::Exclusive(expr.clone()),
-            BinaryOp::Lte => high = BoundExpr::Inclusive(expr.clone()),
+            BinaryOp::Gt => low.add(BoundExpr::Exclusive(expr.clone())),
+            BinaryOp::Gte => low.add(BoundExpr::Inclusive(expr.clone())),
+            BinaryOp::Lt => high.add(BoundExpr::Exclusive(expr.clone())),
+            BinaryOp::Lte => high.add(BoundExpr::Inclusive(expr.clone())),
             _ => {}
         }
     }

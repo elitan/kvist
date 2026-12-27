@@ -256,7 +256,7 @@ impl Session {
         let (names, types) = (column_bindings(table, qual), column_types(table));
         let wc = self.resolve_condition(wc, "WHERE", &names, &types, ctes)?;
         let (target, max) = ((&**table, *qual), Some(max_exists));
-        let known = self.plan_known_keys(target, Some(&wc), None, max, params, ctes)?;
+        let known = self.plan_known_keys(target, None, Some(&wc), None, max, params, ctes)?;
         let Some((plan, _)) = known else {
             return Ok(false);
         };

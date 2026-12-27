@@ -198,11 +198,14 @@ impl Session {
     /// ambiguous names, and an expression that explains the plan. `None` if reading the whole table
     /// is not slower, or if this can't tell.
     ///
-    /// The rows still have to be checked. Without `others`, this is only for a condition that has no
-    /// constants to look up. `max_exists` is what an `EXISTS` may cost, if not as much as usual.
+    /// The rows still have to be checked. `own` is the plan without all this, by the constants in
+    /// `condition`. If that is a range of an index, it has to be much slower. `max_exists` is what an
+    /// `EXISTS` may cost, if not as much as usual.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_known_keys(
         &self,
         (table, qual): (&TableSchema, &str),
+        own: Option<&ScanPlan>,
         condition: Option<&Expr>,
         others: Option<OtherRows<'_>>,
         max_exists: Option<EarlyCost>,
@@ -243,7 +246,38 @@ impl Session {
         if rows == 0 {
             return Ok(None);
         }
-        let max_cost = (rows / SCANNED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS);
+        let mut max_cost = (rows / SCANNED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS);
+        let mut max_early = EarlyCost {
+            known: max_cost,
+            unknown: rows / ROWS_PER_UNKNOWN_STEP,
+        };
+        match own {
+            None
+            | Some(ScanPlan::SeqScan {
+                limit_pushdown: None,
+                ..
+            }) => {}
+            Some(
+                plan @ ScanPlan::IndexRangeScan {
+                    limit_pushdown: None,
+                    ..
+                },
+            ) => {
+                let cost = self.lookup_cost(table, plan, params)?;
+                // These are estimates, so not for a small difference.
+                max_cost = max_cost.min(cost / 2);
+                if max_cost < FEW_LOOKUPS {
+                    return Ok(None);
+                }
+                let scanned = cost.saturating_mul(SCANNED_ROWS_PER_LOOKUP).min(rows);
+                max_early = EarlyCost {
+                    known: max_cost,
+                    unknown: scanned / ROWS_PER_UNKNOWN_STEP,
+                };
+            }
+            _ => return Ok(None),
+        }
+        let max_exists = max_exists.unwrap_or(max_early);
         let find = |lists: &Option<Expr>, known_rows: &[KnownRows]| {
             // An index may need more columns.
             let own = (conjuncts.iter()).filter(|c| compile_expr(c, &names, params).is_some());
@@ -275,10 +309,6 @@ impl Session {
             }
         }
         // They can take long, so only if nothing else finds the rows.
-        let max_exists = max_exists.unwrap_or(EarlyCost {
-            known: max_cost,
-            unknown: rows / ROWS_PER_UNKNOWN_STEP,
-        });
         let mut all_names = names.clone();
         all_names.push((Some(qual.to_string()), "ctid".into()));
         let mut all_types = column_types(table);
@@ -616,6 +646,27 @@ mod tests {
         }
     }
 
+    /// If a range of an index finds few rows, a long search for the keys of an `EXISTS` does not pay off.
+    #[test]
+    fn a_narrow_range_does_not_wait_for_a_long_exists() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE p (id INT8 PRIMARY KEY, at INT8); CREATE INDEX ON p (at);
+             INSERT INTO p SELECT i, i FROM generate_series(1, 200000) i;
+             CREATE TABLE a (id INT8 PRIMARY KEY, p INT8); CREATE INDEX ON a (p);
+             CREATE TABLE b (id INT8 PRIMARY KEY);
+             INSERT INTO a SELECT i, i * 4 FROM generate_series(1, 20000) i;
+             INSERT INTO b SELECT i FROM generate_series(1, 20000) i",
+        )
+        .unwrap();
+        let sql = "SELECT id FROM p WHERE at <= 60
+            AND EXISTS (SELECT 1 FROM a JOIN b ON b.id = a.id WHERE a.p = p.id)";
+        let before = crate::interrupt::ticks();
+        assert_eq!(s.execute_sql(sql).unwrap()[0].rows.len(), 15);
+        let steps = crate::interrupt::ticks() - before;
+        assert!(steps < 4_000, "{steps} steps");
+    }
+
     /// More pairs than a lookup may have combinations of separate lists.
     #[test]
     fn many_pairs_are_looked_up() {
@@ -635,8 +686,15 @@ mod tests {
                 rows: &rows,
                 equal: &[(0, 0), (1, 1)],
             };
-            let found =
-                s.plan_known_keys((&table, "p"), None, Some(others), None, &[], &CteMap::new());
+            let found = s.plan_known_keys(
+                (&table, "p"),
+                None,
+                None,
+                Some(others),
+                None,
+                &[],
+                &CteMap::new(),
+            );
             let Some((ScanPlan::KeyLookup(lookup), _)) = found.unwrap() else {
                 panic!("not looked up");
             };

@@ -287,9 +287,9 @@ impl Session {
         split_and_conjuncts(where_clause, &mut conjuncts);
         let all = conjuncts.len();
         // Those after it may have effects, or fail, for a row that it leaves out.
-        let conditions: Vec<Condition> = (conjuncts.into_iter())
-            .take_while(|c| is_row_expr(c, names, MAX_DEPTH))
-            .map(|c| (compile_expr(c, names, params), c))
+        let conditions: Vec<Condition> = (self.compile_conditions(conjuncts, names, params))
+            .into_iter()
+            .take_while(|(_, c)| is_row_expr(c, names, MAX_DEPTH))
             .collect();
         if conditions.is_empty() {
             return None;
