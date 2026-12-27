@@ -1,0 +1,872 @@
+//! `id >= (SELECT ..)` and the like: the subquery runs first and its value finds the rows. The answer
+//! must be the same as when the condition is checked for each row, and nobody may notice if no row
+//! needed the subquery.
+
+mod common;
+
+use std::sync::mpsc::channel;
+use std::time::Duration;
+
+use common::{code, q, run, sess, store};
+use kvist_sql::{Session, Value, parse_one};
+use kvist_store::{KvistStore, RegisterSummary};
+
+/// xorshift64*
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % n
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len() as u64) as usize]
+    }
+}
+
+const COLUMNS: [&str; 9] = ["id", "n", "f", "x", "a", "b", "u", "ts", "d"];
+
+fn value(rng: &mut Rng, column: &str) -> String {
+    let i = rng.below(250);
+    if rng.below(12) == 0 {
+        return "NULL".into();
+    }
+    match (column, rng.below(10)) {
+        ("n", 0) => rng.pick(&["'NaN'", "0.00", "1.0", "1e20"]).into(),
+        ("n", _) => format!("{}.{}", i / 4, i % 4),
+        ("f", 0) => rng.pick(&["'NaN'", "'-0'", "0", "1e300"]).into(),
+        ("f", _) => format!("{}", i as f64 / 2.0),
+        ("x", 0) => rng.pick(&["''", "'K1'", "'k1 '", "'Ä'"]).into(),
+        ("x", _) => format!("'k{i}'"),
+        ("b", _) => (i % 6).to_string(),
+        ("u", _) => format!("'00000000-0000-0000-0000-{i:012}'"),
+        ("ts", _) => format!("'2026-01-01 00:00:00+00'::timestamptz + {i} * interval '7 hours'"),
+        ("d", _) => format!("'2026-01-01'::date + {}", i / 3),
+        _ => i.to_string(),
+    }
+}
+
+/// `t` has 400 rows and an index on every column but `v`, `s` has 40 rows.
+fn random_tables(rng: &mut Rng) -> KvistStore {
+    let st = store();
+    let mut s = sess(&st);
+    let columns =
+        "n NUMERIC, f FLOAT8, x TEXT, a INT, b INT, u UUID, ts TIMESTAMPTZ, d DATE, v INT";
+    run(
+        &mut s,
+        &format!(
+            "CREATE TABLE t (id INT PRIMARY KEY, {columns});
+             CREATE INDEX t_n ON t (n); CREATE INDEX t_f ON t (f); CREATE INDEX t_x ON t (x);
+             CREATE INDEX t_ab ON t (a, b); CREATE INDEX t_bts ON t (b, ts DESC);
+             CREATE INDEX t_u ON t (u); CREATE INDEX t_ts ON t (ts); CREATE INDEX t_d ON t (d);
+             CREATE TABLE s (k INT PRIMARY KEY, id BIGINT, {columns})"
+        ),
+    );
+    for (table, n) in [("t", 400), ("s", 40)] {
+        let skip = usize::from(table == "t");
+        let rows: Vec<String> = (1..=n)
+            .map(|i| {
+                let values: Vec<String> = COLUMNS[skip..].iter().map(|c| value(rng, c)).collect();
+                format!("({i}, {}, 0)", values.join(", "))
+            })
+            .collect();
+        run(
+            &mut s,
+            &format!("INSERT INTO {table} VALUES {}", rows.join(", ")),
+        );
+    }
+    st
+}
+
+/// A comparison of a column of `t` with a subquery.
+fn compared(rng: &mut Rng) -> String {
+    let column = COLUMNS[rng.below(9) as usize];
+    // Sometimes another type.
+    let of = match (column, rng.below(6)) {
+        ("id" | "a" | "b" | "n" | "f", 0) => rng.pick(&["id", "n", "f", "a", "b"]),
+        ("ts" | "d", 0) => rng.pick(&["ts", "d"]),
+        _ => column,
+    };
+    let mut operand = || {
+        let k = 1 + rng.below(44);
+        let literal = value(rng, of);
+        let query = match rng.below(12) {
+            0 | 1 => format!("(SELECT max({of}) FROM s WHERE k < {k})", of = plain(of)),
+            2 => format!("(SELECT {of} FROM s WHERE b = {})", k % 6),
+            3 => format!("(SELECT {of} FROM s WHERE b = 2 ORDER BY k LIMIT 1)"),
+            4 if literal != "NULL" && !matches!(of, "u" | "n" | "f") => {
+                format!("(SELECT {literal})")
+            }
+            5 => format!("(SELECT 1 / 0 + k FROM s WHERE k = {k})"),
+            _ => format!("(SELECT {of} FROM s WHERE k = {k})"),
+        };
+        match (of, rng.below(6)) {
+            ("id" | "a" | "b" | "n" | "f", 0) => format!("{query} + 1"),
+            ("id" | "a" | "b" | "n" | "f", 1) => format!("coalesce({query}, 7)"),
+            ("ts", 0) => format!("{query} - interval '1 day'"),
+            _ => query,
+        }
+    };
+    let (one, other) = (operand(), operand());
+    match rng.below(12) {
+        0 => format!("{column} BETWEEN {one} AND {other}"),
+        1 => format!("{one} {} t.{column}", rng.pick(&["=", "<", ">="])),
+        2 => format!("({column} < {one} OR {column} = {other} AND id > 100)"),
+        3 => format!(
+            "{column} = ANY (SELECT {of} FROM s WHERE k < {})",
+            rng.below(6)
+        ),
+        4..=6 => format!("{column} = {one}"),
+        _ => format!("{column} {} {one}", rng.pick(&["<", "<=", ">", ">="])),
+    }
+}
+
+/// There is no `max` of a UUID in older versions of PostgreSQL.
+fn plain(column: &str) -> &str {
+    match column {
+        "u" => "id",
+        c => c,
+    }
+}
+
+fn outcome(s: &mut Session, sql: &str) -> Result<String, &'static str> {
+    match s.execute_sql(sql) {
+        Ok(res) => {
+            let rows = res.last().unwrap().rows.iter();
+            Ok(rows.map(|r| format!("{r:?}\n")).collect())
+        }
+        Err(e) => Err(e.sqlstate()),
+    }
+}
+
+/// Keys and ranges that `sql` reads, and tables that it reads in full.
+fn reads(s: &mut Session, sql: &str) -> (usize, usize) {
+    let res = s
+        .execute_sql(&format!(
+            "BEGIN; SET LOCAL kvist.track_reads = on; {sql};
+             SELECT kvist_register_read_set('known_values'); ROLLBACK"
+        ))
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let summary = res[res.len() - 2].rows[0][0].to_pg_text();
+    let summary: RegisterSummary = serde_json::from_str(&summary).unwrap();
+    (
+        summary.keys + summary.ranges,
+        summary.full_table_scans.len(),
+    )
+}
+
+/// `COALESCE` hides the condition, so that it is checked for every row.
+#[test]
+fn known_values_find_what_a_scan_finds() {
+    let (mut by_key, mut with_rows, mut failed) = (0, 0, 0);
+    for seed in 1..=6 {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
+        let st = random_tables(&mut rng);
+        let mut s = sess(&st);
+        for i in 0..150 {
+            let mut conditions = vec![compared(&mut rng)];
+            if rng.below(3) == 0 {
+                conditions.push(compared(&mut rng));
+            }
+            if rng.below(3) == 0 {
+                let own = ["b = 3", "v = 0", "a > 20", "b IN (1, 2)", "x IS NOT NULL"];
+                conditions.insert(0, rng.pick(&own).into());
+            }
+            let wc = conditions.join(" AND ");
+            let order = COLUMNS[rng.below(9) as usize];
+            let end = match rng.below(3) {
+                0 => String::new(),
+                _ => format!(
+                    " ORDER BY {order}{} LIMIT {} OFFSET {}",
+                    rng.pick(&["", " DESC", ", id", " DESC, id DESC"]),
+                    1 + rng.below(20),
+                    rng.below(3)
+                ),
+            };
+            let kind = rng.below(8);
+            let sql = |wc: &str| match kind {
+                0 => format!("UPDATE t SET a = a + 1, x = 'new' WHERE {wc} RETURNING *"),
+                1 => format!("DELETE FROM t WHERE {wc} RETURNING *"),
+                2 => format!("SELECT count(*), sum(a), min(x) FROM t WHERE {wc}"),
+                3 => format!(
+                    "SELECT k, (SELECT count(*) FROM t WHERE t.a > s.a AND {wc}) FROM s
+                     WHERE k < 5 ORDER BY k"
+                ),
+                4 => format!(
+                    "SELECT t.id, s.k FROM (SELECT k FROM s) s JOIN t ON t.b = s.k WHERE {wc}"
+                ),
+                _ => format!("SELECT * FROM t WHERE {wc}{end}"),
+            };
+            // Rows that this transaction has changed before, or nothing.
+            let level = match i % 3 {
+                0 => "BEGIN",
+                1 => "BEGIN ISOLATION LEVEL SERIALIZABLE",
+                _ => "BEGIN; SET LOCAL kvist.track_reads = on",
+            };
+            let change = format!(
+                "{level}; UPDATE t SET a = {}, x = 'k3' WHERE id = {}; DELETE FROM t WHERE id = {};
+                 INSERT INTO t (id, a, b, x, v) VALUES (9000, 3, 3, 'k5', 0)",
+                rng.below(250),
+                1 + rng.below(400),
+                1 + rng.below(400),
+            );
+            let mut results = Vec::new();
+            for sql in [sql(&wc), sql(&format!("COALESCE({wc}, false)"))] {
+                if i % 4 > 0 {
+                    run(&mut s, &change);
+                } else {
+                    run(&mut s, "BEGIN");
+                }
+                let got = outcome(&mut s, &sql);
+                let after = got.is_ok().then(|| q(&mut s, "SELECT * FROM t"));
+                run(&mut s, "ROLLBACK");
+                results.push((sql, got, after));
+            }
+            let (fast, slow) = (&results[0], &results[1]);
+            // Rows that are not read cause no errors.
+            if slow.1.is_ok() || fast.1.is_err() {
+                assert_eq!((&fast.1, &fast.2), (&slow.1, &slow.2), "{}", fast.0);
+            }
+            failed += usize::from(slow.1.is_err());
+            if fast.1.is_ok() && slow.1.is_ok() {
+                let key_reads = reads(&mut s, &fast.0);
+                by_key += usize::from(key_reads.1 < reads(&mut s, &slow.0).1);
+                with_rows += usize::from(fast.1.as_ref().is_ok_and(|r| !r.is_empty()));
+            }
+        }
+    }
+    println!("{by_key} by key, {with_rows} with rows, {failed} failed");
+    assert!(
+        by_key > 150 && with_rows > 200 && failed < 450,
+        "{by_key} by key, {with_rows} with rows, {failed} failed"
+    );
+}
+
+/// Orders of 100 users, one per minute.
+fn orders() -> KvistStore {
+    let st = store();
+    run(
+        &mut sess(&st),
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT UNIQUE);
+         INSERT INTO users SELECT i, 'user' || i FROM generate_series(1, 100) i;
+         CREATE TABLE orders (id BIGINT PRIMARY KEY, user_id INT, org_id INT, at TIMESTAMPTZ,
+                              note TEXT);
+         INSERT INTO orders SELECT i, 1 + i % 100, i % 7,
+             '2026-01-01 00:00:00+00'::timestamptz + i * interval '1 minute', 'n' || i
+           FROM generate_series(1, 5000) i;
+         CREATE INDEX orders_user ON orders (user_id);
+         CREATE INDEX orders_at ON orders (at);
+         CREATE INDEX orders_org_at ON orders (org_id, at);
+         CREATE TABLE empty (id INT PRIMARY KEY)",
+    );
+    st
+}
+
+#[test]
+fn only_the_rows_with_the_value_are_read() {
+    let st = orders();
+    let mut s = sess(&st);
+    let at = "(SELECT at FROM orders WHERE id = 2500)";
+    let user = "(SELECT id FROM users WHERE email = 'user77')";
+    for (sql, max, want) in [
+        (
+            "SELECT id FROM orders WHERE id >= (SELECT id FROM orders WHERE id = 2500)
+             ORDER BY id LIMIT 2 OFFSET 1"
+                .to_string(),
+            20,
+            "2501;2502",
+        ),
+        (
+            format!("SELECT id FROM orders WHERE at <= {at} ORDER BY at DESC LIMIT 2"),
+            20,
+            "2500;2499",
+        ),
+        (
+            format!("SELECT id FROM orders WHERE at < {at} ORDER BY at DESC, id DESC LIMIT 2"),
+            20,
+            "2499;2498",
+        ),
+        (
+            format!("SELECT id FROM orders WHERE org_id = 1 AND at > {at} ORDER BY at LIMIT 2"),
+            20,
+            "2507;2514",
+        ),
+        (
+            "SELECT id FROM orders WHERE at > (SELECT max(at) FROM orders WHERE id > 4990)
+                - interval '3 minutes' ORDER BY id"
+                .into(),
+            40,
+            "4998;4999;5000",
+        ),
+        (
+            format!("SELECT count(*) FROM orders WHERE user_id = {user}"),
+            200,
+            "50",
+        ),
+        (
+            format!(
+                "SELECT count(*), max(id) FROM orders WHERE user_id = {user} AND note <> 'n76'"
+            ),
+            200,
+            "49|4976",
+        ),
+        (
+            format!("SELECT count(*) FROM orders o WHERE {user} = o.user_id"),
+            200,
+            "50",
+        ),
+        (
+            "SELECT id FROM orders WHERE id = (SELECT 5)".into(),
+            10,
+            "5",
+        ),
+        (
+            "SELECT id FROM orders WHERE id = ANY (SELECT id FROM users WHERE id < 4) ORDER BY id"
+                .into(),
+            20,
+            "1;2;3",
+        ),
+        (
+            format!("SELECT id FROM orders WHERE at BETWEEN {at} AND {at} + interval '1 minute'"),
+            20,
+            "2500;2501",
+        ),
+        (
+            format!("UPDATE orders SET note = 'x' WHERE id = {user} RETURNING id"),
+            10,
+            "77",
+        ),
+        (
+            format!("DELETE FROM orders WHERE id = {user} RETURNING id"),
+            10,
+            "77",
+        ),
+        (
+            "DELETE FROM orders WHERE id <= (SELECT min(id) + 1 FROM users WHERE id < 3)
+             RETURNING id"
+                .into(),
+            20,
+            "1;2",
+        ),
+        // Nothing can match.
+        (
+            "SELECT id FROM orders WHERE at < (SELECT at FROM orders WHERE id = 9999)".into(),
+            10,
+            "",
+        ),
+        (
+            "UPDATE orders SET note = 'x' WHERE id <= (SELECT id FROM users WHERE id = 999)
+             RETURNING id"
+                .into(),
+            10,
+            "",
+        ),
+    ] {
+        assert_eq!(q(&mut s, &format!("BEGIN; {sql}")), want, "{sql}");
+        run(&mut s, "ROLLBACK");
+        let (keys, scans) = reads(&mut s, &sql);
+        assert!(
+            keys <= max && scans == 0,
+            "{keys} keys, {scans} scans: {sql}"
+        );
+    }
+    // Reading most of the table one by one would be slower.
+    for sql in [
+        format!("SELECT count(*) FROM orders WHERE at > {at}"),
+        format!("SELECT * FROM orders WHERE at > {at}"),
+        format!("DELETE FROM orders WHERE at > {at}"),
+    ] {
+        assert_eq!(reads(&mut s, &sql).1, 1, "{sql}");
+    }
+}
+
+#[test]
+fn a_subquery_that_no_row_needs_changes_nothing() {
+    let st = orders();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE SEQUENCE seq;
+         CREATE FUNCTION next() RETURNS INT LANGUAGE sql VOLATILE
+           AS $$ SELECT nextval('seq')::int $$;
+         CREATE VIEW ids AS SELECT nextval('seq')::int AS id",
+    );
+    let many = "(SELECT id FROM users)";
+    let fails = "(SELECT 1 / 0)";
+    let counts = "(SELECT nextval('seq')::int)";
+    let calls = "(SELECT next())";
+    let reads_view = "(SELECT id FROM ids)";
+    for subquery in [many, fails, counts, calls, reads_view] {
+        for sql in [
+            format!("SELECT * FROM empty WHERE id = {subquery}"),
+            format!("SELECT * FROM empty WHERE id >= {subquery} ORDER BY id LIMIT 1"),
+            format!("SELECT count(*) FROM empty WHERE id = {subquery}"),
+            format!("UPDATE empty SET id = 1 WHERE id = {subquery}"),
+            format!("DELETE FROM empty WHERE id = {subquery}"),
+            format!("SELECT * FROM orders WHERE 1 = 0 AND id = {subquery}"),
+            format!("DELETE FROM orders WHERE false AND id = {subquery}"),
+            format!("SELECT * FROM orders WHERE note = 'no' AND id = {subquery}"),
+            format!("DELETE FROM orders WHERE note = 'no' AND id = {subquery}"),
+            format!("SELECT count(*) FROM orders WHERE note = 'no' AND id < {subquery}"),
+            format!("SELECT * FROM orders WHERE id = 1 OR id < 1 AND id = {subquery}"),
+        ] {
+            assert_eq!(code(&mut s, &sql), "ok", "{sql}");
+        }
+    }
+    let used = "SELECT last_value, is_called FROM seq";
+    assert_eq!(q(&mut s, used), "1|f");
+    // Once a row needs it.
+    for (subquery, want) in [(many, "21000"), (fails, "22012")] {
+        for sql in [
+            format!("SELECT * FROM orders WHERE id = {subquery}"),
+            format!("SELECT * FROM orders WHERE at IS NOT NULL AND user_id < {subquery}"),
+            format!("SELECT count(*) FROM orders WHERE id = {subquery}"),
+            format!("UPDATE orders SET note = '' WHERE id = {subquery}"),
+            format!("DELETE FROM orders WHERE id BETWEEN 1 AND {subquery}"),
+        ] {
+            assert_eq!(code(&mut s, &sql), want, "{sql}");
+        }
+    }
+    // These run once, not once for a plan and again for a row.
+    for (i, subquery) in [counts, calls, reads_view].into_iter().enumerate() {
+        let n = i + 1;
+        let sql = format!("SELECT id FROM orders WHERE id = {subquery}");
+        assert_eq!(q(&mut s, &sql), n.to_string(), "{sql}");
+        assert_eq!(q(&mut s, used), format!("{n}|t"), "{sql}");
+    }
+}
+
+/// It can take long, so it must not run if it is not needed, nor twice.
+#[test]
+fn a_slow_subquery_runs_once_at_most() {
+    let st = orders();
+    let mut s = sess(&st);
+    let slow = |of: &str, ms: u32| {
+        format!("(SELECT {of} FROM users WHERE id = 7 AND pg_sleep({ms} / 1000.0) IS NOT NULL)")
+    };
+    run(&mut s, "SET statement_timeout = '3s'");
+    let never = slow("id", 60_000);
+    for sql in [
+        format!("SELECT * FROM orders WHERE id = 9999 AND user_id = {never}"),
+        format!("UPDATE orders SET note = '' WHERE id = 9999 AND user_id = {never}"),
+        format!("SELECT * FROM orders WHERE user_id = 5000 AND id > {never}"),
+        format!("SELECT * FROM empty WHERE id = {never}"),
+        format!("EXPLAIN SELECT * FROM orders WHERE id = {never}"),
+        format!("EXPLAIN SELECT count(*) FROM orders WHERE id = {never}"),
+    ] {
+        assert_eq!(code(&mut s, &sql), "ok", "{sql}");
+    }
+    assert_eq!(
+        code(&mut s, &format!("SELECT * FROM orders WHERE id = {never}")),
+        "57014"
+    );
+    let once = slow("id", 100);
+    let at = slow("'2026-01-02 00:00:00+00'::timestamptz", 100);
+    for sql in [
+        // For each of 100 rows, this would take 10 seconds.
+        format!(
+            "SELECT count(*) FROM users u WHERE EXISTS
+               (SELECT 1 FROM orders o WHERE o.user_id = {once} AND o.org_id <> u.id)"
+        ),
+        format!(
+            "SELECT count(*) FROM users u, LATERAL
+               (SELECT * FROM orders o WHERE o.id = {once} AND o.org_id <> u.id) x"
+        ),
+        format!(
+            "SELECT count(*) FROM users u, LATERAL
+               (SELECT * FROM orders o WHERE o.at > {at} AND o.id > u.id
+                ORDER BY o.at LIMIT 1) x"
+        ),
+        format!("SELECT count(*) FROM orders WHERE at > {at}"),
+        format!("SELECT * FROM orders WHERE at > {at} AND id = {once}"),
+    ] {
+        assert_eq!(code(&mut s, &sql), "ok", "{sql}");
+    }
+}
+
+#[test]
+fn a_subquery_that_locks_runs_once() {
+    let st = orders();
+    let mut first = sess(&st);
+    let sql = "UPDATE orders SET note = 'done' WHERE id =
+                 (SELECT id FROM orders WHERE note LIKE 'n%' AND id < 10 ORDER BY id LIMIT 1
+                  FOR UPDATE SKIP LOCKED) RETURNING id";
+    run(&mut first, "BEGIN");
+    assert_eq!(q(&mut first, sql), "1");
+    // If it ran twice, this would be 3.
+    let mut second = sess(&st);
+    run(&mut second, "BEGIN");
+    assert_eq!(q(&mut second, sql), "2");
+    let mut third = sess(&st);
+    assert_eq!(q(&mut third, sql), "3");
+    run(&mut first, "COMMIT");
+    run(&mut second, "COMMIT");
+    assert_eq!(q(&mut third, sql), "4");
+}
+
+#[test]
+fn a_prepared_statement_runs_its_subquery_each_time() {
+    let st = orders();
+    let mut s = sess(&st);
+    let cursor = "SELECT id FROM orders WHERE id >= (SELECT id FROM orders WHERE id = $1)
+                  ORDER BY id LIMIT 2 OFFSET 1";
+    run(&mut s, &format!("PREPARE page (bigint) AS {cursor}"));
+    run(
+        &mut s,
+        "PREPARE mine (text) AS SELECT count(*) FROM orders
+           WHERE user_id = (SELECT id FROM users WHERE email = $1)",
+    );
+    for (sql, want) in [
+        ("EXECUTE page (10)", "11;12"),
+        ("EXECUTE page (4000)", "4001;4002"),
+        ("EXECUTE page (4999)", "5000"),
+        ("EXECUTE page (9999)", ""),
+        ("EXECUTE page (NULL)", ""),
+        ("EXECUTE mine ('user3')", "50"),
+        ("EXECUTE mine ('nobody')", "0"),
+        ("UPDATE users SET email = 'nobody' WHERE id = 5", ""),
+        ("EXECUTE mine ('nobody')", "50"),
+    ] {
+        assert_eq!(q(&mut s, sql), want, "{sql}");
+    }
+}
+
+#[test]
+fn types_that_do_not_fit_are_compared_as_before() {
+    let st = orders();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+         CREATE TABLE k (id INT PRIMARY KEY, u UUID UNIQUE, m mood, n NUMERIC, f FLOAT4);
+         CREATE INDEX k_m ON k (m); CREATE INDEX k_n ON k (n); CREATE INDEX k_f ON k (f);
+         INSERT INTO k SELECT i, md5(i::text)::uuid,
+             (ARRAY['sad', 'ok', 'happy']::mood[])[1 + i % 3], i / 2.0, i / 10.0
+           FROM generate_series(1, 300) i",
+    );
+    for condition in [
+        "u = (SELECT md5('7')::uuid)",
+        "u = (SELECT md5('7'))",
+        "u = (SELECT md5('7')::text::uuid)",
+        "id = (SELECT 7.0)",
+        "id = (SELECT 7.5)",
+        "id < (SELECT 7.5)",
+        "id <= (SELECT 7.5) AND id >= (SELECT 2.5)",
+        "id < (SELECT 'NaN'::numeric)",
+        "id > (SELECT 'NaN'::numeric)",
+        "id = (SELECT 5000000000)",
+        "id < (SELECT 5000000000)",
+        "id > (SELECT -5000000000)",
+        "id < (SELECT 1e30)",
+        "id = (SELECT 7::float8)",
+        "id = (SELECT NULL)",
+        "id = (SELECT '7')",
+        "n = (SELECT 7)",
+        "n > (SELECT 140::bigint)",
+        "f = (SELECT 0.7)",
+        "f = (SELECT 0.7::float8)",
+        "f = (SELECT 0.7::float4)",
+        "f >= (SELECT 29.5::float4)",
+        "m = (SELECT 'ok'::mood)",
+        "m > (SELECT 'ok'::mood)",
+        "m >= (SELECT m FROM k WHERE id = 1)",
+        "id = (SELECT 2147483647) + 1",
+        "(SELECT 7) = id",
+    ] {
+        let sql = |c: &str| format!("SELECT id FROM k WHERE {c} ORDER BY id");
+        let want = outcome(&mut s, &sql(&format!("COALESCE({condition}, false)")));
+        assert_eq!(outcome(&mut s, &sql(condition)), want, "{condition}");
+    }
+}
+
+#[test]
+fn names_of_other_tables_are_not_mixed_up() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT); INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+         CREATE SCHEMA other; CREATE TABLE other.t (id INT PRIMARY KEY, a INT);
+         INSERT INTO other.t VALUES (1, 30), (2, 1), (3, 3)",
+    );
+    for (sql, want) in [
+        (
+            "SELECT a FROM t WHERE id = (SELECT id FROM other.t WHERE a = 1)",
+            "20",
+        ),
+        (
+            "SELECT a FROM other.t WHERE id = (SELECT id FROM t WHERE a = 30)",
+            "3",
+        ),
+        (
+            "SELECT x.a FROM t x WHERE x.id = (SELECT t.id FROM t WHERE t.a = 20)",
+            "20",
+        ),
+        (
+            "SELECT a FROM t WHERE a = (SELECT a FROM other.t o WHERE o.id = t.id)",
+            "",
+        ),
+        (
+            "WITH t AS (SELECT 3 AS id) SELECT a FROM other.t WHERE id = (SELECT id FROM t)",
+            "3",
+        ),
+        (
+            "WITH x AS (SELECT 2 AS id) SELECT a FROM t WHERE id = (SELECT id FROM x)",
+            "20",
+        ),
+        (
+            "WITH x AS (SELECT 2 AS id), y AS (SELECT a FROM t WHERE id = (SELECT id FROM x))
+             SELECT a FROM y",
+            "20",
+        ),
+        (
+            "WITH RECURSIVE r AS (SELECT 1 AS id UNION ALL
+               SELECT t.id + 1 FROM t WHERE t.id = (SELECT max(id) FROM r))
+             SELECT id FROM r",
+            "1;2;3;4",
+        ),
+        (
+            "SELECT a FROM t WHERE id = (SELECT 3) AND ctid IS NOT NULL",
+            "30",
+        ),
+    ] {
+        assert_eq!(q(&mut s, sql), want, "{sql}");
+    }
+}
+
+#[test]
+fn explain_shows_the_index() {
+    let st = orders();
+    let mut s = sess(&st);
+    for (condition, want) in [
+        ("id = (SELECT 1 / 0)", "PkLookup"),
+        (
+            "user_id = (SELECT id FROM users WHERE email = 'a')",
+            "IndexScan on orders using orders_user",
+        ),
+        (
+            "at > (SELECT max(at) FROM orders)",
+            "IndexRangeScan on orders using orders_at",
+        ),
+        ("id = 5 AND at > (SELECT max(at) FROM orders)", "PkLookup"),
+        ("note = (SELECT 'n5')", "SeqScan"),
+        ("id = (SELECT nextval('seq'))", "SeqScan"),
+        ("id = (SELECT id FROM users FOR UPDATE)", "SeqScan"),
+        (
+            "id = (SELECT u.id FROM users u WHERE u.id = orders.user_id)",
+            "SeqScan",
+        ),
+    ] {
+        let sql = format!("EXPLAIN SELECT * FROM orders WHERE {condition}");
+        let plan = q(&mut s, &sql);
+        assert!(plan.contains(want), "{condition}: {plan}");
+        let runs_first = want != "SeqScan" && !condition.starts_with("id = 5");
+        assert_eq!(
+            plan.contains("runs first"),
+            runs_first,
+            "{condition}: {plan}"
+        );
+    }
+}
+
+/// What the subquery has read counts, and so do the rows that its value found.
+#[test]
+fn serializable_transactions_depend_on_the_subquery_and_its_rows() {
+    for sql in [
+        "UPDATE orders SET note = 'x' WHERE id = (SELECT id FROM users WHERE email = 'user7')",
+        "DELETE FROM orders WHERE id = (SELECT id FROM users WHERE email = 'user7')",
+        "SELECT * FROM orders WHERE id = (SELECT id FROM users WHERE email = 'user7')",
+        "SELECT count(*) FROM orders WHERE id = (SELECT id FROM users WHERE email = 'user7')",
+        "SELECT * FROM orders WHERE id >= (SELECT id FROM users WHERE email = 'user7')
+           ORDER BY id LIMIT 1",
+    ] {
+        for (other, want) in [
+            ("UPDATE orders SET note = 'y' WHERE id = 900", "ok"),
+            ("UPDATE orders SET note = 'y' WHERE id = 7", "40001"),
+            ("UPDATE users SET email = 'gone' WHERE id = 7", "40001"),
+        ] {
+            let st = orders();
+            let mut s = sess(&st);
+            run(&mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+            run(&mut s, sql);
+            run(&mut sess(&st), other);
+            let got = code(&mut s, "INSERT INTO empty VALUES (1); COMMIT");
+            assert_eq!(got, want, "{sql}; {other}");
+        }
+    }
+    // Each one reads what the other one writes.
+    let st = orders();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    for (s, email) in [(&mut a, "user7"), (&mut b, "user8")] {
+        run(s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+        let sql = format!(
+            "SELECT * FROM orders WHERE id = (SELECT id FROM users WHERE email = '{email}')"
+        );
+        run(s, &sql);
+    }
+    run(&mut a, "UPDATE users SET email = 'x' WHERE id = 8");
+    run(&mut b, "UPDATE users SET email = 'y' WHERE id = 7");
+    run(&mut a, "COMMIT");
+    assert_eq!(code(&mut b, "COMMIT"), "40001");
+}
+
+/// Another session changes the row, or the value that it is looked up by, and commits while the
+/// statement waits for it.
+#[test]
+fn rows_changed_by_others_are_checked_again() {
+    let update = "UPDATE orders SET org_id = 99 WHERE user_id =
+                    (SELECT id FROM users WHERE email = 'user7') AND id < 100";
+    let delete = "DELETE FROM orders WHERE id = (SELECT id FROM users WHERE email = 'user7')";
+    for (level, sql, change, want) in [
+        ("READ COMMITTED", update, "note = 'new'", "1"),
+        ("READ COMMITTED", update, "user_id = 50", "0"),
+        ("READ COMMITTED", delete, "note = 'new'", "1"),
+        ("REPEATABLE READ", update, "note = 'new'", "40001"),
+        ("REPEATABLE READ", delete, "note = 'new'", "40001"),
+    ] {
+        let st = orders();
+        let mut first = sess(&st);
+        let id = if sql == update { 6 } else { 7 };
+        run(
+            &mut first,
+            &format!("BEGIN; UPDATE orders SET {change} WHERE id = {id}"),
+        );
+        let (tx, started) = channel();
+        std::thread::scope(|scope| {
+            let st = &st;
+            let second = scope.spawn(move || {
+                let mut s = sess(st);
+                run(&mut s, "SET lock_timeout = '20s'");
+                run(
+                    &mut s,
+                    &format!("BEGIN ISOLATION LEVEL {level}; SELECT 1 FROM users WHERE id = 1"),
+                );
+                tx.send(()).unwrap();
+                let res = s.execute_sql(sql);
+                let done = res.map(|r| r.last().unwrap().rows_affected.to_string());
+                let done = done.unwrap_or_else(|e| e.sqlstate().into());
+                match code(&mut s, "COMMIT") {
+                    "ok" => done,
+                    e => e.into(),
+                }
+            });
+            started.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            run(&mut first, "COMMIT");
+            assert_eq!(second.join().unwrap(), want, "{level}: {sql}; {change}");
+        });
+    }
+}
+
+/// The subquery and the table are read as of the same moment.
+#[test]
+fn a_statement_has_one_snapshot() {
+    let st = store();
+    run(
+        &mut sess(&st),
+        "CREATE TABLE cur (k INT PRIMARY KEY, id INT); INSERT INTO cur VALUES (1, 1);
+         CREATE TABLE t (id INT PRIMARY KEY, v INT);
+         INSERT INTO t SELECT i, i FROM generate_series(2, 60) i; INSERT INTO t VALUES (1, 0)",
+    );
+    // There is always exactly one row with `v = 0`, and `cur` names it.
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut s = sess(&st);
+            for i in 0..600 {
+                let (from, to) = (1 + i % 60, 1 + (i + 1) % 60);
+                run(
+                    &mut s,
+                    &format!(
+                        "BEGIN; UPDATE t SET v = id WHERE id = {from};
+                         UPDATE t SET v = 0 WHERE id = {to}; UPDATE cur SET id = {to}; COMMIT"
+                    ),
+                );
+            }
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let mut s = sess(&st);
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let sql = "SELECT v FROM t WHERE id = (SELECT id FROM cur WHERE k = 1)";
+            assert_eq!(q(&mut s, sql), "0");
+            assert_eq!(q(&mut s, &format!("BEGIN; {sql}")), "0");
+            run(&mut s, "COMMIT");
+        }
+    });
+}
+
+#[test]
+fn earlier_writes_of_the_transaction_count() {
+    let st = orders();
+    let mut s = sess(&st);
+    let mine = "SELECT count(*) FROM orders WHERE id = (SELECT id FROM users WHERE email = 'me')";
+    run(&mut s, "BEGIN; INSERT INTO users VALUES (6000, 'me')");
+    assert_eq!(q(&mut s, mine), "0");
+    run(&mut s, "SAVEPOINT a; INSERT INTO orders (id) VALUES (6000)");
+    assert_eq!(q(&mut s, mine), "1");
+    run(&mut s, "ROLLBACK TO a");
+    assert_eq!(q(&mut s, mine), "0");
+    // Not those of the same statement.
+    let sql = "WITH w AS (INSERT INTO users VALUES (6001, 'new') RETURNING id)
+               SELECT count(*) FROM orders WHERE id = (SELECT 1 FROM users WHERE email = 'new')";
+    assert_eq!(q(&mut s, sql), "0");
+    let sql = "WITH w AS (UPDATE orders SET note = 'w' WHERE id = 3 RETURNING id)
+               UPDATE orders SET note = 'v' WHERE id = (SELECT id FROM w) RETURNING id";
+    assert_eq!(q(&mut s, sql), "");
+    run(&mut s, "ROLLBACK");
+}
+
+/// Nobody runs a live query again just because time goes on.
+#[test]
+fn live_queries_do_not_depend_on_when_they_ran() {
+    let st = orders();
+    let mut s = sess(&st);
+    run(&mut s, "CREATE VIEW clock AS SELECT now() AS at");
+    for subquery in [
+        "(SELECT now())",
+        "(SELECT max(at) FROM orders WHERE at < now())",
+        "(SELECT at FROM clock)",
+        "(SELECT '2026-01-01'::timestamptz) + (now() - now())",
+    ] {
+        let sql = format!("SELECT * FROM orders WHERE at = {subquery}");
+        assert!(reads(&mut s, &sql).1 >= 1, "{sql}");
+    }
+}
+
+#[test]
+fn values_in_branches_and_the_past() {
+    let st = orders();
+    let mut s = sess(&st);
+    std::thread::sleep(Duration::from_millis(10));
+    let before = q(&mut s, "SELECT now()");
+    std::thread::sleep(Duration::from_millis(10));
+    st.create_branch("b", "main").unwrap();
+    run(&mut s, "UPDATE orders SET note = 'main' WHERE id = 7");
+    let mut b = Session::new(st.clone(), "b");
+    run(
+        &mut b,
+        "UPDATE users SET id = 8000 WHERE id = 8; UPDATE users SET id = 8 WHERE id = 7",
+    );
+    let sql = "SELECT id, note FROM orders WHERE id = (SELECT id FROM users WHERE email = 'user7')";
+    assert_eq!(q(&mut s, sql), "7|main");
+    assert_eq!(q(&mut b, sql), "8|n8");
+    let old = sql.replacen("orders", &format!("orders AS OF '{before}'"), 1);
+    assert_eq!(q(&mut s, &old), "7|n7");
+}
+
+#[test]
+fn a_parameter_in_the_subquery_can_have_any_type() {
+    let st = orders();
+    let mut s = sess(&st);
+    let sql = "SELECT id FROM orders WHERE id = (SELECT id FROM users WHERE email = $1)";
+    let mut find = |v: Value| {
+        let res = s.execute_stmt(&parse_one(sql).unwrap(), &[v]).unwrap();
+        res.rows.first().map(|r| r[0].to_pg_text())
+    };
+    assert_eq!(find(Value::Text("user9".into())).as_deref(), Some("9"));
+    assert_eq!(find(Value::Text("user10".into())).as_deref(), Some("10"));
+    assert_eq!(find(Value::Null), None);
+}

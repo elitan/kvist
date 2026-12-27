@@ -127,7 +127,7 @@ impl Session {
 }
 
 /// `None` if it cannot be computed, or not once for all rows.
-fn fixed_value(e: &Expr, env: &RowEnv<'_>) -> Option<Value> {
+pub(super) fn fixed_value(e: &Expr, env: &RowEnv<'_>) -> Option<Value> {
     let before = volatile_calls();
     eval_expr(e, env)
         .ok()
@@ -151,7 +151,7 @@ pub(crate) fn is_never_true(condition: &Expr, env: &RowEnv<'_>) -> bool {
             return Some(false);
         }
         // What depends on time or on settings can be true later, for a live query.
-        if !is_constant(e) || contains_subquery(e) || find_mutable_call(e).is_some() {
+        if !is_constant(e, false) || contains_subquery(e) || find_mutable_call(e).is_some() {
             return None;
         }
         match fixed_value(e, env) {
@@ -391,13 +391,14 @@ operands!(for_each_operand_mut, mut);
 
 /// Is this a constant that has to be computed, and can be without the session?
 fn is_foldable(e: &Expr) -> bool {
-    !is_const_or_param(e) && is_constant(e) && !contains_volatile(e) && !contains_subquery(e)
+    !is_const_or_param(e) && is_constant(e, false) && !contains_volatile(e) && !contains_subquery(e)
 }
 
-/// Only constants and what is made of them. `CASE` is not worth it.
-fn is_constant(e: &Expr) -> bool {
+/// Only constants and what is made of them, or of `subqueries`. `CASE` is not worth it.
+pub(super) fn is_constant(e: &Expr, subqueries: bool) -> bool {
     let is_plain = match e {
         Expr::Literal(_) | Expr::Param(_) => return true,
+        Expr::Subquery(_) => return subqueries,
         Expr::Cast { type_name, .. } => type_name.is_none(),
         Expr::Unary { .. }
         | Expr::Binary { .. }
@@ -417,11 +418,11 @@ fn is_constant(e: &Expr) -> bool {
         _ => false,
     };
     let mut found = is_plain;
-    for_each_child(e, &mut |e| found = found && is_constant(e));
+    for_each_child(e, &mut |e| found = found && is_constant(e, subqueries));
     found
 }
 
-fn is_clock(name: &str) -> bool {
+pub(super) fn is_clock(name: &str) -> bool {
     [
         "now",
         "statement_timestamp",
@@ -436,7 +437,7 @@ fn is_clock(name: &str) -> bool {
     .any(|n| name.eq_ignore_ascii_case(n))
 }
 
-fn uses_clock(e: &Expr) -> bool {
+pub(super) fn uses_clock(e: &Expr) -> bool {
     let mut found = match e {
         // The offset of a time zone can be the one of today.
         Expr::Function { name, .. } => is_clock(name) || name.eq_ignore_ascii_case("timezone"),

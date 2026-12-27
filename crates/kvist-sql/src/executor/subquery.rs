@@ -448,8 +448,13 @@ impl Session {
         }
     }
 
+    /// The result of a subquery that has run, if it is the same for all rows.
+    pub(super) fn known_result(&self, sq: &Query) -> Option<Arc<QueryResult>> {
+        self.subqueries.borrow().get(&sq.id)?.result.clone()
+    }
+
     /// [`Statement::is_read_only`] for a query and the views that it reads.
-    fn is_read_only_with_views(&self, query: &Query) -> SqlResult<bool> {
+    pub(super) fn is_read_only_with_views(&self, query: &Query) -> SqlResult<bool> {
         let mut seen = HashSet::new();
         let mut queries = vec![query.clone()];
         while let Some(query) = queries.pop() {
