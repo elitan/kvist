@@ -131,6 +131,15 @@ fn listed(rng: &mut Rng) -> String {
         _ => format!("o.{c}"),
     };
     let more = rng.pick(&["", "", "", " ORDER BY o.k LIMIT 3"]);
+    if rng.below(4) == 0 {
+        let (row, items) = [
+            ("t.a, t.b", "o.a, o.b"),
+            ("t.b, t.a", "o.b, o.k"),
+            ("t.n, t.b + 0, t.a", "o.n, o.b, o.a"),
+            ("t.x, t.id", "o.x, o.id"),
+        ][rng.below(4) as usize];
+        return format!("({row}) {not}IN (SELECT {items} FROM s o WHERE {filter}{more})");
+    }
     format!("t.{c} {not}IN (SELECT {item} FROM s o WHERE {filter}{more})")
 }
 
@@ -751,6 +760,8 @@ fn several_columns_are_looked_up_together() {
         for sql in [
             "UPDATE t SET v = -1 FROM s WHERE t.a = s.a AND t.b = s.b RETURNING t.v",
             "DELETE FROM t USING s WHERE s.b = t.b AND s.a = t.a RETURNING t.v",
+            "UPDATE t SET v = -1 WHERE (b, a) IN (SELECT b, a FROM s) RETURNING t.v",
+            "SELECT v FROM t WHERE (a, b) IN (SELECT a, b FROM s)",
         ] {
             let sql = (sql.replace("UPDATE t", &format!("UPDATE {table} t")))
                 .replace("FROM t", &format!("FROM {table} t"));
@@ -760,6 +771,29 @@ fn several_columns_are_looked_up_together() {
             // Reading all of the table would be one.
             assert!((50..400).contains(&reads), "{sql}: {reads}");
             run(&mut s, "ROLLBACK");
+        }
+    }
+}
+
+/// No row has these keys, so none is left that would report it.
+#[test]
+fn a_subquery_with_the_wrong_number_of_columns_is_an_error() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE p (a INT, b INT, PRIMARY KEY (a, b));
+         INSERT INTO p SELECT i / 100, i % 100 FROM generate_series(0, 9999) i;
+         CREATE TABLE s (a INT, b INT); INSERT INTO s VALUES (500, 500)",
+    );
+    for condition in [
+        "a IN (SELECT a, b FROM s)",
+        "(a, b) IN (SELECT a FROM s)",
+        "(a, b) IN (SELECT a, b, b FROM s)",
+    ] {
+        for sql in ["SELECT * FROM p", "DELETE FROM p"] {
+            let sql = format!("{sql} WHERE {condition}");
+            assert_eq!(code(&mut s, &sql), "42601", "{sql}");
         }
     }
 }
