@@ -189,7 +189,7 @@ const GEOGRAPHY_OID: i64 = 499_002;
 
 /// The built-in types: OID, name, length, category, element type and array type. The array types
 /// follow from these.
-const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 35] = [
+const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 37] = [
     (16, "bool", 1, "B", 0, 1000),
     (17, "bytea", -1, "U", 0, 1001),
     (18, "char", 1, "S", 0, 1002),
@@ -202,8 +202,10 @@ const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 35] = [
     (26, "oid", 4, "N", 0, 1028),
     (30, "oidvector", -1, "A", 26, 1013),
     (114, "json", -1, "U", 0, 199),
+    (650, "cidr", -1, "I", 0, 651),
     (700, "float4", 4, "N", 0, 1021),
     (701, "float8", 8, "N", 0, 1022),
+    (869, "inet", -1, "I", 0, 1041),
     (1042, "bpchar", -1, "S", 0, 1014),
     (1043, "varchar", -1, "S", 0, 1015),
     (1082, "date", 4, "D", 0, 1182),
@@ -323,6 +325,8 @@ fn default_btree_opclass_oid(dt: &DataType) -> i64 {
         DataType::Interval => 3130,
         DataType::Time => 3131,
         DataType::Timetz => 3132,
+        DataType::Inet => 3133,
+        DataType::Cidr => 3134,
         DataType::Uuid => 2968,
         DataType::Bytea => 3121,
         DataType::Jsonb => 4036,
@@ -2576,6 +2580,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     (3130, "interval_ops", 1186),
                     (3131, "time_ops", 1083),
                     (3132, "timetz_ops", 1266),
+                    (3133, "inet_ops", 869),
+                    (3134, "cidr_ops", 650),
                     (2968, "uuid_ops", 2950),
                     (3121, "bytea_ops", 17),
                     (4036, "jsonb_ops", 3802),

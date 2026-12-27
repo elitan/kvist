@@ -454,6 +454,7 @@ fn check_comparable(op: &str, l: &Value, r: &Value) -> SqlResult<()> {
         Value::Spatial(_) => 12,
         Value::Time(_) | Value::Timetz(_) => 13,
         Value::Row(_) => 14,
+        Value::Inet(_) => 15,
     };
     match (class(l), class(r)) {
         (0, _) | (_, 0) => Ok(()),
@@ -2070,6 +2071,8 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 Some(crate::geo::functions::call)
             } else if crate::encoding::result_type(other).is_some() {
                 Some(crate::encoding::call)
+            } else if crate::net::is_function(other) {
+                Some(crate::net::call)
             } else {
                 None
             };

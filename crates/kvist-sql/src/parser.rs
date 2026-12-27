@@ -2721,6 +2721,8 @@ impl Parser {
             }
             "bytea" | "blob" => DataType::Bytea,
             "uuid" => DataType::Uuid,
+            "inet" => DataType::Inet,
+            "cidr" => DataType::Cidr,
             "date" => DataType::Date,
             "timestamp" => {
                 self.skip_type_modifiers();
@@ -5450,6 +5452,8 @@ impl Parser {
             "text",
             "varchar",
             "uuid",
+            "inet",
+            "cidr",
             "date",
             "time",
             "timetz",

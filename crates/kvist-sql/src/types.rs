@@ -15,6 +15,7 @@ use crate::format;
 use crate::geo::functions::to_spatial;
 use crate::geo::{GeometryTypeConstraint, SpatialKind, SpatialValue};
 use crate::interval::{MICROS_PER_DAY, PgInterval};
+use crate::net::{PGSQL_AF_INET, PGSQL_AF_INET6, PgInet};
 use crate::numeric::PgNumeric;
 use crate::tsearch::{TsQuery, TsVector};
 
@@ -31,6 +32,8 @@ pub enum DataType {
     Text,
     Bytea,
     Uuid,
+    Inet,
+    Cidr,
     Date,
     Time,
     Timetz,
@@ -96,8 +99,10 @@ impl DataType {
             Self::Int2 => 21,
             Self::Int4 => 23,
             Self::Text => 25,
+            Self::Cidr => 650,
             Self::Float4 => 700,
             Self::Float8 => 701,
+            Self::Inet => 869,
             Self::Date => 1082,
             Self::Time => 1083,
             Self::Timetz => 1266,
@@ -118,12 +123,14 @@ impl DataType {
             Self::Array(inner) => match inner.as_ref() {
                 Self::Bool => 1000,
                 Self::Bytea => 1001,
+                Self::Cidr => 651,
                 Self::Int2 => 1005,
                 Self::Int4 => 1007,
                 Self::Text => 1009,
                 Self::Int8 => 1016,
                 Self::Float4 => 1021,
                 Self::Float8 => 1022,
+                Self::Inet => 1041,
                 Self::Date => 1182,
                 Self::Time => 1183,
                 Self::Timetz => 1270,
@@ -169,6 +176,8 @@ impl DataType {
             Self::Text => "text".into(),
             Self::Bytea => "bytea".into(),
             Self::Uuid => "uuid".into(),
+            Self::Inet => "inet".into(),
+            Self::Cidr => "cidr".into(),
             Self::Date => "date".into(),
             Self::Time => "time".into(),
             Self::Timetz => "timetz".into(),
@@ -198,6 +207,8 @@ impl DataType {
             Self::Text => "text".into(),
             Self::Bytea => "bytea".into(),
             Self::Uuid => "uuid".into(),
+            Self::Inet => "inet".into(),
+            Self::Cidr => "cidr".into(),
             Self::Date => "date".into(),
             Self::Time => "time without time zone".into(),
             Self::Timetz => "time with time zone".into(),
@@ -223,8 +234,10 @@ impl DataType {
             20 => Self::Int8,
             21 => Self::Int2,
             23 | 26 => Self::Int4,
+            650 => Self::Cidr,
             700 => Self::Float4,
             701 => Self::Float8,
+            869 => Self::Inet,
             1082 => Self::Date,
             1083 => Self::Time,
             1266 => Self::Timetz,
@@ -236,6 +249,7 @@ impl DataType {
             3802 | 114 => Self::Jsonb,
             3614 => Self::TsVector,
             3615 => Self::TsQuery,
+            651 => Self::Array(Box::new(Self::Cidr)),
             1000 => Self::Array(Box::new(Self::Bool)),
             1001 => Self::Array(Box::new(Self::Bytea)),
             1005 => Self::Array(Box::new(Self::Int2)),
@@ -244,6 +258,7 @@ impl DataType {
             1016 => Self::Array(Box::new(Self::Int8)),
             1021 => Self::Array(Box::new(Self::Float4)),
             1022 => Self::Array(Box::new(Self::Float8)),
+            1041 => Self::Array(Box::new(Self::Inet)),
             1115 => Self::Array(Box::new(Self::Timestamp)),
             1182 => Self::Array(Box::new(Self::Date)),
             1183 => Self::Array(Box::new(Self::Time)),
@@ -276,6 +291,7 @@ pub enum Value {
     Text(String),
     Bytea(Vec<u8>),
     Uuid(Uuid),
+    Inet(PgInet),
     /// `TIMESTAMPTZ`: microseconds since the UNIX epoch (UTC). Rows written by older versions
     /// also use it for `TIMESTAMP` columns.
     Timestamp(i64),
@@ -329,6 +345,13 @@ impl Value {
             Self::Text(_) => DataType::Text,
             Self::Bytea(_) => DataType::Bytea,
             Self::Uuid(_) => DataType::Uuid,
+            Self::Inet(net) => {
+                if net.is_cidr {
+                    DataType::Cidr
+                } else {
+                    DataType::Inet
+                }
+            }
             Self::Timestamp(_) => DataType::Timestamptz,
             Self::LocalTimestamp(_) => DataType::Timestamp,
             Self::Date(_) => DataType::Date,
@@ -484,6 +507,8 @@ impl Value {
             | (Self::Text(_), DataType::Text)
             | (Self::Timestamp(_), DataType::Timestamptz)
             | (Self::LocalTimestamp(_), DataType::Timestamp) => Ok(self),
+            (Self::Inet(net), DataType::Inet) if !net.is_cidr => Ok(self),
+            (Self::Inet(net), DataType::Cidr) if net.is_cidr => Ok(self),
             _ => self.cast_to(target),
         }
     }
@@ -569,6 +594,8 @@ impl Value {
             DataType::Text => Ok(Value::Text(match self {
                 // A cast spells booleans out; plain output does not.
                 Self::Bool(b) => b.to_string(),
+                // PostgreSQL `inet::text` (`network_show`) always includes `/prefixlen`.
+                Self::Inet(net) => net.to_text_cast(),
                 _ => self.to_pg_text(),
             })),
             DataType::Bytea => match self {
@@ -583,6 +610,16 @@ impl Value {
                     SqlError::invalid_value(format!("invalid input syntax for type uuid: \"{s}\""))
                 }),
                 _ => Err(SqlError::invalid_value("cannot cast to uuid")),
+            },
+            DataType::Inet => match self {
+                Self::Inet(net) => Ok(Self::Inet(net.as_inet())),
+                Self::Text(s) => PgInet::parse_inet(s).map(Self::Inet),
+                _ => Err(self.cannot_cast(target)),
+            },
+            DataType::Cidr => match self {
+                Self::Inet(net) => Ok(Self::Inet(net.as_cidr())),
+                Self::Text(s) => PgInet::parse_cidr(s).map(Self::Inet),
+                _ => Err(self.cannot_cast(target)),
             },
             DataType::Date => match self {
                 Self::Date(d) => Ok(Self::Date(*d)),
@@ -715,6 +752,7 @@ impl Value {
             Self::Text(s) => s.clone(),
             Self::Bytea(b) => format!("\\x{}", encode_hex(b)),
             Self::Uuid(u) => u.to_string(),
+            Self::Inet(net) => net.to_pg_text(),
             Self::Date(days) => format::date_text(*days),
             Self::Time(us) => format::time_text(*us),
             Self::Timetz(t) => t.to_pg_text(),
@@ -745,6 +783,8 @@ impl Value {
             (Self::Timestamp(us) | Self::LocalTimestamp(us), DataType::Timestamptz) => {
                 format::timestamp_text(*us, "+00")
             }
+            (Self::Inet(net), DataType::Inet) => net.as_inet().to_pg_text(),
+            (Self::Inet(net), DataType::Cidr) => net.as_cidr().to_pg_text(),
             (Self::Array(items), DataType::Array(inner)) => {
                 array_text(items, &|v| v.to_column_text(inner))
             }
@@ -807,6 +847,7 @@ impl Value {
                     .unwrap_or_else(|| us.to_string())
             }
             Self::Interval(iv) => iv.index_key_text(),
+            Self::Inet(net) => net.to_text_cast(),
             Self::Jsonb(j) => j.to_string(),
             Self::Array(items) => array_text(items, &Self::index_key_text),
             _ => self.to_pg_text(),
@@ -833,6 +874,7 @@ impl Value {
             (Self::Text(a), Self::Text(b)) => Some(a.cmp(b)),
             (Self::Bytea(a), Self::Bytea(b)) => Some(a.cmp(b)),
             (Self::Uuid(a), Self::Uuid(b)) => Some(a.cmp(b)),
+            (Self::Inet(a), Self::Inet(b)) => Some(a.cmp(b)),
             (Self::Date(a), Self::Date(b)) => Some(a.cmp(b)),
             (Self::Time(a), Self::Time(b)) => Some(a.cmp(b)),
             (Self::Timetz(a), Self::Timetz(b)) => Some(a.cmp(b)),
@@ -885,6 +927,7 @@ impl Value {
             Self::Float64(_)
             | Self::Bool(_)
             | Self::Uuid(_)
+            | Self::Inet(_)
             | Self::Date(_)
             | Self::Time(_)
             | Self::Timetz(_)
@@ -1024,6 +1067,10 @@ pub fn encode_sort_key(values: &[Value], out: &mut Vec<u8>) {
                 out.push(0x0D);
                 t.encode_sort_key(out);
             }
+            Value::Inet(net) => {
+                out.push(0x0E);
+                net.encode_sort_key(out);
+            }
             Value::Row(row) => {
                 out.push(0x09);
                 let mut fields = Vec::new();
@@ -1059,6 +1106,11 @@ pub fn sort_key_value_len(key: &[u8]) -> Option<usize> {
         0x07 => 5,
         0x02 | 0x03 | 0x08 | 0x0C => 9,
         0x0D => 13,
+        0x0E => match *key.get(1)? {
+            PGSQL_AF_INET => 11,
+            PGSQL_AF_INET6 => 35,
+            _ => return None,
+        },
         0x06 => 17,
         0x0A => match key.get(1)? {
             // Weight and digits, up to the end mark.
@@ -1211,7 +1263,7 @@ fn size_of_value(tag: u8) -> Option<Size> {
         6 | 13 => Size::Fixed(16),
         8 => Size::Fixed(4),
         20 => Size::Fixed(12),
-        4 | 5 | 9 | 12 | 14 | 15 | 17 | 18 => Size::Counted(1),
+        4 | 5 | 9 | 12 | 14 | 15 | 17 | 18 | 22 => Size::Counted(1),
         10 => Size::Counted(4),
         11 | 21 => Size::Items,
         _ => return None,
@@ -1466,14 +1518,14 @@ fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
             *pos += 4;
             Ok(())
         } // Date
-        4 | 5 | 9 | 12 | 14 | 15 | 17 | 18 => {
+        4 | 5 | 9 | 12 | 14 | 15 | 17 | 18 | 22 => {
             if *pos + 4 > src.len() {
                 return Err(SqlError::internal("truncated varlen"));
             }
             let len = u32::from_le_bytes(src[*pos..*pos + 4].try_into().unwrap()) as usize;
             *pos += 4 + len;
             Ok(())
-        } // Text | Bytea | Jsonb | Numeric | TsVector | TsQuery | Spatial
+        } // Text | Bytea | Jsonb | Numeric | TsVector | TsQuery | Spatial | Inet
         10 => {
             if *pos + 4 > src.len() {
                 return Err(SqlError::internal("truncated vector"));
@@ -1613,6 +1665,12 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
                 encode_value(v, out);
             }
         }
+        Value::Inet(net) => {
+            out.push(22);
+            let b = net.to_pg_binary();
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(&b);
+        }
     }
 }
 
@@ -1722,6 +1780,10 @@ fn decode_value(src: &[u8], pos: &mut usize) -> SqlResult<Value> {
         20 => Ok(Value::Timetz(PgTimeTz::from_stored(
             take(pos, 12)?.try_into().unwrap(),
         ))),
+        22 => {
+            let len = u32::from_le_bytes(take(pos, 4)?.try_into().unwrap()) as usize;
+            PgInet::from_stored(take(pos, len)?).map(Value::Inet)
+        }
         other => Err(SqlError::internal(format!("unknown value tag {other}"))),
     }
 }

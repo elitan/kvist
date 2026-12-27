@@ -277,6 +277,7 @@ impl HashableValue {
             // A `time` can equal a `timetz`.
             Value::Time(us) => Self::Bytes(PgTimeTz::utc(*us).to_pg_binary().to_vec()),
             Value::Timetz(t) => Self::Bytes(t.to_pg_binary().to_vec()),
+            Value::Inet(net) => Self::Bytes(net.hash_key_bytes()),
             other => Self::Text(other.to_pg_text()),
         }
     }
@@ -323,6 +324,7 @@ pub(crate) fn kinds(v: &Value) -> u32 {
         Value::Spatial(_) => 1 << 14,
         Value::Time(_) | Value::Timetz(_) => 1 << 15,
         Value::Row(_) => 1 << 16,
+        Value::Inet(_) => 1 << 17,
     }
 }
 

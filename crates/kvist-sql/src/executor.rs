@@ -9602,6 +9602,16 @@ pub(crate) fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
             // At the same moment, those further east come first.
             offset => (Value::Time(t.utc_micros() - i64::from(offset > 0)), false),
         }),
+        // Keep exact host bits when comparing an `inet` against a `cidr` column so index lookups
+        // follow PostgreSQL's `network_cmp_internal` total order.
+        (Value::Inet(net), DataType::Inet | DataType::Cidr) => Ok((Value::Inet(net), true)),
+        // Arrays and composites may contain `cidr` elements where coercing an `inet` with host
+        // bits would truncate it; mark such bounds inexact so fast PK lookups do not false-match.
+        (v, dt @ (DataType::Array(_) | DataType::Composite(_))) => {
+            let converted = v.cast_to(&dt.without_spatial_modifiers())?;
+            let exact = v == converted;
+            Ok((converted, exact))
+        }
         // A value that the modifiers of the column forbid just matches nothing.
         (v, dt) => Ok((v.into_type(&dt.without_spatial_modifiers())?, true)),
     }

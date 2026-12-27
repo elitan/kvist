@@ -495,8 +495,9 @@ impl Session {
         mut fks: Vec<ForeignKeyConstraint>,
         effects: &mut Effects,
     ) -> SqlResult<Vec<ForeignKeyConstraint>> {
+        let search_path = self.search_path();
         for fk in &mut fks {
-            self.with_view(|v| resolve_new_key(v, schema, fk))?;
+            let looked_up = self.with_view(|v| resolve_new_key(v, schema, &search_path, fk))?;
             let is_generated = |c: &usize| schema.columns[*c].generated_expr.is_some();
             if fk.columns.iter().any(is_generated) {
                 use ForeignKeyAction::{Cascade, SetDefault, SetNull};
@@ -511,10 +512,7 @@ impl Session {
                     )));
                 }
             }
-            if !fk.references(schema) {
-                let parent = table_catalog_key_in_schema(&fk.ref_schema, &fk.ref_table);
-                effects.catalog.push(parent);
-            }
+            effects.catalog.extend(looked_up);
         }
         Ok(fks)
     }

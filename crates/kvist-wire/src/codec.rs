@@ -6,7 +6,7 @@ use kvist_sql::format::{DATE_RANGE, MIN_TIMESTAMP};
 use kvist_sql::plpgsql::{Notice, Severity};
 use kvist_sql::types::{array_dimensions, uneven_array};
 use kvist_sql::{
-    ColumnInfo, DataType, ErrorFields, PgInterval, PgNumeric, SqlError, SqlResult, Value,
+    ColumnInfo, DataType, ErrorFields, PgInet, PgInterval, PgNumeric, SqlError, SqlResult, Value,
 };
 use uuid::Uuid;
 
@@ -158,6 +158,8 @@ pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Valu
         DataType::Timetz => PgTimeTz::from_pg_binary(fixed(bytes)?).map(Value::Timetz),
         DataType::Bytea => Ok(Value::Bytea(bytes.to_vec())),
         DataType::Uuid => Ok(Value::Uuid(Uuid::from_bytes(fixed(bytes)?))),
+        DataType::Inet => PgInet::from_pg_binary(bytes, false).map(Value::Inet),
+        DataType::Cidr => PgInet::from_pg_binary(bytes, true).map(Value::Inet),
         DataType::Date => (i32::from_be_bytes(fixed(bytes)?))
             .checked_add(PG_EPOCH_UNIX_DAYS)
             .filter(|&days| DATE_RANGE.contains(&days.into()))
@@ -277,6 +279,10 @@ pub fn encode_field_checked(
                 Ok(Some(u.as_bytes().to_vec()))
             }
         },
+        DataType::Inet | DataType::Cidr => match val.cast_to(col_type)? {
+            Value::Inet(net) => Ok(Some(net.to_pg_binary())),
+            _ => Err(mismatch()),
+        },
         DataType::Date => match val {
             Value::Date(d) => Ok(Some(
                 d.saturating_sub(PG_EPOCH_UNIX_DAYS).to_be_bytes().to_vec(),
@@ -391,6 +397,10 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> Option<Vec
                 .ok()
                 .map(|u| u.as_bytes().to_vec())
                 .or_else(|| Some(other.to_pg_text().into_bytes())),
+        },
+        DataType::Inet | DataType::Cidr => match val.cast_to(col_type) {
+            Ok(Value::Inet(net)) => Some(net.to_pg_binary()),
+            _ => Some(val.to_pg_text().into_bytes()),
         },
         DataType::Date => match val {
             Value::Date(d) => Some(d.saturating_sub(PG_EPOCH_UNIX_DAYS).to_be_bytes().to_vec()),
@@ -1093,6 +1103,77 @@ mod tests {
             "22009"
         );
         assert_eq!(rejected(&[0; 4], 1266), rejected(&[0; 4], 20));
+    }
+
+    #[test]
+    fn inet_and_cidr_survive_text_and_binary_formats() {
+        let v4_host = Value::Inet(PgInet::parse_inet("192.168.1.1").unwrap());
+        let v4_net = Value::Inet(PgInet::parse_inet("192.168.1.5/24").unwrap());
+        let v4_cidr = Value::Inet(PgInet::parse_cidr("192.168.1.0/24").unwrap());
+        let v4_cidr32 = Value::Inet(PgInet::parse_cidr("192.168.1.1").unwrap());
+        let v6_host = Value::Inet(PgInet::parse_inet("::1").unwrap());
+        let v6_net = Value::Inet(PgInet::parse_inet("2001:db8::1/64").unwrap());
+        let v6_cidr = Value::Inet(PgInet::parse_cidr("2001:db8::/64").unwrap());
+        let list = |ty| DataType::Array(Box::new(ty));
+
+        for (value, ty, text) in [
+            (v4_host.clone(), DataType::Inet, "192.168.1.1"),
+            (v4_net.clone(), DataType::Inet, "192.168.1.5/24"),
+            (v4_cidr.clone(), DataType::Cidr, "192.168.1.0/24"),
+            (v4_cidr32.clone(), DataType::Cidr, "192.168.1.1/32"),
+            (v6_host.clone(), DataType::Inet, "::1"),
+            (v6_net.clone(), DataType::Inet, "2001:db8::1/64"),
+            (v6_cidr.clone(), DataType::Cidr, "2001:db8::/64"),
+            (
+                Value::Array(vec![v4_host.clone(), v6_net.clone(), Value::Null]),
+                list(DataType::Inet),
+                "{192.168.1.1,2001:db8::1/64,NULL}",
+            ),
+            (
+                Value::Array(vec![v4_cidr.clone(), v6_cidr.clone()]),
+                list(DataType::Cidr),
+                "{192.168.1.0/24,2001:db8::/64}",
+            ),
+        ] {
+            for format in [0, 1] {
+                let raw = encode_field_checked(&value, &ty, format).unwrap().unwrap();
+                assert_eq!(raw, encode_field(&value, &ty, format).unwrap());
+                let back = decode_param(Some(&raw), format, ty.pg_oid()).unwrap();
+                assert_eq!(back, value, "format={format} ty={ty:?}");
+                assert_eq!(back.to_pg_text(), text, "format={format} ty={ty:?}");
+            }
+        }
+
+        // Exact PostgreSQL inet_send / cidr_send wire bytes: [family, bits, is_cidr, nb, addr...]
+        assert_eq!(
+            encode_field_checked(&v4_host, &DataType::Inet, 1)
+                .unwrap()
+                .unwrap(),
+            vec![2, 32, 0, 4, 192, 168, 1, 1]
+        );
+        assert_eq!(
+            encode_field_checked(&v4_cidr, &DataType::Cidr, 1)
+                .unwrap()
+                .unwrap(),
+            vec![2, 24, 1, 4, 192, 168, 1, 0]
+        );
+        assert_eq!(
+            encode_field_checked(&v6_host, &DataType::Inet, 1)
+                .unwrap()
+                .unwrap(),
+            vec![
+                3, 128, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+            ]
+        );
+
+        // Invalid binary inputs
+        assert_eq!(rejected(&[2, 32, 0], 869), "08P01"); // truncated header
+        assert_eq!(rejected(&[2, 32, 0, 4, 10, 0, 0], 869), "08P01"); // truncated addr
+        assert_eq!(rejected(&[2, 32, 0, 4, 10, 0, 0, 1, 99], 869), "22P03"); // trailing byte
+        assert_eq!(rejected(&[9, 32, 0, 4, 10, 0, 0, 1], 869), "22P03"); // bad family
+        assert_eq!(rejected(&[2, 33, 0, 4, 10, 0, 0, 1], 869), "22P03"); // masklen > 32
+        assert_eq!(rejected(&[2, 24, 0, 16, 10, 0, 0, 1], 869), "22P03"); // wrong nb
+        assert_eq!(rejected(&[2, 24, 1, 4, 192, 168, 1, 5], 650), "22P03"); // cidr host bits
     }
 
     /// The SQLSTATE for a binary value that is not valid.
