@@ -1,6 +1,7 @@
 //! PostgreSQL Wire Protocol v3 message framing and Text/Binary value codecs.
 
 use bytes::{BufMut, BytesMut};
+use kvist_sql::clock::{PgTimeTz, time_from_pg_binary};
 use kvist_sql::format::{DATE_RANGE, MIN_TIMESTAMP};
 use kvist_sql::plpgsql::{Notice, Severity};
 use kvist_sql::types::{array_dimensions, uneven_array};
@@ -153,6 +154,8 @@ pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Valu
         DataType::Float8 => Ok(Value::Float64(f64::from_be_bytes(fixed(bytes)?))),
         DataType::Numeric => decode_numeric(bytes).map(Value::Numeric),
         DataType::Interval => PgInterval::from_pg_binary(&fixed::<16>(bytes)?).map(Value::Interval),
+        DataType::Time => time_from_pg_binary(fixed(bytes)?).map(Value::Time),
+        DataType::Timetz => PgTimeTz::from_pg_binary(fixed(bytes)?).map(Value::Timetz),
         DataType::Bytea => Ok(Value::Bytea(bytes.to_vec())),
         DataType::Uuid => Ok(Value::Uuid(Uuid::from_bytes(fixed(bytes)?))),
         DataType::Date => (i32::from_be_bytes(fixed(bytes)?))
@@ -254,6 +257,14 @@ pub fn encode_field_checked(
                     .to_pg_binary()
                     .to_vec(),
             )),
+        },
+        DataType::Time => match val.cast_to(col_type)? {
+            Value::Time(us) => Ok(Some(us.to_be_bytes().to_vec())),
+            _ => Err(mismatch()),
+        },
+        DataType::Timetz => match val.cast_to(col_type)? {
+            Value::Timetz(t) => Ok(Some(t.to_pg_binary().to_vec())),
+            _ => Err(mismatch()),
         },
         DataType::Bytea => match val {
             Value::Bytea(b) => Ok(Some(b.clone())),
@@ -357,6 +368,11 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> Option<Vec
                 .ok()
                 .flatten()
                 .map(|iv| iv.to_pg_binary().to_vec()),
+        },
+        DataType::Time | DataType::Timetz => match val.cast_to(col_type) {
+            Ok(Value::Time(us)) => Some(us.to_be_bytes().to_vec()),
+            Ok(Value::Timetz(t)) => Some(t.to_pg_binary().to_vec()),
+            _ => Some(val.to_pg_text().into_bytes()),
         },
         DataType::Bytea => match val {
             Value::Bytea(b) => Some(b.clone()),
@@ -994,6 +1010,52 @@ mod tests {
         assert_eq!(decode_param(Some(&raw), 1, 1007).unwrap(), even);
     }
 
+    #[test]
+    fn times_of_day_survive_both_formats() {
+        let time = Value::Time(45_296_789_000);
+        let timetz = Value::Timetz(PgTimeTz {
+            micros: 45_296_000_000,
+            offset: -12_600,
+        });
+        let list = |ty| DataType::Array(Box::new(ty));
+        for (value, ty, text) in [
+            (time.clone(), DataType::Time, "12:34:56.789"),
+            (timetz.clone(), DataType::Timetz, "12:34:56-03:30"),
+            (
+                Value::Array(vec![time, Value::Null]),
+                list(DataType::Time),
+                "{12:34:56.789,NULL}",
+            ),
+            (
+                Value::Array(vec![timetz]),
+                list(DataType::Timetz),
+                "{12:34:56-03:30}",
+            ),
+        ] {
+            for format in [0, 1] {
+                let raw = encode_field_checked(&value, &ty, format).unwrap().unwrap();
+                assert_eq!(raw, encode_field(&value, &ty, format).unwrap());
+                let back = decode_param(Some(&raw), format, ty.pg_oid()).unwrap();
+                assert_eq!(back.cast_to(&ty).unwrap(), value);
+            }
+            assert_eq!(value.to_pg_text(), text);
+        }
+        // PostgreSQL counts the offset to the west.
+        let raw = PgTimeTz {
+            micros: 0,
+            offset: 3600,
+        }
+        .to_pg_binary();
+        assert_eq!(raw[8..], (-3600i32).to_be_bytes());
+        assert_eq!(rejected(&(-1i64).to_be_bytes(), 1083), "22008");
+        assert_eq!(rejected(&86_400_000_001i64.to_be_bytes(), 1083), "22008");
+        assert_eq!(
+            rejected(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0], 1266),
+            "22009"
+        );
+        assert_eq!(rejected(&[0; 4], 1266), rejected(&[0; 4], 20));
+    }
+
     /// The SQLSTATE for a binary value that is not valid.
     fn rejected(raw: &[u8], oid: i32) -> &'static str {
         decode_param(Some(raw), 1, oid).unwrap_err().sqlstate()
@@ -1017,8 +1079,8 @@ mod tests {
 
     #[test]
     fn binary_values_of_unknown_types_are_not_taken_for_text() {
-        // time, macaddr and time[]
-        for oid in [1083, 829, 1183] {
+        // money, macaddr and macaddr[]
+        for oid in [790, 829, 1040] {
             assert_eq!(rejected(b"abcdefgh", oid), "0A000", "{oid}");
         }
         // unknown, varchar, and an enum

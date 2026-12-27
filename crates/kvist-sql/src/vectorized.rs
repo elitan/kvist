@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::clock::PgTimeTz;
 use crate::error::{SqlError, SqlResult};
 use crate::interrupt::Interrupt;
 use crate::interval::{MICROS_PER_DAY, PgInterval};
@@ -272,6 +273,9 @@ impl HashableValue {
             Value::Vector(v) => {
                 Self::Bytes(v.iter().flat_map(|x| (x + 0.0).to_be_bytes()).collect())
             }
+            // A `time` can equal a `timetz`.
+            Value::Time(us) => Self::Bytes(PgTimeTz::utc(*us).to_pg_binary().to_vec()),
+            Value::Timetz(t) => Self::Bytes(t.to_pg_binary().to_vec()),
             other => Self::Text(other.to_pg_text()),
         }
     }
@@ -316,6 +320,7 @@ pub(crate) fn kinds(v: &Value) -> u16 {
         Value::TsVector(_) => 1 << 12,
         Value::TsQuery(_) => 1 << 13,
         Value::Spatial(_) => 1 << 14,
+        Value::Time(_) | Value::Timetz(_) => 1 << 15,
     }
 }
 

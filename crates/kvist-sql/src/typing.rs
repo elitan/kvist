@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use crate::ast::{BinaryOp, Expr, Query, UnaryOp};
 use crate::builtins::is_builtin;
 use crate::error::{SqlError, SqlResult};
-use crate::eval::OuterRow;
+use crate::eval::{OuterRow, RowEnv};
 use crate::executor::{for_each_child, for_each_child_mut};
 use crate::geo::{self, SpatialKind};
 use crate::parser::argument_value;
@@ -145,6 +145,11 @@ fn is_time(t: &T) -> bool {
     matches!(t, T::Date | T::Timestamp | T::Timestamptz)
 }
 
+/// A time of day, without a date.
+fn is_clock(t: &T) -> bool {
+    matches!(t, T::Time | T::Timetz)
+}
+
 /// The type that values of both types can be converted to without an explicit cast.
 pub(crate) fn common_type(a: &T, b: &T) -> Option<T> {
     if a == b {
@@ -170,9 +175,12 @@ pub(crate) fn common_type(a: &T, b: &T) -> Option<T> {
         T::Date => 11,
         T::Timestamp => 12,
         T::Timestamptz => 13,
+        T::Time => 21,
+        T::Timetz => 22,
         _ => 0,
     };
-    if (is_number(a) && is_number(b)) || (is_time(a) && is_time(b)) {
+    let both = |test: fn(&T) -> bool| test(a) && test(b);
+    if both(is_number) || both(is_time) || both(is_clock) {
         return Some(if rank(a) > rank(b) {
             a.clone()
         } else {
@@ -208,6 +216,8 @@ pub(crate) fn is_assignable(from: &T, to: &T) -> bool {
         }
         (T::Spatial(_), T::Bytea) | (T::Bytea, T::Spatial(_)) => true,
         (T::Array(from), T::Array(to)) => is_assignable(from, to),
+        (T::Time, T::Interval) | (T::Timestamp | T::Timestamptz | T::Interval, T::Time) => true,
+        (T::Timestamptz, T::Timetz) => true,
         _ => common_type(from, to).is_some(),
     }
 }
@@ -268,7 +278,8 @@ fn arithmetic(op: BinaryOp, l: Option<&T>, r: Option<&T>) -> Option<T> {
                 (T::Jsonb, Sub) => Some(T::Jsonb),
                 (T::Timestamp | T::Timestamptz, Sub) => Some(T::Interval),
                 (T::Date, Sub) => Some(T::Int4),
-                (T::Interval, Mul | Div) => Some(T::Interval),
+                (T::Interval, Mul | Div) | (T::Time, Sub | Mul | Div) => Some(T::Interval),
+                (T::Time | T::Timetz, Add) | (T::Timetz, Sub) => Some(t.clone()),
                 (t, _) if is_number(t) || is_time(t) || *t == T::Interval => Some(t.clone()),
                 _ => None,
             };
@@ -293,7 +304,48 @@ fn arithmetic(op: BinaryOp, l: Option<&T>, r: Option<&T>) -> Option<T> {
         (T::Jsonb, r) if op == Sub && (is_int(r) || matches!(r, T::Text | T::Array(_))) => {
             Some(T::Jsonb)
         }
+        (l, r) if is_clock(l) || is_clock(r) => clock_arithmetic(op, l, r),
         _ => None,
+    }
+}
+
+/// `arithmetic` where at least one side is a time of day.
+fn clock_arithmetic(op: BinaryOp, l: &T, r: &T) -> Option<T> {
+    use BinaryOp::{Add, Sub};
+    match (op, l, r) {
+        (Add, T::Date, T::Time) | (Add, T::Time, T::Date) => Some(T::Timestamp),
+        (Add, T::Date, T::Timetz) | (Add, T::Timetz, T::Date) => Some(T::Timestamptz),
+        (Add | Sub, T::Time | T::Timetz, T::Interval) => Some(l.clone()),
+        (Add, T::Interval, T::Time | T::Timetz) => Some(r.clone()),
+        (Sub, T::Time, T::Time) => Some(T::Interval),
+        (_, T::Time, T::Time) => None,
+        // Everywhere else, a `time` becomes an interval.
+        (_, T::Time, r) => arithmetic(op, Some(&T::Interval), Some(r)),
+        (_, l, T::Time) => arithmetic(op, Some(l), Some(&T::Interval)),
+        _ => None,
+    }
+}
+
+/// The type of `<<` or `>>`, which is that of the number whose bits move. `None` if there is no such
+/// operator.
+fn shift_type(l: Option<&T>, r: Option<&T>) -> Option<T> {
+    match (l, r) {
+        (_, Some(r)) if !matches!(r, T::Int2 | T::Int4) => None,
+        (Some(l), _) => is_int(l).then(|| l.clone()),
+        (None, _) => Some(T::Int4),
+    }
+}
+
+/// The function behind `<<` or `>>` for integers of type `ty`. The name says how large these are,
+/// which values do not.
+pub(crate) fn shift_function(op: BinaryOp, ty: &T) -> &'static str {
+    match (op, ty) {
+        (BinaryOp::ShiftLeft, T::Int2) => "int2shl",
+        (BinaryOp::ShiftLeft, T::Int8) => "int8shl",
+        (BinaryOp::ShiftLeft, _) => "int4shl",
+        (_, T::Int2) => "int2shr",
+        (_, T::Int8) => "int8shr",
+        _ => "int4shr",
     }
 }
 
@@ -322,6 +374,7 @@ fn binary(op: BinaryOp, l: Option<&T>, r: Option<&T>) -> Option<T> {
     match op {
         Mod if is_text_operator(l, r) => Some(T::Bool),
         Add | Sub | Mul | Div | Mod | BitAnd | BitOr => arithmetic(op, l, r),
+        ShiftLeft | ShiftRight => shift_type(l, r),
         Concat => Some(match (l, r) {
             (Some(a @ T::Array(_)), t) | (t, Some(a @ T::Array(_))) => extended_array(a, t),
             (Some(T::Jsonb), Some(T::Jsonb) | None) | (None, Some(T::Jsonb)) => T::Jsonb,
@@ -383,7 +436,17 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "generate_subscripts"
         | "jsonb_array_length"
         | "json_array_length"
+        | "num_nulls"
+        | "num_nonnulls"
+        | "int4shl"
+        | "int4shr"
         | "pg_backend_pid" => T::Int4,
+        "int2shl" | "int2shr" => T::Int2,
+        "int8shl" | "int8shr" => T::Int8,
+        "overlay" => match args.iter().take(2).any(|t| *t == Some(T::Bytea)) {
+            true => T::Bytea,
+            false => T::Text,
+        },
         "sum" => match first? {
             T::Int2 | T::Int4 => T::Int8,
             T::Int8 => T::Numeric,
@@ -467,6 +530,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         "pg_partition_ancestors" => first?,
         "date_trunc" => match args.get(1).cloned().flatten()? {
             T::Date => T::Timestamptz,
+            T::Time => T::Interval,
             t => t,
         },
         "gen_random_uuid" | "uuid_generate_v4" | "uuidv7" | "gen_uuid_v7" => T::Uuid,
@@ -477,6 +541,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         "timezone" => match args.get(1).cloned().flatten() {
             Some(T::Timestamptz | T::Date) => T::Timestamp,
             Some(T::Timestamp) => T::Timestamptz,
+            Some(T::Time | T::Timetz) => T::Timetz,
             // A string literal is a point in time, too.
             None => T::Timestamp,
             _ => return None,
@@ -590,6 +655,9 @@ fn type_of(expr: &Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> Option<T> {
         Expr::Unary {
             op: UnaryOp::Not, ..
         } => Some(T::Bool),
+        Expr::Unary {
+            op: UnaryOp::Neg, ..
+        } if kids[0] == Some(T::Time) => Some(T::Interval),
         Expr::Unary { .. } => kids[0].clone(),
         Expr::IsNull { .. }
         | Expr::Between { .. }
@@ -697,7 +765,9 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                     Some(if *op == Add { T::Interval } else { l.clone()? })
                 }
                 (Add | Sub, Some(T::Date)) => Some(T::Int4),
-                (Mul | Div, Some(T::Interval)) => Some(T::Float8),
+                (Mul | Div, Some(T::Interval | T::Time)) => Some(T::Float8),
+                (Add, Some(T::Time | T::Timetz)) | (Sub, Some(T::Timetz)) => Some(T::Interval),
+                (ShiftLeft | ShiftRight, Some(_)) => Some(T::Int4),
                 (Concat, Some(t @ (T::Array(_) | T::Jsonb | T::Bytea))) => Some(t),
                 (Concat | Like | ILike, _) => Some(T::Text),
                 (
@@ -775,6 +845,22 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                     let numbers = args.iter().skip(if name == "split_part" { 2 } else { 1 });
                     numbers.for_each(|e| expect_type(e, Some(T::Int4), env));
                 }
+                "overlay" => {
+                    let is_bytea = args.iter().take(2).any(|e| type_of(e) == Some(T::Bytea));
+                    let string = if is_bytea { T::Bytea } else { T::Text };
+                    for (i, e) in args.iter().enumerate() {
+                        let t = if i < 2 { string.clone() } else { T::Int4 };
+                        expect_type(e, Some(t), env);
+                    }
+                }
+                "int2shl" | "int2shr" | "int4shl" | "int4shr" | "int8shl" | "int8shr" => {
+                    if let Some(e) = args.first() {
+                        expect_type(e, shift_value_type(&name), env);
+                    }
+                    if let Some(e) = args.get(1) {
+                        expect_type(e, Some(T::Int4), env);
+                    }
+                }
                 "gen_random_bytes" => {
                     args.iter().for_each(|e| expect_type(e, Some(T::Int4), env));
                 }
@@ -823,6 +909,7 @@ fn takes_left(op: BinaryOp, l: &T) -> bool {
         ArrayOverlap if *l == T::TsQuery => true,
         JsonContains | ContainedBy | ArrayOverlap => matches!(l, T::Jsonb | T::Array(_)),
         TsMatch => matches!(l, T::TsVector | T::TsQuery | T::Text),
+        ShiftLeft | ShiftRight => is_int(l),
         Similar | WordSimilar | HasSimilarWord | StrictWordSimilar | HasStrictSimilarWord => {
             *l == T::Text
         }
@@ -844,6 +931,7 @@ fn is_operator(op: BinaryOp, l: &T, r: &T) -> bool {
             _ => true,
         },
         And | Or | BitAnd | BitOr | VecCosine | VecIp => true,
+        ShiftLeft | ShiftRight => shift_type(Some(l), Some(r)).is_some(),
         Similar | WordSimilar | HasSimilarWord | StrictWordSimilar | HasStrictSimilarWord => {
             (l, r) == (&T::Text, &T::Text)
         }
@@ -893,6 +981,15 @@ fn are_compared_texts(left: &Expr, right: &Expr) -> bool {
 fn is_comparison(op: BinaryOp) -> bool {
     use BinaryOp::*;
     matches!(op, Eq | Neq | Lt | Lte | Gt | Gte)
+}
+
+/// Can `op` stand in front of `ANY` or `ALL`? `%` can be the one for texts.
+fn gives_bool(op: BinaryOp) -> bool {
+    use BinaryOp::*;
+    !matches!(
+        op,
+        Add | Sub | Mul | Div | BitAnd | BitOr | ShiftLeft | ShiftRight
+    )
 }
 
 fn is_arithmetic(op: BinaryOp) -> bool {
@@ -990,6 +1087,87 @@ fn wrap(expr: &mut Expr, data_type: &T) {
     };
 }
 
+fn shift_value_type(name: &str) -> Option<T> {
+    match name {
+        "int2shl" | "int2shr" => Some(T::Int2),
+        "int4shl" | "int4shr" => Some(T::Int4),
+        "int8shl" | "int8shr" => Some(T::Int8),
+        _ => None,
+    }
+}
+
+/// Check the arguments of `int2shl`, `int4shr` and the like: PostgreSQL only widens integers here.
+#[inline(never)]
+fn resolve_shift(name: &str, value_ty: &T, args: &mut [Expr], kids: &[Option<T>]) -> SqlResult<()> {
+    let fits_first = |t: &Option<T>| {
+        matches!(
+            (value_ty, t),
+            (_, None)
+                | (T::Int2, Some(T::Int2))
+                | (T::Int4, Some(T::Int2 | T::Int4))
+                | (T::Int8, Some(T::Int2 | T::Int4 | T::Int8))
+        )
+    };
+    let fits_by = |t: &Option<T>| matches!(t, None | Some(T::Int2 | T::Int4));
+    let is_known = match &kids[..args.len()] {
+        [value, by] => fits_first(value) && fits_by(by),
+        _ => false,
+    };
+    if !is_known {
+        let show = |t: &Option<T>| t.as_ref().map_or("unknown".into(), T::pg_display_name);
+        let types: Vec<String> = kids[..args.len()].iter().map(show).collect();
+        return Err(SqlError::Pg {
+            code: "42883",
+            message: format!("function {name}({}) does not exist", types.join(", ")),
+        });
+    }
+    literal_to(&mut args[0], &Some(value_ty.clone()))?;
+    literal_to(&mut args[1], &Some(T::Int4))
+}
+
+/// Check the arguments of `overlay`. Both strings are texts, or both are `bytea`.
+fn resolve_overlay(args: &mut [Expr], kids: &[Option<T>]) -> SqlResult<()> {
+    let is_known = match &kids[..args.len()] {
+        [text, new, numbers @ ..] => {
+            let is_string = |t: &Option<T>| matches!(t, None | Some(T::Text | T::Bytea));
+            matches!(numbers.len(), 1 | 2)
+                && is_string(text)
+                && is_string(new)
+                && (text.is_none() || new.is_none() || text == new)
+                && (numbers.iter()).all(|t| matches!(t, None | Some(T::Int2 | T::Int4)))
+        }
+        _ => false,
+    };
+    if !is_known {
+        let name = |t: &Option<T>| t.as_ref().map_or("unknown".into(), T::pg_display_name);
+        let types: Vec<String> = kids[..args.len()].iter().map(name).collect();
+        return Err(SqlError::Pg {
+            code: "42883",
+            message: format!("function overlay({}) does not exist", types.join(", ")),
+        });
+    }
+    literal_to(&mut args[0], &kids[1])?;
+    literal_to(&mut args[1], &kids[0])
+}
+
+/// The type of `<<` or `>>` for an expression that was not resolved: `None` if it is not known.
+pub(crate) fn unresolved_shift(
+    op: BinaryOp,
+    left: &Expr,
+    env: &RowEnv<'_>,
+) -> Option<&'static str> {
+    let env = TypeEnv {
+        names: env.col_names,
+        types: env.types,
+        outer: env.outer,
+        parent: None,
+        params: &RefCell::default(),
+        subquery: &|_, _| Vec::new(),
+        functions: &NoFunctions,
+    };
+    static_type(left, &env).map(|t| shift_function(op, &t))
+}
+
 /// The type of `NULLIF(a, b)`: that of `a`, after what `=` does to it.
 fn nullif_type(a: &Option<T>, b: &Option<T>) -> Option<T> {
     match (a, b) {
@@ -1052,6 +1230,7 @@ pub(crate) fn needs_resolve(expr: &Expr) -> bool {
                 || (args.len() > 1 && !matches!(args[0], Expr::Wildcard))
                 || name.eq_ignore_ascii_case("abs")
                 || name.eq_ignore_ascii_case("pg_typeof")
+                || shift_value_type(&name.to_ascii_lowercase()).is_some()
         }
         _ => false,
     };
@@ -1085,13 +1264,24 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
         (Expr::Binary { op, .. }, [Some(l), None]) if !takes_left(*op, l) => {
             return Err(undefined_operator(l, *op, &T::Text));
         }
+        (Expr::Binary { op, .. }, [None, Some(r)])
+            if op.is_shift() && shift_type(None, Some(r)).is_none() =>
+        {
+            return Err(undefined_operator(&T::Text, *op, r));
+        }
+        (Expr::AnyAll { op, .. }, _) if !gives_bool(*op) => {
+            return Err(SqlError::Pg {
+                code: "42809",
+                message: "op ANY/ALL (array) requires operator to yield boolean".into(),
+            });
+        }
         (
             Expr::Unary {
                 op: UnaryOp::Neg | UnaryOp::Plus,
                 ..
             },
             [Some(t)],
-        ) if !(is_number(t) || *t == T::Interval) => {
+        ) if !(is_number(t) || matches!(t, T::Interval | T::Time)) => {
             return Err(SqlError::undefined_operator(format!(
                 "- {}",
                 t.pg_display_name()
@@ -1161,6 +1351,12 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
                     code: "42883",
                     message: "function encode(text, text) does not exist".into(),
                 });
+            }
+            if lname == "overlay" {
+                resolve_overlay(args, kids)?;
+            }
+            if let Some(value_ty) = shift_value_type(&lname) {
+                resolve_shift(&lname, &value_ty, args, kids)?;
             }
             if matches!(lname.as_str(), "coalesce" | "greatest" | "least") {
                 let what = lname.to_ascii_uppercase();
@@ -1275,6 +1471,14 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
         {
             literal_to(left, &kids[1])?;
             literal_to(right, &kids[0])?;
+        }
+        Expr::Binary { left, op, right } if op.is_shift() => {
+            literal_to(left, &Some(T::Int4))?;
+            literal_to(right, &Some(T::Int4))?;
+            let ty = kids[0].clone().unwrap_or(T::Int4);
+            let take = |e: &mut Box<Expr>| std::mem::replace(&mut **e, Expr::Default);
+            let args = vec![take(left), take(right)];
+            *expr = crate::parser::call(shift_function(*op, &ty), args);
         }
         Expr::Binary { left, op, right }
             if *op == BinaryOp::VecL2

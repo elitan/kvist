@@ -70,14 +70,19 @@ pub fn date_text(days: i32) -> String {
 
 pub fn timestamp_text(us: i64, zone: &str) -> String {
     let (date, era) = date_parts(us.div_euclid(MICROS_PER_DAY));
-    let t = us.rem_euclid(MICROS_PER_DAY);
-    let (secs, frac) = (t / 1_000_000, t % 1_000_000);
+    let time = time_text(us.rem_euclid(MICROS_PER_DAY));
+    format!("{date} {time}{zone}{era}")
+}
+
+/// A time of day, from microseconds since midnight.
+pub fn time_text(us: i64) -> String {
+    let (secs, frac) = (us / 1_000_000, us % 1_000_000);
     let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
-    let mut out = format!("{date} {h:02}:{m:02}:{s:02}");
+    let mut out = format!("{h:02}:{m:02}:{s:02}");
     if frac != 0 {
         out.push_str(format!(".{frac:06}").trim_end_matches('0'));
     }
-    out + zone + era
+    out
 }
 
 /// Object keys in the order JSONB stores them: shorter keys first.

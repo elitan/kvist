@@ -6,6 +6,7 @@ pub mod ast;
 mod builtins;
 pub mod catalog;
 mod catalog_lookup;
+pub mod clock;
 mod columns;
 mod commit;
 pub mod compiled;

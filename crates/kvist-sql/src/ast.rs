@@ -727,6 +727,18 @@ pub enum IndexMethod {
     Gist,
 }
 
+impl IndexMethod {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::BTree => "btree",
+            Self::Gin => "gin",
+            Self::Bm25 => "bm25",
+            Self::Hnsw => "hnsw",
+            Self::Gist => "gist",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CreateIndexStmt {
     pub schema: Option<String>,
@@ -746,6 +758,13 @@ pub struct CreateIndexStmt {
     pub access_method: Option<String>,
     /// See [`crate::catalog::IndexSchema::operator_classes`].
     pub operator_classes: Vec<String>,
+}
+
+impl CreateIndexStmt {
+    /// The access method as PostgreSQL shows it.
+    pub fn method_name(&self) -> &str {
+        self.access_method.as_deref().unwrap_or(self.method.name())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1077,6 +1096,8 @@ pub enum BinaryOp {
     HasSimilarWord,       // %>
     StrictWordSimilar,    // <<%
     HasStrictSimilarWord, // %>>
+    ShiftLeft,            // <<
+    ShiftRight,           // >>
 }
 
 impl BinaryOp {
@@ -1123,7 +1144,13 @@ impl BinaryOp {
             Self::HasSimilarWord => "%>",
             Self::StrictWordSimilar => "<<%",
             Self::HasStrictSimilarWord => "%>>",
+            Self::ShiftLeft => "<<",
+            Self::ShiftRight => ">>",
         }
+    }
+
+    pub(crate) fn is_shift(self) -> bool {
+        matches!(self, Self::ShiftLeft | Self::ShiftRight)
     }
 }
 

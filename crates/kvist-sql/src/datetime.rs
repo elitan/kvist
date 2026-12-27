@@ -2,6 +2,7 @@
 
 use chrono::{Datelike, NaiveDate};
 
+use crate::clock::PgTimeTz;
 use crate::error::{SqlError, SqlResult};
 use crate::format::{MIN_TIMESTAMP, civil_from_days};
 use crate::interval::{
@@ -72,6 +73,15 @@ fn period_start(year: i64, len: i64) -> i64 {
 pub fn date_trunc(field: &str, v: &Value) -> SqlResult<Value> {
     if let Value::Interval(iv) = v {
         return trunc_interval(field, *iv).map(Value::Interval);
+    }
+    if let Value::Time(us) = v {
+        return trunc_interval(field, PgInterval::new(0, 0, *us)).map(Value::Interval);
+    }
+    if let Value::Timetz(_) = v {
+        return Err(SqlError::Pg {
+            code: "42883",
+            message: "function date_trunc(unknown, time with time zone) does not exist".into(),
+        });
     }
     let local = matches!(v, Value::LocalTimestamp(_));
     let ty = if local {
@@ -154,6 +164,8 @@ pub fn extract(field: &str, v: &Value) -> SqlResult<Option<PgNumeric>> {
     let (us, ty) = match v {
         Value::Null => return Ok(None),
         Value::Interval(iv) => return extract_interval(field, *iv).map(Some),
+        Value::Time(us) => return extract_time(field, PgTimeTz::utc(*us), false).map(Some),
+        Value::Timetz(t) => return extract_time(field, *t, true).map(Some),
         Value::Date(d) => (i64::from(*d).saturating_mul(MICROS_PER_DAY), "date"),
         Value::LocalTimestamp(us) => (*us, "timestamp without time zone"),
         v => match v.cast_to(&DataType::Timestamptz)?.as_timestamp_us() {
@@ -219,6 +231,28 @@ pub fn extract(field: &str, v: &Value) -> SqlResult<Option<PgNumeric>> {
         }
         _ => Err(bad_unit(field, true, ty)),
     }
+}
+
+fn extract_time(field: &str, t: PgTimeTz, zoned: bool) -> SqlResult<PgNumeric> {
+    let ty = match zoned {
+        true => "time with time zone",
+        false => "time without time zone",
+    };
+    let unit = unit_name(field).ok_or_else(|| bad_unit(field, false, ty))?;
+    let int = PgNumeric::from_i64;
+    let offset = i64::from(t.offset);
+    Ok(match unit {
+        "microseconds" => int(t.micros % MICROS_PER_MIN),
+        "milliseconds" => decimal((t.micros % MICROS_PER_MIN).into(), 3),
+        "second" => decimal((t.micros % MICROS_PER_MIN).into(), 6),
+        "minute" => int(t.micros / MICROS_PER_MIN % 60),
+        "hour" => int(t.micros / MICROS_PER_HOUR),
+        "epoch" => decimal(t.utc_micros().into(), 6),
+        "timezone" if zoned => int(offset),
+        "timezone_hour" if zoned => int(offset / 3600),
+        "timezone_minute" if zoned => int(offset / 60 % 60),
+        _ => return Err(bad_unit(field, true, ty)),
+    })
 }
 
 fn extract_interval(field: &str, iv: PgInterval) -> SqlResult<PgNumeric> {

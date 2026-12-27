@@ -4,7 +4,7 @@ use serde_json::Value as Json;
 
 use crate::error::{SqlError, SqlResult};
 use crate::eval::pg_quote_ident;
-use crate::types::Value;
+use crate::types::{DataType, Value};
 
 fn invalid_parameter(message: impl Into<String>) -> SqlError {
     SqlError::Pg {
@@ -20,6 +20,93 @@ pub(crate) fn quote_literal(s: &str) -> String {
         true => format!("E'{}'", quoted.replace('\\', "\\\\")),
         false => format!("'{quoted}'"),
     }
+}
+
+/// `overlay(string PLACING new FROM start FOR count)`, for texts or `bytea`.
+#[inline(never)]
+pub(crate) fn overlay(args: &[Value]) -> SqlResult<Value> {
+    let ([string, new, start] | [string, new, start, _]) = args else {
+        return Err(SqlError::Pg {
+            code: "42883",
+            message: "function overlay does not exist for these arguments".into(),
+        });
+    };
+    if args.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let start = start.as_i64()?.unwrap_or(1);
+    let count = args.get(3).map(Value::as_i64).transpose()?.flatten();
+    Ok(match (string, new) {
+        (Value::Bytea(s), Value::Bytea(new)) => Value::Bytea(replace_range(s, new, start, count)?),
+        (Value::Bytea(s), t @ Value::Text(_)) => {
+            let Value::Bytea(new) = t.cast_to(&DataType::Bytea)? else {
+                unreachable!()
+            };
+            Value::Bytea(replace_range(s, &new, start, count)?)
+        }
+        (t @ Value::Text(_), Value::Bytea(new)) => {
+            let Value::Bytea(s) = t.cast_to(&DataType::Bytea)? else {
+                unreachable!()
+            };
+            Value::Bytea(replace_range(&s, new, start, count)?)
+        }
+        (Value::Bytea(_), _) | (_, Value::Bytea(_)) => {
+            return Err(SqlError::Pg {
+                code: "42883",
+                message: "function overlay does not exist for text and bytea".into(),
+            });
+        }
+        (s, new) => {
+            let chars = |v: &Value| v.to_pg_text().chars().collect::<Vec<char>>();
+            let out = replace_range(&chars(s), &chars(new), start, count)?;
+            Value::Text(out.into_iter().collect())
+        }
+    })
+}
+
+/// `s` with `new` instead of the `count` elements from position `start`, which counts from 1. A
+/// negative `count` repeats the ones before.
+fn replace_range<T: Clone>(
+    s: &[T],
+    new: &[T],
+    start: i64,
+    count: Option<i64>,
+) -> SqlResult<Vec<T>> {
+    if start < 1 {
+        return Err(SqlError::Pg {
+            code: "22011",
+            message: "negative substring length not allowed".into(),
+        });
+    }
+    let end = start.saturating_add(count.unwrap_or(new.len() as i64));
+    if i32::try_from(end).is_err() {
+        return Err(SqlError::out_of_range("integer"));
+    }
+    let position = |n: i64| usize::try_from(n - 1).unwrap_or(0).min(s.len());
+    Ok([&s[..position(start)], new, &s[position(end)..]].concat())
+}
+
+/// `int4shl(value, by)` and the like, which `<<` and `>>` stand for. As in PostgreSQL, only the
+/// lowest bits of `by` count.
+#[inline(never)]
+pub(crate) fn shift(name: &str, value: Value, by: Value) -> SqlResult<Value> {
+    let (Some(value), Some(by)) = (value.as_i64()?, by.as_i64()?) else {
+        return Ok(Value::Null);
+    };
+    let by = by as u32;
+    let left = name.ends_with("shl");
+    Ok(Value::Int64(match (name.starts_with("int8"), left) {
+        (true, true) => value.wrapping_shl(by),
+        (true, false) => value.wrapping_shr(by),
+        (false, true) => {
+            let shifted = (value as i32).wrapping_shl(by);
+            match name.starts_with("int2") {
+                true => i64::from(shifted as i16),
+                false => i64::from(shifted),
+            }
+        }
+        (false, false) => i64::from((value as i32).wrapping_shr(by)),
+    }))
 }
 
 /// `format(template, args...)`

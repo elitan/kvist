@@ -14,12 +14,12 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     current_user currval date_part date_trunc dense_rank extract first_value floor format
     format_type fts_match gen_random_uuid gen_uuid_v7 generate_series generate_subscripts greatest
     has_database_privilege has_function_privilege has_schema_privilege has_sequence_privilege
-    has_table_privilege json_array_length json_build_array json_build_object json_extract_path
+    has_table_privilege int2shl int2shr int4shl int4shr int8shl int8shr json_array_length json_build_array json_build_object json_extract_path
     json_extract_path_text json_strip_nulls json_typeof jsonb_array_length jsonb_build_array
     jsonb_build_object jsonb_extract_path jsonb_extract_path_text jsonb_set jsonb_strip_nulls
     jsonb_typeof kvist_branch kvist_current_commit kvist_last_commit kvist_register_read_set
     kvist_unregister_read_set kvist_unregister_read_sets_by_prefix lag last_value lastval lead least
-    left length lower ltrim nextval now nth_value ntile nullif obj_description octet_length
+    left length lower ltrim nextval now nth_value ntile nullif num_nonnulls num_nulls obj_description octet_length overlay
     percent_rank pg_advisory_lock pg_advisory_unlock pg_advisory_unlock_all pg_advisory_xact_lock
     pg_backend_pid pg_collation_is_visible pg_current_wal_lsn pg_current_xact_id pg_database_size
     pg_encoding_to_char pg_function_is_visible pg_get_constraintdef pg_get_expr

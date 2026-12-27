@@ -28,7 +28,7 @@ pub fn pin_now_us(ts_us: Option<i64>) -> PinnedNowGuard {
 }
 
 #[inline]
-fn effective_now_us() -> i64 {
+pub(crate) fn effective_now_us() -> i64 {
     PINNED_NOW_US
         .with(|c| c.get())
         .unwrap_or_else(|| Utc::now().timestamp_micros())
@@ -232,6 +232,9 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
 
             let lv = eval_expr(left, env)?;
             let rv = eval_expr(right, env)?;
+            if op.is_shift() {
+                return eval_shift(*op, left, lv, rv, env);
+            }
             eval_binary(*op, lv, rv)
         }
         Expr::IsNull { expr, negated } => {
@@ -404,6 +407,7 @@ pub fn eval_unary(op: UnaryOp, v: Value) -> SqlResult<Value> {
         (UnaryOp::Neg, Value::Float64(f)) => Ok(Value::Float64(-f)),
         (UnaryOp::Neg, Value::Numeric(n)) => Ok(Value::Numeric(n.neg())),
         (UnaryOp::Neg, Value::Interval(iv)) => iv.neg().map(Value::Interval),
+        (UnaryOp::Neg, Value::Time(us)) => Ok(Value::Interval(PgInterval::new(0, 0, -us))),
         (UnaryOp::Neg, v) => Err(SqlError::undefined_operator(format!(
             "- {}",
             v.data_type().pg_display_name()
@@ -437,6 +441,7 @@ fn check_comparable(op: &str, l: &Value, r: &Value) -> SqlResult<()> {
         Value::TsQuery(_) => 10,
         Value::Spatial(s) if s.kind() == crate::geo::SpatialKind::Geometry => 11,
         Value::Spatial(_) => 12,
+        Value::Time(_) | Value::Timetz(_) => 13,
     };
     match (class(l), class(r)) {
         (0, _) | (_, 0) => Ok(()),
@@ -456,6 +461,15 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
     }
     if let Some(result) = tsearch::functions::combine_operator(op, &lv, &rv) {
         return result;
+    }
+    if matches!(
+        op,
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+    ) && [&lv, &rv]
+        .iter()
+        .any(|v| matches!(v, Value::Time(_) | Value::Timetz(_)))
+    {
+        return crate::clock::arithmetic(op, lv, rv);
     }
     let compare = |symbol: &str, holds: fn(Ordering) -> bool| {
         check_comparable(symbol, &lv, &rv)?;
@@ -700,11 +714,38 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
             Ok(Value::Float64(vector_distance(&va, &vb, metric)?))
         }
         BinaryOp::And | BinaryOp::Or => unreachable!(),
+        // The value does not say how large the integer type is.
+        BinaryOp::ShiftLeft | BinaryOp::ShiftRight => helpers::shift(shift_name(op, &lv), lv, rv),
     }
 }
 
+/// `<<` or `>>` in an expression whose types were not resolved, such as a `CHECK` constraint. The
+/// others call the function for their type instead.
+#[inline(never)]
+fn eval_shift(
+    op: BinaryOp,
+    left: &Expr,
+    lv: Value,
+    rv: Value,
+    env: &RowEnv<'_>,
+) -> SqlResult<Value> {
+    let name = crate::typing::unresolved_shift(op, left, env).unwrap_or(shift_name(op, &lv));
+    helpers::shift(name, lv, rv)
+}
+
+/// The function to shift `v`, as a number literal with this value has the smallest type that fits.
+fn shift_name(op: BinaryOp, v: &Value) -> &'static str {
+    let is_int4 = !matches!(v, Value::Int64(n) if i32::try_from(*n).is_err());
+    let ty = if is_int4 {
+        DataType::Int4
+    } else {
+        DataType::Int8
+    };
+    crate::typing::shift_function(op, &ty)
+}
+
 /// Dates go further than timestamps.
-fn date_as_timestamp(days: i32) -> SqlResult<i64> {
+pub(crate) fn date_as_timestamp(days: i32) -> SqlResult<i64> {
     (i64::from(days).checked_mul(crate::interval::MICROS_PER_DAY))
         .ok_or_else(|| SqlError::datetime_range("date out of range for timestamp"))
 }
@@ -1049,6 +1090,9 @@ fn float_arithmetic(op: BinaryOp, a: f64, b: f64) -> SqlResult<f64> {
 
 fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
     let fname = name.to_ascii_lowercase();
+    if matches!(fname.as_str(), "num_nulls" | "num_nonnulls") {
+        return count_nulls(&fname, args, env);
+    }
     if let Some(Expr::Function { name: last, .. }) = args.last()
         && last.starts_with("__kvist_")
         && let Some(args) = spread(args, env)?
@@ -1228,6 +1272,10 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             } else {
                 s.replace(&from, &to.to_pg_text())
             }))
+        }
+        "overlay" => helpers::overlay(&eval_args(args, env)?),
+        "int2shl" | "int2shr" | "int4shl" | "int4shr" | "int8shl" | "int8shr" => {
+            helpers::shift(&fname, eval_arg(args, 0, env)?, eval_arg(args, 1, env)?)
         }
         "substring" | "substr" => {
             let s = eval_arg(args, 0, env)?;
@@ -2035,6 +2083,36 @@ fn eval_arg(args: &[Expr], idx: usize, env: &RowEnv<'_>) -> SqlResult<Value> {
     eval_expr(e, env)
 }
 
+fn eval_args(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Vec<Value>> {
+    args.iter().map(|a| eval_expr(a, env)).collect()
+}
+
+/// `num_nulls` or `num_nonnulls`. With `VARIADIC array` these count its elements, but without an
+/// array there is nothing to count.
+#[inline(never)]
+fn count_nulls(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    if args.is_empty() {
+        return Err(SqlError::Pg {
+            code: "42883",
+            message: format!("function {name}() does not exist"),
+        });
+    }
+    if let [
+        Expr::Function {
+            name: marker, args, ..
+        },
+    ] = args
+        && marker == VARIADIC_ARG
+        && eval_arg(args, 0, env)?.is_null()
+    {
+        return Ok(Value::Null);
+    }
+    let elements = spread(args, env)?;
+    let values = eval_args(elements.as_deref().unwrap_or(args), env)?;
+    let count = |nulls: bool| values.iter().filter(|v| v.is_null() == nulls).count();
+    Ok(Value::Int64(count(name == "num_nulls") as i64))
+}
+
 /// The arguments if the last one is `VARIADIC array`, whose elements are arguments themselves.
 #[inline(never)]
 fn spread(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Option<Vec<Expr>>> {
@@ -2053,7 +2131,9 @@ fn spread(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Option<Vec<Expr>>> {
     let mut args = first.to_vec();
     match eval_arg(array, 0, env)? {
         Value::Null => {}
-        Value::Array(items) => args.extend(items.into_iter().map(Expr::Literal)),
+        Value::Array(items) => {
+            args.extend(flat_items(&items).into_iter().cloned().map(Expr::Literal));
+        }
         _ => {
             return Err(SqlError::Pg {
                 code: "42804",

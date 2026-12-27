@@ -132,6 +132,8 @@ fn fit(from: Option<&DataType>, to: &FunctionType) -> Option<u32> {
         DataType::Date => 11,
         DataType::Timestamp => 12,
         DataType::Timestamptz => 13,
+        DataType::Time => 21,
+        DataType::Timetz => 22,
         _ => 0,
     };
     match (from, &to.data_type) {

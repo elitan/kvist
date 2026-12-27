@@ -288,6 +288,8 @@ fn default_btree_opclass_oid(dt: &DataType) -> i64 {
         DataType::Timestamptz => 3127,
         DataType::Date => 3129,
         DataType::Interval => 3130,
+        DataType::Time => 3131,
+        DataType::Timetz => 3132,
         DataType::Uuid => 2968,
         DataType::Bytea => 3121,
         DataType::Jsonb => 4036,
@@ -332,6 +334,7 @@ fn is_default_class(class: &str) -> bool {
 
 const GIN_OID: i64 = 2742;
 const GIST_OID: i64 = 783;
+const BRIN_OID: i64 = 3580;
 const RUM_OID: i64 = 14_110;
 
 /// `pg_opclass` entries of the extensions: OID, method, name, input type, is it the default.
@@ -349,6 +352,7 @@ fn access_method_oid(idx: &crate::catalog::IndexSchema) -> i64 {
         "gin" => GIN_OID,
         "gist" => GIST_OID,
         "rum" => RUM_OID,
+        "brin" => BRIN_OID,
         _ => 403,
     }
 }
@@ -1056,9 +1060,11 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         let [num_prec, num_radix, num_scale] = [prec, radix, scale]
                             .map(|n| n.map_or(Value::Null, |n| Value::Int64(i64::from(n))));
                         let dt_prec = match c.data_type {
-                            DataType::Timestamp | DataType::Timestamptz | DataType::Interval => {
-                                Value::Int64(6)
-                            }
+                            DataType::Time
+                            | DataType::Timetz
+                            | DataType::Timestamp
+                            | DataType::Timestamptz
+                            | DataType::Interval => Value::Int64(6),
                             DataType::Date => Value::Int64(0),
                             _ => Value::Null,
                         };
@@ -1578,6 +1584,11 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     vec![
                         Value::Int64(783),
                         Value::Text("gist".into()),
+                        Value::Text("i".into()),
+                    ],
+                    vec![
+                        Value::Int64(BRIN_OID),
+                        Value::Text("brin".into()),
                         Value::Text("i".into()),
                     ],
                 ];
@@ -2434,6 +2445,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     (3127, "timestamptz_ops", 1184),
                     (3129, "date_ops", 1082),
                     (3130, "interval_ops", 1186),
+                    (3131, "time_ops", 1083),
+                    (3132, "timetz_ops", 1266),
                     (2968, "uuid_ops", 2950),
                     (3121, "bytea_ops", 17),
                     (4036, "jsonb_ops", 3802),

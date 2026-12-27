@@ -6,13 +6,14 @@ use kvist_store::ValueReader;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::clock::{PgTimeTz, Problem, clock, digits, parse_time, parse_timetz, zone_offset};
 use crate::columns::LazyFilter;
 use crate::encoding::{encode_hex, parse_bytea};
 use crate::error::{SqlError, SqlResult};
 use crate::format;
 use crate::geo::functions::to_spatial;
 use crate::geo::{GeometryTypeConstraint, SpatialKind, SpatialValue};
-use crate::interval::PgInterval;
+use crate::interval::{MICROS_PER_DAY, PgInterval};
 use crate::numeric::PgNumeric;
 use crate::tsearch::{TsQuery, TsVector};
 
@@ -30,6 +31,8 @@ pub enum DataType {
     Bytea,
     Uuid,
     Date,
+    Time,
+    Timetz,
     Timestamp,
     Timestamptz,
     Interval,
@@ -84,6 +87,8 @@ impl DataType {
             Self::Float4 => 700,
             Self::Float8 => 701,
             Self::Date => 1082,
+            Self::Time => 1083,
+            Self::Timetz => 1266,
             Self::Timestamp => 1114,
             Self::Timestamptz => 1184,
             Self::Interval => 1186,
@@ -107,6 +112,8 @@ impl DataType {
                 Self::Float4 => 1021,
                 Self::Float8 => 1022,
                 Self::Date => 1182,
+                Self::Time => 1183,
+                Self::Timetz => 1270,
                 Self::Timestamp => 1115,
                 Self::Timestamptz => 1185,
                 Self::Interval => 1187,
@@ -129,7 +136,8 @@ impl DataType {
             Self::Bool => 1,
             Self::Int2 => 2,
             Self::Int4 | Self::Float4 | Self::Date => 4,
-            Self::Int8 | Self::Float8 | Self::Timestamp | Self::Timestamptz => 8,
+            Self::Int8 | Self::Float8 | Self::Time | Self::Timestamp | Self::Timestamptz => 8,
+            Self::Timetz => 12,
             Self::Uuid | Self::Interval => 16,
             _ => -1,
         }
@@ -148,6 +156,8 @@ impl DataType {
             Self::Bytea => "bytea".into(),
             Self::Uuid => "uuid".into(),
             Self::Date => "date".into(),
+            Self::Time => "time".into(),
+            Self::Timetz => "timetz".into(),
             Self::Timestamp => "timestamp".into(),
             Self::Timestamptz => "timestamptz".into(),
             Self::Interval => "interval".into(),
@@ -174,6 +184,8 @@ impl DataType {
             Self::Bytea => "bytea".into(),
             Self::Uuid => "uuid".into(),
             Self::Date => "date".into(),
+            Self::Time => "time without time zone".into(),
+            Self::Timetz => "time with time zone".into(),
             Self::Timestamp => "timestamp without time zone".into(),
             Self::Timestamptz => "timestamp with time zone".into(),
             Self::Interval => "interval".into(),
@@ -198,6 +210,8 @@ impl DataType {
             700 => Self::Float4,
             701 => Self::Float8,
             1082 => Self::Date,
+            1083 => Self::Time,
+            1266 => Self::Timetz,
             1114 => Self::Timestamp,
             1184 => Self::Timestamptz,
             1186 => Self::Interval,
@@ -216,6 +230,8 @@ impl DataType {
             1022 => Self::Array(Box::new(Self::Float8)),
             1115 => Self::Array(Box::new(Self::Timestamp)),
             1182 => Self::Array(Box::new(Self::Date)),
+            1183 => Self::Array(Box::new(Self::Time)),
+            1270 => Self::Array(Box::new(Self::Timetz)),
             1185 => Self::Array(Box::new(Self::Timestamptz)),
             1187 => Self::Array(Box::new(Self::Interval)),
             1231 => Self::Array(Box::new(Self::Numeric)),
@@ -251,6 +267,9 @@ pub enum Value {
     LocalTimestamp(i64),
     /// Days since 1970-01-01.
     Date(i32),
+    /// `TIME`: microseconds since midnight, up to 24:00.
+    Time(i64),
+    Timetz(PgTimeTz),
     Interval(PgInterval),
     Jsonb(serde_json::Value),
     Vector(Vec<f32>),
@@ -295,6 +314,8 @@ impl Value {
             Self::Timestamp(_) => DataType::Timestamptz,
             Self::LocalTimestamp(_) => DataType::Timestamp,
             Self::Date(_) => DataType::Date,
+            Self::Time(_) => DataType::Time,
+            Self::Timetz(_) => DataType::Timetz,
             Self::Interval(_) => DataType::Interval,
             Self::Jsonb(_) => DataType::Jsonb,
             Self::Vector(v) => DataType::Vector(v.len()),
@@ -375,6 +396,7 @@ impl Value {
         match self {
             Self::Null => Ok(None),
             Self::Interval(iv) => Ok(Some(*iv)),
+            Self::Time(us) => Ok(Some(PgInterval::new(0, 0, *us))),
             Self::Text(s) => PgInterval::parse(s).map(Some),
             other => Err(SqlError::invalid_value(format!(
                 "cannot convert {other} to interval"
@@ -551,6 +573,26 @@ impl Value {
                 Self::Text(s) => parse_date(s).map(Self::Date),
                 _ => Err(SqlError::invalid_value("cannot cast to date")),
             },
+            DataType::Time => match self {
+                Self::Time(us) => Ok(Self::Time(*us)),
+                Self::Timetz(t) => Ok(Self::Time(t.micros)),
+                Self::Timestamp(us) | Self::LocalTimestamp(us) => {
+                    Ok(Self::Time(us.rem_euclid(MICROS_PER_DAY)))
+                }
+                Self::Interval(iv) => Ok(Self::Time(iv.micros.rem_euclid(MICROS_PER_DAY))),
+                Self::Text(s) => parse_time(s).map(Self::Time),
+                _ => Err(self.cannot_cast(target)),
+            },
+            DataType::Timetz => match self {
+                Self::Timetz(t) => Ok(Self::Timetz(*t)),
+                Self::Time(us) => Ok(Self::Timetz(PgTimeTz::utc(*us))),
+                Self::Timestamp(us) => {
+                    let time = us.rem_euclid(MICROS_PER_DAY);
+                    Ok(Self::Timetz(PgTimeTz::utc(time)))
+                }
+                Self::Text(s) => parse_timetz(s).map(Self::Timetz),
+                _ => Err(self.cannot_cast(target)),
+            },
             DataType::Timestamp | DataType::Timestamptz => {
                 let zoned = *target == DataType::Timestamptz;
                 let us = match self {
@@ -654,6 +696,8 @@ impl Value {
             Self::Bytea(b) => format!("\\x{}", encode_hex(b)),
             Self::Uuid(u) => u.to_string(),
             Self::Date(days) => format::date_text(*days),
+            Self::Time(us) => format::time_text(*us),
+            Self::Timetz(t) => t.to_pg_text(),
             Self::Interval(iv) => iv.to_pg_text(),
             Self::Timestamp(us) => format::timestamp_text(*us, "+00"),
             Self::LocalTimestamp(us) => format::timestamp_text(*us, ""),
@@ -767,6 +811,10 @@ impl Value {
             (Self::Bytea(a), Self::Bytea(b)) => Some(a.cmp(b)),
             (Self::Uuid(a), Self::Uuid(b)) => Some(a.cmp(b)),
             (Self::Date(a), Self::Date(b)) => Some(a.cmp(b)),
+            (Self::Time(a), Self::Time(b)) => Some(a.cmp(b)),
+            (Self::Timetz(a), Self::Timetz(b)) => Some(a.cmp(b)),
+            (Self::Time(a), Self::Timetz(b)) => Some(PgTimeTz::utc(*a).cmp(b)),
+            (Self::Timetz(a), Self::Time(b)) => Some(a.cmp(&PgTimeTz::utc(*b))),
             (Self::TsVector(a), Self::TsVector(b)) => Some(a.cmp(b)),
             (Self::TsQuery(a), Self::TsQuery(b)) => Some(a.cmp(b)),
             (Self::Spatial(a), Self::Spatial(b)) => Some(a.cmp_bytes(b)),
@@ -814,6 +862,8 @@ impl Value {
             | Self::Bool(_)
             | Self::Uuid(_)
             | Self::Date(_)
+            | Self::Time(_)
+            | Self::Timetz(_)
             | Self::Timestamp(_)
             | Self::LocalTimestamp(_)
             | Self::Jsonb(_)
@@ -940,6 +990,15 @@ pub fn encode_sort_key(values: &[Value], out: &mut Vec<u8>) {
                 out.push(0x0B);
                 iv.encode_sort_key(out);
             }
+            Value::Time(us) => {
+                out.push(0x0C);
+                let u = (*us as u64) ^ (1u64 << 63);
+                out.extend_from_slice(&u.to_be_bytes());
+            }
+            Value::Timetz(t) => {
+                out.push(0x0D);
+                t.encode_sort_key(out);
+            }
             other => {
                 out.push(0x09);
                 encode_escaped_bytes(other.index_key_text().as_bytes(), out);
@@ -967,7 +1026,8 @@ pub fn sort_key_value_len(key: &[u8]) -> Option<usize> {
         0xFF => 1,
         0x01 => 2,
         0x07 => 5,
-        0x02 | 0x03 | 0x08 => 9,
+        0x02 | 0x03 | 0x08 | 0x0C => 9,
+        0x0D => 13,
         0x06 => 17,
         0x0A => match key.get(1)? {
             // Weight and digits, up to the end mark.
@@ -1116,9 +1176,10 @@ fn size_of_value(tag: u8) -> Option<Size> {
     Some(match tag {
         0 => Size::Fixed(0),
         1 => Size::Fixed(1),
-        2 | 3 | 7 | 16 => Size::Fixed(8),
+        2 | 3 | 7 | 16 | 19 => Size::Fixed(8),
         6 | 13 => Size::Fixed(16),
         8 => Size::Fixed(4),
+        20 => Size::Fixed(12),
         4 | 5 | 9 | 12 | 14 | 15 | 17 | 18 => Size::Counted(1),
         10 => Size::Counted(4),
         11 => Size::Items,
@@ -1358,10 +1419,14 @@ fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
             *pos += 1;
             Ok(())
         } // Bool
-        2 | 3 | 7 | 16 => {
+        2 | 3 | 7 | 16 | 19 => {
             *pos += 8;
             Ok(())
-        } // Int64 | Float64 | Timestamp
+        } // Int64 | Float64 | Timestamp | LocalTimestamp | Time
+        20 => {
+            *pos += 12;
+            Ok(())
+        } // Timetz
         6 | 13 => {
             *pos += 16;
             Ok(())
@@ -1507,6 +1572,14 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
             out.extend_from_slice(&(b.len() as u32).to_le_bytes());
             out.extend_from_slice(&b);
         }
+        Value::Time(us) => {
+            out.push(19);
+            out.extend_from_slice(&us.to_le_bytes());
+        }
+        Value::Timetz(t) => {
+            out.push(20);
+            out.extend_from_slice(&t.to_pg_binary());
+        }
     }
 }
 
@@ -1607,6 +1680,12 @@ fn decode_value(src: &[u8], pos: &mut usize) -> SqlResult<Value> {
             let len = u32::from_le_bytes(take(pos, 4)?.try_into().unwrap()) as usize;
             SpatialValue::decode(kind, take(pos, len)?).map(Value::Spatial)
         }
+        19 => Ok(Value::Time(i64::from_le_bytes(
+            take(pos, 8)?.try_into().unwrap(),
+        ))),
+        20 => Ok(Value::Timetz(PgTimeTz::from_stored(
+            take(pos, 12)?.try_into().unwrap(),
+        ))),
         other => Err(SqlError::internal(format!("unknown value tag {other}"))),
     }
 }
@@ -1686,31 +1765,21 @@ pub fn parse_timestamp(s: &str) -> SqlResult<i64> {
         .ok_or_else(|| SqlError::datetime_range("timestamp out of range"))
 }
 
-struct DateTimeInput {
+pub(crate) struct DateTimeInput {
     /// Days since 1970-01-01. Not the day of `local` for a time like `24:00`.
     day: i32,
     /// The wall clock, in microseconds since 1970-01-01.
-    local: i64,
+    pub local: i64,
     /// Offset of the wall clock from UTC, in microseconds.
-    offset: i64,
+    pub offset: i64,
+    /// The time of day, if the input included one (may be `24:00:00`).
+    pub time_us: Option<i64>,
 }
 
 /// Parse `YYYY-MM-DD[{T| }HH:MM[:SS[.fff]]][zone]`. The date can also be `MM-DD-YY[YY]`.
-fn parse_datetime(s: &str, ty: &str) -> SqlResult<DateTimeInput> {
-    let bad = || SqlError::Pg {
-        code: "22007",
-        message: format!("invalid input syntax for type {ty}: \"{s}\""),
-    };
-    let range = || SqlError::datetime_range(format!("date/time field value out of range: \"{s}\""));
-    let bad_offset = || SqlError::Pg {
-        code: "22009",
-        message: format!("time zone displacement out of range: \"{s}\""),
-    };
-    // The number at the start, and the text after it.
-    fn digits(t: &str) -> Option<(i64, &str)> {
-        let n = t.bytes().take_while(u8::is_ascii_digit).count();
-        Some((t.get(..n)?.parse().ok()?, &t[n..]))
-    }
+pub(crate) fn parse_datetime(s: &str, ty: &str) -> SqlResult<DateTimeInput> {
+    let fail = |problem: Problem| problem.of(s, ty);
+    let range = || Problem::Range.of(s, ty);
     let (t, bc) = match s.trim() {
         t if t.len() > 3 && t.as_bytes()[t.len() - 3..].eq_ignore_ascii_case(b" bc") => {
             (&t[..t.len() - 3], true)
@@ -1733,69 +1802,22 @@ fn parse_datetime(s: &str, ty: &str) -> SqlResult<DateTimeInput> {
         };
         Some((year, first, second, rest))
     }
-    let (year, month, day, mut rest) = date_fields(t, bc).ok_or_else(bad)?;
+    let (year, month, day, mut rest) =
+        date_fields(t, bc).ok_or_else(|| Problem::Syntax.of(s, ty))?;
     let year = if bc { 1 - year } else { year };
     if year == 0 && !bc {
         return Err(range());
     }
-    let mut time_us = 0;
-    let clock = rest.strip_prefix(['T', 't']).unwrap_or(rest).trim_start();
-    if clock.starts_with(|c: char| c.is_ascii_digit()) && clock.len() < rest.len() {
-        let hm = |t| {
-            let (h, t) = digits(t)?;
-            let (m, t) = digits(t.strip_prefix(':')?)?;
-            Some((h, m, t))
-        };
-        let (h, m, t) = hm(clock).ok_or_else(bad)?;
-        let (mut sec, mut frac) = (0, 0);
-        rest = t;
-        if let Some(t) = rest.strip_prefix(':') {
-            (sec, rest) = digits(t).ok_or_else(bad)?;
-            if let Some(t) = rest.strip_prefix('.') {
-                let n = t.bytes().take_while(u8::is_ascii_digit).count();
-                let f: f64 = format!("0.{}", &t[..n]).parse().unwrap_or(0.0);
-                frac = (f * 1e6).round_ties_even() as i64;
-                rest = &t[n..];
-            }
-        }
-        // 24:00:00 is the end of the day, and :60 the start of the next minute.
-        if h > 24 || m > 59 || sec > 60 || (h == 24 && (m, sec, frac) != (0, 0, 0)) {
-            return Err(range());
-        }
-        time_us = ((h * 60 + m) * 60 + sec) * 1_000_000 + frac;
+    let mut time_us = None;
+    let time = rest.strip_prefix(['T', 't']).unwrap_or(rest).trim_start();
+    if time.starts_with(|c: char| c.is_ascii_digit()) && time.len() < rest.len() {
+        let (us, after) = clock(time).map_err(fail)?;
+        time_us = Some(us);
+        rest = after;
     }
-    let zone = rest.trim();
-    let offset_us = if zone.is_empty() || matches!(zone, "Z" | "z" | "UTC" | "utc" | "GMT") {
-        0
-    } else {
-        let (sign, t) = match zone.split_at_checked(1) {
-            Some(("+", t)) => (1, t),
-            Some(("-", t)) => (-1, t),
-            _ => return Err(bad()),
-        };
-        // `+02`, `+0230`, `+02:30` or `+02:30:15`.
-        let parts: Vec<&str> = match t.len() {
-            4 if !t.contains(':') && t.is_ascii() => vec![&t[..2], &t[2..]],
-            _ => t.split(':').collect(),
-        };
-        let mut secs = 0;
-        for (i, unit) in [3600, 60, 1].into_iter().enumerate() {
-            let Some(p) = parts.get(i) else { break };
-            let (n, "") = digits(p).ok_or_else(bad)? else {
-                return Err(bad());
-            };
-            if n > 59 {
-                return Err(bad_offset());
-            }
-            secs += n * unit;
-        }
-        if parts.len() > 3 {
-            return Err(range());
-        }
-        if secs >= 16 * 3600 {
-            return Err(bad_offset());
-        }
-        sign * secs * 1_000_000
+    let offset_us = match rest.trim() {
+        "" => 0,
+        zone => zone_offset(zone).map_err(fail)? * 1_000_000,
     };
     let date = (i32::try_from(year).ok())
         .and_then(|y| {
@@ -1804,12 +1826,13 @@ fn parse_datetime(s: &str, ty: &str) -> SqlResult<DateTimeInput> {
         .ok_or_else(range)?;
     let days = (date - NaiveDate::default()).num_days();
     (days.checked_mul(86_400_000_000))
-        .and_then(|us| us.checked_add(time_us))
+        .and_then(|us| us.checked_add(time_us.unwrap_or(0)))
         .filter(|us| *us >= format::MIN_TIMESTAMP)
         .map(|local| DateTimeInput {
             day: days as i32,
             local,
             offset: offset_us,
+            time_us,
         })
         .ok_or_else(|| SqlError::datetime_range(format!("{ty} out of range: \"{s}\"")))
 }
@@ -2066,5 +2089,18 @@ mod tests {
         }
         let last = Value::Date(i32::MAX).as_timestamp_us();
         assert_eq!(last, Some(i64::MAX));
+
+        // Out-of-range stored timetz offsets remain readable so old rows never brick a table.
+        let legacy = [
+            Value::Timetz(PgTimeTz {
+                micros: 0,
+                offset: 20 * 3600,
+            }),
+            Value::Timetz(PgTimeTz {
+                micros: 0,
+                offset: i32::MIN,
+            }),
+        ];
+        assert_eq!(decode_row(&encode_row(&legacy)).unwrap(), legacy);
     }
 }

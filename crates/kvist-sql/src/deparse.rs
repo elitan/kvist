@@ -391,6 +391,16 @@ fn format_syntax(name: &str, args: &[Expr]) -> Option<String> {
         ("extract", [Expr::Literal(Value::Text(field)), from]) => {
             Some(format!("EXTRACT({field} FROM {})", sql(from)))
         }
+        ("overlay", [text, new, from, count @ ..]) if count.len() < 2 => {
+            let count = count.first().map(|n| format!(" FOR {}", sql(n)));
+            Some(format!(
+                "OVERLAY({} PLACING {} FROM {}{})",
+                sql(text),
+                sql(new),
+                sql(from),
+                count.unwrap_or_default()
+            ))
+        }
         ("current_date", []) => Some("CURRENT_DATE".into()),
         ("current_user", []) => Some("CURRENT_USER".into()),
         ("position", [text, part]) => Some(format!("POSITION({} IN {})", sql(part), sql(text))),
