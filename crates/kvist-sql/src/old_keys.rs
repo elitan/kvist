@@ -1,29 +1,26 @@
 //! Keys that older versions wrote for values that have another key now.
 //!
-//! The first version stored `NUMERIC` as floats and `INTERVAL` as text, and later ones added real
-//! ones to the same keys and indexes. Older versions also had other keys for `-0.0` than for `0.0`,
-//! and for every kind of NaN. No version writes such keys any more.
+//! The first version stored `NUMERIC` as floats, and later ones added real ones to the same keys and
+//! indexes. Older versions also had other keys for `-0.0` than for `0.0`, and for every kind of NaN.
+//! No version writes such keys any more.
 //!
 //! A lookup reads the other keys of its values too, and compares what it finds.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use kvist_store::next_prefix;
 
 use crate::catalog::{INDEX_PREFIX_LEN, KvView};
 use crate::error::{SqlError, SqlResult};
-use crate::interval::PgInterval;
 use crate::numeric::PgNumeric;
 use crate::types::{DataType, Value, encode_sort_key, sort_key_value_len};
 
 /// What `encode_sort_key` starts with.
 pub(crate) const FLOAT: u8 = 0x03;
-pub(crate) const TEXT: u8 = 0x04;
 /// Arrays, rows, and all types without a tag of their own.
 const OTHER: u8 = 0x09;
 pub(crate) const NUMERIC: u8 = 0x0A;
-pub(crate) const INTERVAL: u8 = 0x0B;
 const NULL: u8 = 0xFF;
 
 type KeyRange = (Vec<u8>, Vec<u8>);
@@ -55,9 +52,7 @@ pub(crate) fn odd_ranges(before: &[u8], tag: u8) -> Vec<KeyRange> {
             (float(high.0), float(high.1)),
             (float(NAN + 1), at(&[NULL])),
         ],
-        TEXT | NUMERIC | INTERVAL => {
-            vec![(at(&[]), at(&[tag])), (at(&[tag + 1]), at(&[NULL]))]
-        }
+        NUMERIC => vec![(at(&[]), at(&[tag])), (at(&[tag + 1]), at(&[NULL]))],
         _ => Vec::new(),
     }
 }
@@ -118,8 +113,6 @@ fn other_tag(tag: u8) -> Option<u8> {
     Some(match tag {
         FLOAT => NUMERIC,
         NUMERIC => FLOAT,
-        TEXT => INTERVAL,
-        INTERVAL => TEXT,
         _ => return None,
     })
 }
@@ -161,16 +154,8 @@ fn other_floats(f: f64) -> Vec<KeyRange> {
     }
 }
 
-/// The key of the interval that a text stands for.
-fn interval_of(text_key: &[u8]) -> Option<Vec<u8>> {
-    // Bytes that are 0 have a mark after them, and two are at the end.
-    let text = text_key.strip_prefix(&[TEXT])?.strip_suffix(&[0, 0])?;
-    let interval = PgInterval::parse(std::str::from_utf8(text).ok()?).ok()?;
-    Some(sort_key(Value::Interval(interval)))
-}
-
 /// Where the keys of the [`other_tag`] are that can stand for the same value as `key`, and maybe
-/// some of other values. `None` if there are none, or for an interval, see [`OtherType::Texts`].
+/// some of other values. `None` if there are none.
 fn keys_of_other_type(key: &[u8]) -> Option<KeyRange> {
     let (from, last) = match key.split_first()? {
         // All numbers that are rounded to this float are between these.
@@ -183,25 +168,17 @@ fn keys_of_other_type(key: &[u8]) -> Option<KeyRange> {
             let key = sort_key(Value::Float64(float_of(key)?));
             (key.clone(), key)
         }
-        (&TEXT, _) => {
-            let key = interval_of(key)?;
-            (key.clone(), key)
-        }
         _ => return None,
     };
     Some((from, next_prefix(&last)?))
 }
 
-/// A key that is the same for equal values, whichever of the two types they have. Texts for the same
-/// interval have the same one too, although they differ.
+/// A key that is the same for equal values, whichever of the two types they have.
 pub(crate) fn common_key<'a>(columns: impl Iterator<Item = (&'a Value, &'a DataType)>) -> Vec<u8> {
     let mut key = Vec::new();
     for (v, dt) in columns {
         let common = match (v, dt) {
             (Value::Numeric(n), DataType::Float8) => Some(Value::Float64(n.to_f64())),
-            (Value::Text(t), DataType::Interval | DataType::Text) => {
-                PgInterval::parse(t).ok().map(Value::Interval)
-            }
             _ => None,
         };
         encode_sort_key(std::slice::from_ref(common.as_ref().unwrap_or(v)), &mut key);
@@ -213,43 +190,18 @@ pub(crate) fn common_key<'a>(columns: impl Iterator<Item = (&'a Value, &'a DataT
 pub(crate) fn is_other_type(v: &Value, dt: &DataType) -> bool {
     matches!(
         (v, dt),
-        (Value::Float64(_), DataType::Numeric)
-            | (Value::Numeric(_), DataType::Float8)
-            | (Value::Text(_), DataType::Interval)
-            | (Value::Interval(_), DataType::Text)
+        (Value::Float64(_), DataType::Numeric) | (Value::Numeric(_), DataType::Float8)
     )
-}
-
-/// May the text in this key be an interval? Those start with a number, or with `P` and a number.
-/// This is quick, as most texts are something else.
-fn may_be_interval(text: &[u8]) -> bool {
-    let is_number = |b: u8| b.is_ascii_digit() || b == b'.';
-    let start = text
-        .iter()
-        .position(|&b| b >= 0x80 || b.is_ascii_alphanumeric() || b == b'.');
-    match start.map(|i| &text[i..]) {
-        Some([b'P', next, ..]) => is_number(*next) || matches!(next, b'-' | b'T'),
-        Some([first, ..]) => is_number(*first) || *first >= 0x80,
-        _ => false,
-    }
 }
 
 /// Reads the other keys of the values in one or several keys. What it finds holds until something
 /// adds keys of the other type, and entries may be gone by then.
 #[derive(Default)]
 pub(crate) struct OddKeys {
-    /// By the key up to a column and the tag of the other type.
-    starts: BTreeMap<Vec<u8>, OtherType>,
+    /// Whether there are any, by the key up to a column and the tag of the other type.
+    starts: BTreeMap<Vec<u8>, bool>,
     /// The one to look for, kept so that each does not take new memory.
     start: Vec<u8>,
-}
-
-/// Which keys of the other type a column has.
-enum OtherType {
-    None,
-    Some,
-    /// Many texts can be the same interval, so this has all of them by the key of their interval.
-    Texts(HashMap<Vec<u8>, Vec<Entry>>),
 }
 
 /// How many different starts to remember.
@@ -270,9 +222,7 @@ impl OddKeys {
             let len = sort_key_value_len(&key[at..])
                 .ok_or_else(|| SqlError::internal("corrupt lookup key"))?;
             let (before, value) = (&key[..at], &key[at..at + len]);
-            if let Some(tag) = other_tag(value[0])
-                && (value[0] != TEXT || may_be_interval(&value[1..]))
-            {
+            if let Some(tag) = other_tag(value[0]) {
                 self.read(view, before, value, tag, &mut found)?;
             }
             at += len;
@@ -290,7 +240,7 @@ impl OddKeys {
         let mut at = values.start;
         while at < values.end {
             if let Some(tag) = other_tag(key[at])
-                && !matches!(self.after(view, &key[..at], tag)?, OtherType::None)
+                && self.has_after(view, &key[..at], tag)?
             {
                 return Ok(true);
             }
@@ -300,19 +250,21 @@ impl OddKeys {
         Ok(false)
     }
 
-    /// Which keys there are after `before` and a tag.
-    fn after(&mut self, view: &dyn KvView, before: &[u8], tag: u8) -> SqlResult<&OtherType> {
+    /// Are there keys after `before` and a tag?
+    fn has_after(&mut self, view: &dyn KvView, before: &[u8], tag: u8) -> SqlResult<bool> {
         self.start.clear();
         self.start.extend_from_slice(before);
         self.start.push(tag);
-        if !self.starts.contains_key(&self.start) {
-            if self.starts.len() >= MAX_STARTS {
-                self.starts.clear();
-            }
-            let other = other_type(view, &self.start)?;
-            self.starts.insert(self.start.clone(), other);
+        if let Some(&found) = self.starts.get(&self.start) {
+            return Ok(found);
         }
-        Ok(&self.starts[&self.start])
+        if self.starts.len() >= MAX_STARTS {
+            self.starts.clear();
+        }
+        let end = next_prefix(&self.start);
+        let found = !(view.kv_range_limit(Some(&self.start), end.as_deref(), Some(1))?).is_empty();
+        self.starts.insert(self.start.clone(), found);
+        Ok(found)
     }
 
     fn read(
@@ -323,46 +275,18 @@ impl OddKeys {
         other_tag: u8,
         found: &mut Vec<Entry>,
     ) -> SqlResult<()> {
-        let other = self.after(view, before, other_tag)?;
+        let has_other = self.has_after(view, before, other_tag)?;
         let after = |(from, to): KeyRange| ([before, &from].concat(), [before, &to].concat());
-        if value[0] == FLOAT || matches!(other, OtherType::Some) {
+        if value[0] == FLOAT || has_other {
             let floats = float_of(value).map(other_floats).unwrap_or_default();
             found.extend(read(view, floats.into_iter().map(after).collect())?);
         }
-        match other {
-            OtherType::None => {}
-            OtherType::Some => {
-                let range = keys_of_other_type(value).map(after);
-                found.extend(read(view, range.into_iter().collect())?);
-            }
-            OtherType::Texts(texts) => {
-                found.extend(texts.get(value).into_iter().flatten().cloned())
-            }
+        if has_other {
+            let range = keys_of_other_type(value).map(after);
+            found.extend(read(view, range.into_iter().collect())?);
         }
         Ok(())
     }
-}
-
-/// What is there after `start`, which ends with a tag.
-fn other_type(view: &dyn KvView, start: &[u8]) -> SqlResult<OtherType> {
-    let is_text = start.last() == Some(&TEXT);
-    let limit = (!is_text).then_some(1);
-    let entries = view.kv_range_limit(Some(start), next_prefix(start).as_deref(), limit)?;
-    if entries.is_empty() {
-        return Ok(OtherType::None);
-    }
-    if !is_text {
-        return Ok(OtherType::Some);
-    }
-    let mut texts: HashMap<_, Vec<_>> = HashMap::new();
-    for entry in entries {
-        let value = &entry.0[start.len() - 1..];
-        let interval = sort_key_value_len(value).and_then(|len| interval_of(&value[..len]));
-        if let Some(interval) = interval {
-            texts.entry(interval).or_default().push(entry);
-        }
-    }
-    Ok(OtherType::Texts(texts))
 }
 
 /// See [`OddKeys::next_to`].
@@ -461,12 +385,6 @@ mod tests {
         values.push(Value::Float64(f64::from_bits(0x7FF0_0000_0000_0001)));
         values.push(Value::Float64(f64::from_bits(0x7FFF_FFFF_FFFF_FFFF)));
         values.push(Value::Float64(f64::from_bits(0xFFFF_FFFF_FFFF_FFFF)));
-        for text in [
-            "1 day", "24:00:00", "24 hours", "-1 mon", "-30 days", "5", "x", "", "a\0b",
-        ] {
-            values.push(Value::Text(text.into()));
-            values.extend(PgInterval::parse(text).ok().map(Value::Interval));
-        }
         let mut found = 0;
         for a in &values {
             let own = new_key(a);
@@ -474,45 +392,14 @@ mod tests {
             others.extend(keys_of_other_type(&own));
             for b in values.iter().filter(|b| a == *b) {
                 let key = old_key(b);
-                let is_text = |v: &Value| matches!(v, Value::Text(_));
-                if key == own || (is_text(a) && is_text(b)) {
+                if key == own {
                     continue;
                 }
-                let is_found = others.iter().any(|(from, to)| (from..to).contains(&&key))
-                    || interval_of(&key).is_some_and(|k| k == own);
+                let is_found = others.iter().any(|(from, to)| (from..to).contains(&&key));
                 assert!(is_found, "{a:?} {b:?}");
                 found += 1;
             }
         }
         assert!(found > 200, "{found}");
-    }
-    #[test]
-    fn texts_that_are_intervals_are_not_left_out() {
-        let parts = [
-            "", " ", "\u{a0}", "\u{b}", "P", "p", "T", "-", "+", ".", "@", "5", "1.5", "3:00",
-            "1-2", "day", "ago", "D", "H", "Y", "\0",
-        ];
-        let mut found = 0;
-        for a in parts {
-            for b in parts {
-                for c in parts {
-                    for d in parts {
-                        let text = [a, b, c, d].concat();
-                        if PgInterval::parse(&text).is_ok() {
-                            let key = new_key(&Value::Text(text.clone()));
-                            assert!(may_be_interval(&key[1..]), "{text:?}");
-                            found += 1;
-                        }
-                    }
-                }
-            }
-        }
-        assert!(found > 1000, "{found}");
-        for text in ["user@example.com", "", "Peter", "abc-12", "(a)", "Zürich"] {
-            assert!(
-                !may_be_interval(&new_key(&Value::Text(text.into()))[1..]),
-                "{text:?}"
-            );
-        }
     }
 }

@@ -677,8 +677,8 @@ fn check_pages(db: &KvistDb, state: &str) {
     }
 }
 
-/// Changes the types in the catalog, but no keys.
-fn set_types(db: &KvistDb, numeric: &str, interval: &str) {
+/// Changes the types of the numbers in the catalog, but no keys.
+fn set_types(db: &KvistDb, numeric: &str) {
     let view = db.store().read_branch("main").unwrap();
     let mut batch = WriteBatch::new("main");
     for (key, raw) in view.scan_prefix(TABLES).unwrap() {
@@ -688,28 +688,25 @@ fn set_types(db: &KvistDb, numeric: &str, interval: &str) {
         }
         table["schema"] = "public".into();
         for column in table["columns"].as_array_mut().unwrap() {
-            let new = match column["name"].as_str().unwrap() {
-                "total" | "amount" => numeric,
-                "wait" => interval,
-                _ => continue,
-            };
-            column["data_type"] = new.into();
+            if ["total", "amount"].contains(&column["name"].as_str().unwrap()) {
+                column["data_type"] = numeric.into();
+            }
         }
         batch.put(key, serde_json::to_vec(&table).unwrap());
     }
     db.store().commit(batch).unwrap();
 }
 
-/// Later versions wrote real numbers and intervals into the indexes that the first one made with
-/// floats and text. Such an index is not in the order of its values.
+/// Later versions wrote real numbers into the indexes that the first one made with floats. Such an
+/// index is not in the order of its values.
 #[test]
 fn pages_of_tables_with_old_keys_have_the_right_rows() {
     let (_dir, db) = old_database();
-    let fill = |from: u32, wait: &str| {
+    let fill = |from: u32| {
         for sql in [
             format!(
                 "INSERT INTO orders (user_id, total, wait)
-                 SELECT 2 + i % 2, i % 50 * 0.75, ((i % 7) || ' hours')::{wait}
+                 SELECT 2 + i % 2, i % 50 * 0.75, (i % 7) || ' hours'
                  FROM generate_series({from}, {from} + 59) i"
             ),
             format!(
@@ -721,7 +718,7 @@ fn pages_of_tables_with_old_keys_have_the_right_rows() {
         }
     };
     check_pages(&db, "as it was");
-    fill(1, "text");
+    fill(1);
     check_pages(&db, "with more old keys");
     for sql in [
         "CREATE INDEX orders_wait ON orders (wait)",
@@ -731,11 +728,11 @@ fn pages_of_tables_with_old_keys_have_the_right_rows() {
         assert_eq!(on(&db, "main", sql), "");
     }
     check_pages(&db, "with more indexes");
-    set_types(&db, "Numeric", "Interval");
+    set_types(&db, "Numeric");
     check_pages(&db, "with old keys of another type");
-    fill(61, "interval");
+    fill(61);
     check_pages(&db, "with old and new keys");
-    set_types(&db, "Float8", "Text");
+    set_types(&db, "Float8");
     check_pages(&db, "with old and new keys, as the old type");
     for sql in [
         "ALTER TABLE orders ALTER COLUMN total TYPE NUMERIC(10,2)",
@@ -869,11 +866,11 @@ fn check_targets(db: &KvistDb, state: &str) {
 #[test]
 fn joins_of_tables_with_old_keys_have_the_right_rows() {
     let (_dir, db) = old_database();
-    let fill = |from: u32, wait: &str| {
+    let fill = |from: u32| {
         for sql in [
             format!(
                 "INSERT INTO orders (user_id, total, wait)
-                 SELECT 2 + i % 2, i % 60 * 0.75, ((i % 30) || ' hours')::{wait}
+                 SELECT 2 + i % 2, i % 60 * 0.75, (i % 30) || ' hours'
                  FROM generate_series({from}, {from} + 59) i"
             ),
             // Keys are unique, so the later ones are for other amounts.
@@ -891,13 +888,13 @@ fn joins_of_tables_with_old_keys_have_the_right_rows() {
     ] {
         assert_eq!(on(&db, "main", sql), "");
     }
-    fill(1, "text");
+    fill(1);
     assert!(check_joins(&db, "old keys") > 8);
-    set_types(&db, "Numeric", "Interval");
+    set_types(&db, "Numeric");
     check_joins(&db, "old keys of another type");
-    fill(61, "interval");
+    fill(61);
     check_joins(&db, "old and new keys");
-    set_types(&db, "Float8", "Text");
+    set_types(&db, "Float8");
     check_joins(&db, "old and new keys, as the old type");
     for sql in [
         "ALTER TABLE orders ALTER COLUMN total TYPE NUMERIC(10,2)",
@@ -921,7 +918,7 @@ fn keys_of_old_snapshots_are_checked_there() {
     ] {
         assert_eq!(on(&db, "main", sql), "");
     }
-    set_types(&db, "Numeric", "Interval");
+    set_types(&db, "Numeric");
     let tick = || std::thread::sleep(Duration::from_millis(20));
     tick();
     let before = on(&db, "main", "SELECT now()");
@@ -1634,17 +1631,16 @@ fn damaged_catalogs_and_rows_are_errors() {
     assert!(failed > 0);
 }
 
-/// Changes the types of the columns `n`, `w` and `p` in all tables, but no keys.
-fn set_key_types(db: &KvistDb, n: &str, w: &str) {
+/// Changes the type of the column `n` in all tables, but no keys. The first version stored `NUMERIC`
+/// as floats. It had no `INTERVAL`: those columns are `TEXT`, also in later versions.
+fn set_key_type(db: &KvistDb, n: &str) {
     let view = db.store().read_branch("main").unwrap();
     let mut batch = WriteBatch::new("main");
     for (key, raw) in view.scan_prefix(TABLES).unwrap() {
         let mut table: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         for column in table["columns"].as_array_mut().unwrap() {
-            match column["name"].as_str().unwrap() {
-                "n" => column["data_type"] = n.into(),
-                "w" | "p" => column["data_type"] = w.into(),
-                _ => {}
+            if column["name"] == "n" {
+                column["data_type"] = n.into();
             }
         }
         batch.put(key, serde_json::to_vec(&table).unwrap());
@@ -1671,23 +1667,23 @@ fn tables_with_both_kinds_of_keys() -> (TempDir, KvistDb) {
              FOREIGN KEY (g, w) REFERENCES two ON DELETE SET NULL);
          CREATE INDEX empty_gw ON empty (g, w)");
     // Half of the values are there twice in `plain`, and never where they have to be unique.
-    let fill = |from: u32, w: &str| {
+    let fill = |from: u32| {
         let to = from + 29;
         let rows = format!("FROM generate_series({from}, {to}) i");
         run(&format!(
             "INSERT INTO plain SELECT i, i % 2, (i % 30 + {from} / 2) * 0.5,
-                 ((i % 30 + {from} / 2) || ' hours')::{w} {rows};
+                 (i % 30 + {from} / 2) || ' hours' {rows};
              INSERT INTO one SELECT i * 0.5, i {rows};
-             INSERT INTO two SELECT i % 2, (i || ' hours')::{w}, i {rows};
-             INSERT INTO uni SELECT i, i % 2, i * 0.5, (i || ' hours')::{w} {rows};
+             INSERT INTO two SELECT i % 2, i || ' hours', i {rows};
+             INSERT INTO uni SELECT i, i % 2, i * 0.5, i || ' hours' {rows};
              INSERT INTO refs SELECT i, i * 0.5 {rows} WHERE i % 5 = 0;
              INSERT INTO gone SELECT i, i * 0.5 {rows} WHERE i % 5 = 1;
-             INSERT INTO empty SELECT i, i % 2, (i || ' hours')::{w} {rows} WHERE i % 5 = 2"
+             INSERT INTO empty SELECT i, i % 2, i || ' hours' {rows} WHERE i % 5 = 2"
         ));
     };
-    fill(1, "text");
-    set_key_types(&db, "Numeric", "Interval");
-    fill(31, "interval");
+    fill(1);
+    set_key_type(&db, "Numeric");
+    fill(31);
     (dir, db)
 }
 
@@ -1938,14 +1934,8 @@ fn wrong_lookups(db: &KvistDb, state: &str) -> Vec<String> {
             );
         }
     }
-    // The values that are there twice have one key of each kind. An interval can be equal to several
-    // texts, so a text column does not count them as the same.
-    let columns = if state == "NUMERIC" {
-        &["n", "w"][..]
-    } else {
-        &["n"]
-    };
-    for column in columns {
+    // The numbers that are there twice have one key of each kind.
+    for column in ["n", "w"] {
         let sql = format!("CREATE UNIQUE INDEX twice ON plain ({column})");
         let found = on(db, "main", &format!("BEGIN; {sql}"));
         let is_found = found.contains("could not create unique index");
@@ -1973,7 +1963,7 @@ fn lookups_find_the_keys_of_all_versions() {
         let explained = on(&db, "main", &sql);
         assert!(explained.contains(plan), "{sql}: {explained}");
     }
-    set_key_types(&db, "Float8", "Text");
+    set_key_type(&db, "Float8");
     wrong.extend(wrong_lookups(&db, "FLOAT8"));
     assert!(
         wrong.is_empty(),
@@ -1986,11 +1976,11 @@ fn lookups_find_the_keys_of_all_versions() {
 /// Changed and deleted rows leave no index entries behind, whichever key they had.
 #[test]
 fn old_index_entries_go_away_with_their_rows() {
-    for (n, w) in [("Numeric", "Interval"), ("Float8", "Text")] {
+    for n in ["Numeric", "Float8"] {
         let (_dir, db) = tables_with_both_kinds_of_keys();
         // Rows with old keys and new ones get entries of today.
         let index = "CREATE INDEX uni_some ON uni (g) WHERE n > 3; CREATE INDEX uni_n ON uni (n)";
-        set_key_types(&db, n, w);
+        set_key_type(&db, n);
         assert_eq!(on(&db, "main", index), "");
         let entries = || {
             let view = db.store().read_branch("main").unwrap();
@@ -2409,9 +2399,9 @@ fn results_in_parts_have_the_rows_with_old_keys() {
          CREATE TABLE gw (g INT, w TEXT, v INT, PRIMARY KEY (g, w));
          CREATE TABLE idx (v INT PRIMARY KEY, g INT, n FLOAT8, w TEXT)");
     // Old and new keys take turns.
-    let fill = |rest: u32, w: &str| {
+    let fill = |rest: u32| {
         let rows = format!("FROM generate_series(1, 24) i WHERE i % 2 = {rest}");
-        let w = format!("(right('0' || i, 2) || ':00:00')::{w}");
+        let w = "right('0' || i, 2) || ':00:00'";
         run(&format!(
             "INSERT INTO n1 SELECT i * 0.5, i {rows}; INSERT INTO w1 SELECT {w}, i {rows};
              INSERT INTO ng SELECT i * 0.5, i % 3, i {rows}; INSERT INTO wg SELECT {w}, i % 3, i {rows};
@@ -2419,13 +2409,13 @@ fn results_in_parts_have_the_rows_with_old_keys() {
              INSERT INTO idx SELECT i, i % 3, i * 0.5, {w} {rows}"
         ));
     };
-    fill(0, "text");
-    set_key_types(&db, "Numeric", "Interval");
-    fill(1, "interval");
+    fill(0);
+    set_key_type(&db, "Numeric");
+    fill(1);
 
     let mut wrong = Vec::new();
-    for (n, w) in [("Numeric", "Interval"), ("Float8", "Text")] {
-        set_key_types(&db, n, w);
+    for n in ["Numeric", "Float8"] {
+        set_key_type(&db, n);
         let ns = &["n > 3", "n <= 4", "n >= 3 AND n < 8"][..];
         let ws = &[
             "w > '05:00:00'",
@@ -2447,11 +2437,10 @@ fn results_in_parts_have_the_rows_with_old_keys() {
             let (found, streams) = in_parts(&db, "SELECT 1", &query, 1);
             let want = on(&db, "main", &query);
             if sorted(&found) != sorted(&want) {
-                wrong.push(format!("{n}, {w}: {query}: {found:?}, not {want:?}"));
+                wrong.push(format!("{n}: {query}: {found:?}, not {want:?}"));
             }
-            // As text, `9 hours` and `09:00:00` differ.
-            if !streams && (w == "Text" || !table.contains('w')) {
-                wrong.push(format!("{n}, {w}: {query} was not sent in parts"));
+            if !streams {
+                wrong.push(format!("{n}: {query} was not sent in parts"));
             }
         }
         // Values of the other type in expressions.
@@ -2479,7 +2468,7 @@ fn results_in_parts_have_the_rows_with_old_keys() {
             let found = in_parts(&db, "SELECT 1", &query, 1).0;
             let want = on(&db, "main", &query);
             if found != want {
-                wrong.push(format!("{n}, {w}: {query}: {found:?}, not {want:?}"));
+                wrong.push(format!("{n}: {query}: {found:?}, not {want:?}"));
             }
         }
     }
@@ -2514,6 +2503,8 @@ fn results_in_parts_have_the_rows_with_old_keys() {
     run(
         "CREATE TABLE fresh_n (n NUMERIC, g INT, PRIMARY KEY (n, g));
          CREATE TABLE fresh_w (w TEXT, g INT, PRIMARY KEY (w, g));
+         CREATE TABLE fresh_gi (g INT, i INTERVAL, PRIMARY KEY (g, i));
+         INSERT INTO fresh_gi SELECT i % 3, i * INTERVAL '1 h' FROM generate_series(1, 9) i;
          INSERT INTO fresh_n SELECT i, i FROM generate_series(1, 9) i;
          INSERT INTO fresh_w SELECT i || ' h', i FROM generate_series(1, 9) i",
     );
@@ -2521,6 +2512,10 @@ fn results_in_parts_have_the_rows_with_old_keys() {
         "SELECT g FROM fresh_n ORDER BY n",
         "SELECT g FROM fresh_n WHERE n > 0 ORDER BY n DESC, g DESC",
         "SELECT g FROM fresh_w WHERE w > '0' ORDER BY w, g",
+        "SELECT v FROM gw ORDER BY g, w",
+        "SELECT v FROM gw WHERE g > 0 ORDER BY g DESC, w DESC",
+        "SELECT i FROM fresh_gi",
+        "SELECT g, i FROM fresh_gi ORDER BY g, i",
         "SELECT v FROM gn ORDER BY g",
         "SELECT v FROM gn WHERE g >= 0",
     ] {
@@ -2544,7 +2539,7 @@ fn old_numbers_are_only_equal_to_themselves() {
          INSERT INTO one VALUES ({OLD}, 1), (0.1, 3); INSERT INTO uni VALUES (1, {OLD}), (3, 0.1);
          INSERT INTO plain VALUES (1, {OLD}), (3, 0.1)"
     ));
-    set_key_types(&db, "Numeric", "Interval");
+    set_key_type(&db, "Numeric");
     let mut wrong = Vec::new();
     let mut compare = |sql: &str, want: &str| {
         let found = on(&db, "main", sql);
@@ -2640,17 +2635,17 @@ fn joins_that_read_whole_tables_match_old_and_new_values() {
     let run = |sql: &str| assert_eq!(on(&db, "main", sql), "", "{sql}");
     run("CREATE TABLE big (id INT PRIMARY KEY, n FLOAT8, w TEXT)");
     // Each value is there twice, and in both halves.
-    let fill = |from: u32, w: &str| {
+    let fill = |from: u32| {
         run(&format!(
-            "INSERT INTO big SELECT i, (i % 100) * 0.1, ((i % 100) || ' hours')::{w}
+            "INSERT INTO big SELECT i, (i % 100) * 0.1, (i % 100) || ' hours'
              FROM generate_series({from}, {from} + 199) i"
         ));
     };
-    fill(1, "text");
-    set_key_types(&db, "Numeric", "Interval");
-    fill(201, "interval");
-    for (n, w) in [("Numeric", "Interval"), ("Float8", "Text")] {
-        set_key_types(&db, n, w);
+    fill(1);
+    set_key_type(&db, "Numeric");
+    fill(201);
+    for n in ["Numeric", "Float8"] {
+        set_key_type(&db, n);
         // Few old rows, few new ones, or both on the left.
         for left in ["a.id <= 30", "a.id > 370", "a.id BETWEEN 186 AND 215"] {
             for join in ["JOIN", "LEFT JOIN"] {
@@ -2679,15 +2674,9 @@ fn moved_rows_with_old_values_are_seen_by_other_sessions() {
         (
             "DELETE FROM two WHERE v = 12",
             "UPDATE empty SET g = 1 WHERE id = 12",
-            "SELECT count(*) FROM empty e LEFT JOIN two t ON t.g = e.g AND t.w = e.w
+            "SELECT count(*) FROM empty e LEFT JOIN two t ON t.g = e.g AND t.n = e.n
              WHERE t.v IS NULL",
             0,
-        ),
-        (
-            "INSERT INTO uni VALUES (999, 5, '10 hours')",
-            "UPDATE uni SET g = 5 WHERE id = 10",
-            "SELECT count(*) FROM uni WHERE g = 5",
-            1,
         ),
         (
             "INSERT INTO pair VALUES (999, 5, 2.5)",
@@ -2697,33 +2686,25 @@ fn moved_rows_with_old_values_are_seen_by_other_sessions() {
         ),
     ];
     let mut wrong = Vec::new();
-    for (n, w) in [("Numeric", "Interval"), ("Float8", "Text")] {
+    for n in ["Numeric", "Float8"] {
         for (first, other, count, most) in cases {
-            // Intervals in a text column stay as they are, because they are equal to several texts.
-            if w == "Text" && !first.contains("INTO pair") {
-                continue;
-            }
             for order in [[0, 1], [1, 0]] {
                 let dir = tempfile::tempdir().unwrap();
                 let db = KvistDb::open(dir.path()).unwrap();
                 let run = |sql: &str| assert_eq!(on(&db, "main", sql), "", "{sql}");
                 run(
-                    "CREATE TABLE two (g INT, w TEXT, v INT, PRIMARY KEY (g, w));
-                     CREATE TABLE uni (id INT PRIMARY KEY, g INT, w TEXT, UNIQUE (g, w));
+                    "CREATE TABLE two (g INT, n FLOAT8, v INT, PRIMARY KEY (g, n));
                      CREATE TABLE pair (id INT PRIMARY KEY, g INT, n FLOAT8, UNIQUE (g, n));
-                     CREATE TABLE empty (id INT PRIMARY KEY, g INT, w TEXT,
-                         FOREIGN KEY (g, w) REFERENCES two)",
+                     CREATE TABLE empty (id INT PRIMARY KEY, g INT, n FLOAT8,
+                         FOREIGN KEY (g, n) REFERENCES two)",
                 );
                 if n == "Float8" {
-                    set_key_types(&db, "Numeric", "Interval");
+                    set_key_type(&db, "Numeric");
                 }
-                run(
-                    "INSERT INTO two VALUES (0, '12 hours', 11), (1, '12 hours', 12);
-                     INSERT INTO uni VALUES (10, 0, '10 hours');
+                run("INSERT INTO two VALUES (0, 1.5, 11), (1, 1.5, 12);
                      INSERT INTO pair VALUES (1, 0, 2.5);
-                     INSERT INTO empty VALUES (12, 0, '12 hours')",
-                );
-                set_key_types(&db, n, w);
+                     INSERT INTO empty VALUES (12, 0, 1.5)");
+                set_key_type(&db, n);
                 let mut sessions = [0, 1].map(|_| Session::new(db.store().clone(), "main"));
                 let mut execute = |i: usize, sql: &str| {
                     let done = sessions[i].execute_sql(sql);
@@ -2775,20 +2756,20 @@ fn deferred_and_other_new_keys_find_old_values() {
          CREATE TABLE child (id INT PRIMARY KEY, g INT, n FLOAT8,
              FOREIGN KEY (g, n) REFERENCES s.par ON DELETE SET NULL (n))");
     // The first row has old keys, and the second one those of a later version.
-    for (id, w) in [(1, "TEXT"), (2, "INTERVAL")] {
+    for id in [1, 2] {
         run(&format!(
-            "INSERT INTO late VALUES ({id}, {id}, '{id} hours'::{w});
+            "INSERT INTO late VALUES ({id}, {id}, '{id} hours');
              INSERT INTO late_pk VALUES ({id}, {id});
-             INSERT INTO nulls VALUES ({id}, NULL, {id}, '{id} hours'::{w});
+             INSERT INTO nulls VALUES ({id}, NULL, {id}, '{id} hours');
              INSERT INTO s.par VALUES (1, {id}, {id}); INSERT INTO child VALUES ({id}, 1, {id})"
         ));
-        set_key_types(&db, "Numeric", "Interval");
+        set_key_type(&db, "Numeric");
     }
     const DUPLICATE: &str = "duplicate key value violates unique constraint";
     const FOREIGN: &str = "violates foreign key constraint";
     let mut wrong = Vec::new();
-    for (n, w) in [("Numeric", "Interval"), ("Float8", "Text")] {
-        set_key_types(&db, n, w);
+    for n in ["Numeric", "Float8"] {
+        set_key_type(&db, n);
         for v in [1, 2] {
             let late = format!("INSERT INTO late VALUES (9, {v}, '99 hours')");
             for (sql, want) in [
@@ -2870,16 +2851,16 @@ fn deferred_and_other_new_keys_find_old_values() {
 /// rows that they have changed themselves.
 #[test]
 fn random_writes_do_the_same_with_old_rows() {
-    let tables = |n: &str, w: &str| {
+    let tables = |n: &str| {
         format!(
-            "CREATE TABLE par (id INT PRIMARY KEY, g INT, n {n} UNIQUE, w {w}, UNIQUE (g, w));
-             CREATE TABLE pair (n {n}, w {w}, id INT, PRIMARY KEY (w, n));
-             CREATE TABLE child (id INT PRIMARY KEY, g INT, w {w}, n {n}
+            "CREATE TABLE par (id INT PRIMARY KEY, g INT, n {n} UNIQUE, w TEXT, UNIQUE (g, w));
+             CREATE TABLE pair (n {n}, w TEXT, id INT, PRIMARY KEY (w, n));
+             CREATE TABLE child (id INT PRIMARY KEY, g INT, w TEXT, n {n}
                  REFERENCES par (n) ON DELETE SET NULL ON UPDATE CASCADE,
                  FOREIGN KEY (g, w) REFERENCES par (g, w) ON DELETE CASCADE ON UPDATE CASCADE);
-             INSERT INTO par SELECT i, i % 3, i * 0.5, (i || ' hours')::{w} FROM generate_series(1, 90) i;
-             INSERT INTO pair SELECT i * 0.5, ((i % 9) || ' hours')::{w}, i FROM generate_series(1, 90) i;
-             INSERT INTO child SELECT i, i % 3, (i || ' hours')::{w}, i * 0.5
+             INSERT INTO par SELECT i, i % 3, i * 0.5, i || ' hours' FROM generate_series(1, 90) i;
+             INSERT INTO pair SELECT i * 0.5, (i % 9) || ' hours', i FROM generate_series(1, 90) i;
+             INSERT INTO child SELECT i, i % 3, i || ' hours', i * 0.5
                  FROM generate_series(1, 90) i"
         )
     };
@@ -2887,9 +2868,9 @@ fn random_writes_do_the_same_with_old_rows() {
         let mut rng = StdRng::seed_from_u64(seed);
         let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
         let [old, new] = [0, 1].map(|i| KvistDb::open(dirs[i].path()).unwrap());
-        assert_eq!(on(&old, "main", &tables("FLOAT8", "TEXT")), "");
-        set_key_types(&old, "Numeric", "Interval");
-        assert_eq!(on(&new, "main", &tables("NUMERIC", "INTERVAL")), "");
+        assert_eq!(on(&old, "main", &tables("FLOAT8")), "");
+        set_key_type(&old, "Numeric");
+        assert_eq!(on(&new, "main", &tables("NUMERIC")), "");
         for step in 0..60 {
             let mut id = 1000 + step * 100;
             let rows: Vec<String> = (0..[1, 3, 30][rng.random_range(0..3)])
@@ -2910,10 +2891,10 @@ fn random_writes_do_the_same_with_old_rows() {
                 ),
                 3 => format!(
                     "INSERT INTO par VALUES {rows}
-                     ON CONFLICT (g, w) DO UPDATE SET w = par.w::interval + INTERVAL '1000 hours' RETURNING id"
+                     ON CONFLICT (g, w) DO UPDATE SET w = 'more ' || par.w RETURNING id"
                 ),
                 4 => format!(
-                    "INSERT INTO pair SELECT n, w::interval, id FROM (VALUES {rows}) x (id, g, n, w)
+                    "INSERT INTO pair SELECT n, w, id FROM (VALUES {rows}) x (id, g, n, w)
                      ON CONFLICT (w, n) DO UPDATE SET id = -pair.id RETURNING id"
                 ),
                 5 => format!("UPDATE par SET n = {j} * 0.5 WHERE id = {i} RETURNING id"),
@@ -2924,9 +2905,9 @@ fn random_writes_do_the_same_with_old_rows() {
             };
             for sql in [
                 &*sql,
-                "SELECT id, g, n::float8, w::interval FROM par ORDER BY id",
-                "SELECT id, n::float8, w::interval FROM pair ORDER BY id",
-                "SELECT id, g, n::float8, w::interval FROM child ORDER BY id",
+                "SELECT id, g, n::float8, w FROM par ORDER BY id",
+                "SELECT id, n::float8, w FROM pair ORDER BY id",
+                "SELECT id, g, n::float8, w FROM child ORDER BY id",
             ] {
                 let [a, b] = [&old, &new].map(|db| on(db, "main", sql));
                 assert_eq!(a, b, "seed {seed}, step {step}: {sql}");
@@ -2946,11 +2927,122 @@ fn many_parents_find_their_old_children() {
              FOREIGN KEY (w, n) REFERENCES par ON DELETE CASCADE);
          INSERT INTO par SELECT i || ' hours', i * 0.5 FROM generate_series(1, 300) i;
          INSERT INTO child SELECT i, i || ' hours', i * 0.5 FROM generate_series(1, 300) i");
-    for (n, w) in [("Numeric", "Interval"), ("Float8", "Text")] {
-        set_key_types(&db, n, w);
+    for n in ["Numeric", "Float8"] {
+        set_key_type(&db, n);
         let sql = "BEGIN; DELETE FROM par WHERE n <= 100; SELECT count(*), min(id) FROM child";
         assert_eq!(on(&db, "main", sql), "100|201", "{n}");
     }
+}
+
+/// Two early versions could merge a branch in which a column got another type, but not its rows. The
+/// column then has texts and intervals. It can be read, and `ALTER TABLE` makes all of them the same.
+#[test]
+fn a_column_with_texts_and_intervals_can_be_repaired() {
+    let mut wrong = Vec::new();
+    for (now, other) in [("INTERVAL", "TEXT"), ("TEXT", "INTERVAL")] {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [mixed, right] = [0, 1].map(|i| KvistDb::open(dirs[i].path()).unwrap());
+        let create = |w: &str| {
+            format!(
+                "CREATE TABLE plain (id INT PRIMARY KEY, g INT, w {w});
+                 CREATE INDEX plain_w ON plain (w); CREATE INDEX plain_gw ON plain (g, w);
+                 CREATE TABLE par (w {w} PRIMARY KEY, id INT);
+                 CREATE TABLE uni (id INT PRIMARY KEY, g INT, w {w}, UNIQUE (g, w))"
+            )
+        };
+        let fill = |from: u32| {
+            let rows = format!(
+                "SELECT i, i % 2, i * INTERVAL '1 h' AS w FROM generate_series({from}, {from} + 9) i"
+            );
+            format!(
+                "INSERT INTO plain {rows}; INSERT INTO uni {rows};
+                 INSERT INTO par SELECT w, i FROM ({rows}) x"
+            )
+        };
+        assert_eq!(on(&mixed, "main", &create(other)), "");
+        assert_eq!(on(&mixed, "main", &fill(1)), "");
+        // What the merge did.
+        let view = mixed.store().read_branch("main").unwrap();
+        let mut batch = WriteBatch::new("main");
+        for (key, raw) in view.scan_prefix(TABLES).unwrap() {
+            let mut table: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            for column in table["columns"].as_array_mut().unwrap() {
+                if column["name"] == "w" {
+                    column["data_type"] = if now == "TEXT" { "Text" } else { "Interval" }.into();
+                }
+            }
+            batch.put(key, serde_json::to_vec(&table).unwrap());
+        }
+        mixed.store().commit(batch).unwrap();
+        assert_eq!(on(&mixed, "main", &fill(11)), "");
+        for sql in [create(now), fill(1), fill(11)] {
+            assert_eq!(on(&right, "main", &sql), "");
+        }
+
+        for query in [
+            "SELECT * FROM plain",
+            "SELECT w FROM par",
+            "SELECT w, id FROM uni",
+            "SELECT w::text, coalesce(w, '1 h'), CASE WHEN g >= 0 THEN w END FROM plain",
+        ] {
+            let want = sorted(&on(&right, "main", query));
+            assert_eq!(want.split(' ').count(), 20);
+            assert_eq!(sorted(&on(&mixed, "main", query)), want, "{now}: {query}");
+            for size in PART_SIZES {
+                let (found, streams) = in_parts(&mixed, "SELECT 1", query, size);
+                assert_eq!(sorted(&found), want, "{now}, {size}: {query}");
+                let has_exprs = query.contains("coalesce");
+                assert!(streams || size > 1 || has_exprs, "{now}: {query}");
+            }
+        }
+
+        for table in ["plain", "par", "uni"] {
+            let sql = format!("ALTER TABLE {table} ALTER COLUMN w TYPE {now}");
+            assert_eq!(on(&mixed, "main", &sql), "");
+        }
+        // The same keys and rows as in a table that never had others.
+        let content = |db: &KvistDb| {
+            let view = db.store().read_branch("main").unwrap();
+            let mut found = BTreeMap::new();
+            for (_, raw) in view.scan_prefix(TABLES).unwrap() {
+                let table: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                let id = table["id"].as_u64().unwrap() as u32;
+                let rows = [&index_prefix(id, 0)[..5], &encode_row_key(id, &[])[..]]
+                    .map(|start| view.scan_prefix(start).unwrap());
+                found.insert(table["name"].as_str().unwrap().to_string(), rows);
+            }
+            found
+        };
+        let (found, want) = (content(&mixed), content(&right));
+        for (table, rows) in &want {
+            assert!(rows.iter().map(Vec::len).sum::<usize>() >= 20, "{table}");
+            if found[table] != *rows {
+                wrong.push(format!("{now}: {table}: {:?}, not {rows:?}", found[table]));
+            }
+        }
+        for sql in [
+            "SELECT id FROM plain WHERE w = '05:00:00'",
+            "SELECT id FROM plain WHERE g = 1 AND w = '15:00:00'",
+            "SELECT id FROM par WHERE w IN ('05:00:00', '15:00:00') ORDER BY id",
+            "SELECT id FROM par ORDER BY w",
+            "SELECT id FROM plain ORDER BY g, w LIMIT 15",
+            "SELECT count(*) FROM plain a JOIN par b ON a.w = b.w",
+            "SELECT count(DISTINCT w) FROM uni",
+            "INSERT INTO par VALUES ('05:00:00', 99)",
+            "INSERT INTO uni VALUES (99, 1, '15:00:00')",
+        ] {
+            let [found, want] = [&mixed, &right].map(|db| on(db, "main", sql));
+            if found != want {
+                wrong.push(format!("{now}: {sql}: {found:?}, not {want:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }
 
 /// One statement moves a row with an old key and lets another row reference that key.
@@ -2966,31 +3058,31 @@ fn moved_parents_with_old_keys_are_gone() {
     ] {
         let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
         let [old, new] = [0, 1].map(|i| KvistDb::open(dirs[i].path()).unwrap());
-        for (db, w) in [(&old, "TEXT"), (&new, "INTERVAL")] {
+        for (db, n) in [(&old, "FLOAT8"), (&new, "NUMERIC")] {
             let sql = format!(
-                "CREATE TABLE t (w {w} PRIMARY KEY, id INT,
-                     p {w} REFERENCES t ON UPDATE {action} ON DELETE {action});
-                 INSERT INTO t SELECT (i || ' hours')::{w}, i FROM generate_series(1, 4) i"
+                "CREATE TABLE t (n {n} PRIMARY KEY, id INT,
+                     p {n} REFERENCES t ON UPDATE {action} ON DELETE {action});
+                 INSERT INTO t SELECT i, i FROM generate_series(1, 4) i"
             );
             assert_eq!(on(db, "main", &sql), "");
         }
-        set_key_types(&old, "Numeric", "Interval");
-        let all = "SELECT id, w::interval, p::interval FROM t ORDER BY id, w::interval";
+        set_key_type(&old, "Numeric");
+        let all = "SELECT id, n::float8, p::float8 FROM t ORDER BY id, n::float8";
         for [moved, child] in [[1, 2], [2, 1], [4, 1], [1, 4]] {
             for sql in [
                 format!(
-                    "UPDATE t SET w = CASE id WHEN {moved} THEN INTERVAL '10 hours' ELSE w END,
-                         p = CASE id WHEN {child} THEN INTERVAL '{moved} hours' END"
+                    "UPDATE t SET n = CASE id WHEN {moved} THEN 10 ELSE n END,
+                         p = CASE id WHEN {child} THEN {moved} END"
                 ),
                 format!(
-                    "INSERT INTO t VALUES ('{child} hours', 7, '{moved} hours'),
-                         ('{moved} hours', 8, NULL), ('30 hours', 9, '{moved} hours')
-                     ON CONFLICT (w) DO UPDATE SET p = excluded.p,
-                         w = CASE WHEN t.id = {moved} THEN INTERVAL '10 hours' ELSE t.w END"
+                    "INSERT INTO t VALUES ({child}, 7, {moved}),
+                         ({moved}, 8, NULL), (30, 9, {moved})
+                     ON CONFLICT (n) DO UPDATE SET p = excluded.p,
+                         n = CASE WHEN t.id = {moved} THEN 10 ELSE t.n END"
                 ),
                 format!(
-                    "INSERT INTO t VALUES ('{moved} hours', 8, NULL), ('30 hours', 9, '{moved} hours')
-                     ON CONFLICT (w) DO UPDATE SET w = '10 hours'"
+                    "INSERT INTO t VALUES ({moved}, 8, NULL), (30, 9, {moved})
+                     ON CONFLICT (n) DO UPDATE SET n = 10"
                 ),
             ] {
                 let [a, b] = [&old, &new].map(|db| on(db, "main", &format!("BEGIN; {sql}; {all}")));
