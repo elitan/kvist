@@ -561,6 +561,16 @@ impl StoreShared {
 
     /// Call this after adding `wal_bytes` in total to the WAL, without holding locks.
     fn maybe_auto_checkpoint(&self, wal_bytes: u64) -> Result<()> {
+        if crate::times::CHECKPOINT.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.checkpointer.request(|| {
+                let core = Arc::clone(&self.core);
+                move || {
+                    let running = core.checkpoint_lock.lock();
+                    drop(core.checkpoint(&running).expect("checkpoint"));
+                }
+            });
+            return Ok(());
+        }
         if !self.is_checkpoint_due(wal_bytes) {
             return Ok(());
         }

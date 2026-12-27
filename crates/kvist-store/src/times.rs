@@ -1,7 +1,7 @@
 //! Test branch, never merge: when each commit did what, and variants of the writeback.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use parking_lot::Mutex;
@@ -18,7 +18,8 @@ pub static COMMITS: Mutex<Vec<(u64, [u64; 8])>> = Mutex::new(Vec::new());
 pub static LOG: Mutex<Vec<[u64; 4]>> = Mutex::new(Vec::new());
 /// Start, written, synced, pages.
 pub static DATA: Mutex<Vec<[u64; 4]>> = Mutex::new(Vec::new());
-pub static SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Run a checkpoint in the background after the next commit. For `<path>.checkpoint`.
+pub static CHECKPOINT: AtomicBool = AtomicBool::new(false);
 
 pub fn setting(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -51,6 +52,9 @@ pub fn start() {
             let go = format!("{path}.go");
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(50));
+                if std::fs::remove_file(format!("{path}.checkpoint")).is_ok() {
+                    CHECKPOINT.store(true, Ordering::Relaxed);
+                }
                 if !std::path::Path::new(&go).exists() {
                     continue;
                 }
@@ -65,7 +69,6 @@ pub fn start() {
                 }
                 l.iter().for_each(|r| line(&mut out, 'l', r));
                 d.iter().for_each(|r| line(&mut out, 'd', r));
-                line(&mut out, 's', &[SKIPPED.swap(0, Ordering::Relaxed)]);
                 std::fs::write(&path, out).expect("KVIST_TIMES");
                 std::fs::remove_file(&go).expect("KVIST_TIMES");
             }
