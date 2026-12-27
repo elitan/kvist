@@ -8219,9 +8219,20 @@ impl Session {
         let mut out = Vec::new();
         let mut matched_right = vec![false; right_rows.len()];
         let wanted = limit.unwrap_or(usize::MAX);
+        // A pair with only the columns that the conditions need, to try them before copying rows.
+        let compiled: Option<Vec<CompiledExpr>> = (conditions.iter())
+            .map(|c| compile_expr(c, combined_names, params))
+            .collect();
+        let mut is_needed = vec![false; lwidth + rwidth];
+        (compiled.iter().flatten()).for_each(|c| c.mark_cols(&mut is_needed));
+        let (from_left, from_right): (Vec<usize>, Vec<usize>) = (0..lwidth + rwidth)
+            .filter(|i| is_needed[*i])
+            .partition(|i| *i < lwidth);
+        let mut pair = vec![Value::Null; lwidth + rwidth];
 
         for lrow in left_rows {
             self.interrupt.tick()?;
+            from_left.iter().for_each(|i| pair[*i] = lrow[*i].clone());
             let mut matched = false;
             let hits = index.map(|index| index.matches(lrow));
             for i in 0..hits.map_or(right_rows.len(), <[usize]>::len) {
@@ -8232,6 +8243,18 @@ impl Session {
                 let ri = hits.map_or(i, |h| h[i]);
                 if index.is_some_and(|index| !index.equal(lrow, &right_rows[ri])) {
                     continue;
+                }
+                let mut ok = true;
+                if let Some(compiled) = &compiled {
+                    for i in &from_right {
+                        pair[*i] = right_rows[ri][*i - lwidth].clone();
+                    }
+                    for c in compiled {
+                        ok = ok && c.eval_bool(&pair)?;
+                    }
+                    if !ok {
+                        continue;
+                    }
                 }
                 let mut comb = Vec::with_capacity(lwidth + rwidth);
                 comb.extend_from_slice(lrow);
@@ -8244,8 +8267,7 @@ impl Session {
                     active_branch: &self.branch,
                     outer: &outer,
                 };
-                let mut ok = true;
-                for cond in conditions {
+                for cond in conditions.iter().filter(|_| compiled.is_none()) {
                     ok = ok && self.eval_expr_full(cond, &env, ctes)?.as_bool()? == Some(true);
                 }
                 if ok {
