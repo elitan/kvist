@@ -2929,6 +2929,12 @@ impl Session {
                 name,
                 if_exists,
             } => self.exec_drop_index(schema.as_deref(), name, *if_exists),
+            Statement::RenameIndex {
+                schema,
+                name,
+                if_exists,
+                new,
+            } => self.exec_rename_index(schema.as_deref(), name, *if_exists, new),
             Statement::CreateView {
                 schema,
                 name,

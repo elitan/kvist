@@ -141,6 +141,13 @@ impl SqlError {
         }
     }
 
+    pub(crate) fn duplicate_constraint(name: &str, table: &str) -> Self {
+        Self::Pg {
+            code: "42710",
+            message: format!("constraint \"{name}\" for relation \"{table}\" already exists"),
+        }
+    }
+
     pub fn undefined_column(name: &str) -> Self {
         Self::Pg {
             code: "42703",

@@ -120,6 +120,12 @@ pub enum Statement {
         name: String,
         if_exists: bool,
     },
+    RenameIndex {
+        schema: Option<String>,
+        name: String,
+        if_exists: bool,
+        new: String,
+    },
     CreateView {
         schema: Option<String>,
         name: String,

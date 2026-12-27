@@ -612,6 +612,23 @@ fn read_tables_with_index(tables: &Entries, name: &str) -> SqlResult<Vec<TableSc
     Ok(found)
 }
 
+/// The same, but the primary key counts as an index, too. Most of them have none in `indexes`.
+pub(crate) fn tables_with_index_or_key(
+    view: &dyn KvView,
+    name: &str,
+) -> SqlResult<Vec<TableSchema>> {
+    // Without a name of its own, the key of `t` is `t_pkey`.
+    let table = (name.len().checked_sub("_pkey".len()))
+        .filter(|&i| name.is_char_boundary(i) && name[i..].eq_ignore_ascii_case("_pkey"))
+        .map(|i| &name[..i]);
+    let names = Names::new("\"name\":", [name].into_iter().chain(table))?;
+    let keys = Names::new("\"pk_name\":", [name])?;
+    let tables = view.kv_scan_prefix(PREFIX_CAT_TABLE)?;
+    let mut found = read_tables_where(&tables, |raw| names.are_in(raw) || keys.are_in(raw))?;
+    found.retain(|t| has_index(&t.indexes, name) || t.is_primary_key_named(name));
+    Ok(found)
+}
+
 /// What has this name in a schema. Tables, views, sequences, indexes and composite types share their
 /// names.
 pub(crate) fn relation_kind(
@@ -831,7 +848,7 @@ impl TableSchema {
             .collect();
     }
 
-    fn constraint_names(&self) -> Vec<String> {
+    pub(crate) fn constraint_names(&self) -> Vec<String> {
         let mut out: Vec<String> = self.indexes.iter().map(|i| i.name.clone()).collect();
         if !self.primary_key.is_empty() {
             out.push(self.primary_key_constraint_name());
@@ -850,6 +867,11 @@ impl TableSchema {
         self.pk_name
             .clone()
             .unwrap_or_else(|| format!("{}_pkey", self.name))
+    }
+
+    pub(crate) fn is_primary_key_named(&self, name: &str) -> bool {
+        !self.primary_key.is_empty()
+            && (self.primary_key_constraint_name()).eq_ignore_ascii_case(name)
     }
 
     pub fn unique_constraint_name(&self, idx: usize) -> String {
@@ -970,13 +992,7 @@ impl NewConstraints {
         let taken = |n: &str| self.taken.iter().any(|t| t.eq_ignore_ascii_case(n));
         let name = match given {
             Some(n) if taken(&n) => {
-                return Err(SqlError::Pg {
-                    code: "42710",
-                    message: format!(
-                        "constraint \"{n}\" for relation \"{}\" already exists",
-                        self.table
-                    ),
-                });
+                return Err(SqlError::duplicate_constraint(&n, &self.table));
             }
             Some(n) => n,
             None => {

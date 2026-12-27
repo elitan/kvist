@@ -3200,6 +3200,20 @@ impl Parser {
         if self.eat_kw("TYPE") {
             return self.parse_alter_type();
         }
+        if self.eat_kw("INDEX") {
+            let if_exists = self.parse_if_exists()?;
+            let (schema, name) = self.parse_object_name()?;
+            if !self.eat_kw("RENAME") {
+                return Err(SqlError::syntax("unsupported ALTER INDEX action"));
+            }
+            self.expect_kw("TO")?;
+            return Ok(Statement::RenameIndex {
+                schema,
+                name,
+                if_exists,
+                new: self.parse_ident()?,
+            });
+        }
         if self.eat_kw("DATABASE") || self.eat_kw("SCHEMA") {
             while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
                 self.next();

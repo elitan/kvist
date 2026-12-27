@@ -712,3 +712,42 @@ fn a_refused_delete_looks_at_one_child() {
         );
     }
 }
+
+/// `rename_table` of Rails: the primary key keeps its generated name until it gets a new one.
+#[test]
+fn indexes_and_sequences_follow_a_renamed_table() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE a (id SERIAL PRIMARY KEY, n INT); CREATE INDEX a_n ON a (n); CREATE VIEW v AS SELECT 1 AS x;
+         INSERT INTO a (n) VALUES (1);
+         BEGIN; ALTER INDEX a_pkey RENAME TO x; ALTER INDEX a_n RENAME TO y; ROLLBACK",
+    );
+    let names = "SELECT string_agg(indexname, ' ' ORDER BY indexname) FROM pg_indexes WHERE schemaname = 'public'";
+    assert_eq!(q(&mut s, names), "a_n a_pkey");
+    run(
+        &mut s,
+        "ALTER TABLE a RENAME TO b; ALTER TABLE a_id_seq RENAME TO b_id_seq; ALTER INDEX a_pkey RENAME TO b_pkey;
+         ALTER INDEX a_n RENAME TO \"B_n\"; INSERT INTO b (n) VALUES (2)",
+    );
+    assert_eq!(q(&mut s, names), "B_n b_pkey");
+    assert_eq!(q(&mut s, "SELECT id FROM b ORDER BY id"), "1;2");
+    // Only the case.
+    run(&mut s, "ALTER INDEX \"B_n\" RENAME TO b_n");
+    assert_eq!(q(&mut s, names), "b_n b_pkey");
+    for (sql, expected) in [
+        ("ALTER INDEX b RENAME TO c", "42809"),
+        ("ALTER INDEX IF EXISTS v RENAME TO c", "42809"),
+        ("ALTER INDEX b_id_seq RENAME TO c", "42809"),
+        ("ALTER INDEX b_n SET (fillfactor = 90)", "42601"),
+        ("ALTER TABLE b_n ADD COLUMN x INT", "42P01"),
+        ("ALTER TABLE b DROP CONSTRAINT a_pkey", "42704"),
+    ] {
+        assert_eq!(code(&mut s, sql), expected, "{sql}");
+    }
+    run(
+        &mut s,
+        "DROP INDEX b_n; ALTER TABLE b DROP CONSTRAINT b_pkey",
+    );
+    assert_eq!(q(&mut s, names), "NULL");
+}

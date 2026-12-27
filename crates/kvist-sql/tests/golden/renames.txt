@@ -1,0 +1,110 @@
+CREATE SCHEMA app
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE t (id serial PRIMARY KEY, a int, b text, UNIQUE (a, b), CONSTRAINT chk CHECK (a > 0))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX t_a ON t (a)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE UNIQUE INDEX t_part ON t (b) WHERE a > 5
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE app.t (id int CONSTRAINT own PRIMARY KEY DEFERRABLE, x int REFERENCES t)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE SEQUENCE free
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE VIEW v AS SELECT nextval('t_id_seq') AS n
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y')
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+ALTER INDEX t_a RENAME TO t_a2
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER INDEX public.t_a2 RENAME TO "T a"
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER INDEX t_a_b_key RENAME TO uq
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER INDEX t_pkey RENAME TO pk
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER INDEX app.own RENAME TO pk
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER INDEX IF EXISTS t_part RENAME TO part
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER INDEX t_a RENAME TO x
+=> {"error":"42P01"}
+ALTER INDEX app.uq RENAME TO x
+=> {"error":"42P01"}
+ALTER INDEX IF EXISTS t_a RENAME TO x
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT schemaname, tablename, indexname, indexdef FROM pg_indexes WHERE schemaname IN ('public', 'app') ORDER BY 1, 2, 3
+=> {"affected":5,"names":["schemaname","tablename","indexname","indexdef"],"rows":[["app","t","pk","CREATE UNIQUE INDEX pk ON app.t USING btree (id)"],["public","t","T a","CREATE INDEX \"T a\" ON public.t USING btree (a)"],["public","t","part","CREATE UNIQUE INDEX part ON public.t USING btree (b) WHERE (a > 5)"],["public","t","pk","CREATE UNIQUE INDEX pk ON public.t USING btree (id)"],["public","t","uq","CREATE UNIQUE INDEX uq ON public.t USING btree (a, b)"]],"types":[19,19,19,25]}
+SELECT conrelid::regclass::text, conname, conindid::regclass::text, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype <> 'n' AND connamespace IN ('public'::regnamespace, 'app'::regnamespace) ORDER BY 1, 2
+=> {"affected":5,"names":["conrelid","conname","conindid","pg_get_constraintdef"],"rows":[["app.t","pk","app.pk","PRIMARY KEY (id) DEFERRABLE"],["app.t","t_x_fkey","pk","FOREIGN KEY (x) REFERENCES t(id)"],["t","chk","-","CHECK ((a > 0))"],["t","pk","pk","PRIMARY KEY (id)"],["t","uq","uq","UNIQUE (a, b)"]],"types":[25,19,25,25]}
+SELECT c.relname, n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'i' AND n.nspname IN ('public', 'app') ORDER BY 1, 2
+=> {"affected":5,"names":["relname","nspname"],"rows":[["T a","public"],["part","public"],["pk","app"],["pk","public"],["uq","public"]],"types":[19,19]}
+ALTER INDEX pk RENAME TO uq
+=> {"error":"42P07"}
+ALTER INDEX pk RENAME TO pk
+=> {"error":"42P07"}
+ALTER INDEX pk RENAME TO t
+=> {"error":"42P07"}
+ALTER INDEX pk RENAME TO v
+=> {"error":"42P07"}
+ALTER INDEX uq RENAME TO free
+=> {"error":"42P07"}
+ALTER INDEX "T a" RENAME TO pk
+=> {"error":"42P07"}
+ALTER INDEX pk RENAME TO chk
+=> {"error":"42710"}
+ALTER INDEX uq RENAME TO chk
+=> {"error":"42710"}
+ALTER INDEX part RENAME TO chk
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO t (id, a, b) VALUES (1, 3, 'z')
+=> {"error":"23505"}
+INSERT INTO t (id, a, b) VALUES (1, 3, 'z') ON CONFLICT ON CONSTRAINT pk DO NOTHING
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO t (a, b) VALUES (2, 'y') ON CONFLICT ON CONSTRAINT uq DO UPDATE SET a = 9 RETURNING a, b
+=> {"affected":1,"names":["a","b"],"rows":[["9","y"]],"types":[23,25]}
+INSERT INTO t (a, b) VALUES (2, 'y') ON CONFLICT ON CONSTRAINT t_a_b_key DO NOTHING
+=> {"error":"42704"}
+CREATE TABLE t_a (id int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DROP INDEX uq
+=> {"error":"2BP01"}
+DROP INDEX chk
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE t DROP CONSTRAINT uq
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE t DROP CONSTRAINT t_pkey
+=> {"error":"42704"}
+ALTER TABLE t_id_seq RENAME TO numbers
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT pg_get_serial_sequence('t', 'id'), nextval('numbers') > 1, (SELECT column_default FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 't' AND column_name = 'id')
+=> {"affected":1,"names":["pg_get_serial_sequence","?column?","column_default"],"rows":[["public.numbers","t","nextval('numbers'::regclass)"]],"types":[25,16,1043]}
+INSERT INTO t (a, b) VALUES (4, 'w') RETURNING id > 2
+=> {"affected":1,"names":["?column?"],"rows":[["t"]],"types":[16]}
+SELECT n > 2 FROM v
+=> {"affected":1,"names":["?column?"],"rows":[["t"]],"types":[16]}
+SELECT nextval('t_id_seq')
+=> {"error":"42P01"}
+ALTER TABLE numbers RENAME TO free
+=> {"error":"42P07"}
+ALTER TABLE pk RENAME TO pk2
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE "T a" RENAME TO by_a
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE pk RENAME TO main_key
+=> {"error":"42P01"}
+ALTER TABLE nothing RENAME TO something
+=> {"error":"42P01"}
+ALTER TABLE app.free RENAME TO something
+=> {"error":"42P01"}
+ALTER TABLE free RENAME TO by_a
+=> {"error":"42P07"}
+ALTER TABLE t RENAME TO renamed
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT tablename, indexname FROM pg_indexes WHERE schemaname = 'public' ORDER BY 1, 2
+=> {"affected":2,"names":["tablename","indexname"],"rows":[["renamed","by_a"],["renamed","pk2"]],"types":[19,19]}
+INSERT INTO renamed (a, b) VALUES (5, 'v') RETURNING id > 3
+=> {"affected":1,"names":["?column?"],"rows":[["t"]],"types":[16]}
+DROP TABLE renamed CASCADE
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT count(*) FROM pg_class WHERE relname IN ('numbers', 'main_key', 'by_a')
+=> {"affected":1,"names":["count"],"rows":[["0"]],"types":[20]}
