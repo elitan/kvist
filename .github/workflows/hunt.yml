@@ -11,8 +11,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: pr-own, sha: a205752d78e109fdb8069fb94f4182b3d264c8a7, with: "" }
-    runs-on: ubuntu-24.04-arm
+          - { name: main-341, sha: 6f000db132a36a8a3589fd46dd37fcda9092a01e, with: "" }
+          - { name: main-342, sha: 05be3525e758c8db1c2fb88c5e00bc5829f348fb, with: "" }
+    runs-on: macos-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -31,6 +32,6 @@ jobs:
       - run: mkdir out && cp target/release/kvistdb out/ && echo "${{ matrix.sha }}" > out/sha
       - uses: actions/upload-artifact@v4
         with:
-          name: kvistdb-linux-${{ matrix.name }}
+          name: kvistdb-${{ matrix.name }}
           path: out
           retention-days: 3
