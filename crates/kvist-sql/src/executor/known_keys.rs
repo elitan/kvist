@@ -285,31 +285,42 @@ impl Session {
         for columns in columns_of_one_key(table, &columns) {
             let combinations = (columns.iter()).fold(1, |n: u64, c| n.saturating_mul(counts[c]));
             // The lists are enough if every combination is there.
-            let max = match combinations <= MAX_COMBINATIONS as u64 {
+            let max_rows = match combinations <= MAX_COMBINATIONS as u64 {
                 true => max_rows.min(combinations.saturating_sub(1)),
                 false => max_rows,
             };
+            // A part of the rows tells whether that is likely. If not, the lists still give at most one
+            // lookup for each row.
+            let may_have_all = combinations
+                <= (others.rows.len() as u64)
+                    .min(max)
+                    .min(MAX_COMBINATIONS as u64);
+            let sample = may_have_all.then(|| (combinations / 8).max(FEW_LOOKUPS) as usize);
             let mut equal = equal.clone();
             equal.retain(|(column, _)| columns.contains(column));
-            let rows = self.value_rows(table, others.rows, &equal, max)?;
+            let rows = self.value_rows(table, others.rows, &equal, max_rows, sample)?;
             known.rows.extend(rows);
         }
         Ok(known)
     }
 
     /// The different values that `rows` have for the columns of `table` in `equal`. `None` if there
-    /// are more than `max`.
+    /// are more than `max`, or if almost all of the first `sample` rows differ.
     fn value_rows(
         &self,
         table: &TableSchema,
         rows: &[Vec<Value>],
         equal: &[(usize, usize)],
         max: u64,
+        sample: Option<usize>,
     ) -> SqlResult<Option<KnownRows>> {
         let mut found = BTreeMap::new();
         let mut key = Vec::new();
-        'rows: for row in rows {
+        'rows: for (i, row) in rows.iter().enumerate() {
             self.interrupt.tick()?;
+            if sample == Some(i) && found.len() * 10 >= i * 9 {
+                return Ok(None);
+            }
             key.clear();
             for &(_, other) in equal {
                 if row[other].loaded()?.is_null() {
@@ -370,9 +381,7 @@ mod tests {
     use super::*;
     use kvist_store::{SimIo, StoreConfig, SystemClock};
 
-    /// More pairs than a lookup may have combinations of separate lists.
-    #[test]
-    fn many_pairs_are_looked_up() {
+    fn session() -> Session {
         let store = KvistStore::open_with_io(
             Arc::new(SimIo::new()),
             Arc::new(SimIo::new()),
@@ -380,7 +389,42 @@ mod tests {
             StoreConfig::default(),
         )
         .unwrap();
-        let mut s = Session::new(store, "main");
+        Session::new(store, "main")
+    }
+
+    /// If every combination is there, it takes only some of the rows to see that.
+    #[test]
+    fn pairs_are_not_collected_if_every_combination_is_there() {
+        let mut s = session();
+        s.execute_sql("CREATE TABLE p (a INT8, b INT8, PRIMARY KEY (a, b))")
+            .unwrap();
+        let table = s.load_table_cached("p").unwrap().unwrap();
+        let known = |rows: Vec<Vec<Value>>| {
+            let others = OtherRows {
+                types: &[DataType::Int8, DataType::Int8],
+                rows: &rows,
+                equal: &[(0, 0), (1, 1)],
+            };
+            let known = s.known_values((&table, "p"), &others, 50_000, 50_000);
+            known.unwrap().rows.len()
+        };
+        let row = |a: i64, b: i64| vec![Value::Int64(a), Value::Int64(b)];
+        assert_eq!(
+            known((0..10_000).map(|i| row(i % 100, i / 100)).collect()),
+            0
+        );
+        // 1,000 pairs, ten times, that have all values.
+        let some = (0..10_000).map(|i| i % 1000);
+        assert_eq!(
+            known(some.map(|i| row(i % 100, (i / 100 + i) % 100)).collect()),
+            1
+        );
+    }
+
+    /// More pairs than a lookup may have combinations of separate lists.
+    #[test]
+    fn many_pairs_are_looked_up() {
+        let mut s = session();
         let sql = "CREATE TABLE p (a INT8, b INT8, PRIMARY KEY (a, b));
             INSERT INTO p SELECT i % 4, i / 4 FROM generate_series(0, 599999) i";
         s.execute_sql(sql).unwrap();
