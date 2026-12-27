@@ -1,6 +1,6 @@
-//! Exclusive locks on single rows, and advisory locks.
+//! Exclusive locks on single rows, and advisory locks. Those on tables are in `table_locks`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::pin::Pin;
@@ -13,6 +13,7 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::cache::{FxBuildHasher, FxHashMap};
 use crate::error::{Result, StoreError};
+use crate::table_locks::{TableLocks, TableRequest};
 
 const ROW_LOCK_SHARDS: usize = 64;
 
@@ -83,9 +84,10 @@ struct AdvisoryLock {
 
 /// What a blocked owner waits for.
 #[derive(Clone)]
-enum WaitsFor {
+pub(crate) enum WaitsFor {
     Row(LockKey),
     Advisory(AdvisoryKey),
+    Table(TableRequest),
 }
 
 #[repr(align(64))]
@@ -101,6 +103,7 @@ pub(crate) struct LockTable {
     /// has nothing to release skip `advisory`.
     used_by_tx: AtomicBool,
     waiting: Mutex<HashMap<u64, WaitsFor>>,
+    pub(crate) tables: TableLocks,
 }
 
 impl LockTable {
@@ -111,6 +114,7 @@ impl LockTable {
             advisory_freed: Condvar::new(),
             used_by_tx: AtomicBool::new(false),
             waiting: Mutex::default(),
+            tables: TableLocks::default(),
         }
     }
 
@@ -198,7 +202,15 @@ impl LockTable {
         }
     }
 
-    fn check_deadlock(&self, owner: u64, suspected: &mut bool) -> Result<()> {
+    pub(crate) fn start_waiting(&self, owner: u64, lock: WaitsFor) {
+        self.waiting.lock().insert(owner, lock);
+    }
+
+    pub(crate) fn stop_waiting(&self, owner: u64) {
+        self.waiting.lock().remove(&owner);
+    }
+
+    pub(crate) fn check_deadlock(&self, owner: u64, suspected: &mut bool) -> Result<()> {
         // The lookups are not atomic, so only believe a cycle that is seen twice.
         let cycle = self.is_deadlock_victim(owner);
         if cycle && *suspected {
@@ -210,20 +222,31 @@ impl LockTable {
 
     /// Is `owner` part of a cycle of waiting owners, and the one that has to give up?
     fn is_deadlock_victim(&self, owner: u64) -> bool {
-        let mut cur = owner;
-        // Only the youngest gives up, not every member. A long chain is no cycle through `owner`.
-        for _ in 0..1_000 {
+        let mut seen = HashSet::new();
+        let mut next = vec![owner];
+        while let Some(cur) = next.pop() {
             let Some(lock) = self.waiting.lock().get(&cur).cloned() else {
-                return false;
+                continue;
             };
-            let holder = match &lock {
-                WaitsFor::Row(key) => self.shard(key).lock().get(key).and_then(|e| e.owner),
-                WaitsFor::Advisory(key) => self.advisory.lock().get(key).map(|l| l.owner),
+            let holders = match &lock {
+                WaitsFor::Row(key) => {
+                    let holder = self.shard(key).lock().get(key).and_then(|e| e.owner);
+                    holder.into_iter().collect()
+                }
+                WaitsFor::Advisory(key) => {
+                    let holder = self.advisory.lock().get(key).map(|l| l.owner);
+                    holder.into_iter().collect()
+                }
+                WaitsFor::Table(request) => self.tables.blockers(request),
             };
-            match holder {
-                Some(h) if h == owner => return true,
-                Some(h) if h < owner => cur = h,
-                _ => return false,
+            for holder in holders {
+                if holder == owner {
+                    return true;
+                }
+                // Only the youngest gives up, not every member.
+                if holder < owner && seen.insert(holder) {
+                    next.push(holder);
+                }
             }
         }
         false

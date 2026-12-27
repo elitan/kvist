@@ -14,8 +14,8 @@ use kvist_sql::ast::{
     SetExpr, Statement, TableFactor, UpdateStmt,
 };
 use kvist_sql::catalog::{
-    PREFIX_CAT_ENUM, PREFIX_CAT_FUNCTION, PREFIX_CAT_SEQUENCE, PREFIX_CAT_TABLE, PREFIX_CAT_VIEW,
-    PREFIX_ROW, TableNameLookup, encode_row_key_i64_stack,
+    PREFIX_CAT_COMPOSITE, PREFIX_CAT_ENUM, PREFIX_CAT_FUNCTION, PREFIX_CAT_SEQUENCE,
+    PREFIX_CAT_TABLE, PREFIX_CAT_VIEW, PREFIX_ROW, TableNameLookup, encode_row_key_i64_stack,
 };
 use kvist_sql::copy::write_record;
 use kvist_sql::extensions::PREFIX_CAT_EXTENSION;
@@ -314,6 +314,7 @@ fn extract_changed_tables_and_ddl(
             }
         } else if inner.starts_with(PREFIX_CAT_VIEW)
             || inner.starts_with(PREFIX_CAT_ENUM)
+            || inner.starts_with(PREFIX_CAT_COMPOSITE)
             || inner.starts_with(PREFIX_CAT_FUNCTION)
             || inner.starts_with(PREFIX_CAT_SEQUENCE)
             || inner.starts_with(PREFIX_CAT_EXTENSION)
@@ -849,6 +850,10 @@ impl PkUpdatePlan {
         let (Some(pk), Some(value)) = (self.pk.get(portal), self.value.get(portal)) else {
             return Ok(None);
         };
+        // Before the row, as everywhere. The general executor waits for the table.
+        if !session.try_lock_changed_table(self.table_id)? {
+            return Ok(None);
+        }
         let key = encode_row_key_i64_stack(self.table_id, pk);
         if let Err(e) = lock_row(session, &key).await {
             session.fail_transaction();

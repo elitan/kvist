@@ -35,6 +35,7 @@ pub(crate) fn effective_now_us() -> i64 {
 }
 
 use crate::ast::{BinaryOp, Expr, UnaryOp};
+use crate::composite::{Row, eval_field};
 use crate::error::{SqlError, SqlResult};
 use crate::extensions;
 use crate::helpers::{self, quote_literal};
@@ -241,8 +242,7 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
         }
         Expr::IsNull { expr, negated } => {
             let v = eval_expr(expr, env)?;
-            let is_n = v.is_null();
-            Ok(Value::Bool(if *negated { !is_n } else { is_n }))
+            Ok(Value::Bool(is_null_test(&v, *negated)))
         }
         Expr::Between {
             expr,
@@ -310,6 +310,7 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
                 _ => Ok(Value::Null),
             }
         }
+        Expr::Field { expr, name } => eval_field(eval_expr(expr, env)?, name),
         Expr::AnyAll {
             expr,
             op,
@@ -378,6 +379,14 @@ pub fn eval_between(v: Value, low: Value, high: Value, negated: bool) -> SqlResu
     Ok(Value::Bool(inside != negated))
 }
 
+/// `v IS NULL` or `v IS NOT NULL`
+pub(crate) fn is_null_test(v: &Value, negated: bool) -> bool {
+    match v {
+        Value::Row(row) => row.is_null_test(negated),
+        v => v.is_null() != negated,
+    }
+}
+
 pub fn eval_cast(
     v: Value,
     ty: &DataType,
@@ -444,6 +453,7 @@ fn check_comparable(op: &str, l: &Value, r: &Value) -> SqlResult<()> {
         Value::Spatial(s) if s.kind() == crate::geo::SpatialKind::Geometry => 11,
         Value::Spatial(_) => 12,
         Value::Time(_) | Value::Timetz(_) => 13,
+        Value::Row(_) => 14,
     };
     match (class(l), class(r)) {
         (0, _) | (_, 0) => Ok(()),
@@ -1688,9 +1698,10 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 ))
             }
         },
-        "__kvist_row" => Err(SqlError::feature_not_supported(
-            "ROW(...) can only be used in comparisons",
-        )),
+        "__kvist_row" => {
+            let values = args.iter().map(|e| eval_expr(e, env));
+            Ok(Row::record(values.collect::<SqlResult<_>>()?).into())
+        }
         "__kvist_like_escape" => {
             let (pattern, escape) = (eval_arg(args, 0, env)?, eval_arg(args, 1, env)?);
             if pattern.is_null() || escape.is_null() {
@@ -2235,6 +2246,7 @@ pub fn value_to_json(v: Value) -> serde_json::Value {
         Value::Text(s) => serde_json::Value::String(s),
         Value::Jsonb(j) => j,
         Value::Spatial(s) => s.to_json(),
+        Value::Row(row) => row.into_json(),
         Value::Array(items) => {
             serde_json::Value::Array(items.into_iter().map(value_to_json).collect())
         }

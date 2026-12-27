@@ -10,10 +10,11 @@ use kvist_store::{SequenceState, next_prefix};
 use crate::ast::{ColumnDef, Expr, ForeignKeyAction, Identity, IndexMethod};
 use crate::catalog::{
     ColumnInfo, EnumSchema, KvView, SequenceSchema, TableSchema, TriggerSchema, ViewSchema,
-    collect_column_names, encode_numeric_typmod, format_expr_sql, is_trigram_class, list_databases,
-    list_enums, list_functions, list_schemas, list_sequences, list_tables, list_views, row_prefix,
-    schema_oid,
+    collect_column_names, encode_numeric_typmod, format_expr_sql, is_trigram_class,
+    list_composites, list_databases, list_enums, list_functions, list_schemas, list_sequences,
+    list_tables, list_views, row_prefix, schema_oid,
 };
+use crate::composite::{CompositeSchema, RowField, RowType};
 use crate::deparse::{format_view_sql, quoted_list, relation_name};
 use crate::error::SqlResult;
 use crate::eval::{has_outer_parens, pg_quote_ident};
@@ -160,6 +161,25 @@ pub fn enum_array_type_oid(idx: usize) -> i64 {
     700_000 + idx as i64
 }
 
+/// Deterministic OID for a composite type. Its entry in `pg_class` has the same one, like that of
+/// a table.
+pub fn composite_type_oid(ty: &RowType) -> i64 {
+    ty.schema().map_or(2249, |s| table_oid(s.id))
+}
+
+/// Deterministic OID for the array type of a composite type.
+pub fn composite_array_type_oid(ty: &RowType) -> i64 {
+    ty.schema()
+        .map_or(2287, |s| COMPOSITE_ARRAYS + i64::from(s.id))
+}
+
+const COMPOSITE_ARRAYS: i64 = 1_000_000_000;
+
+/// Whether an OID can be that of a composite type, or of an array of one.
+pub fn may_be_composite(oid: i64) -> bool {
+    (table_oid(0)..GEOMETRY_OID).contains(&oid) || oid >= COMPOSITE_ARRAYS
+}
+
 /// `vector` and `vector[]`, which come with an extension.
 pub(crate) const VECTOR_OID: i64 = 14_130;
 pub(crate) const VECTOR_ARRAY_OID: i64 = 14_131;
@@ -275,6 +295,17 @@ fn relations_with_columns<'a>(
     tables.chain(views).collect()
 }
 
+/// The fields of composite types, which are in `pg_attribute` like the columns of tables.
+fn composites_with_fields(composites: &[CompositeSchema]) -> impl Iterator<Item = Relation<'_>> {
+    composites.iter().map(|t| Relation {
+        oid: table_oid(t.id),
+        schema: &t.schema,
+        name: &t.name,
+        columns: t.fields.iter().map(RowField::column).collect(),
+        table: None,
+    })
+}
+
 /// Standard PostgreSQL default btree `pg_opclass.oid` for a column's data type.
 #[inline]
 fn default_btree_opclass_oid(dt: &DataType) -> i64 {
@@ -321,7 +352,10 @@ fn fk_action_sql(act: ForeignKeyAction) -> Option<&'static str> {
 }
 
 /// The schema of a built-in type. That of PostGIS types is where most databases have them.
-fn type_schema(t: &DataType) -> &'static str {
+fn type_schema(t: &DataType) -> &str {
+    if let Some(ty) = t.composite().and_then(RowType::schema) {
+        return &ty.schema;
+    }
     match t.spatial() {
         Some(_) => "public",
         None => "pg_catalog",
@@ -1110,7 +1144,9 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             (1043, _) => ("character varying".to_string(), "varchar".to_string()),
                             (1015, _) => ("ARRAY".into(), "_varchar".into()),
                             (_, DataType::Array(_)) => ("ARRAY".into(), c.data_type.pg_name()),
-                            (_, ty @ DataType::Spatial(_)) => ("USER-DEFINED".into(), ty.pg_name()),
+                            (_, ty @ (DataType::Spatial(_) | DataType::Composite(_))) => {
+                                ("USER-DEFINED".into(), ty.pg_name())
+                            }
                             (_, ty) => (ty.pg_display_name(), ty.pg_name()),
                         };
                         let (info_data_type, udt_schema, udt_name) = match matched_enum {
@@ -1725,6 +1761,15 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         .into_row(),
                     );
                 }
+                for t in list_composites(view)? {
+                    let (oid, namespace) = (table_oid(t.id), schema_oid(view, &t.schema));
+                    let row = ClassRow {
+                        row_type: oid,
+                        columns: t.fields.len(),
+                        ..ClassRow::new(oid, &t.name, namespace, "c")
+                    };
+                    rows.push(row.into_row());
+                }
                 return Ok(Some(VirtualTable {
                     columns: cols,
                     rows,
@@ -1756,8 +1801,13 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                 ];
                 let views = list_views(view)?;
                 let enums = list_enums(view)?;
+                let composites = list_composites(view)?;
                 let mut rows = Vec::new();
-                for relation in relations_with_columns(&tables, &views, view_columns) {
+                let relations = relations_with_columns(&tables, &views, view_columns);
+                for relation in relations
+                    .into_iter()
+                    .chain(composites_with_fields(&composites))
+                {
                     for (i, c) in relation.columns.iter().enumerate() {
                         let (typid, typmod) = column_type(c, &enums);
                         let is_enum = enum_of_column(c, &enums).is_some();
@@ -1915,7 +1965,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         collation: if category == "S" { 100 } else { 0 },
                         ..TypeRow::new(oid, name)
                     };
-                    let schema = type_schema(&DataType::from_pg_oid(oid as i32));
+                    let data_type = DataType::from_pg_oid(oid as i32);
+                    let schema = type_schema(&data_type);
                     let array_name = (array != 0).then(|| format!("_{name}"));
                     add(schema_oid(view, schema), array_name, ty);
                 }
@@ -1953,6 +2004,18 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         ..TypeRow::new(oid, name)
                     };
                     add(schema_oid(view, schema), None, ty);
+                }
+                for t in list_composites(view)? {
+                    let namespace = schema_oid(view, &t.schema);
+                    let (name, oid) = (t.name.clone(), table_oid(t.id));
+                    let ty = TypeRow {
+                        kind: "c",
+                        category: "C",
+                        relation: oid,
+                        array: composite_array_type_oid(&RowType::named(t)),
+                        ..TypeRow::new(oid, &name)
+                    };
+                    add(namespace, Some(format!("_{name}")), ty);
                 }
                 let rows = types;
                 return Ok(Some(VirtualTable {

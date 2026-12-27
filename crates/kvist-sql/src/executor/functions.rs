@@ -1,4 +1,4 @@
-//! Functions made with `CREATE FUNCTION`: finding them, calling them, and running their SQL.
+//! Functions made with `CREATE FUNCTION`, and procedures: finding them, calling them, and running their SQL.
 //!
 //! Expressions are evaluated with a shared borrow of the session, so a function that only reads runs
 //! right in it. As soon as one writes, or needs a savepoint, it goes on in a *fork*: another session
@@ -10,9 +10,11 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use super::ddl::undefined_object;
 use super::describe::Relation as Columns;
+use super::procedures::{not_a_procedure, wrong_kind};
 use super::select::item_name;
 use super::*;
 use crate::builtins::is_builtin;
+use crate::composite::{CompositeSchema, RowType, composite_type};
 use crate::eval::pg_quote_ident;
 use crate::helpers::quote_literal;
 use crate::parser::{NAMED_ARG, VARIADIC_ARG, argument_value};
@@ -86,6 +88,10 @@ fn invalid_definition(message: impl Into<String>) -> SqlError {
     }
 }
 
+fn no_such_function(name: &str) -> SqlError {
+    Session::undefined_function(name, &[], FunctionKind::Function)
+}
+
 fn split_name(name: &str) -> (Option<&str>, &str) {
     match name.split_once('.') {
         Some((schema, name)) => (Some(schema), name),
@@ -123,6 +129,13 @@ fn fit(from: Option<&DataType>, to: &FunctionType) -> Option<u32> {
             1
         });
     };
+    if let (DataType::Composite(from), DataType::Composite(to)) = (from, &to.data_type) {
+        // Any row can be given for one with a type.
+        return match *from == RowType::RECORD {
+            true => Some(1),
+            false => (from == to).then_some(4),
+        };
+    }
     if to.name.is_some() {
         let is_row = *from == DataType::Jsonb && to.data_type == DataType::Jsonb;
         return (is_row || *from == to.data_type).then_some(3);
@@ -186,6 +199,8 @@ impl UserFunction {
                         | "exception"
                         | "notify"
                         | "set"
+                        | "call"
+                        | "lock"
                 )
             });
         let mut calls: Vec<String> = Vec::new();
@@ -217,7 +232,7 @@ impl UserFunction {
     /// Match the arguments of a call with those that are declared. The better they fit, the larger
     /// is the number.
     fn matches(&self, given: &[Given]) -> Option<(Vec<Source>, (u32, bool, usize))> {
-        let inputs: Vec<&FunctionArg> = self.schema.inputs().collect();
+        let inputs: Vec<&FunctionArg> = self.schema.call_args().collect();
         let mut sources: Vec<Option<Source>> = vec![None; inputs.len()];
         let mut score = 0;
         let positional = given.iter().take_while(|g| g.name.is_none()).count();
@@ -368,17 +383,22 @@ impl Session {
         Ok(schemas.iter().flat_map(in_schema).collect())
     }
 
-    fn undefined_function(name: &str, given: &[Given]) -> SqlError {
+    fn undefined_function(name: &str, given: &[Given], kind: FunctionKind) -> SqlError {
         let ty = |g: &Given| (g.ty.as_ref()).map_or("unknown".into(), DataType::pg_display_name);
         let types: Vec<String> = given.iter().map(ty).collect();
         SqlError::Pg {
             code: "42883",
-            message: format!("function {name}({}) does not exist", types.join(", ")),
+            message: format!(
+                "{} {name}({}) does not exist",
+                kind.name(),
+                types.join(", ")
+            ),
         }
-        .with_hint(
-            "No function matches the given name and argument types. You might need to add explicit \
-             type casts.",
-        )
+        .with_hint(format!(
+            "No {} matches the given name and argument types. You might need to add explicit type \
+             casts.",
+            kind.name()
+        ))
     }
 
     /// The function that a call means, preferring a previously bound `function_id`.
@@ -392,15 +412,31 @@ impl Session {
             return self.find_function(name, given);
         };
         let function = (self.functions()?.by_id.get(&id).cloned())
-            .ok_or_else(|| Self::undefined_function(name, given))?;
+            .ok_or_else(|| Self::undefined_function(name, given, FunctionKind::Function))?;
         let (sources, _) = function
             .matches(given)
-            .ok_or_else(|| Self::undefined_function(name, given))?;
+            .ok_or_else(|| Self::undefined_function(name, given, FunctionKind::Function))?;
         Ok(Match { function, sources })
     }
 
     /// The function that a call with such arguments means.
     fn find_function(&self, name: &str, given: &[Given]) -> SqlResult<Match> {
+        self.find_kind(name, given, FunctionKind::Function)
+    }
+
+    /// The function or procedure that a call with such arguments means.
+    pub(super) fn find_routine(
+        &self,
+        name: &str,
+        args: &[Expr],
+        types: &[Option<DataType>],
+        kind: FunctionKind,
+    ) -> SqlResult<FunctionSchema> {
+        let found = self.find_kind(name, &given(args, types.iter().cloned()), kind)?;
+        Ok(found.function.schema.clone())
+    }
+
+    fn find_kind(&self, name: &str, given: &[Given], kind: FunctionKind) -> SqlResult<Match> {
         let mut best: Option<(Match, (u32, bool, usize))> = None;
         let mut is_tie = false;
         for function in self.functions_named(name)? {
@@ -418,17 +454,21 @@ impl Session {
             best = Some((Match { function, sources }, score));
         }
         match best {
-            None => Err(Self::undefined_function(name, given)),
+            None => Err(Self::undefined_function(name, given, kind)),
             Some(_) if is_tie => {
-                let e = Self::undefined_function(name, given).to_string();
+                let e = Self::undefined_function(name, given, kind).to_string();
                 Err(SqlError::Pg {
                     code: "42725",
                     message: e.replace("does not exist", "is not unique"),
                 }
-                .with_hint(
-                    "Could not choose a best candidate function. You might need to add explicit \
-                     type casts.",
-                ))
+                .with_hint(format!(
+                    "Could not choose a best candidate {}. You might need to add explicit \
+                         type casts.",
+                    kind.name()
+                )))
+            }
+            Some((found, _)) if found.function.schema.kind != kind => {
+                Err(wrong_kind(&found.function.schema, kind))
             }
             Some((found, _)) => Ok(found),
         }
@@ -459,7 +499,7 @@ impl Session {
                 Some(name) => self.enum_named(name)?,
                 None => false,
             };
-            if !is_enum {
+            if !is_enum && ty.data_type.composite().is_none() {
                 ty.name = None;
             }
             return Ok(());
@@ -473,6 +513,12 @@ impl Session {
             return Ok(());
         }
         if self.enum_named(name)? {
+            return Ok(());
+        }
+        if let Some(found) = self.find_composite(name)? {
+            let is_array = matches!(ty.data_type, DataType::Array(_));
+            ty.name = found.schema().map(CompositeSchema::column_type_name);
+            ty.data_type = composite_type(found, is_array);
             return Ok(());
         }
         let (schema, base) = split_name(name);
@@ -525,7 +571,8 @@ impl Session {
             "sql" | "plpgsql" => {}
             "c" | "internal" => {
                 return Err(SqlError::feature_not_supported(format!(
-                    "functions in language \"{}\"",
+                    "{}s in language \"{}\"",
+                    create.kind.name(),
                     create.language
                 )));
             }
@@ -533,7 +580,8 @@ impl Session {
         }
         if is_builtin(name) {
             // A call would always mean the other one.
-            let message = format!("a function with the name \"{name}\", which is built in");
+            let kind = create.kind.name();
+            let message = format!("a {kind} with the name \"{name}\", which is built in");
             return Err(SqlError::feature_not_supported(message).with_hint("Use another name."));
         }
         let mut effects = Effects::default();
@@ -544,7 +592,8 @@ impl Session {
             if arg.ty.is("void") || arg.ty.is("trigger") || (arg.ty.is("record") && arg.is_input())
             {
                 let message = format!(
-                    "functions cannot accept type {}",
+                    "{}s cannot accept type {}",
+                    create.kind.name(),
                     function_type_name(&arg.ty)
                 );
                 return Err(invalid_definition(message));
@@ -565,29 +614,37 @@ impl Session {
                 ));
             }
         }
+        let mut options = create.options.clone();
+        for name in &create.current_settings {
+            options
+                .settings
+                .push((name.clone(), self.current_setting(name)?));
+        }
         let mut function = FunctionSchema {
             id: 0,
+            kind: create.kind,
             schema: schema.clone(),
             name: name.clone(),
             args,
             returns,
             language: create.language.clone(),
             body: create.body.clone(),
-            options: create.options.clone(),
+            options,
         };
         compile(&function)?;
 
         let key = function.key();
         let old = self.with_view(|v| v.kv_get(&key))?;
         let old: Option<FunctionSchema> = old.map(|raw| from_json(&raw)).transpose()?;
-        let mut wb = WriteBatch::new(&self.branch).with_message(format!("CREATE FUNCTION {name}"));
+        let (kind, tag) = (create.kind.name(), tag("CREATE", Some(create.kind)));
+        let mut wb = WriteBatch::new(&self.branch).with_message(format!("{tag} {name}"));
         match old {
             Some(old) => {
                 if !create.or_replace {
                     return Err(SqlError::Pg {
                         code: "42723",
                         message: format!(
-                            "function \"{name}\" already exists with same argument types"
+                            "{kind} \"{name}\" already exists with same argument types"
                         ),
                     });
                 }
@@ -599,7 +656,7 @@ impl Session {
         wb.put(key.clone(), to_json(&function)?);
         effects.catalog.push(key);
         self.commit_or_stage(wb, effects)?;
-        Ok(QueryResult::empty("CREATE FUNCTION"))
+        Ok(QueryResult::empty(tag))
     }
 
     /// What a function returns, which `OUT` arguments may tell.
@@ -608,6 +665,19 @@ impl Session {
         create: &CreateFunctionStmt,
         args: &[FunctionArg],
     ) -> SqlResult<FunctionReturns> {
+        let named = |name: &str, data_type| FunctionType {
+            data_type,
+            name: Some(name.into()),
+            column: None,
+        };
+        if create.kind == FunctionKind::Procedure {
+            return Ok(FunctionReturns::One(
+                match args.iter().any(|a| a.is_output()) {
+                    true => named("record", DataType::Jsonb),
+                    false => named("void", DataType::Text),
+                },
+            ));
+        }
         let mut returns = create.returns.clone();
         if let Some(FunctionReturns::One(ty) | FunctionReturns::SetOf(ty)) = &mut returns {
             self.resolve_function_type(ty)?;
@@ -622,11 +692,7 @@ impl Session {
         }
         let ty = match outputs[..] {
             [only] => only.ty.clone(),
-            _ => FunctionType {
-                data_type: DataType::Jsonb,
-                name: Some("record".into()),
-                column: None,
-            },
+            _ => named("record", DataType::Jsonb),
         };
         match returns {
             None => Ok(FunctionReturns::One(ty)),
@@ -640,25 +706,29 @@ impl Session {
 
     pub(super) fn exec_drop_functions(
         &mut self,
+        kind: Option<FunctionKind>,
         functions: &[FunctionRef],
         if_exists: bool,
         cascade: bool,
     ) -> SqlResult<QueryResult> {
-        self.run_atomic_stmt("DROP FUNCTION", |sess| {
+        let tag = tag("DROP", kind);
+        self.run_atomic_stmt(tag, |sess| {
             for function in functions {
-                sess.drop_named_function(function, if_exists, cascade)?;
+                sess.drop_named_function(kind, function, if_exists, cascade)?;
             }
             Ok(())
         })?;
-        Ok(QueryResult::empty("DROP FUNCTION"))
+        Ok(QueryResult::empty(tag))
     }
 
     fn drop_named_function(
         &mut self,
+        kind: Option<FunctionKind>,
         function: &FunctionRef,
         if_exists: bool,
         cascade: bool,
     ) -> SqlResult<()> {
+        let what = kind.map_or("routine", FunctionKind::name);
         let name = &function.name;
         let full_name = match &function.schema {
             Some(schema) => format!("{schema}.{name}"),
@@ -667,6 +737,7 @@ impl Session {
         let mut found = self.functions_named(&full_name)?;
         if let Some(args) = &function.args {
             let mut wanted = Vec::new();
+            let has_modes = args.iter().any(|a| a.mode != FunctionArgMode::In);
             for arg in args.iter().filter(|a| a.is_input()) {
                 let mut ty = arg.ty.clone();
                 match self.resolve_function_type(&mut ty) {
@@ -676,38 +747,72 @@ impl Session {
                 }
                 wanted.push(function_type_name(&ty));
             }
-            found.retain(|f| {
-                f.schema
-                    .inputs()
-                    .map(|a| function_type_name(&a.ty))
+            let is_wanted = |f: &FunctionSchema, all: bool| {
+                let args = f.args.iter().filter(|a| all || a.is_input());
+                args.map(|a| function_type_name(&a.ty))
                     .eq(wanted.iter().cloned())
-            });
+            };
+            // Without `OUT` in the list, it may still name all arguments of a procedure.
+            let is_wanted = |f: &FunctionSchema| {
+                is_wanted(f, false)
+                    || (f.kind == FunctionKind::Procedure && !has_modes && is_wanted(f, true))
+            };
+            found.retain(|f| is_wanted(&f.schema));
             if found.is_empty() && !if_exists {
                 return Err(SqlError::Pg {
                     code: "42883",
-                    message: format!("function {name}({}) does not exist", wanted.join(", ")),
+                    message: format!("{what} {name}({}) does not exist", wanted.join(", ")),
                 });
             }
             found.truncate(1);
+        } else if let Some(kind) = kind
+            && found.iter().any(|f| f.schema.kind == kind)
+        {
+            found.retain(|f| f.schema.kind == kind);
         }
         let function = match &found[..] {
             [] if if_exists => return Ok(()),
             [] => {
                 return Err(SqlError::Pg {
                     code: "42883",
-                    message: format!("could not find a function named \"{name}\""),
+                    message: format!("could not find a {what} named \"{name}\""),
                 });
             }
             [only] => &only.schema,
             _ => {
                 return Err(SqlError::Pg {
                     code: "42725",
-                    message: format!("function name \"{name}\" is not unique"),
+                    message: format!("{what} name \"{name}\" is not unique"),
                 }
-                .with_hint("Specify the argument list to select the function unambiguously."));
+                .with_hint(format!(
+                    "Specify the argument list to select the {what} unambiguously."
+                )));
             }
         };
+        if let Some(kind) = kind.filter(|k| *k != function.kind) {
+            return Err(SqlError::Pg {
+                code: "42809",
+                message: format!("{} is not a {}", function.signature(), kind.name()),
+            });
+        }
         self.drop_function(function, cascade)
+    }
+
+    /// The value for `SET name FROM CURRENT`.
+    fn current_setting(&self, name: &str) -> SqlResult<String> {
+        let value = self.setting(name).or_else(|| fixed_setting(name));
+        let list = |value: &str| {
+            let names = value.split(',').map(str::trim);
+            names.collect::<Vec<_>>().join(", ")
+        };
+        let value = value.map(|v| match name {
+            "search_path" => list(v),
+            _ => v.trim().trim_matches('\'').to_string(),
+        });
+        value.ok_or_else(|| SqlError::Pg {
+            code: "42704",
+            message: format!("unrecognized configuration parameter \"{name}\""),
+        })
     }
 
     pub(super) fn drop_function(&mut self, f: &FunctionSchema, cascade: bool) -> SqlResult<()> {
@@ -716,7 +821,7 @@ impl Session {
             self.drop_triggers_of_function(f, cascade, &fires)?;
         }
         self.drop_users_of_function(f, cascade)?;
-        let message = format!("DROP FUNCTION {}", f.name);
+        let message = format!("{} {}", tag("DROP", Some(f.kind)), f.name);
         let mut wb = WriteBatch::new(&self.branch).with_message(message);
         wb.delete(f.key());
         self.commit_or_stage(wb, Effects::default())
@@ -804,7 +909,7 @@ impl Session {
         };
         let views: Vec<&ViewSchema> = views.iter().filter(|v| uses(v)).collect();
         if !cascade && !(users.is_empty() && defaults.is_empty() && views.is_empty()) {
-            let what = format!("function {}", f.signature());
+            let what = format!("{} {}", f.kind.name(), f.signature());
             let of_table = |(t, c): &(&TableSchema, &ColumnDef)| {
                 let (table, column) = (pg_quote_ident(&t.name), pg_quote_ident(&c.name));
                 format!("default value for column {column} of table {table} depends on {what}")
@@ -859,6 +964,17 @@ impl Session {
             self.exec_alter_table(Some(&schema), &table, &[action], &[])?;
         }
         Ok(())
+    }
+}
+
+/// The command tag of `CREATE` and `DROP`.
+fn tag(command: &'static str, kind: Option<FunctionKind>) -> &'static str {
+    match (command, kind) {
+        ("CREATE", Some(FunctionKind::Procedure)) => "CREATE PROCEDURE",
+        ("CREATE", _) => "CREATE FUNCTION",
+        (_, Some(FunctionKind::Procedure)) => "DROP PROCEDURE",
+        (_, Some(FunctionKind::Function)) => "DROP FUNCTION",
+        (_, None) => "DROP ROUTINE",
     }
 }
 
@@ -974,7 +1090,18 @@ fn check_arguments(args: &[FunctionArg]) -> SqlResult<()> {
 
 /// Calls that exist already must still work the same way.
 fn check_replacement(old: &FunctionSchema, new: &FunctionSchema) -> SqlResult<()> {
-    let hint = format!("Use DROP FUNCTION {} first.", old.signature());
+    if old.kind != new.kind {
+        return Err(SqlError::Pg {
+            code: "42809",
+            message: "cannot change routine kind".into(),
+        }
+        .with_detail(format!("\"{}\" is a {}.", old.name, old.kind.name())));
+    }
+    let hint = format!(
+        "Use {} {} first.",
+        tag("DROP", Some(old.kind)),
+        old.signature()
+    );
     let outputs = |f: &FunctionSchema| -> Vec<_> {
         let outputs = f.args.iter().filter(|a| a.is_output());
         outputs.map(|a| (a.name.clone(), a.ty.clone())).collect()
@@ -1014,6 +1141,9 @@ impl Session {
         let f = &function.schema;
         let has_defaults = what != "pg_get_function_identity_arguments";
         Ok(Value::Text(match what {
+            "pg_get_function_result" if f.kind == FunctionKind::Procedure => {
+                return Ok(Value::Null);
+            }
             "pg_get_function_result" => result_text(f),
             "pg_get_functiondef" => definition(f),
             _ => arguments_text(f, has_defaults),
@@ -1062,12 +1192,16 @@ fn result_text(f: &FunctionSchema) -> String {
 
 /// The command that makes the function.
 fn definition(f: &FunctionSchema) -> String {
+    let returns = match f.kind {
+        FunctionKind::Function => format!(" RETURNS {}\n", result_text(f)),
+        FunctionKind::Procedure => String::new(),
+    };
     let mut out = format!(
-        "CREATE OR REPLACE FUNCTION {}.{}({})\n RETURNS {}\n LANGUAGE {}\n",
+        "CREATE OR REPLACE {} {}.{}({})\n{returns} LANGUAGE {}\n",
+        f.kind.name().to_ascii_uppercase(),
         pg_quote_ident(&f.schema),
         pg_quote_ident(&f.name),
         arguments_text(f, true),
-        result_text(f),
         f.language
     );
     let options = &f.options;
@@ -1094,7 +1228,7 @@ fn definition(f: &FunctionSchema) -> String {
     for (name, value) in &options.settings {
         out.push_str(&format!(" SET {name} TO {}\n", quote_literal(value)));
     }
-    let mut tag = String::from("function");
+    let mut tag = String::from(f.kind.name());
     while f.body.contains(&format!("${tag}$")) {
         tag.push('x');
     }
@@ -1118,6 +1252,25 @@ impl UserFunctions for Session {
         Some(found.function.schema.returns.ty().data_type.clone())
     }
 
+    fn named_type(&self, name: &str) -> Option<RowType> {
+        self.find_composite(name).ok()?
+    }
+
+    fn is_enum(&self, name: &str) -> bool {
+        self.find_enum(name).ok().flatten().is_some()
+    }
+
+    fn result_row(&self, name: &str, args: &[Expr], types: &[Option<DataType>]) -> Option<RowType> {
+        let found = self.find_function(name, &given(args, types.iter().cloned()));
+        let columns = self.columns_of_function(&found.ok()?.function.schema, "");
+        Some(RowType::named(CompositeSchema {
+            id: 0,
+            schema: "pg_catalog".into(),
+            name: "record".into(),
+            fields: columns.ok()?.iter().map(Into::into).collect(),
+        }))
+    }
+
     fn argument_types(
         &self,
         name: &str,
@@ -1125,13 +1278,19 @@ impl UserFunctions for Session {
         args: &[Expr],
         types: &[Option<DataType>],
     ) -> Vec<Option<DataType>> {
-        let Ok(found) =
-            self.find_bound_function(name, function_id, &given(args, types.iter().cloned()))
-        else {
+        let given = given(args, types.iter().cloned());
+        // `CALL` asks as well.
+        let Ok(found) = (self.find_bound_function(name, function_id, &given)).or_else(|_| {
+            if function_id.is_some() {
+                Err(no_such_function(name))
+            } else {
+                self.find_kind(name, &given, FunctionKind::Procedure)
+            }
+        }) else {
             return Vec::new();
         };
         let mut out = vec![None; args.len()];
-        for (source, arg) in found.sources.iter().zip(found.function.schema.inputs()) {
+        for (source, arg) in found.sources.iter().zip(found.function.schema.call_args()) {
             match (source, &arg.ty.data_type) {
                 (Source::Given(i), ty) => out[*i] = Some(ty.clone()),
                 (Source::Rest(i), DataType::Array(item)) => {
@@ -1308,7 +1467,7 @@ impl Session {
     }
 
     /// `table` is the name of the column if there is none.
-    fn columns_of_function(
+    pub(super) fn columns_of_function(
         &self,
         function: &FunctionSchema,
         table: &str,
@@ -1332,6 +1491,9 @@ impl Session {
             )
             .with_hint("Use RETURNS TABLE (...) or OUT parameters."));
         }
+        if let DataType::Composite(ty) = &ty.data_type {
+            return Ok(ty.columns());
+        }
         if let Some(name) = &ty.name
             && ty.data_type == DataType::Jsonb
         {
@@ -1347,6 +1509,35 @@ impl Session {
 }
 
 // ---- Calls
+
+/// A procedure with the values of its arguments.
+pub(super) struct Routine {
+    found: Match,
+    values: Vec<Value>,
+}
+
+impl Routine {
+    pub fn function(&self) -> &UserFunction {
+        &self.found.function
+    }
+
+    /// Where the call has its `OUT` and `INOUT` arguments (`None` if defaulted).
+    pub fn outputs(&self) -> Vec<Option<usize>> {
+        let args = self
+            .found
+            .sources
+            .iter()
+            .zip(self.function().schema.call_args());
+        let position = |(source, _): (&Source, _)| match source {
+            Source::Given(i) => Some(*i),
+            // It has a default, so no variable is there for it.
+            _ => None,
+        };
+        args.filter(|(_, arg)| arg.is_output())
+            .map(position)
+            .collect()
+    }
+}
 
 /// Evaluates expressions for calls.
 type Eval<'a> = &'a dyn Fn(&Expr) -> SqlResult<Value>;
@@ -1499,7 +1690,7 @@ impl Session {
         };
         let found = self.functions_named(&full_name)?;
         let function = (found.iter().find(|f| f.schema.args.is_empty()))
-            .ok_or_else(|| Self::undefined_function(&full_name, &[]))?;
+            .ok_or_else(|| no_such_function(&full_name))?;
         let body = function.compiled()?;
         self.check_stack()?;
         // What functions in expressions have done comes first.
@@ -1508,18 +1699,72 @@ impl Session {
         // A statement may change any number of rows, so the limit is for each of them.
         budget.restart_if_idle();
         let settings = &function.schema.options.settings;
-        self.interrupted(|s| {
+        let depth = self.trigger_depth.get();
+        self.trigger_depth.set(depth + 1);
+        let result = self.interrupted(|s| {
             let mut host = Host::start(Target::Fork(s), settings)?;
             let result = body.fire(&mut host, trigger, &budget);
             host.finish(result)
-        })
+        });
+        self.trigger_depth.set(depth);
+        result
+    }
+
+    /// Find the procedure of a `CALL` and evaluate its arguments.
+    pub(super) fn bind_procedure(
+        &self,
+        name: &str,
+        args: &[Expr],
+        params: &Params,
+    ) -> SqlResult<Routine> {
+        let types: Vec<_> = self.apart(params, || {
+            Ok(self.with_types(&[], &[], &self.initial_ctes(), |types| {
+                args.iter().map(|a| static_type(a, types)).collect()
+            }))
+        })?;
+        let given = given(args, types);
+        if is_builtin(name) {
+            return Err(not_a_procedure(name));
+        }
+        let found = self.find_kind(name, &given, FunctionKind::Procedure)?;
+        let mut values = Vec::new();
+        for (source, arg) in found.sources.iter().zip(found.function.schema.call_args()) {
+            if !arg.is_input() {
+                continue;
+            }
+            let eval = |e: &Expr| self.eval_apart(argument_value(e), params);
+            values.push(match source {
+                Source::Given(i) => eval(&args[*i])?,
+                Source::Rest(i) => {
+                    Value::array(args[*i..].iter().map(eval).collect::<Result<_, _>>()?)?
+                }
+                Source::Default(e) => self.eval_apart(e, &Params::default())?,
+            });
+        }
+        Ok(Routine { found, values })
+    }
+
+    pub(super) fn run_routine(&mut self, routine: &Routine) -> SqlResult<Returned> {
+        call(
+            Target::Fork(self),
+            routine.function(),
+            routine.values.clone(),
+        )
+    }
+
+    /// Allow as many steps again, unless a function is running.
+    pub(super) fn restart_budget(&self) {
+        self.budget().restart_if_idle();
     }
 
     /// Run other statements in the middle of the running one, which then goes on.
-    fn interrupted<T>(&mut self, f: impl FnOnce(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
+    pub(super) fn interrupted<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> SqlResult<T>,
+    ) -> SqlResult<T> {
         let settings = &self.settings;
         let tx = (self.tx.as_mut())
-            .ok_or_else(|| SqlError::internal("a trigger without a transaction"))?;
+            .ok_or_else(|| SqlError::internal("a routine without a transaction"))?;
         let mut statement = self.statement.take();
         statement
             .before_functions
@@ -1541,8 +1786,6 @@ impl Session {
         let (needs_ctid, where_done) = (self.needs_ctid.get(), self.where_done.take());
         let ctid_use = self.set_ctid_use(CtidUse::default());
         let inserting = self.inserting.take();
-        let depth = self.trigger_depth.get();
-        self.trigger_depth.set(depth + 1);
 
         let result = f(self);
 
@@ -1550,7 +1793,6 @@ impl Session {
             (tx.snapshot, tx.cat_ver) = snapshot;
             tx.savepoints.pop()
         });
-        self.trigger_depth.set(depth);
         self.inserting.set(inserting);
         self.set_ctid_use(ctid_use);
         self.needs_ctid.set(needs_ctid);
@@ -1602,7 +1844,7 @@ impl Session {
         };
         let found = self.functions_named(&full_name)?;
         let function = (found.iter().find(|f| f.schema.args.is_empty()))
-            .ok_or_else(|| Self::undefined_function(&full_name, &[]))?;
+            .ok_or_else(|| no_such_function(&full_name))?;
         if !function.schema.is_trigger() {
             return Err(SqlError::Pg {
                 code: "42P17",
@@ -1700,7 +1942,7 @@ impl Returned {
         match self {
             Self::Void => Ok(Value::Text(String::new())),
             Self::Value(v) => Ok(v),
-            Self::Record(record) => record.to_json(),
+            Self::Record(record) => record.to_value(),
             Self::Rows(_) => Err(SqlError::internal("unexpected set of rows")),
         }
     }
@@ -1796,6 +2038,9 @@ pub(super) fn take_late_calls(query: &Query) -> Option<(Query, LateCalls)> {
     let SetExpr::Select(sel) = &mut inner.body else {
         return None;
     };
+    if sel.projection.iter().any(SelectItem::is_row_star) {
+        return None;
+    }
     let mut arguments = Vec::new();
     for key in &plan.sort {
         if matches!(key, SortKey::Column(i) if *i >= sel.projection.len()) {
@@ -1964,15 +2209,22 @@ struct Host<'a> {
     target: Target<'a>,
     /// Settings to go back to after the function.
     settings: Vec<(String, Option<String>)>,
+    /// Lengths of `tx.{rollback,local}_settings` before this call, so any `SET`/`SET LOCAL`
+    /// on a function-managed setting does not leak into the caller on COMMIT/ROLLBACK.
+    tx_settings_lens: (usize, usize),
     /// Only `VOLATILE` functions may.
     may_write: bool,
 }
 
 impl<'a> Host<'a> {
     fn start(target: Target<'a>, settings: &[(String, String)]) -> SqlResult<Self> {
+        let tx_settings_lens = target.session().tx.as_ref().map_or((0, 0), |tx| {
+            (tx.rollback_settings.len(), tx.local_settings.len())
+        });
         let mut host = Self {
             target,
             settings: Vec::new(),
+            tx_settings_lens,
             may_write: true,
         };
         for (name, value) in settings {
@@ -1991,8 +2243,25 @@ impl<'a> Host<'a> {
 
     fn finish<T>(mut self, result: SqlResult<T>) -> SqlResult<T> {
         let settings = std::mem::take(&mut self.settings);
+        let (rollback_len, local_len) = self.tx_settings_lens;
         if !settings.is_empty() {
             self.change(|fork| {
+                if let Some(tx) = &mut fork.tx {
+                    let is_managed = |n: &str| settings.iter().any(|(s, _)| s == n);
+                    let clean = |entries: &mut Vec<(String, Option<String>)>, start: usize| {
+                        let start = start.min(entries.len());
+                        let mut i = start;
+                        while i < entries.len() {
+                            if is_managed(&entries[i].0) {
+                                entries.remove(i);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    };
+                    clean(&mut tx.rollback_settings, rollback_len);
+                    clean(&mut tx.local_settings, local_len);
+                }
                 fork.restore_setting_entries(settings);
                 Ok(())
             })?;
@@ -2014,6 +2283,15 @@ impl<'a> Host<'a> {
                 session.keep_fork(fork);
                 result
             }
+        }
+    }
+
+    fn check_may_write(&self, stmt: &Statement) -> SqlResult<()> {
+        match written_by(stmt) {
+            Some(what) if !self.may_write => Err(SqlError::feature_not_supported(format!(
+                "{what} is not allowed in a non-volatile function"
+            ))),
+            _ => Ok(()),
         }
     }
 
@@ -2051,15 +2329,7 @@ impl PlPgSqlHost for Host<'_> {
         params: &Params,
         max_rows: Option<usize>,
     ) -> SqlResult<QueryResult> {
-        if !self.may_write
-            && let Some(what) = written_by(stmt)
-        {
-            let message = format!("{what} is not allowed in a non-volatile function");
-            return Err(SqlError::Pg {
-                code: "0A000",
-                message,
-            });
-        }
+        self.check_may_write(stmt)?;
         if let Statement::Query(q) = stmt
             && q.with.iter().all(|c| matches!(c.body, CteBody::Query(_)))
         {
@@ -2085,6 +2355,18 @@ impl PlPgSqlHost for Host<'_> {
         })
     }
 
+    fn call_procedure(
+        &mut self,
+        call: &CallStmt,
+        params: &Params,
+    ) -> SqlResult<Vec<(Option<usize>, Value)>> {
+        self.check_may_write(&Statement::Call(call.clone()))?;
+        self.change(|fork| {
+            *fork.param_types.get_mut() = params.types.clone();
+            fork.nested(|s| Ok(s.call_procedure(call, params)?.values))
+        })
+    }
+
     fn table_columns(
         &mut self,
         schema: Option<&str>,
@@ -2104,6 +2386,11 @@ impl PlPgSqlHost for Host<'_> {
         };
         let columns = self.read(find, |fork| find(fork))?;
         Ok(columns.map(Into::into))
+    }
+
+    fn composite_type(&mut self, name: &str) -> SqlResult<Option<RowType>> {
+        let find = |session: &Session| session.find_composite(name);
+        self.read(find, |fork| find(fork))
     }
 
     fn begin_subtransaction(&mut self) -> SqlResult<()> {
@@ -2661,6 +2948,8 @@ fn written_by(stmt: &Statement) -> Option<&'static str> {
         Statement::Insert(_) => "INSERT",
         Statement::Update(_) => "UPDATE",
         Statement::Delete(_) => "DELETE",
+        Statement::Call(_) => "CALL",
+        Statement::LockTables(_) => "LOCK TABLE",
         Statement::Show { .. } | Statement::Explain { .. } => return None,
         _ => "this command",
     })

@@ -10,6 +10,7 @@ pub mod clock;
 mod columns;
 mod commit;
 pub mod compiled;
+pub mod composite;
 pub mod copy;
 mod ctid;
 mod datetime;

@@ -22,7 +22,7 @@ pub(super) struct Subquery {
     /// Kept if it is the same for every row.
     result: Option<Arc<QueryResult>>,
     /// The `kinds` of all values in the first column of `result`.
-    kinds: Option<u16>,
+    kinds: Option<u32>,
     /// `result` as the list of `IN`, with keys that are floats or not.
     lists: [Option<Arc<InList>>; 2],
 }

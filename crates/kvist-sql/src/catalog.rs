@@ -5,9 +5,10 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 
 use crate::ast::{
-    ColumnDef, Expr, ForeignKeyAction, FunctionArg, FunctionOptions, FunctionReturns, FunctionType,
-    IndexMethod, Query, TableConstraint, TriggerEvents, UnaryOp,
+    ColumnDef, Expr, ForeignKeyAction, FunctionArg, FunctionKind, FunctionOptions, FunctionReturns,
+    FunctionType, IndexMethod, Query, TableConstraint, TriggerEvents, UnaryOp,
 };
+use crate::composite::{CompositeSchema, restore_type};
 use crate::deparse::{format_call, format_query_expr, relation_name};
 use crate::error::{SqlError, SqlResult};
 use crate::eval::pg_quote_ident;
@@ -24,6 +25,7 @@ use crate::types::{
 pub const PREFIX_CAT_TABLE: &[u8] = b"\x01cat/tbl/";
 pub const PREFIX_CAT_VIEW: &[u8] = b"\x01cat/view/";
 pub const PREFIX_CAT_ENUM: &[u8] = b"\x01cat/enum/";
+pub const PREFIX_CAT_COMPOSITE: &[u8] = b"\x01cat/composite/";
 pub const PREFIX_CAT_FUNCTION: &[u8] = b"\x01cat/func/";
 pub const PREFIX_CAT_SCHEMA: &[u8] = b"\x01cat/schema/";
 pub const PREFIX_CAT_DB: &[u8] = b"\x01cat/db/";
@@ -292,10 +294,12 @@ pub struct EnumSchema {
     pub renames: u32,
 }
 
-/// A function that was made with `CREATE FUNCTION`.
+/// A function that was made with `CREATE FUNCTION`, or a procedure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunctionSchema {
     pub id: u32,
+    #[serde(default)]
+    pub kind: FunctionKind,
     #[serde(default = "default_public_schema")]
     pub schema: String,
     pub name: String,
@@ -312,6 +316,15 @@ pub struct FunctionSchema {
 impl FunctionSchema {
     pub fn inputs(&self) -> impl Iterator<Item = &FunctionArg> {
         self.args.iter().filter(|a| a.is_input())
+    }
+
+    /// The arguments that a call has a place for. Unlike with functions, a `CALL` also names the
+    /// `OUT` arguments.
+    pub fn call_args(&self) -> impl Iterator<Item = &FunctionArg> {
+        let is_procedure = self.kind == FunctionKind::Procedure;
+        self.args
+            .iter()
+            .filter(move |a| is_procedure || a.is_input())
     }
 
     pub fn returns_set(&self) -> bool {
@@ -1587,6 +1600,8 @@ pub(crate) struct RowDecoder {
     columns: usize,
     /// Older versions stored `timestamp` as `timestamptz`.
     timestamps: Vec<usize>,
+    /// Columns with rows as values, whose types are not stored with them.
+    composites: Vec<(usize, DataType)>,
 }
 
 impl RowDecoder {
@@ -1597,12 +1612,16 @@ impl RowDecoder {
                 other => *other == DataType::Timestamp,
             }
         }
-        let types = table.columns.iter().map(|c| &c.data_type);
+        let types = || table.columns.iter().map(|c| &c.data_type).enumerate();
         Self {
             columns: table.columns.len(),
-            timestamps: (types.enumerate())
+            timestamps: types()
                 .filter(|(_, t)| is_timestamp(t))
                 .map(|(i, _)| i)
+                .collect(),
+            composites: types()
+                .filter(|(_, t)| t.composite().is_some())
+                .map(|(i, t)| (i, t.clone()))
                 .collect(),
         }
     }
@@ -1692,12 +1711,18 @@ impl RowDecoder {
         if self.timestamps.contains(&column) {
             drop_time_zone(&mut value);
         }
+        if let Some((_, ty)) = self.composites.iter().find(|(c, _)| *c == column) {
+            restore_type(&mut value, ty);
+        }
         Ok(value)
     }
 
     fn fix(&self, row: &mut [Value]) {
         for &c in &self.timestamps {
             drop_time_zone(&mut row[c]);
+        }
+        for (c, ty) in &self.composites {
+            restore_type(&mut row[*c], ty);
         }
     }
 }
@@ -1750,6 +1775,26 @@ pub fn list_enums<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<EnumSchema>> {
         out.push(es);
     }
     Ok(out)
+}
+
+pub fn composite_catalog_key(schema: &str, name: &str) -> Vec<u8> {
+    let mut key = PREFIX_CAT_COMPOSITE.to_vec();
+    key.extend_from_slice(format!("{schema}.{name}").to_ascii_lowercase().as_bytes());
+    key
+}
+
+pub fn load_composite<V: KvView + ?Sized>(
+    view: &V,
+    schema: &str,
+    name: &str,
+) -> SqlResult<Option<CompositeSchema>> {
+    let raw = view.kv_get(&composite_catalog_key(schema, name))?;
+    raw.map(|raw| from_json(&raw)).transpose()
+}
+
+pub fn list_composites<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<CompositeSchema>> {
+    let entries = view.kv_scan_prefix(PREFIX_CAT_COMPOSITE)?;
+    entries.iter().map(|(_, bytes)| from_json(bytes)).collect()
 }
 
 pub fn list_functions<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<FunctionSchema>> {
@@ -2079,6 +2124,16 @@ pub fn format_expr_sql(expr: &Expr) -> String {
                 v.to_pg_text().replace('\'', "''"),
                 v.data_type().pg_name()
             ),
+            Value::Row(row) if row.row_type().is_record() => {
+                let fields = row.values().iter().cloned().map(Expr::Literal);
+                let fields: Vec<String> = fields.map(|e| format_expr_sql(&e)).collect();
+                format!("ROW({})", fields.join(", "))
+            }
+            Value::Row(_) => format!(
+                "'{}'::{}",
+                v.to_pg_text().replace('\'', "''"),
+                v.data_type().pg_display_name()
+            ),
             other => format!("'{}'", other.to_pg_text().replace('\'', "''")),
         },
         Expr::Param(n) => format!("${n}"),
@@ -2211,6 +2266,9 @@ pub fn format_expr_sql(expr: &Expr) -> String {
                 true => format!("{array}[{index}]"),
                 false => format!("({array})[{index}]"),
             }
+        }
+        Expr::Field { expr, name } => {
+            format!("({}).{}", format_expr_sql(expr), pg_quote_ident(name))
         }
         Expr::Case {
             operand,

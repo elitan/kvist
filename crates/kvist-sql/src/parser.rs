@@ -1,6 +1,7 @@
 use crate::ast::*;
 use crate::builtins::is_builtin;
 use crate::catalog::is_trigram_class;
+use crate::composite::RowField;
 use crate::error::{SqlError, SqlResult};
 use crate::executor::{
     contains_aggregate, contains_window, for_each_child, for_each_child_mut, for_each_column,
@@ -11,6 +12,8 @@ use crate::lexer::{Token, tokenize};
 use crate::multimodal::VectorMetric;
 use crate::plpgsql::{TriggerLevel, TriggerTime};
 use crate::types::{DataType, Value};
+
+mod procedural;
 
 type ParsedDataType = (
     DataType,
@@ -1122,6 +1125,12 @@ impl Parser {
         if self.eat_kw("COPY") {
             return self.parse_copy();
         }
+        if self.eat_kw("CALL") {
+            return self.parse_call();
+        }
+        if self.eat_kw("LOCK") {
+            return self.parse_lock();
+        }
         if self.eat_kw("VACUUM") {
             while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
                 self.next();
@@ -1611,6 +1620,9 @@ impl Parser {
         if self.eat_kw("TYPE") {
             let (schema, name) = self.parse_object_name()?;
             self.expect_kw("AS")?;
+            if matches!(self.peek(), Token::LParen) {
+                return self.parse_create_composite(schema, name);
+            }
             self.expect_kw("ENUM")?;
             self.expect(&Token::LParen)?;
             let mut variants = Vec::new();
@@ -1645,7 +1657,10 @@ impl Parser {
             });
         }
         if self.eat_kw("FUNCTION") {
-            return self.parse_create_function(or_replace);
+            return self.parse_create_function(FunctionKind::Function, or_replace);
+        }
+        if self.eat_kw("PROCEDURE") {
+            return self.parse_create_function(FunctionKind::Procedure, or_replace);
         }
         if self.eat_kw("TRIGGER") {
             return self.parse_create_trigger(or_replace);
@@ -1704,8 +1719,58 @@ impl Parser {
         }))
     }
 
-    /// What follows `CREATE [OR REPLACE] FUNCTION`.
-    fn parse_create_function(&mut self, or_replace: bool) -> SqlResult<Statement> {
+    /// The fields in `CREATE TYPE name AS (a int, b text)`.
+    fn parse_create_composite(
+        &mut self,
+        schema: Option<String>,
+        name: String,
+    ) -> SqlResult<Statement> {
+        self.expect(&Token::LParen)?;
+        let mut fields = Vec::new();
+        while !self.eat(&Token::RParen) {
+            if !fields.is_empty() {
+                self.expect(&Token::Comma)?;
+            }
+            let name = self.parse_ident()?;
+            let (
+                data_type,
+                is_serial,
+                numeric_precision,
+                numeric_scale,
+                type_name,
+                char_max_length,
+            ) = self.parse_data_type_detailed()?;
+            if is_serial {
+                return Err(SqlError::Pg {
+                    code: "42704",
+                    message: "type \"serial\" does not exist".into(),
+                });
+            }
+            if self.eat_kw("COLLATE") {
+                self.parse_object_name()?;
+            }
+            fields.push(RowField {
+                name,
+                data_type,
+                type_name,
+                numeric_precision,
+                numeric_scale,
+                char_max_length,
+            });
+        }
+        Ok(Statement::CreateComposite {
+            schema,
+            name,
+            fields,
+        })
+    }
+
+    /// What follows `CREATE [OR REPLACE] FUNCTION` or `PROCEDURE`.
+    fn parse_create_function(
+        &mut self,
+        kind: FunctionKind,
+        or_replace: bool,
+    ) -> SqlResult<Statement> {
         let invalid = |message: &str| SqlError::Pg {
             code: "42P13",
             message: message.into(),
@@ -1714,7 +1779,7 @@ impl Parser {
         self.expect(&Token::LParen)?;
         let mut args = self.parse_function_args()?;
         let mut returns = None;
-        if self.eat_kw("RETURNS") {
+        if kind == FunctionKind::Function && self.eat_kw("RETURNS") {
             returns = Some(if self.eat_kw("TABLE") {
                 self.expect(&Token::LParen)?;
                 loop {
@@ -1737,6 +1802,7 @@ impl Parser {
             });
         }
         let mut options = FunctionOptions::default();
+        let mut current_settings = Vec::new();
         let (mut language, mut body) = (None, None);
         while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
             if self.eat_kw("LANGUAGE") {
@@ -1761,13 +1827,14 @@ impl Parser {
                     "a function body without quotes; write it as AS $$ ... $$",
                 ));
             } else {
-                self.parse_function_option(&mut options)?;
+                self.parse_function_option(kind, &mut options, &mut current_settings)?;
             }
         }
         let body = body.ok_or_else(|| invalid("no function body specified"))?;
         // The body of `CREATE FUNCTION f() RETURNS int AS '...'` could be in any language.
         let language = language.ok_or_else(|| invalid("no language specified"))?;
         Ok(Statement::CreateFunction(Box::new(CreateFunctionStmt {
+            kind,
             schema,
             name,
             or_replace,
@@ -1776,6 +1843,7 @@ impl Parser {
             language,
             body,
             options,
+            current_settings,
         })))
     }
 
@@ -1914,7 +1982,22 @@ impl Parser {
         })))
     }
 
-    fn parse_function_option(&mut self, options: &mut FunctionOptions) -> SqlResult<()> {
+    fn parse_function_option(
+        &mut self,
+        kind: FunctionKind,
+        options: &mut FunctionOptions,
+        current_settings: &mut Vec<String>,
+    ) -> SqlResult<()> {
+        let is_allowed = ["EXTERNAL", "SECURITY", "SET"];
+        if kind == FunctionKind::Procedure
+            && matches!(self.peek(), Token::Ident(_))
+            && !is_allowed.iter().any(|kw| self.is_kw(kw))
+        {
+            return Err(SqlError::Pg {
+                code: "42P13",
+                message: "invalid attribute in procedure definition".into(),
+            });
+        }
         if self.eat_kw("IMMUTABLE") {
             options.volatility = Volatility::Immutable;
         } else if self.eat_kw("STABLE") {
@@ -1969,6 +2052,14 @@ impl Parser {
             while self.eat(&Token::Dot) {
                 name = format!("{name}.{}", self.parse_ident()?);
             }
+            let name = name.to_ascii_lowercase();
+            options.settings.retain(|(n, _)| *n != name);
+            current_settings.retain(|n| *n != name);
+            if self.eat_kw("FROM") {
+                self.expect_kw("CURRENT")?;
+                current_settings.push(name);
+                return Ok(());
+            }
             if !self.eat_kw("TO") {
                 self.expect(&Token::Eq)?;
             }
@@ -1986,13 +2077,12 @@ impl Parser {
                     break;
                 }
             }
-            let name = name.to_ascii_lowercase();
-            options.settings.retain(|(n, _)| *n != name);
             options.settings.push((name, values.join(", ")));
         } else {
             return Err(SqlError::syntax(format!(
-                "unexpected {:?} in CREATE FUNCTION",
-                self.peek()
+                "unexpected {:?} in CREATE {}",
+                self.peek(),
+                kind.name().to_ascii_uppercase()
             )));
         }
         Ok(())
@@ -2829,7 +2919,12 @@ impl Parser {
                 if_exists,
             });
         }
-        if self.eat_kw("FUNCTION") {
+        let kinds = [
+            ("FUNCTION", Some(FunctionKind::Function)),
+            ("PROCEDURE", Some(FunctionKind::Procedure)),
+            ("ROUTINE", None),
+        ];
+        if let Some((_, kind)) = kinds.into_iter().find(|(kw, _)| self.eat_kw(kw)) {
             let if_exists = self.parse_if_exists()?;
             let mut functions = Vec::new();
             loop {
@@ -2848,6 +2943,7 @@ impl Parser {
                 self.eat_kw("RESTRICT");
             }
             return Ok(Statement::DropFunctions {
+                kind,
                 functions,
                 if_exists,
                 cascade,
@@ -3245,6 +3341,11 @@ impl Parser {
     fn parse_alter_type(&mut self) -> SqlResult<Statement> {
         let (schema, name) = self.parse_object_name()?;
         let action = if self.eat_kw("ADD") {
+            if self.eat_kw("ATTRIBUTE") {
+                return Err(SqlError::feature_not_supported(
+                    "ALTER TYPE ... ADD ATTRIBUTE",
+                ));
+            }
             self.expect_kw("VALUE")?;
             let if_not_exists = self.parse_if_not_exists()?;
             let value = self.parse_string()?;
@@ -3260,9 +3361,21 @@ impl Parser {
                 if_not_exists,
                 position,
             }
+        } else if self.eat_kw("DROP") && self.eat_kw("ATTRIBUTE") {
+            return Err(SqlError::feature_not_supported(
+                "ALTER TYPE ... DROP ATTRIBUTE",
+            ));
+        } else if self.eat_kw("ALTER") && self.eat_kw("ATTRIBUTE") {
+            return Err(SqlError::feature_not_supported(
+                "ALTER TYPE ... ALTER ATTRIBUTE",
+            ));
         } else if self.eat_kw("RENAME") {
             if self.eat_kw("TO") {
                 AlterEnumAction::Rename(self.parse_ident()?)
+            } else if self.eat_kw("ATTRIBUTE") {
+                return Err(SqlError::feature_not_supported(
+                    "ALTER TYPE ... RENAME ATTRIBUTE",
+                ));
             } else {
                 self.expect_kw("VALUE")?;
                 let from = self.parse_string()?;
@@ -4511,6 +4624,19 @@ impl Parser {
             // Postfix array subscript `expr[idx]`
             if self.eat(&Token::LBracket) {
                 lhs = self.parse_subscript(lhs)?;
+                continue;
+            }
+
+            // `(row).field`
+            if self.eat(&Token::Dot) {
+                let name = match self.eat(&Token::Star) {
+                    true => "*".into(),
+                    false => self.parse_ident()?,
+                };
+                lhs = Expr::Field {
+                    expr: Box::new(lhs),
+                    name,
+                };
                 continue;
             }
 

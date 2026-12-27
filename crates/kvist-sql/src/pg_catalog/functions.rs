@@ -1,7 +1,7 @@
 //! `pg_proc`
 
 use super::{PLPGSQL_OID, VirtualTable, col, enum_type_oid};
-use crate::ast::{FunctionArgMode, FunctionType, ParallelSafety, Volatility};
+use crate::ast::{FunctionArgMode, FunctionKind, FunctionType, ParallelSafety, Volatility};
 use crate::catalog::{EnumSchema, KvView, list_enums, list_functions, schema_oid};
 use crate::error::SqlResult;
 use crate::types::{DataType, Value};
@@ -59,6 +59,7 @@ pub(crate) fn builtin_names() -> impl Iterator<Item = &'static str> {
 fn type_oid(ty: &FunctionType, enums: &[EnumSchema]) -> i64 {
     match ty.name.as_deref() {
         None => ty.data_type.pg_oid().into(),
+        Some(_) if ty.data_type.composite().is_some() => ty.data_type.pg_oid().into(),
         Some("void") => 2278,
         Some("trigger") => 2279,
         Some(name) => {
@@ -189,7 +190,10 @@ pub(super) fn pg_proc<V: KvView + ?Sized>(view: &V) -> SqlResult<VirtualTable> {
             Value::Float64(if returns_set { 1000.0 } else { 0.0 }),
             Value::Int64(variadic),
             text("-"),
-            text("f"),
+            text(match f.kind {
+                FunctionKind::Function => "f",
+                FunctionKind::Procedure => "p",
+            }),
             Value::Bool(f.options.security_definer),
             Value::Bool(f.options.leakproof),
             Value::Bool(f.options.strict),

@@ -404,6 +404,7 @@ impl<'a> Finder<'a> {
                 self.expr(right);
             }
             Expr::Unary { op: _, expr }
+            | Expr::Field { expr, name: _ }
             | Expr::IsNull { expr, negated: _ }
             | Expr::Cast {
                 expr,

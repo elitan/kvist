@@ -21,6 +21,7 @@ pub(crate) fn for_each_child<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
         Expr::Unary { expr, .. }
         | Expr::IsNull { expr, .. }
         | Expr::Cast { expr, .. }
+        | Expr::Field { expr, .. }
         | Expr::InSubquery { expr, .. } => f(expr),
         Expr::Between {
             expr, low, high, ..
@@ -90,6 +91,7 @@ pub(crate) fn for_each_child_mut(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) 
         Expr::Unary { expr, .. }
         | Expr::IsNull { expr, .. }
         | Expr::Cast { expr, .. }
+        | Expr::Field { expr, .. }
         | Expr::InSubquery { expr, .. } => f(expr),
         Expr::Between {
             expr, low, high, ..
@@ -376,8 +378,7 @@ pub(super) fn resolve_group_by(sel: &SelectStmt, bindings: &Bindings) -> SqlResu
                 let item = usize::try_from(*n)
                     .ok()
                     .and_then(|n| sel.projection.get(n.checked_sub(1)?));
-                let is_star = |i: &SelectItem| !matches!(i, SelectItem::Expr { .. });
-                if sel.projection.iter().any(is_star) {
+                if sel.projection.iter().any(SelectItem::is_star) {
                     return Err(SqlError::feature_not_supported(
                         "GROUP BY position with * in the select list",
                     ));
@@ -693,7 +694,7 @@ impl OutputPlan {
         let expr = |key: &SortKey| match key {
             SortKey::Column(i) => {
                 let known = (sel.projection.iter()).map_while(|item| match item {
-                    SelectItem::Expr { expr, .. } => Some(expr),
+                    SelectItem::Expr { expr, .. } if !item.is_star() => Some(expr),
                     _ => None,
                 });
                 known.into_iter().nth(*i)
@@ -741,7 +742,7 @@ fn output_column(expr: &Expr, projection: &[SelectItem], clause: &str) -> SqlRes
     // Behind a `*`, the positions are not known.
     let items = || {
         let known = projection.iter().map_while(|i| match i {
-            SelectItem::Expr { expr, .. } => Some(expr),
+            SelectItem::Expr { expr, .. } if !i.is_star() => Some(expr),
             _ => None,
         });
         known.enumerate()

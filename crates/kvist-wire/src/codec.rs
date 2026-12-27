@@ -319,6 +319,13 @@ pub fn encode_field_checked(
             Value::Spatial(s) => Ok(Some(s.to_ewkb())),
             _ => Err(mismatch()),
         },
+        DataType::Composite(ty) => match val {
+            Value::Row(row) => Ok(Some(encode_pg_binary_composite(row, ty)?)),
+            other => match other.cast_to(col_type)? {
+                Value::Row(row) => Ok(Some(encode_pg_binary_composite(&row, ty)?)),
+                _ => Err(mismatch()),
+            },
+        },
         _ => Ok(Some(val.to_pg_text().into_bytes())),
     }
 }
@@ -416,8 +423,40 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> Option<Vec
             Value::Spatial(s) => Some(s.to_ewkb()),
             other => Some(other.to_pg_text().into_bytes()),
         },
+        DataType::Composite(ty) => match val {
+            Value::Row(row) => encode_pg_binary_composite(row, ty).ok(),
+            other => Some(other.to_pg_text().into_bytes()),
+        },
         _ => Some(val.to_pg_text().into_bytes()),
     }
+}
+
+/// PostgreSQL binary format for composite / record values (`record_send`).
+fn encode_pg_binary_composite(
+    row: &kvist_sql::composite::Row,
+    ty: &kvist_sql::composite::RowType,
+) -> SqlResult<Vec<u8>> {
+    let fields = match ty.is_record() {
+        true => row.row_type().fields(),
+        false => ty.fields(),
+    };
+    let values = row.values();
+    let mut out = Vec::with_capacity(4 + values.len() * 12);
+    out.extend_from_slice(&(values.len() as i32).to_be_bytes());
+    for (i, v) in values.iter().enumerate() {
+        let field_ty = fields
+            .get(i)
+            .map_or_else(|| v.data_type(), |f| f.data_type.clone());
+        out.extend_from_slice(&field_ty.pg_oid().to_be_bytes());
+        match encode_field_checked(v, &field_ty, 1)? {
+            None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(bytes) => {
+                out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                out.extend_from_slice(&bytes);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn decode_numeric(bytes: &[u8]) -> SqlResult<PgNumeric> {
@@ -1094,5 +1133,46 @@ mod tests {
         for oid in [0, 23, 1083] {
             assert_eq!(rejected(&item(oid), 1009), "42804", "{oid}");
         }
+    }
+
+    #[test]
+    fn binary_composite_encoding_matches_pg_record_format() {
+        use kvist_sql::composite::{CompositeSchema, Row, RowField, RowType};
+        let schema = CompositeSchema {
+            id: 42,
+            schema: "public".into(),
+            name: "pair".into(),
+            fields: vec![
+                RowField {
+                    name: "a".into(),
+                    data_type: DataType::Int4,
+                    type_name: None,
+                    numeric_precision: None,
+                    numeric_scale: None,
+                    char_max_length: None,
+                },
+                RowField {
+                    name: "b".into(),
+                    data_type: DataType::Text,
+                    type_name: None,
+                    numeric_precision: None,
+                    numeric_scale: None,
+                    char_max_length: None,
+                },
+            ],
+        };
+        let row_ty = RowType::named(schema);
+        let col_ty = DataType::Composite(row_ty.clone());
+        let val = Value::Row(Box::new(Row::record(vec![Value::Int64(7), Value::Null])));
+        let bytes = encode_field_checked(&val, &col_ty, 1).unwrap().unwrap();
+        // 2 fields: (oid=23, len=4, val=7i32), (oid=25, len=-1)
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&2i32.to_be_bytes());
+        expected.extend_from_slice(&23i32.to_be_bytes());
+        expected.extend_from_slice(&4i32.to_be_bytes());
+        expected.extend_from_slice(&7i32.to_be_bytes());
+        expected.extend_from_slice(&25i32.to_be_bytes());
+        expected.extend_from_slice(&(-1i32).to_be_bytes());
+        assert_eq!(bytes, expected);
     }
 }

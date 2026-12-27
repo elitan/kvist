@@ -543,10 +543,10 @@ impl CompiledExpr {
                 .map(|b| Value::Bool(!b))
                 .unwrap_or(Value::Null)),
             CompiledExpr::Neg(a) => crate::eval::eval_unary(UnaryOp::Neg, a.eval_val(row)?),
-            CompiledExpr::IsNull { expr, negated } => {
-                let is_n = expr.eval_val(row)?.is_null();
-                Ok(Value::Bool(if *negated { !is_n } else { is_n }))
-            }
+            CompiledExpr::IsNull { expr, negated } => Ok(Value::Bool(crate::eval::is_null_test(
+                &expr.eval_val(row)?,
+                *negated,
+            ))),
             CompiledExpr::Between {
                 expr,
                 low,
