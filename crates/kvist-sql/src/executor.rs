@@ -5003,10 +5003,12 @@ impl Session {
             false => {
                 let plan = |wc| plan_table_scan(&planning, schema, alias, wc, &[], None);
                 let found = plan(scan_where.as_deref())?;
-                Some(match known_where {
-                    Some(_) if !self.is_worth_values(&planning, schema, &found)? => {
-                        plan(own_where.map(for_indexes).as_deref())?
-                    }
+                let own = match &known_where {
+                    Some(_) => Some(plan(own_where.map(for_indexes).as_deref())?),
+                    None => None,
+                };
+                Some(match own {
+                    Some(own) if !self.is_worth_values(&planning, schema, &found, &own)? => own,
                     _ => found,
                 })
             }
@@ -5049,6 +5051,10 @@ impl Session {
                 &mut false,
             )?,
         };
+        if known_where.is_some() {
+            // In the order of the table, as without the index.
+            candidates.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        }
         let mut conditions: Vec<Condition> = Vec::new();
         match where_clause {
             // Not with several tables: a compiled name is not checked for being ambiguous.
@@ -6142,15 +6148,17 @@ impl Session {
             }
             None => None,
         };
-        let known = match where_clause.as_deref() {
+        let view = self.base_view()?;
+        let planning = Planning {
+            view: &view,
+            env: &RowEnv::empty(params, &self.branch),
+            interrupt: &self.interrupt,
+            max_lookup_cost: u64::MAX,
+            known_rows: &[],
+        };
+        let own_where = where_clause.as_deref();
+        let known = match own_where {
             Some(wc) if has_real_subquery(wc) => {
-                let planning = Planning {
-                    view: &self.base_view()?,
-                    env: &RowEnv::empty(params, &self.branch),
-                    interrupt: &self.interrupt,
-                    max_lookup_cost: u64::MAX,
-                    known_rows: &[],
-                };
                 let target = Target {
                     table: &schema,
                     alias: alias.as_deref(),
@@ -6161,19 +6169,28 @@ impl Session {
             }
             _ => None,
         };
-        let where_clause = (known.as_ref().or(where_clause.as_deref()))
-            .map(|c| self.condition_for_indexes((&schema, &qual), c, params));
+        let for_indexes = |c| self.condition_for_indexes((&schema, &qual), c, params);
+        let where_clause = known.as_ref().or(own_where).map(for_indexes);
         let filter = where_clause.as_deref();
         // The general path runs other subqueries.
         if filter.is_some_and(has_real_subquery) {
             return Ok(None);
         }
-        let source = self.plan_agg_source(&schema, alias.as_deref(), filter, params)?;
-        let ends = match group_by.is_empty() {
-            true => {
-                let table = (&*schema, alias.as_deref());
-                self.plan_ends(table, filter, &agg_exprs, source.as_ref())?
+        let alias = alias.as_deref();
+        let mut source = self.plan_agg_source(&schema, alias, filter, params)?;
+        if let Some(own) = known.as_ref().and(own_where).map(for_indexes)
+            && let Some(AggSource::Scan(plan, _) | AggSource::Lookup(plan, _)) = &source
+        {
+            // The general path can use an index for the other conditions.
+            let own = plan_table_scan(&planning, &schema, alias, Some(&own), &[], None)?;
+            if !matches!(own, ScanPlan::SeqScan { .. })
+                && !self.is_worth_values(&planning, &schema, plan, &own)?
+            {
+                source = None;
             }
+        }
+        let ends = match group_by.is_empty() {
+            true => self.plan_ends((&schema, alias), filter, &agg_exprs, source.as_ref())?,
             false => None,
         };
         if source.is_none() && ends.is_none() {
@@ -7931,22 +7948,15 @@ impl Session {
         };
         let mut base = plan(wc, order_by)?;
         let mut planned_where = where_clause;
-        let own_where = match known_where {
-            Some(_) if !self.is_worth_values(&planning, tbl, &base)? => own_where.map(for_indexes),
-            _ => None,
-        };
+        let own_where = (known_where.as_ref().and(own_where)).map(for_indexes);
         if let Some(own) = own_where.as_deref() {
-            // Too many rows have such a value. A walk that stops at the limit can still use it.
-            planned_where = Some(own);
             let bound = binds.then(|| bind(own));
-            base = plan_table_scan(
-                &planning,
-                tbl,
-                alias,
-                Some(bound.as_ref().unwrap_or(own)),
-                order_by,
-                limit,
-            )?;
+            let wc = Some(bound.as_ref().unwrap_or(own));
+            let own_base = plan_table_scan(&planning, tbl, alias, wc, order_by, limit)?;
+            if !self.is_worth_values(&planning, tbl, &base, &own_base)? {
+                // A walk that stops at the limit can still use the values.
+                (base, planned_where) = (own_base, Some(own));
+            }
         }
         // If the plan alone tells which rows it reads, it can be compared.
         let bound_plan = (reads.are_news() && base.decides_rows()).then(|| format!("{base:?}"));
@@ -8085,7 +8095,8 @@ impl Session {
                 }
             }
         };
-        if mode != ScanMode::Any || ordered.is_some_and(|scan| scan.sorted) {
+        let is_sorted = ordered.is_some_and(|scan| scan.sorted);
+        if mode != ScanMode::Any || known_where.is_some() || is_sorted {
             // Rows that tie in `ORDER BY` stay in this order, whichever way they were found.
             scanned.sort_by(|(a, _), (b, _)| a.cmp(b));
         }

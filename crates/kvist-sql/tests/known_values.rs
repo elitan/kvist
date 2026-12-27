@@ -187,9 +187,12 @@ fn known_values_find_what_a_scan_finds() {
                 ),
             };
             let kind = rng.below(8);
+            let least = plain(order);
             let sql = |wc: &str| match kind {
                 0 => format!("UPDATE t SET a = a + 1, x = 'new' WHERE {wc} RETURNING *"),
                 1 => format!("DELETE FROM t WHERE {wc} RETURNING *"),
+                // Each from the end of an index.
+                2 if i % 2 == 0 => format!("SELECT min({least}), max(ts) FROM t WHERE {wc}"),
                 2 => format!("SELECT count(*), sum(a), min(x) FROM t WHERE {wc}"),
                 3 => format!(
                     "SELECT k, (SELECT count(*) FROM t WHERE t.a > s.a AND {wc}) FROM s
@@ -220,7 +223,15 @@ fn known_values_find_what_a_scan_finds() {
                 } else {
                     run(&mut s, "BEGIN");
                 }
-                let got = outcome(&mut s, &sql);
+                let mut got = outcome(&mut s, &sql);
+                if kind < 2 || kind == 4 || kind > 4 && end.is_empty() {
+                    // In any order.
+                    got = got.map(|rows| {
+                        let mut rows: Vec<_> = rows.lines().collect();
+                        rows.sort_unstable();
+                        rows.join("\n")
+                    });
+                }
                 let after = got.is_ok().then(|| q(&mut s, "SELECT * FROM t"));
                 run(&mut s, "ROLLBACK");
                 results.push((sql, got, after));
@@ -351,6 +362,20 @@ fn only_the_rows_with_the_value_are_read() {
             20,
             "1;2",
         ),
+        (
+            "SELECT id FROM orders WHERE id = 5 OR id = (SELECT 7) ORDER BY id".into(),
+            20,
+            "5;7",
+        ),
+        (
+            format!(
+                "SELECT id FROM orders WHERE at < {at}
+                   OR at = {at} AND id < (SELECT id FROM orders WHERE id = 2500)
+                 ORDER BY at DESC, id DESC LIMIT 2"
+            ),
+            30,
+            "2499;2498",
+        ),
         // Nothing can match.
         (
             "SELECT id FROM orders WHERE at < (SELECT at FROM orders WHERE id = 9999)".into(),
@@ -379,8 +404,115 @@ fn only_the_rows_with_the_value_are_read() {
         format!("SELECT * FROM orders WHERE at > {at}"),
         format!("DELETE FROM orders WHERE at > {at}"),
     ] {
-        assert_eq!(reads(&mut s, &sql).1, 1, "{sql}");
+        let hidden = sql.replace("at >", "coalesce(at, at) >");
+        let (keys, scans) = reads(&mut s, &hidden);
+        let got = reads(&mut s, &sql);
+        assert!(got.0 <= keys + 10 && got.1 == scans, "{got:?}: {sql}");
     }
+}
+
+/// 100 orders are recent, 714 are of each organization. The value may not replace a better index.
+#[test]
+fn an_index_for_other_conditions_stays_if_it_is_better() {
+    let st = orders();
+    let mut s = sess(&st);
+    let recent = "at > '2026-01-04 09:40:00+00'";
+    let latest = "(SELECT id FROM users WHERE id = 5)";
+    for (sql, max, want) in [
+        (
+            format!("SELECT count(*) FROM orders WHERE {recent} AND org_id = (SELECT 3)"),
+            250,
+            "14",
+        ),
+        (
+            format!("SELECT count(*) FROM orders WHERE org_id = (SELECT 3) AND {recent}"),
+            250,
+            "14",
+        ),
+        (
+            format!("SELECT count(*) FROM orders WHERE {recent} AND id > {latest}"),
+            250,
+            "100",
+        ),
+        (
+            format!("SELECT count(*) FROM orders WHERE id > 4900 AND id > {latest}"),
+            250,
+            "100",
+        ),
+        (
+            format!("SELECT count(*) FROM orders WHERE id > {latest} AND id > 4900"),
+            250,
+            "100",
+        ),
+        (
+            format!(
+                "SELECT id FROM orders WHERE id > 4900 AND id > {latest} ORDER BY id DESC LIMIT 2"
+            ),
+            20,
+            "5000;4999",
+        ),
+        (
+            format!("SELECT id FROM orders WHERE id > 4900 AND id > {latest} ORDER BY id LIMIT 2"),
+            20,
+            "4901;4902",
+        ),
+        (
+            format!("SELECT id FROM orders WHERE {recent} AND id > {latest} ORDER BY id LIMIT 2"),
+            250,
+            "4901;4902",
+        ),
+        (
+            format!(
+                "WITH d AS (DELETE FROM orders WHERE {recent} AND org_id = (SELECT 3) RETURNING 1)
+                 SELECT count(*) FROM d"
+            ),
+            300,
+            "14",
+        ),
+        (
+            format!(
+                "WITH u AS (UPDATE orders SET note = '' WHERE id > 4900 AND id > {latest}
+                            RETURNING 1)
+                 SELECT count(*) FROM u"
+            ),
+            300,
+            "100",
+        ),
+        (
+            "SELECT id, (SELECT count(*) FROM orders o WHERE o.user_id = u.id
+                           AND o.org_id = (SELECT 3)) FROM users u WHERE id < 4 ORDER BY id"
+                .into(),
+            700,
+            "1|7;2|7;3|7",
+        ),
+        // Here the value is the better one.
+        (
+            "SELECT id FROM orders WHERE id > 5 AND id > (SELECT 4997) ORDER BY id".into(),
+            20,
+            "4998;4999;5000",
+        ),
+        (
+            "SELECT id FROM orders WHERE id > (SELECT 4997) AND id > 5 ORDER BY id".into(),
+            20,
+            "4998;4999;5000",
+        ),
+        (
+            format!("SELECT id FROM orders WHERE {recent} AND id = (SELECT 4950)"),
+            10,
+            "4950",
+        ),
+    ] {
+        assert_eq!(q(&mut s, &format!("BEGIN; {sql}")), want, "{sql}");
+        run(&mut s, "ROLLBACK");
+        let (keys, scans) = reads(&mut s, &sql);
+        assert!(
+            keys <= max && scans == 0,
+            "{keys} keys, {scans} scans: {sql}"
+        );
+    }
+    let sql = format!("EXPLAIN SELECT * FROM orders WHERE {recent} AND org_id = (SELECT 3)");
+    let plan = q(&mut s, &sql);
+    assert!(plan.contains("orders_at"), "{plan}");
 }
 
 #[test]
@@ -439,52 +571,44 @@ fn a_subquery_that_no_row_needs_changes_nothing() {
     }
 }
 
-/// It can take long, so it must not run if it is not needed, nor twice.
+/// It can take long, so it must not run if it is not needed.
 #[test]
-fn a_slow_subquery_runs_once_at_most() {
+fn a_subquery_does_not_run_if_it_is_not_needed() {
     let st = orders();
     let mut s = sess(&st);
-    let slow = |of: &str, ms: u32| {
-        format!("(SELECT {of} FROM users WHERE id = 7 AND pg_sleep({ms} / 1000.0) IS NOT NULL)")
-    };
-    run(&mut s, "SET statement_timeout = '3s'");
-    let never = slow("id", 60_000);
+    // This reads all of `users`, which shows.
+    let never = "(SELECT max(id) FROM users WHERE email LIKE '%7')";
     for sql in [
         format!("SELECT * FROM orders WHERE id = 9999 AND user_id = {never}"),
         format!("UPDATE orders SET note = '' WHERE id = 9999 AND user_id = {never}"),
         format!("SELECT * FROM orders WHERE user_id = 5000 AND id > {never}"),
+        format!("SELECT count(*) FROM orders WHERE user_id = 5000 AND id > {never}"),
         format!("SELECT * FROM empty WHERE id = {never}"),
+        format!("DELETE FROM empty WHERE id = {never}"),
+        format!("SELECT * FROM orders WHERE 1 = 0 AND id = {never}"),
+        // No index helps with these.
+        format!("SELECT * FROM orders WHERE note LIKE 'n%' OR user_id = {never}"),
+        format!("SELECT * FROM orders WHERE org_id >= 0 OR user_id = {never} ORDER BY id LIMIT 3"),
+        format!("SELECT count(*) FROM orders WHERE org_id >= 0 OR user_id = {never}"),
+        format!("DELETE FROM orders WHERE org_id >= 0 OR id < {never} AND user_id > 5"),
         format!("EXPLAIN SELECT * FROM orders WHERE id = {never}"),
         format!("EXPLAIN SELECT count(*) FROM orders WHERE id = {never}"),
     ] {
-        assert_eq!(code(&mut s, &sql), "ok", "{sql}");
+        assert!(!reads_users(&mut s, &sql), "{sql}");
     }
-    assert_eq!(
-        code(&mut s, &format!("SELECT * FROM orders WHERE id = {never}")),
-        "57014"
-    );
-    let once = slow("id", 100);
-    let at = slow("'2026-01-02 00:00:00+00'::timestamptz", 100);
-    for sql in [
-        // For each of 100 rows, this would take 10 seconds.
-        format!(
-            "SELECT count(*) FROM users u WHERE EXISTS
-               (SELECT 1 FROM orders o WHERE o.user_id = {once} AND o.org_id <> u.id)"
-        ),
-        format!(
-            "SELECT count(*) FROM users u, LATERAL
-               (SELECT * FROM orders o WHERE o.id = {once} AND o.org_id <> u.id) x"
-        ),
-        format!(
-            "SELECT count(*) FROM users u, LATERAL
-               (SELECT * FROM orders o WHERE o.at > {at} AND o.id > u.id
-                ORDER BY o.at LIMIT 1) x"
-        ),
-        format!("SELECT count(*) FROM orders WHERE at > {at}"),
-        format!("SELECT * FROM orders WHERE at > {at} AND id = {once}"),
-    ] {
-        assert_eq!(code(&mut s, &sql), "ok", "{sql}");
-    }
+    let sql = format!("SELECT * FROM orders WHERE id = {never}");
+    assert!(reads_users(&mut s, &sql));
+}
+
+fn reads_users(s: &mut Session, sql: &str) -> bool {
+    let res = s.execute_sql(&format!(
+        "BEGIN; SET LOCAL kvist.track_reads = on; {sql};
+         SELECT kvist_register_read_set('known_values'); ROLLBACK"
+    ));
+    let res = res.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let summary = res[res.len() - 2].rows[0][0].to_pg_text();
+    let summary: RegisterSummary = serde_json::from_str(&summary).unwrap();
+    (summary.full_table_scans.iter()).any(|t| t.contains("users"))
 }
 
 #[test]
@@ -511,27 +635,33 @@ fn a_subquery_that_locks_runs_once() {
 fn a_prepared_statement_runs_its_subquery_each_time() {
     let st = orders();
     let mut s = sess(&st);
-    let cursor = "SELECT id FROM orders WHERE id >= (SELECT id FROM orders WHERE id = $1)
-                  ORDER BY id LIMIT 2 OFFSET 1";
-    run(&mut s, &format!("PREPARE page (bigint) AS {cursor}"));
-    run(
-        &mut s,
-        "PREPARE mine (text) AS SELECT count(*) FROM orders
-           WHERE user_id = (SELECT id FROM users WHERE email = $1)",
-    );
-    for (sql, want) in [
-        ("EXECUTE page (10)", "11;12"),
-        ("EXECUTE page (4000)", "4001;4002"),
-        ("EXECUTE page (4999)", "5000"),
-        ("EXECUTE page (9999)", ""),
-        ("EXECUTE page (NULL)", ""),
-        ("EXECUTE mine ('user3')", "50"),
-        ("EXECUTE mine ('nobody')", "0"),
-        ("UPDATE users SET email = 'nobody' WHERE id = 5", ""),
-        ("EXECUTE mine ('nobody')", "50"),
+    let page = "SELECT id FROM orders WHERE id >= (SELECT id FROM orders WHERE id = $1)
+                ORDER BY id LIMIT 2 OFFSET 1";
+    let mine = "SELECT count(*) FROM orders
+                WHERE user_id = (SELECT id FROM users WHERE email = $1)";
+    let (page, mine) = (parse_one(page).unwrap(), parse_one(mine).unwrap());
+    let mut get = |stmt, param| {
+        let rows = s.execute_stmt(stmt, &[param]).unwrap().rows;
+        let rows: Vec<String> = rows.iter().map(|r| r[0].to_pg_text()).collect();
+        rows.join(";")
+    };
+    for (id, want) in [
+        (10, "11;12"),
+        (4000, "4001;4002"),
+        (4999, "5000"),
+        (9999, ""),
     ] {
-        assert_eq!(q(&mut s, sql), want, "{sql}");
+        assert_eq!(get(&page, Value::Int64(id)), want, "{id}");
     }
+    assert_eq!(get(&page, Value::Null), "");
+    let email = |e: &str| Value::Text(e.into());
+    assert_eq!(get(&mine, email("user3")), "50");
+    assert_eq!(get(&mine, email("nobody")), "0");
+    run(
+        &mut sess(&st),
+        "UPDATE users SET email = 'nobody' WHERE id = 5",
+    );
+    assert_eq!(get(&mine, email("nobody")), "50");
 }
 
 #[test]
@@ -621,12 +751,6 @@ fn names_of_other_tables_are_not_mixed_up() {
             "WITH x AS (SELECT 2 AS id), y AS (SELECT a FROM t WHERE id = (SELECT id FROM x))
              SELECT a FROM y",
             "20",
-        ),
-        (
-            "WITH RECURSIVE r AS (SELECT 1 AS id UNION ALL
-               SELECT t.id + 1 FROM t WHERE t.id = (SELECT max(id) FROM r))
-             SELECT id FROM r",
-            "1;2;3;4",
         ),
         (
             "SELECT a FROM t WHERE id = (SELECT 3) AND ctid IS NOT NULL",

@@ -8,8 +8,11 @@ use serde_json::Value as Json;
 
 use super::constants::{fixed_value, is_clock, is_constant, uses_clock};
 use super::joined_table::same_kind;
+use super::ordered::alternatives;
 use super::*;
+use crate::eval::eval_binary;
 use crate::key_lookup::is_in_lookup_key;
+use crate::planner::collect_predicates;
 
 /// Finding a row through an index costs about as much as this many rows of a scan with a compiled
 /// condition on one core.
@@ -53,48 +56,70 @@ impl Session {
         let Target { table, alias, .. } = target;
         let qual = alias.unwrap_or(&table.name);
         let own = self.condition_for_indexes((table, qual), condition, planning.env.params);
-        let finds_few = match plan_table_scan(planning, table, alias, Some(&own), &[], None) {
-            Ok(ScanPlan::SeqScan { .. }) => false,
-            Ok(ScanPlan::KeyLookup(lookup)) => lookup.cost <= FEW_LOOKUPS,
-            Ok(plan) => {
-                estimate_cost(planning, table, &plan, false).is_ok_and(|cost| cost <= FEW_LOOKUPS)
-            }
+        let own = match plan_table_scan(planning, table, alias, Some(&own), &[], None) {
+            Ok(plan) => plan,
             // The scan reports it.
-            Err(e) => self.if_retry_may_help(e).map(|()| true)?,
+            Err(e) => return self.if_retry_may_help(e).map(|()| None),
         };
-        if finds_few {
+        let is_scan = matches!(own, ScanPlan::SeqScan { .. });
+        if !is_scan && cost_of(planning, table, &own).is_ok_and(|cost| cost <= FEW_LOOKUPS) {
             return Ok(None);
         }
-        let mut known = condition.clone();
-        let mut found = false;
-        self.fill_in(&mut known, target, planning.env, ctes, run, &mut found)?;
-        Ok(found.then_some(known))
+        let mut is_known = Vec::with_capacity(conjuncts.len());
+        let mut filled = Vec::with_capacity(conjuncts.len());
+        for conjunct in conjuncts {
+            let (mut conjunct, mut found) = (conjunct.clone(), false);
+            self.fill_in(&mut conjunct, target, planning.env, ctes, run, &mut found)?;
+            filled.push(conjunct);
+            is_known.push(found);
+        }
+        if !is_known.contains(&true) {
+            return Ok(None);
+        }
+        let known = narrowest_last(filled, &is_known, target, planning.env);
+        // Without the value, only this is certain to be better than the index that is used anyway.
+        if !run && !is_scan {
+            let plan = plan_table_scan(planning, table, alias, known.as_ref(), &[], None);
+            if !matches!(plan, Ok(ScanPlan::PkLookup { .. })) {
+                return Ok(None);
+            }
+        }
+        Ok(known)
     }
 
-    /// Is `plan`, which uses values of [`Self::with_known_values`], better than reading the table?
+    /// Is `plan`, which uses values of [`Self::with_known_values`], better than `own`, the plan
+    /// without them?
     pub(super) fn is_worth_values(
         &self,
         planning: &Planning<'_>,
         table: &TableSchema,
         plan: &ScanPlan,
+        own: &ScanPlan,
     ) -> SqlResult<bool> {
-        let cost = match plan {
+        let is_better = || match (own, plan) {
             // No more than the table.
-            ScanPlan::PkLookup { .. } | ScanPlan::IndexRangeScan { index: None, .. } => {
-                return Ok(true);
-            }
-            ScanPlan::KeyLookup(lookup) => Ok(lookup.cost),
-            ScanPlan::IndexScan { .. } | ScanPlan::IndexRangeScan { .. } => {
-                estimate_cost(planning, table, plan, false)
+            (
+                ScanPlan::SeqScan { .. },
+                ScanPlan::PkLookup { .. } | ScanPlan::IndexRangeScan { index: None, .. },
+            ) => Ok(true),
+            (
+                ScanPlan::SeqScan { .. },
+                ScanPlan::KeyLookup(_)
+                | ScanPlan::IndexScan { .. }
+                | ScanPlan::IndexRangeScan { .. },
+            ) => {
+                let max = rough_table_size(planning, table)? / SCANNED_ROWS_PER_VALUE_LOOKUP;
+                Ok(cost_of(planning, table, plan)? <= max.max(FEW_LOOKUPS))
             }
             // These use other conditions.
-            _ => return Ok(true),
+            (ScanPlan::SeqScan { .. }, _) => Ok(true),
+            // These are estimates, so not for a small difference.
+            _ => {
+                let cost = cost_of(planning, table, plan)?;
+                Ok(cost.saturating_mul(2) <= cost_of(planning, table, own)?)
+            }
         };
-        let max = rough_table_size(planning, table)? / SCANNED_ROWS_PER_VALUE_LOOKUP;
-        match cost {
-            Ok(cost) => Ok(cost <= max.max(FEW_LOOKUPS)),
-            Err(e) => self.if_retry_may_help(e).map(|()| false),
-        }
+        is_better().or_else(|e| self.if_retry_may_help(e).map(|()| false))
     }
 
     fn fill_in(
@@ -127,11 +152,20 @@ impl Session {
         match condition {
             Expr::Binary {
                 left,
-                op: BinaryOp::And | BinaryOp::Or,
+                op: BinaryOp::And,
                 right,
             } => {
                 self.fill_in(left, target, env, ctes, run, found)?;
                 self.fill_in(right, target, env, ctes, run, found)?;
+            }
+            Expr::Binary {
+                op: BinaryOp::Or, ..
+            } => {
+                if !bounded_columns(condition, target).is_empty() {
+                    for e in alternatives_mut(condition) {
+                        self.fill_in(e, target, env, ctes, run, found)?;
+                    }
+                }
             }
             Expr::Binary { left, op, right } if is_compared(*op) => {
                 for is_left in [true, false] {
@@ -254,6 +288,61 @@ impl Session {
     }
 }
 
+fn cost_of(planning: &Planning<'_>, table: &TableSchema, plan: &ScanPlan) -> SqlResult<u64> {
+    match plan {
+        ScanPlan::KeyLookup(lookup) => Ok(lookup.cost),
+        _ => estimate_cost(planning, table, plan, false),
+    }
+}
+
+/// `conjuncts` joined by `AND`. The planner uses the last lower and the last upper bound of a
+/// column. So if there are several and one has a known value, the wider ones go first. These compare
+/// a column with a value, which does not fail where the others would not.
+fn narrowest_last(
+    conjuncts: Vec<Expr>,
+    is_known: &[bool],
+    target: Target<'_>,
+    env: &RowEnv<'_>,
+) -> Option<Expr> {
+    let bounds = |e| {
+        let mut bounds = Vec::new();
+        let (eq, gin) = (&mut Vec::new(), &mut Vec::new());
+        collect_predicates(e, target.table, target.alias, eq, &mut bounds, gin);
+        bounds
+    };
+    let all: Vec<_> = conjuncts.iter().map(bounds).collect();
+    let mut is_wider = vec![false; conjuncts.len()];
+    for (i, known) in all.iter().enumerate().filter(|(i, _)| is_known[*i]) {
+        for &(name, op, value) in known {
+            let is_lower = |op| matches!(op, BinaryOp::Gt | BinaryOp::Gte);
+            let narrower = match is_lower(op) {
+                true => BinaryOp::Gt,
+                false => BinaryOp::Lt,
+            };
+            for (j, others) in all.iter().enumerate().filter(|(j, _)| *j != i) {
+                let mut others = others.iter().filter(|(n, other, _)| {
+                    n.eq_ignore_ascii_case(name) && is_lower(*other) == is_lower(op)
+                });
+                if let Some((.., other)) = others.next() {
+                    let values = fixed_value(value, env).zip(fixed_value(other, env));
+                    let is_narrower = values.is_some_and(|(value, other)| {
+                        matches!(eval_binary(narrower, value, other), Ok(Value::Bool(true)))
+                    });
+                    is_wider[if is_narrower { j } else { i }] = true;
+                }
+            }
+        }
+    }
+    let (first, last): (Vec<_>, Vec<_>) =
+        (conjuncts.into_iter().zip(is_wider)).partition(|(_, is_wider)| *is_wider);
+    let all = first.into_iter().chain(last).map(|(e, _)| e);
+    all.reduce(|left, right| Expr::Binary {
+        left: Box::new(left),
+        op: BinaryOp::And,
+        right: Box::new(right),
+    })
+}
+
 fn rough_table_size(planning: &Planning<'_>, table: &TableSchema) -> SqlResult<u64> {
     let start = row_prefix(table.id);
     let end = next_prefix(&start);
@@ -297,9 +386,15 @@ fn has_operand(condition: &Expr, target: Target<'_>) -> bool {
     match condition {
         Expr::Binary {
             left,
-            op: BinaryOp::And | BinaryOp::Or,
+            op: BinaryOp::And,
             right,
         } => has_operand(left, target) || has_operand(right, target),
+        Expr::Binary {
+            op: BinaryOp::Or, ..
+        } => {
+            (alternatives(condition).into_iter()).any(|e| has_operand(e, target))
+                && !bounded_columns(condition, target).is_empty()
+        }
         Expr::Binary { left, op, right } if is_compared(*op) => {
             is_operand(right) && is_key(left) || is_operand(left) && is_key(right)
         }
@@ -317,6 +412,66 @@ fn has_operand(condition: &Expr, target: Target<'_>) -> bool {
         } => matches!(**right, Expr::Subquery(_)) && is_key(expr),
         _ => false,
     }
+}
+
+/// The key columns that `condition` compares with something that is the same for all rows. With
+/// `OR`, an index can only help if each side compares the same column.
+fn bounded_columns(condition: &Expr, target: Target<'_>) -> Vec<usize> {
+    let of = |e: &Expr| bounded_columns(e, target);
+    let is_fixed = |e: &Expr| is_constant(e, true);
+    let column = |e: &Expr| key_column(e, target).into_iter().collect();
+    match condition {
+        Expr::Binary {
+            op: BinaryOp::Or, ..
+        } => {
+            let columns = alternatives(condition).into_iter().map(of);
+            (columns.reduce(|a, b| a.into_iter().filter(|c| b.contains(c)).collect()))
+                .unwrap_or_default()
+        }
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => [of(left), of(right)].concat(),
+        Expr::Binary { left, op, right } if is_compared(*op) => match is_fixed(right) {
+            true => column(left),
+            false if is_fixed(left) => column(right),
+            false => Vec::new(),
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated: false,
+        } if is_fixed(low) && is_fixed(high) => column(expr),
+        Expr::InList {
+            expr,
+            list,
+            negated: false,
+        } if list.iter().all(is_fixed) => column(expr),
+        Expr::AnyAll {
+            expr,
+            op: BinaryOp::Eq,
+            all: false,
+            ..
+        } => column(expr),
+        _ => Vec::new(),
+    }
+}
+
+fn alternatives_mut(e: &mut Expr) -> Vec<&mut Expr> {
+    let (mut open, mut found) = (vec![e], Vec::new());
+    while let Some(e) = open.pop() {
+        match e {
+            Expr::Binary {
+                left,
+                op: BinaryOp::Or,
+                right,
+            } => open.extend([&mut **left, &mut **right]),
+            _ => found.push(e),
+        }
+    }
+    found
 }
 
 fn collect_subqueries<'e>(e: &'e Expr, out: &mut Vec<&'e Query>) {
@@ -345,4 +500,122 @@ fn may_use_clock(session: &Session, query: &Query) -> bool {
     };
     query.table_names().iter().any(is_view)
         || serde_json::to_value(query).map_or(true, |q| calls_clock(&q))
+}
+
+#[cfg(test)]
+mod tests {
+    use kvist_store::{SimIo, StoreConfig, SystemClock};
+
+    use super::*;
+    use crate::interrupt::ticks;
+
+    fn session() -> Session {
+        let io = || Arc::new(SimIo::new());
+        let config = StoreConfig::default();
+        let store = KvistStore::open_with_io(io(), io(), Arc::new(SystemClock), config).unwrap();
+        Session::new(store, "main")
+    }
+
+    /// Aggregates outside of a transaction do not tell what they read, but they count rows.
+    #[test]
+    fn a_better_index_stays() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, org INT);
+             CREATE INDEX t_a ON t (a); CREATE INDEX t_org ON t (org);
+             INSERT INTO t SELECT g, g, g % 2 FROM generate_series(1, 20000) g",
+        )
+        .unwrap();
+        for (condition, want) in [
+            ("a > 19900 AND org = (SELECT 1)", 50),
+            ("org = (SELECT 1) AND a > 19900", 50),
+            ("a > 19900 AND id > (SELECT 5)", 100),
+            ("a > 19900 AND a > (SELECT 5)", 100),
+            ("id > 19900 AND id > (SELECT 5)", 100),
+            ("id > (SELECT 5) AND id > 19900", 100),
+            ("a > 5 AND a > (SELECT 19900)", 100),
+        ] {
+            for sql in [
+                format!("SELECT count(*) FROM t WHERE {condition}"),
+                format!("SELECT count(*) FROM (SELECT * FROM t WHERE {condition}) x"),
+                format!(
+                    "SELECT count(*) FROM (SELECT * FROM t WHERE {condition} ORDER BY id LIMIT 200) x"
+                ),
+            ] {
+                let before = ticks();
+                let res = s.execute_sql(&sql).unwrap();
+                assert_eq!(res[0].rows[0][0], Value::Int64(want), "{sql}");
+                let rows = ticks().wrapping_sub(before);
+                assert!(rows < 2_000, "{sql}: {rows} rows");
+            }
+        }
+    }
+
+    /// Not once for the plan and once for `WHERE`, and not for each row of an outer query.
+    #[test]
+    fn a_subquery_runs_once() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE few (id INT PRIMARY KEY);
+             INSERT INTO few SELECT g FROM generate_series(1, 100) g;
+             CREATE TABLE t (id INT PRIMARY KEY, a INT, v INT);
+             CREATE INDEX t_a ON t (a);
+             INSERT INTO t SELECT g, g, 0 FROM generate_series(1, 1000) g;
+             CREATE TABLE slow (id INT PRIMARY KEY, v INT);
+             INSERT INTO slow SELECT g, g FROM generate_series(1, 20000) g",
+        )
+        .unwrap();
+        let slow = "(SELECT count(*)::int / 4000 FROM (SELECT id, v FROM slow ORDER BY v) x
+                     WHERE x.v > 0)";
+        let mut count = |sql: &str| {
+            let before = ticks();
+            s.execute_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            ticks().wrapping_sub(before)
+        };
+        let once = count(&format!("SELECT {slow}"));
+        assert!(once >= 20_000, "{once}");
+        for sql in [
+            format!("SELECT * FROM t WHERE id = {slow}"),
+            format!("SELECT * FROM t WHERE a > {slow}"),
+            format!("SELECT count(*) FROM t WHERE a = {slow}"),
+            format!("SELECT count(*) FROM t WHERE a > {slow} AND v = 0"),
+            format!("SELECT * FROM t WHERE a >= {slow} ORDER BY a LIMIT 3"),
+            format!("UPDATE t SET v = 0 WHERE a = {slow}"),
+            format!("DELETE FROM t WHERE a = {slow} + 5000"),
+        ] {
+            let n = count(&sql);
+            assert!(n < once + 5_000, "{n} instead of {once}: {sql}");
+        }
+        for sql in [
+            format!(
+                "SELECT count(*) FROM few WHERE EXISTS
+                   (SELECT 1 FROM t WHERE t.id = {slow} AND t.v < few.id)"
+            ),
+            format!(
+                "SELECT count(*) FROM few, LATERAL
+                   (SELECT * FROM t WHERE t.a > {slow} AND t.id > few.id ORDER BY t.a LIMIT 1) x"
+            ),
+        ] {
+            // The rows of `t` may be read each time.
+            let n = count(&sql);
+            assert!(n < once + 500_000, "{n} instead of {once}: {sql}");
+        }
+        // The error is kept too.
+        let fails = "(SELECT 1 / (count(*) - 20000)::int FROM (SELECT id, v FROM slow ORDER BY v) x
+                      WHERE x.v > 0)";
+        for sql in [
+            format!("SELECT count(*) FROM t WHERE id = {fails}"),
+            format!("SELECT * FROM t WHERE a > {fails}"),
+            format!("DELETE FROM t WHERE a = {fails}"),
+        ] {
+            let before = ticks();
+            assert_eq!(
+                s.execute_sql(&sql).unwrap_err().sqlstate(),
+                "22012",
+                "{sql}"
+            );
+            let n = ticks().wrapping_sub(before);
+            assert!(n < once + 5_000, "{n} instead of {once}: {sql}");
+        }
+    }
 }

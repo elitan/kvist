@@ -390,7 +390,7 @@ fn is_or(e: &Expr) -> bool {
 }
 
 /// What `OR` joins in `e`. There can be hundreds, so this is a loop.
-fn alternatives(e: &Expr) -> Vec<&Expr> {
+pub(super) fn alternatives(e: &Expr) -> Vec<&Expr> {
     let (mut open, mut found) = (vec![e], Vec::new());
     while let Some(e) = open.pop() {
         match e {
