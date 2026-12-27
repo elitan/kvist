@@ -733,7 +733,7 @@ pub fn btree_collect_range_subtrees(
         let mut next = Vec::with_capacity(frontier.len() * 8);
         let mut expanded_any = false;
         for &pid in &frontier {
-            let page = cache.get_without_caching(io, pid)?;
+            let page = cache.get_no_promote(io, pid)?;
             if page.kind() != PageKind::Internal {
                 next.push(pid);
                 continue;
@@ -783,7 +783,7 @@ pub fn btree_is_short_scan(
     let mut read_up_to = shorten.is_none().then_some(usize::MAX);
     let mut rows = 0;
     for &pid in subtrees {
-        let page = cache.get_without_caching(io, pid)?;
+        let page = cache.get_no_promote(io, pid)?;
         // Below an internal page there are many rows.
         if page.kind() != PageKind::Leaf {
             return Ok(false);
@@ -835,7 +835,7 @@ pub fn btree_rough_range_size(
         let mut entries = 0u64;
         let mut children = Vec::new();
         for &pid in &nodes {
-            let page = cache.get_without_caching(io, pid)?;
+            let page = cache.get_no_promote(io, pid)?;
             let n = page.entry_count();
             match page.kind() {
                 PageKind::Leaf => {
