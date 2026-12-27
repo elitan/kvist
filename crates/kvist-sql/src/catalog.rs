@@ -106,6 +106,10 @@ pub struct IndexSchema {
     pub expression_types: Vec<Option<DataType>>,
     #[serde(default)]
     pub where_clause: Option<Expr>,
+    /// Whether queries may find rows by a partial index. Older versions compared some values in
+    /// another way, for example NaN, so an index from then can lack rows that meet `where_clause`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finds_rows: bool,
     /// Distance an HNSW index is built for. Indexes from before this field are all L2.
     #[serde(default, skip_serializing_if = "VectorMetric::is_default")]
     pub metric: VectorMetric,
@@ -156,6 +160,7 @@ impl IndexSchema {
             expression_types: Vec::new(),
             where_clause: None,
             metric: VectorMetric::default(),
+            finds_rows: false,
             text_expression: false,
             access_method: None,
             operator_classes: Vec::new(),
@@ -185,6 +190,7 @@ impl IndexSchema {
             expression_types: Vec::new(),
             where_clause: None,
             metric: VectorMetric::default(),
+            finds_rows: false,
             text_expression: false,
             access_method: None,
             operator_classes: Vec::new(),

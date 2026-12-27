@@ -268,6 +268,22 @@ fn only_an_index_with_all_rows_is_used() {
             ],
         ),
         (
+            "c > 'a'",
+            &["c > 'a'", "c = 'b'", "c > 'b'"],
+            &["c = 'a'", "c >= 'a'", "c > 'A'"],
+        ),
+        (
+            "c > 'a '",
+            &["c > 'a '", "c = 'b'"],
+            &["c = 'a'", "c >= 'a'", "c > 'a'"],
+        ),
+        ("c = 'a '", &["c = 'a '"], &["c = 'a'", "c = 'a  '"]),
+        (
+            "v > 'a '",
+            &["v > 'a '", "v = 'b'"],
+            &["v = 'a'", "v = 'a '", "v > 'a'"],
+        ),
+        (
             "d > '2025-01-01'",
             &[
                 "d > '2025-01-01'",
@@ -308,6 +324,83 @@ fn only_an_index_with_all_rows_is_used() {
         run(&mut s, "DROP INDEX part");
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The labels of an enum are stored as text, but are in the order of the type.
+#[test]
+fn labels_have_an_order_of_their_own() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+         CREATE TABLE few (id INT PRIMARY KEY, k INT, m mood); CREATE TABLE copy (id INT PRIMARY KEY, k INT, m mood);
+         INSERT INTO few SELECT i, i, CASE WHEN i <= 9 THEN (ARRAY['sad', 'ok', 'happy'])[i % 3 + 1]::mood END
+             FROM generate_series(1, 400) i;
+         INSERT INTO copy SELECT * FROM few",
+    );
+    let conditions = [
+        "m > 'ok'",
+        "m >= 'ok'",
+        "m < 'ok'",
+        "m <= 'ok'",
+        "m = 'ok'",
+        "m = 'sad'",
+        "m = 'happy'",
+        "m <> 'ok'",
+        "m <> 'sad'",
+        "m IN ('sad', 'happy')",
+        "m IN ('ok', 'sad')",
+        "m BETWEEN 'sad' AND 'ok'",
+        "'ok' < m",
+        "m IS NOT NULL",
+        "m > 'sad' AND m < 'happy'",
+    ];
+    for (i, condition) in conditions.iter().enumerate() {
+        run(
+            &mut s,
+            &format!("CREATE INDEX few_{i} ON few (k) WHERE {condition}"),
+        );
+    }
+    let mut used = 0;
+    for (change, ok) in [
+        ("SELECT 1", "ok"),
+        ("ALTER TYPE mood ADD VALUE 'angry' BEFORE 'sad'", "ok"),
+        (
+            "INSERT INTO TBL VALUES (501, 1, 'angry'), (502, 2, 'happy')",
+            "ok",
+        ),
+        ("UPDATE TBL SET m = 'angry' WHERE id = 3", "ok"),
+        ("ALTER TYPE mood RENAME VALUE 'ok' TO 'zen'", "zen"),
+        ("UPDATE TBL SET m = 'zen' WHERE id IN (4, 501)", "zen"),
+    ] {
+        for table in ["few", "copy"]
+            .iter()
+            .take(if change.contains("TBL") { 2 } else { 1 })
+        {
+            run(&mut s, &change.replace("TBL", table));
+        }
+        // Only one index at a time, so that each one is tried.
+        for (i, index) in conditions.iter().enumerate() {
+            run(&mut s, "BEGIN");
+            for other in (0..conditions.len()).filter(|other| *other != i) {
+                run(&mut s, &format!("DROP INDEX few_{other}"));
+            }
+            for condition in conditions {
+                let condition = condition.replace("'ok'", &format!("'{ok}'"));
+                let sql = format!("SELECT id, m FROM TBL WHERE {condition}");
+                let [found, scanned] = ["few", "copy"]
+                    .map(|t| outcome(&mut s, &sql.replace("TBL", t), false).unwrap());
+                assert_eq!(
+                    found, scanned,
+                    "{condition} with an index WHERE {index} after {change}"
+                );
+                used += usize::from(explain(&mut s, &sql.replace("TBL", "few")).contains("few_"));
+            }
+            run(&mut s, "ROLLBACK");
+        }
+    }
+    assert!(used > 60, "{used} plans used an index");
 }
 
 /// Something to compare a column with, often of another type.

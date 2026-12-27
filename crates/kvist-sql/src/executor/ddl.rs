@@ -2647,6 +2647,7 @@ impl Session {
             expressions: ci.expressions.clone(),
             expression_types: Vec::new(),
             where_clause: ci.where_clause.clone(),
+            finds_rows: ci.where_clause.is_some(),
             metric: ci.metric,
             text_expression: ci.method == IndexMethod::Gin
                 && ci.expressions.first().is_some_and(gives_text_vector),

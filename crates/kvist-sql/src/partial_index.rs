@@ -1,6 +1,6 @@
 //! Does a partial index list all rows that a `WHERE` clause allows?
 
-use crate::ast::{BinaryOp, Expr, IndexMethod, UnaryOp};
+use crate::ast::{BinaryOp, ColumnDef, Expr, IndexMethod, UnaryOp};
 use crate::catalog::{IndexSchema, TableSchema};
 use crate::compiled::split_and_conjuncts;
 use crate::eval::{RowEnv, eval_expr};
@@ -26,7 +26,7 @@ pub(crate) fn lists_all(
         _ => return false,
     };
     // Entries may be out of date if the condition gives another result than when they were made.
-    if has_user_call(condition) || find_mutable_call(condition).is_some() {
+    if !index.finds_rows || has_user_call(condition) || find_mutable_call(condition).is_some() {
         return false;
     }
     let table = Table { schema, alias, env };
@@ -214,8 +214,14 @@ impl Table<'_> {
     fn comparison(&self, column: &Expr, op: BinaryOp, constant: &Expr) -> Option<Comparison> {
         use DataType as T;
         let column = self.column(column)?;
-        let data_type = &self.schema.columns[column].data_type;
-        if !is_const_or_param(constant) {
+        let ColumnDef {
+            data_type,
+            type_display,
+            ..
+        } = &self.schema.columns[column];
+        // The labels of an enum are stored as text, but have another order.
+        let is_known = type_display.is_none() || matches!(op, BinaryOp::Eq | BinaryOp::Neq);
+        if !is_known || !is_const_or_param(constant) {
             return None;
         }
         let value = eval_expr(constant, self.env).ok()?;
