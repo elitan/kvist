@@ -38,6 +38,11 @@ pub(crate) struct OrderedScan {
     /// Bounds of the key column after those.
     low: BoundExpr,
     high: BoundExpr,
+    /// Conditions like `a < 5 OR a = 5 AND b < 7`, which bound that column and those after it. A
+    /// comparison of rows, `(a, b) < (5, 7)`, is one.
+    ors: Vec<Expr>,
+    /// What the table is called in `ors`.
+    alias: Option<String>,
     limit: usize,
     /// Is there an `ORDER BY`?
     pub(super) sorted: bool,
@@ -67,8 +72,12 @@ pub(super) enum Other {
 
 impl OrderedScan {
     fn is_unbounded(&self) -> bool {
+        self.eq.is_empty() && !self.has_range()
+    }
+
+    fn has_range(&self) -> bool {
         let bounds = (&self.low, &self.high);
-        self.eq.is_empty() && matches!(bounds, (BoundExpr::Unbounded, BoundExpr::Unbounded))
+        !matches!(bounds, (BoundExpr::Unbounded, BoundExpr::Unbounded)) || !self.ors.is_empty()
     }
 
     pub(crate) fn describe(&self) -> String {
@@ -164,18 +173,27 @@ impl OrderedScan {
             *out = Some((k, inclusive || !exact));
         }
         let [low, high] = bounds;
-        if low.is_some() || high.is_some() {
-            let lo = match low {
-                None => prefix,
+        if self.has_range() {
+            let mut lo = match low {
+                None => prefix.clone(),
                 Some((k, true)) => k,
                 Some((k, false)) => next_prefix(&k)?,
             };
-            let hi = match high {
+            let mut hi = match high {
                 None => nulls,
                 Some((k, true)) => next_prefix(&k)?,
                 Some((k, false)) => k,
             };
-            return Some(vec![(lo, Some(hi))]);
+            for e in &self.ors {
+                let Some((from, to)) = self.range_of(e, schema, env, &prefix, self.eq.len()) else {
+                    return Some(Vec::new());
+                };
+                (lo, hi) = (lo.max(from), hi.min(to));
+            }
+            return Some(match lo < hi {
+                true => vec![(lo, Some(hi))],
+                false => Vec::new(),
+            });
         }
         if !self.split_nulls {
             return Some(vec![(prefix, end)]);
@@ -187,6 +205,142 @@ impl OrderedScan {
         } else {
             vec![nulls, values]
         })
+    }
+
+    /// A range that has the keys of all rows that meet `condition`. `prefix` is what the keys start
+    /// with up to column `i`. `None` if no row can meet it.
+    fn range_of(
+        &self,
+        condition: &Expr,
+        schema: &TableSchema,
+        env: &RowEnv<'_>,
+        prefix: &[u8],
+        mut i: usize,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        if is_or(condition) {
+            return (alternatives(condition).into_iter())
+                .filter_map(|e| self.range_of(e, schema, env, prefix, i))
+                .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)));
+        }
+        let alias = self.alias.as_deref();
+        let (mut eq, mut range) = (Vec::new(), Vec::new());
+        collect_predicates(
+            condition,
+            schema,
+            alias,
+            &mut eq,
+            &mut range,
+            &mut Vec::new(),
+        );
+        let mut prefix = prefix.to_vec();
+        let (mut lo, mut hi) = (prefix.clone(), next_prefix(&prefix)?);
+        // What cannot be turned into keys, like an invalid value, does not bound anything here.
+        while let Some(&c) = self.key.get(i) {
+            let column = &schema.columns[c];
+            let is_this = |name: &str| name.eq_ignore_ascii_case(&column.name);
+            let equal = (eq.iter().filter(|(name, _)| is_this(name)))
+                .find_map(|(_, e)| operand(e, &column.data_type, env));
+            let Some((value, is_exact)) = equal else {
+                break;
+            };
+            if value.is_null() || !is_exact {
+                return None;
+            }
+            encode_sort_key(&[value], &mut prefix);
+            i += 1;
+            self.start_column(schema, i, &mut prefix);
+            (lo, hi) = (prefix.clone(), next_prefix(&prefix)?);
+            // [`run`] only looks for keys of older versions in the first column.
+            let is_certain = |&c: &usize| {
+                let data_type = &schema.columns[c].data_type;
+                is_sortable(data_type) && tag_with_odd_keys(data_type).is_none()
+            };
+            if !self.key.get(i).is_some_and(is_certain) {
+                return Some((lo, hi));
+            }
+        }
+        let Some(&c) = self.key.get(i) else {
+            return Some((lo, hi));
+        };
+        let column = &schema.columns[c];
+        for (_, op, e) in (range.iter()).filter(|(n, ..)| n.eq_ignore_ascii_case(&column.name)) {
+            let Some((value, is_exact)) = operand(e, &column.data_type, env) else {
+                continue;
+            };
+            if value.is_null() {
+                return None;
+            }
+            let mut key = prefix.clone();
+            encode_sort_key(&[value], &mut key);
+            let after = next_prefix(&key)?;
+            match op {
+                BinaryOp::Gt if is_exact => lo = lo.max(after),
+                BinaryOp::Gt | BinaryOp::Gte => lo = lo.max(key),
+                BinaryOp::Lt if is_exact => hi = hi.min(key),
+                _ => hi = hi.min(after),
+            }
+        }
+        let mut conjuncts = Vec::new();
+        split_and_conjuncts(condition, &mut conjuncts);
+        for or in conjuncts.into_iter().filter(|e| is_or(e)) {
+            let (from, to) = self.range_of(or, schema, env, &prefix, i)?;
+            (lo, hi) = (lo.max(from), hi.min(to));
+        }
+        (lo < hi).then_some((lo, hi))
+    }
+}
+
+fn is_or(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Binary {
+            op: BinaryOp::Or,
+            ..
+        }
+    )
+}
+
+/// What `OR` joins in `e`. There can be hundreds, so this is a loop.
+fn alternatives(e: &Expr) -> Vec<&Expr> {
+    let (mut open, mut found) = (vec![e], Vec::new());
+    while let Some(e) = open.pop() {
+        match e {
+            Expr::Binary {
+                left,
+                op: BinaryOp::Or,
+                right,
+            } => open.extend([&**left, &**right]),
+            _ => found.push(e),
+        }
+    }
+    found
+}
+
+/// Does `condition` compare the column `name` with a constant, whichever side of an `OR` is true?
+fn compares(condition: &Expr, name: &str, schema: &TableSchema, alias: Option<&str>) -> bool {
+    let of = |e: &Expr| compares(e, name, schema, alias);
+    match condition {
+        Expr::Binary {
+            op: BinaryOp::Or, ..
+        } => alternatives(condition).into_iter().all(of),
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => of(left) || of(right),
+        _ => {
+            let (mut eq, mut range) = (Vec::new(), Vec::new());
+            collect_predicates(
+                condition,
+                schema,
+                alias,
+                &mut eq,
+                &mut range,
+                &mut Vec::new(),
+            );
+            let columns = eq.iter().map(|(n, _)| n).chain(range.iter().map(|r| &r.0));
+            columns.into_iter().any(|n| n.eq_ignore_ascii_case(name))
+        }
     }
 }
 
@@ -271,6 +425,11 @@ pub(crate) fn plan_ordered_scan(
     if let Some(w) = where_clause {
         collect_predicates(w, schema, alias, &mut eq, &mut range, &mut Vec::new());
     }
+    let mut ors = Vec::new();
+    if let Some(w) = where_clause.filter(|_| !order_by.is_empty()) {
+        split_and_conjuncts(w, &mut ors);
+        ors.retain(|e| is_or(e));
+    }
 
     // The part of an index, or of the table, that the WHERE clause selects.
     let access = |index: Option<&IndexSchema>| {
@@ -298,6 +457,8 @@ pub(crate) fn plan_ordered_scan(
             eq: values,
             low,
             high,
+            ors: Vec::new(),
+            alias: alias.map(str::to_string),
             limit,
             sorted: false,
             sorted_to: 0,
@@ -349,6 +510,11 @@ pub(crate) fn plan_ordered_scan(
         let mut scan = access(index);
         if !follow_order(&mut scan, schema, alias, order_by) {
             continue;
+        }
+        if let Some(&next) = scan.key.get(scan.eq.len()) {
+            let name = &schema.columns[next].name;
+            let bounding = ors.iter().filter(|e| compares(e, name, schema, alias));
+            scan.ors = bounding.map(|e| (*e).clone()).collect();
         }
         let read_by = match base {
             Ok(_) => scan.key.len().min(scan.eq.len() + 1),
@@ -692,12 +858,8 @@ pub(super) fn run(
     let Some(max_waste) = max_waste(scan, view, schema, &env)? else {
         return Ok(None);
     };
-    let has_range = !matches!(
-        (&scan.low, &scan.high),
-        (BoundExpr::Unbounded, BoundExpr::Unbounded)
-    );
     let is_ordered = scan.sorted_to > scan.eq.len();
-    let used = scan.eq.len() + usize::from(has_range || is_ordered);
+    let used = scan.eq.len() + usize::from(scan.has_range() || is_ordered);
     if let Some((lo, _)) = ranges.first()
         && scan.has_odd_keys(view, schema, lo, 0..used)?
     {

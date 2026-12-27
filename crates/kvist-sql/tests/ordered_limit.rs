@@ -162,7 +162,7 @@ fn change(rng: &mut Rng, id: usize, odd_floats: bool) -> [String; 2] {
 fn condition(rng: &mut Rng) -> String {
     let (col, values) = COLUMNS[rng.below(COLUMNS.len())];
     let value = rng.pick(values);
-    match rng.below(10) {
+    match rng.below(13) {
         0..=2 => format!("a = {}", rng.below(4)),
         3 => format!(
             "id {} {}",
@@ -174,6 +174,33 @@ fn condition(rng: &mut Rng) -> String {
             "({col} < {value} OR ({col} = {value} AND id < {}))",
             rng.below(900)
         ),
+        10 => {
+            let op = rng.pick(&["<", "<=", ">", ">="]);
+            format!("({col}, id) {op} ({value}, {})", rng.below(900))
+        }
+        11 => {
+            let op = rng.pick(&["<", "<=", ">", ">="]);
+            let (a, id) = (rng.below(5), rng.below(900));
+            match rng.below(4) {
+                0 => format!("(a, b) {op} ({a}, {})", rng.pick(&["-1", "1.5", "NULL"])),
+                1 => format!("(a, {col}) {op} ({a}, {value})"),
+                2 => format!("({col}, a, id) {op} ({value}, {a}, {id})"),
+                _ => format!("(a, {col}, id) {op} ({a}, {value}, {id})"),
+            }
+        }
+        12 => {
+            let other = rng.pick(values);
+            let (a, id) = (rng.below(4), rng.below(900));
+            match rng.below(4) {
+                // The sides do not fit together.
+                0 => format!("({col} > {value} OR {col} = {other} AND id < {id})"),
+                1 => format!("({col} < {value} OR {col} >= {other})"),
+                2 => format!(
+                    "(a = {a} AND {col} <= {value} OR a = 2 AND ({col} = {other} OR id > {id}))"
+                ),
+                _ => format!("(a > {a} OR {id} < id)"),
+            }
+        }
         6 => rng
             .pick(&[
                 "b IS NULL",
@@ -610,6 +637,8 @@ fn every_change_of_a_result_is_noticed() {
                     );
                     track(&mut s, &sql);
                     let before = rows(&mut s, &sql);
+                    let all = format!("SELECT * FROM t {filter}");
+                    let matching = rows(&mut s, &all).len();
                     // The same query in a transaction that has to fail if it would now differ.
                     let mut tx = sess(&st);
                     run(&mut tx, "BEGIN ISOLATION LEVEL SERIALIZABLE");
@@ -627,7 +656,13 @@ fn every_change_of_a_result_is_noticed() {
                     let noticed = (events.lock().unwrap().iter())
                         .any(|e| st.reactive().match_commit(e).contains(&"live".to_string()));
                     let commit = code(&mut tx, "COMMIT");
-                    if rows(&mut s, &sql) != before {
+                    // Without an order, any rows that match are a right result.
+                    let is_right = order.is_empty() && {
+                        let now = rows(&mut s, &all);
+                        let is_full = before.len() < matching || now.len() == matching;
+                        is_full && before.iter().all(|row| now.contains(row))
+                    };
+                    if !is_right && rows(&mut s, &sql) != before {
                         changed += 1;
                         assert!(noticed, "live query {sql} missed {write}");
                         assert_eq!(commit, "40001", "{sql} missed {write}");
@@ -668,6 +703,15 @@ fn a_page_reads_about_as_many_rows_as_it_returns() {
         "SELECT * FROM posts WHERE at < '2025-01-02' ORDER BY at DESC LIMIT 20",
         "SELECT * FROM posts WHERE status = 'live' ORDER BY at DESC LIMIT 20",
         "SELECT * FROM posts WHERE author = 7 LIMIT 20",
+        // The page after some row.
+        "SELECT * FROM posts WHERE (at, id) < ('2025-01-01 05:00', 300) ORDER BY at DESC, id DESC LIMIT 20",
+        "SELECT * FROM posts WHERE (at, id) <= ('2025-01-01 05:00', 300) ORDER BY at DESC, id DESC LIMIT 20",
+        "SELECT * FROM posts WHERE (at, id) > ('2025-01-02 20:00', 2640) ORDER BY at, id LIMIT 20",
+        "SELECT * FROM posts WHERE (at, author, id) >= ('2025-01-02 20:00', 3, 1) ORDER BY at, id LIMIT 20",
+        "SELECT * FROM posts WHERE author = 7 AND (at, id) < ('2025-01-02', 9) ORDER BY at DESC, id DESC LIMIT 20",
+        "SELECT * FROM posts WHERE at < '2027-01-01' AND (at, id) < ('2025-01-01 05:00', 300) AND at < '2026-01-01' ORDER BY at DESC, id DESC LIMIT 20",
+        "SELECT * FROM posts WHERE (at < '2025-01-01 05:00' OR (at = '2025-01-01 05:00' AND id < 300)) ORDER BY at DESC, id DESC LIMIT 20",
+        "SELECT * FROM posts WHERE (300 > id AND '2025-01-01 05:00' = at OR '2025-01-01 05:00' > at) ORDER BY at DESC, id DESC LIMIT 20",
     ] {
         let sum = track(&mut s, sql);
         assert_eq!(q(&mut s, &format!("SELECT count(*) FROM ({sql}) x")), "20");
@@ -713,6 +757,95 @@ fn a_page_reads_about_as_many_rows_as_it_returns() {
     }
 }
 
+/// Rows of one import often have the same time.
+#[test]
+fn a_page_within_many_rows_that_tie_is_found_at_once() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT8 PRIMARY KEY, a INT4 NOT NULL, at TIMESTAMPTZ);
+         INSERT INTO t SELECT i, i % 2, '2025-01-01' FROM generate_series(1, 6000) i;
+         INSERT INTO t VALUES (9001, 0, '2025-01-02'), (9002, 0, '2024-12-31'), (9003, 0, NULL);
+         CREATE INDEX t_at ON t (at); CREATE INDEX t_a_at ON t (a, at)",
+    );
+    for (sql, first) in [
+        (
+            "(at, id) < ('2025-01-01', 3000) ORDER BY at DESC, id DESC",
+            2999,
+        ),
+        ("(at, id) > ('2025-01-01', 3000) ORDER BY at, id", 3001),
+        ("(at, id) >= ('2025-01-01', 3000) ORDER BY at, id", 3000),
+        (
+            "a = 1 AND (at, id) > ('2025-01-01', 3000) ORDER BY at, id",
+            3001,
+        ),
+        (
+            "(a, at, id) < (1, '2025-01-01', 3000) ORDER BY a DESC, at DESC, id DESC",
+            2999,
+        ),
+        (
+            "(a, at, id) > (0, '2025-01-01', 3000) ORDER BY a, at, id",
+            3002,
+        ),
+    ] {
+        let sql = format!("SELECT id FROM t WHERE {sql} LIMIT 20");
+        let sum = track(&mut s, &sql);
+        assert!(sum.keys <= 45, "{sql} read {} rows", sum.keys);
+        let ids = q(&mut s, &sql);
+        assert_eq!(ids.split(';').next(), Some(&*first.to_string()), "{sql}");
+        assert_eq!(ids.split(';').count(), 20, "{sql}");
+    }
+}
+
+/// Some clients send each use of a value as a parameter of its own.
+#[test]
+fn both_uses_of_a_value_can_be_parameters() {
+    let st = store();
+    let mut s = sess(&st);
+    posts(&mut s);
+    let sql = "SELECT id FROM posts WHERE at < $1 OR (at = $2 AND id < $3) \
+               ORDER BY at DESC, id DESC LIMIT 3";
+    let statement = parse_one(sql).unwrap();
+    let mut ids = |params: [Value; 3]| {
+        run(&mut s, "BEGIN READ ONLY; SET LOCAL kvist.track_reads = on");
+        let res = s.execute_stmt(&statement, &params).unwrap();
+        let sum = q(&mut s, "SELECT kvist_register_read_set('live')");
+        run(&mut s, "COMMIT");
+        let sum: RegisterSummary = serde_json::from_str(&sum).unwrap();
+        (lines(&res.rows).join(";"), sum.keys)
+    };
+    let at = |s: &str| Value::Text(s.into());
+    let (first, second) = (at("2025-01-01 05:00"), at("2025-01-01 05:01"));
+    let id = || Value::Int64(9999);
+    let (found, keys) = ids([first.clone(), first.clone(), id()]);
+    assert_eq!(found, "300;299;298");
+    assert!(keys < 10, "read {keys} rows");
+    assert_eq!(ids([first.clone(), second.clone(), id()]).0, "301;299;298");
+    assert_eq!(ids([Value::Null, first.clone(), id()]).0, "300");
+    assert_eq!(ids([first, Value::Null, id()]).0, "299;298;297");
+    assert_eq!(ids([Value::Null, second, Value::Null]).0, "");
+}
+
+/// As many as the parser takes in a debug build.
+#[test]
+fn a_long_list_of_alternatives_bounds_the_scan() {
+    let st = store();
+    let mut s = sess(&st);
+    posts(&mut s);
+    let any: Vec<String> = (1001..=1110)
+        .rev()
+        .map(|i| format!("id = {i} OR at IS NULL AND id = {i}"))
+        .collect();
+    let sql = format!(
+        "SELECT id FROM posts WHERE {} ORDER BY id LIMIT 2",
+        any.join(" OR ")
+    );
+    assert_eq!(q(&mut s, &sql), "1001;1002");
+    let sum = track(&mut s, &sql);
+    assert!(sum.keys < 10, "read {} rows", sum.keys);
+}
+
 #[test]
 fn a_row_that_enters_the_first_page_is_a_conflict() {
     let st = store();
@@ -727,6 +860,10 @@ fn a_row_that_enters_the_first_page_is_a_conflict() {
         ),
         (
             "SELECT id FROM posts WHERE status = 'live' AND at < '2026-01-01' ORDER BY at DESC LIMIT 20",
+            "ok",
+        ),
+        (
+            "SELECT id FROM posts WHERE (at, id) < ('2026-01-01', 5000) ORDER BY at DESC, id DESC LIMIT 20",
             "ok",
         ),
         // These read the whole table.
@@ -912,6 +1049,10 @@ fn explain_shows_the_scan() {
         (
             "WHERE id < 9 ORDER BY id DESC LIMIT 20",
             "IndexRangeScan on posts using PRIMARY KEY (LIMIT pushdown=20, backward)",
+        ),
+        (
+            "WHERE (at, id) < ('2025-01-02', 5) ORDER BY at DESC, id DESC LIMIT 20",
+            "IndexRangeScan on posts using posts_at (LIMIT pushdown=20, backward)",
         ),
         (
             "WHERE author = 7 ORDER BY at DESC LIMIT 20",
