@@ -1,8 +1,8 @@
 diff --git a/crates/kvist-sql/src/executor.rs b/crates/kvist-sql/src/executor.rs
-index ab8d1a641..976ed94c6 100644
+index 7e1390d34..52a6263ca 100644
 --- a/crates/kvist-sql/src/executor.rs
 +++ b/crates/kvist-sql/src/executor.rs
-@@ -95,6 +95,9 @@ mod netting_tests;
+@@ -98,6 +98,9 @@ mod netting_tests;
  mod next_table;
  mod ordered;
  mod ordered_join;
@@ -12,7 +12,7 @@ index ab8d1a641..976ed94c6 100644
  mod procedures;
  #[cfg(test)]
  mod relation_name_tests;
-@@ -1250,6 +1253,8 @@ pub struct Session {
+@@ -1255,6 +1258,8 @@ pub struct Session {
      visited_views: RefCell<HashSet<Vec<u8>>>,
      /// Views and subqueries in `FROM` run as they are written, see `derived.rs`.
      as_written: Cell<bool>,
@@ -21,7 +21,7 @@ index ab8d1a641..976ed94c6 100644
      /// Those that the running search for enums has seen. Without this, views that name each other
      /// several times would take exponential time.
      enums_of_views: RefCell<Option<enums::EnumsOfViews>>,
-@@ -1481,6 +1486,7 @@ impl Session {
+@@ -1488,6 +1493,7 @@ impl Session {
              view_depth: Cell::new(0),
              visited_views: RefCell::default(),
              as_written: Cell::new(false),
@@ -29,7 +29,7 @@ index ab8d1a641..976ed94c6 100644
              enums_of_views: RefCell::default(),
              index_use: Cell::default(),
              subqueries: RefCell::default(),
-@@ -5932,6 +5938,10 @@ impl Session {
+@@ -5975,6 +5981,10 @@ impl Session {
                  Ok((cols, rows))
              }
              SetExpr::Select(sel) => {
@@ -40,7 +40,7 @@ index ab8d1a641..976ed94c6 100644
                  if let Some(found) = self.exec_merged(sel, params, ctes, order_by, limit_hint)? {
                      return Ok(found);
                  }
-@@ -10108,7 +10118,10 @@ impl Session {
+@@ -10244,7 +10254,10 @@ impl Session {
                          let merged = self.merge(sel, order_by, &CteMap::new())?;
                          Ok(merged.map(|m| (m.sel, m.order_by)))
                      },
@@ -52,37 +52,20 @@ index ab8d1a641..976ed94c6 100644
                      depth: Cell::new(0),
                  };
                  let env = RowEnv::empty(params, &self.branch);
-@@ -10120,7 +10133,7 @@ impl Session {
+@@ -10256,7 +10269,8 @@ impl Session {
                          max_lookup_cost: u64::MAX,
                          known_rows: &[],
                      };
--                    format_explain_query(q, &tables, &planning)
-+                    format_explain_query(&self.explained_joins(q), &tables, &planning)
-                 })?
-             }
-             other => vec![format!("Execute {:?}", std::mem::discriminant(other))],
+-                    let mut lines = format_explain_query(q, &tables, &planning)?;
++                    let mut lines =
++                        format_explain_query(&self.explained_joins(q), &tables, &planning)?;
+                     if has_known.get() {
+                         lines.push("Subquery (runs first, for a key or a bound)".into());
+                     }
 diff --git a/crates/kvist-sql/src/executor/derived.rs b/crates/kvist-sql/src/executor/derived.rs
-index 0f782dc85..57600d606 100644
+index cb8828c68..d42becfb8 100644
 --- a/crates/kvist-sql/src/executor/derived.rs
 +++ b/crates/kvist-sql/src/executor/derived.rs
-@@ -25,7 +25,7 @@ const MAX_NODES: usize = 10_000;
- type Types = Vec<DataType>;
- 
- /// Finds calls that may give another result the next time, or do more than that, also in views.
--struct Purity<'a> {
-+pub(super) struct Purity<'a> {
-     session: &'a Session,
-     seen: HashSet<(String, String)>,
- }
-@@ -42,7 +42,7 @@ fn is_pure_call(call: &Expr, name: &str) -> bool {
- }
- 
- impl<'a> Purity<'a> {
--    fn new(session: &'a Session) -> Self {
-+    pub(super) fn new(session: &'a Session) -> Self {
-         Self {
-             session,
-             seen: HashSet::new(),
 @@ -107,7 +107,7 @@ impl<'a> Purity<'a> {
          }
      }
@@ -92,29 +75,11 @@ index 0f782dc85..57600d606 100644
          Ok(self.exprs(outputs(sel))? && self.rows(sel)?)
      }
  
-@@ -491,7 +491,7 @@ impl Session {
- 
-     /// May a query work whose changed form failed with `e`? Not if the statement was stopped, has to
-     /// run again as a whole, or ran out of something.
--    fn if_original_may_work(&self, e: SqlError) -> SqlResult<()> {
-+    pub(super) fn if_original_may_work(&self, e: SqlError) -> SqlResult<()> {
-         if matches!(e.sqlstate().get(..2), Some("40" | "53" | "57" | "58")) {
-             return Err(e);
-         }
-@@ -499,7 +499,7 @@ impl Session {
-     }
- 
-     /// Run a query again after a changed form of it has failed.
--    fn run_as_written<T>(&self, run: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
-+    pub(super) fn run_as_written<T>(&self, run: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
-         self.where_done.set(false);
-         let before = self.as_written.replace(true);
-         let res = run();
 diff --git a/crates/kvist-sql/src/executor/functions.rs b/crates/kvist-sql/src/executor/functions.rs
-index 8563f7da6..6fcfce477 100644
+index 2c2b6d749..fb2c7aa58 100644
 --- a/crates/kvist-sql/src/executor/functions.rs
 +++ b/crates/kvist-sql/src/executor/functions.rs
-@@ -3300,6 +3300,7 @@ impl Session {
+@@ -3317,6 +3317,7 @@ impl Session {
              retry: Cell::new(false),
              view_depth: self.view_depth.clone(),
              as_written: Cell::new(false),
@@ -1293,7 +1258,7 @@ index 000000000..33eeb6004
 +    "upper",
 +];
 diff --git a/crates/kvist-sql/src/executor/subquery.rs b/crates/kvist-sql/src/executor/subquery.rs
-index 630fccf2f..5f1dc8a01 100644
+index b3905cdb1..88bb96188 100644
 --- a/crates/kvist-sql/src/executor/subquery.rs
 +++ b/crates/kvist-sql/src/executor/subquery.rs
 @@ -2,6 +2,7 @@
@@ -1304,7 +1269,7 @@ index 630fccf2f..5f1dc8a01 100644
  use super::*;
  use crate::eval::{any_all_items, eval_any_all, eval_binary, volatile_calls};
  use crate::vectorized::{ARRAY, kinds};
-@@ -35,6 +36,7 @@ pub(super) struct Subquery {
+@@ -37,6 +38,7 @@ pub(super) struct Subquery {
      exists: Exists,
      /// `EXISTS` runs this instead, which ends at the first row.
      first_row: Option<Arc<Query>>,
@@ -1312,7 +1277,7 @@ index 630fccf2f..5f1dc8a01 100644
  }
  
  /// How to run a subquery that has no result to reuse.
-@@ -47,6 +49,7 @@ struct State {
+@@ -49,6 +51,7 @@ struct State {
      wasted: u64,
      /// See [`Exists::Runs`].
      counts_runs: bool,
@@ -1320,7 +1285,7 @@ index 630fccf2f..5f1dc8a01 100644
  }
  
  impl Subquery {
-@@ -58,6 +61,7 @@ impl Subquery {
+@@ -60,6 +63,7 @@ impl Subquery {
              scans: self.scan_next,
              wasted: self.wasted,
              counts_runs: matches!(self.exists, Exists::Runs { .. }),
@@ -1328,16 +1293,16 @@ index 630fccf2f..5f1dc8a01 100644
          };
          (state, self.result.clone())
      }
-@@ -338,6 +342,7 @@ impl Session {
-             row_lists: Default::default(),
+@@ -341,6 +345,7 @@ impl Session {
+             early_error: None,
              exists: Exists::default(),
              first_row: None,
 +            joins: Joins::default(),
          };
          let state = new.state();
          self.subqueries.borrow_mut().insert(sq.id, new);
-@@ -358,7 +363,7 @@ impl Session {
-         if state.ignores_row {
+@@ -366,7 +371,7 @@ impl Session {
+             drop(subqueries);
              // Some fast scans only run without outer rows.
              let outer = self.outer_scope.take();
 -            let res = self.exec_query_with_ctes(sq, env.params, ctes);
@@ -1345,7 +1310,7 @@ index 630fccf2f..5f1dc8a01 100644
              self.outer_scope.replace(outer);
              let qr = Arc::new(res?);
              if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
-@@ -387,7 +392,7 @@ impl Session {
+@@ -395,7 +400,7 @@ impl Session {
              table_rows: 0,
          });
          let (res, rows) = self.with_outer_row(env.outer, row, || {
@@ -1354,7 +1319,7 @@ index 630fccf2f..5f1dc8a01 100644
          });
          let index_use = self.index_use.replace(before);
          // It may never get to where it needs an outer row, for example because WHERE left out all
-@@ -507,6 +512,12 @@ impl Session {
+@@ -530,6 +535,12 @@ impl Session {
          Some(Arc::clone(query))
      }
  
