@@ -49,7 +49,7 @@ setup:
 # Print the guide of the northstack version in Cargo.toml.
 guide:
     @cargo fetch --quiet --locked
-    @cat "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/northstack-$(sed -n 's/^northstack = "=\(.*\)"/\1/p' Cargo.toml)/GUIDE.md
+    @cat "$(ls "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/northstack-$(sed -n 's/^northstack = "=\(.*\)"/\1/p' Cargo.toml)/GUIDE.md | head -n 1)"
 
 # Scaffold a new feature module.
 new-feature name:

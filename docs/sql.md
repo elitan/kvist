@@ -34,14 +34,15 @@ CI runs these against a real `kvistdb`, in [`packages/orm-compat`](../packages/o
 
 ## Not supported
 
-Our tests check that each of these is still an error:
+PostgreSQL accepts these and Kvist does not. Our tests check that each is still an error. The list is not complete, as many less common functions and options are missing too.
 
 ```sql
 -- Objects
 CREATE TABLE copy AS SELECT * FROM users;
-SELECT * INTO copy FROM users;
+SELECT * INTO copy_2 FROM users;
 CREATE TEMP TABLE draft (id INT);
 CREATE TABLE admins () INHERITS (users);
+CREATE TABLE members (LIKE users);
 CREATE TABLE events (id INT) PARTITION BY RANGE (id);
 CREATE MATERIALIZED VIEW names AS SELECT name FROM users;
 CREATE DOMAIN email AS TEXT;
@@ -57,18 +58,18 @@ ALTER TABLE users ENABLE ROW LEVEL SECURITY;
 -- Statements. Prepared statements and cursors of drivers work, as they use the protocol
 DO 'BEGIN END';
 PREPARE one AS SELECT 1;
-DECLARE c CURSOR FOR SELECT 1;
-PREPARE TRANSACTION 'one';
+DECLARE c CURSOR WITH HOLD FOR SELECT 1;
 MERGE INTO users USING users AS u ON users.id = u.id WHEN MATCHED THEN DELETE;
 COPY users TO STDOUT WITH (FORMAT binary);
 COPY users FROM STDIN WITH (ON_ERROR ignore);
 COPY users FROM STDIN WHERE id > 1;
-COPY users FROM '/tmp/users.csv';
+COPY users TO '/tmp/users.csv';
 
 -- Queries
 SELECT * FROM users NATURAL JOIN users AS u;
 SELECT * FROM users TABLESAMPLE SYSTEM (10);
 SELECT * FROM users WHERE name SIMILAR TO 'a%';
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY id) FROM users;
 SELECT name, count(*) FROM users GROUP BY ROLLUP (name);
 SELECT name, count(*) FROM users GROUP BY CUBE (name);
 SELECT name, count(*) FROM users GROUP BY GROUPING SETS ((name), ());
@@ -79,29 +80,30 @@ CREATE TABLE flags (flag BIT(8));
 CREATE TABLE stays (days DATERANGE);
 CREATE TABLE pages (page XML);
 CREATE TABLE dots (dot POINT);
-CREATE TABLE rooms (id INT, EXCLUDE USING gist (id WITH =));
+CREATE TABLE rooms (id INT, EXCLUDE USING btree (id WITH =));
 CREATE TABLE sums (a INT, b INT GENERATED ALWAYS AS (a * 2) VIRTUAL);
 INSERT INTO users VALUES (1, 'a') ON CONFLICT (lower(name)) DO NOTHING;
 CREATE INDEX users_hash ON users USING hash (name);
-CREATE INDEX users_gist ON users USING gist (name);
+CREATE INDEX users_spgist ON users USING spgist (name);
 CREATE CONSTRAINT TRIGGER t AFTER INSERT ON users FOR EACH ROW EXECUTE FUNCTION f();
-CREATE EVENT TRIGGER t ON ddl_command_end EXECUTE FUNCTION f();
 ALTER TABLE users DISABLE TRIGGER ALL;
 
 -- Functions
 SELECT to_char(now(), 'YYYY');
+SELECT to_date('2026', 'YYYY');
 SELECT age(now());
 SELECT pg_sleep(1);
 SELECT ts_headline('one two', to_tsquery('one'));
 SELECT to_tsvector('german', 'Haus');
-SELECT crypt('a', 'b');
+SELECT crypt('a', gen_salt('bf'));
 SELECT uuid_generate_v1();
 SELECT ST_MakePoint(1, 2, 3);
 SELECT ST_Buffer('POINT(1 2)'::geometry, 1);
 SELECT regexp_replace('aa', '(a)\1', 'b');
+SELECT 'ab' ~ 'a(?=b)';
 ```
 
-Functions and extensions in C and logical replication slots are not planned.
+Event triggers, two-phase commit (`PREPARE TRANSACTION`), logical replication slots, and functions and extensions in C are missing as well.
 
 ## Differences from PostgreSQL
 
@@ -109,7 +111,7 @@ Functions and extensions in C and logical replication slots are not planned.
 
 - `GRANT` and `REVOKE` are accepted but do nothing.
 - Deferred foreign keys are checked at the end of each statement, not at commit. Deferred `UNIQUE` and `PRIMARY KEY` constraints are checked at commit or `SET CONSTRAINTS ... IMMEDIATE`.
-- `JSON` columns are stored like `JSONB`.
+- `JSON` columns are stored like `JSONB`, and `CHAR(n)` like `VARCHAR(n)`: it is not padded, and spaces at the end count.
 - Times always keep microseconds: the precision in `TIME(0)` or `TIMESTAMP(3)` is ignored.
 - Views are read-only without an `INSTEAD OF` trigger, also simple ones that PostgreSQL can update.
 - `FOR SHARE` locks rows as strictly as `FOR UPDATE`.
@@ -279,6 +281,7 @@ EXECUTE FUNCTION touch();
 | `pgcrypto` | `digest`, `gen_random_bytes` and `gen_random_uuid` |
 | `rum` | Indexes on `TSVECTOR` columns, for `@@`. They are the same as `gin` indexes |
 | `uuid-ossp` | `uuid_generate_v4` |
+| `plpgsql` | The language of [functions](#functions) and triggers. Always installed |
 | `postgis` | [`GEOMETRY` and `GEOGRAPHY`](#geometry-and-geography) in two dimensions, with the most common functions |
 
 An index with a trigram class speeds up `LIKE`, `ILIKE`, `%`, `<%` and `<<%`:

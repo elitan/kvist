@@ -217,6 +217,8 @@ done
 [ "$status" = done ] || echo "check the branch: $(jq -r '.error // .message' <<<"$out")"
 ```
 
+`backups.create` can answer `running` too. Then `backups.list` shows when the backup is ready.
+
 Ask with `backups.getRestore`, which never starts a restore. Calling `backups.recoverFromBackup` again after the end restores the backup once more. The result is kept for an hour, but not across a restart of the server. After that the answer is `unknown restore`: look at the branch before you start again.
 
 A backup can't be deleted while it is restored. If the server stops before the end, the branch usually keeps its old data, and a new branch is not there.

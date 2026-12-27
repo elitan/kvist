@@ -405,6 +405,7 @@ async fn known_gaps_are_still_gaps() {
     let db = connect(&srv.branch(&["url", "main"])).await.unwrap();
     db.batch_execute(
         "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
+         CREATE UNIQUE INDEX ON users (lower(name));
          CREATE FUNCTION f() RETURNS TRIGGER LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
     )
     .await
@@ -417,10 +418,11 @@ async fn known_gaps_are_still_gaps() {
     for sql in gaps {
         match db.simple_query(&sql).await {
             Ok(_) => unexpected.push(format!("`{sql}` works now")),
-            // Refused by the server because of the feature, not because the example is wrong.
+            // Unknown syntax, functions and types, or refused by name. Any other error means that
+            // the example is wrong.
             Err(e) => match e.as_db_error().map(|e| e.code().code()) {
-                Some("42P01" | "42703") | None => unexpected.push(format!("`{sql}`: {e:?}")),
-                Some(_) => {}
+                Some("0A000" | "42601" | "42704" | "42883") => {}
+                _ => unexpected.push(format!("`{sql}`: {e:?}")),
             },
         }
     }
