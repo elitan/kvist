@@ -51,10 +51,22 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-bun-1.5.0-
 
-      - name: Setup just, sqlx-cli & actionlint
+      - name: Setup just & sqlx-cli
         uses: taiki-e/install-action@v2
         with:
-          tool: just,sqlx-cli,actionlint
+          tool: just,sqlx-cli
+
+      - name: Setup actionlint
+        run: |
+          set -euo pipefail
+          url="https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
+          sha="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "$url" -o "$tmp/actionlint.tar.gz"
+          printf '%s  %s\n' "$sha" "$tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/actionlint.tar.gz" -C "$tmp" actionlint
+          sudo install -m 0755 "$tmp/actionlint" /usr/local/bin/actionlint
 
       - name: Install web dependencies
         run: cd web && bun install --frozen-lockfile
