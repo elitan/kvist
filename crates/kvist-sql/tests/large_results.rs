@@ -7,7 +7,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use common::{run, sess, store};
 use kvist_sql::ast::Statement;
-use kvist_sql::{ColumnInfo, PART_BYTES, RowStream, Session, SqlResult, Value, parse_one};
+use kvist_sql::{
+    ColumnInfo, DataType, PART_BYTES, RowStream, Session, SqlResult, Value, parse_one,
+};
 use rand::rngs::StdRng;
 use rand::seq::IndexedRandom;
 use rand::{Rng, SeedableRng};
@@ -22,8 +24,15 @@ fn alone(part_bytes: usize) -> MutexGuard<'static, ()> {
 
 type Result = SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)>;
 
+/// The types of the parameters, as the server finds them for a client that tells none.
+fn types_of(s: &Session, stmt: &Statement, params: &[Value]) -> Vec<Option<DataType>> {
+    let none = vec![None; params.len()];
+    s.parameter_types(stmt, &none).unwrap_or(none)
+}
+
 fn at_once(s: &mut Session, stmt: &Statement, params: &[Value]) -> Result {
-    let res = s.execute_typed(stmt, params, vec![None; params.len()])?;
+    let types = types_of(s, stmt, params);
+    let res = s.execute_typed(stmt, params, types)?;
     Ok((res.columns, res.rows))
 }
 
@@ -45,7 +54,7 @@ fn in_parts(s: &mut Session, stmt: &Statement, params: &[Value]) -> (Result, boo
 
 /// The same for any query, as if `can_stream` had allowed it.
 fn offered(s: &mut Session, stmt: &Statement, params: &[Value]) -> (Result, bool) {
-    let types = vec![None; params.len()];
+    let types = types_of(s, stmt, params);
     let (first, rest) = match s.execute_in_parts(stmt, params, types, |_| Ok(())) {
         Ok(res) => res,
         Err(e) => return (Err(e), false),
@@ -89,6 +98,11 @@ fn expression(rng: &mut StdRng, depth: usize) -> String {
         "3000000000",
         "current_date",
         "$1",
+        "CASE WHEN n > 4 THEN '7' END",
+        "coalesce(NULL, '{}')",
+        "v::bytea",
+        "'{1,2}'::int[]",
+        "interval '1 day'",
     ];
     if depth == 0 {
         return match rng.random_bool(0.8) {
@@ -448,7 +462,20 @@ fn expressions_have_the_type_that_was_told() {
     let commit = st.branch_head("main").unwrap().0;
     run(&mut s, &format!("SET kvist.as_of_commit = {commit}"));
 
-    // `#` is a column of any type, and `@` another one.
+    // Not columns, but arguments of a type that is only known after a cast, or not at all.
+    let mut inputs: Vec<_> = (types.iter().enumerate())
+        .map(|(i, t)| (format!("c{i}"), *t))
+        .collect();
+    let texts = "CASE id WHEN 1 THEN '1 day' WHEN 2 THEN '-3 hours' WHEN 3 THEN '7' END";
+    inputs.extend([
+        (format!("({texts})::interval"), "interval"),
+        (format!("({texts})"), "unknown"),
+        ("coalesce(NULL, NULL, '7')".into(), "unknown"),
+        ("(c7::bytea)".into(), "bytea"),
+        ("(('{' || id || '}')::int[])".into(), "int[]"),
+    ]);
+
+    // `#` is one of the inputs, and `@` another one.
     let mut forms: Vec<String> = [
         "-#",
         "NOT #",
@@ -565,14 +592,11 @@ fn expressions_have_the_type_that_was_told() {
 
     let (mut parted, mut wrong) = (0, Vec::new());
     for form in &forms {
-        let others = if form.contains('@') { types.len() } else { 1 };
-        for a in 0..if form.contains('#') { types.len() } else { 1 } {
-            for b in 0..others {
-                let expression = (form
-                    .replace("#>", "!>")
-                    .replace('#', &format!("c{a}"))
-                    .replace("!>", "#>"))
-                .replace('@', &format!("c{b}"));
+        let count = |what| if form.contains(what) { inputs.len() } else { 1 };
+        for (a, a_type) in &inputs[..count('#')] {
+            for (b, b_type) in &inputs[..count('@')] {
+                let expression =
+                    (form.replace("#>", "!>").replace('#', a).replace("!>", "#>")).replace('@', b);
                 // If one row fails, look at the others alone.
                 for rows in ["true", "id < 2", "id IN (0, 2)", "id IN (0, 3)"] {
                     let sql = format!("SELECT {expression}, id FROM t WHERE {rows}");
@@ -584,9 +608,8 @@ fn expressions_have_the_type_that_was_told() {
                         Err(e) => format!("{} {e}", e.sqlstate()),
                     };
                     if show(&got) != show(&want) {
-                        let (a, b) = (types[a], types[b]);
                         wrong.push(format!(
-                            "{sql} ({a}, {b}): {} not {}",
+                            "{sql} ({a_type}, {b_type}): {} not {}",
                             show(&got),
                             show(&want)
                         ));
@@ -752,6 +775,81 @@ fn queries_inside_of_writes_read_all_of_their_rows() {
     assert!(failed.is_empty(), "{failed:?}");
     for (got, want) in run_all(1).iter().zip(&want) {
         assert_eq!(got, want);
+    }
+}
+
+/// The strings are not next to the columns whose type they would need, and come after the first part.
+#[test]
+fn late_strings_do_not_change_the_type() {
+    let _alone = alone(1);
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT, v TEXT, j JSONB);
+         INSERT INTO t SELECT i, i, nullif('x' || i, 'x1'), '{}' FROM generate_series(1, 5) i",
+    );
+    let mut wrong = Vec::new();
+    let late = "CASE WHEN id > 3 THEN '7' END";
+    for (expression, want_parts) in [
+        (
+            "CASE WHEN id < 4 THEN n ELSE coalesce(NULL, '7') END",
+            false,
+        ),
+        ("coalesce(CASE WHEN id < 4 THEN n END, #)", false),
+        ("nullif(#, n)", false),
+        ("greatest(n, #)", false),
+        ("least(n, #)", false),
+        ("coalesce(CASE WHEN id < 4 THEN j END, #)", false),
+        ("substring(CASE WHEN id > 3 THEN v END::bytea, 'x')", false),
+        ("substring(v::bytea, 'x')", false),
+        ("v::bytea || #", false),
+        // These are texts anyway.
+        ("v || #", true),
+        ("coalesce(v, #)", true),
+        ("CASE WHEN n > 2 THEN v ELSE # END", true),
+        ("#::int", true),
+        ("'2026-01-01'::timestamp + n * interval '1 day'", true),
+        ("CASE WHEN id < 4 THEN n ELSE '7' END", true),
+        ("n + $1", true),
+        ("coalesce(n, $1)", true),
+    ] {
+        let sql = format!(
+            "SELECT id, {} FROM t",
+            expression.replace('#', &format!("({late})"))
+        );
+        let params: &[Value] = match sql.contains('$') {
+            true => &[Value::Int64(1)],
+            false => &[],
+        };
+        let stmt = parse_one(&sql).unwrap();
+        let want = at_once(&mut s, &stmt, params);
+        let (got, is_parted) = in_parts(&mut s, &stmt, params);
+        let (got, want) = (text(&got), text(&want));
+        if got != want || is_parted != want_parts {
+            wrong.push(format!("{sql}: {got} not {want}, in parts: {is_parted}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn the_clock_stands_still() {
+    let _alone = alone(1);
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY);
+         INSERT INTO t SELECT i FROM generate_series(1, 50) i",
+    );
+    let stmt = parse_one("SELECT now() FROM t").unwrap();
+    for start in ["SELECT 1", "BEGIN"] {
+        run(&mut s, start);
+        let (res, is_parted) = in_parts(&mut s, &stmt, &[]);
+        let rows = res.unwrap().1;
+        assert!(is_parted && rows.len() == 50, "{start}");
+        assert!(rows.iter().all(|r| *r == rows[0]), "{start}: {rows:?}");
     }
 }
 

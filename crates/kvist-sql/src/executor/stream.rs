@@ -12,6 +12,7 @@ use super::describe::{columns_of, settle_types};
 use super::ordered::{has_odd_keys, is_float, is_sortable, tag_with_odd_keys};
 use super::select::star_columns;
 use super::*;
+use crate::eval::effective_now_us;
 use crate::typing::TypeEnv;
 
 /// About how many bytes of stored rows make up one part. Only tests change it.
@@ -326,6 +327,28 @@ fn is_pure_function(name: &str) -> bool {
             | "trunc"
             | "upper"
     )
+}
+
+/// Do all parts of `expr` have a type that is known now? Strings only get the type of what they stand
+/// next to if they stand there alone, not inside of a `CASE` for example. That is fine if a text is
+/// what comes out. Casts may only add types that a test runs with all functions, see [`is_plain_type`].
+fn has_known_types(expr: &Expr, env: &TypeEnv<'_>) -> bool {
+    let takes_text = matches!(expr, Expr::Cast { .. })
+        || is_untyped_text(expr)
+        || static_type(expr, env) == Some(DataType::Text);
+    let is_known = |e: &Expr| match e {
+        Expr::Literal(_) => true,
+        Expr::Cast { data_type, .. } => {
+            is_plain_type(data_type) || *data_type == DataType::Interval
+        }
+        e if is_untyped_text(e) => takes_text,
+        e => static_type(e, env).is_some(),
+    };
+    let mut known = true;
+    for_each_child(expr, &mut |e| {
+        known = known && is_known(e) && has_known_types(e, env)
+    });
+    known
 }
 
 /// These also take arguments that they are not made for, and then return another type than told.
@@ -688,7 +711,8 @@ impl Session {
             limit: None,
             params: scan.params.to_vec(),
             branch: self.branch.clone(),
-            now_us: self.now_us(),
+            // The clock of the statement, also outside of a transaction.
+            now_us: effective_now_us(),
             trgm_limits: trgm::Limits::from_settings(|n| self.setting(n)),
         });
         if offer.taken.set(stream).is_err() {
@@ -737,7 +761,7 @@ impl Session {
                             let is_certain = has_certain_type(expr)
                                 && has_plain_inputs(expr, names, types)
                                 && self.with_types(names, types, &ctes, |env| {
-                                    has_fitting_arguments(expr, env)
+                                    has_known_types(expr, env) && has_fitting_arguments(expr, env)
                                 });
                             if !is_certain {
                                 return Ok(None);
