@@ -497,6 +497,10 @@ impl<'a> RowColumnsView<'a> {
 }
 
 impl KvView for RowColumnsView<'_> {
+    fn kv_will_get(&self, keys: &[&[u8]]) -> usize {
+        self.inner.kv_will_get(keys)
+    }
+
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
         if key.starts_with(&self.rows) {
             self.inner.kv_get_columns(key, &self.columns)

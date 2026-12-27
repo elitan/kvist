@@ -1025,6 +1025,36 @@ fn btree_visit_range<E>(
     }
 }
 
+/// Ask the disk for the leaves with `keys`. The first one is the next that is read, so this may wait
+/// for its pages. Returns how many leaves are not in the cache.
+pub fn btree_will_get(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+    keys: &[&[u8]],
+) -> Result<usize> {
+    let mut leaves = Vec::with_capacity(keys.len());
+    let mut leaf_height = None;
+    for key in keys {
+        let mut pid = root;
+        let mut height = 0;
+        while pid != 0 && leaf_height != Some(height) {
+            check_depth(pid, height)?;
+            let child = cache.with_page(io, pid, |page| {
+                (page.kind() == PageKind::Internal).then(|| page.internal_find_child(key).1)
+            })?;
+            let Some(child) = child else {
+                leaf_height.get_or_insert(height);
+                break;
+            };
+            pid = child;
+            height += 1;
+        }
+        leaves.push(pid);
+    }
+    Ok(cache.will_read(io, leaves))
+}
+
 /// Lock-free parallel-safe point lookup in a CoW B+Tree rooted at `root`.
 pub fn btree_get(
     io: &dyn StorageIo,

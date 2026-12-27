@@ -25,6 +25,7 @@ mod locks;
 mod memory;
 pub mod page;
 pub mod reactive;
+mod read_ahead;
 pub mod store;
 pub mod superblock;
 mod table_locks;
@@ -45,6 +46,7 @@ pub use io::{
 pub use locks::{AdvisoryKey, LOCK_POLL, RowLockFuture, RowLockGuard};
 pub use page::{PAGE_SIZE, PageId};
 pub use reactive::{CommitEvent, KeyRange, ReactiveRegistry, ReadSet, RegisterSummary};
+pub use read_ahead::ReadAhead;
 pub use store::{
     CheckpointReader, DATABASE_KEY_PREFIX, KvistStore, MergeReport, OnlineCheckpoint, PageAudit,
     ReadSnapshot, SEQUENCE_KEY_PREFIX, SequenceState, StoreConfig, StoreStats, VacuumReport,

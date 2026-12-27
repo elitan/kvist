@@ -1331,6 +1331,10 @@ pub fn row_key_table_id(key: &[u8]) -> Option<u32> {
 /// Abstract read/write overlay so both autocommit and explicit MVCC transactions share one code path.
 pub trait KvView {
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>>;
+    /// See [`ReadSnapshot::will_get`]. This is never a tracked read.
+    fn kv_will_get(&self, _keys: &[&[u8]]) -> usize {
+        0
+    }
     fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>>;
     fn kv_range(
         &self,
@@ -1405,6 +1409,10 @@ pub trait KvView {
 }
 
 impl KvView for ReadSnapshot {
+    fn kv_will_get(&self, keys: &[&[u8]]) -> usize {
+        self.will_get(keys)
+    }
+
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
         Ok(self.get(key)?)
     }
@@ -1516,6 +1524,15 @@ impl<'a, V: KvView + ?Sized> DbScopedView<'a, V> {
 }
 
 impl<V: KvView + ?Sized> KvView for DbScopedView<'_, V> {
+    fn kv_will_get(&self, keys: &[&[u8]]) -> usize {
+        if self.prefix.is_empty() {
+            return self.inner.kv_will_get(keys);
+        }
+        let keys: Vec<_> = keys.iter().map(|key| self.scope_key(key)).collect();
+        let keys: Vec<_> = keys.iter().map(Vec::as_slice).collect();
+        self.inner.kv_will_get(&keys)
+    }
+
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
         if self.prefix.is_empty() {
             self.inner.kv_get(key)

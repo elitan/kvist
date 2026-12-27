@@ -9,8 +9,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use kvist_store::btree::sample_positions;
 use kvist_store::{
-    AdvisoryKey, CatalogVersion, CommitId, DiffEntry, KeyRange, KvOp, KvistStore, ReadSet,
-    ReadSnapshot, Shorten, StoreError, ValueReader, WalSyncFuture, WriteBatch, next_prefix,
+    AdvisoryKey, CatalogVersion, CommitId, DiffEntry, KeyRange, KvOp, KvistStore, ReadAhead,
+    ReadSet, ReadSnapshot, Shorten, StoreError, ValueReader, WalSyncFuture, WriteBatch,
+    next_prefix,
 };
 
 use crate::ast::*;
@@ -806,6 +807,10 @@ struct TxView<'a> {
 }
 
 impl KvView for TxView<'_> {
+    fn kv_will_get(&self, keys: &[&[u8]]) -> usize {
+        self.tx.snapshot.kv_will_get(keys)
+    }
+
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
         self.tx.record_key(key);
         if let Some(docs) = fts_docs_of_totals(key) {
@@ -932,6 +937,10 @@ struct TrackingSnapshotView<'a> {
 }
 
 impl KvView for TrackingSnapshotView<'_> {
+    fn kv_will_get(&self, keys: &[&[u8]]) -> usize {
+        self.snap.kv_will_get(keys)
+    }
+
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
         if let Some(rs) = self.read_set.borrow_mut().as_mut() {
             rs.record_key(key.to_vec());
@@ -1064,6 +1073,10 @@ impl<'a> OverlayView<'a> {
 }
 
 impl KvView for OverlayView<'_> {
+    fn kv_will_get(&self, keys: &[&[u8]]) -> usize {
+        self.base.kv_will_get(keys)
+    }
+
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
         if let Some(v) = self.pending.get(key) {
             return Ok(v.clone());
@@ -1134,6 +1147,10 @@ impl BaseView<'_> {
 }
 
 impl KvView for BaseView<'_> {
+    fn kv_will_get(&self, keys: &[&[u8]]) -> usize {
+        self.scoped().kv_will_get(keys)
+    }
+
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
         self.scoped().kv_get(key)
     }
@@ -10393,15 +10410,32 @@ fn read_entries(
         left_over.insert(index_entry_row_key(entry, columns)?.to_vec());
     }
     let mut seen = HashSet::new();
-    let mut out = Vec::with_capacity(hits.len());
+    let mut row_keys = Vec::with_capacity(hits.len());
     for (entry, _) in hits.into_iter().chain(odd) {
         interrupt.tick()?;
         let rk = index_entry_row_key(&entry, columns)?.to_vec();
-        if left_over.contains(&rk) && !seen.insert(rk.clone()) {
-            continue;
+        if !left_over.contains(&rk) || seen.insert(rk.clone()) {
+            row_keys.push(rk);
         }
-        if let Some(raw) = view.kv_get(&rk)? {
-            out.push((rk, rows.decode(&raw)?));
+    }
+    read_rows(view, rows, row_keys, interrupt)
+}
+
+/// The rows with these keys that exist.
+fn read_rows(
+    view: &dyn KvView,
+    rows: &RowDecoder,
+    mut row_keys: Vec<Vec<u8>>,
+    interrupt: &Interrupt,
+) -> SqlResult<Vec<(Vec<u8>, Vec<Value>)>> {
+    let mut out = Vec::with_capacity(row_keys.len());
+    let mut ahead = ReadAhead::default();
+    for i in 0..row_keys.len() {
+        interrupt.tick()?;
+        let next = &row_keys[i..];
+        ahead.step(next.len(), |n| &next[n], |keys| view.kv_will_get(keys));
+        if let Some(raw) = view.kv_get(&row_keys[i])? {
+            out.push((std::mem::take(&mut row_keys[i]), rows.decode(&raw)?));
         }
     }
     Ok(out)
@@ -10504,25 +10538,30 @@ fn run_table_scan(
                 .collect()
         }
         ScanPlan::KeyLookup(lookup) => {
-            let mut out = Vec::new();
             let mut odd = OddKeys::default();
             let Some((_, index_id)) = lookup.index else {
+                let mut out = Vec::new();
                 let mut odd_rows = HashSet::new();
-                for key in lookup.keys {
+                let mut ahead = ReadAhead::default();
+                let mut keys = lookup.keys;
+                for i in 0..keys.len() {
                     interrupt.tick()?;
-                    for (rk, rv) in odd.next_to(view, &key, ROW_PREFIX_LEN)? {
+                    let next = &keys[i..];
+                    ahead.step(next.len(), |n| &next[n], |keys| view.kv_will_get(keys));
+                    let key = &keys[i];
+                    for (rk, rv) in odd.next_to(view, key, ROW_PREFIX_LEN)? {
                         interrupt.tick()?;
                         if odd_rows.insert(rk.clone()) {
                             out.push((rk, rows.decode(&rv)?));
                         }
                     }
                     if !lookup.whole_row_key {
-                        for (rk, rv) in view.kv_scan_prefix(&key)? {
+                        for (rk, rv) in view.kv_scan_prefix(key)? {
                             interrupt.tick()?;
                             out.push((rk, rows.decode(&rv)?));
                         }
-                    } else if let Some(rv) = view.kv_get(&key)? {
-                        out.push((key, rows.decode(&rv)?));
+                    } else if let Some(rv) = view.kv_get(key)? {
+                        out.push((std::mem::take(&mut keys[i]), rows.decode(&rv)?));
                     }
                 }
                 return Ok(out);
@@ -10538,13 +10577,7 @@ fn run_table_scan(
                     row_keys.insert(index_entry_row_key(&entry, width)?.to_vec());
                 }
             }
-            for rk in row_keys {
-                interrupt.tick()?;
-                if let Some(rv) = view.kv_get(&rk)? {
-                    out.push((rk, rows.decode(&rv)?));
-                }
-            }
-            Ok(out)
+            read_rows(view, &rows, row_keys.into_iter().collect(), interrupt)
         }
         ScanPlan::GinJsonbScan {
             index_id,

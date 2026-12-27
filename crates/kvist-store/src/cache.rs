@@ -10,6 +10,7 @@ use crate::error::Result;
 use crate::io::StorageIo;
 use crate::memory;
 use crate::page::{Hash128, PAGE_SIZE, Page, PageId, PageKind};
+use crate::read_ahead::timed;
 
 const NUM_SHARDS: usize = 64;
 const TLS_SLOTS: usize = 64;
@@ -779,10 +780,22 @@ impl PageCache {
         Ok(page)
     }
 
+    /// Ask the disk for those of `pages` that are not here. Returns how many that are.
+    pub(crate) fn will_read(&self, io: &dyn StorageIo, mut pages: Vec<PageId>) -> usize {
+        pages.sort_unstable();
+        pages.dedup();
+        pages.retain(|p| !self.shard(*p).read().pages.contains_key(p));
+        for run in pages.chunk_by(|a, b| a + 1 == *b) {
+            let size = PAGE_SIZE as u64;
+            io.will_read(run[0] * size, run.len() as u64 * size);
+        }
+        pages.len()
+    }
+
     fn read(io: &dyn StorageIo, page_id: PageId) -> Result<Arc<Page>> {
         let mut buf = [0u8; PAGE_SIZE];
         let offset = page_id * PAGE_SIZE as u64;
-        let n = io.read_at(offset, &mut buf)?;
+        let n = timed(|| io.read_at(offset, &mut buf))?;
         if n < PAGE_SIZE {
             return Err(crate::error::StoreError::CorruptPage {
                 page_id,

@@ -17,7 +17,7 @@ use crate::btree::{
     btree_estimate_range, btree_flatten_if_high, btree_for_each_difference, btree_for_each_range,
     btree_for_each_range_rev, btree_get, btree_get_with, btree_is_short_scan, btree_put,
     btree_range_limit, btree_range_rev_limit, btree_rough_range_size, btree_split_keys,
-    btree_three_way_merge, btree_verify, collect_reachable_pages, read_meta_blob,
+    btree_three_way_merge, btree_verify, btree_will_get, collect_reachable_pages, read_meta_blob,
 };
 use crate::cache::{CacheBudget, FxHashMap, PageCache};
 use crate::checkpoint::{ChainStart, Checkpointer, MetaWriter};
@@ -1706,6 +1706,17 @@ impl ReadSnapshot {
             key,
             None,
         )
+    }
+
+    /// A hint that `keys` are read next, the first one now. For [`ReadAhead`](crate::ReadAhead).
+    /// Returns how many pages the disk was asked for.
+    pub fn will_get(&self, keys: &[&[u8]]) -> usize {
+        let (io, cache) = (&*self.shared.data_io, &self.shared.cache);
+        if self.root_page == 0 || !io.reads_ahead() {
+            return 0;
+        }
+        // Reading the keys tells what is wrong.
+        btree_will_get(io, cache, self.root_page, keys).unwrap_or(0)
     }
 
     /// Like [`Self::get`], for a reader that does not need the whole value.

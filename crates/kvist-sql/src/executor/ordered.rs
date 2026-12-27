@@ -1059,6 +1059,7 @@ pub(super) struct IndexWalk {
     ranges: VecDeque<(Range, bool)>,
     /// Row keys that were found.
     rows: VecDeque<Vec<u8>>,
+    ahead: ReadAhead,
     /// The other plan reads the rows in another order, maybe that of the table.
     replaces_order: bool,
 }
@@ -1141,6 +1142,7 @@ pub(super) fn plan_index_walk(
         db_prefix: db_prefix.to_vec(),
         ranges: ranges.into_iter().map(|range| (range, desc)).collect(),
         rows: VecDeque::new(),
+        ahead: ReadAhead::default(),
     }))
 }
 
@@ -1215,6 +1217,8 @@ impl IndexWalk {
             interrupt.check()?;
             self.read(snapshot, range, desc)?;
         }
+        let (rows, ahead) = (&self.rows, &mut self.ahead);
+        ahead.step(rows.len(), |n| &rows[n], |keys| snapshot.will_get(keys));
         Ok(self.rows.pop_front())
     }
 

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -32,6 +32,12 @@ pub trait StorageIo: Send + Sync {
     fn preallocate(&self, _len: u64) -> Result<()> {
         Ok(())
     }
+    /// Is [`Self::will_read`] of any use?
+    fn reads_ahead(&self) -> bool {
+        false
+    }
+    /// Optional hint that this part is read soon. It must not wait for the disk.
+    fn will_read(&self, _offset: u64, _len: u64) {}
 }
 
 /// Abstract wall clock so commit timestamps are deterministic under DST.
@@ -75,9 +81,18 @@ impl Clock for SimClock {
 /// Real OS file I/O using positional `pread`/`pwrite` (`FileExt` on Unix).
 pub struct OsFileIo {
     file: File,
+    /// Does the system take hints about what is read next? Until one fails.
+    reads_ahead: AtomicBool,
 }
 
 impl OsFileIo {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            reads_ahead: AtomicBool::new(cfg!(any(target_os = "linux", target_os = "macos"))),
+        }
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         if let Some(parent) = path.as_ref().parent()
             && !parent.as_os_str().is_empty()
@@ -85,12 +100,12 @@ impl OsFileIo {
             std::fs::create_dir_all(parent)?;
         }
         let file = private_file(path.as_ref())?;
-        Ok(Self { file })
+        Ok(Self::new(file))
     }
 
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
         let file = OpenOptions::new().read(true).open(path.as_ref())?;
-        Ok(Self { file })
+        Ok(Self::new(file))
     }
 }
 
@@ -215,6 +230,36 @@ impl StorageIo for OsFileIo {
     fn truncate(&self, len: u64) -> Result<()> {
         self.file.set_len(len)?;
         Ok(())
+    }
+
+    fn reads_ahead(&self) -> bool {
+        self.reads_ahead.load(Ordering::Relaxed)
+    }
+
+    fn will_read(&self, offset: u64, len: u64) {
+        use std::os::unix::io::AsRawFd;
+        let fd = self.file.as_raw_fd();
+        #[cfg(target_os = "linux")]
+        let failed = {
+            let (offset, len) = (offset as libc::off_t, len as libc::off_t);
+            unsafe { libc::posix_fadvise(fd, offset, len, libc::POSIX_FADV_WILLNEED) != 0 }
+        };
+        #[cfg(target_os = "macos")]
+        let failed = {
+            let part = libc::radvisory {
+                ra_offset: offset as libc::off_t,
+                ra_count: len as libc::c_int,
+            };
+            unsafe { libc::fcntl(fd, libc::F_RDADVISE, &part) == -1 }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let failed = {
+            let _ = (fd, offset, len);
+            true
+        };
+        if failed {
+            self.reads_ahead.store(false, Ordering::Relaxed);
+        }
     }
 
     fn preallocate(&self, target_len: u64) -> Result<()> {
@@ -665,5 +710,27 @@ impl StorageIo for SimIo {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Not all file systems take hints. That must not be an error, and is not tried again.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_failed_hint_is_the_last_one() {
+        let path = std::env::temp_dir().join(format!("kvist-hints-{}", std::process::id()));
+        let file = OsFileIo::open(&path).unwrap();
+        file.write_at(0, &[1; 8192]).unwrap();
+        file.will_read(4096, 4096);
+        assert!(file.reads_ahead());
+        std::fs::remove_file(&path).unwrap();
+
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let pipe = OsFileIo::new(std::os::fd::OwnedFd::from(reader).into());
+        pipe.will_read(0, 4096);
+        assert!(!pipe.reads_ahead());
     }
 }
