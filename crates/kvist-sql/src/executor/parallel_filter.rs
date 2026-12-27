@@ -573,6 +573,83 @@ mod tests {
         s
     }
 
+    /// With one value, an index is used. With both, the planner sees that reading the table is better,
+    /// and all of the condition is checked here.
+    #[test]
+    fn two_known_values_are_checked_here() {
+        let mut s = with_table();
+        s.execute_sql(
+            "CREATE TABLE u (id INT PRIMARY KEY, org INT, v INT); CREATE INDEX ON u (org);
+             INSERT INTO u SELECT i, i % 2, i % 100 FROM generate_series(1, 2000) i",
+        )
+        .unwrap();
+        let condition = "org = (SELECT 1) AND v > (SELECT avg(v) FROM u)";
+        // What a statement found here, and the rows that match after it.
+        let mut check = |sql: &str| {
+            s.execute_sql("BEGIN").unwrap();
+            let found = run(&mut s, sql);
+            let left = "SELECT count(*), sum(id) FROM u WHERE org = 1 AND v > 49.5";
+            let changed = "SELECT count(*), sum(id) FROM u WHERE v = -1";
+            let [left, changed] = [left, changed].map(|sql| {
+                let row = &s.execute_sql(sql).unwrap()[0].rows[0];
+                (row[0].to_pg_text(), row[1].to_pg_text())
+            });
+            s.execute_sql("ROLLBACK").unwrap();
+            (found, left, changed)
+        };
+        let (all, none) = (("500", "512500"), ("0", ""));
+        let mut got = Vec::new();
+        let mut want = Vec::new();
+        for (sql, left, changed) in [
+            (format!("SELECT * FROM u WHERE {condition}"), all, none),
+            (
+                format!("UPDATE u SET v = -1 WHERE {condition} RETURNING id"),
+                none,
+                all,
+            ),
+            (
+                format!("DELETE FROM u WHERE {condition} RETURNING id"),
+                none,
+                none,
+            ),
+        ] {
+            got.push((check(&sql), sql.clone()));
+            let text = |(count, sum): (&str, &str)| (count.to_string(), sum.to_string());
+            let found = (500, vec![(500, true)]);
+            want.push(((found, text(left), text(changed)), sql));
+        }
+        assert_eq!(got, want);
+    }
+
+    /// The value of a subquery is a constant here once it is known.
+    #[test]
+    fn a_known_value_is_checked_here() {
+        let mut s = with_table();
+        for (condition, want, found) in [
+            ("n = (SELECT 3)", 200, (200, true)),
+            ("n > (SELECT avg(n) FROM t)", 1000, (1000, true)),
+            (
+                "id % 2 = 0 AND n > (SELECT avg(n) FROM t)",
+                400,
+                (400, true),
+            ),
+            // None of the first and the last rows needs it, so it runs later.
+            (
+                "id + 0 BETWEEN 501 AND 1500 AND n > (SELECT avg(n) FROM t)",
+                500,
+                (1000, false),
+            ),
+            ("id + 0 < 0 AND n > (SELECT 1 / 0)", 0, (0, false)),
+        ] {
+            for sql in [
+                format!("SELECT * FROM t WHERE {condition}"),
+                format!("UPDATE t SET n = n WHERE {condition} RETURNING id"),
+            ] {
+                assert_eq!(run(&mut s, &sql), (want, vec![found]), "{sql}");
+            }
+        }
+    }
+
     /// A scan ends as soon as it is known that the rows will not fit.
     #[test]
     fn a_scan_that_finds_too_much_ends_early() {
