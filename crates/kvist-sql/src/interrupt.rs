@@ -14,6 +14,8 @@ use crate::error::{SqlError, SqlResult};
 /// Rows processed between two looks at the clock.
 const CHECK_EVERY: u32 = 1_024;
 
+thread_local!(static ROWS: Cell<u32> = const { Cell::new(0) });
+
 /// Waiting statements look at their lock every `LOCK_POLL`; this leaves room for a busy machine.
 const LOCK_WAIT_FRESH_MS: u64 = 250;
 
@@ -178,7 +180,6 @@ impl Interrupt {
     /// Cheap version of `check` for loops over rows.
     #[inline]
     pub(crate) fn tick(&self) -> SqlResult<()> {
-        thread_local!(static ROWS: Cell<u32> = const { Cell::new(0) });
         let n = ROWS.get().wrapping_add(1);
         ROWS.set(n);
         if n.is_multiple_of(CHECK_EVERY) {
@@ -187,6 +188,12 @@ impl Interrupt {
             Ok(())
         }
     }
+}
+
+/// How often this thread has called [`Interrupt::tick`].
+#[cfg(test)]
+pub(crate) fn ticks() -> u32 {
+    ROWS.get()
 }
 
 impl Interrupt {

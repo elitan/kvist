@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use kvist_sql::{Session, Value};
+use kvist_store::KvistStore;
 
 const FIXTURE: &str = include_str!("fixtures/subqueries.sql");
 
@@ -200,56 +201,6 @@ fn serializable_transactions_see_what_subqueries_read() {
     );
 }
 
-/// Hashing makes this linear: comparing one by one would take 900 million steps.
-#[test]
-fn large_lists_are_hashed() {
-    let mut s = sess(&store());
-    run(
-        &mut s,
-        "CREATE TABLE a (id INT PRIMARY KEY, n NUMERIC, f FLOAT8);
-         INSERT INTO a SELECT g, g, g FROM generate_series(1, 30000) g;
-         SET statement_timeout = 20000;",
-    );
-    let start = Instant::now();
-    for (sql, want) in [
-        (
-            "SELECT count(*) FROM a WHERE id IN (SELECT id + 10000 FROM a)",
-            "20000",
-        ),
-        (
-            "SELECT count(*) FROM a WHERE id NOT IN (SELECT id + 10000 FROM a)",
-            "10000",
-        ),
-        (
-            "SELECT count(*) FROM a WHERE id = ANY (SELECT id + 10000 FROM a)",
-            "20000",
-        ),
-        (
-            "SELECT count(*) FROM a WHERE id <> ALL (SELECT id + 10000 FROM a)",
-            "10000",
-        ),
-        (
-            "SELECT count(*) FROM a WHERE id IN (SELECT n + 10000 FROM a)",
-            "20000",
-        ),
-        (
-            "SELECT count(*) FROM a WHERE f IN (SELECT id + 10000 FROM a)",
-            "20000",
-        ),
-        (
-            "SELECT count(*) FROM a WHERE n NOT IN (SELECT f + 10000 FROM a)",
-            "10000",
-        ),
-    ] {
-        assert_eq!(answer(&mut s, sql), want, "{sql}");
-    }
-    assert!(
-        start.elapsed() < Duration::from_secs(20),
-        "{:?}",
-        start.elapsed()
-    );
-}
-
 #[test]
 fn slow_subqueries_can_be_stopped() {
     let mut s = sess(&store());
@@ -365,24 +316,27 @@ fn deep_subqueries_fit_on_the_stack() {
     });
 }
 
-/// Rows of `p` that a query reads, by how long it takes compared to one scan.
-fn scans(s: &mut Session, sql: &str) -> u32 {
-    let time = |s: &mut Session, sql: &str| {
-        let start = Instant::now();
+/// How many times as much as one scan of `p` a query reads, by the pages of tables and indexes.
+fn scans(st: &KvistStore, s: &mut Session, sql: &str) -> u64 {
+    let mut pages = |sql: &str| {
+        let visited = || {
+            let stats = st.stats();
+            stats.cache_hits + stats.cache_misses
+        };
+        let before = visited();
         run(s, sql);
-        start.elapsed()
+        visited() - before
     };
-    let one = (0..3)
-        .map(|_| time(s, "SELECT 1 WHERE EXISTS (SELECT 1 FROM p WHERE deleted)"))
-        .min()
-        .unwrap();
-    (time(s, sql).as_secs_f64() / one.as_secs_f64()) as u32
+    let one = pages("SELECT 1 WHERE EXISTS (SELECT 1 FROM p WHERE deleted)");
+    assert!(one > 10, "a scan reads {one} pages");
+    pages(sql) / one
 }
 
 /// The names say that a subquery needs the outer row, but it may never get to that.
 #[test]
 fn subqueries_that_never_read_the_outer_row_run_once() {
-    let mut s = sess(&store());
+    let st = store();
+    let mut s = sess(&st);
     run(
         &mut s,
         "CREATE TABLE u (id INT PRIMARY KEY, n INT, kind INT, team INT, big INT);
@@ -495,15 +449,17 @@ fn subqueries_that_never_read_the_outer_row_run_once() {
     ] {
         let sql = format!("SELECT count(*) FROM u WHERE {sql}");
         assert_eq!(q(&mut s, &sql), want, "{sql}");
-        let scans = scans(&mut s, &sql);
-        assert!(scans < 100, "{sql}: {scans} scans");
+        let scans = scans(&st, &mut s, &sql);
+        // Finding all rows of `p` once through an index reads as much as 145 scans.
+        assert!(scans < 400, "{sql}: {scans} scans");
     }
 }
 
 /// What other sessions do must not change how often a subquery runs.
 #[test]
 fn volatile_functions_of_other_sessions_do_not_matter() {
-    let mut s = sess(&store());
+    let st = store();
+    let mut s = sess(&st);
     run(
         &mut s,
         "CREATE TABLE u (id INT PRIMARY KEY);
@@ -524,7 +480,7 @@ fn volatile_functions_of_other_sessions_do_not_matter() {
         });
         let sql = "SELECT count(*) FROM u WHERE EXISTS
                        (SELECT 1 FROM p WHERE p.deleted AND p.user_id = u.id)";
-        let scans = scans(&mut s, sql);
+        let scans = scans(&st, &mut s, sql);
         stop.store(true, Ordering::Relaxed);
         scans
     });

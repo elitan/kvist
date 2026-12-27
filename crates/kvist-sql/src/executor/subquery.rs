@@ -489,6 +489,7 @@ mod tests {
 
     use super::*;
     use crate::catalog::VIEW_LOADS;
+    use crate::interrupt::ticks;
     use crate::parser::parse_one;
 
     fn session() -> Session {
@@ -496,6 +497,39 @@ mod tests {
         let config = StoreConfig::default();
         let store = KvistStore::open_with_io(io(), io(), Arc::new(SystemClock), config).unwrap();
         Session::new(store, "main")
+    }
+
+    /// Comparing one by one would look at 9 million rows for each query.
+    #[test]
+    fn large_lists_are_hashed() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE a (id INT PRIMARY KEY, n NUMERIC, f FLOAT8);
+             INSERT INTO a SELECT g, g, g FROM generate_series(1, 3000) g",
+        )
+        .unwrap();
+        for (condition, want) in [
+            ("id IN (SELECT id + 1000 FROM a)", 2000),
+            ("id NOT IN (SELECT id + 1000 FROM a)", 1000),
+            ("id = ANY (SELECT id + 1000 FROM a)", 2000),
+            ("id <> ALL (SELECT id + 1000 FROM a)", 1000),
+            ("id IN (SELECT n + 1000 FROM a)", 2000),
+            ("f IN (SELECT id + 1000 FROM a)", 2000),
+            ("n NOT IN (SELECT f + 1000 FROM a)", 1000),
+            // This one is not hashed, so the counter works.
+            ("(id, id) NOT IN (SELECT -id, id FROM a)", 3000),
+        ] {
+            let before = ticks();
+            let sql = format!("SELECT count(*) FROM a WHERE {condition}");
+            let res = s.execute_sql(&sql).unwrap();
+            assert_eq!(res[0].rows[0][0], Value::Int64(want), "{sql}");
+            let rows = ticks().wrapping_sub(before);
+            assert_eq!(
+                rows > 100_000,
+                condition.starts_with('('),
+                "{sql}: {rows} rows"
+            );
+        }
     }
 
     /// Looking for names, types and enums must not expand a view again for each time it is named.
