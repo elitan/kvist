@@ -720,9 +720,8 @@ fn optional_filters_use_an_index() {
         let shown = shown.iter().map(|r| r[0].to_pg_text()).collect::<String>();
         assert!(shown.contains(plan), "{condition}: {shown}");
         assert_eq!(run(&sql(condition)), run(&sql(&hidden)), "{condition}");
-        let join = |c: &str| {
-            format!("SELECT count(*), sum(f.k) FROM e JOIN e f ON f.id = e.id + 1 WHERE {c}")
-        };
+        let join =
+            |c: &str| format!("SELECT count(*), sum(f.k) FROM e JOIN e f ON f.id = e.id WHERE {c}");
         let of_e = |c: &str| {
             ["id", "day", "k", "note"]
                 .iter()
@@ -868,17 +867,18 @@ fn an_optional_filter_does_not_hide_a_mistake() {
     }
 }
 
-/// All arguments of `COALESCE` decide how its value is compared.
-#[test]
-fn a_default_keeps_the_type_of_all_arguments() {
+/// `n` rows with columns of many types, all with an index. The first two differ by less than a float
+/// can tell.
+fn with_types(n: usize) -> Session {
     let mut s = sess(&store());
     run(
         &mut s,
-        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+        &format!(
+            "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
          CREATE TABLE v (id INT PRIMARY KEY, n NUMERIC, f FLOAT8, r FLOAT4, b BIGINT, d DATE,
                          ts TIMESTAMPTZ, c CHAR(4), vc VARCHAR(4), t TEXT, m mood);
          INSERT INTO v SELECT i, i, i, i, i, '2026-01-01'::date + i, '2026-01-01'::date + i,
-             'c' || i % 900, 'c' || i % 900, 'c' || i, 'sad' FROM generate_series(1, 2000) i;
+             'c' || i % 900, 'c' || i % 900, 'c' || i, 'sad' FROM generate_series(1, {n}) i;
          UPDATE v SET n = 0.1, f = 0.1, r = 0.1, b = 9007199254740992, c = 'ab', vc = 'ab', t = 'ab',
              m = 'ok' WHERE id = 1;
          UPDATE v SET n = 0.10000000000000001, f = 0.5, b = 9007199254740993, t = 'ab  ',
@@ -886,8 +886,16 @@ fn a_default_keeps_the_type_of_all_arguments() {
          CREATE INDEX v_n ON v (n); CREATE INDEX v_f ON v (f); CREATE INDEX v_r ON v (r);
          CREATE INDEX v_b ON v (b); CREATE INDEX v_d ON v (d); CREATE INDEX v_ts ON v (ts);
          CREATE INDEX v_c ON v (c); CREATE INDEX v_vc ON v (vc); CREATE INDEX v_t ON v (t);
-         CREATE INDEX v_m ON v (m); CREATE TABLE one (x INT); INSERT INTO one VALUES (1)",
+         CREATE INDEX v_m ON v (m); CREATE TABLE one (x INT); INSERT INTO one VALUES (1)"
+        ),
     );
+    s
+}
+
+/// All arguments of `COALESCE` decide how its value is compared.
+#[test]
+fn a_default_keeps_the_type_of_all_arguments() {
+    let mut s = with_types(2000);
     for (condition, want) in [
         // As floats, both are 0.1.
         ("v.n = COALESCE(0.1, v.f)", Some("1,2")),
@@ -905,6 +913,9 @@ fn a_default_keeps_the_type_of_all_arguments() {
             "v.b = COALESCE(NULL::float8, 9007199254740993, v.b)",
             Some("1,2"),
         ),
+        ("v.b = COALESCE(9007199254740992::float8, v.b)", Some("1,2")),
+        ("v.n <= COALESCE(0.1::float8, v.n)", Some("1,2")),
+        ("v.n = COALESCE(0.1::float4, v.f)", None),
         ("v.b = COALESCE('77', v.b)", Some("77")),
         ("v.d = COALESCE('2026-01-08', v.d)", Some("7")),
         ("v.d <= COALESCE('2026-01-03', v.d)", Some("1,2")),
@@ -950,6 +961,7 @@ fn a_default_keeps_the_type_of_all_arguments() {
     for (condition, index) in [
         ("b = COALESCE(77, b)", "v_b"),
         ("n = COALESCE(77, n)", "v_n"),
+        ("f = COALESCE(77::float8, f)", "v_f"),
         ("d = COALESCE('2026-01-08', d)", "v_d"),
         ("t = COALESCE('c7', t)", "v_t"),
         ("ts >= COALESCE(NULL, '2031-01-01', ts)", "v_ts"),
@@ -957,6 +969,57 @@ fn a_default_keeps_the_type_of_all_arguments() {
         let plan = explain(&mut s, &format!("SELECT * FROM v WHERE {condition}"));
         assert!(plan.contains(index), "{condition}: {plan}");
     }
+}
+
+#[test]
+fn a_default_of_any_type_finds_what_a_scan_finds() {
+    let mut s = with_types(80);
+    let columns = ["id", "n", "f", "r", "b", "d", "ts", "c", "vc", "t", "m"];
+    let constants = [
+        "0.1",
+        "0.1::float8",
+        "0.1::float4",
+        "9007199254740993",
+        "9007199254740992::float8",
+        "9007199254740993::numeric",
+        "7",
+        "7::float8",
+        "'2026-01-08'",
+        "'2026-01-08'::date",
+        "'2026-01-08 00:00+00'::timestamptz",
+        "'2026-01-08 12:00+00'::timestamptz",
+        "'2026-01-08'::timestamp",
+        "'ab  '",
+        "'ab'",
+        "'ab  '::text",
+        "'ab  '::char(4)",
+        "'ab'::varchar(4)",
+        "'ok'",
+        "'ok'::mood",
+        "'77'",
+    ];
+    let mut compared = 0;
+    for column in columns {
+        for constant in constants {
+            for other in columns {
+                for op in ["=", "<="] {
+                    let condition = format!("{column} {op} COALESCE({constant}, {other})");
+                    let sql = |c: &str| format!("SELECT count(*), sum(id) FROM v WHERE {c}");
+                    let Ok(found) = s.execute_sql(&sql(&condition)) else {
+                        continue;
+                    };
+                    let hidden = format!("({condition}) IS TRUE");
+                    assert_eq!(
+                        found[0].rows,
+                        s.execute_sql(&sql(&hidden)).unwrap()[0].rows,
+                        "{condition}"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert!(compared > 600, "{compared}");
 }
 
 #[test]

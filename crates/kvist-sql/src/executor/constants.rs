@@ -93,7 +93,7 @@ impl Session {
             keep_needed(condition.to_mut(), &value);
         }
         let mut found = false;
-        let mut look = |e: &Expr, _| found |= is_foldable(e) || is_default(e);
+        let mut look = |e: &Expr, _: &Expr, _| found |= is_foldable(e) || is_default(e);
         for_each_operand(&condition, &mut look);
         if !found {
             return condition;
@@ -103,7 +103,7 @@ impl Session {
         // tomorrow can come in with `day = current_date`.
         let is_live = self.is_tracking_reads();
         let before = is_live.then(|| condition.clone());
-        for_each_operand_mut(condition.to_mut(), &mut |e, is_lower| {
+        for_each_operand_mut(condition.to_mut(), &mut |e, other, is_lower| {
             let is_fixed = !is_live || !uses_clock(e) || is_lower && grows(e, &value);
             // An error is left to the rows, as there may be none that gets this far.
             if is_fixed
@@ -111,7 +111,7 @@ impl Session {
                 && let Some(value) = value(e)
             {
                 *e = Expr::Literal(value);
-            } else if let Some(value) = first_known(e, &value, &column) {
+            } else if let Some(value) = first_known(e, other, &value, &column) {
                 *e = Expr::Literal(value);
             }
         });
@@ -310,9 +310,11 @@ fn is_default(e: &Expr) -> bool {
 }
 
 /// The value of [`is_default`] if constants give it. All arguments decide which type it has, and so
-/// how it is compared. So this is only for a value of the type that all of them have.
+/// how it is compared. So this is only for a value of the type that all of them have, and the column
+/// `other` too: an index on NUMERIC does not find all values that are equal to a FLOAT8.
 fn first_known(
     e: &Expr,
+    other: &Expr,
     value: &dyn Fn(&Expr) -> Option<Value>,
     column: &dyn Fn(&Expr) -> Option<DataType>,
 ) -> Option<Value> {
@@ -325,6 +327,9 @@ fn first_known(
     let constants = args.iter().map_while(|e| is_switch(e).then(|| value(e))?);
     let known = constants.into_iter().find(|v| !v.is_null())?;
     let data_type = known.data_type();
+    if !column(other).is_some_and(|t| same_kind(&t, &data_type)) {
+        return None;
+    }
     let fits = |e: &Expr| match e {
         Expr::Literal(Value::Null) => true,
         Expr::Cast { data_type: to, .. } => same_kind(to, &data_type),
@@ -344,13 +349,13 @@ fn shows_type(value: &Value) -> bool {
     }
 }
 
-/// Call `f` for all that the planner may look up in an index if it is a constant, and whether that
-/// is a lower bound of the other side.
+/// Call `f` for all that the planner may look up in an index if it is a constant, with the other side
+/// and whether it is a lower bound of that.
 macro_rules! operands {
     ($name:ident, $($mutable:tt)?) => {
-        fn $name<'e>(
-            condition: &'e $($mutable)? Expr,
-            f: &mut dyn FnMut(&'e $($mutable)? Expr, bool),
+        fn $name(
+            condition: &$($mutable)? Expr,
+            f: &mut dyn FnMut(&$($mutable)? Expr, &Expr, bool),
         ) {
             use BinaryOp::*;
             match condition {
@@ -363,19 +368,19 @@ macro_rules! operands {
                     op: op @ (Eq | Lt | Lte | Gt | Gte | JsonContains),
                     right,
                 } => {
-                    f(left, matches!(op, Lt | Lte));
-                    f(right, matches!(op, Gt | Gte));
+                    f(left, right, matches!(op, Lt | Lte));
+                    f(right, left, matches!(op, Gt | Gte));
                 }
-                Expr::Between { low, high, negated: false, .. } => {
-                    f(low, true);
-                    f(high, false);
+                Expr::Between { expr, low, high, negated: false } => {
+                    f(low, expr, true);
+                    f(high, expr, false);
                 }
-                Expr::InList { list, negated: false, .. } => {
+                Expr::InList { expr, list, negated: false } => {
                     for item in list {
-                        f(item, false);
+                        f(item, expr, false);
                     }
                 }
-                Expr::AnyAll { op: Eq, all: false, right, .. } => f(right, false),
+                Expr::AnyAll { expr, op: Eq, all: false, right } => f(right, expr, false),
                 _ => {}
             }
         }
