@@ -534,6 +534,8 @@ fn large_joins_equal_those_that_read_all_rows() {
         "r.k = l.k AND r.x = l.x",
         "r.t = l.t AND r.id > l.id",
         "r.k = l.k AND l.x > 3",
+        "r.k = l.k + 1",
+        "r.t = 't' || l.k AND r.x < l.x",
         "r.t = l.t AND r.x < 5",
     ];
     let check = |s: &mut Session, begin: &str| {
@@ -696,4 +698,318 @@ fn a_join_that_leaves_out_rows_can_be_cancelled() {
         assert!(codes.contains(&"57014"), "{codes:?}");
     });
     assert_eq!(q(&mut s, sql), "50");
+}
+
+/// `=` between what two rows compute, or another condition that is not an `=` of two columns.
+fn condition_on_expressions(rng: &mut Rng, tables: &[&str]) -> String {
+    const NUMBERS: [&str; 12] = [
+        "{}.i4 + 1",
+        "{}.i8 * 1",
+        "{}.i4::numeric",
+        "{}.i4::float8",
+        "{}.n + 0.0",
+        "{}.f + 0",
+        "-{}.f",
+        "abs({}.n)",
+        "COALESCE({}.i4, 0)",
+        "{}.i4 + {}.i8",
+        "length({}.t)",
+        "{}.n",
+    ];
+    const TEXTS: [&str; 6] = [
+        "lower({}.v)",
+        "{}.t || ''",
+        "{}.i4::text",
+        "{}.b::text",
+        "NULLIF({}.t, '')",
+        "{}.v",
+    ];
+    const TIMES: [&str; 5] = [
+        "{}.d + 1",
+        "{}.d::timestamptz",
+        "{}.ts + {}.iv",
+        "{}.ts::date",
+        "{}.ts",
+    ];
+    const INTERVALS: [&str; 3] = ["{}.iv + '1 day'", "{}.iv * 2", "{}.iv"];
+    let (a, b) = (rng.pick(tables), rng.pick(tables));
+    let kinds: [&[&str]; 4] = [&NUMBERS, &TEXTS, &TIMES, &INTERVALS];
+    let kind = kinds[[0, 0, 1, 1, 2, 3][rng.below(6)]];
+    let x = rng.pick(kind).replace("{}", a);
+    let y = rng.pick(kind).replace("{}", b);
+    match rng.below(12) {
+        0..=6 => format!("{x} = {y}"),
+        7 => format!("{x} < {y}"),
+        8 => format!("{x} = {y} OR {a}.i4 = {b}.i8"),
+        9 => format!("{x} BETWEEN {y} AND {y}"),
+        10 => format!("{a}.b = {b}.b AND {x} = {y}"),
+        _ => format!("{x} IS NOT DISTINCT FROM {y}"),
+    }
+}
+
+#[test]
+fn random_joins_on_expressions_equal_the_plain_nested_loop() {
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let mut with_rows = 0;
+    for round in 0..6 {
+        let mut s = session();
+        random_tables(&mut s, &mut rng);
+        match round % 3 {
+            1 => _ = run(&mut s, "BEGIN; UPDATE a SET i4 = 2 WHERE id < 3"),
+            2 => _ = run(&mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE"),
+            _ => {}
+        }
+        for _ in 0..120 {
+            let on = condition_on_expressions(&mut rng, &["a", "b"]);
+            let on = match rng.below(3) {
+                0 => format!("({on}) AND ({})", condition(&mut rng, &["a", "b"])),
+                _ => format!("({on})"),
+            };
+            let on_c = condition_on_expressions(&mut rng, &["a", "b", "c"]);
+            let filter = condition(&mut rng, &["a", "b"]);
+            let sql = |hide: &dyn Fn(&str) -> String, from: usize| {
+                let (on, on_c) = (hide(&on), hide(&on_c));
+                let from = match from {
+                    0 => format!("a JOIN b ON {on} WHERE {filter}"),
+                    1 => format!("a LEFT JOIN b ON {on} WHERE {filter}"),
+                    2 => format!("a RIGHT JOIN b ON {on}"),
+                    3 => format!("a FULL JOIN b ON {on}"),
+                    4 => format!("a, b WHERE {on} AND {filter}"),
+                    5 => format!("a JOIN b ON true WHERE {on}"),
+                    6 => format!("a, b, c WHERE {on} AND ({on_c})"),
+                    7 => format!("c, a, b WHERE {on} AND ({on_c})"),
+                    8 => format!("a LEFT JOIN b ON {on} JOIN c ON {on_c}"),
+                    _ => format!("a JOIN b USING (i4) LEFT JOIN c ON {on_c}"),
+                };
+                format!("SELECT * FROM {from}")
+            };
+            let from = rng.below(10);
+            let (sql, plain) = (sql(&|c| c.to_string(), from), sql(&hidden, from));
+            let rows = sorted_rows(&mut s, &sql);
+            assert_eq!(rows, sorted_rows(&mut s, &plain), "{sql}");
+            with_rows += usize::from(!rows.is_empty());
+        }
+    }
+    assert!(with_rows > 300, "only {with_rows} queries had rows");
+}
+
+/// The division fails for every pair with different values of `x`.
+#[test]
+fn joins_on_expressions_only_try_pairs_with_equal_values() {
+    let mut s = session();
+    run(
+        &mut s,
+        "CREATE TABLE a (x INT, t TEXT); CREATE TABLE b (x INT, t TEXT); CREATE TABLE c (x INT);
+         INSERT INTO a SELECT i, 'T' || i FROM generate_series(1, 150) i;
+         INSERT INTO b SELECT i + 1, 't' || i FROM generate_series(1, 150) i;
+         INSERT INTO c SELECT 1 FROM generate_series(1, 3) i;",
+    );
+    let equal = "1 / (CASE WHEN a.x + 1 = b.x THEN 1 ELSE 0 END) = 1";
+    for key in [
+        "a.x + 1 = b.x",
+        "b.t = lower(a.t)",
+        "b.x::text = (a.x + 1)::text",
+    ] {
+        for from in [
+            "a JOIN b ON",
+            "a LEFT JOIN b ON",
+            "a RIGHT JOIN b ON",
+            "a FULL JOIN b ON",
+            "a JOIN b ON true WHERE",
+        ] {
+            let sql = format!("SELECT count(*) FROM {from} {equal} AND {key}");
+            assert_eq!(q(&mut s, &sql), "150", "{sql}");
+        }
+        // The extra columns are gone.
+        let sql = format!("SELECT * FROM a LEFT JOIN b ON {key} WHERE a.x = 7");
+        assert_eq!(q(&mut s, &sql), "7|T7|8|t7", "{sql}");
+        let sql = format!("SELECT * FROM c JOIN a ON true JOIN b ON {key} AND a.x = 7 LIMIT 1");
+        assert_eq!(q(&mut s, &sql), "1|7|T7|8|t7", "{sql}");
+    }
+    // The first condition alone leaves a third of all pairs.
+    let sql = format!(
+        "SELECT count(*) FROM (SELECT x, x % 3 AS k FROM a) a
+         JOIN (SELECT x, (x - 1) % 3 AS k FROM b) b ON a.k = b.k AND a.x + 1 = b.x AND {equal}"
+    );
+    assert_eq!(q(&mut s, &sql), "150");
+}
+
+/// As in PostgreSQL, a row that a condition on its table leaves out may have any text.
+#[test]
+fn errors_in_joined_expressions() {
+    let mut s = session();
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT, t TEXT, kind INT); CREATE TABLE b (id INT, t TEXT, kind INT);
+         CREATE TABLE e (id INT, t TEXT); INSERT INTO a SELECT i, i, 1 FROM generate_series(1, 20) i;
+         INSERT INTO a VALUES (21, 'bad', 2); INSERT INTO b SELECT * FROM a;",
+    );
+    let on = ["b.id = a.t::int", "b.t::int = a.id"];
+    for on in on {
+        for from in [
+            "JOIN b ON",
+            "LEFT JOIN b ON",
+            "RIGHT JOIN b ON",
+            "FULL JOIN b ON",
+            ", b WHERE",
+        ] {
+            let sql = format!("SELECT count(*) FROM a {from} {on}");
+            assert_eq!(code(&mut s, &sql), "22P02", "{sql}");
+        }
+    }
+    let (a, b) = (on[0], on[1]);
+    for (sql, rows) in [
+        (format!("a JOIN b ON {a} AND a.kind = 1"), 20),
+        (format!("a JOIN b ON {a} WHERE a.kind = 1"), 20),
+        (format!("a JOIN b ON {a} WHERE lower(a.t) <> 'bad'"), 20),
+        (format!("a JOIN b ON {b} WHERE lower(b.t) <> 'bad'"), 20),
+        (
+            format!("a LEFT JOIN b ON {a} WHERE lower(a.t) <> 'bad'"),
+            20,
+        ),
+        (format!("a LEFT JOIN b ON {b} AND b.kind = 1"), 21),
+        (format!("a RIGHT JOIN b ON {a} AND a.kind = 1"), 21),
+        // No pair of rows.
+        (format!("a JOIN e b ON {a}"), 0),
+        (format!("a LEFT JOIN e b ON {a}"), 21),
+        (format!("e b LEFT JOIN a ON {a}"), 0),
+        (format!("a, e b WHERE {a}"), 0),
+    ] {
+        let sql = format!("SELECT count(*) FROM {sql}");
+        assert_eq!(q(&mut s, &sql), rows.to_string(), "{sql}");
+    }
+}
+
+#[test]
+fn joined_expressions_that_do_not_become_keys() {
+    let mut s = session();
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT, x INT); CREATE TABLE b (id INT, x INT); CREATE SEQUENCE seq;
+         INSERT INTO a VALUES (1, 1), (2, 2), (3, 3); INSERT INTO b SELECT * FROM a;
+         CREATE FUNCTION twice(i INT) RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RETURN i * 2; END $$;
+         CREATE SCHEMA o; CREATE TABLE o.a (j INT, x INT); INSERT INTO o.a VALUES (1, 3), (5, 5);",
+    );
+    // Once for each pair of rows.
+    let volatile = "SELECT count(*) FROM a JOIN b ON b.x = a.x + nextval('seq') * 0";
+    assert_eq!(q(&mut s, volatile), "3");
+    assert_eq!(q(&mut s, "SELECT nextval('seq')"), "10");
+    for (sql, want) in [
+        ("a JOIN b ON b.x = twice(a.x)", "1"),
+        ("a JOIN b ON b.x = a.x + (SELECT 1)", "2"),
+        (
+            "a JOIN b ON b.x = (SELECT max(c.x) FROM a c WHERE c.x < a.x) + 1",
+            "2",
+        ),
+        // Both sides, one side or none.
+        ("a JOIN b ON b.x + a.x = a.x + 1", "3"),
+        ("a JOIN b ON b.x + 0 = 1 + 1", "3"),
+        ("a JOIN b ON 1 + 1 = 2", "9"),
+        // `j` is only in the second table with that name.
+        ("a JOIN b ON b.id = a.id JOIN o.a ON o.a.j + 0 = b.id", "1"),
+    ] {
+        assert_eq!(
+            q(&mut s, &format!("SELECT count(*) FROM {sql}")),
+            want,
+            "{sql}"
+        );
+    }
+    let outer = "SELECT id, (SELECT count(*) FROM b JOIN o.a c ON c.x = b.x + a.x - a.x) FROM a";
+    assert_eq!(q(&mut s, outer), "1|1;2|1;3|1");
+}
+
+/// The values of expressions are extra columns while a join runs.
+#[test]
+fn computed_columns_are_only_seen_by_the_join() {
+    let mut s = session();
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT, t TEXT); CREATE TABLE b (id INT, u TEXT); CREATE TABLE c (id INT, v INT);
+         INSERT INTO a VALUES (1, '2'), (2, '3'), (3, '9'); INSERT INTO b VALUES (2, 'x'), (3, 'y'), (4, 'z');
+         INSERT INTO c VALUES (1, 10), (2, 20), (3, 30);",
+    );
+    let inner = "a JOIN b ON b.id = a.t::int";
+    let left = "a LEFT JOIN b ON b.id = a.t::int AND b.id + 0 = a.id + 1 AND b.u < 'z' || a.t";
+    for (sql, want) in [
+        (format!("SELECT * FROM {inner}"), "1|2|2|x;2|3|3|y"),
+        (
+            format!("SELECT * FROM {left}"),
+            "1|2|2|x;2|3|3|y;3|9|NULL|NULL",
+        ),
+        (format!("SELECT a.* FROM {inner}"), "1|2;2|3"),
+        (format!("SELECT b.*, a.* FROM {inner}"), "2|x|1|2;3|y|2|3"),
+        (
+            format!("SELECT a, b FROM {inner}"),
+            "(1,2)|(2,x);(2,3)|(3,y)",
+        ),
+        (
+            format!("SELECT to_jsonb(b) FROM {inner} WHERE a.id = 1"),
+            r#"{"id": 2, "u": "x"}"#,
+        ),
+        (
+            format!("SELECT * FROM (SELECT * FROM {inner}) q"),
+            "1|2|2|x;2|3|3|y",
+        ),
+        (
+            format!("SELECT count(DISTINCT q) FROM (SELECT * FROM {inner}) q"),
+            "2",
+        ),
+        // A join after it.
+        (
+            format!("SELECT * FROM {inner} JOIN c ON c.id = b.id"),
+            "1|2|2|x|2|20;2|3|3|y|3|30",
+        ),
+        (
+            format!("SELECT * FROM {inner} LEFT JOIN c ON c.v = b.id * 10 AND c.v > a.id"),
+            "1|2|2|x|2|20;2|3|3|y|3|30",
+        ),
+        (
+            format!("SELECT c.* FROM {left} JOIN c ON c.v = a.id * 10"),
+            "1|10;2|20;3|30",
+        ),
+        (
+            format!("SELECT * FROM {inner}, c WHERE c.id = a.id"),
+            "1|2|2|x|1|10;2|3|3|y|2|20",
+        ),
+        (
+            format!("SELECT * FROM {inner} CROSS JOIN LATERAL (SELECT a.id + b.id AS n) q"),
+            "1|2|2|x|3;2|3|3|y|5",
+        ),
+        // `USING` puts its columns first.
+        (
+            "SELECT * FROM a JOIN c USING (id) JOIN b ON b.id = a.t::int".into(),
+            "1|2|10|2|x;2|3|20|3|y",
+        ),
+        (
+            "SELECT * FROM a JOIN b ON b.id = a.t::int AND b.id > a.id JOIN c ON c.id = a.id + 0"
+                .into(),
+            "1|2|2|x|1|10;2|3|3|y|2|20",
+        ),
+        (
+            "SELECT * FROM (SELECT b.id, a.t FROM a JOIN b ON b.id = a.t::int) q NATURAL JOIN c"
+                .into(),
+            "2|2|20;3|3|30",
+        ),
+    ] {
+        assert_eq!(q(&mut s, &sql), want, "{sql}");
+    }
+    let columns = s.execute_sql(&format!("SELECT * FROM {inner}")).unwrap();
+    let names: Vec<_> = columns[0].columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "t", "id", "u"]);
+}
+
+#[test]
+fn a_join_on_expressions_can_be_cancelled() {
+    let mut s = session();
+    run(
+        &mut s,
+        "CREATE TABLE l (k INT); CREATE TABLE r (k INT);
+         INSERT INTO l SELECT i FROM generate_series(1, 60000) i;
+         INSERT INTO r SELECT i FROM generate_series(1, 60000) i;
+         SET statement_timeout = '3ms'",
+    );
+    for on in ["l.k + 0 = r.k + 0", "l.k < r.k"] {
+        let sql = format!("SELECT count(*) FROM l JOIN r ON {on}");
+        assert_eq!(code(&mut s, &sql), "57014", "{sql}");
+    }
 }
