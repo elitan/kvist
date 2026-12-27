@@ -11,10 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: pr297-with-292, sha: 1418929bc66b5728e5e38a925ecf45525144a9fd, with: "aa323ed5307e9b87d9e959cab6d6fd7e7c647683" }
-          - { name: pr280-old, sha: 02b3db2f882d3e357997a2a5459b5d190ce6c322, with: "" }
-          - { name: before279, sha: 127b17cc625a50014bfb582f3d6cddb0b74684c0, with: "" }
-          - { name: pr279, sha: 85625393519b2feaf0b763dd3524949bd1af51b9, with: "" }
+          - { name: pr283, sha: 11fef98d0550a20550e8fbbccfd5eeccecae09b7, with: "" }
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
