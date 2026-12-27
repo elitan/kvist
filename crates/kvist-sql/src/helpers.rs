@@ -109,6 +109,210 @@ pub(crate) fn shift(name: &str, value: Value, by: Value) -> SqlResult<Value> {
     }))
 }
 
+fn bytea_arg(name: &str, args: &[Value], v: &Value) -> SqlResult<Vec<u8>> {
+    match v {
+        Value::Bytea(b) => Ok(b.clone()),
+        // Untyped string literal in an unresolved expression.
+        Value::Text(_) => match v.cast_to(&DataType::Bytea)? {
+            Value::Bytea(b) => Ok(b),
+            _ => unreachable!(),
+        },
+        _ => Err(crate::extensions::undefined_function(name, args)),
+    }
+}
+
+fn int4_arg(name: &str, args: &[Value], v: &Value) -> SqlResult<i32> {
+    match v {
+        Value::Int64(n) => i32::try_from(*n).map_err(|_| SqlError::out_of_range("integer")),
+        Value::Text(_) => match v.cast_to(&DataType::Int4)? {
+            Value::Int64(n) => i32::try_from(n).map_err(|_| SqlError::out_of_range("integer")),
+            _ => unreachable!(),
+        },
+        _ => Err(crate::extensions::undefined_function(name, args)),
+    }
+}
+
+fn bytea_index(len: usize, offset: i32) -> SqlResult<usize> {
+    usize::try_from(offset)
+        .ok()
+        .filter(|&i| i < len)
+        .ok_or_else(|| SqlError::Pg {
+            code: "2202E",
+            message: format!("index {offset} out of valid range, 0..{}", len as i64 - 1),
+        })
+}
+
+/// `get_byte(bytes bytea, offset int) -> int4`
+#[inline(never)]
+pub(crate) fn get_byte(args: &[Value]) -> SqlResult<Value> {
+    let [bytes, offset] = args else {
+        return Err(crate::extensions::undefined_function("get_byte", args));
+    };
+    if bytes.is_null() || offset.is_null() {
+        return Ok(Value::Null);
+    }
+    let bytes = bytea_arg("get_byte", args, bytes)?;
+    let offset = int4_arg("get_byte", args, offset)?;
+    let idx = bytea_index(bytes.len(), offset)?;
+    Ok(Value::Int64(i64::from(bytes[idx])))
+}
+
+/// `set_byte(bytes bytea, offset int, new_value int) -> bytea`
+#[inline(never)]
+pub(crate) fn set_byte(args: &[Value]) -> SqlResult<Value> {
+    let [bytes, offset, new_value] = args else {
+        return Err(crate::extensions::undefined_function("set_byte", args));
+    };
+    if bytes.is_null() || offset.is_null() || new_value.is_null() {
+        return Ok(Value::Null);
+    }
+    let mut bytes = bytea_arg("set_byte", args, bytes)?;
+    let offset = int4_arg("set_byte", args, offset)?;
+    let new_value = int4_arg("set_byte", args, new_value)?;
+    let idx = bytea_index(bytes.len(), offset)?;
+    bytes[idx] = (new_value & 0xff) as u8;
+    Ok(Value::Bytea(bytes))
+}
+
+fn check_log_domain_f64(v: f64) -> SqlResult<()> {
+    if v == 0.0 {
+        return Err(SqlError::Pg {
+            code: "2201E",
+            message: "cannot take logarithm of zero".into(),
+        });
+    }
+    if v < 0.0 {
+        return Err(SqlError::Pg {
+            code: "2201E",
+            message: "cannot take logarithm of a negative number".into(),
+        });
+    }
+    Ok(())
+}
+
+fn check_log_domain_numeric(n: &crate::numeric::PgNumeric) -> SqlResult<()> {
+    use crate::numeric::NumericSpecial;
+    if n.is_zero() {
+        return Err(SqlError::Pg {
+            code: "2201E",
+            message: "cannot take logarithm of zero".into(),
+        });
+    }
+    if n.special == NumericSpecial::NegInf || (n.special == NumericSpecial::Normal && n.neg) {
+        return Err(SqlError::Pg {
+            code: "2201E",
+            message: "cannot take logarithm of a negative number".into(),
+        });
+    }
+    Ok(())
+}
+
+fn is_numeric_one(n: &crate::numeric::PgNumeric) -> bool {
+    n.is_finite() && !n.neg && n.weight == 0 && n.digits.as_slice() == [1]
+}
+
+/// Compute `log10(n)` for a finite positive `PgNumeric` without overflowing or underflowing `f64`.
+fn numeric_log10(n: &crate::numeric::PgNumeric) -> SqlResult<f64> {
+    if is_numeric_one(n) {
+        return Ok(0.0);
+    }
+    let near_one = (n.weight == 0 && n.digits.first() == Some(&1) && n.digits.len() > 1)
+        || (n.weight == -1 && n.digits.first() == Some(&9999));
+    if near_one {
+        let delta = n.sub(&crate::numeric::PgNumeric::from_i64(1))?;
+        let d = delta.to_f64();
+        if d != 0.0 && d.is_finite() {
+            return Ok(d.ln_1p() / std::f64::consts::LN_10);
+        }
+    }
+    let mut m = 0.0_f64;
+    let mut scale = 1.0_f64;
+    for &d in n.digits.iter().take(5) {
+        m += f64::from(d) * scale;
+        scale *= 1e-4;
+    }
+    Ok(m.log10() + 4.0 * f64::from(n.weight))
+}
+
+/// `log(x)` (base-10 logarithm) and `log(base, x)` (base-`base` logarithm).
+#[inline(never)]
+pub(crate) fn log(args: &[Value]) -> SqlResult<Value> {
+    use crate::numeric::{NumericSpecial, PgNumeric};
+    match args {
+        [x] => match x {
+            Value::Null => Ok(Value::Null),
+            Value::Numeric(n) => {
+                if n.is_nan() {
+                    return Ok(Value::Numeric(PgNumeric::nan()));
+                }
+                check_log_domain_numeric(n)?;
+                if n.special == NumericSpecial::PosInf {
+                    return Ok(Value::Numeric(PgNumeric::pos_inf()));
+                }
+                PgNumeric::from_f64(numeric_log10(n)?).map(Value::Numeric)
+            }
+            Value::Int64(_) | Value::Float64(_) | Value::Text(_) => {
+                let f = x.as_f64()?.unwrap();
+                check_log_domain_f64(f)?;
+                Ok(Value::Float64(f.log10()))
+            }
+            _ => Err(crate::extensions::undefined_function("log", args)),
+        },
+        [base, x] => {
+            if base.is_null() || x.is_null() {
+                return Ok(Value::Null);
+            }
+            let to_numeric = |v: &Value| -> SqlResult<PgNumeric> {
+                match v {
+                    Value::Numeric(n) => Ok(n.clone()),
+                    Value::Int64(i) => Ok(PgNumeric::from_i64(*i)),
+                    Value::Text(s) => PgNumeric::parse(s),
+                    _ => Err(crate::extensions::undefined_function("log", args)),
+                }
+            };
+            let (b, v) = (to_numeric(base)?, to_numeric(x)?);
+            // Match PostgreSQL `numeric_log`: NaN short-circuits before domain / base==1 checks.
+            if b.is_nan() || v.is_nan() {
+                return Ok(Value::Numeric(PgNumeric::nan()));
+            }
+            check_log_domain_numeric(&b)?;
+            check_log_domain_numeric(&v)?;
+            if is_numeric_one(&b) {
+                return Err(SqlError::Pg {
+                    code: "22012",
+                    message: "division by zero".into(),
+                });
+            }
+            match (b.special, v.special) {
+                (NumericSpecial::PosInf, NumericSpecial::PosInf) => {
+                    return Ok(Value::Numeric(PgNumeric::nan()));
+                }
+                (NumericSpecial::PosInf, _) => return Ok(Value::Numeric(PgNumeric::zero())),
+                (_, NumericSpecial::PosInf) => return Ok(Value::Numeric(PgNumeric::pos_inf())),
+                _ => {}
+            }
+            let out = if !b.neg
+                && b.weight == 0
+                && b.digits.as_slice() == [2]
+                && v.weight == 0
+                && v.digits.len() == 1
+            {
+                f64::from(v.digits[0]).log2()
+            } else {
+                let (lb, lv) = (numeric_log10(&b)?, numeric_log10(&v)?);
+                if lb == 0.0 {
+                    return Err(SqlError::numeric_overflow(
+                        "value overflows numeric format".into(),
+                    ));
+                }
+                lv / lb
+            };
+            PgNumeric::from_f64(out).map(Value::Numeric)
+        }
+        _ => Err(crate::extensions::undefined_function("log", args)),
+    }
+}
+
 /// `format(template, args...)`
 pub(crate) fn format(template: &str, args: &[Value]) -> SqlResult<String> {
     let mut out = String::with_capacity(template.len());

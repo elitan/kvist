@@ -1,5 +1,6 @@
 //! Built-in set-returning / table functions (`jsonb_array_elements`, `jsonb_each`,
-//! `jsonb_object_keys`, `regexp_matches`, `string_to_table`, and their `json_*` counterparts).
+//! `jsonb_object_keys`, `regexp_matches`, `regexp_split_to_table`, `string_to_table`, and their
+//! `json_*` counterparts).
 
 use crate::ast::Expr;
 use crate::composite::Row;
@@ -26,6 +27,7 @@ pub(crate) fn is_builtin_srf(name: &str) -> bool {
             | "jsonb_object_keys"
             | "json_object_keys"
             | "regexp_matches"
+            | "regexp_split_to_table"
             | "string_to_table"
     )
 }
@@ -43,7 +45,7 @@ pub(super) fn builtin_srf_arity(name: &str) -> Option<(usize, usize)> {
         | "json_each_text"
         | "jsonb_object_keys"
         | "json_object_keys" => Some((1, 1)),
-        "regexp_matches" | "string_to_table" => Some((2, 3)),
+        "regexp_matches" | "regexp_split_to_table" | "string_to_table" => Some((2, 3)),
         _ => None,
     }
 }
@@ -78,6 +80,7 @@ pub(super) fn builtin_srf_schema(name: &str) -> Option<Vec<(&'static str, DataTy
         "jsonb_object_keys" => vec![("jsonb_object_keys", DataType::Text)],
         "json_object_keys" => vec![("json_object_keys", DataType::Text)],
         "regexp_matches" => vec![("regexp_matches", DataType::Array(Box::new(DataType::Text)))],
+        "regexp_split_to_table" => vec![("regexp_split_to_table", DataType::Text)],
         "string_to_table" => vec![("string_to_table", DataType::Text)],
         _ => return None,
     })
@@ -237,6 +240,34 @@ pub(super) fn eval_builtin_srf_rows(name: &str, args: &[Value]) -> SqlResult<Vec
                     Ok(vec![arr])
                 })
                 .collect()
+        }
+        "regexp_split_to_table" => {
+            let (text, pattern, flags) = match args {
+                [text, pattern] => (text, pattern, None),
+                [text, pattern, flags] => (text, pattern, Some(flags)),
+                _ => {
+                    return Err(extensions::undefined_function(
+                        "regexp_split_to_table",
+                        args,
+                    ));
+                }
+            };
+            if text.is_null() || pattern.is_null() || flags.is_some_and(Value::is_null) {
+                return Ok(Vec::new());
+            }
+            let flags = match flags {
+                Some(f) => regex::Flags::parse(&f.to_pg_text())?,
+                None => regex::Flags::default(),
+            };
+            if flags.global {
+                return Err(SqlError::Pg {
+                    code: "22023",
+                    message: "regexp_split_to_table() does not support the \"global\" option"
+                        .into(),
+                });
+            }
+            let parts = regex::split(&text.to_pg_text(), &pattern.to_pg_text(), flags)?;
+            Ok(parts.into_iter().map(|p| vec![Value::Text(p)]).collect())
         }
         "string_to_table" => {
             let (input, delim, null_str) = match args {
