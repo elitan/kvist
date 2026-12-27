@@ -18,6 +18,7 @@ use crate::catalog::{
 use crate::error::SqlResult;
 use crate::interrupt::{Interrupt, Locker};
 use crate::multimodal::update_fts_stats;
+use crate::old_keys::OddKeys;
 use crate::types::{Value, decode_row};
 
 /// Row locks only avoid needless retries and aborts; correctness comes from `still_valid`.
@@ -163,6 +164,8 @@ pub(crate) struct Effects {
     pub rekeyed: Vec<u32>,
     /// All rows are new, so every write changes something.
     pub only_new_rows: bool,
+    /// Where the tables have keys of older versions. Not an effect, but known for as long.
+    pub old_keys: OddKeys,
 }
 
 impl Effects {

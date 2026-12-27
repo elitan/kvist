@@ -34,6 +34,7 @@ pub mod lexer;
 pub mod multimodal;
 pub mod net;
 pub mod numeric;
+mod old_keys;
 pub mod parser;
 pub mod pg_catalog;
 pub mod planner;

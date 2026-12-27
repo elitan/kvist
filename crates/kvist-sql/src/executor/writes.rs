@@ -141,6 +141,7 @@ impl<'a> Writes<'a> {
     ) -> SqlResult<()> {
         let schema = self.schema;
         let old = &values[..schema.columns.len()];
+        store_as_column_types(schema, &mut new);
         self.rules.apply(session, schema, Some(old), &mut new)?;
         validate_row(session, schema, &new, self.params)?;
         let (batch, effects, pending) =
@@ -195,7 +196,14 @@ impl<'a> Writes<'a> {
         }
         values.truncate(self.schema.columns.len());
         let mut step = WriteBatch::new(&session.branch);
-        delete_all_indexes(session, ov, &mut step, self.schema, &key, &values)?;
+        delete_all_indexes(
+            session,
+            ov,
+            &mut step,
+            self.schema,
+            (&key, &values),
+            &mut self.effects.old_keys,
+        )?;
         step.delete(key.clone());
         ov.apply_batch(&step);
         copy_ops(&step, &mut self.batch);
@@ -313,7 +321,13 @@ impl Session {
             referencing: &self.referencing_tables(),
         };
         cascade(&mut tables, &mut writes.effects, writes.schema, changes)?;
-        check_references(ov, &mut writes.effects, writes.schema, &writes.written)
+        check_references(
+            ov,
+            &mut writes.effects,
+            writes.schema,
+            &writes.written,
+            &self.interrupt,
+        )
     }
 }
 
@@ -328,6 +342,10 @@ struct InBatch<'a, 'v> {
 }
 
 impl Cascade for InBatch<'_, '_> {
+    fn interrupt(&self) -> &Interrupt {
+        &self.session.interrupt
+    }
+
     fn read(&self, f: &mut dyn FnMut(&dyn KvView) -> SqlResult<()>) -> SqlResult<()> {
         f(&*self.ov)
     }
@@ -353,13 +371,21 @@ impl Cascade for InBatch<'_, '_> {
             session.interrupt.tick()?;
             let Some(mut new) = new else {
                 let mut step = WriteBatch::new(&session.branch);
-                delete_all_indexes(session, self.ov, &mut step, child, &key, &old)?;
+                delete_all_indexes(
+                    session,
+                    self.ov,
+                    &mut step,
+                    child,
+                    (&key, &old),
+                    &mut effects.old_keys,
+                )?;
                 step.delete(key.clone());
                 self.ov.apply_batch(&step);
                 copy_ops(&step, self.batch);
                 changes.push((key, ParentChange { old, new: None }));
                 continue;
             };
+            store_as_column_types(child, &mut new);
             compute_generated(session, child, [&mut new])?;
             validate_row(session, child, &new, &[])?;
             let row = (&key[..], &old[..]);

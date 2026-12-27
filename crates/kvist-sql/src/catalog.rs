@@ -16,6 +16,7 @@ use crate::eval::pg_quote_ident;
 use crate::executor::{enum_call_argument, for_each_child};
 use crate::geo::GeometryTypeConstraint;
 use crate::multimodal::VectorMetric;
+use crate::numeric::PgNumeric;
 use crate::parser::optional_rows::marked;
 use crate::pg_catalog::{VECTOR_ARRAY_OID, VECTOR_OID, enum_array_type_oid, enum_type_oid};
 use crate::plpgsql::{TriggerLevel, TriggerTime};
@@ -1190,8 +1191,13 @@ pub fn sequence_state_id(key: &[u8]) -> Option<u32> {
     rest.first_chunk().map(|id| u32::from_be_bytes(*id))
 }
 
+/// Length of a [`row_prefix`].
+pub(crate) const ROW_PREFIX_LEN: usize = 5;
+/// Length of an [`index_prefix`].
+pub(crate) const INDEX_PREFIX_LEN: usize = 9;
+
 pub fn row_prefix(table_id: u32) -> Vec<u8> {
-    let mut k = Vec::with_capacity(5);
+    let mut k = Vec::with_capacity(ROW_PREFIX_LEN);
     k.push(PREFIX_ROW);
     k.extend_from_slice(&table_id.to_be_bytes());
     k
@@ -1220,7 +1226,7 @@ pub fn encode_implicit_row_key(table_id: u32, rowid: u64) -> Vec<u8> {
 }
 
 pub fn index_prefix(table_id: u32, index_id: u32) -> Vec<u8> {
-    let mut k = Vec::with_capacity(9);
+    let mut k = Vec::with_capacity(INDEX_PREFIX_LEN);
     k.push(PREFIX_IDX);
     k.extend_from_slice(&table_id.to_be_bytes());
     k.extend_from_slice(&index_id.to_be_bytes());
@@ -1793,6 +1799,8 @@ pub(crate) struct RowDecoder {
     columns: usize,
     /// Older versions stored `timestamp` as `timestamptz`.
     timestamps: Vec<usize>,
+    /// The first version stored `numeric` as `float8`.
+    numbers: Vec<usize>,
     /// Columns with rows as values, whose types are not stored with them.
     composites: Vec<(usize, DataType)>,
 }
@@ -1812,6 +1820,10 @@ impl RowDecoder {
                 .filter(|(_, t)| is_timestamp(t))
                 .map(|(i, _)| i)
                 .collect(),
+            numbers: types()
+                .filter(|(_, t)| **t == DataType::Numeric)
+                .map(|(i, _)| i)
+                .collect(),
             composites: types()
                 .filter(|(_, t)| t.composite().is_some())
                 .map(|(i, t)| (i, t.clone()))
@@ -1819,10 +1831,17 @@ impl RowDecoder {
         }
     }
 
+    /// Leaves floats in `numeric` columns as they are. Keys of the first version are for those.
+    pub fn with_old_numbers(mut self) -> Self {
+        self.numbers.clear();
+        self
+    }
+
     pub fn decode(&self, raw: &[u8]) -> SqlResult<Vec<Value>> {
         self.check_width(raw)?;
         let mut row = decode_row(raw).or_else(|e| self.decode_fast_insert(raw).ok_or(e))?;
         row.resize(self.columns, Value::Null);
+        self.fix_numbers(&mut row);
         self.fix(&mut row);
         Ok(row)
     }
@@ -1871,17 +1890,24 @@ impl RowDecoder {
         out: &mut [Value],
     ) -> SqlResult<()> {
         let width = self.check_width(raw)?;
-        if let Err(e) = decode_row_into_mask(raw, mask, max_col, out) {
-            let row = self.decode_fast_insert(raw).ok_or(e)?;
-            for ((to, value), _) in out.iter_mut().zip(row).zip(mask).filter(|(_, m)| **m) {
-                *to = value;
+        let has_floats = match decode_row_into_mask(raw, mask, max_col, out) {
+            Ok(has_floats) => has_floats,
+            Err(e) => {
+                let row = self.decode_fast_insert(raw).ok_or(e)?;
+                for ((to, value), _) in out.iter_mut().zip(row).zip(mask).filter(|(_, m)| **m) {
+                    *to = value;
+                }
+                false
             }
-        }
+        };
         // `out` may still hold another row.
         for c in width..max_col {
             if mask[c] {
                 out[c] = Value::Null;
             }
+        }
+        if has_floats {
+            self.fix_numbers(out);
         }
         self.fix(out);
         Ok(())
@@ -1904,10 +1930,19 @@ impl RowDecoder {
         if self.timestamps.contains(&column) {
             drop_time_zone(&mut value);
         }
+        if self.numbers.contains(&column) {
+            to_numeric(&mut value);
+        }
         if let Some((_, ty)) = self.composites.iter().find(|(c, _)| *c == column) {
             restore_type(&mut value, ty);
         }
         Ok(value)
+    }
+
+    fn fix_numbers(&self, row: &mut [Value]) {
+        for &c in &self.numbers {
+            to_numeric(&mut row[c]);
+        }
     }
 
     fn fix(&self, row: &mut [Value]) {
@@ -1918,6 +1953,19 @@ impl RowDecoder {
             restore_type(&mut row[*c], ty);
         }
     }
+}
+
+#[inline]
+fn to_numeric(value: &mut Value) {
+    if let Value::Float64(f) = value {
+        *value = numeric_of(*f);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn numeric_of(f: f64) -> Value {
+    PgNumeric::from_f64(f).map_or(Value::Float64(f), Value::Numeric)
 }
 
 fn drop_time_zone(value: &mut Value) {

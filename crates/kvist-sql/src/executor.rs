@@ -35,6 +35,7 @@ use crate::multimodal::{
     trigram_keys,
 };
 use crate::numeric::PgNumeric;
+use crate::old_keys::{OddKeys, is_other_type, odd_entries, odd_keys};
 use crate::parser::{VARIADIC_ARG, argument_value, base_name, call, parse_sql};
 use crate::planner::{
     BoundExpr, ExplainTables, Planning, ScanPlan, extract_col_for_scan, format_explain_query,
@@ -44,7 +45,8 @@ use crate::plpgsql::{Budget, TriggerEvent};
 use crate::trgm;
 use crate::tsearch;
 use crate::types::{
-    Columns, DataType, Value, encode_row, encode_sort_key, parse_as_of_timestamp_ms, row_not_loaded,
+    Columns, DataType, Value, encode_row, encode_sort_key, parse_as_of_timestamp_ms,
+    row_has_floats, row_not_loaded,
 };
 use crate::typing::{
     check_assignable, common_type, comparable, series_type, static_type, undefined_operator,
@@ -3726,6 +3728,7 @@ impl Session {
                 WriteBatch::new(&self.branch).with_message(format!("INSERT INTO {}", schema.name));
             let mut seen_pks: HashSet<Vec<u8>> = HashSet::with_capacity(input_rows.len());
             let mut pk_vals: Vec<Value> = Vec::with_capacity(schema.primary_key.len());
+            let mut odd = OddKeys::default();
             let mut affected = 0u64;
 
             for (ri, mut row) in input_rows.into_iter().enumerate() {
@@ -3745,8 +3748,15 @@ impl Session {
                     pk_vals.push(row[pi].clone());
                 }
                 let rk = encode_row_key(schema.id, &pk_vals);
-                if !seen_pks.insert(rk.clone()) || (!table_was_empty && base.kv_get(&rk)?.is_some())
-                {
+                let mut exists = !seen_pks.insert(rk.clone());
+                if !exists && !table_was_empty {
+                    exists = base.kv_get(&rk)?.is_some();
+                    for (_, raw) in odd.next_to(&base, &rk, row_pref.len())? {
+                        let old = schema.decode_row(&raw)?;
+                        exists |= schema.primary_key.iter().all(|&c| old[c] == row[c]);
+                    }
+                }
+                if exists {
                     return Err(SqlError::duplicate_key(
                         schema,
                         &schema.primary_key_constraint_name(),
@@ -4025,6 +4035,7 @@ impl Session {
         let tables = tables_of_checks(view, checks)?;
         let by_id: HashMap<u32, &TableSchema> = tables.iter().map(|t| (t.id, t)).collect();
         let mut seen: HashSet<&DeferredUniqueCheck> = HashSet::with_capacity(checks.len());
+        let mut odd = OddKeys::default();
         for check in checks {
             if !seen.insert(check) {
                 continue;
@@ -4037,24 +4048,30 @@ impl Session {
                 continue;
             };
             let hits = view.kv_scan_prefix(&check.prefix)?;
-            let mut live_row: Option<Vec<u8>> = None;
+            let mut live_row: Option<(Vec<u8>, Vec<Value>)> = None;
             let mut count = 0usize;
             for (ik, _) in hits {
                 let hit_rk = index_entry_row_key(&ik, idx.key_len())?;
                 if let Some(raw) = view.kv_get(hit_rk)? {
                     count += 1;
                     if live_row.is_none() {
-                        live_row = Some(raw);
+                        live_row = Some((hit_rk.to_vec(), table.decode_row(&raw)?));
                     }
                     if count > 1 {
                         break;
                     }
                 }
             }
-            if count > 1
-                && let Some(raw) = live_row
+            if count == 1
+                && let Some((rk, row)) = &live_row
+                && let key = (&check.prefix[..], &row[..])
+                && find_old_entry(self, view, table, idx, key, Some(rk), &mut odd)?.is_some()
             {
-                let row = table.decode_row(&raw)?;
+                count += 1;
+            }
+            if count > 1
+                && let Some((_, row)) = live_row
+            {
                 let key = describe_index_key(self, table, idx, &row)?;
                 return Err(SqlError::duplicate_key(table, &idx.name, &key));
             }
@@ -4313,7 +4330,16 @@ impl Session {
         }
         let rk = match pk_val {
             Value::Int64(n) => encode_row_key_i64_stack(schema.id, n).to_vec(),
-            other => encode_row_key(schema.id, &[other]),
+            other => {
+                let rk = encode_row_key(schema.id, &[other]);
+                if !self
+                    .with_view(|v| odd_keys(v, &rk, ROW_PREFIX_LEN))?
+                    .is_empty()
+                {
+                    return Ok(None);
+                }
+                rk
+            }
         };
         let lock_key = self.scope_physical_key(&rk);
 
@@ -4922,7 +4948,16 @@ impl Session {
         if pk_val.has_other_keys() {
             return Ok(None);
         }
-        let rk = self.scope_physical_key(&encode_row_key(schema.id, &[pk_val]));
+        let is_int = matches!(pk_val, Value::Int64(_));
+        let rk = encode_row_key(schema.id, &[pk_val]);
+        if !is_int
+            && !self
+                .with_view(|v| odd_keys(v, &rk, ROW_PREFIX_LEN))?
+                .is_empty()
+        {
+            return Ok(None);
+        }
+        let rk = self.scope_physical_key(&rk);
         let cols: Vec<ColumnInfo> = proj_indices
             .iter()
             .map(|(ci, cname)| ColumnInfo {
@@ -7190,6 +7225,7 @@ impl Session {
                 offer,
                 &base,
                 &stream::FirstPart {
+                    view,
                     table: tbl,
                     alias,
                     names: &names,
@@ -9208,6 +9244,32 @@ pub(crate) fn scan_table_candidates(
     )
 }
 
+/// The rows of index entries. Those in `odd` can be for the same rows: older versions left the
+/// entries of `-0.0` where they were.
+fn read_entries(
+    view: &dyn KvView,
+    rows: &RowDecoder,
+    columns: usize,
+    hits: Vec<(Vec<u8>, Vec<u8>)>,
+    odd: Vec<(Vec<u8>, Vec<u8>)>,
+    interrupt: &Interrupt,
+) -> SqlResult<Vec<(Vec<u8>, Vec<Value>)>> {
+    let mut seen = HashSet::new();
+    let has_odd = !odd.is_empty();
+    let mut out = Vec::with_capacity(hits.len());
+    for (entry, _) in hits.into_iter().chain(odd) {
+        interrupt.tick()?;
+        let rk = index_entry_row_key(&entry, columns)?.to_vec();
+        if has_odd && !seen.insert(rk.clone()) {
+            continue;
+        }
+        if let Some(raw) = view.kv_get(&rk)? {
+            out.push((rk, rows.decode(&raw)?));
+        }
+    }
+    Ok(out)
+}
+
 /// Read the rows that `plan` finds for this `WHERE`. Some of them may not match.
 #[allow(clippy::too_many_arguments)]
 fn run_table_scan(
@@ -9236,11 +9298,14 @@ fn run_table_scan(
                 return all_rows(view, schema, interrupt);
             }
             let rk = encode_row_key(schema.id, &[val]);
-            if let Some(rv) = view.kv_get(&rk)? {
-                Ok(vec![(rk, rows.decode(&rv)?)])
-            } else {
-                Ok(Vec::new())
+            let mut out = Vec::new();
+            for (k, rv) in odd_keys(view, &rk, ROW_PREFIX_LEN)? {
+                out.push((k, rows.decode(&rv)?));
             }
+            if let Some(rv) = view.kv_get(&rk)? {
+                out.push((rk, rows.decode(&rv)?));
+            }
+            Ok(out)
         }
         ScanPlan::IndexScan {
             index_id, key_expr, ..
@@ -9263,16 +9328,9 @@ fn run_table_scan(
                 return all_rows(view, schema, interrupt);
             }
             let pref = encode_index_lookup_prefix(schema.id, index_id, &[val]);
+            let odd = odd_keys(view, &pref, INDEX_PREFIX_LEN)?;
             let hits = view.kv_scan_prefix(&pref)?;
-            let mut out = Vec::with_capacity(hits.len());
-            for (ik, _) in hits {
-                interrupt.tick()?;
-                let rk = index_entry_row_key(&ik, idx.key_len())?.to_vec();
-                if let Some(rv) = view.kv_get(&rk)? {
-                    out.push((rk, rows.decode(&rv)?));
-                }
-            }
-            Ok(out)
+            read_entries(view, &rows, idx.key_len(), hits, odd, interrupt)
         }
         ScanPlan::IndexRangeScan {
             index,
@@ -9282,27 +9340,46 @@ fn run_table_scan(
             ..
         } => {
             let (start_key, end_key) = index_range(schema, index.as_ref(), &low, &high, &env)?;
-            let hits =
-                view.kv_range_limit(start_key.as_deref(), end_key.as_deref(), limit_pushdown)?;
-            let mut out = Vec::with_capacity(hits.len());
-            for (k, v) in hits {
-                interrupt.tick()?;
-                if index.is_none() {
-                    out.push((k, rows.decode(&v)?));
-                    continue;
-                }
-                let rk = index_entry_row_key(&k, 1)?.to_vec();
-                if let Some(rv) = view.kv_get(&rk)? {
-                    out.push((rk, rows.decode(&rv)?));
-                }
+            let prefix = match index {
+                None => ROW_PREFIX_LEN,
+                Some(_) => INDEX_PREFIX_LEN,
+            };
+            // At least one of the two is the key of a value, so it has a tag.
+            let bound = [&start_key, &end_key].into_iter().flatten();
+            let odd = match bound.max_by_key(|k| k.len()) {
+                Some(key) if key.len() > prefix => odd_entries(view, &key[..prefix], key[prefix])?,
+                _ => Vec::new(),
+            };
+            // Some of what is read can be for the same row then.
+            let limit = limit_pushdown.filter(|_| odd.is_empty());
+            let hits = view.kv_range_limit(start_key.as_deref(), end_key.as_deref(), limit)?;
+            if index.is_some() {
+                return read_entries(view, &rows, 1, hits, odd, interrupt);
             }
-            Ok(out)
+            let was_read = |k: &Vec<u8>| {
+                start_key.as_ref().is_none_or(|s| k >= s) && end_key.as_ref().is_none_or(|e| k < e)
+            };
+            let odd = odd.into_iter().filter(|(k, _)| !was_read(k));
+            (hits.into_iter().chain(odd))
+                .map(|(k, v)| {
+                    interrupt.tick()?;
+                    Ok((k, rows.decode(&v)?))
+                })
+                .collect()
         }
         ScanPlan::KeyLookup(lookup) => {
             let mut out = Vec::new();
+            let mut odd = OddKeys::default();
             let Some((_, index_id)) = lookup.index else {
+                let mut odd_rows = HashSet::new();
                 for key in lookup.keys {
                     interrupt.tick()?;
+                    for (rk, rv) in odd.next_to(view, &key, ROW_PREFIX_LEN)? {
+                        interrupt.tick()?;
+                        if odd_rows.insert(rk.clone()) {
+                            out.push((rk, rows.decode(&rv)?));
+                        }
+                    }
                     if !lookup.whole_row_key {
                         for (rk, rv) in view.kv_scan_prefix(&key)? {
                             interrupt.tick()?;
@@ -9320,7 +9397,8 @@ fn run_table_scan(
             let mut row_keys = BTreeSet::new();
             for key in &lookup.keys {
                 interrupt.tick()?;
-                for (entry, _) in view.kv_scan_prefix(key)? {
+                let odd = odd.next_to(view, key, INDEX_PREFIX_LEN)?;
+                for (entry, _) in view.kv_scan_prefix(key)?.into_iter().chain(odd) {
                     row_keys.insert(index_entry_row_key(&entry, width)?.to_vec());
                 }
             }
@@ -10157,11 +10235,73 @@ fn unique_prefix(
     Ok(Some(encode_index_lookup_prefix(schema.id, idx.id, &ivals)))
 }
 
+/// `row` with the types that its columns have now. Older versions may have stored other ones.
+fn as_column_types(schema: &TableSchema, row: &[Value]) -> Vec<Value> {
+    (row.iter().zip(&schema.columns))
+        .map(|(v, c)| {
+            let cast = is_other_type(v, &c.data_type).then(|| v.cast_to(&c.data_type).ok());
+            cast.flatten().unwrap_or_else(|| v.clone())
+        })
+        .collect()
+}
+
+/// Give the values of a row that is written again the types that its columns have now. Then other
+/// sessions find it by its keys, see [`crate::commit::WriteSet::still_valid`]. This leaves out
+/// numbers that a float can't hold, and intervals in text columns: they are equal to several texts.
+fn store_as_column_types(schema: &TableSchema, row: &mut [Value]) {
+    for (v, c) in row.iter_mut().zip(&schema.columns) {
+        if !is_other_type(v, &c.data_type) {
+            continue;
+        }
+        let Ok(cast) = v.cast_to(&c.data_type) else {
+            continue;
+        };
+        let is_same = match v {
+            Value::Interval(_) => false,
+            Value::Numeric(_) => cast.cast_to(&DataType::Numeric).is_ok_and(|n| n == *v),
+            _ => true,
+        };
+        if is_same {
+            *v = cast;
+        }
+    }
+}
+
 /// An existing row that a new one collides with.
 struct Conflict {
     row_key: Vec<u8>,
     /// Id of the unique index, or `None` for the primary key.
     index: Option<u32>,
+}
+
+/// Look for a row that an older version gave another key in `idx` than `prefix`, although it has the
+/// same values as `row`. Returns its row key, which is not `except`.
+fn find_old_entry(
+    session: &Session,
+    view: &dyn KvView,
+    schema: &TableSchema,
+    idx: &IndexSchema,
+    (prefix, row): (&[u8], &[Value]),
+    except: Option<&[u8]>,
+    odd: &mut OddKeys,
+) -> SqlResult<Option<Vec<u8>>> {
+    for (ik, _) in odd.next_to(view, prefix, INDEX_PREFIX_LEN)? {
+        let row_key = index_entry_row_key(&ik, idx.key_len())?;
+        if except == Some(row_key) {
+            continue;
+        }
+        let Some(raw) = view.kv_get(row_key)? else {
+            continue;
+        };
+        let old = schema.decode_row(&raw)?;
+        if index_matches_where(session, schema, idx, &old)?
+            && eval_index_values(session, schema, idx, &old)?
+                == eval_index_values(session, schema, idx, row)?
+        {
+            return Ok(Some(row_key.to_vec()));
+        }
+    }
+    Ok(None)
 }
 
 /// Look for a row that `row` collides with, on the unique keys in `only` or on any. Records the
@@ -10177,14 +10317,27 @@ fn find_conflict(
     only: Option<&Arbiter>,
     skip_deferrable: bool,
 ) -> SqlResult<Option<Conflict>> {
-    if schema.has_pk_row_key()
-        && only.is_none_or(|o| o.primary_key)
-        && view.kv_get(row_key)?.is_some()
-    {
-        return Ok(Some(Conflict {
-            row_key: row_key.to_vec(),
-            index: None,
-        }));
+    if schema.has_pk_row_key() && only.is_none_or(|o| o.primary_key) {
+        let mut found = view.kv_get(row_key)?.map(|_| row_key.to_vec());
+        if found.is_none() {
+            for (k, _) in effects.old_keys.next_to(view, row_key, ROW_PREFIX_LEN)? {
+                // The statement may have moved it.
+                let Some(raw) = view.kv_get(&k)? else {
+                    continue;
+                };
+                let old = schema.decode_row(&raw)?;
+                if schema.primary_key.iter().all(|&c| old[c] == row[c]) {
+                    found = Some(k);
+                    break;
+                }
+            }
+        }
+        if let Some(row_key) = found {
+            return Ok(Some(Conflict {
+                row_key,
+                index: None,
+            }));
+        }
     }
     let checked = |i: &&IndexSchema| {
         (!skip_deferrable || !i.deferrable) && only.is_none_or(|o| o.indexes.contains(&i.id))
@@ -10202,6 +10355,20 @@ fn find_conflict(
                     index: Some(idx.id),
                 }));
             }
+        }
+        if let Some(row_key) = find_old_entry(
+            session,
+            view,
+            schema,
+            idx,
+            (&pref, row),
+            None,
+            &mut effects.old_keys,
+        )? {
+            return Ok(Some(Conflict {
+                row_key,
+                index: Some(idx.id),
+            }));
         }
         effects.unique.push(pref);
     }
@@ -10321,7 +10488,14 @@ fn replace_row(
     let new_rk = primary_key_of(schema, new_row).unwrap_or_else(|| old_rk.to_vec());
     if new_rk != old_rk || !schema.indexes.is_empty() {
         let mut step = WriteBatch::new(&session.branch);
-        delete_all_indexes(session, ov, &mut step, schema, old_rk, old_row)?;
+        delete_all_indexes(
+            session,
+            ov,
+            &mut step,
+            schema,
+            (old_rk, old_row),
+            &mut effects.old_keys,
+        )?;
         step.delete(old_rk);
         ov.apply_batch(&step);
         copy_ops(&step, total_wb);
@@ -10332,6 +10506,10 @@ fn replace_row(
     insert_all_indexes(session, ov, &mut step, schema, &new_rk, new_row)?;
     ov.apply_batch(&step);
     copy_ops(&step, total_wb);
+    let mut values = new_row.iter().zip(&schema.columns);
+    if values.any(|(v, c)| is_other_type(v, &c.data_type)) {
+        effects.old_keys = OddKeys::default();
+    }
     Ok(new_rk)
 }
 
@@ -10498,16 +10676,53 @@ fn delete_row_from_index(
     Ok(())
 }
 
-fn delete_all_indexes(
+/// The first version stored `NUMERIC` as floats, also in the keys of B-Tree indexes. Rows are read
+/// with real numbers, so these keys have to be made from what is stored.
+fn delete_keys_of_old_numbers(
     session: &Session,
     view: &dyn KvView,
     wb: &mut WriteBatch,
     schema: &TableSchema,
     row_key: &[u8],
-    old_row: &[Value],
 ) -> SqlResult<()> {
+    let is_number = |c: usize| schema.columns[c].data_type == DataType::Numeric;
+    let Some(raw) = view.kv_get(row_key)? else {
+        return Ok(());
+    };
+    // Only a row of integers and times may fail here, see `RowDecoder::decode_fast_insert`.
+    if !row_has_floats(&raw).unwrap_or(false) {
+        return Ok(());
+    }
+    let row = RowDecoder::new(schema).with_old_numbers().decode(&raw)?;
+    if !(row.iter().enumerate()).any(|(c, v)| is_number(c) && matches!(v, Value::Float64(_))) {
+        return Ok(());
+    }
+    let is_btree = |i: &&IndexSchema| i.method == IndexMethod::BTree && !idx_has_user_call(i);
+    for idx in schema.indexes.iter().filter(is_btree) {
+        if index_matches_where(session, schema, idx, &row)? {
+            let values = eval_index_values(session, schema, idx, &row)?;
+            wb.delete(encode_index_key(schema.id, idx.id, &values, row_key));
+        }
+    }
+    Ok(())
+}
+
+fn delete_all_indexes(
+    session: &Session,
+    view: &dyn KvView,
+    wb: &mut WriteBatch,
+    schema: &TableSchema,
+    (row_key, old_row): (&[u8], &[Value]),
+    odd: &mut OddKeys,
+) -> SqlResult<()> {
+    let is_number = |c: &usize| schema.columns[*c].data_type == DataType::Numeric;
+    // Most tables have no such keys, and then there is no need to read the row again.
+    let mut has_old_numbers = false;
     for idx in &schema.indexes {
         let has_udf = idx_has_user_call(idx);
+        if idx.is_expression_index() || idx.where_clause.is_some() {
+            has_old_numbers |= (0..schema.columns.len()).any(|c| is_number(&c));
+        }
         match index_matches_where(session, schema, idx, old_row) {
             Ok(false) => {
                 if idx
@@ -10530,6 +10745,10 @@ fn delete_all_indexes(
             IndexMethod::BTree => match eval_index_values(session, schema, idx, old_row) {
                 Ok(ivals) => {
                     let ik = encode_index_key(schema.id, idx.id, &ivals, row_key);
+                    if !has_old_numbers && idx.columns.iter().any(is_number) {
+                        let values = INDEX_PREFIX_LEN..ik.len() - row_key.len();
+                        has_old_numbers = odd.has_other_type(view, &ik, values)?;
+                    }
                     if has_udf && view.kv_get(&ik)?.is_none() {
                         delete_row_from_index(session, view, wb, schema, idx, row_key)?;
                     } else {
@@ -10575,6 +10794,9 @@ fn delete_all_indexes(
             }
             IndexMethod::Gist => {}
         }
+    }
+    if has_old_numbers {
+        delete_keys_of_old_numbers(session, view, wb, schema, row_key)?;
     }
     Ok(())
 }

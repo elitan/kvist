@@ -11,6 +11,8 @@ use crate::ast::{ForeignKeyAction, IndexMethod};
 use crate::catalog::*;
 use crate::commit::{ChildRef, Effects};
 use crate::error::{SqlError, SqlResult, describe_key};
+use crate::interrupt::Interrupt;
+use crate::old_keys::{OddKeys, common_key, is_other_type};
 use crate::types::Value;
 
 /// Child tables larger than this many looked-up keys are scanned once instead.
@@ -161,23 +163,68 @@ fn has_prefix(view: &dyn KvView, prefix: &[u8]) -> SqlResult<bool> {
         .is_empty())
 }
 
-/// Does a row with `cols = vals` exist?
-fn key_exists(
+/// The key and the row of a key that starts with a row prefix, or of an entry of a B-Tree index.
+fn row_of(
     view: &dyn KvView,
     table: &TableSchema,
-    cols: &[usize],
-    vals: &[Value],
-) -> SqlResult<bool> {
+    (key, value): (&[u8], &[u8]),
+) -> SqlResult<Option<(Vec<u8>, Row)>> {
+    if key.first() == Some(&PREFIX_ROW) {
+        return Ok(Some((key.to_vec(), table.decode_row(value)?)));
+    }
+    let index = u32::from_be_bytes(key[5..9].try_into().unwrap_or_default());
+    let Some(idx) = table.indexes.iter().find(|i| i.id == index) else {
+        return Ok(None);
+    };
+    let rk = index_entry_row_key(key, idx.key_len())?.to_vec();
+    let row = (view.kv_get(&rk)?.map(|raw| table.decode_row(&raw))).transpose()?;
+    Ok(row.map(|row| (rk, row)))
+}
+
+/// Where the values begin in a key that starts with a row prefix or an index prefix.
+fn values_start(prefix: &[u8]) -> usize {
+    match prefix.first() {
+        Some(&PREFIX_ROW) => ROW_PREFIX_LEN,
+        _ => INDEX_PREFIX_LEN,
+    }
+}
+
+fn has_values(row: &[Value], cols: &[usize], vals: &[Value]) -> bool {
+    cols.iter().zip(vals).all(|(&c, v)| row[c] == *v)
+}
+
+/// The key of a row with `cols = vals`, or what the key or that of an index entry starts with.
+/// Empty if no key starts with these columns. `None` if there is no such row.
+fn find_key(
+    view: &dyn KvView,
+    table: &TableSchema,
+    (cols, vals): (&[usize], &[Value]),
+    odd: &mut OddKeys,
+    interrupt: &Interrupt,
+) -> SqlResult<Option<Vec<u8>>> {
     if let Some(prefix) = lookup_prefix(table, cols, vals) {
-        return has_prefix(view, &prefix);
+        if has_prefix(view, &prefix)? {
+            return Ok(Some(prefix));
+        }
+        for (key, _) in odd.next_to(view, &prefix, values_start(&prefix))? {
+            // The statement may have changed or deleted the row since.
+            let Some(value) = view.kv_get(&key)? else {
+                continue;
+            };
+            let row = row_of(view, table, (&key, &value))?;
+            if row.is_some_and(|(_, row)| has_values(&row, cols, vals)) {
+                return Ok(Some(key));
+            }
+        }
+        return Ok(None);
     }
     for (_, raw) in view.kv_scan_prefix(&row_prefix(table.id))? {
-        let row = table.decode_row(&raw)?;
-        if cols.iter().zip(vals).all(|(&c, v)| row[c] == *v) {
-            return Ok(true);
+        interrupt.tick()?;
+        if has_values(&table.decode_row(&raw)?, cols, vals) {
+            return Ok(Some(Vec::new()));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Values of `row` in `cols`, or `None` if any is `NULL` (such a key references nothing).
@@ -192,6 +239,7 @@ pub(crate) fn check_references<'a>(
     effects: &mut Effects,
     schema: &TableSchema,
     rows: impl IntoIterator<Item = &'a Row> + Clone,
+    interrupt: &Interrupt,
 ) -> SqlResult<()> {
     for fk in &schema.foreign_keys {
         let parent = load_table_in_schema(view, &fk.ref_schema, &fk.ref_table)?
@@ -199,6 +247,7 @@ pub(crate) fn check_references<'a>(
         let ref_cols = referenced_columns(fk, &parent)?;
         let mut seen = HashSet::new();
         for row in rows.clone() {
+            interrupt.tick()?;
             let Some(vals) = key_of(row, &fk.columns) else {
                 continue;
             };
@@ -212,7 +261,14 @@ pub(crate) fn check_references<'a>(
             if !seen.insert(encode_row_key(0, &vals)) && is_exact {
                 continue;
             }
-            if !is_exact || !key_exists(view, &parent, &ref_cols, &vals)? {
+            let found = match is_exact {
+                true => {
+                    let odd = &mut effects.old_keys;
+                    find_key(view, &parent, (&ref_cols, &vals), odd, interrupt)?
+                }
+                false => None,
+            };
+            let Some(found) = found else {
                 let constraint = fk.constraint_name(&schema.name);
                 let key = describe_key(schema, &fk.columns, row, false);
                 return Err(SqlError::foreign_key_violation(
@@ -224,15 +280,54 @@ pub(crate) fn check_references<'a>(
                     schema,
                     &constraint,
                 ));
-            }
+            };
             // The parent must not be deleted before this commits.
             effects
                 .parents
-                .extend(lookup_prefix(&parent, &ref_cols, &vals));
+                .extend(Some(found).filter(|k| !k.is_empty()));
         }
         effects.catalog.push(parent.catalog_key());
     }
     Ok(())
+}
+
+/// What rows of a child table can reference, by `encode_row_key(0, ..)`.
+struct Referenced<'a, V> {
+    child: &'a TableSchema,
+    cols: &'a [usize],
+    keys: &'a HashMap<Vec<u8>, (Row, V)>,
+    /// The keys by [`common_key`], for rows of older versions. Made for the first one.
+    by_common_key: Option<HashMap<Vec<u8>, Vec<&'a Vec<u8>>>>,
+}
+
+impl<V> Referenced<'_, V> {
+    fn common_key(&self, vals: &[Value]) -> Vec<u8> {
+        let types = self.cols.iter().map(|&c| &self.child.columns[c].data_type);
+        common_key(vals.iter().zip(types))
+    }
+
+    /// The key that `row` references.
+    fn find(&mut self, row: &[Value]) -> Option<Vec<u8>> {
+        let vals = key_of(row, self.cols)?;
+        let enc = encode_row_key(0, &vals);
+        if self.keys.contains_key(&enc) {
+            return Some(enc);
+        }
+        let mut values = vals.iter().zip(self.cols);
+        if !values.any(|(v, &c)| is_other_type(v, &self.child.columns[c].data_type)) {
+            return None;
+        }
+        if self.by_common_key.is_none() {
+            let mut keys: HashMap<_, Vec<_>> = HashMap::with_capacity(self.keys.len());
+            for (enc, (key, _)) in self.keys {
+                keys.entry(self.common_key(key)).or_default().push(enc);
+            }
+            self.by_common_key = Some(keys);
+        }
+        let same = (self.by_common_key.as_ref()?).get(&self.common_key(&vals))?;
+        let found = same.iter().find(|enc| self.keys[**enc].0 == vals);
+        found.map(|enc| (*enc).clone())
+    }
 }
 
 /// Rows of `child` whose `cols` hold one of `keys` (encoded as by `encode_row_key(0, ..)`).
@@ -242,40 +337,53 @@ fn referencing_rows<V>(
     child: &TableSchema,
     cols: &[usize],
     keys: &HashMap<Vec<u8>, (Row, V)>,
+    interrupt: &Interrupt,
 ) -> SqlResult<Vec<(Vec<u8>, Row, Vec<u8>)>> {
     let mut out = Vec::new();
+    let mut referenced = Referenced {
+        child,
+        cols,
+        keys,
+        by_common_key: None,
+    };
     if keys.len() <= MAX_LOOKUPS {
         let prefixes: Option<Vec<_>> = (keys.iter())
             .map(|(enc, (vals, _))| Some((enc, lookup_prefix(child, cols, vals)?)))
             .collect();
         if let Some(prefixes) = prefixes {
+            let mut odd = OddKeys::default();
+            let mut odd_entries = Vec::new();
             for (enc, prefix) in prefixes {
                 for (k, v) in view.kv_scan_prefix(&prefix)? {
-                    if k.first() == Some(&PREFIX_ROW) {
-                        out.push((k, child.decode_row(&v)?, enc.clone()));
-                        continue;
-                    }
-                    // `prefix` came from the primary key or one of the B-Tree indexes.
-                    let index = u32::from_be_bytes(k[5..9].try_into().unwrap_or_default());
-                    let Some(idx) = child.indexes.iter().find(|i| i.id == index) else {
-                        continue;
-                    };
-                    let rk = index_entry_row_key(&k, idx.key_len())?.to_vec();
-                    if let Some(raw) = view.kv_get(&rk)? {
-                        out.push((rk, child.decode_row(&raw)?, enc.clone()));
-                    }
+                    interrupt.tick()?;
+                    let row = row_of(view, child, (&k, &v))?;
+                    out.extend(row.map(|(rk, row)| (rk, row, enc.clone())));
+                }
+                odd_entries.extend(odd.next_to(view, &prefix, values_start(&prefix))?);
+            }
+            if odd_entries.is_empty() {
+                return Ok(out);
+            }
+            let mut seen: HashSet<Vec<u8>> = out.iter().map(|(rk, ..)| rk.clone()).collect();
+            for (k, v) in odd_entries {
+                interrupt.tick()?;
+                let Some((rk, row)) = row_of(view, child, (&k, &v))? else {
+                    continue;
+                };
+                if let Some(enc) = referenced.find(&row)
+                    && seen.insert(rk.clone())
+                {
+                    out.push((rk, row, enc));
                 }
             }
             return Ok(out);
         }
     }
     for (rk, raw) in view.kv_scan_prefix(&row_prefix(child.id))? {
+        interrupt.tick()?;
         let row = child.decode_row(&raw)?;
-        if let Some(vals) = key_of(&row, cols) {
-            let enc = encode_row_key(0, &vals);
-            if keys.contains_key(&enc) {
-                out.push((rk, row, enc));
-            }
+        if let Some(enc) = referenced.find(&row) {
+            out.push((rk, row, enc));
         }
     }
     Ok(out)
@@ -324,6 +432,9 @@ pub(crate) struct ChildRow {
 
 /// What `ON DELETE` / `ON UPDATE` actions work on.
 pub(crate) trait Cascade {
+    /// Stops the statement.
+    fn interrupt(&self) -> &Interrupt;
+
     /// Read the tables as they are now.
     fn read(&self, f: &mut dyn FnMut(&dyn KvView) -> SqlResult<()>) -> SqlResult<()>;
 
@@ -437,7 +548,7 @@ pub(crate) fn cascade(
                 };
                 let mut found = Vec::new();
                 tables.read(&mut |view| {
-                    found = referencing_rows(view, child, &fk.columns, &keys)?;
+                    found = referencing_rows(view, child, &fk.columns, &keys, tables.interrupt())?;
                     Ok(())
                 })?;
                 let mut rows = Vec::with_capacity(found.len());
@@ -489,7 +600,7 @@ pub(crate) fn cascade(
         }
     }
     tables.read(&mut |view| {
-        check_no_action(view, std::mem::take(&mut no_action))?;
+        check_no_action(view, std::mem::take(&mut no_action), tables.interrupt())?;
         // Cascaded columns may be part of other foreign keys, or not fit the new value exactly.
         for (child, keys) in std::mem::take(&mut updated).into_values() {
             let mut rows = Vec::new();
@@ -500,7 +611,7 @@ pub(crate) fn cascade(
                         .transpose()?,
                 );
             }
-            check_references(view, effects, &child, &rows)?;
+            check_references(view, effects, &child, &rows, tables.interrupt())?;
         }
         Ok(())
     })
@@ -516,21 +627,26 @@ type NoAction = (
     HashMap<Vec<u8>, (Row, Option<Row>)>,
 );
 
-fn check_no_action(view: &dyn KvView, keys: Vec<NoAction>) -> SqlResult<()> {
+fn check_no_action(view: &dyn KvView, keys: Vec<NoAction>, interrupt: &Interrupt) -> SqlResult<()> {
+    let mut odd = OddKeys::default();
     for (parent, ref_cols, child, fk, mut keys) in keys {
         let mut gone = HashMap::new();
         for (enc, (old, new)) in keys.drain() {
+            interrupt.tick()?;
             let vals = (old.iter().zip(&ref_cols))
                 .map(|(v, &c)| v.cast_to(&parent.columns[c].data_type))
                 .collect::<SqlResult<Row>>()?;
-            if !key_exists(view, &parent, &ref_cols, &vals)? {
+            let found = find_key(view, &parent, (&ref_cols, &vals), &mut odd, interrupt)?;
+            if found.is_none() {
                 gone.insert(enc, (old, new));
             }
         }
         if gone.is_empty() {
             continue;
         }
-        if let Some((_, _, enc)) = referencing_rows(view, &child, &fk.columns, &gone)?.first() {
+        if let Some((_, _, enc)) =
+            referencing_rows(view, &child, &fk.columns, &gone, interrupt)?.first()
+        {
             let parent = (&*parent, ref_cols.as_slice());
             let action = ForeignKeyAction::NoAction;
             return Err(still_referenced(parent, &gone[enc].0, &child, &fk, action));
