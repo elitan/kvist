@@ -761,6 +761,46 @@ mod tests {
         }
     }
 
+    /// Also for conditions that are not compiled, unless the join needs the other rows.
+    #[test]
+    fn conditions_on_one_table_are_checked_in_its_scan() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE a (id INT PRIMARY KEY, t TEXT, j JSONB);
+             INSERT INTO a SELECT i, 'T' || i, jsonb_build_object('v', i)
+             FROM generate_series(1, 5000) i;
+             CREATE TABLE b (id INT PRIMARY KEY, t TEXT, j JSONB); INSERT INTO b SELECT * FROM a",
+        )
+        .unwrap();
+        for (from, rows, kept) in [
+            ("a JOIN b ON b.id = a.id WHERE lower(b.t) = 't7'", 1, 1),
+            ("a JOIN b ON b.id = a.id WHERE b.j->>'v' = '7'", 1, 1),
+            ("a JOIN b ON b.id = a.id AND b.t ILIKE '%t499%'", 11, 11),
+            ("a, b WHERE b.id = a.id AND lower(b.t) = 't7'", 1, 1),
+            ("a JOIN b ON b.id = a.id WHERE lower(a.t) = 't7'", 1, 1),
+            ("a LEFT JOIN b ON b.id = a.id WHERE lower(a.t) = 't7'", 1, 1),
+            // Without a match, `b.t` is NULL.
+            (
+                "a LEFT JOIN b ON b.id = a.id + 1 WHERE coalesce(b.t, 'T7') = 'T7'",
+                2,
+                4999,
+            ),
+            // It fails for every row, so the join has to tell whether one has a match.
+            (
+                "a JOIN b ON b.id = a.id + 5000 WHERE abs(b.t::int) = 7",
+                0,
+                5000,
+            ),
+        ] {
+            KEPT_ROWS.set(0);
+            let sql = format!("SELECT count(*) FROM {from}");
+            assert_eq!(count(&mut s, &sql).0, rows.to_string(), "{sql}");
+            // The keys of the other table may let some more rows pass.
+            let n = KEPT_ROWS.get();
+            assert!(n >= kept && n <= kept + kept / 50 + 100, "{n} rows: {sql}");
+        }
+    }
+
     /// Write rows as an older version did. The first column is the primary key.
     fn put_rows(s: &Session, table: &str, rows: &[Row]) {
         let view = s.store().read_branch("main").unwrap();

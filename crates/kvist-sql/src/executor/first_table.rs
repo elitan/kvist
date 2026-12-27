@@ -1,5 +1,6 @@
 //! Applying `WHERE` to the first table of `FROM` before it is joined.
 
+use super::parallel_filter::needs_table_check;
 use super::*;
 use crate::key_lookup::{KnownRows, estimate_cost};
 
@@ -73,7 +74,12 @@ impl Session {
             // Many rows are faster to read from the table than through an index. For lateral joins,
             // reading them is the smaller part.
             let has_lateral = sel.joins.iter().any(|j| is_lateral(&j.right));
-            if !has_lateral && (all_inner || condition.is_some()) {
+            let has_filter = || {
+                condition.is_some()
+                    || (early.all().zip(early.used_of_all(used)))
+                        .any(|(c, used)| !used && needs_table_check(c, &names, params))
+            };
+            if !has_lateral && (all_inner || has_filter()) {
                 let reads = OuterReads::default();
                 let bound = (condition.as_ref().filter(|_| use_outer))
                     .map(|c| bind_outer_refs(c, &table, Some(qual), &early.outer, &reads));

@@ -6,10 +6,12 @@
 //! [`thread_state`] has, so a condition may only use the row, the parameters and the functions in
 //! [`ROW_FUNCTIONS`].
 //!
-//! The usual way decides what fails: if there is an error for any row, it reads the table again.
+//! The usual way decides what fails: if there is an error for any row, it reads the table again. For
+//! the tables of a join, see [`TableCheck`].
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
+use super::levels::for_each_column;
 use super::select::for_each_child;
 use super::stream::{holds, mark_columns};
 use super::*;
@@ -308,6 +310,126 @@ impl Session {
             params,
             branch: &self.branch,
         })
+    }
+}
+
+/// If a condition fails for this many rows of a table, the others are not checked before the join.
+const MOST_FAILURES: usize = 100;
+
+/// Conditions on one table of a join that [`compile_expr`] does not know, in their order.
+///
+/// Not every row of the table is one of the join, so one that fails here must not fail the query. It
+/// is kept, and the condition is checked again after the join.
+pub(super) struct TableCheck<'a> {
+    conditions: Vec<TableCondition<'a>>,
+    names: &'a [(Option<String>, String)],
+    types: &'a [DataType],
+    params: &'a [Value],
+    branch: &'a str,
+    interrupt: &'a Interrupt,
+}
+
+struct TableCondition<'a> {
+    /// In the list that they come from.
+    place: usize,
+    compiled: Option<CompiledExpr>,
+    condition: Cow<'a, Expr>,
+    /// For how many rows it failed.
+    failures: AtomicUsize,
+}
+
+impl TableCheck<'_> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.conditions.is_empty()
+    }
+
+    /// Mark the columns that they use.
+    pub(super) fn mark_columns(&self, columns: &mut [bool]) {
+        for c in &self.conditions {
+            mark_columns(&c.condition, self.names, columns);
+        }
+    }
+
+    /// `false` if a condition is sure to leave out `row`.
+    pub(super) fn may_match(&self, row: &[Value]) -> SqlResult<bool> {
+        let env = RowEnv {
+            col_names: self.names,
+            types: self.types,
+            ..RowEnv::empty(self.params, self.branch)
+        };
+        for c in &self.conditions {
+            if c.failures.load(Relaxed) >= MOST_FAILURES {
+                return Ok(true);
+            }
+            match holds(c.compiled.as_ref(), &c.condition, row, &env) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(e @ (SqlError::ColumnNotRead { .. } | SqlError::Store(_))) => return Err(e),
+                Err(_) => {
+                    // It may have been stopped.
+                    self.interrupt.check()?;
+                    c.failures.fetch_add(1, Relaxed);
+                    // The next ones could leave out the row, and with it the error.
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// The places of the conditions that hold for all rows that were kept.
+    pub(super) fn checked(&self) -> impl Iterator<Item = usize> {
+        (self.conditions.iter())
+            .take_while(|c| c.failures.load(Relaxed) == 0)
+            .map(|c| c.place)
+    }
+}
+
+/// Is `condition` one on a table with these columns that only [`TableCheck`] can check while it is read?
+pub(super) fn needs_table_check(
+    condition: &Expr,
+    names: &[(Option<String>, String)],
+    params: &[Value],
+) -> bool {
+    let mut has_column = false;
+    for_each_column(condition, &mut |_, _| has_column = true);
+    has_column
+        && is_row_expr(condition, names, MAX_DEPTH)
+        && compile_expr(condition, names, params).is_none()
+}
+
+impl Session {
+    /// Those of `conditions` that `skip` does not have, and that need only this table.
+    pub(super) fn table_check<'a>(
+        &'a self,
+        conditions: &[&'a Expr],
+        skip: &[bool],
+        (names, types): (&'a [(Option<String>, String)], &'a [DataType]),
+        params: &'a [Value],
+        ctes: &CteMap,
+    ) -> TableCheck<'a> {
+        let conditions = (conditions.iter().zip(skip).enumerate())
+            .filter(|(_, (c, skip))| !**skip && needs_table_check(c, names, params))
+            .filter_map(|(place, (c, _))| {
+                // If its types are wrong, that is reported after the join.
+                let condition = self
+                    .resolve_condition(c, "WHERE", names, types, ctes)
+                    .ok()?;
+                is_row_expr(&condition, names, MAX_DEPTH).then(|| TableCondition {
+                    place,
+                    compiled: compile_expr(&condition, names, params),
+                    condition,
+                    failures: AtomicUsize::new(0),
+                })
+            });
+        TableCheck {
+            conditions: conditions.collect(),
+            names,
+            types,
+            params,
+            branch: &self.branch,
+            interrupt: &self.interrupt,
+        }
     }
 }
 

@@ -193,9 +193,13 @@ impl Session {
                 let of_joins = of_joins.into_iter().flatten().map(|c| &**c);
                 let (conjuncts, used) = filter.unwrap_or_default();
                 let all: Vec<&Expr> = conjuncts.iter().copied().chain(of_joins).collect();
-                let of_left: Vec<bool> = (all.iter())
-                    .map(|c| uses_left(c, left, &table.table.schema))
-                    .collect();
+                // `join_commas` checks those that are compiled: there they must not fail.
+                let is_comma = join.join_type == JoinType::Cross;
+                let is_later = |c: &Expr| {
+                    is_comma && compile_expr(c, &names, params).is_some()
+                        || uses_left(c, left, &table.table.schema)
+                };
+                let of_left: Vec<bool> = all.iter().map(|c| is_later(c)).collect();
                 let scan = |all: &[&Expr], used: &mut [bool]| {
                     let mut skip: Vec<bool> = (used.iter().chain(repeat(&false)))
                         .zip(&of_left[..all.len()])

@@ -10,6 +10,7 @@ use super::exists::is_volatile;
 use super::first_table::max_lookup_cost;
 use super::joined_table::{JoinedKeys, RightTable, equal_pairs};
 use super::joins::names_later_table;
+use super::parallel_filter::needs_table_check;
 use super::select::{Bindings, column_of};
 use super::*;
 use crate::parser::may_be_named;
@@ -38,6 +39,8 @@ struct Source<'a> {
     rows: u64,
     /// The conditions on this table alone.
     own: Vec<&'a Expr>,
+    /// Those on this table alone that are only checked while it is read.
+    checked: Vec<&'a Expr>,
 }
 
 impl Source<'_> {
@@ -326,6 +329,7 @@ impl Session {
                     names: own_names,
                     rows: 0,
                     own: Vec::new(),
+                    checked: Vec::new(),
                 };
                 // Before any work for the other tables, as most of these queries are fast.
                 if place == 0 && ctes.is_empty() {
@@ -423,8 +427,12 @@ impl Session {
                 is_own
             };
             source.own = conjuncts.iter().filter(is_own).copied().collect();
+            source.checked = (conjuncts.iter().copied())
+                .filter(|c| needs_table_check(c, &source.names, params))
+                .collect();
         }
-        if few.is_empty() && tables.iter().all(|s| s.place == 0 || s.own.is_empty()) {
+        let has_none = |s: &Source<'_>| s.own.is_empty() && s.checked.is_empty();
+        if few.is_empty() && tables.iter().all(|s| s.place == 0 || has_none(s)) {
             return Ok(None);
         }
         tables[0].rows = self.rough_rows(&tables[0].table)?;
@@ -606,7 +614,8 @@ impl Session {
         let mut next = None;
         if found.tables.is_empty() {
             let has_filter = |s: &Source<'_>| {
-                (s.own.iter()).any(|c| compile_expr(c, &s.names, early.params).is_some())
+                !s.checked.is_empty()
+                    || (s.own.iter()).any(|c| compile_expr(c, &s.names, early.params).is_some())
             };
             next = (left.iter())
                 .filter(|(s, _)| s.place > 0 && is_small(s) && s.rows <= MOST_SCANNED)
@@ -627,11 +636,12 @@ impl Session {
         let Some((source, keys)) = next else {
             return Ok((0, None));
         };
+        let conditions = [&source.own[..], &source.checked].concat();
         let rel = self.try_streaming_filtered_scan(
             (source.qual, &source.table),
             columns,
-            &source.own,
-            &mut vec![false; source.own.len()],
+            &conditions,
+            &mut vec![false; conditions.len()],
             &keys,
             early.params,
             ctes,
@@ -863,6 +873,16 @@ mod tests {
                 "users u JOIN plans p ON p.id = u.plan_id WHERE p.name = 'plan 7'",
                 20,
                 &["plans"],
+            ),
+            (
+                "orders o JOIN users u ON u.id = o.user_id WHERE lower(u.email) = 'u5'",
+                50,
+                &["users"],
+            ),
+            (
+                "orders o, users u WHERE u.id = o.user_id AND u.email ILIKE '%U55'",
+                50,
+                &["users"],
             ),
             // Nothing is found, so nothing else is read.
             (
