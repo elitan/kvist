@@ -184,7 +184,7 @@ fn lookups_use_expression_indexes() {
         // What is in the index may be out of date.
         (
             "SELECT id FROM t WHERE (now() < '2100-01-01') = false",
-            "SeqScan",
+            "NoRows",
             "",
         ),
     ] {

@@ -354,6 +354,7 @@ pub(crate) fn estimate_cost(
             };
             (range, rows_per_lookup)
         }
+        ScanPlan::NoRows { .. } => return Ok(0),
         // Unknown.
         _ => return Ok(FEW_LOOKUPS),
     };

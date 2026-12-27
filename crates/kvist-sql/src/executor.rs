@@ -109,6 +109,7 @@ mod writes;
 use catalog_tables::{ReadBefore, is_system_name};
 use columns::compute_generated;
 pub(crate) use columns::find_mutable_call;
+pub(crate) use constants::is_never_true;
 pub use copy::{CopyIn, CopyOut};
 use describe::{series_name, settle_types, unnest_names, values_types};
 pub(crate) use enums::enum_call_argument;
@@ -6096,7 +6097,7 @@ impl Session {
                 .is_ok_and(|cost| cost <= (size / STREAMED_ROWS_PER_INDEX_ROW).max(FEW_LOOKUPS))
         };
         let is_faster = match &lookup {
-            ScanPlan::KeyLookup(_) => true,
+            ScanPlan::KeyLookup(_) | ScanPlan::NoRows { .. } => true,
             ScanPlan::PkLookup { .. } | ScanPlan::IndexScan { .. } => is_cheap(),
             // The estimate does not know how many keys of older versions there are.
             ScanPlan::IndexRangeScan {
@@ -10070,6 +10071,7 @@ fn run_table_scan(
             }
             Ok(out)
         }
+        ScanPlan::NoRows { .. } => Ok(Vec::new()),
         ScanPlan::SeqScan { limit_pushdown, .. } => {
             *was_full_scan = true;
             let pref = row_prefix(schema.id);
@@ -11641,7 +11643,7 @@ fn query_may_write(q: &Query) -> bool {
 }
 
 /// Whether evaluating `expr` again for the same row may give another result.
-fn contains_volatile(expr: &Expr) -> bool {
+pub(crate) fn contains_volatile(expr: &Expr) -> bool {
     let any = |exprs: &[Expr]| exprs.iter().any(contains_volatile);
     match expr {
         Expr::Literal(_) | Expr::Param(_) | Expr::Identifier(_) | Expr::CompoundIdent(_) => false,

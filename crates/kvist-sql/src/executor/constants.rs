@@ -16,7 +16,7 @@ impl Session {
         params: &[Value],
     ) -> Cow<'e, Expr> {
         let env = RowEnv::empty(params, &self.branch);
-        self.fold_with(condition, |e| fixed_value(e, &env))
+        self.fold_with(condition, &env, |e| fixed_value(e, &env))
     }
 
     /// The same before the types of `condition` are resolved, for use before a join.
@@ -27,7 +27,7 @@ impl Session {
         ctes: &CteMap,
     ) -> Cow<'e, Expr> {
         let env = RowEnv::empty(params, &self.branch);
-        self.fold_with(condition, |e| {
+        self.fold_with(condition, &env, |e| {
             fixed_value(&*self.resolve_expr(e, &[], &[], ctes).ok()?, &env).filter(shows_type)
         })
     }
@@ -76,6 +76,7 @@ impl Session {
     fn fold_with<'e>(
         &self,
         condition: &'e Expr,
+        env: &RowEnv<'_>,
         value: impl Fn(&Expr) -> Option<Value>,
     ) -> Cow<'e, Expr> {
         let mut found = false;
@@ -98,6 +99,10 @@ impl Session {
                 *e = Expr::Literal(value);
             }
         });
+        // It would read nothing then, and so never run again, whatever a setting is later.
+        if is_live && is_never_true(&folded, env) && !is_never_true(condition, env) {
+            return Cow::Borrowed(condition);
+        }
         Cow::Owned(folded)
     }
 }
@@ -108,6 +113,35 @@ fn fixed_value(e: &Expr, env: &RowEnv<'_>) -> Option<Value> {
     eval_expr(e, env)
         .ok()
         .filter(|_| volatile_calls() == before)
+}
+
+/// Is `condition` false or NULL for every row, whatever is in it? Clients send `WHERE 1 = 0` for an
+/// empty list. If a condition before that may have an effect, or fails, say no.
+pub(crate) fn is_never_true(condition: &Expr, env: &RowEnv<'_>) -> bool {
+    /// `None` if `e` does not decide it, so that what follows matters.
+    fn decide(e: &Expr, env: &RowEnv<'_>) -> Option<bool> {
+        if let Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } = e
+        {
+            return decide(left, env).or_else(|| decide(right, env));
+        }
+        if contains_volatile(e) {
+            return Some(false);
+        }
+        // What depends on time or on settings can be true later, for a live query.
+        if !is_constant(e) || contains_subquery(e) || find_mutable_call(e).is_some() {
+            return None;
+        }
+        match fixed_value(e, env) {
+            Some(Value::Null | Value::Bool(false)) => Some(true),
+            Some(_) => None,
+            None => Some(false),
+        }
+    }
+    decide(condition, env) == Some(true)
 }
 
 /// Does `value` alone tell its type? An array without items does not.
