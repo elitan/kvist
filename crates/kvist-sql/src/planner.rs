@@ -29,7 +29,7 @@ use crate::executor::{
 use crate::interrupt::Interrupt;
 use crate::key_lookup::{KeyLookup, KnownRows, find_key_lookup, has_one_key_per_value, is_rounded};
 use crate::multimodal::VectorMetric;
-use crate::partial_index::lists_all;
+use crate::partial_index::{has_entries_for_all, lists_all};
 use crate::range_scan::cheapest_scan;
 use crate::stored_times::{has_times, is_time, passes_times, pin_times, uses_session_zone};
 use crate::time_zone;
@@ -511,24 +511,14 @@ fn plan_by_rules(
         }
     }
 
-    // 4b. The same for an index whose first key is an expression, like `lower(email)`
+    // 4b. The same for an index whose first key is an expression, like `lower(email)`. Partial ones
+    // that can find many rows are left to `cheapest_scan`.
     if let Some(w) = where_clause {
-        for idx in &schema.indexes {
-            if idx.method == IndexMethod::BTree
-                && idx.where_clause.is_none()
-                && idx.is_expression_index()
-                && let Some(key_type) = idx.leading_type(schema)
-                && has_one_key_per_value(key_type)
-                && let Some(key_expr) = find_expression_key(w, idx, schema, alias)
-                && !is_rounded_constant(key_expr, key_type, env)
-            {
-                return ScanPlan::IndexScan {
-                    table: schema.name.clone(),
-                    index_name: idx.name.clone(),
-                    index_id: idx.id,
-                    key_expr: key_expr.clone(),
-                };
-            }
+        let found = expression_lookups(schema, alias, w, env)
+            .filter(|(idx, _)| idx.finds_one_row() || idx.where_clause.is_none())
+            .min_by_key(|(idx, _)| !idx.finds_one_row());
+        if let Some((_, plan)) = found {
+            return plan;
         }
     }
 
@@ -929,6 +919,32 @@ fn find_expression_key<'a>(
             .map(|(_, value)| &**value),
         _ => None,
     }
+}
+
+/// The indexes whose first key is an expression that `filter` compares with a constant.
+pub(crate) fn expression_lookups<'a>(
+    schema: &'a TableSchema,
+    alias: Option<&'a str>,
+    filter: &'a Expr,
+    env: &'a RowEnv<'_>,
+) -> impl Iterator<Item = (&'a IndexSchema, ScanPlan)> {
+    let indexes = schema.indexes.iter().filter(|i| i.is_expression_index());
+    indexes.filter_map(move |idx| {
+        let key_type = idx.leading_type(schema)?;
+        let key_expr = find_expression_key(filter, idx, schema, alias)?;
+        let is_usable = has_one_key_per_value(key_type)
+            && !is_rounded_constant(key_expr, key_type, env)
+            && has_entries_for_all(idx, schema, alias, Some(filter), env);
+        is_usable.then(|| {
+            let plan = ScanPlan::IndexScan {
+                table: schema.name.clone(),
+                index_name: idx.name.clone(),
+                index_id: idx.id,
+                key_expr: key_expr.clone(),
+            };
+            (idx, plan)
+        })
+    })
 }
 
 /// A condition that must hold for `expr` to be true and that trigrams help to check: the operator,

@@ -9,7 +9,8 @@ use crate::key_lookup::{
     FEW_LOOKUPS, FEW_PENDING_WRITES, Work, has_one_key, has_one_key_per_value, lookup_keys, work_of,
 };
 use crate::planner::{
-    BoundExpr, KeyValue, Planning, Predicates, ScanPlan, build_range_bounds, has_sorted_column_keys,
+    BoundExpr, KeyValue, Planning, Predicates, ScanPlan, build_range_bounds, expression_lookups,
+    has_sorted_column_keys,
 };
 
 /// So many rows of an index range are kept in memory, instead of a scan that is sent while it runs.
@@ -159,6 +160,9 @@ impl Candidate {
 
 /// Are all rows of `range` surely among those that `plan` reads?
 fn reads_no_others(schema: &TableSchema, range: &ScanPlan, plan: &ScanPlan) -> bool {
+    if matches!(plan, ScanPlan::SeqScan { .. }) {
+        return true;
+    }
     let ScanPlan::IndexRangeScan { index, eq, .. } = range else {
         return false;
     };
@@ -182,7 +186,6 @@ fn reads_no_others(schema: &TableSchema, range: &ScanPlan, plan: &ScanPlan) -> b
         return false;
     }
     match plan {
-        ScanPlan::SeqScan { .. } => true,
         ScanPlan::IndexScan { index_id, .. } => {
             let index = schema.indexes.iter().find(|i| i.id == *index_id);
             let column = index.and_then(|i| i.columns.first());
@@ -219,7 +222,7 @@ pub(crate) fn cheapest_scan(
         ScanPlan::IndexRangeScan { index, .. } => Some(index.as_ref().map(|(_, id, _)| *id)),
         ScanPlan::IndexScan { index_id, .. } => {
             let index = schema.indexes.iter().find(|i| i.id == *index_id);
-            if index.is_some_and(|i| i.unique && i.key_len() == 1) {
+            if index.is_some_and(IndexSchema::finds_one_row) {
                 // At most one row.
                 return Ok(plan);
             }
@@ -272,7 +275,13 @@ pub(crate) fn cheapest_scan(
             others.extend(range.or_else(|| whole_index(schema, index?, equal)));
         }
     }
+    if has_partial {
+        let lookups = expression_lookups(schema, alias, filter, planning.env);
+        let partial = lookups.filter(|(index, _)| index.where_clause.is_some());
+        others.extend(partial.map(|(_, plan)| plan));
+    }
     let equal_columns = |plan: &ScanPlan| match plan {
+        ScanPlan::IndexScan { .. } => 1,
         ScanPlan::IndexRangeScan { eq, .. } => eq.len(),
         _ => 0,
     };
@@ -401,7 +410,7 @@ pub(crate) fn cheapest_scan(
             }
             // Only `plan` has to work.
             Some(mut other) => {
-                let mut replaces = false;
+                let mut replaces = reads_table && matches!(other, ScanPlan::IndexScan { .. });
                 // Any of its rows will do, unless other conditions leave them out.
                 let stops_early = is_whole_index(&other) && order_by.is_empty() && limit.is_some();
                 if let ScanPlan::IndexRangeScan {
