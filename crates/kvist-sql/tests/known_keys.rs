@@ -104,7 +104,12 @@ fn joined(rng: &mut Rng) -> String {
             rng.pick(&["id", "n", "f"]),
             rng.pick(&["id", "n", "f"])
         ),
-        2 => "t.a = s.a AND t.b = s.b".into(),
+        2 => (rng.pick(&[
+            "t.a = s.a AND t.b = s.b",
+            "s.b = t.b AND s.k = t.a",
+            "t.a = s.a AND t.b = s.b AND t.n = s.n",
+        ]))
+        .into(),
         3 => format!("s.{c} = t.{c}"),
         _ => format!("t.{c} = s.{c}"),
     }
@@ -721,6 +726,40 @@ fn many_keys_still_scan() {
             run(&mut sess(&st), "INSERT INTO t VALUES (7777, 7777, 1)");
             let got = code(&mut s, "INSERT INTO s VALUES (9000, 1, 1); COMMIT");
             assert_eq!(got, want, "{sql}");
+        }
+    }
+}
+
+/// With several key columns, only the pairs that the other table has are looked up, not every first
+/// value with every second one.
+#[test]
+fn several_columns_are_looked_up_together() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE p (a INT, b INT, v INT, PRIMARY KEY (a, b));
+         INSERT INTO p SELECT i / 200, i % 200, i FROM generate_series(0, 19999) i;
+         CREATE TABLE e (id INT PRIMARY KEY, a INT, b INT, v INT);
+         CREATE INDEX e_b_a_v ON e (b, a, v);
+         INSERT INTO e SELECT i, i / 200, i % 200, i FROM generate_series(0, 19999) i;
+         CREATE TABLE s (a INT, b INT);
+         INSERT INTO s SELECT i, i * 7 % 200 FROM generate_series(1, 50) i;
+         INSERT INTO s VALUES (NULL, 3), (4, NULL), (3, 21), (999, 1)",
+    );
+    for table in ["p", "e"] {
+        for sql in [
+            "UPDATE t SET v = -1 FROM s WHERE t.a = s.a AND t.b = s.b RETURNING t.v",
+            "DELETE FROM t USING s WHERE s.b = t.b AND s.a = t.a RETURNING t.v",
+        ] {
+            let sql = (sql.replace("UPDATE t", &format!("UPDATE {table} t")))
+                .replace("FROM t", &format!("FROM {table} t"));
+            run(&mut s, "BEGIN; SET LOCAL kvist.track_reads = on");
+            assert_eq!(q(&mut s, &sql).split(';').count(), 50, "{sql}");
+            let reads = reads(&mut s);
+            // Reading all of the table would be one.
+            assert!((50..400).contains(&reads), "{sql}: {reads}");
+            run(&mut s, "ROLLBACK");
         }
     }
 }

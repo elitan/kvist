@@ -1,7 +1,7 @@
 //! Applying `WHERE` to the first table of `FROM` before it is joined.
 
 use super::*;
-use crate::key_lookup::estimate_cost;
+use crate::key_lookup::{KnownRows, estimate_cost};
 
 /// Up to which cost looking up rows of a table of this size is faster than reading it on all cores.
 pub(super) fn max_lookup_cost(rows: u64) -> u64 {
@@ -23,7 +23,17 @@ impl Session {
         let (sel, params) = (early.sel, early.params);
         let first = &sel.from[0];
         if limit.is_some() {
-            return self.scan_table_factor(first, columns, None, &[], limit, params, ctes, None);
+            return self.scan_table_factor(
+                first,
+                columns,
+                None,
+                &[],
+                limit,
+                params,
+                ctes,
+                None,
+                &[],
+            );
         }
         let use_outer = self.may_use_outer(&early.outer);
         // Drop the rows that `early` leaves out without other tables.
@@ -63,7 +73,7 @@ impl Session {
                     .map(|c| bind_outer_refs(c, &table, Some(qual), &early.outer, &reads));
                 let bound = bound.as_ref().or(condition.as_ref());
                 let max_cost = max_lookup_cost(self.rough_rows(&table)?);
-                let plan = match self.plan_early_scan(&table, qual, bound, params, max_cost) {
+                let plan = match self.plan_early_scan(&table, qual, bound, params, max_cost, &[]) {
                     Ok(plan) => {
                         // Each way to read the table notes itself what it uses the values for.
                         reads.not_used();
@@ -114,7 +124,7 @@ impl Session {
         }
         let scan = |c| {
             self.scan_in_mode(mode, || {
-                self.scan_table_factor(first, columns, c, &[], None, params, ctes, None)
+                self.scan_table_factor(first, columns, c, &[], None, params, ctes, None, &[])
             })
         };
         let (names, types, mut rows) = match scan(condition.as_ref()) {
@@ -158,6 +168,7 @@ impl Session {
 
     /// How to find the rows of `table` that meet `condition`, and whether that is faster than
     /// reading the table on all cores.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_early_scan(
         &self,
         table: &TableSchema,
@@ -165,6 +176,7 @@ impl Session {
         condition: Option<&Expr>,
         params: &[Value],
         max_lookup_cost: u64,
+        known_rows: &[KnownRows],
     ) -> SqlResult<(ScanPlan, bool)> {
         let condition = condition.map(|c| self.condition_for_indexes((table, qual), c, params));
         let condition = condition.as_deref();
@@ -174,6 +186,7 @@ impl Session {
                 env: &RowEnv::empty(params, &self.branch),
                 interrupt: &self.interrupt,
                 max_lookup_cost,
+                known_rows,
             };
             let plan = plan_table_scan(&planning, table, Some(qual), condition, &[], None)?;
             let finds_few_rows = match &plan {

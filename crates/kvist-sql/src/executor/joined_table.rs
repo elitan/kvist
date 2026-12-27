@@ -2,10 +2,11 @@
 
 use super::catalog_tables::ReadBefore;
 use super::first_table::{and, max_lookup_cost};
+use super::known_keys::OtherRows;
 use super::select::{column_of, for_each_child};
 use super::*;
 use crate::key_filter::KeyColumn;
-use crate::key_lookup::{has_one_key, is_in_lookup_key};
+use crate::key_lookup::{KnownRows, has_one_key, is_in_lookup_key};
 use crate::parser::may_be_named;
 
 /// Can equal values of these types be compared by key? Others may need a conversion first.
@@ -192,7 +193,7 @@ impl Session {
                 }
             }
         }
-        self.scan_table_factor(right, columns, None, &[], limit, params, ctes, None)
+        self.scan_table_factor(right, columns, None, &[], limit, params, ctes, None, &[])
     }
 
     /// What tells for a row of `table`, the right side of `join`, that it has no match in `left`.
@@ -278,7 +279,7 @@ impl Session {
 
             let right = &join.right;
             let cte =
-                self.scan_table_factor(right, columns, None, &[], None, params, ctes, None)?;
+                self.scan_table_factor(right, columns, None, &[], None, params, ctes, None, &[])?;
             let names = column_bindings(table, qual);
             // A name without a table can be of any of them.
             let is_clear = |e: &Expr| match e {
@@ -336,13 +337,20 @@ impl Session {
             max_lookup_cost = max_lookup_cost.min(budget.left());
         }
         let condition = self.joined_rows_condition(left, right, early, max_lookup_cost)?;
-        let Some(condition) = condition else {
+        let Some((condition, known_rows)) = condition else {
             return Ok(None);
         };
         let params = early.params;
         let reads = OuterReads::default();
         let bound = bind_outer_refs(&condition, table, Some(qual), &early.outer, &reads);
-        let plan = self.plan_early_scan(table, qual, Some(&bound), params, max_lookup_cost);
+        let plan = self.plan_early_scan(
+            table,
+            qual,
+            Some(&bound),
+            params,
+            max_lookup_cost,
+            &known_rows,
+        );
         match &plan {
             // The scan notes itself what it uses the values for.
             Ok(_) => reads.not_used(),
@@ -364,6 +372,7 @@ impl Session {
                     params,
                     ctes,
                     None,
+                    &known_rows,
                 )
             }),
             Ok((_, false)) => return Ok(None),
@@ -419,14 +428,15 @@ impl Session {
 
     /// A condition on the right side of `join` alone that holds for all rows that can match those in
     /// `left`. Columns that no lookup can use do not count, nor do those with more than `max_values`
-    /// different values on the left.
+    /// different values on the left. The second part is what is known about several columns together, for
+    /// finding the rows only.
     fn joined_rows_condition(
         &self,
         left: &[Relation],
         right: &RightTable<'_>,
         early: &EarlyWhere<'_>,
         max_values: u64,
-    ) -> SqlResult<Option<Expr>> {
+    ) -> SqlResult<Option<(Expr, Vec<KnownRows>)>> {
         let table = right.table;
         let mut condition: Option<Expr> = None;
         for &c in &right.conjuncts {
@@ -442,16 +452,21 @@ impl Session {
                 condition = and(condition, c.clone());
             }
         }
-        for &(t, l, r) in &right.pairs {
-            let (_, types, rows) = (left.get(t)).unwrap_or_else(|| &right.computed[t - left.len()]);
-            if !is_in_lookup_key(table, r) || !same_kind(&types[l], &table.columns[r].data_type) {
-                continue;
-            }
-            let values = rows.iter().map(|row| &row[l]);
-            if let Some(list) = self.value_list((table, right.qual), r, values, max_values)? {
-                condition = and(condition, list);
-            }
+        let mut known_rows = Vec::new();
+        for (t, (_, types, rows)) in left.iter().chain(&right.computed).enumerate() {
+            let equal: Vec<(usize, usize)> = (right.pairs.iter())
+                .filter(|(of, _, _)| *of == t)
+                .map(|&(_, l, r)| (r, l))
+                .collect();
+            let others = OtherRows {
+                types,
+                rows,
+                equal: &equal,
+            };
+            let known = self.known_values((table, right.qual), &others, max_values)?;
+            condition = known.lists.into_iter().fold(condition, and);
+            known_rows.extend(known.rows);
         }
-        Ok(condition)
+        Ok(condition.map(|condition| (condition, known_rows)))
     }
 }

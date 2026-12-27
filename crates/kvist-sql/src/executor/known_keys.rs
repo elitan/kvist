@@ -4,14 +4,23 @@
 use super::first_table::{and, max_lookup_cost};
 use super::joined_table::{same_kind, uses_left};
 use super::*;
-use crate::key_lookup::{SCANNED_ROWS_PER_LOOKUP, is_in_lookup_key};
+use crate::key_lookup::{KnownRows, SCANNED_ROWS_PER_LOOKUP, is_in_lookup_key};
 
-/// The rows of `FROM` or `USING`.
+/// Rows of other tables, like those of `FROM` or `USING`.
 pub(super) struct OtherRows<'a> {
     pub types: &'a [DataType],
     pub rows: &'a [Vec<Value>],
     /// A column of the target, and the one in `rows` that has to be equal.
     pub equal: &'a [(usize, usize)],
+}
+
+/// What [`OtherRows`] tell about the columns of a table that help to find its rows by key.
+#[derive(Default)]
+pub(super) struct KnownValues {
+    /// A condition for each column.
+    pub lists: Vec<Expr>,
+    /// The values that several columns have together. Few of all combinations may be there.
+    pub rows: Option<KnownRows>,
 }
 
 impl Session {
@@ -107,7 +116,8 @@ impl Session {
         }
         let (condition, params) = (condition.as_ref(), early.params);
         let max_cost = max_lookup_cost(self.rough_rows(table)?);
-        let (plan, is_faster) = self.plan_early_scan(table, qual, condition, params, max_cost)?;
+        let (plan, is_faster) =
+            self.plan_early_scan(table, qual, condition, params, max_cost, &[])?;
         if !is_faster || !self.has_one_key(table, &plan, params) {
             return Ok(None);
         }
@@ -183,14 +193,15 @@ impl Session {
             return Ok(None);
         }
         let max_cost = (rows / SCANNED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS);
-        let find = |lists: &Option<Expr>| {
+        let find = |lists: &Option<Expr>, known_rows: &[KnownRows]| {
             // An index may need more columns.
             let own = (conjuncts.iter()).filter(|c| compile_expr(c, &names, params).is_some());
             let known = own.fold(lists.clone(), |all, c| and(all, (*c).clone()));
             let Some(known) = known else {
                 return Ok(None);
             };
-            let plan = self.plan_early_scan(table, qual, Some(&known), params, max_cost);
+            let plan =
+                self.plan_early_scan(table, qual, Some(&known), params, max_cost, known_rows);
             match plan {
                 Ok((plan, is_faster)) => {
                     let finds_all = is_faster && self.has_one_key(table, &plan, params);
@@ -202,20 +213,12 @@ impl Session {
         };
 
         let mut lists = None;
+        let mut known_rows = Vec::new();
         if let Some(others) = &others {
-            for &(column, other) in others.equal {
-                // `ctid` follows the columns.
-                if column < table.columns.len()
-                    && is_in_lookup_key(table, column)
-                    && same_kind(&others.types[other], &table.columns[column].data_type)
-                {
-                    let values = others.rows.iter().map(|r| &r[other]);
-                    if let Some(list) = self.value_list((table, qual), column, values, max_cost)? {
-                        lists = and(lists, list);
-                    }
-                }
-            }
-            let found = find(&lists)?;
+            let known = self.known_values((table, qual), others, max_cost)?;
+            lists = known.lists.into_iter().fold(None, and);
+            known_rows.extend(known.rows);
+            let found = find(&lists, &known_rows)?;
             if found.is_some() {
                 return Ok(found);
             }
@@ -237,11 +240,86 @@ impl Session {
                 }
             }
         }
-        if is_known { find(&lists) } else { Ok(None) }
+        if is_known {
+            find(&lists, &known_rows)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// The values that `others` have for the keys of `table`, as far as there are at most `max`.
+    pub(super) fn known_values(
+        &self,
+        (table, qual): (&TableSchema, &str),
+        others: &OtherRows<'_>,
+        max: u64,
+    ) -> SqlResult<KnownValues> {
+        let mut known = KnownValues::default();
+        let mut equal: Vec<(usize, usize)> = (others.equal.iter().copied())
+            // `ctid` follows the columns.
+            .filter(|&(column, other)| {
+                column < table.columns.len()
+                    && is_in_lookup_key(table, column)
+                    && same_kind(&others.types[other], &table.columns[column].data_type)
+            })
+            .collect();
+        let (mut combinations, mut too_many) = (1usize, false);
+        for &(column, other) in &equal {
+            let values = others.rows.iter().map(|r| &r[other]);
+            let Some(list) = self.value_list((table, qual), column, values, max)? else {
+                too_many = true;
+                continue;
+            };
+            if let Expr::InList { list, .. } = &list {
+                combinations = combinations.saturating_mul(list.len());
+            }
+            known.lists.push(list);
+        }
+        equal.sort_unstable();
+        equal.dedup_by_key(|(column, _)| *column);
+        if equal.len() > 1 && !too_many {
+            // The lists are enough if every combination is there.
+            let max = max.min((combinations as u64).saturating_sub(1));
+            known.rows = self.value_rows(table, others.rows, &equal, max)?;
+        }
+        Ok(known)
+    }
+
+    /// The different values that `rows` have for the columns of `table` in `equal`. `None` if there
+    /// are more than `max`.
+    fn value_rows(
+        &self,
+        table: &TableSchema,
+        rows: &[Vec<Value>],
+        equal: &[(usize, usize)],
+        max: u64,
+    ) -> SqlResult<Option<KnownRows>> {
+        let mut found = BTreeMap::new();
+        let mut key = Vec::new();
+        'rows: for row in rows {
+            self.interrupt.tick()?;
+            key.clear();
+            for &(_, other) in equal {
+                if row[other].loaded()?.is_null() {
+                    continue 'rows;
+                }
+                encode_sort_key(&row[other..=other], &mut key);
+            }
+            if !found.contains_key(&key) {
+                if found.len() as u64 >= max {
+                    return Ok(None);
+                }
+                found.insert(key.clone(), row);
+            }
+        }
+        let columns = equal.iter().map(|(column, _)| *column).collect();
+        let values = |row: &Vec<Value>| equal.iter().map(|(_, o)| row[*o].clone()).collect();
+        let rows = found.into_values().map(values);
+        KnownRows::new(table, columns, rows, &self.interrupt)
     }
 
     /// `column IN (values)`. `None` if there are more than `max` different ones.
-    pub(super) fn value_list<'v>(
+    fn value_list<'v>(
         &self,
         (table, qual): (&TableSchema, &str),
         column: usize,

@@ -1382,6 +1382,7 @@ mod tests {
                 env: &RowEnv::empty(&[], "main"),
                 interrupt: &interrupt,
                 max_lookup_cost: u64::MAX,
+                known_rows: &[],
             };
             let plan =
                 plan_table_scan(&planning, &table, None, wc, &q.order_by, Some(limit)).unwrap();

@@ -949,7 +949,10 @@ fn check_joins(db: &KvistDb, state: &str) -> usize {
         ),
         (
             "orders a, orders b",
-            &["b.user_id = a.user_id AND b.total = a.total AND a.id IN (9, 69)"],
+            &[
+                "b.user_id = a.user_id AND b.total = a.total AND a.id IN (9, 69)",
+                "b.user_id = a.user_id AND b.total = a.total AND a.id BETWEEN 5 AND 12",
+            ],
         ),
         (
             "users a JOIN orders b ON b.user_id = a.id",
@@ -958,6 +961,7 @@ fn check_joins(db: &KvistDb, state: &str) -> usize {
                 "b.total IN (4.5, 9)",
                 "b.wait = '2 hours' AND a.id = 1",
                 "b.total = 4.5 AND a.id = 2",
+                "(b.user_id, b.total) IN ((1, 4.5), (2, 9), (3, 6.75), (2, 4.5))",
             ],
         ),
         ("users a JOIN prices b ON b.amount = 4.5", &["a.id = 1"]),
