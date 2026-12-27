@@ -260,6 +260,66 @@ fn known_values_find_what_a_scan_finds() {
     );
 }
 
+/// Many rows tie in `ORDER BY`. Whichever way finds a page, it is that part of the whole result.
+#[test]
+fn pages_with_ties_are_parts_of_the_whole_result() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE plain (id INT PRIMARY KEY, at INT, k INT);
+         INSERT INTO plain SELECT (g * 7919) % 3001, (g * 31) % 40, g % 7
+           FROM generate_series(1, 3000) g;
+         CREATE TABLE e (id INT PRIMARY KEY, at INT, k INT);
+         CREATE INDEX e_at ON e (at); CREATE INDEX e_k_at ON e (k, at);
+         INSERT INTO e SELECT * FROM plain;
+         CREATE TABLE c (at INT PRIMARY KEY);
+         INSERT INTO c SELECT generate_series(0, 39)",
+    );
+    let mut pages = 0;
+    for value in [0, 3, 20, 38, 39, 50] {
+        let at = format!("(SELECT at FROM c WHERE at = {value})");
+        for (condition, constant) in [
+            (format!("at >= {at}"), format!("at >= {value}")),
+            (format!("at <= {at}"), format!("at <= {value}")),
+            (format!("at = {at}"), format!("at = {value}")),
+            (
+                format!("k = 3 AND at >= {at}"),
+                format!("k = 3 AND at >= {value}"),
+            ),
+            (
+                format!("k <> 3 AND at < {at}"),
+                format!("k <> 3 AND at < {value}"),
+            ),
+            (
+                format!("at >= {at} AND EXISTS (SELECT 1 FROM c WHERE c.at = k)"),
+                format!("at >= {value}"),
+            ),
+            (
+                format!("at <= {at} AND NOT EXISTS (SELECT 1 FROM c WHERE c.at = k + 36)"),
+                format!("at <= {value} AND k NOT IN (0, 1, 2, 3)"),
+            ),
+        ] {
+            // There is no such value.
+            let constant = if value == 50 { "false" } else { &constant };
+            for order in ["at", "at DESC", "at DESC, k", "at, id DESC", "k, at"] {
+                let whole = format!("SELECT * FROM plain WHERE {constant} ORDER BY {order}");
+                let whole = q(&mut s, &whole);
+                let whole: Vec<_> = whole.split(';').filter(|r| !r.is_empty()).collect();
+                for offset in [0, 20, 40, 100] {
+                    let sql = format!(
+                        "SELECT * FROM e WHERE {condition} ORDER BY {order} LIMIT 20 OFFSET {offset}"
+                    );
+                    let page: Vec<_> = whole.iter().skip(offset).take(20).copied().collect();
+                    assert_eq!(q(&mut s, &sql), page.join(";"), "{sql}");
+                    pages += usize::from(!page.is_empty());
+                }
+            }
+        }
+    }
+    assert!(pages > 500, "only {pages} pages with rows");
+}
+
 /// Orders of 100 users, one per minute.
 fn orders() -> KvistStore {
     let st = store();

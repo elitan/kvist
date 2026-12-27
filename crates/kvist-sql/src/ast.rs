@@ -555,7 +555,7 @@ impl Statement {
                 q.with.iter().all(|c| matches!(c.body, CteBody::Query(_)))
                     // Going through the serialized form reaches every nested expression and query,
                     // also in parts of the syntax tree that are added later.
-                    && serde_json::to_value(q).is_ok_and(|q| !locks_or_calls(&q, &changes_state))
+                    && serde_json::to_value(q).is_ok_and(|q| !locks_or_calls(&q, true, &changes_state))
             }
             Self::CopyToStdout {
                 source: CopySource::Query(q),
@@ -570,6 +570,16 @@ impl Statement {
 }
 
 impl Query {
+    /// Is `FOR UPDATE`, or a lock like it, all that keeps this from being read-only?
+    pub(crate) fn only_locks_rows(&self) -> bool {
+        self.with
+            .iter()
+            .all(|c| matches!(c.body, CteBody::Query(_)))
+            && serde_json::to_value(self).is_ok_and(|q| {
+                locks_or_calls(&q, true, &|_| false) && !locks_or_calls(&q, false, &changes_state)
+            })
+    }
+
     /// Schema and name of the tables, views and `WITH` queries that this names, also in subqueries,
     /// and whether it reads them `AS OF` another time.
     pub fn table_names(&self) -> Vec<(Option<String>, String, bool)> {
@@ -610,25 +620,25 @@ impl SelectStmt {
         let differs = |n: &str| is_own(n) || changes_state(n) || is_volatile_builtin(n);
         // Like in `is_read_only`, this reaches every nested query.
         let sel = serde_json::to_value(self).ok()?;
-        (!locks_or_calls(&sel, &differs)).then(|| table_names(&sel))
+        (!locks_or_calls(&sel, true, &differs)).then(|| table_names(&sel))
     }
 }
 
-/// Whether a serialized query locks rows, or calls a function that `is_wanted` is true for. That gets
-/// the name in lower case.
-fn locks_or_calls(node: &serde_json::Value, is_wanted: &dyn Fn(&str) -> bool) -> bool {
+/// Whether a serialized query locks rows, if `locks` is true, or calls a function that `is_wanted` is
+/// true for. That gets the name in lower case.
+fn locks_or_calls(node: &serde_json::Value, locks: bool, is_wanted: &dyn Fn(&str) -> bool) -> bool {
     use serde_json::Value;
     match node {
-        Value::Array(items) => items.iter().any(|n| locks_or_calls(n, is_wanted)),
+        Value::Array(items) => items.iter().any(|n| locks_or_calls(n, locks, is_wanted)),
         Value::Object(fields) => fields.iter().any(|(key, value)| {
             let here = match key.as_str() {
-                "locking" => !value.is_null(),
+                "locking" => locks && !value.is_null(),
                 "Function" => value["name"]
                     .as_str()
                     .is_some_and(|name| is_wanted(&name.to_ascii_lowercase())),
                 _ => false,
             };
-            here || locks_or_calls(value, is_wanted)
+            here || locks_or_calls(value, locks, is_wanted)
         }),
         _ => false,
     }
