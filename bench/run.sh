@@ -1,7 +1,7 @@
 #!/bin/bash
 # The tests of this change, before it is pushed.
 set -u
-git clone -q https://github.com/elitan/kvist src; git -C src checkout -q 583b3d82dc7bd61cce8131a2aa86fe609c64a89f
+git clone -q https://github.com/elitan/kvist src; git -C src checkout -q 6edfbb169562eb88c3cdf0e6304d806a991279fc
 cd src; git log --oneline -1 | cat; git apply ../bench/change.patch || exit 1
 cargo clippy -q -p kvist-sql --all-targets -- -D warnings > ../out/clippy.txt 2>&1; echo "clippy: $?"; tail -40 ../out/clippy.txt
 cargo test -p kvist-sql --lib --no-fail-fast > ../out/all.txt 2>&1
