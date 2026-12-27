@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -39,6 +40,7 @@ use crate::composite::{Row, RowField, RowType, eval_field, whole_row};
 use crate::error::{SqlError, SqlResult};
 use crate::extensions;
 use crate::helpers::{self, quote_literal};
+use crate::interrupt::count_work;
 use crate::interval::PgInterval;
 use crate::json_number::{self, Kind};
 use crate::multimodal::{
@@ -143,28 +145,27 @@ impl<'a> RowEnv<'a> {
         self.outer.iter().rev().find_map(in_row).unwrap_or(own)
     }
 
+    /// The column with this name in this row, if there is one.
+    fn own_column(&self, qualifier: Option<&str>, name: &str) -> SqlResult<Option<&'a Value>> {
+        let is_table = |table: &Option<String>| match qualifier {
+            Some(q) => table.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(q)),
+            None => true,
+        };
+        (self.col_names.iter().zip(self.values))
+            .find(|((table, col), _)| is_table(table) && col.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.loaded())
+            .transpose()
+    }
+
     fn lookup_own(&self, qualifier: Option<&str>, name: &str) -> SqlResult<Value> {
         let name = match qualifier {
             // `t.*` as an argument is the whole row, like `t`.
             Some(table) if name == "*" => table,
-            Some(q) => {
-                for ((tbl, col), val) in self.col_names.iter().zip(self.values.iter()) {
-                    if tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(q))
-                        && col.eq_ignore_ascii_case(name)
-                    {
-                        return Ok(val.loaded()?.clone());
-                    }
-                }
-                return Err(SqlError::undefined_column_in(q, name));
-            }
-            None => {
-                for ((_, col), val) in self.col_names.iter().zip(self.values.iter()) {
-                    if col.eq_ignore_ascii_case(name) {
-                        return Ok(val.loaded()?.clone());
-                    }
-                }
-                name
-            }
+            _ => match (self.own_column(qualifier, name)?, qualifier) {
+                (Some(value), _) => return Ok(value.clone()),
+                (None, Some(q)) => return Err(SqlError::undefined_column_in(q, name)),
+                (None, None) => name,
+            },
         };
         // The name of a table stands for its whole row.
         let mut fields = Vec::new();
@@ -183,6 +184,51 @@ impl<'a> RowEnv<'a> {
         }
         Err(SqlError::undefined_column(name))
     }
+}
+
+/// `eval_expr`, but without a copy of a value that is there already. It can be a large array.
+fn eval_ref<'a>(expr: &'a Expr, env: &RowEnv<'a>) -> SqlResult<Cow<'a, Value>> {
+    let known = match expr {
+        Expr::Literal(v) => Some(v),
+        Expr::Param(n) => env.params.get(n.saturating_sub(1)),
+        Expr::Identifier(name) => env.own_column(None, name)?,
+        Expr::CompoundIdent(parts) => match &parts[..] {
+            [.., table, name] if name != "*" => env.own_column(Some(table), name)?,
+            _ => None,
+        },
+        _ => None,
+    };
+    match known {
+        Some(value) => Ok(Cow::Borrowed(value)),
+        None => eval_expr(expr, env).map(Cow::Owned),
+    }
+}
+
+/// `expr[index]`
+#[inline(never)]
+fn eval_subscript(expr: &Expr, index: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
+    let base = eval_ref(expr, env)?;
+    let idx = eval_expr(index, env)?;
+    if base.is_null() || idx.is_null() {
+        return Ok(Value::Null);
+    }
+    Ok(match &*base {
+        Value::Array(items) => {
+            let zero_based = is_pg_zero_based_vector_expr(Some(expr));
+            let i = idx.as_i64()?.unwrap_or(0);
+            let pos = if zero_based {
+                Some(i)
+            } else {
+                i.checked_sub(1)
+            };
+            let item = pos
+                .and_then(|pos| usize::try_from(pos).ok())
+                .and_then(|pos| items.get(pos));
+            item.cloned().unwrap_or(Value::Null)
+        }
+        Value::Jsonb(j) => jsonb_get(j, &idx).map_or(Value::Null, Value::Jsonb),
+        _ => Value::Null,
+    })
 }
 
 /// Evaluate a scalar SQL expression (non-subquery, non-aggregate).
@@ -290,27 +336,7 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
             let v = eval_expr(expr, env)?;
             eval_cast(v, data_type, *numeric_precision, *numeric_scale)
         }
-        Expr::Subscript { expr, index } => {
-            let base = eval_expr(expr, env)?;
-            let idx = eval_expr(index, env)?;
-            if base.is_null() || idx.is_null() {
-                return Ok(Value::Null);
-            }
-            match base {
-                Value::Array(items) => {
-                    let i = idx.as_i64()?.unwrap_or(0);
-                    let zero_based = is_pg_zero_based_vector_expr(Some(expr));
-                    let pos = if zero_based { i } else { i - 1 };
-                    if pos < 0 || (pos as usize) >= items.len() {
-                        Ok(Value::Null)
-                    } else {
-                        Ok(items[pos as usize].clone())
-                    }
-                }
-                Value::Jsonb(j) => Ok(jsonb_get(&j, &idx).map(Value::Jsonb).unwrap_or(Value::Null)),
-                _ => Ok(Value::Null),
-            }
-        }
+        Expr::Subscript { expr, index } => eval_subscript(expr, index, env),
         Expr::Field { expr, name } => eval_field(eval_expr(expr, env)?, name),
         Expr::AnyAll {
             expr,
@@ -319,8 +345,7 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
             right,
         } => {
             let lv = eval_expr(expr, env)?;
-            let rv = eval_expr(right, env)?;
-            eval_any_all(*op, *all, lv, rv)
+            any_all(*op, *all, lv, eval_ref(right, env)?)
         }
         Expr::Case {
             operand,
@@ -873,6 +898,14 @@ fn flat_items(items: &[Value]) -> Vec<&Value> {
     out
 }
 
+fn count_items(items: &[Value]) -> i64 {
+    let count = |item: &Value| match item {
+        Value::Array(inner) => count_items(inner),
+        _ => 1,
+    };
+    items.iter().map(count).sum()
+}
+
 /// Is every item of `needles` in `items`? `NULL` is never found.
 fn array_contains(items: &[Value], needles: &[Value]) -> bool {
     let items = flat_items(items);
@@ -982,8 +1015,21 @@ pub(crate) fn any_all_items(list: Value, item: DataType) -> SqlResult<Option<Vec
 }
 
 pub fn eval_any_all(op: BinaryOp, all: bool, lv: Value, rv: Value) -> SqlResult<Value> {
-    let Some(items) = any_all_items(rv, lv.data_type())? else {
-        return Ok(Value::Null);
+    any_all(op, all, lv, Cow::Owned(rv))
+}
+
+fn any_all(op: BinaryOp, all: bool, lv: Value, rv: Cow<'_, Value>) -> SqlResult<Value> {
+    let is_flat = |items: &[Value]| !items.iter().any(|i| matches!(i, Value::Array(_)));
+    let made;
+    let items = match &*rv {
+        Value::Array(items) if is_flat(items) => items,
+        _ => match any_all_items(rv.into_owned(), lv.data_type())? {
+            Some(items) => {
+                made = items;
+                &made
+            }
+            None => return Ok(Value::Null),
+        },
     };
     if items.is_empty() {
         return Ok(Value::Bool(all));
@@ -991,9 +1037,11 @@ pub fn eval_any_all(op: BinaryOp, all: bool, lv: Value, rv: Value) -> SqlResult<
     if lv.is_null() {
         return Ok(Value::Null);
     }
+    // Each comparison is worth a few steps.
+    count_work(items.len().saturating_mul(64))?;
     let mut saw_null = false;
     for item in items {
-        let res = eval_binary(op, lv.clone(), item)?;
+        let res = eval_binary(op, lv.clone(), item.clone())?;
         match res.as_bool()? {
             Some(true) if !all => return Ok(Value::Bool(true)),
             Some(false) if all => return Ok(Value::Bool(false)),
@@ -1638,13 +1686,13 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         | "acldefault" => Ok(Value::Null),
         "pg_relation_is_publishable" => Ok(Value::Bool(false)),
         "array_upper" | "array_lower" | "array_length" => {
-            let v = eval_arg(args, 0, env)?;
+            let v = eval_arg_ref(args, 0, env)?;
             let dim = match args.get(1) {
                 Some(a) => eval_expr(a, env)?.as_i64()?,
                 None => Some(1),
             };
             let (items, Some(dim)) = (
-                match v {
+                match &*v {
                     Value::Array(items) => items,
                     Value::Null => return Ok(Value::Null),
                     _ => {
@@ -1657,7 +1705,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             ) else {
                 return Ok(Value::Null);
             };
-            let len = match array_dimension(&items, dim) {
+            let len = match array_dimension(items, dim) {
                 Some(n) if n > 0 => n as i64,
                 _ => return Ok(Value::Null),
             };
@@ -1668,8 +1716,8 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 _ => 1 - zero_based,
             }))
         }
-        "cardinality" => match eval_arg(args, 0, env)? {
-            Value::Array(items) => Ok(Value::Int64(flat_items(&items).len() as i64)),
+        "cardinality" => match &*eval_arg_ref(args, 0, env)? {
+            Value::Array(items) => Ok(Value::Int64(count_items(items))),
             Value::Null => Ok(Value::Null),
             _ => Err(SqlError::invalid_value("expected array in cardinality")),
         },
@@ -1770,9 +1818,9 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             }
         }
         "array_position" => {
-            let arr = eval_arg(args, 0, env)?;
+            let arr = eval_arg_ref(args, 0, env)?;
             let needle = eval_arg(args, 1, env)?;
-            match arr {
+            match &*arr {
                 Value::Array(items) => {
                     for (i, it) in items.iter().enumerate() {
                         if it == &needle {
@@ -2389,6 +2437,13 @@ fn eval_arg(args: &[Expr], idx: usize, env: &RowEnv<'_>) -> SqlResult<Value> {
         SqlError::syntax(format!("missing argument {} in function call", idx + 1))
     })?;
     eval_expr(e, env)
+}
+
+fn eval_arg_ref<'a>(args: &'a [Expr], idx: usize, env: &RowEnv<'a>) -> SqlResult<Cow<'a, Value>> {
+    match args.get(idx) {
+        Some(arg) => eval_ref(arg, env),
+        None => eval_arg(args, idx, env).map(Cow::Owned),
+    }
 }
 
 fn eval_args(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Vec<Value>> {

@@ -809,7 +809,7 @@ pub(super) fn scan_limit(sel: &SelectStmt, limit: Option<usize>) -> Option<usize
 }
 
 /// How many rows that meet `WHERE` are enough for `sel`.
-fn rows_limit(sel: &SelectStmt, limit: Option<usize>) -> Option<usize> {
+pub(super) fn rows_limit(sel: &SelectStmt, limit: Option<usize>) -> Option<usize> {
     // These need every matching row, or give none for some rows.
     let needs_all = |e: &Expr| contains_aggregate(e) || contains_window(e) || contains_srf(e);
     limit.filter(|_| {

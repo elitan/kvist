@@ -17,6 +17,12 @@ pub trait PlPgSqlHost {
     /// The value of `SELECT expr`, which has no `FROM`. Subqueries and calls are possible.
     fn eval(&mut self, expr: &Expr, params: &Params) -> SqlResult<Value>;
 
+    /// The type of the value of `expr`, if that is known without running it.
+    fn type_of(&mut self, expr: &Expr, params: &Params) -> Option<DataType> {
+        let _ = (expr, params);
+        None
+    }
+
     /// Run a command. If `max_rows` is set, the caller does not look at more rows than that, so a
     /// query may stop early.
     ///

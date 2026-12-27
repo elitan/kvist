@@ -217,6 +217,7 @@ fn a_lateral_function_can_be_stopped() {
         "SELECT count(*) FROM t, generate_series(1, 3000 * t.n) a, generate_series(1, 9000 + a) b",
         "SELECT tags, x FROM t, unnest(tags || tags || tags || tags) x",
         "SELECT count(*) FROM generate_series(1, 1000000000)",
+        "SELECT count(*) FROM generate_series(1, 100000) g, LATERAL unnest(ARRAY(SELECT generate_series(1, 5000))) u",
     ] {
         let start = Instant::now();
         let res = code(&mut s, sql);
@@ -251,6 +252,85 @@ fn replacing_items_has_a_largest_result() {
     let mut s = sess(&store());
     let sql = "SELECT array_replace(array_fill(1::text, ARRAY[100000]), '1', repeat('x', 100000))";
     assert_eq!(code(&mut s, sql), "54000");
+}
+
+#[test]
+fn a_long_calculation_can_be_stopped() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE f (id INT PRIMARY KEY, f FLOAT8);
+         INSERT INTO f SELECT g, g FROM generate_series(1, 100000) g;
+         CREATE TABLE a (items INT[]);
+         INSERT INTO a SELECT array_agg(g) FROM generate_series(1, 100000) g;
+         SET statement_timeout = '200ms'",
+    );
+    for sql in [
+        "SELECT repeat('7', 120000)::numeric * repeat('8', 120000)::numeric * repeat('8', 120000)::numeric",
+        "SELECT repeat('7', 130000)::numeric / repeat('8', 65000)::numeric",
+        // Floats are added up for each frame, as in PostgreSQL.
+        "SELECT sum(f) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM f",
+        // A list from another row.
+        "SELECT count(*) FROM f, a WHERE -f.id = ANY (a.items)",
+    ] {
+        let start = Instant::now();
+        assert_eq!(code(&mut s, sql), "57014", "{sql}");
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(3), "{sql}: {took:?}");
+    }
+    // The next statement starts anew.
+    run(&mut s, "SET statement_timeout = 0");
+    assert_eq!(rows(&mut s, "SELECT 2.5 * 2"), "5.0");
+}
+
+// ---- Arrays in PL/pgSQL ----
+
+/// A copy of the array for each of these would take minutes.
+#[test]
+fn loops_over_arrays_do_not_copy_them() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE FUNCTION build(n INT) RETURNS INT[] LANGUAGE plpgsql AS $$
+         DECLARE s INT[] := '{}'; t INT[];
+         BEGIN
+           FOR i IN 1..n LOOP
+             s := s || i;
+             t := array_append(t, s[i]);
+           END LOOP;
+           FOR i IN 1..5000 LOOP t := array_prepend(-i, t); END LOOP;
+           RETURN t;
+         END $$;
+         CREATE FUNCTION total(s INT[]) RETURNS BIGINT LANGUAGE plpgsql AS $$
+         DECLARE sum BIGINT := 0; i INT := 1;
+         BEGIN
+           WHILE i <= array_length(s, 1) LOOP
+             IF s[i] > 0 THEN sum := sum + s[i]; END IF;
+             i := i + 1;
+           END LOOP;
+           RETURN sum;
+         END $$;
+         SET statement_timeout = '20s'",
+    );
+    assert_eq!(rows(&mut s, "SELECT total(build(30000))"), "450015000");
+    run(
+        &mut s,
+        "CREATE FUNCTION mixed(k INT) RETURNS TEXT LANGUAGE plpgsql AS $$
+         DECLARE n NUMERIC[] := '{}'; f FLOAT8[] := '{}'; s INT[] := '{}'; items BIGINT := 0;
+         BEGIN
+           FOR i IN 1..k LOOP
+             n := n || i;
+             f := f || i;
+             s := s || ARRAY[i, -i];
+             items := items + cardinality(s);
+           END LOOP;
+           RETURN concat_ws(' ', n[k], f[k], s[2 * k], items);
+         END $$",
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT mixed(10000)"),
+        "10000 10000 -10000 100010000"
+    );
 }
 
 // ---- LIMIT ----

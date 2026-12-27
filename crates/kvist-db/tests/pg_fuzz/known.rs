@@ -20,22 +20,12 @@ const fn bug(name: &'static str, script: &'static str, expected: &'static str) -
     }
 }
 
-pub const BUGS: &[Bug] = &[
-    bug(
-        "greatest of enums",
-        "CREATE TYPE mood AS ENUM ('sad', 'ok');
+pub const BUGS: &[Bug] = &[bug(
+    "greatest of enums",
+    "CREATE TYPE mood AS ENUM ('sad', 'ok');
          SELECT greatest('sad'::mood, 'ok'::mood) AS c",
-        "c:own\n ok\nSELECT 1\n",
-    ),
-    // Closes the connection.
-    bug(
-        "recursive query without columns",
-        "CREATE TABLE t (id int);
-         INSERT INTO t VALUES (1);
-         WITH RECURSIVE r (id) AS (SELECT id FROM t UNION SELECT FROM r) SELECT id FROM r",
-        "42601",
-    ),
-];
+    "c:own\n ok\nSELECT 1\n",
+)];
 
 /// If random scripts can use what this bug is in.
 pub fn works(name: &str) -> bool {

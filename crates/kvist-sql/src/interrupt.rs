@@ -11,9 +11,12 @@ use kvist_store::{AdvisoryKey, KvistStore, StoreError, TableLockMode};
 use crate::commit::{Guard, LockSet};
 use crate::error::{SqlError, SqlResult};
 
-/// Rows processed between two looks at the clock.
-const CHECK_EVERY: u32 = 1_024;
+/// How much work is done between two looks at the clock: one step of a long calculation is 1.
+const WORK_PER_CHECK: usize = 1 << 20;
+/// So that is every 1,024 rows.
+const WORK_PER_ROW: usize = 1 << 10;
 
+#[cfg(test)]
 thread_local!(static ROWS: Cell<u32> = const { Cell::new(0) });
 
 /// Waiting statements look at their lock every `LOCK_POLL`; this leaves room for a busy machine.
@@ -46,6 +49,83 @@ pub struct Interrupt {
     client_interval: AtomicU64,
     /// Milliseconds since `epoch()`, 0 = never.
     next_look: AtomicU64,
+}
+
+thread_local! {
+    /// What stops the statement that runs on this thread.
+    static RUNNING: RefCell<Option<Arc<Interrupt>>> = const { RefCell::new(None) };
+    /// Done since the last look at the clock.
+    static WORK: Cell<usize> = const { Cell::new(0) };
+    /// How often [`with_budget`] still lets this thread look at the clock.
+    static BUDGET: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Restores what was there before for the statement that ran on this thread.
+pub(crate) struct RunningGuard(Option<Arc<Interrupt>>);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        RUNNING.replace(self.0.take());
+    }
+}
+
+/// For functions that do not get to know the session: `interrupt` stops what runs on this thread.
+pub(crate) fn use_on_this_thread(interrupt: Arc<Interrupt>) -> RunningGuard {
+    RunningGuard(RUNNING.replace(Some(interrupt)))
+}
+
+/// Fails if the statement that runs on this thread has to stop.
+pub(crate) fn check_running() -> SqlResult<()> {
+    RUNNING.with_borrow(|i| i.as_ref().map_or(Ok(()), |i| i.check()))
+}
+
+/// Count `steps` of a long calculation. Looks at the clock now and then.
+#[inline]
+pub(crate) fn count_work(steps: usize) -> SqlResult<()> {
+    let done = WORK.get().saturating_add(steps);
+    WORK.set(done);
+    match done < WORK_PER_CHECK {
+        true => Ok(()),
+        false => check_after_work(),
+    }
+}
+
+/// Run `f`, but fail once it has gone through more than about `rows` rows. For work that may not pay
+/// off: [`Interrupt::check`] tells this from a statement that has to stop.
+pub(crate) fn with_budget<T>(rows: u64, f: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BUDGET.set(self.0);
+        }
+    }
+    let looks = rows / (WORK_PER_CHECK / WORK_PER_ROW) as u64 + 1;
+    let _restore = Restore(BUDGET.replace(Some(looks)));
+    f()
+}
+
+fn spend_budget() -> SqlResult<()> {
+    let Some(left) = BUDGET.get() else {
+        return Ok(());
+    };
+    BUDGET.set(Some(left.saturating_sub(1)));
+    match left {
+        0 => Err(SqlError::Pg {
+            code: "57014",
+            message: "canceling a calculation that takes too long".into(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+#[cold]
+fn check_after_work() -> SqlResult<()> {
+    spend_budget()?;
+    // The threads of a parallel scan do not know the statement. They look at the next `tick`.
+    if RUNNING.with_borrow(Option::is_some) {
+        WORK.set(0);
+    }
+    check_running()
 }
 
 fn epoch() -> Instant {
@@ -180,13 +260,16 @@ impl Interrupt {
     /// Cheap version of `check` for loops over rows.
     #[inline]
     pub(crate) fn tick(&self) -> SqlResult<()> {
-        let n = ROWS.get().wrapping_add(1);
-        ROWS.set(n);
-        if n.is_multiple_of(CHECK_EVERY) {
-            self.check()
-        } else {
-            Ok(())
+        #[cfg(test)]
+        ROWS.set(ROWS.get().wrapping_add(1));
+        let done = WORK.get().saturating_add(WORK_PER_ROW);
+        if done < WORK_PER_CHECK {
+            WORK.set(done);
+            return Ok(());
         }
+        WORK.set(0);
+        spend_budget()?;
+        self.check()
     }
 }
 

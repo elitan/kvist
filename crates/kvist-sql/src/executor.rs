@@ -73,6 +73,7 @@ mod deferrable_tests;
 mod dependent_tests;
 mod describe;
 mod enums;
+mod exists;
 mod extensions;
 mod fast;
 mod first_table;
@@ -93,6 +94,7 @@ mod select;
 mod sequences;
 mod settings;
 mod shown_types;
+mod sliding;
 mod srf;
 mod stream;
 mod subquery;
@@ -125,7 +127,8 @@ pub(crate) use select::explain_hints;
 use select::{
     Grouping, JoinLimit, OutputPlan, SortKey, check_unambiguous, collect_aggregates, collect_srfs,
     collect_windows, contains_srf, has_aggregates, merge_using_columns, placeholder,
-    resolve_group_by, rewrite_aggregates, rewrite_srfs, rewrite_windows, scan_limit, star_columns,
+    resolve_group_by, rewrite_aggregates, rewrite_srfs, rewrite_windows, rows_limit, scan_limit,
+    star_columns,
 };
 pub(crate) use select::{
     contains_aggregate, contains_window, for_each_child, for_each_child_mut, is_aggregate_call,
@@ -5221,12 +5224,9 @@ impl Session {
         let mut step_ctes = outer_ctes.clone();
 
         step_ctes.insert(cte_key.clone(), CteResult::new(cols.clone(), Vec::new()));
-        let step_types = self.set_expr_types(rec_expr, &step_ctes);
-        if step_types.len() != cols.len() && !step_types.is_empty() {
-            return Err(SqlError::Pg {
-                code: "42601",
-                message: "each UNION query must have the same number of columns".into(),
-            });
+        let (step_types, is_known) = self.known_types(rec_expr, &step_ctes);
+        if step_types.len() != cols.len() && (is_known || !step_types.is_empty()) {
+            return Err(unequal_width("UNION"));
         }
         for (i, (col, t)) in cols.iter().zip(&step_types).enumerate() {
             if let Some(t) = t
@@ -5261,7 +5261,12 @@ impl Session {
             step_ctes.insert(cte_key.clone(), CteResult::new(cols.clone(), working));
             // Subqueries may read the working table, which is different every time.
             self.forget_subqueries_of_cte(&cte_key);
-            (_, working) = self.exec_set_expr(rec_expr, params, &step_ctes, &[], None, None)?;
+            let (step_cols, rows) =
+                self.exec_set_expr(rec_expr, params, &step_ctes, &[], None, None)?;
+            if step_cols.len() != cols.len() {
+                return Err(unequal_width("UNION"));
+            }
+            working = rows;
             settle_types(cols.iter().map(wanted).collect(), &mut working);
             working.retain(&mut is_new);
             all_rows.extend_from_slice(&working);
@@ -5822,10 +5827,7 @@ impl Session {
         let (mut lcols, mut lrows) = self.exec_set_expr(left, params, ctes, &[], None, None)?;
         let (rcols, mut rrows) = self.exec_set_expr(right, params, ctes, &[], None, None)?;
         if lcols.len() != rcols.len() {
-            return Err(SqlError::Pg {
-                code: "42601",
-                message: format!("each {what} query must have the same number of columns"),
-            });
+            return Err(unequal_width(what));
         }
         let same_type = |(l, r): (&ColumnInfo, &ColumnInfo)| {
             l.data_type == r.data_type && l.data_type != DataType::Text
@@ -6743,7 +6745,11 @@ impl Session {
         }
         if !remaining_preds.is_empty() && !rows.is_empty() {
             let from = (col_bindings.as_slice(), col_types.as_slice());
-            rows = self.filter_rows(rows, from, &remaining_preds, &outer, params, ctes)?;
+            // As for joins, a live query has to know all rows.
+            let enough = rows_limit(sel, limit_hint).filter(|_| {
+                order_by.is_empty() && outer_aggs.is_empty() && !self.is_tracking_reads()
+            });
+            rows = self.filter_rows(rows, from, &remaining_preds, enough, params, ctes)?;
         }
         let sel = &*self.resolve_select(sel, &col_bindings, &col_types, ctes)?;
 
@@ -6794,7 +6800,7 @@ impl Session {
         self.eval_lateral_join(left, &sel.joins[at], keep.as_deref(), limit, params, ctes)
     }
 
-    /// The rows for which all conditions are true.
+    /// The rows for which all conditions are true, or the first of them if `limit` are enough.
     ///
     /// Not a part of `exec_select`, which needs a small stack frame for nested views.
     fn filter_rows(
@@ -6802,16 +6808,21 @@ impl Session {
         rows: Vec<Vec<Value>>,
         (names, types): (&[(Option<String>, String)], &[DataType]),
         conditions: &[Cow<'_, Expr>],
-        outer: &[OuterRow],
+        limit: Option<usize>,
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Vec<Vec<Value>>> {
+        let outer = &self.outer()[..];
         let conditions: Vec<Condition> = (conditions.iter())
             .map(|e| (compile_expr(e, names, params), &**e))
             .collect();
-        let mut kept = Vec::with_capacity(rows.len());
+        let limit = limit.unwrap_or(usize::MAX);
+        let mut kept = Vec::with_capacity(rows.len().min(limit));
         for r in rows {
             self.interrupt.tick()?;
+            if kept.len() >= limit {
+                break;
+            }
             let env = RowEnv {
                 col_names: names,
                 values: &r,
@@ -7099,7 +7110,9 @@ impl Session {
         let wanted = limit.unwrap_or(usize::MAX);
 
         for mut lrow in left_rows {
+            // Every row runs a query or a function of its own, so `tick` is not enough.
             self.interrupt.tick()?;
+            self.interrupt.check()?;
             if out_rows.len() >= wanted {
                 break;
             }
@@ -7287,6 +7300,7 @@ impl Session {
                 }
                 let mut rows = Vec::with_capacity(max_len);
                 for r_i in 0..max_len {
+                    self.interrupt.tick()?;
                     let mut r = Vec::with_capacity(names.len());
                     for arr in &arrays {
                         r.push(arr.get(r_i).cloned().unwrap_or(Value::Null));
@@ -8135,9 +8149,8 @@ impl Session {
                     .unwrap_or(Value::Null))
             }
             Expr::Exists { subquery, negated } => {
-                let qr = self.exec_subquery(subquery, env, ctes)?;
-                let ex = !qr.rows.is_empty();
-                Ok(Value::Bool(if *negated { !ex } else { ex }))
+                let found = self.eval_exists(subquery, env, ctes)?;
+                Ok(Value::Bool(found != *negated))
             }
             Expr::InSubquery {
                 expr,
@@ -8197,6 +8210,12 @@ impl Session {
                     (BinaryOp::Neq, true) => Some(true),
                     _ => None,
                 };
+                if let (Some(negated), Some(sq)) = (negated, array_query(right)) {
+                    return self.eval_in_array(lv, negated, sq, env, ctes);
+                }
+                if let (Some(negated), Some(sq)) = (negated, cast_array_query(right)) {
+                    return self.eval_in_cast_array(lv, negated, (right, sq), env, ctes);
+                }
                 if let (Some(negated), Expr::Subquery(sq)) = (negated, right.as_ref()) {
                     let found = self.is_in_subquery(&[lv], sq, env, ctes)?;
                     return Ok(found.map_or(Value::Null, |found| Value::Bool(found != negated)));
@@ -11419,6 +11438,35 @@ fn unnest(v: Value) -> Vec<Value> {
     }
 }
 
+/// The query in `ARRAY(SELECT ...)`.
+fn array_query(expr: &Expr) -> Option<&Query> {
+    match expr {
+        Expr::Function { name, args, .. } if name == "__kvist_array_subquery" => match &args[..] {
+            [Expr::Subquery(sq)] => Some(sq),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The query in `ARRAY(SELECT ...)::type` or `(SELECT ...)::type`.
+fn cast_array_query(expr: &Expr) -> Option<&Query> {
+    let Expr::Cast { expr, .. } = expr else {
+        return None;
+    };
+    match &**expr {
+        Expr::Subquery(sq) => Some(sq),
+        inner => array_query(inner).or_else(|| cast_array_query(inner)),
+    }
+}
+
+fn unequal_width(what: &str) -> SqlError {
+    SqlError::Pg {
+        code: "42601",
+        message: format!("each {what} query must have the same number of columns"),
+    }
+}
+
 /// Fails if a subquery in an expression does not have `n` columns.
 fn check_columns(qr: &QueryResult, n: usize) -> SqlResult<()> {
     match qr.columns.len().cmp(&n) {
@@ -11607,26 +11655,31 @@ fn contains_volatile(expr: &Expr) -> bool {
         Expr::InList { expr, list, .. } => contains_volatile(expr) || any(list),
         Expr::AnyAll { expr, right, .. } => contains_volatile(expr) || contains_volatile(right),
         Expr::ArrayLiteral(items) => any(items),
-        Expr::Function { name, args, .. } => {
-            matches!(
-                name.to_ascii_lowercase().as_str(),
-                "random"
-                    | "gen_random_uuid"
-                    | "uuid_generate_v4"
-                    | "uuidv7"
-                    | "gen_uuid_v7"
-                    | "clock_timestamp"
-                    | "gen_random_bytes"
-                    | "set_limit"
-                    | "nextval"
-                    | "setval"
-                    | "pg_sleep"
-            ) || !is_builtin(name)
-                || any(args)
-        }
+        Expr::Function { args, .. } => is_volatile_call(expr) || any(args),
         // Rare in conditions, so not worth telling apart.
         _ => true,
     }
+}
+
+/// `contains_volatile` for a function itself, without its arguments.
+fn is_volatile_call(expr: &Expr) -> bool {
+    let Expr::Function { name, .. } = expr else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "random"
+            | "gen_random_uuid"
+            | "uuid_generate_v4"
+            | "uuidv7"
+            | "gen_uuid_v7"
+            | "clock_timestamp"
+            | "gen_random_bytes"
+            | "set_limit"
+            | "nextval"
+            | "setval"
+            | "pg_sleep"
+    ) || !is_builtin(name)
 }
 
 /// The separator of a `string_agg`, if it is the same for all rows.

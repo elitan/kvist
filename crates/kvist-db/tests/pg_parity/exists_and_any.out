@@ -1,0 +1,393 @@
+-- EXISTS and = ANY (ARRAY(...)) as lookups. The tables have more rows than are read one by one at first.
+# CREATE TABLE o (id int, a int, b int, t text, n numeric, f float8)
+CREATE TABLE
+# CREATE TABLE c (tid int, a int, b int, t text, n numeric, f float8)
+CREATE TABLE
+# INSERT INTO o SELECT g, CASE WHEN g % 5 = 0 THEN NULL ELSE g % 7 END, g % 3, 't' || g % 9, CASE WHEN g % 11 = 0 THEN 'NaN'::numeric ELSE g % 6 END, g % 4 FROM generate_series(1, 60) g
+INSERT 0 60
+# INSERT INTO c SELECT g * 2, CASE WHEN g % 4 = 0 THEN NULL ELSE g % 5 END, g % 2, 't' || g % 6, g % 3 + 0.0, CASE WHEN g % 13 = 0 THEN 'NaN'::float8 ELSE g % 3 END FROM generate_series(1, 25) g
+INSERT 0 25
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.tid = o.id)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.tid = o.id)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.tid = o.id)
+count|sum|others|unknown
+ 25|650|1180|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE o.id = c.tid AND c.a = 1)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE o.id = c.tid AND c.a = 1)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE o.id = c.tid AND c.a = 1)
+count|sum|others|unknown
+ 4|78|1752|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.a = o.a)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.a = o.a)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.a = o.a)
+count|sum|others|unknown
+ 36|1080|750|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.a = o.a AND c.b = o.b)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.a = o.a AND c.b = o.b)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.a = o.a AND c.b = o.b)
+count|sum|others|unknown
+ 23|694|1136|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.a = o.a AND o.t = 't1')) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.a = o.a AND o.t = 't1')) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.a = o.a AND o.t = 't1')
+count|sum|others|unknown
+ 4|112|1718|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.t = o.t)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.t = o.t)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.t = o.t)
+count|sum|others|unknown
+ 41|1239|591|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.n = o.n)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.n = o.n)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.n = o.n)
+count|sum|others|unknown
+ 28|801|1029|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.n = o.f)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.n = o.f)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.n = o.f)
+count|sum|others|unknown
+ 45|1365|465|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.f = o.n)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.f = o.n)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.f = o.n)
+count|sum|others|unknown
+ 33|966|864|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.f = o.a)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.f = o.a)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.f = o.a)
+count|sum|others|unknown
+ 22|653|1177|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.tid + 1 = o.id - 1)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.tid + 1 = o.id - 1)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.tid + 1 = o.id - 1)
+count|sum|others|unknown
+ 25|700|1130|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.tid = o.id AND c.a IS NULL)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.tid = o.id AND c.a IS NULL)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.tid = o.id AND c.a IS NULL)
+count|sum|others|unknown
+ 6|168|1662|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.a IS NOT DISTINCT FROM o.a)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.a IS NOT DISTINCT FROM o.a)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.a IS NOT DISTINCT FROM o.a)
+count|sum|others|unknown
+ 48|1470|360|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.a = o.a OR c.b = o.b)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.a = o.a OR c.b = o.b)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.a = o.a OR c.b = o.b)
+count|sum|others|unknown
+ 53|1606|224|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.a = o.a AND c.tid > o.id)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.a = o.a AND c.tid > o.id)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.a = o.a AND c.tid > o.id)
+count|sum|others|unknown
+ 25|522|1308|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.a = o.a AND EXISTS (SELECT 1 FROM c d WHERE d.tid = c.tid AND d.a = 2))) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.a = o.a AND EXISTS (SELECT 1 FROM c d WHERE d.tid = c.tid AND d.a = 2))) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.a = o.a AND EXISTS (SELECT 1 FROM c d WHERE d.tid = c.tid AND d.a = 2))
+count|sum|others|unknown
+ 8|240|1590|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.a = o.a AND EXISTS (SELECT 1 FROM c d WHERE d.tid = o.id))) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.a = o.a AND EXISTS (SELECT 1 FROM c d WHERE d.tid = o.id))) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.a = o.a AND EXISTS (SELECT 1 FROM c d WHERE d.tid = o.id))
+count|sum|others|unknown
+ 15|374|1456|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.a = o.a AND c.a = o.b)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.a = o.a AND c.a = o.b)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.a = o.a AND c.a = o.b)
+count|sum|others|unknown
+ 8|198|1632|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE (c.a, c.b) = (o.a, o.b))) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE (c.a, c.b) = (o.a, o.b))) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE (c.a, c.b) = (o.a, o.b))
+count|sum|others|unknown
+ 23|694|1136|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.a = o.a AND 10 / (c.tid - 1) > 0)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.a = o.a AND 10 / (c.tid - 1) > 0)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.a = o.a AND 10 / (c.tid - 1) > 0)
+count|sum|others|unknown
+ 29|877|953|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.a = o.a AND 10 / (o.id - 61) < 0)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.a = o.a AND 10 / (o.id - 61) < 0)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.a = o.a AND 10 / (o.id - 61) < 0)
+count|sum|others|unknown
+ 7|386|1444|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.a = o.a AND c.b = 5)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.a = o.a AND c.b = 5)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.a = o.a AND c.b = 5)
+count|sum|others|unknown
+ 0|NULL|1830|0
+SELECT 1
+# SELECT count(*), sum(id), (SELECT sum(id) FROM o WHERE NOT EXISTS (SELECT * FROM c WHERE c.a = o.a AND NULL)) AS others, (SELECT count(*) FROM o WHERE (EXISTS (SELECT FROM c WHERE c.a = o.a AND NULL)) IS NULL) AS unknown FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.a = o.a AND NULL)
+count|sum|others|unknown
+ 0|NULL|1830|0
+SELECT 1
+# SELECT count(*) FROM o WHERE b = 1 AND EXISTS (SELECT 1 FROM c WHERE c.a = o.a) OR NOT EXISTS (SELECT 1 FROM c WHERE c.tid = o.id)
+count
+ 40
+SELECT 1
+# SELECT count(*) FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.a = o.a LIMIT 0)
+count
+ 0
+SELECT 1
+# SELECT count(*) FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.a = o.a LIMIT 3)
+count
+ 36
+SELECT 1
+# SELECT count(*) FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.a = o.a OFFSET 4)
+count
+ 0
+SELECT 1
+# SELECT count(*) FROM o WHERE EXISTS (SELECT count(*) FROM c WHERE c.a = o.a)
+count
+ 60
+SELECT 1
+# SELECT count(*) FROM o WHERE EXISTS (SELECT a FROM c WHERE c.a = o.a GROUP BY a HAVING count(*) > 4)
+count
+ 0
+SELECT 1
+# SELECT count(*) FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.a = o.a UNION SELECT 1 FROM c WHERE c.tid = o.id)
+count
+ 46
+SELECT 1
+# SELECT count(*) FROM o WHERE EXISTS (SELECT generate_series(1, 0) FROM c WHERE c.a = o.a)
+count
+ 0
+SELECT 1
+# SELECT count(*) FROM o WHERE EXISTS (SELECT 1 FROM c JOIN c d ON d.tid = c.tid + 2 WHERE c.a = o.a)
+count
+ 36
+SELECT 1
+# SELECT count(*) FROM o WHERE EXISTS (SELECT 1 FROM c LEFT JOIN c d ON d.tid = c.tid + 20 WHERE d.a = o.a)
+count
+ 36
+SELECT 1
+# SELECT count(*) FROM o WHERE EXISTS (SELECT 1 FROM c JOIN c d ON d.tid = o.id WHERE c.a = o.a)
+count
+ 15
+SELECT 1
+# SELECT count(*) FROM o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM c WHERE c.b = o.b) d WHERE d.a = o.a)
+count
+ 23
+SELECT 1
+# SELECT count(*) FROM o WHERE EXISTS (SELECT 1 FROM generate_series(1, o.b) d WHERE d = o.a)
+count
+ 8
+SELECT 1
+# WITH x AS (SELECT * FROM c WHERE b = 1) SELECT count(*) FROM o WHERE EXISTS (SELECT 1 FROM x WHERE x.a = o.a)
+count
+ 36
+SELECT 1
+# SELECT count(*) FROM o WHERE EXISTS (WITH x AS (SELECT * FROM c WHERE b = o.b) SELECT 1 FROM x WHERE x.a = o.a)
+count
+ 23
+SELECT 1
+# SELECT o.b, count(*) FROM o GROUP BY o.b HAVING EXISTS (SELECT 1 FROM c WHERE c.a = o.b) ORDER BY 1
+b|count
+ 0|20
+ 1|20
+ 2|20
+SELECT 3
+# SELECT count(*) FROM o JOIN c x ON EXISTS (SELECT 1 FROM c WHERE c.a = o.a AND c.b = x.b)
+count
+ 900
+SELECT 1
+# WITH RECURSIVE r AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM r WHERE x < 20 AND EXISTS (SELECT 1 FROM c WHERE c.tid = r.x * 2)) SELECT count(*) FROM r
+count
+ 20
+SELECT 1
+-- Joins that find more without the outer row.
+# SELECT count(*), sum(id) FROM o WHERE EXISTS (SELECT 1 FROM c x, c y WHERE x.tid = o.id AND y.tid = o.id)
+count|sum
+ 25|650
+SELECT 1
+# SELECT count(*), sum(id) FROM o WHERE NOT EXISTS (SELECT 1 FROM c x JOIN c y ON x.b = y.b WHERE x.tid = o.id AND y.a = o.a)
+count|sum
+ 45|1456
+SELECT 1
+-- Arrays of subqueries.
+# SELECT string_agg(coalesce((id = ANY (ARRAY(SELECT tid FROM c)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false false false false false false false false false false
+SELECT 1
+# SELECT string_agg(coalesce((a = ANY (ARRAY(SELECT a FROM c)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true N N true true true N true N N true N true true true N N true true true true N N N true true N true true N N N true true true true N N true true true N true N N true N true true true N N true true true true N
+SELECT 1
+# SELECT string_agg(coalesce((a = ANY (ARRAY(SELECT a FROM c WHERE a IS NOT NULL)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true N false true true true N true false false true N true true true false N true true true true N false false true true N true true false false N true true true true N false true true true N true false false true N true true true false N true true true true N
+SELECT 1
+# SELECT string_agg(coalesce((a = ANY (ARRAY(SELECT a FROM c WHERE false)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false
+SELECT 1
+# SELECT string_agg(coalesce((n = ANY (ARRAY(SELECT f FROM c)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true false false false true true true false false true true true true false false false true true true false true false true true true false false false true true true true false false true true true false false false true true true false false false true true true false false false true true true false false false true
+SELECT 1
+# SELECT string_agg(coalesce((f = ANY (ARRAY(SELECT n FROM c)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true false true true true false true true true false true true true false true true true false true true true false true true true false true true true false true true true false true true true false true true true false true true true false true true true false true true true false true true true false true
+SELECT 1
+# SELECT string_agg(coalesce((t = ANY (ARRAY(SELECT t FROM c)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true true false false false true true true true true true false false false true true true true true true false false false true true true true true true false false false true true true true true true false false false true true true true true true false false false true true true true true true false
+SELECT 1
+# SELECT string_agg(coalesce((id = ANY (ARRAY(SELECT a FROM c WHERE c.b = o.b)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true false true true false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N
+SELECT 1
+# SELECT string_agg(coalesce((id = ANY (ARRAY(SELECT tid FROM c)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false false false false false false false false false false
+SELECT 1
+# SELECT string_agg(coalesce((a = ANY (ARRAY(SELECT a FROM c)::numeric[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true N N true true true N true N N true N true true true N N true true true true N N N true true N true true N N N true true true true N N true true true N true N N true N true true true N N true true true true N
+SELECT 1
+# SELECT string_agg(coalesce((a = ANY (ARRAY(SELECT a FROM c WHERE false)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false
+SELECT 1
+# SELECT string_agg(coalesce((id = ANY (ARRAY(SELECT a FROM c WHERE c.b = o.b)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true false true true false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N false false N
+SELECT 1
+# SELECT string_agg(coalesce((id = ANY ((SELECT array_agg(tid) FROM c)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false false false false false false false false false false
+SELECT 1
+# SELECT string_agg(coalesce((id = ANY ((SELECT array_agg(tid) FROM c WHERE false)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N
+SELECT 1
+# SELECT string_agg(coalesce((id = ANY ((SELECT array_agg(tid) FROM c WHERE c.a = o.a)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ false false false false N N false false false N false N N false N false false true N N false true false false N N N false false N false false N N N false false false false N N false false true N false N N false N false false false N N false false false false N
+SELECT 1
+# SELECT string_agg(coalesce((id = ANY ((SELECT '{1,2,3}')::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false
+SELECT 1
+# SELECT string_agg(coalesce((id <> ALL (ARRAY(SELECT tid FROM c)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true true true true true true true true true true
+SELECT 1
+# SELECT string_agg(coalesce((a <> ALL (ARRAY(SELECT a FROM c)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ false false false false N N false false false N false N N false N false false false N N false false false false N N N false false N false false N N N false false false false N N false false false N false N N false N false false false N N false false false false N
+SELECT 1
+# SELECT string_agg(coalesce((a <> ALL (ARRAY(SELECT a FROM c WHERE a IS NOT NULL)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ false false false false N true false false false N false true true false N false false false true N false false false false N true true false false N false false true true N false false false false N true false false false N false true true false N false false false true N false false false false N
+SELECT 1
+# SELECT string_agg(coalesce((a <> ALL (ARRAY(SELECT a FROM c WHERE false)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true
+SELECT 1
+# SELECT string_agg(coalesce((n <> ALL (ARRAY(SELECT f FROM c)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ false false true true true false false false true true false false false false true true true false false false true false true false false false true true true false false false false true true false false false true true true false false false true true true false false false true true true false false false true true true false
+SELECT 1
+# SELECT string_agg(coalesce((f <> ALL (ARRAY(SELECT n FROM c)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ false false true false false false true false false false true false false false true false false false true false false false true false false false true false false false true false false false true false false false true false false false true false false false true false false false true false false false true false false false true false
+SELECT 1
+# SELECT string_agg(coalesce((t <> ALL (ARRAY(SELECT t FROM c)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ false false false false false true true true false false false false false false true true true false false false false false false true true true false false false false false false true true true false false false false false false true true true false false false false false false true true true false false false false false false true
+SELECT 1
+# SELECT string_agg(coalesce((id <> ALL (ARRAY(SELECT a FROM c WHERE c.b = o.b)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ false true false false true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N
+SELECT 1
+# SELECT string_agg(coalesce((id <> ALL (ARRAY(SELECT tid FROM c)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true true true true true true true true true true
+SELECT 1
+# SELECT string_agg(coalesce((a <> ALL (ARRAY(SELECT a FROM c)::numeric[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ false false false false N N false false false N false N N false N false false false N N false false false false N N N false false N false false N N N false false false false N N false false false N false N N false N false false false N N false false false false N
+SELECT 1
+# SELECT string_agg(coalesce((a <> ALL (ARRAY(SELECT a FROM c WHERE false)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true
+SELECT 1
+# SELECT string_agg(coalesce((id <> ALL (ARRAY(SELECT a FROM c WHERE c.b = o.b)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ false true false false true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N true true N
+SELECT 1
+# SELECT string_agg(coalesce((id <> ALL ((SELECT array_agg(tid) FROM c)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true false true true true true true true true true true true
+SELECT 1
+# SELECT string_agg(coalesce((id <> ALL ((SELECT array_agg(tid) FROM c WHERE false)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N
+SELECT 1
+# SELECT string_agg(coalesce((id <> ALL ((SELECT array_agg(tid) FROM c WHERE c.a = o.a)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true N N true true true N true N N true N true true false N N true false true true N N N true true N true true N N N true true true true N N true true false N true N N true N true true true N N true true true true N
+SELECT 1
+# SELECT string_agg(coalesce((id <> ALL ((SELECT '{1,2,3}')::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ false false false true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true
+SELECT 1
+# SELECT string_agg(coalesce((id <> ANY (ARRAY(SELECT tid FROM c)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true
+SELECT 1
+# SELECT string_agg(coalesce((a <> ANY (ARRAY(SELECT a FROM c)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N
+SELECT 1
+# SELECT string_agg(coalesce((a <> ANY (ARRAY(SELECT a FROM c WHERE a IS NOT NULL)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N
+SELECT 1
+# SELECT string_agg(coalesce((a <> ANY (ARRAY(SELECT a FROM c WHERE false)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false
+SELECT 1
+# SELECT string_agg(coalesce((n <> ANY (ARRAY(SELECT f FROM c)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true
+SELECT 1
+# SELECT string_agg(coalesce((f <> ANY (ARRAY(SELECT n FROM c)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true
+SELECT 1
+# SELECT string_agg(coalesce((t <> ANY (ARRAY(SELECT t FROM c)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true
+SELECT 1
+# SELECT string_agg(coalesce((id <> ANY (ARRAY(SELECT a FROM c WHERE c.b = o.b)))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true
+SELECT 1
+# SELECT string_agg(coalesce((id <> ANY (ARRAY(SELECT tid FROM c)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true
+SELECT 1
+# SELECT string_agg(coalesce((a <> ANY (ARRAY(SELECT a FROM c)::numeric[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N true true true true N
+SELECT 1
+# SELECT string_agg(coalesce((a <> ANY (ARRAY(SELECT a FROM c WHERE false)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false false
+SELECT 1
+# SELECT string_agg(coalesce((id <> ANY (ARRAY(SELECT a FROM c WHERE c.b = o.b)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true true false true
+SELECT 1
+# SELECT string_agg(coalesce((id <> ANY ((SELECT array_agg(tid) FROM c)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true
+SELECT 1
+# SELECT string_agg(coalesce((id <> ANY ((SELECT array_agg(tid) FROM c WHERE false)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N N
+SELECT 1
+# SELECT string_agg(coalesce((id <> ANY ((SELECT array_agg(tid) FROM c WHERE c.a = o.a)::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true N N true true true N true N N true N true true true N N true true true true N N N true true N true true N N N true true true true N N true true true N true N N true N true true true N N true true true true N
+SELECT 1
+# SELECT string_agg(coalesce((id <> ANY ((SELECT '{1,2,3}')::int[]))::text, 'N'), ' ' ORDER BY id) AS found FROM o
+found
+ true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true true
+SELECT 1
+-- Writes.
+# UPDATE o SET b = 9 WHERE EXISTS (SELECT 1 FROM c WHERE c.a = o.a)
+UPDATE 36
+# SELECT b, count(*) FROM o GROUP BY b ORDER BY b
+b|count
+ 0|10
+ 1|7
+ 2|7
+ 9|36
+SELECT 4
+# DELETE FROM o WHERE NOT EXISTS (SELECT 1 FROM c WHERE c.a = o.a)
+DELETE 24
+# SELECT count(*) FROM o
+count
+ 36
+SELECT 1

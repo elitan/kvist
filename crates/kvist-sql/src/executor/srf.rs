@@ -396,6 +396,7 @@ impl Session {
         let mut rows = eval_builtin_srf_rows(name, &values)?;
         if with_ordinality {
             for (i, row) in rows.iter_mut().enumerate() {
+                self.interrupt.tick()?;
                 row.push(Value::Int64(i as i64 + 1));
             }
         }

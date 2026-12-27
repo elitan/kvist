@@ -307,7 +307,7 @@ const INT: u32 = 1;
 const NUMERIC: u32 = 1 << 1;
 const FLOAT: u32 = 1 << 2;
 const TIME: u32 = 1 << 3;
-const ARRAY: u32 = 1 << 4;
+pub(crate) const ARRAY: u32 = 1 << 4;
 
 /// The type as a bit, with those of the items for an array. Types with the same keys share a bit.
 pub(crate) fn kinds(v: &Value) -> u32 {

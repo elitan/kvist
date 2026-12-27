@@ -157,10 +157,10 @@ SELECT 2
 ?column?:1043
  a
 SELECT 1
-# select m from oid_t union select 'sad'
+# select m from oid_t union select 'sad' order by 1
 m:own
- ok
  sad
+ ok
 SELECT 2
 # select 'ok' union select m from oid_t
 ?column?:own
