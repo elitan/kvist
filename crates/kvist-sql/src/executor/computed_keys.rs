@@ -64,6 +64,9 @@ fn have_few_values(keys: &[JoinKey], left: &[Vec<Value>], right: &[Vec<Value>]) 
     (keys.iter()).all(|(l, r, _)| has_few(left, *l) && has_few(right, *r))
 }
 
+/// The index of a table and that of one of its columns.
+type TableColumn = (usize, usize);
+
 /// What `WHERE` tells about a join.
 #[derive(Default)]
 pub(super) struct WhereOfJoin<'a> {
@@ -322,6 +325,70 @@ impl Session {
             r,
             JoinKeys::for_columns(&left.2, l, &right.2, r)?,
         ))))
+    }
+
+    /// The same for `FROM a, b, c`: for each condition in `early` between two of the tables that no
+    /// other condition connects, add a pair of (table, column) to `equal`. The tables have their rows
+    /// without names. These are in `columns`, with where each table starts.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn add_comma_keys(
+        &self,
+        tables: &mut [Relation],
+        (names, types, starts): (&Bindings, &[DataType], &[usize]),
+        early: &EarlyWhere<'_>,
+        equal: &mut Vec<(TableColumn, TableColumn, JoinKeys)>,
+        used: &mut [bool],
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<()> {
+        let range = |t: usize| starts[t]..starts.get(t + 1).copied().unwrap_or(names.len());
+        let of: Vec<&Bindings> = (0..tables.len()).map(|t| &names[range(t)]).collect();
+        for (i, condition) in early.conjuncts.iter().enumerate() {
+            let is_open = !used[i] && equal_sides(condition, &of).is_some();
+            // `WHERE` reports an invalid one.
+            let condition = (is_open
+                .then(|| self.resolve_condition(condition, "WHERE", names, types, ctes)))
+            .and_then(Result::ok);
+            let Some(sides) = condition.as_ref().and_then(|c| equal_sides(c, &of)) else {
+                continue;
+            };
+            let [a, b] = sides.map(|(table, _)| table);
+            let connects = |x: usize, y: usize| (x, y) == (a, b) || (x, y) == (b, a);
+            if equal.iter().any(|(x, y, _)| connects(x.0, y.0)) {
+                continue;
+            }
+            let mut columns = Vec::new();
+            for (t, expr) in sides {
+                if let Some(column) = column_of(expr, of[t]) {
+                    columns.push((t, Ok(column)));
+                    continue;
+                }
+                let needed: Vec<&Expr> = (early.conjuncts.iter())
+                    .map(|c| &**c)
+                    .filter(|c| only_table(c, &of) == Some(t))
+                    .collect();
+                let own = (of[t], &types[range(t)], &tables[t].2[..]);
+                // If it fails for a row, `WHERE` may still leave out that row.
+                let Ok(values) = self.key_values(expr, own, &needed, params, ctes)? else {
+                    break;
+                };
+                columns.push((t, Err(values)));
+            }
+            let Ok([a, b]) = <[_; 2]>::try_from(columns) else {
+                continue;
+            };
+            let [a, b] = [a, b].map(|(t, column)| {
+                let width = of[t].len();
+                (
+                    t,
+                    column.unwrap_or_else(|values| width + add_column(&mut tables[t], values)),
+                )
+            });
+            let keys = JoinKeys::for_columns(&tables[a.0].2, a.1, &tables[b.0].2, b.1)?;
+            equal.push((a, b, keys));
+            used[i] = true;
+        }
+        Ok(())
     }
 }
 

@@ -8250,7 +8250,16 @@ impl Session {
             used[i] = true;
         }
         let ends = (starts[1..].iter().copied()).chain([names.len()]);
-        let widths: Vec<usize> = ends.zip(&starts).map(|(end, start)| end - start).collect();
+        let mut widths: Vec<usize> = ends.zip(&starts).map(|(end, start)| end - start).collect();
+        let columns = (&names[..], &types[..], &starts[..]);
+        self.add_comma_keys(&mut tables, columns, early, &mut equal, used, params, ctes)?;
+        let added: Vec<usize> = (tables.iter_mut().zip(&mut widths))
+            .map(|(table, width)| {
+                // The names of real columns are in `names` by now.
+                *width += table.0.len();
+                table.0.len()
+            })
+            .collect();
         let limit = limit.before(later, used);
         let edges: Vec<(usize, usize)> = equal.iter().map(|(a, b, _)| (a.0, b.0)).collect();
 
@@ -8354,7 +8363,21 @@ impl Session {
             Some(done) => join(done, group, limit.filter(|_| !reordered))?,
             None => group,
         };
-        Ok((names, types, all.into_rows(&widths, &self.interrupt)?))
+        let mut rows = all.into_rows(&widths, &self.interrupt)?;
+        if added.iter().any(|n| *n > 0) {
+            let is_real = |(width, added): (&usize, &usize)| {
+                (0..*width)
+                    .map(|i| i + added < *width)
+                    .collect::<Vec<bool>>()
+            };
+            let is_real: Vec<bool> = widths.iter().zip(&added).flat_map(is_real).collect();
+            for row in &mut rows {
+                self.interrupt.tick()?;
+                let mut is_real = is_real.iter();
+                row.retain(|_| is_real.next() == Some(&true));
+            }
+        }
+        Ok((names, types, rows))
     }
 
     /// Join the pairs of rows that meet `conditions`. With `index`, only try the pairs it finds. With a
