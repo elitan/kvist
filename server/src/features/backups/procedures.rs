@@ -11,11 +11,11 @@ use sqlx::SqlitePool;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::leftovers::{delete_s3_objects_now, queue_s3_deletes};
+use super::leftovers::{DeleteS3Object, delete_s3_objects_now, queue_s3_deletes};
 use super::restore::{restore_by_id, state_of_restores};
 use super::run::create_backup_inner;
 use super::s3::{
-    S3ChecksumMismatchError, hydrate_backup_from_s3, resolve_s3_config,
+    S3ChecksumMismatchError, hydrate_backup_from_s3, policy_of_upload, resolve_s3_config,
     resolve_s3_storage_with_config, sha256_backup_in_s3, test_s3_connectivity,
 };
 use super::types::*;
@@ -396,10 +396,10 @@ async fn delete_inner(
             "backup is pinned or was already deleted",
         ));
     }
-    let s3_keys = Vec::from_iter(backup.s3_key);
-    queue_s3_deletes(&mut tx, &policy, s3_keys.clone()).await?;
+    let object = DeleteS3Object::of(&backup, &policy);
+    queue_s3_deletes(&mut tx, object.as_slice()).await?;
     tx.commit().await?;
-    delete_s3_objects_now(&ctx.state, &policy, s3_keys).await;
+    delete_s3_objects_now(&ctx.state, object.as_slice()).await;
 
     let canonical_vault = ctx
         .state
@@ -566,6 +566,7 @@ async fn sha256_in_s3(state: &AppState, backup: &Backup, key: &str) -> RpcResult
 /// The S3 storage of a backup that is not on this disk, or not intact.
 async fn s3_of(state: &AppState, backup: &Backup) -> RpcResult<S3Config> {
     let policy = ensure_backup_policy(&state.db, backup.project_id).await?;
+    let policy = policy_of_upload(backup, &policy);
     resolve_s3_config(&policy, &state.config, false).map_err(RpcError::bad_request)
 }
 

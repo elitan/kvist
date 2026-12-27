@@ -74,7 +74,9 @@ pub fn build_with_options(realtime: Realtime, allow_signup: bool) -> App<AppStat
         .rpc(features::api_keys::rpc())
         .jobs(features::branches::jobs())
         .jobs(features::backups::jobs())
+        .jobs(features::system::jobs())
         .cron(features::branches::cron())
         .cron(features::backups::cron())
+        .cron(features::system::cron())
         .routes(features::rest::router().merge(metrics::router()))
 }

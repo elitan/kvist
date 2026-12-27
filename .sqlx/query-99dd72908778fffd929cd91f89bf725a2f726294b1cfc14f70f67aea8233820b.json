@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM audit_logs WHERE id IN (\n             SELECT id FROM audit_logs WHERE created_at < $1 ORDER BY created_at LIMIT $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "99dd72908778fffd929cd91f89bf725a2f726294b1cfc14f70f67aea8233820b"
+}

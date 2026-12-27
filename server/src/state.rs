@@ -109,6 +109,8 @@ pub struct KvistRuntimeConfig {
     pub s3_access_key_id: Option<String>,
     /// Optional S3/R2 secret access key for off-site backups (`KVIST_S3_SECRET_ACCESS_KEY` / `S3_SECRET_ACCESS_KEY` / `AWS_SECRET_ACCESS_KEY`).
     pub s3_secret_access_key: Option<String>,
+    /// Audit log entries and branch events are deleted after this many days. `0` keeps them.
+    pub activity_retention_days: i64,
     /// How long `backups.create` waits for the backup before it answers with status `running`:
     /// two thirds of `REQUEST_TIMEOUT_SECS`, and 20 s at most.
     pub backup_wait: Duration,
@@ -176,6 +178,7 @@ impl KvistRuntimeConfig {
                 "S3_SECRET_ACCESS_KEY",
                 "AWS_SECRET_ACCESS_KEY",
             ]),
+            activity_retention_days: env_parsed("KVIST_ACTIVITY_RETENTION_DAYS").unwrap_or(90),
             backup_wait: Duration::from_secs(env_parsed("REQUEST_TIMEOUT_SECS").unwrap_or(30))
                 .mul_f64(2.0 / 3.0)
                 .min(Duration::from_secs(20)),

@@ -47,42 +47,88 @@ pub async fn audit_logs(
     let offset = input.offset.unwrap_or(0).max(0);
     let action = input.action.filter(|a| !a.is_empty());
     let words = search_words(input.search.as_deref());
-    let logs = sqlx::query_as!(
-        AuditLogView,
-        r#"SELECT a.id AS "id!: Uuid", a.actor, a.action, a.target, a.detail,
+    // `branches.` is every action from there up to `branches/`, as `/` comes right after `.`.
+    let group_end = action
+        .as_deref()
+        .and_then(|a| a.strip_suffix('.'))
+        .map(|group| format!("{group}/"));
+    // One query per scope, like for `branches.events`: only then does SQLite search an index.
+    //
+    // The page of a group has a scope of its own. With a `+`, SQLite goes through the entries by
+    // time, instead of sorting all entries of the group for the newest few.
+    macro_rules! page {
+        ($scope:tt) => {
+            page!($scope, $scope)
+        };
+        ($page_scope:tt, $scope:tt) => {{
+            let logs = sqlx::query_as!(
+                AuditLogView,
+                r#"SELECT a.id AS "id!: Uuid", a.actor, a.action, a.target, a.detail,
                   a.project_id AS "project_id: Uuid", p.name AS "project_name?",
                   a.branch_id AS "branch_id: Uuid", b.slug AS "branch_slug?",
                   a.created_at AS "created_at!: DateTime<Utc>"
            FROM audit_logs a
            LEFT JOIN projects p ON p.id = a.project_id
            LEFT JOIN branches b ON b.id = a.branch_id
-           WHERE ($1 IS NULL OR a.project_id = $1)
-             AND ($2 IS NULL OR a.action = $2 OR (substr($2, -1) = '.' AND instr(a.action, $2) = 1))
-             AND NOT EXISTS (SELECT 1 FROM json_each($3) AS word
+           WHERE "#
+                    + $page_scope
+                    + r#"
+             AND NOT EXISTS (SELECT 1 FROM json_each($4) AS word
                              WHERE instr(lower(concat_ws(' ', a.actor, a.action, replace(a.action, '_', ' '),
                                                          a.target, a.detail)), word.value) = 0)
-           ORDER BY a.created_at DESC, a.id DESC LIMIT $4 OFFSET $5"#,
-        input.project_id,
-        action,
-        words,
-        limit,
-        offset
-    )
-    .fetch_all(&ctx.state.db)
-    .await?;
-    let total = sqlx::query_scalar!(
-        r#"SELECT COUNT(*) AS "n!: i64" FROM audit_logs a
-           WHERE ($1 IS NULL OR a.project_id = $1)
-             AND ($2 IS NULL OR a.action = $2 OR (substr($2, -1) = '.' AND instr(a.action, $2) = 1))
-             AND NOT EXISTS (SELECT 1 FROM json_each($3) AS word
+           ORDER BY a.created_at DESC, a.id DESC LIMIT $5 OFFSET $6"#,
+                input.project_id,
+                action,
+                group_end,
+                words,
+                limit,
+                offset
+            )
+            .fetch_all(&ctx.state.db)
+            .await?;
+            // Without a search, the index alone has the answer.
+            let total = if words == "[]" {
+                sqlx::query_scalar!(
+                    r#"SELECT COUNT(*) AS "n!: i64" FROM audit_logs a WHERE "# + $scope,
+                    input.project_id,
+                    action,
+                    group_end
+                )
+                .fetch_one(&ctx.state.db)
+                .await?
+            } else {
+                sqlx::query_scalar!(
+                    r#"SELECT COUNT(*) AS "n!: i64" FROM audit_logs a WHERE "#
+                        + $scope
+                        + r#"
+             AND NOT EXISTS (SELECT 1 FROM json_each($4) AS word
                              WHERE instr(lower(concat_ws(' ', a.actor, a.action, replace(a.action, '_', ' '),
                                                          a.target, a.detail)), word.value) = 0)"#,
-        input.project_id,
-        action,
-        words
-    )
-    .fetch_one(&ctx.state.db)
-    .await?;
+                    input.project_id,
+                    action,
+                    group_end,
+                    words
+                )
+                .fetch_one(&ctx.state.db)
+                .await?
+            };
+            (logs, total)
+        }};
+    }
+    let (logs, total) = match (input.project_id, &action, &group_end) {
+        (None, None, _) => page!("$1 IS NULL AND $2 IS NULL AND $3 IS NULL"),
+        (None, Some(_), None) => page!("$1 IS NULL AND a.action = $2 AND $3 IS NULL"),
+        (None, Some(_), Some(_)) => page!(
+            "$1 IS NULL AND +a.action >= $2 AND +a.action < $3",
+            "$1 IS NULL AND a.action >= $2 AND a.action < $3"
+        ),
+        (Some(_), None, _) => page!("a.project_id = $1 AND $2 IS NULL AND $3 IS NULL"),
+        (Some(_), Some(_), None) => page!("a.project_id = $1 AND a.action = $2 AND $3 IS NULL"),
+        (Some(_), Some(_), Some(_)) => page!(
+            "a.project_id = $1 AND +a.action >= $2 AND +a.action < $3",
+            "a.project_id = $1 AND a.action >= $2 AND a.action < $3"
+        ),
+    };
     Ok(ListAuditLogsOutput { logs, total })
 }
 
@@ -92,12 +138,21 @@ pub async fn audit_actions(
     input: AuditActionsInput,
 ) -> RpcResult<AuditActionsOutput> {
     require_auth(&ctx).await?;
-    let actions = sqlx::query_scalar!(
-        r#"SELECT DISTINCT action FROM audit_logs WHERE ($1 IS NULL OR project_id = $1) ORDER BY action"#,
-        input.project_id
-    )
-    .fetch_all(&ctx.state.db)
-    .await?;
+    let db = &ctx.state.db;
+    let actions =
+        match input.project_id {
+            Some(project_id) => sqlx::query_scalar!(
+                r#"SELECT DISTINCT action FROM audit_logs WHERE project_id = $1 ORDER BY action"#,
+                project_id
+            )
+            .fetch_all(db)
+            .await?,
+            None => {
+                sqlx::query_scalar!(r#"SELECT DISTINCT action FROM audit_logs ORDER BY action"#)
+                    .fetch_all(db)
+                    .await?
+            }
+        };
     Ok(AuditActionsOutput { actions })
 }
 

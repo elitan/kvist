@@ -8,13 +8,13 @@ use sqlx::SqlitePool;
 use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
-use super::leftovers::{queue_s3_deletes, remove_old_temporary_files};
+use super::leftovers::{DeleteS3Object, queue_s3_deletes, remove_old_temporary_files};
 use super::procedures::ensure_backup_policy;
 use super::run::{StartedBackup, start_backup};
 use super::types::CreateBackupInput;
 use crate::AppState;
 use crate::alerts::{AlertSeverity, send_alert};
-use crate::db::{BackupKind, BackupPolicy, Branch, Project};
+use crate::db::{Backup, BackupKind, BackupPolicy, Branch, Project};
 use crate::features::snapshots::create_snapshot_inner;
 use crate::features::snapshots::types::CreateSnapshotInput;
 
@@ -194,8 +194,9 @@ async fn maintain_project(
     }
 
     // 3. Prune expired unpinned backups
-    let expired = sqlx::query!(
-        r#"SELECT id, archive_path, s3_key FROM backups
+    let expired = sqlx::query_as!(
+        Backup,
+        r#"SELECT * FROM backups
            WHERE project_id = $1 AND pinned = false AND expires_at IS NOT NULL AND expires_at <= $2"#,
         project.id,
         now
@@ -224,7 +225,7 @@ async fn maintain_project(
         if !claimed {
             continue;
         }
-        queue_s3_deletes(&mut tx, policy, Vec::from_iter(b.s3_key)).await?;
+        queue_s3_deletes(&mut tx, DeleteS3Object::of(&b, policy).as_slice()).await?;
         tx.commit().await?;
         let canonical_vault = state
             .kvistdb

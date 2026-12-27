@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"n!: i64\" FROM audit_logs a WHERE a.project_id = $1 AND $2 IS NULL AND $3 IS NULL\n             AND NOT EXISTS (SELECT 1 FROM json_each($4) AS word\n                             WHERE instr(lower(concat_ws(' ', a.actor, a.action, replace(a.action, '_', ' '),\n                                                         a.target, a.detail)), word.value) = 0)",
+  "describe": {
+    "columns": [
+      {
+        "name": "n!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9b348052a594c3dff5b8e1bd1ee6ee108151d16982e1a51c087346a32426bb2d"
+}

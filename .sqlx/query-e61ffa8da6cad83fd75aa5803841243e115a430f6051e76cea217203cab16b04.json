@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE backups\n               SET status = $1, error_message = $2, expires_at = $3, pinned = false, s3_key = NULL,\n                   s3_endpoint = NULL, s3_bucket = NULL, s3_region = NULL, s3_prefix = NULL\n               WHERE id = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "e61ffa8da6cad83fd75aa5803841243e115a430f6051e76cea217203cab16b04"
+}

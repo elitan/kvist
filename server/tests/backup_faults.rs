@@ -36,6 +36,7 @@ enum Fault {
 
 #[derive(Default)]
 struct Bucket {
+    /// By bucket and key: `kvist/kvist-backups/...`.
     objects: BTreeMap<String, Vec<u8>>,
     on_put: Option<Fault>,
     on_get: Option<Fault>,
@@ -50,15 +51,11 @@ struct S3(Arc<Mutex<Bucket>>);
 
 impl S3 {
     async fn start() -> (String, Self) {
-        async fn read(State(s3): State<S3>, Path((_, key)): Path<(String, String)>) -> Response {
+        async fn read(State(s3): State<S3>, Path(key): Path<String>) -> Response {
             s3.pause().await;
             s3.with(|b| b.get(&key))
         }
-        async fn write(
-            State(s3): State<S3>,
-            Path((_, key)): Path<(String, String)>,
-            body: Bytes,
-        ) -> Response {
+        async fn write(State(s3): State<S3>, Path(key): Path<String>, body: Bytes) -> Response {
             s3.pause().await;
             s3.with(|b| {
                 let fault = b.on_put;
@@ -68,7 +65,7 @@ impl S3 {
                 answer(fault, StatusCode::OK)
             })
         }
-        async fn remove(State(s3): State<S3>, Path((_, key)): Path<(String, String)>) -> Response {
+        async fn remove(State(s3): State<S3>, Path(key): Path<String>) -> Response {
             s3.with(|b| {
                 let fault = b.on_delete;
                 if matches!(fault, None | Some(Fault::DoneButFails)) {
@@ -80,7 +77,7 @@ impl S3 {
         let s3 = Self::default();
         let routes = get(read).put(write).delete(remove);
         let app = Router::new()
-            .route("/{bucket}/{*key}", routes)
+            .route("/{*key}", routes)
             .layer(axum::extract::DefaultBodyLimit::disable())
             .with_state(s3.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -114,6 +111,14 @@ impl S3 {
 
     fn keys(&self) -> usize {
         self.with(|b| b.objects.len())
+    }
+
+    /// Whether the object of a backup is below `folder`, which is a bucket and a prefix.
+    fn has(&self, folder: &str, backup: &str) -> bool {
+        self.with(|b| {
+            let mut keys = b.objects.keys();
+            keys.any(|k| k.starts_with(&format!("{folder}/")) && k.contains(backup))
+        })
     }
 }
 
@@ -226,6 +231,11 @@ async fn set_policy(srv: &Server, of: &Target, more: Value) {
     srv.call("backups.updatePolicy", input).await;
 }
 
+async fn policy(srv: &Server, of: &Target) -> Value {
+    let input = json!({ "projectId": of.project_id });
+    srv.call("backups.getPolicy", input).await
+}
+
 async fn backup(srv: &Server, of: &Target) -> String {
     let input = json!({ "projectId": of.project_id, "branchId": of.id });
     let out = srv.call("backups.create", input).await;
@@ -330,6 +340,155 @@ async fn an_object_that_s3_does_not_delete_is_deleted_later() {
         })
         .await;
     }
+}
+
+/// The policy may point somewhere else by the time a backup is needed or deleted.
+#[tokio::test]
+async fn a_backup_stays_where_it_was_uploaded_to() {
+    let (srv, main, s3) = setup().await;
+    let (other_url, other_s3) = S3::start().await;
+    text(&srv, &main, SCHEMA).await;
+    let first = json!({ "s3Endpoint": policy(&srv, &main).await["s3Endpoint"], "s3Bucket": "kvist",
+        "s3Region": "auto", "s3Prefix": "kvist-backups" });
+    // Each of the first three alone is enough to lose the object.
+    for (n, (change, server, folder)) in [
+        (
+            json!({ "s3Endpoint": other_url }),
+            &other_s3,
+            "kvist/kvist-backups",
+        ),
+        (json!({ "s3Bucket": "moved" }), &s3, "moved/kvist-backups"),
+        (json!({ "s3Prefix": "/moved/" }), &s3, "kvist/moved"),
+        (
+            json!({ "s3Endpoint": other_url, "s3Bucket": "moved", "s3Prefix": "moved",
+                    "s3Region": "eu-north-1", "s3Enabled": false }),
+            &other_s3,
+            "moved/moved",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let enabled = json!({ "s3Enabled": true });
+        set_policy(&srv, &main, first.clone()).await;
+        set_policy(&srv, &main, enabled.clone()).await;
+        let (by_hand, expired) = (backup(&srv, &main).await, backup(&srv, &main).await);
+        let old = "kvist/kvist-backups";
+        for id in [&by_hand, &expired] {
+            assert!(s3.has(old, id), "{change}");
+            lose_local_copy(&srv, &main, id);
+        }
+        set_policy(&srv, &main, change.clone()).await;
+
+        let input = json!({ "id": by_hand });
+        let checked = srv.call("backups.verify", input.clone()).await;
+        assert_eq!(checked["valid"], true, "{change}");
+        let name = format!("back-{n}");
+        let recover = json!({ "backupId": by_hand, "mode": "new_branch", "newBranchName": name });
+        srv.call("backups.recoverFromBackup", recover).await;
+
+        // A new backup follows the policy, and is not mistaken for an old one.
+        set_policy(&srv, &main, enabled).await;
+        let new = backup(&srv, &main).await;
+        assert!(server.has(folder, &new), "{change}");
+
+        srv.call("backups.delete", input).await;
+        assert!(!s3.has(old, &by_hand), "{change}");
+        sqlx::query("UPDATE backups SET expires_at = '2000-01-01T00:00:00+00:00' WHERE id = $1")
+            .bind(expired.parse::<uuid::Uuid>().unwrap())
+            .execute(&*srv.db)
+            .await
+            .unwrap();
+        maintain(&srv).await;
+        assert!(!s3.has(old, &expired), "{change}");
+        assert!(server.has(folder, &new), "{change}");
+    }
+
+    // The project has backups in four places.
+    assert_eq!((s3.keys(), other_s3.keys()), (2, 2));
+    let input = json!({ "id": main.project_id });
+    srv.call("projects.delete", input).await;
+    srv.settle("a project with backups in many places").await;
+    run_jobs(&srv).await;
+    assert_eq!((s3.keys(), other_s3.keys()), (0, 0));
+}
+
+/// Failed and interrupted backups can leave an object as well.
+#[tokio::test]
+async fn an_unfinished_backup_is_deleted_from_where_it_was_uploaded_to() {
+    let (srv, main, s3) = setup().await;
+    let moved = json!({ "s3Bucket": "moved", "s3Prefix": "moved" });
+    // The object arrives, but the answer does not.
+    s3.with(|b| b.on_put = Some(Fault::DoneButFails));
+    let create = srv.error("backups.create", json!({ "projectId": main.project_id }));
+    s3.meanwhile(create, set_policy(&srv, &main, moved.clone()))
+        .await;
+    assert_eq!(s3.keys(), 0);
+
+    s3.with(|b| b.on_put = None);
+    let back = json!({ "s3Bucket": "kvist", "s3Prefix": "kvist-backups" });
+    set_policy(&srv, &main, back).await;
+    let id = backup(&srv, &main).await;
+    lose_local_copy(&srv, &main, &id);
+    sqlx::query("UPDATE backups SET status = 'running' WHERE id = $1")
+        .bind(id.parse::<uuid::Uuid>().unwrap())
+        .execute(&*srv.db)
+        .await
+        .unwrap();
+    server::features::backups::reconcile_interrupted_backups(&srv.state)
+        .await
+        .unwrap();
+    set_policy(&srv, &main, moved).await;
+    assert_eq!(s3.keys(), 1);
+    srv.call("backups.delete", json!({ "id": id })).await;
+    assert_eq!(s3.keys(), 0);
+}
+
+/// One bucket that is gone does not keep the others from being cleaned up at once.
+#[tokio::test]
+async fn a_bucket_that_is_down_does_not_hold_up_another_one() {
+    let (srv, main, s3) = setup().await;
+    let (other_url, other_s3) = S3::start().await;
+    backup(&srv, &main).await;
+    set_policy(&srv, &main, json!({ "s3Endpoint": other_url })).await;
+    backup(&srv, &main).await;
+    for s3 in [&s3, &other_s3] {
+        assert_eq!(s3.keys(), 1);
+    }
+    s3.with(|b| b.on_delete = Some(Fault::Status(503)));
+    let input = json!({ "id": main.project_id });
+    srv.call("projects.delete", input).await;
+    within(20, "the other bucket", async {
+        while other_s3.keys() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(s3.keys(), 1);
+}
+
+/// Older versions did not save where the object is. All they have is the policy.
+#[tokio::test]
+async fn a_backup_of_an_older_version_follows_the_policy() {
+    let (srv, main, s3) = setup().await;
+    let id = backup(&srv, &main).await;
+    sqlx::query(
+        "UPDATE backups
+         SET s3_endpoint = NULL, s3_bucket = NULL, s3_region = NULL, s3_prefix = NULL",
+    )
+    .execute(&*srv.db)
+    .await
+    .unwrap();
+    lose_local_copy(&srv, &main, &id);
+    let input = json!({ "id": id });
+    set_policy(&srv, &main, json!({ "s3Bucket": "moved" })).await;
+    let err = srv.error("backups.verify", input.clone()).await;
+    assert!(err.contains("not found on disk or in S3"), "{err}");
+    set_policy(&srv, &main, json!({ "s3Bucket": "kvist" })).await;
+    let checked = srv.call("backups.verify", input.clone()).await;
+    assert_eq!(checked["valid"], true);
+    srv.call("backups.delete", input).await;
+    assert_eq!(s3.keys(), 0);
 }
 
 /// Either both the row and the object go, or none of them.

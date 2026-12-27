@@ -2,6 +2,7 @@
 
 mod common;
 
+use chrono::{DateTime, Utc};
 use common::{Server, Target};
 use serde_json::{Value, json};
 
@@ -74,11 +75,10 @@ async fn a_quiet_branch_keeps_its_own_history() {
     let (newer, older) = (&all["commits"][10], &all["commits"][60]);
     let input = json!({ "before": newer["at"], "since": older["at"], "limit": 200 });
     let range = ask(&srv, "branches.history", &main, input).await;
+    // Not as text: a whole second has no fraction there, and `05Z` comes after `05.001Z`.
+    let time = |c: &Value| -> DateTime<Utc> { c["at"].as_str().unwrap().parse().unwrap() };
     let expected: Vec<_> = (all["commits"].as_array().unwrap().iter())
-        .filter(|c| {
-            let at = c["at"].as_str().unwrap();
-            older["at"].as_str().unwrap() <= at && at < newer["at"].as_str().unwrap()
-        })
+        .filter(|c| (time(older)..time(newer)).contains(&time(c)))
         .cloned()
         .collect();
     assert_eq!(range["commits"], json!(expected));
@@ -157,9 +157,7 @@ async fn a_recovery_point_is_what_recovery_gives() {
     let commits = all["commits"].as_array().unwrap();
 
     // Between two commits, the older one is the nearest.
-    let time = |n: usize| -> chrono::DateTime<chrono::Utc> {
-        commits[n]["at"].as_str().unwrap().parse().unwrap()
-    };
+    let time = |n: usize| -> DateTime<Utc> { commits[n]["at"].as_str().unwrap().parse().unwrap() };
     let at = time(1) - chrono::Duration::milliseconds(1);
     let out = ask(&srv, "branches.recoveryPoint", &main, json!({ "at": at })).await;
     assert_eq!(out["point"], commits[2]);

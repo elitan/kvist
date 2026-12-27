@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM branch_events WHERE id IN (\n             SELECT id FROM branch_events WHERE created_at < $1 ORDER BY created_at LIMIT $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "e8a8f86839e0d29edbcd90324ef3980ac24b2afd087bab5a5a68ac84d94ccd9a"
+}
