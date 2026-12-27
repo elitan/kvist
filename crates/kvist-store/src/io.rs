@@ -32,6 +32,8 @@ pub trait StorageIo: Send + Sync {
     fn preallocate(&self, _len: u64) -> Result<()> {
         Ok(())
     }
+    /// Have the kernel start writing this part. Only a hint: `sync` is still needed.
+    fn start_writing(&self, _offset: u64, _len: u64) {}
 }
 
 /// Abstract wall clock so commit timestamps are deterministic under DST.
@@ -179,6 +181,13 @@ impl StorageIo for OsFileIo {
             total += n;
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_writing(&self, offset: u64, len: u64) {
+        use std::os::unix::io::AsRawFd;
+        let flags = libc::SYNC_FILE_RANGE_WRITE;
+        unsafe { libc::sync_file_range(self.file.as_raw_fd(), offset as i64, len as i64, flags) };
     }
 
     fn sync(&self) -> Result<()> {

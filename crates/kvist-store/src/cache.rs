@@ -926,36 +926,59 @@ impl PageCache {
         dirty.sort_unstable_by_key(|(id, _)| *id);
 
         let mut buf = Vec::with_capacity(MAX_WRITE_PAGES * PAGE_SIZE);
-        for run in dirty.chunk_by(|(a, _), (b, _)| a + 1 == *b) {
-            for run in run.chunks(MAX_WRITE_PAGES) {
-                buf.clear();
-                for (_, page) in run {
-                    page.write_sealed(&mut buf);
+        // One sync even if there is nothing, as before.
+        let empty: &[(PageId, Arc<Page>)] = &[];
+        let parts = dirty.chunks(crate::times::sync_pages());
+        for part in parts.chain(dirty.is_empty().then_some(empty)) {
+            let start = crate::times::now();
+            let mut waiting: Vec<(u64, u64)> = Vec::new();
+            for run in part.chunk_by(|(a, _), (b, _)| a + 1 == *b) {
+                for run in run.chunks(MAX_WRITE_PAGES) {
+                    buf.clear();
+                    for (_, page) in run {
+                        page.write_sealed(&mut buf);
+                    }
+                    io.write_at(run[0].0 * PAGE_SIZE as u64, &buf)?;
+                    let hint = crate::times::hint_bytes();
+                    if hint > 0 {
+                        waiting.push((run[0].0 * PAGE_SIZE as u64, buf.len() as u64));
+                        if waiting.iter().map(|w| w.1).sum::<u64>() >= hint as u64 {
+                            waiting
+                                .drain(..)
+                                .for_each(|(at, len)| io.start_writing(at, len));
+                        }
+                    }
                 }
-                io.write_at(run[0].0 * PAGE_SIZE as u64, &buf)?;
             }
-        }
-        io.sync()?;
+            let written = crate::times::now();
+            io.sync()?;
+            crate::times::DATA.lock().push([
+                start,
+                written,
+                crate::times::now(),
+                part.len() as u64,
+            ]);
 
-        for (id, page) in &dirty {
-            let mut shard = self.shard(*id).write();
-            let promote = if let Some(entry) = shard.pages.get_mut(id)
-                && entry.dirty
-                && Arc::ptr_eq(&entry.page, page)
-            {
-                entry.dirty = false;
-                self.count(1, -1);
-                Some(entry.freq.swap(0, Ordering::Relaxed) > 0)
-            } else {
-                None
-            };
-            if let Some(was_hot) = promote {
-                let target = if was_hot || shard.ghost.contains(*id) {
-                    Queue::Main
+            for (id, page) in part {
+                let mut shard = self.shard(*id).write();
+                let promote = if let Some(entry) = shard.pages.get_mut(id)
+                    && entry.dirty
+                    && Arc::ptr_eq(&entry.page, page)
+                {
+                    entry.dirty = false;
+                    self.count(1, -1);
+                    Some(entry.freq.swap(0, Ordering::Relaxed) > 0)
                 } else {
-                    Queue::Small
+                    None
                 };
-                shard.enqueue_clean(*id, target);
+                if let Some(was_hot) = promote {
+                    let target = if was_hot || shard.ghost.contains(*id) {
+                        Queue::Main
+                    } else {
+                        Queue::Small
+                    };
+                    shard.enqueue_clean(*id, target);
+                }
             }
         }
         self.budget.make_room();

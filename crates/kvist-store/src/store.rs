@@ -1608,6 +1608,7 @@ pub struct WalSyncFuture {
     lsn: u64,
     id: u64,
     done: bool,
+    at: [u64; 8],
 }
 
 impl WalSyncFuture {
@@ -1623,6 +1624,8 @@ impl WalSyncFuture {
 
     fn finish(&mut self, res: std::result::Result<(), String>) -> Result<()> {
         self.done = true;
+        self.at[7] = crate::times::now();
+        crate::times::COMMITS.lock().push((self.lsn, self.at));
         // The writes are visible even if they are not on disk, so listeners always get to know.
         self.store.drain_pending_notifies(self.lsn, res.is_err());
         res.map_err(|e| StoreError::Io(std::io::Error::other(e)))
@@ -2491,6 +2494,7 @@ impl KvistStore {
             Ordering::Relaxed,
         );
 
+        crate::times::start();
         Ok(Self { shared })
     }
 
@@ -2508,15 +2512,20 @@ impl KvistStore {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let shared = &*self.shared;
         let sync = shared.config.sync_wal_on_commit;
+        let mut at = [0; 8];
+        at[0] = crate::times::now();
         let (commit, lsn, wal_bytes) = {
             let mut ws = shared.write_state.lock();
+            at[1] = crate::times::now();
             shared.check_writable()?;
             validate(&mut op)?;
+            at[2] = crate::times::now();
             shared.stamp_timestamp(&mut op);
             Wal::check_wal_op_size(&op)?;
             // After `validate`, which may still change the ops.
             let notify_meta = shared.notify_meta(&op);
             let commit = shared.apply_op_locked(&mut ws, &op, true)?;
+            at[3] = crate::times::now();
             let lsn = if sync {
                 let appended = shared.flusher.append(&mut ws.wal, &op);
                 shared.poison_on_err(appended)?
@@ -2531,15 +2540,19 @@ impl KvistStore {
                 pending.commit_id = commit;
                 shared.pending_notifies.lock().insert(lsn, pending);
             }
+            at[4] = crate::times::now();
             (commit, lsn, ws.wal.write_offset())
         };
+        at[5] = crate::times::now();
         on_applied();
         if sync {
             shared.flusher.flush();
         }
         shared.maybe_auto_checkpoint(wal_bytes)?;
         shared.writeback.throttle();
+        at[6] = crate::times::now();
         Ok(WalSyncFuture {
+            at,
             store: self.clone(),
             commit,
             lsn,

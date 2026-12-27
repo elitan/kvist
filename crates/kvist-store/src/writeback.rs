@@ -36,7 +36,7 @@ struct Shared {
 
 impl Shared {
     fn is_due(&self) -> bool {
-        self.cache.dirty_count() >= self.limit / 4
+        self.cache.dirty_count() >= (self.limit / 4).min(crate::times::sync_pages())
     }
 
     fn run(&self) {
