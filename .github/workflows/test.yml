@@ -96,7 +96,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [ storage, rest ]
+        part: [ store, sql-1, sql-2, rest ]
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
