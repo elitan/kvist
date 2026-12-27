@@ -656,6 +656,27 @@ fn rows_that_are_left_out_while_reading_cause_no_errors() {
     }
 }
 
+/// All `l` and `r` have the same name, as columns with the name `id` in the catalog. That makes 25
+/// million pairs, of which the next table leaves 5000.
+#[test]
+fn a_join_that_the_next_one_makes_small_is_fast() {
+    let mut s = session();
+    run(
+        &mut s,
+        "CREATE TABLE l (id INT, name TEXT); CREATE TABLE r (id INT, name TEXT);
+         INSERT INTO l SELECT i, 'id' FROM generate_series(1, 5000) i;
+         INSERT INTO r SELECT * FROM l;
+         CREATE TABLE t (l INT, r INT); INSERT INTO t SELECT id, id FROM l",
+    );
+    for order in ["l JOIN r", "r JOIN l"] {
+        let sql = format!(
+            "SELECT count(*), sum(l.id - r.id) FROM {order} ON r.name = l.name
+             JOIN t ON t.r = r.id AND t.l = l.id"
+        );
+        assert_eq!(q(&mut s, &sql), "5000|0", "{order}");
+    }
+}
+
 /// Which rows are left out depends on both tables, so all of them count as read.
 #[test]
 fn rows_that_are_left_out_while_reading_still_conflict() {

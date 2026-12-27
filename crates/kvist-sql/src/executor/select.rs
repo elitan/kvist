@@ -837,6 +837,10 @@ impl JoinLimit {
         Self(rows_limit(sel, limit).filter(|_| order_by.is_empty() && !sel.joins.is_empty()))
     }
 
+    pub(super) fn is_none(self) -> bool {
+        self.0.is_none()
+    }
+
     /// How many rows are enough for the join before those in `later`. `used` tells which
     /// conditions of `WHERE` were applied: the others can still drop rows.
     pub(super) fn before(self, later: &[Join], used: &[bool]) -> Option<usize> {
