@@ -2,9 +2,9 @@
 # main only: where the page faults of joins come from, and what the settings of the allocator of the system change. A new server each time.
 set -u
 export PGUSER=postgres PGHOST=127.0.0.1 PGPASSWORD=postgres
-mkdir -p data q; main=$(awk 'NR==1{print $2}' bench/builds)
+v="A=1"; mkdir -p data q; main=$(awk 'NR==1{print $2}' bench/builds)
 while IFS='|' read -r n sql; do echo "$sql;" > q/$n.sql; done < bench/cases.txt
-start() { env ${1:-A=1} bin/$main/kvistdb --data-dir data/m --listen 127.0.0.1:7001 --no-password > out/server.txt 2>&1 & pid=$!
+start() { env $v bin/$main/kvistdb --data-dir data/m --listen 127.0.0.1:7001 --no-password > out/server.txt 2>&1 & pid=$!
   for _ in $(seq 300); do psql -X -qAt -p 7001 -d postgres -c "select 1" > /dev/null 2>&1 && return; sleep 0.1; done; echo "no start"; exit 1; }
 stop() { kill $pid; wait $pid 2>/dev/null; }
 start; psql -X -q -p 7001 -d postgres -v ON_ERROR_STOP=1 -v rows=1000000 -f bench/setup.sql || exit 1; stop
@@ -13,9 +13,9 @@ faults() { awk '{print $10, $14, $15}' /proc/$pid/stat; }; rss() { awk '/VmRSS/{
 G=4294967296; i=0
 sets=("default" "MALLOC_TRIM_THRESHOLD_=$G" "MALLOC_MMAP_THRESHOLD_=33554432" "MALLOC_TRIM_THRESHOLD_=$G MALLOC_MMAP_THRESHOLD_=33554432")
 for r in $(seq 0 5); do for q in q/*.sql; do for k in 0 1 2 3; do e=${sets[$(((k+r)%4))]}; [ "$e" = default ] && v="A=1" || v="$e"
-  env() { command env $v "${@:2}"; }; start; one $q 1 > /dev/null; a=($(faults)); t=$(one $q 3); b=($(faults))
+  start; one $q 1 > /dev/null; a=($(faults)); t=$(one $q 3); b=($(faults))
   echo "$(echo $e | tr ' ' '+') $(basename $q .sql) $t $(((b[0]-a[0])/3)) $(((b[1]-a[1])*10/3)) $(((b[2]-a[2])*10/3)) $(rss)" >> out/result.txt; stop; done; done; done
-unset -f env
+v="A=1"
 python3 - <<'P'
 import statistics as s, collections
 d=collections.defaultdict(list)
