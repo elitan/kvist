@@ -1084,3 +1084,91 @@ fn subqueries_can_use_ctid() {
     assert_eq!(q(&mut s, sql), "0");
     run(&mut s, "ROLLBACK");
 }
+
+/// Both levels have tables and columns with the same names. The answers are those of PostgreSQL 18.
+#[test]
+fn names_are_looked_up_from_the_inside() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT PRIMARY KEY, x INT, k INT);
+             CREATE INDEX a_x ON a (x);
+             CREATE INDEX a_k ON a (k);
+             CREATE TABLE b (id INT PRIMARY KEY, x INT, a_id INT);
+             CREATE INDEX b_a ON b (a_id);
+             CREATE TABLE c (id INT PRIMARY KEY, x INT, b_id INT);
+             CREATE INDEX c_b ON c (b_id);
+             INSERT INTO a SELECT i, i % 5, i % 40 FROM generate_series(1, 2000) i;
+             INSERT INTO b SELECT i, i % 3, i * 7 % 2500 FROM generate_series(1, 60) i;
+             INSERT INTO c SELECT i, i % 4, i * 3 % 70 FROM generate_series(1, 50) i",
+    );
+    for (condition, want) in [
+        (
+            "EXISTS (SELECT 1 FROM b JOIN c ON c.id = b.id AND o.x = 2 JOIN a o ON o.id = 1)",
+            "400|399800",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM b JOIN c ON c.id = b.id AND o.x = 2 JOIN a o ON o.id = 1 WHERE b.a_id = o.id)",
+            "0|NULL",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM b JOIN c ON c.id = b.id AND o.x = 2 JOIN a o ON o.id = b.a_id WHERE b.x = 1)",
+            "400|399800",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM b JOIN c ON c.id = b.id AND b.a_id = o.id JOIN a o ON o.id = 1)",
+            "50|8925",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM b JOIN c ON c.id = b.id AND o.x = 2 WHERE b.a_id = o.id)",
+            "10|1645",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM b LEFT JOIN c ON c.b_id = b.id AND o.x = 2 WHERE b.a_id = o.id AND c.id IS NULL)",
+            "51|11067",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM b JOIN c ON c.b_id = b.id AND c.x = o.x WHERE b.a_id = o.id)",
+            "8|2072",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM b WHERE id = a_id AND x = 2)",
+            "0|NULL",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM b WHERE a_id = k AND x = 2)",
+            "100|100450",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM b, c WHERE b.id = c.b_id AND a_id = k AND c.x = 1)",
+            "100|100800",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM b o WHERE o.a_id = k AND o.x = 1)",
+            "100|99750",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM b WHERE b.a_id = o.id AND EXISTS (SELECT 1 FROM c o WHERE o.b_id = b.id AND o.x = 1))",
+            "11|2009",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM b WHERE b.a_id = o.id AND EXISTS (SELECT 1 FROM c WHERE b_id = b.id AND x = o.x))",
+            "8|2072",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM (SELECT * FROM b WHERE x = 2) o WHERE o.a_id = k)",
+            "100|100450",
+        ),
+        (
+            "o.id IN (SELECT b.a_id FROM b JOIN c ON c.id = b.id AND o.x = 2 JOIN a o ON o.id = 1)",
+            "10|1645",
+        ),
+        (
+            "o.id = ANY (SELECT b.a_id FROM b JOIN c ON c.b_id = b.id AND c.x = 1 JOIN a o ON o.id = b.a_id AND o.x = 1)",
+            "2|392",
+        ),
+    ] {
+        let sql = format!("SELECT count(*), sum(id) FROM a o WHERE {condition}");
+        assert_eq!(answer(&mut s, &sql), want, "{sql}");
+    }
+}

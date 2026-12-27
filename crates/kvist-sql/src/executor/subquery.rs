@@ -856,6 +856,52 @@ mod tests {
         }
     }
 
+    /// Without the outer row, a join may have to read a large table. That is not tried for a few rows.
+    #[test]
+    fn exists_does_not_scan_a_large_table_for_a_few_rows() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE few (id INT PRIMARY KEY);
+             INSERT INTO few SELECT i FROM generate_series(1, 500) i;
+             CREATE TABLE kinds (id INT PRIMARY KEY, name TEXT);
+             INSERT INTO kinds SELECT i, 'k' || i FROM generate_series(1, 10) i;
+             CREATE TABLE large (id INT PRIMARY KEY, few_id INT, kind INT);
+             INSERT INTO large SELECT i, i, 1 + i % 10 FROM generate_series(1, 60000) i;
+             CREATE INDEX ON large (few_id)",
+        )
+        .unwrap();
+        let sql = "SELECT count(*) FROM few f WHERE EXISTS (SELECT 1 FROM large l
+                   JOIN kinds k ON k.id = l.kind WHERE l.few_id = f.id AND k.name LIKE 'k%')";
+        FOLDED.take();
+        let res = s.execute_sql(sql).unwrap();
+        assert_eq!(res[0].rows[0][0].to_string(), "500");
+        let folded = FOLDED.take();
+        assert!(folded < 10_000, "went through {folded} rows");
+    }
+
+    /// The tags of all orders are read once, on several cores, to find the few orders with this tag.
+    #[test]
+    fn exists_with_a_join_finds_the_few_rows_that_match() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE orders (id INT PRIMARY KEY);
+             INSERT INTO orders SELECT i FROM generate_series(1, 100000) i;
+             CREATE TABLE tags (id INT PRIMARY KEY, name TEXT);
+             INSERT INTO tags SELECT i, 'tag-' || i FROM generate_series(1, 50) i;
+             CREATE TABLE order_tags (order_id INT, tag_id INT);
+             INSERT INTO order_tags SELECT i, 1 + i % 50 FROM generate_series(1, 100000) i;
+             CREATE INDEX ON order_tags (tag_id)",
+        )
+        .unwrap();
+        let sql = "SELECT count(*) FROM orders o WHERE EXISTS (SELECT 1 FROM order_tags ot
+                   JOIN tags t ON t.id = ot.tag_id WHERE ot.order_id = o.id AND t.name = 'tag-7')";
+        let before = crate::interrupt::ticks();
+        let res = s.execute_sql(sql).unwrap();
+        assert_eq!(res[0].rows[0][0].to_string(), "2000");
+        let steps = crate::interrupt::ticks() - before;
+        assert!(steps < 50_000, "{steps} steps");
+    }
+
     /// No row of `a` asks for the rows of `b` that fail, whatever the error is.
     #[test]
     fn exists_does_not_fail_for_other_rows() {
@@ -1020,4 +1066,6 @@ mod tests {
 thread_local! {
     /// How many rows were found by a key or in an index, and the tables that were read as a whole.
     pub(super) static READS: RefCell<(usize, Vec<u32>)> = const { RefCell::new((0, Vec::new())) };
+    /// About how many rows scans on several cores went through.
+    pub(super) static FOLDED: Cell<u64> = const { Cell::new(0) };
 }

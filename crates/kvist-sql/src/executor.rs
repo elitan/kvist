@@ -25,11 +25,14 @@ use crate::ctid::{CtidUse, expr_uses_ctid, query_uses_ctid, statement_uses_ctid}
 use crate::error::{ErrorFields, SqlError, SqlResult, describe_key};
 use crate::eval::{OuterRow, RowEnv, WasRead, count_volatile_call, eval_expr, pin_now_us};
 use crate::foreign_keys::{ParentChange, check_references};
-use crate::interrupt::{ClientWait, Interrupt, Locker, parse_duration_ms};
+use crate::interrupt::{
+    ClientWait, Interrupt, Locker, limits_scans, parse_duration_ms, spend_scan,
+};
 use crate::interval::MICROS_PER_DAY;
 use crate::key_filter::{KeyFilter, KeyProbe};
 use crate::key_lookup::{
-    FEW_LOOKUPS, FEW_PENDING_WRITES, KnownRows, estimate_cost, is_rounded, rough_size,
+    FEW_LOOKUPS, FEW_PENDING_WRITES, KnownRows, SCANNED_ROWS_PER_LOOKUP, estimate_cost, is_rounded,
+    rough_size,
 };
 use crate::multimodal::{
     HnswSearch, VectorMetric, add_fts_changes, fts_bm25_search, fts_delete_doc, fts_docs_of_totals,
@@ -3502,6 +3505,9 @@ impl Session {
         init: impl Fn() -> Acc + Sync,
         fold: impl Fn(&mut Acc, &[u8]) -> SqlResult<()> + Sync,
     ) -> SqlResult<Vec<Acc>> {
+        if limits_scans() || cfg!(test) {
+            self.spend_scan((start.as_deref(), end.as_deref()))?;
+        }
         let interrupt = &*self.interrupt;
         let fold = |acc: &mut Acc, raw: &[u8]| {
             interrupt.tick()?;
@@ -3523,6 +3529,17 @@ impl Session {
                 fold_rows(&snap, &OverlayMap::new(), range, shorten, init, fold)
             }
         }
+    }
+
+    /// Fail if a scan of these keys on several cores is not worth it, see `with_budget`.
+    #[cold]
+    #[inline(never)]
+    fn spend_scan(&self, (start, end): (Option<&[u8]>, Option<&[u8]>)) -> SqlResult<()> {
+        let rows = self.with_view(|v| rough_size(v, start, end, FEW_PENDING_WRITES))?;
+        spend_scan(rows)?;
+        #[cfg(test)]
+        subquery::FOLDED.set(subquery::FOLDED.get() + rows);
+        Ok(())
     }
 
     /// Read from this session's database.
@@ -5034,7 +5051,7 @@ impl Session {
                     equal,
                 });
                 let target = (schema, table);
-                self.plan_known_keys(target, where_clause, others, params, ctes)?
+                self.plan_known_keys(target, where_clause, others, None, params, ctes)?
             }
             _ => None,
         };
@@ -8053,7 +8070,7 @@ impl Session {
                         },
                         Some(wc),
                     ) if outer.is_empty() => {
-                        self.plan_known_keys((tbl, qual), Some(wc), None, params, ctes)?
+                        self.plan_known_keys((tbl, qual), Some(wc), None, None, params, ctes)?
                     }
                     _ => None,
                 };

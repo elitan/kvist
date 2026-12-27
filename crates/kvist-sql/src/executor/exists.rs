@@ -3,6 +3,8 @@
 //! The first runs look for one row and stop there. Once they have read as much as all rows of the
 //! tables, a subquery whose conditions tie it to the outer row by `=` alone runs a last time: without
 //! these conditions, for the values that they compare. From then on, every outer row is a lookup.
+//!
+//! If that last run is cheap, it goes first. The few values that it finds are keys of the outer rows.
 
 use super::select::{contains_srf, for_each_child};
 use super::*;
@@ -61,6 +63,19 @@ impl Exists {
     }
 }
 
+/// A scan on several cores is much faster than other steps, so it may go through this many rows for each
+/// of them. That is still much less work than checking the outer rows.
+const SCANNED_ROWS_PER_STEP: u64 = 20;
+
+/// What running a subquery without the outer row may cost before a row needs it.
+#[derive(Clone, Copy)]
+pub(super) struct EarlyCost {
+    /// If that is known: rows found by their key.
+    pub known: u64,
+    /// If not: rows to go through.
+    pub unknown: u64,
+}
+
 /// The rows that a subquery found, but for those with a NULL. For each column, whether its keys are
 /// floats.
 type KeySet = (Vec<bool>, Arc<HashSet<GroupKey>>);
@@ -70,9 +85,9 @@ pub(super) struct HashedExists {
     /// Conditions that only need the outer row.
     conditions: Vec<Expr>,
     /// What the outer row has on its side of each `=`.
-    keys: Vec<Expr>,
+    pub keys: Vec<Expr>,
     /// The other sides, for each row of the subquery.
-    found: Arc<QueryResult>,
+    pub found: Arc<QueryResult>,
     /// The `kinds` of all values in each column of `found`.
     kinds: Vec<u32>,
     sets: Mutex<Vec<KeySet>>,
@@ -183,7 +198,7 @@ impl Session {
             Some(parts) => {
                 let in_ctes: usize = ctes.values().map(|cte| cte.rows.len()).sum();
                 let steps = (table_rows + in_ctes as u64) * STEPS_PER_ROW + MORE_STEPS;
-                (self.hash_exists(parts, steps, env, ctes)?).map(Arc::new)
+                (self.hash_exists(parts, (steps, u64::MAX), env, ctes)?).map(Arc::new)
             }
             None => None,
         };
@@ -192,19 +207,151 @@ impl Session {
         Ok(hashed)
     }
 
+    /// The lookup that answers `EXISTS (sq)` for the rows of a table with the columns `names`, before
+    /// any of them is read. `None` if there is none, if it `helps` nobody, or if `max` says so.
+    pub(super) fn exists_early(
+        &self,
+        sq: &Query,
+        (names, types): (&select::Bindings, &[DataType]),
+        max: EarlyCost,
+        helps: impl Fn(&[Expr]) -> bool,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Option<Arc<HashedExists>>> {
+        match self.exists_state(sq, ctes)? {
+            Some(Exists::Hashed(hashed)) => return Ok(Some(hashed).filter(|h| helps(&h.keys))),
+            Some(Exists::Runs { .. }) if max.known > 0 => {}
+            _ => return Ok(None),
+        }
+        let env = RowEnv {
+            col_names: names,
+            types,
+            ..RowEnv::empty(params, &self.branch)
+        };
+        let run = || {
+            if self.reads_too_much(sq, max.known, ctes)? {
+                return Ok(None);
+            }
+            let Some(parts) = self.exists_parts(sq, &env, ctes)? else {
+                return Ok(None);
+            };
+            if !helps(&parts.keys) || !self.is_read_only_with_views(sq)? {
+                return Ok(None);
+            }
+            let steps = match self.rough_cost(&parts.query, params, ctes)? {
+                Some(cost) if cost <= max.known => (max.known * SCANNED_ROWS_PER_LOOKUP, u64::MAX),
+                Some(_) => return Ok(None),
+                None => (max.unknown, max.unknown * SCANNED_ROWS_PER_STEP),
+            };
+            if steps.0 == 0 {
+                return Ok(None);
+            }
+            self.hash_exists(parts, steps, &env, ctes)
+        };
+        let hashed = match run() {
+            Ok(hashed) => hashed.map(Arc::new),
+            // If a row needs it, that one reports this.
+            Err(e) => return self.if_retry_may_help(e).map(|()| None),
+        };
+        if let Some(hashed) = &hashed {
+            self.set_exists_state(sq, Exists::Hashed(Arc::clone(hashed)));
+        }
+        Ok(hashed)
+    }
+
+    /// Is it plain to see that `sq` without the outer row reads all of its only table, and that this
+    /// costs more than `max`? Taking the subquery apart to find out takes longer than some queries do.
+    fn reads_too_much(&self, sq: &Query, max: u64, ctes: &CteMap) -> SqlResult<bool> {
+        let SetExpr::Select(sel) = &sq.body else {
+            return Ok(false);
+        };
+        let (Some(condition), [from], []) = (&sel.where_clause, &sel.from[..], &sel.joins[..])
+        else {
+            return Ok(false);
+        };
+        let Some((qual, table)) = self.plain_table(from, ctes)? else {
+            return Ok(false);
+        };
+        if self.rough_rows(&table)? / SCANNED_ROWS_PER_LOOKUP <= max {
+            return Ok(false);
+        }
+        let names = column_bindings(&table, qual);
+        let has_index = |column: &Expr| {
+            let column = select::column_of(column, &names);
+            column.is_some_and(|column| {
+                table.primary_key.contains(&column)
+                    || (table.indexes.iter()).any(|index| {
+                        index.columns.contains(&column)
+                            || !index.expressions.is_empty()
+                            || index.where_clause.is_some()
+                    })
+            })
+        };
+        let may_use_index = |condition: &Expr| {
+            if let Expr::Binary {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            } = condition
+                && [left, right].iter().all(|side| is_column(side))
+            {
+                return false;
+            }
+            let mut columns = Vec::new();
+            columns_in(condition, &mut columns);
+            // Without any, it may be false for all rows.
+            columns.is_empty() || columns.into_iter().any(has_index)
+        };
+        let mut conjuncts = Vec::new();
+        split_and_conjuncts(condition, &mut conjuncts);
+        Ok(!conjuncts.into_iter().any(may_use_index))
+    }
+
+    /// What it costs to read the only table of `query`, as a number of rows found by their key. `None`
+    /// if that does not tell.
+    fn rough_cost(&self, query: &Query, params: &[Value], ctes: &CteMap) -> SqlResult<Option<u64>> {
+        let SetExpr::Select(sel) = &query.body else {
+            return Ok(None);
+        };
+        if sel.from.len() != 1 || !sel.joins.is_empty() {
+            return Ok(None);
+        }
+        let Some((qual, table)) = self.plain_table(&sel.from[0], ctes)? else {
+            return Ok(None);
+        };
+        let scan = self.rough_rows(&table)? / SCANNED_ROWS_PER_LOOKUP;
+        let Some(condition) = &sel.where_clause else {
+            return Ok(Some(scan));
+        };
+        let (names, types) = (column_bindings(&table, qual), column_types(&table));
+        let condition = self.resolve_condition(condition, "WHERE", &names, &types, ctes)?;
+        let (plan, is_faster) = self.plan_early_scan(
+            &table,
+            qual,
+            Some(&condition),
+            params,
+            scan.max(FEW_LOOKUPS),
+            &[],
+        )?;
+        match is_faster {
+            true => self.lookup_cost(&table, &plan, params).map(Some),
+            false => Ok(Some(scan)),
+        }
+    }
+
     /// Run the part of the subquery that is the same for every outer row, unless that takes more than
     /// `steps`.
     fn hash_exists(
         &self,
         parts: Parts,
-        steps: u64,
+        (steps, scanned): (u64, u64),
         env: &RowEnv<'_>,
         ctes: &CteMap,
     ) -> SqlResult<Option<HashedExists>> {
         let calls = volatile_calls();
         let outer = self.outer_scope.take();
         let index_use = self.index_use.take();
-        let found = with_budget(steps, || {
+        let found = with_budget(steps, scanned, || {
             self.exec_query_with_ctes(&parts.query, env.params, ctes)
         });
         self.index_use.set(index_use);
@@ -404,10 +551,14 @@ fn has_equal_keys(a: &DataType, b: &DataType) -> bool {
 }
 
 fn columns_in<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
-    match expr {
-        Expr::Identifier(_) | Expr::CompoundIdent(_) => out.push(expr),
-        _ => for_each_child(expr, &mut |e| columns_in(e, out)),
+    match is_column(expr) {
+        true => out.push(expr),
+        false => for_each_child(expr, &mut |e| columns_in(e, out)),
     }
+}
+
+fn is_column(expr: &Expr) -> bool {
+    matches!(expr, Expr::Identifier(_) | Expr::CompoundIdent(_))
 }
 
 /// Like `contains_volatile`, but looks into every expression. Subqueries count while they run.
@@ -415,4 +566,66 @@ pub(super) fn is_volatile(expr: &Expr) -> bool {
     let mut found = matches!(expr, Expr::Function { .. }) && is_volatile_call(expr);
     for_each_child(expr, &mut |e| found = found || is_volatile(e));
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kvist_store::{SimIo, StoreConfig, SystemClock};
+
+    #[test]
+    fn it_is_plain_to_see_that_all_rows_are_read() {
+        let store = KvistStore::open_with_io(
+            Arc::new(SimIo::new()),
+            Arc::new(SimIo::new()),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let mut s = Session::new(store, "main");
+        s.execute_sql(
+            "CREATE TABLE m (org INT, person INT, active BOOL, name TEXT, PRIMARY KEY (org, person));
+             INSERT INTO m SELECT i, i, true, 'n' || i FROM generate_series(1, 1000) i;
+             CREATE INDEX ON m (person);
+             CREATE TABLE few (org INT);
+             INSERT INTO few VALUES (1);
+             CREATE TABLE e (org INT, name TEXT);
+             INSERT INTO e SELECT i, 'n' || i FROM generate_series(1, 1000) i;
+             CREATE INDEX ON e (lower(name));
+             CREATE VIEW v AS SELECT * FROM m WHERE person = 7",
+        )
+        .unwrap();
+        for (sql, want) in [
+            ("FROM m WHERE m.org = o.org", true),
+            ("FROM m WHERE m.org = o.org AND m.person = o.person", true),
+            ("FROM m WHERE m.org = o.org AND active", true),
+            ("FROM m WHERE m.org = o.org AND m.name = 'n7' LIMIT 1", true),
+            // An index may tell the rows.
+            ("FROM m WHERE m.org = o.org AND m.person = 7", false),
+            ("FROM m WHERE m.org = o.org AND person IN (7, 8)", false),
+            ("FROM m x WHERE x.org = o.org AND 7 = x.person", false),
+            ("FROM e WHERE e.org = o.org AND lower(e.name) = 'n7'", false),
+            // There may be none.
+            ("FROM m WHERE m.org = o.org AND 1 = 2", false),
+            ("FROM few WHERE few.org = o.org", false),
+            // Others may have the condition.
+            (
+                "FROM m JOIN few ON few.org = m.org WHERE m.org = o.org",
+                false,
+            ),
+            ("FROM m, few WHERE few.org = m.org AND m.org = o.org", false),
+            ("FROM v WHERE v.org = o.org", false),
+            (
+                "FROM (SELECT * FROM m LIMIT 1) d WHERE d.org = o.org",
+                false,
+            ),
+        ] {
+            let statements = parse_sql(&format!("SELECT 1 {sql}")).unwrap();
+            let [Statement::Query(query)] = &statements[..] else {
+                panic!("{sql}");
+            };
+            let got = s.reads_too_much(query, 16, &CteMap::new()).unwrap();
+            assert_eq!(got, want, "{sql}");
+        }
+    }
 }

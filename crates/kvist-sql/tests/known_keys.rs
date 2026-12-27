@@ -1,4 +1,4 @@
-//! `UPDATE ... FROM`, `DELETE ... USING` and `IN (SELECT ...)` find rows by key. They must change
+//! `UPDATE ... FROM`, `DELETE ... USING`, `IN (SELECT ...)` and `EXISTS` find rows by key. They must change
 //! and return the same as when they read the whole table.
 
 mod common;
@@ -130,6 +130,9 @@ fn listed(rng: &mut Rng) -> String {
         1 => "1 / (o.k - 7)".into(),
         _ => format!("o.{c}"),
     };
+    if rng.below(2) == 0 {
+        return exists(rng, not);
+    }
     let more = rng.pick(&["", "", "", " ORDER BY o.k LIMIT 3"]);
     if rng.below(4) == 0 {
         let (row, items) = [
@@ -140,7 +143,54 @@ fn listed(rng: &mut Rng) -> String {
         ][rng.below(4) as usize];
         return format!("({row}) {not}IN (SELECT {items} FROM s o WHERE {filter}{more})");
     }
+    if not.is_empty() && rng.below(3) == 0 {
+        let list = rng.pick(&["", "ARRAY"]);
+        return format!("t.{c} = ANY ({list}(SELECT {item} FROM s o WHERE {filter}{more}))")
+            .replace("ANY ((", "ANY (")
+            .replace("))", if list.is_empty() { ")" } else { "))" });
+    }
     format!("t.{c} {not}IN (SELECT {item} FROM s o WHERE {filter}{more})")
+}
+
+/// The same with a subquery that needs the row of `t`.
+fn exists(rng: &mut Rng, not: &str) -> String {
+    let pair = |rng: &mut Rng| {
+        let (a, b) = match rng.below(6) {
+            0 => (rng.pick(&["id", "n", "f"]), rng.pick(&["id", "n", "f"])),
+            _ => {
+                let c = rng.pick(&["id", "n", "f", "x", "a", "a", "b", "c", "l"]);
+                (c, c)
+            }
+        };
+        match rng.below(4) {
+            0 => format!("t.{a} = o.{b}"),
+            1 => format!("o.{b} = t.{a} + 0").replace(" + 0", if a == "id" { " + 0" } else { "" }),
+            _ => format!("o.{b} = t.{a}"),
+        }
+    };
+    let mut conditions = vec![pair(rng)];
+    if rng.below(4) == 0 {
+        conditions.push(pair(rng));
+    }
+    if rng.below(3) > 0 {
+        conditions.push(match rng.below(8) {
+            0 => "1 / (o.k - 7) < 1".into(),
+            1 => "t.v > 50".into(),
+            2 => "o.v < t.v".into(),
+            3 => format!("o.b = {}", rng.below(6)),
+            _ => format!("o.k <= {}", rng.below(30)),
+        });
+    }
+    let from = rng.pick(&[
+        "s o",
+        "s o",
+        "s o",
+        "s o JOIN s p ON p.k = o.k",
+        "(SELECT * FROM s WHERE k < 20) o",
+    ]);
+    let more = rng.pick(&["", "", "", "", " LIMIT 1", " OFFSET 1"]);
+    let conditions = conditions.join(" AND ");
+    format!("{not}EXISTS (SELECT 1 FROM {from} WHERE {conditions}{more})")
 }
 
 fn own(rng: &mut Rng) -> String {
@@ -279,12 +329,16 @@ fn numbers() -> KvistStore {
     st
 }
 
-const STATEMENTS: [&str; 5] = [
+const STATEMENTS: [&str; 9] = [
     "UPDATE t SET v = s.v FROM s WHERE t.id = s.id AND s.k <= 3",
     "UPDATE t SET v = 7 WHERE a IN (SELECT id FROM s WHERE k <= 3)",
     "DELETE FROM t USING s WHERE t.a = s.id AND s.k <= 3",
     "DELETE FROM t WHERE id IN (SELECT id FROM s WHERE k <= 3)",
     "SELECT * FROM t WHERE id IN (SELECT id FROM s WHERE k <= 3)",
+    "SELECT * FROM t WHERE id = ANY (SELECT id FROM s WHERE k <= 3)",
+    "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.id = t.id AND k <= 3)",
+    "UPDATE t SET v = 7 WHERE EXISTS (SELECT 1 FROM s WHERE s.id = t.a AND k <= 3)",
+    "DELETE FROM t WHERE EXISTS (SELECT 1 FROM s o JOIN s ON s.k = o.k WHERE o.id = t.id AND o.k <= 3)",
 ];
 
 /// Only a transaction that read the whole table depends on other rows of it.
@@ -326,6 +380,8 @@ fn rows_changed_by_others_are_checked_again() {
         ("READ COMMITTED", STATEMENTS[1], "a = 5000", "2"),
         ("READ COMMITTED", STATEMENTS[2], "a = 5000", "2"),
         ("READ COMMITTED", STATEMENTS[3], "v = 9", "3"),
+        ("READ COMMITTED", STATEMENTS[7], "a = 5000", "2"),
+        ("READ COMMITTED", STATEMENTS[8], "v = 9", "3"),
         ("REPEATABLE READ", STATEMENTS[0], "v = v + 100", "40001"),
         ("REPEATABLE READ", STATEMENTS[3], "v = 9", "40001"),
     ] {
@@ -418,6 +474,31 @@ fn subqueries_that_no_row_needs_change_nothing() {
         ("DELETE FROM t WHERE id IN (SELECT 1 / 0)", "22012"),
         ("SELECT * FROM t WHERE id IN (SELECT 1 / 0)", "22012"),
         ("SELECT * FROM t WHERE id IN (SELECT id, k FROM s)", "42601"),
+        // It fails for a row of `s` that no row of `t` gets to.
+        (
+            "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.id + 0 AND s.id = t.a AND 1 / (s.k - 1500) < 1)",
+            "ok",
+        ),
+        (
+            "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.id = t.id AND 1 / (s.k - 7) < 1)",
+            "22012",
+        ),
+        (
+            "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.id = t.id AND s.id < 0 AND 1 / (s.k - 7) < 1)",
+            "ok",
+        ),
+        (
+            "DELETE FROM e WHERE EXISTS (SELECT 1 FROM s WHERE s.id = e.id AND 1 / (s.k - 7) < 1)",
+            "ok",
+        ),
+        (
+            "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.id = t.nothing)",
+            "42703",
+        ),
+        (
+            "SELECT * FROM e WHERE EXISTS (SELECT 1 FROM s WHERE s.id = e.nothing)",
+            "42703",
+        ),
     ] {
         assert_eq!(code(&mut s, sql), want, "{sql}");
     }
@@ -676,6 +757,8 @@ fn views_are_only_read_early_if_nobody_can_notice() {
             format!(
                 "SELECT * FROM e WHERE id IN (WITH w AS (SELECT * FROM {view}) SELECT id FROM w)"
             ),
+            format!("SELECT * FROM e WHERE EXISTS (SELECT 1 FROM {view} o WHERE o.id = e.id)"),
+            format!("DELETE FROM e WHERE EXISTS (SELECT 1 FROM {view} o WHERE o.id = e.id)"),
         ] {
             run(&mut s, &sql);
             assert_eq!(
@@ -689,6 +772,7 @@ fn views_are_only_read_early_if_nobody_can_notice() {
         for sql in [
             format!("UPDATE t SET v = 1 WHERE id IN (SELECT id FROM {view})"),
             format!("SELECT * FROM t WHERE id IN (SELECT id FROM {view})"),
+            format!("SELECT * FROM t WHERE EXISTS (SELECT 1 FROM {view} o WHERE o.id = t.id)"),
         ] {
             assert!(!reads_all(&st, &sql, "t"), "{sql}");
         }
@@ -716,6 +800,9 @@ fn subqueries_do_not_run_if_other_keys_find_the_rows() {
         "DELETE FROM t USING o WHERE t.v = o.v AND o.id > 5 AND t.a IN (SELECT id FROM s)",
         "DELETE FROM e WHERE id IN (SELECT id FROM s)",
         "SELECT * FROM e WHERE id IN (SELECT id FROM s)",
+        "SELECT * FROM e WHERE EXISTS (SELECT 1 FROM s WHERE s.id = e.id)",
+        "SELECT * FROM t WHERE id = 5000 AND EXISTS (SELECT 1 FROM s WHERE s.id = t.a)",
+        "DELETE FROM t WHERE id = 5000 AND EXISTS (SELECT 1 FROM s WHERE s.id = t.a)",
     ] {
         assert!(!reads_all(&st, sql, "s"), "{sql}");
     }
@@ -762,6 +849,7 @@ fn several_columns_are_looked_up_together() {
             "DELETE FROM t USING s WHERE s.b = t.b AND s.a = t.a RETURNING t.v",
             "UPDATE t SET v = -1 WHERE (b, a) IN (SELECT b, a FROM s) RETURNING t.v",
             "SELECT v FROM t WHERE (a, b) IN (SELECT a, b FROM s)",
+            "SELECT v FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.b = t.b AND s.a = t.a)",
         ] {
             let sql = (sql.replace("UPDATE t", &format!("UPDATE {table} t")))
                 .replace("FROM t", &format!("FROM {table} t"));
