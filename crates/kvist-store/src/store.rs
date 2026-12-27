@@ -29,6 +29,7 @@ use crate::flush::Flusher;
 use crate::gc::{GcState, PageRefs, Pages, Prune, Pruned};
 use crate::io::{Clock, DirLock, OsFileIo, StorageIo, SystemClock, sync_dir};
 use crate::locks::{AdvisoryKey, LockKey, LockTable, RowLockFuture, RowLockGuard};
+use crate::memory;
 use crate::page::{PAGE_SIZE, Page, PageId, PageKind};
 use crate::reactive::{CommitEvent, ReactiveRegistry};
 use crate::superblock::{FIRST_DATA_PAGE, Superblock};
@@ -1959,9 +1960,7 @@ impl ReadSnapshot {
         if root_page == 0 {
             return Ok(Vec::new());
         }
-        let max_workers = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 8))
-            .unwrap_or(4);
+        let max_workers = memory::cores().unwrap_or(4).clamp(1, 8);
         let subtrees = btree_collect_range_subtrees(
             &*self.shared.data_io,
             &self.shared.cache,

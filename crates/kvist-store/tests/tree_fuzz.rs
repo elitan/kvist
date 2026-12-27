@@ -551,6 +551,7 @@ fn scans_of_few_rows_use_one_thread() {
         (rows.len(), rows.iter().sum())
     };
     assert_eq!(workers(b"a"), (1, 60));
+    #[allow(clippy::disallowed_methods)]
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let (threads, rows) = workers(b"b");
     assert_eq!((threads > 1, rows), (cores > 1, 4_940));

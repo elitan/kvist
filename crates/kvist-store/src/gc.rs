@@ -12,6 +12,7 @@ use crate::cache::{FxHashMap, PageCache};
 use crate::dag::CommitId;
 use crate::error::{Result, StoreError};
 use crate::io::StorageIo;
+use crate::memory;
 use crate::page::PageId;
 
 /// Which commits to forget.
@@ -141,7 +142,7 @@ impl PageRefs {
         // Neighbours share a lot, and their new pages are next to each other.
         const CHUNK: usize = 64;
         // Leave some for queries. Checksums take most of the time.
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let cores = memory::cores().unwrap_or(1);
         let threads = (cores / 2).clamp(1, 4).min(roots.len().div_ceil(CHUNK));
         let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
         let work = || -> Result<()> {
