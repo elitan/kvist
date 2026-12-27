@@ -330,13 +330,15 @@ impl<V> Referenced<'_, V> {
     }
 }
 
-/// Rows of `child` whose `cols` hold one of `keys` (encoded as by `encode_row_key(0, ..)`).
+/// Rows of `child` whose `cols` hold one of `keys` (encoded as by `encode_row_key(0, ..)`). If
+/// `only_one`, any of them is enough.
 #[allow(clippy::type_complexity)]
 fn referencing_rows<V>(
     view: &dyn KvView,
     child: &TableSchema,
     cols: &[usize],
     keys: &HashMap<Vec<u8>, (Row, V)>,
+    only_one: bool,
     interrupt: &Interrupt,
 ) -> SqlResult<Vec<(Vec<u8>, Row, Vec<u8>)>> {
     let mut out = Vec::new();
@@ -356,7 +358,20 @@ fn referencing_rows<V>(
             // Rows that may have two entries. Only those are remembered.
             let mut left_over = HashSet::new();
             for (enc, prefix) in prefixes {
-                for (k, v) in view.kv_scan_prefix(&prefix)? {
+                let mut entries = match only_one {
+                    true => {
+                        let end = next_prefix(&prefix);
+                        view.kv_range_limit(Some(&prefix), end.as_deref(), Some(1))?
+                    }
+                    false => view.kv_scan_prefix(&prefix)?,
+                };
+                if only_one && let Some((k, v)) = entries.first() {
+                    if let Some((rk, row)) = row_of(view, child, (k, v))? {
+                        return Ok(vec![(rk, row, enc.clone())]);
+                    }
+                    entries = view.kv_scan_prefix(&prefix)?;
+                }
+                for (k, v) in entries {
                     interrupt.tick()?;
                     let row = row_of(view, child, (&k, &v))?;
                     let Some((rk, row)) = row else { continue };
@@ -387,6 +402,9 @@ fn referencing_rows<V>(
         let row = child.decode_row(&raw)?;
         if let Some(enc) = referenced.find(&row) {
             out.push((rk, row, enc));
+            if only_one {
+                break;
+            }
         }
     }
     Ok(out)
@@ -550,8 +568,11 @@ pub(crate) fn cascade(
                     _ => &fk.columns,
                 };
                 let mut found = Vec::new();
+                // One is enough to refuse.
+                let only_one = action == ForeignKeyAction::Restrict;
+                let interrupt = tables.interrupt();
                 tables.read(&mut |view| {
-                    found = referencing_rows(view, child, &fk.columns, &keys, tables.interrupt())?;
+                    found = referencing_rows(view, child, &fk.columns, &keys, only_one, interrupt)?;
                     Ok(())
                 })?;
                 let mut rows = Vec::with_capacity(found.len());
@@ -648,7 +669,7 @@ fn check_no_action(view: &dyn KvView, keys: Vec<NoAction>, interrupt: &Interrupt
             continue;
         }
         if let Some((_, _, enc)) =
-            referencing_rows(view, &child, &fk.columns, &gone, interrupt)?.first()
+            referencing_rows(view, &child, &fk.columns, &gone, true, interrupt)?.first()
         {
             let parent = (&*parent, ref_cols.as_slice());
             let action = ForeignKeyAction::NoAction;
