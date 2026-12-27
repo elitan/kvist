@@ -7894,7 +7894,8 @@ impl Session {
             || (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
         let walked = match &ordered {
             _ if first_part.is_some() => None,
-            Some(scan) if !tracks_reads || scan.other.is_none() => {
+            // Rows that are read before a walk gives up count as read, too.
+            Some(scan) if !tracks_reads || scan.other.is_none() || scan.starts_at_lookup() => {
                 self.try_plan(|| ordered::run(self, scan, row_view, tbl, alias, wc, params))?
             }
             _ => None,

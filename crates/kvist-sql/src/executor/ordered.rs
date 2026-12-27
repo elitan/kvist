@@ -82,6 +82,12 @@ impl OrderedScan {
         self.eq.is_empty() && !self.has_range()
     }
 
+    /// Does this start at the first of the keys that would be looked up instead? Then it often ends
+    /// after few rows.
+    pub(super) fn starts_at_lookup(&self) -> bool {
+        matches!(self.other, Some(Other::Lookups(_))) && !self.ors.is_empty()
+    }
+
     fn has_range(&self) -> bool {
         let bounds = (&self.low, &self.high);
         !matches!(bounds, (BoundExpr::Unbounded, BoundExpr::Unbounded)) || !self.ors.is_empty()
@@ -919,7 +925,7 @@ fn max_waste(
     }
     let waste = waste.min(scan.waste_cap);
     Ok(match scan.other {
-        Some(_) if found < MIN_FOUND || limit > found / 8 => None,
+        Some(_) if found < MIN_FOUND && !scan.starts_at_lookup() || limit > found / 8 => None,
         Some(_) => Some(waste.min(found / 4)),
         // Looking up a row costs more than reading the next one of the table.
         None => (found / 3).checked_sub(limit).map(|left| waste.min(left)),
