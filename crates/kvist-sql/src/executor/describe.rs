@@ -1419,7 +1419,7 @@ impl Session {
             TableExpr::IndexPredicate => "functions in index predicate must be marked IMMUTABLE",
             TableExpr::Check | TableExpr::Default(_) => return Ok(ty),
         };
-        if crate::trgm::uses_limits(&expr) {
+        if crate::trgm::uses_limits(&expr) || crate::time_zone::uses_today(&expr, &env) {
             return Err(SqlError::Pg {
                 code: "42P17",
                 message: message.into(),

@@ -1041,11 +1041,18 @@ mod tests {
             assert_eq!(value.to_pg_text(), text);
         }
         // PostgreSQL counts the offset to the west.
-        let raw = PgTimeTz { micros: 0, offset: 3600 }.to_pg_binary();
+        let raw = PgTimeTz {
+            micros: 0,
+            offset: 3600,
+        }
+        .to_pg_binary();
         assert_eq!(raw[8..], (-3600i32).to_be_bytes());
         assert_eq!(rejected(&(-1i64).to_be_bytes(), 1083), "22008");
         assert_eq!(rejected(&86_400_000_001i64.to_be_bytes(), 1083), "22008");
-        assert_eq!(rejected(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0], 1266), "22009");
+        assert_eq!(
+            rejected(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0], 1266),
+            "22009"
+        );
         assert_eq!(rejected(&[0; 4], 1266), rejected(&[0; 4], 20));
     }
 

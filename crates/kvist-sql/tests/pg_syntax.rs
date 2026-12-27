@@ -221,3 +221,165 @@ fn brin_indexes_find_rows_and_can_be_dropped() {
         "{message}"
     );
 }
+
+#[test]
+fn alter_column_using_resolves_old_types_for_shifts() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id int primary key, b bigint, s smallint);
+         INSERT INTO t VALUES (1, 1, 1);
+         ALTER TABLE t ALTER COLUMN b TYPE bigint USING b << 40;
+         ALTER TABLE t ALTER COLUMN s TYPE smallint USING s << 15",
+    );
+    assert_eq!(q(&mut s, "SELECT b, s FROM t"), "1099511627776|-32768");
+    assert_eq!(
+        code(
+            &mut s,
+            "ALTER TABLE t ALTER COLUMN b TYPE bigint USING b << 1::bigint"
+        ),
+        "42883"
+    );
+}
+
+#[test]
+fn bytea_overlay_with_plain_literals_in_checks_and_indexes() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        r"CREATE TABLE t (
+            id int primary key,
+            b bytea,
+            CHECK (overlay(b PLACING '\x00' FROM 1) <> '\x00')
+          );
+          CREATE INDEX t_b ON t ((overlay(b PLACING '\xff' FROM 1 FOR 1)));
+          CREATE INDEX t_b2 ON t ((overlay('\x0102' PLACING b FROM 1 FOR 1)));
+          INSERT INTO t VALUES (1, '\x0102')",
+    );
+    assert_eq!(code(&mut s, r"INSERT INTO t VALUES (2, '\x00')"), "23514");
+    assert_eq!(
+        q(
+            &mut s,
+            r"SELECT id FROM t WHERE overlay(b PLACING '\xff' FROM 1 FOR 1) = '\xff02'::bytea"
+        ),
+        "1"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            r"CREATE TABLE bad (b bytea, CHECK (overlay(b PLACING 'x'::text FROM 1) <> '\x00'))"
+        ),
+        "42883"
+    );
+}
+
+#[test]
+fn unstable_clock_at_time_zone_is_rejected_in_indexes() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id int primary key, at time, z timetz, d date)",
+    );
+    for sql in [
+        "CREATE INDEX ON t ((z AT TIME ZONE 'Europe/Stockholm'))",
+        "CREATE INDEX ON t ((at AT TIME ZONE 'Europe/Stockholm'))",
+        "CREATE INDEX ON t ((z AT TIME ZONE 'UTC'))",
+        "CREATE INDEX ON t ((timezone('Europe/Stockholm', z)))",
+        "CREATE INDEX ON t (id) WHERE (z AT TIME ZONE 'Europe/Stockholm') > timetz '10:00+00'",
+        "CREATE INDEX ON t (id) WHERE (at AT TIME ZONE 'Europe/Stockholm') > timetz '10:00+00'",
+        "ALTER TABLE t ADD COLUMN g timetz GENERATED ALWAYS AS (z AT TIME ZONE 'Europe/Stockholm') STORED",
+    ] {
+        assert_eq!(code(&mut s, sql), "42P17", "{sql}");
+    }
+    // Interval offsets and full timestamps are immutable.
+    run(
+        &mut s,
+        "CREATE INDEX ON t ((z AT TIME ZONE INTERVAL '2 hours'));
+         CREATE INDEX ON t (id) WHERE (at AT TIME ZONE INTERVAL '-3 hours') > timetz '00:00+00';
+         CREATE INDEX ON t (((d + at) AT TIME ZONE 'Europe/Stockholm'))",
+    );
+}
+
+#[test]
+fn timetz_at_time_zone_rejects_out_of_range_offsets() {
+    let st = store();
+    let mut s = sess(&st);
+    for sql in [
+        "SELECT timetz '10:00+00' AT TIME ZONE INTERVAL '16 hours'",
+        "SELECT timetz '10:00+00' AT TIME ZONE INTERVAL '-16 hours'",
+        "SELECT timetz '10:00+00' AT TIME ZONE 'UTC+20'",
+        "SELECT time '10:00' AT TIME ZONE INTERVAL '1000000000 hours'",
+    ] {
+        assert_eq!(code(&mut s, sql), "22009", "{sql}");
+    }
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT timetz '10:00+00' AT TIME ZONE INTERVAL '15:59:59'"
+        ),
+        "01:59:59+15:59:59"
+    );
+}
+
+#[test]
+fn date_in_time_literals_and_multidim_variadic_count_nulls() {
+    let st = store();
+    let mut s = sess(&st);
+    assert_eq!(code(&mut s, "SELECT time '2003-04-12'"), "22007");
+    assert_eq!(code(&mut s, "SELECT timetz '2003-04-12'"), "22007");
+    assert_eq!(code(&mut s, "SELECT timetz '2003-04-12+02'"), "22007");
+    assert_eq!(code(&mut s, "SELECT time '2003-04-12 23:59:60.5'"), "22008");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT time '2003-04-12 24:00', time '2003-04-12 23:59:60', timetz '2003-04-12 24:00+02'"
+        ),
+        "24:00:00|24:00:00|24:00:00+02"
+    );
+
+    // Multi-dimensional VARIADIC arrays flatten before counting, while non-variadic arrays count as 1.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT num_nulls(VARIADIC ARRAY[[1, NULL], [NULL, 2]]),
+                    num_nonnulls(VARIADIC ARRAY[[1, NULL], [NULL, 2]]),
+                    num_nulls(VARIADIC '{{1,NULL,3},{NULL,NULL,6}}'::int[]),
+                    num_nonnulls(VARIADIC '{{1,NULL,3},{NULL,NULL,6}}'::int[]),
+                    num_nulls(ARRAY[1, NULL], NULL),
+                    num_nonnulls(ARRAY[1, NULL], NULL)"
+        ),
+        "2|2|3|3|1|1"
+    );
+}
+
+#[test]
+fn direct_shift_functions_reject_narrowing_and_bad_argument_types() {
+    let st = store();
+    let mut s = sess(&st);
+    for sql in [
+        "SELECT int4shl(5000000000, 2)",
+        "SELECT int4shr(5000000000, 2)",
+        "SELECT int2shl(1, 2)",
+        "SELECT int2shr(1, 2)",
+        "SELECT int4shl(1, 2::bigint)",
+        "SELECT int8shl(1, 2::bigint)",
+        "SELECT int2shl(1::smallint, 2::bigint)",
+        "SELECT int4shl(1)",
+        "SELECT int4shl(1, 2, 3)",
+        "SELECT int4shl(1.5, 2)",
+    ] {
+        assert_eq!(code(&mut s, sql), "42883", "{sql}");
+    }
+    assert_eq!(code(&mut s, "SELECT int2shl('50000', 2)"), "22003");
+    assert_eq!(code(&mut s, "SELECT int4shl('5000000000', 2)"), "22003");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT int2shl(1::smallint, 2), int4shl(1::smallint, 2::smallint), int8shl(1, 40), int2shl('1', '2')"
+        ),
+        "4|4|1099511627776|4"
+    );
+}

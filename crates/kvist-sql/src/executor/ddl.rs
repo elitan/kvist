@@ -1553,17 +1553,22 @@ impl Session {
         params: &[Value],
     ) -> SqlResult<()> {
         let names = column_bindings(schema, &schema.name);
+        let types = column_types(schema);
+        let none = CteMap::new();
+        let using = using
+            .map(|expr| self.resolve_expr(expr, &names, &types, &none))
+            .transpose()?;
         let mut rows = self.table_rows(schema)?;
         // Its values may have another order.
         let is_other_enum = col.type_display != schema.columns[c].type_display;
         let mut changed = false;
         for (_, row) in &mut rows {
-            let new = match using {
+            let new = match using.as_deref() {
                 Some(expr) => {
                     let env = RowEnv {
                         col_names: &names,
                         values: row,
-                        types: &[],
+                        types: &types,
                         params,
                         active_branch: &self.branch,
                         outer: &[],

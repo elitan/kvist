@@ -2131,7 +2131,9 @@ fn spread(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Option<Vec<Expr>>> {
     let mut args = first.to_vec();
     match eval_arg(array, 0, env)? {
         Value::Null => {}
-        Value::Array(items) => args.extend(items.into_iter().map(Expr::Literal)),
+        Value::Array(items) => {
+            args.extend(flat_items(&items).into_iter().cloned().map(Expr::Literal));
+        }
         _ => {
             return Err(SqlError::Pg {
                 code: "42804",

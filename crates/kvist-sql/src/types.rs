@@ -1683,7 +1683,9 @@ fn decode_value(src: &[u8], pos: &mut usize) -> SqlResult<Value> {
         19 => Ok(Value::Time(i64::from_le_bytes(
             take(pos, 8)?.try_into().unwrap(),
         ))),
-        20 => PgTimeTz::from_pg_binary(take(pos, 12)?.try_into().unwrap()).map(Value::Timetz),
+        20 => Ok(Value::Timetz(PgTimeTz::from_stored(
+            take(pos, 12)?.try_into().unwrap(),
+        ))),
         other => Err(SqlError::internal(format!("unknown value tag {other}"))),
     }
 }
@@ -1770,6 +1772,8 @@ pub(crate) struct DateTimeInput {
     pub local: i64,
     /// Offset of the wall clock from UTC, in microseconds.
     pub offset: i64,
+    /// The time of day, if the input included one (may be `24:00:00`).
+    pub time_us: Option<i64>,
 }
 
 /// Parse `YYYY-MM-DD[{T| }HH:MM[:SS[.fff]]][zone]`. The date can also be `MM-DD-YY[YY]`.
@@ -1804,10 +1808,12 @@ pub(crate) fn parse_datetime(s: &str, ty: &str) -> SqlResult<DateTimeInput> {
     if year == 0 && !bc {
         return Err(range());
     }
-    let mut time_us = 0;
+    let mut time_us = None;
     let time = rest.strip_prefix(['T', 't']).unwrap_or(rest).trim_start();
     if time.starts_with(|c: char| c.is_ascii_digit()) && time.len() < rest.len() {
-        (time_us, rest) = clock(time).map_err(fail)?;
+        let (us, after) = clock(time).map_err(fail)?;
+        time_us = Some(us);
+        rest = after;
     }
     let offset_us = match rest.trim() {
         "" => 0,
@@ -1820,12 +1826,13 @@ pub(crate) fn parse_datetime(s: &str, ty: &str) -> SqlResult<DateTimeInput> {
         .ok_or_else(range)?;
     let days = (date - NaiveDate::default()).num_days();
     (days.checked_mul(86_400_000_000))
-        .and_then(|us| us.checked_add(time_us))
+        .and_then(|us| us.checked_add(time_us.unwrap_or(0)))
         .filter(|us| *us >= format::MIN_TIMESTAMP)
         .map(|local| DateTimeInput {
             day: days as i32,
             local,
             offset: offset_us,
+            time_us,
         })
         .ok_or_else(|| SqlError::datetime_range(format!("{ty} out of range: \"{s}\"")))
 }
@@ -2082,5 +2089,18 @@ mod tests {
         }
         let last = Value::Date(i32::MAX).as_timestamp_us();
         assert_eq!(last, Some(i64::MAX));
+
+        // Out-of-range stored timetz offsets remain readable so old rows never brick a table.
+        let legacy = [
+            Value::Timetz(PgTimeTz {
+                micros: 0,
+                offset: 20 * 3600,
+            }),
+            Value::Timetz(PgTimeTz {
+                micros: 0,
+                offset: i32::MIN,
+            }),
+        ];
+        assert_eq!(decode_row(&encode_row(&legacy)).unwrap(), legacy);
     }
 }

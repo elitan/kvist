@@ -4,7 +4,7 @@ use serde_json::Value as Json;
 
 use crate::error::{SqlError, SqlResult};
 use crate::eval::pg_quote_ident;
-use crate::types::Value;
+use crate::types::{DataType, Value};
 
 fn invalid_parameter(message: impl Into<String>) -> SqlError {
     SqlError::Pg {
@@ -38,6 +38,18 @@ pub(crate) fn overlay(args: &[Value]) -> SqlResult<Value> {
     let count = args.get(3).map(Value::as_i64).transpose()?.flatten();
     Ok(match (string, new) {
         (Value::Bytea(s), Value::Bytea(new)) => Value::Bytea(replace_range(s, new, start, count)?),
+        (Value::Bytea(s), t @ Value::Text(_)) => {
+            let Value::Bytea(new) = t.cast_to(&DataType::Bytea)? else {
+                unreachable!()
+            };
+            Value::Bytea(replace_range(s, &new, start, count)?)
+        }
+        (t @ Value::Text(_), Value::Bytea(new)) => {
+            let Value::Bytea(s) = t.cast_to(&DataType::Bytea)? else {
+                unreachable!()
+            };
+            Value::Bytea(replace_range(&s, new, start, count)?)
+        }
         (Value::Bytea(_), _) | (_, Value::Bytea(_)) => {
             return Err(SqlError::Pg {
                 code: "42883",

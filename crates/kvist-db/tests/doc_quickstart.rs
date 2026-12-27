@@ -414,7 +414,6 @@ async fn known_gaps_are_still_gaps() {
         "DECLARE c CURSOR FOR SELECT 1",
         "SELECT * FROM t NATURAL JOIN t u",
         "SELECT v, COUNT(*) FROM t GROUP BY ROLLUP (v)",
-        "CREATE TABLE c (at TIME)",
         "CREATE TABLE c (ip INET)",
         "CREATE INDEX i ON t USING hash (v)",
         "CREATE INDEX i ON t USING gist (v)",

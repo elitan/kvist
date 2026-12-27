@@ -853,6 +853,14 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                         expect_type(e, Some(t), env);
                     }
                 }
+                "int2shl" | "int2shr" | "int4shl" | "int4shr" | "int8shl" | "int8shr" => {
+                    if let Some(e) = args.first() {
+                        expect_type(e, shift_value_type(&name), env);
+                    }
+                    if let Some(e) = args.get(1) {
+                        expect_type(e, Some(T::Int4), env);
+                    }
+                }
                 "gen_random_bytes" => {
                     args.iter().for_each(|e| expect_type(e, Some(T::Int4), env));
                 }
@@ -1079,6 +1087,44 @@ fn wrap(expr: &mut Expr, data_type: &T) {
     };
 }
 
+fn shift_value_type(name: &str) -> Option<T> {
+    match name {
+        "int2shl" | "int2shr" => Some(T::Int2),
+        "int4shl" | "int4shr" => Some(T::Int4),
+        "int8shl" | "int8shr" => Some(T::Int8),
+        _ => None,
+    }
+}
+
+/// Check the arguments of `int2shl`, `int4shr` and the like: PostgreSQL only widens integers here.
+#[inline(never)]
+fn resolve_shift(name: &str, value_ty: &T, args: &mut [Expr], kids: &[Option<T>]) -> SqlResult<()> {
+    let fits_first = |t: &Option<T>| {
+        matches!(
+            (value_ty, t),
+            (_, None)
+                | (T::Int2, Some(T::Int2))
+                | (T::Int4, Some(T::Int2 | T::Int4))
+                | (T::Int8, Some(T::Int2 | T::Int4 | T::Int8))
+        )
+    };
+    let fits_by = |t: &Option<T>| matches!(t, None | Some(T::Int2 | T::Int4));
+    let is_known = match &kids[..args.len()] {
+        [value, by] => fits_first(value) && fits_by(by),
+        _ => false,
+    };
+    if !is_known {
+        let show = |t: &Option<T>| t.as_ref().map_or("unknown".into(), T::pg_display_name);
+        let types: Vec<String> = kids[..args.len()].iter().map(show).collect();
+        return Err(SqlError::Pg {
+            code: "42883",
+            message: format!("function {name}({}) does not exist", types.join(", ")),
+        });
+    }
+    literal_to(&mut args[0], &Some(value_ty.clone()))?;
+    literal_to(&mut args[1], &Some(T::Int4))
+}
+
 /// Check the arguments of `overlay`. Both strings are texts, or both are `bytea`.
 fn resolve_overlay(args: &mut [Expr], kids: &[Option<T>]) -> SqlResult<()> {
     let is_known = match &kids[..args.len()] {
@@ -1184,6 +1230,7 @@ pub(crate) fn needs_resolve(expr: &Expr) -> bool {
                 || (args.len() > 1 && !matches!(args[0], Expr::Wildcard))
                 || name.eq_ignore_ascii_case("abs")
                 || name.eq_ignore_ascii_case("pg_typeof")
+                || shift_value_type(&name.to_ascii_lowercase()).is_some()
         }
         _ => false,
     };
@@ -1307,6 +1354,9 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
             }
             if lname == "overlay" {
                 resolve_overlay(args, kids)?;
+            }
+            if let Some(value_ty) = shift_value_type(&lname) {
+                resolve_shift(&lname, &value_ty, args, kids)?;
             }
             if matches!(lname.as_str(), "coalesce" | "greatest" | "least") {
                 let what = lname.to_ascii_uppercase();

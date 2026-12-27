@@ -33,9 +33,15 @@ impl PgTimeTz {
 
     /// The same time on clocks that are `offset` seconds east of UTC.
     pub(crate) fn at_offset(self, offset: i64) -> SqlResult<Self> {
+        if offset.unsigned_abs() >= MAX_OFFSET as u64 {
+            return Err(SqlError::Pg {
+                code: "22009",
+                message: "time zone displacement out of range".into(),
+            });
+        }
         Ok(Self {
             micros: (self.utc_micros() + offset * MICROS_PER_SEC).rem_euclid(MICROS_PER_DAY),
-            offset: i32::try_from(offset).map_err(|_| SqlError::out_of_range("integer"))?,
+            offset: offset as i32,
         })
     }
 
@@ -56,7 +62,7 @@ impl PgTimeTz {
     pub fn to_pg_binary(self) -> [u8; 12] {
         let mut out = [0; 12];
         out[..8].copy_from_slice(&self.micros.to_be_bytes());
-        out[8..].copy_from_slice(&(-self.offset).to_be_bytes());
+        out[8..].copy_from_slice(&self.offset.wrapping_neg().to_be_bytes());
         out
     }
 
@@ -75,10 +81,20 @@ impl PgTimeTz {
         })
     }
 
+    /// Decode bytes written into row storage by [`Self::to_pg_binary`], without client-input
+    /// validation so stored rows remain readable.
+    pub(crate) fn from_stored(bytes: [u8; 12]) -> Self {
+        let [micros @ .., a, b, c, d] = bytes;
+        Self {
+            micros: i64::from_be_bytes(micros),
+            offset: i32::from_be_bytes([a, b, c, d]).wrapping_neg(),
+        }
+    }
+
     pub(crate) fn encode_sort_key(self, out: &mut Vec<u8>) {
         let flip = |n: i64| (n as u64) ^ (1 << 63);
         out.extend_from_slice(&flip(self.utc_micros()).to_be_bytes());
-        out.extend_from_slice(&((-self.offset) as u32 ^ (1 << 31)).to_be_bytes());
+        out.extend_from_slice(&(self.offset.wrapping_neg() as u32 ^ (1 << 31)).to_be_bytes());
     }
 }
 
@@ -222,8 +238,12 @@ fn parse(s: &str, ty: &str) -> SqlResult<PgTimeTz> {
         && after_number[1..].contains('-');
     if is_date {
         let parsed = parse_datetime(s, ty)?;
+        let micros = parsed.time_us.ok_or_else(|| Problem::Syntax.of(s, ty))?;
+        if micros > MICROS_PER_DAY {
+            return Err(Problem::Range.of(s, ty));
+        }
         return Ok(PgTimeTz {
-            micros: parsed.local.rem_euclid(MICROS_PER_DAY),
+            micros,
             offset: (parsed.offset / MICROS_PER_SEC) as i32,
         });
     }
@@ -362,6 +382,8 @@ mod tests {
             ("23:59:60", "24:00:00"),
             ("AllBalls", "00:00:00"),
             ("2003-04-12 04:05:06", "04:05:06"),
+            ("2003-04-12 24:00", "24:00:00"),
+            ("2003-04-12 23:59:60", "24:00:00"),
         ] {
             assert_eq!(time_text(parse_time(text).unwrap()), expected, "{text}");
         }
@@ -374,10 +396,12 @@ mod tests {
             ("12:00 America/New_York", "22007"),
             ("å", "22007"),
             ("12:00 å", "22007"),
+            ("2003-04-12", "22007"),
             ("25:00", "22008"),
             ("12:60", "22008"),
             ("24:00:01", "22008"),
             ("23:59:60.5", "22008"),
+            ("2003-04-12 23:59:60.5", "22008"),
             ("13:00 PM", "22008"),
             ("13:00 AM", "22008"),
             ("12:00+16", "22009"),
@@ -398,10 +422,59 @@ mod tests {
             ("04:05:06.5+01:02:03", "04:05:06.5+01:02:03"),
             ("04:05+15:59", "04:05:00+15:59"),
             ("2003-04-12 04:05:06+02", "04:05:06+02"),
+            ("2003-04-12 24:00+02", "24:00:00+02"),
+            ("2003-04-12 23:59:60-05", "24:00:00-05"),
         ] {
             let t = parse_timetz(text).unwrap();
             assert_eq!(t.to_pg_text(), expected, "{text}");
             assert_eq!(PgTimeTz::from_pg_binary(t.to_pg_binary()).unwrap(), t);
+        }
+        for text in ["2003-04-12", "2003-04-12+02"] {
+            assert_eq!(
+                parse_timetz(text).unwrap_err().sqlstate(),
+                "22007",
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn at_offset_bounds_and_stored_decode() {
+        let base = PgTimeTz::utc(10 * MICROS_PER_HOUR);
+        assert_eq!(
+            base.at_offset(MAX_OFFSET - 1).unwrap().offset,
+            (MAX_OFFSET - 1) as i32
+        );
+        assert_eq!(
+            base.at_offset(-(MAX_OFFSET - 1)).unwrap().offset,
+            -(MAX_OFFSET - 1) as i32
+        );
+        for bad in [
+            MAX_OFFSET,
+            -MAX_OFFSET,
+            i64::from(i32::MIN),
+            i64::from(i32::MAX),
+            i64::MIN,
+            i64::MAX,
+        ] {
+            assert_eq!(
+                base.at_offset(bad).unwrap_err().sqlstate(),
+                "22009",
+                "{bad}"
+            );
+        }
+        // Client binary input still rejects |offset| >= 16h, while storage decoding stays readable.
+        for raw_offset in [20 * 3600, -20 * 3600, i32::MIN] {
+            let t = PgTimeTz {
+                micros: 0,
+                offset: raw_offset,
+            };
+            let bytes = t.to_pg_binary();
+            assert_eq!(
+                PgTimeTz::from_pg_binary(bytes).unwrap_err().sqlstate(),
+                "22009"
+            );
+            assert_eq!(PgTimeTz::from_stored(bytes), t);
         }
     }
 

@@ -3,9 +3,11 @@
 use chrono::{DateTime, LocalResult, NaiveDateTime, Offset, TimeZone};
 use chrono_tz::{TZ_VARIANTS, Tz};
 
+use crate::ast::Expr;
 use crate::clock::PgTimeTz;
 use crate::error::{SqlError, SqlResult};
 use crate::types::{DataType, Value};
+use crate::typing::TypeEnv;
 
 const SECOND: i64 = 1_000_000;
 
@@ -142,6 +144,25 @@ fn out_of_range() -> SqlError {
 fn naive(us: i64) -> SqlResult<NaiveDateTime> {
     let time = DateTime::from_timestamp_micros(us).ok_or_else(out_of_range)?;
     Ok(time.naive_utc())
+}
+
+/// Does `expr` depend on today's daylight saving offset? `timezone(zone, time|timetz)` with a
+/// non-interval zone is `STABLE` in PostgreSQL because it looks up the zone's current offset.
+#[inline(never)]
+pub(crate) fn uses_today(expr: &Expr, env: &TypeEnv<'_>) -> bool {
+    let mut found = matches!(
+        expr,
+        Expr::Function { name, args, .. }
+            if name.eq_ignore_ascii_case("timezone")
+                && args.len() == 2
+                && crate::typing::static_type(&args[0], env) != Some(DataType::Interval)
+                && matches!(
+                    crate::typing::static_type(&args[1], env),
+                    Some(DataType::Time | DataType::Timetz)
+                )
+    );
+    crate::executor::for_each_child(expr, &mut |e| found = found || uses_today(e, env));
+    found
 }
 
 /// `timezone(zone, v)`: what clocks in `zone` show at a point in time, or the other way around for
