@@ -19,7 +19,9 @@ use crate::builtins::is_builtin;
 use crate::catalog::{IndexSchema, KvView, TableSchema, format_expr_sql};
 use crate::error::SqlResult;
 use crate::eval::RowEnv;
-use crate::executor::{explain_hints, for_each_child, plan_ordered_scan};
+use crate::executor::{
+    contains_volatile, explain_hints, for_each_child, is_never_true, plan_ordered_scan,
+};
 use crate::interrupt::Interrupt;
 use crate::key_lookup::{KeyLookup, find_key_lookup, has_one_key_per_value};
 use crate::multimodal::VectorMetric;
@@ -97,6 +99,10 @@ pub enum ScanPlan {
         table: String,
         limit_pushdown: Option<usize>,
     },
+    /// Reads nothing: `WHERE 1 = 0`, or `LIMIT 0`.
+    NoRows {
+        table: String,
+    },
 }
 
 impl ScanPlan {
@@ -111,7 +117,8 @@ impl ScanPlan {
             | Self::GinJsonbScan { .. }
             | Self::GinTextScan { .. }
             | Self::GinTrigramScan { .. }
-            | Self::SeqScan { .. } => true,
+            | Self::SeqScan { .. }
+            | Self::NoRows { .. } => true,
             // Checks all conditions to find enough rows, or uses another index.
             Self::HnswVectorScan { .. } => false,
             Self::Bm25FtsScan { .. } => false,
@@ -181,6 +188,7 @@ impl ScanPlan {
                     format!("SeqScan on {table} (CoW B+Tree cursor scan)")
                 }
             }
+            Self::NoRows { table } => format!("NoRows on {table} (nothing to read)"),
         }
     }
 }
@@ -209,6 +217,16 @@ pub fn plan_table_scan(
     order_by: &[OrderByExpr],
     limit_hint: Option<usize>,
 ) -> SqlResult<ScanPlan> {
+    let is_useless = match where_clause {
+        // What changes with each row may do more than give a result.
+        Some(w) => is_never_true(w, planning.env) || limit_hint == Some(0) && !contains_volatile(w),
+        None => limit_hint == Some(0),
+    };
+    if is_useless {
+        return Ok(ScanPlan::NoRows {
+            table: schema.name.clone(),
+        });
+    }
     let plan = plan_by_rules(schema, alias, where_clause, order_by, limit_hint);
     Ok(match (&plan, where_clause) {
         (
@@ -963,7 +981,7 @@ pub fn format_explain_query(
         Expr::Literal(crate::types::Value::Int64(n)) => usize::try_from(*n).ok(),
         _ => None,
     };
-    let wanted = (query.limit.as_ref().and_then(number).filter(|n| *n > 0))
+    let wanted = (query.limit.as_ref().and_then(number))
         .and_then(|n| Some(n.saturating_add(query.offset.as_ref().map_or(Some(0), number)?)));
     match &query.body {
         SetExpr::Select(sel) => {

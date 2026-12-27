@@ -888,3 +888,175 @@ fn a_prepared_statement_computes_its_constants_each_time() {
         assert_eq!(res.rows, [[Value::Int64(n + 1)]]);
     }
 }
+
+// ---- Conditions that are never true ----
+
+/// Clients send these for an empty list.
+#[test]
+fn a_condition_that_is_never_true_reads_nothing() {
+    let mut s = with_events();
+    for sql in [
+        "SELECT * FROM e WHERE 1=0",
+        "SELECT * FROM e WHERE false",
+        "SELECT * FROM e WHERE NULL",
+        "SELECT * FROM e WHERE 1 = NULL",
+        "SELECT * FROM e WHERE id = 5 AND NOT true",
+        "SELECT * FROM e WHERE (1=0) AND note = 'n1' ORDER BY ts DESC LIMIT 20",
+        "SELECT * FROM e WHERE 10 / (id - 5) = 1 AND 1 = 0",
+        "SELECT * FROM e WHERE 'a' = ANY ('{}'::text[])",
+        "SELECT * FROM e LIMIT 0",
+        "SELECT * FROM e ORDER BY note LIMIT 0",
+        "SELECT * FROM e WHERE note = 'n1' ORDER BY ts LIMIT 0",
+        "UPDATE e SET note = 'x' WHERE 1=0",
+        "DELETE FROM e WHERE id > 5 AND 1=0",
+    ] {
+        let (keys, ranges, scans) = reads(&mut s, sql);
+        // The keys are those of the table in the catalog.
+        assert!(keys < 5, "{sql} read {keys} keys");
+        assert_eq!((ranges, scans), (0, 0), "{sql}");
+        assert_eq!(rows(&mut s, sql), "", "{sql}");
+    }
+    for sql in [
+        "SELECT * FROM e WHERE id = 5 AND 1=0",
+        "SELECT count(*) FROM e WHERE 1=0",
+        "SELECT * FROM e ORDER BY note LIMIT 0",
+    ] {
+        let plan = explain(&mut s, sql);
+        assert!(plan.contains("NoRows on e"), "{sql}: {plan}");
+    }
+    for (sql, want) in [
+        ("SELECT count(*), max(id), 7 FROM e WHERE 1=0", "0|~|7"),
+        ("SELECT note, count(*) FROM e WHERE 1=0 GROUP BY note", ""),
+        ("SELECT count(*) FROM e WHERE 1=0 HAVING true", "0"),
+        ("SELECT count(*) FROM e WHERE 1=1 AND NOT false", "5000"),
+        ("SELECT count(*) FROM e WHERE id = 5 OR 1=0", "1"),
+        ("SELECT count(*) FROM e WHERE NOT (1=0)", "5000"),
+        (
+            "SELECT id FROM (SELECT * FROM e WHERE 1=0) x UNION ALL SELECT 3",
+            "3",
+        ),
+        // Also if a row of another table decides it.
+        (
+            "SELECT i, (SELECT count(*) FROM e WHERE i = 2 AND id < 9) FROM generate_series(1, 3) i",
+            "1|0\n2|8\n3|0",
+        ),
+        (
+            "SELECT i, EXISTS (SELECT 1 FROM e WHERE i = 2) FROM (VALUES (1), (2), (1), (2)) v(i)",
+            "1|f\n2|t\n1|f\n2|t",
+        ),
+        (
+            "SELECT count(*) FROM e a LEFT JOIN e b ON a.id = b.id AND 1=0",
+            "5000",
+        ),
+    ] {
+        assert_eq!(rows(&mut s, sql), want, "{sql}");
+    }
+    let is_any = parse_one("SELECT count(*) FROM e WHERE $1 AND id < 4").unwrap();
+    for (param, want) in [
+        (Value::Bool(false), 0),
+        (Value::Bool(true), 3),
+        (Value::Null, 0),
+        (Value::Bool(true), 3),
+    ] {
+        let res = s.execute_stmt(&is_any, &[param]).unwrap();
+        assert_eq!(res.rows, [[Value::Int64(want)]]);
+    }
+    // The columns are still there, and have to be right.
+    let res = s.execute_sql("SELECT id, note FROM e WHERE 1=0").unwrap();
+    let names: Vec<_> = res[0].columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "note"]);
+    for (sql, want) in [
+        ("SELECT nope FROM e WHERE 1=0", "42703"),
+        ("SELECT * FROM e WHERE 1=0 AND nope = 1", "42703"),
+        ("SELECT * FROM nope WHERE 1=0", "42P01"),
+        ("SELECT * FROM e WHERE 1", "42804"),
+    ] {
+        assert_eq!(code(&mut s, sql), want, "{sql}");
+    }
+}
+
+/// What a condition does besides giving a result happens as before.
+#[test]
+fn a_condition_with_effects_runs_before_one_that_is_never_true() {
+    let mut s = with_events();
+    run(
+        &mut s,
+        "CREATE SEQUENCE q; CREATE TABLE few (id INT PRIMARY KEY); INSERT INTO few VALUES (1), (2);
+         CREATE TABLE log (what TEXT);
+         CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS
+           'BEGIN INSERT INTO log VALUES (TG_OP); RETURN NULL; END';
+         CREATE TRIGGER few_note AFTER UPDATE OR DELETE ON few FOR EACH STATEMENT
+           EXECUTE FUNCTION note()",
+    );
+    let next = |s: &mut Session| rows(s, "SELECT nextval('q')");
+    run(&mut s, "SELECT * FROM few WHERE nextval('q') > 0 AND 1=0");
+    assert_eq!(next(&mut s), "3");
+    run(&mut s, "SELECT * FROM few WHERE 1=0 AND nextval('q') > 0");
+    assert_eq!(next(&mut s), "4");
+    // It fails if there is a row, and only then.
+    let sql = "SELECT * FROM few WHERE 1 / 0 = 1 AND 1=0";
+    assert_eq!(code(&mut s, sql), "22012");
+    run(
+        &mut s,
+        "UPDATE few SET id = 5 WHERE 1=0; DELETE FROM few WHERE 1=0",
+    );
+    assert_eq!(rows(&mut s, "SELECT * FROM log"), "UPDATE\nDELETE");
+}
+
+/// A live query runs again only if what it has read changes. So one that shows nothing just because
+/// of the time, or of a setting, has to read the table.
+#[test]
+fn a_live_query_that_time_or_a_setting_empties_reads_the_table() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE few (id INT PRIMARY KEY); INSERT INTO few VALUES (1), (2); SET app.shown = 'no'",
+    );
+    for condition in [
+        "now() > '2100-01-01'",
+        "(now() < '2100-01-01') = false",
+        "NOT (now() < '2100-01-01')",
+        "now() < '2020-01-01'",
+        "'2020-01-01' > now()",
+        "statement_timestamp() > '2100-01-01'",
+        "current_date = '2100-01-01'",
+        "current_date BETWEEN '2100-01-01' AND '2100-02-01'",
+        "current_setting('app.shown') = 'yes'",
+        "current_setting('app.shown') IN ('yes', 'on')",
+        "to_char(now(), 'YYYY') = '2100'",
+    ] {
+        let sql = format!("SELECT * FROM few WHERE {condition}");
+        assert_eq!(rows(&mut s, &sql), "", "{sql}");
+        assert_eq!(reads(&mut s, &sql).2, 1, "{sql}");
+        // Also next to another table.
+        let sql = format!("SELECT * FROM few a JOIN few b ON a.id = b.id WHERE {condition}");
+        assert_ne!(reads(&mut s, &sql).2, 0, "{sql}");
+    }
+    assert_eq!(reads(&mut s, "SELECT * FROM few WHERE 1=0").2, 0);
+}
+
+/// The table is still locked, but nothing that was read can be in conflict.
+#[test]
+fn a_condition_that_is_never_true_locks_the_table() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY); CREATE TABLE log (id INT)",
+    );
+    let mut other = sess(&st);
+    for sql in ["DELETE FROM t WHERE 1=0", "UPDATE t SET id = 1 WHERE 1=0"] {
+        run(&mut s, &format!("BEGIN; {sql}"));
+        run(&mut other, "BEGIN");
+        let lock = "LOCK TABLE t IN SHARE MODE NOWAIT";
+        assert_eq!(code(&mut other, lock), "55P03", "{sql}");
+        run(&mut other, "ROLLBACK");
+        run(&mut s, "ROLLBACK");
+    }
+    run(
+        &mut s,
+        "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT * FROM t WHERE 1=0; INSERT INTO log VALUES (1)",
+    );
+    run(&mut other, "INSERT INTO t VALUES (1)");
+    run(&mut s, "COMMIT");
+}
