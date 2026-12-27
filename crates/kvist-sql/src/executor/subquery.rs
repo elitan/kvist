@@ -29,6 +29,8 @@ pub(super) struct Subquery {
     kinds: Option<u32>,
     /// `result` as the list of `IN`, with keys that are floats or not.
     lists: [Option<Arc<InList>>; 2],
+    /// `result` as the list of `(a, b) IN`.
+    row_lists: RowLists,
     /// Only for the subquery of an `EXISTS`.
     exists: Exists,
     /// `EXISTS` runs this instead, which ends at the first row.
@@ -184,6 +186,66 @@ impl InList {
     }
 }
 
+/// The hashed lists of `(a, b) IN (SELECT ...)`.
+#[derive(Default)]
+struct RowLists {
+    /// The `kinds` of all values in each column.
+    kinds: Vec<u32>,
+    /// With the columns whose keys are floats.
+    lists: Vec<(Vec<bool>, Arc<RowList>)>,
+}
+
+struct RowList {
+    keys: Vec<JoinKeys>,
+    /// Those without NULL.
+    rows: HashSet<Vec<HashableValue>>,
+    with_null: HashSet<Vec<HashableValue>>,
+}
+
+impl RowList {
+    fn new(qr: &QueryResult, keys: Vec<JoinKeys>, interrupt: &Interrupt) -> SqlResult<Self> {
+        let mut new = Self {
+            keys,
+            rows: HashSet::with_capacity(qr.rows.len()),
+            with_null: HashSet::new(),
+        };
+        for row in &qr.rows {
+            interrupt.tick()?;
+            let key = new.key(row);
+            match row.iter().any(Value::is_null) {
+                true => new.with_null.insert(key),
+                false => new.rows.insert(key),
+            };
+        }
+        Ok(new)
+    }
+
+    fn key(&self, row: &[Value]) -> Vec<HashableValue> {
+        let values = row.iter().zip(&self.keys);
+        values.map(|(v, keys)| keys.key(v)).collect()
+    }
+
+    /// Whether `wanted` is in the list. `None` if that depends on what a NULL stands for.
+    fn find(&self, wanted: &[Value], interrupt: &Interrupt) -> SqlResult<Option<bool>> {
+        let key = self.key(wanted);
+        let has_null = wanted.iter().any(Value::is_null);
+        if !has_null && self.rows.contains(&key) {
+            return Ok(Some(true));
+        }
+        let rows = self.rows.iter().filter(|_| has_null);
+        for row in self.with_null.iter().chain(rows) {
+            interrupt.tick()?;
+            let may_be_equal = |(a, b): (&HashableValue, &HashableValue)| {
+                a == b || matches!((a, b), (HashableValue::Null, _) | (_, HashableValue::Null))
+            };
+            if key.iter().zip(row).all(may_be_equal) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(false))
+    }
+}
+
 impl Session {
     /// May outer values be used to leave out rows early?
     pub(super) fn may_use_outer(&self, outer: &[OuterRow]) -> bool {
@@ -273,6 +335,7 @@ impl Session {
             items: None,
             kinds: None,
             lists: Default::default(),
+            row_lists: Default::default(),
             exists: Exists::default(),
             first_row: None,
         };
@@ -567,6 +630,8 @@ impl Session {
             if let Some(list) = self.in_list(sq, v)? {
                 return Ok(list.find(v));
             }
+        } else if let Some(list) = self.row_list(sq, wanted)? {
+            return list.find(wanted, &self.interrupt);
         }
         self.interrupt.check()?;
         let mut unknown = false;
@@ -616,6 +681,40 @@ impl Session {
         Ok(list.clone())
     }
 
+    /// Like `in_list`, for several columns.
+    fn row_list(&self, sq: &Query, wanted: &[Value]) -> SqlResult<Option<Arc<RowList>>> {
+        let mut subqueries = self.subqueries.borrow_mut();
+        let Some(entry) = subqueries.get_mut(&sq.id) else {
+            return Ok(None);
+        };
+        let Some(qr) = &entry.result else {
+            return Ok(None);
+        };
+        let RowLists { kinds: all, lists } = &mut entry.row_lists;
+        if all.is_empty() {
+            all.resize(wanted.len(), 0);
+            for row in &qr.rows {
+                self.interrupt.tick()?;
+                all.iter_mut()
+                    .zip(row)
+                    .for_each(|(all, v)| *all |= kinds(v));
+            }
+        }
+        let keys = wanted.iter().zip(all.iter());
+        let keys: Vec<JoinKeys> = keys
+            .map(|(v, all)| JoinKeys::for_kinds(kinds(v), *all))
+            .collect();
+        let Some(as_float) = keys.iter().map(JoinKeys::are_enough).collect() else {
+            return Ok(None);
+        };
+        if let Some((_, list)) = lists.iter().find(|(floats, _)| *floats == as_float) {
+            return Ok(Some(list.clone()));
+        }
+        let list = Arc::new(RowList::new(qr, keys, &self.interrupt)?);
+        lists.push((as_float, list.clone()));
+        Ok(Some(list))
+    }
+
     /// The `WITH` query `name` has new rows. Drop the results that were made with the old ones.
     pub(super) fn forget_subqueries_of_cte(&self, name: &str) {
         let name = name.to_ascii_lowercase();
@@ -625,6 +724,7 @@ impl Session {
                 s.items = None;
                 s.kinds = None;
                 s.lists = Default::default();
+                s.row_lists = Default::default();
                 if let Exists::Hashed(_) = s.exists {
                     s.exists = Exists::first();
                 }
@@ -685,8 +785,13 @@ mod tests {
             ),
             // The first row is enough.
             ("EXISTS (SELECT 1 FROM a b WHERE b.n <> a.n)", 3000),
-            // This one is not hashed, so the counter works.
-            ("(id, id) NOT IN (SELECT -id, id FROM a)", 3000),
+            ("(id, n) IN (SELECT id + 1000, n + 1000 FROM a)", 2000),
+            ("(id, n) NOT IN (SELECT id + 1000, n + 1000 FROM a)", 1000),
+            ("(f, id) IN (SELECT id + 1000, n + 1000 FROM a)", 2000),
+            // Each row can only be equal to one that has a NULL.
+            ("(id, n) NOT IN (SELECT id, NULLIF(n, 5) + 1 FROM a)", 2999),
+            // Only the rows of the list tell whether the NULL matters, so the counter works.
+            ("(id, NULLIF(id, id)) NOT IN (SELECT -id, id FROM a)", 3000),
         ] {
             let before = ticks();
             let sql = format!("SELECT count(*) FROM a WHERE {condition}");
@@ -695,7 +800,7 @@ mod tests {
             let rows = ticks().wrapping_sub(before);
             assert_eq!(
                 rows > 100_000,
-                condition.starts_with('('),
+                condition.contains("NULLIF(id"),
                 "{sql}: {rows} rows"
             );
         }

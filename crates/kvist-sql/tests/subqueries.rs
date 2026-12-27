@@ -210,14 +210,14 @@ fn slow_subqueries_can_be_stopped() {
          INSERT INTO a SELECT g, g::text FROM generate_series(1, 20000) g;
          SET statement_timeout = 200;",
     );
-    // Not hashed: one comparison after the other.
+    // One comparison after the other: only the rows of the list tell whether the NULL matters.
     for sql in [
-        "SELECT count(*) FROM a WHERE (id, id) NOT IN (SELECT -id, id FROM a)",
-        "SELECT (id, id) NOT IN (SELECT -id, id FROM a) FROM a",
-        "SELECT count(*) FILTER (WHERE (id, id) NOT IN (SELECT -id, id FROM a)) FROM a",
-        "SELECT id FROM a ORDER BY (id, id) NOT IN (SELECT -id, id FROM a)",
+        "SELECT count(*) FROM a WHERE (id, NULLIF(id, id)) NOT IN (SELECT -id, id FROM a)",
+        "SELECT (id, NULLIF(id, id)) NOT IN (SELECT -id, id FROM a) FROM a",
+        "SELECT count(*) FILTER (WHERE (id, NULLIF(id, id)) NOT IN (SELECT -id, id FROM a)) FROM a",
+        "SELECT id FROM a ORDER BY (id, NULLIF(id, id)) NOT IN (SELECT -id, id FROM a)",
         "SELECT count(*) FROM a WHERE id > ALL (SELECT -id FROM a)",
-        "UPDATE a SET t = 'x' WHERE (id, id) NOT IN (SELECT -id, id FROM a)",
+        "UPDATE a SET t = 'x' WHERE (id, NULLIF(id, id)) NOT IN (SELECT -id, id FROM a)",
     ] {
         let start = Instant::now();
         assert_eq!(code(&mut s, sql), "57014", "{sql}");
@@ -227,6 +227,77 @@ fn slow_subqueries_can_be_stopped() {
             start.elapsed()
         );
     }
+}
+
+/// `(a, b) IN (SELECT ...)` with the types, the NULLs and the order of rows of a list. `bool_or` tries
+/// each row of it.
+#[test]
+fn rows_are_in_a_list_as_if_each_was_compared() {
+    let mut s = sess(&store());
+    // NULL is in one of 7, 5 and 11 rows, also twice in one row.
+    let rows = "SELECT g, NULLIF(g % 7, 0) % 4, NULLIF(g % 5, 0)::numeric / 2, NULLIF(g % 11, 0)::float8 / 2,
+                       CASE WHEN g % 13 > 0 THEN 'x' || g % 3 END";
+    run(
+        &mut s,
+        &format!(
+            "CREATE TABLE t (id INT, i INT, n NUMERIC, f FLOAT8, x TEXT);
+             CREATE TABLE l (id INT, i INT, n NUMERIC, f FLOAT8, x TEXT);
+             INSERT INTO t {rows} FROM generate_series(1, 200) g;
+             INSERT INTO l {rows} FROM generate_series(1, 200) g;
+             INSERT INTO t VALUES (0, 0, 0, '-0', ''), (0, 1, 'NaN', 'NaN', 'x1');
+             INSERT INTO l VALUES (0, 0, 0, 0, ''), (0, 1, 'NaN', 'NaN', 'x1')"
+        ),
+    );
+    let (mut in_list, mut not, mut unknown) = (0, 0, 0);
+    for columns in [
+        [("i", "i"), ("x", "x")],
+        [("i", "n"), ("x", "x")],
+        [("n", "f"), ("i", "i")],
+        [("f", "n"), ("n", "i")],
+        [("f", "f"), ("f", "i")],
+    ] {
+        // Lists without rows, without NULL, with some, and with nothing but NULL in a column.
+        for filter in [
+            "false",
+            "id < 5",
+            "id % 9 = 0",
+            "l.i + l.n + l.f > 0 AND l.x > ''",
+            "l.i IS NULL",
+            "id % 2 = 0",
+            "true",
+        ] {
+            let own = columns.map(|(own, _)| format!("t.{own}")).join(", ");
+            let other = columns.map(|(_, other)| format!("l.{other}")).join(", ");
+            let equal = columns
+                .map(|(own, other)| format!("t.{own} = l.{other}"))
+                .join(" AND ");
+            let sql = format!(
+                "SELECT t.id, ({own}) IN (SELECT {other} FROM l WHERE {filter}),
+                        ({own}) NOT IN (SELECT {other} FROM l WHERE {filter}),
+                        (SELECT CASE WHEN bool_or({equal}) THEN true
+                                     WHEN bool_or(({equal}) IS NULL) THEN NULL ELSE false END
+                         FROM l WHERE {filter}) FROM t"
+            );
+            for row in s.execute_sql(&sql).unwrap()[0].rows.iter() {
+                let want = row[3].as_bool().unwrap();
+                assert_eq!(row[1].as_bool().unwrap(), want, "{sql}: {row:?}");
+                assert_eq!(
+                    row[2].as_bool().unwrap(),
+                    want.map(|w| !w),
+                    "{sql}: {row:?}"
+                );
+                *match want {
+                    Some(true) => &mut in_list,
+                    Some(false) => &mut not,
+                    None => &mut unknown,
+                } += 1;
+            }
+        }
+    }
+    assert!(
+        in_list.min(not).min(unknown) > 500,
+        "{in_list} {not} {unknown}"
+    );
 }
 
 /// Tokio workers have 2 MiB stacks.
