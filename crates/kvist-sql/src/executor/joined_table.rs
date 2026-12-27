@@ -1,6 +1,7 @@
 //! Reading only the rows of a joined table that can match, by key.
 
 use super::first_table::{and, max_lookup_cost};
+use super::select::{column_of, for_each_child};
 use super::*;
 use crate::key_filter::KeyColumn;
 use crate::key_lookup::{has_one_key, is_in_lookup_key};
@@ -32,7 +33,19 @@ fn conditions<'a>(join: &'a Join, early: Option<&'a EarlyWhere<'_>>) -> Vec<&'a 
     conjuncts
 }
 
-/// Table in `left`, its column, and the column on the right side of `join` that has to be equal.
+/// Does `expr` use a column of the tables in `left`? The names of columns do not have the schema of
+/// their table, so with tables of the same name in two schemas, a column can seem to be on the right
+/// side as well. It means the first table, unless it is written with `schema`, that of the right one.
+fn uses_left(expr: &Expr, left: &[Relation], schema: &str) -> bool {
+    let is_on_right = matches!(expr, Expr::CompoundIdent(parts)
+        if parts.len() > 2 && parts[parts.len() - 3].eq_ignore_ascii_case(schema));
+    let mut found = !is_on_right && left.iter().any(|rel| column_of(expr, &rel.0).is_some());
+    for_each_child(expr, &mut |e| found = found || uses_left(e, left, schema));
+    found
+}
+
+/// Table in `left`, its column, and the column on the right side of `join` that has to be equal. A
+/// name that several tables have means the first of them, as everywhere.
 fn equal_pairs(
     left: &[Relation],
     join: &Join,
@@ -59,11 +72,16 @@ fn equal_pairs(
             right: b,
         } = c
         {
-            let tables = left.iter().enumerate();
-            pairs.extend(tables.filter_map(|(t, rel)| {
-                let (l, r) = resolve_equi_join_cols(&rel.0, names, a, b)?;
-                Some((t, l, r))
-            }));
+            let on_left = |e| {
+                let mut tables = left.iter().enumerate();
+                tables.find_map(|(t, rel)| Some((t, column_of(e, &rel.0)?)))
+            };
+            let ((t, l), other) = match (on_left(a), on_left(b)) {
+                (Some(place), None) => (place, b),
+                (None, Some(place)) => (place, a),
+                _ => continue,
+            };
+            pairs.extend(column_of(other, names).map(|r| (t, l, r)));
         }
     }
     pairs
@@ -124,15 +142,23 @@ impl Session {
             if !self.is_tracking_reads() {
                 let keys = self.key_filters(left, join, &table)?;
                 let (conjuncts, used) = filter.unwrap_or_default();
+                let of_left: Vec<bool> = (conjuncts.iter())
+                    .map(|c| uses_left(c, left, &table.table.schema))
+                    .collect();
+                let mut skip: Vec<bool> =
+                    (used.iter().zip(&of_left)).map(|(u, l)| *u || *l).collect();
                 if let Some(rel) = self.try_streaming_filtered_scan(
                     (qual, table.table),
                     columns,
                     conjuncts,
-                    used,
+                    &mut skip,
                     &keys,
                     params,
                     ctes,
                 )? {
+                    for ((used, done), of_left) in used.iter_mut().zip(skip).zip(of_left) {
+                        *used |= done && !of_left;
+                    }
                     return Ok(rel);
                 }
             }
@@ -265,6 +291,9 @@ impl Session {
         let table = right.table;
         let mut condition: Option<Expr> = None;
         for &c in &right.conjuncts {
+            if uses_left(c, left, &table.schema) {
+                continue;
+            }
             let reads = OuterReads::default();
             let is_early = early.compile(c, &right.names, &reads).is_some()
                 && (reads.is_empty() || self.may_use_outer(&early.outer));

@@ -517,7 +517,11 @@ fn large_joins_equal_those_that_read_all_rows() {
          INSERT INTO r SELECT i, nullif(i % 6000, 5), i % 6000 + 0.0, i % 6000, 't' || i % 6000, i % 10
              FROM generate_series(1, 12000) i;
          INSERT INTO r SELECT i, NULL, i % 7 + 0.5, 'NaN', NULL, 1 FROM generate_series(12001, 12020) i;
-         INSERT INTO m SELECT i, i % 10 FROM generate_series(1, 300) i;",
+         INSERT INTO m SELECT i, i % 10 FROM generate_series(1, 300) i;
+         CREATE SCHEMA o;
+         CREATE TABLE o.r (id INT, j INT, k BIGINT, n NUMERIC, f FLOAT8, t TEXT, x INT);
+         INSERT INTO o.r SELECT i, i % 1500, i + 5000, i + 5000, i + 5000, 't' || i + 5000, i % 3
+             FROM generate_series(1, 3000) i;",
     );
     let keys = [
         "r.k = l.k",
@@ -550,6 +554,11 @@ fn large_joins_equal_those_that_read_all_rows() {
                 format!("m JOIN l ON l.id = m.id LEFT JOIN r ON {key}"),
                 format!("l LEFT JOIN r ON {key} FULL JOIN m ON m.id = l.id"),
                 format!("m, l LEFT JOIN r ON {key} WHERE m.id = l.id"),
+                // Here `r` is the first table with that name, and `o.r.j` is only in the other.
+                format!("l JOIN r ON r.id < 20 JOIN o.r ON o.r.j = l.id WHERE {key}"),
+                format!("l LEFT JOIN r ON {key} JOIN o.r ON o.r.j = l.id WHERE r.x < 5"),
+                format!("l, r, o.r WHERE {key} AND o.r.j = l.id"),
+                format!("r, o.r, l WHERE {key} AND o.r.j = l.id"),
             ] {
                 let sql = |ctid: &str| {
                     format!(
@@ -574,6 +583,37 @@ fn large_joins_equal_those_that_read_all_rows() {
     run(&mut s, "ROLLBACK");
     let begin = "BEGIN ISOLATION LEVEL SERIALIZABLE";
     check(&mut s, &format!("{begin}; {changes}"));
+}
+
+/// A condition on a table does not leave out rows of another one that has the same name in another
+/// schema.
+#[test]
+fn tables_with_the_same_name_in_two_schemas() {
+    let mut s = session();
+    run(
+        &mut s,
+        "CREATE SCHEMA x; CREATE SCHEMA y;
+         CREATE TABLE l (k INT, j INT, v INT);
+         CREATE TABLE x.r (k INT, v INT); CREATE TABLE y.r (j INT, v INT);
+         INSERT INTO l VALUES (1, 1, 1); INSERT INTO x.r VALUES (1, 1);
+         INSERT INTO y.r SELECT i, 1000 + i FROM generate_series(1, 100) i;",
+    );
+    for index in ["", "CREATE INDEX y_v ON y.r (v); CREATE INDEX l_v ON l (v)"] {
+        run(&mut s, index);
+        for from in [
+            "l JOIN x.r ON x.r.k = l.k JOIN y.r ON y.r.j = l.j WHERE x.r.v = l.v",
+            "l JOIN x.r ON x.r.k = l.k JOIN y.r ON y.r.j = l.j WHERE l.v = x.r.v AND x.r.v = 1",
+            "l JOIN x.r ON x.r.k = l.k LEFT JOIN y.r ON y.r.j = l.j WHERE x.r.v = l.v",
+            "l LEFT JOIN x.r ON x.r.k = l.k JOIN y.r ON y.r.j = l.j WHERE x.r.v = 1",
+            "l LEFT JOIN x.r ON x.r.k = l.k JOIN y.r ON y.r.j = l.j WHERE y.r.v = 1001",
+            "l, x.r, y.r WHERE x.r.k = l.k AND y.r.j = l.j AND x.r.v = l.v",
+            "x.r, l, y.r WHERE x.r.k = l.k AND y.r.j = l.j AND x.r.v = l.v",
+            "x.r, y.r, l WHERE x.r.k = l.k AND y.r.j = l.j AND x.r.v = l.v",
+        ] {
+            let sql = format!("SELECT count(*), count(y.r.j) FROM {from}");
+            assert_eq!(q(&mut s, &sql), "1|1", "{sql} {index}");
+        }
+    }
 }
 
 /// Like a row that `WHERE` leaves out before a join, a row without a match causes no errors. One
