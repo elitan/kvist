@@ -249,7 +249,8 @@ fn a_power_cut_at_any_point_of_an_online_checkpoint_loses_nothing() {
     }
 }
 
-/// A long recovery ends with a checkpoint, so that the next one is short.
+/// A long recovery ends with a checkpoint, so that the next one is short. "Long" is a tenth of what
+/// makes a commit ask for one.
 #[test]
 fn a_power_cut_at_any_point_of_a_recovery_loses_nothing() {
     let disks = Disks::new();
@@ -282,7 +283,7 @@ fn a_power_cut_at_any_point_of_a_recovery_loses_nothing() {
             let rng = &mut StdRng::seed_from_u64(cuts as u64 * 31 + seed);
             let ctx = format!("cut_after={cuts} seed={seed}");
             disks.left.store(cuts, Ordering::SeqCst);
-            let store = disks.try_open(1 << 20, 100);
+            let store = disks.try_open(1 << 20, 1_000);
             done = store.is_ok();
             if let Ok(store) = &store {
                 assert_eq!(store.stats().wal_bytes, 0, "{ctx}");
@@ -307,21 +308,49 @@ fn a_power_cut_at_any_point_of_a_recovery_loses_nothing() {
     assert!(cuts > 8, "{cuts}");
 }
 
-/// Small commits need a checkpoint long before the WAL is big.
+/// The highest rowid is only known from the WAL. The checkpoint after a recovery empties that.
+#[test]
+fn a_recovery_with_a_checkpoint_never_repeats_a_rowid() {
+    let disks = Disks::new();
+    let store = disks.open(0);
+    let rowid = store.next_implicit_rowid() + (1 << 40);
+    let mut key = vec![2, 0, 0, 0, 1, 2];
+    key.extend((rowid ^ (1 << 63)).to_be_bytes());
+    store.put("main", key, "x").unwrap();
+    for i in 0..60u32 {
+        store.put("main", "n", i.to_le_bytes()).unwrap();
+    }
+    drop(store);
+    for _ in 0..3 {
+        drop(disks.try_open(1 << 20, 1_000).unwrap());
+        disks.crash(&mut StdRng::seed_from_u64(1));
+    }
+    let store = disks.open(0);
+    assert_eq!(store.stats().wal_bytes, 0);
+    assert!(store.next_implicit_rowid() > rowid);
+}
+
+/// Small commits need a checkpoint long before the WAL is big, also when a vacuum made pages free.
 #[test]
 fn recovery_never_has_much_to_do() {
-    let disks = Disks::new();
-    let store = disks.try_open(1 << 30, 500).unwrap();
-    let (mut longest, mut generation, mut start) = (0, 0, 0);
-    for i in 0..2_000u32 {
-        store.put("main", i.to_be_bytes(), "x").unwrap();
-        let stats = store.stats();
-        if stats.checkpoint_generation != generation {
-            (generation, start) = (stats.checkpoint_generation, stats.wal_lsn);
+    for vacuum in [false, true] {
+        let disks = Disks::new();
+        let store = disks.try_open(1 << 30, 500).unwrap();
+        let (mut longest, mut generation, mut start) = (0, 0, 0);
+        for i in 0..2_000u32 {
+            store.put("main", i.to_be_bytes(), "x").unwrap();
+            if vacuum && i % 700 == 699 {
+                disks.clock.advance(10);
+                assert!(store.vacuum().unwrap().pages_freed > 500);
+            }
+            let stats = store.stats();
+            if stats.checkpoint_generation != generation {
+                (generation, start) = (stats.checkpoint_generation, stats.wal_lsn);
+            }
+            longest = longest.max(stats.wal_lsn - start);
         }
-        longest = longest.max(stats.wal_lsn - start);
+        assert!((50..250).contains(&longest), "vacuum={vacuum}: {longest}");
     }
-    assert!((50..500).contains(&longest), "{longest}");
 }
 
 /// Each checkpoint writes the whole history. Many of them must not make the file bigger, but a

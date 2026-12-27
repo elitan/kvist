@@ -329,6 +329,8 @@ struct WriteState {
     freed_meta: Vec<PageId>,
     /// [`Self::pages_in_use`] after the last checkpoint.
     pages_in_use_before: u64,
+    /// This many [`Self::replay_steps`] call for a checkpoint.
+    max_replay_steps: u64,
     /// How long the last checkpoint took, without the pages that have to be written anyway.
     checkpoint_cost: Duration,
 }
@@ -357,7 +359,7 @@ impl WriteState {
             Need::Overdue
         } else if wal_bytes >= limit {
             Need::Now
-        } else if self.replay_steps() >= config.max_replay_steps {
+        } else if self.replay_steps() >= self.max_replay_steps {
             Need::Soon
         } else {
             Need::None
@@ -1283,6 +1285,7 @@ impl StoreCore {
         // 4. Start the WAL over now that all records up to `wal_checkpoint_lsn` are durable in data file.
         self.flusher.reset(&mut ws.wal)?;
         ws.pages_in_use_before = ws.pages_in_use();
+        ws.max_replay_steps = self.config.max_replay_steps;
         ws.checkpoint_cost = start.elapsed();
         Ok(())
     }
@@ -2402,6 +2405,7 @@ impl KvistStore {
             old_meta: Vec::new(),
             freed_meta: Vec::new(),
             pages_in_use_before: 0,
+            max_replay_steps: config.max_replay_steps,
             checkpoint_cost: Duration::ZERO,
         };
         ws.pages_in_use_before = ws.pages_in_use();
@@ -2545,14 +2549,13 @@ impl KvistStore {
         // before the rowids are known: the next recovery can't learn them from an empty WAL.
         if !read_only {
             let need = {
-                let ws = shared.write_state.lock();
-                let is_long = ws.replay_steps() >= shared.config.max_replay_steps / 10;
-                let need = ws.checkpoint_need(&shared.config);
-                if is_long && shared.config.auto_checkpoint_wal_bytes > 0 {
-                    need.max(Need::Soon)
-                } else {
-                    need
+                let mut ws = shared.write_state.lock();
+                let long = shared.config.max_replay_steps / 10;
+                if ws.replay_steps() >= long {
+                    // Until the next checkpoint.
+                    ws.max_replay_steps = long;
                 }
+                ws.checkpoint_need(&shared.config)
             };
             shared.maybe_auto_checkpoint(need)?;
         }
