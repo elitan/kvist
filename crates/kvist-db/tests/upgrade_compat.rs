@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use kvist_db::{KvistDb, KvistDbManager, LocalObjectStore, StoreConfig};
 use kvist_sql::Session;
-use kvist_sql::catalog::encode_row_key;
+use kvist_sql::catalog::{encode_row_key, index_prefix};
 use kvist_sql::numeric::PgNumeric;
 use kvist_sql::types::{Value, encode_row};
 use kvist_store::{KvistStore, PAGE_SIZE, SimClock, SimIo, WriteBatch};
@@ -1793,6 +1793,44 @@ fn lookups_find_the_keys_of_all_versions() {
     );
 }
 
+/// Changed and deleted rows leave no index entries behind, whichever key they had.
+#[test]
+fn old_index_entries_go_away_with_their_rows() {
+    for (n, w) in [("Numeric", "Interval"), ("Float8", "Text")] {
+        let (_dir, db) = tables_with_both_kinds_of_keys();
+        // Rows with old keys and new ones get entries of today.
+        let index = "CREATE INDEX uni_some ON uni (g) WHERE n > 3; CREATE INDEX uni_n ON uni (n)";
+        set_key_types(&db, n, w);
+        assert_eq!(on(&db, "main", index), "");
+        let entries = || {
+            let view = db.store().read_branch("main").unwrap();
+            let mut found = BTreeMap::new();
+            for (_, raw) in view.scan_prefix(TABLES).unwrap() {
+                let table: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                let id = table["id"].as_u64().unwrap() as u32;
+                let start = &index_prefix(id, 0)[..5];
+                let count = view.scan_prefix(start).unwrap().len();
+                found.insert(table["name"].as_str().unwrap().to_string(), count);
+            }
+            found
+        };
+        let run = |sql: &str| assert_eq!(on(&db, "main", sql), "", "{sql}");
+        let count = |sql: &str| on(&db, "main", sql).parse::<usize>().unwrap();
+        for change in [
+            "UPDATE plain SET g = 1 - g; UPDATE uni SET id = -id WHERE id % 2 = 0",
+            "UPDATE plain SET n = n + 100 WHERE id % 2 = 0; UPDATE uni SET n = -n WHERE id % 3 = 0",
+            "DELETE FROM plain WHERE id % 3 = 0; DELETE FROM uni WHERE id % 5 = 0",
+            "DELETE FROM plain; DELETE FROM uni",
+        ] {
+            run(change);
+            let found = entries();
+            assert_eq!(found["plain"], 4 * count("SELECT count(*) FROM plain"));
+            let some = count("SELECT count(*) FROM uni WHERE n > 3");
+            assert_eq!(found["uni"], 4 * count("SELECT count(*) FROM uni") + some);
+        }
+    }
+}
+
 /// Older versions had another key for `-0`, and for a NaN with a sign. They left the entry of `-0`
 /// in an index when the row got another value.
 #[test]
@@ -1892,4 +1930,107 @@ fn lookups_find_old_keys_of_zero_and_nan() {
             assert!(is_right, "{begin}{sql}: {found:?}, not {want:?}");
         }
     }
+}
+
+/// Old floats in a `NUMERIC` column are the numbers that they show, not all that round to them.
+#[test]
+fn old_numbers_are_only_equal_to_themselves() {
+    const OLD: &str = "9007199254740992";
+    const NEW: &str = "9007199254740993";
+    let dir = tempfile::tempdir().unwrap();
+    let db = KvistDb::open(dir.path()).unwrap();
+    let run = |sql: &str| assert_eq!(on(&db, "main", sql), "", "{sql}");
+    run(&format!(
+        "CREATE TABLE one (n FLOAT8 PRIMARY KEY, v INT);
+         CREATE TABLE uni (id INT PRIMARY KEY, n FLOAT8 UNIQUE);
+         CREATE TABLE plain (id INT PRIMARY KEY, n FLOAT8);
+         CREATE TABLE refs (id INT PRIMARY KEY, n FLOAT8 REFERENCES one);
+         INSERT INTO one VALUES ({OLD}, 1), (0.1, 3); INSERT INTO uni VALUES (1, {OLD}), (3, 0.1);
+         INSERT INTO plain VALUES (1, {OLD}), (3, 0.1)"
+    ));
+    set_key_types(&db, "Numeric", "Interval");
+    let mut wrong = Vec::new();
+    let mut compare = |sql: &str, want: &str| {
+        let found = on(&db, "main", sql);
+        let is_right = match want {
+            "foreign key" => found.contains("violates foreign key"),
+            "duplicate" => found.contains("duplicate key"),
+            want => found == want,
+        };
+        if !is_right {
+            wrong.push(format!("{sql}: {found:?}, not {want:?}"));
+        }
+    };
+    for (table, id) in [("one", "v"), ("uni", "id"), ("plain", "id")] {
+        let columns = if table == "one" { "(v, n)" } else { "(id, n)" };
+        if table != "plain" {
+            let insert = |n: &str| format!("BEGIN; INSERT INTO {table} {columns} VALUES (9, {n})");
+            compare(&insert(OLD), "duplicate");
+            compare(&insert("0.1"), "duplicate");
+            compare(&insert(NEW), "");
+            for action in ["NOTHING", &format!("UPDATE SET {id} = 99")] {
+                let sql = format!("{} ON CONFLICT (n) DO {action} RETURNING {id}", insert(NEW));
+                compare(&sql, "9");
+            }
+        }
+        let both = format!("BEGIN; INSERT INTO {table} {columns} VALUES (2, {NEW});");
+        for (n, row) in [(OLD, "1"), (NEW, "2"), ("0.1", "3")] {
+            for condition in [
+                format!("n = {n}"),
+                format!("n IN ({n}, 5)"),
+                format!("n >= {n} AND n <= {n}"),
+                format!("CASE WHEN n = {n} THEN true ELSE false END"),
+            ] {
+                compare(
+                    &format!("{both} SELECT {id} FROM {table} WHERE {condition}"),
+                    row,
+                );
+                for change in [
+                    format!("DELETE FROM {table}"),
+                    format!("UPDATE {table} SET {id} = {id}"),
+                ] {
+                    let sql = format!("{both} {change} WHERE {condition} RETURNING {id}");
+                    compare(&sql, row);
+                }
+                compare(
+                    &format!(
+                        "{both} SELECT b.id FROM {table} a JOIN plain b ON b.n = a.n WHERE {}",
+                        condition.replace("n ", "a.n ")
+                    ),
+                    if row == "2" && table != "plain" {
+                        ""
+                    } else {
+                        row
+                    },
+                );
+            }
+        }
+        compare(
+            &format!("{both} SELECT count(*) FROM (SELECT n FROM {table} GROUP BY n) x"),
+            "3",
+        );
+    }
+    compare(&format!("BEGIN; INSERT INTO refs VALUES (1, {OLD})"), "");
+    compare(
+        &format!("BEGIN; INSERT INTO refs VALUES (1, {NEW})"),
+        "foreign key",
+    );
+    let both = format!("BEGIN; INSERT INTO one VALUES ({NEW}, 2); INSERT INTO refs VALUES (1,");
+    for (child, parent, want) in [
+        (OLD, "1", "foreign key"),
+        (OLD, "2", ""),
+        (NEW, "1", ""),
+        (NEW, "2", "foreign key"),
+    ] {
+        compare(
+            &format!("{both} {child}); DELETE FROM one WHERE v = {parent}"),
+            want,
+        );
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }

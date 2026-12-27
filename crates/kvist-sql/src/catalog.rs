@@ -16,6 +16,7 @@ use crate::eval::pg_quote_ident;
 use crate::executor::{enum_call_argument, for_each_child};
 use crate::geo::GeometryTypeConstraint;
 use crate::multimodal::VectorMetric;
+use crate::numeric::PgNumeric;
 use crate::parser::optional_rows::marked;
 use crate::pg_catalog::{VECTOR_ARRAY_OID, VECTOR_OID, enum_array_type_oid, enum_type_oid};
 use crate::plpgsql::{TriggerLevel, TriggerTime};
@@ -1798,6 +1799,8 @@ pub(crate) struct RowDecoder {
     columns: usize,
     /// Older versions stored `timestamp` as `timestamptz`.
     timestamps: Vec<usize>,
+    /// The first version stored `numeric` as `float8`.
+    numbers: Vec<usize>,
     /// Columns with rows as values, whose types are not stored with them.
     composites: Vec<(usize, DataType)>,
 }
@@ -1817,11 +1820,21 @@ impl RowDecoder {
                 .filter(|(_, t)| is_timestamp(t))
                 .map(|(i, _)| i)
                 .collect(),
+            numbers: types()
+                .filter(|(_, t)| **t == DataType::Numeric)
+                .map(|(i, _)| i)
+                .collect(),
             composites: types()
                 .filter(|(_, t)| t.composite().is_some())
                 .map(|(i, t)| (i, t.clone()))
                 .collect(),
         }
+    }
+
+    /// Leaves floats in `numeric` columns as they are. Keys of the first version are for those.
+    pub fn with_old_numbers(mut self) -> Self {
+        self.numbers.clear();
+        self
     }
 
     pub fn decode(&self, raw: &[u8]) -> SqlResult<Vec<Value>> {
@@ -1909,6 +1922,9 @@ impl RowDecoder {
         if self.timestamps.contains(&column) {
             drop_time_zone(&mut value);
         }
+        if self.numbers.contains(&column) {
+            to_numeric(&mut value);
+        }
         if let Some((_, ty)) = self.composites.iter().find(|(c, _)| *c == column) {
             restore_type(&mut value, ty);
         }
@@ -1919,9 +1935,21 @@ impl RowDecoder {
         for &c in &self.timestamps {
             drop_time_zone(&mut row[c]);
         }
+        for &c in &self.numbers {
+            to_numeric(&mut row[c]);
+        }
         for (c, ty) in &self.composites {
             restore_type(&mut row[*c], ty);
         }
+    }
+}
+
+#[inline]
+fn to_numeric(value: &mut Value) {
+    if let Value::Float64(f) = value
+        && let Ok(n) = PgNumeric::from_f64(*f)
+    {
+        *value = Value::Numeric(n);
     }
 }
 

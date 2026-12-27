@@ -11,7 +11,6 @@ use crate::ast::{ForeignKeyAction, IndexMethod};
 use crate::catalog::*;
 use crate::commit::{ChildRef, Effects};
 use crate::error::{SqlError, SqlResult, describe_key};
-use crate::interrupt::Interrupt;
 use crate::old_keys::{is_other_type, odd_keys};
 use crate::types::Value;
 

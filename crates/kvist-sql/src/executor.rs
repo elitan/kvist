@@ -10601,6 +10601,43 @@ fn delete_row_from_index(
     Ok(())
 }
 
+/// The first version stored `NUMERIC` as floats, also in the keys of B-Tree indexes. Rows are read
+/// with real numbers, so these keys have to be made from what is stored.
+fn delete_keys_of_old_numbers(
+    session: &Session,
+    view: &dyn KvView,
+    wb: &mut WriteBatch,
+    schema: &TableSchema,
+    row_key: &[u8],
+) -> SqlResult<()> {
+    let is_number = |c: usize| schema.columns[c].data_type == DataType::Numeric;
+    let mut indexes = (schema.indexes.iter())
+        .filter(|i| {
+            let has_expr = i.is_expression_index() || i.where_clause.is_some();
+            i.method == IndexMethod::BTree
+                && (has_expr || i.columns.iter().any(|&c| is_number(c)))
+                && !idx_has_user_call(i)
+        })
+        .peekable();
+    if indexes.peek().is_none() || !(0..schema.columns.len()).any(is_number) {
+        return Ok(());
+    }
+    let Some(raw) = view.kv_get(row_key)? else {
+        return Ok(());
+    };
+    let row = RowDecoder::new(schema).with_old_numbers().decode(&raw)?;
+    if !(row.iter().enumerate()).any(|(c, v)| is_number(c) && matches!(v, Value::Float64(_))) {
+        return Ok(());
+    }
+    for idx in indexes {
+        if index_matches_where(session, schema, idx, &row)? {
+            let values = eval_index_values(session, schema, idx, &row)?;
+            wb.delete(encode_index_key(schema.id, idx.id, &values, row_key));
+        }
+    }
+    Ok(())
+}
+
 fn delete_all_indexes(
     session: &Session,
     view: &dyn KvView,
@@ -10609,6 +10646,7 @@ fn delete_all_indexes(
     row_key: &[u8],
     old_row: &[Value],
 ) -> SqlResult<()> {
+    delete_keys_of_old_numbers(session, view, wb, schema, row_key)?;
     for idx in &schema.indexes {
         let has_udf = idx_has_user_call(idx);
         match index_matches_where(session, schema, idx, old_row) {
