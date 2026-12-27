@@ -459,9 +459,11 @@ fn random_comma_joins_equal_the_plain_nested_loop() {
             run(&mut s, "BEGIN");
         }
         for _ in 0..25 {
-            let from = "SELECT * FROM a, b, c, (SELECT * FROM c WHERE id < 3) d";
+            let mut from = "SELECT * FROM a, b, c, (SELECT * FROM c WHERE id < 3) d".to_string();
             let mut tail = "";
             if rng.below(3) == 0 {
+                // After a comma, `ON` would not see `b` and `c`.
+                from = from.replace(", ", " CROSS JOIN ");
                 tail = " LEFT JOIN a e ON e.i4 = c.i4 AND e.id = b.id";
             }
             let n = 2 + rng.below(4);
@@ -1143,4 +1145,57 @@ fn a_join_on_expressions_can_be_cancelled() {
         let sql = format!("SELECT count(*) FROM l JOIN r ON {on}");
         assert_eq!(code(&mut s, &sql), "57014", "{sql}");
     }
+}
+
+/// `ON` only sees the tables of its join up to there. Other names in it are those of the query around
+/// it, or an error.
+#[test]
+fn on_does_not_see_other_tables() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT PRIMARY KEY, x INT); CREATE TABLE b (id INT PRIMARY KEY, y INT);
+         CREATE TABLE c (id INT PRIMARY KEY, z INT); CREATE TABLE names (id INT, relname TEXT);
+         INSERT INTO a VALUES (1, 1), (2, 2), (3, 3); INSERT INTO b VALUES (1, 1), (2, 2);
+         INSERT INTO c VALUES (1, 1), (2, 2), (3, 3); INSERT INTO names VALUES (1, 'a'), (2, 'b')",
+    );
+    // As in PostgreSQL 18.
+    for (outer, from, want) in [
+        // Tables before a comma
+        ("a", "a, b JOIN c ON c.id = b.id AND a.x = 2 WHERE a.id = 1", "1|0;2|2;3|0"),
+        ("a", "a, b JOIN c ON c.id = a.x WHERE a.id = 1", "1|2;2|2;3|2"),
+        ("a", "a, b LEFT JOIN c ON c.id = b.id AND a.x = 2 WHERE a.id = 1 AND c.id = 1", "1|0;2|1;3|0"),
+        ("a", "c JOIN a ON a.id = c.id, b JOIN c d ON d.id = b.id AND a.x = 2 WHERE a.id = 1", "1|0;2|2;3|0"),
+        ("a", "a, b JOIN c ON c.id = b.id WHERE a.x = 2", "1|2;2|2;3|2"),
+        // Tables of the catalog that come later
+        ("names o", "b JOIN c ON c.id = b.id AND o.relname = 'a' JOIN pg_class o ON o.relname = 'b'", "1|2;2|0"),
+        ("names o", "b JOIN c ON c.id = b.id AND relname = 'a' JOIN pg_class o ON o.relname = 'b'", "1|2;2|0"),
+        (
+            "names o",
+            "pg_namespace n JOIN pg_namespace m ON m.oid = n.oid AND n.nspname = 'public' AND relname = 'a'
+             JOIN pg_class o ON o.relname = 'b'",
+            "1|1;2|0",
+        ),
+        (
+            "names o",
+            "pg_namespace n LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = o.relname
+             JOIN pg_class o ON o.relname = 'c' WHERE c.relname IS NOT NULL",
+            "1|1;2|1",
+        ),
+    ] {
+        let id = outer.split(' ').next_back().unwrap();
+        let sql = format!("SELECT {id}.id, (SELECT count(*) FROM {from}) FROM {outer} ORDER BY 1");
+        assert_eq!(q(&mut s, &sql), want, "{sql}");
+    }
+    let on_first = "JOIN c ON c.id = b.id AND a.x = 2";
+    assert_eq!(
+        code(&mut s, &format!("SELECT 1 FROM a, b {on_first}")),
+        "42P01"
+    );
+    let crossed = format!("SELECT c.id FROM a CROSS JOIN b {on_first} ORDER BY 1");
+    assert_eq!(q(&mut s, &crossed), "1;2");
+    // Views of older versions keep `a, b JOIN c` like this.
+    store_views(&st, &[("old", &crossed)]);
+    assert_eq!(q(&mut sess(&st), "SELECT count(*) FROM old"), "2");
 }

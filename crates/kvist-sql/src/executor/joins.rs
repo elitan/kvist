@@ -201,6 +201,17 @@ pub(super) struct EarlyWhere<'a> {
     pub budget: Option<&'a ReadBudget>,
 }
 
+/// Does the condition `on` of the join with the table at `place` name one that comes later? `ON` does not
+/// see that one, so it means a table of an enclosing query.
+pub(super) fn names_later_table(on: &Expr, sel: &SelectStmt, place: usize) -> bool {
+    let mut found = false;
+    for_each_column(on, &mut |table, _| {
+        let mut later = sel.joins[place..].iter();
+        found |= table.is_some_and(|t| later.any(|j| may_be_named(&j.right, t)));
+    });
+    found
+}
+
 /// The conditions in `ON` that need only one table, like `a.x = 1` in
 /// `a JOIN b ON b.id = a.id AND a.x = 1`. They hold for every row of the result, like `WHERE`.
 ///
