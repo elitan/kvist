@@ -1,9 +1,9 @@
-//! `CALL` and `LOCK TABLE`.
+//! `CALL`, `DO`, and `LOCK TABLE`.
 
 use kvist_store::TableLockMode;
 
 use super::*;
-use crate::ast::{CallStmt, LockTablesStmt};
+use crate::ast::{CallStmt, DoStmt, LockTablesStmt};
 
 impl Parser {
     /// What follows `CALL`.
@@ -20,6 +20,28 @@ impl Parser {
             } if order_by.is_empty() => Ok(Statement::Call(CallStmt { name, args })),
             _ => Err(SqlError::syntax("expected a procedure after CALL")),
         }
+    }
+
+    /// What follows `DO`: `[LANGUAGE lang_name] code` in either order.
+    pub(super) fn parse_do(&mut self) -> SqlResult<Statement> {
+        let mut language: Option<String> = None;
+        let mut body: Option<String> = None;
+        while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
+            if self.eat_kw("LANGUAGE") {
+                let given = self.parse_string_or_ident()?;
+                set_once(&mut language, given)?;
+            } else if matches!(self.peek(), Token::StringLit(_)) {
+                let text = self.parse_string_lit()?;
+                set_once(&mut body, text)?;
+            } else {
+                return Err(SqlError::syntax(format!(
+                    "unexpected {:?} in DO statement",
+                    self.peek()
+                )));
+            }
+        }
+        let body = body.ok_or_else(|| SqlError::syntax("no inline code specified"))?;
+        Ok(Statement::Do(DoStmt { language, body }))
     }
 
     /// What follows `LOCK`.

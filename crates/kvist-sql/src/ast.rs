@@ -156,6 +156,7 @@ pub enum Statement {
     },
     CreateFunction(Box<CreateFunctionStmt>),
     Call(CallStmt),
+    Do(DoStmt),
     LockTables(LockTablesStmt),
     CreateTrigger(Box<CreateTriggerStmt>),
     DropTrigger {
@@ -232,6 +233,13 @@ pub struct CallStmt {
     pub name: String,
     /// Those for `OUT` arguments as well.
     pub args: Vec<Expr>,
+}
+
+/// `DO [LANGUAGE lang] code`
+#[derive(Debug, Clone)]
+pub struct DoStmt {
+    pub language: Option<String>,
+    pub body: String,
 }
 
 /// `LOCK [TABLE] a, b [IN mode MODE] [NOWAIT]`
@@ -776,10 +784,14 @@ pub enum TableConstraint {
         on_delete_columns: Vec<String>,
         #[serde(default)]
         on_update: ForeignKeyAction,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        not_valid: bool,
     },
     Check {
         name: Option<String>,
         expr: Expr,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        not_valid: bool,
     },
 }
 
@@ -851,6 +863,11 @@ pub enum AlterTableAction {
         name: String,
         if_exists: bool,
         cascade: bool,
+    },
+    ValidateConstraint(String),
+    RenameConstraint {
+        old: String,
+        new: String,
     },
 }
 

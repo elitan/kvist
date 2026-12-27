@@ -280,6 +280,7 @@ impl Session {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
             check_names: Vec::new(),
+            check_validated: Vec::new(),
             indexes: Vec::new(),
             triggers: view.triggers,
             has_offsets: view.has_offsets,

@@ -47,6 +47,18 @@ pub fn default_public_schema() -> String {
     "public".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+fn all_true(v: &[bool]) -> bool {
+    v.iter().all(|&b| b)
+}
+
 pub fn is_default_database(db: &str) -> bool {
     let lower = db.to_ascii_lowercase();
     lower.is_empty() || lower == "postgres" || lower == "template1"
@@ -278,6 +290,10 @@ pub struct TableSchema {
     pub check_constraints: Vec<Expr>,
     #[serde(default)]
     pub check_names: Vec<String>,
+    /// Parallel to `check_constraints`: whether each check constraint has been validated.
+    /// Omitted when all are `true`; older catalogs without this field default to `true`.
+    #[serde(default, skip_serializing_if = "all_true")]
+    pub check_validated: Vec<bool>,
     pub indexes: Vec<IndexSchema>,
     /// Sorted by name, which is the order they fire in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -325,6 +341,8 @@ pub struct ForeignKeyConstraint {
     pub on_delete_columns: Vec<usize>,
     #[serde(default)]
     pub on_update: ForeignKeyAction,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub validated: bool,
 }
 
 impl ForeignKeyConstraint {
@@ -813,8 +831,9 @@ impl TableSchema {
             unique_names: parts.unique.iter().map(|u| u.name.clone()).collect(),
             unique_constraints: parts.unique.into_iter().map(|u| u.columns).collect(),
             foreign_keys: parts.foreign_keys,
-            check_names: parts.checks.iter().map(|(n, _)| n.clone()).collect(),
-            check_constraints: parts.checks.into_iter().map(|(_, e)| e).collect(),
+            check_names: parts.checks.iter().map(|c| c.name.clone()).collect(),
+            check_validated: parts.checks.iter().map(|c| c.validated).collect(),
+            check_constraints: parts.checks.into_iter().map(|c| c.expr).collect(),
             indexes,
             triggers: Vec::new(),
             has_offsets: true,
@@ -853,6 +872,8 @@ impl TableSchema {
         self.check_names = (0..self.check_constraints.len())
             .map(|i| self.check_constraint_name(i))
             .collect();
+        self.check_validated
+            .resize(self.check_constraints.len(), true);
     }
 
     pub(crate) fn constraint_names(&self) -> Vec<String> {
@@ -902,6 +923,10 @@ impl TableSchema {
             .get(idx)
             .cloned()
             .unwrap_or_else(|| format!("{}_check{}", self.name, idx + 1))
+    }
+
+    pub fn check_is_validated(&self, idx: usize) -> bool {
+        self.check_validated.get(idx).copied().unwrap_or(true)
     }
 }
 
@@ -969,6 +994,13 @@ pub(crate) struct NewUnique {
     pub initially_deferred: bool,
 }
 
+/// A check constraint to add to a table.
+pub(crate) struct NewCheck {
+    pub name: String,
+    pub expr: Expr,
+    pub validated: bool,
+}
+
 /// Constraints to add to a table, with columns given by position. All of them get a name.
 #[derive(Default)]
 pub(crate) struct NewConstraints {
@@ -977,7 +1009,7 @@ pub(crate) struct NewConstraints {
     taken: Vec<String>,
     pub unique: Vec<NewUnique>,
     pub foreign_keys: Vec<ForeignKeyConstraint>,
-    pub checks: Vec<(String, Expr)>,
+    pub checks: Vec<NewCheck>,
 }
 
 impl NewConstraints {
@@ -1042,11 +1074,16 @@ impl NewConstraints {
                 on_delete: fk.on_delete,
                 on_delete_columns: Vec::new(),
                 on_update: fk.on_update,
+                validated: true,
             });
         }
         if let Some(check) = &col.check_expr {
             let name = self.name(None, &format!("{}_check", col.name))?;
-            self.checks.push((name, check.clone()));
+            self.checks.push(NewCheck {
+                name,
+                expr: check.clone(),
+                validated: true,
+            });
         }
         Ok(())
     }
@@ -1090,6 +1127,7 @@ impl NewConstraints {
                 on_delete,
                 on_delete_columns,
                 on_update,
+                not_valid,
             } => {
                 let name = self.name(name, &format!("{}_fkey", cols.join("_")))?;
                 let positions = |names| {
@@ -1126,9 +1164,14 @@ impl NewConstraints {
                     on_delete,
                     on_delete_columns: set_on_delete,
                     on_update,
+                    validated: !not_valid,
                 });
             }
-            TableConstraint::Check { name, expr } => {
+            TableConstraint::Check {
+                name,
+                expr,
+                not_valid,
+            } => {
                 let mut used = BTreeSet::new();
                 collect_column_names(&expr, &mut used);
                 // Named after the column, if there is only one.
@@ -1137,7 +1180,11 @@ impl NewConstraints {
                     _ => "check".to_string(),
                 };
                 let name = self.name(name, &suffix)?;
-                self.checks.push((name, expr));
+                self.checks.push(NewCheck {
+                    name,
+                    expr,
+                    validated: !not_valid,
+                });
             }
         }
         Ok(())
