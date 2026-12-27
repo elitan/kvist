@@ -27,7 +27,7 @@ use crate::eval::{OuterRow, RowEnv, WasRead, count_volatile_call, eval_expr, pin
 use crate::foreign_keys::{ParentChange, check_references};
 use crate::interrupt::{ClientWait, Interrupt, Locker, parse_duration_ms};
 use crate::key_filter::{KeyFilter, KeyProbe};
-use crate::key_lookup::{FEW_LOOKUPS, FEW_PENDING_WRITES, estimate_cost, rough_size};
+use crate::key_lookup::{FEW_LOOKUPS, FEW_PENDING_WRITES, estimate_cost, is_rounded, rough_size};
 use crate::multimodal::{
     HnswSearch, VectorMetric, add_fts_changes, fts_bm25_search, fts_delete_doc, fts_docs_of_totals,
     fts_index_prefix, fts_insert_doc, gin_delete_doc, gin_delete_lexemes, gin_entry_row_key,
@@ -4517,6 +4517,9 @@ impl Session {
             assign_cols.push((cidx, expr));
         }
 
+        if is_rounded(&pk_raw, &pk_col.data_type) {
+            return Ok(None);
+        }
         let (pk_val, true) = key_bound(pk_raw, &pk_col.data_type)? else {
             return Ok(None);
         };
@@ -5191,6 +5194,9 @@ impl Session {
             }
         }
 
+        if is_rounded(&pk_raw, &pk_col.data_type) {
+            return Ok(None);
+        }
         let (pk_val, true) = key_bound(pk_raw, &pk_col.data_type)? else {
             return Ok(None);
         };
@@ -10458,25 +10464,30 @@ pub(crate) fn index_range(
     };
     let dt = &schema.columns[cidx].data_type;
     // Encoded bound and whether entries equal to it may match.
-    let bound = |b: &BoundExpr| -> SqlResult<Option<(Vec<u8>, bool)>> {
+    let bound = |b: &BoundExpr, next: fn(f64) -> f64| -> SqlResult<Option<(Vec<u8>, bool)>> {
         let (e, inclusive) = match b {
             BoundExpr::Unbounded => return Ok(None),
             BoundExpr::Inclusive(e) => (e, true),
             BoundExpr::Exclusive(e) => (e, false),
         };
-        let (v, exact) = key_bound(eval_expr(e, env)?, dt)?;
+        let v = match eval_expr(e, env)? {
+            // What rounds to this float lies between the two next to it.
+            v @ Value::Float64(f) if inclusive && is_rounded(&v, dt) => Value::Float64(next(f)),
+            v => v,
+        };
+        let (v, exact) = key_bound(v, dt)?;
         let mut k = pref.clone();
         encode_sort_key(&[v], &mut k);
         // `x < 1.5` must include 1. The WHERE clause is checked again later, so a bound
         // that is slightly too wide is fine.
         Ok(Some((k, inclusive || !exact)))
     };
-    let start_key = match bound(low)? {
+    let start_key = match bound(low, f64::next_down)? {
         None => Some(pref.clone()),
         Some((k, true)) => Some(k),
         Some((k, false)) => next_prefix(&k),
     };
-    let end_key = match bound(high)? {
+    let end_key = match bound(high, f64::next_up)? {
         None => next_prefix(&pref),
         Some((k, true)) => next_prefix(&k),
         Some((k, false)) => Some(k),
