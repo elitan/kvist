@@ -8128,6 +8128,11 @@ impl Session {
         if was_full_scan && self.is_tracking_reads() {
             self.record_full_table_scan(&tbl.name);
         }
+        // Hardly any query uses it, and it would be a text for each row.
+        if !self.needs_ctid.get() {
+            let rows = scanned.into_iter().map(|(_, r)| r).collect();
+            return Ok((names, types, rows));
+        }
         names.push((Some(qual.to_string()), "ctid".into()));
         types.push(DataType::Text);
         let rows = scanned
