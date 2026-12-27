@@ -127,7 +127,8 @@ impl Session {
         is_better().or_else(|e| self.if_retry_may_help(e).map(|()| false))
     }
 
-    fn fill_in(
+    /// Put the values of subqueries into `condition`. `found` tells if there is one.
+    pub(super) fn fill_in(
         &self,
         condition: &mut Expr,
         target: Target<'_>,

@@ -175,6 +175,10 @@ fn known_values_find_what_a_scan_finds() {
                 let own = ["b = 3", "v = 0", "a > 20", "b IN (1, 2)", "x IS NOT NULL"];
                 conditions.insert(0, rng.pick(&own).into());
             }
+            // A page then tries its first rows with the value and checks this for them.
+            if rng.below(4) == 0 {
+                conditions.push("EXISTS (SELECT 1 FROM s WHERE s.k % 6 = t.b)".into());
+            }
             let wc = conditions.join(" AND ");
             let order = COLUMNS[rng.below(9) as usize];
             let end = match rng.below(3) {
@@ -798,6 +802,7 @@ fn explain_shows_the_index() {
             "IndexRangeScan on orders using orders_at",
         ),
         ("id = 5 AND at > (SELECT max(at) FROM orders)", "PkLookup"),
+        ("id >= (SELECT 5) ORDER BY id LIMIT 3", "orders"),
         ("note = (SELECT 'n5')", "SeqScan"),
         ("id = (SELECT nextval('seq'))", "SeqScan"),
         ("id = (SELECT id FROM users FOR UPDATE)", "SeqScan"),

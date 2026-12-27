@@ -112,13 +112,29 @@ impl Session {
         let Some(first) = self.sorted_first_table(sel, ctes, order_by, limit)? else {
             return Ok(Tried::Not { is_sorted: false });
         };
-        let run =
-            || match self.plan_ordered_join(sel, first.clone(), params, ctes, order_by, limit)? {
+        let mut is_sorted = true;
+        let mut run = || {
+            let known = self.known_conditions(sel, &first, params, ctes, true)?;
+            let Some(known) = known else {
+                // No subquery is left, so the scan of the table can stop by itself.
+                is_sorted = false;
+                return Ok(None);
+            };
+            match self.plan_ordered_join(
+                sel,
+                first.clone(),
+                known,
+                params,
+                ctes,
+                order_by,
+                limit,
+            )? {
                 Some(join) if !self.finds_by_list(sel, &first, params, ctes)? => {
                     self.try_first_rows(sel, &join, params, ctes, order_by, limit)
                 }
                 _ => Ok(None),
-            };
+            }
+        };
         // It may be an error of a row that a join leaves out in the usual way.
         let res = run().or_else(|e| match &e.sqlstate()[..2] {
             // Out of resources, or the statement has to run again.
@@ -131,7 +147,7 @@ impl Session {
         }
         Ok(match res? {
             Some((columns, rows)) => Tried::Done(columns, rows),
-            None => Tried::Not { is_sorted: true },
+            None => Tried::Not { is_sorted },
         })
     }
 
@@ -156,6 +172,57 @@ impl Session {
         let alias = alias_of(&sel.from[0]);
         let first = self.plain_table(&sel.from[0], ctes)?;
         Ok(first.filter(|(_, t)| extract_col_for_scan(&key.expr, t, alias).is_some()))
+    }
+
+    /// The conditions on the only table that get a value from [`Self::with_known_values`], with that
+    /// value. `None` if they are all that `WHERE` has subqueries for.
+    fn known_conditions(
+        &self,
+        sel: &SelectStmt,
+        (qual, table): &(&str, Arc<TableSchema>),
+        params: &[Value],
+        ctes: &CteMap,
+        run: bool,
+    ) -> SqlResult<Option<Vec<Expr>>> {
+        let wc = sel.where_clause.as_ref().filter(|_| sel.joins.is_empty());
+        let Some(wc) = wc.filter(|_| !self.has_positional_ctid(table, qual)) else {
+            return Ok(Some(Vec::new()));
+        };
+        let (names, types) = (column_bindings(table, qual), column_types(table));
+        let wc = self.resolve_condition(wc, "WHERE", &names, &types, ctes)?;
+        let view = self.base_view()?;
+        let planning = Planning {
+            view: &view,
+            env: &RowEnv::empty(params, &self.branch),
+            interrupt: &self.interrupt,
+            max_lookup_cost: u64::MAX,
+            known_rows: &[],
+        };
+        let target = Target {
+            table,
+            alias: alias_of(&sel.from[0]),
+            names: &names,
+            types: &types,
+        };
+        let Some(known) = self.with_known_values(&planning, target, &wc, ctes, run)? else {
+            return Ok(Some(Vec::new()));
+        };
+        if !has_real_subquery(&known) {
+            return Ok(None);
+        }
+        // This leaves out filters that are off. The results of the subqueries are kept.
+        let wc = self.fold_constants((table, qual), &wc, params);
+        let mut conjuncts = Vec::new();
+        split_and_conjuncts(&wc, &mut conjuncts);
+        let mut filled = Vec::new();
+        for conjunct in conjuncts.into_iter().filter(|c| has_real_subquery(c)) {
+            let (mut conjunct, mut found) = (conjunct.clone(), false);
+            self.fill_in(&mut conjunct, target, planning.env, ctes, run, &mut found)?;
+            if found && !has_real_subquery(&conjunct) {
+                filled.push(conjunct);
+            }
+        }
+        Ok(Some(filled))
     }
 
     /// Does the usual way look up the rows of its only table by the result of an `IN (SELECT ..)`?
@@ -272,10 +339,13 @@ impl Session {
         Ok(self.where_done.take().then_some(rows))
     }
 
+    /// `known` are more conditions on the first table, which follow from those with a subquery.
+    #[allow(clippy::too_many_arguments)]
     fn plan_ordered_join(
         &self,
         sel: &SelectStmt,
         (qual, table): (&str, Arc<TableSchema>),
+        known: Vec<Expr>,
         params: &[Value],
         ctes: &CteMap,
         order_by: &[OrderByExpr],
@@ -315,7 +385,8 @@ impl Session {
         let on_first: Vec<&Expr> = early.on_last(&names, names.len(), &used).collect();
         let keeps_rows = on_first.len() == conjuncts.len()
             && sel.joins.iter().all(|j| j.join_type == JoinType::Left);
-        let condition = on_first.into_iter().cloned().fold(None, first_table::and);
+        let on_first = on_first.into_iter().cloned().chain(known);
+        let condition = on_first.fold(None, first_table::and);
         let bound = match &condition {
             Some(c) => {
                 let c = self.resolve_condition(c, "WHERE", &names, &types, ctes)?;
@@ -437,7 +508,13 @@ impl Session {
         let Some(first) = self.sorted_first_table(sel, &ctes, order_by, limit)? else {
             return Ok(None);
         };
-        let Some(join) = self.plan_ordered_join(sel, first, params, &ctes, order_by, limit)? else {
+        // The values are not known, but which conditions get one is.
+        if (self.known_conditions(sel, &first, params, &ctes, false)?).is_none() {
+            return Ok(None);
+        }
+        let join =
+            self.plan_ordered_join(sel, first, Vec::new(), params, &ctes, order_by, limit)?;
+        let Some(join) = join else {
             return Ok(None);
         };
         Ok(Some(join.scan.describe()))
@@ -653,6 +730,15 @@ mod tests {
                 &[20, 34],
                 200,
             ),
+            // The value of the subquery is where the first try starts.
+            (
+                format!("o.at <= (SELECT 10000) AND EXISTS (SELECT 1 FROM tags t {of_order})"),
+                &[20, 301],
+                1_000,
+            ),
+            // The scan stops by itself.
+            ("o.at <= (SELECT 10000)".into(), &[], 100),
+            ("o.at <= (SELECT 10000) AND o.id > 5".into(), &[], 100),
             // None of the last ones has it.
             (
                 format!("EXISTS (SELECT 1 FROM tags t {of_order} AND t.tag = 7)"),
