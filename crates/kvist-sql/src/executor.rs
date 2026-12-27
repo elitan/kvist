@@ -48,6 +48,7 @@ use crate::planner::{
     gives_text_vector, plan_primary_key_range, plan_table_scan, same_index_expr,
 };
 use crate::plpgsql::{Budget, TriggerEvent};
+use crate::thread_state;
 use crate::time_zone;
 use crate::trgm;
 use crate::tsearch;
@@ -725,6 +726,11 @@ fn fold_rows<Acc: Send>(
     let scan_error = |e| match e {
         Ok(e) => SqlError::from(e),
         Err(e) => e,
+    };
+    let share_state = thread_state::share();
+    let init = || {
+        share_state();
+        init()
     };
     let mut writes = overlay_range(overlay, start, end).peekable();
     if writes.peek().is_none() {
