@@ -1,0 +1,68 @@
+//! What an expression reads from the thread that runs the statement: the time zone and the clock.
+//! The threads of a parallel scan need the same.
+
+use crate::eval::{pinned_now_us, switch_now_us};
+use crate::time_zone;
+
+/// To be called first by each thread that helps this one with a statement. On this thread it
+/// changes nothing.
+pub(crate) fn share() -> impl Fn() + Sync {
+    let (zone, now) = (time_zone::current(), pinned_now_us());
+    move || {
+        time_zone::switch_to(zone.clone());
+        switch_now_us(now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    /// Set by [`super::share`].
+    const SHARED: &[&str] = &["PINNED_NOW_US", "SESSION"];
+
+    /// Each thread can have its own: caches and counters, what only the thread of the statement
+    /// uses, and what tests set or count.
+    #[rustfmt::skip]
+    const OWN: &[&str] = &[
+        "BUDGET", "CACHE", "COPIED_ROWS", "DECODED_TABLES", "DECODED_VIEWS", "DECODE_ALL",
+        "KEEP_WHOLE_BATCHES", "KEPT_ROWS", "LIMIT", "MOST_ROWS", "PUSHED_KEYS", "READS",
+        "READ_EVERYTHING", "ROWS", "TRIES", "VIEW_LOADS", "VOLATILE_CALLS", "WORK", "ZONED",
+        // For the operators of `pg_trgm` and long calculations, which these scans leave to the
+        // thread of the statement or stop at the next row.
+        "LIMITS", "RUNNING",
+    ];
+
+    fn names(dir: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                names(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                // Only a static of a thread can be a cell.
+                for rest in source.split("static ").skip(1) {
+                    let Some((name, ty)) = rest.split_once(':') else {
+                        continue;
+                    };
+                    let ty = ty.trim_start().trim_start_matches("std::cell::");
+                    if ty.starts_with("Cell<") || ty.starts_with("RefCell<") {
+                        found.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// If the result of an expression can depend on a new one, [`super::share`] has to set it.
+    /// Otherwise the rows of a parallel scan are checked with its default.
+    #[test]
+    fn every_thread_local_is_shared_or_not_needed() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        names(&source, &mut found);
+        assert!(SHARED.iter().all(|s| found.iter().any(|f| f == s)));
+        found.retain(|f| !SHARED.contains(&f.as_str()) && !OWN.contains(&f.as_str()));
+        assert!(found.is_empty(), "not in one of the lists: {found:?}");
+    }
+}

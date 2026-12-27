@@ -455,3 +455,56 @@ fn intervals_as_zones() {
     }
     assert_eq!(rows(&mut s, "SHOW timezone"), ["Europe/Stockholm"]);
 }
+
+/// Large tables are aggregated by several threads. These work in the time zone of the session too.
+#[test]
+fn threads_of_a_scan_use_the_time_zone() {
+    let store = store();
+    let mut s = session(&store, "America/New_York");
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT, z timestamptz, l timestamp, d date, t time);
+         INSERT INTO t SELECT i, i % 3, z, z::timestamp, z::date, z::time
+         FROM (SELECT i, '2024-01-01 00:00+00'::timestamptz + i * interval '1 hour' z
+               FROM generate_series(1, 3000) i) x",
+    );
+    // From 5:00 to 5:00 in UTC.
+    let sql = "SELECT count(*), min(id), max(id) FROM t WHERE z::date = '2024-01-05'";
+    assert_eq!(rows(&mut s, sql), ["24|101|124"]);
+    for zone in [
+        "America/New_York",
+        "Asia/Kolkata",
+        "Europe/Stockholm",
+        "UTC",
+    ] {
+        run(&mut s, &format!("SET timezone = '{zone}'"));
+        for condition in [
+            "z::date = '2024-01-05'",
+            "z::time < '02:00'",
+            "z::text LIKE '% 05:%'",
+            "z::text > '2024-01-05 04'",
+            "z::timestamp < '2024-01-05 04:00'",
+            "l::timestamptz < '2024-01-05 04:00+00'",
+            "z < d",
+            "z = l",
+            "t = '05:00+01'::timetz",
+        ] {
+            for query in [
+                "SELECT count(*), min(id), max(id) FROM t WHERE COND",
+                "SELECT n, count(*), max(id) FROM t WHERE COND GROUP BY n ORDER BY n",
+            ] {
+                let sql = query.replace("COND", condition);
+                // A subquery is left to the thread of the statement.
+                let one_thread = query.replace("COND", &format!("(SELECT true) AND {condition}"));
+                assert_eq!(
+                    rows(&mut s, &sql),
+                    rows(&mut s, &one_thread),
+                    "{zone}: {sql}"
+                );
+            }
+        }
+        let sql = "SELECT sum(CASE WHEN z::date > d THEN 1 ELSE 0 END), max(z::date) FROM t";
+        let one_thread = format!("{sql} WHERE (SELECT true)");
+        assert_eq!(rows(&mut s, sql), rows(&mut s, &one_thread), "{zone}");
+    }
+}

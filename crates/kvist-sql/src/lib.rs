@@ -47,6 +47,7 @@ mod regex;
 mod scalar;
 mod stored_times;
 mod suggest;
+mod thread_state;
 pub mod time_zone;
 mod to_char;
 pub mod trgm;

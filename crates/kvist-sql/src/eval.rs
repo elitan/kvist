@@ -28,6 +28,15 @@ pub fn pin_now_us(ts_us: Option<i64>) -> PinnedNowGuard {
     PinnedNowGuard { prev }
 }
 
+pub(crate) fn pinned_now_us() -> Option<i64> {
+    PINNED_NOW_US.get()
+}
+
+/// Use what [`pinned_now_us`] was on another thread, until the last [`PinnedNowGuard`] is dropped.
+pub(crate) fn switch_now_us(pinned: Option<i64>) {
+    PINNED_NOW_US.set(pinned);
+}
+
 #[inline]
 pub(crate) fn effective_now_us() -> i64 {
     PINNED_NOW_US
