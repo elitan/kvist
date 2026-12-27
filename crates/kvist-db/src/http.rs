@@ -294,7 +294,7 @@ impl Pool {
         let result = if let Some(stream) = self.checkout(&key) {
             match self.run_on(stream, head.as_bytes(), req, &key) {
                 Ok(resp) => Ok(resp),
-                Err(ExchangeError::BeforeResponse(_)) if is_idempotent(req.method) => {
+                Err(ExchangeError::BeforeResponse(_)) => {
                     let fresh = open_stream(req)?;
                     self.run_on(fresh, head.as_bytes(), req, &key)
                         .map_err(ExchangeError::into_io)
@@ -333,15 +333,6 @@ impl Pool {
         }
         Ok((resp.status, resp.body))
     }
-}
-
-fn is_idempotent(method: &str) -> bool {
-    method.eq_ignore_ascii_case("GET")
-        || method.eq_ignore_ascii_case("HEAD")
-        || method.eq_ignore_ascii_case("PUT")
-        || method.eq_ignore_ascii_case("DELETE")
-        || method.eq_ignore_ascii_case("OPTIONS")
-        || method.eq_ignore_ascii_case("TRACE")
 }
 
 fn is_timeout(e: &Error) -> bool {
@@ -1176,7 +1167,79 @@ mod tests {
     }
 
     #[test]
-    fn non_idempotent_post_does_not_retry_after_in_flight_eof() {
+    fn recovers_across_post_get_delete_when_server_closes_without_header() {
+        // Reproduces one-shot HTTP/1.1 servers (like `cli_hardening::fake_server`) that omit
+        // `Connection: close` and drop the socket right after `write_all` — including when the
+        // server's close races with the client's next `POST`/`GET`/`DELETE` on the pooled socket.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let server = std::thread::spawn(move || {
+            for (i, want_method) in ["GET", "POST", "GET", "DELETE"].into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().unwrap();
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(&mut stream);
+                let (req_line, _) = read_http_request(&mut reader).unwrap().unwrap();
+                assert!(
+                    req_line.starts_with(want_method),
+                    "expected {want_method}, got {req_line}"
+                );
+                drop(reader);
+                let body = format!("ok-{i}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                // On the first connection, wait for the client's next POST bytes to race onto the
+                // pooled socket before dropping without answering (deterministic FIN/RST race).
+                if i == 0 {
+                    let mut reader = BufReader::new(&mut stream);
+                    let _ = read_http_request(&mut reader);
+                }
+            }
+        });
+
+        let pool = Pool::new();
+        let auth = addr.to_string();
+        let call = |method, target, body| {
+            pool.send(&Request {
+                authority: &auth,
+                tls: false,
+                method,
+                target,
+                headers: &[],
+                body,
+                timeout: Duration::from_secs(2),
+                max_response: 4096,
+            })
+            .unwrap()
+        };
+
+        assert_eq!(call("GET", "/branches/tmp", b""), (200, b"ok-0".to_vec()));
+        assert_eq!(
+            call("POST", "/branches", b"{\"name\":\"tmp\"}"),
+            (200, b"ok-1".to_vec())
+        );
+        assert_eq!(
+            call("GET", "/branches/tmp/connection", b""),
+            (200, b"ok-2".to_vec())
+        );
+        assert_eq!(
+            call("DELETE", "/branches/tmp", b""),
+            (200, b"ok-3".to_vec())
+        );
+        assert_eq!(accepts.load(Ordering::SeqCst), 4);
+
+        drop(pool);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn fresh_connection_eof_is_never_retried() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let accepts = Arc::new(AtomicUsize::new(0));
@@ -1186,48 +1249,25 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             accepts_srv.fetch_add(1, Ordering::SeqCst);
             let mut reader = BufReader::new(&mut stream);
-            let _ = read_http_request(&mut reader).unwrap().unwrap();
-            drop(reader);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                .unwrap();
-            stream.flush().unwrap();
-            // Wait for the POST to arrive on the reused socket, then drop without answering.
-            let mut reader = BufReader::new(&mut stream);
             let _ = read_http_request(&mut reader);
+            // Close immediately without answering.
         });
 
         let pool = Pool::new();
         let auth = addr.to_string();
-        assert_eq!(
-            pool.send(&Request {
+        let err = pool
+            .send(&Request {
                 authority: &auth,
                 tls: false,
                 method: "GET",
-                target: "/prime",
+                target: "/",
                 headers: &[],
                 body: b"",
                 timeout: Duration::from_secs(2),
                 max_response: 4096,
             })
-            .unwrap(),
-            (200, b"ok".to_vec())
-        );
-
-        let err = pool
-            .send(&Request {
-                authority: &auth,
-                tls: false,
-                method: "POST",
-                target: "/submit",
-                headers: &[],
-                body: b"once",
-                timeout: Duration::from_secs(2),
-                max_response: 4096,
-            })
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
-        // Must NOT have opened a second connection to silently replay a POST.
         assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
         drop(pool);
