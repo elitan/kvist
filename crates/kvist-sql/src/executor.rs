@@ -45,7 +45,8 @@ use crate::plpgsql::{Budget, TriggerEvent};
 use crate::trgm;
 use crate::tsearch;
 use crate::types::{
-    Columns, DataType, Value, encode_row, encode_sort_key, parse_as_of_timestamp_ms, row_not_loaded,
+    Columns, DataType, Value, encode_row, encode_sort_key, parse_as_of_timestamp_ms,
+    row_has_floats, row_not_loaded,
 };
 use crate::typing::{
     check_assignable, common_type, comparable, series_type, static_type, undefined_operator,
@@ -10477,7 +10478,14 @@ fn replace_row(
     let new_rk = primary_key_of(schema, new_row).unwrap_or_else(|| old_rk.to_vec());
     if new_rk != old_rk || !schema.indexes.is_empty() {
         let mut step = WriteBatch::new(&session.branch);
-        delete_all_indexes(session, ov, &mut step, schema, old_rk, old_row)?;
+        delete_all_indexes(
+            session,
+            ov,
+            &mut step,
+            schema,
+            (old_rk, old_row),
+            &mut effects.old_keys,
+        )?;
         step.delete(old_rk);
         ov.apply_batch(&step);
         copy_ops(&step, total_wb);
@@ -10668,25 +10676,19 @@ fn delete_keys_of_old_numbers(
     row_key: &[u8],
 ) -> SqlResult<()> {
     let is_number = |c: usize| schema.columns[c].data_type == DataType::Numeric;
-    let mut indexes = (schema.indexes.iter())
-        .filter(|i| {
-            let has_expr = i.is_expression_index() || i.where_clause.is_some();
-            i.method == IndexMethod::BTree
-                && (has_expr || i.columns.iter().any(|&c| is_number(c)))
-                && !idx_has_user_call(i)
-        })
-        .peekable();
-    if indexes.peek().is_none() || !(0..schema.columns.len()).any(is_number) {
-        return Ok(());
-    }
     let Some(raw) = view.kv_get(row_key)? else {
         return Ok(());
     };
+    // Only a row of integers and times may fail here, see `RowDecoder::decode_fast_insert`.
+    if !row_has_floats(&raw).unwrap_or(false) {
+        return Ok(());
+    }
     let row = RowDecoder::new(schema).with_old_numbers().decode(&raw)?;
     if !(row.iter().enumerate()).any(|(c, v)| is_number(c) && matches!(v, Value::Float64(_))) {
         return Ok(());
     }
-    for idx in indexes {
+    let is_btree = |i: &&IndexSchema| i.method == IndexMethod::BTree && !idx_has_user_call(i);
+    for idx in schema.indexes.iter().filter(is_btree) {
         if index_matches_where(session, schema, idx, &row)? {
             let values = eval_index_values(session, schema, idx, &row)?;
             wb.delete(encode_index_key(schema.id, idx.id, &values, row_key));
@@ -10700,12 +10702,17 @@ fn delete_all_indexes(
     view: &dyn KvView,
     wb: &mut WriteBatch,
     schema: &TableSchema,
-    row_key: &[u8],
-    old_row: &[Value],
+    (row_key, old_row): (&[u8], &[Value]),
+    odd: &mut OddKeys,
 ) -> SqlResult<()> {
-    delete_keys_of_old_numbers(session, view, wb, schema, row_key)?;
+    let is_number = |c: &usize| schema.columns[*c].data_type == DataType::Numeric;
+    // Most tables have no such keys, and then there is no need to read the row again.
+    let mut has_old_numbers = false;
     for idx in &schema.indexes {
         let has_udf = idx_has_user_call(idx);
+        if idx.is_expression_index() || idx.where_clause.is_some() {
+            has_old_numbers |= (0..schema.columns.len()).any(|c| is_number(&c));
+        }
         match index_matches_where(session, schema, idx, old_row) {
             Ok(false) => {
                 if idx
@@ -10728,6 +10735,10 @@ fn delete_all_indexes(
             IndexMethod::BTree => match eval_index_values(session, schema, idx, old_row) {
                 Ok(ivals) => {
                     let ik = encode_index_key(schema.id, idx.id, &ivals, row_key);
+                    if !has_old_numbers && idx.columns.iter().any(is_number) {
+                        let values = INDEX_PREFIX_LEN..ik.len() - row_key.len();
+                        has_old_numbers = odd.has_other_type(view, &ik, values)?;
+                    }
                     if has_udf && view.kv_get(&ik)?.is_none() {
                         delete_row_from_index(session, view, wb, schema, idx, row_key)?;
                     } else {
@@ -10773,6 +10784,9 @@ fn delete_all_indexes(
             }
             IndexMethod::Gist => {}
         }
+    }
+    if has_old_numbers {
+        delete_keys_of_old_numbers(session, view, wb, schema, row_key)?;
     }
     Ok(())
 }

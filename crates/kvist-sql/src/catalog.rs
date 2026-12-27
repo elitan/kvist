@@ -1841,6 +1841,7 @@ impl RowDecoder {
         self.check_width(raw)?;
         let mut row = decode_row(raw).or_else(|e| self.decode_fast_insert(raw).ok_or(e))?;
         row.resize(self.columns, Value::Null);
+        self.fix_numbers(&mut row);
         self.fix(&mut row);
         Ok(row)
     }
@@ -1889,17 +1890,24 @@ impl RowDecoder {
         out: &mut [Value],
     ) -> SqlResult<()> {
         let width = self.check_width(raw)?;
-        if let Err(e) = decode_row_into_mask(raw, mask, max_col, out) {
-            let row = self.decode_fast_insert(raw).ok_or(e)?;
-            for ((to, value), _) in out.iter_mut().zip(row).zip(mask).filter(|(_, m)| **m) {
-                *to = value;
+        let has_floats = match decode_row_into_mask(raw, mask, max_col, out) {
+            Ok(has_floats) => has_floats,
+            Err(e) => {
+                let row = self.decode_fast_insert(raw).ok_or(e)?;
+                for ((to, value), _) in out.iter_mut().zip(row).zip(mask).filter(|(_, m)| **m) {
+                    *to = value;
+                }
+                false
             }
-        }
+        };
         // `out` may still hold another row.
         for c in width..max_col {
             if mask[c] {
                 out[c] = Value::Null;
             }
+        }
+        if has_floats {
+            self.fix_numbers(out);
         }
         self.fix(out);
         Ok(())
@@ -1931,12 +1939,15 @@ impl RowDecoder {
         Ok(value)
     }
 
+    fn fix_numbers(&self, row: &mut [Value]) {
+        for &c in &self.numbers {
+            to_numeric(&mut row[c]);
+        }
+    }
+
     fn fix(&self, row: &mut [Value]) {
         for &c in &self.timestamps {
             drop_time_zone(&mut row[c]);
-        }
-        for &c in &self.numbers {
-            to_numeric(&mut row[c]);
         }
         for (c, ty) in &self.composites {
             restore_type(&mut row[*c], ty);
@@ -1946,11 +1957,15 @@ impl RowDecoder {
 
 #[inline]
 fn to_numeric(value: &mut Value) {
-    if let Value::Float64(f) = value
-        && let Ok(n) = PgNumeric::from_f64(*f)
-    {
-        *value = Value::Numeric(n);
+    if let Value::Float64(f) = value {
+        *value = numeric_of(*f);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn numeric_of(f: f64) -> Value {
+    PgNumeric::from_f64(f).map_or(Value::Float64(f), Value::Numeric)
 }
 
 fn drop_time_zone(value: &mut Value) {

@@ -196,7 +196,14 @@ impl<'a> Writes<'a> {
         }
         values.truncate(self.schema.columns.len());
         let mut step = WriteBatch::new(&session.branch);
-        delete_all_indexes(session, ov, &mut step, self.schema, &key, &values)?;
+        delete_all_indexes(
+            session,
+            ov,
+            &mut step,
+            self.schema,
+            (&key, &values),
+            &mut self.effects.old_keys,
+        )?;
         step.delete(key.clone());
         ov.apply_batch(&step);
         copy_ops(&step, &mut self.batch);
@@ -364,7 +371,14 @@ impl Cascade for InBatch<'_, '_> {
             session.interrupt.tick()?;
             let Some(mut new) = new else {
                 let mut step = WriteBatch::new(&session.branch);
-                delete_all_indexes(session, self.ov, &mut step, child, &key, &old)?;
+                delete_all_indexes(
+                    session,
+                    self.ov,
+                    &mut step,
+                    child,
+                    (&key, &old),
+                    &mut effects.old_keys,
+                )?;
                 step.delete(key.clone());
                 self.ov.apply_batch(&step);
                 copy_ops(&step, self.batch);

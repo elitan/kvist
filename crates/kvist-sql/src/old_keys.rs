@@ -6,7 +6,8 @@
 //!
 //! A lookup reads the other keys of its values too, and compares what it finds.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 
 use kvist_store::next_prefix;
 
@@ -198,7 +199,9 @@ fn may_be_interval(text: &[u8]) -> bool {
 #[derive(Default)]
 pub(crate) struct OddKeys {
     /// By the key up to a column and the tag of the other type.
-    starts: HashMap<Vec<u8>, OtherType>,
+    starts: BTreeMap<Vec<u8>, OtherType>,
+    /// The one to look for, kept so that each does not take new memory.
+    start: Vec<u8>,
 }
 
 /// Which keys of the other type a column has.
@@ -210,7 +213,7 @@ enum OtherType {
 }
 
 /// How many different starts to remember.
-const MAX_STARTS: usize = 1000;
+const MAX_STARTS: usize = 10_000;
 
 impl OddKeys {
     /// All entries with another key for the same values as `key`, and maybe some with other values.
@@ -237,6 +240,41 @@ impl OddKeys {
         Ok(found)
     }
 
+    /// Is there any key of the other type next to one of the `values` in `key`?
+    pub fn has_other_type(
+        &mut self,
+        view: &dyn KvView,
+        key: &[u8],
+        values: Range<usize>,
+    ) -> SqlResult<bool> {
+        let mut at = values.start;
+        while at < values.end {
+            if let Some(tag) = other_tag(key[at])
+                && !matches!(self.after(view, &key[..at], tag)?, OtherType::None)
+            {
+                return Ok(true);
+            }
+            at += sort_key_value_len(&key[at..])
+                .ok_or_else(|| SqlError::internal("corrupt index key"))?;
+        }
+        Ok(false)
+    }
+
+    /// Which keys there are after `before` and a tag.
+    fn after(&mut self, view: &dyn KvView, before: &[u8], tag: u8) -> SqlResult<&OtherType> {
+        self.start.clear();
+        self.start.extend_from_slice(before);
+        self.start.push(tag);
+        if !self.starts.contains_key(&self.start) {
+            if self.starts.len() >= MAX_STARTS {
+                self.starts.clear();
+            }
+            let other = other_type(view, &self.start)?;
+            self.starts.insert(self.start.clone(), other);
+        }
+        Ok(&self.starts[&self.start])
+    }
+
     fn read(
         &mut self,
         view: &dyn KvView,
@@ -245,15 +283,8 @@ impl OddKeys {
         other_tag: u8,
         found: &mut Vec<Entry>,
     ) -> SqlResult<()> {
+        let other = self.after(view, before, other_tag)?;
         let after = |(from, to): KeyRange| ([before, &from].concat(), [before, &to].concat());
-        let start = [before, &[other_tag]].concat();
-        if !self.starts.contains_key(&start) {
-            if self.starts.len() >= MAX_STARTS {
-                self.starts.clear();
-            }
-            self.starts.insert(start.clone(), other_type(view, &start)?);
-        }
-        let other = &self.starts[&start];
         if value[0] == FLOAT || matches!(other, OtherType::Some) {
             let floats = float_of(value).map(other_floats).unwrap_or_default();
             found.extend(read(view, floats.into_iter().map(after).collect())?);

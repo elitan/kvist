@@ -1381,19 +1381,21 @@ pub fn decode_row(src: &[u8]) -> SqlResult<Vec<Value>> {
 
 /// Zero-allocation projection-pushdown decoder: ONLY decodes columns where `mask[i] == true`,
 /// stopping immediately after `max_col` (skipping trailing columns completely!).
+/// Returns whether any of the values is a float.
 #[inline]
 pub fn decode_row_into_mask(
     src: &[u8],
     mask: &[bool],
     max_col: usize,
     out: &mut [Value],
-) -> SqlResult<()> {
+) -> SqlResult<bool> {
     let (src, shortened) = split_shortened(src);
     if src.len() < 2 {
         return Err(SqlError::internal("corrupt row payload"));
     }
     let count = u16::from_le_bytes([src[0], src[1]]) as usize;
     let mut pos = 2usize;
+    let mut has_floats = false;
     let limit = count.min(out.len()).min(max_col);
     for i in 0..limit {
         if let Some(table_id) = shortened
@@ -1404,12 +1406,30 @@ pub fn decode_row_into_mask(
                 out[i] = Value::NotLoaded { table_id, column };
             }
         } else if mask[i] {
+            has_floats |= src.get(pos) == Some(&FLOAT64);
             out[i] = decode_value(src, &mut pos)?;
         } else {
             skip_value(src, &mut pos)?;
         }
     }
-    Ok(())
+    Ok(has_floats)
+}
+
+/// Is any of the values a float?
+pub(crate) fn row_has_floats(src: &[u8]) -> SqlResult<bool> {
+    let (src, shortened) = split_shortened(src);
+    let count = src.first_chunk().map_or(0, |n| u16::from_le_bytes(*n));
+    let mut pos = 2;
+    for _ in 0..count {
+        if shortened.is_some() && skip_not_loaded(src, &mut pos) {
+            continue;
+        }
+        if src.get(pos) == Some(&FLOAT64) {
+            return Ok(true);
+        }
+        skip_value(src, &mut pos)?;
+    }
+    Ok(false)
 }
 
 /// Decode a single column `target_idx` from a raw binary row slice without decoding any other column!
@@ -1674,6 +1694,9 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
     }
 }
 
+/// What a stored `Value::Float64` starts with.
+const FLOAT64: u8 = 3;
+
 fn decode_value(src: &[u8], pos: &mut usize) -> SqlResult<Value> {
     if *pos >= src.len() {
         return Err(SqlError::internal("corrupt value: EOF"));
@@ -1694,7 +1717,7 @@ fn decode_value(src: &[u8], pos: &mut usize) -> SqlResult<Value> {
         2 => Ok(Value::Int64(i64::from_le_bytes(
             take(pos, 8)?.try_into().unwrap(),
         ))),
-        3 => Ok(Value::Float64(f64::from_le_bytes(
+        FLOAT64 => Ok(Value::Float64(f64::from_le_bytes(
             take(pos, 8)?.try_into().unwrap(),
         ))),
         4 => {
