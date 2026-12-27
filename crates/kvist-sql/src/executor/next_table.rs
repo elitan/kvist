@@ -509,6 +509,30 @@ mod tests {
         }
     }
 
+    /// Another page may join only the first rows of `l`, see `ordered_join`.
+    #[test]
+    fn rows_that_tie_stay_in_the_order_of_the_first_table() {
+        let mut s = tables(&store());
+        s.execute_sql(
+            "CREATE TABLE down (l INT, r INT);
+             INSERT INTO down SELECT l, r FROM t ORDER BY l DESC",
+        )
+        .unwrap();
+        let mut pages = Vec::new();
+        for offset in [0, 5, 10, 15] {
+            LIMIT.set(Some(20));
+            let sql = format!(
+                "SELECT l.id FROM l JOIN r ON l.k = r.k JOIN down t ON t.l = l.id AND t.r = r.id
+                 ORDER BY l.k LIMIT 5 OFFSET {offset}"
+            );
+            let res = s.execute_sql(&sql);
+            LIMIT.set(None);
+            pages.extend(res.unwrap().remove(0).rows.concat());
+        }
+        let ids = (1..=20).map(Value::Int64);
+        assert_eq!(pages, ids.collect::<Vec<_>>());
+    }
+
     #[test]
     fn errors_stay_the_same() {
         let mut s = tables(&store());

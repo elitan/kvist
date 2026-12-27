@@ -6914,6 +6914,7 @@ impl Session {
                             && is_plain(next)
                             && !is_lateral(&next.right)
                             && join_limit.is_none()
+                            && !keeps_order
                             && !self.is_tracking_reads() =>
                     {
                         Some(NextJoin {
