@@ -20,12 +20,12 @@ use crate::ast::{
 use crate::builtins::is_builtin;
 use crate::catalog::{IndexSchema, KvView, TableSchema, format_expr_sql};
 use crate::error::SqlResult;
-use crate::eval::RowEnv;
+use crate::eval::{RowEnv, eval_expr};
 use crate::executor::{
     contains_volatile, explain_hints, for_each_child, is_never_true, plan_ordered_scan,
 };
 use crate::interrupt::Interrupt;
-use crate::key_lookup::{KeyLookup, find_key_lookup, has_one_key_per_value};
+use crate::key_lookup::{KeyLookup, find_key_lookup, has_one_key_per_value, is_rounded};
 use crate::multimodal::VectorMetric;
 use crate::trgm;
 use crate::tsearch;
@@ -229,7 +229,14 @@ pub fn plan_table_scan(
             table: schema.name.clone(),
         });
     }
-    let plan = plan_by_rules(schema, alias, where_clause, order_by, limit_hint);
+    let plan = plan_by_rules(
+        planning.env,
+        schema,
+        alias,
+        where_clause,
+        order_by,
+        limit_hint,
+    );
     Ok(match (&plan, where_clause) {
         (
             ScanPlan::PkLookup { .. }
@@ -293,6 +300,7 @@ fn has_sorted_keys(data_type: &DataType) -> bool {
 
 /// The first operator that fits, without looking at the data.
 fn plan_by_rules(
+    env: &RowEnv<'_>,
     schema: &TableSchema,
     alias: Option<&str>,
     where_clause: Option<&Expr>,
@@ -312,6 +320,18 @@ fn plan_by_rules(
             &mut gin_preds,
         );
     }
+    // All values that round to the same float are equal to it. They are next to each other.
+    eq_preds.retain(|&(column, constant)| {
+        let column_type = schema
+            .col_index(column)
+            .map(|i| &schema.columns[i].data_type);
+        let is_one = !column_type.is_some_and(|t| is_rounded_constant(constant, t, env));
+        if !is_one {
+            range_preds.push((column, BinaryOp::Gte, constant));
+            range_preds.push((column, BinaryOp::Lte, constant));
+        }
+        is_one
+    });
 
     // 1. Primary Key single-column equality lookup (O(log N) fastest path!)
     if schema.has_pk_row_key() && schema.primary_key.len() == 1 {
@@ -406,8 +426,10 @@ fn plan_by_rules(
             if idx.method == IndexMethod::BTree
                 && idx.where_clause.is_none()
                 && idx.is_expression_index()
-                && idx.leading_type(schema).is_some_and(has_one_key_per_value)
+                && let Some(key_type) = idx.leading_type(schema)
+                && has_one_key_per_value(key_type)
                 && let Some(key_expr) = find_expression_key(w, idx, schema, alias)
+                && !is_rounded_constant(key_expr, key_type, env)
             {
                 return ScanPlan::IndexScan {
                     table: schema.name.clone(),
@@ -648,6 +670,14 @@ pub(crate) fn extract_col_for_scan<'a>(
         },
         _ => None,
     }
+}
+
+/// Is this a float that several values of a column of type `dt` are equal to?
+fn is_rounded_constant(constant: &Expr, dt: &DataType, env: &RowEnv<'_>) -> bool {
+    use DataType::*;
+    matches!(dt, Int2 | Int4 | Oid | Int8 | Numeric)
+        // An error is left to the scan.
+        && eval_expr(constant, env).is_ok_and(|v| is_rounded(&v, dt))
 }
 
 pub(crate) fn is_const_or_param(expr: &Expr) -> bool {
@@ -1184,7 +1214,8 @@ mod tests {
             panic!("not a SELECT")
         };
         let filter = select.where_clause.as_ref();
-        let plan = |table: &TableSchema| plan_by_rules(table, None, filter, &[], None);
+        let env = RowEnv::empty(&[], "main");
+        let plan = |table: &TableSchema| plan_by_rules(&env, table, None, filter, &[], None);
         assert!(matches!(plan(&table), ScanPlan::GinTextScan { .. }));
         // Schemas of older versions do not have the flag.
         table.indexes[0].text_expression = false;

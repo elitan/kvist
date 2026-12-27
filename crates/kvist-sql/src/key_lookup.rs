@@ -549,14 +549,23 @@ pub(crate) fn has_one_key_per_value(dt: &DataType) -> bool {
     }
 }
 
+/// Can several values of a column of type `dt` round to the float `v`? They are compared as floats, so
+/// all of them are equal to it.
+pub(crate) fn is_rounded(v: &Value, dt: &DataType) -> bool {
+    match (v, dt) {
+        (Value::Float64(f), DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Int8) => {
+            let all_differ_below = (1i64 << f64::MANTISSA_DIGITS) as f64;
+            f.is_nan() || f.abs() >= all_differ_below
+        }
+        (Value::Float64(_), DataType::Numeric) => true,
+        _ => false,
+    }
+}
+
 /// Which values of a column of type `dt` does [`Value::cmp_sql`] call equal to `v`?
 fn equal_value(v: Value, dt: &DataType) -> Equal {
     let at_most_one = match (&v, dt) {
-        // From here on, several integers round to the same float.
-        (Value::Float64(f), DataType::Int2 | DataType::Int4 | DataType::Oid | DataType::Int8) => {
-            f.abs() < (1i64 << f64::MANTISSA_DIGITS) as f64
-        }
-        (Value::Float64(_), DataType::Numeric) => false,
+        (v, dt) if is_rounded(v, dt) => false,
         // `'01' = 1`
         (v, DataType::Text) => matches!(v, Value::Text(_)),
         (_, dt) => has_one_key_per_value(dt),
