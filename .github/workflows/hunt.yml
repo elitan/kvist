@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: pr300, sha: f1d34bd03c9ee20a2347e89b8c0f61c675d303b9, with: "" }
+          - { name: pr301, sha: 5ff3e7b2450e522ddbe2e5e9b0593f7cc541095a, with: "" }
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
