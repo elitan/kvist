@@ -1,6 +1,8 @@
 //! What the names in a `SELECT` refer to: output columns, grouping, joined columns.
 
 use super::*;
+use crate::composite::whole_row;
+use crate::parser::optional_rows::row_of;
 
 pub(super) type Bindings = [(Option<String>, String)];
 
@@ -420,6 +422,12 @@ fn canonical(expr: &Expr, bindings: &Bindings) -> String {
         if let Some(i) = column_of(expr, bindings) {
             *expr = Expr::Identifier(format!("\0{i}"));
         }
+        // `t.*` is the same row as `t`.
+        if let Expr::CompoundIdent(_) = expr
+            && let Some(table) = row_of(expr)
+        {
+            *expr = Expr::Identifier(table.clone());
+        }
         match expr {
             // Shown or compared, it is the same value.
             Expr::Function { name, .. } if name.starts_with("__kvist_regclass") => {
@@ -434,6 +442,15 @@ fn canonical(expr: &Expr, bindings: &Bindings) -> String {
     let mut expr = expr.clone();
     normalize(&mut expr, bindings);
     format!("{expr:?}")
+}
+
+fn ungrouped(column: &str) -> SqlError {
+    pg_error(
+        "42803",
+        format!(
+            "column \"{column}\" must appear in the GROUP BY clause or be used in an aggregate function"
+        ),
+    )
 }
 
 /// What a query with `GROUP BY` or aggregates may use outside of aggregates.
@@ -492,6 +509,13 @@ impl<'a> Grouping<'a> {
         if self.groups.contains(&canonical(expr, self.bindings)) {
             return Ok(());
         }
+        if let Some(table) = row_of(expr) {
+            let mut columns = whole_row(self.bindings, table);
+            return match columns.any(|i| !self.fixed[i]) {
+                true => Err(ungrouped(&format!("{table}.*"))),
+                false => Ok(()),
+            };
+        }
         let mut res = Ok(());
         for_each_child(expr, &mut |e| {
             if res.is_ok() {
@@ -510,12 +534,7 @@ impl<'a> Grouping<'a> {
             Some(q) if !q.starts_with(MERGED) => format!("{q}."),
             _ => String::new(),
         };
-        Err(pg_error(
-            "42803",
-            format!(
-                "column \"{table}{name}\" must appear in the GROUP BY clause or be used in an aggregate function"
-            ),
-        ))
+        Err(ungrouped(&format!("{table}{name}")))
     }
 
     /// Whether `projection`, which passed `check_output`, may use more columns of a row than those

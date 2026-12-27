@@ -746,7 +746,7 @@ impl PgNumeric {
             .max(i32::from(self.dscale))
             .clamp(0, 1000);
         let base_scale = (scale + magnitude - base_digits + 8).max(0);
-        let ln = self.ln(scale + 8)?;
+        let ln = self.ln((scale - base_digits + 8).max(0))?;
         ln.div_with_scale(&base.ln(base_scale)?, scale as u16)
     }
 

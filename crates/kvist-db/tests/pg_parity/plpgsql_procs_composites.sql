@@ -231,3 +231,49 @@ create function x21(t text) returns int language plpgsql as $$ begin return t; e
 create function x22() returns bool language plpgsql as $$ begin return null; end $$; select x22() is null, not x22(), coalesce(x22(), true);
 create function x23(p t) returns int language sql as $$ select $1.a + p.id $$; select id, x23(t) from t order by id;
 create function x24() returns t[] language plpgsql as $$ declare a t[]; begin select array_agg(t order by id) into a from t where id < 3; return a; end $$; select x24(), (x24())[1], array_length(x24(), 1);
+create table wr_p(id int primary key, name text, cid int)
+create table wr_c(id int primary key, label text, name text)
+insert into wr_p values (1,'pn',7),(2,'pm',null)
+insert into wr_c values (7,'l','cn')
+select x from (select p.*, c.* from wr_p p join wr_c c on c.id = p.cid) x
+select to_jsonb(x) from (select p.*, c.* from wr_p p join wr_c c on c.id = p.cid) x
+select x from (select p.name, c.id, c.name, c.label from wr_p p join wr_c c on c.id = p.cid) x
+select (select t from (select 1 as a, 2 as a) t) from (select 3 as b) t
+select (select to_jsonb(t) from (select 1 as a) t) from (select 2 as b) t
+select l.r from (select 2 as b) t, lateral (select t as r from (select 1 as a) t) l
+select public.wr_p.* from public.wr_p order by id
+insert into public.wr_p values (3, 'n', null) returning public.wr_p.*
+update wr_p set name = 'pp' where id = 3 returning public.wr_p.*, public.wr_p.id
+create table wr_category(id int primary key, name text)
+create table wr_product(id int primary key, category int, price int)
+insert into wr_category values (1,'a'),(2,'b')
+insert into wr_product values (1,1,10),(2,1,20),(3,2,30),(4,9,40),(5,null,50)
+select category, count(*) from wr_product left join wr_category category on category.id = category group by category order by category
+select p.id, category from wr_product p left join wr_category category on category.id = p.category where category in (1, 9) order by category, p.id
+select p.id, category.* from wr_product p left join wr_category category on category.id = p.category where category is null
+create type wr_pair as (a int, b int)
+create table wr_h(id int primary key, c wr_pair)
+insert into wr_h values (1, row(null, null)), (2, row(1, 2)), (3, null)
+select h.id, c, count(c) from wr_h h left join wr_c c on c.id = h.id group by h.id, c order by h.id
+update wr_p a set cid = num_nonnulls(c) from wr_p b left join wr_c c on c.id = b.cid where a.id = b.id returning a.id, a.cid, c, to_jsonb(c)
+update wr_p a set cid = 5 from wr_p b left join wr_c c on c.id = b.cid where a.id = b.id and c is null and num_nonnulls(c) = 0 returning a.id
+delete from wr_p a using wr_p b left join wr_c c on c.id = b.cid where a.id = b.id and a.id > 1 returning a.id, c, coalesce(to_jsonb(c), '"none"')
+select p, count(*) from wr_product p group by id order by id
+select p, count(*) from wr_product p group by category
+select to_jsonb(p.*), max(id) from wr_product p
+select price from wr_product p group by price having count(p) > 0 order by p
+select category from wr_product p group by category having num_nonnulls(p) > 0
+select to_jsonb(p), count(*) from wr_product p group by p order by p.id
+select p, count(*) from wr_product p group by p.* order by 1
+select row(a.*) = row(b.*), row(a.*) <> row(b.*), row(a.*) < row(b.*), row(a.*) >= row(b.*), row(a.*) is distinct from row(b.*) from wr_product a join wr_product b on b.id = a.id order by a.id
+select row(a.*) = row(b.*), row(a.*) <> row(b.*), row(a.*) < row(b.*), a.* = b.*, a < b from wr_product a join wr_product b on b.id = a.id + 1 order by a.id
+select row(a.price, a.*) = row(b.price, b.*), row(1, a.*) <= row(1, b.*) from wr_product a join wr_product b on b.id = a.id order by a.id
+create table wr_t1(id int, a text)
+create table wr_t3(a text, id int)
+insert into wr_t1 values (1,'x')
+insert into wr_t3 values ('3',4)
+create function wr_lab(r wr_t1) returns text language sql as $$ select 't1 '||r.a $$
+create function wr_lab(r wr_t3) returns text language sql as $$ select 't3 '||r.a $$
+select wr_lab(t1), wr_lab(t3) from wr_t1 t1, wr_t3 t3
+create view wr_v as select p.id, count(c) as n, to_jsonb(c) as j from wr_product p left join wr_category c on c.id = p.category group by p.id, c
+select * from wr_v order by id

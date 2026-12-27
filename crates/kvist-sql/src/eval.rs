@@ -44,7 +44,7 @@ use crate::multimodal::{
     VectorMetric, inline_bm25_score, jsonb_contains, jsonb_get, vector_distance,
 };
 use crate::numeric::PgNumeric;
-use crate::parser::{NAMED_ARG, VARIADIC_ARG};
+use crate::parser::{NAMED_ARG, VARIADIC_ARG, is_row_star};
 use crate::regex;
 use crate::time_zone::at_time_zone;
 use crate::tsearch;
@@ -1718,6 +1718,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             }
         },
         "__kvist_row" => eval_row(args, env),
+        "__kvist_compare_rows" => eval_compare_rows(args, env),
         "__kvist_like_escape" => {
             let (pattern, escape) = (eval_arg(args, 0, env)?, eval_arg(args, 1, env)?);
             if pattern.is_null() || escape.is_null() {
@@ -2190,13 +2191,51 @@ fn eval_log(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
 fn eval_row(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
     let mut values = Vec::with_capacity(args.len());
     for arg in args {
-        let is_star = matches!(arg, Expr::CompoundIdent(p) if p.last().is_some_and(|n| n == "*"));
         match eval_expr(arg, env)? {
-            Value::Row(row) if is_star => values.extend(row.into_values()),
+            Value::Row(row) if is_row_star(arg) => values.extend(row.into_values()),
             value => values.push(value),
         }
     }
     Ok(Row::record(values).into())
+}
+
+/// `ROW(...) op ROW(...)`, which compares field by field. NULL if that depends on a NULL.
+#[inline(never)]
+fn eval_compare_rows(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    let args = eval_args(args, env)?;
+    let [Value::Text(op), Value::Row(l), Value::Row(r)] = &args[..] else {
+        return Err(SqlError::invalid_value("expected two rows"));
+    };
+    if l.values().len() != r.values().len() {
+        return Err(SqlError::syntax(
+            "unequal number of entries in row expressions",
+        ));
+    }
+    let mut has_null = false;
+    for (a, b) in l.values().iter().zip(r.values()) {
+        let order = match (a, b) {
+            (Value::Null, _) | (_, Value::Null) => None,
+            _ => a.cmp_sql(b),
+        };
+        match (order, op.as_str()) {
+            (Some(Ordering::Equal), _) => {}
+            // A later field may still differ.
+            (None, "=" | "<>") => has_null = true,
+            (None, _) => return Ok(Value::Null),
+            (Some(order), op) => {
+                return Ok(Value::Bool(match op {
+                    "=" => false,
+                    "<>" => true,
+                    "<" | "<=" => order == Ordering::Less,
+                    _ => order == Ordering::Greater,
+                }));
+            }
+        }
+    }
+    Ok(match has_null {
+        true => Value::Null,
+        false => Value::Bool(matches!(op.as_str(), "=" | "<=" | ">=")),
+    })
 }
 
 #[inline(never)]

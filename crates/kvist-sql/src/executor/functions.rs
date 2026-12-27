@@ -129,7 +129,11 @@ fn is_table_row(from: &DataType, to: &DataType) -> bool {
 }
 
 /// How well a value of type `from` fits an argument, or `None` if it can't be passed.
-fn fit(from: Option<&DataType>, to: &FunctionType) -> Option<u32> {
+fn fit(
+    from: Option<&DataType>,
+    to: &FunctionType,
+    in_sql: &dyn Fn(&FunctionType) -> DataType,
+) -> Option<u32> {
     use DataType::{Float4, Float8, Int2, Int4, Int8, Numeric};
     let Some(from) = from else {
         // As in PostgreSQL, a string literal is a text if there is a choice.
@@ -147,7 +151,11 @@ fn fit(from: Option<&DataType>, to: &FunctionType) -> Option<u32> {
         };
     }
     if to.name.is_some() {
-        return (is_table_row(from, &to.data_type) || *from == to.data_type).then_some(3);
+        if is_table_row(from, &to.data_type) {
+            // A row of another table also fits, by position.
+            return Some(if *from == in_sql(to) { 3 } else { 1 });
+        }
+        return (*from == to.data_type).then_some(3);
     }
     if *from == to.data_type {
         return Some(4);
@@ -175,7 +183,7 @@ fn fit(from: Option<&DataType>, to: &FunctionType) -> Option<u32> {
                 name: None,
                 column: None,
             };
-            fit(Some(from), &item)
+            fit(Some(from), &item, in_sql)
         }
         (DataType::Vector(_), DataType::Vector(_)) => Some(4),
         (DataType::Array(_), DataType::Vector(_)) => Some(1),
@@ -242,7 +250,11 @@ impl UserFunction {
 
     /// Match the arguments of a call with those that are declared. The better they fit, the larger
     /// is the number.
-    fn matches(&self, given: &[Given]) -> Option<(Vec<Source>, (u32, bool, usize))> {
+    fn matches(
+        &self,
+        given: &[Given],
+        in_sql: &dyn Fn(&FunctionType) -> DataType,
+    ) -> Option<(Vec<Source>, (u32, bool, usize))> {
         let inputs: Vec<&FunctionArg> = self.schema.call_args().collect();
         let mut sources: Vec<Option<Source>> = vec![None; inputs.len()];
         let mut score = 0;
@@ -267,7 +279,7 @@ impl UserFunction {
                         data_type: (**item).clone(),
                         ..inputs[at].ty.clone()
                     };
-                    score += fit(arg.ty.as_ref(), &item)?;
+                    score += fit(arg.ty.as_ref(), &item, in_sql)?;
                     sources[at].get_or_insert(Source::Rest(i));
                     continue;
                 }
@@ -277,7 +289,7 @@ impl UserFunction {
                     (at, &inputs[at].ty)
                 }
             };
-            score += fit(arg.ty.as_ref(), ty)?;
+            score += fit(arg.ty.as_ref(), ty, in_sql)?;
             if sources[at].replace(Source::Given(i)).is_some() {
                 return None;
             }
@@ -425,7 +437,7 @@ impl Session {
         let function = (self.functions()?.by_id.get(&id).cloned())
             .ok_or_else(|| Self::undefined_function(name, given, FunctionKind::Function))?;
         let (sources, _) = function
-            .matches(given)
+            .matches(given, &|ty| self.type_in_sql(ty))
             .ok_or_else(|| Self::undefined_function(name, given, FunctionKind::Function))?;
         Ok(Match { function, sources })
     }
@@ -451,7 +463,7 @@ impl Session {
         let mut best: Option<(Match, (u32, bool, usize))> = None;
         let mut is_tie = false;
         for function in self.functions_named(name)? {
-            let Some((sources, score)) = function.matches(given) else {
+            let Some((sources, score)) = function.matches(given, &|ty| self.type_in_sql(ty)) else {
                 continue;
             };
             if let Some((known, known_score)) = &best {

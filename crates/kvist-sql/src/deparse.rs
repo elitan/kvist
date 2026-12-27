@@ -8,7 +8,7 @@ use crate::ast::{
 use crate::builtins::is_builtin;
 use crate::catalog::format_expr_sql;
 use crate::eval::pg_quote_ident;
-use crate::parser::{NAMED_ARG, VARIADIC_ARG};
+use crate::parser::{COMPARE_ROWS, NAMED_ARG, VARIADIC_ARG};
 use crate::types::Value;
 
 fn list<T>(items: &[T], separator: &str, format: impl Fn(&T) -> String) -> String {
@@ -370,6 +370,9 @@ fn format_syntax(name: &str, args: &[Expr]) -> Option<String> {
         ("__kvist_regnamespace", _) => cast("regnamespace"),
         ("__kvist_distinct_from", [a, b]) => Some(compare(a, "", b)),
         ("__kvist_not_distinct_from", [a, b]) => Some(compare(a, "NOT ", b)),
+        (COMPARE_ROWS, [Expr::Literal(Value::Text(op)), a, b]) => {
+            Some(format!("({} {op} {})", sql(a), sql(b)))
+        }
         ("__kvist_like_escape", [pattern, escape]) => {
             Some(format!("{} ESCAPE {}", sql(pattern), sql(escape)))
         }

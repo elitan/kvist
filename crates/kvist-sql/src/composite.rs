@@ -306,7 +306,7 @@ pub(crate) fn whole_row<'a>(
         .position(is_of_table)
         .unwrap_or(columns.len());
     (columns[start..].iter().enumerate())
-        .take_while(move |(i, c)| is_of_table(c) && (*i == 0 || c.1 != columns[start].1))
+        .take_while(move |(_, c)| is_of_table(c))
         .filter(|(_, (_, name))| name != "ctid")
         .map(move |(i, _)| start + i)
 }

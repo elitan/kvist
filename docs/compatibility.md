@@ -75,7 +75,8 @@ CI runs these against a real `kvistdb`:
 
 - [Triggers](sql.md#triggers) can't be constraint triggers, event triggers or disabled with `ALTER TABLE`.
 - Views are read-only without an `INSTEAD OF` trigger, also simple ones that PostgreSQL can update.
-- `COPY ... FROM` fires `FOR EACH STATEMENT` triggers once for each part of the data, not once for all of it. A foreign key fires those of the other table once for all rows, not once for each parent row, and not at all if there are none.
+- `COPY ... FROM` fires `FOR EACH STATEMENT` triggers once for each part of the data, not once for all of it. A foreign key fires those of the other table once for each level of the cascade, not once for each parent row, and not at all if there are no rows.
+- A cascade changes the rows of all levels before the first `AFTER` trigger runs. So an `AFTER` trigger does not see grandchildren that PostgreSQL would delete only later.
 - If two parts of a `WITH` change the same table in the same way, each has its own transition table. PostgreSQL has one for both.
 - The defaults of all rows of an `INSERT`, such as `nextval()`, are computed before the first `BEFORE` trigger runs.
 
@@ -84,6 +85,8 @@ CI runs these against a real `kvistdb`:
 - [Functions you make](sql.md#functions) can nest 64 calls deep. In indexes and generated columns they have to be marked `IMMUTABLE`, also simple SQL functions that PostgreSQL would look into.
 - An index on an expression is only used for `=` with a constant or parameter, and only if it is not partial. `gin` indexes also work for text search and trigrams.
 - A function you make can't have the name of a built-in one, also not in another schema. It doesn't see the rows that the running `INSERT`, `UPDATE` or `DELETE` has written so far.
+- A function that takes the rows of a table also accepts those of another one, by position. Two functions with the same name for tables with the same columns can't be told apart, which is an error.
+- In `FROM generate_series(1, 2) AS s(n)`, `s` is a row with the column `n`, not a number. Use `n`.
 - With `ORDER BY` and `LIMIT`, a function called in a subquery of the select list also runs for the rows that `LIMIT` leaves out.
 - Many less common ones are missing, such as `to_char()`, `age()` and `pg_sleep()`.
 - Regular expressions have no back references or lookaround. In `(x|xy)` the first alternative that matches wins, not the longest.

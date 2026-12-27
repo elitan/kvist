@@ -143,3 +143,5 @@ create view v2 as select id as k, (regexp_match(host(a), '(\d+)\.(\d+)'))[2]::in
 create view v3 as select n.id, u.* from n, unnest(array[n.id, 5], array['x']) with ordinality as u(num, s, ord); select * from v3 order by id, ord;
 create view v4 as select id, jsonb_array_elements_text('["p","q"]'::jsonb) e, generate_series(1, 3) g from n where id = 1; select * from v4 order by g;
 select - 'a'::text
+select log(1.00000000000000000001, 2.0)
+select log(1.0000000000000000000000000000001, 2.0), log(1.0001, 5), log(2.0, 1.0000001), log(0.999999, 0.5), log(10, 1000), log(1.000001, 1.000002)

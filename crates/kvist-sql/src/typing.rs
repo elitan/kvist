@@ -13,7 +13,8 @@ use crate::error::{SqlError, SqlResult};
 use crate::eval::{OuterRow, RowEnv};
 use crate::executor::{for_each_child, for_each_child_mut};
 use crate::geo::{self, SpatialKind};
-use crate::parser::argument_value;
+use crate::parser::optional_rows::marked;
+use crate::parser::{COMPARE_ROWS, argument_value};
 use crate::tsearch::functions::{operator_type, result_type};
 use crate::types::{DataType, Value};
 
@@ -602,7 +603,8 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "pg_relation_is_publishable"
         | "kvist_unregister_read_set"
         | "__kvist_distinct_from"
-        | "__kvist_not_distinct_from" => T::Bool,
+        | "__kvist_not_distinct_from"
+        | COMPARE_ROWS => T::Bool,
         "now"
         | "clock_timestamp"
         | "statement_timestamp"
@@ -1568,6 +1570,13 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
             });
         }
         _ => {}
+    }
+    // It is a column rather than a table that an outer join may leave without a row.
+    if let Some(Expr::Identifier(name)) = marked(expr)
+        && !env.is_table(name)
+    {
+        *expr = Expr::Identifier(name.clone());
+        return Ok(kids.last().cloned().flatten());
     }
     match expr {
         Expr::Case { .. } => {

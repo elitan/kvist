@@ -13,7 +13,7 @@ use crate::multimodal::VectorMetric;
 use crate::plpgsql::{TriggerLevel, TriggerTime};
 use crate::types::{DataType, Value};
 
-mod optional_rows;
+pub(crate) mod optional_rows;
 mod procedural;
 
 type ParsedDataType = (
@@ -482,6 +482,26 @@ fn as_row(expr: &Expr) -> Option<&[Expr]> {
     }
 }
 
+/// Name of the function that compares two rows with `t.*` in them, given the operator.
+pub(crate) const COMPARE_ROWS: &str = "__kvist_compare_rows";
+
+fn row_operator(op: BinaryOp) -> SqlResult<&'static str> {
+    Ok(match op {
+        BinaryOp::Eq => "=",
+        BinaryOp::Neq => "<>",
+        BinaryOp::Lt => "<",
+        BinaryOp::Lte => "<=",
+        BinaryOp::Gt => ">",
+        BinaryOp::Gte => ">=",
+        _ => return Err(SqlError::feature_not_supported("this operator for rows")),
+    })
+}
+
+/// Whether this is `t.*`
+pub(crate) fn is_row_star(expr: &Expr) -> bool {
+    matches!(expr, Expr::CompoundIdent(parts) if parts.last().is_some_and(|n| n == "*"))
+}
+
 /// `left op right`, where both may be rows. `(a, b) < (c, d)` is `a < c OR a = c AND b < d`.
 fn compare(left: Expr, op: BinaryOp, right: Expr) -> SqlResult<Expr> {
     use BinaryOp::{And, Eq, Gt, Gte, Lt, Lte, Neq, Or};
@@ -501,6 +521,11 @@ fn compare(left: Expr, op: BinaryOp, right: Expr) -> SqlResult<Expr> {
         }
         _ => return Ok(binary(left, op, right)),
     };
+    // How many columns `t.*` stands for is only known later.
+    if l.iter().chain(r).any(is_row_star) {
+        let op = Expr::Literal(Value::Text(row_operator(op)?.into()));
+        return Ok(call(COMPARE_ROWS, vec![op, left, right]));
+    }
     if l.len() != r.len() {
         return Err(SqlError::syntax(
             "unequal number of entries in row expressions",
@@ -3895,7 +3920,7 @@ impl Parser {
         let (schema, table) = self.parse_object_name()?;
         let alias = self.parse_optional_alias(&["SET"])?;
         self.expect_kw("SET")?;
-        let assignments = self.parse_assignments()?;
+        let mut assignments = self.parse_assignments()?;
         let mut from = Vec::new();
         let mut from_joins = Vec::new();
         if self.eat_kw("FROM") {
@@ -3903,16 +3928,20 @@ impl Parser {
             from.push(first);
             from_joins = joined;
         }
-        let where_clause = if self.eat_kw("WHERE") {
+        let mut where_clause = if self.eat_kw("WHERE") {
             Some(self.parse_expr()?)
         } else {
             None
         };
-        let returning = if self.eat_kw("RETURNING") {
+        let mut returning = if self.eat_kw("RETURNING") {
             self.parse_select_items(false)?
         } else {
             Vec::new()
         };
+        let exprs = (assignments.iter_mut().map(|(_, e)| e))
+            .chain(&mut where_clause)
+            .chain(optional_rows::exprs_of(&mut returning));
+        optional_rows::mark_write(&mut from, &mut from_joins, exprs);
         Ok(UpdateStmt {
             with,
             recursive,
@@ -3939,16 +3968,18 @@ impl Parser {
             using.push(first);
             using_joins = joined;
         }
-        let where_clause = if self.eat_kw("WHERE") {
+        let mut where_clause = if self.eat_kw("WHERE") {
             Some(self.parse_expr()?)
         } else {
             None
         };
-        let returning = if self.eat_kw("RETURNING") {
+        let mut returning = if self.eat_kw("RETURNING") {
             self.parse_select_items(false)?
         } else {
             Vec::new()
         };
+        let exprs = optional_rows::exprs_of(&mut returning).chain(&mut where_clause);
+        optional_rows::mark_write(&mut using, &mut using_joins, exprs);
         Ok(DeleteStmt {
             with,
             recursive,
@@ -4312,10 +4343,10 @@ impl Parser {
                 let expr = self.parse_expr()?;
                 // Handle `t.*`
                 if let Expr::CompoundIdent(parts) = &expr
-                    && parts.last().map(|s| s.as_str()) == Some("*")
-                    && parts.len() == 2
+                    && let [.., table, star] = &parts[..]
+                    && star == "*"
                 {
-                    items.push(SelectItem::QualifiedWildcard(parts[0].clone()));
+                    items.push(SelectItem::QualifiedWildcard(table.clone()));
                 } else {
                     let alias = if self.eat_kw("AS") {
                         Some(self.parse_ident()?)

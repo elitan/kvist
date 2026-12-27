@@ -30,6 +30,41 @@ pub(super) fn mark(query: &mut Query) {
     mark_body(&mut query.body);
 }
 
+/// Do that for an `UPDATE` or `DELETE` with more tables, where `exprs` are all expressions outside of
+/// `FROM`.
+pub(super) fn mark_write<'e>(
+    from: &mut [TableFactor],
+    joins: &mut [Join],
+    exprs: impl Iterator<Item = &'e mut Expr>,
+) {
+    let mut names = Vec::new();
+    optional_tables(from, joins, false, &mut names);
+    if !names.is_empty() {
+        exprs.for_each(|e| in_expr(e, &names));
+        in_from(from, joins, &names);
+    }
+}
+
+/// The expressions in a select list or `RETURNING`.
+pub(super) fn exprs_of(items: &mut [SelectItem]) -> impl Iterator<Item = &mut Expr> {
+    items.iter_mut().filter_map(|item| match item {
+        SelectItem::Expr { expr, .. } => Some(expr),
+        _ => None,
+    })
+}
+
+/// The row or column that `expr` stands for, if it was marked.
+pub(crate) fn marked(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Case {
+            operand: None,
+            when_then,
+            else_expr: Some(row),
+        } if is_marked(when_then, row) => Some(row),
+        _ => None,
+    }
+}
+
 fn mark_body(body: &mut SetExpr) {
     match body {
         SetExpr::Select(select) => {
@@ -94,20 +129,18 @@ fn name_of(table: &TableFactor) -> Option<&String> {
 }
 
 fn in_select(select: &mut SelectStmt, names: &[String]) {
-    for item in &mut select.projection {
-        if let SelectItem::Expr { expr, .. } = item {
-            in_expr(expr, names);
-        }
-    }
+    exprs_of(&mut select.projection).for_each(|e| in_expr(e, names));
     let others = (select.distinct_on.iter_mut())
         .chain(&mut select.where_clause)
         .chain(&mut select.group_by)
         .chain(&mut select.having);
     others.for_each(|e| in_expr(e, names));
-    for table in &mut select.from {
-        in_table(table, names);
-    }
-    for join in &mut select.joins {
+    in_from(&mut select.from, &mut select.joins, names);
+}
+
+fn in_from(from: &mut [TableFactor], joins: &mut [Join], names: &[String]) {
+    from.iter_mut().for_each(|table| in_table(table, names));
+    for join in joins {
         in_table(&mut join.right, names);
         join.on.iter_mut().for_each(|e| in_expr(e, names));
     }
@@ -175,7 +208,7 @@ fn in_body(body: &mut SetExpr, names: &[String]) {
 }
 
 /// The table whose rows `c` or `c.*` stands for. The first may also be a column.
-fn row_of(expr: &Expr) -> Option<&String> {
+pub(crate) fn row_of(expr: &Expr) -> Option<&String> {
     match expr {
         Expr::Identifier(name) => Some(name),
         Expr::CompoundIdent(parts) => match &parts[..] {
@@ -202,14 +235,12 @@ fn in_expr(expr: &mut Expr, names: &[String]) {
         }
         return;
     }
+    if marked(expr).is_some() {
+        return;
+    }
     match expr {
         // For these, a row of NULLs is the same as NULL.
         Expr::IsNull { expr, .. } | Expr::Field { expr, .. } if row_of(expr).is_some() => {}
-        Expr::Case {
-            operand: None,
-            when_then,
-            else_expr: Some(row),
-        } if is_marked(when_then, row) => {}
         // `ROW(c.*)` has all columns of `c`.
         Expr::Function { name, args, .. } if name == ROW => {
             let is_star = |e: &Expr| matches!(e, Expr::CompoundIdent(_));

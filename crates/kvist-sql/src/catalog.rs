@@ -15,6 +15,7 @@ use crate::eval::pg_quote_ident;
 use crate::executor::{enum_call_argument, for_each_child};
 use crate::geo::GeometryTypeConstraint;
 use crate::multimodal::VectorMetric;
+use crate::parser::optional_rows::marked;
 use crate::pg_catalog::{VECTOR_ARRAY_OID, VECTOR_OID, enum_array_type_oid, enum_type_oid};
 use crate::plpgsql::{TriggerLevel, TriggerTime};
 use crate::types::{
@@ -2552,6 +2553,10 @@ pub fn format_expr_sql(expr: &Expr) -> String {
         Expr::Field { expr, name } => {
             format!("({}).{}", format_expr_sql(expr), pg_quote_ident(name))
         }
+        Expr::Case {
+            else_expr: Some(row),
+            ..
+        } if marked(expr).is_some() => format_expr_sql(row),
         Expr::Case {
             operand,
             when_then,
