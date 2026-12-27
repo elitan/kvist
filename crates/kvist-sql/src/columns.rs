@@ -610,8 +610,9 @@ mod tests {
                 "title",
                 "SELECT title FROM docs WHERE owner = 1 ORDER BY id FOR UPDATE",
             ),
+            // The scan of `docs` reads the title for its own filter.
             (
-                "title",
+                "owner",
                 "SELECT name FROM users u WHERE EXISTS (SELECT 1 FROM docs d WHERE d.title = 'two' AND d.owner = u.owner)",
             ),
             (

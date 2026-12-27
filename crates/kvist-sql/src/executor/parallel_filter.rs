@@ -1,0 +1,609 @@
+//! Checking the `WHERE` of a scan while the table is read, on several cores.
+//!
+//! The usual way reads all rows into memory on one core, and checks them after that. Here each row
+//! is checked by the thread that reads it, by the same code: the compiled expression if there is
+//! one, or else the general interpreter. The threads know of the session only what
+//! [`thread_state`] has, so a condition may only use the row, the parameters and the functions in
+//! [`ROW_FUNCTIONS`].
+//!
+//! The usual way decides what fails: if there is an error for any row, it reads the table again.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+use super::select::for_each_child;
+use super::stream::{holds, mark_columns};
+use super::*;
+
+/// How deep a condition may be nested, where a function counts as several levels. The stack of the
+/// threads is much smaller than that of the session.
+const MAX_DEPTH: usize = 128;
+const DEPTH_OF_FUNCTION: usize = 8;
+
+/// Built-in functions that only look at their arguments. All others need the session, the clock or
+/// a random number, do something, or return several rows. A test knows those by name, and fails for a
+/// new function until it is put on one of the two sides.
+#[rustfmt::skip]
+const ROW_FUNCTIONS: &[&str] = &[
+    "__kvist_compare_rows", "__kvist_distinct_from", "__kvist_enum_label", "__kvist_enum_rank",
+    "__kvist_like_escape", "__kvist_not_distinct_from", "__kvist_row", "__kvist_slice",
+    "__kvist_to_char_float4", "__kvist_to_hex_int8", "__kvist_variadic",
+    "abbrev", "abs", "array_append", "array_cat", "array_fill", "array_length", "array_lower",
+    "array_position", "array_prepend", "array_remove", "array_replace", "array_to_string",
+    "array_upper", "ascii", "btrim", "cardinality", "ceil", "ceiling", "char_length",
+    "character_length", "coalesce", "concat", "concat_ws", "convert_from", "convert_to", "date",
+    "date_part", "date_trunc", "decode", "digest", "div", "encode", "extract", "family", "floor",
+    "format", "get_byte", "greatest", "hashtext", "hashtextextended", "host", "hostmask", "initcap",
+    "int2shl", "int2shr", "int4shl", "int4shr", "int8shl", "int8shr", "isfinite",
+    "json_array_length", "json_build_array", "json_build_object", "json_extract_path",
+    "json_extract_path_text", "json_strip_nulls", "json_typeof", "jsonb_array_length",
+    "jsonb_build_array", "jsonb_build_object", "jsonb_extract_path", "jsonb_extract_path_text",
+    "jsonb_path_exists", "jsonb_path_query_array", "jsonb_path_query_first", "jsonb_pretty",
+    "jsonb_set", "jsonb_strip_nulls", "jsonb_typeof", "least", "left", "length", "log", "lower",
+    "lpad", "ltrim", "masklen", "md5", "mod", "netmask", "network", "normalize", "nullif",
+    "num_nonnulls", "num_nulls", "numnode", "octet_length", "overlay", "pg_typeof", "position",
+    "pow", "power", "quote_ident", "quote_literal", "quote_nullable", "regexp_match",
+    "regexp_replace", "regexp_split_to_array", "repeat", "replace", "reverse", "right", "round",
+    "rpad", "rtrim", "set_byte", "set_masklen", "setweight", "show_trgm", "sign", "similarity",
+    "similarity_dist", "split_part", "sqrt", "st_asbinary", "st_asewkb", "st_asewkt",
+    "st_asgeojson", "st_astext", "st_contains", "st_coveredby", "st_covers", "st_distance",
+    "st_dwithin", "st_geogfromtext", "st_geographyfromtext", "st_geometryfromtext",
+    "st_geomfromewkb", "st_geomfromewkt", "st_geomfromgeojson", "st_geomfromtext",
+    "st_geomfromwkb", "st_intersects", "st_makepoint", "st_point", "st_setsrid", "st_srid",
+    "st_within", "st_x", "st_y", "starts_with", "strict_word_similarity", "string_to_array",
+    "strip", "strpos", "substr", "substring", "timezone", "to_char", "to_hex", "to_json", "to_jsonb",
+    "translate", "trim", "trunc", "ts_rank", "ts_rank_cd", "tsquery_not", "tsquery_phrase",
+    "tsvector_to_array", "upper", "word_similarity",
+];
+
+/// These do as well if they get the configuration, which they would take from the session otherwise.
+const SOMETIMES_ROW_FUNCTIONS: &[&str] = &[
+    "phraseto_tsquery",
+    "plainto_tsquery",
+    "to_tsquery",
+    "to_tsvector",
+    "websearch_to_tsquery",
+];
+
+#[cfg(test)]
+thread_local! {
+    /// How many rows the scans of this thread have found here, and whether all conditions were checked.
+    static FOUND: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A table, with the names and types of its columns.
+type Source<'a> = (
+    &'a TableSchema,
+    &'a [(Option<String>, String)],
+    &'a [DataType],
+);
+
+/// How often a thread tells the others what it has found.
+const ROWS_PER_CHECK: usize = 256;
+/// If a scan is through more than half of the table, it may find this many times more: reading all of
+/// it again would cost more than these rows.
+const MORE_AT_THE_END: usize = 4;
+
+/// What one thread has found.
+struct Found {
+    /// The columns of the last row that the conditions need.
+    row: Vec<Value>,
+    rows: KeyedRows,
+    /// Rows read, and bytes of those that match, since the last check.
+    read: usize,
+    bytes: usize,
+}
+
+/// How much the threads may find together.
+struct Budget {
+    max_bytes: usize,
+    /// Roughly the rows of the table.
+    all_rows: usize,
+    read: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
+impl Budget {
+    fn new(max_bytes: usize, all_rows: u64) -> Self {
+        Self {
+            max_bytes,
+            all_rows: usize::try_from(all_rows).unwrap_or(usize::MAX),
+            read: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+        }
+    }
+
+    /// Fails if it is too much, or will be if the rest of the table is like what was read. So little
+    /// is read for nothing.
+    fn spend(&self, read: usize, bytes: &mut usize) -> SqlResult<()> {
+        let bytes = std::mem::take(bytes);
+        let read = self.read.fetch_add(read, Relaxed) + read;
+        let bytes = self.bytes.fetch_add(bytes, Relaxed) + bytes;
+        let of_all = |bytes: usize| bytes as f64 / read.max(1) as f64 * self.all_rows as f64;
+        let max = self.max_bytes as f64;
+        let is_too_much = if read > self.all_rows / 2 {
+            !self.may_keep(bytes)
+        } else if read >= self.all_rows / 16 {
+            of_all(bytes) > max
+        } else if read >= self.all_rows / 64 {
+            // The first rows say less about the others.
+            of_all(bytes) > max * 4.0
+        } else {
+            bytes > self.max_bytes
+        };
+        match is_too_much {
+            true => Err(SqlError::internal("too many rows for one part")),
+            false => Ok(()),
+        }
+    }
+
+    /// May a scan that is nearly done keep rows with this many bytes?
+    fn may_keep(&self, bytes: usize) -> bool {
+        bytes <= self.max_bytes.saturating_mul(MORE_AT_THE_END)
+    }
+
+    /// `rest` was found since the last check, and all rows are read.
+    fn was_enough(&self, rest: usize) -> bool {
+        self.may_keep(self.bytes.load(Relaxed) + rest)
+    }
+}
+
+/// Rows for which the first conditions of a `WHERE` are true.
+pub(super) struct Matching {
+    /// With their keys, in the order of these.
+    pub rows: KeyedRows,
+    /// Were these all conditions?
+    pub is_checked: bool,
+}
+
+/// The first conditions of a `WHERE`, up to one that a thread without a session can't check.
+struct RowCheck<'a> {
+    conditions: Vec<Condition<'a>>,
+    is_complete: bool,
+    /// The columns that they use, and one past the last.
+    columns: Vec<bool>,
+    end: usize,
+    names: &'a [(Option<String>, String)],
+    types: &'a [DataType],
+    params: &'a [Value],
+    branch: &'a str,
+}
+
+impl RowCheck<'_> {
+    fn holds(&self, row: &[Value]) -> SqlResult<bool> {
+        let env = RowEnv {
+            col_names: self.names,
+            types: self.types,
+            ..RowEnv::empty(self.params, self.branch)
+        };
+        for (compiled, expr) in &self.conditions {
+            if !holds(compiled.as_ref(), expr, row, &env)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Session {
+    /// Read all of `table`, in `snapshot` or as the running statement sees it, and return the rows
+    /// that can match `where_clause`, whose types are resolved. `None` if the usual way has to do it:
+    /// it is no condition for this, it failed for a row, or the rows found have clearly more than
+    /// `max_bytes`.
+    #[inline(never)]
+    pub(super) fn scan_matching(
+        &self,
+        (table, names, types): Source<'_>,
+        where_clause: &Expr,
+        columns: Option<&Columns<'_>>,
+        snapshot: Option<&Arc<ReadSnapshot>>,
+        max_bytes: Option<usize>,
+        params: &[Value],
+    ) -> SqlResult<Option<Matching>> {
+        // A live query notes each key that it reads.
+        if self.is_tracking_reads() {
+            return Ok(None);
+        }
+        let Some(check) = self.row_check(where_clause, (names, types), params) else {
+            return Ok(None);
+        };
+        let decoder = RowDecoder::new(table);
+        let start = row_prefix(table.id);
+        let end = next_prefix(&start);
+        let prefix = self.db_prefix.len();
+        let budget = match max_bytes {
+            Some(max_bytes) => Some(Budget::new(max_bytes, self.rough_rows(table)?)),
+            None => None,
+        };
+        // One thread is enough to know that this was for nothing.
+        let has_failed = AtomicBool::new(false);
+        let read = |found: &mut Found, key: &[u8], raw: &[u8]| {
+            if let Some(budget) = &budget {
+                found.read += 1;
+                if found.read == ROWS_PER_CHECK {
+                    budget.spend(std::mem::take(&mut found.read), &mut found.bytes)?;
+                }
+            }
+            decoder.decode_into_mask(raw, &check.columns, check.end, &mut found.row)?;
+            if !check.holds(&found.row)? {
+                return Ok(());
+            }
+            let row = match columns {
+                Some(columns) => decoder.decode_columns(raw, columns)?,
+                None => decoder.decode(raw)?,
+            };
+            found.bytes += raw.len();
+            found.rows.push((key[prefix..].to_vec(), row));
+            Ok(())
+        };
+        let found = self.fold_keyed_range(
+            (Some(start), end),
+            snapshot.map(|s| &**s),
+            columns,
+            || Found {
+                row: row_not_loaded(table.id, table.columns.len()),
+                rows: Vec::new(),
+                read: 0,
+                bytes: 0,
+            },
+            |found, key, raw| {
+                if has_failed.load(Relaxed) {
+                    return Err(SqlError::internal("another thread has failed"));
+                }
+                read(found, key, raw).inspect_err(|_| has_failed.store(true, Relaxed))
+            },
+        );
+        let parts = match found {
+            Ok(parts) => {
+                let rest = parts.iter().map(|p| p.bytes).sum();
+                if budget.is_some_and(|b| !b.was_enough(rest)) {
+                    return Ok(None);
+                }
+                parts
+            }
+            Err(e) => return self.if_retry_may_help(e).map(|()| None),
+        };
+        // A thread with few rows did not look.
+        self.interrupt.check()?;
+        let mut rows = Vec::with_capacity(parts.iter().map(|p| p.rows.len()).sum());
+        for part in parts {
+            rows.extend(part.rows);
+        }
+        #[cfg(test)]
+        FOUND.with_borrow_mut(|f| f.push((rows.len(), check.is_complete)));
+        Ok(Some(Matching {
+            rows,
+            is_checked: check.is_complete,
+        }))
+    }
+
+    /// `None` if the first condition already needs more than the row.
+    fn row_check<'a>(
+        &'a self,
+        where_clause: &'a Expr,
+        (names, types): (&'a [(Option<String>, String)], &'a [DataType]),
+        params: &'a [Value],
+    ) -> Option<RowCheck<'a>> {
+        let mut conjuncts = Vec::new();
+        split_and_conjuncts(where_clause, &mut conjuncts);
+        let all = conjuncts.len();
+        // Those after it may have effects, or fail, for a row that it leaves out.
+        let conditions: Vec<Condition> = (conjuncts.into_iter())
+            .take_while(|c| is_row_expr(c, names, MAX_DEPTH))
+            .map(|c| (compile_expr(c, names, params), c))
+            .collect();
+        if conditions.is_empty() {
+            return None;
+        }
+        let mut columns = vec![false; names.len()];
+        for (_, c) in &conditions {
+            mark_columns(c, names, &mut columns);
+        }
+        Some(RowCheck {
+            is_complete: conditions.len() == all,
+            conditions,
+            end: columns.iter().rposition(|&c| c).map_or(0, |i| i + 1),
+            columns,
+            names,
+            types,
+            params,
+            branch: &self.branch,
+        })
+    }
+}
+
+/// Can a thread that knows no more of the session than [`thread_state`] compute this, with the result
+/// that the usual way has? `depth` is how many levels may follow.
+fn is_row_expr(e: &Expr, names: &[(Option<String>, String)], depth: usize) -> bool {
+    let is_column = |table: Option<&String>, name: &str| {
+        names.iter().any(|(q, n)| {
+            let of_table = |t: &String| q.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(t));
+            n.eq_ignore_ascii_case(name) && table.is_none_or(of_table)
+        })
+    };
+    let levels = match e {
+        Expr::Literal(_) | Expr::Param(_) => return true,
+        // Not one of an enclosing query, and not the whole row.
+        Expr::Identifier(name) => return is_column(None, name),
+        Expr::CompoundIdent(parts) => {
+            return matches!(&parts[..], [.., table, name] if is_column(Some(table), name));
+        }
+        Expr::Cast { type_name, .. } if type_name.is_some() => return false,
+        Expr::Binary { .. }
+        | Expr::Unary { .. }
+        | Expr::IsNull { .. }
+        | Expr::Between { .. }
+        | Expr::InList { .. }
+        | Expr::AnyAll { .. }
+        | Expr::Subscript { .. }
+        | Expr::Field { .. }
+        | Expr::Cast { .. }
+        | Expr::Case { .. }
+        | Expr::ArrayLiteral(_) => 1,
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+            over: None,
+            filter: None,
+            order_by,
+            function_id: None,
+        } if order_by.is_empty() && is_row_function(name, args.len()) => DEPTH_OF_FUNCTION,
+        Expr::Function { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Exists { .. }
+        | Expr::Subquery(_)
+        | Expr::Wildcard
+        | Expr::Default => return false,
+    };
+    let Some(depth) = depth.checked_sub(levels) else {
+        return false;
+    };
+    let mut is_fine = true;
+    for_each_child(e, &mut |e| {
+        is_fine = is_fine && is_row_expr(e, names, depth)
+    });
+    is_fine
+}
+
+fn is_row_function(name: &str, args: usize) -> bool {
+    let name = name.to_ascii_lowercase();
+    ROW_FUNCTIONS.contains(&&*name) || args == 2 && SOMETIMES_ROW_FUNCTIONS.contains(&&*name)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    use super::*;
+
+    /// What a thread without the session must not call.
+    #[rustfmt::skip]
+    const OTHER_FUNCTIONS: &[&str] = &[
+        // The session, its settings, and the catalog.
+        "__kvist_array_subquery", "__kvist_from", "__kvist_named", "__kvist_rec_tmp", "__kvist_regclass",
+        "__kvist_regclass_oid", "__kvist_regclass_text", "__kvist_regnamespace", "__kvist_regproc",
+        "__kvist_regproc_oid", "__kvist_regproc_text", "__kvist_regprocedure",
+        "__kvist_regprocedure_oid", "__kvist_regprocedure_text", "__kvist_regtype",
+        "__kvist_regtype_array", "acldefault", "col_description", "current_branch",
+        "current_database", "current_schema", "current_schemas", "current_setting", "current_user",
+        "currval", "format_type", "has_database_privilege", "has_function_privilege",
+        "has_schema_privilege", "has_sequence_privilege", "has_table_privilege", "kvist_branch",
+        "kvist_current_commit", "kvist_last_commit", "lastval", "obj_description",
+        "pg_backend_pid", "pg_collation_is_visible", "pg_current_wal_lsn", "pg_current_xact_id",
+        "pg_database_size", "pg_encoding_to_char", "pg_function_is_visible",
+        "pg_get_constraintdef", "pg_get_expr", "pg_get_function_arguments",
+        "pg_get_function_identity_arguments", "pg_get_function_result", "pg_get_functiondef",
+        "pg_get_indexdef", "pg_get_partkeydef", "pg_get_ruledef", "pg_get_serial_sequence",
+        "pg_get_statisticsobjdef_columns", "pg_get_triggerdef", "pg_get_userbyid",
+        "pg_get_viewdef", "pg_is_in_recovery", "pg_last_wal_replay_lsn", "pg_partition_ancestors",
+        "pg_partition_tree", "pg_relation_is_publishable", "pg_relation_size",
+        "pg_sequence_last_value", "pg_size_pretty", "pg_table_is_visible", "pg_table_size",
+        "pg_tablespace_location", "pg_total_relation_size", "pg_trigger_depth",
+        "pg_type_is_visible", "session_user", "shobj_description", "show_limit", "txid_current",
+        "version",
+        // The clock and random numbers.
+        "clock_timestamp", "current_date", "current_time", "gen_random_bytes", "gen_random_uuid",
+        "gen_uuid_v7", "localtime", "localtimestamp",
+        "now", "pg_postmaster_start_time", "random", "statement_timestamp",
+        "transaction_timestamp", "uuid_generate_v4", "uuidv7",
+        // Effects.
+        "kvist_register_read_set", "kvist_unregister_read_set",
+        "kvist_unregister_read_sets_by_prefix", "nextval", "pg_advisory_lock",
+        "pg_advisory_unlock", "pg_advisory_unlock_all", "pg_advisory_xact_lock", "pg_sleep",
+        "pg_try_advisory_lock", "pg_try_advisory_xact_lock", "set_config", "set_limit", "setval",
+        // More than one row, or made of several.
+        "aclexplode", "array_agg", "avg", "bit_and", "bit_or", "bit_xor", "bool_and", "bool_or",
+        "count", "cume_dist", "dense_rank", "every", "first_value", "generate_series",
+        "generate_subscripts", "json_agg", "json_array_elements", "json_array_elements_text",
+        "json_object_agg", "json_object_keys", "jsonb_agg", "jsonb_array_elements",
+        "jsonb_array_elements_text", "json_each", "json_each_text", "jsonb_each", "jsonb_each_text", "jsonb_object_agg",
+        "jsonb_object_keys", "jsonb_path_query", "lag", "last_value", "lead", "max", "min",
+        "nth_value", "ntile", "percent_rank", "percentile_cont", "percentile_disc", "rank",
+        "regexp_matches", "regexp_split_to_table", "row_number", "string_agg", "string_to_table",
+        "sum", "unnest",
+        // The whole row, or a search index.
+        "bm25_score", "fts_match", "row", "row_to_json", "rrf_score",
+    ];
+
+    /// What `sql` returns, and what the scans of it found here.
+    fn run(s: &mut Session, sql: &str) -> (usize, Vec<(usize, bool)>) {
+        FOUND.take();
+        let res = s.execute_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        (res.last().unwrap().rows.len(), FOUND.take())
+    }
+
+    fn with_table() -> Session {
+        let io = || Arc::new(kvist_store::SimIo::new());
+        let clock = Arc::new(kvist_store::SystemClock);
+        let config = kvist_store::StoreConfig::default();
+        let store = KvistStore::open_with_io(io(), io(), clock, config).unwrap();
+        let mut s = Session::new(store, "main");
+        s.execute_sql(
+            "SET statement_timeout = '60s';
+             SET pg_trgm.similarity_threshold = 1;
+             CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT, at TIMESTAMPTZ, tod TIME);
+             CREATE INDEX ON t (lower(name));
+             INSERT INTO t SELECT i, i % 10, 'Name ' || i, '2024-01-01', '10:00'
+             FROM generate_series(1, 2000) i",
+        )
+        .unwrap();
+        s
+    }
+
+    /// A scan ends as soon as it is known that the rows will not fit.
+    #[test]
+    fn a_scan_that_finds_too_much_ends_early() {
+        let rows_read = |bytes_per_row: &dyn Fn(usize) -> usize| {
+            let budget = Budget::new(1_000_000, 100_000);
+            (1..=100)
+                .find(|i| budget.spend(1000, &mut bytes_per_row(i * 1000)).is_err())
+                .map(|i| i * 1000)
+        };
+        // All rows together have 900 KB, 1.1 MB, 10 MB and 100 MB.
+        assert_eq!(rows_read(&|_| 9_000), None);
+        assert_eq!(rows_read(&|_| 11_000), Some(7_000));
+        assert_eq!(rows_read(&|_| 100_000), Some(2_000));
+        assert_eq!(rows_read(&|_| 1_000_000), Some(2_000));
+        // Nearly all is read before the last rows match: 3 MB and 10 MB of them.
+        let at_the_end = |bytes| move |row| if row > 90_000 { bytes } else { 0 };
+        assert_eq!(rows_read(&at_the_end(300_000)), None);
+        assert_eq!(rows_read(&at_the_end(1_000_000)), Some(95_000));
+        let budget = Budget::new(1000, 100);
+        assert!(budget.was_enough(4000) && !budget.was_enough(4001));
+    }
+
+    #[test]
+    fn only_rows_that_match_are_kept() {
+        let mut s = with_table();
+        for (condition, want) in [
+            ("name ILIKE '%99'", (20, true)),
+            ("n = 3", (200, true)),
+            ("name ILIKE '%99' AND name LIKE '%1%'", (11, true)),
+            (
+                "date_trunc('day', at AT TIME ZONE 'UTC') = '2024-01-01' AND id = n",
+                (9, true),
+            ),
+            // With the limit of the session.
+            ("name % 'Name 99'", (1, true)),
+            ("name % ANY (ARRAY['Name 98', 'Name 99'])", (2, true)),
+            // With the clock of the statement.
+            ("tod AT TIME ZONE 'Europe/Stockholm' IS NULL", (0, true)),
+            // The clock is folded into a constant before.
+            (
+                "name ILIKE '%99' AND at < now() - interval '1 day'",
+                (20, true),
+            ),
+            // Up to a condition that needs the session.
+            ("name ILIKE '%99' AND id IN (SELECT id FROM t)", (20, false)),
+            ("name ILIKE '%99' AND random() >= 0 AND n = 5", (20, false)),
+        ] {
+            let sql = format!("SELECT name FROM t WHERE {condition}");
+            let (_, found) = run(&mut s, &sql);
+            assert_eq!(found.first(), Some(&want), "{sql}");
+        }
+        for condition in [
+            "random() >= 0 AND name ILIKE '%99'",
+            "id IN (SELECT 5 + n FROM t LIMIT 1) AND name ILIKE '%'",
+            "t IS NOT NULL",
+            // These have a faster way.
+            "lower(name) = 'name 99'",
+            "id = 7 AND name ILIKE '%7'",
+        ] {
+            let sql = format!("SELECT name FROM t WHERE {condition}");
+            assert_eq!(run(&mut s, &sql).1, [], "{sql}");
+        }
+        // It runs once for each row of an enclosing query, but only if it needs that row.
+        for (name, want) in [("%9", vec![(200, false); 9]), ("none", vec![(0, false)])] {
+            let sql = format!(
+                "SELECT (SELECT count(*) FROM t WHERE name ILIKE '{name}' AND n + 0 = g)
+                 FROM generate_series(1, 9) g"
+            );
+            assert_eq!(run(&mut s, &sql), (9, want));
+        }
+        for (sql, want) in [
+            ("UPDATE t SET n = n WHERE name ILIKE '%99'", (20, true)),
+            ("DELETE FROM t WHERE name ILIKE '%77'", (20, true)),
+            ("SELECT count(*) FROM t WHERE name ILIKE '%99'", (20, true)),
+            (
+                "SELECT id FROM t WHERE name ILIKE '%9' ORDER BY name LIMIT 5",
+                (200, true),
+            ),
+        ] {
+            assert_eq!(run(&mut s, sql).1, [want], "{sql}");
+        }
+        // It stops at the limit.
+        let sql = "SELECT id FROM t WHERE name ILIKE '%9' LIMIT 5";
+        assert_eq!(run(&mut s, sql), (5, Vec::new()));
+        // One that fails is left to the usual way.
+        let sql = "SELECT id FROM t WHERE 1 / (id - 1500) = 5 AND n = 0";
+        assert_eq!(s.execute_sql(sql).unwrap_err().sqlstate(), "22012");
+        assert_eq!(FOUND.take(), []);
+    }
+
+    /// The deepest condition that is allowed fits on the stack of a thread. Deeper ones are left to
+    /// the usual way.
+    #[test]
+    fn nested_conditions_do_not_overflow_the_stack() {
+        let mut s = with_table();
+        let calls = |n| format!("{}name{} = ''", "lower(".repeat(n), ")".repeat(n));
+        let ors = |n: usize| vec!["name ILIKE 'x%'"; n].join(" OR ");
+        let is_used = |s: &mut Session, condition: String| {
+            let sql = format!("SELECT id FROM t WHERE {condition}");
+            !run(s, &sql).1.is_empty()
+        };
+        assert!(is_used(&mut s, calls(MAX_DEPTH / DEPTH_OF_FUNCTION - 1)));
+        assert!(!is_used(&mut s, calls(MAX_DEPTH / DEPTH_OF_FUNCTION + 1)));
+        assert!(is_used(&mut s, ors(MAX_DEPTH - 2)));
+        assert!(!is_used(&mut s, ors(MAX_DEPTH + 2)));
+    }
+
+    /// Every name in the source that is one of a built-in function.
+    fn builtin_names(dir: &Path, found: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                builtin_names(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                // Also the names in the long string of `builtins.rs`.
+                let words = source.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+                let is_name = |w: &&str| !w.is_empty() && *w != "__kvist_" && is_builtin(w);
+                found.extend(words.filter(is_name).map(str::to_ascii_lowercase));
+            }
+        }
+    }
+
+    /// A new function has to be put into one of the lists.
+    #[test]
+    fn every_function_is_sorted_by_what_it_needs() {
+        let mut names = BTreeSet::new();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        builtin_names(&source, &mut names);
+        assert!(names.len() > 250, "found only {}", names.len());
+        let lists = [ROW_FUNCTIONS, SOMETIMES_ROW_FUNCTIONS, OTHER_FUNCTIONS];
+        let wrong: Vec<_> = (names.iter())
+            .filter(|n| lists.iter().filter(|l| l.contains(&n.as_str())).count() != 1)
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "Does the result only depend on the arguments? Then add them to ROW_FUNCTIONS, or else \
+             to OTHER_FUNCTIONS: {wrong:?}"
+        );
+        // Those that other lists know to be volatile, to change, or to need the session.
+        for name in ROW_FUNCTIONS {
+            let call = Expr::Function {
+                name: name.to_string(),
+                function_id: None,
+                args: Vec::new(),
+                distinct: false,
+                over: None,
+                filter: None,
+                order_by: Vec::new(),
+            };
+            assert!(is_builtin(name), "{name}");
+            assert!(!contains_volatile(&call), "{name}");
+            assert!(!is_session_function(name) && !is_agg_name(name), "{name}");
+        }
+    }
+}

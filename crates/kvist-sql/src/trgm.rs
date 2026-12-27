@@ -62,6 +62,16 @@ pub(crate) fn use_session(limits: Limits, interrupt: Arc<Interrupt>) -> SessionG
     }
 }
 
+/// Those that this thread uses.
+pub(crate) fn limits() -> Limits {
+    LIMITS.get()
+}
+
+/// Use these until the last [`SessionGuard`] is dropped.
+pub(crate) fn switch_limits(limits: Limits) {
+    LIMITS.set(limits);
+}
+
 /// Does the result of an expression depend on the limits? Its types must be resolved.
 pub(crate) fn uses_limits(expr: &Expr) -> bool {
     use BinaryOp::*;
