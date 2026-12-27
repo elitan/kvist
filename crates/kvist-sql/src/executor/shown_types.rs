@@ -97,7 +97,7 @@ impl Session {
         for (column, shown) in columns.iter_mut().zip(shown) {
             let oid = match &shown.data_type {
                 DataType::Shown(t) if t.is_vector() => {
-                    column.own_oid = Some(t.oid).filter(|_| is_int_list(&column.data_type));
+                    column.own_oid = is_int_list(&column.data_type).then_some(t.oid);
                     continue;
                 }
                 DataType::Shown(t) => Some(t.oid),
