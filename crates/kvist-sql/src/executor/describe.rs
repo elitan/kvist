@@ -51,6 +51,8 @@ pub(super) struct Describer<'a> {
     views: Rc<RefCell<ColumnsOfViews>>,
     /// Look for operators that do not fit their operands, too. Needs the types of all parameters.
     check_types: bool,
+    /// Report a catalog column that does not exist, too.
+    check_catalog: bool,
 }
 
 /// What a subquery reads besides its own tables.
@@ -177,6 +179,7 @@ impl<'a> Describer<'a> {
             read_ctes: Rc::default(),
             views: Rc::default(),
             check_types: false,
+            check_catalog: false,
         }
     }
 
@@ -199,6 +202,7 @@ impl<'a> Describer<'a> {
             read_ctes: Rc::clone(&self.read_ctes),
             views: Rc::clone(&self.views),
             check_types: self.check_types,
+            check_catalog: self.check_catalog,
         }
     }
 
@@ -509,19 +513,22 @@ impl<'a> Describer<'a> {
         if let Ok(Some(table)) = self.session.resolve_table_cached(schema, name) {
             return table.columns.iter().map(info).chain([ctid()]).collect();
         }
-        let key = (
-            schema.map(str::to_ascii_lowercase),
-            name.to_ascii_lowercase(),
-        );
-        if let Some(columns) = self.session.virtual_columns.borrow().get(&key) {
-            self.unsure();
-            return columns.clone();
+        if let Ok(Some(columns)) = self.session.catalog_columns(schema, name) {
+            // Clients also ask for catalog columns that only PostgreSQL has.
+            if !self.check_catalog {
+                self.unsure();
+            }
+            return columns;
         }
         if self.depth >= MAX_VIEW_DEPTH {
             // Running the query fails here too.
             return self.unsure();
         }
-        let view_key = (key.0.clone(), key.1.clone(), self.depth);
+        let view_key = (
+            schema.map(str::to_ascii_lowercase),
+            name.to_ascii_lowercase(),
+            self.depth,
+        );
         if let Some(columns) = self.views.borrow().get(&view_key) {
             return columns.clone();
         }
@@ -530,16 +537,6 @@ impl<'a> Describer<'a> {
                 inner: root,
                 prefix: &self.session.db_prefix,
             };
-            let database = &self.session.database;
-            if let Some(table) =
-                resolve_virtual_table(&view, root, schema, name, database, &|_| Vec::new())?
-            {
-                // Clients also ask for catalog columns that only PostgreSQL has.
-                self.unsure();
-                let mut cache = self.session.virtual_columns.borrow_mut();
-                cache.insert(key.clone(), table.columns.clone());
-                return Ok((table.columns, None));
-            }
             let search_path = match schema {
                 Some(s) => vec![s.to_string()],
                 None => self.session.search_path(),
@@ -1423,6 +1420,33 @@ impl Session {
         self.interrupt.check()?;
         let first = describer.problems.take().first;
         first.map_or(Ok(()), Err)
+    }
+
+    /// Can there be a column or a function in `condition`, or in a query in it, that does not
+    /// exist?
+    pub(super) fn has_unknown_name(
+        &self,
+        condition: &Expr,
+        names: &Bindings,
+        types: &[DataType],
+        ctes: &CteMap,
+    ) -> bool {
+        if self.check_functions(condition).is_err() {
+            return true;
+        }
+        let params = RefCell::default();
+        let mut describer = Describer::new(self, Some(ctes));
+        describer.params = &params;
+        describer.check_catalog = true;
+        self.with_types(names, types, ctes, |env| {
+            let env = TypeEnv {
+                params: &params,
+                ..*env
+            };
+            describer.visit(condition, &env);
+        });
+        let problems = describer.problems.take();
+        problems.unsure || problems.first.is_some()
     }
 
     /// The columns of a view, as `pg_attribute` shows them.
