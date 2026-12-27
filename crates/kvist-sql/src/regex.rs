@@ -186,14 +186,14 @@ pub fn split(text: &str, pattern: &str, flags: Flags) -> SqlResult<Vec<String>> 
 }
 
 /// The flags of functions like `regexp_replace`, `regexp_match`, and `regexp_matches`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Flags {
     pub global: bool,
-    ignore_case: bool,
-    multi_line: bool,
-    dot_matches_new_line: bool,
-    expanded: bool,
-    literal: bool,
+    pub(crate) ignore_case: bool,
+    pub(crate) multi_line: bool,
+    pub(crate) dot_matches_new_line: bool,
+    pub(crate) expanded: bool,
+    pub(crate) literal: bool,
 }
 
 impl Default for Flags {

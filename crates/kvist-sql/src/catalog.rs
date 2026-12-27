@@ -2897,6 +2897,9 @@ pub fn format_pg_type(type_oid: i32, typmod: i32, enums: &[EnumSchema]) -> Strin
 pub struct ColumnInfo {
     pub name: String,
     pub data_type: DataType,
+    /// The OID of an enum or `varchar`, whose values are the same as those of `data_type`. Only in
+    /// what [`crate::Session::describe`] returns.
+    pub own_oid: Option<i32>,
 }
 
 #[cfg(test)]

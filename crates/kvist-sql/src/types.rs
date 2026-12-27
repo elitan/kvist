@@ -15,6 +15,7 @@ use crate::format;
 use crate::geo::functions::to_spatial;
 use crate::geo::{GeometryTypeConstraint, SpatialKind, SpatialValue};
 use crate::interval::{MICROS_PER_DAY, PgInterval};
+use crate::json_number;
 use crate::net::{PGSQL_AF_INET, PGSQL_AF_INET6, PgInet};
 use crate::numeric::PgNumeric;
 use crate::tsearch::{TsQuery, TsVector};
@@ -51,6 +52,36 @@ pub enum DataType {
     Array(Box<DataType>),
     /// An unsigned `int4`: the number of a row in the catalog.
     Oid,
+    /// Never the type of a value: for finding out which columns of a query have a type of their
+    /// own that is stored as `text`.
+    #[serde(skip)]
+    Shown(ShownType),
+}
+
+/// The OIDs of a type and of its array type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShownType {
+    pub oid: i32,
+    pub array: i32,
+}
+
+impl ShownType {
+    pub const VARCHAR: Self = Self {
+        oid: 1043,
+        array: 1015,
+    };
+    pub const VOID: Self = Self {
+        oid: 2278,
+        array: 0,
+    };
+
+    /// This type, or an array of it if `t` is one.
+    pub(crate) fn of(self, t: &DataType) -> DataType {
+        match t {
+            DataType::Array(_) => DataType::Array(Box::new(DataType::Shown(self))),
+            _ => DataType::Shown(self),
+        }
+    }
 }
 
 /// PostGIS types have no fixed OIDs. These are below those of enums.
@@ -102,6 +133,7 @@ impl DataType {
             Self::Int4 => 23,
             Self::Oid => 26,
             Self::Text => 25,
+            Self::Shown(t) => t.oid,
             Self::Cidr => 650,
             Self::Float4 => 700,
             Self::Float8 => 701,
@@ -178,7 +210,7 @@ impl DataType {
             Self::Float4 => "float4".into(),
             Self::Float8 => "float8".into(),
             Self::Numeric => "numeric".into(),
-            Self::Text => "text".into(),
+            Self::Text | Self::Shown(_) => "text".into(),
             Self::Bytea => "bytea".into(),
             Self::Uuid => "uuid".into(),
             Self::Inet => "inet".into(),
@@ -210,7 +242,7 @@ impl DataType {
             Self::Float4 => "real".into(),
             Self::Float8 => "double precision".into(),
             Self::Numeric => "numeric".into(),
-            Self::Text => "text".into(),
+            Self::Text | Self::Shown(_) => "text".into(),
             Self::Bytea => "bytea".into(),
             Self::Uuid => "uuid".into(),
             Self::Inet => "inet".into(),
@@ -457,7 +489,23 @@ impl Value {
     pub fn as_timestamp_us(&self) -> Option<i64> {
         match self {
             Self::Timestamp(us) | Self::LocalTimestamp(us) => Some(*us),
-            Self::Date(d) => Some(i64::from(*d).saturating_mul(86_400_000_000)),
+            Self::Date(d) => Some(match format::infinity_of_days(*d) {
+                Some(true) => i64::MAX,
+                Some(false) => i64::MIN,
+                // Dates reach further than timestamps, but not as far as infinity.
+                None => (i64::from(*d).saturating_mul(86_400_000_000)).min(i64::MAX - 1),
+            }),
+            _ => None,
+        }
+    }
+
+    /// `Some(true)` if this is the date, timestamp or interval `infinity`, and `Some(false)` if it
+    /// is `-infinity`.
+    pub fn infinity(&self) -> Option<bool> {
+        match self {
+            Self::Timestamp(us) | Self::LocalTimestamp(us) => format::infinity_of_micros(*us),
+            Self::Date(d) => format::infinity_of_days(*d),
+            Self::Interval(iv) => iv.infinity(),
             _ => None,
         }
     }
@@ -540,8 +588,8 @@ impl Value {
                 (_, "") => None,
                 (serde_json::Value::Null, _) => return Ok(Value::Null),
                 (serde_json::Value::Bool(b), "boolean") => Some(Value::Bool(*b)),
-                (serde_json::Value::Number(n), "numeric") => {
-                    Some(Value::Numeric(PgNumeric::parse(&n.to_string())?))
+                (j, "numeric") if let Some(n) = json_number::to_numeric(j)? => {
+                    Some(Value::Numeric(n))
                 }
                 _ => {
                     return Err(SqlError::Pg {
@@ -612,7 +660,7 @@ impl Value {
             }
             DataType::Numeric => Ok(Value::Numeric(self.as_numeric()?.unwrap())),
             DataType::Interval => Ok(Value::Interval(self.as_interval()?.unwrap())),
-            DataType::Text => Ok(Value::Text(match self {
+            DataType::Text | DataType::Shown(_) => Ok(Value::Text(match self {
                 // A cast spells booleans out; plain output does not.
                 Self::Bool(b) => b.to_string(),
                 // PostgreSQL `inet::text` (`network_show`) always includes `/prefixlen`.
@@ -645,17 +693,29 @@ impl Value {
             DataType::Date => match self {
                 Self::Date(d) => Ok(Self::Date(*d)),
                 Self::Timestamp(us) | Self::LocalTimestamp(us) => {
-                    Ok(Self::Date(us.div_euclid(86_400_000_000) as i32))
+                    Ok(Self::Date(match self.infinity() {
+                        Some(true) => i32::MAX,
+                        Some(false) => i32::MIN,
+                        None => us.div_euclid(86_400_000_000) as i32,
+                    }))
                 }
                 Self::Text(s) => parse_date(s).map(Self::Date),
                 _ => Err(SqlError::invalid_value("cannot cast to date")),
             },
+            DataType::Time | DataType::Timetz
+                if self.as_timestamp_us().is_some() && self.infinity().is_some() =>
+            {
+                Ok(Self::Null)
+            }
             DataType::Time => match self {
                 Self::Time(us) => Ok(Self::Time(*us)),
                 Self::Timetz(t) => Ok(Self::Time(t.micros)),
                 Self::Timestamp(us) | Self::LocalTimestamp(us) => {
                     Ok(Self::Time(us.rem_euclid(MICROS_PER_DAY)))
                 }
+                Self::Interval(iv) if iv.infinity().is_some() => Err(SqlError::datetime_range(
+                    "cannot convert infinite interval to time",
+                )),
                 Self::Interval(iv) => Ok(Self::Time(iv.micros.rem_euclid(MICROS_PER_DAY))),
                 Self::Text(s) => parse_time(s).map(Self::Time),
                 _ => Err(self.cannot_cast(target)),
@@ -674,6 +734,9 @@ impl Value {
                 let zoned = *target == DataType::Timestamptz;
                 let us = match self {
                     Self::Timestamp(us) | Self::LocalTimestamp(us) | Self::Int64(us) => *us,
+                    Self::Date(_) if self.infinity().is_some() => {
+                        self.as_timestamp_us().unwrap_or_default()
+                    }
                     Self::Date(d) => (i64::from(*d).checked_mul(86_400_000_000))
                         .ok_or_else(|| SqlError::datetime_range("timestamp out of range"))?,
                     Self::Text(s) if zoned => parse_timestamp(s)?,
@@ -838,6 +901,9 @@ impl Value {
         fn has_whole_number(j: &serde_json::Value) -> bool {
             match j {
                 serde_json::Value::Number(n) => n.as_f64().is_none_or(|f| f.fract() == 0.0),
+                j if let Some(digits) = json_number::digits(j) => {
+                    !json_number::strip_zeros(digits).contains('.')
+                }
                 serde_json::Value::Array(items) => items.iter().any(has_whole_number),
                 serde_json::Value::Object(map) => map.values().any(has_whole_number),
                 _ => false,
@@ -869,7 +935,11 @@ impl Value {
             }
             Self::Interval(iv) => iv.index_key_text(),
             Self::Inet(net) => net.to_text_cast(),
-            Self::Jsonb(j) => j.to_string(),
+            Self::Jsonb(j) => {
+                let mut out = String::new();
+                json_number::write_plain(j, &json_number::key_text, &mut out);
+                out
+            }
             Self::Array(items) => array_text(items, &Self::index_key_text),
             _ => self.to_pg_text(),
         }
@@ -907,7 +977,7 @@ impl Value {
             (Self::Jsonb(a), Self::Jsonb(b)) => Some(format::cmp_jsonb(a, b)),
             (Self::Vector(a), Self::Vector(b)) => Some(cmp_vectors(a, b)),
             // `NULL` items are equal to each other and larger than any value.
-            (Self::Array(a), Self::Array(b)) => Some(a.cmp(b)),
+            (Self::Array(a), Self::Array(b)) => Some(cmp_arrays(a, b)),
             (Self::Row(a), Self::Row(b)) => Some(a.compare(b)),
             (Self::Text(a), b) => b.cmp_literal(a).map(Ordering::reverse),
             (a, Self::Text(b)) => a.cmp_literal(b),
@@ -922,6 +992,27 @@ impl Value {
 /// PostgreSQL's order: NaN equals itself and is larger than anything else.
 fn cmp_f64(a: f64, b: f64) -> Ordering {
     (a.partial_cmp(&b)).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+}
+
+/// By all items, however they are nested, then by the number of them, and then by the shape.
+fn cmp_arrays(a: &[Value], b: &[Value]) -> Ordering {
+    let is_nested = |items: &[Value]| matches!(items.first(), Some(Value::Array(_)));
+    if !is_nested(a) && !is_nested(b) {
+        return a.cmp(b);
+    }
+    let dimensions = |items| array_dimensions(items).unwrap_or_default();
+    (flat_items(a).cmp(flat_items(b))).then_with(|| {
+        let (a, b) = (dimensions(a), dimensions(b));
+        a.len().cmp(&b.len()).then_with(|| a.cmp(&b))
+    })
+}
+
+/// The items of an array of any number of dimensions.
+fn flat_items<'a>(items: &'a [Value]) -> Box<dyn Iterator<Item = &'a Value> + 'a> {
+    Box::new(items.iter().flat_map(|item| match item {
+        Value::Array(inner) => flat_items(inner),
+        item => Box::new(std::iter::once(item)),
+    }))
 }
 
 /// By component, and then by the number of dimensions.
@@ -1639,7 +1730,7 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
         }
         Value::Jsonb(j) => {
             out.push(9);
-            let s = j.to_string();
+            let s = format::encode_jsonb(j);
             let b = s.as_bytes();
             out.extend_from_slice(&(b.len() as u32).to_le_bytes());
             out.extend_from_slice(b);
@@ -1903,8 +1994,11 @@ pub fn parse_date(s: &str) -> SqlResult<i32> {
 /// Parse a `TIMESTAMPTZ`. Without an offset it is in UTC.
 pub fn parse_timestamp(s: &str) -> SqlResult<i64> {
     let parsed = parse_datetime(s, "timestamp")?;
+    if format::infinity_of_micros(parsed.local).is_some() {
+        return Ok(parsed.local);
+    }
     (parsed.local.checked_sub(parsed.offset))
-        .filter(|us| *us >= format::MIN_TIMESTAMP)
+        .filter(|us| (format::MIN_TIMESTAMP..i64::MAX).contains(us))
         .ok_or_else(|| SqlError::datetime_range("timestamp out of range"))
 }
 
@@ -1923,6 +2017,18 @@ pub(crate) struct DateTimeInput {
 pub(crate) fn parse_datetime(s: &str, ty: &str) -> SqlResult<DateTimeInput> {
     let fail = |problem: Problem| problem.of(s, ty);
     let range = || Problem::Range.of(s, ty);
+    if let Some(positive) = format::parse_infinity(s) {
+        let (day, local) = match positive {
+            true => (i32::MAX, i64::MAX),
+            false => (i32::MIN, i64::MIN),
+        };
+        return Ok(DateTimeInput {
+            day,
+            local,
+            offset: 0,
+            time_us: None,
+        });
+    }
     let (t, bc) = match s.trim() {
         t if t.len() > 3 && t.as_bytes()[t.len() - 3..].eq_ignore_ascii_case(b" bc") => {
             (&t[..t.len() - 3], true)

@@ -90,6 +90,7 @@ mod savepoint_tests;
 mod select;
 mod sequences;
 mod settings;
+mod shown_types;
 mod srf;
 mod stream;
 mod subquery;
@@ -2785,6 +2786,7 @@ impl Session {
                 let column = ColumnInfo {
                     name: lower,
                     data_type: DataType::Text,
+                    own_oid: None,
                 };
                 Ok(QueryResult {
                     command_tag: "SHOW".into(),
@@ -5121,6 +5123,7 @@ impl Session {
             .map(|(ci, cname)| ColumnInfo {
                 name: cname.clone(),
                 data_type: schema.columns[*ci].data_type.clone(),
+                own_oid: None,
             })
             .collect();
         let decoder = RowDecoder::new(&schema);
@@ -7722,6 +7725,9 @@ impl Session {
                     });
                 }
             };
+            if step.infinity().is_some() {
+                return Err(bad("step size cannot be infinite"));
+            }
             let dir = step.total_micros_for_cmp().signum();
             if dir == 0 {
                 return Err(zero_step());
@@ -8452,6 +8458,7 @@ impl Session {
                         | "pg_get_function_result"
                         | "pg_get_triggerdef"
                         | "pg_trigger_depth"
+                        | "pg_sleep"
                 ) =>
             {
                 let lname = name.to_ascii_lowercase();
@@ -8586,6 +8593,7 @@ impl Session {
                     | "pg_get_function_result" => self.function_text(&lname, vals.first()),
                     "pg_get_triggerdef" => self.trigger_text(&vals),
                     "pg_trigger_depth" => Ok(Value::Int64(self.trigger_depth.get())),
+                    "pg_sleep" => self.sleep(&vals),
                     "set_limit" => {
                         let [limit] = &vals[..] else {
                             return Err(crate::extensions::undefined_function(&lname, &vals));
@@ -8821,6 +8829,30 @@ impl Session {
                 crate::eval::eval_unary(*op, v)
             }
             _ => eval_expr(expr, env),
+        }
+    }
+
+    /// `pg_sleep(seconds)`. It returns `void`, which looks like an empty text.
+    #[inline(never)]
+    fn sleep(&self, args: &[Value]) -> SqlResult<Value> {
+        let [seconds] = args else {
+            return Err(crate::extensions::undefined_function("pg_sleep", args));
+        };
+        count_volatile_call();
+        let Some(seconds) = seconds.as_f64()? else {
+            return Ok(Value::Null);
+        };
+        let start = std::time::Instant::now();
+        // More than a client can wait for.
+        let total = std::time::Duration::try_from_secs_f64(seconds.clamp(0.0, 1e15));
+        let total = total.unwrap_or_default();
+        loop {
+            self.interrupt.check()?;
+            let rest = total.saturating_sub(start.elapsed());
+            if rest.is_zero() {
+                return Ok(Value::Text(String::new()));
+            }
+            std::thread::sleep(rest.min(kvist_store::LOCK_POLL));
         }
     }
 
@@ -9199,6 +9231,17 @@ impl Session {
                             }
                         }
                     }
+                    if let Some(fraction) = fraction_argument(ae) {
+                        let env = RowEnv {
+                            col_names: col_bindings,
+                            values: &sample_row,
+                            types: col_types,
+                            params,
+                            active_branch: &self.branch,
+                            outer: &outer,
+                        };
+                        st.set_fraction(self.eval_expr_full(fraction, &env, ctes)?);
+                    }
                     states.push(st);
                 }
                 groups.insert(gkey.clone(), (sample_row, states));
@@ -9209,14 +9252,24 @@ impl Session {
         if groups.is_empty() && sel.group_by.is_empty() {
             let empty_env = RowEnv::empty(params, &self.branch);
             let gkey = GroupKey(Vec::new());
-            let states = agg_exprs
-                .iter()
-                .map(|ae| make_agg_state(ae, &empty_env))
-                .collect();
-            groups.insert(
-                gkey.clone(),
-                (vec![Value::Null; col_bindings.len()], states),
-            );
+            let row = vec![Value::Null; col_bindings.len()];
+            let mut states = Vec::with_capacity(agg_exprs.len());
+            for ae in &agg_exprs {
+                let mut state = make_agg_state(ae, &empty_env);
+                if let Some(fraction) = fraction_argument(ae) {
+                    let env = RowEnv {
+                        col_names: col_bindings,
+                        values: &row,
+                        types: col_types,
+                        params,
+                        active_branch: &self.branch,
+                        outer: &outer,
+                    };
+                    state.set_fraction(self.eval_expr_full(fraction, &env, ctes)?);
+                }
+                states.push(state);
+            }
+            groups.insert(gkey.clone(), (row, states));
             group_order.push(gkey);
         }
 
@@ -9596,6 +9649,7 @@ impl Session {
         let cols = vec![ColumnInfo {
             name: "QUERY PLAN".into(),
             data_type: DataType::Text,
+            own_oid: None,
         }];
         let rows = lines.into_iter().map(|l| vec![Value::Text(l)]).collect();
         Ok(QueryResult::rows(cols, rows))
@@ -10228,7 +10282,8 @@ pub(crate) fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
             Ok((v.cast_to(&DataType::Int8)?, true))
         }
         (Value::Timestamp(us) | Value::LocalTimestamp(us), DataType::Date) => {
-            let exact = us.rem_euclid(86_400_000_000) == 0;
+            let exact = us.rem_euclid(86_400_000_000) == 0
+                || crate::format::infinity_of_micros(us).is_some();
             Ok((Value::Timestamp(us).cast_to(dt)?, exact))
         }
         (Value::Timetz(t), DataType::Time) => Ok(match t.offset {
@@ -11408,6 +11463,11 @@ pub(crate) fn is_agg_name(name: &str) -> bool {
             | "bool_and"
             | "bool_or"
             | "every"
+            | "bit_and"
+            | "bit_or"
+            | "bit_xor"
+            | "percentile_cont"
+            | "percentile_disc"
             | "array_agg"
             | "string_agg"
             | "json_agg"
@@ -11415,6 +11475,21 @@ pub(crate) fn is_agg_name(name: &str) -> bool {
             | "json_object_agg"
             | "jsonb_object_agg"
     )
+}
+
+/// The argument before `WITHIN GROUP`, which has one value per group.
+pub(crate) fn fraction_argument(call: &Expr) -> Option<&Expr> {
+    match call {
+        Expr::Function { name, args, .. } if is_ordered_set(name) => args.get(1),
+        _ => None,
+    }
+}
+
+/// Aggregates with `WITHIN GROUP`. The parser puts the expression to sort by before the others.
+pub(crate) fn is_ordered_set(name: &str) -> bool {
+    ["percentile_cont", "percentile_disc"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
 }
 
 /// Functions that need the session, so `eval_expr` does not know them.
@@ -11451,6 +11526,7 @@ fn is_session_function(name: &str) -> bool {
             | "pg_get_function_result"
             | "pg_get_triggerdef"
             | "pg_trigger_depth"
+            | "pg_sleep"
     ) || is_sequence_function(name)
         || is_kvist_session_fn(name)
         || !is_builtin(name)
@@ -11543,6 +11619,7 @@ fn contains_volatile(expr: &Expr) -> bool {
                     | "set_limit"
                     | "nextval"
                     | "setval"
+                    | "pg_sleep"
             ) || !is_builtin(name)
                 || any(args)
         }

@@ -306,6 +306,15 @@ pub(crate) fn arithmetic(op: BinaryOp, l: Value, r: Value) -> SqlResult<Value> {
         crate::typing::undefined_operator(&l.data_type(), op, &r.data_type())
     };
     let (l, r) = with_literals(op, l, r)?;
+    if let (Add | Sub, Value::Time(_) | Value::Timetz(_), Value::Interval(iv))
+    | (Add, Value::Interval(iv), Value::Time(_) | Value::Timetz(_)) = (op, &l, &r)
+        && iv.infinity().is_some()
+    {
+        return Err(SqlError::datetime_range(match op {
+            Add => "cannot add infinite interval to time",
+            _ => "cannot subtract infinite interval from time",
+        }));
+    }
     Ok(match (op, l, r) {
         (Add, Value::Date(d), Value::Time(us)) | (Add, Value::Time(us), Value::Date(d)) => {
             Value::LocalTimestamp(on_day(d, us)?)
@@ -354,7 +363,11 @@ fn time_as_interval(micros: i64) -> Value {
 }
 
 fn on_day(day: i32, micros: i64) -> SqlResult<i64> {
-    crate::eval::date_as_timestamp(day)?
+    let midnight = crate::eval::date_as_timestamp(day)?;
+    if crate::format::infinity_of_micros(midnight).is_some() {
+        return Ok(midnight);
+    }
+    midnight
         .checked_add(micros)
         .filter(|us| *us >= crate::format::MIN_TIMESTAMP)
         .ok_or_else(|| SqlError::datetime_range("timestamp out of range"))

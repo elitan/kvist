@@ -120,6 +120,7 @@ pub fn json_to_tsvector(config: Config, json: &serde_json::Value) -> TsVector {
     fn collect<'a>(json: &'a serde_json::Value, out: &mut Vec<&'a str>) {
         match json {
             serde_json::Value::String(s) => out.push(s),
+            json if crate::json_number::is_scalar(json) => {}
             serde_json::Value::Array(items) => items.iter().for_each(|v| collect(v, out)),
             serde_json::Value::Object(map) => {
                 // `jsonb` orders keys by length, then by bytes.

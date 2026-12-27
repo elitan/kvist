@@ -282,6 +282,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             columns.push(ColumnInfo {
                 name: self.function.variables[*variable].name.clone(),
                 data_type: slot.ty.data_type().unwrap_or(DataType::Text),
+                own_oid: None,
             });
             values.push(slot.value.clone().into_value()?);
         }
@@ -1796,6 +1797,7 @@ fn unnamed_columns(values: &[Value]) -> Columns {
     let column = |(i, v): (usize, &Value)| ColumnInfo {
         name: format!("f{}", i + 1),
         data_type: v.data_type(),
+        own_oid: None,
     };
     values.iter().enumerate().map(column).collect()
 }

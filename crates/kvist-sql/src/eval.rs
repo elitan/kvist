@@ -40,6 +40,7 @@ use crate::error::{SqlError, SqlResult};
 use crate::extensions;
 use crate::helpers::{self, quote_literal};
 use crate::interval::PgInterval;
+use crate::json_number::{self, Kind};
 use crate::multimodal::{
     VectorMetric, inline_bm25_score, jsonb_contains, jsonb_get, vector_distance,
 };
@@ -536,7 +537,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                 Ok(Value::LocalTimestamp(iv.sub_from_timestamp_us(ts)?))
             }
             (Value::Date(d), Value::Int64(delta)) => shift_date(d, delta.checked_neg()),
-            (Value::Date(a), Value::Date(b)) => Ok(Value::Int64(a as i64 - b as i64)),
+            (Value::Date(a), Value::Date(b)) => days_between(a, b),
             (Value::Interval(a), Value::Interval(b)) => a.sub(b).map(Value::Interval),
             (Value::Interval(a), Value::Text(b)) => {
                 a.sub(PgInterval::parse(&b)?).map(Value::Interval)
@@ -557,18 +558,8 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                     _ => r,
                 };
                 match (l.as_timestamp_us(), r.as_timestamp_us(), &l, &r) {
-                    (Some(_), Some(_), Value::Date(a), Value::Date(b)) => {
-                        Ok(Value::Int64(i64::from(*a) - i64::from(*b)))
-                    }
-                    (Some(a), Some(b), ..) => {
-                        let us = a.checked_sub(b).ok_or_else(ts_range)?;
-                        let days = us / crate::interval::MICROS_PER_DAY;
-                        Ok(Value::Interval(PgInterval::new(
-                            0,
-                            days as i32,
-                            us % crate::interval::MICROS_PER_DAY,
-                        )))
-                    }
+                    (Some(_), Some(_), Value::Date(a), Value::Date(b)) => days_between(*a, *b),
+                    (Some(a), Some(b), ..) => time_between(a, b).map(Value::Interval),
                     _ => arithmetic(op, l, r),
                 }
             }
@@ -611,10 +602,17 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
             let b = rv.as_i64()?.unwrap_or(0);
             Ok(Value::Int64(a | b))
         }
+        BinaryOp::BitXor => {
+            let a = lv.as_i64()?.unwrap_or(0);
+            let b = rv.as_i64()?.unwrap_or(0);
+            Ok(Value::Int64(a ^ b))
+        }
         BinaryOp::Concat => concat(lv, rv),
-        BinaryOp::Like | BinaryOp::ILike => {
-            let ignore_case = op == BinaryOp::ILike;
-            sql_like(&lv.to_pg_text(), &rv.to_pg_text(), ignore_case).map(Value::Bool)
+        BinaryOp::Like | BinaryOp::ILike | BinaryOp::NotLike | BinaryOp::NotILike => {
+            let ignore_case = matches!(op, BinaryOp::ILike | BinaryOp::NotILike);
+            let negated = matches!(op, BinaryOp::NotLike | BinaryOp::NotILike);
+            let hit = sql_like(&lv.to_pg_text(), &rv.to_pg_text(), ignore_case)?;
+            Ok(Value::Bool(hit != negated))
         }
         BinaryOp::RegexMatch
         | BinaryOp::RegexIMatch
@@ -632,7 +630,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
             let found = if matches!(op, BinaryOp::JsonGet | BinaryOp::JsonGetText) {
                 match rv {
                     // To PostgreSQL, a scalar is an array of one here.
-                    Value::Int64(0 | -1) if !j.is_array() && !j.is_object() => Some(j),
+                    Value::Int64(0 | -1) if json_number::is_scalar(&j) => Some(j),
                     rv => jsonb_get(&j, &rv),
                 }
             } else {
@@ -677,6 +675,14 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                 Ok(Value::Bool(jsonb_contains(&rj, &lj)))
             }
         },
+        BinaryOp::ArrayOverlap | BinaryOp::ShiftLeft | BinaryOp::ShiftRight
+            if matches!(lv, Value::Inet(_)) || matches!(rv, Value::Inet(_)) =>
+        {
+            crate::net::compare_networks(op, &lv, &rv)
+        }
+        BinaryOp::NetWithinEq | BinaryOp::NetContainsEq => {
+            crate::net::compare_networks(op, &lv, &rv)
+        }
         BinaryOp::ArrayOverlap => match &array_operands(lv, rv)? {
             (Value::Array(la), Value::Array(ra)) => {
                 let (la, ra) = (flat_items(la), flat_items(ra));
@@ -742,6 +748,9 @@ fn eval_shift(
     rv: Value,
     env: &RowEnv<'_>,
 ) -> SqlResult<Value> {
+    if matches!(lv, Value::Inet(_)) || matches!(rv, Value::Inet(_)) {
+        return eval_binary(op, lv, rv);
+    }
     let name = crate::typing::unresolved_shift(op, left, env).unwrap_or(shift_name(op, &lv));
     helpers::shift(name, lv, rv)
 }
@@ -759,6 +768,9 @@ fn shift_name(op: BinaryOp, v: &Value) -> &'static str {
 
 /// Dates go further than timestamps.
 pub(crate) fn date_as_timestamp(days: i32) -> SqlResult<i64> {
+    if crate::format::infinity_of_days(days).is_some() {
+        return Ok(Value::Date(days).as_timestamp_us().unwrap_or_default());
+    }
     (i64::from(days).checked_mul(crate::interval::MICROS_PER_DAY))
         .ok_or_else(|| SqlError::datetime_range("date out of range for timestamp"))
 }
@@ -816,7 +828,11 @@ pub(crate) fn jsonb_as_text(j: serde_json::Value) -> Value {
 fn jsonb_delete(j: serde_json::Value, key: &Value) -> SqlResult<serde_json::Value> {
     use serde_json::Value as Json;
     match (j, key) {
-        (Json::Object(_) | Json::Array(_), Value::Null) => Ok(Json::Null),
+        (j, _) if json_number::is_scalar(&j) => Err(SqlError::Pg {
+            code: "22023",
+            message: "cannot delete from scalar".into(),
+        }),
+        (_, Value::Null) => Ok(Json::Null),
         (Json::Object(_), Value::Int64(_)) => Err(SqlError::Pg {
             code: "22023",
             message: "cannot delete from object using integer index".into(),
@@ -841,10 +857,7 @@ fn jsonb_delete(j: serde_json::Value, key: &Value) -> SqlResult<serde_json::Valu
             items.retain(|v| !v.as_str().is_some_and(|s| keys.iter().any(|k| k == s)));
             Ok(Json::Array(items))
         }
-        _ => Err(SqlError::Pg {
-            code: "22023",
-            message: "cannot delete from scalar".into(),
-        }),
+        (j, _) => Ok(j),
     }
 }
 
@@ -925,8 +938,11 @@ fn concat(l: Value, r: Value) -> SqlResult<Value> {
 /// Two objects are merged; anything else is joined as arrays.
 fn jsonb_concat(a: serde_json::Value, b: serde_json::Value) -> serde_json::Value {
     use serde_json::Value as Json;
+    let are_objects = [&a, &b]
+        .iter()
+        .all(|j| json_number::kind(j) == Kind::Object);
     match (a, b) {
-        (Json::Object(mut a), Json::Object(b)) => {
+        (Json::Object(mut a), Json::Object(b)) if are_objects => {
             a.extend(b);
             Json::Object(a)
         }
@@ -1000,7 +1016,36 @@ fn ts_range() -> SqlError {
     SqlError::datetime_range("timestamp out of range")
 }
 
+/// `date - date`
+fn days_between(a: i32, b: i32) -> SqlResult<Value> {
+    use crate::format::infinity_of_days;
+    if infinity_of_days(a).or(infinity_of_days(b)).is_some() {
+        return Err(SqlError::datetime_range("cannot subtract infinite dates"));
+    }
+    Ok(Value::Int64(i64::from(a) - i64::from(b)))
+}
+
+/// `timestamp - timestamp`
+fn time_between(a: i64, b: i64) -> SqlResult<PgInterval> {
+    use crate::format::infinity_of_micros;
+    if infinity_of_micros(a).or(infinity_of_micros(b)).is_some() {
+        let interval = |us| match infinity_of_micros(us) {
+            Some(true) => PgInterval::INFINITY,
+            Some(false) => PgInterval::NEG_INFINITY,
+            None => PgInterval::default(),
+        };
+        return interval(a).sub(interval(b));
+    }
+    let us = a.checked_sub(b).ok_or_else(ts_range)?;
+    let days = us / crate::interval::MICROS_PER_DAY;
+    let rest = us % crate::interval::MICROS_PER_DAY;
+    Ok(PgInterval::new(0, days as i32, rest))
+}
+
 fn shift_date(d: i32, days: Option<i64>) -> SqlResult<Value> {
+    if crate::format::infinity_of_days(d).is_some() {
+        return Ok(Value::Date(d));
+    }
     days.and_then(|n| i64::from(d).checked_add(n))
         .filter(|n| crate::format::DATE_RANGE.contains(n))
         .map(|n| Value::Date(n as i32))
@@ -1327,7 +1372,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         "starts_with" => eval_starts_with(args, env),
         "hashtext" | "hashtextextended" => eval_hashtext(&fname, args, env),
         "array_fill" => eval_array_fill(args, env),
-        "jsonb_path_query_array" | "jsonb_path_query_first" => {
+        "jsonb_path_exists" | "jsonb_path_query_array" | "jsonb_path_query_first" => {
             eval_jsonb_path_scalar(&fname, args, env)
         }
         "regexp_match" => eval_regexp_match(args, env),
@@ -1815,13 +1860,13 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             let Value::Jsonb(j) = v.cast_to(&DataType::Jsonb)? else {
                 return Ok(Value::Null);
             };
-            let t = match j {
-                serde_json::Value::Object(_) => "object",
-                serde_json::Value::Array(_) => "array",
-                serde_json::Value::String(_) => "string",
-                serde_json::Value::Number(_) => "number",
-                serde_json::Value::Bool(_) => "boolean",
-                serde_json::Value::Null => "null",
+            let t = match json_number::kind(&j) {
+                Kind::Object => "object",
+                Kind::Array => "array",
+                Kind::String => "string",
+                Kind::Number => "number",
+                Kind::Bool => "boolean",
+                Kind::Null => "null",
             };
             Ok(Value::Text(t.into()))
         }
@@ -2031,6 +2076,8 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 Some(crate::encoding::call)
             } else if crate::net::is_function(other) {
                 Some(crate::net::call)
+            } else if crate::scalar::is_function(other) && !crate::executor::is_agg_name(other) {
+                Some(crate::scalar::call)
             } else {
                 None
             };
@@ -2305,7 +2352,9 @@ fn eval_jsonb_path_scalar(fname: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlRe
     let Some(items) = crate::jsonpath::eval_jsonb_path(fname, &vals)? else {
         return Ok(Value::Null);
     };
-    if fname == "jsonb_path_query_array" {
+    if fname == "jsonb_path_exists" {
+        Ok(Value::Bool(!items.is_empty()))
+    } else if fname == "jsonb_path_query_array" {
         Value::jsonb(serde_json::Value::Array(items))
     } else {
         Ok(items
@@ -2675,13 +2724,7 @@ pub fn value_to_json(v: Value) -> serde_json::Value {
             let text = crate::format::timestamp_text(us, zone);
             serde_json::Value::String(text.replacen(' ', "T", 1))
         }
-        Value::Numeric(n) => {
-            let s = n.to_pg_text();
-            match serde_json::from_str(&s) {
-                Ok(j) => j,
-                Err(_) => serde_json::Value::String(s),
-            }
-        }
+        Value::Numeric(n) if n.is_finite() => json_number::from_numeric_text(&n.to_pg_text()),
         Value::Text(s) => serde_json::Value::String(s),
         Value::Jsonb(j) => j,
         Value::Spatial(s) => s.to_json(),

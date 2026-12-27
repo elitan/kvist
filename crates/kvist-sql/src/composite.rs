@@ -207,6 +207,7 @@ impl RowType {
         let column = |f: &RowField| ColumnInfo {
             name: f.name.clone(),
             data_type: f.data_type.clone(),
+            own_oid: None,
         };
         self.fields().iter().map(column).collect()
     }

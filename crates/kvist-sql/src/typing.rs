@@ -16,7 +16,7 @@ use crate::geo::{self, SpatialKind};
 use crate::parser::argument_value;
 use crate::parser::optional_rows::marked;
 use crate::tsearch::functions::{operator_type, result_type};
-use crate::types::{DataType, Value};
+use crate::types::{DataType, ShownType, Value};
 
 /// The columns that an expression can refer to.
 pub(crate) struct TypeEnv<'a> {
@@ -31,6 +31,8 @@ pub(crate) struct TypeEnv<'a> {
     /// Types of the columns of a query.
     pub subquery: &'a dyn Fn(&Query, &TypeEnv<'_>) -> Vec<Option<DataType>>,
     pub functions: &'a dyn UserFunctions,
+    /// Only for the description of a result.
+    pub shown: Option<&'a dyn NamedTypes>,
 }
 
 /// The functions that are not built in.
@@ -56,9 +58,99 @@ pub(crate) trait UserFunctions {
     /// The composite type with this name, if there is one.
     fn named_type(&self, name: &str) -> Option<RowType>;
 
+    /// The name of the enum that a call returns.
+    fn result_name(
+        &self,
+        _name: &str,
+        _function_id: Option<u32>,
+        _args: &[Expr],
+        _types: &[Option<DataType>],
+    ) -> Option<String> {
+        None
+    }
+
     /// Whether an enum type with this name exists.
     fn is_enum(&self, _name: &str) -> bool {
         false
+    }
+}
+
+/// Finds the types that only the description of a result has.
+pub(crate) trait NamedTypes {
+    /// The enum with this name.
+    fn named(&self, name: &str) -> Option<ShownType>;
+}
+
+/// `t` without types that only the description of a result has.
+pub(crate) fn plain(t: &T) -> T {
+    match t {
+        T::Shown(_) => T::Text,
+        T::Array(item) => T::Array(Box::new(plain(item))),
+        t => t.clone(),
+    }
+}
+
+/// `type_of` for the description of a result. `None` if there is nothing special to it.
+fn shown_type_of(expr: &Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> Option<Option<T>> {
+    let types = env.shown?;
+    match expr {
+        Expr::Cast {
+            data_type,
+            type_name,
+            numeric_precision,
+            ..
+        } if plain(data_type) == *data_type => {
+            let is_text = match data_type {
+                T::Array(item) => **item == T::Text,
+                t => *t == T::Text,
+            };
+            let shown = match type_name {
+                _ if !is_text => return None,
+                Some(name) => types.named(name)?,
+                // Only `VARCHAR(n)` has a length.
+                None if numeric_precision.is_some() => ShownType::VARCHAR,
+                None => return None,
+            };
+            Some(Some(shown.of(data_type)))
+        }
+        Expr::Case { else_expr, .. } => {
+            let mut results = case_results(expr, kids);
+            if else_expr.is_some() {
+                results.rotate_right(1);
+            }
+            Some(unify(results.into_iter()).ok().flatten())
+        }
+        Expr::Function {
+            name,
+            function_id,
+            args,
+            ..
+        } => {
+            let first = kids.first().cloned().flatten();
+            match name.to_ascii_lowercase().as_str() {
+                "pg_sleep"
+                | "pg_advisory_lock"
+                | "pg_advisory_xact_lock"
+                | "pg_advisory_unlock_all" => Some(Some(T::Shown(ShownType::VOID))),
+                // There is only one for `text`.
+                "min" | "max" if first == Some(T::Shown(ShownType::VARCHAR)) => Some(Some(T::Text)),
+                "nullif" if kids.contains(&Some(T::Shown(ShownType::VARCHAR))) => {
+                    Some(Some(T::Text))
+                }
+                lower if !is_builtin(lower) => {
+                    let kids: Vec<_> = (kids[..args.len()].iter())
+                        .map(|t| t.as_ref().map(plain))
+                        .collect();
+                    let functions = env.functions;
+                    let ty = functions.result_type(name, *function_id, args, &kids)?;
+                    let named = functions.result_name(name, *function_id, args, &kids);
+                    let shown = named.and_then(|name| types.named(&name));
+                    Some(Some(shown.map_or_else(|| ty.clone(), |s| s.of(&ty))))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -242,6 +334,10 @@ fn is_network(t: &T) -> bool {
 /// The type that values of both types can be converted to without an explicit cast.
 pub(crate) fn common_type(a: &T, b: &T) -> Option<T> {
     if a == b {
+        return Some(a.clone());
+    }
+    if let (T::Shown(_), _) | (_, T::Shown(_)) = (a, b) {
+        // The first one of `text` and `varchar` counts.
         return Some(a.clone());
     }
     if let (T::Composite(a), T::Composite(b)) = (a, b) {
@@ -479,7 +575,8 @@ fn binary(op: BinaryOp, l: Option<&T>, r: Option<&T>) -> Option<T> {
     }
     match op {
         Mod if is_text_operator(l, r) => Some(T::Bool),
-        Add | Sub | Mul | Div | Mod | BitAnd | BitOr => arithmetic(op, l, r),
+        Add | Sub | Mul | Div | Mod | BitAnd | BitOr | BitXor => arithmetic(op, l, r),
+        ShiftLeft | ShiftRight if [l, r].into_iter().flatten().any(is_network) => Some(T::Bool),
         ShiftLeft | ShiftRight => shift_type(l, r),
         Concat => Some(match (l, r) {
             (Some(a @ T::Array(_)), t) | (t, Some(a @ T::Array(_))) => extended_array(a, t),
@@ -619,6 +716,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "jsonb_path_query_first" => T::Jsonb,
         "bool_and"
         | "bool_or"
+        | "jsonb_path_exists"
         | "every"
         | "fts_match"
         | "pg_is_in_recovery"
@@ -771,13 +869,17 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
                 .or_else(|| crate::extensions::result_type(name))
                 .or_else(|| geo::functions::result_type(name, args))
                 .or_else(|| crate::encoding::result_type(name))
-                .or_else(|| crate::net::result_type(name, args));
+                .or_else(|| crate::net::result_type(name, args))
+                .or_else(|| crate::scalar::result_type(name, args));
         }
     })
 }
 
 /// Type of `expr` if its direct operands, in the order of `for_each_child`, have the types `kids`.
 fn type_of(expr: &Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> Option<T> {
+    if let Some(shown) = shown_type_of(expr, kids, env) {
+        return shown;
+    }
     match expr {
         Expr::Literal(Value::Int64(n)) => Some(if i32::try_from(*n).is_ok() {
             T::Int4
@@ -984,9 +1086,15 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                 (Add | Sub, Some(T::Date)) => Some(T::Int4),
                 (Mul | Div, Some(T::Interval | T::Time)) => Some(T::Float8),
                 (Add, Some(T::Time | T::Timetz)) | (Sub, Some(T::Timetz)) => Some(T::Interval),
+                (ShiftLeft | ShiftRight | NetWithinEq | NetContainsEq | ArrayOverlap, Some(t))
+                    if is_network(&t) =>
+                {
+                    Some(T::Inet)
+                }
+                (NetWithinEq | NetContainsEq, _) => Some(T::Inet),
                 (ShiftLeft | ShiftRight, Some(_)) => Some(T::Int4),
                 (Concat, Some(t @ (T::Array(_) | T::Jsonb | T::Bytea))) => Some(t),
-                (Concat | Like | ILike, _) => Some(T::Text),
+                (Concat | Like | ILike | NotLike | NotILike, _) => Some(T::Text),
                 (
                     Similar | WordSimilar | HasSimilarWord | StrictWordSimilar
                     | HasStrictSimilarWord,
@@ -1149,7 +1257,10 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                         expect_type(e, Some(T::TsVector), env);
                     }
                 }
-                "jsonb_path_query" | "jsonb_path_query_array" | "jsonb_path_query_first" => {
+                "jsonb_path_exists"
+                | "jsonb_path_query"
+                | "jsonb_path_query_array"
+                | "jsonb_path_query_first" => {
                     for (i, e) in args.iter().enumerate() {
                         let expected = match i {
                             0 | 2 => Some(T::Jsonb),
@@ -1158,6 +1269,14 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                             _ => None,
                         };
                         expect_type(e, expected, env);
+                    }
+                }
+                name if crate::scalar::is_function(name) => {
+                    let types: Vec<_> = args.iter().map(type_of).collect();
+                    for (e, t) in (args.iter())
+                        .zip(crate::scalar::argument_types(name, &types).unwrap_or_default())
+                    {
+                        expect_type(e, Some(t), env);
                     }
                 }
                 name => {
@@ -1195,9 +1314,13 @@ fn check_comparable(l: &Option<T>, op: BinaryOp, r: &Option<T>) -> SqlResult<()>
 fn takes_left(op: BinaryOp, l: &T) -> bool {
     use BinaryOp::*;
     match op {
-        Like | ILike | RegexMatch | RegexIMatch | RegexNotMatch | RegexNotIMatch => {
+        Like | ILike | NotLike | NotILike | RegexMatch | RegexIMatch | RegexNotMatch
+        | RegexNotIMatch => {
             matches!(l, T::Text | T::Bytea)
         }
+        ShiftLeft | ShiftRight | ArrayOverlap if is_network(l) => true,
+        NetWithinEq | NetContainsEq => is_network(l),
+        BitAnd | BitOr | BitXor => is_int(l),
         JsonGet | JsonGetText | JsonPath | JsonPathText | JsonKeyExists | JsonKeyAny
         | JsonKeyAll => *l == T::Jsonb,
         ArrayOverlap if *l == T::TsQuery => true,
@@ -1224,7 +1347,14 @@ fn is_operator(op: BinaryOp, l: &T, r: &T) -> bool {
             }
             _ => true,
         },
-        And | Or | BitAnd | BitOr | VecCosine | VecIp => true,
+        And | Or | VecCosine | VecIp => true,
+        BitAnd | BitOr | BitXor => is_int(l) && is_int(r),
+        ShiftLeft | ShiftRight | ArrayOverlap | NetWithinEq | NetContainsEq
+            if is_network(l) && is_network(r) =>
+        {
+            true
+        }
+        NetWithinEq | NetContainsEq => false,
         ShiftLeft | ShiftRight => shift_type(Some(l), Some(r)).is_some(),
         Similar | WordSimilar | HasSimilarWord | StrictWordSimilar | HasStrictSimilarWord => {
             (l, r) == (&T::Text, &T::Text)
@@ -1241,7 +1371,8 @@ fn is_operator(op: BinaryOp, l: &T, r: &T) -> bool {
             (T::Jsonb, T::Jsonb) | (T::TsVector, T::TsVector) | (T::TsQuery, T::TsQuery) => true,
             _ => [l, r].iter().any(|t| matches!(t, T::Text | T::Bytea)),
         },
-        Like | ILike | RegexMatch | RegexIMatch | RegexNotMatch | RegexNotIMatch => {
+        Like | ILike | NotLike | NotILike | RegexMatch | RegexIMatch | RegexNotMatch
+        | RegexNotIMatch => {
             matches!((l, r), (T::Text, T::Text) | (T::Bytea, T::Bytea))
         }
         JsonContains | ContainedBy | ArrayOverlap => match (l, r) {
@@ -1282,7 +1413,7 @@ fn gives_bool(op: BinaryOp) -> bool {
     use BinaryOp::*;
     !matches!(
         op,
-        Add | Sub | Mul | Div | BitAnd | BitOr | ShiftLeft | ShiftRight
+        Add | Sub | Mul | Div | BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight
     )
 }
 
@@ -1486,6 +1617,7 @@ fn is_core_builtin_resolved(name: &str) -> bool {
             | "hashtextextended"
             | "array_fill"
             | "tsvector_to_array"
+            | "jsonb_path_exists"
             | "jsonb_path_query"
             | "jsonb_path_query_array"
             | "jsonb_path_query_first"
@@ -1505,6 +1637,10 @@ fn resolve_core_builtin(name: &str, args: &mut [Expr], kids: &[Option<T>]) -> Sq
             code: "42883",
             message: format!("function {name}({}) does not exist", types.join(", ")),
         }
+        .with_hint(
+            "No function matches the given name and argument types. You might need to add explicit \
+             type casts.",
+        )
     };
     let is_text = |t: &Option<T>| matches!(t, None | Some(T::Text));
     let is_bytea = |t: &Option<T>| matches!(t, None | Some(T::Bytea));
@@ -1579,7 +1715,10 @@ fn resolve_core_builtin(name: &str, args: &mut [Expr], kids: &[Option<T>]) -> Sq
             }
             literal_to(&mut args[0], &Some(T::TsVector))?;
         }
-        "jsonb_path_query" | "jsonb_path_query_array" | "jsonb_path_query_first" => {
+        "jsonb_path_exists"
+        | "jsonb_path_query"
+        | "jsonb_path_query_array"
+        | "jsonb_path_query_first" => {
             if !(2..=4).contains(&k.len())
                 || !is_jsonb(&k[0])
                 || !is_text(&k[1])
@@ -1597,6 +1736,24 @@ fn resolve_core_builtin(name: &str, args: &mut [Expr], kids: &[Option<T>]) -> Sq
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Check and convert the arguments of a function in [`crate::scalar`].
+#[inline(never)]
+fn resolve_scalar(name: &mut String, args: &mut [Expr], kids: &[Option<T>]) -> SqlResult<()> {
+    let lname = name.to_ascii_lowercase();
+    let types = crate::scalar::argument_types(&lname, &kids[..args.len()])?;
+    for ((arg, from), to) in args.iter_mut().zip(kids).zip(&types) {
+        literal_to(arg, &Some(to.clone()))?;
+        if from.is_some() {
+            convert(arg, from, to);
+        }
+    }
+    // Values do not say which of these types they have.
+    if let Some(typed) = crate::scalar::name_for(&lname, types.first()) {
+        *name = typed.into();
     }
     Ok(())
 }
@@ -1640,6 +1797,7 @@ pub(crate) fn unresolved_shift(
         params: &RefCell::default(),
         subquery: &|_, _| Vec::new(),
         functions: &NoFunctions,
+        shown: None,
     };
     static_type(left, &env).map(|t| shift_function(op, &t))
 }
@@ -1712,6 +1870,7 @@ pub(crate) fn needs_resolve(expr: &Expr) -> bool {
                 || name.eq_ignore_ascii_case("set_byte")
                 || name.eq_ignore_ascii_case("log")
                 || is_core_builtin_resolved(&name.to_ascii_lowercase())
+                || crate::scalar::is_function(&name.to_ascii_lowercase())
                 || shift_value_type(&name.to_ascii_lowercase()).is_some()
         }
         _ => false,
@@ -1747,11 +1906,13 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
             return Err(undefined_operator(l, *op, &T::Text));
         }
         (Expr::Binary { op, .. }, [None, Some(r)])
-            if op.is_shift() && shift_type(None, Some(r)).is_none() =>
+            if op.is_shift() && !is_network(r) && shift_type(None, Some(r)).is_none() =>
         {
             return Err(undefined_operator(&T::Text, *op, r));
         }
-        (Expr::AnyAll { op, .. }, _) if !gives_bool(*op) => {
+        (Expr::AnyAll { op, .. }, [left, ..])
+            if !gives_bool(*op) && !(op.is_shift() && left.as_ref().is_some_and(is_network)) =>
+        {
             return Err(SqlError::Pg {
                 code: "42809",
                 message: "op ANY/ALL (array) requires operator to yield boolean".into(),
@@ -1852,6 +2013,9 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
             }
             if is_core_builtin_resolved(&lname) {
                 resolve_core_builtin(&lname, args, kids)?;
+            }
+            if crate::scalar::is_function(&lname) {
+                resolve_scalar(name, args, kids)?;
             }
             if let Some(value_ty) = shift_value_type(&lname) {
                 resolve_shift(&lname, &value_ty, args, kids)?;
@@ -2005,6 +2169,32 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
         Expr::Binary { left, op, right }
             if *op == BinaryOp::Concat && kids.contains(&Some(T::Bytea)) =>
         {
+            literal_to(left, &kids[1])?;
+            literal_to(right, &kids[0])?;
+        }
+        Expr::Binary { left, op, right }
+            if matches!(op, BinaryOp::NetWithinEq | BinaryOp::NetContainsEq)
+                || kids.iter().flatten().any(is_network)
+                    && (op.is_shift() || *op == BinaryOp::ArrayOverlap) =>
+        {
+            literal_to(left, &Some(T::Inet))?;
+            literal_to(right, &Some(T::Inet))?;
+        }
+        Expr::Binary { left, op, right }
+            if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor) =>
+        {
+            if let (Expr::Literal(Value::Text(_)), Expr::Literal(Value::Text(_))) =
+                (&**left, &**right)
+            {
+                return Err(SqlError::Pg {
+                    code: "42725",
+                    message: format!("operator is not unique: unknown {} unknown", op.symbol()),
+                }
+                .with_hint(
+                    "Could not choose a best candidate operator. You might need to add explicit \
+                     type casts.",
+                ));
+            }
             literal_to(left, &kids[1])?;
             literal_to(right, &kids[0])?;
         }

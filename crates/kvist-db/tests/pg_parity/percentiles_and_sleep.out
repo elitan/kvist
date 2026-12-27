@@ -1,0 +1,202 @@
+-- exact
+-- Ordered-set aggregates, aggregates of bits, and `pg_sleep`.
+# select percentile_cont(0.5) within group (order by x) from (values (1),(2),(4),(8)) t(x)
+percentile_cont:701
+ 3
+SELECT 1
+# select percentile_cont(0.5) within group (order by x desc), percentile_disc(0.5) within group (order by x), percentile_disc(0.5) within group (order by x desc) from (values (1),(2),(4),(8),(null)) t(x)
+percentile_cont:701|percentile_disc:23|percentile_disc:23
+ 3|2|4
+SELECT 1
+# select percentile_cont(array[0,0.25,1,null]) within group (order by x), percentile_disc(array[0,0.25,1,null]) within group (order by x) from (values (1),(2),(4),(8)) t(x)
+percentile_cont:1022|percentile_disc:1007
+ {1,1.75,8,NULL}|{1,1,8,NULL}
+SELECT 1
+# select pg_typeof(percentile_cont(0.5) within group (order by x))::text, pg_typeof(percentile_disc(0.5) within group (order by x))::text, pg_typeof(percentile_cont(array[0.5]) within group (order by x))::text, pg_typeof(percentile_disc(array[0.5]) within group (order by x))::text from (values (1)) t(x)
+pg_typeof:25|pg_typeof:25|pg_typeof:25|pg_typeof:25
+ double precision|integer|double precision[]|integer[]
+SELECT 1
+# select percentile_cont(0.5) within group (order by x), pg_typeof(percentile_cont(0.5) within group (order by x))::text from (values (interval '1 day'),(interval '4 days')) t(x)
+percentile_cont:1186|pg_typeof:25
+ 2 days 12:00:00|interval
+SELECT 1
+# select percentile_disc(0.5) within group (order by x) from (values ('a'),('b'),('c')) t(x)
+percentile_disc:25
+ b
+SELECT 1
+# select percentile_cont(0.5) within group (order by x) from (values ('a'),('b'),('c')) t(x)
+ERROR 42883 function percentile_cont(numeric, text) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select percentile_cont(0.5) within group (order by x) from (values (1.5),(2.5::numeric)) t(x)
+percentile_cont:701
+ 2
+SELECT 1
+# select percentile_cont(1.5) within group (order by x) from (values (1),(2)) t(x)
+ERROR 22003 percentile value 1.5 is not between 0 and 1
+# select percentile_cont(-0.5) within group (order by x) from (values (1),(2)) t(x) where false
+ERROR 22003 percentile value -0.5 is not between 0 and 1
+# select percentile_cont(null) within group (order by x) from (values (1),(2)) t(x)
+percentile_cont:701
+ \N
+SELECT 1
+# select percentile_cont(0.5) within group (order by x) from (values (1),(2)) t(x) where false
+percentile_cont:701
+ \N
+SELECT 1
+# select percentile_cont(0.5) within group (order by x) filter (where x > 1) from (values (1),(2),(4)) t(x)
+percentile_cont:701
+ 3
+SELECT 1
+# select percentile_cont(0.5) from (values (1),(2)) t(x)
+ERROR 42883 function percentile_cont(numeric) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select percentile_cont(0.5, x) from (values (1),(2)) t(x)
+ERROR 42809 WITHIN GROUP is required for ordered-set aggregate percentile_cont
+# select percentile_cont(0.5, x) within group (order by x) from (values (1),(2)) t(x)
+ERROR 42883 function percentile_cont(numeric, integer, integer) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select percentile_cont(0.5) within group (order by x, x) from (values (1),(2)) t(x)
+ERROR 42883 function percentile_cont(numeric, integer, integer) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select percentile_cont(distinct 0.5) within group (order by x) from (values (1),(2)) t(x)
+ERROR 42601 
+# select percentile_cont(0.5 order by x) within group (order by x) from (values (1),(2)) t(x)
+ERROR 42601 
+# select percentile_cont(0.5) within group (order by x) over () from (values (1),(2)) t(x)
+ERROR 0A000 OVER is not supported for ordered-set aggregate percentile_cont
+# select percentile_cont(x) within group (order by x) from (values (1),(2)) t(x)
+ERROR 42803 column "t.x" must appear in the GROUP BY clause or be used in an aggregate function
+  detail: Direct arguments of an ordered-set aggregate must use only grouped columns.
+# select percentile_cont(g) within group (order by x) from (values (0.5,1),(0.5,2),(1,4)) t(g,x) group by g order by g
+percentile_cont:701
+ 1.5
+ 4
+SELECT 2
+# select g, percentile_cont(0.5) within group (order by x), count(*) from (values (1,1),(1,2),(2,4)) t(g,x) group by g having percentile_cont(0.5) within group (order by x) > 1 order by percentile_cont(0.5) within group (order by x)
+g:23|percentile_cont:701|count:20
+ 1|1.5|2
+ 2|4|1
+SELECT 2
+# select percentile_cont(0.5) within group (order by x + 1), percentile_cont('0.5') within group (order by x) from (values (1),(2)) t(x)
+percentile_cont:701|percentile_cont:701
+ 2.5|1.5
+SELECT 1
+# select percentile_cont(0.5) within group (order by x) from (values (1),(2)) t(x) where percentile_cont(0.5) within group (order by x) > 1
+ERROR 42803 aggregate functions are not allowed in WHERE
+# select percentile_cont(1) within group (order by x) from (values (1),(2)) t(x)
+percentile_cont:701
+ 2
+SELECT 1
+# select percentile_cont(0.3) within group (order by x) from (values (1::float8),(2),('infinity')) t(x)
+percentile_cont:701
+ 1.6
+SELECT 1
+# select percentile_cont(0.5) within group (order by '3')
+percentile_cont:701
+ 3
+SELECT 1
+# select percentile_disc(0.5) within group (order by '3')
+ERROR 42804 could not determine polymorphic type because input has type unknown
+# select percentile_disc(0.5) within group (order by x) from (values (timestamp '2020-01-01')) t(x)
+percentile_disc:1114
+ 2020-01-01 00:00:00
+SELECT 1
+# select percentile_cont(0.5) within group (order by x) from (values (timestamp '2020-01-01')) t(x)
+ERROR 42883 function percentile_cont(numeric, timestamp without time zone) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select percentile_disc(0) within group (order by x), percentile_disc(1) within group (order by x), percentile_disc(0.51) within group (order by x), percentile_disc(0.2) within group (order by x) from (values (1),(2)) t(x)
+percentile_disc:23|percentile_disc:23|percentile_disc:23|percentile_disc:23
+ 1|2|2|1
+SELECT 1
+# select percentile_disc(array[[0.1,0.9],[0.5,0.2]]) within group (order by x) from (values (1),(2)) t(x)
+percentile_disc:1007
+ {{1,2},{1,1}}
+SELECT 1
+# select within from (values (1)) t(within)
+within:23
+ 1
+SELECT 1
+# select * from pg_sleep(0.01)
+pg_sleep:2278
+ 
+SELECT 1
+# select pg_sleep(0), pg_sleep(null)
+pg_sleep:2278|pg_sleep:2278
+ |\N
+SELECT 1
+# select pg_sleep(-1), pg_sleep('0'), pg_sleep(0.01::numeric), pg_sleep(0::float4)
+pg_sleep:2278|pg_sleep:2278|pg_sleep:2278|pg_sleep:2278
+ |||
+SELECT 1
+# select pg_sleep('x'::text)
+ERROR 42883 function pg_sleep(text) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select 1 from (select pg_sleep(0.01)) t
+?column?:23
+ 1
+SELECT 1
+# select x, pg_sleep(0) is null from generate_series(1,2) x
+x:23|?column?:16
+ 1|f
+ 2|f
+SELECT 2
+# select 'a'::name ~~ 'a', bit_or(x) from generate_series(1,5) x
+?column?:16|bit_or:23
+ t|7
+SELECT 1
+# select bit_and(x::int2), pg_typeof(bit_xor(x::int8))::text, bit_or(distinct x), bit_or(x) filter (where x < 3) from generate_series(1,5) x
+bit_and:21|pg_typeof:25|bit_or:23|bit_or:23
+ 0|bigint|7|3
+SELECT 1
+# select x % 2, bit_or(x), bit_xor(x) from generate_series(1,5) x group by 1 order by 1
+?column?:23|bit_or:23|bit_xor:23
+ 0|6|6
+ 1|7|7
+SELECT 2
+# select bit_or(x order by x) from generate_series(1,5) x
+bit_or:23
+ 7
+SELECT 1
+# select bit_or(1.5)
+ERROR 42883 function bit_or(numeric) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select bit_or('a'::text)
+ERROR 42883 function bit_or(text) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# set statement_timeout = '50ms'
+SET
+# select pg_sleep(5)
+ERROR 57014 canceling statement due to statement timeout
+# set statement_timeout = 0
+SET
+# create view pv as select percentile_cont(0.5) within group (order by x desc nulls last) filter (where x > 1) as p from generate_series(1,5) x
+CREATE VIEW
+# select * from pv
+p:701
+ 3.5
+SELECT 1
+# select percentile_cont(0.5) within group (order by x) from (select 1 x) t having percentile_disc(0.1) within group (order by x) = 1
+percentile_cont:701
+ 1
+SELECT 1
+# select y, percentile_cont(y) within group (order by x) from (values (1,1),(2,0)) t(x,y) group by y order by 1
+y:23|percentile_cont:701
+ 0|2
+ 1|1
+SELECT 2
+# select percentile_cont(0.00000012345678) within group (order by 1), percentile_disc(1.123456789) within group (order by 1)
+ERROR 22003 percentile value 1.12346 is not between 0 and 1
+# select percentile_disc('{0.5,0.1}') within group (order by x) from generate_series(1,5) x
+ERROR 22P02 invalid input syntax for type double precision: "{0.5,0.1}"
+# select percentile_cont('{0.5,0.1}'::float8[]) within group (order by x) from generate_series(1,5) x
+percentile_cont:1022
+ {3,1.4}
+SELECT 1
+# select percentile_disc(0.5) within group (order by x) from (values (true),(false)) t(x)
+percentile_disc:16
+ f
+SELECT 1
+# select percentile_cont(0.5) within group (order by x - y) from (values (timestamp '2020-01-01', timestamp '2019-01-01'),('2021-01-01','2020-12-01')) t(x,y)
+percentile_cont:1186
+ 198 days
+SELECT 1

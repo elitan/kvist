@@ -60,7 +60,7 @@ pub(crate) fn use_session(limits: Limits, interrupt: Arc<Interrupt>) -> SessionG
 }
 
 /// Fails if the statement has to stop.
-fn check_interrupt() -> SqlResult<()> {
+pub(crate) fn check_interrupt() -> SqlResult<()> {
     INTERRUPT.with_borrow(|i| i.as_ref().map_or(Ok(()), |i| i.check()))
 }
 

@@ -71,7 +71,7 @@ SET bytea_output = 'escape';
 SELECT * FROM users NATURAL JOIN users AS u;
 SELECT * FROM users TABLESAMPLE SYSTEM (10);
 SELECT * FROM users WHERE name SIMILAR TO 'a%';
-SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY id) FROM users;
+SELECT mode() WITHIN GROUP (ORDER BY id) FROM users;
 SELECT name, count(*) FROM users GROUP BY ROLLUP (name);
 SELECT name, count(*) FROM users GROUP BY CUBE (name);
 SELECT name, count(*) FROM users GROUP BY GROUPING SETS ((name), ());
@@ -91,10 +91,8 @@ CREATE CONSTRAINT TRIGGER t AFTER INSERT ON users FOR EACH ROW EXECUTE FUNCTION 
 ALTER TABLE users DISABLE TRIGGER ALL;
 
 -- Functions
-SELECT to_char(now(), 'YYYY');
 SELECT to_date('2026', 'YYYY');
 SELECT age(now());
-SELECT pg_sleep(1);
 SELECT ts_headline('one two', to_tsquery('one'));
 SELECT to_tsvector('german', 'Haus');
 SELECT crypt('a', gen_salt('bf'));
@@ -114,7 +112,6 @@ Event triggers, two-phase commit (`PREPARE TRANSACTION`), logical replication sl
 - `GRANT` and `REVOKE` are accepted but do nothing.
 - Deferred foreign keys are checked at the end of each statement, not at commit. Deferred `UNIQUE` and `PRIMARY KEY` constraints are checked at commit or `SET CONSTRAINTS ... IMMEDIATE`.
 - `JSON` columns are stored like `JSONB`, and `CHAR(n)` like `VARCHAR(n)`: it is not padded, and spaces at the end count.
-- Numbers with a fraction in `JSON` and `JSONB` have the precision of `DOUBLE PRECISION`: `100.00` becomes `100.0`, and only about 16 digits are kept. Store exact amounts as text, or in a `NUMERIC` column.
 - `TimeZone` is checked and reported to clients, but times are always read and shown in UTC. Use `AT TIME ZONE` for others.
 - The name of a table is a type for arguments, results and variables of functions, but not for columns and casts.
 - In `FROM generate_series(1, 2) AS s(n)`, `s` is a row with the column `n`, not a number. Use `n`.

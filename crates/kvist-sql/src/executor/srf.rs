@@ -7,6 +7,7 @@ use crate::composite::Row;
 use crate::error::{SqlError, SqlResult};
 use crate::eval::jsonb_as_text;
 use crate::extensions;
+use crate::json_number;
 use crate::regex;
 use crate::types::{DataType, Value};
 
@@ -170,6 +171,10 @@ pub(super) fn eval_builtin_srf_rows(name: &str, args: &[Value]) -> SqlResult<Vec
             };
             let as_text = lower.ends_with("_text");
             match j {
+                j if json_number::is_scalar(&j) => Err(SqlError::Pg {
+                    code: "22023",
+                    message: "cannot extract elements from a scalar".into(),
+                }),
                 serde_json::Value::Array(items) => Ok(items
                     .into_iter()
                     .map(|v| {
@@ -180,13 +185,9 @@ pub(super) fn eval_builtin_srf_rows(name: &str, args: &[Value]) -> SqlResult<Vec
                         }]
                     })
                     .collect()),
-                serde_json::Value::Object(_) => Err(SqlError::Pg {
-                    code: "22023",
-                    message: "cannot extract elements from an object".into(),
-                }),
                 _ => Err(SqlError::Pg {
                     code: "22023",
-                    message: "cannot extract elements from a scalar".into(),
+                    message: "cannot extract elements from an object".into(),
                 }),
             }
         }
@@ -196,6 +197,10 @@ pub(super) fn eval_builtin_srf_rows(name: &str, args: &[Value]) -> SqlResult<Vec
             };
             let as_text = lower.ends_with("_text");
             match j {
+                j if json_number::is_scalar(&j) => Err(SqlError::Pg {
+                    code: "22023",
+                    message: "cannot deconstruct a scalar".into(),
+                }),
                 serde_json::Value::Object(map) => Ok(map
                     .into_iter()
                     .map(|(k, v)| {
@@ -207,13 +212,9 @@ pub(super) fn eval_builtin_srf_rows(name: &str, args: &[Value]) -> SqlResult<Vec
                         vec![Value::Text(k), val]
                     })
                     .collect()),
-                serde_json::Value::Array(_) => Err(SqlError::Pg {
-                    code: "22023",
-                    message: "cannot deconstruct an array as an object".into(),
-                }),
                 _ => Err(SqlError::Pg {
                     code: "22023",
-                    message: "cannot deconstruct a scalar".into(),
+                    message: "cannot deconstruct an array as an object".into(),
                 }),
             }
         }
@@ -222,16 +223,16 @@ pub(super) fn eval_builtin_srf_rows(name: &str, args: &[Value]) -> SqlResult<Vec
                 return Ok(Vec::new());
             };
             match j {
+                j if json_number::is_scalar(&j) => Err(SqlError::Pg {
+                    code: "22023",
+                    message: format!("cannot call {lower} on a scalar"),
+                }),
                 serde_json::Value::Object(map) => {
                     Ok(map.into_iter().map(|(k, _)| vec![Value::Text(k)]).collect())
                 }
-                serde_json::Value::Array(_) => Err(SqlError::Pg {
-                    code: "22023",
-                    message: format!("cannot call {lower} on an array"),
-                }),
                 _ => Err(SqlError::Pg {
                     code: "22023",
-                    message: format!("cannot call {lower} on a scalar"),
+                    message: format!("cannot call {lower} on an array"),
                 }),
             }
         }

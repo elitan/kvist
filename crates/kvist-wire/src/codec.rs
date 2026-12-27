@@ -3,9 +3,10 @@
 use bytes::{BufMut, BytesMut};
 use kvist_sql::clock::{PgTimeTz, time_from_pg_binary};
 use kvist_sql::composite::{Row, RowType};
-use kvist_sql::format::{DATE_RANGE, MIN_TIMESTAMP};
+use kvist_sql::format::{DATE_RANGE, MIN_TIMESTAMP, infinity_of_days, infinity_of_micros};
+use kvist_sql::pg_catalog::{is_enum_oid, own_item_oid};
 use kvist_sql::plpgsql::{Notice, Severity};
-use kvist_sql::types::{array_dimensions, uneven_array};
+use kvist_sql::types::{ShownType, array_dimensions, uneven_array};
 use kvist_sql::{
     ColumnInfo, DataType, ErrorFields, PgInet, PgInterval, PgNumeric, SqlError, SqlResult, Value,
 };
@@ -15,6 +16,23 @@ use uuid::Uuid;
 const PG_EPOCH_UNIX_MICROS: i64 = 946_684_800_000_000;
 /// Days between UNIX epoch (1970-01-01) and PostgreSQL epoch (2000-01-01).
 const PG_EPOCH_UNIX_DAYS: i32 = 10_957;
+
+/// A date as it is sent: days since 2000-01-01, or the same number as here for infinity.
+fn pg_days(days: i32) -> i32 {
+    match infinity_of_days(days) {
+        Some(_) => days,
+        None => days.saturating_sub(PG_EPOCH_UNIX_DAYS),
+    }
+}
+
+/// A timestamp as it is sent: microseconds since 2000-01-01, or the same number as here for
+/// infinity.
+fn pg_micros(us: i64) -> i64 {
+    match infinity_of_micros(us) {
+        Some(_) => us,
+        None => us.saturating_sub(PG_EPOCH_UNIX_MICROS),
+    }
+}
 
 /// Ultra-fast ASCII integer parser for wire parameters (avoids UTF-8 scan + generic `str::parse`).
 #[inline]
@@ -186,16 +204,20 @@ pub fn decode_binary(bytes: &[u8], oid: i32, dt: &DataType) -> SqlResult<Value> 
         DataType::Uuid => Ok(Value::Uuid(Uuid::from_bytes(fixed(bytes)?))),
         DataType::Inet => PgInet::from_pg_binary(bytes, false).map(Value::Inet),
         DataType::Cidr => PgInet::from_pg_binary(bytes, true).map(Value::Inet),
-        DataType::Date => (i32::from_be_bytes(fixed(bytes)?))
-            .checked_add(PG_EPOCH_UNIX_DAYS)
-            .filter(|&days| DATE_RANGE.contains(&days.into()))
-            .map(Value::Date)
-            .ok_or_else(|| SqlError::datetime_range("date out of range")),
+        DataType::Date => match i32::from_be_bytes(fixed(bytes)?) {
+            infinite @ (i32::MAX | i32::MIN) => Ok(Value::Date(infinite)),
+            days => (days.checked_add(PG_EPOCH_UNIX_DAYS))
+                .filter(|&days| DATE_RANGE.contains(&days.into()))
+                .map(Value::Date)
+                .ok_or_else(|| SqlError::datetime_range("date out of range")),
+        },
         DataType::Timestamp | DataType::Timestamptz => {
-            let us = (i64::from_be_bytes(fixed(bytes)?))
-                .checked_add(PG_EPOCH_UNIX_MICROS)
-                .filter(|&us| us >= MIN_TIMESTAMP)
-                .ok_or_else(|| SqlError::datetime_range("timestamp out of range"))?;
+            let us = match i64::from_be_bytes(fixed(bytes)?) {
+                infinite @ (i64::MAX | i64::MIN) => infinite,
+                us => (us.checked_add(PG_EPOCH_UNIX_MICROS))
+                    .filter(|us| (MIN_TIMESTAMP..i64::MAX).contains(us))
+                    .ok_or_else(|| SqlError::datetime_range("timestamp out of range"))?,
+            };
             Ok(match dt {
                 DataType::Timestamp => Value::LocalTimestamp(us),
                 _ => Value::Timestamp(us),
@@ -312,21 +334,17 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> SqlResult<
             _ => Err(mismatch()),
         },
         DataType::Date => match val {
-            Value::Date(d) => Ok(Some(
-                d.saturating_sub(PG_EPOCH_UNIX_DAYS).to_be_bytes().to_vec(),
-            )),
+            Value::Date(d) => Ok(Some(pg_days(*d).to_be_bytes().to_vec())),
             other => {
                 let Value::Date(d) = other.cast_to(&DataType::Date)? else {
                     return Err(mismatch());
                 };
-                Ok(Some(
-                    d.saturating_sub(PG_EPOCH_UNIX_DAYS).to_be_bytes().to_vec(),
-                ))
+                Ok(Some(pg_days(d).to_be_bytes().to_vec()))
             }
         },
         DataType::Timestamp | DataType::Timestamptz => {
             let us = val.as_timestamp_us().ok_or_else(mismatch)?;
-            let us = us.saturating_sub(PG_EPOCH_UNIX_MICROS);
+            let us = pg_micros(us);
             Ok(Some(us.to_be_bytes().to_vec()))
         }
         DataType::Jsonb => {
@@ -658,6 +676,14 @@ pub fn write_parameter_description(buf: &mut BytesMut, oids: &[i32]) {
     write_framed(buf, b't', &p);
 }
 
+/// `typlen` of an enum, `varchar`, `void`, or an array of one.
+fn own_type_size(oid: i32) -> i16 {
+    match is_enum_oid(oid.into()) || oid == ShownType::VOID.oid {
+        true => 4,
+        false => -1,
+    }
+}
+
 pub fn write_row_description(buf: &mut BytesMut, cols: &[ColumnInfo], formats: &[i16]) {
     let mut p = Vec::with_capacity(2 + cols.len() * 28);
     p.extend_from_slice(&(cols.len() as i16).to_be_bytes());
@@ -671,8 +697,12 @@ pub fn write_row_description(buf: &mut BytesMut, cols: &[ColumnInfo], formats: &
         p.push(0);
         p.extend_from_slice(&0i32.to_be_bytes()); // table OID
         p.extend_from_slice(&0i16.to_be_bytes()); // attr num
-        p.extend_from_slice(&c.data_type.pg_oid().to_be_bytes());
-        p.extend_from_slice(&c.data_type.pg_type_size().to_be_bytes());
+        let (oid, size) = match c.own_oid {
+            Some(oid) => (oid, own_type_size(oid)),
+            None => (c.data_type.pg_oid(), c.data_type.pg_type_size()),
+        };
+        p.extend_from_slice(&oid.to_be_bytes());
+        p.extend_from_slice(&size.to_be_bytes());
         p.extend_from_slice(&(-1i32).to_be_bytes()); // type modifier
         p.extend_from_slice(&fmt.to_be_bytes());
     }
@@ -722,6 +752,7 @@ pub fn write_single_col_data_row(
             let cols = [ColumnInfo {
                 name: String::new(),
                 data_type: dt.clone(),
+                own_oid: None,
             }];
             write_data_row(buf, std::slice::from_ref(val), &cols, &[fmt])?;
         }
@@ -801,7 +832,13 @@ pub fn write_data_row(
             }
             _ => match encode_field(val, dt, fmt) {
                 Ok(None) => buf.put_i32(-1),
-                Ok(Some(bytes)) => {
+                Ok(Some(mut bytes)) => {
+                    let array = cols.get(i).and_then(|c| c.own_oid).filter(|_| fmt == 1);
+                    if let Some(item) = array.and_then(|oid| own_item_oid(oid.into()))
+                        && let Some(oid) = bytes.get_mut(8..12)
+                    {
+                        oid.copy_from_slice(&(item as i32).to_be_bytes());
+                    }
                     buf.put_i32(bytes.len() as i32);
                     buf.extend_from_slice(&bytes);
                 }

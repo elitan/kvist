@@ -10,7 +10,6 @@ use tokio::runtime::Handle;
 
 use crate::both_servers::{Client, Kvist};
 use crate::generate::Statement;
-use crate::known::works;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Oracle {
@@ -80,34 +79,11 @@ fn same(got: &str, expected: &str, ordered: bool) -> bool {
         return (data || codes[0] == codes[1]) && transaction(got) == transaction(expected);
     }
     let [mut got, mut expected] = [got, expected].map(|a| a.lines().collect::<Vec<_>>());
-    if let ([names, ..], [expected_names, ..]) = (&got[..], &expected[..])
-        && same_names(names, expected_names)
-    {
-        got.remove(0);
-        expected.remove(0);
-    }
     if !ordered {
         got.sort_unstable();
         expected.sort_unstable();
     }
     got == expected
-}
-
-/// If the names and types of columns are the same, but for the bugs in `known.rs`.
-fn same_names(got: &str, expected: &str) -> bool {
-    let (got, expected) = (got.split('|'), expected.split('|'));
-    got.clone().count() == expected.clone().count()
-        && got.zip(expected).all(|(got, expected)| {
-            let said = |bug, own: &str, instead: &str| {
-                let name = expected.strip_suffix(own);
-                !works(bug) && name.is_some_and(|name| got.strip_suffix(instead) == Some(name))
-            };
-            got == expected
-                || said("types of enums", ":own", ":25")
-                || said("types of enums", ":own", ":1009")
-                || said("types of varchar", ":1043", ":25")
-                || said("types of varchar", ":1015", ":1009")
-        })
 }
 
 fn answer(client: &mut Client, sql: &str) -> String {

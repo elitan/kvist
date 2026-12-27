@@ -1,13 +1,20 @@
-//! Standard PostgreSQL JSONPath parser and evaluator for `jsonb_path_query`,
+//! Standard PostgreSQL JSONPath parser and evaluator for `jsonb_path_exists`, `jsonb_path_query`,
 //! `jsonb_path_query_array`, and `jsonb_path_query_first`.
+
+use std::cmp::Ordering;
+
+use serde_json::Value as Json;
 
 use crate::error::{SqlError, SqlResult};
 use crate::extensions::undefined_function;
+use crate::json_number::{self, Kind};
+use crate::numeric::PgNumeric;
+use crate::regex;
 use crate::types::{DataType, Value};
 
-/// Evaluate `jsonb_path_query*` arguments into the matched JSON values.
+/// Evaluate `jsonb_path_*` arguments into the matched JSON values.
 ///
-/// Returns `Ok(None)` when any argument is SQL `NULL` (all three functions are `STRICT`).
+/// Returns `Ok(None)` when any argument is SQL `NULL` (all these functions are `STRICT`).
 #[inline(never)]
 pub(crate) fn eval_jsonb_path(
     name: &str,
@@ -65,8 +72,20 @@ pub(crate) fn eval_jsonb_path(
     };
 
     let path = Parser::new(path_str).parse()?;
-    let results = eval_path(&path, &target, &vars, silent)?;
-    Ok(Some(results))
+    // Whether something exists is not known after an error.
+    let is_exists = name == "jsonb_path_exists";
+    let mut run = Run {
+        mode: path.mode,
+        silent: silent && !is_exists,
+        root: &target,
+        vars: &vars,
+        ops: 0,
+    };
+    match run.items(&path.path, None) {
+        Ok(found) => Ok(Some(found.into_iter().cloned().collect())),
+        Err(e) if silent && is_exists && is_path_error(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +97,11 @@ enum Mode {
 #[derive(Debug)]
 struct JsonPath {
     mode: Mode,
+    path: Path,
+}
+
+#[derive(Debug)]
+struct Path {
     root: Root,
     steps: Vec<Step>,
 }
@@ -85,6 +109,8 @@ struct JsonPath {
 #[derive(Debug)]
 enum Root {
     Context,
+    /// `@`, the item that a filter looks at.
+    Current,
     Var(String),
     Literal(serde_json::Value),
 }
@@ -96,6 +122,30 @@ enum Step {
     WildcardArray,
     Subscripts(Vec<SubscriptItem>),
     Any { min: usize, max: Option<usize> },
+    Filter(Predicate),
+}
+
+/// What stands in `? (...)`.
+#[derive(Debug)]
+enum Predicate {
+    And(Vec<Predicate>),
+    Or(Vec<Predicate>),
+    Not(Box<Predicate>),
+    IsUnknown(Box<Predicate>),
+    Exists(Path),
+    Compare(Path, CompareOp, Path),
+    StartsWith(Path, Path),
+    LikeRegex(Path, String, regex::Flags),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompareOp {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
 }
 
 #[derive(Debug)]
@@ -118,12 +168,16 @@ enum IndexExpr {
 
 const MAX_INDEX_NODES: usize = 256;
 const MAX_JSONPATH_ITEMS: usize = 100_000;
-const MAX_JSONPATH_OPS: usize = 500_000;
+const MAX_JSONPATH_OPS: usize = 50_000_000;
+/// How deep conditions can be inside of others.
+const MAX_CONDITION_DEPTH: usize = 64;
 
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
     nodes: usize,
+    /// Conditions around this position, also those around their paths.
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -132,6 +186,7 @@ impl<'a> Parser<'a> {
             src,
             pos: 0,
             nodes: 0,
+            depth: 0,
         }
     }
 
@@ -201,31 +256,183 @@ impl<'a> Parser<'a> {
             Mode::Lax
         };
 
-        let root = self.parse_root()?;
+        let path = self.parse_path(false)?;
+        if let Some(ch) = self.peek() {
+            return Err(self.syntax(format!("unexpected character '{ch}'")));
+        }
+        Ok(JsonPath { mode, path })
+    }
+
+    /// A path, up to the first character that is not part of it.
+    fn parse_path(&mut self, in_filter: bool) -> SqlResult<Path> {
+        let root = self.parse_root(in_filter)?;
         let mut steps = Vec::new();
         loop {
             self.skip_ws();
-            match self.peek() {
-                None => break,
+            steps.push(match self.peek() {
                 Some('.') => {
                     self.bump();
-                    steps.push(self.parse_dot_step()?);
+                    self.parse_dot_step()?
                 }
                 Some('[') => {
                     self.bump();
-                    steps.push(self.parse_bracket_step()?);
+                    self.parse_bracket_step()?
                 }
-                Some(ch) => {
-                    return Err(self.syntax(format!("unexpected character '{ch}'")));
+                Some('?') => {
+                    self.bump();
+                    self.expect('(')?;
+                    let predicate = self.parse_or()?;
+                    self.expect(')')?;
+                    Step::Filter(predicate)
                 }
-            }
+                _ => return Ok(Path { root, steps }),
+            });
         }
-
-        Ok(JsonPath { mode, root, steps })
     }
 
-    fn parse_root(&mut self) -> SqlResult<Root> {
+    fn eat(&mut self, token: &str) -> bool {
+        self.skip_ws();
+        let found = self.rest().starts_with(token);
+        if found {
+            self.pos += token.len();
+        }
+        found
+    }
+
+    fn expect(&mut self, ch: char) -> SqlResult<()> {
+        match self.eat(ch.encode_utf8(&mut [0; 4])) {
+            true => Ok(()),
+            false => Err(self.syntax(format!("expected '{ch}'"))),
+        }
+    }
+
+    fn eat_word(&mut self, word: &str) -> bool {
+        self.skip_ws();
+        self.eat_keyword(word)
+    }
+
+    fn parse_or(&mut self) -> SqlResult<Predicate> {
+        let first = self.parse_and()?;
+        let mut all = vec![first];
+        while self.eat("||") {
+            all.push(self.parse_and()?);
+        }
+        Ok(match all.len() {
+            1 => all.remove(0),
+            _ => Predicate::Or(all),
+        })
+    }
+
+    fn parse_and(&mut self) -> SqlResult<Predicate> {
+        let first = self.parse_predicate()?;
+        let mut all = vec![first];
+        while self.eat("&&") {
+            all.push(self.parse_predicate()?);
+        }
+        Ok(match all.len() {
+            1 => all.remove(0),
+            _ => Predicate::And(all),
+        })
+    }
+
+    fn parse_predicate(&mut self) -> SqlResult<Predicate> {
+        self.bump_node()?;
+        self.depth += 1;
+        if self.depth > MAX_CONDITION_DEPTH {
+            return Err(SqlError::too_complex());
+        }
+        let predicate = self.parse_predicate_inside()?;
+        self.depth -= 1;
+        Ok(predicate)
+    }
+
+    fn parse_predicate_inside(&mut self) -> SqlResult<Predicate> {
+        if self.eat("!") {
+            self.skip_ws();
+            let is_delimited = self.peek() == Some('(') || self.rest().starts_with("exists");
+            if !is_delimited {
+                return Err(self.syntax("expected '(' or 'exists' after '!'"));
+            }
+            return Ok(Predicate::Not(Box::new(self.parse_predicate()?)));
+        }
+        if self.eat("(") {
+            let inner = self.parse_or()?;
+            self.expect(')')?;
+            if self.eat_word("is") {
+                return match self.eat_word("unknown") {
+                    true => Ok(Predicate::IsUnknown(Box::new(inner))),
+                    false => Err(self.syntax("expected 'unknown' after 'is'")),
+                };
+            }
+            return Ok(inner);
+        }
+        if self.eat_word("exists") {
+            self.expect('(')?;
+            let path = self.parse_path(true)?;
+            self.expect(')')?;
+            return Ok(Predicate::Exists(path));
+        }
+        let left = self.parse_path(true)?;
+        if self.eat_word("starts") {
+            if !self.eat_word("with") {
+                return Err(self.syntax("expected 'with' after 'starts'"));
+            }
+            self.skip_ws();
+            let right = self.parse_path(true)?;
+            let is_initial = right.steps.is_empty()
+                && matches!(
+                    right.root,
+                    Root::Var(_) | Root::Literal(serde_json::Value::String(_))
+                );
+            return match is_initial {
+                true => Ok(Predicate::StartsWith(left, right)),
+                false => Err(self.syntax("expected a string or a variable after 'starts with'")),
+            };
+        }
+        if self.eat_word("like_regex") {
+            let pattern = self.parse_string()?;
+            let flags = match self.eat_word("flag") {
+                true => self.parse_string()?,
+                false => String::new(),
+            };
+            let flags = regex_flags(&flags)?;
+            // An invalid pattern is an error even if there is nothing to compare it with.
+            regex::match_first("", &pattern, flags)?;
+            return Ok(Predicate::LikeRegex(left, pattern, flags));
+        }
+        // The longer ones come first.
+        let ops = [
+            ("==", CompareOp::Eq),
+            ("!=", CompareOp::NotEq),
+            ("<>", CompareOp::NotEq),
+            ("<=", CompareOp::LtEq),
+            (">=", CompareOp::GtEq),
+            ("<", CompareOp::Lt),
+            (">", CompareOp::Gt),
+        ];
+        let Some((_, op)) = ops.into_iter().find(|(token, _)| self.eat(token)) else {
+            return Err(self.syntax("expected a comparison"));
+        };
+        self.skip_ws();
+        Ok(Predicate::Compare(left, op, self.parse_path(true)?))
+    }
+
+    fn parse_string(&mut self) -> SqlResult<String> {
+        self.skip_ws();
         match self.peek() {
+            Some('"') => self.parse_quoted_string(),
+            _ => Err(self.syntax("expected a string")),
+        }
+    }
+
+    fn parse_root(&mut self, in_filter: bool) -> SqlResult<Root> {
+        self.skip_ws();
+        match self.peek() {
+            Some('@') if in_filter => {
+                self.bump();
+                Ok(Root::Current)
+            }
+            Some('@') => Err(SqlError::syntax("@ is not allowed in root expressions")),
             Some('$') => {
                 self.bump();
                 match self.peek() {
@@ -461,8 +668,8 @@ impl<'a> Parser<'a> {
         let slice = self.src[start..self.pos]
             .strip_prefix('+')
             .unwrap_or(&self.src[start..self.pos]);
-        serde_json::from_str::<serde_json::Value>(slice)
-            .map_err(|_| self.syntax("invalid numeric literal"))
+        let number = PgNumeric::parse(slice).map_err(|_| self.syntax("invalid numeric literal"))?;
+        Ok(json_number::from_numeric_text(&number.to_pg_text()))
     }
 
     fn parse_ident(&mut self) -> String {
@@ -575,237 +782,379 @@ fn too_large() -> SqlError {
     }
 }
 
-fn push_item(
-    out: &mut Vec<serde_json::Value>,
-    val: serde_json::Value,
-    ops: &mut usize,
-) -> SqlResult<()> {
-    *ops += 1;
-    if *ops > MAX_JSONPATH_OPS || out.len() >= MAX_JSONPATH_ITEMS {
-        return Err(too_large());
-    }
-    out.push(val);
-    Ok(())
+/// Errors that `silent` hides, and that make a condition unknown.
+fn is_path_error(e: &SqlError) -> bool {
+    e.sqlstate().starts_with("2203")
 }
 
-fn unwrap_lax_arrays<'a>(
-    item: &'a serde_json::Value,
-    out: &mut Vec<&'a serde_json::Value>,
-    ops: &mut usize,
-) -> SqlResult<()> {
-    *ops += 1;
-    if *ops > MAX_JSONPATH_OPS {
-        return Err(too_large());
+/// Evaluates a path against a document.
+struct Run<'a> {
+    mode: Mode,
+    silent: bool,
+    root: &'a Json,
+    vars: &'a serde_json::Map<String, Json>,
+    ops: usize,
+}
+
+impl<'a> Run<'a> {
+    fn count(&mut self) -> SqlResult<()> {
+        self.count_work(1)
     }
-    match item {
-        serde_json::Value::Array(elems) => {
-            for elem in elems {
-                unwrap_lax_arrays(elem, out, ops)?;
+
+    /// Now and then this looks if the statement has to stop.
+    fn count_work(&mut self, ops: usize) -> SqlResult<()> {
+        const CHECK_EVERY: usize = 1_024;
+        let before = self.ops;
+        self.ops = before.saturating_add(ops);
+        if self.ops > MAX_JSONPATH_OPS {
+            return Err(too_large());
+        }
+        if before / CHECK_EVERY != self.ops / CHECK_EVERY {
+            crate::trgm::check_interrupt()?;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, out: &mut Vec<&'a Json>, item: &'a Json) -> SqlResult<()> {
+        self.count()?;
+        if out.len() >= MAX_JSONPATH_ITEMS {
+            return Err(too_large());
+        }
+        out.push(item);
+        Ok(())
+    }
+
+    /// Without `strict`, most steps take the items of an array instead of the array.
+    fn unwrap(&mut self, items: Vec<&'a Json>) -> SqlResult<Vec<&'a Json>> {
+        if self.mode == Mode::Strict || !items.iter().any(|j| j.is_array()) {
+            return Ok(items);
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                Json::Array(inner) => {
+                    for item in inner {
+                        self.push(&mut out, item)?;
+                    }
+                }
+                other => self.push(&mut out, other)?,
             }
         }
-        other => out.push(other),
+        Ok(out)
     }
-    Ok(())
-}
 
-fn eval_path(
-    path: &JsonPath,
-    target: &serde_json::Value,
-    vars: &serde_json::Map<String, serde_json::Value>,
-    silent: bool,
-) -> SqlResult<Vec<serde_json::Value>> {
-    let initial: serde_json::Value = match &path.root {
-        Root::Context => target.clone(),
-        Root::Var(name) => lookup_var(vars, name)?.clone(),
-        Root::Literal(v) => v.clone(),
-    };
+    /// What `strict` does not allow. `silent` leaves the item out.
+    fn fail(&self, code: &'static str, message: impl Into<String>) -> SqlResult<()> {
+        if self.silent || self.mode == Mode::Lax {
+            return Ok(());
+        }
+        let message = message.into();
+        Err(SqlError::Pg { code, message })
+    }
 
-    let mut current: Vec<serde_json::Value> = vec![initial];
-    let mut ops: usize = 0;
+    /// The items that `path` finds. `current` is the one that `@` stands for.
+    fn items(&mut self, path: &'a Path, current: Option<&'a Json>) -> SqlResult<Vec<&'a Json>> {
+        let mut found = vec![match &path.root {
+            Root::Context => self.root,
+            Root::Current => current.unwrap_or(self.root),
+            Root::Var(name) => lookup_var(self.vars, name)?,
+            Root::Literal(v) => v,
+        }];
+        for step in &path.steps {
+            found = self.step(step, found)?;
+        }
+        Ok(found)
+    }
 
-    for step in &path.steps {
-        let mut next: Vec<serde_json::Value> = Vec::new();
+    fn step(&mut self, step: &'a Step, items: Vec<&'a Json>) -> SqlResult<Vec<&'a Json>> {
+        let mut out = Vec::new();
         match step {
-            Step::Member(key) => match path.mode {
-                Mode::Lax => {
-                    let mut unwrapped = Vec::new();
-                    for item in &current {
-                        unwrapped.clear();
-                        unwrap_lax_arrays(item, &mut unwrapped, &mut ops)?;
-                        for elem in &unwrapped {
-                            if let serde_json::Value::Object(map) = elem
-                                && let Some(v) = map.get(key)
-                            {
-                                push_item(&mut next, v.clone(), &mut ops)?;
-                            }
-                        }
+            Step::Member(key) => {
+                for item in self.unwrap(items)? {
+                    if json_number::kind(item) != Kind::Object {
+                        let message = "jsonpath member accessor can only be applied to an object";
+                        self.fail("2203C", message)?;
+                    } else if let Some(v) = item.get(key) {
+                        self.push(&mut out, v)?;
+                    } else {
+                        let message = format!("JSON object does not contain key \"{key}\"");
+                        self.fail("2203A", message)?;
                     }
                 }
-                Mode::Strict => {
-                    for item in &current {
-                        match item {
-                            serde_json::Value::Object(map) => match map.get(key) {
-                                Some(v) => push_item(&mut next, v.clone(), &mut ops)?,
-                                None if silent => {}
-                                None => {
-                                    return Err(SqlError::Pg {
-                                        code: "2203A",
-                                        message: format!(
-                                            "JSON object does not contain key \"{key}\""
-                                        ),
-                                    });
-                                }
-                            },
-                            _ if silent => {}
-                            _ => {
-                                return Err(SqlError::Pg {
-                                    code: "2203C",
-                                    message:
-                                        "jsonpath member accessor can only be applied to an object"
-                                            .into(),
-                                });
+            }
+            Step::WildcardMember => {
+                for item in self.unwrap(items)? {
+                    match item {
+                        Json::Object(map) if json_number::digits(item).is_none() => {
+                            for v in map.values() {
+                                self.push(&mut out, v)?;
                             }
                         }
+                        _ => self.fail(
+                            "2203C",
+                            "jsonpath wildcard member accessor can only be applied to an object",
+                        )?,
                     }
                 }
-            },
-            Step::WildcardMember => match path.mode {
-                Mode::Lax => {
-                    let mut unwrapped = Vec::new();
-                    for item in &current {
-                        unwrapped.clear();
-                        unwrap_lax_arrays(item, &mut unwrapped, &mut ops)?;
-                        for elem in &unwrapped {
-                            if let serde_json::Value::Object(map) = elem {
-                                for v in map.values() {
-                                    push_item(&mut next, v.clone(), &mut ops)?;
-                                }
+            }
+            Step::WildcardArray => {
+                for item in items {
+                    match item {
+                        Json::Array(elems) => {
+                            for elem in elems {
+                                self.push(&mut out, elem)?;
                             }
                         }
+                        other if self.mode == Mode::Lax => self.push(&mut out, other)?,
+                        _ => self.fail(
+                            "22039",
+                            "jsonpath wildcard array accessor can only be applied to an array",
+                        )?,
                     }
                 }
-                Mode::Strict => {
-                    for item in &current {
-                        match item {
-                            serde_json::Value::Object(map) => {
-                                for v in map.values() {
-                                    push_item(&mut next, v.clone(), &mut ops)?;
-                                }
-                            }
-                            _ if silent => {}
-                            _ => {
-                                return Err(SqlError::Pg {
-                                    code: "2203C",
-                                    message: "jsonpath wildcard member accessor can only be applied to an object"
-                                        .into(),
-                                });
-                            }
-                        }
-                    }
-                }
-            },
-            Step::WildcardArray => match path.mode {
-                Mode::Lax => {
-                    for item in current {
-                        match item {
-                            serde_json::Value::Array(elems) => {
-                                for elem in elems {
-                                    push_item(&mut next, elem, &mut ops)?;
-                                }
-                            }
-                            other => push_item(&mut next, other, &mut ops)?,
-                        }
-                    }
-                }
-                Mode::Strict => {
-                    for item in current {
-                        match item {
-                            serde_json::Value::Array(elems) => {
-                                for elem in elems {
-                                    push_item(&mut next, elem, &mut ops)?;
-                                }
-                            }
-                            _ if silent => {}
-                            _ => {
-                                return Err(SqlError::Pg {
-                                    code: "22039",
-                                    message: "jsonpath wildcard array accessor can only be applied to an array"
-                                        .into(),
-                                });
-                            }
-                        }
-                    }
-                }
-            },
-            Step::Subscripts(sub_items) => {
-                for item in &current {
-                    let slice: &[serde_json::Value] = match item {
-                        serde_json::Value::Array(elems) => elems.as_slice(),
-                        other if path.mode == Mode::Lax => std::slice::from_ref(other),
-                        _ if silent => continue,
+            }
+            Step::Subscripts(subscripts) => {
+                for item in items {
+                    let slice = match item {
+                        Json::Array(elems) => elems.as_slice(),
+                        other if self.mode == Mode::Lax => std::slice::from_ref(other),
                         _ => {
-                            return Err(SqlError::Pg {
-                                code: "22039",
-                                message: "jsonpath array accessor can only be applied to an array"
-                                    .into(),
-                            });
+                            let message = "jsonpath array accessor can only be applied to an array";
+                            self.fail("22039", message)?;
+                            continue;
                         }
                     };
-                    let len = slice.len() as i64;
-                    let last = len - 1;
-                    for sub in sub_items {
-                        match sub {
-                            SubscriptItem::Single(expr) => {
-                                let Some(idx) =
-                                    eval_index_expr(expr, last, vars, path.mode, silent)?
-                                else {
-                                    continue;
-                                };
-                                if idx >= 0 && idx < len {
-                                    push_item(&mut next, slice[idx as usize].clone(), &mut ops)?;
-                                } else if path.mode == Mode::Strict && !silent {
-                                    return Err(out_of_bounds());
-                                }
-                            }
-                            SubscriptItem::Range(from_e, to_e) => {
-                                let (Some(from), Some(to)) = (
-                                    eval_index_expr(from_e, last, vars, path.mode, silent)?,
-                                    eval_index_expr(to_e, last, vars, path.mode, silent)?,
-                                ) else {
-                                    continue;
-                                };
-                                if path.mode == Mode::Strict {
-                                    if from < 0 || to < 0 || from >= len || to >= len || from > to {
-                                        if !silent {
-                                            return Err(out_of_bounds());
-                                        }
-                                        continue;
-                                    }
-                                    for elem in &slice[from as usize..=to as usize] {
-                                        push_item(&mut next, elem.clone(), &mut ops)?;
-                                    }
-                                } else if from <= to && to >= 0 && from < len {
-                                    let lo = from.max(0) as usize;
-                                    let hi = to.min(len - 1) as usize;
-                                    for elem in &slice[lo..=hi] {
-                                        push_item(&mut next, elem.clone(), &mut ops)?;
-                                    }
-                                }
-                            }
-                        }
+                    for subscript in subscripts {
+                        self.subscript(subscript, slice, &mut out)?;
                     }
                 }
             }
             Step::Any { min, max } => {
-                for item in &current {
-                    collect_any(item, 0, *min, *max, &mut next, &mut ops)?;
+                for item in items {
+                    self.any(item, 0, *min, *max, &mut out)?;
+                }
+            }
+            Step::Filter(predicate) => {
+                for item in self.unwrap(items)? {
+                    if self.test(predicate, item)? == Some(true) {
+                        self.push(&mut out, item)?;
+                    }
                 }
             }
         }
-        current = next;
+        Ok(out)
     }
 
-    Ok(current)
+    fn subscript(
+        &mut self,
+        subscript: &SubscriptItem,
+        slice: &'a [Json],
+        out: &mut Vec<&'a Json>,
+    ) -> SqlResult<()> {
+        let len = slice.len() as i64;
+        let index = |e| eval_index_expr(e, len - 1, self.vars, self.mode, self.silent);
+        let (from, to) = match subscript {
+            SubscriptItem::Single(e) => {
+                let i = index(e)?;
+                (i, i)
+            }
+            SubscriptItem::Range(from, to) => (index(from)?, index(to)?),
+        };
+        let (Some(from), Some(to)) = (from, to) else {
+            return Ok(());
+        };
+        if self.mode == Mode::Strict && (from < 0 || to >= len || from > to) {
+            return match self.silent {
+                true => Ok(()),
+                false => Err(out_of_bounds()),
+            };
+        }
+        for i in from.max(0)..=to.min(len - 1) {
+            self.push(out, &slice[i as usize])?;
+        }
+        Ok(())
+    }
+
+    /// `.**{min to max}`
+    fn any(
+        &mut self,
+        item: &'a Json,
+        depth: usize,
+        min: usize,
+        max: Option<usize>,
+        out: &mut Vec<&'a Json>,
+    ) -> SqlResult<()> {
+        self.count()?;
+        if depth >= min && max.is_none_or(|m| depth <= m) {
+            self.push(out, item)?;
+        }
+        if max.is_some_and(|m| depth >= m) || json_number::digits(item).is_some() {
+            return Ok(());
+        }
+        match item {
+            Json::Array(items) => {
+                (items.iter()).try_for_each(|v| self.any(v, depth + 1, min, max, out))
+            }
+            Json::Object(map) => {
+                (map.values()).try_for_each(|v| self.any(v, depth + 1, min, max, out))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The result of a condition. `None` is `unknown`.
+    fn test(&mut self, predicate: &'a Predicate, item: &'a Json) -> SqlResult<Option<bool>> {
+        self.count()?;
+        Ok(match predicate {
+            Predicate::And(all) => self.test_all(all, item, false)?,
+            Predicate::Or(all) => self.test_all(all, item, true)?,
+            Predicate::Not(a) => self.test(a, item)?.map(|b| !b),
+            Predicate::IsUnknown(a) => Some(self.test(a, item)?.is_none()),
+            Predicate::Exists(path) => self.operand(path, item)?.map(|found| !found.is_empty()),
+            Predicate::Compare(a, op, b) => {
+                let (Some(a), Some(b)) = (self.operand(a, item)?, self.operand(b, item)?) else {
+                    return Ok(None);
+                };
+                let (a, b) = (self.unwrap(a)?, self.unwrap(b)?);
+                self.any_pair(&a, &b, |a, b| Ok(compare(a, *op, b)))?
+            }
+            Predicate::StartsWith(a, b) => {
+                let (Some(a), Some(b)) = (self.operand(a, item)?, self.operand(b, item)?) else {
+                    return Ok(None);
+                };
+                let a = self.unwrap(a)?;
+                self.any_pair(&a, &b, |a, b| match (a, b) {
+                    (Json::String(a), Json::String(b)) => Ok(Some(a.starts_with(b.as_str()))),
+                    _ => Ok(None),
+                })?
+            }
+            Predicate::LikeRegex(a, pattern, flags) => {
+                let Some(a) = self.operand(a, item)? else {
+                    return Ok(None);
+                };
+                let a = self.unwrap(a)?;
+                self.any_pair(&a, &[&Json::Null], |a, _| match a {
+                    Json::String(a) => {
+                        regex::match_first(a, pattern, *flags).map(|m| Some(m.is_some()))
+                    }
+                    _ => Ok(None),
+                })?
+            }
+        })
+    }
+
+    /// `&&` or `||`, which end at the first part that is `last`.
+    fn test_all(
+        &mut self,
+        all: &'a [Predicate],
+        item: &'a Json,
+        last: bool,
+    ) -> SqlResult<Option<bool>> {
+        let mut result = Some(!last);
+        for predicate in all {
+            match self.test(predicate, item)? {
+                Some(found) if found == last => return Ok(Some(last)),
+                Some(_) => {}
+                None => result = None,
+            }
+        }
+        Ok(result)
+    }
+
+    /// What a part of a condition finds. `None` after an error.
+    fn operand(&mut self, path: &'a Path, item: &'a Json) -> SqlResult<Option<Vec<&'a Json>>> {
+        let silent = std::mem::replace(&mut self.silent, false);
+        let found = self.items(path, Some(item));
+        self.silent = silent;
+        match found {
+            Ok(found) => Ok(Some(found)),
+            Err(e) if is_path_error(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether `test` is true for one of `a` and one of `b`.
+    fn any_pair(
+        &mut self,
+        a: &[&Json],
+        b: &[&Json],
+        test: impl Fn(&Json, &Json) -> SqlResult<Option<bool>>,
+    ) -> SqlResult<Option<bool>> {
+        let (mut found, mut is_unknown) = (false, false);
+        /// Long texts and numbers take longer.
+        fn size(j: &Json) -> usize {
+            j.as_str().or(json_number::digits(j)).map_or(0, str::len)
+        }
+        for a in a {
+            for b in b {
+                self.count_work(1 + (size(a) + size(b)) / 64)?;
+                match test(a, b)? {
+                    None if self.mode == Mode::Strict => return Ok(None),
+                    None => is_unknown = true,
+                    Some(true) if self.mode == Mode::Lax => return Ok(Some(true)),
+                    Some(true) => found = true,
+                    Some(false) => {}
+                }
+            }
+        }
+        Ok(match found {
+            true => Some(true),
+            false if is_unknown => None,
+            false => Some(false),
+        })
+    }
+}
+
+/// Compare two items. `None` if they have no order.
+fn compare(a: &Json, op: CompareOp, b: &Json) -> Option<bool> {
+    let order = match (json_number::kind(a), json_number::kind(b)) {
+        (Kind::Null, Kind::Null) => Ordering::Equal,
+        (Kind::Null, _) | (_, Kind::Null) => return Some(op == CompareOp::NotEq),
+        (Kind::Number, Kind::Number) => json_number::compare(a, b),
+        (Kind::Bool, Kind::Bool) => a.as_bool().cmp(&b.as_bool()),
+        (Kind::String, Kind::String) => {
+            let (a, b) = (a.as_str().unwrap_or(""), b.as_str().unwrap_or(""));
+            a.encode_utf16().cmp(b.encode_utf16())
+        }
+        _ => return None,
+    };
+    Some(match op {
+        CompareOp::Eq => order.is_eq(),
+        CompareOp::NotEq => order.is_ne(),
+        CompareOp::Lt => order.is_lt(),
+        CompareOp::LtEq => order.is_le(),
+        CompareOp::Gt => order.is_gt(),
+        CompareOp::GtEq => order.is_ge(),
+    })
+}
+
+/// The flags of `like_regex`.
+fn regex_flags(flags: &str) -> SqlResult<regex::Flags> {
+    // A dot does not stand for a line break, other than in PostgreSQL's own expressions.
+    let mut out = regex::Flags {
+        dot_matches_new_line: false,
+        ..regex::Flags::default()
+    };
+    for flag in flags.chars() {
+        match flag {
+            'i' => out.ignore_case = true,
+            's' => out.dot_matches_new_line = true,
+            'm' => out.multi_line = true,
+            'q' => out.literal = true,
+            'x' => {
+                return Err(SqlError::feature_not_supported(
+                    "XQuery \"x\" flag (expanded regular expressions) is not implemented",
+                ));
+            }
+            other => {
+                return Err(SqlError::syntax("invalid input syntax for type jsonpath")
+                    .with_detail(format!(
+                        "Unrecognized flag character \"{other}\" in LIKE_REGEX predicate."
+                    )));
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn lookup_var<'a>(
@@ -845,13 +1194,15 @@ fn eval_index_expr(
         IndexExpr::Last => Ok(Some(last)),
         IndexExpr::Var(name) => {
             let val = lookup_var(vars, name)?;
-            match val {
-                serde_json::Value::Number(num) => {
-                    let n = num.as_i64().or_else(|| {
-                        num.as_f64().filter(|f| f.is_finite()).and_then(|f| {
-                            let t = f.trunc();
-                            (t >= i64::MIN as f64 && t < i64::MAX as f64).then_some(t as i64)
-                        })
+            match json_number::kind(val) {
+                Kind::Number => {
+                    let n = val.as_i64().or_else(|| {
+                        json_number::to_f64(val)
+                            .filter(|f| f.is_finite())
+                            .and_then(|f| {
+                                let t = f.trunc();
+                                (t >= i64::MIN as f64 && t < i64::MAX as f64).then_some(t as i64)
+                            })
                     });
                     match n {
                         Some(v) => Ok(Some(v)),
@@ -902,38 +1253,4 @@ fn eval_index_expr(
             }
         }
     }
-}
-
-fn collect_any(
-    val: &serde_json::Value,
-    level: usize,
-    min: usize,
-    max: Option<usize>,
-    out: &mut Vec<serde_json::Value>,
-    ops: &mut usize,
-) -> SqlResult<()> {
-    *ops += 1;
-    if *ops > MAX_JSONPATH_OPS {
-        return Err(too_large());
-    }
-    if level >= min {
-        push_item(out, val.clone(), ops)?;
-    }
-    if max.is_some_and(|m| level >= m) {
-        return Ok(());
-    }
-    match val {
-        serde_json::Value::Array(elems) => {
-            for elem in elems {
-                collect_any(elem, level + 1, min, max, out, ops)?;
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for child in map.values() {
-                collect_any(child, level + 1, min, max, out, ops)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }

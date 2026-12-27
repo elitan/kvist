@@ -42,6 +42,13 @@ pub enum Token {
     StrictSimilarBy, // %>>
     ShiftLeft,       // <<
     ShiftRight,      // >>
+    ShiftLeftEq,     // <<=
+    ShiftRightEq,    // >>=
+    Hash,            // #
+    Like,            // ~~
+    ILike,           // ~~*
+    NotLike,         // !~~
+    NotILike,        // !~~*
     AtAt,            // @@
     BangBang,        // !!
     Concat,          // ||
@@ -264,6 +271,23 @@ pub fn tokenize(input: &str) -> SqlResult<Vec<Token>> {
             None
         };
 
+        let like = [
+            ("!~~*", Token::NotILike),
+            ("!~~", Token::NotLike),
+            ("~~*", Token::ILike),
+            ("~~", Token::Like),
+            ("<<=", Token::ShiftLeftEq),
+            (">>=", Token::ShiftRightEq),
+        ];
+        if matches!(b, b'!' | b'~' | b'<' | b'>')
+            && let Some((symbol, token)) =
+                (like.into_iter()).find(|(symbol, _)| bytes[i..].starts_with(symbol.as_bytes()))
+        {
+            tokens.push(token);
+            i += symbol.len();
+            continue;
+        }
+
         if let Some((b'-', b'>', b'>')) = three {
             tokens.push(Token::DoubleArrow);
             i += 3;
@@ -434,6 +458,7 @@ pub fn tokenize(input: &str) -> SqlResult<Vec<Token>> {
             b'?' => Token::Question,
             b'&' => Token::Amp,
             b'|' => Token::Pipe,
+            b'#' => Token::Hash,
             other => {
                 return Err(SqlError::syntax(format!(
                     "unexpected character '{}'",

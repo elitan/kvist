@@ -721,3 +721,56 @@ async fn items_of_binary_arrays_are_encoded_like_single_values() {
     let vector = c.binary("SELECT 'a:1 b'::tsvector", &[]).await;
     assert_eq!(vector, b"\0\0\0\x02a\0\0\x01\0\x01b\0\0\0");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_infinity_is_the_first_or_last_number() {
+    let server = start().await;
+    let mut c = server.connect(&[]).await;
+    let day = |n: i32| n.to_be_bytes().to_vec();
+    let us = |n: i64| n.to_be_bytes().to_vec();
+    for (raw, ty, text) in [
+        (day(i32::MAX), "date", "infinity"),
+        (day(i32::MIN), "date", "-infinity"),
+        (us(i64::MAX), "timestamp", "infinity"),
+        (us(i64::MIN), "timestamptz", "-infinity"),
+    ] {
+        assert_eq!(c.show(&format!("SELECT '{text}'::{ty}")).await, text);
+        assert_eq!(c.binary(&format!("SELECT '{text}'::{ty}"), &[]).await, raw);
+        let back = c.binary(&format!("SELECT $1::{ty}"), &[&raw]).await;
+        assert_eq!(back, raw, "{text} {ty}");
+    }
+    for (raw, ty) in [
+        (day(i32::MAX - 1), "date"),
+        (us(i64::MAX - 1), "timestamp"),
+        (us(i64::MIN + 1), "timestamptz"),
+    ] {
+        let failed = c.fails(&format!("SELECT $1::{ty}"), &[&raw]).await;
+        assert_eq!(failed.0, "22008", "{ty}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_arrays_say_the_type_of_their_items() {
+    let server = start().await;
+    let mut c = server.connect(&[]).await;
+    c.run(
+        "CREATE TYPE mood AS ENUM ('sad', 'ok');
+         CREATE TABLE t (id int PRIMARY KEY, ms mood[], vs varchar(5)[]);
+         INSERT INTO t VALUES (1, '{ok}', '{a}')",
+    )
+    .await;
+    let mood = c.show("SELECT 'mood'::regtype::oid").await.parse().unwrap();
+    for (column, oid, text) in [("ms", mood, "ok"), ("vs", 1043, "a")] {
+        let header = [1, 0, oid, 1, 1].map(i32::to_be_bytes).concat();
+        let array = [header, sized(text.as_bytes())].concat();
+        // The second one goes past the general executor.
+        for sql in [
+            format!("SELECT {column} FROM t"),
+            format!("SELECT {column} FROM t WHERE id = $1"),
+        ] {
+            let one = 1i32.to_be_bytes();
+            let params: &[&[u8]] = if sql.contains('$') { &[&one] } else { &[] };
+            assert_eq!(c.binary(&sql, params).await, array, "{sql}");
+        }
+    }
+}

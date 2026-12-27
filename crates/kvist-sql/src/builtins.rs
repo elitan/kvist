@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use crate::executor::is_agg_name;
-use crate::{encoding, extensions, geo, net, tsearch};
+use crate::{encoding, extensions, geo, net, scalar, tsearch};
 
 static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     "abs acldefault aclexplode array_append array_cat array_fill array_length array_lower array_position array_prepend
@@ -16,7 +16,7 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     has_database_privilege has_function_privilege has_schema_privilege has_sequence_privilege
     has_table_privilege hashtext hashtextextended int2shl int2shr int4shl int4shr int8shl int8shr json_array_elements json_array_elements_text json_array_length json_build_array json_build_object json_each json_each_text json_extract_path
     json_extract_path_text json_object_keys json_strip_nulls json_typeof jsonb_array_elements jsonb_array_elements_text jsonb_array_length jsonb_build_array
-    jsonb_build_object jsonb_each jsonb_each_text jsonb_extract_path jsonb_extract_path_text jsonb_object_keys jsonb_path_query jsonb_path_query_array jsonb_path_query_first jsonb_set jsonb_strip_nulls
+    jsonb_build_object jsonb_each jsonb_each_text jsonb_extract_path jsonb_extract_path_text jsonb_object_keys jsonb_path_exists jsonb_path_query jsonb_path_query_array jsonb_path_query_first jsonb_set jsonb_strip_nulls
     jsonb_typeof kvist_branch kvist_current_commit kvist_last_commit kvist_register_read_set
     kvist_unregister_read_set kvist_unregister_read_sets_by_prefix lag last_value lastval lead least
     left length log lower lpad ltrim md5 nextval normalize now nth_value ntile nullif num_nonnulls num_nulls
@@ -49,6 +49,7 @@ pub(crate) fn is_builtin(name: &str) -> bool {
             || encoding::result_type(name).is_some()
             || geo::functions::is_function(name)
             || net::is_function(name)
+            || scalar::is_function(name)
     };
     match name.bytes().any(|b| b.is_ascii_uppercase()) {
         true => known(&name.to_ascii_lowercase()),

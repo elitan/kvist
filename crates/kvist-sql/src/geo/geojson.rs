@@ -101,7 +101,7 @@ fn read_point(json: &Json) -> SqlResult<Option<Coord>> {
 
 fn read_coord(json: &Json) -> SqlResult<Coord> {
     let numbers = read_list(json, |n| {
-        n.as_f64()
+        crate::json_number::to_f64(n)
             .ok_or_else(|| SqlError::internal("GeoJSON has a coordinate that is not a number"))
     })?;
     match numbers[..] {

@@ -1,6 +1,5 @@
 //! The types of columns and the values that go into them.
 
-use crate::known::works;
 use crate::random::Random;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,13 +180,7 @@ impl Type {
     pub fn value(self, random: &mut Random) -> &'static str {
         let (common, rare) = self.values();
         let from = if random.percent(12) { rare } else { common };
-        let value = *random.pick(from);
-        if (value.ends_with("infinity") && !works("infinity"))
-            || (value.starts_with("{{") && !works("compare arrays of arrays"))
-        {
-            return common[1];
-        }
-        value
+        random.pick(from)
     }
 
     /// A value that PostgreSQL knows the type of.

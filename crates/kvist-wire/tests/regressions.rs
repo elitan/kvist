@@ -424,22 +424,6 @@ async fn parameter_numbers_are_limited() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn binary_infinity_is_out_of_range() {
-    let srv = start().await;
-    let mut c = Raw::connect(srv.port).await;
-    let (day, us) = (i32::MAX.to_be_bytes(), i64::MAX.to_be_bytes());
-    for (ty, val) in [("date", &day[..]), ("timestamp", &us[..])] {
-        c.send(b'P', format!("\0SELECT $1::{ty}\0\0\0").as_bytes())
-            .await;
-        let len = (val.len() as i32).to_be_bytes();
-        let bind = [&b"\0\0\0\x01\0\x01\0\x01"[..], &len, val, b"\0\0"].concat();
-        c.send(b'B', &bind).await;
-        c.send(b'S', b"").await;
-        assert_eq!(c.ready().await, (Some("22008".into()), b'I'), "{ty}");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn described_columns_match_the_rows_after_a_concurrent_ddl() {
     let srv = start().await;
     let (mut a, mut b) = (Raw::connect(srv.port).await, Raw::connect(srv.port).await);
@@ -1466,11 +1450,11 @@ async fn copy_starts_before_the_client_sends_anything_else() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_lone_write_is_undone_if_its_rows_cannot_be_encoded() {
+async fn a_lone_write_is_undone_if_its_rows_cannot_be_computed() {
     let srv = start().await;
     let mut c = Raw::connect(srv.port).await;
     assert_eq!(c.query("CREATE TABLE t (id INT PRIMARY KEY)").await.0, None);
-    let sql = "INSERT INTO t VALUES (1) RETURNING 'infinity'::timestamptz";
+    let sql = "INSERT INTO t VALUES (1) RETURNING 1 / (id - 1)";
     bind_and_execute(&mut c, sql, true).await;
     c.send(b'S', b"").await;
     let (code, status) = c.ready().await;

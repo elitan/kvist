@@ -4,6 +4,7 @@ use serde_json::Value as Json;
 
 use crate::error::{SqlError, SqlResult};
 use crate::eval::pg_quote_ident;
+use crate::json_number;
 use crate::types::{DataType, Value};
 
 fn invalid_parameter(message: impl Into<String>) -> SqlError {
@@ -500,7 +501,7 @@ pub(crate) fn jsonb_set(
     new_value: Json,
     create: bool,
 ) -> SqlResult<Value> {
-    if !matches!(target, Json::Object(_) | Json::Array(_)) {
+    if json_number::is_scalar(&target) {
         return Err(invalid_parameter("cannot set path in scalar"));
     }
     let mut at = &mut target;
@@ -514,6 +515,7 @@ pub(crate) fn jsonb_set(
         let step = step.to_pg_text();
         let is_last = i + 1 == path.len();
         let next = match at {
+            at if json_number::is_scalar(at) => None,
             Json::Object(fields) => {
                 if is_last {
                     if create || fields.contains_key(&step) {

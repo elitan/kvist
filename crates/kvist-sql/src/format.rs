@@ -3,10 +3,10 @@
 use std::cmp::Ordering;
 
 use serde::Deserialize;
-use serde_json::{Map, Number, Value as Json};
+use serde_json::{Map, Value as Json};
 
 use crate::error::{SqlError, SqlResult};
-use crate::numeric::PgNumeric;
+use crate::json_number::{self, Kind};
 
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 
@@ -63,12 +63,53 @@ fn date_parts(days: i64) -> (String, &'static str) {
     (format!("{y:04}-{m:02}-{d:02}"), era)
 }
 
+/// Reads `infinity` and `-infinity`, for dates, timestamps and intervals.
+pub(crate) fn parse_infinity(s: &str) -> Option<bool> {
+    let s = s.trim();
+    let (positive, name) = match s.strip_prefix('-') {
+        Some(name) => (false, name),
+        None => (true, s.strip_prefix('+').unwrap_or(s)),
+    };
+    name.eq_ignore_ascii_case("infinity").then_some(positive)
+}
+
+pub(crate) fn infinity_text(positive: bool) -> &'static str {
+    match positive {
+        true => "infinity",
+        false => "-infinity",
+    }
+}
+
+/// `Some(true)` if a timestamp is `infinity`, and `Some(false)` if it is `-infinity`.
+pub fn infinity_of_micros(us: i64) -> Option<bool> {
+    match us {
+        i64::MAX => Some(true),
+        i64::MIN => Some(false),
+        _ => None,
+    }
+}
+
+/// The same as [`infinity_of_micros`], for a date.
+pub fn infinity_of_days(days: i32) -> Option<bool> {
+    match days {
+        i32::MAX => Some(true),
+        i32::MIN => Some(false),
+        _ => None,
+    }
+}
+
 pub fn date_text(days: i32) -> String {
+    if let Some(positive) = infinity_of_days(days) {
+        return infinity_text(positive).into();
+    }
     let (date, era) = date_parts(i64::from(days));
     date + era
 }
 
 pub fn timestamp_text(us: i64, zone: &str) -> String {
+    if let Some(positive) = infinity_of_micros(us) {
+        return infinity_text(positive).into();
+    }
     let (date, era) = date_parts(us.div_euclid(MICROS_PER_DAY));
     let time = time_text(us.rem_euclid(MICROS_PER_DAY));
     format!("{date} {time}{zone}{era}")
@@ -86,7 +127,7 @@ pub fn time_text(us: i64) -> String {
 }
 
 /// Object keys in the order JSONB stores them: shorter keys first.
-fn sorted_entries(map: &Map<String, Json>) -> Vec<(&String, &Json)> {
+pub(crate) fn sorted_entries(map: &Map<String, Json>) -> Vec<(&String, &Json)> {
     let mut entries: Vec<_> = map.iter().collect();
     entries.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     entries
@@ -108,7 +149,8 @@ pub fn is_nested_deeper(j: &Json, levels: usize) -> bool {
         Json::Object(map) => Box::new(map.values()),
         _ => return false,
     };
-    levels == 0 || items.any(|j| is_nested_deeper(j, levels - 1))
+    json_number::digits(j).is_none()
+        && (levels == 0 || items.any(|j| is_nested_deeper(j, levels - 1)))
 }
 
 /// Levels of arrays and objects in JSON text.
@@ -134,7 +176,14 @@ fn text_depth(s: &str) -> usize {
 
 /// Parse JSON input.
 pub fn parse_jsonb(s: &str) -> SqlResult<Json> {
-    let j = serde_json::from_str(s).map_err(|e| {
+    let mut parsed = serde_json::from_str(s);
+    if let Err(e) = &parsed
+        && e.to_string().starts_with("number out of range")
+        && let Some(plain) = json_number::with_plain_numbers(s)?
+    {
+        parsed = serde_json::from_str(&plain);
+    }
+    let j = parsed.map_err(|e| {
         if text_depth(s) > MAX_JSON_DEPTH {
             return json_too_deep();
         }
@@ -149,7 +198,27 @@ pub fn parse_jsonb(s: &str) -> SqlResult<Json> {
         }
         .with_detail("\\u0000 cannot be converted to text."));
     }
-    Ok(j)
+    match json_number::mark(s)? {
+        Some(marked) => parse_deep(&marked),
+        None => Ok(j),
+    }
+}
+
+/// Parse JSON that is known to be valid, however deep it is.
+fn parse_deep(s: &str) -> SqlResult<Json> {
+    let mut input = serde_json::Deserializer::from_str(s);
+    input.disable_recursion_limit();
+    Json::deserialize(&mut input).map_err(|e| SqlError::internal(e.to_string()))
+}
+
+/// The text to store. A space at the start says that numbers need all of their digits.
+pub(crate) fn encode_jsonb(j: &Json) -> String {
+    if !json_number::has_digits(j) {
+        return j.to_string();
+    }
+    let mut out = String::from(" ");
+    json_number::write_plain(j, &str::to_string, &mut out);
+    out
 }
 
 fn has_zero_byte(j: &Json) -> bool {
@@ -165,29 +234,15 @@ fn has_zero_byte(j: &Json) -> bool {
 pub fn decode_jsonb(s: &str) -> SqlResult<Json> {
     /// What a small stack still has room for.
     const MAX_STORED_DEPTH: usize = 512;
+    let marked = match s.starts_with(' ') {
+        true => json_number::mark(s)?,
+        false => None,
+    };
+    let s = marked.as_deref().unwrap_or(s);
     match serde_json::from_str(s) {
-        Err(_) if (MAX_JSON_DEPTH + 1..=MAX_STORED_DEPTH).contains(&text_depth(s)) => {
-            let mut input = serde_json::Deserializer::from_str(s);
-            input.disable_recursion_limit();
-            Json::deserialize(&mut input)
-        }
-        parsed => parsed,
+        Err(_) if (MAX_JSON_DEPTH + 1..=MAX_STORED_DEPTH).contains(&text_depth(s)) => parse_deep(s),
+        parsed => parsed.map_err(|e| SqlError::internal(e.to_string())),
     }
-    .map_err(|e| SqlError::internal(e.to_string()))
-}
-
-fn number_text(n: &Number) -> String {
-    if n.as_f64() == Some(0.0) && n.is_f64() {
-        return "0.0".into();
-    }
-    let s = n.to_string();
-    // JSONB numbers are decimals and never use an exponent.
-    if s.contains(['e', 'E'])
-        && let Ok(n) = PgNumeric::parse(&s)
-    {
-        return n.to_pg_text();
-    }
-    s
 }
 
 pub fn jsonb_text(j: &Json) -> String {
@@ -197,8 +252,10 @@ pub fn jsonb_text(j: &Json) -> String {
 }
 
 fn write_jsonb(j: &Json, out: &mut String) {
+    if let Some(number) = json_number::text(j) {
+        return out.push_str(&number);
+    }
     match j {
-        Json::Number(n) => out.push_str(&number_text(n)),
         Json::Array(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
@@ -225,19 +282,6 @@ fn write_jsonb(j: &Json, out: &mut String) {
     }
 }
 
-fn cmp_numbers(a: &Number, b: &Number) -> Ordering {
-    if let (Some(a), Some(b)) = (a.as_i64(), b.as_i64()) {
-        return a.cmp(&b);
-    }
-    match (
-        PgNumeric::parse(&a.to_string()),
-        PgNumeric::parse(&b.to_string()),
-    ) {
-        (Ok(a), Ok(b)) => a.cmp(&b),
-        _ => Ordering::Equal,
-    }
-}
-
 /// The order of JSONB values: object > array > boolean > number > string > null. As in PostgreSQL,
 /// `[]` comes before everything else, but not within other values.
 pub fn cmp_jsonb(a: &Json, b: &Json) -> Ordering {
@@ -249,17 +293,15 @@ pub fn cmp_jsonb(a: &Json, b: &Json) -> Ordering {
 }
 
 fn cmp_nested(a: &Json, b: &Json) -> Ordering {
-    let rank = |j: &Json| match j {
-        Json::Null => 0,
-        Json::String(_) => 1,
-        Json::Number(_) => 2,
-        Json::Bool(_) => 3,
-        Json::Array(_) => 4,
-        Json::Object(_) => 5,
-    };
+    let kinds = (json_number::kind(a), json_number::kind(b));
+    if kinds == (Kind::Number, Kind::Number) {
+        return json_number::compare(a, b);
+    }
+    if kinds.0 != kinds.1 {
+        return kinds.0.cmp(&kinds.1);
+    }
     match (a, b) {
         (Json::String(a), Json::String(b)) => a.cmp(b),
-        (Json::Number(a), Json::Number(b)) => cmp_numbers(a, b),
         (Json::Bool(a), Json::Bool(b)) => a.cmp(b),
         (Json::Array(a), Json::Array(b)) => (a.len().cmp(&b.len())).then_with(|| {
             (a.iter().zip(b))
@@ -273,42 +315,19 @@ fn cmp_nested(a: &Json, b: &Json) -> Ordering {
                 .find(|o| o.is_ne())
                 .unwrap_or(Ordering::Equal)
         }),
-        _ => rank(a).cmp(&rank(b)),
+        // `null`
+        _ => Ordering::Equal,
     }
-}
-
-/// The integer that equals a number, for numbers in the range of JSON integers.
-pub fn whole_number(n: &Number) -> Option<Number> {
-    if !n.is_f64() {
-        return Some(n.clone());
-    }
-    let f = n.as_f64().filter(|f| f.fract() == 0.0)?;
-    if f.abs() < 1e15 {
-        return Some(Number::from(f as i64));
-    }
-    // The value is the one of the decimal text, like in `cmp_numbers`.
-    if f.abs() >= 1.9e19 {
-        return None;
-    }
-    let text = PgNumeric::parse(&n.to_string())
-        .ok()?
-        .trunc(0)
-        .ok()?
-        .to_pg_text();
-    (text.parse::<i64>().map(Number::from))
-        .or_else(|_| text.parse::<u64>().map(Number::from))
-        .ok()
 }
 
 /// Text that is the same exactly for equal JSONB values.
 pub fn jsonb_key(j: &Json) -> String {
     fn normalize(j: &mut Json) {
+        if let Some(number) = json_number::normalized(j) {
+            *j = number;
+            return;
+        }
         match j {
-            Json::Number(n) => {
-                if let Some(n) = whole_number(n) {
-                    *j = Json::Number(n);
-                }
-            }
             Json::Array(items) => items.iter_mut().for_each(normalize),
             Json::Object(map) => map.values_mut().for_each(normalize),
             _ => {}

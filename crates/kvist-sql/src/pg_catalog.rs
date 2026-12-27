@@ -156,6 +156,21 @@ pub fn enum_array_type_oid(idx: usize) -> i64 {
     700_000 + idx as i64
 }
 
+pub fn is_enum_oid(oid: i64) -> bool {
+    (enum_type_oid(0)..enum_array_type_oid(0)).contains(&oid)
+}
+
+/// The type of the items of an array of an enum or of `varchar`.
+pub fn own_item_oid(array: i64) -> Option<i64> {
+    match array {
+        1015 => Some(1043),
+        oid if (enum_array_type_oid(0)..1_000_000).contains(&oid) => {
+            Some(enum_type_oid((oid - enum_array_type_oid(0)) as usize))
+        }
+        _ => None,
+    }
+}
+
 /// Deterministic OID for a composite type. Its entry in `pg_class` has the same one, like that of
 /// a table.
 pub fn composite_type_oid(ty: &RowType) -> i64 {
@@ -3213,5 +3228,6 @@ fn col(name: &str, data_type: DataType) -> ColumnInfo {
     ColumnInfo {
         name: name.to_string(),
         data_type,
+        own_oid: None,
     }
 }

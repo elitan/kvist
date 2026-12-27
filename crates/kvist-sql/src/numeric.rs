@@ -611,6 +611,14 @@ impl PgNumeric {
         self.div_with_scale(other, rscale)
     }
 
+    /// The whole part of `self / other`.
+    pub fn div_trunc(&self, other: &Self) -> SqlResult<Self> {
+        match self.is_finite() && other.is_finite() {
+            true => self.div_internal(other, 0, false),
+            false => self.div(other),
+        }
+    }
+
     /// Divide `self / other` and either round half-away-from-zero or truncate to `rscale` decimal digits.
     fn div_internal(&self, other: &Self, rscale: u16, round_result: bool) -> SqlResult<Self> {
         if other.is_zero() {

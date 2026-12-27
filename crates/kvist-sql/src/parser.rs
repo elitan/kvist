@@ -5,7 +5,7 @@ use crate::composite::RowField;
 use crate::error::{SqlError, SqlResult};
 use crate::executor::{
     contains_aggregate, contains_window, for_each_child, for_each_child_mut, for_each_column,
-    is_aggregate_call, is_builtin_srf,
+    is_agg_name, is_aggregate_call, is_builtin_srf, is_ordered_set,
 };
 use crate::geo::{GeometryTypeConstraint, SpatialKind};
 use crate::lexer::{Token, tokenize};
@@ -5131,6 +5131,19 @@ impl Parser {
             Token::StrictSimilarBy => BinaryOp::HasStrictSimilarWord,
             Token::ShiftLeft => BinaryOp::ShiftLeft,
             Token::ShiftRight => BinaryOp::ShiftRight,
+            Token::ShiftLeftEq => BinaryOp::NetWithinEq,
+            Token::ShiftRightEq => BinaryOp::NetContainsEq,
+            Token::Hash => BinaryOp::BitXor,
+            Token::Amp => BinaryOp::BitAnd,
+            Token::Pipe => BinaryOp::BitOr,
+            Token::AmpAmp => BinaryOp::ArrayOverlap,
+            Token::Concat => BinaryOp::Concat,
+            Token::AtGt => BinaryOp::JsonContains,
+            Token::LtAt => BinaryOp::ContainedBy,
+            Token::Like => BinaryOp::Like,
+            Token::ILike => BinaryOp::ILike,
+            Token::NotLike => BinaryOp::NotLike,
+            Token::NotILike => BinaryOp::NotILike,
             Token::VecL2 => BinaryOp::VecL2,
             Token::VecCosine => BinaryOp::VecCosine,
             Token::VecIp => BinaryOp::VecIp,
@@ -5211,6 +5224,13 @@ impl Parser {
             Token::StrictSimilarBy => Some((BinaryOp::HasStrictSimilarWord, 40, 41)),
             Token::ShiftLeft => Some((BinaryOp::ShiftLeft, 40, 41)),
             Token::ShiftRight => Some((BinaryOp::ShiftRight, 40, 41)),
+            Token::ShiftLeftEq => Some((BinaryOp::NetWithinEq, 40, 41)),
+            Token::ShiftRightEq => Some((BinaryOp::NetContainsEq, 40, 41)),
+            Token::Hash => Some((BinaryOp::BitXor, 40, 41)),
+            Token::Like => Some((BinaryOp::Like, 40, 41)),
+            Token::ILike => Some((BinaryOp::ILike, 40, 41)),
+            Token::NotLike => Some((BinaryOp::NotLike, 40, 41)),
+            Token::NotILike => Some((BinaryOp::NotILike, 40, 41)),
             Token::Plus => Some((BinaryOp::Add, 50, 51)),
             Token::Minus => Some((BinaryOp::Sub, 50, 51)),
             Token::Star => Some((BinaryOp::Mul, 60, 61)),
@@ -5314,6 +5334,7 @@ impl Parser {
             Token::Star => Ok(Expr::Wildcard),
             Token::LParen => self.parse_parens(),
             Token::Ident(s) => self.parse_named(s.to_ascii_lowercase()),
+            Token::QuotedIdent(s) if self.eat(&Token::LParen) => self.parse_quoted_call(s),
             Token::QuotedIdent(s) => self.parse_column(s),
             other => Err(SqlError::syntax(format!(
                 "unexpected token in expression: {other:?}"
@@ -5451,6 +5472,23 @@ impl Parser {
             true => self.parse_function_call(name),
             false => self.parse_column(name),
         }
+    }
+
+    /// A call like `"left"(s, 3)`, after the parenthesis. The name is only that of a function here,
+    /// also if it is a keyword.
+    fn parse_quoted_call(&mut self, name: String) -> SqlResult<Expr> {
+        let is_syntax = matches!(
+            name.as_str(),
+            "coalesce" | "nullif" | "greatest" | "least" | "row" | "trim"
+        );
+        let has_other_case = name.bytes().any(|b| b.is_ascii_uppercase()) && is_builtin(&name);
+        if is_syntax || has_other_case {
+            return Err(SqlError::Pg {
+                code: "42883",
+                message: format!("function {name}() does not exist"),
+            });
+        }
+        self.parse_function_call_inner(name, true)
     }
 
     /// `col`, `table.col`, `table.*` or `schema.fn(...)`.
@@ -5851,6 +5889,18 @@ impl Parser {
             }
             self.expect(&Token::RParen)?;
         }
+        let is_ordered_set = is_ordered_set(&name);
+        let within_group = self.is_kw("WITHIN")
+            && self.peek_at(2) == &Token::LParen
+            && matches!(self.peek_at(1), Token::Ident(w) if w.eq_ignore_ascii_case("group"));
+        if within_group {
+            (args, order_by) = self.parse_within_group(&name, distinct, args, order_by)?;
+        } else if is_ordered_set && args.len() > 1 {
+            return Err(SqlError::Pg {
+                code: "42809",
+                message: format!("WITHIN GROUP is required for ordered-set aggregate {name}"),
+            });
+        }
 
         let filter = if self.eat_kw("FILTER") {
             self.expect(&Token::LParen)?;
@@ -5876,6 +5926,11 @@ impl Parser {
             })
         };
 
+        if over.is_some() && is_ordered_set {
+            return Err(SqlError::feature_not_supported(format!(
+                "OVER is not supported for ordered-set aggregate {name}"
+            )));
+        }
         Ok(Expr::Function {
             name,
             function_id: None,
@@ -5885,5 +5940,49 @@ impl Parser {
             filter,
             order_by,
         })
+    }
+
+    /// `WITHIN GROUP (ORDER BY x)`. Returns the arguments, with `x` as the first one, and the order.
+    fn parse_within_group(
+        &mut self,
+        name: &str,
+        distinct: bool,
+        mut args: Vec<Expr>,
+        own_order: Vec<OrderByExpr>,
+    ) -> SqlResult<(Vec<Expr>, Vec<OrderByExpr>)> {
+        let problem = |code, message: String| Err(SqlError::Pg { code, message });
+        for _ in 0..3 {
+            self.next();
+        }
+        self.expect_kw("ORDER")?;
+        self.expect_kw("BY")?;
+        let order_by = self.parse_order_by_list()?;
+        self.expect(&Token::RParen)?;
+        if !own_order.is_empty() {
+            let message = "cannot use multiple ORDER BY clauses with WITHIN GROUP";
+            return problem("42601", message.into());
+        }
+        if distinct {
+            return problem("42601", "cannot use DISTINCT with WITHIN GROUP".into());
+        }
+        if !is_ordered_set(name) {
+            return match is_agg_name(name) {
+                true => problem(
+                    "42809",
+                    format!(
+                        "{name} is not an ordered-set aggregate, so it cannot have WITHIN GROUP"
+                    ),
+                ),
+                false => problem("42883", format!("function {name}() does not exist")),
+            };
+        }
+        let sorted = order_by.iter().map(|ob| ob.expr.clone());
+        match (args.len(), order_by.len()) {
+            (1, 1) => args.splice(0..0, sorted).for_each(drop),
+            (0, 2) => return problem("42883", format!("function {name}() does not exist")),
+            // There is no such function. The error shows all types.
+            _ => args.extend(sorted),
+        }
+        Ok((args, order_by))
     }
 }

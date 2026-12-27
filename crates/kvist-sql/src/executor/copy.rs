@@ -370,6 +370,7 @@ impl Session {
             .map(|&c| ColumnInfo {
                 name: found.columns[c].name.clone(),
                 data_type: found.columns[c].data_type.clone(),
+                own_oid: None,
             })
             .collect();
         if self.is_tracking_reads() {

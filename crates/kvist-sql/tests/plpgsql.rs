@@ -57,6 +57,7 @@ impl PlPgSqlHost for Db {
     ) -> SqlResult<Option<Arc<[ColumnInfo]>>> {
         let table = self.session.resolve_table_cached(schema, table)?;
         let column = |c: &kvist_sql::ast::ColumnDef| ColumnInfo {
+            own_oid: None,
             name: c.name.clone(),
             data_type: c.data_type.clone(),
         };

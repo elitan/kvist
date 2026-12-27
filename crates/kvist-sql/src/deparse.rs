@@ -10,7 +10,9 @@ use crate::ast::{
 use crate::builtins::is_builtin;
 use crate::catalog::format_expr_sql;
 use crate::eval::pg_quote_ident;
-use crate::executor::{default_expr_name, for_each_child_mut, is_sequence_function};
+use crate::executor::{
+    default_expr_name, for_each_child_mut, is_ordered_set, is_sequence_function,
+};
 use crate::parser::optional_rows::marked;
 use crate::parser::{COMPARE_ROWS, NAMED_ARG, VARIADIC_ARG};
 use crate::types::Value;
@@ -435,6 +437,7 @@ pub(crate) fn format_call(
         None => pg_quote_ident(name),
     };
     let args = match args {
+        [_, fraction] if is_ordered_set(&name) => format_expr_sql(fraction),
         [Expr::Literal(Value::Text(sequence)), rest @ ..] if is_sequence_function(&name) => {
             let args = std::iter::once(regclass_literal(sequence));
             let args: Vec<String> = args.chain(rest.iter().map(format_expr_sql)).collect();
@@ -443,8 +446,11 @@ pub(crate) fn format_call(
         args => list(args, ", ", format_expr_sql),
     };
     let mut sql = format!("{name}({distinct}{args}");
-    if !order_by.is_empty() {
-        sql.push_str(&format!(" ORDER BY {}", format_order_by(order_by)));
+    let order = format_order_by(order_by);
+    if is_ordered_set(&name) {
+        sql.push_str(&format!(") WITHIN GROUP (ORDER BY {order}"));
+    } else if !order_by.is_empty() {
+        sql.push_str(&format!(" ORDER BY {order}"));
     }
     sql.push(')');
     if let Some(filter) = filter {

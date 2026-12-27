@@ -14,7 +14,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{SqlError, SqlResult};
-use crate::format::MIN_TIMESTAMP;
+use crate::format::{MIN_TIMESTAMP, infinity_of_micros, infinity_text, parse_infinity};
 
 pub const MICROS_PER_SEC: i64 = 1_000_000;
 pub const MICROS_PER_MIN: i64 = 60 * MICROS_PER_SEC;
@@ -38,8 +38,38 @@ impl PgInterval {
         }
     }
 
+    pub const INFINITY: Self = Self::new(i32::MAX, i32::MAX, i64::MAX);
+    pub const NEG_INFINITY: Self = Self::new(i32::MIN, i32::MIN, i64::MIN);
+
+    /// `Some(true)` for `infinity` and `Some(false)` for `-infinity`.
+    pub fn infinity(self) -> Option<bool> {
+        match (self.months, self.days, self.micros) {
+            (i32::MAX, i32::MAX, i64::MAX) => Some(true),
+            (i32::MIN, i32::MIN, i64::MIN) => Some(false),
+            _ => None,
+        }
+    }
+
+    fn infinite(positive: bool) -> Self {
+        match positive {
+            true => Self::INFINITY,
+            false => Self::NEG_INFINITY,
+        }
+    }
+
+    /// `self`, which was computed from finite values.
+    fn finite(self) -> SqlResult<Self> {
+        match self.infinity() {
+            None => Ok(self),
+            Some(_) => Err(out_of_range()),
+        }
+    }
+
     pub fn parse(raw: &str) -> SqlResult<Self> {
         let s = raw.trim();
+        if let Some(positive) = parse_infinity(s) {
+            return Ok(Self::infinite(positive));
+        }
         let parsed = match parse_verbose(s) {
             Err(Problem::Syntax) => parse_iso8601(s),
             other => other,
@@ -76,11 +106,19 @@ impl PgInterval {
 
     #[allow(clippy::should_implement_trait)]
     pub fn neg(self) -> SqlResult<Self> {
+        if let Some(positive) = self.infinity() {
+            return Ok(Self::infinite(!positive));
+        }
         Self::default().sub(self)
     }
 
     #[allow(clippy::should_implement_trait)]
     pub fn add(self, other: Self) -> SqlResult<Self> {
+        match (self.infinity(), other.infinity()) {
+            (Some(a), Some(b)) if a != b => return Err(out_of_range()),
+            (Some(positive), _) | (_, Some(positive)) => return Ok(Self::infinite(positive)),
+            (None, None) => {}
+        }
         let sum = || {
             Some(Self {
                 months: self.months.checked_add(other.months)?,
@@ -88,11 +126,17 @@ impl PgInterval {
                 micros: self.micros.checked_add(other.micros)?,
             })
         };
-        sum().ok_or_else(out_of_range)
+        sum().ok_or_else(out_of_range)?.finite()
     }
 
     #[allow(clippy::should_implement_trait)]
     pub fn sub(self, other: Self) -> SqlResult<Self> {
+        match (self.infinity(), other.infinity()) {
+            (Some(a), Some(b)) if a == b => return Err(out_of_range()),
+            (Some(positive), _) => return Ok(Self::infinite(positive)),
+            (None, Some(positive)) => return Ok(Self::infinite(!positive)),
+            (None, None) => {}
+        }
         let difference = || {
             Some(Self {
                 months: self.months.checked_sub(other.months)?,
@@ -100,16 +144,33 @@ impl PgInterval {
                 micros: self.micros.checked_sub(other.micros)?,
             })
         };
-        difference().ok_or_else(out_of_range)
+        difference().ok_or_else(out_of_range)?.finite()
     }
 
     pub fn scale(self, factor: f64) -> SqlResult<Self> {
-        self.map_fields(|v| v * factor)
+        let sign = match self.infinity() {
+            Some(true) => 1.0,
+            Some(false) => -1.0,
+            None if factor.is_infinite() => f64::from(self.total_micros_for_cmp().signum() as i8),
+            None => return self.map_fields(|v| v * factor),
+        };
+        match sign * factor {
+            f if f > 0.0 => Ok(Self::INFINITY),
+            f if f < 0.0 => Ok(Self::NEG_INFINITY),
+            // Zero times infinity, or NaN.
+            _ => Err(out_of_range()),
+        }
     }
 
     pub fn div_scalar(self, divisor: f64) -> SqlResult<Self> {
         if divisor == 0.0 {
             return Err(SqlError::division_by_zero());
+        }
+        if let Some(positive) = self.infinity() {
+            return match divisor.is_finite() {
+                true => Ok(Self::infinite(positive == (divisor > 0.0))),
+                false => Err(out_of_range()),
+            };
         }
         self.map_fields(|v| v / divisor)
     }
@@ -136,11 +197,19 @@ impl PgInterval {
         if !(micros >= i64::MIN as f64 && micros < i64::MAX as f64) {
             return Err(out_of_range());
         }
-        Self::from_checked_parts(int(months)?, whole_days + month_days as i64, micros as i64)
+        Self::from_checked_parts(int(months)?, whole_days + month_days as i64, micros as i64)?
+            .finite()
     }
 
     /// Calendar-accurate `timestamp_micros + interval` matching PostgreSQL month clamping.
     pub fn add_to_timestamp_us(self, ts_us: i64) -> SqlResult<i64> {
+        match (infinity_of_micros(ts_us), self.infinity()) {
+            (Some(a), Some(b)) if a != b => return Err(ts_out_of_range()),
+            (Some(_), _) => return Ok(ts_us),
+            (None, Some(true)) => return Ok(i64::MAX),
+            (None, Some(false)) => return Ok(i64::MIN),
+            (None, None) => {}
+        }
         let secs = ts_us.div_euclid(MICROS_PER_SEC);
         let sub_us = ts_us.rem_euclid(MICROS_PER_SEC) as u32;
         let dt =
@@ -157,7 +226,7 @@ impl PgInterval {
             // The last timestamp is far beyond what fits into 64 bits here.
             .filter(|us| *us >= MIN_TIMESTAMP)
             .and_then(|us| us.checked_add(self.micros))
-            .filter(|us| *us >= MIN_TIMESTAMP)
+            .filter(|us| (MIN_TIMESTAMP..i64::MAX).contains(us))
             .ok_or_else(ts_out_of_range)
     }
 
@@ -173,6 +242,9 @@ impl PgInterval {
     }
 
     pub fn to_pg_text(self) -> String {
+        if let Some(positive) = self.infinity() {
+            return infinity_text(positive).into();
+        }
         self.format(true)
     }
 

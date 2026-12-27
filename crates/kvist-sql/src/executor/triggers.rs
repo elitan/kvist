@@ -245,7 +245,7 @@ impl Session {
     }
 
     pub(super) fn view_as_table(&self, view: ViewSchema) -> TableSchema {
-        let columns = self.describe(&Statement::Query(view.query), &[]);
+        let columns = self.columns_of(&Statement::Query(view.query), &[]);
         let column = |c: ColumnInfo| ColumnDef {
             name: c.name,
             data_type: c.data_type,
@@ -368,6 +368,7 @@ impl Session {
         let info = |c: &ColumnDef| ColumnInfo {
             name: c.name.clone(),
             data_type: c.data_type.clone(),
+            own_oid: None,
         };
         Ok(Some(Arc::new(Triggers {
             table: Arc::new(table.clone()),

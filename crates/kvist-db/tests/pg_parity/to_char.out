@@ -1,0 +1,218 @@
+-- exact
+-- Patterns for times and numbers.
+# set time zone 'UTC'
+SET
+# select to_char(timestamp '2024-03-05 07:08:09.012345', 'YYYY-MM-DD HH24:MI:SS.MS.US'), to_char(timestamp '2024-03-05 17:08:09.5', 'Y,YYY YYY YY Y IYYY IYY IY I Q WW IW W DDD IDDD D ID J CC RM rm')
+to_char:25|to_char:25
+ 2024-03-05 07:08:09.012.012345|2,024 024 24 4 2024 024 24 4 1 10 10 1 065 065 3 2 2460375 21 III  iii 
+SELECT 1
+# select to_char(timestamp '2024-03-05 17:08:09.5', 'Month|MONTH|month|Mon|MON|mon|Day|DAY|day|Dy|DY|dy|')
+to_char:25
+ March    |MARCH    |march    |Mar|MAR|mar|Tuesday  |TUESDAY  |tuesday  |Tue|TUE|tue|
+SELECT 1
+# select to_char(timestamp '2024-03-05 07:08:09.5', 'FMMonth|FMDay|FMDD|FMMM|FMHH24|FMHH12|FMMI|FMSS|FMMS|FMDDD|FMRM|FMWW|FMYYYY')
+to_char:25
+ March|Tuesday|5|3|7|7|8|9|500|65|III|10|2024
+SELECT 1
+# select to_char(timestamp '2024-03-05 17:08:09.5', 'HH HH12 HH24 AM PM am pm A.M. P.M. a.m. p.m. SSSS SSSSS FF1 FF2 FF3 FF4 FF5 FF6')
+to_char:25
+ 05 05 17 PM PM pm pm P.M. P.M. p.m. p.m. 61689 61689 5 50 500 5000 50000 500000
+SELECT 1
+# select to_char(timestamptz '2024-03-05 17:08:09.5', 'TZ tz TZH TZM OF'), to_char(timestamp '2024-03-05 17:08:09.5', 'TZ|OF|TZH|TZM')
+to_char:25|to_char:25
+ UTC utc +00 00 +00||+00|+00|00
+SELECT 1
+# select to_char(timestamp '2024-03-05', '"Year:" YYYY "x\"y" \"z\" \\ foo Tuesday'), to_char(timestamp '2024-03-05', 'DDth DDTH MMth FMDDth YYYYth')
+to_char:25|to_char:25
+ Year: 2024 x"y "z" \\\\ foo Tuestuesday  |05th 05TH 03rd 5th 2024th
+SELECT 1
+# select to_char(timestamp '0044-03-15 BC', 'YYYY BC B.C. bc AD ad YY'), to_char(timestamp '0044-03-15', 'YYYY AD FMYYYY'), to_char(timestamp '12345-01-01','YYYY YY Y,YYY')
+to_char:25|to_char:25|to_char:25
+ 0044 BC B.C. bc BC bc 44|0044 AD 44|12345 45 12,345
+SELECT 1
+# select to_char(timestamp '2024-03-01','DD'), to_char(timestamp '2024-03-11','DDth'), to_char(timestamp '2024-03-21','DDth'), to_char(timestamp '2024-03-22','DDth'), to_char(timestamp '2024-03-23','DDth'), to_char(timestamp '2024-03-12','DDth')
+to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25
+ 01|11th|21st|22nd|23rd|12th
+SELECT 1
+# select to_char(timestamp '2024-03-01','')
+to_char:25
+ \N
+SELECT 1
+# select to_char(timestamp '2024-03-01','TMMonth TMDay YYYYMMDD')
+to_char:25
+ March Friday 20240301
+SELECT 1
+# select to_char(timestamp '2024-03-01 00:00','HH12:MI AM HH24')
+to_char:25
+ 12:00 AM 00
+SELECT 1
+# select to_char(date '2024-03-01','YYYY-MM-DD"T"HH24:MI:SS"Z"'), to_char(date '2024-12-30','IYYY-IW')
+to_char:25|to_char:25
+ 2024-03-01T00:00:00Z|2025-01
+SELECT 1
+# select to_char(timestamp '2024-03-01 00:00','yyyy-mm-dd hh24:mi:ss Yyyy')
+to_char:25
+ 2024-03-01 00:00:00 4024
+SELECT 1
+# select to_char(interval '1 year 2 mons 3 days 04:05:06.789', 'YYYY-MM-DD HH24:MI:SS.MS'), to_char(interval '125 hours','HH24:MI'), to_char(interval '125 hours','HH12:MI'), to_char(interval '-3 hours -5 min','HH24:MI:SS')
+to_char:25|to_char:25|to_char:25|to_char:25
+ 0001-02-03 04:05:06.789|125:00|05:00|-03:-05:00
+SELECT 1
+# select to_char(interval '15 days 100 hours','DD HH24 DDD SSSS')
+to_char:25
+ 15 100 015 360000
+SELECT 1
+# select to_char(interval '15 days','Day')
+ERROR 22007 invalid format specification for an interval value
+  hint: Intervals are not tied to specific calendar dates.
+# select to_char(interval '15 days','Mon')
+ERROR 22007 invalid format specification for an interval value
+  hint: Intervals are not tied to specific calendar dates.
+# select to_char(interval '15 mons','YYYY MM RM'), to_char(interval '-3 mons','MM RM rm'), to_char(interval '15 days','TZ')
+ERROR 22007 invalid format specification for an interval value
+  hint: Intervals are not tied to specific calendar dates.
+# select to_char(interval '0','RM|MM|YYYY|DD|HH|AM')
+to_char:25
+ |00|0000|00|12|AM
+SELECT 1
+# select to_char(interval '1 day','AD')
+ERROR 22007 invalid format specification for an interval value
+  hint: Intervals are not tied to specific calendar dates.
+# select to_char(interval '-1 year -2 mons -3 days','YYYY MM DD Q'), to_char(interval '5 mon', 'Q CC WW IW J')
+to_char:25|to_char:25
+ -0001 -02 -3 0|2 00 22 17 1721180
+SELECT 1
+# select to_char(125, '999'), to_char(125,'9999.99'), to_char(-125,'999'), to_char(125,'99'), to_char(125.8,'999'), to_char(0,'999'), to_char(0,'9.99'), to_char(0.5,'9.99'), to_char(0.5,'0.99'), to_char(-0.5,'9.99')
+to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25
+  125|  125.00|-125| ##| 126|   0|  .00|  .50| 0.50| -.50
+SELECT 1
+# select to_char(1234567.891,'9,999,999.99'), to_char(1234.5,'9,999,999.99'), to_char(1234.5,'FM9,999,999.00'), to_char(1234.5,'FM9,999,999.99'), to_char(1234.5,'0,000,000.99')
+to_char:25|to_char:25|to_char:25|to_char:25|to_char:25
+  1,234,567.89|     1,234.50|1,234.50|1,234.5| 0,001,234.50
+SELECT 1
+# select to_char(12,'S999'), to_char(-12,'S999'), to_char(12,'999S'), to_char(-12,'999S'), to_char(12,'MI999'), to_char(-12,'MI999'), to_char(-12,'999MI'), to_char(12,'999MI'), to_char(-12,'999PR'), to_char(12,'999PR'), to_char(12,'PL999'), to_char(12,'SG999'), to_char(-12,'SG999')
+to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25
+  +12| -12| 12+| 12-|  12|- 12| 12-| 12 | <12>|  12 |+  12|+ 12|- 12
+SELECT 1
+# select to_char(12,'FMS999'), to_char(-12,'FM999PR'), to_char(12,'FM999PR'), to_char(-12,'FM999MI'), to_char(12,'FM999MI'), to_char(12,'FM0000'), to_char(12, '0000'), to_char(-12,'FM0000')
+to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25
+ +12|<12>|12|12-|12|0012| 0012|-0012
+SELECT 1
+# select to_char(12,'$999'), to_char(12,'L999'), to_char(12,'999%'), to_char(12,'"n:"999'), to_char(12,'999 "units"'), to_char(12.5,'99D9'), to_char(1234,'9G999')
+to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25
+ $  12|   12|  12%|n:  12|  12 units| 12.5| 1,234
+SELECT 1
+# select to_char(12,'999th'), to_char(1,'9th'), to_char(12,'999TH'), to_char(22,'99th'), to_char(-1,'9th'), to_char(485,'RN'), to_char(485,'FMRN'), to_char(485,'FMrn'), to_char(5000,'RN'), to_char(0,'RN')
+to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25
+   12th| 1st|  12TH| 22nd|-1|        CDLXXXV|CDLXXXV|cdlxxxv|###############|###############
+SELECT 1
+# select to_char(12.34,'99V99'), to_char(12.4,'99V9'), to_char(12,'99V999')
+to_char:25|to_char:25|to_char:25
+  1234| 124| 12000
+SELECT 1
+# select to_char(0.0004859,'9.99EEEE'), to_char(12345.678,'9.999EEEE'), to_char(-12345.678,'9.99EEEE'), to_char(0,'9.99EEEE'), to_char(1234,'9.9EEEE')
+to_char:25|to_char:25|to_char:25|to_char:25|to_char:25
+  4.86e-04| 1.235e+04|-1.23e+04| 0.00e+00| 1.2e+03
+SELECT 1
+# select to_char('NaN'::numeric,'999.99'), to_char('Infinity'::float8,'999.99'), to_char('-Infinity'::float8,'999.99'), to_char('NaN'::float8,'9.9EEEE')
+to_char:25|to_char:25|to_char:25|to_char:25
+  NaN| ###.##|-###.##| #.#####
+SELECT 1
+# select to_char(3.14159::float8,'9.99999'), to_char(3.14159::float4,'9.99999999'), to_char(1234567.891::float8,'9999999.999999999999'), to_char(1e20::float8,'999'), to_char(0.1::float8,'0.99999999999999999999')
+to_char:25|to_char:25|to_char:25|to_char:25|to_char:25
+  3.14159| 3.14159| 1234567.89100000| ###| 0.10000000000000
+SELECT 1
+# select to_char(1234.5678::real,'99999.9999'), to_char(1::real,'FM9.999'), to_char(1::float8,'FM9.999'), to_char(1.50,'FM9.999'), to_char(100,'FM999.'), to_char(0,'FM9'), to_char(0,'FM9.9'), to_char(0.1,'FM9.9'), to_char(0,'FM.99')
+to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25
+   1234.57|1.|1.|1.5|100|0|0.|.1|.##
+SELECT 1
+# select to_char(9223372036854775807,'9999999999999999999'), to_char(-9223372036854775808,'9999999999999999999'), to_char(-2147483648,'99999999999')
+to_char:25|to_char:25|to_char:25
+  9223372036854775807|-9223372036854775808| -2147483648
+SELECT 1
+# select to_char(12,'9 9 9'), to_char(148.5,'999D999'), to_char(1485,'9 999'), to_char(1.1,'9.9.9')
+ERROR 42601 
+# select to_char(12,'9S9S')
+ERROR 42601 
+# select to_char(12,'S99PR')
+ERROR 42601 
+# select to_char(12,'9.9V9')
+ERROR 42601 
+# select to_char(12,'90909'), to_char(12,'09990'), to_char(5,'9990'), to_char(5.5,'9990.0'), to_char(-5.5,'9990.09'), to_char(12,'abc'), to_char(12,'9abc9'), to_char(12, '')
+to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25
+   0012| 00012|    5|    5.5|   -5.50|a| 1a2|
+SELECT 1
+# select to_char(1,'  9'), to_char(-1,'  9'), to_char(-1,'00  9'), to_char(12.3,'.99'), to_char(0.3,'.99'), to_char(-0.3,'.99'), to_char(0.3,'99.99')
+to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25
+    1|  -1|-00  1| .##| .##|-.##|   .30
+SELECT 1
+# select to_char(1234567,'FM999,999,999'), to_char(12,'999,999'), to_char(-12,'999,999'), to_char(12,'000,000'), to_char(1234567.5,'FM$999,999,999.00'), to_char(0.055,'FM990.0%')
+to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25
+ 1,234,567|      12|     -12| 000,012|$1,234,567.50|0.1%
+SELECT 1
+# select to_char(null::timestamp,'YYYY'), to_char(now(),null)
+to_char:25|to_char:25
+ \N|\N
+SELECT 1
+# select to_char('2020-01-01','YYYY')
+ERROR 42725 function to_char(unknown, unknown) is not unique
+  hint: Could not choose a best candidate function. You might need to add explicit type casts.
+# select to_char(5::int2,'99'), to_char(5::int8,'99')
+to_char:25|to_char:25
+   5|  5
+SELECT 1
+# select to_char(true,'x')
+ERROR 42883 function to_char(boolean, unknown) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select pg_typeof(to_char(1,'9'))::text
+pg_typeof:25
+ text
+SELECT 1
+# select to_char(12,'99.99EEEE9')
+ERROR 42601 
+# select to_char(timestamp '2024-03-05 17:08:09.5', 'YYYYMMDDHH24MISSUS'), to_char(timestamp '2024-03-05 17:08:09.5', 'FMDay, FMDD FMMonth YYYY'), to_char(timestamp '2024-03-05 17:08:09.5','DY DD MON'), to_char(timestamp '2024-03-05 17:08:09.5','D-W-WW "of" Q')
+to_char:25|to_char:25|to_char:25|to_char:25
+ 20240305170809500000|Tuesday, 5 March 2024|TUE 05 MAR|3-1-10 of 1
+SELECT 1
+# select to_char(0.0::numeric,'FM999.00'), to_char(0.0,'FM999.99'), to_char(-0.001,'9.99'), to_char(-0.001,'FM9.99'), to_char(99.999,'99.99'), to_char(9.996,'9.99')
+to_char:25|to_char:25|to_char:25|to_char:25|to_char:25|to_char:25
+ .00|0.|  .00|0.| ##.##| #.##
+SELECT 1
+# select to_char(5,'9V'), to_char(-5,'9PR9'), to_char(12,'99RN'), to_char(12,'MI99MI')
+ERROR 42601 
+# select to_char(1234,'999G999D99'), to_char(-1234.567,'FM999G999D99'), to_char(12,'99-99'), to_char(1234,'99-99'), to_char(-1234,'99:99')
+to_char:25|to_char:25|to_char:25|to_char:25|to_char:25
+    1,234.00|-1,234.57|  - 12| 12-34|-12:34
+SELECT 1
+# select to_char(3999,'RN|'), to_char(4,'rn'), to_char(4.7,'RN'), to_char(-4,'RN')
+to_char:25|to_char:25|to_char:25|to_char:25
+       MMMCMXCIX||             iv|              V|###############
+SELECT 1
+# select to_char(timestamp '2024-03-05', 'yyyy年mm月 é ÉMonth'), to_char(12, 'é99é')
+to_char:25|to_char:25
+ 2024年03月 é ÉMarch    |é 12é
+SELECT 1
+# select length(to_char(1.5::float8, '9.'||repeat('9',70000)||'EEEE')), length(to_char(1.5, '9.'||repeat('9',70000)||'EEEE')), right(to_char(1.5, '9.'||repeat('9',70000)||'EEEE'), 9)
+length:23|length:23|right:25
+ 70007|70007|00000e+00
+SELECT 1
+# select length(to_char(1.5, '9.'||repeat('9',20000))), length(to_char(1.5::float8, '9.'||repeat('9',20000))), length(to_char(1.5, repeat('9',20000)))
+length:23|length:23|length:23
+ 16386|17|20001
+SELECT 1
+# select to_char(12.345,'9rn'), to_char(12,'99rn99'), to_char(5,'9RN')
+to_char:25|to_char:25|to_char:25
+             xii|            xii|              V
+SELECT 1
+# select to_char(0.05,'th')
+ERROR 22P02 "." is not a number
+# select to_char(5,'FMSth')
+ERROR 22P02 "." is not a number
+# select to_char(-5,'th'), to_char(5,'99.99th'), to_char(500,'9th')
+to_char:25|to_char:25|to_char:25
+ |  5.00| #
+SELECT 1
+# select to_char(interval '-400 days', 'IYYY IYY IY I YYYY'), to_char(interval '-14 months', 'IYYY YYYY IYY YYY YY Y IY I')
+to_char:25|to_char:25
+ -001 -01 -1 -1 0000|-0002 -0001 -002 -001 -01 -1 -02 -2
+SELECT 1

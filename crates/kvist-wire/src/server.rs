@@ -756,7 +756,14 @@ enum FastPlan {
 impl FastPlan {
     fn compile(session: &Session, stmt: &Statement) -> Option<Self> {
         match stmt {
-            Statement::Query(q) => compile_pk_select(session, q).map(Self::PkSelect),
+            Statement::Query(q) => {
+                let mut plan = compile_pk_select(session, q)?;
+                // Only arrays contain the type of their items.
+                if (plan.col_infos.iter()).any(|c| matches!(c.data_type, DataType::Array(_))) {
+                    session.name_types(stmt, &[], &mut plan.col_infos);
+                }
+                Some(Self::PkSelect(plan))
+            }
             Statement::Update(upd) => compile_pk_update(session, upd).map(Self::PkUpdate),
             Statement::Insert(ins) => compile_keyless_insert(session, ins).map(Self::KeylessInsert),
             _ => None,
@@ -808,7 +815,11 @@ impl PkSelectPlan {
             };
             row.map(|val| {
                 let fmt = *portal.result_formats.first().unwrap_or(&0);
-                write_single_col_data_row(out, &val?, &self.col_infos[0].data_type, fmt)
+                let info = &self.col_infos[0];
+                match info.own_oid {
+                    None => write_single_col_data_row(out, &val?, &info.data_type, fmt),
+                    Some(_) => write_data_row(out, &[val?], &self.col_infos, &[fmt]),
+                }
             })
         } else {
             let Some(row) = session.fast_read(&key, ver, |raw| self.decode(raw))? else {
@@ -1596,6 +1607,7 @@ fn compile_pk_select(session: &Session, q: &Query) -> Option<PkSelectPlan> {
         col_infos.push(ColumnInfo {
             name: name.unwrap_or(&col.name).clone(),
             data_type: col.data_type.clone(),
+            own_oid: None,
         });
     };
     for item in &sel.projection {
@@ -2851,7 +2863,7 @@ impl Connection {
         {
             return Ok(format!("UPDATE {n}").into());
         }
-        let (qr, rest) = match stmt {
+        let (mut qr, rest) = match stmt {
             stmt if self.session.can_stream(stmt) => {
                 let session = &mut self.session;
                 run_sync(|| session.execute_in_parts(stmt, &[], Vec::new(), |_| Ok(())))?
@@ -2864,6 +2876,7 @@ impl Connection {
         self.check_revoked()?;
         if returns_rows(stmt, &qr.columns) {
             check_columns(&qr.columns)?;
+            self.session.name_types(stmt, &[], &mut qr.columns);
             write_row_description(&mut self.link.out, &qr.columns, &[0]);
         }
         let mut sent = qr.rows.len();

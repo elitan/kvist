@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ast::BinaryOp;
 use crate::error::{SqlError, SqlResult};
 use crate::extensions::undefined_function;
 use crate::types::{DataType, Value};
@@ -567,6 +568,29 @@ fn coerce_inet(v: &Value) -> SqlResult<Option<PgInet>> {
             v.data_type().pg_display_name()
         ))),
     }
+}
+
+/// `<<`, `<<=`, `>>`, `>>=` and `&&` between networks.
+#[inline(never)]
+pub(crate) fn compare_networks(op: BinaryOp, l: &Value, r: &Value) -> SqlResult<Value> {
+    let (Some(l), Some(r)) = (coerce_inet(l)?, coerce_inet(r)?) else {
+        return Ok(Value::Null);
+    };
+    // Whether the network `outer` has all addresses of `inner`.
+    let contains = |outer: PgInet, inner: PgInet| {
+        outer.family() == inner.family()
+            && outer.bits <= inner.bits
+            && inner
+                .set_masklen(outer.bits.into())
+                .is_ok_and(|inner| inner.network_addr() == outer.network_addr())
+    };
+    Ok(Value::Bool(match op {
+        BinaryOp::ShiftLeft => contains(r, l) && l.bits != r.bits,
+        BinaryOp::NetWithinEq => contains(r, l),
+        BinaryOp::ShiftRight => contains(l, r) && l.bits != r.bits,
+        BinaryOp::NetContainsEq => contains(l, r),
+        _ => contains(l, r) || contains(r, l),
+    }))
 }
 
 /// Evaluate a built-in network address function.

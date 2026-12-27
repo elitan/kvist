@@ -572,6 +572,7 @@ impl Session {
             let info = |c: &ColumnDef| ColumnInfo {
                 name: c.name.clone(),
                 data_type: c.data_type.clone(),
+                own_oid: None,
             };
             return Ok(Some(table.columns.iter().map(info).collect()));
         }
@@ -591,7 +592,7 @@ impl Session {
         let Some(_visit) = self.visit_view(&view) else {
             return Err(view_too_deep(&view.name));
         };
-        Ok(Some(self.describe(&Statement::Query(view.query), &[])))
+        Ok(Some(self.columns_of(&Statement::Query(view.query), &[])))
     }
 
     pub(super) fn exec_create_function(
@@ -1297,6 +1298,19 @@ impl UserFunctions for Session {
         Some(self.type_in_sql(ty))
     }
 
+    fn result_name(
+        &self,
+        name: &str,
+        function_id: Option<u32>,
+        args: &[Expr],
+        types: &[Option<DataType>],
+    ) -> Option<String> {
+        let found = self
+            .find_bound_function(name, function_id, &given(args, types.iter().cloned()))
+            .ok()?;
+        found.function.schema.returns.ty().name.clone()
+    }
+
     fn named_type(&self, name: &str) -> Option<RowType> {
         self.find_composite(name).ok()?
     }
@@ -1509,6 +1523,7 @@ impl Session {
             columns.push(ColumnInfo {
                 name: "ordinality".into(),
                 data_type: DataType::Int8,
+                own_oid: None,
             });
         }
         for (column, name) in columns.iter_mut().zip(col_aliases) {
@@ -1531,6 +1546,7 @@ impl Session {
                 .clone()
                 .unwrap_or_else(|| format!("column{}", i + 1)),
             data_type: arg.ty.data_type.clone(),
+            own_oid: None,
         };
         let outputs: Vec<ColumnInfo> = outputs.enumerate().map(column).collect();
         if !outputs.is_empty() {
@@ -1556,6 +1572,7 @@ impl Session {
         Ok(vec![ColumnInfo {
             name: table.into(),
             data_type: ty.data_type.clone(),
+            own_oid: None,
         }])
     }
 }
@@ -2478,6 +2495,7 @@ impl PlPgSqlHost for Host<'_> {
                         let column = ColumnInfo {
                             name: alias.map_or_else(|| base_name(name).into(), String::clone),
                             data_type: value.data_type(),
+                            own_oid: None,
                         };
                         return Ok(QueryResult::rows(vec![column], vec![vec![value]]));
                     }
