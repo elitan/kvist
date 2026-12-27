@@ -131,10 +131,10 @@ index 8563f7da6..6fcfce477 100644
              subqueries: RefCell::default(),
 diff --git a/crates/kvist-sql/src/executor/outer_join_tests.rs b/crates/kvist-sql/src/executor/outer_join_tests.rs
 new file mode 100644
-index 000000000..fbc3e0cde
+index 000000000..c41dbb6c8
 --- /dev/null
 +++ b/crates/kvist-sql/src/executor/outer_join_tests.rs
-@@ -0,0 +1,702 @@
+@@ -0,0 +1,703 @@
 +//! Queries give the same rows with inner joins in place of outer ones, and never fail because of it.
 +
 +use std::sync::Arc;
@@ -620,16 +620,17 @@ index 000000000..fbc3e0cde
 +/// A subquery must not keep the joins that it had before, as `v` is in another table then.
 +#[test]
 +fn joins_of_subqueries_follow_the_schema() {
++    // Calls in `SELECT` run after all subqueries, those in `WHERE` between them.
 +    let query = |change: &str| {
 +        format!(
-+            "SELECT o.id, (SELECT count(*) FROM t LEFT JOIN u ON u.id = t.u_id
-+                           WHERE v = 2 AND t.id >= o.id), {change}
-+             FROM generate_series(1, 3) o(id)"
++            "SELECT o.id FROM generate_series(1, 3) o(id)
++             WHERE (SELECT count(*) FROM t LEFT JOIN u ON u.id = t.u_id
++                    WHERE v = 2 AND t.id >= o.id) + {change} > 0"
 +        )
 +    };
 +    let changes = [
-+        "set_config('search_path', 'later', false) IS NULL",
-+        "CASE WHEN o.id = 1 THEN move_column() END IS NULL",
++        "length(left(set_config('search_path', 'later', false), 0))",
++        "CASE WHEN o.id = 1 THEN move_column() ELSE 0 END",
 +    ];
 +    for (change, begin) in changes.into_iter().flat_map(|c| [(c, ""), (c, "BEGIN")]) {
 +        let results = [true, false].map(|as_written| {
@@ -643,7 +644,7 @@ index 000000000..fbc3e0cde
 +                 CREATE FUNCTION move_column() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN
 +                     ALTER TABLE u DROP COLUMN v;
 +                     ALTER TABLE t ADD COLUMN v INT DEFAULT 2;
-+                     RETURN 1;
++                     RETURN 0;
 +                 END $$",
 +            )
 +            .unwrap();
