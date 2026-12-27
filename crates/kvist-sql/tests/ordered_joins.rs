@@ -102,7 +102,12 @@ const JOINS: &[(&str, &[&str])] = &[
     ("LEFT JOIN o p ON p.parent = o.id", &["p.at IS NULL"]),
     ("JOIN o p ON p.u_id = o.u_id", &["p.id <> o.id"]),
     (", u", &["u.id = o.u_id", "u.id = o.u_id AND u.n = 3"]),
+    (
+        ", u",
+        &["u.id = o.u_id + 1", "u.id + 1 = o.u_id AND u.n < o.org"],
+    ),
     (", t, u", &["u.id = o.u_id AND t.o_id = o.id"]),
+    (", t, u", &["u.id = abs(o.u_id - 9) AND t.o_id = o.id"]),
     (
         "LEFT JOIN LATERAL (SELECT count(*) AS c, json_agg(t.tag) AS tags FROM t WHERE t.o_id = o.id) l ON true",
         &["l.c > 1"],

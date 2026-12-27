@@ -8244,8 +8244,7 @@ impl Session {
             if a.0 == b.0 {
                 continue;
             }
-            let mut keys = JoinKeys::for_columns(&tables[a.0].2, a.1, &tables[b.0].2, b.1)?;
-            keys.keep_left_order = early.keeps_order;
+            let keys = JoinKeys::for_columns(&tables[a.0].2, a.1, &tables[b.0].2, b.1)?;
             equal.push((a, b, keys));
             used[i] = true;
         }
@@ -8253,6 +8252,9 @@ impl Session {
         let mut widths: Vec<usize> = ends.zip(&starts).map(|(end, start)| end - start).collect();
         let columns = (&names[..], &types[..], &starts[..]);
         self.add_comma_keys(&mut tables, columns, early, &mut equal, used, params, ctes)?;
+        for (_, _, keys) in &mut equal {
+            keys.keep_left_order = early.keeps_order;
+        }
         let added: Vec<usize> = (tables.iter_mut().zip(&mut widths))
             .map(|(table, width)| {
                 // The names of real columns are in `names` by now.
