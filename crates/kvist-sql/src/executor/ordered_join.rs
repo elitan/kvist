@@ -440,7 +440,15 @@ impl Session {
             };
             let (bound, wanted) = (bound.as_ref(), Some(wanted));
             let base = plan_table_scan(&planning, &table, alias, bound, order_by, wanted)?;
-            let scan = plan_ordered_scan(&table, alias, bound, order_by, wanted, &base);
+            let scan = plan_ordered_scan(
+                Some(&planning),
+                &table,
+                alias,
+                bound,
+                order_by,
+                wanted,
+                &base,
+            );
             let Some(mut scan) = scan else {
                 return Ok(None);
             };

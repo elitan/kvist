@@ -40,6 +40,7 @@ pub mod numeric;
 mod old_keys;
 mod parameters;
 pub mod parser;
+mod partial_index;
 pub mod pg_catalog;
 pub mod planner;
 pub mod plpgsql;

@@ -73,7 +73,7 @@ impl Session {
                     asc: !last,
                     nulls_first: Some(false),
                 }];
-                let walk = plan_ordered_scan(table, alias, filter, &order, Some(1), &all)?;
+                let walk = plan_ordered_scan(None, table, alias, filter, &order, Some(1), &all)?;
                 Some((walk, at))
             })
             .collect();

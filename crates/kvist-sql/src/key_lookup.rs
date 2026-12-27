@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use kvist_store::next_prefix;
 
-use crate::ast::{BinaryOp, Expr, IndexMethod};
+use crate::ast::{BinaryOp, Expr};
 use crate::catalog::{
     IndexSchema, KvView, TableSchema, encode_index_lookup_prefix, index_prefix, row_prefix,
 };
@@ -18,6 +18,7 @@ use crate::error::{SqlError, SqlResult};
 use crate::eval::{RowEnv, any_all_items, eval_expr};
 use crate::executor::{EncodedRange, index_range, key_bound};
 use crate::interrupt::Interrupt;
+use crate::partial_index::lists_all;
 use crate::planner::{Planning, ScanPlan, extract_col_for_scan, is_const_or_param};
 use crate::types::{DataType, Value, encode_sort_key};
 
@@ -136,14 +137,15 @@ struct Conditions<'a> {
     rows: Vec<KnownRows>,
 }
 
-/// The columns of the primary key, and of the indexes that list all rows by their columns.
-pub(crate) fn lookup_keys(
-    schema: &TableSchema,
-) -> impl Iterator<Item = (Option<&IndexSchema>, &Vec<usize>)> {
-    let indexes = schema.indexes.iter().filter(|i| {
-        let plain = i.where_clause.is_none() && i.expressions.is_empty();
-        plain && i.method == IndexMethod::BTree
-    });
+/// The columns of the primary key, and of the indexes that list all rows that `filter` allows by
+/// their columns.
+pub(crate) fn lookup_keys<'a>(
+    schema: &'a TableSchema,
+    alias: Option<&'a str>,
+    filter: Option<&'a Expr>,
+    env: &'a RowEnv<'_>,
+) -> impl Iterator<Item = (Option<&'a IndexSchema>, &'a Vec<usize>)> {
+    let indexes = (schema.indexes.iter()).filter(move |i| lists_all(i, schema, alias, filter, env));
     let keys = schema
         .has_pk_row_key()
         .then_some((None, &schema.primary_key))
@@ -154,18 +156,20 @@ pub(crate) fn lookup_keys(
 /// Can knowing the values of `column` help to find rows by their key?
 pub(crate) fn is_in_lookup_key(schema: &TableSchema, column: usize) -> bool {
     has_one_key_per_value(&schema.columns[column].data_type)
-        && lookup_keys(schema).any(|(_, columns)| columns.contains(&column))
+        && lookup_keys(schema, None, None, &RowEnv::empty(&[], ""))
+            .any(|(_, columns)| columns.contains(&column))
 }
 
 /// Is there a key that starts with `column`?
 pub(crate) fn starts_lookup_key(schema: &TableSchema, column: usize) -> bool {
     has_one_key_per_value(&schema.columns[column].data_type)
-        && lookup_keys(schema).any(|(_, columns)| columns.first() == Some(&column))
+        && lookup_keys(schema, None, None, &RowEnv::empty(&[], ""))
+            .any(|(_, columns)| columns.first() == Some(&column))
 }
 
 /// Those of `columns` that belong to the same key, for each key with several of them.
 pub(crate) fn columns_of_one_key(schema: &TableSchema, columns: &[usize]) -> BTreeSet<Vec<usize>> {
-    lookup_keys(schema)
+    lookup_keys(schema, None, None, &RowEnv::empty(&[], ""))
         .map(|(_, key)| (columns.iter().copied().filter(|c| key.contains(c))).collect())
         .filter(|shared: &Vec<usize>| shared.len() > 1)
         .collect()
@@ -186,7 +190,7 @@ pub fn find_key_lookup(
     if conditions.is_empty() && known_rows.is_empty() {
         return Ok(None);
     }
-    let candidates: Vec<Candidate> = lookup_keys(schema)
+    let candidates: Vec<Candidate> = lookup_keys(schema, alias, Some(filter), planning.env)
         .map(|(index, cols)| {
             let is_known = |c: &&usize| {
                 conditions.contains_key(c) || known_rows.iter().any(|k| k.place(**c).is_some())

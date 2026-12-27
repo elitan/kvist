@@ -9,7 +9,7 @@ use crate::key_lookup::{
     FEW_LOOKUPS, FEW_PENDING_WRITES, Work, has_one_key, has_one_key_per_value, lookup_keys, work_of,
 };
 use crate::planner::{
-    Planning, ScanPlan, build_range_bounds, collect_predicates, has_sorted_column_keys,
+    BoundExpr, Planning, ScanPlan, build_range_bounds, collect_predicates, has_sorted_column_keys,
 };
 
 /// So many rows of an index range are kept in memory, instead of a scan that is sent while it runs.
@@ -67,6 +67,44 @@ fn key_range(
         in_table_order: false,
         limit_pushdown: None,
     })
+}
+
+/// All of a partial index, if there is no value to look up in it.
+fn whole_index(
+    schema: &TableSchema,
+    index: &IndexSchema,
+    equal: &Conditions<'_>,
+) -> Option<ScanPlan> {
+    let first = *index.columns.first()?;
+    let name = &schema.columns[first].name;
+    if index.where_clause.is_none() || equal.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        return None;
+    }
+    Some(ScanPlan::IndexRangeScan {
+        table: schema.name.clone(),
+        index: Some((index.name.clone(), index.id, first)),
+        eq: Vec::new(),
+        low: BoundExpr::Unbounded,
+        high: BoundExpr::Unbounded,
+        in_table_order: false,
+        limit_pushdown: None,
+    })
+}
+
+/// See [`whole_index`].
+fn is_whole_index(plan: &ScanPlan) -> bool {
+    use BoundExpr::Unbounded;
+    let ScanPlan::IndexRangeScan {
+        index,
+        eq,
+        low,
+        high,
+        ..
+    } = plan
+    else {
+        return false;
+    };
+    index.is_some() && eq.is_empty() && matches!((low, high), (Unbounded, Unbounded))
 }
 
 /// The part of the table that the conditions on its primary key leave, whatever index there is for
@@ -201,7 +239,13 @@ pub(crate) fn cheapest_scan(
         let first = schema.primary_key.first();
         first.is_some_and(|&c| name.eq_ignore_ascii_case(&schema.columns[c].name))
     };
-    if own_index == Some(None) && equal.is_empty() && ranges.iter().all(|(name, ..)| is_key(name)) {
+    let is_partial = |i: &IndexSchema| i.where_clause.is_some();
+    let has_partial = schema.indexes.iter().any(is_partial);
+    if own_index == Some(None)
+        && !has_partial
+        && equal.is_empty()
+        && ranges.iter().all(|(name, ..)| is_key(name))
+    {
         // No index finds fewer rows.
         return Ok(plan);
     }
@@ -213,21 +257,17 @@ pub(crate) fn cheapest_scan(
                 && has_one_key(value, &column.data_type, planning.env)
         })
     };
-    if lookup_keys(schema)
+    if lookup_keys(schema, alias, Some(filter), planning.env)
         .any(|(index, columns)| index.is_none_or(|i| i.unique) && columns.iter().all(has_value))
     {
         // `find_key_lookup` finds at most one row.
         return Ok(plan);
     }
     let mut others = Vec::new();
-    if !ranges.is_empty() {
-        for (index, columns) in lookup_keys(schema) {
-            others.extend(key_range(
-                planning,
-                schema,
-                (index, columns),
-                (&equal, &ranges),
-            ));
+    if !ranges.is_empty() || has_partial {
+        for (index, columns) in lookup_keys(schema, alias, Some(filter), planning.env) {
+            let range = key_range(planning, schema, (index, columns), (&equal, &ranges));
+            others.extend(range.or_else(|| whole_index(schema, index?, &equal)));
         }
     }
     let equal_columns = |plan: &ScanPlan| match plan {
@@ -235,7 +275,8 @@ pub(crate) fn cheapest_scan(
         _ => 0,
     };
     if matches!(plan, ScanPlan::IndexRangeScan { .. }) {
-        // It is one of them. Other indexes that start with the same column find as many rows.
+        // It is one of them. Other indexes that start with the same column find as many rows, but
+        // for partial ones.
         let column = |plan: &ScanPlan| match plan {
             ScanPlan::IndexRangeScan { index, .. } => match index {
                 Some((_, _, column)) => Some(*column),
@@ -245,7 +286,10 @@ pub(crate) fn cheapest_scan(
         };
         others.retain(|p| {
             let is_primary_key = matches!(p, ScanPlan::IndexRangeScan { index: None, .. });
+            let is_smaller = matches!(p, ScanPlan::IndexRangeScan { index: Some((_, id, _)), .. }
+                if own_index != Some(Some(*id)) && schema.indexes.iter().any(|i| i.id == *id && is_partial(i)));
             equal_columns(p) > 0
+                || is_smaller
                 || column(p) != column(&plan)
                 || is_primary_key && own_index != Some(None)
         });
@@ -264,7 +308,15 @@ pub(crate) fn cheapest_scan(
         others.retain(|p| reads_no_others(schema, p, &plan));
     }
 
-    let walk = plan_ordered_scan(schema, alias, Some(filter), order_by, limit, &plan);
+    let walk = plan_ordered_scan(
+        Some(planning),
+        schema,
+        alias,
+        Some(filter),
+        order_by,
+        limit,
+        &plan,
+    );
     let is_only_equality = matches!(
         filter,
         Expr::Binary {
@@ -282,8 +334,16 @@ pub(crate) fn cheapest_scan(
         let all = Some(usize::MAX);
         !order_by.is_empty()
             && limit.is_none()
-            && plan_ordered_scan(schema, alias, Some(filter), order_by, all, plan)
-                .is_some_and(|walk| walk.is_within_base() && walk.is_in_order())
+            && plan_ordered_scan(
+                Some(planning),
+                schema,
+                alias,
+                Some(filter),
+                order_by,
+                all,
+                plan,
+            )
+            .is_some_and(|walk| walk.is_within_base() && walk.is_in_order())
     };
     let keeps_order = !reads_table && is_in_order(&plan);
     if !reads_table && !tracks_reads && walk.is_none() && may_read_others && !keeps_order {
@@ -332,13 +392,15 @@ pub(crate) fn cheapest_scan(
             // Only `plan` has to work.
             Some(mut other) => {
                 let mut replaces = false;
+                // Any of its rows will do, unless other conditions leave them out.
+                let stops_early = is_whole_index(&other) && order_by.is_empty() && limit.is_some();
                 if let ScanPlan::IndexRangeScan {
                     index: Some(_),
                     in_table_order,
                     ..
                 } = &mut other
                 {
-                    replaces = reads_table;
+                    replaces = reads_table && !stops_early;
                     *in_table_order = reads_table;
                 }
                 // All that this finds has to be sorted in memory.
@@ -373,10 +435,12 @@ pub(crate) fn cheapest_scan(
         }
         let best = candidates.swap_remove(best).plan;
         // If the rows of `best` are spread evenly, the walk finds enough after this share of `plan`.
-        let is_worth_it = walk.is_none_or(|limit| {
-            let (all, found) = (costs[own_at].0, cost);
-            found.saturating_mul(found) <= all.saturating_mul(limit as u64)
-        });
+        let stops_early = is_whole_index(&best) && order_by.is_empty();
+        let is_worth_it = stops_early
+            || walk.is_none_or(|limit| {
+                let (all, found) = (costs[own_at].0, cost);
+                found.saturating_mul(found) <= all.saturating_mul(limit as u64)
+            });
         return Ok(if is_worth_it { best } else { plan });
     }
 }
@@ -428,9 +492,10 @@ mod tests {
             };
             let filter = select.where_clause.unwrap();
             let (equal, ranges) = conditions(&table, None, &filter);
-            let found = lookup_keys(&table).any(|(index, columns)| {
-                key_range(&planning, &table, (index, columns), (&equal, &ranges)).is_some()
-            });
+            let found =
+                lookup_keys(&table, None, Some(&filter), planning.env).any(|(index, columns)| {
+                    key_range(&planning, &table, (index, columns), (&equal, &ranges)).is_some()
+                });
             assert_eq!(found, has_range, "{column}");
         }
     }

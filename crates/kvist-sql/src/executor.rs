@@ -145,8 +145,8 @@ use enums::{EnumType, label_position};
 pub(crate) use enums::{enum_call_argument, row_exprs};
 pub use fast::{CompiledFor, PkUpdate, RowLockWait};
 pub(crate) use first_table::and;
-pub(crate) use functions::definition as function_definition;
 use functions::{FunctionsCache, Notices};
+pub(crate) use functions::{definition as function_definition, has_user_call};
 pub(crate) use joins::on_one_table;
 use joins::{
     EarlyFilter, EarlyWhere, JoinKey, Joined, RowIndex, connected, equal_columns, is_constant_cast,
@@ -156,7 +156,7 @@ use known_keys::OtherRows;
 use known_values::Target;
 pub(crate) use levels::for_each_column;
 use next_table::NextJoin;
-pub(crate) use ordered::plan_ordered_scan;
+pub(crate) use ordered::{alternatives, is_or, plan_ordered_scan};
 use ordered_join::{FirstTable, Tried};
 pub(crate) use select::explain_hints;
 use select::{
@@ -8130,7 +8130,7 @@ impl Session {
         // If the plan alone tells which rows it reads, it can be compared.
         let bound_plan = (reads.are_news() && base.decides_rows()).then(|| format!("{base:?}"));
         let mut ordered = (!by_position)
-            .then(|| plan_ordered_scan(tbl, alias, wc, order_by, limit, &base))
+            .then(|| plan_ordered_scan(Some(&planning), tbl, alias, wc, order_by, limit, &base))
             .flatten();
         if let (ScanMode::FirstRows(max_waste), Some(scan)) = (mode, &mut ordered) {
             scan.may_give_up(max_waste);
@@ -10672,7 +10672,9 @@ fn run_table_scan(
             if let Some((_, id, _)) = index {
                 let idx = schema.indexes.iter().find(|i| i.id == *id);
                 let idx = idx.expect("planned index exists");
-                let may_repeat = idx.may_repeat_rows(schema, eq.len() + 1);
+                let has_bounds =
+                    !matches!((&low, &high), (BoundExpr::Unbounded, BoundExpr::Unbounded));
+                let may_repeat = idx.may_repeat_rows(schema, eq.len() + usize::from(has_bounds));
                 let columns = idx.key_len();
                 if in_table_order {
                     // This also reads each page of the table once.
@@ -11115,6 +11117,10 @@ pub(crate) fn index_range(
     };
     let dt = &schema.columns[column].data_type;
     let mut start = prefix.clone();
+    if let (BoundExpr::Unbounded, BoundExpr::Unbounded) = (low, high) {
+        let end = next_prefix(&start);
+        return Ok((Some(start), end));
+    }
     // NULLs come last. No bound allows them.
     let mut end = [&prefix[..], &[0xFF]].concat();
     let low = low.parts().into_iter().map(|bound| (bound, true));

@@ -11,8 +11,9 @@ use std::collections::VecDeque;
 
 use super::select::for_each_child;
 use super::*;
-use crate::key_lookup::estimate_cost;
+use crate::key_lookup::{SCANNED_ROWS_PER_LOOKUP, estimate_cost};
 use crate::old_keys;
+use crate::partial_index::lists_all;
 use crate::planner::{build_range_bounds, collect_predicates};
 use crate::types::sort_key_value_len;
 
@@ -60,6 +61,7 @@ pub(crate) struct OrderedScan {
     split_nulls: bool,
     /// Reads nothing that the scan it replaces would not read.
     within_base: bool,
+    is_partial: bool,
     /// How many rows it may read for nothing, if that is not up to [`max_waste`].
     waste: Option<usize>,
     /// Never read more rows for nothing than this.
@@ -382,7 +384,7 @@ impl OrderedScan {
     }
 }
 
-fn is_or(e: &Expr) -> bool {
+pub(crate) fn is_or(e: &Expr) -> bool {
     matches!(
         e,
         Expr::Binary {
@@ -393,7 +395,7 @@ fn is_or(e: &Expr) -> bool {
 }
 
 /// What `OR` joins in `e`. There can be hundreds, so this is a loop.
-pub(super) fn alternatives(e: &Expr) -> Vec<&Expr> {
+pub(crate) fn alternatives(e: &Expr) -> Vec<&Expr> {
     let (mut open, mut found) = (vec![e], Vec::new());
     while let Some(e) = open.pop() {
         match e {
@@ -510,8 +512,10 @@ fn only_uses_row(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> bool
     }
 }
 
-/// Find a walk that ends at `limit` instead of the scan `base`, which reads all matching rows.
+/// Find a walk that ends at `limit` instead of the scan `base`, which reads all matching rows. Without
+/// `planning`, it does not use partial indexes.
 pub(crate) fn plan_ordered_scan(
+    planning: Option<&Planning<'_>>,
     schema: &TableSchema,
     alias: Option<&str>,
     where_clause: Option<&Expr>,
@@ -571,17 +575,21 @@ pub(crate) fn plan_ordered_scan(
             desc: false,
             split_nulls: false,
             within_base: true,
+            is_partial: index.is_some_and(|i| i.where_clause.is_some()),
             waste: None,
             waste_cap: usize::MAX,
             other: None,
         }
     };
     let by_id = |id: u32| schema.indexes.iter().find(|i| i.id == id);
+    let mut own_index = None;
+    let mut has_bounds = true;
     // The scan to replace, and the columns it looks rows up by.
     let (base, base_cols) = match base {
         ScanPlan::SeqScan { .. } => (Ok(access(None)), Vec::new()),
         ScanPlan::IndexScan { index_id, .. } => {
             let index = by_id(*index_id).filter(|i| !i.is_expression_index())?;
+            own_index = Some(index);
             let scan = access(Some(index));
             if scan.eq.is_empty() {
                 return None;
@@ -591,6 +599,7 @@ pub(crate) fn plan_ordered_scan(
         }
         ScanPlan::KeyLookup(lookup) => {
             let index = lookup.index.as_ref().and_then(|(_, id)| by_id(*id));
+            own_index = index;
             let scan = access(index);
             let cols = scan.key[..lookup.columns.len()].to_vec();
             // Not if it looks for several values of a column.
@@ -598,7 +607,10 @@ pub(crate) fn plan_ordered_scan(
             (is_scan.then_some(scan).ok_or(lookup.cost), cols)
         }
         ScanPlan::IndexRangeScan { index, eq, .. } => {
-            let scan = access(index.as_ref().and_then(|(_, id, _)| by_id(*id)));
+            let index = index.as_ref().and_then(|(_, id, _)| by_id(*id));
+            own_index = index;
+            let scan = access(index);
+            has_bounds = !scan.is_unbounded();
             if scan.eq.len() < eq.len() {
                 return None;
             }
@@ -611,9 +623,30 @@ pub(crate) fn plan_ordered_scan(
         return base.ok();
     }
 
-    let indexes = schema.indexes.iter().filter(|i| {
-        i.method == IndexMethod::BTree && i.where_clause.is_none() && i.expressions.is_empty()
+    let indexes = schema.indexes.iter().filter(|i| match planning {
+        Some(planning) => lists_all(i, schema, alias, where_clause, planning.env),
+        None => {
+            i.method == IndexMethod::BTree && i.where_clause.is_none() && i.expressions.is_empty()
+        }
     });
+    // All rows of a partial index are among those that `base` reads. This tells if finding them one
+    // by one is better than reading the table.
+    let is_small = |scan: &OrderedScan| {
+        planning.is_some_and(|planning| {
+            let size = |scan: &OrderedScan| {
+                let ranges = scan.ranges(schema, planning.env)?;
+                ranges.into_iter().try_fold(0, |sum, (lo, hi)| {
+                    let far = FEW_PENDING_WRITES;
+                    let size = rough_size(planning.view, Some(&lo), hi.as_deref(), far);
+                    Some(sum + size.ok()?)
+                })
+            };
+            size(scan)
+                .zip(size(&access(None)))
+                .is_some_and(|(entries, rows)| entries * SCANNED_ROWS_PER_LOOKUP <= rows)
+        })
+    };
+    let own_partial = own_index.filter(|i| i.where_clause.is_some());
     let mut best: Option<OrderedScan> = None;
     for index in std::iter::once(None).chain(indexes.map(Some)) {
         let mut scan = access(index);
@@ -630,9 +663,13 @@ pub(crate) fn plan_ordered_scan(
             // Only some of the values of the last one are looked up.
             Err(_) => scan.eq.len(),
         };
+        let is_own = own_partial.is_none_or(|own| index.is_some_and(|i| i.id == own.id));
         scan.within_base = match &base_cols[..] {
-            [] => index.is_none(),
-            cols => cols.iter().all(|c| scan.key[..read_by].contains(c)),
+            [] => index.is_none() || scan.is_partial && is_small(&scan),
+            cols => {
+                let has_columns = || cols.iter().all(|c| scan.key[..read_by].contains(c));
+                is_own && (!has_bounds || has_columns())
+            }
         };
         // Stay with the rows that another index has found, if any.
         let score = |s: &OrderedScan| {
@@ -643,6 +680,7 @@ pub(crate) fn plan_ordered_scan(
                 !s.whole_groups,
                 s.sorted_to,
                 s.within_base,
+                s.is_partial,
             )
         };
         if best.as_ref().is_none_or(|b| score(&scan) > score(b)) {
@@ -1037,7 +1075,8 @@ pub(super) fn run(
             }
         }
     }
-    let full_scan = where_clause.is_some() && scan.is_unbounded() && scan.other.is_none();
+    let full_scan =
+        where_clause.is_some() && scan.is_unbounded() && scan.other.is_none() && !scan.is_partial;
     Ok(Some(Walked {
         rows: walk.rows,
         seen: walk.seen,
@@ -1087,7 +1126,15 @@ pub(super) fn plan_index_walk(
         return Ok(None);
     }
     let all = Some(usize::MAX);
-    let scan = plan_ordered_scan(schema, query.alias, where_clause, query.order_by, all, base);
+    let scan = plan_ordered_scan(
+        Some(planning),
+        schema,
+        query.alias,
+        where_clause,
+        query.order_by,
+        all,
+        base,
+    );
     let Some(scan) = scan.filter(|s| s.index.is_some()) else {
         return Ok(None);
     };
@@ -1425,8 +1472,16 @@ mod tests {
             };
             let plan =
                 plan_table_scan(&planning, &table, None, wc, &q.order_by, Some(limit)).unwrap();
-            let scan =
-                plan_ordered_scan(&table, None, wc, &q.order_by, Some(limit), &plan).unwrap();
+            let scan = plan_ordered_scan(
+                Some(&planning),
+                &table,
+                None,
+                wc,
+                &q.order_by,
+                Some(limit),
+                &plan,
+            )
+            .unwrap();
             let view = Counting(&snap, Cell::new(0));
             let res = run(&session, &scan, &view, &table, None, wc, &[]).unwrap();
             let (case, reads) = (format!("{filter} LIMIT {limit}"), view.1.get());
