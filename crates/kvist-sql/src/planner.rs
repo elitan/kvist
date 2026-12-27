@@ -943,7 +943,7 @@ pub struct ExplainTables<'a> {
     /// The `WHERE` that a scan of a table gets, which goes by a name.
     pub condition: &'a dyn Fn(&TableSchema, &str, &Expr) -> Expr,
     /// The plan of a query that computes its aggregates while it reads a table.
-    pub aggregate: &'a dyn Fn(&SelectStmt) -> SqlResult<Option<ScanPlan>>,
+    pub aggregate: &'a dyn Fn(&SelectStmt) -> SqlResult<Option<String>>,
 }
 
 /// Produce human-readable EXPLAIN lines for a query.
@@ -1037,7 +1037,7 @@ fn format_explain_select(
                 name, alias, as_of, ..
             } => {
                 let mut desc = if let Some(plan) = (tables.aggregate)(sel)? {
-                    plan.describe()
+                    plan
                 } else if let Some(schema) = (tables.find)(name) {
                     let alias = alias.as_deref();
                     let condition = |wc| (tables.condition)(&schema, alias.unwrap_or(name), wc);
