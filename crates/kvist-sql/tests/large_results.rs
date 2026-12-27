@@ -1190,8 +1190,8 @@ fn an_index_in_another_order_than_the_table_is_not_used() {
             "SELECT * FROM t WHERE tenant = 1 ORDER BY email DESC",
             false,
         ),
-        // A lookup reads in the order of the table, also if it uses the same index.
-        ("SELECT * FROM u WHERE tenant = 1 ORDER BY email", false),
+        // With one index only, all rows are read in its order in any case.
+        ("SELECT * FROM u WHERE tenant = 1 ORDER BY email", true),
         ("SELECT * FROM v WHERE tenant = 1", true),
     ] {
         let stmt = parse_one(sql).unwrap();
