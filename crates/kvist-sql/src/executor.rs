@@ -26,6 +26,7 @@ use crate::error::{SqlError, SqlResult, describe_key};
 use crate::eval::{OuterRow, RowEnv, WasRead, count_volatile_call, eval_expr, pin_now_us};
 use crate::foreign_keys::{ParentChange, check_references};
 use crate::interrupt::{ClientWait, Interrupt, Locker, parse_duration_ms};
+use crate::key_filter::{KeyFilter, KeyProbe};
 use crate::key_lookup::{FEW_LOOKUPS, FEW_PENDING_WRITES, rough_size};
 use crate::multimodal::{
     HnswSearch, VectorMetric, add_fts_changes, fts_bm25_search, fts_delete_doc, fts_docs_of_totals,
@@ -6148,47 +6149,21 @@ impl Session {
     }
 
     /// Streaming zero-copy table scan with pushed-down `CompiledExpr` WHERE predicates!
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     fn try_streaming_filtered_scan(
         &self,
-        tf: &TableFactor,
+        (qual, schema): (&str, &TableSchema),
         used: Option<&UsedNames<'_>>,
         conjuncts: &[&Expr],
         used_conjuncts: &mut [bool],
+        keys: &[KeyFilter],
         params: &[Value],
         ctes: &CteMap,
-    ) -> SqlResult<
-        Option<(
-            Vec<(Option<String>, String)>,
-            Vec<DataType>,
-            Vec<Vec<Value>>,
-        )>,
-    > {
+    ) -> SqlResult<Option<Relation>> {
         if self.is_tracking_reads() || self.needs_ctid.get() {
             return Ok(None);
         }
-        let TableFactor::Table {
-            schema: None,
-            name: tbl_name,
-            as_of: None,
-            alias,
-        } = tf
-        else {
-            return Ok(None);
-        };
-        if ctes.contains_key(&tbl_name.to_ascii_lowercase()) {
-            return Ok(None);
-        }
-        let Some(schema) = self.load_table_cached(tbl_name)? else {
-            return Ok(None);
-        };
-
-        let qual = alias.clone().unwrap_or_else(|| schema.name.clone());
-        let col_bindings: Vec<(Option<String>, String)> = schema
-            .columns
-            .iter()
-            .map(|c| (Some(qual.clone()), c.name.clone()))
-            .collect();
+        let col_bindings = column_bindings(schema, qual);
         let col_types: Vec<DataType> = schema.columns.iter().map(|c| c.data_type.clone()).collect();
 
         // Compile every WHERE conjunct that references ONLY this table's columns!
@@ -6205,15 +6180,15 @@ impl Session {
         }
 
         self.with_view(|view| self.count_read(view, schema.id, None))?;
-        let decoder = RowDecoder::new(&schema);
-        let columns = used.and_then(|u| u.columns_of(&qual, &schema));
+        let decoder = RowDecoder::new(schema);
+        let columns = used.and_then(|u| u.columns_of(qual, schema));
         let decode = |raw: &[u8]| match &columns {
             Some(c) => decoder.decode_columns(raw, c),
             None => decoder.decode(raw),
         };
         let mut out_rows: Vec<Vec<Value>> = Vec::new();
-        if local_preds.is_empty() {
-            let chunks = self.fold_table(&schema, columns.as_ref(), Vec::new, |buf, raw| {
+        if local_preds.is_empty() && keys.is_empty() {
+            let chunks = self.fold_table(schema, columns.as_ref(), Vec::new, |buf, raw| {
                 buf.push(decode(raw)?);
                 Ok(())
             })?;
@@ -6228,27 +6203,39 @@ impl Session {
             for p in &local_preds {
                 p.mark_cols(&mut pred_mask);
             }
+            for column in keys.iter().flat_map(KeyFilter::columns) {
+                pred_mask[column] = true;
+            }
             let max_col = pred_mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
             let pred_mask_ref = &pred_mask;
             let preds_ref = &local_preds;
             let chunks = self.fold_table(
-                &schema,
+                schema,
                 columns.as_ref(),
-                || (row_not_loaded(schema.id, num_cols), Vec::new()),
-                |(scratch, buf), raw| {
-                    decoder.decode_into_mask(raw, pred_mask_ref, max_col, scratch)?;
-                    if matches_all(preds_ref, scratch)? {
+                || {
+                    let scratch = row_not_loaded(schema.id, num_cols);
+                    (scratch, KeyProbe::new(keys), Vec::new())
+                },
+                |(scratch, probe, buf), raw| {
+                    let by_key = probe.is_on();
+                    if by_key || !preds_ref.is_empty() {
+                        decoder.decode_into_mask(raw, pred_mask_ref, max_col, scratch)?;
+                    }
+                    // First the keys, so that a condition cannot fail for a row that they leave out.
+                    if (!by_key || probe.may_match(scratch)) && matches_all(preds_ref, scratch)? {
                         buf.push(decode(raw)?);
                     }
                     Ok(())
                 },
             )?;
-            let total: usize = chunks.iter().map(|(_, b)| b.len()).sum();
+            let total: usize = chunks.iter().map(|(_, _, b)| b.len()).sum();
             out_rows.reserve(total);
-            for (_, c) in chunks {
+            for (_, _, c) in chunks {
                 out_rows.extend(c);
             }
         }
+        #[cfg(test)]
+        joins::KEPT_ROWS.set(out_rows.len());
         Ok(Some((col_bindings, col_types, out_rows)))
     }
 

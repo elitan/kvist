@@ -29,6 +29,7 @@ mod helpers;
 mod interrupt;
 pub mod interval;
 mod jsonpath;
+mod key_filter;
 mod key_lookup;
 pub mod lexer;
 pub mod multimodal;
