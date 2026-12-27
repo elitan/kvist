@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: pr319-scan, sha: fffeca334e0211a801e9f10741cdead52706aeb9, with: "" }
+          - { name: main-285, sha: 9783f7f6dffe110889c05ab4e57770e01b965b91, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
