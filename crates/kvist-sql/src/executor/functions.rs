@@ -16,6 +16,7 @@ use super::select::item_name;
 use super::*;
 use crate::builtins::is_builtin;
 use crate::composite::{CompositeSchema, RowType, composite_type};
+use crate::entry_search::{Ids, Names, tables_where};
 use crate::eval::pg_quote_ident;
 use crate::helpers::quote_literal;
 use crate::parser::{NAMED_ARG, VARIADIC_ARG, argument_value};
@@ -920,7 +921,17 @@ impl Session {
                 |t: &TriggerSchema| t.condition.as_ref().is_some_and(|e| calls(e, &names));
             self.drop_triggers_of_function(f, cascade, &in_condition)?;
         }
-        let (mut tables, mut views) = self.with_view(|v| Ok((list_tables(v)?, list_views(v)?)))?;
+        let (by_name, by_id) = (
+            Names::new("\"name\":", names.iter().map(String::as_str))?,
+            HashSet::from([f.id]),
+        );
+        let by_id = Ids {
+            field: "\"function_id\":",
+            ids: &by_id,
+        };
+        let may_call = |raw: &[u8]| by_id.are_in(raw) || by_name.are_in(raw);
+        let (mut tables, mut views) =
+            self.with_view(|v| Ok((tables_where(v, may_call)?, list_views(v)?)))?;
         let mut users = Vec::new();
         for t in &tables {
             let found = self.table_users_of_function(t, f, &names);

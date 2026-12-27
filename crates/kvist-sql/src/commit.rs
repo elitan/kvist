@@ -13,10 +13,11 @@ use kvist_store::{
 };
 
 use crate::catalog::{
-    DbScopedView, KvView, PREFIX_CAT_SEQ, PREFIX_ROW, PREFIX_VEC, TableSchema, decode_u64,
-    encode_row_key, encode_u64, is_counter_key, list_tables, list_views, row_key_table_id,
+    DbScopedView, KvView, PREFIX_CAT_SEQ, PREFIX_CAT_TABLE, PREFIX_ROW, PREFIX_VEC, TableSchema,
+    decode_u64, encode_row_key, encode_u64, is_counter_key, list_views, row_key_table_id,
     strip_db_namespace, to_json,
 };
+use crate::entry_search::{Ids, Names, read_tables_where};
 use crate::error::SqlResult;
 use crate::interrupt::{Interrupt, Locker};
 use crate::multimodal::update_fts_stats;
@@ -479,14 +480,22 @@ impl WriteSet {
     /// Does `head` have foreign keys to `rekeyed` tables that the snapshot lacks?
     fn has_new_foreign_key(&self, head: &ReadSnapshot) -> SqlResult<bool> {
         let keys_in = |snap: &ReadSnapshot| -> SqlResult<HashSet<String>> {
-            let tables = list_tables(&DbScopedView {
+            let entries = DbScopedView {
                 inner: snap,
                 prefix: &self.db_prefix,
-            })?;
-            let parents = tables.iter().filter(|t| self.rekeyed.contains(&t.id));
-            Ok(parents
+            }
+            .kv_scan_prefix(PREFIX_CAT_TABLE)?;
+            let ids = Ids {
+                field: "\"id\":",
+                ids: &self.rekeyed.iter().copied().collect(),
+            };
+            let mut parents = read_tables_where(&entries, |raw| ids.are_in(raw))?;
+            parents.retain(|t| self.rekeyed.contains(&t.id));
+            let names = Names::of_parents(parents.iter().map(|t| t.name.as_str()))?;
+            let children = read_tables_where(&entries, |raw| names.are_in(raw))?;
+            Ok((parents.iter())
                 .flat_map(|p| {
-                    tables.iter().flat_map(move |t| {
+                    children.iter().flat_map(move |t| {
                         (t.foreign_keys.iter())
                             .filter(move |fk| fk.references(p))
                             .map(move |fk| format!("{} {} {fk:?}", p.id, t.id))

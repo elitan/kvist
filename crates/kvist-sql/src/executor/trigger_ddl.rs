@@ -3,6 +3,7 @@
 use super::ddl::uses_column;
 use super::levels::for_each_column;
 use super::*;
+use crate::entry_search::{Names, tables_where};
 use crate::eval::{pg_quote_ident, without_outer_parens};
 use crate::helpers::quote_literal;
 use crate::pg_catalog::trigger_oid;
@@ -290,7 +291,12 @@ impl Session {
         cascade: bool,
         uses: &dyn Fn(&TriggerSchema) -> bool,
     ) -> SqlResult<()> {
-        let (tables, views) = self.with_view(|v| Ok((list_tables(v)?, list_views(v)?)))?;
+        let full_name = format!("{}.{}", f.schema, f.name);
+        let run = Names::new("\"function\":", [f.name.as_str()])?;
+        let called = Names::new("\"name\":", [f.name.as_str(), &full_name])?;
+        let may_use = |raw: &[u8]| run.are_in(raw) || called.are_in(raw);
+        let (tables, views) =
+            self.with_view(|v| Ok((tables_where(v, may_use)?, list_views(v)?)))?;
         let owners = (tables.into_iter().map(|t| Owner::Table(Box::new(t))))
             .chain(views.into_iter().map(|v| Owner::View(Box::new(v))))
             .filter_map(|mut o| o.triggers().iter().any(uses).then_some(o));

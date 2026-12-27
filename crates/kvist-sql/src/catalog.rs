@@ -1,7 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use kvist_store::{ReadSnapshot, SequenceState, WriteBatch, next_prefix};
-use memchr::memmem;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -11,6 +10,7 @@ use crate::ast::{
 };
 use crate::composite::{CompositeSchema, restore_type};
 use crate::deparse::{format_call, format_query_expr, relation_name};
+use crate::entry_search::{Entries, Names, implicit_sequence, read_tables_where};
 use crate::error::{SqlError, SqlResult};
 use crate::eval::pg_quote_ident;
 use crate::executor::{enum_call_argument, for_each_child};
@@ -550,7 +550,7 @@ pub fn sequence_catalog_key(schema: &str, name: &str) -> Vec<u8> {
     k
 }
 
-fn implicit_sequences(table: &TableSchema) -> impl Iterator<Item = SequenceSchema> + '_ {
+pub(crate) fn implicit_sequences(table: &TableSchema) -> impl Iterator<Item = SequenceSchema> + '_ {
     (table.columns.iter().enumerate())
         .filter(|(_, c)| c.auto_increment)
         .map(|(i, _)| SequenceSchema::implicit(table, i))
@@ -575,53 +575,15 @@ fn may_be_implicit(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with("_seq")
 }
 
-/// Entries of the catalog with their keys.
-type Entries = [(Vec<u8>, Vec<u8>)];
-
-fn implicit_sequence(
-    tables: &Entries,
-    schema: &str,
-    name: &str,
-) -> SqlResult<Option<SequenceSchema>> {
-    let has_counter = |raw: &[u8]| memmem::find(raw, b"\"auto_increment\":true").is_some();
-    let tables = read_tables_where(tables, has_counter)?;
-    let mut found = (tables.iter())
-        .filter(|t| t.schema.eq_ignore_ascii_case(schema))
-        .flat_map(implicit_sequences)
-        .filter(|s| s.name.eq_ignore_ascii_case(name));
-    Ok(found.next())
-}
-
 /// The tables that have an index with this name, by id. Two schemas can use the same one.
 pub(crate) fn tables_with_index(view: &dyn KvView, name: &str) -> SqlResult<Vec<TableSchema>> {
     read_tables_with_index(&view.kv_scan_prefix(PREFIX_CAT_TABLE)?, name)
 }
 
 fn read_tables_with_index(tables: &Entries, name: &str) -> SqlResult<Vec<TableSchema>> {
-    // Entries are written without spaces, and names as they are, but for quotes and the like.
-    let quoted = to_json(&name)?;
-    let field = b"\"name\":";
-    let may_have_index = |raw: &[u8]| {
-        memmem::find_iter(raw, field).any(|at| {
-            let value = &raw[at + field.len()..];
-            (value.get(..quoted.len())).is_some_and(|v| v.eq_ignore_ascii_case(&quoted))
-        })
-    };
-    let mut found = read_tables_where(tables, may_have_index)?;
+    let names = Names::new("\"name\":", [name])?;
+    let mut found = read_tables_where(tables, |raw| names.are_in(raw))?;
     found.retain(|t| has_index(&t.indexes, name));
-    Ok(found)
-}
-
-/// Decode only the tables that `may_match` says yes to for their entry. By id.
-fn read_tables_where(
-    tables: &Entries,
-    may_match: impl Fn(&[u8]) -> bool,
-) -> SqlResult<Vec<TableSchema>> {
-    let mut found = (tables.iter())
-        .filter(|(_, raw)| may_match(raw))
-        .map(|(_, raw)| read_table(raw))
-        .collect::<SqlResult<Vec<_>>>()?;
-    found.sort_by_key(|t| t.id);
     Ok(found)
 }
 

@@ -18,6 +18,7 @@ mod datetime;
 mod deparse;
 pub mod diff;
 mod encoding;
+mod entry_search;
 pub mod error;
 pub mod eval;
 pub mod executor;

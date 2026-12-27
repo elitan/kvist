@@ -69,6 +69,8 @@ mod copy;
 mod ddl;
 #[cfg(test)]
 mod deferrable_tests;
+#[cfg(test)]
+mod dependent_tests;
 mod describe;
 mod enums;
 mod extensions;
@@ -9656,10 +9658,8 @@ impl Session {
     }
 }
 
-// ============================================================================
-// Internal Helpers: Index Maintenance, Constraints, Fast-Path Scans, Rewrites
-// ============================================================================
-
+// =====================================================================// Internal Helpers: Index Maintenance, Constraints, Fast-Path Scans, Rewrites
+// =====================================================================
 /// A part of a `WHERE`, compiled if that is possible.
 type Condition<'a> = (Option<CompiledExpr>, &'a Expr);
 

@@ -82,7 +82,7 @@ impl Session {
 
     /// The views that need one of `needed`, and those that need them in turn. Each comes with what
     /// it depends on, and before those that need it.
-    fn views_on(&self, needed: Vec<Needed<'_>>) -> SqlResult<Vec<(ViewSchema, String)>> {
+    pub(super) fn views_on(&self, needed: Vec<Needed<'_>>) -> SqlResult<Vec<(ViewSchema, String)>> {
         let mut views: Vec<Option<_>> = self.views_with_sources()?.into_iter().map(Some).collect();
         // One that reads itself is no reason to keep it.
         for view in &mut views {
