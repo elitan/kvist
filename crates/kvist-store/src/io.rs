@@ -465,7 +465,9 @@ impl SimIo {
                 let is_new = *part != pw.data[..cut];
                 part.copy_from_slice(&pw.data[..cut]);
                 // Occasionally flip a byte at the tear boundary to simulate half-flushed sector.
-                // Recovery writes the log again as it is, which can't tear anything.
+                // Not if the disk had the same content before, as when recovery writes the log
+                // again: a disk writes each sector as a whole or not at all, and here both are the
+                // same. The rest of the store relies on such sectors too.
                 if rng.random_bool(0.3) && is_new {
                     crashed[end - 1] ^= 0xA5;
                 }

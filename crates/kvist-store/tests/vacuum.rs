@@ -177,11 +177,57 @@ fn a_vacuum_after_new_commits_does_not_look_at_trees() {
         let (report, reads, writes) = disks.count(|| store.vacuum().unwrap());
         assert_eq!((report, reads, writes), (Default::default(), 0, 0));
         exact_audit(&store, "after new commits");
-        // Old metadata is on the free list on disk from the next checkpoint on.
+        // Old metadata is on the free list on disk from the next checkpoint on. So a restart only
+        // forgets that of the checkpoint before the last, however many there were.
         store.checkpoint().unwrap();
         let free = store.stats().free_pages;
-        assert_eq!(disks.open().stats().free_pages, free);
+        let reopened = disks.open();
+        let audit = reopened.audit().unwrap();
+        assert_eq!(reopened.stats().free_pages + audit.old_metadata, free);
+        assert!((1..60).contains(&audit.old_metadata), "{audit:?}");
+        assert_eq!(audit.leaked, []);
     }
+    // They are not lost: the first vacuum after the restart looks at all pages, and finds them.
+    drop(store);
+    let store = disks.open();
+    let forgotten = store.audit().unwrap().old_metadata;
+    assert!(forgotten > 0);
+    assert!(store.vacuum().unwrap().pages_freed >= forgotten);
+    exact_audit(&store, "after a restart");
+}
+
+/// Without a vacuum in between, each restart forgets the metadata of one checkpoint, however many
+/// there were. One vacuum finds all of it.
+#[test]
+fn one_vacuum_finds_what_many_restarts_forgot() {
+    const RESTARTS: usize = 10;
+    let disks = Disks::new(None);
+    let store = disks.open();
+    load(&store);
+    disks.commits(&store, "main", 500);
+    drop(store);
+    let mut forgotten = vec![0];
+    for _ in 0..RESTARTS {
+        // Closing a store does not write a checkpoint, so this is the same as a crash.
+        let store = disks.open();
+        for _ in 0..5 {
+            disks.commits(&store, "main", 1);
+            store.checkpoint().unwrap();
+        }
+        drop(store);
+        let audit = disks.open().audit().unwrap();
+        assert_eq!(audit.leaked, []);
+        forgotten.push(audit.old_metadata);
+    }
+    println!("forgotten pages after each restart: {forgotten:?}");
+    let one_copy = forgotten[1];
+    assert!(one_copy > 0);
+    for pair in forgotten.windows(2) {
+        assert!(pair[1] - pair[0] <= one_copy + 1, "{forgotten:?}");
+    }
+    let store = disks.open();
+    assert!(store.vacuum().unwrap().pages_freed >= forgotten[RESTARTS]);
+    exact_audit(&store, "after the restarts");
 }
 
 /// Whatever drops a commit is noticed, and all of its pages are found.
