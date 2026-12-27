@@ -9,7 +9,7 @@
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use super::ddl::undefined_object;
-use super::describe::Relation as Columns;
+use super::describe::{Relation as Columns, view_too_deep};
 use super::procedures::{not_a_procedure, wrong_kind};
 use super::select::item_name;
 use super::*;
@@ -582,7 +582,14 @@ impl Session {
             }
             Ok(None)
         })?;
-        Ok(view.map(|view| self.describe(&Statement::Query(view.query), &[])))
+        let Some(view) = view else {
+            return Ok(None);
+        };
+        // The view may call a function that returns its rows.
+        let Some(_visit) = self.visit_view(&view) else {
+            return Err(view_too_deep(&view.name));
+        };
+        Ok(Some(self.describe(&Statement::Query(view.query), &[])))
     }
 
     pub(super) fn exec_create_function(
@@ -2743,6 +2750,7 @@ impl Session {
             earlier_locks: RefCell::default(),
             retry: Cell::new(false),
             view_depth: self.view_depth.clone(),
+            visited_views: RefCell::default(),
             enums_of_views: RefCell::default(),
             subqueries: RefCell::default(),
             index_use: Cell::default(),

@@ -543,9 +543,9 @@ fn recursive_views_are_rejected_not_a_stack_overflow() {
     let mut s = sess(&st);
     run(
         &mut s,
-        "CREATE TABLE t (id INT PRIMARY KEY); CREATE VIEW v AS SELECT id FROM t;
-         CREATE OR REPLACE VIEW v AS SELECT id FROM v;",
+        "CREATE TABLE t (id INT PRIMARY KEY); CREATE VIEW v AS SELECT id FROM t",
     );
+    store_views(&st, &[("v", "SELECT id FROM v")]);
     assert_eq!(code(&mut s, "SELECT * FROM v"), "42P17");
 }
 

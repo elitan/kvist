@@ -652,14 +652,9 @@ fn a_column_name_that_contains_ctid_runs_once() {
 fn a_view_that_uses_itself_is_an_error() {
     let st = store();
     let mut s = sess(&st);
-    run(
-        &mut s,
-        "CREATE TABLE t (id INT); INSERT INTO t VALUES (1);
-         CREATE VIEW v AS SELECT id FROM t;
-         CREATE OR REPLACE VIEW v AS SELECT id FROM v;
-         CREATE VIEW w AS SELECT id FROM t;
-         CREATE OR REPLACE VIEW w AS SELECT (SELECT max(t.id) FROM w JOIN t ON t.ctid <> '') AS id FROM t",
-    );
+    run(&mut s, "CREATE TABLE t (id INT); INSERT INTO t VALUES (1)");
+    let w = "SELECT (SELECT max(t.id) FROM w JOIN t ON t.ctid <> '') AS id FROM t";
+    store_views(&st, &[("v", "SELECT id FROM v"), ("w", w)]);
     for sql in [
         "SELECT (SELECT id FROM v)",
         "SELECT (SELECT v.id FROM v WHERE t.id = 1) FROM t",

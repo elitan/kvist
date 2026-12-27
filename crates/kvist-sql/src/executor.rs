@@ -1150,6 +1150,8 @@ pub struct Session {
     retry: Cell<bool>,
     /// Views currently being expanded.
     view_depth: Cell<usize>,
+    /// The catalog keys of the views whose columns are being looked up, see `visit_view`.
+    visited_views: RefCell<HashSet<Vec<u8>>>,
     /// Those that the running search for enums has seen. Without this, views that name each other
     /// several times would take exponential time.
     enums_of_views: RefCell<Option<enums::EnumsOfViews>>,
@@ -1365,6 +1367,7 @@ impl Session {
             earlier_locks: RefCell::default(),
             retry: Cell::new(false),
             view_depth: Cell::new(0),
+            visited_views: RefCell::default(),
             enums_of_views: RefCell::default(),
             index_use: Cell::default(),
             subqueries: RefCell::default(),
@@ -2888,8 +2891,11 @@ impl Session {
             | Statement::Commit
             | Statement::Rollback { .. }
             | Statement::Savepoint(_)
-            | Statement::ReleaseSavepoint(_)
-            | Statement::Empty => unreachable!(),
+            | Statement::ReleaseSavepoint(_) => Err(SqlError::feature_not_supported(
+                "transaction commands inside of another statement",
+            )),
+            // Also `GRANT` and others that have no effect.
+            Statement::Empty => Ok(QueryResult::empty("")),
         };
         if res.is_ok() && !self.pending_settings.get_mut().is_empty() {
             // Those of functions came earlier.
@@ -7024,10 +7030,7 @@ impl Session {
                     let depth = self.view_depth.get();
                     // A few levels can fill the stack of a debug build.
                     if depth >= MAX_VIEW_DEPTH || self.check_stack().is_err() {
-                        return Err(SqlError::Pg {
-                            code: "42P17",
-                            message: format!("view \"{name}\" is recursive or nested too deeply"),
-                        });
+                        return Err(describe::view_too_deep(name));
                     }
                     self.view_depth.set(depth + 1);
                     let outer_needs_ctid = self.needs_ctid.get();

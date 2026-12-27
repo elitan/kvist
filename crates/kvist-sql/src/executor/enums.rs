@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use super::columns::{check_label, enum_name, shown_name};
+use super::describe::view_too_deep;
 use super::*;
 use crate::composite::{CompositeSchema, composite_type};
 
@@ -716,6 +717,9 @@ impl Session {
         let known = |views: &EnumsOfViews| views.get(&key).cloned();
         if let Some(columns) = self.enums_of_views.borrow().as_ref().and_then(known) {
             return Ok(columns);
+        }
+        if self.check_stack().is_err() {
+            return Err(view_too_deep(name));
         }
         self.interrupt.check()?;
         let view = self.with_view(|v| {
