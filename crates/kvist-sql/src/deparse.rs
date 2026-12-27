@@ -480,6 +480,10 @@ fn format_syntax(name: &str, args: &[Expr]) -> Option<String> {
         ("__kvist_regtype", _) => cast("regtype"),
         ("__kvist_regtype_array", _) => cast("regtype[]"),
         ("__kvist_regnamespace", _) => cast("regnamespace"),
+        ("__kvist_regproc" | "__kvist_regproc_text" | "__kvist_regproc_oid", _) => cast("regproc"),
+        ("__kvist_regprocedure" | "__kvist_regprocedure_text" | "__kvist_regprocedure_oid", _) => {
+            cast("regprocedure")
+        }
         ("__kvist_distinct_from", [a, b]) => Some(compare(a, "", b)),
         ("__kvist_not_distinct_from", [a, b]) => Some(compare(a, "NOT ", b)),
         (COMPARE_ROWS, [Expr::Literal(Value::Text(op)), a, b]) => {

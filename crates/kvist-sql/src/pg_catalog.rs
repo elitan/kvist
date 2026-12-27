@@ -45,7 +45,7 @@ mod functions;
 
 #[cfg(test)]
 pub(crate) use functions::builtin_names;
-pub(crate) use functions::function_oid;
+pub(crate) use functions::{KNOWN_BUILTINS, KnownBuiltin, function_oid};
 
 /// The `oid` of `LANGUAGE plpgsql`.
 const PLPGSQL_OID: i64 = 13_573;
@@ -690,7 +690,12 @@ impl<'a> TypeRow<'a> {
         }
     }
 
-    fn into_row(self, namespace: i64) -> Vec<Value> {
+    /// `functions`: whether those that read and write its values are wanted.
+    fn into_row(self, namespace: i64, functions: bool) -> Vec<Value> {
+        let [input, output, receive, send] = match functions {
+            true => functions::type_functions(self.oid, self.name, self.category).map(Value::Text),
+            false => [const { Value::Null }; 4],
+        };
         vec![
             Value::Int64(self.oid),
             Value::Text(self.name.to_string()),
@@ -701,6 +706,10 @@ impl<'a> TypeRow<'a> {
             Value::Text(",".into()),
             Value::Int64(self.element),
             Value::Int64(self.array),
+            input,
+            output,
+            receive,
+            send,
             Value::Int64(0),
             Value::Int64(-1),
             Value::Bool(false),
@@ -2077,6 +2086,11 @@ pub(crate) fn resolve_virtual_table(
                     col("typdelim", DataType::Text),
                     col("typelem", DataType::Int4),
                     col("typarray", DataType::Int4),
+                    // The names of functions, which `regproc` shows.
+                    col("typinput", DataType::Text),
+                    col("typoutput", DataType::Text),
+                    col("typreceive", DataType::Text),
+                    col("typsend", DataType::Text),
                     col("typbasetype", DataType::Int4),
                     col("typtypmod", DataType::Int4),
                     col("typnotnull", DataType::Bool),
@@ -2088,12 +2102,14 @@ pub(crate) fn resolve_virtual_table(
                     col("typrelid", DataType::Int4),
                     col("typacl", DataType::Array(Box::new(DataType::Text))),
                 ];
+                let functions = (["typinput", "typoutput", "typreceive", "typsend"].iter())
+                    .any(|c| reader.uses(c));
                 let mut types = Vec::new();
                 let mut add = |namespace: i64, array_name: Option<String>, ty: TypeRow<'_>| {
                     if let Some(name) = array_name {
-                        types.push(TypeRow::array_of(&ty, &name).into_row(namespace));
+                        types.push(TypeRow::array_of(&ty, &name).into_row(namespace, functions));
                     }
-                    types.push(ty.into_row(namespace));
+                    types.push(ty.into_row(namespace, functions));
                 };
                 for (oid, name, length, category, element, array) in BASE_TYPES {
                     let ty = TypeRow {

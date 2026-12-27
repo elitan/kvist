@@ -1240,6 +1240,20 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         "current_user" | "session_user" => Ok(Value::Text("postgres".into())),
         "current_branch" | "kvist_branch" => Ok(Value::Text(env.active_branch.to_string())),
         "pg_get_userbyid" => Ok(Value::Text("postgres".into())),
+        "pg_tablespace_location" => {
+            let oid = args.first().map(|a| eval_expr(a, env)?.as_i64());
+            match oid.transpose()?.flatten() {
+                None => Ok(Value::Null),
+                // Those of PostgreSQL itself are not elsewhere.
+                Some(0 | 1663 | 1664) => Ok(Value::Text(String::new())),
+                Some(oid) => Err(SqlError::Pg {
+                    code: "58P01",
+                    message: format!(
+                        "could not stat file \"pg_tblspc/{oid}\": No such file or directory"
+                    ),
+                }),
+            }
+        }
         "pg_encoding_to_char" => Ok(Value::Text("UTF8".into())),
         "pg_database_size" => Ok(Value::Int64(65_536)),
         "pg_total_relation_size" | "pg_relation_size" | "pg_table_size" => Ok(Value::Int64(8_192)),

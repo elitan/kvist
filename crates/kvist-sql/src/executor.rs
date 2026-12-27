@@ -8264,6 +8264,24 @@ impl Session {
                     }
                 }
             }
+            Expr::Function { name, args, .. } if name.starts_with("__kvist_regproc") => {
+                let v = match args.first() {
+                    Some(a0) => self.eval_expr_full(a0, env, ctes)?,
+                    None => Value::Null,
+                };
+                if v.is_null() {
+                    return Ok(Value::Null);
+                }
+                let with_args = name.starts_with("__kvist_regprocedure");
+                let oid = match v {
+                    Value::Int64(oid) => oid,
+                    v => self.function_with_name(&v.to_pg_text(), with_args)?,
+                };
+                Ok(match name.ends_with("_text") {
+                    true => Value::Text(self.function_name(oid, with_args)?),
+                    false => Value::Int64(oid),
+                })
+            }
             Expr::Function { name, args, .. }
                 if name == "__kvist_regtype" || name == "__kvist_regtype_array" =>
             {
@@ -11548,6 +11566,12 @@ fn is_session_function(name: &str) -> bool {
         "__kvist_regclass"
             | "__kvist_regclass_text"
             | "__kvist_regclass_oid"
+            | "__kvist_regproc"
+            | "__kvist_regproc_text"
+            | "__kvist_regproc_oid"
+            | "__kvist_regprocedure"
+            | "__kvist_regprocedure_text"
+            | "__kvist_regprocedure_oid"
             | "__kvist_regtype"
             | "__kvist_regtype_array"
             | "__kvist_regnamespace"

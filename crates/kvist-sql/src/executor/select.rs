@@ -438,8 +438,14 @@ fn canonical(expr: &Expr, bindings: &Bindings) -> String {
         }
         match expr {
             // Shown or compared, it is the same value.
-            Expr::Function { name, .. } if name.starts_with("__kvist_regclass") => {
-                *name = "__kvist_regclass".into();
+            Expr::Function { name, .. }
+                if name.starts_with("__kvist_regclass") || name.starts_with("__kvist_regproc") =>
+            {
+                let end = name
+                    .trim_end_matches("_text")
+                    .trim_end_matches("_oid")
+                    .len();
+                name.truncate(end);
             }
             Expr::Function { name, .. } | Expr::Identifier(name) => name.make_ascii_lowercase(),
             Expr::CompoundIdent(parts) => parts.iter_mut().for_each(|p| p.make_ascii_lowercase()),
