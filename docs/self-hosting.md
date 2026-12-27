@@ -16,7 +16,7 @@ Kvist ships as two binaries:
 
 ### Prebuilt binaries
 
-Download and verify release binaries (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`) against `SHA256SUMS.txt`:
+For Linux (x86\_64 and ARM64) and Apple Silicon macOS. The installer checks the SHA-256 checksums:
 
 ```sh
 # Standalone database server (`kvistdb`)
@@ -33,14 +33,14 @@ Set `KVIST_VERSION=v0.3.0` to pin a release or `KVIST_INSTALL_DIR=/usr/local/bin
 Every release publishes images for `linux/amd64` and `linux/arm64` to GHCR. They run as the non-root user `kvist` and keep their data in the `/data` volume:
 
 ```sh
-# Full Kvist server (dashboard on :3000, PostgreSQL wire proxy on :54320)
+# The full server (dashboard on :3000, Postgres on :54320)
 docker run -d --name kvist \
   -p 3000:3000 \
   -p 54320:54320 \
   -v kvist-data:/data \
   ghcr.io/elitan/kvist:latest
 
-# Standalone KvistDB server (PostgreSQL wire protocol on :5432)
+# Only the database (Postgres on :5432)
 docker run -d --name kvistdb \
   -p 127.0.0.1:5432:5432 \
   -v kvistdb-data:/data \
@@ -56,13 +56,11 @@ docker build --target kvistdb -t kvistdb . # standalone database (`kvistdb` targ
 
 ### Homebrew
 
-Every tagged release attaches a ready-to-use `kvist.rb` formula (generated from [`packaging/homebrew/kvist.rb`](../packaging/homebrew/kvist.rb) via `scripts/render-homebrew-formula.sh` with exact SHA-256 checksums for macOS ARM64 and Linux x86\_64/ARM64). Once published to a Homebrew tap (e.g. `Formula/kvist.rb` in `elitan/homebrew-tap`):
+Every release has a `kvist.rb` formula with its checksums. Once it is published to a tap:
 
 ```sh
 brew install elitan/tap/kvist
 ```
-
-Without a tap, use the [prebuilt binary installer](#prebuilt-binaries) (`--with-server`) above.
 
 ### Build from source
 
@@ -80,7 +78,7 @@ Clients choose whether to use TLS, so connect with `sslmode=require` or stricter
 
 Each branch has its own password. Get its connection string with `kvistdb branch url <name>`. With `--no-password`, everyone who can reach the port can open every branch.
 
-The `kvistdb branch` commands reach the server through a Unix socket in the data folder, which only your user can open. Long folder paths work too.
+The `kvistdb branch` commands reach the server through a Unix socket in the data folder, which only your user can open.
 
 Time travel and `--at` reach back 7 days. Older history is dropped every hour, or when you run `VACUUM`. Branches and snapshots are always kept. Change the limit with `--retention-hours <N>`, or keep everything with `--retention-hours forever`. Freed space in the data file is reused, and unused space at the end of the file goes back to the disk. After deleting a lot of data it can take a few writes and another `VACUUM` before the file gets small, as pages still in use are not moved.
 
@@ -88,19 +86,19 @@ The full server has no such option. It uses the point-in-time window of each pro
 
 ## Connect
 
-All branches share one proxy port (`54320` by default). Put the branch name in the username and use that branch's password (from the dashboard Connect card or `/api/v1/branches/{slug}/connection`):
+All branches share one proxy port (`54320` by default). Put the branch name in the username and use that branch's password (from **Connect** in the dashboard, or `/api/v1/branches/{slug}/connection`):
 
 ```sh
 psql "postgresql://postgres%40feat-checkout:<password>@127.0.0.1:54320/postgres?sslmode=disable"
 ```
 
-Or use Neon-compatible options if your driver dislikes `@` in the username:
+Or use Neon's `options` if your driver does not like `@` in the username:
 
 ```sh
 psql "postgresql://postgres:<password>@127.0.0.1:54320/postgres?sslmode=disable&options=endpoint%3Dfeat-checkout"
 ```
 
-For non-default projects, prefix with the project slug (`my-project%2Ffeat-checkout`). 
+For a project other than the default one, put its slug first: `my-project%2Ffeat-checkout`.
 
 ### Proxy address
 
@@ -132,22 +130,22 @@ curl -X POST http://localhost:3000/api/v1/branches \
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/v1/health` | Deep readiness check (SQLite, root branches, disk headroom) |
-| `GET` | `/metrics` | Prometheus metrics exposition (needs `METRICS_TOKEN`, a login, or an API key without a project or prefix) |
+| `GET` | `/api/v1/health` | Check the control-plane database, the root branches and the free disk space |
+| `GET` | `/metrics` | Prometheus metrics (needs `METRICS_TOKEN`, a login, or an API key without a project or prefix) |
 | `GET` | `/api/v1/openapi.json` | OpenAPI 3.1 document with all parameters and responses |
 | `GET` `POST` | `/api/v1/projects` | List or create projects |
 | `GET` `DELETE` | `/api/v1/projects/{slug}` | Inspect or delete a project |
 | `GET` `POST` | `/api/v1/branches` | List or create branches. Create from a branch, a `snapshotId`, or the past with `atTimestamp` or `atCommit` |
 | `GET` `PATCH` `DELETE` | `/api/v1/branches/{slug}` | Inspect a branch, change its expiry and protection, or delete it |
-| `GET` | `/api/v1/branches/{slug}/connection` | Fetch copyable per-branch connection strings and password |
-| `POST` | `/api/v1/branches/{slug}/rotate-password` | Rotate a branch's database password and disconnect open sessions |
-| `POST` | `/api/v1/branches/{slug}/reset` | Atomically reset branch to its parent |
+| `GET` | `/api/v1/branches/{slug}/connection` | Get the connection strings and password |
+| `POST` | `/api/v1/branches/{slug}/rotate-password` | Change the password and end open sessions |
+| `POST` | `/api/v1/branches/{slug}/reset` | Make the branch a fresh copy of its parent |
 | `GET` | `/api/v1/branches/{slug}/logs` | Latest slow and failed queries |
-| `GET` `POST` | `/api/v1/branches/{slug}/snapshots` | List or capture instant CoW snapshots |
-| `GET` | `/api/v1/branches/{slug}/schema-diff` | O(Δ) schema diff against the parent, or `?base=` |
+| `GET` `POST` | `/api/v1/branches/{slug}/snapshots` | List or take snapshots |
+| `GET` | `/api/v1/branches/{slug}/schema-diff` | Changed tables against the parent, or `?base=` |
 | `GET` | `/api/v1/branches/{slug}/data-diff` | Changed rows against the parent, or `?base=` |
 | `POST` | `/api/v1/branches/{slug}/query` | Run SQL |
-| `GET` | `/api/v1/branches/{slug}/metrics` | Live KvistDB CoW store metrics |
+| `GET` | `/api/v1/branches/{slug}/metrics` | Storage and activity of the branch, with its sessions |
 | `GET` | `/api/v1/branches/{slug}/roles` | List roles |
 | `GET` | `/api/v1/branches/{slug}/databases` | List databases |
 
@@ -182,7 +180,7 @@ You can limit a key further:
 - **Branch prefix:** the key only works for branches whose slug starts with the prefix, such as `agent-`. It can still copy the root branch and compare with it, but not write to it.
 - **Expiry:** the key stops working at that time.
 
-Only an `admin` key without a project or prefix can create projects or call the dashboard's own RPC endpoints. Keys made before roles existed are `admin` keys.
+Only an `admin` key without a project or prefix can create projects or call the dashboard's own RPC endpoints.
 
 ## Backups and restore
 
@@ -223,7 +221,7 @@ Ask with `backups.getRestore`, which never starts a restore. Calling `backups.re
 
 A backup can't be deleted while it is restored. If the server stops before the end, the branch usually keeps its old data, and a new branch is not there.
 
-A backup is one file with all data and history, so it needs as much free disk space as the project's data file. Older versions of Kvist can't restore it. Backups from older versions still work.
+A backup is one file with all data and history, so it needs as much free disk space as the project's data file.
 
 Only full backups are copied to S3, so changes since the last one are lost if you lose the disk.
 
@@ -236,16 +234,19 @@ kvist restore --latest  # Restore the newest one, with the server stopped
 
 This also happens every day at 03:00 UTC (`BACKUP_SCHEDULE`). Set `BACKUP_S3_BUCKET` and the other `BACKUP_S3_*` variables to store these backups in S3 as well. Neither backup has the `kvistdb.secret` file that each project keeps in `KVIST_DATA_DIR`. The password of `main` is made from it, so copy it too, or `main` gets a new password.
 
-## Production & Security
+## Security
 
-- **Authenticated Dashboard & Fail-Closed REST API:** Dashboard RPCs and SSE require login by default (`KVIST_AUTH_DISABLED=1` opts out for local dev). First start presents an Argon2id admin setup screen (or headless bootstrap via `KVIST_ADMIN_EMAIL` + `KVIST_ADMIN_PASSWORD`). `/api/v1/*` fails closed until you create an API key in **API & Settings** (or opt into `KVIST_ALLOW_OPEN_API=1`).
-- **Per-Branch Database Passwords & Proxy TLS:** Every branch (including `main`) gets its own distinct SCRAM-SHA-256 password derived from a `0600` project secret, permanent branch ID, and rotation version. One branch's credentials cannot open another branch or a recreated branch, and rotating a password disconnects open sessions immediately. The embedded proxy also supports `rustls` TLS through `KVIST_PROXY_TLS_CERT`, `KVIST_PROXY_TLS_KEY` and `KVIST_PROXY_REQUIRE_TLS`, and [reloads the certificate](#proxy-tls) without a restart.
-  - *Upgrading from earlier versions:* Existing branches automatically receive a `v1` password on upgrade, so passwordless connection strings will be rejected until updated from the dashboard Connect card or `/api/v1/branches/{slug}/connection` (set `KVIST_DB_AUTH_DISABLED=1` only as a temporary local-dev opt-out).
-- **Crash-Safe Durability & Protected-Branch Guardrails:** KvistDB commits through a checksummed WAL with Early-Lock-Release group commit and dual-superblock atomic checkpoints, tested with simulated crashes and disk errors. Protected branches block deletes, resets, in-place restores, and unconfirmed writes from the SQL editor and REST API (but not from database connections), and the **Activity** page shows who changed what.
-- **SHA-256 Verified Backups:** Backups are checked before a restore, and can be copied to S3 or Cloudflare R2. See [Backups and restore](#backups-and-restore).
-- **Live Sessions, Query Statistics & Slow Query Log:** Every branch's **Monitoring** tab shows who is connected (and can cancel a query or end a session), the queries that take the most time, and the latest slow and failed ones. String and number values are replaced with `?` before anything is stored, and it all stays in memory: at most 256 queries and 256 log entries per branch, gone after a restart.
-- **Background Backups:** One backup per project runs at a time. `backups.create` answers after two thirds of `REQUEST_TIMEOUT_SECS` (20 s at most): with status `ready`, or `running` if the backup needs longer and goes on in the background. A backup that fails, or that a restart interrupts, is marked `failed` and its partial files are removed.
-- **Observability & Alerting:** Prometheus `/metrics`, deep `/api/v1/health`, and HMAC-SHA256 signed operational alert webhooks (`KVIST_ALERT_WEBHOOK_URL` / `KVIST_ALERT_WEBHOOK_SECRET`).
+- **Dashboard:** needs a login. The first visit asks you to create an admin, or set `KVIST_ADMIN_EMAIL` and `KVIST_ADMIN_PASSWORD`.
+- **REST API:** refuses every request until you create an [API key](#api-keys).
+- **Databases:** every branch has its own password, which does not open any other branch. Changing it ends open sessions. Use [TLS](#proxy-tls) if clients connect over a network.
+- **Protected branches:** can't be deleted, reset or restored in place, and writes from the SQL editor and REST API need a confirmation. Database connections can still write.
+
+## Monitoring
+
+- The **Monitoring** tab of a branch shows its sessions, and can cancel a query or end a session. It also shows the queries that take the most time, and the latest slow and failed ones. Values in the SQL are replaced with `?` before it is stored. All of this is in memory: at most 256 queries and 256 log entries per branch, gone after a restart.
+- The **Activity** page shows who changed what.
+- `/metrics` is for Prometheus, and `/api/v1/health` for a load balancer or uptime check.
+- `KVIST_ALERT_WEBHOOK_URL` gets a message when a backup fails, for example. With `KVIST_ALERT_WEBHOOK_SECRET`, it is signed with HMAC-SHA256 in the header `X-Kvist-Signature-256`.
 
 ## Configuration
 
@@ -253,29 +254,29 @@ All environment variables are optional (see [`.env.example`](../.env.example)):
 
 | Variable | Default | Description |
 |---|---|---|
-| `HOST` / `PORT` | `0.0.0.0` / `3000` | Dashboard and REST API bind address & port |
-| `DATABASE_URL` | `sqlite:data/app.db` | Control-plane SQLite database |
-| `KVIST_DATA_DIR` | `data/kvist` | Storage directory for KvistDB stores and CoW backup vaults |
-| `KVIST_PROXY_HOST` / `KVIST_PROXY_PORT` | `127.0.0.1` / `54320` | Single-port PostgreSQL wire proxy bind IP & port (e.g. `0.0.0.0` in Docker/K8s) |
-| `KVIST_PROXY_PUBLIC_HOST` / `KVIST_PROXY_PUBLIC_PORT` | bind host/port (`localhost` if wildcard) | Public hostname/IP & port advertised in generated connection URIs |
-| `KVIST_PROXY_TLS_CERT` / `KVIST_PROXY_TLS_KEY` | unset | PEM certificate & key to enable TLS (`SSLRequest`) on the proxy |
-| `KVIST_PROXY_TLS_RELOAD_SECS` | `30` | Interval in seconds to check TLS cert/key files for live reload (`0` disables polling; `SIGHUP` still reloads) |
-| `KVIST_PROXY_REQUIRE_TLS` | `false` | Reject non-TLS proxy connections. Needs a certificate and key |
-| `KVIST_PROXY_SNI_DOMAIN` | unset | Optional base domain for SNI branch routing |
-| `KVIST_AUTH_DISABLED` | `false` | Set `1` to disable dashboard login for local development |
-| `KVIST_DB_AUTH_DISABLED` | `false` | Set `1` to disable per-branch SCRAM-SHA-256 passwords on the database port (dev only) |
+| `HOST` / `PORT` | `0.0.0.0` / `3000` | Address and port of the dashboard and REST API |
+| `DATABASE_URL` | `sqlite:data/app.db` | SQLite database for users, projects and settings |
+| `KVIST_DATA_DIR` | `data/kvist` | Where the databases and their backups are stored |
+| `KVIST_PROXY_HOST` / `KVIST_PROXY_PORT` | `127.0.0.1` / `54320` | IP address and port for Postgres clients |
+| `KVIST_PROXY_PUBLIC_HOST` / `KVIST_PROXY_PUBLIC_PORT` | bind host/port (`localhost` if wildcard) | Host and port in the connection strings |
+| `KVIST_PROXY_TLS_CERT` / `KVIST_PROXY_TLS_KEY` | unset | PEM files to turn on TLS for Postgres clients |
+| `KVIST_PROXY_TLS_RELOAD_SECS` | `30` | How often to look for a new certificate (`0`: only on `SIGHUP`) |
+| `KVIST_PROXY_REQUIRE_TLS` | `false` | Refuse Postgres clients without TLS. Needs a certificate and key |
+| `KVIST_PROXY_SNI_DOMAIN` | unset | Choose the branch by [host name](#proxy-tls) below this domain |
+| `KVIST_AUTH_DISABLED` | `false` | Turn off the dashboard login (dev only) |
+| `KVIST_DB_AUTH_DISABLED` | `false` | Turn off the passwords of branches (dev only) |
 | `KVIST_ADMIN_EMAIL` / `KVIST_ADMIN_PASSWORD` / `KVIST_ADMIN_NAME` | unset | Create the first admin without the setup screen |
 | `KVIST_ALLOW_SIGNUP` | `false` | Let anyone who can open the dashboard create an account |
 | `KVIST_ADMIN_ALLOW_LOCALHOST` | `false` | Open `/_admin` without a login from the same machine (dev only) |
-| `KVIST_ALLOW_OPEN_API` | `false` | Allow unauthenticated `/api/v1/*` when zero API keys exist |
-| `KVIST_S3_ACCESS_KEY_ID` / `KVIST_S3_SECRET_ACCESS_KEY` | unset | Credentials for S3 / Cloudflare R2 / MinIO off-site backups. `S3_*` and `AWS_*` names work too |
-| `KVIST_ALERT_WEBHOOK_URL` / `KVIST_ALERT_WEBHOOK_SECRET` | unset | Webhook endpoint & HMAC-SHA256 secret for operational alerts |
-| `METRICS_TOKEN` / `KVIST_PUBLIC_METRICS` | unset / `false` | Bearer token or public access for Prometheus `/metrics` |
+| `KVIST_ALLOW_OPEN_API` | `false` | Open `/api/v1` to everyone while there are no API keys (dev only) |
+| `KVIST_S3_ACCESS_KEY_ID` / `KVIST_S3_SECRET_ACCESS_KEY` | unset | Credentials for [copies of backups](#backups-and-restore). `S3_*` and `AWS_*` names work too |
+| `KVIST_ALERT_WEBHOOK_URL` / `KVIST_ALERT_WEBHOOK_SECRET` | unset | Where to send alerts, and the secret to sign them |
+| `METRICS_TOKEN` / `KVIST_PUBLIC_METRICS` | unset / `false` | Bearer token for `/metrics`, or open it to everyone |
 | `KVIST_SLOW_QUERY_MS` | `250` | Log queries that take at least this long (`0` logs all, `-1` logs only failed ones) |
 | `KVIST_IDLE_TIMEOUT_SECS` | `0` | Stop branches without connections after this time, except root branches (`0` keeps them running) |
 | `KVIST_PROXY_MAX_CONNECTIONS` / `KVIST_PROXY_MAX_CONNECTIONS_PER_BRANCH` | `1024` / `256` | Most open connections, in total and for one branch |
 | `KVIST_SHUTDOWN_DRAIN_SECS` | `5` | How long open connections get to finish when the server stops |
-| `KVIST_MIN_FREE_DISK_MB` | `100` | Report the server as unhealthy when less disk space is free |
+| `KVIST_MIN_FREE_DISK_MB` | `100` | Report the server as unhealthy, and refuse backups and restores, when less disk space is free |
 | `KVIST_MAX_COPY_BYTES` | `268435456` | Largest `COPY FROM STDIN` (256 MiB). Also works for `kvistdb` |
 | `BACKUP_SCHEDULE` / `BACKUP_KEEP` | daily / `14` | When to back up the control-plane database (`off` disables it), and how many to keep |
 | `BACKUP_DIR` | `data/backups` | Where those backups are stored |
@@ -283,4 +284,4 @@ All environment variables are optional (see [`.env.example`](../.env.example)):
 
 These are for the [`kvistdb` command](branching.md#manage-a-full-server), not the server: `KVIST_URL`, `KVIST_API_KEY` and `KVIST_PROJECT`. `kvistdb branch exec` sets `DATABASE_URL` and `KVIST_BRANCH` for the command it runs, and `kvistdb import` uses `KVIST_BRANCH` if you leave out `--branch`.
 
-[northstack](northstack.md) lists the settings of the web framework, such as `LOG_FORMAT` and `REQUEST_TIMEOUT_SECS`. Its `app` command is `kvist` here.
+The web framework, [northstack](https://github.com/elitan/northstack), has more settings, such as `LOG_FORMAT` and `REQUEST_TIMEOUT_SECS`. Its `app` command is `kvist` here.

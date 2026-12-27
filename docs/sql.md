@@ -1,8 +1,140 @@
-# SQL extras
+# SQL
 
 [← Back to the README](../README.md)
 
-Kvist adds a few things to standard Postgres SQL. To create and manage branches, see [Branching](branching.md).
+Kvist speaks the PostgreSQL protocol and aims for the SQL that most applications use. We compare its answers with PostgreSQL 18. To clients it reports version 17. To create and manage branches, see [Branching](branching.md).
+
+## What works
+
+| Area | Supported |
+|---|---|
+| Protocol | Simple and extended queries, pipelining, text and binary values, `COPY`, `LISTEN`/`NOTIFY`, query cancellation, SCRAM-SHA-256 and TLS |
+| Errors | SQLSTATE codes with the schema, table, column, constraint, detail and hint |
+| Types | `SMALLINT`/`INT`/`BIGINT`, `REAL`/`DOUBLE PRECISION`, `NUMERIC`, `BOOL`, `TEXT`/`VARCHAR`/`CHAR`, `BYTEA`, `UUID`, `INET`/`CIDR`, `DATE`, `TIME`/`TIMETZ`, `TIMESTAMP`/`TIMESTAMPTZ`, `INTERVAL`, `JSON`/`JSONB`, arrays, enums, composite types, `TSVECTOR`/`TSQUERY`, `VECTOR(N)`, `GEOMETRY`/`GEOGRAPHY` |
+| Tables | Schemas, views, sequences, `SERIAL`, identity and stored generated columns, `ALTER TABLE`, `CHECK`, foreign keys (also between schemas, and with `SET NULL (column)`), `UNIQUE NULLS NOT DISTINCT`, deferrable `UNIQUE` and `PRIMARY KEY` |
+| Indexes | `btree`, `gin`, `rum`, `hnsw`, `bm25`, `brin` and in part `gist`. Unique, partial, on expressions and with `INCLUDE` |
+| Queries | Joins, `LATERAL`, CTEs (also recursive), subqueries, window functions, `DISTINCT ON`, `ON CONFLICT`, `RETURNING`, `ILIKE`, regular expressions, `EXPLAIN` |
+| Code | [Functions](#functions) and procedures in SQL and PL/pgSQL, and [triggers](#triggers) |
+| Transactions | `READ COMMITTED`, `REPEATABLE READ`, `SERIALIZABLE`, savepoints, row locks, `LOCK TABLE`, advisory locks and deadlock detection |
+
+## Drivers and ORMs
+
+CI runs these against a real `kvistdb`, in [`packages/orm-compat`](../packages/orm-compat) and [`sqlx_orm_compat.rs`](../crates/kvist-db/tests/sqlx_orm_compat.rs):
+
+| Client | What is tested |
+|---|---|
+| Drizzle | `drizzle-kit` push, generated migrations, relational queries, savepoints |
+| Kysely | Migrations up and down, joins, CTEs, JSON helpers |
+| Prisma | The `@prisma/adapter-pg` driver adapter and its introspection queries, but not the `prisma` CLI |
+| `postgres.js` | Prepared statements, cursors, pipelining, `COPY`, error fields |
+| `sqlx` | `sqlx::migrate!`, connection pool, typed parameters |
+| `tokio-postgres` | Most of our own tests |
+
+`node-postgres` is what Drizzle, Kysely and Prisma connect with in these tests. `psql` works too, including `\d`, `\dt`, `\di`, `\ds`, `\dn`, `\dT`, `\l` and `\copy`, but not `\du`.
+
+## Not supported
+
+Our tests check that each of these is still an error:
+
+```sql
+-- Objects
+CREATE TABLE copy AS SELECT * FROM users;
+SELECT * INTO copy FROM users;
+CREATE TEMP TABLE draft (id INT);
+CREATE TABLE admins () INHERITS (users);
+CREATE TABLE events (id INT) PARTITION BY RANGE (id);
+CREATE MATERIALIZED VIEW names AS SELECT name FROM users;
+CREATE DOMAIN email AS TEXT;
+CREATE AGGREGATE total (INT) (sfunc = int4pl, stype = INT);
+CREATE RULE keep AS ON DELETE TO users DO INSTEAD NOTHING;
+CREATE EXTENSION hstore;
+
+-- Roles and policies: every connection to a branch can do everything on it
+CREATE ROLE app;
+CREATE POLICY own ON users USING (true);
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+
+-- Statements. Prepared statements and cursors of drivers work, as they use the protocol
+DO 'BEGIN END';
+PREPARE one AS SELECT 1;
+DECLARE c CURSOR FOR SELECT 1;
+PREPARE TRANSACTION 'one';
+MERGE INTO users USING users AS u ON users.id = u.id WHEN MATCHED THEN DELETE;
+COPY users TO STDOUT WITH (FORMAT binary);
+COPY users FROM STDIN WITH (ON_ERROR ignore);
+COPY users FROM STDIN WHERE id > 1;
+COPY users FROM '/tmp/users.csv';
+
+-- Queries
+SELECT * FROM users NATURAL JOIN users AS u;
+SELECT * FROM users TABLESAMPLE SYSTEM (10);
+SELECT * FROM users WHERE name SIMILAR TO 'a%';
+SELECT name, count(*) FROM users GROUP BY ROLLUP (name);
+SELECT name, count(*) FROM users GROUP BY CUBE (name);
+SELECT name, count(*) FROM users GROUP BY GROUPING SETS ((name), ());
+
+-- Types, constraints and indexes
+CREATE TABLE prices (price MONEY);
+CREATE TABLE flags (flag BIT(8));
+CREATE TABLE stays (days DATERANGE);
+CREATE TABLE pages (page XML);
+CREATE TABLE dots (dot POINT);
+CREATE TABLE rooms (id INT, EXCLUDE USING gist (id WITH =));
+CREATE TABLE sums (a INT, b INT GENERATED ALWAYS AS (a * 2) VIRTUAL);
+INSERT INTO users VALUES (1, 'a') ON CONFLICT (lower(name)) DO NOTHING;
+CREATE INDEX users_hash ON users USING hash (name);
+CREATE INDEX users_gist ON users USING gist (name);
+CREATE CONSTRAINT TRIGGER t AFTER INSERT ON users FOR EACH ROW EXECUTE FUNCTION f();
+CREATE EVENT TRIGGER t ON ddl_command_end EXECUTE FUNCTION f();
+ALTER TABLE users DISABLE TRIGGER ALL;
+
+-- Functions
+SELECT to_char(now(), 'YYYY');
+SELECT age(now());
+SELECT pg_sleep(1);
+SELECT ts_headline('one two', to_tsquery('one'));
+SELECT to_tsvector('german', 'Haus');
+SELECT crypt('a', 'b');
+SELECT uuid_generate_v1();
+SELECT ST_MakePoint(1, 2, 3);
+SELECT ST_Buffer('POINT(1 2)'::geometry, 1);
+SELECT regexp_replace('aa', '(a)\1', 'b');
+```
+
+Functions and extensions in C and logical replication slots are not planned.
+
+## Differences from PostgreSQL
+
+**Statements and types**
+
+- `GRANT` and `REVOKE` are accepted but do nothing.
+- Deferred foreign keys are checked at the end of each statement, not at commit. Deferred `UNIQUE` and `PRIMARY KEY` constraints are checked at commit or `SET CONSTRAINTS ... IMMEDIATE`.
+- `JSON` columns are stored like `JSONB`.
+- Times always keep microseconds: the precision in `TIME(0)` or `TIMESTAMP(3)` is ignored.
+- Views are read-only without an `INSTEAD OF` trigger, also simple ones that PostgreSQL can update.
+- `FOR SHARE` locks rows as strictly as `FOR UPDATE`.
+
+**Indexes**
+
+- An index on an expression is only used for `=` with a constant or parameter, and only if it is not partial. `gin` indexes also work for text search and trigrams.
+- A `brin` index is stored like a `btree`, so it is not smaller, but finds rows faster. Its storage parameters are ignored.
+- `INCLUDE (...)` only changes the catalog, as every index already leads to the whole row. A column that is also in the key is an error.
+- `gist` only works with `gist_trgm_ops`, and on `GEOMETRY` and `GEOGRAPHY`, where queries do not use it yet.
+
+**Functions and triggers**
+
+- [Functions you make](#functions) in PL/pgSQL can nest at most 64 calls deep, and less if they need much stack. In indexes and generated columns they have to be marked `IMMUTABLE`, also simple SQL functions that PostgreSQL would look into.
+- A function you make can't have the name of a built-in one, also not in another schema. If an `INSERT`, `UPDATE` or `DELETE` calls it, it doesn't see the rows written by that statement so far. Trigger functions do.
+- With `ORDER BY` and `LIMIT`, a function called in a subquery of the select list also runs for the rows that `LIMIT` leaves out.
+- `COPY ... FROM` fires `FOR EACH STATEMENT` triggers once for each part of the data, not once for all of it. A foreign key fires those of the other table once for all rows, not once for each parent row.
+
+**Errors**
+
+- Messages don't include the position in the query, so `psql` can't point at the mistake.
+- Some notices are not sent.
+- Missing tables and columns are reported when a statement is prepared, but some other mistakes only when it runs. An unknown function is one of those.
+
+Found something else? [Open an issue](https://github.com/elitan/kvist/issues) with the query.
 
 ## Time travel
 
@@ -134,7 +266,7 @@ EXECUTE FUNCTION touch();
 - `BEFORE` and `AFTER` work for `INSERT`, `UPDATE [OF columns]`, `DELETE` and `TRUNCATE`, `FOR EACH ROW` or `FOR EACH STATEMENT`. `INSTEAD OF` works on views.
 - `AFTER` triggers can read all changed rows with `REFERENCING OLD TABLE AS a NEW TABLE AS b`.
 - Triggers fire in the order of their names. If one fails, the whole statement is undone.
-- Merging, resetting or restoring a branch does not fire triggers.
+- Resetting or restoring a branch does not fire triggers.
 
 ## Extensions
 
@@ -223,7 +355,7 @@ An `hnsw` index speeds up one operator. Name it when you create the index:
 | `<=>` | Cosine | `vector_cosine_ops` |
 | `<#>` | Negative inner product | `vector_ip_ops` |
 
-Other operators still work, but compare every row. `ivfflat` indexes are created as `hnsw`, and index settings such as `WITH (m = 16)` have no effect. Older versions built every index for `<->`, so drop and recreate `<=>` and `<#>` indexes after an upgrade. A `WHERE` clause never costs results: if the index does not yield `LIMIT` matching rows, KvistDB compares all rows that match.
+Other operators still work, but compare every row. `ivfflat` indexes are created as `hnsw`, and index settings such as `WITH (m = 16)` have no effect. A `WHERE` clause never costs results: if the index does not yield `LIMIT` matching rows, Kvist compares all rows that match.
 
 PostgreSQL text search works too, with the same results and ranks as in PostgreSQL:
 
@@ -235,6 +367,6 @@ ORDER BY rank DESC
 LIMIT 10;
 ```
 
-You can also store documents in a `TSVECTOR` column, including a generated one, and index that with `gin`. The configurations are `english` (the default) and `simple`. Drop and recreate `gin` indexes on `to_tsvector(...)` that an older version made, as it left them empty; until then they are not used.
+You can also store documents in a `TSVECTOR` column, including a generated one, and index that with `gin`. The configurations are `english` (the default) and `simple`.
 
 To combine both rankings with Reciprocal Rank Fusion, pass their ranks to `rrf_score(rank_a, rank_b)`. With a `LIMIT`, ordering by `bm25_score` uses the index and only scores documents that contain one of the words.

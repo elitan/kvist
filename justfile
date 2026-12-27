@@ -46,6 +46,11 @@ setup:
     cd packages && bun install
     @{{ns}} migrate
 
+# Print the guide of the northstack version in Cargo.toml.
+guide:
+    @cargo fetch --quiet --locked
+    @cat "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/northstack-$(sed -n 's/^northstack = "=\(.*\)"/\1/p' Cargo.toml)/GUIDE.md
+
 # Scaffold a new feature module.
 new-feature name:
     @{{ns}} new-feature {{name}}
