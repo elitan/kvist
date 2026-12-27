@@ -56,7 +56,7 @@ use crate::typing::{
     unify_or_fail,
 };
 use crate::vectorized::{
-    AggState, GroupKey, HashableValue, JoinKeys, joined_row, vectorized_hash_join_multi,
+    AggState, GroupKey, HashableValue, JoinKeys, joined_row, kinds, vectorized_hash_join_multi,
 };
 
 #[cfg(test)]
@@ -4930,7 +4930,7 @@ impl Session {
             let (from_names, from_types, rows) =
                 self.scan_other_tables(&names, (from, joins), &conjuncts, params, ctes)?;
             other_columns = from_types.len();
-            // Look the rows up by one `target.a = other.b` condition instead of trying all.
+            // The `target.a = other.b` conditions.
             let equal: Vec<(usize, usize)> = (conjuncts.iter())
                 .filter_map(|c| match c {
                     Expr::Binary {
@@ -4941,20 +4941,9 @@ impl Session {
                     _ => None,
                 })
                 .collect();
-            let index = equal.first().map(|&(target_col, col)| {
-                // The table's own values join in once their type is known to be a float.
-                let float = matches!(types[target_col], DataType::Float4 | DataType::Float8);
-                let float = float.then_some(&Value::Float64(0.0));
-                let keys = JoinKeys::new(rows.iter().map(|r| &r[col]).chain(float));
-                let mut map: HashMap<HashableValue, Vec<usize>> = HashMap::new();
-                for (i, r) in rows.iter().enumerate() {
-                    map.entry(keys.key(&r[col])).or_default().push(i);
-                }
-                (target_col, keys, map)
-            });
             names.extend(from_names);
             types.extend(from_types);
-            others = Some((rows, index, equal));
+            others = Some((rows, equal));
         }
 
         let where_clause = match where_clause {
@@ -4963,7 +4952,7 @@ impl Session {
         };
         let where_clause = where_clause.as_deref();
         let by_position = self.has_positional_ctid(schema, table);
-        if others.as_ref().is_some_and(|(rows, ..)| rows.is_empty()) && !is_view(schema) {
+        if others.as_ref().is_some_and(|(rows, _)| rows.is_empty()) && !is_view(schema) {
             let rows = Vec::new();
             return Ok(Targets { names, types, rows });
         }
@@ -4993,7 +4982,7 @@ impl Session {
         };
         let known_keys = match plan {
             Some(ScanPlan::SeqScan { .. }) if !by_position => {
-                let others = others.as_ref().map(|(rows, _, equal)| OtherRows {
+                let others = others.as_ref().map(|(rows, equal)| OtherRows {
                     types: &types[types.len() - other_columns..],
                     rows,
                     equal,
@@ -5013,7 +5002,7 @@ impl Session {
             }
             None => None,
         };
-        let candidates = match (by_key, plan) {
+        let mut candidates = match (by_key, plan) {
             (Some(rows), _) => rows,
             (None, None) => self.view_rows(schema)?,
             (None, Some(plan)) => run_table_scan(
@@ -5052,12 +5041,29 @@ impl Session {
             };
             self.all_true(&conditions, &env, ctes)
         };
-        let mut rows = Vec::new();
-        let has_rowid = schema.has_implicit_rowid();
-        for (i, (rk, mut row)) in candidates.into_iter().enumerate() {
-            if with_ctid {
-                row.push(ctid(&rk, has_rowid, i));
+        if with_ctid {
+            let has_rowid = schema.has_implicit_rowid();
+            for (i, (rk, row)) in candidates.iter_mut().enumerate() {
+                row.push(ctid(rk, has_rowid, i));
             }
+        }
+        // Look up the other rows by all `target.a = other.b` conditions instead of trying each.
+        let index = match &others {
+            None => None,
+            Some((other_rows, equal)) => {
+                let add = |all, value: &Value| Ok::<u32, SqlError>(all | kinds(value.loaded()?));
+                let keys = equal.iter().map(|&(own, other)| {
+                    let own_kinds = candidates
+                        .iter()
+                        .try_fold(0, |all, (_, r)| add(all, &r[own]));
+                    let other_kinds = other_rows.iter().try_fold(0, |all, r| add(all, &r[other]));
+                    Ok((own, other, JoinKeys::for_kinds(own_kinds?, other_kinds?)))
+                });
+                RowIndex::new(keys.collect::<SqlResult<_>>()?, other_rows, &self.interrupt)?
+            }
+        };
+        let mut rows = Vec::new();
+        for (rk, mut row) in candidates {
             if let (Some(tx), Some(before)) = (&self.tx, &before) {
                 // Another part of the same statement was first.
                 let key = [&self.db_prefix, &rk[..]].concat();
@@ -5065,7 +5071,7 @@ impl Session {
                     continue;
                 }
             }
-            let Some((other_rows, index, _)) = &others else {
+            let Some((other_rows, _)) = &others else {
                 if matches(&row)? {
                     rows.push((rk, row));
                 }
@@ -5073,13 +5079,7 @@ impl Session {
             };
             let width = row.len();
             // Without an index, every row is worth a try.
-            let hits = match index {
-                Some((col, keys, map)) => {
-                    let hits = map.get(&keys.key(&row[*col]));
-                    Some(hits.map_or(&[][..], Vec::as_slice))
-                }
-                None => None,
-            };
+            let hits = index.as_ref().map(|index| index.matches(&row));
             let mut found = false;
             for i in 0..hits.map_or(other_rows.len(), <[usize]>::len) {
                 row.truncate(width);

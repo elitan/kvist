@@ -724,3 +724,75 @@ fn many_keys_still_scan() {
         }
     }
 }
+
+/// Many rows can have the same first value, like that of a tenant. Only those that are equal in all
+/// columns are tried.
+#[test]
+fn rows_are_matched_by_all_equal_columns() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (tenant INT, id INT, v INT);
+         INSERT INTO t SELECT i % 2, i / 2, 0 FROM generate_series(0, 1999) i;
+         CREATE TABLE s (tenant INT, id INT, v INT);
+         INSERT INTO s SELECT * FROM t; UPDATE s SET v = id;
+         INSERT INTO s VALUES (NULL, 1, 7), (1, NULL, 7), (1, 5000, 7);
+         CREATE SEQUENCE tried",
+    );
+    let equal = "nextval('tried') > 0 AND t.tenant = s.tenant AND t.id = s.id";
+    for sql in [
+        format!("UPDATE t SET v = s.v FROM s WHERE {equal}"),
+        format!("DELETE FROM t USING s WHERE {equal}"),
+        "DELETE FROM t USING (SELECT tenant, ctid AS c FROM t) s
+         WHERE nextval('tried') > 0 AND s.tenant = t.tenant AND t.ctid = s.c"
+            .into(),
+    ] {
+        run(&mut s, "BEGIN; SELECT setval('tried', 1, false)");
+        assert_eq!(s.execute_sql(&sql).unwrap()[0].rows_affected, 2000, "{sql}");
+        assert_eq!(q(&mut s, "SELECT nextval('tried')"), "2001", "{sql}");
+        if sql.starts_with("UPDATE") {
+            assert_eq!(q(&mut s, "SELECT count(*) FROM t WHERE v = id"), "2000");
+        }
+        run(&mut s, "ROLLBACK");
+    }
+}
+
+/// The rest of `WHERE` decides which of the equal rows is the first. Types may differ.
+#[test]
+fn the_first_row_that_is_equal_in_all_columns_wins() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT, a INT, n NUMERIC, f FLOAT8, x TEXT, e VECTOR(2), v INT);
+         INSERT INTO t VALUES (1, 1, 1.50, 1.5, 'a', '[1,2]', 0), (2, 1, 2, 2, 'b', '[1,3]', 0),
+                              (3, 1, 0, '-0', 'c', '[0,0]', 0), (4, 1, NULL, NULL, NULL, NULL, 0);
+         CREATE TABLE s (k INT, a INT, n NUMERIC, f FLOAT8, x TEXT, e TEXT);
+         INSERT INTO s VALUES (1, 2, 1.5, 1.5, 'a', '[1,2]'), (2, 1, 1.5, 1.5, 'a', '[1.0, 2]'),
+                              (3, 1, 1.500, 1.5, 'a', '[1,2]'), (4, 1, 2.0, 2, 'b', '[1,3]'),
+                              (5, 1, 0.0, 0, 'c', '[0,0]'), (6, 1, NULL, NULL, NULL, NULL)",
+    );
+    for columns in [
+        "t.n = s.n",
+        "t.f = s.f",
+        "t.f = s.n",
+        "t.n = s.f",
+        "t.x = s.x",
+        "t.e = s.e::vector",
+        "t.n = s.n AND t.f = s.n AND t.x = s.x",
+    ] {
+        for (more, want) in [("", "1|2;2|4;3|5"), (" AND s.k <> 2", "1|3;2|4;3|5")] {
+            for equal in [
+                format!("t.a = s.a AND {columns}"),
+                format!("{columns} AND t.a = s.a"),
+            ] {
+                let sql =
+                    format!("UPDATE t SET v = s.k FROM s WHERE {equal}{more} RETURNING t.id, t.v");
+                run(&mut s, "BEGIN");
+                assert_eq!(q(&mut s, &sql), want, "{sql}");
+                run(&mut s, "ROLLBACK");
+            }
+        }
+    }
+}
