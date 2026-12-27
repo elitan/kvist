@@ -349,8 +349,28 @@ fn recovery_never_has_much_to_do() {
             }
             longest = longest.max(stats.wal_lsn - start);
         }
-        assert!((50..250).contains(&longest), "vacuum={vacuum}: {longest}");
+        assert!((50..300).contains(&longest), "vacuum={vacuum}: {longest}");
     }
+}
+
+/// Each checkpoint writes the whole history, so with a long one they must not come all the time.
+#[test]
+fn a_long_history_makes_checkpoints_rare() {
+    let disks = Disks::new();
+    let store = disks.open(0);
+    for i in 0..3_000u32 {
+        store.put("main", "n", i.to_le_bytes()).unwrap();
+    }
+    store.checkpoint().unwrap();
+    drop(store);
+    // From the start, and after the checkpoints of this run.
+    let store = disks.try_open(1 << 30, 10).unwrap();
+    let before = store.stats().checkpoint_generation;
+    for i in 0..2_000u32 {
+        store.put("main", "n", i.to_le_bytes()).unwrap();
+    }
+    let checkpoints = store.stats().checkpoint_generation - before;
+    assert!((2..8).contains(&checkpoints), "{checkpoints}");
 }
 
 /// Each checkpoint writes the whole history. Many of them must not make the file bigger, but a
