@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use kvist_sql::Session;
-use kvist_store::{Clock, KvistStore, SystemClock};
+use kvist_store::{Clock, KvistStore, RegisterSummary, SystemClock};
 
 #[test]
 fn where_reports_errors_instead_of_dropping_rows() {
@@ -658,5 +658,57 @@ fn a_serializable_read_cannot_move_its_transaction_to_another_commit() {
         let sql = format!("SELECT set_config('kvist.as_of_commit', {value}, true) FROM t");
         assert_eq!(code(&mut s, &sql), "25001");
         run(&mut s, "ROLLBACK");
+    }
+}
+
+/// One child is enough to refuse the change of a parent, however many there are.
+#[test]
+fn a_refused_delete_looks_at_one_child() {
+    for action in ["", "ON DELETE RESTRICT ON UPDATE RESTRICT"] {
+        let st = store();
+        let mut s = sess(&st);
+        run(
+            &mut s,
+            &format!(
+                "CREATE TABLE p (id INT PRIMARY KEY);
+                 INSERT INTO p SELECT generate_series(1, 9);
+                 CREATE TABLE c (id INT PRIMARY KEY, p INT REFERENCES p {action});
+                 CREATE INDEX c_p ON c (p);
+                 INSERT INTO c SELECT i, i % 3 + 1 FROM generate_series(1, 3000) i"
+            ),
+        );
+        for sql in [
+            "DELETE FROM p WHERE id = 2",
+            "UPDATE p SET id = 20 WHERE id = 2",
+            "DELETE FROM p WHERE id >= 2",
+        ] {
+            run(
+                &mut s,
+                "BEGIN; SET LOCAL kvist.track_reads = on; SAVEPOINT a",
+            );
+            let e = s.execute_sql(sql).unwrap_err();
+            assert!(["23503", "23001"].contains(&e.sqlstate()), "{sql}: {e}");
+            assert!(e.to_string().contains("\"p\""), "{sql}: {e}");
+            run(&mut s, "ROLLBACK TO a");
+            let reads = q(&mut s, "SELECT kvist_register_read_set('reads')");
+            let reads: RegisterSummary = serde_json::from_str(&reads).unwrap();
+            assert!(reads.keys < 40, "{sql} read {} keys", reads.keys);
+            run(&mut s, "ROLLBACK");
+        }
+        run(&mut s, "DELETE FROM p WHERE id > 3");
+        // The children of the same statement or transaction count as they are now.
+        run(&mut s, "BEGIN; DELETE FROM c WHERE p = 2 AND id > 1");
+        let sql = "SAVEPOINT a; DELETE FROM p WHERE id = 2";
+        assert_ne!(code(&mut s, sql), "ok");
+        run(&mut s, "ROLLBACK TO a; DELETE FROM c WHERE id = 1");
+        run(&mut s, "DELETE FROM p WHERE id = 2; COMMIT");
+        assert_eq!(q(&mut s, "SELECT * FROM p"), "1;3");
+        // Without an index.
+        run(&mut s, "DROP INDEX c_p");
+        assert_ne!(code(&mut s, "DELETE FROM p WHERE id = 3"), "ok");
+        run(
+            &mut s,
+            "UPDATE c SET p = NULL WHERE p = 3; DELETE FROM p WHERE id = 3",
+        );
     }
 }
