@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rand::Rng;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 
 use crate::error::{Result, StoreError};
 
@@ -15,6 +16,12 @@ pub trait StorageIo: Send + Sync {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize>;
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()>;
     fn sync(&self) -> Result<()>;
+    /// Sync file data without necessarily flushing non-essential metadata (such as mtime).
+    /// Safe when the file size is already durable (e.g. preallocated WAL writes); falls back to
+    /// [`Self::sync`] where `fdatasync` is not used.
+    fn sync_data(&self) -> Result<()> {
+        self.sync()
+    }
     fn len(&self) -> Result<u64>;
     fn is_empty(&self) -> Result<bool> {
         Ok(self.len()? == 0)
@@ -185,6 +192,22 @@ impl StorageIo for OsFileIo {
         Ok(())
     }
 
+    fn sync_data(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let rc = unsafe { libc::fdatasync(self.file.as_raw_fd()) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.sync()
+        }
+    }
+
     fn len(&self) -> Result<u64> {
         Ok(self.file.metadata()?.len())
     }
@@ -242,6 +265,74 @@ fn reserve_blocks(file: &File, from: u64, to: u64) -> io::Result<()> {
 /// The smallest unit that a disk writes at once.
 const SECTOR: usize = 512;
 
+/// Seeded fault-injection configuration for [`SimIo`] (Linux fsyncgate `sync_drop`, short writes,
+/// and `EIO`/`EROFS` errors).
+#[derive(Debug, Clone, Default)]
+pub struct SimFaultConfig {
+    /// Deterministic PRNG seed controlling injected faults.
+    pub seed: u64,
+    /// Probability `[0.0, 1.0]` that `sync()` / `sync_data()` fails with `EIO` and drops all
+    /// unpersisted dirty writes (fsyncgate: a naive second `sync()` sees clean pages and lies by
+    /// returning `Ok(())`).
+    pub sync_drop_prob: f64,
+    /// Probability `[0.0, 1.0]` that `write_at()` writes only a partial prefix and fails with
+    /// `WriteZero`.
+    pub short_write_prob: f64,
+    /// Probability `[0.0, 1.0]` that an I/O call fails with `EIO` (on sync, also drops dirty
+    /// unpersisted writes).
+    pub eio_prob: f64,
+    /// Probability `[0.0, 1.0]` that a mutating I/O call fails with `EROFS` (on sync, also drops
+    /// dirty unpersisted writes).
+    pub erofs_prob: f64,
+}
+
+/// Counts of faults injected by [`SimIo`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SimFaultStats {
+    pub sync_drops: u64,
+    pub short_writes: u64,
+    pub eio_errors: u64,
+    pub erofs_errors: u64,
+}
+
+struct SimFaultInjector {
+    cfg: SimFaultConfig,
+    rng: StdRng,
+}
+
+impl SimFaultInjector {
+    fn new(cfg: SimFaultConfig) -> Self {
+        let rng = StdRng::seed_from_u64(cfg.seed);
+        Self { cfg, rng }
+    }
+
+    fn roll(&mut self, prob: f64) -> bool {
+        prob > 0.0 && self.rng.random_bool(prob.clamp(0.0, 1.0))
+    }
+}
+
+fn eio_error() -> StoreError {
+    #[cfg(unix)]
+    {
+        io::Error::from_raw_os_error(libc::EIO).into()
+    }
+    #[cfg(not(unix))]
+    {
+        io::Error::other("simulated EIO").into()
+    }
+}
+
+fn erofs_error() -> StoreError {
+    #[cfg(unix)]
+    {
+        io::Error::from_raw_os_error(libc::EROFS).into()
+    }
+    #[cfg(not(unix))]
+    {
+        io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "simulated EROFS").into()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PendingWrite {
     offset: u64,
@@ -255,9 +346,36 @@ struct SimIoState {
     pending: Vec<PendingWrite>,
     pending_truncate: Option<u64>,
     sync_count: u64,
+    sync_data_count: u64,
+    faults: Option<SimFaultInjector>,
+    fault_stats: SimFaultStats,
 }
 
-/// Deterministic simulated disk supporting power cuts, dropped un-synced writes, and torn sectors.
+impl SimIoState {
+    fn drop_unsynced(&mut self) {
+        self.visible = self.durable.clone();
+        self.pending.clear();
+        self.pending_truncate = None;
+    }
+
+    fn apply_write(&mut self, offset: u64, buf: &[u8]) {
+        if buf.is_empty() {
+            return;
+        }
+        let end = offset as usize + buf.len();
+        if self.visible.len() < end {
+            self.visible.resize(end, 0);
+        }
+        self.visible[offset as usize..end].copy_from_slice(buf);
+        self.pending.push(PendingWrite {
+            offset,
+            data: buf.to_vec(),
+        });
+    }
+}
+
+/// Deterministic simulated disk supporting power cuts, dropped un-synced writes, torn sectors,
+/// and seeded fsyncgate (`sync_drop`), `short_write`, and `EIO`/`EROFS` fault injection.
 #[derive(Default)]
 pub struct SimIo {
     state: Mutex<SimIoState>,
@@ -280,8 +398,21 @@ impl SimIo {
         }
     }
 
+    /// Enable, replace, or disable seeded fault injection on this simulated disk.
+    pub fn set_faults(&self, cfg: Option<SimFaultConfig>) {
+        self.state.lock().unwrap().faults = cfg.map(SimFaultInjector::new);
+    }
+
+    pub fn fault_stats(&self) -> SimFaultStats {
+        self.state.lock().unwrap().fault_stats
+    }
+
     pub fn sync_count(&self) -> u64 {
         self.state.lock().unwrap().sync_count
+    }
+
+    pub fn sync_data_count(&self) -> u64 {
+        self.state.lock().unwrap().sync_data_count
     }
 
     /// Simulate a sudden power loss:
@@ -353,16 +484,64 @@ impl SimIo {
 
     /// Cleanly drop un-synced writes (strict durable rollback without torn writes).
     pub fn drop_unsynced(&self) {
+        self.state.lock().unwrap().drop_unsynced();
+    }
+
+    fn sync_inner(&self, data_only: bool) -> Result<()> {
         let mut st = self.state.lock().unwrap();
-        st.visible = st.durable.clone();
+        let fault = if let Some(inj) = st.faults.as_mut() {
+            if inj.roll(inj.cfg.sync_drop_prob) {
+                Some(0u8)
+            } else if inj.roll(inj.cfg.erofs_prob) {
+                Some(1u8)
+            } else if inj.roll(inj.cfg.eio_prob) {
+                Some(2u8)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match fault {
+            Some(0) => {
+                // Linux fsyncgate: failed sync discards dirty unpersisted pages so a naive retry
+                // sync without rewriting returns Ok(()) while silently losing data.
+                st.drop_unsynced();
+                st.fault_stats.sync_drops += 1;
+                return Err(eio_error());
+            }
+            Some(1) => {
+                st.drop_unsynced();
+                st.fault_stats.erofs_errors += 1;
+                return Err(erofs_error());
+            }
+            Some(2) => {
+                st.drop_unsynced();
+                st.fault_stats.eio_errors += 1;
+                return Err(eio_error());
+            }
+            _ => {}
+        }
+        st.durable = st.visible.clone();
         st.pending.clear();
         st.pending_truncate = None;
+        st.sync_count += 1;
+        if data_only {
+            st.sync_data_count += 1;
+        }
+        Ok(())
     }
 }
 
 impl StorageIo for SimIo {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
+        if let Some(inj) = st.faults.as_mut()
+            && inj.roll(inj.cfg.eio_prob)
+        {
+            st.fault_stats.eio_errors += 1;
+            return Err(eio_error());
+        }
         let off = offset as usize;
         if off >= st.visible.len() {
             return Ok(0);
@@ -374,26 +553,58 @@ impl StorageIo for SimIo {
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
-        let end = offset as usize + buf.len();
-        if st.visible.len() < end {
-            st.visible.resize(end, 0);
+        enum WriteFault {
+            Erofs,
+            Eio,
+            Short(usize),
         }
-        st.visible[offset as usize..end].copy_from_slice(buf);
-        st.pending.push(PendingWrite {
-            offset,
-            data: buf.to_vec(),
-        });
+        let mut st = self.state.lock().unwrap();
+        let fault = if let Some(inj) = st.faults.as_mut() {
+            if inj.roll(inj.cfg.erofs_prob) {
+                Some(WriteFault::Erofs)
+            } else if inj.roll(inj.cfg.eio_prob) {
+                Some(WriteFault::Eio)
+            } else if inj.roll(inj.cfg.short_write_prob) {
+                let cut = if buf.len() > 1 {
+                    inj.rng.random_range(1..buf.len())
+                } else {
+                    0
+                };
+                Some(WriteFault::Short(cut))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match fault {
+            Some(WriteFault::Erofs) => {
+                st.fault_stats.erofs_errors += 1;
+                return Err(erofs_error());
+            }
+            Some(WriteFault::Eio) => {
+                st.fault_stats.eio_errors += 1;
+                return Err(eio_error());
+            }
+            Some(WriteFault::Short(cut)) => {
+                st.apply_write(offset, &buf[..cut]);
+                st.fault_stats.short_writes += 1;
+                return Err(
+                    io::Error::new(io::ErrorKind::WriteZero, "simulated short write").into(),
+                );
+            }
+            None => {}
+        }
+        st.apply_write(offset, buf);
         Ok(())
     }
 
     fn sync(&self) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
-        st.durable = st.visible.clone();
-        st.pending.clear();
-        st.pending_truncate = None;
-        st.sync_count += 1;
-        Ok(())
+        self.sync_inner(false)
+    }
+
+    fn sync_data(&self) -> Result<()> {
+        self.sync_inner(true)
     }
 
     fn len(&self) -> Result<u64> {
@@ -402,8 +613,57 @@ impl StorageIo for SimIo {
 
     fn truncate(&self, len: u64) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        let fault = if let Some(inj) = st.faults.as_mut() {
+            if inj.roll(inj.cfg.erofs_prob) {
+                Some(1u8)
+            } else if inj.roll(inj.cfg.eio_prob) {
+                Some(2u8)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match fault {
+            Some(1) => {
+                st.fault_stats.erofs_errors += 1;
+                return Err(erofs_error());
+            }
+            Some(2) => {
+                st.fault_stats.eio_errors += 1;
+                return Err(eio_error());
+            }
+            _ => {}
+        }
         st.visible.resize(len as usize, 0);
         st.pending_truncate = Some(len);
+        Ok(())
+    }
+
+    fn preallocate(&self, _len: u64) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        let fault = if let Some(inj) = st.faults.as_mut() {
+            if inj.roll(inj.cfg.erofs_prob) {
+                Some(1u8)
+            } else if inj.roll(inj.cfg.eio_prob) {
+                Some(2u8)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match fault {
+            Some(1) => {
+                st.fault_stats.erofs_errors += 1;
+                return Err(erofs_error());
+            }
+            Some(2) => {
+                st.fault_stats.eio_errors += 1;
+                return Err(eio_error());
+            }
+            _ => {}
+        }
         Ok(())
     }
 }

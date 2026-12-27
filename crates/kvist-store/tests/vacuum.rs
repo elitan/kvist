@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
 use kvist_store::{
-    KvistStore, MergeStrategy, OnlineCheckpoint, PAGE_SIZE, PageAudit, SimClock, SimIo, StorageIo,
-    StoreConfig, StoreError, SystemClock, WriteBatch,
+    Clock, KvistStore, MergeStrategy, OnlineCheckpoint, PAGE_SIZE, PageAudit, SimClock, SimIo,
+    StorageIo, StoreConfig, StoreError, SystemClock, WriteBatch,
 };
 use rand::prelude::*;
 use rand::rngs::StdRng;
@@ -196,9 +196,11 @@ fn every_way_to_drop_commits_frees_their_pages() {
             |s, _| s.delete_branch("dev").unwrap(),
         ),
         (
-            "branch reset",
-            |_, _| {},
+            // Like a restore, resetting keeps undone commits reachable for `--at` time travel
+            // until retention expires or the branch itself is deleted.
+            "branch deleted after a reset",
             |s, _| s.reset_branch_to_branch("dev", "main").unwrap(),
+            |s, _| s.delete_branch("dev").unwrap(),
         ),
         (
             // The restore itself drops nothing: one can still go back to before it.
@@ -228,8 +230,8 @@ fn every_way_to_drop_commits_frees_their_pages() {
             |s, d| {
                 s.merge_branch("dev", "main", MergeStrategy::SourceWins)
                     .unwrap();
-                s.reset_branch_to_branch("main", "dev").unwrap();
-                d.commits(s, "main", 10);
+                d.commits(s, "dev", 20);
+                s.delete_branch("dev").unwrap();
             },
         ),
         (
@@ -583,4 +585,100 @@ fn vacuums_run_while_branches_come_and_go() {
         store.vacuum().unwrap();
         exact_audit(&store, "at the end");
     }
+}
+
+/// With `history_retention: None` (`--retention-hours forever`), `vacuum()` must still reclaim
+/// pages from deleted unreachable branches while keeping all reachable history (including undone
+/// resets) forever.
+#[test]
+fn vacuum_with_forever_retention_reclaims_deleted_branches_while_keeping_history() {
+    let disks = Disks::new(None);
+    let store = disks.open();
+    load(&store);
+    disks.commits(&store, "main", 50);
+    let pre_reset_ms = disks.clock.now_ms();
+    let pre_reset_val = store.get("main", b"00000").unwrap().unwrap();
+    let early_head = store
+        .commit_history("main", 100)
+        .unwrap()
+        .last()
+        .unwrap()
+        .id;
+    disks.clock.advance(10);
+    store.reset_branch("main", early_head).unwrap();
+
+    // Create and delete an ephemeral branch with heavy data.
+    store.create_branch("ephemeral", "main").unwrap();
+    disks.commits(&store, "ephemeral", 200);
+    store
+        .put("ephemeral", "blob", vec![9; 10 * PAGE_SIZE])
+        .unwrap();
+    store.delete_branch("ephemeral").unwrap();
+
+    let commits_before = store.stats().commits;
+    let report = store.vacuum().unwrap();
+    assert!(report.commits_removed >= 201, "{report:?}");
+    assert!(report.pages_freed > 200, "{report:?}");
+    assert!(store.stats().commits < commits_before);
+    exact_audit(&store, "forever vacuum");
+
+    // Reachable history on `main` (including the pre-reset commit!) stayed intact forever.
+    let at = store.read_branch_as_of("main", pre_reset_ms).unwrap();
+    assert_eq!(at.get(b"00000").unwrap().unwrap(), pre_reset_val);
+}
+
+/// A damaged page in expired or unreachable deleted-branch history must never stop `vacuum()`
+/// from reclaiming space.
+#[test]
+fn damaged_page_in_expired_or_deleted_history_does_not_stop_vacuum() {
+    // Case 1: Damaged page in an expired commit (both warm refs and cold refs after reopen).
+    for cold_open in [false, true] {
+        let disks = Disks::new(Some(Duration::from_millis(50)));
+        let mut store = disks.open();
+        load(&store);
+        store.put("main", "large", vec![7; 8 * PAGE_SIZE]).unwrap();
+        let bad_page = store.stats().next_page_id - 2;
+        disks.clock.advance(10);
+        // Overwrite so `bad_page` belongs only to the older commit.
+        store.put("main", "large", vec![8; 8 * PAGE_SIZE]).unwrap();
+        store.checkpoint().unwrap();
+
+        if cold_open {
+            drop(store);
+            store = disks.open();
+        } else {
+            // Warm `gc.refs` while the old commit is still within retention.
+            store.vacuum().unwrap();
+        }
+
+        // Advance past retention so the older commit (`bad_page`) is expired (the newer commit
+        // is now `commit_at(main, cutoff)`), corrupt `bad_page`, and verify `vacuum()` succeeds.
+        disks.clock.advance(100);
+        disks.data.bad_page.store(bad_page, SeqCst);
+        let report = store.vacuum().unwrap();
+        assert!(report.commits_removed > 0, "cold={cold_open}: {report:?}");
+        assert!(report.pages_freed > 0, "cold={cold_open}: {report:?}");
+        disks.data.bad_page.store(0, SeqCst);
+        exact_audit(&store, if cold_open { "cold" } else { "warm" });
+    }
+
+    // Case 2: Damaged page on a deleted branch whose timestamp is still inside a 24h retention
+    // window must be pruned immediately before page-ref counting.
+    let disks = Disks::new(Some(Duration::from_secs(24 * 3600)));
+    let store = disks.open();
+    load(&store);
+    store.create_branch("ephemeral", "main").unwrap();
+    store
+        .put("ephemeral", "large", vec![3; 10 * PAGE_SIZE])
+        .unwrap();
+    let bad_page = store.stats().next_page_id - 2;
+    store.checkpoint().unwrap();
+    store.delete_branch("ephemeral").unwrap();
+
+    disks.data.bad_page.store(bad_page, SeqCst);
+    let report = store.vacuum().unwrap();
+    assert!(report.commits_removed >= 1, "{report:?}");
+    assert!(report.pages_freed >= 10, "{report:?}");
+    disks.data.bad_page.store(0, SeqCst);
+    exact_audit(&store, "deleted branch inside 24h retention");
 }

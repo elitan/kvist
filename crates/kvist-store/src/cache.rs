@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Mutex, RwLock};
@@ -136,9 +136,111 @@ thread_local! {
     static TLS_INTERNAL: RefCell<TlsInternalCache> = RefCell::new(TlsInternalCache::new());
 }
 
+/// Cache admission / promotion hint for page reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    /// Normal OLTP lookup: increments access frequency on hit and admits ghost hits directly to
+    /// the Main queue.
+    Normal,
+    /// Bulk scan / diff lookup: does not increment access frequency and never promotes via the
+    /// ghost filter, preventing scans from evicting hot OLTP working sets in Main.
+    Once,
+}
+
+/// Maximum S3-FIFO frequency counter value (2-bit saturating counter, 0..=3).
+const MAX_FREQ: u8 = 3;
+
+/// Compact 2-generation rotating Bloom ghost filter per shard:
+/// 64 words = 4096 bits (512 bytes) per generation, 1 KB per shard (64 KB per cache).
+const GHOST_WORDS: usize = 64;
+const GHOST_BITS: usize = GHOST_WORDS * 64;
+const MAX_GHOST_INSERTS: usize = 512;
+
+/// Rotating 2-generation Bloom filter tracking pages recently evicted from the Small queue.
+struct GhostFilter {
+    cur: [u64; GHOST_WORDS],
+    prev: [u64; GHOST_WORDS],
+    cur_count: usize,
+}
+
+impl Default for GhostFilter {
+    fn default() -> Self {
+        Self {
+            cur: [0; GHOST_WORDS],
+            prev: [0; GHOST_WORDS],
+            cur_count: 0,
+        }
+    }
+}
+
+impl GhostFilter {
+    #[inline]
+    fn bits(pid: PageId) -> (usize, usize) {
+        let h = crate::page::mix64(pid);
+        let mask = GHOST_BITS - 1;
+        ((h as usize) & mask, ((h >> 32) as usize) & mask)
+    }
+
+    #[inline]
+    fn has_bits(words: &[u64; GHOST_WORDS], b1: usize, b2: usize) -> bool {
+        (words[b1 >> 6] & (1u64 << (b1 & 63))) != 0 && (words[b2 >> 6] & (1u64 << (b2 & 63))) != 0
+    }
+
+    #[inline]
+    fn set_bits(words: &mut [u64; GHOST_WORDS], b1: usize, b2: usize) {
+        words[b1 >> 6] |= 1u64 << (b1 & 63);
+        words[b2 >> 6] |= 1u64 << (b2 & 63);
+    }
+
+    #[inline]
+    fn contains(&self, pid: PageId) -> bool {
+        let (b1, b2) = Self::bits(pid);
+        Self::has_bits(&self.cur, b1, b2) || Self::has_bits(&self.prev, b1, b2)
+    }
+
+    #[inline]
+    fn insert(&mut self, pid: PageId, max_per_gen: usize) {
+        let limit = max_per_gen.clamp(16, MAX_GHOST_INSERTS);
+        if self.cur_count >= limit {
+            self.prev = self.cur;
+            self.cur.fill(0);
+            self.cur_count = 0;
+        }
+        let (b1, b2) = Self::bits(pid);
+        Self::set_bits(&mut self.cur, b1, b2);
+        self.cur_count += 1;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Queue {
+    /// Page is dirty and pinned in RAM until flushed.
+    None,
+    /// S3-FIFO probationary Small queue (~10% of clean pages).
+    Small,
+    /// S3-FIFO protected Main queue (~90% of clean pages).
+    Main,
+}
+
 struct CachedPage {
     page: Arc<Page>,
+    /// Per-shard stamp assigned whenever this clean page enters `small` or `main`.
+    stamp: u32,
     dirty: bool,
+    /// S3-FIFO access frequency counter (0..=3), updated atomically under `RwLock::read()`.
+    freq: AtomicU8,
+    queue: Queue,
+}
+
+impl CachedPage {
+    #[inline]
+    fn record_hit(&self) {
+        // Skip writes once saturated so hot OLTP pages cause zero cross-core cache-line bounces.
+        let cur = self.freq.load(Ordering::Relaxed);
+        if cur < MAX_FREQ {
+            self.freq.store(cur + 1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Cache-line-padded atomic counter to prevent false sharing across parallel MVCC reader cores.
@@ -152,34 +254,204 @@ struct PaddedShard(RwLock<CacheShard>);
 #[derive(Default)]
 struct CacheShard {
     pages: FxHashMap<PageId, CachedPage>,
-    /// Every page that is not dirty is in here at least once.
-    evict_queue: VecDeque<PageId>,
+    /// Probationary FIFO (~10% of clean pages) holding newly admitted pages.
+    small: VecDeque<(PageId, u32)>,
+    /// Protected FIFO (~90% of clean pages) holding promoted and ghost-re-admitted pages.
+    main: VecDeque<(PageId, u32)>,
+    /// Exact count of live clean pages currently tracked by `small` and `main`.
+    small_live: usize,
+    main_live: usize,
+    next_stamp: u32,
+    ghost: GhostFilter,
 }
 
 impl CacheShard {
-    /// Drop up to `max` pages, the oldest first. Dirty pages have to stay.
+    #[inline]
+    fn alloc_stamp(&mut self) -> u32 {
+        let stamp = self.next_stamp;
+        self.next_stamp = self.next_stamp.wrapping_add(1);
+        if self.next_stamp == 0 {
+            self.compact_all();
+        }
+        stamp
+    }
+
+    #[inline]
+    fn detach_clean(&mut self, entry: &mut CachedPage) {
+        match entry.queue {
+            Queue::Small => self.small_live -= 1,
+            Queue::Main => self.main_live -= 1,
+            Queue::None => {}
+        }
+        entry.queue = Queue::None;
+    }
+
+    /// Insert a newly read clean page into `Small` (or `Main` on a normal ghost hit).
+    fn insert_clean(&mut self, pid: PageId, page: Arc<Page>, hit: Hit) {
+        let queue = if hit == Hit::Normal && self.ghost.contains(pid) {
+            Queue::Main
+        } else {
+            Queue::Small
+        };
+        let stamp = self.alloc_stamp();
+        self.pages.insert(
+            pid,
+            CachedPage {
+                page,
+                stamp,
+                dirty: false,
+                freq: AtomicU8::new(0),
+                queue,
+            },
+        );
+        match queue {
+            Queue::Small => {
+                self.small.push_back((pid, stamp));
+                self.small_live += 1;
+            }
+            Queue::Main => {
+                self.main.push_back((pid, stamp));
+                self.main_live += 1;
+            }
+            Queue::None => unreachable!(),
+        }
+        self.maybe_compact();
+    }
+
+    /// Place an existing page that just became clean into `Small` or `Main`.
+    fn enqueue_clean(&mut self, pid: PageId, target: Queue) {
+        let stamp = self.alloc_stamp();
+        let entry = self
+            .pages
+            .get_mut(&pid)
+            .expect("enqueue_clean called for missing page");
+        debug_assert!(!entry.dirty && entry.queue == Queue::None);
+        entry.queue = target;
+        entry.stamp = stamp;
+        match target {
+            Queue::Small => {
+                self.small.push_back((pid, stamp));
+                self.small_live += 1;
+            }
+            Queue::Main => {
+                self.main.push_back((pid, stamp));
+                self.main_live += 1;
+            }
+            Queue::None => unreachable!(),
+        }
+        self.maybe_compact();
+    }
+
+    /// Drop up to `max` clean pages using S3-FIFO (10% Small, 90% Main, rotating ghost filter).
+    /// Dirty pages have to stay.
     fn evict(&mut self, max: usize) -> usize {
         let mut evicted = 0;
-        while evicted < max
-            && let Some(pid) = self.evict_queue.pop_front()
-        {
-            if self.pages.get(&pid).is_some_and(|e| !e.dirty) {
-                self.pages.remove(&pid);
-                evicted += 1;
+        while evicted < max && (self.small_live + self.main_live) > 0 {
+            let total_clean = self.small_live + self.main_live;
+            let small_target = (total_clean / 10).max(usize::from(total_clean >= 4));
+            let try_small = self.small_live > small_target || self.main_live == 0;
+            if try_small && self.small_live > 0 {
+                if self.evict_from_small() {
+                    evicted += 1;
+                }
+            } else if self.main_live > 0 {
+                if self.evict_from_main() {
+                    evicted += 1;
+                }
+            } else {
+                break;
             }
         }
         evicted
     }
 
-    /// Call this after the page became clean.
-    fn queue_for_eviction(&mut self, pid: PageId) {
-        self.evict_queue.push_back(pid);
-        // Pages that were removed or changed leave their entry behind, and nothing takes it out
-        // while there is room.
-        if self.evict_queue.len() > 2 * self.pages.len().max(64) {
-            let (pages, mut seen) = (&self.pages, FxHashSet::default());
-            self.evict_queue
-                .retain(|pid| pages.get(pid).is_some_and(|e| !e.dirty) && seen.insert(*pid));
+    /// Pop the head of `Small`: promote to `Main` if `freq > 0`, otherwise evict and record in
+    /// the rotating ghost Bloom filter. Returns `true` if a page was evicted.
+    fn evict_from_small(&mut self) -> bool {
+        while let Some((pid, stamp)) = self.small.pop_front() {
+            let Some(entry) = self.pages.get(&pid) else {
+                continue;
+            };
+            if entry.dirty || entry.queue != Queue::Small || entry.stamp != stamp {
+                continue;
+            }
+            let freq = entry.freq.swap(0, Ordering::Relaxed);
+            self.small_live -= 1;
+            if freq > 0 {
+                let new_stamp = self.alloc_stamp();
+                let entry = self.pages.get_mut(&pid).unwrap();
+                entry.queue = Queue::Main;
+                entry.stamp = new_stamp;
+                self.main.push_back((pid, new_stamp));
+                self.main_live += 1;
+                return false;
+            } else {
+                self.pages.remove(&pid);
+                let ghost_cap = (self.small_live + self.main_live).max(16);
+                self.ghost.insert(pid, ghost_cap);
+                return true;
+            }
+        }
+        debug_assert_eq!(self.small_live, 0);
+        self.small_live = 0;
+        false
+    }
+
+    /// Pop the head of `Main`: re-insert with `freq - 1` if `freq > 0`, otherwise evict.
+    /// Returns `true` if a page was evicted.
+    fn evict_from_main(&mut self) -> bool {
+        while let Some((pid, stamp)) = self.main.pop_front() {
+            let Some(entry) = self.pages.get(&pid) else {
+                continue;
+            };
+            if entry.dirty || entry.queue != Queue::Main || entry.stamp != stamp {
+                continue;
+            }
+            let freq = entry.freq.load(Ordering::Relaxed);
+            if freq > 0 {
+                entry.freq.store(freq - 1, Ordering::Relaxed);
+                self.main.push_back((pid, stamp));
+            } else {
+                self.main_live -= 1;
+                self.pages.remove(&pid);
+                return true;
+            }
+        }
+        debug_assert_eq!(self.main_live, 0);
+        self.main_live = 0;
+        false
+    }
+
+    fn compact_all(&mut self) {
+        let pages = &self.pages;
+        self.small.retain(|&(pid, stamp)| {
+            pages
+                .get(&pid)
+                .is_some_and(|e| !e.dirty && e.queue == Queue::Small && e.stamp == stamp)
+        });
+        self.main.retain(|&(pid, stamp)| {
+            pages
+                .get(&pid)
+                .is_some_and(|e| !e.dirty && e.queue == Queue::Main && e.stamp == stamp)
+        });
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.small.len() > 2 * self.small_live.max(32) {
+            let pages = &self.pages;
+            self.small.retain(|&(pid, stamp)| {
+                pages
+                    .get(&pid)
+                    .is_some_and(|e| !e.dirty && e.queue == Queue::Small && e.stamp == stamp)
+            });
+        }
+        if self.main.len() > 2 * self.main_live.max(32) {
+            let pages = &self.pages;
+            self.main.retain(|&(pid, stamp)| {
+                pages
+                    .get(&pid)
+                    .is_some_and(|e| !e.dirty && e.queue == Queue::Main && e.stamp == stamp)
+            });
         }
     }
 }
@@ -417,6 +689,7 @@ impl PageCache {
         let res = {
             let shard = self.shard(page_id).read();
             shard.pages.get(&page_id).and_then(|entry| {
+                entry.record_hit();
                 if entry.page.kind() == PageKind::Internal {
                     internal = Some(Arc::clone(&entry.page));
                 }
@@ -456,11 +729,33 @@ impl PageCache {
     /// Parallel-safe page read: only takes a fast userspace `parking_lot::RwLock::read` on 1 of 64 shards!
     #[inline]
     pub fn get(&self, io: &dyn StorageIo, page_id: PageId) -> Result<Arc<Page>> {
+        self.get_with_hint(io, page_id, Hit::Normal)
+    }
+
+    /// Scan-resistant page read for bulk scans and diffs: hits without incrementing access
+    /// frequency and inserts misses into the probationary Small queue without ghost promotion,
+    /// leaving hot OLTP working sets in Main untouched.
+    #[inline]
+    pub fn get_no_promote(&self, io: &dyn StorageIo, page_id: PageId) -> Result<Arc<Page>> {
+        self.get_with_hint(io, page_id, Hit::Once)
+    }
+
+    /// Parallel-safe page read with an explicit [`Hit`] admission/promotion hint.
+    #[inline]
+    pub fn get_with_hint(
+        &self,
+        io: &dyn StorageIo,
+        page_id: PageId,
+        hit: Hit,
+    ) -> Result<Arc<Page>> {
         let sidx = Self::shard_idx(page_id);
         let shard_lock = &self.shards[sidx].0;
         {
             let shard = shard_lock.read();
             if let Some(entry) = shard.pages.get(&page_id) {
+                if hit == Hit::Normal {
+                    entry.record_hit();
+                }
                 self.shard_hits[sidx].0.fetch_add(1, Ordering::Relaxed);
                 return Ok(Arc::clone(&entry.page));
             }
@@ -472,16 +767,12 @@ impl PageCache {
 
         let mut shard = shard_lock.write();
         if let Some(existing) = shard.pages.get(&page_id) {
+            if hit == Hit::Normal {
+                existing.record_hit();
+            }
             return Ok(Arc::clone(&existing.page));
         }
-        shard.pages.insert(
-            page_id,
-            CachedPage {
-                page: Arc::clone(&page),
-                dirty: false,
-            },
-        );
-        shard.queue_for_eviction(page_id);
+        shard.insert_clean(page_id, Arc::clone(&page), hit);
         self.count(1, 0);
         drop(shard);
         self.budget.make_room();
@@ -522,6 +813,7 @@ impl PageCache {
         {
             let shard = shard_lock.read();
             if let Some(entry) = shard.pages.get(&page_id) {
+                entry.record_hit();
                 self.shard_hits[sidx].0.fetch_add(1, Ordering::Relaxed);
                 return Ok(entry.page.subtree_hash());
             }
@@ -535,7 +827,8 @@ impl PageCache {
         let shard_lock = &self.shards[sidx].0;
         {
             let mut shard = shard_lock.write();
-            if let Some(entry) = shard.pages.remove(&page_id) {
+            if let Some(mut entry) = shard.pages.remove(&page_id) {
+                shard.detach_clean(&mut entry);
                 self.removed(&entry);
                 self.shard_hits[sidx].0.fetch_add(1, Ordering::Relaxed);
                 return match Arc::try_unwrap(entry.page) {
@@ -576,11 +869,19 @@ impl PageCache {
         let arc = Arc::new(page);
         let mut shard = self.shard(page_id).write();
         if let Some(existing) = shard.pages.get_mut(&page_id) {
-            if !existing.dirty {
-                self.count(-1, 1);
-            }
+            let was_clean = !existing.dirty;
+            let prev_queue = existing.queue;
             existing.page = arc;
             existing.dirty = true;
+            existing.queue = Queue::None;
+            if was_clean {
+                match prev_queue {
+                    Queue::Small => shard.small_live -= 1,
+                    Queue::Main => shard.main_live -= 1,
+                    Queue::None => {}
+                }
+                self.count(-1, 1);
+            }
             return;
         }
         self.count(0, 1);
@@ -588,7 +889,10 @@ impl PageCache {
             page_id,
             CachedPage {
                 page: arc,
+                stamp: 0,
                 dirty: true,
+                freq: AtomicU8::new(0),
+                queue: Queue::None,
             },
         );
         drop(shard);
@@ -597,7 +901,8 @@ impl PageCache {
 
     pub fn remove(&self, page_id: PageId) {
         let mut shard = self.shard(page_id).write();
-        if let Some(entry) = shard.pages.remove(&page_id) {
+        if let Some(mut entry) = shard.pages.remove(&page_id) {
+            shard.detach_clean(&mut entry);
             self.removed(&entry);
         }
     }
@@ -634,13 +939,23 @@ impl PageCache {
 
         for (id, page) in &dirty {
             let mut shard = self.shard(*id).write();
-            if let Some(entry) = shard.pages.get_mut(id)
+            let promote = if let Some(entry) = shard.pages.get_mut(id)
                 && entry.dirty
                 && Arc::ptr_eq(&entry.page, page)
             {
                 entry.dirty = false;
                 self.count(1, -1);
-                shard.queue_for_eviction(*id);
+                Some(entry.freq.swap(0, Ordering::Relaxed) > 0)
+            } else {
+                None
+            };
+            if let Some(was_hot) = promote {
+                let target = if was_hot || shard.ghost.contains(*id) {
+                    Queue::Main
+                } else {
+                    Queue::Small
+                };
+                shard.enqueue_clean(*id, target);
             }
         }
         self.budget.make_room();
@@ -675,14 +990,34 @@ pub(crate) mod tests {
             let (mut clean, mut dirty) = (0, 0);
             for shard in cache.shards.iter() {
                 let shard = shard.0.read();
+                let (mut small_live, mut main_live) = (0, 0);
                 for (pid, entry) in &shard.pages {
                     if entry.dirty {
                         dirty += 1;
+                        assert_eq!(entry.queue, Queue::None, "dirty page {pid} in queue");
                     } else {
                         clean += 1;
-                        assert!(shard.evict_queue.contains(pid), "page {pid} stays forever");
+                        match entry.queue {
+                            Queue::Small => {
+                                small_live += 1;
+                                assert!(
+                                    shard.small.contains(&(*pid, entry.stamp)),
+                                    "small page {pid} stays forever"
+                                );
+                            }
+                            Queue::Main => {
+                                main_live += 1;
+                                assert!(
+                                    shard.main.contains(&(*pid, entry.stamp)),
+                                    "main page {pid} stays forever"
+                                );
+                            }
+                            Queue::None => panic!("clean page {pid} not in any queue"),
+                        }
                     }
                 }
+                assert_eq!(shard.small_live, small_live);
+                assert_eq!(shard.main_live, main_live);
             }
             assert_eq!(cache.clean.load(Ordering::Relaxed), clean);
             assert_eq!(cache.dirty_count(), dirty);
@@ -859,7 +1194,10 @@ pub(crate) mod tests {
             }
             cache.flush_dirty(&io).unwrap();
         }
-        let queued = |s: &PaddedShard| s.0.read().evict_queue.len();
+        let queued = |s: &PaddedShard| {
+            let shard = s.0.read();
+            shard.small.len() + shard.main.len()
+        };
         let queued: usize = cache.shards.iter().map(queued).sum();
         assert!(queued <= 2 * 6_400, "{queued} entries for 1,000 pages");
 
@@ -869,5 +1207,144 @@ pub(crate) mod tests {
             shard.evict(usize::MAX);
             assert!(shard.pages.is_empty());
         }
+    }
+
+    #[test]
+    fn s3fifo_protects_hot_working_set_from_sequential_scan() {
+        let io = disk(10_000);
+        // 2048-page cache: ~32 pages/shard, ~29 Main / ~3 Small per shard.
+        let budget = CacheBudget::new(2_048);
+        let cache = PageCache::new(budget.clone());
+
+        // Warm a 1,200-page hot OLTP working set (~58% of budget) so pages get promoted to Main
+        // with saturated frequency counters.
+        let hot = 0..1_200u64;
+        for _ in 0..4 {
+            for pid in hot.clone() {
+                cache.get(&io, pid).unwrap();
+            }
+        }
+        // Trigger Small -> Main promotion by reading a small cold wave, then re-touch hot pages.
+        for pid in 1_200..2_400u64 {
+            cache.get(&io, pid).unwrap();
+        }
+        for _ in 0..3 {
+            for pid in hot.clone() {
+                cache.get(&io, pid).unwrap();
+            }
+        }
+        check_counts(&budget, &[&cache]);
+
+        // Now run a sequential scan 3x larger than the entire cache.
+        for pid in 2_400..9_000u64 {
+            cache.get(&io, pid).unwrap();
+        }
+        check_counts(&budget, &[&cache]);
+
+        // Re-read the hot working set: under plain FIFO this would be 0% hits; S3-FIFO keeps the
+        // hot Main working set almost completely intact!
+        let (hits_before, misses_before, _) = cache.stats();
+        for pid in hot.clone() {
+            cache.get(&io, pid).unwrap();
+        }
+        let (hits_after, misses_after, _) = cache.stats();
+        let hot_hits = hits_after - hits_before;
+        let hot_misses = misses_after - misses_before;
+        assert!(
+            hot_hits >= 1_050,
+            "S3-FIFO should preserve hot working set during scan: hits={hot_hits}, misses={hot_misses}"
+        );
+    }
+
+    #[test]
+    fn s3fifo_get_no_promote_keeps_main_working_set_intact_across_repeated_scans() {
+        let io = disk(8_000);
+        let budget = CacheBudget::new(2_048);
+        let cache = PageCache::new(budget.clone());
+
+        // Establish a 1,200-page hot OLTP working set in Main.
+        let hot = 0..1_200u64;
+        for _ in 0..3 {
+            for pid in hot.clone() {
+                cache.get(&io, pid).unwrap();
+            }
+        }
+        for pid in 1_200..2_200u64 {
+            cache.get_no_promote(&io, pid).unwrap();
+        }
+        for _ in 0..3 {
+            for pid in hot.clone() {
+                cache.get(&io, pid).unwrap();
+            }
+        }
+
+        // Repeat a bulk scan/diff pass 4 times using `get_no_promote` (`Hit::Once`): because
+        // `Hit::Once` neither increments frequency nor promotes via ghost, even repeated scans
+        // must not evict the hot Main working set.
+        for _ in 0..4 {
+            for pid in 2_200..6_000u64 {
+                cache.get_no_promote(&io, pid).unwrap();
+            }
+        }
+        check_counts(&budget, &[&cache]);
+
+        let (hits_before, misses_before, _) = cache.stats();
+        for pid in hot.clone() {
+            cache.get(&io, pid).unwrap();
+        }
+        let (hits_after, misses_after, _) = cache.stats();
+        let hot_hits = hits_after - hits_before;
+        let hot_misses = misses_after - misses_before;
+        assert!(
+            hot_hits >= 1_100,
+            "repeated get_no_promote scans evicted hot pages: hits={hot_hits}, misses={hot_misses}"
+        );
+    }
+
+    #[test]
+    fn s3fifo_ghost_filter_readmits_recently_evicted_pages_and_rotates() {
+        let mut ghost = GhostFilter::default();
+        for pid in 1..=16u64 {
+            ghost.insert(pid, 16);
+        }
+        for pid in 1..=16u64 {
+            assert!(ghost.contains(pid), "missing recent ghost pid {pid}");
+        }
+        // Rotate once: previous generation still remembers 1..=16.
+        for pid in 100..116u64 {
+            ghost.insert(pid, 16);
+        }
+        for pid in 1..=16u64 {
+            assert!(ghost.contains(pid), "prev gen lost pid {pid}");
+        }
+        // Rotate a second time: 1..=16 is aged out (except rare Bloom false positives).
+        for pid in 200..220u64 {
+            ghost.insert(pid, 16);
+        }
+        let false_positives = (1..=16u64).filter(|&pid| ghost.contains(pid)).count();
+        assert!(
+            false_positives <= 2,
+            "rotated ghost filter kept too many old entries: {false_positives}/16"
+        );
+
+        // End-to-end ghost re-admission into Main on a single shard.
+        let mut shard = CacheShard::default();
+        let page = Arc::new(Page::new(PageKind::Leaf, 1));
+        for pid in 1..=20u64 {
+            shard.insert_clean(pid, Arc::clone(&page), Hit::Normal);
+        }
+        // Evict pid 1 from Small (freq=0) -> recorded in ghost.
+        assert_eq!(shard.evict(1), 1);
+        assert!(!shard.pages.contains_key(&1));
+        assert!(shard.ghost.contains(1));
+        // Re-inserting pid 1 with Hit::Normal admits it directly to Main!
+        shard.insert_clean(1, Arc::clone(&page), Hit::Normal);
+        assert_eq!(shard.pages[&1].queue, Queue::Main);
+        // Re-inserting a ghost pid with Hit::Once keeps it in Small!
+        assert_eq!(shard.evict(1), 1);
+        assert!(!shard.pages.contains_key(&2));
+        assert!(shard.ghost.contains(2));
+        shard.insert_clean(2, Arc::clone(&page), Hit::Once);
+        assert_eq!(shard.pages[&2].queue, Queue::Small);
     }
 }

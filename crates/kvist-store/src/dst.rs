@@ -14,7 +14,7 @@ use rand::{Rng, SeedableRng};
 
 use crate::btree::DiffEntry;
 use crate::dag::MergeStrategy;
-use crate::io::{Clock, SimClock, SimIo};
+use crate::io::{Clock, SimClock, SimFaultConfig, SimFaultStats, SimIo};
 use crate::store::{KvistStore, OnlineCheckpoint, StoreConfig, WriteBatch};
 
 /// Short enough that every vacuum drops something.
@@ -417,4 +417,307 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
     }
 
     report
+}
+
+/// Focused fsyncgate DST report summarizing injected disk faults and clean recoveries.
+#[derive(Debug, Clone)]
+pub struct FsyncgateDstReport {
+    pub seed: u64,
+    pub rounds: usize,
+    pub acked_commits: usize,
+    pub data_faults: SimFaultStats,
+    pub wal_faults: SimFaultStats,
+    pub wal_sync_data_calls: u64,
+}
+
+/// Deterministic simulation proving `Flusher`, `Writeback`, and checkpoint recovery survive Linux
+/// fsyncgate (`sync_drop`), `short_write`, and `EIO`/`EROFS` faults without silent data loss.
+pub fn run_fsyncgate_dst(seed: u64, rounds: usize) -> FsyncgateDstReport {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let data_io = Arc::new(SimIo::new());
+    let wal_io = Arc::new(SimIo::new());
+    let clock = Arc::new(SimClock::new(1_700_000_000_000));
+
+    let config = StoreConfig {
+        cache_pages: Some(32), // Small cache triggers frequent Writeback flushes!
+        sync_wal_on_commit: true,
+        auto_checkpoint_wal_bytes: 16 * 1024,
+        background_checkpoints: false,
+        history_retention: Some(HISTORY_RETENTION),
+        online_checkpoint: OnlineCheckpoint::EARLY,
+    };
+
+    // Linear history of states that have been applied to the in-memory DAG during the current
+    // open session; `acked_idx` is the highest index whose commit returned `Ok`.
+    let mut durable_state: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut total_acked = 0usize;
+
+    for round in 0..rounds {
+        data_io.set_faults(None);
+        wal_io.set_faults(None);
+
+        let store = KvistStore::open_with_io(
+            data_io.clone(),
+            wal_io.clone(),
+            clock.clone(),
+            config.clone(),
+        )
+        .unwrap_or_else(|e| panic!("seed={seed} round={round}: open failed: {e}"));
+
+        // Verify the opened state matches what we verified at the end of the prior round.
+        let opened: BTreeMap<Vec<u8>, Vec<u8>> = store
+            .read_branch("main")
+            .unwrap()
+            .range(None, None)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            opened, durable_state,
+            "seed={seed} round={round}: open state"
+        );
+
+        let mut possible_states = vec![durable_state.clone()];
+        let mut acked_idx = 0usize;
+
+        // Alternate fault focus across rounds so WAL Flusher, data Writeback, and checkpoints all
+        // experience `sync_drop`, `short_write`, `EIO`, and `EROFS`.
+        let wal_cfg = SimFaultConfig {
+            seed: seed.wrapping_mul(31).wrapping_add(round as u64 * 2 + 1),
+            sync_drop_prob: if round % 3 != 1 { 0.06 } else { 0.02 },
+            short_write_prob: 0.03,
+            eio_prob: 0.015,
+            erofs_prob: 0.015,
+        };
+        let data_cfg = SimFaultConfig {
+            seed: seed.wrapping_mul(31).wrapping_add(round as u64 * 2 + 2),
+            sync_drop_prob: if round % 3 != 0 { 0.07 } else { 0.02 },
+            short_write_prob: 0.025,
+            eio_prob: 0.01,
+            erofs_prob: 0.01,
+        };
+        wal_io.set_faults(Some(wal_cfg));
+        data_io.set_faults(Some(data_cfg));
+
+        for step in 0..50 {
+            clock.advance(rng.random_range(1..25));
+            let prev_head = store.branch_head("main").unwrap();
+            let mut next_state = possible_states.last().unwrap().clone();
+            let mut wb = WriteBatch::new("main");
+            let batch_len = rng.random_range(1..=10);
+            for _ in 0..batch_len {
+                let k = format!("k/{:03}", rng.random_range(0..80)).into_bytes();
+                if rng.random_bool(0.8) {
+                    let vlen = if rng.random_bool(0.15) {
+                        rng.random_range(1_000..5_000)
+                    } else {
+                        rng.random_range(32..256)
+                    };
+                    let mut v = vec![0u8; vlen];
+                    rng.fill(&mut v[..]);
+                    wb.put(k.clone(), v.clone());
+                    next_state.insert(k, v);
+                } else {
+                    wb.delete(k.clone());
+                    next_state.remove(&k);
+                }
+            }
+
+            let committed = store.commit(wb);
+            // If the store was NOT poisoned before apply, the write may be visible in memory
+            // (and queued in Flusher's retry buffer) even when WAL sync failed.
+            match committed {
+                Ok(_) => {
+                    possible_states.push(next_state);
+                    acked_idx = possible_states.len() - 1;
+                    total_acked += 1;
+                }
+                Err(crate::error::StoreError::Poisoned(_)) => {
+                    // Refused before applying: nothing changed; end this faulty round and recover.
+                    break;
+                }
+                Err(_) => {
+                    // May have applied to memory and failed in WAL sync or auto-checkpoint:
+                    // check in-memory branch head (never hits faulty data_io).
+                    if store.branch_head("main").unwrap() != prev_head {
+                        possible_states.push(next_state);
+                    }
+                }
+            }
+
+            if step % 9 == 0 {
+                if store.checkpoint().is_ok() {
+                    acked_idx = possible_states.len() - 1;
+                }
+            } else if step % 7 == 0 && store.wait_durable().is_ok() {
+                acked_idx = possible_states.len() - 1;
+            }
+        }
+
+        // Disable fault injection before power-cut simulation + clean recovery.
+        data_io.set_faults(None);
+        wal_io.set_faults(None);
+        drop(store);
+        data_io.simulate_crash(&mut rng);
+        wal_io.simulate_crash(&mut rng);
+
+        let recovered_store = KvistStore::open_with_io(
+            data_io.clone(),
+            wal_io.clone(),
+            clock.clone(),
+            config.clone(),
+        )
+        .unwrap_or_else(|e| panic!("seed={seed} round={round}: recovery failed: {e}"));
+        audit(
+            &recovered_store,
+            &format!("seed={seed} round={round}: post-fsyncgate"),
+        );
+
+        let recovered: BTreeMap<Vec<u8>, Vec<u8>> = recovered_store
+            .read_branch("main")
+            .unwrap()
+            .range(None, None)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let matched = possible_states
+            .iter()
+            .enumerate()
+            .skip(acked_idx)
+            .find(|(_, st)| **st == recovered)
+            .map(|(idx, _)| idx);
+        assert!(
+            matched.is_some(),
+            "seed={seed} round={round}: recovered state did not match any state >= acked_idx ({acked_idx} of {} states)",
+            possible_states.len()
+        );
+        durable_state = recovered;
+    }
+
+    FsyncgateDstReport {
+        seed,
+        rounds,
+        acked_commits: total_acked,
+        data_faults: data_io.fault_stats(),
+        wal_faults: wal_io.fault_stats(),
+        wal_sync_data_calls: wal_io.sync_data_count(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::StorageIo;
+
+    #[test]
+    fn sim_io_sync_drop_drops_dirty_pages_so_naive_second_sync_lies() {
+        let io = SimIo::new();
+        io.write_at(0, b"initial").unwrap();
+        io.sync().unwrap();
+
+        io.set_faults(Some(SimFaultConfig {
+            seed: 42,
+            sync_drop_prob: 1.0,
+            ..SimFaultConfig::default()
+        }));
+        io.write_at(0, b"updated").unwrap();
+        assert!(io.sync().is_err(), "first sync must fail with sync_drop");
+
+        // Disable faults and issue a naive second sync without re-writing: Linux fsyncgate!
+        io.set_faults(None);
+        io.sync().unwrap();
+        let mut buf = [0u8; 7];
+        io.read_at(0, &mut buf).unwrap();
+        assert_eq!(
+            &buf, b"initial",
+            "sync_drop must have discarded unpersisted writes"
+        );
+    }
+
+    #[test]
+    fn fsyncgate_dst_survives_sync_drop_short_write_eio_and_erofs() {
+        let mut data_sync_drops = 0u64;
+        let mut wal_sync_drops = 0u64;
+        let mut short_writes = 0u64;
+        let mut eio_errors = 0u64;
+        let mut erofs_errors = 0u64;
+        let mut sync_data_calls = 0u64;
+        let mut acked = 0usize;
+
+        for seed in 1..=6u64 {
+            let report = run_fsyncgate_dst(seed, 6);
+            acked += report.acked_commits;
+            data_sync_drops += report.data_faults.sync_drops;
+            wal_sync_drops += report.wal_faults.sync_drops;
+            short_writes += report.data_faults.short_writes + report.wal_faults.short_writes;
+            eio_errors += report.data_faults.eio_errors + report.wal_faults.eio_errors;
+            erofs_errors += report.data_faults.erofs_errors + report.wal_faults.erofs_errors;
+            sync_data_calls += report.wal_sync_data_calls;
+        }
+
+        assert!(acked > 100, "too few acked commits: {acked}");
+        assert!(data_sync_drops > 0, "data sync_drop never fired");
+        assert!(wal_sync_drops > 0, "wal sync_drop never fired");
+        assert!(short_writes > 0, "short_write never fired");
+        assert!(eio_errors > 0, "EIO never fired");
+        assert!(erofs_errors > 0, "EROFS never fired");
+        assert!(
+            sync_data_calls > 0,
+            "Flusher never used sync_data on preallocated WAL"
+        );
+    }
+
+    #[test]
+    fn flusher_uses_full_sync_after_sync_drop_before_resuming_sync_data() {
+        let data_io = Arc::new(SimIo::new());
+        let wal_io = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(1_000));
+        let store = KvistStore::open_with_io(
+            data_io.clone(),
+            wal_io.clone(),
+            clock.clone(),
+            StoreConfig {
+                sync_wal_on_commit: true,
+                auto_checkpoint_wal_bytes: 0,
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+
+        // Force sync_drop on the very first WAL flush after open/checkpoint.
+        wal_io.set_faults(Some(SimFaultConfig {
+            seed: 7,
+            sync_drop_prob: 1.0,
+            ..SimFaultConfig::default()
+        }));
+        assert!(store.put("main", "k1", "v1").is_err());
+        assert_eq!(wal_io.fault_stats().sync_drops, 1);
+
+        // Clear faults and retry via wait_durable: retry must use full `sync()` (not `sync_data`),
+        // because `allocated` and `synced_allocated` were both reset on error.
+        wal_io.set_faults(None);
+        let sync_data_before = wal_io.sync_data_count();
+        store.wait_durable().unwrap();
+        assert_eq!(
+            wal_io.sync_data_count(),
+            sync_data_before,
+            "retry after sync_drop must use full sync(), not sync_data()"
+        );
+
+        // Next commit inside the now-durable preallocated WAL extent should use `sync_data()`.
+        store.put("main", "k2", "v2").unwrap();
+        assert!(
+            wal_io.sync_data_count() > sync_data_before,
+            "subsequent preallocated WAL commit should use sync_data()"
+        );
+
+        // Crash and recover: both k1 (rewritten after sync_drop) and k2 must survive!
+        drop(store);
+        data_io.drop_unsynced();
+        wal_io.drop_unsynced();
+        let reopened =
+            KvistStore::open_with_io(data_io, wal_io, clock, StoreConfig::default()).unwrap();
+        assert_eq!(reopened.get("main", b"k1").unwrap().unwrap(), b"v1");
+        assert_eq!(reopened.get("main", b"k2").unwrap().unwrap(), b"v2");
+    }
 }

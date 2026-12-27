@@ -35,10 +35,13 @@ pub use btree::{
     BTreeCursor, DiffEntry, DiffRange, DiffStats, DiffValue, Difference, MergeConflict, Shorten,
     ValueReader,
 };
-pub use cache::share_part_of_memory;
+pub use cache::{Hit, share_part_of_memory};
 pub use dag::{BranchInfo, CatalogVersion, CommitId, CommitNode, MergeStrategy, SnapshotInfo};
 pub use error::{Result, StoreError};
-pub use io::{Clock, DirLock, OsFileIo, SimClock, SimIo, StorageIo, SystemClock};
+pub use io::{
+    Clock, DirLock, OsFileIo, SimClock, SimFaultConfig, SimFaultStats, SimIo, StorageIo,
+    SystemClock,
+};
 pub use locks::{AdvisoryKey, LOCK_POLL, RowLockFuture, RowLockGuard};
 pub use page::{PAGE_SIZE, PageId};
 pub use reactive::{CommitEvent, KeyRange, ReactiveRegistry, ReadSet, RegisterSummary};
