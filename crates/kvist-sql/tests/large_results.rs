@@ -1275,6 +1275,8 @@ fn statements_that_cannot_run_in_parts() {
         "SELECT * FROM t WHERE v < extract(epoch FROM now())",
         "SELECT id AS x, v FROM t ORDER BY 1, t.v DESC, x",
         "SELECT v * 2 + 1, lower(v::text) || 'x', CASE WHEN v IN (1, 2) THEN now() END FROM t",
+        "SELECT * FROM t a JOIN t b ON a.id = b.id LEFT JOIN t c ON c.v = b.v",
+        "SELECT a.id FROM t a, t b WHERE a.id = b.v ORDER BY a.id",
     ] {
         assert!(can(&s, sql), "{sql}");
     }
@@ -1327,8 +1329,16 @@ fn statements_that_cannot_run_in_parts() {
         "SELECT generate_series(1, v) FROM t",
         "SELECT * FROM t UNION ALL SELECT * FROM t",
         "WITH x AS (SELECT 1) SELECT * FROM t",
-        "SELECT * FROM t a JOIN t b ON a.id = b.id",
-        "SELECT * FROM t a, t b",
+        "SELECT * FROM t a RIGHT JOIN t b ON a.id = b.id",
+        "SELECT * FROM t a FULL JOIN t b ON a.id = b.id",
+        "SELECT * FROM t a JOIN t b USING (id)",
+        "SELECT * FROM t a JOIN t b ON a.id = b.id AND f(a.v) > 0",
+        "SELECT * FROM t a JOIN t b ON a.id = (SELECT max(id) FROM t)",
+        "SELECT * FROM t a JOIN (SELECT * FROM t) b ON a.id = b.id",
+        "SELECT * FROM t a, LATERAL (SELECT * FROM t WHERE id = a.v) b",
+        "SELECT * FROM t a, generate_series(1, a.v) b",
+        "SELECT max(a.v) FROM t a JOIN t b ON a.id = b.id",
+        "SELECT * FROM t a JOIN t b ON a.id = b.id FOR UPDATE",
         "SELECT * FROM (SELECT * FROM t) x",
         "SELECT * FROM generate_series(1, 3)",
         "VALUES (1)",
@@ -1343,6 +1353,7 @@ fn statements_that_cannot_run_in_parts() {
         "SET kvist.track_reads = off; BEGIN ISOLATION LEVEL SERIALIZABLE",
     );
     assert!(!can(&s, "SELECT * FROM t"));
+    assert!(!can(&s, "SELECT * FROM t a JOIN t b ON a.id = b.id"));
 }
 
 /// Only parts of a large table match. Several threads look for them, unless they are many.

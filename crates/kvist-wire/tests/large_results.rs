@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use kvist_sql::PART_BYTES;
+use kvist_sql::{JOIN_MEMORY, PART_BYTES};
 use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
 use kvist_wire::telemetry::{BranchTelemetry, SessionState, StatementInfo};
 use kvist_wire::{PgWireServer, PinnedBranchResolver};
@@ -720,6 +720,86 @@ async fn a_client_that_leaves_ends_its_statement() {
     }
     msgs.extend(c.until(b"Z").await);
     assert_eq!((tag(&msgs), code(&msgs)), ("SELECT 20000".into(), None));
+}
+
+const JOIN: &str = "SELECT t.id, t.v, u.name FROM t JOIN u ON u.id = t.k";
+
+/// 40 MB of a join, with a hash table of 1,000 rows.
+async fn start_join() -> (Server, Raw) {
+    let (srv, mut c) = start_large().await;
+    c.run(
+        "ALTER TABLE t ADD COLUMN k INT; UPDATE t SET k = id % 1000;
+         CREATE TABLE u (id INT PRIMARY KEY, name TEXT);
+         INSERT INTO u SELECT i, 'user ' || i FROM generate_series(0, 999) i",
+    )
+    .await;
+    (srv, c)
+}
+
+async fn wait_until_free(what: &str) {
+    let since = Instant::now();
+    while JOIN_MEMORY.used.load(Relaxed) > 0 {
+        assert!(since.elapsed() < Duration::from_secs(20), "{what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hash_tables_of_a_join_are_freed() {
+    let _alone = alone(DEFAULT).await;
+    let (srv, mut c) = start_join().await;
+    let is_held = || JOIN_MEMORY.used.load(Relaxed) > 50_000;
+
+    let copy = format!("COPY ({JOIN}) TO STDOUT");
+    for sql in [JOIN, &copy] {
+        stall(&mut c, sql).await;
+        assert!(is_held(), "{sql}");
+        c.cancel(&srv).await;
+        assert_eq!(code(&c.until(b"Z").await).as_deref(), Some("57014"));
+        wait_until_free("after a cancel").await;
+    }
+    let msgs = c.ask(Batch::query(&copy)).await;
+    assert_eq!((tag(&msgs), code(&msgs)), ("COPY 20000".into(), None));
+    wait_until_free("after a copy").await;
+
+    let begin = || Batch::default().parse(JOIN).bind("a", 0).execute("a", 5);
+    let close = Batch::default().add(b'C', b"Pa\0").sync();
+    for (what, end) in [
+        ("after Close", close),
+        ("after ROLLBACK", Batch::query("ROLLBACK")),
+        ("after an error", Batch::query("SELECT 1 / 0")),
+    ] {
+        c.run("BEGIN").await;
+        assert_eq!(rows(&c.ask(begin().sync()).await), 5);
+        assert!(is_held(), "{what}");
+        c.ask(end).await;
+        // A failed transaction keeps its portals until it ends.
+        if what != "after an error" {
+            wait_until_free(what).await;
+        }
+        c.run("ROLLBACK").await;
+        wait_until_free(what).await;
+    }
+
+    // The last row, and an error between the rows.
+    assert_eq!(rows(&c.ask(Batch::query(JOIN)).await), 20_000);
+    wait_until_free("after the last row").await;
+    let fails = JOIN.replace("t.id, ", "10 / (t.id - 19000), ");
+    c.run("BEGIN").await;
+    let msgs = c.ask(Batch::query(&fails)).await;
+    assert_eq!(code(&msgs).as_deref(), Some("22012"));
+    assert!(rows(&msgs) > 10_000, "{}", rows(&msgs));
+    // The transaction has failed.
+    assert_eq!(msgs.last().unwrap().1, b"E");
+    let msgs = c.ask(Batch::query("SELECT 1")).await;
+    assert_eq!(code(&msgs).as_deref(), Some("25P02"));
+    wait_until_free("after an error between the rows").await;
+    c.run("ROLLBACK").await;
+
+    stall(&mut c, JOIN).await;
+    assert!(is_held());
+    drop(c);
+    wait_until_free("after the client left").await;
 }
 
 /// None of these may wait for a client that reads nothing.

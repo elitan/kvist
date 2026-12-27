@@ -120,6 +120,7 @@ mod shown_types;
 mod sliding;
 mod srf;
 mod stream;
+mod stream_join;
 mod subquery;
 mod table_locks;
 mod topk;
@@ -174,6 +175,7 @@ pub(crate) use srf::{builtin_srf_columns, is_builtin_srf};
 use stream::Offer;
 pub(crate) use stream::only_needs_row;
 pub use stream::{PART_BYTES, RowStream, is_pure_stream_function};
+pub use stream_join::JOIN_MEMORY;
 use subquery::{IndexUse, OuterReads, Subquery};
 pub(crate) use topk::MAX_TOPK_CAP;
 pub(crate) use trigger_ddl::definition as trigger_definition;
@@ -5606,6 +5608,14 @@ impl Session {
             if let Some(changed) = self.with_in_place(query, params, &ctes)? {
                 return self.exec_changed(query, &changed, params, &ctes);
             }
+        }
+        if let Some(offer) = offer
+            && let Some((first, rest)) = self.start_join_stream(query, params)?
+        {
+            if rest.is_some_and(|rest| offer.rest_of_join.set(rest).is_err()) {
+                return Err(SqlError::internal("two joins got the same offer"));
+            }
+            return Ok(first);
         }
         self.run_with_ctes(&query.with, query.recursive, params, |s, ctes| {
             s.exec_query_body(query, params, ctes, offer)

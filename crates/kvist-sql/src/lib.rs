@@ -65,8 +65,8 @@ pub use diff::{
 };
 pub use error::{ErrorFields, SqlError, SqlResult};
 pub use executor::{
-    ChannelAction, CompiledFor, CopyIn, CopyOut, PART_BYTES, PkUpdate, QueryResult, RowLockWait,
-    RowStream, Session,
+    ChannelAction, CompiledFor, CopyIn, CopyOut, JOIN_MEMORY, PART_BYTES, PkUpdate, QueryResult,
+    RowLockWait, RowStream, Session,
 };
 pub use interrupt::{ClientWait, Interrupt, SESSION_TERMINATED};
 pub use interval::PgInterval;

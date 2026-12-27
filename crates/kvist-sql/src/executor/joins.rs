@@ -170,7 +170,9 @@ impl Joined {
 ///
 /// The key of a single column is not in a list, which would take an allocation for each row. All
 /// keys of an index have the same columns, so an array can't be mistaken for several of them.
-fn row_key<'v>(values: impl Iterator<Item = (&'v Value, &'v JoinKeys)>) -> Option<HashableValue> {
+pub(super) fn row_key<'v>(
+    values: impl Iterator<Item = (&'v Value, &'v JoinKeys)>,
+) -> Option<HashableValue> {
     let mut keys = values.map(|(v, keys)| (!v.is_null()).then(|| keys.key(v)));
     let first = keys.next()??;
     let Some(second) = keys.next() else {
