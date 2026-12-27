@@ -84,6 +84,10 @@ const JOINS: &[(&str, &[&str])] = &[
     ("JOIN u ON u.id = o.u_id", &["u.n = 2", "u.n < o.org"]),
     ("JOIN u ON u.n = o.org", &["u.name > 'user 3'"]),
     ("LEFT JOIN u ON u.n = o.org AND u.id < o.id", &["u.id < 9"]),
+    ("JOIN u ON u.id = o.u_id AND u.n < o.org", &["u.n = 1"]),
+    ("JOIN u ON u.id = o.u_id + 1", &["u.n = 2", "u.n < o.org"]),
+    ("JOIN u ON u.id + 1 = o.u_id AND u.n < o.org", &["u.n = 1"]),
+    ("LEFT JOIN u ON u.id = abs(o.u_id - 9)", &["u.n = 2"]),
     ("LEFT JOIN t ON t.o_id = o.id", &["t.tag = 9"]),
     ("JOIN t ON t.o_id = o.id", &["t.tag = 9", "t.tag = 3"]),
     (
