@@ -11,8 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: recovery2, sha: b379d4a9338be68a84949f9784ba43e38ebc129f, with: "" }
-          - { name: settings2, sha: 6fd294ab34554d3243adb6dcba6cda2e134c7a41, with: "" }
+          - { name: main-328, sha: 33df05b582e648c72836bffa1ded7e283b2c5677, with: "" }
+          - { name: pr329, sha: 5ca8b66d386a403093bd3350877184d116301f21, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
