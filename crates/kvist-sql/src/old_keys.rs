@@ -92,6 +92,19 @@ pub(crate) fn odd_entries(view: &dyn KvView, before: &[u8], tag: u8) -> SqlResul
     read(view, odd_ranges(before, tag))
 }
 
+/// Is there an entry in the [`odd_ranges`]?
+pub(crate) fn has_odd_keys(view: &dyn KvView, before: &[u8], tag: u8) -> SqlResult<bool> {
+    for (from, to) in odd_ranges(before, tag) {
+        if !view
+            .kv_range_limit(Some(&from), Some(&to), Some(1))?
+            .is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn read(view: &dyn KvView, ranges: Vec<KeyRange>) -> SqlResult<Vec<Entry>> {
     let mut found = Vec::new();
     for (from, to) in ranges {

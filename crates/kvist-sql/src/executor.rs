@@ -27,7 +27,7 @@ use crate::eval::{OuterRow, RowEnv, WasRead, count_volatile_call, eval_expr, pin
 use crate::foreign_keys::{ParentChange, check_references};
 use crate::interrupt::{ClientWait, Interrupt, Locker, parse_duration_ms};
 use crate::key_filter::{KeyFilter, KeyProbe};
-use crate::key_lookup::{FEW_LOOKUPS, FEW_PENDING_WRITES, rough_size};
+use crate::key_lookup::{FEW_LOOKUPS, FEW_PENDING_WRITES, estimate_cost, rough_size};
 use crate::multimodal::{
     HnswSearch, VectorMetric, add_fts_changes, fts_bm25_search, fts_delete_doc, fts_docs_of_totals,
     fts_index_prefix, fts_insert_doc, gin_delete_doc, gin_delete_lexemes, gin_entry_row_key,
@@ -36,11 +36,13 @@ use crate::multimodal::{
     trigram_keys,
 };
 use crate::numeric::PgNumeric;
-use crate::old_keys::{OddKeys, is_other_type, may_be_left_over, odd_entries, odd_keys};
+use crate::old_keys::{
+    OddKeys, has_odd_keys, is_other_type, may_be_left_over, odd_entries, odd_keys,
+};
 use crate::parser::{VARIADIC_ARG, argument_value, base_name, call, parse_sql};
 use crate::planner::{
     BoundExpr, ExplainTables, Planning, ScanPlan, extract_col_for_scan, format_explain_query,
-    gives_text_vector, plan_table_scan, same_index_expr,
+    gives_text_vector, plan_primary_key_range, plan_table_scan, same_index_expr,
 };
 use crate::plpgsql::{Budget, TriggerEvent};
 use crate::trgm;
@@ -119,8 +121,8 @@ pub(crate) use ordered::plan_ordered_scan;
 pub(crate) use select::explain_hints;
 use select::{
     Grouping, JoinLimit, OutputPlan, SortKey, check_unambiguous, collect_aggregates, collect_srfs,
-    collect_windows, contains_srf, merge_using_columns, placeholder, resolve_group_by,
-    rewrite_aggregates, rewrite_srfs, rewrite_windows, scan_limit, star_columns,
+    collect_windows, contains_srf, has_aggregates, merge_using_columns, placeholder,
+    resolve_group_by, rewrite_aggregates, rewrite_srfs, rewrite_windows, scan_limit, star_columns,
 };
 pub(crate) use select::{
     contains_aggregate, contains_window, for_each_child, for_each_child_mut, is_aggregate_call,
@@ -670,12 +672,12 @@ fn estimate_existing(base: &dyn KvView, keys: &[&[u8]]) -> SqlResult<f64> {
     Ok(found as f64 * (keys.len() as f64 / looked_up as f64))
 }
 
-/// Fold over every row under `prefix` in `base` with the pending writes in `overlay` applied on
-/// top, on several cores. Returns the accumulators in key order. Only rows of `base` are shortened.
+/// Fold over every row from `start` to before `end` in `base` with the pending writes in `overlay`
+/// applied on top, on several cores. Returns the accumulators in key order. Only rows of `base` are shortened.
 fn fold_rows<Acc: Send>(
     base: &ReadSnapshot,
     overlay: &OverlayMap,
-    prefix: &[u8],
+    (start, end): (Option<&[u8]>, Option<&[u8]>),
     shorten: Option<&Shorten<'_>>,
     init: impl Fn() -> Acc + Sync,
     fold: impl Fn(&mut Acc, &[u8]) -> SqlResult<()> + Sync,
@@ -684,12 +686,10 @@ fn fold_rows<Acc: Send>(
         Ok(e) => SqlError::from(e),
         Err(e) => e,
     };
-    let end = next_prefix(prefix);
-    let end = end.as_deref();
-    let mut writes = overlay_range(overlay, Some(prefix), end).peekable();
+    let mut writes = overlay_range(overlay, start, end).peekable();
     if writes.peek().is_none() {
         return base
-            .parallel_for_each_prefix_shortened(prefix, shorten, init, |acc, _k, raw| {
+            .parallel_for_each_in_range((start, end), shorten, init, |acc, _k, raw| {
                 fold(acc, raw).map(|()| true)
             })
             .map_err(scan_error);
@@ -697,8 +697,8 @@ fn fold_rows<Acc: Send>(
 
     // Every worker applies the pending writes from its first to its last key.
     let workers = base
-        .parallel_for_each_prefix_shortened(
-            prefix,
+        .parallel_for_each_in_range(
+            (start, end),
             shorten,
             || (init(), None),
             |(acc, state), k, raw| {
@@ -3358,6 +3358,19 @@ impl Session {
         init: impl Fn() -> Acc + Sync,
         fold: impl Fn(&mut Acc, &[u8]) -> SqlResult<()> + Sync,
     ) -> SqlResult<Vec<Acc>> {
+        let start = row_prefix(table.id);
+        let end = next_prefix(&start);
+        self.fold_key_range((Some(start), end), columns, init, fold)
+    }
+
+    /// [`Self::fold_table`] for the rows with these keys.
+    fn fold_key_range<Acc: Send>(
+        &self,
+        (start, end): EncodedRange,
+        columns: Option<&Columns<'_>>,
+        init: impl Fn() -> Acc + Sync,
+        fold: impl Fn(&mut Acc, &[u8]) -> SqlResult<()> + Sync,
+    ) -> SqlResult<Vec<Acc>> {
         let interrupt = &*self.interrupt;
         let fold = |acc: &mut Acc, raw: &[u8]| {
             interrupt.tick()?;
@@ -3365,17 +3378,18 @@ impl Session {
         };
         let shorten = columns.map(|c| |row: &mut ValueReader<'_>| c.shorten(row));
         let shorten = shorten.as_ref().map(|s| s as &Shorten<'_>);
-        let prefix = self.scope_physical_key(&row_prefix(table.id));
+        let [start, end] = [start, end].map(|k| k.map(|k| self.scope_physical_key(&k)));
+        let range = (start.as_deref(), end.as_deref());
         match &self.tx {
             Some(tx) => {
-                tx.record_range(Some(&prefix), next_prefix(&prefix).as_deref());
+                tx.record_range(range.0, range.1);
                 let before = self.overlay_before();
                 let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                fold_rows(&tx.snapshot, overlay, &prefix, shorten, init, fold)
+                fold_rows(&tx.snapshot, overlay, range, shorten, init, fold)
             }
             None => {
                 let snap = self.statement_snapshot()?.0;
-                fold_rows(&snap, &OverlayMap::new(), &prefix, shorten, init, fold)
+                fold_rows(&snap, &OverlayMap::new(), range, shorten, init, fold)
             }
         }
     }
@@ -5843,15 +5857,19 @@ impl Session {
     /// Zero-copy streaming single-table vectorized aggregation (TPC-H Q1/Q6 & BI fast path!):
     /// Streams 4KB B+Tree leaf pages directly via `for_each_prefix_on`, decodes ONLY referenced
     /// columns (`RowDecoder::decode_into_mask`), filters via `CompiledExpr`, and updates accumulators in-place!
-    #[allow(clippy::type_complexity)]
-    fn try_streaming_single_table_agg(
+    ///
+    /// This only plans it, for [`Self::run_streaming_agg`] and `EXPLAIN`. `None` if the general path
+    /// has to run it.
+    fn plan_streaming_agg<'a>(
         &self,
-        sel: &SelectStmt,
+        sel: &'a SelectStmt,
         params: &[Value],
         ctes: &CteMap,
-    ) -> SqlResult<Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>> {
-        let outer = self.outer();
-        if self.is_tracking_reads()
+    ) -> SqlResult<Option<StreamingAgg<'a>>> {
+        if !self.outer().is_empty()
+            || self.read_all_columns.get()
+            || !has_aggregates(sel)
+            || self.is_tracking_reads()
             || self.needs_ctid.get()
             || sel.distinct
             || sel.having.is_some()
@@ -5893,7 +5911,7 @@ impl Session {
             }
         }
         let TableFactor::Table {
-            schema: None,
+            schema: of_schema,
             name: tbl_name,
             as_of: None,
             alias,
@@ -5901,10 +5919,15 @@ impl Session {
         else {
             return Ok(None);
         };
-        if ctes.contains_key(&tbl_name.to_ascii_lowercase()) {
-            return Ok(None);
-        }
-        let Some(schema) = self.load_table_cached(tbl_name)? else {
+        let table = if of_schema.is_some() {
+            self.plain_table(&sel.from[0], ctes)?
+                .map(|(_, table)| table)
+        } else if ctes.contains_key(&tbl_name.to_ascii_lowercase()) {
+            None
+        } else {
+            self.load_table_cached(tbl_name)?
+        };
+        let Some(schema) = table else {
             return Ok(None);
         };
 
@@ -5915,7 +5938,8 @@ impl Session {
             .map(|c| (Some(qual.clone()), c.name.clone()))
             .collect();
         let col_types: Vec<DataType> = schema.columns.iter().map(|c| c.data_type.clone()).collect();
-        let sel = &*self.resolve_select(sel, &col_bindings, &col_types, ctes)?;
+        let resolved = self.resolve_select(sel, &col_bindings, &col_types, ctes)?;
+        let sel = &*resolved;
 
         // The general path reports errors, and knows about columns that depend on the primary key.
         let Ok(group_by) = resolve_group_by(sel, &col_bindings) else {
@@ -5944,34 +5968,10 @@ impl Session {
         };
         let where_clause = (where_clause.as_deref())
             .map(|c| self.condition_for_indexes((&schema, &qual), c, params));
-        // A few rows are better looked up, which the general path does. In a transaction or at a
-        // pinned commit it also reads from indexes. That records only what was read, so that fewer
-        // serializable transactions conflict.
-        if where_clause.is_some() {
-            let only_scan = self.tx.is_some() || self.is_as_of_pinned();
-            let view = self.base_view()?;
-            let max_lookup_cost = if only_scan {
-                u64::MAX
-            } else {
-                let start = row_prefix(schema.id);
-                let end = next_prefix(&start);
-                let rows = rough_size(&view, Some(&start), end.as_deref(), FEW_PENDING_WRITES)?;
-                (rows / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS)
-            };
-            let planning = Planning {
-                view: &view,
-                env: &RowEnv::empty(params, &self.branch),
-                interrupt: &self.interrupt,
-                max_lookup_cost,
-            };
-            let (alias, filter) = (alias.as_deref(), where_clause.as_deref());
-            let plan = plan_table_scan(&planning, &schema, alias, filter, &[], None)?;
-            if matches!(plan, ScanPlan::KeyLookup(_))
-                || (only_scan && !matches!(plan, ScanPlan::SeqScan { .. }))
-            {
-                return Ok(None);
-            }
-        }
+        let filter = where_clause.as_deref();
+        let Some(source) = self.plan_agg_source(&schema, alias.as_deref(), filter, params)? else {
+            return Ok(None);
+        };
         let where_c = match where_clause.as_deref() {
             Some(wc) => {
                 let Some(c) = compile_expr(wc, &col_bindings, params) else {
@@ -6020,15 +6020,166 @@ impl Session {
             mask.fill(true);
         }
 
-        let empty_env = RowEnv::empty(params, &self.branch);
-        let num_cols = schema.columns.len();
-        let max_col = mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
-        let decoder = RowDecoder::new(&schema);
         #[cfg(test)]
         if let Some(i) = (self.forget_column.as_ref()).and_then(|c| schema.col_index(c)) {
             mask[i] = false;
         }
-        let columns = Columns::new(schema.id, mask.clone());
+        Ok(Some(StreamingAgg {
+            schema,
+            col_bindings,
+            col_types,
+            source,
+            agg_exprs,
+            where_c,
+            group_c,
+            agg_args_c,
+            mask,
+            sel: resolved,
+        }))
+    }
+
+    /// Where to read the rows for aggregates that meet `filter`. `None` if the general path should.
+    fn plan_agg_source(
+        &self,
+        table: &TableSchema,
+        alias: Option<&str>,
+        filter: Option<&Expr>,
+        params: &[Value],
+    ) -> SqlResult<Option<AggSource>> {
+        let start = row_prefix(table.id);
+        let end = next_prefix(&start);
+        let mut rows = (Some(start), end);
+        let mut plan = ScanPlan::SeqScan {
+            table: table.name.clone(),
+            limit_pushdown: None,
+        };
+        let Some(filter) = filter else {
+            return Ok(Some(AggSource::Scan(plan, rows)));
+        };
+        let view = self.base_view()?;
+        let env = RowEnv::empty(params, &self.branch);
+        let planning = |max_lookup_cost| Planning {
+            view: &view,
+            env: &env,
+            interrupt: &self.interrupt,
+            max_lookup_cost,
+        };
+        // In a transaction or at a pinned commit, the general path reads from indexes. That records
+        // only what was read, so that fewer serializable transactions conflict.
+        if self.tx.is_some() || self.is_as_of_pinned() {
+            let plan = plan_table_scan(&planning(u64::MAX), table, alias, Some(filter), &[], None)?;
+            let is_scan = matches!(plan, ScanPlan::SeqScan { .. });
+            return Ok(is_scan.then_some(AggSource::Scan(plan, rows)));
+        }
+        // If a bound is no valid key, reading all rows tells what is wrong, if there are any.
+        if let Some(range) = plan_primary_key_range(table, alias, filter)
+            && let ScanPlan::IndexRangeScan { low, high, .. } = &range
+            && let Ok(keys) = index_range(table, None, low, high, &env)
+            && !has_odd_entries(&view, &keys, ROW_PREFIX_LEN)?
+        {
+            (plan, rows) = (range, keys);
+        }
+        // A few rows are better looked up.
+        let (from, to) = (rows.0.as_deref(), rows.1.as_deref());
+        let size = rough_size(&view, from, to, FEW_PENDING_WRITES)?;
+        let planning = planning((size / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS));
+        let lookup = plan_table_scan(&planning, table, alias, Some(filter), &[], None)?;
+        let is_cheap = || {
+            estimate_cost(&planning, table, &lookup, false)
+                .is_ok_and(|cost| cost <= (size / STREAMED_ROWS_PER_INDEX_ROW).max(FEW_LOOKUPS))
+        };
+        let is_faster = match &lookup {
+            ScanPlan::KeyLookup(_) => true,
+            ScanPlan::PkLookup { .. } | ScanPlan::IndexScan { .. } => is_cheap(),
+            // The estimate does not know how many keys of older versions there are.
+            ScanPlan::IndexRangeScan {
+                index: index @ Some(_),
+                low,
+                high,
+                ..
+            } => {
+                is_cheap()
+                    && !has_odd_entries(
+                        &view,
+                        &index_range(table, index.as_ref(), low, high, &env)?,
+                        INDEX_PREFIX_LEN,
+                    )?
+            }
+            _ => false,
+        };
+        Ok(Some(match is_faster {
+            true => AggSource::Lookup(lookup, filter.clone()),
+            false => AggSource::Scan(plan, rows),
+        }))
+    }
+
+    /// Fold over the rows that `agg` reads, in the order of their keys. `fold` finds each one in
+    /// what `row` returns.
+    fn fold_agg_source<Acc: Send>(
+        &self,
+        agg: &StreamingAgg<'_>,
+        params: &[Value],
+        init: impl Fn() -> Acc + Sync,
+        row: impl Fn(&mut Acc) -> &mut Vec<Value> + Sync,
+        fold: impl Fn(&mut Acc) -> SqlResult<()> + Sync,
+    ) -> SqlResult<Vec<Acc>> {
+        let columns = Columns::new(agg.schema.id, agg.mask.clone());
+        match &agg.source {
+            AggSource::Scan(_, keys) => {
+                let decoder = RowDecoder::new(&agg.schema);
+                let max_col = agg.mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
+                self.fold_key_range(keys.clone(), Some(&columns), init, |acc, raw| {
+                    decoder.decode_into_mask(raw, &agg.mask, max_col, row(acc))?;
+                    fold(acc)
+                })
+            }
+            AggSource::Lookup(plan, filter) => {
+                let view = self.base_view()?;
+                let mut rows = run_table_scan(
+                    plan.clone(),
+                    &RowColumnsView::new(&view, &agg.schema, columns),
+                    &agg.schema,
+                    None,
+                    Some(filter),
+                    &[],
+                    params,
+                    &self.branch,
+                    &self.interrupt,
+                    &mut false,
+                )?;
+                rows.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+                let mut acc = init();
+                for (_, found) in rows {
+                    self.interrupt.tick()?;
+                    *row(&mut acc) = found;
+                    fold(&mut acc)?;
+                }
+                Ok(vec![acc])
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn run_streaming_agg(
+        &self,
+        agg: &StreamingAgg<'_>,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
+        let StreamingAgg {
+            schema,
+            sel,
+            col_bindings,
+            col_types,
+            agg_exprs,
+            where_c,
+            group_c,
+            agg_args_c,
+            ..
+        } = agg;
+        let outer = self.outer();
+        let empty_env = RowEnv::empty(params, &self.branch);
+        let num_cols = schema.columns.len();
 
         if group_c.is_empty() {
             // Parallel Multi-Core Global Aggregation (TPC-H Q6!): lock-free B+Tree subtrees -> register accumulators!
@@ -6037,14 +6188,13 @@ impl Session {
                 .map(|ae| make_agg_state(ae, &empty_env))
                 .collect();
             let where_ref = where_c.as_ref();
-            let agg_args_ref = &agg_args_c;
-            let mask_ref = &mask;
-            let partials = self.fold_table(
-                &schema,
-                Some(&columns),
+            let agg_args_ref = agg_args_c;
+            let partials = self.fold_agg_source(
+                agg,
+                params,
                 || (row_not_loaded(schema.id, num_cols), init_states.clone()),
-                |(scratch, states), raw| {
-                    decoder.decode_into_mask(raw, mask_ref, max_col, scratch)?;
+                |(scratch, _)| scratch,
+                |(scratch, states)| {
                     if let Some(wc) = where_ref
                         && !wc.eval_bool(scratch)?
                     {
@@ -6086,7 +6236,7 @@ impl Session {
             let env = RowEnv {
                 col_names: &ext_names,
                 values: &ext_vals,
-                types: &col_types,
+                types: col_types,
                 params,
                 active_branch: &self.branch,
                 outer: &outer,
@@ -6094,13 +6244,13 @@ impl Session {
             let mut proj_row = Vec::with_capacity(sel.projection.len());
             for item in &sel.projection {
                 if let SelectItem::Expr { expr, .. } = item {
-                    let rewritten = rewrite_aggregates(expr, &agg_exprs);
+                    let rewritten = rewrite_aggregates(expr, agg_exprs);
                     proj_row.push(self.eval_expr_full(&rewritten, &env, ctes)?);
                 }
             }
-            let cols = self.select_columns(&sel.projection, &col_bindings, &col_types, ctes);
+            let cols = self.select_columns(&sel.projection, col_bindings, col_types, ctes);
             let mut rows = vec![proj_row];
-            return Ok(Some((settle_types(cols, &mut rows), rows)));
+            return Ok((settle_types(cols, &mut rows), rows));
         }
 
         // Parallel Multi-Core GROUP BY streaming path (TPC-H Q1!):
@@ -6119,21 +6269,20 @@ impl Session {
             .map(|ae| make_agg_state(ae, &empty_env))
             .collect();
         let where_ref = where_c.as_ref();
-        let group_ref = &group_c;
-        let agg_args_ref = &agg_args_c;
-        let mask_ref = &mask;
+        let group_ref = group_c;
+        let agg_args_ref = agg_args_c;
 
-        let partial_accs = self.fold_table(
-            &schema,
-            Some(&columns),
+        let partial_accs = self.fold_agg_source(
+            agg,
+            params,
             || LocalGroupAcc {
                 scratch: row_not_loaded(schema.id, num_cols),
                 gkey_vals: Vec::with_capacity(group_ref.len()),
                 small: Vec::new(),
                 big: None,
             },
-            |acc, raw| {
-                decoder.decode_into_mask(raw, mask_ref, max_col, &mut acc.scratch)?;
+            |acc| &mut acc.scratch,
+            |acc| {
                 if let Some(wc) = where_ref
                     && !wc.eval_bool(&acc.scratch)?
                 {
@@ -6261,7 +6410,7 @@ impl Session {
 
         let items: Vec<Expr> = (sel.projection.iter())
             .filter_map(|item| match item {
-                SelectItem::Expr { expr, .. } => Some(rewrite_aggregates(expr, &agg_exprs)),
+                SelectItem::Expr { expr, .. } => Some(rewrite_aggregates(expr, agg_exprs)),
                 _ => None,
             })
             .collect();
@@ -6275,7 +6424,7 @@ impl Session {
             let env = RowEnv {
                 col_names: &ext_names,
                 values: &ext_vals,
-                types: &col_types,
+                types: col_types,
                 params,
                 active_branch: &self.branch,
                 outer: &outer,
@@ -6285,9 +6434,9 @@ impl Session {
                 .collect::<SqlResult<_>>()?;
             out_rows.push(proj_row);
         }
-        let cols = self.select_columns(&sel.projection, &col_bindings, &col_types, ctes);
+        let cols = self.select_columns(&sel.projection, col_bindings, col_types, ctes);
         let final_cols = settle_types(cols, &mut out_rows);
-        Ok(Some((final_cols, out_rows)))
+        Ok((final_cols, out_rows))
     }
 
     /// Streaming zero-copy table scan with pushed-down `CompiledExpr` WHERE predicates!
@@ -6396,20 +6545,10 @@ impl Session {
         let sel = &*sel;
         // Fast path 0: Streaming Zero-Copy Single-Table Vectorized Aggregation (TPC-H Q1/Q6)!
         let outer = self.outer();
-        let has_outer = !outer.is_empty();
-        let has_aggs_early = !outer_aggs.is_empty()
-            || !sel.group_by.is_empty()
-            || sel.having.is_some()
-            || sel.projection.iter().any(
-                |item| matches!(item, SelectItem::Expr { expr, .. } if contains_aggregate(expr)),
-            );
-        if !has_outer
-            && has_aggs_early
-            && outer_aggs.is_empty()
-            && !self.read_all_columns.get()
-            && let Some(fast) = self.try_streaming_single_table_agg(sel, params, ctes)?
+        if outer_aggs.is_empty()
+            && let Some(agg) = self.plan_streaming_agg(sel, params, ctes)?
         {
-            return Ok(fast);
+            return self.run_streaming_agg(&agg, params, ctes);
         }
 
         // Split WHERE into AND-conjuncts so single-table filters push down BEFORE Hash Joins!
@@ -6604,14 +6743,7 @@ impl Session {
         let sel = &*self.resolve_select(sel, &col_bindings, &col_types, ctes)?;
 
         // 3. Check for Aggregation (GROUP BY or aggregate functions in projection/HAVING)
-        let has_aggs = !outer_aggs.is_empty()
-            || !sel.group_by.is_empty()
-            || sel.having.is_some()
-            || sel.projection.iter().any(
-                |item| matches!(item, SelectItem::Expr { expr, .. } if contains_aggregate(expr)),
-            );
-
-        if has_aggs {
+        if !outer_aggs.is_empty() || has_aggregates(sel) {
             let from = (col_bindings, col_types, rows);
             return self.group_rows(sel, &outer_aggs, &from, params, ctes);
         }
@@ -9431,6 +9563,13 @@ impl Session {
                         let condition = resolved.as_deref().unwrap_or(condition);
                         (self.condition_for_indexes((table, name), condition, params)).into_owned()
                     },
+                    aggregate: &|sel| {
+                        // Not if it would fail.
+                        let agg = self.plan_streaming_agg(sel, params, &CteMap::new());
+                        Ok(agg.ok().flatten().map(|agg| match agg.source {
+                            AggSource::Scan(plan, _) | AggSource::Lookup(plan, _) => plan,
+                        }))
+                    },
                 };
                 let env = RowEnv::empty(params, &self.branch);
                 self.with_view(|view| {
@@ -9473,9 +9612,36 @@ type Condition<'a> = (Option<CompiledExpr>, &'a Expr);
 /// The most rows of a `generate_series`, which are all in memory.
 const MAX_SERIES: usize = 10_000_000;
 
+/// Aggregates of one table that are computed while its rows are read.
+struct StreamingAgg<'a> {
+    schema: Arc<TableSchema>,
+    sel: Cow<'a, SelectStmt>,
+    col_bindings: Vec<(Option<String>, String)>,
+    col_types: Vec<DataType>,
+    source: AggSource,
+    agg_exprs: Vec<Expr>,
+    where_c: Option<CompiledExpr>,
+    group_c: Vec<CompiledExpr>,
+    agg_args_c: Vec<Option<CompiledExpr>>,
+    /// The columns to read.
+    mask: Vec<bool>,
+}
+
+enum AggSource {
+    /// The rows with these keys, on several cores.
+    Scan(ScanPlan, EncodedRange),
+    /// The few rows that a plan finds for a `WHERE`.
+    Lookup(ScanPlan, Expr),
+}
+
 /// One row found by its key costs about as much as this many in a scan that aggregates on all cores
 /// without copying rows.
 const STREAMED_ROWS_PER_LOOKUP: u64 = 64;
+
+/// The same for rows of one value or range of an index, which are all over the table. Reading them
+/// takes as long as a scan of about 170 times as many rows if all is in the cache, and 400 times if
+/// nothing is. The estimates can be wrong by a factor of two.
+const STREAMED_ROWS_PER_INDEX_ROW: u64 = 256;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_table_candidates(
@@ -9624,11 +9790,9 @@ fn run_table_scan(
                 None => ROW_PREFIX_LEN,
                 Some(_) => INDEX_PREFIX_LEN,
             };
-            // At least one of the two is the key of a value, so it has a tag.
-            let bound = [&start_key, &end_key].into_iter().flatten();
-            let odd = match bound.max_by_key(|k| k.len()) {
-                Some(key) if key.len() > prefix => odd_entries(view, &key[..prefix], key[prefix])?,
-                _ => Vec::new(),
+            let odd = match first_tag(&start_key, &end_key, prefix) {
+                Some((before, tag)) => odd_entries(view, before, tag)?,
+                None => Vec::new(),
             };
             // Some of what is read can be for the same row then.
             let limit = limit_pushdown.filter(|_| odd.is_empty());
@@ -10007,6 +10171,30 @@ pub(crate) fn index_range(
         Some((k, false)) => Some(k),
     };
     Ok((start_key, end_key))
+}
+
+/// What comes before the first value in the keys of a range, which are `prefix` bytes, and the tag of
+/// that value.
+fn first_tag<'a>(
+    start: &'a Option<Vec<u8>>,
+    end: &'a Option<Vec<u8>>,
+    prefix: usize,
+) -> Option<(&'a [u8], u8)> {
+    // At least one of the two is the key of a value, so it has a tag.
+    let key = [start, end].into_iter().flatten().max_by_key(|k| k.len())?;
+    Some((&key[..prefix], *key.get(prefix)?))
+}
+
+/// Can rows of a range have keys of older versions, which are elsewhere?
+fn has_odd_entries(
+    view: &dyn KvView,
+    (start, end): &EncodedRange,
+    prefix: usize,
+) -> SqlResult<bool> {
+    match first_tag(start, end, prefix) {
+        Some((before, tag)) => has_odd_keys(view, before, tag),
+        None => Ok(false),
+    }
 }
 
 /// Convert a comparison operand to the type of an indexed column. The flag is `false` if the

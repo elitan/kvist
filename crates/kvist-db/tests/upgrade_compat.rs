@@ -1764,6 +1764,13 @@ fn wrong_lookups(db: &KvistDb, state: &str) -> Vec<String> {
                 compare(q.clone(), on(db, "main", &q), all.clone());
                 let q = format!("{begin}SELECT {id} FROM {table} WHERE {c} ORDER BY 1 LIMIT 50");
                 compare(q.clone(), on(db, "main", &q), all.clone());
+                // These are computed while the rows are read.
+                let q =
+                    format!("{begin}SELECT {id} FROM {table} WHERE {c} GROUP BY {id} ORDER BY 1");
+                compare(q.clone(), on(db, "main", &q), all.clone());
+                let q = format!("{begin}SELECT count(*) FROM {table} WHERE {c}");
+                let count = all.split(' ').count().to_string();
+                compare(q.clone(), on(db, "main", &q), count);
                 let q = format!(
                     "{begin}SELECT x.{id} FROM {table} x JOIN plain y ON y.id = 1
                      WHERE {} ORDER BY 1",
@@ -1960,6 +1967,12 @@ fn wrong_lookups(db: &KvistDb, state: &str) -> Vec<String> {
 fn lookups_find_the_keys_of_all_versions() {
     let (_dir, db) = tables_with_both_kinds_of_keys();
     let mut wrong = wrong_lookups(&db, "NUMERIC");
+    // An aggregate does not look up all rows with old keys one by one.
+    for (condition, plan) in [("n > 13", "SeqScan"), ("n = 10", "IndexScan")] {
+        let sql = format!("EXPLAIN SELECT count(*) FROM plain WHERE {condition}");
+        let explained = on(&db, "main", &sql);
+        assert!(explained.contains(plan), "{sql}: {explained}");
+    }
     set_key_types(&db, "Float8", "Text");
     wrong.extend(wrong_lookups(&db, "FLOAT8"));
     assert!(
@@ -2089,6 +2102,12 @@ fn lookups_find_old_keys_of_zero_and_nan() {
             "3",
         ),
         ("SELECT id FROM uni WHERE g = 1 AND f = 0", "1"),
+        ("SELECT sum(id) FROM one WHERE f = 0", "1"),
+        ("SELECT sum(id) FROM one WHERE f >= 0 AND f < 1", "1"),
+        ("SELECT sum(id) FROM one WHERE f > 0", "5"),
+        ("SELECT sum(id) FROM uni WHERE f = 0", "1"),
+        ("SELECT sum(id) FROM uni WHERE f <= 5", "8"),
+        ("SELECT sum(id) FROM uni WHERE f = 'NaN'", "2"),
         (
             "SELECT id FROM uni WHERE g IN (1, 2) AND f IN (0, 5) ORDER BY 1",
             "1 4",
@@ -2165,6 +2184,16 @@ fn rows_with_two_index_entries_are_read_once() {
     for (sql, want) in [
         ("SELECT id FROM t WHERE g = 2 ORDER BY id", "1 3 5"),
         ("SELECT count(*), sum(f) FROM t WHERE g = 2", "3|9"),
+        ("SELECT count(*), sum(f) FROM t WHERE g > 1", "3|9"),
+        ("SELECT count(*), sum(f) FROM t WHERE g IN (1, 2)", "6|21"),
+        (
+            "SELECT g, count(*), sum(f) FROM t WHERE g = 2 GROUP BY g",
+            "2|3|9",
+        ),
+        (
+            "SELECT count(*), sum(f) FROM t WHERE g = 2 AND f > 0",
+            "3|9",
+        ),
         (
             "SELECT id FROM t WHERE g IN (1, 2) ORDER BY id",
             "1 2 3 4 5 6",

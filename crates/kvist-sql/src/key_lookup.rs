@@ -312,10 +312,19 @@ pub(crate) fn estimate_cost(
         let end = next_prefix(&p);
         (Some(p), end)
     };
+    let all_rows = || {
+        let range = prefix_range(row_prefix(schema.id));
+        (range, SCANNED_ROWS_PER_LOOKUP)
+    };
     let ((start, end), rows_per_lookup) = match plan {
-        ScanPlan::SeqScan { .. } => {
-            let range = prefix_range(row_prefix(schema.id));
-            (range, SCANNED_ROWS_PER_LOOKUP)
+        ScanPlan::SeqScan { .. } => all_rows(),
+        ScanPlan::PkLookup { pk_expr, .. } => {
+            let data_type = &schema.columns[schema.primary_key[0]].data_type;
+            let (key, _) = key_bound(eval_expr(pk_expr, env)?, data_type)?;
+            if !key.has_other_keys() {
+                return Ok(1);
+            }
+            all_rows()
         }
         ScanPlan::IndexScan {
             index_id, key_expr, ..
@@ -324,8 +333,16 @@ pub(crate) fn estimate_cost(
             let data_type =
                 (idx.and_then(|i| i.leading_type(schema))).expect("planned index exists");
             let (key, _) = key_bound(eval_expr(key_expr, env)?, data_type)?;
-            let prefix = encode_index_lookup_prefix(schema.id, *index_id, &[key]);
-            (prefix_range(prefix), 1)
+            if key.is_null() {
+                // Nothing equals NULL.
+                return Ok(1);
+            }
+            if key.has_other_keys() {
+                all_rows()
+            } else {
+                let prefix = encode_index_lookup_prefix(schema.id, *index_id, &[key]);
+                (prefix_range(prefix), 1)
+            }
         }
         ScanPlan::IndexRangeScan {
             index, low, high, ..

@@ -1587,16 +1587,29 @@ impl ReadSnapshot {
         Init: Fn() -> Acc + Sync,
         Fold: Fn(&mut Acc, &[u8], &[u8]) -> std::result::Result<bool, E> + Sync,
     {
+        let start = (!prefix.is_empty()).then_some(prefix);
+        let end = next_prefix(prefix);
+        self.parallel_for_each_in_range((start, end.as_deref()), shorten, init, fold)
+    }
+
+    /// Like [`Self::parallel_for_each_prefix_shortened`], for the keys from `start` to before `end`.
+    pub fn parallel_for_each_in_range<Acc, E, Init, Fold>(
+        &self,
+        (start, end): (Option<&[u8]>, Option<&[u8]>),
+        shorten: Option<&Shorten<'_>>,
+        init: Init,
+        fold: Fold,
+    ) -> std::result::Result<Vec<Acc>, std::result::Result<StoreError, E>>
+    where
+        Acc: Send,
+        E: Send,
+        Init: Fn() -> Acc + Sync,
+        Fold: Fn(&mut Acc, &[u8], &[u8]) -> std::result::Result<bool, E> + Sync,
+    {
         let root_page = self.root_page;
         if root_page == 0 {
             return Ok(Vec::new());
         }
-        let start = if prefix.is_empty() {
-            None
-        } else {
-            Some(prefix)
-        };
-        let end = next_prefix(prefix);
         let max_workers = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 8))
             .unwrap_or(4);
@@ -1605,7 +1618,7 @@ impl ReadSnapshot {
             &self.shared.cache,
             root_page,
             start,
-            end.as_deref(),
+            end,
             max_workers * 2,
         )
         .map_err(Ok)?;
@@ -1625,7 +1638,7 @@ impl ReadSnapshot {
                 &self.shared.cache,
                 root_page,
                 start,
-                end.as_deref(),
+                end,
                 shorten,
                 &mut |k, v| fold(&mut acc, k, v),
             )?;
@@ -1636,7 +1649,6 @@ impl ReadSnapshot {
         let chunk_size = subtrees.len().div_ceil(num_workers);
         let io = &*self.shared.data_io;
         let cache = &self.shared.cache;
-        let end_ref = end.as_deref();
         let init_ref = &init;
         let fold_ref = &fold;
 
@@ -1651,7 +1663,7 @@ impl ReadSnapshot {
                             cache,
                             sub_root,
                             start,
-                            end_ref,
+                            end,
                             shorten,
                             &mut |k, v| fold_ref(&mut acc, k, v),
                         )?;
