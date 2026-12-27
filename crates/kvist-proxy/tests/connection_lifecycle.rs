@@ -15,6 +15,7 @@ use kvist_proxy::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc};
+use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 const LONG: Duration = Duration::from_secs(20);
@@ -27,6 +28,8 @@ struct FakeBackends {
     stops: AtomicUsize,
     /// If set, stopping a branch says so on the first one, and then waits for the second one.
     slow_stop: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    /// What it was told about the end of the server.
+    goodbyes: Mutex<Vec<&'static str>>,
 }
 
 #[async_trait]
@@ -63,6 +66,14 @@ impl BranchLifecycleController for FakeBackends {
         self.stops.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+
+    fn start_drain(&self) {
+        self.goodbyes.lock().unwrap().push("drain");
+    }
+
+    fn end_sessions(&self) {
+        self.goodbyes.lock().unwrap().push("end");
+    }
 }
 
 struct Proxy {
@@ -70,7 +81,8 @@ struct Proxy {
     routes: Arc<BranchRouteTable>,
     backends: Arc<FakeBackends>,
     opened: mpsc::UnboundedReceiver<DuplexStream>,
-    _stop: DropGuard,
+    serving: JoinHandle<Result<()>>,
+    stop: DropGuard,
 }
 
 impl Proxy {
@@ -84,6 +96,7 @@ impl Proxy {
             wakes: AtomicUsize::new(0),
             stops: AtomicUsize::new(0),
             slow_stop: Mutex::new(None),
+            goodbyes: Mutex::default(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -91,13 +104,14 @@ impl Proxy {
         let server = ProxyServer::new(config, Arc::clone(&routes), controller);
         let stop = CancellationToken::new();
         let stopped = stop.clone();
-        tokio::spawn(async move { server.serve_listener(listener, stopped).await });
+        let serving = tokio::spawn(async move { server.serve_listener(listener, stopped).await });
         Self {
             port,
             routes,
             backends,
             opened,
-            _stop: stop.drop_guard(),
+            serving,
+            stop: stop.drop_guard(),
         }
     }
 
@@ -412,4 +426,46 @@ async fn a_client_that_arrives_while_its_branch_is_stopped_gets_a_new_start() {
     assert!(proxy.backends.running.load(Ordering::SeqCst));
     let state = proxy.routes.get_by_id("b1").unwrap().state;
     assert_eq!(state, BranchLifecycleState::Running);
+}
+
+#[tokio::test]
+async fn a_stop_waits_for_sessions_but_not_for_clients_that_say_nothing() {
+    let config = ProxyConfig {
+        drain_timeout: LONG,
+        ..no_scaling()
+    };
+    let mut proxy = Proxy::start(config).await;
+    let mut silent = proxy.tcp().await;
+    let (mut busy, mut backend) = proxy.connect().await;
+    let port = proxy.port;
+    let (backends, serving) = (proxy.backends, proxy.serving);
+    drop(proxy.stop);
+    assert_eq!(read_to_end(&mut silent).await, b"");
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+
+    // The session goes on until its branch ends it.
+    busy.write_all(b"?").await.unwrap();
+    assert_eq!(within(backend.read_u8()).await.unwrap(), b'?');
+    assert!(!serving.is_finished());
+    backend.write_all(b"goodbye").await.unwrap();
+    drop(backend);
+    // The client never hangs up.
+    within(serving).await.unwrap().unwrap();
+    assert_eq!(read_to_end(&mut busy).await, b"goodbye");
+    assert_eq!(*backends.goodbyes.lock().unwrap(), ["drain"]);
+}
+
+#[tokio::test]
+async fn sessions_that_take_too_long_are_ended() {
+    let config = ProxyConfig {
+        drain_timeout: Duration::from_millis(50),
+        ..no_scaling()
+    };
+    let mut proxy = Proxy::start(config).await;
+    // Not even the branch does anything about it.
+    let (_client, _backend) = proxy.connect().await;
+    drop(proxy.stop);
+    within(proxy.serving).await.unwrap().unwrap();
+    let goodbyes = proxy.backends.goodbyes.lock().unwrap();
+    assert_eq!(*goodbyes, ["drain", "end"]);
 }

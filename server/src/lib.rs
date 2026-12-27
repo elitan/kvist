@@ -9,6 +9,7 @@ pub mod features;
 pub mod lifecycle;
 pub mod metrics;
 pub mod ops;
+pub mod run;
 pub mod security;
 pub mod state;
 

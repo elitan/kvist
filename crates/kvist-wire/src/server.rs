@@ -37,6 +37,7 @@ use crate::auth::{
 };
 use crate::client_stream::ClientStream;
 use crate::codec::*;
+use crate::drain::{Drain, DrainWatch, NEW_CLIENT_GRACE};
 use crate::fingerprint::COPY_FAILED;
 use crate::startup::StartupParams;
 use crate::telemetry::{Affected, BranchTelemetry, Running, TrackedQuery, Tracker};
@@ -424,6 +425,7 @@ pub struct PgWireServer {
     hub: NotifyHub,
     session_epoch: Option<watch::Receiver<u64>>,
     telemetry: Option<Arc<BranchTelemetry>>,
+    drain: Drain,
 }
 
 /// Same as PostgreSQL's default `authentication_timeout`.
@@ -467,6 +469,7 @@ impl PgWireServer {
             hub,
             session_epoch: None,
             telemetry: None,
+            drain: Drain::default(),
         }
     }
 
@@ -481,6 +484,7 @@ impl PgWireServer {
             hub,
             session_epoch: None,
             telemetry: None,
+            drain: Drain::default(),
         }
     }
 
@@ -534,6 +538,16 @@ impl PgWireServer {
         self
     }
 
+    /// End the sessions of this server together with those of others.
+    pub fn with_drain(mut self, drain: Drain) -> Self {
+        self.drain = drain;
+        self
+    }
+
+    pub fn drain(&self) -> Drain {
+        self.drain.clone()
+    }
+
     pub async fn bind_and_serve(
         &self,
         addr: SocketAddr,
@@ -543,13 +557,17 @@ impl PgWireServer {
         self.serve_listener(listener, &mut shutdown).await
     }
 
+    /// Accept connections until `shutdown` changes, which ends their sessions at once, or until
+    /// [`Self::drain`] starts.
     pub async fn serve_listener(
         &self,
         listener: TcpListener,
         shutdown: &mut watch::Receiver<bool>,
     ) -> std::io::Result<()> {
+        let mut draining = std::pin::pin!(self.drain.started());
         loop {
             tokio::select! {
+                () = &mut draining => break,
                 changed = shutdown.changed() => {
                     // A dropped sender can never signal again; treat it as a shutdown.
                     if changed.is_err() || *shutdown.borrow() {
@@ -576,6 +594,7 @@ impl PgWireServer {
                         Some(peer),
                         permit,
                         shutdown.clone(),
+                        true,
                     );
                 }
             }
@@ -585,12 +604,15 @@ impl PgWireServer {
 
     /// Connect to this server from within the process, without a socket in between. Returns the
     /// client's end. The session ends when `shutdown` changes, like those of `serve_listener`.
+    /// `drains` says if a drain ends it when it is idle, or only when time is up.
     ///
     /// Must be called on a Tokio runtime.
-    pub fn connect(&self, shutdown: watch::Receiver<bool>) -> DuplexStream {
+    pub fn connect(&self, shutdown: watch::Receiver<bool>, drains: bool) -> DuplexStream {
         let (client, mut server) = tokio::io::duplex(LOCAL_BUFFER_BYTES);
         match Arc::clone(&self.permits).try_acquire_owned() {
-            Ok(permit) => self.spawn_session(WireStream::Local(server), None, permit, shutdown),
+            Ok(permit) => {
+                self.spawn_session(WireStream::Local(server), None, permit, shutdown, drains)
+            }
             Err(_) => {
                 tokio::spawn(async move {
                     // Let the client send its startup packet first. It does not expect to fail.
@@ -608,6 +630,7 @@ impl PgWireServer {
         peer: Option<SocketAddr>,
         permit: OwnedSemaphorePermit,
         shutdown_rx: watch::Receiver<bool>,
+        drains: bool,
     ) {
         let resolver = Arc::clone(&self.resolver);
         let auth = self.auth.clone();
@@ -616,16 +639,32 @@ impl PgWireServer {
         let hub = self.hub.clone();
         let epoch_rx = self.session_epoch.clone();
         let telemetry = self.telemetry.clone();
+        let drain = self.drain.clone();
+        // Not in the task, or a drain could miss a connection that was just accepted.
+        let connected = drain.connection();
         tokio::spawn(async move {
             let _permit = permit;
+            let _connected = connected;
             let login = log_in(stream, peer, resolver, auth, tls, epoch_rx.clone());
-            let res = match tokio::time::timeout(login_timeout, login).await {
-                Ok(Ok(Some(client))) => {
-                    handle_connection(client, hub, shutdown_rx, epoch_rx, telemetry).await
+            let login = tokio::select! {
+                res = tokio::time::timeout(login_timeout, login) => {
+                    res.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
                 }
-                Ok(Ok(None)) => Ok(()),
-                Ok(Err(e)) => Err(e),
-                Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+                () = drain.login_cut_off() => Err(std::io::ErrorKind::ConnectionAborted.into()),
+            };
+            let res = match login {
+                Ok(Some(client)) => {
+                    let revocation = Revocation {
+                        shutdown: shutdown_rx,
+                        epoch: epoch_rx,
+                        login_epoch: client.login_epoch,
+                        drain: drain.watch(),
+                        drains,
+                    };
+                    handle_connection(client, hub, revocation, telemetry).await
+                }
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
             };
             if let Err(e) = res {
                 debug!(?peer, error = %e, "pgwire connection closed");
@@ -1934,10 +1973,19 @@ struct Revocation {
     shutdown: watch::Receiver<bool>,
     epoch: Option<watch::Receiver<u64>>,
     login_epoch: Option<u64>,
+    drain: DrainWatch,
+    /// Whether a drain ends the session as soon as it is idle.
+    drains: bool,
 }
 
 impl Revocation {
     fn reason(&self) -> Option<&'static str> {
+        let drained = || self.drain.is_ending().then_some(SESSION_TERMINATED);
+        self.reason_to_hide_results().or_else(drained)
+    }
+
+    /// Any reason but a drain, after which a client may still hear of what it has done.
+    fn reason_to_hide_results(&self) -> Option<&'static str> {
         if let (Some(expected), Some(rx)) = (self.login_epoch, &self.epoch)
             && *rx.borrow() != expected
         {
@@ -1946,18 +1994,23 @@ impl Revocation {
         (*self.shutdown.borrow()).then_some(LISTENER_STOPPED)
     }
 
-    /// Resolves once there is a reason. Can be dropped and called again.
-    async fn wait(&mut self) -> &'static str {
+    /// Resolves once there is a reason, which can be a drain if the session is idle since or from
+    /// `idle_from`. Can be dropped and called again.
+    async fn wait(&mut self, idle_from: Option<Instant>) -> &'static str {
+        let idle_from = idle_from.filter(|_| self.drains).map(Into::into);
         loop {
             if let Some(reason) = self.reason() {
                 return reason;
             }
-            let closed = match &mut self.epoch {
-                Some(epoch) => tokio::select! {
-                    res = self.shutdown.changed() => res.is_err(),
-                    res = epoch.changed() => res.is_err(),
-                },
-                None => self.shutdown.changed().await.is_err(),
+            let closed = tokio::select! {
+                res = self.shutdown.changed() => res.is_err(),
+                res = async {
+                    match &mut self.epoch {
+                        Some(epoch) => epoch.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => res.is_err(),
+                () = self.drain.wait(idle_from) => return SESSION_TERMINATED,
             };
             if closed {
                 return LISTENER_STOPPED;
@@ -1979,14 +2032,34 @@ struct Link {
     out: BytesMut,
     revocation: Revocation,
     tracker: Tracker,
+    /// Set while the client has nothing going on that a drain has to wait for, from this time on.
+    idle_from: Option<Instant>,
 }
 
 /// Resolves once the session has to end, with the reason. Can be dropped and called again.
-async fn ended(revocation: &mut Revocation, tracker: &Tracker) -> &'static str {
+async fn ended(
+    revocation: &mut Revocation,
+    tracker: &Tracker,
+    idle_from: Option<Instant>,
+) -> &'static str {
     tokio::select! {
         biased;
-        reason = revocation.wait() => reason,
+        reason = revocation.wait(idle_from) => reason,
         () = tracker.terminated() => SESSION_TERMINATED,
+    }
+}
+
+/// A message as positions in the buffer.
+fn checked_frame(
+    frame: std::io::Result<Option<(u8, usize, usize)>>,
+) -> Result<(u8, Range<usize>), Stop> {
+    match frame {
+        Ok(Some((kind, start, end))) => Ok((kind, start..end)),
+        Ok(None) => Err(Stop::Closed),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            Err(Stop::Fatal("08P01", "invalid message length".into()))
+        }
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -1995,7 +2068,9 @@ impl Link {
     async fn read_frame(&mut self) -> Result<(u8, Range<usize>), Stop> {
         let frame = tokio::select! {
             biased;
-            reason = ended(&mut self.revocation, &self.tracker) => return Err(revoked(reason)),
+            reason = ended(&mut self.revocation, &self.tracker, self.idle_from) => {
+                return Err(revoked(reason));
+            }
             res = next_pg_frame(
                 &mut self.stream,
                 &mut self.read_buf,
@@ -2003,14 +2078,13 @@ impl Link {
                 MAX_MESSAGE_LEN,
             ) => res,
         };
-        match frame {
-            Ok(Some((kind, start, end))) => Ok((kind, start..end)),
-            Ok(None) => Err(Stop::Closed),
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                Err(Stop::Fatal("08P01", "invalid message length".into()))
-            }
-            Err(e) => Err(e.into()),
-        }
+        checked_frame(frame)
+    }
+
+    /// The next message, which has arrived already.
+    async fn read_buffered_frame(&mut self) -> Result<(u8, Range<usize>), Stop> {
+        let (buf, pos) = (&mut self.read_buf, &mut self.read_pos);
+        checked_frame(next_pg_frame(&mut self.stream, buf, pos, MAX_MESSAGE_LEN).await)
     }
 
     /// Does Sync follow, see `sync_follows`? Waits until that is known. The client cannot expect an
@@ -2022,7 +2096,9 @@ impl Link {
             }
             let read = tokio::select! {
                 biased;
-                reason = ended(&mut self.revocation, &self.tracker) => return Err(revoked(reason)),
+                reason = ended(&mut self.revocation, &self.tracker, None) => {
+                    return Err(revoked(reason));
+                }
                 read = self.stream.read_buf(&mut self.read_buf) => read?,
             };
             if read == 0 {
@@ -2044,7 +2120,7 @@ impl Link {
             biased;
             res = send => res?,
             // A client that does not read would keep its session, and its locks, forever.
-            _ = ended(&mut self.revocation, &self.tracker) => return Err(Stop::Closed),
+            _ = ended(&mut self.revocation, &self.tracker, None) => return Err(Stop::Closed),
         }
         self.out.clear();
         Ok(())
@@ -2084,6 +2160,15 @@ impl Link {
     }
 
     fn check_revoked(&self, session: &Session) -> Result<(), Stop> {
+        self.check_can_report(session)?;
+        self.revocation
+            .reason()
+            .map_or(Ok(()), |reason| Err(revoked(reason)))
+    }
+
+    /// For a statement that is done, and maybe committed: if only the server stops, the client has
+    /// to know that. The session ends right after.
+    fn check_can_report(&self, session: &Session) -> Result<(), Stop> {
         if !session.is_branch_current() {
             return Err(revoked(BRANCH_DELETED));
         }
@@ -2091,7 +2176,7 @@ impl Link {
             return Err(revoked(SESSION_TERMINATED));
         }
         self.revocation
-            .reason()
+            .reason_to_hide_results()
             .map_or(Ok(()), |reason| Err(revoked(reason)))
     }
 
@@ -2412,6 +2497,8 @@ struct Connection {
     portal_count: u64,
     /// The savepoints of the transaction, and `portal_count` when they were made.
     savepoints: Vec<(String, u64)>,
+    /// Until then the client is new, and a drain gives it time for its first statements.
+    settled: Instant,
     /// The transaction ends at this time if the client says nothing until then.
     idle_deadline: Option<Instant>,
     /// After an error in the extended protocol.
@@ -2445,8 +2532,7 @@ impl ReportedSettings {
 async fn handle_connection(
     client: Client,
     hub: NotifyHub,
-    shutdown: watch::Receiver<bool>,
-    epoch: Option<watch::Receiver<u64>>,
+    revocation: Revocation,
     telemetry: Option<Arc<BranchTelemetry>>,
 ) -> std::io::Result<()> {
     let Client {
@@ -2455,7 +2541,7 @@ async fn handle_connection(
         session,
         user,
         addr,
-        login_epoch,
+        ..
     } = client;
     let mut out = BytesMut::with_capacity(4096);
 
@@ -2475,20 +2561,16 @@ async fn handle_connection(
     write_backend_key_data(&mut out, pid, cancel_key.1);
     write_ready_for_query(&mut out, b'I');
 
-    let revocation = Revocation {
-        shutdown,
-        epoch,
-        login_epoch,
-    };
     // Cancel any running query immediately if this session is revoked (rotation or listener stop).
     let _revoke_canceller = {
         let interrupt = session.interrupt();
         let mut revocation = revocation.clone();
         AbortOnDrop(tokio::spawn(async move {
-            revocation.wait().await;
+            revocation.wait(None).await;
             interrupt.cancel();
         }))
     };
+    let settled = Instant::now() + NEW_CLIENT_GRACE;
     let stream = ClientStream::new(stream);
     session.interrupt().watch_client(stream.watch());
     let mut conn = Connection {
@@ -2499,6 +2581,7 @@ async fn handle_connection(
             out,
             revocation,
             tracker,
+            idle_from: Some(settled),
         },
         session,
         listener: Listener {
@@ -2513,6 +2596,7 @@ async fn handle_connection(
         unnamed_portal: None,
         portal_count: 0,
         savepoints: Vec::new(),
+        settled,
         idle_deadline: None,
         skip_until_sync: false,
         reported,
@@ -2522,6 +2606,8 @@ async fn handle_connection(
         Err(Stop::Io(e)) => Err(e),
         Err(Stop::Sql(e)) => Err(std::io::Error::other(e)),
         Err(Stop::Fatal(code, message)) => {
+            // There could be rows of a branch that was replaced.
+            let hides_results = code == "57P01" && conn.check_can_report().is_err();
             let Connection { link, session, .. } = conn;
             // Release its locks before telling anyone.
             drop(session);
@@ -2532,13 +2618,19 @@ async fn handle_connection(
                 ..
             } = link;
             drop(tracker);
-            if code == "57P01" {
-                // These could be rows of a branch that was replaced.
+            if hides_results {
                 out.clear();
             }
             write_fatal_error_response(&mut out, code, &message);
             let _ = tokio::time::timeout(GOODBYE_TIMEOUT, stream.write_all(&out)).await;
             let _ = tokio::time::timeout(GOODBYE_TIMEOUT, stream.shutdown()).await;
+            // Closing a socket with unread data resets it, and then the client may never read why.
+            let rest = async {
+                while stream.read_buf(&mut out).await.is_ok_and(|n| n > 0) {
+                    out.clear()
+                }
+            };
+            let _ = tokio::time::timeout(LINGER, rest).await;
             Ok(())
         }
     }
@@ -2546,18 +2638,28 @@ async fn handle_connection(
 
 /// How long to wait for a client to read why it is disconnected.
 const GOODBYE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long to wait after that for the client to hang up as well.
+const LINGER: Duration = Duration::from_millis(100);
 
 impl Connection {
     async fn serve(&mut self) -> Result<(), Stop> {
         self.link.flush().await?;
         loop {
-            let (kind, body) = self.next_message().await?;
+            let is_reporting = self.is_reporting();
+            let (kind, body) = match is_reporting {
+                true => self.link.read_buffered_frame().await?,
+                false => self.next_message().await?,
+            };
+            self.link.idle_from = None;
             if kind == b'X' {
                 return Ok(());
             }
             // `out` can hold rows read by an earlier message, possibly after the branch was
             // replaced or its password was rotated.
-            self.check_revoked()?;
+            match is_reporting {
+                true => self.check_can_report()?,
+                false => self.check_revoked()?,
+            }
             if !b"QPBDECHSdcfF".contains(&kind) {
                 let message = format!("invalid frontend message type {kind}");
                 return Err(Stop::Fatal("08P01", message));
@@ -2603,6 +2705,15 @@ impl Connection {
         }
     }
 
+    /// Whether statements have committed, and only the Sync that has arrived already is missing for
+    /// the client to know. The end of the server can wait for that.
+    fn is_reporting(&self) -> bool {
+        !self.link.out.is_empty()
+            && self.session.tx_status_byte() == b'I'
+            && !self.session.in_implicit_transaction()
+            && sync_follows(&self.link.read_buf[self.link.read_pos..]) == Some(true)
+    }
+
     /// Wait for a message, and send notifications in the meantime.
     async fn next_message(&mut self) -> Result<(u8, Range<usize>), Stop> {
         loop {
@@ -2632,6 +2743,10 @@ impl Connection {
 
     fn check_revoked(&self) -> Result<(), Stop> {
         self.link.check_revoked(&self.session)
+    }
+
+    fn check_can_report(&self) -> Result<(), Stop> {
+        self.link.check_can_report(&self.session)
     }
 
     /// Report an error and end the implicit transaction, if any.
@@ -2683,11 +2798,12 @@ impl Connection {
                 (self.listener).write(notification, &self.session, &mut self.link.out);
             }
         }
-        self.check_revoked()?;
+        self.check_can_report()?;
         self.link.tracker.ready(&self.session);
         (self.reported).write_changes(&self.session, &mut self.link.out);
         write_ready_for_query(&mut self.link.out, status);
         self.link.flush().await?;
+        self.link.idle_from = (status == b'I').then(|| self.settled.max(Instant::now()));
         self.idle_deadline = match status {
             b'I' => None,
             _ => (self.session.idle_in_transaction_timeout())
@@ -2741,7 +2857,11 @@ impl Connection {
 
     async fn simple_query(&mut self, body: Range<usize>) -> Result<(), Stop> {
         match self.run_simple_query(body).await {
-            Err(Stop::Sql(e)) => self.fail(&e),
+            Err(Stop::Sql(e)) => {
+                // It may have failed because the session has to end.
+                self.check_revoked()?;
+                self.fail(&e);
+            }
             res => res?,
         }
         self.ready().await
@@ -2796,7 +2916,7 @@ impl Connection {
     }
 
     fn end_statement(&mut self, stmt: &Statement) -> Result<(), Stop> {
-        self.check_revoked()?;
+        self.check_can_report()?;
         self.write_notices();
         self.listener.apply(&mut self.session);
         match stmt {
@@ -2873,7 +2993,7 @@ impl Connection {
                 None,
             ),
         };
-        self.check_revoked()?;
+        self.check_can_report()?;
         if returns_rows(stmt, &qr.columns) {
             check_columns(&qr.columns)?;
             self.session.name_types(stmt, &[], &mut qr.columns);
@@ -3191,7 +3311,7 @@ impl Connection {
                 .await?
         {
             portal.run = Run::Done(matches!(plan, FastPlan::PkSelect(_)).then_some("SELECT 0"));
-            self.check_revoked()?;
+            self.check_can_report()?;
             return Ok(done);
         }
         if is_copy(&ps.stmt) {
@@ -3260,7 +3380,7 @@ impl Connection {
                 max_rows,
             )
             .await?;
-        self.check_revoked()?;
+        self.check_can_report()?;
         // Nobody knows how many more there are.
         Ok(match is_large {
             true => Affected::returned(sent),

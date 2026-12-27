@@ -21,7 +21,10 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::json;
 
-pub use args::{Action, Command, ServeOptions, USAGE, parse_args, parse_ttl};
+pub use args::{
+    Action, Command, DEFAULT_DRAIN_TIMEOUT, DRAIN_TIMEOUT_VAR, ServeOptions, USAGE, parse_args,
+    parse_drain_timeout, parse_ttl,
+};
 pub use exec::ExecOptions;
 pub use git::git_branch_slug;
 pub use import::{ImportOptions, ImportTarget};

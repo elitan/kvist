@@ -8,7 +8,7 @@
 //! `{"error": "..."}`. The TypeScript SDK (`packages/kvist-live`) uses it too.
 
 use std::collections::BTreeMap;
-use std::fs::{File, TryLockError};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -371,9 +371,9 @@ pub struct AdminServer {
     expiries: Expiries,
 }
 
-/// Claim `data_dir` for this process, or fail if another server is using it. Call this before
-/// opening the store and keep the result: the lock ends when it is dropped or the process exits.
-pub fn lock_data_dir(data_dir: &Path) -> std::io::Result<File> {
+/// Create `data_dir` if necessary, and keep other users out. Returns the path for its
+/// [`DataDirLock`](crate::handoff::DataDirLock), which a server needs before it opens the store.
+pub fn prepare_data_dir(data_dir: &Path) -> std::io::Result<PathBuf> {
     // Other users must not read the data files or connect to the socket, which would get around
     // branch passwords. Explicitly tighten existing directories as well (DirBuilder::mode only
     // applies when creating a new directory).
@@ -389,20 +389,7 @@ pub fn lock_data_dir(data_dir: &Path) -> std::io::Result<File> {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         }
     }
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(data_dir.join(LOCK_FILE))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(std::io::Error::new(
-            std::io::ErrorKind::AddrInUse,
-            format!("kvistdb is already running on {}", data_dir.display()),
-        )),
-        Err(TryLockError::Error(e)) => Err(e),
-    }
+    Ok(data_dir.join(LOCK_FILE))
 }
 
 /// A path short enough for a Unix socket's `sun_path` buffer.
@@ -531,7 +518,7 @@ fn candidate_temp_dirs() -> Vec<PathBuf> {
 }
 
 impl AdminServer {
-    /// Bind the socket in `data_dir`, which must be locked with [`lock_data_dir`]. `passwords: None` prints connection strings without one.
+    /// Bind the socket in `data_dir`, which must be locked, see [`prepare_data_dir`]. `passwords: None` prints connection strings without one.
     pub fn bind(
         data_dir: &Path,
         store: KvistStore,

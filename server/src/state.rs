@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kvist_db::KvistDbManager;
+use kvist_db::cli::{DEFAULT_DRAIN_TIMEOUT, DRAIN_TIMEOUT_VAR, parse_drain_timeout};
 use kvist_proxy::{BranchRouteTable, ProxyTlsConfig};
 use northstack::Realtime;
 use sqlx::SqlitePool;
@@ -88,7 +89,9 @@ pub struct KvistRuntimeConfig {
     pub proxy_sni_base_domain: Option<String>,
     /// Interval in seconds to check TLS cert/key files for live reload (`0` disables polling; SIGHUP still reloads).
     pub proxy_tls_reload_secs: u64,
-    pub shutdown_drain_secs: u64,
+    /// How long requests, transactions and jobs may take to finish when the server stops
+    /// (`KVIST_DRAIN_TIMEOUT_SECS`, default 30).
+    pub drain_timeout: Duration,
     /// Require login session (or Bearer API key) on all dashboard RPC procedures and SSE.
     pub auth_required: bool,
     /// When true (dev opt-out), disables per-branch SCRAM-SHA-256 passwords on the database proxy.
@@ -159,7 +162,10 @@ impl KvistRuntimeConfig {
             proxy_require_tls: env_bool("KVIST_PROXY_REQUIRE_TLS", false),
             proxy_sni_base_domain: env_non_empty("KVIST_PROXY_SNI_DOMAIN"),
             proxy_tls_reload_secs: env_parsed("KVIST_PROXY_TLS_RELOAD_SECS").unwrap_or(30),
-            shutdown_drain_secs: env_parsed("KVIST_SHUTDOWN_DRAIN_SECS").unwrap_or(5),
+            // The second one is from before both servers had the same name for it.
+            drain_timeout: env_first(&[DRAIN_TIMEOUT_VAR, "KVIST_SHUTDOWN_DRAIN_SECS"])
+                .and_then(|secs| parse_drain_timeout(&secs))
+                .unwrap_or(DEFAULT_DRAIN_TIMEOUT),
             auth_required: !env_bool("KVIST_AUTH_DISABLED", false),
             db_auth_disabled: env_bool("KVIST_DB_AUTH_DISABLED", false),
             allow_open_api: env_bool("KVIST_ALLOW_OPEN_API", false),

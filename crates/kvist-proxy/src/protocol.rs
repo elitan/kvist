@@ -14,8 +14,9 @@ use kvist_wire::codec::{
 };
 use kvist_wire::startup::{CLIENT_ADDR_PARAM, PROTOCOL_OPTION_PREFIX, join_options, take_route};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio_util::sync::CancellationToken;
 
-use crate::server::{relay, turn_away};
+use crate::server::{HANDSHAKE_AT_STOP, relay, time_up, turn_away};
 
 /// As long as the server of a branch gives a client to log in.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -365,14 +366,24 @@ async fn fail_login(mut stream: DuplexStream, user: String) -> io::Result<()> {
 ///
 /// It also takes the same way through `relay`, which decides how answers are split up and how
 /// the connection ends.
-pub async fn reject_unknown_branch_scram<S>(stream: &mut S, user: &str) -> Result<()>
+pub async fn reject_unknown_branch_scram<S>(
+    stream: &mut S,
+    user: &str,
+    stopping: &CancellationToken,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (proxy, backend) = tokio::io::duplex(MAX_SASL_MESSAGE_LEN);
     let login = fail_login(backend, user.to_string());
-    tokio::spawn(tokio::time::timeout(LOGIN_TIMEOUT, login));
-    relay(stream, proxy).await;
+    let stop = stopping.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = login => {}
+            () = time_up(LOGIN_TIMEOUT, &stop, HANDSHAKE_AT_STOP) => {}
+        }
+    });
+    relay(stream, proxy, stopping).await;
     Ok(())
 }
 

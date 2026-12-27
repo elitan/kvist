@@ -6,6 +6,7 @@ pub mod cdc;
 pub mod cli;
 pub mod client;
 pub mod embed;
+pub mod handoff;
 pub mod history;
 mod http;
 pub mod manager;
@@ -35,7 +36,7 @@ pub use kvist_store::{
     share_part_of_memory,
 };
 pub use kvist_wire::telemetry::{CancelOutcome, MAX_LOG_ENTRIES, MAX_STATEMENTS};
-pub use kvist_wire::{redact_sql, server_runtime};
+pub use kvist_wire::{Drain, redact_sql, server_runtime};
 pub use manager::{
     BackupExport, BranchBackend, KvistDbBenchStep, KvistDbBranchCreated, KvistDbManager,
     PreparedRestore, check_disk_space, interrupted_restore, partial_backup_id,

@@ -18,6 +18,7 @@ Kvist: a Postgres-compatible database that branches instantly
 Start the server:
   kvistdb [--data-dir <DIR>] [--listen <HOST:PORT>] [--no-password]
           [--tls-cert <PEM> --tls-key <PEM>] [--retention-hours <N|forever>]
+          [--drain-timeout-secs <N>]
 
 Manage branches of the running server:
   kvistdb branch create <NAME> [--from <BRANCH>] [--at <TIME>] [--ttl <DURATION>]
@@ -56,6 +57,9 @@ Options:
   --retention-hours <N|forever>
                      How far back --at and time travel reach. Default: 168 (7 days).
                      Older history is dropped hourly; branches are always kept
+  --drain-timeout-secs <N>
+                     How long open transactions may take to finish when the server
+                     stops, or set KVIST_DRAIN_TIMEOUT_SECS. Default: 30
   --from <BRANCH>    Branch to copy. Default: main
   --base <BRANCH>    Branch to compare with. Default: main
   --samples <N>      Changed rows to show of each table, up to 100. Default: 3
@@ -83,6 +87,10 @@ Use a Kvist server instead of a local data directory (branch, import and mcp):
   --project <SLUG>   Or set KVIST_PROJECT. Default: the project of the key
 There, `reset` and `diff` use the parent of the branch instead of main";
 
+/// How long transactions and running statements may take to finish when a server stops.
+pub const DRAIN_TIMEOUT_VAR: &str = "KVIST_DRAIN_TIMEOUT_SECS";
+pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Debug)]
 pub struct ServeOptions {
     pub data_dir: PathBuf,
@@ -92,6 +100,7 @@ pub struct ServeOptions {
     pub tls: Option<(PathBuf, PathBuf)>,
     /// `None` keeps all history.
     pub retention: Option<Duration>,
+    pub drain_timeout: Duration,
 }
 
 #[derive(Debug)]
@@ -177,6 +186,13 @@ fn parse_retention(value: &str) -> Result<Option<Duration>, String> {
     Ok(Some(Duration::from_secs(u64::from(hours) * 3600)))
 }
 
+/// Seconds, also fractions of them.
+pub fn parse_drain_timeout(value: &str) -> Option<Duration> {
+    let limit = Duration::try_from_secs_f64(value.trim().parse().ok()?).ok()?;
+    // More would be too much for a clock.
+    Some(limit.min(Duration::from_secs(u32::MAX.into())))
+}
+
 fn default_data_dir(home: Option<OsString>) -> PathBuf {
     let local = PathBuf::from("kvistdb-data");
     match home {
@@ -198,6 +214,7 @@ pub fn parse_args(
     let mut cert = None;
     let mut key = None;
     let mut retention = None;
+    let mut drain_timeout = None;
     let mut from = None;
     let mut at = None;
     let mut ttl = None;
@@ -253,6 +270,10 @@ pub fn parse_args(
             "--tls-cert" => cert = Some(PathBuf::from(value_os()?)),
             "--tls-key" => key = Some(PathBuf::from(value_os()?)),
             "--retention-hours" => retention = Some(parse_retention(&value_str()?)?),
+            "--drain-timeout-secs" => {
+                let limit = parse_drain_timeout(&value_str()?);
+                drain_timeout = Some(limit.ok_or_else(|| format!("{arg} needs a number"))?);
+            }
             "--from" => from = Some(value_str()?),
             "--at" => at = Some(value_str()?),
             "--ttl" => ttl = Some(parse_ttl(&value_str()?)?),
@@ -300,6 +321,7 @@ pub fn parse_args(
             "--tls-cert",
             "--tls-key",
             "--retention-hours",
+            "--drain-timeout-secs",
         ],
         ["mcp"] => &["--url", "--api-key", "--project"],
         ["import", _] => &["--branch", "--pg-dump", "--strict"],
@@ -405,7 +427,24 @@ pub fn parse_args(
         return Err(format!("{flag} does not work {command}"));
     }
 
+    let env_text = |name: &str| -> Result<Option<String>, String> {
+        match env(name).filter(|v| !v.is_empty()) {
+            Some(v) => v
+                .into_string()
+                .map(Some)
+                .map_err(|_| format!("{name} is not UTF-8 text")),
+            None => Ok(None),
+        }
+    };
     if words.is_empty() {
+        let drain_timeout = match drain_timeout {
+            Some(limit) => limit,
+            None => match env_text(DRAIN_TIMEOUT_VAR)? {
+                Some(secs) => parse_drain_timeout(&secs)
+                    .ok_or_else(|| format!("{DRAIN_TIMEOUT_VAR} needs a number"))?,
+                None => DEFAULT_DRAIN_TIMEOUT,
+            },
+        };
         let tls = match (cert, key) {
             (Some(c), Some(k)) => Some((c, k)),
             (None, None) => None,
@@ -417,21 +456,13 @@ pub fn parse_args(
             no_password: has("--no-password"),
             tls,
             retention: retention.unwrap_or(Some(Duration::from_secs(168 * 3600))),
+            drain_timeout,
         }));
     }
 
     if data_dir.is_some() && url.is_some() {
         return Err("use either --data-dir or --url".into());
     }
-    let env_text = |name: &str| -> Result<Option<String>, String> {
-        match env(name).filter(|v| !v.is_empty()) {
-            Some(v) => v
-                .into_string()
-                .map(Some)
-                .map_err(|_| format!("{name} is not UTF-8 text")),
-            None => Ok(None),
-        }
-    };
     let import = match words[..] {
         ["import", file] => Some(ImportOptions {
             file: (file != "-").then(|| PathBuf::from(file)),
@@ -537,7 +568,15 @@ mod tests {
                 && !o.no_password
                 && o.tls.is_some()
                 && o.retention == Some(Duration::from_secs(7200))
+                && o.drain_timeout == DEFAULT_DRAIN_TIMEOUT
         ));
+        let drain_timeout = |s: &str, var: &str| match parse_with(s, &[(DRAIN_TIMEOUT_VAR, var)]) {
+            Ok(Command::Serve(o)) => Ok(o.drain_timeout.as_millis()),
+            other => Err(format!("{other:?}")),
+        };
+        assert_eq!(drain_timeout("", "7"), Ok(7000));
+        assert_eq!(drain_timeout("--drain-timeout-secs 0.5", "7"), Ok(500));
+        assert!(drain_timeout("", "soon").is_err());
         assert!(matches!(
             parse("branch diff a --base b --samples 9 --json"),
             Ok(Command::Branch { json: true, action: Action::Diff { name, base, samples: Some(9) }, .. })
@@ -561,6 +600,8 @@ mod tests {
             "branch list --no-password",
             "branch list --retention-hours 5",
             "--retention-hours -1",
+            "--drain-timeout-secs -1",
+            "branch list --drain-timeout-secs 1",
             "--tls-cert c",
             "--ttl 1h",
             "--json",

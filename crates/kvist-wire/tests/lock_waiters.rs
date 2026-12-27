@@ -15,7 +15,7 @@ const WAITERS: usize = 600;
 async fn connect(srv: &PgWireServer, server: &Handle, stop: &watch::Sender<bool>) -> Client {
     let stream = {
         let _on_server = server.enter();
-        srv.connect(stop.subscribe())
+        srv.connect(stop.subscribe(), true)
     };
     let mut config = Config::new();
     config.user("postgres").dbname("postgres");

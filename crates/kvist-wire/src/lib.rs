@@ -3,6 +3,7 @@
 pub mod auth;
 mod client_stream;
 pub mod codec;
+mod drain;
 mod fingerprint;
 mod runtime;
 pub mod server;
@@ -11,6 +12,7 @@ pub mod telemetry;
 mod tls;
 
 pub use auth::AuthMode;
+pub use drain::{Drain, NEW_CLIENT_GRACE};
 pub use fingerprint::redact_sql;
 pub use runtime::server_runtime;
 pub use server::{

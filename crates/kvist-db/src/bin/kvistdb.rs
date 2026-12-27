@@ -1,23 +1,27 @@
 //! Standalone single-binary KvistDB PostgreSQL-compatible server, plus its branch commands.
 
+use std::error::Error;
 use std::ffi::OsStr;
 use std::io::BufReader;
-use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use kvist_db::KvistDb;
-use kvist_db::admin::{AdminServer, BranchPasswords, lock_data_dir};
+use kvist_db::admin::{AdminServer, BranchPasswords, prepare_data_dir};
 use kvist_db::cli::mcp::McpServer;
 use kvist_db::cli::{Command, ServeOptions, USAGE, parse_args, run_branch, run_import};
+use kvist_db::handoff::{
+    DataDirLock, Inherited, Socket, StopSignals, Upgrades, check_store, share,
+};
 use kvist_store::StoreConfig;
 use kvist_wire::{
     AuthMode, DEFAULT_MAX_CONNECTIONS, PgWireServer, load_tls_acceptor, server_runtime,
 };
-use tokio::net::TcpSocket;
 use tokio::sync::watch;
 
 const VACUUM_INTERVAL: Duration = Duration::from_secs(3600);
+/// How long work that nobody waits for, like a vacuum, can hold up the exit.
+const EXIT_GRACE: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
     // Scripts that asked for JSON get errors in it as well.
@@ -64,9 +68,15 @@ fn main() -> ExitCode {
                 .map(|()| 0)
                 .map_err(|e| e.to_string())
         }),
-        Command::Serve(opts) => server_runtime(DEFAULT_MAX_CONNECTIONS)
+        // SAFETY: nothing has started a thread yet.
+        Command::Serve(opts) => unsafe { Inherited::take() }
+            .and_then(|inherited| Ok((inherited, server_runtime(DEFAULT_MAX_CONNECTIONS)?)))
             .map_err(Into::into)
-            .and_then(|runtime| runtime.block_on(serve(opts)))
+            .and_then(|(inherited, runtime)| {
+                let served = runtime.block_on(serve(opts, inherited));
+                runtime.shutdown_timeout(EXIT_GRACE);
+                served
+            })
             .map(|()| 0)
             .map_err(|e| e.to_string()),
     };
@@ -76,22 +86,42 @@ fn main() -> ExitCode {
     }
 }
 
-async fn serve(opts: ServeOptions) -> Result<(), Box<dyn std::error::Error>> {
+async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<dyn Error>> {
     let data_dir = opts.data_dir;
     let listen = opts.listen;
-    let _lock = lock_data_dir(&data_dir)?;
-    // Clients can connect only after `listen` below, when branches can be managed as well.
-    let bind = || {
-        let socket = match listen {
-            SocketAddr::V4(_) => TcpSocket::new_v4()?,
-            SocketAddr::V6(_) => TcpSocket::new_v6()?,
-        };
-        socket.set_reuseaddr(true)?;
-        socket.bind(listen)?;
-        Ok(socket)
-    };
     let cannot_listen = |e: std::io::Error| format!("cannot listen on {listen}: {e}");
-    let socket = bind().map_err(cannot_listen)?;
+    let upgrades = Upgrades::new()?;
+
+    // If one of these fails, the server that this one replaces stays.
+    inherited.name_the_only_one("pg");
+    let mut socket = inherited.listener("pg")?.map(Socket::Listening);
+    inherited.check_all_used()?;
+    let tls = match &opts.tls {
+        Some((cert, key)) => Some(load_tls_acceptor(cert, key)?),
+        None => None,
+    };
+    let lock_file = prepare_data_dir(&data_dir)?;
+    check_store(&data_dir)?;
+    inherited.ready();
+
+    let mut lock = DataDirLock::take(&lock_file, inherited.any(), || {
+        // Clients don't have to know that there are two servers.
+        if socket.is_none() {
+            let listener = Socket::bind(listen).and_then(Socket::listen);
+            socket =
+                Some(Socket::Listening(listener.map_err(|e| {
+                    std::io::Error::new(e.kind(), cannot_listen(e))
+                })?));
+        }
+        println!("Waiting for the server before this one to finish");
+        Ok(())
+    })
+    .await?;
+    // Otherwise clients can connect only after `listen` below, when branches can be managed too.
+    let socket = match socket {
+        Some(socket) => socket,
+        None => Socket::bind(listen).map_err(cannot_listen)?,
+    };
     let bound = socket.local_addr()?;
 
     let config = StoreConfig {
@@ -100,8 +130,8 @@ async fn serve(opts: ServeOptions) -> Result<(), Box<dyn std::error::Error>> {
     };
     let db = KvistDb::open_with_config(&data_dir, config)?;
     let mut server = PgWireServer::new(db.store().clone());
-    if let Some((cert, key)) = &opts.tls {
-        server = server.with_tls(load_tls_acceptor(cert, key)?);
+    if let Some(tls) = tls {
+        server = server.with_tls(tls);
     }
     let passwords = if opts.no_password {
         None
@@ -121,8 +151,10 @@ async fn serve(opts: ServeOptions) -> Result<(), Box<dyn std::error::Error>> {
                 data_dir.display()
             )
         })?;
+    let mut signals = StopSignals::new()?;
     let admin_task = tokio::spawn(admin.serve());
-    let listener = socket.listen(1024).map_err(cannot_listen)?;
+    let listener = socket.listen().map_err(cannot_listen)?;
+    let sockets = vec![("pg", share(&listener)?)];
 
     println!(
         "Kvist is listening on {bound} (data: {})",
@@ -153,30 +185,27 @@ async fn serve(opts: ServeOptions) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let (tx, mut rx) = watch::channel(false);
-    let db_shutdown = db.clone();
-    tokio::spawn(async move {
-        shutdown_signal().await;
+    let drain = server.drain();
+    let (_never, mut shutdown) = watch::channel(false);
+    let checkpoint = || async {
+        let db = db.clone();
+        let _ = tokio::task::spawn_blocking(move || db.checkpoint()).await;
+    };
+    let stop = async {
+        // A checkpoint while this server still answers makes the one at the end short.
+        let failed = |message| eprintln!("kvistdb: {message}");
+        let replaced = (upgrades.stop_requested(&mut signals, sockets, checkpoint, failed)).await;
         println!("\nShutting down Kvist...");
-        let _ = db_shutdown.checkpoint();
-        let _ = tx.send(true);
-    });
-
-    server.serve_listener(listener, &mut rx).await?;
+        signals.exit_on_next(replaced);
+        lock.mark_draining();
+        drain.finish(opts.drain_timeout).await;
+    };
+    let (served, ()) = tokio::join!(server.serve_listener(listener, &mut shutdown), stop);
+    served?;
+    checkpoint().await;
     // Dropping the task removes the socket file.
     admin_task.abort();
     let _ = admin_task.await;
+    lock.keep_until_exit();
     Ok(())
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = tokio::signal::ctrl_c();
-    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(mut term) => {
-            tokio::select! { _ = ctrl_c => {}, _ = term.recv() => {} }
-        }
-        Err(_) => {
-            let _ = ctrl_c.await;
-        }
-    }
 }
