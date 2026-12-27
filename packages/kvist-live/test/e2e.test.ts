@@ -972,6 +972,7 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
       };
       for (const cut of ["", "engine", "page", "engine", "page", ""]) {
         settled = cut !== "page";
+        const { resyncs } = engine.metrics;
         await Promise.all(
           [pool, sidePool, pool].map(async (on) => {
             const conn = await on.connect();
@@ -989,9 +990,13 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
           }),
         );
         await allRight();
+        if (cut !== "engine") continue;
+        // The pages can be right before the engine has connected again. Several cuts can lead to one
+        // resync, so how many there are depends on the speed of the machine.
+        for (let t = 0; t < 200 && engine.metrics.resyncs === resyncs; t++) await Bun.sleep(50);
+        expect(engine.metrics.resyncs).toBeGreaterThan(resyncs);
       }
       expect(torn).toBe(0);
-      expect(engine.metrics.resyncs).toBeGreaterThanOrEqual(4);
       // Without more commits, the queries stop running.
       let [runs, quiet] = [-1, 0];
       for (let t = 0; t < 100 && quiet < 5; t++) {
