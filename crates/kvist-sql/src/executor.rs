@@ -61,6 +61,8 @@ mod columns;
 mod composites;
 mod copy;
 mod ddl;
+#[cfg(test)]
+mod deferrable_tests;
 mod describe;
 mod enums;
 mod extensions;
@@ -195,6 +197,8 @@ type ReadRangeList = Vec<EncodedRange>;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct DeferredUniqueCheck {
     pub table_id: u32,
+    /// Where the catalog had the table when the row was written.
+    pub table_key: Arc<[u8]>,
     pub index_id: u32,
     /// `PREFIX_IDX | table_id | index_id | sort_key(values)` (without db_prefix).
     pub prefix: Vec<u8>,
@@ -3942,7 +3946,7 @@ impl Session {
         let base = self.base_view()?;
         let mut ov = OverlayView::new(&base);
         ov.apply_batch(&writes.batch);
-        let tables = list_tables(&ov)?;
+        let tables = tables_of_checks(&ov, &pending)?;
         let by_id: HashMap<u32, &TableSchema> = tables.iter().map(|t| (t.id, t)).collect();
         let mut immediate = Vec::new();
         let mut deferred = Vec::new();
@@ -4011,7 +4015,7 @@ impl Session {
         if checks.is_empty() {
             return Ok(());
         }
-        let tables = list_tables(view)?;
+        let tables = tables_of_checks(view, checks)?;
         let by_id: HashMap<u32, &TableSchema> = tables.iter().map(|t| (t.id, t)).collect();
         let mut seen: HashSet<&DeferredUniqueCheck> = HashSet::with_capacity(checks.len());
         for check in checks {
@@ -10234,14 +10238,42 @@ fn reject_conflict(
                 continue;
             };
             effects.unique.push(pref.clone());
+            let table_key = match pending.last() {
+                Some(last) if last.table_id == schema.id => last.table_key.clone(),
+                _ => schema.catalog_key().into(),
+            };
             pending.push(DeferredUniqueCheck {
                 table_id: schema.id,
+                table_key,
                 index_id: idx.id,
                 prefix: pref,
             });
         }
     }
     Ok(())
+}
+
+/// The tables of `checks`, without those that are gone.
+fn tables_of_checks(
+    view: &dyn KvView,
+    checks: &[DeferredUniqueCheck],
+) -> SqlResult<Vec<TableSchema>> {
+    let wanted: HashMap<u32, &[u8]> = (checks.iter())
+        .map(|c| (c.table_id, &*c.table_key))
+        .collect();
+    let mut tables = Vec::with_capacity(wanted.len());
+    for (id, key) in &wanted {
+        match view
+            .kv_get(key)?
+            .map(|raw| crate::catalog::read_table(&raw))
+            .transpose()?
+        {
+            Some(table) if table.id == *id => tables.push(table),
+            // The transaction has renamed or dropped it since.
+            _ => return list_tables(view),
+        }
+    }
+    Ok(tables)
 }
 
 /// `(a, lower(b))=(1, x)`
