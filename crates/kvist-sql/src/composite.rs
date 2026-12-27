@@ -75,14 +75,7 @@ impl From<&ColumnDef> for RowField {
 
 impl From<&ColumnInfo> for RowField {
     fn from(c: &ColumnInfo) -> Self {
-        Self {
-            name: c.name.clone(),
-            data_type: c.data_type.clone(),
-            type_name: None,
-            numeric_precision: None,
-            numeric_scale: None,
-            char_max_length: None,
-        }
+        Self::of_type(&c.name, c.data_type.clone())
     }
 }
 
@@ -93,6 +86,17 @@ impl From<Row> for Value {
 }
 
 impl RowField {
+    pub(crate) fn of_type(name: &str, data_type: DataType) -> Self {
+        Self {
+            name: name.into(),
+            data_type,
+            type_name: None,
+            numeric_precision: None,
+            numeric_scale: None,
+            char_max_length: None,
+        }
+    }
+
     /// The field as a column, for what works with those of tables.
     pub fn column(&self) -> ColumnDef {
         ColumnDef {
@@ -127,6 +131,20 @@ impl RowType {
         Self(Some(Arc::new(schema)))
     }
 
+    /// The type of the rows of a table or query, which has no name here.
+    pub(crate) fn of_fields(fields: Vec<RowField>) -> Self {
+        Self::named(CompositeSchema {
+            id: 0,
+            schema: "pg_catalog".into(),
+            name: "record".into(),
+            fields,
+        })
+    }
+
+    pub(crate) fn of_columns(columns: &[ColumnInfo]) -> Self {
+        Self::of_fields(columns.iter().map(Into::into).collect())
+    }
+
     /// The definition, unless this is a `record`.
     pub fn schema(&self) -> Option<&CompositeSchema> {
         self.0.as_deref()
@@ -150,7 +168,7 @@ impl RowType {
         let is_it = |f: &RowField| f.name.eq_ignore_ascii_case(name);
         (self.fields().iter().position(is_it)).ok_or_else(|| SqlError::Pg {
             code: "42703",
-            message: match self.schema() {
+            message: match self.schema().filter(|s| s.id != 0) {
                 Some(_) => {
                     let ty = self.display_name();
                     format!("column \"{name}\" not found in data type {ty}")
@@ -162,7 +180,7 @@ impl RowType {
 
     /// The name for messages and `format_type`, with its schema unless that is `public`.
     pub fn display_name(&self) -> String {
-        let Some(s) = self.schema() else {
+        let Some(s) = self.schema().filter(|s| s.id != 0) else {
             return "record".into();
         };
         let name = pg_quote_ident(&s.name);
@@ -274,6 +292,25 @@ impl Row {
     }
 }
 
+/// Positions of the columns that the name of a table stands for, which is its whole row. A table
+/// further out may have the same name, but comes later.
+pub(crate) fn whole_row<'a>(
+    columns: &'a [(Option<String>, String)],
+    table: &'a str,
+) -> impl Iterator<Item = usize> + 'a {
+    let is_of_table = move |(q, _): &(Option<String>, String)| {
+        q.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(table))
+    };
+    let start = columns
+        .iter()
+        .position(is_of_table)
+        .unwrap_or(columns.len());
+    (columns[start..].iter().enumerate())
+        .take_while(move |(_, c)| is_of_table(c))
+        .filter(|(_, (_, name))| name != "ctid")
+        .map(move |(i, _)| start + i)
+}
+
 /// `ty` or `ty[]`
 pub(crate) fn composite_type(ty: RowType, is_array: bool) -> DataType {
     match is_array {
@@ -310,14 +347,6 @@ pub(crate) fn cast_to_row(value: &Value, ty: &RowType) -> SqlResult<Value> {
             })?;
             let value = |field: Option<String>| field.map_or(Value::Null, Value::Text);
             fields.into_iter().map(value).collect()
-        }
-        // The rows of tables are objects in SQL.
-        Value::Jsonb(serde_json::Value::Object(object)) if !ty.is_record() => {
-            let value = |f: &RowField| match object.get(&f.name) {
-                Some(json) => crate::plpgsql::value_from_json(json, &f.data_type),
-                None => Ok(Value::Null),
-            };
-            ty.fields().iter().map(value).collect::<SqlResult<_>>()?
         }
         _ => return Err(value.cannot_cast(&DataType::Composite(ty.clone()))),
     };

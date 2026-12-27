@@ -211,29 +211,6 @@ fn is_numeric_one(n: &crate::numeric::PgNumeric) -> bool {
     n.is_finite() && !n.neg && n.weight == 0 && n.digits.as_slice() == [1]
 }
 
-/// Compute `log10(n)` for a finite positive `PgNumeric` without overflowing or underflowing `f64`.
-fn numeric_log10(n: &crate::numeric::PgNumeric) -> SqlResult<f64> {
-    if is_numeric_one(n) {
-        return Ok(0.0);
-    }
-    let near_one = (n.weight == 0 && n.digits.first() == Some(&1) && n.digits.len() > 1)
-        || (n.weight == -1 && n.digits.first() == Some(&9999));
-    if near_one {
-        let delta = n.sub(&crate::numeric::PgNumeric::from_i64(1))?;
-        let d = delta.to_f64();
-        if d != 0.0 && d.is_finite() {
-            return Ok(d.ln_1p() / std::f64::consts::LN_10);
-        }
-    }
-    let mut m = 0.0_f64;
-    let mut scale = 1.0_f64;
-    for &d in n.digits.iter().take(5) {
-        m += f64::from(d) * scale;
-        scale *= 1e-4;
-    }
-    Ok(m.log10() + 4.0 * f64::from(n.weight))
-}
-
 /// `log(x)` (base-10 logarithm) and `log(base, x)` (base-`base` logarithm).
 #[inline(never)]
 pub(crate) fn log(args: &[Value]) -> SqlResult<Value> {
@@ -249,7 +226,7 @@ pub(crate) fn log(args: &[Value]) -> SqlResult<Value> {
                 if n.special == NumericSpecial::PosInf {
                     return Ok(Value::Numeric(PgNumeric::pos_inf()));
                 }
-                PgNumeric::from_f64(numeric_log10(n)?).map(Value::Numeric)
+                n.log(&PgNumeric::from_i64(10)).map(Value::Numeric)
             }
             Value::Int64(_) | Value::Float64(_) | Value::Text(_) => {
                 let f = x.as_f64()?.unwrap();
@@ -291,23 +268,7 @@ pub(crate) fn log(args: &[Value]) -> SqlResult<Value> {
                 (_, NumericSpecial::PosInf) => return Ok(Value::Numeric(PgNumeric::pos_inf())),
                 _ => {}
             }
-            let out = if !b.neg
-                && b.weight == 0
-                && b.digits.as_slice() == [2]
-                && v.weight == 0
-                && v.digits.len() == 1
-            {
-                f64::from(v.digits[0]).log2()
-            } else {
-                let (lb, lv) = (numeric_log10(&b)?, numeric_log10(&v)?);
-                if lb == 0.0 {
-                    return Err(SqlError::numeric_overflow(
-                        "value overflows numeric format".into(),
-                    ));
-                }
-                lv / lb
-            };
-            PgNumeric::from_f64(out).map(Value::Numeric)
+            v.log(&b).map(Value::Numeric)
         }
         _ => Err(crate::extensions::undefined_function("log", args)),
     }

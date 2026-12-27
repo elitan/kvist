@@ -1,0 +1,1206 @@
+-- A chain over four tables: BEFORE changes or skips rows, AFTER writes to the next table
+# create table accounts(id int primary key, owner text not null, balance numeric(12,2) not null default 0, version int not null default 1, status text not null default 'open');
+CREATE TABLE
+# create table entries(id serial primary key, account_id int not null references accounts(id) on delete cascade, amount numeric(12,2) not null, note text);
+CREATE TABLE
+# create table audit(seq serial primary key, tbl text, op text, lvl text, old_data jsonb, new_data jsonb);
+CREATE TABLE
+# create table totals(owner text primary key, balance numeric(14,2) not null, changes int not null default 0);
+CREATE TABLE
+# create function entries_before() returns trigger language plpgsql as $$
+  begin
+    if new.amount = 0 then return null; end if;
+    new.note := coalesce(nullif(trim(new.note), ''), 'auto:' || new.amount);
+    if tg_op = 'UPDATE' and new.account_id <> old.account_id then
+      raise exception 'entry % cannot move', old.id using errcode = 'check_violation', hint = 'Delete it.';
+    end if;
+    return new;
+  end $$;
+CREATE FUNCTION
+# create function entries_after() returns trigger language plpgsql as $$
+  begin
+    if tg_op = 'INSERT' then
+      update accounts set balance = balance + new.amount where id = new.account_id;
+    elsif tg_op = 'UPDATE' then
+      update accounts set balance = balance - old.amount + new.amount where id = new.account_id;
+    else
+      update accounts set balance = balance - old.amount where id = old.account_id;
+    end if;
+    return null;
+  end $$;
+CREATE FUNCTION
+# create function accounts_before() returns trigger language plpgsql as $$
+  begin
+    new.version := old.version + 1;
+    new.status := case when new.balance < 0 then 'overdrawn' else 'open' end;
+    return new;
+  end $$;
+CREATE FUNCTION
+# create function accounts_after() returns trigger language plpgsql as $$
+  begin
+    insert into totals as t (owner, balance, changes) values (new.owner, new.balance - old.balance, 1)
+      on conflict (owner) do update set balance = t.balance + excluded.balance, changes = t.changes + 1;
+    return null;
+  end $$;
+CREATE FUNCTION
+# create function log_row() returns trigger language plpgsql as $$
+  begin
+    insert into audit(tbl, op, lvl, old_data, new_data) values (tg_table_name, tg_op, tg_level, to_jsonb(old), to_jsonb(new));
+    return coalesce(new, old);
+  end $$;
+CREATE FUNCTION
+# create trigger b_entries before insert or update on entries for each row execute function entries_before();
+CREATE TRIGGER
+# create trigger a_entries after insert or update or delete on entries for each row execute function entries_after();
+CREATE TRIGGER
+# create trigger b_accounts before update of balance on accounts for each row when (old.balance is distinct from new.balance) execute function accounts_before();
+CREATE TRIGGER
+# create trigger a_accounts after update on accounts for each row when (old.balance is distinct from new.balance) execute function accounts_after();
+CREATE TRIGGER
+# create trigger z_log after insert or update or delete on accounts for each row execute function log_row();
+CREATE TRIGGER
+# insert into accounts(id, owner) values (1,'ann'),(2,'ann'),(3,'bob')
+INSERT 0 3
+# insert into entries(account_id, amount, note) values (1,100,null),(1,-30,'  '),(2,0,'skipped'),(3,-5,'fee'),(2,12.5,'gift') returning id, account_id, amount, note
+id|account_id|amount|note
+ 1|1|100.00|auto:100.00
+ 2|1|-30.00|auto:-30.00
+ 4|3|-5.00|fee
+ 5|2|12.50|gift
+INSERT 0 4
+# select * from accounts order by id
+id|owner|balance|version|status
+ 1|ann|70.00|3|open
+ 2|ann|12.50|2|open
+ 3|bob|-5.00|2|overdrawn
+SELECT 3
+# select * from totals order by owner
+owner|balance|changes
+ ann|82.50|3
+ bob|-5.00|1
+SELECT 2
+# select seq, tbl, op, lvl, (old_data->>'balance')::numeric(12,2) as o, (new_data->>'balance')::numeric(12,2) as n, new_data->>'version' as v from audit order by seq
+seq|tbl|op|lvl|o|n|v
+ 1|accounts|INSERT|ROW|NULL|0.00|1
+ 2|accounts|INSERT|ROW|NULL|0.00|1
+ 3|accounts|INSERT|ROW|NULL|0.00|1
+ 4|accounts|UPDATE|ROW|0.00|100.00|2
+ 5|accounts|UPDATE|ROW|100.00|70.00|3
+ 6|accounts|UPDATE|ROW|0.00|-5.00|2
+ 7|accounts|UPDATE|ROW|0.00|12.50|2
+SELECT 7
+# update entries set amount = amount * 2 where account_id = 1 returning id, amount, note
+id|amount|note
+ 1|200.00|auto:100.00
+ 2|-60.00|auto:-30.00
+UPDATE 2
+# update entries set amount = 0 where id = 1 returning *
+id|account_id|amount|note
+UPDATE 0
+# update entries set account_id = 2 where id = 1
+ERROR 23514 entry 1 cannot move
+  hint: Delete it.
+# update accounts set status = 'closed' where id = 1 returning version, status
+version|status
+ 5|closed
+UPDATE 1
+# update accounts set balance = balance, status = 'kept' where id = 1 returning version, status
+version|status
+ 5|kept
+UPDATE 1
+# update accounts set owner = 'cat', balance = 1 where id = 3 returning *
+id|owner|balance|version|status
+ 3|cat|1.00|3|open
+UPDATE 1
+# delete from entries where note = 'fee' returning *
+id|account_id|amount|note
+ 4|3|-5.00|fee
+DELETE 1
+# select * from accounts order by id
+id|owner|balance|version|status
+ 1|ann|140.00|5|kept
+ 2|ann|12.50|2|open
+ 3|cat|6.00|4|open
+SELECT 3
+# select * from totals order by owner
+owner|balance|changes
+ ann|152.50|5
+ bob|-5.00|1
+ cat|11.00|2
+SELECT 3
+-- A foreign key deletes the entries, whose triggers find no account anymore
+# delete from accounts where id = 1 returning *
+id|owner|balance|version|status
+ 1|ann|140.00|5|kept
+DELETE 1
+# select * from entries order by id
+id|account_id|amount|note
+ 5|2|12.50|gift
+SELECT 1
+# select count(*), max(seq) from audit
+count|max
+ 14|14
+SELECT 1
+# select seq, op, old_data - 'balance' as o, new_data from audit where op = 'DELETE' order by seq
+seq|op|o|new_data
+ 14|DELETE|{"id": 1, "owner": "ann", "status": "kept", "version": 5}|NULL
+SELECT 1
+
+-- Savepoints undo all that triggers did
+# begin
+BEGIN
+in transaction: T
+# savepoint a
+SAVEPOINT
+in transaction: T
+# insert into entries(account_id, amount) values (2, 7),(3, 8)
+INSERT 0 2
+in transaction: T
+# select id, balance, version from accounts order by id
+id|balance|version
+ 2|19.50|3
+ 3|14.00|5
+SELECT 2
+in transaction: T
+# savepoint b
+SAVEPOINT
+in transaction: T
+# delete from entries where account_id = 2
+DELETE 2
+in transaction: T
+# select id, balance, version from accounts order by id
+id|balance|version
+ 2|0.00|5
+ 3|14.00|5
+SELECT 2
+in transaction: T
+# rollback to savepoint b
+ROLLBACK
+in transaction: T
+# select id, balance, version from accounts order by id
+id|balance|version
+ 2|19.50|3
+ 3|14.00|5
+SELECT 2
+in transaction: T
+# select owner, balance, changes from totals order by owner
+owner|balance|changes
+ ann|159.50|6
+ bob|-5.00|1
+ cat|19.00|3
+SELECT 3
+in transaction: T
+# insert into entries(account_id, amount) values (99, 1)
+ERROR 23503 insert or update on table "entries" violates foreign key constraint "entries_account_id_fkey"
+  detail: Key (account_id)=(99) is not present in table "accounts".
+  schema: public
+  table: entries
+  constraint: entries_account_id_fkey
+in transaction: E
+# rollback to savepoint a
+ROLLBACK
+in transaction: T
+# select id, balance, version from accounts order by id
+id|balance|version
+ 2|12.50|2
+ 3|6.00|4
+SELECT 2
+in transaction: T
+# select owner, balance, changes from totals order by owner
+owner|balance|changes
+ ann|152.50|5
+ bob|-5.00|1
+ cat|11.00|2
+SELECT 3
+in transaction: T
+# select count(*) from audit
+count
+ 14
+SELECT 1
+in transaction: T
+# release savepoint a
+RELEASE
+in transaction: T
+# commit
+COMMIT
+# select id, balance, version from accounts order by id
+id|balance|version
+ 2|12.50|2
+ 3|6.00|4
+SELECT 2
+
+-- Transition tables hold the final rows, and see each statement by itself
+# create table items(id int primary key, grp text, qty int, price numeric(10,2), total numeric(12,2) generated always as (qty * price) stored);
+CREATE TABLE
+# create table summary(n serial, op text, olds text, news text, diff numeric);
+CREATE TABLE
+# create function sum_ins() returns trigger language plpgsql as $$
+  begin
+    insert into summary(op, olds, news, diff) select tg_op, null, string_agg(id || ':' || qty || ':' || total, ',' order by id), sum(total) from new_rows;
+    return null;
+  end $$;
+CREATE FUNCTION
+# create function sum_upd() returns trigger language plpgsql as $$
+  declare d numeric;
+  begin
+    select sum(n.total - o.total) into d from new_rows n join old_rows o using (id);
+    insert into summary(op, olds, news, diff)
+      select tg_op, (select string_agg(id || ':' || total, ',' order by id) from old_rows), (select string_agg(id || ':' || total, ',' order by id) from new_rows), d;
+    return null;
+  end $$;
+CREATE FUNCTION
+# create function sum_del() returns trigger language plpgsql as $$
+  begin
+    insert into summary(op, olds, diff) select tg_op, string_agg(id::text, ',' order by id), -sum(total) from old_rows;
+    return null;
+  end $$;
+CREATE FUNCTION
+# create function cap_qty() returns trigger language plpgsql as $$
+  begin
+    if new.grp = 'skip' then return null; end if;
+    new.qty := least(new.qty, 10);
+    return new;
+  end $$;
+CREATE FUNCTION
+# create trigger t_cap before insert or update on items for each row execute function cap_qty();
+CREATE TRIGGER
+# create trigger t_ins after insert on items referencing new table as new_rows for each statement execute function sum_ins();
+CREATE TRIGGER
+# create trigger t_upd after update on items referencing old table as old_rows new table as new_rows for each statement execute function sum_upd();
+CREATE TRIGGER
+# create trigger t_del after delete on items referencing old table as old_rows for each statement execute function sum_del();
+CREATE TRIGGER
+# insert into items(id, grp, qty, price) values (1,'a',5,1.5),(2,'a',50,2),(3,'skip',1,1),(4,'b',null,3)
+INSERT 0 3
+# update items set qty = qty + 4 where grp = 'a'
+UPDATE 2
+# update items set qty = 1 where false
+UPDATE 0
+# delete from items where id > 100
+DELETE 0
+# insert into items(id, grp, qty, price) values (1,'a',2,9),(5,'c',1,1) on conflict (id) do update set price = excluded.price, qty = excluded.qty returning *
+id|grp|qty|price|total
+ 1|a|2|9.00|18.00
+ 5|c|1|1.00|1.00
+INSERT 0 2
+# insert into items(id, grp, qty, price) values (1,'a',2,9) on conflict do nothing
+INSERT 0 0
+# insert into items(id, grp, qty, price) select g, 'skip', 1, 1 from generate_series(10,12) g
+INSERT 0 0
+# with gone as (delete from items where id = 2 returning *), more as (insert into items(id, grp, qty, price) select id + 100, grp, qty, price from gone returning id) select * from more
+id
+ 102
+SELECT 1
+# truncate items
+TRUNCATE TABLE
+# select * from summary order by n
+n|op|olds|news|diff
+ 1|INSERT|NULL|1:5:7.50,2:10:20.00,4:10:30.00|57.50
+ 2|UPDATE|1:7.50,2:20.00|1:13.50,2:20.00|6.00
+ 3|UPDATE|NULL|NULL|NULL
+ 4|DELETE|NULL|NULL|NULL
+ 5|UPDATE|1:13.50|1:18.00|4.50
+ 6|INSERT|NULL|5:1:1.00|1.00
+ 7|INSERT|NULL|NULL|NULL
+ 8|INSERT|NULL|NULL|NULL
+ 9|DELETE|2|NULL|-20.00
+ 10|INSERT|NULL|102:10:20.00|20.00
+SELECT 10
+
+-- UPDATE OF looks at the columns in SET, not at the values, and not at what BEFORE changed
+# create table cols(id int primary key, a int, b int, c int generated always as (a + 1) stored);
+CREATE TABLE
+# create table fired(n serial, what text);
+CREATE TABLE
+# create function note_it() returns trigger language plpgsql as $$
+  begin
+    insert into fired(what) values (tg_name || ' ' || tg_when || ' ' || tg_op || ' ' || tg_level || ' ' || tg_nargs || coalesce(' ' || tg_argv[0], '') || coalesce(' ' || array_to_string(tg_argv, '+'), ''));
+    return case when tg_op = 'DELETE' then old else new end;
+  end $$;
+CREATE FUNCTION
+# create function set_b() returns trigger language plpgsql as $$ begin new.b := 100; return new; end $$;
+CREATE FUNCTION
+# create trigger c1 after update of a on cols for each row execute function note_it();
+CREATE TRIGGER
+# create trigger c2 after update of b on cols for each row execute function note_it('x');
+CREATE TRIGGER
+# create trigger c3 after update of c on cols for each row execute function note_it('x', 'y z');
+CREATE TRIGGER
+# create trigger c4 after update of b on cols for each statement execute function note_it(1, 2.5);
+CREATE TRIGGER
+# create trigger c5 before update of a on cols for each row execute function set_b();
+CREATE TRIGGER
+# create trigger c6 after update on cols for each row when (old.b is distinct from new.b) execute function note_it('when');
+CREATE TRIGGER
+# create trigger c7 after update on cols for each row when (old.* is distinct from new.*) execute function note_it('row');
+CREATE TRIGGER
+# insert into cols values (1,1,1),(2,2,2)
+INSERT 0 2
+# update cols set a = a where id = 1
+UPDATE 1
+# update cols set b = b where id = 1
+UPDATE 1
+# update cols set b = 7
+UPDATE 2
+# insert into cols values (1,5,5) on conflict (id) do update set b = excluded.b
+INSERT 0 1
+# select what from fired order by n
+what
+ c1 AFTER UPDATE ROW 0
+ c3 AFTER UPDATE ROW 2 x x+y z
+ c6 AFTER UPDATE ROW 1 when when
+ c7 AFTER UPDATE ROW 1 row row
+ c2 AFTER UPDATE ROW 1 x x
+ c3 AFTER UPDATE ROW 2 x x+y z
+ c4 AFTER UPDATE STATEMENT 2 1 1+2.5
+ c2 AFTER UPDATE ROW 1 x x
+ c3 AFTER UPDATE ROW 2 x x+y z
+ c6 AFTER UPDATE ROW 1 when when
+ c7 AFTER UPDATE ROW 1 row row
+ c2 AFTER UPDATE ROW 1 x x
+ c3 AFTER UPDATE ROW 2 x x+y z
+ c6 AFTER UPDATE ROW 1 when when
+ c7 AFTER UPDATE ROW 1 row row
+ c4 AFTER UPDATE STATEMENT 2 1 1+2.5
+ c2 AFTER UPDATE ROW 1 x x
+ c3 AFTER UPDATE ROW 2 x x+y z
+ c6 AFTER UPDATE ROW 1 when when
+ c7 AFTER UPDATE ROW 1 row row
+ c4 AFTER UPDATE STATEMENT 2 1 1+2.5
+SELECT 21
+# select * from cols order by id
+id|a|b|c
+ 1|1|5|2
+ 2|2|7|3
+SELECT 2
+# delete from fired
+DELETE 21
+
+-- The order of all kinds of triggers in one statement
+# create table ord(id int primary key, v int);
+CREATE TABLE
+# create trigger b_stmt before insert or update or delete on ord for each statement execute function note_it();
+CREATE TRIGGER
+# create trigger a_stmt after insert or update or delete on ord for each statement execute function note_it();
+CREATE TRIGGER
+# create trigger b_row2 before insert or update or delete on ord for each row execute function note_it();
+CREATE TRIGGER
+# create trigger b_row1 before insert or update or delete on ord for each row execute function note_it();
+CREATE TRIGGER
+# create trigger a_row2 after insert or update or delete on ord for each row execute function note_it();
+CREATE TRIGGER
+# create trigger a_row1 after insert or update or delete on ord for each row execute function note_it();
+CREATE TRIGGER
+# insert into ord values (1,1),(2,2)
+INSERT 0 2
+# insert into ord values (1,1),(3,3) on conflict (id) do update set v = 10
+INSERT 0 2
+# insert into ord values (1,1),(4,4) on conflict do nothing
+INSERT 0 1
+# update ord set v = v + 1 where id < 3
+UPDATE 2
+# delete from ord where id = 1
+DELETE 1
+# delete from ord where id = 77
+DELETE 0
+# select what from fired order by n
+what
+ b_stmt BEFORE INSERT STATEMENT 0
+ b_row1 BEFORE INSERT ROW 0
+ b_row2 BEFORE INSERT ROW 0
+ b_row1 BEFORE INSERT ROW 0
+ b_row2 BEFORE INSERT ROW 0
+ a_row1 AFTER INSERT ROW 0
+ a_row2 AFTER INSERT ROW 0
+ a_row1 AFTER INSERT ROW 0
+ a_row2 AFTER INSERT ROW 0
+ a_stmt AFTER INSERT STATEMENT 0
+ b_stmt BEFORE INSERT STATEMENT 0
+ b_stmt BEFORE UPDATE STATEMENT 0
+ b_row1 BEFORE INSERT ROW 0
+ b_row2 BEFORE INSERT ROW 0
+ b_row1 BEFORE UPDATE ROW 0
+ b_row2 BEFORE UPDATE ROW 0
+ b_row1 BEFORE INSERT ROW 0
+ b_row2 BEFORE INSERT ROW 0
+ a_row1 AFTER UPDATE ROW 0
+ a_row2 AFTER UPDATE ROW 0
+ a_row1 AFTER INSERT ROW 0
+ a_row2 AFTER INSERT ROW 0
+ a_stmt AFTER UPDATE STATEMENT 0
+ a_stmt AFTER INSERT STATEMENT 0
+ b_stmt BEFORE INSERT STATEMENT 0
+ b_row1 BEFORE INSERT ROW 0
+ b_row2 BEFORE INSERT ROW 0
+ b_row1 BEFORE INSERT ROW 0
+ b_row2 BEFORE INSERT ROW 0
+ a_row1 AFTER INSERT ROW 0
+ a_row2 AFTER INSERT ROW 0
+ a_stmt AFTER INSERT STATEMENT 0
+ b_stmt BEFORE UPDATE STATEMENT 0
+ b_row1 BEFORE UPDATE ROW 0
+ b_row2 BEFORE UPDATE ROW 0
+ b_row1 BEFORE UPDATE ROW 0
+ b_row2 BEFORE UPDATE ROW 0
+ a_row1 AFTER UPDATE ROW 0
+ a_row2 AFTER UPDATE ROW 0
+ a_row1 AFTER UPDATE ROW 0
+ a_row2 AFTER UPDATE ROW 0
+ a_stmt AFTER UPDATE STATEMENT 0
+ b_stmt BEFORE DELETE STATEMENT 0
+ b_row1 BEFORE DELETE ROW 0
+ b_row2 BEFORE DELETE ROW 0
+ a_row1 AFTER DELETE ROW 0
+ a_row2 AFTER DELETE ROW 0
+ a_stmt AFTER DELETE STATEMENT 0
+ b_stmt BEFORE DELETE STATEMENT 0
+ a_stmt AFTER DELETE STATEMENT 0
+SELECT 50
+# select * from ord order by id
+id|v
+ 2|3
+ 3|3
+ 4|4
+SELECT 3
+# delete from fired
+DELETE 50
+
+-- INSTEAD OF on a view over a join
+# create table people(id int primary key, name text, deleted bool not null default false);
+CREATE TABLE
+# create table emails(person int references people(id) on delete cascade, email text, primary key(person, email));
+CREATE TABLE
+# create view contacts as select p.id, p.name, e.email from people p left join emails e on e.person = p.id where not p.deleted;
+CREATE VIEW
+# create function contacts_write() returns trigger language plpgsql as $$
+  begin
+    if tg_op = 'DELETE' then
+      update people set deleted = true where id = old.id and not deleted;
+      if not found then return null; end if;
+      return old;
+    elsif tg_op = 'UPDATE' then
+      if new.name = 'nobody' then return null; end if;
+      update people set name = new.name where id = old.id;
+      update emails set email = new.email where person = old.id and email = old.email;
+      new.name := upper(new.name);
+      return new;
+    end if;
+    insert into people(id, name) values (new.id, new.name) on conflict (id) do nothing;
+    if new.email is not null then insert into emails values (new.id, new.email); end if;
+    return new;
+  end $$;
+CREATE FUNCTION
+# create trigger contacts_iud instead of insert or update or delete on contacts for each row execute function contacts_write();
+CREATE TRIGGER
+# insert into contacts values (1,'ann','ann@a'),(1,'ann','ann@b'),(2,'bob',null) returning *
+id|name|email
+ 1|ann|ann@a
+ 1|ann|ann@b
+ 2|bob|NULL
+INSERT 0 3
+# insert into contacts(id, name) select 3, 'cat' returning id, email
+id|email
+ 3|NULL
+INSERT 0 1
+# select * from contacts order by id, email
+id|name|email
+ 1|ann|ann@a
+ 1|ann|ann@b
+ 2|bob|NULL
+ 3|cat|NULL
+SELECT 4
+# update contacts set name = name || '!', email = replace(email, '@', '.') where id = 1 returning id, name, email
+id|name|email
+ 1|ANN!|ann.a
+ 1|ANN!|ann.b
+UPDATE 2
+# update contacts set name = 'nobody'
+UPDATE 0
+# delete from contacts where id = 1 returning *
+id|name|email
+ 1|ann!|ann.a
+DELETE 1
+# delete from contacts c using people p where p.id = c.id and p.name = 'cat' returning c.id, p.name
+id|name
+ 3|cat
+DELETE 1
+# select * from contacts order by id, email
+id|name|email
+ 2|bob|NULL
+SELECT 1
+# select * from people order by id
+id|name|deleted
+ 1|ann!|t
+ 2|bob|f
+ 3|cat|t
+SELECT 3
+# drop trigger contacts_iud on contacts
+DROP TRIGGER
+
+-- A block with an exception handler undoes only what it did itself
+# create table src(id int primary key, v text);
+CREATE TABLE
+# create table dst(id int primary key, v text check (v <> 'bad'));
+CREATE TABLE
+# create table problems(n serial primary key, state text, msg text, con text, tab text);
+CREATE TABLE
+# create function copy_row() returns trigger language plpgsql as $$
+  declare s text; m text; c text; t text;
+  begin
+    new.v := new.v || '';
+    begin
+      insert into dst values (new.id * 1000, 'first');
+      insert into dst values (new.id, new.v);
+      delete from dst where id = new.id * 1000;
+    exception
+      when check_violation or unique_violation then
+        get stacked diagnostics s = returned_sqlstate, m = message_text, c = constraint_name, t = table_name;
+        insert into problems(state, msg, con, tab) values (s, m, c, t);
+        new.v := 'failed: ' || sqlstate;
+      when division_by_zero then null;
+    end;
+    return new;
+  end $$;
+CREATE FUNCTION
+# create trigger copy_row before insert on src for each row execute function copy_row();
+CREATE TRIGGER
+# insert into dst values (2, 'here')
+INSERT 0 1
+# insert into src values (1,'ok'),(2,'dup'),(3,'bad'),(4,'fine') returning *
+id|v
+ 1|ok
+ 2|failed: 23505
+ 3|failed: 23514
+ 4|fine
+INSERT 0 4
+# select * from dst order by id
+id|v
+ 1|ok
+ 2|here
+ 4|fine
+SELECT 3
+# select * from problems order by n
+n|state|msg|con|tab
+ 1|23505|duplicate key value violates unique constraint "dst_pkey"|dst_pkey|dst
+ 2|23514|new row for relation "dst" violates check constraint "dst_v_check"|dst_v_check|dst
+SELECT 2
+# insert into src values (5,'ok'),(1,'again')
+ERROR 23505 duplicate key value violates unique constraint "src_pkey"
+  detail: Key (id)=(1) already exists.
+  schema: public
+  table: src
+  constraint: src_pkey
+# select * from dst order by id
+id|v
+ 1|ok
+ 2|here
+ 4|fine
+SELECT 3
+# begin; insert into src values (6,'six'); savepoint s; insert into src values (7,'bad'); rollback to s; insert into src values (8,'bad'); commit;
+BEGIN
+INSERT 0 1
+SAVEPOINT
+INSERT 0 1
+ROLLBACK
+INSERT 0 1
+COMMIT
+# select * from src order by id
+id|v
+ 1|ok
+ 2|failed: 23505
+ 3|failed: 23514
+ 4|fine
+ 6|six
+ 8|failed: 23514
+SELECT 6
+# select * from dst order by id
+id|v
+ 1|ok
+ 2|here
+ 4|fine
+ 6|six
+SELECT 4
+# select state, tab from problems order by n
+state|tab
+ 23505|dst
+ 23514|dst
+ 23514|dst
+SELECT 3
+
+-- Triggers that write to their own table
+# create table tree(id int primary key, parent int references tree(id) on delete cascade, depth int not null default 0, kids int not null default 0);
+CREATE TABLE
+# create function tree_ins() returns trigger language plpgsql as $$
+  begin
+    select depth + 1 into new.depth from tree where id = new.parent;
+    new.depth := coalesce(new.depth, 0);
+    return new;
+  end $$;
+CREATE FUNCTION
+# create function tree_count() returns trigger language plpgsql as $$
+  begin
+    update tree set kids = kids + case tg_op when 'INSERT' then 1 else -1 end where id = coalesce(new.parent, old.parent);
+    return null;
+  end $$;
+CREATE FUNCTION
+# create trigger tree_ins before insert on tree for each row execute function tree_ins();
+CREATE TRIGGER
+# create trigger tree_count after insert or delete on tree for each row execute function tree_count();
+CREATE TRIGGER
+# insert into tree(id, parent) values (1,null),(2,1),(3,2),(4,2),(5,1)
+INSERT 0 5
+# select * from tree order by id
+id|parent|depth|kids
+ 1|NULL|0|2
+ 2|1|1|2
+ 3|2|2|0
+ 4|2|2|0
+ 5|1|1|0
+SELECT 5
+# delete from tree where id = 3
+DELETE 1
+# select * from tree order by id
+id|parent|depth|kids
+ 1|NULL|0|2
+ 2|1|1|1
+ 4|2|2|0
+ 5|1|1|0
+SELECT 4
+# delete from tree where id = 2 returning id, kids
+id|kids
+ 2|1
+DELETE 1
+# select * from tree order by id
+id|parent|depth|kids
+ 1|NULL|0|1
+ 5|1|1|0
+SELECT 2
+# create function self_change() returns trigger language plpgsql as $$ begin update tree set kids = 50 where id = old.id; return old; end $$;
+CREATE FUNCTION
+# create trigger self_change before delete on tree for each row execute function self_change();
+CREATE TRIGGER
+# delete from tree where id = 5
+ERROR 27000 tuple to be deleted was already modified by an operation triggered by the current command
+  hint: Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+# drop trigger self_change on tree
+DROP TRIGGER
+
+-- What a trigger may return, and what it sees
+# create table rets(id int primary key, v int);
+CREATE TABLE
+# create function no_return() returns trigger language plpgsql as $$ begin new.v := 1; end $$;
+CREATE FUNCTION
+# create function other_row() returns trigger language plpgsql as $$ declare r record; begin select 1 as x into r; return r; end $$;
+CREATE FUNCTION
+# create function see_count() returns trigger language plpgsql as $$ begin new.v := (select count(*) from rets); return new; end $$;
+CREATE FUNCTION
+# create trigger r before insert on rets for each row execute function no_return();
+CREATE TRIGGER
+# insert into rets values (1,1)
+ERROR 2F005 control reached end of trigger procedure without RETURN
+# drop trigger r on rets; create trigger r before insert on rets for each row execute function other_row();
+DROP TRIGGER
+CREATE TRIGGER
+# insert into rets values (1,1)
+ERROR 42804 returned row structure does not match the structure of the triggering table
+  detail: Number of returned columns (1) does not match expected column count (2).
+# drop trigger r on rets; create trigger r before insert on rets for each row execute function see_count();
+DROP TRIGGER
+CREATE TRIGGER
+# insert into rets values (1,-1),(2,-1),(3,-1) returning *
+id|v
+ 1|0
+ 2|1
+ 3|2
+INSERT 0 3
+# insert into rets select g, -1 from generate_series(4,5) g returning *
+id|v
+ 4|3
+ 5|4
+INSERT 0 2
+# create or replace trigger r after insert on rets for each row execute function no_return();
+CREATE TRIGGER
+# insert into rets values (6,1)
+ERROR 2F005 control reached end of trigger procedure without RETURN
+# select * from rets order by id
+id|v
+ 1|0
+ 2|1
+ 3|2
+ 4|3
+ 5|4
+SELECT 5
+# create trigger r before insert on rets for each row execute function see_count();
+ERROR 42710 trigger "r" for relation "rets" already exists
+# create trigger bad after insert on rets for each row when (old.v > 1) execute function see_count();
+ERROR 42P17 INSERT trigger's WHEN condition cannot reference OLD values
+# create trigger bad before insert on rets for each statement when (new.v > 1) execute function see_count();
+ERROR 42P17 statement trigger's WHEN condition cannot reference column values
+# create trigger bad before update on rets referencing old table as o for each row execute function see_count();
+ERROR 42P17 transition table name can only be specified for an AFTER trigger
+# create trigger bad instead of insert on rets for each row execute function see_count();
+ERROR 42809 "rets" is a table
+  detail: Tables cannot have INSTEAD OF triggers.
+# create trigger bad before update of nope on rets for each row execute function see_count();
+ERROR 42703 column "nope" of relation "rets" does not exist
+# create trigger bad before update on nope for each row execute function see_count();
+ERROR 42P01 relation "nope" does not exist
+# drop trigger nope on rets
+ERROR 42704 trigger "nope" for table "rets" does not exist
+# drop trigger if exists nope on rets
+DROP TRIGGER
+# drop function see_count()
+DROP FUNCTION
+# select see_count()
+ERROR 42883 function see_count() does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+
+-- Session state and errors in triggers
+# create table strict_t(id int primary key, v int);
+CREATE TABLE
+# create function strict_f() returns trigger language plpgsql as $$
+  begin
+    if new.v > 10 then raise exception using message = format('%s is too much', new.v), detail = format('row %s', new.id), errcode = 'P0042', table = tg_table_name, column = 'v'; end if;
+    assert new.v is not null, 'v is null';
+    new.v := 100 / new.v;
+    return new;
+  end $$;
+CREATE FUNCTION
+# create trigger strict_f before insert or update on strict_t for each row execute function strict_f();
+CREATE TRIGGER
+# insert into strict_t values (1,5),(2,11)
+ERROR P0042 11 is too much
+  detail: row 2
+  table: strict_t
+  column: v
+# insert into strict_t values (1,5),(2,0)
+ERROR 22012 division by zero
+# insert into strict_t values (1,5),(2,null)
+ERROR P0004 v is null
+# insert into strict_t values (1,5),(2,7) returning *
+id|v
+ 1|20
+ 2|14
+INSERT 0 2
+# update strict_t set v = v - 14 returning *
+ERROR 22012 division by zero
+# select * from strict_t
+id|v
+ 1|20
+ 2|14
+SELECT 2
+# select tgname, tgenabled, tgtype, tgnargs from pg_trigger where not tgisinternal and tgrelid = 'cols'::regclass order by tgname
+tgname|tgenabled|tgtype|tgnargs
+ c1|O|17|0
+ c2|O|17|1
+ c3|O|17|2
+ c4|O|16|2
+ c5|O|19|0
+ c6|O|17|1
+ c7|O|17|1
+SELECT 7
+# select pg_get_triggerdef(oid) from pg_trigger where not tgisinternal and tgrelid in ('cols'::regclass, 'items'::regclass, 'accounts'::regclass) order by tgname
+pg_get_triggerdef
+ CREATE TRIGGER a_accounts AFTER UPDATE ON public.accounts FOR EACH ROW WHEN ((old.balance IS DISTINCT FROM new.balance)) EXECUTE FUNCTION accounts_after()
+ CREATE TRIGGER b_accounts BEFORE UPDATE OF balance ON public.accounts FOR EACH ROW WHEN ((old.balance IS DISTINCT FROM new.balance)) EXECUTE FUNCTION accounts_before()
+ CREATE TRIGGER c1 AFTER UPDATE OF a ON public.cols FOR EACH ROW EXECUTE FUNCTION note_it()
+ CREATE TRIGGER c2 AFTER UPDATE OF b ON public.cols FOR EACH ROW EXECUTE FUNCTION note_it('x')
+ CREATE TRIGGER c3 AFTER UPDATE OF c ON public.cols FOR EACH ROW EXECUTE FUNCTION note_it('x', 'y z')
+ CREATE TRIGGER c4 AFTER UPDATE OF b ON public.cols FOR EACH STATEMENT EXECUTE FUNCTION note_it('1', '2.5')
+ CREATE TRIGGER c5 BEFORE UPDATE OF a ON public.cols FOR EACH ROW EXECUTE FUNCTION set_b()
+ CREATE TRIGGER c6 AFTER UPDATE ON public.cols FOR EACH ROW WHEN ((old.b IS DISTINCT FROM new.b)) EXECUTE FUNCTION note_it('when')
+ CREATE TRIGGER c7 AFTER UPDATE ON public.cols FOR EACH ROW WHEN ((old.* IS DISTINCT FROM new.*)) EXECUTE FUNCTION note_it('row')
+ CREATE TRIGGER t_cap BEFORE INSERT OR UPDATE ON public.items FOR EACH ROW EXECUTE FUNCTION cap_qty()
+ CREATE TRIGGER t_del AFTER DELETE ON public.items REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION sum_del()
+ CREATE TRIGGER t_ins AFTER INSERT ON public.items REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION sum_ins()
+ CREATE TRIGGER t_upd AFTER UPDATE ON public.items REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION sum_upd()
+ CREATE TRIGGER z_log AFTER INSERT OR DELETE OR UPDATE ON public.accounts FOR EACH ROW EXECUTE FUNCTION log_row()
+SELECT 14
+
+-- Changes to keys that foreign keys pass on, with triggers on each side
+# create table par(id int primary key, v text);
+CREATE TABLE
+# create table chi(id int primary key, pid int default 0 references par(id) on update cascade on delete set default, v text);
+CREATE TABLE
+# create table chi2(id int primary key, pid int references par(id) on update cascade on delete set null);
+CREATE TABLE
+# create function log_change() returns trigger language plpgsql as $$
+  begin
+    insert into fired(what) values (tg_table_name || ' ' || tg_op || ' ' || coalesce(old::text, '-') || ' ' || coalesce(new::text, '-'));
+    return coalesce(new, old);
+  end $$;
+CREATE FUNCTION
+# create function log_tables() returns trigger language plpgsql as $$
+  begin
+    insert into fired(what) select tg_table_name || ' all ' || (select count(*) from o) || ' ' || (select string_agg(n::text, ',' order by n.id) from n);
+    return null;
+  end $$;
+CREATE FUNCTION
+# create trigger p_log after update or delete on par for each row execute function log_change();
+CREATE TRIGGER
+# create trigger c_log before update or delete on chi for each row execute function log_change();
+CREATE TRIGGER
+# create trigger c2_log after update of pid on chi2 for each row execute function log_change();
+CREATE TRIGGER
+# create trigger c2_all after update on chi2 referencing old table as o new table as n for each statement execute function log_tables();
+CREATE TRIGGER
+# insert into par values (0,'zero'),(1,'one'),(2,'two'); insert into chi values (1,1,'a'),(2,1,'b'),(3,2,'c'); insert into chi2 values (1,1),(2,2),(3,1);
+INSERT 0 3
+INSERT 0 3
+INSERT 0 3
+# update par set id = 10 where id = 1
+UPDATE 1
+# select what from fired order by n
+what
+ chi UPDATE (1,1,a) (1,10,a)
+ chi UPDATE (2,1,b) (2,10,b)
+ par UPDATE (1,one) (10,one)
+ chi2 UPDATE (1,1) (1,10)
+ chi2 UPDATE (3,1) (3,10)
+ chi2 all 2 (1,10),(3,10)
+SELECT 6
+# delete from fired
+DELETE 6
+# delete from par where id = 10
+DELETE 1
+# select what from fired order by n
+what
+ chi UPDATE (1,10,a) (1,0,a)
+ chi UPDATE (2,10,b) (2,0,b)
+ par DELETE (10,one) -
+ chi2 UPDATE (1,10) (1,)
+ chi2 UPDATE (3,10) (3,)
+ chi2 all 2 (1,),(3,)
+SELECT 6
+# select * from chi order by id
+id|pid|v
+ 1|0|a
+ 2|0|b
+ 3|2|c
+SELECT 3
+# select * from chi2 order by id
+id|pid
+ 1|NULL
+ 2|2
+ 3|NULL
+SELECT 3
+# create function keep() returns trigger language plpgsql as $$ begin return null; end $$;
+CREATE FUNCTION
+# create trigger c_keep before update on chi for each row execute function keep();
+CREATE TRIGGER
+# delete from par where id = 2
+ERROR 23503 update or delete on table "par" violates foreign key constraint "chi_pid_fkey" on table "chi"
+  detail: Key (id)=(2) is still referenced from table "chi".
+  schema: public
+  table: chi
+  constraint: chi_pid_fkey
+# select * from chi where id = 3
+id|pid|v
+ 3|2|c
+SELECT 1
+
+-- Depth and order, also of what foreign keys do
+# drop table if exists t1, t2, s, k, e, r
+DROP TABLE
+# create table lg(n serial, m text)
+CREATE TABLE
+# create function say() returns trigger language plpgsql as $$ begin insert into lg(m) values (tg_table_name || '.' || tg_name || ' ' || tg_op || ' ' || tg_level || ' d' || pg_trigger_depth()); if tg_level = 'STATEMENT' or tg_when = 'AFTER' then return null; end if; return case when tg_op = 'DELETE' then old else new end; end $$;
+CREATE FUNCTION
+# create table a(id int primary key); create table b(id int primary key, a int references a on delete cascade on update cascade); create table c(id int primary key, b int references b on delete cascade, a int references a on delete set null);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+# create trigger t_a after delete or update on a for each row execute function say(); create trigger t_as after delete or update on a for each statement execute function say(); create trigger t_b after delete or update on b for each row execute function say(); create trigger t_bb before delete or update on b for each row execute function say(); create trigger t_bs after delete on b for each statement execute function say(); create trigger t_bbs before delete on b for each statement execute function say(); create trigger t_c after delete or update on c for each row execute function say(); create trigger t_cs after delete on c for each statement execute function say();
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+CREATE TRIGGER
+# insert into a values (1),(2); insert into b values (1,1),(2,1),(3,2); insert into c values (1,1,1),(2,2,null),(3,3,1),(4,3,null)
+INSERT 0 2
+INSERT 0 3
+INSERT 0 4
+# delete from a where id = 1
+DELETE 1
+# select m from lg order by n
+m
+ b.t_bbs DELETE STATEMENT d2
+ b.t_bb DELETE ROW d2
+ b.t_bb DELETE ROW d2
+ a.t_a DELETE ROW d1
+ a.t_as DELETE STATEMENT d1
+ b.t_b DELETE ROW d1
+ b.t_b DELETE ROW d1
+ b.t_bs DELETE STATEMENT d1
+ c.t_c UPDATE ROW d1
+ c.t_c UPDATE ROW d1
+ c.t_c DELETE ROW d1
+ c.t_c DELETE ROW d1
+ c.t_cs DELETE STATEMENT d1
+SELECT 13
+# truncate lg
+TRUNCATE TABLE
+# update a set id = 5 where id = 2
+UPDATE 1
+# select m from lg order by n
+m
+ b.t_bb UPDATE ROW d2
+ a.t_a UPDATE ROW d1
+ a.t_as UPDATE STATEMENT d1
+ b.t_b UPDATE ROW d1
+SELECT 4
+# truncate lg
+TRUNCATE TABLE
+# delete from a
+DELETE 1
+# select m from lg order by n
+m
+ b.t_bbs DELETE STATEMENT d2
+ b.t_bb DELETE ROW d2
+ a.t_a DELETE ROW d1
+ a.t_as DELETE STATEMENT d1
+ b.t_b DELETE ROW d1
+ b.t_bs DELETE STATEMENT d1
+ c.t_c DELETE ROW d1
+ c.t_c DELETE ROW d1
+ c.t_cs DELETE STATEMENT d1
+SELECT 9
+# truncate lg
+TRUNCATE TABLE
+# insert into a values (1); insert into a values (2),(1) on conflict do nothing; select count(*) from lg
+INSERT 0 1
+INSERT 0 1
+count
+ 0
+SELECT 1
+-- nested statement inside trigger
+# create table t1(id int primary key, v int); create table t2(id int primary key, v int);
+CREATE TABLE
+CREATE TABLE
+# create function f1() returns trigger language plpgsql as $$ declare n int; begin update t2 set v = v + new.v where id <= new.id; get diagnostics n = row_count; insert into lg(m) values ('rows ' || n || found::text); insert into t2 values (new.id + 10, new.v) on conflict (id) do update set v = t2.v + 100; return new; end $$;
+CREATE FUNCTION
+# create trigger x after insert or update on t1 for each row execute function f1();
+CREATE TRIGGER
+# insert into t2 values (1,0),(2,0); insert into t1 values (1,1),(2,2); update t1 set v = 5;
+INSERT 0 2
+INSERT 0 2
+UPDATE 2
+# select * from t2 order by id
+id|v
+ 1|13
+ 2|7
+ 11|101
+ 12|102
+SELECT 4
+# select m from lg order by n
+m
+ rows 1true
+ rows 2true
+ rows 1true
+ rows 2true
+SELECT 4
+-- recursion
+# create table r(id int primary key, d int); create function rf() returns trigger language plpgsql as $$ begin if new.d > 0 then insert into r values (new.id * 10, new.d - 1); insert into r values (new.id * 10 + 1, new.d - 1); end if; insert into lg(m) values ('r' || new.id || ' ' || pg_trigger_depth()); return null; end $$; create trigger rf after insert on r for each row execute function rf();
+CREATE TABLE
+CREATE FUNCTION
+CREATE TRIGGER
+# truncate lg; insert into r values (1, 2), (2, 1);
+TRUNCATE TABLE
+INSERT 0 2
+# select * from r order by id
+id|d
+ 1|2
+ 2|1
+ 10|1
+ 11|1
+ 20|0
+ 21|0
+ 100|0
+ 101|0
+ 110|0
+ 111|0
+SELECT 10
+# select m from lg order by n
+m
+ r100 3
+ r101 3
+ r10 2
+ r110 3
+ r111 3
+ r11 2
+ r1 1
+ r20 2
+ r21 2
+ r2 1
+SELECT 10
+-- transition tables with row triggers and joins; statement called twice
+# create table s(id int primary key, v int); create function sf() returns trigger language plpgsql as $$ declare c int; begin select count(*) into c from nt; insert into lg(m) values (tg_op || new.id || ' of ' || c || ' avg ' || (select round(avg(v), 2) from nt)); return null; end $$; create trigger sf after insert on s referencing new table as nt for each row execute function sf(); create trigger su after update on s referencing new table as nt for each row execute function sf();
+CREATE TABLE
+CREATE FUNCTION
+CREATE TRIGGER
+CREATE TRIGGER
+# truncate lg; insert into s values (1,1),(2,4); insert into s values (3,3); insert into s values (3,9),(4,1) on conflict (id) do update set v = excluded.v;
+TRUNCATE TABLE
+INSERT 0 2
+INSERT 0 1
+INSERT 0 2
+# insert into s values (7,7);
+INSERT 0 1
+# with x as (update s set v = 0 where id = 7 returning *) insert into s select id + 100, v from x
+INSERT 0 1
+# select m from lg order by n
+m
+ INSERT1 of 2 avg 2.50
+ INSERT2 of 2 avg 2.50
+ INSERT3 of 1 avg 3.00
+ UPDATE3 of 1 avg 9.00
+ INSERT4 of 1 avg 1.00
+ INSERT7 of 1 avg 7.00
+ UPDATE7 of 1 avg 0.00
+ INSERT107 of 1 avg 0.00
+SELECT 8
+-- update moving pk, before trigger changing key
+# create table k(id int primary key, v text unique); create function kf() returns trigger language plpgsql as $$ begin new.id := new.id + 100; new.v := new.v || new.id; return new; end $$; create trigger kf before insert or update on k for each row execute function kf();
+CREATE TABLE
+CREATE FUNCTION
+CREATE TRIGGER
+# insert into k values (1,'a'),(2,'b') returning *
+id|v
+ 101|a101
+ 102|b102
+INSERT 0 2
+# insert into k values (1,'z') on conflict (id) do update set v = 'conf' returning *
+id|v
+ 201|conf201
+INSERT 0 1
+# update k set v = 'c' where id = 102 returning *
+id|v
+ 202|c202
+UPDATE 1
+# select * from k order by id
+id|v
+ 201|conf201
+ 202|c202
+SELECT 2
+# insert into k values (101,'a') on conflict (id) do nothing
+INSERT 0 0
+# select id from k where v = 'c202'
+id
+ 202
+SELECT 1
+-- error in after trigger undone in block
+# create table e(id int primary key); create function ef() returns trigger language plpgsql as $$ begin if new.id = 3 then raise exception 'three'; end if; insert into lg(m) values ('e' || new.id); return null; end $$; create trigger ef after insert on e for each row execute function ef();
+CREATE TABLE
+CREATE FUNCTION
+CREATE TRIGGER
+# truncate lg
+TRUNCATE TABLE
+# create function tryit(n int) returns text language plpgsql as $$ begin insert into e select generate_series(1, n); return 'ok'; exception when raise_exception then return 'caught ' || sqlerrm || ' ' || (select count(*) from e); end $$;
+CREATE FUNCTION
+# select tryit(4)
+tryit
+ caught three 0
+SELECT 1
+# select tryit(2)
+tryit
+ ok
+SELECT 1
+# select (select count(*) from e), (select string_agg(m, ',' order by n) from lg)
+count|string_agg
+ 2|e1,e2
+SELECT 1
+# begin; savepoint a; insert into e values (9); savepoint b; insert into e values (8); release b; rollback to a; insert into e values (7); commit; select string_agg(m, ',' order by n) from lg; select * from e order by id;
+BEGIN
+SAVEPOINT
+INSERT 0 1
+SAVEPOINT
+INSERT 0 1
+RELEASE
+ROLLBACK
+INSERT 0 1
+COMMIT
+string_agg
+ e1,e2,e7
+SELECT 1
+id
+ 1
+ 2
+ 7
+SELECT 3
+-- copy
+# create table cp(id int, v text default 'd'); create trigger cp1 before insert on cp for each row execute function say();
+CREATE TABLE
+CREATE TRIGGER
+-- serial columns in triggers
+# create table seqt(id serial primary key, v text); create function sq() returns trigger language plpgsql as $$ begin insert into lg(m) values ('id ' || new.id); new.v := lower(new.v); return new; end $$; create trigger sq before insert on seqt for each row execute function sq();
+CREATE TABLE
+CREATE FUNCTION
+CREATE TRIGGER
+# insert into seqt(v) values ('A'),('B') returning id, v
+id|v
+ 1|a
+ 2|b
+INSERT 0 2
+# insert into seqt(v) select 'C' || g from generate_series(1, 2) g returning id, v
+id|v
+ 3|c1
+ 4|c2
+INSERT 0 2
+# select string_agg(m, ',' order by n) from lg
+string_agg
+ e1,e2,e7,id 1,id 2,id 3,id 4
+SELECT 1
+-- not null and checks after before-trigger
+# create table nn(id int primary key, v int not null, w int check (w > 0)); create function nf() returns trigger language plpgsql as $$ begin new.v := coalesce(new.v, 1); new.w := abs(new.w); return new; end $$; create trigger nf before insert or update on nn for each row execute function nf();
+CREATE TABLE
+CREATE FUNCTION
+CREATE TRIGGER
+# insert into nn values (1, null, -5), (2, 2, null) returning *
+id|v|w
+ 1|1|5
+ 2|2|NULL
+INSERT 0 2
+# update nn set v = null, w = -w returning *
+id|v|w
+ 1|1|5
+ 2|1|NULL
+UPDATE 2
+# insert into nn(id) values (3) returning *
+id|v|w
+ 3|1|NULL
+INSERT 0 1
+-- column default / generated seen by before trigger
+# create table g(id int primary key, a int default 7, b int generated always as (a * 2) stored); create function gf() returns trigger language plpgsql as $$ begin insert into lg(m) values ('g ' || coalesce(new.a::text, '-') || ' ' || coalesce(new.b::text, '-') || case when tg_op = 'UPDATE' then ' ' || old.b else '' end); new.a := new.a + 1; return new; end $$; create trigger gf before insert or update on g for each row execute function gf();
+CREATE TABLE
+CREATE FUNCTION
+CREATE TRIGGER
+# truncate lg; insert into g(id) values (1) returning *; insert into g values (2, 1) returning *; update g set a = 10 where id = 1 returning *;
+TRUNCATE TABLE
+id|a|b
+ 1|8|16
+INSERT 0 1
+id|a|b
+ 2|2|4
+INSERT 0 1
+id|a|b
+ 1|11|22
+UPDATE 1
+# select m from lg order by n
+m
+ g 7 -
+ g 1 -
+ g 10 - 16
+SELECT 3
+# create or replace function gf() returns trigger language plpgsql as $$ begin new.b := 999; return new; end $$;
+CREATE FUNCTION
+# insert into g values (3, 1) returning *
+id|a|b
+ 3|1|2
+INSERT 0 1
+# update g set a = a where id = 3 returning *
+id|a|b
+ 3|1|2
+UPDATE 1

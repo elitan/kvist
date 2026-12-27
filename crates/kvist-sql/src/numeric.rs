@@ -57,6 +57,8 @@ pub struct PgNumeric {
     pub special: NumericSpecial,
 }
 
+const LN_10: f64 = std::f64::consts::LN_10;
+
 impl PgNumeric {
     pub fn zero() -> Self {
         Self {
@@ -732,6 +734,84 @@ impl PgNumeric {
     /// Divide `self / other` and round half-away-from-zero to `rscale` decimal fractional digits.
     pub fn div_with_scale(&self, other: &Self, rscale: u16) -> SqlResult<Self> {
         self.div_internal(other, rscale, true)
+    }
+
+    /// The logarithm to `base`, with as many digits as `log_var` of PostgreSQL gives. Both must be
+    /// above zero and finite, and `base` can't be 1.
+    pub fn log(&self, base: &Self) -> SqlResult<Self> {
+        let (base_digits, digits) = (base.ln_magnitude()?, self.ln_magnitude()?);
+        let magnitude = digits - base_digits;
+        let scale = (16 - magnitude)
+            .max(i32::from(base.dscale))
+            .max(i32::from(self.dscale))
+            .clamp(0, 1000);
+        let base_scale = (scale + magnitude - base_digits + 8).max(0);
+        let ln = self.ln((scale - base_digits + 8).max(0))?;
+        ln.div_with_scale(&base.ln(base_scale)?, scale as u16)
+    }
+
+    /// About how many digits the natural logarithm has before the point, or, if negative, zeros
+    /// after it: `estimate_ln_dweight` of PostgreSQL.
+    fn ln_magnitude(&self) -> SqlResult<i32> {
+        let first = |n: &Self| n.digits.first().copied().unwrap_or(0);
+        let one = Self::from_i64(1);
+        let is_near_one = *self >= Self::parse("0.9")? && *self <= Self::parse("1.1")?;
+        if is_near_one {
+            let x = self.sub(&one)?;
+            return Ok(match first(&x).checked_ilog10() {
+                Some(digits) => i32::from(x.weight) * 4 + digits as i32,
+                None => 0,
+            });
+        }
+        let second = self.digits.get(1).copied().unwrap_or(0);
+        let leading = f64::from(first(self)) * 10_000.0 + f64::from(second);
+        let ln = leading.ln() + f64::from((i32::from(self.weight) - 1) * 4) * LN_10;
+        Ok(ln.abs().log10() as i32)
+    }
+
+    /// The natural logarithm, with about `scale` correct digits after the point.
+    fn ln(&self, scale: i32) -> SqlResult<Self> {
+        // The rounding errors of all steps stay below these extra digits.
+        let scale = (scale + 12) as u16;
+        let one = Self::from_i64(1);
+        // Take out a power of ten, so that the rest is close to 1.
+        let mut rest = self.clone();
+        rest.weight = 0;
+        rest.digits.truncate(usize::from(scale) / 4 + 4);
+        rest.normalize();
+        rest.dscale = (rest.digits.len() as u16 - 1) * 4;
+        let mut power = i64::from(self.weight) * 4;
+        let (tenth, limit) = (Self::parse("0.1")?, Self::parse("3.2")?);
+        while rest > limit {
+            rest = rest.mul(&tenth)?;
+            power += 1;
+        }
+        let z = |a: &Self| a.sub(&one)?.div_with_scale(&a.add(&one)?, scale);
+        let ln = Self::twice_atanh(&z(&rest)?, scale)?;
+        if power == 0 {
+            return Ok(ln);
+        }
+        // ln(10) = 3 * ln(2) + ln(1.25)
+        let ln_2 = Self::twice_atanh(&z(&Self::from_i64(2))?, scale)?;
+        let ln_10 = (ln_2.mul(&Self::from_i64(3))?)
+            .add(&Self::twice_atanh(&z(&Self::parse("1.25")?)?, scale)?)?;
+        ln.add(&ln_10.mul(&Self::from_i64(power))?)
+    }
+
+    /// `2 * (z + z^3 / 3 + z^5 / 5 + ...)`
+    fn twice_atanh(z: &Self, scale: u16) -> SqlResult<Self> {
+        let square = z.mul(z)?.round(i32::from(scale))?;
+        let mut power = z.clone();
+        let mut sum = z.clone();
+        for n in (3..).step_by(2) {
+            power = power.mul(&square)?.round(i32::from(scale))?;
+            let term = power.div_with_scale(&Self::from_i64(n), scale)?;
+            if term.is_zero() {
+                break;
+            }
+            sum = sum.add(&term)?;
+        }
+        sum.add(&sum)
     }
 
     pub fn rem(&self, other: &Self) -> SqlResult<Self> {

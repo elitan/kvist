@@ -265,10 +265,24 @@ impl SqlError {
     }
 
     pub fn undefined_operator(signature: String) -> Self {
+        let hint = "No operator matches the given name and argument types. You might need to add \
+                    explicit type casts.";
+        Self::no_operator(&signature, hint)
+    }
+
+    /// For an operator with one operand, like `- text`.
+    pub fn undefined_prefix_operator(signature: String) -> Self {
+        let hint = "No operator matches the given name and argument type. You might need to add \
+                    an explicit type cast.";
+        Self::no_operator(&signature, hint)
+    }
+
+    fn no_operator(signature: &str, hint: &str) -> Self {
         Self::Pg {
             code: "42883",
             message: format!("operator does not exist: {signature}"),
         }
+        .with_hint(hint)
     }
 
     pub fn float_range(what: &str) -> Self {

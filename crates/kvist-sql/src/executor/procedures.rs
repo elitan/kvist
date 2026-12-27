@@ -100,12 +100,13 @@ pub(super) fn not_a_procedure(name: &str) -> SqlError {
 
 /// The other kind of routine has this name.
 pub(super) fn wrong_kind(function: &FunctionSchema, wanted: FunctionKind) -> SqlError {
-    let e = SqlError::Pg {
-        code: "42809",
-        message: format!("{} is not a {}", function.signature(), wanted.name()),
+    let (is, hint) = match wanted {
+        FunctionKind::Function => ("is a procedure", "To call a procedure, use CALL."),
+        FunctionKind::Procedure => ("is not a procedure", "To call a function, use SELECT."),
     };
-    match wanted {
-        FunctionKind::Function => e.with_hint("To call a procedure, use CALL."),
-        FunctionKind::Procedure => e.with_hint("To call a function, use SELECT."),
+    SqlError::Pg {
+        code: "42809",
+        message: format!("{} {is}", function.signature()),
     }
+    .with_hint(hint)
 }

@@ -35,7 +35,7 @@ pub(crate) fn effective_now_us() -> i64 {
 }
 
 use crate::ast::{BinaryOp, Expr, UnaryOp};
-use crate::composite::{Row, eval_field};
+use crate::composite::{Row, RowField, RowType, eval_field, whole_row};
 use crate::error::{SqlError, SqlResult};
 use crate::extensions;
 use crate::helpers::{self, quote_literal};
@@ -44,7 +44,7 @@ use crate::multimodal::{
     VectorMetric, inline_bm25_score, jsonb_contains, jsonb_get, vector_distance,
 };
 use crate::numeric::PgNumeric;
-use crate::parser::{NAMED_ARG, VARIADIC_ARG};
+use crate::parser::{NAMED_ARG, VARIADIC_ARG, is_row_star};
 use crate::regex;
 use crate::time_zone::at_time_zone;
 use crate::tsearch;
@@ -165,20 +165,20 @@ impl<'a> RowEnv<'a> {
                 name
             }
         };
-        // Whole-row alias reference (e.g. Kysely `json_agg(agg)` or `to_json(t)`):
-        // if `name` matches a table/subquery alias in scope, materialize its row as a JSONB object!
-        // Inner scope precedes outer scope in `col_names`, so never overwrite an inner column
-        // when an outer query shares the same table alias.
-        let mut obj = serde_json::Map::new();
-        for ((tbl, col), val) in self.col_names.iter().zip(self.values.iter()) {
-            if col != "ctid" && tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(name)) {
-                let val = val.loaded()?;
-                obj.entry(col.clone())
-                    .or_insert_with(|| value_to_json(val.clone()));
-            }
+        // The name of a table stands for its whole row.
+        let mut fields = Vec::new();
+        let mut values = Vec::new();
+        for i in whole_row(self.col_names, name) {
+            let value = self.values[i].loaded()?;
+            let data_type = self.types.get(i).cloned();
+            fields.push(RowField::of_type(
+                &self.col_names[i].1,
+                data_type.unwrap_or_else(|| value.data_type()),
+            ));
+            values.push(value.clone());
         }
-        if !obj.is_empty() {
-            return Value::jsonb(serde_json::Value::Object(obj));
+        if !fields.is_empty() {
+            return Ok(Row::new(RowType::of_fields(fields), values).into());
         }
         Err(SqlError::undefined_column(name))
     }
@@ -419,7 +419,7 @@ pub fn eval_unary(op: UnaryOp, v: Value) -> SqlResult<Value> {
         (UnaryOp::Neg, Value::Numeric(n)) => Ok(Value::Numeric(n.neg())),
         (UnaryOp::Neg, Value::Interval(iv)) => iv.neg().map(Value::Interval),
         (UnaryOp::Neg, Value::Time(us)) => Ok(Value::Interval(PgInterval::new(0, 0, -us))),
-        (UnaryOp::Neg, v) => Err(SqlError::undefined_operator(format!(
+        (UnaryOp::Neg, v) => Err(SqlError::undefined_prefix_operator(format!(
             "- {}",
             v.data_type().pg_display_name()
         ))),
@@ -1725,10 +1725,8 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 ))
             }
         },
-        "__kvist_row" => {
-            let values = args.iter().map(|e| eval_expr(e, env));
-            Ok(Row::record(values.collect::<SqlResult<_>>()?).into())
-        }
+        "__kvist_row" => eval_row(args, env),
+        "__kvist_compare_rows" => eval_compare_rows(args, env),
         "__kvist_like_escape" => {
             let (pattern, escape) = (eval_arg(args, 0, env)?, eval_arg(args, 1, env)?);
             if pattern.is_null() || escape.is_null() {
@@ -1836,25 +1834,6 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             let a0 = args
                 .first()
                 .ok_or_else(|| SqlError::syntax("to_jsonb/row_to_json requires 1 argument"))?;
-            // If argument is a table alias (e.g., `row_to_json(p)` or `to_jsonb(p)`),
-            // serialize all columns belonging to that alias into a JSON object!
-            if let Expr::Identifier(alias) = a0 {
-                let mut obj = serde_json::Map::new();
-                for ((tbl, col), val) in env.col_names.iter().zip(env.values.iter()) {
-                    if col != "ctid"
-                        && tbl
-                            .as_deref()
-                            .is_some_and(|t| t.eq_ignore_ascii_case(alias))
-                    {
-                        let val = val.loaded()?;
-                        obj.entry(col.clone())
-                            .or_insert_with(|| value_to_json(val.clone()));
-                    }
-                }
-                if !obj.is_empty() {
-                    return Value::jsonb(serde_json::Value::Object(obj));
-                }
-            }
             let v = eval_expr(a0, env)?;
             if v.is_null() {
                 Ok(Value::Null)
@@ -2478,6 +2457,58 @@ fn eval_log(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
     helpers::log(&eval_args(args, env)?)
 }
 
+/// `ROW(...)`, where `t.*` stands for all columns of `t`.
+#[inline(never)]
+fn eval_row(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    let mut values = Vec::with_capacity(args.len());
+    for arg in args {
+        match eval_expr(arg, env)? {
+            Value::Row(row) if is_row_star(arg) => values.extend(row.into_values()),
+            value => values.push(value),
+        }
+    }
+    Ok(Row::record(values).into())
+}
+
+/// `ROW(...) op ROW(...)`, which compares field by field. NULL if that depends on a NULL.
+#[inline(never)]
+fn eval_compare_rows(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    let args = eval_args(args, env)?;
+    let [Value::Text(op), Value::Row(l), Value::Row(r)] = &args[..] else {
+        return Err(SqlError::invalid_value("expected two rows"));
+    };
+    if l.values().len() != r.values().len() {
+        return Err(SqlError::syntax(
+            "unequal number of entries in row expressions",
+        ));
+    }
+    let mut has_null = false;
+    for (a, b) in l.values().iter().zip(r.values()) {
+        let order = match (a, b) {
+            (Value::Null, _) | (_, Value::Null) => None,
+            _ => a.cmp_sql(b),
+        };
+        match (order, op.as_str()) {
+            (Some(Ordering::Equal), _) => {}
+            // A later field may still differ.
+            (None, "=" | "<>") => has_null = true,
+            (None, _) => return Ok(Value::Null),
+            (Some(order), op) => {
+                return Ok(Value::Bool(match op {
+                    "=" => false,
+                    "<>" => true,
+                    "<" | "<=" => order == Ordering::Less,
+                    _ => order == Ordering::Greater,
+                }));
+            }
+        }
+    }
+    Ok(match has_null {
+        true => Value::Null,
+        false => Value::Bool(matches!(op.as_str(), "=" | "<=" | ">=")),
+    })
+}
+
 #[inline(never)]
 fn eval_regexp_match(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
     let args = (args.iter().map(|a| eval_expr(a, env))).collect::<SqlResult<Vec<_>>>()?;
@@ -2536,7 +2567,7 @@ fn regexp_match(args: &[Value]) -> SqlResult<Value> {
     if flags.global {
         return Err(SqlError::Pg {
             code: "22023",
-            message: "regexp_match() does not support the global option".into(),
+            message: "regexp_match() does not support the \"global\" option".into(),
         }
         .with_hint("Use the regexp_matches function instead."));
     }

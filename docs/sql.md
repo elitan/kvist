@@ -112,6 +112,11 @@ Event triggers, two-phase commit (`PREPARE TRANSACTION`), logical replication sl
 - `GRANT` and `REVOKE` are accepted but do nothing.
 - Deferred foreign keys are checked at the end of each statement, not at commit. Deferred `UNIQUE` and `PRIMARY KEY` constraints are checked at commit or `SET CONSTRAINTS ... IMMEDIATE`.
 - `JSON` columns are stored like `JSONB`, and `CHAR(n)` like `VARCHAR(n)`: it is not padded, and spaces at the end count.
+- Numbers with a fraction in `JSON` and `JSONB` have the precision of `DOUBLE PRECISION`: `100.00` becomes `100.0`, and only about 16 digits are kept. Store exact amounts as text, or in a `NUMERIC` column.
+- `SET TIME ZONE` is accepted, but times are always read and shown in UTC. Use `AT TIME ZONE` for others.
+- The name of a table is a type for arguments, results and variables of functions, but not for columns and casts.
+- `DROP TABLE` does not fail if a view still uses the table.
+- In `FROM generate_series(1, 2) AS s(n)`, `s` is a row with the column `n`, not a number. Use `n`.
 - Times always keep microseconds: the precision in `TIME(0)` or `TIMESTAMP(3)` is ignored.
 - Views are read-only without an `INSTEAD OF` trigger, also simple ones that PostgreSQL can update.
 - `FOR SHARE` locks rows as strictly as `FOR UPDATE`.
@@ -128,7 +133,12 @@ Event triggers, two-phase commit (`PREPARE TRANSACTION`), logical replication sl
 - [Functions you make](#functions) in PL/pgSQL can nest at most 64 calls deep, and less if they need much stack. In indexes and generated columns they have to be marked `IMMUTABLE`, also simple SQL functions that PostgreSQL would look into.
 - A function you make can't have the name of a built-in one, also not in another schema. If an `INSERT`, `UPDATE` or `DELETE` calls it, it doesn't see the rows written by that statement so far. Trigger functions do.
 - With `ORDER BY` and `LIMIT`, a function called in a subquery of the select list also runs for the rows that `LIMIT` leaves out.
-- `COPY ... FROM` fires `FOR EACH STATEMENT` triggers once for each part of the data, not once for all of it. A foreign key fires those of the other table once for all rows, not once for each parent row.
+- A function that takes the rows of a table also accepts those of another one, by position. Two functions with the same name for tables with the same columns can't be told apart, which is an error.
+- In a regular expression such as `(x|xy)`, the first alternative that matches wins, not the longest.
+- `COPY ... FROM` fires `FOR EACH STATEMENT` triggers once for each part of the data, not once for all of it. A foreign key fires those of the other table once for each level of the cascade, not once for each parent row, and not at all if there are no rows.
+- A cascade changes the rows of all levels before the first `AFTER` trigger runs. So an `AFTER` trigger does not see grandchildren that PostgreSQL would delete only later.
+- If two parts of a `WITH` change the same table in the same way, each has its own transition table. PostgreSQL has one for both.
+- The defaults of all rows of an `INSERT`, such as `nextval()`, are computed before the first `BEFORE` trigger runs.
 
 **Errors**
 

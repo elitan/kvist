@@ -50,6 +50,8 @@ pub(super) struct Triggers {
 
 /// `AFTER` triggers that wait for the end of the statement.
 pub(super) struct Waiting {
+    /// A foreign key made these changes, not the statement itself.
+    is_cascade: bool,
     triggers: Arc<Triggers>,
     events: Vec<Event>,
     changes: Vec<RowChange>,
@@ -78,11 +80,17 @@ pub(super) fn is_view(table: &TableSchema) -> bool {
 
 /// The columns that change if those in `columns` are set.
 pub(super) fn updated_columns(table: &TableSchema, mut columns: Vec<usize>) -> Vec<usize> {
+    // These may change any column.
+    let has_before = (table.triggers.iter()).any(|t| {
+        t.time == TriggerTime::Before
+            && t.level == TriggerLevel::Row
+            && t.events.includes(TriggerEvent::Update)
+    });
     for (i, column) in table.columns.iter().enumerate() {
         let Some(expr) = &column.generated_expr else {
             continue;
         };
-        let mut depends = false;
+        let mut depends = has_before;
         for_each_column(expr, &mut |_, name| {
             depends |= table.col_index(name).is_some_and(|c| columns.contains(&c));
         });
@@ -192,9 +200,9 @@ impl Meddling {
     }
 
     /// Fails if a trigger was faster than the statement, which would undo what it did.
-    fn check(&self, session: &Session, key: &[u8]) -> SqlResult<()> {
+    fn check(&self, session: &Session, key: &[u8], event: TriggerEvent) -> SqlResult<()> {
         match self.has(session, key) {
-            true => Err(modified_by_function()),
+            true => Err(modified_by_function(event)),
             false => Ok(()),
         }
     }
@@ -474,6 +482,14 @@ impl Session {
             if !self.passes(triggers, i, old, new.as_deref())? {
                 continue;
             }
+            // Generated columns are computed after the triggers.
+            if let Some(new) = &mut new {
+                for (value, column) in new.iter_mut().zip(&triggers.table.columns) {
+                    if column.generated_expr.is_some() {
+                        *value = Value::Null;
+                    }
+                }
+            }
             let rows = (old.map(<[_]>::to_vec), new.clone());
             let Some(row) = self.fire(triggers, i, *event, rows, CteMap::new())? else {
                 return Ok(None);
@@ -492,13 +508,39 @@ impl Session {
         events: Vec<Event>,
         changes: Option<Vec<RowChange>>,
     ) {
-        if let Some(triggers) = triggers {
-            self.statement.get_mut().waiting.push_back(Waiting {
-                triggers: Arc::clone(triggers),
-                events,
-                changes: changes.unwrap_or_default(),
-            });
-        }
+        self.enqueue(triggers, events, changes, false);
+    }
+
+    /// The triggers of what statements change themselves come before those of foreign keys.
+    fn enqueue(
+        &mut self,
+        triggers: &Option<Arc<Triggers>>,
+        events: Vec<Event>,
+        changes: Option<Vec<RowChange>>,
+        is_cascade: bool,
+    ) {
+        let Some(triggers) = triggers else { return };
+        let queue = &mut self.statement.get_mut().waiting;
+        let at = match is_cascade {
+            true => queue.len(),
+            false => queue.partition_point(|w| !w.is_cascade),
+        };
+        let waiting = Waiting {
+            is_cascade,
+            triggers: Arc::clone(triggers),
+            events,
+            changes: changes.unwrap_or_default(),
+        };
+        queue.insert(at, waiting);
+    }
+
+    /// PostgreSQL has a trigger for each foreign key, and `pg_trigger_depth()` counts it as well.
+    fn in_cascade<T>(&mut self, is_cascade: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let depth = self.trigger_depth.get();
+        self.trigger_depth.set(depth + i64::from(is_cascade));
+        let result = f(self);
+        self.trigger_depth.set(depth);
+        result
     }
 
     /// Fire the triggers that waited for the statement, now that it is done.
@@ -512,6 +554,7 @@ impl Session {
 
     fn fire_after(&mut self, waiting: Waiting) -> SqlResult<()> {
         let Waiting {
+            is_cascade,
             triggers,
             events,
             changes,
@@ -538,7 +581,7 @@ impl Session {
             };
             for &i in &by_row[e] {
                 let (old, new) = (change.old.as_deref(), change.new.as_deref());
-                if self.passes(&triggers, i, old, new)? {
+                if self.in_cascade(is_cascade, |s| s.passes(&triggers, i, old, new))? {
                     let rows = (change.old.clone(), change.new.clone());
                     self.fire_with(&triggers, i, event, rows, tables[e].as_ref())?;
                 }
@@ -548,7 +591,7 @@ impl Session {
         for ((event, updated), tables) in events.iter().zip(&tables).rev() {
             let (time, level) = (TriggerTime::After, TriggerLevel::Statement);
             for i in triggers.matching(time, level, *event, updated) {
-                if self.passes(&triggers, i, None, None)? {
+                if self.in_cascade(is_cascade, |s| s.passes(&triggers, i, None, None))? {
                     self.fire_with(&triggers, i, *event, (None, None), tables.as_ref())?;
                 }
             }
@@ -708,7 +751,7 @@ impl Session {
                 let now = self.with_view(|v| v.kv_get(&key))?;
                 let now = now.map(|raw| table.decode_row(&raw)).transpose()?;
                 if now.is_none_or(|now| encode_row(&now) != encode_row(&old)) {
-                    return Err(modified_by_function());
+                    return Err(modified_by_function(TriggerEvent::Update));
                 }
                 Step::Update { key, old, new }
             }
@@ -754,7 +797,7 @@ impl Session {
                 continue;
             }
             meddling.look(self, table)?;
-            meddling.check(self, &key)?;
+            meddling.check(self, &key, event.0)?;
             {
                 let base = self.base_view()?;
                 let mut ov = OverlayView::new(&base);
@@ -791,7 +834,7 @@ impl Session {
             let mut ov = OverlayView::new(&base);
             for (key, values, new) in rows {
                 self.interrupt.tick()?;
-                meddling.check(self, &key)?;
+                meddling.check(self, &key, event.0)?;
                 match new {
                     Some(new) => writes.update(&mut ov, &key, values, new, self)?,
                     None => writes.delete(&mut ov, key, values, self)?,
@@ -881,9 +924,11 @@ impl Cascade for OneByOne<'_> {
             .is_some_and(|t| t.needs_rows(&events))
             .then(Vec::new);
         let rows = rows.into_iter().map(|r| (r.key, r.old, r.new)).collect();
-        session.change_rows(&mut writes, triggers.as_deref(), &events[0], rows)?;
+        session.in_cascade(true, |s| {
+            s.change_rows(&mut writes, triggers.as_deref(), &events[0], rows)
+        })?;
         let changes = writes.all_changes.take().unwrap_or_default();
-        session.fire_later(&triggers, events.into(), writes.fired.take());
+        session.enqueue(&triggers, events.into(), writes.fired.take(), true);
         Ok(changes)
     }
 }

@@ -1,0 +1,994 @@
+-- UNIQUE NULLS NOT DISTINCT, as a constraint, an index, and for part of a table
+# create table nnd(id int primary key, a int, b text, gone bool default false, constraint nnd_ab unique nulls not distinct (a, b));
+CREATE TABLE
+# insert into nnd values (1,1,null),(2,null,null),(3,null,'x')
+INSERT 0 3
+# insert into nnd values (4,1,null)
+ERROR 23505 duplicate key value violates unique constraint "nnd_ab"
+  detail: Key (a, b)=(1, null) already exists.
+  schema: public
+  table: nnd
+  constraint: nnd_ab
+# insert into nnd values (4,null,null)
+ERROR 23505 duplicate key value violates unique constraint "nnd_ab"
+  detail: Key (a, b)=(null, null) already exists.
+  schema: public
+  table: nnd
+  constraint: nnd_ab
+# insert into nnd values (4,null,'x')
+ERROR 23505 duplicate key value violates unique constraint "nnd_ab"
+  detail: Key (a, b)=(null, x) already exists.
+  schema: public
+  table: nnd
+  constraint: nnd_ab
+# insert into nnd values (4,null,null) on conflict do nothing
+INSERT 0 0
+# insert into nnd values (5,null,null),(6,2,null) on conflict (a, b) do update set id = nnd.id + 100 returning *
+id|a|b|gone
+ 102|NULL|NULL|f
+ 6|2|NULL|f
+INSERT 0 2
+# insert into nnd values (7,null,null),(8,null,null) on conflict on constraint nnd_ab do update set gone = not nnd.gone
+ERROR 21000 ON CONFLICT DO UPDATE command cannot affect row a second time
+  hint: Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
+# insert into nnd values (7,3,null),(8,3,null) on conflict on constraint nnd_ab do update set gone = true
+ERROR 21000 ON CONFLICT DO UPDATE command cannot affect row a second time
+  hint: Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
+# update nnd set a = null where id = 1
+ERROR 23505 duplicate key value violates unique constraint "nnd_ab"
+  detail: Key (a, b)=(null, null) already exists.
+  schema: public
+  table: nnd
+  constraint: nnd_ab
+# update nnd set a = null, b = 'y' where id = 1 returning *
+id|a|b|gone
+ 1|NULL|y|f
+UPDATE 1
+# select * from nnd order by id
+id|a|b|gone
+ 1|NULL|y|f
+ 3|NULL|x|f
+ 6|2|NULL|f
+ 102|NULL|NULL|f
+SELECT 4
+# alter table nnd drop constraint nnd_ab
+ALTER TABLE
+# insert into nnd values (7,null,null,false),(8,null,null,true),(9,null,null,true)
+INSERT 0 3
+# create unique index nnd_part on nnd (a, b) nulls not distinct where not gone
+ERROR 23505 could not create unique index "nnd_part"
+  detail: Key (a, b)=(null, null) is duplicated.
+  schema: public
+  table: nnd
+  constraint: nnd_part
+# delete from nnd where id = 7
+DELETE 1
+# create unique index nnd_part on nnd (a, b) nulls not distinct where not gone
+CREATE INDEX
+# insert into nnd values (10,null,null,true)
+INSERT 0 1
+# insert into nnd values (11,null,null,false)
+ERROR 23505 duplicate key value violates unique constraint "nnd_part"
+  detail: Key (a, b)=(null, null) already exists.
+  schema: public
+  table: nnd
+  constraint: nnd_part
+# insert into nnd values (11,null,null,false) on conflict (a, b) where not gone do update set b = 'moved', id = excluded.id returning *
+id|a|b|gone
+ 11|NULL|moved|f
+INSERT 0 1
+# insert into nnd values (11,null,null,false) on conflict (a, b) do nothing
+ERROR 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+# update nnd set gone = false where id = 8 returning *
+id|a|b|gone
+ 8|NULL|NULL|f
+UPDATE 1
+# update nnd set gone = false where id = 9
+ERROR 23505 duplicate key value violates unique constraint "nnd_part"
+  detail: Key (a, b)=(null, null) already exists.
+  schema: public
+  table: nnd
+  constraint: nnd_part
+# update nnd set gone = false where id in (9, 10)
+ERROR 23505 duplicate key value violates unique constraint "nnd_part"
+  detail: Key (a, b)=(null, null) already exists.
+  schema: public
+  table: nnd
+  constraint: nnd_part
+# select * from nnd order by id
+id|a|b|gone
+ 1|NULL|y|f
+ 3|NULL|x|f
+ 6|2|NULL|f
+ 8|NULL|NULL|f
+ 9|NULL|NULL|t
+ 10|NULL|NULL|t
+ 11|NULL|moved|f
+SELECT 7
+# select indexdef from pg_indexes where tablename = 'nnd' order by indexname
+indexdef
+ CREATE UNIQUE INDEX nnd_part ON public.nnd USING btree (a, b) NULLS NOT DISTINCT WHERE (NOT gone)
+ CREATE UNIQUE INDEX nnd_pkey ON public.nnd USING btree (id)
+SELECT 2
+# create table nnd2(id int, a int); create unique index nnd2_plain on nnd2 (a); insert into nnd2 values (1,null),(2,null),(3,4);
+CREATE TABLE
+CREATE INDEX
+INSERT 0 3
+# alter table nnd2 add constraint nnd2_u unique nulls not distinct (a)
+ERROR 23505 could not create unique index "nnd2_u"
+  detail: Key (a)=(null) is duplicated.
+  schema: public
+  table: nnd2
+  constraint: nnd2_u
+# delete from nnd2 where id = 1; alter table nnd2 add constraint nnd2_u unique nulls not distinct (a)
+DELETE 1
+ALTER TABLE
+# insert into nnd2 values (5,null) on conflict (a) do nothing
+INSERT 0 0
+# select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'nnd2'::regclass order by conname
+conname|pg_get_constraintdef
+ nnd2_u|UNIQUE NULLS NOT DISTINCT (a)
+SELECT 1
+
+-- Constraints that can wait
+# create table list(id int primary key, pos int, name text, constraint list_pos unique (pos) deferrable initially immediate);
+CREATE TABLE
+# insert into list values (1,1,'a'),(2,2,'b'),(3,3,'c')
+INSERT 0 3
+# update list set pos = 4 - pos
+UPDATE 3
+# select * from list order by pos
+id|pos|name
+ 3|1|c
+ 2|2|b
+ 1|3|a
+SELECT 3
+# update list set pos = 1 where id = 2
+ERROR 23505 duplicate key value violates unique constraint "list_pos"
+  detail: Key (pos)=(1) already exists.
+  schema: public
+  table: list
+  constraint: list_pos
+# insert into list values (4,1,'d') on conflict (pos) do nothing
+ERROR 55000 ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters
+  schema: public
+  table: list
+  constraint: list_pos
+# insert into list values (4,1,'d') on conflict do nothing
+ERROR 55000 ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters
+  schema: public
+  table: list
+  constraint: list_pos
+# insert into list values (1,9,'d') on conflict (id) do update set pos = 9 returning *
+id|pos|name
+ 1|9|a
+INSERT 0 1
+# begin
+BEGIN
+in transaction: T
+# update list set pos = 1 where id = 2
+ERROR 23505 duplicate key value violates unique constraint "list_pos"
+  detail: Key (pos)=(1) already exists.
+  schema: public
+  table: list
+  constraint: list_pos
+in transaction: E
+# rollback
+ROLLBACK
+# begin
+BEGIN
+in transaction: T
+# set constraints list_pos deferred
+SET CONSTRAINTS
+in transaction: T
+# update list set pos = 1 where id = 2
+UPDATE 1
+in transaction: T
+# insert into list values (5,1,'e')
+INSERT 0 1
+in transaction: T
+# select id, pos from list where pos = 1 order by id
+id|pos
+ 2|1
+ 3|1
+ 5|1
+SELECT 3
+in transaction: T
+# savepoint s
+SAVEPOINT
+in transaction: T
+# set constraints list_pos immediate
+ERROR 23505 duplicate key value violates unique constraint "list_pos"
+  detail: Key (pos)=(1) already exists.
+  schema: public
+  table: list
+  constraint: list_pos
+in transaction: E
+# rollback to savepoint s
+ROLLBACK
+in transaction: T
+# update list set pos = 2 where id = 2; delete from list where id = 5;
+UPDATE 1
+DELETE 1
+in transaction: T
+# set constraints list_pos immediate
+SET CONSTRAINTS
+in transaction: T
+# update list set pos = 9 where id = 2
+ERROR 23505 duplicate key value violates unique constraint "list_pos"
+  detail: Key (pos)=(9) already exists.
+  schema: public
+  table: list
+  constraint: list_pos
+in transaction: E
+# rollback
+ROLLBACK
+# begin; set constraints all deferred; update list set pos = 9 where id = 2; commit;
+BEGIN
+SET CONSTRAINTS
+UPDATE 1
+ERROR 23505 duplicate key value violates unique constraint "list_pos"
+  detail: Key (pos)=(9) already exists.
+  schema: public
+  table: list
+  constraint: list_pos
+# select * from list order by id
+id|pos|name
+ 1|9|a
+ 2|2|b
+ 3|1|c
+SELECT 3
+# begin; set constraints all deferred; update list set pos = 9 where id = 2; update list set pos = 1 where id = 1; commit;
+BEGIN
+SET CONSTRAINTS
+UPDATE 1
+UPDATE 1
+ERROR 23505 duplicate key value violates unique constraint "list_pos"
+  detail: Key (pos)=(1) already exists.
+  schema: public
+  table: list
+  constraint: list_pos
+# select * from list order by id
+id|pos|name
+ 1|9|a
+ 2|2|b
+ 3|1|c
+SELECT 3
+# set constraints nope deferred
+ERROR 42704 constraint "nope" does not exist
+# begin; set constraints list_pkey deferred;
+BEGIN
+ERROR 42809 constraint "list_pkey" is not deferrable
+in transaction: E
+# rollback
+ROLLBACK
+# create table seats(room int, seat int, who text, primary key (room, seat) deferrable initially deferred);
+CREATE TABLE
+# insert into seats values (1,1,'a'),(1,2,'b'),(2,1,'c')
+INSERT 0 3
+# update seats set seat = 3 - seat where room = 1 returning *
+room|seat|who
+ 1|2|a
+ 1|1|b
+UPDATE 2
+# begin; insert into seats values (1,1,'x'); savepoint a; insert into seats values (2,1,'y'); rollback to a; delete from seats where who = 'a' or who = 'b'; commit;
+BEGIN
+INSERT 0 1
+SAVEPOINT
+INSERT 0 1
+ROLLBACK
+DELETE 2
+COMMIT
+# select * from seats order by room, seat
+room|seat|who
+ 1|1|x
+ 2|1|c
+SELECT 2
+# begin; insert into seats values (2,1,'z'); select count(*) from seats; commit;
+BEGIN
+INSERT 0 1
+count
+ 3
+SELECT 1
+ERROR 23505 duplicate key value violates unique constraint "seats_pkey"
+  detail: Key (room, seat)=(2, 1) already exists.
+  schema: public
+  table: seats
+  constraint: seats_pkey
+# begin; insert into seats values (2,1,'z'); set constraints seats_pkey immediate;
+BEGIN
+INSERT 0 1
+ERROR 23505 duplicate key value violates unique constraint "seats_pkey"
+  detail: Key (room, seat)=(2, 1) already exists.
+  schema: public
+  table: seats
+  constraint: seats_pkey
+in transaction: E
+# rollback
+ROLLBACK
+# insert into seats values (5,null,'n')
+ERROR 23502 null value in column "seat" of relation "seats" violates not-null constraint
+  detail: Failing row contains (5, null, n).
+  schema: public
+  table: seats
+  column: seat
+# insert into seats values (2,1,'z') on conflict (room, seat) do nothing
+ERROR 55000 ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters
+  schema: public
+  table: seats
+  constraint: seats_pkey
+# insert into seats values (7,7,'p'),(7,7,'q')
+ERROR 23505 duplicate key value violates unique constraint "seats_pkey"
+  detail: Key (room, seat)=(7, 7) already exists.
+  schema: public
+  table: seats
+  constraint: seats_pkey
+# create function seat_guard() returns trigger language plpgsql as $$ begin update seats set who = who || '+' where room = new.room and seat = new.seat and who <> new.who; return null; end $$;
+CREATE FUNCTION
+# create trigger seat_guard after insert or update of seat on seats for each row execute function seat_guard();
+CREATE TRIGGER
+# update seats set seat = 3 where who = 'x' returning *
+room|seat|who
+ 1|3|x
+UPDATE 1
+# begin; insert into seats values (1,3,'dup'); select * from seats order by who; delete from seats where who = 'dup'; commit;
+BEGIN
+INSERT 0 1
+room|seat|who
+ 2|1|c
+ 1|3|dup
+ 1|3|x+
+SELECT 3
+DELETE 1
+COMMIT
+# select * from seats order by room, seat, who
+room|seat|who
+ 1|3|x+
+ 2|1|c
+SELECT 2
+
+-- Foreign keys: which columns to change, and other schemas
+# create schema core; create schema app;
+CREATE SCHEMA
+CREATE SCHEMA
+# create table core.users(org int, id int, name text, primary key (org, id)); create table core.plans(id int primary key);
+CREATE TABLE
+CREATE TABLE
+# insert into core.users values (1,1,'a'),(1,2,'b'),(2,1,'c'); insert into core.plans values (0),(1),(2);
+INSERT 0 3
+INSERT 0 3
+# create table app.docs(id int primary key, org int not null, author int, editor int default 2, plan int default 0 references core.plans on delete set default,
+  constraint docs_author foreign key (org, author) references core.users on delete set null (author),
+  constraint docs_editor foreign key (org, editor) references core.users (org, id) on delete set default (editor) on update cascade);
+CREATE TABLE
+# insert into app.docs values (1,1,1,1,1),(2,1,2,1,2),(3,2,1,1,1),(4,1,null,null,null)
+INSERT 0 4
+# delete from core.users where org = 1 and id = 1
+DELETE 1
+# select * from app.docs order by id
+id|org|author|editor|plan
+ 1|1|NULL|2|1
+ 2|1|2|2|2
+ 3|2|1|1|1
+ 4|1|NULL|NULL|NULL
+SELECT 4
+# delete from core.users where org = 1 and id = 2
+ERROR 23503 update or delete on table "users" violates foreign key constraint "docs_editor" on table "docs"
+  detail: Key (org, id)=(1, 2) is still referenced from table "docs".
+  schema: app
+  table: docs
+  constraint: docs_editor
+# delete from core.users where org = 2
+ERROR 23503 insert or update on table "docs" violates foreign key constraint "docs_editor"
+  detail: Key (org, editor)=(2, 2) is not present in table "users".
+  schema: app
+  table: docs
+  constraint: docs_editor
+# select * from app.docs order by id
+id|org|author|editor|plan
+ 1|1|NULL|2|1
+ 2|1|2|2|2
+ 3|2|1|1|1
+ 4|1|NULL|NULL|NULL
+SELECT 4
+# delete from core.plans where id = 1
+DELETE 1
+# select id, plan from app.docs order by id
+id|plan
+ 1|0
+ 2|2
+ 3|0
+ 4|NULL
+SELECT 4
+# delete from core.plans where id = 0
+ERROR 23503 update or delete on table "plans" violates foreign key constraint "docs_plan_fkey" on table "docs"
+  detail: Key (id)=(0) is still referenced from table "docs".
+  schema: app
+  table: docs
+  constraint: docs_plan_fkey
+# update core.users set id = 5 where org = 1 and id = 2
+ERROR 23503 update or delete on table "users" violates foreign key constraint "docs_author" on table "docs"
+  detail: Key (org, id)=(1, 2) is still referenced from table "docs".
+  schema: app
+  table: docs
+  constraint: docs_author
+# update app.docs set author = null where org = 1; update core.users set id = 5 where org = 1 and id = 2;
+UPDATE 3
+UPDATE 1
+# select * from app.docs order by id
+id|org|author|editor|plan
+ 1|1|NULL|5|0
+ 2|1|NULL|5|2
+ 3|2|1|1|0
+ 4|1|NULL|NULL|NULL
+SELECT 4
+# insert into app.docs values (9,1,77)
+ERROR 23503 insert or update on table "docs" violates foreign key constraint "docs_author"
+  detail: Key (org, author)=(1, 77) is not present in table "users".
+  schema: app
+  table: docs
+  constraint: docs_author
+# insert into app.docs(id, org, plan) values (9,1,1)
+ERROR 23503 insert or update on table "docs" violates foreign key constraint "docs_plan_fkey"
+  detail: Key (plan)=(1) is not present in table "plans".
+  schema: app
+  table: docs
+  constraint: docs_plan_fkey
+# select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'app.docs'::regclass and contype <> 'n' order by conname
+conname|pg_get_constraintdef
+ docs_author|FOREIGN KEY (org, author) REFERENCES core.users(org, id) ON DELETE SET NULL (author)
+ docs_editor|FOREIGN KEY (org, editor) REFERENCES core.users(org, id) ON UPDATE CASCADE ON DELETE SET DEFAULT (editor)
+ docs_pkey|PRIMARY KEY (id)
+ docs_plan_fkey|FOREIGN KEY (plan) REFERENCES core.plans(id) ON DELETE SET DEFAULT
+SELECT 4
+# create table bad(a int, b int, foreign key (a, b) references core.users on delete set null (c))
+ERROR 42703 column "c" referenced in foreign key constraint does not exist
+# create table bad(a int, b int, foreign key (a, b) references core.users on update set null (a))
+ERROR 0A000 a column list with SET NULL is only supported for ON DELETE actions
+# drop table core.plans cascade
+DROP TABLE
+# insert into app.docs(id, org, plan) values (9,1,1) returning *
+ERROR 23503 insert or update on table "docs" violates foreign key constraint "docs_editor"
+  detail: Key (org, editor)=(1, 2) is not present in table "users".
+  schema: app
+  table: docs
+  constraint: docs_editor
+# set search_path = app, core
+SET
+# create table notes(id int primary key, org int, u int, foreign key (org, u) references users on delete cascade)
+CREATE TABLE
+# insert into notes values (1,1,5),(2,1,6)
+ERROR 23503 insert or update on table "notes" violates foreign key constraint "notes_org_u_fkey"
+  detail: Key (org, u)=(1, 6) is not present in table "users".
+  schema: app
+  table: notes
+  constraint: notes_org_u_fkey
+# insert into notes values (1,1,5)
+INSERT 0 1
+# set search_path to default
+SET
+# update app.docs set editor = null
+UPDATE 4
+# delete from core.users where id = 5 returning *
+org|id|name
+ 1|5|b
+DELETE 1
+# select * from app.notes
+id|org|u
+SELECT 0
+
+-- Functions in CHECK, generated columns and indexes
+# create function slug(t text) returns text language sql immutable as $$ select trim(both '-' from lower(regexp_replace(t, '[^a-zA-Z0-9]+', '-', 'g'))) $$;
+CREATE FUNCTION
+# create function major(v text) returns int language plpgsql immutable strict as $$ declare m text[]; begin m := regexp_match(v, '^v?(\d+)\.'); if m is null then return -1; end if; return m[1]::int; end $$;
+CREATE FUNCTION
+# create function ok_name(t text) returns bool language plpgsql immutable as $$ begin return t !~ '^\s*$' and length(t) < 20; end $$;
+CREATE FUNCTION
+# create function not_immutable(t text) returns text language plpgsql as $$ begin return t; end $$;
+CREATE FUNCTION
+# create table posts(id int primary key, title text not null check (ok_name(title)), ver text, slug text generated always as (slug(title)) stored unique, major int generated always as (major(ver)) stored,
+  pre text generated always as ((regexp_match(ver, '-([a-z]+)\.?(\d+)?$'))[1]) stored, parts int generated always as (array_length(regexp_split_to_array(ver, '[.-]'), 1)) stored, constraint slug_ok check (slug(title) <> 'admin'));
+CREATE TABLE
+# insert into posts(id, title, ver) values (1,'Hello,  World!','v1.2.3'),(2,'Second','10.0-beta.2'),(3,'Third',null),(4,'4th','x') returning *
+id|title|ver|slug|major|pre|parts
+ 1|Hello,  World!|v1.2.3|hello-world|1|NULL|3
+ 2|Second|10.0-beta.2|second|10|beta|4
+ 3|Third|NULL|third|NULL|NULL|NULL
+ 4|4th|x|4th|-1|NULL|1
+INSERT 0 4
+# insert into posts(id, title) values (5, 'hello world')
+ERROR 23505 duplicate key value violates unique constraint "posts_slug_key"
+  detail: Key (slug)=(hello-world) already exists.
+  schema: public
+  table: posts
+  constraint: posts_slug_key
+# insert into posts(id, title) values (5, '  ')
+ERROR 23514 new row for relation "posts" violates check constraint "posts_title_check"
+  detail: Failing row contains (5,   , null, , null, null, null).
+  schema: public
+  table: posts
+  constraint: posts_title_check
+# insert into posts(id, title) values (5, ' Admin ')
+ERROR 23514 new row for relation "posts" violates check constraint "slug_ok"
+  detail: Failing row contains (5,  Admin , null, admin, null, null, null).
+  schema: public
+  table: posts
+  constraint: slug_ok
+# insert into posts(id, title, slug) values (5, 'a', 'b')
+ERROR 428C9 cannot insert a non-DEFAULT value into column "slug"
+  detail: Column "slug" is a generated column.
+# insert into posts(id, title) values (5, 'HELLO world') on conflict (slug) do update set title = excluded.title || '?', ver = 'v2.' returning *
+id|title|ver|slug|major|pre|parts
+ 1|HELLO world?|v2.|hello-world|2|NULL|2
+INSERT 0 1
+# update posts set ver = '3.1-rc' where id = 3 returning major, pre, parts
+major|pre|parts
+ 3|rc|3
+UPDATE 1
+# update posts set title = 'second' where id = 1
+ERROR 23505 duplicate key value violates unique constraint "posts_slug_key"
+  detail: Key (slug)=(second) already exists.
+  schema: public
+  table: posts
+  constraint: posts_slug_key
+# update posts set slug = 'x' where id = 1
+ERROR 428C9 column "slug" can only be updated to DEFAULT
+  detail: Column "slug" is a generated column.
+# create table bad(a text, b text generated always as (not_immutable(a)) stored)
+ERROR 42P17 generation expression is not immutable
+# create index bad on posts (not_immutable(title))
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+# create unique index posts_major on posts (major(ver)) where id > 1
+CREATE INDEX
+# insert into posts(id, title, ver) values (6, 'six', '3.9')
+ERROR 23505 duplicate key value violates unique constraint "posts_major"
+  detail: Key (major(ver))=(3) already exists.
+  schema: public
+  table: posts
+  constraint: posts_major
+# insert into posts(id, title, ver) values (0, 'zero', '3.9')
+INSERT 0 1
+# create index posts_slug2 on posts (slug(title), id desc); create index posts_low on posts (lower(title) text_pattern_ops, (id % 2));
+CREATE INDEX
+CREATE INDEX
+# select id from posts where slug(title) = 'second'
+id
+ 2
+SELECT 1
+# select id, major(ver) from posts where major(ver) = 3 order by id
+id|major
+ 0|3
+ 3|3
+SELECT 2
+# select id from posts where slug(title) >= 's' order by slug(title) desc, id
+id
+ 0
+ 3
+ 2
+SELECT 3
+# delete from posts where slug(title) = 'second' returning id
+id
+ 2
+DELETE 1
+# select id from posts where slug(title) = 'second'
+id
+SELECT 0
+# drop function ok_name
+ERROR 2BP01 cannot drop function ok_name(text) because other objects depend on it
+  detail: constraint posts_title_check on table posts depends on function ok_name(text)
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# create or replace function major(v text) returns int language sql immutable as $$ select 42 $$;
+CREATE FUNCTION
+# select id, major from posts order by id
+id|major
+ 0|3
+ 1|2
+ 3|3
+ 4|-1
+SELECT 4
+# update posts set title = title || '.' returning id, major
+ERROR 23505 duplicate key value violates unique constraint "posts_major"
+  detail: Key (major(ver))=(42) already exists.
+  schema: public
+  table: posts
+  constraint: posts_major
+# drop function major(text) cascade
+DROP FUNCTION
+# select * from posts order by id
+id|title|ver|slug|pre|parts
+ 0|zero|3.9|zero|NULL|2
+ 1|HELLO world?|v2.|hello-world|NULL|2
+ 3|Third|3.1-rc|third|rc|3
+ 4|4th|x|4th|NULL|1
+SELECT 4
+# alter table posts add column len int generated always as (length(slug(title)) * 2) stored; select id, len from posts order by id;
+ALTER TABLE
+id|len
+ 0|8
+ 1|22
+ 3|10
+ 4|6
+SELECT 4
+# alter table posts alter column slug drop expression; update posts set title = 'new' where id = 0; select id, title, slug, len from posts where id = 0;
+ALTER TABLE
+UPDATE 1
+id|title|slug|len
+ 0|new|zero|6
+SELECT 1
+# alter table posts drop constraint slug_ok; insert into posts(id, title, slug) values (7, 'admin', 'x') returning *;
+ALTER TABLE
+id|title|ver|slug|pre|parts|len
+ 7|admin|NULL|x|NULL|NULL|10
+INSERT 0 1
+# alter table posts add constraint slug_ok check (slug(title) <> 'admin')
+ERROR 23514 check constraint "slug_ok" of relation "posts" is violated by some row
+  schema: public
+  table: posts
+  constraint: slug_ok
+
+-- Triggers and constraints together
+# create table stock(id int primary key, qty int not null check (qty >= 0), rank int unique deferrable initially deferred, label text generated always as ('q' || qty) stored);
+CREATE TABLE
+# create function stock_b() returns trigger language plpgsql as $$ begin if new.qty is null then new.qty := 0; end if; new.rank := coalesce(new.rank, new.id); return new; end $$;
+CREATE FUNCTION
+# create function stock_a() returns trigger language plpgsql as $$ begin if new.qty = 13 then update stock set rank = 1 where id = new.id; end if; if new.label <> 'q' || new.qty then raise exception 'label'; end if; return null; end $$;
+CREATE FUNCTION
+# create trigger stock_b before insert or update on stock for each row execute function stock_b();
+CREATE TRIGGER
+# create trigger stock_a after insert or update of qty on stock for each row execute function stock_a();
+CREATE TRIGGER
+# insert into stock(id, qty) values (1,null),(2,5) returning *
+id|qty|rank|label
+ 1|0|1|q0
+ 2|5|2|q5
+INSERT 0 2
+# insert into stock(id, qty) values (3,-1)
+ERROR 23514 new row for relation "stock" violates check constraint "stock_qty_check"
+  detail: Failing row contains (3, -1, 3, q-1).
+  schema: public
+  table: stock
+  constraint: stock_qty_check
+# insert into stock(id, qty) values (3,13)
+ERROR 23505 duplicate key value violates unique constraint "stock_rank_key"
+  detail: Key (rank)=(1) already exists.
+  schema: public
+  table: stock
+  constraint: stock_rank_key
+# begin; insert into stock(id, qty) values (3,13); update stock set rank = 3 where id = 1; commit;
+BEGIN
+INSERT 0 1
+UPDATE 1
+COMMIT
+# select * from stock order by id
+id|qty|rank|label
+ 1|0|3|q0
+ 2|5|2|q5
+ 3|13|1|q13
+SELECT 3
+# with u as (update stock set rank = 4 - rank returning id, rank) select * from u order by id
+id|rank
+ 1|1
+ 2|2
+ 3|3
+SELECT 3
+# select * from stock order by id
+id|qty|rank|label
+ 1|0|1|q0
+ 2|5|2|q5
+ 3|13|3|q13
+SELECT 3
+
+-- Changes to many rows at once, in any order
+# drop table if exists a, d, p, q, u, n
+DROP TABLE
+# create table a(id int primary key, x int unique, y int, constraint xy unique (x, y)); insert into a values (1,1,1),(2,2,2),(3,3,3);
+CREATE TABLE
+INSERT 0 3
+# update a set x = x + 1
+ERROR 23505 duplicate key value violates unique constraint "a_x_key"
+  detail: Key (x)=(2) already exists.
+  schema: public
+  table: a
+  constraint: a_x_key
+# update a set id = id + 1
+ERROR 23505 duplicate key value violates unique constraint "a_pkey"
+  detail: Key (id)=(2) already exists.
+  schema: public
+  table: a
+  constraint: a_pkey
+# select * from a order by id
+id|x|y
+ 1|1|1
+ 2|2|2
+ 3|3|3
+SELECT 3
+# create table d(id int primary key deferrable, x int unique deferrable initially deferred); insert into d values (1,1),(2,2),(3,3);
+CREATE TABLE
+INSERT 0 3
+# update d set id = id + 1, x = 4 - x
+UPDATE 3
+# select * from d order by id
+id|x
+ 2|3
+ 3|2
+ 4|1
+SELECT 3
+# begin; update d set x = 9; select id from d where x = 9 order by id; update d set x = id; commit; select * from d order by id;
+BEGIN
+UPDATE 3
+id
+ 2
+ 3
+ 4
+SELECT 3
+UPDATE 3
+COMMIT
+id|x
+ 2|2
+ 3|3
+ 4|4
+SELECT 3
+# begin; insert into d values (10, 9); delete from d where id = 10; insert into d values (11, 9), (12, 9); delete from d where id = 11; commit; select * from d where x = 9;
+BEGIN
+INSERT 0 1
+DELETE 1
+INSERT 0 2
+DELETE 1
+COMMIT
+id|x
+ 12|9
+SELECT 1
+# begin; insert into d values (20, 9); savepoint s; delete from d where id = 20; rollback to s; commit;
+BEGIN
+INSERT 0 1
+SAVEPOINT
+DELETE 1
+ROLLBACK
+ERROR 23505 duplicate key value violates unique constraint "d_x_key"
+  detail: Key (x)=(9) already exists.
+  schema: public
+  table: d
+  constraint: d_x_key
+# select count(*) from d
+count
+ 4
+SELECT 1
+# begin; set constraints all immediate; insert into d values (21, 9);
+BEGIN
+SET CONSTRAINTS
+ERROR 23505 duplicate key value violates unique constraint "d_x_key"
+  detail: Key (x)=(9) already exists.
+  schema: public
+  table: d
+  constraint: d_x_key
+in transaction: E
+# rollback
+ROLLBACK
+# begin; insert into d values (22, 9); set constraints all immediate;
+BEGIN
+INSERT 0 1
+ERROR 23505 duplicate key value violates unique constraint "d_x_key"
+  detail: Key (x)=(9) already exists.
+  schema: public
+  table: d
+  constraint: d_x_key
+in transaction: E
+# rollback
+ROLLBACK
+# begin; insert into d values (22, 90); set constraints all immediate; set constraints all deferred; insert into d values (23, 90); delete from d where id = 22; commit; select id from d where x = 90;
+BEGIN
+INSERT 0 1
+SET CONSTRAINTS
+SET CONSTRAINTS
+INSERT 0 1
+DELETE 1
+COMMIT
+id
+ 23
+SELECT 1
+# create table p(a int, b int, c text, primary key (a, b)); create table q(id int primary key, a int, b int, n text default 'def', foreign key (a, b) references p on update cascade on delete set null); create table q2(id int primary key, a int not null default 1, b int default 1, foreign key (a, b) references p on delete set default);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+# insert into p values (1,1,'d'),(1,2,'x'),(2,1,'y'),(2,2,'z'); insert into q values (1,1,2),(2,1,null),(3,null,9),(4,2,1); insert into q2 values (1,1,2),(2,2,2),(3,2,1);
+INSERT 0 4
+INSERT 0 4
+INSERT 0 3
+# update p set b = b + 10 where a = 2 and b = 1
+ERROR 23503 update or delete on table "p" violates foreign key constraint "q2_a_b_fkey" on table "q2"
+  detail: Key (a, b)=(2, 1) is still referenced from table "q2".
+  schema: public
+  table: q2
+  constraint: q2_a_b_fkey
+# delete from p where a = 1 and b = 2
+DELETE 1
+# select * from q order by id
+id|a|b|n
+ 1|NULL|NULL|def
+ 2|1|NULL|def
+ 3|NULL|9|def
+ 4|2|1|def
+SELECT 4
+# select * from q2 order by id
+id|a|b
+ 1|1|1
+ 2|2|2
+ 3|2|1
+SELECT 3
+# delete from p where a = 2 and b = 2; select * from q2 order by id;
+DELETE 1
+id|a|b
+ 1|1|1
+ 2|1|1
+ 3|2|1
+SELECT 3
+# delete from p where a = 1
+ERROR 23503 update or delete on table "p" violates foreign key constraint "q2_a_b_fkey" on table "q2"
+  detail: Key (a, b)=(1, 1) is still referenced from table "q2".
+  schema: public
+  table: q2
+  constraint: q2_a_b_fkey
+# insert into q values (9, 5, 5)
+ERROR 23503 insert or update on table "q" violates foreign key constraint "q_a_b_fkey"
+  detail: Key (a, b)=(5, 5) is not present in table "p".
+  schema: public
+  table: q
+  constraint: q_a_b_fkey
+# insert into q values (9, 5, null) returning *
+id|a|b|n
+ 9|5|NULL|def
+INSERT 0 1
+# create table self(id int primary key, up int references self on delete cascade, alt int references self on delete set null); insert into self values (1,null,null),(2,1,1),(3,2,1),(4,null,2),(5,4,5);
+CREATE TABLE
+INSERT 0 5
+# delete from self where id = 1 returning id; select * from self order by id;
+id
+ 1
+DELETE 1
+id|up|alt
+ 4|NULL|NULL
+ 5|4|5
+SELECT 2
+# update self set up = 77 where id = 4
+ERROR 23503 insert or update on table "self" violates foreign key constraint "self_up_fkey"
+  detail: Key (up)=(77) is not present in table "self".
+  schema: public
+  table: self
+  constraint: self_up_fkey
+# insert into self values (10, 11, null), (11, 10, null); select id from self where id > 9 order by id;
+INSERT 0 2
+id
+ 10
+ 11
+SELECT 2
+# create table df(id int primary key, r int references df deferrable initially deferred)
+CREATE TABLE
+# create table rs(id int primary key, r int references a on delete restrict); insert into rs values (1, 2); delete from a where id = 2;
+CREATE TABLE
+INSERT 0 1
+ERROR 23001 update or delete on table "a" violates RESTRICT setting of foreign key constraint "rs_r_fkey" on table "rs"
+  detail: Key (id)=(2) is referenced from table "rs".
+  schema: public
+  table: rs
+  constraint: rs_r_fkey
+# delete from a where id = 2 or id = 3
+DELETE 2
+# truncate a
+TRUNCATE TABLE
+# truncate a cascade; select count(*) from rs;
+TRUNCATE TABLE
+ERROR 42P01 relation "rs" does not exist
+# create table g(id int primary key, a int, b text generated always as (case when a > 0 then 'p' || a else null end) stored, c int[] generated always as (array[a, a * 2]) stored, check (b <> 'p13')); create index gb on g (b); create unique index gc on g ((c[2])) where a > 5;
+CREATE TABLE
+CREATE INDEX
+CREATE INDEX
+# insert into g values (1, 1), (2, -1), (3, 6); insert into g values (4, 13);
+INSERT 0 3
+ERROR 23514 new row for relation "g" violates check constraint "g_b_check"
+  detail: Failing row contains (4, 13, p13, {13,26}).
+  schema: public
+  table: g
+  constraint: g_b_check
+# insert into g(id, a) values (4, 6)
+INSERT 0 1
+# update g set a = 7 where id = 3 returning *
+id|a|b|c
+UPDATE 0
+# select id from g where b = 'p7'
+id
+SELECT 0
+# select id from g where b is null
+id
+SELECT 0
+# insert into g(id, a) values (1, 5) on conflict (id) do update set a = excluded.a + 1 returning *
+id|a|b|c
+ 1|5|p5|{5,10}
+INSERT 0 1
+# insert into g(id, a) values (9, 8) returning b, c
+b|c
+ p8|{8,16}
+INSERT 0 1
+# create table u(id int primary key, e text, t text, d bool); create unique index ue on u (lower(e)) where not d; insert into u values (1, 'A@x', 't', false), (2, 'a@X', 't', true);
+CREATE TABLE
+CREATE INDEX
+INSERT 0 2
+# insert into u values (3, 'a@x', 't', false)
+ERROR 23505 duplicate key value violates unique constraint "ue"
+  detail: Key (lower(e))=(a@x) already exists.
+  schema: public
+  table: u
+  constraint: ue
+# insert into u values (3, 'a@x', 't', false) on conflict do nothing
+INSERT 0 0
+# update u set d = false where id = 2
+ERROR 23505 duplicate key value violates unique constraint "ue"
+  detail: Key (lower(e))=(a@x) already exists.
+  schema: public
+  table: u
+  constraint: ue
+# update u set d = true where id = 1; update u set d = false where id = 2; select * from u where lower(e) = 'a@x' order by id;
+UPDATE 1
+UPDATE 1
+id|e|t|d
+ 1|A@x|t|t
+ 2|a@X|t|f
+SELECT 2
+# create table nn(id int, k text, unique nulls not distinct (k), unique (id)); insert into nn values (null, null), (null, 'a'); insert into nn values (1, null);
+CREATE TABLE
+INSERT 0 2
+ERROR 23505 duplicate key value violates unique constraint "nn_k_key"
+  detail: Key (k)=(null) already exists.
+  schema: public
+  table: nn
+  constraint: nn_k_key
+# select * from nn where k is null
+ERROR 42P01 relation "nn" does not exist
+# insert into nn values (3, null) on conflict (k) do update set id = coalesce(nn.id, 0) + excluded.id returning *
+ERROR 42P01 relation "nn" does not exist
+# begin; insert into nn values (8, 'z'); savepoint a; delete from nn where k is null; insert into nn values (9, null); rollback to a; insert into nn values (10, null);
+BEGIN
+ERROR 42P01 relation "nn" does not exist
+in transaction: E
+# rollback
+ROLLBACK
+# create table chk(a int, b int, check (a < b or b is null), constraint pos check (a > 0) ); insert into chk values (1, null), (null, 1), (1, 2); insert into chk values (3, 2);
+CREATE TABLE
+INSERT 0 3
+ERROR 23514 new row for relation "chk" violates check constraint "chk_check"
+  detail: Failing row contains (3, 2).
+  schema: public
+  table: chk
+  constraint: chk_check
+# insert into chk values (-3, -2)
+ERROR 42P01 relation "chk" does not exist
+# alter table chk add constraint n check (b is not null)
+ERROR 42P01 relation "chk" does not exist
+# alter table chk add constraint n check (a is distinct from 5); insert into chk values (5, 6);
+ERROR 42P01 relation "chk" does not exist
+# alter table chk alter column b set not null
+ERROR 42P01 relation "chk" does not exist
+# update chk set b = 100 where b is null; alter table chk alter column b set not null; insert into chk values (1, null);
+ERROR 42P01 relation "chk" does not exist
+# create table dp(id int, constraint dpk primary key (id) deferrable)
+CREATE TABLE
+# begin; set constraints pos deferred;
+BEGIN
+ERROR 42704 constraint "pos" does not exist
+in transaction: E
+# rollback
+ROLLBACK
+# insert into dp values (1) on conflict on constraint dpk do nothing
+ERROR 55000 ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters
+  schema: public
+  table: dp
+  constraint: dpk
+# insert into dp values (1) on conflict (id) do nothing
+ERROR 55000 ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters
+  schema: public
+  table: dp
+  constraint: dpk
+# insert into dp values (1) on conflict do nothing
+ERROR 55000 ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters
+  schema: public
+  table: dp
+  constraint: dpk
