@@ -1477,8 +1477,8 @@ impl Parser {
                     Vec::new()
                 };
                 self.expect_kw("AS")?;
-                let _ = self.eat_kw("MATERIALIZED")
-                    || (self.eat_kw("NOT") && self.eat_kw("MATERIALIZED"));
+                let materialized = self.eat_kw("MATERIALIZED");
+                let _ = !materialized && self.eat_kw("NOT") && self.eat_kw("MATERIALIZED");
                 self.expect(&Token::LParen)?;
                 let body = if self.eat_kw("INSERT") {
                     CteBody::Insert(Box::new(self.parse_insert(Vec::new(), false)?))
@@ -1494,6 +1494,7 @@ impl Parser {
                     name,
                     columns,
                     body,
+                    materialized,
                 });
                 if !self.eat(&Token::Comma) {
                     break;

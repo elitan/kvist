@@ -112,6 +112,7 @@ mod table_locks;
 mod topk;
 mod trigger_ddl;
 mod triggers;
+mod used_once;
 mod view_binding;
 mod view_deps;
 mod windows;
@@ -5447,6 +5448,12 @@ impl Session {
             return Ok(qr);
         }
 
+        if !query.with.is_empty() {
+            let ctes = self.initial_ctes();
+            if let Some(changed) = self.with_in_place(query, params, &ctes)? {
+                return self.exec_changed(query, &changed, params, &ctes);
+            }
+        }
         self.run_with_ctes(&query.with, query.recursive, params, |s, ctes| {
             s.exec_query_body(query, params, ctes, offer)
         })
@@ -5722,6 +5729,9 @@ impl Session {
     ) -> SqlResult<QueryResult> {
         if query.with.is_empty() {
             return self.exec_query_body(query, params, ctes, None);
+        }
+        if let Some(changed) = self.with_in_place(query, params, ctes)? {
+            return self.exec_changed(query, &changed, params, ctes);
         }
         let mut ctes = ctes.clone();
         for cte in &query.with {
@@ -10070,6 +10080,8 @@ impl Session {
     ) -> SqlResult<QueryResult> {
         let mut lines = match inner {
             Statement::Query(q) => {
+                let changed = self.with_in_place(q, params, &CteMap::new())?;
+                let q = changed.as_ref().unwrap_or(q);
                 let tables: HashMap<String, TableSchema> = self
                     .with_view(|v| list_tables(v))?
                     .into_iter()

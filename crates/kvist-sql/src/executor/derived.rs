@@ -25,7 +25,7 @@ const MAX_NODES: usize = 10_000;
 type Types = Vec<DataType>;
 
 /// Finds calls that may give another result the next time, or do more than that, also in views.
-struct Purity<'a> {
+pub(super) struct Purity<'a> {
     session: &'a Session,
     seen: HashSet<(String, String)>,
 }
@@ -42,7 +42,7 @@ fn is_pure_call(call: &Expr, name: &str) -> bool {
 }
 
 impl<'a> Purity<'a> {
-    fn new(session: &'a Session) -> Self {
+    pub(super) fn new(session: &'a Session) -> Self {
         Self {
             session,
             seen: HashSet::new(),
@@ -78,7 +78,7 @@ impl<'a> Purity<'a> {
         Ok(true)
     }
 
-    fn query(&mut self, q: &Query) -> SqlResult<bool> {
+    pub(super) fn query(&mut self, q: &Query) -> SqlResult<bool> {
         self.session.interrupt.check()?;
         if q.locking.is_some() {
             return Ok(false);
@@ -491,7 +491,7 @@ impl Session {
 
     /// May a query work whose changed form failed with `e`? Not if the statement was stopped, has to
     /// run again as a whole, or ran out of something.
-    fn if_original_may_work(&self, e: SqlError) -> SqlResult<()> {
+    pub(super) fn if_original_may_work(&self, e: SqlError) -> SqlResult<()> {
         if matches!(e.sqlstate().get(..2), Some("40" | "53" | "57" | "58")) {
             return Err(e);
         }
@@ -499,7 +499,7 @@ impl Session {
     }
 
     /// Run a query again after a changed form of it has failed.
-    fn run_as_written<T>(&self, run: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
+    pub(super) fn run_as_written<T>(&self, run: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
         self.where_done.set(false);
         let before = self.as_written.replace(true);
         let res = run();

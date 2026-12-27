@@ -137,6 +137,7 @@ impl<'a> UsedNames<'a> {
                 name: _,
                 columns: _,
                 body,
+                materialized: _,
             } = cte;
             match body {
                 CteBody::Query(q) => self.query(q),

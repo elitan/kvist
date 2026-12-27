@@ -991,6 +991,9 @@ pub struct Cte {
     pub name: String,
     pub columns: Vec<String>,
     pub body: CteBody,
+    /// Written as `AS MATERIALIZED`, so nothing from outside may change how it runs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub materialized: bool,
 }
 
 /// A CTE in a view. Before it could write, it had a `query` in place of the `body`.
@@ -1000,6 +1003,8 @@ struct StoredCte {
     columns: Vec<String>,
     body: Option<CteBody>,
     query: Option<Box<Query>>,
+    #[serde(default)]
+    materialized: bool,
 }
 
 impl TryFrom<StoredCte> for Cte {
@@ -1011,6 +1016,7 @@ impl TryFrom<StoredCte> for Cte {
             body: cte.body.or_else(old).ok_or("a CTE without a body")?,
             name: cte.name,
             columns: cte.columns,
+            materialized: cte.materialized,
         })
     }
 }

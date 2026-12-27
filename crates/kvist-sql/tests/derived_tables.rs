@@ -1127,10 +1127,15 @@ fn the_first_rows_are_right_if_names_mean_other_columns() {
             _ => format!("LIMIT {}", 1 + r.below(6)),
         };
         let sql = |from: &str| {
-            format!("SELECT {items} FROM {from} AS v {filter} ORDER BY {keys} {limit}")
+            let with = match from {
+                "q" => format!("WITH q AS (SELECT * FROM {view}) "),
+                _ => String::new(),
+            };
+            format!("{with}SELECT {items} FROM {from} AS v {filter} ORDER BY {keys} {limit}")
         };
-        let from = match r.below(2) {
+        let from = match r.below(3) {
             0 => view.clone(),
+            1 => "q".to_string(),
             _ => format!("(SELECT * FROM {view})"),
         };
         let [a, b] = [&from, &format!("(SELECT * FROM {view} OFFSET 0)")]
@@ -1276,4 +1281,220 @@ fn a_condition_that_is_never_true_leaves_no_row() {
     let sql = "SELECT * FROM (SELECT count(*) c FROM t) s WHERE false";
     assert_eq!(value(&mut s, sql), "");
     assert!(s.execute_sql(sql).unwrap()[0].rows.is_empty());
+}
+
+/// `AS MATERIALIZED` keeps a `WITH` query as it is.
+#[test]
+fn random_with_queries_return_the_same_as_materialized_ones() {
+    let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+    let (mut with_rows, mut wrong) = (0, Vec::new());
+    for rows in [0, 1, 12, 40] {
+        let st = store();
+        let mut s = sess(&st);
+        run(&mut s, "SET statement_timeout = '20s'");
+        run(&mut s, TABLES);
+        fill(&mut s, &mut r, rows);
+        for _ in 0..300 {
+            let (view, sql) = (r.pick(VIEWS), statement(&mut r));
+            // Others can have the names of the tables, before the query, after it and around its use.
+            let e = "(SELECT id + 1 AS id, k, 'a' AS t FROM b)";
+            let a = "(SELECT id + 1 AS id, 2 AS k, t, 1.0 AS num, f, d, m, j FROM a)";
+            let (with, from) = match r.below(9) {
+                0 => (format!("v AS # ({view})"), "v"),
+                1 => (format!("q AS # ({view})"), "q AS v"),
+                2 => (format!("q (x, y, s) AS # ({view})"), "q AS v"),
+                3 => (
+                    format!("q AS # ({view}), p AS # (SELECT * FROM q)"),
+                    "p AS v",
+                ),
+                4 => (
+                    format!("q AS # ({view}), p AS # (SELECT x, y, s FROM q WHERE y > 0)"),
+                    "p AS v",
+                ),
+                5 => (format!("q AS # ({view}), e AS # {e}, a AS # {a}"), "q AS v"),
+                6 => (format!("e AS # {e}, a AS # {a}, q AS # ({view})"), "q AS v"),
+                7 => (format!("a AS # ({view})"), "a AS v"),
+                _ => (
+                    format!("q AS # ({view})"),
+                    "(WITH a AS (SELECT 1 AS id), b AS (SELECT 2 AS k) SELECT * FROM q) AS v",
+                ),
+            };
+            let sql = format!("WITH {with} {}", sql.replace("{}", from));
+            let as_written = sql.replace('#', "MATERIALIZED");
+            let sql = sql.replace('#', r.pick(&["", "NOT MATERIALIZED"]));
+            let mut found = [&sql, &as_written].map(|sql| outcome(&mut s, sql));
+            if !sql.contains(" ORDER BY ") {
+                (found.iter_mut().flatten()).for_each(|rows| rows.1.sort());
+            }
+            let [mut a, b] = found;
+            // Without a value, some types are not known.
+            if let (Ok(a), Ok(b)) = (&mut a, &b)
+                && a.0 != b.0
+                && a.1.iter().chain(&b.1).all(|row| row.contains("Null"))
+            {
+                a.0.clone_from(&b.0);
+            }
+            if let (Err(_), Err(_)) = (&a, &b) {
+                continue;
+            }
+            with_rows += usize::from(a.as_ref().is_ok_and(|a| !a.1.is_empty()));
+            if a != b {
+                wrong.push(format!("{sql}\n{a:?}\n{b:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} are wrong:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(5)].join("\n\n")
+    );
+    assert!(with_rows > 300, "only {with_rows} queries returned rows");
+}
+
+#[test]
+fn conditions_reach_a_with_query_that_is_used_once() {
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s, BIG);
+    for (sql, want) in [
+        (
+            "WITH q AS (SELECT * FROM t) SELECT id, k FROM q WHERE id = 77",
+            "77|7",
+        ),
+        (
+            "WITH q AS (SELECT * FROM t) SELECT id FROM q ORDER BY id LIMIT 3",
+            "1,2,3",
+        ),
+        (
+            "WITH q AS (SELECT * FROM t) SELECT count(*) FROM q x WHERE x.k = 7",
+            "10",
+        ),
+        (
+            "WITH q (a, b) AS (SELECT id, k FROM t) SELECT b FROM q WHERE a = 77",
+            "7",
+        ),
+        (
+            "WITH q AS (SELECT * FROM t), p AS (SELECT id, k FROM q WHERE n < 9) SELECT k FROM p WHERE id = 77",
+            "7",
+        ),
+        (
+            "WITH q AS (SELECT k, count(*) AS n FROM t GROUP BY k) SELECT n FROM q WHERE k = 7",
+            "10",
+        ),
+        (
+            "WITH q AS (SELECT * FROM c) SELECT q.name FROM t JOIN q ON q.t_id = t.id WHERE t.id = 77",
+            "n77",
+        ),
+        (
+            "WITH q AS (SELECT * FROM c) SELECT f.id, q.name FROM few f LEFT JOIN q ON q.t_id = f.t_id ORDER BY 1",
+            "1|n77,2|n15000,3|NULL",
+        ),
+        (
+            "SELECT * FROM (WITH q AS (SELECT id, k FROM t) SELECT * FROM q WHERE id = 77) x",
+            "77|7",
+        ),
+        (
+            "SELECT f.id FROM few f WHERE f.t_id = (WITH q AS (SELECT * FROM t) SELECT id FROM q WHERE id = 77)",
+            "1",
+        ),
+    ] {
+        let rows = value(&mut s, sql).replace("|,", "|NULL,");
+        let rows = if rows.ends_with('|') {
+            rows + "NULL"
+        } else {
+            rows
+        };
+        assert_eq!(rows, want, "{sql}");
+        let few = pages(&mut s, &st, sql);
+        assert!(few < 100, "{sql}: {few} pages");
+        let all = pages(
+            &mut s,
+            &st,
+            &sql.replace("AS (SELECT", "AS MATERIALIZED (SELECT"),
+        );
+        assert!(all > 150, "{sql}: {all} pages");
+    }
+    let plan = explain(
+        &mut s,
+        "WITH q AS (SELECT * FROM t) SELECT id FROM q WHERE id = 77",
+    );
+    assert!(plan.contains("Lookup on t"), "{plan}");
+}
+
+#[test]
+fn with_queries_that_must_run_as_written() {
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s, BIG);
+    run(
+        &mut s,
+        "CREATE SEQUENCE seq; CREATE SCHEMA other; CREATE TABLE other.t (id INT, k INT);
+         INSERT INTO other.t VALUES (77, 1)",
+    );
+    // Each number is only taken once, for all rows.
+    let sql = "WITH q AS (SELECT id, nextval('seq') AS v FROM few) SELECT id FROM q WHERE id = 1";
+    assert_eq!(value(&mut s, sql), "1");
+    assert_eq!(value(&mut s, "SELECT nextval('seq')"), "4");
+    for (sql, want) in [
+        // The table, not the query after it.
+        (
+            "WITH q AS (SELECT id FROM t WHERE id < 3), t AS (SELECT 9 AS id) SELECT q.id FROM q ORDER BY 1",
+            "1,2",
+        ),
+        (
+            "WITH q AS (SELECT id FROM t WHERE id < 3), t AS (SELECT 9 AS id) SELECT q.id, t.id FROM q, t ORDER BY 1",
+            "1|9,2|9",
+        ),
+        (
+            "WITH q AS (SELECT id FROM t WHERE id < 2) SELECT * FROM (WITH t AS (SELECT 9 AS id) SELECT q.id FROM q) x",
+            "1",
+        ),
+        // The first query, not the table.
+        (
+            "WITH t AS (SELECT 9 AS id), q AS (SELECT id FROM t) SELECT * FROM q WHERE id > 0",
+            "9",
+        ),
+        (
+            "WITH q AS (SELECT * FROM other.t) SELECT k FROM q WHERE id = 77",
+            "1",
+        ),
+        (
+            "SET search_path = other; WITH q AS (SELECT * FROM t) SELECT k FROM q WHERE id = 77",
+            "1",
+        ),
+        (
+            "SET search_path = public; WITH q AS (SELECT * FROM t) SELECT k FROM q WHERE id = 77",
+            "7",
+        ),
+        // Used twice.
+        (
+            "WITH q AS (SELECT * FROM few) SELECT count(*) FROM q x JOIN q y ON x.id = y.id",
+            "3",
+        ),
+        (
+            "WITH q AS (SELECT * FROM few) SELECT id FROM q WHERE id = (SELECT max(id) FROM q)",
+            "3",
+        ),
+        // A write next to it does not show.
+        (
+            "WITH q AS (SELECT * FROM few), d AS (DELETE FROM few WHERE id = 1 RETURNING id) SELECT count(*) FROM q WHERE id = 1",
+            "1",
+        ),
+        (
+            "WITH q AS (SELECT * FROM few) INSERT INTO few SELECT id + 10, t_id FROM q WHERE id = 2 RETURNING id",
+            "12",
+        ),
+        (
+            "WITH RECURSIVE q AS (SELECT 1 AS id UNION ALL SELECT id + 1 FROM q WHERE id < 5) SELECT id FROM q WHERE id > 3",
+            "4,5",
+        ),
+    ] {
+        assert_eq!(value(&mut s, sql), want, "{sql}");
+    }
+    // An error of a row that the condition leaves out is no error with either of the two.
+    let sql = "WITH q AS (SELECT id, 1 / (id - 2) AS v FROM t) SELECT v FROM q WHERE id = 3";
+    assert_eq!(value(&mut s, sql), "1");
+    let failed = outcome(&mut s, &sql.replace("id = 3", "id < 4")).unwrap_err();
+    assert!(failed.starts_with("22012"), "{failed}");
 }
