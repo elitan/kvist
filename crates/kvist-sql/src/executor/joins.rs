@@ -4,11 +4,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use super::levels::for_each_column;
 use super::ordered_join::ReadBudget;
 use super::select::{column_of, for_each_child_mut};
-use super::{OuterReads, OuterRow, ScanMode};
-use crate::ast::{BinaryOp, Expr, SelectStmt};
-use crate::compiled::{CompiledExpr, compile_expr};
+use super::{OuterReads, OuterRow, ScanMode, contains_volatile};
+use crate::ast::{BinaryOp, Expr, Join, JoinType, SelectStmt};
+use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
 use crate::error::SqlResult;
 use crate::interrupt::Interrupt;
 use crate::parser::may_be_named;
@@ -189,6 +190,8 @@ fn row_key<'v>(values: impl Iterator<Item = (&'v Value, &'v JoinKeys)>) -> Optio
 pub(super) struct EarlyWhere<'a> {
     pub sel: &'a SelectStmt,
     pub conjuncts: Vec<Cow<'a, Expr>>,
+    /// See [`on_one_table`]. The join itself checks them as well.
+    pub of_joins: Vec<Cow<'a, Expr>>,
     /// Rows of the enclosing queries
     pub outer: Arc<Vec<OuterRow>>,
     pub params: &'a [Value],
@@ -198,7 +201,63 @@ pub(super) struct EarlyWhere<'a> {
     pub budget: Option<&'a ReadBudget>,
 }
 
+/// The conditions in `ON` that need only one table, like `a.x = 1` in
+/// `a JOIN b ON b.id = a.id AND a.x = 1`. They hold for every row of the result, like `WHERE`.
+///
+/// Not those with a column without a table, which can be of any.
+pub(crate) fn on_one_table(sel: &SelectStmt) -> Vec<&Expr> {
+    let mut found = Vec::new();
+    // RIGHT and FULL joins make up rows that no condition before them holds for.
+    let makes_rows = |j: &Join| matches!(j.join_type, JoinType::Right | JoinType::Full);
+    if sel.from.len() != 1 || sel.joins.iter().any(makes_rows) {
+        return found;
+    }
+    let place_of = |name: &str| {
+        let tables = (sel.from.iter()).chain(sel.joins.iter().map(|j| &j.right));
+        let mut named = (tables.enumerate()).filter(|(_, t)| may_be_named(t, name));
+        (named.next().map(|(place, _)| place), named.next().is_some())
+    };
+    for (i, join) in sel.joins.iter().enumerate() {
+        let Some(on) = join
+            .on
+            .as_ref()
+            .filter(|_| join.join_type == JoinType::Inner)
+        else {
+            continue;
+        };
+        let mut conjuncts = Vec::new();
+        split_and_conjuncts(on, &mut conjuncts);
+        conjuncts.retain(|c| {
+            let (mut place, mut is_clear) = (None, true);
+            for_each_column(c, &mut |table, _| match table.map(place_of) {
+                Some((Some(p), false)) if p <= i + 1 && place.is_none_or(|other| other == p) => {
+                    place = Some(p);
+                }
+                // A column of an enclosing query.
+                Some((None, _)) => {}
+                _ => is_clear = false,
+            });
+            // A LEFT join may have no row of its table.
+            let is_optional = |p: usize| p > 0 && sel.joins[p - 1].join_type == JoinType::Left;
+            is_clear && place.is_some_and(|p| !is_optional(p)) && !contains_volatile(c)
+        });
+        found.append(&mut conjuncts);
+    }
+    found
+}
+
 impl EarlyWhere<'_> {
+    /// All conditions. Those of joins come last.
+    pub fn all(&self) -> impl Iterator<Item = &Expr> {
+        (self.conjuncts.iter().chain(&self.of_joins)).map(|c| &**c)
+    }
+
+    /// `used`, which is for the conditions of `WHERE`, for all of them.
+    pub fn used_of_all(&self, used: &[bool]) -> Vec<bool> {
+        let of_joins = std::iter::repeat_n(false, self.of_joins.len());
+        used.iter().copied().chain(of_joins).collect()
+    }
+
     /// How to read one of the tables if it is read through an index.
     pub fn scan_mode(&self) -> ScanMode {
         match self.keeps_order {
@@ -256,7 +315,7 @@ impl EarlyWhere<'_> {
     }
 
     /// The conditions, other than those in `used`, that only need the last `width` columns of
-    /// `names`.
+    /// `names`. `used` can leave out those of joins.
     pub fn on_last(
         &self,
         names: &Bindings,
@@ -274,9 +333,9 @@ impl EarlyWhere<'_> {
                 !used[..names.len() - width].contains(&true)
             })
         };
-        (self.conjuncts.iter().zip(used))
+        (self.all().zip(used.iter().chain(std::iter::repeat(&false))))
             .filter(|(_, used)| !**used)
-            .map(|(c, _)| &**c)
+            .map(|(c, _)| c)
             .filter(is_on_last)
     }
 }

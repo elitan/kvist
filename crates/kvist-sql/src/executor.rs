@@ -134,9 +134,10 @@ use describe::{series_name, settle_types, unnest_names, values_types};
 use enums::{EnumType, label_position};
 pub(crate) use enums::{enum_call_argument, row_exprs};
 pub use fast::{CompiledFor, PkUpdate, RowLockWait};
-use first_table::and;
+pub(crate) use first_table::and;
 pub(crate) use functions::definition as function_definition;
 use functions::{FunctionsCache, Notices};
+pub(crate) use joins::on_one_table;
 use joins::{
     EarlyFilter, EarlyWhere, JoinKey, Joined, RowIndex, connected, equal_columns, is_constant_cast,
     may_go_first,
@@ -8276,8 +8277,8 @@ impl Session {
             let value = self.eval_expr_full(side, &env, ctes).ok()?;
             Some(Box::new(Expr::Literal(value)))
         };
-        let conjuncts = (conjuncts.iter())
-            .map(|&c| match c {
+        let fold_all = |conditions: &[&'a Expr]| {
+            let folded = conditions.iter().map(|&c| match c {
                 Expr::Binary { left, op, right }
                     if is_constant_cast(left) || is_constant_cast(right) =>
                 {
@@ -8291,11 +8292,13 @@ impl Session {
                     }
                 }
                 _ => self.fold_unresolved(c, params, ctes),
-            })
-            .collect();
+            });
+            folded.collect()
+        };
         EarlyWhere {
             sel,
-            conjuncts,
+            conjuncts: fold_all(conjuncts),
+            of_joins: fold_all(&on_one_table(sel)),
             outer: Arc::clone(outer),
             params,
             keeps_order: false,

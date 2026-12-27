@@ -885,7 +885,7 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<Option<Expr>> {
         if self.as_written.get()
-            || early.conjuncts.is_empty()
+            || early.all().next().is_none()
             || self.derived_table(first, ctes)?.is_none()
             || !Purity::new(self).rows(early.sel)?
         {
