@@ -23,6 +23,7 @@ pub mod page;
 pub mod reactive;
 pub mod store;
 pub mod superblock;
+mod table_locks;
 pub mod wal;
 mod writeback;
 
@@ -41,6 +42,7 @@ pub use store::{
     WriteBatch, next_prefix, strip_database_prefix,
 };
 pub use superblock::FIRST_DATA_PAGE;
+pub use table_locks::{TableLockGuard, TableLockMode};
 pub use wal::KvOp;
 
 #[cfg(test)]

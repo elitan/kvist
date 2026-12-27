@@ -138,6 +138,9 @@ impl CatalogLookup {
             for s in self.sequences(view)? {
                 all.add(table_oid(s.id), &s.schema, &s.name);
             }
+            for c in crate::catalog::list_composites(view)? {
+                all.add(table_oid(c.id), &c.schema, &c.name);
+            }
             Ok(all)
         })
     }

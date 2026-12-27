@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use kvist_store::{
-    DiffEntry, KvOp, KvistStore, ReadSnapshot, RowLockGuard, SequenceState, WriteBatch, next_prefix,
+    DiffEntry, KvOp, KvistStore, ReadSnapshot, SequenceState, TableLockMode, WriteBatch,
+    next_prefix,
 };
 
 use crate::catalog::{
@@ -29,11 +30,35 @@ thread_local! {
     pub(crate) static KEEP_WHOLE_BATCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Held row locks. After a call to [`LockSet::mark`], it also remembers the order of new ones.
+/// A lock on a row or table, which ends when the last copy of this is dropped.
+pub(crate) type Guard = Arc<dyn Send + Sync>;
+
+/// Before the id of a table and a mode: the key of a lock on a table.
+const TABLE_LOCK: &[u8] = b"\x01lock/table/";
+
+/// The key of a lock on a table for [`LockSet`]. The table itself is all but the last byte.
+pub(crate) fn table_lock_key(db_prefix: &[u8], table_id: u32, mode: TableLockMode) -> Vec<u8> {
+    [
+        db_prefix,
+        TABLE_LOCK,
+        &table_id.to_be_bytes(),
+        &[mode as u8],
+    ]
+    .concat()
+}
+
+/// The mode of a key made by [`table_lock_key`], or `None` for a row lock key.
+#[cfg(test)]
+pub(crate) fn table_lock_mode(key: &[u8]) -> Option<TableLockMode> {
+    let suffix = strip_db_namespace(key).strip_prefix(TABLE_LOCK)?;
+    TableLockMode::from_u8(*suffix.last()?)
+}
+
+/// Held locks. After a call to [`LockSet::mark`], it also remembers the order of new ones.
 #[derive(Default)]
 pub(crate) struct LockSet {
     /// Shared if functions run in a fork of the session.
-    guards: BTreeMap<Vec<u8>, Arc<RowLockGuard>>,
+    guards: BTreeMap<Vec<u8>, Guard>,
     /// Keys locked since the first mark, oldest first. `None` without marks.
     log: Option<Vec<Vec<u8>>>,
 }
@@ -47,7 +72,7 @@ impl LockSet {
         self.guards.contains_key(key)
     }
 
-    pub fn insert(&mut self, key: Vec<u8>, guard: Arc<RowLockGuard>) {
+    pub fn insert(&mut self, key: Vec<u8>, guard: Guard) {
         if let Some(log) = &mut self.log
             && !self.guards.contains_key(&key)
         {
@@ -79,12 +104,18 @@ impl LockSet {
         }
     }
 
-    pub fn remove(&mut self, key: &[u8]) -> Option<Arc<RowLockGuard>> {
+    pub fn remove(&mut self, key: &[u8]) -> Option<Guard> {
         self.guards.remove(key)
     }
 
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Release the locks on rows, but not those on tables.
+    pub fn clear_rows(&mut self) {
+        self.guards
+            .retain(|key, _| strip_db_namespace(key).starts_with(TABLE_LOCK));
     }
 
     /// A position for [`LockSet::release_since`].
@@ -105,7 +136,7 @@ impl LockSet {
     }
 
     #[cfg(test)]
-    pub fn guards(&mut self) -> &mut BTreeMap<Vec<u8>, Arc<RowLockGuard>> {
+    pub fn guards(&mut self) -> &mut BTreeMap<Vec<u8>, Guard> {
         &mut self.guards
     }
 

@@ -1,9 +1,11 @@
 use serde::{Deserialize, Serialize};
 
 use crate::builtins::is_builtin;
+use crate::composite::RowField;
 use crate::multimodal::VectorMetric;
 use crate::plpgsql::{TriggerEvent, TriggerLevel, TriggerTime};
 use crate::types::{DataType, Value};
+use kvist_store::TableLockMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum IsolationLevel {
@@ -132,6 +134,12 @@ pub enum Statement {
         name: String,
         variants: Vec<String>,
     },
+    /// `CREATE TYPE name AS (field type, ...)`
+    CreateComposite {
+        schema: Option<String>,
+        name: String,
+        fields: Vec<RowField>,
+    },
     DropType {
         schema: Option<String>,
         name: String,
@@ -139,6 +147,8 @@ pub enum Statement {
         cascade: bool,
     },
     CreateFunction(Box<CreateFunctionStmt>),
+    Call(CallStmt),
+    LockTables(LockTablesStmt),
     CreateTrigger(Box<CreateTriggerStmt>),
     DropTrigger {
         name: String,
@@ -147,6 +157,8 @@ pub enum Statement {
         if_exists: bool,
     },
     DropFunctions {
+        /// `None` for `DROP ROUTINE`, which takes either.
+        kind: Option<FunctionKind>,
         functions: Vec<FunctionRef>,
         if_exists: bool,
         cascade: bool,
@@ -200,9 +212,44 @@ pub enum Statement {
     Empty,
 }
 
-/// `CREATE [OR REPLACE] FUNCTION`
+/// `CALL name(args)`
+#[derive(Debug, Clone)]
+pub struct CallStmt {
+    /// Also the schema, as in [`Expr::Function`].
+    pub name: String,
+    /// Those for `OUT` arguments as well.
+    pub args: Vec<Expr>,
+}
+
+/// `LOCK [TABLE] a, b [IN mode MODE] [NOWAIT]`
+#[derive(Debug, Clone)]
+pub struct LockTablesStmt {
+    pub tables: Vec<(Option<String>, String)>,
+    pub mode: TableLockMode,
+    pub nowait: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FunctionKind {
+    #[default]
+    Function,
+    Procedure,
+}
+
+impl FunctionKind {
+    /// As in error messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Function => "function",
+            Self::Procedure => "procedure",
+        }
+    }
+}
+
+/// `CREATE [OR REPLACE] FUNCTION`, or the same for a `PROCEDURE`.
 #[derive(Debug, Clone)]
 pub struct CreateFunctionStmt {
+    pub kind: FunctionKind,
     pub schema: Option<String>,
     pub name: String,
     pub or_replace: bool,
@@ -212,6 +259,8 @@ pub struct CreateFunctionStmt {
     pub language: String,
     pub body: String,
     pub options: FunctionOptions,
+    /// Names in `SET name FROM CURRENT`, whose values are looked up when the function is created.
+    pub current_settings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -962,6 +1011,18 @@ pub enum SelectItem {
     Expr { expr: Expr, alias: Option<String> },
 }
 
+impl SelectItem {
+    /// Whether it stands for any number of columns.
+    pub fn is_star(&self) -> bool {
+        !matches!(self, Self::Expr { .. }) || self.is_row_star()
+    }
+
+    /// `(row).*`
+    pub fn is_row_star(&self) -> bool {
+        matches!(self, Self::Expr { expr: Expr::Field { name, .. }, .. } if name == "*")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
 pub enum TableFactor {
@@ -1259,6 +1320,11 @@ pub enum Expr {
         expr: Box<Expr>,
         index: Box<Expr>,
     },
+    /// `(expr).name`
+    Field {
+        expr: Box<Expr>,
+        name: String,
+    },
     Exists {
         subquery: Box<Query>,
         negated: bool,
@@ -1271,7 +1337,8 @@ pub enum Expr {
         numeric_precision: Option<u16>,
         #[serde(default)]
         numeric_scale: Option<u16>,
-        /// The name of a type that is not built in, so most likely an enum. Its values are text.
+        /// The name of a type that is not built in. The values of an enum are text. `data_type` is
+        /// text as well for a composite type, until `resolve` finds out which one it is.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         type_name: Option<String>,
         /// Added by `typing::resolve` (such as narrow arithmetic overflow checks), not written in SQL.

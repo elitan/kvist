@@ -55,6 +55,19 @@ pub fn q(s: &mut Session, sql: &str) -> String {
         .join(";")
 }
 
+/// Rows of the last statement as PostgreSQL shows them, one per line, with `~` for NULL.
+#[track_caller]
+pub fn rows(s: &mut Session, sql: &str) -> String {
+    let results = s.execute_sql(sql).unwrap_or_else(|e| panic!("{e}\n{sql}"));
+    let text = |v: &Value| match v.is_null() {
+        true => "~".into(),
+        false => v.to_pg_text(),
+    };
+    let rows = results.last().unwrap().rows.iter();
+    let rows = rows.map(|r| r.iter().map(text).collect::<Vec<_>>().join("|"));
+    rows.collect::<Vec<_>>().join("\n")
+}
+
 pub fn code(s: &mut Session, sql: &str) -> &'static str {
     s.execute_sql(sql).map_or_else(|e| e.sqlstate(), |_| "ok")
 }

@@ -547,8 +547,18 @@ impl Reference {
         {
             for key in &sp.locks {
                 if !self.s.holds_lock(key) {
-                    let guard = self.s.locker().try_lock(key).unwrap();
-                    self.s.adopt_lock(key, guard);
+                    let guard = match crate::commit::table_lock_mode(key) {
+                        Some(mode) => {
+                            self.s
+                                .locker()
+                                .lock_table(key, mode, false)
+                                .unwrap()
+                                .unwrap()
+                                .0
+                        }
+                        None => self.s.locker().try_lock(key).unwrap(),
+                    };
+                    self.s.keep_lock(key.to_vec(), guard);
                 }
             }
         }

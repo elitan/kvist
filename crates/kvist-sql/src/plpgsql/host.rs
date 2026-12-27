@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::ast::Severity;
-use crate::ast::{Expr, Statement};
+use crate::ast::{CallStmt, Expr, Statement};
 use crate::catalog::ColumnInfo;
+use crate::composite::RowType;
 use crate::error::{ErrorFields, SqlError, SqlResult};
 use crate::executor::QueryResult;
 use crate::types::{DataType, Value};
@@ -27,6 +28,17 @@ pub trait PlPgSqlHost {
         max_rows: Option<usize>,
     ) -> SqlResult<QueryResult>;
 
+    /// Run `CALL`. The result is what the arguments for `OUT` and `INOUT` have become, each with its
+    /// position in the call (`None` if omitted and given its default).
+    fn call_procedure(
+        &mut self,
+        call: &CallStmt,
+        params: &Params,
+    ) -> SqlResult<Vec<(Option<usize>, Value)>> {
+        let _ = (call, params);
+        Err(SqlError::feature_not_supported("CALL"))
+    }
+
     /// The columns of a table or view, in order, or `None` if there is no such one. This is asked
     /// often: it finds names that could be a variable as well as a column.
     fn table_columns(
@@ -34,6 +46,12 @@ pub trait PlPgSqlHost {
         schema: Option<&str>,
         table: &str,
     ) -> SqlResult<Option<Arc<[ColumnInfo]>>>;
+
+    /// The composite type with this name, which may include a schema.
+    fn composite_type(&mut self, name: &str) -> SqlResult<Option<RowType>> {
+        let _ = name;
+        Ok(None)
+    }
 
     /// Start a subtransaction, like `SAVEPOINT`. They are nested, and every one ends with one of the
     /// next two functions.

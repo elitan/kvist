@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use kvist_store::{AdvisoryKey, KvistStore, RowLockGuard, StoreError};
+use kvist_store::{AdvisoryKey, KvistStore, StoreError, TableLockMode};
 
-use crate::commit::LockSet;
+use crate::commit::{Guard, LockSet};
 use crate::error::{SqlError, SqlResult};
 
 /// Rows processed between two looks at the clock.
@@ -254,7 +254,7 @@ pub(crate) struct Locker<'a> {
 }
 
 impl Locker<'_> {
-    pub fn lock(&self, key: &[u8]) -> SqlResult<Arc<RowLockGuard>> {
+    pub fn lock(&self, key: &[u8]) -> SqlResult<Guard> {
         if let Some(guard) = self.try_lock(key) {
             return Ok(guard);
         }
@@ -279,12 +279,36 @@ impl Locker<'_> {
         }
     }
 
-    pub fn try_lock(&self, key: &[u8]) -> Option<Arc<RowLockGuard>> {
+    pub fn try_lock(&self, key: &[u8]) -> Option<Guard> {
         let earlier = self.earlier.borrow_mut().remove(key);
         earlier.or_else(|| {
             let guard = self.store.try_lock_row(self.branch_id, key, self.owner)?;
-            Some(Arc::new(guard))
+            Some(Arc::new(guard) as Guard)
         })
+    }
+
+    /// Take the lock with a key of [`crate::commit::table_lock_key`]. Also tells whether that took
+    /// waiting, or gives `None` if it would, but `may_wait` is not set.
+    pub fn lock_table(
+        &self,
+        key: &[u8],
+        mode: TableLockMode,
+        may_wait: bool,
+    ) -> SqlResult<Option<(Guard, bool)>> {
+        if let Some(guard) = self.earlier.borrow_mut().remove(key) {
+            return Ok(Some((guard, false)));
+        }
+        let (store, table) = (self.store, &key[..key.len() - 1]);
+        if let Some(guard) = store.try_lock_table(self.branch_id, table, self.owner, mode) {
+            return Ok(Some((Arc::new(guard), false)));
+        }
+        if !may_wait {
+            return Ok(None);
+        }
+        self.earlier.borrow_mut().clear();
+        let waiting = self.while_waiting();
+        let guard = store.lock_table(self.branch_id, table, self.owner, mode, waiting)?;
+        Ok(Some((Arc::new(guard), true)))
     }
 }
 

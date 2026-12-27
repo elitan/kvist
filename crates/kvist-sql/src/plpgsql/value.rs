@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::ast::ScalarType;
 use crate::catalog::ColumnInfo;
+use crate::composite::{Row, RowType, row_text};
 use crate::error::{SqlError, SqlResult};
 use crate::eval::{eval_cast, value_to_json};
 use crate::types::{DataType, Value};
@@ -19,6 +20,8 @@ pub struct Record {
     pub columns: Arc<[ColumnInfo]>,
     /// `None` if the whole row is NULL. Its fields are then NULL as well.
     pub values: Option<Vec<Value>>,
+    /// The composite type that it has, unless it is a row of a table or query.
+    pub(super) composite: Option<RowType>,
     /// The order of the columns is not known, because the row was a JSON object in SQL.
     pub(super) unordered: bool,
 }
@@ -38,8 +41,8 @@ pub(super) enum Type {
     Scalar(ScalarType),
     /// Any row.
     Record,
-    /// A row with these columns.
-    Row(Columns),
+    /// A row with these columns, and maybe of a composite type.
+    Row(Columns, Option<RowType>),
     /// Some value that is not a row. SQL finds out what it can be.
     Unknown,
 }
@@ -49,6 +52,7 @@ impl Record {
         Self {
             columns,
             values,
+            composite: None,
             unordered: false,
         }
     }
@@ -98,11 +102,14 @@ impl Record {
         })
     }
 
-    /// As a JSON object, which is how SQL sees rows here.
-    pub(crate) fn to_json(&self) -> SqlResult<Value> {
+    /// How SQL sees it: as a JSON object, unless it has a composite type.
+    pub(crate) fn to_value(&self) -> SqlResult<Value> {
         let Some(values) = &self.values else {
             return Ok(Value::Null);
         };
+        if let Some(ty) = &self.composite {
+            return Ok(Row::new(ty.clone(), values.clone()).into());
+        }
         let mut object = serde_json::Map::new();
         for (c, v) in self.columns.iter().zip(values) {
             object.insert(c.name.clone(), value_to_json(v.loaded()?.clone()));
@@ -115,31 +122,13 @@ impl Record {
         let Some(values) = &self.values else {
             return Ok(Value::Null);
         };
-        let mut out = String::from("(");
-        for (i, (c, v)) in self.columns.iter().zip(values).enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            if v.loaded()?.is_null() {
-                continue;
-            }
-            let text = v.to_column_text(&c.data_type);
-            let special = |c: char| c.is_whitespace() || "(),\"\\".contains(c);
-            if !text.is_empty() && !text.contains(special) {
-                out.push_str(&text);
-                continue;
-            }
-            out.push('"');
-            for c in text.chars() {
-                if matches!(c, '"' | '\\') {
-                    out.push(c);
-                }
-                out.push(c);
-            }
-            out.push('"');
+        for v in values {
+            v.loaded()?;
         }
-        out.push(')');
-        Ok(Value::Text(out))
+        let fields = self.columns.iter().zip(values);
+        Ok(Value::Text(row_text(fields.map(|(c, v)| {
+            (!v.is_null()).then(|| v.to_column_text(&c.data_type))
+        }))))
     }
 }
 
@@ -157,7 +146,7 @@ impl Datum {
         match self {
             Self::Value(v) => Ok(v),
             Self::Record(r) if text => r.to_text(),
-            Self::Record(r) => r.to_json(),
+            Self::Record(r) => r.to_value(),
             Self::Unassigned => Ok(Value::Null),
         }
     }
@@ -224,7 +213,7 @@ pub(super) fn row_by_name(
     columns.iter().map(get).collect()
 }
 
-fn from_json(json: &serde_json::Value, ty: &DataType) -> SqlResult<Value> {
+pub(crate) fn from_json(json: &serde_json::Value, ty: &DataType) -> SqlResult<Value> {
     use serde_json::Value as Json;
     match (json, ty) {
         (Json::Null, _) => Ok(Value::Null),

@@ -243,8 +243,18 @@ pub(super) fn sql_text(src: &str, tokens: &[Token], is_variable: impl Fn(&str) -
         let in_parens = token.tok == Tok::Punct('(')
             && next(2) == Some(&Tok::Punct(')'))
             && next(3) == Some(&Tok::Punct('.'));
+        // In `(rec).a.b`, the field `a` is a row as well.
+        let field = match next(4) {
+            Some(Tok::Word(_) | Tok::Quoted(_)) if next(5) == Some(&Tok::Punct('.')) => {
+                Some(&src[tokens[i + 4].span.start..tokens[i + 4].span.end])
+            }
+            _ => None,
+        };
         let (replacement, len) = match &token.tok {
-            Tok::Punct('(') if in_parens => (name(next(1)), 3),
+            Tok::Punct('(') if in_parens => match (name(next(1)), field) {
+                (Some(rec), Some(field)) => (Some(format!("({rec}.{field})")), 5),
+                (rec, _) => (rec, 3),
+            },
             Tok::Param(_) => (name(Some(&token.tok)), 1),
             _ => (None, 1),
         };
@@ -471,6 +481,7 @@ impl<'a> Binder<'a> {
             Statement::Update(s) => self.update(s),
             Statement::Delete(s) => self.delete(s),
             Statement::Explain { inner, .. } => self.statement(inner),
+            Statement::Call(call) => call.args.iter_mut().try_for_each(|arg| self.expr(arg)),
             // Like in PostgreSQL, other commands don't see variables.
             _ => Ok(()),
         }
@@ -506,7 +517,9 @@ impl<'a> Binder<'a> {
                 self.expr(left)?;
                 self.expr(right)?;
             }
-            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => self.expr(expr)?,
+            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { expr, .. } => {
+                self.expr(expr)?;
+            }
             Expr::Between {
                 expr, low, high, ..
             } => {

@@ -1,13 +1,14 @@
 //! Statements that create, change or drop databases, schemas, tables, indexes, views and types.
 
+use super::composites::undefined_type;
 use super::*;
 
 use serde_json::Value as Json;
 
 use super::columns::enum_name;
 use super::describe::TableExpr;
-use super::enums::rename_text;
-use super::enums::row_exprs;
+use super::enums::{rename_text, row_exprs};
+use crate::composite::CompositeSchema;
 use crate::eval::pg_quote_ident;
 use crate::extensions::list_extensions;
 use crate::foreign_keys::{has_unique_key, referenced_columns, resolve_new_key};
@@ -188,6 +189,10 @@ impl Session {
         sequences.retain(|s| s.schema.eq_ignore_ascii_case(&name));
         let mut functions = self.with_view(|v| list_functions(v))?;
         functions.retain(|f| f.schema.eq_ignore_ascii_case(&name));
+        let mut composites = self.with_view(|v| list_composites(v))?;
+        composites.retain(|t| t.schema.eq_ignore_ascii_case(&name));
+        // A type can only be in one that was made later.
+        composites.sort_by_key(|t| std::cmp::Reverse(t.id));
         let mut extensions = self.with_view(|v| list_extensions(v))?;
         extensions.retain(|e| e.schema.eq_ignore_ascii_case(&name));
         let is_empty = tables.is_empty()
@@ -195,6 +200,7 @@ impl Session {
             && enums.is_empty()
             && sequences.is_empty()
             && functions.is_empty()
+            && composites.is_empty()
             && extensions.is_empty();
         if !cascade && !is_empty {
             return Err(SqlError::Pg {
@@ -224,6 +230,9 @@ impl Session {
                 .map(|s| (Some(s.schema), s.name))
                 .collect();
             sess.exec_drop_sequences(&names, false, true)?;
+            for t in &composites {
+                sess.drop_composite(t, true)?;
+            }
             for e in &enums {
                 sess.exec_drop_type(Some(&e.schema), &e.name, false, true)?;
             }
@@ -281,6 +290,8 @@ impl Session {
                 Some("sequence")
             } else if list_tables(v)?.iter().any(is_index) {
                 Some("index")
+            } else if load_composite(v, schema, name)?.is_some() {
+                Some("type")
             } else {
                 None
             })
@@ -344,20 +355,9 @@ impl Session {
 
     // ---- Tables ----
 
-    /// Find the enum that a column has as its type, and write out its schema.
+    /// Find the enum or composite type that a column has, and write out its schema.
     fn resolve_column_type(&self, col: &mut ColumnDef) -> SqlResult<()> {
-        let Some(name) = &col.type_display else {
-            return Ok(());
-        };
-        let found = match name.split_once('.') {
-            Some((schema, name)) => self.lookup_enum(Some(schema), name)?,
-            None => self.lookup_enum(None, name)?,
-        };
-        let Some(found) = found else {
-            return Err(undefined_type(name));
-        };
-        col.type_display = Some(enum_name(&found));
-        Ok(())
+        self.resolve_named_type(&mut col.type_display, &mut col.data_type)
     }
 
     pub(super) fn lookup_enum(
@@ -586,6 +586,8 @@ impl Session {
     ) -> SqlResult<QueryResult> {
         let has_triggers = |t: &TableSchema| t.triggers.iter().any(|t| t.events.truncate);
         let tables = self.tables_to_truncate(names, cascade)?;
+        let ids: Vec<u32> = tables.iter().map(|t| t.id).collect();
+        self.lock_target_tables(&ids)?;
         if !tables.iter().any(has_triggers) {
             self.truncate(&tables, restart_identity)?;
             return Ok(QueryResult::empty("TRUNCATE TABLE"));
@@ -1897,9 +1899,12 @@ impl Session {
         name: &str,
         action: &AlterEnumAction,
     ) -> SqlResult<QueryResult> {
-        let mut ty = self
-            .lookup_enum(schema, name)?
-            .ok_or_else(|| undefined_type(name))?;
+        let Some(mut ty) = self.lookup_enum(schema, name)? else {
+            return Err(match self.lookup_composite(schema, name)? {
+                Some(_) => SqlError::feature_not_supported("ALTER TYPE of a composite type"),
+                None => undefined_type(name),
+            });
+        };
         let key = enum_catalog_key_in_schema(&ty.schema, &ty.name);
         let message = format!("ALTER TYPE {name}");
         let duplicate = |label: &str| SqlError::Pg {
@@ -2021,12 +2026,7 @@ impl Session {
             ..ty.clone()
         };
         let key = enum_catalog_key_in_schema(&ty.schema, name);
-        if self.with_view(|v| Ok(v.kv_get(&key)?.is_some()))? {
-            return Err(SqlError::Pg {
-                code: "42710",
-                message: format!("type \"{name}\" already exists"),
-            });
-        }
+        self.check_new_type(&ty.schema, name)?;
         let (old, new) = (enum_name(ty), enum_name(&renamed));
         let mut wb = WriteBatch::new(&self.branch).with_message("ALTER TYPE");
         wb.delete(enum_catalog_key_in_schema(&ty.schema, &ty.name));
@@ -2063,12 +2063,7 @@ impl Session {
     ) -> SqlResult<QueryResult> {
         let mut effects = Effects::default();
         let schema = self.schema_for_new(schema, &mut effects)?;
-        if self.with_view(|v| Ok(load_enum_in_schema(v, &schema, name)?.is_some()))? {
-            return Err(SqlError::Pg {
-                code: "42710",
-                message: format!("type \"{name}\" already exists"),
-            });
-        }
+        self.check_new_type(&schema, name)?;
         for (i, label) in variants.iter().enumerate() {
             check_new_label(label)?;
             if variants[..i].contains(label) {
@@ -2091,6 +2086,28 @@ impl Session {
         Ok(QueryResult::empty("CREATE TYPE"))
     }
 
+    /// Composite types that have a field of this enum type.
+    fn composites_with_enum(&self, ty: &EnumSchema) -> SqlResult<Vec<CompositeSchema>> {
+        let key = |e: &EnumSchema| enum_catalog_key_in_schema(&e.schema, &e.name);
+        let mut found = Vec::new();
+        for c in self.with_view(|v| list_composites(v))? {
+            let mut uses = false;
+            for f in &c.fields {
+                if let Some(name) = &f.type_name
+                    && self.find_enum(name)?.is_some_and(|e| key(&e) == key(ty))
+                {
+                    uses = true;
+                    break;
+                }
+            }
+            if uses {
+                found.push(c);
+            }
+        }
+        found.sort_by_key(|c| std::cmp::Reverse(c.id));
+        Ok(found)
+    }
+
     pub(super) fn exec_drop_type(
         &mut self,
         schema: Option<&str>,
@@ -2100,24 +2117,42 @@ impl Session {
     ) -> SqlResult<QueryResult> {
         let done = || Ok(QueryResult::empty("DROP TYPE"));
         let Some(ty) = self.lookup_enum(schema, name)? else {
+            if let Some(ty) = self.lookup_composite(schema, name)? {
+                self.drop_composite(&ty, cascade)?;
+                return done();
+            }
             if if_exists {
                 return done();
             }
             return Err(undefined_type(name));
         };
         let users = self.columns_with_type(&ty)?;
-        if !users.is_empty() && !cascade {
+        let composites = self.composites_with_enum(&ty)?;
+        if (!users.is_empty() || !composites.is_empty()) && !cascade {
             let what = format!("type {}", pg_quote_ident(&ty.name));
             let depends = |(t, c): &(TableSchema, usize)| {
                 let (column, table) =
                     (pg_quote_ident(&t.columns[*c].name), pg_quote_ident(&t.name));
                 format!("column {column} of table {table} depends on {what}")
             };
-            let detail: Vec<String> = users.iter().map(depends).collect();
+            let comp_depends = |c: &CompositeSchema| {
+                format!(
+                    "composite type {} depends on {what}",
+                    pg_quote_ident(&c.name)
+                )
+            };
+            let detail: Vec<String> = users
+                .iter()
+                .map(depends)
+                .chain(composites.iter().map(comp_depends))
+                .collect();
             return Err(SqlError::still_needed(what, detail.join("\n")));
         }
         let message = format!("DROP TYPE {name}");
         self.run_atomic_stmt(&message, |sess| {
+            for c in &composites {
+                sess.drop_composite(c, true)?;
+            }
             for (t, c) in &users {
                 let drop = AlterTableAction::DropColumn {
                     name: t.columns[*c].name.clone(),
@@ -2146,7 +2181,7 @@ impl Session {
             .collect()
     }
 
-    fn drop_catalog_entry(&mut self, key: Vec<u8>, message: String) -> SqlResult<()> {
+    pub(super) fn drop_catalog_entry(&mut self, key: Vec<u8>, message: String) -> SqlResult<()> {
         let mut wb = WriteBatch::new(&self.branch).with_message(message);
         wb.delete(key);
         self.commit_or_stage(wb, Effects::default())
@@ -2165,6 +2200,7 @@ fn check_default_class(ty: &DataType, method: &str) -> SqlResult<()> {
                 | DataType::Vector(_)
                 | DataType::TsVector
                 | DataType::TsQuery
+                | DataType::Composite(_)
         ),
     };
     match is_known {
@@ -2200,13 +2236,6 @@ pub(super) fn undefined_object(code: &'static str, kind: &str, name: &str) -> Sq
     SqlError::Pg {
         code,
         message: format!("{kind} \"{name}\" does not exist"),
-    }
-}
-
-fn undefined_type(name: &str) -> SqlError {
-    SqlError::Pg {
-        code: "42704",
-        message: format!("type \"{name}\" does not exist"),
     }
 }
 

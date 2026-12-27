@@ -8,6 +8,7 @@ use std::cell::RefCell;
 
 use crate::ast::{BinaryOp, Expr, Query, UnaryOp};
 use crate::builtins::is_builtin;
+use crate::composite::{RowType, composite_type, not_composite};
 use crate::error::{SqlError, SqlResult};
 use crate::eval::{OuterRow, RowEnv};
 use crate::executor::{for_each_child, for_each_child_mut};
@@ -50,6 +51,17 @@ pub(crate) trait UserFunctions {
         args: &[Expr],
         types: &[Option<DataType>],
     ) -> Vec<Option<DataType>>;
+
+    /// The composite type with this name, if there is one.
+    fn named_type(&self, name: &str) -> Option<RowType>;
+
+    /// Whether an enum type with this name exists.
+    fn is_enum(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// The columns of the row that a call gives as JSON.
+    fn result_row(&self, name: &str, args: &[Expr], types: &[Option<DataType>]) -> Option<RowType>;
 }
 
 /// For places that can only use built-in functions.
@@ -74,6 +86,14 @@ impl UserFunctions for NoFunctions {
         _: &[Option<DataType>],
     ) -> Vec<Option<DataType>> {
         Vec::new()
+    }
+
+    fn named_type(&self, _: &str) -> Option<RowType> {
+        None
+    }
+
+    fn result_row(&self, _: &str, _: &[Expr], _: &[Option<DataType>]) -> Option<RowType> {
+        None
     }
 }
 
@@ -145,6 +165,28 @@ impl TypeEnv<'_> {
     }
 }
 
+impl TypeEnv<'_> {
+    /// Whether `name` is that of a table here, and so of its whole row.
+    fn is_table(&self, name: &str) -> bool {
+        let is_it = |q: Option<&str>, _: &str| q.is_some_and(|q| q.eq_ignore_ascii_case(name));
+        self.any_column(&is_it) && !self.any_column(&|_, n| n.eq_ignore_ascii_case(name))
+    }
+
+    /// The type that a cast converts to.
+    fn cast_type(&self, data_type: &DataType, type_name: Option<&String>) -> DataType {
+        let item = match data_type {
+            DataType::Array(item) => item,
+            scalar => scalar,
+        };
+        // Those of enums stay texts.
+        let named = type_name.filter(|_| *item == DataType::Text);
+        match named.and_then(|name| self.functions.named_type(name)) {
+            Some(ty) => composite_type(ty, matches!(data_type, DataType::Array(_))),
+            None => data_type.clone(),
+        }
+    }
+}
+
 use DataType as T;
 
 fn is_int(t: &T) -> bool {
@@ -168,6 +210,14 @@ fn is_clock(t: &T) -> bool {
 pub(crate) fn common_type(a: &T, b: &T) -> Option<T> {
     if a == b {
         return Some(a.clone());
+    }
+    if let (T::Composite(a), T::Composite(b)) = (a, b) {
+        // `ROW(...)` takes the type of the row next to it.
+        return match (a.is_record(), b.is_record()) {
+            (true, _) => Some(T::Composite(b.clone())),
+            (_, true) => Some(T::Composite(a.clone())),
+            _ => None,
+        };
     }
     if let (T::Array(a), T::Array(b)) = (a, b) {
         return Some(T::Array(Box::new(common_type(a, b)?)));
@@ -209,6 +259,7 @@ pub(crate) fn comparable(a: &T, b: &T) -> bool {
     match (a, b) {
         (T::Spatial(a), T::Spatial(b)) => a.kind == b.kind,
         (T::Array(a), T::Array(b)) => comparable(a, b),
+        (T::Composite(_), T::Composite(_)) => true,
         (T::Vector(_) | T::Array(_) | T::Text, T::Vector(_))
         | (T::Vector(_), T::Array(_) | T::Text) => true,
         _ => common_type(a, b).is_some(),
@@ -229,6 +280,7 @@ pub(crate) fn is_assignable(from: &T, to: &T) -> bool {
             from.kind == to.kind || to.kind == SpatialKind::Geography
         }
         (T::Spatial(_), T::Bytea) | (T::Bytea, T::Spatial(_)) => true,
+        (T::Composite(from), T::Composite(to)) => from.is_record() || from == to,
         (T::Array(from), T::Array(to)) => is_assignable(from, to),
         (T::Time, T::Interval) | (T::Timestamp | T::Timestamptz | T::Interval, T::Time) => true,
         (T::Timestamptz, T::Timetz) => true,
@@ -631,6 +683,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "pg_get_function_result"
         | "pg_get_triggerdef" => T::Text,
         "pg_trigger_depth" => T::Int4,
+        "__kvist_row" => T::Composite(RowType::RECORD),
         _ => {
             return result_type(name)
                 .or_else(|| crate::extensions::result_type(name))
@@ -687,7 +740,12 @@ fn type_of(expr: &Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> Option<T> {
             _ => None,
         },
         Expr::Subquery(q) => (env.subquery)(q, env).into_iter().next()?,
-        Expr::Cast { data_type, .. } => Some(data_type.clone()),
+        Expr::Cast {
+            data_type,
+            type_name,
+            ..
+        } => Some(env.cast_type(data_type, type_name.as_ref())),
+        Expr::Field { expr, name } => field_type(expr, name, kids[0].as_ref(), env),
         Expr::Case { .. } => unify(case_results(expr, kids).into_iter()).ok()?,
         Expr::Function {
             name,
@@ -710,6 +768,81 @@ fn type_of(expr: &Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> Option<T> {
         Expr::ArrayLiteral(_) => Some(match unify(kids.iter()).ok()? {
             Some(t @ T::Array(_)) => t,
             t => T::Array(Box::new(t.unwrap_or(T::Text))),
+        }),
+    }
+}
+
+/// The type of `(expr).name`, where `expr` is of type `from`.
+fn field_type(expr: &Expr, name: &str, from: Option<&T>, env: &TypeEnv<'_>) -> Option<T> {
+    let row = match (from?, expr) {
+        (T::Composite(ty), _) => ty.clone(),
+        (T::Jsonb, Expr::Identifier(table)) if env.is_table(table) => {
+            return env.column(Some(table), name);
+        }
+        (T::Jsonb, expr) => row_of_call(expr, env)?,
+        _ => return None,
+    };
+    row.field(name).ok().map(|f| f.data_type.clone())
+}
+
+/// The columns of a row that a function gives as JSON.
+fn row_of_call(expr: &Expr, env: &TypeEnv<'_>) -> Option<RowType> {
+    let Expr::Function { name, args, .. } = expr else {
+        return None;
+    };
+    let types: Vec<_> = args.iter().map(|a| static_type(a, env)).collect();
+    env.functions.result_row(name, args, &types)
+}
+
+/// The names of all fields in `(expr).*`.
+pub(crate) fn all_fields(expr: &Expr, env: &TypeEnv<'_>) -> SqlResult<Vec<String>> {
+    if let Expr::Identifier(table) = expr
+        && env.is_table(table)
+    {
+        let columns = env.names.iter().filter(|(q, name)| {
+            q.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(table)) && name != "ctid"
+        });
+        return Ok(columns.map(|(_, name)| name.clone()).collect());
+    }
+    let row = match static_type(expr, env) {
+        Some(T::Composite(ty)) if !ty.is_record() => Some(ty),
+        Some(T::Jsonb) => row_of_call(expr, env),
+        _ => None,
+    };
+    let row = row.ok_or_else(|| SqlError::Pg {
+        code: "42809",
+        message: "column notation .* applied to a type which is not a composite type".into(),
+    })?;
+    Ok(row.fields().iter().map(|f| f.name.clone()).collect())
+}
+
+/// Check `(expr).name`, where `expr` is of type `from`, and give a row in JSON its type.
+#[inline(never)]
+fn resolve_field(expr: &mut Expr, from: Option<&T>, env: &TypeEnv<'_>) -> SqlResult<()> {
+    let Expr::Field { expr: inner, name } = expr else {
+        return Ok(());
+    };
+    match from {
+        Some(T::Composite(ty)) if ty.is_record() => Ok(()),
+        Some(T::Composite(ty)) => ty.field(name).map(drop),
+        Some(T::Jsonb) => {
+            if let Expr::Identifier(table) = &**inner
+                && env.is_table(table)
+            {
+                *expr = Expr::CompoundIdent(vec![table.clone(), name.clone()]);
+                return env.check_name(expr);
+            }
+            let ty = row_of_call(inner, env).ok_or_else(|| not_composite(name, &T::Jsonb))?;
+            ty.field(name)?;
+            wrap(inner, &T::Composite(ty));
+            Ok(())
+        }
+        Some(other) => Err(not_composite(name, other)),
+        None => Err(SqlError::Pg {
+            code: "42809",
+            message: format!(
+                "column notation .{name} applied to type unknown, which is not a composite type"
+            ),
         }),
     }
 }
@@ -772,8 +905,14 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
     };
     match expr {
         Expr::Cast {
-            expr, data_type, ..
-        } => expect_type(expr, Some(data_type.clone()), env),
+            expr,
+            data_type,
+            type_name,
+            ..
+        } => {
+            let ty = env.cast_type(data_type, type_name.as_ref());
+            expect_type(expr, Some(ty), env);
+        }
         Expr::Unary {
             op: UnaryOp::Not,
             expr,
@@ -1243,8 +1382,10 @@ pub(crate) fn needs_resolve(expr: &Expr) -> bool {
             op: UnaryOp::Neg,
             expr,
         } => !matches!(**expr, Expr::Literal(_)),
-        Expr::Case { .. } | Expr::ArrayLiteral(_) => true,
-        Expr::Cast { expr, .. } => !is_text_literal(expr),
+        Expr::Case { .. } | Expr::ArrayLiteral(_) | Expr::Field { .. } => true,
+        Expr::Cast {
+            expr, type_name, ..
+        } => type_name.is_some() || !is_text_literal(expr),
         Expr::Function {
             name,
             args,
@@ -1420,7 +1561,32 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
                 }
             }
         }
-        Expr::Cast { data_type: to, .. } => {
+        Expr::Field { .. } => resolve_field(expr, kids[0].as_ref(), env)?,
+        Expr::Cast {
+            data_type: to,
+            type_name,
+            ..
+        } => {
+            if type_name.is_some() {
+                *to = env.cast_type(to, type_name.as_ref());
+            }
+            // Only a string can become an enum; a composite can cast to neither an enum nor an
+            // unknown type.
+            if let (Some(from @ T::Composite(_)), Some(name)) = (&kids[0], &type_name)
+                && to.composite().is_none()
+                && matches!(to, T::Text | T::Array(_))
+            {
+                if env.functions.is_enum(name) {
+                    return Err(SqlError::Pg {
+                        code: "42846",
+                        message: format!("cannot cast type {} to {name}", from.pg_display_name()),
+                    });
+                }
+                return Err(SqlError::Pg {
+                    code: "42704",
+                    message: format!("type \"{name}\" does not exist"),
+                });
+            }
             if let Some(from) = &kids[0]
                 && !is_castable(from, to)
             {

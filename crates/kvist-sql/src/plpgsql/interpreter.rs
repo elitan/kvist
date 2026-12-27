@@ -17,13 +17,15 @@ use super::lexer::tokenize;
 use super::parser::{array_of, unknown_condition};
 use super::value::{
     Columns, Datum, Record, Type, assign_cast, cannot_subscript, dimensions, parts_at, row_by_name,
-    set_element,
+    row_by_position, set_element,
 };
 use crate::ast::{Expr, Statement};
 use crate::catalog::ColumnInfo;
+use crate::composite::Row;
 use crate::error::{DetailedError, ErrorFields, SqlError, SqlResult};
+use crate::eval::is_null_test;
 use crate::executor::QueryResult;
-use crate::parser::{parse_one, parse_sql};
+use crate::parser::{argument_value, parse_one, parse_sql};
 use crate::types::{DataType, Value};
 
 /// How many steps are made between two looks at whether the statement was cancelled.
@@ -297,7 +299,7 @@ impl<'a, 'h> Frame<'a, 'h> {
         for (variable, values) in [(variables.new, trigger.new), (variables.old, trigger.old)] {
             let columns = columns.clone();
             self.slots[variable] = Slot {
-                ty: Type::Row(columns.clone()),
+                ty: Type::Row(columns.clone(), None),
                 value: Datum::Record(Record::new(columns, values)),
             };
         }
@@ -385,6 +387,18 @@ impl<'a, 'h> Frame<'a, 'h> {
         Ok(match ty {
             TypeSpec::Record => Type::Record,
             TypeSpec::Scalar(ty) => {
+                let composite = match (ty.data_type.composite(), &ty.name) {
+                    (Some(found), _) => Some(found.clone()),
+                    (None, Some(name)) => self.host.composite_type(name)?,
+                    _ => None,
+                };
+                if let Some(composite) = composite {
+                    let data_type = DataType::Composite(composite);
+                    return Ok(match ty.data_type {
+                        DataType::Array(_) => Type::Scalar(array_of(data_type).into()),
+                        _ => data_type.into(),
+                    });
+                }
                 // The name of a table stands for its rows.
                 let columns = match &ty.name {
                     Some(name) if !matches!(ty.data_type, DataType::Array(_)) => {
@@ -397,11 +411,20 @@ impl<'a, 'h> Frame<'a, 'h> {
                     _ => None,
                 };
                 match columns {
-                    Some(columns) => Type::Row(columns),
+                    Some(columns) => Type::Row(columns, None),
                     None => Type::Scalar(ty.clone()),
                 }
             }
-            TypeSpec::RowOf { schema, table } => Type::Row(self.columns_of(schema, table)?),
+            TypeSpec::RowOf { schema, table } => {
+                let name = match schema {
+                    Some(schema) => format!("{schema}.{table}"),
+                    None => table.clone(),
+                };
+                match self.host.composite_type(&name)? {
+                    Some(composite) => DataType::Composite(composite).into(),
+                    None => Type::Row(self.columns_of(schema, table)?, None),
+                }
+            }
             TypeSpec::ColumnOf {
                 schema,
                 table,
@@ -417,7 +440,7 @@ impl<'a, 'h> Frame<'a, 'h> {
                 } else {
                     data_type
                 };
-                Type::Scalar(data_type.into())
+                data_type.into()
             }
         })
     }
@@ -463,9 +486,6 @@ impl<'a, 'h> Frame<'a, 'h> {
     }
 
     fn assign(&mut self, place: &'a Place, value: Datum) -> SqlResult<()> {
-        if place.field.is_none() && place.subscripts.is_empty() {
-            return self.set(place.variable, value);
-        }
         let mut subscripts = Vec::with_capacity(place.subscripts.len());
         for sql in &place.subscripts {
             let i = self
@@ -477,16 +497,30 @@ impl<'a, 'h> Frame<'a, 'h> {
                 message: "array subscript in assignment must not be null".into(),
             })?);
         }
-        let name = &self.function.variables[place.variable].name;
-        let slot = &mut self.slots[place.variable];
+        self.put(place.variable, place.field.as_deref(), &subscripts, value)
+    }
+
+    /// Assign to `variable`, or to a field or an element in there.
+    fn put(
+        &mut self,
+        variable: usize,
+        field: Option<&str>,
+        subscripts: &[i64],
+        value: Datum,
+    ) -> SqlResult<()> {
+        if field.is_none() && subscripts.is_empty() {
+            return self.set(variable, value);
+        }
+        let name = &self.function.variables[variable].name;
+        let slot = &mut self.slots[variable];
         // The type of the variable or field.
-        let (index, ty) = match (&place.field, &slot.value) {
+        let (index, ty) = match (field, &slot.value) {
             (None, _) => match &slot.ty {
                 Type::Scalar(ty) => (0, ty.clone()),
                 _ => return Err(cannot_subscript(&DataType::Jsonb)),
             },
             (Some(field), Datum::Record(record)) => {
-                let index = record.columns.iter().position(|c| c.name == *field);
+                let index = record.columns.iter().position(|c| c.name == field);
                 let index = index.ok_or_else(|| no_field(name, field))?;
                 (index, record.columns[index].data_type.clone().into())
             }
@@ -520,7 +554,7 @@ impl<'a, 'h> Frame<'a, 'h> {
         }
         current.loaded()?;
         let was_null = current.is_null();
-        let result = set_element(current, &subscripts, value);
+        let result = set_element(current, subscripts, value);
         if result.is_err() && was_null {
             *current = Value::Null;
         }
@@ -655,11 +689,7 @@ impl<'a, 'h> Frame<'a, 'h> {
                 for field in fields {
                     values.push(self.host.eval(field, &params)?);
                 }
-                let column = |(i, v): (usize, &Value)| ColumnInfo {
-                    name: format!("f{}", i + 1),
-                    data_type: v.data_type(),
-                };
-                let columns = values.iter().enumerate().map(column).collect();
+                let columns = unnamed_columns(&values);
                 return Ok((Datum::Record(Record::new(columns, Some(values))), None));
             }
             Plan::Expr(expr) => {
@@ -737,7 +767,7 @@ impl<'a, 'h> Frame<'a, 'h> {
         for sql in &dynamic.using {
             let (value, ty) = self.eval_typed(sql)?;
             let ty = match &value {
-                Datum::Record(r) => Type::Row(r.columns.clone()),
+                Datum::Record(r) => Type::Row(r.columns.clone(), r.composite.clone()),
                 Datum::Unassigned => Type::Record,
                 Datum::Value(Value::Null | Value::Text(_)) => Type::Unknown,
                 Datum::Value(_) => ty.map_or(Type::Unknown, |ty| Type::Scalar(ty.into())),
@@ -764,7 +794,7 @@ impl<'a, 'h> Frame<'a, 'h> {
         };
         stmts.iter().try_for_each(|s| check_command(s, true))?;
         if let Some(no_rows) = no_rows
-            && !stmts.last().is_some_and(returns_rows)
+            && !(stmts.last()).is_some_and(|s| returns_rows(s) || matches!(s, Statement::Call(_)))
         {
             return Err(no_rows());
         }
@@ -1259,6 +1289,9 @@ impl<'a, 'h> Frame<'a, 'h> {
         let Plan::Statement(stmt) = &sql.bound.plan else {
             return Err(SqlError::internal("expected an SQL command"));
         };
+        if let (Statement::Call(_), None) = (&**stmt, into) {
+            return self.call_procedure(sql);
+        }
         let is_query = matches!(**stmt, Statement::Query(_));
         if into.is_some() && !returns_rows(stmt) {
             check_command(stmt, false)?;
@@ -1289,6 +1322,50 @@ impl<'a, 'h> Frame<'a, 'h> {
             Some(into) => self.store(into, result, only_one),
             None => Ok(()),
         }
+    }
+
+    /// `CALL`, which assigns to the variables that are given for `OUT` and `INOUT` arguments.
+    #[inline(never)]
+    fn call_procedure(&mut self, sql: &'a Sql) -> SqlResult<()> {
+        let bound = self.binding(sql)?;
+        let Plan::Statement(stmt) = &bound.plan else {
+            return Err(SqlError::internal("expected an SQL command"));
+        };
+        let Statement::Call(call) = &**stmt else {
+            return Err(SqlError::internal("expected CALL"));
+        };
+        let params = self.params(&bound)?;
+        let outputs = self.host.call_procedure(call, &params)?;
+        self.row_count = 0;
+        for (i, value) in outputs {
+            let Some(i) = i else {
+                continue;
+            };
+            let variable = match call.args.get(i).map(argument_value) {
+                Some(Expr::Param(n)) => bound.params.get(n - 1),
+                _ => None,
+            };
+            let (variable, field) = match variable {
+                Some(Reference::Whole(variable)) => (*variable, None),
+                Some(Reference::Field(variable, field)) => (*variable, Some(field.as_str())),
+                _ => {
+                    return Err(SqlError::syntax(format!(
+                        "procedure parameter {} is an output parameter but corresponding argument \
+                         is not writable",
+                        i.saturating_add(1)
+                    )));
+                }
+            };
+            let known = &self.function.variables[variable];
+            if known.constant {
+                return Err(SqlError::Pg {
+                    code: "22005",
+                    message: format!("variable \"{}\" is declared CONSTANT", known.name),
+                });
+            }
+            self.put(variable, field, &[], Datum::Value(value))?;
+        }
+        Ok(())
     }
 
     /// A statement of a function in `LANGUAGE sql`.
@@ -1337,7 +1414,7 @@ impl<'a, 'h> Frame<'a, 'h> {
                 check_width(columns.len(), 1, "return type mismatch in function")?;
                 true
             }
-            (Type::Row(wanted), _) => {
+            (Type::Row(wanted, _), _) => {
                 columns.len() == 1
                     && wanted
                         .first()
@@ -1367,7 +1444,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             Datum::Record(r) => Some(r.columns.len()),
             _ => None,
         };
-        if let (Some(width), Type::Row(expected)) = (width, ty) {
+        if let (Some(width), Type::Row(expected, _)) = (width, ty) {
             check_width(
                 width,
                 expected.len(),
@@ -1390,7 +1467,24 @@ impl<'a, 'h> Frame<'a, 'h> {
     fn return_rows(&mut self, result: QueryResult) -> SqlResult<()> {
         let types: Vec<Type> = match &self.row_type {
             Some(RowType::Args(types)) => types.clone(),
-            Some(RowType::One(Type::Row(columns))) => {
+            Some(RowType::One(Type::Row(columns, _))) => {
+                // `SELECT ROW(1, 2)::pair` in an SQL function.
+                if self.function.is_sql
+                    && let [
+                        ColumnInfo {
+                            data_type: DataType::Composite(_),
+                            ..
+                        },
+                    ] = result.columns[..]
+                    && columns.len() != 1
+                {
+                    for row in result.rows {
+                        let value = row.into_iter().next().unwrap_or(Value::Null);
+                        let row = self.next_row(Datum::Value(value))?;
+                        self.rows.push(row);
+                    }
+                    return Ok(());
+                }
                 let types = columns.iter().map(|c| c.data_type.clone());
                 types.map(|t| Type::Scalar(t.into())).collect()
             }
@@ -1550,12 +1644,22 @@ impl From<Datum> for Returned {
     }
 }
 
+impl From<DataType> for Type {
+    fn from(data_type: DataType) -> Self {
+        match data_type {
+            DataType::Composite(ty) if !ty.is_record() => Self::Row(ty.columns().into(), Some(ty)),
+            other => Self::Scalar(other.into()),
+        }
+    }
+}
+
 impl Type {
     /// What SQL sees, if it is known.
     fn data_type(&self) -> Option<DataType> {
         match self {
             Self::Scalar(ty) => Some(ty.data_type.clone()),
-            Self::Record | Self::Row(_) => Some(DataType::Jsonb),
+            Self::Row(_, Some(ty)) => Some(DataType::Composite(ty.clone())),
+            Self::Record | Self::Row(..) => Some(DataType::Jsonb),
             Self::Unknown => None,
         }
     }
@@ -1641,6 +1745,13 @@ fn coerce(host: &mut dyn PlPgSqlHost, value: Datum, ty: &Type) -> SqlResult<Datu
     };
     Ok(match (ty, value) {
         (Type::Scalar(ty), value) => {
+            if let DataType::Composite(row_ty) = &ty.data_type
+                && !row_ty.is_record()
+            {
+                let row = Type::Row(row_ty.columns().into(), Some(row_ty.clone()));
+                let coerced = coerce(host, value, &row)?;
+                return Ok(Datum::Value(coerced.into_value(false)?));
+            }
             let value = value.into_value(ty.data_type == DataType::Text)?;
             value.loaded()?;
             Datum::Value(match (&ty.name, value) {
@@ -1668,20 +1779,56 @@ fn coerce(host: &mut dyn PlPgSqlHost, value: Datum, ty: &Type) -> SqlResult<Datu
         (Type::Record, Datum::Value(Value::Jsonb(serde_json::Value::Object(object)))) => {
             Datum::Record(record_of(object))
         }
+        (Type::Record, Datum::Value(Value::Row(row))) => Datum::Record(record_of_row(*row)),
         (Type::Record, Datum::Value(_)) => return Err(not_composite()),
         (Type::Record, value) | (Type::Unknown, value) => value,
-        (Type::Row(columns), value) => {
+        (Type::Row(columns, composite), value) => {
             let values = match value {
                 Datum::Record(r) => r.into_row(columns)?,
                 Datum::Unassigned | Datum::Value(Value::Null) => None,
                 Datum::Value(Value::Jsonb(serde_json::Value::Object(object))) => {
                     Some(row_by_name(&object, columns)?)
                 }
+                Datum::Value(Value::Row(row)) if row.values().len() == columns.len() => {
+                    Some(row_by_position(row.into_values(), columns)?)
+                }
+                Datum::Value(value @ (Value::Row(_) | Value::Text(_))) if composite.is_some() => {
+                    let ty = DataType::Composite(composite.clone().unwrap_or_default());
+                    match value.cast_to(&ty)? {
+                        Value::Row(row) => Some(row.into_values()),
+                        _ => None,
+                    }
+                }
                 Datum::Value(_) => return Err(not_composite()),
             };
-            Datum::Record(Record::new(columns.clone(), values))
+            Datum::Record(Record {
+                composite: composite.clone(),
+                ..Record::new(columns.clone(), values)
+            })
         }
     })
+}
+
+fn record_of_row(row: Row) -> Record {
+    let ty = row.row_type().clone();
+    let values = row.into_values();
+    let columns = match ty.is_record() {
+        true => unnamed_columns(&values),
+        false => ty.columns().into(),
+    };
+    Record {
+        composite: Some(ty).filter(|ty| !ty.is_record()),
+        ..Record::new(columns, Some(values))
+    }
+}
+
+/// The columns of `ROW(...)`.
+fn unnamed_columns(values: &[Value]) -> Columns {
+    let column = |(i, v): (usize, &Value)| ColumnInfo {
+        name: format!("f{}", i + 1),
+        data_type: v.data_type(),
+    };
+    values.iter().enumerate().map(column).collect()
 }
 
 /// A row that SQL gave as a JSON object, without knowing the types of its columns.
@@ -1722,7 +1869,7 @@ fn params(
                 let slot = &slots[*v];
                 let value = match &slot.value {
                     Datum::Value(v) => v.clone(),
-                    Datum::Record(r) => r.to_json()?,
+                    Datum::Record(r) => r.to_value()?,
                     Datum::Unassigned => Value::Null,
                 };
                 (value, slot.ty.data_type())
@@ -1749,6 +1896,7 @@ fn params(
                         }
                         values.iter().all(|v| v.is_null() != *negated)
                     }
+                    Datum::Value(v) => is_null_test(v, *negated),
                     value => value.is_null() != *negated,
                 };
                 (Value::Bool(is), Some(DataType::Bool))
@@ -1765,7 +1913,7 @@ fn bind_records(text: &str, args: &[Slot]) -> SqlResult<Bound> {
     let names = (0..args.len()).map(|variable| {
         let named = Named {
             variable,
-            maybe_record: matches!(args[variable].ty, Type::Record | Type::Row(_)),
+            maybe_record: matches!(args[variable].ty, Type::Record | Type::Row(..)),
         };
         (format!("${}", variable + 1), named)
     });

@@ -9,8 +9,8 @@ use super::*;
 use crate::builtins::is_builtin;
 use crate::parser::reject_calls;
 use crate::typing::{
-    TypeEnv, expect_type, infer_params, needs_check, needs_resolve, resolve, resolve_assigned,
-    resolve_condition, row_items, series_type, static_type, unify_or_fail,
+    TypeEnv, all_fields, expect_type, infer_params, needs_check, needs_resolve, resolve,
+    resolve_assigned, resolve_condition, row_items, series_type, static_type, unify_or_fail,
 };
 
 /// Output columns; the type is `None` where only the values can tell.
@@ -108,8 +108,44 @@ fn calls_function(expr: &Expr) -> bool {
     found
 }
 
+/// Replace `(row).*` by the fields of the row.
+fn expand_rows(items: &[SelectItem], env: &TypeEnv<'_>) -> SqlResult<Vec<SelectItem>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let SelectItem::Expr {
+            expr: Expr::Field { expr, .. },
+            ..
+        } = item
+        else {
+            out.push(item.clone());
+            continue;
+        };
+        if !item.is_star() {
+            out.push(item.clone());
+            continue;
+        }
+        out.extend(
+            all_fields(expr, env)?
+                .into_iter()
+                .map(|name| SelectItem::Expr {
+                    alias: Some(name.clone()),
+                    expr: Expr::Field {
+                        expr: expr.clone(),
+                        name,
+                    },
+                }),
+        );
+    }
+    Ok(out)
+}
+
 /// The output columns of a select list.
 fn select_columns(items: &[SelectItem], env: &TypeEnv<'_>) -> Columns {
+    if items.iter().any(SelectItem::is_row_star)
+        && let Ok(items) = expand_rows(items, env)
+    {
+        return select_columns(&items, env);
+    }
     let column = |i: usize| (env.names[i].1.clone(), Some(env.types[i].clone()));
     let mut out = Vec::with_capacity(items.len());
     for item in items {
@@ -560,6 +596,7 @@ impl<'a> Describer<'a> {
             match item {
                 // Its columns are in another order.
                 SelectItem::Wildcard if merges => return Vec::new(),
+                item if item.is_row_star() => return Vec::new(),
                 SelectItem::Wildcard => {
                     out.extend(
                         tables
@@ -736,6 +773,10 @@ impl<'a> Describer<'a> {
             }
             Statement::Show { name } => text(name),
             Statement::Explain { .. } => text("QUERY PLAN"),
+            Statement::Call(call) => {
+                let types = self.call_types(call);
+                self.session.describe_call(call, &types)
+            }
             _ => Vec::new(),
         }
     }
@@ -743,6 +784,27 @@ impl<'a> Describer<'a> {
 
 // Finding the types of parameters means to visit every expression where it stands.
 impl Describer<'_> {
+    /// The types of the arguments of a `CALL`. Its parameters get those of the procedure.
+    fn call_types(&self, call: &CallStmt) -> Vec<Option<DataType>> {
+        let subquery = |q: &Query, env: &TypeEnv<'_>| self.query_types_in(q, env);
+        let relation = Relation::default();
+        let env = self.env(&relation, None, &subquery);
+        for arg in &call.args {
+            self.visit(arg, &env);
+        }
+        let expr = Expr::Function {
+            name: call.name.clone(),
+            function_id: None,
+            args: call.args.clone(),
+            distinct: false,
+            over: None,
+            filter: None,
+            order_by: Vec::new(),
+        };
+        infer_params(&expr, &env);
+        call.args.iter().map(|a| static_type(a, &env)).collect()
+    }
+
     fn visit(&self, expr: &Expr, env: &TypeEnv<'_>) {
         for_each_child(expr, &mut |e| self.visit(e, env));
         if let Err(problem) = env.check_name(expr) {
@@ -798,8 +860,16 @@ impl Describer<'_> {
 
     fn visit_items(&self, items: &[SelectItem], env: &TypeEnv<'_>) {
         for item in items {
-            if let SelectItem::Expr { expr, .. } = item {
-                self.visit_as(expr, None, env);
+            match item {
+                SelectItem::Expr {
+                    expr: Expr::Field { expr, .. },
+                    ..
+                } if item.is_row_star() => {
+                    self.visit_as(expr, None, env);
+                    all_fields(expr, env).map_or_else(|e| self.report(e), drop);
+                }
+                SelectItem::Expr { expr, .. } => self.visit_as(expr, None, env),
+                _ => {}
             }
         }
     }
@@ -1256,6 +1326,7 @@ impl Session {
             Statement::Insert(s) => describer.visit_insert(s),
             Statement::Update(s) => describer.visit_update(s),
             Statement::Delete(s) => describer.visit_delete(s),
+            Statement::Call(call) => drop(describer.call_types(call)),
             _ => {}
         }
         self.interrupt.check()?;
@@ -1586,6 +1657,9 @@ impl Session {
         }
         let mut items = items.to_vec();
         self.with_types(names, types, ctes, |env| -> SqlResult<()> {
+            if items.iter().any(SelectItem::is_row_star) {
+                items = expand_rows(&items, env)?;
+            }
             for item in &mut items {
                 if let SelectItem::Expr { expr, alias } = item {
                     // Conversions must not change the name.

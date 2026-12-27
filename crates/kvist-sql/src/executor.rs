@@ -10,8 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use kvist_store::btree::sample_positions;
 use kvist_store::{
     AdvisoryKey, CatalogVersion, CommitId, DiffEntry, KeyRange, KvOp, KvistStore, ReadSet,
-    ReadSnapshot, RowLockGuard, Shorten, StoreError, ValueReader, WalSyncFuture, WriteBatch,
-    next_prefix,
+    ReadSnapshot, Shorten, StoreError, ValueReader, WalSyncFuture, WriteBatch, next_prefix,
 };
 
 use crate::ast::*;
@@ -21,6 +20,7 @@ use crate::catalog_lookup::CatalogLookup;
 use crate::columns::{LazyFilter, RowColumnsView, UsedNames};
 use crate::commit::{Effects, LockSet, WriteSet, diff_key, merge_counters};
 use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
+use crate::composite::{RowType, eval_field};
 use crate::ctid::{CtidUse, query_uses_ctid, statement_uses_ctid};
 use crate::error::{SqlError, SqlResult, describe_key};
 use crate::eval::{OuterRow, RowEnv, WasRead, count_volatile_call, eval_expr, pin_now_us};
@@ -56,6 +56,7 @@ use crate::vectorized::{AggState, GroupKey, HashableValue, JoinKeys, vectorized_
 #[cfg(test)]
 mod catalog_tests;
 mod columns;
+mod composites;
 mod copy;
 mod ddl;
 mod describe;
@@ -70,12 +71,14 @@ mod levels;
 #[cfg(test)]
 mod netting_tests;
 mod ordered;
+mod procedures;
 #[cfg(test)]
 mod savepoint_tests;
 mod select;
 mod sequences;
 mod settings;
 mod subquery;
+mod table_locks;
 mod trigger_ddl;
 mod triggers;
 mod windows;
@@ -1976,7 +1979,10 @@ impl Session {
     /// Mark the open transaction, if any, as aborted, for errors raised outside the executor
     /// (e.g. a syntax error or a cancelled COPY).
     pub fn fail_transaction(&mut self) {
-        let Some(tx) = self.tx.as_mut() else { return };
+        let Some(tx) = self.tx.as_mut() else {
+            self.statement_locks.clear();
+            return;
+        };
         tx.aborted = true;
         // Others need not wait until the client says `ROLLBACK`. What was locked before the last
         // savepoint may still be needed.
@@ -2116,7 +2122,10 @@ impl Session {
             };
         }
         match stmt {
-            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => true,
+            Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::Call(_) => true,
             Statement::Query(q) => query_may_write(q),
             Statement::CopyToStdout {
                 source: CopySource::Query(q),
@@ -2541,7 +2550,10 @@ impl Session {
             | Statement::ResetAll
             | Statement::DiscardAll
             | Statement::Vacuum
-            | Statement::Analyze => false,
+            | Statement::Analyze
+            // Those are asked about the statements in it.
+            | Statement::Call(_)
+            | Statement::LockTables(_) => false,
             _ => true,
         };
         if is_write_stmt && self.is_as_of_pinned() {
@@ -2553,7 +2565,10 @@ impl Session {
         if let Some(tx) = &mut self.tx {
             tx.used |= !matches!(
                 stmt,
-                Statement::Set { .. } | Statement::Show { .. } | Statement::ResetAll
+                Statement::Set { .. }
+                    | Statement::Show { .. }
+                    | Statement::ResetAll
+                    | Statement::LockTables(_)
             );
         }
         self.set_ctid_use(statement_uses_ctid(stmt));
@@ -2745,12 +2760,20 @@ impl Session {
                 name,
                 variants,
             } => self.exec_create_enum(schema.as_deref(), name, variants),
+            Statement::CreateComposite {
+                schema,
+                name,
+                fields,
+            } => self.exec_create_composite(schema.as_deref(), name, fields),
             Statement::CreateFunction(create) => self.exec_create_function(create),
             Statement::DropFunctions {
+                kind,
                 functions,
                 if_exists,
                 cascade,
-            } => self.exec_drop_functions(functions, *if_exists, *cascade),
+            } => self.exec_drop_functions(*kind, functions, *if_exists, *cascade),
+            Statement::Call(call) => self.exec_call(call, params),
+            Statement::LockTables(lock) => self.exec_lock_tables(lock),
             Statement::CreateTrigger(create) => self.exec_create_trigger(create),
             Statement::DropTrigger {
                 name,
@@ -3095,6 +3118,7 @@ impl Session {
         if self.is_read_only_tx() {
             return Err(read_only_error());
         }
+        self.lock_changed_tables(db_prefix, &table_locks::changed_tables(&batch, &effects))?;
         if self.tx.is_some() {
             return self.stage(batch, effects, db_prefix);
         }
@@ -3105,8 +3129,8 @@ impl Session {
         }
         let mut locks = std::mem::take(&mut self.statement_locks);
         if !ws.is_locked_by(&locks) {
-            // Never wait for a lock while holding others from an earlier attempt.
-            locks.clear();
+            // Never wait for a row while holding others from an earlier attempt.
+            locks.clear_rows();
             ws.lock(&self.locker(), &mut locks)?;
         }
         if self.has_unsaved_sequences() {
@@ -3428,6 +3452,7 @@ impl Session {
             self.hide_own_changes();
         }
         let schema = self.write_target(ins.schema.as_deref(), &ins.table, TriggerEvent::Insert)?;
+        self.lock_target_tables(&[schema.id])?;
 
         let mut target_cols = match &ins.columns {
             Some(cols) => insert_columns(&schema, cols)?,
@@ -3954,6 +3979,8 @@ impl Session {
         };
         let lock_key = self.scope_physical_key(&rk);
 
+        let prefix = self.db_prefix.clone();
+        self.lock_changed_tables(&prefix, &[schema.id])?;
         // Acquire per-row exclusive lock in `READ COMMITTED` or autocommit mode, then re-read
         // the latest committed version of the row (PostgreSQL EvalPlanQual)!
         if let Some(tx) = &mut self.tx {
@@ -3982,7 +4009,7 @@ impl Session {
                 tx.snapshot = Arc::new(snap);
             }
         } else if !self.statement_locks.contains_key(&lock_key) {
-            self.statement_locks.clear();
+            self.statement_locks.clear_rows();
             let seen_ver = self.statement_snapshot()?.1;
             let guard = self.locker().lock(&lock_key)?;
             self.statement_locks.insert(lock_key, guard);
@@ -4098,6 +4125,7 @@ impl Session {
             self.hide_own_changes();
         }
         let schema = self.write_target(upd.schema.as_deref(), &upd.table, TriggerEvent::Update)?;
+        self.lock_target_tables(&[schema.id])?;
 
         if ctes.is_empty()
             && let Some(qr) = self.try_fast_pk_update(&schema, upd, params)?
@@ -4220,6 +4248,7 @@ impl Session {
             self.hide_own_changes();
         }
         let schema = self.write_target(del.schema.as_deref(), &del.table, TriggerEvent::Delete)?;
+        self.lock_target_tables(&[schema.id])?;
         let mut targets = self.scan_targets(
             &schema,
             del.alias.as_deref(),
@@ -4882,6 +4911,7 @@ impl Session {
             return Err(SqlError::undefined_table(o));
         }
 
+        self.lock_read_tables(&tables, locking.wait != LockWaitPolicy::NoWait)?;
         let skip = locking.wait == LockWaitPolicy::SkipLocked;
         let (limit, offset) = self.limit_and_offset(query, params, ctes)?;
         let mut inner = query.clone();
@@ -7389,6 +7419,9 @@ impl Session {
                 if name == "__kvist_regtype"
                     && let Value::Int64(oid) = v
                 {
+                    if let Some(name) = self.composite_with_oid(oid)? {
+                        return Ok(Value::Text(name));
+                    }
                     return Ok(Value::Text(format_pg_type(oid as i32, -1, enums)));
                 }
                 let parse_regtype_oid = |raw: &str| -> SqlResult<i64> {
@@ -7397,15 +7430,15 @@ impl Session {
                         return Ok(oid);
                     }
                     let lower = cleaned.to_ascii_lowercase();
-                    let stripped = lower
-                        .strip_prefix("pg_catalog.")
-                        .or_else(|| lower.strip_prefix("public."))
-                        .unwrap_or(&lower)
-                        .trim_matches('"');
-                    let (base, is_arr) = match stripped.strip_suffix("[]") {
-                        Some(b) => (b.trim(), true),
-                        None => (stripped, false),
+                    let (raw_base, is_arr) = match lower.strip_suffix("[]") {
+                        Some(b) => (b.trim().trim_matches('"'), true),
+                        None => (lower.trim_matches('"'), false),
                     };
+                    let base = raw_base
+                        .strip_prefix("pg_catalog.")
+                        .or_else(|| raw_base.strip_prefix("public."))
+                        .unwrap_or(raw_base)
+                        .trim_matches('"');
                     let oid = match (base, is_arr) {
                         ("bool" | "boolean", false) => 16,
                         ("bool" | "boolean", true) => 1000,
@@ -7460,13 +7493,18 @@ impl Session {
                             DataType::Array(Box::new(item)).pg_oid().into()
                         }
                         _ => {
-                            if let Some(pos) =
-                                enums.iter().position(|e| e.name.eq_ignore_ascii_case(base))
+                            if let Some(found) = self.find_enum(raw_base)?
+                                && let Some(pos) = enums.iter().position(|e| {
+                                    e.schema.eq_ignore_ascii_case(&found.schema)
+                                        && e.name.eq_ignore_ascii_case(&found.name)
+                                })
                             {
                                 match is_arr {
                                     true => crate::pg_catalog::enum_array_type_oid(pos),
                                     false => crate::pg_catalog::enum_type_oid(pos),
                                 }
+                            } else if let Some(ty) = self.find_composite(raw_base)? {
+                                crate::composite::composite_type(ty, is_arr).pg_oid().into()
                             } else {
                                 return Err(SqlError::Pg {
                                     code: "42704",
@@ -7630,6 +7668,9 @@ impl Session {
                             .get(1)
                             .and_then(|v| v.as_i64().ok().flatten())
                             .unwrap_or(-1) as i32;
+                        if let Some(name) = self.composite_with_oid(toid.into())? {
+                            return Ok(Value::Text(name));
+                        }
                         self.with_catalog(|c, v| {
                             Ok(Value::Text(format_pg_type(toid, typmod, c.enums(v)?)))
                         })
@@ -7970,11 +8011,10 @@ impl Session {
             }
             Expr::IsNull { expr, negated } if contains_subquery(expr) => {
                 let v = self.eval_expr_full(expr, env, ctes)?;
-                Ok(Value::Bool(if *negated {
-                    !v.is_null()
-                } else {
-                    v.is_null()
-                }))
+                Ok(Value::Bool(crate::eval::is_null_test(&v, *negated)))
+            }
+            Expr::Field { expr, name } if contains_subquery(expr) => {
+                eval_field(self.eval_expr_full(expr, env, ctes)?, name)
             }
             Expr::Unary { op, expr } if contains_subquery(expr) => {
                 let v = self.eval_expr_full(expr, env, ctes)?;
@@ -10231,9 +10271,10 @@ fn contains_subquery(expr: &Expr) -> bool {
             is_session_function(name) || args.iter().any(contains_subquery)
         }
         Expr::Binary { left, right, .. } => contains_subquery(left) || contains_subquery(right),
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => {
-            contains_subquery(expr)
-        }
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Field { expr, .. }
+        | Expr::IsNull { expr, .. } => contains_subquery(expr),
         Expr::Between {
             expr, low, high, ..
         } => contains_subquery(expr) || contains_subquery(low) || contains_subquery(high),
@@ -10390,6 +10431,7 @@ fn default_expr_name(expr: &Expr) -> String {
             Expr::Identifier(name) => strong(name),
             Expr::CompoundIdent(parts) => strong(parts.last()?),
             Expr::Subscript { expr, .. } => find(expr),
+            Expr::Field { name, .. } => strong(name),
             Expr::Cast {
                 expr,
                 data_type,
@@ -10543,6 +10585,7 @@ pub fn commit_touches_catalog(store: &KvistStore, node: &kvist_store::CommitNode
         key.starts_with(PREFIX_CAT_TABLE)
             || key.starts_with(PREFIX_CAT_VIEW)
             || key.starts_with(PREFIX_CAT_ENUM)
+            || key.starts_with(PREFIX_CAT_COMPOSITE)
             || key.starts_with(PREFIX_CAT_FUNCTION)
             || key.starts_with(PREFIX_CAT_SEQUENCE)
             || key.starts_with(crate::extensions::PREFIX_CAT_EXTENSION)

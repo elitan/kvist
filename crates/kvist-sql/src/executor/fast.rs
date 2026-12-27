@@ -3,9 +3,10 @@
 //!
 //! Everything here ends up in the same commit checks as other statements.
 
-use kvist_store::{RowLockFuture, WalSyncFuture};
+use kvist_store::{RowLockFuture, RowLockGuard, WalSyncFuture};
 
 use super::*;
+use crate::commit::Guard;
 use crate::interrupt::check_branch;
 use crate::types::patch_row_i64;
 
@@ -168,7 +169,7 @@ impl Session {
             return Ok(None);
         }
         if let Some(guard) = self.locker().try_lock(key) {
-            self.adopt_lock(key, guard);
+            self.keep_lock(key.to_vec(), guard);
             return Ok(None);
         }
         self.start_interrupt()?;
@@ -182,12 +183,16 @@ impl Session {
         }))
     }
 
-    pub fn adopt_lock(&mut self, key: &[u8], guard: impl Into<Arc<RowLockGuard>>) {
-        let guard = guard.into();
+    pub fn adopt_lock(&mut self, key: &[u8], guard: RowLockGuard) {
+        self.keep_lock(key.to_vec(), Arc::new(guard));
+    }
+
+    /// Hold a lock until the end of the transaction, or of the statement if there is none.
+    pub(super) fn keep_lock(&mut self, key: Vec<u8>, guard: Guard) {
         match &mut self.tx {
-            Some(tx) => tx.held_locks.insert(key.to_vec(), guard),
-            None => self.statement_locks.insert(key.to_vec(), guard),
-        };
+            Some(tx) => tx.held_locks.insert(key, guard),
+            None => self.statement_locks.insert(key, guard),
+        }
     }
 
     /// Returns the number of updated rows, or `None` if this takes the general executor.
@@ -197,6 +202,9 @@ impl Session {
         table: &CompiledFor<'_>,
         upd: &PkUpdate<'_>,
     ) -> SqlResult<Option<u64>> {
+        if !self.try_lock_changed_table(upd.table_id)? {
+            return Ok(None);
+        }
         let key = encode_row_key_i64_stack(upd.table_id, upd.pk);
         self.fast_write(table, |s| {
             let Some(old) = s.with_view(|v| v.kv_get(&key))? else {
@@ -222,6 +230,9 @@ impl Session {
         table_id: u32,
         row: &[u8],
     ) -> SqlResult<Option<u64>> {
+        if !self.try_lock_changed_table(table_id)? {
+            return Ok(None);
+        }
         let key = encode_row_key_i64_stack(table_id, self.store.next_implicit_rowid() as i64);
         self.fast_write(table, |_| {
             Ok(Some(Some((key.to_vec(), row.to_vec(), "INSERT"))))

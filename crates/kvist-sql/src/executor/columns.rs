@@ -6,8 +6,28 @@ use crate::typing::resolve_assigned;
 
 /// What applies to new rows of a table before their constraints do.
 pub(super) struct RowRules {
-    enums: Vec<(usize, EnumSchema)>,
+    enums: Vec<(usize, Labels)>,
     generated: Vec<(usize, Expr)>,
+}
+
+/// Which labels a value may have.
+enum Labels {
+    Of(EnumSchema),
+    /// Those of the fields of a row, by position.
+    Fields(Vec<(usize, Labels)>),
+}
+
+impl Labels {
+    fn check(&self, value: &Value) -> SqlResult<()> {
+        match (self, value) {
+            (Self::Of(ty), value) => check_label(ty, value),
+            (Self::Fields(fields), Value::Row(row)) => (fields.iter())
+                .filter_map(|(i, labels)| Some((labels, row.values().get(*i)?)))
+                .try_for_each(|(labels, value)| labels.check(value)),
+            (Self::Fields(_), Value::Array(items)) => items.iter().try_for_each(|v| self.check(v)),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Whether the user may only write `DEFAULT` to a column.
@@ -119,13 +139,26 @@ impl Session {
         })
     }
 
+    /// What a value of a type can have as labels, or `None` if there is no enum in it.
+    fn labels_of(&self, name: Option<&String>, ty: &DataType) -> SqlResult<Option<Labels>> {
+        if let Some(row) = ty.composite() {
+            let mut fields = Vec::new();
+            for (i, f) in row.fields().iter().enumerate() {
+                if let Some(labels) = self.labels_of(f.type_name.as_ref(), &f.data_type)? {
+                    fields.push((i, labels));
+                }
+            }
+            return Ok((!fields.is_empty()).then_some(Labels::Fields(fields)));
+        }
+        let Some(name) = name else { return Ok(None) };
+        Ok(self.find_enum(name)?.map(Labels::Of))
+    }
+
     pub(super) fn row_rules(&self, schema: &TableSchema) -> SqlResult<RowRules> {
         let mut enums = Vec::new();
         for (i, col) in schema.columns.iter().enumerate() {
-            if let Some(name) = &col.type_display
-                && let Some(ty) = self.find_enum(name)?
-            {
-                enums.push((i, ty));
+            if let Some(labels) = self.labels_of(col.type_display.as_ref(), &col.data_type)? {
+                enums.push((i, labels));
             }
         }
         Ok(RowRules {
@@ -143,7 +176,7 @@ impl RowRules {
     /// Check a new value for column `c`.
     pub(super) fn check(&self, c: usize, value: &Value) -> SqlResult<()> {
         match self.enums.iter().find(|(e, _)| *e == c) {
-            Some((_, ty)) => check_label(ty, value),
+            Some((_, labels)) => labels.check(value),
             None => Ok(()),
         }
     }
@@ -156,9 +189,9 @@ impl RowRules {
         old: Option<&[Value]>,
         row: &mut [Value],
     ) -> SqlResult<()> {
-        for (c, ty) in &self.enums {
+        for (c, labels) in &self.enums {
             if old.is_none_or(|old| old[*c] != row[*c]) {
-                check_label(ty, &row[*c])?;
+                labels.check(&row[*c])?;
             }
         }
         compute(session, schema, &self.generated, row)

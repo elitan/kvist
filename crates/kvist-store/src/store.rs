@@ -30,6 +30,7 @@ use crate::locks::{AdvisoryKey, LockKey, LockTable, RowLockFuture, RowLockGuard}
 use crate::page::{PAGE_SIZE, Page, PageId, PageKind};
 use crate::reactive::{CommitEvent, ReactiveRegistry};
 use crate::superblock::{FIRST_DATA_PAGE, Superblock};
+use crate::table_locks::{TableLockGuard, TableLockMode};
 use crate::wal::{KvOp, Wal, WalOp, WalReader};
 use crate::writeback::Writeback;
 
@@ -2490,6 +2491,32 @@ impl KvistStore {
     pub fn try_lock_row(&self, branch_id: u64, key: &[u8], owner: u64) -> Option<RowLockGuard> {
         let key = LockKey::new(branch_id, key);
         self.shared.locks.try_lock(&key, owner)
+    }
+
+    /// Lock the table that `key` stands for, waiting as long as `keep_waiting` allows. Unlike a row,
+    /// an owner may lock it more than once.
+    pub fn lock_table<E: From<StoreError>>(
+        &self,
+        branch_id: u64,
+        key: &[u8],
+        owner: u64,
+        mode: TableLockMode,
+        keep_waiting: impl FnMut() -> std::result::Result<(), E>,
+    ) -> std::result::Result<TableLockGuard, E> {
+        let key = LockKey::new(branch_id, key);
+        self.shared.locks.lock_table(key, owner, mode, keep_waiting)
+    }
+
+    /// Like `lock_table`, but returns `None` instead of waiting.
+    pub fn try_lock_table(
+        &self,
+        branch_id: u64,
+        key: &[u8],
+        owner: u64,
+        mode: TableLockMode,
+    ) -> Option<TableLockGuard> {
+        let key = LockKey::new(branch_id, key);
+        self.shared.locks.try_lock_table(key, owner, mode)
     }
 
     /// Keys of all rows of a branch that someone other than `owner` has locked.

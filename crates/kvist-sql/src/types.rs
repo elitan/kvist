@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::clock::{PgTimeTz, Problem, clock, digits, parse_time, parse_timetz, zone_offset};
 use crate::columns::LazyFilter;
+use crate::composite::{Row, RowType, cast_to_row};
 use crate::encoding::{encode_hex, parse_bytea};
 use crate::error::{SqlError, SqlResult};
 use crate::format;
@@ -42,6 +43,8 @@ pub enum DataType {
     TsQuery,
     /// `geometry` or `geography`, with its modifiers.
     Spatial(GeometryTypeConstraint),
+    /// A type made with `CREATE TYPE ... AS (...)`, or `record`.
+    Composite(RowType),
     Array(Box<DataType>),
 }
 
@@ -62,6 +65,15 @@ impl DataType {
         match self {
             Self::Spatial(t) => Some(t),
             Self::Array(inner) => inner.spatial(),
+            _ => None,
+        }
+    }
+
+    /// The composite type that this one, or its items, are of.
+    pub fn composite(&self) -> Option<&RowType> {
+        match self {
+            Self::Composite(ty) => Some(ty),
+            Self::Array(inner) => inner.composite(),
             _ => None,
         }
     }
@@ -101,6 +113,7 @@ impl DataType {
                 SpatialKind::Geometry => GEOMETRY_OID,
                 SpatialKind::Geography => GEOGRAPHY_OID,
             },
+            Self::Composite(ty) => crate::pg_catalog::composite_type_oid(ty) as i32,
             Self::Vector(_) => 25, // Transmitted as PG text `[0.1,0.2,...]` for zero-driver-setup compatibility
             Self::Array(inner) => match inner.as_ref() {
                 Self::Bool => 1000,
@@ -126,6 +139,7 @@ impl DataType {
                     SpatialKind::Geometry => GEOMETRY_ARRAY_OID,
                     SpatialKind::Geography => GEOGRAPHY_ARRAY_OID,
                 },
+                Self::Composite(ty) => crate::pg_catalog::composite_array_type_oid(ty) as i32,
                 _ => 1009,
             },
         }
@@ -167,6 +181,7 @@ impl DataType {
             Self::Vector(0) => "vector".into(),
             Self::Vector(d) => format!("vector({d})"),
             Self::Spatial(t) => t.kind.name().into(),
+            Self::Composite(ty) => ty.name().into(),
             Self::Array(inner) => format!("_{}", inner.pg_name()),
         }
     }
@@ -196,6 +211,7 @@ impl DataType {
             Self::Vector(d) => format!("vector({d})"),
             // Like that of NUMERIC, this is without modifiers.
             Self::Spatial(t) => t.kind.name().into(),
+            Self::Composite(ty) => ty.display_name(),
             Self::Array(inner) => format!("{}[]", inner.pg_display_name()),
         }
     }
@@ -276,6 +292,8 @@ pub enum Value {
     TsVector(TsVector),
     TsQuery(Box<TsQuery>),
     Spatial(SpatialValue),
+    /// A value of a composite type.
+    Row(Box<Row>),
     Array(Vec<Value>),
     /// A column that the statement does not use, so it was not read. Using it anyway is a bug, and
     /// never gives a wrong result: see [`Value::loaded`].
@@ -322,6 +340,7 @@ impl Value {
             Self::TsVector(_) => DataType::TsVector,
             Self::TsQuery(_) => DataType::TsQuery,
             Self::Spatial(s) => DataType::Spatial(GeometryTypeConstraint::any(s.kind())),
+            Self::Row(row) => DataType::Composite(row.row_type().clone()),
             Self::Array(items) => {
                 let inner = items
                     .iter()
@@ -651,6 +670,7 @@ impl Value {
                 _ => Err(self.cannot_cast(target)),
             },
             DataType::Spatial(t) => to_spatial(self, t).map(Self::Spatial),
+            DataType::Composite(ty) => cast_to_row(self, ty),
             DataType::Array(inner) => match self {
                 Self::Array(items) => {
                     let mut out = Vec::with_capacity(items.len());
@@ -709,6 +729,7 @@ impl Value {
             Self::TsVector(v) => v.to_string(),
             Self::TsQuery(q) => q.to_string(),
             Self::Spatial(s) => s.to_hex(),
+            Self::Row(row) => row.to_text(row.row_type()),
             Self::Array(items) => array_text(items, &Self::to_pg_text),
         }
     }
@@ -727,6 +748,7 @@ impl Value {
             (Self::Array(items), DataType::Array(inner)) => {
                 array_text(items, &|v| v.to_column_text(inner))
             }
+            (Self::Row(row), DataType::Composite(ty)) => row.to_text(ty),
             _ => self.to_pg_text(),
         }
     }
@@ -770,6 +792,7 @@ impl Value {
                 Self::Float64(f) => *f == 0.0,
                 _ => item.has_other_keys(),
             }),
+            Self::Row(row) => row.values().iter().any(Self::has_other_keys),
             _ => false,
         }
     }
@@ -822,6 +845,7 @@ impl Value {
             (Self::Vector(a), Self::Vector(b)) => Some(cmp_vectors(a, b)),
             // `NULL` items are equal to each other and larger than any value.
             (Self::Array(a), Self::Array(b)) => Some(a.cmp(b)),
+            (Self::Row(a), Self::Row(b)) => Some(a.compare(b)),
             (Self::Text(a), b) => b.cmp_literal(a).map(Ordering::reverse),
             (a, Self::Text(b)) => a.cmp_literal(b),
             (a, b) if a.as_timestamp_us().is_some() && b.as_timestamp_us().is_some() => {
@@ -871,7 +895,8 @@ impl Value {
             | Self::Interval(_)
             | Self::TsVector(_)
             | Self::TsQuery(_)
-            | Self::Spatial(_) => {
+            | Self::Spatial(_)
+            | Self::Row(_) => {
                 let text = Self::Text(literal.to_string());
                 text.cast_to(&self.data_type()).ok()
             }
@@ -998,6 +1023,12 @@ pub fn encode_sort_key(values: &[Value], out: &mut Vec<u8>) {
             Value::Timetz(t) => {
                 out.push(0x0D);
                 t.encode_sort_key(out);
+            }
+            Value::Row(row) => {
+                out.push(0x09);
+                let mut fields = Vec::new();
+                encode_sort_key(row.values(), &mut fields);
+                encode_escaped_bytes(&fields, out);
             }
             other => {
                 out.push(0x09);
@@ -1182,7 +1213,7 @@ fn size_of_value(tag: u8) -> Option<Size> {
         20 => Size::Fixed(12),
         4 | 5 | 9 | 12 | 14 | 15 | 17 | 18 => Size::Counted(1),
         10 => Size::Counted(4),
-        11 => Size::Items,
+        11 | 21 => Size::Items,
         _ => return None,
     })
 }
@@ -1451,23 +1482,17 @@ fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
             *pos += 4 + len * 4;
             Ok(())
         } // Vector
-        11 => {
+        11 | 21 => {
             if *pos + 4 > src.len() {
                 return Err(SqlError::internal("truncated row value"));
             }
             let len = u32::from_le_bytes(src[*pos..*pos + 4].try_into().unwrap()) as usize;
             *pos += 4;
-            match tag {
-                10 => *pos += len * 4, // Vector
-                11 => {
-                    for _ in 0..len {
-                        skip_value(src, pos)?;
-                    }
-                } // Array
-                _ => *pos += len,      // Text | Bytea | Jsonb
+            for _ in 0..len {
+                skip_value(src, pos)?;
             }
             Ok(())
-        } // Array
+        } // Array | Row
         _ => Err(SqlError::internal("unknown row tag")),
     }
 }
@@ -1580,6 +1605,14 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
             out.push(20);
             out.extend_from_slice(&t.to_pg_binary());
         }
+        // Without its type, which is that of the column.
+        Value::Row(row) => {
+            out.push(21);
+            out.extend_from_slice(&(row.values().len() as u32).to_le_bytes());
+            for v in row.values() {
+                encode_value(v, out);
+            }
+        }
     }
 }
 
@@ -1640,13 +1673,16 @@ fn decode_value(src: &[u8], pos: &mut usize) -> SqlResult<Value> {
             }
             Ok(Value::Vector(vec))
         }
-        11 => {
+        11 | 21 => {
             let len = u32::from_le_bytes(take(pos, 4)?.try_into().unwrap()) as usize;
             let mut items = Vec::with_capacity(len);
             for _ in 0..len {
                 items.push(decode_value(src, pos)?);
             }
-            Ok(Value::Array(items))
+            Ok(match tag {
+                11 => Value::Array(items),
+                _ => Value::Row(Box::new(Row::record(items))),
+            })
         }
         12 => {
             let len = u32::from_le_bytes(take(pos, 4)?.try_into().unwrap()) as usize;

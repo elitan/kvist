@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use super::columns::{check_label, enum_name, shown_name};
 use super::*;
+use crate::composite::{CompositeSchema, composite_type};
 
 /// The type of an expression: an enum, or an array of one.
 #[derive(Clone)]
@@ -1100,6 +1101,19 @@ impl Session {
             && let Some(ty) = self.find_enum(name)?
         {
             *name = enum_name(&ty);
+        }
+        // Expressions in the catalog run without a session that could look it up.
+        if let Expr::Cast {
+            type_name,
+            data_type,
+            ..
+        } = expr
+            && let Some(name) = type_name
+            && let Some(ty) = self.find_composite(name)?
+        {
+            let is_array = matches!(data_type, DataType::Array(_));
+            *type_name = ty.schema().map(CompositeSchema::column_type_name);
+            *data_type = composite_type(ty, is_array);
         }
         let mut res = Ok(());
         for_each_child_mut(expr, &mut |e| {

@@ -266,6 +266,7 @@ impl HashableValue {
             Value::Uuid(u) => Self::Bytes(u.as_bytes().to_vec()),
             Value::Timestamp(us) | Value::LocalTimestamp(us) => Self::Int64(*us),
             Value::Array(items) => Self::List(items.iter().map(Self::from_value).collect()),
+            Value::Row(row) => Self::List(row.values().iter().map(Self::from_value).collect()),
             Value::Jsonb(j) => Self::Text(crate::format::jsonb_key(j)),
             // Dates go further than timestamps, but no two of them wrap to the same key.
             Value::Date(d) => Self::Int64(i64::from(*d).wrapping_mul(MICROS_PER_DAY)),
@@ -295,14 +296,14 @@ pub struct JoinKeys {
     ints: bool,
 }
 
-const INT: u16 = 1;
-const NUMERIC: u16 = 1 << 1;
-const FLOAT: u16 = 1 << 2;
-const TIME: u16 = 1 << 3;
-const ARRAY: u16 = 1 << 4;
+const INT: u32 = 1;
+const NUMERIC: u32 = 1 << 1;
+const FLOAT: u32 = 1 << 2;
+const TIME: u32 = 1 << 3;
+const ARRAY: u32 = 1 << 4;
 
 /// The type as a bit, with those of the items for an array. Types with the same keys share a bit.
-pub(crate) fn kinds(v: &Value) -> u16 {
+pub(crate) fn kinds(v: &Value) -> u32 {
     match v {
         Value::Null | Value::NotLoaded { .. } => 0,
         Value::Int64(_) => INT,
@@ -321,6 +322,7 @@ pub(crate) fn kinds(v: &Value) -> u16 {
         Value::TsQuery(_) => 1 << 13,
         Value::Spatial(_) => 1 << 14,
         Value::Time(_) | Value::Timetz(_) => 1 << 15,
+        Value::Row(_) => 1 << 16,
     }
 }
 
@@ -344,7 +346,7 @@ impl JoinKeys {
         right: &[Vec<Value>],
         r: usize,
     ) -> SqlResult<Self> {
-        let all_kinds = |rows: &[Vec<Value>], column: usize| -> SqlResult<u16> {
+        let all_kinds = |rows: &[Vec<Value>], column: usize| -> SqlResult<u32> {
             (rows.iter()).try_fold(0, |all, row| Ok(all | kinds(row[column].loaded()?)))
         };
         let (left, right) = (all_kinds(left, l)?, all_kinds(right, r)?);
@@ -352,7 +354,7 @@ impl JoinKeys {
     }
 
     /// Keys for values with these `kinds` on either side.
-    pub(crate) fn for_kinds(left: u16, right: u16) -> Self {
+    pub(crate) fn for_kinds(left: u32, right: u32) -> Self {
         let all = left | right;
         let (left_items, right_items) = (left & !ARRAY, right & !ARRAY);
         let are_numbers = (left_items | right_items) & !(INT | NUMERIC | FLOAT) == 0;
@@ -397,6 +399,9 @@ impl JoinKeys {
                 HashableValue::from_value(&Value::Float64(n.to_f64()))
             }
             Value::Array(items) => HashableValue::List(items.iter().map(|v| self.key(v)).collect()),
+            Value::Row(row) => {
+                HashableValue::List(row.values().iter().map(|v| self.key(v)).collect())
+            }
             _ => HashableValue::from_value(v),
         }
     }
