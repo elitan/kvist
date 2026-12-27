@@ -2218,6 +2218,138 @@ pub fn btree_verify(
     Ok(pages)
 }
 
+/// Does what [`btree_verify`] does for the trees of many commits, but reads the pages that they
+/// share only once.
+#[derive(Default)]
+pub struct TreeCheck {
+    /// Trees and parts of trees without mistakes: a hash of the keys that were allowed in it, and
+    /// its height. Between other keys, it can be wrong.
+    good: FxHashMap<PageId, (u64, usize)>,
+    /// Values in overflow pages: a hash of the key, and the length.
+    values: FxHashMap<PageId, (u64, u64)>,
+    /// Pages that no other place in the same tree may use, and that the keys do not tell apart.
+    once: FxHashSet<PageId>,
+    /// All pages that the trees use.
+    pub pages: HashSet<PageId>,
+}
+
+impl TreeCheck {
+    /// Trees are never this high.
+    const MAX_DEPTH: usize = 64;
+
+    /// Returns the same errors as [`btree_verify`].
+    pub fn check(&mut self, io: &dyn StorageIo, cache: &PageCache, root: PageId) -> Result<()> {
+        if root != 0 && self.part(io, cache, root, (None, None), 0).is_none() {
+            // Something is wrong, or only looks like it from what other trees use.
+            self.pages.extend(btree_verify(io, cache, root)?);
+        }
+        Ok(())
+    }
+
+    /// The height of the part of a tree below `pid`, with keys from `lo` (inclusive) to `hi`
+    /// (exclusive). `None` if anything in it looks wrong.
+    fn part(
+        &mut self,
+        io: &dyn StorageIo,
+        cache: &PageCache,
+        pid: PageId,
+        (lo, hi): (Option<&[u8]>, Option<&[u8]>),
+        depth: usize,
+    ) -> Option<usize> {
+        // The root has a rule of its own.
+        let bounds = hash_of(&(lo, hi, depth == 0));
+        if let Some(&(checked, height)) = self.good.get(&pid)
+            && checked == bounds
+        {
+            return Some(height);
+        }
+        let page = cache.get_without_caching(io, pid).ok()?;
+        page.check_layout().ok()?;
+        let n = page.entry_count();
+        let key = |i: usize| match page.kind() {
+            PageKind::Leaf => page.leaf_key(i),
+            _ => page.internal_key(i),
+        };
+        let is_leaf = match page.kind() {
+            PageKind::Leaf => true,
+            PageKind::Internal => false,
+            _ => return None,
+        };
+        let too_small = n > 0 && lo.is_some_and(|lo| key(0) < lo);
+        let too_large = n > 0 && hi.is_some_and(|hi| key(n - 1) >= hi);
+        if too_small || too_large || depth > Self::MAX_DEPTH {
+            return None;
+        }
+        let mut height = 0;
+        if is_leaf {
+            // It fits everywhere, so a second use would go unnoticed.
+            if n == 0 && depth > 0 && !self.once.insert(pid) {
+                return None;
+            }
+            for i in 0..n {
+                if let LeafValueRef::Overflow {
+                    total_len,
+                    first_page,
+                } = page.leaf_entry(i).1
+                {
+                    self.value(io, cache, key(i), first_page, total_len as u64)?;
+                }
+            }
+        } else {
+            if depth == 0 && n == 0 {
+                return None;
+            }
+            for i in 0..=n {
+                let lo = i.checked_sub(1).map(key).or(lo);
+                let hi = (i < n).then(|| key(i)).or(hi);
+                let child = page.internal_child_at(i);
+                let below = self.part(io, cache, child, (lo, hi), depth + 1)?;
+                if i > 0 && below + 1 != height {
+                    return None;
+                }
+                height = below + 1;
+            }
+        }
+        self.pages.insert(pid);
+        if n > 0 || depth == 0 {
+            self.good.insert(pid, (bounds, height));
+        }
+        Some(height)
+    }
+
+    fn value(
+        &mut self,
+        io: &dyn StorageIo,
+        cache: &PageCache,
+        key: &[u8],
+        first_page: PageId,
+        total_len: u64,
+    ) -> Option<()> {
+        let value = (hash_of(key), total_len);
+        if let Some(checked) = self.values.get(&first_page) {
+            return (*checked == value).then_some(());
+        }
+        read_overflow(io, cache, first_page, total_len as usize).ok()?;
+        let mut next = first_page;
+        while next != 0 {
+            if !self.once.insert(next) {
+                return None;
+            }
+            self.pages.insert(next);
+            next = cache.get_without_caching(io, next).ok()?.extra();
+        }
+        self.values.insert(first_page, value);
+        Some(())
+    }
+}
+
+fn hash_of<T: std::hash::Hash + ?Sized>(value: &T) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Keys from `start` (inclusive) to `end` (exclusive). `None` leaves that side open.
 #[derive(Clone, Copy, Default)]
 pub struct DiffRange<'a> {

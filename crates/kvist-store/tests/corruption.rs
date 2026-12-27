@@ -2,10 +2,14 @@
 //! nor return wrong rows: it returns an error, or still has everything.
 //! For a longer run: `KVIST_FUZZ_SEEDS=20000 cargo test --release -p kvist-store --test corruption`
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
+use kvist_store::btree::{TreeCheck, btree_verify};
+use kvist_store::cache::{CacheBudget, PageCache};
 use kvist_store::page::{HEADER_SIZE, PAGE_SIZE, Page, PageKind};
 use kvist_store::superblock::{SUPERBLOCK_A_PAGE, SUPERBLOCK_B_PAGE, Superblock};
 use kvist_store::{
@@ -118,6 +122,55 @@ impl Image {
             let mut sb = Superblock::decode(self.page(pid)).unwrap();
             change(&mut sb);
             *self.page(pid) = sb.encode();
+        }
+    }
+
+    /// Change up to three pages in ways that a checksum does not notice.
+    fn forge_some(&mut self, rng: &mut StdRng) {
+        let end = self.pages();
+        let ids = [0, 1, FIRST_DATA_PAGE, end - 1, end, 1 << 51, u64::MAX];
+        for _ in 0..rng.random_range(1..4) {
+            let pid = rng.random_range(FIRST_DATA_PAGE..end);
+            let other: PageId = match rng.random_range(0..3) {
+                0 => pid,
+                1 => *ids.choose(rng).unwrap(),
+                _ => rng.random_range(FIRST_DATA_PAGE..end),
+            };
+            let n16 = match rng.random_range(0..3) {
+                0 => *[0, 1, 63, 64, 4095, 4096, u16::MAX].choose(rng).unwrap(),
+                1 => rng.random_range(0..PAGE_SIZE as u16),
+                _ => rng.random(),
+            };
+            self.forge(pid, |p| {
+                // Another change may have hit the same page before.
+                let is_tree = p.check_layout().is_ok()
+                    && matches!(p.kind(), PageKind::Leaf | PageKind::Internal);
+                let n = if is_tree { p.entry_count().max(1) } else { 1 };
+                let slot = HEADER_SIZE + 2 * rng.random_range(0..n);
+                match rng.random_range(0..12) {
+                    0 => p.data[4] = rng.random_range(1..=4),
+                    1 => p.set_entry_count(n16),
+                    2 => p.set_free_start(n16),
+                    3 => p.set_free_end(n16),
+                    4 => p.set_extra(other),
+                    5 => p.set_payload_len(n16 as usize),
+                    6 if is_tree => p.data[slot..slot + 2].copy_from_slice(&n16.to_le_bytes()),
+                    // Somewhere in a cell: lengths, flags, page ids and keys.
+                    7..10 if is_tree => {
+                        let cell = p.slot_offset((slot - HEADER_SIZE) / 2);
+                        let at = (cell + rng.random_range(0..12)).min(PAGE_SIZE - 1);
+                        p.data[at] = rng.random();
+                    }
+                    10 if is_tree && p.kind() == PageKind::Internal => {
+                        let child = rng.random_range(0..=p.entry_count());
+                        p.internal_set_child_at(child, other);
+                    }
+                    _ => {
+                        let at = rng.random_range(0..PAGE_SIZE);
+                        p.data[at] = rng.random();
+                    }
+                }
+            });
         }
     }
 
@@ -268,58 +321,149 @@ fn forged_pages_never_panic_or_hang() {
     for seed in seeds(200) {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut image = sample.clone();
-        let end = image.pages();
-        let ids = [0, 1, FIRST_DATA_PAGE, end - 1, end, 1 << 51, u64::MAX];
-        for _ in 0..rng.random_range(1..4) {
-            let pid = rng.random_range(FIRST_DATA_PAGE..end);
-            let other: PageId = match rng.random_range(0..3) {
-                0 => pid,
-                1 => *ids.choose(&mut rng).unwrap(),
-                _ => rng.random_range(FIRST_DATA_PAGE..end),
-            };
-            let n16 = match rng.random_range(0..3) {
-                0 => *[0, 1, 63, 64, 4095, 4096, u16::MAX]
-                    .choose(&mut rng)
-                    .unwrap(),
-                1 => rng.random_range(0..PAGE_SIZE as u16),
-                _ => rng.random(),
-            };
-            image.forge(pid, |p| {
-                // Another change may have hit the same page before.
-                let is_tree = p.check_layout().is_ok()
-                    && matches!(p.kind(), PageKind::Leaf | PageKind::Internal);
-                let n = if is_tree { p.entry_count().max(1) } else { 1 };
-                let slot = HEADER_SIZE + 2 * rng.random_range(0..n);
-                match rng.random_range(0..12) {
-                    0 => p.data[4] = rng.random_range(1..=4),
-                    1 => p.set_entry_count(n16),
-                    2 => p.set_free_start(n16),
-                    3 => p.set_free_end(n16),
-                    4 => p.set_extra(other),
-                    5 => p.set_payload_len(n16 as usize),
-                    6 if is_tree => p.data[slot..slot + 2].copy_from_slice(&n16.to_le_bytes()),
-                    // Somewhere in a cell: lengths, flags, page ids and keys.
-                    7..10 if is_tree => {
-                        let cell = p.slot_offset((slot - HEADER_SIZE) / 2);
-                        let at = (cell + rng.random_range(0..12)).min(PAGE_SIZE - 1);
-                        p.data[at] = rng.random();
-                    }
-                    10 if is_tree && p.kind() == PageKind::Internal => {
-                        let child = rng.random_range(0..=p.entry_count());
-                        p.internal_set_child_at(child, other);
-                    }
-                    _ => {
-                        let at = rng.random_range(0..PAGE_SIZE);
-                        p.data[at] = rng.random();
-                    }
-                }
-            });
-        }
+        image.forge_some(&mut rng);
         let probe = sample_key(&mut rng);
         finishes(format!("seed={seed}"), move || {
             let _ = use_store(&image, &probe);
         });
     }
+}
+
+/// The root of every commit, the newest first.
+fn roots(store: &KvistStore) -> Vec<PageId> {
+    let mut commits: Vec<_> = (store.list_branches().iter())
+        .flat_map(|b| store.commit_history(&b.name, usize::MAX).unwrap())
+        .map(|c| (c.id, c.root_page))
+        .collect();
+    commits.sort_unstable_by(|a, b| b.cmp(a));
+    commits.dedup();
+    commits.into_iter().map(|(_, root)| root).collect()
+}
+
+/// An audit reads what many commits share only once. It must still find everything that is wrong
+/// in any of them.
+#[test]
+fn an_audit_finds_the_same_as_reading_every_tree() {
+    let sample = Image::sample();
+    let roots = roots(&sample.open().unwrap());
+    assert!(roots.len() > 40);
+    let (mut good, mut bad) = (0, 0);
+    for seed in seeds(300) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut image = sample.clone();
+        if seed > 0 {
+            image.forge_some(&mut rng);
+        }
+        let mut roots = roots.clone();
+        roots.shuffle(&mut rng);
+        let ctx = format!("seed={seed}");
+        let (g, b) = finishes(ctx.clone(), move || {
+            let io = disk(&image.data);
+            let cache = PageCache::new(CacheBudget::new(64));
+            let mut trees = TreeCheck::default();
+            let (mut pages, mut good, mut bad) = (HashSet::new(), 0, 0);
+            for &root in &roots {
+                let one = btree_verify(&*io, &cache, root);
+                let res = trees.check(&*io, &cache, root);
+                match one {
+                    Ok(found) => {
+                        res.unwrap_or_else(|e| panic!("{ctx} root={root}: {e}"));
+                        pages.extend(found);
+                        good += 1;
+                    }
+                    Err(e) => {
+                        let found = res.expect_err(&format!("{ctx} root={root}: {e}"));
+                        assert_eq!(found.to_string(), e.to_string(), "{ctx} root={root}");
+                        bad += 1;
+                    }
+                }
+            }
+            if bad == 0 {
+                assert!(trees.pages == pages, "{ctx}");
+            }
+            (good, bad)
+        });
+        good += g;
+        bad += b;
+    }
+    assert!(good > 1_000 && bad > 1_000, "{good} {bad}");
+}
+
+#[test]
+fn an_audit_finds_damage_that_only_an_old_commit_has() {
+    let mut image = Image::sample();
+    let store = image.open().unwrap();
+    store.audit().unwrap();
+    let roots = roots(&store);
+    drop(store);
+    let io = disk(&image.data);
+    let cache = PageCache::new(CacheBudget::new(64));
+    let pages = |root| btree_verify(&*io, &cache, root).unwrap();
+    let middle = roots.len() / 2;
+    let others: HashSet<PageId> = (roots.iter().enumerate())
+        .filter(|(i, _)| *i != middle)
+        .flat_map(|(_, &root)| pages(root))
+        .collect();
+    let own: Vec<PageId> = pages(roots[middle]).difference(&others).copied().collect();
+    assert!(!own.is_empty());
+    for pid in own {
+        image.page(pid)[HEADER_SIZE + 100] ^= 1;
+        let res = image.open().and_then(|store| store.audit());
+        assert!(
+            matches!(res, Err(StoreError::CorruptPage { page_id, .. }) if page_id == pid),
+            "{pid}: {res:?}"
+        );
+        image.page(pid)[HEADER_SIZE + 100] ^= 1;
+    }
+}
+
+/// Counts the pages that are read.
+struct Counting(Arc<SimIo>, AtomicUsize);
+
+impl StorageIo for Counting {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.1.fetch_add(1, Relaxed);
+        self.0.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        self.0.write_at(offset, buf)
+    }
+    fn sync(&self) -> Result<()> {
+        self.0.sync()
+    }
+    fn len(&self) -> Result<u64> {
+        self.0.len()
+    }
+    fn truncate(&self, len: u64) -> Result<()> {
+        self.0.truncate(len)
+    }
+}
+
+/// `kvistdb verify` took hours for a table of 100,000 rows with a long history.
+#[test]
+fn an_audit_reads_each_page_only_a_few_times() {
+    let data = Arc::new(Counting(Arc::default(), AtomicUsize::new(0)));
+    let config = StoreConfig {
+        cache_pages: Some(64),
+        ..StoreConfig::default()
+    };
+    let clock = Arc::new(SimClock::new(1_000));
+    let wal = Arc::new(SimIo::new());
+    let store = KvistStore::open_with_io(data.clone(), wal, clock, config).unwrap();
+    let mut wb = WriteBatch::new("main");
+    for i in 0..5_000u32 {
+        wb.put(i.to_be_bytes(), [1; 100]);
+    }
+    store.commit(wb).unwrap();
+    for i in 0..1_000u32 {
+        let key = (i * 7_919 % 5_000).to_be_bytes();
+        store.put("main", key, [2; 100]).unwrap();
+    }
+    store.checkpoint().unwrap();
+    let before = data.1.load(Relaxed);
+    let live = store.audit().unwrap().live;
+    let reads = data.1.load(Relaxed) - before;
+    assert!(reads < 3 * live, "{reads} reads for {live} pages");
 }
 
 #[test]
