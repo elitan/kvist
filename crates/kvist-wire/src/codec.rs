@@ -3,17 +3,66 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 #![deny(clippy::unreachable)]
 
+use std::fmt::{self, Write as _};
+use std::net::IpAddr;
+
 use bytes::{BufMut, BytesMut};
 use kvist_sql::clock::{PgTimeTz, time_from_pg_binary};
 use kvist_sql::composite::{Row, RowType};
-use kvist_sql::format::{DATE_RANGE, MIN_TIMESTAMP, infinity_of_days, infinity_of_micros};
+use kvist_sql::format::{
+    DATE_RANGE, MIN_TIMESTAMP, civil_from_days, infinity_of_days, infinity_of_micros,
+};
+use kvist_sql::numeric::NumericSpecial;
 use kvist_sql::pg_catalog::{is_enum_oid, own_item_oid};
 use kvist_sql::plpgsql::{Notice, Severity};
-use kvist_sql::types::{ShownType, array_dimensions, is_vector_oid, uneven_array, vector_text};
+use kvist_sql::types::{ShownType, array_dimensions, is_vector_oid, uneven_array};
 use kvist_sql::{
     ColumnInfo, DataType, ErrorFields, PgInet, PgInterval, PgNumeric, SqlError, SqlResult, Value,
 };
 use uuid::Uuid;
+
+/// Microseconds per day.
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+struct BytesFmt<'a>(&'a mut BytesMut);
+
+impl fmt::Write for BytesFmt<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+struct StackFmt<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackFmt<N> {
+    fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or_default()
+    }
+}
+
+impl<const N: usize> fmt::Write for StackFmt<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > N {
+            return Err(fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
 
 /// Microseconds between UNIX epoch (1970-01-01) and PostgreSQL epoch (2000-01-01).
 const PG_EPOCH_UNIX_MICROS: i64 = 946_684_800_000_000;
@@ -258,8 +307,515 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> SqlResult<
     if val.is_null() {
         return Ok(None);
     }
+    let mut buf = BytesMut::new();
+    write_field_payload_into(&mut buf, val, col_type, format)?;
+    Ok(Some(buf.to_vec()))
+}
+
+/// Write a single `DataRow` / nested-element field (4-byte length prefix + encoded bytes, or `-1`
+/// for NULL) directly into `buf` without intermediate per-cell `Vec<u8>` allocations.
+/// Restores `buf` to its original length if encoding fails.
+#[allow(clippy::wildcard_enum_match_arm)] // Fast-path specialization; all other cases delegate to `write_field_payload_into`.
+pub fn write_field_into(
+    buf: &mut BytesMut,
+    val: &Value,
+    col_type: &DataType,
+    format: i16,
+    own_oid: Option<i32>,
+) -> SqlResult<()> {
+    if val.is_null() {
+        buf.put_i32(-1);
+        return Ok(());
+    }
     if format == 0 {
-        return Ok(Some(val.to_column_text(col_type).into_bytes()));
+        match val {
+            Value::Bool(b) => {
+                buf.put_i32(1);
+                buf.put_u8(if *b { b't' } else { b'f' });
+                return Ok(());
+            }
+            Value::Int64(n) => {
+                let mut tmp = [0u8; 24];
+                let s = format_i64_stack(*n, &mut tmp);
+                buf.put_i32(s.len() as i32);
+                buf.extend_from_slice(s);
+                return Ok(());
+            }
+            Value::Text(s) => {
+                let b = s.as_bytes();
+                buf.put_i32(b.len() as i32);
+                buf.extend_from_slice(b);
+                return Ok(());
+            }
+            Value::Uuid(u) => {
+                let mut tmp = [0u8; 36];
+                let s = u.hyphenated().encode_lower(&mut tmp);
+                buf.put_i32(36);
+                buf.extend_from_slice(s.as_bytes());
+                return Ok(());
+            }
+            Value::Bytea(b) => {
+                buf.put_i32((2 + b.len() * 2) as i32);
+                write_bytea_hex_into(buf, b);
+                return Ok(());
+            }
+            Value::Array(items) if own_oid.is_some_and(is_vector_oid) => {
+                let start = buf.len();
+                buf.put_i32(0);
+                let body_start = buf.len();
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        buf.put_u8(b' ');
+                    }
+                    write_pg_text_into(buf, item);
+                }
+                let body_len = (buf.len() - body_start) as i32;
+                buf[start..body_start].copy_from_slice(&body_len.to_be_bytes());
+                return Ok(());
+            }
+            _ => {}
+        }
+    } else {
+        match (val, col_type) {
+            (Value::Bool(b), DataType::Bool) => {
+                buf.put_i32(1);
+                buf.put_u8(u8::from(*b));
+                return Ok(());
+            }
+            (Value::Int64(n), DataType::Int2) => {
+                let v = i16::try_from(*n).map_err(|_| SqlError::out_of_range("smallint"))?;
+                buf.put_i32(2);
+                buf.put_i16(v);
+                return Ok(());
+            }
+            (Value::Int64(n), DataType::Int4) => {
+                let v = i32::try_from(*n).map_err(|_| SqlError::out_of_range("integer"))?;
+                buf.put_i32(4);
+                buf.put_i32(v);
+                return Ok(());
+            }
+            (Value::Int64(n), DataType::Int8) => {
+                buf.put_i32(8);
+                buf.put_i64(*n);
+                return Ok(());
+            }
+            (Value::Float64(f), DataType::Float4) => {
+                buf.put_i32(4);
+                buf.put_f32(*f as f32);
+                return Ok(());
+            }
+            (Value::Float64(f), DataType::Float8) => {
+                buf.put_i32(8);
+                buf.put_f64(*f);
+                return Ok(());
+            }
+            (Value::Date(d), DataType::Date) => {
+                buf.put_i32(4);
+                buf.put_i32(pg_days(*d));
+                return Ok(());
+            }
+            (
+                Value::Timestamp(us) | Value::LocalTimestamp(us),
+                DataType::Timestamp | DataType::Timestamptz,
+            ) => {
+                buf.put_i32(8);
+                buf.put_i64(pg_micros(*us));
+                return Ok(());
+            }
+            (Value::Uuid(u), DataType::Uuid) => {
+                buf.put_i32(16);
+                buf.extend_from_slice(u.as_bytes());
+                return Ok(());
+            }
+            (Value::Text(s), DataType::Text) => {
+                let b = s.as_bytes();
+                buf.put_i32(b.len() as i32);
+                buf.extend_from_slice(b);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
+    let start = buf.len();
+    buf.put_i32(0); // length placeholder
+    let body_start = buf.len();
+    if let Err(e) = write_field_payload_into(buf, val, col_type, format) {
+        buf.truncate(start);
+        return Err(e);
+    }
+    if format == 1 {
+        if own_oid.is_some_and(is_vector_oid)
+            && let Some(first) = buf.get_mut(body_start + 16..body_start + 20)
+        {
+            first.fill(0); // lower bound
+        }
+        if let Some(item) = own_oid.and_then(|oid| own_item_oid(oid.into()))
+            && let Some(oid) = buf.get_mut(body_start + 8..body_start + 12)
+        {
+            oid.copy_from_slice(&(item as i32).to_be_bytes());
+        }
+    }
+    let body_len = (buf.len() - body_start) as i32;
+    buf[start..body_start].copy_from_slice(&body_len.to_be_bytes());
+    Ok(())
+}
+
+fn write_bytea_hex_into(buf: &mut BytesMut, bytes: &[u8]) {
+    buf.reserve(2 + bytes.len() * 2);
+    buf.extend_from_slice(b"\\x");
+    for &b in bytes {
+        buf.put_u8(HEX_LOWER[(b >> 4) as usize]);
+        buf.put_u8(HEX_LOWER[(b & 0x0f) as usize]);
+    }
+}
+
+fn write_float_text_into<F: fmt::Display + fmt::LowerExp>(
+    buf: &mut BytesMut,
+    f_val: f64,
+    f: F,
+    max_exp: i32,
+) {
+    if f_val.is_nan() {
+        buf.extend_from_slice(b"NaN");
+        return;
+    }
+    if f_val.is_infinite() {
+        buf.extend_from_slice(if f_val > 0.0 {
+            b"Infinity"
+        } else {
+            b"-Infinity"
+        });
+        return;
+    }
+    let mut sci = StackFmt::<64>::new();
+    if write!(sci, "{f:e}").is_ok()
+        && let Some((digits, exp)) = sci.as_str().split_once('e')
+        && let Ok(e) = exp.parse::<i32>()
+        && (e < -4 || e >= max_exp)
+    {
+        let sign = if e < 0 { '-' } else { '+' };
+        let _ = write!(BytesFmt(buf), "{digits}e{sign}{:02}", e.abs());
+        return;
+    }
+    let _ = write!(BytesFmt(buf), "{f}");
+}
+
+fn write_date_parts_into(buf: &mut BytesMut, days: i64) -> &'static str {
+    let (y, m, d) = civil_from_days(days);
+    let (y, era) = if y > 0 { (y, "") } else { (1 - y, " BC") };
+    let _ = write!(BytesFmt(buf), "{y:04}-{m:02}-{d:02}");
+    era
+}
+
+fn write_date_text_into(buf: &mut BytesMut, days: i32) {
+    if let Some(positive) = infinity_of_days(days) {
+        buf.extend_from_slice(if positive { b"infinity" } else { b"-infinity" });
+        return;
+    }
+    let era = write_date_parts_into(buf, i64::from(days));
+    buf.extend_from_slice(era.as_bytes());
+}
+
+fn write_time_text_into(buf: &mut BytesMut, us: i64) {
+    let (secs, frac) = (us / 1_000_000, us % 1_000_000);
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    let _ = write!(BytesFmt(buf), "{h:02}:{m:02}:{s:02}");
+    if frac != 0 {
+        let mut frac_buf = StackFmt::<16>::new();
+        let _ = write!(frac_buf, ".{frac:06}");
+        buf.extend_from_slice(frac_buf.as_str().trim_end_matches('0').as_bytes());
+    }
+}
+
+fn write_timestamp_text_into(buf: &mut BytesMut, us: i64, zone: &str) {
+    if let Some(positive) = infinity_of_micros(us) {
+        buf.extend_from_slice(if positive { b"infinity" } else { b"-infinity" });
+        return;
+    }
+    let era = write_date_parts_into(buf, us.div_euclid(MICROS_PER_DAY));
+    buf.put_u8(b' ');
+    write_time_text_into(buf, us.rem_euclid(MICROS_PER_DAY));
+    buf.extend_from_slice(zone.as_bytes());
+    buf.extend_from_slice(era.as_bytes());
+}
+
+fn write_timetz_text_into(buf: &mut BytesMut, t: PgTimeTz) {
+    write_time_text_into(buf, t.micros);
+    let sign = if t.offset < 0 { '-' } else { '+' };
+    let secs = t.offset.unsigned_abs();
+    let _ = write!(BytesFmt(buf), "{sign}{:02}", secs / 3600);
+    if !secs.is_multiple_of(3600) {
+        let _ = write!(BytesFmt(buf), ":{:02}", secs / 60 % 60);
+    }
+    if !secs.is_multiple_of(60) {
+        let _ = write!(BytesFmt(buf), ":{:02}", secs % 60);
+    }
+}
+
+fn write_inet_text_into(buf: &mut BytesMut, net: PgInet) {
+    if !net.is_cidr && net.bits == net.max_bits() {
+        let _ = write!(BytesFmt(buf), "{}", net.addr);
+    } else {
+        let _ = write!(BytesFmt(buf), "{}/{}", net.addr, net.bits);
+    }
+}
+
+fn write_inet_binary_into(buf: &mut BytesMut, net: PgInet) {
+    match net.addr {
+        IpAddr::V4(ip) => {
+            buf.put_u8(2); // PGSQL_AF_INET
+            buf.put_u8(net.bits);
+            buf.put_u8(u8::from(net.is_cidr));
+            buf.put_u8(4);
+            buf.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            buf.put_u8(3); // PGSQL_AF_INET6
+            buf.put_u8(net.bits);
+            buf.put_u8(u8::from(net.is_cidr));
+            buf.put_u8(16);
+            buf.extend_from_slice(&ip.octets());
+        }
+    }
+}
+
+fn write_numeric_text_into(buf: &mut BytesMut, n: &PgNumeric) {
+    match n.special {
+        NumericSpecial::NaN => {
+            buf.extend_from_slice(b"NaN");
+            return;
+        }
+        NumericSpecial::PosInf => {
+            buf.extend_from_slice(b"Infinity");
+            return;
+        }
+        NumericSpecial::NegInf => {
+            buf.extend_from_slice(b"-Infinity");
+            return;
+        }
+        NumericSpecial::Normal => {}
+    }
+
+    if n.neg && !n.digits.is_empty() {
+        buf.put_u8(b'-');
+    }
+
+    let digit_at = |g: i32| -> u16 {
+        let idx = i32::from(n.weight) - g;
+        if idx >= 0 && (idx as usize) < n.digits.len() {
+            n.digits[idx as usize]
+        } else {
+            0
+        }
+    };
+
+    if n.digits.is_empty() || n.weight < 0 {
+        buf.put_u8(b'0');
+    } else {
+        for g in (0..=i32::from(n.weight)).rev() {
+            let d = digit_at(g);
+            if g == i32::from(n.weight) {
+                let _ = write!(BytesFmt(buf), "{d}");
+            } else {
+                let _ = write!(BytesFmt(buf), "{d:04}");
+            }
+        }
+    }
+
+    let ls_group = if n.digits.is_empty() {
+        0
+    } else {
+        i32::from(n.weight) - (n.digits.len() as i32) + 1
+    };
+    let min_frac_digits = if ls_group < 0 {
+        ((-ls_group) * 4) as usize
+    } else {
+        0
+    };
+    let target_dscale = usize::from(n.dscale);
+
+    if target_dscale > 0 || min_frac_digits > 0 {
+        let dot_pos = buf.len();
+        buf.put_u8(b'.');
+        let frac_start = buf.len();
+        let groups_needed = target_dscale.max(min_frac_digits).div_ceil(4);
+        for k in 1..=(groups_needed as i32) {
+            let d = digit_at(-k);
+            let _ = write!(BytesFmt(buf), "{d:04}");
+        }
+        let last_nz = buf[frac_start..]
+            .iter()
+            .rposition(|&b| b != b'0')
+            .map_or(0, |i| i + 1);
+        let final_len = target_dscale.max(last_nz);
+        if final_len > 0 {
+            buf.truncate(frac_start + final_len);
+        } else {
+            buf.truncate(dot_pos);
+        }
+    }
+}
+
+fn write_numeric_binary_into(buf: &mut BytesMut, n: &PgNumeric) {
+    let sign: u16 = match n.special {
+        NumericSpecial::NaN => 0xC000,
+        NumericSpecial::PosInf => 0xD000,
+        NumericSpecial::NegInf => 0xF000,
+        NumericSpecial::Normal if n.neg => 0x4000,
+        NumericSpecial::Normal => 0x0000,
+    };
+    buf.reserve(8 + n.digits.len() * 2);
+    buf.put_u16(n.digits.len() as u16);
+    buf.put_i16(n.weight);
+    buf.put_u16(sign);
+    buf.put_u16(n.dscale);
+    for &d in &n.digits {
+        buf.put_u16(d);
+    }
+}
+
+fn quote_array_item_in_place(buf: &mut BytesMut, item_start: usize) {
+    let slice = &buf[item_start..];
+    let needs_quote = match std::str::from_utf8(slice) {
+        Ok(s) => {
+            s.is_empty()
+                || s.eq_ignore_ascii_case("NULL")
+                || s.chars()
+                    .any(|c| matches!(c, '{' | '}' | ',' | '"' | '\\') || c.is_whitespace())
+        }
+        Err(_) => true,
+    };
+    if !needs_quote {
+        return;
+    }
+    let raw_len = slice.len();
+    let escapes = slice.iter().filter(|&&b| b == b'\\' || b == b'"').count();
+    let new_len = raw_len + escapes + 2;
+    buf.resize(item_start + new_len, 0);
+    let mut dst = new_len - 1;
+    buf[item_start + dst] = b'"';
+    for src in (0..raw_len).rev() {
+        let b = buf[item_start + src];
+        dst -= 1;
+        buf[item_start + dst] = b;
+        if b == b'\\' || b == b'"' {
+            dst -= 1;
+            buf[item_start + dst] = b'\\';
+        }
+    }
+    buf[item_start] = b'"';
+}
+
+fn write_array_text_into(buf: &mut BytesMut, items: &[Value], inner: Option<&DataType>) {
+    buf.put_u8(b'{');
+    for (i, it) in items.iter().enumerate() {
+        if i > 0 {
+            buf.put_u8(b',');
+        }
+        if it.is_null() {
+            buf.extend_from_slice(b"NULL");
+        } else if let Value::Array(sub) = it {
+            let sub_inner = inner.and_then(|t| {
+                if let DataType::Array(next) = t {
+                    Some(next.as_ref())
+                } else {
+                    None
+                }
+            });
+            write_array_text_into(buf, sub, sub_inner);
+        } else {
+            let item_start = buf.len();
+            match inner {
+                Some(ty) => write_column_text_into(buf, it, ty),
+                None => write_pg_text_into(buf, it),
+            }
+            quote_array_item_in_place(buf, item_start);
+        }
+    }
+    buf.put_u8(b'}');
+}
+
+fn write_pg_text_into(buf: &mut BytesMut, val: &Value) {
+    match val {
+        Value::Null => {}
+        Value::Bool(b) => buf.put_u8(if *b { b't' } else { b'f' }),
+        Value::Int64(n) => {
+            let mut tmp = [0u8; 24];
+            buf.extend_from_slice(format_i64_stack(*n, &mut tmp));
+        }
+        Value::Float64(f) => write_float_text_into(buf, *f, *f, 15),
+        Value::Numeric(n) => write_numeric_text_into(buf, n),
+        Value::Text(s) => buf.extend_from_slice(s.as_bytes()),
+        Value::Bytea(b) => write_bytea_hex_into(buf, b),
+        Value::Uuid(u) => {
+            let mut tmp = [0u8; 36];
+            buf.extend_from_slice(u.hyphenated().encode_lower(&mut tmp).as_bytes());
+        }
+        Value::Inet(net) => write_inet_text_into(buf, *net),
+        Value::Date(days) => write_date_text_into(buf, *days),
+        Value::Time(us) => write_time_text_into(buf, *us),
+        Value::Timetz(t) => write_timetz_text_into(buf, *t),
+        Value::Timestamp(us) => write_timestamp_text_into(buf, *us, "+00"),
+        Value::LocalTimestamp(us) => write_timestamp_text_into(buf, *us, ""),
+        Value::Vector(v) => {
+            buf.put_u8(b'[');
+            for (i, x) in v.iter().enumerate() {
+                if i > 0 {
+                    buf.put_u8(b',');
+                }
+                let _ = write!(BytesFmt(buf), "{x}");
+            }
+            buf.put_u8(b']');
+        }
+        Value::Array(items) => write_array_text_into(buf, items, None),
+        Value::NotLoaded { .. }
+        | Value::Interval(_)
+        | Value::Jsonb(_)
+        | Value::TsVector(_)
+        | Value::TsQuery(_)
+        | Value::Spatial(_)
+        | Value::Row(_) => {
+            buf.extend_from_slice(val.to_pg_text().as_bytes());
+        }
+    }
+}
+
+fn write_column_text_into(buf: &mut BytesMut, val: &Value, col_type: &DataType) {
+    if let (Value::Float64(f), DataType::Float4) = (val, col_type) {
+        let f32v = *f as f32;
+        write_float_text_into(buf, f64::from(f32v), f32v, 6);
+    } else if let (Value::Timestamp(us) | Value::LocalTimestamp(us), DataType::Timestamp) =
+        (val, col_type)
+    {
+        write_timestamp_text_into(buf, *us, "");
+    } else if let (Value::Timestamp(us) | Value::LocalTimestamp(us), DataType::Timestamptz) =
+        (val, col_type)
+    {
+        write_timestamp_text_into(buf, *us, "+00");
+    } else if let (Value::Inet(net), DataType::Inet) = (val, col_type) {
+        write_inet_text_into(buf, net.as_inet());
+    } else if let (Value::Inet(net), DataType::Cidr) = (val, col_type) {
+        write_inet_text_into(buf, net.as_cidr());
+    } else if let (Value::Array(items), DataType::Array(inner)) = (val, col_type) {
+        write_array_text_into(buf, items, Some(inner));
+    } else if let (Value::Row(_), DataType::Composite(_)) = (val, col_type) {
+        buf.extend_from_slice(val.to_column_text(col_type).as_bytes());
+    } else {
+        write_pg_text_into(buf, val);
+    }
+}
+
+/// Write the raw encoded bytes (without 4-byte length prefix) of a non-NULL `val` into `buf`.
+fn write_field_payload_into(
+    buf: &mut BytesMut,
+    val: &Value,
+    col_type: &DataType,
+    format: i16,
+) -> SqlResult<()> {
+    if format == 0 {
+        write_column_text_into(buf, val, col_type);
+        return Ok(());
     }
     let mismatch = || {
         SqlError::invalid_value(format!(
@@ -271,86 +827,100 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> SqlResult<
     match col_type {
         DataType::Bool => {
             let b = val.as_bool()?.ok_or_else(mismatch)?;
-            Ok(Some(vec![if b { 1 } else { 0 }]))
+            buf.put_u8(u8::from(b));
         }
         DataType::Int2 => {
             let i = val.as_i64()?.ok_or_else(mismatch)?;
             let i16v = i16::try_from(i).map_err(|_| SqlError::out_of_range("smallint"))?;
-            Ok(Some(i16v.to_be_bytes().to_vec()))
+            buf.put_i16(i16v);
         }
         DataType::Int4 => {
             let i = val.as_i64()?.ok_or_else(mismatch)?;
             let i32v = i32::try_from(i).map_err(|_| SqlError::out_of_range("integer"))?;
-            Ok(Some(i32v.to_be_bytes().to_vec()))
+            buf.put_i32(i32v);
         }
         DataType::Int8 => {
             let i = val.as_i64()?.ok_or_else(mismatch)?;
-            Ok(Some(i.to_be_bytes().to_vec()))
+            buf.put_i64(i);
         }
         DataType::Oid => {
             let i = val.as_i64()?.ok_or_else(mismatch)?;
             let oid = u32::try_from(i).map_err(|_| SqlError::out_of_range("OID"))?;
-            Ok(Some(oid.to_be_bytes().to_vec()))
+            buf.put_u32(oid);
         }
         DataType::Float4 => {
             let f = val.as_f64()?.ok_or_else(mismatch)? as f32;
-            Ok(Some(f.to_be_bytes().to_vec()))
+            buf.put_f32(f);
         }
         DataType::Float8 => {
             let f = val.as_f64()?.ok_or_else(mismatch)?;
-            Ok(Some(f.to_be_bytes().to_vec()))
+            buf.put_f64(f);
         }
         DataType::Numeric => {
             if let Value::Numeric(n) = val {
-                Ok(Some(n.to_pg_binary()))
+                write_numeric_binary_into(buf, n);
             } else {
-                Ok(Some(val.as_numeric()?.ok_or_else(mismatch)?.to_pg_binary()))
+                let n = val.as_numeric()?.ok_or_else(mismatch)?;
+                write_numeric_binary_into(buf, &n);
             }
         }
         DataType::Interval => {
             if let Value::Interval(iv) = val {
-                Ok(Some(iv.to_pg_binary().to_vec()))
+                buf.extend_from_slice(&iv.to_pg_binary());
             } else {
-                Ok(Some(
-                    val.as_interval()?
-                        .ok_or_else(mismatch)?
-                        .to_pg_binary()
-                        .to_vec(),
-                ))
+                let iv = val.as_interval()?.ok_or_else(mismatch)?;
+                buf.extend_from_slice(&iv.to_pg_binary());
             }
         }
         DataType::Time => {
-            let Value::Time(us) = val.cast_to(col_type)? else {
-                return Err(mismatch());
-            };
-            Ok(Some(us.to_be_bytes().to_vec()))
+            if let Value::Time(us) = val {
+                buf.put_i64(*us);
+            } else {
+                let Value::Time(us) = val.cast_to(col_type)? else {
+                    return Err(mismatch());
+                };
+                buf.put_i64(us);
+            }
         }
         DataType::Timetz => {
-            let Value::Timetz(t) = val.cast_to(col_type)? else {
-                return Err(mismatch());
-            };
-            Ok(Some(t.to_pg_binary().to_vec()))
+            if let Value::Timetz(t) = val {
+                buf.extend_from_slice(&t.to_pg_binary());
+            } else {
+                let Value::Timetz(t) = val.cast_to(col_type)? else {
+                    return Err(mismatch());
+                };
+                buf.extend_from_slice(&t.to_pg_binary());
+            }
         }
         DataType::Bytea => {
             if let Value::Bytea(b) = val {
-                Ok(Some(b.clone()))
+                buf.extend_from_slice(b);
             } else {
-                Ok(Some(val.to_pg_text().into_bytes()))
+                write_pg_text_into(buf, val);
             }
         }
         DataType::Uuid => {
             if let Value::Uuid(u) = val {
-                Ok(Some(u.as_bytes().to_vec()))
+                buf.extend_from_slice(u.as_bytes());
             } else {
                 let u = Uuid::parse_str(&val.to_pg_text()).map_err(|_| mismatch())?;
-                Ok(Some(u.as_bytes().to_vec()))
+                buf.extend_from_slice(u.as_bytes());
             }
         }
         DataType::Inet | DataType::Cidr => {
-            let Value::Inet(net) = val.cast_to(col_type)? else {
-                return Err(mismatch());
-            };
-            Ok(Some(net.to_pg_binary()))
+            if let Value::Inet(net) = val {
+                let net = if matches!(col_type, DataType::Inet) {
+                    net.as_inet()
+                } else {
+                    net.as_cidr()
+                };
+                write_inet_binary_into(buf, net);
+            } else {
+                let Value::Inet(net) = val.cast_to(col_type)? else {
+                    return Err(mismatch());
+                };
+                write_inet_binary_into(buf, net);
+            }
         }
         DataType::Date => {
             let d = if let Value::Date(d) = val {
@@ -361,83 +931,74 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> SqlResult<
                 };
                 d
             };
-            Ok(Some(pg_days(d).to_be_bytes().to_vec()))
+            buf.put_i32(pg_days(d));
         }
         DataType::Timestamp | DataType::Timestamptz => {
             let us = val.as_timestamp_us().ok_or_else(mismatch)?;
-            let us = pg_micros(us);
-            Ok(Some(us.to_be_bytes().to_vec()))
+            buf.put_i64(pg_micros(us));
         }
         DataType::Jsonb => {
-            let s = val.to_pg_text();
-            let mut out = Vec::with_capacity(1 + s.len());
-            out.push(1u8);
-            out.extend_from_slice(s.as_bytes());
-            Ok(Some(out))
+            buf.put_u8(1u8);
+            write_pg_text_into(buf, val);
         }
         DataType::Array(inner) => {
             let Value::Array(items) = val else {
                 return Err(mismatch());
             };
-            Ok(Some(encode_pg_binary_array(items, inner)?))
+            write_pg_binary_array_into(buf, items, inner)?;
         }
         DataType::TsVector => {
             let Value::TsVector(v) = val.cast_to(col_type)? else {
                 return Err(mismatch());
             };
-            Ok(Some(v.encode_wire()))
+            buf.extend_from_slice(&v.encode_wire());
         }
         DataType::TsQuery => {
             let Value::TsQuery(q) = val.cast_to(col_type)? else {
                 return Err(mismatch());
             };
-            Ok(Some(q.encode_wire()))
+            buf.extend_from_slice(&q.encode_wire());
         }
         DataType::Spatial(_) => {
             let Value::Spatial(s) = val.cast_to(col_type)? else {
                 return Err(mismatch());
             };
-            Ok(Some(s.to_ewkb()))
+            buf.extend_from_slice(&s.to_ewkb());
         }
         DataType::Composite(ty) => {
             if let Value::Row(row) = val {
-                Ok(Some(encode_pg_binary_composite(row, ty)?))
+                write_pg_binary_composite_into(buf, row, ty)?;
             } else {
                 let Value::Row(row) = val.cast_to(col_type)? else {
                     return Err(mismatch());
                 };
-                Ok(Some(encode_pg_binary_composite(&row, ty)?))
+                write_pg_binary_composite_into(buf, &row, ty)?;
             }
         }
         DataType::Text | DataType::Shown(_) | DataType::Vector(_) => {
-            Ok(Some(val.to_pg_text().into_bytes()))
+            write_pg_text_into(buf, val);
         }
     }
+    Ok(())
 }
 
 /// PostgreSQL binary format for composite / record values (`record_send`).
-fn encode_pg_binary_composite(row: &Row, ty: &RowType) -> SqlResult<Vec<u8>> {
+fn write_pg_binary_composite_into(buf: &mut BytesMut, row: &Row, ty: &RowType) -> SqlResult<()> {
     let fields = match ty.is_record() {
         true => row.row_type().fields(),
         false => ty.fields(),
     };
     let values = row.values();
-    let mut out = Vec::with_capacity(4 + values.len() * 12);
-    out.extend_from_slice(&(values.len() as i32).to_be_bytes());
+    buf.reserve(4 + values.len() * 12);
+    buf.put_i32(values.len() as i32);
     for (i, v) in values.iter().enumerate() {
         let field_ty = fields
             .get(i)
             .map_or_else(|| v.data_type(), |f| f.data_type.clone());
-        out.extend_from_slice(&field_ty.pg_oid().to_be_bytes());
-        match encode_field(v, &field_ty, 1)? {
-            None => out.extend_from_slice(&(-1i32).to_be_bytes()),
-            Some(bytes) => {
-                out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
-                out.extend_from_slice(&bytes);
-            }
-        }
+        buf.put_i32(field_ty.pg_oid());
+        write_field_into(buf, v, &field_ty, 1, None)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The opposite (`record_recv`).
@@ -609,44 +1170,82 @@ fn decode_pg_binary_array(bytes: &[u8], inner: &DataType) -> SqlResult<Value> {
     Ok(Value::Array(items))
 }
 
-/// Fails unless every row of a multi-dimensional array has the same length.
-fn encode_pg_binary_array(items: &[Value], inner: &DataType) -> SqlResult<Vec<u8>> {
-    let dims = array_dimensions(items).ok_or_else(uneven_array)?;
-    let mut elements: Vec<&Value> = if dims.is_empty() {
-        Vec::new()
-    } else {
-        items.iter().collect()
-    };
-    for _ in 1..dims.len() {
-        elements = (elements.into_iter())
-            .flat_map(|v| {
-                if let Value::Array(row) = v {
-                    row.as_slice()
-                } else {
-                    std::slice::from_ref(v)
-                }
-            })
-            .collect();
+fn array_has_null(items: &[Value], depth: usize) -> bool {
+    if depth <= 1 {
+        return items.iter().any(Value::is_null);
     }
-    let mut out = Vec::with_capacity(20 + elements.len() * 8);
-    let mut put = |n: i32| out.extend_from_slice(&n.to_be_bytes());
-    put(dims.len() as i32);
-    put(i32::from(elements.iter().any(|v| v.is_null())));
-    put(inner.pg_oid());
-    for len in dims {
-        put(len as i32);
-        put(1); // lower bound
+    items.iter().any(|v| {
+        if let Value::Array(row) = v {
+            array_has_null(row, depth - 1)
+        } else {
+            v.is_null()
+        }
+    })
+}
+
+fn write_array_binary_elements(
+    buf: &mut BytesMut,
+    items: &[Value],
+    depth: usize,
+    inner: &DataType,
+) -> SqlResult<()> {
+    if depth <= 1 {
+        for it in items {
+            write_field_into(buf, it, inner, 1, None)?;
+        }
+        return Ok(());
     }
-    for it in elements {
-        match encode_field(it, inner, 1)? {
-            None => out.extend_from_slice(&(-1i32).to_be_bytes()),
-            Some(eb) => {
-                out.extend_from_slice(&(eb.len() as i32).to_be_bytes());
-                out.extend_from_slice(&eb);
-            }
+    for v in items {
+        if let Value::Array(row) = v {
+            write_array_binary_elements(buf, row, depth - 1, inner)?;
+        } else {
+            write_field_into(buf, v, inner, 1, None)?;
         }
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Fails unless every row of a multi-dimensional array has the same length.
+fn write_pg_binary_array_into(
+    buf: &mut BytesMut,
+    items: &[Value],
+    inner: &DataType,
+) -> SqlResult<()> {
+    // Fast zero-alloc path for 0D/1D arrays (no nested sub-arrays).
+    if !items.iter().any(|v| matches!(v, Value::Array(_))) {
+        if items.is_empty() {
+            buf.reserve(12);
+            buf.put_i32(0);
+            buf.put_i32(0);
+            buf.put_i32(inner.pg_oid());
+            return Ok(());
+        }
+        buf.reserve(20 + items.len() * 8);
+        buf.put_i32(1);
+        buf.put_i32(i32::from(items.iter().any(Value::is_null)));
+        buf.put_i32(inner.pg_oid());
+        buf.put_i32(items.len() as i32);
+        buf.put_i32(1); // lower bound
+        for it in items {
+            write_field_into(buf, it, inner, 1, None)?;
+        }
+        return Ok(());
+    }
+
+    let dims = array_dimensions(items).ok_or_else(uneven_array)?;
+    let has_nulls = !dims.is_empty() && array_has_null(items, dims.len());
+    buf.reserve(12 + dims.len() * 8);
+    buf.put_i32(dims.len() as i32);
+    buf.put_i32(i32::from(has_nulls));
+    buf.put_i32(inner.pg_oid());
+    for &len in &dims {
+        buf.put_i32(len as i32);
+        buf.put_i32(1); // lower bound
+    }
+    if !dims.is_empty() {
+        write_array_binary_elements(buf, items, dims.len(), inner)?;
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -811,12 +1410,16 @@ pub fn write_single_col_data_row(
             buf.extend_from_slice(s);
         }
         _ => {
-            let cols = [ColumnInfo {
-                name: String::new(),
-                data_type: dt.clone(),
-                own_oid: None,
-            }];
-            write_data_row(buf, std::slice::from_ref(val), &cols, &[fmt])?;
+            let start = buf.len();
+            buf.put_u8(b'D');
+            buf.put_i32(0); // length placeholder
+            buf.put_i16(1);
+            if let Err(e) = write_field_into(buf, val, dt, fmt, None) {
+                buf.truncate(start);
+                return Err(e);
+            }
+            let len = (buf.len() - start - 1) as u32;
+            buf[start + 1..start + 5].copy_from_slice(&len.to_be_bytes());
         }
     }
     Ok(())
@@ -848,7 +1451,6 @@ fn format_i64_stack(n: i64, buf: &mut [u8; 24]) -> &[u8] {
 }
 
 /// Leaves `buf` as it was if a value cannot be encoded as the described column type.
-#[allow(clippy::wildcard_enum_match_arm)] // Fast-path specialization; all other cases delegate to `encode_field`.
 pub fn write_data_row(
     buf: &mut BytesMut,
     row: &[Value],
@@ -867,60 +1469,12 @@ pub fn write_data_row(
         } else {
             *formats.get(i).unwrap_or(&0)
         };
-        let dt = cols.get(i).map(|c| &c.data_type).unwrap_or(&DataType::Text);
-        let own_oid = cols.get(i).and_then(|c| c.own_oid);
-        match (val, dt, fmt) {
-            (Value::Null, _, _) => buf.put_i32(-1),
-            (Value::Int64(n), DataType::Int4, 1) => {
-                let Ok(v) = i32::try_from(*n) else {
-                    buf.truncate(start);
-                    return Err(SqlError::out_of_range("integer"));
-                };
-                buf.put_i32(4);
-                buf.put_i32(v);
-            }
-            (Value::Int64(n), DataType::Int8, 1) => {
-                buf.put_i32(8);
-                buf.put_i64(*n);
-            }
-            (Value::Int64(n), _, 0) => {
-                let mut tmp = [0u8; 24];
-                let s = format_i64_stack(*n, &mut tmp);
-                buf.put_i32(s.len() as i32);
-                buf.extend_from_slice(s);
-            }
-            (Value::Text(s), DataType::Text, _) | (Value::Text(s), _, 0) => {
-                let b = s.as_bytes();
-                buf.put_i32(b.len() as i32);
-                buf.extend_from_slice(b);
-            }
-            (Value::Array(items), _, 0) if own_oid.is_some_and(is_vector_oid) => {
-                let text = vector_text(items);
-                buf.put_i32(text.len() as i32);
-                buf.extend_from_slice(text.as_bytes());
-            }
-            _ => match encode_field(val, dt, fmt) {
-                Ok(None) => buf.put_i32(-1),
-                Ok(Some(mut bytes)) => {
-                    let array = own_oid.filter(|_| fmt == 1);
-                    if array.is_some_and(is_vector_oid)
-                        && let Some(first) = bytes.get_mut(16..20)
-                    {
-                        first.fill(0); // lower bound
-                    }
-                    if let Some(item) = array.and_then(|oid| own_item_oid(oid.into()))
-                        && let Some(oid) = bytes.get_mut(8..12)
-                    {
-                        oid.copy_from_slice(&(item as i32).to_be_bytes());
-                    }
-                    buf.put_i32(bytes.len() as i32);
-                    buf.extend_from_slice(&bytes);
-                }
-                Err(e) => {
-                    buf.truncate(start);
-                    return Err(e);
-                }
-            },
+        let col = cols.get(i);
+        let dt = col.map(|c| &c.data_type).unwrap_or(&DataType::Text);
+        let own_oid = col.and_then(|c| c.own_oid);
+        if let Err(e) = write_field_into(buf, val, dt, fmt, own_oid) {
+            buf.truncate(start);
+            return Err(e);
         }
     }
     let len = (buf.len() - start - 1) as u32;
@@ -1294,5 +1848,251 @@ mod tests {
         expected.extend_from_slice(&25i32.to_be_bytes());
         expected.extend_from_slice(&(-1i32).to_be_bytes());
         assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn direct_data_row_encoding_matches_text_and_binary_formats_and_truncates_on_error() {
+        let cases: Vec<(Value, DataType)> = vec![
+            (Value::Null, DataType::Int4),
+            (Value::Bool(true), DataType::Bool),
+            (Value::Bool(false), DataType::Bool),
+            (Value::Int64(-32_768), DataType::Int2),
+            (Value::Int64(42), DataType::Int4),
+            (Value::Int64(i64::MIN), DataType::Int8),
+            (Value::Int64(12345), DataType::Oid),
+            (Value::Float64(1.5), DataType::Float4),
+            (Value::Float64(1e-6), DataType::Float4),
+            (Value::Float64(1e10), DataType::Float4),
+            (Value::Float64(f64::NAN), DataType::Float4),
+            (Value::Float64(f64::INFINITY), DataType::Float8),
+            (Value::Float64(f64::NEG_INFINITY), DataType::Float8),
+            (Value::Float64(std::f64::consts::PI), DataType::Float8),
+            (Value::Float64(1e-5), DataType::Float8),
+            (Value::Float64(1e16), DataType::Float8),
+            (
+                Value::Numeric(PgNumeric::parse("-123456.7800").unwrap()),
+                DataType::Numeric,
+            ),
+            (
+                Value::Numeric(PgNumeric::parse("0.000005").unwrap()),
+                DataType::Numeric,
+            ),
+            (
+                Value::Numeric(PgNumeric::zero_with_scale(2)),
+                DataType::Numeric,
+            ),
+            (Value::Numeric(PgNumeric::nan()), DataType::Numeric),
+            (Value::Numeric(PgNumeric::pos_inf()), DataType::Numeric),
+            (Value::Numeric(PgNumeric::neg_inf()), DataType::Numeric),
+            (Value::Date(19_723), DataType::Date),
+            (Value::Date(-719_528), DataType::Date), // BC date
+            (Value::Date(i32::MAX), DataType::Date),
+            (Value::Date(i32::MIN), DataType::Date),
+            (Value::Time(45_296_789_000), DataType::Time),
+            (Value::Time(86_400_000_000), DataType::Time),
+            (
+                Value::Timetz(PgTimeTz {
+                    micros: 3_600_000_000,
+                    offset: -12_630,
+                }),
+                DataType::Timetz,
+            ),
+            (
+                Value::Timestamp(1_700_000_000_123_456),
+                DataType::Timestamptz,
+            ),
+            (Value::Timestamp(1_700_000_000_123_456), DataType::Timestamp),
+            (Value::LocalTimestamp(i64::MAX), DataType::Timestamp),
+            (Value::LocalTimestamp(i64::MIN), DataType::Timestamptz),
+            (
+                Value::Interval(PgInterval {
+                    months: 14,
+                    days: 3,
+                    micros: 5_000_000,
+                }),
+                DataType::Interval,
+            ),
+            (
+                Value::Bytea(vec![0x00, 0xde, 0xad, 0xbe, 0xef]),
+                DataType::Bytea,
+            ),
+            (
+                Value::Uuid(Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap()),
+                DataType::Uuid,
+            ),
+            (
+                Value::Inet(PgInet::parse_inet("192.168.1.5/24").unwrap()),
+                DataType::Inet,
+            ),
+            (
+                Value::Inet(PgInet::parse_inet("192.168.1.5").unwrap()),
+                DataType::Inet,
+            ),
+            (
+                Value::Inet(PgInet::parse_cidr("192.168.1.0/24").unwrap()),
+                DataType::Cidr,
+            ),
+            (
+                Value::Inet(PgInet::parse_inet("::1").unwrap()),
+                DataType::Inet,
+            ),
+            (
+                Value::Jsonb(serde_json::json!({"b": 1, "a": [true, null]})),
+                DataType::Jsonb,
+            ),
+            (Value::Vector(vec![1.0, -2.5, 0.0]), DataType::Vector(3)),
+            (
+                Value::Array(vec![
+                    Value::Text("plain".into()),
+                    Value::Text("a,b".into()),
+                    Value::Text("NULL".into()),
+                    Value::Text(r#"q"u\o"#.into()),
+                    Value::Text(String::new()),
+                    Value::Null,
+                ]),
+                DataType::Array(Box::new(DataType::Text)),
+            ),
+            (
+                Value::Array(vec![
+                    Value::Array(vec![Value::Int64(1), Value::Null]),
+                    Value::Array(vec![Value::Int64(3), Value::Int64(4)]),
+                ]),
+                DataType::Array(Box::new(DataType::Int4)),
+            ),
+            (
+                Value::Array(vec![Value::Array(vec![Value::Float64(1e10)])]),
+                DataType::Array(Box::new(DataType::Float4)),
+            ),
+            (
+                Value::Array(vec![Value::Array(vec![Value::Timestamp(
+                    1_700_000_000_000_000,
+                )])]),
+                DataType::Array(Box::new(DataType::Timestamp)),
+            ),
+        ];
+
+        for (val, dt) in &cases {
+            // Text format must be byte-for-byte identical to Value::to_column_text.
+            let mut text_buf = BytesMut::new();
+            write_field_into(&mut text_buf, val, dt, 0, None).unwrap();
+            if val.is_null() {
+                assert_eq!(&text_buf[..], &(-1i32).to_be_bytes());
+            } else {
+                let expected_text = val.to_column_text(dt);
+                assert_eq!(
+                    &text_buf[..4],
+                    &(expected_text.len() as i32).to_be_bytes(),
+                    "text len mismatch for {val:?} as {dt:?}"
+                );
+                assert_eq!(
+                    std::str::from_utf8(&text_buf[4..]).unwrap(),
+                    expected_text,
+                    "text mismatch for {val:?} as {dt:?}"
+                );
+            }
+
+            // Binary format via write_data_row must match encode_field and round-trip cleanly.
+            let cols = [ColumnInfo {
+                name: "c".into(),
+                data_type: dt.clone(),
+                own_oid: None,
+            }];
+            let mut row_buf = BytesMut::new();
+            write_data_row(&mut row_buf, std::slice::from_ref(val), &cols, &[1]).unwrap();
+            assert_eq!(row_buf[0], b'D');
+            let msg_len = i32::from_be_bytes(row_buf[1..5].try_into().unwrap()) as usize;
+            assert_eq!(msg_len + 1, row_buf.len());
+            assert_eq!(i16::from_be_bytes(row_buf[5..7].try_into().unwrap()), 1);
+            let encoded = encode_field(val, dt, 1).unwrap();
+            match encoded {
+                None => assert_eq!(&row_buf[7..], &(-1i32).to_be_bytes()),
+                Some(expected) => {
+                    assert_eq!(&row_buf[7..11], &(expected.len() as i32).to_be_bytes());
+                    assert_eq!(
+                        &row_buf[11..],
+                        expected.as_slice(),
+                        "binary mismatch for {dt:?}"
+                    );
+                }
+            }
+        }
+
+        // Verify error cleanly restores buf to its exact pre-call contents.
+        let mut buf = BytesMut::from(&b"sentinel"[..]);
+        let cols = [
+            ColumnInfo {
+                name: "ok".into(),
+                data_type: DataType::Text,
+                own_oid: None,
+            },
+            ColumnInfo {
+                name: "bad".into(),
+                data_type: DataType::Int4,
+                own_oid: None,
+            },
+        ];
+        let err = write_data_row(
+            &mut buf,
+            &[Value::Text("written-first".into()), Value::Int64(i64::MAX)],
+            &cols,
+            &[1, 1],
+        )
+        .unwrap_err();
+        assert_eq!(err.sqlstate(), "22003");
+        assert_eq!(&buf[..], b"sentinel");
+
+        // Also verify nested error in a binary array restores buf cleanly.
+        let bad_array = Value::Array(vec![Value::Int64(1), Value::Int64(i64::MAX)]);
+        let err = write_field_into(
+            &mut buf,
+            &bad_array,
+            &DataType::Array(Box::new(DataType::Int4)),
+            1,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.sqlstate(), "22003");
+        assert_eq!(&buf[..], b"sentinel");
+
+        // Verify int2vector / oidvector and varchar[] own_oid encoding in text & binary formats.
+        let vec_val = Value::Array(vec![Value::Int64(1), Value::Int64(2), Value::Int64(3)]);
+        let mut vec_text = BytesMut::new();
+        write_field_into(
+            &mut vec_text,
+            &vec_val,
+            &DataType::Array(Box::new(DataType::Int2)),
+            0,
+            Some(ShownType::INT2VECTOR.oid),
+        )
+        .unwrap();
+        assert_eq!(&vec_text[..4], &5i32.to_be_bytes());
+        assert_eq!(&vec_text[4..], b"1 2 3");
+
+        let mut vec_bin = BytesMut::new();
+        write_field_into(
+            &mut vec_bin,
+            &vec_val,
+            &DataType::Array(Box::new(DataType::Int2)),
+            1,
+            Some(ShownType::INT2VECTOR.oid),
+        )
+        .unwrap();
+        // Header after 4-byte field len: ndim=1, flags=0, oid=21, len=3, lbound=0 (0-based!).
+        assert_eq!(&vec_bin[4..8], &1i32.to_be_bytes());
+        assert_eq!(&vec_bin[12..16], &21i32.to_be_bytes());
+        assert_eq!(&vec_bin[16..20], &3i32.to_be_bytes());
+        assert_eq!(&vec_bin[20..24], &0i32.to_be_bytes());
+
+        // varchar[] (OID 1015) patches element OID to 1043 (varchar).
+        let mut vc_bin = BytesMut::new();
+        write_field_into(
+            &mut vc_bin,
+            &Value::Array(vec![Value::Text("hi".into())]),
+            &DataType::Array(Box::new(DataType::Text)),
+            1,
+            Some(1015),
+        )
+        .unwrap();
+        assert_eq!(&vc_bin[12..16], &1043i32.to_be_bytes());
     }
 }

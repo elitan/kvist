@@ -49,6 +49,27 @@ const BRANCH_DELETED: &str = "this branch was deleted";
 const CREDENTIALS_ROTATED: &str = "branch password was rotated";
 const LISTENER_STOPPED: &str = "terminating connection: branch listener stopped";
 const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
+/// Initial capacity for per-connection wire buffers.
+const WIRE_BUF_INIT_CAP: usize = 16 * 1024;
+/// Shrink an empty per-connection wire buffer back to [`WIRE_BUF_INIT_CAP`] once it exceeds this.
+const WIRE_BUF_MAX_IDLE_CAP: usize = 64 * 1024;
+/// Shrink empty reusable per-connection `Vec`s / maps once their capacity exceeds this.
+const PORTAL_VEC_MAX_IDLE_CAP: usize = 64;
+
+#[inline]
+fn shrink_bytes_buf(buf: &mut BytesMut) {
+    if buf.is_empty() && buf.capacity() > WIRE_BUF_MAX_IDLE_CAP {
+        *buf = BytesMut::with_capacity(WIRE_BUF_INIT_CAP);
+    }
+}
+
+#[inline]
+fn shrink_read_bytes_buf(buf: &mut BytesMut, oversized: &mut bool) {
+    if buf.is_empty() && (*oversized || buf.capacity() > WIRE_BUF_MAX_IDLE_CAP) {
+        *buf = BytesMut::with_capacity(WIRE_BUF_INIT_CAP);
+        *oversized = false;
+    }
+}
 /// Maximum concurrent client connections per `PgWireServer` instance (prevents task/FD exhaustion).
 pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 /// How much either side of a connection within the process can send before the other one reads it.
@@ -1351,6 +1372,27 @@ impl Portal {
         }
     }
 
+    /// Release bound parameter values and shrink backing storage if oversized.
+    fn clear_params(&mut self) {
+        self.params.clear();
+        self.param_count = 0;
+        self.fast_i64_valid = false;
+        if self.params.capacity() > PORTAL_VEC_MAX_IDLE_CAP {
+            self.params = Vec::new();
+        }
+    }
+
+    /// Mark the portal dropped and release any oversized reusable scratch buffers.
+    fn drop_run(&mut self) {
+        self.run = Run::Dropped;
+        self.told = None;
+        self.clear_params();
+        self.result_formats.clear();
+        if self.result_formats.capacity() > PORTAL_VEC_MAX_IDLE_CAP {
+            self.result_formats = Vec::new();
+        }
+    }
+
     /// Send the next `max` rows, or all if it is 0. Returns how many there were. A result with a
     /// `rest` can be stopped as long as the statement is `running`.
     async fn write_rows(
@@ -1696,6 +1738,7 @@ async fn next_pg_frame(
     stream: &mut (impl AsyncRead + Unpin),
     read_buf: &mut BytesMut,
     read_pos: &mut usize,
+    read_buf_oversized: &mut bool,
     max_len: usize,
 ) -> std::io::Result<Option<(u8, usize, usize)>> {
     loop {
@@ -1723,18 +1766,31 @@ async fn next_pg_frame(
                 return Ok(Some((msg_type, body_start, body_end)));
             }
             if *read_pos > 0 {
+                if read_buf.capacity() > WIRE_BUF_MAX_IDLE_CAP {
+                    *read_buf_oversized = true;
+                }
                 read_buf.advance(*read_pos);
                 *read_pos = 0;
             }
             read_buf.reserve(total - read_buf.len());
+            if read_buf.capacity() > WIRE_BUF_MAX_IDLE_CAP {
+                *read_buf_oversized = true;
+            }
         } else if *read_pos == read_buf.len() {
             read_buf.clear();
             *read_pos = 0;
+            shrink_read_bytes_buf(read_buf, read_buf_oversized);
         } else if *read_pos > 0 {
+            if read_buf.capacity() > WIRE_BUF_MAX_IDLE_CAP {
+                *read_buf_oversized = true;
+            }
             read_buf.advance(*read_pos);
             *read_pos = 0;
         }
         let n = stream.read_buf(read_buf).await?;
+        if read_buf.capacity() > WIRE_BUF_MAX_IDLE_CAP {
+            *read_buf_oversized = true;
+        }
         if n == 0 {
             return Ok(None);
         }
@@ -1747,7 +1803,16 @@ async fn read_pg_message(
     read_buf: &mut BytesMut,
 ) -> std::io::Result<Option<(u8, BytesMut)>> {
     let mut pos = 0usize;
-    match next_pg_frame(stream, read_buf, &mut pos, MAX_SASL_MESSAGE_LEN).await? {
+    let mut oversized = false;
+    match next_pg_frame(
+        stream,
+        read_buf,
+        &mut pos,
+        &mut oversized,
+        MAX_SASL_MESSAGE_LEN,
+    )
+    .await?
+    {
         Some((t, start, end)) => {
             let mut frame = read_buf.split_to(end);
             let _ = frame.split_to(start);
@@ -1937,6 +2002,7 @@ impl Drop for AbortOnDrop {
 }
 
 /// Why a connection stops, or, for `Sql`, why a message was not handled.
+#[derive(Debug)]
 enum Stop {
     Sql(SqlError),
     Closed,
@@ -2028,6 +2094,8 @@ struct Link {
     read_buf: BytesMut,
     /// Everything in `read_buf` before this was handled.
     read_pos: usize,
+    /// True once `read_buf` grew past `WIRE_BUF_MAX_IDLE_CAP` (tracks hidden capacity after `advance`).
+    read_buf_oversized: bool,
     /// Whole messages that were not sent yet.
     out: BytesMut,
     revocation: Revocation,
@@ -2075,6 +2143,7 @@ impl Link {
                 &mut self.stream,
                 &mut self.read_buf,
                 &mut self.read_pos,
+                &mut self.read_buf_oversized,
                 MAX_MESSAGE_LEN,
             ) => res,
         };
@@ -2083,8 +2152,12 @@ impl Link {
 
     /// The next message, which has arrived already.
     async fn read_buffered_frame(&mut self) -> Result<(u8, Range<usize>), Stop> {
-        let (buf, pos) = (&mut self.read_buf, &mut self.read_pos);
-        checked_frame(next_pg_frame(&mut self.stream, buf, pos, MAX_MESSAGE_LEN).await)
+        let (buf, pos, oversized) = (
+            &mut self.read_buf,
+            &mut self.read_pos,
+            &mut self.read_buf_oversized,
+        );
+        checked_frame(next_pg_frame(&mut self.stream, buf, pos, oversized, MAX_MESSAGE_LEN).await)
     }
 
     /// Does Sync follow, see `sync_follows`? Waits until that is known. The client cannot expect an
@@ -2101,13 +2174,17 @@ impl Link {
                 }
                 read = self.stream.read_buf(&mut self.read_buf) => read?,
             };
+            if self.read_buf.capacity() > WIRE_BUF_MAX_IDLE_CAP {
+                self.read_buf_oversized = true;
+            }
             if read == 0 {
                 return Err(Stop::Closed);
             }
         }
     }
 
-    async fn flush(&mut self) -> Result<(), Stop> {
+    /// Flush `self.out` to the client without shrinking capacity (for mid-stream batches).
+    async fn flush_chunk(&mut self) -> Result<(), Stop> {
         if self.out.is_empty() {
             return Ok(());
         }
@@ -2126,6 +2203,22 @@ impl Link {
         Ok(())
     }
 
+    async fn flush(&mut self) -> Result<(), Stop> {
+        self.flush_chunk().await?;
+        shrink_bytes_buf(&mut self.out);
+        Ok(())
+    }
+
+    /// Reclaim oversized read/write wire buffers once all buffered bytes have been consumed.
+    fn shrink_idle_buffers(&mut self) {
+        shrink_bytes_buf(&mut self.out);
+        if self.read_pos == self.read_buf.len() {
+            self.read_buf.clear();
+            self.read_pos = 0;
+            shrink_read_bytes_buf(&mut self.read_buf, &mut self.read_buf_oversized);
+        }
+    }
+
     async fn write_rows(
         &mut self,
         rows: impl Iterator<Item = Vec<Value>>,
@@ -2135,7 +2228,7 @@ impl Link {
         for row in rows {
             write_data_row(&mut self.out, &row, cols, formats)?;
             if self.out.len() > MAX_BUFFERED_ANSWERS {
-                self.flush().await?;
+                self.flush_chunk().await?;
             }
         }
         Ok(())
@@ -2151,7 +2244,7 @@ impl Link {
         stream: &mut RowStream,
         sent: usize,
     ) -> Result<Vec<Vec<Value>>, Stop> {
-        self.flush().await?;
+        self.flush_chunk().await?;
         self.tracker.has_sent(sent as u64);
         // All messages are complete here, so this may also ask whether the client is still there.
         running.map_or(Ok(()), ClientWait::check)?;
@@ -2573,11 +2666,13 @@ async fn handle_connection(
     let settled = Instant::now() + NEW_CLIENT_GRACE;
     let stream = ClientStream::new(stream);
     session.interrupt().watch_client(stream.watch());
+    let read_buf_oversized = read_buf.capacity() > WIRE_BUF_MAX_IDLE_CAP;
     let mut conn = Connection {
         link: Link {
             stream,
             read_buf,
             read_pos: 0,
+            read_buf_oversized,
             out,
             revocation,
             tracker,
@@ -2774,9 +2869,15 @@ impl Connection {
     /// Portals do not outlive their transaction.
     fn drop_portals(&mut self) {
         self.savepoints.clear();
+        if self.savepoints.capacity() > PORTAL_VEC_MAX_IDLE_CAP {
+            self.savepoints = Vec::new();
+        }
         self.portals.clear();
+        if self.portals.capacity() > PORTAL_VEC_MAX_IDLE_CAP {
+            self.portals = HashMap::new();
+        }
         if let Some(portal) = &mut self.unnamed_portal {
-            portal.run = Run::Dropped;
+            portal.drop_run();
         }
     }
 
@@ -2803,6 +2904,7 @@ impl Connection {
         (self.reported).write_changes(&self.session, &mut self.link.out);
         write_ready_for_query(&mut self.link.out, status);
         self.link.flush().await?;
+        self.link.shrink_idle_buffers();
         self.link.idle_from = (status == b'I').then(|| self.settled.max(Instant::now()));
         self.idle_deadline = match status {
             b'I' => None,
@@ -2884,7 +2986,7 @@ impl Connection {
             stmts.push(Statement::Empty);
         }
         if let Some(portal) = &mut self.unnamed_portal {
-            portal.run = Run::Dropped;
+            portal.drop_run();
         }
         // Several statements are one transaction.
         let several = stmts.len() > 1;
@@ -2964,7 +3066,7 @@ impl Connection {
         if let Some(portal) = &mut self.unnamed_portal
             && portal.number > count
         {
-            portal.run = Run::Dropped;
+            portal.drop_run();
         }
     }
 
@@ -3311,11 +3413,13 @@ impl Connection {
                 .await?
         {
             portal.run = Run::Done(matches!(plan, FastPlan::PkSelect(_)).then_some("SELECT 0"));
+            portal.clear_params();
             self.check_can_report()?;
             return Ok(done);
         }
         if is_copy(&ps.stmt) {
             portal.run = Run::Done(None);
+            portal.clear_params();
             let tag = self.copy(&ps.stmt).await?;
             self.link.write_tag(&tag);
             return Ok(Affected::from_tag(&tag));
@@ -3354,6 +3458,7 @@ impl Connection {
         let done = Affected::from_tag(&tag);
         if !returns_rows(&ps.stmt, &qr.columns) {
             portal.run = Run::Done(tag.is_empty().then_some(""));
+            portal.clear_params();
             self.end_statement(&ps.stmt)?;
             self.link.write_tag(&tag);
             return Ok(done);
@@ -3372,6 +3477,7 @@ impl Connection {
             is_large,
             tag,
         };
+        portal.clear_params();
         let sent = portal
             .write_rows(
                 &mut self.link,
@@ -3430,7 +3536,7 @@ impl Connection {
                 write_copy_data(&mut self.link.out, &line);
                 sent += 1;
                 if self.link.out.len() > MAX_BUFFERED_ANSWERS {
-                    self.link.flush().await?;
+                    self.link.flush_chunk().await?;
                     running.check()?;
                 }
             }
@@ -3646,5 +3752,220 @@ mod tests {
         assert_eq!(sync_follows(b"C\0\0\0\x06X\0S\0\0\0\x04"), Some(false));
         assert_eq!(sync_follows(b"S\0\0\0\x05"), Some(false));
         assert_eq!(sync_follows(&close.repeat(1000)), Some(false));
+    }
+
+    #[tokio::test]
+    async fn oversized_wire_and_portal_buffers_shrink_after_large_query() {
+        let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+        let clock = Arc::new(SystemClock);
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+        let session = Session::new(store, "main");
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let drain = Drain::default();
+        let tracker = Tracker::new(None, &session, 1, "postgres", None);
+        let settled = Instant::now();
+        let mut conn = Connection {
+            link: Link {
+                stream: ClientStream::new(WireStream::Local(server)),
+                read_buf: BytesMut::with_capacity(WIRE_BUF_INIT_CAP),
+                read_pos: 0,
+                read_buf_oversized: false,
+                out: BytesMut::with_capacity(4096),
+                revocation: Revocation {
+                    shutdown: shutdown_rx,
+                    epoch: None,
+                    login_epoch: None,
+                    drain: drain.watch(),
+                    drains: true,
+                },
+                tracker,
+                idle_from: Some(settled),
+            },
+            session,
+            listener: Listener {
+                hub: NotifyHub::default(),
+                pid: 1,
+                channels: HashSet::new(),
+                subscription: None,
+            },
+            prepared: HashMap::new(),
+            last_stmt: None,
+            portals: HashMap::new(),
+            unnamed_portal: None,
+            portal_count: 0,
+            savepoints: Vec::new(),
+            settled,
+            idle_deadline: None,
+            skip_until_sync: false,
+            reported: ReportedSettings::default(),
+        };
+
+        // Send a multi-megabyte extended-protocol Bind payload and echo it back as a 2 MiB row.
+        let big_payload = vec![b'a'; 2 * 1024 * 1024];
+        let mut wire = BytesMut::new();
+        // Parse: "" -> "SELECT $1::text" with 1 param (TEXT OID 25)
+        {
+            let mut p = Vec::new();
+            p.push(0);
+            p.extend_from_slice(b"SELECT $1::text\0");
+            p.extend_from_slice(&1u16.to_be_bytes());
+            p.extend_from_slice(&25i32.to_be_bytes());
+            wire.extend_from_slice(b"P");
+            wire.extend_from_slice(&((4 + p.len()) as i32).to_be_bytes());
+            wire.extend_from_slice(&p);
+        }
+        // Bind: "" -> "" with 1 text param (2 MiB) and 0 result formats
+        {
+            let len = 4 + 1 + 1 + 2 + 2 + 4 + big_payload.len() + 2;
+            wire.extend_from_slice(b"B");
+            wire.extend_from_slice(&(len as i32).to_be_bytes());
+            wire.extend_from_slice(&[0, 0]);
+            wire.extend_from_slice(&0u16.to_be_bytes());
+            wire.extend_from_slice(&1u16.to_be_bytes());
+            wire.extend_from_slice(&(big_payload.len() as i32).to_be_bytes());
+            wire.extend_from_slice(&big_payload);
+            wire.extend_from_slice(&0u16.to_be_bytes());
+        }
+        // Execute: "" max_rows=0
+        wire.extend_from_slice(b"E\0\0\0\x09\0\0\0\0\0");
+        // Sync
+        wire.extend_from_slice(b"S\0\0\0\x04");
+
+        let writer = tokio::spawn(async move {
+            client.write_all(&wire).await.unwrap();
+            let mut received = Vec::new();
+            let mut tmp = [0u8; 64 * 1024];
+            loop {
+                let n = client.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                received.extend_from_slice(&tmp[..n]);
+                if received.ends_with(b"Z\0\0\0\x05I") {
+                    break;
+                }
+            }
+            client.write_all(b"X\0\0\0\x04").await.unwrap();
+            received.len()
+        });
+
+        let (k, body) = conn.link.read_frame().await.unwrap();
+        assert_eq!(k, b'P');
+        conn.parse(body).unwrap();
+
+        let (k, body) = conn.link.read_frame().await.unwrap();
+        assert_eq!(k, b'B');
+        assert!(
+            conn.link.read_buf.capacity() > WIRE_BUF_MAX_IDLE_CAP,
+            "2 MiB Bind should expand read_buf beyond 64 KiB"
+        );
+        conn.bind(body).unwrap();
+        let portal = conn.unnamed_portal.as_mut().unwrap();
+        portal.params.reserve(512);
+        portal.result_formats.reserve(512);
+        conn.savepoints.reserve(512);
+
+        let (k, body) = conn.link.read_frame().await.unwrap();
+        assert_eq!(k, b'E');
+        conn.execute(body).await.unwrap();
+        assert!(
+            conn.link.out.capacity() > WIRE_BUF_MAX_IDLE_CAP,
+            "2 MiB row should expand out beyond 64 KiB until Sync/ready()"
+        );
+
+        let (k, body) = conn.link.read_frame().await.unwrap();
+        assert_eq!(k, b'S');
+        assert!(body.is_empty());
+        conn.sync().await.unwrap();
+
+        assert!(conn.link.read_buf.is_empty());
+        assert_eq!(conn.link.read_buf.capacity(), WIRE_BUF_INIT_CAP);
+        assert!(!conn.link.read_buf_oversized);
+        assert!(conn.link.out.is_empty());
+        assert_eq!(conn.link.out.capacity(), WIRE_BUF_INIT_CAP);
+        let portal = conn.unnamed_portal.as_ref().unwrap();
+        assert!(portal.params.is_empty());
+        assert!(portal.params.capacity() <= PORTAL_VEC_MAX_IDLE_CAP);
+        assert!(portal.result_formats.is_empty());
+        assert!(portal.result_formats.capacity() <= PORTAL_VEC_MAX_IDLE_CAP);
+        assert!(conn.savepoints.capacity() <= PORTAL_VEC_MAX_IDLE_CAP);
+
+        let (k, _) = conn.link.read_frame().await.unwrap();
+        assert_eq!(k, b'X');
+        let bytes_received = writer.await.unwrap();
+        assert!(bytes_received > 2 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn read_buf_shrinks_even_after_advance_hides_prefix_capacity() {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (tx_frame2, rx_frame2) = tokio::sync::oneshot::channel();
+        let (tx_frame3, rx_frame3) = tokio::sync::oneshot::channel();
+        let payload = vec![b'z'; 256 * 1024];
+        let payload_len = payload.len();
+        let writer = tokio::spawn(async move {
+            rx_frame2.await.unwrap();
+            client.write_all(&b"S\0\0\0\x04"[3..]).await.unwrap();
+            rx_frame3.await.unwrap();
+            client.write_all(b"S\0\0\0\x04").await.unwrap();
+        });
+
+        let mut server = WireStream::Local(server);
+        let mut read_buf = BytesMut::with_capacity(WIRE_BUF_INIT_CAP);
+        // Simulate a single socket read containing a 256 KiB Query + 3 partial bytes of Sync.
+        read_buf.extend_from_slice(b"Q");
+        read_buf.extend_from_slice(&((4 + payload.len() + 1) as i32).to_be_bytes());
+        read_buf.extend_from_slice(&payload);
+        read_buf.extend_from_slice(&[0]);
+        read_buf.extend_from_slice(&b"S\0\0\0\x04"[..3]);
+        let mut read_pos = 0usize;
+        let mut oversized = false;
+
+        let (k, s, e) = next_pg_frame(
+            &mut server,
+            &mut read_buf,
+            &mut read_pos,
+            &mut oversized,
+            MAX_MESSAGE_LEN,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(k, b'Q');
+        assert_eq!(e - s, payload_len + 1);
+        assert!(read_pos < read_buf.len());
+
+        // Reading Frame 2 calls `advance` on the >256 KiB buffer, which hides the prefix from
+        // `read_buf.capacity()` while keeping the backing allocation alive; `oversized` tracks it.
+        tx_frame2.send(()).unwrap();
+        let (k, _, _) = next_pg_frame(
+            &mut server,
+            &mut read_buf,
+            &mut read_pos,
+            &mut oversized,
+            MAX_MESSAGE_LEN,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(k, b'S');
+        assert!(oversized);
+
+        // Once Frame 2 is consumed, the next frame drains `read_buf` and shrinks it back.
+        tx_frame3.send(()).unwrap();
+        let (k, _, _) = next_pg_frame(
+            &mut server,
+            &mut read_buf,
+            &mut read_pos,
+            &mut oversized,
+            MAX_MESSAGE_LEN,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(k, b'S');
+        assert!(!oversized);
+        assert_eq!(read_buf.capacity(), WIRE_BUF_INIT_CAP);
+
+        writer.await.unwrap();
     }
 }
