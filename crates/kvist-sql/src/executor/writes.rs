@@ -314,7 +314,13 @@ impl Session {
             referencing: &self.referencing_tables(),
         };
         cascade(&mut tables, &mut writes.effects, writes.schema, changes)?;
-        check_references(ov, &mut writes.effects, writes.schema, &writes.written)
+        check_references(
+            ov,
+            &mut writes.effects,
+            writes.schema,
+            &writes.written,
+            &self.interrupt,
+        )
     }
 }
 
@@ -329,6 +335,10 @@ struct InBatch<'a, 'v> {
 }
 
 impl Cascade for InBatch<'_, '_> {
+    fn interrupt(&self) -> &Interrupt {
+        &self.session.interrupt
+    }
+
     fn read(&self, f: &mut dyn FnMut(&dyn KvView) -> SqlResult<()>) -> SqlResult<()> {
         f(&*self.ov)
     }

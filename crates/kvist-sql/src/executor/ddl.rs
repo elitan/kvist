@@ -1085,7 +1085,13 @@ impl Session {
         self.with_view(|v| {
             let mut ov = OverlayView::new(v);
             ov.apply_batch(wb);
-            check_references(&ov, effects, &added, rows.iter().map(|(_, r)| r))
+            check_references(
+                &ov,
+                effects,
+                &added,
+                rows.iter().map(|(_, r)| r),
+                &self.interrupt,
+            )
         })
     }
 
@@ -1717,14 +1723,20 @@ impl Session {
         self.with_view(|v| {
             let mut ov = OverlayView::new(v);
             ov.apply_batch(wb);
-            check_references(&ov, effects, schema, rows.iter().map(|(_, r)| r))?;
+            check_references(
+                &ov,
+                effects,
+                schema,
+                rows.iter().map(|(_, r)| r),
+                &self.interrupt,
+            )?;
             for child in list_tables(&ov)? {
                 if child.id != schema.id && child.foreign_keys.iter().any(|f| f.references(schema))
                 {
                     let rows = (ov.kv_scan_prefix(&row_prefix(child.id))?.iter())
                         .map(|(_, raw)| child.decode_row(raw))
                         .collect::<Result<Vec<_>, _>>()?;
-                    check_references(&ov, effects, &child, &rows)?;
+                    check_references(&ov, effects, &child, &rows, &self.interrupt)?;
                     effects.scanned.push(child.id);
                 }
             }

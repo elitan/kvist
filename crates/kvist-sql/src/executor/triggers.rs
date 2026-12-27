@@ -861,7 +861,13 @@ impl Session {
         let mut tables = OneByOne { session: self };
         cascade(&mut tables, &mut writes.effects, writes.schema, changes)?;
         let base = self.base_view()?;
-        check_references(&base, &mut writes.effects, writes.schema, &writes.written)
+        check_references(
+            &base,
+            &mut writes.effects,
+            writes.schema,
+            &writes.written,
+            &self.interrupt,
+        )
     }
 
     /// The end of a statement whose rows may have fired triggers: foreign keys, and what is not
@@ -886,6 +892,10 @@ struct OneByOne<'a> {
 }
 
 impl Cascade for OneByOne<'_> {
+    fn interrupt(&self) -> &Interrupt {
+        &self.session.interrupt
+    }
+
     fn read(&self, f: &mut dyn FnMut(&dyn KvView) -> SqlResult<()>) -> SqlResult<()> {
         f(&self.session.base_view()?)
     }
@@ -903,7 +913,7 @@ impl Cascade for OneByOne<'_> {
         child: &Arc<TableSchema>,
         columns: &[usize],
         rows: Vec<ChildRow>,
-        _: &mut Effects,
+        effects: &mut Effects,
     ) -> SqlResult<Vec<(Vec<u8>, ParentChange)>> {
         let session = &mut *self.session;
         let is_delete = rows.first().is_some_and(|r| r.new.is_none());
@@ -929,6 +939,8 @@ impl Cascade for OneByOne<'_> {
         })?;
         let changes = writes.all_changes.take().unwrap_or_default();
         session.enqueue(&triggers, events.into(), writes.fired.take(), true);
+        // What it wrote is not in these effects.
+        effects.old_keys = OddKeys::default();
         Ok(changes)
     }
 }

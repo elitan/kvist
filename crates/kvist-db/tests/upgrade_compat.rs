@@ -2230,3 +2230,90 @@ fn deferred_and_other_new_keys_find_old_values() {
         wrong.join("\n")
     );
 }
+
+/// Statements do the same with rows of the first version as with new ones, also if they come upon
+/// rows that they have changed themselves.
+#[test]
+fn random_writes_do_the_same_with_old_rows() {
+    let tables = |n: &str, w: &str| {
+        format!(
+            "CREATE TABLE par (id INT PRIMARY KEY, g INT, n {n} UNIQUE, w {w}, UNIQUE (g, w));
+             CREATE TABLE pair (n {n}, w {w}, id INT, PRIMARY KEY (w, n));
+             CREATE TABLE child (id INT PRIMARY KEY, g INT, w {w}, n {n}
+                 REFERENCES par (n) ON DELETE SET NULL ON UPDATE CASCADE,
+                 FOREIGN KEY (g, w) REFERENCES par (g, w) ON DELETE CASCADE ON UPDATE CASCADE);
+             INSERT INTO par SELECT i, i % 3, i * 0.5, (i || ' hours')::{w} FROM generate_series(1, 90) i;
+             INSERT INTO pair SELECT i * 0.5, ((i % 9) || ' hours')::{w}, i FROM generate_series(1, 90) i;
+             INSERT INTO child SELECT i, i % 3, (i || ' hours')::{w}, i * 0.5
+                 FROM generate_series(1, 90) i"
+        )
+    };
+    for seed in 0..12 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [old, new] = [0, 1].map(|i| KvistDb::open(dirs[i].path()).unwrap());
+        assert_eq!(on(&old, "main", &tables("FLOAT8", "TEXT")), "");
+        set_key_types(&old, "Numeric", "Interval");
+        assert_eq!(on(&new, "main", &tables("NUMERIC", "INTERVAL")), "");
+        for step in 0..60 {
+            let mut id = 1000 + step * 100;
+            let rows: Vec<String> = (0..[1, 3, 30][rng.random_range(0..3)])
+                .map(|_| {
+                    id += 1;
+                    let [n, w] = [0, 1].map(|_| rng.random_range(1..120));
+                    format!("({id}, {}, {n} * 0.5, '{w} hours')", w % 3)
+                })
+                .collect();
+            let rows = rows.join(", ");
+            let [i, j] = [0, 1].map(|_| rng.random_range(1..100));
+            let sql = match rng.random_range(0..10) {
+                0 => format!("INSERT INTO par VALUES {rows}"),
+                1 => format!("INSERT INTO par VALUES {rows} ON CONFLICT DO NOTHING RETURNING id"),
+                2 => format!(
+                    "INSERT INTO par VALUES {rows}
+                     ON CONFLICT (n) DO UPDATE SET n = par.n + 200, g = 7 RETURNING id"
+                ),
+                3 => format!(
+                    "INSERT INTO par VALUES {rows}
+                     ON CONFLICT (g, w) DO UPDATE SET w = par.w::interval + INTERVAL '1000 hours' RETURNING id"
+                ),
+                4 => format!(
+                    "INSERT INTO pair SELECT n, w::interval, id FROM (VALUES {rows}) x (id, g, n, w)
+                     ON CONFLICT (w, n) DO UPDATE SET id = -pair.id RETURNING id"
+                ),
+                5 => format!("UPDATE par SET n = {j} * 0.5 WHERE id = {i} RETURNING id"),
+                6 => format!("UPDATE par SET g = g + 10 WHERE n BETWEEN {i} AND {j} * 0.5"),
+                7 => format!("DELETE FROM par WHERE id % 40 = {i} % 40"),
+                8 => format!("INSERT INTO child VALUES ({id}, {i} % 3, '{i} hours', {j} * 0.5)"),
+                _ => format!("DELETE FROM par WHERE n > {i} * 0.5 AND g < 3 AND id > {j}"),
+            };
+            for sql in [
+                &*sql,
+                "SELECT id, g, n::float8, w::interval FROM par ORDER BY id",
+                "SELECT id, n::float8, w::interval FROM pair ORDER BY id",
+                "SELECT id, g, n::float8, w::interval FROM child ORDER BY id",
+            ] {
+                let [a, b] = [&old, &new].map(|db| on(db, "main", sql));
+                assert_eq!(a, b, "seed {seed}, step {step}: {sql}");
+            }
+        }
+    }
+}
+
+/// More deleted parents than are looked up one by one, and children with old values.
+#[test]
+fn many_parents_find_their_old_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = KvistDb::open(dir.path()).unwrap();
+    let run = |sql: &str| assert_eq!(on(&db, "main", sql), "", "{sql}");
+    run("CREATE TABLE par (w TEXT, n FLOAT8, PRIMARY KEY (w, n));
+         CREATE TABLE child (id INT PRIMARY KEY, w TEXT, n FLOAT8,
+             FOREIGN KEY (w, n) REFERENCES par ON DELETE CASCADE);
+         INSERT INTO par SELECT i || ' hours', i * 0.5 FROM generate_series(1, 300) i;
+         INSERT INTO child SELECT i, i || ' hours', i * 0.5 FROM generate_series(1, 300) i");
+    for (n, w) in [("Numeric", "Interval"), ("Float8", "Text")] {
+        set_key_types(&db, n, w);
+        let sql = "BEGIN; DELETE FROM par WHERE n <= 100; SELECT count(*), min(id) FROM child";
+        assert_eq!(on(&db, "main", sql), "100|201", "{n}");
+    }
+}
