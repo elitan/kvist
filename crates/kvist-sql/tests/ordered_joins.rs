@@ -107,6 +107,8 @@ const JOINS: &[(&str, &[&str])] = &[
         &["u.id = o.u_id + 1", "u.id + 1 = o.u_id AND u.n < o.org"],
     ),
     (", t, u", &["u.id = o.u_id AND t.o_id = o.id"]),
+    // Several users for each order.
+    (", u", &["u.n = o.org + 1", "u.n - 1 = o.org AND u.id < 40"]),
     (", t, u", &["u.id = abs(o.u_id - 9) AND t.o_id = o.id"]),
     (
         "LEFT JOIN LATERAL (SELECT count(*) AS c, json_agg(t.tag) AS tags FROM t WHERE t.o_id = o.id) l ON true",
