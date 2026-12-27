@@ -4042,24 +4042,29 @@ impl Session {
                 continue;
             };
             let hits = view.kv_scan_prefix(&check.prefix)?;
-            let mut live_row: Option<Vec<u8>> = None;
+            let mut live_row: Option<Vec<Value>> = None;
             let mut count = 0usize;
             for (ik, _) in hits {
                 let hit_rk = index_entry_row_key(&ik, idx.key_len())?;
                 if let Some(raw) = view.kv_get(hit_rk)? {
                     count += 1;
                     if live_row.is_none() {
-                        live_row = Some(raw);
+                        live_row = Some(table.decode_row(&raw)?);
                     }
                     if count > 1 {
                         break;
                     }
                 }
             }
-            if count > 1
-                && let Some(raw) = live_row
+            if count == 1
+                && let Some(row) = &live_row
+                && find_old_entry(self, view, table, idx, &check.prefix, row)?.is_some()
             {
-                let row = table.decode_row(&raw)?;
+                count += 1;
+            }
+            if count > 1
+                && let Some(row) = live_row
+            {
                 let key = describe_index_key(self, table, idx, &row)?;
                 return Err(SqlError::duplicate_key(table, &idx.name, &key));
             }
@@ -10242,6 +10247,32 @@ struct Conflict {
     index: Option<u32>,
 }
 
+/// Look for a row that an older version gave another key in `idx` than `prefix`, although it has the
+/// same values as `row`. Returns its row key.
+fn find_old_entry(
+    session: &Session,
+    view: &dyn KvView,
+    schema: &TableSchema,
+    idx: &IndexSchema,
+    prefix: &[u8],
+    row: &[Value],
+) -> SqlResult<Option<Vec<u8>>> {
+    for (ik, _) in odd_keys(view, prefix, INDEX_PREFIX_LEN)? {
+        let row_key = index_entry_row_key(&ik, idx.key_len())?;
+        let Some(raw) = view.kv_get(row_key)? else {
+            continue;
+        };
+        let old = schema.decode_row(&raw)?;
+        if index_matches_where(session, schema, idx, &old)?
+            && eval_index_values(session, schema, idx, &old)?
+                == eval_index_values(session, schema, idx, row)?
+        {
+            return Ok(Some(row_key.to_vec()));
+        }
+    }
+    Ok(None)
+}
+
 /// Look for a row that `row` collides with, on the unique keys in `only` or on any. Records the
 /// checked unique values in `effects`, so a concurrent insert of the same value is caught at commit.
 #[allow(clippy::too_many_arguments)]
@@ -10290,21 +10321,11 @@ fn find_conflict(
                 }));
             }
         }
-        for (ik, _) in odd_keys(view, &pref, INDEX_PREFIX_LEN)? {
-            let row_key = index_entry_row_key(&ik, idx.key_len())?.to_vec();
-            let Some(raw) = view.kv_get(&row_key)? else {
-                continue;
-            };
-            let old = schema.decode_row(&raw)?;
-            if index_matches_where(session, schema, idx, &old)?
-                && eval_index_values(session, schema, idx, &old)?
-                    == eval_index_values(session, schema, idx, row)?
-            {
-                return Ok(Some(Conflict {
-                    row_key,
-                    index: Some(idx.id),
-                }));
-            }
+        if let Some(row_key) = find_old_entry(session, view, schema, idx, &pref, row)? {
+            return Ok(Some(Conflict {
+                row_key,
+                index: Some(idx.id),
+            }));
         }
         effects.unique.push(pref);
     }

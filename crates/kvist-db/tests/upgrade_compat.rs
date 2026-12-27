@@ -2034,3 +2034,111 @@ fn old_numbers_are_only_equal_to_themselves() {
         wrong.join("\n")
     );
 }
+
+/// Keys that are checked at the end of a statement or transaction, keys in which `NULL` counts as a
+/// value, and foreign keys with a list of columns to another schema.
+#[test]
+fn deferred_and_other_new_keys_find_old_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = KvistDb::open(dir.path()).unwrap();
+    let run = |sql: &str| assert_eq!(on(&db, "main", sql), "", "{sql}");
+    run("CREATE SCHEMA s;
+         CREATE TABLE late (id INT PRIMARY KEY, n FLOAT8 UNIQUE DEFERRABLE INITIALLY DEFERRED,
+             w TEXT UNIQUE DEFERRABLE);
+         CREATE TABLE late_pk (n FLOAT8 PRIMARY KEY DEFERRABLE, id INT);
+         CREATE TABLE nulls (id INT PRIMARY KEY, g INT, n FLOAT8, w TEXT,
+             UNIQUE NULLS NOT DISTINCT (g, n), UNIQUE NULLS NOT DISTINCT (w, g));
+         CREATE TABLE s.par (g INT, n FLOAT8, id INT, PRIMARY KEY (g, n));
+         CREATE TABLE child (id INT PRIMARY KEY, g INT, n FLOAT8,
+             FOREIGN KEY (g, n) REFERENCES s.par ON DELETE SET NULL (n))");
+    // The first row has old keys, and the second one those of a later version.
+    for (id, w) in [(1, "TEXT"), (2, "INTERVAL")] {
+        run(&format!(
+            "INSERT INTO late VALUES ({id}, {id}, '{id} hours'::{w});
+             INSERT INTO late_pk VALUES ({id}, {id});
+             INSERT INTO nulls VALUES ({id}, NULL, {id}, '{id} hours'::{w});
+             INSERT INTO s.par VALUES (1, {id}, {id}); INSERT INTO child VALUES ({id}, 1, {id})"
+        ));
+        set_key_types(&db, "Numeric", "Interval");
+    }
+    const DUPLICATE: &str = "duplicate key value violates unique constraint";
+    const FOREIGN: &str = "violates foreign key constraint";
+    let mut wrong = Vec::new();
+    for (n, w) in [("Numeric", "Interval"), ("Float8", "Text")] {
+        set_key_types(&db, n, w);
+        for v in [1, 2] {
+            let late = format!("INSERT INTO late VALUES (9, {v}, '99 hours')");
+            for (sql, want) in [
+                (format!("{late}; COMMIT"), DUPLICATE),
+                (format!("{late}; SET CONSTRAINTS ALL IMMEDIATE"), DUPLICATE),
+                (format!("SET CONSTRAINTS ALL IMMEDIATE; {late}"), DUPLICATE),
+                (
+                    format!(
+                        "{late}; DELETE FROM late WHERE id = {v}; SET CONSTRAINTS ALL IMMEDIATE"
+                    ),
+                    "",
+                ),
+                (
+                    format!("UPDATE late SET n = {v} WHERE id = 3 - {v}; COMMIT"),
+                    DUPLICATE,
+                ),
+                (
+                    "UPDATE late SET n = 3 - n; SET CONSTRAINTS ALL IMMEDIATE".into(),
+                    "",
+                ),
+                (
+                    format!("INSERT INTO late VALUES (9, 99, '{v} hours')"),
+                    DUPLICATE,
+                ),
+                (
+                    format!("INSERT INTO late VALUES (9, 99, '{v} hours'), (10, 100, '98 hours')"),
+                    DUPLICATE,
+                ),
+                (format!("INSERT INTO late_pk VALUES ({v}, 9)"), DUPLICATE),
+                ("UPDATE late_pk SET n = 3 - n".into(), ""),
+                (
+                    format!("UPDATE late_pk SET n = {v} WHERE id = 3 - {v}"),
+                    DUPLICATE,
+                ),
+                (format!("SELECT id FROM late_pk WHERE n = {v}"), "="),
+                (
+                    format!("INSERT INTO nulls VALUES (9, NULL, {v}, '99 hours')"),
+                    DUPLICATE,
+                ),
+                (
+                    format!("INSERT INTO nulls VALUES (9, NULL, 99, '{v} hours')"),
+                    DUPLICATE,
+                ),
+                (
+                    format!("INSERT INTO nulls VALUES (9, 1, {v}, '{v} hours')"),
+                    "",
+                ),
+                (format!("INSERT INTO child VALUES (9, 1, {v})"), ""),
+                (format!("INSERT INTO child VALUES (9, 1, {v}.5)"), FOREIGN),
+                (
+                    format!(
+                        "DELETE FROM s.par WHERE id = {v};
+                         SELECT id FROM child WHERE g = 1 AND n IS NULL"
+                    ),
+                    "=",
+                ),
+            ] {
+                let found = on(&db, "main", &format!("BEGIN; {sql}"));
+                let is_right = match want {
+                    "" => found.is_empty(),
+                    "=" => found == v.to_string(),
+                    want => found.contains(want),
+                };
+                if !is_right {
+                    wrong.push(format!("{n}: {sql}: {found:?}, not {want:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
