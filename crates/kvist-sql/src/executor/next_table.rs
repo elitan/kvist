@@ -31,14 +31,19 @@ pub(super) struct NextJoin<'a> {
     pub is_done: &'a mut bool,
 }
 
-/// A join of two tables with `rows` rows may make this many before it is worth to look for a better
-/// order.
-fn many(rows: usize) -> usize {
+/// As a step of a join, more than this is a lot for tables that have `rows` rows together.
+const MANY: usize = 100_000;
+
+/// From how many rows on it costs little to count all pairs, for tables with `rows` rows together.
+const WORTH_COUNTING: usize = 25_000;
+
+/// 8 for each of the `rows`, but at least `least`.
+fn limit(rows: usize, least: usize) -> usize {
     #[cfg(test)]
-    if let Some(many) = tests::MANY.get() {
-        return many;
+    if let Some(limit) = tests::LIMIT.get() {
+        return limit;
     }
-    rows.saturating_mul(8).max(100_000)
+    rows.saturating_mul(8).max(least)
 }
 
 /// How many pairs of a row and one in `index` have equal keys. Stops counting after `max`.
@@ -68,14 +73,21 @@ impl Session {
         keys: &[JoinKey],
         (left_width, right_width): (usize, usize),
     ) -> SqlResult<Result<Vec<Row>, usize>> {
-        let many = many(left.len() + right.len());
+        let rows = left.len() + right.len();
+        let (many, count_at) = (limit(rows, MANY), limit(rows, WORTH_COUNTING));
         let mut made = 0;
         let mut too_many = None;
         let mut join_pair = |l: &[Value], r: &[Value]| {
-            if made == many {
-                let index = RowIndex::new(keys.to_vec(), right, &self.interrupt)?;
+            if made == count_at {
+                // Looking up a row is faster than adding it to an index.
+                let swapped = keys.iter().map(|&(l, r, keys)| (r, l, keys));
+                let (keys, small, large) = match left.len() < right.len() {
+                    true => (swapped.collect(), left, right),
+                    false => (keys.to_vec(), right, left),
+                };
+                let index = RowIndex::new(keys, small, &self.interrupt)?;
                 let pairs = match &index {
-                    Some(index) => count_pairs(left, index, usize::MAX, &self.interrupt)?,
+                    Some(index) => count_pairs(large, index, usize::MAX, &self.interrupt)?,
                     None => 0,
                 };
                 // The rows so far were made for nothing, so there should be a lot more to save.
@@ -200,8 +212,11 @@ impl Session {
             }
         }
 
-        // The third table may be large, so its rows are looked up in the others.
-        let mut max = many(left.2.len() + right.2.len());
+        let mut max = limit(left.2.len() + right.2.len(), MANY);
+        // Rows without a match were mostly left out when this table was read.
+        if third.2.len() > max {
+            return Ok(None);
+        }
         let mut best = None;
         for table in [0, 1] {
             let columns = (equal.iter()).filter(|(t, _)| *t == table);
@@ -292,7 +307,7 @@ mod tests {
 
     thread_local! {
         /// Instead of the usual number, so that a few rows are many.
-        pub(super) static MANY: Cell<Option<usize>> = const { Cell::new(None) };
+        pub(super) static LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
     fn store() -> KvistStore {
@@ -308,10 +323,10 @@ mod tests {
 
     /// The sorted rows or the code of the error, and the most rows that a step made.
     fn run(s: &mut Session, sql: &str, many: usize) -> (Result<Vec<String>, String>, usize) {
-        MANY.set(Some(many));
+        LIMIT.set(Some(many));
         MOST_ROWS.set(0);
         let res = s.execute_sql(sql);
-        MANY.set(None);
+        LIMIT.set(None);
         let rows = res.map_err(|e| e.sqlstate().to_string()).map(|res| {
             let rows = &res.last().unwrap().rows;
             let mut rows: Vec<String> = rows.iter().map(|r| format!("{r:?}")).collect();
@@ -342,10 +357,10 @@ mod tests {
         let mut smaller = 0;
         for _ in 0..25 {
             let mut s = session(&store());
-            for table in ["a", "b", "c", "d"] {
+            for (table, most) in [("a", 30), ("b", 30), ("c", 20), ("d", 8)] {
                 let types = columns.map(|(name, ty, _)| format!("{name} {ty}"));
                 let mut sql = format!("CREATE TABLE {table} ({});", types.join(", "));
-                for _ in 0..below(20) {
+                for _ in 0..below(most) {
                     let row = columns.map(|(_, _, values)| match below(6) {
                         0 => "NULL",
                         _ => values[below(values.len())],
@@ -381,7 +396,7 @@ mod tests {
                 let sql = format!("SELECT * FROM {from}");
                 let (expected, most) = run(&mut s, &sql, NEVER);
                 assert!(expected.is_ok(), "{expected:?}: {sql}");
-                let (rows, made) = run(&mut s, &sql, 1 + below(6));
+                let (rows, made) = run(&mut s, &sql, 1 + below(20));
                 assert_eq!(rows, expected, "{sql}");
                 smaller += usize::from(made < most);
             }
