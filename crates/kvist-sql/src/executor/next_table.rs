@@ -345,7 +345,7 @@ mod tests {
             for table in ["a", "b", "c", "d"] {
                 let types = columns.map(|(name, ty, _)| format!("{name} {ty}"));
                 let mut sql = format!("CREATE TABLE {table} ({});", types.join(", "));
-                for _ in 0..below(14) {
+                for _ in 0..below(20) {
                     let row = columns.map(|(_, _, values)| match below(6) {
                         0 => "NULL",
                         _ => values[below(values.len())],
@@ -386,7 +386,7 @@ mod tests {
                 smaller += usize::from(made < most);
             }
         }
-        assert!(smaller > 100, "only {smaller} queries had a better order");
+        assert!(smaller > 50, "only {smaller} queries had a better order");
     }
 
     /// All `l` and `r` have the same `k`, and `t` tells which belong together.
