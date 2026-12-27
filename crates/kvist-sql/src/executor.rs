@@ -104,6 +104,9 @@ mod netting_tests;
 mod next_table;
 mod ordered;
 mod ordered_join;
+#[cfg(test)]
+mod outer_join_tests;
+mod outer_joins;
 mod parallel_filter;
 mod procedures;
 #[cfg(test)]
@@ -1298,6 +1301,8 @@ pub struct Session {
     as_written: Cell<bool>,
     /// The joins in the view or subquery that runs next must keep the order of their first table.
     keep_table_order: Cell<bool>,
+    /// The joins of the next `SELECT` are known to be right, see `outer_joins.rs`.
+    joins_are_known: Cell<bool>,
     /// Those that the running search for enums has seen. Without this, views that name each other
     /// several times would take exponential time.
     enums_of_views: RefCell<Option<enums::EnumsOfViews>>,
@@ -1530,6 +1535,7 @@ impl Session {
             visited_views: RefCell::default(),
             as_written: Cell::new(false),
             keep_table_order: Cell::new(false),
+            joins_are_known: Cell::new(false),
             enums_of_views: RefCell::default(),
             index_use: Cell::default(),
             subqueries: RefCell::default(),
@@ -6089,6 +6095,10 @@ impl Session {
                 Ok((cols, rows))
             }
             SetExpr::Select(sel) => {
+                let context = (order_by, limit_hint, offer);
+                if let Some(done) = self.exec_inner_joins(body, sel, params, ctes, context) {
+                    return done;
+                }
                 let in_order = self.keep_table_order.take();
                 if let Some(found) =
                     self.exec_merged(sel, params, ctes, order_by, limit_hint, in_order)?
@@ -10387,7 +10397,10 @@ impl Session {
                     merge: &|sel, order_by, limit| {
                         self.explain_merged(sel, params, order_by, limit)
                     },
-                    inside: &|sel| self.query_inside(sel, params),
+                    inside: &|sel| {
+                        let query = self.query_inside(sel, params)?;
+                        Ok(query.map(|q| self.explained_joins(&q).into_owned()))
+                    },
                     depth: Cell::new(0),
                 };
                 let env = RowEnv::empty(params, &self.branch);
@@ -10399,7 +10412,8 @@ impl Session {
                         max_lookup_cost: u64::MAX,
                         known_rows: &[],
                     };
-                    let mut lines = format_explain_query(q, &tables, &planning)?;
+                    let mut lines =
+                        format_explain_query(&self.explained_joins(q), &tables, &planning)?;
                     if has_known.get() {
                         lines.push("Subquery (runs first, for a key or a bound)".into());
                     }
