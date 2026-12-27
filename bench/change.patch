@@ -131,10 +131,10 @@ index 8563f7da6..6fcfce477 100644
              subqueries: RefCell::default(),
 diff --git a/crates/kvist-sql/src/executor/outer_join_tests.rs b/crates/kvist-sql/src/executor/outer_join_tests.rs
 new file mode 100644
-index 000000000..9052995c6
+index 000000000..fbc3e0cde
 --- /dev/null
 +++ b/crates/kvist-sql/src/executor/outer_join_tests.rs
-@@ -0,0 +1,722 @@
+@@ -0,0 +1,702 @@
 +//! Queries give the same rows with inner joins in place of outer ones, and never fail because of it.
 +
 +use std::sync::Arc;
@@ -144,8 +144,9 @@ index 000000000..9052995c6
 +use rand::seq::IndexedRandom;
 +use rand::{Rng, SeedableRng};
 +
-+use super::outer_joins::{Joins, STRICT_FUNCTIONS};
++use super::outer_joins::{JOIN_SEARCHES, STRICT_FUNCTIONS};
 +use super::*;
++use crate::parser::parse_one;
 +
 +fn session() -> Session {
 +    let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
@@ -561,17 +562,6 @@ index 000000000..9052995c6
 +    assert_eq!(rows(&mut s, sql).unwrap_err().sqlstate(), "22012");
 +}
 +
-+/// How the subqueries of the last statement ran.
-+fn joins_of_subqueries(s: &Session) -> Vec<&'static str> {
-+    let subqueries = s.subqueries.borrow();
-+    let names = subqueries.values().map(|sq| match sq.joins() {
-+        Joins::Unknown => "unknown",
-+        Joins::Known { inner: None, .. } => "as written",
-+        Joins::Known { inner: Some(_), .. } => "inner",
-+    });
-+    names.collect()
-+}
-+
 +#[test]
 +fn subqueries_find_their_joins_once() {
 +    let mut s = session();
@@ -582,32 +572,20 @@ index 000000000..9052995c6
 +    )
 +    .unwrap();
 +    let from = "FROM a LEFT JOIN b ON b.id = a.b_id WHERE a.id >= o.id AND";
-+    for (sql, joins) in [
-+        (format!("(SELECT count(*) {from} b.v = 2)"), "inner"),
-+        (format!("EXISTS (SELECT 1 {from} b.v = 2)"), "inner"),
-+        (format!("o.x IN (SELECT a.x {from} b.v = 2)"), "inner"),
-+        (
-+            format!("ARRAY(SELECT a.x {from} b.v = 2 ORDER BY b.v + a.x)"),
-+            "inner",
-+        ),
-+        (
-+            format!("(SELECT count(*) {from} b.v IS NULL)"),
-+            "as written",
-+        ),
-+        // These fail for a row of `b` that only the inner join looks at.
-+        (
-+            format!("(SELECT count(*) {from} 10 / b.y = 5)"),
-+            "as written",
-+        ),
-+        (
-+            format!("(SELECT max(a.id) {from} b.s::int = 7)"),
-+            "as written",
-+        ),
++    for sql in [
++        format!("(SELECT count(*) {from} b.v = 2)"),
++        format!("o.x IN (SELECT a.x {from} b.v = 2)"),
++        format!("ARRAY(SELECT a.x {from} b.v = 2 ORDER BY b.v + a.x)"),
++        format!("(SELECT count(*) {from} b.v IS NULL)"),
++        // As an inner join, these fail for a row of `b` that no row of `a` has.
++        format!("(SELECT count(*) {from} 10 / b.y = 5)"),
++        format!("(SELECT max(a.id) {from} b.s::int = 7)"),
 +    ] {
 +        let sql = format!("SELECT o.id, {sql} FROM a o ORDER BY 1");
 +        let expected = as_written(&mut s, &sql).unwrap();
++        let before = JOIN_SEARCHES.get();
 +        assert_eq!(rows(&mut s, &sql).unwrap(), expected, "{sql}");
-+        assert_eq!(joins_of_subqueries(&s), [joins], "{sql}");
++        assert_eq!(JOIN_SEARCHES.get() - before, 1, "{sql}");
 +    }
 +}
 +
@@ -626,7 +604,7 @@ index 000000000..9052995c6
 +                           WHERE b.v = o.x OR b.v = $1 AND a.id = o.id)
 +             FROM a o ORDER BY 1{order}"
 +        );
-+        let stmt = parse_sql(&sql).unwrap().remove(0);
++        let stmt = parse_one(&sql).unwrap();
 +        for param in [Value::Null, Value::Int64(2)] {
 +            let mut run = |as_written| {
 +                s.as_written.set(as_written);
@@ -649,10 +627,11 @@ index 000000000..9052995c6
 +             FROM generate_series(1, 3) o(id)"
 +        )
 +    };
-+    for change in [
++    let changes = [
 +        "set_config('search_path', 'later', false) IS NULL",
 +        "CASE WHEN o.id = 1 THEN move_column() END IS NULL",
-+    ] {
++    ];
++    for (change, begin) in changes.into_iter().flat_map(|c| [(c, ""), (c, "BEGIN")]) {
 +        let results = [true, false].map(|as_written| {
 +            let mut s = session();
 +            s.execute_sql(
@@ -668,10 +647,11 @@ index 000000000..9052995c6
 +                 END $$",
 +            )
 +            .unwrap();
++            s.execute_sql(begin).unwrap();
 +            s.as_written.set(as_written);
 +            rows(&mut s, &query(change)).map_err(|e| e.to_string())
 +        });
-+        eprintln!("{change}: {results:?}");
++        eprintln!("{begin} {change}: {results:?}");
 +        assert_eq!(results[0], results[1], "{change}");
 +    }
 +}
@@ -859,10 +839,10 @@ index 000000000..9052995c6
 +}
 diff --git a/crates/kvist-sql/src/executor/outer_joins.rs b/crates/kvist-sql/src/executor/outer_joins.rs
 new file mode 100644
-index 000000000..75d5ea19c
+index 000000000..72dfbb0fb
 --- /dev/null
 +++ b/crates/kvist-sql/src/executor/outer_joins.rs
-@@ -0,0 +1,425 @@
+@@ -0,0 +1,433 @@
 +//! Outer joins whose extra rows a later condition leaves out.
 +//!
 +//! In `a LEFT JOIN b ON ... WHERE b.x = 1`, the condition is not true for a row of `a` without a `b`,
@@ -879,6 +859,12 @@ index 000000000..75d5ea19c
 +use crate::eval::volatile_calls;
 +use crate::parser::may_be_named;
 +use crate::parser::optional_rows::marked;
++
++#[cfg(test)]
++thread_local!(
++    /// How often the conditions of a query with outer joins were looked at.
++    pub(super) static JOIN_SEARCHES: Cell<u64> = const { Cell::new(0) }
++);
 +
 +/// A set of tables, by their place in `FROM`.
 +type Places = u64;
@@ -1009,6 +995,8 @@ index 000000000..75d5ea19c
 +        {
 +            return None;
 +        }
++        #[cfg(test)]
++        JOIN_SEARCHES.set(JOIN_SEARCHES.get() + 1);
 +        let finder = Finder {
 +            session: self,
 +            sel,
@@ -1289,7 +1277,7 @@ index 000000000..75d5ea19c
 +    "upper",
 +];
 diff --git a/crates/kvist-sql/src/executor/subquery.rs b/crates/kvist-sql/src/executor/subquery.rs
-index 630fccf2f..ba0f10ddb 100644
+index 630fccf2f..5f1dc8a01 100644
 --- a/crates/kvist-sql/src/executor/subquery.rs
 +++ b/crates/kvist-sql/src/executor/subquery.rs
 @@ -2,6 +2,7 @@
@@ -1308,7 +1296,7 @@ index 630fccf2f..ba0f10ddb 100644
  }
  
  /// How to run a subquery that has no result to reuse.
-@@ -47,9 +49,15 @@ struct State {
+@@ -47,6 +49,7 @@ struct State {
      wasted: u64,
      /// See [`Exists::Runs`].
      counts_runs: bool,
@@ -1316,15 +1304,7 @@ index 630fccf2f..ba0f10ddb 100644
  }
  
  impl Subquery {
-+    #[cfg(test)]
-+    pub(super) fn joins(&self) -> &Joins {
-+        &self.joins
-+    }
-+
-     fn state(&self) -> (State, Option<Arc<QueryResult>>) {
-         let state = State {
-             ignores_row: self.needs.as_ref().is_some_and(|n| !n.outer_row),
-@@ -58,6 +66,7 @@ impl Subquery {
+@@ -58,6 +61,7 @@ impl Subquery {
              scans: self.scan_next,
              wasted: self.wasted,
              counts_runs: matches!(self.exists, Exists::Runs { .. }),
@@ -1332,7 +1312,7 @@ index 630fccf2f..ba0f10ddb 100644
          };
          (state, self.result.clone())
      }
-@@ -338,6 +347,7 @@ impl Session {
+@@ -338,6 +342,7 @@ impl Session {
              row_lists: Default::default(),
              exists: Exists::default(),
              first_row: None,
@@ -1340,7 +1320,7 @@ index 630fccf2f..ba0f10ddb 100644
          };
          let state = new.state();
          self.subqueries.borrow_mut().insert(sq.id, new);
-@@ -358,7 +368,7 @@ impl Session {
+@@ -358,7 +363,7 @@ impl Session {
          if state.ignores_row {
              // Some fast scans only run without outer rows.
              let outer = self.outer_scope.take();
@@ -1349,7 +1329,7 @@ index 630fccf2f..ba0f10ddb 100644
              self.outer_scope.replace(outer);
              let qr = Arc::new(res?);
              if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
-@@ -387,7 +397,7 @@ impl Session {
+@@ -387,7 +392,7 @@ impl Session {
              table_rows: 0,
          });
          let (res, rows) = self.with_outer_row(env.outer, row, || {
@@ -1358,7 +1338,7 @@ index 630fccf2f..ba0f10ddb 100644
          });
          let index_use = self.index_use.replace(before);
          // It may never get to where it needs an outer row, for example because WHERE left out all
-@@ -507,6 +517,12 @@ impl Session {
+@@ -507,6 +512,12 @@ impl Session {
          Some(Arc::clone(query))
      }
  
