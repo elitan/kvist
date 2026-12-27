@@ -11,8 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: main-313, sha: 4cad55813a3d7dd09577d1755a0990337e260b98, with: "" }
-          - { name: pr-comma, sha: 0292d1cf6ba1ebdb296fc78ceeddfe4e6f7afb86, with: "" }
+          - { name: pr311c, sha: bc4cb8ddcf91c4c2fa05218d926d654d3febce0f, with: "" }
+          - { name: joins-final, sha: bc4cb8ddcf91c4c2fa05218d926d654d3febce0f, with: "193fc6cff41f7679e95f5c48f2e21d566f2db2ea" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
