@@ -25,7 +25,7 @@ fn read(path: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-/// README.md and the pages in docs/, except the one about the web framework.
+/// README.md and the pages in docs/, except the one that `northstack upgrade` writes and git ignores.
 fn pages() -> Vec<(String, String)> {
     let mut names = vec!["README.md".to_string()];
     for entry in std::fs::read_dir(root().join("docs")).unwrap() {
@@ -35,7 +35,7 @@ fn pages() -> Vec<(String, String)> {
         }
     }
     names.sort();
-    assert!(names.len() > 5, "{names:?}");
+    assert!(names.len() >= 4, "{names:?}");
     names
         .into_iter()
         .map(|name| (name.clone(), read(&name)))
@@ -254,8 +254,7 @@ fn anchors(text: &str) -> BTreeSet<String> {
 #[test]
 fn links_point_to_files_and_headings_that_exist() {
     let mut names: Vec<String> = pages().into_iter().map(|(name, _)| name).collect();
-    names.extend(["docs/northstack.md", "packages/README.md"].map(String::from));
-    names.push("packages/orm-compat/README.md".into());
+    names.extend(["AGENTS.md", "packages/README.md"].map(String::from));
     let mut links = 0;
     let mut broken = Vec::new();
     for name in names {
@@ -330,6 +329,9 @@ fn statements(sql: &str) -> Vec<String> {
     parts.filter(|s| !s.is_empty()).collect()
 }
 
+/// The part of docs/sql.md with what does not work.
+const GAPS: &str = "## Not supported";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn documented_sql_runs() {
     let srv = Server::start("doc-sql", &[]);
@@ -348,7 +350,10 @@ async fn documented_sql_runs() {
     let commit = first_value(&commit.unwrap()).unwrap();
 
     let mut ran = 0;
-    for block in blocks(&read("docs/sql.md"), "sql") {
+    let page = read("docs/sql.md");
+    // `known_gaps_are_still_gaps` runs the others.
+    let supported = page.replace(section(&page, GAPS), "");
+    for block in blocks(&supported, "sql") {
         for sql in statements(&block) {
             ran += 1;
             // This server has no history from five minutes ago, and other commit ids.
@@ -398,40 +403,30 @@ fn first_value(messages: &[SimpleQueryMessage]) -> Option<String> {
 async fn known_gaps_are_still_gaps() {
     let srv = Server::start("doc-gaps", &[]);
     let db = connect(&srv.branch(&["url", "main"])).await.unwrap();
-    db.batch_execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
-        .await
-        .unwrap();
-    for sql in [
-        "CREATE EXTENSION hstore",
-        "CREATE DOMAIN d AS INT",
-        "CREATE TABLE c AS SELECT * FROM t",
-        "CREATE TEMP TABLE c (id INT)",
-        "CREATE MATERIALIZED VIEW m AS SELECT * FROM t",
-        "CREATE TABLE p (id INT) PARTITION BY RANGE (id)",
-        "CREATE ROLE r",
-        "DO 'BEGIN END'",
-        "PREPARE p AS SELECT 1",
-        "DECLARE c CURSOR FOR SELECT 1",
-        "SELECT * FROM t NATURAL JOIN t u",
-        "SELECT v, COUNT(*) FROM t GROUP BY ROLLUP (v)",
-        "CREATE TABLE c (m MONEY)",
-        "CREATE INDEX i ON t USING hash (v)",
-        "CREATE INDEX i ON t USING gist (v)",
-        "SELECT ST_MakePoint(1, 2, 3)",
-        "SELECT ST_Buffer('POINT(1 2)'::geometry, 1)",
-        "SELECT uuid_generate_v1()",
-        "SELECT crypt('a', 'b')",
-        "SELECT to_char(now(), 'YYYY')",
-        "SELECT to_tsvector('german', 'Haus')",
-    ] {
-        let Err(e) = db.simple_query(sql).await else {
-            panic!("`{sql}` works now: update docs/compatibility.md");
-        };
-        // Refused by the server, not a lost connection.
-        assert!(e.as_db_error().is_some(), "{sql}: {e:?}");
+    db.batch_execute(
+        "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
+         CREATE UNIQUE INDEX ON users (lower(name));
+         CREATE FUNCTION f() RETURNS TRIGGER LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+    )
+    .await
+    .unwrap();
+    let page = read("docs/sql.md");
+    let blocks = blocks(section(&page, GAPS), "sql");
+    let gaps: Vec<String> = blocks.iter().flat_map(|block| statements(block)).collect();
+    assert!(gaps.len() >= 40, "only found {} statements", gaps.len());
+    let mut unexpected = Vec::new();
+    for sql in gaps {
+        match db.simple_query(&sql).await {
+            Ok(_) => unexpected.push(format!("`{sql}` works now")),
+            // Unknown syntax, functions and types, or refused by name. Any other error means that
+            // the example is wrong.
+            Err(e) => match e.as_db_error().map(|e| e.code().code()) {
+                Some("0A000" | "42601" | "42704" | "42883") => {}
+                _ => unexpected.push(format!("`{sql}`: {e:?}")),
+            },
+        }
     }
-    let binary = db.copy_out("COPY t TO STDOUT WITH (FORMAT binary)").await;
-    assert!(binary.err().unwrap().as_db_error().is_some());
+    assert!(unexpected.is_empty(), "update docs/sql.md: {unexpected:#?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

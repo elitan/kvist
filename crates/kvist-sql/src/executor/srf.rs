@@ -26,6 +26,7 @@ pub(crate) fn is_builtin_srf(name: &str) -> bool {
             | "json_each_text"
             | "jsonb_object_keys"
             | "json_object_keys"
+            | "jsonb_path_query"
             | "regexp_matches"
             | "regexp_split_to_table"
             | "string_to_table"
@@ -45,6 +46,7 @@ pub(super) fn builtin_srf_arity(name: &str) -> Option<(usize, usize)> {
         | "json_each_text"
         | "jsonb_object_keys"
         | "json_object_keys" => Some((1, 1)),
+        "jsonb_path_query" => Some((2, 4)),
         "regexp_matches" | "regexp_split_to_table" | "string_to_table" => Some((2, 3)),
         _ => None,
     }
@@ -64,7 +66,25 @@ pub(super) fn takes_json_first_arg(name: &str) -> bool {
             | "json_each_text"
             | "jsonb_object_keys"
             | "json_object_keys"
+            | "jsonb_path_query"
     )
+}
+
+/// Expected parameter types for built-in SRFs.
+pub(super) fn builtin_srf_param_type(name: &str, index: usize) -> Option<DataType> {
+    if name.eq_ignore_ascii_case("jsonb_path_query") {
+        return match index {
+            0 | 2 => Some(DataType::Jsonb),
+            1 => Some(DataType::Text),
+            3 => Some(DataType::Bool),
+            _ => None,
+        };
+    }
+    if takes_json_first_arg(name) {
+        (index == 0).then_some(DataType::Jsonb)
+    } else {
+        Some(DataType::Text)
+    }
 }
 
 /// Default `(column_name, data_type)` pairs returned by a built-in SRF in `FROM`.
@@ -79,6 +99,7 @@ pub(super) fn builtin_srf_schema(name: &str) -> Option<Vec<(&'static str, DataTy
         }
         "jsonb_object_keys" => vec![("jsonb_object_keys", DataType::Text)],
         "json_object_keys" => vec![("json_object_keys", DataType::Text)],
+        "jsonb_path_query" => vec![("jsonb_path_query", DataType::Jsonb)],
         "regexp_matches" => vec![("regexp_matches", DataType::Array(Box::new(DataType::Text)))],
         "regexp_split_to_table" => vec![("regexp_split_to_table", DataType::Text)],
         "string_to_table" => vec![("string_to_table", DataType::Text)],
@@ -214,6 +235,12 @@ pub(super) fn eval_builtin_srf_rows(name: &str, args: &[Value]) -> SqlResult<Vec
                 }),
             }
         }
+        "jsonb_path_query" => {
+            let Some(values) = crate::jsonpath::eval_jsonb_path("jsonb_path_query", args)? else {
+                return Ok(Vec::new());
+            };
+            Ok(values.into_iter().map(|v| vec![Value::Jsonb(v)]).collect())
+        }
         "regexp_matches" => {
             let (text, pattern, flags) = match args {
                 [text, pattern] => (text, pattern, None),
@@ -338,9 +365,32 @@ impl Session {
             outer: &outer,
         };
         let mut values = Vec::with_capacity(args.len());
-        for arg in args {
-            let resolved = self.resolve_expr(arg, &[], &[], ctes)?;
-            values.push(self.eval_expr_full(&resolved, &env, ctes)?);
+        if name.eq_ignore_ascii_case("jsonb_path_query") {
+            let call_expr = Expr::Function {
+                name: name.to_string(),
+                function_id: None,
+                args: args.to_vec(),
+                distinct: false,
+                over: None,
+                filter: None,
+                order_by: Vec::new(),
+            };
+            let resolved_call = self.resolve_expr(&call_expr, &[], &[], ctes)?;
+            let Expr::Function {
+                args: resolved_args,
+                ..
+            } = &*resolved_call
+            else {
+                return Err(SqlError::internal("expected resolved function call"));
+            };
+            for arg in resolved_args {
+                values.push(self.eval_expr_full(arg, &env, ctes)?);
+            }
+        } else {
+            for arg in args {
+                let resolved = self.resolve_expr(arg, &[], &[], ctes)?;
+                values.push(self.eval_expr_full(&resolved, &env, ctes)?);
+            }
         }
         let mut rows = eval_builtin_srf_rows(name, &values)?;
         if with_ordinality {

@@ -5462,7 +5462,9 @@ impl Parser {
         }
         if self.eat(&Token::LParen) {
             let name = parts.pop().unwrap_or_default();
-            return self.parse_function_call(function_name(parts.pop(), name));
+            let schema = parts.pop();
+            let qualified = schema.is_some();
+            return self.parse_function_call_inner(function_name(schema, name), qualified);
         }
         Ok(Expr::CompoundIdent(parts))
     }
@@ -5605,6 +5607,31 @@ impl Parser {
                 return self.finish_call(name, |p| {
                     Ok([p.parse_expr()?].into_iter().chain(chars).collect())
                 });
+            }
+            "normalize" => {
+                let text = self.parse_expr()?;
+                if self.eat(&Token::Comma) {
+                    let form = match self.peek() {
+                        Token::Ident(s)
+                            if matches!(
+                                s.to_ascii_uppercase().as_str(),
+                                "NFC" | "NFD" | "NFKC" | "NFKD"
+                            ) =>
+                        {
+                            let form = s.to_ascii_uppercase();
+                            self.next();
+                            form
+                        }
+                        _ => {
+                            return Err(SqlError::syntax(
+                                "NORMALIZE form must be NFC, NFD, NFKC, or NFKD",
+                            ));
+                        }
+                    };
+                    vec![text, Expr::Literal(Value::Text(form))]
+                } else {
+                    vec![text]
+                }
             }
             _ => return Ok(KeywordCall::Ordinary(None)),
         };
@@ -5769,10 +5796,18 @@ impl Parser {
         self.parse_expr()
     }
 
-    fn parse_function_call(&mut self, mut name: String) -> SqlResult<Expr> {
-        let mut first = match self.parse_keyword_call(&name)? {
-            KeywordCall::Done(e) => return Ok(e),
-            KeywordCall::Ordinary(first) => first,
+    fn parse_function_call(&mut self, name: String) -> SqlResult<Expr> {
+        self.parse_function_call_inner(name, false)
+    }
+
+    fn parse_function_call_inner(&mut self, mut name: String, qualified: bool) -> SqlResult<Expr> {
+        let mut first = if qualified {
+            None
+        } else {
+            match self.parse_keyword_call(&name)? {
+                KeywordCall::Done(e) => return Ok(e),
+                KeywordCall::Ordinary(first) => first,
+            }
         };
         if name == "trim" {
             name = "btrim".into();

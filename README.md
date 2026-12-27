@@ -204,35 +204,50 @@ The `kvistdb branch`, `kvistdb import` and `kvistdb mcp` commands work with the 
 
 ### Works with your tools
 
-Use `psql`, Prisma, Drizzle, Kysely, `node-postgres`, `postgres.js`, `sqlx` or `tokio-postgres`. [What we test with each of them](docs/compatibility.md#drivers-and-orms). [Vector and full-text search](docs/sql.md#full-text-and-vector-search) are built in, and the indexes branch with your data.
+Use `psql`, Prisma, Drizzle, Kysely, `node-postgres`, `postgres.js`, `sqlx` or `tokio-postgres`. [What we test with each of them](docs/sql.md#drivers-and-orms). [Vector and full-text search](docs/sql.md#full-text-and-vector-search) are built in, and the indexes branch with your data.
 
 ## How is it that fast?
 
-A new branch doesn't copy anything. It points to the same data as its parent, and only the parts an agent changes are written again. [Read about the architecture](docs/architecture.md).
+A new branch doesn't copy anything. It points to the same data as its parent, and only the parts an agent changes are written again.
 
 ## Why trust a new database?
 
-You should be skeptical. We wrote the storage engine and SQL layer from scratch in Rust, so we try hard to break them. Every change is tested against damaged files, failing disks, cut connections and answers recorded from PostgreSQL 18. From our larger runs:
+You should be skeptical. We wrote the storage engine and SQL layer from scratch in Rust, so we try hard to break them. Every change is tested against damaged files, failing disks, cut connections and answers recorded from PostgreSQL 18. We also did larger runs, on an earlier version:
 
 - **1,000,000 operations with 49,815 simulated crashes:** no corruption.
-- **Hermitage isolation tests:** 8 of 8 pass at `SERIALIZABLE`.
-- **sqllogictest subset:** 12,719 of 12,725 checks pass.
+- **[Hermitage](https://github.com/ept/hermitage) isolation tests:** 8 of 8 pass at `SERIALIZABLE`.
+- **[sqllogictest](https://www.sqlite.org/sqllogictest/) subset:** 12,719 of 12,725 checks pass.
 - **Five TPC-H queries:** same results as PostgreSQL 18.
 
-Run the storage tests yourself, with a smaller crash simulation and fuzzing:
+<details>
+<summary>Run them yourself</summary>
 
 ```sh
+# Storage tests, with a smaller crash simulation and fuzzing
 cargo test --release -p kvist-store
+
+# The full crash simulation. Allow more than 20 minutes and 5 GB of memory
+cargo test --release -p kvist-store dst_one_million_ops -- --ignored --nocapture
+
+# Isolation tests, and a comparison with your own PostgreSQL if initdb and pg_ctl are on your PATH
+cargo test -p kvist-db
+
+# Speed next to your own PostgreSQL, which also needs pgbench
+cargo run --release -p kvist-db --example bench_vs_postgres
+cargo run --release -p kvist-db --example official_pgbench_and_tpch
+
+# sqllogictest. Put its test files in .refs/sqllogictest/test first
+cargo run --release -p kvist-db --example official_sqllogictest
 ```
 
-[See all results and how to reproduce them](docs/benchmarks.md).
+</details>
 
 ## When not to use Kvist
 
 - **You run agents you don't trust on your own user account.** A connection string only opens its own branch, but an agent that can run `kvistdb` commands can get the one for `main`. Use a container or another user. See [how to keep an agent on its branch](docs/branching.md#keeping-an-agent-on-its-branch).
 - **You need a proven production database.** Kvist is young. Keep the original of any data you can't lose somewhere else.
-- **You need the most transactions per second.** In our `pgbench` runs, PostgreSQL was about 1.5× faster at reads and 2.5× faster at writes.
-- **You rely on many Postgres extensions.** Kvist speaks the Postgres protocol but is not Postgres. It has `vector`, `pg_trgm` and parts of `pgcrypto` built in, but doesn't support the rest. See [what works and what doesn't](docs/compatibility.md).
+- **You need the most transactions per second.** In our `pgbench` runs, PostgreSQL was about 1.5× faster at reads and 2.5× faster at writes, with 8 clients on an M5 Mac.
+- **You rely on many Postgres extensions.** Kvist speaks the Postgres protocol but is not Postgres. It has `vector`, `pg_trgm` and `rum` built in, and parts of `postgis`, `pgcrypto` and `uuid-ossp`, but no others. See [what works and what doesn't](docs/sql.md).
 
 ### Alternatives
 
@@ -245,12 +260,12 @@ cargo test --release -p kvist-store
 
 ## Docs
 
-- [Branching](docs/branching.md): commands, passwords and keeping agents on their branch
-- [SQL extras](docs/sql.md): time travel, live updates and search
-- [Self-hosting](docs/self-hosting.md): dashboard, REST API, security and configuration
-- [Compatibility](docs/compatibility.md): supported Postgres features and known gaps
-- [Benchmarks](docs/benchmarks.md): speed and correctness results
-- [Architecture](docs/architecture.md): how it works and how to contribute
+- [Branching](docs/branching.md): commands, passwords, imports and keeping agents on their branch
+- [SQL](docs/sql.md): what works, known gaps, time travel, search and other extras
+- [Self-hosting](docs/self-hosting.md): dashboard, REST API, backups, security and configuration
+- [TypeScript SDK](packages/README.md): live queries for Node and React
+
+To work on Kvist itself, run `just setup` once, `just check` after each change and `just verify` at the end. `just` lists the other commands, and [AGENTS.md](AGENTS.md) has the rules for the code.
 
 *Kvist* is Swedish for *twig*.
 

@@ -107,6 +107,15 @@ pub fn tokenize(input: &str) -> SqlResult<Vec<Token>> {
             continue;
         }
 
+        // Unicode escape string literal: U&'...' [UESCAPE 'c']
+        if (b == b'U' || b == b'u') && i + 2 < len && bytes[i + 1] == b'&' && bytes[i + 2] == b'\''
+        {
+            i += 2; // skip U&
+            let s = scan_unicode_string(input, &mut i)?;
+            tokens.push(Token::StringLit(s));
+            continue;
+        }
+
         // Single-quoted string literal (and Postgres E'...' escape string)
         if b == b'\'' || ((b == b'E' || b == b'e') && i + 1 < len && bytes[i + 1] == b'\'') {
             let escape_mode = b != b'\'';
@@ -584,4 +593,216 @@ fn push_code(s: &mut String, code: u32, i: &mut usize, input: &[u8]) -> SqlResul
             Ok(())
         }
     }
+}
+
+/// Skip ASCII whitespace and SQL comments (`--` and nested `/* ... */`), returning whether a
+/// newline was crossed.
+fn skip_ws_and_comments(bytes: &[u8], i: &mut usize) -> SqlResult<bool> {
+    let len = bytes.len();
+    let mut saw_newline = false;
+    while *i < len {
+        let b = bytes[*i];
+        if b.is_ascii_whitespace() {
+            if matches!(b, b'\n' | b'\r') {
+                saw_newline = true;
+            }
+            *i += 1;
+            continue;
+        }
+        if b == b'-' && *i + 1 < len && bytes[*i + 1] == b'-' {
+            *i += 2;
+            while *i < len && bytes[*i] != b'\n' {
+                *i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && *i + 1 < len && bytes[*i + 1] == b'*' {
+            *i += 2;
+            let mut depth = 1usize;
+            while depth > 0 {
+                if *i + 1 >= len {
+                    return Err(SqlError::syntax("unterminated /* comment"));
+                }
+                if bytes[*i] == b'/' && bytes[*i + 1] == b'*' {
+                    depth += 1;
+                    *i += 2;
+                } else if bytes[*i] == b'*' && bytes[*i + 1] == b'/' {
+                    depth -= 1;
+                    *i += 2;
+                } else {
+                    if matches!(bytes[*i], b'\n' | b'\r') {
+                        saw_newline = true;
+                    }
+                    *i += 1;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    Ok(saw_newline)
+}
+
+/// Scan a raw single-quoted string literal (`''` -> `'`) starting at the opening `'`.
+fn scan_raw_single_quoted(input: &str, i: &mut usize, out: &mut String) -> SqlResult<()> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    debug_assert_eq!(bytes.get(*i), Some(&b'\''));
+    *i += 1; // skip opening '
+    while *i < len {
+        let ch = input[*i..].chars().next().unwrap();
+        if ch == '\'' {
+            if *i + 1 < len && bytes[*i + 1] == b'\'' {
+                out.push('\'');
+                *i += 2;
+                continue;
+            }
+            *i += 1;
+            return Ok(());
+        }
+        out.push(ch);
+        *i += ch.len_utf8();
+    }
+    Err(SqlError::syntax("unterminated quoted string"))
+}
+
+/// Scan and decode `U&'...' [UESCAPE 'c']` starting at the opening `'`.
+fn scan_unicode_string(input: &str, i: &mut usize) -> SqlResult<String> {
+    let bytes = input.as_bytes();
+    let mut raw = String::new();
+    scan_raw_single_quoted(input, i, &mut raw)?;
+
+    // SQL-standard newline-separated string continuations (e.g. `U&'a'\n'b' UESCAPE '#'`).
+    loop {
+        let saved = *i;
+        let saw_newline = skip_ws_and_comments(bytes, i)?;
+        if saw_newline && bytes.get(*i) == Some(&b'\'') {
+            scan_raw_single_quoted(input, i, &mut raw)?;
+        } else {
+            *i = saved;
+            break;
+        }
+    }
+
+    // Optional `UESCAPE 'c'` clause.
+    let saved = *i;
+    let _ = skip_ws_and_comments(bytes, i)?;
+    let esc = if starts_with_keyword(bytes, *i, b"uescape") {
+        *i += b"uescape".len();
+        let _ = skip_ws_and_comments(bytes, i)?;
+        if bytes.get(*i) != Some(&b'\'') {
+            return Err(SqlError::syntax("expected string literal after UESCAPE"));
+        }
+        let mut esc_str = String::new();
+        scan_raw_single_quoted(input, i, &mut esc_str)?;
+        validate_uescape(&esc_str)?
+    } else {
+        *i = saved;
+        '\\'
+    };
+
+    decode_unicode_escapes(&raw, esc)
+}
+
+fn starts_with_keyword(bytes: &[u8], pos: usize, kw_lower: &[u8]) -> bool {
+    let end = pos + kw_lower.len();
+    let Some(slice) = bytes.get(pos..end) else {
+        return false;
+    };
+    if !slice.eq_ignore_ascii_case(kw_lower) {
+        return false;
+    }
+    !bytes
+        .get(end)
+        .is_some_and(|&b| is_ident_start(b) || b.is_ascii_digit() || b == b'$')
+}
+
+fn validate_uescape(s: &str) -> SqlResult<char> {
+    if s.len() != 1 {
+        return Err(SqlError::syntax("invalid Unicode escape character"));
+    }
+    let ch = s.as_bytes()[0] as char;
+    if ch.is_ascii_hexdigit() || matches!(ch, '+' | '\'' | '"' | '\x0b') || ch.is_ascii_whitespace()
+    {
+        return Err(SqlError::syntax("invalid Unicode escape character"));
+    }
+    Ok(ch)
+}
+
+fn decode_unicode_escapes(raw: &str, esc: char) -> SqlResult<String> {
+    let invalid_escape = || SqlError::Pg {
+        code: "22025",
+        message: "invalid Unicode escape".into(),
+    };
+    let invalid_surrogate = || SqlError::Pg {
+        code: "22025",
+        message: "invalid Unicode surrogate pair".into(),
+    };
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    let mut pair_first: Option<u32> = None;
+
+    while let Some(ch) = chars.next() {
+        if ch != esc {
+            if pair_first.is_some() {
+                return Err(invalid_surrogate());
+            }
+            out.push(ch);
+            continue;
+        }
+        let next = chars.next().ok_or_else(invalid_escape)?;
+        if next == esc {
+            if pair_first.is_some() {
+                return Err(invalid_surrogate());
+            }
+            out.push(esc);
+            continue;
+        }
+        let mut code = 0u32;
+        if next == '+' {
+            for _ in 0..6 {
+                let d = chars
+                    .next()
+                    .and_then(|c| c.to_digit(16))
+                    .ok_or_else(invalid_escape)?;
+                code = (code << 4) | d;
+            }
+        } else {
+            let d0 = next.to_digit(16).ok_or_else(invalid_escape)?;
+            code = d0;
+            for _ in 0..3 {
+                let d = chars
+                    .next()
+                    .and_then(|c| c.to_digit(16))
+                    .ok_or_else(invalid_escape)?;
+                code = (code << 4) | d;
+            }
+        }
+        if code == 0 || code > 0x10_FFFF {
+            return Err(SqlError::Pg {
+                code: "22025",
+                message: "invalid Unicode escape value".into(),
+            });
+        }
+        if (0xD800..=0xDBFF).contains(&code) {
+            if pair_first.is_some() {
+                return Err(invalid_surrogate());
+            }
+            pair_first = Some(code);
+        } else if (0xDC00..=0xDFFF).contains(&code) {
+            let high = pair_first.take().ok_or_else(invalid_surrogate)?;
+            let combined = 0x10000 + ((high - 0xD800) << 10) + (code - 0xDC00);
+            out.push(char::from_u32(combined).ok_or_else(invalid_surrogate)?);
+        } else {
+            if pair_first.is_some() {
+                return Err(invalid_surrogate());
+            }
+            out.push(char::from_u32(code).ok_or_else(invalid_escape)?);
+        }
+    }
+
+    if pair_first.is_some() {
+        return Err(invalid_surrogate());
+    }
+    Ok(out)
 }

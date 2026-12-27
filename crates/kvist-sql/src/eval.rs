@@ -1353,9 +1353,17 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         | "json_each_text"
         | "jsonb_object_keys"
         | "json_object_keys"
+        | "jsonb_path_query"
         | "regexp_matches"
         | "regexp_split_to_table"
         | "string_to_table" => Err(srf_not_allowed()),
+        "normalize" => eval_normalize(args, env),
+        "starts_with" => eval_starts_with(args, env),
+        "hashtext" | "hashtextextended" => eval_hashtext(&fname, args, env),
+        "array_fill" => eval_array_fill(args, env),
+        "jsonb_path_query_array" | "jsonb_path_query_first" => {
+            eval_jsonb_path_scalar(&fname, args, env)
+        }
         "regexp_match" => eval_regexp_match(args, env),
         "regexp_split_to_array" => eval_regexp_split_to_array(args, env),
         "regexp_replace" => {
@@ -2076,6 +2084,269 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 message: format!("function {other}() does not exist"),
             })
         }
+    }
+}
+
+const MAX_ARRAY_FILL_ELEMENTS: usize = 1_000_000;
+const MAX_ARRAY_FILL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ARRAY_FILL_DIMS: usize = 6;
+
+#[inline(never)]
+fn eval_normalize(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    use unicode_normalization::UnicodeNormalization;
+
+    let vals: Vec<Value> = args
+        .iter()
+        .map(|a| eval_expr(a, env))
+        .collect::<SqlResult<_>>()?;
+    let (input, form) = match vals.as_slice() {
+        [input] => (input, None),
+        [input, form] => (input, Some(form)),
+        _ => return Err(extensions::undefined_function("normalize", &vals)),
+    };
+    if input.is_null() || form.is_some_and(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let Value::Text(text) = input else {
+        return Err(extensions::undefined_function("normalize", &vals));
+    };
+    let form_name = match form {
+        None => "NFC",
+        Some(Value::Text(f)) => f.as_str(),
+        Some(_) => return Err(extensions::undefined_function("normalize", &vals)),
+    };
+    let normalized = match form_name.to_ascii_uppercase().as_str() {
+        "NFC" => text.nfc().collect::<String>(),
+        "NFD" => text.nfd().collect::<String>(),
+        "NFKC" => text.nfkc().collect::<String>(),
+        "NFKD" => text.nfkd().collect::<String>(),
+        _ => {
+            return Err(SqlError::Pg {
+                code: "22023",
+                message: format!("invalid normalization form: \"{form_name}\""),
+            });
+        }
+    };
+    Ok(Value::Text(normalized))
+}
+
+#[inline(never)]
+fn eval_starts_with(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    let vals: Vec<Value> = args
+        .iter()
+        .map(|a| eval_expr(a, env))
+        .collect::<SqlResult<_>>()?;
+    let [string, prefix] = vals.as_slice() else {
+        return Err(extensions::undefined_function("starts_with", &vals));
+    };
+    if string.is_null() || prefix.is_null() {
+        return Ok(Value::Null);
+    }
+    match (string, prefix) {
+        (Value::Text(s), Value::Text(p)) => Ok(Value::Bool(s.starts_with(p.as_str()))),
+        _ => Err(extensions::undefined_function("starts_with", &vals)),
+    }
+}
+
+#[inline(never)]
+fn eval_hashtext(fname: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    use sha2::{Digest, Sha256};
+
+    let digest_with_seed = |s: &str, seed: i64| -> [u8; 8] {
+        let digest = if seed == 0 {
+            Sha256::digest(s.as_bytes())
+        } else {
+            let mut hasher = Sha256::new();
+            hasher.update(seed.to_le_bytes());
+            hasher.update(s.as_bytes());
+            hasher.finalize()
+        };
+        [
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]
+    };
+
+    let vals: Vec<Value> = args
+        .iter()
+        .map(|a| eval_expr(a, env))
+        .collect::<SqlResult<_>>()?;
+    match (fname, vals.as_slice()) {
+        ("hashtext", [Value::Null]) => Ok(Value::Null),
+        ("hashtext", [Value::Text(s)]) => {
+            let bytes = digest_with_seed(s, 0);
+            let hash = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            Ok(Value::Int64(i64::from(hash)))
+        }
+        ("hashtextextended", [Value::Null, _] | [_, Value::Null]) => Ok(Value::Null),
+        ("hashtextextended", [Value::Text(s), seed_val]) => {
+            let seed = match seed_val {
+                Value::Int64(n) => *n,
+                Value::Text(_) => match seed_val.cast_to(&DataType::Int8)? {
+                    Value::Int64(n) => n,
+                    _ => return Err(extensions::undefined_function(fname, &vals)),
+                },
+                _ => return Err(extensions::undefined_function(fname, &vals)),
+            };
+            let bytes = digest_with_seed(s, seed);
+            Ok(Value::Int64(i64::from_le_bytes(bytes)))
+        }
+        _ => Err(extensions::undefined_function(fname, &vals)),
+    }
+}
+
+#[inline(never)]
+fn eval_array_fill(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    let vals: Vec<Value> = args
+        .iter()
+        .map(|a| eval_expr(a, env))
+        .collect::<SqlResult<_>>()?;
+    let (val, dims_val, lower_val) = match vals.as_slice() {
+        [val, dims] => (val, dims, None),
+        [val, dims, lower] => (val, dims, Some(lower)),
+        _ => return Err(extensions::undefined_function("array_fill", &vals)),
+    };
+    if matches!(val, Value::Array(_)) {
+        return Err(SqlError::Pg {
+            code: "42704",
+            message: format!(
+                "could not find array type for data type {}",
+                val.data_type().pg_display_name()
+            ),
+        });
+    }
+
+    let parse_int_array = |v: &Value, label: &str| -> SqlResult<Vec<i32>> {
+        if v.is_null() {
+            return Err(SqlError::Pg {
+                code: "2202E",
+                message: "dimension array or low bound array cannot be null".into(),
+            });
+        }
+        let items = match v {
+            Value::Array(items) => items.clone(),
+            Value::Text(_) => match v.cast_to(&DataType::Array(Box::new(DataType::Int4)))? {
+                Value::Array(items) => items,
+                _ => return Err(extensions::undefined_function("array_fill", &vals)),
+            },
+            _ => return Err(extensions::undefined_function("array_fill", &vals)),
+        };
+        if items.iter().any(|it| matches!(it, Value::Array(_))) {
+            return Err(SqlError::Pg {
+                code: "2202E",
+                message: "wrong number of array subscripts".into(),
+            });
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for it in &items {
+            if it.is_null() {
+                return Err(SqlError::Pg {
+                    code: "2202E",
+                    message: format!("{label} values cannot be null"),
+                });
+            }
+            let Value::Int64(n) = it.cast_to(&DataType::Int4)? else {
+                return Err(extensions::undefined_function("array_fill", &vals));
+            };
+            out.push(n as i32);
+        }
+        Ok(out)
+    };
+
+    let dims = parse_int_array(dims_val, "dimension")?;
+    if dims.len() > MAX_ARRAY_FILL_DIMS {
+        return Err(SqlError::Pg {
+            code: "54000",
+            message: format!(
+                "number of array dimensions exceeds the maximum allowed ({MAX_ARRAY_FILL_DIMS})"
+            ),
+        });
+    }
+    for &d in &dims {
+        if d < 0 {
+            return Err(SqlError::Pg {
+                code: "2202E",
+                message: format!("dimension value cannot be negative: {d}"),
+            });
+        }
+    }
+    if let Some(lv) = lower_val {
+        let lowers = parse_int_array(lv, "lower bound")?;
+        if lowers.len() != dims.len() {
+            return Err(SqlError::Pg {
+                code: "2202E",
+                message: "wrong number of array subscripts".into(),
+            });
+        }
+        for (&lb, &d) in lowers.iter().zip(&dims) {
+            if d > 0 && i64::from(lb) + i64::from(d) - 1 > i64::from(i32::MAX) {
+                return Err(SqlError::Pg {
+                    code: "2202E",
+                    message: "array upper bound exceeds the maximum allowed".into(),
+                });
+            }
+        }
+    }
+
+    if dims.is_empty() || dims.contains(&0) {
+        return Ok(Value::Array(Vec::new()));
+    }
+
+    let mut total: usize = 1;
+    for &d in &dims {
+        total = total
+            .checked_mul(d as usize)
+            .filter(|&n| n <= MAX_ARRAY_FILL_ELEMENTS)
+            .ok_or_else(|| SqlError::Pg {
+                code: "54000",
+                message: "array size exceeds the maximum allowed".into(),
+            })?;
+    }
+    let elem_bytes = estimate_value_bytes(val).max(16);
+    if total
+        .checked_mul(elem_bytes)
+        .is_none_or(|bytes| bytes > MAX_ARRAY_FILL_BYTES)
+    {
+        return Err(SqlError::Pg {
+            code: "54000",
+            message: "array size exceeds the maximum allowed".into(),
+        });
+    }
+
+    let mut current = val.clone();
+    for &d in dims.iter().rev() {
+        current = Value::Array(vec![current; d as usize]);
+    }
+    Ok(current)
+}
+
+fn estimate_value_bytes(v: &Value) -> usize {
+    match v {
+        Value::Text(s) => s.len(),
+        Value::Bytea(b) => b.len(),
+        Value::Jsonb(j) => j.to_string().len(),
+        Value::Vector(v) => v.len() * 4,
+        Value::TsVector(ts) => ts.lexemes().iter().map(|l| l.word.len() + 16).sum(),
+        _ => 16,
+    }
+}
+
+#[inline(never)]
+fn eval_jsonb_path_scalar(fname: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
+    let vals: Vec<Value> = args
+        .iter()
+        .map(|a| eval_expr(a, env))
+        .collect::<SqlResult<_>>()?;
+    let Some(items) = crate::jsonpath::eval_jsonb_path(fname, &vals)? else {
+        return Ok(Value::Null);
+    };
+    if fname == "jsonb_path_query_array" {
+        Value::jsonb(serde_json::Value::Array(items))
+    } else {
+        Ok(items
+            .into_iter()
+            .next()
+            .map(Value::Jsonb)
+            .unwrap_or(Value::Null))
     }
 }
 

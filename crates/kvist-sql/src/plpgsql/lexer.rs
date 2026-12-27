@@ -112,6 +112,10 @@ impl Lexer<'_> {
                 self.pos += 1;
                 self.string(true)?
             }
+            (b'u' | b'U', b'&') if self.at(2) == b'\'' => {
+                self.pos += 2;
+                self.unicode_string()?
+            }
             (b'"', _) => self.quoted_name()?,
             (b'$', _) => self.dollar()?,
             (b'0'..=b'9', _) | (b'.', b'0'..=b'9') => {
@@ -142,6 +146,44 @@ impl Lexer<'_> {
     fn take(&mut self, len: usize, tok: Tok) -> Tok {
         self.pos += len;
         tok
+    }
+
+    /// From the opening quote of `U&'...' [UESCAPE 'c']`.
+    fn unicode_string(&mut self) -> SqlResult<Tok> {
+        self.string(false)?;
+        loop {
+            let saved = self.pos;
+            self.skip_blanks()?;
+            let saw_newline = self.src.as_bytes()[saved..self.pos]
+                .iter()
+                .any(|&b| matches!(b, b'\n' | b'\r'));
+            if saw_newline && self.at(0) == b'\'' {
+                self.string(false)?;
+            } else {
+                self.pos = saved;
+                break;
+            }
+        }
+        let saved = self.pos;
+        self.skip_blanks()?;
+        let rest = &self.src.as_bytes()[self.pos..];
+        let is_uescape = rest.len() >= 7
+            && rest[..7].eq_ignore_ascii_case(b"uescape")
+            && !rest
+                .get(7)
+                .is_some_and(|&b| starts_name(b) || b.is_ascii_digit() || b == b'$');
+        if is_uescape {
+            self.pos += 7;
+            self.skip_blanks()?;
+            if self.at(0) == b'\'' {
+                self.string(false)?;
+            } else {
+                return Err(SqlError::syntax("expected string literal after UESCAPE"));
+            }
+        } else {
+            self.pos = saved;
+        }
+        Ok(Tok::Str)
     }
 
     /// From the opening quote.
