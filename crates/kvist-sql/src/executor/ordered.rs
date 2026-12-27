@@ -7,8 +7,11 @@
 //! Rows that tie in `ORDER BY` come out in the order of their row keys, as they do after a full
 //! scan and a stable sort. A page thus never depends on which plan another page used.
 
+use std::collections::VecDeque;
+
 use super::select::for_each_child;
 use super::*;
+use crate::key_lookup::estimate_cost;
 use crate::old_keys;
 use crate::planner::{build_range_bounds, collect_predicates};
 use crate::types::sort_key_value_len;
@@ -100,6 +103,12 @@ impl OrderedScan {
         if self.index.is_some() && i == self.index_width {
             key.extend(row_prefix(schema.id));
         }
+    }
+
+    /// How many columns of the key have a value or a range, or are the first one to sort by.
+    fn used_columns(&self) -> usize {
+        let is_ordered = self.sorted_to > self.eq.len();
+        self.eq.len() + usize::from(self.has_range() || is_ordered)
     }
 
     /// See [`has_odd_keys`]. `key` is where to look for those of the `columns`.
@@ -858,8 +867,7 @@ pub(super) fn run(
     let Some(max_waste) = max_waste(scan, view, schema, &env)? else {
         return Ok(None);
     };
-    let is_ordered = scan.sorted_to > scan.eq.len();
-    let used = scan.eq.len() + usize::from(scan.has_range() || is_ordered);
+    let used = scan.used_columns();
     if let Some((lo, _)) = ranges.first()
         && scan.has_odd_keys(view, schema, lo, 0..used)?
     {
@@ -929,6 +937,220 @@ pub(super) fn run(
         seen: walk.seen,
         full_scan,
     }))
+}
+
+/// Entries to look at to find out whether an index has the rows in the order of the table.
+const SAMPLE: usize = 1_000;
+
+/// The keys of the rows that match a range of an index, in the order that the query wants. Unlike
+/// [`run`], this has no limit, and reads only a page of entries at once.
+pub(super) struct IndexWalk {
+    scan: OrderedScan,
+    /// What every key of this database starts with.
+    db_prefix: Vec<u8>,
+    /// What is left to read, and whether that is from the end.
+    ranges: VecDeque<(Range, bool)>,
+    /// Row keys that were found.
+    rows: VecDeque<Vec<u8>>,
+}
+
+/// Find an index for a large result that has all rows in the right order. `None` if the result is
+/// small, if another plan can be better, or if it is not certain that the order is right.
+pub(super) fn plan_index_walk(
+    query: &stream::FirstPart<'_>,
+    base: &ScanPlan,
+    min_entries: usize,
+    (planning, db_prefix): (&Planning<'_>, &[u8]),
+) -> SqlResult<Option<IndexWalk>> {
+    let (view, schema, where_clause) = (query.view, query.table, query.where_clause);
+    // Most lookups find few rows, so check that first.
+    let rows = match base {
+        ScanPlan::SeqScan { .. } => u64::MAX,
+        ScanPlan::KeyLookup(lookup) => lookup.cost,
+        // The scan itself reports the error, if there is one.
+        base => estimate_cost(planning, schema, base, false).unwrap_or(0),
+    };
+    if rows < min_entries as u64 {
+        return Ok(None);
+    }
+    let all = Some(usize::MAX);
+    let scan = plan_ordered_scan(schema, query.alias, where_clause, query.order_by, all, base);
+    let Some(scan) = scan.filter(|s| s.index.is_some()) else {
+        return Ok(None);
+    };
+    let is_ordered = match scan.sorted {
+        true => !scan.whole_groups,
+        // That one returns the rows in the order of the table.
+        false => !matches!(base, ScanPlan::KeyLookup(_)) || scan.eq.len() == scan.index_width,
+    };
+    // A scan of the table is better if the WHERE clause rejects most rows.
+    if !is_ordered || !scan.within_base && where_clause.is_some() {
+        return Ok(None);
+    }
+    let Some(ranges) = scan.ranges(schema, planning.env) else {
+        return Ok(None);
+    };
+    let mut found = 0;
+    for (lo, hi) in &ranges {
+        found += rough_size(view, Some(lo), hi.as_deref(), min_entries)? as usize;
+    }
+    if found < min_entries || !scan.within_base && !scan.follows_table(view, &ranges)? {
+        return Ok(None);
+    }
+
+    let used = scan.key.len().min(scan.eq.len() + 1);
+    let Some((lo, _)) = ranges.first() else {
+        return Ok(None);
+    };
+    // Further columns have odd keys in places that would take too long to find. Those are out of
+    // order.
+    let is_uncertain = |i: usize| {
+        i < scan.sorted_to && tag_with_odd_keys(&schema.columns[scan.key[i]].data_type).is_some()
+    };
+    // Remembering all rows to find those that come again would take too much memory.
+    let may_repeat = (scan.index.as_ref())
+        .and_then(|(_, id)| schema.indexes.iter().find(|i| i.id == *id))
+        .is_some_and(|i| i.may_repeat_rows(schema, scan.used_columns()));
+    if may_repeat {
+        return Ok(None);
+    }
+    if (used..scan.key.len()).any(is_uncertain) || scan.has_odd_keys(view, schema, lo, 0..used)? {
+        return Ok(None);
+    }
+    let desc = scan.desc;
+    Ok(Some(IndexWalk {
+        scan,
+        db_prefix: db_prefix.to_vec(),
+        ranges: ranges.into_iter().map(|range| (range, desc)).collect(),
+        rows: VecDeque::new(),
+    }))
+}
+
+impl OrderedScan {
+    /// Are rows that follow each other in the index near each other in the table? If not, each of
+    /// them may take reading a page.
+    fn follows_table(&self, view: &dyn KvView, ranges: &[Range]) -> SqlResult<bool> {
+        let mut entries = Vec::new();
+        for (lo, hi) in ranges {
+            let n = SAMPLE - entries.len();
+            entries.extend(match self.desc {
+                true => view.kv_range_rev_limit(Some(lo), hi.as_deref(), n)?,
+                false => view.kv_range_limit(Some(lo), hi.as_deref(), Some(n))?,
+            });
+        }
+        if entries.len() < SAMPLE {
+            return Ok(true);
+        }
+        let mut row_keys = (entries.iter())
+            .map(|(entry, _)| index_entry_row_key(entry, self.index_width))
+            .collect::<SqlResult<Vec<_>>>()?;
+        row_keys.sort_unstable();
+        // A few rows may have changed long after they were written.
+        let (first, last) = (row_keys[SAMPLE / 20], row_keys[SAMPLE - SAMPLE / 20]);
+        let between = rough_size(view, Some(first), Some(last), 3 * SAMPLE)?;
+        Ok(between <= 3 * SAMPLE as u64)
+    }
+}
+
+impl IndexWalk {
+    /// The key of the next row, or `None` after the last one. The row may be gone.
+    pub(super) fn next_row(
+        &mut self,
+        snapshot: &ReadSnapshot,
+        interrupt: &Interrupt,
+    ) -> SqlResult<Option<Vec<u8>>> {
+        while self.rows.is_empty() {
+            let Some((range, desc)) = self.ranges.pop_front() else {
+                return Ok(None);
+            };
+            interrupt.check()?;
+            self.read(snapshot, range, desc)?;
+        }
+        Ok(self.rows.pop_front())
+    }
+
+    /// The ranges of keys that this reads.
+    pub(super) fn ranges(&self) -> impl Iterator<Item = &Range> {
+        self.ranges.iter().map(|(range, _)| range)
+    }
+
+    /// Was every entry read?
+    pub(super) fn is_done(&self) -> bool {
+        self.rows.is_empty() && self.ranges.is_empty()
+    }
+
+    /// Read a page of `[lo, hi)`, and put back what is left of it.
+    fn read(&mut self, snapshot: &ReadSnapshot, (lo, hi): Range, desc: bool) -> SqlResult<()> {
+        let scoped = |key: &[u8]| [&self.db_prefix[..], key].concat();
+        let (start, end) = (scoped(&lo), hi.as_deref().map(scoped));
+        // The end of the database, if the range has none.
+        let end = end.or_else(|| next_prefix(&self.db_prefix));
+        let mut entries: Vec<Vec<u8>> = Vec::new();
+        (snapshot)
+            .for_each_in_range((Some(&start), end.as_deref()), desc, None, |key, _| {
+                entries.push(key[self.db_prefix.len()..].to_vec());
+                Ok(entries.len() < MAX_PAGE)
+            })
+            .map_err(stream::scan_error)?;
+        let last = entries
+            .last()
+            .filter(|_| entries.len() == MAX_PAGE)
+            .cloned();
+
+        let has_ties = desc && self.scan.sorted && !self.scan.unique;
+        if !has_ties {
+            if let Some(mut last) = last {
+                let rest = match desc {
+                    true => (lo, Some(last)),
+                    false => {
+                        last.push(0);
+                        (last, hi)
+                    }
+                };
+                self.ranges.push_front((rest, desc));
+            }
+            return self.add(&entries);
+        }
+
+        // Rows that tie come in the order of the table, so forwards.
+        let groups = (entries.iter())
+            .map(|key| self.scan.column_start(key, self.scan.sorted_to))
+            .collect::<SqlResult<Vec<_>>>()?;
+        let group = |i: usize| &entries[i][..groups[i]];
+        let mut complete = entries.len();
+        if last.is_some() {
+            let of_last = group(entries.len() - 1).to_vec();
+            while complete > 0 && group(complete - 1) == of_last {
+                complete -= 1;
+            }
+            let after = next_prefix(&of_last);
+            if complete == 0 {
+                // One large group.
+                let before = (lo, Some(of_last.clone()));
+                self.ranges.push_front((before, true));
+                self.ranges.push_front(((of_last, after), false));
+            } else {
+                self.ranges.push_front(((lo, after), true));
+            }
+        }
+        let mut from = 0;
+        while from < complete {
+            let same = (from..complete).take_while(|i| group(*i) == group(from));
+            let to = from + same.count();
+            let tied: Vec<_> = entries[from..to].iter().rev().cloned().collect();
+            self.add(&tied)?;
+            from = to;
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, entries: &[Vec<u8>]) -> SqlResult<()> {
+        for entry in entries {
+            let row_key = index_entry_row_key(entry, self.scan.index_width)?;
+            self.rows.push_back([&self.db_prefix, row_key].concat());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

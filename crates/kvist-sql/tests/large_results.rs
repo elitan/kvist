@@ -165,6 +165,10 @@ fn the_rows_are_the_same_as_at_once() {
          CREATE TABLE ints (id INT PRIMARY KEY, n INT, v TEXT, big TEXT, d NUMERIC, f FLOAT8,
              ts TIMESTAMPTZ, lt TIMESTAMP, j JSONB, a INT[], m mood, b BYTEA, u UUID, k SMALLINT);
          CREATE INDEX ints_n ON ints (n);
+         CREATE INDEX ints_ts ON ints (ts);
+         CREATE INDEX ints_v ON ints (v);
+         CREATE INDEX ints_d ON ints (d, n);
+         CREATE INDEX ints_f ON ints (f);
          CREATE TABLE texts (name TEXT, part INT, v INT, PRIMARY KEY (name, part));
          CREATE TABLE floats (id FLOAT8 PRIMARY KEY, v INT);
          CREATE TABLE plain (id INT, v TEXT);
@@ -246,6 +250,12 @@ fn the_rows_are_the_same_as_at_once() {
         "WHERE id BETWEEN -200 AND 200 AND n <> 3",
         "WHERE n > 4",
         "WHERE n = 4",
+        "WHERE n >= 2 AND n < 8",
+        "WHERE ts > '2026-01-03'",
+        "WHERE v = 'v3'",
+        "WHERE v > 'v4' AND id > 0",
+        "WHERE d < 5",
+        "WHERE f >= 2.25",
         "WHERE v LIKE 'v1%' OR v IS NULL",
         "WHERE lower(v) = 'v2'",
         "WHERE big IS NOT NULL AND n < 5",
@@ -271,6 +281,17 @@ fn the_rows_are_the_same_as_at_once() {
         "ORDER BY t.id",
         "ORDER BY n, id",
         "ORDER BY id, n DESC",
+        "ORDER BY n",
+        "ORDER BY n DESC",
+        "ORDER BY n DESC NULLS LAST, id DESC",
+        "ORDER BY ts",
+        "ORDER BY ts DESC",
+        "ORDER BY ts NULLS FIRST",
+        "ORDER BY v DESC",
+        "ORDER BY v, id",
+        "ORDER BY d, n",
+        "ORDER BY d DESC",
+        "ORDER BY f DESC NULLS LAST",
         "ORDER BY name",
         "ORDER BY name DESC",
         "ORDER BY name, part",
@@ -892,8 +913,8 @@ fn which_statements_run_in_parts() {
         ("SELECT * FROM plain", true),
         ("SELECT * FROM late", true),
         ("SELECT id, n, v FROM nets ORDER BY id", true),
-        // It is no key of the rows.
-        ("SELECT * FROM late ORDER BY id", false),
+        // It is no key of the rows, but has an index.
+        ("SELECT * FROM late ORDER BY id", true),
         // Its values have types of their own.
         ("SELECT * FROM pairs", false),
         ("SELECT id, v FROM pairs", true),
@@ -913,12 +934,135 @@ fn which_statements_run_in_parts() {
         ("SELECT * FROM t WHERE n > 100 ORDER BY id LIMIT 500", false),
         ("SELECT * FROM t WHERE id > 1990", false),
         ("SELECT * FROM t WHERE id % 100 = 0", false),
-        ("SELECT * FROM t ORDER BY n", false),
+        ("SELECT * FROM t ORDER BY n", true),
+        ("SELECT * FROM t WHERE n > 100 ORDER BY n DESC", true),
+        // The index range is small.
+        ("SELECT * FROM t WHERE n > 1500 ORDER BY n", false),
         ("SELECT * FROM t ORDER BY v", false),
     ] {
         let stmt = parse_one(sql).unwrap();
         assert_eq!(in_parts(&mut s, &stmt, &[]).1, want, "{sql}");
     }
+}
+
+/// The rows come from an index, in its order. This needs more entries than are read at once.
+#[test]
+fn an_index_has_the_rows_in_order() {
+    let _alone = alone(1);
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, few INT, near INT, far INT, name TEXT, price NUMERIC, tag INT);
+         CREATE INDEX t_tag ON t (tag);
+         CREATE INDEX t_few ON t (few);
+         CREATE INDEX t_near ON t (near);
+         CREATE INDEX t_far ON t (far);
+         CREATE INDEX t_name ON t (name);
+         CREATE INDEX t_both ON t (few, near);
+         CREATE INDEX t_price ON t (few, price);
+         INSERT INTO t SELECT i, nullif(i % 4, 3), CASE WHEN i % 700 = 0 THEN NULL ELSE i / 3 END,
+             i * 7919 % 10007, 'name ' || lpad((i / 3)::text, 4, '0'), i / 7.0, i % 50 FROM generate_series(1, 5000) i;
+         CREATE TABLE heap (id INT, near INT, few INT);
+         CREATE INDEX heap_near ON heap (near);
+         CREATE INDEX heap_few ON heap (few);
+         INSERT INTO heap SELECT i, i / 3, i % 2 FROM generate_series(1, 3000) i",
+    );
+    // The query, and whether it can do without reading all rows first.
+    let queries = [
+        ("SELECT * FROM t ORDER BY near", true),
+        ("SELECT * FROM t ORDER BY near DESC", true),
+        ("SELECT id, near * 2 FROM t ORDER BY near NULLS FIRST", true),
+        ("SELECT * FROM t ORDER BY near DESC NULLS LAST", true),
+        ("SELECT * FROM t ORDER BY near, id", true),
+        ("SELECT * FROM t ORDER BY near DESC, id DESC", true),
+        ("SELECT * FROM t ORDER BY near LIMIT 3000 OFFSET 10", true),
+        (
+            "SELECT * FROM t ORDER BY near DESC LIMIT 3000 OFFSET 10",
+            true,
+        ),
+        ("SELECT * FROM t ORDER BY name", true),
+        ("SELECT * FROM heap ORDER BY near", true),
+        ("SELECT * FROM heap ORDER BY near DESC", true),
+        // The first range of values is one large group each time.
+        ("SELECT * FROM t WHERE few >= 0 ORDER BY few", true),
+        ("SELECT * FROM t WHERE few >= 0 ORDER BY few DESC", true),
+        (
+            "SELECT * FROM t WHERE few <= 1 ORDER BY few DESC, id DESC",
+            true,
+        ),
+        ("SELECT * FROM t WHERE tag = 1", true),
+        ("SELECT * FROM t WHERE tag = 1 ORDER BY id DESC", true),
+        ("SELECT * FROM heap WHERE few = 1", true),
+        ("SELECT * FROM t WHERE few = 1 ORDER BY near DESC", true),
+        (
+            "SELECT * FROM t WHERE few = 1 AND near > 200 ORDER BY near",
+            true,
+        ),
+        (
+            "SELECT * FROM t WHERE near > 300 AND id % 2 = 0 ORDER BY near DESC",
+            true,
+        ),
+        ("SELECT * FROM t WHERE near BETWEEN 100 AND 1500", true),
+        ("SELECT * FROM t WHERE far > 500 ORDER BY far DESC", true),
+        ("SELECT * FROM t WHERE far > 500", true),
+        (
+            "SELECT * FROM t WHERE name > 'name 02' ORDER BY name DESC",
+            true,
+        ),
+        // Each row would be on another page.
+        ("SELECT * FROM t ORDER BY far", false),
+        ("SELECT * FROM t ORDER BY tag", false),
+        // These may need the table in another order, or a sort.
+        ("SELECT * FROM t WHERE id % 50 = 0 ORDER BY near", false),
+        ("SELECT * FROM t WHERE near > 5 ORDER BY id", false),
+        ("SELECT * FROM t ORDER BY near, name", false),
+        ("SELECT * FROM t ORDER BY near, id DESC", false),
+        (
+            "SELECT * FROM t WHERE near > 5 ORDER BY near LIMIT 900",
+            false,
+        ),
+        // Older versions had other keys for some numbers, after each value of the first column.
+        ("SELECT * FROM t WHERE few >= 0 ORDER BY few, price", false),
+        ("SELECT * FROM t WHERE few = 1 ORDER BY price", true),
+    ];
+    let check = |s: &mut Session, when: &str, streams: bool| {
+        for (sql, want_parts) in queries {
+            let stmt = parse_one(sql).unwrap();
+            PART_BYTES.store(usize::MAX, Relaxed);
+            let want = text(&at_once(s, &stmt, &[]));
+            for size in [1, 3_000, 100_000] {
+                PART_BYTES.store(size, Relaxed);
+                let (got, is_parted) = in_parts(s, &stmt, &[]);
+                assert!(text(&got) == want, "{sql} in parts of {size}, {when}");
+                let is_expected = is_parted == (want_parts && streams);
+                assert!(size > 3_000 || is_expected, "{sql}, {when}: {is_parted}");
+            }
+        }
+    };
+    check(&mut s, "at first", true);
+    run(
+        &mut s,
+        "BEGIN; UPDATE heap SET id = 0 WHERE id = 7; UPDATE t SET far = -1 WHERE id = 9",
+    );
+    check(&mut s, "with own changes", false);
+    run(
+        &mut s,
+        "ROLLBACK; BEGIN; DROP INDEX t_near; CREATE INDEX t_new ON t (near)",
+    );
+    let stmt = parse_one("SELECT * FROM t ORDER BY near").unwrap();
+    PART_BYTES.store(1, Relaxed);
+    let (got, is_parted) = in_parts(&mut s, &stmt, &[]);
+    assert_eq!((got.unwrap().1.len(), is_parted), (5_000, false));
+    run(
+        &mut s,
+        "ROLLBACK; UPDATE t SET near = near + 1, few = 2 WHERE id % 3 = 0",
+    );
+    run(
+        &mut s,
+        "DELETE FROM t WHERE id % 7 = 0; DELETE FROM heap WHERE near = 40",
+    );
+    check(&mut s, "after changes", true);
 }
 
 #[test]

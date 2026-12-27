@@ -4,7 +4,7 @@
 //! `fixtures/first_release.bin` is what the first version (commit f838cdc97) made of
 //! `fixtures/first_release.sql`. The last six lines are only in its log.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -2039,6 +2039,25 @@ fn use_old_float_keys(db: &KvistDb) -> usize {
     moved
 }
 
+fn entries_of_old_zeros(db: &KvistDb) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let view = db.store().read_branch("main").unwrap();
+    let old = float_key(0x7FFF_FFFF_FFFF_FFFF);
+    (view.range(None, None).unwrap().into_iter())
+        .filter(|(k, _)| k.windows(9).any(|w| w == old))
+        .collect()
+}
+
+/// Rows that `sql` changes get a new key, and the old one of `-0` stays in all indexes.
+fn change_like_older_versions(db: &KvistDb, sql: &str) {
+    let before = entries_of_old_zeros(db);
+    assert_eq!(on(db, "main", sql), "", "{sql}");
+    let mut batch = WriteBatch::new("main");
+    for (key, value) in before {
+        batch.put(key, value);
+    }
+    db.store().commit(batch).unwrap();
+}
+
 /// Older versions had another key for `-0`, and for a NaN with a sign. They left the entry of `-0`
 /// in an index when the row got another value.
 #[test]
@@ -2055,22 +2074,8 @@ fn lookups_find_old_keys_of_zero_and_nan() {
          INSERT INTO refs VALUES (1, 0), (2, 'NaN')");
     // Two rows of `one`, and three of `uni` in both indexes.
     assert_eq!(use_old_float_keys(&db), 8);
-    // The row gets a new key, and the old one stays in both indexes.
-    let entries = |db: &KvistDb| {
-        let view = db.store().read_branch("main").unwrap();
-        let all = view.range(None, None).unwrap();
-        (all.into_iter())
-            .filter(|(k, _)| k.windows(9).any(|w| w == float_key(0x7FFF_FFFF_FFFF_FFFF)))
-            .collect::<Vec<_>>()
-    };
-    let before = entries(&db);
-    run("UPDATE uni SET f = 5 WHERE id = 4");
-    let mut batch = WriteBatch::new("main");
-    for (key, value) in before {
-        batch.put(key, value);
-    }
-    db.store().commit(batch).unwrap();
-    assert_eq!(entries(&db).len(), 5);
+    change_like_older_versions(&db, "UPDATE uni SET f = 5 WHERE id = 4");
+    assert_eq!(entries_of_old_zeros(&db).len(), 5);
 
     const DUPLICATE: &str = "duplicate key value violates unique constraint";
     const REFERENCED: &str = "violates foreign key constraint";
@@ -2328,6 +2333,62 @@ fn rows_with_two_index_entries_are_read_once() {
             wrong.push(format!("{sql}: {tag}"));
         }
     }
+
+    // Arrays can have a `-0` too.
+    run(
+        "CREATE TABLE arrays (id INT PRIMARY KEY, g INT, a FLOAT8[]);
+         CREATE INDEX arrays_ga ON arrays (g, a);
+         INSERT INTO arrays SELECT i, i / 100, '{0}' FROM generate_series(1, 3000) i",
+    );
+    let entries = || {
+        let view = db.store().read_branch("main").unwrap();
+        view.range(None, None).unwrap()
+    };
+    let before = entries();
+    run("UPDATE arrays SET a = '{1}'");
+    let kept: HashSet<_> = entries().into_iter().map(|(k, _)| k).collect();
+    let mut batch = WriteBatch::new("main");
+    for (key, value) in before {
+        if !kept.contains(&key) {
+            batch.put(key, value);
+        }
+    }
+    db.store().commit(batch).unwrap();
+    for table in ["many", "arrays"] {
+        for rest in [
+            "WHERE g = 7",
+            "WHERE g > 3",
+            "WHERE g > 3 ORDER BY g",
+            "WHERE g BETWEEN 3 AND 20 ORDER BY g DESC",
+            "ORDER BY g",
+            "ORDER BY g DESC",
+        ] {
+            let query = format!("SELECT id FROM {table} {rest}");
+            let mut want = Vec::new();
+            for id in 1..=3000 {
+                let g = id / 100;
+                let is_wanted = match rest {
+                    r if r.contains("= 7") => g == 7,
+                    r if r.contains("> 3") => g > 3,
+                    r if r.contains("BETWEEN") => (3..=20).contains(&g),
+                    _ => true,
+                };
+                if is_wanted {
+                    want.push(id);
+                }
+            }
+            let (found, _) = in_parts(&db, "SELECT 1", &query, 1);
+            let mut found: Vec<i32> = found.split(' ').map(|id| id.parse().unwrap()).collect();
+            found.sort();
+            if found != want {
+                wrong.push(format!(
+                    "{query} in parts: {} rows, not {}",
+                    found.len(),
+                    want.len()
+                ));
+            }
+        }
+    }
     assert!(
         wrong.is_empty(),
         "{} wrong:\n{}",
@@ -2397,7 +2458,10 @@ fn results_in_parts_have_the_rows_with_old_keys() {
          CREATE TABLE gn (g INT, n FLOAT8, v INT, PRIMARY KEY (g, n));
          CREATE TABLE wg (w TEXT, g INT, v INT, PRIMARY KEY (w, g));
          CREATE TABLE gw (g INT, w TEXT, v INT, PRIMARY KEY (g, w));
-         CREATE TABLE idx (v INT PRIMARY KEY, g INT, n FLOAT8, w TEXT)");
+         CREATE TABLE idx (v INT PRIMARY KEY, g INT, n FLOAT8, w TEXT);
+         CREATE INDEX idx_n ON idx (n); CREATE INDEX idx_ng ON idx (n, g);
+         CREATE INDEX idx_w ON idx (w); CREATE INDEX idx_wg ON idx (w, g);
+         CREATE INDEX idx_gn ON idx (g, n); CREATE INDEX idx_gw ON idx (g, w)");
     // Old and new keys take turns.
     let fill = |rest: u32| {
         let rows = format!("FROM generate_series(1, 24) i WHERE i % 2 = {rest}");
@@ -2471,6 +2535,27 @@ fn results_in_parts_have_the_rows_with_old_keys() {
                 wrong.push(format!("{n}: {query}: {found:?}, not {want:?}"));
             }
         }
+        for (key, ranges) in [
+            (
+                &["n"][..],
+                &["n > 3", "n >= 3 AND n < 8", "n = 4", "n = 4.5"][..],
+            ),
+            (
+                &["w"],
+                &["w > '05:00:00'", "w <= '08:00:00'", "w = '08:00:00'"],
+            ),
+            (&["n", "g"], &["n <= 4"]),
+            (&["w", "g"], &["w >= '03:00:00' AND w < '09:00:00'"]),
+            (&["g", "n"], &["g = 1", "g > 0", "g = 1 AND n > 3"]),
+            (
+                &["g", "w"],
+                &["g = 1", "g <= 1", "g = 1 AND w < '08:00:00'"],
+            ),
+            (&["n", "v"], &["g = 1", "n > 3"]),
+            (&["g", "n", "v"], &["g = 1"]),
+        ] {
+            check_parts(&db, "idx", key, ranges, &mut wrong);
+        }
     }
 
     // The same for `-0.0` and NaN.
@@ -2479,8 +2564,14 @@ fn results_in_parts_have_the_rows_with_old_keys() {
          CREATE TABLE gf (g INT, f FLOAT8, v INT, PRIMARY KEY (g, f));
          INSERT INTO f1 VALUES (0, 1), ('NaN', 2), (1, 3), (-1, 4), ('Infinity', 5);
          INSERT INTO fg SELECT f, g, v + 10 * g FROM f1, generate_series(1, 2) g;
-         INSERT INTO gf SELECT g, f, v + 10 * g FROM f1, generate_series(1, 2) g");
-    assert_eq!(use_old_float_keys(&db), 10);
+         INSERT INTO gf SELECT g, f, v + 10 * g FROM f1, generate_series(1, 2) g;
+         CREATE TABLE fx (v INT PRIMARY KEY, g INT, f FLOAT8);
+         CREATE INDEX fx_f ON fx (f); CREATE INDEX fx_fg ON fx (f, g);
+         CREATE TABLE gx (v INT PRIMARY KEY, g INT, f FLOAT8); CREATE INDEX gx_gf ON gx (g, f);
+         INSERT INTO fx SELECT v, g, f FROM gf; INSERT INTO gx SELECT v, g, f FROM gf");
+    assert_eq!(use_old_float_keys(&db), 22);
+    change_like_older_versions(&db, "UPDATE fx SET f = 0.5 WHERE f = 0 AND g = 2");
+    change_like_older_versions(&db, "UPDATE gx SET f = 0.5 WHERE f = 0 AND g = 2");
     let fs = &[
         "f >= 0",
         "f > 0",
@@ -2492,6 +2583,10 @@ fn results_in_parts_have_the_rows_with_old_keys() {
     check_parts(&db, "f1", &["f"], fs, &mut wrong);
     check_parts(&db, "fg", &["f", "g"], fs, &mut wrong);
     check_parts(&db, "gf", &["g", "f"], &["g > 1"], &mut wrong);
+    check_parts(&db, "fx", &["f"], fs, &mut wrong);
+    check_parts(&db, "fx", &["f", "g"], fs, &mut wrong);
+    let gs = &["g > 1", "g = 2", "g = 2 AND f > 0", "g = 1 AND f <= 0"];
+    check_parts(&db, "gx", &["g", "f"], gs, &mut wrong);
     assert!(
         wrong.is_empty(),
         "{} wrong:\n{}",
@@ -2506,7 +2601,12 @@ fn results_in_parts_have_the_rows_with_old_keys() {
          CREATE TABLE fresh_gi (g INT, i INTERVAL, PRIMARY KEY (g, i));
          INSERT INTO fresh_gi SELECT i % 3, i * INTERVAL '1 h' FROM generate_series(1, 9) i;
          INSERT INTO fresh_n SELECT i, i FROM generate_series(1, 9) i;
-         INSERT INTO fresh_w SELECT i || ' h', i FROM generate_series(1, 9) i",
+         INSERT INTO fresh_w SELECT i || ' h', i FROM generate_series(1, 9) i;
+         CREATE TABLE fresh_i (v INT PRIMARY KEY, g INT, n NUMERIC, w TEXT, i INTERVAL);
+         CREATE INDEX fresh_i_n ON fresh_i (n); CREATE INDEX fresh_i_w ON fresh_i (w);
+         CREATE INDEX fresh_i_gi ON fresh_i (g, i);
+         INSERT INTO fresh_i SELECT i, 1, -i, i || ' h', (i || ' h')::interval
+             FROM generate_series(1, 9) i",
     );
     for query in [
         "SELECT g FROM fresh_n ORDER BY n",
@@ -2518,6 +2618,10 @@ fn results_in_parts_have_the_rows_with_old_keys() {
         "SELECT g, i FROM fresh_gi ORDER BY g, i",
         "SELECT v FROM gn ORDER BY g",
         "SELECT v FROM gn WHERE g >= 0",
+        "SELECT v FROM fresh_i ORDER BY n",
+        "SELECT v FROM fresh_i WHERE n > -5 ORDER BY n DESC, v DESC",
+        "SELECT v FROM fresh_i WHERE w > '2' ORDER BY w",
+        "SELECT v FROM fresh_i WHERE g = 1 AND i > '1 h' ORDER BY i",
     ] {
         assert!(in_parts(&db, "SELECT 1", query, 1).1, "{query}");
     }

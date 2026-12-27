@@ -9,7 +9,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::describe::{columns_of, settle_types};
-use super::ordered::{has_odd_keys, is_float, is_sortable, tag_with_odd_keys};
+use super::ordered::{
+    IndexWalk, has_odd_keys, is_float, is_sortable, plan_index_walk, tag_with_odd_keys,
+};
 use super::select::star_columns;
 use super::*;
 use crate::eval::effective_now_us;
@@ -22,6 +24,10 @@ pub static PART_BYTES: AtomicUsize = AtomicUsize::new(256 * 1024);
 /// A `WHERE` with a limit below this stops soon enough, and may use a better index.
 const FEW_ROWS: usize = 1_000;
 
+/// How many bytes to expect in a row that was not read. An index range with fewer entries than this
+/// makes for one part is read as usual.
+const BYTES_PER_ROW: usize = 256;
+
 /// Allows one scan to end after one part, if its rows go on. It is handed down from the statement to
 /// the scan of the table in its `FROM`, and to nothing else, so no other scan can use it.
 #[derive(Default)]
@@ -33,9 +39,8 @@ pub(super) struct Offer {
 /// The rows of a large result that were not read yet.
 pub struct RowStream {
     snapshot: Arc<ReadSnapshot>,
-    /// Keys that are left. `None` after the last part.
-    range: Option<EncodedRange>,
-    backwards: bool,
+    /// Where the rows that are left come from. `None` after the last part.
+    source: Option<Source>,
     table: TableSchema,
     decoder: RowDecoder,
     names: Vec<(Option<String>, String)>,
@@ -56,6 +61,12 @@ pub struct RowStream {
     trgm_limits: trgm::Limits,
 }
 
+enum Source {
+    /// The rows in a range of keys, and whether to begin with the last one.
+    Table(EncodedRange, bool),
+    Index(Box<IndexWalk>),
+}
+
 /// Where the value of an output column comes from.
 enum Output {
     /// A column of the table that no later output needs.
@@ -67,14 +78,14 @@ enum Output {
 impl RowStream {
     /// Was the last row read?
     pub fn is_done(&self) -> bool {
-        self.range.is_none()
+        self.source.is_none()
     }
 
     /// The next rows. There may be none even if [`Self::is_done`] was false.
     fn next_part(&mut self, interrupt: &Interrupt) -> SqlResult<Vec<Vec<Value>>> {
         interrupt.check()?;
         let mut out = Vec::new();
-        let Some((start, end)) = self.range.take() else {
+        let Some(source) = self.source.take() else {
             return Ok(out);
         };
         let mut columns = Columns::new(self.table.id, self.wanted.clone());
@@ -95,10 +106,10 @@ impl RowStream {
         };
         let max_bytes = PART_BYTES.load(Relaxed);
         let mut bytes = 0;
-        let mut last = None;
         let mut row = vec![Value::Null; self.names.len()];
         let shorten = |row: &mut ValueReader<'_>| columns.shorten(row);
-        let mut read = |key: &[u8], raw: &[u8]| -> SqlResult<bool> {
+        // False if this was the last row of the part.
+        let mut read = |raw: &[u8]| -> SqlResult<bool> {
             interrupt.tick()?;
             if self.limit == Some(0) {
                 return Ok(false);
@@ -135,18 +146,39 @@ impl RowStream {
                 *limit -= 1;
             }
             bytes += raw.len();
-            if bytes < max_bytes && self.limit != Some(0) {
-                return Ok(true);
-            }
-            last = Some(key.to_vec());
-            Ok(false)
+            Ok(bytes < max_bytes && self.limit != Some(0))
         };
-        let range = (start.as_deref(), end.as_deref());
-        (self.snapshot)
-            .for_each_in_range(range, self.backwards, Some(&shorten), &mut read)
-            .map_err(scan_error)?;
-        self.range = (last.filter(|_| self.limit != Some(0)))
-            .map(|key| rest_of(start, end, key, self.backwards));
+        let rest = match source {
+            Source::Table((start, end), backwards) => {
+                let mut last = None;
+                (self.snapshot)
+                    .for_each_in_range(
+                        (start.as_deref(), end.as_deref()),
+                        backwards,
+                        Some(&shorten),
+                        |key, raw| {
+                            let goes_on = read(raw)?;
+                            if !goes_on {
+                                last = Some(key.to_vec());
+                            }
+                            Ok(goes_on)
+                        },
+                    )
+                    .map_err(scan_error)?;
+                last.map(|key| Source::Table(rest_of(start, end, key, backwards), backwards))
+            }
+            Source::Index(mut walk) => loop {
+                let Some(key) = walk.next_row(&self.snapshot, interrupt)? else {
+                    break None;
+                };
+                if let Some(raw) = self.snapshot.get_shortened(&key, &shorten)?
+                    && !read(&raw)?
+                {
+                    break (!walk.is_done()).then_some(Source::Index(walk));
+                }
+            },
+        };
+        self.source = rest.filter(|_| self.limit != Some(0));
         let has_right_types = |rows: &mut [Vec<Value>]| {
             let known = (self.columns.iter()).map(|c| (c.name.clone(), Some(c.data_type.clone())));
             settle_types(known.collect(), rows) == self.columns
@@ -610,6 +642,13 @@ impl Session {
         scan: &FirstPart<'_>,
     ) -> SqlResult<Option<KeyedRows>> {
         let table = scan.table;
+        // An enum has become a function that looks up its labels.
+        if scan.where_clause.is_some_and(|w| !only_needs_row(w)) {
+            return Ok(None);
+        }
+        if let Some((walk, snapshot)) = self.index_walk(base, scan)? {
+            return self.take_offer(offer, scan, snapshot, Source::Index(Box::new(walk)));
+        }
         let env = RowEnv::empty(scan.params, &self.branch);
         let (start, end) = match base {
             ScanPlan::SeqScan { .. } => {
@@ -626,10 +665,8 @@ impl Session {
             _ => return Ok(None),
         };
         let stops_early = scan.where_clause.is_some() && scan.limit.is_some_and(|l| l < FEW_ROWS);
-        // An enum has become a function that looks up its labels.
-        let has_other_needs = scan.where_clause.is_some_and(|w| !only_needs_row(w));
         let backwards = match key_order(table, scan.alias, scan.order_by) {
-            Some(backwards) if !stops_early && !has_other_needs => backwards,
+            Some(backwards) if !stops_early => backwards,
             _ => return Ok(None),
         };
         let needs_key_order =
@@ -688,12 +725,74 @@ impl Session {
         if !is_too_large {
             return Ok(Some(rows));
         }
+        self.take_offer(
+            offer,
+            scan,
+            snapshot,
+            Source::Table((start, end), backwards),
+        )
+    }
+
+    /// An index that has the rows in the right order, and what to read it from.
+    fn index_walk(
+        &self,
+        base: &ScanPlan,
+        scan: &FirstPart<'_>,
+    ) -> SqlResult<Option<(IndexWalk, Arc<ReadSnapshot>)>> {
+        let reads_index = matches!(
+            base,
+            ScanPlan::IndexScan { .. }
+                | ScanPlan::KeyLookup(_)
+                | ScanPlan::IndexRangeScan { index: Some(_), .. }
+        );
+        let sorts_all = matches!(base, ScanPlan::SeqScan { .. })
+            && scan.where_clause.is_none()
+            && key_order(scan.table, scan.alias, scan.order_by).is_none();
+        if !reads_index && !sorts_all || scan.limit.is_some_and(|l| l < FEW_ROWS) {
+            return Ok(None);
+        }
+        let planning = Planning {
+            view: scan.view,
+            env: &RowEnv::empty(scan.params, &self.branch),
+            interrupt: &self.interrupt,
+            max_lookup_cost: u64::MAX,
+        };
+        let min_entries = PART_BYTES.load(Relaxed) / BYTES_PER_ROW;
+        let walk = plan_index_walk(scan, base, min_entries, (&planning, &self.db_prefix))?;
+        let Some(walk) = walk else {
+            return Ok(None);
+        };
+        if let Some(snapshot) = scan.snapshot {
+            return Ok(Some((walk, Arc::clone(snapshot))));
+        }
+        // The transaction may have written rows, or the whole index.
+        let rows = row_prefix(scan.table.id);
+        let rows = (rows.clone(), next_prefix(&rows));
+        let mut snapshot = None;
+        for (start, end) in walk.ranges().chain([&rows]) {
+            let scope = |key: &[u8]| [&self.db_prefix[..], key].concat();
+            let (start, end) = (scope(start), end.as_deref().map(scope));
+            snapshot = self.plain_snapshot(Some(&start), end.as_deref())?;
+            if snapshot.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(snapshot.map(|snapshot| (walk, snapshot)))
+    }
+
+    /// End the scan, and leave a stream that reads all rows of `source`.
+    fn take_offer(
+        &self,
+        offer: &Offer,
+        scan: &FirstPart<'_>,
+        snapshot: Arc<ReadSnapshot>,
+        source: Source,
+    ) -> SqlResult<Option<KeyedRows>> {
         let stream = Box::new(RowStream {
             snapshot,
-            range: Some((start, end)),
-            backwards,
-            table: table.clone(),
-            decoder,
+            source: Some(source),
+            table: scan.table.clone(),
+            decoder: RowDecoder::new(scan.table),
             names: scan.names.to_vec(),
             types: scan.types.to_vec(),
             wanted: Vec::new(),
