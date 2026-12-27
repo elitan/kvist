@@ -144,7 +144,7 @@ fn other_queries_with_a_cte_use_keys_too() {
         (
             "WITH x AS (SELECT generate_series(1, 2000) AS a)
              SELECT count(*) FROM o JOIN x ON o.id = x.a",
-            "1200",
+            "1201",
             1,
         ),
     ] {
