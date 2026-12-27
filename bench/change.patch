@@ -1,8 +1,18 @@
 diff --git a/crates/kvist-sql/src/executor.rs b/crates/kvist-sql/src/executor.rs
-index 66c26b78c..ded5721be 100644
+index 5057d93d8..3439d1069 100644
 --- a/crates/kvist-sql/src/executor.rs
 +++ b/crates/kvist-sql/src/executor.rs
-@@ -1250,6 +1250,8 @@ pub struct Session {
+@@ -93,6 +93,9 @@ mod netting_tests;
+ mod next_table;
+ mod ordered;
+ mod ordered_join;
++#[cfg(test)]
++mod outer_join_tests;
++mod outer_joins;
+ mod procedures;
+ #[cfg(test)]
+ mod relation_name_tests;
+@@ -1248,6 +1251,8 @@ pub struct Session {
      visited_views: RefCell<HashSet<Vec<u8>>>,
      /// Views and subqueries in `FROM` run as they are written, see `derived.rs`.
      as_written: Cell<bool>,
@@ -11,7 +21,7 @@ index 66c26b78c..ded5721be 100644
      /// Those that the running search for enums has seen. Without this, views that name each other
      /// several times would take exponential time.
      enums_of_views: RefCell<Option<enums::EnumsOfViews>>,
-@@ -1481,6 +1483,7 @@ impl Session {
+@@ -1479,6 +1484,7 @@ impl Session {
              view_depth: Cell::new(0),
              visited_views: RefCell::default(),
              as_written: Cell::new(false),
@@ -19,6 +29,94 @@ index 66c26b78c..ded5721be 100644
              enums_of_views: RefCell::default(),
              index_use: Cell::default(),
              subqueries: RefCell::default(),
+@@ -5928,7 +5934,7 @@ impl Session {
+                 });
+                 Ok((cols, rows))
+             }
+-            SetExpr::Select(sel) => {
++            SetExpr::Select(sel) => self.with_inner_joins(sel, ctes, |sel| {
+                 if let Some(found) = self.exec_merged(sel, params, ctes, order_by, limit_hint)? {
+                     return Ok(found);
+                 }
+@@ -5942,7 +5948,7 @@ impl Session {
+                     rows: None,
+                 };
+                 self.exec_select(sel, params, ctes, order_by, limit_hint, offer, first)
+-            }
++            }),
+             SetExpr::Query(q) => {
+                 let qr = self.exec_query_with_ctes(q, params, ctes)?;
+                 Ok((qr.columns, qr.rows))
+@@ -10063,7 +10069,10 @@ impl Session {
+                         let merged = self.merge(sel, order_by, &CteMap::new())?;
+                         Ok(merged.map(|m| (m.sel, m.order_by)))
+                     },
+-                    inside: &|sel| self.query_inside(sel, params),
++                    inside: &|sel| {
++                        let query = self.query_inside(sel, params)?;
++                        Ok(query.map(|q| self.explained_joins(&q).into_owned()))
++                    },
+                     depth: Cell::new(0),
+                 };
+                 let env = RowEnv::empty(params, &self.branch);
+@@ -10074,7 +10083,7 @@ impl Session {
+                         interrupt: &self.interrupt,
+                         max_lookup_cost: u64::MAX,
+                     };
+-                    format_explain_query(q, &tables, &planning)
++                    format_explain_query(&self.explained_joins(q), &tables, &planning)
+                 })?
+             }
+             other => vec![format!("Execute {:?}", std::mem::discriminant(other))],
+diff --git a/crates/kvist-sql/src/executor/derived.rs b/crates/kvist-sql/src/executor/derived.rs
+index e27423233..605ae53d3 100644
+--- a/crates/kvist-sql/src/executor/derived.rs
++++ b/crates/kvist-sql/src/executor/derived.rs
+@@ -25,7 +25,7 @@ const MAX_NODES: usize = 10_000;
+ type Types = Vec<DataType>;
+ 
+ /// Finds calls that may give another result the next time, or do more than that, also in views.
+-struct Purity<'a> {
++pub(super) struct Purity<'a> {
+     session: &'a Session,
+     seen: HashSet<(String, String)>,
+ }
+@@ -42,7 +42,7 @@ fn is_pure_call(call: &Expr, name: &str) -> bool {
+ }
+ 
+ impl<'a> Purity<'a> {
+-    fn new(session: &'a Session) -> Self {
++    pub(super) fn new(session: &'a Session) -> Self {
+         Self {
+             session,
+             seen: HashSet::new(),
+@@ -107,7 +107,7 @@ impl<'a> Purity<'a> {
+         }
+     }
+ 
+-    fn select(&mut self, sel: &SelectStmt) -> SqlResult<bool> {
++    pub(super) fn select(&mut self, sel: &SelectStmt) -> SqlResult<bool> {
+         Ok(self.exprs(outputs(sel))? && self.rows(sel)?)
+     }
+ 
+@@ -491,7 +491,7 @@ impl Session {
+ 
+     /// May a query work whose changed form failed with `e`? Not if the statement was stopped, has to
+     /// run again as a whole, or ran out of something.
+-    fn if_original_may_work(&self, e: SqlError) -> SqlResult<()> {
++    pub(super) fn if_original_may_work(&self, e: SqlError) -> SqlResult<()> {
+         if matches!(e.sqlstate().get(..2), Some("40" | "53" | "57" | "58")) {
+             return Err(e);
+         }
+@@ -499,7 +499,7 @@ impl Session {
+     }
+ 
+     /// Run a query again after a changed form of it has failed.
+-    fn run_as_written<T>(&self, run: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
++    pub(super) fn run_as_written<T>(&self, run: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
+         self.where_done.set(false);
+         let before = self.as_written.replace(true);
+         let res = run();
 diff --git a/crates/kvist-sql/src/executor/functions.rs b/crates/kvist-sql/src/executor/functions.rs
 index 8563f7da6..6fcfce477 100644
 --- a/crates/kvist-sql/src/executor/functions.rs
@@ -32,29 +130,444 @@ index 8563f7da6..6fcfce477 100644
              enums_of_views: RefCell::default(),
              subqueries: RefCell::default(),
 diff --git a/crates/kvist-sql/src/executor/outer_join_tests.rs b/crates/kvist-sql/src/executor/outer_join_tests.rs
-index e5d923a6a..0530b30ad 100644
---- a/crates/kvist-sql/src/executor/outer_join_tests.rs
+new file mode 100644
+index 000000000..9052995c6
+--- /dev/null
 +++ b/crates/kvist-sql/src/executor/outer_join_tests.rs
-@@ -7,7 +7,7 @@ use rand::rngs::StdRng;
- use rand::seq::IndexedRandom;
- use rand::{Rng, SeedableRng};
- 
--use super::outer_joins::STRICT_FUNCTIONS;
+@@ -0,0 +1,722 @@
++//! Queries give the same rows with inner joins in place of outer ones, and never fail because of it.
++
++use std::sync::Arc;
++
++use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
++use rand::rngs::StdRng;
++use rand::seq::IndexedRandom;
++use rand::{Rng, SeedableRng};
++
 +use super::outer_joins::{Joins, STRICT_FUNCTIONS};
- use super::*;
- 
- fn session() -> Session {
-@@ -424,6 +424,56 @@ fn queries_do_not_start_to_fail() {
-     assert_eq!(rows(&mut s, sql).unwrap_err().sqlstate(), "22012");
- }
- 
++use super::*;
++
++fn session() -> Session {
++    let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
++    let clock = Arc::new(SystemClock);
++    let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
++    Session::new(store, "main")
++}
++
++fn rows(s: &mut Session, sql: &str) -> SqlResult<Vec<String>> {
++    let result = s.execute_sql(sql)?.pop().unwrap();
++    Ok(result.rows.iter().map(|r| format!("{r:?}")).collect())
++}
++
++fn as_written(s: &mut Session, sql: &str) -> SqlResult<Vec<String>> {
++    s.as_written.set(true);
++    let rows = rows(s, sql);
++    s.as_written.set(false);
++    rows
++}
++
++fn sorted(mut rows: Vec<String>) -> Vec<String> {
++    rows.sort();
++    rows
++}
++
++/// The joins that a query runs with, such as `LI` for `LEFT JOIN` and `JOIN`.
++fn joins(s: &mut Session, sql: &str) -> String {
++    let plan = (s.execute_sql(&format!("EXPLAIN {sql}"))).unwrap_or_else(|e| panic!("{sql}: {e}"));
++    let lines = plan[0].rows.iter().map(|r| r[0].to_pg_text());
++    lines
++        .filter(|l| l.contains("Join"))
++        .map(|l| l[l.rfind('(').unwrap() + 1..].chars().next().unwrap())
++        .collect()
++}
++
++/// Note a query that does not run with the `expected` joins, so that one run shows all of them.
++fn check(s: &mut Session, wrong: &mut Vec<String>, sql: &str, expected: &str) {
++    match s.execute_sql(&format!("EXPLAIN {sql}")) {
++        Err(e) => wrong.push(format!("{sql}: {e}")),
++        Ok(_) => match joins(s, sql) {
++            found if found == expected => {}
++            found => wrong.push(format!("{sql}: {found}, not {expected}")),
++        },
++    }
++}
++
++const TABLES: &str = "
++    CREATE TABLE a (id INT PRIMARY KEY, x INT, b_id INT, v INT, s TEXT, ok BOOL);
++    CREATE TABLE b (id INT PRIMARY KEY, y INT, a_id INT, v INT, s TEXT, tags INT[]);
++    CREATE TABLE c (id INT PRIMARY KEY, z INT, b_id INT, v INT, s TEXT);
++    CREATE INDEX ON a (b_id); CREATE INDEX ON b (y); CREATE INDEX ON b (a_id);
++    CREATE INDEX ON c (z, b_id); CREATE INDEX ON c (s);
++    CREATE VIEW ab AS SELECT a.id, b.y FROM a LEFT JOIN b ON b.id = a.b_id;";
++
++#[test]
++fn only_strict_conditions_count() {
++    let mut s = session();
++    s.execute_sql(TABLES).unwrap();
++    s.execute_sql(
++        "CREATE FUNCTION own(INT) RETURNS INT LANGUAGE sql IMMUTABLE AS 'SELECT 1'; CREATE SEQUENCE q",
++    )
++    .unwrap();
++    let mut wrong = Vec::new();
++    let ab = "SELECT a.id FROM a LEFT JOIN b ON b.id = a.b_id WHERE";
++    for condition in [
++        "b.y = 1",
++        "y = 1",
++        "1 <> b.y",
++        "b.y > a.x",
++        "b.s LIKE 'a%'",
++        "b.s NOT LIKE 'a%'",
++        "b.s ILIKE 'a%'",
++        "b.s ~ 'a'",
++        "b.y IN (1, NULL)",
++        "b.y NOT IN (1, 2)",
++        "b.y BETWEEN 1 AND 2",
++        "b.y NOT BETWEEN 1 AND 2",
++        "b.y BETWEEN SYMMETRIC 2 AND 1",
++        "a.x BETWEEN b.y AND 3",
++        "b.id IS NOT NULL",
++        "NOT b.y = 1",
++        "NOT (b.y = 1 OR b.y = 2)",
++        "NOT (b.y = 1 AND b.v = 2)",
++        "(b.y = 1) IS TRUE",
++        "(b.y = 1) IS FALSE",
++        "(b.y = 1) IS NOT UNKNOWN",
++        "a.x = 1 AND b.y = 1",
++        "(b.y = 1 OR b.v = 2)",
++        "(b.y = 1 OR b.v = 2 AND a.x = 1)",
++        "b.y + 1 = 3",
++        "-b.y = 3",
++        "b.y::text = '1'",
++        "lower(b.s) = 'a'",
++        "length(trim(b.s)) > 1",
++        "b.y = ANY(ARRAY[1, 2])",
++        "1 = ANY(b.tags)",
++        "b.tags[1] = 1",
++        "b.y IN (SELECT z FROM c)",
++        "public.b.y = 1",
++        "b.y = (SELECT 1)",
++        "b.y = NULL",
++        "(b.y, a.x) = (1, 2)",
++    ] {
++        // An element of an array is left as it is, to be safe.
++        let expected = if condition.contains('[') && !condition.contains("ANY") {
++            "L"
++        } else {
++            "I"
++        };
++        check(&mut s, &mut wrong, &format!("{ab} {condition}"), expected);
++    }
++    for condition in [
++        "b.id IS NULL",
++        "a.x = 1",
++        "(b.y = 1 OR a.x = 1)",
++        "(b.y = 1 OR b.y IS NULL)",
++        "b.y IS DISTINCT FROM 1",
++        "b.y IS NOT DISTINCT FROM NULL",
++        "b.y IS NOT DISTINCT FROM a.x",
++        "(b.y = 1) IS NOT TRUE",
++        "(b.y = 1) IS NOT FALSE",
++        "(b.y = 1) IS UNKNOWN",
++        "coalesce(b.y, 1) = 1",
++        "CASE WHEN b.y = 1 THEN false ELSE true END",
++        "NOT (b.y = 1 AND a.x = 1)",
++        "NOT (a.x BETWEEN b.y AND 3)",
++        "b.y NOT IN (SELECT z FROM c)",
++        "b.y > ALL(ARRAY[1, 2])",
++        "b.y > ALL(SELECT z FROM c)",
++        "own(b.y) = 1",
++        "greatest(b.y, 1) = 1",
++        "concat(b.s, 'a') = 'a'",
++        "num_nulls(b.y) = 1",
++        "b.tags || 1 = ARRAY[1]",
++        "EXISTS (SELECT FROM c WHERE c.b_id = b.id)",
++        "a.x = (SELECT count(*) FROM c WHERE c.z = b.y)",
++        "b IS NULL",
++        "to_jsonb(b) IS NULL",
++        // These may have an effect each time that they run.
++        "b.y = nextval('q')",
++        "b.y = own(1)",
++    ] {
++        check(&mut s, &mut wrong, &format!("{ab} {condition}"), "L");
++    }
++    assert!(wrong.is_empty(), "{wrong:#?}");
++}
++
++#[test]
++fn joins_that_change_and_those_that_stay() {
++    let mut s = session();
++    s.execute_sql(TABLES).unwrap();
++    let mut wrong = Vec::new();
++    for (from, expected) in [
++        ("a RIGHT JOIN b ON b.id = a.b_id WHERE a.x = 1", "I"),
++        ("a RIGHT JOIN b ON b.id = a.b_id WHERE b.y = 1", "R"),
++        ("a FULL JOIN b ON b.id = a.b_id WHERE a.x = 1", "L"),
++        ("a FULL JOIN b ON b.id = a.b_id WHERE b.y = 1", "R"),
++        ("a FULL JOIN b ON b.id = a.b_id WHERE b.y = a.x", "I"),
++        ("a FULL JOIN b ON b.id = a.b_id", "F"),
++        // The condition on `c` also needs a row of `b`, to join with.
++        (
++            "a LEFT JOIN b ON b.id = a.b_id LEFT JOIN c ON c.b_id = b.id WHERE c.z = 1",
++            "II",
++        ),
++        (
++            "a LEFT JOIN b ON b.id = a.b_id LEFT JOIN c ON c.b_id = a.id WHERE c.z = 1",
++            "LI",
++        ),
++        (
++            "a LEFT JOIN b ON b.id = a.b_id LEFT JOIN c ON c.b_id = b.id WHERE b.y = 1",
++            "IL",
++        ),
++        (
++            "a LEFT JOIN b ON b.id = a.b_id JOIN c ON c.b_id = b.id",
++            "II",
++        ),
++        (
++            "a LEFT JOIN b ON b.id = a.b_id LEFT JOIN c ON c.b_id = b.id",
++            "LL",
++        ),
++        (
++            "a LEFT JOIN b ON b.id = a.b_id RIGHT JOIN c ON c.b_id = b.id",
++            "IR",
++        ),
++        (
++            "a LEFT JOIN b ON b.id = a.b_id FULL JOIN c ON c.b_id = b.id",
++            "LF",
++        ),
++        (
++            "a LEFT JOIN b ON b.id = a.b_id FULL JOIN c ON c.b_id = b.id WHERE c.z = 1",
++            "IR",
++        ),
++        (
++            "a LEFT JOIN b ON b.id = a.b_id FULL JOIN c ON c.b_id = b.id WHERE a.x = 1",
++            "LL",
++        ),
++        (
++            "a LEFT JOIN (b JOIN c ON c.b_id = b.id) ON b.id = a.b_id WHERE c.z = 1",
++            "I",
++        ),
++        ("a, b LEFT JOIN c ON c.b_id = b.id WHERE c.z = a.x", "CI"),
++        // A merged column is that of the left table.
++        ("a LEFT JOIN b USING (id) WHERE id = 1", "L"),
++        ("a LEFT JOIN b USING (id) WHERE b.id = 1", "I"),
++        ("a LEFT JOIN b USING (id) WHERE b.y = 1", "I"),
++        // Its value could be another one that is equal.
++        ("a FULL JOIN b USING (id) WHERE id = 1", "F"),
++        ("a FULL JOIN b USING (id) WHERE a.x = 1", "F"),
++        ("a RIGHT JOIN b USING (id) WHERE a.x = 1", "R"),
++        // Tables that are not plain.
++        (
++            "a LEFT JOIN (SELECT id AS k, y FROM b) u ON u.k = a.b_id WHERE u.y = 1",
++            "I",
++        ),
++        (
++            "a LEFT JOIN (SELECT id AS k, y FROM b) u ON u.k = a.b_id WHERE k = 1",
++            "I",
++        ),
++        // The condition goes into the view.
++        ("ab WHERE y = 1", "I"),
++        ("ab WHERE ab.id = 1", "L"),
++        (
++            "(SELECT a.id, b.y FROM a LEFT JOIN b ON b.id = a.b_id) u WHERE u.y = 1",
++            "I",
++        ),
++        ("a LEFT JOIN ab ON ab.id = a.id WHERE ab.y = 1", "I"),
++        (
++            "a LEFT JOIN LATERAL (SELECT b.* FROM b WHERE b.a_id = a.id) l ON true WHERE l.y = 1",
++            "I",
++        ),
++        (
++            "a LEFT JOIN LATERAL (SELECT a.x) l ON true WHERE l.x = 1",
++            "I",
++        ),
++        (
++            "a LEFT JOIN generate_series(1, 3) g ON g = a.x WHERE g > 1",
++            "I",
++        ),
++        (
++            "a LEFT JOIN unnest(ARRAY[1, 2]) AS u(n) ON u.n = a.x WHERE u.n = 1",
++            "I",
++        ),
++        ("a LEFT JOIN a b ON b.id = a.b_id WHERE b.x = 1", "I"),
++        ("a LEFT JOIN a b ON b.id = a.b_id WHERE a.x = 1", "L"),
++    ] {
++        check(
++            &mut s,
++            &mut wrong,
++            &format!("SELECT count(*) FROM {from}"),
++            expected,
++        );
++    }
++    assert!(wrong.is_empty(), "{wrong:#?}");
++    for (sql, code) in [
++        (
++            "SELECT count(*) FROM a LEFT JOIN b ON b.id = a.b_id WHERE v = 1",
++            "42702",
++        ),
++        (
++            "SELECT count(*) FROM a LEFT JOIN b ON b.id = a.b_id WHERE b.nope = 1",
++            "42703",
++        ),
++        (
++            "SELECT count(*) FROM a LEFT JOIN b ON b.id = a.b_id WHERE b.y = 1 AND nope",
++            "42703",
++        ),
++    ] {
++        assert_eq!(rows(&mut s, sql).unwrap_err().sqlstate(), code, "{sql}");
++    }
++}
++
++#[test]
++fn strict_functions_return_null_for_any_null() {
++    let mut s = session();
++    let calls = [
++        "abs(1)",
++        "btrim('a')",
++        "btrim('a', 'b')",
++        "ceil(1.5)",
++        "ceiling(1.5)",
++        "char_length('a')",
++        "character_length('a')",
++        "date_part('day', now())",
++        "date_trunc('day', now())",
++        "date_trunc('day', now(), 'UTC')",
++        "extract(day FROM now())",
++        "floor(1.5)",
++        "left('a', 1)",
++        "length('a')",
++        "lower('a')",
++        "ltrim('a')",
++        "ltrim('a', 'b')",
++        "md5('a')",
++        "octet_length('a')",
++        "position('a' IN 'b')",
++        "power(2, 3)",
++        "replace('a', 'b', 'c')",
++        "right('a', 1)",
++        "round(1.5)",
++        "round(1.5, 1)",
++        "rtrim('a')",
++        "rtrim('a', 'b')",
++        "split_part('a', 'b', 1)",
++        "sqrt(4)",
++        "starts_with('a', 'b')",
++        "strpos('a', 'b')",
++        "substr('a', 1)",
++        "substr('a', 1, 1)",
++        "substring('a' FROM 1 FOR 1)",
++        "substring('a' FROM 'b')",
++        "trim('a')",
++        "trunc(1.5)",
++        "trunc(1.5, 1)",
++        "upper('a')",
++    ];
++    let mut seen = HashSet::new();
++    for call in calls {
++        let Statement::Query(query) = crate::parser::parse_one(&format!("SELECT {call}")).unwrap()
++        else {
++            panic!("{call}")
++        };
++        let SetExpr::Select(sel) = &query.body else {
++            panic!("{call}")
++        };
++        let SelectItem::Expr { expr, .. } = &sel.projection[0] else {
++            panic!("{call}")
++        };
++        let Expr::Function { name, args, .. } = expr else {
++            panic!("{call}")
++        };
++        seen.insert(name.to_ascii_lowercase());
++        for i in 0..args.len() {
++            let mut sel = sel.clone();
++            if let SelectItem::Expr {
++                expr: Expr::Function { args, .. },
++                ..
++            } = &mut sel.projection[0]
++            {
++                args[i] = Expr::Literal(Value::Null);
++            }
++            let body = SetExpr::Select(sel);
++            let query = Query {
++                body,
++                ..query.clone()
++            };
++            let result = s
++                .exec_query(&query, &[], None)
++                .unwrap_or_else(|e| panic!("{call} {i}: {e}"));
++            assert_eq!(result.rows, [[Value::Null]], "{call}, argument {i}");
++        }
++    }
++    let missing: Vec<_> = STRICT_FUNCTIONS
++        .iter()
++        .filter(|f| !seen.contains(**f))
++        .collect();
++    // `trim` is parsed as `btrim`.
++    assert!(
++        missing.iter().all(|f| **f == "trim"),
++        "not tested: {missing:?}"
++    );
++}
++
++/// A name that no table of the query has belongs to a query around it.
++#[test]
++fn names_of_outer_queries_say_nothing() {
++    let mut s = session();
++    s.execute_sql(TABLES).unwrap();
++    s.execute_sql(
++        "INSERT INTO a (id, b_id, x) VALUES (1, 1, 5), (2, NULL, 6);
++         INSERT INTO b (id, y) VALUES (1, 1), (2, 2);
++         INSERT INTO c (id, z, b_id) VALUES (1, 1, 1), (2, 2, 9)",
++    )
++    .unwrap();
++    for (from, counts) in [
++        ("a LEFT JOIN c ON c.b_id = a.id WHERE y = 1", [2, 0]),
++        ("a LEFT JOIN c ON c.b_id = a.id WHERE b.y = 1", [2, 0]),
++        ("a LEFT JOIN c ON c.b_id = a.id WHERE c.z = b.y", [1, 0]),
++        (
++            "a LEFT JOIN c ON c.b_id = a.id WHERE c.z IS NULL AND b.y = 1",
++            [1, 0],
++        ),
++        // This `b` is another one.
++        ("a LEFT JOIN b ON b.id = a.b_id WHERE b.y = 1", [1, 1]),
++    ] {
++        let sql = format!("SELECT (SELECT count(*) FROM {from}) FROM b ORDER BY id");
++        let expected = counts.map(|n| format!("[Int64({n})]"));
++        assert_eq!(as_written(&mut s, &sql).unwrap(), expected, "{sql}");
++        assert_eq!(rows(&mut s, &sql).unwrap(), expected, "{sql}");
++    }
++}
++
++/// An inner join may apply a condition to rows that have no match.
++#[test]
++fn queries_do_not_start_to_fail() {
++    let mut s = session();
++    s.execute_sql(TABLES).unwrap();
++    s.execute_sql(
++        "INSERT INTO a (id, b_id, x) VALUES (1, 1, 5), (2, NULL, 6);
++         INSERT INTO b (id, v, s, y) VALUES (1, 2, '7', 2), (2, 0, 'x', 0)",
++    )
++    .unwrap();
++    for sql in [
++        "SELECT a.id FROM a LEFT JOIN b ON b.id = a.b_id WHERE 10 / b.v = 5",
++        "SELECT a.id FROM a LEFT JOIN b ON b.id = a.b_id WHERE b.s::int = 7",
++        "SELECT a.id FROM b RIGHT JOIN a ON b.id = a.b_id WHERE b.s::int = 7",
++        "SELECT id FROM ab WHERE 10 / y = 5",
++    ] {
++        assert_eq!(joins(&mut s, sql), "I", "{sql}");
++        assert_eq!(as_written(&mut s, sql).unwrap(), ["[Int64(1)]"], "{sql}");
++        assert_eq!(rows(&mut s, sql).unwrap(), ["[Int64(1)]"], "{sql}");
++    }
++    let sql = "SELECT a.id FROM a LEFT JOIN b ON b.id = a.b_id WHERE 10 / (b.v - 2) = 5";
++    assert_eq!(rows(&mut s, sql).unwrap_err().sqlstate(), "22012");
++}
++
 +/// How the subqueries of the last statement ran.
 +fn joins_of_subqueries(s: &Session) -> Vec<&'static str> {
 +    let subqueries = s.subqueries.borrow();
 +    let names = subqueries.values().map(|sq| match sq.joins() {
 +        Joins::Unknown => "unknown",
-+        Joins::AsWritten => "as written",
-+        Joins::Inner(_) => "inner",
++        Joins::Known { inner: None, .. } => "as written",
++        Joins::Known { inner: Some(_), .. } => "inner",
 +    });
 +    names.collect()
 +}
@@ -98,13 +611,226 @@ index e5d923a6a..0530b30ad 100644
 +    }
 +}
 +
- struct Gen(StdRng);
- 
- impl Gen {
-@@ -579,6 +629,17 @@ fn random_queries_give_the_same_rows() {
-                 assert_eq!(sorted(rows), expected, "seed {seed}: {hidden}");
-             }
-             let from = &sql[..sql.find(" ORDER BY").unwrap_or(sql.len())];
++#[test]
++fn joins_of_subqueries_do_not_depend_on_values() {
++    let mut s = session();
++    s.execute_sql(TABLES).unwrap();
++    s.execute_sql(
++        "INSERT INTO a (id, b_id, x) VALUES (1, 1, NULL), (2, 1, 2), (3, 2, NULL), (4, NULL, 2);
++         INSERT INTO b (id, v) VALUES (1, 2), (2, NULL)",
++    )
++    .unwrap();
++    for order in ["", " DESC"] {
++        let sql = format!(
++            "SELECT o.id, (SELECT count(*) FROM a LEFT JOIN b ON b.id = a.b_id
++                           WHERE b.v = o.x OR b.v = $1 AND a.id = o.id)
++             FROM a o ORDER BY 1{order}"
++        );
++        let stmt = parse_sql(&sql).unwrap().remove(0);
++        for param in [Value::Null, Value::Int64(2)] {
++            let mut run = |as_written| {
++                s.as_written.set(as_written);
++                let result = s.execute_stmt(&stmt, std::slice::from_ref(&param));
++                s.as_written.set(false);
++                result.unwrap().rows
++            };
++            assert_eq!(run(false), run(true), "{sql} {param:?}");
++        }
++    }
++}
++
++/// A subquery must not keep the joins that it had before, as `v` is in another table then.
++#[test]
++fn joins_of_subqueries_follow_the_schema() {
++    let query = |change: &str| {
++        format!(
++            "SELECT o.id, (SELECT count(*) FROM t LEFT JOIN u ON u.id = t.u_id
++                           WHERE v = 2 AND t.id >= o.id), {change}
++             FROM generate_series(1, 3) o(id)"
++        )
++    };
++    for change in [
++        "set_config('search_path', 'later', false) IS NULL",
++        "CASE WHEN o.id = 1 THEN move_column() END IS NULL",
++    ] {
++        let results = [true, false].map(|as_written| {
++            let mut s = session();
++            s.execute_sql(
++                "CREATE TABLE t (id INT, u_id INT); CREATE TABLE u (id INT, v INT);
++                 INSERT INTO t VALUES (1, 1), (2, 1), (3, NULL); INSERT INTO u VALUES (1, 2);
++                 CREATE SCHEMA later;
++                 CREATE TABLE later.t (id INT, u_id INT, v INT); CREATE TABLE later.u (id INT);
++                 INSERT INTO later.t VALUES (1, 1, 2), (2, 1, 2), (3, NULL, 2);
++                 CREATE FUNCTION move_column() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN
++                     ALTER TABLE u DROP COLUMN v;
++                     ALTER TABLE t ADD COLUMN v INT DEFAULT 2;
++                     RETURN 1;
++                 END $$",
++            )
++            .unwrap();
++            s.as_written.set(as_written);
++            rows(&mut s, &query(change)).map_err(|e| e.to_string())
++        });
++        eprintln!("{change}: {results:?}");
++        assert_eq!(results[0], results[1], "{change}");
++    }
++}
++
++struct Gen(StdRng);
++
++impl Gen {
++    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
++        from.choose(&mut self.0).unwrap()
++    }
++
++    fn value(&mut self) -> String {
++        match self.0.random_range(0..5) {
++            0 => "NULL".into(),
++            _ => self.0.random_range(0..5).to_string(),
++        }
++    }
++
++    fn fill(&mut self, s: &mut Session) {
++        let (id, text) = (["1", "2", "3", "4", "5", "6"], ["NULL", "'a'", "'B'", "''"]);
++        for table in ["a", "b", "c"] {
++            for id in &id[..self.0.random_range(0..=id.len())] {
++                let [x, other, v] = [(); 3].map(|()| self.value());
++                let text = self.pick(&text);
++                let last = match table {
++                    "a" => format!(", {}", self.pick(&["NULL", "true", "false"])),
++                    "b" => format!(
++                        ", {}",
++                        self.pick(&["NULL", "'{}'", "'{1,NULL}'", "'{2,3}'"])
++                    ),
++                    _ => String::new(),
++                };
++                let sql =
++                    format!("INSERT INTO {table} VALUES ({id}, {x}, {other}, {v}, {text}{last})");
++                s.execute_sql(&sql).unwrap();
++            }
++        }
++    }
++
++    /// A column with a number of one of the first `n` tables.
++    fn column(&mut self, n: usize) -> String {
++        let table = self.0.random_range(0..n);
++        let own = [
++            ["id", "x", "b_id", "v"],
++            ["id", "y", "a_id", "v"],
++            ["id", "z", "b_id", "v"],
++        ];
++        format!("t{table}.{}", self.pick(&own[table % 3]))
++    }
++
++    fn condition(&mut self, n: usize, depth: usize) -> String {
++        if depth > 0 && self.0.random_ratio(1, 2) {
++            let [l, r] = [(); 2].map(|()| self.condition(n, depth - 1));
++            return match self.0.random_range(0..6) {
++                0..3 => format!("({l} AND {r})"),
++                3..5 => format!("({l} OR {r})"),
++                _ => format!("NOT ({l})"),
++            };
++        }
++        let (c, d) = (self.column(n), self.column(n));
++        let (v, w) = (self.value(), self.value());
++        let op = self.pick(&["=", "=", "=", "<>", "<", ">="]);
++        let text = format!("t{}.s", self.0.random_range(0..n));
++        match self.0.random_range(0..24) {
++            0..5 => format!("{c} {op} {v}"),
++            5..7 => format!("{c} {op} {d}"),
++            7 => format!("{c} IS NULL"),
++            8 => format!("{c} IS NOT NULL"),
++            9 => format!("{c} IN ({v}, {w})"),
++            10 => format!("{c} NOT IN ({v}, {w})"),
++            11 => format!("{c} BETWEEN {v} AND {d}"),
++            12 => format!("{c} NOT BETWEEN {v} AND {d}"),
++            13 => format!(
++                "({c} {op} {v}) IS {}",
++                self.pick(&["TRUE", "FALSE", "NOT TRUE", "UNKNOWN"])
++            ),
++            14 => format!("coalesce({c}, {d}) {op} {v}"),
++            15 => format!("{c} IS DISTINCT FROM {d}"),
++            16 => format!("{c} + {d} {op} {v}"),
++            17 => format!("6 / {c} {op} 2"),
++            18 => format!("lower({text}) = 'b'"),
++            19 => format!("{text} LIKE 'a%'"),
++            20 => format!("{c} IN (SELECT z FROM c)"),
++            21 => format!("{c} NOT IN (SELECT y FROM b)"),
++            22 => format!("{c} = ANY(ARRAY[{v}, {w}]::int[])"),
++            _ => format!("abs({c}) > ALL(SELECT x FROM a WHERE a.id < {d})"),
++        }
++    }
++
++    /// The query, and the same with conditions that no join can use.
++    fn query(&mut self) -> [String; 2] {
++        let n = self.0.random_range(2..=4);
++        let mut from = "a t0".to_string();
++        let mut hidden = from.clone();
++        for i in 1..n {
++            let join = self.pick(&["LEFT", "LEFT", "LEFT", "RIGHT", "FULL", "INNER"]);
++            let table = ["a", "b", "c"][i % 3];
++            // The same column in two joins would be ambiguous.
++            if i == 1 && self.0.random_ratio(1, 6) {
++                let sql = format!(" {join} JOIN {table} t{i} USING (id)");
++                from += &sql;
++                hidden += &sql;
++                continue;
++            }
++            let mine = format!(
++                "t{i}.{}",
++                self.pick(&["id", "b_id", "v"])
++                    .replace("b_id", if i % 3 == 1 { "a_id" } else { "b_id" })
++            );
++            let mut on = format!("{mine} = {}", self.column(i));
++            if self.0.random_ratio(1, 3) {
++                on = format!("{on} AND {}", self.condition(i + 1, 1));
++            }
++            from += &format!(" {join} JOIN {table} t{i} ON {on}");
++            hidden += &format!(" {join} JOIN {table} t{i} ON coalesce({on}, false)");
++        }
++        let condition = self.condition(n, 2);
++        let items: Vec<String> = (0..n).map(|i| format!("t{i}.*")).collect();
++        let end = match self.0.random_range(0..4) {
++            0 => {
++                let keys: Vec<String> = (0..n).map(|i| format!("t{i}.id")).collect();
++                format!(" ORDER BY t0.v, {} LIMIT 3", keys.join(", "))
++            }
++            _ => String::new(),
++        };
++        let sql = |from: &str, condition: &str| {
++            format!(
++                "SELECT {} FROM {from} WHERE {condition}{end}",
++                items.join(", ")
++            )
++        };
++        [
++            sql(&from, &condition),
++            sql(&hidden, &format!("coalesce({condition}, false)")),
++        ]
++    }
++}
++
++#[test]
++fn random_queries_give_the_same_rows() {
++    let (mut changed, mut found, mut failed) = (0, 0, 0);
++    for seed in 0..40 {
++        let mut rng = Gen(StdRng::seed_from_u64(seed));
++        let mut s = session();
++        s.execute_sql(TABLES).unwrap();
++        rng.fill(&mut s);
++        for _ in 0..60 {
++            let [sql, hidden] = rng.query();
++            let Ok(expected) = as_written(&mut s, &sql) else {
++                failed += 1;
++                continue;
++            };
++            let expected = sorted(expected);
++            let got = rows(&mut s, &sql).unwrap_or_else(|e| panic!("seed {seed}: {sql}: {e}"));
++            assert_eq!(sorted(got), expected, "seed {seed}: {sql}");
++            if let Ok(rows) = as_written(&mut s, &hidden) {
++                assert_eq!(sorted(rows), expected, "seed {seed}: {hidden}");
++            }
++            let from = &sql[..sql.find(" ORDER BY").unwrap_or(sql.len())];
 +            // The same for each row of another table.
 +            let body = &from[from.find(" FROM ").unwrap()..];
 +            let nested = format!(
@@ -116,44 +842,100 @@ index e5d923a6a..0530b30ad 100644
 +                let got = got.unwrap_or_else(|e| panic!("seed {seed}: {nested}: {e}"));
 +                assert_eq!(got, expected, "seed {seed}: {nested}");
 +            }
-             s.as_written.set(true);
-             let written = joins(&mut s, from);
-             s.as_written.set(false);
++            s.as_written.set(true);
++            let written = joins(&mut s, from);
++            s.as_written.set(false);
++            if joins(&mut s, from) != written {
++                changed += 1;
++                found += usize::from(!expected.is_empty());
++            }
++        }
++    }
++    // Most of them have to say something.
++    assert!(
++        changed > 600 && found > 200 && failed < 1200,
++        "{changed} {found} {failed}"
++    );
++}
 diff --git a/crates/kvist-sql/src/executor/outer_joins.rs b/crates/kvist-sql/src/executor/outer_joins.rs
-index eee447a0f..589904eaa 100644
---- a/crates/kvist-sql/src/executor/outer_joins.rs
+new file mode 100644
+index 000000000..75d5ea19c
+--- /dev/null
 +++ b/crates/kvist-sql/src/executor/outer_joins.rs
-@@ -24,6 +24,16 @@ enum Columns {
-     Other(Vec<(Option<String>, String)>),
- }
- 
+@@ -0,0 +1,425 @@
++//! Outer joins whose extra rows a later condition leaves out.
++//!
++//! In `a LEFT JOIN b ON ... WHERE b.x = 1`, the condition is not true for a row of `a` without a `b`,
++//! as `b.x` is NULL there. So the result is the same as with `JOIN`, which can start with the rows of
++//! `b` that meet the condition and find those of `a` by their key. PostgreSQL does the same in
++//! `reduce_outer_joins`.
++//!
++//! The condition of an inner join holds for every row of the result as well, and that of a left join
++//! for every row that its right side adds to it.
++
++use super::derived::Purity;
++use super::describe::Describer;
++use super::*;
++use crate::eval::volatile_calls;
++use crate::parser::may_be_named;
++use crate::parser::optional_rows::marked;
++
++/// A set of tables, by their place in `FROM`.
++type Places = u64;
++
++/// The columns of a table, in a form that is known without a copy.
++enum Columns {
++    Table(String, Arc<TableSchema>),
++    /// Those of a subquery and the like, or of all tables in parentheses.
++    Other(Vec<(Option<String>, String)>),
++}
++
 +/// What to run in place of a subquery in an expression. This is found once, not for each outer row.
 +#[derive(Clone, Default)]
 +pub(super) enum Joins {
 +    #[default]
 +    Unknown,
-+    AsWritten,
-+    /// The subquery with inner joins in place of outer ones.
-+    Inner(Arc<Query>),
++    Known {
++        /// The subquery with inner joins in place of outer ones. `None` if it runs as written.
++        inner: Option<Arc<Query>>,
++        /// The `volatile_calls` before. Later ones may have changed what the names stand for.
++        calls: u64,
++    },
 +}
 +
- /// Finds the tables that a condition needs a row of.
- struct Finder<'a> {
-     session: &'a Session,
-@@ -41,6 +51,9 @@ impl Session {
-         ctes: &CteMap,
-         run: impl Fn(&SelectStmt) -> SqlResult<T>,
-     ) -> SqlResult<T> {
++/// Finds the tables that a condition needs a row of.
++struct Finder<'a> {
++    session: &'a Session,
++    sel: &'a SelectStmt,
++    ctes: &'a CteMap,
++    /// By the place of the table.
++    columns: Vec<OnceCell<Columns>>,
++}
++
++impl Session {
++    /// Call `run` for `sel`, with inner joins in place of outer ones where that gives the same rows.
++    pub(super) fn with_inner_joins<T>(
++        &self,
++        sel: &SelectStmt,
++        ctes: &CteMap,
++        run: impl Fn(&SelectStmt) -> SqlResult<T>,
++    ) -> SqlResult<T> {
 +        if self.joins_are_known.replace(false) {
 +            return run(sel);
 +        }
-         if let Some(reduced) = self.reduce_outer_joins(sel, ctes) {
-             return match run(&reduced) {
-                 // An inner join may apply a condition to rows that the outer join leaves out before.
-@@ -54,6 +67,49 @@ impl Session {
-         run(sel)
-     }
- 
++        if let Some(reduced) = self.reduce_outer_joins(sel, ctes) {
++            return match run(&reduced) {
++                // An inner join may apply a condition to rows that the outer join leaves out before.
++                Err(e) => {
++                    self.if_original_may_work(e)?;
++                    self.run_as_written(|| run(sel))
++                }
++                res => res,
++            };
++        }
++        run(sel)
++    }
++
 +    /// Run a subquery of an expression, whose `joins` may be known from an earlier run.
 +    pub(super) fn run_with_joins(
 +        &self,
@@ -166,19 +948,26 @@ index eee447a0f..589904eaa 100644
 +            SetExpr::Select(sel) if sq.with.is_empty() && !self.as_written.get() => sel,
 +            _ => return self.exec_query_with_ctes(sq, params, ctes),
 +        };
-+        let joins = match joins {
-+            Joins::Unknown => {
-+                let joins = match self.reduce_outer_joins(sel, ctes) {
-+                    Some(sel) => Joins::Inner(Arc::new(Query {
++        let now = volatile_calls();
++        let set_joins = |inner| self.set_joins(sq, Joins::Known { inner, calls: now });
++        let inner = match joins {
++            Joins::Known { inner, calls } if calls == now => inner,
++            _ => {
++                let inner = self.reduce_outer_joins(sel, ctes).map(|sel| {
++                    Arc::new(Query {
++                        with: Vec::new(),
++                        recursive: false,
 +                        body: SetExpr::Select(sel),
-+                        ..sq.clone()
-+                    })),
-+                    None => Joins::AsWritten,
-+                };
-+                self.set_joins(sq, joins.clone());
-+                joins
++                        order_by: sq.order_by.clone(),
++                        limit: sq.limit.clone(),
++                        offset: sq.offset.clone(),
++                        locking: sq.locking.clone(),
++                        id: sq.id,
++                    })
++                });
++                set_joins(inner.clone());
++                inner
 +            }
-+            joins => joins,
 +        };
 +        let run = |query| {
 +            self.joins_are_known.set(true);
@@ -186,20 +975,319 @@ index eee447a0f..589904eaa 100644
 +            self.joins_are_known.set(false);
 +            res
 +        };
-+        let Joins::Inner(reduced) = joins else {
++        let Some(inner) = inner else {
 +            return run(sq);
 +        };
-+        run(&reduced).or_else(|e| {
++        run(&inner).or_else(|e| {
 +            self.if_original_may_work(e)?;
 +            // The next outer row would fail as well.
-+            self.set_joins(sq, Joins::AsWritten);
++            set_joins(None);
 +            self.run_as_written(|| self.exec_query_with_ctes(sq, params, ctes))
 +        })
 +    }
 +
-     /// `sel` with inner joins in place of some outer ones, if there are any.
-     #[inline(never)]
-     pub(super) fn reduce_outer_joins(
++    /// `sel` with inner joins in place of some outer ones, if there are any.
++    #[inline(never)]
++    pub(super) fn reduce_outer_joins(
++        &self,
++        sel: &SelectStmt,
++        ctes: &CteMap,
++    ) -> Option<Box<SelectStmt>> {
++        let is_outer = |t| matches!(t, JoinType::Left | JoinType::Right | JoinType::Full);
++        if !sel.joins.iter().any(|j| is_outer(j.join_type)) || self.as_written.get() {
++            return None;
++        }
++        // Commas are joins as well, so there is only one table in `from`. In a trigger, the names of
++        // tables can stand for others, and with `AS OF` they may have had other columns.
++        let mut tables = sel.from.iter().chain(sel.joins.iter().map(|j| &j.right));
++        let is_of_other_time =
++            |f: &TableFactor| matches!(f, TableFactor::Table { as_of: Some(_), .. });
++        if sel.from.len() != 1
++            || sel.joins.len() >= Places::BITS as usize
++            || !self.transitions.borrow().is_empty()
++            || tables.any(is_of_other_time)
++        {
++            return None;
++        }
++        let finder = Finder {
++            session: self,
++            sel,
++            ctes,
++            columns: std::iter::repeat_with(OnceCell::new)
++                .take(1 + sel.joins.len())
++                .collect(),
++        };
++        let mut types: Vec<JoinType> = sel.joins.iter().map(|j| j.join_type).collect();
++        // The tables that every row needs a row of, for those that come up to the join at `i`.
++        let mut needed = (sel.where_clause.as_ref()).map_or(0, |c| finder.needed_for_true(c));
++        for (i, join) in sel.joins.iter().enumerate().rev() {
++            if !types[..=i].iter().any(|t| is_outer(*t)) {
++                break;
++            }
++            let right: Places = 1 << (i + 1);
++            let left = right - 1;
++            types[i] = match join.join_type {
++                JoinType::Left if needed & right != 0 => JoinType::Inner,
++                // A merged column is that of the right table, or the one that is not NULL. `LATERAL`
++                // is an error.
++                t if !join.using.is_empty() || is_lateral(&join.right) => t,
++                JoinType::Right if needed & left != 0 => JoinType::Inner,
++                JoinType::Full => match (needed & left != 0, needed & right != 0) {
++                    (true, true) => JoinType::Inner,
++                    (true, false) => JoinType::Left,
++                    (false, true) => JoinType::Right,
++                    (false, false) => JoinType::Full,
++                },
++                t => t,
++            };
++            let has_outer_before = types[..i].iter().any(|t| is_outer(*t));
++            let by_join = || match &join.on {
++                Some(on) if has_outer_before => finder.needed_for_true(on),
++                _ => 0,
++            };
++            needed = match types[i] {
++                JoinType::Inner | JoinType::Cross => needed | by_join(),
++                JoinType::Left => needed,
++                // Rows of the left side only come up to here if they meet the condition.
++                JoinType::Right => by_join(),
++                JoinType::Full => 0,
++            };
++        }
++        let is_same = types.iter().zip(&sel.joins).all(|(t, j)| *t == j.join_type);
++        if is_same || !matches!(Purity::new(self).select(sel), Ok(true)) {
++            return None;
++        }
++        let mut sel = Box::new(sel.clone());
++        for (join, t) in sel.joins.iter_mut().zip(types) {
++            join.join_type = t;
++        }
++        Some(sel)
++    }
++
++    /// `query` with the joins that it runs with, for `EXPLAIN`.
++    pub(super) fn explained_joins<'q>(&self, query: &'q Query) -> Cow<'q, Query> {
++        let reduced = match &query.body {
++            SetExpr::Select(sel) => {
++                // Nothing is known about `WITH` queries, which did not run.
++                let none = CteMap::new();
++                let reduced = (query.with.is_empty()).then(|| self.reduce_outer_joins(sel, &none));
++                reduced.flatten().map(SetExpr::Select)
++            }
++            SetExpr::Query(q) => match self.explained_joins(q) {
++                Cow::Owned(q) => Some(SetExpr::Query(Box::new(q))),
++                Cow::Borrowed(_) => None,
++            },
++            _ => None,
++        };
++        match reduced {
++            Some(body) => Cow::Owned(Query {
++                body,
++                ..query.clone()
++            }),
++            None => Cow::Borrowed(query),
++        }
++    }
++}
++
++impl Finder<'_> {
++    /// Tables whose columns are not all NULL if `condition` is true. If unsure, a table is left out.
++    fn needed_for_true(&self, condition: &Expr) -> Places {
++        match condition {
++            Expr::Binary {
++                left,
++                op: BinaryOp::And,
++                right,
++            } => self.needed_for_true(left) | self.needed_for_true(right),
++            Expr::Binary {
++                left,
++                op: BinaryOp::Or,
++                right,
++            } => match self.needed_for_true(left) {
++                0 => 0,
++                left => left & self.needed_for_true(right),
++            },
++            Expr::IsNull {
++                expr,
++                negated: true,
++            } => self.needed_for_value(expr),
++            // `x >= low AND x <= high`
++            Expr::Between {
++                expr,
++                low,
++                high,
++                negated: false,
++            } => [expr, low, high]
++                .iter()
++                .fold(0, |all, e| all | self.needed_for_value(e)),
++            // Not true either if there is nothing to compare with.
++            Expr::InSubquery {
++                expr,
++                negated: false,
++                ..
++            } => self.needed_for_value(expr),
++            Expr::AnyAll {
++                expr,
++                op,
++                all: false,
++                right,
++            } if is_strict(*op) => self.needed_for_value(expr) | self.needed_for_value(right),
++            // `IS TRUE` and `IS FALSE`
++            Expr::Function { name, args, .. } if name == "__kvist_not_distinct_from" => {
++                match &args[..] {
++                    [value, Expr::Literal(Value::Bool(_))] => self.needed_for_value(value),
++                    _ => 0,
++                }
++            }
++            condition => self.needed_for_value(condition),
++        }
++    }
++
++    /// Tables without which `expr` is NULL. If unsure, a table is left out.
++    fn needed_for_value(&self, expr: &Expr) -> Places {
++        match expr {
++            Expr::Identifier(name) => self.place_of(None, name),
++            Expr::CompoundIdent(parts) => match &parts[..] {
++                [table, name] | [_, table, name] if name != "*" => self.place_of(Some(table), name),
++                _ => 0,
++            },
++            // One side can be enough for these to be true or false.
++            Expr::Binary {
++                left,
++                op: BinaryOp::And | BinaryOp::Or,
++                right,
++            } => match self.needed_for_value(left) {
++                0 => 0,
++                left => left & self.needed_for_value(right),
++            },
++            Expr::Binary { left, op, right } if is_strict(*op) => {
++                self.needed_for_value(left) | self.needed_for_value(right)
++            }
++            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => self.needed_for_value(expr),
++            // A column with the name of its table, which the parser takes for the whole row.
++            Expr::Case { .. } => marked(expr).map_or(0, |column| self.needed_for_value(column)),
++            Expr::Between { expr, .. } => self.needed_for_value(expr),
++            Expr::InList { expr, list, .. } if !list.is_empty() => self.needed_for_value(expr),
++            Expr::Function {
++                name,
++                function_id: None,
++                args,
++                distinct: false,
++                over: None,
++                filter: None,
++                order_by,
++            } if order_by.is_empty() && is_strict_function(name) => {
++                (args.iter()).fold(0, |all, e| all | self.needed_for_value(e))
++            }
++            _ => 0,
++        }
++    }
++
++    /// The table that a column belongs to, if exactly one has a column with this name.
++    fn place_of(&self, table: Option<&str>, name: &str) -> Places {
++        let is_merged = |j: &Join| j.using.iter().any(|c| c.eq_ignore_ascii_case(name));
++        if table.is_none() && self.sel.joins.iter().any(is_merged) {
++            return 0;
++        }
++        let mut found = 0;
++        for place in 0..self.columns.len() {
++            if table.is_some_and(|t| !may_be_named(self.factor(place), t)) {
++                continue;
++            }
++            match (self.columns(place).count(table, name), found) {
++                (0, _) => {}
++                (1, 0) => found = 1 << place,
++                _ => return 0,
++            }
++        }
++        found
++    }
++
++    fn factor(&self, place: usize) -> &TableFactor {
++        match place.checked_sub(1) {
++            None => &self.sel.from[0],
++            Some(join) => &self.sel.joins[join].right,
++        }
++    }
++
++    fn columns(&self, place: usize) -> &Columns {
++        self.columns[place].get_or_init(|| {
++            let factor = self.factor(place);
++            if let Ok(Some((name, table))) = self.session.plain_table(factor, self.ctes) {
++                return Columns::Table(name.to_string(), table);
++            }
++            let describer = Describer::new(self.session, Some(self.ctes));
++            let left = match is_lateral(factor) {
++                true => describer.from(&self.sel.from, &self.sel.joins[..place - 1], None),
++                false => Default::default(),
++            };
++            Columns::Other(describer.factor(factor, &left, None).0)
++        })
++    }
++}
++
++impl Columns {
++    /// How many there are with this name.
++    fn count(&self, table: Option<&str>, name: &str) -> usize {
++        let is = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
++        match self {
++            Self::Table(own, _) if table.is_some_and(|t| !is(own, t)) => 0,
++            Self::Table(_, schema) => (schema.columns.iter())
++                .filter(|c| is(&c.name, name))
++                .count(),
++            Self::Other(columns) => (columns.iter())
++                .filter(|(own, column)| {
++                    let is_in = |t| own.as_deref().is_some_and(|own| is(own, t));
++                    is(column, name) && table.is_none_or(is_in)
++                })
++                .count(),
++        }
++    }
++}
++
++/// Is the result always NULL if one side is? Not for `||`, as arrays skip a NULL.
++fn is_strict(op: BinaryOp) -> bool {
++    !matches!(op, BinaryOp::And | BinaryOp::Or | BinaryOp::Concat)
++}
++
++/// Functions that are built in, always return NULL if any argument is NULL, and never change
++/// anything.
++fn is_strict_function(name: &str) -> bool {
++    STRICT_FUNCTIONS.contains(&name.to_ascii_lowercase().as_str())
++}
++
++pub(super) const STRICT_FUNCTIONS: &[&str] = &[
++    "abs",
++    "btrim",
++    "ceil",
++    "ceiling",
++    "char_length",
++    "character_length",
++    "date_part",
++    "date_trunc",
++    "extract",
++    "floor",
++    "left",
++    "length",
++    "lower",
++    "ltrim",
++    "md5",
++    "octet_length",
++    "position",
++    "power",
++    "replace",
++    "right",
++    "round",
++    "rtrim",
++    "split_part",
++    "sqrt",
++    "starts_with",
++    "strpos",
++    "substr",
++    "substring",
++    "trim",
++    "trunc",
++    "upper",
++];
 diff --git a/crates/kvist-sql/src/executor/subquery.rs b/crates/kvist-sql/src/executor/subquery.rs
 index 630fccf2f..ba0f10ddb 100644
 --- a/crates/kvist-sql/src/executor/subquery.rs
@@ -283,3 +1371,78 @@ index 630fccf2f..ba0f10ddb 100644
      pub(super) fn set_exists_state(&self, sq: &Query, state: Exists) {
          if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
              entry.exists = state;
+diff --git a/crates/kvist-sql/tests/joins.rs b/crates/kvist-sql/tests/joins.rs
+index c7043476d..36c6cd80e 100644
+--- a/crates/kvist-sql/tests/joins.rs
++++ b/crates/kvist-sql/tests/joins.rs
+@@ -1122,3 +1122,46 @@ fn a_join_on_expressions_can_be_cancelled() {
+         assert_eq!(code(&mut s, &sql), "57014", "{sql}");
+     }
+ }
++
++/// A `LEFT JOIN` that runs as an inner join has read the rows that could have been in its result.
++#[test]
++fn left_joins_with_a_filter_notice_new_rows() {
++    let st = store();
++    let mut s = sess(&st);
++    run(
++        &mut s,
++        "CREATE TABLE u (id INT PRIMARY KEY, city TEXT); CREATE TABLE log (id INT PRIMARY KEY);
++         CREATE TABLE o (id INT PRIMARY KEY, u_id INT); CREATE INDEX ON o (u_id);
++         INSERT INTO u SELECT i, 'c' || i FROM generate_series(1, 50) i;
++         INSERT INTO o SELECT i, i FROM generate_series(1, 40) i",
++    );
++    let sql = "SELECT o.id FROM o LEFT JOIN u ON u.id = o.u_id WHERE";
++    for (filter, write, conflict) in [
++        ("u.city = 'c5'", "INSERT INTO o VALUES (99, 5)", true),
++        (
++            "u.city = 'c5'",
++            "UPDATE u SET city = 'c5' WHERE id = 7",
++            true,
++        ),
++        ("u.city = 'c77'", "INSERT INTO u VALUES (77, 'c77')", true),
++        ("u.id = 5", "INSERT INTO o VALUES (99, 5)", true),
++        ("u.id = 5", "DELETE FROM u WHERE id = 5", true),
++        ("u.id = 5", "INSERT INTO log VALUES (2)", false),
++    ] {
++        let mut other = sess(&st);
++        run(
++            &mut s,
++            &format!(
++                "BEGIN ISOLATION LEVEL SERIALIZABLE; {sql} {filter}; INSERT INTO log VALUES (1)"
++            ),
++        );
++        run(&mut other, write);
++        let want = if conflict { "40001" } else { "ok" };
++        assert_eq!(code(&mut s, "COMMIT"), want, "{filter} and {write}");
++        run(
++            &mut other,
++            "DELETE FROM o WHERE id = 99; DELETE FROM u WHERE id = 77; DELETE FROM log;
++             INSERT INTO u VALUES (5, 'c5') ON CONFLICT DO NOTHING; UPDATE u SET city = 'c' || id",
++        );
++    }
++}
+diff --git a/crates/kvist-sql/tests/live_queries.rs b/crates/kvist-sql/tests/live_queries.rs
+index 7329bb12a..5a9fd3027 100644
+--- a/crates/kvist-sql/tests/live_queries.rs
++++ b/crates/kvist-sql/tests/live_queries.rs
+@@ -40,6 +40,11 @@ const QUERIES: &[&str] = &[
+     "SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id WHERE a.k = 1 ORDER BY 1, 2",
+     "SELECT a.id FROM a LEFT JOIN b ON b.a_id = a.id WHERE b.id IS NULL ORDER BY 1",
+     "SELECT a.id, b.id FROM a FULL JOIN b ON b.a_id = a.id ORDER BY 1, 2",
++    "SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id WHERE b.n = 2 ORDER BY 1, 2",
++    "SELECT a.id, b.id FROM b LEFT JOIN a ON b.a_id = a.id WHERE a.k = 1 ORDER BY 1, 2",
++    "SELECT a.id, b.id FROM a FULL JOIN b ON b.a_id = a.id WHERE b.id = 3 ORDER BY 1, 2",
++    "SELECT a.id, b.n FROM b LEFT JOIN a ON b.a_id = a.id WHERE a.id > 2 ORDER BY b.n, b.id LIMIT 2",
++    "SELECT a.id, c.y FROM a LEFT JOIN b ON b.a_id = a.id LEFT JOIN c ON c.x = b.n WHERE c.y = 1 ORDER BY 1, 2",
+     "SELECT a.id, b.id, c.y FROM a, b, c WHERE b.a_id = a.id AND c.x = b.n ORDER BY 1, 2, 3",
+     "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id AND n > 3) ORDER BY id",
+     "SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b) ORDER BY id",
+@@ -49,6 +54,7 @@ const QUERIES: &[&str] = &[
+     "WITH big AS (SELECT * FROM b WHERE n > 2) SELECT count(*) FROM big JOIN a ON a.id = big.a_id",
+     "SELECT * FROM va ORDER BY 1, 2",
+     "SELECT * FROM va WHERE id = 4 ORDER BY 1, 2",
++    "SELECT * FROM va WHERE n = 2 ORDER BY 1, 2",
+     "SELECT * FROM vk WHERE key = 3",
+     "SELECT * FROM vk WHERE k = 2 ORDER BY key LIMIT 2",
+     "SELECT c FROM vg WHERE a_id = 2",
