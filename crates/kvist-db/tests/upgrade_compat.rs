@@ -372,6 +372,96 @@ fn numeric_and_interval_columns_of_the_first_release_find_their_rows() {
     check(&db, "old", find);
 }
 
+/// Old floats and new numbers in one `NUMERIC` column are the same values, also where no key is used.
+#[test]
+fn numbers_of_the_first_release_are_numeric() {
+    let (dir, db) = old_database();
+    let content = |db: &KvistDb| {
+        let view = db.store().read_branch("main").unwrap();
+        view.range(None, None).unwrap()
+    };
+    let before = content(&db);
+    check(
+        &db,
+        "main",
+        &[
+            ("SELECT DISTINCT pg_typeof(total) FROM orders", "numeric"),
+            ("SELECT DISTINCT pg_typeof(amount) FROM prices", "numeric"),
+            ("SELECT total / 4 = 2.625 FROM orders WHERE id = 1", "t"),
+            ("SELECT total FROM v_join ORDER BY total", "9 10.5 20.25"),
+        ],
+    );
+    drop(db);
+    let db = KvistDb::open(dir.path()).unwrap();
+    assert!(
+        content(&db) == before,
+        "opening and reading changes nothing"
+    );
+    check(
+        &db,
+        "main",
+        &[
+            (
+                "INSERT INTO orders (user_id, total) VALUES (1, 10.5), (2, 9), (3, 9.00), (3, 0.1), (3, 0.2)",
+                "",
+            ),
+            (
+                "SELECT count(*) FROM (SELECT total FROM orders GROUP BY total) x",
+                "5",
+            ),
+            ("SELECT count(DISTINCT total) FROM orders", "5"),
+            (
+                "SELECT max(n) FROM (SELECT count(*) OVER (PARTITION BY total) n FROM orders) x",
+                "3",
+            ),
+            (
+                "SELECT count(*) FROM (SELECT DISTINCT total FROM orders) x",
+                "5",
+            ),
+            (
+                "SELECT count(*) FROM (SELECT total FROM orders UNION SELECT 9) x",
+                "5",
+            ),
+            ("SELECT count(*) FROM orders WHERE total = 9", "3"),
+            (
+                "SELECT count(*) FROM orders a JOIN orders b ON a.total = b.total",
+                "15",
+            ),
+            ("SELECT sum(total) = 0.3 FROM orders WHERE total < 1", "t"),
+            // Expressions that are stored with the table.
+            ("ALTER TABLE orders ALTER COLUMN total SET DEFAULT 1.25", ""),
+            (
+                "ALTER TABLE orders ADD CONSTRAINT some CHECK (total <> 7 AND total > 0)",
+                "",
+            ),
+            (
+                "ALTER TABLE orders ADD COLUMN twice NUMERIC GENERATED ALWAYS AS (total * 2) STORED",
+                "",
+            ),
+            (
+                "CREATE FUNCTION most() RETURNS NUMERIC LANGUAGE sql AS 'SELECT max(total) FROM orders'",
+                "",
+            ),
+            (
+                "CREATE VIEW v_total AS SELECT id, total + 1 AS more FROM orders",
+                "",
+            ),
+            (
+                "INSERT INTO orders (user_id) VALUES (3) RETURNING total = 1.25, twice = 2.5",
+                "t|t",
+            ),
+            (
+                "SELECT twice = 21, most() = 20.25 FROM orders WHERE id = 1",
+                "t|t",
+            ),
+            ("SELECT more = 11.5 FROM v_total WHERE id = 1", "t"),
+            ("SELECT DISTINCT pg_typeof(more) FROM v_total", "numeric"),
+        ],
+    );
+    let found = on(&db, "main", "UPDATE orders SET total = 7 WHERE id = 1");
+    assert!(found.contains("some"), "{found}");
+}
+
 /// Several keys at once are made like the first version made them, or not used.
 #[test]
 fn lists_and_composite_keys_find_the_rows_of_the_first_release() {
