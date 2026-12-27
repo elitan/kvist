@@ -1637,8 +1637,11 @@ impl Session {
         using: Option<&Expr>,
         params: &[Value],
     ) -> SqlResult<()> {
-        let names = column_bindings(schema, &schema.name);
-        let types = column_types(schema);
+        let relation = (column_bindings(schema, &schema.name), column_types(schema));
+        if let Some(expr) = using {
+            self.check_names(expr, &relation)?;
+        }
+        let (names, types) = relation;
         let none = CteMap::new();
         let using = using
             .map(|expr| self.resolve_expr(expr, &names, &types, &none))

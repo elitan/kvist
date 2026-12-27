@@ -191,11 +191,13 @@ impl Session {
         }
         let mut condition = create.condition.clone();
         if let Some(condition) = &mut condition {
-            check_rows(create, condition, &table)?;
             let mut names = column_bindings(&table, "old");
             names.extend(column_bindings(&table, "new"));
             let types = [column_types(&table), column_types(&table)].concat();
-            self.check_trigger_condition(condition, &(names, types))?;
+            let rows = (names, types);
+            check_rows(create, condition, &table)
+                .map_err(|e| self.explain_expr(condition, &rows, e))?;
+            self.check_trigger_condition(condition, &rows)?;
             self.qualify_enums(condition)?;
             self.trigger_condition_with_enum_order(condition, &table)?;
         }

@@ -39,6 +39,7 @@ pub mod pg_catalog;
 pub mod planner;
 pub mod plpgsql;
 mod regex;
+mod suggest;
 mod time_zone;
 pub mod trgm;
 pub mod tsearch;

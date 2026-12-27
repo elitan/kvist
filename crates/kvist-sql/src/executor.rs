@@ -2901,7 +2901,8 @@ impl Session {
                 self.apply_set_config(&k, v.as_deref(), is_local)?;
             }
         }
-        res
+        // Names in catalog tables are only looked up when a row needs them.
+        res.map_err(|e| self.explain_column(stmt, e))
     }
 
     /// Apply an already-validated `set_config(name, value, is_local)` update without
