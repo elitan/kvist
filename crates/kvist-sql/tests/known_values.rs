@@ -1125,10 +1125,12 @@ INSERT INTO t VALUES (1,'ab','ab','ab','2026-01-01','2026-01-01 00:00+00','2026-
  (2,'ab   ','b','b ','2026-01-02','2026-01-02 00:00+00','2026-01-02','ok','[1]','24:00',0.3,0.1::float8+0.2::float8,0.3,false,'00000000-0000-0000-0000-000000000002','\x02','{1,NULL}','11:00'),
  (3,'','','','infinity','infinity','infinity','happy','null','1 mon','NaN','NaN','NaN',NULL,NULL,'','{}','12:00'),
  (4,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
- (5,'10','10','9','2025-12-31','2025-12-31 23:00+00','2025-12-31 23:00','ok','"ab"','30 days',9007199254740993,9007199254740992,0,true,'00000000-0000-0000-0000-000000000003','\x0102','{2}','09:00');"#,
+ (5,'10','10','9','2025-12-31','2025-12-31 23:00+00','2025-12-31 23:00','ok','"ab"','30 days',9007199254740993,9007199254740992,0,true,'00000000-0000-0000-0000-000000000003','\x0102','{2}','09:00');
+INSERT INTO t (id) SELECT g FROM generate_series(100, 400) g;"#,
     );
     let mut differences = Vec::new();
-    // The ids of the rows, or the error, in PostgreSQL 18.
+    // The ids of the first five rows, or the error, in PostgreSQL 18. The others make the table large
+    // enough for the values to be found before the scan.
     for (condition, want) in [
         ("x = (SELECT 'ab'::char(5))", "1"),
         ("x || '' = (SELECT 'ab'::char(5))", "1"),
@@ -1234,7 +1236,9 @@ INSERT INTO t VALUES (1,'ab','ab','ab','2026-01-01','2026-01-01 00:00+00','2026-
         ("(SELECT 1) = 1", "1 2 3 4 5"),
     ] {
         let ids = |wc: &str| {
-            format!("SELECT coalesce(string_agg(id::text, ' ' ORDER BY id), '-') FROM t WHERE {wc}")
+            format!(
+                "SELECT coalesce(string_agg(id::text, ' ' ORDER BY id) FILTER (WHERE id < 100), '-') FROM t WHERE {wc}"
+            )
         };
         let mut got = |sql: &str| match s.execute_sql(sql) {
             Ok(res) => res.last().unwrap().rows[0][0].to_pg_text(),
@@ -1245,7 +1249,7 @@ INSERT INTO t VALUES (1,'ab','ab','ab','2026-01-01','2026-01-01 00:00+00','2026-
             ids(condition),
             ids(&format!("{condition} AND id + 0 > 0")),
             format!(
-                "SELECT coalesce(string_agg(id::text, ' ' ORDER BY id), '-')
+                "SELECT coalesce(string_agg(id::text, ' ' ORDER BY id) FILTER (WHERE id < 100), '-')
                  FROM (SELECT id FROM t WHERE {condition} ORDER BY id + 0) t"
             ),
         ] {

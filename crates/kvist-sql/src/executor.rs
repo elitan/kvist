@@ -1195,6 +1195,26 @@ impl KvView for BaseView<'_> {
         self.scoped().kv_range_limit(start, end, limit)
     }
 
+    fn kv_range_rev_limit(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.scoped().kv_range_rev_limit(start, end, limit)
+    }
+
+    fn kv_range_rev_columns(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+        columns: &Columns<'_>,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.scoped()
+            .kv_range_rev_columns(start, end, limit, columns)
+    }
+
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         self.scoped().kv_estimate_range(start, end)
     }
@@ -7276,15 +7296,28 @@ impl Session {
         let outer = &self.outer()[..];
         let limit = limit.unwrap_or(usize::MAX);
         let mut kept = Vec::with_capacity(rows.len().min(limit));
+        let is_worth_it = rows.len() > known_values::FEW_ROWS;
         let mut rows = rows.into_iter();
         'known: loop {
             let conditions: Vec<_> = (conditions.iter())
-                .map(|e| self.with_known_results(e))
+                .map(|e| match is_worth_it {
+                    true => self.with_known_results(e),
+                    false => Cow::Borrowed(&**e),
+                })
                 .collect();
             let mut unknown = Vec::new();
-            (conditions.iter()).for_each(|e| known_values::collect_values(e, true, &mut unknown));
+            // Conditions before the first one that needs a subquery.
+            let mut plain = conditions.len();
+            for (i, e) in conditions.iter().enumerate().filter(|_| is_worth_it) {
+                known_values::collect_values(e, true, &mut unknown);
+                if !unknown.is_empty() {
+                    plain = plain.min(i);
+                }
+            }
+            // This keeps the order as long as one needs a subquery.
             let conditions = conditions.iter().map(|e| &**e).collect();
             let conditions = self.compile_conditions(conditions, names, params);
+            let (plain, others) = conditions.split_at(plain);
             for r in rows.by_ref() {
                 self.interrupt.tick()?;
                 if kept.len() >= limit {
@@ -7298,7 +7331,10 @@ impl Session {
                     active_branch: &self.branch,
                     outer,
                 };
-                if self.all_true(&conditions, &env, ctes)? {
+                if !self.all_true(plain, &env, ctes)? {
+                    continue;
+                }
+                if self.all_true(others, &env, ctes)? {
                     kept.push(r);
                 }
                 // This row was the first one that needed a subquery.
