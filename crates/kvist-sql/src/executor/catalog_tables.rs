@@ -20,13 +20,17 @@ pub(super) fn is_system_name(schema: Option<&str>, name: &str) -> bool {
     }
 }
 
-/// Catalog tables of a query that are read before the others, by their place in `FROM`.
+/// Tables of a query that are read before the others, by their place in `FROM`.
 #[derive(Default)]
 pub(super) struct ReadBefore(HashMap<usize, Relation>);
 
 impl ReadBefore {
     pub fn take(&mut self, place: usize) -> Option<Relation> {
         self.0.remove(&place)
+    }
+
+    pub fn insert(&mut self, place: usize, table: Relation) {
+        self.0.insert(place, table);
     }
 }
 

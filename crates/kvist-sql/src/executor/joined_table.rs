@@ -1,10 +1,12 @@
-//! Reading only the rows of a joined table that can match, by key.
+//! Reading only the rows of a table in a join that can match, by key.
 
+use super::catalog_tables::ReadBefore;
 use super::first_table::{and, max_lookup_cost};
 use super::select::{column_of, for_each_child};
 use super::*;
 use crate::key_filter::KeyColumn;
 use crate::key_lookup::{has_one_key, is_in_lookup_key};
+use crate::parser::may_be_named;
 
 /// Can equal values of these types be compared by key? Others may need a conversion first.
 pub(super) fn same_kind(a: &DataType, b: &DataType) -> bool {
@@ -89,6 +91,7 @@ fn equal_pairs(
 
 /// The table on the right side of a join.
 struct RightTable<'a> {
+    factor: &'a TableFactor,
     qual: &'a str,
     table: &'a TableSchema,
     names: Vec<(Option<String>, String)>,
@@ -126,6 +129,7 @@ impl Session {
             let names = column_bindings(&table, qual);
             let conjuncts = conditions(join, early);
             let table = RightTable {
+                factor: right,
                 qual,
                 table: &table,
                 rows: self.rough_rows(&table)?,
@@ -134,8 +138,7 @@ impl Session {
                 conjuncts,
             };
             if let Some(early) = early
-                && let Some(rel) =
-                    self.scan_joined_keys(left, join, &table, early, columns, ctes)?
+                && let Some(rel) = self.scan_joined_keys(left, &table, early, columns, ctes)?
             {
                 return Ok(rel);
             }
@@ -193,12 +196,108 @@ impl Session {
         Ok(filters)
     }
 
-    /// Read only the rows on the right side of `join` that can match those of the tables in `left`.
+    /// Read the first table of the query by the keys that a table of `WITH` in a later join has, like
+    /// the last level of a recursive query. The rows of that are in memory already, and go to `read`.
+    /// `None` if there is no such table, or if this is not faster than reading the first table.
+    pub(super) fn scan_first_by_cte(
+        &self,
+        early: &EarlyWhere<'_>,
+        columns: Option<&UsedNames<'_>>,
+        read: &mut ReadBefore,
+        ctes: &CteMap,
+    ) -> SqlResult<Option<Relation>> {
+        let (sel, params) = (early.sel, early.params);
+        let first = &sel.from[0];
+        let mut plain = None;
+        for (i, join) in sel.joins.iter().enumerate() {
+            // An outer join also keeps rows without a match.
+            if !matches!(join.join_type, JoinType::Inner | JoinType::Cross) {
+                continue;
+            }
+            let TableFactor::Table {
+                schema: None,
+                name,
+                as_of: None,
+                alias,
+            } = &join.right
+            else {
+                continue;
+            };
+            let Some(cte) = ctes.get(&name.to_ascii_lowercase()) else {
+                continue;
+            };
+            if plain.is_none() {
+                let Some((qual, table)) = self.plain_table(first, ctes)? else {
+                    return Ok(None);
+                };
+                let rows = self.rough_rows(&table)?;
+                plain = Some((qual, table, rows));
+            }
+            let (qual, table, rows) = plain.as_ref().expect("was set");
+            if cte.rows.len() as u64 > max_lookup_cost(*rows) {
+                continue;
+            }
+            // With two tables of one name, it is not clear which of them a condition is on. The same
+            // goes for `USING` after another join.
+            let is_only = |name: &str| {
+                let tables = (sel.from.iter()).chain(sel.joins.iter().map(|j| &j.right));
+                tables.filter(|t| may_be_named(t, name)).count() == 1
+            };
+            if !is_only(qual)
+                || !is_only(alias.as_ref().unwrap_or(name))
+                || i > 0 && !join.using.is_empty()
+            {
+                continue;
+            }
+
+            let right = &join.right;
+            let cte =
+                self.scan_table_factor(right, columns, None, &[], None, params, ctes, None)?;
+            let names = column_bindings(table, qual);
+            // A name without a table can be of any of them.
+            let is_clear = |e: &Expr| match e {
+                Expr::Identifier(_) => {
+                    let is_on_both =
+                        column_of(e, &names).is_some() && column_of(e, &cte.0).is_some();
+                    sel.joins.len() == 1 && !is_on_both
+                }
+                _ => true,
+            };
+            let conjuncts = conditions(join, Some(early));
+            let clear: Vec<&Expr> = (conjuncts.iter().copied())
+                .filter(|c| match c {
+                    Expr::Binary { left, right, .. } => is_clear(left) && is_clear(right),
+                    _ => false,
+                })
+                .collect();
+            let left = [cte];
+            let table = RightTable {
+                factor: first,
+                qual,
+                table,
+                rows: *rows,
+                pairs: equal_pairs(&left, join, &clear, &names),
+                names,
+                conjuncts,
+            };
+            let found = match table.pairs.is_empty() {
+                true => None,
+                false => self.scan_joined_keys(&left, &table, early, columns, ctes)?,
+            };
+            let [cte] = left;
+            read.insert(i + 1, cte);
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read only the rows of the table `right` that can match those of the tables in `left`.
     /// `None` if finding them by key is not faster than reading the table.
     fn scan_joined_keys(
         &self,
         left: &[Relation],
-        join: &Join,
         right: &RightTable<'_>,
         early: &EarlyWhere<'_>,
         columns: Option<&UsedNames<'_>>,
@@ -223,7 +322,7 @@ impl Session {
         let scan = match plan {
             Ok((plan, true)) if !self.has_one_key(table, &plan, params) => return Ok(None),
             Ok((_, true)) => self.scan_table_factor(
-                &join.right,
+                right.factor,
                 columns,
                 Some(&condition),
                 &[],
