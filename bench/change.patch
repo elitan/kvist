@@ -1,8 +1,8 @@
 diff --git a/crates/kvist-sql/src/executor.rs b/crates/kvist-sql/src/executor.rs
-index a8c80f5d1..fe410f9b4 100644
+index 2c6bfbd79..856b3b14b 100644
 --- a/crates/kvist-sql/src/executor.rs
 +++ b/crates/kvist-sql/src/executor.rs
-@@ -99,6 +99,9 @@ mod netting_tests;
+@@ -102,6 +102,9 @@ mod netting_tests;
  mod next_table;
  mod ordered;
  mod ordered_join;
@@ -12,7 +12,7 @@ index a8c80f5d1..fe410f9b4 100644
  mod procedures;
  #[cfg(test)]
  mod relation_name_tests;
-@@ -1265,6 +1268,8 @@ pub struct Session {
+@@ -1268,6 +1271,8 @@ pub struct Session {
      as_written: Cell<bool>,
      /// The joins in the view or subquery that runs next must keep the order of their first table.
      keep_table_order: Cell<bool>,
@@ -21,7 +21,7 @@ index a8c80f5d1..fe410f9b4 100644
      /// Those that the running search for enums has seen. Without this, views that name each other
      /// several times would take exponential time.
      enums_of_views: RefCell<Option<enums::EnumsOfViews>>,
-@@ -1499,6 +1504,7 @@ impl Session {
+@@ -1502,6 +1507,7 @@ impl Session {
              visited_views: RefCell::default(),
              as_written: Cell::new(false),
              keep_table_order: Cell::new(false),
@@ -29,7 +29,7 @@ index a8c80f5d1..fe410f9b4 100644
              enums_of_views: RefCell::default(),
              index_use: Cell::default(),
              subqueries: RefCell::default(),
-@@ -5987,6 +5993,10 @@ impl Session {
+@@ -6004,6 +6010,10 @@ impl Session {
                  Ok((cols, rows))
              }
              SetExpr::Select(sel) => {
@@ -40,7 +40,7 @@ index a8c80f5d1..fe410f9b4 100644
                  let in_order = self.keep_table_order.take();
                  if let Some(found) =
                      self.exec_merged(sel, params, ctes, order_by, limit_hint, in_order)?
-@@ -10195,7 +10205,10 @@ impl Session {
+@@ -10212,7 +10222,10 @@ impl Session {
                      merge: &|sel, order_by, limit| {
                          self.explain_merged(sel, params, order_by, limit)
                      },
@@ -52,7 +52,7 @@ index a8c80f5d1..fe410f9b4 100644
                      depth: Cell::new(0),
                  };
                  let env = RowEnv::empty(params, &self.branch);
-@@ -10207,7 +10220,8 @@ impl Session {
+@@ -10224,7 +10237,8 @@ impl Session {
                          max_lookup_cost: u64::MAX,
                          known_rows: &[],
                      };
@@ -1257,7 +1257,7 @@ index 000000000..d18413f5f
 +    "upper",
 +];
 diff --git a/crates/kvist-sql/src/executor/subquery.rs b/crates/kvist-sql/src/executor/subquery.rs
-index b3905cdb1..88bb96188 100644
+index 16a7e6b7a..b27576f5e 100644
 --- a/crates/kvist-sql/src/executor/subquery.rs
 +++ b/crates/kvist-sql/src/executor/subquery.rs
 @@ -2,6 +2,7 @@
@@ -1332,20 +1332,17 @@ index b3905cdb1..88bb96188 100644
          if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
              entry.exists = state;
 diff --git a/crates/kvist-sql/src/thread_state.rs b/crates/kvist-sql/src/thread_state.rs
-index fe8e8acbd..e05821149 100644
+index 999b88d25..cb045313b 100644
 --- a/crates/kvist-sql/src/thread_state.rs
 +++ b/crates/kvist-sql/src/thread_state.rs
-@@ -26,8 +26,8 @@ mod tests {
-     #[rustfmt::skip]
-     const OWN: &[&str] = &[
-         "BUDGET", "CACHE", "COPIED_VALUES", "DECODED_TABLES", "DECODED_VIEWS", "DECODE_ALL",
--        "KEEP_WHOLE_BATCHES", "KEPT_ROWS", "LIMIT", "MOST_ROWS", "PUSHED_KEYS", "READS",
--        "READ_EVERYTHING", "ROWS", "TRIES", "VALUES_MADE", "VIEW_LOADS", "VOLATILE_CALLS",
-+        "JOIN_SEARCHES", "KEEP_WHOLE_BATCHES", "KEPT_ROWS", "LIMIT", "MOST_ROWS", "PUSHED_KEYS",
-+        "READS", "READ_EVERYTHING", "ROWS", "TRIES", "VALUES_MADE", "VIEW_LOADS", "VOLATILE_CALLS",
-         "WORK", "ZONED",
-         // For the operators of `pg_trgm` and long calculations, which these scans leave to the
-         // thread of the statement or stop at the next row.
+@@ -36,6 +36,7 @@ mod tests {
+         "DECODED_VIEWS",
+         "DECODE_ALL",
+         "FOLDED",
++        "JOIN_SEARCHES",
+         "KEEP_WHOLE_BATCHES",
+         "KEPT_ROWS",
+         "LIMIT",
 diff --git a/crates/kvist-sql/tests/joins.rs b/crates/kvist-sql/tests/joins.rs
 index b4c938936..010a90ccc 100644
 --- a/crates/kvist-sql/tests/joins.rs
@@ -1398,7 +1395,7 @@ index b4c938936..010a90ccc 100644
 +    }
 +}
 diff --git a/crates/kvist-sql/tests/live_queries.rs b/crates/kvist-sql/tests/live_queries.rs
-index 73b7032e1..7cbc76926 100644
+index bba553f26..9b15bf194 100644
 --- a/crates/kvist-sql/tests/live_queries.rs
 +++ b/crates/kvist-sql/tests/live_queries.rs
 @@ -40,6 +40,11 @@ const QUERIES: &[&str] = &[
@@ -1413,7 +1410,7 @@ index 73b7032e1..7cbc76926 100644
      "SELECT a.id, b.id, c.y FROM a, b, c WHERE b.a_id = a.id AND c.x = b.n ORDER BY 1, 2, 3",
      "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id AND n > 3) ORDER BY id",
      "SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b) ORDER BY id",
-@@ -51,6 +56,7 @@ const QUERIES: &[&str] = &[
+@@ -52,6 +57,7 @@ const QUERIES: &[&str] = &[
      "SELECT * FROM va WHERE id = 4 ORDER BY 1, 2",
      "SELECT * FROM va ORDER BY id DESC, n LIMIT 3",
      "SELECT n FROM va WHERE n < 5 ORDER BY id, n LIMIT 2 OFFSET 1",
