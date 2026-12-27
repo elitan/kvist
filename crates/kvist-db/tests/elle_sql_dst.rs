@@ -2254,11 +2254,12 @@ fn run_full_stack_sql_crash_dst(seed: u64, rounds: usize) -> SqlCrashDstStats {
 
     let config = StoreConfig {
         cache_pages: Some(64), // Small cache forces heavy eviction & Writeback flushes!
-        sync_wal_on_commit: true,
         auto_checkpoint_wal_bytes: 24 * 1024,
         background_checkpoints: false,
         history_retention: Some(Duration::from_secs(2)),
         online_checkpoint: OnlineCheckpoint::EARLY,
+        max_replay_steps: 100,
+        ..StoreConfig::default()
     };
 
     // Bootstrap schema cleanly on `main`.

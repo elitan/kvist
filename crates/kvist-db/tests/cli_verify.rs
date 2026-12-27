@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::Command;
 
 use common::BIN;
+use kvist_db::cli::verify_dir;
 use kvist_db::{KvistDb, PAGE_SIZE};
 use kvist_store::page::{Page, PageKind};
 use kvist_store::wal::WAL_HEADER_SIZE;
@@ -114,6 +115,47 @@ fn verify_valid_database_text_and_json_is_read_only() {
         wal_before
     );
     assert_eq!(dir_entries(dir.path()), entries_before);
+}
+
+/// Checkpoints use the pages of older metadata again, and a restart forgets some of these pages.
+#[test]
+fn verify_accepts_reused_metadata_pages() {
+    let dir = tempdir().unwrap();
+    seed_database(dir.path(), true, false);
+    let size = || {
+        let data = std::fs::metadata(dir.path().join("kvist.data")).unwrap();
+        data.len() / PAGE_SIZE as u64
+    };
+    for _ in 0..5 {
+        let db = KvistDb::open(dir.path()).unwrap();
+        let mut before = 0;
+        for i in 0..30 {
+            if i == 5 {
+                before = size();
+            }
+            db.execute("UPDATE items SET body = 'gamma' WHERE id = 1;")
+                .unwrap();
+            db.checkpoint().unwrap();
+
+            // What a crash at this moment leaves, also with commits after the checkpoint.
+            if i % 10 == 9 {
+                db.execute("UPDATE items SET body = 'delta' WHERE id = 2;")
+                    .unwrap();
+                let crashed = tempdir().unwrap();
+                for file in ["kvist.data", "kvist.wal"] {
+                    std::fs::copy(dir.path().join(file), crashed.path().join(file)).unwrap();
+                }
+                let report = verify_dir(crashed.path()).unwrap();
+                assert!(report.ok, "after {i} checkpoints: {:?}", report.errors);
+            }
+        }
+        // An update takes a page. Without the reuse, each of the 25 checkpoints takes one as well.
+        let grown = size() - before;
+        assert!(grown < 40, "{grown} pages");
+        drop(db);
+        let report = verify_dir(dir.path()).unwrap();
+        assert!(report.ok, "{:?}", report.errors);
+    }
 }
 
 #[test]
