@@ -556,3 +556,61 @@ fn overloads_casts_enum_deps_and_catalog_lookups() {
         "0"
     );
 }
+
+/// Columns name a type in `public` without its schema, and an enum in the search path can have the
+/// same name. Column `real` is of that enum, the others are not.
+const SAME_NAME: &str = "
+    CREATE SCHEMA app; CREATE TYPE zz AS (x INT, y TEXT); CREATE TYPE app.zz AS ENUM ('b', 'a');
+    CREATE TYPE pair AS (z zz, n INT);
+    CREATE TABLE t (id INT PRIMARY KEY, e zz, l zz[], p pair, real app.zz);
+    INSERT INTO t VALUES (1, ROW(5, 'a'), ARRAY[ROW(1, 'b')::zz], ROW(ROW(2, 'a'), 3), 'a');
+    SET search_path = app, public";
+
+fn others(s: &mut Session) -> String {
+    q(s, "SELECT concat_ws(' ', id, e, l, p) FROM t ORDER BY id")
+}
+
+const OTHERS: &str = r#"1 (5,a) {"(1,b)"} ("(2,a)",3)"#;
+
+#[test]
+fn dropping_an_enum_keeps_columns_of_a_composite_type_with_its_name() {
+    let (_store, mut s) = session(SAME_NAME);
+    run(&mut s, "DROP TYPE app.zz CASCADE");
+    assert_eq!(others(&mut s), OTHERS);
+    assert_eq!(code(&mut s, "SELECT real FROM t"), "42703");
+    run(
+        &mut s,
+        "INSERT INTO t VALUES (2, ROW(6, 'z'), NULL, ROW(NULL, 1))",
+    );
+}
+
+#[test]
+fn a_composite_type_is_no_reason_to_keep_an_enum_with_its_name() {
+    let (_store, mut s) = session(SAME_NAME);
+    let error = s.execute_sql("DROP TYPE app.zz").unwrap_err();
+    assert_eq!(error.sqlstate(), "2BP01");
+    let error = format!("{error:?}");
+    assert!(error.contains("column real of table t"), "{error}");
+    assert!(
+        !error.contains("column e") && !error.contains("pair"),
+        "{error}"
+    );
+    run(&mut s, "ALTER TABLE t DROP COLUMN real; DROP TYPE app.zz");
+    assert_eq!(others(&mut s), OTHERS);
+}
+
+#[test]
+fn renaming_an_enum_does_not_rename_a_composite_type_with_its_name() {
+    let (_store, mut s) = session(SAME_NAME);
+    let types = "SELECT string_agg(format_type(atttypid, atttypmod), ' ' ORDER BY attnum)
+                 FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 1";
+    let before = q(&mut s, types);
+    run(
+        &mut s,
+        "ALTER TYPE app.zz ADD VALUE 'c'; ALTER TYPE app.zz RENAME VALUE 'a' TO 'd'",
+    );
+    assert_eq!(others(&mut s), OTHERS);
+    assert_eq!(q(&mut s, "SELECT real FROM t"), "d");
+    run(&mut s, "ALTER TYPE app.zz RENAME TO yy");
+    assert_eq!(q(&mut s, types), before.replace("app.zz", "app.yy"));
+}
