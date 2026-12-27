@@ -1260,3 +1260,40 @@ fn functions_with_shapes() {
         "0A000"
     );
 }
+
+/// Also in an expression, which is not a statement of its own. With a primary key, `ctid` is the
+/// position in the table.
+#[test]
+fn functions_use_ctid() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT); CREATE TABLE u (id INT, a INT);
+         INSERT INTO t SELECT i, i FROM generate_series(1, 9) i;
+         INSERT INTO u SELECT i, i FROM generate_series(1, 9) i;
+         CREATE FUNCTION place() RETURNS text LANGUAGE plpgsql AS $$
+         DECLARE c text := (SELECT ctid FROM t WHERE id = 7);
+         BEGIN RETURN c; END $$;
+         CREATE FUNCTION row_of(c text) RETURNS int LANGUAGE plpgsql AS $$
+         BEGIN
+             IF EXISTS (SELECT FROM u WHERE u.ctid::text = c) THEN
+                 RETURN (SELECT id FROM u WHERE ctid::text = c);
+             END IF;
+             RETURN 0;
+         END $$;
+         CREATE FUNCTION in_sql(c text) RETURNS int LANGUAGE sql AS
+             'SELECT id FROM u WHERE ctid::text = c'",
+    );
+    let want = q(
+        &mut s,
+        "SELECT c FROM (SELECT ctid AS c, id FROM t) s WHERE id = 7",
+    );
+    assert_eq!(q(&mut s, "SELECT place()"), want);
+    assert_eq!(q(&mut s, "SELECT row_of('none') FROM t WHERE id = 1"), "0");
+    // The query around the function does not use it.
+    let c = q(&mut s, "SELECT ctid FROM u WHERE id = 4");
+    for f in ["row_of", "in_sql"] {
+        let sql = format!("SELECT a, {f}('{c}') FROM u WHERE a = 2");
+        assert_eq!(q(&mut s, &sql), "2|4", "{f}");
+    }
+}

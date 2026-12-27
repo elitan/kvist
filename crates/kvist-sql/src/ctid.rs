@@ -39,6 +39,13 @@ pub(crate) fn query_uses_ctid(query: &Query) -> CtidUse {
     f.found
 }
 
+/// For an expression that is not part of a query.
+pub(crate) fn expr_uses_ctid(expr: &Expr) -> CtidUse {
+    let mut f = Finder::default();
+    f.expr(expr);
+    f.found
+}
+
 /// Schema and name of the tables and views that a query reads as they are now, so not those with
 /// `AS OF`. The names of its `WITH` queries are not included.
 pub(crate) fn relations_in(query: &Query) -> Vec<(Option<String>, String)> {
@@ -573,5 +580,67 @@ fn is_named_ctid(expr: &Expr) -> bool {
         Expr::CompoundIdent(parts) => parts.last().is_some_and(|c| is_ctid(c)),
         Expr::Cast { expr, .. } => is_named_ctid(expr),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many values of `ctid` were made.
+    pub(crate) static VALUES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
+
+    use super::VALUES_MADE;
+    use crate::Session;
+
+    /// A `ctid` is a text for each row, also for each one that a join, a sort or `GROUP BY` keeps.
+    #[test]
+    fn only_queries_that_use_ctid_make_it() {
+        let io = || Arc::new(SimIo::new());
+        let store =
+            KvistStore::open_with_io(io(), io(), Arc::new(SystemClock), StoreConfig::default());
+        let mut s = Session::new(store.unwrap(), "main");
+        s.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT); CREATE TABLE u (id INT, a INT);
+             INSERT INTO t SELECT i, i % 7 FROM generate_series(1, 50) i;
+             INSERT INTO u SELECT i, i % 7 FROM generate_series(1, 50) i;
+             CREATE VIEW v AS SELECT * FROM u; CREATE VIEW c AS SELECT ctid AS c, a FROM u",
+        )
+        .unwrap();
+        let mut made = |sql: &str| {
+            VALUES_MADE.set(0);
+            (s.execute_sql(sql)).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            VALUES_MADE.get()
+        };
+        for sql in [
+            "SELECT * FROM t",
+            "SELECT * FROM u",
+            "SELECT u FROM u",
+            "SELECT * FROM t ORDER BY a, id",
+            "SELECT a, count(DISTINCT id) FROM u GROUP BY a",
+            "SELECT * FROM t JOIN u ON u.id = t.a",
+            "SELECT * FROM t LEFT JOIN u ON u.id > t.a, v",
+            "SELECT * FROM t WHERE EXISTS (SELECT FROM u WHERE u.id = t.a AND u.a <> t.id)",
+            "SELECT * FROM t FOR UPDATE",
+            "UPDATE t SET a = u.a FROM u WHERE u.id = t.id",
+            "DELETE FROM t USING u WHERE u.id = t.id AND u.id = 1",
+        ] {
+            assert_eq!(made(sql), 0, "{sql}");
+        }
+        for sql in [
+            "SELECT ctid FROM u",
+            "SELECT * FROM u ORDER BY ctid",
+            "SELECT t.a, (SELECT max(ctid) FROM u) FROM t",
+            "SELECT * FROM c",
+            // Without a primary key, rows are locked by it.
+            "SELECT * FROM u FOR UPDATE",
+        ] {
+            assert!(made(sql) >= 50, "{sql}");
+        }
     }
 }

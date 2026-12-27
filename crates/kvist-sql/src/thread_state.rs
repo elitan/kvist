@@ -27,7 +27,8 @@ mod tests {
     const OWN: &[&str] = &[
         "BUDGET", "CACHE", "COPIED_VALUES", "DECODED_TABLES", "DECODED_VIEWS", "DECODE_ALL",
         "KEEP_WHOLE_BATCHES", "KEPT_ROWS", "LIMIT", "MOST_ROWS", "PUSHED_KEYS", "READS",
-        "READ_EVERYTHING", "ROWS", "TRIES", "VIEW_LOADS", "VOLATILE_CALLS", "WORK", "ZONED",
+        "READ_EVERYTHING", "ROWS", "TRIES", "VALUES_MADE", "VIEW_LOADS", "VOLATILE_CALLS",
+        "WORK", "ZONED",
         // For the operators of `pg_trgm` and long calculations, which these scans leave to the
         // thread of the statement or stop at the next row.
         "LIMITS", "RUNNING",

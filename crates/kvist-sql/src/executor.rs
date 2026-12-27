@@ -21,7 +21,7 @@ use crate::columns::{LazyFilter, RowColumnsView, UsedNames};
 use crate::commit::{Effects, LockSet, WriteSet, diff_key, merge_counters};
 use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
 use crate::composite::{RowType, eval_field};
-use crate::ctid::{CtidUse, query_uses_ctid, statement_uses_ctid};
+use crate::ctid::{CtidUse, expr_uses_ctid, query_uses_ctid, statement_uses_ctid};
 use crate::error::{ErrorFields, SqlError, SqlResult, describe_key};
 use crate::eval::{OuterRow, RowEnv, WasRead, count_volatile_call, eval_expr, pin_now_us};
 use crate::foreign_keys::{ParentChange, check_references};
@@ -11165,6 +11165,8 @@ fn is_outdated(key: &[u8], seen: Option<&[u8]>, now: Option<&[u8]>) -> bool {
 
 /// The `ctid` system column. It identifies a row only in tables without a primary key.
 fn ctid(row_key: &[u8], has_rowid: bool, position: usize) -> Value {
+    #[cfg(test)]
+    crate::ctid::VALUES_MADE.set(crate::ctid::VALUES_MADE.get() + 1);
     let rowid = (row_key.last_chunk::<8>())
         .filter(|_| has_rowid)
         .map_or(position as u64 + 1, |b| {
