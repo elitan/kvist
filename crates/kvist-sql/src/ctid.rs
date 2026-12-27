@@ -50,6 +50,14 @@ pub(crate) fn relations_in(query: &Query) -> Vec<(Option<String>, String)> {
     f.relations.unwrap_or_default()
 }
 
+/// The names without a schema in any `FROM` of a query, and those of all its `WITH` queries, as often
+/// as they are there.
+pub(crate) fn names_in(query: &Query) -> (Vec<&str>, Vec<&str>) {
+    let mut f = Finder::default();
+    f.query(query);
+    f.names
+}
+
 fn is_ctid(name: &str) -> bool {
     name.eq_ignore_ascii_case("ctid")
 }
@@ -66,6 +74,8 @@ struct Finder<'a> {
     shadowed: bool,
     /// What `relations_in` looks for.
     relations: Option<Vec<(Option<String>, String)>>,
+    /// What `names_in` looks for.
+    names: (Vec<&'a str>, Vec<&'a str>),
 }
 
 impl<'a> Finder<'a> {
@@ -106,8 +116,10 @@ impl<'a> Finder<'a> {
             name,
             columns,
             body,
+            materialized: _,
         } in with
         {
+            self.names.1.push(name);
             let has_ctid = match body {
                 CteBody::Query(q) => has_ctid_column(&q.body, columns),
                 CteBody::Insert(i) => names_ctid(&i.returning, columns),
@@ -322,6 +334,9 @@ impl<'a> Finder<'a> {
                 as_of,
                 alias: _,
             } => {
+                if schema.is_none() {
+                    self.names.0.push(name);
+                }
                 if let Some(relations) = &mut self.relations
                     && as_of.is_none()
                     && !(schema.is_none()
