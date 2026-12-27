@@ -24,6 +24,7 @@ fn jobs(n: usize) -> KvistStore {
         &format!(
             "CREATE TABLE jobs (id INT PRIMARY KEY, status TEXT, runs INT DEFAULT 0);
              INSERT INTO jobs SELECT g, 'pending' FROM generate_series(1, {n}) g;
+             CREATE INDEX ON jobs (status);
              CREATE TABLE empty (id INT PRIMARY KEY)"
         ),
     );
@@ -64,19 +65,17 @@ fn each_of_50_workers_gets_a_job_each_time() {
 
 #[test]
 fn one_job_is_locked() {
-    for form in FORMS {
-        for (sql, left) in [
-            (
-                format!("UPDATE jobs SET status = 'taken' WHERE {form} RETURNING id"),
-                9,
-            ),
-            (format!("DELETE FROM jobs WHERE {form} RETURNING id"), 9),
+    // With more jobs, the plan by `status` is not taken.
+    for (form, n) in FORMS.iter().flat_map(|f| [(f, 10), (f, 40)]) {
+        for sql in [
+            format!("UPDATE jobs SET status = 'taken' WHERE {form} RETURNING id"),
+            format!("DELETE FROM jobs WHERE {form} RETURNING id"),
         ] {
-            let st = jobs(10);
+            let st = jobs(n);
             let (mut a, mut b) = (sess(&st), sess(&st));
             run(&mut a, "BEGIN");
             assert_eq!(q(&mut a, &sql), "1", "{sql}");
-            assert_eq!(free(&st), left, "{sql}");
+            assert_eq!(free(&st), n - 1, "{sql}");
             run(&mut b, "BEGIN");
             assert_eq!(q(&mut b, &sql), "2", "{sql}");
             run(&mut a, "ROLLBACK");
@@ -136,20 +135,20 @@ fn several_jobs() {
 /// same rows.
 #[test]
 fn a_job_that_changed_while_waiting_is_checked_again() {
-    for (change, job, free_jobs) in [
+    for (change, job, not_free) in [
         // The next job, and no other one.
-        ("UPDATE jobs SET status = 'taken' WHERE id = 1", "2|1", 8),
-        ("DELETE FROM jobs WHERE id = 1", "2|1", 8),
+        ("UPDATE jobs SET status = 'taken' WHERE id = 1", "2|1", 2),
+        ("DELETE FROM jobs WHERE id = 1", "2|1", 2),
         // Still pending, with the new number of runs.
-        ("UPDATE jobs SET runs = runs + 1 WHERE id = 1", "1|2", 9),
+        ("UPDATE jobs SET runs = runs + 1 WHERE id = 1", "1|2", 1),
     ] {
-        for form in FORMS {
+        for (form, n) in FORMS.iter().flat_map(|f| [(f, 10), (f, 40)]) {
             let form = form.replace("SKIP LOCKED", "");
             for sql in [
                 format!("UPDATE jobs SET runs = runs + 1 WHERE {form} RETURNING id, runs"),
                 format!("DELETE FROM jobs WHERE {form} RETURNING id, runs + 1"),
             ] {
-                let st = jobs(10);
+                let st = jobs(n);
                 let (mut a, mut b) = (sess(&st), sess(&st));
                 run(&mut a, "BEGIN");
                 run(&mut a, change);
@@ -161,7 +160,7 @@ fn a_job_that_changed_while_waiting_is_checked_again() {
                     run(&mut a, "COMMIT");
                     assert_eq!(second.join().unwrap(), job, "{change}; {sql}");
                 });
-                assert_eq!(free(&st), free_jobs, "{change}; {sql}");
+                assert_eq!(free(&st), n - not_free, "{change}; {sql}");
                 run(&mut b, "COMMIT");
                 let twice = "SELECT count(*) FROM jobs WHERE runs > 0 AND id > 2";
                 assert_eq!(q(&mut a, twice), "0", "{change}; {sql}");

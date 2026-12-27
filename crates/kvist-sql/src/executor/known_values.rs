@@ -83,8 +83,12 @@ impl Session {
         let end = next_prefix(&rows);
         match plan_table_scan(planning, table, alias, Some(&own), &[], None) {
             Ok(ScanPlan::SeqScan { .. }) => {}
-            // An index finds the rows that the first run is for.
-            Ok(_) => return Ok(()),
+            // Maybe there is none, and the few that an index finds take no time.
+            Ok(plan) => match cost_of(planning, table, &plan) {
+                Ok(cost) if cost > FEW_LOOKUPS => {}
+                Ok(_) => return Ok(()),
+                Err(e) => return self.if_retry_may_help(e),
+            },
             // The scan reports it.
             Err(e) => return self.if_retry_may_help(e),
         }
@@ -670,6 +674,20 @@ mod tests {
                 assert!(rows < 2_000, "{sql}: {rows} rows");
                 s.execute_sql("ROLLBACK").unwrap();
             }
+        }
+        // An index that finds all of them does not help.
+        s.execute_sql("CREATE INDEX jobs_status ON jobs (status)")
+            .unwrap();
+        for sql in [
+            format!("UPDATE jobs SET status = 'x' WHERE status = 'new' AND id = {next}"),
+            format!("DELETE FROM jobs WHERE id = {next} AND status = 'new'"),
+        ] {
+            let before = ticks();
+            let res = s.execute_sql(&format!("BEGIN; {sql}")).unwrap();
+            let rows = ticks().wrapping_sub(before);
+            assert_eq!(res[1].rows_affected, 1, "{sql}");
+            assert!(rows < 2_000, "{sql}: {rows} rows");
+            s.execute_sql("ROLLBACK").unwrap();
         }
     }
 
