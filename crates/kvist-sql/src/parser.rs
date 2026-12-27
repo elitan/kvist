@@ -739,6 +739,18 @@ pub(crate) fn argument_value(arg: &Expr) -> &Expr {
     }
 }
 
+pub(crate) fn argument_value_mut(arg: &mut Expr) -> &mut Expr {
+    let at = match arg {
+        Expr::Function { name, args, .. } if name == NAMED_ARG && args.len() == 2 => 1,
+        Expr::Function { name, args, .. } if name == VARIADIC_ARG && args.len() == 1 => 0,
+        _ => return arg,
+    };
+    match arg {
+        Expr::Function { args, .. } => &mut args[at],
+        _ => arg,
+    }
+}
+
 fn may_use_tables(expr: &Expr) -> bool {
     let mut found = matches!(
         expr,
@@ -1682,15 +1694,7 @@ impl Parser {
         }
         let _ = self.eat_kw("UNLOGGED");
         if self.eat_kw("SCHEMA") {
-            let if_not_exists = self.parse_if_not_exists()?;
-            let name = self.parse_ident()?;
-            while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
-                self.next();
-            }
-            return Ok(Statement::CreateSchema {
-                name,
-                if_not_exists,
-            });
+            return self.parse_create_schema();
         }
         if self.eat_kw("EXTENSION") {
             return self.parse_create_extension();
@@ -1805,6 +1809,68 @@ impl Parser {
             columns,
             table_constraints,
         }))
+    }
+
+    fn syntax_error_here(&self) -> SqlError {
+        match self.peek() {
+            Token::Ident(word) | Token::QuotedIdent(word) => {
+                SqlError::syntax(format!("syntax error at or near \"{word}\""))
+            }
+            other => SqlError::syntax(format!("unexpected token {other:?}")),
+        }
+    }
+
+    /// What follows `CREATE SCHEMA`. There are no roles, so its owner only matters for its name.
+    fn parse_create_schema(&mut self) -> SqlResult<Statement> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        let mut name = None;
+        if !self.is_kw("AUTHORIZATION") {
+            name = Some(self.parse_ident()?);
+        }
+        if self.eat_kw("AUTHORIZATION") {
+            let is_quoted = matches!(self.peek(), Token::QuotedIdent(_));
+            let owner = self.parse_ident()?;
+            let is_self = ["current_user", "session_user", "current_role"].contains(&&*owner);
+            name = name.or(Some(match is_self && !is_quoted {
+                true => "postgres".into(),
+                false => owner,
+            }));
+        }
+        let mut elements = Vec::new();
+        while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
+            if self.is_kw("GRANT") {
+                return Err(SqlError::feature_not_supported(
+                    "GRANT is not supported in CREATE SCHEMA",
+                ));
+            }
+            if !self.eat_kw("CREATE") {
+                return Err(self.syntax_error_here());
+            }
+            let object = self.pos;
+            let element = self.parse_create()?;
+            if !matches!(
+                element,
+                Statement::CreateTable(_)
+                    | Statement::CreateView { .. }
+                    | Statement::CreateIndex(_)
+                    | Statement::CreateSequence { .. }
+                    | Statement::CreateTrigger(_)
+            ) {
+                self.pos = object;
+                return Err(self.syntax_error_here());
+            }
+            elements.push(element);
+        }
+        if if_not_exists && !elements.is_empty() {
+            return Err(SqlError::feature_not_supported(
+                "CREATE SCHEMA IF NOT EXISTS cannot include schema elements",
+            ));
+        }
+        Ok(Statement::CreateSchema {
+            name: name.unwrap_or_default(),
+            if_not_exists,
+            elements,
+        })
     }
 
     /// The fields in `CREATE TYPE name AS (a int, b text)`.
@@ -4720,7 +4786,10 @@ impl Parser {
                 ))
             }
             Token::Ident(s) => {
-                if stop_kws.iter().any(|kw| s.eq_ignore_ascii_case(kw)) {
+                // `CREATE` starts the next element of a `CREATE SCHEMA`.
+                if (stop_kws.iter().chain(&["CREATE", "GRANT"]))
+                    .any(|kw| s.eq_ignore_ascii_case(kw))
+                {
                     Ok(None)
                 } else {
                     Ok(Some(self.parse_ident()?))

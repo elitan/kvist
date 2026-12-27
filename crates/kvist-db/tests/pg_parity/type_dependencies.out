@@ -1,0 +1,432 @@
+-- Without a type, a composite type loses the field, and the column of a table stays.
+# CREATE TYPE e AS ENUM ('a', 'b')
+CREATE TYPE
+# CREATE TYPE addr AS (street text, kind e)
+CREATE TYPE
+# CREATE TYPE outer_addr AS (n int, i addr)
+CREATE TYPE
+# CREATE TABLE cust (id int PRIMARY KEY, home addr, os addr[], o outer_addr DEFAULT '(1,"(x,a)")', d addr DEFAULT ROW('x', 'a')::addr, k e, s text DEFAULT 'a'::e, CHECK ((home).kind <> 'b'), CONSTRAINT named CHECK (s <> ('b'::e)::text))
+CREATE TABLE
+# CREATE INDEX i1 ON cust (((home).kind))
+CREATE INDEX
+# CREATE INDEX i2 ON cust (id) WHERE home = ROW('x', 'a')::addr
+CREATE INDEX
+# INSERT INTO cust VALUES (1, ROW('Main st', 'a'), ARRAY[ROW('q', 'b')::addr, NULL], ROW(3, ROW('z', 'b')::addr))
+INSERT 0 1
+# INSERT INTO cust (id) VALUES (2)
+INSERT 0 1
+# DROP TYPE e
+ERROR 2BP01 cannot drop type e because other objects depend on it
+  detail: column kind of composite type addr depends on type e\nindex i1 depends on column kind of composite type addr\ncolumn k of table cust depends on type e\ndefault value for column d of table cust depends on type e\ndefault value for column s of table cust depends on type e\nconstraint cust_home_check on table cust depends on type e\nconstraint named on table cust depends on type e\nindex i2 depends on type e
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# DROP TYPE e CASCADE
+DROP TYPE
+# SELECT * FROM cust ORDER BY id
+id|home|os|o|d|s
+ 1|("Main st")|{(q),NULL}|(3,"(z)")|(x)|a
+ 2|NULL|NULL|(1,"(x)")|(x)|a
+SELECT 2
+# SELECT (home).street, (o).i FROM cust ORDER BY id
+street|i
+ Main st|(z)
+ NULL|(x)
+SELECT 2
+# SELECT (home).kind FROM cust
+ERROR 42703 column "kind" not found in data type addr
+# INSERT INTO cust (id, home) VALUES (3, ROW('New st'))
+INSERT 0 1
+# SELECT * FROM cust WHERE home = ROW('New st')::addr
+id|home|os|o|d|s
+ 3|("New st")|NULL|(1,"(x)")|NULL|NULL
+SELECT 1
+# SELECT * FROM cust WHERE o = '(1,"(x)")'::outer_addr ORDER BY id
+id|home|os|o|d|s
+ 2|NULL|NULL|(1,"(x)")|(x)|a
+ 3|("New st")|NULL|(1,"(x)")|NULL|NULL
+SELECT 2
+# SELECT conname FROM pg_constraint WHERE conrelid = 'cust'::regclass AND contype = 'c'
+conname
+SELECT 0
+# SELECT indexname FROM pg_indexes WHERE tablename = 'cust' ORDER BY 1
+indexname
+ cust_pkey
+SELECT 1
+# ALTER TABLE cust DROP COLUMN d
+ALTER TABLE
+# DROP TYPE addr
+ERROR 2BP01 cannot drop type addr because other objects depend on it
+  detail: column os of table cust depends on type addr[]\ncolumn i of composite type outer_addr depends on type addr\ncolumn home of table cust depends on type addr
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# DROP TYPE addr CASCADE
+DROP TYPE
+# SELECT * FROM cust ORDER BY id
+id|o|s
+ 1|(3)|a
+ 2|(1)|a
+ 3|(1)|NULL
+SELECT 3
+
+-- Everything else that uses a type is dropped with it, but not the bodies of functions.
+# CREATE TYPE u AS ENUM ('a', 'b')
+CREATE TYPE
+# CREATE FUNCTION fu(x u) RETURNS int LANGUAGE sql AS 'SELECT 1'
+CREATE FUNCTION
+# CREATE FUNCTION fd(x text DEFAULT 'a'::u) RETURNS int LANGUAGE sql AS 'SELECT 1'
+CREATE FUNCTION
+# CREATE FUNCTION fb() RETURNS text LANGUAGE sql AS $$SELECT 'x'$$
+CREATE FUNCTION
+# CREATE TABLE tu (id int, s text DEFAULT 'a'::u, CHECK (s <> ('b'::u)::text))
+CREATE TABLE
+# CREATE VIEW vu AS SELECT 'a'::u AS c
+CREATE VIEW
+# CREATE VIEW vv AS SELECT * FROM vu
+CREATE VIEW
+# DROP TYPE u CASCADE
+DROP TYPE
+# INSERT INTO tu VALUES (1, 'b')
+INSERT 0 1
+# INSERT INTO tu (id) VALUES (2)
+INSERT 0 1
+# SELECT * FROM tu ORDER BY id
+id|s
+ 1|b
+ 2|NULL
+SELECT 2
+# SELECT proname FROM pg_proc WHERE proname IN ('fu', 'fd', 'fb')
+proname
+ fb
+SELECT 1
+# SELECT count(*) FROM pg_views WHERE schemaname = 'public'
+count
+ 0
+SELECT 1
+# CREATE TYPE u AS ENUM ('a')
+CREATE TYPE
+# CREATE VIEW vu AS SELECT 'a'::u AS c
+CREATE VIEW
+# DROP TYPE u
+ERROR 2BP01 cannot drop type u because other objects depend on it
+  detail: view vu depends on type u
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# DROP VIEW vu
+DROP VIEW
+# DROP TYPE u
+DROP TYPE
+
+-- The rows of a table or view are a type, too.
+# CREATE TABLE r (a int)
+CREATE TABLE
+# CREATE FUNCTION f(x r) RETURNS int LANGUAGE sql AS 'SELECT x.a'
+CREATE FUNCTION
+# CREATE FUNCTION g() RETURNS SETOF r LANGUAGE sql AS 'SELECT * FROM r'
+CREATE FUNCTION
+# CREATE FUNCTION h(x r[]) RETURNS int LANGUAGE sql AS 'SELECT 1'
+CREATE FUNCTION
+# CREATE FUNCTION ok(x r) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT x.a > 0'
+CREATE FUNCTION
+# ALTER TABLE r ADD CONSTRAINT positive CHECK (ok(r))
+ALTER TABLE
+# DROP TABLE r
+ERROR 2BP01 cannot drop table r because other objects depend on it
+  detail: function h(r[]) depends on type r[]\nfunction f(r) depends on type r\nfunction g() depends on type r\nfunction ok(r) depends on type r
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# ALTER TABLE r RENAME TO r2
+ALTER TABLE
+# INSERT INTO r2 VALUES (4)
+INSERT 0 1
+# INSERT INTO r2 VALUES (-4)
+ERROR 23514 new row for relation "r2" violates check constraint "positive"
+  detail: Failing row contains (-4).
+  schema: public
+  table: r2
+  constraint: positive
+# SELECT f(r2), h(ARRAY[r2]) FROM r2
+f|h
+ 4|1
+SELECT 1
+# SELECT * FROM g()
+ERROR 42P01 relation "r" does not exist
+# SELECT pg_get_functiondef(oid) FROM pg_proc WHERE proname = 'f'
+pg_get_functiondef
+ CREATE OR REPLACE FUNCTION public.f(x r2)\n RETURNS integer\n LANGUAGE sql\nAS $function$SELECT x.a$function$\n
+SELECT 1
+# CREATE FUNCTION f(x r2) RETURNS int LANGUAGE sql AS 'SELECT 2'
+ERROR 42723 function "f" already exists with same argument types
+# CREATE OR REPLACE FUNCTION f(x r2) RETURNS int LANGUAGE sql AS 'SELECT x.a * 10'
+CREATE FUNCTION
+# SELECT f(r2) FROM r2
+f
+ 40
+SELECT 1
+# ALTER TABLE r2 ADD COLUMN r2 int
+ALTER TABLE
+# INSERT INTO r2 VALUES (-4)
+ERROR 23514 new row for relation "r2" violates check constraint "positive"
+  detail: Failing row contains (-4, null).
+  schema: public
+  table: r2
+  constraint: positive
+# INSERT INTO r2 VALUES (5)
+INSERT 0 1
+# DROP FUNCTION h(r2[])
+DROP FUNCTION
+# DROP TABLE r2 CASCADE
+DROP TABLE
+# SELECT count(*) FROM pg_proc WHERE proname IN ('f', 'g', 'h', 'ok')
+count
+ 0
+SELECT 1
+# CREATE VIEW rv AS SELECT 1 AS a
+CREATE VIEW
+# CREATE FUNCTION f(x rv) RETURNS int LANGUAGE sql AS 'SELECT x.a'
+CREATE FUNCTION
+# CREATE VIEW rw AS SELECT a + 1 AS b FROM rv
+CREATE VIEW
+# DROP VIEW rv
+ERROR 2BP01 cannot drop view rv because other objects depend on it
+  detail: function f(rv) depends on type rv\nview rw depends on view rv
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# DROP VIEW rv CASCADE
+DROP VIEW
+# SELECT count(*) FROM pg_views WHERE schemaname = 'public'
+count
+ 0
+SELECT 1
+
+-- New names of types and labels reach composite types, constants, defaults and functions.
+# CREATE TYPE e AS ENUM ('one', 'two')
+CREATE TYPE
+# CREATE TYPE c AS (v e)
+CREATE TYPE
+# CREATE TABLE t (id int, c c, d c DEFAULT ROW('one')::c, l c DEFAULT '(one)', ar c[] DEFAULT ARRAY[ROW('one')::c], ea e[] DEFAULT '{one,two}', g bool GENERATED ALWAYS AS ((c).v = 'one') STORED, CHECK (c = ROW('one')::c OR (c).v = 'two' OR id > 5))
+CREATE TABLE
+# CREATE INDEX p ON t (id) WHERE (c).v = 'one'
+CREATE INDEX
+# CREATE FUNCTION fe(x e DEFAULT 'one') RETURNS text LANGUAGE sql AS 'SELECT x::text'
+CREATE FUNCTION
+# CREATE FUNCTION fc(x c DEFAULT ROW('one')::c, y e[] DEFAULT '{one}', z text DEFAULT 'one') RETURNS text LANGUAGE sql AS 'SELECT x::text || y::text || z'
+CREATE FUNCTION
+# CREATE VIEW v AS SELECT id FROM t WHERE (c).v = 'one' AND c = ROW('one')::c AND 'one' <> 'uno'
+CREATE VIEW
+# INSERT INTO t VALUES (1, ROW('one'))
+INSERT 0 1
+# ALTER TYPE e RENAME VALUE 'one' TO 'uno'
+ALTER TYPE
+# SELECT * FROM t
+id|c|d|l|ar|ea|g
+ 1|(uno)|(uno)|(uno)|{(uno)}|{uno,two}|t
+SELECT 1
+# INSERT INTO t (id, c) VALUES (2, ROW('uno')), (3, ROW('two'))
+INSERT 0 2
+# INSERT INTO t (id, c) VALUES (4, ROW('one'))
+ERROR 22P02 invalid input value for enum e: "one"
+# SELECT * FROM t ORDER BY id
+id|c|d|l|ar|ea|g
+ 1|(uno)|(uno)|(uno)|{(uno)}|{uno,two}|t
+ 2|(uno)|(uno)|(uno)|{(uno)}|{uno,two}|t
+ 3|(two)|(uno)|(uno)|{(uno)}|{uno,two}|f
+SELECT 3
+# SELECT * FROM v ORDER BY id
+id
+ 1
+ 2
+SELECT 2
+# SELECT fe(), fc()
+fe|fc
+ uno|(uno){uno}one
+SELECT 1
+# DROP FUNCTION fc
+DROP FUNCTION
+# ALTER TYPE e RENAME TO e2
+ALTER TYPE
+# INSERT INTO t (id, c) VALUES (4, ROW('one'))
+ERROR 22P02 invalid input value for enum e2: "one"
+# DROP TYPE e2
+ERROR 2BP01 cannot drop type e2 because other objects depend on it
+  detail: column ea of table t depends on type e2[]\ncolumn v of composite type c depends on type e2\ndefault value for column d of table t depends on type e2\ndefault value for column ar of table t depends on type e2\ncolumn g of table t depends on type e2\nconstraint t_check on table t depends on type e2\nindex p depends on type e2\nfunction fe(e2) depends on type e2\nview v depends on type e2
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# CREATE TYPE e AS ENUM ('x')
+CREATE TYPE
+# DROP TYPE e CASCADE
+DROP TYPE
+# SELECT fe('two')
+fe
+ two
+SELECT 1
+# ALTER TYPE c RENAME TO c2
+ALTER TYPE
+# SELECT count(*) FROM t WHERE c = ROW('uno')::c2
+count
+ 2
+SELECT 1
+# SELECT pg_typeof(c), pg_typeof(ar) FROM t LIMIT 1
+pg_typeof|pg_typeof
+ c2|c2[]
+SELECT 1
+# SELECT * FROM v ORDER BY id
+id
+ 1
+ 2
+SELECT 2
+# SELECT ROW('uno')::c
+ERROR 42704 type "c" does not exist
+# ALTER TYPE c2 RENAME TO e2
+ERROR 42710 type "e2" already exists
+# ALTER TYPE c2 RENAME TO t
+ERROR 42P07 relation "t" already exists
+
+-- In other schemas.
+# CREATE SCHEMA s
+CREATE SCHEMA
+# CREATE TYPE s.e AS ENUM ('a', 'b')
+CREATE TYPE
+# CREATE TYPE s.c AS (k s.e, n int)
+CREATE TYPE
+# CREATE TABLE s.t (v s.c)
+CREATE TABLE
+# SET search_path = s, public
+SET
+# CREATE FUNCTION fs(x e) RETURNS e LANGUAGE sql AS 'SELECT x'
+CREATE FUNCTION
+# CREATE VIEW vs AS SELECT 'a'::e AS k
+CREATE VIEW
+# INSERT INTO t VALUES (ROW('a', 1))
+INSERT 0 1
+# SET search_path = public
+SET
+# ALTER TYPE s.e RENAME TO e9
+ALTER TYPE
+# SELECT s.fs('b'), k FROM s.vs
+fs|k
+ b|a
+SELECT 1
+# DROP TYPE s.e9 CASCADE
+DROP TYPE
+# SELECT * FROM s.t
+v
+ (1)
+SELECT 1
+# DROP SCHEMA s CASCADE
+DROP SCHEMA
+
+-- The search path does not tell which type is meant.
+# CREATE SCHEMA s
+CREATE SCHEMA
+# CREATE TYPE public.c AS (a int, b text)
+CREATE TYPE
+# CREATE TYPE s.c AS (a int, b text)
+CREATE TYPE
+# CREATE TABLE t1 (id int, v public.c DEFAULT ROW(1,'x')::public.c, CHECK ((v).a > (ROW(0,'')::public.c).a))
+CREATE TABLE
+# CREATE TABLE t2 (id int, v s.c DEFAULT ROW(1,'x')::s.c)
+CREATE TABLE
+# CREATE VIEW pv AS SELECT (ROW(1,'p')::public.c).b AS x
+CREATE VIEW
+# CREATE VIEW sv AS SELECT (ROW(1,'s')::s.c).b AS x
+CREATE VIEW
+# INSERT INTO t1 VALUES (1, ROW(5,'q'))
+INSERT 0 1
+# INSERT INTO t2 VALUES (1, ROW(5,'q'))
+INSERT 0 1
+# SET search_path = s, public
+SET
+# SELECT * FROM pv
+x
+ p
+SELECT 1
+# SELECT * FROM sv
+x
+ s
+SELECT 1
+# DROP TYPE s.c
+ERROR 2BP01 cannot drop type c because other objects depend on it
+  detail: column v of table t2 depends on type c\nview sv depends on type c
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# DROP TYPE s.c CASCADE
+DROP TYPE
+# SELECT * FROM pv
+x
+ p
+SELECT 1
+# SELECT * FROM sv
+ERROR 42P01 relation "sv" does not exist
+# SELECT * FROM public.t1
+id|v
+ 1|(5,q)
+SELECT 1
+# SELECT * FROM public.t2
+id
+ 1
+SELECT 1
+# INSERT INTO public.t1(id) VALUES (2)
+INSERT 0 1
+# INSERT INTO public.t1 VALUES (3, ROW(0,'q'))
+ERROR 23514 new row for relation "t1" violates check constraint "t1_v_check"
+  detail: Failing row contains (3, (0,q)).
+  schema: public
+  table: t1
+  constraint: t1_v_check
+# SELECT * FROM public.t1 ORDER BY id
+id|v
+ 1|(5,q)
+ 2|(1,x)
+SELECT 2
+# SET search_path = public
+SET
+# DROP VIEW pv
+DROP VIEW
+# DROP TABLE t1, t2
+DROP TABLE
+# DROP SCHEMA s CASCADE
+DROP SCHEMA
+# DROP TYPE c
+DROP TYPE
+
+-- Casts to the rows of a table, and defaults that call functions.
+# CREATE TABLE chi(id int, b int)
+CREATE TABLE
+# CREATE FUNCTION rf(x chi) RETURNS int LANGUAGE sql AS 'SELECT 1'
+CREATE FUNCTION
+# CREATE VIEW v3 AS SELECT NULL::chi[] AS x
+CREATE VIEW
+# ALTER TABLE chi RENAME TO chi2
+ALTER TABLE
+# SELECT * FROM v3
+x
+ NULL
+SELECT 1
+# DROP TABLE chi2 CASCADE
+DROP TABLE
+# SELECT * FROM v3
+ERROR 42P01 relation "v3" does not exist
+# CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'
+CREATE FUNCTION
+# CREATE FUNCTION g(a int DEFAULT f(2)) RETURNS int LANGUAGE sql AS 'SELECT 1'
+CREATE FUNCTION
+# CREATE VIEW fv AS SELECT f(1)
+CREATE VIEW
+# CREATE VIEW gv AS SELECT g()
+CREATE VIEW
+# DROP FUNCTION f(int)
+ERROR 2BP01 cannot drop function f(integer) because other objects depend on it
+  detail: function g(integer) depends on function f(integer)\nview gv depends on function g(integer)\nview fv depends on function f(integer)
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# DROP FUNCTION f(int) CASCADE
+DROP FUNCTION
+# SELECT g()
+ERROR 42883 function g() does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# SELECT * FROM gv
+ERROR 42P01 relation "gv" does not exist
+# CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'
+CREATE FUNCTION
+# CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 2'
+ERROR 42723 function "f" already exists with same argument types
+# CREATE OR REPLACE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 2'
+CREATE FUNCTION
+# CREATE FUNCTION f(a text) RETURNS int LANGUAGE sql AS 'SELECT 3'
+CREATE FUNCTION
+# SELECT f(1), f('a'::text)
+f|f
+ 2|3
+SELECT 1

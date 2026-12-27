@@ -531,16 +531,17 @@ fn overloads_casts_enum_deps_and_catalog_lookups() {
         "t"
     );
     run(&mut s, "SET search_path = public;");
-    // DROP TYPE <enum> must check composites using it, and DROP SCHEMA CASCADE drops cleanly.
+    // Without an enum, a composite type only loses the field. DROP SCHEMA CASCADE drops cleanly.
     assert_eq!(code(&mut s, "DROP TYPE mood"), "2BP01");
     run(&mut s, "DROP TYPE mood CASCADE");
     assert_eq!(
         q(
             &mut s,
-            "SELECT count(*) FROM pg_type WHERE typname IN ('mood', 'state')"
+            "SELECT typname FROM pg_type WHERE typname IN ('mood', 'state')"
         ),
-        "0"
+        "state"
     );
+    assert_eq!(q(&mut s, "SELECT ROW(1)::state"), "(1)");
     run(
         &mut s,
         "CREATE SCHEMA s1;

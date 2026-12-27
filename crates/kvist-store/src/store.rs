@@ -1780,6 +1780,10 @@ impl WriteBatch {
         self
     }
 
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
     pub fn with_key_prefix(mut self, prefix: &[u8]) -> Self {
         if prefix.is_empty() {
             return self;

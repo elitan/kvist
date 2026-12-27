@@ -419,6 +419,16 @@ impl FunctionSchema {
             .filter(move |a| is_procedure || a.is_input())
     }
 
+    /// Those of the arguments and of the result.
+    pub fn types(&self) -> impl Iterator<Item = &FunctionType> {
+        (self.args.iter().map(|a| &a.ty)).chain([self.returns.ty()])
+    }
+
+    pub fn types_mut(&mut self) -> impl Iterator<Item = &mut FunctionType> {
+        let (FunctionReturns::One(returns) | FunctionReturns::SetOf(returns)) = &mut self.returns;
+        (self.args.iter_mut().map(|a| &mut a.ty)).chain([returns])
+    }
+
     pub fn returns_set(&self) -> bool {
         matches!(self.returns, FunctionReturns::SetOf(_))
     }
@@ -433,15 +443,30 @@ impl FunctionSchema {
         format!("{}({})", self.name, types.join(", "))
     }
 
+    /// The same as other objects name it when they depend on it, without spaces.
+    pub fn reference(&self) -> String {
+        self.signature().replace(", ", ",")
+    }
+
     /// Functions with the same name differ in the types of their arguments.
     pub fn key(&self) -> Vec<u8> {
-        let mut key = PREFIX_CAT_FUNCTION.to_vec();
         let types: Vec<String> = self.inputs().map(|a| function_type_name(&a.ty)).collect();
-        for part in [&self.schema, &self.name, &types.join(",")] {
-            key.extend_from_slice(part.as_bytes());
-            key.push(0);
-        }
+        let mut key = Self::key_prefix(&self.schema, &self.name);
+        key.extend_from_slice(types.join(",").as_bytes());
+        key.push(0);
         key
+    }
+
+    /// What the keys of all functions with this name start with.
+    pub(crate) fn key_prefix(schema: &str, name: &str) -> Vec<u8> {
+        [
+            PREFIX_CAT_FUNCTION,
+            schema.as_bytes(),
+            b"\0",
+            name.as_bytes(),
+            b"\0",
+        ]
+        .concat()
     }
 }
 
@@ -2866,6 +2891,14 @@ pub struct ColumnInfo {
     /// The OID of an enum or `varchar`, whose values are the same as those of `data_type`. Only in
     /// what [`crate::Session::describe`] returns.
     pub own_oid: Option<i32>,
+}
+
+/// The name of a type as columns and functions have it: without `public`.
+pub(crate) fn type_name_in(schema: &str, name: &str) -> String {
+    match schema.eq_ignore_ascii_case("public") {
+        true => name.to_string(),
+        false => format!("{schema}.{name}"),
+    }
 }
 
 #[cfg(test)]

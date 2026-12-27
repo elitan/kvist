@@ -52,6 +52,8 @@ pub enum Statement {
     CreateSchema {
         name: String,
         if_not_exists: bool,
+        /// The `CREATE` statements that follow without a semicolon.
+        elements: Vec<Statement>,
     },
     DropSchema {
         name: String,

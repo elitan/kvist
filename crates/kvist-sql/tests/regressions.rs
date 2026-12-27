@@ -675,9 +675,11 @@ fn numeric_indexes_and_joins_compare_by_value() {
         q(&mut s, "SELECT * FROM generate_series(1.0, 2.0, 0.5)"),
         "1.0;1.5;2.0"
     );
-    // A reference that would only match after rounding is not a match.
-    run(&mut s, "CREATE TABLE c (a NUMERIC REFERENCES n (id));");
-    assert_eq!(code(&mut s, "INSERT INTO c VALUES (1.5)"), "23503");
+    // It would only match after rounding.
+    assert_eq!(
+        code(&mut s, "CREATE TABLE c (a NUMERIC REFERENCES n (id))"),
+        "42804"
+    );
 }
 
 /// Large enough to be aggregated on several threads.

@@ -12,6 +12,8 @@ pub struct Bug {
     pub expected: &'static str,
 }
 
+/// Not used while there are no known bugs.
+#[allow(dead_code)]
 const fn bug(name: &'static str, script: &'static str, expected: &'static str) -> Bug {
     Bug {
         name,
@@ -20,12 +22,7 @@ const fn bug(name: &'static str, script: &'static str, expected: &'static str) -
     }
 }
 
-pub const BUGS: &[Bug] = &[bug(
-    "greatest of enums",
-    "CREATE TYPE mood AS ENUM ('sad', 'ok');
-         SELECT greatest('sad'::mood, 'ok'::mood) AS c",
-    "c:own\n ok\nSELECT 1\n",
-)];
+pub const BUGS: &[Bug] = &[];
 
 /// If random scripts can use what this bug is in.
 pub fn works(name: &str) -> bool {

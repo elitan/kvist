@@ -55,26 +55,25 @@ pub(crate) fn has_unique_key(table: &TableSchema, cols: &[usize]) -> bool {
 
 /// Check that a new foreign key references a unique key, resolve an unqualified reference via
 /// `search_path`, and store the canonical schema, table, and column names.
-/// Returns the catalog keys checked so concurrent DDL can be tracked.
+/// Returns the catalog keys checked so concurrent DDL can be tracked, and the referenced table
+/// unless that is `schema` itself.
 pub(crate) fn resolve_new_key(
     view: &dyn KvView,
     schema: &TableSchema,
     search_path: &[String],
     fk: &mut ForeignKeyConstraint,
-) -> SqlResult<Vec<Vec<u8>>> {
+) -> SqlResult<(Vec<Vec<u8>>, Option<TableSchema>)> {
     let not_a_table = |name: &str| SqlError::Pg {
         code: "42809",
         message: format!("referenced relation \"{name}\" is not a table"),
     };
     let mut looked_up = Vec::new();
-    let loaded;
-    let parent = if !fk.ref_schema.is_empty() {
+    let other = if !fk.ref_schema.is_empty() {
         if schema.is_named(&fk.ref_schema, &fk.ref_table) {
-            schema
+            None
         } else if let Some(tbl) = load_table_in_schema(view, &fk.ref_schema, &fk.ref_table)? {
-            loaded = tbl;
-            looked_up.push(loaded.catalog_key());
-            &loaded
+            looked_up.push(tbl.catalog_key());
+            Some(tbl)
         } else if load_view_in_schema(view, &fk.ref_schema, &fk.ref_table)?.is_some() {
             return Err(not_a_table(&fk.ref_table));
         } else {
@@ -99,15 +98,12 @@ pub(crate) fn resolve_new_key(
                 break;
             }
         }
-        if is_self {
-            schema
-        } else if let Some(tbl) = found {
-            loaded = tbl;
-            &loaded
-        } else {
+        if !is_self && found.is_none() {
             return Err(SqlError::undefined_table(&fk.ref_table));
         }
+        found
     };
+    let parent = other.as_ref().unwrap_or(schema);
     fk.ref_schema = parent.schema.clone();
     fk.ref_table = parent.name.clone();
     let cols = referenced_columns(fk, parent)?;
@@ -130,7 +126,7 @@ pub(crate) fn resolve_new_key(
         .iter()
         .map(|&i| parent.columns[i].name.clone())
         .collect();
-    Ok(looked_up)
+    Ok((looked_up, other))
 }
 
 /// Prefix of all row or index keys of rows with `cols = vals`, if the primary key or an index

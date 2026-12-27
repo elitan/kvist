@@ -1,0 +1,340 @@
+-- The columns of subqueries, functions and rows of a composite type keep their order.
+# CREATE TYPE mood AS ENUM ('z','m','a')
+CREATE TYPE
+# CREATE TYPE r2 AS (n int, k mood, e int)
+CREATE TYPE
+# CREATE TABLE t (id int, k mood, c r2, g int)
+CREATE TABLE
+# INSERT INTO t VALUES (1,'a',ROW(1,'a',3),1),(2,'z',ROW(1,'z',3),1),(3,'m',ROW(1,'m',3),2)
+INSERT 0 3
+# SELECT id FROM t ORDER BY (k, id)
+id
+ 2
+ 3
+ 1
+SELECT 3
+# SELECT id FROM t ORDER BY ROW(k,1) DESC
+id
+ 1
+ 3
+ 2
+SELECT 3
+# SELECT * FROM (SELECT (c).*, id FROM t) x ORDER BY k
+n|k|e|id
+ 1|z|3|2
+ 1|m|3|3
+ 1|a|3|1
+SELECT 3
+# SELECT * FROM (SELECT (c).*, id FROM t) x WHERE k > 'z' ORDER BY k
+n|k|e|id
+ 1|m|3|3
+ 1|a|3|1
+SELECT 2
+# SELECT * FROM (SELECT (c).*, 'q' AS q, k AS k2, id FROM t) x ORDER BY k2
+n|k|e|q|k2|id
+ 1|z|3|q|z|2
+ 1|m|3|q|m|3
+ 1|a|3|q|a|1
+SELECT 3
+# WITH w AS (SELECT (c).*, k AS k2 FROM t) SELECT max(k), min(k2), max(k2) FROM w
+max|min|max
+ a|z|a
+SELECT 1
+# CREATE VIEW v AS SELECT id, (c).*, k AS k2, g FROM t
+CREATE VIEW
+# SELECT * FROM v ORDER BY k2
+id|n|k|e|k2|g
+ 2|1|z|3|z|1
+ 3|1|m|3|m|2
+ 1|1|a|3|a|1
+SELECT 3
+# SELECT max(k2), max(g), max(k) FROM v
+max|max|max
+ a|2|a
+SELECT 1
+# SELECT * FROM generate_series(1,2) s, t ORDER BY k, s
+s|id|k|c|g
+ 1|2|z|(1,z,3)|1
+ 2|2|z|(1,z,3)|1
+ 1|3|m|(1,m,3)|2
+ 2|3|m|(1,m,3)|2
+ 1|1|a|(1,a,3)|1
+ 2|1|a|(1,a,3)|1
+SELECT 6
+# SELECT * FROM (SELECT * FROM generate_series(1,2) s, (SELECT 1 AS one) o, t) x WHERE k > 'z' ORDER BY k, s
+s|one|id|k|c|g
+ 1|1|3|m|(1,m,3)|2
+ 2|1|3|m|(1,m,3)|2
+ 1|1|1|a|(1,a,3)|1
+ 2|1|1|a|(1,a,3)|1
+SELECT 4
+# SELECT * FROM (SELECT * FROM (SELECT 1 AS one) o, t) x ORDER BY k
+one|id|k|c|g
+ 1|2|z|(1,z,3)|1
+ 1|3|m|(1,m,3)|2
+ 1|1|a|(1,a,3)|1
+SELECT 3
+# SELECT t.id, x.kk FROM t, LATERAL (SELECT t.k AS kk) x WHERE x.kk > 'z' ORDER BY x.kk
+id|kk
+ 3|m
+ 1|a
+SELECT 2
+# SELECT t.id, x.kk FROM t LEFT JOIN LATERAL (SELECT t.k AS kk, t.id) x ON x.kk > 'z' ORDER BY x.kk DESC, 1
+id|kk
+ 2|NULL
+ 1|a
+ 3|m
+SELECT 3
+# SELECT id FROM t WHERE (SELECT k) > 'z' ORDER BY id
+id
+ 1
+ 3
+SELECT 2
+# SELECT (SELECT k FROM t WHERE id = 1) > 'm'
+?column?
+ t
+SELECT 1
+# SELECT (SELECT max(k) FROM t) > 'm', (SELECT max(k) FROM t)
+?column?|max
+ t|a
+SELECT 1
+# SELECT id, (SELECT max(u.k) FROM t u WHERE u.k < t.k) FROM t ORDER BY 1
+id|max
+ 1|m
+ 2|NULL
+ 3|z
+SELECT 3
+# CREATE FUNCTION f() RETURNS TABLE (n int, a mood) LANGUAGE sql AS 'SELECT id, k FROM t'
+CREATE FUNCTION
+# CREATE FUNCTION g() RETURNS SETOF mood LANGUAGE sql AS 'SELECT k FROM t'
+CREATE FUNCTION
+# CREATE FUNCTION h() RETURNS SETOF t LANGUAGE sql AS 'SELECT * FROM t'
+CREATE FUNCTION
+# CREATE FUNCTION i() RETURNS SETOF r2 LANGUAGE sql AS 'SELECT c FROM t'
+CREATE FUNCTION
+# CREATE FUNCTION o(OUT x mood, OUT y int) LANGUAGE sql AS $$SELECT 'm'::mood, 1$$
+CREATE FUNCTION
+# SELECT * FROM f() WHERE a > 'z' ORDER BY a
+n|a
+ 3|m
+ 1|a
+SELECT 2
+# SELECT * FROM f() x(p,q) ORDER BY q
+p|q
+ 2|z
+ 3|m
+ 1|a
+SELECT 3
+# SELECT * FROM f() WITH ORDINALITY x ORDER BY a DESC
+n|a|ordinality
+ 1|a|1
+ 3|m|3
+ 2|z|2
+SELECT 3
+# SELECT * FROM g() ORDER BY g
+g
+ z
+ m
+ a
+SELECT 3
+# SELECT * FROM g() q WHERE q > 'z' ORDER BY 1
+q
+ m
+ a
+SELECT 2
+# SELECT max(k) FROM h()
+max
+ a
+SELECT 1
+# SELECT * FROM i() ORDER BY k
+n|k|e
+ 1|z|3
+ 1|m|3
+ 1|a|3
+SELECT 3
+# SELECT * FROM o() WHERE x > 'z'
+x|y
+ m|1
+SELECT 1
+# SELECT max(a), min(a) FROM f()
+max|min
+ a|z
+SELECT 1
+# SELECT * FROM jsonb_each('{"a":1}') j, t WHERE k > 'z' ORDER BY k
+key|value|id|k|c|g
+ a|1|3|m|(1,m,3)|2
+ a|1|1|a|(1,a,3)|1
+SELECT 2
+# SELECT * FROM (SELECT * FROM jsonb_each('{"a":1}') j, t) x ORDER BY k
+key|value|id|k|c|g
+ a|1|2|z|(1,z,3)|1
+ a|1|3|m|(1,m,3)|2
+ a|1|1|a|(1,a,3)|1
+SELECT 3
+# SELECT * FROM unnest('{a,m,z}'::mood[]) u ORDER BY u
+u
+ z
+ m
+ a
+SELECT 3
+# SELECT * FROM unnest('{a,m,z}'::mood[], '{1,2}'::int[]) WITH ORDINALITY u(a,b,c) ORDER BY a
+a|b|c
+ z|NULL|3
+ m|2|2
+ a|1|1
+SELECT 3
+# SELECT 'a' UNION SELECT k FROM t ORDER BY 1
+?column?
+ z
+ m
+ a
+SELECT 3
+# SELECT k FROM t UNION SELECT 'a' ORDER BY 1
+k
+ z
+ m
+ a
+SELECT 3
+# SELECT * FROM (VALUES ('a'), ('m'::mood), ('z')) v(x) ORDER BY x
+x
+ z
+ m
+ a
+SELECT 3
+# WITH RECURSIVE r(k, n) AS (SELECT 'z'::mood, 1 UNION ALL SELECT CASE WHEN k > 'z' THEN 'a'::mood ELSE 'm' END, n + 1 FROM r WHERE n < 3) SELECT * FROM r ORDER BY k, n
+k|n
+ z|1
+ m|2
+ a|3
+SELECT 3
+# WITH RECURSIVE r(k, n) AS (SELECT 'z'::mood, 1 UNION ALL SELECT 'a', n + 1 FROM r WHERE n < 3) SELECT max(k) FROM r
+max
+ a
+SELECT 1
+# WITH t AS (SELECT * FROM t) SELECT id FROM t ORDER BY k
+id
+ 2
+ 3
+ 1
+SELECT 3
+# WITH a AS (SELECT k, id FROM t), b AS (SELECT * FROM a) SELECT id FROM b ORDER BY k
+id
+ 2
+ 3
+ 1
+SELECT 3
+# SELECT ROW(k,id) < ROW('m'::mood,1) FROM t ORDER BY id
+?column?
+ f
+ t
+ f
+SELECT 3
+# SELECT k FROM t WHERE k IN ('zzz')
+ERROR 22P02 invalid input value for enum mood: "zzz"
+# SELECT k IS DISTINCT FROM 'zzz' FROM t
+ERROR 22P02 invalid input value for enum mood: "zzz"
+# SELECT CASE WHEN id = 1 THEN k ELSE 'zzz' END FROM t
+ERROR 22P02 invalid input value for enum mood: "zzz"
+# SELECT * FROM t JOIN (SELECT id, k AS kj FROM t) y USING (id) ORDER BY kj
+id|k|c|g|kj
+ 2|z|(1,z,3)|1|z
+ 3|m|(1,m,3)|2|m
+ 1|a|(1,a,3)|1|a
+SELECT 3
+# SELECT * FROM (SELECT * FROM t JOIN (SELECT id, k AS kj FROM t) y USING (id)) x ORDER BY id
+id|k|c|g|kj
+ 1|a|(1,a,3)|1|a
+ 2|z|(1,z,3)|1|z
+ 3|m|(1,m,3)|2|m
+SELECT 3
+# SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t u WHERE u.k < t.k) ORDER BY id
+id
+ 1
+ 3
+SELECT 2
+# SELECT id, array_agg(k ORDER BY k) FROM t GROUP BY id ORDER BY id
+id|array_agg
+ 1|{a}
+ 2|{z}
+ 3|{m}
+SELECT 3
+# SELECT array_agg(k ORDER BY (k, id)) FROM t
+array_agg
+ {z,m,a}
+SELECT 1
+# SELECT id, rank() OVER (ORDER BY (k,1)) FROM t ORDER BY id
+id|rank
+ 1|3
+ 2|1
+ 3|2
+SELECT 3
+# SELECT ROW(t.*) < ROW(1,'m',NULL,1) FROM t ORDER BY id
+?column?
+ f
+ f
+ f
+SELECT 3
+# CREATE TABLE a (id int, k mood, ks mood[])
+CREATE TABLE
+# INSERT INTO a VALUES (1,'a','{a}'), (2,'z','{z,m}'), (3,'m',NULL)
+INSERT 0 3
+# SELECT ARRAY['x', k] FROM a
+ERROR 22P02 invalid input value for enum mood: "x"
+# SELECT 'a' IN (k, 'z') FROM a ORDER BY id
+?column?
+ t
+ f
+ f
+SELECT 3
+# SELECT lag(k, 1, 'z') OVER (ORDER BY id) FROM a
+lag
+ z
+ a
+ z
+SELECT 3
+# SELECT * FROM (SELECT NULL AS k UNION ALL SELECT k FROM a) x ORDER BY k
+k
+ z
+ m
+ a
+ NULL
+SELECT 4
+# SELECT id FROM a ORDER BY (SELECT k), id
+id
+ 2
+ 3
+ 1
+SELECT 3
+# SELECT u, o FROM a, unnest(ks) WITH ORDINALITY x(u, o) ORDER BY u, o
+u|o
+ z|1
+ m|2
+ a|1
+SELECT 3
+# SELECT relname FROM pg_class c, a WHERE k > 'z' AND relname = 'a' ORDER BY k
+relname
+ a
+ a
+SELECT 2
+# CREATE FUNCTION p(x mood) RETURNS mood LANGUAGE sql AS 'SELECT x'
+CREATE FUNCTION
+# CREATE FUNCTION p(x int) RETURNS int LANGUAGE sql AS 'SELECT x'
+CREATE FUNCTION
+# SELECT id FROM a ORDER BY p(k)
+id
+ 2
+ 3
+ 1
+SELECT 3
+# SELECT p('a'::mood) > 'm', p(2) > 1
+?column?|?column?
+ t|t
+SELECT 1
+# CREATE VIEW pv AS SELECT id FROM a WHERE p(k) = 'a'
+CREATE VIEW
+# ALTER TYPE mood RENAME VALUE 'a' TO 'aa'
+ALTER TYPE
+# SELECT * FROM pv
+id
+ 1
+SELECT 1

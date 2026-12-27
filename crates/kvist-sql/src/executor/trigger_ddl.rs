@@ -3,7 +3,6 @@
 use super::ddl::uses_column;
 use super::levels::for_each_column;
 use super::*;
-use crate::entry_search::{Names, tables_where};
 use crate::eval::{pg_quote_ident, without_outer_parens};
 use crate::helpers::quote_literal;
 use crate::pg_catalog::trigger_oid;
@@ -199,7 +198,7 @@ impl Session {
             check_rows(create, condition, &table)
                 .map_err(|e| self.explain_expr(condition, &rows, e))?;
             self.check_trigger_condition(condition, &rows)?;
-            self.qualify_enums(condition)?;
+            self.qualify_types(condition)?;
             self.trigger_condition_with_enum_order(condition, &table)?;
         }
         let function =
@@ -282,49 +281,6 @@ impl Session {
         owner.save(&mut wb)?;
         self.commit_or_stage(wb, Effects::default())?;
         done
-    }
-
-    /// Before a function is dropped that some triggers use.
-    pub(super) fn drop_triggers_of_function(
-        &mut self,
-        f: &FunctionSchema,
-        cascade: bool,
-        uses: &dyn Fn(&TriggerSchema) -> bool,
-    ) -> SqlResult<()> {
-        let full_name = format!("{}.{}", f.schema, f.name);
-        let run = Names::new("\"function\":", [f.name.as_str()])?;
-        let called = Names::new("\"name\":", [f.name.as_str(), &full_name])?;
-        let may_use = |raw: &[u8]| run.are_in(raw) || called.are_in(raw);
-        let (tables, views) =
-            self.with_view(|v| Ok((tables_where(v, may_use)?, list_views(v)?)))?;
-        let owners = (tables.into_iter().map(|t| Owner::Table(Box::new(t))))
-            .chain(views.into_iter().map(|v| Owner::View(Box::new(v))))
-            .filter_map(|mut o| o.triggers().iter().any(uses).then_some(o));
-        let mut owners: Vec<Owner> = owners.collect();
-        if owners.is_empty() {
-            return Ok(());
-        }
-        if !cascade {
-            let what = format!("function {}", f.signature());
-            let mut detail = Vec::new();
-            for owner in &mut owners {
-                let (kind, name) = match owner {
-                    Owner::Table(table) => ("table", pg_quote_ident(&table.name)),
-                    Owner::View(view) => ("view", pg_quote_ident(&view.name)),
-                };
-                detail.extend(owner.triggers().iter().filter(|t| uses(t)).map(|t| {
-                    let trigger = pg_quote_ident(&t.name);
-                    format!("trigger {trigger} on {kind} {name} depends on {what}")
-                }));
-            }
-            return Err(SqlError::still_needed(what, detail.join("\n")));
-        }
-        let mut wb = WriteBatch::new(&self.branch).with_message("DROP TRIGGER");
-        for owner in &mut owners {
-            owner.triggers().retain(|t| !uses(t));
-            owner.save(&mut wb)?;
-        }
-        self.commit_or_stage(wb, Effects::default())
     }
 
     /// `pg_get_triggerdef(oid [, pretty])`. NULL if there is no such trigger.

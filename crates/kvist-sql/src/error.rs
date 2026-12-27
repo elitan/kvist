@@ -75,6 +75,20 @@ impl SqlError {
         Self::Detailed(detailed)
     }
 
+    /// A duplicate key that an index has while it is built is no fault of the row.
+    pub(crate) fn of_new_index(mut self) -> Self {
+        if let Self::Detailed(e) = &mut self
+            && e.code == "23505"
+        {
+            let constraint = "duplicate key value violates unique constraint";
+            e.message = (e.message).replacen(constraint, "could not create unique index", 1);
+            if let Some(detail) = &mut e.fields.detail {
+                *detail = detail.replace(" already exists.", " is duplicated.");
+            }
+        }
+        self
+    }
+
     pub fn with_detail(self, detail: impl Into<String>) -> Self {
         self.with(|f| f.detail = Some(detail.into()))
     }

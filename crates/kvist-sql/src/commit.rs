@@ -13,9 +13,10 @@ use kvist_store::{
 };
 
 use crate::catalog::{
-    DbScopedView, KvView, PREFIX_CAT_SEQ, PREFIX_CAT_TABLE, PREFIX_ROW, PREFIX_VEC, TableSchema,
-    decode_u64, encode_row_key, encode_u64, is_counter_key, list_views, row_key_table_id,
-    strip_db_namespace, to_json,
+    DbScopedView, KvView, PREFIX_CAT_COMPOSITE, PREFIX_CAT_FUNCTION, PREFIX_CAT_SEQ,
+    PREFIX_CAT_TABLE, PREFIX_CAT_VIEW, PREFIX_ROW, PREFIX_VEC, TableSchema, decode_u64,
+    encode_row_key, encode_u64, is_counter_key, list_functions, list_views, row_key_table_id,
+    strip_db_namespace, to_json, type_name_in,
 };
 use crate::entry_search::{Ids, Names, read_tables_where};
 use crate::error::SqlResult;
@@ -170,8 +171,11 @@ pub(crate) struct Effects {
     /// Ids of tables that lost keys: no new foreign keys may reference them.
     pub rekeyed: Vec<u32>,
     /// Schemas and names of tables, views and sequences that were dropped or changed. Nobody else may
-    /// have made a view that reads them.
+    /// have made a view that reads them, or a function on their rows.
     pub unread: Vec<(String, String)>,
+    /// A type was dropped or changed. Nobody else may have changed the definition of something that
+    /// could use it.
+    pub changes_type: bool,
     /// All rows are new, so every write changes something.
     pub only_new_rows: bool,
     /// Where the tables have keys of older versions. Not an effect, but known for as long.
@@ -179,6 +183,14 @@ pub(crate) struct Effects {
 }
 
 impl Effects {
+    /// Effects of a statement that drops or changes an enum or a composite type.
+    pub fn changing_type() -> Self {
+        Self {
+            changes_type: true,
+            ..Self::default()
+        }
+    }
+
     /// Effects of a statement that writes rows of `schema`.
     pub fn on(schema: &TableSchema) -> Self {
         Self {
@@ -229,6 +241,7 @@ pub(crate) struct WriteSet {
     children: Vec<ChildRef>,
     rekeyed: Vec<u32>,
     unread: Vec<(String, String)>,
+    changes_type: bool,
     only_new_rows: bool,
 }
 
@@ -270,6 +283,7 @@ impl WriteSet {
             children: effects.children,
             rekeyed: effects.rekeyed,
             unread: effects.unread,
+            changes_type: effects.changes_type,
             only_new_rows: effects.only_new_rows,
         }
     }
@@ -289,6 +303,7 @@ impl WriteSet {
             children: Vec::new(),
             rekeyed: Vec::new(),
             unread: Vec::new(),
+            changes_type: false,
             only_new_rows: true,
         }
     }
@@ -440,8 +455,21 @@ impl WriteSet {
         if !self.rekeyed.is_empty() && self.cat_ver != cat_ver && self.has_new_foreign_key(head)? {
             return Ok(false);
         }
-        if !self.unread.is_empty() && self.cat_ver != cat_ver && self.has_new_view(head)? {
+        if !self.unread.is_empty() && self.cat_ver != cat_ver && self.has_new_reader(head)? {
             return Ok(false);
+        }
+        if self.changes_type && self.cat_ver != cat_ver {
+            for prefix in [
+                PREFIX_CAT_TABLE,
+                PREFIX_CAT_VIEW,
+                PREFIX_CAT_FUNCTION,
+                PREFIX_CAT_COMPOSITE,
+            ] {
+                let prefix = [&self.db_prefix, prefix].concat();
+                if base.scan_prefix(&prefix)? != head.scan_prefix(&prefix)? {
+                    return Ok(false);
+                }
+            }
         }
         if self.scanned.is_empty() && self.children.is_empty() {
             return Ok(true);
@@ -508,20 +536,29 @@ impl WriteSet {
 }
 
 impl WriteSet {
-    /// Does a view in `head` read one of the `unread` relations, but not in the snapshot?
-    fn has_new_view(&self, head: &ReadSnapshot) -> SqlResult<bool> {
+    /// Does a view or function in `head` use one of the `unread` relations, but not in the snapshot?
+    fn has_new_reader(&self, head: &ReadSnapshot) -> SqlResult<bool> {
         let readers = |snap: &ReadSnapshot| -> SqlResult<HashSet<Vec<u8>>> {
-            let views = list_views(&DbScopedView {
+            let snap = DbScopedView {
                 inner: snap,
                 prefix: &self.db_prefix,
-            })?;
-            (views.into_iter())
+            };
+            let views = (list_views(&snap)?.into_iter())
                 .filter(|v| {
                     (v.reads.iter().flatten())
                         .any(|r| self.unread.iter().any(|(schema, name)| r.is(schema, name)))
                 })
-                .map(|v| to_json(&v))
-                .collect()
+                .map(|v| to_json(&v));
+            let functions = (list_functions(&snap)?.into_iter())
+                .filter(|f| {
+                    f.types().filter_map(|ty| ty.name.as_ref()).any(|ty| {
+                        (self.unread.iter()).any(|(schema, name)| {
+                            type_name_in(schema, name).eq_ignore_ascii_case(ty)
+                        })
+                    })
+                })
+                .map(|f| to_json(&f));
+            views.chain(functions).collect()
         };
         Ok(!readers(head)?.is_subset(&readers(&self.snapshot)?))
     }

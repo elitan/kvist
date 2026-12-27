@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::clock::{PgTimeTz, Problem, clock, digits, parse_time, parse_timetz, zone_offset};
 use crate::columns::LazyFilter;
-use crate::composite::{Row, RowType, cast_to_row};
+use crate::composite::{CompositeSchema, Row, RowType, cast_to_row};
 use crate::encoding::{encode_hex, parse_bytea};
 use crate::error::{SqlError, SqlResult};
 use crate::format;
@@ -111,6 +111,15 @@ impl DataType {
             Self::Composite(ty) => Some(ty),
             Self::Array(inner) => inner.composite(),
             _ => None,
+        }
+    }
+
+    /// The type as it is after a composite type has lost a field.
+    pub(crate) fn without_field(&self, of: &CompositeSchema, position: usize) -> Self {
+        match self {
+            Self::Composite(ty) => Self::Composite(ty.without_field(of, position)),
+            Self::Array(item) => Self::Array(Box::new(item.without_field(of, position))),
+            other => other.clone(),
         }
     }
 

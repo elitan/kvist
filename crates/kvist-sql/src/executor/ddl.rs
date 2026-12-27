@@ -1,6 +1,7 @@
 //! Statements that create, change or drop databases, schemas, tables, indexes, views and types.
 
-use super::composites::undefined_type;
+use super::composites::{TypeChange, undefined_type};
+use super::dependents::Dependents;
 use super::view_binding::Rename;
 use super::view_deps::Needed;
 use super::*;
@@ -9,13 +10,13 @@ use serde_json::Value as Json;
 
 use super::columns::enum_name;
 use super::describe::TableExpr;
-use super::enums::{rename_text, row_exprs};
-use super::sequences::{delete_sequences, with_altered};
-use crate::composite::CompositeSchema;
+use super::enums::{EnumType, Task, TypePart, row_exprs};
+use super::functions::replace_function;
+use super::sequences::{check_identity_type, delete_sequences, with_altered};
 use crate::ctid::relations_in;
 use crate::entry_search::{
-    Children, Names, may_use_enum, sequences_in_schema, sequences_owned_by, tables_in_schema,
-    tables_referencing, tables_where, use_pending,
+    Children, Names, sequences_in_schema, sequences_owned_by, tables_in_schema, tables_referencing,
+    tables_where, use_pending,
 };
 use crate::eval::pg_quote_ident;
 use crate::extensions::list_extensions;
@@ -152,8 +153,22 @@ impl Session {
         &mut self,
         name: &str,
         if_not_exists: bool,
+        elements: &[Statement],
     ) -> SqlResult<QueryResult> {
         let name = name.to_ascii_lowercase();
+        if !elements.is_empty() {
+            let elements = elements_in_order(&name, elements)?;
+            let message = format!("CREATE SCHEMA {name}");
+            return self.run_atomic_stmt(&message, |sess| {
+                let done = sess.exec_create_schema(&name, if_not_exists, &[])?;
+                sess.with_first_schema(&name, |sess| {
+                    for element in elements {
+                        sess.execute_inner(element, &[])?;
+                    }
+                    Ok(done)
+                })
+            });
+        }
         if self.with_view(|v| Ok(load_schema(v, &name)?.is_some()))? {
             if if_not_exists {
                 return Ok(QueryResult::empty("CREATE SCHEMA"));
@@ -173,6 +188,26 @@ impl Session {
         wb.put(next_schema_id_key(), encode_u64(u64::from(id) + 1));
         self.commit_or_stage(wb, Effects::default())?;
         Ok(QueryResult::empty("CREATE SCHEMA"))
+    }
+
+    /// Run `f` with a schema in front of the search path.
+    fn with_first_schema<T>(
+        &mut self,
+        schema: &str,
+        f: impl FnOnce(&mut Self) -> SqlResult<T>,
+    ) -> SqlResult<T> {
+        let old = self.settings.get("search_path").cloned();
+        let rest = old.as_deref().unwrap_or("public");
+        let path = format!("{}, {rest}", pg_quote_ident(schema));
+        self.settings.insert("search_path".into(), path);
+        self.schema_cache.get_mut().1.clear();
+        let res = f(self);
+        match old {
+            Some(old) => self.settings.insert("search_path".into(), old),
+            None => self.settings.remove("search_path"),
+        };
+        self.schema_cache.get_mut().1.clear();
+        res
     }
 
     pub(super) fn exec_drop_schema(
@@ -434,7 +469,7 @@ impl Session {
             self.qualify_sequences(expr)?;
         }
         if let Some(expr) = &mut schema.columns[c].default_expr {
-            self.qualify_enums(expr)?;
+            self.qualify_types(expr)?;
         }
         self.check_enum_value(&mut schema.columns[c])?;
         let col = &schema.columns[c];
@@ -483,7 +518,11 @@ impl Session {
     ) -> SqlResult<Vec<ForeignKeyConstraint>> {
         let search_path = self.search_path();
         for fk in &mut fks {
-            let looked_up = self.with_view(|v| resolve_new_key(v, schema, &search_path, fk))?;
+            let looked_up = self.with_view(|v| {
+                let (looked_up, parent) = resolve_new_key(v, schema, &search_path, fk)?;
+                self.check_key_types(schema, fk, parent.as_ref().unwrap_or(schema))?;
+                Ok(looked_up)
+            })?;
             let is_generated = |c: &usize| schema.columns[*c].generated_expr.is_some();
             if fk.columns.iter().any(is_generated) {
                 use ForeignKeyAction::{Cascade, SetDefault, SetNull};
@@ -564,6 +603,10 @@ impl Session {
             .map(|t| self.needed_relation("table", &t.schema, &t.name))
             .collect();
         let objects: Vec<String> = needed.iter().map(|n| n.what.clone()).collect();
+        let functions = match cascade {
+            true => self.functions_on(&needed)?,
+            false => Vec::new(),
+        };
         self.drop_views_on(&mut wb, &mut effects, needed, &objects, detail, cascade)?;
 
         // One search for the views on all of the sequences. Only an error is about a single table.
@@ -606,8 +649,25 @@ impl Session {
             wb.delete(t.catalog_key());
             self.delete_table_data(&mut wb, t)?;
         }
-        self.commit_or_stage(wb, effects)?;
+        self.commit_and_drop(wb, effects, functions)?;
         Ok(QueryResult::empty("DROP TABLE"))
+    }
+
+    /// Commit a `DROP`, and then drop what else depends on the same.
+    pub(super) fn commit_and_drop(
+        &mut self,
+        wb: WriteBatch,
+        effects: Effects,
+        dependents: Dependents,
+    ) -> SqlResult<()> {
+        if dependents.is_empty() {
+            return self.commit_or_stage(wb, effects);
+        }
+        let message = wb.message().to_string();
+        self.run_atomic_stmt(&message, |sess| {
+            sess.commit_or_stage(wb, effects)?;
+            sess.drop_dependents(dependents)
+        })
     }
 
     pub(super) fn exec_truncate(
@@ -719,7 +779,7 @@ impl Session {
         })
     }
 
-    fn table_rows(&self, schema: &TableSchema) -> SqlResult<Rows> {
+    pub(super) fn table_rows(&self, schema: &TableSchema) -> SqlResult<Rows> {
         self.with_view(|v| {
             (v.kv_scan_prefix(&row_prefix(schema.id))?.into_iter())
                 .map(|(rk, raw)| Ok((rk, schema.decode_row(&raw)?)))
@@ -740,12 +800,25 @@ impl Session {
         table.fill_names();
         let message = format!("ALTER TABLE {name}");
         self.run_atomic_stmt(&message, |sess| {
-            for action in actions {
+            let mut retyped = Vec::new();
+            let mut has_other_rows = false;
+            for (i, action) in actions.iter().enumerate() {
                 let mut wb = WriteBatch::new(&sess.branch).with_message(&message);
                 let mut effects = Effects::redefining(&table);
                 sess.adopt_implicit_sequences(&mut wb, &mut table)?;
                 sess.alter_table(&mut wb, &mut effects, &mut table, action, params)?;
+                if let AlterTableAction::AlterColumnType { name, .. }
+                | AlterTableAction::AlterColumnSetExpression { name, .. } = action
+                {
+                    retyped.push(name.as_str());
+                    has_other_rows |= !wb.is_empty();
+                }
                 save_table_to_batch(&mut wb, &table)?;
+                // Several actions together may change both columns of a foreign key.
+                if !retyped.is_empty() && i + 1 == actions.len() {
+                    let changes = (&retyped[..], has_other_rows);
+                    sess.recheck_foreign_keys(&wb, &mut effects, &table, changes)?;
+                }
                 sess.commit_or_stage(wb, effects)?;
             }
             Ok(())
@@ -965,7 +1038,7 @@ impl Session {
                 }
                 let mut col = schema.columns[c].clone();
                 col.generated_expr = Some(expr.clone());
-                self.change_column_type(wb, effects, schema, c, col, None, params)
+                self.change_column_type(wb, schema, c, col, None, params)
             }
             AlterTableAction::AlterColumnDropExpression { name, if_exists } => {
                 let c = column(schema, name)?;
@@ -1024,7 +1097,18 @@ impl Session {
                     )));
                 }
                 self.check_no_view_uses(effects, schema, &col.name)?;
-                self.change_column_type(wb, effects, schema, c, col, using.as_ref(), params)
+                if col.identity.is_some() {
+                    check_identity_type(&col.data_type)?;
+                    let options = SequenceOptions {
+                        data_type: Some(col.data_type.clone()),
+                        ..SequenceOptions::default()
+                    };
+                    for mut seq in self.owned_sequences(schema.id, Some(&col.name))? {
+                        self.set_sequence_options(wb, &mut seq, &options)?;
+                        save_sequence(wb, &seq)?;
+                    }
+                }
+                self.change_column_type(wb, schema, c, col, using.as_ref(), params)
             }
         }
     }
@@ -1045,6 +1129,7 @@ impl Session {
         let mut col = col.clone();
         self.resolve_column_type(&mut col)?;
         let mut rows = self.table_rows(schema)?;
+        spell_out_rows(schema);
         schema.columns.push(col);
         self.check_new_column(schema, c)?;
         self.settle_exprs_in(schema)?;
@@ -1208,7 +1293,7 @@ impl Session {
     /// Replace all rows and index entries of a table, for example because its primary key changed.
     /// `rows` holds the current keys, or with `rekey` those of rows that get a new key even
     /// without a primary key. Returns the rows with their new keys.
-    fn rewrite_rows(
+    pub(super) fn rewrite_rows(
         &self,
         wb: &mut WriteBatch,
         schema: &TableSchema,
@@ -1244,7 +1329,8 @@ impl Session {
                     .with_detail(format!("Key {key} is duplicated."))
                     .on_constraint(schema, &name));
                 }
-                reject_conflict(self, &ov, schema, &rk, &row, &mut effects, None)?;
+                reject_conflict(self, &ov, schema, &rk, &row, &mut effects, None)
+                    .map_err(SqlError::of_new_index)?;
                 let mut step = WriteBatch::new(&self.branch);
                 step.put(rk.clone(), encode_row(&row));
                 insert_all_indexes(self, &ov, &mut step, schema, &rk, &row)?;
@@ -1556,6 +1642,7 @@ impl Session {
             new,
         };
         self.rename_in_views(wb, effects, rename)?;
+        spell_out_rows(schema);
         schema.columns[c].name = new.to_string();
         rename_in_triggers(schema, &old, new)?;
         let included = schema.indexes.iter_mut().map(|i| &mut i.include_columns);
@@ -1604,6 +1691,8 @@ impl Session {
         if !schema.primary_key.is_empty() {
             schema.pk_name = Some(schema.primary_key_constraint_name());
         }
+        self.rename_rows_in_functions(wb, schema, new)?;
+        spell_out_rows(schema);
         let old = schema.name.clone();
         for_each_table_expr(schema, |parts| {
             if let [.., Json::String(table), _] = parts
@@ -1716,7 +1805,6 @@ impl Session {
     fn change_column_type(
         &self,
         wb: &mut WriteBatch,
-        effects: &mut Effects,
         schema: &mut TableSchema,
         c: usize,
         col: ColumnDef,
@@ -1735,6 +1823,7 @@ impl Session {
         let mut rows = self.table_rows(schema)?;
         // Its values may have another order.
         let is_other_enum = col.type_display != schema.columns[c].type_display;
+        let is_other_type = is_other_enum || col.data_type != schema.columns[c].data_type;
         let mut changed = false;
         for (_, row) in &mut rows {
             let new = match using.as_deref() {
@@ -1773,8 +1862,12 @@ impl Session {
         for i in 0..schema.indexes.len() {
             let idx = &schema.indexes[i];
             self.check_index_types(schema, idx)?;
+            let types = self.check_index_exprs(schema, idx)?;
+            // Other rows may match now.
+            changed |= is_other_type
+                && (idx.where_clause.as_ref()).is_some_and(|e| uses_column(e, &old_name));
             if !idx.expression_types.is_empty() {
-                schema.indexes[i].expression_types = self.check_index_exprs(schema, idx)?;
+                schema.indexes[i].expression_types = types;
             }
             // Other functions may be meant for the new type.
             let idx = &schema.indexes[i];
@@ -1795,31 +1888,104 @@ impl Session {
         for (_, row) in &rows {
             validate_row(self, schema, row, params)?;
         }
-        let rows = self.rewrite_rows(wb, schema, rows, false)?;
+        self.rewrite_rows(wb, schema, rows, false).map(drop)
+    }
 
-        // Foreign keys in both directions must still hold.
-        save_table_to_batch(wb, schema)?;
+    /// The foreign keys from and to the columns `retyped` must still fit their types, and all of
+    /// the table must fit its rows if those changed. `wb` is not committed yet.
+    fn recheck_foreign_keys(
+        &self,
+        wb: &WriteBatch,
+        effects: &mut Effects,
+        schema: &TableSchema,
+        (retyped, has_other_rows): (&[&str], bool),
+    ) -> SqlResult<()> {
+        let is_retyped = |c: &str| retyped.iter().any(|name| name.eq_ignore_ascii_case(c));
         self.with_view(|v| {
             let mut ov = OverlayView::new(v);
             ov.apply_batch(wb);
-            check_references(
-                &ov,
-                effects,
-                schema,
-                rows.iter().map(|(_, r)| r),
-                &self.interrupt,
-            )?;
-            for child in tables_referencing(&ov, schema)? {
-                if child.id != schema.id {
+            let mut children = tables_referencing(&ov, schema)?;
+            if children.iter().all(|t| t.id != schema.id) {
+                children.push(schema.clone());
+            }
+            for child in children {
+                let is_own = child.id == schema.id;
+                for fk in &child.foreign_keys {
+                    let is_here = fk.references(schema);
+                    let is_from =
+                        is_own && (fk.columns.iter()).any(|&c| is_retyped(&child.columns[c].name));
+                    let is_to = is_here
+                        && match fk.ref_columns.is_empty() {
+                            true => (schema.primary_key.iter())
+                                .any(|&c| is_retyped(&schema.columns[c].name)),
+                            false => fk.ref_columns.iter().any(|c| is_retyped(c)),
+                        };
+                    if !is_from && !is_to {
+                        continue;
+                    }
+                    if is_own && !is_here {
+                        let parent = load_table_in_schema(&ov, &fk.ref_schema, &fk.ref_table)?
+                            .ok_or_else(|| SqlError::undefined_table(&fk.ref_table))?;
+                        self.check_key_types(&child, fk, &parent)?;
+                    } else {
+                        self.check_key_types(&child, fk, schema)?;
+                    }
+                }
+                if has_other_rows {
                     let rows = (ov.kv_scan_prefix(&row_prefix(child.id))?.iter())
                         .map(|(_, raw)| child.decode_row(raw))
                         .collect::<Result<Vec<_>, _>>()?;
                     check_references(&ov, effects, &child, &rows, &self.interrupt)?;
-                    effects.scanned.push(child.id);
+                    if !is_own {
+                        effects.scanned.push(child.id);
+                    }
                 }
             }
             Ok(())
         })
+    }
+
+    /// Whether the columns of a foreign key can be compared with those that it references.
+    fn check_key_types(
+        &self,
+        child: &TableSchema,
+        fk: &ForeignKeyConstraint,
+        parent: &TableSchema,
+    ) -> SqlResult<()> {
+        let ref_columns = referenced_columns(fk, parent)?;
+        for (&c, &r) in fk.columns.iter().zip(&ref_columns) {
+            let (from, to) = (&child.columns[c], &parent.columns[r]);
+            let custom =
+                |col: &ColumnDef| self.enum_type(col.type_display.as_ref(), &col.data_type);
+            let types = (custom(from)?, custom(to)?);
+            let fits = match &types {
+                (None, None) => crate::typing::can_reference(&from.data_type, &to.data_type),
+                (Some(from), Some(to)) => from.is_same(to),
+                _ => false,
+            };
+            if fits {
+                continue;
+            }
+            let shown = |ty: Option<EnumType>, col: &ColumnDef| {
+                ty.map_or_else(|| col.data_type.pg_display_name(), |ty| ty.display_name())
+            };
+            return Err(SqlError::Pg {
+                code: "42804",
+                message: format!(
+                    "foreign key constraint \"{}\" cannot be implemented",
+                    fk.constraint_name(&child.name)
+                ),
+            }
+            .with_detail(format!(
+                "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table are \
+                 of incompatible types: {} and {}.",
+                from.name,
+                to.name,
+                shown(types.0, from),
+                shown(types.1, to)
+            )));
+        }
+        Ok(())
     }
 
     // ---- Indexes ----
@@ -2013,32 +2179,6 @@ impl Session {
         Ok(())
     }
 
-    /// The tables that may have columns of an enum type or casts to it.
-    fn tables_with_enum(&self, ty: &EnumSchema) -> SqlResult<Vec<TableSchema>> {
-        let may_use = may_use_enum(&ty.name)?;
-        self.with_view(|v| tables_where(v, may_use))
-    }
-
-    /// The columns that have an enum as their type, as `(table, column)`.
-    fn columns_with_type(&self, ty: &EnumSchema) -> SqlResult<Vec<(TableSchema, usize)>> {
-        let mut found = Vec::new();
-        for t in self.tables_with_enum(ty)? {
-            let columns = self.columns_of_type(&t, ty)?;
-            found.extend(columns.into_iter().map(|c| (t.clone(), c)));
-        }
-        Ok(found)
-    }
-
-    fn columns_of_type(&self, table: &TableSchema, ty: &EnumSchema) -> SqlResult<Vec<usize>> {
-        let mut found = Vec::new();
-        for (c, col) in table.columns.iter().enumerate() {
-            if self.is_of_enum(col.type_display.as_ref(), &col.data_type, ty)? {
-                found.push(c);
-            }
-        }
-        Ok(found)
-    }
-
     pub(super) fn exec_alter_enum(
         &mut self,
         schema: Option<&str>,
@@ -2047,6 +2187,10 @@ impl Session {
     ) -> SqlResult<QueryResult> {
         let Some(mut ty) = self.lookup_enum(schema, name)? else {
             return Err(match self.lookup_composite(schema, name)? {
+                Some(ty) if let AlterEnumAction::Rename(new) = action => {
+                    self.run_atomic_stmt("ALTER TYPE", |sess| sess.rename_composite(&ty, new))?;
+                    return Ok(QueryResult::empty("ALTER TYPE"));
+                }
                 Some(_) => SqlError::feature_not_supported("ALTER TYPE of a composite type"),
                 None => undefined_type(name),
             });
@@ -2085,7 +2229,7 @@ impl Session {
                     self.run_atomic_stmt(&message, |sess| {
                         let mut wb = WriteBatch::new(&sess.branch).with_message(&message);
                         wb.put(key.clone(), to_json(&ty)?);
-                        sess.commit_or_stage(wb, Effects::default())?;
+                        sess.commit_or_stage(wb, Effects::changing_type())?;
                         sess.refresh_enum_order(&ty)
                     })?;
                 }
@@ -2107,10 +2251,7 @@ impl Session {
 
     /// Bring the order of a changed enum to the expressions that tables have about it.
     fn refresh_enum_order(&mut self, ty: &EnumSchema) -> SqlResult<()> {
-        for mut table in self.tables_with_enum(ty)? {
-            if self.columns_of_type(&table, ty)?.is_empty() {
-                continue;
-            }
+        for mut table in self.tables_with_type(&TypePart::Enum(ty))? {
             let before = to_json(&table)?;
             self.order_enums_in(&mut table)?;
             if to_json(&table)? != before {
@@ -2123,6 +2264,7 @@ impl Session {
     }
 
     fn rename_enum_label(&mut self, ty: &EnumSchema, from: &str, to: &str) -> SqlResult<()> {
+        let task = Task::RenameLabel { ty, from, to };
         let mut renamed = ty.clone();
         for label in renamed.variants.iter_mut().filter(|l| *l == from) {
             *label = to.to_string();
@@ -2133,28 +2275,34 @@ impl Session {
         wb.put(key, to_json(&renamed)?);
         for mut view in self.with_view(|v| list_views(v))? {
             let before = to_json(&view)?;
-            self.rename_label_in_query(&mut view.query, ty, from, to)?;
+            self.walk_query(&mut view.query, task)?;
             let after = to_json(&view)?;
             if after != before {
                 wb.put(view_catalog_key_in_schema(&view.schema, &view.name), after);
             }
         }
-        self.commit_or_stage(wb, Effects::default())?;
+        for f in self.with_view(|v| list_functions(v))? {
+            let mut changed = f.clone();
+            self.walk_function(&mut changed, task)?;
+            replace_function(&mut wb, &f, &changed)?;
+        }
+        self.commit_or_stage(wb, Effects::changing_type())?;
 
-        for table in self.with_view(|v| list_tables(v))? {
+        for table in self.tables_with_type(&TypePart::Enum(ty))? {
             let mut changed = table.clone();
-            self.rename_label_in_table(&mut changed, ty, from, to)?;
+            self.walk_table(&mut changed, task)?;
             self.order_enums_in(&mut changed)?;
             let mut wb = WriteBatch::new(&self.branch).with_message("ALTER TYPE");
-            let columns = self.columns_of_type(&table, ty)?;
-            if !columns.is_empty() {
+            let types = self.enums_of_table(&table)?;
+            if types.iter().flatten().any(|t| t.has_enum(ty)) {
                 // Rows hold the labels as text.
                 let mut rows = self.table_rows(&table)?;
-                for value in rows.iter_mut().flat_map(|(_, row)| {
-                    (row.iter_mut().enumerate())
-                        .filter_map(|(c, v)| columns.contains(&c).then_some(v))
-                }) {
-                    rename_text(value, from, to);
+                for (_, row) in &mut rows {
+                    for (value, t) in row.iter_mut().zip(&types) {
+                        if let Some(t) = t {
+                            t.rename(value, ty, from, to);
+                        }
+                    }
                 }
                 self.rewrite_rows(&mut wb, &changed, rows, false)?;
             } else if to_json(&table)? == to_json(&changed)? {
@@ -2167,38 +2315,23 @@ impl Session {
     }
 
     fn rename_enum(&mut self, ty: &EnumSchema, name: &str) -> SqlResult<()> {
+        self.check_new_type(&ty.schema, name)?;
         let renamed = EnumSchema {
             name: name.to_string(),
             ..ty.clone()
         };
-        let key = enum_catalog_key_in_schema(&ty.schema, name);
-        self.check_new_type(&ty.schema, name)?;
-        let (old, new) = (enum_name(ty), enum_name(&renamed));
+        let key = |ty: &EnumSchema| enum_catalog_key_in_schema(&ty.schema, &ty.name);
         let mut wb = WriteBatch::new(&self.branch).with_message("ALTER TYPE");
-        wb.delete(enum_catalog_key_in_schema(&ty.schema, &ty.name));
-        wb.put(key, to_json(&renamed)?);
-        let mut effects = Effects::default();
-        for mut table in self.tables_with_enum(ty)? {
-            let columns = self.columns_of_type(&table, ty)?;
-            let changed = with_renamed_casts(&table, &old, &new)?;
-            let casts = changed.is_some();
-            table = changed.unwrap_or(table);
-            for c in &columns {
-                table.columns[*c].type_display = Some(new.clone());
-            }
-            if casts || !columns.is_empty() {
-                save_table_to_batch(&mut wb, &table)?;
-                effects.scanned.push(table.id);
-            }
-        }
-        for view in self.with_view(|v| list_views(v))? {
-            if let Some(view) = with_renamed_casts(&view, &old, &new)? {
-                let key = view_catalog_key_in_schema(&view.schema, &view.name);
-                wb.put(key, to_json(&view)?);
-            }
-        }
-        self.commit_or_stage(wb, effects)?;
-        self.refresh_enum_order(&renamed)
+        wb.put(key(&renamed), to_json(&renamed)?);
+        self.commit_or_stage(wb, Effects::changing_type())?;
+        // Until this is done, both names are there.
+        self.change_type(&TypeChange {
+            ty: TypePart::Enum(ty),
+            name: Some(enum_name(&renamed)),
+            composite: None,
+            dropped: None,
+        })?;
+        self.drop_type_entry(key(ty), "ALTER TYPE".into())
     }
 
     pub(super) fn exec_create_enum(
@@ -2232,25 +2365,6 @@ impl Session {
         Ok(QueryResult::empty("CREATE TYPE"))
     }
 
-    /// Composite types that have a field of this enum type.
-    fn composites_with_enum(&self, ty: &EnumSchema) -> SqlResult<Vec<CompositeSchema>> {
-        let mut found = Vec::new();
-        for c in self.with_view(|v| list_composites(v))? {
-            let mut uses = false;
-            for f in &c.fields {
-                if self.is_of_enum(f.type_name.as_ref(), &f.data_type, ty)? {
-                    uses = true;
-                    break;
-                }
-            }
-            if uses {
-                found.push(c);
-            }
-        }
-        found.sort_by_key(|c| std::cmp::Reverse(c.id));
-        Ok(found)
-    }
-
     pub(super) fn exec_drop_type(
         &mut self,
         schema: Option<&str>,
@@ -2269,44 +2383,8 @@ impl Session {
             }
             return Err(undefined_type(name));
         };
-        let users = self.columns_with_type(&ty)?;
-        let composites = self.composites_with_enum(&ty)?;
-        if (!users.is_empty() || !composites.is_empty()) && !cascade {
-            let what = format!("type {}", pg_quote_ident(&ty.name));
-            let depends = |(t, c): &(TableSchema, usize)| {
-                let (column, table) =
-                    (pg_quote_ident(&t.columns[*c].name), pg_quote_ident(&t.name));
-                format!("column {column} of table {table} depends on {what}")
-            };
-            let comp_depends = |c: &CompositeSchema| {
-                format!(
-                    "composite type {} depends on {what}",
-                    pg_quote_ident(&c.name)
-                )
-            };
-            let detail: Vec<String> = users
-                .iter()
-                .map(depends)
-                .chain(composites.iter().map(comp_depends))
-                .collect();
-            return Err(SqlError::still_needed(what, detail.join("\n")));
-        }
-        let message = format!("DROP TYPE {name}");
-        self.run_atomic_stmt(&message, |sess| {
-            for c in &composites {
-                sess.drop_composite(c, true)?;
-            }
-            for (t, c) in &users {
-                let drop = AlterTableAction::DropColumn {
-                    name: t.columns[*c].name.clone(),
-                    if_exists: true,
-                    cascade: true,
-                };
-                sess.exec_alter_table(Some(&t.schema), &t.name, &[drop], &[])?;
-            }
-            let key = enum_catalog_key_in_schema(&ty.schema, &ty.name);
-            sess.drop_catalog_entry(key, message.clone())
-        })?;
+        let key = enum_catalog_key_in_schema(&ty.schema, &ty.name);
+        self.drop_type(TypePart::Enum(&ty), key, cascade)?;
         done()
     }
 
@@ -2324,10 +2402,10 @@ impl Session {
             .collect()
     }
 
-    pub(super) fn drop_catalog_entry(&mut self, key: Vec<u8>, message: String) -> SqlResult<()> {
+    pub(super) fn drop_type_entry(&mut self, key: Vec<u8>, message: String) -> SqlResult<()> {
         let mut wb = WriteBatch::new(&self.branch).with_message(message);
         wb.delete(key);
-        self.commit_or_stage(wb, Effects::default())
+        self.commit_or_stage(wb, Effects::changing_type())
     }
 }
 
@@ -2370,7 +2448,7 @@ fn next_id(view: &dyn KvView, counter: &[u8]) -> SqlResult<u32> {
     Ok(view.kv_get(counter)?.map_or(1, |b| decode_u64(&b) as u32))
 }
 
-fn json_error(e: serde_json::Error) -> SqlError {
+pub(super) fn json_error(e: serde_json::Error) -> SqlError {
     SqlError::internal(e.to_string())
 }
 
@@ -2391,47 +2469,6 @@ fn check_new_label(label: &str) -> SqlResult<()> {
         message: format!("invalid enum label \"{label}\""),
     }
     .with_detail("Labels must be 63 bytes or less."))
-}
-
-/// The table or view with another name for an enum in its casts, or `None` if there are none.
-fn with_renamed_casts<T>(entry: &T, old: &str, new: &str) -> SqlResult<Option<T>>
-where
-    T: serde::Serialize + serde::de::DeserializeOwned + Send + Sync,
-{
-    with_stack(JSON_STACK, || {
-        let mut json = serde_json::to_value(entry).map_err(json_error)?;
-        let changed = rename_casts(&mut json, old, new);
-        changed
-            .then(|| serde_json::from_value(json).map_err(json_error))
-            .transpose()
-    })?
-}
-
-/// Use the new name of an enum in casts to it. Returns whether there were any.
-fn rename_casts(json: &mut Json, old: &str, new: &str) -> bool {
-    match json {
-        Json::Object(fields) => {
-            let mut found = false;
-            for (name, value) in fields {
-                found |= match value {
-                    Json::String(ty) if name == "type_name" && ty.eq_ignore_ascii_case(old) => {
-                        *ty = new.to_string();
-                        true
-                    }
-                    value => rename_casts(value, old, new),
-                };
-            }
-            found
-        }
-        Json::Array(items) => {
-            let mut found = false;
-            for item in items {
-                found |= rename_casts(item, old, new);
-            }
-            found
-        }
-        _ => false,
-    }
 }
 
 fn not_generated(schema: &TableSchema, c: usize) -> SqlError {
@@ -2481,6 +2518,32 @@ fn reject_generated(schema: &TableSchema, c: usize, what: &str) -> SqlResult<()>
     .with_hint(format!(
         "Use ALTER TABLE ... ALTER COLUMN ... {what} EXPRESSION instead."
     )))
+}
+
+/// The elements of a `CREATE SCHEMA`, with those first that others may need.
+fn elements_in_order<'a>(name: &str, elements: &'a [Statement]) -> SqlResult<Vec<&'a Statement>> {
+    let mut out = Vec::with_capacity(elements.len());
+    for element in elements {
+        let (order, schema) = match element {
+            Statement::CreateSequence { schema, .. } => (0, schema),
+            Statement::CreateTable(ct) => (1, &ct.schema),
+            Statement::CreateView { schema, .. } => (2, schema),
+            Statement::CreateIndex(ci) => (3, &ci.schema),
+            Statement::CreateTrigger(ct) => (4, &ct.schema),
+            _ => return Err(SqlError::internal("not an element of a schema")),
+        };
+        if let Some(other) = schema.as_ref().filter(|s| !s.eq_ignore_ascii_case(name)) {
+            return Err(SqlError::Pg {
+                code: "42P15",
+                message: format!(
+                    "CREATE specifies a schema ({other}) different from the one being created ({name})"
+                ),
+            });
+        }
+        out.push((order, element));
+    }
+    out.sort_by_key(|(order, _)| *order);
+    Ok(out.into_iter().map(|(_, element)| element).collect())
 }
 
 fn undefined_schema(name: &str) -> SqlError {
@@ -2583,4 +2646,21 @@ fn change_table_exprs(schema: &mut TableSchema, mut f: impl FnMut(&mut [Json])) 
         *expr = serde_json::from_value(json).map_err(json_error)?;
     }
     Ok(())
+}
+
+/// Write `table.*` for whole rows in the expressions of a table. Its name alone would mean a column
+/// if there is going to be one that is called so.
+fn spell_out_rows(schema: &mut TableSchema) {
+    fn spell_out(expr: &mut Expr, table: &str) {
+        if let Expr::Identifier(name) = expr
+            && name.eq_ignore_ascii_case(table)
+        {
+            *expr = Expr::CompoundIdent(vec![table.to_string(), "*".into()]);
+        }
+        for_each_child_mut(expr, &mut |e| spell_out(e, table));
+    }
+    let table = schema.name.clone();
+    if schema.col_index(&table).is_none() {
+        row_exprs(schema).for_each(|e| spell_out(e, &table));
+    }
 }

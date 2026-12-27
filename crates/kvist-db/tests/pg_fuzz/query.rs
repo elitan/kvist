@@ -78,7 +78,6 @@ impl Generator {
                     let when = self.condition(columns, d);
                     format!("CASE WHEN {when} THEN {a} ELSE {b} END")
                 }
-                4 if kind == Type::Mood && !works("greatest of enums") => a,
                 _ => {
                     let name = *self.random.pick(&["greatest", "least"]);
                     format!("{name}({a}, {b})")

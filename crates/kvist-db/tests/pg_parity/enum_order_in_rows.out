@@ -1,0 +1,187 @@
+-- The fields of composite types compare in the order of their enums.
+# CREATE TYPE e AS ENUM ('low', 'high')
+CREATE TYPE
+# CREATE TYPE c AS (v e, n int)
+CREATE TYPE
+# CREATE TYPE o AS (c c, cs c[])
+CREATE TYPE
+# CREATE TABLE t (id int, c c, o o)
+CREATE TABLE
+# INSERT INTO t VALUES (1, ROW('low', 1), ROW(ROW('low', 1)::c, ARRAY[ROW('high', 1)::c])), (2, ROW('high', 1), ROW(ROW('high', 1)::c, NULL)), (3, NULL, NULL)
+INSERT 0 3
+# SELECT id FROM t WHERE (c).v > 'low'
+id
+ 2
+SELECT 1
+# SELECT id FROM t WHERE c > ROW('low', 1)::c
+id
+ 2
+SELECT 1
+# SELECT id FROM t WHERE ((o).c).v > 'low'
+id
+ 2
+SELECT 1
+# SELECT id FROM t WHERE ((o).cs)[1] > ROW('low', 9)::c
+id
+ 1
+SELECT 1
+# SELECT id FROM t ORDER BY c
+id
+ 1
+ 2
+ 3
+SELECT 3
+# SELECT id FROM t ORDER BY (c).v DESC NULLS LAST
+id
+ 2
+ 1
+ 3
+SELECT 3
+# SELECT id FROM t ORDER BY o DESC
+id
+ 3
+ 2
+ 1
+SELECT 3
+# SELECT max(c), min(c), max((c).v), min((c).v), max(o) FROM t
+max|min|max|min|max
+ (high,1)|(low,1)|high|low|("(high,1)",)
+SELECT 1
+# SELECT greatest(c, ROW('low', 5)::c), least((c).v, 'high') FROM t ORDER BY id
+greatest|least
+ (low,5)|low
+ (high,1)|high
+ (low,5)|high
+SELECT 3
+# SELECT id, rank() OVER (ORDER BY (c).v), row_number() OVER (ORDER BY c DESC) FROM t ORDER BY id
+id|rank|row_number
+ 1|1|3
+ 2|2|2
+ 3|3|1
+SELECT 3
+# SELECT array_agg((c).v ORDER BY (c).v), array_agg(c ORDER BY c DESC) FROM t
+array_agg|array_agg
+ {low,high,NULL}|{NULL,"(high,1)","(low,1)"}
+SELECT 1
+# SELECT a.id, b.id FROM t a JOIN t b ON (a.c).v < (b.c).v
+id|id
+ 1|2
+SELECT 1
+# SELECT id FROM (SELECT id, (c).v AS w FROM t) q WHERE w > 'low'
+id
+ 2
+SELECT 1
+# WITH q AS (SELECT id, c FROM t) SELECT id FROM q WHERE (c).v > 'low'
+id
+ 2
+SELECT 1
+# CREATE VIEW w AS SELECT id, c, (c).v AS v FROM t
+CREATE VIEW
+# SELECT id FROM w WHERE v > 'low' AND c > ROW('low', 1)::c
+id
+ 2
+SELECT 1
+# SELECT id FROM t WHERE (c).v = 'bad'
+ERROR 22P02 invalid input value for enum e: "bad"
+# SELECT id FROM t WHERE c = '(bad,1)'::c
+ERROR 22P02 invalid input value for enum e: "bad"
+# INSERT INTO t VALUES (4, ROW('bad', 1))
+ERROR 22P02 invalid input value for enum e: "bad"
+# CREATE INDEX i ON t (c)
+CREATE INDEX
+# CREATE INDEX i2 ON t (((c).v))
+CREATE INDEX
+# SELECT id FROM t WHERE c > ROW('low', 1)::c
+id
+ 2
+SELECT 1
+# SELECT id FROM t WHERE (c).v < 'high'
+id
+ 1
+SELECT 1
+# SELECT id FROM t ORDER BY c LIMIT 1
+id
+ 1
+SELECT 1
+# ALTER TABLE t ADD CONSTRAINT k CHECK ((c).v < 'high' OR id < 10)
+ALTER TABLE
+# ALTER TYPE e ADD VALUE 'none' BEFORE 'low'
+ALTER TYPE
+# INSERT INTO t VALUES (11, ROW('none', 1))
+INSERT 0 1
+# INSERT INTO t VALUES (12, ROW('high', 1))
+ERROR 23514 new row for relation "t" violates check constraint "k"
+  detail: Failing row contains (12, (high,1), null).
+  schema: public
+  table: t
+  constraint: k
+# SELECT id FROM t ORDER BY c
+id
+ 11
+ 1
+ 2
+ 3
+SELECT 4
+# UPDATE t SET id = id + 100 WHERE (c).v < 'low' RETURNING id, (c).v < 'high'
+id|?column?
+ 111|t
+UPDATE 1
+# DELETE FROM t WHERE (c).v > 'low' RETURNING id
+id
+ 2
+DELETE 1
+
+-- So do constants and other expressions of an enum.
+# CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+CREATE TYPE
+# SELECT greatest('sad'::mood, 'ok'::mood), least('sad'::mood, 'ok', NULL)
+greatest|least
+ ok|sad
+SELECT 1
+# SELECT 'sad'::mood < 'ok'::mood, 'sad' < 'ok'::mood, 'sad'::mood BETWEEN 'ok' AND 'happy'
+?column?|?column?|?column?
+ t|t|f
+SELECT 1
+# SELECT greatest('bad'::mood, 'ok')
+ERROR 22P02 invalid input value for enum mood: "bad"
+# SELECT greatest('ok'::mood, 'bad')
+ERROR 22P02 invalid input value for enum mood: "bad"
+# SELECT max(x), min(x) FROM (VALUES ('sad'::mood), ('ok')) y(x)
+max|min
+ ok|sad
+SELECT 1
+# SELECT x FROM (VALUES ('sad'::mood), ('ok'), ('happy')) y(x) ORDER BY x
+x
+ sad
+ ok
+ happy
+SELECT 3
+# SELECT * FROM unnest(ARRAY['happy','ok','sad']::mood[]) u ORDER BY u
+u
+ sad
+ ok
+ happy
+SELECT 3
+# SELECT ARRAY['sad']::mood[] < ARRAY['ok']::mood[], greatest(ARRAY['sad']::mood[], ARRAY['ok']::mood[])
+?column?|greatest
+ t|{ok}
+SELECT 1
+# CREATE TABLE m (a mood, b mood)
+CREATE TABLE
+# INSERT INTO m VALUES ('sad', 'ok'), ('happy', 'sad')
+INSERT 0 2
+# SELECT greatest(a, b), least(a, b), greatest(a::text, b::text) FROM m
+greatest|least|greatest
+ ok|sad|sad
+ happy|sad|sad
+SELECT 2
+# SELECT ROW(a, 1) < ROW('ok', 1), (a, 1) < ('ok'::mood, 1), coalesce(a, 'sad') > 'sad' FROM m
+?column?|?column?|?column?
+ t|t|f
+ f|f|t
+SELECT 2
+# SELECT m FROM m ORDER BY m
+m
+ (sad,ok)
+ (happy,sad)
+SELECT 2

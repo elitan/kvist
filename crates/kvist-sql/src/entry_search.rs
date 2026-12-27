@@ -127,9 +127,9 @@ impl Ids<'_> {
     }
 }
 
-/// Says whether a column or a cast may have the enum `name` as its type. Their names for it can have
+/// Says whether a column, a cast or a field may have the enum or composite type `name`. Their names for it can have
 /// a schema in front. A name with a dot is also found as one in a schema, so only its last part counts.
-pub(crate) fn may_use_enum(name: &str) -> SqlResult<impl Fn(&[u8]) -> bool> {
+pub(crate) fn may_use_type(name: &str) -> SqlResult<impl Fn(&[u8]) -> bool> {
     let name = written(name.rsplit('.').next().unwrap_or(name))?;
     let is_it = move |ty: &[u8]| {
         let start = ty.len().checked_sub(name.len());

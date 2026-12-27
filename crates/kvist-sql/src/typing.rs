@@ -386,6 +386,19 @@ pub(crate) fn common_type(a: &T, b: &T) -> Option<T> {
     None
 }
 
+/// Can a foreign key of type `from` reference a column of type `to`?
+pub(crate) fn can_reference(from: &T, to: &T) -> bool {
+    let both = |test: fn(&T) -> bool| test(from) && test(to);
+    let is_float = |t: &T| matches!(t, T::Float4 | T::Float8);
+    match (from, to) {
+        (T::Array(_), _) | (_, T::Array(_)) => from == to,
+        (T::Time, T::Interval) | (T::Vector(_), T::Vector(_)) => true,
+        // Those have an operator for both types.
+        _ if both(is_int) || both(is_float) || both(is_time) || both(is_network) => true,
+        _ => common_type(from, to).is_some_and(|t| t == to.without_spatial_modifiers()),
+    }
+}
+
 /// Is there a comparison of these types?
 pub(crate) fn comparable(a: &T, b: &T) -> bool {
     match (a, b) {
@@ -758,11 +771,16 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "setval"
         | "pg_sequence_last_value" => T::Int8,
         "__kvist_enum_rank" => match first {
+            Some(t) if t.composite().is_some() => t,
             Some(T::Array(_)) => T::Array(Box::new(T::Int4)),
             _ => T::Int4,
         },
-        "__kvist_enum_label"
-        | "__kvist_regclass_text"
+        "__kvist_enum_label" => match first {
+            Some(t) if t.composite().is_some() => t,
+            Some(T::Array(_)) => T::Array(Box::new(T::Text)),
+            _ => T::Text,
+        },
+        "__kvist_regclass_text"
         | "__kvist_regproc_text"
         | "__kvist_regprocedure_text"
         | "pg_get_serial_sequence"
