@@ -2257,6 +2257,45 @@ fn old_numbers_are_only_equal_to_themselves() {
     );
 }
 
+/// A join drops rows without a match while it reads the table. Old values match new ones that are
+/// stored as another type.
+#[test]
+fn joins_that_read_whole_tables_match_old_and_new_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = KvistDb::open(dir.path()).unwrap();
+    let run = |sql: &str| assert_eq!(on(&db, "main", sql), "", "{sql}");
+    run("CREATE TABLE big (id INT PRIMARY KEY, n FLOAT8, w TEXT)");
+    // Each value is there twice, and in both halves.
+    let fill = |from: u32, w: &str| {
+        run(&format!(
+            "INSERT INTO big SELECT i, (i % 100) * 0.1, ((i % 100) || ' hours')::{w}
+             FROM generate_series({from}, {from} + 199) i"
+        ));
+    };
+    fill(1, "text");
+    set_key_types(&db, "Numeric", "Interval");
+    fill(201, "interval");
+    for (n, w) in [("Numeric", "Interval"), ("Float8", "Text")] {
+        set_key_types(&db, n, w);
+        // Few old rows, few new ones, or both on the left.
+        for left in ["a.id <= 30", "a.id > 370", "a.id BETWEEN 186 AND 215"] {
+            for join in ["JOIN", "LEFT JOIN"] {
+                for on_columns in ["b.n = a.n", "b.w = a.w", "b.w = a.w AND b.n = a.n"] {
+                    let sql = format!(
+                        "SELECT count(*), count(b.id) FROM big a {join} big b ON {on_columns}
+                         WHERE {left}"
+                    );
+                    let all = on(&db, "main", &format!("{sql} AND a.ctid IS NOT NULL"));
+                    assert_eq!(on(&db, "main", &sql), all, "{n}: {sql}");
+                    if n == "Numeric" {
+                        assert_eq!(all, "120|120", "{sql}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Other sessions must notice a row with old values that is moved to other keys.
 #[test]
 fn moved_rows_with_old_values_are_seen_by_other_sessions() {
