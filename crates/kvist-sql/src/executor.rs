@@ -7823,7 +7823,7 @@ impl Session {
                 };
                 // Versioned SQL Views (`CREATE VIEW`)
                 if let Some(Named::View(vs)) = relation {
-                    let vs = self.with_offsets(vs)?;
+                    let vs = self.with_offsets(*vs)?;
                     let depth = self.view_depth.get();
                     // A few levels can fill the stack of a debug build.
                     if depth >= MAX_VIEW_DEPTH || self.check_stack().is_err() {
@@ -12002,7 +12002,7 @@ pub(crate) fn copy_ops(src: &WriteBatch, dst: &mut WriteBatch) {
 /// What a name in `FROM` stands for.
 enum Named {
     Table(Arc<TableSchema>),
-    View(ViewSchema),
+    View(Box<ViewSchema>),
 }
 
 /// The first table or view with this name in the search path.
@@ -12014,7 +12014,7 @@ fn find_relation_in(
     search_path: &[String],
 ) -> SqlResult<Option<Named>> {
     let find = |schema: &str| match load_view_in_schema(view, schema, name)? {
-        Some(found) => Ok(Some(Named::View(found))),
+        Some(found) => Ok(Some(Named::View(Box::new(found)))),
         None => {
             let table = load_table_in_schema(view, schema, name)?;
             Ok(table.map(|t| Named::Table(Arc::new(t))))
