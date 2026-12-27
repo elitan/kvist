@@ -338,6 +338,28 @@ impl Session {
         }
         let use_outer = early.outer.is_empty() || self.may_use_outer(&early.outer);
         let mut done: Vec<Source<'_>> = Vec::new();
+        if let Some(alias) = subquery_with_keys(sel, &left, &conjuncts) {
+            let (names, types, rows) = self.scan_table_factor(
+                &sel.from[0],
+                used,
+                None,
+                &[],
+                None,
+                early.params,
+                ctes,
+                None,
+            )?;
+            done.push(Source {
+                place: 0,
+                schema: None,
+                name: alias,
+                qual: alias,
+                names: names.clone(),
+                types: types.clone(),
+                is_optional: false,
+            });
+            read.0.insert(0, (names, types, rows));
+        }
         while !left.is_empty() {
             let mut best: Option<(Gain, usize, Vec<Condition>, OuterReads<'_>)> = None;
             for (i, source) in left.iter().enumerate() {
@@ -538,6 +560,52 @@ fn gain_of_equality(expr: &Expr, names: &Bindings) -> Option<Gain> {
         true => Gain::More,
         false => Gain::Much,
     })
+}
+
+/// The name of the subquery that comes first in `FROM`, if a catalog table is joined to it like in
+/// `(SELECT ...) i JOIN pg_attribute a ON a.attrelid = i.indrelid`. It runs before the joins anyway,
+/// and its rows say which ones of the catalog table are wanted.
+fn subquery_with_keys<'a>(
+    sel: &'a SelectStmt,
+    sources: &[Source<'_>],
+    conjuncts: &[(Option<usize>, Expr)],
+) -> Option<&'a str> {
+    let TableFactor::Subquery {
+        alias: Some(alias),
+        lateral: false,
+        ..
+    } = &sel.from[0]
+    else {
+        return None;
+    };
+    if sel.joins.iter().any(|j| may_be_named(&j.right, alias)) {
+        return None;
+    }
+    let is_own = |e: &Expr| {
+        matches!(e, Expr::CompoundIdent(parts)
+            if parts.len() == 2 && parts[0].eq_ignore_ascii_case(alias))
+    };
+    let is_key = |(only_for, c): &(Option<usize>, Expr)| {
+        let Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = c
+        else {
+            return false;
+        };
+        let other = match (is_own(left), is_own(right)) {
+            (true, false) => right,
+            (false, true) => left,
+            _ => return false,
+        };
+        let holds = |s: &&Source<'_>| match s.is_optional {
+            true => *only_for == Some(s.place),
+            false => only_for.is_none(),
+        };
+        (sources.iter().filter(holds)).any(|s| column_of(other, &s.names).is_some())
+    };
+    conjuncts.iter().any(is_key).then_some(alias)
 }
 
 /// If `condition` is `a.x = b.y` with a column of `source` and one of a table that was read, the
