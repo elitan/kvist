@@ -8,38 +8,97 @@
 //! So the sort that follows returns rows that tie in the same order as for the whole join.
 
 use super::joined_table::{conditions, equal_pairs, same_kind};
+use super::ordered::OrderedScan;
 use super::*;
 use crate::key_lookup::starts_lookup_key;
 use crate::parser::may_be_named;
 
-/// Rows of the first table to join at most before the usual way takes over, which reads all of them:
-/// this many, and this part of the table.
-const MAX_JOINED: usize = 10_000;
-const MAX_JOINED_PART: u64 = 10;
+/// All costs are in rows that are found by their key. The first tries together may cost this part of
+/// what the usual way costs at least, and not more than a fixed number.
+const TRIES_PART: usize = 10;
+const MAX_TRIES_COST: usize = 10_000;
+/// Rows that the first try may leave out per wanted row, in any case.
+const WASTE_PER_ROW: usize = 8;
+/// Joining a narrow row in the usual way costs about as much as this part of a lookup.
+const JOINED_ROWS_PER_LOOKUP: usize = 4;
 /// How many times as many rows to try if none was left after the join.
 const GROWTH: usize = 8;
-/// Reading a table of this size again for each try is fine.
-const SMALL_TABLE: u64 = 1_000;
+/// Joining fewer rows than this takes no longer than planning. That matters in a lateral join, which
+/// does it for each outer row.
+const MIN_FOUND: usize = 100;
 
 /// A join of which only the first rows are wanted.
 struct OrderedJoin {
     /// How many.
     wanted: usize,
-    /// The first table, and how its columns are qualified.
-    table: Arc<TableSchema>,
-    qual: String,
+    /// How to find the first rows of the first table.
+    scan: OrderedScan,
+    /// Roughly how many rows that table has, and how many the keys leave without a limit.
+    table_rows: usize,
+    found: usize,
     /// The part of `WHERE` that needs no other table.
     condition: Option<Expr>,
     /// Is there a row in the result for each one of the first table that meets `condition`?
     keeps_rows: bool,
 }
 
+impl OrderedJoin {
+    /// What all tries together may cost if about this `share` of the rows found meet the condition.
+    /// The usual way finds all of them, or scans the table, and joins those that meet it.
+    fn max_cost(&self, share: f64) -> usize {
+        let find = (self.table_rows / STREAMED_ROWS_PER_LOOKUP as usize).min(self.found);
+        let usual = find + (self.found as f64 * share) as usize / JOINED_ROWS_PER_LOOKUP;
+        self.wanted + (usual / TRIES_PART).min(MAX_TRIES_COST)
+    }
+}
+
+/// What came of joining the first rows alone.
+pub(super) enum Tried {
+    /// The columns and the first rows of the result, or a few more. They are not sorted yet, but come
+    /// in the same order as in the whole result.
+    Done(Vec<ColumnInfo>, Vec<Vec<Value>>),
+    /// There is no fast way. For another page of the same query there may be one, if it `is_sorted`
+    /// by a column of the first table.
+    Not { is_sorted: bool },
+}
+
+/// What is known of the first table before a `SELECT` with joins runs.
+#[derive(Default)]
+pub(super) struct FirstTable<'a> {
+    /// See [`Tried::Not`].
+    pub is_sorted: bool,
+    pub rows: Option<FirstRows<'a>>,
+}
+
+/// The first rows of the first table, to be joined alone.
+pub(super) struct FirstRows<'a> {
+    pub rows: Relation,
+    /// `None` if there is only one try.
+    pub budget: Option<&'a ReadBudget>,
+}
+
+/// What a try may still cost.
+pub(super) struct ReadBudget(Cell<usize>);
+
+impl ReadBudget {
+    pub fn left(&self) -> u64 {
+        self.0.get() as u64
+    }
+
+    /// Fails if it is not enough. The usual way then takes over.
+    pub fn spend(&self, cost: u64) -> SqlResult<()> {
+        let left = (self.left().checked_sub(cost))
+            .ok_or_else(|| SqlError::internal("the first rows of a join cost too much"))?;
+        self.0.set(left as usize);
+        Ok(())
+    }
+}
+
 impl Session {
-    /// The columns and the first `limit` rows, or a few more, of a `SELECT` with joins. They are not
-    /// sorted yet, but come in the same order as in the whole result. `None` if there is no fast way.
+    /// Join only the first rows of the first table for a `SELECT` with `ORDER BY` and `LIMIT`, if that
+    /// is faster.
     ///
     /// Not a part of `exec_select`, which needs a small stack frame for nested views.
-    #[allow(clippy::type_complexity)]
     #[inline(never)]
     pub(super) fn first_rows_of_join(
         &self,
@@ -48,56 +107,114 @@ impl Session {
         ctes: &CteMap,
         order_by: &[OrderByExpr],
         limit: Option<usize>,
-    ) -> SqlResult<Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>> {
-        if sel.joins.is_empty() || order_by.is_empty() || limit.is_none() {
-            return Ok(None);
-        }
-        let run = || -> SqlResult<_> {
-            let Some(join) = self.plan_ordered_join(sel, params, ctes, order_by, limit)? else {
-                return Ok(None);
-            };
-            let max = match join.keeps_rows {
-                true => usize::MAX,
-                false => (self.rough_rows(&join.table)? / MAX_JOINED_PART) as usize,
-            };
-            let mut left = max.min(MAX_JOINED).max(join.wanted);
-            let mut n = join.wanted;
-            loop {
-                let Some(first) = self.first_rows(sel, &join, params, ctes, order_by, n)? else {
-                    return Ok(None);
-                };
-                let read = first.2.len();
-                #[cfg(test)]
-                JOINED.with_borrow_mut(|joined| joined.push(read));
-                let res =
-                    self.exec_select(sel, params, ctes, order_by, limit, None, Some(first))?;
-                let found = res.1.len();
-                if read < n || found >= join.wanted {
-                    return Ok(Some(res));
-                }
-                left = left.saturating_sub(read);
-                n = match found {
-                    0 => read.saturating_mul(GROWTH),
-                    // A few more than what should be enough.
-                    _ => (read.saturating_mul(join.wanted) / found).saturating_mul(3) / 2 + 1,
-                };
-                if n > left {
-                    #[cfg(test)]
-                    JOINED.with_borrow_mut(|joined| joined.push(usize::MAX));
-                    return Ok(None);
-                }
-            }
+    ) -> SqlResult<Tried> {
+        let Some(first) = self.sorted_first_table(sel, ctes, order_by, limit)? else {
+            return Ok(Tried::Not { is_sorted: false });
+        };
+        let run = || match self.plan_ordered_join(sel, first, params, ctes, order_by, limit)? {
+            Some(join) => self.try_first_rows(sel, &join, params, ctes, order_by, limit),
+            None => Ok(None),
         };
         // It may be an error of a row that a join leaves out in the usual way.
-        run().or_else(|e| match &e.sqlstate()[..2] {
+        let res = run().or_else(|e| match &e.sqlstate()[..2] {
             // Out of resources, or the statement has to run again.
             "53" | "40" => Err(e),
             _ => self.if_retry_may_help(e).map(|()| None),
+        });
+        #[cfg(test)]
+        if matches!(res, Ok(None)) {
+            TRIES.with_borrow_mut(|tries| tries.gave_up = subquery::READS.take());
+        }
+        Ok(match res? {
+            Some((columns, rows)) => Tried::Done(columns, rows),
+            None => Tried::Not { is_sorted: true },
         })
     }
 
+    /// The first table of a join and how its columns are qualified, if `ORDER BY` starts with one of
+    /// them and there is a limit.
+    fn sorted_first_table<'a>(
+        &self,
+        sel: &'a SelectStmt,
+        ctes: &CteMap,
+        order_by: &[OrderByExpr],
+        limit: Option<usize>,
+    ) -> SqlResult<Option<(&'a str, Arc<TableSchema>)>> {
+        let Some(key) = order_by.first().filter(|_| !sel.joins.is_empty()) else {
+            return Ok(None);
+        };
+        if rows_limit(sel, limit).is_none() {
+            return Ok(None);
+        }
+        let alias = alias_of(&sel.from[0]);
+        let first = self.plain_table(&sel.from[0], ctes)?;
+        Ok(first.filter(|(_, t)| extract_col_for_scan(&key.expr, t, alias).is_some()))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn try_first_rows(
+        &self,
+        sel: &SelectStmt,
+        join: &OrderedJoin,
+        params: &[Value],
+        ctes: &CteMap,
+        order_by: &[OrderByExpr],
+        limit: Option<usize>,
+    ) -> SqlResult<Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>> {
+        let mut n = join.wanted;
+        let mut max_waste = match join.condition {
+            Some(_) => (join.max_cost(0.0) - n + n.saturating_mul(WASTE_PER_ROW))
+                .min(join.found / TRIES_PART),
+            None => join.found / TRIES_PART,
+        };
+        let mut spent = 0;
+        loop {
+            let Some(rows) = self.first_rows(sel, join, params, ctes, order_by, n, max_waste)?
+            else {
+                return Ok(None);
+            };
+            let read = rows.2.len();
+            #[cfg(test)]
+            TRIES.with_borrow_mut(|tries| tries.joined.push(read));
+            let seen = self.first_rows_read.get().max(read);
+            spent += seen;
+            let max_cost = join.max_cost(read as f64 / seen.max(1) as f64);
+            // The first try is small in any case.
+            let few = join.wanted.saturating_mul(sel.joins.len());
+            let left = max_cost
+                .saturating_sub(spent)
+                .max(if n == join.wanted { few } else { 0 });
+            let budget = ReadBudget(Cell::new(left));
+            let first = FirstTable {
+                is_sorted: true,
+                rows: Some(FirstRows {
+                    rows,
+                    budget: (!join.keeps_rows).then_some(&budget),
+                }),
+            };
+            let res = self.exec_select(sel, params, ctes, order_by, limit, None, first)?;
+            let found = res.1.len();
+            if read < n || found >= join.wanted {
+                return Ok(Some(res));
+            }
+            spent += left - budget.0.get();
+            n = match found {
+                0 => read.saturating_mul(GROWTH),
+                // A few more than what should be enough.
+                _ => (read.saturating_mul(join.wanted) / found).saturating_mul(3) / 2 + 1,
+            };
+            let left = max_cost.saturating_sub(spent);
+            if n.saturating_mul(seen) / read > left {
+                return Ok(None);
+            }
+            max_waste = left - n;
+        }
+    }
+
     /// The first `n` rows of the first table that meet the condition, or a few more, in the order of
-    /// the table. Fewer only if there are no others.
+    /// the table. Fewer only if there are no others. `None` if it would read more than `max_waste`
+    /// others.
+    #[allow(clippy::too_many_arguments)]
     fn first_rows(
         &self,
         sel: &SelectStmt,
@@ -106,12 +223,13 @@ impl Session {
         ctes: &CteMap,
         order_by: &[OrderByExpr],
         n: usize,
+        max_waste: usize,
     ) -> SqlResult<Option<Relation>> {
         let used = (!self.read_all_columns.get()).then(|| UsedNames::of(sel, order_by, &[]));
         #[cfg(test)]
         let used = used.map(|u| u.without(self.forget_column.as_deref()));
         self.where_done.set(false);
-        let rows = self.scan_in_mode(ScanMode::FirstRows, || {
+        let rows = self.scan_in_mode(ScanMode::FirstRows(max_waste), || {
             self.scan_table_factor(
                 &sel.from[0],
                 used.as_ref(),
@@ -129,6 +247,7 @@ impl Session {
     fn plan_ordered_join(
         &self,
         sel: &SelectStmt,
+        (qual, table): (&str, Arc<TableSchema>),
         params: &[Value],
         ctes: &CteMap,
         order_by: &[OrderByExpr],
@@ -147,25 +266,75 @@ impl Session {
         {
             return Ok(None);
         }
-        let Some((qual, table)) = self.plain_table(&sel.from[0], ctes)? else {
-            return Ok(None);
-        };
         let alias = alias_of(&sel.from[0]);
-        if extract_col_for_scan(&order_by[0].expr, &table, alias).is_none()
-            // Then a name could mean either of them.
-            || sel.joins.iter().any(|j| may_be_named(&j.right, qual))
-            || !self.take_outer_aggregates(Cow::Borrowed(sel), ctes)?.1.is_empty()
-            || !sel.may_run_again()
+        // Otherwise a name could mean either of them.
+        if sel.joins.iter().any(|j| may_be_named(&j.right, qual))
+            || !self
+                .take_outer_aggregates(Cow::Borrowed(sel), ctes)?
+                .1
+                .is_empty()
         {
             return Ok(None);
         }
-
         let mut conjuncts = Vec::new();
         if let Some(wc) = &sel.where_clause {
             split_and_conjuncts(wc, &mut conjuncts);
         }
         let used = vec![false; conjuncts.len()];
         let early = self.early_where(sel, &conjuncts, &self.outer(), params, ctes);
+        let names = column_bindings(&table, qual);
+        let on_first: Vec<&Expr> = early.on_last(&names, names.len(), &used).collect();
+        let keeps_rows = on_first.len() == conjuncts.len()
+            && sel.joins.iter().all(|j| j.join_type == JoinType::Left);
+        let condition = on_first.into_iter().cloned().fold(None, first_table::and);
+        let types = column_types(&table);
+        let bound = match &condition {
+            Some(c) => {
+                let c = self.resolve_condition(c, "WHERE", &names, &types, ctes)?;
+                let c = self.condition_for_indexes((&table, qual), &c, params);
+                // The scan notes itself what it uses the values for.
+                let reads = OuterReads::default();
+                let bound = bind_outer_refs(&c, &table, alias, &early.outer, &reads);
+                reads.not_used();
+                Some(bound)
+            }
+            None => None,
+        };
+        let plan = self.with_view(|view| {
+            let env = RowEnv::empty(params, &self.branch);
+            let planning = Planning {
+                view,
+                env: &env,
+                interrupt: &self.interrupt,
+                max_lookup_cost: u64::MAX,
+            };
+            let (bound, wanted) = (bound.as_ref(), Some(wanted));
+            let base = plan_table_scan(&planning, &table, alias, bound, order_by, wanted)?;
+            let scan = plan_ordered_scan(&table, alias, bound, order_by, wanted, &base);
+            let Some(mut scan) = scan else {
+                return Ok(None);
+            };
+            scan.may_give_up(usize::MAX);
+            if !scan.may_pay_off(view, &table, &env)? {
+                return Ok(None);
+            }
+            let far = MAX_TRIES_COST * TRIES_PART;
+            let found = scan.rows_without_limit(view, &table, &env, far)?;
+            Ok(Some((scan, found)))
+        })?;
+        let Some((scan, found)) = plan.filter(|(_, found)| *found >= MIN_FOUND) else {
+            return Ok(None);
+        };
+
+        let Some(reads) = sel.reads_if_repeatable() else {
+            return Ok(None);
+        };
+        for (schema, name, _) in reads {
+            // It may call any function.
+            if self.is_view(schema.as_deref(), &name)? {
+                return Ok(None);
+            }
+        }
         // The usual way reads nothing if a condition is false for all rows.
         let constant = self.early_filter(&early, (&[], &[]), 0, &used, ctes);
         let mut any_row = vec![Vec::new()];
@@ -175,21 +344,17 @@ impl Session {
             return Ok(None);
         }
 
-        let names = column_bindings(&table, qual);
-        let on_first: Vec<&Expr> = early.on_last(&names, names.len(), &used).collect();
-        let keeps_rows = on_first.len() == conjuncts.len()
-            && sel.joins.iter().all(|j| j.join_type == JoinType::Left);
-        if !keeps_rows && !self.is_cheap_to_repeat(&early, (&table, names), ctes)? {
-            return Ok(None);
-        }
-        let condition = on_first.into_iter().cloned().fold(None, first_table::and);
-        Ok(Some(OrderedJoin {
+        let join = OrderedJoin {
             wanted,
-            qual: qual.to_string(),
-            table,
+            scan,
+            table_rows: self.rough_rows(&table)? as usize,
+            found,
             condition,
             keeps_rows,
-        }))
+        };
+        let may_repeat =
+            keeps_rows || self.is_cheap_to_repeat(&early, (&table, names), ctes, &join)?;
+        Ok(may_repeat.then_some(join))
     }
 
     /// Do the joins read only a few rows for a few rows of the first `table`?
@@ -198,7 +363,9 @@ impl Session {
         early: &EarlyWhere<'_>,
         (table, names): (&TableSchema, Vec<(Option<String>, String)>),
         ctes: &CteMap,
+        first: &OrderedJoin,
     ) -> SqlResult<bool> {
+        let max_cost = first.max_cost(1.0) as u64;
         let types = |t: &TableSchema| t.columns.iter().map(|c| c.data_type.clone()).collect();
         let mut left: Vec<Relation> = vec![(names, types(table), Vec::new())];
         for join in &early.sel.joins {
@@ -217,7 +384,7 @@ impl Session {
                         && same_kind(&left[t].1[l], &right.columns[r].data_type)
                 },
             );
-            if !has_key && self.rough_rows(&right)? > SMALL_TABLE {
+            if !has_key && self.rough_rows(&right)? / STREAMED_ROWS_PER_LOOKUP > max_cost {
                 return Ok(false);
             }
             left.push((names, types(&right), Vec::new()));
@@ -237,37 +404,13 @@ impl Session {
             return Ok(None);
         }
         let ctes = CteMap::new();
-        let Some(join) = self.plan_ordered_join(sel, params, &ctes, order_by, limit)? else {
+        let Some(first) = self.sorted_first_table(sel, &ctes, order_by, limit)? else {
             return Ok(None);
         };
-        let (table, qual) = (&*join.table, join.qual.as_str());
-        let (names, types) = (column_bindings(table, qual), column_types(table));
-        let condition = match &join.condition {
-            Some(c) => Some(self.resolve_condition(c, "WHERE", &names, &types, &ctes)?),
-            None => None,
+        let Some(join) = self.plan_ordered_join(sel, first, params, &ctes, order_by, limit)? else {
+            return Ok(None);
         };
-        let condition =
-            (condition.as_deref()).map(|c| self.condition_for_indexes((table, qual), c, params));
-        let condition = condition.as_deref();
-        let (alias, wanted) = (alias_of(&sel.from[0]), Some(join.wanted));
-        self.with_view(|view| {
-            let env = RowEnv::empty(params, &self.branch);
-            let planning = Planning {
-                view,
-                env: &env,
-                interrupt: &self.interrupt,
-                max_lookup_cost: u64::MAX,
-            };
-            let base = plan_table_scan(&planning, table, alias, condition, order_by, wanted)?;
-            let scan = plan_ordered_scan(table, alias, condition, order_by, wanted, &base);
-            let Some(mut scan) = scan else {
-                return Ok(None);
-            };
-            scan.may_give_up();
-            Ok(scan
-                .may_pay_off(view, table, &env)?
-                .then(|| scan.describe()))
-        })
+        Ok(Some(join.scan.describe()))
     }
 }
 
@@ -279,10 +422,17 @@ fn alias_of(tf: &TableFactor) -> Option<&str> {
 }
 
 #[cfg(test)]
+#[derive(Default)]
+struct Tries {
+    /// How many rows of the first table each of them joined.
+    joined: Vec<usize>,
+    /// What was read, as in [`subquery::READS`], when the usual way took over.
+    gave_up: (usize, Vec<u32>),
+}
+
+#[cfg(test)]
 thread_local! {
-    /// How many rows of the first table were joined, for each time that it started over. Ends with
-    /// `usize::MAX` if it gave up.
-    static JOINED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static TRIES: RefCell<Tries> = RefCell::default();
 }
 
 #[cfg(test)]
@@ -290,10 +440,7 @@ mod tests {
     use super::*;
     use kvist_store::{SimIo, StoreConfig, SystemClock};
 
-    const ALL: usize = usize::MAX;
-
-    #[test]
-    fn only_a_few_rows_are_joined() {
+    fn session(setup: &str) -> Session {
         let store = KvistStore::open_with_io(
             Arc::new(SimIo::new()),
             Arc::new(SimIo::new()),
@@ -302,21 +449,30 @@ mod tests {
         )
         .unwrap();
         let mut s = Session::new(store, "main");
+        s.execute_sql(setup).unwrap();
+        s
+    }
+
+    fn run(s: &mut Session, sql: &str) -> Tries {
+        TRIES.take();
+        subquery::READS.take();
+        s.execute_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        TRIES.take()
+    }
+
+    #[test]
+    fn only_a_few_rows_are_joined() {
         // The newest 50 orders have no user, and every 10th has a tag. Tag 7 is only on old orders.
-        s.execute_sql(
+        let mut s = session(
             "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
              CREATE TABLE orders (id INT8 PRIMARY KEY, user_id INT, org INT, at INT8);
              CREATE TABLE tags (order_id INT8, tag INT, PRIMARY KEY (order_id, tag));
-             CREATE TABLE big (id INT PRIMARY KEY, other INT);
              INSERT INTO users SELECT i, 'user ' || i FROM generate_series(1, 5000) i;
-             INSERT INTO big SELECT i, i FROM generate_series(1, 3000) i;
              INSERT INTO orders SELECT i, CASE WHEN i <= 19950 THEN 1 + i % 5000 END, i % 100, i
                  FROM generate_series(1, 20000) i;
              INSERT INTO tags SELECT i, 1 FROM generate_series(10, 20000, 10) i;
-             INSERT INTO tags SELECT i, 7 FROM generate_series(1, 100) i;
              CREATE INDEX ON orders (at); CREATE INDEX ON orders (org, at)",
-        )
-        .unwrap();
+        );
         for begin in ["", "BEGIN ISOLATION LEVEL SERIALIZABLE"] {
             s.execute_sql(begin).unwrap();
             for (sql, joined, reads) in [
@@ -340,41 +496,78 @@ mod tests {
                 ("JOIN users u ON u.id = o.user_id", &[20, 160], 600),
                 ("JOIN tags t ON t.order_id = o.id", &[20, 301], 1_500),
                 (", tags t WHERE t.order_id = o.id", &[20, 301], 1_500),
-                (
-                    "LEFT JOIN users u ON u.id = o.user_id WHERE u.name = 'none'",
-                    &[20, 160, 1280, ALL],
-                    ALL,
-                ),
-                (
-                    "JOIN tags t ON t.order_id = o.id WHERE t.tag = 7",
-                    &[20, 160, 1280, ALL],
-                    ALL,
-                ),
-                // Nothing is left to read after 200 rows.
-                (
-                    "JOIN tags t ON t.order_id = o.id AND t.tag = 7 WHERE o.org = 7",
-                    &[20, 160, 200],
-                    1_500,
-                ),
-                // These would read the other side again and again.
-                ("JOIN big b ON b.other = o.id", &[], ALL),
-                ("LEFT JOIN big b ON b.other = o.id", &[20], ALL),
-                ("JOIN (SELECT * FROM users) u ON u.id = o.user_id", &[], ALL),
-                (
-                    "LEFT JOIN users u ON u.id = o.user_id WHERE 1 = 0",
-                    &[],
-                    ALL,
-                ),
+                // The usual way reads nothing.
+                ("LEFT JOIN users u ON u.id = o.user_id WHERE 1 = 0", &[], 0),
             ] {
                 let sql = format!("SELECT * FROM orders o {sql} ORDER BY o.at DESC LIMIT 20");
                 let keys = |s: &Session| s.tx.as_ref().map_or(0, |tx| tx.read_keys.take().len());
                 keys(&s);
-                JOINED.take();
-                s.execute_sql(&sql).unwrap();
-                assert_eq!(JOINED.take(), joined, "{sql}");
+                assert_eq!(run(&mut s, &sql).joined, joined, "{sql}");
                 let keys = keys(&s);
                 assert!(keys <= reads, "{sql} read {keys} rows");
             }
+        }
+    }
+
+    /// Tries that do not find enough read only a small part of what the whole join reads.
+    #[test]
+    fn giving_up_is_cheap() {
+        let mut s = session(
+            "CREATE TABLE orders (id INT8 PRIMARY KEY, org INT, at INT8);
+             CREATE TABLE few (id INT8 PRIMARY KEY, org INT, at INT8);
+             CREATE TABLE tags (order_id INT8, tag INT, PRIMARY KEY (order_id, tag));
+             CREATE TABLE events (id INT8 PRIMARY KEY, org INT, kind TEXT);
+             INSERT INTO orders SELECT i, i % 100, i FROM generate_series(1, 20000) i;
+             INSERT INTO few SELECT i, i % 100, i FROM generate_series(1, 2000) i;
+             INSERT INTO tags SELECT i, 1 FROM generate_series(1, 20000) i;
+             INSERT INTO tags VALUES (19800, 8);
+             INSERT INTO events SELECT i, i % 100, 'click' FROM generate_series(1, 20000) i;
+             CREATE INDEX ON orders (at); CREATE INDEX ON orders (org, at); CREATE INDEX ON few (at);
+             CREATE INDEX ON events (org)",
+        );
+        for (sql, joined, max_rows, scans) in [
+            // Nothing matches.
+            (
+                "orders o JOIN tags t ON t.order_id = o.id WHERE t.tag = 7",
+                &[20, 160][..],
+                551,
+                0,
+            ),
+            // A filter keeps one of 9 rows, and one of the first 160 of those has a match.
+            (
+                "orders o JOIN tags t ON t.order_id = o.id AND t.tag = 8 WHERE o.id % 9 = 0",
+                &[20],
+                214,
+                0,
+            ),
+            // No row passes the filter.
+            (
+                "orders o LEFT JOIN tags t ON t.order_id = o.id WHERE o.id % 9 = 10",
+                &[],
+                192,
+                0,
+            ),
+            // The usual way reads only the 200 rows of the organization.
+            (
+                "orders o JOIN tags t ON t.order_id = o.id AND t.tag = 7 WHERE o.org = 7",
+                &[20],
+                45,
+                0,
+            ),
+            // Each organization has many events, so all of them would be read for each try.
+            (
+                "few o JOIN events e ON e.org = o.org WHERE e.kind = 'none'",
+                &[20],
+                20,
+                0,
+            ),
+        ] {
+            let sql = format!("SELECT * FROM {sql} ORDER BY o.at DESC LIMIT 20");
+            let tries = run(&mut s, &sql);
+            assert_eq!(tries.joined, joined, "{sql}");
+            let (rows, tables) = tries.gave_up;
+            assert!((1..=max_rows).contains(&rows), "{sql} read {rows} rows");
+            assert_eq!(tables.len(), scans, "{sql} scanned {tables:?}");
         }
     }
 }

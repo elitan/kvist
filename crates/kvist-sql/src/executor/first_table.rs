@@ -180,6 +180,27 @@ impl Session {
         })
     }
 
+    /// What a `plan` that finds a few rows costs, as a number of rows found by their key.
+    pub(super) fn lookup_cost(
+        &self,
+        table: &TableSchema,
+        plan: &ScanPlan,
+        params: &[Value],
+    ) -> SqlResult<u64> {
+        if let ScanPlan::KeyLookup(lookup) = plan {
+            return Ok(lookup.cost);
+        }
+        self.with_view(|view| {
+            let planning = Planning {
+                view,
+                env: &RowEnv::empty(params, &self.branch),
+                interrupt: &self.interrupt,
+                max_lookup_cost: u64::MAX,
+            };
+            estimate_cost(&planning, table, plan, false)
+        })
+    }
+
     /// The table that `tf` names, if it is a plain table as of now, and the qualifier of its columns.
     pub(super) fn plain_table<'a>(
         &self,
@@ -198,18 +219,22 @@ impl Session {
         let schema = schema.as_deref();
         let is_system = is_system_name(schema, name)
             || schema.is_none() && ctes.contains_key(&name.to_ascii_lowercase());
-        if is_system {
-            return Ok(None);
-        }
         // Views hide tables.
-        let path = schema.map_or_else(|| self.search_path(), |s| vec![s.to_string()]);
-        for s in &path {
-            if self.with_view(|v| Ok(load_view_in_schema(v, s, name)?.is_some()))? {
-                return Ok(None);
-            }
+        if is_system || self.is_view(schema, name)? {
+            return Ok(None);
         }
         let table = self.resolve_table_cached(schema, name)?;
         Ok(table.map(|t| (alias.as_deref().unwrap_or(name), t)))
+    }
+
+    pub(super) fn is_view(&self, schema: Option<&str>, name: &str) -> SqlResult<bool> {
+        let path = schema.map_or_else(|| self.search_path(), |s| vec![s.to_string()]);
+        for s in &path {
+            if self.with_view(|v| Ok(load_view_in_schema(v, s, name)?.is_some()))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

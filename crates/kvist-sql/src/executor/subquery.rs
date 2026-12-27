@@ -197,6 +197,11 @@ impl Session {
         table: u32,
         index_rows: Option<usize>,
     ) -> SqlResult<()> {
+        #[cfg(test)]
+        READS.with_borrow_mut(|reads| match index_rows {
+            Some(n) => reads.0 += n,
+            None => reads.1.push(table),
+        });
         let mut index_use = self.index_use.get();
         if !index_use.counts {
             return Ok(());
@@ -879,4 +884,10 @@ mod tests {
             assert!(kept <= 1, "{sql}: {kept} results kept");
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many rows were found by a key or in an index, and the tables that were read as a whole.
+    pub(super) static READS: RefCell<(usize, Vec<u32>)> = const { RefCell::new((0, Vec::new())) };
 }

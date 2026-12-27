@@ -565,39 +565,44 @@ impl Query {
     /// Schema and name of the tables, views and `WITH` queries that this names, also in subqueries,
     /// and whether it reads them `AS OF` another time.
     pub fn table_names(&self) -> Vec<(Option<String>, String, bool)> {
-        fn collect(node: &serde_json::Value, out: &mut Vec<(Option<String>, String, bool)>) {
-            match node {
-                serde_json::Value::Array(items) => items.iter().for_each(|n| collect(n, out)),
-                serde_json::Value::Object(fields) => {
-                    if let Some(table) = fields.get("Table")
-                        && let Some(name) = table["name"].as_str()
-                    {
-                        let schema = table["schema"].as_str().map(Into::into);
-                        out.push((schema, name.into(), !table["as_of"].is_null()));
-                    }
-                    fields.values().for_each(|n| collect(n, out));
-                }
-                _ => {}
-            }
-        }
-        let mut names = Vec::new();
         // Like in `is_read_only`, this reaches every nested query.
-        if let Ok(query) = serde_json::to_value(self) {
-            collect(&query, &mut names);
-        }
-        names
+        serde_json::to_value(self).map_or(Vec::new(), |query| table_names(&query))
     }
 }
 
+/// See [`Query::table_names`]. This is for any part of a serialized query.
+fn table_names(node: &serde_json::Value) -> Vec<(Option<String>, String, bool)> {
+    fn collect(node: &serde_json::Value, out: &mut Vec<(Option<String>, String, bool)>) {
+        match node {
+            serde_json::Value::Array(items) => items.iter().for_each(|n| collect(n, out)),
+            serde_json::Value::Object(fields) => {
+                if let Some(table) = fields.get("Table")
+                    && let Some(name) = table["name"].as_str()
+                {
+                    let schema = table["schema"].as_str().map(Into::into);
+                    out.push((schema, name.into(), !table["as_of"].is_null()));
+                }
+                fields.values().for_each(|n| collect(n, out));
+            }
+            _ => {}
+        }
+    }
+    let mut names = Vec::new();
+    collect(node, &mut names);
+    names
+}
+
 impl SelectStmt {
-    /// Whether this locks no rows and calls only functions for which it makes no difference that they
-    /// run again, or never. Also looks into subqueries.
-    pub(crate) fn may_run_again(&self) -> bool {
+    /// The tables and views that this reads, as in [`Query::table_names`], if it locks no rows and
+    /// calls only functions for which it makes no difference that they run again, or never. Also looks
+    /// into subqueries, but not into views.
+    pub(crate) fn reads_if_repeatable(&self) -> Option<Vec<(Option<String>, String, bool)>> {
         // A function with a schema may only have the name of one that is built in.
         let is_own = |name: &str| name.contains('.') && !name.starts_with("pg_catalog.");
         let differs = |n: &str| is_own(n) || changes_state(n) || is_volatile_builtin(n);
         // Like in `is_read_only`, this reaches every nested query.
-        serde_json::to_value(self).is_ok_and(|sel| !locks_or_calls(&sel, &differs))
+        let sel = serde_json::to_value(self).ok()?;
+        (!locks_or_calls(&sel, &differs)).then(|| table_names(&sel))
     }
 }
 

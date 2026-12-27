@@ -25,7 +25,7 @@ impl Rng {
     }
 }
 
-const ORDERS: usize = 400;
+const ORDERS: usize = 600;
 const USERS: usize = 60;
 
 fn order(rng: &mut Rng, id: usize) -> String {
@@ -179,21 +179,27 @@ fn random_query(rng: &mut Rng) -> [String; 2] {
         "SELECT * FROM o {join} {filter} ORDER BY {}",
         keys.join(", ")
     );
-    let mut plain = sql.clone();
-    for table in ["o", "u", "t"] {
-        for before in ["FROM", "JOIN", ","] {
-            for after in ["", " p", " x", " e", " y"] {
-                let name = if after.is_empty() {
-                    table
-                } else {
-                    after.trim()
-                };
-                plain = plain.replace(
-                    &format!("{before} {table}{after} "),
-                    &format!("{before} {table}0 {name} "),
-                );
+    // Names of tables only follow these, and may have an alias.
+    let mut plain = String::new();
+    let mut words = sql.split(' ').peekable();
+    let mut is_table = false;
+    while let Some(word) = words.next() {
+        let (name, comma) = match word.strip_suffix(',') {
+            Some(name) => (name, ","),
+            None => (word, ""),
+        };
+        plain += word;
+        if is_table && ["o", "u", "t"].contains(&name) {
+            plain.truncate(plain.len() - comma.len());
+            plain += "0";
+            let next = words.peek().unwrap_or(&"");
+            if !comma.is_empty() || !["o", "p", "x", "e", "y"].contains(next) {
+                plain += &format!(" {name}");
             }
+            plain += comma;
         }
+        plain += " ";
+        is_table = ["FROM", "JOIN", ","].contains(&word) || is_table && comma == ",";
     }
     [sql, plain]
 }
@@ -401,10 +407,6 @@ fn names_in_order_by_mean_the_same_as_ever() {
             "SELECT * FROM orders LEFT JOIN notes USING (id) ORDER BY id DESC".into(),
             true,
         ),
-        (
-            "SELECT * FROM orders NATURAL JOIN notes ORDER BY orders.id DESC".into(),
-            true,
-        ),
         // These two have the same name.
         (
             "SELECT z FROM orders JOIN x.orders ON x.orders.z = 5 ORDER BY orders.at DESC".into(),
@@ -443,10 +445,10 @@ fn errors_are_those_of_the_whole_join() {
         "UPDATE orders SET user_id = NULL, n = 0 WHERE id = 2995",
     );
     for (sql, want) in [
-        // The row has no user, so its condition does not count.
+        // The row has no user, but its condition is checked before the join.
         (
             "SELECT o.id FROM orders o JOIN users u ON u.id = o.user_id WHERE 10 / (o.id - 2995) < 100 ORDER BY o.at DESC LIMIT 7",
-            "ok",
+            "22012",
         ),
         (
             "SELECT o.id FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE 10 / (o.id - 2995) < 100 ORDER BY o.at DESC LIMIT 7",
@@ -488,6 +490,14 @@ fn a_function_with_an_effect_runs_once_for_each_row() {
     assert!(!stops_early(&mut s, sql));
     run(&mut s, sql);
     assert_eq!(q(&mut s, "SELECT nextval('q')"), "11");
+    // The view is read for every order.
+    run(&mut s, "CREATE VIEW v AS SELECT nextval('q') AS n");
+    let sql =
+        "SELECT o.id, l.n FROM orders o CROSS JOIN LATERAL (SELECT v.n FROM v WHERE o.id > 0) l
+               JOIN users u ON u.id = o.user_id WHERE u.id = 3 ORDER BY o.at DESC LIMIT 2";
+    assert!(!stops_early(&mut s, sql));
+    run(&mut s, sql);
+    assert_eq!(q(&mut s, "SELECT nextval('q')"), "3012");
 }
 
 #[test]

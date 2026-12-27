@@ -126,6 +126,7 @@ use joins::{
 use known_keys::OtherRows;
 pub(crate) use levels::for_each_column;
 pub(crate) use ordered::plan_ordered_scan;
+use ordered_join::{FirstTable, Tried};
 pub(crate) use select::explain_hints;
 use select::{
     Grouping, JoinLimit, OutputPlan, SortKey, check_unambiguous, collect_aggregates, collect_srfs,
@@ -179,9 +180,9 @@ enum ScanMode {
     Any,
     /// They come in the order of the table, whichever way they were found.
     TableOrder,
-    /// Only the first ones for `ORDER BY` and `LIMIT`, in the order of the table. If finding those
-    /// does not pay off, there are none, and `where_done` is not set.
-    FirstRows,
+    /// Only the first ones for `ORDER BY` and `LIMIT`, in the order of the table. If that takes
+    /// reading more than this many others, there are none, and `where_done` is not set.
+    FirstRows(usize),
 }
 
 /// Column names with their qualifiers, column types and rows.
@@ -1251,6 +1252,8 @@ pub struct Session {
     where_done: Cell<bool>,
     /// What the next table scan has to return.
     scan_mode: Cell<ScanMode>,
+    /// How many rows the last scan for [`ScanMode::FirstRows`] read.
+    first_rows_read: Cell<usize>,
     /// The running statement reads all columns, because it used one that was left out.
     pub(crate) read_all_columns: Cell<bool>,
     /// The running statement took or released a lock that it does not give back if it runs again.
@@ -1470,6 +1473,7 @@ impl Session {
             ctid_use: RefCell::default(),
             where_done: Cell::new(false),
             scan_mode: Cell::default(),
+            first_rows_read: Cell::default(),
             read_all_columns: Cell::new(false),
             changed_session_locks: Cell::new(false),
             #[cfg(test)]
@@ -5822,12 +5826,16 @@ impl Session {
                 Ok((cols, rows))
             }
             SetExpr::Select(sel) => {
-                if let Some(first) =
-                    self.first_rows_of_join(sel, params, ctes, order_by, limit_hint)?
-                {
-                    return Ok(first);
-                }
-                self.exec_select(sel, params, ctes, order_by, limit_hint, offer, None)
+                let is_sorted =
+                    match self.first_rows_of_join(sel, params, ctes, order_by, limit_hint)? {
+                        Tried::Done(columns, rows) => return Ok((columns, rows)),
+                        Tried::Not { is_sorted } => is_sorted,
+                    };
+                let first = FirstTable {
+                    is_sorted,
+                    rows: None,
+                };
+                self.exec_select(sel, params, ctes, order_by, limit_hint, offer, first)
             }
             SetExpr::Query(q) => {
                 let qr = self.exec_query_with_ctes(q, params, ctes)?;
@@ -6594,7 +6602,7 @@ impl Session {
         order_by: &[OrderByExpr],
         limit_hint: Option<usize>,
         offer: Option<&Offer>,
-        first: Option<Relation>,
+        first: FirstTable<'_>,
     ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
         let sel = self.with_enum_order(sel, params, ctes)?;
         let (sel, outer_aggs) = self.take_outer_aggregates(sel, ctes)?;
@@ -6629,9 +6637,9 @@ impl Session {
             // A live query has to know all rows that may belong to its result at a later time.
             let join_limit = limit_hint.filter(|_| !self.is_tracking_reads());
             let join_limit = JoinLimit::new(sel, order_by, join_limit);
-            // Rows that tie must not depend on how the rows were found, or another page of the same
-            // query could miss some.
-            let keeps_order = !order_by.is_empty() && rows_limit(sel, limit_hint).is_some();
+            // If only the first rows may be joined for this query, those that tie must not depend on
+            // it, or another page could miss some.
+            let keeps_order = first.is_sorted;
             let limit_hint = scan_limit(sel, limit_hint);
             let commas = self.leading_commas(&sel.joins);
             // Of a product, the first rows only need the first rows of each table.
@@ -6642,14 +6650,15 @@ impl Session {
             let early =
                 (!sel.joins.is_empty() && !sel.joins.iter().any(makes_rows)).then(|| EarlyWhere {
                     keeps_order,
+                    budget: first.rows.as_ref().and_then(|f| f.budget),
                     ..self.early_where(sel, &conjuncts, &outer, params, ctes)
                 });
             let mut read = match &early {
                 Some(early) => self.read_catalog_tables(early, used, ctes)?,
                 None => ReadBefore::default(),
             };
-            if let Some(first) = first {
-                read.insert(0, first);
+            if let Some(first) = first.rows {
+                read.insert(0, first.rows);
             }
             let (mut names, mut types, mut cur_rows) = if let Some(first) = read.take(0) {
                 first
@@ -7644,10 +7653,8 @@ impl Session {
         let mut ordered = (!by_position)
             .then(|| plan_ordered_scan(tbl, alias, wc, order_by, limit, &base))
             .flatten();
-        if mode == ScanMode::FirstRows
-            && let Some(scan) = &mut ordered
-        {
-            scan.may_give_up();
+        if let (ScanMode::FirstRows(max_waste), Some(scan)) = (mode, &mut ordered) {
+            scan.may_give_up(max_waste);
         }
         let first_part = match offer.filter(|_| !by_position && !self.needs_ctid.get()) {
             None => None,
@@ -7679,9 +7686,12 @@ impl Session {
             _ => None,
         };
         self.where_done.set(walked.is_some());
-        if mode == ScanMode::FirstRows && walked.is_none() {
-            reads.not_used();
-            return Ok((names, types, Vec::new()));
+        if matches!(mode, ScanMode::FirstRows(_)) {
+            let Some(walked) = &walked else {
+                reads.not_used();
+                return Ok((names, types, Vec::new()));
+            };
+            self.first_rows_read.set(walked.seen);
         }
         let mut scanned = match (first_part, walked) {
             (Some(rows), _) => rows,
@@ -7916,6 +7926,7 @@ impl Session {
             outer: Arc::clone(outer),
             params,
             keeps_order: false,
+            budget: None,
         }
     }
 

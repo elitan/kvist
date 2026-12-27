@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use super::ordered_join::ReadBudget;
 use super::select::{column_of, for_each_child_mut};
 use super::{OuterReads, OuterRow, ScanMode};
 use crate::ast::{BinaryOp, Expr, SelectStmt};
@@ -185,6 +186,8 @@ pub(super) struct EarlyWhere<'a> {
     pub params: &'a [Value],
     /// Joined rows have to come in the order of the tables, from left to right.
     pub keeps_order: bool,
+    /// What reading the other tables may cost, if this is only a try. See [`super::ordered_join::FirstRows`].
+    pub budget: Option<&'a ReadBudget>,
 }
 
 impl EarlyWhere<'_> {

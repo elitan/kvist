@@ -142,6 +142,9 @@ impl Session {
             {
                 return Ok(rel);
             }
+            if let Some(budget) = early.and_then(|e| e.budget) {
+                budget.spend(table.rows / STREAMED_ROWS_PER_LOOKUP)?;
+            }
             if !self.is_tracking_reads() {
                 let keys = self.key_filters(left, join, &table)?;
                 let (conjuncts, used) = filter.unwrap_or_default();
@@ -304,7 +307,10 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<Option<Relation>> {
         let (qual, table) = (right.qual, right.table);
-        let max_lookup_cost = max_lookup_cost(right.rows);
+        let mut max_lookup_cost = max_lookup_cost(right.rows);
+        if let Some(budget) = early.budget {
+            max_lookup_cost = max_lookup_cost.min(budget.left());
+        }
         let condition = self.joined_rows_condition(left, right, early, max_lookup_cost)?;
         let Some(condition) = condition else {
             return Ok(None);
@@ -318,6 +324,9 @@ impl Session {
             Ok(_) => reads.not_used(),
             // That may be due to the values.
             Err(_) => drop(reads),
+        }
+        if let (Some(budget), Ok((plan, true))) = (early.budget, &plan) {
+            budget.spend(self.lookup_cost(table, plan, params)?)?;
         }
         let scan = match plan {
             Ok((plan, true)) if !self.has_one_key(table, &plan, params) => return Ok(None),
