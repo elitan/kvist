@@ -373,7 +373,7 @@ fn attach_store_notifications(store: &KvistStore, hub: &NotifyHub) {
 
         // 1. Branch-level enriched commit notification (`kvist_branch_<branch>`).
         if to_branch {
-            let branch_payload = serde_json::json!({
+            let mut branch_payload = serde_json::json!({
                 "branch": ev.branch,
                 "commit": ev.commit_id.0,
                 "commitId": ev.commit_id.0,
@@ -381,18 +381,20 @@ fn attach_store_notifications(store: &KvistStore, hub: &NotifyHub) {
                 "tables": tables,
                 "ddl": ddl,
                 "resync": ev.full_branch_invalidation,
-            })
-            .to_string();
+            });
+            if ev.rewound {
+                branch_payload["rewound"] = serde_json::Value::Bool(true);
+            }
             let _ = queue.tx.send(NotifyMsg {
                 channel: branch_channel(&ev.branch),
-                payload: branch_payload,
+                payload: branch_payload.to_string(),
                 pid: 0,
             });
         }
 
         // 2. Convex-grade ReadSet reactive invalidation (`kvist_reactive`).
         if to_reactive {
-            let reactive_payload = serde_json::json!({
+            let mut reactive_payload = serde_json::json!({
                 "branch": ev.branch,
                 "commit": ev.commit_id.0,
                 "commitId": ev.commit_id.0,
@@ -401,11 +403,13 @@ fn attach_store_notifications(store: &KvistStore, hub: &NotifyHub) {
                 "tables": tables,
                 "ddl": ddl,
                 "resync": ev.full_branch_invalidation,
-            })
-            .to_string();
+            });
+            if ev.rewound {
+                reactive_payload["rewound"] = serde_json::Value::Bool(true);
+            }
             let _ = queue.tx.send(NotifyMsg {
                 channel: REACTIVE_CHANNEL.into(),
-                payload: reactive_payload,
+                payload: reactive_payload.to_string(),
                 pid: 0,
             });
         }

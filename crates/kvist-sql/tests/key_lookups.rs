@@ -544,6 +544,7 @@ fn a_live_query_with_many_keys_still_watches_one_table() {
                 timestamp_ms: 0,
                 written_keys,
                 full_branch_invalidation: false,
+                rewound: false,
             }))
             .is_empty()
         };

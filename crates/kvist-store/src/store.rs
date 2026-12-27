@@ -516,6 +516,7 @@ struct PendingNotify {
     timestamp_ms: u64,
     written_keys: Vec<Vec<u8>>,
     full_branch_invalidation: bool,
+    rewound: bool,
 }
 
 /// Events on their way to the commit listeners.
@@ -662,7 +663,7 @@ impl StoreCore {
         if !self.has_listeners() {
             return None;
         }
-        let (branch, timestamp_ms, ops) = match op {
+        let (branch, timestamp_ms, ops, rewound) = match op {
             WalOp::CommitBatch {
                 branch,
                 ops,
@@ -674,26 +675,26 @@ impl StoreCore {
                 ops,
                 timestamp_ms,
                 ..
-            } => (branch, *timestamp_ms, Some(ops)),
+            } => (branch, *timestamp_ms, Some(ops), false),
             WalOp::MergeBranch {
                 target,
                 timestamp_ms,
                 ..
-            } => (target, *timestamp_ms, None),
+            } => (target, *timestamp_ms, None, false),
             WalOp::RestoreSnapshot { target_branch, .. } => {
-                (target_branch, self.clock.now_ms(), None)
+                (target_branch, self.clock.now_ms(), None, true)
             }
-            WalOp::ResetBranch { name, .. } => (name, self.clock.now_ms(), None),
+            WalOp::ResetBranch { name, .. } => (name, self.clock.now_ms(), None, true),
             WalOp::PublishBranchRoot {
                 target: branch,
                 timestamp_ms,
                 ..
-            }
-            | WalOp::RestoreCommit {
+            } => (branch, *timestamp_ms, None, false),
+            WalOp::RestoreCommit {
                 branch,
                 timestamp_ms,
                 ..
-            } => (branch, *timestamp_ms, None),
+            } => (branch, *timestamp_ms, None, true),
             _ => return None,
         };
         let mut written_keys = Vec::new();
@@ -712,6 +713,7 @@ impl StoreCore {
             timestamp_ms,
             written_keys,
             full_branch_invalidation: ops.is_none(),
+            rewound,
         })
     }
 
@@ -2578,6 +2580,7 @@ impl KvistStore {
             timestamp_ms: item.timestamp_ms,
             written_keys: item.written_keys,
             full_branch_invalidation: item.full_branch_invalidation,
+            rewound: item.rewound,
         };
         let listeners = self.shared.commit_event_listeners.read().clone();
         for cb in &listeners {

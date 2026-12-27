@@ -449,7 +449,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
       if (!msg.payload || msg.channel !== "kvist_reactive") return;
       try {
         const event = JSON.parse(msg.payload) as KvistReactiveNotification;
-        if (event.resync) void this.enqueueResync(state);
+        if (event.resync) void this.enqueueResync(state, Boolean(event.rewound));
         else void this.enqueue(state, () => this.handleReactiveNotification(state, event));
       } catch (err) {
         this.onError(toError(err));
@@ -822,8 +822,8 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
   }
 
   /**
-   * Re-run every live query on the branch at its current head. `replaced` means the branch is a
-   * new one with the same name.
+   * Re-run every live query on the branch at its current head. `replaced` is true when the branch
+   * is a new one with the same name or was rewound by a reset/restore.
    */
   private async resync(state: BranchState<TTx>, replaced = false): Promise<void> {
     // Again, for what started since `enqueueResync`.

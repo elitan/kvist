@@ -33,6 +33,9 @@ pub struct CommitEvent {
     /// True for full-branch mutations (merge, reset, snapshot restore) that invalidate
     /// every active subscription on `branch`.
     pub full_branch_invalidation: bool,
+    /// True when the branch was rewound to an earlier or different commit (reset, snapshot or
+    /// PITR restore).
+    pub rewound: bool,
 }
 
 /// Half-open key range `[start, end)` where `None` means unbounded. Ordered by `start`.
@@ -734,6 +737,7 @@ mod tests {
             timestamp_ms: 1000,
             written_keys: vec![b"idx:org_b:order42".to_vec(), b"row:order:42".to_vec()],
             full_branch_invalidation: false,
+            rewound: false,
         };
         assert_eq!(reg.match_commit(&ev_b), vec!["sub_b"]);
 
@@ -744,6 +748,7 @@ mod tests {
             timestamp_ms: 1001,
             written_keys: vec![b"row:member:alice".to_vec()],
             full_branch_invalidation: false,
+            rewound: false,
         };
         assert_eq!(reg.match_commit(&ev_alice), vec!["sub_a"]);
 
@@ -754,6 +759,7 @@ mod tests {
             timestamp_ms: 1002,
             written_keys: vec![],
             full_branch_invalidation: true,
+            rewound: false,
         };
         assert_eq!(reg.match_commit(&ev_merge), vec!["sub_a", "sub_b"]);
 
@@ -783,6 +789,7 @@ mod tests {
                     timestamp_ms: 0,
                     written_keys: vec![key],
                     full_branch_invalidation: false,
+                    rewound: false,
                 })
             };
             let mut rs = ReadSet::new("main", CommitId(10));
@@ -925,6 +932,7 @@ mod tests {
                             timestamp_ms: 0,
                             written_keys: written,
                             full_branch_invalidation: rng.random_ratio(1, 20),
+                            rewound: false,
                         };
                         let mut want: Vec<_> = (plain.iter())
                             .filter(|(_, rs)| rs.intersects(&ev))
@@ -1017,6 +1025,7 @@ mod tests {
                     timestamp_ms: 0,
                     written_keys: written,
                     full_branch_invalidation: false,
+                    rewound: false,
                 };
                 let hit = plain.iter().filter(|(_, rs)| rs.intersects(&ev));
                 let mut want: Vec<_> = hit.map(|(id, _)| id.clone()).collect();
