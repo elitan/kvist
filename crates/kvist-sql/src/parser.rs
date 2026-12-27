@@ -4726,9 +4726,24 @@ impl Parser {
             while let Some(j) = self.try_parse_join()? {
                 own.push(j);
             }
-            // These joins do not reach the tables before the comma. For the others it is the same.
+            // These joins do not reach the tables before the comma. In `ON`, the name of one of those is
+            // that of a table of the query around this one. For the others it is the same.
+            let has_name = |table: &TableFactor, joins: &[Join], name: &str| {
+                may_be_named(table, name) || joins.iter().any(|j| may_be_named(&j.right, name))
+            };
+            let names_table_before = |on: &Expr| {
+                let mut found = false;
+                for_each_column(on, &mut |name, _| {
+                    found |= name.is_some_and(|name| {
+                        has_name(&first, &joins, name) && !has_name(&table, &own, name)
+                    });
+                });
+                found
+            };
             let is_group = (own.iter()).any(|j| {
-                matches!(j.join_type, JoinType::Right | JoinType::Full) || !j.using.is_empty()
+                matches!(j.join_type, JoinType::Right | JoinType::Full)
+                    || !j.using.is_empty()
+                    || j.on.as_ref().is_some_and(names_table_before)
             });
             let (right, rest) = match is_group {
                 true => {

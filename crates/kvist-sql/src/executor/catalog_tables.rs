@@ -1,5 +1,7 @@
 //! Reading the tables of `pg_catalog` and `information_schema` with the conditions of the query.
 
+use super::joins::names_later_table;
+use super::levels::for_each_column;
 use super::select::{Bindings, column_of, for_each_child_mut};
 use super::*;
 use crate::catalog_lookup::Directory;
@@ -309,6 +311,20 @@ impl Session {
             if let Some(c) = &join.on {
                 split_and_conjuncts(c, &mut on);
             }
+            // The same for a column that only a later table has.
+            let has_later_column = |c: &Expr| {
+                let later = || {
+                    left.iter()
+                        .filter(|s| s.place > i + 1)
+                        .flat_map(|s| &s.names)
+                };
+                let mut found = false;
+                for_each_column(c, &mut |table, name| {
+                    found |= table.is_none() && later().any(|(_, n)| n.eq_ignore_ascii_case(name));
+                });
+                found
+            };
+            on.retain(|c| !names_later_table(c, sel, i + 1) && !has_later_column(c));
             let only_for = (join.join_type == JoinType::Left).then_some(i + 1);
             conjuncts.extend(on.into_iter().map(|c| (only_for, c.clone())));
         }
