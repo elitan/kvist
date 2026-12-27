@@ -290,3 +290,68 @@ fn the_search_path_decides_between_tables_and_views() {
         run(&mut s, "COMMIT");
     }
 }
+
+/// Whatever ran before, also statements that only take a table.
+#[test]
+fn a_view_is_not_taken_for_a_table_that_was_used_before() {
+    const PLAIN: &str = "SELECT * FROM t";
+    let st = table();
+    run(
+        &mut sess(&st),
+        "CREATE SCHEMA views; CREATE VIEW views.t AS SELECT 8 AS id;
+         CREATE TABLE child (id INT PRIMARY KEY, t_id INT REFERENCES public.t);
+         INSERT INTO child VALUES (1, 1);
+         CREATE FUNCTION in_public() RETURNS BIGINT LANGUAGE sql SET search_path = public
+             AS 'SELECT count(*) FROM t WHERE b > 0'",
+    );
+    let before = [
+        "UPDATE t SET b = b",
+        "INSERT INTO t VALUES (3, 'z', 30)",
+        "INSERT INTO t (id) VALUES (1) ON CONFLICT DO NOTHING",
+        "DELETE FROM t WHERE false",
+        "TRUNCATE t",
+        "SELECT 't'::regclass",
+        "SELECT 'public.t'::regclass",
+        "EXPLAIN SELECT * FROM t",
+        "SELECT count(*) FROM t",
+        "SELECT * FROM t FOR UPDATE",
+        "SELECT * FROM public.t",
+        "UPDATE public.t SET b = b",
+        "INSERT INTO public.child VALUES (2, 2)",
+        "DELETE FROM public.child WHERE id = 2",
+        "SELECT public.in_public()",
+        "SET search_path = public; SELECT * FROM t; SET search_path = views, public",
+        "BEGIN; SET LOCAL search_path = public; SELECT * FROM t; UPDATE t SET b = b; ROLLBACK",
+        "BEGIN; SET LOCAL search_path = public; SELECT * FROM t; COMMIT",
+        "BEGIN; SAVEPOINT s; SET search_path = public; SELECT * FROM t; ROLLBACK TO s; COMMIT",
+    ];
+    for in_transaction in [false, true] {
+        for sql in before {
+            if in_transaction && sql.contains("BEGIN") {
+                continue;
+            }
+            let mut s = Session::new(st.clone(), "main");
+            run(&mut s, "SET search_path = views, public");
+            if in_transaction {
+                run(&mut s, "BEGIN; SAVEPOINT start");
+            }
+            // Some of them fail, as they need a table.
+            let has_failed = s.execute_sql(sql).is_err();
+            if in_transaction && has_failed {
+                run(&mut s, "ROLLBACK TO start");
+            }
+            assert_eq!(q(&mut s, PLAIN), "8", "after {sql}");
+            assert_eq!(q(&mut s, PLAIN), "8", "again after {sql}");
+            // The other way around, a table that comes first is not taken for the view.
+            run(&mut s, "SET search_path = public, views");
+            assert_eq!(
+                q(&mut s, "SELECT id FROM t WHERE b = 20"),
+                "2",
+                "after {sql}"
+            );
+            if in_transaction {
+                run(&mut s, "ROLLBACK");
+            }
+        }
+    }
+}

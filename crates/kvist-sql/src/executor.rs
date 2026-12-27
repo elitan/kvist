@@ -1857,6 +1857,7 @@ impl Session {
             Some(tx) => tx.cat_ver,
             None => self.statement_snapshot()?.1,
         };
+        // `None` if the name stands for a view, so the cache never has a table that is hidden by one.
         let Some(schema) = load(&self.base_view()?)? else {
             return Ok(None);
         };
