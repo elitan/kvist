@@ -781,7 +781,11 @@ impl Session {
         let Some(columns) = (columns.into_iter().zip(&stream.outputs))
             .map(|((name, data_type), output)| {
                 let data_type = data_type.or_else(|| is_text(output).then_some(DataType::Text))?;
-                Some(ColumnInfo { name, data_type })
+                Some(ColumnInfo {
+                    name,
+                    data_type,
+                    own_oid: None,
+                })
             })
             .collect::<Option<Vec<_>>>()
             // The fields of a composite type have types of their own.

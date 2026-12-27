@@ -1,0 +1,394 @@
+-- exact
+-- Filters in paths, and numbers in JSON that keep their zeros.
+# select jsonb_path_exists('{"k": 1}', '$.k ? (@ > 0)'), jsonb_path_exists('{"k": 1}', '$.k ? (@ > 1)'), jsonb_path_exists('{"k": 1}', '$.z')
+jsonb_path_exists:16|jsonb_path_exists:16|jsonb_path_exists:16
+ t|f|f
+SELECT 1
+# select jsonb_path_query_array('[1,"a",null,true,[2,3],{"x":4}]', '$[*] ? (@ > 1)')
+jsonb_path_query_array:3802
+ [2, 3]
+SELECT 1
+# select jsonb_path_query_array('[1,"a",null,true,[2,3],{"x":4}]', '$[*] ? (@ != 1)')
+jsonb_path_query_array:3802
+ [null, 2, 3]
+SELECT 1
+# select jsonb_path_query_array('[1,"a",null,true,[2,3],{"x":4}]', '$[*] ? (@ <> null)')
+jsonb_path_query_array:3802
+ [1, "a", true, 2, 3, {"x": 4}]
+SELECT 1
+# select jsonb_path_query_array('[1,"a",null,true,[2,3],{"x":4}]', '$[*] ? (@ == null)')
+jsonb_path_query_array:3802
+ [null]
+SELECT 1
+# select jsonb_path_query_array('[1,"a",null,true,[2,3],{"x":4}]', '$[*] ? ((@ == 1) is unknown)')
+jsonb_path_query_array:3802
+ ["a", true, {"x": 4}]
+SELECT 1
+# select jsonb_path_query_array('[1,"a",null,true,[2,3],{"x":4}]', '$[*] ? (!(@ == 1))')
+jsonb_path_query_array:3802
+ [null, 2, 3]
+SELECT 1
+# select jsonb_path_query_array('[1,"a",null,true,[2,3],{"x":4}]', 'strict $[*] ? (!(@ == 1))')
+jsonb_path_query_array:3802
+ [null]
+SELECT 1
+# select jsonb_path_query_array('[{"x":1,"y":2},{"x":3,"y":3},{"x":5}]', '$[*] ? (@.x == @.y)')
+jsonb_path_query_array:3802
+ [{"x": 3, "y": 3}]
+SELECT 1
+# select jsonb_path_query_array('[{"x":1,"y":2},{"x":3,"y":3},{"x":5}]', '$ ? (@.x > 1).x')
+jsonb_path_query_array:3802
+ [3, 5]
+SELECT 1
+# select jsonb_path_query_array('[{"x":1,"y":2},{"x":3,"y":3},{"x":5}]', '$[*] ? (@.x > 1 && @.y < 4 || @.x == 5) . x')
+jsonb_path_query_array:3802
+ [3, 5]
+SELECT 1
+# select jsonb_path_query_array('[{"x":1,"y":2},{"x":3,"y":3},{"x":5}]', '$[*] ? (exists(@.y)).x')
+jsonb_path_query_array:3802
+ [1, 3]
+SELECT 1
+# select jsonb_path_query_array('[{"x":1,"y":2},{"x":3,"y":3},{"x":5}]', '$[*] ? (exists(@.y ? (@ > 2))).x')
+jsonb_path_query_array:3802
+ [3]
+SELECT 1
+# select jsonb_path_query_array('[{"x":1,"y":2},{"x":3,"y":3},{"x":5}]', '$[*] ? (!exists(@.y)).x')
+jsonb_path_query_array:3802
+ [5]
+SELECT 1
+# select jsonb_path_query_array('[{"x":1,"y":2},{"x":3,"y":3},{"x":5}]', 'strict $[*] ? (!exists(@.y)).x')
+jsonb_path_query_array:3802
+ []
+SELECT 1
+# select jsonb_path_query_array('["abc","abd","b"]', '$[*] ? (@ starts with "ab")')
+jsonb_path_query_array:3802
+ ["abc", "abd"]
+SELECT 1
+# select jsonb_path_query_array('["abc","abd","b"]', '$[*] ? (@ starts with $p)', '{"p":"ab"}')
+jsonb_path_query_array:3802
+ ["abc", "abd"]
+SELECT 1
+# select jsonb_path_query_array('["abc","ABd","b"]', '$[*] ? (@ like_regex "^ab")')
+jsonb_path_query_array:3802
+ ["abc"]
+SELECT 1
+# select jsonb_path_query_array('["abc","ABd","b"]', '$[*] ? (@ like_regex "^ab" flag "i")')
+jsonb_path_query_array:3802
+ ["abc", "ABd"]
+SELECT 1
+# select jsonb_path_query_array('["a.c","abc"]', '$[*] ? (@ like_regex "a.c" flag "q")')
+jsonb_path_query_array:3802
+ ["a.c"]
+SELECT 1
+# select jsonb_path_query_array('["a.c","abc"]', '$[*] ? (@ like_regex "a.c" flag "x")')
+ERROR 0A000 XQuery "x" flag (expanded regular expressions) is not implemented
+# select jsonb_path_query_array('["a.c","abc"]', '$[*] ? (@ like_regex "a.c" flag "z")')
+ERROR 42601 
+# select jsonb_path_query_array('["a\nc","abc"]', '$[*] ? (@ like_regex "a.c")')
+jsonb_path_query_array:3802
+ ["abc"]
+SELECT 1
+# select jsonb_path_query_array('["a\nc","abc"]', '$[*] ? (@ like_regex "a.c" flag "s")')
+jsonb_path_query_array:3802
+ ["a\\nc", "abc"]
+SELECT 1
+# select jsonb_path_query_array('["b\nac","abc"]', '$[*] ? (@ like_regex "^a" flag "m")')
+jsonb_path_query_array:3802
+ ["b\\nac", "abc"]
+SELECT 1
+# select jsonb_path_exists('{"a":1}', '$.a ? (@ > $min)', '{"min":0}'), jsonb_path_exists('{"a":1}', '$.a ? (@ > $min)', '{"min":5}')
+jsonb_path_exists:16|jsonb_path_exists:16
+ t|f
+SELECT 1
+# select jsonb_path_exists('{"a":1}', '$.a ? (@ > $min)', '{}')
+ERROR 42704 could not find jsonpath variable "min"
+# select jsonb_path_exists('{"a":1}', '$.a ? (@ > $min)', '{}', true)
+ERROR 42704 could not find jsonpath variable "min"
+# select jsonb_path_exists('{"a":1}', 'strict $.b')
+ERROR 2203A JSON object does not contain key "b"
+# select jsonb_path_exists('{"a":1}', 'strict $.b', '{}', true)
+jsonb_path_exists:16
+ \N
+SELECT 1
+# select jsonb_path_exists('{"a":1}', 'strict $.b', '{}', null), jsonb_path_exists(null, '$'), jsonb_path_exists('{}', null)
+jsonb_path_exists:16|jsonb_path_exists:16|jsonb_path_exists:16
+ \N|\N|\N
+SELECT 1
+# select jsonb_path_exists('{"a":1}', 'lax $.b'), jsonb_path_exists('[]', '$[*]'), jsonb_path_exists('[]', '$'), jsonb_path_exists('[1]', '$[5]'), jsonb_path_exists('[1]', 'strict $[5]', '{}', true)
+jsonb_path_exists:16|jsonb_path_exists:16|jsonb_path_exists:16|jsonb_path_exists:16|jsonb_path_exists:16
+ f|f|t|f|\N
+SELECT 1
+# select pg_typeof(jsonb_path_exists('{}', '$'))::text, jsonb_path_exists('{"a":null}', '$.a')
+pg_typeof:25|jsonb_path_exists:16
+ boolean|t
+SELECT 1
+# select jsonb_path_exists('{"a":1}'::text, '$.a')
+ERROR 42883 function jsonb_path_exists(text, unknown) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select jsonb_path_exists('{"a":1}')
+ERROR 42883 function jsonb_path_exists(unknown) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select jsonb_path_exists('{"a":1}', '$.a ? (@ > )')
+ERROR 42601 
+# select jsonb_path_exists('{"a":1}', '$.a ? @ > 1')
+ERROR 42601 
+# select jsonb_path_exists('{"a":1}', '@.a')
+ERROR 42601 
+# select jsonb_path_query_array('[1,2,3]', '$[*] ? (@ == 1 || @ == 3)'), jsonb_path_query_array('[1,2,3]', '$ ? (@ == 1)')
+jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [1, 3]|[1]
+SELECT 1
+# select jsonb_path_query_array('[[1,2],[3]]', '$[*] ? (@ == 1)'), jsonb_path_query_array('[[1,2],[3]]', '$ ? (@[*] == 1)')
+jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [1]|[[1, 2]]
+SELECT 1
+# select jsonb_path_query_array('[1.50, 2.00]', '$[*] ? (@ == 1.5)'), jsonb_path_query_array('[1.50, 2.00]', '$[*] ? (@ >= 1.50)')
+jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [1.50]|[1.50, 2.00]
+SELECT 1
+# select jsonb_path_query_array('[true,false]', '$[*] ? (@ == true)'), jsonb_path_query_array('[true,false]', '$[*] ? (@ > false)')
+jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ [true]|[true]
+SELECT 1
+# select jsonb_path_query_array('["b","a"]', '$[*] ? (@ < "b")'), jsonb_path_query_array('[1,2]', '$[*] ? (1 < @)')
+jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ ["a"]|[2]
+SELECT 1
+# select jsonb_path_query_array('[[{"x": 1}], [[{"x": 2}]]]', 'lax $.x'), jsonb_path_query_array('[{"x": 1}, [{"x": 2}]]', 'lax $.x'), jsonb_path_query_array('[[{"x": 1}]]', 'lax $.*'), jsonb_path_query_array('[{"x": 1}]', 'lax $.*')
+jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802|jsonb_path_query_array:3802
+ []|[1]|[]|[1]
+SELECT 1
+# select jsonb_path_query('{"a":[1,2,3]}', '$.a[*] ? (@ >= 2)')
+jsonb_path_query:3802
+ 2
+ 3
+SELECT 2
+# select jsonb_path_query_first('{"a":[1,2,3]}', '$.a[*] ? (@ >= 2)'), jsonb_path_query_first('{"a":[1,2,3]}', '$.a[*] ? (@ >= 9)')
+jsonb_path_query_first:3802|jsonb_path_query_first:3802
+ 2|\N
+SELECT 1
+# select jsonb_path_exists('{"a":{"b":"x"}}', '$.a ? (@.b == "x" && $.a.b == "x")')
+jsonb_path_exists:16
+ t
+SELECT 1
+# select jsonb_path_query_array('{"a":1,"b":[1,2]}', '$.b[*] ? (@ == $.a)')
+jsonb_path_query_array:3802
+ [1]
+SELECT 1
+# select jsonb_path_query_array('[{"a":1.0},{"a":"1"}]', '$[*] ? (@.a == 1)')
+jsonb_path_query_array:3802
+ [{"a": 1.0}]
+SELECT 1
+# select jsonb_path_query_array('[{"a":{"b":1}},{"a":2}]', 'strict $[*] ? (@.a.b == 1)')
+jsonb_path_query_array:3802
+ [{"a": {"b": 1}}]
+SELECT 1
+# select jsonb_path_query_array('[{"a":{"b":1}},{"a":2}]', 'strict $[*] ? ((@.a.b == 1) is unknown)')
+jsonb_path_query_array:3802
+ [{"a": 2}]
+SELECT 1
+# select jsonb_path_query_array('[0,1]', '$[*] ? (@ == 1 && (@ > 0 || @ < 0))')
+jsonb_path_query_array:3802
+ [1]
+SELECT 1
+# select x, jsonb_path_exists(x, '$.k ? (@ > 0)') from (values ('{"k":1}'::jsonb),('{"k":-1}'),(null),('[{"k":-1},{"k":3}]')) t(x)
+x:3802|jsonb_path_exists:16
+ {"k": 1}|t
+ {"k": -1}|f
+ \N|\N
+ [{"k": -1}, {"k": 3}]|t
+SELECT 4
+# select '3.00'::jsonb, to_jsonb(3.00), to_jsonb(1.10), '{"a":1.50}'::jsonb->'a', '{"a":1.50}'::jsonb->>'a', ('{"a":1.50}'::jsonb->'a')::numeric, ('{"a":1.50}'::jsonb->'a')::int
+jsonb:3802|to_jsonb:3802|to_jsonb:3802|?column?:3802|?column?:25|numeric:1700|int4:23
+ 3.00|3.00|1.10|1.50|1.50|1.50|2
+SELECT 1
+# select '1.50'::jsonb = '1.5'::jsonb, '3.00'::jsonb = '3'::jsonb, '3.00'::jsonb < '3.01', '{"a":1.0}'::jsonb @> '{"a":1.00}', '[1.50]'::jsonb @> '1.5', '3.00'::jsonb @> '3', '{"a":{"b":1}}'::jsonb @> '{"a":2.00}'
+?column?:16|?column?:16|?column?:16|?column?:16|?column?:16|?column?:16|?column?:16
+ t|t|t|t|t|t|f
+SELECT 1
+# select jsonb_typeof('3.00'), jsonb_build_object('a', 3.00, 'b', array[1.10,2.0]), jsonb_agg(x), jsonb_object_agg(x, x) from (values (1.10),(2.00)) t(x)
+jsonb_typeof:25|jsonb_build_object:3802|jsonb_agg:3802|jsonb_object_agg:3802
+ number|{"a": 3.00, "b": [1.10, 2.0]}|[1.10, 2.00]|{"1.10": 1.10, "2.00": 2.00}
+SELECT 1
+# select to_jsonb('NaN'::numeric), to_jsonb(1e30::numeric), '1e30'::jsonb, '1.0e2'::jsonb, '-0'::jsonb, '-0.0'::jsonb, '-0.00'::jsonb, '1E-5'::jsonb, '1.10e1'::jsonb
+to_jsonb:3802|to_jsonb:3802|jsonb:3802|jsonb:3802|jsonb:3802|jsonb:3802|jsonb:3802|jsonb:3802|jsonb:3802
+ "NaN"|1000000000000000000000000000000|1000000000000000000000000000000|100|0|0.0|0.00|0.00001|11.0
+SELECT 1
+# select distinct x from (values ('1.50'::jsonb),('1.5'),('1.500')) t(x)
+x:3802
+ 1.50
+SELECT 1
+# select count(*), count(distinct x) from (values ('1.50'::jsonb),('1.5'),('3'),('3.00')) t(x)
+count:20|count:20
+ 4|2
+SELECT 1
+# select jsonb_set('{"a":3.00}', '{a,x}', '1'), jsonb_set('3.00', '{a}', '1')
+ERROR 22023 cannot set path in scalar
+# select jsonb_set('{"a":3.00}', '{a}', '4.50'), '{"a":3.00}'::jsonb || '{"b":1.10}', '3.00'::jsonb || '4.00', '[3.00]'::jsonb - 0, '{"a":3.00,"b":2.0}'::jsonb - 'b'
+jsonb_set:3802|?column?:3802|?column?:3802|?column?:3802|?column?:3802
+ {"a": 4.50}|{"a": 3.00, "b": 1.10}|[3.00, 4.00]|[]|{"a": 3.00}
+SELECT 1
+# select '3.00'::jsonb - 'a'
+ERROR 22023 cannot delete from scalar
+# select '3.00'::jsonb || '{"a":1}', '3.00'::jsonb -> 0, '3.00'::jsonb -> 'a', '3.00'::jsonb ? 'a', '{"a":3.00}'::jsonb #> '{a}', '{"a":3.00}'::jsonb #>> '{a}'
+?column?:3802|?column?:3802|?column?:3802|?column?:16|?column?:3802|?column?:25
+ [3.00, {"a": 1}]|3.00|\N|f|3.00|3.00
+SELECT 1
+# select * from jsonb_object_keys('3.00')
+ERROR 22023 cannot call jsonb_object_keys on a scalar
+# select * from jsonb_array_elements('3.00')
+ERROR 22023 cannot extract elements from a scalar
+# select * from jsonb_each_text('{"a":3.00,"b":[1.10]}')
+key:25|value:25
+ a|3.00
+ b|[1.10]
+SELECT 2
+# select * from jsonb_array_elements_text('[3.00,1.2]')
+value:25
+ 3.00
+ 1.2
+SELECT 2
+# select jsonb_pretty('{"a":3.00}'), jsonb_strip_nulls('{"a":3.00,"b":null}')
+jsonb_pretty:25|jsonb_strip_nulls:3802
+ {\n    "a": 3.00\n}|{"a": 3.00}
+SELECT 1
+# select to_tsvector('simple', '{"a":3.00,"b":"x"}'::jsonb)
+to_tsvector:3614
+ 'x':1
+SELECT 1
+# create table jt (id int primary key, j jsonb unique)
+CREATE TABLE
+# insert into jt values (1, '1.50'), (2, '{"a": 3.00, "b": "3.00 \" 4.0"}'), (3, '[1.0, 2.10]')
+INSERT 0 3
+# insert into jt values (4, '1.5')
+ERROR 23505 duplicate key value violates unique constraint "jt_j_key"
+  detail: Key (j)=(1.5) already exists.
+  schema: public
+  table: jt
+  constraint: jt_j_key
+# select * from jt order by id
+id:23|j:3802
+ 1|1.50
+ 2|{"a": 3.00, "b": "3.00 \\" 4.0"}
+ 3|[1.0, 2.10]
+SELECT 3
+# select id from jt where j = '1.5'
+id:23
+ 1
+SELECT 1
+# select id from jt where j = '[1, 2.1]'
+id:23
+ 3
+SELECT 1
+# create index jg on jt using gin (j)
+CREATE INDEX
+# select id from jt where j @> '{"a":3}'
+id:23
+ 2
+SELECT 1
+# select id from jt where j @> '[2.100]'
+id:23
+ 3
+SELECT 1
+# select id, jsonb_path_query_array(j, '$[*] ? (@ > 1)') from jt order by id
+id:23|jsonb_path_query_array:3802
+ 1|[1.50]
+ 2|[]
+ 3|[2.10]
+SELECT 3
+# insert into jt values (5, '{"a": 3.000, "b": "3.00 \" 4.0"}')
+ERROR 23505 duplicate key value violates unique constraint "jt_j_key"
+  detail: Key (j)=({"a": 3.000, "b": "3.00 \\" 4.0"}) already exists.
+  schema: public
+  table: jt
+  constraint: jt_j_key
+# update jt set j = '1.5000' where id = 1 returning j
+j:3802
+ 1.5000
+UPDATE 1
+
+-- Very large numbers.
+# select length('1e400'::jsonb::text), length(repeat('9',400)::jsonb::text), '[1e400]'::jsonb = to_jsonb(array[('1' || repeat('0', 400))::numeric]), to_jsonb(repeat('9',400)::numeric)::text::jsonb = repeat('9',400)::jsonb
+length:23|length:23|?column?:16|?column?:16
+ 401|400|t|t
+SELECT 1
+# select '{"a": 1e400, "b": "\u0000"}'::jsonb
+ERROR 22P05 unsupported Unicode escape sequence
+  detail: \\u0000 cannot be converted to text.
+# select '{"\u0000": "1"}'::jsonb
+ERROR 22P05 unsupported Unicode escape sequence
+  detail: \\u0000 cannot be converted to text.
+
+-- The same number in other digits has the same key.
+# create table jk (id int primary key, j jsonb unique)
+CREATE TABLE
+# insert into jk values (1, '3.0'), (2, '{"price": 10.0}'), (3, '100000000000000000000'), (4, '0.0000001'), (5, '1e400'), (6, '0.30')
+INSERT 0 6
+# insert into jk values (10, '3.00')
+ERROR 23505 duplicate key value violates unique constraint "jk_j_key"
+  detail: Key (j)=(3.00) already exists.
+  schema: public
+  table: jk
+  constraint: jk_j_key
+# insert into jk values (10, '{"price": 10.00}')
+ERROR 23505 duplicate key value violates unique constraint "jk_j_key"
+  detail: Key (j)=({"price": 10.00}) already exists.
+  schema: public
+  table: jk
+  constraint: jk_j_key
+# insert into jk values (10, '100000000000000000000.0')
+ERROR 23505 duplicate key value violates unique constraint "jk_j_key"
+  detail: Key (j)=(100000000000000000000.0) already exists.
+  schema: public
+  table: jk
+  constraint: jk_j_key
+# insert into jk values (10, '0.00000010')
+ERROR 23505 duplicate key value violates unique constraint "jk_j_key"
+  detail: Key (j)=(0.00000010) already exists.
+  schema: public
+  table: jk
+  constraint: jk_j_key
+# insert into jk values (10, '1.0e400')
+ERROR 23505 duplicate key value violates unique constraint "jk_j_key"
+  detail: Key (j)=(10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000) already exists.
+  schema: public
+  table: jk
+  constraint: jk_j_key
+# insert into jk values (10, '0.3')
+ERROR 23505 duplicate key value violates unique constraint "jk_j_key"
+  detail: Key (j)=(0.3) already exists.
+  schema: public
+  table: jk
+  constraint: jk_j_key
+# insert into jk values (11, '{"price": 10.00}') on conflict do nothing
+INSERT 0 0
+# select id from jk where j = '0.00000010'
+id:23
+ 4
+SELECT 1
+# select id from jk where j = '3.000'
+id:23
+ 1
+SELECT 1
+# select id from jk where j = '3'
+id:23
+ 1
+SELECT 1
+# select id from jk where j = '100000000000000000000.00'
+id:23
+ 3
+SELECT 1
+
+-- Long filters, and filters in filters.
+# select jsonb_path_exists('1', ('$' || repeat(' ? (@', 50) || ' == 1' || repeat(') == 1', 49) || ')')::jsonpath)
+jsonb_path_exists:16
+ t
+SELECT 1
+# select jsonb_path_query_array('[1,2,3]', ('$[*] ? (@ == 9' || repeat(' || @ == 2', 150) || ')')::jsonpath)
+jsonb_path_query_array:3802
+ [2]
+SELECT 1
+# select jsonb_array_length(jsonb_path_query_array((select jsonb_agg(i) from generate_series(1, 90000) i), '$[*] ? (@ > 1 && @ < 90000)'))
+jsonb_array_length:23
+ 89998
+SELECT 1

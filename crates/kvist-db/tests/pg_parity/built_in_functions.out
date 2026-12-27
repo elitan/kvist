@@ -1,0 +1,203 @@
+-- exact
+-- Functions and operators on numbers, texts, arrays and bits.
+# select mod(-7,3), mod(7,-3), mod(-7.5,2), mod(9223372036854775807,-1), mod(null,3)
+mod:23|mod:23|mod:1700|mod:20|mod:23
+ -1|1|-1.5|0|\N
+SELECT 1
+# select mod('7','3')
+ERROR 42725 function mod(unknown, unknown) is not unique
+  hint: Could not choose a best candidate function. You might need to add explicit type casts.
+# select mod(7.5::float8,2)
+ERROR 42883 function mod(double precision, integer) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select mod(1,0)
+ERROR 22012 division by zero
+# select mod(1.5,0)
+ERROR 22012 division by zero
+# select pg_typeof(mod(1::int2,2::int4))::text, pg_typeof(mod(1::int2,2::int2))::text, pg_typeof(mod(1,2.0))::text, pg_typeof(mod(1::int8, 2))::text
+pg_typeof:25|pg_typeof:25|pg_typeof:25|pg_typeof:25
+ integer|smallint|numeric|bigint
+SELECT 1
+# select sign(-5), sign(-0.0), sign(2.50), sign('NaN'::numeric), sign('nan'::float8), sign('-inf'::numeric), sign('x')
+ERROR 22P02 invalid input syntax for type double precision: "x"
+# select pg_typeof(sign(-5))::text,pg_typeof(sign('3'))::text, pg_typeof(sign(3::real))::text
+pg_typeof:25|pg_typeof:25|pg_typeof:25
+ double precision|double precision|double precision
+SELECT 1
+# select initcap('hello wOrld-foo_bar 1abc éCOLE o''neil'), reverse('aé€b'), translate('12345','143','ax'), translate('abcabc','aa','xy'), translate('abc','','x'), translate('abc','abc','')
+initcap:25|reverse:25|translate:25|translate:25|translate:25|translate:25
+ Hello World-Foo_Bar 1abc École O'Neil|b€éa|a2x5|xbcxbc|abc|
+SELECT 1
+# select reverse('\x0102'::bytea), reverse(12)
+ERROR 42883 function reverse(integer) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select to_hex(255), to_hex(-1), to_hex(-1::int8), to_hex(1::int2), to_hex('5')
+ERROR 42725 function to_hex(smallint) is not unique
+  hint: Could not choose a best candidate function. You might need to add explicit type casts.
+# select div(7,2), div(-7,2), div(7.5,0.3), div(1,0)
+ERROR 22012 division by zero
+# select div(-7,2), div(7.5,0.3), div(-7.5,2), div('inf',2), div('nan',0), div(1.23456, 0.001), pg_typeof(div(7,2))::text, div(-1,3)
+div:1700|div:1700|div:1700|div:1700|div:1700|div:1700|pg_typeof:25|div:1700
+ -3|25|-3|Infinity|NaN|1234|numeric|0
+SELECT 1
+# select div('inf',0)
+ERROR 22012 division by zero
+# select div('inf','inf'), div(1,'inf'), div('-inf',-2)
+div:1700|div:1700|div:1700
+ NaN|0|Infinity
+SELECT 1
+# select div(1.5::float8,2)
+ERROR 42883 function div(double precision, integer) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select isfinite(date 'infinity'), isfinite('2020-01-01'), isfinite(interval 'infinity'), isfinite(timestamp '-infinity'), isfinite(null)
+ERROR 42725 function isfinite(unknown) is not unique
+  hint: Could not choose a best candidate function. You might need to add explicit type casts.
+# select isfinite('2020-01-01')
+ERROR 42725 function isfinite(unknown) is not unique
+  hint: Could not choose a best candidate function. You might need to add explicit type casts.
+# select isfinite('5 days')
+ERROR 42725 function isfinite(unknown) is not unique
+  hint: Could not choose a best candidate function. You might need to add explicit type casts.
+# select jsonb_pretty('{"a":[1,2,{"b":null}],"c":{},"d":[],"e":"x"}'), jsonb_pretty('[]'), jsonb_pretty('3')
+jsonb_pretty:25|jsonb_pretty:25|jsonb_pretty:25
+ {\n    "a": [\n        1,\n        2,\n        {\n            "b": null\n        }\n    ],\n    "c": {\n    },\n    "d": [\n    ],\n    "e": "x"\n}|[\n]|3
+SELECT 1
+# select array_replace(ARRAY[1,2,null],null,5), array_replace(ARRAY[1,2],2,null), array_replace(null::int[],1,2), array_replace('{{1,2},{3,1}}'::int[],1,9), array_replace(array[1,2],1,2.5), array_replace('{1,2}','1','3')
+array_replace:1007|array_replace:1007|array_replace:1007|array_replace:1007|array_replace:1231|array_replace:1009
+ {1,2,5}|{1,NULL}|\N|{{9,2},{3,9}}|{2.5,2}|{3,2}
+SELECT 1
+# select array_remove(ARRAY[1,2,null],null), array_remove(ARRAY[1,1],1), array_remove(null::int[],1), array_remove(array['a','b'],'a'), array_remove('{1,2}'::int[], 1.5), pg_typeof(array_remove('{1,2}'::int[], 1.5))::text
+array_remove:1007|array_remove:1007|array_remove:1007|array_remove:1009|array_remove:1231|pg_typeof:25
+ {1,2}|{}|\N|{b}|{1,2}|numeric[]
+SELECT 1
+# select array_remove('{{1,2},{3,1}}'::int[],1)
+ERROR 0A000 removing elements from multidimensional arrays is not supported
+# select array_remove('{}'::int[],1), array_replace('{}'::int[],1,2)
+array_remove:1007|array_replace:1007
+ {}|{}
+SELECT 1
+# select array_remove(array[1],'x'::text)
+ERROR 42883 function array_remove(integer[], text) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select array_remove(3,3)
+ERROR 42883 function array_remove(integer, integer) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select ascii(''), ascii('é'), ascii('€x'), ascii(null), ascii(5)
+ERROR 42883 function ascii(integer) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select ascii('é'), ascii(''), ascii('😀')
+ascii:23|ascii:23|ascii:23
+ 233|0|128512
+SELECT 1
+# select bit_or(x), bit_and(x), bit_xor(x), pg_typeof(bit_or(x))::text from (values (1),(6),(null)) t(x)
+bit_or:23|bit_and:23|bit_xor:23|pg_typeof:25
+ 7|0|7|integer
+SELECT 1
+# select bit_or(x), bit_and(x) from (values (1::int8)) t(x) where false
+bit_or:20|bit_and:20
+ \N|\N
+SELECT 1
+# select bit_or('5')
+ERROR 42725 function bit_or(unknown) is not unique
+  hint: Could not choose a best candidate function. You might need to add explicit type casts.
+# select bit_or(1.5)
+ERROR 42883 function bit_or(numeric) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select bit_or(x) over (order by x) from (values (1),(6),(8)) t(x)
+bit_or:23
+ 1
+ 7
+ 15
+SELECT 3
+# select 1 # 5, pg_typeof(1::int2 # 5::int2)::text, pg_typeof(1::int8 # 5)::text, '1' # 5, null # 5
+?column?:23|pg_typeof:25|pg_typeof:25|?column?:23|?column?:23
+ 4|smallint|bigint|4|\N
+SELECT 1
+# select 1.5 # 2
+ERROR 42883 operator does not exist: numeric # integer
+  hint: No operator matches the given name and argument types. You might need to add explicit type casts.
+# select '1' # '5'
+ERROR 42725 operator is not unique: unknown # unknown
+  hint: Could not choose a best candidate operator. You might need to add explicit type casts.
+# select 1 + 2 # 5, 7 # 1 = 6, 2*3 # 1, 5 & 3 # 1 | 8, -1 # 1
+?column?:23|?column?:16|?column?:23|?column?:23|?column?:23
+ 6|t|7|8|-2
+SELECT 1
+# select 'ab' ~~ 'a%', 'AB' ~~* 'a%', 'ab' !~~ 'a%', 'AB' !~~* 'b%', 'a' || 'b' ~~ 'ab'
+?column?:16|?column?:16|?column?:16|?column?:16|?column?:16
+ t|t|f|t|t
+SELECT 1
+# select 'ab' ~~ any(array['x','a%']), 'ab' !~~ all(array['x','a%']), 'ab' operator(pg_catalog.~~) 'a%'
+?column?:16|?column?:16|?column?:16
+ t|f|t
+SELECT 1
+# select 'a_b' ~~ 'a\_b' , 'a' ~~ 'b' or true, not 'a' ~~ 'b'
+?column?:16|?column?:16|?column?:16
+ t|t|t
+SELECT 1
+# select 'a' ~~ 'a' = true
+?column?:16
+ t
+SELECT 1
+# select 'ab' ~~ any('{a%}')
+?column?:16
+ t
+SELECT 1
+# select "left"('abc',2), "right"('abc',2), "upper"('a')
+left:25|right:25|upper:25
+ ab|bc|A
+SELECT 1
+# select "left"('abc',2), "right"('abc',2), "upper"('a'), "substring"('abc',2), "position"('b','abc'), "overlay"('abc','x',2)
+left:25|right:25|upper:25|substring:25|position:23|overlay:25
+ ab|bc|A|bc|0|axc
+SELECT 1
+# select "position"('abc','b')
+position:23
+ 2
+SELECT 1
+# select "extract"('year', now())
+extract:1700
+ 2026
+SELECT 1
+# select "current_user"()::text
+current_user:25
+ postgres
+SELECT 1
+# select "date"('2020-01-01'), date('2020-01-01'), date(timestamp '2020-01-01 10:00'), date(timestamptz '2020-01-01 10:00+05'), date('2020-02-02'::text), date(date '2020-01-01')
+date:1082|date:1082|date:1082|date:1082|date:1082|date:1082
+ 2020-01-01|2020-01-01|2020-01-01|2020-01-01|2020-02-02|2020-01-01
+SELECT 1
+# select date(5)
+ERROR 42883 function date(integer) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select date(null), date '2020-01-01' + 1
+date:1082|?column?:1082
+ \N|2020-01-02
+SELECT 1
+# select date('x')
+ERROR 22007 invalid input syntax for type date: "x"
+# select date(time '10:00')
+ERROR 42883 function date(time without time zone) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select "any"(1)
+ERROR 42883 function any(integer) does not exist
+  hint: No function matches the given name and argument types. You might need to add explicit type casts.
+# select pg_sleep(0), pg_sleep(null)
+pg_sleep:2278|pg_sleep:2278
+ |\N
+SELECT 1
+# select pg_sleep(-1), pg_sleep('0'), pg_sleep(0.01::numeric), pg_sleep(0::float4)
+pg_sleep:2278|pg_sleep:2278|pg_sleep:2278|pg_sleep:2278
+ |||
+SELECT 1
+# select pg_sleep(0)
+pg_sleep:2278
+ 
+SELECT 1
+# select '[[{"a":1}]]'::jsonb , jsonb_path_query('[[{"a":1}]]','$.a')
+jsonb:3802|jsonb_path_query:3802
+SELECT 0
+# select sign('nan'::float8), sign('-inf'::float8), sign('nan'::numeric)
+sign:701|sign:701|sign:1700
+ 0|-1|NaN
+SELECT 1

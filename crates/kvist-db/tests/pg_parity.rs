@@ -3,7 +3,8 @@
 //!
 //! Each line of a script is one simple query, which goes on in the lines after it that start with a
 //! space. Lines after it that start with `<` are what the client sends for a
-//! `COPY ... FROM STDIN`, one message each. Lines with `--` are comments.
+//! `COPY ... FROM STDIN`, one message each. Lines with `--` are comments. If the first one is
+//! `-- exact`, the answers have the types of columns and tell NULL from the text `NULL`.
 //!
 //! With PostgreSQL 18 or later installed, this also checks that the expected answers are right.
 //! To record them again: `KVIST_RECORD_PG=1 cargo test -p kvist-db --test pg_parity`.
@@ -46,6 +47,7 @@ fn unescape(line: &str) -> Vec<u8> {
 /// The script, with the answers of a server after each query.
 fn run_script(script: &str, port: u16, database: &str) -> String {
     let mut c = Client::connect(port, database);
+    c.exact = script.starts_with("-- exact\n");
     let mut out = String::new();
     let mut lines = script.lines().peekable();
     while let Some(line) = lines.next() {

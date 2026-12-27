@@ -1,0 +1,227 @@
+-- exact
+-- Dates, timestamps and intervals without an end.
+# set time zone 'UTC'
+SET
+# select 'infinity'::date + 1, '-infinity'::date - 5, 5 + 'infinity'::date
+?column?:1082|?column?:1082|?column?:1082
+ infinity|-infinity|infinity
+SELECT 1
+# select 'infinity'::date - 'infinity'::date
+ERROR 22008 cannot subtract infinite dates
+# select 'infinity'::date - '2020-01-01'::date
+ERROR 22008 cannot subtract infinite dates
+# select 'infinity'::date + interval '1 day', '-infinity'::date + time '10:00', 'infinity'::date + timetz '10:00+02'
+?column?:1114|?column?:1114|?column?:1184
+ infinity|-infinity|infinity
+SELECT 1
+# select 'infinity'::timestamp - '2020-01-01'::timestamp, '2020-01-01'::timestamptz - 'infinity'::timestamptz
+?column?:1186|?column?:1186
+ infinity|-infinity
+SELECT 1
+# select 'infinity'::timestamp - 'infinity'::timestamp
+ERROR 22008 interval out of range
+# select 'infinity'::timestamp - '-infinity'::timestamp
+?column?:1186
+ infinity
+SELECT 1
+# select 'infinity'::timestamp + interval '1 day', '-infinity'::timestamp - interval '1 mon'
+?column?:1114|?column?:1114
+ infinity|-infinity
+SELECT 1
+# select 'infinity'::timestamp + interval 'infinity', '2020-01-01'::timestamp - interval 'infinity'
+?column?:1114|?column?:1114
+ infinity|-infinity
+SELECT 1
+# select 'infinity'::timestamp - interval 'infinity'
+ERROR 22008 timestamp out of range
+# select '-infinity'::timestamp + interval 'infinity'
+ERROR 22008 timestamp out of range
+# select interval 'infinity' as a, interval '-infinity' as b, - interval 'infinity' as c, interval ' +Infinity ' as d
+a:1186|b:1186|c:1186|d:1186
+ infinity|-infinity|-infinity|infinity
+SELECT 1
+# select interval 'infinity' + interval '1 day', interval 'infinity' - interval '-infinity'
+?column?:1186|?column?:1186
+ infinity|infinity
+SELECT 1
+# select interval 'infinity' - interval 'infinity'
+ERROR 22008 interval out of range
+# select interval 'infinity' * 2, interval 'infinity' * -1.5, interval 'infinity' / -3
+?column?:1186|?column?:1186|?column?:1186
+ infinity|-infinity|-infinity
+SELECT 1
+# select interval 'infinity' * 0
+ERROR 22008 interval out of range
+# select interval 'infinity' / 0
+ERROR 22012 division by zero
+# select interval '0' * 'infinity'::float8
+ERROR 22008 interval out of range
+# select interval '1 day' * 'infinity'::float8, interval '-1 day' * 'infinity'::float8
+?column?:1186|?column?:1186
+ infinity|-infinity
+SELECT 1
+# select interval '1 day' / 'infinity'::float8
+?column?:1186
+ 00:00:00
+SELECT 1
+# select interval 'infinity' / 'infinity'::float8
+ERROR 22008 interval out of range
+# select interval '1 day' * 'nan'::float8
+ERROR 22008 interval out of range
+# select interval 'infinity' * 'nan'::float8
+ERROR 22008 interval out of range
+# select interval '1 day' * 1e300
+ERROR 22008 interval out of range
+# select extract(year from 'infinity'::date), extract(epoch from '-infinity'::timestamp), extract(julian from 'infinity'::date), extract(month from 'infinity'::timestamptz), extract(isoyear from 'infinity'::timestamp)
+extract:1700|extract:1700|extract:1700|extract:1700|extract:1700
+ Infinity|-Infinity|Infinity|\N|Infinity
+SELECT 1
+# select extract(hour from 'infinity'::date)
+ERROR 0A000 unit "hour" not supported for type date
+# select extract(foo from 'infinity'::timestamp)
+ERROR 22023 unit "foo" not recognized for type timestamp without time zone
+# select extract(timezone from 'infinity'::timestamptz)
+extract:1700
+ \N
+SELECT 1
+# select extract(timezone from 'infinity'::timestamp)
+extract:1700
+ \N
+SELECT 1
+# select extract(decade from 'infinity'::timestamp),extract(century from 'infinity'::timestamp),extract(millennium from 'infinity'::timestamp),extract(quarter from 'infinity'::timestamp),extract(week from 'infinity'::timestamp),extract(dow from 'infinity'::timestamp),extract(doy from 'infinity'::timestamp),extract(day from 'infinity'::timestamp),extract(second from 'infinity'::timestamp),extract(microseconds from 'infinity'::timestamp)
+extract:1700|extract:1700|extract:1700|extract:1700|extract:1700|extract:1700|extract:1700|extract:1700|extract:1700|extract:1700
+ Infinity|Infinity|Infinity|\N|\N|\N|\N|\N|\N|\N
+SELECT 1
+# select date_part('year', 'infinity'::date), date_part('month','infinity'::date)
+date_part:701|date_part:701
+ Infinity|\N
+SELECT 1
+# select extract(year from interval 'infinity'), extract(epoch from interval '-infinity'), extract(month from interval 'infinity'), extract(hour from interval 'infinity'), extract(day from interval 'infinity'), extract(week from interval 'infinity')
+extract:1700|extract:1700|extract:1700|extract:1700|extract:1700|extract:1700
+ Infinity|-Infinity|\N|Infinity|Infinity|\N
+SELECT 1
+# select extract(decade from interval 'infinity'),extract(century from interval 'infinity'),extract(millennium from interval 'infinity'),extract(quarter from interval 'infinity'),extract(minute from interval 'infinity'),extract(second from interval 'infinity'),extract(microseconds from interval 'infinity'),extract(milliseconds from interval 'infinity')
+extract:1700|extract:1700|extract:1700|extract:1700|extract:1700|extract:1700|extract:1700|extract:1700
+ Infinity|Infinity|Infinity|\N|\N|\N|\N|\N
+SELECT 1
+# select extract(isoyear from interval 'infinity')
+ERROR 0A000 unit "isoyear" not supported for type interval
+# select extract(foo from interval 'infinity')
+ERROR 22023 unit "foo" not recognized for type interval
+# select date_trunc('year','infinity'::date), date_trunc('day','-infinity'::timestamp), date_trunc('hour', interval 'infinity')
+date_trunc:1184|date_trunc:1114|date_trunc:1186
+ infinity|-infinity|infinity
+SELECT 1
+# select date_trunc('foo','infinity'::timestamp)
+ERROR 22023 unit "foo" not recognized for type timestamp without time zone
+# select date_trunc('dow','infinity'::timestamp)
+ERROR 22023 unit "dow" not recognized for type timestamp without time zone
+# select date_trunc('week', interval 'infinity')
+ERROR 0A000 unit "week" not supported for type interval
+  detail: Months usually have fractional weeks.
+# select date_trunc('week', interval '1 day')
+ERROR 0A000 unit "week" not supported for type interval
+  detail: Months usually have fractional weeks.
+# select 'infinity'::timestamp::date, 'infinity'::date::timestamptz, '-infinity'::timestamptz::timestamp, 'infinity'::timestamp::time, 'infinity'::timestamptz::timetz, 'infinity'::timestamptz::time
+date:1082|timestamptz:1184|timestamp:1114|time:1083|timetz:1266|time:1083
+ infinity|infinity|-infinity|\N|\N|\N
+SELECT 1
+# select interval 'infinity'::time
+ERROR 22008 cannot convert infinite interval to time
+# select 'infinity'::timestamptz at time zone 'America/New_York', 'infinity'::timestamp at time zone 'UTC'
+timezone:1114|timezone:1184
+ infinity|infinity
+SELECT 1
+# select to_jsonb('infinity'::timestamptz), to_jsonb('-infinity'::timestamp), to_jsonb(interval 'infinity'), array['infinity'::date], row('infinity'::date)
+to_jsonb:3802|to_jsonb:3802|to_jsonb:3802|array:1182|row:2249
+ "infinity"|"-infinity"|"infinity"|{infinity}|(infinity)
+SELECT 1
+# select 'inf'::date
+ERROR 22007 invalid input syntax for type date: "inf"
+# select 'inf'::timestamp
+ERROR 22007 invalid input syntax for type timestamp: "inf"
+# select 'INFINITY'::date, ' Infinity '::timestamp, '+infinity'::date
+date:1082|timestamp:1114|date:1082
+ infinity|infinity|infinity
+SELECT 1
+# select 'infinity 10:00'::timestamp
+ERROR 22007 invalid input syntax for type timestamp: "infinity 10:00"
+# select interval 'inf'
+ERROR 22007 invalid input syntax for type interval: "inf"
+# select interval 'infinity days'
+ERROR 22007 invalid input syntax for type interval: "infinity days"
+# select greatest('infinity'::date, now()::date), max(x) from (values ('infinity'::date), ('2020-01-01')) t(x)
+greatest:1082|max:1082
+ infinity|infinity
+SELECT 1
+# select sum(x) from (values (interval 'infinity'), (interval '1 day')) t(x)
+sum:1186
+ infinity
+SELECT 1
+# select sum(x) from (values (interval 'infinity'), (interval '-infinity')) t(x)
+ERROR 22008 interval out of range
+# select avg(x) from (values (interval 'infinity'), (interval '1 day')) t(x)
+avg:1186
+ infinity
+SELECT 1
+# select * from generate_series('infinity'::timestamp, '2020-01-01', '1 day')
+generate_series:1114
+SELECT 0
+# select generate_series('2020-01-01'::timestamp, 'infinity', '1 day') limit 1
+generate_series:1114
+ 2020-01-01 00:00:00
+SELECT 1
+# select * from generate_series('2020-01-01'::timestamp, '2020-01-02', 'infinity')
+ERROR 22023 step size cannot be infinite
+# select isfinite(interval 'infinity'), isfinite(interval '1 day'), isfinite('infinity'::timestamptz)
+isfinite:16|isfinite:16|isfinite:16
+ f|t|f
+SELECT 1
+# select '178000000 years'::interval
+interval:1186
+ 178000000 years
+SELECT 1
+# select '2147483647 mons 2147483647 days 9223372036854775807 us'::interval
+interval:1186
+ infinity
+SELECT 1
+# select '2147483647 mons'::interval + '2147483647 days'::interval
+?column?:1186
+ 178956970 years 7 mons 2147483647 days
+SELECT 1
+# select to_char('infinity'::timestamp,'YYYY'), to_char(interval 'infinity','DD')
+to_char:25|to_char:25
+ \N|\N
+SELECT 1
+# select time '10:00' + interval 'infinity'
+ERROR 22008 cannot add infinite interval to time
+# select timetz '10:00' - interval 'infinity'
+ERROR 22008 cannot subtract infinite interval from time
+# select overlaps from (select ('2020-01-01'::date, 'infinity'::date) overlaps ('2021-01-01'::date,'infinity'::date)) t
+ERROR 42601 
+# select date_part('hour', 'infinity'::timestamp)
+date_part:701
+ \N
+SELECT 1
+# select '2020-01-01'::date - 'infinity'::timestamp
+?column?:1186
+ -infinity
+SELECT 1
+# select 'infinity'::date::text, cast('infinity'::timestamptz as text)
+text:25|text:25
+ infinity|infinity
+SELECT 1
+# select time '10:00' + 'infinity'::date
+?column?:1114
+ infinity
+SELECT 1
+# select interval 'infinity' > interval '1000000 years', interval 'infinity' = interval 'infinity'
+?column?:16|?column?:16
+ t|t
+SELECT 1
+# select -(interval '-infinity')
+?column?:1186
+ infinity
+SELECT 1
+# select interval '2147483647 mons' * 2
+ERROR 22008 interval out of range

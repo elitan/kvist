@@ -134,6 +134,13 @@ async fn whatever_waits_can_be_cancelled() {
     assert_eq!(cancel_until(&c, c.query(SLOW, &[])).await, "57014");
     let lock = "SELECT pg_advisory_lock(5)";
     assert_eq!(cancel_until(&c, c.batch_execute(lock)).await, "57014");
+    for sql in [
+        "SELECT pg_sleep(1000)",
+        "SELECT id FROM t WHERE pg_sleep(1000) IS NOT NULL",
+    ] {
+        assert_eq!(cancel_until(&c, c.query(sql, &[])).await, "57014", "{sql}");
+        assert_eq!(cancel_until(&c, c.batch_execute(sql)).await, "57014");
+    }
     let copy = async {
         let mut sink = std::pin::pin!(c.copy_in::<_, Bytes>("COPY t FROM STDIN").await?);
         sink.send(Bytes::from_static(b"3\t3\n")).await?;
@@ -190,6 +197,8 @@ async fn timeouts_apply_to_prepared_statements_and_copies() {
     assert_eq!(updated.unwrap(), 1);
     c.batch_execute("COMMIT").await.unwrap();
     assert_eq!(code(c.query(SLOW, &[])).await, "57014");
+    let sleep = "SELECT pg_sleep(1000)";
+    assert_eq!(code(c.query(sleep, &[])).await, "57014");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

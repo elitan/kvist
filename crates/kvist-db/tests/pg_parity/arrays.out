@@ -36,3 +36,37 @@ SELECT 2
 # SELECT array_cat(a, 'x') FROM t
 ERROR 22P02 malformed array literal: "x"
   detail: Array value must start with "{" or dimension information.
+
+-- Arrays of arrays: first the elements, then how many there are, then the shape.
+# select '{{1,2},{3,4}}'::int[] > '{2,1}'::int[]
+?column?
+ f
+SELECT 1
+# select '{{1,2},{3,4}}'::int[] = '{1,2,3,4}'::int[], '{{1,2},{3,4}}'::int[] > '{1,2,3,4}'::int[], '{{1,2},{3,4}}'::int[] < '{{1,2,3,4}}'::int[], '{{1,2},{3,4}}'::int[] < '{1,2,3,4,5}'::int[]
+?column?|?column?|?column?|?column?
+ f|t|f|t
+SELECT 1
+# select '{{1},{2}}'::int[] < '{{1,2}}'::int[], '{}'::int[] < '{{1}}'::int[], '{{1,null}}'::int[] > '{1,5}'::int[], '{{null,1}}'::int[] = '{{null,1}}'::int[]
+?column?|?column?|?column?|?column?
+ f|t|t|t
+SELECT 1
+# select x from (values ('{{1,2},{3,4}}'::int[]), ('{1,2,3,4}'), ('{2}'), ('{}'), ('{{1,2}}'), ('{{1},{2}}'), ('{1,2}')) t(x) order by x
+x
+ {}
+ {1,2}
+ {{1,2}}
+ {{1},{2}}
+ {1,2,3,4}
+ {{1,2},{3,4}}
+ {2}
+SELECT 7
+# select distinct x from (values ('{{1,2}}'::int[]), ('{1,2}'), ('{{1},{2}}'), ('{1,2}')) t(x) order by x
+x
+ {1,2}
+ {{1,2}}
+ {{1},{2}}
+SELECT 3
+# select '{{a,b}}'::text[] < '{a,c}'::text[], max(x) from (values ('{{1,2}}'::int[]), ('{1,2}'), ('{{1},{2}}')) t(x)
+?column?|max
+ t|{{1},{2}}
+SELECT 1

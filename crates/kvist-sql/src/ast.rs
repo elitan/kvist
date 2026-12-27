@@ -1208,6 +1208,13 @@ pub enum BinaryOp {
     HasStrictSimilarWord, // %>>
     ShiftLeft,            // <<
     ShiftRight,           // >>
+    BitXor,               // #
+    NotLike,              // !~~
+    NotILike,             // !~~*
+    /// The address is in the network, or is the network.
+    NetWithinEq, // <<=
+    /// The network has the address, or is the same.
+    NetContainsEq, // >>=
 }
 
 impl BinaryOp {
@@ -1256,6 +1263,11 @@ impl BinaryOp {
             Self::HasStrictSimilarWord => "%>>",
             Self::ShiftLeft => "<<",
             Self::ShiftRight => ">>",
+            Self::BitXor => "#",
+            Self::NotLike => "!~~",
+            Self::NotILike => "!~~*",
+            Self::NetWithinEq => "<<=",
+            Self::NetContainsEq => ">>=",
         }
     }
 

@@ -266,6 +266,7 @@ pub(crate) fn find_mutable_call(expr: &Expr) -> Option<String> {
                 | "session_user"
                 | "version"
                 | "to_char"
+                | "pg_sleep"
                 | "concat"
                 | "concat_ws"
                 | "format"

@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
+use crate::ast::BinaryOp;
 use crate::clock::PgTimeTz;
 use crate::error::{SqlError, SqlResult};
 use crate::helpers::check_text_size;
@@ -271,7 +272,10 @@ impl HashableValue {
             Value::Row(row) => Self::List(row.values().iter().map(Self::from_value).collect()),
             Value::Jsonb(j) => Self::Text(crate::format::jsonb_key(j)),
             // Dates go further than timestamps, but no two of them wrap to the same key.
-            Value::Date(d) => Self::Int64(i64::from(*d).wrapping_mul(MICROS_PER_DAY)),
+            Value::Date(d) => Self::Int64(match (v.infinity(), v.as_timestamp_us()) {
+                (Some(_), Some(us)) => us,
+                _ => i64::from(*d).wrapping_mul(MICROS_PER_DAY),
+            }),
             // Older versions stored -0, which this turns into 0.
             Value::Vector(v) => {
                 Self::Bytes(v.iter().flat_map(|x| (x + 0.0).to_be_bytes()).collect())
@@ -778,6 +782,11 @@ pub enum AggState {
     Max(Option<Value>),
     BoolAnd(Option<bool>),
     BoolOr(Option<bool>),
+    Bits {
+        op: BinaryOp,
+        value: Option<i64>,
+    },
+    Percentile(Percentile),
     ArrayAgg(Vec<Value>),
     JsonAgg(Vec<serde_json::Value>),
     JsonObjectAgg {
@@ -819,6 +828,11 @@ impl AggState {
             "max" => Some(Self::Max(None)),
             "bool_and" | "every" => Some(Self::BoolAnd(None)),
             "bool_or" => Some(Self::BoolOr(None)),
+            "bit_and" => Some(Self::bits(BinaryOp::BitAnd)),
+            "bit_or" => Some(Self::bits(BinaryOp::BitOr)),
+            "bit_xor" => Some(Self::bits(BinaryOp::BitXor)),
+            "percentile_cont" => Some(Self::Percentile(Percentile::new(true))),
+            "percentile_disc" => Some(Self::Percentile(Percentile::new(false))),
             "array_agg" => Some(Self::ArrayAgg(Vec::new())),
             "json_agg" | "jsonb_agg" => Some(Self::JsonAgg(Vec::new())),
             "json_object_agg" | "jsonb_object_agg" => Some(Self::JsonObjectAgg {
@@ -830,6 +844,17 @@ impl AggState {
                 delim: delim.unwrap_or_else(|| ",".into()),
             }),
             _ => None,
+        }
+    }
+
+    fn bits(op: BinaryOp) -> Self {
+        Self::Bits { op, value: None }
+    }
+
+    /// Set the argument before `WITHIN GROUP`, which is the same for all rows.
+    pub fn set_fraction(&mut self, fraction: Value) {
+        if let Self::Percentile(p) = self {
+            p.fraction = fraction;
         }
     }
 
@@ -904,6 +929,12 @@ impl AggState {
                     *cur = Some(cur.unwrap_or(false) || b);
                 }
             }
+            Self::Bits { op, value } => {
+                if let Value::Int64(n) = val {
+                    add_bits(*op, value, *n);
+                }
+            }
+            Self::Percentile(p) => p.add(val)?,
             Self::ArrayAgg(v) => v.push(val.clone()),
             Self::JsonAgg(items) => items.push(crate::eval::value_to_json(val.clone())),
             Self::Distinct {
@@ -960,6 +991,9 @@ impl AggState {
             }
             (Self::BoolAnd(a), Self::BoolAnd(Some(b))) => *a = Some(a.unwrap_or(true) && b),
             (Self::BoolOr(a), Self::BoolOr(Some(b))) => *a = Some(a.unwrap_or(false) || b),
+            (Self::Bits { op, value }, Self::Bits { value: Some(n), .. }) => {
+                add_bits(*op, value, n);
+            }
             (Self::ArrayAgg(a), Self::ArrayAgg(b)) => a.extend(b),
             (Self::JsonAgg(a), Self::JsonAgg(b)) => a.extend(b),
             (a @ Self::Distinct { .. }, Self::Distinct { values, .. }) => {
@@ -993,6 +1027,8 @@ impl AggState {
             Self::Min(v) | Self::Max(v) => v.unwrap_or(Value::Null),
             Self::Distinct { inner, .. } => inner.finalize()?,
             Self::BoolAnd(b) | Self::BoolOr(b) => b.map(Value::Bool).unwrap_or(Value::Null),
+            Self::Bits { value, .. } => value.map_or(Value::Null, Value::Int64),
+            Self::Percentile(p) => p.finish()?,
             Self::ArrayAgg(v) if v.is_empty() => Value::Null,
             Self::ArrayAgg(v) => Value::array(v)?,
             Self::JsonAgg(items) => {
@@ -1013,6 +1049,93 @@ impl AggState {
                 text.drain(..skip);
                 Value::Text(text)
             }),
+        })
+    }
+}
+
+fn add_bits(op: BinaryOp, value: &mut Option<i64>, n: i64) {
+    *value = Some(match (op, *value) {
+        (_, None) => n,
+        (BinaryOp::BitAnd, Some(v)) => v & n,
+        (BinaryOp::BitOr, Some(v)) => v | n,
+        (_, Some(v)) => v ^ n,
+    });
+}
+
+/// The state of `percentile_cont` and `percentile_disc`. Gets its values in order.
+#[derive(Debug, Clone)]
+pub struct Percentile {
+    /// Between two values, take one in between.
+    is_continuous: bool,
+    fraction: Value,
+    values: Vec<Value>,
+}
+
+impl Percentile {
+    fn new(is_continuous: bool) -> Self {
+        Self {
+            is_continuous,
+            fraction: Value::Null,
+            values: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, val: &Value) -> SqlResult<()> {
+        if val.is_null() {
+            return Ok(());
+        }
+        self.values.push(match val {
+            Value::Interval(_) => val.clone(),
+            v if self.is_continuous => v.cast_to(&DataType::Float8)?,
+            v => v.clone(),
+        });
+        Ok(())
+    }
+
+    fn finish(&self) -> SqlResult<Value> {
+        self.at(&self.fraction)
+    }
+
+    fn at(&self, fraction: &Value) -> SqlResult<Value> {
+        let f = match fraction {
+            Value::Array(_) if self.values.is_empty() => return Ok(Value::Null),
+            Value::Array(items) => {
+                let items: SqlResult<Vec<Value>> = items.iter().map(|f| self.at(f)).collect();
+                return Value::array(items?);
+            }
+            f => match f.as_f64()? {
+                Some(f) => f,
+                None => return Ok(Value::Null),
+            },
+        };
+        if !(0.0..=1.0).contains(&f) {
+            // Six digits, as `%g` of C.
+            let shown = format!("{f:.5e}").parse().unwrap_or(f);
+            let shown = Value::Float64(shown).to_pg_text();
+            let message = format!("percentile value {shown} is not between 0 and 1");
+            return Err(SqlError::Pg {
+                code: "22003",
+                message,
+            });
+        }
+        let Some(last) = self.values.len().checked_sub(1) else {
+            return Ok(Value::Null);
+        };
+        if !self.is_continuous {
+            let row = (f * self.values.len() as f64).ceil() as usize;
+            return Ok(self.values[row.saturating_sub(1).min(last)].clone());
+        }
+        let place = f * last as f64;
+        let low = place.floor() as usize;
+        let high = (place.ceil() as usize).min(last);
+        let rest = place - low as f64;
+        Ok(match (&self.values[low], &self.values[high]) {
+            (v, _) if low == high => v.clone(),
+            (Value::Float64(a), Value::Float64(b)) => Value::Float64(a + rest * (b - a)),
+            (Value::Interval(a), Value::Interval(b)) => {
+                Value::Interval(b.sub(*a)?.scale(rest)?.add(*a)?)
+            }
+            _ => return Err(SqlError::internal("percentile_cont of an unexpected type")),
         })
     }
 }

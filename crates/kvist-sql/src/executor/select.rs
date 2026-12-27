@@ -509,7 +509,15 @@ impl<'a> Grouping<'a> {
 
     pub(super) fn check(&self, expr: &Expr) -> SqlResult<()> {
         if is_aggregate_call(expr) {
-            return Ok(());
+            return match fraction_argument(expr) {
+                Some(fraction) => self.check(fraction).map_err(|e| {
+                    e.with_detail(
+                        "Direct arguments of an ordered-set aggregate must use only grouped \
+                         columns.",
+                    )
+                }),
+                None => Ok(()),
+            };
         }
         if let Some(i) = column_of(expr, self.bindings) {
             return self.check_column(i);

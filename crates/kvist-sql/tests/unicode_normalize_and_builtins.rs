@@ -889,20 +889,20 @@ fn jsonb_path_query_srf_and_scalar_helpers() {
         "\"db\""
     );
 
-    // Recursive lax array unwrapping, fractional subscripts, inverted level range
+    // Lax paths look into one level of arrays, fractional subscripts, inverted level range
     assert_eq!(
         rows(
             &mut s,
-            r#"SELECT jsonb_path_query_array('[[{"x": 1}], [[{"x": 2}]]]'::jsonb, 'lax $.x')"#
+            r#"SELECT jsonb_path_query_array('[{"x": 1}, [{"x": 2}]]'::jsonb, 'lax $.x')"#
         ),
-        "[1, 2]"
+        "[1]"
     );
     assert_eq!(
         rows(
             &mut s,
             r#"SELECT jsonb_path_query_array('[[{"x": 1}]]'::jsonb, 'lax $.*')"#
         ),
-        "[1]"
+        "[]"
     );
     assert_eq!(
         rows(

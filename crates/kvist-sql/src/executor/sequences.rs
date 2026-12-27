@@ -943,6 +943,7 @@ pub(super) fn sequence_columns() -> Vec<ColumnInfo> {
     let column = |name: &str, data_type| ColumnInfo {
         name: name.into(),
         data_type,
+        own_oid: None,
     };
     vec![
         column("last_value", DataType::Int8),

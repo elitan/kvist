@@ -228,6 +228,31 @@ fn a_lateral_function_can_be_stopped() {
     }
 }
 
+#[test]
+fn a_path_can_be_stopped_and_is_not_too_deep() {
+    let mut s = sess(&store());
+    // Nested conditions used to overflow the stack.
+    let deep = "SELECT jsonb_path_exists('1', '$' || repeat(' ? (@', 200) || ' == 1'
+                || repeat(') == 1', 199) || ')')";
+    assert_eq!(code(&mut s, deep), "54001");
+    run(&mut s, "SET statement_timeout = '200ms'");
+    let start = Instant::now();
+    let slow = "SELECT jsonb_path_exists(a, '$ ? (@[*] == $x[*])', jsonb_build_object('x', b))
+                FROM (SELECT jsonb_agg((repeat('9', 1900) || i)::numeric) a,
+                             jsonb_agg((repeat('8', 1900) || i)::numeric) b
+                      FROM generate_series(1, 3000) i) t";
+    assert_eq!(code(&mut s, slow), "57014");
+    assert_eq!(code(&mut s, "SELECT pg_sleep(1000)"), "57014");
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn replacing_items_has_a_largest_result() {
+    let mut s = sess(&store());
+    let sql = "SELECT array_replace(array_fill(1::text, ARRAY[100000]), '1', repeat('x', 100000))";
+    assert_eq!(code(&mut s, sql), "54000");
+}
+
 // ---- LIMIT ----
 
 fn with_tables() -> Session {

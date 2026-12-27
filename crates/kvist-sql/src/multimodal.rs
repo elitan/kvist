@@ -21,7 +21,8 @@ pub use hnsw::*;
 use crate::ast::BinaryOp;
 use crate::catalog::{KvView, PREFIX_FTS, split_db_namespace};
 use crate::error::{SqlError, SqlResult};
-use crate::format::{cmp_jsonb, whole_number};
+use crate::format::cmp_jsonb;
+use crate::json_number;
 use crate::trgm::{self, Trigram};
 use crate::tsearch::{self, TsQuery, TsVector};
 use crate::types::Value;
@@ -51,7 +52,7 @@ pub fn jsonb_get(val: &serde_json::Value, key: &Value) -> Option<serde_json::Val
 /// `haystack @> needle`. An array also contains a bare scalar, but only at the top level.
 pub fn jsonb_contains(haystack: &serde_json::Value, needle: &serde_json::Value) -> bool {
     match (haystack, needle) {
-        (serde_json::Value::Array(h), n) if !n.is_array() && !n.is_object() => {
+        (serde_json::Value::Array(h), n) if json_number::is_scalar(n) => {
             h.iter().any(|hv| cmp_jsonb(hv, n).is_eq())
         }
         _ => contains_nested(haystack, needle),
@@ -60,6 +61,9 @@ pub fn jsonb_contains(haystack: &serde_json::Value, needle: &serde_json::Value) 
 
 fn contains_nested(haystack: &serde_json::Value, needle: &serde_json::Value) -> bool {
     match (haystack, needle) {
+        _ if json_number::is_scalar(haystack) || json_number::is_scalar(needle) => {
+            cmp_jsonb(haystack, needle).is_eq()
+        }
         (serde_json::Value::Object(h), serde_json::Value::Object(n)) => n
             .iter()
             .all(|(k, nv)| h.get(k).is_some_and(|hv| contains_nested(hv, nv))),
@@ -83,7 +87,8 @@ fn old_gin_tokens(token: &str) -> Vec<String> {
     }
     // Several integers can have the same float, but only one of them equals it.
     let float = serde_json::Value::from(whole as f64);
-    let same = |n: &serde_json::Number| whole_number(n).is_some_and(|n| n.to_string() == value);
+    let same =
+        |n: &serde_json::Number| json_number::whole(n).is_some_and(|n| n.to_string() == value);
     match &float {
         serde_json::Value::Number(n) if same(n) => vec![format!("{path}={float}")],
         _ => Vec::new(),
@@ -92,6 +97,13 @@ fn old_gin_tokens(token: &str) -> Vec<String> {
 
 /// Extract leaf `(path, value)` tokens from a JSONB value for CoW GIN indexing.
 pub fn extract_gin_tokens(val: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
+    // `1.0` equals `1`, so both need the same token.
+    if let Some(number) = json_number::normalized(val) {
+        let number =
+            json_number::digits(&number).map_or_else(|| number.to_string(), str::to_string);
+        out.push(format!("{prefix}={number}"));
+        return;
+    }
     match val {
         serde_json::Value::Object(map) => {
             for (k, v) in map {
@@ -112,11 +124,6 @@ pub fn extract_gin_tokens(val: &serde_json::Value, prefix: &str, out: &mut Vec<S
                 };
                 extract_gin_tokens(v, &p, out);
             }
-        }
-        // `1.0` equals `1`, so both need the same token.
-        serde_json::Value::Number(n) => {
-            let n = whole_number(n).unwrap_or_else(|| n.clone());
-            out.push(format!("{prefix}={n}"));
         }
         primitive => {
             out.push(format!("{prefix}={primitive}"));
@@ -215,7 +222,7 @@ pub fn gin_search_contains<V: KvView + ?Sized>(
     tokens.sort();
     tokens.dedup();
     // A bare scalar can also be an item of an array, which has another token.
-    if tokens.is_empty() || !(needle.is_array() || needle.is_object()) {
+    if tokens.is_empty() || json_number::is_scalar(needle) {
         return Ok(None);
     }
 

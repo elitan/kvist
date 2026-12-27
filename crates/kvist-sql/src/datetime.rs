@@ -4,7 +4,7 @@ use chrono::{Datelike, NaiveDate};
 
 use crate::clock::PgTimeTz;
 use crate::error::{SqlError, SqlResult};
-use crate::format::{MIN_TIMESTAMP, civil_from_days};
+use crate::format::{MIN_TIMESTAMP, civil_from_days, infinity_of_micros};
 use crate::interval::{
     MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MIN, MICROS_PER_SEC, PgInterval,
 };
@@ -92,6 +92,9 @@ pub fn date_trunc(field: &str, v: &Value) -> SqlResult<Value> {
     let Some(us) = v.cast_to(&ty)?.as_timestamp_us() else {
         return Ok(Value::Null);
     };
+    let infinite = infinity_of_micros(us).map(|_| us);
+    // Any time will do for finding out if the unit is right.
+    let us = if infinite.is_some() { 0 } else { us };
     let ty = ty.pg_display_name();
     let unit = unit_name(field).ok_or_else(|| bad_unit(field, false, &ty))?;
     let days = us.div_euclid(MICROS_PER_DAY);
@@ -118,6 +121,7 @@ pub fn date_trunc(field: &str, v: &Value) -> SqlResult<Value> {
     if out < MIN_TIMESTAMP {
         return Err(SqlError::datetime_range("timestamp out of range"));
     }
+    let out = infinite.unwrap_or(out);
     Ok(if local {
         Value::LocalTimestamp(out)
     } else {
@@ -127,6 +131,15 @@ pub fn date_trunc(field: &str, v: &Value) -> SqlResult<Value> {
 
 fn trunc_interval(field: &str, iv: PgInterval) -> SqlResult<PgInterval> {
     let unit = unit_name(field).ok_or_else(|| bad_unit(field, false, "interval"))?;
+    let truncated = truncated_interval(field, unit, iv)?;
+    Ok(if iv.infinity().is_some() {
+        iv
+    } else {
+        truncated
+    })
+}
+
+fn truncated_interval(field: &str, unit: &str, iv: PgInterval) -> SqlResult<PgInterval> {
     let months = |n: i32| PgInterval::new(iv.months / n * n, 0, 0);
     let time = |n: i64| PgInterval::new(iv.months, iv.days, iv.micros / n * n);
     Ok(match unit {
@@ -142,6 +155,10 @@ fn trunc_interval(field: &str, iv: PgInterval) -> SqlResult<PgInterval> {
         "second" => time(MICROS_PER_SEC),
         "milliseconds" => time(1_000),
         "microseconds" => iv,
+        "week" => {
+            let detail = "Months usually have fractional weeks.";
+            return Err(bad_unit(field, true, "interval").with_detail(detail));
+        }
         _ => return Err(bad_unit(field, is_time_zone(unit), "interval")),
     })
 }
@@ -163,7 +180,7 @@ pub fn extract(field: &str, v: &Value) -> SqlResult<Option<PgNumeric>> {
     let int = |n: i64| Ok(Some(PgNumeric::from_i64(n)));
     let (us, ty) = match v {
         Value::Null => return Ok(None),
-        Value::Interval(iv) => return extract_interval(field, *iv).map(Some),
+        Value::Interval(iv) => return extract_interval(field, *iv),
         Value::Time(us) => return extract_time(field, PgTimeTz::utc(*us), false).map(Some),
         Value::Timetz(t) => return extract_time(field, *t, true).map(Some),
         Value::Date(d) => (i64::from(*d).saturating_mul(MICROS_PER_DAY), "date"),
@@ -174,7 +191,9 @@ pub fn extract(field: &str, v: &Value) -> SqlResult<Option<PgNumeric>> {
         },
     };
     let unit = unit_name(field).ok_or_else(|| bad_unit(field, false, ty))?;
+    let infinity = v.infinity().or(infinity_of_micros(us));
     let days = match v {
+        _ if infinity.is_some() => 0,
         Value::Date(d) => i64::from(*d),
         _ => us.div_euclid(MICROS_PER_DAY),
     };
@@ -188,6 +207,15 @@ pub fn extract(field: &str, v: &Value) -> SqlResult<Option<PgNumeric>> {
         )
     {
         return Err(bad_unit(field, true, ty));
+    }
+    if let Some(positive) = infinity {
+        // Only what always grows has a value.
+        return Ok(match unit {
+            "year" | "isoyear" | "decade" | "century" | "millennium" | "julian" | "epoch" => {
+                Some(infinite(positive))
+            }
+            _ => None,
+        });
     }
     let iso_week = || {
         (i32::try_from(y).ok())
@@ -255,8 +283,28 @@ fn extract_time(field: &str, t: PgTimeTz, zoned: bool) -> SqlResult<PgNumeric> {
     })
 }
 
-fn extract_interval(field: &str, iv: PgInterval) -> SqlResult<PgNumeric> {
+fn infinite(positive: bool) -> PgNumeric {
+    match positive {
+        true => PgNumeric::pos_inf(),
+        false => PgNumeric::neg_inf(),
+    }
+}
+
+fn extract_interval(field: &str, iv: PgInterval) -> SqlResult<Option<PgNumeric>> {
     let unit = unit_name(field).ok_or_else(|| bad_unit(field, false, "interval"))?;
+    let part = interval_part(field, unit, iv)?;
+    Ok(match (iv.infinity(), unit) {
+        (None, _) => Some(part),
+        // Only what always grows has a value.
+        (
+            Some(positive),
+            "year" | "decade" | "century" | "millennium" | "hour" | "day" | "epoch",
+        ) => Some(infinite(positive)),
+        _ => None,
+    })
+}
+
+fn interval_part(field: &str, unit: &str, iv: PgInterval) -> SqlResult<PgNumeric> {
     let (years, months) = (i64::from(iv.months / 12), i64::from(iv.months % 12));
     let int = PgNumeric::from_i64;
     Ok(match unit {

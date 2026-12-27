@@ -232,7 +232,7 @@ fn value_to_json(v: &Value) -> serde_json::Value {
         },
         Value::Float64(f) => serde_json::json!(f),
         Value::Text(s) => serde_json::Value::String(s.clone()),
-        Value::Jsonb(j) => j.clone(),
+        Value::Jsonb(j) => kvist_sql::json_number::to_plain(j),
         Value::Vector(vec) => serde_json::json!(vec),
         other => serde_json::Value::String(other.to_pg_text()),
     }

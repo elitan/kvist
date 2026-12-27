@@ -1,0 +1,286 @@
+-- exact
+-- Columns with a type of their own that is stored as text.
+# create type oid_mood as enum ('sad','ok','happy')
+CREATE TYPE
+# create table oid_t (id int primary key, v varchar(5), t text, m oid_mood, va varchar(5)[], ma oid_mood[], n numeric(5,2))
+CREATE TABLE
+# create view oid_v as select v, m, coalesce(v, t) as cv, t from oid_t
+CREATE VIEW
+# create table oid_u (v varchar(5), m oid_mood, x int)
+CREATE TABLE
+# insert into oid_t values (1,'a','t','ok','{a,b}','{sad,ok}',1)
+INSERT 0 1
+# insert into oid_u values ('a','ok',5)
+INSERT 0 1
+# create function oid_f(int) returns oid_mood language sql as $$ select 'ok'::oid_mood $$
+CREATE FUNCTION
+# create function oid_g(text) returns text language sql as $$ select $1 $$
+CREATE FUNCTION
+# select *  from oid_t
+id:23|v:1043|t:25|m:own|va:1015|ma:own|n:1700
+ 1|a|t|ok|{a,b}|{sad,ok}|1.00
+SELECT 1
+# select v, m, t, va, ma from oid_t
+v:1043|m:own|t:25|va:1015|ma:own
+ a|ok|t|{a,b}|{sad,ok}
+SELECT 1
+# select v from oid_t group by v
+v:1043
+ a
+SELECT 1
+# select m from oid_t group by m
+m:own
+ ok
+SELECT 1
+# select distinct v, m from oid_t
+v:1043|m:own
+ a|ok
+SELECT 1
+# select coalesce(v,'x'), coalesce(v,t), coalesce(t,v), coalesce(m,'sad'), coalesce(null,v) from oid_t
+coalesce:1043|coalesce:1043|coalesce:25|coalesce:own|coalesce:1043
+ a|a|t|ok|a
+SELECT 1
+# select case when true then v end, case when true then v else t end, case when true then t else v end, case when true then m else 'ok' end, case when true then 'x' else v end from oid_t
+case:1043|t:25|v:1043|case:own|v:1043
+ a|a|t|ok|x
+SELECT 1
+# select nullif(v,'a'), nullif(v,t), nullif(m,'ok'), nullif(t,v), nullif('a',v) from oid_t
+nullif:25|nullif:25|nullif:own|nullif:25|nullif:25
+ \N|a|\N|t|\N
+SELECT 1
+# select greatest(v,'b'), least(v,t), greatest(t,v) from oid_t
+greatest:1043|least:1043|greatest:25
+ b|a|t
+SELECT 1
+# select v||'x', 'x'||v, v||v, v||t from oid_t
+?column?:25|?column?:25|?column?:25|?column?:25
+ ax|xa|aa|at
+SELECT 1
+# select min(v), max(v), min(m), max(m), min(va), max(ma) from oid_t
+min:25|max:25|min:own|max:own|min:1015|max:own
+ a|a|ok|ok|{a,b}|{sad,ok}
+SELECT 1
+# select array_agg(v), array_agg(m), array_agg(t) from oid_t
+array_agg:1015|array_agg:own|array_agg:1009
+ {a}|{ok}|{t}
+SELECT 1
+# select va[1], ma[1], va[1:2], ma[1:1] from oid_t
+va:1043|ma:own|va:1015|ma:own
+ a|sad|{a,b}|{sad}
+SELECT 1
+# select unnest(va), unnest(ma) from oid_t
+unnest:1043|unnest:own
+ a|sad
+ b|ok
+SELECT 2
+# select v::text, t::varchar(5), t::varchar(5)[], m::text, 'ok'::oid_mood, '{ok}'::oid_mood[], cast(t as varchar(3)), 'abc'::char(2) from oid_t
+ERROR 22P02 malformed array literal: "t"
+  detail: Array value must start with "{" or dimension information.
+# select (select v from oid_u limit 1), (select m from oid_u limit 1), (select max(v) from oid_u) from oid_t
+v:1043|m:own|max:25
+ a|ok|a
+SELECT 1
+# select array(select v from oid_u), array(select m from oid_u) from oid_t
+array:1015|array:own
+ {a}|{ok}
+SELECT 1
+# select array[v], array[m], array[v,t], array[t,v], array[v,'x'] from oid_t
+array:1015|array:own|array:1015|array:1009|array:1015
+ {a}|{ok}|{a,t}|{t,a}|{a,x}
+SELECT 1
+# select array_append(va,'x'), array_append(va,v), array_append(va,t), array_prepend('x',va), array_cat(va,va), va||va, va||v, array_remove(va,'a'), array_replace(va,'a','b'), array_append(ma,'ok'), array_remove(ma,'ok') from oid_t
+array_append:1015|array_append:1015|array_append:1015|array_prepend:1015|array_cat:1015|?column?:1015|?column?:1015|array_remove:1015|array_replace:1015|array_append:own|array_remove:own
+ {a,b,x}|{a,b,a}|{a,b,t}|{x,a,b}|{a,b,a,b}|{a,b,a,b}|{a,b,a}|{b}|{b,b}|{sad,ok,ok}|{sad}
+SELECT 1
+# select lag(v) over (), lead(m) over (), first_value(v) over (), last_value(m) over (), nth_value(v,1) over (), lag(v,1,'x') over (), lag(v,1,t) over (), max(v) over (), max(m) over () from oid_t
+lag:1043|lead:own|first_value:1043|last_value:own|nth_value:1043|lag:1043|lag:1043|max:25|max:own
+ \N|\N|a|ok|a|x|t|a|ok
+SELECT 1
+# select lower(v), upper(v), trim(v), left(v,1), substring(v from 1), replace(v,'a','b'), concat(v,v), string_agg(v, ',') over (), initcap(v), reverse(v), split_part(v,'a',1), regexp_replace(v,'a','b'), length(v) from oid_t
+lower:25|upper:25|btrim:25|left:25|substring:25|replace:25|concat:25|string_agg:25|initcap:25|reverse:25|split_part:25|regexp_replace:25|length:23
+ a|A|a|a|a|b|aa|a|A|a||b|1
+SELECT 1
+# select percentile_disc(0.5) within group (order by v), percentile_disc(0.5) within group (order by m), percentile_disc(array[0.5]) within group (order by v) from oid_t
+percentile_disc:1043|percentile_disc:own|percentile_disc:1015
+ a|ok|{a}
+SELECT 1
+# select oid_f(1), oid_g(v), oid_g('x') from oid_t
+oid_f:own|oid_g:25|oid_g:25
+ ok|a|x
+SELECT 1
+# select (oid_t).v, (oid_t).m from oid_t
+v:1043|m:own
+ a|ok
+SELECT 1
+# select to_jsonb(v), row(v,m) from oid_t
+to_jsonb:3802|row:2249
+ "a"|(a,ok)
+SELECT 1
+# select pg_sleep(0), pg_advisory_unlock_all() from oid_t
+pg_sleep:2278|pg_advisory_unlock_all:2278
+ |
+SELECT 1
+# select $1, coalesce(v,$1), $1::varchar(4) from oid_t
+ERROR 42P02 there is no parameter $1
+# select * from oid_v
+v:1043|m:own|cv:1043|t:25
+ a|ok|a|t
+SELECT 1
+# select x.*, y.m from oid_v x join oid_u y using (v)
+v:1043|m:own|cv:1043|t:25|m:own
+ a|ok|a|t|ok
+SELECT 1
+# select * from oid_t join oid_u using (v, m)
+v:1043|m:own|id:23|t:25|va:1015|ma:own|n:1700|x:23
+ a|ok|1|t|{a,b}|{sad,ok}|1.00|5
+SELECT 1
+# select v, m from oid_t union select v, m from oid_u
+v:1043|m:own
+ a|ok
+SELECT 1
+# select v from oid_t union select t from oid_t
+v:1043
+ a
+ t
+SELECT 2
+# select t from oid_t union select v from oid_t order by 1
+t:25
+ a
+ t
+SELECT 2
+# select v from oid_t union select 'x'
+v:1043
+ a
+ x
+SELECT 2
+# select 'a' union select v from oid_t
+?column?:1043
+ a
+SELECT 1
+# select m from oid_t union select 'sad'
+m:own
+ ok
+ sad
+SELECT 2
+# select 'ok' union select m from oid_t
+?column?:own
+ ok
+SELECT 1
+# select null union all select m from oid_t
+?column?:own
+ \N
+ ok
+SELECT 2
+# select v from oid_t except select v from oid_u
+v:1043
+SELECT 0
+# with a as (select v, m from oid_t) select * from a
+v:1043|m:own
+ a|ok
+SELECT 1
+# with a(p,q) as (select v, m from oid_t) select q, p from a
+q:own|p:1043
+ ok|a
+SELECT 1
+# with recursive a(p) as (select v from oid_u union all select v from oid_t where false) select * from a
+p:1043
+ a
+SELECT 1
+# with a as (update oid_t set t = 'x' returning v, m) select * from a
+v:1043|m:own
+ a|ok
+SELECT 1
+# select * from (select v, m from oid_t) s(a,b)
+a:1043|b:own
+ a|ok
+SELECT 1
+# select s.a from (select v, m from oid_t) s(a,b) order by 1 limit 1
+a:1043
+ a
+SELECT 1
+# select o.v, l.m from oid_t o cross join lateral (select u.m, o.v from oid_u u) l
+v:1043|m:own
+ a|ok
+SELECT 1
+# insert into oid_u values ('b','sad') returning v, m, *
+v:1043|m:own|v:1043|m:own|x:23
+ b|sad|b|sad|\N
+INSERT 0 1
+# update oid_u set x = 1 returning v, m, coalesce(m,'ok')
+v:1043|m:own|coalesce:own
+ a|ok|ok
+ b|sad|sad
+UPDATE 2
+# update oid_u set x = 1 from oid_t returning oid_t.v, oid_u.m
+v:1043|m:own
+ a|ok
+ a|sad
+UPDATE 2
+# delete from oid_u where false returning *
+v:1043|m:own|x:23
+DELETE 0
+# select * from unnest('{a}'::varchar(5)[], '{ok}'::oid_mood[]) with ordinality
+unnest:1043|unnest:own|ordinality:20
+ a|ok|1
+SELECT 1
+# select x from oid_t, unnest(va) x
+x:1043
+ a
+ b
+SELECT 2
+# select x, y from oid_t, unnest(va, ma) as t(x, y)
+x:1043|y:own
+ a|sad
+ b|ok
+SELECT 2
+# values ('ok'::oid_mood), ('sad')
+column1:own
+ ok
+ sad
+SELECT 2
+# values ('a'::varchar(3)), ('b')
+column1:1043
+ a
+ b
+SELECT 2
+# values ('b'), ('a'::varchar(3))
+column1:1043
+ b
+ a
+SELECT 2
+# select * from (values ('a'::varchar(3), 'ok'::oid_mood)) t(x, y)
+x:1043|y:own
+ a|ok
+SELECT 1
+# select v as "V", max(m) from oid_t group by v having max(m) > 'sad' order by v
+V:1043|max:own
+ a|ok
+SELECT 1
+# select * from oid_f(1)
+oid_f:own
+ ok
+SELECT 1
+# select * from oid_f(1) x
+x:own
+ ok
+SELECT 1
+# select string_to_array('a,b',',')
+string_to_array:1009
+ {a,b}
+SELECT 1
+# select v from oid_t for update
+v:1043
+ a
+SELECT 1
+# select * from oid_t t left join lateral (select t.v as w, t.m) x on true
+id:23|v:1043|t:25|m:own|va:1015|ma:own|n:1700|w:1043|m:own
+ 1|a|x|ok|{a,b}|{sad,ok}|1.00|a|ok
+SELECT 1
+# drop table oid_t, oid_u cascade
+DROP TABLE
+# drop function oid_f(int)
+DROP FUNCTION
+# drop function oid_g(text)
+DROP FUNCTION
+# drop type oid_mood
+DROP TYPE

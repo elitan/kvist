@@ -6,6 +6,7 @@ use std::rc::Rc;
 use super::columns::{is_always_generated, update_of_generated};
 use super::functions::stack_position;
 use super::select::Bindings;
+use super::shown_types::ShownTypes;
 use super::*;
 use crate::builtins::is_builtin;
 use crate::parser::reject_calls;
@@ -65,6 +66,8 @@ pub(super) struct Describer<'a> {
     check_catalog: bool,
     /// Only while an error is explained, see `Session::explain_column`.
     scopes: Option<Rc<Scopes>>,
+    /// Tell enums and `varchar` from `text`.
+    shown: Option<Rc<ShownTypes<'a>>>,
 }
 
 /// What a subquery reads besides its own tables.
@@ -87,6 +90,7 @@ fn known(columns: Columns) -> Vec<ColumnInfo> {
     let known = |(name, data_type): (String, Option<DataType>)| ColumnInfo {
         name,
         data_type: data_type.unwrap_or(DataType::Text),
+        own_oid: None,
     };
     columns.into_iter().map(known).collect()
 }
@@ -233,6 +237,7 @@ impl<'a> Describer<'a> {
             check_types: false,
             check_catalog: false,
             scopes: None,
+            shown: None,
         }
     }
 
@@ -269,6 +274,7 @@ impl<'a> Describer<'a> {
             check_types: self.check_types,
             check_catalog: self.check_catalog,
             scopes: self.scopes.clone(),
+            shown: self.shown.clone(),
         }
     }
 
@@ -387,6 +393,7 @@ impl<'a> Describer<'a> {
             params: self.params,
             subquery,
             functions: self.session,
+            shown: self.shown.as_deref().map(|s| s as _),
         }
     }
 
@@ -513,18 +520,26 @@ impl<'a> Describer<'a> {
                 col_aliases,
                 ..
             } => {
-                let Some(Expr::Function { name, args, .. }) = exprs.first() else {
+                let Some(call @ Expr::Function { name, args, .. }) = exprs.first() else {
                     return Relation::default();
                 };
                 let types = args.iter().map(|e| static_type(e, &env)).collect();
                 let names = (alias, &col_aliases[..]);
-                (self.session)
+                let mut columns = (self.session)
                     .function_columns(name, args, types, names, *with_ordinality)
                     .unwrap_or_else(|e| {
                         self.report(e);
                         self.unsure();
                         Relation::default()
-                    })
+                    });
+                if self.shown.is_some()
+                    && let Some(first) = columns.1.first_mut()
+                    && let Some(shown) = static_type(call, &env)
+                    && crate::typing::plain(&shown) == *first
+                {
+                    *first = shown;
+                }
+                columns
             }
             TableFactor::Unnest {
                 exprs,
@@ -579,11 +594,16 @@ impl<'a> Describer<'a> {
         }
         let info = |c: &ColumnDef| ColumnInfo {
             name: c.name.clone(),
-            data_type: c.data_type.clone(),
+            data_type: match &self.shown {
+                Some(shown) => shown.of_column(c),
+                None => c.data_type.clone(),
+            },
+            own_oid: None,
         };
         let ctid = || ColumnInfo {
             name: "ctid".into(),
             data_type: DataType::Text,
+            own_oid: None,
         };
         if let Ok(Some(table)) = self.session.resolve_table_cached(schema, name) {
             return table.columns.iter().map(info).chain([ctid()]).collect();
@@ -635,6 +655,7 @@ impl<'a> Describer<'a> {
                     return self.unsure();
                 };
                 let mut inner = Self::new(self.session, None);
+                inner.shown.clone_from(&self.shown);
                 inner.depth = self.depth + 1;
                 inner.views = Rc::clone(&self.views);
                 let columns = known(inner.query(&view.query, None));
@@ -829,6 +850,7 @@ impl<'a> Describer<'a> {
         joins: &[Join],
     ) -> Relation {
         let mut target = Self::new(self.session, None);
+        target.shown.clone_from(&self.shown);
         target.depth = self.depth;
         target.problems = Rc::clone(&self.problems);
         target.views = Rc::clone(&self.views);
@@ -848,6 +870,7 @@ impl<'a> Describer<'a> {
             vec![ColumnInfo {
                 name: name.into(),
                 data_type: DataType::Text,
+                own_oid: None,
             }]
         };
         match stmt {
@@ -1644,7 +1667,11 @@ pub(super) fn settle_types(columns: Columns, rows: &mut [Vec<Value>]) -> Vec<Col
                 }
             }
         }
-        ColumnInfo { name, data_type }
+        ColumnInfo {
+            name,
+            data_type,
+            own_oid: None,
+        }
     };
     columns.into_iter().enumerate().map(settle).collect()
 }
@@ -1658,13 +1685,36 @@ impl Session {
         }
     }
 
-    /// The columns that a statement returns, without running it. `params` has the types of its
+    /// Names and types of the columns that a statement returns. `params` has the types of its
     /// parameters.
-    pub fn describe(&self, stmt: &Statement, params: &[Option<DataType>]) -> Vec<ColumnInfo> {
+    pub(super) fn columns_of(
+        &self,
+        stmt: &Statement,
+        params: &[Option<DataType>],
+    ) -> Vec<ColumnInfo> {
+        self.describe_with(stmt, params, None)
+    }
+
+    /// The same, with [`DataType::Shown`] for enums and `varchar`.
+    pub(super) fn shown_columns(
+        &self,
+        stmt: &Statement,
+        params: &[Option<DataType>],
+    ) -> Vec<ColumnInfo> {
+        self.describe_with(stmt, params, Some(Rc::new(ShownTypes::new(self))))
+    }
+
+    fn describe_with<'a>(
+        &'a self,
+        stmt: &Statement,
+        params: &[Option<DataType>],
+        shown: Option<Rc<ShownTypes<'a>>>,
+    ) -> Vec<ColumnInfo> {
         self.start_stack();
         let params = RefCell::new(params.to_vec());
         let mut describer = Describer::new(self, None);
         describer.params = &params;
+        describer.shown = shown;
         describer.add_transitions();
         describer.statement(stmt)
     }
@@ -1996,6 +2046,7 @@ impl Session {
             params: &self.param_types,
             subquery: &subquery,
             functions: self,
+            shown: None,
         })
     }
 

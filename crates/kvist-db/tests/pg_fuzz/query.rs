@@ -111,10 +111,6 @@ impl Generator {
         }
         let templates: Vec<_> = (TEMPLATES.iter())
             .filter(|(gives, sql, _)| *gives == kind && works(sql))
-            .filter(|(_, sql, takes)| {
-                !(sql.starts_with("to_jsonb") && takes[0] == Type::Numeric)
-                    || works("zeros of numbers in jsonb")
-            })
             .collect();
         if templates.is_empty() {
             return self.expression(columns, kind, 0);
@@ -271,7 +267,7 @@ impl Generator {
                 let op = *self.random.pick(&["@>", "<@", "&&"]);
                 format!("{left} {op} {}", kind.literal(&mut self.random))
             }
-            Type::Inet if works("inet contains") => {
+            Type::Inet => {
                 let op = *self.random.pick(&["<<", "<<=", ">>", ">>="]);
                 format!("{left} {op} {}", kind.literal(&mut self.random))
             }
@@ -435,9 +431,6 @@ impl Generator {
                 format!("{name}({})", self.condition(&source.columns, 0))
             }
             8 => match self.random.below(5) {
-                0 | 1 if kind == Type::Numeric && !works("zeros of numbers in jsonb") => {
-                    format!("bool_and({sql} > 0)")
-                }
                 0 => format!("jsonb_agg({sql} ORDER BY {by})"),
                 1 => {
                     let key = &source.key[0];
@@ -446,9 +439,7 @@ impl Generator {
                     );
                 }
                 2 => format!("array_agg(DISTINCT {sql}::text ORDER BY {sql}::text)"),
-                3 if works("bit_or") => {
-                    format!("bit_or({})", self.expression(&source.columns, Type::Int, 0))
-                }
+                3 => format!("bit_or({})", self.expression(&source.columns, Type::Int, 0)),
                 _ => return format!("(array_agg({sql}::text ORDER BY {by}))[1:2]"),
             },
             _ => format!("string_agg({sql}::text, ',' ORDER BY {by})"),
