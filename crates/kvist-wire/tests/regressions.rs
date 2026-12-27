@@ -733,7 +733,7 @@ async fn connection_limit_returns_53300() {
 
 /// A connection within the process, after sending the startup packet.
 async fn connect_local(srv: &PgWireServer, stop: &watch::Sender<bool>) -> DuplexStream {
-    let mut c = srv.connect(stop.subscribe());
+    let mut c = srv.connect(stop.subscribe(), true);
     let startup = b"\0\0\0\x29\0\x03\0\0user\0postgres\0database\0postgres\0\0";
     assert_eq!(startup.len(), 0x29);
     c.write_all(startup).await.unwrap();

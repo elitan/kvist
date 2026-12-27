@@ -202,6 +202,8 @@ fn documented_environment_variables_exist() {
             }
         }
     }
+    // Only for the process that replaces a server.
+    assert!(in_code.remove("KVIST_HANDOFF"));
     let installer = read("scripts/install.sh");
     for name in ["KVIST_VERSION", "KVIST_INSTALL_DIR"] {
         assert!(installer.contains(&format!("${{{name}")), "{name}");

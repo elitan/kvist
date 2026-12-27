@@ -250,6 +250,42 @@ kvist restore --latest  # Restore the newest one, with the server stopped
 
 This also happens every day at 03:00 UTC (`BACKUP_SCHEDULE`). Set `BACKUP_S3_BUCKET` and the other `BACKUP_S3_*` variables to store these backups in S3 as well. Neither backup has the `kvistdb.secret` file that each project keeps in `KVIST_DATA_DIR`. The password of `main` is made from it, so copy it too, or `main` gets a new password.
 
+## Stop and upgrade
+
+On `SIGTERM` or `SIGINT`, both servers stop accepting connections and tell idle clients that they are going away (SQLSTATE `57P01`). Transactions and running queries can finish for up to 30 seconds. Change that with `KVIST_DRAIN_TIMEOUT_SECS`, or `--drain-timeout-secs <N>` for `kvistdb`. After that they are ended and rolled back. Backups and restores stop right away. A second signal ends the server without waiting.
+
+> [!NOTE]
+> `docker stop` kills the container after 10 seconds. Nothing that was committed is lost, but use `docker stop -t 40` if transactions may need longer.
+
+To upgrade without refusing a connection, replace the program file and send `SIGUSR2`:
+
+```sh
+mv kvistdb-new /usr/local/bin/kvistdb   # not cp, which would write into the running program
+kill -USR2 <pid>
+```
+
+The server starts the new program with the same arguments and environment, and gives it the listening sockets. If the new program can't start, for example because of a broken certificate or a failing migration, the old one goes on. Otherwise the old one stops as above. The new one opens the data when the old one is done, and new clients wait until then. So how long they wait depends on your longest transaction, and `KVIST_DRAIN_TIMEOUT_SECS` is the limit. Clients that were connected have to connect again. Their queries can no longer be cancelled from another connection, such as with Ctrl-C in `psql`.
+
+The new program has another process ID. With a supervisor that watches the first one, such as systemd, let systemd open the sockets instead. Then `systemctl restart` refuses nobody either:
+
+```ini
+# kvistdb.socket
+[Socket]
+ListenStream=127.0.0.1:5432
+
+[Install]
+WantedBy=sockets.target
+```
+
+```ini
+# kvistdb.service
+[Service]
+ExecStart=/usr/local/bin/kvistdb --data-dir /var/lib/kvistdb
+TimeoutStopSec=40
+```
+
+The full server has two sockets. Use one `.socket` file for each, with `FileDescriptorName=pg` for Postgres and `FileDescriptorName=http` for the dashboard, and add `Service=kvist.service` to both and `Sockets=` with both names to the service. In a container, replace the container.
+
 ## Security
 
 - **Dashboard:** needs a login. The first visit asks you to create an admin, or set `KVIST_ADMIN_EMAIL` and `KVIST_ADMIN_PASSWORD`.
@@ -292,7 +328,7 @@ All environment variables are optional (see [`.env.example`](../.env.example)):
 | `KVIST_ACTIVITY_RETENTION_DAYS` | `90` | Delete entries of the audit log and branch events after this many days (`0` keeps them) |
 | `KVIST_IDLE_TIMEOUT_SECS` | `0` | Stop branches without connections after this time, except root branches (`0` keeps them running) |
 | `KVIST_PROXY_MAX_CONNECTIONS` / `KVIST_PROXY_MAX_CONNECTIONS_PER_BRANCH` | `1024` / `256` | Most open connections, in total and for one branch |
-| `KVIST_SHUTDOWN_DRAIN_SECS` | `5` | How long open connections get to finish when the server stops |
+| `KVIST_DRAIN_TIMEOUT_SECS` | `30` | How long transactions, requests and jobs may take to finish when the server [stops](#stop-and-upgrade). Also works for `kvistdb`. The old name `KVIST_SHUTDOWN_DRAIN_SECS` still works for the full server |
 | `KVIST_MIN_FREE_DISK_MB` | `100` | Report the server as unhealthy, and refuse backups and restores, when less disk space is free |
 | `KVIST_CACHE_MB` | a quarter of the memory, 256 to 1024 | Memory for data pages, shared by all projects. Also works for `kvistdb`, where the default is 256 (see [Memory](#memory)) |
 | `KVIST_MAX_COPY_BYTES` | `268435456` | Largest `COPY FROM STDIN` (256 MiB). Also works for `kvistdb` |

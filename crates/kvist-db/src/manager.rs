@@ -19,7 +19,7 @@ use kvist_core::{
 };
 use kvist_sql::{BranchDiff, DiffOptions, SqlError};
 use kvist_store::{CommitId, KvistStore, StoreConfig, StoreError, VacuumReport};
-use kvist_wire::{AuthMode, NotifyHub, PgWireServer, PinnedBranchResolver};
+use kvist_wire::{AuthMode, Drain, NotifyHub, PgWireServer, PinnedBranchResolver};
 use tokio::io::DuplexStream;
 use tokio::sync::watch;
 
@@ -41,12 +41,17 @@ pub struct BranchBackend {
 }
 
 impl BranchBackend {
-    /// Open a connection. Fails if the branch was stopped. Must be called on a Tokio runtime.
+    /// Open a connection for the server itself: a drain leaves it alone, because whatever needs it
+    /// has to finish. Fails if the branch was stopped. Must be called on a Tokio runtime.
     pub fn connect(&self) -> Result<DuplexStream> {
+        self.open(false)
+    }
+
+    fn open(&self, drains: bool) -> Result<DuplexStream> {
         if *self.shutdown.borrow() || self.shutdown.has_changed().is_err() {
             return Err(KvistError::Runtime("the branch is not running".into()));
         }
-        Ok(self.server.connect(self.shutdown.clone()))
+        Ok(self.server.connect(self.shutdown.clone(), drains))
     }
 }
 
@@ -128,6 +133,7 @@ pub struct KvistDbManager {
     telemetry: BranchTelemetryMap,
     /// Set on shutdown, so that a long backup stops instead of holding up the exit.
     closing: AtomicBool,
+    drain: Drain,
 }
 
 impl KvistDbManager {
@@ -148,6 +154,7 @@ impl KvistDbManager {
             auth_enabled: true,
             telemetry: BranchTelemetryMap::default(),
             closing: AtomicBool::new(false),
+            drain: Drain::default(),
         })
     }
 
@@ -370,6 +377,7 @@ impl KvistDbManager {
         let mut srv = PgWireServer::with_resolver(resolver)
             .with_notify_hub(&hub)
             .with_session_epoch(version_rx.clone())
+            .with_drain(self.drain.clone())
             .with_telemetry(self.telemetry.open(project_id, branch_id));
 
         if let Some(pw) = self.get_or_load_passwords(project_id)? {
@@ -592,7 +600,12 @@ impl KvistDbManager {
     pub fn connect_branch(&self, branch_id: &str) -> Result<DuplexStream> {
         self.backend(branch_id)
             .ok_or_else(|| KvistError::NotFound(format!("branch {branch_id} is not running")))?
-            .connect()
+            .open(true)
+    }
+
+    /// Ends the sessions of all branches when the server stops.
+    pub fn drain(&self) -> &Drain {
+        &self.drain
     }
 
     pub fn get_handle(&self, branch_id: &str) -> Option<ComputeHandle> {
@@ -1167,6 +1180,30 @@ impl KvistDbManager {
         self.closing.store(true, Ordering::Relaxed);
     }
 
+    /// Fails if this version can't open a store in `data_dir`, see
+    /// [`check_store`](crate::handoff::check_store).
+    pub fn check_stores(data_dir: &Path) -> Result<()> {
+        let projects = match std::fs::read_dir(data_dir.join("kvistdb")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            projects => projects?,
+        };
+        for project in projects {
+            let dir = project?.path();
+            crate::handoff::check_store(&dir)
+                .map_err(|e| KvistError::Storage(format!("cannot open {}: {e}", dir.display())))?;
+        }
+        Ok(())
+    }
+
+    /// Write everything to the data files, so that the next start has little to do.
+    pub fn checkpoint_all(&self) {
+        // Not with a lock on the map, which others need in the meantime.
+        let stores: Vec<_> = self.stores.iter().map(|e| e.value().clone()).collect();
+        for store in stores {
+            let _ = store.checkpoint();
+        }
+    }
+
     pub async fn shutdown_all(&self) {
         self.stop_long_work();
         let keys: Vec<String> = self.running.iter().map(|e| e.key().clone()).collect();
@@ -1175,9 +1212,7 @@ impl KvistDbManager {
                 let _ = l.shutdown_tx.send(true);
             }
         }
-        for entry in self.stores.iter() {
-            let _ = entry.value().checkpoint();
-        }
+        self.checkpoint_all();
         self.password_versions.clear();
         self.passwords.clear();
         self.notify_hubs.clear();

@@ -2236,6 +2236,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "clap",
  "dashmap",
  "flate2",
  "futures-util",

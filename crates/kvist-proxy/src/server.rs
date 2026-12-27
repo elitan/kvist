@@ -35,6 +35,16 @@ const STALLED: Duration = Duration::from_secs(5);
 /// How long a client may take to read the last answers of a session that has ended.
 const LAST_ANSWERS: Duration = Duration::from_secs(30);
 
+/// How long a client may take to say what it wants.
+const HANDSHAKE: Duration = Duration::from_secs(10);
+
+/// Instead of [`LINGER`] and [`HANDSHAKE`], once the server stops.
+const LINGER_AT_STOP: Duration = Duration::from_millis(100);
+pub(crate) const HANDSHAKE_AT_STOP: Duration = Duration::from_secs(1);
+
+/// How long sessions that were told to end may take for it.
+const GOODBYE: Duration = Duration::from_secs(2);
+
 /// How many clients above `max_connections` are told why they are turned away, at the same time.
 /// All others are just disconnected.
 const MAX_REJECTIONS: usize = 64;
@@ -141,7 +151,7 @@ pub struct ProxyConfig {
     pub max_connections: usize,
     /// Maximum concurrent TCP connections allowed to a single branch.
     pub max_connections_per_branch: usize,
-    /// Grace period on shutdown to let active queries drain before returning.
+    /// On shutdown, how long transactions and running queries may take to finish.
     pub drain_timeout: Duration,
     /// When true (default), unknown branch routes run a dummy SCRAM-SHA-256 handshake and reject
     /// with SQLSTATE `28P01` so clients cannot enumerate existing branches.
@@ -181,6 +191,10 @@ pub trait BranchLifecycleController: Send + Sync {
     async fn wake_branch(&self, branch_id: &str) -> Result<WakeOutcome>;
     async fn freeze_branch(&self, branch_id: &str) -> Result<()>;
     async fn stop_branch(&self, branch_id: &str) -> Result<()>;
+    /// The server stops: end every session of a client as soon as it is idle.
+    fn start_drain(&self) {}
+    /// End the sessions that are left.
+    fn end_sessions(&self) {}
 }
 
 struct SharedProxyRuntime {
@@ -196,6 +210,41 @@ struct SharedProxyRuntime {
     require_branch_auth: bool,
     in_flight: AtomicUsize,
     drain_notify: Notify,
+    stopping: CancellationToken,
+}
+
+impl SharedProxyRuntime {
+    async fn no_connections(&self) {
+        loop {
+            // Listen before looking, or the last connection can end in between.
+            let mut ended = std::pin::pin!(self.drain_notify.notified());
+            ended.as_mut().enable();
+            if self.in_flight.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            ended.await;
+        }
+    }
+
+    /// Part of a handshake, which the client has to finish in time.
+    async fn in_time<T>(&self, step: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            done = step => Some(done),
+            () = time_up(HANDSHAKE, &self.stopping, HANDSHAKE_AT_STOP) => None,
+        }
+    }
+}
+
+/// Resolves after `limit`, or already `at_stop` after the server began to stop.
+pub(crate) async fn time_up(limit: Duration, stopping: &CancellationToken, at_stop: Duration) {
+    tokio::select! {
+        () = tokio::time::sleep(limit) => {}
+        () = async {
+            stopping.cancelled().await;
+            tokio::time::sleep(at_stop).await;
+        } => {}
+    }
 }
 
 /// Single-port PostgreSQL wire-protocol proxy server.
@@ -222,7 +271,7 @@ impl ProxyServer {
         &self.routes
     }
 
-    /// Bind the TCP listener and run accept + idle reaper loops until `shutdown` fires.
+    /// Bind the TCP listener and serve it, see [`Self::serve_listener`].
     pub async fn run(&self, shutdown: CancellationToken) -> Result<SocketAddr> {
         let listener = TcpListener::bind(self.config.bind_addr)
             .await
@@ -244,7 +293,8 @@ impl ProxyServer {
         Ok(local_addr)
     }
 
-    /// Serve an already-bound `TcpListener` (handy for tests binding to port 0).
+    /// Run accept + idle reaper loops until `shutdown` fires. Then close the listener, and return
+    /// once the sessions have finished, or shortly after the drain timeout.
     pub async fn serve_listener(
         &self,
         listener: TcpListener,
@@ -301,6 +351,7 @@ impl ProxyServer {
             require_branch_auth: self.config.require_branch_auth,
             in_flight: AtomicUsize::new(0),
             drain_notify: Notify::new(),
+            stopping: shutdown.clone(),
         });
         let rejections = Arc::new(Semaphore::new(MAX_REJECTIONS));
 
@@ -315,30 +366,7 @@ impl ProxyServer {
 
         loop {
             tokio::select! {
-                _ = shutdown.cancelled() => {
-                    let active = runtime.in_flight.load(Ordering::SeqCst);
-                    if active > 0 && !self.config.drain_timeout.is_zero() {
-                        tracing::info!(
-                            active,
-                            timeout_ms = self.config.drain_timeout.as_millis(),
-                            "kvist postgres wire proxy draining active connections"
-                        );
-                        let _ = tokio::time::timeout(self.config.drain_timeout, async {
-                            loop {
-                                // Listen before looking, or the last connection can end in between.
-                                let mut ended = std::pin::pin!(runtime.drain_notify.notified());
-                                ended.as_mut().enable();
-                                if runtime.in_flight.load(Ordering::SeqCst) == 0 {
-                                    break;
-                                }
-                                ended.await;
-                            }
-                        })
-                        .await;
-                    }
-                    tracing::info!("kvist postgres wire proxy stopped");
-                    return Ok(());
-                }
+                _ = shutdown.cancelled() => break,
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((mut stream, peer)) => {
@@ -379,6 +407,23 @@ impl ProxyServer {
                 }
             }
         }
+
+        // Another process may want the address.
+        drop(listener);
+        let limit = self.config.drain_timeout;
+        tracing::info!(
+            active = runtime.in_flight.load(Ordering::SeqCst),
+            timeout_ms = limit.as_millis(),
+            "kvist postgres wire proxy draining active connections"
+        );
+        self.controller.start_drain();
+        let drained = tokio::time::timeout(limit, runtime.no_connections()).await;
+        if drained.is_err() {
+            self.controller.end_sessions();
+            let _ = tokio::time::timeout(GOODBYE, runtime.no_connections()).await;
+        }
+        tracing::info!("kvist postgres wire proxy stopped");
+        Ok(())
     }
 }
 
@@ -457,9 +502,8 @@ async fn handle_client(mut client: TcpStream, runtime: Arc<SharedProxyRuntime>) 
     let peer = client.peer_addr().ok();
 
     // Step 1: negotiate optional TLS via PostgreSQL `SSLRequest`
-    let first = tokio::time::timeout(Duration::from_secs(10), read_handshake_step(&mut client))
-        .await
-        .map_err(|_| KvistError::Proxy("client startup handshake timed out".into()))??;
+    let late = || KvistError::Proxy("client startup handshake timed out".into());
+    let first = (runtime.in_time(read_handshake_step(&mut client)).await).ok_or_else(late)??;
 
     match first {
         HandshakeStep::Eof => Ok(()),
@@ -474,19 +518,15 @@ async fn handle_client(mut client: TcpStream, runtime: Arc<SharedProxyRuntime>) 
                     .write_all(b"S")
                     .await
                     .map_err(|e| KvistError::Proxy(format!("failed accepting SSL: {e}")))?;
-                let mut tls_stream =
-                    tokio::time::timeout(Duration::from_secs(10), acceptor.accept(client))
-                        .await
-                        .map_err(|_| KvistError::Proxy("TLS handshake timed out".into()))?
-                        .map_err(|e| KvistError::Proxy(format!("TLS handshake failed: {e}")))?;
+                let mut tls_stream = (runtime.in_time(acceptor.accept(client)).await)
+                    .ok_or_else(|| KvistError::Proxy("TLS handshake timed out".into()))?
+                    .map_err(|e| KvistError::Proxy(format!("TLS handshake failed: {e}")))?;
                 let sni = tls_stream.get_ref().1.server_name().map(ToOwned::to_owned);
 
-                let next = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    read_handshake_step(&mut tls_stream),
-                )
-                .await
-                .map_err(|_| KvistError::Proxy("post-TLS startup handshake timed out".into()))??;
+                let next = (runtime.in_time(read_handshake_step(&mut tls_stream)).await)
+                    .ok_or_else(|| {
+                        KvistError::Proxy("post-TLS startup handshake timed out".into())
+                    })??;
 
                 match next {
                     HandshakeStep::Eof => Ok(()),
@@ -503,12 +543,8 @@ async fn handle_client(mut client: TcpStream, runtime: Arc<SharedProxyRuntime>) 
                     .write_all(b"N")
                     .await
                     .map_err(|e| KvistError::Proxy(format!("failed declining SSL: {e}")))?;
-                let next =
-                    tokio::time::timeout(Duration::from_secs(10), read_handshake_step(&mut client))
-                        .await
-                        .map_err(|_| {
-                            KvistError::Proxy("client startup handshake timed out".into())
-                        })??;
+                let next = (runtime.in_time(read_handshake_step(&mut client)).await)
+                    .ok_or_else(late)??;
                 match next {
                     HandshakeStep::Eof => Ok(()),
                     HandshakeStep::Cancel(cancel) => forward_cancel_request(&runtime, cancel).await,
@@ -598,7 +634,8 @@ where
 
     let Some(route) = runtime.routes.resolve(route_token) else {
         if runtime.require_branch_auth {
-            let _ = reject_unknown_branch_scram(&mut client, &startup.user).await;
+            let _ =
+                reject_unknown_branch_scram(&mut client, &startup.user, &runtime.stopping).await;
             return Ok(());
         }
         let requested = route_token.unwrap_or("<default>");
@@ -670,7 +707,7 @@ where
         }
     });
 
-    relay(&mut wrapped_client, backend).await;
+    relay(&mut wrapped_client, backend, &runtime.stopping).await;
     Ok(())
 }
 
@@ -691,6 +728,7 @@ enum NoMoreRequests {
 pub(crate) async fn relay<C: AsyncRead + AsyncWrite + Unpin>(
     client: &mut C,
     backend: DuplexStream,
+    stopping: &CancellationToken,
 ) {
     let (mut from_client, mut to_client) = tokio::io::split(client);
     let (mut from_backend, mut to_backend) = tokio::io::split(backend);
@@ -759,11 +797,14 @@ pub(crate) async fn relay<C: AsyncRead + AsyncWrite + Unpin>(
     }
 
     // Closing a socket with unread data would throw away what the client did not read yet.
-    let _ = tokio::time::timeout(LINGER, async {
+    let hang_up = async {
         to_client.shutdown().await?;
         tokio::io::copy(&mut from_client, &mut tokio::io::sink()).await
-    })
-    .await;
+    };
+    tokio::select! {
+        _ = hang_up => {}
+        () = time_up(LINGER, stopping, LINGER_AT_STOP) => {}
+    }
 }
 
 /// Connect to a branch, waking it first if necessary.
@@ -1017,7 +1058,9 @@ mod tests {
     async fn a_client_that_never_reads_does_not_keep_a_session_that_ended() {
         let (client, mut proxy_side) = tokio::io::duplex(1_024);
         let (proxy_backend, mut backend) = tokio::io::duplex(64 * 1024);
-        let relayed = tokio::spawn(async move { relay(&mut proxy_side, proxy_backend).await });
+        let relayed = tokio::spawn(async move {
+            relay(&mut proxy_side, proxy_backend, &CancellationToken::new()).await
+        });
         // More than fits into the first buffer, so some of it stays in the second.
         backend.write_all(&[7; 50_000]).await.unwrap();
         drop(backend);
@@ -1030,7 +1073,9 @@ mod tests {
     async fn a_client_may_take_a_long_break_during_an_answer() {
         let (client, mut proxy_side) = tokio::io::duplex(1_024);
         let (proxy_backend, mut backend) = tokio::io::duplex(64 * 1024);
-        let relayed = tokio::spawn(async move { relay(&mut proxy_side, proxy_backend).await });
+        let relayed = tokio::spawn(async move {
+            relay(&mut proxy_side, proxy_backend, &CancellationToken::new()).await
+        });
         let (mut from_proxy, mut to_proxy) = tokio::io::split(client);
         to_proxy.write_all(b"query").await.unwrap();
         let session = tokio::spawn(async move {

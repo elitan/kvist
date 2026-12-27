@@ -92,6 +92,14 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
         self.realtime.invalidate_many(["branches", "system"]);
         Ok(())
     }
+
+    fn start_drain(&self) {
+        self.kvistdb.drain().start();
+    }
+
+    fn end_sessions(&self) {
+        self.kvistdb.drain().end_sessions();
+    }
 }
 
 impl ControlPlaneLifecycleController {
