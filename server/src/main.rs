@@ -1,3 +1,26 @@
+#[cfg(all(feature = "jemalloc", unix, not(target_env = "musl")))]
+mod allocator {
+    use core::ffi::c_char;
+
+    #[global_allocator]
+    static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+    #[repr(transparent)]
+    struct MallocConf(*const c_char);
+
+    // SAFETY: points to a `'static` immutable NUL-terminated C string literal.
+    unsafe impl Sync for MallocConf {}
+
+    // Prefixed symbol (`_rjem_malloc_conf`) used by `tikv-jemalloc-sys` when
+    // `unprefixed_malloc_on_supported_platforms` is disabled. `cache_oblivious`
+    // is disabled at compile time via the `disable_cache_oblivious` feature
+    // because jemalloc 5.3 rejects it as a runtime `malloc_conf` option.
+    #[allow(non_upper_case_globals)]
+    #[unsafe(export_name = "_rjem_malloc_conf")]
+    #[used]
+    static malloc_conf: MallocConf = MallocConf(c"dirty_decay_ms:5000,muzzy_decay_ms:0".as_ptr());
+}
+
 use std::time::Duration;
 
 use kvist_db::handoff::Inherited;

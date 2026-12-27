@@ -6,3 +6,7 @@
 # - SQLITE_DEFAULT_MEMSTATUS=0 drops a global mutex taken on every allocation.
 # The northstack crate's tests check that these flags are in effect.
 LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0"
+# Support 4 KiB, 16 KiB (Raspberry Pi 5, Asahi), and 64 KiB (RHEL, Oracle Cloud)
+# kernels in Linux ARM64 release binaries and Docker images; jemalloc aborts on
+# startup if the host page size exceeds its compile-time `lg_page`.
+AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"
