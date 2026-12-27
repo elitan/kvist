@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::Ordering::{self, Relaxed};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -1022,6 +1023,7 @@ async fn commit(session: &mut Session) -> SqlResult<&'static str> {
 /// connections and cancel requests are still served.
 async fn run_statement(
     session: &mut Session,
+    starts: &Starts,
     stmt: &Statement,
     params: &[Value],
     types: &[Option<DataType>],
@@ -1041,7 +1043,10 @@ async fn run_statement(
         | Statement::ReleaseSavepoint(_)
         | Statement::Set { .. }
         | Statement::Show { .. } => session.execute_typed(stmt, params, types),
-        _ => run_sync(|| session.execute_typed(stmt, params, types)),
+        _ => {
+            let run = |s: &mut Session| s.execute_typed(stmt, params, types);
+            starts.run(session, stmt, params, run).await
+        }
     }
 }
 
@@ -1231,6 +1236,7 @@ struct PreparedStmt {
     /// The columns it returned when it was prepared.
     cols: Vec<ColumnInfo>,
     describe: Option<DescribeCache>,
+    starts: Starts,
 }
 
 impl std::ops::Deref for PreparedStmt {
@@ -1265,6 +1271,7 @@ impl PreparedStmt {
             fast_plan,
             cols,
             describe,
+            starts: Starts::default(),
         }
     }
 
@@ -1728,6 +1735,52 @@ fn compile_pk_select(session: &Session, q: &Query) -> Option<PkSelectPlan> {
         proj_cols,
         col_infos,
     })
+}
+
+/// Whether to start reads on the thread of their connection. One that was too long for it has done some
+/// of its work twice, and the next ones are likely to be as long.
+#[derive(Default)]
+struct Starts {
+    /// How many to run elsewhere from the start.
+    skip: AtomicU32,
+}
+
+/// So that the work done twice is next to nothing on average.
+const SKIPPED_STARTS: u32 = 100;
+
+/// How many reads were run on the thread of their connection, and how many had to leave it. Only
+/// counted for tests.
+#[doc(hidden)]
+pub static SHORT_READS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+impl Starts {
+    /// Run `f`, which runs `stmt`: on this thread if that is likely to be short.
+    async fn run<R>(
+        &self,
+        session: &mut Session,
+        stmt: &Statement,
+        params: &[Value],
+        f: impl FnOnce(&mut Session) -> R,
+    ) -> R {
+        if !session.may_be_short(stmt, params) {
+            return run_sync(|| f(session));
+        }
+        let skip = self.skip.load(Relaxed);
+        if skip > 0 {
+            self.skip.store(skip - 1, Relaxed);
+            return run_sync(|| f(session));
+        }
+        // A client that sends lots of them at once must not keep the thread for itself.
+        tokio::task::consume_budget().await;
+        let (res, has_left) = session.start_here(|f| run_sync(f), f);
+        if has_left {
+            self.skip.store(SKIPPED_STARTS, Relaxed);
+        }
+        if cfg!(debug_assertions) {
+            SHORT_READS[usize::from(has_left)].fetch_add(1, Relaxed);
+        }
+        res
+    }
 }
 
 #[inline]
@@ -2610,6 +2663,8 @@ struct Connection {
     session: Session,
     listener: Listener,
     prepared: HashMap<String, Arc<PreparedStmt>>,
+    /// For all reads that are not prepared.
+    starts: Starts,
     /// The statement of the last Bind, which is likely that of the next one.
     last_stmt: Option<(String, Arc<PreparedStmt>)>,
     portals: HashMap<String, Portal>,
@@ -2715,6 +2770,7 @@ async fn handle_connection(
             subscription: None,
         },
         prepared: HashMap::new(),
+        starts: Starts::default(),
         last_stmt: None,
         portals: HashMap::new(),
         unnamed_portal: None,
@@ -3116,11 +3172,11 @@ impl Connection {
         }
         let (mut qr, rest) = match stmt {
             stmt if self.session.can_stream(stmt) => {
-                let session = &mut self.session;
-                run_sync(|| session.execute_in_parts(stmt, &[], Vec::new(), |_| Ok(())))?
+                let run = |s: &mut Session| s.execute_in_parts(stmt, &[], Vec::new(), |_| Ok(()));
+                (self.starts.run(&mut self.session, stmt, &[], run)).await?
             }
             _ => (
-                run_statement(&mut self.session, stmt, &[], &[]).await?,
+                run_statement(&mut self.session, &self.starts, stmt, &[], &[]).await?,
                 None,
             ),
         };
@@ -3469,20 +3525,25 @@ impl Connection {
             run_sync(|| run_encodable_write(&mut self.session, ps, &params, formats, told))?
         } else if self.session.can_stream(&ps.stmt) {
             let (params, types) = (portal.params(), ps.param_types.clone());
-            let (session, check) = (&mut self.session, |s: &Session| match told {
+            let check = |s: &Session| match told {
                 [] => Ok(()),
                 told => ps.check_columns(s, told),
-            });
+            };
+            let run = |s: &mut Session| s.execute_in_parts(&ps.stmt, &params, types, check);
+            let session = &mut self.session;
             let qr;
-            (qr, rest) = run_sync(|| session.execute_in_parts(&ps.stmt, &params, types, check))?;
+            (qr, rest) = ps.starts.run(session, &ps.stmt, &params, run).await?;
             qr
         } else if told.is_empty() {
             let params = portal.params();
-            run_statement(&mut self.session, &ps.stmt, &params, &ps.param_types).await?
+            let session = &mut self.session;
+            run_statement(session, &ps.starts, &ps.stmt, &params, &ps.param_types).await?
         } else {
             let (params, types) = (portal.params(), ps.param_types.clone());
-            let (session, check) = (&mut self.session, |s: &Session| ps.check_columns(s, told));
-            run_sync(|| session.execute_checked(&ps.stmt, &params, types, check))?
+            let check = |s: &Session| ps.check_columns(s, told);
+            let run = |s: &mut Session| s.execute_checked(&ps.stmt, &params, types, check);
+            let session = &mut self.session;
+            ps.starts.run(session, &ps.stmt, &params, run).await?
         };
         for notice in self.session.take_notices() {
             write_notice(&mut self.link.out, &notice);
@@ -3827,6 +3888,7 @@ mod tests {
                 subscription: None,
             },
             prepared: HashMap::new(),
+            starts: Starts::default(),
             last_stmt: None,
             portals: HashMap::new(),
             unnamed_portal: None,

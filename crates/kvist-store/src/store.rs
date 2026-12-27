@@ -33,6 +33,7 @@ use crate::locks::{AdvisoryKey, LockKey, LockTable, RowLockFuture, RowLockGuard}
 use crate::memory;
 use crate::page::{PAGE_SIZE, Page, PageId, PageKind};
 use crate::reactive::{CommitEvent, ReactiveRegistry};
+use crate::short_read::{self, give_up_short_read, is_short_read};
 use crate::superblock::{FIRST_DATA_PAGE, Superblock};
 use crate::table_locks::{TableLockGuard, TableLockMode};
 use crate::wal::{KvOp, Wal, WalOp, WalReader};
@@ -2092,6 +2093,8 @@ impl ReadSnapshot {
             return Ok(vec![acc]);
         }
 
+        // The other threads would not know that they have to be fast.
+        give_up_short_read().map_err(Ok)?;
         let num_workers = max_workers.min(subtrees.len());
         let chunk_size = subtrees.len().div_ceil(num_workers);
         let io = &*self.shared.data_io;
@@ -2745,7 +2748,16 @@ impl KvistStore {
     /// Snapshot of the branch head plus the exact catalog version it corresponds to.
     pub fn read_branch_versioned(&self, branch: &str) -> Result<(ReadSnapshot, u64)> {
         // Writers bump the version while holding the DAG lock exclusively.
-        let dag = self.shared.dag.read();
+        let dag = match is_short_read() {
+            false => self.shared.dag.read(),
+            true => match self.shared.dag.try_read_for(short_read::MAX_WAIT) {
+                Some(dag) => dag,
+                None => {
+                    give_up_short_read()?;
+                    self.shared.dag.read()
+                }
+            },
+        };
         let b = dag.branch(branch)?;
         Ok((self.shared.pin(&dag, b.head)?, b.catalog.get()))
     }

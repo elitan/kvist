@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use kvist_store::{ReadSnapshot, SequenceState, WriteBatch, next_prefix};
+use kvist_store::{ReadSnapshot, SequenceState, WriteBatch, give_up_short_read, next_prefix};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -2107,6 +2107,8 @@ pub fn load_view_in_schema<V: KvView + ?Sized>(
     let Some(bytes) = view.kv_get(&key)? else {
         return Ok(None);
     };
+    // Nobody knows yet how much its query does.
+    give_up_short_read()?;
     #[cfg(test)]
     VIEW_LOADS.set(VIEW_LOADS.get() + 1);
     let vs: ViewSchema = from_json(&bytes)?;

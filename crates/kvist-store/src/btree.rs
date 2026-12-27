@@ -12,6 +12,7 @@ use crate::page::{
     HEADER_SIZE, Hash128, Hasher128, LeafValueOwned, LeafValueRef, MAX_INLINE_VAL_LEN, MAX_KEY_LEN,
     PAGE_SIZE, Page, PageId, PageKind, mix64,
 };
+use crate::short_read;
 
 /// Structural diff entry between two CoW B+Tree roots.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -403,8 +404,9 @@ impl<'a> PageChain<'a> {
         if self.count.is_power_of_two() {
             self.seen = pid;
         }
-        let page = self.cache.get_with_hint(self.io, pid, self.hit)?;
         let len = self.left.min(Page::OVERFLOW_CAPACITY);
+        short_read::spend(len)?;
+        let page = self.cache.get_with_hint(self.io, pid, self.hit)?;
         let is_last = len == self.left;
         if page.kind() != self.kind || page.payload_len() != len || (page.extra() == 0) != is_last {
             return Err(corrupt(pid, "does not belong into this chain of pages"));

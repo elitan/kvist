@@ -426,8 +426,7 @@ pub(crate) fn only_needs_row(expr: &Expr) -> bool {
 
 /// Is `expr` made only of parts whose value follows from the row alone, and always has the type that
 /// is known before it runs? Everything else is left out, also what is not known here.
-fn has_certain_type(expr: &Expr) -> bool {
-    use BinaryOp::*;
+pub(super) fn has_certain_type(expr: &Expr) -> bool {
     let all = |exprs: &[Expr]| exprs.iter().all(has_certain_type);
     match expr {
         Expr::Literal(_) | Expr::Param(_) | Expr::Identifier(_) | Expr::CompoundIdent(_) => true,
@@ -439,14 +438,7 @@ fn has_certain_type(expr: &Expr) -> bool {
         | Expr::Unary { expr, .. }
         | Expr::IsNull { expr, .. } => has_certain_type(expr),
         Expr::Binary { left, op, right } => {
-            let is_known = matches!(
-                op,
-                Add | Sub | Mul | Div | Mod | Concat | And | Or | Eq | Neq | Lt | Lte | Gt | Gte
-            ) || matches!(
-                op,
-                Like | ILike | JsonGet | JsonGetText | JsonPath | JsonPathText
-            );
-            is_known && has_certain_type(left) && has_certain_type(right)
+            is_known_operator(op) && has_certain_type(left) && has_certain_type(right)
         }
         Expr::Between {
             expr, low, high, ..
@@ -471,6 +463,17 @@ fn has_certain_type(expr: &Expr) -> bool {
         } => order_by.is_empty() && is_pure_function(name) && all(args),
         _ => false,
     }
+}
+
+pub(super) fn is_known_operator(op: &BinaryOp) -> bool {
+    use BinaryOp::*;
+    matches!(
+        op,
+        Add | Sub | Mul | Div | Mod | Concat | And | Or | Eq | Neq | Lt | Lte | Gt | Gte
+    ) || matches!(
+        op,
+        Like | ILike | JsonGet | JsonGetText | JsonPath | JsonPathText
+    )
 }
 
 /// Built-in functions that only look at their arguments, or at the time that is pinned for the
@@ -717,9 +720,6 @@ impl Session {
         let SetExpr::Select(sel) = &query.body else {
             return false;
         };
-        // These note everything that was read, up to the end of the statement.
-        let notes_reads = self.is_tracking_reads()
-            || (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
         // Subqueries, functions and views are not followed.
         let only_tables = query.with.is_empty()
             && match sel.joins.is_empty() {
@@ -740,7 +740,7 @@ impl Session {
         let is_fixed = |e: &Option<Expr>| {
             (e.as_ref()).is_none_or(|e| matches!(e, Expr::Literal(_) | Expr::Param(_)))
         };
-        !notes_reads
+        !self.notes_reads()
             && only_tables
             && !needs_all
             // FOR UPDATE locks all rows before it returns.
@@ -751,6 +751,13 @@ impl Session {
             && query.order_by.iter().all(|ob| is_plain_key(&ob.expr))
             && is_fixed(&query.limit)
             && is_fixed(&query.offset)
+    }
+
+    /// Does the transaction, or a live query, note everything that was read, up to the end of the
+    /// statement?
+    pub(super) fn notes_reads(&self) -> bool {
+        self.is_tracking_reads()
+            || (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable)
     }
 
     /// `execute_checked` for a statement that [`Self::can_stream`] allows. A large result only has

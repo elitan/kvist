@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use kvist_store::{AdvisoryKey, KvistStore, StoreError, TableLockMode};
+use kvist_store::{
+    AdvisoryKey, KvistStore, StoreError, TableLockMode, give_up_short_read, short_read,
+};
 
 use crate::commit::{Guard, LockSet};
 use crate::error::{SqlError, SqlResult};
@@ -125,6 +127,28 @@ pub(crate) fn with_budget<T>(
     f()
 }
 
+/// Run `f`, but give up after `steps` calls of [`Interrupt::tick`], or if it needs anything that is
+/// not in memory. See [`short_read`].
+pub(crate) fn within_steps<T>(steps: usize, f: impl FnOnce() -> T) -> Option<T> {
+    struct Restore(Option<u64>, usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BUDGET.set(self.0);
+            WORK.set(self.1);
+        }
+    }
+    let _restore = Restore(BUDGET.get(), WORK.get());
+    allow_steps(steps);
+    short_read(f)
+}
+
+/// From now on, inside of [`within_steps`].
+pub(crate) fn allow_steps(steps: usize) {
+    let per_look = WORK_PER_CHECK / WORK_PER_ROW;
+    BUDGET.set(Some((steps / per_look) as u64));
+    WORK.set(WORK_PER_CHECK - (steps % per_look + 1) * WORK_PER_ROW);
+}
+
 /// Does [`with_budget`] limit the scans on several cores that this thread starts?
 #[inline]
 pub(crate) fn limits_scans() -> bool {
@@ -155,7 +179,10 @@ fn spend_budget() -> SqlResult<()> {
     };
     BUDGET.set(Some(left.saturating_sub(1)));
     match left {
-        0 => Err(too_long()),
+        0 => {
+            give_up_short_read()?;
+            Err(too_long())
+        }
         _ => Ok(()),
     }
 }

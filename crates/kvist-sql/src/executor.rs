@@ -10,7 +10,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use kvist_store::btree::sample_positions;
 use kvist_store::{
     AdvisoryKey, CatalogVersion, CommitId, DiffEntry, KeyRange, KvOp, KvistStore, ReadSet,
-    ReadSnapshot, Shorten, StoreError, ValueReader, WalSyncFuture, WriteBatch, next_prefix,
+    ReadSnapshot, Shorten, StoreError, ValueReader, WalSyncFuture, WriteBatch, give_up_short_read,
+    next_prefix,
 };
 
 use crate::ast::*;
@@ -26,7 +27,7 @@ use crate::error::{ErrorFields, SqlError, SqlResult, describe_key};
 use crate::eval::{OuterRow, RowEnv, WasRead, count_volatile_call, eval_expr, pin_now_us};
 use crate::foreign_keys::{ParentChange, check_references};
 use crate::interrupt::{
-    ClientWait, Interrupt, Locker, limits_scans, parse_duration_ms, spend_scan,
+    ClientWait, Interrupt, Locker, limits_scans, parse_duration_ms, spend_scan, within_steps,
 };
 use crate::interval::MICROS_PER_DAY;
 use crate::key_filter::{KeyFilter, KeyProbe};
@@ -116,6 +117,7 @@ mod savepoint_tests;
 mod select;
 mod sequences;
 mod settings;
+mod short;
 mod shown_types;
 mod sliding;
 mod srf;
@@ -171,6 +173,7 @@ pub(crate) use select::{
 use sequences::{UsedSequences, save_sequence, sequence_columns};
 pub(crate) use sequences::{for_each_sequence_name, is_sequence_function};
 use settings::Settings;
+pub use short::{LeaveThread, STEPS as SHORT_READ_STEPS};
 pub(crate) use srf::{builtin_srf_columns, is_builtin_srf};
 use stream::Offer;
 pub(crate) use stream::only_needs_row;
@@ -1338,6 +1341,10 @@ pub struct Session {
     /// Position of the row that `insert_rows` is at, for errors of `COPY`.
     inserting: Cell<Option<usize>>,
     interrupt: Arc<Interrupt>,
+    /// The next statement starts on this thread, and moves with this if it takes longer.
+    leave_thread: Option<LeaveThread>,
+    /// It did so.
+    left_thread: bool,
     /// The transition tables of the running trigger, which its queries see like those in `WITH`.
     transitions: RefCell<Arc<CteMap>>,
     /// How many triggers are running, each because of the one before.
@@ -1362,6 +1369,14 @@ struct PendingLocks {
     guards: LockSet,
     /// Snapshot the rows were read from, and their keys.
     rows: Option<(Arc<ReadSnapshot>, BTreeSet<Vec<u8>>)>,
+}
+
+/// What to go back to when a statement runs again.
+struct BeforeStatement {
+    /// Number of write sets of the transaction.
+    staged: usize,
+    constraints: Option<ConstraintSnapshot>,
+    notices: usize,
 }
 
 /// Retries of a statement that keeps losing races before it fails with SQLSTATE `40001`.
@@ -1556,6 +1571,8 @@ impl Session {
             used_sequences: RefCell::default(),
             inserting: Cell::default(),
             interrupt: Arc::default(),
+            leave_thread: None,
+            left_thread: false,
             transitions: RefCell::default(),
             trigger_depth: Cell::new(0),
             functions_cache: RefCell::default(),
@@ -2014,16 +2031,68 @@ impl Session {
             modes: tx.constraint_modes.clone(),
             deferred: tx.deferred_unique.clone(),
         });
-        let mut attempt = 0;
         self.read_all_columns.set(false);
         self.function_may_write.set(false);
         self.stack_start.set(functions::stack_position());
-        let notices = self.notice_count();
-        let res = loop {
-            attempt += 1;
-            if attempt > 1 {
-                self.undo_statement(staged, saved_constraints.as_ref());
-                self.forget_notices(notices);
+        let before = BeforeStatement {
+            staged,
+            constraints: saved_constraints,
+            notices: self.notice_count(),
+        };
+        let mut attempt = 0;
+        let here = self.leave_thread.take().map(|leave| {
+            let steps = short::max_steps();
+            let res = within_steps(steps, || self.try_statement(&mut attempt, &before, &mut f));
+            res.ok_or(leave)
+        });
+        let res = match here {
+            Some(Ok(res)) => res,
+            None => self.try_statement(&mut attempt, &before, &mut f),
+            Some(Err(leave)) => {
+                self.left_thread = true;
+                let mut res = None;
+                leave(&mut || res = Some(self.try_statement(&mut attempt, &before, &mut f)));
+                res.unwrap_or_else(|| Err(SqlError::internal("a statement did not run")))
+            }
+        };
+        self.interrupt.finish();
+        self.subqueries.get_mut().clear();
+        self.function_budget.take();
+        let done = std::mem::take(self.statement.get_mut());
+        if let Some(sp) = self.tx.as_mut().and_then(|tx| tx.savepoints.last_mut()) {
+            // Also after an error: an aborted transaction keeps what the statement wrote so far.
+            sp.undo.record(done.replaced);
+        }
+        self.statement_locks.clear();
+        self.earlier_locks.get_mut().clear();
+        if self.tx.is_none() {
+            // Without a transaction block, the statement is the transaction.
+            self.store.advisory_unlock_xact(self.lock_owner, &[]);
+        }
+        if res.is_err() {
+            self.fail_transaction();
+        }
+        if self.tx.is_none() && self.has_unsaved_sequences() {
+            let saved = self.save_unsaved_sequences(res.is_ok());
+            if res.is_ok() {
+                saved?;
+            }
+        }
+        res
+    }
+
+    /// The part of `run_statement` that can run again: until it works, or fails for good.
+    fn try_statement<T>(
+        &mut self,
+        attempt: &mut usize,
+        before: &BeforeStatement,
+        f: &mut impl FnMut(&mut Self) -> SqlResult<T>,
+    ) -> SqlResult<T> {
+        loop {
+            *attempt += 1;
+            if *attempt > 1 {
+                self.undo_statement(before.staged, before.constraints.as_ref());
+                self.forget_notices(before.notices);
             }
             self.function_budget.take();
             self.fork.take();
@@ -2052,35 +2121,14 @@ impl Session {
             }
             let own = self.is_branch_current();
             // On another branch, trying again cannot help, neither here nor in the client.
-            if res.is_ok() || !self.retry.get() || attempt >= MAX_ATTEMPTS || !own {
+            if res.is_ok() || !self.retry.get() || *attempt >= MAX_ATTEMPTS || !own {
                 break self.on_own_branch(res);
             }
-            std::thread::yield_now();
-        };
-        self.interrupt.finish();
-        self.subqueries.get_mut().clear();
-        self.function_budget.take();
-        let done = std::mem::take(self.statement.get_mut());
-        if let Some(sp) = self.tx.as_mut().and_then(|tx| tx.savepoints.last_mut()) {
-            // Also after an error: an aborted transaction keeps what the statement wrote so far.
-            sp.undo.record(done.replaced);
-        }
-        self.statement_locks.clear();
-        self.earlier_locks.get_mut().clear();
-        if self.tx.is_none() {
-            // Without a transaction block, the statement is the transaction.
-            self.store.advisory_unlock_xact(self.lock_owner, &[]);
-        }
-        if res.is_err() {
-            self.fail_transaction();
-        }
-        if self.tx.is_none() && self.has_unsaved_sequences() {
-            let saved = self.save_unsaved_sequences(res.is_ok());
-            if res.is_ok() {
-                saved?;
+            if let Err(e) = give_up_short_read() {
+                break Err(e.into());
             }
+            std::thread::yield_now();
         }
-        res
     }
 
     /// Tests fail here, so that no such bug stays unnoticed because the statement works anyway.
@@ -7971,6 +8019,7 @@ impl Session {
                 }
 
                 let Some(Named::Table(tbl)) = relation else {
+                    give_up_short_read()?;
                     let Some(seq) = self.lookup_sequence(schema.as_deref(), name)? else {
                         return Err(SqlError::undefined_table(name));
                     };
@@ -8039,6 +8088,7 @@ impl Session {
         Vec<Vec<Value>>,
     )> {
         let mode = self.scan_mode.take();
+        short::before_scan(tbl.columns.len());
         let mut names = column_bindings(tbl, qual);
         let mut types = column_types(tbl);
         let where_clause = match where_clause {

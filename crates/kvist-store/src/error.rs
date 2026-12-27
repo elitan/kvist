@@ -16,6 +16,10 @@ pub enum StoreError {
     #[error("corrupt WAL at offset {offset}: {reason}")]
     CorruptWal { offset: u64, reason: String },
 
+    /// See [`crate::short_read`]. Never reaches a client.
+    #[error("this read takes too long for the thread it runs on")]
+    NotShort,
+
     #[error("branch not found: {0}")]
     BranchNotFound(String),
 

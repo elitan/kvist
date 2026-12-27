@@ -3353,6 +3353,8 @@ impl Session {
             used_sequences: RefCell::default(),
             inserting: Cell::default(),
             interrupt: Arc::clone(&self.interrupt),
+            leave_thread: None,
+            left_thread: false,
             transitions: RefCell::default(),
             trigger_depth: self.trigger_depth.clone(),
             functions_cache: self.functions_cache.clone(),

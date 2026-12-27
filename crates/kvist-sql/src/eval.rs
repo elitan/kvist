@@ -2857,6 +2857,8 @@ pub fn sql_like(text: &str, pattern: &str, case_insensitive: bool) -> SqlResult<
         }
     };
     let (t, p) = (chars(text), chars(pattern));
+    // What it takes at worst, if the pattern almost fits everywhere.
+    count_work(t.len().saturating_mul(p.len()) / 2)?;
     let (mut ti, mut pi) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;

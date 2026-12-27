@@ -10,6 +10,7 @@ use crate::error::Result;
 use crate::io::StorageIo;
 use crate::memory;
 use crate::page::{Hash128, PAGE_SIZE, Page, PageId, PageKind};
+use crate::short_read::give_up_short_read;
 
 const NUM_SHARDS: usize = 64;
 const TLS_SLOTS: usize = 64;
@@ -762,8 +763,8 @@ impl PageCache {
         }
 
         // Cache miss: read from StorageIo outside any lock!
-        self.misses.fetch_add(1, Ordering::Relaxed);
         let page = Self::read(io, page_id)?;
+        self.misses.fetch_add(1, Ordering::Relaxed);
 
         let mut shard = shard_lock.write();
         if let Some(existing) = shard.pages.get(&page_id) {
@@ -780,6 +781,7 @@ impl PageCache {
     }
 
     fn read(io: &dyn StorageIo, page_id: PageId) -> Result<Arc<Page>> {
+        give_up_short_read()?;
         let mut buf = [0u8; PAGE_SIZE];
         let offset = page_id * PAGE_SIZE as u64;
         let n = io.read_at(offset, &mut buf)?;
