@@ -354,6 +354,45 @@ fn a_scan_stays_if_it_is_better() {
     assert!(plan.contains("KeyLookup"), "{plan}");
 }
 
+/// Reading a few rows takes less time than a plan for each side. A prepared statement notices when the
+/// table has grown.
+#[test]
+fn a_small_table_is_read_until_it_grows() {
+    let prepared =
+        parse_one("SELECT id, k FROM small WHERE id = $1 OR k = $2 ORDER BY id").unwrap();
+    let plain = "SELECT id, k FROM small WHERE id = 5 OR k = 7 ORDER BY id";
+    for wide in [0, 60] {
+        let st = store();
+        let mut s = sess(&st);
+        run(
+            &mut s,
+            "CREATE TABLE small (id INT PRIMARY KEY, k INT, pad TEXT); CREATE INDEX ON small (k)",
+        );
+        for (from, to, plan) in [(1, 40, "SeqScan"), (41, 60, "AnyOf")] {
+            run(
+                &mut s,
+                &format!(
+                    "INSERT INTO small SELECT g, g, repeat(md5(g::text), {wide})
+                     FROM generate_series({from}, {to}) g"
+                ),
+            );
+            let found = explain(&mut s, plain);
+            assert!(found.contains(plan), "{to} rows, {wide}: {found}");
+            assert_eq!(q(&mut s, plain), "5|5;7|7");
+            run(&mut s, "BEGIN; SET LOCAL kvist.track_reads = on");
+            let params = [Value::Int64(5), Value::Int64(7)];
+            let rows = s.execute_stmt(&prepared, &params).unwrap().rows;
+            let ids: Vec<String> = rows.iter().map(|r| r[0].to_pg_text()).collect();
+            assert_eq!(ids, ["5", "7"]);
+            let summary = q(&mut s, "SELECT kvist_register_read_set('small')");
+            let summary: RegisterSummary = serde_json::from_str(&summary).unwrap();
+            let scans = summary.full_table_scans.len();
+            assert_eq!(scans, usize::from(plan == "SeqScan"), "{to} rows, {wide}");
+            run(&mut s, "ROLLBACK");
+        }
+    }
+}
+
 /// Each side counts, also one that has found nothing.
 #[test]
 fn others_notice_what_each_side_has_read() {

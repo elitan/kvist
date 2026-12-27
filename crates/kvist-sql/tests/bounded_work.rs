@@ -1403,7 +1403,8 @@ fn a_live_query_that_time_or_a_setting_empties_reads_the_table() {
     let mut s = sess(&store());
     run(
         &mut s,
-        "CREATE TABLE few (id INT PRIMARY KEY); INSERT INTO few VALUES (1), (2); SET app.shown = 'no'",
+        "CREATE TABLE few (id INT PRIMARY KEY); INSERT INTO few SELECT generate_series(1, 200);
+         SET app.shown = 'no'",
     );
     for condition in [
         "now() > '2100-01-01'",

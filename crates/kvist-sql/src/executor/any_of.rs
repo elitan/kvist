@@ -8,6 +8,8 @@ use crate::planner::plan_one_way;
 
 /// A scan has to read this many rows for each lookup. As many lookups take about a quarter of its time.
 const SCANNED_ROWS_PER_SIDE_LOOKUP: u64 = 16;
+/// A scan of fewer rows takes less time than a plan for each side.
+const FEW_ROWS: u64 = 50;
 /// All rows that the sides find are in memory together.
 const MAX_COST: u64 = 100_000;
 /// Planning takes time for each side, even if the last one shows that it was for nothing.
@@ -82,6 +84,9 @@ pub(crate) fn find_any_of(
         let Ok(cost) = cost_of(planning, schema, other, count_all) else {
             return planning.interrupt.check().map(|()| None);
         };
+        if is_scan && cost <= FEW_ROWS / SCANNED_ROWS_PER_LOOKUP {
+            return Ok(None);
+        }
         let mut max_cost = match is_scan {
             true => cost / (SCANNED_ROWS_PER_SIDE_LOOKUP / SCANNED_ROWS_PER_LOOKUP),
             // These are estimates, so not for a small difference.
@@ -325,7 +330,11 @@ impl Found<'_> {
                 Ok(self.add_entries(entries, width)? && self.add_entries(odd, width)?)
             }
             ScanPlan::IndexRangeScan {
-                index, eq, low, high, ..
+                index,
+                eq,
+                low,
+                high,
+                ..
             } => {
                 let (start, end) = index_range(schema, index.as_ref(), eq, low, high, env)?;
                 let Some(prefix) = equal_prefix(schema, index.as_ref(), eq, env)? else {
@@ -487,7 +496,7 @@ mod tests {
         let s = session(
             "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, c INT);
              CREATE INDEX t_a ON t (a); CREATE INDEX t_b ON t (b); CREATE INDEX t_ca ON t (c, a);
-             INSERT INTO t SELECT g, g % 100, g % 101, g % 4 FROM generate_series(1, 10000) g",
+             INSERT INTO t SELECT g, g % 100, g % 101, g % 10 FROM generate_series(1, 10000) g",
         );
         for condition in [
             "a = 5 OR b = 7",
@@ -502,7 +511,7 @@ mod tests {
             assert_eq!(read(&s, condition, |any| any.max_cost = 20), (10_000, true));
         }
         // An index was the other plan.
-        let (condition, other) = ("c = 1 AND (id < 9 OR b = 7)", 2_500);
+        let (condition, other) = ("c = 1 AND (id < 9 OR b = 7)", 1_000);
         let (rows, all) = read(&s, condition, |_| {});
         assert!(rows < 150 && !all, "{condition}: {rows} rows");
         assert_eq!(read(&s, condition, |any| any.max_cost = 5), (other, false));
