@@ -271,6 +271,9 @@ fn the_rows_are_the_same_as_at_once() {
         "WHERE id IN (SELECT v FROM texts)",
         "WHERE EXISTS (SELECT 1 FROM texts x WHERE x.v = t.n)",
         "WHERE n > (SELECT min(v) FROM texts)",
+        "WHERE n * 2 > (SELECT avg(v) FROM texts)",
+        "WHERE k <> (SELECT 1 / 0)",
+        "WHERE id > (SELECT id FROM texts WHERE part = t.id)",
         "WHERE CASE WHEN n IN (SELECT v FROM texts WHERE part > 60) THEN true ELSE id > 2 END",
     ];
     let orders = [
@@ -932,6 +935,18 @@ fn which_statements_run_in_parts() {
             "SELECT CASE WHEN n > 5 THEN 'a' WHEN n > 2 THEN NULL ELSE coalesce(NULL, 'b') END, v FROM t",
             true,
         ),
+        // Of the subquery, only the value is left.
+        ("SELECT * FROM t WHERE n > (SELECT 5)", true),
+        (
+            "SELECT * FROM t WHERE n >= (SELECT 5) ORDER BY id DESC",
+            true,
+        ),
+        ("SELECT * FROM t WHERE n = (SELECT 5)", false),
+        ("SELECT * FROM t WHERE n % 2 = (SELECT 1 / 0)", false),
+        (
+            "SELECT * FROM t WHERE n > (SELECT x.n - 1 FROM t x WHERE x.id = t.id)",
+            false,
+        ),
         // Numbers have no time to round down to.
         ("SELECT date_trunc('day', n), v FROM t", false),
         ("SELECT * FROM t LIMIT 5", false),
@@ -946,6 +961,51 @@ fn which_statements_run_in_parts() {
     ] {
         let stmt = parse_one(sql).unwrap();
         assert_eq!(in_parts(&mut s, &stmt, &[]).1, want, "{sql}");
+    }
+}
+
+/// A subquery in `WHERE` reads the same version of the table as all parts.
+#[test]
+fn a_subquery_has_the_snapshot_of_the_rows() {
+    let _alone = alone(1);
+    let st = store();
+    let (mut s, mut other) = (sess(&st), sess(&st));
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT); CREATE INDEX t_n ON t (n);
+         INSERT INTO t SELECT i, i FROM generate_series(1, 50) i",
+    );
+    for (i, sql) in ["SELECT id FROM t WHERE n >= (SELECT min(n) FROM t)"]
+        .into_iter()
+        .enumerate()
+    {
+        for begin in ["", "BEGIN", "BEGIN ISOLATION LEVEL REPEATABLE READ"] {
+            run(&mut s, begin);
+            let stmt = parse_one(sql).unwrap();
+            assert!(s.can_stream(&stmt), "{sql}");
+            let (first, rest) = s
+                .execute_in_parts(&stmt, &[], Vec::new(), |_| Ok(()))
+                .unwrap();
+            let (mut stream, running) = rest.expect(sql);
+            run(
+                &mut other,
+                "UPDATE t SET n = n + 100; DELETE FROM t WHERE id > 25",
+            );
+            let rest = all_rows(&s, &mut stream).unwrap();
+            assert_eq!(first.rows.len() + rest.len(), 50, "{i} {begin}");
+            drop(running);
+            run(
+                &mut other,
+                "DELETE FROM t; INSERT INTO t SELECT i, i FROM generate_series(1, 50) i",
+            );
+            if !begin.is_empty() {
+                // Its own changes count, for the subquery and for the rows.
+                run(&mut s, "ROLLBACK; BEGIN; UPDATE t SET n = -n WHERE id < 10");
+                let (result, _) = in_parts(&mut s, &stmt, &[]);
+                assert_eq!(result.unwrap().1.len(), 50, "{sql}");
+                run(&mut s, "ROLLBACK");
+            }
+        }
     }
 }
 
@@ -1274,6 +1334,7 @@ fn statements_that_cannot_run_in_parts() {
         "SELECT id, v::text FROM t WHERE abs(v) > 3 ORDER BY id LIMIT 10 OFFSET 5",
         "SELECT * FROM t WHERE v < extract(epoch FROM now())",
         "SELECT id AS x, v FROM t ORDER BY 1, t.v DESC, x",
+        "SELECT * FROM t WHERE v > (SELECT avg(v) FROM t) - 1 AND id > 5",
         "SELECT v * 2 + 1, lower(v::text) || 'x', CASE WHEN v IN (1, 2) THEN now() END FROM t",
         "SELECT * FROM t a JOIN t b ON a.id = b.id LEFT JOIN t c ON c.v = b.v",
         "SELECT a.id FROM t a, t b WHERE a.id = b.v ORDER BY a.id",
@@ -1322,6 +1383,11 @@ fn statements_that_cannot_run_in_parts() {
         "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM t)",
         "SELECT * FROM t WHERE CASE WHEN v = (SELECT 1) THEN true ELSE false END",
         "SELECT * FROM t WHERE v IN (SELECT 1)",
+        "SELECT * FROM t WHERE v = ANY (SELECT 1)",
+        "SELECT * FROM t WHERE v = (SELECT nextval('q'))",
+        "SELECT * FROM t WHERE v = (SELECT f(1))",
+        "SELECT * FROM t WHERE v = (SELECT id FROM t LIMIT 1 FOR UPDATE)",
+        "SELECT * FROM t WHERE v = (SELECT 1) AND random() > v",
         "SELECT DISTINCT v FROM t",
         "SELECT v FROM t GROUP BY v",
         "SELECT max(v) FROM t",

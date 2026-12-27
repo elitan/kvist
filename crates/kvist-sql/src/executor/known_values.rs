@@ -506,6 +506,13 @@ fn for_each_value(condition: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
     }
 }
 
+/// `condition` as it looks when the values of its subqueries are known.
+pub(super) fn as_if_known(condition: &Expr) -> Expr {
+    let mut condition = condition.clone();
+    for_each_value(&mut condition, &mut |e| *e = Expr::Literal(Value::Null));
+    condition
+}
+
 /// Does [`Session::fill_in`] have something to do?
 fn has_operand(condition: &Expr, target: Target<'_>) -> bool {
     let is_key = |e: &Expr| key_column(e, target).is_some();
