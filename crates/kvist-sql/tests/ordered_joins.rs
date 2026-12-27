@@ -325,7 +325,13 @@ const VIEW: &str =
 fn compare_views(s: &mut Session, rng: &mut Rng, queries: usize) -> usize {
     let mut early = 0;
     while early < queries * 4 {
-        let (join, filter, order) = random_parts(rng);
+        let (join, filter, mut order) = random_parts(rng);
+        // Many rows with the same values.
+        if rng.one_in(3) {
+            order = rng
+                .pick(&["o.org", "o.org DESC", "o.name", "o.f DESC"])
+                .into();
+        }
         if join.is_empty() || order.contains("u.") || filter.iter().any(|c| c.contains("SELECT")) {
             continue;
         }
@@ -335,6 +341,10 @@ fn compare_views(s: &mut Session, rng: &mut Rng, queries: usize) -> usize {
                 true => outside.push(c),
                 false => inside.push(c),
             }
+        }
+        // The first rows are too few, so all are joined.
+        if rng.one_in(3) {
+            outside.push(rng.pick(&["o.id % 23 = 0", "o.num = 12.5", "o.id > 470"]));
         }
         let of_view = |text: &str| text.replace("o.", "o_");
         let direct = format!(
@@ -376,7 +386,8 @@ fn compare_views(s: &mut Session, rng: &mut Rng, queries: usize) -> usize {
         }
         assert_eq!(found, direct, "{view}\n{sql}");
         for _ in 0..3 {
-            let (limit, offset) = (1 + rng.below(12), [0, rng.below(20)][rng.below(2)]);
+            let offsets = [0, rng.below(20), rng.below(all.len() + 1)];
+            let (limit, offset) = (1 + rng.below(12), offsets[rng.below(3)]);
             let sql = format!("{sql} LIMIT {limit} OFFSET {offset}");
             early += usize::from(stops_early(s, &sql));
             let from = offset.min(all.len());

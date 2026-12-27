@@ -6,7 +6,7 @@
 //! apply outside, so a copy may leave out any condition, but no row that meets all of them.
 //!
 //! `ORDER BY` and `LIMIT` on a view with joins are a case of their own ([`Session::merge_joins`]): the
-//! `SELECT` on the joined tables only runs if it can stop after their first rows.
+//! `SELECT` runs on the joined tables, and stops after their first rows if it can.
 //!
 //! A condition can now fail for a row that another one left out before. So if the changed query
 //! fails, the original one runs and has the last word. For that, neither may do more than read.
@@ -587,6 +587,8 @@ impl Session {
 
     /// Run a query again after a changed form of it has failed.
     pub(super) fn run_as_written<T>(&self, run: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
+        #[cfg(test)]
+        ordered_join::count_as_written();
         self.where_done.set(false);
         let before = self.as_written.replace(true);
         let res = run();
@@ -1179,18 +1181,20 @@ impl Session {
             None => (sel, order_by, 0),
         };
         let depth = self.view_depth.get();
+        let mut has_failed = false;
         if let Some(joined) = self.merge_joins(last, limit_hint, ctes)? {
-            let none = CteMap::new();
-            let ctes = if joined.views > 0 { &none } else { ctes };
             self.view_depth.set(depth + joined.views);
-            let (sel, order_by) = (&joined.sel, &joined.order_by);
-            let tried = self.first_rows_of_join(sel, params, ctes, order_by, limit_hint);
+            let done = self.exec_joined(&joined, params, ctes, limit_hint);
             self.view_depth.set(depth);
-            self.where_done.set(false);
-            match tried? {
-                Tried::Done(columns, rows) => return Ok(Some((columns, rows))),
-                // Rows that tie have to be in the same order on all pages.
-                Tried::Not { is_sorted } => in_order |= is_sorted,
+            match done {
+                Ok(None) => {}
+                Ok(found) => return Ok(found),
+                Err(e) => {
+                    self.if_original_may_work(e)?;
+                    // Rows that tie have to be in the same order on all pages.
+                    in_order = true;
+                    has_failed = true;
+                }
             }
         }
         // The joins may be further inside.
@@ -1204,6 +1208,9 @@ impl Session {
             self.keep_table_order.set(false);
             res
         };
+        if has_failed {
+            return self.run_as_written(|| run(sel, order_by)).map(Some);
+        }
         let (last, last_order, views) = last;
         self.view_depth.set(depth + views);
         let res = run(last, last_order);
@@ -1215,6 +1222,36 @@ impl Session {
             }
             res => res.map(Some),
         }
+    }
+
+    /// The result of a query from [`Self::merge_joins`]: by the first rows of its first table, or else
+    /// by all rows. `None` if `ORDER BY` does not start with a column of that table.
+    #[allow(clippy::type_complexity)]
+    #[inline(never)]
+    fn exec_joined(
+        &self,
+        joined: &Merged,
+        params: &[Value],
+        ctes: &CteMap,
+        limit: Option<usize>,
+    ) -> SqlResult<Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>> {
+        let none = CteMap::new();
+        let ctes = if joined.views > 0 { &none } else { ctes };
+        let (sel, order_by) = (&joined.sel, &joined.order_by);
+        let is_sorted = match self.first_rows_of_join(sel, params, ctes, order_by, limit)? {
+            Tried::Done(columns, rows) => return Ok(Some((columns, rows))),
+            Tried::Not { is_sorted } => is_sorted,
+        };
+        self.where_done.set(false);
+        if !is_sorted {
+            return Ok(None);
+        }
+        let first = FirstTable {
+            is_sorted,
+            rows: None,
+        };
+        self.exec_select(sel, params, ctes, order_by, limit, None, first)
+            .map(Some)
     }
 
     /// For `EXPLAIN`: the `SELECT` and the order that run in place of these.

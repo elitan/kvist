@@ -96,22 +96,28 @@ fn pages_fit_together() {
         &mut s,
         "CREATE TABLE days (id INT PRIMARY KEY, day INT, user_id INT);
          INSERT INTO days SELECT 2001 - i, i / 200, i % 300 FROM generate_series(1, 2000) i;
+         UPDATE days SET user_id = NULL WHERE id = 13;
          CREATE INDEX days_day ON days (day);
          CREATE VIEW days_list AS SELECT d.id, d.day, u.name FROM days d JOIN users u ON u.id = d.user_id;
          CREATE VIEW days_outer AS SELECT id AS i, day AS d, name FROM days_list WHERE id > 3",
     );
     for (sql, rows) in [
-        ("SELECT * FROM days_list ORDER BY day DESC", 2000),
-        ("SELECT * FROM days_list ORDER BY day", 2000),
-        ("SELECT * FROM days_outer ORDER BY d DESC", 1997),
+        ("SELECT * FROM days_list ORDER BY day DESC", 1999),
+        ("SELECT * FROM days_list ORDER BY day", 1999),
+        ("SELECT * FROM days_outer ORDER BY d DESC", 1996),
         // A page further back does not find enough and joins all.
         (
             "SELECT * FROM days_list WHERE name < 'user 2' ORDER BY day",
-            783,
+            782,
         ),
         (
             "SELECT * FROM days_list WHERE 10 / id >= 0 ORDER BY day DESC",
-            2000,
+            1999,
+        ),
+        // The day 13 has no user. Further back, the joins fail for it without the view.
+        (
+            "SELECT * FROM days_list WHERE 10 / (id - 13) < 9 ORDER BY day",
+            1998,
         ),
     ] {
         let all = q(&mut s, &format!("{sql} LIMIT 100000"));
