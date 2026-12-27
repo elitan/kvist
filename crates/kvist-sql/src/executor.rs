@@ -91,6 +91,7 @@ mod functions;
 mod joined_table;
 mod joins;
 mod known_keys;
+mod known_values;
 mod levels;
 #[cfg(test)]
 mod netting_tests;
@@ -139,6 +140,7 @@ use joins::{
     may_go_first,
 };
 use known_keys::OtherRows;
+use known_values::Target;
 pub(crate) use levels::for_each_column;
 use next_table::NextJoin;
 pub(crate) use ordered::plan_ordered_scan;
@@ -4966,29 +4968,50 @@ impl Session {
             let rows = Vec::new();
             return Ok(Targets { names, types, rows });
         }
-        // Only for index planning on this table alone: joined tables have columns whose types
-        // `condition_for_indexes` cannot see, so row evaluation must keep `where_clause`.
-        let scan_where = where_clause
-            .filter(|_| others.is_none() && !by_position)
-            .map(|condition| self.condition_for_indexes((schema, table), condition, params));
-
         let before = self.overlay_before();
         let mut base = self.base_view()?;
         if let (BaseSource::Tx(tx), Some(before)) = (&mut base.source, &before) {
             tx.overlay = before;
         }
+        let planning = Planning {
+            view: &base,
+            env: &RowEnv::empty(params, &self.branch),
+            interrupt: &self.interrupt,
+            max_lookup_cost: u64::MAX,
+            known_rows: &[],
+        };
+        let own_where = where_clause;
+        let known_where = match where_clause {
+            Some(wc) if others.is_none() && !by_position && !is_view(schema) => {
+                let target = Target {
+                    table: schema,
+                    alias,
+                    names: &names,
+                    types: &types,
+                };
+                self.with_known_values(&planning, target, wc, ctes, true)?
+            }
+            _ => None,
+        };
+        let where_clause = known_where.as_ref().or(own_where);
+        // Only for index planning on this table alone: joined tables have columns whose types
+        // `condition_for_indexes` cannot see, so row evaluation must keep `where_clause`.
+        let is_alone = others.is_none() && !by_position;
+        let for_indexes = |c| self.condition_for_indexes((schema, table), c, params);
+        let scan_where = where_clause.filter(|_| is_alone).map(for_indexes);
         let plan = match is_view(schema) {
             true => None,
             false => {
-                let planning = Planning {
-                    view: &base,
-                    env: &RowEnv::empty(params, &self.branch),
-                    interrupt: &self.interrupt,
-                    max_lookup_cost: u64::MAX,
-                    known_rows: &[],
+                let plan = |wc| plan_table_scan(&planning, schema, alias, wc, &[], None);
+                let found = plan(scan_where.as_deref())?;
+                let own = match &known_where {
+                    Some(_) => Some(plan(own_where.map(for_indexes).as_deref())?),
+                    None => None,
                 };
-                let wc = scan_where.as_deref();
-                Some(plan_table_scan(&planning, schema, alias, wc, &[], None)?)
+                Some(match own {
+                    Some(own) if !self.is_worth_values(&planning, schema, &found, &own)? => own,
+                    _ => found,
+                })
             }
         };
         let known_keys = match plan {
@@ -5029,6 +5052,10 @@ impl Session {
                 &mut false,
             )?,
         };
+        if known_where.is_some() {
+            // In the order of the table, as without the index.
+            candidates.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        }
         let mut conditions: Vec<Condition> = Vec::new();
         match where_clause {
             // Not with several tables: a compiled name is not checked for being ambiguous.
@@ -6028,6 +6055,8 @@ impl Session {
         sel: &'a SelectStmt,
         params: &[Value],
         ctes: &CteMap,
+        // Not for `EXPLAIN`, see `with_known_values`.
+        run: bool,
     ) -> SqlResult<Option<StreamingAgg<'a>>> {
         if !self.outer().is_empty()
             || self.read_all_columns.get()
@@ -6129,15 +6158,49 @@ impl Session {
             }
             None => None,
         };
-        let where_clause = (where_clause.as_deref())
-            .map(|c| self.condition_for_indexes((&schema, &qual), c, params));
-        let filter = where_clause.as_deref();
-        let source = self.plan_agg_source(&schema, alias.as_deref(), filter, params)?;
-        let ends = match group_by.is_empty() {
-            true => {
-                let table = (&*schema, alias.as_deref());
-                self.plan_ends(table, filter, &agg_exprs, source.as_ref())?
+        let view = self.base_view()?;
+        let planning = Planning {
+            view: &view,
+            env: &RowEnv::empty(params, &self.branch),
+            interrupt: &self.interrupt,
+            max_lookup_cost: u64::MAX,
+            known_rows: &[],
+        };
+        let own_where = where_clause.as_deref();
+        let known = match own_where {
+            Some(wc) if has_real_subquery(wc) => {
+                let target = Target {
+                    table: &schema,
+                    alias: alias.as_deref(),
+                    names: &col_bindings,
+                    types: &col_types,
+                };
+                self.with_known_values(&planning, target, wc, ctes, run)?
             }
+            _ => None,
+        };
+        let for_indexes = |c| self.condition_for_indexes((&schema, &qual), c, params);
+        let where_clause = known.as_ref().or(own_where).map(for_indexes);
+        let filter = where_clause.as_deref();
+        // The general path runs other subqueries.
+        if filter.is_some_and(has_real_subquery) {
+            return Ok(None);
+        }
+        let alias = alias.as_deref();
+        let mut source = self.plan_agg_source(&schema, alias, filter, params)?;
+        if let Some(own) = known.as_ref().and(own_where).map(for_indexes)
+            && let Some(AggSource::Scan(plan, _) | AggSource::Lookup(plan, _)) = &source
+        {
+            // The general path can use an index for the other conditions.
+            let own = plan_table_scan(&planning, &schema, alias, Some(&own), &[], None)?;
+            if !matches!(own, ScanPlan::SeqScan { .. })
+                && !self.is_worth_values(&planning, &schema, plan, &own)?
+            {
+                source = None;
+            }
+        }
+        let ends = match group_by.is_empty() {
+            true => self.plan_ends((&schema, alias), filter, &agg_exprs, source.as_ref())?,
             false => None,
         };
         if source.is_none() && ends.is_none() {
@@ -6739,7 +6802,7 @@ impl Session {
         // Fast path 0: Streaming Zero-Copy Single-Table Vectorized Aggregation (TPC-H Q1/Q6)!
         let outer = self.outer();
         if outer_aggs.is_empty()
-            && let Some(agg) = self.plan_streaming_agg(sel, params, ctes)?
+            && let Some(agg) = self.plan_streaming_agg(sel, params, ctes, true)?
             && let Some(res) = self.run_streaming_agg(&agg, params, ctes)?
         {
             return Ok(res);
@@ -7827,8 +7890,29 @@ impl Session {
             let condition = where_clause.as_deref();
             !self.limit_depends_on_time(condition, order_by, (tbl, alias), params)
         });
-        let where_clause =
-            (where_clause.as_deref()).map(|c| self.condition_for_indexes((tbl, qual), c, params));
+        let by_position = self.has_positional_ctid(tbl, qual);
+        let planning = Planning {
+            view,
+            env: &RowEnv::empty(params, &self.branch),
+            interrupt: &self.interrupt,
+            max_lookup_cost: u64::MAX,
+            known_rows,
+        };
+        let own_where = where_clause.as_deref();
+        let known_where = match own_where {
+            Some(wc) if !by_position => {
+                let target = Target {
+                    table: tbl,
+                    alias,
+                    names: &names,
+                    types: &types,
+                };
+                self.with_known_values(&planning, target, wc, ctes, true)?
+            }
+            _ => None,
+        };
+        let for_indexes = |c| self.condition_for_indexes((tbl, qual), c, params);
+        let where_clause = (known_where.as_ref().or(own_where)).map(for_indexes);
         let where_clause = where_clause.as_deref();
         // Bind outer-row column values (for correlated subqueries / LATERAL) into literals
         // so `plan_table_scan` can use PK/secondary indexes instead of O(N*M) SeqScans.
@@ -7847,7 +7931,6 @@ impl Session {
         let effective_where = bound_where.as_ref().or(where_clause);
         let mut columns = used.and_then(|u| u.columns_of(qual, tbl));
         let has_rowid = tbl.has_implicit_rowid();
-        let by_position = self.has_positional_ctid(tbl, qual);
         let filter = effective_where.filter(|_| used.is_some() && !by_position);
         if let Some(where_clause) = filter {
             let all = || Columns::new(tbl.id, vec![true; tbl.columns.len()]);
@@ -7868,19 +7951,23 @@ impl Session {
         let own_order_by = order_by;
         let order_by = bound_order_by.as_deref().unwrap_or(order_by);
         let limit = limit_hint.filter(|_| !by_position);
-        let planning = Planning {
-            view,
-            env: &RowEnv::empty(params, &self.branch),
-            interrupt: &self.interrupt,
-            max_lookup_cost: u64::MAX,
-            known_rows,
-        };
         let plan = |wc, order_by| plan_table_scan(&planning, tbl, alias, wc, order_by, limit);
         let (wc, order_by) = match by_position {
             true => (None, &[][..]),
             false => (effective_where, order_by),
         };
-        let base = plan(wc, order_by)?;
+        let mut base = plan(wc, order_by)?;
+        let mut planned_where = where_clause;
+        let own_where = (known_where.as_ref().and(own_where)).map(for_indexes);
+        if let Some(own) = own_where.as_deref() {
+            let bound = binds.then(|| bind(own));
+            let wc = Some(bound.as_ref().unwrap_or(own));
+            let own_base = plan_table_scan(&planning, tbl, alias, wc, order_by, limit)?;
+            if !self.is_worth_values(&planning, tbl, &base, &own_base)? {
+                // A walk that stops at the limit can still use the values.
+                (base, planned_where) = (own_base, Some(own));
+            }
+        }
         // If the plan alone tells which rows it reads, it can be compared.
         let bound_plan = (reads.are_news() && base.decides_rows()).then(|| format!("{base:?}"));
         let mut ordered = (!by_position)
@@ -8007,7 +8094,7 @@ impl Session {
                     self.count_read(view, tbl.id, (!was_full_scan).then_some(rows.len()))?;
                     // Outer values that only take part in WHERE are looked up when it runs. Here those
                     // count that may decide what to read from the index.
-                    let own = || plan(where_clause, own_order_by).map(|own| format!("{own:?}"));
+                    let own = || plan(planned_where, own_order_by).map(|own| format!("{own:?}"));
                     if was_full_scan || bound_plan.is_some_and(|b| own().is_ok_and(|own| own == b))
                     {
                         reads.not_used();
@@ -8018,7 +8105,8 @@ impl Session {
                 }
             }
         };
-        if mode != ScanMode::Any || ordered.is_some_and(|scan| scan.sorted) {
+        let is_sorted = ordered.is_some_and(|scan| scan.sorted);
+        if mode != ScanMode::Any || known_where.is_some() || is_sorted {
             // Rows that tie in `ORDER BY` stay in this order, whichever way they were found.
             scanned.sort_by(|(a, _), (b, _)| a.cmp(b));
         }
@@ -10102,6 +10190,7 @@ impl Session {
                     .into_iter()
                     .map(|t| (t.name.to_ascii_lowercase(), t))
                     .collect();
+                let has_known = Cell::new(false);
                 let tables = ExplainTables {
                     find: &|name| tables.get(&name.to_ascii_lowercase()).cloned(),
                     condition: &|table, name, condition| {
@@ -10111,11 +10200,31 @@ impl Session {
                             .resolve_condition(condition, "WHERE", &names, &types, &CteMap::new())
                             .ok();
                         let condition = resolved.as_deref().unwrap_or(condition);
+                        let known = self.with_view(|view| {
+                            let planning = Planning {
+                                view,
+                                env: &RowEnv::empty(params, &self.branch),
+                                interrupt: &self.interrupt,
+                                max_lookup_cost: u64::MAX,
+                                known_rows: &[],
+                            };
+                            let target = Target {
+                                table,
+                                alias: Some(name),
+                                names: &names,
+                                types: &types,
+                            };
+                            let ctes = CteMap::new();
+                            self.with_known_values(&planning, target, condition, &ctes, false)
+                        });
+                        let known = known.ok().flatten();
+                        has_known.set(has_known.get() || known.is_some());
+                        let condition = known.as_ref().unwrap_or(condition);
                         (self.condition_for_indexes((table, name), condition, params)).into_owned()
                     },
                     aggregate: &|sel| {
                         // Not if it would fail.
-                        let agg = self.plan_streaming_agg(sel, params, &CteMap::new());
+                        let agg = self.plan_streaming_agg(sel, params, &CteMap::new(), false);
                         Ok(
                             (agg.ok().flatten()).and_then(|agg| match (agg.ends, agg.source) {
                                 (Some(ends), _) => Some(ends.describe()),
@@ -10147,7 +10256,11 @@ impl Session {
                         max_lookup_cost: u64::MAX,
                         known_rows: &[],
                     };
-                    format_explain_query(q, &tables, &planning)
+                    let mut lines = format_explain_query(q, &tables, &planning)?;
+                    if has_known.get() {
+                        lines.push("Subquery (runs first, for a key or a bound)".into());
+                    }
+                    Ok(lines)
                 })?
             }
             other => vec![format!("Execute {:?}", std::mem::discriminant(other))],

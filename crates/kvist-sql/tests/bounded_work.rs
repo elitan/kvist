@@ -1213,7 +1213,6 @@ fn what_differs_between_rows_is_not_a_constant() {
         "floor(random() * 10)::int + 1",
         "nextval('q')",
         "next()",
-        "(SELECT 5)",
         "k + 1",
         "CASE WHEN true THEN 5 END",
         "length(gen_random_uuid()::text)",

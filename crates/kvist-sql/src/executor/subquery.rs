@@ -31,6 +31,8 @@ pub(super) struct Subquery {
     lists: [Option<Arc<InList>>; 2],
     /// `result` as the list of `(a, b) IN`.
     row_lists: RowLists,
+    /// Why it failed when it ran before a row needed it. The first one that does gets this.
+    early_error: Option<SqlError>,
     /// Only for the subquery of an `EXISTS`.
     exists: Exists,
     /// `EXISTS` runs this instead, which ends at the first row.
@@ -336,6 +338,7 @@ impl Session {
             kinds: None,
             lists: Default::default(),
             row_lists: Default::default(),
+            early_error: None,
             exists: Exists::default(),
             first_row: None,
         };
@@ -356,6 +359,11 @@ impl Session {
             (state, None) => state,
         };
         if state.ignores_row {
+            let mut subqueries = self.subqueries.borrow_mut();
+            if let Some(e) = (subqueries.get_mut(&sq.id)).and_then(|s| s.early_error.take()) {
+                return Err(e);
+            }
+            drop(subqueries);
             // Some fast scans only run without outer rows.
             let outer = self.outer_scope.take();
             let res = self.exec_query_with_ctes(sq, env.params, ctes);
@@ -438,18 +446,33 @@ impl Session {
         if known.is_some() || !state.ignores_row {
             return Ok(known);
         }
-        if !self.is_read_only_with_views(sq)? {
+        let has_failed = |s: &Subquery| s.early_error.is_some();
+        if self.subqueries.borrow().get(&sq.id).is_some_and(has_failed)
+            || !self.is_read_only_with_views(sq)?
+        {
             return Ok(None);
         }
-        match self.exec_subquery(sq, &RowEnv::empty(params, &self.branch), ctes) {
-            Ok(result) => Ok(Some(result)),
-            // The first row that needs it reports this.
-            Err(e) => self.if_retry_may_help(e).map(|()| None),
+        let e = match self.exec_subquery(sq, &RowEnv::empty(params, &self.branch), ctes) {
+            Ok(result) => return Ok(Some(result)),
+            Err(e) => e,
+        };
+        if matches!(e, SqlError::ColumnNotRead { .. } | SqlError::Store(_)) {
+            return Err(e);
         }
+        self.interrupt.check()?;
+        if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
+            entry.early_error = Some(e);
+        }
+        Ok(None)
+    }
+
+    /// The result of a subquery that has run, if it is the same for all rows.
+    pub(super) fn known_result(&self, sq: &Query) -> Option<Arc<QueryResult>> {
+        self.subqueries.borrow().get(&sq.id)?.result.clone()
     }
 
     /// [`Statement::is_read_only`] for a query and the views that it reads.
-    fn is_read_only_with_views(&self, query: &Query) -> SqlResult<bool> {
+    pub(super) fn is_read_only_with_views(&self, query: &Query) -> SqlResult<bool> {
         let mut seen = HashSet::new();
         let mut queries = vec![query.clone()];
         while let Some(query) = queries.pop() {
@@ -722,6 +745,7 @@ impl Session {
             if s.needs.as_ref().is_none_or(|n| n.ctes.contains(&name)) {
                 s.result = None;
                 s.items = None;
+                s.early_error = None;
                 s.kinds = None;
                 s.lists = Default::default();
                 s.row_lists = Default::default();
