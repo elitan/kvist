@@ -32,7 +32,7 @@ kvistdb branch reset main --from before
 
 The commands find the server through its data folder. They use `./kvistdb-data` if it exists, and `~/.kvist/data` otherwise. Pass `--data-dir` if yours is somewhere else.
 
-`diff` compares with `main`, or with another branch if you pass `--base`.
+`diff` compares with `main`, or with another branch if you pass `--base`. It shows each changed definition as a line diff, and counts the changed rows of each table. Rows that only follow a changed definition do not count, like those that `ADD COLUMN` gave a default. If that default is not the same for all rows, such as `now()`, the diff says that it did not compare the column. Of the changed rows it shows three per table, or as many as you ask for with `--samples`. Counting stops at two million rows of a table, and the diff says so.
 
 Branches don't merge back. To bring a schema change to `main`, run the same migration there, and check with `diff` that nothing else differs.
 
@@ -104,7 +104,7 @@ Add `--json` to `import` or any `branch` command to get JSON. Errors are printed
 | `create_branch` | Create a branch, also from the past (`at`) or with a time limit (`ttl`) |
 | `branch_info` | Show one branch and its connection string |
 | `query_sql` | Run SQL, with `read_only` if nothing may change. Returns 100 rows, or up to 1,000 with `max_rows` |
-| `schema_diff` | Show how the tables of two branches differ |
+| `branch_diff` | Show the definitions that a branch changed, and how many rows, with some `samples` |
 | `reset_branch` | Make a branch a fresh copy again |
 | `delete_branch` | Delete a branch |
 

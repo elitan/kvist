@@ -2387,6 +2387,222 @@ impl Diff<'_> {
     }
 }
 
+/// A key whose values differ between two trees. `None` where a tree does not have the key.
+pub struct Difference<'a> {
+    pub key: &'a [u8],
+    pub old: Option<DiffValue<'a>>,
+    pub new: Option<DiffValue<'a>>,
+}
+
+/// A value of a [`Difference`]. The pages of a large one are only read when asked for.
+pub struct DiffValue<'a> {
+    io: &'a dyn StorageIo,
+    cache: &'a PageCache,
+    value: LeafValueOwned,
+}
+
+impl DiffValue<'_> {
+    pub fn read(&self) -> Result<Vec<u8>> {
+        resolve_leaf_value_owned(self.io, self.cache, self.value.clone())
+    }
+
+    fn is_same(&self, other: &Self) -> Result<bool> {
+        Ok(match (&self.value, &other.value) {
+            (a, b) if a == b => true,
+            (
+                LeafValueOwned::Overflow { total_len: a, .. },
+                LeafValueOwned::Overflow { total_len: b, .. },
+            ) => a == b && self.read()? == other.read()?,
+            _ => self.read()? == other.read()?,
+        })
+    }
+}
+
+/// Call `found` for each key in `range` that differs, in order, until it returns `false`.
+///
+/// Skips what both trees share like [`btree_diff`], but only holds the way down to the current
+/// leaf of each tree instead of everything that differs.
+pub fn btree_for_each_difference<E: From<StoreError>>(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root_a: PageId,
+    root_b: PageId,
+    range: DiffRange<'_>,
+    mut found: impl FnMut(Difference<'_>) -> std::result::Result<bool, E>,
+) -> std::result::Result<(), E> {
+    let mut a = Unread::new(io, cache, range, root_a)?;
+    let mut b = Unread::new(io, cache, range, root_b)?;
+    let value = |value| DiffValue { io, cache, value };
+    loop {
+        // Which of the trees has the next key?
+        let order = match (a.entries.last(), b.entries.last()) {
+            (Some((ka, _)), Some((kb, _))) => ka.cmp(kb),
+            (Some((k, _)), None) => match b.subtrees.last() {
+                Some(next) if next.may_start_at(k) => {
+                    b.open_next()?;
+                    continue;
+                }
+                _ => Ordering::Less,
+            },
+            (None, Some((k, _))) => match a.subtrees.last() {
+                Some(next) if next.may_start_at(k) => {
+                    a.open_next()?;
+                    continue;
+                }
+                _ => Ordering::Greater,
+            },
+            (None, None) => {
+                match (a.subtrees.last(), b.subtrees.last()) {
+                    (None, None) => return Ok(()),
+                    (Some(_), None) => a.open_next()?,
+                    (None, Some(_)) => b.open_next()?,
+                    (Some(sa), Some(sb)) => {
+                        // Subtrees of the same height may be the same one. If not, the one that
+                        // starts first is opened, as the other one may still match what follows.
+                        let order = (sa.height.cmp(&sb.height).reverse())
+                            .then_with(|| sa.start.cmp(&sb.start));
+                        if sa.height == sb.height && same_subtree(io, cache, sa.pid, sb.pid)? {
+                            a.subtrees.pop();
+                            b.subtrees.pop();
+                            continue;
+                        }
+                        if order != Ordering::Greater {
+                            a.open_next()?;
+                        }
+                        if order != Ordering::Less {
+                            b.open_next()?;
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+        let old = (order != Ordering::Greater)
+            .then(|| a.entries.pop())
+            .flatten();
+        let new = (order != Ordering::Less).then(|| b.entries.pop()).flatten();
+        let (key, old, new) = match (old, new) {
+            (Some((key, old)), Some((_, new))) => (key, Some(value(old)), Some(value(new))),
+            (Some((key, old)), None) => (key, Some(value(old)), None),
+            (None, Some((key, new))) => (key, None, Some(value(new))),
+            (None, None) => return Ok(()),
+        };
+        if let (Some(old), Some(new)) = (&old, &new)
+            && old.is_same(new)?
+        {
+            continue;
+        }
+        let key = &key;
+        if !found(Difference { key, old, new })? {
+            return Ok(());
+        }
+    }
+}
+
+fn same_subtree(io: &dyn StorageIo, cache: &PageCache, a: PageId, b: PageId) -> Result<bool> {
+    if a == b {
+        return Ok(true);
+    }
+    let (a, b) = (cache.get(io, a)?, cache.get(io, b)?);
+    let hash = a.subtree_hash();
+    Ok(hash != Hash128(0, 0) && hash == b.subtree_hash() && a.kind() == b.kind())
+}
+
+struct Subtree {
+    pid: PageId,
+    /// 0 for a leaf.
+    height: usize,
+    /// All keys are at least this one. `None` if that is not known.
+    start: Option<Vec<u8>>,
+    depth: usize,
+}
+
+impl Subtree {
+    fn may_start_at(&self, key: &[u8]) -> bool {
+        self.start.as_deref().is_none_or(|start| start <= key)
+    }
+}
+
+/// The part of a tree that was not compared yet. The next one of each list is the last.
+struct Unread<'a> {
+    io: &'a dyn StorageIo,
+    cache: &'a PageCache,
+    range: DiffRange<'a>,
+    /// Of the current leaf. They come before the subtrees.
+    entries: Vec<(Vec<u8>, LeafValueOwned)>,
+    subtrees: Vec<Subtree>,
+    order: LeafOrder,
+}
+
+impl<'a> Unread<'a> {
+    fn new(
+        io: &'a dyn StorageIo,
+        cache: &'a PageCache,
+        range: DiffRange<'a>,
+        root: PageId,
+    ) -> Result<Self> {
+        let mut subtrees = Vec::new();
+        if root != 0 {
+            let mut height = 0;
+            let mut page = cache.get(io, root)?;
+            while page.kind() == PageKind::Internal {
+                let child = page.internal_child_at(0);
+                height += 1;
+                check_depth(child, height)?;
+                page = cache.get(io, child)?;
+            }
+            subtrees.push(Subtree {
+                pid: root,
+                height,
+                start: None,
+                depth: 0,
+            });
+        }
+        Ok(Self {
+            io,
+            cache,
+            range,
+            entries: Vec::new(),
+            subtrees,
+            order: LeafOrder::default(),
+        })
+    }
+
+    /// Replace the next subtree by its children, or by its entries if it is a leaf.
+    fn open_next(&mut self) -> Result<()> {
+        let Some(Subtree {
+            pid,
+            height,
+            start,
+            depth,
+        }) = self.subtrees.pop()
+        else {
+            return Ok(());
+        };
+        check_depth(pid, depth)?;
+        let page = self.cache.get(self.io, pid)?;
+        match page.kind() {
+            PageKind::Leaf => {
+                self.order.check(pid, &page)?;
+                self.entries = page.leaf_entries_owned();
+                self.entries.retain(|(k, _)| self.range.contains(k));
+                self.entries.reverse();
+            }
+            PageKind::Internal => {
+                let children = self.range.children(&page);
+                (self.subtrees).extend(children.into_iter().rev().map(|(lo, _, pid)| Subtree {
+                    pid,
+                    height: height.saturating_sub(1),
+                    start: lo.map(<[u8]>::to_vec).or_else(|| start.clone()),
+                    depth: depth + 1,
+                }));
+            }
+            other => return Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
+        }
+        Ok(())
+    }
+}
+
 /// 3-way merge of `source_root` into `target_root` using their LCA `base_root`.
 pub fn btree_three_way_merge(
     alloc: &mut PageAlloc<'_>,

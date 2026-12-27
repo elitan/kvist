@@ -1,0 +1,458 @@
+### CREATE SCHEMA extra
+added schema extra
++CREATE SCHEMA extra;
+### DROP SCHEMA app CASCADE
+removed schema app
+-CREATE SCHEMA app;
+removed table app.other
+-CREATE TABLE app.other (
+-id integer NOT NULL,
+-CONSTRAINT other_pkey PRIMARY KEY (id)
+-);
+### CREATE EXTENSION pg_trgm
+added extension pg_trgm
++CREATE EXTENSION pg_trgm WITH SCHEMA public VERSION '1.6';
+### DROP EXTENSION plpgsql
+removed extension plpgsql
+-CREATE EXTENSION plpgsql WITH SCHEMA pg_catalog VERSION '1.0';
+### CREATE DATABASE extra
+added database extra
++CREATE DATABASE extra;
+### CREATE TABLE extra (id SERIAL PRIMARY KEY, m mood[] DEFAULT '{ok}', g INT GENERATED ALWAYS AS (id * 2) STORED, i INET, ts TIMESTAMPTZ DEFAULT now(), num NUMERIC(10,2) NOT NULL)
+added sequence extra_id_seq
++CREATE SEQUENCE public.extra_id_seq AS integer
++START WITH 1
++INCREMENT BY 1
++MINVALUE 1
++MAXVALUE 2147483647
++CACHE 1
++;
++ALTER SEQUENCE public.extra_id_seq OWNED BY public.extra.id;
+added table extra
++CREATE TABLE public.extra (
++id integer NOT NULL DEFAULT nextval('extra_id_seq'::regclass),
++m mood[] DEFAULT '{ok}',
++g integer GENERATED ALWAYS AS ((id * 2)) STORED,
++i inet,
++ts timestamp with time zone DEFAULT now(),
++num numeric(10,2) NOT NULL,
++CONSTRAINT extra_pkey PRIMARY KEY (id)
++);
+### DROP TABLE t CASCADE
+removed table t
+-CREATE TABLE public.t (
+-id integer NOT NULL,
+-n integer,
+-m integer,
+-s character varying(10) DEFAULT 'x',
+-must text NOT NULL,
+-mood mood,
+-p pair,
+-e vector(3),
+-CONSTRAINT t_pkey PRIMARY KEY (id),
+-CONSTRAINT m_key UNIQUE (m),
+-CONSTRAINT n_fk FOREIGN KEY (n) REFERENCES parent(id),
+-CONSTRAINT n_pos CHECK ((n > 0))
+-);
+-CREATE INDEX t_n ON public.t USING btree (n);
+-CREATE TRIGGER tr BEFORE INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.tf();
+removed view v
+-CREATE VIEW public.v AS
+-SELECT id
+-FROM t;
+### ALTER TABLE t RENAME TO t2
+modified table t2
+-CREATE TABLE public.t (
++CREATE TABLE public.t2 (
+-CREATE INDEX t_n ON public.t USING btree (n);
+-CREATE TRIGGER tr BEFORE INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.tf();
++CREATE INDEX t_n ON public.t2 USING btree (n);
++CREATE TRIGGER tr BEFORE INSERT ON public.t2 FOR EACH ROW EXECUTE FUNCTION public.tf();
+modified view v
+-FROM t;
++FROM t2;
+### ALTER TABLE t RENAME COLUMN s TO s2
+modified table t
+-s character varying(10) DEFAULT 'x',
++s2 character varying(10) DEFAULT 'x',
+### ALTER TABLE t ADD COLUMN c TEXT
+modified table t
++c text,
+### ALTER TABLE t ADD COLUMN c INT DEFAULT 1
+modified table t
++c integer DEFAULT 1,
+### ALTER TABLE t ADD COLUMN c pair
+modified table t
++c pair,
+### ALTER TABLE t ADD COLUMN c INT GENERATED ALWAYS AS (n + 1) STORED
+modified table t
++c integer GENERATED ALWAYS AS ((n + 1)) STORED,
+### ALTER TABLE t DROP COLUMN s
+modified table t
+-s character varying(10) DEFAULT 'x',
+### ALTER TABLE t ALTER COLUMN n TYPE BIGINT
+modified table t
+-n integer,
++n bigint,
+### ALTER TABLE t ALTER COLUMN s TYPE VARCHAR(20)
+modified table t
+-s character varying(10) DEFAULT 'x',
++s character varying(20) DEFAULT 'x',
+### ALTER TABLE t ALTER COLUMN mood TYPE TEXT
+modified table t
+-mood mood,
++mood text,
+### ALTER TABLE t ALTER COLUMN n SET NOT NULL
+modified table t
+-n integer,
++n integer NOT NULL,
+### ALTER TABLE t ALTER COLUMN must DROP NOT NULL
+modified table t
+-must text NOT NULL,
++must text,
+### ALTER TABLE t ALTER COLUMN n SET DEFAULT 5
+modified table t
+-n integer,
++n integer DEFAULT 5,
+### ALTER TABLE t ALTER COLUMN s SET DEFAULT 'y'
+modified table t
+-s character varying(10) DEFAULT 'x',
++s character varying(10) DEFAULT 'y',
+### ALTER TABLE t ALTER COLUMN s DROP DEFAULT
+modified table t
+-s character varying(10) DEFAULT 'x',
++s character varying(10),
+### ALTER TABLE t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY
+added sequence t_id_seq
++CREATE SEQUENCE public.t_id_seq AS integer
++START WITH 1
++INCREMENT BY 1
++MINVALUE 1
++MAXVALUE 2147483647
++CACHE 1
++;
++ALTER SEQUENCE public.t_id_seq OWNED BY public.t.id;
+modified table t
+-id integer NOT NULL,
++id integer NOT NULL GENERATED ALWAYS AS IDENTITY,
+### ALTER TABLE t DROP CONSTRAINT t_pkey
+modified table t
+-CONSTRAINT t_pkey PRIMARY KEY (id),
+### ALTER TABLE t ADD CONSTRAINT m_max CHECK (m < 100)
+modified table t
++CONSTRAINT m_max CHECK ((m < 100)),
+### ALTER TABLE t DROP CONSTRAINT n_pos
+modified table t
+-CONSTRAINT n_pos CHECK ((n > 0))
+### ALTER TABLE t DROP CONSTRAINT n_pos; ALTER TABLE t ADD CONSTRAINT n_pos CHECK (n >= 0)
+modified table t
+-CONSTRAINT n_pos CHECK ((n > 0))
++CONSTRAINT n_pos CHECK ((n >= 0))
+### ALTER TABLE t DROP CONSTRAINT m_key
+modified table t
+-CONSTRAINT m_key UNIQUE (m),
+### ALTER TABLE t DROP CONSTRAINT m_key; ALTER TABLE t ADD CONSTRAINT m_key UNIQUE NULLS NOT DISTINCT (m)
+modified table t
+-CONSTRAINT m_key UNIQUE (m),
++CONSTRAINT m_key UNIQUE NULLS NOT DISTINCT (m),
+### ALTER TABLE t ADD CONSTRAINT nm_key UNIQUE (n, m)
+modified table t
++CONSTRAINT nm_key UNIQUE (n, m),
+### ALTER TABLE t DROP CONSTRAINT n_fk
+modified table t
+-CONSTRAINT n_fk FOREIGN KEY (n) REFERENCES parent(id),
+### ALTER TABLE t DROP CONSTRAINT n_fk; ALTER TABLE t ADD CONSTRAINT n_fk FOREIGN KEY (n) REFERENCES parent (id) ON DELETE CASCADE ON UPDATE SET NULL
+modified table t
+-CONSTRAINT n_fk FOREIGN KEY (n) REFERENCES parent(id),
++CONSTRAINT n_fk FOREIGN KEY (n) REFERENCES parent(id) ON UPDATE SET NULL ON DELETE CASCADE,
+### CREATE INDEX t_m ON t (m)
+modified table t
++CREATE INDEX t_m ON public.t USING btree (m);
+### CREATE UNIQUE INDEX t_m ON t (m DESC NULLS LAST) INCLUDE (s) WHERE n > 0
+modified table t
++CREATE UNIQUE INDEX t_m ON public.t USING btree (m) INCLUDE (s) WHERE (n > 0);
+### CREATE UNIQUE INDEX t_m ON t (n, m) NULLS NOT DISTINCT
+modified table t
++CREATE UNIQUE INDEX t_m ON public.t USING btree (n, m) NULLS NOT DISTINCT;
+### CREATE INDEX t_low ON t (lower(must))
+modified table t
++CREATE INDEX t_low ON public.t USING btree (lower(must));
+### CREATE INDEX t_e ON t USING hnsw (e vector_l2_ops)
+modified table t
++CREATE INDEX t_e ON public.t USING hnsw (e);
+### DROP INDEX t_n
+modified table t
+-CREATE INDEX t_n ON public.t USING btree (n);
+### CREATE TRIGGER tr2 AFTER UPDATE OF n ON t FOR EACH ROW WHEN (NEW.n > 1) EXECUTE FUNCTION tf()
+modified table t
++CREATE TRIGGER tr2 AFTER UPDATE OF n ON public.t FOR EACH ROW WHEN ((new.n > 1)) EXECUTE FUNCTION public.tf();
+### DROP TRIGGER tr ON t
+modified table t
+-CREATE TRIGGER tr BEFORE INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.tf();
+### DROP TRIGGER tr ON t; CREATE TRIGGER tr BEFORE INSERT OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION tf()
+modified table t
+-CREATE TRIGGER tr BEFORE INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.tf();
++CREATE TRIGGER tr BEFORE INSERT OR DELETE ON public.t FOR EACH ROW EXECUTE FUNCTION public.tf();
+### CREATE VIEW v2 AS SELECT id FROM t WHERE n > 1
+added view v2
++CREATE VIEW public.v2 AS
++SELECT id
++FROM t
++WHERE (n > 1);
+### DROP VIEW v
+removed view v
+-CREATE VIEW public.v AS
+-SELECT id
+-FROM t;
+### CREATE OR REPLACE VIEW v AS SELECT id, n FROM t WHERE n > 1
+modified view v
+-FROM t;
++n
++FROM t
++WHERE (n > 1);
+### CREATE FUNCTION f(x TEXT) RETURNS TEXT LANGUAGE sql AS 'SELECT x'
+added function f(text)
++CREATE OR REPLACE FUNCTION public.f(x text)
++RETURNS text
++LANGUAGE sql
++AS $function$SELECT x$function$
+### DROP FUNCTION f(INT)
+removed function f(integer)
+-CREATE OR REPLACE FUNCTION public.f(x integer)
+-RETURNS integer
+-LANGUAGE sql
+-AS $function$SELECT x + 1$function$
+### CREATE OR REPLACE FUNCTION f(x INT) RETURNS INT LANGUAGE sql AS 'SELECT x + 2'
+modified function f(integer)
+-AS $function$SELECT x + 1$function$
++AS $function$SELECT x + 2$function$
+### CREATE OR REPLACE FUNCTION f(x INT) RETURNS INT LANGUAGE sql IMMUTABLE STRICT AS 'SELECT x + 1'
+modified function f(integer)
++IMMUTABLE STRICT
+### CREATE PROCEDURE proc2() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$
+added procedure proc2()
++CREATE OR REPLACE PROCEDURE public.proc2()
++LANGUAGE plpgsql
++AS $procedure$ BEGIN NULL; END $procedure$
+### DROP PROCEDURE proc
+removed procedure proc(integer)
+-CREATE OR REPLACE PROCEDURE public.proc(x integer)
+-LANGUAGE plpgsql
+-AS $procedure$ BEGIN PERFORM x; END $procedure$
+### CREATE OR REPLACE PROCEDURE proc(x INT) LANGUAGE plpgsql AS $$ BEGIN PERFORM x + 1; END $$
+modified procedure proc(integer)
+-AS $procedure$ BEGIN PERFORM x; END $procedure$
++AS $procedure$ BEGIN PERFORM x + 1; END $procedure$
+### CREATE TYPE extra AS ENUM ('a', 'it''s')
+added enum extra
++CREATE TYPE public.extra AS ENUM (
++'a',
++'it''s'
++);
+### DROP TYPE mood CASCADE
+removed enum mood
+-CREATE TYPE public.mood AS ENUM (
+-'sad',
+-'ok'
+-);
+modified table t
+-mood mood,
+### ALTER TYPE mood ADD VALUE 'happy'
+modified enum mood
++'happy'
+### ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'
+modified enum mood
++'meh',
+### ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'
+modified enum mood
+-'ok'
++'fine'
+### ALTER TYPE mood RENAME TO feeling
+added enum feeling
++CREATE TYPE public.feeling AS ENUM (
++'sad',
++'ok'
++);
+removed enum mood
+-CREATE TYPE public.mood AS ENUM (
+-'sad',
+-'ok'
+-);
+modified table t
+-mood mood,
++mood feeling,
+### CREATE TYPE extra AS (x INT, y vector(2))
+added composite type extra
++CREATE TYPE public.extra AS (
++x integer,
++y vector(2)
++);
+### DROP TYPE pair CASCADE
+removed composite type pair
+-CREATE TYPE public.pair AS (
+-a integer,
+-b text
+-);
+modified table t
+-p pair,
+### CREATE SEQUENCE extra START 5 INCREMENT 2 CYCLE
+added sequence extra
++CREATE SEQUENCE public.extra AS bigint
++START WITH 5
++INCREMENT BY 2
++MINVALUE 1
++MAXVALUE 9223372036854775807
++CACHE 1
++CYCLE
++;
+### DROP SEQUENCE seq
+removed sequence seq
+-CREATE SEQUENCE public.seq AS bigint
+-START WITH 1
+-INCREMENT BY 1
+-MINVALUE 1
+-MAXVALUE 9223372036854775807
+-CACHE 1
+-;
+### ALTER SEQUENCE seq INCREMENT BY 10
+modified sequence seq
+-INCREMENT BY 1
++INCREMENT BY 10
+### ALTER SEQUENCE seq OWNED BY t.id
+modified sequence seq
++ALTER SEQUENCE public.seq OWNED BY public.t.id;
+### ALTER TABLE t DROP CONSTRAINT m_key; ALTER TABLE t ADD CONSTRAINT m_key UNIQUE (m) DEFERRABLE INITIALLY DEFERRED
+modified table t
+-CONSTRAINT m_key UNIQUE (m),
++CONSTRAINT m_key UNIQUE (m) DEFERRABLE INITIALLY DEFERRED,
+### ALTER TABLE t ADD CONSTRAINT nm_fk FOREIGN KEY (n, m) REFERENCES parent (a, b)
+modified table t
++CONSTRAINT nm_fk FOREIGN KEY (n, m) REFERENCES parent(a, b),
+### ALTER TABLE t DROP CONSTRAINT t_pkey; ALTER TABLE t ADD CONSTRAINT t_pkey PRIMARY KEY (id, m)
+modified table t
+-m integer,
++m integer NOT NULL,
+-CONSTRAINT t_pkey PRIMARY KEY (id),
++CONSTRAINT t_pkey PRIMARY KEY (id, m),
+### DROP INDEX t_n; CREATE INDEX t_n ON t USING brin (n)
+modified table t
+-CREATE INDEX t_n ON public.t USING btree (n);
++CREATE INDEX t_n ON public.t USING brin (n);
+### DROP INDEX t_n; CREATE INDEX t_n ON t (n) INCLUDE (s)
+modified table t
+-CREATE INDEX t_n ON public.t USING btree (n);
++CREATE INDEX t_n ON public.t USING btree (n) INCLUDE (s);
+### DROP INDEX t_n; CREATE INDEX t_n ON t (n) WHERE n > 5
+modified table t
+-CREATE INDEX t_n ON public.t USING btree (n);
++CREATE INDEX t_n ON public.t USING btree (n) WHERE (n > 5);
+### DROP INDEX t_n; CREATE UNIQUE INDEX t_n ON t (n, m)
+modified table t
+-CREATE INDEX t_n ON public.t USING btree (n);
++CREATE UNIQUE INDEX t_n ON public.t USING btree (n, m);
+### CREATE INDEX t_e ON t USING hnsw (e vector_cosine_ops)
+modified table t
++CREATE INDEX t_e ON public.t USING hnsw (e vector_cosine_ops);
+### CREATE INDEX t_g ON t USING gin (must gin_trgm_ops)
+modified table t
++CREATE INDEX t_g ON public.t USING gin (must gin_trgm_ops);
+### ALTER TABLE t ALTER COLUMN e TYPE vector(4)
+modified table t
+-e vector(3),
++e vector(4),
+### ALTER TABLE t ADD COLUMN a INT[], ADD COLUMN g geometry(Point, 4326), ADD COLUMN c CIDR
+modified table t
++a integer[],
++g geometry(Point,4326),
++c cidr,
+### DROP TYPE pair CASCADE; CREATE TYPE pair AS (a INT, b TEXT, c INT)
+modified composite type pair
++c integer
+modified table t
+-p pair,
+### DROP TABLE t CASCADE; CREATE TABLE t (id INT PRIMARY KEY)
+modified table t
+-n integer,
+-m integer,
+-s character varying(10) DEFAULT 'x',
+-must text NOT NULL,
+-mood mood,
+-p pair,
+-e vector(3),
+-CONSTRAINT m_key UNIQUE (m),
+-CONSTRAINT n_fk FOREIGN KEY (n) REFERENCES parent(id),
+-CONSTRAINT n_pos CHECK ((n > 0))
+-CREATE INDEX t_n ON public.t USING btree (n);
+-CREATE TRIGGER tr BEFORE INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.tf();
+removed view v
+-CREATE VIEW public.v AS
+-SELECT id
+-FROM t;
+### DROP VIEW v; CREATE VIEW v AS SELECT id, n AS renamed FROM t
+modified view v
++n AS renamed
+### CREATE OR REPLACE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$
+modified function tf()
+-AS $function$ BEGIN RETURN NEW; END $function$
++AS $function$ BEGIN RETURN NULL; END $function$
+### DROP PROCEDURE proc; CREATE FUNCTION proc(x INT) RETURNS INT LANGUAGE sql AS 'SELECT x'
+modified function proc(integer)
+-CREATE OR REPLACE PROCEDURE public.proc(x integer)
+-LANGUAGE plpgsql
+-AS $procedure$ BEGIN PERFORM x; END $procedure$
++CREATE OR REPLACE FUNCTION public.proc(x integer)
++RETURNS integer
++LANGUAGE sql
++AS $function$SELECT x$function$
+### ALTER TABLE t ALTER COLUMN s SET DEFAULT ('x'::varchar(10))
+modified table t
+-s character varying(10) DEFAULT 'x',
++s character varying(10) DEFAULT 'x'::character varying(10),
+### ALTER TABLE t DROP COLUMN s; ALTER TABLE t ADD COLUMN s VARCHAR(10) DEFAULT 'x'
+modified table t
+-s character varying(10) DEFAULT 'x',
++s character varying(10) DEFAULT 'x', -- moved
+### CREATE INDEX n_fk ON t (m); CREATE INDEX other ON t (m)
+modified table t
++CREATE INDEX n_fk ON public.t USING btree (m);
++CREATE INDEX other ON public.t USING btree (m);
+### ALTER TABLE t RENAME TO x; ALTER TABLE parent RENAME TO t; ALTER TABLE x RENAME TO parent
+modified table parent
+-a integer,
+-b integer,
+-CONSTRAINT parent_pkey PRIMARY KEY (id),
+-CONSTRAINT parent_a_b_key UNIQUE (a, b)
++n integer,
++m integer,
++s character varying(10) DEFAULT 'x',
++must text NOT NULL,
++mood mood,
++p pair,
++e vector(3),
++CONSTRAINT t_pkey PRIMARY KEY (id),
++CONSTRAINT m_key UNIQUE (m),
++CONSTRAINT n_fk FOREIGN KEY (n) REFERENCES t(id),
++CONSTRAINT n_pos CHECK ((n > 0))
++CREATE INDEX t_n ON public.parent USING btree (n);
++CREATE TRIGGER tr BEFORE INSERT ON public.parent FOR EACH ROW EXECUTE FUNCTION public.tf();
+modified table t
+-n integer,
+-m integer,
+-s character varying(10) DEFAULT 'x',
+-must text NOT NULL,
+-mood mood,
+-p pair,
+-e vector(3),
+-CONSTRAINT t_pkey PRIMARY KEY (id),
+-CONSTRAINT m_key UNIQUE (m),
+-CONSTRAINT n_fk FOREIGN KEY (n) REFERENCES parent(id),
+-CONSTRAINT n_pos CHECK ((n > 0))
++a integer,
++b integer,
++CONSTRAINT parent_pkey PRIMARY KEY (id),
++CONSTRAINT parent_a_b_key UNIQUE (a, b)
+-CREATE INDEX t_n ON public.t USING btree (n);
+-CREATE TRIGGER tr BEFORE INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.tf();
+modified view v
+-FROM t;
++FROM parent;

@@ -189,35 +189,6 @@ pub async fn logs(ctx: Ctx<AppState>, input: BranchLogsInput) -> RpcResult<Branc
     })
 }
 
-pub async fn schema_diff(
-    ctx: Ctx<AppState>,
-    input: SchemaDiffInput,
-) -> RpcResult<SchemaDiffOutput> {
-    let (_, target) = authorize(&ctx, input.branch_id, None).await?;
-
-    let base = match input.base_branch_id.or(target.parent_branch_id) {
-        Some(bid) => sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, bid)
-            .fetch_optional(&ctx.state.db)
-            .await?
-            .filter(|b| b.project_id == target.project_id)
-            .ok_or_else(|| RpcError::not_found("base branch not found"))?,
-        None => sqlx::query_as!(
-            Branch,
-            r#"SELECT * FROM branches WHERE project_id = $1 AND is_root = true LIMIT 1"#,
-            target.project_id
-        )
-        .fetch_optional(&ctx.state.db)
-        .await?
-        .ok_or_else(|| RpcError::not_found("base branch not found"))?,
-    };
-
-    let db = input.database.as_deref().unwrap_or("postgres");
-    ctx.state
-        .kvistdb
-        .compute_schema_diff(&target.project_id.to_string(), &base.slug, &target.slug, db)
-        .map_err(map_kvist_err)
-}
-
 pub async fn list_roles(
     ctx: Ctx<AppState>,
     input: BranchObservabilityInput,

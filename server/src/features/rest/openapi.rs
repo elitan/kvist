@@ -148,40 +148,44 @@ fn schemas() -> Value {
             ("logicalBytes", "int"),
             ("createdAt", "time"),
         ]),
-        "DiffLine": object(&[
-            ("kind", "string"),
-            ("content", "string"),
-            ("baseLine", "int?"),
-            ("targetLine", "int?"),
-        ]),
-        "SchemaDiff": object(&[
-            ("baseLabel", "string"),
-            ("targetLabel", "string"),
-            ("database", "string"),
+        "BranchDiff": object(&[
+            ("branch", "string"),
+            ("base", "string"),
+            ("branchCommit", "int"),
+            ("baseCommit", "int"),
             ("identical", "bool"),
-            ("addedLines", "int"),
-            ("removedLines", "int"),
-            ("durationMs", "number"),
-            ("lines", "DiffLine[]"),
-            ("unifiedDiff", "string"),
-        ]),
-        "DataDiffRow": object(&[
-            ("kind", "string"),
-            ("tableName", "string"),
-            ("change", "string"),
-            ("oldValue", "string?"),
-            ("newValue", "string?"),
-        ]),
-        "DataDiff": object(&[
-            ("available", "bool"),
-            ("sourceSlug", "string"),
-            ("targetSlug", "string"),
-            ("sourceCommit", "int"),
-            ("targetCommit", "int"),
-            ("durationMs", "number"),
-            ("rows", "DataDiffRow[]"),
             ("truncated", "bool"),
+            ("schema", "SchemaChange[]"),
+            ("tables", "TableDiff[]"),
         ]),
+        "Change": one_of(&["added", "removed", "modified"]),
+        "SchemaChange": object(&[
+            ("database", "string"),
+            ("kind", "string"),
+            ("name", "string"),
+            ("change", "Change"),
+            ("diff", "string"),
+        ]),
+        "TableDiff": object(&[
+            ("database", "string"),
+            ("name", "string"),
+            ("added", "int"),
+            ("removed", "int"),
+            ("modified", "int"),
+            ("truncated", "bool"),
+            ("notCompared", "string[]"),
+            ("samples", "RowSample[]"),
+        ]),
+        "RowSample": object(&[
+            ("change", "Change"),
+            ("before", "Cells?"),
+            ("after", "Cells?"),
+        ]),
+        "Cells": {
+            "type": "object",
+            "description": "Values by column, as PostgreSQL shows them. Long ones are cut off.",
+            "additionalProperties": ty("string?"),
+        },
         "QueryResult": object(&[
             ("columns", "string[]"),
             ("rows", "string?[][]"),
@@ -578,10 +582,8 @@ pub fn spec() -> Value {
         Op::new("post", "/snapshots", "createSnapshot", "Take a snapshot of a branch", "write",
             object(&[("snapshot", "Snapshot"), ("timings", "Timings")]))
             .optional_body("CreateSnapshot").created(),
-        Op::new("get", "/schema-diff", "getSchemaDiff", "Compare the schema of a branch with another branch", "read", ty("SchemaDiff"))
-            .query(&[BASE, ("database", "string", "Name to show in the result. The diff covers all databases.")]),
-        Op::new("get", "/data-diff", "getDataDiff", "List the rows a branch changed compared to another branch (at most 500)", "read", ty("DataDiff"))
-            .query(&[BASE]),
+        Op::new("get", "/diff", "getDiff", "Show what a branch changed compared to another branch: definitions as line diffs, and changed rows as counts with a few samples", "read", ty("BranchDiff"))
+            .query(&[BASE, ("samples", "int", "Most rows to show of each table, up to 100. Default: 3.")]),
         Op::new("post", "/query", "queryBranch", "Run SQL on a branch. The `read` role is enough for plain reads", "write", object(&[("result", "QueryResult")]))
             .body("Query"),
         Op::new("get", "/metrics", "getMetrics", "Get database statistics of a branch", "read", ty("Metrics")),

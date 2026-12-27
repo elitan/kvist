@@ -1223,7 +1223,7 @@ fn result_text(f: &FunctionSchema) -> String {
 }
 
 /// The command that makes the function.
-fn definition(f: &FunctionSchema) -> String {
+pub(crate) fn definition(f: &FunctionSchema) -> String {
     let returns = match f.kind {
         FunctionKind::Function => format!(" RETURNS {}\n", result_text(f)),
         FunctionKind::Procedure => String::new(),

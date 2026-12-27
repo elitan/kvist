@@ -487,12 +487,12 @@ async fn snapshots_and_backups_of_other_projects_are_out_of_reach() {
             json!({ "projectId": beta.project_id, "name": "x", "parentBranchId": dev.id }),
         ),
         (
-            "branches.dataDiff",
-            json!({ "sourceBranchId": dev.id, "targetBranchId": beta.id }),
+            "branches.diff",
+            json!({ "branchId": dev.id, "baseBranchId": beta.id }),
         ),
         (
             "branches.diffCommits",
-            json!({ "sourceBranchId": dev.id, "targetBranchId": beta.id }),
+            json!({ "branchId": dev.id, "baseBranchId": beta.id }),
         ),
         (
             "backups.create",

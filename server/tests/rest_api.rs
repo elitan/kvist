@@ -117,7 +117,7 @@ async fn rest_api_enforces_bearer_keys_and_manages_branches() {
         .unwrap();
     assert_eq!(fetched.status(), StatusCode::OK);
 
-    // Native KvistDB metrics & schema-diff over REST
+    // Native KvistDB metrics & diff over REST
     let metrics_resp = router
         .clone()
         .oneshot(
@@ -135,7 +135,7 @@ async fn rest_api_enforces_bearer_keys_and_manages_branches() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/branches/pr-99/schema-diff?project=prod")
+                .uri("/api/v1/branches/pr-99/diff?project=prod")
                 .header("authorization", format!("Bearer {}", key.token))
                 .body(Body::empty())
                 .unwrap(),

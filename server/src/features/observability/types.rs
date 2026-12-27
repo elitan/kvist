@@ -1,6 +1,5 @@
 use kvist_db::{
     ActiveSession, BranchObservability, DatabaseInfo, LogEntry, QueryStatsResult, RoleInfo,
-    SchemaDiffResult,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -109,20 +108,6 @@ pub struct TerminateSessionInput {
 #[serde(rename_all = "camelCase")]
 pub struct TerminateSessionOutput {
     pub terminated: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaDiffInput {
-    /// Target branch (the branch whose changes you want to inspect).
-    pub branch_id: Uuid,
-    /// Optional base branch to compare against (defaults to `branch.parent_branch_id` or project root).
-    #[serde(default)]
-    #[ts(optional)]
-    pub base_branch_id: Option<Uuid>,
-    #[serde(default)]
-    #[ts(optional)]
-    pub database: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -247,4 +232,3 @@ pub struct DeleteDatabaseOutput {
 
 pub type MetricsOutput = BranchObservability;
 pub type QueryStatsOutput = QueryStatsResult;
-pub type SchemaDiffOutput = SchemaDiffResult;

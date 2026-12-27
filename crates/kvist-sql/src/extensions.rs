@@ -102,18 +102,24 @@ pub fn extension_catalog_key(name: &str) -> Vec<u8> {
     [PREFIX_CAT_EXTENSION, name.as_bytes()].concat()
 }
 
+/// An extension that is installed without an entry in the catalog.
+pub(crate) fn implicit_extension(name: &str) -> Option<InstalledExtension> {
+    let e = find(PLPGSQL).filter(|e| e.name == name)?;
+    Some(InstalledExtension {
+        name: e.name.into(),
+        schema: e.schema.unwrap_or("public").into(),
+        version: e.version.into(),
+        dropped: false,
+    })
+}
+
 /// The installed extensions by name.
 pub fn list_extensions<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<InstalledExtension>> {
     let mut all = (view.kv_scan_prefix(PREFIX_CAT_EXTENSION)?.iter())
         .map(|(_, raw)| from_json(raw))
         .collect::<SqlResult<Vec<InstalledExtension>>>()?;
-    if let Some(e) = find(PLPGSQL).filter(|_| all.iter().all(|e| e.name != PLPGSQL)) {
-        all.push(InstalledExtension {
-            name: e.name.into(),
-            schema: e.schema.unwrap_or("public").into(),
-            version: e.version.into(),
-            dropped: false,
-        });
+    if all.iter().all(|e| e.name != PLPGSQL) {
+        all.extend(implicit_extension(PLPGSQL));
     }
     all.retain(|e| !e.dropped);
     all.sort_by(|a, b| a.name.cmp(&b.name));

@@ -332,33 +332,31 @@ async fn branch_lifecycle_through_both_url_forms() {
     let change = "INSERT INTO t VALUES (2, 'two'); ALTER TABLE t ADD COLUMN w INT";
     s.call("POST", &format!("{nested}/query"), k, sql(change), OK)
         .await;
-    let diff = s
-        .call("GET", &format!("{nested}/data-diff"), k, None, OK)
-        .await;
-    assert_eq!(diff["targetSlug"], "main");
-    assert!(!diff["rows"].as_array().unwrap().is_empty());
+    let diff = s.call("GET", &format!("{nested}/diff"), k, None, OK).await;
+    assert_eq!(
+        (&diff["base"], &diff["identical"]),
+        (&json!("main"), &json!(false))
+    );
+    assert_eq!(diff["schema"][0]["change"], "modified");
+    // The new column changed nothing in the row that was there.
+    let table = &diff["tables"][0];
+    assert_eq!(
+        (&table["added"], &table["modified"]),
+        (&json!(1), &json!(0))
+    );
+    assert_eq!(table["samples"][0]["after"]["w"], Value::Null);
+    for (query, status) in [
+        ("base=x", NOT_FOUND),
+        ("samples=101", BAD_REQUEST),
+        ("samples=-1", BAD_REQUEST),
+    ] {
+        let path = format!("{nested}/diff?{query}");
+        s.call("GET", &path, k, None, status).await;
+    }
     let same = s
-        .call(
-            "GET",
-            &format!("{nested}/data-diff?base=dev-1"),
-            k,
-            None,
-            OK,
-        )
+        .call("GET", "/branches/dev-1/diff?base=dev-1", k, None, OK)
         .await;
-    assert_eq!(same["rows"], json!([]));
-    s.call(
-        "GET",
-        &format!("{nested}/data-diff?base=x"),
-        k,
-        None,
-        NOT_FOUND,
-    )
-    .await;
-    let diff = s
-        .call("GET", "/branches/dev-1/schema-diff", k, None, OK)
-        .await;
-    assert_eq!(diff["identical"], false);
+    assert_eq!(same["identical"], true);
 
     s.call("POST", &format!("{nested}/reset"), k, None, OK)
         .await;
@@ -516,7 +514,7 @@ async fn roles_limit_what_a_key_can_do() {
     assert_eq!(two["result"]["rows"], json!([["2", "3"]]));
     s.call("POST", &query, r, sql("SELECT 1; SHOW server_version"), OK)
         .await;
-    for action in ["snapshots", "schema-diff", "data-diff", "metrics"] {
+    for action in ["snapshots", "diff", "metrics"] {
         s.call("GET", &format!("{dev}/{action}"), r, None, OK).await;
     }
 
@@ -666,8 +664,7 @@ async fn branch_prefix_is_enforced() {
             ("POST", "/reset", None),
             ("GET", "/snapshots", None),
             ("POST", "/snapshots", None),
-            ("GET", "/schema-diff", None),
-            ("GET", "/data-diff", None),
+            ("GET", "/diff", None),
             ("POST", "/query", sql("SELECT 1")),
             ("GET", "/metrics", None),
             ("GET", "/logs", None),
@@ -681,14 +678,11 @@ async fn branch_prefix_is_enforced() {
 
     // Reading from main is allowed.
     let one = "/branches/agent-1";
-    s.call("GET", &format!("{one}/data-diff"), k, None, OK)
-        .await;
+    s.call("GET", &format!("{one}/diff"), k, None, OK).await;
     s.call("POST", &format!("{one}/reset"), k, None, OK).await;
     for base in ["other", "nope"] {
-        for diff in ["data-diff", "schema-diff"] {
-            let path = format!("{one}/{diff}?base={base}");
-            s.call("GET", &path, k, None, FORBIDDEN).await;
-        }
+        let path = format!("{one}/diff?base={base}");
+        s.call("GET", &path, k, None, FORBIDDEN).await;
     }
     // A child of a branch outside the scope can not be reset or compared to it by default, and does
     // not tell its name.
@@ -710,7 +704,7 @@ async fn branch_prefix_is_enforced() {
     assert!(!error.to_string().contains("secret"));
     s.call("POST", &format!("{child}/reset"), k, None, FORBIDDEN)
         .await;
-    s.call("GET", &format!("{child}/data-diff"), k, None, FORBIDDEN)
+    s.call("GET", &format!("{child}/diff"), k, None, FORBIDDEN)
         .await;
 
     s.call("DELETE", "/projects/alpha", k, None, FORBIDDEN)

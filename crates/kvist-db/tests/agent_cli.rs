@@ -117,11 +117,35 @@ async fn json_output_covers_every_command() {
         .unwrap();
     let diff = call(&["diff", "dev"]);
     assert_eq!(
-        (&diff["name"], &diff["base"]),
-        (&json!("dev"), &json!("main"))
+        (&diff["branch"], &diff["base"], &diff["identical"]),
+        (&json!("dev"), &json!("main"), &json!(false))
     );
-    assert_eq!(diff["rows"].as_array().unwrap().len(), 2);
-    assert_eq!(diff["truncated"], false);
+    assert_eq!(diff["schema"], json!([]));
+    let sample = |change: &str, before: Value, after: Value| json!({ "change": change, "before": before, "after": after });
+    let samples = [
+        sample("added", Value::Null, json!({ "id": "2", "v": "b" })),
+        sample(
+            "modified",
+            json!({ "id": "1", "v": "a" }),
+            json!({ "id": "1", "v": "dev" }),
+        ),
+    ];
+    assert_eq!(
+        diff["tables"],
+        json!([{
+            "database": "postgres", "name": "t", "added": 1, "removed": 0, "modified": 1,
+            "truncated": false, "notCompared": [], "samples": samples,
+        }])
+    );
+    let few = call(&["diff", "dev", "--samples", "1"]);
+    assert_eq!(few["tables"][0]["samples"], json!(samples[..1]));
+    assert_eq!(
+        srv.branch(&["diff", "dev"]),
+        "Rows of t: 1 added, 0 removed, 1 modified\n  \
+         + id=\"2\", v=\"b\"\n  ~ id=\"1\", v=\"a\" -> \"dev\""
+    );
+    let same = srv.branch(&["diff", "dev", "--base", "dev"]);
+    assert_eq!(same, "No differences between dev and dev");
 
     let main = connect(&srv.branch(&["url", "main"])).await.unwrap();
     assert_eq!(count(&main).await, 1);
@@ -405,7 +429,7 @@ async fn mcp_tools_work_on_branches_and_protect_main() {
     assert!(query(&mut mcp, "agent", "SELEC").is_err());
 
     let diff = mcp
-        .call("schema_diff", json!({ "branch": "agent" }))
+        .call("branch_diff", json!({ "branch": "agent" }))
         .unwrap();
     assert_eq!(
         (&diff["base"], &diff["identical"]),
@@ -527,7 +551,8 @@ async fn mcp_answers_nonsense_and_goes_on() {
             "query_sql",
             json!({ "branch": "main", "sql": "SELECT 1", "read_only": "no" }),
         ),
-        ("schema_diff", json!({ "branch": "main", "base": "nope" })),
+        ("branch_diff", json!({ "branch": "main", "base": "nope" })),
+        ("branch_diff", json!({ "branch": "main", "samples": 101 })),
     ] {
         let err = mcp.call(tool, arguments.clone());
         assert!(err.is_err(), "{tool} {arguments}: {err:?}");

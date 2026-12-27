@@ -2641,22 +2641,8 @@ pub fn format_expr_sql(expr: &Expr) -> String {
             type_name,
             ..
         } => {
-            let named = type_name.as_deref().map(|name| match name.split_once('.') {
-                Some((schema, name)) => relation_name(Some(schema), name),
-                None => relation_name(None, name),
-            });
-            let dt = match (data_type, numeric_precision, numeric_scale) {
-                (DataType::Array(_), ..) if let Some(name) = named => format!("{name}[]"),
-                _ if let Some(name) = named => name,
-                (DataType::Numeric, Some(p), Some(s)) => format!("numeric({p},{s})"),
-                (DataType::Numeric, Some(p), None) => format!("numeric({p})"),
-                (DataType::Text, Some(n), _) => format!("character varying({n})"),
-                (DataType::Spatial(t), ..) => t.to_string(),
-                (DataType::Array(item), ..) if let DataType::Spatial(t) = &**item => {
-                    format!("{t}[]")
-                }
-                _ => data_type.pg_display_name(),
-            };
+            let precision = numeric_precision.map(u32::from);
+            let dt = format_type_sql(data_type, precision, *numeric_scale, type_name.as_deref());
             match &**expr {
                 Expr::Literal(Value::Text(_) | Value::Null) => {
                     format!("{}::{dt}", format_expr_sql(expr))
@@ -2736,6 +2722,30 @@ pub fn format_expr_sql(expr: &Expr) -> String {
         Expr::Wildcard => "*".into(),
         // `DEFAULT` is only for `INSERT`.
         e => format_query_expr(e).unwrap_or_else(|| "...".into()),
+    }
+}
+
+/// A type with its modifiers. `precision` is also the length of `varchar(n)`, and `name` that of a type
+/// that is not built in.
+pub(crate) fn format_type_sql(
+    data_type: &DataType,
+    precision: Option<u32>,
+    scale: Option<u16>,
+    name: Option<&str>,
+) -> String {
+    match (data_type, precision, scale) {
+        (DataType::Array(item), ..) => {
+            format!("{}[]", format_type_sql(item, precision, scale, name))
+        }
+        _ if let Some(name) = name => match name.split_once('.') {
+            Some((schema, name)) => relation_name(Some(schema), name),
+            None => relation_name(None, name),
+        },
+        (DataType::Numeric, Some(p), Some(s)) => format!("numeric({p},{s})"),
+        (DataType::Numeric, Some(p), None) => format!("numeric({p})"),
+        (DataType::Text, Some(n), _) => format!("character varying({n})"),
+        (DataType::Spatial(t), ..) => t.to_string(),
+        _ => data_type.pg_display_name(),
     }
 }
 

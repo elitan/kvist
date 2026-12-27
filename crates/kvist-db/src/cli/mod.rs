@@ -13,11 +13,12 @@ mod remote;
 mod sql_split;
 mod sync;
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
 
 pub use args::{Action, Command, ServeOptions, USAGE, parse_args, parse_ttl};
@@ -28,7 +29,7 @@ pub use local::Local;
 pub use remote::Remote;
 pub use sync::SyncOptions;
 
-use crate::{SchemaDiffResult, SqlDiffRow, WireQueryResult};
+use crate::{BranchDiff, Change, RowSample, WireQueryResult};
 
 /// Which server to manage.
 #[derive(Clone)]
@@ -129,38 +130,6 @@ impl std::fmt::Debug for Branch {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DiffRow {
-    pub kind: String,
-    pub table_name: String,
-    pub change: String,
-    pub old_value: Option<String>,
-    pub new_value: Option<String>,
-}
-
-impl From<SqlDiffRow> for DiffRow {
-    fn from(r: SqlDiffRow) -> Self {
-        Self {
-            kind: r.kind,
-            table_name: r.table_name,
-            change: r.change,
-            old_value: r.old_value,
-            new_value: r.new_value,
-        }
-    }
-}
-
-/// What `name` changed compared to `base`.
-#[derive(Debug, Clone, Serialize)]
-pub struct Diff {
-    pub name: String,
-    pub base: String,
-    pub rows: Vec<DiffRow>,
-    /// There are more changes than `rows` lists.
-    pub truncated: bool,
-}
-
 /// The operations that work the same on a local and a remote server. `None` for a branch to copy
 /// or compare with means the server's default: `main`, or the parent on a remote server.
 pub trait Backend: Send {
@@ -181,8 +150,13 @@ pub trait Backend: Send {
     fn reset(&self, name: &str, from: Option<&str>) -> Result<Branch, String>;
     /// With `id`, only delete the branch if it is still that one.
     fn delete(&self, name: &str, id: Option<&str>) -> Result<(), String>;
-    fn diff(&self, name: &str, base: Option<&str>) -> Result<Diff, String>;
-    fn schema_diff(&self, name: &str, base: Option<&str>) -> Result<SchemaDiffResult, String>;
+    /// What the branch changed compared to `base`, with up to `samples` rows of each table.
+    fn diff(
+        &self,
+        name: &str,
+        base: Option<&str>,
+        samples: Option<usize>,
+    ) -> Result<BranchDiff, String>;
     /// Run SQL. With `read_only`, refuse anything but plain reads.
     fn query(&self, name: &str, sql: &str, read_only: bool) -> Result<WireQueryResult, String>;
 
@@ -227,8 +201,12 @@ pub fn run_branch(
             let url = backend.url(name)?;
             (json!({ "name": name, "url": url }), url)
         }
-        Action::Diff { name, base } => {
-            let diff = backend.diff(name, base.as_deref())?;
+        Action::Diff {
+            name,
+            base,
+            samples,
+        } => {
+            let diff = backend.diff(name, base.as_deref(), *samples)?;
             let text = describe_diff(&diff);
             (json!(diff), text)
         }
@@ -300,26 +278,73 @@ fn describe(b: &Branch) -> String {
     lines.join("\n")
 }
 
-fn describe_diff(diff: &Diff) -> String {
-    if diff.rows.is_empty() {
-        return format!("No differences between {} and {}", diff.name, diff.base);
+fn describe_diff(diff: &BranchDiff) -> String {
+    if diff.identical {
+        return format!("No differences between {} and {}", diff.branch, diff.base);
     }
-    let mut lines: Vec<String> = diff
-        .rows
-        .iter()
-        .map(|r| {
-            let value = match (&r.old_value, &r.new_value) {
-                (Some(old), Some(new)) => format!("{old} -> {new}"),
-                (Some(v), None) | (None, Some(v)) => v.clone(),
-                (None, None) => String::new(),
-            };
-            format!("{} {} {}: {value}", r.change, r.kind, r.table_name)
-        })
-        .collect();
-    if diff.truncated {
-        lines.push("... and more".into());
+    // The default database goes without saying.
+    let of_database = |name: &str| match name {
+        "postgres" => String::new(),
+        name => format!(" in database {name}"),
+    };
+    let mut parts = Vec::new();
+    for c in &diff.schema {
+        let change = match c.change {
+            Change::Added => "Added",
+            Change::Removed => "Removed",
+            Change::Modified => "Changed",
+        };
+        let place = of_database(&c.database);
+        parts.push(format!("{change} {} {}{place}\n{}", c.kind, c.name, c.diff));
     }
-    lines.join("\n")
+    for t in &diff.tables {
+        let place = of_database(&t.database);
+        let at_least = if t.truncated { "at least " } else { "" };
+        let mut lines = vec![format!(
+            "Rows of {}{place}: {at_least}{} added, {} removed, {} modified",
+            t.name, t.added, t.removed, t.modified
+        )];
+        if !t.not_compared.is_empty() {
+            let columns = t.not_compared.join(", ");
+            lines.push(format!("  (new columns not compared: {columns})"));
+        }
+        lines.extend(t.samples.iter().map(describe_row));
+        if (t.samples.len() as u64) < t.added + t.removed + t.modified {
+            lines.push("  ...".into());
+        }
+        parts.push(lines.join("\n"));
+    }
+    parts.join("\n\n")
+}
+
+fn describe_row(row: &RowSample) -> String {
+    let (before, after) = (row.before.as_ref(), row.after.as_ref());
+    let sign = match row.change {
+        Change::Added => '+',
+        Change::Removed => '-',
+        Change::Modified => '~',
+    };
+    let text = |value: &Option<String>| match value {
+        Some(text) => format!("{text:?}"),
+        None => "NULL".into(),
+    };
+    let names = before
+        .into_iter()
+        .chain(after)
+        .flat_map(|cells| cells.keys());
+    let names: BTreeSet<&String> = names.collect();
+    let cells = names.into_iter().map(|name| {
+        let old = before.and_then(|cells| cells.get(name));
+        let new = after.and_then(|cells| cells.get(name));
+        match (old, new) {
+            (Some(old), Some(new)) if old != new => {
+                format!("{name}={} -> {}", text(old), text(new))
+            }
+            (Some(value), _) | (_, Some(value)) => format!("{name}={}", text(value)),
+            (None, None) => String::new(),
+        }
+    });
+    format!("  {sign} {}", cells.collect::<Vec<_>>().join(", "))
 }
 
 /// `ms` since 1970 as an RFC 3339 time.

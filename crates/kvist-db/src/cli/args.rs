@@ -10,6 +10,7 @@ use super::env_file::is_variable_name;
 use super::exec::ExecOptions;
 use super::import::{ImportOptions, ImportTarget};
 use super::sync::SyncOptions;
+use crate::MAX_SAMPLES;
 
 pub const USAGE: &str = "\
 Kvist: a Postgres-compatible database that branches instantly
@@ -24,8 +25,9 @@ Manage branches of the running server:
   kvistdb branch list               List branches
   kvistdb branch url <NAME>         Print a branch's connection string
   kvistdb branch info <NAME>        Show a branch and when it expires
-  kvistdb branch diff <NAME> [--base <BRANCH>]
-                                    Show what a branch changed
+  kvistdb branch diff <NAME> [--base <BRANCH>] [--samples <N>]
+                                    Show what a branch changed: definitions, and how many
+                                    rows of each table
   kvistdb branch reset <NAME> [--from <BRANCH>]
                                     Replace a branch with a fresh copy
   kvistdb branch delete <NAME>      Delete a branch
@@ -56,6 +58,7 @@ Options:
                      Older history is dropped hourly; branches are always kept
   --from <BRANCH>    Branch to copy. Default: main
   --base <BRANCH>    Branch to compare with. Default: main
+  --samples <N>      Changed rows to show of each table, up to 100. Default: 3
   --at <TIME>        Copy the branch as it was, e.g. -5m, -2h or a timestamp
   --ttl <DURATION>   Delete the branch after this time, e.g. 30m, 2h or 1d
   --ephemeral        Delete the branch when the command ends
@@ -126,6 +129,7 @@ pub enum Action {
     Diff {
         name: String,
         base: Option<String>,
+        samples: Option<usize>,
     },
     Reset {
         name: String,
@@ -198,6 +202,7 @@ pub fn parse_args(
     let mut at = None;
     let mut ttl = None;
     let mut base = None;
+    let mut samples = None;
     let mut url = None;
     let mut api_key = None;
     let mut project = None;
@@ -252,6 +257,12 @@ pub fn parse_args(
             "--at" => at = Some(value_str()?),
             "--ttl" => ttl = Some(parse_ttl(&value_str()?)?),
             "--base" => base = Some(value_str()?),
+            "--samples" => {
+                let v = value_str()?;
+                let count = v.parse().ok().filter(|&n| n <= MAX_SAMPLES);
+                let bad = || format!("--samples needs a number up to {MAX_SAMPLES}, not {v}");
+                samples = Some(count.ok_or_else(bad)?);
+            }
             "--url" | "--api-key" | "--project" | "--name" | "--parent" | "--branch" => {
                 let value = value_str()?;
                 // Most likely a variable that is not set.
@@ -295,7 +306,7 @@ pub fn parse_args(
         ["branch", action, ..] => match action {
             "create" => &["--from", "--at", "--ttl"],
             "reset" => &["--from"],
-            "diff" => &["--base"],
+            "diff" => &["--base", "--samples"],
             "exec" => &["--from", "--ttl", "--ephemeral"],
             "sync" => &[
                 "--name",
@@ -328,6 +339,7 @@ pub fn parse_args(
         ["branch", "diff", n] => Some(Action::Diff {
             name: name(n),
             base,
+            samples,
         }),
         ["branch", "reset", n] => Some(Action::Reset {
             name: name(n),
@@ -527,8 +539,8 @@ mod tests {
                 && o.retention == Some(Duration::from_secs(7200))
         ));
         assert!(matches!(
-            parse("branch diff a --base b --json"),
-            Ok(Command::Branch { json: true, action: Action::Diff { name, base }, .. })
+            parse("branch diff a --base b --samples 9 --json"),
+            Ok(Command::Branch { json: true, action: Action::Diff { name, base, samples: Some(9) }, .. })
                 if name == "a" && base.as_deref() == Some("b")
         ));
         // Everything after `--` belongs to the command.
@@ -540,6 +552,8 @@ mod tests {
         for bad in [
             "branch",
             "branch create",
+            "branch diff a --samples 101",
+            "branch diff a --samples -1",
             "brnach list",
             "--password x",
             "--listen",

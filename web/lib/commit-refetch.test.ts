@@ -62,10 +62,10 @@ test("a refetch marks queries stale that no component shows", async () => {
 const branch = (id: string, slug: string, projectId = "p") => ({ branch: { id, slug, projectId } });
 const historyOf = (branchId: string) => ["branches", "historyGroups", { branchId, bucket: "minute" }];
 const headOf = (branchId: string) => ["branches", "historyHead", { branchId }];
-const diffOf = (sourceBranchId: string, targetBranchId: string) => [
+const diffOf = (branchId: string, baseBranchId: string) => [
   "branches",
-  "dataDiff",
-  { sourceBranchId, targetBranchId },
+  "diff",
+  { branchId, baseBranchId },
 ];
 const rowsOf = (branchId: string) => ["explorer", "rows", { branchId, table: "t" }];
 
@@ -122,21 +122,21 @@ test("a slow diff doesn't hold back tables, and is stale once it arrives", async
 
 test("a diff is current until one of its branches moves, also while it is loading", async () => {
   const client = new QueryClient();
-  const input = { sourceBranchId: "2", targetBranchId: "1" };
-  const now = { sourceCommit: 7, targetCommit: 3 };
+  const input = { branchId: "2", baseBranchId: "1" };
+  const now = { branchCommit: 7, baseCommit: 3 };
   const isCurrent = () => isDiffCurrent(client, input, async () => ({ ...now }));
   const diff = answer<typeof now>();
   const loading = client.fetchQuery({ queryKey: diffOf("2", "1"), queryFn: () => diff.promise });
 
   const whileLoading = isCurrent();
-  now.sourceCommit = 8;
-  diff.give({ sourceCommit: 7, targetCommit: 3 });
+  now.branchCommit = 8;
+  diff.give({ branchCommit: 7, baseCommit: 3 });
   await loading;
   expect(await whileLoading).toBe(false);
 
   client.setQueryData(diffOf("2", "1"), { ...now });
   expect(await isCurrent()).toBe(true);
-  now.targetCommit = 2; // the target was reset
+  now.baseCommit = 2; // the base was reset
   expect(await isCurrent()).toBe(false);
   client.clear();
 });
