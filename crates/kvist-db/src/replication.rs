@@ -19,10 +19,14 @@ use kvist_store::{
     DirLock, FIRST_DATA_PAGE, KvistStore, OsFileIo, PAGE_SIZE, PageId, SimIo, StoreConfig,
     SystemClock,
 };
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::tiering::hmac_sha256;
 
@@ -59,6 +63,258 @@ fn denied(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg)
 }
 
+fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn load_certs_from_pem_file(path: &Path) -> std::io::Result<Vec<CertificateDer<'static>>> {
+    let bad = |e: &dyn std::fmt::Display| std::io::Error::other(format!("{}: {e}", path.display()));
+    let certs = CertificateDer::pem_file_iter(path)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(|e| bad(&e))?;
+    if certs.is_empty() {
+        return Err(bad(&"no certificates found"));
+    }
+    Ok(certs)
+}
+
+fn load_private_key_from_pem_file(path: &Path) -> std::io::Result<PrivateKeyDer<'static>> {
+    PrivateKeyDer::from_pem_file(path)
+        .map_err(|e| std::io::Error::other(format!("{}: {e}", path.display())))
+}
+
+fn load_root_store_from_pem_file(path: &Path) -> std::io::Result<RootCertStore> {
+    let certs = load_certs_from_pem_file(path)?;
+    let mut roots = RootCertStore::empty();
+    for cert in certs {
+        roots
+            .add(cert)
+            .map_err(|e| std::io::Error::other(format!("{}: {e}", path.display())))?;
+    }
+    Ok(roots)
+}
+
+fn parse_server_name(name: &str) -> std::io::Result<ServerName<'static>> {
+    ServerName::try_from(name.to_string()).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid TLS server name '{name}': {e}"),
+        )
+    })
+}
+
+/// TLS settings for [`ReplicationPrimary`], loaded from PEM files.
+#[derive(Debug, Clone)]
+pub struct ReplicationServerTls {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+    /// Optional PEM file of CA certificate(s) used to verify replica client certificates (mTLS).
+    pub client_ca_path: Option<PathBuf>,
+}
+
+impl ReplicationServerTls {
+    pub fn new(cert_path: impl Into<PathBuf>, key_path: impl Into<PathBuf>) -> Self {
+        Self {
+            cert_path: cert_path.into(),
+            key_path: key_path.into(),
+            client_ca_path: None,
+        }
+    }
+
+    /// Require replicas to present a client certificate signed by the CA(s) in `ca_path` (mTLS).
+    pub fn with_client_ca(mut self, ca_path: impl Into<PathBuf>) -> Self {
+        self.client_ca_path = Some(ca_path.into());
+        self
+    }
+
+    /// Load PEM files and build a [`rustls::ServerConfig`].
+    pub fn build_config(&self) -> std::io::Result<Arc<ServerConfig>> {
+        let certs = load_certs_from_pem_file(&self.cert_path)?;
+        let key = load_private_key_from_pem_file(&self.key_path)?;
+        let provider = tls_crypto_provider();
+        let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .map_err(std::io::Error::other)?;
+        let config = match &self.client_ca_path {
+            Some(ca_path) => {
+                let roots = load_root_store_from_pem_file(ca_path)?;
+                let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    provider,
+                )
+                .build()
+                .map_err(std::io::Error::other)?;
+                builder
+                    .with_client_cert_verifier(verifier)
+                    .with_single_cert(certs, key)
+            }
+            None => builder.with_no_client_auth().with_single_cert(certs, key),
+        }
+        .map_err(|e| std::io::Error::other(format!("{}: {e}", self.cert_path.display())))?;
+        Ok(Arc::new(config))
+    }
+}
+
+/// TLS settings for [`ReplicationReplica`].
+#[derive(Debug, Clone, Default)]
+pub struct ReplicationClientTls {
+    /// Optional PEM file of trusted CA certificate(s) for private or self-signed primary certs.
+    /// When `None`, the built-in `webpki-roots` bundle is used.
+    pub ca_cert_path: Option<PathBuf>,
+    /// Optional TLS server name (SNI and certificate verification). Defaults to the dial host/IP.
+    pub server_name: Option<String>,
+    /// Optional client certificate and private key PEM paths for mutual TLS (mTLS).
+    pub client_identity: Option<(PathBuf, PathBuf)>,
+}
+
+impl ReplicationClientTls {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Trust the CA certificate(s) in `ca_path` instead of the default `webpki-roots` bundle.
+    pub fn with_ca_cert(mut self, ca_path: impl Into<PathBuf>) -> Self {
+        self.ca_cert_path = Some(ca_path.into());
+        self
+    }
+
+    /// Override the TLS server name (SNI and certificate hostname/IP check).
+    pub fn with_server_name(mut self, server_name: impl Into<String>) -> Self {
+        self.server_name = Some(server_name.into());
+        self
+    }
+
+    /// Present a client certificate and private key during the TLS handshake (mTLS).
+    pub fn with_client_identity(
+        mut self,
+        cert_path: impl Into<PathBuf>,
+        key_path: impl Into<PathBuf>,
+    ) -> Self {
+        self.client_identity = Some((cert_path.into(), key_path.into()));
+        self
+    }
+
+    /// Build a [`rustls::ClientConfig`] from these settings.
+    pub fn build_config(&self) -> std::io::Result<Arc<ClientConfig>> {
+        let roots = match &self.ca_cert_path {
+            Some(ca_path) => load_root_store_from_pem_file(ca_path)?,
+            None => RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            },
+        };
+        let provider = tls_crypto_provider();
+        let builder = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(std::io::Error::other)?
+            .with_root_certificates(roots);
+        let config = match &self.client_identity {
+            Some((cert_path, key_path)) => {
+                let certs = load_certs_from_pem_file(cert_path)?;
+                let key = load_private_key_from_pem_file(key_path)?;
+                builder
+                    .with_client_auth_cert(certs, key)
+                    .map_err(|e| std::io::Error::other(format!("{}: {e}", cert_path.display())))?
+            }
+            None => builder.with_no_client_auth(),
+        };
+        Ok(Arc::new(config))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PrimaryEndpoint {
+    Addr(SocketAddr),
+    HostPort { host: String, port: u16 },
+}
+
+impl PrimaryEndpoint {
+    fn parse(endpoint: &str) -> std::io::Result<(Self, bool)> {
+        let (use_tls, authority) = match endpoint.split_once("://") {
+            Some(("tls", rest)) => (true, rest),
+            Some(("tcp", rest)) => (false, rest),
+            Some((scheme, _)) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "unsupported replication scheme '{scheme}://' (expected tls:// or tcp://)"
+                    ),
+                ));
+            }
+            None => (false, endpoint),
+        };
+        if authority.is_empty()
+            || authority.contains(['/', '?', '#', '@'])
+            || authority.chars().any(char::is_whitespace)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid replication endpoint: '{endpoint}'"),
+            ));
+        }
+        if let Ok(addr) = authority.parse::<SocketAddr>() {
+            if addr.port() == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("replication endpoint port must be non-zero: '{endpoint}'"),
+                ));
+            }
+            return Ok((Self::Addr(addr), use_tls));
+        }
+        let Some((host, port_str)) = authority.rsplit_once(':') else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("replication endpoint must include host:port: '{endpoint}'"),
+            ));
+        };
+        if host.is_empty() || host.contains(['[', ']', ':']) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid replication host in endpoint: '{endpoint}'"),
+            ));
+        }
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid port in replication endpoint: '{endpoint}'"),
+            ));
+        }
+        let port: u16 = port_str.parse().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid port in replication endpoint: '{endpoint}'"),
+            )
+        })?;
+        if port == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("replication endpoint port must be non-zero: '{endpoint}'"),
+            ));
+        }
+        Ok((
+            Self::HostPort {
+                host: host.to_string(),
+                port,
+            },
+            use_tls,
+        ))
+    }
+
+    async fn connect(&self) -> std::io::Result<TcpStream> {
+        match self {
+            Self::Addr(addr) => TcpStream::connect(addr).await,
+            Self::HostPort { host, port } => TcpStream::connect((host.as_str(), *port)).await,
+        }
+    }
+
+    fn default_server_name(&self) -> std::io::Result<ServerName<'static>> {
+        match self {
+            Self::Addr(addr) => Ok(ServerName::from(addr.ip())),
+            Self::HostPort { host, .. } => parse_server_name(host),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ReplicaSyncReport {
     pub generation: u64,
@@ -66,10 +322,11 @@ pub struct ReplicaSyncReport {
     pub total_pages: u64,
 }
 
-/// Primary replication server: serves incremental 4KB CoW page deltas over TCP.
+/// Primary replication server: serves incremental 4KB CoW page deltas over TCP (optionally TLS).
 pub struct ReplicationPrimary {
     store: KvistStore,
     secret: String,
+    tls: Option<TlsAcceptor>,
 }
 
 impl ReplicationPrimary {
@@ -77,13 +334,26 @@ impl ReplicationPrimary {
         Self {
             store,
             secret: String::new(),
+            tls: None,
         }
     }
 
-    /// Only serve replicas that know `secret`. Required to listen beyond loopback. The page
-    /// stream itself is not encrypted; use a private network or tunnel.
+    /// Only serve replicas that know `secret`. Required to listen beyond loopback.
+    /// Enable TLS with [`Self::with_tls`] or [`Self::with_tls_config`] to encrypt the page stream.
     pub fn with_secret(mut self, secret: impl Into<String>) -> Self {
         self.secret = secret.into();
+        self
+    }
+
+    /// Require TLS on all incoming replication connections using PEM certificate/key files
+    /// (and optional client CA for mTLS).
+    pub fn with_tls(self, tls: &ReplicationServerTls) -> std::io::Result<Self> {
+        Ok(self.with_tls_config(tls.build_config()?))
+    }
+
+    /// Require TLS on all incoming replication connections using a pre-built `rustls` config.
+    pub fn with_tls_config(mut self, config: Arc<ServerConfig>) -> Self {
+        self.tls = Some(TlsAcceptor::from(config));
         self
     }
 
@@ -115,8 +385,26 @@ impl ReplicationPrimary {
                     };
                     let store = self.store.clone();
                     let secret = self.secret.clone();
+                    let tls = self.tls.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = handle_replica_conn(stream, store, &secret).await {
+                        let res = match tls {
+                            Some(acceptor) => {
+                                match tokio::time::timeout(
+                                    HANDSHAKE_TIMEOUT,
+                                    acceptor.accept(stream),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(tls_stream)) => {
+                                        handle_replica_conn(tls_stream, store, &secret).await
+                                    }
+                                    Ok(Err(e)) => Err(e),
+                                    Err(elapsed) => Err(elapsed.into()),
+                                }
+                            }
+                            None => handle_replica_conn(stream, store, &secret).await,
+                        };
+                        if let Err(e) = res {
                             tracing::warn!(error = %e, "replication connection failed");
                         }
                     });
@@ -127,14 +415,21 @@ impl ReplicationPrimary {
     }
 }
 
-async fn handle_replica_conn(
-    mut stream: TcpStream,
+async fn handle_replica_conn<S>(
+    mut stream: S,
     store: KvistStore,
     secret: &str,
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // Handshake: -> [32B server nonce]  <- [4B magic] [32B client nonce] [32B mac]  -> [32B mac]
     let server_nonce: [u8; 32] = rand::random();
-    stream.write_all(&server_nonce).await?;
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        stream.write_all(&server_nonce).await?;
+        stream.flush().await
+    })
+    .await??;
     let mut hello = [0u8; 68];
     tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut hello)).await??;
     if &hello[..4] != REPL_MAGIC {
@@ -149,14 +444,12 @@ async fn handle_replica_conn(
     if !mac_matches(&mac, &expected) {
         return Err(denied("replica presented a wrong replication secret"));
     }
-    stream
-        .write_all(&handshake_mac(
-            secret,
-            b"primary",
-            &server_nonce,
-            &client_nonce,
-        ))
-        .await?;
+    let proof = handshake_mac(secret, b"primary", &server_nonce, &client_nonce);
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        stream.write_all(&proof).await?;
+        stream.flush().await
+    })
+    .await??;
 
     // Request format: [4B known_count] { [8B page_id] [32B sha256] }*
     // Pages that the primary does not have (any more, after a vacuum) are skipped, so the memory
@@ -262,6 +555,7 @@ async fn handle_replica_conn(
         writer.flush().await
     })
     .await??;
+    let _ = tokio::time::timeout(REQUEST_TIMEOUT, writer.shutdown()).await;
     let _ = producer.await;
     Ok(())
 }
@@ -337,32 +631,84 @@ fn invalid(what: impl Into<String>) -> std::io::Error {
 }
 
 /// Read-Replica client: pulls ONLY changed 4KB CoW pages from a `ReplicationPrimary` over TCP
-/// and atomically refreshes its local `KvistStore` with zero WAL replay!
+/// (optionally TLS) and atomically refreshes its local `KvistStore` with zero WAL replay!
 ///
 /// The primary has to confirm what it sent, which older versions do not do: upgrade it first.
 pub struct ReplicationReplica {
-    primary_addr: SocketAddr,
+    endpoint: PrimaryEndpoint,
     local_dir: PathBuf,
     store: Option<KvistStore>,
     secret: String,
     timeout: Duration,
+    tls: Option<TlsConnector>,
+    server_name: Option<ServerName<'static>>,
 }
 
 impl ReplicationReplica {
     pub fn new(primary_addr: SocketAddr, local_dir: impl Into<PathBuf>) -> Self {
         Self {
-            primary_addr,
+            endpoint: PrimaryEndpoint::Addr(primary_addr),
             local_dir: local_dir.into(),
             store: None,
             secret: String::new(),
             timeout: REQUEST_TIMEOUT,
+            tls: None,
+            server_name: None,
         }
+    }
+
+    /// Connect to a primary by URL or `host:port`.
+    ///
+    /// - `tls://host:port` enables TLS using the default `webpki-roots` trust store and `host` as
+    ///   the TLS server name (SNI). Call [`Self::with_tls`] to override the CA, SNI, or client cert.
+    /// - `tcp://host:port` or `host:port` connects over plaintext unless TLS is configured.
+    pub fn from_url(endpoint: &str, local_dir: impl Into<PathBuf>) -> std::io::Result<Self> {
+        let (parsed, use_tls) = PrimaryEndpoint::parse(endpoint)?;
+        let tls = if use_tls {
+            Some(TlsConnector::from(
+                ReplicationClientTls::new().build_config()?,
+            ))
+        } else {
+            None
+        };
+        Ok(Self {
+            endpoint: parsed,
+            local_dir: local_dir.into(),
+            store: None,
+            secret: String::new(),
+            timeout: REQUEST_TIMEOUT,
+            tls,
+            server_name: None,
+        })
     }
 
     /// The secret given to [`ReplicationPrimary::with_secret`].
     pub fn with_secret(mut self, secret: impl Into<String>) -> Self {
         self.secret = secret.into();
         self
+    }
+
+    /// Enable TLS using [`ReplicationClientTls`] (custom CA or default `webpki-roots`, optional
+    /// SNI override, and optional mTLS client certificate/key).
+    pub fn with_tls(mut self, tls: &ReplicationClientTls) -> std::io::Result<Self> {
+        let config = tls.build_config()?;
+        if let Some(name) = &tls.server_name {
+            self.server_name = Some(parse_server_name(name)?);
+        }
+        self.tls = Some(TlsConnector::from(config));
+        Ok(self)
+    }
+
+    /// Enable TLS using a pre-built [`rustls::ClientConfig`].
+    pub fn with_tls_config(mut self, config: Arc<ClientConfig>) -> Self {
+        self.tls = Some(TlsConnector::from(config));
+        self
+    }
+
+    /// Override the TLS server name (SNI and certificate verification) when TLS is enabled.
+    pub fn with_server_name(mut self, server_name: impl Into<String>) -> std::io::Result<Self> {
+        self.server_name = Some(parse_server_name(&server_name.into())?);
+        Ok(self)
     }
 
     /// Give up on a primary that is silent for this long. It gets 60 times as long to prepare its
@@ -376,21 +722,66 @@ impl ReplicationReplica {
         self.store.as_ref()
     }
 
+    /// Validate TLS settings before doing any disk or network I/O.
+    fn resolve_tls_server_name(&self) -> std::io::Result<Option<ServerName<'static>>> {
+        if self.tls.is_none() {
+            if self.server_name.is_some() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "TLS server_name is set, but TLS is not enabled on this replica",
+                ));
+            }
+            return Ok(None);
+        }
+        match &self.server_name {
+            Some(name) => Ok(Some(name.clone())),
+            None => self.endpoint.default_server_name().map(Some),
+        }
+    }
+
     /// Get the changed pages from the primary, and write them to `staged`.
     async fn receive(
         &self,
         staged: &mut StagedFile,
         known: &HashMap<PageId, [u8; 32]>,
+        tls_server_name: Option<ServerName<'static>>,
     ) -> std::io::Result<ReplicaSyncReport> {
         let limit = self.timeout;
-        let mut stream =
-            tokio::time::timeout(limit, TcpStream::connect(self.primary_addr)).await??;
+        let tcp = tokio::time::timeout(limit, self.endpoint.connect()).await??;
+        match (&self.tls, tls_server_name) {
+            (Some(connector), Some(server_name)) => {
+                let tls_stream =
+                    tokio::time::timeout(limit, connector.connect(server_name, tcp)).await??;
+                self.receive_over(tls_stream, staged, known).await
+            }
+            (None, None) => self.receive_over(tcp, staged, known).await,
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "inconsistent TLS configuration on replication replica",
+            )),
+        }
+    }
+
+    async fn receive_over<S>(
+        &self,
+        mut stream: S,
+        staged: &mut StagedFile,
+        known: &HashMap<PageId, [u8; 32]>,
+    ) -> std::io::Result<ReplicaSyncReport>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let limit = self.timeout;
         let mut server_nonce = [0u8; 32];
         tokio::time::timeout(limit, stream.read_exact(&mut server_nonce)).await??;
         let client_nonce: [u8; 32] = rand::random();
         let mac = handshake_mac(&self.secret, b"replica", &server_nonce, &client_nonce);
         let hello = [REPL_MAGIC.as_slice(), &client_nonce, &mac].concat();
-        tokio::time::timeout(limit, stream.write_all(&hello)).await??;
+        tokio::time::timeout(limit, async {
+            stream.write_all(&hello).await?;
+            stream.flush().await
+        })
+        .await??;
         let mut proof = [0u8; 32];
         tokio::time::timeout(limit, stream.read_exact(&mut proof))
             .await?
@@ -462,6 +853,7 @@ impl ReplicationReplica {
                 "the pages from the primary were damaged on the way",
             ));
         }
+        let _ = tokio::time::timeout(limit, stream.shutdown()).await;
         staged.file.sync_all()?;
         Ok(ReplicaSyncReport {
             generation,
@@ -474,6 +866,7 @@ impl ReplicationReplica {
     ///
     /// If this fails, or its future is dropped, the replica stays as it was.
     pub async fn sync_once(&mut self) -> std::io::Result<ReplicaSyncReport> {
+        let tls_server_name = self.resolve_tls_server_name()?;
         let data_path = self.local_dir.join("kvist.data");
         let wal_path = self.local_dir.join("kvist.wal");
         let wal_bak = self.local_dir.join("kvist.wal.sync_bak");
@@ -494,7 +887,7 @@ impl ReplicationReplica {
         })
         .await
         .map_err(std::io::Error::other)??;
-        let report = self.receive(&mut staged, &known).await?;
+        let report = self.receive(&mut staged, &known, tls_server_name).await?;
 
         // Never replace a working replica with something that cannot be opened.
         let staged_io = OsFileIo::open(&staged.path);
@@ -630,5 +1023,80 @@ mod tests {
         let open = ReplicationPrimary::new(prim_db.store().clone());
         assert!(open.serve(listener, rx).await.is_err());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_replication_endpoints_and_rejects_bad_urls() {
+        let (ep, tls) = PrimaryEndpoint::parse("tls://primary.kvist.local:5433").unwrap();
+        assert!(tls);
+        assert_eq!(
+            ep.default_server_name().unwrap(),
+            ServerName::try_from("primary.kvist.local".to_string()).unwrap()
+        );
+
+        let (ep, tls) = PrimaryEndpoint::parse("tls://127.0.0.1:5433").unwrap();
+        assert!(tls);
+        assert_eq!(
+            ep.default_server_name().unwrap(),
+            ServerName::try_from("127.0.0.1".to_string()).unwrap()
+        );
+
+        let (ep, tls) = PrimaryEndpoint::parse("tls://[::1]:5433").unwrap();
+        assert!(tls);
+        assert_eq!(
+            ep.default_server_name().unwrap(),
+            ServerName::try_from("::1".to_string()).unwrap()
+        );
+
+        let (_, tls) = PrimaryEndpoint::parse("tcp://primary.kvist.local:5433").unwrap();
+        assert!(!tls);
+        let (_, tls) = PrimaryEndpoint::parse("127.0.0.1:5433").unwrap();
+        assert!(!tls);
+
+        for bad in [
+            "",
+            "http://primary.kvist.local:5433",
+            "tls://primary.kvist.local",
+            "tls://primary.kvist.local:0",
+            "tls://127.0.0.1:0",
+            "tls://127.0.0.1:+5433",
+            "tls://primary.kvist.local:+5433",
+            "tls://:5433",
+            "tls://primary.kvist.local:5433/extra",
+            "tls://user@primary.kvist.local:5433",
+            "tls://::1:5433",
+            "tls://bad host:5433",
+        ] {
+            assert!(
+                PrimaryEndpoint::parse(bad).is_err(),
+                "expected error for endpoint '{bad}'"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let replica = ReplicationReplica::from_url("tls://primary.kvist.local:5433", dir.path())
+            .expect("tls:// URL should enable default TLS config");
+        assert!(replica.tls.is_some());
+
+        // Internal service hostnames (e.g. Docker/Compose names with underscores) can override SNI.
+        let overridden = ReplicationReplica::from_url("tls://kvist_primary:5433", dir.path())
+            .unwrap()
+            .with_server_name("primary.kvist.local")
+            .unwrap();
+        assert_eq!(
+            overridden.resolve_tls_server_name().unwrap(),
+            Some(ServerName::try_from("primary.kvist.local".to_string()).unwrap())
+        );
+
+        let plain = ReplicationReplica::from_url("tcp://127.0.0.1:5433", dir.path())
+            .expect("tcp:// URL should default to plaintext");
+        assert!(plain.tls.is_none());
+
+        // Setting server_name without enabling TLS must fail closed.
+        let misconfigured = plain.with_server_name("primary.kvist.local").unwrap();
+        assert_eq!(
+            misconfigured.resolve_tls_server_name().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
     }
 }

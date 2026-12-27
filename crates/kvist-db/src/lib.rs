@@ -41,7 +41,10 @@ pub use manager::{
     BackupExport, BranchBackend, KvistDbBenchStep, KvistDbBranchCreated, KvistDbManager,
     PreparedRestore, check_disk_space, interrupted_restore, partial_backup_id,
 };
-pub use replication::{ReplicaSyncReport, ReplicationPrimary, ReplicationReplica};
+pub use replication::{
+    ReplicaSyncReport, ReplicationClientTls, ReplicationPrimary, ReplicationReplica,
+    ReplicationServerTls,
+};
 pub use tiering::{
     LocalObjectStore, ObjectStore, RemoteBranchRef, S3Config, S3HttpObjectStore, TierError,
     TierManifest, TierSyncReport, TieredIoStats, TieredStorageIo, cold_recover_from_object_store,
