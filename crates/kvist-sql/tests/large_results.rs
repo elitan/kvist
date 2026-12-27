@@ -68,9 +68,75 @@ fn text(result: &Result) -> String {
     match result {
         Ok((columns, rows)) => format!("{columns:?} {rows:?}"),
         // Another row may be the first one to fail, in the WHERE or the select list.
-        Err(e) if ["22012", "22P02"].contains(&e.sqlstate()) => BAD_ROW.into(),
+        Err(e) if e.sqlstate().starts_with("22") => BAD_ROW.into(),
         Err(e) => e.sqlstate().to_string(),
     }
+}
+
+/// An expression for a select list of the table `ints`.
+fn expression(rng: &mut StdRng, depth: usize) -> String {
+    let columns = [
+        "id", "n", "k", "v", "big", "d", "f", "ts", "lt", "j", "u", "m", "t.n",
+    ];
+    let constants = [
+        "1",
+        "0",
+        "2.5",
+        "'x'",
+        "'7'",
+        "NULL",
+        "true",
+        "3000000000",
+        "current_date",
+        "$1",
+    ];
+    if depth == 0 {
+        return match rng.random_bool(0.8) {
+            true => columns.choose(rng).unwrap().to_string(),
+            false => constants.choose(rng).unwrap().to_string(),
+        };
+    }
+    let forms = [
+        "(# + #)",
+        "(# * #)",
+        "(# - #)",
+        "(n / #)",
+        "(# || #)",
+        "(v || ' ' || #)",
+        "(# = #)",
+        "(# > n AND # < 5)",
+        "coalesce(#, #)",
+        "nullif(#, #)",
+        "greatest(#, n)",
+        "CASE WHEN n > 4 THEN # ELSE # END",
+        "CASE # WHEN 3 THEN # END",
+        "lower(#)",
+        "length(#)",
+        "left(#, n)",
+        "concat(#, '-', #)",
+        "abs(#)",
+        "round(#, 1)",
+        "(#)::text",
+        "(#)::int",
+        "(#)::numeric",
+        "date_trunc('month', ts)",
+        "extract(epoch FROM ts)",
+        "extract(day FROM lt)",
+        "(j->'a')",
+        "(j->>'a')",
+        "(# IS NULL)",
+        "(# IN (1, 2, #))",
+        "(NOT # BETWEEN 1 AND #)",
+        "-(#)",
+    ];
+    let mut out = String::new();
+    for c in forms.choose(rng).unwrap().chars() {
+        match c {
+            '#' => out += &expression(rng, depth - 1),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[test]
@@ -248,6 +314,19 @@ fn the_rows_are_the_same_as_at_once() {
         };
         let output = pick(&outputs, 0.6);
         let table = pick(&tables, 0.5);
+        let is_computed = table == "ints t" && rng.random_bool(0.4);
+        let computed = (0..rng.random_range(1..4))
+            .map(|_| {
+                let depth = rng.random_range(0..3);
+                expression(&mut rng, depth)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let output = if is_computed { &computed } else { output };
+        let mut pick = |list: &[&'static str], other: f64| match rng.random_bool(other) {
+            true => *list.choose(&mut rng).unwrap(),
+            false => list[0],
+        };
         let rest = [
             pick(&conditions, 0.5),
             pick(&orders, 0.5),
@@ -308,6 +387,221 @@ fn the_rows_are_the_same_as_at_once() {
         worked += usize::from(is_ok);
     }
     assert!(parted > 400 && worked > 2_500, "{parted} {worked}");
+}
+
+/// The type of a column is told before its first value is known. Here the first part only has NULLs.
+#[test]
+fn expressions_have_the_type_that_was_told() {
+    let _alone = alone(1);
+    let st = store();
+    let mut s = sess(&st);
+    let columns = [
+        ("bool", ["true", "false", "true"]),
+        ("smallint", ["2", "-1", "32767"]),
+        ("int", ["3", "0", "2147483647"]),
+        ("bigint", ["4", "-2", "9223372036854775807"]),
+        ("real", ["1.5", "0", "3e30"]),
+        ("double precision", ["2.25", "-1", "'NaN'"]),
+        ("numeric", ["1.50", "0", "99999999999999999999.5"]),
+        ("text", ["'1'", "'a b'", "'2026-01-05'"]),
+        ("uuid", ["'00000000-0000-0000-0000-000000000001'"; 3]),
+        ("jsonb", ["'{\"a\": 1}'", "'[1, {\"a\": \"x\"}]'", "'7'"]),
+        ("date", ["'2026-01-05'", "'1999-12-31'", "'0044-03-15 BC'"]),
+        ("time", ["'10:30'", "'00:00'", "'23:59:59.5'"]),
+        (
+            "timestamp",
+            [
+                "'2026-01-05 10:00'",
+                "'1999-12-31'",
+                "'2100-02-28 23:59:59.999999'",
+            ],
+        ),
+        (
+            "timestamptz",
+            [
+                "'2026-01-05 10:00+00'",
+                "'1999-12-31'",
+                "'2100-02-28 23:59:59.999999'",
+            ],
+        ),
+        ("interval", ["'1 day'", "'-3 hours'", "'2 years 5 minutes'"]),
+    ];
+    let types: Vec<_> = columns.iter().map(|(t, _)| *t).collect();
+    let list: Vec<_> = (types.iter().enumerate())
+        .map(|(i, t)| format!("c{i} {t}"))
+        .collect();
+    run(
+        &mut s,
+        &format!("CREATE TABLE t (id INT PRIMARY KEY, {})", list.join(", ")),
+    );
+    run(&mut s, "INSERT INTO t (id) VALUES (0)");
+    for row in 0..3 {
+        let values: Vec<_> = columns.iter().map(|(_, v)| v[row]).collect();
+        let values = values.join(", ");
+        run(
+            &mut s,
+            &format!("INSERT INTO t VALUES ({}, {values})", row + 1),
+        );
+    }
+
+    // This also stops the clock.
+    let commit = st.branch_head("main").unwrap().0;
+    run(&mut s, &format!("SET kvist.as_of_commit = {commit}"));
+
+    // `#` is a column of any type, and `@` another one.
+    let mut forms: Vec<String> = [
+        "-#",
+        "NOT #",
+        "# IS NULL",
+        "# BETWEEN # AND @",
+        "# IN (1, @)",
+        "# IN ('1', #)",
+        "# LIKE '1%'",
+        "# ILIKE @",
+        "# -> 'a'",
+        "# ->> 'a'",
+        "# -> 1",
+        "# ->> @",
+        "# #> '{1,a}'",
+        "# #>> '{1,a}'",
+        "# + 1",
+        "1 - #",
+        "# * 1.5",
+        "# / 2",
+        "# % 2",
+        "# || 'x'",
+        "# = '1'",
+        "# + '1'",
+        "# - interval '1 day'",
+        "# > 1 OR @ IS NULL",
+        "# AND @",
+        "CASE WHEN id > 1 THEN # END",
+        "CASE WHEN id > 1 THEN # ELSE @ END",
+        "CASE WHEN id > 1 THEN # ELSE '1' END",
+        "CASE # WHEN @ THEN 1 ELSE 2.5 END",
+        "CASE WHEN # THEN 1 ELSE 3000000000 END",
+        "'x'",
+        "NULL",
+        "id, NULL || #",
+        "abs(#)",
+        "btrim(#, '1')",
+        "ceil(#)",
+        "ceiling(#)",
+        "char_length(#)",
+        "character_length(#)",
+        "coalesce(#, @)",
+        "coalesce(#, '1')",
+        "coalesce(NULL, #, 1)",
+        "coalesce(NULL, 'x')",
+        "CASE WHEN id > 1 THEN 'a' ELSE '1' END",
+        "CASE # WHEN @ THEN 'a' WHEN '1' THEN NULL END",
+        "concat(#, @)",
+        "concat_ws('-', #, @)",
+        "concat_ws(#, 'a', @)",
+        "current_date",
+        "current_date - #",
+        "date_part('day', #)",
+        "date_trunc('day', #)",
+        "date_trunc('day', #, 'Europe/Paris')",
+        "extract(day FROM #)",
+        "extract(epoch FROM #)",
+        "floor(#)",
+        "greatest(#, @)",
+        "greatest(#, '1')",
+        "jsonb_array_length(#)",
+        "jsonb_extract_path(#, 'a')",
+        "jsonb_extract_path_text(#, 'a')",
+        "jsonb_typeof(#)",
+        "least(#, @)",
+        "left(#, 2)",
+        "left(#, @)",
+        "length(#)",
+        "lower(#)",
+        "ltrim(#)",
+        "md5(#)",
+        "now()",
+        "now() - #",
+        "nullif(#, @)",
+        "nullif(#, '1')",
+        "nullif('1', #)",
+        "octet_length(#)",
+        "position(# IN @)",
+        "regexp_replace(#, '1', '2')",
+        "replace(#, '1', @)",
+        "right(#, 2)",
+        "round(#)",
+        "round(#, 1)",
+        "round(#, @)",
+        "rtrim(#)",
+        "split_part(#, '1', 1)",
+        "starts_with(#, @)",
+        "strpos(#, @)",
+        "substr(#, 1, 2)",
+        "substring(#, '[0-9]')",
+        "substring(# FROM 1 FOR 2)",
+        "timezone('Europe/Paris', #)",
+        "timezone(@, #)",
+        "trim(#)",
+        "trunc(#)",
+        "trunc(#, 1)",
+        "upper(#)",
+    ]
+    .map(String::from)
+    .to_vec();
+    for op in ["+", "-", "*", "/", "%", "||", "=", "<>", "<", ">="] {
+        forms.push(format!("# {op} @"));
+    }
+    forms.extend(types.iter().map(|t| format!("#::{t}")));
+    let source = include_str!("../src/executor/stream.rs");
+    let source = source.split("fn is_pure_function").nth(1).unwrap();
+    let names = source.split("\n}\n").next().unwrap().split('"').skip(1);
+    for name in names.step_by(2) {
+        let has_it = |f: &String| {
+            f.split(|c: char| c != '_' && !c.is_alphanumeric())
+                .any(|w| w == name)
+        };
+        assert!(forms.iter().any(has_it), "{name} is missing");
+    }
+
+    let (mut parted, mut wrong) = (0, Vec::new());
+    for form in &forms {
+        let others = if form.contains('@') { types.len() } else { 1 };
+        for a in 0..if form.contains('#') { types.len() } else { 1 } {
+            for b in 0..others {
+                let expression = (form
+                    .replace("#>", "!>")
+                    .replace('#', &format!("c{a}"))
+                    .replace("!>", "#>"))
+                .replace('@', &format!("c{b}"));
+                // If one row fails, look at the others alone.
+                for rows in ["true", "id < 2", "id IN (0, 2)", "id IN (0, 3)"] {
+                    let sql = format!("SELECT {expression}, id FROM t WHERE {rows}");
+                    let stmt = parse_one(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+                    let want = at_once(&mut s, &stmt, &[]);
+                    let (got, is_parted) = in_parts(&mut s, &stmt, &[]);
+                    let show = |r: &Result| match r {
+                        Ok(_) => text(r),
+                        Err(e) => format!("{} {e}", e.sqlstate()),
+                    };
+                    if show(&got) != show(&want) {
+                        let (a, b) = (types[a], types[b]);
+                        wrong.push(format!(
+                            "{sql} ({a}, {b}): {} not {}",
+                            show(&got),
+                            show(&want)
+                        ));
+                    }
+                    parted += usize::from(is_parted);
+                    match want {
+                        Err(e) if e.sqlstate().starts_with("22") => {}
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {}", wrong.len(), wrong.join("\n"));
+    assert!(parted > 3_000, "{parted}");
 }
 
 /// Only the table in the `FROM` of the whole query may be read in parts. The scans of subqueries,
@@ -393,6 +687,74 @@ fn subqueries_read_all_of_their_rows() {
     }
 }
 
+/// Queries inside of writes, triggers, defaults and checks read all of their rows, even if
+/// everything has to be read in parts.
+#[test]
+fn queries_inside_of_writes_read_all_of_their_rows() {
+    let _alone = alone(1);
+    let run_all = |part_bytes: usize| {
+        PART_BYTES.store(part_bytes, Relaxed);
+        let st = store();
+        let mut s = sess(&st);
+        run(
+            &mut s,
+            "CREATE TABLE big (id INT PRIMARY KEY, n INT, note TEXT);
+             INSERT INTO big SELECT i, i % 7, 'note ' || i FROM generate_series(1, 300) i;
+             CREATE TABLE log (id SERIAL PRIMARY KEY, what TEXT);
+             CREATE FUNCTION total() RETURNS BIGINT LANGUAGE sql AS 'SELECT count(*) FROM big';
+             CREATE FUNCTION newest() RETURNS TEXT LANGUAGE plpgsql AS
+                 'BEGIN RETURN (SELECT note FROM big ORDER BY id DESC LIMIT 1); END';
+             CREATE FUNCTION noted() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+                 DECLARE r RECORD; twices INT := 0;
+                 BEGIN
+                     FOR r IN SELECT id * 2 AS twice FROM big LOOP
+                         twices := twices + r.twice;
+                     END LOOP;
+                     INSERT INTO log (what) SELECT TG_OP || ' ' || twices || ' ' ||
+                         (SELECT count(*) FROM big WHERE note <> 'x') || ' ' || note
+                         FROM big WHERE id > 297;
+                     NEW.b := (SELECT max(id) FROM big);
+                     RETURN NEW;
+                 END $$;
+             CREATE TABLE t (id INT PRIMARY KEY, a BIGINT DEFAULT total(), b INT,
+                 c TEXT DEFAULT newest(), CHECK (total() >= 300));
+             CREATE TRIGGER t_noted BEFORE INSERT OR UPDATE ON t FOR EACH ROW
+                 WHEN (total() > 299) EXECUTE FUNCTION noted()",
+        );
+        let mut results = Vec::new();
+        for sql in [
+            "INSERT INTO t (id) VALUES (1), (2) RETURNING *, (SELECT count(*) FROM big)",
+            "INSERT INTO t (id) SELECT id + 10 FROM big WHERE id < 6 RETURNING id, a, b, c",
+            "INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE
+                 SET a = (SELECT sum(n) FROM big) RETURNING *",
+            "UPDATE t SET c = (SELECT note FROM big WHERE big.id = t.id + 250) RETURNING *",
+            "UPDATE t SET a = b.n FROM big b WHERE b.id = t.id + 280 RETURNING t.*",
+            "DELETE FROM t WHERE id + 285 IN (SELECT id FROM big) RETURNING id",
+            "CREATE TABLE copy (id INT, note TEXT)",
+            "INSERT INTO copy SELECT id, upper(note) FROM big",
+            "SELECT count(*), max(note), sum(id) FROM copy",
+            "INSERT INTO copy SELECT id + 1000, note FROM big",
+            "SELECT count(*), max(note), sum(id) FROM copy",
+            "WITH gone AS (DELETE FROM copy WHERE id > 1000 RETURNING *) SELECT count(*) FROM gone",
+            "SELECT total(), newest()",
+            "SELECT id, what FROM log ORDER BY id",
+            "SELECT * FROM t ORDER BY id",
+        ] {
+            let stmt = parse_one(sql).unwrap();
+            // The wire asks for it like this, whatever the statement is.
+            let res = in_parts(&mut s, &stmt, &[]).0;
+            results.push((sql, text(&res), res.is_ok()));
+        }
+        results
+    };
+    let want = run_all(usize::MAX);
+    let failed: Vec<_> = want.iter().filter(|r| !r.2).collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    for (got, want) in run_all(1).iter().zip(&want) {
+        assert_eq!(got, want);
+    }
+}
+
 #[test]
 fn which_statements_run_in_parts() {
     let _alone = alone(256 * 1024);
@@ -438,6 +800,17 @@ fn which_statements_run_in_parts() {
         ("SELECT * FROM pairs", false),
         ("SELECT id, v FROM pairs", true),
         ("SELECT id FROM pairs WHERE (p).a > 0", false),
+        (
+            "SELECT id + 1, upper(v), n > 5 OR v IS NULL, 'x' FROM t",
+            true,
+        ),
+        ("SELECT *, now() FROM t ORDER BY id", true),
+        (
+            "SELECT CASE WHEN n > 5 THEN 'a' WHEN n > 2 THEN NULL ELSE coalesce(NULL, 'b') END, v FROM t",
+            true,
+        ),
+        // Numbers have no time to round down to.
+        ("SELECT date_trunc('day', n), v FROM t", false),
         ("SELECT * FROM t LIMIT 5", false),
         ("SELECT * FROM t WHERE n > 100 ORDER BY id LIMIT 500", false),
         ("SELECT * FROM t WHERE id > 1990", false),
@@ -495,6 +868,7 @@ fn statements_that_cannot_run_in_parts() {
         "SELECT id, v::text FROM t WHERE abs(v) > 3 ORDER BY id LIMIT 10 OFFSET 5",
         "SELECT * FROM t WHERE v < extract(epoch FROM now())",
         "SELECT id AS x, v FROM t ORDER BY 1, t.v DESC, x",
+        "SELECT v * 2 + 1, lower(v::text) || 'x', CASE WHEN v IN (1, 2) THEN now() END FROM t",
     ] {
         assert!(can(&s, sql), "{sql}");
     }
@@ -503,7 +877,21 @@ fn statements_that_cannot_run_in_parts() {
         "SELECT * FROM t WHERE f(v) > 0",
         "SELECT * FROM t WHERE g(v) > 0",
         "SELECT f(v) FROM t",
+        "SELECT abs(f(v)) FROM t",
+        "SELECT CASE WHEN v > 3 THEN g(v) END FROM t",
         "SELECT nextval('q') FROM t",
+        "SELECT v + currval('q') FROM t",
+        "SELECT random() FROM t",
+        "SELECT v * random() FROM t",
+        "SELECT clock_timestamp() FROM t",
+        "SELECT gen_random_uuid() FROM t",
+        "SELECT current_setting('a.b') || v FROM t",
+        "SELECT set_config('a.b', 'x', false) FROM t",
+        "SELECT ARRAY[v] FROM t",
+        "SELECT v = ANY (ARRAY[1, 2]) FROM t",
+        "SELECT concat(max(v), 'x') FROM t",
+        "SELECT v - lag(v) OVER () FROM t",
+        "SELECT lower(unnest(ARRAY['A'])) FROM t",
         "SELECT * FROM t WHERE nextval('q') > v",
         "SELECT * FROM t WHERE setval('q', 5) > v",
         "SELECT * FROM t WHERE currval('q') > v",

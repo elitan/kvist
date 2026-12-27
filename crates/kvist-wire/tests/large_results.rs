@@ -281,7 +281,11 @@ async fn clients_get_the_same_messages() {
         "SELECT id, v, id::text FROM t WHERE ok OR v IS NULL ORDER BY id DESC",
         "SELECT id FROM t WHERE id > 7 LIMIT 1000 OFFSET 3",
         "SELECT v, id FROM t ORDER BY id LIMIT 20",
+        "SELECT id * 2, v || '-' || n, coalesce(n, 0), CASE WHEN ok THEN j->>'i' ELSE 'no' END,
+             date_trunc('day', ts), extract(hour FROM ts), round(f), 'x', NULL FROM t",
         // Fails after some rows, so the messages before the error may differ.
+        "SELECT id, 10 / (id - 30) FROM t",
+        "SELECT id * 100000000 FROM t",
         "SELECT id FROM t WHERE 10 / (id - 30) < 100",
         "SELECT v::int FROM t",
         "COPY t TO STDOUT",
@@ -330,8 +334,11 @@ async fn clients_get_the_same_messages() {
                     got.push(msgs);
                 }
             }
+            let fails = ["10 / (id - 30)", "v::int", "100000000"];
+            let fails = fails.iter().any(|part| sql.contains(part));
             for msgs in &mut got {
-                if code(msgs).is_some() {
+                assert_eq!(code(msgs).is_some(), fails, "{sql}");
+                if fails {
                     msgs.retain(|m| m.0 == b'E');
                 }
             }
@@ -562,6 +569,127 @@ async fn a_statement_can_be_stopped_between_two_parts() {
     done.await.expect("the server has to stop").unwrap();
 }
 
+/// A cancel or a time limit is for the statement that runs, not for a portal that waits for the
+/// client to ask for more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_does_not_stop_a_result() {
+    let _alone = alone(DEFAULT).await;
+    let (srv, mut c) = start_large().await;
+    let begin = || Batch::default().parse("SELECT * FROM t").bind("", 0);
+    let fetch = |max| Batch::default().execute("", max).sync();
+    let pause = || tokio::time::sleep(Duration::from_millis(500));
+    c.run("SET statement_timeout = 400; BEGIN").await;
+    let msgs = c.ask(begin().execute("", 10).sync()).await;
+    assert_eq!((rows(&msgs), code(&msgs)), (10, None));
+    c.cancel(&srv).await;
+    pause().await;
+    let msgs = c.ask(fetch(1_000)).await;
+    assert_eq!((rows(&msgs), code(&msgs)), (1_000, None));
+    // The limit starts again with each fetch, and holds for each of them.
+    pause().await;
+    c.send(fetch(0)).await;
+    c.until(b"D").await;
+    pause().await;
+    let msgs = c.until(b"Z").await;
+    assert_eq!(code(&msgs).as_deref(), Some("57014"));
+    c.run("ROLLBACK; SET statement_timeout = 0").await;
+
+    // One that comes after the last row is not for the next statement.
+    for _ in 0..20 {
+        c.send(Batch::query("SELECT id FROM t WHERE id > 100"))
+            .await;
+        c.until(b"C").await;
+        c.cancel(&srv).await;
+        c.until(b"Z").await;
+        let msgs = c.ask(Batch::query("SELECT count(*) FROM t")).await;
+        assert_eq!(ids(&msgs), ["20000"]);
+    }
+
+    // A transaction is not idle while it sends, but it is between two fetches.
+    c.run("SET idle_in_transaction_session_timeout = 300; BEGIN")
+        .await;
+    stall(&mut c, "SELECT * FROM t").await;
+    pause().await;
+    let msgs = c.until(b"Z").await;
+    assert_eq!((rows(&msgs), code(&msgs)), (19_999, None));
+    c.ask(begin().execute("", 10).sync()).await;
+    let msgs = c.rest().await;
+    assert_eq!(code(&msgs).as_deref(), Some("25P03"));
+}
+
+/// What else can happen to a portal before all of its rows are read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn portals_that_are_not_read_to_the_end() {
+    let _alone = alone(100).await;
+    let srv = start().await;
+    let mut c = Raw::connect(&srv).await;
+    c.run(&fill(100, 1)).await;
+    c.run("CREATE TABLE u (id INT PRIMARY KEY)").await;
+    let sql = "SELECT id, id * 2 FROM t WHERE 1000 / (id - 60) < 2000";
+    let begin = |portal: &str| Batch::default().parse(sql).bind(portal, 0);
+    let fetch = |portal: &str, max| Batch::default().execute(portal, max).sync();
+    let missing = Some("34000".to_string());
+
+    // The end of the transaction, whichever way it comes.
+    for end in ["COMMIT", "ROLLBACK", "SELECT 1 / 0", "ROLLBACK; BEGIN"] {
+        c.run("BEGIN").await;
+        assert_eq!(rows(&c.ask(begin("a").execute("a", 5).sync()).await), 5);
+        c.ask(Batch::query(end)).await;
+        let msgs = c.ask(fetch("a", 5)).await;
+        let want = match end {
+            "SELECT 1 / 0" => Some("25P02".to_string()),
+            _ => missing.clone(),
+        };
+        assert_eq!((rows(&msgs), code(&msgs)), (0, want), "{end}");
+        c.run("ROLLBACK").await;
+    }
+
+    // Other statements and settings in between, and its statement is forgotten.
+    c.run("BEGIN").await;
+    c.ask(begin("a").execute("a", 5).sync()).await;
+    c.run("ALTER TABLE t ADD COLUMN w INT DEFAULT 7; ALTER TABLE t DROP COLUMN v")
+        .await;
+    c.run("DEALLOCATE ALL; SET LOCAL search_path = nowhere; SET LOCAL TimeZone = 'Asia/Tokyo'")
+        .await;
+    let msgs = c.ask(fetch("a", 5)).await;
+    assert_eq!(ids(&msgs), ["6", "7", "8", "9", "10"]);
+    c.run("ROLLBACK").await;
+
+    // An error between the rows ends the batch, up to Sync. Nothing of it stays.
+    let insert = "INSERT INTO u VALUES (1)";
+    let batch = Batch::default().parse(insert).bind("", 0).execute("", 0);
+    let batch = batch.parse(sql).bind("", 0).execute("", 0);
+    let batch = batch.parse(insert).bind("", 0).execute("", 0).sync();
+    let msgs = c.ask(batch).await;
+    assert_eq!(code(&msgs).as_deref(), Some("22012"));
+    assert_eq!(msgs.iter().filter(|m| m.0 == b'C').count(), 1);
+    let msgs = c.ask(Batch::query("SELECT * FROM u")).await;
+    assert_eq!((rows(&msgs), code(&msgs)), (0, None));
+
+    // The unnamed portal is replaced by the next one.
+    c.run("BEGIN").await;
+    c.ask(begin("").execute("", 5).sync()).await;
+    let msgs = c.ask(begin("").execute("", 3).sync()).await;
+    assert_eq!(ids(&msgs), ["1", "2", "3"]);
+    c.run("SELECT 1").await;
+    assert_eq!(code(&c.ask(fetch("", 5)).await), missing);
+    c.run("ROLLBACK").await;
+
+    // A notification does not come between the rows.
+    let mut other = Raw::connect(&srv).await;
+    c.run("LISTEN news").await;
+    c.send(Batch::query("SELECT * FROM t; SELECT id FROM t"))
+        .await;
+    other.run("NOTIFY news").await;
+    let mut msgs = c.until(b"Z").await;
+    if msgs.iter().all(|m| m.0 != b'A') {
+        msgs.extend(c.until(b"A").await);
+    }
+    let kinds: Vec<u8> = msgs.iter().map(|m| m.0).collect();
+    let at = kinds.iter().position(|k| *k == b'A').unwrap();
+    assert!(!kinds[at..].contains(&b'D'), "{at} of {}", kinds.len());
+}
+
 async fn wait_until_gone(srv: &Server, pid: i32) {
     let since = Instant::now();
     while srv.telemetry.sessions().iter().any(|s| s.pid == pid) {
@@ -654,6 +782,10 @@ async fn memory_does_not_grow_with_the_result() {
             "filter",
             Batch::query("SELECT id, v FROM t WHERE id % 2 = 0 OR true ORDER BY id DESC"),
         ),
+        (
+            "expressions",
+            Batch::query("SELECT id + 1, upper(v), v || id, id > 5 OR v IS NULL FROM t"),
+        ),
         ("copy", Batch::query("COPY t TO STDOUT")),
         (
             "copy query",
@@ -719,6 +851,35 @@ async fn statistics_count_the_rows_that_were_sent() {
     assert_eq!(of("fetched"), (1, 0, 150));
     c.ask(Batch::default().execute("", 0).sync()).await;
     assert_eq!(of("fetched"), (1, 0, 20_000));
+    c.run("COMMIT").await;
+
+    // So does `COPY`, and what fails counts as an error with the rows until then.
+    c.ask(Batch::query(
+        "COPY (SELECT *, id AS copied FROM t) TO STDOUT",
+    ))
+    .await;
+    assert_eq!(of("copied"), (1, 0, 20_000));
+    let sql = "SELECT *, 100 / (id - 15000) AS failed FROM t";
+    let msgs = c.ask(Batch::query(sql)).await;
+    assert_eq!(code(&msgs).as_deref(), Some("22012"));
+    assert_eq!(of("failed"), (1, 1, rows(&msgs) as u64));
+    assert!(rows(&msgs) > 1_000);
+    c.run("SET statement_timeout = 200").await;
+    stall(&mut c, "SELECT *, id AS late FROM t").await;
+    let rows_sent = rows(&c.until(b"Z").await) as u64 + 1;
+    assert_eq!(of("late"), (1, 1, rows_sent));
+    c.run("SET statement_timeout = 0").await;
+
+    // The time between two fetches does not count.
+    c.run("BEGIN").await;
+    let sql = "SELECT *, id AS paused FROM t";
+    let begin = Batch::default().parse(sql).bind("", 0);
+    c.ask(begin.execute("", 100).sync()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    c.ask(Batch::default().execute("", 100).sync()).await;
+    assert_eq!(of("paused"), (1, 0, 200));
+    let took = stats("paused").total_ms;
+    assert!(took < 2_000.0, "{took}");
     c.run("COMMIT").await;
 
     // A session is active while it sends.

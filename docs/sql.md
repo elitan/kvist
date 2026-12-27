@@ -214,9 +214,15 @@ One `COPY ... FROM` takes at most 256 MiB. Set `KVIST_MAX_COPY_BYTES` on the ser
 
 ## Large results
 
-Rows of `SELECT * FROM orders` are sent while they are read, so the first ones arrive at once and the server keeps only a small part of them in memory. That works for queries on one table, with any `WHERE`, `LIMIT` and `ORDER BY` primary key, and for `COPY ... TO`. The connection sees the table as it was when the query began.
+Rows of `SELECT * FROM orders` are sent while they are read, so the first ones arrive at once and the server keeps only a small part of them in memory. The connection sees the table as it was when the query began.
 
-Other queries, such as joins, `GROUP BY` or another `ORDER BY`, and select lists with more than columns and casts of them, build the whole result in memory first.
+That works for `COPY ... TO`, and for queries on one table with:
+
+- any `WHERE` and `LIMIT`
+- columns, and expressions made of operators, `CASE`, casts and common built-in functions such as `coalesce`, `lower`, `date_trunc` or `->>`
+- `ORDER BY` primary key
+
+Other queries, such as joins, `GROUP BY` or another `ORDER BY`, build the whole result in memory first.
 
 ## Live updates
 

@@ -12,6 +12,7 @@ use super::describe::{columns_of, settle_types};
 use super::ordered::{has_odd_keys, is_float, is_sortable, tag_with_odd_keys};
 use super::select::star_columns;
 use super::*;
+use crate::typing::TypeEnv;
 
 /// About how many bytes of stored rows make up one part. Only tests change it.
 #[doc(hidden)]
@@ -227,18 +228,190 @@ fn only_needs_row(expr: &Expr) -> bool {
     !contains_subquery(expr) && !contains_volatile(expr)
 }
 
-/// A column of the table, or a cast of one to a built-in type. Other expressions can turn out to have another type
-/// than expected, which is only known after all rows.
+/// Is `expr` made only of parts whose value follows from the row alone, and always has the type that
+/// is known before it runs? Everything else is left out, also what is not known here.
 fn has_certain_type(expr: &Expr) -> bool {
+    use BinaryOp::*;
+    let all = |exprs: &[Expr]| exprs.iter().all(has_certain_type);
     match expr {
-        Expr::Identifier(_) | Expr::CompoundIdent(_) => true,
+        Expr::Literal(_) | Expr::Param(_) | Expr::Identifier(_) | Expr::CompoundIdent(_) => true,
         Expr::Cast {
             expr,
             type_name: None,
             ..
-        } => matches!(**expr, Expr::Identifier(_) | Expr::CompoundIdent(_)),
+        }
+        | Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. } => has_certain_type(expr),
+        Expr::Binary { left, op, right } => {
+            let is_known = matches!(
+                op,
+                Add | Sub | Mul | Div | Mod | Concat | And | Or | Eq | Neq | Lt | Lte | Gt | Gte
+            ) || matches!(
+                op,
+                Like | ILike | JsonGet | JsonGetText | JsonPath | JsonPathText
+            );
+            is_known && has_certain_type(left) && has_certain_type(right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => [expr, low, high].into_iter().all(|e| has_certain_type(e)),
+        Expr::InList { expr, list, .. } => has_certain_type(expr) && all(list),
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            (operand.iter().chain(else_expr)).all(|e| has_certain_type(e))
+                && (when_then.iter()).all(|(w, t)| has_certain_type(w) && has_certain_type(t))
+        }
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+            over: None,
+            filter: None,
+            order_by,
+            ..
+        } => order_by.is_empty() && is_pure_function(name) && all(args),
         _ => false,
     }
+}
+
+/// Built-in functions that only look at their arguments, or at the time that is pinned for the
+/// statement. A test runs each of them with all types of [`is_plain_type`].
+fn is_pure_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "abs"
+            | "btrim"
+            | "ceil"
+            | "ceiling"
+            | "char_length"
+            | "character_length"
+            | "coalesce"
+            | "concat"
+            | "concat_ws"
+            | "current_date"
+            | "date_part"
+            | "date_trunc"
+            | "extract"
+            | "floor"
+            | "greatest"
+            | "jsonb_array_length"
+            | "jsonb_extract_path"
+            | "jsonb_extract_path_text"
+            | "jsonb_typeof"
+            | "least"
+            | "left"
+            | "length"
+            | "lower"
+            | "ltrim"
+            | "md5"
+            | "now"
+            | "nullif"
+            | "octet_length"
+            | "position"
+            | "regexp_replace"
+            | "replace"
+            | "right"
+            | "round"
+            | "rtrim"
+            | "split_part"
+            | "starts_with"
+            | "strpos"
+            | "substr"
+            | "substring"
+            | "timezone"
+            | "trim"
+            | "trunc"
+            | "upper"
+    )
+}
+
+/// These also take arguments that they are not made for, and then return another type than told.
+fn has_fitting_arguments(expr: &Expr, env: &TypeEnv<'_>) -> bool {
+    use DataType::*;
+    let mut fits = true;
+    if let Expr::Binary {
+        left,
+        op: BinaryOp::Concat,
+        right,
+    } = expr
+    {
+        // With one JSON, that is the result only if the text happens to be JSON too.
+        let is_json = |e: &Expr| static_type(e, env) == Some(Jsonb);
+        fits = is_json(left) == is_json(right);
+    } else if let Expr::Function { name, args, .. } = expr {
+        let type_of = |i: usize| args.get(i).and_then(|arg| static_type(arg, env));
+        fits = match name.to_ascii_lowercase().as_str() {
+            "abs" => matches!(
+                type_of(0),
+                Some(Int2 | Int4 | Int8 | Float4 | Float8 | Numeric)
+            ),
+            "date_trunc" => matches!(
+                type_of(1),
+                Some(Date | Time | Timestamp | Timestamptz | Interval)
+            ),
+            _ => true,
+        };
+    }
+    for_each_child(expr, &mut |e| fits = fits && has_fitting_arguments(e, env));
+    fits
+}
+
+/// Is this made of strings and `NULL` only? They have no type of their own, and become texts.
+fn is_untyped_text(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(value) => matches!(value, Value::Null | Value::Text(_)),
+        Expr::Case {
+            when_then,
+            else_expr,
+            ..
+        } => (when_then.iter().map(|(_, then)| then))
+            .chain(else_expr.as_deref())
+            .all(is_untyped_text),
+        Expr::Function { name, args, .. } => {
+            name.eq_ignore_ascii_case("coalesce") && args.iter().all(is_untyped_text)
+        }
+        _ => false,
+    }
+}
+
+/// The types of columns that an expression in a select list may use. `INTERVAL` is not one of them, see
+/// [`may_hold_texts`].
+fn is_plain_type(data_type: &DataType) -> bool {
+    use DataType::*;
+    matches!(
+        data_type,
+        Bool | Int2 | Int4 | Int8 | Float4 | Float8 | Numeric | Text | Uuid | Jsonb
+    ) || matches!(data_type, Date | Time | Timestamp | Timestamptz)
+}
+
+/// Does `expr` only use columns of plain types? A cast alone may be of any column.
+fn has_plain_inputs(expr: &Expr, names: &[(Option<String>, String)], types: &[DataType]) -> bool {
+    if let Expr::Cast { expr, .. } = expr
+        && matches!(**expr, Expr::Identifier(_) | Expr::CompoundIdent(_))
+    {
+        return true;
+    }
+    let mut used = vec![false; names.len()];
+    mark_columns(expr, names, &mut used);
+    (used.iter().zip(types)).all(|(used, t)| !used || is_plain_type(t))
+}
+
+/// Mark the columns that `expr` uses.
+fn mark_columns(expr: &Expr, names: &[(Option<String>, String)], used: &mut [bool]) {
+    super::levels::for_each_column(expr, &mut |table, name| {
+        let is_it = |(q, n): &(Option<String>, String)| {
+            let of_table = |t| q.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(t));
+            n.eq_ignore_ascii_case(name) && table.is_none_or(of_table)
+        };
+        match names.iter().position(is_it) {
+            Some(i) => used[i] = true,
+            // The name of the table stands for its whole row.
+            None => used.fill(true),
+        }
+    });
 }
 
 /// A column, or the position of one in the select list. Sort keys after the primary key are not
@@ -486,7 +659,12 @@ impl Session {
                     return Ok(false);
                 }
                 bytes += raw.len();
-                rows.push((key[self.db_prefix.len()..].to_vec(), decoder.decode(raw)?));
+                // `shorten` is only for values outside of the leaf.
+                let row = match columns {
+                    Some(columns) => decoder.decode_columns(raw, columns)?,
+                    None => decoder.decode(raw)?,
+                };
+                rows.push((key[self.db_prefix.len()..].to_vec(), row));
                 Ok(true)
             })
             .map_err(scan_error)?;
@@ -532,6 +710,9 @@ impl Session {
         let ctes = CteMap::new();
         (stream.limit, stream.skip) = self.limit_and_offset(query, params, &ctes)?;
         let (names, types) = (&stream.names, &stream.types);
+        // As `exec_select` does it. This can add functions, like one that knows the order of an enum.
+        let sel = self.with_enum_order(sel, params, &ctes)?;
+        let sel = self.resolve_select(&sel, names, types, &ctes)?;
 
         let compile = |e: &Expr| compile_expr(e, names, params);
         let mut conjuncts = Vec::new();
@@ -549,24 +730,36 @@ impl Session {
                 SelectItem::QualifiedWildcard(q) => {
                     (stream.outputs).extend(columns_of(names, q).into_iter().map(Output::Copy));
                 }
-                SelectItem::Expr { expr, .. } => stream.outputs.push(match compile(expr) {
-                    Some(CompiledExpr::Col(i)) => Output::Copy(i),
-                    // `SELECT t FROM t`
-                    None if !matches!(expr, Expr::Cast { .. }) => return Ok(None),
-                    compiled => Output::Expr(Box::new((compiled, expr.clone()))),
-                }),
+                SelectItem::Expr { expr, .. } => {
+                    let output = match compile(expr) {
+                        Some(CompiledExpr::Col(i)) => Output::Copy(i),
+                        compiled => {
+                            let is_certain = has_certain_type(expr)
+                                && has_plain_inputs(expr, names, types)
+                                && self.with_types(names, types, &ctes, |env| {
+                                    has_fitting_arguments(expr, env)
+                                });
+                            if !is_certain {
+                                return Ok(None);
+                            }
+                            Output::Expr(Box::new((compiled, expr.clone())))
+                        }
+                    };
+                    stream.outputs.push(output);
+                }
             }
         }
         let columns = self.select_columns(&sel.projection, names, types, &ctes);
-        let Some(columns) = (columns.into_iter())
-            .map(|(name, data_type)| {
-                Some(ColumnInfo {
-                    name,
-                    data_type: data_type?,
-                })
+        if columns.len() != stream.outputs.len() {
+            return Ok(None);
+        }
+        let is_text = |output: &Output| matches!(output, Output::Expr(e) if is_untyped_text(&e.1));
+        let Some(columns) = (columns.into_iter().zip(&stream.outputs))
+            .map(|((name, data_type), output)| {
+                let data_type = data_type.or_else(|| is_text(output).then_some(DataType::Text))?;
+                Some(ColumnInfo { name, data_type })
             })
             .collect::<Option<Vec<_>>>()
-            .filter(|c| c.len() == stream.outputs.len())
             // The fields of a composite type have types of their own.
             .filter(|c| c.iter().all(|c| c.data_type.composite().is_none()))
             .filter(|c| !c.iter().any(|c| may_hold_texts(&c.data_type)))
@@ -577,7 +770,6 @@ impl Session {
 
         // Once rows were sent, it is too late to find out that a column is missing.
         let mut used = vec![false; names.len()];
-        let mut is_known = !self.read_all_columns.get();
         for output in stream.outputs.iter_mut().rev() {
             match output {
                 Output::Take(i) | Output::Copy(i) => {
@@ -585,22 +777,13 @@ impl Session {
                         *output = Output::Take(*i);
                     }
                 }
-                Output::Expr(output) => match &output.0 {
-                    Some(e) => e.mark_cols(&mut used),
-                    None => {
-                        is_known = false;
-                        used.fill(true);
-                    }
-                },
+                Output::Expr(output) => mark_columns(&output.1, names, &mut used),
             }
         }
-        for (compiled, _) in &stream.conditions {
-            match compiled {
-                Some(e) => e.mark_cols(&mut used),
-                None => is_known = false,
-            }
+        for (_, expr) in &stream.conditions {
+            mark_columns(expr, names, &mut used);
         }
-        if !is_known {
+        if self.read_all_columns.get() {
             used.fill(true);
         }
         stream.wanted = used;

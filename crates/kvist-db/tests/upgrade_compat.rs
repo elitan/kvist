@@ -2377,7 +2377,8 @@ fn results_in_parts_have_the_rows_with_old_keys() {
          CREATE TABLE ng (n FLOAT8, g INT, v INT, PRIMARY KEY (n, g));
          CREATE TABLE gn (g INT, n FLOAT8, v INT, PRIMARY KEY (g, n));
          CREATE TABLE wg (w TEXT, g INT, v INT, PRIMARY KEY (w, g));
-         CREATE TABLE gw (g INT, w TEXT, v INT, PRIMARY KEY (g, w))");
+         CREATE TABLE gw (g INT, w TEXT, v INT, PRIMARY KEY (g, w));
+         CREATE TABLE idx (v INT PRIMARY KEY, g INT, n FLOAT8, w TEXT)");
     // Old and new keys take turns.
     let fill = |rest: u32, w: &str| {
         let rows = format!("FROM generate_series(1, 24) i WHERE i % 2 = {rest}");
@@ -2385,7 +2386,8 @@ fn results_in_parts_have_the_rows_with_old_keys() {
         run(&format!(
             "INSERT INTO n1 SELECT i * 0.5, i {rows}; INSERT INTO w1 SELECT {w}, i {rows};
              INSERT INTO ng SELECT i * 0.5, i % 3, i {rows}; INSERT INTO wg SELECT {w}, i % 3, i {rows};
-             INSERT INTO gn SELECT i % 3, i * 0.5, i {rows}; INSERT INTO gw SELECT i % 3, {w}, i {rows}"
+             INSERT INTO gn SELECT i % 3, i * 0.5, i {rows}; INSERT INTO gw SELECT i % 3, {w}, i {rows};
+             INSERT INTO idx SELECT i, i % 3, i * 0.5, {w} {rows}"
         ));
     };
     fill(0, "text");
@@ -2421,6 +2423,34 @@ fn results_in_parts_have_the_rows_with_old_keys() {
             // As text, `9 hours` and `09:00:00` differ.
             if !streams && (w == "Text" || !table.contains('w')) {
                 wrong.push(format!("{n}, {w}: {query} was not sent in parts"));
+            }
+        }
+        // Values of the other type in expressions.
+        for output in [
+            "n + 1",
+            "n * 0.5",
+            "-n",
+            "round(n)",
+            "abs(n)",
+            "n::text",
+            "coalesce(n, 0)",
+            "CASE WHEN g > 0 THEN n END",
+            "greatest(n, 3)",
+            "n > 3",
+            "w::text",
+            "w || 'x'",
+            "coalesce(w, '1 hour')",
+            "nullif(w, '08:00:00')",
+            "CASE WHEN g > 0 THEN w END",
+            "least(w, '05:00:00')",
+            "w = '08:00:00'",
+            "concat(w, n)",
+        ] {
+            let query = format!("SELECT {output} FROM idx ORDER BY v");
+            let found = in_parts(&db, "SELECT 1", &query, 1).0;
+            let want = on(&db, "main", &query);
+            if found != want {
+                wrong.push(format!("{n}, {w}: {query}: {found:?}, not {want:?}"));
             }
         }
     }
