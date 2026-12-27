@@ -42,7 +42,9 @@ fn with_table() -> Session {
                  ARRAY['t' || i % 4, 'u' || i % 3], (ARRAY['sad', 'ok', 'happy'])[1 + i % 3]::mood,
                  repeat('b' || i, 10)
              FROM generate_series(1, {ROWS}) i;
-             UPDATE t SET body = repeat('large ' || id, 3000) WHERE id % 300 = 1"
+             UPDATE t SET body = repeat('large ' || id, 3000) WHERE id % 300 = 1;
+             CREATE TABLE o (oid INT PRIMARY KEY, k INT);
+             INSERT INTO o SELECT i, i % 200 FROM generate_series(1, {ROWS}) i"
         ),
     );
     s
@@ -151,6 +153,22 @@ fn compare(s: &mut Session, template: &str, condition: &str) {
     assert_eq!(new, old, "{sql}");
 }
 
+/// The condition outside has to be checked, whatever the tables inside have checked.
+const JOINS: &[&str] = &[
+    "SELECT * FROM (SELECT t.id AS i, count(*) FROM o JOIN t ON t.id = o.oid WHERE COND GROUP BY t.id) q
+     WHERE q.i % 3 = 1 ORDER BY i",
+    "SELECT * FROM (SELECT t.id AS i FROM t JOIN o ON o.k = t.id WHERE COND OFFSET 0) q WHERE q.i % 3 = 1 ORDER BY i",
+    "SELECT * FROM (SELECT t.id AS i FROM o, t WHERE t.id = o.k AND COND OFFSET 0) q WHERE q.i % 3 = 1 ORDER BY i",
+    "SELECT * FROM (SELECT o.oid, t.id AS i FROM o LEFT JOIN t ON t.id = o.oid AND COND OFFSET 0) q
+     WHERE q.i % 3 = 1 ORDER BY oid",
+    "SELECT * FROM (SELECT 1 AS i UNION ALL (SELECT t.id FROM o JOIN t ON t.id = o.oid WHERE COND)) q
+     WHERE q.i % 3 = 1 ORDER BY i",
+    "WITH q AS MATERIALIZED (SELECT t.id AS i FROM o JOIN t ON t.id = o.oid WHERE COND)
+     SELECT * FROM q WHERE q.i % 3 = 1 ORDER BY i",
+    "SELECT * FROM (SELECT 1 AS m) l, LATERAL (SELECT * FROM (SELECT t.id AS i FROM o JOIN t ON t.id = o.oid
+     WHERE COND OFFSET 0) q WHERE q.i % 3 = l.m) z ORDER BY i",
+];
+
 const QUERIES: &[&str] = &[
     // These may stop before a row that fails, each way before another one.
     "SELECT id, length(body) FROM t WHERE COND ORDER BY id DESC LIMIT 5",
@@ -184,6 +202,18 @@ fn the_same_rows_match_and_the_same_rows_fail() {
             rng.pick(&QUERIES[if may_fail { 2 } else { 0 }..]),
             &c,
         );
+    }
+}
+
+#[test]
+fn a_condition_on_a_join_in_from_is_checked() {
+    let mut s = with_table();
+    let mut rng = Rng(0x0dd_ba11_5eed_1234);
+    for sql in JOINS {
+        for _ in 0..25 {
+            let c = condition(&mut rng, false);
+            compare(&mut s, sql, &c);
+        }
     }
 }
 

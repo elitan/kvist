@@ -2251,7 +2251,7 @@ impl Session {
         let types = self.param_types.take();
         let subqueries = self.subqueries.take();
         let index_use = self.index_use.take();
-        let (needs_ctid, where_done) = (self.needs_ctid.get(), self.where_done.take());
+        let needs_ctid = self.needs_ctid.get();
         let ctid_use = self.set_ctid_use(CtidUse::default());
         let inserting = self.inserting.take();
 
@@ -2264,7 +2264,6 @@ impl Session {
         self.inserting.set(inserting);
         self.set_ctid_use(ctid_use);
         self.needs_ctid.set(needs_ctid);
-        self.where_done.set(where_done);
         self.index_use.set(index_use);
         self.subqueries.replace(subqueries);
         self.param_types.replace(types);
@@ -3118,7 +3117,7 @@ impl Session {
         let types = self.param_types.replace(params.types.clone());
         let subqueries = self.subqueries.take();
         let index_use = self.index_use.take();
-        let (needs_ctid, where_done) = (self.needs_ctid.get(), self.where_done.take());
+        let needs_ctid = self.needs_ctid.get();
         let ctid_use = self.set_ctid_use(CtidUse::default());
         let result = f();
         self.outer_scope.replace(outer);
@@ -3127,7 +3126,6 @@ impl Session {
         self.index_use.set(index_use);
         self.set_ctid_use(ctid_use);
         self.needs_ctid.set(needs_ctid);
-        self.where_done.set(where_done);
         result
     }
 
@@ -3326,7 +3324,6 @@ impl Session {
             pending_locks: RefCell::default(),
             needs_ctid: Cell::new(false),
             ctid_use: RefCell::default(),
-            where_done: Cell::new(false),
             scan_mode: Cell::default(),
             first_rows_read: Cell::default(),
             read_all_columns: self.read_all_columns.clone(),

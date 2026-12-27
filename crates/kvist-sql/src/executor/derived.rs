@@ -562,8 +562,6 @@ impl Session {
                 match self.exec_query_with_ctes(&query, params, ctes) {
                     Ok(result) => {
                         reads.chose_rows();
-                        // That was about the tables inside.
-                        self.where_done.set(false);
                         return Ok(result);
                     }
                     Err(e) => self.if_original_may_work(e)?,
@@ -589,7 +587,6 @@ impl Session {
     pub(super) fn run_as_written<T>(&self, run: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
         #[cfg(test)]
         ordered_join::count_as_written();
-        self.where_done.set(false);
         let before = self.as_written.replace(true);
         let res = run();
         self.as_written.set(before);
@@ -1242,7 +1239,6 @@ impl Session {
             Tried::Done(columns, rows) => return Ok(Some((columns, rows))),
             Tried::Not { is_sorted } => is_sorted,
         };
-        self.where_done.set(false);
         if !is_sorted {
             return Ok(None);
         }

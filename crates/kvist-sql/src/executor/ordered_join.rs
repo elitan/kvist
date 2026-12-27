@@ -349,7 +349,10 @@ impl Session {
         let used = (!self.read_all_columns.get()).then(|| UsedNames::of(sel, order_by, &[]));
         #[cfg(test)]
         let used = used.map(|u| u.without(self.forget_column.as_deref()));
-        self.where_done.set(false);
+        let asked = Asked {
+            offer: None,
+            where_done: Cell::new(false),
+        };
         let rows = self.scan_in_mode(ScanMode::FirstRows(max_waste), || {
             self.scan_table_factor(
                 &sel.from[0],
@@ -359,11 +362,11 @@ impl Session {
                 Some(n),
                 params,
                 ctes,
-                None,
+                Some(&asked),
                 &[],
             )
         })?;
-        Ok(self.where_done.take().then_some(rows))
+        Ok(asked.where_done.get().then_some(rows))
     }
 
     /// `known` are more conditions on the first table, which follow from those with a subquery.

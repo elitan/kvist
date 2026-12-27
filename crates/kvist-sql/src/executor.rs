@@ -199,6 +199,14 @@ impl CteResult {
     }
 }
 
+/// What a query wants to know from the scan of the table in its `FROM`. It goes to nothing else, so
+/// what other scans do, like those of a view or a joined table, never counts for that query.
+struct Asked<'a> {
+    offer: Option<&'a Offer>,
+    /// Set if the scan has checked all of the `WHERE` that it got.
+    where_done: Cell<bool>,
+}
+
 /// What a table scan returns besides the rows that match.
 #[derive(Clone, Copy, Default, PartialEq)]
 enum ScanMode {
@@ -207,7 +215,7 @@ enum ScanMode {
     /// They come in the order of the table, whichever way they were found.
     TableOrder,
     /// Only the first ones for `ORDER BY` and `LIMIT`, in the order of the table. If that takes
-    /// reading more than this many others, there are none, and `where_done` is not set.
+    /// reading more than this many others, there are none, and [`Asked::where_done`] is not set.
     FirstRows(usize),
 }
 
@@ -1284,8 +1292,6 @@ pub struct Session {
     needs_ctid: Cell<bool>,
     /// Where the running query uses the column.
     ctid_use: RefCell<CtidUse>,
-    /// The last table scan has applied the whole WHERE clause.
-    where_done: Cell<bool>,
     /// What the next table scan has to return.
     scan_mode: Cell<ScanMode>,
     /// How many rows the last scan for [`ScanMode::FirstRows`] read.
@@ -1511,7 +1517,6 @@ impl Session {
             pending_locks: RefCell::default(),
             needs_ctid: Cell::new(false),
             ctid_use: RefCell::default(),
-            where_done: Cell::new(false),
             scan_mode: Cell::default(),
             first_rows_read: Cell::default(),
             read_all_columns: Cell::new(false),
@@ -6896,7 +6901,10 @@ impl Session {
             let commas = self.leading_commas(&sel.joins);
             // Of a product, the first rows only need the first rows of each table.
             let table_limit = join_limit.before(&sel.joins[commas..], &used_conjuncts);
-            self.where_done.set(false);
+            let asked = Asked {
+                offer: offer.filter(|_| sel.joins.is_empty()),
+                where_done: Cell::new(false),
+            };
             // RIGHT and FULL joins make up rows for those that are missing on the left.
             let makes_rows = |j: &Join| matches!(j.join_type, JoinType::Right | JoinType::Full);
             let early =
@@ -6943,13 +6951,13 @@ impl Session {
                         limit_hint,
                         params,
                         ctes,
-                        offer.filter(|_| sel.joins.is_empty()),
+                        Some(&asked),
                         &[],
                     )
                 })?
             };
             // The first table of a join has only seen the conditions that need no other table.
-            if self.where_done.take() && sel.joins.is_empty() {
+            if asked.where_done.get() && sel.joins.is_empty() {
                 used_conjuncts.fill(true);
             }
 
@@ -7601,8 +7609,9 @@ impl Session {
         limit_hint: Option<usize>,
         params: &[Value],
         ctes: &CteMap,
-        // These are only for `tf` itself, not for what a view or subquery in its place reads.
-        offer: Option<&Offer>,
+        // This and the rest are only for `tf` itself, not for what a view or subquery in its place
+        // reads.
+        asked: Option<&Asked<'_>>,
         known_rows: &[KnownRows],
     ) -> SqlResult<(
         Vec<(Option<String>, String)>,
@@ -7892,7 +7901,7 @@ impl Session {
                     limit_hint,
                     params,
                     ctes,
-                    offer,
+                    asked,
                     known_rows,
                 )
             }
@@ -7929,7 +7938,7 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
         // These are only for `tf` itself, not for what a view or subquery in its place reads.
-        offer: Option<&Offer>,
+        asked: Option<&Asked<'_>>,
         known_rows: &[KnownRows],
     ) -> SqlResult<(
         Vec<(Option<String>, String)>,
@@ -8050,7 +8059,8 @@ impl Session {
             }
             _ => Ok(None),
         };
-        let offer = offer.filter(|_| !by_position && !self.needs_ctid.get());
+        let offer =
+            (asked.and_then(|a| a.offer)).filter(|_| !by_position && !self.needs_ctid.get());
         // Only a large result is worth sending in parts.
         let few = match offer {
             Some(_) if limit.is_none() && stream::is_key_order(tbl, alias, order_by) => {
@@ -8088,7 +8098,7 @@ impl Session {
             }
             _ => None,
         };
-        self.where_done.set(walked.is_some());
+        let mut where_done = walked.is_some();
         if matches!(mode, ScanMode::FirstRows(_)) {
             let Some(walked) = &walked else {
                 reads.not_used();
@@ -8159,7 +8169,7 @@ impl Session {
                 };
                 if let Some(topk_scan) = streamed {
                     was_full_scan = topk_scan.full_scan;
-                    self.where_done.set(true);
+                    where_done = true;
                     if topk_scan.rows.is_empty() {
                         reads.chose_rows();
                     } else {
@@ -8170,7 +8180,7 @@ impl Session {
                 } else {
                     let rows = if let Some(found) = found {
                         was_full_scan = true;
-                        self.where_done.set(found.is_checked);
+                        where_done = found.is_checked;
                         found.rows
                     } else {
                         run_table_scan(
@@ -8204,6 +8214,9 @@ impl Session {
         if mode != ScanMode::Any || known_where.is_some() || is_sorted {
             // Rows that tie in `ORDER BY` stay in this order, whichever way they were found.
             scanned.sort_by(|(a, _), (b, _)| a.cmp(b));
+        }
+        if let Some(asked) = asked {
+            asked.where_done.set(where_done);
         }
         if was_full_scan && self.is_tracking_reads() {
             self.record_full_table_scan(&tbl.name);

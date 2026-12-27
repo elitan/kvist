@@ -77,6 +77,76 @@ type Source<'a> = (
     &'a [DataType],
 );
 
+/// How often a thread tells the others what it has found.
+const ROWS_PER_CHECK: usize = 256;
+/// If a scan is through more than half of the table, it may find this many times more: reading all of
+/// it again would cost more than these rows.
+const MORE_AT_THE_END: usize = 4;
+
+/// What one thread has found.
+struct Found {
+    /// The columns of the last row that the conditions need.
+    row: Vec<Value>,
+    rows: KeyedRows,
+    /// Rows read, and bytes of those that match, since the last check.
+    read: usize,
+    bytes: usize,
+}
+
+/// How much the threads may find together.
+struct Budget {
+    max_bytes: usize,
+    /// Roughly the rows of the table.
+    all_rows: usize,
+    read: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
+impl Budget {
+    fn new(max_bytes: usize, all_rows: u64) -> Self {
+        Self {
+            max_bytes,
+            all_rows: usize::try_from(all_rows).unwrap_or(usize::MAX),
+            read: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+        }
+    }
+
+    /// Fails if it is too much, or will be if the rest of the table is like what was read. So little
+    /// is read for nothing.
+    fn spend(&self, read: usize, bytes: &mut usize) -> SqlResult<()> {
+        let bytes = std::mem::take(bytes);
+        let read = self.read.fetch_add(read, Relaxed) + read;
+        let bytes = self.bytes.fetch_add(bytes, Relaxed) + bytes;
+        let of_all = |bytes: usize| bytes as f64 / read.max(1) as f64 * self.all_rows as f64;
+        let max = self.max_bytes as f64;
+        let is_too_much = if read > self.all_rows / 2 {
+            !self.may_keep(bytes)
+        } else if read >= self.all_rows / 16 {
+            of_all(bytes) > max
+        } else if read >= self.all_rows / 64 {
+            // The first rows say less about the others.
+            of_all(bytes) > max * 4.0
+        } else {
+            bytes > self.max_bytes
+        };
+        match is_too_much {
+            true => Err(SqlError::internal("too many rows for one part")),
+            false => Ok(()),
+        }
+    }
+
+    /// May a scan that is nearly done keep rows with this many bytes?
+    fn may_keep(&self, bytes: usize) -> bool {
+        bytes <= self.max_bytes.saturating_mul(MORE_AT_THE_END)
+    }
+
+    /// `rest` was found since the last check, and all rows are read.
+    fn was_enough(&self, rest: usize) -> bool {
+        self.may_keep(self.bytes.load(Relaxed) + rest)
+    }
+}
+
 /// Rows for which the first conditions of a `WHERE` are true.
 pub(super) struct Matching {
     /// With their keys, in the order of these.
@@ -117,7 +187,8 @@ impl RowCheck<'_> {
 impl Session {
     /// Read all of `table`, in `snapshot` or as the running statement sees it, and return the rows
     /// that can match `where_clause`, whose types are resolved. `None` if the usual way has to do it:
-    /// it is no condition for this, it failed for a row, or the rows found have more than `max_bytes`.
+    /// it is no condition for this, it failed for a row, or the rows found have clearly more than
+    /// `max_bytes`.
     #[inline(never)]
     pub(super) fn scan_matching(
         &self,
@@ -138,47 +209,64 @@ impl Session {
         let decoder = RowDecoder::new(table);
         let start = row_prefix(table.id);
         let end = next_prefix(&start);
-        let max_bytes = max_bytes.unwrap_or(usize::MAX);
-        let bytes = AtomicUsize::new(0);
         let prefix = self.db_prefix.len();
+        let budget = match max_bytes {
+            Some(max_bytes) => Some(Budget::new(max_bytes, self.rough_rows(table)?)),
+            None => None,
+        };
         // One thread is enough to know that this was for nothing.
         let has_failed = AtomicBool::new(false);
-        let read = |(row, found): &mut (Vec<Value>, KeyedRows), key: &[u8], raw: &[u8]| {
-            decoder.decode_into_mask(raw, &check.columns, check.end, row)?;
-            if !check.holds(row)? {
-                return Ok(());
+        let read = |found: &mut Found, key: &[u8], raw: &[u8]| {
+            if let Some(budget) = &budget {
+                found.read += 1;
+                if found.read == ROWS_PER_CHECK {
+                    budget.spend(std::mem::take(&mut found.read), &mut found.bytes)?;
+                }
             }
-            if bytes.fetch_add(raw.len(), Relaxed) >= max_bytes {
-                return Err(SqlError::internal("too many rows for one part"));
+            decoder.decode_into_mask(raw, &check.columns, check.end, &mut found.row)?;
+            if !check.holds(&found.row)? {
+                return Ok(());
             }
             let row = match columns {
                 Some(columns) => decoder.decode_columns(raw, columns)?,
                 None => decoder.decode(raw)?,
             };
-            found.push((key[prefix..].to_vec(), row));
+            found.bytes += raw.len();
+            found.rows.push((key[prefix..].to_vec(), row));
             Ok(())
         };
         let found = self.fold_keyed_range(
             (Some(start), end),
             snapshot.map(|s| &**s),
             columns,
-            || (row_not_loaded(table.id, table.columns.len()), Vec::new()),
-            |acc, key, raw| {
+            || Found {
+                row: row_not_loaded(table.id, table.columns.len()),
+                rows: Vec::new(),
+                read: 0,
+                bytes: 0,
+            },
+            |found, key, raw| {
                 if has_failed.load(Relaxed) {
                     return Err(SqlError::internal("another thread has failed"));
                 }
-                read(acc, key, raw).inspect_err(|_| has_failed.store(true, Relaxed))
+                read(found, key, raw).inspect_err(|_| has_failed.store(true, Relaxed))
             },
         );
         let parts = match found {
-            Ok(parts) => parts,
+            Ok(parts) => {
+                let rest = parts.iter().map(|p| p.bytes).sum();
+                if budget.is_some_and(|b| !b.was_enough(rest)) {
+                    return Ok(None);
+                }
+                parts
+            }
             Err(e) => return self.if_retry_may_help(e).map(|()| None),
         };
         // A thread with few rows did not look.
         self.interrupt.check()?;
-        let mut rows = Vec::with_capacity(parts.iter().map(|(_, rows)| rows.len()).sum());
-        for (_, part) in parts {
-            rows.extend(part);
+        let mut rows = Vec::with_capacity(parts.iter().map(|p| p.rows.len()).sum());
+        for part in parts {
+            rows.extend(part.rows);
         }
         #[cfg(test)]
         FOUND.with_borrow_mut(|f| f.push((rows.len(), check.is_complete)));
@@ -361,6 +449,28 @@ mod tests {
         )
         .unwrap();
         s
+    }
+
+    /// A scan ends as soon as it is known that the rows will not fit.
+    #[test]
+    fn a_scan_that_finds_too_much_ends_early() {
+        let rows_read = |bytes_per_row: &dyn Fn(usize) -> usize| {
+            let budget = Budget::new(1_000_000, 100_000);
+            (1..=100)
+                .find(|i| budget.spend(1000, &mut bytes_per_row(i * 1000)).is_err())
+                .map(|i| i * 1000)
+        };
+        // All rows together have 900 KB, 1.1 MB, 10 MB and 100 MB.
+        assert_eq!(rows_read(&|_| 9_000), None);
+        assert_eq!(rows_read(&|_| 11_000), Some(7_000));
+        assert_eq!(rows_read(&|_| 100_000), Some(2_000));
+        assert_eq!(rows_read(&|_| 1_000_000), Some(2_000));
+        // Nearly all is read before the last rows match: 3 MB and 10 MB of them.
+        let at_the_end = |bytes| move |row| if row > 90_000 { bytes } else { 0 };
+        assert_eq!(rows_read(&at_the_end(300_000)), None);
+        assert_eq!(rows_read(&at_the_end(1_000_000)), Some(95_000));
+        let budget = Budget::new(1000, 100);
+        assert!(budget.was_enough(4000) && !budget.was_enough(4001));
     }
 
     #[test]
