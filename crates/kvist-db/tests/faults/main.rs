@@ -2,6 +2,7 @@
 //! streams.
 
 mod cdc;
+mod copies;
 mod replication;
 mod tiering;
 

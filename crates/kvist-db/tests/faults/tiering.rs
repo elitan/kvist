@@ -39,7 +39,7 @@ type Hook = Arc<dyn Fn(Op, &str) -> Fault + Send + Sync>;
 
 /// Object storage in memory. `hook` decides about every request.
 #[derive(Default)]
-struct Bucket {
+pub(crate) struct Bucket {
     objects: Mutex<HashMap<String, Vec<u8>>>,
     hook: Mutex<Option<Hook>>,
     requests: AtomicUsize,

@@ -659,9 +659,14 @@ impl Drop for PageCache {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::io::SimIo;
+
+    /// For a cache with a budget of its own, while nobody uses it.
+    pub(crate) fn check_cache(cache: &PageCache) {
+        check_counts(&cache.budget, &[cache]);
+    }
 
     /// Counters and pages must agree, or the budget slowly gets too small or too large.
     fn check_counts(budget: &CacheBudget, caches: &[&PageCache]) {

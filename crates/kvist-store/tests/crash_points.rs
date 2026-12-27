@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use kvist_store::wal::{KvOp, Wal, WalOp, WalReader};
 use kvist_store::{
-    KvistStore, OsFileIo, PAGE_SIZE, SimClock, SimIo, StorageIo, StoreConfig, WriteBatch,
+    CommitNode, KvistStore, OnlineCheckpoint, OsFileIo, PAGE_SIZE, SimClock, SimIo, StorageIo,
+    StoreConfig, WriteBatch,
 };
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -89,6 +90,7 @@ impl Disks {
         let config = StoreConfig {
             auto_checkpoint_wal_bytes,
             history_retention: Some(Duration::ZERO),
+            online_checkpoint: OnlineCheckpoint::EARLY,
             ..StoreConfig::default()
         };
         KvistStore::open_with_io(io(&self.data), io(&self.wal), self.clock.clone(), config).unwrap()
@@ -181,6 +183,62 @@ fn a_power_cut_at_any_point_of_a_vacuum_loses_nothing() {
     assert!(cuts > 8, "{cuts}");
 }
 
+/// With a long history, a checkpoint writes most of its pages before it locks out writers, and the
+/// second checkpoint of a vacuum writes them to pages that the first one just made free.
+#[test]
+fn a_power_cut_at_any_point_of_an_online_checkpoint_loses_nothing() {
+    for vacuum in [false, true] {
+        let (mut cuts, mut done) = (0, false);
+        while !done {
+            for seed in 0..4 {
+                let disks = Disks::new();
+                let store = disks.open(0);
+                store.put("main", "keep", vec![7u8; 9_000]).unwrap();
+                store.create_snapshot("before", "main").unwrap();
+                bulk(&store, 0..600, Some(&[1; 400]));
+                store.checkpoint().unwrap();
+                bulk(&store, 100..600, None);
+                disks.clock.advance(10);
+                // Not old enough for the vacuum.
+                for i in 0..400u32 {
+                    store.put("main", "n", i.to_le_bytes()).unwrap();
+                }
+                let expected = rows(&store);
+                let commits = store.commit_history("main", 400).unwrap();
+                disks.left.store(cuts, Ordering::SeqCst);
+                let res = if vacuum {
+                    store
+                        .vacuum()
+                        .map(|report| assert!(report.pages_freed > 100))
+                } else {
+                    store.checkpoint()
+                };
+                done = res.is_ok();
+                assert!(!done || store.stats().online_checkpoints > u64::from(vacuum));
+                drop(store);
+                disks.crash(&mut StdRng::seed_from_u64(cuts as u64 * 31 + seed));
+
+                for _ in 0..2 {
+                    let store = disks.open(0);
+                    let ctx = format!("vacuum={vacuum} cut_after={cuts} seed={seed}");
+                    assert_eq!(rows(&store), expected, "{ctx}");
+                    let found = store.commit_history("main", 400).unwrap();
+                    let ids = |c: &[CommitNode]| c.iter().map(|c| c.id).collect::<Vec<_>>();
+                    assert_eq!(ids(&found), ids(&commits), "{ctx}");
+                    let snap = store.read_snapshot("before").unwrap();
+                    assert_eq!(snap.get(b"keep").unwrap().unwrap().len(), 9_000, "{ctx}");
+                    let audit = store.audit().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                    // Only a vacuum may leave pages for the next one to free.
+                    assert!(vacuum || audit.leaked.is_empty(), "{ctx}: {audit:?}");
+                    store.checkpoint().unwrap();
+                }
+            }
+            cuts += 1;
+        }
+        assert!(cuts > 8, "{cuts}");
+    }
+}
+
 /// What survives must always be the first commits, at least all that were reported as durable.
 #[test]
 fn a_power_cut_while_the_wal_is_reused_leaves_no_gap_and_no_old_records() {
@@ -202,8 +260,9 @@ fn a_power_cut_while_the_wal_is_reused_leaves_no_gap_and_no_old_records() {
                 }
                 durable = i + 1;
             }
-            disks.crash(&mut rng);
+            // First, or a checkpoint in the background goes on once the power is back.
             drop(store);
+            disks.crash(&mut rng);
 
             let store = disks.open(1_500);
             let ctx = format!("cut_after={cut_after} run={run}");

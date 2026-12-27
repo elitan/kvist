@@ -875,7 +875,10 @@ const MAX_UNFINISHED_PUSHES: usize = 1000;
 /// 4KB page, fetches that single immutable page from `ObjectStore`, verifies its SHA-256 hash,
 /// caches it to the local NVMe file, and serves all subsequent reads from local NVMe!
 pub struct TieredStorageIo {
-    local: OsFileIo,
+    local: Arc<dyn StorageIo>,
+    /// The first failed sync of `local`. The system reports it only once, but it may have lost pages
+    /// of a checkpoint that runs at the same time as a push.
+    failed_sync: Mutex<Option<String>>,
     meta_path: PathBuf,
     db_id: String,
     generation: AtomicU64,
@@ -1034,7 +1037,7 @@ impl TieredStorageIo {
             (HashSet::new(), manifest_bytes, false, Vec::new())
         };
 
-        let local = OsFileIo::open(local_cache_file)?;
+        let local = Arc::new(OsFileIo::open(local_cache_file)?);
         let manifest_map: HashMap<PageId, TieredPageEntry> =
             manifest.pages.into_iter().map(|e| (e.page_id, e)).collect();
 
@@ -1043,6 +1046,7 @@ impl TieredStorageIo {
 
         let io = Self {
             local,
+            failed_sync: Mutex::default(),
             meta_path,
             db_id: manifest.db_id,
             generation: AtomicU64::new(manifest.generation),
@@ -1098,8 +1102,7 @@ impl TieredStorageIo {
         let _guard = self.meta_lock.lock().unwrap();
         let materialized: Vec<PageId> = self.materialized.read().unwrap().iter().copied().collect();
         let logical_len = self.logical_len.load(Ordering::Acquire);
-        self.local
-            .sync()
+        self.sync_local()
             .map_err(|e| TierError::Io(std::io::Error::other(e.to_string())))?;
         self.generation.store(new_generation, Ordering::Release);
         *self.manifest_sha256.write().unwrap() = new_manifest_sha256.to_string();
@@ -1110,6 +1113,17 @@ impl TieredStorageIo {
         let dirty = self.local_dirty.load(Ordering::Acquire);
         self.persist_meta_snapshot(materialized, logical_len, dirty)
             .map_err(|e| TierError::Io(std::io::Error::other(e.to_string())))
+    }
+
+    /// Fails forever after the first failure. Opening the database again recovers from the WAL.
+    fn sync_local(&self) -> kvist_store::Result<()> {
+        let mut failed = self.failed_sync.lock().unwrap();
+        if let Some(e) = &*failed {
+            return Err(std::io::Error::other(e.clone()).into());
+        }
+        self.local
+            .sync()
+            .inspect_err(|e| *failed = Some(e.to_string()))
     }
 
     fn persist_meta_snapshot(
@@ -1252,7 +1266,7 @@ impl StorageIo for TieredStorageIo {
         let materialized: Vec<PageId> = self.materialized.read().unwrap().iter().copied().collect();
         let logical_len = self.logical_len.load(Ordering::Acquire);
         let local_dirty = self.local_dirty.load(Ordering::Acquire);
-        self.local.sync()?;
+        self.sync_local()?;
         self.persist_meta_snapshot(materialized, logical_len, local_dirty)
     }
 
@@ -1440,8 +1454,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
 mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
+
+    use kvist_store::OnlineCheckpoint;
 
     use super::*;
 
@@ -1455,6 +1472,107 @@ mod tests {
         assert!(!error(400, "InvalidRequest").is_transient());
         assert!(!error(403, "AccessDenied").is_transient());
         assert!(error(503, "SlowDown").is_transient());
+    }
+
+    /// The next sync fails if `fails` is set, and what was written since the last one is lost.
+    #[derive(Default)]
+    struct LossyDisk {
+        io: SimIo,
+        fails: AtomicBool,
+        /// Stops the thread `checkpoint` after its first write.
+        pause: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    }
+
+    impl StorageIo for LossyDisk {
+        fn read_at(&self, o: u64, b: &mut [u8]) -> kvist_store::Result<usize> {
+            self.io.read_at(o, b)
+        }
+        fn write_at(&self, o: u64, b: &[u8]) -> kvist_store::Result<()> {
+            self.io.write_at(o, b)?;
+            if thread::current().name() == Some("checkpoint")
+                && let Some((wrote, go_on)) = self.pause.lock().unwrap().take()
+            {
+                wrote.send(()).unwrap();
+                go_on.recv().unwrap();
+            }
+            Ok(())
+        }
+        fn sync(&self) -> kvist_store::Result<()> {
+            if self.fails.swap(false, Ordering::SeqCst) {
+                self.io.drop_unsynced();
+                return Err(std::io::Error::other("injected sync error").into());
+            }
+            self.io.sync()
+        }
+        fn len(&self) -> kvist_store::Result<u64> {
+            self.io.len()
+        }
+        fn truncate(&self, len: u64) -> kvist_store::Result<()> {
+            self.io.truncate(len)
+        }
+    }
+
+    /// Only the push saw the error. The checkpoint synced again, and then used the lost pages.
+    #[test]
+    fn a_failed_sync_of_a_push_stops_the_checkpoint_that_lost_pages() {
+        for after_upload in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = KvistStore::open(dir.path().join("src"), StoreConfig::default()).unwrap();
+            source.put("main", "k", "v").unwrap();
+            let bucket = Arc::new(LocalObjectStore::new(dir.path().join("bucket")).unwrap());
+            push_to_object_store(&source, "db", &*bucket).unwrap();
+
+            let (disk, wal) = (Arc::new(LossyDisk::default()), Arc::new(SimIo::new()));
+            let open = || {
+                let manifest = bucket.get_object("db/manifest.json").unwrap();
+                let manifest = TierManifest::parse(&manifest).unwrap();
+                let cache = dir.path().join("cache/kvist.data");
+                let mut io = TieredStorageIo::open_lazy(&cache, bucket.clone(), manifest).unwrap();
+                io.local = disk.clone();
+                let io = Arc::new(io);
+                let config = StoreConfig {
+                    online_checkpoint: OnlineCheckpoint::EARLY,
+                    ..StoreConfig::default()
+                };
+                let clock = Arc::new(SystemClock);
+                let store = KvistStore::open_with_io(io.clone(), wal.clone(), clock, config);
+                (store.unwrap(), io)
+            };
+            let (store, io) = open();
+            for n in 0..100 {
+                store.put("main", format!("{n:03}"), "v").unwrap();
+            }
+
+            let (wrote, on_write) = mpsc::channel();
+            let (go_on, on_go) = mpsc::channel();
+            *disk.pause.lock().unwrap() = Some((wrote, on_go));
+            let checkpoint = thread::Builder::new().name("checkpoint".into());
+            let checkpoint = checkpoint.spawn({
+                let store = store.clone();
+                move || store.checkpoint()
+            });
+            on_write.recv().unwrap();
+            disk.fails.store(true, Ordering::SeqCst);
+            if after_upload {
+                io.mark_pushed(2, "sha", u64::MAX).unwrap_err();
+            } else {
+                io.begin_push(2, "sha").unwrap_err();
+            }
+            assert!(!disk.fails.load(Ordering::SeqCst));
+            go_on.send(()).unwrap();
+            let res = checkpoint.unwrap().join().unwrap();
+
+            drop((store, io));
+            disk.io.drop_unsynced();
+            wal.drop_unsynced();
+            let (store, _) = open();
+            for n in 0..100 {
+                let value = store.get("main", format!("{n:03}").as_bytes()).unwrap();
+                assert_eq!(value.as_deref(), Some(&b"v"[..]), "{n}");
+            }
+            store.audit().unwrap();
+            assert!(res.is_err());
+        }
     }
 
     #[test]

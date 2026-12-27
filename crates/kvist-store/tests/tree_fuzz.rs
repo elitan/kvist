@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use kvist_store::page::{HEADER_SIZE, MAX_INLINE_VAL_LEN, MAX_KEY_LEN, PAGE_SIZE};
 use kvist_store::{
-    KvistStore, MergeStrategy, SimClock, SimIo, StoreConfig, StoreError, WriteBatch,
+    KvistStore, MergeStrategy, OnlineCheckpoint, SimClock, SimIo, StoreConfig, StoreError,
+    WriteBatch,
 };
 use rand::prelude::*;
 use rand::rngs::StdRng;
@@ -44,6 +45,8 @@ impl Disks {
             cache_pages: Some(512),
             sync_wal_on_commit: false,
             auto_checkpoint_wal_bytes: 512 * 1024,
+            background_checkpoints: false,
+            online_checkpoint: OnlineCheckpoint::EARLY,
             history_retention: Some(Duration::ZERO),
         };
         KvistStore::open_with_io(

@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
 use kvist_store::{
-    KvistStore, MergeStrategy, PAGE_SIZE, PageAudit, SimClock, SimIo, StorageIo, StoreConfig,
-    StoreError, SystemClock, WriteBatch,
+    KvistStore, MergeStrategy, OnlineCheckpoint, PAGE_SIZE, PageAudit, SimClock, SimIo, StorageIo,
+    StoreConfig, StoreError, SystemClock, WriteBatch,
 };
 use rand::prelude::*;
 use rand::rngs::StdRng;
@@ -71,6 +71,8 @@ impl Disks {
             cache_pages: Some(512),
             sync_wal_on_commit: false,
             auto_checkpoint_wal_bytes: 0,
+            background_checkpoints: true,
+            online_checkpoint: OnlineCheckpoint::EARLY,
             history_retention: self.retention,
         };
         let (data, wal) = (self.data.clone(), self.wal.clone());
@@ -505,6 +507,8 @@ fn vacuums_run_while_branches_come_and_go() {
             cache_pages: Some(64),
             sync_wal_on_commit: false,
             auto_checkpoint_wal_bytes: 200_000,
+            background_checkpoints: true,
+            online_checkpoint: OnlineCheckpoint::EARLY,
             history_retention: Some(Duration::from_millis(retention_ms)),
         };
         let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));

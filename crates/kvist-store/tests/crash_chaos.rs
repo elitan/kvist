@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
 use kvist_store::{
-    KvOp, KvistStore, MergeStrategy, Result, SimClock, StorageIo, StoreConfig, StoreError,
-    WriteBatch,
+    KvOp, KvistStore, MergeStrategy, OnlineCheckpoint, Result, SimClock, StorageIo, StoreConfig,
+    StoreError, WriteBatch,
 };
 use parking_lot::Mutex;
 use rand::prelude::*;
@@ -425,7 +425,7 @@ fn run(store: &KvistStore, op: &Op) -> Result<()> {
 
 #[test]
 fn a_crash_at_any_moment_loses_nothing_durable() {
-    let mut crashes = [0; 3];
+    let (mut crashes, mut online) = ([0; 3], 0);
     for seed in seeds(12) {
         let mut rng = StdRng::seed_from_u64(seed);
         let sync = rng.random_bool(0.85);
@@ -434,6 +434,8 @@ fn a_crash_at_any_moment_loses_nothing_durable() {
             sync_wal_on_commit: sync,
             auto_checkpoint_wal_bytes: [4 * 1024, 64 * 1024, 0][rng.random_range(0..3)],
             history_retention: [None, Some(Duration::from_secs(1))][rng.random_range(0..2)],
+            background_checkpoints: rng.random_bool(0.5),
+            online_checkpoint: OnlineCheckpoint::EARLY,
         });
         // The states that a crash may leave behind, the newest last.
         let empty = Contents {
@@ -530,9 +532,12 @@ fn a_crash_at_any_moment_loses_nothing_durable() {
                     }
                 }
             }
+            online += store.stats().online_checkpoints;
             machine.crash(Some(store), &mut rng);
         }
     }
+    println!("{online} online checkpoints");
+    assert!(online > 0);
     println!("{crashes:?} crashes while opening and working, and I/O errors");
     assert!(crashes.iter().all(|&n| n > 0), "{crashes:?}");
 }
@@ -546,13 +551,14 @@ fn concurrent_writers_survive_power_cuts() {
     let number =
         |v: Option<Vec<u8>>| v.map_or(0, |v| u64::from_le_bytes(v[..8].try_into().unwrap()));
     let writer_key = |w: u64| format!("writer/{w}").into_bytes();
-    let mut lost = 0;
+    let (mut lost, mut online) = (0, 0);
     for seed in seeds(12) {
         let mut rng = StdRng::seed_from_u64(seed);
         let machine = Machine::new(StoreConfig {
             cache_pages: Some(32),
             auto_checkpoint_wal_bytes: [8 * 1024, 100 * 1024][rng.random_range(0..2)],
-            history_retention: Some(Duration::ZERO),
+            history_retention: [None, Some(Duration::ZERO)][rng.random_range(0..2)],
+            online_checkpoint: OnlineCheckpoint::EARLY,
             ..StoreConfig::default()
         });
         let tried: Vec<_> = (0..WRITERS).map(|_| AtomicU64::new(0)).collect();
@@ -636,8 +642,11 @@ fn concurrent_writers_survive_power_cuts() {
                 machine.power.off.load(SeqCst),
                 "seed {seed}: writers gave up early"
             );
+            online += store.stats().online_checkpoints;
             machine.crash(Some(store), &mut rng);
         }
     }
+    println!("{online} online checkpoints");
+    assert!(online > 0);
     println!("{lost} commits were lost before anyone was told that they are durable");
 }
