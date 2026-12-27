@@ -39,7 +39,7 @@ impl Pruned {
     /// Whether pruning again is sure to remove nothing.
     fn covers(&self, how: Prune, lsn: u64, pinned: &FxHashMap<CommitId, usize>) -> bool {
         let same_or_less = match (self.how, how) {
-            (Prune::Unreachable, Prune::Unreachable) => true,
+            (Prune::Unreachable | Prune::Before(_), Prune::Unreachable) => true,
             (Prune::Before(last), Prune::Before(now)) => now <= last || now < self.next_expiry_ms,
             _ => false,
         };

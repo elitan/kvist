@@ -9363,6 +9363,7 @@ impl Session {
                                 timestamp_ms: 0,
                                 written_keys: written,
                                 full_branch_invalidation: false,
+                                rewound: false,
                             };
                             rs.intersects(&synthetic)
                         }

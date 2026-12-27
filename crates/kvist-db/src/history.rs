@@ -159,7 +159,7 @@ fn floor_ms(store: &KvistStore) -> u64 {
 }
 
 fn is_restore(node: &CommitNode) -> bool {
-    node.message.starts_with("restore ")
+    node.message.starts_with("restore ") || node.message.starts_with("reset ")
 }
 
 impl<'a> Walk<'a> {

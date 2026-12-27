@@ -73,6 +73,7 @@ impl Shared {
         let mut buf_at = 0;
         let mut generation = 0;
         let mut allocated = 0;
+        let mut synced_allocated = 0;
         loop {
             {
                 let mut st = self.state.lock();
@@ -90,6 +91,7 @@ impl Shared {
                 if st.generation != generation {
                     generation = st.generation;
                     allocated = 0;
+                    synced_allocated = 0;
                     buf.clear();
                 }
                 if buf.is_empty() {
@@ -105,21 +107,37 @@ impl Shared {
             }
             let end = buf_at + buf.len() as u64;
             if end > allocated {
-                allocated = end.next_multiple_of(WAL_GROW_BYTES);
+                let target = end.next_multiple_of(WAL_GROW_BYTES);
                 // Only an optimization. If the disk is full, the write below reports it.
-                let _ = io.preallocate(allocated);
+                if io.preallocate(target).is_ok() {
+                    allocated = target;
+                }
             }
-            let res = io.write_at(buf_at, &buf).and_then(|()| io.sync());
+            // Once the preallocated extent is durably synced, group-commit writes inside it only
+            // need `fdatasync` (`sync_data`) rather than full inode metadata `fsync`.
+            let use_sync_data = end <= synced_allocated;
+            let res = io.write_at(buf_at, &buf).and_then(|()| {
+                if use_sync_data {
+                    io.sync_data()
+                } else {
+                    io.sync()
+                }
+            });
             let mut st = self.state.lock();
             match res {
                 Ok(()) => {
                     buf.clear();
                     // Let go of the memory of a huge record.
                     buf.shrink_to(WAL_GROW_BYTES as usize);
+                    synced_allocated = synced_allocated.max(allocated);
                     st.synced_lsn = st.synced_lsn.max(lsn);
                     st.error = None;
                 }
-                Err(e) => st.error = Some((lsn, e.to_string())),
+                Err(e) => {
+                    allocated = 0;
+                    synced_allocated = 0;
+                    st.error = Some((lsn, e.to_string()));
+                }
             }
             self.finish(st);
         }

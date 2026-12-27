@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use crate::cache::{FxBuildHasher, FxHashMap, FxHashSet, PageCache};
+use crate::cache::{FxBuildHasher, FxHashMap, FxHashSet, Hit, PageCache};
 use crate::dag::MergeStrategy;
 use crate::error::{Result, StoreError};
 use crate::io::StorageIo;
@@ -352,6 +352,7 @@ struct PageChain<'a> {
     io: &'a dyn StorageIo,
     cache: &'a PageCache,
     kind: PageKind,
+    hit: Hit,
     first: PageId,
     next: PageId,
     /// Bytes in the pages from `next` on.
@@ -369,10 +370,22 @@ impl<'a> PageChain<'a> {
         total_len: usize,
         kind: PageKind,
     ) -> Self {
+        Self::with_hint(io, cache, first, total_len, kind, Hit::Normal)
+    }
+
+    fn with_hint(
+        io: &'a dyn StorageIo,
+        cache: &'a PageCache,
+        first: PageId,
+        total_len: usize,
+        kind: PageKind,
+        hit: Hit,
+    ) -> Self {
         Self {
             io,
             cache,
             kind,
+            hit,
             first,
             next: first,
             left: total_len,
@@ -390,7 +403,7 @@ impl<'a> PageChain<'a> {
         if self.count.is_power_of_two() {
             self.seen = pid;
         }
-        let page = self.cache.get(self.io, pid)?;
+        let page = self.cache.get_with_hint(self.io, pid, self.hit)?;
         let len = self.left.min(Page::OVERFLOW_CAPACITY);
         let is_last = len == self.left;
         if page.kind() != self.kind || page.payload_len() != len || (page.extra() == 0) != is_last {
@@ -410,8 +423,19 @@ fn read_chain(
     total_len: usize,
     kind: PageKind,
 ) -> Result<Vec<u8>> {
+    read_chain_with_hint(io, cache, first, total_len, kind, Hit::Normal)
+}
+
+fn read_chain_with_hint(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    first: PageId,
+    total_len: usize,
+    kind: PageKind,
+    hit: Hit,
+) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(total_len.min(1 << 20));
-    let mut chain = PageChain::new(io, cache, first, total_len, kind);
+    let mut chain = PageChain::with_hint(io, cache, first, total_len, kind, hit);
     while chain.left > 0 {
         out.extend_from_slice(chain.next_page()?.payload_slice());
     }
@@ -564,7 +588,14 @@ fn resolve_leaf_value_owned(
         LeafValueOwned::Overflow {
             total_len,
             first_page,
-        } => read_overflow(io, cache, first_page, total_len as usize),
+        } => read_chain_with_hint(
+            io,
+            cache,
+            first_page,
+            total_len as usize,
+            PageKind::Overflow,
+            Hit::Once,
+        ),
     }
 }
 
@@ -702,7 +733,7 @@ pub fn btree_collect_range_subtrees(
         let mut next = Vec::with_capacity(frontier.len() * 8);
         let mut expanded_any = false;
         for &pid in &frontier {
-            let page = cache.get(io, pid)?;
+            let page = cache.get_without_caching(io, pid)?;
             if page.kind() != PageKind::Internal {
                 next.push(pid);
                 continue;
@@ -752,7 +783,7 @@ pub fn btree_is_short_scan(
     let mut read_up_to = shorten.is_none().then_some(usize::MAX);
     let mut rows = 0;
     for &pid in subtrees {
-        let page = cache.get(io, pid)?;
+        let page = cache.get_without_caching(io, pid)?;
         // Below an internal page there are many rows.
         if page.kind() != PageKind::Leaf {
             return Ok(false);
@@ -804,7 +835,7 @@ pub fn btree_rough_range_size(
         let mut entries = 0u64;
         let mut children = Vec::new();
         for &pid in &nodes {
-            let page = cache.get(io, pid)?;
+            let page = cache.get_without_caching(io, pid)?;
             let n = page.entry_count();
             match page.kind() {
                 PageKind::Leaf => {
@@ -2095,7 +2126,7 @@ pub fn collect_reachable_pages(
         if pid == 0 || !reachable.insert(pid) {
             continue;
         }
-        linked_pages(&*cache.get(io, pid)?, |p| todo.push(p));
+        linked_pages(&*cache.get_without_caching(io, pid)?, |p| todo.push(p));
     }
     Ok(())
 }
@@ -2135,7 +2166,7 @@ pub fn btree_verify(
         if !pages.insert(pid) {
             return bad("the tree uses this page twice");
         }
-        let page = cache.get(io, pid)?;
+        let page = cache.get_without_caching(io, pid)?;
         page.check_layout().map_err(|e| corrupt(pid, e))?;
         let n = page.entry_count();
         let keys: Vec<&[u8]> = match page.kind() {
@@ -2169,7 +2200,7 @@ pub fn btree_verify(
                         if !pages.insert(next) {
                             return bad("two values share an overflow page");
                         }
-                        next = cache.get(io, next)?.extra();
+                        next = cache.get_without_caching(io, next)?.extra();
                     }
                 }
             }
@@ -2326,7 +2357,7 @@ impl Diff<'_> {
                 return Err(corrupt(pid, "the tree uses this page twice"));
             }
             self.stats.pages_visited += 1;
-            let page = self.cache.get(self.io, pid)?;
+            let page = self.cache.get_no_promote(self.io, pid)?;
             match page.kind() {
                 PageKind::Leaf => {
                     for (k, v) in page.leaf_entries_owned() {
@@ -2369,8 +2400,8 @@ impl Diff<'_> {
             self.collect_a(pid_a)?;
             return self.collect_b(pid_b);
         }
-        let pa = self.cache.get(self.io, pid_a)?;
-        let pb = self.cache.get(self.io, pid_b)?;
+        let pa = self.cache.get_no_promote(self.io, pid_a)?;
+        let pb = self.cache.get_no_promote(self.io, pid_b)?;
         let ha = pa.subtree_hash();
         if ha != Hash128(0, 0) && ha == pb.subtree_hash() && pa.kind() == pb.kind() {
             self.stats.pages_visited += 2;
@@ -2532,7 +2563,7 @@ fn same_subtree(io: &dyn StorageIo, cache: &PageCache, a: PageId, b: PageId) -> 
     if a == b {
         return Ok(true);
     }
-    let (a, b) = (cache.get(io, a)?, cache.get(io, b)?);
+    let (a, b) = (cache.get_no_promote(io, a)?, cache.get_no_promote(io, b)?);
     let hash = a.subtree_hash();
     Ok(hash != Hash128(0, 0) && hash == b.subtree_hash() && a.kind() == b.kind())
 }
@@ -2573,12 +2604,12 @@ impl<'a> Unread<'a> {
         let mut subtrees = Vec::new();
         if root != 0 {
             let mut height = 0;
-            let mut page = cache.get(io, root)?;
+            let mut page = cache.get_no_promote(io, root)?;
             while page.kind() == PageKind::Internal {
                 let child = page.internal_child_at(0);
                 height += 1;
                 check_depth(child, height)?;
-                page = cache.get(io, child)?;
+                page = cache.get_no_promote(io, child)?;
             }
             subtrees.push(Subtree {
                 pid: root,
@@ -2609,7 +2640,7 @@ impl<'a> Unread<'a> {
             return Ok(());
         };
         check_depth(pid, depth)?;
-        let page = self.cache.get(self.io, pid)?;
+        let page = self.cache.get_no_promote(self.io, pid)?;
         match page.kind() {
             PageKind::Leaf => {
                 self.order.check(pid, &page)?;

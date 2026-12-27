@@ -22,6 +22,7 @@ export interface KvistReactiveNotification {
   tables?: string[];
   ddl?: boolean;
   resync?: boolean;
+  rewound?: boolean;
   skipped?: number;
 }
 

@@ -288,10 +288,15 @@ impl DagState {
     /// child, so whatever descends from it also descends from that child.
     pub fn prune_history(&mut self, cutoff_ms: u64, pinned: &[CommitId]) -> usize {
         let before = self.commits.len();
+        // Exclude commits that no live branch, snapshot, or pinned reader can reach so deleted
+        // branches reclaim space immediately instead of waiting for retention expiry (and a
+        // damaged page in unreachable history never blocks GC).
+        let reachable = self.reachable_commits(pinned);
+        let undone_before_reachable = self.undone.keys().filter(|r| reachable.contains(r)).count();
         let mut keep: HashSet<CommitId> = self
             .commits
             .values()
-            .filter(|c| c.timestamp_ms >= cutoff_ms)
+            .filter(|c| c.timestamp_ms >= cutoff_ms && reachable.contains(&c.id))
             .map(|c| c.id)
             .chain(self.branches.values().map(|b| b.head))
             .chain(self.snapshots.values().map(|s| s.commit))
@@ -364,7 +369,9 @@ impl DagState {
         });
 
         let removed = before - self.commits.len();
-        if removed > 0 {
+        // Only advance `history_floor_ms` when reachable history (or a reachable `undone` edge)
+        // was pruned, not when only unreachable deleted-branch commits were removed.
+        if self.commits.len() < reachable.len() || self.undone.len() < undone_before_reachable {
             self.history_floor_ms = self.history_floor_ms.max(cutoff_ms);
         }
         removed
@@ -902,5 +909,43 @@ mod tests {
         assert_eq!(old.branches["agent"].id, 1);
         assert_eq!(old.branches["main"].id, 2);
         assert_eq!(old.next_branch_id, 3);
+    }
+
+    #[test]
+    fn pruning_only_deleted_branch_does_not_advance_history_floor() {
+        let mut dag = DagState::initial(100);
+        // Ephemeral branch gets a commit and is deleted; `main` still has full history from 100.
+        let eph = dag.add_commit(Some(CommitId(1)), None, 0, 1_000, String::new());
+        assert_eq!(dag.commits.len(), 2);
+        let removed = dag.prune_history(800, &[]);
+        assert_eq!(removed, 1);
+        assert!(!dag.commits.contains_key(&eph.0));
+        assert_eq!(
+            dag.history_floor_ms, 0,
+            "pruning unreachable deleted-branch commits must not advance history_floor_ms"
+        );
+        assert_eq!(dag.commit_at("main", 500).unwrap(), CommitId(1));
+
+        // Dropping a reachable `undone` edge whose target survives on another branch MUST advance
+        // `history_floor_ms`, because `commit_at("main", ...)` can no longer traverse it.
+        let c2 = dag.add_commit(Some(CommitId(1)), None, 0, 200, String::new());
+        dag.branches.get_mut("main").unwrap().head = c2;
+        dag.branches.insert(
+            "keep".into(),
+            BranchInfo {
+                name: "keep".into(),
+                head: c2,
+                created_at_ms: 200,
+                id: 2,
+                catalog: CatalogVersion::default(),
+            },
+        );
+        dag.add_restore("main", CommitId(1), 300, String::new())
+            .unwrap();
+        assert_eq!(dag.undone.len(), 1);
+        let removed = dag.prune_history(300, &[]);
+        assert_eq!(removed, 0);
+        assert!(dag.undone.is_empty());
+        assert_eq!(dag.history_floor_ms, 300);
     }
 }

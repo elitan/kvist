@@ -80,7 +80,8 @@ pub struct StoreConfig {
     /// Run automatic checkpoints on their own thread. Without it, the commit that makes one
     /// necessary runs it, which is slower but deterministic.
     pub background_checkpoints: bool,
-    /// How far back time travel reaches after a [`KvistStore::vacuum`]. `None` keeps everything.
+    /// How far back time travel reaches after a [`KvistStore::vacuum`]. `None` keeps all
+    /// reachable history forever while still reclaiming deleted unreachable branches.
     /// Snapshots and branch heads are always kept.
     pub history_retention: Option<Duration>,
     #[doc(hidden)]
@@ -515,6 +516,7 @@ struct PendingNotify {
     timestamp_ms: u64,
     written_keys: Vec<Vec<u8>>,
     full_branch_invalidation: bool,
+    rewound: bool,
 }
 
 /// Events on their way to the commit listeners.
@@ -661,7 +663,7 @@ impl StoreCore {
         if !self.has_listeners() {
             return None;
         }
-        let (branch, timestamp_ms, ops) = match op {
+        let (branch, timestamp_ms, ops, rewound) = match op {
             WalOp::CommitBatch {
                 branch,
                 ops,
@@ -673,26 +675,26 @@ impl StoreCore {
                 ops,
                 timestamp_ms,
                 ..
-            } => (branch, *timestamp_ms, Some(ops)),
+            } => (branch, *timestamp_ms, Some(ops), false),
             WalOp::MergeBranch {
                 target,
                 timestamp_ms,
                 ..
-            } => (target, *timestamp_ms, None),
+            } => (target, *timestamp_ms, None, false),
             WalOp::RestoreSnapshot { target_branch, .. } => {
-                (target_branch, self.clock.now_ms(), None)
+                (target_branch, self.clock.now_ms(), None, true)
             }
-            WalOp::ResetBranch { name, .. } => (name, self.clock.now_ms(), None),
+            WalOp::ResetBranch { name, .. } => (name, self.clock.now_ms(), None, true),
             WalOp::PublishBranchRoot {
                 target: branch,
                 timestamp_ms,
                 ..
-            }
-            | WalOp::RestoreCommit {
+            } => (branch, *timestamp_ms, None, false),
+            WalOp::RestoreCommit {
                 branch,
                 timestamp_ms,
                 ..
-            } => (branch, *timestamp_ms, None),
+            } => (branch, *timestamp_ms, None, true),
             _ => return None,
         };
         let mut written_keys = Vec::new();
@@ -711,7 +713,61 @@ impl StoreCore {
             timestamp_ms,
             written_keys,
             full_branch_invalidation: ops.is_none(),
+            rewound,
         })
+    }
+
+    /// Assign a monotonic commit timestamp under `write_state`, after `validate` has finalized
+    /// `op`, so waiting writers and backward clock steps never put an older timestamp on top of a
+    /// newer branch head.
+    fn stamp_timestamp(&self, op: &mut WalOp) {
+        let now = self.clock.now_ms();
+        let dag = self.dag.read();
+        let head_ts = |branch: &str| {
+            dag.branch(branch)
+                .ok()
+                .and_then(|b| dag.commit(b.head).ok())
+                .map_or(0, |c| c.timestamp_ms)
+        };
+        match op {
+            WalOp::CommitBatch {
+                branch,
+                timestamp_ms,
+                ..
+            }
+            | WalOp::CommitMergeBatch {
+                branch,
+                timestamp_ms,
+                ..
+            } => *timestamp_ms = now.max(head_ts(branch)),
+            WalOp::RestoreCommit {
+                branch,
+                commit,
+                timestamp_ms,
+                ..
+            } => {
+                let target_ts = dag.commit(*commit).map_or(0, |c| c.timestamp_ms);
+                *timestamp_ms = now.max(head_ts(branch)).max(target_ts);
+            }
+            WalOp::MergeBranch {
+                target,
+                timestamp_ms,
+                ..
+            } => *timestamp_ms = now.max(head_ts(target)),
+            WalOp::PublishBranchRoot {
+                target,
+                create_target,
+                timestamp_ms,
+                ..
+            } => {
+                *timestamp_ms = if *create_target {
+                    now
+                } else {
+                    now.max(head_ts(target))
+                };
+            }
+            _ => {}
+        }
     }
 
     fn check_writable(&self) -> Result<()> {
@@ -1458,6 +1514,10 @@ impl StoreCore {
             Prune::Unreachable => {
                 let live = dag.reachable_commits(&pinned);
                 dag.commits.retain(|id, _| live.contains(&CommitId(*id)));
+                let commits = &dag.commits;
+                dag.undone.retain(|restore, head| {
+                    commits.contains_key(&restore.0) && commits.contains_key(&head.0)
+                });
             }
             Prune::Before(cutoff) => {
                 dag.prune_history(cutoff, &pinned);
@@ -2452,6 +2512,7 @@ impl KvistStore {
             let mut ws = shared.write_state.lock();
             shared.check_writable()?;
             validate(&mut op)?;
+            shared.stamp_timestamp(&mut op);
             Wal::check_wal_op_size(&op)?;
             // After `validate`, which may still change the ops.
             let notify_meta = shared.notify_meta(&op);
@@ -2536,6 +2597,7 @@ impl KvistStore {
             timestamp_ms: item.timestamp_ms,
             written_keys: item.written_keys,
             full_branch_invalidation: item.full_branch_invalidation,
+            rewound: item.rewound,
         };
         let listeners = self.shared.commit_event_listeners.read().clone();
         for cb in &listeners {
@@ -2947,20 +3009,19 @@ impl KvistStore {
         validate: impl FnOnce(&ReadSnapshot, &mut Vec<KvOp>) -> std::result::Result<(), E>,
         on_applied: impl FnOnce(),
     ) -> std::result::Result<(CommitId, WalSyncFuture), E> {
-        let ts = self.shared.clock.now_ms();
         let expect_branch = batch.branch_id.map(|id| (batch.branch.clone(), id));
         let wal_op = match batch.second_parent {
             Some(second_parent) => WalOp::CommitMergeBatch {
                 branch: batch.branch,
                 second_parent,
                 ops: batch.ops,
-                timestamp_ms: ts,
+                timestamp_ms: 0,
                 message: batch.message,
             },
             None => WalOp::CommitBatch {
                 branch: batch.branch,
                 ops: batch.ops,
-                timestamp_ms: ts,
+                timestamp_ms: 0,
                 message: batch.message,
             },
         };
@@ -3107,14 +3168,13 @@ impl KvistStore {
         keep_parent: bool,
         message: impl Into<String>,
     ) -> Result<CommitId> {
-        let ts = self.shared.clock.now_ms();
         let staged = self.stage(
             WalOp::PublishBranchRoot {
                 target: target.to_string(),
                 source: source.to_string(),
                 create_target,
                 keep_parent,
-                timestamp_ms: ts,
+                timestamp_ms: 0,
                 message: message.into(),
             },
             |_op| {
@@ -3135,10 +3195,8 @@ impl KvistStore {
     }
 
     pub fn reset_branch(&self, name: &str, to_commit: CommitId) -> Result<()> {
-        self.execute_wal_op(WalOp::ResetBranch {
-            name: name.to_string(),
-            to_commit,
-        })?;
+        let message = format!("reset branch {name}");
+        self.restore_commit(name, None, message, || Ok(to_commit))?;
         Ok(())
     }
 
@@ -3154,25 +3212,10 @@ impl KvistStore {
         expected_target_id: Option<u64>,
         source_branch: &str,
     ) -> Result<()> {
-        let to_commit = self.shared.dag.read().branch(source_branch)?.head;
-        let staged = self.stage(
-            WalOp::ResetBranch {
-                name: name.to_string(),
-                to_commit,
-            },
-            |_op| {
-                if let Some(exp) = expected_target_id {
-                    let dag = self.shared.dag.read();
-                    let info = dag.branch(name)?;
-                    if info.id != exp {
-                        return Err(StoreError::BranchNotFound(name.to_string()));
-                    }
-                }
-                Ok(())
-            },
-            || {},
-        )?;
-        staged.wait()?;
+        let message = format!("reset branch {name} to {source_branch}");
+        self.restore_commit(name, expected_target_id, message, || {
+            Ok(self.shared.dag.read().branch(source_branch)?.head)
+        })?;
         Ok(())
     }
 
@@ -3242,7 +3285,7 @@ impl KvistStore {
         let op = WalOp::RestoreCommit {
             branch: branch.to_string(),
             commit: CommitId(0),
-            timestamp_ms: self.shared.clock.now_ms(),
+            timestamp_ms: 0,
             message,
         };
         let staged = self.stage(
@@ -3397,13 +3440,12 @@ impl KvistStore {
                 count: conflicts.len(),
             });
         }
-        let ts = self.shared.clock.now_ms();
         let new_commit = self
             .execute_wal_op(WalOp::MergeBranch {
                 source: source.to_string(),
                 target: target.to_string(),
                 strategy,
-                timestamp_ms: ts,
+                timestamp_ms: 0,
             })?
             .unwrap();
         Ok(MergeReport {
@@ -3424,7 +3466,7 @@ impl KvistStore {
             source: source.to_string(),
             target: target.to_string(),
             strategy,
-            timestamp_ms: self.shared.clock.now_ms(),
+            timestamp_ms: 0,
         };
         let mut moved = false;
         let check = |_: &mut WalOp| {
@@ -3576,7 +3618,7 @@ impl KvistStore {
     pub fn vacuum(&self) -> Result<VacuumReport> {
         let keep_ms = self.shared.history_retention_ms.load(Ordering::Relaxed);
         self.shared.collect_garbage(match keep_ms {
-            u64::MAX => Prune::Nothing,
+            u64::MAX => Prune::Unreachable,
             keep_ms => Prune::Before(self.shared.clock.now_ms().saturating_sub(keep_ms)),
         })
     }

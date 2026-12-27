@@ -59,6 +59,9 @@ fn reference(store: &KvistStore, ev: &CommitEvent) -> Vec<Notification> {
         if let Some(ids) = extra {
             p["invalidated"] = ids.into();
         }
+        if ev.rewound {
+            p["rewound"] = serde_json::Value::Bool(true);
+        }
         p.to_string()
     };
     let mut out = vec![(format!("kvist_branch_{}", ev.branch), payload(None))];

@@ -1396,3 +1396,235 @@ fn a_scan_of_few_rows_only_uses_threads_for_the_bytes_it_reads() {
         assert!(threads(None) > 1);
     }
 }
+
+/// `reset_branch` and `reset_branch_to_branch` record `undone` via `RestoreCommit` so `--at T`
+/// time travel across a reset returns the exact pre-reset state (including after restart), while
+/// merges still treat the target commit as the branch's lineage parent.
+#[test]
+fn reset_branch_preserves_replaced_commits_for_time_travel_and_recovery() {
+    let clock = Arc::new(SimClock::new(10_000));
+    let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+    let open = || {
+        KvistStore::open_with_io(
+            data.clone(),
+            wal.clone(),
+            clock.clone(),
+            StoreConfig {
+                history_retention: Some(Duration::from_secs(5)),
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap()
+    };
+    let store = open();
+
+    let c1 = store.put("main", "k", "v1").unwrap();
+    let t1 = clock.now_ms();
+    clock.advance(100);
+    store.put("main", "k", "v2").unwrap();
+    let t2 = clock.now_ms();
+    clock.advance(100);
+    store.put("main", "k", "v3").unwrap();
+    let t3 = clock.now_ms();
+
+    // Reset back to c1.
+    clock.advance(100);
+    store.reset_branch("main", c1).unwrap();
+    let t_reset = clock.now_ms();
+
+    assert_eq!(store.get("main", b"k").unwrap().unwrap(), b"v1");
+    assert_eq!(
+        store
+            .read_branch_as_of("main", t1)
+            .unwrap()
+            .get(b"k")
+            .unwrap()
+            .unwrap(),
+        b"v1"
+    );
+    assert_eq!(
+        store
+            .read_branch_as_of("main", t2)
+            .unwrap()
+            .get(b"k")
+            .unwrap()
+            .unwrap(),
+        b"v2"
+    );
+    assert_eq!(
+        store
+            .read_branch_as_of("main", t3)
+            .unwrap()
+            .get(b"k")
+            .unwrap()
+            .unwrap(),
+        b"v3"
+    );
+    assert_eq!(
+        store
+            .read_branch_as_of("main", t_reset)
+            .unwrap()
+            .get(b"k")
+            .unwrap()
+            .unwrap(),
+        b"v1"
+    );
+
+    // Survives WAL replay AND checkpoint recovery!
+    drop(store);
+    let store = open();
+    assert_eq!(
+        store
+            .read_branch_as_of("main", t3)
+            .unwrap()
+            .get(b"k")
+            .unwrap()
+            .unwrap(),
+        b"v3"
+    );
+    store.checkpoint().unwrap();
+    drop(store);
+    let store = open();
+    assert_eq!(
+        store
+            .read_branch_as_of("main", t3)
+            .unwrap()
+            .get(b"k")
+            .unwrap()
+            .unwrap(),
+        b"v3"
+    );
+
+    // Also test `reset_branch_to_branch`.
+    store.create_branch("other", "main").unwrap();
+    clock.advance(100);
+    store.put("other", "k", "other_v").unwrap();
+    let t_other = clock.now_ms();
+    clock.advance(100);
+    store.reset_branch_to_branch("other", "main").unwrap();
+    assert_eq!(store.get("other", b"k").unwrap().unwrap(), b"v1");
+    assert_eq!(
+        store
+            .read_branch_as_of("other", t_other)
+            .unwrap()
+            .get(b"k")
+            .unwrap()
+            .unwrap(),
+        b"other_v"
+    );
+
+    // Once retention expires, vacuum drops the undone commits cleanly.
+    clock.advance(10_000);
+    let report = store.vacuum().unwrap();
+    assert!(report.commits_removed > 0, "{report:?}");
+    assert!(matches!(
+        store.read_branch_as_of("main", t3),
+        Err(StoreError::HistoryPruned { .. })
+    ));
+}
+
+/// Commit timestamps are assigned under `write_state` as `now.max(head.timestamp_ms)` so backward
+/// clock steps and queued writers never put an older timestamp on top of a newer commit.
+#[test]
+fn commit_timestamps_are_monotonic_under_writer_lock_and_backward_clock() {
+    struct AdjustableClock(std::sync::atomic::AtomicU64);
+    impl kvist_store::Clock for AdjustableClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    let clock = Arc::new(AdjustableClock(std::sync::atomic::AtomicU64::new(50_000)));
+    let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+    let open = || {
+        KvistStore::open_with_io(
+            data.clone(),
+            wal.clone(),
+            clock.clone(),
+            StoreConfig::default(),
+        )
+        .unwrap()
+    };
+    let store = open();
+
+    let c1 = store.put("main", "k", "1").unwrap();
+    assert_eq!(store.commit_timestamp_ms(c1), Some(50_000));
+
+    // Backward NTP clock jump: timestamp must clamp to head's 50_000.
+    clock.0.store(40_000, Ordering::SeqCst);
+    let c2 = store.put("main", "k", "2").unwrap();
+    assert_eq!(store.commit_timestamp_ms(c2), Some(50_000));
+
+    // Reset, snapshot restore, merge, and publish_branch_root also stay monotonic!
+    store.create_snapshot("s1", "main").unwrap();
+    store.create_branch("dev", "main").unwrap();
+    clock.0.store(35_000, Ordering::SeqCst);
+    let c_dev = store.put("dev", "d", "1").unwrap();
+    assert_eq!(store.commit_timestamp_ms(c_dev), Some(50_000));
+    let c_merge = store
+        .merge_branch("dev", "main", MergeStrategy::SourceWins)
+        .unwrap()
+        .new_commit;
+    assert_eq!(store.commit_timestamp_ms(c_merge), Some(50_000));
+    store.reset_branch("main", c1).unwrap();
+    let c_reset = store.branch_head("main").unwrap();
+    assert_eq!(store.commit_timestamp_ms(c_reset), Some(50_000));
+    let c_restore = store.restore_snapshot("s1", "main").unwrap();
+    assert_eq!(store.commit_timestamp_ms(c_restore), Some(50_000));
+
+    // A waiting writer whose call began before the clock advanced must get the post-lock time!
+    let (tx_entered, rx_entered) = std::sync::mpsc::channel();
+    let (tx_release, rx_release) = std::sync::mpsc::channel();
+    let store_bg = store.clone();
+    let clock_bg = clock.clone();
+    let holder = std::thread::spawn(move || {
+        let mut wb = WriteBatch::new("main");
+        wb.put("holder", "1");
+        store_bg
+            .commit_validated(
+                wb,
+                |_, _| {
+                    tx_entered.send(()).unwrap();
+                    rx_release.recv().unwrap();
+                    clock_bg.0.store(60_000, Ordering::SeqCst);
+                    Ok::<_, StoreError>(())
+                },
+                || {},
+            )
+            .unwrap()
+    });
+    rx_entered.recv().unwrap();
+    // Start a second writer while `write_state` is held and clock is still at 35_000.
+    let store_waiter = store.clone();
+    let waiter = std::thread::spawn(move || store_waiter.put("main", "waiter", "1").unwrap());
+    // Give `waiter` a moment to block on `write_state`, then release `holder`.
+    std::thread::sleep(Duration::from_millis(20));
+    tx_release.send(()).unwrap();
+    let c_holder = holder.join().unwrap();
+    let c_waiter = waiter.join().unwrap();
+    assert_eq!(store.commit_timestamp_ms(c_holder), Some(60_000));
+    assert_eq!(store.commit_timestamp_ms(c_waiter), Some(60_000));
+
+    // Resetting `dev` (at 50_000) to `main` (at 60_000) after a backward clock jump must clamp
+    // to the target commit's 60_000 so the reset commit is never older than its parent!
+    clock.0.store(35_000, Ordering::SeqCst);
+    store.reset_branch_to_branch("dev", "main").unwrap();
+    let c_dev_reset = store.branch_head("dev").unwrap();
+    assert_eq!(store.commit_timestamp_ms(c_dev_reset), Some(60_000));
+
+    // WAL replay reproduces the exact same monotonic timestamps!
+    drop(store);
+    let recovered = open();
+    for (cid, expected) in [
+        (c1, 50_000),
+        (c2, 50_000),
+        (c_merge, 50_000),
+        (c_reset, 50_000),
+        (c_restore, 50_000),
+        (c_holder, 60_000),
+        (c_waiter, 60_000),
+        (c_dev_reset, 60_000),
+    ] {
+        assert_eq!(recovered.commit_timestamp_ms(cid), Some(expected));
+    }
+}
