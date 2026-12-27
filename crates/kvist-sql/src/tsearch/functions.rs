@@ -17,6 +17,7 @@ pub fn result_type(name: &str) -> Option<DataType> {
         | "tsquery_not" => DataType::TsQuery,
         "ts_rank" | "ts_rank_cd" => DataType::Float4,
         "numnode" => DataType::Int4,
+        "tsvector_to_array" => DataType::Array(Box::new(DataType::Text)),
         _ => return None,
     })
 }
@@ -144,6 +145,16 @@ fn call_non_null(name: &str, args: &[Value]) -> SqlResult<Value> {
         }
         "strip" => match args {
             [v] => Ok(Value::TsVector(vector(v)?.strip())),
+            _ => Err(no_such_function(name, args)),
+        },
+        "tsvector_to_array" => match args {
+            [v @ (Value::TsVector(_) | Value::Text(_))] => Ok(Value::Array(
+                vector(v)?
+                    .lexemes()
+                    .iter()
+                    .map(|l| Value::Text(l.word.clone()))
+                    .collect(),
+            )),
             _ => Err(no_such_function(name, args)),
         },
         "numnode" => match args {

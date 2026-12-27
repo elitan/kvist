@@ -27,6 +27,7 @@ pub mod geo;
 mod helpers;
 mod interrupt;
 pub mod interval;
+mod jsonpath;
 mod key_lookup;
 pub mod lexer;
 pub mod multimodal;
