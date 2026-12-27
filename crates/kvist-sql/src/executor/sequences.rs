@@ -7,7 +7,9 @@ use super::ddl::ObjectName;
 use super::view_binding::Rename;
 use super::view_deps::Needed;
 use super::*;
-use crate::entry_search::{Ids, Names, sequences_owned_by, table_with_id, tables_where};
+use crate::entry_search::{
+    Ids, Names, sequences_owned_by, table_with_id, tables_where, use_pending,
+};
 use crate::eval::pg_quote_ident;
 use crate::pg_catalog::table_oid;
 
@@ -806,6 +808,7 @@ impl Session {
         };
         let mut users =
             self.with_view(|v| tables_where(v, |raw| names.are_in(raw) || ids.are_in(raw)))?;
+        use_pending(wb, &mut users)?;
         let mut detail = Vec::new();
         for (t, is_altered) in with_altered(&mut users, altered) {
             if self.clear_defaults(t, dropped, owner, cascade, &mut detail)? && !is_altered {

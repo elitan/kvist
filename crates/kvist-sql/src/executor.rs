@@ -9658,8 +9658,10 @@ impl Session {
     }
 }
 
-// =====================================================================// Internal Helpers: Index Maintenance, Constraints, Fast-Path Scans, Rewrites
-// =====================================================================
+// ============================================================================
+// Internal Helpers: Index Maintenance, Constraints, Fast-Path Scans, Rewrites
+// ============================================================================
+
 /// A part of a `WHERE`, compiled if that is possible.
 type Condition<'a> = (Option<CompiledExpr>, &'a Expr);
 

@@ -4,13 +4,15 @@
 //! that. Decoding every table takes long if there are thousands, and searching their entries for a
 //! name does not. A search may find too much, so callers look at the decoded tables again.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
+use kvist_store::{KvOp, WriteBatch};
 use memchr::memmem;
 
 use crate::catalog::{
     KvView, PREFIX_CAT_SEQUENCE, PREFIX_CAT_TABLE, SequenceSchema, TableSchema, from_json,
-    implicit_sequences, read_table, to_json,
+    implicit_sequences, read_table, strip_db_namespace, to_json,
 };
 use crate::error::SqlResult;
 
@@ -190,6 +192,25 @@ pub(crate) fn tables_referencing(
     Ok(found)
 }
 
+/// Replace those of `tables` that `batch` has a new version of. A statement can change a table for
+/// several reasons, and each change must build on those before it.
+pub(crate) fn use_pending(batch: &WriteBatch, tables: &mut [TableSchema]) -> SqlResult<()> {
+    if tables.is_empty() {
+        return Ok(());
+    }
+    for op in batch.ops() {
+        if let KvOp::Put { key, value } = op
+            && strip_db_namespace(key).starts_with(PREFIX_CAT_TABLE)
+        {
+            let pending = read_table(value)?;
+            if let Some(table) = tables.iter_mut().find(|t| t.id == pending.id) {
+                *table = pending;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Sequences by schema and name, without those that cannot match.
 fn sequences_where(
     view: &(impl KvView + ?Sized),
@@ -261,6 +282,8 @@ pub(crate) fn implicit_sequence(
 pub(crate) struct Children<'a> {
     tables: &'a Entries,
     by_parent: HashMap<Vec<u8>, Vec<usize>>,
+    /// A table can have many parents.
+    decoded: HashMap<usize, TableSchema>,
 }
 
 impl<'a> Children<'a> {
@@ -274,18 +297,25 @@ impl<'a> Children<'a> {
                 }
             }
         }
-        Self { tables, by_parent }
+        Self {
+            tables,
+            by_parent,
+            decoded: HashMap::new(),
+        }
     }
 
-    pub fn of(&self, parent: &TableSchema) -> SqlResult<Vec<TableSchema>> {
-        let children = match decode_all() {
+    pub fn of(&mut self, parent: &TableSchema) -> SqlResult<Vec<&TableSchema>> {
+        let children: Vec<usize> = match decode_all() {
             true => (0..self.tables.len()).collect(),
             false => (self.by_parent.get(&written(&parent.name)?).cloned()).unwrap_or_default(),
         };
-        let mut found = (children.into_iter())
-            .map(|i| read_table(&self.tables[i].1))
-            .collect::<SqlResult<Vec<_>>>()?;
-        found.retain(|t| t.foreign_keys.iter().any(|fk| fk.references(parent)));
-        Ok(found)
+        for &i in &children {
+            if let Entry::Vacant(entry) = self.decoded.entry(i) {
+                entry.insert(read_table(&self.tables[i].1)?);
+            }
+        }
+        Ok((children.iter().filter_map(|i| self.decoded.get(i)))
+            .filter(|t| t.foreign_keys.iter().any(|fk| fk.references(parent)))
+            .collect())
     }
 }

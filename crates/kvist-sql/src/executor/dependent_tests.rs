@@ -9,7 +9,7 @@ use rand::{Rng, SeedableRng};
 use serde_json::{Value as Json, json};
 
 use super::*;
-use crate::catalog::DECODED_TABLES;
+use crate::catalog::{DECODED_TABLES, DECODED_VIEWS};
 use crate::entry_search::DECODE_ALL;
 use crate::eval::pg_quote_ident;
 
@@ -621,6 +621,82 @@ fn a_table_loses_all_that_refers_to_dropped_tables() {
         let c = s.with_view(|v| load_table(v, "c")).unwrap().unwrap();
         assert!(c.foreign_keys.is_empty(), "{sql}");
         assert!(c.columns.iter().all(|c| c.default_expr.is_none()), "{sql}");
+    }
+}
+
+/// So can one that loses a column, or a generated column that depends on it.
+#[test]
+fn a_table_loses_all_that_refers_to_a_dropped_column() {
+    let mut s = Session::new(store(), "main");
+    s.execute_sql(
+        "CREATE TABLE a (id SERIAL PRIMARY KEY, g INT GENERATED ALWAYS AS (id + 1) STORED UNIQUE, k INT);
+         CREATE TABLE c (x INT DEFAULT nextval('a_id_seq') REFERENCES a, y INT REFERENCES a (g),
+             z INT DEFAULT nextval('a_id_seq') REFERENCES a (g));
+         ALTER TABLE a DROP COLUMN id CASCADE; INSERT INTO c VALUES (1, 2, 3); INSERT INTO c DEFAULT VALUES",
+    )
+    .unwrap();
+    let c = s.with_view(|v| load_table(v, "c")).unwrap().unwrap();
+    assert!(c.foreign_keys.is_empty(), "{:?}", c.foreign_keys);
+    assert!(c.columns.iter().all(|c| c.default_expr.is_none()));
+}
+
+/// A table with many parents is decoded once.
+#[test]
+fn children_of_many_tables_are_decoded_once() {
+    let decoded = |has_keys: bool, sql: &str| {
+        let mut s = Session::new(store(), "main");
+        let mut columns = Vec::new();
+        for i in 0..50 {
+            s.execute_sql(&format!("CREATE TABLE p{i} (id INT PRIMARY KEY)"))
+                .unwrap();
+            let key = if has_keys {
+                format!(" REFERENCES p{i}")
+            } else {
+                String::new()
+            };
+            columns.push(format!("c{i} INT{key}"));
+        }
+        s.execute_sql(&format!("CREATE TABLE wide ({})", columns.join(", ")))
+            .unwrap();
+        let parents: Vec<String> = (0..50).map(|i| format!("p{i}")).collect();
+        let sql = sql.replace("*", &parents.join(", "));
+        let before = DECODED_TABLES.get();
+        s.execute_sql(&sql).unwrap_or_else(|e| panic!("{e}: {sql}"));
+        DECODED_TABLES.get() - before
+    };
+    for sql in [
+        "TRUNCATE *, wide",
+        "TRUNCATE * CASCADE",
+        "DROP TABLE * CASCADE",
+    ] {
+        let (with, without) = (decoded(true, sql), decoded(false, sql));
+        assert!(with <= without + 5, "{with}, {without} without keys: {sql}");
+    }
+}
+
+#[test]
+fn drops_decode_the_views_once_or_twice() {
+    let mut s = Session::new(store(), "main");
+    s.execute_sql(
+        "CREATE TABLE t (id INT); CREATE TABLE p1 (id INT); CREATE TABLE p2 (id INT);
+         CREATE TABLE s1 (id SERIAL); CREATE TABLE s2 (id SERIAL); CREATE TABLE s3 (id SERIAL);
+         CREATE TABLE s4 (id SERIAL)",
+    )
+    .unwrap();
+    for i in 0..10 {
+        s.execute_sql(&format!("CREATE VIEW v{i} AS SELECT id FROM t"))
+            .unwrap();
+    }
+    for (sql, times) in [
+        ("DROP TABLE p1", 1),
+        ("DROP TABLE p2 CASCADE", 1),
+        ("DROP TABLE s1", 2),
+        ("DROP TABLE s2 CASCADE", 2),
+        ("DROP TABLE s3, s4", 2),
+    ] {
+        let before = DECODED_VIEWS.get();
+        s.execute_sql(sql).unwrap();
+        assert_eq!(DECODED_VIEWS.get() - before, times * 10, "{sql}");
     }
 }
 

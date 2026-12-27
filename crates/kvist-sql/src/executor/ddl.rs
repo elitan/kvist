@@ -15,7 +15,7 @@ use crate::composite::CompositeSchema;
 use crate::ctid::relations_in;
 use crate::entry_search::{
     Children, Names, may_use_enum, sequences_in_schema, sequences_owned_by, tables_in_schema,
-    tables_referencing, tables_where,
+    tables_referencing, tables_where, use_pending,
 };
 use crate::eval::pg_quote_ident;
 use crate::extensions::list_extensions;
@@ -567,7 +567,14 @@ impl Session {
         self.drop_views_on(&mut wb, &mut effects, needed, &objects, detail, cascade)?;
 
         // One search for the views on all of the sequences. Only an error is about a single table.
-        let has_views = !self.views_on(self.needed_sequences(&sequences))?.is_empty();
+        let needed = self.needed_sequences(&sequences);
+        let mut has_views = false;
+        if cascade && !sequences.is_empty() {
+            self.drop_views_on(&mut wb, &mut effects, needed, &[], Vec::new(), true)?;
+        } else if !sequences.is_empty() {
+            effects.leave_unread(&needed);
+            has_views = !self.views_on(needed)?.is_empty();
+        }
         let mut owned: HashMap<u32, Vec<SequenceSchema>> = HashMap::new();
         for seq in &sequences {
             if let Some((table, _)) = &seq.owner {
@@ -585,16 +592,13 @@ impl Session {
                     changed.insert(other.id);
                 }
             }
-            if !cascade && (has_views || !detail.is_empty()) {
+            // Only without `cascade`.
+            if has_views || !detail.is_empty() {
                 let needed = self.needed_sequences(sequences);
                 self.drop_views_on(&mut wb, &mut effects, needed, &[what], detail, false)?;
             }
         }
-        if !sequences.is_empty() {
-            let needed = self.needed_sequences(&sequences);
-            self.drop_views_on(&mut wb, &mut effects, needed, &[], Vec::new(), cascade)?;
-            delete_sequences(&mut wb, &sequences);
-        }
+        delete_sequences(&mut wb, &sequences);
         for other in others.iter().filter(|t| changed.contains(&t.id)) {
             save_table_to_batch(&mut wb, other)?;
         }
@@ -669,21 +673,23 @@ impl Session {
             }
         }
         let entries = self.with_view(|v| v.kv_scan_prefix(PREFIX_CAT_TABLE))?;
-        let children = Children::new(&entries);
+        let mut children = Children::new(&entries);
+        let mut ids: HashSet<u32> = out.iter().map(|t| t.id).collect();
         // Those that refer to a table in `out`, by id.
         let mut found = BTreeMap::new();
         let mut next = 0;
         loop {
             while let Some(parent) = out.get(next) {
-                found.extend(children.of(parent)?.into_iter().map(|t| (t.id, t)));
+                for t in children.of(parent)? {
+                    if !ids.contains(&t.id) {
+                        found.entry(t.id).or_insert_with(|| t.clone());
+                    }
+                }
                 next += 1;
             }
             let Some((_, t)) = found.pop_first() else {
                 return Ok(out);
             };
-            if out.iter().any(|o| o.id == t.id) {
-                continue;
-            }
             if !cascade {
                 let refers = |p: &&TableSchema| t.foreign_keys.iter().any(|fk| fk.references(p));
                 let parent = out.iter().find(refers).map_or("", |p| p.name.as_str());
@@ -696,6 +702,7 @@ impl Session {
                     t.name
                 )));
             }
+            ids.insert(t.id);
             out.push(t);
         }
     }
@@ -1459,6 +1466,7 @@ impl Session {
             fk.references(before) && is_valid(fk, before) && !is_valid(fk, &unchanged)
         };
         let mut tables = self.with_view(|v| tables_referencing(v, before))?;
+        use_pending(wb, &mut tables)?;
         for (t, is_self) in with_altered(&mut tables, Some(after)) {
             if !t.foreign_keys.iter().any(is_stale) {
                 continue;

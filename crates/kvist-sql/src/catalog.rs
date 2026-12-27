@@ -1686,6 +1686,8 @@ fn json_depth(raw: &[u8]) -> (usize, usize) {
 thread_local! {
     /// How many tables [`read_table`] has decoded, for tests.
     pub(crate) static DECODED_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The same for the views of [`list_views`].
+    pub(crate) static DECODED_VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Read a table of the catalog.
@@ -2005,6 +2007,8 @@ pub fn load_view_in_schema<V: KvView + ?Sized>(
 
 pub fn list_views<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<ViewSchema>> {
     let entries = view.kv_scan_prefix(PREFIX_CAT_VIEW)?;
+    #[cfg(test)]
+    DECODED_VIEWS.set(DECODED_VIEWS.get() + entries.len());
     let mut out = Vec::with_capacity(entries.len());
     for (_, bytes) in entries {
         let vs: ViewSchema = from_json(&bytes)?;

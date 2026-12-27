@@ -24,6 +24,14 @@ impl Needed<'_> {
     }
 }
 
+impl Effects {
+    /// Nobody else may have made a view that reads one of `needed`.
+    pub(super) fn leave_unread(&mut self, needed: &[Needed<'_>]) {
+        let names = |n: &Needed<'_>| (n.relation.0.to_string(), n.relation.1.to_string());
+        self.unread.extend(needed.iter().map(names));
+    }
+}
+
 fn save_view(wb: &mut WriteBatch, view: &ViewSchema) -> SqlResult<()> {
     let key = view_catalog_key_in_schema(&view.schema, &view.name);
     wb.put(key, to_json(view)?);
@@ -128,9 +136,7 @@ impl Session {
         mut detail: Vec<String>,
         cascade: bool,
     ) -> SqlResult<()> {
-        effects
-            .unread
-            .extend((needed.iter()).map(|n| (n.relation.0.to_string(), n.relation.1.to_string())));
+        effects.leave_unread(&needed);
         let views = self.views_on(needed)?;
         if !cascade {
             detail.extend(views.into_iter().map(|(_, on)| on));
