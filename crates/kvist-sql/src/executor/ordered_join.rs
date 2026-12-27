@@ -626,6 +626,49 @@ mod tests {
         }
     }
 
+    /// `keep_table_order` is for the joins inside of one view, not for a later query.
+    #[test]
+    fn no_later_query_keeps_the_order_of_a_view() {
+        let mut s = session(
+            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
+             CREATE TABLE orders (id INT8 PRIMARY KEY, user_id INT, at INT8);
+             INSERT INTO users SELECT i, 'user ' || i FROM generate_series(1, 500) i;
+             INSERT INTO orders SELECT i, 1 + i % 500, i FROM generate_series(1, 5000) i;
+             CREATE INDEX ON orders (at);
+             CREATE VIEW list AS SELECT o.id, o.at, 10 / (o.id - 9) AS n, u.name
+                 FROM orders o JOIN users u ON u.id = o.user_id;
+             CREATE VIEW joined AS SELECT o.id, o.at, u.name FROM orders o JOIN users u ON u.id = o.user_id;
+             CREATE VIEW names AS SELECT id, at, name FROM joined WHERE id > 0",
+        );
+        let cross =
+            "SELECT o.id, o.at, p.id AS other FROM orders o JOIN orders p ON p.at <> o.at + 1";
+        for (sql, code) in [
+            ("SELECT id FROM names ORDER BY at DESC LIMIT 20", ""),
+            // These join all rows.
+            (
+                "SELECT id FROM names WHERE name = 'x' ORDER BY at LIMIT 20",
+                "",
+            ),
+            ("SELECT id FROM names ORDER BY at LIMIT 4000", ""),
+            // The order 9 fails, inside of the view or in the condition on it.
+            ("SELECT * FROM list ORDER BY at LIMIT 4000", "22012"),
+            (
+                "SELECT id FROM names WHERE 1 / (id - 7) = 5 ORDER BY at LIMIT 20",
+                "22012",
+            ),
+            (
+                &format!("SELECT id FROM ({cross}) x WHERE id + other < 0 ORDER BY at LIMIT 20"),
+                "57014",
+            ),
+        ] {
+            s.execute_sql("SET statement_timeout = '4s'").unwrap();
+            let done = s.execute_sql(sql);
+            let found = done.as_ref().map_or_else(|e| e.sqlstate(), |_| "");
+            assert_eq!(found, code, "{sql}");
+            assert!(!s.keep_table_order.get(), "{sql}");
+        }
+    }
+
     /// Tries that do not find enough read only a small part of what the whole join reads.
     #[test]
     fn giving_up_is_cheap() {
