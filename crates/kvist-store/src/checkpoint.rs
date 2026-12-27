@@ -1,8 +1,10 @@
 //! Parts of a checkpoint that need no access to the store's locks: the chain of meta pages that
 //! holds the commit history, and the thread that runs automatic checkpoints.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
@@ -171,16 +173,48 @@ impl<'a, A: FnMut(usize) -> Vec<PageId>> MetaWriter<'a, A> {
     }
 }
 
-#[derive(Default)]
-struct State {
-    has_work: bool,
-    shutdown: bool,
+/// How much the store needs a checkpoint.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Need {
+    None,
+    /// Recovery would take long. This can wait if checkpoints are expensive.
+    Soon,
+    /// The WAL is big.
+    Now,
+    /// The WAL is so big that commits have to wait.
+    Overdue,
 }
+
+/// After a checkpoint that cost a second, the next [`Need::Soon`] waits this many seconds. So with a
+/// long history or a slow disk, recovery takes longer, but commits don't.
+const PAUSE_FACTOR: u32 = 20;
 
 #[derive(Default)]
 struct Shared {
-    state: Mutex<State>,
-    work: Condvar,
+    /// The highest [`Need`] since the last checkpoint started. Only raised with `shutdown` locked,
+    /// so that the thread does not miss it.
+    need: AtomicU8,
+    shutdown: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Shared {
+    /// Wait until a checkpoint should start. Returns `false` when it is time to stop.
+    fn wait(&self, not_before: Instant) -> bool {
+        let mut shutdown = self.shutdown.lock();
+        while !*shutdown {
+            let need = self.need.load(Ordering::Relaxed);
+            if need == Need::None as u8 {
+                self.changed.wait(&mut shutdown);
+            } else if need == Need::Soon as u8 && Instant::now() < not_before {
+                self.changed.wait_until(&mut shutdown, not_before);
+            } else {
+                self.need.store(Need::None as u8, Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Runs automatic checkpoints, so that no commit has to wait for one.
@@ -194,40 +228,73 @@ pub(crate) struct Checkpointer {
 }
 
 impl Checkpointer {
-    /// Run `checkpoint` soon. Requests that come in before it starts count as one.
-    pub fn request<F: Fn() + Send + 'static>(&self, checkpoint: impl FnOnce() -> F) {
+    /// Run `checkpoint` in the background. It is always the same one, and returns what it cost.
+    pub fn request<F: Fn() -> Duration + Send + 'static>(
+        &self,
+        need: Need,
+        checkpoint: impl FnOnce() -> F,
+    ) {
+        // Every commit gets here until the checkpoint starts.
+        if self.shared.need.load(Ordering::Relaxed) >= need as u8 {
+            return;
+        }
         self.thread.get_or_init(|| {
             let (shared, checkpoint) = (Arc::clone(&self.shared), checkpoint());
             std::thread::Builder::new()
                 .name("kvist-checkpoint".into())
                 .spawn(move || {
-                    loop {
-                        {
-                            let mut st = shared.state.lock();
-                            while !st.has_work && !st.shutdown {
-                                shared.work.wait(&mut st);
-                            }
-                            if st.shutdown {
-                                return;
-                            }
-                            st.has_work = false;
-                        }
-                        checkpoint();
+                    let mut not_before = Instant::now();
+                    while shared.wait(not_before) {
+                        let cost = checkpoint();
+                        not_before = Instant::now() + cost * PAUSE_FACTOR;
                     }
                 })
                 .expect("cannot start the checkpoint thread")
         });
-        self.shared.state.lock().has_work = true;
-        self.shared.work.notify_one();
+        let _shutdown = self.shared.shutdown.lock();
+        self.shared.need.fetch_max(need as u8, Ordering::Relaxed);
+        self.shared.changed.notify_one();
     }
 }
 
 impl Drop for Checkpointer {
     fn drop(&mut self) {
-        self.shared.state.lock().shutdown = true;
-        self.shared.work.notify_one();
+        *self.shared.shutdown.lock() = true;
+        self.shared.changed.notify_one();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    #[test]
+    fn only_urgent_checkpoints_follow_an_expensive_one_at_once() {
+        let checkpointer = Checkpointer::default();
+        let (tx, started) = mpsc::channel();
+        let request = |need| {
+            let tx = tx.clone();
+            checkpointer.request(need, || {
+                move || {
+                    tx.send(Instant::now()).unwrap();
+                    Duration::from_millis(20)
+                }
+            });
+        };
+        let next = || started.recv_timeout(Duration::from_secs(20)).unwrap();
+        request(Need::Soon);
+        let first = next();
+        request(Need::Soon);
+        assert!(next() - first >= Duration::from_millis(20) * PAUSE_FACTOR);
+        request(Need::Soon);
+        let asked = Instant::now();
+        request(Need::Now);
+        // It does not wait for the pause. This leaves a slow machine some time.
+        assert!(next() - asked < Duration::from_millis(20) * PAUSE_FACTOR / 2);
     }
 }

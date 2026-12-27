@@ -436,6 +436,7 @@ fn a_crash_at_any_moment_loses_nothing_durable() {
             history_retention: [None, Some(Duration::from_secs(1))][rng.random_range(0..2)],
             background_checkpoints: rng.random_bool(0.5),
             online_checkpoint: OnlineCheckpoint::EARLY,
+            max_replay_steps: [50, 100_000][rng.random_range(0..2)],
         });
         // The states that a crash may leave behind, the newest last.
         let empty = Contents {
@@ -559,6 +560,7 @@ fn concurrent_writers_survive_power_cuts() {
             auto_checkpoint_wal_bytes: [8 * 1024, 100 * 1024][rng.random_range(0..2)],
             history_retention: [None, Some(Duration::ZERO)][rng.random_range(0..2)],
             online_checkpoint: OnlineCheckpoint::EARLY,
+            max_replay_steps: [50, 100_000][rng.random_range(0..2)],
             ..StoreConfig::default()
         });
         let tried: Vec<_> = (0..WRITERS).map(|_| AtomicU64::new(0)).collect();

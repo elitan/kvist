@@ -47,6 +47,7 @@ impl Disks {
             auto_checkpoint_wal_bytes: 512 * 1024,
             background_checkpoints: false,
             online_checkpoint: OnlineCheckpoint::EARLY,
+            max_replay_steps: 1_000,
             history_retention: Some(Duration::ZERO),
         };
         KvistStore::open_with_io(

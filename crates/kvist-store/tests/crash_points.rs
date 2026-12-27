@@ -81,6 +81,14 @@ impl Disks {
     }
 
     fn open(&self, auto_checkpoint_wal_bytes: u64) -> KvistStore {
+        self.try_open(auto_checkpoint_wal_bytes, u64::MAX).unwrap()
+    }
+
+    fn try_open(
+        &self,
+        auto_checkpoint_wal_bytes: u64,
+        max_replay_steps: u64,
+    ) -> kvist_store::Result<KvistStore> {
         let io = |disk: &Arc<SimIo>| {
             Arc::new(PowerCut {
                 disk: Arc::clone(disk),
@@ -91,9 +99,11 @@ impl Disks {
             auto_checkpoint_wal_bytes,
             history_retention: Some(Duration::ZERO),
             online_checkpoint: OnlineCheckpoint::EARLY,
+            background_checkpoints: false,
+            max_replay_steps,
             ..StoreConfig::default()
         };
-        KvistStore::open_with_io(io(&self.data), io(&self.wal), self.clock.clone(), config).unwrap()
+        KvistStore::open_with_io(io(&self.data), io(&self.wal), self.clock.clone(), config)
     }
 
     /// Lose what was not synced, and turn the power on again.
@@ -237,6 +247,118 @@ fn a_power_cut_at_any_point_of_an_online_checkpoint_loses_nothing() {
         }
         assert!(cuts > 8, "{cuts}");
     }
+}
+
+/// A long recovery ends with a checkpoint, so that the next one is short.
+#[test]
+fn a_power_cut_at_any_point_of_a_recovery_loses_nothing() {
+    let disks = Disks::new();
+    let store = disks.open(0);
+    bulk(&store, 0..300, Some(&[1; 400]));
+    store.checkpoint().unwrap();
+    for i in 0..60u32 {
+        let key = format!("bulk{:05}", i * 7);
+        store.put("main", key, i.to_le_bytes()).unwrap();
+    }
+    let expected = rows(&store);
+    let commits = store.commit_history("main", 400).unwrap().len();
+    drop(store);
+    disks.crash(&mut StdRng::seed_from_u64(0));
+    let files = [&disks.data, &disks.wal].map(|disk| {
+        let mut bytes = vec![0; disk.len().unwrap() as usize];
+        disk.read_at(0, &mut bytes).unwrap();
+        bytes
+    });
+
+    let (mut cuts, mut done) = (0, false);
+    while !done {
+        for seed in 0..4 {
+            let [data, wal] = files.clone().map(|f| Arc::new(SimIo::with_contents(f)));
+            let disks = Disks {
+                data,
+                wal,
+                ..Disks::new()
+            };
+            let rng = &mut StdRng::seed_from_u64(cuts as u64 * 31 + seed);
+            let ctx = format!("cut_after={cuts} seed={seed}");
+            disks.left.store(cuts, Ordering::SeqCst);
+            let store = disks.try_open(1 << 20, 100);
+            done = store.is_ok();
+            if let Ok(store) = &store {
+                assert_eq!(store.stats().wal_bytes, 0, "{ctx}");
+            }
+            drop(store);
+            disks.crash(rng);
+
+            let store = disks.open(0);
+            assert_eq!(rows(&store), expected, "{ctx}");
+            assert_eq!(store.commit_history("main", 400).unwrap().len(), commits);
+            assert_eq!(store.audit().unwrap().leaked, [], "{ctx}");
+            // Pages that are used again must not belong to anything else.
+            bulk(&store, 1_000..1_100, Some(&[2; 400]));
+            store.checkpoint().unwrap();
+            drop(store);
+            let store = disks.open(0);
+            assert_eq!(rows(&store).len(), expected.len() + 100, "{ctx}");
+            store.audit().unwrap();
+        }
+        cuts += 1;
+    }
+    assert!(cuts > 8, "{cuts}");
+}
+
+/// Small commits need a checkpoint long before the WAL is big.
+#[test]
+fn recovery_never_has_much_to_do() {
+    let disks = Disks::new();
+    let store = disks.try_open(1 << 30, 500).unwrap();
+    let (mut longest, mut generation, mut start) = (0, 0, 0);
+    for i in 0..2_000u32 {
+        store.put("main", i.to_be_bytes(), "x").unwrap();
+        let stats = store.stats();
+        if stats.checkpoint_generation != generation {
+            (generation, start) = (stats.checkpoint_generation, stats.wal_lsn);
+        }
+        longest = longest.max(stats.wal_lsn - start);
+    }
+    assert!((50..500).contains(&longest), "{longest}");
+}
+
+/// Each checkpoint writes the whole history. Many of them must not make the file bigger, but a
+/// backup that is still reading an old one must get what was there.
+#[test]
+fn checkpoints_reuse_the_metadata_of_earlier_ones() {
+    let disks = Disks::new();
+    let store = disks.open(0);
+    for i in 0..2_000u32 {
+        store.put("main", "n", i.to_le_bytes()).unwrap();
+    }
+    let mut before = 0;
+    for i in 0..30 {
+        if i == 5 {
+            before = store.stats().next_page_id;
+        }
+        store.put("main", "n", "x").unwrap();
+        store.checkpoint().unwrap();
+    }
+    let grown = store.stats().next_page_id - before;
+    assert!(grown < 150, "{grown} pages");
+
+    let reader = store.read_checkpoint().unwrap();
+    for _ in 0..5 {
+        store.put("main", "n", "y").unwrap();
+        store.checkpoint().unwrap();
+    }
+    let pages = 0..reader.total_pages();
+    let copy: Vec<u8> = pages.flat_map(|p| reader.read_page(p).unwrap()).collect();
+    drop(reader);
+    let disks = Disks {
+        data: Arc::new(SimIo::with_contents(copy)),
+        ..Disks::new()
+    };
+    let store = disks.open(0);
+    assert_eq!(store.get("main", b"n").unwrap().unwrap(), b"x");
+    assert_eq!(store.audit().unwrap().leaked, []);
 }
 
 /// What survives must always be the first commits, at least all that were reported as durable.

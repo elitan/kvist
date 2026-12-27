@@ -461,9 +461,12 @@ impl SimIo {
                 if crashed.len() < end {
                     crashed.resize(end, 0);
                 }
-                crashed[pw.offset as usize..end].copy_from_slice(&pw.data[..cut]);
-                // Occasionally flip a byte at the tear boundary to simulate half-flushed sector
-                if rng.random_bool(0.3) {
+                let part = &mut crashed[pw.offset as usize..end];
+                let is_new = *part != pw.data[..cut];
+                part.copy_from_slice(&pw.data[..cut]);
+                // Occasionally flip a byte at the tear boundary to simulate half-flushed sector.
+                // Recovery writes the log again as it is, which can't tear anything.
+                if rng.random_bool(0.3) && is_new {
                     crashed[end - 1] ^= 0xA5;
                 }
             } else {

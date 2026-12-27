@@ -73,6 +73,7 @@ impl Disks {
             auto_checkpoint_wal_bytes: 0,
             background_checkpoints: true,
             online_checkpoint: OnlineCheckpoint::EARLY,
+            max_replay_steps: 100,
             history_retention: self.retention,
         };
         let (data, wal) = (self.data.clone(), self.wal.clone());
@@ -511,6 +512,7 @@ fn vacuums_run_while_branches_come_and_go() {
             auto_checkpoint_wal_bytes: 200_000,
             background_checkpoints: true,
             online_checkpoint: OnlineCheckpoint::EARLY,
+            max_replay_steps: 100,
             history_retention: Some(Duration::from_millis(retention_ms)),
         };
         let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));

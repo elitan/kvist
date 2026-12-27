@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, MutexGuard, ReentrantMutex, RwLock, RwLockReadGuard};
 
@@ -20,7 +20,7 @@ use crate::btree::{
     btree_three_way_merge, btree_verify, collect_reachable_pages, read_meta_blob,
 };
 use crate::cache::{CacheBudget, FxHashMap, PageCache};
-use crate::checkpoint::{ChainStart, Checkpointer, MetaWriter};
+use crate::checkpoint::{ChainStart, Checkpointer, MetaWriter, Need};
 use crate::dag::{
     BranchInfo, CatalogVersion, CommitId, CommitNode, DagState, MergeStrategy, SnapshotInfo,
 };
@@ -86,6 +86,10 @@ pub struct StoreConfig {
     pub history_retention: Option<Duration>,
     #[doc(hidden)]
     pub online_checkpoint: OnlineCheckpoint,
+    /// Run an automatic checkpoint after this many [`WriteState::replay_steps`]. Not a setting:
+    /// tests make it lower.
+    #[doc(hidden)]
+    pub max_replay_steps: u64,
 }
 
 impl Default for StoreConfig {
@@ -97,6 +101,7 @@ impl Default for StoreConfig {
             background_checkpoints: true,
             history_retention: None,
             online_checkpoint: OnlineCheckpoint::default(),
+            max_replay_steps: 100_000, // About a second
         }
     }
 }
@@ -322,9 +327,43 @@ struct WriteState {
     /// Metadata that nobody reads any more. Added to `free_pages` by the next checkpoint, and not
     /// earlier: after a crash, a page that is not on the list on disk must not have other content.
     freed_meta: Vec<PageId>,
+    /// [`Self::pages_in_use`] after the last checkpoint.
+    pages_in_use_before: u64,
+    /// How long the last checkpoint took, without the pages that have to be written anyway.
+    checkpoint_cost: Duration,
 }
 
 impl WriteState {
+    fn pages_in_use(&self) -> u64 {
+        self.superblock.next_page_id - self.free_pages.len() as u64
+    }
+
+    /// How much work recovery has after a crash right now: the WAL records to apply, the pages
+    /// that this creates, and the kilobytes to read. About 12 µs each, for small commits as well as
+    /// for large ones. The size of the WAL alone says little: a commit of one row copies as many
+    /// pages as one of a hundred rows next to each other.
+    fn replay_steps(&self) -> u64 {
+        let records = self.wal.current_lsn() - self.superblock.wal_checkpoint_lsn;
+        let new_pages = (self.pages_in_use()).saturating_sub(self.pages_in_use_before);
+        records + new_pages + self.wal.write_offset() / 1024
+    }
+
+    fn checkpoint_need(&self, config: &StoreConfig) -> Need {
+        let limit = config.auto_checkpoint_wal_bytes;
+        let wal_bytes = self.wal.write_offset();
+        if limit == 0 {
+            Need::None
+        } else if wal_bytes / 2 >= limit {
+            Need::Overdue
+        } else if wal_bytes >= limit {
+            Need::Now
+        } else if self.replay_steps() >= config.max_replay_steps {
+            Need::Soon
+        } else {
+            Need::None
+        }
+    }
+
     fn alloc_page(&mut self) -> PageId {
         self.free_pages.pop().unwrap_or_else(|| {
             self.superblock.next_page_id += 1;
@@ -559,31 +598,30 @@ impl StoreShared {
         })
     }
 
-    /// Call this after adding `wal_bytes` in total to the WAL, without holding locks.
-    fn maybe_auto_checkpoint(&self, wal_bytes: u64) -> Result<()> {
-        if !self.is_checkpoint_due(wal_bytes) {
+    /// Call this without holding locks.
+    fn maybe_auto_checkpoint(&self, need: Need) -> Result<()> {
+        if need == Need::None {
             return Ok(());
         }
         // Wait for it if checkpoints can't keep up, so that the WAL does not grow forever.
-        if !self.config.background_checkpoints
-            || wal_bytes / 2 >= self.config.auto_checkpoint_wal_bytes
-        {
-            return self.checkpoint_if_due().map_err(|e| match e {
+        if !self.config.background_checkpoints || need == Need::Overdue {
+            return self.checkpoint_if_needed().map_err(|e| match e {
                 // `Poisoned` means that nothing was written, but the caller's op is in the WAL.
                 StoreError::Poisoned(e) => StoreError::Io(std::io::Error::other(e)),
                 e => e,
             });
         }
-        self.checkpointer.request(|| {
+        self.checkpointer.request(need, || {
             let core = Arc::clone(&self.core);
             move || {
                 // Nobody waits for this, and no change is accepted from now on. `kvistdb` has no
                 // `tracing` subscriber.
-                if let Err(e) = core.checkpoint_if_due() {
+                if let Err(e) = core.checkpoint_if_needed() {
                     eprintln!(
                         "kvistdb: automatic checkpoint failed, read-only until a restart: {e}"
                     );
                 }
+                core.write_state.lock().checkpoint_cost
             }
         });
         Ok(())
@@ -1146,16 +1184,11 @@ impl StoreCore {
         res
     }
 
-    fn is_checkpoint_due(&self, wal_bytes: u64) -> bool {
-        let limit = self.config.auto_checkpoint_wal_bytes;
-        limit > 0 && wal_bytes >= limit
-    }
-
-    fn checkpoint_if_due(&self) -> Result<()> {
+    fn checkpoint_if_needed(&self) -> Result<()> {
         let running = self.checkpoint_lock.lock();
         // Somebody else may have been faster.
-        let wal_bytes = self.write_state.lock().wal.write_offset();
-        if self.is_checkpoint_due(wal_bytes) {
+        let need = self.write_state.lock().checkpoint_need(&self.config);
+        if need != Need::None {
             drop(self.checkpoint(&running)?);
         }
         Ok(())
@@ -1170,11 +1203,12 @@ impl StoreCore {
     fn checkpoint(&self, _: &MutexGuard<'_, ()>) -> Result<MutexGuard<'_, WriteState>> {
         self.check_writable()?;
         let res = self.write_in_advance();
-        let history = self.poison_on_err(res)?;
+        let (history, cost) = self.poison_on_err(res)?;
         let mut ws = self.write_state.lock();
         self.check_writable()?;
         let res = self.checkpoint_inner(&mut ws, history);
         self.poison_on_err(res)?;
+        ws.checkpoint_cost += cost;
         Ok(ws)
     }
 
@@ -1186,8 +1220,10 @@ impl StoreCore {
         self.poison_on_err(res)
     }
 
-    /// Write what a checkpoint can write without locking out writers, if it is worth it.
-    fn write_in_advance(&self) -> Result<Option<WrittenHistory>> {
+    /// Write what a checkpoint can write without locking out writers, if it is worth it. Also
+    /// returns how long the history took.
+    fn write_in_advance(&self) -> Result<(Option<WrittenHistory>, Duration)> {
+        let start = Instant::now();
         let mut history = None;
         if self.dag.read().commits.len() >= self.config.online_checkpoint.min_commits {
             let written = self.write_history()?;
@@ -1195,6 +1231,7 @@ impl StoreCore {
             self.online_checkpoints.fetch_add(any, Ordering::Relaxed);
             history = Some(written);
         }
+        let cost = start.elapsed();
         // Few pages are left after the first round, unless the disk is slow and commits are fast.
         for _ in 0..3 {
             if history.is_none()
@@ -1208,10 +1245,11 @@ impl StoreCore {
                 break;
             }
         }
-        Ok(history)
+        Ok((history, cost))
     }
 
     fn checkpoint_inner(&self, ws: &mut WriteState, history: Option<WrittenHistory>) -> Result<()> {
+        let start = Instant::now();
         let _file = self.writeback.pause()?;
         let (meta_page, meta_len, meta_pages) = self.write_meta(ws, history)?;
 
@@ -1236,9 +1274,17 @@ impl StoreCore {
         ws.superblock = next_sb;
         let old = std::mem::replace(&mut ws.meta_pages, meta_pages);
         ws.old_meta.extend(old);
+        // Neither superblock refers to it any more, but a backup may still read it. GC does this
+        // itself.
+        if let Some(_no_readers) = self.gc_lock.try_write() {
+            self.release_old_meta(ws);
+        }
 
         // 4. Start the WAL over now that all records up to `wal_checkpoint_lsn` are durable in data file.
-        self.flusher.reset(&mut ws.wal)
+        self.flusher.reset(&mut ws.wal)?;
+        ws.pages_in_use_before = ws.pages_in_use();
+        ws.checkpoint_cost = start.elapsed();
+        Ok(())
     }
 
     /// Wait until all records that are in the WAL by now are on disk.
@@ -1537,8 +1583,9 @@ impl StoreCore {
 
     /// Free the metadata of earlier checkpoints, except for the last one. Returns how many pages.
     ///
-    /// Only for GC: nobody may be reading an earlier checkpoint. The pages are used again after
-    /// the next checkpoint. Until then, the free list on disk does not have them.
+    /// Only with `gc_lock` locked for writing: nobody may be reading an earlier checkpoint. The
+    /// pages are used again after the next checkpoint. Until then, the free list on disk does not
+    /// have them.
     fn release_old_meta(&self, ws: &mut WriteState) -> usize {
         for &pid in &ws.old_meta {
             self.cache.remove(pid);
@@ -2345,7 +2392,7 @@ impl KvistStore {
         // Replaying the log changes the one in memory.
         let on_disk = superblock.clone();
         let flusher = Flusher::new(Arc::clone(&wal_io));
-        let ws = WriteState {
+        let mut ws = WriteState {
             free_pages: std::mem::take(&mut dag.free_pages),
             superblock,
             // Set after replaying it.
@@ -2354,7 +2401,10 @@ impl KvistStore {
             meta_pages,
             old_meta: Vec::new(),
             freed_meta: Vec::new(),
+            pages_in_use_before: 0,
+            checkpoint_cost: Duration::ZERO,
         };
+        ws.pages_in_use_before = ws.pages_in_use();
 
         let init_main_root = dag
             .branches
@@ -2491,6 +2541,22 @@ impl KvistStore {
             Ordering::Relaxed,
         );
 
+        // After a long recovery, save the result, so that another crash does not start over. Not
+        // before the rowids are known: the next recovery can't learn them from an empty WAL.
+        if !read_only {
+            let need = {
+                let ws = shared.write_state.lock();
+                let is_long = ws.replay_steps() >= shared.config.max_replay_steps / 10;
+                let need = ws.checkpoint_need(&shared.config);
+                if is_long && shared.config.auto_checkpoint_wal_bytes > 0 {
+                    need.max(Need::Soon)
+                } else {
+                    need
+                }
+            };
+            shared.maybe_auto_checkpoint(need)?;
+        }
+
         Ok(Self { shared })
     }
 
@@ -2508,7 +2574,7 @@ impl KvistStore {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let shared = &*self.shared;
         let sync = shared.config.sync_wal_on_commit;
-        let (commit, lsn, wal_bytes) = {
+        let (commit, lsn, need) = {
             let mut ws = shared.write_state.lock();
             shared.check_writable()?;
             validate(&mut op)?;
@@ -2531,13 +2597,13 @@ impl KvistStore {
                 pending.commit_id = commit;
                 shared.pending_notifies.lock().insert(lsn, pending);
             }
-            (commit, lsn, ws.wal.write_offset())
+            (commit, lsn, ws.checkpoint_need(&shared.config))
         };
         on_applied();
         if sync {
             shared.flusher.flush();
         }
-        shared.maybe_auto_checkpoint(wal_bytes)?;
+        shared.maybe_auto_checkpoint(need)?;
         shared.writeback.throttle();
         Ok(WalSyncFuture {
             store: self.clone(),
