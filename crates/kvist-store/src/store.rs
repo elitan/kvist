@@ -15,8 +15,8 @@ use crate::btree::{
     btree_bulk_put_sorted, btree_collect_range_subtrees, btree_delete, btree_diff,
     btree_estimate_range, btree_flatten_if_high, btree_for_each_difference, btree_for_each_range,
     btree_for_each_range_rev, btree_get, btree_get_with, btree_is_short_scan, btree_put,
-    btree_range_limit, btree_range_rev_limit, btree_rough_range_size, btree_three_way_merge,
-    btree_verify, collect_reachable_pages, read_meta_blob,
+    btree_range_limit, btree_range_rev_limit, btree_rough_range_size, btree_split_keys,
+    btree_three_way_merge, btree_verify, collect_reachable_pages, read_meta_blob,
 };
 use crate::cache::{CacheBudget, FxHashMap, PageCache};
 use crate::dag::{
@@ -1511,6 +1511,23 @@ impl ReadSnapshot {
             self.root_page,
             start,
             end,
+        )
+    }
+
+    /// Keys that cut `[start, end)` into about `parts` parts or more. See `btree_split_keys`.
+    pub fn split_keys(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        parts: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        btree_split_keys(
+            &*self.shared.data_io,
+            &self.shared.cache,
+            self.root_page,
+            start,
+            end,
+            parts,
         )
     }
 

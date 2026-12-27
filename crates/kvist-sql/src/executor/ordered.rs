@@ -385,12 +385,19 @@ fn operand(e: &Expr, dt: &DataType, env: &RowEnv<'_>) -> Option<(Value, bool)> {
     key_bound(v, dt).ok()
 }
 
-/// Is the order of keys the order of values?
+/// Is the order of keys the order of values? The keys of JSON, arrays and PostGIS types are texts.
+/// Composite types can have those as fields, or old keys that [`has_odd_keys`] does not find.
 pub(super) fn is_sortable(dt: &DataType) -> bool {
     use DataType as T;
     !matches!(
         dt,
-        T::Jsonb | T::Vector(_) | T::Array(_) | T::TsVector | T::TsQuery
+        T::Jsonb
+            | T::Vector(_)
+            | T::Array(_)
+            | T::TsVector
+            | T::TsQuery
+            | T::Spatial(_)
+            | T::Composite(_)
     )
 }
 
@@ -939,8 +946,13 @@ pub(super) fn run(
     }))
 }
 
-/// Entries to look at to find out whether an index has the rows in the order of the table.
-const SAMPLE: usize = 1_000;
+/// To find out whether an index has the rows in the order of the table, look at this many places of
+/// each range, besides its start and its end.
+const PLACES: usize = 3;
+/// Entries to read at each place.
+const SAMPLE: usize = 400;
+/// Rows that should be near each other.
+const NEIGHBORS: usize = 40;
 
 /// The keys of the rows that match a range of an index, in the order that the query wants. Unlike
 /// [`run`], this has no limit, and reads only a page of entries at once.
@@ -952,6 +964,8 @@ pub(super) struct IndexWalk {
     ranges: VecDeque<(Range, bool)>,
     /// Row keys that were found.
     rows: VecDeque<Vec<u8>>,
+    /// The other plan reads the rows in another order, maybe that of the table.
+    replaces_order: bool,
 }
 
 /// Find an index for a large result that has all rows in the right order. `None` if the result is
@@ -994,7 +1008,7 @@ pub(super) fn plan_index_walk(
     for (lo, hi) in &ranges {
         found += rough_size(view, Some(lo), hi.as_deref(), min_entries)? as usize;
     }
-    if found < min_entries || !scan.within_base && !scan.follows_table(view, &ranges)? {
+    if found < min_entries {
         return Ok(None);
     }
 
@@ -1017,8 +1031,15 @@ pub(super) fn plan_index_walk(
     if (used..scan.key.len()).any(is_uncertain) || scan.has_odd_keys(view, schema, lo, 0..used)? {
         return Ok(None);
     }
+    let base_index = match base {
+        ScanPlan::IndexScan { index_id, .. } => Some(*index_id),
+        ScanPlan::KeyLookup(lookup) => lookup.index.as_ref().map(|(_, id)| *id),
+        ScanPlan::IndexRangeScan { index, .. } => index.as_ref().map(|(_, id, _)| *id),
+        _ => None,
+    };
     let desc = scan.desc;
     Ok(Some(IndexWalk {
+        replaces_order: scan.index.as_ref().map(|(_, id)| *id) != base_index,
         scan,
         db_prefix: db_prefix.to_vec(),
         ranges: ranges.into_iter().map(|range| (range, desc)).collect(),
@@ -1026,33 +1047,64 @@ pub(super) fn plan_index_walk(
     }))
 }
 
-impl OrderedScan {
-    /// Are rows that follow each other in the index near each other in the table? If not, each of
-    /// them may take reading a page.
-    fn follows_table(&self, view: &dyn KvView, ranges: &[Range]) -> SqlResult<bool> {
-        let mut entries = Vec::new();
-        for (lo, hi) in ranges {
-            let n = SAMPLE - entries.len();
-            entries.extend(match self.desc {
-                true => view.kv_range_rev_limit(Some(lo), hi.as_deref(), n)?,
-                false => view.kv_range_limit(Some(lo), hi.as_deref(), Some(n))?,
-            });
-        }
-        if entries.len() < SAMPLE {
+impl IndexWalk {
+    /// Is this likely to read about as many pages of the table as the plan it replaces? Rows that
+    /// follow each other in the index can each be on another page.
+    pub(super) fn is_worth_it(
+        &self,
+        snapshot: &ReadSnapshot,
+        table: &TableSchema,
+    ) -> SqlResult<bool> {
+        if !self.replaces_order {
             return Ok(true);
         }
-        let mut row_keys = (entries.iter())
-            .map(|(entry, _)| index_entry_row_key(entry, self.index_width))
-            .collect::<SqlResult<Vec<_>>>()?;
-        row_keys.sort_unstable();
-        // A few rows may have changed long after they were written.
-        let (first, last) = (row_keys[SAMPLE / 20], row_keys[SAMPLE - SAMPLE / 20]);
-        let between = rough_size(view, Some(first), Some(last), 3 * SAMPLE)?;
-        Ok(between <= 3 * SAMPLE as u64)
-    }
-}
+        let scoped = |key: &[u8]| [&self.db_prefix[..], key].concat();
+        let size = |lo: &[u8], hi: Option<&[u8]>| {
+            let (lo, hi) = (scoped(lo), hi.map(scoped));
+            snapshot.rough_range_size(Some(&lo), hi.as_deref())
+        };
+        let (mut found, mut places) = (0, Vec::new());
+        for ((lo, hi), _) in &self.ranges {
+            found += size(lo, hi.as_deref())?;
+            let (lo, hi) = (scoped(lo), hi.as_deref().map(scoped));
+            let hi = hi.or_else(|| next_prefix(&self.db_prefix));
+            let inner = snapshot.split_keys(Some(&lo), hi.as_deref(), 2 * (PLACES + 1))?;
+            for i in 1..=PLACES {
+                places.extend(
+                    inner
+                        .get(i * inner.len() / (PLACES + 1))
+                        .map(|key| (key.clone(), hi.clone(), false)),
+                );
+            }
+            places.push((lo.clone(), hi.clone(), false));
+            places.push((lo, hi, true));
+        }
+        // If the condition leaves out most of the table, its rows are further apart.
+        let rows = row_prefix(table.id);
+        let rows = size(&rows, next_prefix(&rows).as_deref())?;
+        let near = (3 * NEIGHBORS as u64).saturating_mul((rows / found.max(1)).max(1));
 
-impl IndexWalk {
+        let (mut groups, mut far) = (0, 0);
+        for (lo, hi, from_end) in places {
+            let mut keys: Vec<Vec<u8>> = Vec::new();
+            (snapshot)
+                .for_each_in_range((Some(&lo), hi.as_deref()), from_end, None, |entry, _| {
+                    let entry = &entry[self.db_prefix.len()..];
+                    keys.push(index_entry_row_key(entry, self.scan.index_width)?.to_vec());
+                    Ok(keys.len() < SAMPLE)
+                })
+                .map_err(stream::scan_error)?;
+            keys.sort_unstable();
+            // A few rows can have changed long after they were written.
+            let few = keys.len() / 40;
+            for rows in keys[few..keys.len() - few].as_chunks::<NEIGHBORS>().0 {
+                groups += 1;
+                far += usize::from(size(&rows[0], Some(&rows[NEIGHBORS - 1]))? > near);
+            }
+        }
+        Ok(far * 10 <= groups)
+    }
+
     /// The key of the next row, or `None` after the last one. The row may be gone.
     pub(super) fn next_row(
         &mut self,

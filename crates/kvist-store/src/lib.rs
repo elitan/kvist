@@ -125,6 +125,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn split_keys_are_spread_over_the_range() {
+        let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+        let clock = Arc::new(SimClock::new(1_000));
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+        let mut n = 0u32;
+        for size in [0u32, 10, 1_000, 60_000] {
+            let mut wb = WriteBatch::new("main");
+            for i in n..size {
+                wb.put(i.to_be_bytes(), vec![7; 20 + i as usize % 60]);
+            }
+            n = size;
+            store.commit(wb).unwrap();
+            let snap = store.read_branch("main").unwrap();
+            for (lo, hi) in [(0, size), (size / 3, size / 2), (5, 9), (size / 2, size)] {
+                let keys =
+                    (snap.split_keys(Some(&lo.to_be_bytes()), Some(&hi.to_be_bytes()), 8)).unwrap();
+                let got: Vec<u32> = (keys.iter())
+                    .map(|k| {
+                        let mut key = [0; 4];
+                        key[..k.len()].copy_from_slice(k);
+                        u32::from_be_bytes(key)
+                    })
+                    .collect();
+                assert!(
+                    got.is_sorted() && got.iter().all(|k| (lo..=hi).contains(k)),
+                    "{got:?}"
+                );
+                if hi - lo > 5_000 {
+                    assert!(got.len() >= 7, "{lo}..{hi}: {got:?}");
+                    let middle = (got[got.len() / 2] - lo) * 100 / (hi - lo);
+                    assert!((25..=75).contains(&middle), "{lo}..{hi}: {got:?}");
+                }
+            }
+        }
+    }
+
     /// Before version 0.3, deleting could leave leaves next to internal pages.
     #[test]
     fn rough_range_size_counts_leaves_next_to_internal_pages() {

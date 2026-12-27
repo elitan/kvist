@@ -762,22 +762,26 @@ impl Session {
         let Some(walk) = walk else {
             return Ok(None);
         };
-        if let Some(snapshot) = scan.snapshot {
-            return Ok(Some((walk, Arc::clone(snapshot))));
-        }
-        // The transaction may have written rows, or the whole index.
-        let rows = row_prefix(scan.table.id);
-        let rows = (rows.clone(), next_prefix(&rows));
-        let mut snapshot = None;
-        for (start, end) in walk.ranges().chain([&rows]) {
-            let scope = |key: &[u8]| [&self.db_prefix[..], key].concat();
-            let (start, end) = (scope(start), end.as_deref().map(scope));
-            snapshot = self.plain_snapshot(Some(&start), end.as_deref())?;
-            if snapshot.is_none() {
-                return Ok(None);
+        let mut snapshot = scan.snapshot.map(Arc::clone);
+        if snapshot.is_none() {
+            // The transaction may have written rows, or the whole index.
+            let rows = row_prefix(scan.table.id);
+            let rows = (rows.clone(), next_prefix(&rows));
+            for (start, end) in walk.ranges().chain([&rows]) {
+                let scope = |key: &[u8]| [&self.db_prefix[..], key].concat();
+                let (start, end) = (scope(start), end.as_deref().map(scope));
+                snapshot = self.plain_snapshot(Some(&start), end.as_deref())?;
+                if snapshot.is_none() {
+                    return Ok(None);
+                }
             }
         }
-        Ok(snapshot.map(|snapshot| (walk, snapshot)))
+        match snapshot {
+            Some(snapshot) if walk.is_worth_it(&snapshot, scan.table)? => {
+                Ok(Some((walk, snapshot)))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// End the scan, and leave a stream that reads all rows of `source`.

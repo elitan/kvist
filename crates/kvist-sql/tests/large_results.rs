@@ -1065,6 +1065,125 @@ fn an_index_has_the_rows_in_order() {
     check(&mut s, "after changes", true);
 }
 
+/// The keys of arrays and JSON are texts, also in the fields of composite types.
+#[test]
+fn composite_columns_come_in_the_order_of_their_values() {
+    let _alone = alone(1);
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TYPE list AS (a INT[]); CREATE TYPE outer_list AS (i INT, l list);
+         CREATE TYPE doc AS (j JSONB); CREATE TYPE pair AS (i INT, x TEXT);
+         CREATE TABLE t (id INT PRIMARY KEY, a list, b outer_list, c doc, e pair);
+         INSERT INTO t SELECT i, ROW(ARRAY[i]), ROW(1, ROW(ARRAY[i])), ROW(to_jsonb(i)),
+             ROW(i, 'x') FROM generate_series(1, 2000) i;
+         CREATE INDEX t_a ON t (a); CREATE INDEX t_b ON t (b); CREATE INDEX t_c ON t (c);
+         CREATE INDEX t_e ON t (e)",
+    );
+    let mut wrong = Vec::new();
+    for (c, bound) in [
+        ("a", "ROW(ARRAY[9])::list"),
+        ("b", "ROW(1, ROW(ARRAY[9])::list)::outer_list"),
+        ("c", "ROW('9'::jsonb)::doc"),
+        ("e", "ROW(9, 'x')::pair"),
+    ] {
+        for (rest, want) in [
+            (format!("ORDER BY {c}"), (1..=2000).collect::<Vec<i64>>()),
+            (format!("ORDER BY {c} DESC"), (1..=2000).rev().collect()),
+            (format!("ORDER BY {c} LIMIT 12"), (1..=12).collect()),
+            (
+                format!("ORDER BY {c} DESC LIMIT 12"),
+                (1989..=2000).rev().collect(),
+            ),
+            (
+                format!("WHERE {c} > {bound} ORDER BY {c} LIMIT 3"),
+                vec![10, 11, 12],
+            ),
+            (
+                format!("WHERE {c} > {bound} ORDER BY {c}"),
+                (10..=2000).collect(),
+            ),
+            (
+                format!("WHERE {c} <= {bound} ORDER BY id"),
+                (1..=9).collect(),
+            ),
+        ] {
+            let sql = format!("SELECT id FROM t {rest}");
+            let stmt = parse_one(&sql).unwrap();
+            let got = in_parts(&mut s, &stmt, &[]).0.map(|r| r.1);
+            let want: Vec<_> = want.into_iter().map(|i| vec![Value::Int64(i)]).collect();
+            if !got.as_ref().is_ok_and(|got| *got == want) {
+                let got = format!("{got:?}");
+                wrong.push(format!("{sql}: {}", got.get(..100).unwrap_or(&got)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An index is only used instead of the table, or of another index, if that does not mean to read a
+/// page for each row.
+#[test]
+fn an_index_in_another_order_than_the_table_is_not_used() {
+    let _alone = alone(1);
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, half INT, late INT, same INT, most_null INT, some_null INT,
+             moved INT, tenant INT, email INT, at INT);
+         INSERT INTO t SELECT i,
+             CASE WHEN i <= 10000 THEN 0 ELSE i * 7919 % 20011 END,
+             CASE WHEN i <= 15000 THEN i ELSE 20000 + i * 7919 % 20011 END,
+             i / 9,
+             CASE WHEN i % 10 = 0 THEN i END,
+             CASE WHEN i % 1000 > 0 THEN i END,
+             CASE WHEN i % 100 = 0 THEN 1 + i * 7919 % 20011 ELSE i END,
+             i % 3, i * 7919 % 20011, i
+         FROM generate_series(1, 20000) i;
+         CREATE INDEX t_half ON t (half); CREATE INDEX t_late ON t (late); CREATE INDEX t_same ON t (same);
+         CREATE INDEX t_most ON t (most_null); CREATE INDEX t_some ON t (some_null); CREATE INDEX t_moved ON t (moved);
+         CREATE INDEX t_tenant ON t (tenant); CREATE INDEX t_email ON t (tenant, email);
+         CREATE INDEX t_at ON t (tenant, at);
+         CREATE TABLE u (id INT PRIMARY KEY, tenant INT, email INT);
+         INSERT INTO u SELECT id, tenant, email FROM t; CREATE INDEX u_email ON u (tenant, email)",
+    );
+    let mut wrong = Vec::new();
+    for (sql, want_parts) in [
+        ("SELECT * FROM t ORDER BY same", true),
+        ("SELECT * FROM t ORDER BY same DESC", true),
+        ("SELECT * FROM t ORDER BY some_null", true),
+        ("SELECT * FROM t ORDER BY moved", true),
+        // Random after the first half.
+        ("SELECT * FROM t ORDER BY half", false),
+        ("SELECT * FROM t ORDER BY half DESC", false),
+        ("SELECT * FROM t ORDER BY half NULLS FIRST", false),
+        // Random in the last quarter.
+        ("SELECT * FROM t ORDER BY late", false),
+        ("SELECT * FROM t ORDER BY late DESC", false),
+        // The index on `tenant` finds the rows in the order of the table.
+        ("SELECT * FROM t WHERE tenant = 1", true),
+        ("SELECT * FROM t WHERE tenant = 1 ORDER BY at", true),
+        ("SELECT * FROM t WHERE tenant = 1 ORDER BY email", false),
+        (
+            "SELECT * FROM t WHERE tenant = 1 ORDER BY email DESC",
+            false,
+        ),
+        // There is no other index.
+        ("SELECT * FROM u WHERE tenant = 1 ORDER BY email", true),
+    ] {
+        let stmt = parse_one(sql).unwrap();
+        let want = at_once(&mut s, &stmt, &[]);
+        let (got, is_parted) = in_parts(&mut s, &stmt, &[]);
+        assert!(text(&got) == text(&want), "{sql}");
+        if is_parted != want_parts {
+            wrong.push(sql);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn all_sort_keys_are_computed() {
     let _alone = alone(1);
