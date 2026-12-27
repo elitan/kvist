@@ -807,9 +807,12 @@ pub(crate) fn gives_text_vector(expr: &Expr) -> bool {
 }
 
 /// Removes differences in spelling between two uses of the same expression: table names, case,
-/// implicit casts added by type resolution, and casts of string literals to text (such as
-/// `'english'::regconfig`).
+/// enum-order wrappers, implicit casts added by type resolution, and casts of string literals to
+/// text (such as `'english'::regconfig`).
 fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
+    if let Some(value) = crate::executor::enum_call_argument(expr) {
+        return simplify(value, schema, alias);
+    }
     if let Some(name) = extract_col_for_scan(expr, schema, alias) {
         return Expr::Identifier(name.to_ascii_lowercase());
     }
@@ -846,6 +849,47 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
         Expr::Unary { op, expr } => Expr::Unary {
             op: *op,
             expr: Box::new(simplify(expr)),
+        },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: Box::new(simplify(expr)),
+            negated: *negated,
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(simplify(expr)),
+            low: Box::new(simplify(low)),
+            high: Box::new(simplify(high)),
+            negated: *negated,
+        },
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => Expr::InList {
+            expr: Box::new(simplify(expr)),
+            list: list.iter().map(simplify).collect(),
+            negated: *negated,
+        },
+        Expr::ArrayLiteral(items) => Expr::ArrayLiteral(items.iter().map(simplify).collect()),
+        Expr::Subscript { expr, index } => Expr::Subscript {
+            expr: Box::new(simplify(expr)),
+            index: Box::new(simplify(index)),
+        },
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => Expr::Case {
+            operand: operand.as_deref().map(|e| Box::new(simplify(e))),
+            when_then: when_then
+                .iter()
+                .map(|(w, t)| (simplify(w), simplify(t)))
+                .collect(),
+            else_expr: else_expr.as_deref().map(|e| Box::new(simplify(e))),
         },
         Expr::Function {
             name,
