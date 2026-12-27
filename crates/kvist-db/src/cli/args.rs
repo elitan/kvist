@@ -47,9 +47,12 @@ Run an SQL file, such as a dump from pg_dump, on a branch:
 Give an AI agent tools for branches and SQL (MCP server on stdin and stdout):
   kvistdb mcp
 
+Check a local data directory without starting the server:
+  kvistdb verify [--data-dir <DIR>] [--json]
+
 Options:
-  --data-dir <DIR>   Where the data is stored. Default: ./kvistdb-data if it
-                     exists, otherwise ~/.kvist/data
+  --data-dir <DIR>   Where the data is stored (or set KVIST_DATA_DIR for verify).
+                     Default: ./kvistdb-data if it exists, otherwise ~/.kvist/data
   --listen <ADDR>    Address to listen on. Default: 127.0.0.1:5432
   --no-password      Let anyone who can connect open every branch
   --tls-cert <PEM>   Offer TLS to clients. Needs --tls-key as well
@@ -118,6 +121,10 @@ pub enum Command {
         options: ImportOptions,
     },
     Mcp(Target),
+    Verify {
+        data_dir: PathBuf,
+        json: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -324,6 +331,7 @@ pub fn parse_args(
             "--drain-timeout-secs",
         ],
         ["mcp"] => &["--url", "--api-key", "--project"],
+        ["verify"] => &["--json"],
         ["import", _] => &["--branch", "--pg-dump", "--strict"],
         ["branch", action, ..] => match action {
             "create" => &["--from", "--at", "--ttl"],
@@ -348,7 +356,7 @@ pub fn parse_args(
 
     let name = |n: &str| n.to_string();
     let action = match words[..] {
-        [] | ["mcp"] | ["import", _] => None,
+        [] | ["mcp"] | ["import", _] | ["verify"] => None,
         ["branch", "create", n] => Some(Action::Create {
             name: name(n),
             from,
@@ -458,6 +466,19 @@ pub fn parse_args(
             retention: retention.unwrap_or(Some(Duration::from_secs(168 * 3600))),
             drain_timeout,
         }));
+    }
+    if words == ["verify"] {
+        let data_dir = data_dir
+            .or_else(|| {
+                env("KVIST_DATA_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| default_data_dir(env("HOME")));
+        return Ok(Command::Verify {
+            data_dir,
+            json: has("--json"),
+        });
     }
 
     if data_dir.is_some() && url.is_some() {
@@ -731,5 +752,32 @@ mod tests {
         ));
         // The variables are for clients. They must not affect starting a server.
         assert!(matches!(parse_with("", &vars), Ok(Command::Serve(_))));
+    }
+
+    #[test]
+    fn parses_verify() {
+        assert!(matches!(
+            parse("verify --data-dir /tmp/kv --json"),
+            Ok(Command::Verify { data_dir, json: true }) if data_dir.as_os_str() == "/tmp/kv"
+        ));
+        assert!(matches!(
+            parse_with("verify", &[("KVIST_DATA_DIR", "/env/kv")]),
+            Ok(Command::Verify { data_dir, json: false }) if data_dir.as_os_str() == "/env/kv"
+        ));
+        assert!(matches!(
+            parse_with(
+                "verify --data-dir /cli/kv",
+                &[("KVIST_DATA_DIR", "/env/kv"), ("KVIST_URL", "http://env")]
+            ),
+            Ok(Command::Verify { data_dir, json: false }) if data_dir.as_os_str() == "/cli/kv"
+        ));
+        for bad in [
+            "verify extra",
+            "verify --url http://x",
+            "verify --from main",
+            "verify --no-password",
+        ] {
+            assert!(parse(bad).is_err(), "{bad} should be rejected");
+        }
     }
 }

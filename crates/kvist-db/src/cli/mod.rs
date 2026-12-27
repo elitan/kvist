@@ -12,6 +12,7 @@ pub mod mcp;
 mod remote;
 mod sql_split;
 mod sync;
+mod verify;
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -31,6 +32,7 @@ pub use import::{ImportOptions, ImportTarget};
 pub use local::Local;
 pub use remote::Remote;
 pub use sync::SyncOptions;
+pub use verify::{VerifyReport, run_verify, verify_dir};
 
 use crate::{BranchDiff, Change, PgError, RowSample, WireQueryResult};
 
