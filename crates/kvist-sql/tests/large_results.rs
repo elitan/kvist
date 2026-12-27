@@ -941,6 +941,8 @@ fn which_statements_run_in_parts() {
             "SELECT * FROM t WHERE n >= (SELECT 5) ORDER BY id DESC",
             true,
         ),
+        ("SELECT * FROM t WHERE n % 2 = (SELECT 0)", true),
+        ("SELECT * FROM t WHERE n * 2 > (SELECT avg(n) FROM t)", true),
         ("SELECT * FROM t WHERE n = (SELECT 5)", false),
         ("SELECT * FROM t WHERE n % 2 = (SELECT 1 / 0)", false),
         (
@@ -975,9 +977,12 @@ fn a_subquery_has_the_snapshot_of_the_rows() {
         "CREATE TABLE t (id INT PRIMARY KEY, n INT); CREATE INDEX t_n ON t (n);
          INSERT INTO t SELECT i, i FROM generate_series(1, 50) i",
     );
-    for (i, sql) in ["SELECT id FROM t WHERE n >= (SELECT min(n) FROM t)"]
-        .into_iter()
-        .enumerate()
+    for (i, sql) in [
+        "SELECT id FROM t WHERE n >= (SELECT min(n) FROM t)",
+        "SELECT id FROM t WHERE n * 2 >= (SELECT 2 * min(n) FROM t)",
+    ]
+    .into_iter()
+    .enumerate()
     {
         for begin in ["", "BEGIN", "BEGIN ISOLATION LEVEL REPEATABLE READ"] {
             run(&mut s, begin);

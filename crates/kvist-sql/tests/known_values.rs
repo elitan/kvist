@@ -124,6 +124,22 @@ fn compared(rng: &mut Rng) -> String {
     }
 }
 
+/// The same for something that no index has.
+fn compared_in_a_scan(rng: &mut Rng) -> String {
+    let k = 1 + rng.below(44);
+    match rng.below(10) {
+        0 => "v = (SELECT 1 / 0)".into(),
+        1 => "v < (SELECT id FROM s)".into(),
+        2 => "(v = 0 OR a > (SELECT 1 / 0))".into(),
+        3 => "(SELECT NULL::int) > v".into(),
+        4 => format!("x || '' <> (SELECT x FROM s WHERE k = {k})"),
+        5 => "a + b BETWEEN (SELECT min(a) FROM s) AND (SELECT avg(a) FROM s) + 60".into(),
+        6 => format!("NOT v + a = (SELECT a FROM s WHERE k = {k})"),
+        7 => "n * 2 > (SELECT avg(n) FROM s WHERE n <> 'NaN')".into(),
+        _ => format!("a - v > (SELECT min(a) FROM s WHERE k < {k})"),
+    }
+}
+
 /// There is no `max` of a UUID in older versions of PostgreSQL.
 fn plain(column: &str) -> &str {
     match column {
@@ -174,6 +190,11 @@ fn known_values_find_what_a_scan_finds() {
             if rng.below(3) == 0 {
                 let own = ["b = 3", "v = 0", "a > 20", "b IN (1, 2)", "x IS NOT NULL"];
                 conditions.insert(0, rng.pick(&own).into());
+            }
+            match rng.below(6) {
+                0 => conditions.push(compared_in_a_scan(&mut rng)),
+                1 => conditions[0] = compared_in_a_scan(&mut rng),
+                _ => {}
             }
             // A page then tries its first rows with the value and checks this for them.
             if rng.below(4) == 0 {
@@ -627,6 +648,12 @@ fn a_subquery_that_no_row_needs_changes_nothing() {
             format!("DELETE FROM orders WHERE note = 'no' AND id = {subquery}"),
             format!("SELECT count(*) FROM orders WHERE note = 'no' AND id < {subquery}"),
             format!("SELECT * FROM orders WHERE id = 1 OR id < 1 AND id = {subquery}"),
+            // No index has these.
+            format!("SELECT * FROM empty WHERE id % 2 = {subquery}"),
+            format!("SELECT * FROM orders WHERE 1 = 0 AND id % 2 = {subquery}"),
+            format!("SELECT * FROM orders WHERE note = 'no' AND id % 2 = {subquery}"),
+            format!("SELECT count(*) FROM orders WHERE note = 'no' AND id % 2 = {subquery}"),
+            format!("DELETE FROM orders WHERE note = 'no' AND id % 2 = {subquery}"),
         ] {
             assert_eq!(code(&mut s, &sql), "ok", "{sql}");
         }
@@ -641,6 +668,9 @@ fn a_subquery_that_no_row_needs_changes_nothing() {
             format!("SELECT count(*) FROM orders WHERE id = {subquery}"),
             format!("UPDATE orders SET note = '' WHERE id = {subquery}"),
             format!("DELETE FROM orders WHERE id BETWEEN 1 AND {subquery}"),
+            format!("SELECT * FROM orders WHERE id % 2 = {subquery}"),
+            format!("SELECT count(*) FROM orders WHERE id % 2 = {subquery}"),
+            format!("UPDATE orders SET note = '' WHERE id % 2 = {subquery}"),
         ] {
             assert_eq!(code(&mut s, &sql), want, "{sql}");
         }

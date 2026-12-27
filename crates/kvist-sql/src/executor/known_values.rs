@@ -111,8 +111,9 @@ impl Session {
     }
 
     /// `condition`, whose types are resolved, with the values of the subqueries that columns of a key
-    /// are compared with. `None` if there are none, or if running them could be for nothing. For
-    /// `EXPLAIN`, `run` is false, and each value is an unknown constant.
+    /// are compared with, and also of others if the whole table is read. `None` if there are none, or
+    /// if running them could be for nothing. For `EXPLAIN`, `run` is false, and each value of a key is
+    /// an unknown constant.
     #[inline(never)]
     pub(super) fn with_known_values(
         &self,
@@ -129,12 +130,16 @@ impl Session {
         let qual = alias.unwrap_or(&table.name);
         // This leaves out filters that are off: `$1 IS NULL OR id = (SELECT ..)`.
         let condition = &*self.fold_constants((table, qual), condition, planning.env.params);
-        if !has_operand(condition, target) {
+        let mut conjuncts = Vec::new();
+        split_and_conjuncts(condition, &mut conjuncts);
+        let mut values = Vec::new();
+        if run {
+            (conjuncts.iter()).for_each(|c| collect_values(c, &mut values));
+        }
+        if values.is_empty() && !has_operand(condition, target) {
             return Ok(None);
         }
         // One of these may leave out all rows before a subquery has to run.
-        let mut conjuncts = Vec::new();
-        split_and_conjuncts(condition, &mut conjuncts);
         if may_have_no_rows(&conjuncts, planning.env) {
             return Ok(None);
         }
@@ -159,10 +164,19 @@ impl Session {
             filled.push(conjunct);
             is_known.push(found);
         }
-        if !is_known.contains(&true) {
+        let known = match is_known.contains(&true) {
+            true => narrowest_last(filled, &is_known, target, planning.env),
+            false => None,
+        };
+        if is_scan && !values.is_empty() {
+            let known = known.as_ref().unwrap_or(condition);
+            if let Some(filled) = self.with_values_for_scan(planning, target, known, &own, ctes)? {
+                return Ok(Some(filled));
+            }
+        }
+        if known.is_none() {
             return Ok(None);
         }
-        let known = narrowest_last(filled, &is_known, target, planning.env);
         // Without the value, only this is certain to be better than the index that is used anyway.
         if !run && !is_scan {
             let plan = plan_table_scan(planning, table, alias, known.as_ref(), &[], None);
@@ -171,6 +185,48 @@ impl Session {
             }
         }
         Ok(known)
+    }
+
+    /// `condition` with the values of all subqueries that each row is compared with, if the whole table
+    /// is read. The scan can then check it by itself. `own` is the plan without any values.
+    fn with_values_for_scan(
+        &self,
+        planning: &Planning<'_>,
+        target: Target<'_>,
+        condition: &Expr,
+        own: &ScanPlan,
+        ctes: &CteMap,
+    ) -> SqlResult<Option<Expr>> {
+        let mut values = Vec::new();
+        collect_values(condition, &mut values);
+        // A live query notes what it reads row by row anyway.
+        if values.is_empty() || self.is_tracking_reads() {
+            return Ok(None);
+        }
+        let plan = |condition: &Expr| {
+            let (table, params) = (target.table, planning.env.params);
+            let name = target.alias.unwrap_or(&table.name);
+            let condition = self.condition_for_indexes((table, name), condition, params);
+            plan_table_scan(planning, table, target.alias, Some(&condition), &[], None)
+        };
+        let Ok(before) = plan(condition) else {
+            return Ok(None);
+        };
+        let is_scan = |plan: &ScanPlan| matches!(plan, ScanPlan::SeqScan { .. });
+        if !is_scan(&before) && self.is_worth_values(planning, target.table, &before, own)? {
+            return Ok(None);
+        }
+        // Not for each row of an enclosing query again.
+        if self.outer().is_empty() {
+            for q in values {
+                self.run_subquery_early(q, planning.env.params, ctes)?;
+            }
+        }
+        let filled = self.with_known_results(condition);
+        // An index on an expression can have another type than the value.
+        let is_same =
+            plan(&filled).is_ok_and(|after| format!("{after:?}") == format!("{before:?}"));
+        Ok((is_same && matches!(filled, Cow::Owned(_))).then(|| filled.into_owned()))
     }
 
     /// `condition` with the values of subqueries that have run and give the same for every row, so
@@ -492,6 +548,31 @@ fn is_operand(e: &Expr) -> bool {
     !contains_volatile(&rest)
 }
 
+/// The subqueries that give a value which `condition` needs for each row that gets there. With `OR`,
+/// the other side may be enough.
+fn collect_values<'e>(condition: &'e Expr, out: &mut Vec<&'e Query>) {
+    match condition {
+        Expr::Subquery(q) => out.push(q),
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            collect_values(left, out);
+            collect_values(right, out);
+        }
+        Expr::Binary {
+            op: BinaryOp::Or, ..
+        } => {}
+        Expr::Binary { .. }
+        | Expr::Unary { .. }
+        | Expr::Cast { .. }
+        | Expr::IsNull { .. }
+        | Expr::Between { .. } => for_each_child(condition, &mut |e| collect_values(e, out)),
+        _ => {}
+    }
+}
+
 /// Call `f` for each subquery of `condition` that stands for one value. In other expressions, like
 /// `= ANY (SELECT ..)`, it can be a list.
 fn for_each_value(condition: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
@@ -750,6 +831,13 @@ mod tests {
             // The index would not help.
             ("org = (SELECT 1)", 1000),
             ("org < (SELECT 1) AND v >= 50", 500),
+            // There is none.
+            ("v > (SELECT avg(v) FROM t)", 1000),
+            (
+                "v + 1 BETWEEN (SELECT 1) AND (SELECT max(id) / 200 FROM t)",
+                200,
+            ),
+            ("org = (SELECT 1) AND v > (SELECT avg(v) FROM t)", 500),
         ] {
             for sql in [
                 format!("SELECT * FROM t WHERE {condition}"),
