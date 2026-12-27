@@ -1255,6 +1255,8 @@ pub struct Session {
     visited_views: RefCell<HashSet<Vec<u8>>>,
     /// Views and subqueries in `FROM` run as they are written, see `derived.rs`.
     as_written: Cell<bool>,
+    /// The joins in the view or subquery that runs next must keep the order of their first table.
+    keep_table_order: Cell<bool>,
     /// Those that the running search for enums has seen. Without this, views that name each other
     /// several times would take exponential time.
     enums_of_views: RefCell<Option<enums::EnumsOfViews>>,
@@ -1488,6 +1490,7 @@ impl Session {
             view_depth: Cell::new(0),
             visited_views: RefCell::default(),
             as_written: Cell::new(false),
+            keep_table_order: Cell::new(false),
             enums_of_views: RefCell::default(),
             index_use: Cell::default(),
             subqueries: RefCell::default(),
@@ -5975,7 +5978,10 @@ impl Session {
                 Ok((cols, rows))
             }
             SetExpr::Select(sel) => {
-                if let Some(found) = self.exec_merged(sel, params, ctes, order_by, limit_hint)? {
+                let in_order = self.keep_table_order.take();
+                if let Some(found) =
+                    self.exec_merged(sel, params, ctes, order_by, limit_hint, in_order)?
+                {
                     return Ok(found);
                 }
                 let is_sorted =
@@ -5984,7 +5990,7 @@ impl Session {
                         Tried::Not { is_sorted } => is_sorted,
                     };
                 let first = FirstTable {
-                    is_sorted,
+                    is_sorted: is_sorted || in_order,
                     rows: None,
                 };
                 self.exec_select(sel, params, ctes, order_by, limit_hint, offer, first)
@@ -10240,9 +10246,8 @@ impl Session {
                         let desc = self.explain_ordered_join(sel, params, order_by, limit);
                         Ok(desc.ok().flatten())
                     },
-                    merge: &|sel, order_by| {
-                        let merged = self.merge(sel, order_by, &CteMap::new())?;
-                        Ok(merged.map(|m| (m.sel, m.order_by)))
+                    merge: &|sel, order_by, limit| {
+                        self.explain_merged(sel, params, order_by, limit)
                     },
                     inside: &|sel| self.query_inside(sel, params),
                     depth: Cell::new(0),

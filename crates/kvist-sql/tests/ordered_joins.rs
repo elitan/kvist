@@ -188,8 +188,8 @@ const CONDITIONS: &[&str] = &[
     "o.org = (SELECT 2)",
 ];
 
-/// The query for the tables with indexes, and for those without.
-fn random_query(rng: &mut Rng) -> [String; 2] {
+/// Joins to `o`, conditions and sort keys.
+fn random_parts(rng: &mut Rng) -> (&'static str, Vec<&'static str>, String) {
     let (join, conditions) = JOINS[rng.below(JOINS.len())];
     let mut filter = Vec::new();
     if join.is_empty() || join.starts_with(',') || rng.one_in(4) {
@@ -211,14 +211,17 @@ fn random_query(rng: &mut Rng) -> [String; 2] {
             break;
         }
     }
+    (join, filter, keys.join(", "))
+}
+
+/// The query for the tables with indexes, and for those without.
+fn random_query(rng: &mut Rng) -> [String; 2] {
+    let (join, filter, keys) = random_parts(rng);
     let filter = match filter.is_empty() {
         true => String::new(),
         false => format!("WHERE {}", filter.join(" AND ")),
     };
-    let sql = format!(
-        "SELECT * FROM o {join} {filter} ORDER BY {}",
-        keys.join(", ")
-    );
+    let sql = format!("SELECT * FROM o {join} {filter} ORDER BY {keys}");
     // Names of tables only follow these, and may have an alias.
     let mut plain = String::new();
     let mut words = sql.split(' ').peekable();
@@ -307,6 +310,105 @@ fn pages_are_parts_of_the_whole_result() {
                 run(&mut s, "SAVEPOINT a; DELETE FROM o; ROLLBACK TO a");
                 early += compare(&mut s, &mut rng, 25);
                 assert!(early > 40, "only {early} queries stopped early");
+            });
+        }
+    });
+}
+
+/// The columns of a view on the joins. Some have the name of another column of `o`.
+const VIEW: &str =
+    "o.id AS o_id, o.u_id AS o_u_id, o.org AS o_org, o.at AS o_at, o.f AS o_f, o.num AS o_num,
+    o.name AS o_name, o.org AS at, o.at AS org, o.id + 1 AS more";
+
+/// Pages of a view with joins inside are parts of the whole result, whose rows come in the same order
+/// as those of the joins without a view.
+fn compare_views(s: &mut Session, rng: &mut Rng, queries: usize) -> usize {
+    let mut early = 0;
+    while early < queries * 4 {
+        let (join, filter, order) = random_parts(rng);
+        if join.is_empty() || order.contains("u.") || filter.iter().any(|c| c.contains("SELECT")) {
+            continue;
+        }
+        let (mut inside, mut outside) = (vec!["1 = 1"], vec!["1 = 1"]);
+        for c in &filter {
+            match CONDITIONS.contains(c) && rng.one_in(2) {
+                true => outside.push(c),
+                false => inside.push(c),
+            }
+        }
+        let of_view = |text: &str| text.replace("o.", "o_");
+        let direct = format!(
+            "SELECT {VIEW} FROM o {join} WHERE {} AND {} ORDER BY {order}",
+            inside.join(" AND "),
+            outside.join(" AND ")
+        );
+        let view = format!("SELECT {VIEW} FROM o {join} WHERE {}", inside.join(" AND "));
+        run(
+            s,
+            &format!("CREATE VIEW v AS {view}; CREATE VIEW w AS SELECT * FROM v WHERE o_id <> 11"),
+        );
+        let (from, is_all) = match rng.below(5) {
+            0 => (format!("({view}) AS v"), true),
+            1 => ("(SELECT * FROM v) AS y".into(), true),
+            2 => ("w".into(), false),
+            3 => (
+                "(SELECT more AS m, * FROM w WHERE more > 0) AS z".into(),
+                false,
+            ),
+            _ => ("v".into(), true),
+        };
+        let columns = "o_id, o_u_id, o_org, o_at, o_f, o_num, o_name, at, org, more";
+        let sql = format!(
+            "SELECT {columns} FROM {from} WHERE {} ORDER BY {}",
+            of_view(&outside.join(" AND ")),
+            of_view(&order)
+        );
+        let all = lines(s, &format!("{sql} LIMIT 1000000"));
+        let mut direct = lines(s, &format!("{direct} LIMIT 1000000"));
+        if !is_all {
+            direct.retain(|row| !row.starts_with("11|") && !row.starts_with("NULL|"));
+        }
+        let mut found = all.clone();
+        // Rows that tie have a fixed order only if some page needs it.
+        if !stops_early(s, &format!("{sql} LIMIT 1")) {
+            found.sort();
+            direct.sort();
+        }
+        assert_eq!(found, direct, "{view}\n{sql}");
+        for _ in 0..3 {
+            let (limit, offset) = (1 + rng.below(12), [0, rng.below(20)][rng.below(2)]);
+            let sql = format!("{sql} LIMIT {limit} OFFSET {offset}");
+            early += usize::from(stops_early(s, &sql));
+            let from = offset.min(all.len());
+            let page = &all[from..all.len().min(from + limit)];
+            assert_eq!(lines(s, &sql), page, "{view}\n{sql}");
+        }
+        run(s, "DROP VIEW w; DROP VIEW v");
+    }
+    early
+}
+
+#[test]
+fn pages_of_a_view_are_parts_of_the_whole_result() {
+    std::thread::scope(|sc| {
+        for seed in 1..=4 {
+            sc.spawn(move || {
+                let mut rng = Rng(seed * 104_729);
+                let st = store();
+                let mut s = sess(&st);
+                run(&mut s, "SET statement_timeout = '20s'");
+                setup(&mut s, &mut rng);
+                compare_views(&mut s, &mut rng, 10);
+                run(&mut s, "BEGIN");
+                for _ in 0..60 {
+                    let id = 1 + rng.below(ORDERS + 20);
+                    let row = order(&mut rng, id);
+                    run(
+                        &mut s,
+                        &format!("DELETE FROM o WHERE id = {id}; INSERT INTO o VALUES {row}"),
+                    );
+                }
+                compare_views(&mut s, &mut rng, 10);
             });
         }
     });

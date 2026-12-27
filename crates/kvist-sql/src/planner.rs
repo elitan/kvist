@@ -1065,8 +1065,12 @@ pub struct ExplainTables<'a> {
     pub depth: Cell<usize>,
 }
 
-pub type MergeFn<'a> =
-    dyn Fn(&SelectStmt, &[OrderByExpr]) -> SqlResult<Option<(SelectStmt, Vec<OrderByExpr>)>> + 'a;
+pub type MergeFn<'a> = dyn Fn(
+        &SelectStmt,
+        &[OrderByExpr],
+        Option<usize>,
+    ) -> SqlResult<Option<(SelectStmt, Vec<OrderByExpr>)>>
+    + 'a;
 
 /// Produce human-readable EXPLAIN lines for a query.
 pub fn format_explain_query(
@@ -1092,7 +1096,7 @@ pub fn format_explain_query(
             let (order_by, limit) = explain_hints(&query.body, &query.order_by, wanted);
             // A `WITH` query can have the name of a view.
             let merged = match query.with.is_empty() {
-                true => (tables.merge)(sel, &order_by)?,
+                true => (tables.merge)(sel, &order_by, limit)?,
                 false => None,
             };
             let (sel, order_by) = match &merged {

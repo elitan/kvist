@@ -5,6 +5,9 @@
 //! the conditions goes into the `WHERE` inside ([`Session::push_conditions`]). The conditions still
 //! apply outside, so a copy may leave out any condition, but no row that meets all of them.
 //!
+//! `ORDER BY` and `LIMIT` on a view with joins are a case of their own ([`Session::merge_joins`]): the
+//! `SELECT` on the joined tables only runs if it can stop after their first rows.
+//!
 //! A condition can now fail for a row that another one left out before. So if the changed query
 //! fails, the original one runs and has the last word. For that, neither may do more than read.
 
@@ -12,7 +15,7 @@ use super::describe::{Describer, columns_of};
 use super::enums::may_return_enum;
 use super::first_table::{and, max_lookup_cost};
 use super::joined_table::{conditions, equal_pairs, same_kind, uses_left};
-use super::select::{Bindings, canonical, column_of, item_name};
+use super::select::{Bindings, canonical, column_of, item_name, rows_limit};
 use super::*;
 use crate::key_lookup::is_in_lookup_key;
 
@@ -402,8 +405,8 @@ struct Renamer<'a> {
     /// The output columns of the query in `FROM`
     names: &'a [String],
     exprs: &'a [Expr],
-    /// Names that did not mean a column of the query, but would now.
-    hidden: &'a [String],
+    /// Names that did not mean a column of the query, but would now. `None` if that can be any name.
+    hidden: Option<&'a [String]>,
     /// The columns that were replaced
     used: RefCell<Vec<usize>>,
 }
@@ -430,8 +433,9 @@ impl Renamer<'_> {
                 Some(column) => column,
                 // The whole row, or a column of an outer query.
                 None => {
-                    let is_hidden = self.hidden.iter().any(|h| h.eq_ignore_ascii_case(name));
-                    return !is_own(name) && !is_hidden;
+                    let is_same = |h: &String| h.eq_ignore_ascii_case(name);
+                    let is_free = |hidden: &[String]| !hidden.iter().any(is_same);
+                    return !is_own(name) && self.hidden.is_some_and(is_free);
                 }
             },
             Expr::CompoundIdent(parts) => match &parts[..] {
@@ -439,7 +443,7 @@ impl Renamer<'_> {
                     Some(column) => column,
                     None => return false,
                 },
-                _ => return true,
+                _ => return self.hidden.is_some(),
             },
             _ => {
                 let mut done = true;
@@ -450,6 +454,87 @@ impl Renamer<'_> {
         self.used.borrow_mut().push(column);
         *expr = self.exprs[column].clone();
         true
+    }
+
+    /// `sel` and `order_by` with their columns replaced, but the old `FROM`. `None` if that does not
+    /// work, or if something would be computed twice.
+    fn rename_select(
+        &self,
+        sel: &SelectStmt,
+        order_by: &[OrderByExpr],
+    ) -> Option<(SelectStmt, Vec<OrderByExpr>)> {
+        let mut projection = Vec::with_capacity(sel.projection.len());
+        for item in &sel.projection {
+            let is_all = match item {
+                SelectItem::Wildcard => true,
+                SelectItem::QualifiedWildcard(q) => {
+                    if !self
+                        .qualifier
+                        .is_some_and(|own| own.eq_ignore_ascii_case(q))
+                    {
+                        return None;
+                    }
+                    true
+                }
+                SelectItem::Expr { .. } => false,
+            };
+            if is_all {
+                self.used.borrow_mut().extend(0..self.names.len());
+                let all = (self.names.iter().zip(self.exprs)).filter(|(name, _)| *name != "ctid");
+                projection.extend(all.map(|(name, expr)| SelectItem::Expr {
+                    expr: expr.clone(),
+                    alias: Some(name.clone()),
+                }));
+                continue;
+            }
+            if item.is_row_star() {
+                return None;
+            }
+            let name = item_name(item);
+            if let SelectItem::Expr { expr, .. } = item {
+                let mut expr = expr.clone();
+                if !self.rename(&mut expr) {
+                    return None;
+                }
+                projection.push(SelectItem::Expr { expr, alias: name });
+            }
+        }
+        let rename_all = |exprs: &[Expr]| -> Option<Vec<Expr>> {
+            (exprs.iter().cloned())
+                .map(|mut e| self.rename(&mut e).then_some(e))
+                .collect()
+        };
+        let (distinct_on, group_by) = (rename_all(&sel.distinct_on)?, rename_all(&sel.group_by)?);
+        let (mut where_clause, mut having) = (sel.where_clause.clone(), sel.having.clone());
+        for e in where_clause.iter_mut().chain(&mut having) {
+            if !self.rename(e) {
+                return None;
+            }
+        }
+        if !self.has_no_copies() {
+            return None;
+        }
+        // The names in there are those of the query in `FROM`, not of the output.
+        let mut order_by = order_by.to_vec();
+        for ob in &mut order_by {
+            if !self.rename(&mut ob.expr) {
+                return None;
+            }
+        }
+        if !self.has_no_copies() {
+            return None;
+        }
+        let sel = SelectStmt {
+            distinct: sel.distinct,
+            distinct_on,
+            projection,
+            from: sel.from.clone(),
+            joins: sel.joins.clone(),
+            where_clause,
+            group_by,
+            having,
+        };
+        Some((sel, order_by))
     }
 }
 
@@ -465,6 +550,7 @@ impl Session {
         // Those that the query sees
         ctes: &CteMap,
     ) -> SqlResult<QueryResult> {
+        let in_order = self.keep_table_order.get();
         if let Some(condition) = condition
             && !self.as_written.get()
         {
@@ -482,6 +568,7 @@ impl Session {
                     }
                     Err(e) => self.if_original_may_work(e)?,
                 }
+                self.keep_table_order.set(in_order);
                 return self
                     .run_as_written(|| self.exec_query_with_ctes(derived.query, params, ctes));
             }
@@ -1084,40 +1171,71 @@ impl Session {
         ctes: &CteMap,
         order_by: &[OrderByExpr],
         limit_hint: Option<usize>,
+        mut in_order: bool,
     ) -> SqlResult<Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>> {
-        let Some(merged) = self.merge(sel, order_by, ctes)? else {
-            return Ok(None);
+        let merged = self.merge(sel, order_by, ctes)?;
+        let last = match &merged {
+            Some(m) => (&m.sel, &m.order_by[..], m.views),
+            None => (sel, order_by, 0),
         };
         let depth = self.view_depth.get();
-        self.view_depth.set(depth + merged.views);
-        let res = self.exec_select(
-            &merged.sel,
-            params,
-            ctes,
-            &merged.order_by,
-            limit_hint,
-            None,
-            FirstTable::default(),
-        );
-        self.view_depth.set(depth);
-        match res {
-            Ok(found) => Ok(Some(found)),
-            Err(e) => {
-                self.if_original_may_work(e)?;
-                self.run_as_written(|| {
-                    self.exec_select(
-                        sel,
-                        params,
-                        ctes,
-                        order_by,
-                        limit_hint,
-                        None,
-                        FirstTable::default(),
-                    )
-                })
-                .map(Some)
+        if let Some(joined) = self.merge_joins(last, limit_hint, ctes)? {
+            let none = CteMap::new();
+            let ctes = if joined.views > 0 { &none } else { ctes };
+            self.view_depth.set(depth + joined.views);
+            let (sel, order_by) = (&joined.sel, &joined.order_by);
+            let tried = self.first_rows_of_join(sel, params, ctes, order_by, limit_hint);
+            self.view_depth.set(depth);
+            self.where_done.set(false);
+            match tried? {
+                Tried::Done(columns, rows) => return Ok(Some((columns, rows))),
+                // Rows that tie have to be in the same order on all pages.
+                Tried::Not { is_sorted } => in_order |= is_sorted,
             }
         }
+        // The joins may be further inside.
+        if merged.is_none() && !(in_order && sel.joins.is_empty()) {
+            return Ok(None);
+        }
+        let run = |sel, order_by| {
+            self.keep_table_order.set(in_order);
+            let first = FirstTable::default();
+            let res = self.exec_select(sel, params, ctes, order_by, limit_hint, None, first);
+            self.keep_table_order.set(false);
+            res
+        };
+        let (last, last_order, views) = last;
+        self.view_depth.set(depth + views);
+        let res = run(last, last_order);
+        self.view_depth.set(depth);
+        match res {
+            Err(e) if merged.is_some() => {
+                self.if_original_may_work(e)?;
+                self.run_as_written(|| run(sel, order_by)).map(Some)
+            }
+            res => res.map(Some),
+        }
+    }
+
+    /// For `EXPLAIN`: the `SELECT` and the order that run in place of these.
+    pub(super) fn explain_merged(
+        &self,
+        sel: &SelectStmt,
+        params: &[Value],
+        order_by: &[OrderByExpr],
+        limit: Option<usize>,
+    ) -> SqlResult<Option<(SelectStmt, Vec<OrderByExpr>)>> {
+        let ctes = CteMap::new();
+        let merged = self.merge(sel, order_by, &ctes)?;
+        let last = match &merged {
+            Some(m) => (&m.sel, &m.order_by[..], m.views),
+            None => (sel, order_by, 0),
+        };
+        let joined = self.merge_joins(last, limit, &ctes)?.filter(|j| {
+            let plan = self.explain_ordered_join(&j.sel, params, &j.order_by, limit);
+            matches!(plan, Ok(Some(_)))
+        });
+        Ok(joined.or(merged).map(|m| (m.sel, m.order_by)))
     }
 
     /// `sel` with what is in the view or subquery in its `FROM`, as far in as that works.
@@ -1166,12 +1284,8 @@ impl Session {
             return Ok(None);
         };
         let from = &inner.from[0];
-        let (qualifier, columns): (_, &[String]) = match outer {
-            TableFactor::Table { name, alias, .. } => (alias.as_ref().or(Some(name)), &[]),
-            TableFactor::Subquery {
-                alias, col_aliases, ..
-            } => (alias.as_ref(), col_aliases),
-            _ => return Ok(None),
+        let Some((qualifier, columns)) = names_of(outer) else {
+            return Ok(None);
         };
         // What the view reads must not turn into a `WITH` query around it.
         let is_captured = match from {
@@ -1227,7 +1341,7 @@ impl Session {
             qualifier: own_name,
             names: &inner_names,
             exprs: &in_new,
-            hidden: &[],
+            hidden: Some(&[]),
             used: RefCell::default(),
         };
         // A name that is not one of its columns belongs to a query further out.
@@ -1261,7 +1375,7 @@ impl Session {
             qualifier: qualifier.map(String::as_str),
             names: &names,
             exprs: &exprs,
-            hidden: &hidden,
+            hidden: Some(&hidden),
             used: RefCell::default(),
         };
         let sorts = order_by.iter().map(|ob| &ob.expr);
@@ -1281,71 +1395,8 @@ impl Session {
                 return Ok(None);
             }
         }
-        let mut projection = Vec::with_capacity(sel.projection.len());
-        for item in &sel.projection {
-            let is_all = match item {
-                SelectItem::Wildcard => true,
-                SelectItem::QualifiedWildcard(q) => {
-                    if !qualifier.is_some_and(|own| own.eq_ignore_ascii_case(q)) {
-                        return Ok(None);
-                    }
-                    true
-                }
-                SelectItem::Expr { .. } => false,
-            };
-            if is_all {
-                of_query.used.borrow_mut().extend(0..names.len());
-                let all = names.iter().zip(&exprs).filter(|(name, _)| *name != "ctid");
-                projection.extend(all.map(|(name, expr)| SelectItem::Expr {
-                    expr: expr.clone(),
-                    alias: Some(name.clone()),
-                }));
-                continue;
-            }
-            if item.is_row_star() {
-                return Ok(None);
-            }
-            let name = item_name(item);
-            if let SelectItem::Expr { expr, .. } = item {
-                let mut expr = expr.clone();
-                if !of_query.rename(&mut expr) {
-                    return Ok(None);
-                }
-                projection.push(SelectItem::Expr { expr, alias: name });
-            }
-        }
-        let rename_all = |exprs: &[Expr]| -> Option<Vec<Expr>> {
-            (exprs.iter().cloned())
-                .map(|mut e| of_query.rename(&mut e).then_some(e))
-                .collect()
-        };
-        let (Some(distinct_on), Some(group_by)) =
-            (rename_all(&sel.distinct_on), rename_all(&sel.group_by))
-        else {
+        let Some((renamed, order_by)) = of_query.rename_select(sel, order_by) else {
             return Ok(None);
-        };
-        let (mut where_clause, mut having) = (sel.where_clause.clone(), sel.having.clone());
-        for e in where_clause.iter_mut().chain(&mut having) {
-            if !of_query.rename(e) {
-                return Ok(None);
-            }
-        }
-        if !of_query.has_no_copies() {
-            return Ok(None);
-        }
-        // The names in there are those of the query in `FROM`, not of the output.
-        let mut order_by = order_by.to_vec();
-        for ob in &mut order_by {
-            if !of_query.rename(&mut ob.expr) {
-                return Ok(None);
-            }
-        }
-        if !of_query.has_no_copies() {
-            return Ok(None);
-        }
-        let where_clause = match (inner_where, where_clause) {
-            (inner, Some(own)) => and(inner, own),
-            (inner, None) => inner,
         };
         let mut from = from.clone();
         match &mut from {
@@ -1370,17 +1421,115 @@ impl Session {
         }
         Ok(Some(Merged {
             sel: SelectStmt {
-                distinct: sel.distinct,
-                distinct_on,
-                projection,
                 from: vec![from],
-                joins: Vec::new(),
-                where_clause,
-                group_by,
-                having,
+                where_clause: both(inner_where, renamed.where_clause),
+                ..renamed
             },
             order_by,
             views: views + usize::from(is_view),
+        }))
+    }
+
+    /// `sel` with the joins of the view or subquery in its `FROM`, if `sel` only wants the first rows
+    /// in some order. `views` were taken out of it before.
+    ///
+    /// The tables keep the names they have inside, so only the names in `sel` change.
+    #[inline(never)]
+    fn merge_joins(
+        &self,
+        (sel, order_by, views): (&SelectStmt, &[OrderByExpr], usize),
+        limit: Option<usize>,
+        ctes: &CteMap,
+    ) -> SqlResult<Option<Merged>> {
+        let ([outer], []) = (&sel.from[..], &sel.joins[..]) else {
+            return Ok(None);
+        };
+        let sorts = order_by.iter().map(|ob| &ob.expr);
+        if order_by.is_empty()
+            || rows_limit(sel, limit).is_none()
+            || !sel.distinct_on.is_empty()
+            || self.as_written.get()
+            || self.needs_ctid.get()
+            || (outputs(sel).chain(&sel.where_clause))
+                .chain(sorts)
+                .any(has_real_subquery)
+        {
+            return Ok(None);
+        }
+        let Some(query) = self.derived_table(outer, ctes)? else {
+            return Ok(None);
+        };
+        let Some(inner) = row_select(&query).filter(|sel| !sel.joins.is_empty()) else {
+            return Ok(None);
+        };
+        let views = views + usize::from(matches!(outer, TableFactor::Table { .. }));
+        let is_plain = |j: &Join| {
+            j.using.is_empty() && !matches!(j.join_type, JoinType::Right | JoinType::Full)
+        };
+        if self.view_depth.get() + views > MAX_VIEW_DEPTH
+            || !inner.joins.iter().all(is_plain)
+            || query_uses_ctid(&query).anywhere
+        {
+            return Ok(None);
+        }
+        let Some((qualifier, columns)) = names_of(outer) else {
+            return Ok(None);
+        };
+        // A view cannot see the `WITH` queries around it.
+        let none = CteMap::new();
+        let describer = Describer::new(self, Some(if views > 0 { &none } else { ctes }));
+        let relation = describer.from(&inner.from, &inner.joins, None);
+        // Two tables may have the same name in different schemas.
+        let columns_of_all: HashSet<_> = (relation.0.iter())
+            .map(|(q, n)| {
+                (
+                    q.as_ref().map(|q| q.to_ascii_lowercase()),
+                    n.to_ascii_lowercase(),
+                )
+            })
+            .collect();
+        if describer.is_unsure() || columns_of_all.len() < relation.0.len() {
+            return Ok(None);
+        }
+        let Some((mut names, outputs)) = outputs_of(&describer, inner, &relation) else {
+            return Ok(None);
+        };
+        for (name, alias) in names.iter_mut().zip(columns) {
+            name.clone_from(alias);
+        }
+        if has_twice(names.iter().map(String::as_str)) {
+            return Ok(None);
+        }
+        let mut exprs = Vec::with_capacity(outputs.len());
+        for Output { mut expr, .. } in outputs {
+            // Otherwise `ORDER BY` could take it for a column of the result.
+            if !add_qualifiers(&mut expr, &relation.0) {
+                return Ok(None);
+            }
+            exprs.push(expr);
+        }
+        let of_query = Renamer {
+            qualifier: qualifier.map(String::as_str),
+            names: &names,
+            exprs: &exprs,
+            hidden: None,
+            used: RefCell::default(),
+        };
+        let Some((renamed, order_by)) = of_query.rename_select(sel, order_by) else {
+            return Ok(None);
+        };
+        if !Purity::new(self).select(sel)? {
+            return Ok(None);
+        }
+        Ok(Some(Merged {
+            sel: SelectStmt {
+                from: inner.from.clone(),
+                joins: inner.joins.clone(),
+                where_clause: both(inner.where_clause.clone(), renamed.where_clause),
+                ..renamed
+            },
+            order_by,
+            views,
         }))
     }
 }
@@ -1392,12 +1541,17 @@ fn may_filter(query: &Query) -> bool {
 
 /// The `SELECT` of a query that gives one row for each one of a table that it keeps.
 fn simple_select(query: &Query) -> Option<&SelectStmt> {
+    row_select(query).filter(|sel| sel.joins.is_empty())
+}
+
+/// The `SELECT` of a query that returns one row for each row of its tables that meets its conditions.
+fn row_select(query: &Query) -> Option<&SelectStmt> {
     if !may_filter(query) || !query.with.is_empty() || !query.order_by.is_empty() {
         return None;
     }
     let sel = match &query.body {
         SetExpr::Select(sel) => sel,
-        SetExpr::Query(q) => return simple_select(q),
+        SetExpr::Query(q) => return row_select(q),
         _ => return None,
     };
     let is_table = match &sel.from[..] {
@@ -1413,13 +1567,49 @@ fn simple_select(query: &Query) -> Option<&SelectStmt> {
         _ => false,
     };
     let is_simple = is_table
-        && sel.joins.is_empty()
         && !sel.distinct
         && sel.distinct_on.is_empty()
         && !has_aggregates(sel)
         && !has_other_calls(sel)
         && !(outputs(sel).chain(&sel.where_clause)).any(has_real_subquery);
     is_simple.then_some(sel)
+}
+
+/// How the columns of a view or subquery in `FROM` are qualified, and new names of the first ones.
+fn names_of(tf: &TableFactor) -> Option<(Option<&String>, &[String])> {
+    match tf {
+        TableFactor::Table { name, alias, .. } => Some((alias.as_ref().or(Some(name)), &[])),
+        TableFactor::Subquery {
+            alias, col_aliases, ..
+        } => Some((alias.as_ref(), col_aliases)),
+        _ => None,
+    }
+}
+
+fn both(inner: Option<Expr>, own: Option<Expr>) -> Option<Expr> {
+    match own {
+        Some(own) => and(inner, own),
+        None => inner,
+    }
+}
+
+/// Write every column in `expr` with the name of its table. Returns whether that worked.
+fn add_qualifiers(expr: &mut Expr, names: &Bindings) -> bool {
+    if !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdent(_)) {
+        let mut done = true;
+        for_each_child_mut(expr, &mut |e| done = done && add_qualifiers(e, names));
+        return done;
+    }
+    let column = column_of(expr, names);
+    let Some((Some(table), name)) = column.map(|i| &names[i]) else {
+        return false;
+    };
+    // The query it comes from has no name.
+    if table.starts_with('\0') {
+        return false;
+    }
+    *expr = Expr::CompoundIdent(vec![table.clone(), name.clone()]);
+    column_of(expr, names) == column
 }
 
 #[cfg(test)]
