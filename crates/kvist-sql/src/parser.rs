@@ -291,6 +291,9 @@ enum KeywordCall {
     Ordinary(Option<Expr>),
 }
 
+/// A name, after its schema if that is given.
+type ObjectName = (Option<String>, String);
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -473,7 +476,7 @@ fn not(expr: Expr) -> Expr {
 }
 
 /// Name of the function that stands for `ROW(a, b)`.
-const ROW: &str = "__kvist_row";
+pub(crate) const ROW: &str = "__kvist_row";
 
 fn as_row(expr: &Expr) -> Option<&[Expr]> {
     match expr {
@@ -1340,28 +1343,6 @@ impl Parser {
             });
         }
         if self.eat_kw("RESET") {
-            if self.eat_kw("VIEW") {
-                let if_exists = self.parse_if_exists()?;
-                let (schema, name) = self.parse_object_name()?;
-                let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
-                return Ok(Statement::DropView {
-                    schema,
-                    name,
-                    if_exists,
-                });
-            }
-            if self.eat_kw("TYPE") {
-                let if_exists = self.parse_if_exists()?;
-                let (schema, name) = self.parse_object_name()?;
-                let cascade = self.eat_kw("CASCADE");
-                let _ = !cascade && self.eat_kw("RESTRICT");
-                return Ok(Statement::DropType {
-                    schema,
-                    name,
-                    if_exists,
-                    cascade,
-                });
-            }
             if !self.is_kw("ALL") {
                 let mut name = self.parse_ident()?;
                 if self.eat(&Token::Dot) {
@@ -2968,13 +2949,7 @@ impl Parser {
             });
         }
         if self.eat_kw("SEQUENCE") {
-            let if_exists = self.parse_if_exists()?;
-            let mut names = vec![self.parse_object_name()?];
-            while self.eat(&Token::Comma) {
-                names.push(self.parse_object_name()?);
-            }
-            let cascade = self.eat_kw("CASCADE");
-            let _ = !cascade && self.eat_kw("RESTRICT");
+            let (names, if_exists, cascade) = self.parse_drop_names()?;
             return Ok(Statement::DropSequences {
                 names,
                 if_exists,
@@ -2982,14 +2957,7 @@ impl Parser {
             });
         }
         if self.eat_kw("TABLE") {
-            let if_exists = self.parse_if_exists()?;
-            let first = self.parse_object_name()?;
-            let mut names = vec![first];
-            while self.eat(&Token::Comma) {
-                names.push(self.parse_object_name()?);
-            }
-            let cascade = self.eat_kw("CASCADE");
-            let _ = !cascade && self.eat_kw("RESTRICT");
+            let (names, if_exists, cascade) = self.parse_drop_names()?;
             return Ok(Statement::DropTables {
                 names,
                 if_exists,
@@ -3008,13 +2976,11 @@ impl Parser {
             });
         }
         if self.eat_kw("VIEW") {
-            let if_exists = self.parse_if_exists()?;
-            let (schema, name) = self.parse_object_name()?;
-            let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
-            return Ok(Statement::DropView {
-                schema,
-                name,
+            let (names, if_exists, cascade) = self.parse_drop_names()?;
+            return Ok(Statement::DropViews {
+                names,
                 if_exists,
+                cascade,
             });
         }
         if self.eat_kw("TRIGGER") {
@@ -3076,6 +3042,18 @@ impl Parser {
             "unsupported DROP target {:?}",
             self.peek()
         )))
+    }
+
+    /// `[IF EXISTS] a, b [CASCADE | RESTRICT]`
+    fn parse_drop_names(&mut self) -> SqlResult<(Vec<ObjectName>, bool, bool)> {
+        let if_exists = self.parse_if_exists()?;
+        let mut names = vec![self.parse_object_name()?];
+        while self.eat(&Token::Comma) {
+            names.push(self.parse_object_name()?);
+        }
+        let cascade = self.eat_kw("CASCADE");
+        let _ = !cascade && self.eat_kw("RESTRICT");
+        Ok((names, if_exists, cascade))
     }
 
     fn parse_alter(&mut self) -> SqlResult<Statement> {

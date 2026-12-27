@@ -1,6 +1,8 @@
 //! Turns queries back into SQL, laid out as `pg_get_viewdef` does it. Expressions are up to
 //! [`format_expr_sql`].
 
+use std::borrow::Cow;
+
 use crate::ast::{
     Cte, CteBody, Expr, FrameBound, FrameExclusion, Join, JoinType, LockWaitPolicy, OrderByExpr,
     Query, RowLockMode, SelectItem, SelectStmt, SetExpr, TableFactor, WindowSpec,
@@ -8,6 +10,8 @@ use crate::ast::{
 use crate::builtins::is_builtin;
 use crate::catalog::format_expr_sql;
 use crate::eval::pg_quote_ident;
+use crate::executor::{default_expr_name, for_each_child_mut, is_sequence_function};
+use crate::parser::optional_rows::marked;
 use crate::parser::{COMPARE_ROWS, NAMED_ARG, VARIADIC_ARG};
 use crate::types::Value;
 
@@ -27,9 +31,88 @@ pub(crate) fn relation_name(schema: Option<&str>, name: &str) -> String {
     }
 }
 
+/// The name of a sequence as an argument of `nextval` and the like. It is stored without the cast.
+pub(crate) fn regclass_literal(sequence: &str) -> String {
+    let short = sequence.strip_prefix("public.").unwrap_or(sequence);
+    format!("'{}'::regclass", short.replace('\'', "''"))
+}
+
 /// The text of `pg_get_viewdef`.
 pub(crate) fn format_view_sql(query: &Query) -> String {
-    format!("{};", format_query(query))
+    format!("{};", format_query(&with_short_names(query)))
+}
+
+/// The name in `FROM` that the columns of `table` have before them.
+fn qualifier(table: &TableFactor) -> Option<&str> {
+    match table {
+        TableFactor::Table { name, alias, .. } => alias.as_deref().or(Some(name)),
+        TableFactor::Subquery { alias, .. } | TableFactor::GenerateSeries { alias, .. } => {
+            alias.as_deref()
+        }
+        TableFactor::Unnest { exprs, alias, .. } => match (alias, &exprs[..]) {
+            (None, [Expr::Function { name, .. }]) => Some(name),
+            (alias, _) => alias.as_deref(),
+        },
+    }
+}
+
+/// Leave the table out of the names of columns if there is only one, like PostgreSQL does. It stays
+/// in subqueries, and in `ORDER BY` where the rest would be the name of another output column.
+fn with_short_names(query: &Query) -> Cow<'_, Query> {
+    fn shorten(expr: &mut Expr, table: &str, is_free: &dyn Fn(&str) -> bool) {
+        if let Expr::CompoundIdent(parts) = expr
+            && let [of, name] = &parts[..]
+            && of == table
+            && name != "*"
+            && is_free(name)
+        {
+            *expr = Expr::Identifier(name.clone());
+        }
+        for_each_child_mut(expr, &mut |e| shorten(e, table, is_free));
+    }
+    let SetExpr::Select(select) = &query.body else {
+        return Cow::Borrowed(query);
+    };
+    let table = match &select.from[..] {
+        [table] if select.joins.is_empty() && table.as_joins().is_none() => qualifier(table),
+        _ => None,
+    };
+    let Some(table) = table.map(str::to_string) else {
+        return Cow::Borrowed(query);
+    };
+    let mut query = query.clone();
+    let SetExpr::Select(select) = &mut query.body else {
+        return Cow::Owned(query);
+    };
+    let outputs: Vec<(String, bool)> = (select.projection.iter())
+        .filter_map(|item| match item {
+            SelectItem::Expr { expr, alias } => {
+                let name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
+                let is_same = matches!(expr, Expr::CompoundIdent(parts)
+                    if parts.last() == Some(&name));
+                Some((name, is_same))
+            }
+            _ => None,
+        })
+        .collect();
+    let is_free = |name: &str| !outputs.iter().any(|(o, is_same)| o == name && !is_same);
+    let items = select.projection.iter_mut().filter_map(|item| match item {
+        SelectItem::Expr { expr, .. } => Some(expr),
+        _ => None,
+    });
+    for expr in items
+        .chain(&mut select.where_clause)
+        .chain(&mut select.group_by)
+        .chain(&mut select.having)
+    {
+        shorten(expr, &table, &|_| true);
+    }
+    for expr in
+        (select.distinct_on.iter_mut()).chain(query.order_by.iter_mut().map(|o| &mut o.expr))
+    {
+        shorten(expr, &table, &is_free);
+    }
+    Cow::Owned(query)
 }
 
 fn format_query(query: &Query) -> String {
@@ -118,11 +201,23 @@ fn format_select(select: &SelectStmt) -> String {
     sql.push_str(&list(&select.projection, ",\n    ", |item| match item {
         SelectItem::Wildcard => "*".into(),
         SelectItem::QualifiedWildcard(table) => format!("{}.*", pg_quote_ident(table)),
-        SelectItem::Expr { expr, alias: None } => format_expr_sql(expr),
-        SelectItem::Expr {
-            expr,
-            alias: Some(alias),
-        } => format!("{} AS {}", format_expr_sql(expr), pg_quote_ident(alias)),
+        SelectItem::Expr { expr, alias } => {
+            let sql = match marked(expr).unwrap_or(expr) {
+                // `t.*` would be all of its columns.
+                Expr::CompoundIdent(parts) if parts.last().is_some_and(|p| p == "*") => {
+                    pg_quote_ident(&parts[parts.len().saturating_sub(2)])
+                }
+                _ => format_expr_sql(expr),
+            };
+            match alias {
+                Some(alias) => format!("{sql} AS {}", pg_quote_ident(alias)),
+                // The type would name the column.
+                None if matches!(expr, Expr::Literal(_)) && sql.contains("::") => {
+                    format!("{sql} AS {}", pg_quote_ident(&default_expr_name(expr)))
+                }
+                None => sql,
+            }
+        }
     }));
     if !select.from.is_empty() {
         sql.push_str("\n   FROM ");
@@ -339,7 +434,15 @@ pub(crate) fn format_call(
         Some((schema, name)) => relation_name(Some(schema), name),
         None => pg_quote_ident(name),
     };
-    let mut sql = format!("{name}({distinct}{}", list(args, ", ", format_expr_sql));
+    let args = match args {
+        [Expr::Literal(Value::Text(sequence)), rest @ ..] if is_sequence_function(&name) => {
+            let args = std::iter::once(regclass_literal(sequence));
+            let args: Vec<String> = args.chain(rest.iter().map(format_expr_sql)).collect();
+            args.join(", ")
+        }
+        args => list(args, ", ", format_expr_sql),
+    };
+    let mut sql = format!("{name}({distinct}{args}");
     if !order_by.is_empty() {
         sql.push_str(&format!(" ORDER BY {}", format_order_by(order_by)));
     }
@@ -364,6 +467,9 @@ fn format_syntax(name: &str, args: &[Expr]) -> Option<String> {
     };
     let cast = |ty: &str| args.first().map(|a| format!("({})::{ty}", sql(a)));
     match (name, args) {
+        ("__kvist_regclass" | "__kvist_regclass_text", [Expr::Literal(Value::Text(name))]) => {
+            Some(regclass_literal(name))
+        }
         ("__kvist_regclass" | "__kvist_regclass_text", _) => cast("regclass"),
         ("__kvist_regtype", _) => cast("regtype"),
         ("__kvist_regtype_array", _) => cast("regtype[]"),

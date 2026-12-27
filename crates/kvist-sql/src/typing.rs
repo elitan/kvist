@@ -160,6 +160,18 @@ impl TypeEnv<'_> {
 }
 
 impl TypeEnv<'_> {
+    /// The table whose whole row `expr` is.
+    fn table_of_row<'e>(&self, expr: &'e Expr) -> Option<&'e String> {
+        match expr {
+            Expr::Identifier(name) if self.is_table(name) => Some(name),
+            Expr::CompoundIdent(parts) => match &parts[..] {
+                [.., table, star] if star == "*" => Some(table),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Whether `name` is that of a table here, and so of its whole row.
     fn is_table(&self, name: &str) -> bool {
         let is_it = |q: Option<&str>, _: &str| q.is_some_and(|q| q.eq_ignore_ascii_case(name));
@@ -867,9 +879,7 @@ fn resolve_field(expr: &mut Expr, from: Option<&T>, env: &TypeEnv<'_>) -> SqlRes
     };
     match from {
         Some(T::Composite(ty)) => {
-            if let Expr::Identifier(table) = &**inner
-                && env.is_table(table)
-            {
+            if let Some(table) = env.table_of_row(inner) {
                 *expr = Expr::CompoundIdent(vec![table.clone(), name.clone()]);
                 return env.check_name(expr);
             }

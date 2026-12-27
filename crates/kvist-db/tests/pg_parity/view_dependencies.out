@@ -1,0 +1,462 @@
+-- Views keep what they read, and follow its new names.
+# CREATE TABLE t (id int PRIMARY KEY, email text, n int)
+CREATE TABLE
+# CREATE TABLE u (uid int, id int, z text)
+CREATE TABLE
+# INSERT INTO t VALUES (1, 'a', 5), (2, 'b', 6)
+INSERT 0 2
+# INSERT INTO u VALUES (5, 1, 'z1'), (7, 2, 'z2')
+INSERT 0 2
+# CREATE VIEW a1 AS SELECT id, email FROM t
+CREATE VIEW
+# CREATE VIEW a2 AS SELECT email FROM a1 WHERE id > 0
+CREATE VIEW
+# CREATE VIEW a3 AS SELECT * FROM a2
+CREATE VIEW
+# CREATE VIEW b1 AS SELECT * FROM t
+CREATE VIEW
+# CREATE VIEW c1 AS SELECT id FROM t ORDER BY n
+CREATE VIEW
+# CREATE VIEW d1 AS SELECT count(*) AS c FROM t
+CREATE VIEW
+# CREATE VIEW e1 AS SELECT t FROM t
+CREATE VIEW
+
+-- A column that views use can't go, nor get another type.
+# ALTER TABLE t DROP COLUMN email
+ERROR 2BP01 cannot drop column email of table t because other objects depend on it
+  detail: view a1 depends on column email of table t\nview a2 depends on view a1\nview a3 depends on view a2\nview b1 depends on column email of table t
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# ALTER TABLE t DROP COLUMN n
+ERROR 2BP01 cannot drop column n of table t because other objects depend on it
+  detail: view b1 depends on column n of table t\nview c1 depends on column n of table t
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# ALTER TABLE t DROP COLUMN id
+ERROR 2BP01 cannot drop column id of table t because other objects depend on it
+  detail: view a1 depends on column id of table t\nview a2 depends on view a1\nview a3 depends on view a2\nview b1 depends on column id of table t\nview c1 depends on column id of table t
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# ALTER TABLE t ALTER COLUMN email TYPE varchar(10)
+ERROR 0A000 cannot alter type of a column used by a view or rule
+  detail: rule _RETURN on view a1 depends on column "email"
+# ALTER TABLE t ALTER COLUMN email TYPE text
+ERROR 0A000 cannot alter type of a column used by a view or rule
+  detail: rule _RETURN on view a1 depends on column "email"
+# ALTER TABLE t ALTER COLUMN n TYPE bigint
+ERROR 0A000 cannot alter type of a column used by a view or rule
+  detail: rule _RETURN on view b1 depends on column "n"
+# ALTER TABLE t ALTER COLUMN email SET DEFAULT 'x'
+ALTER TABLE
+# ALTER TABLE t ALTER COLUMN email SET NOT NULL
+ALTER TABLE
+# SELECT count(*) FROM pg_views WHERE schemaname = 'public'
+count
+ 7
+SELECT 1
+
+-- New names.
+# ALTER TABLE t RENAME COLUMN email TO contact_email
+ALTER TABLE
+# SELECT * FROM a1 ORDER BY id
+id|email
+ 1|a
+ 2|b
+SELECT 2
+# SELECT * FROM a3 ORDER BY email
+email
+ a
+ b
+SELECT 2
+# SELECT * FROM b1 ORDER BY id
+id|email|n
+ 1|a|5
+ 2|b|6
+SELECT 2
+# SELECT pg_get_viewdef('a1')
+pg_get_viewdef
+  SELECT id,\n    contact_email AS email\n   FROM t;
+SELECT 1
+# SELECT pg_get_viewdef('b1')
+pg_get_viewdef
+  SELECT id,\n    contact_email AS email,\n    n\n   FROM t;
+SELECT 1
+# ALTER TABLE t ADD COLUMN extra int
+ALTER TABLE
+# SELECT * FROM b1 ORDER BY id
+id|email|n
+ 1|a|5
+ 2|b|6
+SELECT 2
+# ALTER TABLE t DROP COLUMN extra
+ALTER TABLE
+# ALTER TABLE t RENAME TO people
+ALTER TABLE
+# SELECT * FROM a3 ORDER BY email
+email
+ a
+ b
+SELECT 2
+# SELECT * FROM c1
+id
+ 1
+ 2
+SELECT 2
+# SELECT * FROM d1
+c
+ 2
+SELECT 1
+# SELECT pg_get_viewdef('a1')
+pg_get_viewdef
+  SELECT id,\n    contact_email AS email\n   FROM people;
+SELECT 1
+# CREATE TABLE t (id int, email text)
+CREATE TABLE
+# SELECT * FROM a1 ORDER BY id
+id|email
+ 1|a
+ 2|b
+SELECT 2
+# DROP TABLE t
+DROP TABLE
+# ALTER TABLE people RENAME COLUMN id TO key
+ALTER TABLE
+# SELECT id, email FROM a1 WHERE id = 2
+id|email
+ 2|b
+SELECT 1
+# SELECT * FROM c1
+id
+ 1
+ 2
+SELECT 2
+
+-- What needs a dropped object.
+# DROP TABLE people
+ERROR 2BP01 cannot drop table people because other objects depend on it
+  detail: view a1 depends on table people\nview a2 depends on view a1\nview a3 depends on view a2\nview b1 depends on table people\nview c1 depends on table people\nview d1 depends on table people\nview e1 depends on table people
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# DROP TABLE people, u
+ERROR 2BP01 cannot drop desired object(s) because other objects depend on them
+  detail: view a1 depends on table people\nview a2 depends on view a1\nview a3 depends on view a2\nview b1 depends on table people\nview c1 depends on table people\nview d1 depends on table people\nview e1 depends on table people
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# DROP TABLE IF EXISTS people RESTRICT
+ERROR 2BP01 cannot drop table people because other objects depend on it
+  detail: view a1 depends on table people\nview a2 depends on view a1\nview a3 depends on view a2\nview b1 depends on table people\nview c1 depends on table people\nview d1 depends on table people\nview e1 depends on table people
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# DROP VIEW a1
+ERROR 2BP01 cannot drop view a1 because other objects depend on it
+  detail: view a2 depends on view a1\nview a3 depends on view a2
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# DROP VIEW a1, a2
+ERROR 2BP01 cannot drop desired object(s) because other objects depend on them
+  detail: view a3 depends on view a2
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# DROP VIEW a2 RESTRICT
+ERROR 2BP01 cannot drop view a2 because other objects depend on it
+  detail: view a3 depends on view a2
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# DROP VIEW a1, a2, a3
+DROP VIEW
+# DROP VIEW nope
+ERROR 42P01 view "nope" does not exist
+# DROP VIEW IF EXISTS nope, e1
+DROP VIEW
+# ALTER TABLE people DROP COLUMN n
+ERROR 2BP01 cannot drop column n of table people because other objects depend on it
+  detail: view b1 depends on column n of table people\nview c1 depends on column n of table people
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# ALTER TABLE people DROP COLUMN n CASCADE
+ALTER TABLE
+# SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY 1
+viewname
+ d1
+SELECT 1
+# SELECT * FROM d1
+c
+ 2
+SELECT 1
+# DROP TABLE people CASCADE
+DROP TABLE
+# SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY 1
+viewname
+SELECT 0
+
+-- Joins, subqueries and aliases.
+# CREATE TABLE t (id int PRIMARY KEY, name text, n int)
+CREATE TABLE
+# INSERT INTO t VALUES (1, 'a', 5), (2, 'b', 6), (3, 'c', 7)
+INSERT 0 3
+# CREATE VIEW j1 AS SELECT * FROM t JOIN u USING (id)
+CREATE VIEW
+# CREATE VIEW j2 AS SELECT id, z FROM t LEFT JOIN u USING (id)
+CREATE VIEW
+# CREATE VIEW j3 AS SELECT id, z, name FROM t FULL JOIN u USING (id)
+CREATE VIEW
+# CREATE VIEW j4 AS SELECT *, u.uid + 1 AS next FROM t JOIN u USING (id)
+CREATE VIEW
+# CREATE VIEW j5 AS SELECT x.id, y.name FROM t x JOIN t y ON x.id = y.id + 1
+CREATE VIEW
+# CREATE VIEW k1 AS SELECT name FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.id AND uid = n)
+CREATE VIEW
+# CREATE VIEW k2 AS WITH q AS (SELECT id, name FROM t) SELECT name AS title FROM q WHERE id IN (SELECT id FROM u)
+CREATE VIEW
+# CREATE VIEW k3 AS SELECT s.name FROM (SELECT name, n FROM t) s ORDER BY s.n DESC
+CREATE VIEW
+# CREATE VIEW k4 AS SELECT name FROM t UNION SELECT z FROM u ORDER BY name
+CREATE VIEW
+# CREATE VIEW k5 AS SELECT name, count(*) AS c, row_number() OVER (ORDER BY name) AS r FROM t GROUP BY name HAVING max(n) > 5
+CREATE VIEW
+# CREATE VIEW k6 AS SELECT a, b FROM t AS x (a, b)
+CREATE VIEW
+# CREATE VIEW k7 AS SELECT t.id, l.z FROM t, LATERAL (SELECT z FROM u WHERE u.id = t.id) l
+CREATE VIEW
+# ALTER TABLE u RENAME COLUMN id TO tid
+ALTER TABLE
+# ALTER TABLE t RENAME COLUMN name TO label
+ALTER TABLE
+# ALTER TABLE t RENAME COLUMN n TO num
+ALTER TABLE
+# ALTER TABLE t RENAME TO t9
+ALTER TABLE
+# SELECT * FROM j1 ORDER BY id
+id|name|n|uid|z
+ 1|a|5|5|z1
+ 2|b|6|7|z2
+SELECT 2
+# SELECT * FROM j2 ORDER BY id
+id|z
+ 1|z1
+ 2|z2
+ 3|NULL
+SELECT 3
+# SELECT * FROM j3 ORDER BY id
+id|z|name
+ 1|z1|a
+ 2|z2|b
+ 3|NULL|c
+SELECT 3
+# SELECT * FROM j4 ORDER BY id
+id|name|n|uid|z|next
+ 1|a|5|5|z1|6
+ 2|b|6|7|z2|8
+SELECT 2
+# SELECT * FROM j5 ORDER BY id
+id|name
+ 2|a
+ 3|b
+SELECT 2
+# SELECT * FROM k1
+name
+ a
+SELECT 1
+# SELECT * FROM k2 ORDER BY title
+title
+ a
+ b
+SELECT 2
+# SELECT * FROM k3
+name
+ c
+ b
+ a
+SELECT 3
+# SELECT * FROM k4
+name
+ a
+ b
+ c
+ z1
+ z2
+SELECT 5
+# SELECT * FROM k5 ORDER BY name
+name|c|r
+ b|1|1
+ c|1|2
+SELECT 2
+# SELECT * FROM k6 ORDER BY a
+a|b
+ 1|a
+ 2|b
+ 3|c
+SELECT 3
+# SELECT * FROM k7 ORDER BY id
+id|z
+ 1|z1
+ 2|z2
+SELECT 2
+# ALTER TABLE u DROP COLUMN tid
+ERROR 2BP01 cannot drop column tid of table u because other objects depend on it
+  detail: view j1 depends on column tid of table u\nview j2 depends on column tid of table u\nview j3 depends on column tid of table u\nview j4 depends on column tid of table u\nview k1 depends on column tid of table u\nview k2 depends on column tid of table u\nview k7 depends on column tid of table u
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# ALTER TABLE t9 DROP COLUMN num
+ERROR 2BP01 cannot drop column num of table t9 because other objects depend on it
+  detail: view j1 depends on column num of table t9\nview j4 depends on column num of table t9\nview k1 depends on column num of table t9\nview k3 depends on column num of table t9\nview k5 depends on column num of table t9
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# DROP TABLE u CASCADE
+DROP TABLE
+# SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY 1
+viewname
+ j5
+ k3
+ k5
+ k6
+SELECT 4
+# DROP TABLE t9 CASCADE
+DROP TABLE
+
+-- What replaces a view has the same columns first.
+# CREATE TABLE t (id int, name text)
+CREATE TABLE
+# CREATE VIEW v AS SELECT id, name FROM t
+CREATE VIEW
+# CREATE VIEW w AS SELECT name FROM v
+CREATE VIEW
+# CREATE OR REPLACE VIEW v AS SELECT id FROM t
+ERROR 42P16 cannot drop columns from view
+# CREATE OR REPLACE VIEW v AS SELECT id, name AS title FROM t
+ERROR 42P16 cannot change name of view column "name" to "title"
+  hint: Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead.
+# CREATE OR REPLACE VIEW v AS SELECT id, 1 AS name FROM t
+ERROR 42P16 cannot change data type of view column "name" from text to integer
+# CREATE OR REPLACE VIEW v AS SELECT id, 'x'::text AS name, 2 AS more FROM t
+CREATE VIEW
+# CREATE VIEW x AS SELECT something_else FROM t
+ERROR 42703 column "something_else" does not exist
+# ALTER TABLE t DROP COLUMN name
+ALTER TABLE
+# SELECT * FROM w
+name
+SELECT 0
+# DROP VIEW v CASCADE
+DROP VIEW
+# DROP TABLE t
+DROP TABLE
+
+-- Schemas.
+# CREATE SCHEMA app
+CREATE SCHEMA
+# CREATE TABLE app.t (id int, x text)
+CREATE TABLE
+# INSERT INTO app.t VALUES (1, 'x')
+INSERT 0 1
+# CREATE VIEW app.v AS SELECT x FROM app.t
+CREATE VIEW
+# CREATE VIEW o1 AS SELECT x FROM app.v
+CREATE VIEW
+# CREATE VIEW o2 AS SELECT id FROM app.t
+CREATE VIEW
+# ALTER TABLE app.t DROP COLUMN x
+ERROR 2BP01 cannot drop column x of table app.t because other objects depend on it
+  detail: view app.v depends on column x of table app.t\nview o1 depends on view app.v
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# ALTER TABLE app.t ALTER COLUMN x TYPE varchar(3)
+ERROR 0A000 cannot alter type of a column used by a view or rule
+  detail: rule _RETURN on view app.v depends on column "x"
+# DROP TABLE app.t
+ERROR 2BP01 cannot drop table app.t because other objects depend on it
+  detail: view app.v depends on table app.t\nview o1 depends on view app.v\nview o2 depends on table app.t
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# DROP VIEW app.v
+ERROR 2BP01 cannot drop view app.v because other objects depend on it
+  detail: view o1 depends on view app.v
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# ALTER TABLE app.t RENAME COLUMN x TO y
+ALTER TABLE
+# SELECT * FROM o1
+x
+ x
+SELECT 1
+# DROP SCHEMA app CASCADE
+DROP SCHEMA
+# SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY 1
+viewname
+SELECT 0
+
+-- Generated columns.
+# CREATE TABLE g (a int, b int GENERATED ALWAYS AS (a * 2) STORED)
+CREATE TABLE
+# CREATE VIEW g1 AS SELECT b FROM g
+CREATE VIEW
+# ALTER TABLE g DROP COLUMN a
+ERROR 2BP01 cannot drop column a of table g because other objects depend on it
+  detail: column b of table g depends on column a of table g\nview g1 depends on column b of table g
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# ALTER TABLE g DROP COLUMN a CASCADE
+ALTER TABLE
+# SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY 1
+viewname
+SELECT 0
+# DROP TABLE g
+DROP TABLE
+
+-- Sequences.
+# CREATE SEQUENCE s
+CREATE SEQUENCE
+# CREATE VIEW s1 AS SELECT nextval('s') AS n
+CREATE VIEW
+# CREATE VIEW s2 AS SELECT n FROM s1
+CREATE VIEW
+# SELECT * FROM s1
+n
+ 1
+SELECT 1
+# ALTER SEQUENCE s RENAME TO "New"
+ALTER SEQUENCE
+# SELECT * FROM s2
+n
+ 2
+SELECT 1
+# SELECT pg_get_viewdef('s1')
+pg_get_viewdef
+  SELECT nextval('"New"'::regclass) AS n;
+SELECT 1
+# DROP SEQUENCE "New"
+ERROR 2BP01 cannot drop sequence "New" because other objects depend on it
+  detail: view s1 depends on sequence "New"\nview s2 depends on view s1
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# DROP SEQUENCE "New" CASCADE
+DROP SEQUENCE
+# SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY 1
+viewname
+SELECT 0
+
+-- All of it can be undone.
+# CREATE TABLE t (id int, name text)
+CREATE TABLE
+# INSERT INTO t VALUES (1, 'a')
+INSERT 0 1
+# CREATE VIEW v AS SELECT name FROM t
+CREATE VIEW
+# BEGIN
+BEGIN
+in transaction: T
+# ALTER TABLE t RENAME COLUMN name TO title
+ALTER TABLE
+in transaction: T
+# ALTER TABLE t RENAME TO t2
+ALTER TABLE
+in transaction: T
+# SELECT name FROM v
+name
+ a
+SELECT 1
+in transaction: T
+# ALTER TABLE t2 DROP COLUMN title CASCADE
+ALTER TABLE
+in transaction: T
+# SELECT count(*) FROM pg_views WHERE viewname = 'v'
+count
+ 0
+SELECT 1
+in transaction: T
+# ROLLBACK
+ROLLBACK
+# SELECT name FROM v
+name
+ a
+SELECT 1
+# ALTER TABLE t DROP COLUMN name
+ERROR 2BP01 cannot drop column name of table t because other objects depend on it
+  detail: view v depends on column name of table t
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# DROP TABLE t CASCADE
+DROP TABLE

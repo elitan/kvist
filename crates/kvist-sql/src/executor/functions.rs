@@ -8,6 +8,7 @@
 
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use super::ddl::ObjectName;
 use super::ddl::undefined_object;
 use super::describe::{Relation as Columns, view_too_deep};
 use super::procedures::{not_a_procedure, wrong_kind};
@@ -969,9 +970,10 @@ impl Session {
             let drop = AlterTableAction::AlterColumnDropDefault(c.name.clone());
             self.exec_alter_table(Some(&t.schema), &t.name, &[drop], &[])?;
         }
-        for v in views {
-            self.exec_drop_view(Some(&v.schema), &v.name, true)?;
-        }
+        let views: Vec<ObjectName> = (views.into_iter())
+            .map(|v| (Some(v.schema.clone()), v.name.clone()))
+            .collect();
+        self.exec_drop_views(&views, true, true)?;
         // Some may be gone by then, along with a column.
         let if_exists = true;
         for (schema, table, user) in users {

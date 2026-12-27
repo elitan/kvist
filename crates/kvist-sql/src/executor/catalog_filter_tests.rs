@@ -528,7 +528,7 @@ fn random_queries_find_the_same_rows() {
     compare(&mut s, 3, 100);
 
     // Uncommitted ones, and those that were rolled back
-    s.execute_sql("BEGIN; CREATE TABLE app.late (a INT UNIQUE); ALTER TABLE users RENAME TO people; DROP VIEW recent; SAVEPOINT x; CREATE TABLE gone (a INT)").unwrap();
+    s.execute_sql("BEGIN; CREATE TABLE app.late (a INT UNIQUE); ALTER TABLE users RENAME TO people; DROP VIEW app.v; SAVEPOINT x; CREATE TABLE gone (a INT)").unwrap();
     compare(&mut s, 4, 150);
     s.execute_sql("ROLLBACK TO x; CREATE TABLE users (id INT, note TEXT)")
         .unwrap();

@@ -43,7 +43,8 @@ const CATALOG: [&str; 7] = [
 
 #[test]
 fn a_view_cannot_be_made_to_read_itself() {
-    let mut s = sess(&store());
+    let st = store();
+    let mut s = sess(&st);
     run(
         &mut s,
         "CREATE TABLE t (a INT); INSERT INTO t VALUES (1);
@@ -82,8 +83,9 @@ fn a_view_cannot_be_made_to_read_itself() {
 
     // Not a cycle if there was nothing with this name.
     assert_eq!(code(&mut s, "CREATE VIEW n AS SELECT * FROM n"), "42P01");
-    run(&mut s, "DROP VIEW v1");
-    is_cycle(&mut s, "v1", "CREATE VIEW v1 AS SELECT * FROM v2");
+    // Older versions could drop a view that others read.
+    store_views(&st, &[("old", "SELECT * FROM gone")]);
+    is_cycle(&mut s, "gone", "CREATE VIEW gone AS SELECT * FROM old");
 
     // Also when all of it happens in a transaction.
     run(&mut s, "BEGIN; CREATE VIEW x AS SELECT 1 AS a");
@@ -162,7 +164,7 @@ fn stored_cycles_do_not_stop_the_server() {
         // They can be repaired.
         run(
             &mut s,
-            "CREATE OR REPLACE VIEW v AS SELECT 1 AS a; DROP VIEW w",
+            "CREATE OR REPLACE VIEW v AS SELECT 1 AS a; DROP VIEW w CASCADE",
         );
         assert_eq!(q(&mut s, "SELECT * FROM v"), "1");
     });
@@ -182,8 +184,7 @@ fn a_view_can_call_a_function_that_returns_its_rows() {
             code(&mut s, "CREATE OR REPLACE VIEW v AS SELECT * FROM f()"),
             "ok"
         );
-        // The columns of `f` are not known here. PostgreSQL returns a row.
-        assert_eq!(code(&mut s, "SELECT * FROM v"), "42804");
+        assert_eq!(q(&mut s, "SELECT * FROM v"), "2");
         describe(&s, "SELECT * FROM v");
         for sql in CATALOG {
             run(&mut s, sql);

@@ -43,8 +43,8 @@ pub fn script(st: &KvistStore, text: &str) -> Session {
     s
 }
 
-/// Store views of the schema `public` as `CREATE OR REPLACE VIEW` did before it rejected those that
-/// read themselves.
+/// Store views of the schema `public` as older versions did: without what they read, and also those
+/// that read themselves.
 pub fn store_views(st: &KvistStore, views: &[(&str, &str)]) {
     for (name, query) in views {
         let kvist_sql::ast::Statement::Query(query) = kvist_sql::parse_one(query).unwrap() else {
@@ -55,6 +55,7 @@ pub fn store_views(st: &KvistStore, views: &[(&str, &str)]) {
             name: name.to_string(),
             query,
             triggers: Vec::new(),
+            reads: None,
         };
         let key = kvist_sql::catalog::view_catalog_key(name);
         st.put("main", key, serde_json::to_vec(&view).unwrap())

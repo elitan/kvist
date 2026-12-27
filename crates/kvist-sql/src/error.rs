@@ -159,6 +159,19 @@ impl SqlError {
         .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
     }
 
+    /// The same for a `DROP` of all of `objects`.
+    pub fn all_still_needed(objects: &[String], detail: String) -> Self {
+        if let [object] = objects {
+            return Self::still_needed(object, detail);
+        }
+        Self::Pg {
+            code: "2BP01",
+            message: "cannot drop desired object(s) because other objects depend on them".into(),
+        }
+        .with_detail(detail)
+        .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
+    }
+
     pub fn missing_from_clause(table: &str) -> Self {
         Self::Pg {
             code: "42P01",

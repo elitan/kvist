@@ -92,6 +92,8 @@ mod subquery;
 mod table_locks;
 mod trigger_ddl;
 mod triggers;
+mod view_binding;
+mod view_deps;
 mod windows;
 mod writes;
 
@@ -118,8 +120,8 @@ use select::{
 pub(crate) use select::{
     contains_aggregate, contains_window, for_each_child, for_each_child_mut, is_aggregate_call,
 };
-pub(crate) use sequences::for_each_sequence_name;
-use sequences::{UsedSequences, is_sequence_function, save_sequence, sequence_columns};
+use sequences::{UsedSequences, save_sequence, sequence_columns};
+pub(crate) use sequences::{for_each_sequence_name, is_sequence_function};
 pub(crate) use srf::{builtin_srf_columns, is_builtin_srf};
 use stream::Offer;
 pub use stream::{PART_BYTES, RowStream};
@@ -2843,11 +2845,11 @@ impl Session {
                 or_replace,
                 query,
             } => self.exec_create_view(schema.as_deref(), name, *or_replace, query),
-            Statement::DropView {
-                schema,
-                name,
+            Statement::DropViews {
+                names,
                 if_exists,
-            } => self.exec_drop_view(schema.as_deref(), name, *if_exists),
+                cascade,
+            } => self.exec_drop_views(names, *if_exists, *cascade),
             Statement::CreateEnum {
                 schema,
                 name,
@@ -11299,7 +11301,7 @@ fn compare_order_values(a: &Value, b: &Value, asc: bool, nulls_first: Option<boo
 }
 
 /// The name of an output column without an alias, as in PostgreSQL.
-fn default_expr_name(expr: &Expr) -> String {
+pub(crate) fn default_expr_name(expr: &Expr) -> String {
     /// The name, and whether it comes from more than a type or a `CASE`.
     fn find(expr: &Expr) -> Option<(String, bool)> {
         let strong = |name: &str| Some((name.to_string(), true));

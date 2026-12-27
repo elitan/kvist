@@ -1,0 +1,164 @@
+-- Views keep what they read, and follow its new names.
+CREATE TABLE t (id int PRIMARY KEY, email text, n int)
+CREATE TABLE u (uid int, id int, z text)
+INSERT INTO t VALUES (1, 'a', 5), (2, 'b', 6)
+INSERT INTO u VALUES (5, 1, 'z1'), (7, 2, 'z2')
+CREATE VIEW a1 AS SELECT id, email FROM t
+CREATE VIEW a2 AS SELECT email FROM a1 WHERE id > 0
+CREATE VIEW a3 AS SELECT * FROM a2
+CREATE VIEW b1 AS SELECT * FROM t
+CREATE VIEW c1 AS SELECT id FROM t ORDER BY n
+CREATE VIEW d1 AS SELECT count(*) AS c FROM t
+CREATE VIEW e1 AS SELECT t FROM t
+
+-- A column that views use can't go, nor get another type.
+ALTER TABLE t DROP COLUMN email
+ALTER TABLE t DROP COLUMN n
+ALTER TABLE t DROP COLUMN id
+ALTER TABLE t ALTER COLUMN email TYPE varchar(10)
+ALTER TABLE t ALTER COLUMN email TYPE text
+ALTER TABLE t ALTER COLUMN n TYPE bigint
+ALTER TABLE t ALTER COLUMN email SET DEFAULT 'x'
+ALTER TABLE t ALTER COLUMN email SET NOT NULL
+SELECT count(*) FROM pg_views WHERE schemaname = 'public'
+
+-- New names.
+ALTER TABLE t RENAME COLUMN email TO contact_email
+SELECT * FROM a1 ORDER BY id
+SELECT * FROM a3 ORDER BY email
+SELECT * FROM b1 ORDER BY id
+SELECT pg_get_viewdef('a1')
+SELECT pg_get_viewdef('b1')
+ALTER TABLE t ADD COLUMN extra int
+SELECT * FROM b1 ORDER BY id
+ALTER TABLE t DROP COLUMN extra
+ALTER TABLE t RENAME TO people
+SELECT * FROM a3 ORDER BY email
+SELECT * FROM c1
+SELECT * FROM d1
+SELECT pg_get_viewdef('a1')
+CREATE TABLE t (id int, email text)
+SELECT * FROM a1 ORDER BY id
+DROP TABLE t
+ALTER TABLE people RENAME COLUMN id TO key
+SELECT id, email FROM a1 WHERE id = 2
+SELECT * FROM c1
+
+-- What needs a dropped object.
+DROP TABLE people
+DROP TABLE people, u
+DROP TABLE IF EXISTS people RESTRICT
+DROP VIEW a1
+DROP VIEW a1, a2
+DROP VIEW a2 RESTRICT
+DROP VIEW a1, a2, a3
+DROP VIEW nope
+DROP VIEW IF EXISTS nope, e1
+ALTER TABLE people DROP COLUMN n
+ALTER TABLE people DROP COLUMN n CASCADE
+SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY 1
+SELECT * FROM d1
+DROP TABLE people CASCADE
+SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY 1
+
+-- Joins, subqueries and aliases.
+CREATE TABLE t (id int PRIMARY KEY, name text, n int)
+INSERT INTO t VALUES (1, 'a', 5), (2, 'b', 6), (3, 'c', 7)
+CREATE VIEW j1 AS SELECT * FROM t JOIN u USING (id)
+CREATE VIEW j2 AS SELECT id, z FROM t LEFT JOIN u USING (id)
+CREATE VIEW j3 AS SELECT id, z, name FROM t FULL JOIN u USING (id)
+CREATE VIEW j4 AS SELECT *, u.uid + 1 AS next FROM t JOIN u USING (id)
+CREATE VIEW j5 AS SELECT x.id, y.name FROM t x JOIN t y ON x.id = y.id + 1
+CREATE VIEW k1 AS SELECT name FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.id AND uid = n)
+CREATE VIEW k2 AS WITH q AS (SELECT id, name FROM t) SELECT name AS title FROM q WHERE id IN (SELECT id FROM u)
+CREATE VIEW k3 AS SELECT s.name FROM (SELECT name, n FROM t) s ORDER BY s.n DESC
+CREATE VIEW k4 AS SELECT name FROM t UNION SELECT z FROM u ORDER BY name
+CREATE VIEW k5 AS SELECT name, count(*) AS c, row_number() OVER (ORDER BY name) AS r FROM t GROUP BY name HAVING max(n) > 5
+CREATE VIEW k6 AS SELECT a, b FROM t AS x (a, b)
+CREATE VIEW k7 AS SELECT t.id, l.z FROM t, LATERAL (SELECT z FROM u WHERE u.id = t.id) l
+ALTER TABLE u RENAME COLUMN id TO tid
+ALTER TABLE t RENAME COLUMN name TO label
+ALTER TABLE t RENAME COLUMN n TO num
+ALTER TABLE t RENAME TO t9
+SELECT * FROM j1 ORDER BY id
+SELECT * FROM j2 ORDER BY id
+SELECT * FROM j3 ORDER BY id
+SELECT * FROM j4 ORDER BY id
+SELECT * FROM j5 ORDER BY id
+SELECT * FROM k1
+SELECT * FROM k2 ORDER BY title
+SELECT * FROM k3
+SELECT * FROM k4
+SELECT * FROM k5 ORDER BY name
+SELECT * FROM k6 ORDER BY a
+SELECT * FROM k7 ORDER BY id
+ALTER TABLE u DROP COLUMN tid
+ALTER TABLE t9 DROP COLUMN num
+DROP TABLE u CASCADE
+SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY 1
+DROP TABLE t9 CASCADE
+
+-- What replaces a view has the same columns first.
+CREATE TABLE t (id int, name text)
+CREATE VIEW v AS SELECT id, name FROM t
+CREATE VIEW w AS SELECT name FROM v
+CREATE OR REPLACE VIEW v AS SELECT id FROM t
+CREATE OR REPLACE VIEW v AS SELECT id, name AS title FROM t
+CREATE OR REPLACE VIEW v AS SELECT id, 1 AS name FROM t
+CREATE OR REPLACE VIEW v AS SELECT id, 'x'::text AS name, 2 AS more FROM t
+CREATE VIEW x AS SELECT something_else FROM t
+ALTER TABLE t DROP COLUMN name
+SELECT * FROM w
+DROP VIEW v CASCADE
+DROP TABLE t
+
+-- Schemas.
+CREATE SCHEMA app
+CREATE TABLE app.t (id int, x text)
+INSERT INTO app.t VALUES (1, 'x')
+CREATE VIEW app.v AS SELECT x FROM app.t
+CREATE VIEW o1 AS SELECT x FROM app.v
+CREATE VIEW o2 AS SELECT id FROM app.t
+ALTER TABLE app.t DROP COLUMN x
+ALTER TABLE app.t ALTER COLUMN x TYPE varchar(3)
+DROP TABLE app.t
+DROP VIEW app.v
+ALTER TABLE app.t RENAME COLUMN x TO y
+SELECT * FROM o1
+DROP SCHEMA app CASCADE
+SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY 1
+
+-- Generated columns.
+CREATE TABLE g (a int, b int GENERATED ALWAYS AS (a * 2) STORED)
+CREATE VIEW g1 AS SELECT b FROM g
+ALTER TABLE g DROP COLUMN a
+ALTER TABLE g DROP COLUMN a CASCADE
+SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY 1
+DROP TABLE g
+
+-- Sequences.
+CREATE SEQUENCE s
+CREATE VIEW s1 AS SELECT nextval('s') AS n
+CREATE VIEW s2 AS SELECT n FROM s1
+SELECT * FROM s1
+ALTER SEQUENCE s RENAME TO "New"
+SELECT * FROM s2
+SELECT pg_get_viewdef('s1')
+DROP SEQUENCE "New"
+DROP SEQUENCE "New" CASCADE
+SELECT viewname FROM pg_views WHERE schemaname = 'public' ORDER BY 1
+
+-- All of it can be undone.
+CREATE TABLE t (id int, name text)
+INSERT INTO t VALUES (1, 'a')
+CREATE VIEW v AS SELECT name FROM t
+BEGIN
+ALTER TABLE t RENAME COLUMN name TO title
+ALTER TABLE t RENAME TO t2
+SELECT name FROM v
+ALTER TABLE t2 DROP COLUMN title CASCADE
+SELECT count(*) FROM pg_views WHERE viewname = 'v'
+ROLLBACK
+SELECT name FROM v
+ALTER TABLE t DROP COLUMN name
+DROP TABLE t CASCADE

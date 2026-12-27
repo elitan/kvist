@@ -473,6 +473,7 @@ mod tests {
             name: "w".into(),
             query,
             triggers: Vec::new(),
+            reads: None,
         };
         let key = view_catalog_key_in_schema("public", "w");
         s.store.put("main", key, to_json(&w).unwrap()).unwrap();

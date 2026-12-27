@@ -13,7 +13,8 @@ use kvist_store::{
 
 use crate::catalog::{
     DbScopedView, KvView, PREFIX_CAT_SEQ, PREFIX_ROW, PREFIX_VEC, TableSchema, decode_u64,
-    encode_row_key, encode_u64, is_counter_key, list_tables, row_key_table_id, strip_db_namespace,
+    encode_row_key, encode_u64, is_counter_key, list_tables, list_views, row_key_table_id,
+    strip_db_namespace, to_json,
 };
 use crate::error::SqlResult;
 use crate::interrupt::{Interrupt, Locker};
@@ -162,6 +163,9 @@ pub(crate) struct Effects {
     pub children: Vec<ChildRef>,
     /// Ids of tables that lost keys: no new foreign keys may reference them.
     pub rekeyed: Vec<u32>,
+    /// Schemas and names of tables, views and sequences that were dropped or changed. Nobody else may
+    /// have made a view that reads them.
+    pub unread: Vec<(String, String)>,
     /// All rows are new, so every write changes something.
     pub only_new_rows: bool,
     /// Where the tables have keys of older versions. Not an effect, but known for as long.
@@ -215,6 +219,7 @@ pub(crate) struct WriteSet {
     parents: BTreeSet<Vec<u8>>,
     children: Vec<ChildRef>,
     rekeyed: Vec<u32>,
+    unread: Vec<(String, String)>,
     only_new_rows: bool,
 }
 
@@ -253,6 +258,7 @@ impl WriteSet {
             parents: scope(effects.parents),
             children: effects.children,
             rekeyed: effects.rekeyed,
+            unread: effects.unread,
             only_new_rows: effects.only_new_rows,
         }
     }
@@ -269,6 +275,7 @@ impl WriteSet {
             parents: BTreeSet::new(),
             children: Vec::new(),
             rekeyed: Vec::new(),
+            unread: Vec::new(),
             only_new_rows: true,
         }
     }
@@ -376,6 +383,9 @@ impl WriteSet {
         if !self.rekeyed.is_empty() && self.cat_ver != cat_ver && self.has_new_foreign_key(head)? {
             return Ok(false);
         }
+        if !self.unread.is_empty() && self.cat_ver != cat_ver && self.has_new_view(head)? {
+            return Ok(false);
+        }
         if self.scanned.is_empty() && self.children.is_empty() {
             return Ok(true);
         }
@@ -429,6 +439,26 @@ impl WriteSet {
                 .collect())
         };
         Ok(!keys_in(head)?.is_subset(&keys_in(&self.snapshot)?))
+    }
+}
+
+impl WriteSet {
+    /// Does a view in `head` read one of the `unread` relations, but not in the snapshot?
+    fn has_new_view(&self, head: &ReadSnapshot) -> SqlResult<bool> {
+        let readers = |snap: &ReadSnapshot| -> SqlResult<HashSet<Vec<u8>>> {
+            let views = list_views(&DbScopedView {
+                inner: snap,
+                prefix: &self.db_prefix,
+            })?;
+            (views.into_iter())
+                .filter(|v| {
+                    (v.reads.iter().flatten())
+                        .any(|r| self.unread.iter().any(|(schema, name)| r.is(schema, name)))
+                })
+                .map(|v| to_json(&v))
+                .collect()
+        };
+        Ok(!readers(head)?.is_subset(&readers(&self.snapshot)?))
     }
 }
 
