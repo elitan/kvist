@@ -11,7 +11,7 @@ Kvist speaks the PostgreSQL protocol and aims for the SQL that most applications
 | Protocol | Simple and extended queries, pipelining, text and binary values, `COPY`, `LISTEN`/`NOTIFY`, query cancellation, SCRAM-SHA-256 and TLS |
 | Errors | SQLSTATE codes with the schema, table, column, constraint, detail and hint |
 | Types | `SMALLINT`/`INT`/`BIGINT`, `REAL`/`DOUBLE PRECISION`, `NUMERIC`, `BOOL`, `TEXT`/`VARCHAR`/`CHAR`, `BYTEA`, `UUID`, `INET`/`CIDR`, `DATE`, `TIME`/`TIMETZ`, `TIMESTAMP`/`TIMESTAMPTZ`, `INTERVAL`, `JSON`/`JSONB`, arrays, enums, composite types, `TSVECTOR`/`TSQUERY`, `VECTOR(N)`, `GEOMETRY`/`GEOGRAPHY` |
-| Tables | Schemas, views, sequences, `SERIAL`, identity and stored generated columns, `ALTER TABLE`, `CHECK`, foreign keys (also between schemas, and with `SET NULL (column)`), `UNIQUE NULLS NOT DISTINCT`, deferrable `UNIQUE` and `PRIMARY KEY` |
+| Tables | Schemas, views, sequences, `SERIAL`, identity and stored generated columns, `ALTER TABLE`, `ALTER INDEX ... RENAME TO`, `CHECK`, foreign keys (also between schemas, and with `SET NULL (column)`), `UNIQUE NULLS NOT DISTINCT`, deferrable `UNIQUE` and `PRIMARY KEY` |
 | Indexes | `btree`, `gin`, `rum`, `hnsw`, `bm25`, `brin` and in part `gist`. Unique, partial, on expressions and with `INCLUDE` |
 | Queries | Joins, `LATERAL`, CTEs (also recursive), subqueries, window functions, `DISTINCT ON`, `ON CONFLICT`, `RETURNING`, `ILIKE`, regular expressions, `EXPLAIN` |
 | Code | [Functions](#functions) and procedures in SQL and PL/pgSQL, and [triggers](#triggers) |
