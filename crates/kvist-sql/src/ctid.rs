@@ -39,6 +39,17 @@ pub(crate) fn query_uses_ctid(query: &Query) -> CtidUse {
     f.found
 }
 
+/// Schema and name of the tables and views that a query reads as they are now, so not those with
+/// `AS OF`. The names of its `WITH` queries are not included.
+pub(crate) fn relations_in(query: &Query) -> Vec<(Option<String>, String)> {
+    let mut f = Finder {
+        relations: Some(Vec::new()),
+        ..Finder::default()
+    };
+    f.query(query);
+    f.relations.unwrap_or_default()
+}
+
 fn is_ctid(name: &str) -> bool {
     name.eq_ignore_ascii_case("ctid")
 }
@@ -53,6 +64,8 @@ struct Finder<'a> {
     named: Vec<(&'a str, bool)>,
     /// A plain `ctid` is such a column of a subquery in `FROM`, not the system column.
     shadowed: bool,
+    /// What `relations_in` looks for.
+    relations: Option<Vec<(Option<String>, String)>>,
 }
 
 impl<'a> Finder<'a> {
@@ -304,11 +317,19 @@ impl<'a> Finder<'a> {
     fn table(&mut self, t: &'a TableFactor) {
         match t {
             TableFactor::Table {
-                schema: _,
-                name: _,
-                as_of: _,
+                schema,
+                name,
+                as_of,
                 alias: _,
-            } => {}
+            } => {
+                if let Some(relations) = &mut self.relations
+                    && as_of.is_none()
+                    && !(schema.is_none()
+                        && self.named.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)))
+                {
+                    relations.push((schema.clone(), name.clone()));
+                }
+            }
             TableFactor::Subquery {
                 query,
                 alias: _,

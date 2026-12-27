@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use super::columns::{is_always_generated, update_of_generated};
+use super::functions::stack_position;
 use super::select::Bindings;
 use super::*;
 use crate::builtins::is_builtin;
@@ -20,7 +21,9 @@ type Columns = Vec<(String, Option<DataType>)>;
 /// Names and types of the columns of a `FROM` item.
 pub(super) type Relation = (Vec<(Option<String>, String)>, Vec<DataType>);
 
-type ColumnsOfViews = HashMap<(Option<String>, String, usize), Vec<ColumnInfo>>;
+/// Lower-case schema and name of a view, and how many views it was found inside of.
+type ViewKey = (Option<String>, String, usize);
+type ColumnsOfViews = HashMap<ViewKey, Vec<ColumnInfo>>;
 
 fn column_names(names: &Bindings) -> Vec<String> {
     names.iter().map(|(_, name)| name.clone()).collect()
@@ -54,6 +57,8 @@ pub(super) struct Describer<'a> {
     /// Columns of the views seen so far, by name and `depth`. Without this, views that name each
     /// other several times would take exponential time.
     views: Rc<RefCell<ColumnsOfViews>>,
+    /// The same for `view_sources`.
+    sources_of_views: Rc<RefCell<HashMap<ViewKey, Sources>>>,
     /// Look for operators that do not fit their operands, too. Needs the types of all parameters.
     check_types: bool,
     /// Report a catalog column that does not exist, too.
@@ -172,6 +177,45 @@ fn select_columns(items: &[SelectItem], env: &TypeEnv<'_>) -> Columns {
     out
 }
 
+#[inline(never)]
+pub(super) fn view_too_deep(name: &str) -> SqlError {
+    SqlError::Pg {
+        code: "42P17",
+        message: format!("view \"{name}\" is recursive or nested too deeply"),
+    }
+}
+
+/// Lasts as long as the columns of a view are being looked up.
+pub(super) struct ViewVisit<'a> {
+    session: &'a Session,
+    key: Vec<u8>,
+}
+
+impl Drop for ViewVisit<'_> {
+    fn drop(&mut self) {
+        (self.session.visited_views.borrow_mut()).remove(&self.key);
+    }
+}
+
+impl Session {
+    /// Must be called before looking for the columns of a view in its query. `None` if that is
+    /// going on already, so the view reads itself, or if too many views are inside each other or
+    /// the stack is almost full.
+    /// `CREATE VIEW` rejects most of those, but older databases can have them.
+    #[inline(never)]
+    pub(super) fn visit_view(&self, view: &ViewSchema) -> Option<ViewVisit<'_>> {
+        let key = view_catalog_key_in_schema(&view.schema, &view.name);
+        let mut visited = self.visited_views.borrow_mut();
+        if self.check_stack().is_err() {
+            return None;
+        }
+        if self.view_depth.get() + visited.len() >= MAX_VIEW_DEPTH || !visited.insert(key.clone()) {
+            return None;
+        }
+        Some(ViewVisit { session: self, key })
+    }
+}
+
 impl<'a> Describer<'a> {
     pub(super) fn new(session: &'a Session, done: Option<&'a CteMap>) -> Self {
         Self {
@@ -185,6 +229,7 @@ impl<'a> Describer<'a> {
             problems: Rc::default(),
             read_ctes: Rc::default(),
             views: Rc::default(),
+            sources_of_views: Rc::default(),
             check_types: false,
             check_catalog: false,
             scopes: None,
@@ -209,6 +254,7 @@ impl<'a> Describer<'a> {
             problems: Rc::clone(&self.problems),
             read_ctes: Rc::clone(&self.read_ctes),
             views: Rc::clone(&self.views),
+            sources_of_views: Rc::clone(&self.sources_of_views),
             check_types: self.check_types,
             check_catalog: self.check_catalog,
             scopes: self.scopes.clone(),
@@ -533,11 +579,7 @@ impl<'a> Describer<'a> {
             // Running the query fails here too.
             return self.unsure();
         }
-        let view_key = (
-            schema.map(str::to_ascii_lowercase),
-            name.to_ascii_lowercase(),
-            self.depth,
-        );
+        let view_key = self.view_key(schema, name);
         if let Some(columns) = self.views.borrow().get(&view_key) {
             return columns.clone();
         }
@@ -552,7 +594,7 @@ impl<'a> Describer<'a> {
             };
             for s in &search_path {
                 if let Some(v) = load_view_in_schema(&view, s, name)? {
-                    return Ok((Vec::new(), Some(v.query)));
+                    return Ok((Vec::new(), Some(v)));
                 }
             }
             let table = resolve_table_in_search_path(&view, schema, name, &search_path)?;
@@ -568,17 +610,28 @@ impl<'a> Describer<'a> {
             Ok((columns, None))
         });
         match found {
-            Ok((_, Some(query))) => {
+            Ok((_, Some(view))) => {
+                let Some(_visit) = self.session.visit_view(&view) else {
+                    return self.unsure();
+                };
                 let mut inner = Self::new(self.session, None);
                 inner.depth = self.depth + 1;
                 inner.views = Rc::clone(&self.views);
-                let columns = known(inner.query(&query, None));
+                let columns = known(inner.query(&view.query, None));
                 self.views.borrow_mut().insert(view_key, columns.clone());
                 columns
             }
             Ok((columns, None)) => columns,
             Err(_) => self.unsure(),
         }
+    }
+
+    fn view_key(&self, schema: Option<&str>, name: &str) -> ViewKey {
+        (
+            schema.map(str::to_ascii_lowercase),
+            name.to_ascii_lowercase(),
+            self.depth,
+        )
     }
 
     /// For each output column of a query, the column of a table that it shows unchanged. Enums and the
@@ -674,16 +727,13 @@ impl<'a> Describer<'a> {
                             (c.name.clone(), Some(column))
                         })
                         .collect(),
-                    _ => match self.session.find_view(schema, name) {
-                        Ok(Some(view)) => {
-                            let types = self.nested().sources(&view.query);
-                            match types.is_empty() {
-                                true => self.unknown_sources(factor),
-                                false => types,
-                            }
+                    _ => {
+                        let columns = self.view_sources(schema, name);
+                        match columns.is_empty() {
+                            true => self.unknown_sources(factor),
+                            false => columns,
                         }
-                        _ => self.unknown_sources(factor),
-                    },
+                    }
                 };
                 (Some(alias.as_deref().unwrap_or(name)), columns)
             }
@@ -701,6 +751,28 @@ impl<'a> Describer<'a> {
             }
             _ => (None, self.unknown_sources(factor)),
         }
+    }
+
+    /// `sources` for a view, or nothing if there is no such view or it is not followed.
+    fn view_sources(&self, schema: Option<&str>, name: &str) -> Sources {
+        if self.depth >= MAX_VIEW_DEPTH {
+            return Vec::new();
+        }
+        let key = self.view_key(schema, name);
+        if let Some(sources) = self.sources_of_views.borrow().get(&key) {
+            return sources.clone();
+        }
+        let Ok(Some(view)) = self.session.find_view(schema, name) else {
+            return Vec::new();
+        };
+        let Some(_visit) = self.session.visit_view(&view) else {
+            return Vec::new();
+        };
+        let mut inner = self.nested();
+        inner.depth += 1;
+        let sources = inner.sources(&view.query);
+        (self.sources_of_views.borrow_mut()).insert(key, sources.clone());
+        sources
     }
 
     /// The names of columns that are not followed to a table.
@@ -1557,9 +1629,18 @@ pub(super) fn settle_types(columns: Columns, rows: &mut [Vec<Value>]) -> Vec<Col
 }
 
 impl Session {
+    /// Let `check_stack` count from here, unless a statement is running or this is about a view
+    /// inside of another one. The last statement may have run on another thread.
+    fn start_stack(&self) {
+        if !self.in_statement && self.visited_views.borrow().is_empty() {
+            self.stack_start.set(stack_position());
+        }
+    }
+
     /// The columns that a statement returns, without running it. `params` has the types of its
     /// parameters.
     pub fn describe(&self, stmt: &Statement, params: &[Option<DataType>]) -> Vec<ColumnInfo> {
+        self.start_stack();
         let params = RefCell::new(params.to_vec());
         let mut describer = Describer::new(self, None);
         describer.params = &params;
@@ -1574,6 +1655,7 @@ impl Session {
         stmt: &Statement,
         known: &[Option<DataType>],
     ) -> SqlResult<Vec<Option<DataType>>> {
+        self.start_stack();
         let params = RefCell::new(known.to_vec());
         self.on_own_branch(self.visit_statement(stmt, &params, false))?;
         Ok(params.into_inner())

@@ -291,19 +291,21 @@ fn on_a_small_stack(f: impl FnOnce() + Send + 'static) {
 #[test]
 fn recursive_views_in_subqueries_are_rejected() {
     on_a_small_stack(|| {
-        let mut s = sess(&store());
+        let st = store();
+        let mut s = sess(&st);
         run(
             &mut s,
-            "CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1);
-             CREATE VIEW v AS SELECT id FROM t;
-             CREATE OR REPLACE VIEW v AS SELECT id FROM v;
-             CREATE VIEW a AS SELECT id FROM t;
-             CREATE VIEW b AS SELECT id FROM a;
-             CREATE OR REPLACE VIEW a AS SELECT id FROM b;
-             CREATE VIEW w AS SELECT id FROM t;
-             CREATE OR REPLACE VIEW w AS SELECT x.id FROM w x, w y, w z;
-             CREATE VIEW e AS SELECT id FROM t;
-             CREATE OR REPLACE VIEW e AS SELECT id FROM t WHERE EXISTS (SELECT 1 FROM e);",
+            "CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)",
+        );
+        store_views(
+            &st,
+            &[
+                ("v", "SELECT id FROM v"),
+                ("a", "SELECT id FROM b"),
+                ("b", "SELECT id FROM a"),
+                ("w", "SELECT x.id FROM w x, w y, w z"),
+                ("e", "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM e)"),
+            ],
         );
         for view in ["v", "a", "b", "w", "e"] {
             for sql in [

@@ -9,6 +9,7 @@ use super::columns::enum_name;
 use super::describe::TableExpr;
 use super::enums::{rename_text, row_exprs};
 use crate::composite::CompositeSchema;
+use crate::ctid::relations_in;
 use crate::eval::pg_quote_ident;
 use crate::extensions::list_extensions;
 use crate::foreign_keys::{has_unique_key, referenced_columns, resolve_new_key};
@@ -1890,6 +1891,7 @@ impl Session {
             return Err(SqlError::duplicate_table(name));
         }
         self.check_query(query)?;
+        self.check_view_cycle(&schema, name, query)?;
         let mut wb = WriteBatch::new(&self.branch).with_message(format!("CREATE VIEW {name}"));
         let view = ViewSchema {
             schema: schema.clone(),
@@ -1900,6 +1902,47 @@ impl Session {
         wb.put(view_catalog_key_in_schema(&schema, name), to_json(&view)?);
         self.commit_or_stage(wb, effects)?;
         Ok(QueryResult::empty("CREATE VIEW"))
+    }
+
+    /// Fails if a new view would read itself, maybe through other views. PostgreSQL does so when
+    /// the view is used, with the same error.
+    fn check_view_cycle(&self, schema: &str, name: &str, query: &Query) -> SqlResult<()> {
+        let new = view_catalog_key_in_schema(schema, name);
+        let mut seen = HashSet::new();
+        let mut names = relations_in(query);
+        while let Some((s, n)) = names.pop() {
+            self.interrupt.check()?;
+            let s = s.as_deref();
+            if self.resolve_table_cached(s, &n)?.is_some() || self.catalog_columns(s, &n)?.is_some()
+            {
+                continue;
+            }
+            let is_new = match self.find_view(s, &n)? {
+                Some(view) => {
+                    let key = view_catalog_key_in_schema(&view.schema, &view.name);
+                    let is_new = key == new;
+                    if !is_new && seen.insert(key) {
+                        names.extend(relations_in(&view.query));
+                    }
+                    is_new
+                }
+                None if self.lookup_sequence(s, &n)?.is_some() => false,
+                // Another view can still have the name of one that was dropped.
+                None => {
+                    let schemas = self.schemas_of(s);
+                    (schemas.iter()).any(|s| view_catalog_key_in_schema(s, &n) == new)
+                }
+            };
+            if is_new {
+                return Err(SqlError::Pg {
+                    code: "42P17",
+                    message: format!(
+                        "infinite recursion detected in rules for relation \"{name}\""
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn exec_drop_view(

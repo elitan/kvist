@@ -460,11 +460,22 @@ mod tests {
         s.execute_sql(
             "CREATE TYPE mood AS ENUM ('sad', 'ok');
              CREATE TABLE t (id INT PRIMARY KEY, m mood);
-             CREATE VIEW w AS SELECT id, m FROM t;
-             CREATE OR REPLACE VIEW w AS SELECT x.id, x.m FROM w x, w y, w z;
              CREATE VIEW v0 AS SELECT id, m FROM t;",
         )
         .unwrap();
+        // One that reads itself, which only older versions let be made.
+        let w = parse_one("SELECT x.id, x.m FROM w x, w y, w z").unwrap();
+        let Statement::Query(query) = w else {
+            panic!("not a query");
+        };
+        let w = ViewSchema {
+            schema: "public".into(),
+            name: "w".into(),
+            query,
+            triggers: Vec::new(),
+        };
+        let key = view_catalog_key_in_schema("public", "w");
+        s.store.put("main", key, to_json(&w).unwrap()).unwrap();
         for i in 1..=15 {
             let of = i - 1;
             let sql =
@@ -489,6 +500,7 @@ mod tests {
                 assert!((1..=200).contains(&n), "{what} of {view}: {n} views loaded");
             };
             loads("columns", &mut || drop(s.describe(&stmt, &[])));
+            loads("sources", &mut || drop(s.view_columns(query)));
             loads("names", &mut || drop(s.query_needs(query, &ctes)));
             loads("check", &mut || drop(s.check_statement(&stmt)));
             loads("enums", &mut || drop(s.with_enum_order(sel, &[], &ctes)));
