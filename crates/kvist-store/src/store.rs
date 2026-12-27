@@ -18,7 +18,7 @@ use crate::btree::{
     btree_rough_range_size, btree_three_way_merge, btree_verify, collect_reachable_pages,
     read_meta_blob,
 };
-use crate::cache::{FxHashMap, PageCache};
+use crate::cache::{CacheBudget, FxHashMap, PageCache};
 use crate::dag::{
     BranchInfo, CatalogVersion, CommitId, CommitNode, DagState, MergeStrategy, SnapshotInfo,
 };
@@ -36,7 +36,9 @@ use crate::writeback::Writeback;
 
 #[derive(Debug, Clone)]
 pub struct StoreConfig {
-    pub cache_pages: usize,
+    /// Size of the page cache. `None` shares one cache size with all other such stores of the
+    /// process: `KVIST_CACHE_MB`, or 256 MB.
+    pub cache_pages: Option<usize>,
     pub sync_wal_on_commit: bool,
     pub auto_checkpoint_wal_bytes: u64,
     /// How far back time travel reaches after a [`KvistStore::vacuum`]. `None` keeps everything.
@@ -47,7 +49,7 @@ pub struct StoreConfig {
 impl Default for StoreConfig {
     fn default() -> Self {
         Self {
-            cache_pages: 65_536, // 256 MB default page cache
+            cache_pages: None,
             sync_wal_on_commit: true,
             auto_checkpoint_wal_bytes: 128 * 1024 * 1024, // 128 MB WAL auto-checkpoint
             history_retention: None,
@@ -92,6 +94,10 @@ pub struct PageAudit {
     /// Neither used nor free. The next vacuum frees these as well, but there should not be any.
     pub leaked: Vec<PageId>,
 }
+
+/// Writers wait while a store has more changed pages in memory than this (256 MB). A larger cache
+/// does not raise it: dirty pages can't be dropped, and the next sync has to write all of them.
+const MAX_DIRTY_PAGES: usize = 65_536;
 
 fn retention_ms(keep: Option<Duration>) -> u64 {
     keep.map_or(u64::MAX, |d| {
@@ -159,7 +165,7 @@ fn check_live_pages(io: &dyn StorageIo, superblock: &Superblock) -> Result<()> {
         return Ok(());
     }
     // Not the cache of the store: it may have a good copy of a page that is damaged on disk.
-    let cache = PageCache::new(0);
+    let cache = PageCache::new(CacheBudget::new(0));
     let mut seen = HashSet::new();
     let (meta, len) = (superblock.dag_meta_page, superblock.dag_meta_len as usize);
     let dag = DagState::decode(&read_meta_blob(io, &cache, meta, len)?)?;
@@ -1914,7 +1920,9 @@ impl KvistStore {
         dir_lock: Option<Arc<DirLock>>,
         read_only: bool,
     ) -> Result<Self> {
-        let cache = Arc::new(PageCache::new(config.cache_pages));
+        let budget = (config.cache_pages).map_or_else(CacheBudget::shared, CacheBudget::new);
+        let cache_pages = config.cache_pages.unwrap_or(budget.limit());
+        let cache = Arc::new(PageCache::new(budget));
         let data_pages = data_io.len()? / PAGE_SIZE as u64;
         let found = Superblock::load_latest(&*data_io)?;
         // The first checkpoint of a new database writes less than this, and there is no log yet.
@@ -1971,8 +1979,11 @@ impl KvistStore {
             .and_then(|b| dag.commits.get(&b.head.0))
             .map(|c| c.root_page)
             .unwrap_or(0);
-        let writeback =
-            Writeback::new(Arc::clone(&cache), Arc::clone(&data_io), config.cache_pages);
+        let writeback = Writeback::new(
+            Arc::clone(&cache),
+            Arc::clone(&data_io),
+            cache_pages.min(MAX_DIRTY_PAGES),
+        );
         let shared = Arc::new(StoreShared {
             flusher,
             writeback,

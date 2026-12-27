@@ -430,7 +430,7 @@ fn a_crash_at_any_moment_loses_nothing_durable() {
         let mut rng = StdRng::seed_from_u64(seed);
         let sync = rng.random_bool(0.85);
         let machine = Machine::new(StoreConfig {
-            cache_pages: [16, 64, 4096][rng.random_range(0..3)],
+            cache_pages: Some([16, 64, 4096][rng.random_range(0..3)]),
             sync_wal_on_commit: sync,
             auto_checkpoint_wal_bytes: [4 * 1024, 64 * 1024, 0][rng.random_range(0..3)],
             history_retention: [None, Some(Duration::from_secs(1))][rng.random_range(0..2)],
@@ -550,7 +550,7 @@ fn concurrent_writers_survive_power_cuts() {
     for seed in seeds(12) {
         let mut rng = StdRng::seed_from_u64(seed);
         let machine = Machine::new(StoreConfig {
-            cache_pages: 32,
+            cache_pages: Some(32),
             auto_checkpoint_wal_bytes: [8 * 1024, 100 * 1024][rng.random_range(0..2)],
             history_retention: Some(Duration::ZERO),
             ..StoreConfig::default()

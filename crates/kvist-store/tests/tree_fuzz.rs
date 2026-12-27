@@ -41,7 +41,7 @@ impl Disks {
     fn open(&self) -> KvistStore {
         let config = StoreConfig {
             // Small enough to read pages back from the disk.
-            cache_pages: 512,
+            cache_pages: Some(512),
             sync_wal_on_commit: false,
             auto_checkpoint_wal_bytes: 512 * 1024,
             history_retention: Some(Duration::ZERO),

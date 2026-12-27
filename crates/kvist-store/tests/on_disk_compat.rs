@@ -54,7 +54,7 @@ impl Disk {
 
     fn open(&self) -> Result<KvistStore> {
         let config = StoreConfig {
-            cache_pages: 512,
+            cache_pages: Some(512),
             ..StoreConfig::default()
         };
         self.clock.advance(10);

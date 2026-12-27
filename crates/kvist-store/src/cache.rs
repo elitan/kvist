@@ -1,17 +1,25 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::error::Result;
 use crate::io::StorageIo;
+use crate::memory;
 use crate::page::{Hash128, PAGE_SIZE, Page, PageId, PageKind};
 
 const NUM_SHARDS: usize = 64;
 const TLS_SLOTS: usize = 64;
+
+/// The smallest cache that works well: a few pages for each shard.
+const MIN_PAGES: usize = 8 * NUM_SHARDS;
+
+/// 256 MB and 1 GB.
+const MIN_DEFAULT_PAGES: usize = 65_536;
+const MAX_DEFAULT_PAGES: usize = 262_144;
 
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -138,53 +146,34 @@ struct PaddedCounter(AtomicU64);
 #[repr(align(64))]
 struct PaddedShard(RwLock<CacheShard>);
 
+#[derive(Default)]
 struct CacheShard {
-    capacity: usize,
-    clean_count: usize,
     pages: FxHashMap<PageId, CachedPage>,
+    /// Every page that is not dirty is in here at least once.
     evict_queue: VecDeque<PageId>,
 }
 
 impl CacheShard {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(8),
-            clean_count: 0,
-            pages: HashMap::with_hasher(FxBuildHasher),
-            evict_queue: VecDeque::new(),
-        }
-    }
-
-    /// O(1)-amortized eviction: only tracks clean pages in `evict_queue` and returns immediately
-    /// when `clean_count == 0` (eliminating quadratic scans over dirty CoW pages!).
-    #[inline]
-    fn maybe_evict(&mut self) {
-        if self.clean_count == 0 || self.pages.len() < self.capacity {
-            return;
-        }
-        while self.pages.len() >= self.capacity && self.clean_count > 0 {
-            let Some(pid) = self.evict_queue.pop_front() else {
-                self.clean_count = 0;
-                break;
-            };
-            let Some(entry) = self.pages.get(&pid) else {
-                continue;
-            };
-            if entry.dirty {
-                continue;
+    /// Drop up to `max` pages, the oldest first. Dirty pages have to stay.
+    fn evict(&mut self, max: usize) -> usize {
+        let mut evicted = 0;
+        while evicted < max
+            && let Some(pid) = self.evict_queue.pop_front()
+        {
+            if self.pages.get(&pid).is_some_and(|e| !e.dirty) {
+                self.pages.remove(&pid);
+                evicted += 1;
             }
-            self.pages.remove(&pid);
-            self.clean_count -= 1;
         }
+        evicted
     }
 
     /// Call this after the page became clean.
     fn queue_for_eviction(&mut self, pid: PageId) {
-        self.clean_count += 1;
         self.evict_queue.push_back(pid);
         // Pages that were removed or changed leave their entry behind, and nothing takes it out
-        // while the shard has room.
-        if self.evict_queue.len() > 2 * self.pages.len().max(self.capacity) {
+        // while there is room.
+        if self.evict_queue.len() > 2 * self.pages.len().max(64) {
             let (pages, mut seen) = (&self.pages, FxHashSet::default());
             self.evict_queue
                 .retain(|pid| pages.get(pid).is_some_and(|e| !e.dirty) && seen.insert(*pid));
@@ -192,23 +181,141 @@ impl CacheShard {
     }
 }
 
+/// How many pages one or more caches may hold together.
+///
+/// If there are too many, the cache with the most pages gives some up. So a store that is not used
+/// much keeps its few pages, and one that is used a lot can take what the others do not need.
+pub struct CacheBudget {
+    limit: usize,
+    used: AtomicUsize,
+    caches: Mutex<Vec<Member>>,
+}
+
+/// A cache of a [`CacheBudget`].
+struct Member {
+    shards: Arc<[PaddedShard]>,
+    clean: Arc<AtomicUsize>,
+    /// Where to go on with dropping pages.
+    next_shard: usize,
+}
+
+impl CacheBudget {
+    pub fn new(pages: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit: pages.max(MIN_PAGES),
+            used: AtomicUsize::new(0),
+            caches: Mutex::default(),
+        })
+    }
+
+    /// The one of all stores in this process that have no cache size of their own.
+    pub fn shared() -> Arc<Self> {
+        static SHARED: OnceLock<Arc<CacheBudget>> = OnceLock::new();
+        Arc::clone(SHARED.get_or_init(|| Self::new(default_pages())))
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Call this after adding pages, without holding the lock of a shard for writing.
+    #[inline]
+    fn make_room(&self) {
+        if self.used.load(Ordering::Relaxed) > self.limit {
+            self.evict();
+        }
+    }
+
+    #[cold]
+    fn evict(&self) {
+        let used = || self.used.load(Ordering::Relaxed);
+        // One thread is enough, unless it falls behind.
+        let mut caches = if used() > self.limit + self.limit / 16 {
+            self.caches.lock()
+        } else if let Some(caches) = self.caches.try_lock() {
+            caches
+        } else {
+            return;
+        };
+        // A few more than needed, so that not every new page has to do this.
+        let target = self.limit - (self.limit / 64).min(256);
+        while used() > target {
+            let clean = |c: &Member| c.clean.load(Ordering::Relaxed);
+            let Some(largest) = caches.iter_mut().max_by_key(|c| clean(c)) else {
+                return;
+            };
+            let per_shard = used().saturating_sub(target).div_ceil(NUM_SHARDS);
+            let mut evicted = 0;
+            for _ in 0..NUM_SHARDS {
+                largest.next_shard = (largest.next_shard + 1) % NUM_SHARDS;
+                // Never wait here: this thread may be reading a page of that shard.
+                if let Some(mut shard) = largest.shards[largest.next_shard].0.try_write() {
+                    let n = shard.evict(per_shard);
+                    largest.clean.fetch_sub(n, Ordering::Relaxed);
+                    self.used.fetch_sub(n, Ordering::Relaxed);
+                    evicted += n;
+                }
+                if used() <= target {
+                    return;
+                }
+            }
+            // All of them are dirty.
+            if evicted == 0 {
+                return;
+            }
+        }
+    }
+}
+
+/// `KVIST_CACHE_MB`, or a part of the memory.
+fn default_pages() -> usize {
+    match std::env::var("KVIST_CACHE_MB") {
+        Ok(text) if !text.trim().is_empty() => match pages_for_mb(&text) {
+            Some(pages) => return pages,
+            None => eprintln!("kvist: ignoring KVIST_CACHE_MB={text:?}, it needs a number of MB"),
+        },
+        _ => {}
+    }
+    pages_for_memory(memory::total())
+}
+
+fn pages_for_mb(text: &str) -> Option<usize> {
+    let mb = text.trim().parse::<usize>().ok().filter(|mb| *mb > 0)?;
+    mb.checked_mul((1 << 20) / PAGE_SIZE)
+}
+
+/// A quarter of the memory, within bounds. Machines with 1 GB or less get what they always had.
+fn pages_for_memory(bytes: Option<u64>) -> usize {
+    let quarter = bytes.unwrap_or(0) / 4 / PAGE_SIZE as u64;
+    (usize::try_from(quarter).unwrap_or(usize::MAX)).clamp(MIN_DEFAULT_PAGES, MAX_DEFAULT_PAGES)
+}
+
 /// 64-shard cache-line-padded concurrent page cache with FxHash and thread-local immutable
 /// internal-page caching (zero cross-core atomic RMWs on hot root & internal B+Tree pages!).
 pub struct PageCache {
     store_id: u64,
     gc_epoch: AtomicU64,
-    shards: Vec<PaddedShard>,
+    shards: Arc<[PaddedShard]>,
+    budget: Arc<CacheBudget>,
+    /// Pages that can be dropped.
+    clean: Arc<AtomicUsize>,
     shard_hits: Vec<PaddedCounter>,
     misses: AtomicU64,
     dirty: AtomicUsize,
 }
 
 impl PageCache {
-    pub fn new(capacity: usize) -> Self {
-        let per_shard = (capacity / NUM_SHARDS).max(8);
-        let shards = (0..NUM_SHARDS)
-            .map(|_| PaddedShard(RwLock::new(CacheShard::new(per_shard))))
+    /// A cache that may use all of `budget`, if no other cache does.
+    pub fn new(budget: Arc<CacheBudget>) -> Self {
+        let shards: Arc<[PaddedShard]> = (0..NUM_SHARDS)
+            .map(|_| PaddedShard(RwLock::default()))
             .collect();
+        let clean = Arc::new(AtomicUsize::new(0));
+        budget.caches.lock().push(Member {
+            shards: Arc::clone(&shards),
+            clean: Arc::clone(&clean),
+            next_shard: 0,
+        });
         let shard_hits = (0..NUM_SHARDS)
             .map(|_| PaddedCounter(AtomicU64::new(0)))
             .collect();
@@ -216,6 +323,8 @@ impl PageCache {
             store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
             gc_epoch: AtomicU64::new(1),
             shards,
+            budget,
+            clean,
             shard_hits,
             misses: AtomicU64::new(0),
             dirty: AtomicUsize::new(0),
@@ -337,7 +446,6 @@ impl PageCache {
         if let Some(existing) = shard.pages.get(&page_id) {
             return Ok(Arc::clone(&existing.page));
         }
-        shard.maybe_evict();
         shard.pages.insert(
             page_id,
             CachedPage {
@@ -346,6 +454,10 @@ impl PageCache {
             },
         );
         shard.queue_for_eviction(page_id);
+        self.clean.fetch_add(1, Ordering::Relaxed);
+        self.budget.used.fetch_add(1, Ordering::Relaxed);
+        drop(shard);
+        self.budget.make_room();
         Ok(page)
     }
 
@@ -397,11 +509,7 @@ impl PageCache {
         {
             let mut shard = shard_lock.write();
             if let Some(entry) = shard.pages.remove(&page_id) {
-                if entry.dirty {
-                    self.dirty.fetch_sub(1, Ordering::Relaxed);
-                } else {
-                    shard.clean_count = shard.clean_count.saturating_sub(1);
-                }
+                self.removed(&entry);
                 self.shard_hits[sidx].0.fetch_add(1, Ordering::Relaxed);
                 return match Arc::try_unwrap(entry.page) {
                     Ok(p) => Ok(p),
@@ -413,22 +521,33 @@ impl PageCache {
         Ok((*arc).clone())
     }
 
+    /// Call this before unlocking the shard.
+    #[inline]
+    fn removed(&self, entry: &CachedPage) {
+        let count = if entry.dirty {
+            &self.dirty
+        } else {
+            &*self.clean
+        };
+        count.fetch_sub(1, Ordering::Relaxed);
+        self.budget.used.fetch_sub(1, Ordering::Relaxed);
+    }
+
     #[inline]
     pub fn put_dirty(&self, page_id: PageId, page: Page) {
         let arc = Arc::new(page);
-        let mut shard_guard = self.shard(page_id).write();
-        let shard = &mut *shard_guard;
+        let mut shard = self.shard(page_id).write();
         if let Some(existing) = shard.pages.get_mut(&page_id) {
             if !existing.dirty {
-                shard.clean_count = shard.clean_count.saturating_sub(1);
+                self.clean.fetch_sub(1, Ordering::Relaxed);
                 self.dirty.fetch_add(1, Ordering::Relaxed);
             }
             existing.page = arc;
             existing.dirty = true;
             return;
         }
-        shard.maybe_evict();
         self.dirty.fetch_add(1, Ordering::Relaxed);
+        self.budget.used.fetch_add(1, Ordering::Relaxed);
         shard.pages.insert(
             page_id,
             CachedPage {
@@ -436,16 +555,14 @@ impl PageCache {
                 dirty: true,
             },
         );
+        drop(shard);
+        self.budget.make_room();
     }
 
     pub fn remove(&self, page_id: PageId) {
         let mut shard = self.shard(page_id).write();
-        match shard.pages.remove(&page_id) {
-            Some(entry) if entry.dirty => {
-                self.dirty.fetch_sub(1, Ordering::Relaxed);
-            }
-            Some(_) => shard.clean_count = shard.clean_count.saturating_sub(1),
-            None => {}
+        if let Some(entry) = shard.pages.remove(&page_id) {
+            self.removed(&entry);
         }
     }
 
@@ -460,7 +577,7 @@ impl PageCache {
     /// have any version of them.
     pub fn flush_dirty(&self, io: &dyn StorageIo) -> Result<usize> {
         let mut dirty: Vec<(PageId, Arc<Page>)> = Vec::new();
-        for s in &self.shards {
+        for s in self.shards.iter() {
             let shard = s.0.read();
             let pages = shard.pages.iter().filter(|(_, e)| e.dirty);
             dirty.extend(pages.map(|(&id, e)| (id, Arc::clone(&e.page))));
@@ -487,13 +604,21 @@ impl PageCache {
             {
                 entry.dirty = false;
                 self.dirty.fetch_sub(1, Ordering::Relaxed);
+                self.clean.fetch_add(1, Ordering::Relaxed);
                 shard.queue_for_eviction(*id);
             }
         }
-        for s in &self.shards {
-            s.0.write().maybe_evict();
-        }
+        self.budget.make_room();
         Ok(dirty.len())
+    }
+}
+
+impl Drop for PageCache {
+    fn drop(&mut self) {
+        let mut caches = self.budget.caches.lock();
+        caches.retain(|c| !Arc::ptr_eq(&c.shards, &self.shards));
+        let left: usize = self.shards.iter().map(|s| s.0.read().pages.len()).sum();
+        self.budget.used.fetch_sub(left, Ordering::Relaxed);
     }
 }
 
@@ -502,10 +627,152 @@ mod tests {
     use super::*;
     use crate::io::SimIo;
 
+    /// Counters and pages must agree, or the budget slowly gets too small or too large.
+    fn check_counts(budget: &CacheBudget, caches: &[&PageCache]) {
+        let mut used = 0;
+        for cache in caches {
+            let (mut clean, mut dirty) = (0, 0);
+            for shard in cache.shards.iter() {
+                let shard = shard.0.read();
+                for (pid, entry) in &shard.pages {
+                    if entry.dirty {
+                        dirty += 1;
+                    } else {
+                        clean += 1;
+                        assert!(shard.evict_queue.contains(pid), "page {pid} stays forever");
+                    }
+                }
+            }
+            assert_eq!(cache.clean.load(Ordering::Relaxed), clean);
+            assert_eq!(cache.dirty_count(), dirty);
+            used += clean + dirty;
+        }
+        assert_eq!(budget.used.load(Ordering::Relaxed), used);
+    }
+
+    fn disk(pages: u64) -> SimIo {
+        let (io, cache) = (SimIo::new(), PageCache::new(CacheBudget::new(0)));
+        for pid in 0..pages {
+            cache.put_dirty(pid, Page::new(PageKind::Overflow, 1));
+        }
+        for pid in 0..pages {
+            let mut page = cache.take_mut(&io, pid).unwrap();
+            page.set_payload_len(1);
+            cache.put_dirty(pid, page);
+        }
+        cache.flush_dirty(&io).unwrap();
+        io
+    }
+
+    /// The server has one store for each project.
+    #[test]
+    fn caches_share_their_budget() {
+        let (io, budget) = (disk(8_000), CacheBudget::new(4_000));
+        let cached = |c: &PageCache| c.stats().2;
+        let read = |c: &PageCache, pages: std::ops::Range<u64>| {
+            for pid in pages {
+                c.get(&io, pid).unwrap();
+            }
+        };
+        let (small, a, b) = (
+            PageCache::new(budget.clone()),
+            PageCache::new(budget.clone()),
+            PageCache::new(budget.clone()),
+        );
+        read(&small, 0..200);
+        // One cache may take everything that is left.
+        read(&a, 0..8_000);
+        assert!((3_600..=3_800).contains(&cached(&a)), "{}", cached(&a));
+        // Another one that needs as much gets half.
+        for _ in 0..2 {
+            read(&b, 0..8_000);
+        }
+        assert!((1_700..=2_100).contains(&cached(&a)), "{}", cached(&a));
+        assert!((1_700..=2_100).contains(&cached(&b)), "{}", cached(&b));
+        assert_eq!(cached(&small), 200, "the smallest one gave up pages");
+        check_counts(&budget, &[&small, &a, &b]);
+
+        // Pages of a store that is closed are free again.
+        drop(b);
+        read(&a, 0..8_000);
+        assert!((3_600..=3_800).contains(&cached(&a)), "{}", cached(&a));
+        drop(a);
+        check_counts(&budget, &[&small]);
+        assert_eq!(budget.caches.lock().len(), 1);
+    }
+
+    #[test]
+    fn counts_stay_right_with_many_threads() {
+        let (io, budget) = (disk(4_000), CacheBudget::new(600));
+        let caches = [
+            PageCache::new(budget.clone()),
+            PageCache::new(budget.clone()),
+        ];
+        std::thread::scope(|scope| {
+            for t in 0..4u64 {
+                let (io, budget, caches) = (&io, &budget, &caches);
+                scope.spawn(move || {
+                    let mut x = t + 1;
+                    for i in 0..20_000 {
+                        x = crate::page::mix64(x);
+                        let cache = &caches[(x >> 60) as usize % 2];
+                        // Pages that this thread changes are its own.
+                        let own = t * 1_000 + (x >> 20) % 1_000;
+                        match x % 16 {
+                            0 => cache.remove(own),
+                            1..=3 => {
+                                let page = cache.take_mut(io, own).unwrap();
+                                cache.put_dirty(own, page);
+                            }
+                            _ => drop(cache.get(io, x % 4_000).unwrap()),
+                        }
+                        // Only one thread at a time may write the pages of a cache.
+                        if t < 2 && i % 500 == 0 {
+                            caches[t as usize].flush_dirty(io).unwrap();
+                        }
+                        // 4 threads can be past the check at the same time.
+                        let used = budget.used.load(Ordering::Relaxed);
+                        let dirty = caches.iter().map(PageCache::dirty_count).sum::<usize>();
+                        assert!(used <= 700 + dirty, "{used} pages, {dirty} dirty");
+                    }
+                });
+            }
+        });
+        check_counts(&budget, &[&caches[0], &caches[1]]);
+        for cache in &caches {
+            cache.flush_dirty(&io).unwrap();
+        }
+        check_counts(&budget, &[&caches[0], &caches[1]]);
+        assert!(budget.used.load(Ordering::Relaxed) <= 600);
+    }
+
+    #[test]
+    fn the_default_follows_the_memory() {
+        const GB: u64 = 1 << 30;
+        let mb = |bytes| pages_for_memory(bytes) * PAGE_SIZE / (1 << 20);
+        assert_eq!(mb(None), 256);
+        assert_eq!(mb(Some(GB / 2)), 256);
+        assert_eq!(mb(Some(GB)), 256);
+        assert_eq!(mb(Some(2 * GB)), 512);
+        assert_eq!(mb(Some(4 * GB)), 1_024);
+        assert_eq!(mb(Some(256 * GB)), 1_024);
+        assert_eq!(pages_for_mb(" 64 "), Some(16_384));
+        for bad in [
+            "",
+            "0",
+            "-1",
+            "1GB",
+            "99999999999999999999",
+            "9999999999999999999",
+        ] {
+            assert_eq!(pages_for_mb(bad), None, "{bad}");
+        }
+    }
+
     /// A small database that is vacuumed all the time never evicts anything.
     #[test]
     fn the_eviction_queue_does_not_grow_forever() {
-        let (cache, io) = (PageCache::new(6_400), SimIo::new());
+        let (cache, io) = (PageCache::new(CacheBudget::new(6_400)), SimIo::new());
         for _ in 0..20 {
             for pid in 3..1_003 {
                 cache.remove(pid);
@@ -518,11 +785,10 @@ mod tests {
         assert!(queued <= 2 * 6_400, "{queued} entries for 1,000 pages");
 
         // Nothing that can be evicted was forgotten.
-        for shard in &cache.shards {
+        for shard in cache.shards.iter() {
             let mut shard = shard.0.write();
-            shard.capacity = 1;
-            shard.maybe_evict();
-            assert!(shard.pages.is_empty() && shard.clean_count == 0);
+            shard.evict(usize::MAX);
+            assert!(shard.pages.is_empty());
         }
     }
 }

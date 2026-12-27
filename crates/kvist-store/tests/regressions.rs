@@ -576,7 +576,7 @@ fn changed_pages_are_written_before_the_checkpoint() {
     let (wal, clock) = (Arc::new(SimIo::new()), Arc::new(SimClock::new(1_000)));
     let open = || {
         let config = StoreConfig {
-            cache_pages: 256,
+            cache_pages: Some(256),
             ..StoreConfig::default()
         };
         KvistStore::open_with_io(data.clone(), wal.clone(), clock.clone(), config).unwrap()
@@ -629,7 +629,7 @@ fn changed_pages_are_written_before_the_checkpoint() {
 #[test]
 fn vacuum_runs_alongside_readers_and_writers() {
     let config = StoreConfig {
-        cache_pages: 64,
+        cache_pages: Some(64),
         sync_wal_on_commit: false,
         history_retention: Some(Duration::ZERO),
         ..StoreConfig::default()
