@@ -73,7 +73,10 @@ fn lookup_keys(schema: &TableSchema) -> impl Iterator<Item = (Option<&IndexSchem
         let plain = i.where_clause.is_none() && i.expressions.is_empty();
         plain && i.method == IndexMethod::BTree
     });
-    let keys = [(None, &schema.primary_key)].into_iter();
+    let keys = schema
+        .has_pk_row_key()
+        .then_some((None, &schema.primary_key))
+        .into_iter();
     keys.chain(indexes.map(|i| (Some(i), &i.columns)))
 }
 

@@ -14,9 +14,9 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     current_user currval date_part date_trunc dense_rank extract first_value floor format
     format_type fts_match gen_random_uuid gen_uuid_v7 generate_series generate_subscripts greatest
     has_database_privilege has_function_privilege has_schema_privilege has_sequence_privilege
-    has_table_privilege int2shl int2shr int4shl int4shr int8shl int8shr json_array_length json_build_array json_build_object json_extract_path
-    json_extract_path_text json_strip_nulls json_typeof jsonb_array_length jsonb_build_array
-    jsonb_build_object jsonb_extract_path jsonb_extract_path_text jsonb_set jsonb_strip_nulls
+    has_table_privilege int2shl int2shr int4shl int4shr int8shl int8shr json_array_elements json_array_elements_text json_array_length json_build_array json_build_object json_each json_each_text json_extract_path
+    json_extract_path_text json_object_keys json_strip_nulls json_typeof jsonb_array_elements jsonb_array_elements_text jsonb_array_length jsonb_build_array
+    jsonb_build_object jsonb_each jsonb_each_text jsonb_extract_path jsonb_extract_path_text jsonb_object_keys jsonb_set jsonb_strip_nulls
     jsonb_typeof kvist_branch kvist_current_commit kvist_last_commit kvist_register_read_set
     kvist_unregister_read_set kvist_unregister_read_sets_by_prefix lag last_value lastval lead least
     left length lower ltrim md5 nextval now nth_value ntile nullif num_nonnulls num_nulls
@@ -30,9 +30,9 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     pg_partition_ancestors pg_partition_tree pg_postmaster_start_time pg_relation_is_publishable pg_relation_size
     pg_sequence_last_value pg_size_pretty pg_table_is_visible pg_table_size pg_total_relation_size
     pg_trigger_depth pg_try_advisory_lock pg_try_advisory_xact_lock pg_type_is_visible pg_typeof position pow power
-    quote_ident quote_literal quote_nullable random rank regexp_replace replace right round row row_number
+    quote_ident quote_literal quote_nullable random rank regexp_match regexp_matches regexp_replace replace right round row row_number
     row_to_json rrf_score rtrim session_user set_config set_limit setval shobj_description split_part sqrt
-    statement_timestamp string_to_array strpos substr substring timezone to_json to_jsonb
+    statement_timestamp string_to_array string_to_table strpos substr substring timezone to_json to_jsonb
     transaction_timestamp trim trunc txid_current unnest upper uuid_generate_v4 uuidv7 version"
         .split_whitespace()
         .collect()

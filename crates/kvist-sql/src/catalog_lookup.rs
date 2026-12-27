@@ -74,6 +74,9 @@ impl CatalogLookup {
                     index_by_oid.entry(pk_index_oid(t.id)).or_insert((ti, None));
                 }
                 for (ii, idx) in t.indexes.iter().enumerate() {
+                    if t.pk_index_id == Some(idx.id) {
+                        continue;
+                    }
                     let oid = sec_index_oid(t.id, idx.id);
                     index_by_oid.entry(oid).or_insert((ti, Some(ii)));
                 }
@@ -129,6 +132,9 @@ impl CatalogLookup {
                     all.add(pk_index_oid(t.id), &t.schema, &name);
                 }
                 for i in &t.indexes {
+                    if t.pk_index_id == Some(i.id) {
+                        continue;
+                    }
                     all.add(sec_index_oid(t.id, i.id), &t.schema, &i.name);
                 }
             }

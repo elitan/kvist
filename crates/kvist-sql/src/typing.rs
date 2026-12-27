@@ -603,7 +603,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         "generate_series" => series_type(args),
         crate::parser::NAMED_ARG => args.get(1).cloned().flatten()?,
         crate::parser::VARIADIC_ARG => first?,
-        "jsonb_set" => T::Jsonb,
+        "jsonb_set" | "jsonb_array_elements" | "json_array_elements" => T::Jsonb,
         "timezone" => match args.get(1).cloned().flatten() {
             Some(T::Timestamptz | T::Date) => T::Timestamp,
             Some(T::Timestamp) => T::Timestamptz,
@@ -632,7 +632,9 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
                 (None, array) => array?,
             }
         }
-        "string_to_array" | "current_schemas" => T::Array(Box::new(T::Text)),
+        "string_to_array" | "current_schemas" | "regexp_match" | "regexp_matches" => {
+            T::Array(Box::new(T::Text))
+        }
         "string_agg"
         | "concat"
         | "acldefault"
@@ -656,6 +658,11 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "array_to_string"
         | "jsonb_typeof"
         | "json_typeof"
+        | "jsonb_array_elements_text"
+        | "json_array_elements_text"
+        | "jsonb_object_keys"
+        | "json_object_keys"
+        | "string_to_table"
         | "jsonb_extract_path_text"
         | "json_extract_path_text"
         | "version"
@@ -683,7 +690,9 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "pg_get_function_result"
         | "pg_get_triggerdef" => T::Text,
         "pg_trigger_depth" => T::Int4,
-        "__kvist_row" => T::Composite(RowType::RECORD),
+        "__kvist_row" | "jsonb_each" | "json_each" | "jsonb_each_text" | "json_each_text" => {
+            T::Composite(RowType::RECORD)
+        }
         _ => {
             return result_type(name)
                 .or_else(|| crate::extensions::result_type(name))

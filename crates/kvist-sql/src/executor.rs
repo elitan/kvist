@@ -77,6 +77,7 @@ mod savepoint_tests;
 mod select;
 mod sequences;
 mod settings;
+mod srf;
 mod subquery;
 mod table_locks;
 mod trigger_ddl;
@@ -108,6 +109,7 @@ pub(crate) use select::{
 };
 pub(crate) use sequences::for_each_sequence_name;
 use sequences::{UsedSequences, is_sequence_function, save_sequence, sequence_columns};
+pub(crate) use srf::{builtin_srf_columns, is_builtin_srf};
 use subquery::{IndexUse, OuterReads, Subquery};
 use triggers::{Event, assigned_columns, is_view};
 use writes::{DoUpdate, Upsert, Writes};
@@ -181,6 +183,22 @@ type OverlayMap = BTreeMap<Vec<u8>, OverlayValue>;
 pub(crate) type EncodedRange = (Option<Vec<u8>>, Option<Vec<u8>>);
 type ReadRangeList = Vec<EncodedRange>;
 
+/// A deferred unique or primary key check waiting for end-of-statement, `SET CONSTRAINTS`, or `COMMIT`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct DeferredUniqueCheck {
+    pub table_id: u32,
+    pub index_id: u32,
+    /// `PREFIX_IDX | table_id | index_id | sort_key(values)` (without db_prefix).
+    pub prefix: Vec<u8>,
+}
+
+/// Snapshot of transaction-local deferrable constraint state for statement retry rollback.
+struct ConstraintSnapshot {
+    all: Option<bool>,
+    modes: Vec<(u32, u32, bool)>,
+    deferred: Vec<DeferredUniqueCheck>,
+}
+
 /// Active MVCC explicit transaction state with read-your-own-writes overlay, savepoints,
 /// per-row locks for `READ COMMITTED` EvalPlanQual concurrency, and read-set / range-set
 /// tracking for full Serializable Snapshot Isolation (SSI) & Convex-style reactive queries!
@@ -223,6 +241,13 @@ struct TxState {
     full_table_scans: RefCell<Vec<String>>,
     /// `LISTEN`, `UNLISTEN` and `NOTIFY` take effect at `COMMIT`.
     channel_actions: Vec<ChannelAction>,
+    /// `SET CONSTRAINTS ALL { DEFERRED | IMMEDIATE }` override for this transaction.
+    constraints_all: Option<bool>,
+    /// Per-constraint `SET CONSTRAINTS name { DEFERRED | IMMEDIATE }` overrides as
+    /// `(table_id, index_id, deferred)` in chronological order.
+    constraint_modes: Vec<(u32, u32, bool)>,
+    /// Deferred unique/PK checks validated at `COMMIT` or `SET CONSTRAINTS ... IMMEDIATE`.
+    deferred_unique: Vec<DeferredUniqueCheck>,
     aborted: bool,
     /// Begun by `begin_implicit`, and no `BEGIN` has followed.
     implicit: bool,
@@ -254,6 +279,9 @@ struct Savepoint {
     track_reads: bool,
     read_only: bool,
     channel_actions: usize,
+    constraints_all: Option<bool>,
+    constraint_modes: Vec<(u32, u32, bool)>,
+    deferred_unique: Vec<DeferredUniqueCheck>,
 }
 
 /// How to get an `OverlayMap` back to what it was at a savepoint.
@@ -341,6 +369,9 @@ impl TxState {
             read_ranges: RefCell::default(),
             full_table_scans: RefCell::default(),
             channel_actions: Vec::new(),
+            constraints_all: None,
+            constraint_modes: Vec::new(),
+            deferred_unique: Vec::new(),
             aborted: false,
             implicit: false,
         }
@@ -1791,6 +1822,11 @@ impl Session {
         );
         self.start_interrupt()?;
         let staged = self.tx.as_ref().map_or(0, |tx| tx.staged.len());
+        let saved_constraints = self.tx.as_ref().map(|tx| ConstraintSnapshot {
+            all: tx.constraints_all,
+            modes: tx.constraint_modes.clone(),
+            deferred: tx.deferred_unique.clone(),
+        });
         let mut attempt = 0;
         self.read_all_columns.set(false);
         self.function_may_write.set(false);
@@ -1799,7 +1835,7 @@ impl Session {
         let res = loop {
             attempt += 1;
             if attempt > 1 {
-                self.undo_statement(staged);
+                self.undo_statement(staged, saved_constraints.as_ref());
                 self.forget_notices(notices);
             }
             self.function_budget.take();
@@ -1884,7 +1920,7 @@ impl Session {
 
     /// Take back what the running statement added to the open transaction, except for row locks.
     /// There were `staged` write sets before it.
-    fn undo_statement(&mut self, staged: usize) {
+    fn undo_statement(&mut self, staged: usize, saved_constraints: Option<&ConstraintSnapshot>) {
         self.undo_functions();
         let Some(tx) = &mut self.tx else { return };
         let done = self.statement.get_mut();
@@ -1898,6 +1934,11 @@ impl Session {
             tx.schema_deps.remove(&key);
         }
         tx.staged.truncate(staged);
+        if let Some(saved) = saved_constraints {
+            tx.constraints_all = saved.all;
+            tx.constraint_modes.clone_from(&saved.modes);
+            tx.deferred_unique.clone_from(&saved.deferred);
+        }
     }
 
     /// From now on, the running statement can be cancelled or time out.
@@ -2279,9 +2320,15 @@ impl Session {
                         let saved_ro = sp.read_only;
                         let saved_local_settings = sp.local_settings.clone();
                         let rollback_settings_len = sp.rollback_settings_len;
+                        let saved_constraints_all = sp.constraints_all;
+                        let saved_constraint_modes = sp.constraint_modes.clone();
+                        let saved_deferred_unique = sp.deferred_unique.clone();
                         tx.held_locks.release_since(locks);
                         store.advisory_unlock_xact(owner, &sp.advisory_locks);
                         tx.channel_actions.truncate(sp.channel_actions);
+                        tx.constraints_all = saved_constraints_all;
+                        tx.constraint_modes = saved_constraint_modes;
+                        tx.deferred_unique = saved_deferred_unique;
                         as_of_changed = tx.as_of_commit != saved_as_of;
                         tx.as_of_commit = saved_as_of;
                         tx.track_reads = saved_track;
@@ -2321,6 +2368,9 @@ impl Session {
                     track_reads: tx.track_reads,
                     read_only: tx.read_only,
                     channel_actions: tx.channel_actions.len(),
+                    constraints_all: tx.constraints_all,
+                    constraint_modes: tx.constraint_modes.clone(),
+                    deferred_unique: tx.deferred_unique.clone(),
                 });
                 Ok(QueryResult::empty("SAVEPOINT"))
             }
@@ -2403,6 +2453,14 @@ impl Session {
     ) -> SqlResult<Option<WalSyncFuture>> {
         if tx.overlay.is_empty() {
             return self.stage_sequences();
+        }
+        if !tx.deferred_unique.is_empty() {
+            let view = BaseView {
+                source: BaseSource::Tx(tx.view()),
+                prefix: &self.db_prefix,
+            };
+            self.validate_deferred_unique_on_view(&view, &tx.deferred_unique)?;
+            tx.deferred_unique.clear();
         }
         tx.savepoints = Vec::new();
         let mut locks = std::mem::take(&mut tx.held_locks);
@@ -2541,6 +2599,7 @@ impl Session {
         let is_write_stmt = match stmt {
             Statement::Query(q) => q.with.iter().any(|c| !matches!(c.body, CteBody::Query(_))),
             Statement::Set { .. }
+            | Statement::SetConstraints { .. }
             | Statement::Show { .. }
             | Statement::Listen { .. }
             | Statement::Unlisten { .. }
@@ -2566,6 +2625,7 @@ impl Session {
             tx.used |= !matches!(
                 stmt,
                 Statement::Set { .. }
+                    | Statement::SetConstraints { .. }
                     | Statement::Show { .. }
                     | Statement::ResetAll
                     | Statement::LockTables(_)
@@ -2586,6 +2646,9 @@ impl Session {
                 value,
                 is_local,
             } => self.exec_set(name, value, *is_local),
+            Statement::SetConstraints { names, deferred } => {
+                self.exec_set_constraints(names, *deferred)
+            }
             Statement::Show { name } => {
                 let lower = name.to_ascii_lowercase();
                 let val = if lower == "kvist.branch" || lower == "branch" {
@@ -3616,7 +3679,7 @@ impl Session {
 
         // Fast Bulk Insert Path: skip per-row OverlayView + step_wb for clean multi-row inserts!
         let fast_bulk = is_plain
-            && !schema.primary_key.is_empty()
+            && schema.has_pk_row_key()
             && input_rows.len() > 16
             && target_cols.len() == schema.columns.len()
             && target_cols.iter().enumerate().all(|(i, &c)| i == c)
@@ -3833,6 +3896,7 @@ impl Session {
         (params, ctes): (&[Value], &CteMap),
         tag: &str,
     ) -> SqlResult<QueryResult> {
+        self.settle_pending_unique(writes)?;
         // Functions in `RETURNING` see the rows, unlike the queries in there.
         if functions::any_user_call(returning) {
             self.flush(writes)?;
@@ -3845,6 +3909,251 @@ impl Session {
         }
         self.flush(writes)?;
         Ok(result)
+    }
+
+    /// Split a statement's deferrable unique/PK checks into immediate (checked now against the
+    /// post-statement view) and deferred (appended to `tx.deferred_unique` for `COMMIT`).
+    #[inline(never)]
+    fn settle_pending_unique(&mut self, writes: &mut Writes<'_>) -> SqlResult<()> {
+        let pending = std::mem::take(&mut writes.pending_unique);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let base = self.base_view()?;
+        let mut ov = OverlayView::new(&base);
+        ov.apply_batch(&writes.batch);
+        let tables = list_tables(&ov)?;
+        let by_id: HashMap<u32, &TableSchema> = tables.iter().map(|t| (t.id, t)).collect();
+        let mut immediate = Vec::new();
+        let mut deferred = Vec::new();
+        for check in pending {
+            let is_deferred = if self.tx.is_some()
+                && let Some(table) = by_id.get(&check.table_id)
+                && let Some(idx) = table.indexes.iter().find(|i| i.id == check.index_id)
+            {
+                self.is_constraint_deferred(
+                    table.id,
+                    idx.id,
+                    idx.deferrable,
+                    idx.initially_deferred,
+                )
+            } else {
+                false
+            };
+            if is_deferred {
+                deferred.push(check);
+            } else {
+                immediate.push(check);
+            }
+        }
+        if !immediate.is_empty() {
+            self.validate_deferred_unique_on_view(&ov, &immediate)?;
+        }
+        drop(ov);
+        drop(base);
+        if !deferred.is_empty()
+            && let Some(tx) = &mut self.tx
+        {
+            tx.deferred_unique.extend(deferred);
+        }
+        Ok(())
+    }
+
+    /// Whether a deferrable constraint is currently `DEFERRED` in the active transaction.
+    fn is_constraint_deferred(
+        &self,
+        table_id: u32,
+        index_id: u32,
+        deferrable: bool,
+        initially_deferred: bool,
+    ) -> bool {
+        if !deferrable {
+            return false;
+        }
+        let Some(tx) = &self.tx else {
+            return false;
+        };
+        for &(tid, iid, deferred) in tx.constraint_modes.iter().rev() {
+            if tid == table_id && iid == index_id {
+                return deferred;
+            }
+        }
+        tx.constraints_all.unwrap_or(initially_deferred)
+    }
+
+    /// Verify that no `(table_id, index_id, prefix)` in `checks` has more than one live row in `view`.
+    #[inline(never)]
+    fn validate_deferred_unique_on_view(
+        &self,
+        view: &dyn KvView,
+        checks: &[DeferredUniqueCheck],
+    ) -> SqlResult<()> {
+        if checks.is_empty() {
+            return Ok(());
+        }
+        let tables = list_tables(view)?;
+        let by_id: HashMap<u32, &TableSchema> = tables.iter().map(|t| (t.id, t)).collect();
+        let mut seen: HashSet<&DeferredUniqueCheck> = HashSet::with_capacity(checks.len());
+        for check in checks {
+            if !seen.insert(check) {
+                continue;
+            }
+            self.interrupt.tick()?;
+            let Some(table) = by_id.get(&check.table_id) else {
+                continue;
+            };
+            let Some(idx) = table.indexes.iter().find(|i| i.id == check.index_id) else {
+                continue;
+            };
+            let hits = view.kv_scan_prefix(&check.prefix)?;
+            let mut live_row: Option<Vec<u8>> = None;
+            let mut count = 0usize;
+            for (ik, _) in hits {
+                let hit_rk = index_entry_row_key(&ik, idx.key_len())?;
+                if let Some(raw) = view.kv_get(hit_rk)? {
+                    count += 1;
+                    if live_row.is_none() {
+                        live_row = Some(raw);
+                    }
+                    if count > 1 {
+                        break;
+                    }
+                }
+            }
+            if count > 1
+                && let Some(raw) = live_row
+            {
+                let row = table.decode_row(&raw)?;
+                let key = describe_index_key(self, table, idx, &row)?;
+                return Err(SqlError::duplicate_key(table, &idx.name, &key));
+            }
+        }
+        Ok(())
+    }
+
+    /// `SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }`
+    #[inline(never)]
+    fn exec_set_constraints(
+        &mut self,
+        names: &[(Option<String>, String)],
+        deferred: bool,
+    ) -> SqlResult<QueryResult> {
+        if self.tx.is_none() {
+            return Ok(QueryResult::empty("SET CONSTRAINTS"));
+        }
+        if names.is_empty() {
+            if let Some(tx) = &mut self.tx {
+                tx.constraints_all = Some(deferred);
+                tx.constraint_modes.clear();
+            }
+            if !deferred {
+                let to_check = self
+                    .tx
+                    .as_ref()
+                    .map(|tx| tx.deferred_unique.clone())
+                    .unwrap_or_default();
+                if !to_check.is_empty() {
+                    let base = self.base_view()?;
+                    self.validate_deferred_unique_on_view(&base, &to_check)?;
+                }
+                if let Some(tx) = &mut self.tx {
+                    tx.deferred_unique.clear();
+                }
+            }
+            return Ok(QueryResult::empty("SET CONSTRAINTS"));
+        }
+
+        let tables = self.with_view(|v| list_tables(v))?;
+        let search_path = self.search_path();
+        let mut target_indexes: HashSet<(u32, u32)> = HashSet::new();
+        for (opt_schema, cname) in names {
+            let mut found_any = false;
+            let mut found_deferrable = false;
+            for t in &tables {
+                let schema_ok = match opt_schema {
+                    Some(s) => t.schema.eq_ignore_ascii_case(s),
+                    None => search_path.iter().any(|s| t.schema.eq_ignore_ascii_case(s)),
+                };
+                if !schema_ok {
+                    continue;
+                }
+                if !t.primary_key.is_empty()
+                    && t.primary_key_constraint_name().eq_ignore_ascii_case(cname)
+                {
+                    found_any = true;
+                    if t.pk_deferrable {
+                        found_deferrable = true;
+                        if let Some(id) = t.pk_index_id {
+                            target_indexes.insert((t.id, id));
+                        }
+                    }
+                }
+                for ui in 0..t.unique_constraints.len() {
+                    let uname = t.unique_constraint_name(ui);
+                    if uname.eq_ignore_ascii_case(cname) {
+                        found_any = true;
+                        if let Some(idx) = t.indexes.iter().find(|i| {
+                            t.pk_index_id != Some(i.id)
+                                && i.unique
+                                && i.name.eq_ignore_ascii_case(&uname)
+                        }) && idx.deferrable
+                        {
+                            found_deferrable = true;
+                            target_indexes.insert((t.id, idx.id));
+                        }
+                    }
+                }
+                for fk in &t.foreign_keys {
+                    if fk.constraint_name(&t.name).eq_ignore_ascii_case(cname) {
+                        found_any = true;
+                    }
+                }
+                for ci in 0..t.check_constraints.len() {
+                    if t.check_constraint_name(ci).eq_ignore_ascii_case(cname) {
+                        found_any = true;
+                    }
+                }
+            }
+            if !found_any {
+                return Err(SqlError::Pg {
+                    code: "42704",
+                    message: format!("constraint \"{cname}\" does not exist"),
+                });
+            }
+            if deferred && !found_deferrable {
+                return Err(SqlError::Pg {
+                    code: "55000",
+                    message: format!("constraint \"{cname}\" is not deferrable"),
+                });
+            }
+        }
+        if let Some(tx) = &mut self.tx {
+            for &(tid, iid) in &target_indexes {
+                tx.constraint_modes.push((tid, iid, deferred));
+            }
+        }
+        if !deferred && !target_indexes.is_empty() {
+            let to_check: Vec<DeferredUniqueCheck> = self
+                .tx
+                .as_ref()
+                .map(|tx| {
+                    tx.deferred_unique
+                        .iter()
+                        .filter(|c| target_indexes.contains(&(c.table_id, c.index_id)))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !to_check.is_empty() {
+                let base = self.base_view()?;
+                self.validate_deferred_unique_on_view(&base, &to_check)?;
+            }
+            if let Some(tx) = &mut self.tx {
+                tx.deferred_unique
+                    .retain(|c| !target_indexes.contains(&(c.table_id, c.index_id)));
+            }
+        }
+        Ok(QueryResult::empty("SET CONSTRAINTS"))
     }
 
     /// Value of a column that is left out. Sequences are up to the caller.
@@ -3906,6 +4215,7 @@ impl Session {
         params: &[Value],
     ) -> SqlResult<Option<QueryResult>> {
         if !upd.from.is_empty()
+            || !schema.has_pk_row_key()
             || schema.primary_key.len() != 1
             || !schema.indexes.is_empty()
             || !schema.unique_constraints.is_empty()
@@ -4420,7 +4730,7 @@ impl Session {
             self.all_true(&conditions, &env, ctes)
         };
         let mut rows = Vec::new();
-        let has_rowid = schema.primary_key.is_empty();
+        let has_rowid = schema.has_implicit_rowid();
         for (i, (rk, mut row)) in candidates.into_iter().enumerate() {
             if with_ctid {
                 row.push(ctid(&rk, has_rowid, i));
@@ -4502,7 +4812,7 @@ impl Session {
         let Some(schema) = self.load_table_cached(tbl_name)? else {
             return Ok(None);
         };
-        if schema.primary_key.len() != 1 {
+        if !schema.has_pk_row_key() || schema.primary_key.len() != 1 {
             return Ok(None);
         }
         let pk_idx = schema.primary_key[0];
@@ -4891,7 +5201,7 @@ impl Session {
                 } => {
                     let table = (self.resolve_table_cached(schema.as_deref(), name)?)
                         .ok_or_else(|| unsupported("a view or system table"))?;
-                    let key: Vec<String> = if table.primary_key.is_empty() {
+                    let key: Vec<String> = if table.has_implicit_rowid() {
                         vec!["ctid".into()]
                     } else {
                         (table.primary_key.iter())
@@ -4933,8 +5243,7 @@ impl Session {
             }
         }
         let outer_needs_ctid = self.needs_ctid.get();
-        let needs_ctid =
-            outer_needs_ctid || tables.iter().any(|(_, t, _)| t.primary_key.is_empty());
+        let needs_ctid = outer_needs_ctid || tables.iter().any(|(_, t, _)| t.has_implicit_rowid());
         self.needs_ctid.set(needs_ctid);
         let res = self.exec_query_body(&inner, params, ctes);
         self.needs_ctid.set(outer_needs_ctid);
@@ -4959,7 +5268,7 @@ impl Session {
                 if vals.iter().any(Value::is_null) {
                     continue; // the empty side of an outer join
                 }
-                let key = if table.primary_key.is_empty() {
+                let key = if table.has_implicit_rowid() {
                     let rowid = rowid_of_ctid(&vals[0])
                         .ok_or_else(|| SqlError::internal("row without an id"))?;
                     encode_implicit_row_key(table.id, rowid)
@@ -6494,6 +6803,32 @@ impl Session {
             }
             TableFactor::Unnest {
                 exprs,
+                is_call: false,
+                without_unnest: true,
+                with_ordinality,
+                alias,
+                col_aliases,
+                ..
+            } if matches!(
+                exprs.as_slice(),
+                [Expr::Function { name, .. }] if srf::is_builtin_srf(name)
+            ) =>
+            {
+                let Some(Expr::Function { name, args, .. }) = exprs.first() else {
+                    return Err(SqlError::internal("expected a function call"));
+                };
+                self.scan_builtin_srf(
+                    name,
+                    args,
+                    alias,
+                    col_aliases,
+                    *with_ordinality,
+                    params,
+                    ctes,
+                )
+            }
+            TableFactor::Unnest {
+                exprs,
                 with_ordinality,
                 alias,
                 col_aliases,
@@ -6694,7 +7029,7 @@ impl Session {
     /// With a primary key, `ctid` is the position in a full scan. If the query uses it, the scan must
     /// return all rows in the order of their keys, or else the same row would have several.
     fn has_positional_ctid(&self, table: &TableSchema, name: &str) -> bool {
-        !table.primary_key.is_empty() && self.ctid_use.borrow().may_be_of(name)
+        table.has_pk_row_key() && self.ctid_use.borrow().may_be_of(name)
     }
 
     /// Returns the previous one.
@@ -6747,7 +7082,7 @@ impl Session {
         });
         let effective_where = bound_where.as_ref().or(where_clause);
         let mut columns = used.and_then(|u| u.columns_of(qual, tbl));
-        let has_rowid = tbl.primary_key.is_empty();
+        let has_rowid = tbl.has_implicit_rowid();
         let by_position = self.has_positional_ctid(tbl, qual);
         let filter = effective_where.filter(|_| used.is_some() && !by_position);
         if let Some(where_clause) = filter {
@@ -8679,6 +9014,9 @@ impl Session {
                     }),
                 }
             }
+            Expr::Function { name, args, .. } if srf::is_builtin_srf(name) => {
+                self.eval_builtin_srf(name, args, env, ctes)
+            }
             _ => Ok(unnest(self.eval_expr_full(call, env, ctes)?)),
         }
     }
@@ -9369,15 +9707,12 @@ impl Arbiter {
         let unique =
             || (schema.indexes.iter()).filter(|i| i.unique && i.method == IndexMethod::BTree);
         if let Some(name) = &oc.constraint_name {
-            let found = Self {
-                primary_key: !schema.primary_key.is_empty()
-                    && name.eq_ignore_ascii_case(&schema.primary_key_constraint_name()),
-                indexes: unique()
-                    .filter(|i| i.name.eq_ignore_ascii_case(name))
-                    .map(|i| i.id)
-                    .collect(),
-            };
-            if !found.primary_key && found.indexes.is_empty() {
+            let pk_matches = !schema.primary_key.is_empty()
+                && name.eq_ignore_ascii_case(&schema.primary_key_constraint_name());
+            let idx_matches: Vec<&IndexSchema> = unique()
+                .filter(|i| i.name.eq_ignore_ascii_case(name))
+                .collect();
+            if !pk_matches && idx_matches.is_empty() {
                 return Err(SqlError::Pg {
                     code: "42704",
                     message: format!(
@@ -9386,6 +9721,16 @@ impl Arbiter {
                     ),
                 });
             }
+            if (pk_matches && schema.pk_deferrable) || idx_matches.iter().any(|i| i.deferrable) {
+                return Err(SqlError::Pg {
+                    code: "55000",
+                    message: "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters".into(),
+                });
+            }
+            let found = Self {
+                primary_key: pk_matches,
+                indexes: idx_matches.into_iter().map(|i| i.id).collect(),
+            };
             return Ok(Some(found));
         }
         if oc.target_columns.is_empty() {
@@ -9414,10 +9759,13 @@ impl Arbiter {
             (Some(_), None) => false,
         };
         let found = Self {
-            primary_key: same_columns(&cols, &schema.primary_key),
+            primary_key: schema.has_pk_row_key() && same_columns(&cols, &schema.primary_key),
             indexes: unique()
                 .filter(|i| {
-                    !i.is_expression_index() && same_columns(&cols, &i.columns) && covers(i)
+                    !i.deferrable
+                        && !i.is_expression_index()
+                        && same_columns(&cols, &i.columns)
+                        && covers(i)
                 })
                 .map(|i| i.id)
                 .collect(),
@@ -9470,9 +9818,9 @@ fn column_bindings(schema: &TableSchema, qualifier: &str) -> Vec<(Option<String>
         .collect()
 }
 
-/// Row key by primary key, or `None` for tables without one.
+/// Row key by primary key, or `None` for tables without one (or with a deferrable PK).
 fn primary_key_of(schema: &TableSchema, row: &[Value]) -> Option<Vec<u8>> {
-    if schema.primary_key.is_empty() {
+    if !schema.has_pk_row_key() {
         return None;
     }
     let pk: Vec<Value> = schema.primary_key.iter().map(|&i| row[i].clone()).collect();
@@ -9724,8 +10072,9 @@ fn find_conflict(
     row: &[Value],
     effects: &mut Effects,
     only: Option<&Arbiter>,
+    skip_deferrable: bool,
 ) -> SqlResult<Option<Conflict>> {
-    if !schema.primary_key.is_empty()
+    if schema.has_pk_row_key()
         && only.is_none_or(|o| o.primary_key)
         && view.kv_get(row_key)?.is_some()
     {
@@ -9734,7 +10083,9 @@ fn find_conflict(
             index: None,
         }));
     }
-    let checked = |i: &&IndexSchema| only.is_none_or(|o| o.indexes.contains(&i.id));
+    let checked = |i: &&IndexSchema| {
+        (!skip_deferrable || !i.deferrable) && only.is_none_or(|o| o.indexes.contains(&i.id))
+    };
     for idx in schema.indexes.iter().filter(checked) {
         let Some(pref) = unique_prefix(session, schema, idx, row)? else {
             continue;
@@ -9754,6 +10105,7 @@ fn find_conflict(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reject_conflict(
     session: &Session,
     view: &dyn KvView,
@@ -9761,22 +10113,46 @@ fn reject_conflict(
     row_key: &[u8],
     row: &[Value],
     effects: &mut Effects,
+    pending: Option<&mut Vec<DeferredUniqueCheck>>,
 ) -> SqlResult<()> {
-    let Some(found) = find_conflict(session, view, schema, row_key, row, effects, None)? else {
-        return Ok(());
-    };
-    let index = (schema.indexes.iter()).find(|i| Some(i.id) == found.index);
-    Err(match index {
-        Some(idx) => {
-            let key = describe_index_key(session, schema, idx, row)?;
-            SqlError::duplicate_key(schema, &idx.name, &key)
+    let defer_allowed = pending.is_some();
+    if let Some(found) = find_conflict(
+        session,
+        view,
+        schema,
+        row_key,
+        row,
+        effects,
+        None,
+        defer_allowed,
+    )? {
+        let index = (schema.indexes.iter()).find(|i| Some(i.id) == found.index);
+        return Err(match index {
+            Some(idx) => {
+                let key = describe_index_key(session, schema, idx, row)?;
+                SqlError::duplicate_key(schema, &idx.name, &key)
+            }
+            None => SqlError::duplicate_key(
+                schema,
+                &schema.primary_key_constraint_name(),
+                &describe_key(schema, &schema.primary_key, row, true),
+            ),
+        });
+    }
+    if let Some(pending) = pending {
+        for idx in schema.indexes.iter().filter(|i| i.deferrable) {
+            let Some(pref) = unique_prefix(session, schema, idx, row)? else {
+                continue;
+            };
+            effects.unique.push(pref.clone());
+            pending.push(DeferredUniqueCheck {
+                table_id: schema.id,
+                index_id: idx.id,
+                prefix: pref,
+            });
         }
-        None => SqlError::duplicate_key(
-            schema,
-            &schema.primary_key_constraint_name(),
-            &describe_key(schema, &schema.primary_key, row, true),
-        ),
-    })
+    }
+    Ok(())
 }
 
 /// `(a, lower(b))=(1, x)`
@@ -9800,6 +10176,7 @@ fn describe_index_key(
 }
 
 /// Replace a row, moving it if its primary key changed. Returns its new key.
+#[allow(clippy::too_many_arguments)]
 fn replace_row(
     session: &Session,
     ov: &mut OverlayView<'_>,
@@ -9808,6 +10185,7 @@ fn replace_row(
     schema: &TableSchema,
     (old_rk, old_row): (&[u8], &[Value]),
     new_row: &[Value],
+    pending: Option<&mut Vec<DeferredUniqueCheck>>,
 ) -> SqlResult<Vec<u8>> {
     let new_rk = primary_key_of(schema, new_row).unwrap_or_else(|| old_rk.to_vec());
     if new_rk != old_rk || !schema.indexes.is_empty() {
@@ -9816,7 +10194,7 @@ fn replace_row(
         step.delete(old_rk);
         ov.apply_batch(&step);
         copy_ops(&step, total_wb);
-        reject_conflict(session, ov, schema, &new_rk, new_row, effects)?;
+        reject_conflict(session, ov, schema, &new_rk, new_row, effects, pending)?;
     }
     let mut step = WriteBatch::new(&session.branch);
     step.put(new_rk.clone(), encode_row(new_row));

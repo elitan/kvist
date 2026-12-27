@@ -1350,6 +1350,9 @@ fn is_int(dt: &DataType) -> bool {
 
 /// The value of an integer primary key if the condition is `pk = value`.
 fn int_pk_lookup(schema: &TableSchema, qual: &str, cond: Option<&Expr>) -> Option<IntArg> {
+    if !schema.has_pk_row_key() {
+        return None;
+    }
     let [pk_idx] = schema.primary_key[..] else {
         return None;
     };

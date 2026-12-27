@@ -452,12 +452,16 @@ fn indexes_of(table: &TableSchema) -> impl Iterator<Item = TableIndex<'_>> {
         name: table.primary_key_constraint_name(),
         index: None,
     });
-    let others = table.indexes.iter().map(move |idx| TableIndex {
-        table,
-        oid: sec_index_oid(table.id, idx.id),
-        name: idx.name.clone(),
-        index: Some(idx),
-    });
+    let others = table
+        .indexes
+        .iter()
+        .filter(move |idx| table.pk_index_id != Some(idx.id))
+        .map(move |idx| TableIndex {
+            table,
+            oid: sec_index_oid(table.id, idx.id),
+            name: idx.name.clone(),
+            index: Some(idx),
+        });
     primary.into_iter().chain(others)
 }
 
@@ -514,7 +518,7 @@ impl TableIndex<'_> {
             Value::Bool(self.index.is_some_and(|idx| idx.nulls_not_distinct)),
             Value::Bool(self.index.is_none()),
             Value::Bool(false),
-            Value::Bool(true),
+            Value::Bool(self.index.map_or(!t.pk_deferrable, |idx| !idx.deferrable)),
             Value::Bool(false),
             Value::Bool(true),
             Value::Bool(false),
@@ -790,6 +794,8 @@ pub struct ResolvedConstraint {
     pub conname: String,
     pub connamespace: i64,
     pub contype: String,
+    pub condeferrable: bool,
+    pub condeferred: bool,
     pub conrelid: i64,
     pub conindid: i64,
     pub confrelid: i64,
@@ -816,6 +822,14 @@ fn attnums(columns: &[usize]) -> Vec<i64> {
     columns.iter().map(|&c| c as i64 + 1).collect()
 }
 
+fn deferrability_clause(deferrable: bool, initially_deferred: bool) -> &'static str {
+    match (deferrable, initially_deferred) {
+        (true, true) => " DEFERRABLE INITIALLY DEFERRED",
+        (true, false) => " DEFERRABLE",
+        (false, _) => "",
+    }
+}
+
 pub fn resolve_all_constraints<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<ResolvedConstraint>> {
     let tables = list_tables(view)?;
     let mut out = Vec::new();
@@ -831,6 +845,8 @@ pub fn resolve_all_constraints<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<Re
             conname,
             connamespace: nsp,
             contype: contype.into(),
+            condeferrable: false,
+            condeferred: false,
             conrelid: toid,
             conindid: 0,
             confrelid: 0,
@@ -846,8 +862,14 @@ pub fn resolve_all_constraints<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<Re
 
         if !t.primary_key.is_empty() {
             let include = include_clause(&t.pk_include);
-            let def = format!("PRIMARY KEY {}{include}", column_list(t, &t.primary_key));
+            let defer = deferrability_clause(t.pk_deferrable, t.pk_initially_deferred);
+            let def = format!(
+                "PRIMARY KEY {}{include}{defer}",
+                column_list(t, &t.primary_key)
+            );
             out.push(ResolvedConstraint {
+                condeferrable: t.pk_deferrable,
+                condeferred: t.pk_initially_deferred,
                 conindid: pk_index_oid(t.id),
                 conkey: attnums(&t.primary_key),
                 ..new(t.primary_key_constraint_name(), "p", def)
@@ -856,15 +878,21 @@ pub fn resolve_all_constraints<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<Re
 
         for (ui, ucols) in t.unique_constraints.iter().enumerate() {
             let uname = t.unique_constraint_name(ui);
-            let index =
-                (t.indexes.iter()).find(|idx| idx.unique && idx.name.eq_ignore_ascii_case(&uname));
+            let index = (t.indexes.iter()).find(|idx| {
+                t.pk_index_id != Some(idx.id) && idx.unique && idx.name.eq_ignore_ascii_case(&uname)
+            });
             let include = index.map_or(String::new(), |idx| include_clause(&idx.include_columns));
             let nulls = match index {
                 Some(idx) if idx.nulls_not_distinct => "NULLS NOT DISTINCT ",
                 _ => "",
             };
-            let def = format!("UNIQUE {nulls}{}{include}", column_list(t, ucols));
+            let deferrable = index.is_some_and(|idx| idx.deferrable);
+            let initially_deferred = index.is_some_and(|idx| idx.initially_deferred);
+            let defer = deferrability_clause(deferrable, initially_deferred);
+            let def = format!("UNIQUE {nulls}{}{include}{defer}", column_list(t, ucols));
             out.push(ResolvedConstraint {
+                condeferrable: deferrable,
+                condeferred: initially_deferred,
                 conindid: index.map_or(0, |idx| sec_index_oid(t.id, idx.id)),
                 conkey: attnums(ucols),
                 ..new(uname, "u", def)
@@ -1263,19 +1291,37 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                 ];
                 let mut rows = Vec::new();
                 for t in &tables {
-                    let primary = (!t.primary_key.is_empty())
-                        .then(|| (t.primary_key_constraint_name(), "PRIMARY KEY"));
-                    let unique = (0..t.unique_constraints.len())
-                        .map(|i| (t.unique_constraint_name(i), "UNIQUE"));
+                    let primary = (!t.primary_key.is_empty()).then(|| {
+                        (
+                            t.primary_key_constraint_name(),
+                            "PRIMARY KEY",
+                            t.pk_deferrable,
+                            t.pk_initially_deferred,
+                        )
+                    });
+                    let unique = (0..t.unique_constraints.len()).map(|i| {
+                        let uname = t.unique_constraint_name(i);
+                        let idx = (t.indexes.iter()).find(|idx| {
+                            t.pk_index_id != Some(idx.id)
+                                && idx.unique
+                                && idx.name.eq_ignore_ascii_case(&uname)
+                        });
+                        (
+                            uname,
+                            "UNIQUE",
+                            idx.is_some_and(|i| i.deferrable),
+                            idx.is_some_and(|i| i.initially_deferred),
+                        )
+                    });
                     let foreign = (t.foreign_keys.iter())
-                        .map(|fk| (fk.constraint_name(&t.name), "FOREIGN KEY"));
+                        .map(|fk| (fk.constraint_name(&t.name), "FOREIGN KEY", false, false));
                     let checks = (0..t.check_constraints.len())
-                        .map(|i| (t.check_constraint_name(i), "CHECK"));
+                        .map(|i| (t.check_constraint_name(i), "CHECK", false, false));
                     let all = (primary.into_iter())
                         .chain(unique)
                         .chain(foreign)
                         .chain(checks);
-                    rows.extend(all.map(|(name, kind)| {
+                    rows.extend(all.map(|(name, kind, deferrable, initially_deferred)| {
                         let row = [
                             active_database,
                             &t.schema,
@@ -1284,8 +1330,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             &t.schema,
                             &t.name,
                             kind,
-                            "NO",
-                            "NO",
+                            if deferrable { "YES" } else { "NO" },
+                            if initially_deferred { "YES" } else { "NO" },
                             "YES",
                         ];
                         row.map(|v| Value::Text(v.to_string())).to_vec()
@@ -2385,8 +2431,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Text(c.conname),
                             Value::Int64(c.connamespace),
                             Value::Text(c.contype),
-                            Value::Bool(false),
-                            Value::Bool(false),
+                            Value::Bool(c.condeferrable),
+                            Value::Bool(c.condeferred),
                             Value::Bool(true),
                             Value::Int64(c.conrelid),
                             Value::Int64(0),

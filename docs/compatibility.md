@@ -54,7 +54,7 @@ CI runs these against a real `kvistdb`:
 
 **Tables and types**
 
-- `DEFERRABLE INITIALLY DEFERRED` constraints are checked at the end of each statement, not at commit.
+- `DEFERRABLE INITIALLY DEFERRED` foreign key constraints are checked at the end of each statement, not at commit (`UNIQUE` and `PRIMARY KEY` deferrable constraints are checked at commit or `SET CONSTRAINTS ... IMMEDIATE`).
 - `EXCLUDE` and virtual generated columns are missing, and so is `ON CONFLICT` with an expression.
 - `INET`, `CIDR`, `MONEY` and `BIT` are missing. `JSON` columns are stored like `JSONB`.
 - Times always keep microseconds: the precision in `TIME(0)` or `TIMESTAMP(3)` is ignored.
@@ -79,7 +79,7 @@ CI runs these against a real `kvistdb`:
 - An index on an expression is only used for `=` with a constant or parameter, and only if it is not partial. `gin` indexes also work for text search and trigrams.
 - A function you make can't have the name of a built-in one, also not in another schema. It doesn't see the rows that the running `INSERT`, `UPDATE` or `DELETE` has written so far.
 - With `ORDER BY` and `LIMIT`, a function called in a subquery of the select list also runs for the rows that `LIMIT` leaves out.
-- Many less common ones are missing, such as `to_char()`, `regexp_match()`, `age()` and `pg_sleep()`.
+- Many less common ones are missing, such as `to_char()`, `age()` and `pg_sleep()`.
 - Regular expressions have no back references or lookaround.
 - Text search has the `english` and `simple` configurations. `ts_headline()` and binary `TSVECTOR` parameters are missing.
 
