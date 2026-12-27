@@ -6,7 +6,7 @@ sudo apt-get install -qy valgrind > /dev/null 2>&1
 mkdir -p data q bin/a bin/n bin/m
 git clone -q https://github.com/elitan/kvist src; cd src; git checkout -q 9783f7f6dffe110889c05ab4e57770e01b965b91; git log --oneline -1 | cat
 build() { cargo build --release -p kvist-db --bin kvistdb 2>&1 | tail -1; cp target/release/kvistdb ../bin/$1/; }
-build a; git apply ../bench/change.patch && build n; git checkout -q . && git clean -fdq crates; python3 ../bench/other.py && build m
+build a; git apply ../bench/change.patch && build n; git checkout -q . && git clean -fdq crates; python3 ../bench/other.py || exit 1; build m
 cd ..; cp -r bin/a bin/b; md5sum bin/*/kvistdb
 while IFS='|' read -r n sql; do echo "$sql;" > q/$n.sql; done < bench/cases.txt
 for x in a n m; do nm -S --demangle bin/$x/kvistdb | grep -E "Session>?::(exec_select|exec_set_expr|only_moves_code) *$" | awk -v x=$x '{print x, $1, $2, $4, $5}'; done

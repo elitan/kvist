@@ -1,5 +1,4 @@
 # Only moves code: a function that no query calls, behind a check that is never true.
-import sys
 p = 'crates/kvist-sql/src/executor.rs'
 s = open(p).read()
 a = "impl Session {\n"
@@ -14,11 +13,11 @@ f = a + '''    #[inline(never)]
     }
 
 '''
-c = "                if let Some(found) = self.exec_merged(sel, params, ctes, order_by, limit_hint)? {
-"
-assert s.count(a) >= 1 and s.count(c) == 1
-s = s.replace(a, f, 1).replace(c, "                if self.view_depth.get() == usize::MAX {
+c = '''                if let Some(found) = self.exec_merged(sel, params, ctes, order_by, limit_hint)? {
+'''
+d = '''                if self.view_depth.get() == usize::MAX {
                     eprintln!("{}", self.only_moves_code(7));
                 }
-" + c)
-open(p, 'w').write(s)
+'''
+assert s.count(a) >= 1 and s.count(c) == 1
+open(p, 'w').write(s.replace(a, f, 1).replace(c, d + c))
