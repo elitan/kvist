@@ -474,3 +474,51 @@ fn scale_and_bounded_memory_unindexed_topk() {
         expr_bytes / MB
     );
 }
+
+/// Rows that an index finds go into the same heap, so only their keys are all in memory.
+#[test]
+fn a_range_of_an_index_keeps_only_the_first_rows() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE big (id INT PRIMARY KEY, n INT, score INT, pad TEXT);
+         INSERT INTO big SELECT i, i * 7919 % 10007, i % 50, repeat('x', 2000)
+           FROM generate_series(1, 10000) i;
+         CREATE INDEX big_n ON big (n)",
+    );
+    // `n + 0` hides the column from the index.
+    let sql = |n: &str, what: &str| {
+        format!("SELECT {what} FROM big WHERE {n} < 900 AND id % 3 > 0 ORDER BY score DESC, id")
+    };
+    let limited = format!("{} LIMIT 20 OFFSET 5", sql("n", "*"));
+    let plan = format!("{:?}", query_rows(&mut s, &format!("EXPLAIN {limited}")));
+    assert!(plan.contains("using big_n"), "{plan}");
+
+    run(&mut s, "BEGIN");
+    for change in [
+        "SELECT 1",
+        "INSERT INTO big VALUES (0, 1, 999, 'new'), (10001, 1, NULL, 'null');
+         UPDATE big SET n = 5000 WHERE id % 50 = 49 AND id < 3000;
+         UPDATE big SET n = 3 WHERE id BETWEEN 4000 AND 4100;
+         DELETE FROM big WHERE id % 50 = 48 AND id < 2000",
+    ] {
+        run(&mut s, change);
+        let expected = query_rows(&mut s, &sql("n + 0", "id, score, length(pad)"));
+        let (rows, bytes) = peak(|| query_rows(&mut s, &limited));
+        let found: Vec<_> = (rows.iter())
+            .map(|r| {
+                let length = Value::Int64(r[3].to_pg_text().len() as i64);
+                vec![r[0].clone(), r[2].clone(), length]
+            })
+            .collect();
+        assert_eq!(found, expected[5..25], "{change}");
+        assert!(bytes < MB, "{} KB, {change}", bytes / 1024);
+    }
+
+    // Rows that tie are the same ones as without a limit.
+    let ties = "SELECT id, score FROM big WHERE n < 900 ORDER BY score";
+    assert_matches_full(&mut s, ties, 30, 7);
+    let nothing = "SELECT id FROM big WHERE n < 5 AND n > 9 ORDER BY score LIMIT 3";
+    assert!(query_rows(&mut s, nothing).is_empty());
+    run(&mut s, "ROLLBACK");
+}

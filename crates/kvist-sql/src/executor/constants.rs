@@ -25,6 +25,13 @@ impl Session {
         self.fold_with(condition, &env, |e| fixed_value(e, &env), column)
     }
 
+    /// The same without knowing which columns there are.
+    #[inline(never)]
+    pub(super) fn fold_values<'e>(&self, condition: &'e Expr, params: &[Value]) -> Cow<'e, Expr> {
+        let env = RowEnv::empty(params, &self.branch);
+        self.fold_with(condition, &env, |e| fixed_value(e, &env), |_| None)
+    }
+
     /// The same before the types of `condition` are resolved, for use before a join.
     pub(super) fn fold_unresolved<'e>(
         &self,

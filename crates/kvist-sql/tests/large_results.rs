@@ -970,7 +970,7 @@ fn an_index_has_the_rows_in_order() {
          CREATE TABLE heap (id INT, near INT, few INT);
          CREATE INDEX heap_near ON heap (near);
          CREATE INDEX heap_few ON heap (few);
-         INSERT INTO heap SELECT i, i / 3, i % 2 FROM generate_series(1, 3000) i",
+         INSERT INTO heap SELECT i, i / 3, i % 2 FROM generate_series(1, 5000) i",
     );
     // The query, and whether it can do without reading all rows first.
     let queries = [
@@ -1032,12 +1032,31 @@ fn an_index_has_the_rows_in_order() {
             "SELECT * FROM t WHERE near >= 0 AND (near > 1600 OR near = 1600 AND id > 4801) ORDER BY near, id",
             true,
         ),
+        // The index finds so many rows that the table is read instead.
+        ("SELECT * FROM t WHERE near > 5 ORDER BY id", true),
+        ("SELECT * FROM t WHERE few >= 1 AND id % 2 = 0", true),
+        // The index finds much less than the primary key. The rows stay in the order of the table.
+        (
+            "SELECT * FROM t WHERE id > 5 AND near BETWEEN 100 AND 200",
+            true,
+        ),
+        (
+            "SELECT * FROM t WHERE id > 5 AND far BETWEEN 100 AND 900",
+            true,
+        ),
+        (
+            "SELECT * FROM t WHERE id > 5 AND far BETWEEN 100 AND 900 ORDER BY id DESC",
+            true,
+        ),
+        (
+            "SELECT * FROM t WHERE id > 5 AND near BETWEEN 100 AND 200 ORDER BY near",
+            true,
+        ),
         // Each row would be on another page.
         ("SELECT * FROM t ORDER BY far", false),
         ("SELECT * FROM t ORDER BY tag", false),
         // These may need the table in another order, or a sort.
         ("SELECT * FROM t WHERE id % 50 = 0 ORDER BY near", false),
-        ("SELECT * FROM t WHERE near > 5 ORDER BY id", false),
         ("SELECT * FROM t ORDER BY near, name", false),
         ("SELECT * FROM t ORDER BY near, id DESC", false),
         (
@@ -1186,8 +1205,9 @@ fn an_index_in_another_order_than_the_table_is_not_used() {
         // Random in the last quarter.
         ("SELECT * FROM t ORDER BY late", false),
         ("SELECT * FROM t ORDER BY late DESC", false),
+        // A third of the table: that is read instead of an index.
+        ("SELECT * FROM t WHERE tenant = 1", true),
         // The planner looks these up in an index with more columns.
-        ("SELECT * FROM t WHERE tenant = 1", false),
         ("SELECT * FROM t WHERE tenant = 1 ORDER BY at", true),
         ("SELECT * FROM t WHERE tenant = 1 ORDER BY email", false),
         (

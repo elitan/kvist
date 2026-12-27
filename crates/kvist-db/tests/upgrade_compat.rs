@@ -1907,6 +1907,10 @@ fn wrong_lookups(db: &KvistDb, state: &str) -> Vec<String> {
                 "n < 2",
                 "n >= 9 AND n <= 10",
                 "n BETWEEN 9 AND 10",
+                "g = 0 AND n > 13",
+                "g = 1 AND n BETWEEN 9 AND 11",
+                "g = 1 AND n < 12 AND n > 2 AND n > 7",
+                "w = '20 hours' AND g > -1",
             ][..],
         ),
         (
@@ -1931,12 +1935,20 @@ fn wrong_lookups(db: &KvistDb, state: &str) -> Vec<String> {
                 "g = 0 AND w = '40 hours'",
                 "g IN (0, 1) AND w IN ('10 hours', '41 hours')",
                 "g = 1",
+                "g = 0 AND w > '20 hours'",
+                "g = 1 AND w <= '41 hours'",
+                "g > 0",
             ],
         ),
         (
             "uni",
             "id",
-            &["n = 5", "n = 20", "g = 0 AND w = '40 hours'"],
+            &[
+                "n = 5",
+                "n = 20",
+                "g = 0 AND w = '40 hours'",
+                "g = 0 AND w BETWEEN '20 hours' AND '40 hours'",
+            ],
         ),
     ] {
         for c in conditions {
@@ -2289,6 +2301,14 @@ fn lookups_find_old_keys_of_zero_and_nan() {
             "3",
         ),
         ("SELECT id FROM uni WHERE g = 1 AND f = 0", "1"),
+        (
+            "SELECT id FROM uni WHERE g = 1 AND f >= 0 ORDER BY 1",
+            "1 2 3",
+        ),
+        ("SELECT id FROM uni WHERE g = 1 AND f < 1", "1"),
+        ("SELECT id FROM uni WHERE g = 1 AND f > 1", "2"),
+        ("SELECT id FROM uni WHERE g = 2 AND f >= 0", "4"),
+        ("SELECT sum(id) FROM uni WHERE g = 2 AND f < 6", "4"),
         ("SELECT sum(id) FROM one WHERE f = 0", "1"),
         ("SELECT sum(id) FROM one WHERE f >= 0 AND f < 1", "1"),
         ("SELECT sum(id) FROM one WHERE f > 0", "5"),
@@ -2404,6 +2424,22 @@ fn rows_with_two_index_entries_are_read_once() {
             "1 2 3 4 5 6",
         ),
         ("SELECT id FROM t WHERE g > 1 ORDER BY id", "1 3 5"),
+        (
+            "SELECT id FROM t WHERE g = 2 AND f >= -1 ORDER BY id",
+            "1 3 5",
+        ),
+        (
+            "SELECT id FROM many WHERE g = 7 AND f < -797 ORDER BY id",
+            "798 799",
+        ),
+        (
+            "SELECT count(id), sum(id) FROM many WHERE g = 7 AND f < 1",
+            "100|74950",
+        ),
+        (
+            "SELECT count(*) FROM (SELECT id FROM many WHERE g = 7 AND f < 1) x",
+            "100",
+        ),
         (
             "SELECT id FROM t WHERE g = 2 AND f > 0 ORDER BY id",
             "1 3 5",

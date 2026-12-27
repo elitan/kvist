@@ -1422,6 +1422,11 @@ pub trait KvView {
         0
     }
 
+    /// Does it matter to others what is read? Then reading fewer keys is worth more than time.
+    fn tracks_reads(&self) -> bool {
+        false
+    }
+
     /// Like `kv_get` for the key of a row, but columns that are not in `columns` may be left out.
     fn kv_get_columns(&self, key: &[u8], columns: &Columns<'_>) -> SqlResult<Option<Vec<u8>>> {
         let _ = columns;
@@ -1650,6 +1655,10 @@ impl<V: KvView + ?Sized> KvView for DbScopedView<'_, V> {
         }
         let (s, e) = self.scope_range(start, end);
         self.inner.kv_pending_writes(Some(&s), e.as_deref(), far)
+    }
+
+    fn tracks_reads(&self) -> bool {
+        self.inner.tracks_reads()
     }
 
     fn kv_get_columns(&self, key: &[u8], columns: &Columns<'_>) -> SqlResult<Option<Vec<u8>>> {

@@ -4,7 +4,8 @@
 //! 1. [`Session::sort_query_rows`]: bounds in-memory sorting in `exec_query_body` (joins,
 //!    aggregates, `DISTINCT`, subqueries, CTEs, set operations, expressions, enums).
 //! 2. [`Session::scan_top_k`]: streams directly from a single-table scan in O(K) memory without
-//!    materializing the table or decoding wide columns of rejected rows.
+//!    materializing the table or decoding wide columns of rejected rows. For a range of an index
+//!    it also keeps the keys of the rows that it finds.
 //!
 //! Ties in `ORDER BY` are broken by arrival sequence (`seq`), matching the exact stability of
 //! `slice::sort_by` over a full scan.
@@ -13,7 +14,7 @@ use super::select::{contains_srf, for_each_child, is_aggregate_call};
 use super::*;
 
 /// Upper bound on `limit + offset` for bounded top-K; larger bounds fall back to a full sort.
-pub(super) const MAX_TOPK_CAP: usize = 100_000;
+pub(crate) const MAX_TOPK_CAP: usize = 100_000;
 
 /// Initial heap allocation cap so a large `LIMIT` on a small table does not over-allocate.
 const INITIAL_HEAP_CAP: usize = 1_024;
@@ -163,6 +164,8 @@ impl<'a, T> TopK<'a, T> {
 /// Inputs for [`Session::scan_top_k`].
 pub(super) struct TopKScanParams<'a> {
     pub(super) view: &'a dyn KvView,
+    /// `view`, but it leaves out what is not in `columns`.
+    pub(super) row_view: &'a dyn KvView,
     pub(super) snapshot: Option<&'a Arc<ReadSnapshot>>,
     pub(super) track_standalone: bool,
     pub(super) is_as_of: bool,
@@ -175,8 +178,22 @@ pub(super) struct TopKScanParams<'a> {
     pub(super) where_clause: Option<&'a Expr>,
     pub(super) order_by: &'a [OrderByExpr],
     pub(super) limit: usize,
+    /// Do rows that tie stay in the order of the table, whatever `base` is?
+    pub(super) in_table_order: bool,
     pub(super) params: &'a [Value],
     pub(super) ctes: &'a CteMap,
+}
+
+/// The rows that [`Session::scan_top_k`] looks at. The keys have the prefix of the database.
+enum RowSource<'a> {
+    /// A part of the table in this snapshot, or in the transaction. Does the scan note what it reads?
+    Range(
+        Option<&'a Arc<ReadSnapshot>>,
+        bool,
+        (Option<&'a [u8]>, Option<&'a [u8]>),
+    ),
+    /// What an index has found.
+    Keys(&'a dyn KvView, Vec<Vec<u8>>),
 }
 
 /// Output of [`Session::scan_top_k`].
@@ -407,6 +424,7 @@ impl Session {
             return Ok(None);
         }
 
+        let mut index_width = None;
         let (start, end, full_scan) = match p.base {
             ScanPlan::SeqScan {
                 limit_pushdown: None,
@@ -417,20 +435,30 @@ impl Session {
                 (Some(pref), end, true)
             }
             ScanPlan::IndexRangeScan {
-                index: None,
+                index,
+                eq,
                 low,
                 high,
                 limit_pushdown: None,
                 ..
             } => {
                 let env = RowEnv::empty(p.params, &self.branch);
-                let Ok((start, end)) = index_range(p.table, None, low, high, &env) else {
+                let index = index.as_ref();
+                if let Some((_, id, _)) = index {
+                    match p.table.indexes.iter().find(|i| i.id == *id) {
+                        Some(i) if !i.may_repeat_rows(p.table, eq.len() + 1) => {
+                            index_width = Some(i.key_len());
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                let Ok(keys) = index_range(p.table, index, eq, low, high, &env) else {
                     return Ok(None);
                 };
-                if has_odd_entries(p.view, &(start.clone(), end.clone()), ROW_PREFIX_LEN)? {
+                if has_odd_entries(p.view, p.table, (index, eq), &keys, &env)? {
                     return Ok(None);
                 }
-                (start, end, false)
+                (keys.0, keys.1, false)
             }
             _ => return Ok(None),
         };
@@ -473,10 +501,7 @@ impl Session {
         if let Some(wc) = p.where_clause {
             split_and_conjuncts(wc, &mut conjuncts);
         }
-        let conditions: Vec<Condition<'_>> = conjuncts
-            .iter()
-            .map(|e| (compile_expr(e, p.names, p.params), *e))
-            .collect();
+        let conditions = self.compile_conditions(conjuncts, p.names, p.params);
         let compiled_order: Vec<Option<CompiledExpr>> = resolved_order
             .iter()
             .map(|e| compile_expr(e, p.names, p.params))
@@ -507,11 +532,16 @@ impl Session {
             }
         };
 
+        let row_keys = match index_width {
+            Some(width) => Some(self.row_keys_of_range(&p, (&start, &end), width)?),
+            None => None,
+        };
+
         let scoped_start = start.map(|k| self.scope_physical_key(&k));
         let scoped_end = end.map(|k| self.scope_physical_key(&k));
         let range = (scoped_start.as_deref(), scoped_end.as_deref());
 
-        if matches!(range, (Some(s), Some(e)) if s >= e) {
+        if row_keys.is_none() && matches!(range, (Some(s), Some(e)) if s >= e) {
             self.record_top_k_range(p.snapshot, p.track_standalone, range);
             return Ok(Some(TopKScan {
                 rows: Vec::new(),
@@ -579,13 +609,36 @@ impl Session {
             Ok(())
         };
 
-        self.for_each_table_row(p.snapshot, p.track_standalone, range, columns, visit)?;
+        let source = match row_keys {
+            Some(keys) => RowSource::Keys(p.row_view, keys),
+            None => RowSource::Range(p.snapshot, p.track_standalone, range),
+        };
+        self.for_each_table_row(source, columns, visit)?;
 
         Ok(Some(TopKScan {
             rows: topk.into_sorted(),
             seen,
             full_scan,
         }))
+    }
+
+    /// The scoped keys of the rows of a range of an index, in the order in which they are read.
+    fn row_keys_of_range(
+        &self,
+        p: &TopKScanParams<'_>,
+        (start, end): (&Option<Vec<u8>>, &Option<Vec<u8>>),
+        index_width: usize,
+    ) -> SqlResult<Vec<Vec<u8>>> {
+        let mut keys = Vec::new();
+        for (entry, _) in p.view.kv_range(start.as_deref(), end.as_deref())? {
+            self.interrupt.tick()?;
+            keys.push(self.scope_physical_key(index_entry_row_key(&entry, index_width)?));
+        }
+        if p.in_table_order || stream::keeps_table_order(p.base) {
+            // This also reads each page of the table once.
+            keys.sort_unstable();
+        }
+        Ok(keys)
     }
 
     fn record_top_k_range(
@@ -603,16 +656,27 @@ impl Session {
         }
     }
 
-    /// Walk `(start, end)` in ascending key order over either `snapshot` or the active transaction
-    /// (merging uncommitted overlay writes on top of `tx.snapshot`).
+    /// Visit the rows of `source`. A range is walked in ascending key order over either its snapshot
+    /// or the active transaction (merging uncommitted overlay writes on top of `tx.snapshot`).
     fn for_each_table_row(
         &self,
-        snapshot: Option<&Arc<ReadSnapshot>>,
-        track_standalone: bool,
-        range: (Option<&[u8]>, Option<&[u8]>),
+        source: RowSource<'_>,
         columns: Option<&Columns<'_>>,
         mut visit: impl FnMut(&[u8], &[u8]) -> SqlResult<()>,
     ) -> SqlResult<()> {
+        let (snapshot, track_standalone, range) = match source {
+            RowSource::Range(snapshot, track_standalone, range) => {
+                (snapshot, track_standalone, range)
+            }
+            RowSource::Keys(view, keys) => {
+                for key in keys {
+                    if let Some(raw) = view.kv_get(&key[self.db_prefix.len()..])? {
+                        visit(&key, &raw)?;
+                    }
+                }
+                return Ok(());
+            }
+        };
         let shorten_fn = columns.map(|c| move |row: &mut ValueReader<'_>| c.shorten(row));
         let shorten = shorten_fn.as_ref().map(|s| s as &Shorten<'_>);
 

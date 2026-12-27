@@ -1069,6 +1069,10 @@ impl<V: KvView + ?Sized> KvView for BatchOverlayView<'_, V> {
         self.overlay(self.base.kv_range(start, end)?, start, end)
     }
 
+    fn tracks_reads(&self) -> bool {
+        self.base.tracks_reads()
+    }
+
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         self.base.kv_rough_size(start, end)
     }

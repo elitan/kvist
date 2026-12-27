@@ -767,7 +767,9 @@ fn optional_filters_use_an_index() {
     let default = "k = COALESCE($1::int, k)";
     check(default, &[int(5)], "e_k");
     check(default, &off, "SeqScan");
-    check("day >= COALESCE($1::date, '2000-01-01')", &off, "e_day");
+    check("day >= COALESCE($1::date, current_date - 9)", &off, "e_day");
+    // All rows match.
+    check("day >= COALESCE($1::date, '2000-01-01')", &off, "SeqScan");
     check(
         "id = 5 AND ($1::int IS NOT NULL OR k = 7)",
         &off,
@@ -1196,6 +1198,8 @@ fn live_queries_do_not_depend_on_when_they_ran() {
     ] {
         let sql = format!("SELECT * FROM e WHERE {condition}");
         assert_eq!(reads(&mut s, &sql).2, 1, "{sql}");
+        // An index would be better, if not for the time. Without another condition, most rows match.
+        let sql = format!("{sql} AND ts > now() - interval '5 hours' AND ts < now()");
         assert!(!explain(&mut s, &sql).contains("SeqScan"), "{sql}");
     }
 }
