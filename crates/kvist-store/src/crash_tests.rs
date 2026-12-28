@@ -947,3 +947,96 @@ fn power_cut_during_online_shrink_with_concurrent_commits_loses_nothing() {
         "expected >= 10 crash cuts around shrink flip/truncate, got {cuts}"
     );
 }
+
+/// Online shrink with PacificA HA term > 0 must preserve `cluster_id`, `term`, `fenced_term`, and
+/// `role` in both superblock slots across crash/reopen, and a Standby or Fenced store must refuse
+/// vacuum/shrink without modifying the data file.
+#[test]
+fn online_shrink_with_term_gt_zero_crash_reopen_keeps_term_trailer_and_rows() {
+    use crate::StoreError;
+    use crate::superblock::{
+        HA_TRAILER_MAGIC, SUPERBLOCK_A_PAGE, SUPERBLOCK_B_PAGE, StoreRole, Superblock,
+        SuperblockRole,
+    };
+
+    let data = Arc::new(SimIo::new());
+    let wal = Arc::new(SimIo::new());
+    let clock = Arc::new(SimClock::new(1_000_000));
+    let open = || {
+        let config = StoreConfig {
+            history_retention: None,
+            online_checkpoint: OnlineCheckpoint::EARLY,
+            auto_checkpoint_wal_bytes: 0,
+            ..StoreConfig::default()
+        };
+        KvistStore::open_with_io(data.clone(), wal.clone(), clock.clone(), config).unwrap()
+    };
+
+    let cluster_id: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+    let store = open();
+    store.set_cluster_id(cluster_id).unwrap();
+    store.fence(4).unwrap();
+    store.promote_to_primary(7).unwrap();
+
+    for n in 1..=100 {
+        commit(&store, 0, n);
+    }
+    store.vacuum().unwrap();
+
+    // Grow tail past `MIN_SHRINK_PAGES` (256) so `shrink_data_file` runs `checkpoint_and_trim_tail`.
+    let mut wb = WriteBatch::new("main");
+    for i in 0..80u32 {
+        wb.put(format!("tail/{i:04}"), vec![7u8; 20_000]);
+    }
+    wb.put(vec![0xFF; 5_000], "too long");
+    assert!(store.commit(wb).is_err());
+    let tail_before = store.stats().next_page_id;
+    let online_before = store.stats().online_checkpoints;
+
+    let report = store.vacuum().unwrap();
+    assert!(report.pages_truncated >= 256, "{report:?}");
+    assert!(store.stats().online_checkpoints > online_before);
+    assert!(store.stats().next_page_id < tail_before);
+    assert_eq!(store.audit().unwrap().leaked, []);
+
+    // Verify both on-disk superblock slots carry the full HA trailer with term=7, fenced_term=4.
+    for slot_page in [SUPERBLOCK_A_PAGE, SUPERBLOCK_B_PAGE] {
+        let mut raw = [0u8; PAGE_SIZE];
+        data.read_at(slot_page * PAGE_SIZE as u64, &mut raw)
+            .unwrap();
+        assert_eq!(&raw[72..76], &HA_TRAILER_MAGIC);
+        let sb = Superblock::decode(&raw).unwrap();
+        assert_eq!(sb.cluster_id, cluster_id);
+        assert_eq!(sb.term, 7);
+        assert_eq!(sb.fenced_term, 4);
+        assert_eq!(sb.role, SuperblockRole::Primary);
+    }
+
+    // Simulate crash + reopen and confirm HA metadata, rows, and page accounting all survive.
+    drop(store);
+    data.drop_unsynced();
+    wal.drop_unsynced();
+    let reopened = open();
+    assert_eq!(reopened.cluster_id(), cluster_id);
+    assert_eq!(reopened.term(), 7);
+    assert_eq!(reopened.fenced_term(), 4);
+    assert_eq!(reopened.role(), StoreRole::Primary { term: 7 });
+    assert_eq!(verify(&reopened, 1, &BTreeMap::from([(0, 100)])), [100]);
+    assert_eq!(reopened.audit().unwrap().leaked, []);
+
+    // A Standby or Fenced store must refuse vacuum/shrink without altering file length.
+    let len_before = data.len().unwrap();
+    let next_before = reopened.stats().next_page_id;
+    reopened.demote_to_standby(8).unwrap();
+    assert!(matches!(reopened.vacuum(), Err(StoreError::ReadOnly)));
+    assert_eq!(data.len().unwrap(), len_before);
+    assert_eq!(reopened.stats().next_page_id, next_before);
+
+    reopened.fence(9).unwrap();
+    assert!(matches!(
+        reopened.vacuum(),
+        Err(StoreError::Fenced { fenced_term: 9, .. })
+    ));
+    assert_eq!(data.len().unwrap(), len_before);
+    assert_eq!(reopened.stats().next_page_id, next_before);
+}

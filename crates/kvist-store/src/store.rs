@@ -2661,6 +2661,7 @@ impl StoreCore {
         // 3. `self.writeback.pause()` acquires the exclusive data-file lock before `truncate`, so
         //    no background writeback write or sync can be in flight past the cut; every dirty page
         //    in `PageCache` was allocated `< ws.superblock.next_page_id`.
+        self.check_writable()?;
         let len = ws.superblock.next_page_id * PAGE_SIZE as u64;
         if self.data_io.len()? > len {
             let _file = self.writeback.pause()?;
