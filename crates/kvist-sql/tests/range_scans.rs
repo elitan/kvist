@@ -150,7 +150,28 @@ fn range(rng: &mut Rng, col: &str) -> String {
     }
 }
 
-fn condition(rng: &mut Rng) -> String {
+/// `IS NULL` or `IS NOT NULL` in one of the ways to write it.
+fn null_test(rng: &mut Rng, col: &str) -> String {
+    let test = rng.pick(&[
+        "@ IS NULL",
+        "@ IS NULL",
+        "@ IS NOT DISTINCT FROM NULL",
+        "NOT (@ IS NOT NULL)",
+        "(@ IS NULL OR @ = #)",
+        "@ IS NOT DISTINCT FROM #",
+        "@ IN (#, NULL)",
+        "(@ IN (#, NULL, #) OR @ IS NULL)",
+        "@ IS NOT NULL",
+        "@ IS NOT NULL",
+        "NOT (@ IS NULL)",
+        "@ IS DISTINCT FROM NULL",
+        "@ IS DISTINCT FROM #",
+    ]);
+    test.replace('@', col).replace('#', &value(rng, col))
+}
+
+/// With `nulls`, some of the columns are compared with NULL.
+fn condition(rng: &mut Rng, nulls: bool) -> String {
     let mut parts = Vec::new();
     // Mostly columns that are next to each other in an index.
     let (eq, next): (&[&str], &str) = match rng.below(12) {
@@ -168,9 +189,15 @@ fn condition(rng: &mut Rng) -> String {
     };
     let few = rng.below(5) == 0;
     for col in eq.iter().take(if few { 0 } else { eq.len() }) {
-        parts.push(format!("{col} = {}", value(rng, col)));
+        parts.push(match nulls && rng.below(2) == 0 {
+            true => null_test(rng, col),
+            false => format!("{col} = {}", value(rng, col)),
+        });
     }
-    parts.push(range(rng, next));
+    parts.push(match nulls && rng.below(2) == 0 {
+        true => null_test(rng, next),
+        false => range(rng, next),
+    });
     if rng.below(3) == 0 {
         let col = COLUMNS[rng.below(COLUMNS.len() as u64) as usize];
         parts.push(range(rng, col));
@@ -219,11 +246,11 @@ fn same(s: &mut Session, sql: &str, ordered: bool) {
     }
 }
 
-fn find_what_a_scan_finds(seed: u64) {
+fn find_what_a_scan_finds(seed: u64, nulls: bool) {
     let st = store();
     let mut s = tables(&st, 3_000);
     let mut rng = Rng(seed);
-    let (mut ranges, mut scans) = (0, 0);
+    let (mut ranges, mut scans, mut lookups) = (0, 0, 0);
     for round in 0..160 {
         // Every other block of statements sees rows that are staged in an open transaction.
         if round % 40 == 0 {
@@ -236,13 +263,14 @@ fn find_what_a_scan_finds(seed: u64) {
                 run(&mut s, &format!("UPDATE {t} {change} WHERE id % 50 = 1"));
             }
         }
-        let cond = condition(&mut rng);
+        let cond = condition(&mut rng, nulls);
         same(&mut s, &format!("SELECT * FROM TBL WHERE {cond}"), false);
         for t in ["x", "z"] {
             let plan = outcome(&mut s, &format!("EXPLAIN SELECT * FROM {t} WHERE {cond}"));
             let plan = plan.unwrap_or_default().join("\n");
             ranges += usize::from(plan.contains("with one value of"));
             scans += usize::from(plan.contains("SeqScan"));
+            lookups += usize::from(plan.contains("KeyLookup"));
         }
         let order = rng.pick(&["id", "a, id DESC", "ts DESC, id", "s, ts, id", "n DESC, id"]);
         let limit = rng.pick(&["LIMIT 5", "LIMIT 20 OFFSET 3", "LIMIT 2000"]);
@@ -267,18 +295,30 @@ fn find_what_a_scan_finds(seed: u64) {
             run(&mut s, "ROLLBACK");
         }
     }
-    assert!(ranges > 60, "{ranges} plans had an equality and a range");
+    let min = if nulls { 30 } else { 60 };
+    assert!(ranges > min, "{ranges} plans had an equality and a range");
+    assert!(!nulls || lookups > 40, "{lookups} plans looked up keys");
     assert!(scans > 10, "{scans} plans were scans");
 }
 
 #[test]
 fn ranges_find_what_a_scan_finds() {
-    find_what_a_scan_finds(0x9E37_79B9_7F4A_7C15);
+    find_what_a_scan_finds(0x9E37_79B9_7F4A_7C15, false);
 }
 
 #[test]
 fn other_ranges_find_what_a_scan_finds() {
-    find_what_a_scan_finds(0xD1B5_4A32_D192_ED03);
+    find_what_a_scan_finds(0xD1B5_4A32_D192_ED03, false);
+}
+
+#[test]
+fn null_tests_find_what_a_scan_finds() {
+    find_what_a_scan_finds(0x2545_F491_4F6C_DD1D, true);
+}
+
+#[test]
+fn other_null_tests_find_what_a_scan_finds() {
+    find_what_a_scan_finds(0x853C_49E6_748F_EA9B, true);
 }
 
 /// 90 % of the rows are `paid`, and they are in the order of their time.

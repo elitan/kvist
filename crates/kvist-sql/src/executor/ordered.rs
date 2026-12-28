@@ -14,7 +14,7 @@ use super::*;
 use crate::key_lookup::{SCANNED_ROWS_PER_LOOKUP, estimate_cost};
 use crate::old_keys;
 use crate::partial_index::lists_all;
-use crate::planner::{build_range_bounds, collect_predicates};
+use crate::planner::{KeyValue, Predicates, build_range_bounds, known_columns};
 use crate::types::sort_key_value_len;
 
 /// Entries read at once.
@@ -38,7 +38,7 @@ pub(crate) struct OrderedScan {
     key: Vec<usize>,
     index_width: usize,
     /// Values of the first key columns.
-    eq: Vec<Expr>,
+    eq: Vec<KeyValue>,
     /// Bounds of the key column after those.
     low: BoundExpr,
     high: BoundExpr,
@@ -112,19 +112,28 @@ impl OrderedScan {
 
     /// Do all rows that it reads meet `filter`? If unsure, no.
     pub(super) fn covers(&self, filter: &Expr, schema: &TableSchema, alias: Option<&str>) -> bool {
-        let (known, rest) = self.key.split_at(self.eq.len());
+        let (fixed, rest) = self.key.split_at(self.eq.len());
         let is_in = |name: &str, columns: &[usize]| {
             (schema.col_index(name)).is_some_and(|column| columns.contains(&column))
         };
         let mut conjuncts = Vec::new();
         split_and_conjuncts(filter, &mut conjuncts);
         conjuncts.into_iter().all(|e| {
-            let (mut eq, mut range) = (Vec::new(), Vec::new());
-            collect_predicates(e, schema, alias, &mut eq, &mut range, &mut Vec::new());
+            let Predicates {
+                eq,
+                range,
+                null,
+                not_null,
+                ..
+            } = Predicates::of(e, schema, alias);
             let next = rest.get(..1).unwrap_or_default();
-            !(eq.is_empty() && range.is_empty())
-                && eq.iter().all(|(name, _)| is_in(name, known))
-                && range.iter().all(|(name, ..)| is_in(name, next))
+            let mut known = (eq.iter().map(|(name, _)| name)).chain(&null).peekable();
+            let mut bounded = (range.iter().map(|(name, ..)| name))
+                .chain(&not_null)
+                .peekable();
+            (known.peek().is_some() || bounded.peek().is_some())
+                && known.all(|name| is_in(name, fixed))
+                && bounded.all(|name| is_in(name, next))
         })
     }
 
@@ -229,6 +238,14 @@ impl OrderedScan {
         self.eq.len() + usize::from(self.has_range() || is_ordered)
     }
 
+    /// See [`known_columns`].
+    fn known_columns(&self, schema: &TableSchema) -> usize {
+        match (&self.low, &self.high) {
+            (BoundExpr::Unbounded, BoundExpr::Unbounded) => self.used_columns(),
+            bounds => known_columns(bounds, schema, &self.key, self.eq.len()),
+        }
+    }
+
     /// See [`has_odd_keys`]. `key` is where to look for those of the `columns`.
     fn has_odd_keys(
         &self,
@@ -273,10 +290,14 @@ impl OrderedScan {
         let column = |i: usize| &schema.columns[self.key[i]].data_type;
         for (i, e) in self.eq.iter().enumerate() {
             self.start_column(schema, i, &mut prefix);
-            match operand(e, column(i), env)? {
-                (v, true) if !v.is_null() => encode_sort_key(&[v], &mut prefix),
-                _ => return Some(Vec::new()),
-            }
+            let value = match e {
+                KeyValue::Null => Value::Null,
+                KeyValue::Equal(e) => match operand(e, column(i), env)? {
+                    (Value::Null, _) | (_, false) => return Some(Vec::new()),
+                    (value, true) => value,
+                },
+            };
+            encode_sort_key(&[value], &mut prefix);
         }
         self.start_column(schema, self.eq.len(), &mut prefix);
         // NULLs come last in a key.
@@ -344,15 +365,7 @@ impl OrderedScan {
                 .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)));
         }
         let alias = self.alias.as_deref();
-        let (mut eq, mut range) = (Vec::new(), Vec::new());
-        collect_predicates(
-            condition,
-            schema,
-            alias,
-            &mut eq,
-            &mut range,
-            &mut Vec::new(),
-        );
+        let Predicates { eq, range, .. } = Predicates::of(condition, schema, alias);
         let mut prefix = prefix.to_vec();
         let (mut lo, mut hi) = (prefix.clone(), next_prefix(&prefix)?);
         // What cannot be turned into keys, like an invalid value, does not bound anything here.
@@ -450,15 +463,7 @@ fn compares(condition: &Expr, name: &str, schema: &TableSchema, alias: Option<&s
             right,
         } => of(left) || of(right),
         _ => {
-            let (mut eq, mut range) = (Vec::new(), Vec::new());
-            collect_predicates(
-                condition,
-                schema,
-                alias,
-                &mut eq,
-                &mut range,
-                &mut Vec::new(),
-            );
+            let Predicates { eq, range, .. } = Predicates::of(condition, schema, alias);
             let columns = eq.iter().map(|(n, _)| n).chain(range.iter().map(|r| &r.0));
             columns.into_iter().any(|n| n.eq_ignore_ascii_case(name))
         }
@@ -556,9 +561,9 @@ pub(crate) fn plan_ordered_scan(
     {
         return None;
     }
-    let (mut eq, mut range) = (Vec::new(), Vec::new());
+    let mut found = Predicates::default();
     if let Some(w) = where_clause {
-        collect_predicates(w, schema, alias, &mut eq, &mut range, &mut Vec::new());
+        found.add(w, schema, alias);
     }
     let mut ors = Vec::new();
     if let Some(w) = where_clause.filter(|_| !order_by.is_empty()) {
@@ -575,14 +580,16 @@ pub(crate) fn plan_ordered_scan(
         }
         let name = |c: usize| schema.columns[c].name.as_str();
         // Older versions wrote other keys for `-0.0` than for `0.0`, see `has_odd_keys`.
-        let values: Vec<Expr> = (key.iter())
+        let values: Vec<KeyValue> = (key.iter())
             .map_while(|&c| {
-                let (_, e) = eq.iter().find(|(n, _)| n.eq_ignore_ascii_case(name(c)))?;
-                (!is_float(&schema.columns[c].data_type)).then(|| (*e).clone())
+                let is_known = |value: &KeyValue| {
+                    matches!(value, KeyValue::Null) || !is_float(&schema.columns[c].data_type)
+                };
+                found.key_value(name(c)).filter(is_known)
             })
             .collect();
         let (low, high) = (key.get(values.len()))
-            .and_then(|&c| build_range_bounds(name(c), &range))
+            .and_then(|&c| build_range_bounds(name(c), &found.range, &found.not_null))
             .unwrap_or((BoundExpr::Unbounded, BoundExpr::Unbounded));
         OrderedScan {
             table: schema.name.clone(),
@@ -1078,7 +1085,7 @@ pub(super) fn run(
         max_waste,
         may_repeat: (scan.index.as_ref())
             .and_then(|(_, id)| schema.indexes.iter().find(|i| i.id == *id))
-            .is_some_and(|i| i.may_repeat_rows(schema, used)),
+            .is_some_and(|i| i.may_repeat_rows(schema, scan.known_columns(schema))),
         found: HashSet::new(),
     };
     let exact = !scan.sorted || !scan.whole_groups && (!scan.desc || scan.unique);
@@ -1197,7 +1204,7 @@ pub(super) fn plan_index_walk(
     // Remembering all rows to find those that come again would take too much memory.
     let may_repeat = (scan.index.as_ref())
         .and_then(|(_, id)| schema.indexes.iter().find(|i| i.id == *id))
-        .is_some_and(|i| i.may_repeat_rows(schema, scan.used_columns()));
+        .is_some_and(|i| i.may_repeat_rows(schema, scan.known_columns(schema)));
     if may_repeat {
         return Ok(None);
     }
