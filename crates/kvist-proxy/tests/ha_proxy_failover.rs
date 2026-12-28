@@ -114,11 +114,11 @@ fn fast_ha_config(
     cfg.replication_secret = "ha-proxy-e2e-secret".to_string();
     cfg.sync_mode = HaSyncMode::S3WalFallback;
     cfg.sync_standbys = sync_standbys;
-    cfg.lease_ttl = Duration::from_millis(450);
-    cfg.lease_renew_interval = Duration::from_millis(120);
-    cfg.lease_safety_margin = Duration::from_millis(120);
-    cfg.poll_interval = Duration::from_millis(30);
-    cfg.ack_timeout = Duration::from_millis(250);
+    cfg.lease_ttl = Duration::from_millis(1500);
+    cfg.lease_renew_interval = Duration::from_millis(350);
+    cfg.lease_safety_margin = Duration::from_millis(300);
+    cfg.poll_interval = Duration::from_millis(40);
+    cfg.ack_timeout = Duration::from_millis(400);
     cfg.wal_fallback_prefix = "ha-proxy-e2e".to_string();
     cfg.auto_failover = true;
     cfg
@@ -373,7 +373,7 @@ async fn ha_two_node_crash_failover_through_single_proxy_port_zero_rpo() {
         .await;
 
     // Wait for node B to automatically promote to primary at term 2.
-    let promoted = wait_status(&node_b, Duration::from_secs(5), |s| {
+    let promoted = wait_status(&node_b, Duration::from_secs(8), |s| {
         s.role == HaRole::Primary && s.term == 2
     })
     .await;

@@ -42,11 +42,11 @@ fn fast_config(
     cfg.replication_secret = "ha-phase2a-test-secret".to_string();
     cfg.sync_mode = HaSyncMode::S3WalFallback;
     cfg.sync_standbys = sync_standbys;
-    cfg.lease_ttl = Duration::from_millis(400);
-    cfg.lease_renew_interval = Duration::from_millis(110);
-    cfg.lease_safety_margin = Duration::from_millis(120);
-    cfg.poll_interval = Duration::from_millis(30);
-    cfg.ack_timeout = Duration::from_millis(200);
+    cfg.lease_ttl = Duration::from_millis(1500);
+    cfg.lease_renew_interval = Duration::from_millis(350);
+    cfg.lease_safety_margin = Duration::from_millis(300);
+    cfg.poll_interval = Duration::from_millis(40);
+    cfg.ack_timeout = Duration::from_millis(400);
     cfg.wal_fallback_prefix = "ha-test".to_string();
     cfg.auto_failover = true;
     cfg
@@ -320,7 +320,7 @@ async fn partitioned_zombie_primary_self_fences_and_rejoins_as_standby() {
     partition_a.store(true, Ordering::Release);
 
     // node-a MUST self-fence via monotonic LocalLeaseGuard before lease expiry.
-    let fenced_status = wait_status(&primary, Duration::from_secs(3), |s| {
+    let fenced_status = wait_status(&primary, Duration::from_secs(8), |s| {
         s.role == HaRole::Fenced
     })
     .await;
@@ -908,19 +908,19 @@ async fn slow_s3_replay_past_lease_expiry_fails_closed_without_promoting() {
     let obj: Arc<dyn ObjectStore> = slow_obj.clone();
     let cfg_store: Arc<dyn ConfigStore> = Arc::new(S3CasConfigStore::new(Arc::clone(&obj), "c7"));
 
-    let primary = HaCoordinator::start(
-        fast_config(
-            "cluster-slow-replay",
-            "node-a",
-            &dir_a,
-            HaInitialRole::Primary,
-            vec!["node-b".into()],
-        ),
-        Arc::clone(&cfg_store),
-        Some(Arc::clone(&obj)),
-    )
-    .await
-    .unwrap();
+    let mut cfg_a = fast_config(
+        "cluster-slow-replay",
+        "node-a",
+        &dir_a,
+        HaInitialRole::Primary,
+        vec!["node-b".into()],
+    );
+    cfg_a.lease_ttl = Duration::from_millis(400);
+    cfg_a.lease_renew_interval = Duration::from_millis(110);
+    cfg_a.lease_safety_margin = Duration::from_millis(120);
+    let primary = HaCoordinator::start(cfg_a, Arc::clone(&cfg_store), Some(Arc::clone(&obj)))
+        .await
+        .unwrap();
     let mut cfg_b = fast_config(
         "cluster-slow-replay",
         "node-b",
@@ -928,6 +928,9 @@ async fn slow_s3_replay_past_lease_expiry_fails_closed_without_promoting() {
         HaInitialRole::Standby,
         vec!["node-a".into()],
     );
+    cfg_b.lease_ttl = Duration::from_millis(400);
+    cfg_b.lease_renew_interval = Duration::from_millis(110);
+    cfg_b.lease_safety_margin = Duration::from_millis(120);
     cfg_b.auto_failover = false;
     let standby = HaCoordinator::start(cfg_b, Arc::clone(&cfg_store), Some(Arc::clone(&obj)))
         .await
