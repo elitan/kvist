@@ -137,7 +137,8 @@ impl Session {
         let mut conjuncts = Vec::new();
         split_and_conjuncts(condition, &mut conjuncts);
         let mut values = Vec::new();
-        if run {
+        // Not for each row of an enclosing query again.
+        if run && self.outer().is_empty() {
             (conjuncts.iter()).for_each(|c| collect_values(c, false, &mut values));
         }
         if values.is_empty() && !has_operand(condition, target) {
@@ -232,10 +233,7 @@ impl Session {
         {
             return Ok(None);
         }
-        // Not for each row of an enclosing query again.
-        if self.outer().is_empty() {
-            self.run_needed_subqueries(planning, target, condition, ctes)?;
-        }
+        self.run_needed_subqueries(planning, target, condition, ctes)?;
         let Cow::Owned(filled) = self.with_known_results(condition) else {
             return Ok(None);
         };
@@ -706,11 +704,23 @@ fn for_each_value(condition: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
     }
 }
 
-/// `condition` as it looks when the values of its subqueries are known.
-pub(super) fn as_if_known(condition: &Expr) -> Expr {
-    let mut condition = condition.clone();
-    for_each_value(&mut condition, &mut |e| *e = Expr::Literal(Value::Null));
-    condition
+/// Does `condition` only need the row once the values of its subqueries are known?
+pub(super) fn only_needs_row_and_values(condition: &Expr) -> bool {
+    match condition {
+        Expr::Subquery(_) => true,
+        Expr::Binary { .. }
+        | Expr::Unary { .. }
+        | Expr::Cast { .. }
+        | Expr::IsNull { .. }
+        | Expr::Between { .. } => {
+            let mut all = true;
+            for_each_child(condition, &mut |e| {
+                all = all && only_needs_row_and_values(e)
+            });
+            all
+        }
+        _ => only_needs_row(condition),
+    }
 }
 
 /// Does [`Session::fill_in`] have something to do?
