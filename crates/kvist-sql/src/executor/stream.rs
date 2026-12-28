@@ -226,6 +226,7 @@ impl RowStream {
                 Ok(true) => false,
                 Ok(false) => return Ok(bytes < max_bytes),
                 // Maybe there is no match for it.
+                Err(e @ (SqlError::ColumnNotRead { .. } | SqlError::Store(_))) => return Err(e),
                 Err(_) => {
                     interrupt.check()?;
                     true
@@ -839,7 +840,7 @@ impl Session {
         // Before the statement, so that no cancel gets lost between two parts.
         let running = self.wait_for_client()?;
         self.channel_actions.clear();
-        let (first, rest) = self.run_statement(|s| {
+        let res = self.run_statement(|s| {
             s.check_tables(&check)?;
             let stmt = &*as_written(s.settled(stmt))?;
             let Statement::Query(query) = stmt else {
@@ -848,7 +849,15 @@ impl Session {
             s.read_first_part(query, params, |s, offer| {
                 s.execute_offering(stmt, params, offer, check_cache)
             })
-        })?;
+        });
+        let (first, rest) = match res {
+            Ok(pair) => pair,
+            Err(e) if e.is_needs_offload() => {
+                running.into_handoff();
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         Ok((first, rest.map(|rest| (rest, running))))
     }
 

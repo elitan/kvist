@@ -903,6 +903,7 @@ impl Session {
         let groups: Vec<String> = match has_aggregates {
             true => match resolve_group_by(sel, &from.0) {
                 Ok(groups) => groups.iter().map(|g| canonical(g, &from.0)).collect(),
+                Err(e) if e.is_needs_offload() => return Err(e),
                 Err(_) => return Ok(None),
             },
             false => Vec::new(),

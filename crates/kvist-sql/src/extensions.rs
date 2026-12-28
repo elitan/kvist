@@ -175,12 +175,17 @@ pub(crate) fn call(name: &str, args: &[Value]) -> SqlResult<Value> {
             let count = count.cast_to(&DataType::Int4)?.as_i64()?.unwrap_or(0);
             random_bytes(count)
         }
-        ("gen_salt", [Value::Text(kind)]) => crate::pgcrypto::gen_salt(kind, None).map(Value::Text),
+        ("gen_salt", [Value::Text(kind)]) => {
+            kvist_store::check_blocking_allowed("pgcrypto_gen_salt")?;
+            crate::pgcrypto::gen_salt(kind, None).map(Value::Text)
+        }
         ("gen_salt", [Value::Text(kind), iter_count]) => {
+            kvist_store::check_blocking_allowed("pgcrypto_gen_salt")?;
             let count = iter_count.cast_to(&DataType::Int4)?.as_i64()?;
             crate::pgcrypto::gen_salt(kind, count).map(Value::Text)
         }
         ("crypt", [Value::Text(password), Value::Text(salt)]) => {
+            kvist_store::check_blocking_allowed("pgcrypto_crypt")?;
             crate::pgcrypto::crypt(password, salt).map(Value::Text)
         }
         ("digest" | "gen_random_bytes" | "gen_salt" | "crypt", _) => {

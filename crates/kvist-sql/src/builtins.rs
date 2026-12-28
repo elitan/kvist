@@ -140,4 +140,82 @@ mod tests {
             assert!(is_builtin(name), "{name} is in pg_proc");
         }
     }
+
+    /// Every volatile builtin must be explicitly classified as either:
+    /// - `PURE_VOLATILE_READS`: changes value per call without mutating shared/session state
+    ///   outside the statement, OR
+    /// - `GUARDED_SIDE_EFFECT_VOLATILES`: mutates session/store/RNG/lock/sequence/reactive state
+    ///   and MUST call `before_side_effect` and return `false` from `function_is_demotable_read`.
+    /// Adding a new volatile builtin without classifying and guarding it fails this test.
+    #[test]
+    fn all_volatile_builtins_are_audited_for_inline_safety() {
+        const PURE_VOLATILE_READS: &[&str] = &[
+            "clock_timestamp",
+            "timeofday",
+            "gen_random_uuid",
+            "uuid_generate_v4",
+            "uuidv7",
+            "gen_uuid_v7",
+            "gen_random_bytes",
+            "gen_salt",
+            "currval",
+            "lastval",
+        ];
+        const GUARDED_SIDE_EFFECT_VOLATILES: &[&str] = &[
+            "random",
+            "set_limit",
+            "set_config",
+            "nextval",
+            "setval",
+            "txid_current",
+            "pg_current_xact_id",
+            "pg_sleep",
+            "pg_notify",
+            "pg_advisory_lock",
+            "pg_advisory_xact_lock",
+            "pg_try_advisory_lock",
+            "pg_try_advisory_xact_lock",
+            "pg_advisory_unlock",
+            "pg_advisory_unlock_all",
+            "kvist_register_read_set",
+            "kvist_unregister_read_set",
+            "kvist_unregister_read_sets_by_prefix",
+        ];
+
+        let mut volatile_names = Vec::new();
+        for name in NAMES
+            .iter()
+            .copied()
+            .chain(crate::pg_catalog::builtin_names())
+            .chain(
+                ["timeofday", "gen_random_bytes", "gen_salt", "pg_sleep"]
+                    .iter()
+                    .copied(),
+            )
+        {
+            if is_volatile_builtin(name) && !volatile_names.contains(&name) {
+                volatile_names.push(name);
+            }
+        }
+        assert!(
+            volatile_names.len() >= 25,
+            "expected >= 25 volatile builtins, found {}",
+            volatile_names.len()
+        );
+        for name in &volatile_names {
+            let in_pure = PURE_VOLATILE_READS.contains(name);
+            let in_guarded = GUARDED_SIDE_EFFECT_VOLATILES.contains(name);
+            assert!(
+                in_pure ^ in_guarded,
+                "volatile builtin `{name}` must be in exactly one of PURE_VOLATILE_READS or GUARDED_SIDE_EFFECT_VOLATILES"
+            );
+            if in_guarded {
+                let stmts = crate::parse_sql(&format!("SELECT {name}()")).unwrap();
+                assert!(
+                    !crate::Session::stmt_is_demotable_read(&stmts[0]),
+                    "guarded volatile builtin `{name}` must NOT be demotable"
+                );
+            }
+        }
+    }
 }

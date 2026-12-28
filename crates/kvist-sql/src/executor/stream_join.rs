@@ -159,6 +159,7 @@ impl Matches {
             match all_hold(&step.filter, row, env) {
                 Ok(true) => {}
                 Ok(false) => continue,
+                Err(e @ (SqlError::ColumnNotRead { .. } | SqlError::Store(_))) => return Err(e),
                 Err(_) => {
                     interrupt.check()?;
                     self.has_failed = true;
@@ -478,6 +479,9 @@ impl Session {
         }
         let ctes = CteMap::new();
         let opened = self.open_groups(sel, &ctes);
+        if kvist_store::offload_triggered() {
+            return Err(SqlError::needs_offload());
+        }
         // This is before all other work, which a join of a few rows would notice.
         if self.finds_few_rows(&opened, params)? {
             return Ok(None);
@@ -487,7 +491,11 @@ impl Session {
             return Ok(None);
         }
         // The usual way runs these joins as well. With an inner join, it may start with another table.
-        let changed = (self.reduce_outer_joins(&opened, &ctes)).or(match opened {
+        let reduced = self.reduce_outer_joins(&opened, &ctes);
+        if kvist_store::offload_triggered() {
+            return Err(SqlError::needs_offload());
+        }
+        let changed = reduced.or(match opened {
             Cow::Owned(sel) => Some(Box::new(sel)),
             Cow::Borrowed(_) => None,
         });
@@ -1253,6 +1261,7 @@ impl Session {
         });
         let parts = match parts {
             Err(e @ SqlError::OutOfMemory(_)) => return Err(e),
+            Err(e) if e.is_needs_offload() => return Err(e),
             Err(_) if gives_up.into_inner() => {
                 self.interrupt.check()?;
                 return Ok(None);

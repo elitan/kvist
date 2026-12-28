@@ -175,7 +175,11 @@ impl Session {
         let plain_tx = self.tx.as_ref().is_none_or(|tx| {
             !tx.aborted && tx.isolation == IsolationLevel::ReadCommitted && !tx.track_reads
         });
-        plain_tx && !self.is_as_of_pinned() && !self.is_tracking_reads() && !self.has_staged_ddl()
+        plain_tx
+            && !self.is_as_of_pinned()
+            && !self.is_tracking_reads()
+            && !self.has_staged_ddl()
+            && !self.has_unsaved_sequences()
     }
 
     /// May fast-path writes run without falling back to `execute_stmt`?
@@ -192,6 +196,7 @@ impl Session {
         f: impl FnOnce(&[u8]) -> R,
     ) -> SqlResult<Option<Option<R>>> {
         self.check_transaction_timeout()?;
+        let prev_used = self.tx.as_ref().map(|tx| tx.used);
         if let Some(tx) = &mut self.tx {
             tx.used = true;
         }
@@ -214,6 +219,12 @@ impl Session {
             Some(OverlayLookup::Unchanged) | None => {
                 match self.store.get_with(&self.branch, physical_key, f) {
                     Ok(row) => row,
+                    Err(StoreError::NeedsOffload) => {
+                        if let (Some(tx), Some(used)) = (&mut self.tx, prev_used) {
+                            tx.used = used;
+                        }
+                        return Err(StoreError::NeedsOffload.into());
+                    }
                     Err(e) => {
                         self.fail_transaction();
                         return Err(e.into());
@@ -345,7 +356,11 @@ impl Session {
                 catalog: vec![table.catalog_key.to_vec()],
                 ..Effects::default()
             };
-            s.commit_or_stage(wb, effects)?;
+            if s.tx.is_some() {
+                s.stage_fast_in_tx(wb, effects)?;
+            } else {
+                s.commit_or_stage(wb, effects)?;
+            }
             Ok(Some(1))
         })
     }
@@ -391,12 +406,23 @@ impl Session {
 
     /// May `stage_commit` keep its thread for longer than a few small writes take?
     pub fn commit_may_block(&self) -> bool {
+        const MAX_INLINE_COMMIT_OVERLAY_BYTES: usize = 64 * 1024;
         self.tx.as_ref().is_some_and(|tx| {
             // The other levels lock their rows now, `READ COMMITTED` did it earlier.
             tx.isolation != IsolationLevel::ReadCommitted
                 || tx.overlay.len() > 64
                 || tx.overlay.has_deleted_ranges()
+                || tx.overlay.pending_bytes() > MAX_INLINE_COMMIT_OVERLAY_BYTES
                 || !tx.deferred_unique.is_empty()
         })
+    }
+
+    /// Whether `stage_commit` may stage WAL records (writes or unsaved sequences) and must
+    /// therefore run off the Tokio worker thread.
+    pub fn commit_writes_wal(&self) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| !tx.aborted && (!tx.staged.is_empty() || !tx.overlay.is_empty()))
+            || self.has_unsaved_sequences()
     }
 }

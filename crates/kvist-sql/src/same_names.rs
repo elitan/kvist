@@ -791,6 +791,7 @@ impl Settler<'_> {
             (None, None) => match self.tables.schema_of(name) {
                 Ok(Some(schema)) => Of::Schema(schema.to_ascii_lowercase()),
                 Ok(None) => Of::Other,
+                Err(e) if e.is_needs_offload() => return Err(e),
                 Err(_) => Of::Unknown,
             },
         };

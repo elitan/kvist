@@ -55,6 +55,9 @@ fn trailing_escape_error() -> SqlError {
 
 /// SQL `LIKE` / `ILIKE` pattern matching (`%` = 0+ chars, `_` = 1 char, `\` = escape).
 pub fn sql_like(text: &str, pattern: &str, case_insensitive: bool) -> SqlResult<bool> {
+    if (text.len() > 2048 || pattern.len() > 128) && kvist_store::is_inline_attempt() {
+        return Err(SqlError::needs_offload());
+    }
     if text.len() >= 1024
         && pattern.len() >= 16
         && let Some(compiled) = LikePattern::compile(pattern, case_insensitive)

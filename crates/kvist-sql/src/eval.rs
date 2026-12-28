@@ -1880,6 +1880,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             }
         }
         "txid_current" | "pg_current_xact_id" => {
+            crate::interrupt::before_side_effect("txid_current")?;
             count_volatile_call();
             Ok(Value::Int64(1))
         }
@@ -2239,6 +2240,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             ))
         }
         "random" => {
+            crate::interrupt::before_side_effect("random")?;
             count_volatile_call();
             use std::sync::atomic::{AtomicU64, Ordering};
             static SEED: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
@@ -2526,6 +2528,9 @@ fn eval_array_fill(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
             code: "54000",
             message: "array size exceeds the maximum allowed".into(),
         });
+    }
+    if total > 1_024 || total.saturating_mul(elem_bytes) > 64 * 1024 {
+        kvist_store::check_blocking_allowed("array_fill")?;
     }
 
     let mut current = val.clone();

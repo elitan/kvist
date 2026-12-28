@@ -330,7 +330,7 @@ pub fn similarity(a: &str, b: &str) -> f32 {
 /// repeat, which would take quadratic time in a text like `aaaa...`.
 pub fn word_similarity(needle: &str, text: &str, strict: bool) -> SqlResult<f32> {
     /// Trigrams to look at between two looks at the clock.
-    const CHECK_EVERY: usize = 1 << 20;
+    const CHECK_EVERY: usize = 4_096;
 
     let needles: HashSet<Trigram> = ordered_trigrams(needle).into_iter().collect();
     // A number for each different trigram of the text, and whether it is in `needle`.
@@ -340,7 +340,11 @@ pub fn word_similarity(needle: &str, text: &str, strict: bool) -> SqlResult<f32>
     // Where words start, and for each trigram whether it ends one.
     let mut starts = Vec::new();
     let mut ends = Vec::new();
+    let mut build_err: SqlResult<()> = Ok(());
     for_each_word(text, |word| {
+        if build_err.is_err() {
+            return;
+        }
         starts.push(ids.len());
         for t in word.windows(3).map(compact) {
             ids.push(*numbers.entry(t).or_insert_with(|| {
@@ -348,11 +352,20 @@ pub fn word_similarity(needle: &str, text: &str, strict: bool) -> SqlResult<f32>
                 wanted.len() - 1
             }));
             ends.push(false);
+            if ids.len().is_multiple_of(CHECK_EVERY)
+                && let Err(e) = kvist_store::check_inline_time()
+                    .map_err(SqlError::from)
+                    .and_then(|()| check_running())
+            {
+                build_err = Err(e);
+                return;
+            }
         }
         if let Some(end) = ends.last_mut() {
             *end = true;
         }
     });
+    build_err?;
 
     // The part that ends at the current position: where it starts, the last position of each
     // different trigram in it, and how many of those are in `needle`.
@@ -380,6 +393,7 @@ pub fn word_similarity(needle: &str, text: &str, strict: bool) -> SqlResult<f32>
         work += last.len();
         if work >= CHECK_EVERY {
             work = 0;
+            kvist_store::check_inline_time()?;
             check_running()?;
         }
         let mut score = share(common, needles.len(), last.len());

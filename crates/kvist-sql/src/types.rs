@@ -970,7 +970,12 @@ impl Value {
             }
             DataType::Jsonb => match self {
                 Self::Jsonb(j) => Ok(Self::Jsonb(j.clone())),
-                Self::Text(s) => format::parse_jsonb(s).map(Self::Jsonb),
+                Self::Text(s) => {
+                    if s.len() > INLINE_MAX_ROW_BYTES && kvist_store::is_inline_attempt() {
+                        return Err(SqlError::needs_offload());
+                    }
+                    format::parse_jsonb(s).map(Self::Jsonb)
+                }
                 _ => Self::jsonb(crate::eval::value_to_json(self.clone())),
             },
             DataType::Vector(dim) => {
@@ -1969,6 +1974,9 @@ pub fn decode_row_without_schema(src: &[u8]) -> SqlResult<Vec<Value>> {
     decode_row_with_capacity(src, 0, &[])
 }
 
+/// Maximum raw stored row or JSONB text size allowed during an inline attempt on a Tokio worker.
+const INLINE_MAX_ROW_BYTES: usize = 32 * 1024;
+
 #[cfg(test)]
 pub(crate) fn decode_row(src: &[u8]) -> SqlResult<Vec<Value>> {
     decode_row_with_capacity(src, 0, &[])
@@ -1979,6 +1987,9 @@ pub(crate) fn decode_row_with_capacity(
     min_capacity: usize,
     missing: &[Value],
 ) -> SqlResult<Vec<Value>> {
+    if src.len() > INLINE_MAX_ROW_BYTES && kvist_store::is_inline_attempt() {
+        return Err(SqlError::needs_offload());
+    }
     let (src, shortened) = split_shortened(src);
     if src.len() < 2 {
         return Err(SqlError::internal("corrupt row payload"));
@@ -2011,6 +2022,9 @@ pub(crate) fn decode_row_into_mask(
     out: &mut [Value],
     missing: &[Value],
 ) -> SqlResult<bool> {
+    if src.len() > INLINE_MAX_ROW_BYTES && kvist_store::is_inline_attempt() {
+        return Err(SqlError::needs_offload());
+    }
     let (src, shortened) = split_shortened(src);
     if src.len() < 2 {
         return Err(SqlError::internal("corrupt row payload"));
@@ -2072,6 +2086,9 @@ pub(crate) fn decode_row_single(
     target_idx: usize,
     missing: &[Value],
 ) -> SqlResult<Value> {
+    if src.len() > INLINE_MAX_ROW_BYTES && kvist_store::is_inline_attempt() {
+        return Err(SqlError::needs_offload());
+    }
     let (src, shortened) = split_shortened(src);
     if src.len() < 2 {
         return Err(SqlError::internal("corrupt row payload"));

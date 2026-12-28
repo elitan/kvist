@@ -66,6 +66,20 @@ pub struct ErrorFields {
 }
 
 impl SqlError {
+    /// Construct the internal unwind signal asking the wire server to offload the current statement.
+    /// Always sets the thread-local sticky flag so any accidental error-swallow is detected.
+    #[inline]
+    pub fn needs_offload() -> Self {
+        kvist_store::mark_offload_triggered();
+        Self::Store(StoreError::NeedsOffload)
+    }
+
+    /// Returns `true` if this error is the internal inline-to-offload unwind signal.
+    #[inline]
+    pub fn is_needs_offload(&self) -> bool {
+        matches!(self, Self::Store(StoreError::NeedsOffload))
+    }
+
     /// Rebuilds a `Pg` or `Detailed` error from saved SQLSTATE, message and optional fields.
     pub(crate) fn from_parts(
         code: &'static str,

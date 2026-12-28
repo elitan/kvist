@@ -540,6 +540,7 @@ impl Walk<'_> {
         if t.is_array && matches!(v, Value::Text(_) | Value::Array(_)) {
             match v.cast_to(&DataType::Array(Box::new(DataType::Text))) {
                 Ok(array) => *v = array,
+                Err(e) if e.is_needs_offload() => return Err(e),
                 Err(e) if matches!(self.task, Task::Order { checks: true, .. }) => return Err(e),
                 // It has no items that could matter.
                 Err(_) => {}

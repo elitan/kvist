@@ -1076,6 +1076,7 @@ fn base_scan_work(
         ScanPlan::NoRows { .. } => return Ok(Some((0, 0))),
         _ => match crate::key_lookup::work_of(planning, schema, base) {
             Ok(w) => w,
+            Err(e) if e.is_needs_offload() => return Err(e),
             Err(_) => {
                 planning.interrupt.check()?;
                 return Ok(None);

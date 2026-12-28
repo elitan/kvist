@@ -43,6 +43,9 @@ impl Tables for Session {
             describer.add_cte(cte, *recursive, None);
         }
         let (names, _) = describer.factor(of, &Default::default(), None);
+        if kvist_store::offload_triggered() {
+            return Err(SqlError::needs_offload());
+        }
         let names = names.into_iter().map(|(_, name)| name).collect();
         Ok((!describer.is_unsure()).then_some(names))
     }

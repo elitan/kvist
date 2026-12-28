@@ -87,29 +87,43 @@ fn global_cache() -> &'static Mutex<GlobalCache> {
     GLOBAL.get_or_init(|| Mutex::new(GlobalCache::default()))
 }
 
-thread_local! {
-    /// Tiny lock-free per-thread MRU ring of shared `Arc<Regex>` handles.
-    static CACHE: RefCell<VecDeque<(CacheKey, Arc<Regex>)>> = const { RefCell::new(VecDeque::new()) };
+/// Maximum regex haystack and pattern sizes allowed during an inline attempt on a Tokio worker.
+const INLINE_MAX_REGEX_TEXT: usize = 2048;
+const INLINE_MAX_REGEX_PATTERN: usize = 128;
+
+#[inline]
+fn check_inline_regex(text: &str, pattern: &str) -> SqlResult<()> {
+    if (text.len() > INLINE_MAX_REGEX_TEXT || pattern.len() > INLINE_MAX_REGEX_PATTERN)
+        && kvist_store::is_inline_attempt()
+    {
+        return Err(SqlError::needs_offload());
+    }
+    Ok(())
 }
 
-fn tls_get(pattern: &str, compile: CompileFlags) -> Option<Arc<Regex>> {
+thread_local! {
+    /// Tiny lock-free per-thread MRU ring of shared `Arc<Regex>` handles and estimated NFA bytes.
+    static CACHE: RefCell<VecDeque<(CacheKey, Arc<Regex>, usize)>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn tls_get(pattern: &str, compile: CompileFlags) -> Option<(Arc<Regex>, usize)> {
     CACHE.with_borrow(|cache| {
         cache
             .iter()
-            .find(|((p, f), _)| *f == compile && p == pattern)
-            .map(|(_, re)| Arc::clone(re))
+            .find(|((p, f), _, _)| *f == compile && p == pattern)
+            .map(|(_, re, est)| (Arc::clone(re), *est))
     })
 }
 
-fn tls_put(key: CacheKey, re: Arc<Regex>) {
+fn tls_put(key: CacheKey, re: Arc<Regex>, est_bytes: usize) {
     CACHE.with_borrow_mut(|cache| {
-        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+        if let Some(pos) = cache.iter().position(|(k, _, _)| *k == key) {
             cache.remove(pos);
         }
         if cache.len() >= TLS_CACHE_SIZE {
             cache.pop_back();
         }
-        cache.push_front((key, re));
+        cache.push_front((key, re, est_bytes));
     });
 }
 
@@ -142,7 +156,10 @@ fn compile_regex(pattern: &str, compile: CompileFlags) -> SqlResult<(Arc<Regex>,
 }
 
 fn get_or_compile_with(pattern: &str, compile: CompileFlags) -> SqlResult<Arc<Regex>> {
-    if let Some(re) = tls_get(pattern, compile) {
+    if let Some((re, est_bytes)) = tls_get(pattern, compile) {
+        if est_bytes > SMALL_BYTES && kvist_store::is_inline_attempt() {
+            return Err(SqlError::needs_offload());
+        }
         return Ok(re);
     }
     let key = (pattern.to_string(), compile);
@@ -152,11 +169,18 @@ fn get_or_compile_with(pattern: &str, compile: CompileFlags) -> SqlResult<Arc<Re
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((re, est_bytes)) = cache.get(&key) {
             drop(cache);
+            if est_bytes > SMALL_BYTES && kvist_store::is_inline_attempt() {
+                return Err(SqlError::needs_offload());
+            }
             if est_bytes <= MEDIUM_BYTES {
-                tls_put(key, Arc::clone(&re));
+                tls_put(key, Arc::clone(&re), est_bytes);
             }
             return Ok(re);
         }
+    }
+    // Never compile an uncached regex on a Tokio worker thread.
+    if kvist_store::is_inline_attempt() {
+        return Err(SqlError::needs_offload());
     }
     // Compile outside the global lock so slow regex builds never stall other sessions.
     let (compiled, est_bytes) = compile_regex(pattern, compile)?;
@@ -167,7 +191,7 @@ fn get_or_compile_with(pattern: &str, compile: CompileFlags) -> SqlResult<Arc<Re
         cache.insert_or_get(key.clone(), compiled, est_bytes)
     };
     if est_bytes <= MEDIUM_BYTES {
-        tls_put(key, Arc::clone(&shared));
+        tls_put(key, Arc::clone(&shared), est_bytes);
     }
     Ok(shared)
 }
@@ -202,6 +226,7 @@ fn with_regex_compile<T>(
 }
 
 pub fn is_match(text: &str, pattern: &str, ignore_case: bool) -> SqlResult<bool> {
+    check_inline_regex(text, pattern)?;
     with_regex(pattern, ignore_case, |re| re.is_match(text))
 }
 
@@ -476,6 +501,7 @@ pub fn translate_similar(pattern: &str, escape: Option<&str>) -> SqlResult<Strin
 
 /// Match `text` against a pattern already converted by [`translate_similar`].
 pub fn is_similar_match(text: &str, translated: &str) -> SqlResult<bool> {
+    check_inline_regex(text, translated)?;
     let compile = CompileFlags {
         ignore_case: false,
         multi_line: false,
@@ -489,6 +515,7 @@ pub fn is_similar_match(text: &str, translated: &str) -> SqlResult<bool> {
 
 /// The first match, or its first group if the pattern has one.
 pub fn first_match(text: &str, pattern: &str) -> SqlResult<Option<String>> {
+    check_inline_regex(text, pattern)?;
     with_regex(pattern, false, |re| {
         let found = re.captures(text)?;
         let part = found.get(usize::from(found.len() > 1))?;
@@ -512,6 +539,7 @@ pub fn match_first(
     pattern: &str,
     flags: Flags,
 ) -> SqlResult<Option<Vec<Option<String>>>> {
+    check_inline_regex(text, pattern)?;
     with_regex_flags(pattern, flags, |re| {
         let found = re.captures(text)?;
         Some(extract_groups(re, &found))
@@ -520,6 +548,7 @@ pub fn match_first(
 
 /// All matches (or just the first if `!flags.global`), each as its capturing groups.
 pub fn match_all(text: &str, pattern: &str, flags: Flags) -> SqlResult<Vec<Vec<Option<String>>>> {
+    check_inline_regex(text, pattern)?;
     with_regex_flags(pattern, flags, |re| {
         if !flags.global {
             return re
@@ -538,6 +567,7 @@ pub fn match_all(text: &str, pattern: &str, flags: Flags) -> SqlResult<Vec<Vec<O
 /// the end of `text` are skipped so e.g. `split("abc", "") == ["a", "b", "c"]` and
 /// `split("", "") == [""]`.
 pub fn split(text: &str, pattern: &str, flags: Flags) -> SqlResult<Vec<String>> {
+    check_inline_regex(text, pattern)?;
     with_regex_flags(pattern, flags, |re| {
         let mut out = Vec::new();
         let mut prev_end = 0;
@@ -646,6 +676,7 @@ pub fn replace(
     (start, nth): (usize, usize),
     flags: Flags,
 ) -> SqlResult<String> {
+    check_inline_regex(text, pattern)?;
     with_regex_flags(pattern, flags, |re| {
         let mut out = String::with_capacity(text.len());
         // Up to where `text` is in `out`, and where to look for the next match.

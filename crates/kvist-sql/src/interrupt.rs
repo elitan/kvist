@@ -16,6 +16,9 @@ use crate::memory::DEFAULT_WORK_MEM_BYTES;
 const WORK_PER_CHECK: usize = 1 << 20;
 /// So that is every 1,024 rows.
 const WORK_PER_ROW: usize = 1 << 10;
+/// Maximum work allowed on a Tokio worker during an inline attempt (~128 rows / ~50–100 µs CPU)
+/// before unwinding to the low-priority offload pool.
+const INLINE_WORK_LIMIT: usize = 128 * WORK_PER_ROW;
 
 #[cfg(test)]
 thread_local!(static ROWS: Cell<u32> = const { Cell::new(0) });
@@ -249,6 +252,10 @@ pub struct Interrupt {
     running: Mutex<RunState>,
     /// It is made of several steps, which don't start and finish on their own.
     in_steps: AtomicBool,
+    /// Set when an inline attempt unwinds with `NeedsOffload` and hands off directly to an
+    /// offloaded re-run: preserves `running`, `cancelled`, and `deadline` across the handoff so
+    /// `statement_timeout` counts from the first start and concurrent cancels are never lost.
+    handoff: AtomicBool,
     cancelled: AtomicBool,
     /// Running statement was proactively shed under global query memory pressure (`53200`).
     oom_shed: AtomicBool,
@@ -319,6 +326,32 @@ pub(crate) fn switch_running(interrupt: Option<Arc<Interrupt>>) {
 /// Fails if the statement that runs on this thread has to stop.
 pub(crate) fn check_running() -> SqlResult<()> {
     RUNNING.with_borrow(|i| i.as_ref().map_or(Ok(()), |i| i.check()))
+}
+
+/// Reset the thread-local work counter at the start of a statement. During an inline attempt on a
+/// Tokio worker, pre-bias `WORK` so `tick()` / `count_work()` unwind with `NeedsOffload` after
+/// `INLINE_WORK_LIMIT` work units without adding any branch to the per-row fast path.
+#[inline]
+pub(crate) fn reset_work_for_statement() {
+    if kvist_store::is_inline_attempt() {
+        WORK.set(WORK_PER_CHECK - INLINE_WORK_LIMIT);
+    } else {
+        WORK.set(0);
+    }
+}
+
+/// Fail with `NeedsOffload` if running inline on a Tokio worker, before any irreversible side
+/// effect (sequence increment, advisory lock, `set_config`, `pg_notify`, write, user function).
+/// On an offload thread, permanently disarms CPU-priority demotion for this statement so a
+/// side-effecting call (e.g. a writing function reached via a view or RLS policy) never drops
+/// to `nice +15`.
+#[inline]
+pub(crate) fn before_side_effect(_site: &'static str) -> SqlResult<()> {
+    if kvist_store::is_inline_attempt() {
+        return Err(SqlError::needs_offload());
+    }
+    kvist_store::disarm_offload_demote();
+    Ok(())
 }
 
 /// Count `steps` of a long calculation. Looks at the clock now and then.
@@ -396,6 +429,11 @@ fn spend_budget() -> SqlResult<()> {
 
 #[cold]
 fn check_after_work() -> SqlResult<()> {
+    if kvist_store::is_inline_attempt() {
+        WORK.set(0);
+        return Err(SqlError::needs_offload());
+    }
+    kvist_store::maybe_demote_offload_thread();
     spend_budget()?;
     // Without a statement, the next `tick` looks.
     if RUNNING.with_borrow(Option::is_some) {
@@ -567,6 +605,12 @@ impl Interrupt {
         if self.in_steps.load(Ordering::Relaxed) {
             return self.current_generation();
         }
+        if self.handoff.swap(false, Ordering::AcqRel) {
+            // Continuation of an inline attempt that bailed with `NeedsOffload`: keep `running`,
+            // `cancelled`, and the original `deadline`/`tx_deadline` intact.
+            self.lock_timeout.store(lock_timeout, Ordering::Relaxed);
+            return self.current_generation();
+        }
         let after = |ms| match ms {
             0 => 0,
             t => now_ms().saturating_add(t).max(1),
@@ -585,11 +629,29 @@ impl Interrupt {
         state.generation
     }
 
+    /// Preserve `running`, `cancelled`, and `deadline` after an inline attempt bails with
+    /// `NeedsOffload` until the offloaded re-run calls [`Self::start`] (or [`Self::cancel_handoff`]
+    /// aborts it).
+    pub(crate) fn mark_handoff(&self) {
+        self.lock_wait_seen.store(0, Ordering::Relaxed);
+        self.handoff.store(true, Ordering::Release);
+    }
+
+    /// Clean up a pending inline-to-offload handoff if the caller aborts before the offloaded
+    /// re-run starts (e.g., admission timeout, cancel, or task drop).
+    pub fn cancel_handoff(&self) {
+        if self.handoff.swap(false, Ordering::AcqRel) {
+            self.in_steps.store(false, Ordering::Relaxed);
+            self.finish();
+        }
+    }
+
     pub(crate) fn finish(&self) {
         self.lock_wait_seen.store(0, Ordering::Relaxed);
         if self.in_steps.load(Ordering::Relaxed) {
             return;
         }
+        self.handoff.store(false, Ordering::Release);
         let mut state = self.running.lock().unwrap_or_else(|e| e.into_inner());
         state.running = false;
         self.cancelled.store(false, Ordering::Release);
@@ -621,6 +683,7 @@ impl Interrupt {
                 "out of memory: standard-branch query shed due to global query memory pressure",
             ));
         }
+        kvist_store::maybe_demote_offload_thread();
         let deadline = self.deadline.load(Ordering::Relaxed);
         let tx_deadline = self.tx_deadline.load(Ordering::Relaxed);
         let next_look = self.next_look.load(Ordering::Relaxed);
@@ -688,6 +751,10 @@ impl Interrupt {
             return Ok(());
         }
         WORK.set(0);
+        if kvist_store::is_inline_attempt() {
+            return Err(SqlError::needs_offload());
+        }
+        kvist_store::maybe_demote_offload_thread();
         spend_budget()?;
         self.check()
     }
@@ -798,25 +865,42 @@ impl Drop for QueuedWaitGuard<'_> {
 
 /// A statement that runs in steps while its client sends data. It can be cancelled and time out as
 /// a whole, but between the steps whoever waits has to look.
-pub struct ClientWait(Arc<Interrupt>);
+pub struct ClientWait {
+    interrupt: Arc<Interrupt>,
+    handoff: bool,
+}
 
 impl ClientWait {
     /// The statement must have been started.
     pub(crate) fn new(interrupt: Arc<Interrupt>) -> Self {
         interrupt.in_steps.store(true, Ordering::Relaxed);
-        Self(interrupt)
+        Self {
+            interrupt,
+            handoff: false,
+        }
+    }
+
+    /// Disarm `Drop` so an inline `NeedsOffload` unwind preserves `running`, `cancelled`, and
+    /// `deadline` for the offloaded re-run instead of clearing them via `finish()`.
+    pub(crate) fn into_handoff(mut self) {
+        self.handoff = true;
+        self.interrupt.in_steps.store(false, Ordering::Relaxed);
+        self.interrupt.mark_handoff();
     }
 
     /// Fails if the statement has to stop.
     pub fn check(&self) -> SqlResult<()> {
-        self.0.check()
+        self.interrupt.check()
     }
 }
 
 impl Drop for ClientWait {
     fn drop(&mut self) {
-        self.0.in_steps.store(false, Ordering::Relaxed);
-        self.0.finish();
+        if self.handoff {
+            return;
+        }
+        self.interrupt.in_steps.store(false, Ordering::Relaxed);
+        self.interrupt.finish();
     }
 }
 

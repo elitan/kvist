@@ -619,6 +619,8 @@ pub struct PageCache {
     shard_hits: Vec<PaddedCounter>,
     misses: AtomicU64,
     dirty: AtomicUsize,
+    /// Relaxed EWMA of data-page `pread` latency in nanoseconds (`0` = unknown / no reads yet).
+    pread_ewma_ns: AtomicU64,
 }
 
 impl PageCache {
@@ -645,7 +647,15 @@ impl PageCache {
             shard_hits,
             misses: AtomicU64::new(0),
             dirty: AtomicUsize::new(0),
+            pread_ewma_ns: AtomicU64::new(0),
         }
+    }
+
+    /// Current relaxed moving average of data-page `pread` latency in nanoseconds (`0` if no
+    /// cold page has been read yet).
+    #[inline]
+    pub fn page_read_ewma_ns(&self) -> u64 {
+        self.pread_ewma_ns.load(Ordering::Relaxed)
     }
 
     /// Bump GC epoch before recycling any freed `PageId` so thread-local caches invalidate safely.
@@ -765,6 +775,7 @@ impl PageCache {
         page_id: PageId,
         hit: Hit,
     ) -> Result<Arc<Page>> {
+        crate::worker_guard::maybe_inject_inline_offload()?;
         let sidx = Self::shard_idx(page_id);
         let shard_lock = &self.shards[sidx].0;
         {
@@ -780,7 +791,7 @@ impl PageCache {
 
         // Cache miss: read from StorageIo outside any lock!
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let page = Self::read(io, page_id)?;
+        let page = self.read(io, page_id)?;
 
         let mut shard = shard_lock.write();
         if let Some(existing) = shard.pages.get(&page_id) {
@@ -796,11 +807,15 @@ impl PageCache {
         Ok(page)
     }
 
-    fn read(io: &dyn StorageIo, page_id: PageId) -> Result<Arc<Page>> {
+    fn read(&self, io: &dyn StorageIo, page_id: PageId) -> Result<Arc<Page>> {
+        crate::worker_guard::check_page_read_allowed("page_read", &self.pread_ewma_ns)?;
         count_page_read();
         let mut buf = [0u8; PAGE_SIZE];
         let offset = page_id * PAGE_SIZE as u64;
+        let t0 = std::time::Instant::now();
         let n = while_waiting(|| io.read_at(offset, &mut buf))?;
+        let elapsed_ns = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        crate::worker_guard::record_page_read_ns(&self.pread_ewma_ns, elapsed_ns);
         if n < PAGE_SIZE {
             return Err(crate::error::StoreError::CorruptPage {
                 page_id,
@@ -816,11 +831,12 @@ impl PageCache {
         io: &dyn StorageIo,
         page_id: PageId,
     ) -> Result<Arc<Page>> {
+        crate::worker_guard::maybe_inject_inline_offload()?;
         let cached = {
             let shard = self.shard(page_id).read();
             shard.pages.get(&page_id).map(|e| Arc::clone(&e.page))
         };
-        cached.map_or_else(|| Self::read(io, page_id), Ok)
+        cached.map_or_else(|| self.read(io, page_id), Ok)
     }
 
     /// Fast 16-byte Merkle-lite subtree hash lookup without cloning `Arc<Page>` on cache hit!

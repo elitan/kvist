@@ -456,17 +456,17 @@ pub(crate) fn cheapest_scan(
             .filter(|s| s.row_count >= STATS_SEQSCAN_MIN_ROWS)
             .and_then(|stats| secondary_plan_selectivity(&stats, schema, &plan, planning.env))
             .is_some_and(|sel| sel <= SEQSCAN_SELECTIVITY_CUTOFF)
-        && work_of(planning, schema, &plan)
-            .ok()
-            .is_some_and(|w| match w {
-                Work::Range((start, end), _) => {
-                    planning
-                        .view
-                        .kv_pending_writes(start.as_deref(), end.as_deref(), 1)
-                        > 0
-                }
-                Work::Lookups(_) => false,
-            });
+        && match work_of(planning, schema, &plan) {
+            Ok(Work::Range((start, end), _)) => {
+                planning
+                    .view
+                    .kv_pending_writes(start.as_deref(), end.as_deref(), 1)
+                    > 0
+            }
+            Ok(Work::Lookups(_)) => false,
+            Err(e) if e.is_needs_offload() => return Err(e),
+            Err(_) => false,
+        };
     if !reads_table
         && !tracks_reads
         && walk.is_none()
@@ -493,9 +493,13 @@ pub(crate) fn cheapest_scan(
     let lead = if keeps_few { 4 } else { 2 };
 
     // If a key cannot be computed, `plan` reports why.
-    let Ok(own) = Candidate::new(planning, schema, plan.clone()) else {
-        planning.interrupt.check()?;
-        return Ok(wider.unwrap_or(plan));
+    let own = match Candidate::new(planning, schema, plan.clone()) {
+        Ok(c) => c,
+        Err(e) if e.is_needs_offload() => return Err(e),
+        Err(_) => {
+            planning.interrupt.check()?;
+            return Ok(wider.unwrap_or(plan));
+        }
     };
 
     // Those with values for more columns go first. The first one with little to read will do.
@@ -534,7 +538,11 @@ pub(crate) fn cheapest_scan(
                 }
                 // All that this finds has to be sorted in memory.
                 replaces |= keeps_order && !is_in_order(&other);
-                let other = Candidate::new(planning, schema, other).ok();
+                let other = match Candidate::new(planning, schema, other) {
+                    Ok(c) => Some(c),
+                    Err(e) if e.is_needs_offload() => return Err(e),
+                    Err(_) => None,
+                };
                 other.map(|c| Candidate {
                     replaces_scan: replaces.then_some(lead),
                     ..c

@@ -178,9 +178,11 @@ impl LockTable {
         owner: u64,
         mut keep_waiting: impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<RowLockGuard, E> {
+        crate::worker_guard::disarm_offload_demote();
         if let Some(guard) = self.try_lock(&key, owner) {
             return Ok(guard);
         }
+        crate::worker_guard::check_blocking_allowed("row_lock")?;
         struct Unpark(std::thread::Thread);
         impl Wake for Unpark {
             fn wake(self: Arc<Self>) {
@@ -297,9 +299,11 @@ impl LockTable {
         for_tx: bool,
         mut keep_waiting: impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
+        crate::worker_guard::disarm_offload_demote();
         if self.try_lock_advisory(key, owner, for_tx) {
             return Ok(());
         }
+        crate::worker_guard::check_blocking_allowed("advisory_lock")?;
         struct Waiting<'a>(&'a LockTable, u64);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {

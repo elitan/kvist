@@ -74,11 +74,15 @@ impl Relations {
 }
 
 /// `OnceLock::get_or_init` for a loader that can fail.
+/// Never stores into the shared `OnceLock` if an inline attempt already triggered offload.
 fn get_or_load<T>(cell: &OnceLock<T>, load: impl FnOnce() -> SqlResult<T>) -> SqlResult<&T> {
     if let Some(v) = cell.get() {
         return Ok(v);
     }
     let v = load()?;
+    if kvist_store::offload_triggered() {
+        return Err(crate::SqlError::needs_offload());
+    }
     Ok(cell.get_or_init(|| v))
 }
 

@@ -227,8 +227,14 @@ impl Session {
             scopes: vec![describer.from(&sel.from, &sel.joins, None).0],
             found: Vec::new(),
         };
+        if kvist_store::offload_triggered() {
+            return Err(SqlError::needs_offload());
+        }
         if let Some(mut wc) = sel.where_clause.clone() {
             levels.expr(&describer, &mut wc);
+            if kvist_store::offload_triggered() {
+                return Err(SqlError::needs_offload());
+            }
             if !levels.found.is_empty() {
                 let message = if levels.found.iter().any(is_grouping_call) {
                     "grouping operations are not allowed in WHERE"
@@ -252,6 +258,9 @@ impl Session {
         }
         if let Some(having) = &mut sel.having {
             levels.expr(&describer, having);
+        }
+        if kvist_store::offload_triggered() {
+            return Err(SqlError::needs_offload());
         }
         Ok((Cow::Owned(sel), levels.found))
     }

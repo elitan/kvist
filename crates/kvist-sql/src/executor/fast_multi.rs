@@ -1285,7 +1285,11 @@ impl FastMultiPlan {
                 session, params, *pk_type, source, *desc, limit, offset, &mut emit,
             ),
         });
-        session.interrupt.finish();
+        if res.as_ref().is_err_and(SqlError::is_needs_offload) {
+            session.interrupt.mark_handoff();
+        } else {
+            session.interrupt.finish();
+        }
         res
     }
 

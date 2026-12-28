@@ -364,6 +364,9 @@ impl Session {
             return Ok(Arc::clone(functions));
         }
         let entries = self.with_view(|v| v.kv_scan_prefix(PREFIX_CAT_FUNCTION))?;
+        if kvist_store::offload_triggered() {
+            return Err(SqlError::needs_offload());
+        }
         let mut cache = self.functions_cache.borrow_mut();
         if let Some((known, functions)) = &mut *cache
             && functions.entries == entries
@@ -385,7 +388,9 @@ impl Session {
             by_name,
             by_id,
         });
-        *cache = Some((version, Arc::clone(&functions)));
+        if !kvist_store::offload_triggered() {
+            *cache = Some((version, Arc::clone(&functions)));
+        }
         Ok(functions)
     }
 
@@ -2149,6 +2154,7 @@ impl Session {
         env: &RowEnv<'_>,
         ctes: &CteMap,
     ) -> SqlResult<Value> {
+        crate::interrupt::before_side_effect("user_function")?;
         let (function, values) = self.bind_call_in(name, function_id, args, env, ctes)?;
         reject_set(&function)?;
         match values {
@@ -2173,6 +2179,7 @@ impl Session {
         Vec<DataType>,
         Vec<Vec<Value>>,
     )> {
+        crate::interrupt::before_side_effect("user_set_function")?;
         let args = (args.iter())
             .map(|e| Ok(self.resolve_expr(e, &[], &[], ctes)?.into_owned()))
             .collect::<SqlResult<Vec<_>>>()?;
@@ -2303,6 +2310,7 @@ impl Session {
     }
 
     pub(super) fn run_routine(&mut self, routine: &Routine) -> SqlResult<Returned> {
+        crate::interrupt::before_side_effect("user_routine")?;
         call(
             Target::Fork(self),
             routine.function(),
@@ -2311,6 +2319,7 @@ impl Session {
     }
 
     pub(super) fn call_do_block(&mut self, block: &crate::plpgsql::Function) -> SqlResult<()> {
+        crate::interrupt::before_side_effect("do_block")?;
         self.check_stack()?;
         let budget = self.budget();
         count_volatile_call();

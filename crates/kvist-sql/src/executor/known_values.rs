@@ -162,8 +162,13 @@ impl Session {
             Err(e) => return self.if_retry_may_help(e).map(|()| None),
         };
         let is_scan = matches!(own, ScanPlan::SeqScan { .. });
-        if !is_scan && cost_of(planning, table, &own).is_ok_and(|cost| cost <= FEW_LOOKUPS) {
-            return Ok(None);
+        if !is_scan {
+            match cost_of(planning, table, &own) {
+                Ok(cost) if cost <= FEW_LOOKUPS => return Ok(None),
+                Ok(_) => {}
+                Err(e) if e.is_needs_offload() => return Err(e),
+                Err(_) => {}
+            }
         }
         let mut is_known = Vec::with_capacity(conjuncts.len());
         let mut filled = Vec::with_capacity(conjuncts.len());
@@ -224,6 +229,7 @@ impl Session {
         let by_key = match has_values {
             true => match plan(condition) {
                 Ok(plan) => Some(plan).filter(|plan| !is_scan(plan)),
+                Err(e) if e.is_needs_offload() => return Err(e),
                 Err(_) => return Ok(None),
             },
             false => None,

@@ -392,6 +392,7 @@ impl Writeback {
                 if shared.cache.dirty_count() < st.limit {
                     return;
                 }
+                crate::worker_guard::assert_blocking_allowed("writeback_throttle");
                 st.protected_waiters += 1;
                 while st.error.is_none()
                     && !st.shutdown
@@ -422,6 +423,7 @@ impl Writeback {
                 if dirty < eff_limit {
                     return;
                 }
+                crate::worker_guard::assert_blocking_allowed("writeback_throttle");
                 let start_flushed = st.flushed_pages;
                 if st.standard_waiters == 0 {
                     st.last_starvation_wake_flushed = st.flushed_pages;

@@ -187,6 +187,11 @@ impl LockTable {
             mode,
             ticket: NEXT_TICKET.fetch_add(1, Ordering::Relaxed),
         };
+        crate::worker_guard::disarm_offload_demote();
+        if self.tables.try_grant(&request) {
+            return Ok(TableLockGuard::new(self, request));
+        }
+        crate::worker_guard::check_blocking_allowed("table_lock")?;
         let waiting = Waiting::start(self, &request);
         let mut suspected = false;
         while !self.tables.try_grant(&request) {
