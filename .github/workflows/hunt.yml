@@ -11,8 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: main-e8b, sha: e8bf01d032e2740ded2fd25548747542f96073ae, with: "" }
-          - { name: prefetch, sha: 56235759d127ac5c836ed152a74eb22c43577970, with: "" }
+          - { name: hashf2, sha: e7856d060a452f58cda7bef1a776ab22680bce7e, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
