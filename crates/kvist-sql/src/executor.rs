@@ -5181,7 +5181,7 @@ impl Session {
             }
             wc => conditions.extend(wc.map(|e| (None, e))),
         }
-        let matches = |values: &[Value]| -> SqlResult<bool> {
+        let all_hold = |conditions: &[Condition], values: &[Value]| -> SqlResult<bool> {
             self.interrupt.tick()?;
             let env = RowEnv {
                 col_names: &names,
@@ -5191,7 +5191,15 @@ impl Session {
                 active_branch: &self.branch,
                 outer: &[],
             };
-            self.all_true(&conditions, &env, ctes)
+            self.all_true(conditions, &env, ctes)
+        };
+        // Another part of the same statement may have been first.
+        let is_unchanged = |rk: &[u8]| match (&self.tx, &before) {
+            (Some(tx), Some(before)) => {
+                let key = [&self.db_prefix, rk].concat();
+                tx.overlay.get(&key) == before.get(&key)
+            }
+            _ => true,
         };
         let has_rowid = schema.has_implicit_rowid();
         if with_ctid {
@@ -5214,6 +5222,26 @@ impl Session {
                 RowIndex::new(keys.collect::<SqlResult<_>>()?, other_rows, &self.interrupt)?
             }
         };
+        // As in `filter_rows`, if all rows are in memory anyway.
+        let first = conditions.iter().position(|(_, e)| is_exists(e));
+        if let (None, Some(n @ 1..)) = (&parts, first) {
+            let rest = conditions.split_off(n);
+            let mut left = Vec::new();
+            for (rk, row) in candidates {
+                if is_unchanged(&rk) && all_hold(&conditions, &row)? {
+                    left.push((rk, row));
+                }
+            }
+            (candidates, conditions) = (left, rest);
+        }
+        let mut subqueries = conditions.iter().filter(|(_, e)| contains_subquery(e));
+        let counts = others.is_none()
+            && conditions.first().is_some_and(|(_, e)| is_exists(e))
+            && subqueries.nth(1).is_none();
+        let all = match &parts {
+            Some(_) if counts => self.rough_rows(schema)?,
+            _ => candidates.len() as u64,
+        };
         let mut rows = Vec::new();
         // These have no other rows to match.
         let parts = parts.into_iter().flatten().enumerate();
@@ -5225,17 +5253,17 @@ impl Session {
                 (rk, row)
             })
         });
-        for candidate in candidates.into_iter().map(Ok).chain(parts) {
+        let candidates = candidates.into_iter().map(Ok).chain(parts);
+        for (i, candidate) in (0..).zip(candidates) {
             let (rk, mut row) = candidate?;
-            if let (Some(tx), Some(before)) = (&self.tx, &before) {
-                // Another part of the same statement was first.
-                let key = [&self.db_prefix, &rk[..]].concat();
-                if tx.overlay.get(&key) != before.get(&key) {
-                    continue;
-                }
+            if counts {
+                self.set_current_row(i, all);
+            }
+            if !is_unchanged(&rk) {
+                continue;
             }
             let Some((other_rows, _)) = &others else {
-                if matches(&row)? {
+                if all_hold(&conditions, &row)? {
                     rows.push((rk, row));
                 }
                 continue;
@@ -5247,7 +5275,7 @@ impl Session {
             for i in 0..hits.map_or(other_rows.len(), <[usize]>::len) {
                 row.truncate(width);
                 row.extend_from_slice(&other_rows[hits.map_or(i, |h| h[i])]);
-                if matches(&row)? {
+                if all_hold(&conditions, &row)? {
                     found = true;
                     break;
                 }
@@ -5255,6 +5283,9 @@ impl Session {
             if found {
                 rows.push((rk, row));
             }
+        }
+        if counts {
+            self.set_current_row(0, 0);
         }
         Ok(Targets { names, types, rows })
     }
@@ -7273,15 +7304,29 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Vec<Vec<Value>>> {
+        // An `EXISTS` is checked alone, so that it is known for how many rows it runs. With a limit,
+        // nobody knows that.
+        let first = (conditions.iter().position(|e| is_exists(e))).filter(|_| limit.is_none());
+        if let Some(n) = first
+            && conditions.len() > 1
+        {
+            let (before, rest) = conditions.split_at(n.max(1));
+            let rows = self.filter_rows(rows, (names, types), before, None, params, ctes)?;
+            return self.filter_rows(rows, (names, types), rest, None, params, ctes);
+        }
         let outer = &self.outer()[..];
         let conditions = conditions.iter().map(|e| &**e).collect();
         let conditions = self.compile_conditions(conditions, names, params);
         let limit = limit.unwrap_or(usize::MAX);
         let mut kept = Vec::with_capacity(rows.len().min(limit));
-        for r in rows {
+        let all = rows.len();
+        for (i, r) in rows.into_iter().enumerate() {
             self.interrupt.tick()?;
             if kept.len() >= limit {
                 break;
+            }
+            if first.is_some() {
+                self.set_current_row(i as u64, all as u64);
             }
             let env = RowEnv {
                 col_names: names,
@@ -7294,6 +7339,9 @@ impl Session {
             if self.all_true(&conditions, &env, ctes)? {
                 kept.push(r);
             }
+        }
+        if first.is_some() {
+            self.set_current_row(0, 0);
         }
         Ok(kept)
     }
@@ -10200,8 +10248,16 @@ impl Session {
         let outer = self.outer();
         let rows = &rows[..rows.len().min(limit.unwrap_or(usize::MAX))];
         let mut out_rows = Vec::with_capacity(rows.len());
-        for r in rows {
+        let counts = has_subquery(projection)
+            && projection.iter().all(|item| match item {
+                SelectItem::Expr { expr, .. } => is_exists(expr) || !contains_subquery(expr),
+                _ => true,
+            });
+        for (i, r) in rows.iter().enumerate() {
             self.interrupt.tick()?;
+            if counts {
+                self.set_current_row(i as u64, rows.len() as u64);
+            }
             let env = RowEnv {
                 col_names: col_bindings,
                 values: r,
@@ -10211,6 +10267,9 @@ impl Session {
                 outer: &outer,
             };
             out_rows.push(self.project_row(projection, &star, &env, ctes)?);
+        }
+        if counts {
+            self.set_current_row(0, 0);
         }
 
         let out_cols = settle_types(out_cols, &mut out_rows);
@@ -12586,6 +12645,11 @@ fn has_real_subquery(expr: &Expr) -> bool {
     );
     for_each_child(expr, &mut |e| found = found || has_real_subquery(e));
     found
+}
+
+/// Is this `EXISTS` or `NOT EXISTS`, which then runs for each row that gets here?
+fn is_exists(expr: &Expr) -> bool {
+    matches!(expr, Expr::Exists { .. })
 }
 
 /// Whether `eval_expr` can't evaluate `expr`, because it runs queries or needs the session.
