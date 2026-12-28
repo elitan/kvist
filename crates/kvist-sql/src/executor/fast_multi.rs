@@ -147,6 +147,12 @@ impl<'a> FastParams<'a> {
     }
 }
 
+fn normalized_role(session: &Session) -> Option<&str> {
+    session
+        .setting("role")
+        .filter(|r| !r.is_empty() && !r.eq_ignore_ascii_case("none"))
+}
+
 /// Scope that invalidates a compiled [`FastMultiPlan`].
 struct MultiPlanScope {
     catalog_ver: u64,
@@ -154,12 +160,12 @@ struct MultiPlanScope {
     branch_id: Option<u64>,
     database: String,
     search_path: Option<String>,
-    role: String,
+    role: Option<String>,
     param_types: Vec<Option<DataType>>,
 }
 
 impl MultiPlanScope {
-    fn of(session: &Session, param_types: &[Option<DataType>]) -> Option<Self> {
+    fn capture(session: &Session) -> Option<(u64, Option<u64>)> {
         if session.has_staged_ddl()
             || session.is_as_of_pinned()
             || !session.pending_settings.borrow().is_empty()
@@ -167,15 +173,24 @@ impl MultiPlanScope {
         {
             return None;
         }
-        Some(Self {
-            catalog_ver: session.visible_catalog_version(),
+        Some((session.visible_catalog_version(), session.branch_id()))
+    }
+
+    fn from_captured(
+        session: &Session,
+        catalog_ver: u64,
+        branch_id: Option<u64>,
+        param_types: &[Option<DataType>],
+    ) -> Self {
+        Self {
+            catalog_ver,
             branch: session.branch().to_string(),
-            branch_id: session.branch_id(),
+            branch_id,
             database: session.database().to_string(),
             search_path: session.setting("search_path").map(str::to_string),
-            role: session.current_role(),
+            role: normalized_role(session).map(str::to_string),
             param_types: param_types.to_vec(),
-        })
+        }
     }
 
     fn matches(&self, session: &Session, param_types: &[Option<DataType>]) -> bool {
@@ -187,7 +202,7 @@ impl MultiPlanScope {
             && self.param_types.as_slice() == param_types
             && session.pending_settings.borrow().is_empty()
             && session.fork.borrow().is_none()
-            && self.role == session.current_role()
+            && self.role.as_deref() == normalized_role(session)
             && !session.has_staged_ddl()
             && !session.is_as_of_pinned()
     }
@@ -938,6 +953,86 @@ fn coerce_array_item(
     }
 }
 
+fn is_simple_col_ref(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identifier(_) => true,
+        Expr::CompoundIdent(parts) => parts.len() == 2,
+        _ => false,
+    }
+}
+
+fn projection_is_simple(items: &[SelectItem]) -> bool {
+    !items.is_empty()
+        && items.iter().all(|item| match item {
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => true,
+            SelectItem::Expr { expr, .. } => is_simple_col_ref(expr),
+        })
+}
+
+fn where_is_candidate(expr: &Expr, has_pred: &mut bool) -> bool {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => where_is_candidate(left, has_pred) && where_is_candidate(right, has_pred),
+        e if is_always_true(e) => true,
+        Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } => {
+            *has_pred = true;
+            is_simple_col_ref(left) || is_simple_col_ref(right)
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated: false,
+        } => {
+            *has_pred = true;
+            list.len() <= MAX_IN_LIST_ITEMS && is_simple_col_ref(expr)
+        }
+        Expr::AnyAll {
+            expr,
+            op: BinaryOp::Eq,
+            all: false,
+            ..
+        } => {
+            *has_pred = true;
+            is_simple_col_ref(expr)
+        }
+        _ => false,
+    }
+}
+
+fn literal_bounds_fit(limit: LimitArg, offset: LimitArg) -> bool {
+    let lim = match limit {
+        LimitArg::Int(IntArg::Literal(n)) => {
+            if n < 0 || n as u64 > MAX_FAST_ROWS as u64 {
+                return false;
+            }
+            Some(n as u64)
+        }
+        _ => None,
+    };
+    let off = match offset {
+        LimitArg::Int(IntArg::Literal(n)) => {
+            if n < 0 || n as u64 > MAX_FAST_ROWS as u64 {
+                return false;
+            }
+            Some(n as u64)
+        }
+        _ => None,
+    };
+    if let (Some(l), Some(o)) = (lim, off)
+        && o.saturating_add(l) > MAX_FAST_ROWS as u64
+    {
+        return false;
+    }
+    true
+}
+
 impl FastMultiPlan {
     /// Compile a short secondary-index equality or single-column `PK IN / = ANY` query.
     /// Returns `None` for any query that should use the general executor.
@@ -951,12 +1046,10 @@ impl FastMultiPlan {
         if !session.fast_multi_enabled() {
             return None;
         }
-        let scope = MultiPlanScope::of(session, param_types)?;
+        // Reject non-qualifying AST shapes before touching the catalog or allocating scope strings.
         if !q.with.is_empty() || q.locking.is_some() {
             return None;
         }
-        let limit = LimitArg::of(q.limit.as_ref())?;
-        let offset = LimitArg::of(q.offset.as_ref())?;
         let SetExpr::Select(sel) = &q.body else {
             return None;
         };
@@ -982,6 +1075,23 @@ impl FastMultiPlan {
         if is_system_table_ref(tbl_schema.as_deref(), tbl_name) {
             return None;
         }
+        let wc = sel.where_clause.as_ref()?;
+        let limit = LimitArg::of(q.limit.as_ref())?;
+        let offset = LimitArg::of(q.offset.as_ref())?;
+        if !literal_bounds_fit(limit, offset) {
+            return None;
+        }
+        if !projection_is_simple(&sel.projection) {
+            return None;
+        }
+        let mut has_pred = false;
+        if !where_is_candidate(wc, &mut has_pred) || !has_pred {
+            return None;
+        }
+
+        // Capture catalog_ver before resolving the table so a concurrent DDL commit invalidates
+        // this plan instead of slipping past.
+        let (catalog_ver, branch_id) = MultiPlanScope::capture(session)?;
         let schema = session
             .resolve_table_cached(tbl_schema.as_deref(), tbl_name)
             .ok()??;
@@ -990,7 +1100,6 @@ impl FastMultiPlan {
         }
         let qual = alias.as_deref().unwrap_or(&schema.name);
 
-        let wc = sel.where_clause.as_ref()?;
         let mut conjuncts = Vec::new();
         collect_conjuncts(wc, &mut conjuncts);
         if conjuncts.is_empty() {
@@ -1100,6 +1209,7 @@ impl FastMultiPlan {
             }
         };
 
+        let scope = MultiPlanScope::from_captured(session, catalog_ver, branch_id, param_types);
         Some(Self {
             scope,
             table_id: schema.id,
@@ -1844,6 +1954,23 @@ mod tests {
             compile_sql(
                 &s,
                 "SELECT user_id AS id FROM t WHERE user_id = $1 ORDER BY id DESC LIMIT 5"
+            )
+            .is_none()
+        );
+        // Literal LIMIT/OFFSET exceeding MAX_FAST_ROWS or negative
+        assert!(compile_sql(&s, "SELECT * FROM t WHERE user_id = $1 LIMIT 200").is_none());
+        assert!(
+            compile_sql(&s, "SELECT * FROM t WHERE user_id = $1 LIMIT 100 OFFSET 50").is_none()
+        );
+        assert!(compile_sql(&s, "SELECT * FROM t WHERE user_id = $1 LIMIT -1").is_none());
+        // Early-rejected non-qualifying shapes
+        assert!(compile_sql(&s, "SELECT 1").is_none());
+        assert!(compile_sql(&s, "SELECT COUNT(*) FROM t WHERE user_id = $1").is_none());
+        assert!(compile_sql(&s, "SELECT id FROM t WHERE user_id > $1 LIMIT 5").is_none());
+        assert!(
+            compile_sql(
+                &s,
+                "SELECT a.id FROM t a JOIN t b ON a.user_id = b.id WHERE a.id = $1 LIMIT 5"
             )
             .is_none()
         );

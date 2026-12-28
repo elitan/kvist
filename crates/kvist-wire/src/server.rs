@@ -26,8 +26,7 @@ use kvist_sql::{
     BranchTier, ChannelAction, ClientWait, ColumnInfo, CompiledFor, DataType, FastMultiPlan,
     FastParams, GlobalMemoryBudget, Interrupt, PkUpdate, QueryResult, RowDecoder, RowStream,
     SESSION_TERMINATED, Session, SessionLimits, SqlError, SqlResult, StatementCheckCache,
-    TRANSACTION_TIMEOUT_MESSAGE,
-    TableSchema, Value, parse_one,
+    TRANSACTION_TIMEOUT_MESSAGE, TableSchema, Value, parse_one,
 };
 use kvist_store::{CommitEvent, KvistStore, LOCK_POLL};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -1153,61 +1152,7 @@ impl FastPlan {
                 }
                 return plan.run(session, portal, out);
             }
-            Self::MultiSelect(plan) => {
-                let col_infos = plan.col_infos().unwrap_or(&portal.ps.cols);
-                let params = if portal.fast_i64_valid {
-                    FastParams::Ints(&portal.fast_i64_params[..portal.param_count])
-                } else {
-                    FastParams::Values(&portal.params)
-                };
-                let saved_len = out.len();
-                let _zone_guard = session.use_time_zone();
-                let res = plan.run(session, params, &portal.ps.param_types, |row| {
-                    write_data_row(out, row, col_infos, &portal.result_formats)
-                });
-                return match res {
-                    Ok(Some(rows)) => {
-                        const SELECT_TAGS: [&str; 21] = [
-                            "SELECT 0",
-                            "SELECT 1",
-                            "SELECT 2",
-                            "SELECT 3",
-                            "SELECT 4",
-                            "SELECT 5",
-                            "SELECT 6",
-                            "SELECT 7",
-                            "SELECT 8",
-                            "SELECT 9",
-                            "SELECT 10",
-                            "SELECT 11",
-                            "SELECT 12",
-                            "SELECT 13",
-                            "SELECT 14",
-                            "SELECT 15",
-                            "SELECT 16",
-                            "SELECT 17",
-                            "SELECT 18",
-                            "SELECT 19",
-                            "SELECT 20",
-                        ];
-                        if let Some(tag) = SELECT_TAGS.get(rows as usize) {
-                            write_command_complete(out, tag);
-                        } else {
-                            write_command_complete(out, &format!("SELECT {rows}"));
-                        }
-                        Ok(Some(Affected::returned(rows)))
-                    }
-                    Ok(None) => {
-                        out.truncate(saved_len);
-                        Ok(None)
-                    }
-                    Err(e) => {
-                        out.truncate(saved_len);
-                        session.fail_transaction();
-                        Err(e)
-                    }
-                };
-            }
+            Self::MultiSelect(plan) => return run_multi_select(plan, session, portal, out),
             Self::PkUpdate(plan) if session.allows_fast_write() => {
                 if !plan.scope.matches(session) {
                     return Ok(None);
@@ -1223,6 +1168,68 @@ impl FastPlan {
             Self::PkUpdate(_) | Self::KeylessInsert(_) => return Ok(None),
         };
         Ok(written.map(|(tag, n)| complete(out, &format!("{tag} {n}"))))
+    }
+}
+
+#[inline(never)]
+fn run_multi_select(
+    plan: &FastMultiPlan,
+    session: &mut Session,
+    portal: &Portal,
+    out: &mut BytesMut,
+) -> SqlResult<Option<Affected>> {
+    let col_infos = plan.col_infos().unwrap_or(&portal.ps.cols);
+    let params = if portal.fast_i64_valid {
+        FastParams::Ints(&portal.fast_i64_params[..portal.param_count])
+    } else {
+        FastParams::Values(&portal.params)
+    };
+    let saved_len = out.len();
+    let _zone_guard = session.use_time_zone();
+    let res = plan.run(session, params, &portal.ps.param_types, |row| {
+        write_data_row(out, row, col_infos, &portal.result_formats)
+    });
+    match res {
+        Ok(Some(rows)) => {
+            const SELECT_TAGS: [&str; 21] = [
+                "SELECT 0",
+                "SELECT 1",
+                "SELECT 2",
+                "SELECT 3",
+                "SELECT 4",
+                "SELECT 5",
+                "SELECT 6",
+                "SELECT 7",
+                "SELECT 8",
+                "SELECT 9",
+                "SELECT 10",
+                "SELECT 11",
+                "SELECT 12",
+                "SELECT 13",
+                "SELECT 14",
+                "SELECT 15",
+                "SELECT 16",
+                "SELECT 17",
+                "SELECT 18",
+                "SELECT 19",
+                "SELECT 20",
+            ];
+            if let Some(tag) = SELECT_TAGS.get(rows as usize) {
+                write_command_complete(out, tag);
+            } else {
+                write_command_complete(out, &format!("SELECT {rows}"));
+            }
+            Ok(Some(Affected::returned(rows)))
+        }
+        Ok(None) => {
+            out.truncate(saved_len);
+            Ok(None)
+        }
+        Err(e) => {
+            out.truncate(saved_len);
+            session.fail_transaction();
+            Err(e)
+        }
     }
 }
 

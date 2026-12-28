@@ -913,6 +913,47 @@ async fn stale_and_dangling_index_entries_are_rechecked_and_skipped() {
         res.rows,
         vec![vec![Some(b"30".to_vec())], vec![Some(b"40".to_vec())]]
     );
+
+    // Inject 200 stale entries (100..300) between live id=40 and live id=400: still under
+    // MAX_INDEX_SCAN_ENTRIES (256), so fast path succeeds without bailing out.
+    assert_eq!(
+        fast.simple("INSERT INTO items VALUES (400, 7, 'live_400'), (900, 7, 'live_900')")
+            .await
+            .error_code,
+        None
+    );
+    let mut wb = WriteBatch::new("main").with_message("inject 200 stale index entries");
+    for fake_id in 100..300i64 {
+        let rk = encode_row_key_i64_stack(schema.id, fake_id);
+        let ik = encode_index_key(schema.id, idx.id, &[Value::Int64(7)], &rk);
+        wb.put(ik, Vec::new());
+    }
+    servers.store.commit(wb).unwrap();
+
+    for sql in [
+        "SELECT id, name FROM items WHERE grp = $1 LIMIT 5",
+        "SELECT id, name FROM items WHERE grp = $1 ORDER BY id DESC LIMIT 5",
+    ] {
+        assert_same_oneshot(&mut fast, &mut slow, sql, &[23], &[p_str("7")]).await;
+    }
+
+    // Inject 100 more stale entries (500..600 -> 300 total stale entries): fast path emits
+    // id=10, 30, 40, 400 and then exceeds MAX_INDEX_SCAN_ENTRIES (256) before reaching id=900,
+    // bailing out mid-stream and truncating buffered wire bytes cleanly before fallback.
+    let mut wb = WriteBatch::new("main").with_message("inject 100 more stale index entries");
+    for fake_id in 500..600i64 {
+        let rk = encode_row_key_i64_stack(schema.id, fake_id);
+        let ik = encode_index_key(schema.id, idx.id, &[Value::Int64(7)], &rk);
+        wb.put(ik, Vec::new());
+    }
+    servers.store.commit(wb).unwrap();
+
+    for sql in [
+        "SELECT id, name FROM items WHERE grp = $1 LIMIT 5",
+        "SELECT id, name FROM items WHERE grp = $1 ORDER BY id DESC LIMIT 5",
+    ] {
+        assert_same_oneshot(&mut fast, &mut slow, sql, &[23], &[p_str("7")]).await;
+    }
 }
 
 #[tokio::test]
