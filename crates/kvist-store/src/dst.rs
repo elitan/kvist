@@ -5,7 +5,7 @@
 //! epoch GC, and **sudden power cuts with torn writes** against a simple `BTreeMap` oracle.
 //! After a vacuum or a crash, every page of the data file must be in use or free, never both.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -82,7 +82,8 @@ fn audit(store: &KvistStore, ctx: &str) {
     assert!(audit.leaked.is_empty(), "{ctx}: {audit:?}");
 }
 
-/// Run a deterministic simulation with `seed` for `num_ops` randomized operations.
+/// Run a simulation with `seed` for `num_ops` randomized operations. The operations are always the
+/// same for a seed. The order of the writes to disk is not: the store has threads of its own.
 /// Panics with exact seed & op index if any invariant ever diverges from the oracle.
 pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
     let mut rng = StdRng::seed_from_u64(seed);
@@ -110,9 +111,10 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
     .expect("open initial store");
 
     // Reference oracle: branch_name -> BTreeMap<key, val>, snapshot_name -> BTreeMap<key, val>
-    let mut oracle_branches: HashMap<String, BTreeMap<Vec<u8>, Vec<u8>>> = HashMap::new();
+    // Sorted, since a seed picks branches and snapshots by their position.
+    let mut oracle_branches: BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>> = BTreeMap::new();
     oracle_branches.insert("main".into(), BTreeMap::new());
-    let mut oracle_snapshots: HashMap<String, BTreeMap<Vec<u8>, Vec<u8>>> = HashMap::new();
+    let mut oracle_snapshots: BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>> = BTreeMap::new();
 
     let mut next_branch_num = 1usize;
     let mut next_snap_num = 1usize;
@@ -359,9 +361,12 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
                         .collect()
                 };
                 let bases_before = merge_bases(&store);
+                // How many numbers a crash takes depends on what the background threads had written,
+                // which must not change the steps after it.
+                let mut crash_rng = StdRng::seed_from_u64(rng.random());
                 // Inject simulated power loss with torn un-synced writes on BOTH data & WAL!
-                data_io.simulate_crash(&mut rng);
-                wal_io.simulate_crash(&mut rng);
+                data_io.simulate_crash(&mut crash_rng);
+                wal_io.simulate_crash(&mut crash_rng);
                 drop(store);
 
                 // The power can go out again, also in the middle of the recovery.
@@ -381,8 +386,8 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
                     );
                     report.crashes_in_recovery += usize::from(store.is_err());
                     drop(store);
-                    data_io.simulate_crash(&mut rng);
-                    wal_io.simulate_crash(&mut rng);
+                    data_io.simulate_crash(&mut crash_rng);
+                    wal_io.simulate_crash(&mut crash_rng);
                 }
 
                 store = KvistStore::open_with_io(
