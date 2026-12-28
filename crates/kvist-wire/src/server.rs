@@ -2303,6 +2303,49 @@ impl AdmissionGate {
     }
 }
 
+/// Acquire an admission permit synchronously on the fast path, falling back to async queuing only
+/// when a `Standard` slot is contended. Expands inline so the fast path never constructs a future
+/// or holds `!Sync` `&Session` across an `.await`.
+macro_rules! admit_link {
+    ($link:expr, $session:expr) => {
+        match ($link).gate.try_fast($session) {
+            Some(fast) => fast,
+            None => {
+                ($link)
+                    .gate
+                    .wait_slow($session, ($link).revocation.clone())
+                    .await?
+            }
+        }
+    };
+}
+
+/// Like `admit_link!`, releasing the mutable portal borrow only on the slow queued path and
+/// re-borrowing it from `body` once the slot is granted.
+macro_rules! admit_portal {
+    ($self:expr, $portal:ident, $body:expr) => {
+        match $self.link.gate.try_fast(&$self.session) {
+            Some(fast) => (fast, $portal),
+            None => {
+                let _ = $portal;
+                let slow = $self
+                    .link
+                    .gate
+                    .wait_slow(&$self.session, $self.link.revocation.clone())
+                    .await?;
+                let mut msg = Fields {
+                    buf: &$self.link.read_buf[$body],
+                };
+                let portal = match msg.text()? {
+                    "" => $self.unnamed_portal.as_mut(),
+                    name => $self.portals.get_mut(name),
+                };
+                (slow, portal.ok_or_else(|| undefined_portal(""))?)
+            }
+        }
+    };
+}
+
 /// The bytes to and from a client.
 struct Link {
     stream: ClientStream<WireStream>,
@@ -2482,14 +2525,7 @@ impl Link {
         // All messages are complete here, so this may also ask whether the client is still there.
         running.map_or(Ok(()), ClientWait::check)?;
         self.check_revoked(session)?;
-        let _permit = match self.gate.try_fast(session) {
-            Some(fast) => fast,
-            None => {
-                self.gate
-                    .wait_slow(session, self.revocation.clone())
-                    .await?
-            }
-        };
+        let _permit = admit_link!(self, session);
         Ok(run_sync(|| session.next_rows(stream))?)
     }
 
@@ -3234,15 +3270,7 @@ impl Connection {
 
     async fn commit_implicit(&mut self) -> Result<(), Stop> {
         let mut permit = if self.session.commit_may_block() {
-            match self.link.gate.try_fast(&self.session) {
-                Some(fast) => fast,
-                None => {
-                    self.link
-                        .gate
-                        .wait_slow(&self.session, self.link.revocation.clone())
-                        .await?
-                }
-            }
+            admit_link!(self.link, &self.session)
         } else {
             None
         };
@@ -3423,13 +3451,8 @@ impl Connection {
     async fn run_simple(&mut self, stmt: &Statement) -> Result<Cow<'static, str>, Stop> {
         let mut permit = if Self::bypasses_admission(&self.session, stmt) {
             None
-        } else if let Some(fast) = self.link.gate.try_fast(&self.session) {
-            fast
         } else {
-            self.link
-                .gate
-                .wait_slow(&self.session, self.link.revocation.clone())
-                .await?
+            admit_link!(self.link, &self.session)
         };
         if let Statement::Update(upd) = stmt
             && self.session.allows_fast_write()
@@ -3441,15 +3464,7 @@ impl Connection {
         // If `PkUpdatePlan` released its standard permit during async row-lock wait and then
         // fell back to the general executor, re-admit before entering `block_in_place`.
         if permit.is_none() && !Self::bypasses_admission(&self.session, stmt) {
-            permit = match self.link.gate.try_fast(&self.session) {
-                Some(fast) => fast,
-                None => {
-                    self.link
-                        .gate
-                        .wait_slow(&self.session, self.link.revocation.clone())
-                        .await?
-                }
-            };
+            permit = admit_link!(self.link, &self.session);
         }
         let (mut qr, rest) = match stmt {
             stmt if self.session.can_stream(stmt) => {
@@ -3804,24 +3819,8 @@ impl Connection {
         }
         let (mut permit, portal) = if Self::bypasses_admission(&self.session, &ps.stmt) {
             (None, portal)
-        } else if let Some(fast) = self.link.gate.try_fast(&self.session) {
-            (fast, portal)
         } else {
-            // Release the portal borrow only on the slow queued path, then re-borrow after wait.
-            let _ = portal;
-            let slow = self
-                .link
-                .gate
-                .wait_slow(&self.session, self.link.revocation.clone())
-                .await?;
-            let mut msg = Fields {
-                buf: &self.link.read_buf[body.clone()],
-            };
-            let portal = match msg.text()? {
-                "" => self.unnamed_portal.as_mut(),
-                name => self.portals.get_mut(name),
-            };
-            (slow, portal.ok_or_else(|| undefined_portal(""))?)
+            admit_portal!(self, portal, body.clone())
         };
         if let Some(plan) = &ps.fast_plan
             && max_rows == 0
@@ -3843,25 +3842,9 @@ impl Connection {
         // If `FastPlan::PkUpdate` released its standard permit during async row-lock wait and
         // fell back to the general executor, re-admit before entering `block_in_place`.
         let portal = if permit.is_none() && !Self::bypasses_admission(&self.session, &ps.stmt) {
-            if let Some(fast) = self.link.gate.try_fast(&self.session) {
-                permit = fast;
-                portal
-            } else {
-                let _ = portal;
-                permit = self
-                    .link
-                    .gate
-                    .wait_slow(&self.session, self.link.revocation.clone())
-                    .await?;
-                let mut msg = Fields {
-                    buf: &self.link.read_buf[body],
-                };
-                let portal = match msg.text()? {
-                    "" => self.unnamed_portal.as_mut(),
-                    name => self.portals.get_mut(name),
-                };
-                portal.ok_or_else(|| undefined_portal(""))?
-            }
+            let (p, portal) = admit_portal!(self, portal, body);
+            permit = p;
+            portal
         } else {
             portal
         };
@@ -3959,15 +3942,7 @@ impl Connection {
 
     /// `COPY ... TO STDOUT`. Rows are read and sent in parts.
     async fn copy_out(&mut self, stmt: &Statement) -> Result<String, Stop> {
-        let permit = match self.link.gate.try_fast(&self.session) {
-            Some(fast) => fast,
-            None => {
-                self.link
-                    .gate
-                    .wait_slow(&self.session, self.link.revocation.clone())
-                    .await?
-            }
-        };
+        let permit = admit_link!(self.link, &self.session);
         let session = &mut self.session;
         let mut copy = run_sync(|| session.begin_copy_out(stmt))?;
         drop(permit);
@@ -3987,15 +3962,7 @@ impl Connection {
             .collect();
         let mut sent = 0;
         while let Some(rows) = {
-            let _permit = match self.link.gate.try_fast(&self.session) {
-                Some(fast) => fast,
-                None => {
-                    self.link
-                        .gate
-                        .wait_slow(&self.session, self.link.revocation.clone())
-                        .await?
-                }
-            };
+            let _permit = admit_link!(self.link, &self.session);
             let session = &self.session;
             run_sync(|| session.copy_out_rows(&mut copy))?
         } {
@@ -4086,15 +4053,7 @@ impl Connection {
                 }
             }
             if at_end || copy.ready_bytes().is_none_or(|n| n >= COPY_CHUNK_BYTES) {
-                let _permit = match self.link.gate.try_fast(&self.session) {
-                    Some(fast) => fast,
-                    None => {
-                        self.link
-                            .gate
-                            .wait_slow(&self.session, self.link.revocation.clone())
-                            .await?
-                    }
-                };
+                let _permit = admit_link!(self.link, &self.session);
                 let session = &mut self.session;
                 copied += run_sync(|| session.copy_rows(&mut copy))?;
             }

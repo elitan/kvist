@@ -2747,7 +2747,7 @@ impl Session {
             Statement::Commit => {
                 let (tag, staged) = self.stage_commit()?;
                 if let Some(staged) = staged {
-                    staged.wait()?;
+                    self.wait_or_defer_wal_sync(staged)?;
                 }
                 Ok(QueryResult::empty(tag))
             }
