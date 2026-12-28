@@ -12,7 +12,7 @@ jobs:
       matrix:
         include:
           - { name: main-c39, sha: c39704767c18725b88858440506a259db33ffc82, with: "" }
-          - { name: pr352, sha: 85ddf22fb70c88f6e06399454a84063708e628fd, with: "" }
+          - { name: pr338c, sha: 7f61430b62e7c9b157953dad9d5329dd7963a8b3, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
