@@ -25,7 +25,7 @@ use kvist_sql::types::{check_int_range, encode_value};
 use kvist_sql::{
     BranchTier, ChannelAction, ClientWait, ColumnInfo, CompiledFor, DataType, Interrupt, PkUpdate,
     QueryResult, RowDecoder, RowStream, SESSION_TERMINATED, Session, SessionLimits, SqlError,
-    SqlResult, TRANSACTION_TIMEOUT_MESSAGE, TableSchema, Value, parse_one,
+    SqlResult, StatementCheckCache, TRANSACTION_TIMEOUT_MESSAGE, TableSchema, Value, parse_one,
 };
 use kvist_store::{CommitEvent, KvistStore, LOCK_POLL};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -1464,6 +1464,38 @@ async fn run_statement<'a>(
     }
 }
 
+/// [`run_statement`] for a prepared statement, reusing its [`StatementCheckCache`].
+async fn run_prepared_statement<'a>(
+    session: &mut Session,
+    ps: &PreparedStmt,
+    params: &[Value],
+    permit: &mut Option<FastPermit<'a>>,
+) -> SqlResult<QueryResult> {
+    match &ps.stmt {
+        Statement::Commit => Ok(QueryResult::empty(commit(session, permit).await?)),
+        Statement::ReleaseSavepoint(name)
+        | Statement::Rollback {
+            to_savepoint: Some(name),
+        } if session.changes_since_savepoint(name) > 1_000 => run_sync(|| {
+            session.execute_typed_cached(&ps.stmt, params, &ps.param_types, &ps.check_cache)
+        }),
+        Statement::Begin { .. }
+        | Statement::Rollback { .. }
+        | Statement::Savepoint(_)
+        | Statement::ReleaseSavepoint(_)
+        | Statement::Set { .. }
+        | Statement::Show { .. } => {
+            session.execute_typed_cached(&ps.stmt, params, &ps.param_types, &ps.check_cache)
+        }
+        _ => {
+            run_sync_async_wal(session, permit, |s| {
+                s.execute_typed_cached(&ps.stmt, params, &ps.param_types, &ps.check_cache)
+            })
+            .await
+        }
+    }
+}
+
 /// Run a write that commits on its own, but only if all of its rows can be encoded as `formats`.
 fn run_encodable_write(
     session: &mut Session,
@@ -1473,18 +1505,24 @@ fn run_encodable_write(
     told: &[ColumnInfo],
 ) -> SqlResult<QueryResult> {
     let mut row_buf = BytesMut::new();
-    let types = ps.param_types.clone();
     let check = |s: &Session| ps.check_columns(s, told);
-    session.execute_write_checked(&ps.stmt, params, types, check, |session, qr| {
-        check_columns(&qr.columns)?;
-        formats.iter().try_for_each(|&f| check_format(f))?;
-        let cols = encoded_columns(session, ps, told, qr.columns.clone(), formats);
-        let _zone_guard = session.use_time_zone();
-        qr.rows.iter().try_for_each(|row| {
-            row_buf.clear();
-            write_data_row(&mut row_buf, row, &cols, formats)
-        })
-    })
+    session.execute_write_checked_cached(
+        &ps.stmt,
+        params,
+        &ps.param_types,
+        &ps.check_cache,
+        check,
+        |session, qr| {
+            check_columns(&qr.columns)?;
+            formats.iter().try_for_each(|&f| check_format(f))?;
+            let cols = encoded_columns(session, ps, told, qr.columns.clone(), formats);
+            let _zone_guard = session.use_time_zone();
+            qr.rows.iter().try_for_each(|row| {
+                row_buf.clear();
+                write_data_row(&mut row_buf, row, &cols, formats)
+            })
+        },
+    )
 }
 
 /// Binary values are encoded as the types that Describe promised.
@@ -1642,6 +1680,8 @@ struct Prepared {
     param_oids: Vec<i32>,
     /// The same, without those that are just text: PostgreSQL's `unknown`.
     param_types: Vec<Option<DataType>>,
+    /// False for the unnamed statement `""`, which is typically one-shot (`Parse+Bind+Execute`).
+    named: bool,
 }
 
 struct PreparedStmt {
@@ -1650,6 +1690,8 @@ struct PreparedStmt {
     /// The columns it returned when it was prepared.
     cols: Vec<ColumnInfo>,
     describe: Option<DescribeCache>,
+    /// Remembers a successful `check_statement` while catalog/session inputs match.
+    check_cache: StatementCheckCache,
 }
 
 impl std::ops::Deref for PreparedStmt {
@@ -1679,11 +1721,17 @@ impl PreparedStmt {
             write_description(&mut text_wire, &source.stmt, &cols, &[0]);
             DescribeCache { scope, text_wire }
         });
+        let check_cache = if source.named {
+            StatementCheckCache::new()
+        } else {
+            StatementCheckCache::cold()
+        };
         Self {
             source,
             fast_plan,
             cols,
             describe,
+            check_cache,
         }
     }
 
@@ -4091,6 +4139,7 @@ impl Connection {
             tracked,
             param_oids: oids,
             param_types,
+            named: !name.is_empty(),
         };
         let ps = Arc::new(PreparedStmt::new(&self.session, source.into()));
         self.prepared.insert(name.clone(), Arc::clone(&ps));
@@ -4365,29 +4414,30 @@ impl Connection {
             })
             .await?
         } else if self.session.can_stream(&ps.stmt) {
-            let (params, types) = (portal.params(), ps.param_types.clone());
+            let params = portal.params();
             let (session, check) = (&mut self.session, |s: &Session| match told {
                 [] => Ok(()),
                 told => ps.check_columns(s, told),
             });
             let qr;
-            (qr, rest) = run_sync(|| session.execute_in_parts(&ps.stmt, &params, types, check))?;
+            (qr, rest) = run_sync(|| {
+                session.execute_in_parts_cached(
+                    &ps.stmt,
+                    &params,
+                    &ps.param_types,
+                    &ps.check_cache,
+                    check,
+                )
+            })?;
             qr
         } else if told.is_empty() {
             let params = portal.params();
-            run_statement(
-                &mut self.session,
-                &ps.stmt,
-                &params,
-                &ps.param_types,
-                &mut permit,
-            )
-            .await?
+            run_prepared_statement(&mut self.session, ps, &params, &mut permit).await?
         } else {
-            let (params, types) = (portal.params(), ps.param_types.clone());
+            let params = portal.params();
             let check = |s: &Session| ps.check_columns(s, told);
             run_sync_async_wal(&mut self.session, &mut permit, |s| {
-                s.execute_checked(&ps.stmt, &params, types, check)
+                s.execute_checked_cached(&ps.stmt, &params, &ps.param_types, &ps.check_cache, check)
             })
             .await?
         };

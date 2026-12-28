@@ -51,7 +51,7 @@ impl Source<'_> {
             qual: self.qual,
             table: &self.table,
             names: &self.names,
-            rows: self.rows,
+            rows: Some(self.rows),
             conjuncts: self.own.clone(),
             pairs: Vec::new(),
             computed: Vec::new(),

@@ -170,6 +170,7 @@ use computed_keys::WhereOfJoin;
 pub(crate) use constants::is_never_true;
 pub use copy::{CopyIn, CopyOut};
 use derived::Derived;
+pub use describe::StatementCheckCache;
 use describe::{series_name, settle_types, unnest_names, values_types};
 use enums::{EnumType, label_position};
 pub(crate) use enums::{enum_call_argument, row_exprs};
@@ -1388,6 +1389,7 @@ const NO_CATALOG_VERSION: u64 = 0;
 pub struct Session {
     store: KvistStore,
     branch: String,
+    branch_arc: Arc<str>,
     /// The exact branch this session belongs to, not a later one with the same name.
     branch_id: Option<u64>,
     /// Schema version of that branch. `None` like `branch_id`.
@@ -1395,6 +1397,7 @@ pub struct Session {
     /// `store.branch_deletes()` when `branch_id` was last known to be current.
     checked_deletes: Cell<u64>,
     database: String,
+    database_arc: Arc<str>,
     db_prefix: Vec<u8>,
     tx: Option<TxState>,
     /// Session-level historical commit pin (`SET kvist.as_of_commit = <id>`).
@@ -1683,8 +1686,10 @@ impl Session {
         .into_iter()
         .filter_map(|n| Some((n.to_string(), default_setting(n)?.to_string())))
         .collect();
-        let branch = branch.into();
-        let database = database.into();
+        let branch: String = branch.into();
+        let database: String = database.into();
+        let branch_arc: Arc<str> = Arc::from(branch.as_str());
+        let database_arc: Arc<str> = Arc::from(database.as_str());
         // Read the counter first: a branch deleted in between is then noticed later.
         let checked_deletes = Cell::new(store.branch_deletes());
         // Both at once, or they could belong to two branches with the same name.
@@ -1700,7 +1705,9 @@ impl Session {
             references_cache: RefCell::new(None),
             store,
             branch,
+            branch_arc,
             database,
+            database_arc,
             tx: None,
             as_of_commit: None,
             track_reads: false,
@@ -1810,6 +1817,22 @@ impl Session {
             Some(v) => v.get(),
             // The branch did not exist when the session was made.
             None => (self.store.branch_info(&self.branch)).map_or(0, |b| b.catalog.get()),
+        }
+    }
+
+    /// Catalog version currently visible to this statement (tx snapshot, open statement snapshot,
+    /// pinned statement catalog version, or latest branch catalog version).
+    pub(super) fn statement_catalog_version(&self) -> u64 {
+        match &self.tx {
+            Some(tx) => tx.cat_ver,
+            None => {
+                let st = self.statement.borrow();
+                st.snapshot
+                    .as_ref()
+                    .map(|(_, v)| *v)
+                    .or(st.cat_ver)
+                    .unwrap_or_else(|| self.catalog_version())
+            }
         }
     }
 
@@ -2593,8 +2616,27 @@ impl Session {
         types: Vec<Option<DataType>>,
     ) -> SqlResult<QueryResult> {
         *self.param_types.get_mut() = types;
-        let result = self.run_stmt(stmt, params);
+        let result = self.run_stmt(stmt, params, None);
         self.on_own_branch(result)
+    }
+
+    /// [`Self::execute_typed`] reusing a per-prepared-statement [`StatementCheckCache`].
+    pub fn execute_typed_cached(
+        &mut self,
+        stmt: &Statement,
+        params: &[Value],
+        types: &[Option<DataType>],
+        cache: &StatementCheckCache,
+    ) -> SqlResult<QueryResult> {
+        self.set_param_types(types);
+        let result = self.run_stmt(stmt, params, Some(cache));
+        self.on_own_branch(result)
+    }
+
+    pub(super) fn set_param_types(&mut self, types: &[Option<DataType>]) {
+        let dst = self.param_types.get_mut();
+        dst.clear();
+        dst.extend_from_slice(types);
     }
 
     fn begin(
@@ -2743,7 +2785,12 @@ impl Session {
         Ok(())
     }
 
-    fn run_stmt(&mut self, stmt: &Statement, params: &[Value]) -> SqlResult<QueryResult> {
+    fn run_stmt(
+        &mut self,
+        stmt: &Statement,
+        params: &[Value],
+        check_cache: Option<&StatementCheckCache>,
+    ) -> SqlResult<QueryResult> {
         // Nobody wanted those.
         self.channel_actions.clear();
         // Handle transaction control first
@@ -2890,7 +2937,7 @@ impl Session {
                 }
                 Ok(QueryResult::empty("RELEASE"))
             }
-            _ => self.run_statement(|s| s.execute_inner(stmt, params)),
+            _ => self.run_statement(|s| s.execute_offering(stmt, params, None, check_cache)),
         }
     }
 
@@ -3095,7 +3142,7 @@ impl Session {
     }
 
     fn execute_inner(&mut self, stmt: &Statement, params: &[Value]) -> SqlResult<QueryResult> {
-        self.execute_offering(stmt, params, None)
+        self.execute_offering(stmt, params, None, None)
     }
 
     /// `execute_inner`, where a query may end after its first part if there is an `offer`.
@@ -3104,6 +3151,7 @@ impl Session {
         stmt: &Statement,
         params: &[Value],
         offer: Option<&Offer>,
+        check_cache: Option<&StatementCheckCache>,
     ) -> SqlResult<QueryResult> {
         let outer_settings_may_change = self.settings_may_change.replace(true);
         let mut ctid_use = statement_uses_ctid(stmt);
@@ -3125,7 +3173,7 @@ impl Session {
                 (&**settled, None)
             }
         };
-        let res = as_written(self.execute_settled(stmt, params, offer, ctid_use));
+        let res = as_written(self.execute_settled(stmt, params, offer, ctid_use, check_cache));
         self.settings_may_change.set(outer_settings_may_change);
         res
     }
@@ -3136,6 +3184,7 @@ impl Session {
         params: &[Value],
         offer: Option<&Offer>,
         ctid_use: CtidUse,
+        check_cache: Option<&StatementCheckCache>,
     ) -> SqlResult<QueryResult> {
         let is_write_stmt = match stmt {
             Statement::Query(q) => q.with.iter().any(|c| !matches!(c.body, CteBody::Query(_))),
@@ -3179,7 +3228,10 @@ impl Session {
         }
         self.set_ctid_use(ctid_use);
 
-        self.check_statement(stmt)?;
+        match check_cache {
+            Some(cache) => self.check_statement_cached(stmt, cache)?,
+            None => self.check_statement(stmt)?,
+        }
         if self.function_may_write.get() && self.tx.is_none() {
             return self.run_in_own_tx("statement with functions", |s| {
                 s.execute_inner(stmt, params)

@@ -7,7 +7,7 @@ use super::known_keys::OtherRows;
 use super::select::{Bindings, column_of, for_each_child};
 use super::*;
 use crate::key_filter::KeyColumn;
-use crate::key_lookup::{KnownRows, has_one_key};
+use crate::key_lookup::{KnownRows, has_one_key, has_one_key_per_value};
 
 /// Can equal values of these types be compared by key? Others may need a conversion first.
 pub(super) fn same_kind(a: &DataType, b: &DataType) -> bool {
@@ -92,14 +92,56 @@ pub(super) fn equal_pairs(
     pairs
 }
 
+/// True when `pairs` binds all columns of `table`'s primary key or of a unique, non-partial,
+/// non-deferrable B-Tree index to a single non-NULL tuple across all rows in `left`, so at most
+/// one row of `table` can match.
+fn has_single_unique_join_key(
+    left: &[Relation],
+    table: &TableSchema,
+    pairs: &[(usize, usize, usize)],
+) -> bool {
+    let key_is_single = |cols: &[usize]| -> bool {
+        !cols.is_empty()
+            && cols.iter().all(|&r| {
+                let r_ty = &table.columns[r].data_type;
+                if !has_one_key_per_value(r_ty) {
+                    return false;
+                }
+                pairs.iter().any(|&(t, l, pr)| {
+                    if pr != r || t >= left.len() || !same_kind(&left[t].1[l], r_ty) {
+                        return false;
+                    }
+                    let rows = &left[t].2;
+                    let Some(first_row) = rows.first() else {
+                        return false;
+                    };
+                    let first = &first_row[l];
+                    !matches!(first, Value::Null | Value::NotLoaded { .. })
+                        && !first.has_other_keys()
+                        && rows[1..].iter().all(|row| {
+                            !matches!(row[l], Value::NotLoaded { .. }) && row[l] == *first
+                        })
+                })
+            })
+    };
+    if table.has_pk_row_key() && key_is_single(&table.primary_key) {
+        return true;
+    }
+    table
+        .indexes
+        .iter()
+        .any(|idx| idx.is_unique_key() && !idx.deferrable && key_is_single(&idx.columns))
+}
+
 /// The table on the right side of a join.
 pub(super) struct RightTable<'a> {
     pub factor: &'a TableFactor,
     pub qual: &'a str,
     pub table: &'a TableSchema,
     pub names: &'a Bindings,
-    /// Roughly how many it has.
-    pub rows: u64,
+    /// Roughly how many it has, once estimated. `None` while the unique-key join path runs without
+    /// calling `rough_rows`.
+    pub rows: Option<u64>,
     /// See [`conditions`].
     pub conjuncts: Vec<&'a Expr>,
     /// See [`equal_pairs`].
@@ -147,38 +189,74 @@ impl Session {
             let names = column_bindings(&table, qual);
             let conjuncts = conditions(join, early);
             let mut pairs = equal_pairs(left, &join.using, &conjuncts, &names);
-            let rows = self.rough_rows(&table)?;
+            let mut cached_rows: Option<u64> = None;
             let mut computed = Vec::new();
             if !matches!(join.join_type, JoinType::Right | JoinType::Full) {
                 let columns = (&names[..], &column_types(&table)[..]);
-                // As for the key filters: with more rows, most of the table has a match.
-                let max = rows / 2;
-                for (column, values) in
-                    self.computed_values(left, &conjuncts, columns, max, params, ctes)?
-                {
+                for (column, values) in self.computed_values(
+                    left,
+                    &conjuncts,
+                    columns,
+                    || {
+                        let rows = match cached_rows {
+                            Some(rows) => rows,
+                            None => {
+                                let rows = self.rough_rows(&table)?;
+                                cached_rows = Some(rows);
+                                rows
+                            }
+                        };
+                        // As for the key filters: with more rows, most of the table has a match.
+                        Ok(rows / 2)
+                    },
+                    params,
+                    ctes,
+                )? {
                     pairs.push((left.len() + computed.len(), 0, column));
                     computed.push(values);
                 }
             }
-            let table = RightTable {
+            let single_unique =
+                cached_rows.is_none() && has_single_unique_join_key(left, &table, &pairs);
+            let max_cost = if single_unique {
+                FEW_LOOKUPS
+            } else {
+                let rows = match cached_rows {
+                    Some(rows) => rows,
+                    None => {
+                        let rows = self.rough_rows(&table)?;
+                        cached_rows = Some(rows);
+                        rows
+                    }
+                };
+                max_lookup_cost(rows)
+            };
+            let mut table = RightTable {
                 factor: right,
                 qual,
                 table: &table,
-                rows,
+                rows: cached_rows,
                 pairs,
                 computed,
                 names: &names,
                 conjuncts,
             };
             if let Some(early) = early
-                && let Some(keys) =
-                    self.plan_joined_keys(left, &table, early, max_lookup_cost(rows))?
+                && let Some(keys) = self.plan_joined_keys(left, &table, early, max_cost)?
                 && let Some(rel) = self.scan_joined_keys(&table, keys, early, columns, ctes)?
             {
                 return Ok(rel);
             }
+            let rows = match table.rows {
+                Some(rows) => rows,
+                None => {
+                    let rows = self.rough_rows(table.table)?;
+                    table.rows = Some(rows);
+                    rows
+                }
+            };
             if let Some(budget) = early.and_then(|e| e.budget) {
-                budget.spend(table.rows / STREAMED_ROWS_PER_LOOKUP)?;
+                budget.spend(rows / STREAMED_ROWS_PER_LOOKUP)?;
             }
             if !self.is_tracking_reads() {
                 let keys = match join.join_type {
@@ -237,6 +315,10 @@ impl Session {
         left: &[Relation],
         right: &RightTable<'_>,
     ) -> SqlResult<Vec<KeyFilter>> {
+        debug_assert!(right.rows.is_some());
+        let Some(right_rows) = right.rows else {
+            return Ok(Vec::new());
+        };
         let mut filters = Vec::new();
         for (t, (_, types, rows)) in left.iter().chain(&right.computed).enumerate() {
             let columns: Vec<KeyColumn> = (right.pairs.iter())
@@ -246,7 +328,7 @@ impl Session {
                 })
                 .collect();
             // With more rows on the left, few of the table are without a match.
-            if !columns.is_empty() && rows.len() as u64 <= right.rows / 2 {
+            if !columns.is_empty() && rows.len() as u64 <= right_rows / 2 {
                 filters.push(KeyFilter::new(columns, rows, &self.interrupt)?);
             }
         }

@@ -42,6 +42,92 @@ pub(super) enum TableExpr<'a> {
     IndexPredicate,
 }
 
+/// Flags collected while [`Describer`] walks a statement.
+#[derive(Default, Clone, Copy)]
+struct VisitFlags {
+    /// True if any visited expression, RLS policy, or view query uses one of the four stable
+    /// session functions.
+    has_stable_session: bool,
+    /// True if any table factor in the statement (or an expanded view) uses `AS OF`.
+    has_as_of: bool,
+    /// True if the statement invokes a non-builtin function or procedure.
+    has_user_function: bool,
+}
+
+const CACHE_COLD: u8 = 0;
+const CACHE_ARMED: u8 = 1;
+const CACHE_READY: u8 = 2;
+
+/// Cached outcome of a successful [`Session::check_statement`] for one prepared statement.
+///
+/// Stored per prepared statement (never in a `thread_local!`). Populated only when
+/// `check_statement` succeeds (`Ok(())`) so errors always preserve their exact SQLSTATE, message,
+/// and check order. Unnamed one-shot statements start in `CACHE_COLD` so single-execution
+/// `Parse+Bind+Execute` pays no mutex lock or allocation; a second execution arms and caches.
+pub struct StatementCheckCache {
+    state: std::sync::atomic::AtomicU8,
+    entry: std::sync::Mutex<Option<CheckedStmt>>,
+    #[cfg(test)]
+    hits: std::sync::atomic::AtomicUsize,
+}
+
+impl Default for StatementCheckCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StatementCheckCache {
+    /// Cache for a named prepared statement (populates on first successful execution).
+    pub const fn new() -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU8::new(CACHE_ARMED),
+            entry: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            hits: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Cache for an unnamed statement (skips caching on the first execution so one-shot
+    /// `Parse+Bind+Execute` avoids mutex/cache overhead; populates if executed a second time).
+    pub const fn cold() -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU8::new(CACHE_COLD),
+            entry: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            hits: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+struct CheckedStmt {
+    /// Catalog version when `check_statement` succeeded (never `NO_CATALOG_VERSION`).
+    catalog_ver: u64,
+    /// Branch name and unique branch id (never reused across branch delete/recreate).
+    branch: Arc<str>,
+    branch_id: Option<u64>,
+    /// Database name bound to the session.
+    database: Arc<str>,
+    /// Raw `search_path` setting when checked (`None` for the default path).
+    search_path: Option<String>,
+    /// Bound parameter types passed into `check_statement`.
+    param_types: Box<[Option<DataType>]>,
+    /// True if `function_may_write` was evaluated for autocommit (`tx.is_none()` at check time)
+    /// or the statement calls no non-builtin function.
+    checked_may_write: bool,
+    /// Replayed `Session::names_exist` value.
+    names_exist: bool,
+    /// Replayed `Session::settings_may_change` value.
+    settings_may_change: bool,
+    /// Replayed `Session::function_may_write` value (used when `tx.is_none()`).
+    function_may_write: bool,
+}
+
 /// Finds the columns of queries without running them.
 pub(super) struct Describer<'a> {
     session: &'a Session,
@@ -62,8 +148,8 @@ pub(super) struct Describer<'a> {
     views: Rc<RefCell<ColumnsOfViews>>,
     /// The same for `view_sources`.
     sources_of_views: Rc<RefCell<HashMap<ViewKey, Sources>>>,
-    /// True if any visited expression or view query uses one of the four stable session functions.
-    has_stable_session: Rc<Cell<bool>>,
+    /// Flags accumulated across the walk (including nested scopes and expanded views).
+    flags: Rc<Cell<VisitFlags>>,
     /// Look for operators that do not fit their operands, too. Needs the types of all parameters.
     check_types: bool,
     /// Report a catalog column that does not exist, too.
@@ -291,7 +377,7 @@ impl<'a> Describer<'a> {
             read_ctes: Rc::default(),
             views: Rc::default(),
             sources_of_views: Rc::default(),
-            has_stable_session: Rc::default(),
+            flags: Rc::default(),
             check_types: false,
             check_catalog: false,
             scopes: None,
@@ -330,7 +416,7 @@ impl<'a> Describer<'a> {
             read_ctes: Rc::clone(&self.read_ctes),
             views: Rc::clone(&self.views),
             sources_of_views: Rc::clone(&self.sources_of_views),
-            has_stable_session: Rc::clone(&self.has_stable_session),
+            flags: Rc::clone(&self.flags),
             check_types: self.check_types,
             check_catalog: self.check_catalog,
             scopes: self.scopes.clone(),
@@ -563,6 +649,7 @@ impl<'a> Describer<'a> {
                 let columns = self.table(schema.as_deref(), name);
                 if as_of.is_some() {
                     // It could have had other columns.
+                    self.mark_as_of();
                     self.unsure();
                 }
                 let qualifier = Some(alias.clone().unwrap_or_else(|| name.clone()));
@@ -713,13 +800,13 @@ impl<'a> Describer<'a> {
             own_oid: None,
         };
         if let Ok(Some(table)) = self.session.resolve_table_cached(schema, name) {
-            if table.row_security_enabled && !self.has_stable_session.get() {
+            if table.row_security_enabled && !self.flags.get().has_stable_session {
                 let has_stable = table.policies.iter().any(|p| {
                     p.using_expr.as_ref().is_some_and(uses_stable_session)
                         || p.with_check_expr.as_ref().is_some_and(uses_stable_session)
                 });
                 if has_stable {
-                    self.has_stable_session.set(true);
+                    self.mark_stable_session();
                 }
             }
             return table.columns.iter().map(info).chain([ctid()]).collect();
@@ -781,9 +868,9 @@ impl<'a> Describer<'a> {
                 inner.shown.clone_from(&self.shown);
                 inner.depth = self.depth + 1;
                 inner.views = Rc::clone(&self.views);
-                inner.has_stable_session = Rc::clone(&self.has_stable_session);
-                if !self.has_stable_session.get() && query_uses_stable_session(&view.query) {
-                    self.has_stable_session.set(true);
+                inner.flags = Rc::clone(&self.flags);
+                if !self.flags.get().has_stable_session && query_uses_stable_session(&view.query) {
+                    self.mark_stable_session();
                 }
                 let columns = known(inner.query(&view.query, None));
                 self.views.borrow_mut().insert(view_key, columns.clone());
@@ -1112,7 +1199,10 @@ impl Describer<'_> {
             Statement::Update(s) => self.visit_update(s),
             Statement::Delete(s) => self.visit_delete(s),
             Statement::Merge(s) => self.visit_merge(s),
-            Statement::Call(call) => drop(self.call_types(call)),
+            Statement::Call(call) => {
+                self.mark_user_function();
+                drop(self.call_types(call));
+            }
             _ => {}
         }
     }
@@ -1182,18 +1272,37 @@ impl Describer<'_> {
             }
         }
         if let Expr::Function { name, .. } = expr
-            && !self.has_stable_session.get()
+            && !self.flags.get().has_stable_session
             && is_stable_session_function(name)
         {
-            self.has_stable_session.set(true);
+            self.mark_stable_session();
         }
         if let Expr::Function { name, args, .. } = expr
             && self.check_types
             && !is_builtin(name)
         {
+            self.mark_user_function();
             let types = args.iter().map(|e| static_type(e, env)).collect();
             (self.session.check_function(name, args, types)).unwrap_or_else(|e| self.report(e));
         }
+    }
+
+    fn mark_stable_session(&self) {
+        let mut f = self.flags.get();
+        f.has_stable_session = true;
+        self.flags.set(f);
+    }
+
+    fn mark_as_of(&self) {
+        let mut f = self.flags.get();
+        f.has_as_of = true;
+        self.flags.set(f);
+    }
+
+    fn mark_user_function(&self) {
+        let mut f = self.flags.get();
+        f.has_user_function = true;
+        self.flags.set(f);
     }
 
     /// Visit an expression that has to be of type `t`.
@@ -2054,15 +2163,124 @@ impl Session {
         self.start_stack();
         let _zone_guard = self.use_time_zone();
         let params = RefCell::new(known.to_vec());
-        let visit = |stmt: Cow<'_, Statement>| self.visit_statement(&stmt, &params, false);
+        let visit =
+            |stmt: Cow<'_, Statement>| self.visit_statement(&stmt, &params, false).map(|_| ());
         self.on_own_branch(as_written(self.settled(stmt).and_then(visit)))?;
         Ok(params.into_inner())
+    }
+
+    /// Whether the session is in a clean top-level state where a [`StatementCheckCache`] entry may
+    /// be consulted or recorded.
+    fn can_use_check_cache(&self) -> bool {
+        self.has_catalog_version()
+            && !self.is_tracking_reads()
+            && self.transitions.borrow().is_empty()
+            && self.view_depth.get() == 0
+            && self.visited_views.borrow().is_empty()
+            && self.outer_scope.borrow().is_empty()
+            && self.fork.borrow().is_none()
+            && self.pending_settings.borrow().is_empty()
+            && self.is_branch_current()
     }
 
     /// Fails if a statement has names that do not exist or operators that do not fit their
     /// operands, even where no row would need them.
     pub(super) fn check_statement(&self, stmt: &Statement) -> SqlResult<()> {
         self.visit_statement(stmt, &self.param_types.clone(), true)
+            .map(|_| ())
+    }
+
+    /// Fails if a statement has names that do not exist or operators that do not fit their
+    /// operands, even where no row would need them. When every input that `check_statement`
+    /// depends on matches a previous successful check in `cache`, replays its session flags
+    /// without re-walking the AST.
+    pub(super) fn check_statement_cached(
+        &self,
+        stmt: &Statement,
+        cache: &StatementCheckCache,
+    ) -> SqlResult<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let state = cache.state.load(Relaxed);
+        if state == CACHE_COLD {
+            cache.state.store(CACHE_ARMED, Relaxed);
+            return self.check_statement(stmt);
+        }
+        if self.can_use_check_cache() {
+            let ver = self.statement_catalog_version();
+            if ver != NO_CATALOG_VERSION {
+                if state == CACHE_READY {
+                    let hit = cache.entry.lock().ok().and_then(|guard| {
+                        let cached = guard.as_ref()?;
+                        let matches = cached.catalog_ver == ver
+                            && cached.branch_id == self.branch_id
+                            && &*cached.branch == self.branch.as_str()
+                            && &*cached.database == self.database.as_str()
+                            && cached.search_path.as_deref() == self.setting("search_path")
+                            && cached.param_types.as_ref() == self.param_types.borrow().as_slice()
+                            && (cached.checked_may_write || self.tx.is_some());
+                        matches.then_some((
+                            cached.names_exist,
+                            cached.settings_may_change,
+                            cached.function_may_write,
+                        ))
+                    });
+                    if let Some((names_exist, settings_may_change, function_may_write)) = hit {
+                        self.interrupt.check()?;
+                        // Pin `statement.cat_ver` before `statement_snapshot()` opens so a
+                        // concurrent DDL commit forces a retry instead of executing with a stale
+                        // check.
+                        if self.tx.is_none() {
+                            let mut st = self.statement.borrow_mut();
+                            if st.snapshot.is_none() && st.cat_ver.is_none() {
+                                st.cat_ver = Some(ver);
+                            }
+                        }
+                        self.names_exist.set(names_exist);
+                        self.settings_may_change.set(settings_may_change);
+                        if self.tx.is_none() && function_may_write {
+                            self.function_may_write.set(true);
+                        }
+                        #[cfg(test)]
+                        cache.hits.fetch_add(1, Relaxed);
+                        return Ok(());
+                    }
+                }
+
+                // Cache miss: pin `ver` before checking so concurrent DDL invalidates the
+                // recorded entry instead of caching mixed versions.
+                if self.tx.is_none() {
+                    let mut st = self.statement.borrow_mut();
+                    if st.snapshot.is_none() && st.cat_ver.is_none() {
+                        st.cat_ver = Some(ver);
+                    }
+                }
+                let flags = self.visit_statement(stmt, &self.param_types.clone(), true)?;
+                // Only remember successful checks (`Ok`), never errors, and never `AS OF` queries.
+                if !flags.has_as_of
+                    && self.can_use_check_cache()
+                    && self.statement_catalog_version() == ver
+                    && (self.tx.is_some() || self.catalog_version() == ver)
+                    && let Ok(mut guard) = cache.entry.lock()
+                {
+                    *guard = Some(CheckedStmt {
+                        catalog_ver: ver,
+                        branch: Arc::clone(&self.branch_arc),
+                        branch_id: self.branch_id,
+                        database: Arc::clone(&self.database_arc),
+                        search_path: self.setting("search_path").map(str::to_string),
+                        param_types: self.param_types.borrow().as_slice().into(),
+                        checked_may_write: self.tx.is_none() || !flags.has_user_function,
+                        names_exist: self.names_exist.get(),
+                        settings_may_change: self.settings_may_change.get(),
+                        function_may_write: self.function_may_write.get(),
+                    });
+                    cache.state.store(CACHE_READY, Relaxed);
+                }
+                return Ok(());
+            }
+        }
+        self.check_statement(stmt)
     }
 
     fn visit_statement(
@@ -2070,7 +2288,7 @@ impl Session {
         stmt: &Statement,
         params: &RefCell<Vec<Option<DataType>>>,
         check_types: bool,
-    ) -> SqlResult<()> {
+    ) -> SqlResult<VisitFlags> {
         if check_types {
             self.settings_may_change.set(true);
         }
@@ -2081,17 +2299,18 @@ impl Session {
         describer.visit_statement(stmt);
         self.interrupt.check()?;
         let problems = describer.problems.take();
+        let flags = describer.flags.get();
         if check_types {
             self.names_exist.set(!problems.unsure);
             // Only pay for the settings-change walk when the statement can evaluate one of the
             // four stable session functions; otherwise leave `settings_may_change` at true.
-            if problems.first.is_none() && !problems.unsure && describer.has_stable_session.get() {
+            if problems.first.is_none() && !problems.unsure && flags.has_stable_session {
                 self.settings_may_change
                     .set(self.statement_may_change_settings(stmt));
             }
         }
         let first = problems.first;
-        first.map_or(Ok(()), |e| Err(self.explain_column(stmt, e)))
+        first.map_or(Ok(flags), |e| Err(self.explain_column(stmt, e)))
     }
 
     /// True unless every expression, view, CTE and DML target of `stmt` is known not to change
@@ -3069,5 +3288,234 @@ impl SettingsCheck<'_> {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod check_cache_tests {
+    use std::sync::Arc;
+
+    use kvist_store::{KvistStore, SimClock, SimIo, StoreConfig};
+
+    use super::*;
+    use crate::parse_one;
+
+    fn open_store() -> KvistStore {
+        let io = || Arc::new(SimIo::new());
+        KvistStore::open_with_io(
+            io(),
+            io(),
+            Arc::new(SimClock::new(1_700_000_000_000)),
+            StoreConfig::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn check_cache_hits_and_invalidates_across_schema_and_session_changes() {
+        let store = open_store();
+        let mut a = Session::new(store.clone(), "main");
+        let mut b = Session::new(store.clone(), "main");
+
+        a.execute_sql(
+            "CREATE SCHEMA s1;
+             CREATE SCHEMA s2;
+             CREATE TABLE s1.items (id INT PRIMARY KEY, val INT, tag TEXT);
+             INSERT INTO s1.items VALUES (1, 10, 'alpha');
+             CREATE TABLE s2.items (id INT PRIMARY KEY, val TEXT, other INT);
+             INSERT INTO s2.items VALUES (1, 'beta', 99);
+             SET search_path = s1;",
+        )
+        .unwrap();
+
+        let stmt = parse_one("SELECT id, val + $1 FROM items WHERE tag = 'alpha'").unwrap();
+        let int_types = [Some(DataType::Int4)];
+        let cache = StatementCheckCache::new();
+
+        // First run populates cache (miss), second run hits.
+        let r1 = a
+            .execute_typed_cached(&stmt, &[Value::Int64(5)], &int_types, &cache)
+            .unwrap();
+        assert_eq!(cache.hits(), 0);
+        assert_eq!(r1.rows, vec![vec![Value::Int64(1), Value::Int64(15)]]);
+
+        let r2 = a
+            .execute_typed_cached(&stmt, &[Value::Int64(7)], &int_types, &cache)
+            .unwrap();
+        assert_eq!(cache.hits(), 1);
+        assert_eq!(r2.rows, vec![vec![Value::Int64(1), Value::Int64(17)]]);
+
+        // Cold cache (unnamed statements): skips caching on 1st run, populates on 2nd, hits on 3rd.
+        let cold = StatementCheckCache::cold();
+        a.execute_typed_cached(&stmt, &[Value::Int64(1)], &int_types, &cold)
+            .unwrap();
+        assert_eq!(cold.hits(), 0);
+        a.execute_typed_cached(&stmt, &[Value::Int64(2)], &int_types, &cold)
+            .unwrap();
+        assert_eq!(cold.hits(), 0);
+        a.execute_typed_cached(&stmt, &[Value::Int64(3)], &int_types, &cold)
+            .unwrap();
+        assert_eq!(cold.hits(), 1);
+
+        // Different bound param_types must miss and fail with exact same error as uncached.
+        let text_types = [Some(DataType::Text)];
+        let cached_err = a
+            .execute_typed_cached(&stmt, &[Value::Text("x".into())], &text_types, &cache)
+            .unwrap_err();
+        let fresh_err = a
+            .execute_typed(
+                &stmt,
+                &[Value::Text("x".into())],
+                vec![Some(DataType::Text)],
+            )
+            .unwrap_err();
+        assert_eq!(cached_err.sqlstate(), fresh_err.sqlstate());
+        assert_eq!(cached_err.to_string(), fresh_err.to_string());
+        assert_eq!(cache.hits(), 1);
+
+        // Changing search_path to s2 (where `tag` does not exist) must miss and fail.
+        a.execute_sql("SET search_path = s2").unwrap();
+        let err_s2 = a
+            .execute_typed_cached(&stmt, &[Value::Int64(1)], &int_types, &cache)
+            .unwrap_err();
+        let fresh_s2 = a
+            .execute_typed(&stmt, &[Value::Int64(1)], vec![Some(DataType::Int4)])
+            .unwrap_err();
+        assert_eq!(err_s2.sqlstate(), "42703");
+        assert_eq!(err_s2.sqlstate(), fresh_s2.sqlstate());
+        assert_eq!(err_s2.to_string(), fresh_s2.to_string());
+        assert_eq!(cache.hits(), 1);
+
+        // Switching back to s1 hits again because error never overwrote the cached entry.
+        a.execute_sql("SET search_path = s1").unwrap();
+        let r3 = a
+            .execute_typed_cached(&stmt, &[Value::Int64(2)], &int_types, &cache)
+            .unwrap();
+        assert_eq!(cache.hits(), 2);
+        assert_eq!(r3.rows, vec![vec![Value::Int64(1), Value::Int64(12)]]);
+
+        // Cross-connection DDL: drop WHERE-only column `tag` in session `b`.
+        b.execute_sql("ALTER TABLE s1.items DROP COLUMN tag")
+            .unwrap();
+        let err_drop = a
+            .execute_typed_cached(&stmt, &[Value::Int64(2)], &int_types, &cache)
+            .unwrap_err();
+        let fresh_drop = a
+            .execute_typed(&stmt, &[Value::Int64(2)], vec![Some(DataType::Int4)])
+            .unwrap_err();
+        assert_eq!(err_drop.sqlstate(), "42703");
+        assert_eq!(err_drop.to_string(), fresh_drop.to_string());
+        assert_eq!(cache.hits(), 2);
+
+        // Re-adding `tag` succeeds and re-populates cache at the new catalog version.
+        b.execute_sql("ALTER TABLE s1.items ADD COLUMN tag TEXT DEFAULT 'alpha'")
+            .unwrap();
+        let r4 = a
+            .execute_typed_cached(&stmt, &[Value::Int64(3)], &int_types, &cache)
+            .unwrap();
+        assert_eq!(r4.rows, vec![vec![Value::Int64(1), Value::Int64(13)]]);
+        assert_eq!(cache.hits(), 2);
+        a.execute_typed_cached(&stmt, &[Value::Int64(4)], &int_types, &cache)
+            .unwrap();
+        assert_eq!(cache.hits(), 3);
+    }
+
+    #[test]
+    fn check_cache_handles_staged_ddl_savepoints_track_reads_as_of_and_writing_functions() {
+        let store = open_store();
+        let mut s = Session::new(store.clone(), "main");
+        s.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, n INT);
+             INSERT INTO t VALUES (1, 10);
+             CREATE FUNCTION bump_val(x INT) RETURNS INT LANGUAGE SQL AS $$
+                 UPDATE t SET n = n + x WHERE id = 1 RETURNING n;
+             $$;",
+        )
+        .unwrap();
+
+        let sel = parse_one("SELECT id, n FROM t WHERE n > $1").unwrap();
+        let int_types = [Some(DataType::Int4)];
+        let cache = StatementCheckCache::new();
+
+        // Populate cache.
+        s.execute_typed_cached(&sel, &[Value::Int64(0)], &int_types, &cache)
+            .unwrap();
+        s.execute_typed_cached(&sel, &[Value::Int64(0)], &int_types, &cache)
+            .unwrap();
+        assert_eq!(cache.hits(), 1);
+
+        // Staged DDL inside transaction + ROLLBACK TO SAVEPOINT.
+        s.execute_sql("BEGIN; SAVEPOINT sp1; ALTER TABLE t DROP COLUMN n;")
+            .unwrap();
+        let staged_err = s
+            .execute_typed_cached(&sel, &[Value::Int64(0)], &int_types, &cache)
+            .unwrap_err();
+        assert_eq!(staged_err.sqlstate(), "42703");
+        assert_eq!(cache.hits(), 1);
+
+        s.execute_sql("ROLLBACK TO SAVEPOINT sp1").unwrap();
+        let after_sp = s
+            .execute_typed_cached(&sel, &[Value::Int64(0)], &int_types, &cache)
+            .unwrap();
+        assert_eq!(after_sp.rows, vec![vec![Value::Int64(1), Value::Int64(10)]]);
+        s.execute_sql("ROLLBACK").unwrap();
+
+        // Reactive read tracking must never skip check_statement (needs catalog read keys).
+        let hits_before = cache.hits();
+        s.execute_sql("SET kvist.track_reads = on").unwrap();
+        let tracked = s
+            .execute_typed_cached(&sel, &[Value::Int64(0)], &int_types, &cache)
+            .unwrap();
+        assert_eq!(tracked.rows.len(), 1);
+        assert_eq!(cache.hits(), hits_before);
+        assert!(
+            !s.last_read_set
+                .borrow()
+                .as_ref()
+                .expect("tracked read set")
+                .keys
+                .is_empty()
+        );
+        s.execute_sql("SET kvist.track_reads = off").unwrap();
+
+        // Pinned AS OF must never hit or overwrite the cache.
+        let cid = store.branch_head("main").unwrap().0;
+        let hits_before = cache.hits();
+        s.execute_sql(&format!("SET kvist.as_of_commit = {cid}"))
+            .unwrap();
+        s.execute_typed_cached(&sel, &[Value::Int64(0)], &int_types, &cache)
+            .unwrap();
+        assert_eq!(cache.hits(), hits_before);
+        s.execute_sql("RESET kvist.as_of_commit").unwrap();
+
+        // Writing user function checked inside a tx (where `check_function` skips `may_write`)
+        // must re-check `may_write` when later run in autocommit so its write still commits!
+        let call_fn = parse_one("SELECT bump_val($1)").unwrap();
+        let fn_cache = StatementCheckCache::new();
+        s.execute_sql("BEGIN").unwrap();
+        let in_tx = s
+            .execute_typed_cached(&call_fn, &[Value::Int64(5)], &int_types, &fn_cache)
+            .unwrap();
+        assert_eq!(in_tx.rows, vec![vec![Value::Int64(15)]]);
+        s.execute_sql("COMMIT").unwrap();
+
+        // Now run in autocommit: must miss (checked_may_write was false), detect may_write=true,
+        // wrap in own tx, and persist the write!
+        let hits_fn = fn_cache.hits();
+        let auto1 = s
+            .execute_typed_cached(&call_fn, &[Value::Int64(3)], &int_types, &fn_cache)
+            .unwrap();
+        assert_eq!(auto1.rows, vec![vec![Value::Int64(18)]]);
+        assert_eq!(fn_cache.hits(), hits_fn);
+
+        // Second autocommit run hits cache AND replays `function_may_write = true`!
+        let auto2 = s
+            .execute_typed_cached(&call_fn, &[Value::Int64(2)], &int_types, &fn_cache)
+            .unwrap();
+        assert_eq!(auto2.rows, vec![vec![Value::Int64(20)]]);
+        assert_eq!(fn_cache.hits(), hits_fn + 1);
+
+        let persisted = s.execute_sql("SELECT n FROM t WHERE id = 1").unwrap();
+        assert_eq!(persisted[0].rows, vec![vec![Value::Int64(20)]]);
     }
 }

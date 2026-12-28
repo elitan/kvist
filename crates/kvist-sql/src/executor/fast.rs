@@ -74,7 +74,24 @@ impl Session {
         self.channel_actions.clear();
         self.run_statement(|s| {
             s.check_tables(&check)?;
-            s.execute_inner(stmt, params)
+            s.execute_offering(stmt, params, None, None)
+        })
+    }
+
+    /// [`Self::execute_checked`] reusing a per-prepared-statement [`StatementCheckCache`].
+    pub fn execute_checked_cached(
+        &mut self,
+        stmt: &Statement,
+        params: &[Value],
+        types: &[Option<DataType>],
+        cache: &StatementCheckCache,
+        check: impl Fn(&Session) -> SqlResult<()>,
+    ) -> SqlResult<QueryResult> {
+        self.set_param_types(types);
+        self.channel_actions.clear();
+        self.run_statement(|s| {
+            s.check_tables(&check)?;
+            s.execute_offering(stmt, params, None, Some(cache))
         })
     }
 
@@ -97,17 +114,42 @@ impl Session {
         params: &[Value],
         types: Vec<Option<DataType>>,
         check: impl Fn(&Session) -> SqlResult<()>,
-        mut accept: impl FnMut(&Session, &QueryResult) -> SqlResult<()>,
+        accept: impl FnMut(&Session, &QueryResult) -> SqlResult<()>,
     ) -> SqlResult<QueryResult> {
         *self.param_types.get_mut() = types;
+        self.execute_write_checked_inner(stmt, params, None, check, accept)
+    }
+
+    /// [`Self::execute_write_checked`] reusing a per-prepared-statement [`StatementCheckCache`].
+    pub fn execute_write_checked_cached(
+        &mut self,
+        stmt: &Statement,
+        params: &[Value],
+        types: &[Option<DataType>],
+        cache: &StatementCheckCache,
+        check: impl Fn(&Session) -> SqlResult<()>,
+        accept: impl FnMut(&Session, &QueryResult) -> SqlResult<()>,
+    ) -> SqlResult<QueryResult> {
+        self.set_param_types(types);
+        self.execute_write_checked_inner(stmt, params, Some(cache), check, accept)
+    }
+
+    fn execute_write_checked_inner(
+        &mut self,
+        stmt: &Statement,
+        params: &[Value],
+        check_cache: Option<&StatementCheckCache>,
+        check: impl Fn(&Session) -> SqlResult<()>,
+        mut accept: impl FnMut(&Session, &QueryResult) -> SqlResult<()>,
+    ) -> SqlResult<QueryResult> {
         self.channel_actions.clear();
         self.run_statement(|s| {
             s.check_tables(&check)?;
             // What `set_config` in the statement has changed.
             let (mut local, mut all) = (Vec::new(), Vec::new());
             let res = s.run_atomic_stmt("sql write", |s| {
-                let res =
-                    (s.execute_inner(stmt, params)).and_then(|qr| accept(s, &qr).map(|()| qr));
+                let res = (s.execute_offering(stmt, params, None, check_cache))
+                    .and_then(|qr| accept(s, &qr).map(|()| qr));
                 if let Some(tx) = &mut s.tx {
                     local = std::mem::take(&mut tx.local_settings);
                     all = std::mem::take(&mut tx.rollback_settings);

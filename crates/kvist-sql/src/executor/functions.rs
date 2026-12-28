@@ -3497,10 +3497,12 @@ impl Session {
         Ok(Box::new(Session {
             store: self.store.clone(),
             branch: self.branch.clone(),
+            branch_arc: Arc::clone(&self.branch_arc),
             branch_id: self.branch_id,
             catalog: self.catalog.clone(),
             checked_deletes: self.checked_deletes.clone(),
             database: self.database.clone(),
+            database_arc: Arc::clone(&self.database_arc),
             db_prefix: self.db_prefix.clone(),
             tx: Some(tx),
             as_of_commit: self.as_of_commit,
