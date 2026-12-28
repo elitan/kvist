@@ -801,6 +801,28 @@ mod tests {
         }
     }
 
+    /// Not checked again after the join, a condition does not keep a `LIMIT` from ending it.
+    #[test]
+    fn a_limit_ends_a_join_with_a_filter() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE a (id INT PRIMARY KEY, k INT);
+             INSERT INTO a SELECT i, 1 FROM generate_series(1, 3000) i;
+             CREATE TABLE b (id INT PRIMARY KEY, k INT, t TEXT);
+             INSERT INTO b SELECT i, 1, 'T' || i FROM generate_series(1, 100) i",
+        )
+        .unwrap();
+        for filter in ["b.t > 'T'", "lower(b.t) > 't'", "b.t ILIKE 't%'"] {
+            MOST_ROWS.set(0);
+            let sql = format!("SELECT a.id, b.t FROM a, b WHERE b.k = a.k AND {filter} LIMIT 3");
+            assert_eq!(s.execute_sql(&sql).unwrap()[0].rows.len(), 3, "{sql}");
+            assert_eq!(MOST_ROWS.get(), 3, "{sql}");
+        }
+        // Here the join needs all rows to find one that has it.
+        let sql = "SELECT a.id FROM a, b WHERE b.k = a.k AND lower(b.t) = 't' || a.id % 50 LIMIT 3";
+        assert_eq!(s.execute_sql(sql).unwrap()[0].rows.len(), 3);
+    }
+
     /// Write rows as an older version did. The first column is the primary key.
     fn put_rows(s: &Session, table: &str, rows: &[Row]) {
         let view = s.store().read_branch("main").unwrap();

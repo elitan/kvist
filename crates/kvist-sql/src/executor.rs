@@ -7017,7 +7017,7 @@ impl Session {
                 // With a primary key, `ctid` is the position in a full scan.
                 && !self.needs_ctid.get()
             {
-                self.read_filtered_first(early, used, &mut read, ctes)?;
+                self.read_filtered_first(early, used, &mut used_conjuncts, &mut read, ctes)?;
             }
             let (mut names, mut types, mut cur_rows) = if let Some(first) = read.take(0) {
                 first
