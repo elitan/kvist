@@ -202,6 +202,18 @@ impl OrderedScan {
         self.waste_cap = max_waste;
     }
 
+    /// Keep complete peer groups (unless unique) and cap wasted rows for bounded window prefixes.
+    pub(super) fn for_window_prefix(&mut self, max_waste: usize) {
+        if !self.unique {
+            self.whole_groups = true;
+        }
+        if self.within_base {
+            self.waste = Some(max_waste);
+        } else {
+            self.waste_cap = self.waste_cap.min(max_waste);
+        }
+    }
+
     /// Roughly how many rows match what the keys tell, or `far` if there are more.
     pub(super) fn rows_without_limit(
         &self,

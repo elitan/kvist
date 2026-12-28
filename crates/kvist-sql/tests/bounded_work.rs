@@ -1719,3 +1719,35 @@ fn window_limit_split_uses_bounded_memory_and_tracks_live_reads() {
     );
     assert_eq!(rows(&mut s, "SELECT last_value FROM seq_wl"), "100");
 }
+
+/// Ordered window functions with LIMIT read only the needed prefix in O(K) memory.
+#[test]
+fn ordered_window_limit_uses_bounded_memory() {
+    const ROWS: usize = 30_000;
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        &format!(
+            "CREATE TABLE wl (id INT8 PRIMARY KEY, a INT8, b INT8, x INT8, pad TEXT);
+             INSERT INTO wl SELECT i, (i - 1) % 200, ((i * 7919) % {ROWS}) / 4, (i % 50) + 1,
+                 repeat('p', 120)
+             FROM generate_series(1, {ROWS}) i;
+             CREATE INDEX idx_wl_b ON wl (b);
+             CREATE INDEX idx_wl_ab ON wl (a, b);"
+        ),
+    );
+    // Warm up catalog cache before measuring peak query memory.
+    let _ = rows(
+        &mut s,
+        "SELECT id, row_number() OVER (ORDER BY id) FROM wl ORDER BY id LIMIT 1",
+    );
+    for sql in [
+        "SELECT id, row_number() OVER (ORDER BY id) FROM wl ORDER BY id LIMIT 20",
+        "SELECT id, sum(x) OVER (ORDER BY id), lead(x, 2) OVER (ORDER BY id) FROM wl ORDER BY id LIMIT 20 OFFSET 200",
+        "SELECT id, b, rank() OVER (ORDER BY b), sum(x) OVER (ORDER BY b) FROM wl ORDER BY b LIMIT 20",
+        "SELECT id, a, b, row_number() OVER (PARTITION BY a ORDER BY b) FROM wl ORDER BY a, b LIMIT 20",
+    ] {
+        let out = small(&mut s, sql, 4 * MB);
+        assert_eq!(out.lines().count(), 20, "{sql}");
+    }
+}
