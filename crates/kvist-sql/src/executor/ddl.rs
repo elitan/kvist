@@ -38,9 +38,6 @@ thread_local! {
     pub(crate) static REWRITE_ON_ADD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Force validation-only `ALTER TABLE` actions to use `table_rows`, to compare both paths.
     pub(crate) static SCAN_ALL_ON_DDL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Store non-null `ADD COLUMN ... DEFAULT` values in the catalog instead of rewriting rows.
-    /// Test-only in this change so readers are exercised before production writes it.
-    pub(crate) static CATALOG_DEFAULT_ON_ADD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Largest encoded default value stored in a table's catalog entry.
@@ -63,16 +60,6 @@ fn force_scan_on_ddl() -> bool {
 
 #[cfg(not(test))]
 fn force_scan_on_ddl() -> bool {
-    false
-}
-
-#[cfg(test)]
-fn catalog_default_on_add() -> bool {
-    CATALOG_DEFAULT_ON_ADD.get()
-}
-
-#[cfg(not(test))]
-fn catalog_default_on_add() -> bool {
     false
 }
 
@@ -2612,8 +2599,7 @@ impl Session {
             || constraints
                 .iter()
                 .any(|tc| matches!(tc, TableConstraint::Unique { .. }));
-        let can_use_catalog_default = catalog_default_on_add()
-            && !force_rewrite_on_add()
+        let can_use_catalog_default = !force_rewrite_on_add()
             && sequence.is_none()
             && col.identity.is_none()
             && col.generated_expr.is_none()

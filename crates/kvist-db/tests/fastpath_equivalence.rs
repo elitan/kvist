@@ -1082,10 +1082,9 @@ async fn fastpath_reads_and_writes_short_rows_after_add_column() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wire_pk_select_and_cdc_fill_missing_catalog_defaults() {
     use kvist_db::cdc::poll_cdc_changes;
-    use kvist_sql::Value;
+    use kvist_db::pack::{restore_pack, write_pack};
+    use kvist_sql::Session;
     use kvist_sql::catalog::table_catalog_key_in_schema;
-    use kvist_sql::types::encode_value;
-    use kvist_store::WriteBatch;
 
     let harness = WireHarness::start().await;
     let mut c1 = harness.connect().await;
@@ -1106,7 +1105,7 @@ async fn wire_pk_select_and_cdc_fill_missing_catalog_defaults() {
     let p_id2 = 2i32.to_be_bytes();
     let p_id3 = 3i32.to_be_bytes();
 
-    // Prepare and run statements on c1 BEFORE the catalog-default ALTER.
+    // Prepare and run statements on BOTH c1 and c2 BEFORE the catalog-default ALTER.
     let before_val = c1
         .extended(
             "before_val",
@@ -1118,91 +1117,86 @@ async fn wire_pk_select_and_cdc_fill_missing_catalog_defaults() {
         )
         .await;
     assert_eq!(before_val[0].rows, vec![vec![Some("10".to_string())]]);
+    let before_c2 = c2
+        .extended(
+            "before_c2",
+            "SELECT val FROM pkdef WHERE id = $1",
+            &[23],
+            &[1],
+            &[Some(&p_id3)],
+            opts(0),
+        )
+        .await;
+    assert_eq!(before_c2[0].rows, vec![vec![Some("30".to_string())]]);
 
-    // Simulate a catalog-default ADD COLUMN (written by a newer version) on `pkdef`:
-    // adds `active BOOL NOT NULL DEFAULT true` and `label TEXT NOT NULL DEFAULT 'hi'`
-    // using `"stored_columns"` + `"min_version": 2`, leaving all rows short on disk.
-    let hex_of = |v: &Value| -> String {
-        let mut buf = Vec::new();
-        encode_value(v, &mut buf);
-        buf.iter().map(|b| format!("{b:02x}")).collect()
-    };
+    let head_before_alter = harness.store.branch_head("main").unwrap();
+
+    // Real production catalog-default ADD COLUMN over PG wire (writes `"stored_columns"` +
+    // `"min_version": 2`, leaving all existing rows short on disk).
+    c1.simple(
+        "ALTER TABLE pkdef
+             ADD COLUMN active BOOL NOT NULL DEFAULT true,
+             ADD COLUMN label TEXT NOT NULL DEFAULT 'hi',
+             ADD COLUMN bonus INT NOT NULL DEFAULT 100;",
+    )
+    .await;
+    let head_after_alter = harness.store.branch_head("main").unwrap();
+
+    // Verify `"stored_columns"` and `"min_version":2` were written and ZERO row-level CDC
+    // UPDATE events were emitted by the ALTER TABLE itself.
     let cat_key = table_catalog_key_in_schema("public", "pkdef");
-    let raw = harness
-        .store
-        .read_branch("main")
-        .unwrap()
-        .get(&cat_key)
-        .unwrap()
-        .unwrap();
-    let mut json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-    let cols = json.as_object_mut().unwrap().remove("columns").unwrap();
-    let mut cols_arr = cols.as_array().unwrap().clone();
-    cols_arr.push(serde_json::json!({
-        "name": "active",
-        "data_type": "Bool",
-        "nullable": false,
-        "primary_key": false,
-        "unique": false,
-        "auto_increment": false,
-        "default_expr": { "Literal": { "Bool": true } },
-        "check_expr": null,
-        "references": null,
-        "missing": hex_of(&Value::Bool(true)),
-    }));
-    cols_arr.push(serde_json::json!({
-        "name": "label",
-        "data_type": "Text",
-        "nullable": false,
-        "primary_key": false,
-        "unique": false,
-        "auto_increment": false,
-        "default_expr": { "Literal": { "Text": "hi" } },
-        "check_expr": null,
-        "references": null,
-        "missing": hex_of(&Value::Text("hi".into())),
-    }));
-    cols_arr.push(serde_json::json!({
-        "name": "bonus",
-        "data_type": "Int4",
-        "nullable": false,
-        "primary_key": false,
-        "unique": false,
-        "auto_increment": false,
-        "default_expr": { "Literal": { "Int64": 100 } },
-        "check_expr": null,
-        "references": null,
-        "missing": hex_of(&Value::Int64(100)),
-    }));
-    json.as_object_mut()
-        .unwrap()
-        .insert("stored_columns".into(), serde_json::Value::Array(cols_arr));
-    json.as_object_mut()
-        .unwrap()
-        .insert("min_version".into(), serde_json::json!(2));
-    let mut wb = WriteBatch::new("main").with_message("simulate catalog default");
-    wb.put(cat_key, serde_json::to_vec(&json).unwrap());
-    let head_after_alter = harness.store.commit(wb).unwrap();
+    let cat_raw = String::from_utf8(
+        harness
+            .store
+            .read_branch("main")
+            .unwrap()
+            .get(&cat_key)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(cat_raw.contains("\"stored_columns\""));
+    assert!(cat_raw.contains("\"min_version\":2"));
 
-    // Re-execute the statement prepared on c1 BEFORE the ALTER (re-plans cleanly on new catalog).
-    let mut bind_exec = Vec::new();
-    let mut bind = Vec::new();
-    bind.push(0); // portal ""
-    bind.extend_from_slice(b"before_val\0");
-    bind.extend_from_slice(&1u16.to_be_bytes());
-    bind.extend_from_slice(&1i16.to_be_bytes());
-    bind.extend_from_slice(&1u16.to_be_bytes());
-    bind.extend_from_slice(&4i32.to_be_bytes());
-    bind.extend_from_slice(&p_id2);
-    bind.extend_from_slice(&1u16.to_be_bytes());
-    bind.extend_from_slice(&0i16.to_be_bytes());
-    bind_exec.extend_from_slice(&frame(b'B', &bind));
-    bind_exec.extend_from_slice(&frame(b'D', b"P\0"));
-    bind_exec.extend_from_slice(&frame(b'E', b"\0\0\0\0\0"));
-    bind_exec.extend_from_slice(&frame(b'S', &[]));
-    c1.stream.write_all(&bind_exec).await.unwrap();
-    let reused = decode_tables(&c1.read_until_ready().await);
-    assert_eq!(reused[0].rows, vec![vec![Some("20".to_string())]]);
+    let (_h, alter_cdc) = poll_cdc_changes(&harness.store, "main", head_before_alter).unwrap();
+    assert!(
+        alter_cdc.is_empty(),
+        "catalog-default ADD COLUMN must not emit per-row CDC UPDATE events: {alter_cdc:?}"
+    );
+
+    // Re-execute statements prepared BEFORE the ALTER on BOTH c1 and c2.
+    let exec_prepared = |stmt: &[u8], param: &[u8]| {
+        let mut bind_exec = Vec::new();
+        let mut bind = Vec::new();
+        bind.push(0); // portal ""
+        bind.extend_from_slice(stmt);
+        bind.push(0);
+        bind.extend_from_slice(&1u16.to_be_bytes());
+        bind.extend_from_slice(&1i16.to_be_bytes());
+        bind.extend_from_slice(&1u16.to_be_bytes());
+        bind.extend_from_slice(&4i32.to_be_bytes());
+        bind.extend_from_slice(param);
+        bind.extend_from_slice(&1u16.to_be_bytes());
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        bind_exec.extend_from_slice(&frame(b'B', &bind));
+        bind_exec.extend_from_slice(&frame(b'D', b"P\0"));
+        bind_exec.extend_from_slice(&frame(b'E', b"\0\0\0\0\0"));
+        bind_exec.extend_from_slice(&frame(b'S', &[]));
+        bind_exec
+    };
+    c1.stream
+        .write_all(&exec_prepared(b"before_val", &p_id2))
+        .await
+        .unwrap();
+    let reused_c1 = decode_tables(&c1.read_until_ready().await);
+    assert_eq!(reused_c1[0].rows, vec![vec![Some("20".to_string())]]);
+
+    c2.stream
+        .write_all(&exec_prepared(b"before_c2", &p_id1))
+        .await
+        .unwrap();
+    let reused_c2 = decode_tables(&c2.read_until_ready().await);
+    assert_eq!(reused_c2[0].rows, vec![vec![Some("10".to_string())]]);
 
     // Prepared single-column and multi-column PkSelectPlan on c2 (both text & binary formats)
     // must return the `missing` defaults (`true` and `'hi'`) on short rows.
@@ -1334,5 +1328,40 @@ async fn wire_pk_select_and_cdc_fill_missing_catalog_defaults() {
     assert_eq!(
         row2_ev.new_row.as_ref().unwrap()["val"],
         serde_json::json!(25)
+    );
+
+    // Backup (`write_pack`) and restore (`restore_pack`) preserve catalog defaults on short rows.
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("src");
+    let pack_path = tmp.path().join("backup.pack");
+    let dst_dir = tmp.path().join("dst");
+    let disk_store = KvistStore::open(&src_dir, StoreConfig::default()).unwrap();
+    let mut s = Session::new(disk_store.clone(), "main");
+    s.execute_sql(
+        "CREATE TABLE bk (id INT PRIMARY KEY);
+         INSERT INTO bk VALUES (1), (2);
+         ALTER TABLE bk ADD COLUMN flag BOOL NOT NULL DEFAULT true, ADD COLUMN tag TEXT NOT NULL DEFAULT 'bk';",
+    )
+    .unwrap();
+    write_pack(&disk_store, "bk1", &pack_path, &|_| Ok(())).unwrap();
+    drop(s);
+    drop(disk_store);
+
+    let restored = restore_pack(&pack_path, "bk1", &dst_dir, &|_| Ok(())).unwrap();
+    let mut rs = Session::new(restored, "main");
+    let rows = rs
+        .execute_sql("SELECT id, flag, tag FROM bk ORDER BY id")
+        .unwrap();
+    let out: Vec<Vec<String>> = rows[0]
+        .rows
+        .iter()
+        .map(|r| r.iter().map(|v| v.to_pg_text()).collect())
+        .collect();
+    assert_eq!(
+        out,
+        vec![
+            vec!["1".to_string(), "t".to_string(), "bk".to_string()],
+            vec!["2".to_string(), "t".to_string(), "bk".to_string()],
+        ]
     );
 }

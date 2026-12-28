@@ -23,9 +23,9 @@ use crate::pg_catalog::{VECTOR_ARRAY_OID, VECTOR_OID, enum_array_type_oid, enum_
 use crate::plpgsql::{TriggerLevel, TriggerTime};
 use crate::same_names::{Stored, settle_own, settle_query};
 use crate::types::{
-    Columns, DataType, Value, decode_missing_value, decode_row, decode_row_into_mask,
-    decode_row_single, encode_sort_key, row_column_is_null, row_not_loaded, sort_key_value_len,
-    split_shortened,
+    Columns, DataType, Value, decode_missing_value, decode_row_into_mask, decode_row_single,
+    decode_row_with_capacity, encode_sort_key, row_column_is_null, row_not_loaded,
+    sort_key_value_len, split_shortened,
 };
 
 /// Highest table catalog format version this build can read.
@@ -2493,7 +2493,8 @@ impl RowDecoder {
 
     pub fn decode(&self, raw: &[u8]) -> SqlResult<Vec<Value>> {
         self.check_width(raw)?;
-        let mut row = decode_row(raw).or_else(|e| self.decode_fast_insert(raw).ok_or(e))?;
+        let mut row = decode_row_with_capacity(raw, self.columns, &self.missing)
+            .or_else(|e| self.decode_fast_insert(raw).ok_or(e))?;
         if row.len() < self.columns {
             if self.missing.is_empty() {
                 row.resize(self.columns, Value::Null);
@@ -2553,7 +2554,7 @@ impl RowDecoder {
         out: &mut [Value],
     ) -> SqlResult<()> {
         let width = self.check_width(raw)?;
-        let has_floats = match decode_row_into_mask(raw, mask, max_col, out) {
+        let has_floats = match decode_row_into_mask(raw, mask, max_col, out, &self.missing) {
             Ok(has_floats) => has_floats,
             Err(e) => {
                 let row = self.decode_fast_insert(raw).ok_or(e)?;
@@ -2602,7 +2603,7 @@ impl RowDecoder {
         if column >= width {
             return Ok(self.missing_at(column));
         }
-        let mut value = decode_row_single(raw, column).or_else(|e| {
+        let mut value = decode_row_single(raw, column, &self.missing).or_else(|e| {
             let row = self.decode_fast_insert(raw);
             row.and_then(|r| r.into_iter().nth(column)).ok_or(e)
         })?;
@@ -2627,7 +2628,7 @@ impl RowDecoder {
         if column >= width {
             return Ok(self.missing_at(column).is_null());
         }
-        row_column_is_null(raw, column).or_else(|e| {
+        row_column_is_null(raw, column, &self.missing).or_else(|e| {
             let row = self.decode_fast_insert(raw).ok_or(e)?;
             Ok(row.get(column).is_none_or(Value::is_null))
         })
@@ -4082,7 +4083,12 @@ mod tests {
                     if trimmed.starts_with("//") {
                         continue;
                     }
-                    for pat in ["decode_row(", "decode_row_into_mask(", "decode_row_single("] {
+                    for pat in [
+                        "decode_row(",
+                        "decode_row_with_capacity(",
+                        "decode_row_into_mask(",
+                        "decode_row_single(",
+                    ] {
                         if let Some(pos) = line.find(pat) {
                             let prev = pos.checked_sub(1).and_then(|i| line.as_bytes().get(i));
                             // Ignore method calls like `schema.decode_row(&raw)` (preceded by `.`).
