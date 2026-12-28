@@ -600,12 +600,18 @@ impl DagState {
                     .and_then(|p| self.commits.get(&p.0))
                     .is_none_or(|parent| parent.timestamp_ms <= c.timestamp_ms)
             });
+            let mut visited_empty: HashSet<CommitId> = HashSet::new();
             let mut visited_clean: HashSet<CommitId> = HashSet::new();
             for b in self.branches.values() {
                 let mut buckets: HashMap<(usize, u64), (u64, CommitId)> = HashMap::new();
                 let mut cur = Some(b.head);
                 while let Some(node) = cur.and_then(|c| self.commits.get(&c.0)) {
                     if node.timestamp_ms <= oldest_cutoff_ms {
+                        break;
+                    }
+                    // When `buckets` is still empty (e.g. inside `full_window`), the remaining
+                    // suffix along `previous` is deterministic even with non-monotonic timestamps.
+                    if buckets.is_empty() && !visited_empty.insert(node.id) {
                         break;
                     }
                     if is_monotonic && visited_clean.contains(&node.id) {
@@ -639,10 +645,6 @@ impl DagState {
                                 visited_clean.insert(node.id);
                             }
                         }
-                    } else if is_monotonic {
-                        // Every commit above `node` on any monotonic branch is also in
-                        // `full_window`, so `buckets` is empty here and the suffix is identical.
-                        visited_clean.insert(node.id);
                     }
                     cur = self.previous(node);
                 }
