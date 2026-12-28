@@ -4,7 +4,8 @@
 //! Uses the shared [`super::group_skip`] index walker to jump from group to group in O(log N),
 //! keeping only the top `k` matching rows per group instead of reading and sorting the whole table.
 
-use super::group_skip::{GroupSkipSpec, OuterGroupOrder};
+use super::group_skip::{GroupSkipOutcome, GroupSkipSpec, OuterGroupOrder};
+use super::group_topk::GroupTopKSpec;
 use super::select::{
     Bindings, check_unambiguous, collect_windows, column_of, item_name, placeholder,
 };
@@ -194,6 +195,7 @@ impl Session {
         };
         if !(self.in_statement || self.tx.is_some())
             || !self.outer().is_empty()
+            || self.is_as_of_pinned()
             || self.is_tracking_reads()
             || self.needs_ctid.get()
             || self.read_all_columns.get()
@@ -302,7 +304,6 @@ impl Session {
                     || !args.is_empty()
                     || !fn_order.is_empty()
                     || spec.partition_by.is_empty()
-                    || spec.order_by.is_empty()
                 {
                     return Ok(None);
                 }
@@ -331,6 +332,19 @@ impl Session {
         };
         let names = column_bindings(&table, qual);
         let types = column_types(&table);
+
+        // Apply enum ordering rewrites across both outer and inner queries (no-op without enums).
+        let outer_sel_cow = self.with_enum_order(outer_sel, params, ctes)?;
+        let outer_sel = outer_sel_cow.as_ref();
+        let Some(outer_wc) = outer_sel.where_clause.as_ref() else {
+            return Ok(None);
+        };
+        let TableFactor::Subquery { query: inner_q, .. } = &outer_sel.from[0] else {
+            return Ok(None);
+        };
+        let SetExpr::Select(inner_sel) = &inner_q.body else {
+            return Ok(None);
+        };
 
         // Describe inner output columns and make sure `rn` name is unambiguous.
         let Some((inner_out_names, inner_out_tcols, rn_out_idx)) =
@@ -367,8 +381,6 @@ impl Session {
         };
 
         // Check inner output types are all statically known and extra outer WHERE is infallible.
-        let inner_sel_cow = self.with_enum_order(inner_sel, params, ctes)?;
-        let inner_sel = inner_sel_cow.as_ref();
         let inner_resolved_where = match &inner_sel.where_clause {
             Some(wc) => {
                 if !is_infallible_pred(wc, &names, &types, params) {
@@ -543,6 +555,7 @@ impl Session {
         let row_budget = (rough_rows / 4).max(4_096);
         let scan_budget = (rough_rows / 8).max(1);
 
+        let mut fallback_base: Option<Box<ScanPlan>> = None;
         let skipped = self.try_plan(|| {
             let res = with_budget(row_budget, scan_budget, || {
                 #[cfg(test)]
@@ -564,15 +577,21 @@ impl Session {
                         columns,
                         params,
                         tracks_reads,
+                        rough_rows,
                     };
-                    let Some(mut res) = group_skip::run(self, gspec, view)? else {
-                        return Ok(None);
-                    };
-                    self.count_read(view, table.id, Some(res.seen))?;
-                    // Sort surviving rows by ascending row_key to preserve exact old-path order
-                    // (both without outer ORDER BY and for tie-breaking under outer ORDER BY).
-                    res.rows.sort_by(|a, b| a.row_key.cmp(&b.row_key));
-                    Ok(Some(res.rows))
+                    match group_skip::run(self, gspec, view)? {
+                        GroupSkipOutcome::Hit(mut res) => {
+                            self.count_read(view, table.id, Some(res.seen))?;
+                            // Sort surviving rows by ascending row_key to preserve exact old-path order
+                            // (both without outer ORDER BY and for tie-breaking under outer ORDER BY).
+                            res.rows.sort_by(|a, b| a.row_key.cmp(&b.row_key));
+                            Ok(Some(res.rows))
+                        }
+                        GroupSkipOutcome::Fallback(base) => {
+                            fallback_base = Some(base);
+                            Ok(None)
+                        }
+                    }
                 })
             });
             match res {
@@ -581,8 +600,42 @@ impl Session {
                 Err(e) => Err(e),
             }
         })?;
-        let Some(group_rows) = skipped else {
-            return Ok(None);
+        #[cfg(test)]
+        let used_group_skip = skipped.is_some();
+        let (group_rows, _group_mem) = match skipped {
+            Some(rows) => (rows, crate::memory::MemoryReservation::new()),
+            None => {
+                if rough_rows < group_topk::MIN_TABLE_ROWS || per_group > group_topk::MAX_PER_GROUP
+                {
+                    return Ok(None);
+                }
+                let Some(base) = fallback_base else {
+                    return Ok(None);
+                };
+                let out_mask = UsedNames::output_of(inner_sel)
+                    .columns_of(qual, &table)
+                    .map_or_else(|| vec![true; table.columns.len()], |c| c.wanted);
+                let streamed = self.try_plan(|| {
+                    let tspec = GroupTopKSpec {
+                        table: &table,
+                        alias,
+                        qual,
+                        partition_cols: &part_cols,
+                        order_by: &spec.order_by,
+                        where_clause: inner_wc,
+                        per_group,
+                        base: base.as_ref(),
+                        out_mask: &out_mask,
+                        params,
+                        rough_rows,
+                    };
+                    Ok(group_topk::run(self, tspec)?.map(|res| (res.rows, res._mem)))
+                })?;
+                let Some(pair) = streamed else {
+                    return Ok(None);
+                };
+                pair
+            }
         };
 
         // Project inner rows with precomputed `rn` values.
@@ -602,6 +655,7 @@ impl Session {
             params,
             ctes,
         )?;
+        drop(_group_mem);
 
         let out_bindings: Vec<(Option<String>, String)> = inner_cols
             .iter()
@@ -689,7 +743,9 @@ impl Session {
         }
 
         #[cfg(test)]
-        WINDOW_TOPN_HITS.set(WINDOW_TOPN_HITS.get() + 1);
+        if used_group_skip {
+            WINDOW_TOPN_HITS.set(WINDOW_TOPN_HITS.get() + 1);
+        }
         Ok(Some(QueryResult::rows(cols, out_rows)))
     }
 }
@@ -748,10 +804,16 @@ mod tests {
 
     fn assert_matches_old(s: &mut Session, sql: &str, expect_hit: bool) {
         WINDOW_TOPN_HITS.set(0);
+        group_topk::GROUP_TOPK_HITS.set(0);
         let got = exec(s, sql);
         let hits = WINDOW_TOPN_HITS.get();
         if expect_hit {
             assert_eq!(hits, 1, "expected group-skip hit for: {sql}");
+            assert_eq!(
+                group_topk::GROUP_TOPK_HITS.get(),
+                0,
+                "indexed window top-n must use group_skip, not group_topk: {sql}"
+            );
         } else {
             assert_eq!(hits, 0, "expected fallback for: {sql}");
         }
@@ -1068,12 +1130,13 @@ mod tests {
         let pin = exec(&mut s, "SELECT kvist_current_commit()").rows[0][0].to_pg_text();
         s.execute_sql("INSERT INTO t VALUES (20001, 0, 200000, 'common')")
             .unwrap();
+        // Session AS OF stays off fast path so later RLS policies are always enforced.
         s.execute_sql(&format!("SET kvist.as_of_commit = {pin}"))
             .unwrap();
         assert_matches_old(
             &mut s,
             "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY a ORDER BY b DESC) rn FROM t) s WHERE rn = 1",
-            true,
+            false,
         );
         s.execute_sql("SET kvist.as_of_commit = 'latest'").unwrap();
 

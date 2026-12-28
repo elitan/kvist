@@ -928,6 +928,17 @@ impl Groups {
         Ok(idx)
     }
 
+    /// Look up or insert the group index of `row` when `Groups` is used as a key-to-group map
+    /// without aggregates or kept row copies.
+    pub(super) fn group_of(
+        &mut self,
+        by: &GroupBy,
+        row: &[Value],
+        env: &RowEnv<'_>,
+    ) -> SqlResult<usize> {
+        self.find_inner(by, &[], None, row, env, false, &mut NoTrack)
+    }
+
     pub(super) fn add_row(
         &mut self,
         group: usize,
@@ -986,10 +997,33 @@ impl Groups {
     /// Add the groups of the next part of the table.
     pub(super) fn merge(
         &mut self,
+        other: Self,
+        aggregates: &[Aggregate],
+        interrupt: &Interrupt,
+        strict_size: bool,
+    ) -> SqlResult<()> {
+        self.merge_inner(other, aggregates, interrupt, strict_size, |_, _, _| Ok(()))
+    }
+
+    /// Merge keys of a non-empty later part `other` into a non-empty earlier `self`, calling
+    /// `on_group(dst_group, src_group, is_new)` in `other`'s discovery order.
+    pub(super) fn merge_keys(
+        &mut self,
+        other: Self,
+        interrupt: &Interrupt,
+        on_group: impl FnMut(usize, usize, bool) -> SqlResult<()>,
+    ) -> SqlResult<()> {
+        debug_assert!(self.len > 0 && other.len > 0);
+        self.merge_inner(other, &[], interrupt, false, on_group)
+    }
+
+    fn merge_inner(
+        &mut self,
         mut other: Self,
         aggregates: &[Aggregate],
         interrupt: &Interrupt,
         strict_size: bool,
+        mut on_group: impl FnMut(usize, usize, bool) -> SqlResult<()>,
     ) -> SqlResult<()> {
         if other.len == 0 {
             return Ok(());
@@ -1172,10 +1206,11 @@ impl Groups {
                 }
                 _ => (self.len > 0).then_some(0),
             };
-            let group = match known {
-                Some(group) => group as usize,
-                None => self.add_group(aggregates),
+            let (group, is_new) = match known {
+                Some(group) => (group as usize, false),
+                None => (self.add_group(aggregates), true),
             };
+            on_group(group, from, is_new)?;
             for ((totals, other), of) in self
                 .totals
                 .iter_mut()
@@ -1335,7 +1370,7 @@ fn group_key(exprs: &[Check], row: &[Value], env: &RowEnv<'_>) -> SqlResult<Hash
 
 /// How many groups there will be after `all` rows, if there were `half` after half of the first `read`
 /// rows and `now` after them.
-fn expected_groups(read: usize, half: usize, now: usize, all: usize) -> f64 {
+pub(super) fn expected_groups(read: usize, half: usize, now: usize, all: usize) -> f64 {
     let [read, half, now, all] = [read, half, now, all].map(|n| n as f64);
     // If each row has one of `of` groups by chance.
     let after = |rows: f64, of: f64| of * (1.0 - (-rows / of).exp());

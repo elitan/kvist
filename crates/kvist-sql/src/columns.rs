@@ -43,6 +43,16 @@ impl<'a> UsedNames<'a> {
         used
     }
 
+    /// Like [`Self::of`], but excludes `FROM` and `WHERE` — returning only columns needed to
+    /// project or evaluate the `SELECT` output once `WHERE` has already been filtered.
+    pub(crate) fn output_of(select: &'a SelectStmt) -> Self {
+        let mut used = Self::default();
+        used.output(select);
+        used.everything = (select.projection.iter()).any(|i| matches!(i, SelectItem::Wildcard))
+            || select.joins.iter().any(|j| j.natural);
+        used
+    }
+
     /// The same for the expressions alone: without `FROM`, and `SELECT *` does not count.
     pub(crate) fn in_expressions(select: &'a SelectStmt, order_by: &'a [OrderByExpr]) -> Self {
         let mut used = Self::default();

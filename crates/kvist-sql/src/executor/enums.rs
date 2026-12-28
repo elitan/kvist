@@ -1378,7 +1378,60 @@ pub(super) fn label_position(t: &EnumType, value: &Value) -> Value {
     }
 }
 
+/// Fast check: true iff any column of `table` could hold an enum or composite type.
+fn table_may_have_enum(table: &TableSchema) -> bool {
+    table.columns.iter().any(|col| {
+        let item = match &col.data_type {
+            DataType::Array(inner) => inner.as_ref(),
+            dt => dt,
+        };
+        col.data_type.composite().is_some_and(|ty| !ty.is_record())
+            || (*item == DataType::Text && col.type_display.is_some())
+    })
+}
+
 impl Session {
+    /// Zero-allocation fast check: returns `false` only when every source is a cached plain table
+    /// or materialized CTE with no enum or composite columns.
+    fn sources_may_have_enum(
+        &self,
+        from: &[TableFactor],
+        joins: &[Join],
+        ctes: Ctes<'_>,
+    ) -> SqlResult<bool> {
+        for factor in from.iter().chain(joins.iter().map(|j| &j.right)) {
+            if let Some((sub_from, sub_joins)) = factor.as_joins() {
+                if self.sources_may_have_enum(sub_from, sub_joins, ctes)? {
+                    return Ok(true);
+                }
+                continue;
+            }
+            match factor {
+                TableFactor::Table { schema, name, .. } => {
+                    if schema.is_none() {
+                        if ctes.nested.iter().any(|c| c.0.eq_ignore_ascii_case(name)) {
+                            return Ok(true);
+                        }
+                        if let Some(cte) = ctes.done.get(&name.to_ascii_lowercase()) {
+                            if cte.enums.iter().any(has_labels) {
+                                return Ok(true);
+                            }
+                            continue;
+                        }
+                    }
+                    let Some(t) = self.resolve_table_cached(schema.as_deref(), name)? else {
+                        return Ok(true);
+                    };
+                    if table_may_have_enum(&t) {
+                        return Ok(true);
+                    }
+                }
+                _ => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
     fn source_columns(
         &self,
         from: &[TableFactor],
@@ -1926,6 +1979,12 @@ impl Session {
         }
         let columns = match &query.body {
             SetExpr::Select(sel) => {
+                if !self.sources_may_have_enum(&sel.from, &sel.joins, ctes)?
+                    && !select_names_type(sel)
+                    && !query.order_by.iter().any(|o| names_type(&o.expr))
+                {
+                    return Ok(Vec::new());
+                }
                 let columns = self.source_columns(&sel.from, &sel.joins, None, ctes)?;
                 if columns.iter().all(|c| !has_labels(&c.ty))
                     && !select_names_type(sel)
@@ -1972,6 +2031,9 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<Cow<'s, SelectStmt>> {
         let ctes = Ctes::from(ctes);
+        if !self.sources_may_have_enum(&sel.from, &sel.joins, ctes)? && !select_names_type(sel) {
+            return Ok(Cow::Borrowed(sel));
+        }
         let scope = EnumScope {
             columns: self.source_columns(&sel.from, &sel.joins, None, ctes)?,
             outer: None,

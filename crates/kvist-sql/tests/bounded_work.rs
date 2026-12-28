@@ -1823,3 +1823,42 @@ fn distinct_on_group_skip_uses_bounded_memory() {
     );
     assert_eq!(out_lim.lines().count(), 20);
 }
+
+/// Unindexed `DISTINCT ON` and `row_number() ... WHERE rn <= k` stream in O(G*k) memory.
+#[test]
+fn group_topk_uses_bounded_memory() {
+    const ROWS: usize = 30_000;
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        &format!(
+            "CREATE TABLE gt (id INT8 PRIMARY KEY, a INT8, b INT8, x INT8, pad TEXT);
+             INSERT INTO gt SELECT i, (i - 1) % 100, ((i * 7919) % {ROWS}) / 4, (i % 50) + 1,
+                 repeat('p', 120)
+             FROM generate_series(1, {ROWS}) i;"
+        ),
+    );
+    // Warm up catalog cache before measuring peak query memory.
+    let _ = rows(
+        &mut s,
+        "SELECT DISTINCT ON (a) id, a, b FROM gt ORDER BY a, b DESC LIMIT 1",
+    );
+    let out_don = small(
+        &mut s,
+        "SELECT DISTINCT ON (a) * FROM gt ORDER BY a, b DESC",
+        4 * MB,
+    );
+    assert_eq!(out_don.lines().count(), 100);
+    let out_rn1 = small(
+        &mut s,
+        "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY a ORDER BY b DESC) rn FROM gt) s WHERE rn = 1",
+        4 * MB,
+    );
+    assert_eq!(out_rn1.lines().count(), 100);
+    let out_rn3 = small(
+        &mut s,
+        "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY a ORDER BY b DESC) rn FROM gt) s WHERE rn <= 3",
+        4 * MB,
+    );
+    assert_eq!(out_rn3.lines().count(), 300);
+}
