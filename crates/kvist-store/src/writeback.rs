@@ -39,6 +39,15 @@ impl Shared {
         self.cache.dirty_count() >= PAGES_PER_SYNC.min(self.limit / 4)
     }
 
+    /// Write and sync all changed pages. The caller holds `file`.
+    fn flush(&self) -> Result<()> {
+        // Let waiting writers go on as soon as there is room.
+        self.cache.flush_dirty(&*self.io, || {
+            let _st = self.state.lock();
+            self.done.notify_all();
+        })
+    }
+
     fn run(&self) {
         loop {
             {
@@ -56,11 +65,7 @@ impl Shared {
             // after a failed flush or sync.
             if self.is_due() {
                 let _file = self.file.lock();
-                // Let waiting writers go on as soon as there is room.
-                let res = self.cache.flush_dirty_and(&*self.io, || {
-                    let _st = self.state.lock();
-                    self.done.notify_all();
-                });
+                let res = self.flush();
                 let mut st = self.state.lock();
                 if let Err(e) = res {
                     st.error.get_or_insert_with(|| e.to_string());
@@ -120,6 +125,11 @@ impl Writeback {
             }
             shared.done.wait(&mut st);
         }
+    }
+
+    /// Write and sync all changed pages, and let waiting writers go on in the meantime.
+    pub fn flush(&self, _paused: &MutexGuard<'_, ()>) -> Result<()> {
+        self.shared.flush()
     }
 
     /// Keep the data file to ourselves for a checkpoint. Fails if earlier pages got lost.
@@ -208,34 +218,48 @@ mod tests {
         [true, false]
             .into_iter()
             .for_each(|a| answer.send(a).unwrap());
-        assert!(cache.flush_dirty(&*io).is_err());
+        assert!(cache.flush_dirty(&*io, || {}).is_err());
         assert_eq!(cache.dirty_count(), PAGES - PAGES_PER_SYNC);
 
         [true, true]
             .into_iter()
             .for_each(|a| answer.send(a).unwrap());
-        cache.flush_dirty(&*io).unwrap();
+        cache.flush_dirty(&*io, || {}).unwrap();
         assert_eq!(cache.dirty_count(), 0);
 
         // The caller may have written something itself.
         answer.send(true).unwrap();
-        cache.flush_dirty(&*io).unwrap();
+        cache.flush_dirty(&*io, || {}).unwrap();
         const N: usize = PAGES_PER_SYNC;
         assert_eq!(asked.try_iter().collect::<Vec<_>>(), [N, N, N, 3, 0]);
     }
 
-    #[test]
-    fn writers_wait_for_one_sync_and_not_for_all() {
-        const SOON: Duration = Duration::from_secs(20);
+    const SOON: Duration = Duration::from_secs(20);
+
+    /// `checkpoint`: a checkpoint writes the pages, so the thread can't.
+    fn writer_goes_on_after_one_sync(checkpoint: bool) {
         let (cache, io, asked, answer) = setup();
-        let writeback = Writeback::new(cache.clone(), io, PAGES);
+        let writeback = &Writeback::new(cache, io, PAGES);
         std::thread::scope(|s| {
-            let (send, go_on) = channel();
-            let writeback = &writeback;
+            let ((send, go_on), (paused, is_paused), (start, started)) =
+                (channel(), channel(), channel());
+            if checkpoint {
+                s.spawn(move || {
+                    let file = writeback.pause().unwrap();
+                    paused.send(()).unwrap();
+                    started.recv().unwrap();
+                    writeback.flush(&file)
+                });
+                is_paused.recv().unwrap();
+            }
             s.spawn(move || {
                 writeback.throttle();
                 send.send(()).unwrap();
             });
+            if checkpoint {
+                assert!(go_on.recv_timeout(Duration::from_millis(100)).is_err());
+                start.send(()).unwrap();
+            }
             asked.recv_timeout(SOON).unwrap();
             assert!(go_on.try_recv().is_err(), "there is no room yet");
             answer.send(true).unwrap();
@@ -245,6 +269,35 @@ mod tests {
             drop(answer);
             next.expect("one sync for all pages");
             went_on.expect("still waiting");
+        });
+    }
+
+    #[test]
+    fn writers_wait_for_one_sync_and_not_for_all() {
+        writer_goes_on_after_one_sync(false);
+    }
+
+    #[test]
+    fn writers_wait_for_one_sync_of_a_checkpoint() {
+        writer_goes_on_after_one_sync(true);
+    }
+
+    #[test]
+    fn a_flush_lets_go_of_pages_after_their_sync() {
+        let (cache, io, asked, answer) = setup();
+        // The thread ends, so that its own small cache does not keep the page.
+        let get = |id| Arc::downgrade(&cache.get(&*io, id).unwrap());
+        let (first, last) =
+            std::thread::scope(|s| s.spawn(|| (get(0), get(PAGES as u64 - 1))).join().unwrap());
+        std::thread::scope(|s| {
+            s.spawn(|| cache.flush_dirty(&*io, || {}));
+            asked.recv_timeout(SOON).unwrap();
+            answer.send(true).unwrap();
+            asked.recv_timeout(SOON).unwrap();
+            (0..PAGES as u64).for_each(|id| cache.remove(id));
+            let held = [&first, &last].map(|page| page.strong_count() > 0);
+            drop(answer);
+            assert_eq!(held, [false, true]);
         });
     }
 }
