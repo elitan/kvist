@@ -21,8 +21,12 @@ pub(crate) enum Prune {
     Nothing,
     /// Those that no branch, snapshot or reader can reach.
     Unreachable,
-    /// Those before this time. See [`crate::dag::DagState::prune_history`].
-    Before(u64),
+    /// Those before `cutoff_ms`, evaluated at wall-clock `now_ms`.
+    /// See [`crate::dag::DagState::prune_history`].
+    Before {
+        cutoff_ms: u64,
+        now_ms: u64,
+    },
     /// Tiered recovery-point thinning at `now_ms`. See [`crate::dag::DagState::prune_history_tiered`].
     Tiered {
         now_ms: u64,
@@ -30,11 +34,26 @@ pub(crate) enum Prune {
     },
 }
 
+/// Snapshot of write-side state used to decide whether a prune can be skipped without walking.
+pub(crate) struct PruneCheck<'a> {
+    pub lsn: u64,
+    /// Incremented on any DAG mutation other than a monotonic linear `CommitBatch`.
+    pub prune_epoch: u64,
+    /// Minimum timestamp of commits added (and their parents) since the last full prune, or
+    /// `u64::MAX` if no commits were added.
+    pub min_commit_ts: u64,
+    /// Maximum timestamp of commits added since the last full prune, or `0` if none.
+    pub max_commit_ts: u64,
+    pub pinned: &'a FxHashMap<CommitId, usize>,
+}
+
 /// The state after the last time that commits were pruned.
 pub(crate) struct Pruned {
     pub how: Prune,
     /// Every change of a branch, snapshot or commit is in the WAL.
     pub lsn: u64,
+    /// `WriteState::prune_epoch` when this prune ran.
+    pub prune_epoch: u64,
     /// Commits that may only have been kept because someone was reading them.
     pub pinned: Vec<CommitId>,
     /// For [`Prune::Before`]: the time of the oldest commit that was too young.
@@ -45,13 +64,34 @@ pub(crate) struct Pruned {
 
 impl Pruned {
     /// Whether pruning again is sure to remove nothing.
-    fn covers(&self, how: &Prune, lsn: u64, pinned: &FxHashMap<CommitId, usize>) -> bool {
-        let same_or_less = match (&self.how, how) {
-            (Prune::Unreachable | Prune::Before(_) | Prune::Tiered { .. }, Prune::Unreachable) => {
-                true
-            }
-            (Prune::Before(last), Prune::Before(now)) => {
-                *now <= *last || *now < self.next_expiry_ms
+    fn covers(&self, how: &Prune, check: &PruneCheck<'_>) -> bool {
+        if self.prune_epoch != check.prune_epoch
+            || !self.pinned.iter().all(|c| check.pinned.contains_key(c))
+        {
+            return false;
+        }
+        let no_new_commits = check.lsn == self.lsn;
+        match (&self.how, how) {
+            (
+                Prune::Unreachable | Prune::Before { .. } | Prune::Tiered { .. },
+                Prune::Unreachable,
+            ) => true,
+            (
+                Prune::Before {
+                    cutoff_ms: last_cutoff,
+                    now_ms: last_now,
+                },
+                Prune::Before { cutoff_ms, now_ms },
+            ) => {
+                if *cutoff_ms < *last_cutoff || *now_ms < *last_now {
+                    return false;
+                }
+                let old_safe = *cutoff_ms == *last_cutoff || *cutoff_ms < self.next_expiry_ms;
+                if no_new_commits {
+                    old_safe
+                } else {
+                    old_safe && check.min_commit_ts > *cutoff_ms && check.max_commit_ts <= *now_ms
+                }
             }
             (
                 Prune::Tiered {
@@ -60,13 +100,23 @@ impl Pruned {
                 },
                 Prune::Tiered { now_ms, policy },
             ) => {
-                last_policy == policy
-                    && (*now_ms == *last_now
-                        || (*now_ms > *last_now && *now_ms < self.next_expiry_ms))
+                if last_policy != policy || *now_ms < *last_now {
+                    return false;
+                }
+                let old_safe = *now_ms == *last_now || *now_ms < self.next_expiry_ms;
+                if no_new_commits {
+                    old_safe
+                } else {
+                    let (full_window_ms, _, _) = policy.normalized_ms();
+                    let full_cutoff_ms = now_ms.saturating_sub(full_window_ms);
+                    old_safe
+                        && full_window_ms > 0
+                        && check.min_commit_ts > full_cutoff_ms
+                        && check.max_commit_ts <= *now_ms
+                }
             }
             _ => false,
-        };
-        same_or_less && self.lsn == lsn && self.pinned.iter().all(|c| pinned.contains_key(c))
+        }
     }
 }
 
@@ -83,9 +133,9 @@ pub(crate) struct GcState {
 }
 
 impl GcState {
-    pub fn can_skip(&self, how: &Prune, lsn: u64, pinned: &FxHashMap<CommitId, usize>) -> bool {
+    pub fn can_skip(&self, how: &Prune, check: &PruneCheck<'_>) -> bool {
         *how == Prune::Nothing
-            || (self.pruned.as_ref()).is_some_and(|last| last.covers(how, lsn, pinned))
+            || (self.pruned.as_ref()).is_some_and(|last| last.covers(how, check))
     }
 }
 

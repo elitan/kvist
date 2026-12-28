@@ -639,6 +639,10 @@ impl DagState {
                                 visited_clean.insert(node.id);
                             }
                         }
+                    } else if is_monotonic {
+                        // Every commit above `node` on any monotonic branch is also in
+                        // `full_window`, so `buckets` is empty here and the suffix is identical.
+                        visited_clean.insert(node.id);
                     }
                     cur = self.previous(node);
                 }
@@ -1908,5 +1912,249 @@ mod tests {
         }
         // Idempotent on second call.
         assert_eq!(dag.prune_history_tiered(now_ms, &policy, &[]), 0);
+    }
+
+    /// Reference implementation of `prune_history_tiered` without `visited_clean` deduplication.
+    fn prune_history_tiered_reference(
+        dag: &mut DagState,
+        now_ms: u64,
+        policy: &TieredRetention,
+        pinned: &[CommitId],
+    ) -> usize {
+        let (full_window_ms, tiers, max_age_ms) = policy.normalized_ms();
+        let oldest_cutoff_ms = now_ms.saturating_sub(max_age_ms);
+        let full_cutoff_ms = now_ms.saturating_sub(full_window_ms);
+
+        let reachable_before = dag.reachable_commits(pinned);
+        let undone_before_reachable = dag
+            .undone
+            .keys()
+            .filter(|r| reachable_before.contains(r))
+            .count();
+        let reachable = dag.reachable_commits_after(pinned, oldest_cutoff_ms);
+
+        let mut keep: HashSet<CommitId> = dag
+            .commits
+            .values()
+            .filter(|c| c.timestamp_ms >= full_cutoff_ms && reachable.contains(&c.id))
+            .map(|c| c.id)
+            .chain(dag.branches.values().map(|b| b.head))
+            .chain(dag.snapshots.values().map(|s| s.commit))
+            .chain(pinned.iter().copied())
+            .collect();
+
+        if policy.preserve_ddl {
+            for c in dag.commits.values() {
+                if c.timestamp_ms >= oldest_cutoff_ms
+                    && reachable.contains(&c.id)
+                    && is_ddl_message(&c.message)
+                {
+                    keep.insert(c.id);
+                }
+            }
+        }
+        for (&restore, &head) in &dag.undone {
+            if reachable.contains(&restore)
+                && dag
+                    .commits
+                    .get(&restore.0)
+                    .is_some_and(|n| n.timestamp_ms > oldest_cutoff_ms)
+            {
+                keep.insert(restore);
+                if reachable.contains(&head) {
+                    keep.insert(head);
+                }
+            }
+        }
+        dag.keep_cutoff_anchors(oldest_cutoff_ms, &mut keep);
+
+        if !tiers.is_empty() {
+            for b in dag.branches.values() {
+                let mut buckets: HashMap<(usize, u64), (u64, CommitId)> = HashMap::new();
+                let mut cur = Some(b.head);
+                while let Some(node) = cur.and_then(|c| dag.commits.get(&c.0)) {
+                    if node.timestamp_ms <= oldest_cutoff_ms {
+                        break;
+                    }
+                    if node.timestamp_ms < full_cutoff_ms {
+                        let age_ms = now_ms.saturating_sub(node.timestamp_ms);
+                        let tier_idx =
+                            tiers.partition_point(|&(tier_max_age_ms, _)| age_ms > tier_max_age_ms);
+                        if let Some(&(_, interval_ms)) = tiers.get(tier_idx) {
+                            let Some(bucket) = node.timestamp_ms.checked_div(interval_ms) else {
+                                keep.insert(node.id);
+                                cur = dag.previous(node);
+                                continue;
+                            };
+                            let candidate = (node.timestamp_ms, node.id);
+                            buckets
+                                .entry((tier_idx, bucket))
+                                .and_modify(|best| {
+                                    if candidate > *best {
+                                        *best = candidate;
+                                    }
+                                })
+                                .or_insert(candidate);
+                        }
+                    }
+                    cur = dag.previous(node);
+                }
+                keep.extend(buckets.values().map(|&(_, id)| id));
+            }
+        }
+
+        dag.prune_to_keep(
+            oldest_cutoff_ms,
+            &reachable_before,
+            undone_before_reachable,
+            &keep,
+        )
+    }
+
+    #[test]
+    fn prune_history_tiered_matches_naive_reference_on_random_dags() {
+        use rand::{Rng, SeedableRng, rngs::StdRng, seq::IteratorRandom};
+
+        for allow_backwards in [false, true] {
+            for seed in 0..80u64 {
+                let mut rng = StdRng::seed_from_u64(
+                    seed ^ if allow_backwards { 0xBAD_C10C } else { 0x600D_C10C },
+                );
+                let mut dag = DagState::initial(1_000);
+                let mut now_ms = 1_000u64;
+                let mut names = 0u32;
+
+                for step in 1..rng.random_range(40..180) {
+                    if allow_backwards && rng.random_bool(0.15) {
+                        now_ms = now_ms.saturating_sub(rng.random_range(1..20));
+                    } else if rng.random_bool(0.15) {
+                        now_ms += rng.random_range(15..60);
+                    } else {
+                        now_ms += rng.random_range(0..6);
+                    }
+
+                    let any = CommitId(*dag.commits.keys().choose(&mut rng).unwrap());
+                    let mut pick = || dag.branches.values().choose(&mut rng).unwrap().clone();
+                    let (x, y) = (pick(), pick());
+                    let msg = if rng.random_bool(0.05) {
+                        "ALTER TABLE t ADD COLUMN x INT".to_string()
+                    } else {
+                        String::new()
+                    };
+
+                    match rng.random_range(0..100) {
+                        0..45 => {
+                            let h = dag.add_commit(Some(x.head), None, 0, now_ms, msg);
+                            dag.branches.get_mut(&x.name).unwrap().head = h;
+                        }
+                        45..58 => {
+                            let h = dag.add_commit(Some(x.head), Some(y.head), 0, now_ms, msg);
+                            dag.branches.get_mut(&x.name).unwrap().head = h;
+                        }
+                        58..63 => {
+                            let _ = dag.add_restore(&x.name, any, now_ms, "restore".into());
+                        }
+                        63..82 => {
+                            names += 1;
+                            let name = format!("b{names}");
+                            let fork_head = dag.add_commit(Some(any), None, 0, now_ms, msg);
+                            dag.branches.insert(
+                                name.clone(),
+                                BranchInfo {
+                                    name,
+                                    head: fork_head,
+                                    created_at_ms: now_ms,
+                                    id: u64::from(names) + 1,
+                                    catalog: CatalogVersion::default(),
+                                },
+                            );
+                        }
+                        82..87 if x.name != "main" => {
+                            dag.branches.remove(&x.name);
+                        }
+                        _ => {
+                            let policy = TieredRetention {
+                                full_window: Duration::from_millis(rng.random_range(0..=40)),
+                                tiers: vec![
+                                    RetentionTier {
+                                        max_age: Duration::from_millis(rng.random_range(10..=120)),
+                                        interval: Duration::from_millis(rng.random_range(5..=20)),
+                                    },
+                                    RetentionTier {
+                                        max_age: Duration::from_millis(rng.random_range(60..=300)),
+                                        interval: Duration::from_millis(rng.random_range(15..=50)),
+                                    },
+                                ],
+                                preserve_ddl: rng.random_bool(0.5),
+                            };
+                            let pinned = vec![any];
+                            let mut expected = dag.clone();
+                            let r_actual = dag.prune_history_tiered(now_ms, &policy, &pinned);
+                            let r_expected =
+                                prune_history_tiered_reference(&mut expected, now_ms, &policy, &pinned);
+                            assert_eq!(
+                                r_actual, r_expected,
+                                "backwards={allow_backwards} seed={seed} step={step}: removed count"
+                            );
+                            let actual_shape: Vec<_> = dag
+                                .commits
+                                .values()
+                                .map(|c| (c.id, c.parent, c.second_parent))
+                                .collect();
+                            let expected_shape: Vec<_> = expected
+                                .commits
+                                .values()
+                                .map(|c| (c.id, c.parent, c.second_parent))
+                                .collect();
+                            assert_eq!(
+                                actual_shape, expected_shape,
+                                "backwards={allow_backwards} seed={seed} step={step}: commits differ"
+                            );
+                            assert_eq!(dag.undone, expected.undone);
+                            assert_eq!(dag.history_floor_ms, expected.history_floor_ms);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prune_history_tiered_many_branches_in_full_window_matches_reference() {
+        const SEC: u64 = 1_000;
+        let base = 1_700_000_000_000u64;
+        let mut dag = DagState::initial(base);
+        let mut head = CommitId(1);
+        let mut ids = vec![head];
+        for i in 1..=2_000u64 {
+            head = dag.add_commit(Some(head), None, 0, base + i * 10, String::new());
+            ids.push(head);
+        }
+        dag.branches.get_mut("main").unwrap().head = head;
+        // 500 branches forked across the shared history, all within `full_window`.
+        for b in 0..500usize {
+            let fork = ids[(b * 4).min(ids.len() - 1)];
+            let bh = dag.add_commit(Some(fork), None, 0, base + 20_000 + b as u64, String::new());
+            let name = format!("br_{b:04}");
+            dag.branches.insert(
+                name.clone(),
+                BranchInfo {
+                    name,
+                    head: bh,
+                    created_at_ms: base + 20_000,
+                    id: b as u64 + 2,
+                    catalog: CatalogVersion::default(),
+                },
+            );
+        }
+        let policy = TieredRetention::default_pitr();
+        let now_ms = base + 30 * SEC; // All commits inside 5m full_window
+        let mut expected = dag.clone();
+        assert_eq!(dag.prune_history_tiered(now_ms, &policy, &[]), 0);
+        assert_eq!(
+            prune_history_tiered_reference(&mut expected, now_ms, &policy, &[]),
+            0
+        );
+        assert_eq!(dag.commits.len(), expected.commits.len());
     }
 }
