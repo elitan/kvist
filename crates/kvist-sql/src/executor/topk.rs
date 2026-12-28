@@ -675,9 +675,12 @@ impl Session {
                 (snapshot, track_standalone, range)
             }
             RowSource::Keys(view, keys) => {
-                for key in keys {
-                    if let Some(raw) = view.kv_get(&key[self.db_prefix.len()..])? {
-                        visit(&key, &raw)?;
+                let own = |key: &'_ Vec<u8>| self.db_prefix.len()..key.len();
+                let mut ahead = ReadAhead::default();
+                for (i, key) in keys.iter().enumerate() {
+                    ahead.before(view, keys[i..].iter().map(|key| &key[own(key)]));
+                    if let Some(raw) = view.kv_get(&key[own(key)])? {
+                        visit(key, &raw)?;
                     }
                 }
                 return Ok(());

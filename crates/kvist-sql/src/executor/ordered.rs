@@ -15,6 +15,7 @@ use crate::key_lookup::{SCANNED_ROWS_PER_LOOKUP, estimate_cost};
 use crate::old_keys;
 use crate::partial_index::lists_all;
 use crate::planner::{KeyValue, Predicates, build_range_bounds, known_columns};
+use crate::read_ahead::ReadAhead;
 use crate::types::sort_key_value_len;
 
 /// Entries read at once.
@@ -1145,6 +1146,7 @@ pub(super) struct IndexWalk {
     ranges: VecDeque<(Range, bool)>,
     /// Row keys that were found.
     rows: VecDeque<Vec<u8>>,
+    ahead: ReadAhead,
     /// The other plan reads the rows in another order, maybe that of the table.
     replaces_order: bool,
 }
@@ -1239,6 +1241,7 @@ pub(super) fn plan_index_walk(
         db_prefix: db_prefix.to_vec(),
         ranges: ranges.into_iter().map(|range| (range, desc)).collect(),
         rows: VecDeque::new(),
+        ahead: ReadAhead::default(),
     }))
 }
 
@@ -1333,7 +1336,13 @@ impl IndexWalk {
             interrupt.check()?;
             self.read(snapshot, range, desc)?;
         }
+        (self.ahead).before(snapshot, self.rows.iter().map(Vec::as_slice));
         Ok(self.rows.pop_front())
+    }
+
+    /// Call this if it takes a while until the next row.
+    pub(super) fn pause(&mut self) {
+        self.ahead.pause();
     }
 
     /// The ranges of keys that this reads.

@@ -12,6 +12,7 @@ use crate::page::{
     HEADER_SIZE, Hash128, Hasher128, LeafValueOwned, LeafValueRef, MAX_INLINE_VAL_LEN, MAX_KEY_LEN,
     PAGE_SIZE, Page, PageId, PageKind, mix64,
 };
+use crate::read_ahead::PagesAhead;
 
 /// Structural diff entry between two CoW B+Tree roots.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1195,6 +1196,70 @@ pub fn btree_get(
         }
     }
     unreachable!()
+}
+
+/// How many pages are above the leaf for this key. In trees written by older versions, that is not
+/// the same for all leaves.
+pub(crate) fn btree_levels_above(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+    key: &[u8],
+) -> Result<usize> {
+    let mut pid = root;
+    for height in 0.. {
+        check_depth(pid, height)?;
+        let page = cache.get_no_promote(io, pid)?;
+        if page.kind() != PageKind::Internal {
+            return Ok(height);
+        }
+        pid = page.internal_find_child(key).1;
+    }
+    unreachable!()
+}
+
+/// Have the leaves with these sorted keys read, and first the pages on the levels above them. This
+/// waits for those, but only once for each level. Leaves on other levels are read later or here.
+/// Leaves out the one with the key `first`, which is needed next. `in_order`: so are the others, as
+/// sorted.
+pub(crate) fn btree_read_ahead(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+    levels_above: usize,
+    keys: &[&[u8]],
+    (first, in_order): (&[u8], bool),
+    ahead: &mut PagesAhead,
+) -> Result<()> {
+    let mut nodes = vec![(root, keys)];
+    for level in 1..=levels_above {
+        let mut children = Vec::new();
+        for (pid, mut keys) in nodes {
+            let page = cache.get_no_promote(io, pid)?;
+            if page.kind() != PageKind::Internal {
+                continue;
+            }
+            while let Some(first) = keys.first() {
+                let (i, child) = page.internal_find_child(first);
+                let here = if i < page.entry_count() {
+                    let end = page.internal_key(i);
+                    keys.partition_point(|&key| key < end)
+                } else {
+                    keys.len()
+                };
+                children.push((child, &keys[..here]));
+                keys = &keys[here..];
+            }
+        }
+        let are_leaves = level == levels_above;
+        let is_next = |keys: &[&[u8]]| are_leaves && keys.binary_search(&first).is_ok();
+        let later = children.iter().filter(|(_, keys)| !is_next(keys));
+        // All that were on their way have been read.
+        let later = later.map(|(pid, _)| *pid).collect();
+        cache.read_ahead(io, later, are_leaves && in_order, ahead);
+        nodes = children;
+    }
+    Ok(())
 }
 
 /// Ordered range scan `[start, end)` with optional early-stop `limit` (reads only needed leaves!).

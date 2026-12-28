@@ -9,8 +9,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use kvist_store::btree::sample_positions;
 use kvist_store::{
-    AdvisoryKey, CatalogVersion, CommitId, DiffEntry, KeyRange, KvOp, KvistStore, ReadSet,
-    ReadSnapshot, Shorten, StoreError, ValueReader, WalSyncFuture, WriteBatch, next_prefix,
+    AdvisoryKey, CatalogVersion, CommitId, DiffEntry, KeyRange, KvOp, KvistStore, PagesAhead,
+    ReadSet, ReadSnapshot, Shorten, StoreError, ValueReader, WalSyncFuture, WriteBatch,
+    next_prefix,
 };
 
 use crate::ast::*;
@@ -54,6 +55,7 @@ use crate::planner::{
 };
 use crate::plpgsql::{Budget, TriggerEvent};
 use crate::range_scan::plan_primary_key_range;
+use crate::read_ahead::{ReadAhead, read_rows};
 use crate::same_names::without_marks;
 use crate::thread_state;
 use crate::time_zone;
@@ -975,6 +977,10 @@ impl KvView for TxView<'_> {
         self.tx.track_reads || self.tx.isolation == IsolationLevel::Serializable
     }
 
+    fn kv_read_ahead(&self, keys: Vec<&[u8]>) -> PagesAhead {
+        self.tx.snapshot.kv_read_ahead(keys)
+    }
+
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         self.tx.snapshot.kv_rough_size(start, end)
     }
@@ -1054,6 +1060,10 @@ impl KvView for TrackingSnapshotView<'_> {
 
     fn tracks_reads(&self) -> bool {
         self.read_set.borrow().is_some()
+    }
+
+    fn kv_read_ahead(&self, keys: Vec<&[u8]>) -> PagesAhead {
+        self.snap.kv_read_ahead(keys)
     }
 
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
@@ -1167,6 +1177,10 @@ impl KvView for OverlayView<'_> {
         self.base.tracks_reads()
     }
 
+    fn kv_read_ahead(&self, keys: Vec<&[u8]>) -> PagesAhead {
+        self.base.kv_read_ahead(keys)
+    }
+
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         self.base.kv_rough_size(start, end)
     }
@@ -1252,6 +1266,10 @@ impl KvView for BaseView<'_> {
 
     fn tracks_reads(&self) -> bool {
         self.scoped().tracks_reads()
+    }
+
+    fn kv_read_ahead(&self, keys: Vec<&[u8]>) -> PagesAhead {
+        self.scoped().kv_read_ahead(keys)
     }
 
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
@@ -11714,18 +11732,15 @@ fn read_entries(
         left_over.insert(index_entry_row_key(entry, columns)?.to_vec());
     }
     let mut seen = HashSet::new();
-    let mut out = Vec::with_capacity(hits.len());
+    let mut keys = Vec::with_capacity(hits.len());
     for (entry, _) in hits.into_iter().chain(odd) {
         interrupt.tick()?;
         let rk = index_entry_row_key(&entry, columns)?.to_vec();
-        if left_over.contains(&rk) && !seen.insert(rk.clone()) {
-            continue;
-        }
-        if let Some(raw) = view.kv_get(&rk)? {
-            out.push((rk, rows.decode(&raw)?));
+        if !left_over.contains(&rk) || seen.insert(rk.clone()) {
+            keys.push(rk);
         }
     }
-    Ok(out)
+    read_rows(view, rows, keys, interrupt)
 }
 
 /// Read the rows that `plan` finds for this `WHERE`. Some of them may not match.
@@ -11870,12 +11885,16 @@ fn run_table_scan(
             ),
         },
         ScanPlan::KeyLookup(lookup) => {
-            let mut out = Vec::new();
+            let mut keys = lookup.keys;
             let mut odd = OddKeys::default();
             let Some((_, index_id)) = lookup.index else {
+                let mut out = Vec::new();
+                let mut ahead = ReadAhead::default();
                 let mut odd_rows = HashSet::new();
-                for key in lookup.keys {
+                for i in 0..keys.len() {
                     interrupt.tick()?;
+                    ahead.before(view, keys[i..].iter().map(Vec::as_slice));
+                    let key = std::mem::take(&mut keys[i]);
                     for (rk, rv) in odd.next_to(view, &key, ROW_PREFIX_LEN)? {
                         interrupt.tick()?;
                         if odd_rows.insert(rk.clone()) {
@@ -11897,20 +11916,14 @@ fn run_table_scan(
             let width = idx.expect("planned index exists").columns.len();
             // In the order of the table, like a scan.
             let mut row_keys = BTreeSet::new();
-            for key in &lookup.keys {
+            for key in &keys {
                 interrupt.tick()?;
                 let odd = odd.next_to(view, key, INDEX_PREFIX_LEN)?;
                 for (entry, _) in view.kv_scan_prefix(key)?.into_iter().chain(odd) {
                     row_keys.insert(index_entry_row_key(&entry, width)?.to_vec());
                 }
             }
-            for rk in row_keys {
-                interrupt.tick()?;
-                if let Some(rv) = view.kv_get(&rk)? {
-                    out.push((rk, rows.decode(&rv)?));
-                }
-            }
-            Ok(out)
+            read_rows(view, &rows, row_keys.into_iter().collect(), interrupt)
         }
         ScanPlan::GinJsonbScan {
             index_id,
@@ -11922,14 +11935,7 @@ fn run_table_scan(
                 return Ok(Vec::new());
             };
             if let Some(row_keys) = gin_search_contains(view, schema.id, index_id, &needle_json)? {
-                let mut out = Vec::with_capacity(row_keys.len());
-                for rk in row_keys {
-                    interrupt.tick()?;
-                    if let Some(rv) = view.kv_get(&rk)? {
-                        out.push((rk, rows.decode(&rv)?));
-                    }
-                }
-                Ok(out)
+                read_rows(view, &rows, row_keys, interrupt)
             } else {
                 *was_full_scan = true;
                 all_rows(view, schema, interrupt)
@@ -11946,16 +11952,7 @@ fn run_table_scan(
                 return Ok(Vec::new());
             };
             match gin_search_tsquery(view, schema.id, index_id, &query)? {
-                Some(row_keys) => {
-                    let mut out = Vec::with_capacity(row_keys.len());
-                    for rk in row_keys {
-                        interrupt.tick()?;
-                        if let Some(rv) = view.kv_get(&rk)? {
-                            out.push((rk, rows.decode(&rv)?));
-                        }
-                    }
-                    Ok(out)
-                }
+                Some(row_keys) => read_rows(view, &rows, row_keys, interrupt),
                 None => {
                     *was_full_scan = true;
                     all_rows(view, schema, interrupt)
@@ -11979,14 +11976,8 @@ fn run_table_scan(
                 *was_full_scan = true;
                 return all_rows(view, schema, interrupt);
             };
-            let mut out = Vec::new();
-            for rk in gin_search_trigrams(view, schema.id, index_id, position, &query)? {
-                interrupt.tick()?;
-                if let Some(rv) = view.kv_get(&rk)? {
-                    out.push((rk, rows.decode(&rv)?));
-                }
-            }
-            Ok(out)
+            let row_keys = gin_search_trigrams(view, schema.id, index_id, position, &query)?;
+            read_rows(view, &rows, row_keys, interrupt)
         }
         ScanPlan::HnswVectorScan {
             index_id,
@@ -12045,14 +12036,8 @@ fn run_table_scan(
                 *was_full_scan = true;
                 return all_rows(view, schema, interrupt);
             }
-            let mut out = Vec::with_capacity(hits.len());
-            for (rk, _) in hits {
-                interrupt.tick()?;
-                if let Some(rv) = view.kv_get(&rk)? {
-                    out.push((rk, rows.decode(&rv)?));
-                }
-            }
-            Ok(out)
+            let row_keys = hits.into_iter().map(|(rk, _)| rk).collect();
+            read_rows(view, &rows, row_keys, interrupt)
         }
         ScanPlan::NoRows { .. } => Ok(Vec::new()),
         ScanPlan::SeqScan { limit_pushdown, .. } => {

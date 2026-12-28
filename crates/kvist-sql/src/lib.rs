@@ -46,6 +46,7 @@ pub mod pg_catalog;
 pub mod planner;
 pub mod plpgsql;
 mod range_scan;
+mod read_ahead;
 mod regex;
 mod same_names;
 mod scalar;

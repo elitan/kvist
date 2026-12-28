@@ -16,9 +16,10 @@ use crate::btree::{
     ScanWork, Shorten, TreeCheck, btree_bulk_put_sorted, btree_collect_range_subtrees,
     btree_count_exclusive_pages, btree_delete, btree_diff, btree_estimate_range,
     btree_flatten_if_high, btree_for_each_difference, btree_for_each_range,
-    btree_for_each_range_rev, btree_get, btree_get_ascending, btree_get_with, btree_put,
-    btree_range_limit, btree_range_rev_limit, btree_rough_range_size, btree_scan_work,
-    btree_split_keys, btree_three_way_merge, collect_reachable_pages, read_meta_blob,
+    btree_for_each_range_rev, btree_get, btree_get_ascending, btree_get_with, btree_levels_above,
+    btree_put, btree_range_limit, btree_range_rev_limit, btree_read_ahead, btree_rough_range_size,
+    btree_scan_work, btree_split_keys, btree_three_way_merge, collect_reachable_pages,
+    read_meta_blob,
 };
 use crate::busy_cores::{BusyCore, in_parts, most_threads};
 use crate::cache::{CacheBudget, FxHashMap, PageCache};
@@ -34,6 +35,7 @@ use crate::io::{Clock, DirLock, OsFileIo, StorageIo, SystemClock, sync_dir};
 use crate::locks::{AdvisoryKey, LockKey, LockTable, RowLockFuture, RowLockGuard};
 use crate::page::{PAGE_SIZE, Page, PageId, PageKind};
 use crate::reactive::{CommitEvent, ReactiveRegistry};
+use crate::read_ahead::PagesAhead;
 use crate::superblock::{FIRST_DATA_PAGE, Superblock};
 use crate::table_locks::{TableLockGuard, TableLockMode};
 use crate::wal::{KvOp, Wal, WalOp, WalReader};
@@ -646,6 +648,7 @@ impl StoreShared {
             commit_id: commit,
             root_page,
             pin,
+            levels_above: OnceLock::new(),
         })
     }
 
@@ -2022,6 +2025,8 @@ pub struct ReadSnapshot {
     commit_id: CommitId,
     root_page: PageId,
     pin: Arc<SnapshotPin>,
+    /// See [`btree_levels_above`]. Only known once it is needed.
+    levels_above: OnceLock<usize>,
 }
 
 /// A long scan is cut into this many parts, each for one thread at a time.
@@ -2060,6 +2065,41 @@ impl ReadSnapshot {
             key,
             None,
         )
+    }
+
+    /// Have the pages for these keys read from the disk while the caller goes on. It reads the first
+    /// of them now, so that one is left out. If this does not work, or if others do the same,
+    /// getting the keys only takes longer.
+    pub fn read_ahead(&self, mut keys: Vec<&[u8]>) -> PagesAhead {
+        let (io, cache, root) = (&*self.shared.data_io, &self.shared.cache, self.root_page);
+        let Some(&first) = (keys.first()).filter(|_| root != 0 && io.can_read_ahead()) else {
+            return PagesAhead::default();
+        };
+        let Some(mut ahead) = cache.start_ahead() else {
+            return PagesAhead::default();
+        };
+        // Whoever gets the keys runs into the same error.
+        let levels = match self.levels_above.get() {
+            Some(levels) => Ok(*levels),
+            None => btree_levels_above(io, cache, root, first),
+        };
+        let Ok(levels) = levels else {
+            return PagesAhead::default();
+        };
+        let _ = self.levels_above.set(levels);
+        let next = (first, keys.is_sorted());
+        keys.sort_unstable();
+        match btree_read_ahead(io, cache, root, levels, &keys, next, &mut ahead) {
+            Ok(()) if !ahead.is_empty() => ahead,
+            _ => PagesAhead::default(),
+        }
+    }
+
+    /// Pages that are on their way for all readers of the stores that share a cache with this one,
+    /// and how many readers that are.
+    #[doc(hidden)]
+    pub fn pages_ahead(&self) -> (usize, usize) {
+        self.shared.cache.pages_ahead()
     }
 
     /// Like [`Self::get`], for a reader that does not need the whole value.

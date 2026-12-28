@@ -5,7 +5,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use kvist_store::next_prefix;
+use kvist_store::{PagesAhead, next_prefix};
 
 use crate::ast::*;
 use crate::catalog::{KvView, RowDecoder, TableSchema, row_prefix};
@@ -565,6 +565,10 @@ impl KvView for RowColumnsView<'_> {
 
     fn tracks_reads(&self) -> bool {
         self.inner.tracks_reads()
+    }
+
+    fn kv_read_ahead(&self, keys: Vec<&[u8]>) -> PagesAhead {
+        self.inner.kv_read_ahead(keys)
     }
 
     fn kv_pending_writes(&self, start: Option<&[u8]>, end: Option<&[u8]>, far: usize) -> usize {

@@ -1782,6 +1782,15 @@ impl StorageIo for TieredStorageIo {
         Ok(self.logical_len.load(Ordering::Acquire))
     }
 
+    fn can_read_ahead(&self) -> bool {
+        self.local.can_read_ahead()
+    }
+
+    /// Only helps with pages that are local already.
+    fn will_read(&self, offset: u64, len: u64) {
+        self.local.will_read(offset, len);
+    }
+
     fn truncate(&self, len: u64) -> kvist_store::Result<()> {
         self.local.truncate(len)?;
         self.logical_len.store(len, Ordering::Release);
