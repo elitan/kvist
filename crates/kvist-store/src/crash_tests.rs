@@ -503,6 +503,9 @@ fn reads_and_commits_go_on_during_a_checkpoint() {
     for n in 1..=100 {
         commit(&store, 0, n);
     }
+    // Flush dirty pages so the background writeback thread cannot steal the gate before the
+    // checkpoint thread acquires `checkpoint_lock`.
+    store.checkpoint().unwrap();
     let generation = store.stats().checkpoint_generation;
     data.armed.store(true, Ordering::SeqCst);
     let checkpoint = std::thread::spawn({
@@ -510,6 +513,10 @@ fn reads_and_commits_go_on_during_a_checkpoint() {
         move || store.checkpoint().unwrap()
     });
     on_start.recv().unwrap();
+    assert!(
+        store.is_checkpoint_locked(),
+        "checkpoint thread must hold checkpoint_lock when the gate fires"
+    );
 
     // The checkpoint is stuck. If one of these waits for it, the test times out.
     let (done, all_done) = mpsc::channel();
@@ -562,12 +569,19 @@ fn a_vacuum_removes_no_commits_during_a_checkpoint() {
     for n in 1..=100 {
         commit(&store, 0, n);
     }
+    // Flush dirty pages so the background writeback thread cannot steal the gate before the
+    // checkpoint thread acquires `checkpoint_lock`.
+    store.checkpoint().unwrap();
     clock.advance(10);
     let commits = store.stats().commits;
     data.armed.store(true, Ordering::SeqCst);
     std::thread::scope(|sc| {
         let checkpoint = sc.spawn(|| store.checkpoint());
         on_start.recv().unwrap();
+        assert!(
+            store.is_checkpoint_locked(),
+            "checkpoint thread must hold checkpoint_lock when the gate fires"
+        );
         let vacuum = sc.spawn(|| store.vacuum());
         std::thread::sleep(Duration::from_millis(100));
         let during = store.stats().commits;
