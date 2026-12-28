@@ -4,12 +4,14 @@
 //! until the next checkpoint, which then blocks all writers for as long as writing them takes.
 //! Writing them early is safe: nothing on disk refers to them before the checkpoint does.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
-use crate::cache::{PAGES_PER_SYNC, PageCache};
+use crate::cache::{MAX_PAGES_PER_SYNC, PAGES_PER_SYNC, PageCache};
 use crate::error::{Result, StoreError};
 use crate::io::StorageIo;
 
@@ -35,11 +37,24 @@ struct Shared {
     /// Held while waiting for `file`, so that the next one in line gets it. A checkpoint takes
     /// `file` many times, and the background thread must not keep it for a long flush.
     next: Mutex<()>,
+    /// How many pages to write per sync, see [`next_part`].
+    part: AtomicUsize,
+}
+
+/// Follow the disk: small parts keep commits from waiting, as a sync of the WAL is slow for as
+/// long as one of the data file runs. But if each sync takes long, no matter how little it writes,
+/// and the disk does one at a time, many of them leave no time for the commits.
+fn next_part(part: usize, sync_took: Duration) -> usize {
+    match sync_took.as_micros() {
+        4_001.. => (part * 2).min(MAX_PAGES_PER_SYNC),
+        ..2_000 => (part / 2).max(PAGES_PER_SYNC),
+        _ => part,
+    }
 }
 
 impl Shared {
     fn is_due(&self) -> bool {
-        self.cache.dirty_count() >= PAGES_PER_SYNC.min(self.limit / 4)
+        self.cache.dirty_count() >= self.part.load(Ordering::Relaxed).min(self.limit / 2)
     }
 
     fn take_file(&self) -> MutexGuard<'_, ()> {
@@ -49,11 +64,14 @@ impl Shared {
 
     /// Write and sync all changed pages, or until `go_on` returns `false`. The caller holds `file`.
     fn flush(&self, go_on: impl Fn() -> bool) -> Result<()> {
-        self.cache.flush_dirty(&*self.io, || {
+        let part = self.part.load(Ordering::Relaxed);
+        self.cache.flush_dirty(&*self.io, part, |sync_took| {
+            let part = next_part(self.part.load(Ordering::Relaxed), sync_took);
+            self.part.store(part, Ordering::Relaxed);
             // Let waiting writers go on as soon as there is room.
             let _st = self.state.lock();
             self.done.notify_all();
-            go_on()
+            go_on().then_some(part)
         })
     }
 
@@ -107,6 +125,7 @@ impl Writeback {
                 done: Condvar::new(),
                 file: Mutex::default(),
                 next: Mutex::default(),
+                part: AtomicUsize::new(PAGES_PER_SYNC),
             }),
             thread: OnceLock::new(),
         }
@@ -167,10 +186,10 @@ impl Drop for Writeback {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc::{Receiver, Sender, channel};
-    use std::time::Duration;
 
     use super::*;
     use crate::cache::CacheBudget;
+    use crate::cache::tests::flush_all;
     use crate::io::SimIo;
     use crate::page::{PAGE_SIZE, Page, PageKind};
 
@@ -230,20 +249,69 @@ mod tests {
         [true, false]
             .into_iter()
             .for_each(|a| answer.send(a).unwrap());
-        assert!(cache.flush_dirty(&*io, || true).is_err());
+        assert!(flush_all(&cache, &*io).is_err());
         assert_eq!(cache.dirty_count(), PAGES - PAGES_PER_SYNC);
 
         [true, true]
             .into_iter()
             .for_each(|a| answer.send(a).unwrap());
-        cache.flush_dirty(&*io, || true).unwrap();
+        flush_all(&cache, &*io).unwrap();
         assert_eq!(cache.dirty_count(), 0);
 
         // The caller may have written something itself.
         answer.send(true).unwrap();
-        cache.flush_dirty(&*io, || true).unwrap();
+        flush_all(&cache, &*io).unwrap();
         const N: usize = PAGES_PER_SYNC;
         assert_eq!(asked.try_iter().collect::<Vec<_>>(), [N, N, N, 3, 0]);
+    }
+
+    /// Each sync takes 5 ms, and says how many pages were written before it.
+    struct SlowIo(SimIo, Mutex<Vec<usize>>);
+
+    impl StorageIo for SlowIo {
+        fn read_at(&self, o: u64, b: &mut [u8]) -> Result<usize> {
+            self.0.read_at(o, b)
+        }
+        fn write_at(&self, o: u64, b: &[u8]) -> Result<()> {
+            *self.1.lock().last_mut().unwrap() += b.len() / PAGE_SIZE;
+            self.0.write_at(o, b)
+        }
+        fn sync(&self) -> Result<()> {
+            std::thread::sleep(Duration::from_millis(5));
+            self.1.lock().push(0);
+            self.0.sync()
+        }
+        fn len(&self) -> Result<u64> {
+            self.0.len()
+        }
+        fn truncate(&self, len: u64) -> Result<()> {
+            self.0.truncate(len)
+        }
+    }
+
+    #[test]
+    fn a_disk_with_slow_syncs_gets_fewer_of_them() {
+        const N: usize = PAGES_PER_SYNC;
+        let cache = Arc::new(PageCache::new(CacheBudget::new(1_000)));
+        for id in 0..32 * N as u64 {
+            cache.put_dirty(id, Page::new(PageKind::Overflow, 1));
+        }
+        let io = Arc::new(SlowIo(SimIo::new(), Mutex::new(vec![0])));
+        let writeback = Writeback::new(cache, io.clone(), 64 * N);
+        writeback.flush(&writeback.pause().unwrap()).unwrap();
+        assert_eq!(*io.1.lock(), [N, 2 * N, 4 * N, 8 * N, 8 * N, 8 * N, N, 0]);
+        // The thread does not start for less than that either.
+        for id in 0..8 * N as u64 {
+            assert!(!writeback.shared.is_due());
+            let page = Page::new(PageKind::Overflow, 1);
+            writeback.shared.cache.put_dirty(id, page);
+        }
+        assert!(writeback.shared.is_due());
+
+        let ms = Duration::from_millis;
+        assert_eq!(next_part(8 * N, ms(3)), 8 * N);
+        assert_eq!(next_part(8 * N, ms(1)), 4 * N);
+        assert_eq!(next_part(N, ms(1)), N);
     }
 
     const SOON: Duration = Duration::from_secs(20);
@@ -331,7 +399,7 @@ mod tests {
         let (first, last) =
             std::thread::scope(|s| s.spawn(|| (get(0), get(PAGES as u64 - 1))).join().unwrap());
         std::thread::scope(|s| {
-            s.spawn(|| cache.flush_dirty(&*io, || true));
+            s.spawn(|| flush_all(&cache, &*io));
             asked.recv_timeout(SOON).unwrap();
             answer.send(true).unwrap();
             asked.recv_timeout(SOON).unwrap();
