@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
-use crate::error::Result;
+use crate::error::{Result, StoreError};
 use crate::io::StorageIo;
 use crate::wal::{WAL_GROW_BYTES, Wal, WalOp};
 
@@ -272,9 +272,19 @@ impl Flusher {
     /// Append `op` to the WAL. Call `flush` afterwards.
     pub fn append(&self, wal: &mut Wal, op: &WalOp, commit_id: u64) -> Result<u64> {
         let mut st = self.shared.state.lock();
+        let term = wal.current_term();
+        if let Some(fenced_term) = st.fenced_term {
+            // A commit already mutated in-memory DAG state before observing `fence()` / higher-term
+            // `demote_to_standby()`: refuse to enqueue and force poisoning/reopen so aborted
+            // in-memory mutations can never be resurrected.
+            st.needs_checkpoint_after_fence = true;
+            return Err(StoreError::Fenced {
+                current_term: term,
+                fenced_term,
+            });
+        }
         let was_empty = st.pending.is_empty();
         let frame_start = st.pending.len();
-        let term = wal.current_term();
         let (lsn, at) = wal.encode_op_into(op, &mut st.pending)?;
         if was_empty {
             st.pending_at = at;
@@ -287,6 +297,44 @@ impl Flusher {
                 commit_id,
                 bytes,
             });
+        }
+        st.written_lsn = lsn;
+        st.has_work = true;
+        Ok(lsn)
+    }
+
+    /// Seal and append a pre-encoded `WalOp` buffer (with leading `WAL_HEADER_SIZE_V2` headroom)
+    /// to the WAL. Call `flush` afterwards.
+    ///
+    /// Computes the WAL frame header + checksum in-place before acquiring `Flusher::state`, so the
+    /// mutex section is a single `extend_from_slice`.
+    pub fn append_preencoded(&self, wal: &mut Wal, buf: &mut [u8], commit_id: u64) -> Result<u64> {
+        let term = wal.current_term();
+        let (lsn, at, frame) = wal.seal_preencoded_frame(buf)?;
+        let tap_frame = if self.shared.has_tap.load(Ordering::Acquire) {
+            Some(WalFrame {
+                term,
+                lsn,
+                commit_id,
+                bytes: frame.to_vec(),
+            })
+        } else {
+            None
+        };
+        let mut st = self.shared.state.lock();
+        if let Some(fenced_term) = st.fenced_term {
+            st.needs_checkpoint_after_fence = true;
+            return Err(StoreError::Fenced {
+                current_term: term,
+                fenced_term,
+            });
+        }
+        if st.pending.is_empty() {
+            st.pending_at = at;
+        }
+        st.pending.extend_from_slice(frame);
+        if let Some(frame) = tap_frame {
+            st.pending_frames.push(frame);
         }
         st.written_lsn = lsn;
         st.has_work = true;
