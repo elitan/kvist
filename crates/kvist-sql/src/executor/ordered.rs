@@ -891,6 +891,7 @@ impl Walk<'_> {
                     return Ok(Step::Limit(k));
                 }
                 self.seen += 1;
+                self.filter.session.interrupt.tick()?;
                 if !self.add(k, &v)? || self.waste() > self.max_waste {
                     return Ok(Step::GiveUp);
                 }
