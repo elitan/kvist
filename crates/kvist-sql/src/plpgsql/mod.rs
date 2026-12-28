@@ -7,7 +7,7 @@
 //! transactions.
 //!
 //! Names, SQLSTATEs and messages follow PostgreSQL. Differences:
-//! - Cursors and procedures (`COMMIT` in a function) are not supported.
+//! - Procedures (`COMMIT` in a function) are not supported.
 //! - `OLD` can't be assigned.
 //! - Arrays start at 1, so assigning to `a[3]` of an empty array gives `{NULL,NULL,x}`.
 //! - `TG_ARGV[0]` is the first argument of a trigger, but a copy of `TG_ARGV` starts at 1 as well.

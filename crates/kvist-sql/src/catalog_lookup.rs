@@ -5,17 +5,17 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 
 use crate::ast::ColumnDef;
 use crate::catalog::{
-    EnumSchema, KvView, SequenceSchema, TableHead, TableSchema, ViewSchema, list_composites,
-    list_enums, list_sequences_with, list_table_heads, list_tables, list_views,
-    load_table_in_schema,
+    EnumSchema, KvView, SequenceSchema, TableHead, TableSchema, ViewSchema, format_expr_sql,
+    list_composites, list_domains, list_enums, list_sequences_with, list_table_heads, list_tables,
+    list_views, load_table_in_schema,
 };
 use crate::deparse::format_view_sql;
 use crate::error::SqlResult;
 use crate::eval::pg_quote_ident;
 use crate::pg_catalog::{
-    FIRST_CONSTRAINT_OID, ResolvedConstraint, format_index_def, format_index_expr,
-    format_pk_index_def, pk_index_oid, resolve_constraints, sec_index_oid, table_key, table_oid,
-    view_oid,
+    DOMAIN_CONSTRAINT_OID_BASE, FIRST_CONSTRAINT_OID, ResolvedConstraint, domain_constraint_oid,
+    format_index_def, format_index_expr, format_pk_index_def, pk_index_oid, resolve_constraints,
+    sec_index_oid, table_key, table_oid, view_oid,
 };
 
 /// The catalog behind the tables of `pg_catalog` and `information_schema`, and behind functions such
@@ -27,6 +27,7 @@ pub(crate) struct CatalogLookup {
     /// Single tables by id, from before `tables` was needed.
     decoded: Mutex<HashMap<u32, Arc<TableSchema>>>,
     enums: OnceLock<Vec<EnumSchema>>,
+    domains: OnceLock<Vec<crate::catalog::DomainSchema>>,
     /// By schema and name of the view.
     view_columns: Mutex<HashMap<(String, String), Vec<ColumnDef>>>,
 }
@@ -355,6 +356,11 @@ impl CatalogLookup {
         Ok(get_or_load(&self.enums, || list_enums(view))?)
     }
 
+    /// All domains in the active database.
+    pub(crate) fn domains(&self, view: &dyn KvView) -> SqlResult<&[crate::catalog::DomainSchema]> {
+        Ok(get_or_load(&self.domains, || list_domains(view))?)
+    }
+
     /// Look up `pg_get_indexdef(index_oid [, colno])` across all tables in the active database.
     pub(crate) fn indexdef(
         &self,
@@ -388,6 +394,20 @@ impl CatalogLookup {
 
     /// Look up `pg_get_constraintdef(oid)`.
     pub(crate) fn constraintdef(&self, view: &dyn KvView, oid: i64) -> SqlResult<Option<String>> {
+        if oid >= DOMAIN_CONSTRAINT_OID_BASE {
+            for d in self.domains(view)? {
+                for (ci, c) in d.constraints.iter().enumerate() {
+                    if domain_constraint_oid(d.id, ci) == oid {
+                        let suffix = if c.validated { "" } else { " NOT VALID" };
+                        return Ok(Some(format!(
+                            "CHECK ({}){suffix}",
+                            format_expr_sql(&c.expr)
+                        )));
+                    }
+                }
+            }
+            return Ok(None);
+        }
         let heads = self.directory.heads(view)?;
         let after = heads.constraints.partition_point(|first| *first <= oid);
         // Tables without constraints have the same first oid as the next one, which comes last.

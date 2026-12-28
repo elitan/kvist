@@ -3,10 +3,14 @@
 use std::sync::LazyLock;
 
 use super::{
-    GEOGRAPHY_OID, GEOMETRY_OID, PLPGSQL_OID, VECTOR_OID, VirtualTable, col, enum_type_oid,
+    GEOGRAPHY_OID, GEOMETRY_OID, PLPGSQL_OID, VECTOR_OID, VirtualTable, col, domain_array_type_oid,
+    domain_type_oid, enum_type_oid,
 };
 use crate::ast::{FunctionArgMode, FunctionKind, FunctionType, ParallelSafety, Volatility};
-use crate::catalog::{EnumSchema, KvView, format_pg_type, list_enums, list_functions, schema_oid};
+use crate::catalog::{
+    DomainSchema, EnumSchema, KvView, format_pg_type, list_domains, list_enums, list_functions,
+    schema_oid,
+};
 use crate::error::SqlResult;
 use crate::types::{DataType, Value};
 
@@ -177,6 +181,7 @@ pub(super) fn type_functions(oid: i64, name: &str, category: &str) -> [String; 4
         "A" if !matches!(oid, 22 | 30) => ANYARRAY,
         "C" => RECORD,
         "E" => ANYENUM,
+        _ if oid == 1790 => 25, // refcursor uses textin/textout/textrecv/textsend
         _ if name.starts_with('_') => ANYARRAY,
         _ => oid,
     };
@@ -242,7 +247,7 @@ pub(crate) fn builtin_names() -> impl Iterator<Item = &'static str> {
     BUILTINS.iter().map(|(_, name, ..)| *name)
 }
 
-fn type_oid(ty: &FunctionType, enums: &[EnumSchema]) -> i64 {
+fn type_oid(ty: &FunctionType, enums: &[EnumSchema], domains: &[DomainSchema]) -> i64 {
     match ty.name.as_deref() {
         None => ty.data_type.pg_oid().into(),
         Some(_) if ty.data_type.composite().is_some() => ty.data_type.pg_oid().into(),
@@ -251,11 +256,25 @@ fn type_oid(ty: &FunctionType, enums: &[EnumSchema]) -> i64 {
         Some(name) => {
             let (schema, base) = name.split_once('.').unwrap_or(("public", name));
             let is_this = |e: &EnumSchema| e.name == base && e.schema.eq_ignore_ascii_case(schema);
-            match enums.iter().position(is_this) {
-                Some(i) => enum_type_oid(i),
-                // Functions show the rows of tables as records.
-                None if matches!(ty.data_type, DataType::Array(_)) => 2287,
-                None => 2249,
+            if let Some(i) = enums.iter().position(is_this) {
+                return enum_type_oid(i);
+            }
+            if let Some(d) = domains.iter().find(|d| {
+                d.name.eq_ignore_ascii_case(base) && d.schema.eq_ignore_ascii_case(schema)
+            }) {
+                let is_array = matches!(ty.data_type, DataType::Array(_))
+                    && !matches!(d.base_type, DataType::Array(_));
+                return if is_array {
+                    domain_array_type_oid(d.id)
+                } else {
+                    domain_type_oid(d.id)
+                };
+            }
+            // Functions show the rows of tables as records.
+            if matches!(ty.data_type, DataType::Array(_)) {
+                2287
+            } else {
+                2249
             }
         }
     }
@@ -334,8 +353,9 @@ pub(super) fn pg_proc<V: KvView + ?Sized>(view: &V) -> SqlResult<VirtualTable> {
         ]);
     }
     let enums = list_enums(view)?;
+    let domains = list_domains(view)?;
     for f in list_functions(view)? {
-        let oid_of = |ty: &FunctionType| Value::Int64(type_oid(ty, &enums));
+        let oid_of = |ty: &FunctionType| Value::Int64(type_oid(ty, &enums, &domains));
         let inputs: Vec<_> = f.inputs().collect();
         let variadic = inputs
             .last()

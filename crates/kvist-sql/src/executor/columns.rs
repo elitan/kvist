@@ -8,6 +8,8 @@ use crate::typing::resolve_assigned;
 /// What applies to new rows of a table before their constraints do.
 pub(super) struct RowRules {
     enums: Vec<(usize, EnumType)>,
+    /// `(col_index, domain, is_array_of_domain, has_domain_default)`
+    domains: Vec<(usize, DomainSchema, bool, bool)>,
     generated: Vec<(usize, Expr)>,
 }
 
@@ -119,12 +121,23 @@ impl Session {
 
     pub(super) fn row_rules(&self, schema: &TableSchema) -> SqlResult<RowRules> {
         let mut enums = Vec::new();
+        let mut domains = Vec::new();
         for (i, col) in schema.columns.iter().enumerate() {
+            if let Some(disp) = col.type_display.as_deref()
+                && let Some(dom) = self.find_domain(disp)?
+            {
+                let is_array = matches!(col.data_type, DataType::Array(_))
+                    && !matches!(dom.base_type, DataType::Array(_));
+                let has_default = !is_array && self.domain_effective_default(&dom)?.is_some();
+                domains.push((i, dom, is_array, has_default));
+                continue;
+            }
             let ty = self.enum_type(col.type_display.as_ref(), &col.data_type)?;
             enums.extend(ty.filter(EnumType::has_labels).map(|ty| (i, ty)));
         }
         Ok(RowRules {
             enums,
+            domains,
             generated: self.generated_columns(schema)?,
         })
     }
@@ -132,7 +145,13 @@ impl Session {
 
 impl RowRules {
     pub(super) fn is_empty(&self) -> bool {
-        self.enums.is_empty() && self.generated.is_empty()
+        self.enums.is_empty() && self.domains.is_empty() && self.generated.is_empty()
+    }
+
+    pub(super) fn has_domain_default(&self, c: usize) -> bool {
+        self.domains
+            .iter()
+            .any(|(col, _, _, has_def)| *col == c && *has_def)
     }
 
     /// Check a new value for column `c`.
@@ -151,12 +170,29 @@ impl RowRules {
         old: Option<&[Value]>,
         row: &mut [Value],
     ) -> SqlResult<()> {
+        let is_generated = |c: usize| self.generated.iter().any(|(g, _)| *g == c);
         for (c, ty) in &self.enums {
-            if old.is_none_or(|old| old[*c] != row[*c]) {
+            if !is_generated(*c) && old.is_none_or(|old| old[*c] != row[*c]) {
                 ty.check(&row[*c])?;
             }
         }
-        compute(session, schema, &self.generated, row)
+        for (c, dom, is_array, _) in &self.domains {
+            if !is_generated(*c) && old.is_none_or(|old| old[*c] != row[*c]) {
+                row[*c] = session.check_domain_value(row[*c].clone(), dom, *is_array)?;
+            }
+        }
+        compute(session, schema, &self.generated, row)?;
+        for (c, ty) in &self.enums {
+            if is_generated(*c) {
+                ty.check(&row[*c])?;
+            }
+        }
+        for (c, dom, is_array, _) in &self.domains {
+            if is_generated(*c) {
+                row[*c] = session.check_domain_value(row[*c].clone(), dom, *is_array)?;
+            }
+        }
+        Ok(())
     }
 }
 

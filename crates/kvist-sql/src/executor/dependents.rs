@@ -22,6 +22,7 @@ pub(super) enum Dependent {
         name: String,
     },
     Field(CompositeSchema, String),
+    Domain(Box<DomainSchema>),
     Function(Box<FunctionSchema>),
     View(Box<ViewSchema>),
     MatView(Box<TableSchema>),
@@ -58,16 +59,17 @@ impl Dependent {
     /// Those with a smaller number are dropped first, as others may need them as well.
     fn drop_order(&self) -> u8 {
         match self {
-            Self::Function(_) => 0,
-            Self::View(_) | Self::MatView(_) => 1,
-            Self::Trigger { .. } => 2,
+            Self::Domain(_) => 0,
+            Self::Function(_) => 1,
+            Self::View(_) | Self::MatView(_) => 2,
+            Self::Trigger { .. } => 3,
             Self::OfTable(_, _, part) => match part {
-                TablePart::Default(_) => 3,
-                TablePart::Constraint(_) => 4,
-                TablePart::Index(_) => 5,
-                TablePart::Column(_) => 6,
+                TablePart::Default(_) => 4,
+                TablePart::Constraint(_) => 5,
+                TablePart::Index(_) => 6,
+                TablePart::Column(_) => 7,
             },
-            Self::Field(..) => 7,
+            Self::Field(..) => 8,
         }
     }
 }
@@ -248,11 +250,27 @@ impl Session {
     /// is no reason: it only loses the field.
     pub(super) fn users_of_type(&self, ty: TypePart<'_>) -> SqlResult<Dependents> {
         let tables = self.tables_with_type(&ty)?;
-        let (mut types, functions, views) =
-            self.with_view(|v| Ok((list_composites(v)?, list_functions(v)?, list_views(v)?)))?;
+        let (mut types, functions, views, domains) = self.with_view(|v| {
+            Ok((
+                list_composites(v)?,
+                list_functions(v)?,
+                list_views(v)?,
+                list_domains(v)?,
+            ))
+        })?;
         types.sort_by_key(|t| t.id);
         let mut needed = vec![ty];
         let mut fields = Vec::new();
+        for d in domains {
+            let own = self.enum_type(d.base_type_name.as_ref(), &d.base_type)?;
+            if let Some(own) = own.filter(|own| own.is(&ty)) {
+                fields.push((
+                    (!own.is_array(), d.id, 0),
+                    0,
+                    Dependent::Domain(Box::new(d)),
+                ));
+            }
+        }
         for t in &types {
             for f in &t.fields {
                 let own = self.enum_type(f.type_name.as_ref(), &f.data_type)?;
@@ -338,6 +356,7 @@ impl Session {
                 self.shown_name(schema, table)
             ),
             Dependent::Field(ty, name) => self.describe_part(&TypePart::Field(ty, name)),
+            Dependent::Domain(d) => format!("type {}", self.shown_name(&d.schema, &d.name)),
             // PostgreSQL calls procedures that here, too.
             Dependent::Function(f) => {
                 let is_in_path =
@@ -532,6 +551,11 @@ impl Session {
                     self.exec_drop_trigger(name, (Some(schema), table), true)?;
                 }
                 Dependent::Field(ty, name) => self.drop_field(ty.id, name)?,
+                Dependent::Domain(d) => {
+                    if self.lookup_domain(Some(&d.schema), &d.name)?.is_some() {
+                        self.drop_domain(d, true)?;
+                    }
+                }
                 Dependent::Function(f) => {
                     let id = f.id;
                     let functions = self.with_view(|v| list_functions(v))?;

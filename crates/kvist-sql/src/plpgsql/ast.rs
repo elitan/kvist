@@ -78,6 +78,8 @@ pub enum TypeSpec {
         column: String,
         array: bool,
     },
+    /// `REFCURSOR`, or a bound `CURSOR ... FOR SELECT ...`.
+    RefCursor,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +115,17 @@ pub struct Variable {
     pub ty: TypeSpec,
     pub constant: bool,
     pub not_null: bool,
+    /// Set for a bound cursor (`name [NO SCROLL | SCROLL] CURSOR [(args)] FOR query`).
+    pub cursor: Option<Box<BoundCursor>>,
+}
+
+/// The query and parameters of a bound cursor declaration.
+#[derive(Debug, Clone)]
+pub struct BoundCursor {
+    pub params: Vec<(String, usize)>,
+    pub query: Sql,
+    /// `Some(true)` for `SCROLL`, `Some(false)` for `NO SCROLL`, `None` if unspecified.
+    pub scroll: Option<bool>,
 }
 
 /// Where the variables of a trigger function are.
@@ -214,6 +227,28 @@ pub enum StmtKind {
         array: Sql,
         repeat: Loop,
     },
+    ForCursor {
+        target: Target,
+        cursor: usize,
+        args: Vec<(usize, Sql)>,
+        repeat: Loop,
+    },
+    OpenCursor {
+        cursor: usize,
+        args: Vec<(usize, Sql)>,
+        query: Option<Query>,
+        scroll: Option<bool>,
+    },
+    Fetch {
+        direction: FetchDirection,
+        cursor: usize,
+        target: Target,
+    },
+    Move {
+        direction: FetchDirection,
+        cursor: usize,
+    },
+    CloseCursor(usize),
     Exit(Jump),
     Continue(Jump),
     Perform(Sql),
@@ -268,6 +303,21 @@ pub struct ForRange {
 pub struct Jump {
     pub label: Option<String>,
     pub when: Option<Sql>,
+}
+
+/// Direction of `FETCH` or `MOVE`.
+#[derive(Debug, Clone)]
+pub enum FetchDirection {
+    Next,
+    Prior,
+    First,
+    Last,
+    Absolute(Sql),
+    Relative(Sql),
+    Forward(Option<Sql>),
+    ForwardAll,
+    Backward(Option<Sql>),
+    BackwardAll,
 }
 
 #[derive(Debug, Clone)]

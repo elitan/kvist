@@ -184,6 +184,16 @@ impl Deref for Binding<'_> {
     }
 }
 
+/// An open cursor portal inside a function call.
+struct OpenCursor {
+    open_id: u64,
+    columns: Columns,
+    rows: Vec<Vec<Value>>,
+    /// -1 = before first row, 0..rows.len() = on row, rows.len() = after last row.
+    pos: isize,
+    scrollable: bool,
+}
+
 /// One call of a function.
 struct Frame<'a, 'h> {
     function: &'a Function,
@@ -201,6 +211,10 @@ struct Frame<'a, 'h> {
     checked: HashMap<usize, BTreeSet<usize>>,
     /// SQL that was bound again, and the columns that its records had then.
     bindings: HashMap<usize, (Vec<Columns>, Rc<Bound>)>,
+    /// Open cursors by portal name.
+    cursors: HashMap<String, OpenCursor>,
+    /// Counter for auto-generated unnamed portal names.
+    next_portal_id: u64,
 }
 
 impl<'a, 'h> Frame<'a, 'h> {
@@ -226,6 +240,8 @@ impl<'a, 'h> Frame<'a, 'h> {
             fault: None,
             checked: HashMap::new(),
             bindings: HashMap::new(),
+            cursors: HashMap::new(),
+            next_portal_id: 0,
         }
     }
 
@@ -270,7 +286,7 @@ impl<'a, 'h> Frame<'a, 'h> {
         };
         let ty = self.resolve_type(ty)?;
         let result = std::mem::replace(&mut self.result, Datum::Unassigned);
-        Ok(coerce(self.host, result, &ty)?.into())
+        Ok(coerce(self.host, result, &ty, false)?.into())
     }
 
     /// All `OUT` arguments as one row.
@@ -450,6 +466,7 @@ impl<'a, 'h> Frame<'a, 'h> {
                 };
                 data_type.into()
             }
+            TypeSpec::RefCursor => Type::Scalar(DataType::Text.into()),
         })
     }
 
@@ -461,20 +478,24 @@ impl<'a, 'h> Frame<'a, 'h> {
         })
     }
 
-    /// Give a variable its type and make it NULL.
+    /// Give a variable its type and make it NULL (or its portal name for a bound cursor).
     fn reset(&mut self, variable: usize) -> SqlResult<()> {
-        let ty = &self.function.variables[variable].ty;
-        if !matches!(ty, TypeSpec::Scalar(ScalarType { name: None, .. })) {
-            self.slots[variable].ty = self.resolve_type(ty)?;
+        let var = &self.function.variables[variable];
+        if !matches!(var.ty, TypeSpec::Scalar(ScalarType { name: None, .. })) {
+            self.slots[variable].ty = self.resolve_type(&var.ty)?;
         }
         let slot = &mut self.slots[variable];
-        slot.value = coerce(self.host, Datum::Value(Value::Null), &slot.ty)?;
+        if var.cursor.is_some() {
+            slot.value = Datum::Value(Value::Text(var.name.clone()));
+        } else {
+            slot.value = coerce(self.host, Datum::Value(Value::Null), &slot.ty, false)?;
+        }
         Ok(())
     }
 
     fn set(&mut self, variable: usize, value: Datum) -> SqlResult<()> {
         let slot = &mut self.slots[variable];
-        let value = coerce(self.host, value, &slot.ty)?;
+        let value = coerce(self.host, value, &slot.ty, true)?;
         let known = &self.function.variables[variable];
         if known.not_null && value.is_null() {
             return Err(SqlError::Pg {
@@ -623,7 +644,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             },
             (other, false) => return Err(cannot_subscript(other)),
         };
-        let value = coerce(self.host, value, &Type::Scalar(value_type))?.into_value()?;
+        let value = coerce(self.host, value, &Type::Scalar(value_type), true)?.into_value()?;
         let current = match &mut slot.value {
             Datum::Record(record) => {
                 let width = record.columns.len();
@@ -984,6 +1005,11 @@ impl<'a, 'h> Frame<'a, 'h> {
 
     /// The statements of a block with exception handlers.
     fn guarded(&mut self, body: &'a [Stmt], exceptions: &'a Exceptions) -> SqlResult<Flow<'a>> {
+        let existing_portals: HashMap<String, u64> = self
+            .cursors
+            .iter()
+            .map(|(k, c)| (k.clone(), c.open_id))
+            .collect();
         self.host.begin_subtransaction()?;
         let result = self.statements(body).and_then(|flow| {
             self.host.commit_subtransaction()?;
@@ -993,6 +1019,8 @@ impl<'a, 'h> Frame<'a, 'h> {
             Ok(flow) => return Ok(flow),
             Err(e) => e,
         };
+        self.cursors
+            .retain(|k, c| existing_portals.get(k) == Some(&c.open_id));
         self.host.rollback_subtransaction()?;
         let code = e.sqlstate();
         let matches = |h: &&Handler| h.conditions.iter().any(|c| c.includes(code));
@@ -1094,6 +1122,12 @@ impl<'a, 'h> Frame<'a, 'h> {
                 array,
                 repeat,
             } => return self.for_each(target, *slice, array, repeat),
+            StmtKind::ForCursor {
+                target,
+                cursor,
+                args,
+                repeat,
+            } => return self.for_cursor(target, *cursor, args, repeat),
             StmtKind::Exit(jump) => {
                 if self.is_taken(jump)? {
                     return Ok(Flow::Exit(jump.label.as_deref()));
@@ -1180,6 +1214,21 @@ impl<'a, 'h> Frame<'a, 'h> {
                 }
             }
             StmtKind::GetDiagnostics { stacked, items } => self.diagnostics(*stacked, items)?,
+            StmtKind::OpenCursor {
+                cursor,
+                args,
+                query,
+                scroll,
+            } => {
+                self.open_cursor(*cursor, args, query.as_ref(), *scroll)?;
+            }
+            StmtKind::Fetch {
+                direction,
+                cursor,
+                target,
+            } => self.fetch_cursor(direction, *cursor, target)?,
+            StmtKind::Move { direction, cursor } => self.move_cursor(direction, *cursor)?,
+            StmtKind::CloseCursor(cursor) => self.close_cursor(*cursor)?,
             // Those are in `statement`.
             _ => {}
         }
@@ -1193,7 +1242,12 @@ impl<'a, 'h> Frame<'a, 'h> {
             && let Datum::Value(v) = &self.result
             && !v.is_null()
         {
-            let result = coerce(self.host, self.result.clone(), &self.slots[trigger.new].ty);
+            let result = coerce(
+                self.host,
+                self.result.clone(),
+                &self.slots[trigger.new].ty,
+                false,
+            );
             self.result = result.map_err(|_| not_a_row())?;
         }
         Ok(())
@@ -1392,6 +1446,243 @@ impl<'a, 'h> Frame<'a, 'h> {
         Ok(flow)
     }
 
+    // ---- Cursors
+
+    fn open_cursor(
+        &mut self,
+        cursor: usize,
+        args: &'a [(usize, Sql)],
+        query: Option<&'a Query>,
+        scroll: Option<bool>,
+    ) -> SqlResult<String> {
+        self.host.check_interrupt()?;
+        let portal = match &self.slots[cursor].value {
+            Datum::Value(Value::Text(name)) if !name.is_empty() => name.clone(),
+            Datum::Value(Value::Null) | Datum::Unassigned => {
+                self.next_portal_id += 1;
+                let generated = format!("<unnamed portal {}>", self.next_portal_id);
+                self.slots[cursor].value = Datum::Value(Value::Text(generated.clone()));
+                generated
+            }
+            Datum::Value(other) => other.to_pg_text(),
+            Datum::Record(_) => {
+                return Err(SqlError::Pg {
+                    code: "42804",
+                    message: format!(
+                        "cursor variable \"{}\" must be of type refcursor",
+                        self.function.variables[cursor].name
+                    ),
+                });
+            }
+        };
+        if self.cursors.contains_key(&portal) {
+            return Err(SqlError::Pg {
+                code: "42P03",
+                message: format!("cursor \"{portal}\" already in use"),
+            });
+        }
+        let (result, effective_scroll) = if let Some(query) = query {
+            (self.query(query)?, scroll.unwrap_or(true))
+        } else {
+            let bound = self.function.variables[cursor]
+                .cursor
+                .as_deref()
+                .ok_or_else(|| {
+                    SqlError::syntax(format!(
+                        "cursor \"{}\" has no bound query",
+                        self.function.variables[cursor].name
+                    ))
+                })?;
+            // Evaluate all argument expressions before writing parameter slots so that arguments
+            // referencing other variables see their current values cleanly.
+            let mut evaluated = Vec::with_capacity(args.len());
+            for (pvar, expr) in args {
+                evaluated.push((*pvar, self.eval(expr)?));
+            }
+            for (pvar, val) in evaluated {
+                self.reset(pvar)?;
+                self.set(pvar, val)?;
+            }
+            let result = match &bound.query.bound.plan {
+                Plan::Statement(stmt) if returns_rows(stmt) => self.run(&bound.query, None)?,
+                Plan::DeferredError {
+                    code,
+                    message,
+                    fields,
+                } => {
+                    return Err(SqlError::from_parts(
+                        code,
+                        message.clone(),
+                        fields.as_deref(),
+                    ));
+                }
+                _ => return Err(not_a_query()),
+            };
+            (result, bound.scroll.unwrap_or(true))
+        };
+        self.next_portal_id += 1;
+        let open_id = self.next_portal_id;
+        self.cursors.insert(
+            portal.clone(),
+            OpenCursor {
+                open_id,
+                columns: result.columns.into(),
+                rows: result.rows,
+                pos: -1,
+                scrollable: effective_scroll,
+            },
+        );
+        Ok(portal)
+    }
+
+    fn portal_name(&self, cursor: usize) -> SqlResult<String> {
+        match &self.slots[cursor].value {
+            Datum::Value(Value::Text(name)) if !name.is_empty() => Ok(name.clone()),
+            Datum::Value(Value::Null) | Datum::Unassigned => Err(SqlError::Pg {
+                code: "24000",
+                message: format!(
+                    "cursor \"{}\" is not open",
+                    self.function.variables[cursor].name
+                ),
+            }),
+            Datum::Value(other) => Ok(other.to_pg_text()),
+            Datum::Record(_) => Err(SqlError::Pg {
+                code: "42804",
+                message: format!(
+                    "cursor variable \"{}\" must be of type refcursor",
+                    self.function.variables[cursor].name
+                ),
+            }),
+        }
+    }
+
+    fn eval_cursor_count(&mut self, sql: &'a Sql) -> SqlResult<i64> {
+        let value = self.eval(sql)?.into_value()?;
+        let value = value.cast_to(&DataType::Int8)?.as_i64()?;
+        value.ok_or_else(|| SqlError::Pg {
+            code: "22004",
+            message: "cursor count cannot be null".into(),
+        })
+    }
+
+    fn eval_direction(&mut self, direction: &'a FetchDirection) -> SqlResult<EvalDirection> {
+        Ok(match direction {
+            FetchDirection::Next => EvalDirection::Next,
+            FetchDirection::Prior => EvalDirection::Prior,
+            FetchDirection::First => EvalDirection::First,
+            FetchDirection::Last => EvalDirection::Last,
+            FetchDirection::Absolute(sql) => EvalDirection::Absolute(self.eval_cursor_count(sql)?),
+            FetchDirection::Relative(sql) => EvalDirection::Relative(self.eval_cursor_count(sql)?),
+            FetchDirection::Forward(None) => EvalDirection::Next,
+            FetchDirection::Forward(Some(sql)) => {
+                EvalDirection::ForwardCount(self.eval_cursor_count(sql)?)
+            }
+            FetchDirection::ForwardAll => EvalDirection::ForwardAll,
+            FetchDirection::Backward(None) => EvalDirection::Prior,
+            FetchDirection::Backward(Some(sql)) => {
+                EvalDirection::BackwardCount(self.eval_cursor_count(sql)?)
+            }
+            FetchDirection::BackwardAll => EvalDirection::BackwardAll,
+        })
+    }
+
+    fn fetch_cursor(
+        &mut self,
+        direction: &'a FetchDirection,
+        cursor: usize,
+        target: &'a Target,
+    ) -> SqlResult<()> {
+        let dir = self.eval_direction(direction)?;
+        let portal = self.portal_name(cursor)?;
+        let open = self.cursors.get_mut(&portal).ok_or_else(|| SqlError::Pg {
+            code: "24000",
+            message: format!("cursor \"{portal}\" is not open"),
+        })?;
+        let columns = open.columns.clone();
+        let (row, count) = step_cursor(open, dir, true)?;
+        self.row_count = count;
+        self.set_found(count > 0);
+        self.assign_row(target, &columns, row)
+    }
+
+    fn move_cursor(&mut self, direction: &'a FetchDirection, cursor: usize) -> SqlResult<()> {
+        let dir = self.eval_direction(direction)?;
+        let portal = self.portal_name(cursor)?;
+        let open = self.cursors.get_mut(&portal).ok_or_else(|| SqlError::Pg {
+            code: "24000",
+            message: format!("cursor \"{portal}\" is not open"),
+        })?;
+        let (_, count) = step_cursor(open, dir, false)?;
+        self.row_count = count;
+        self.set_found(count > 0);
+        Ok(())
+    }
+
+    fn close_cursor(&mut self, cursor: usize) -> SqlResult<()> {
+        let portal = self.portal_name(cursor)?;
+        if self.cursors.remove(&portal).is_none() {
+            return Err(SqlError::Pg {
+                code: "24000",
+                message: format!("cursor \"{portal}\" is not open"),
+            });
+        }
+        Ok(())
+    }
+
+    fn for_cursor(
+        &mut self,
+        target: &'a Target,
+        cursor: usize,
+        args: &'a [(usize, Sql)],
+        repeat: &'a Loop,
+    ) -> SqlResult<Flow<'a>> {
+        let portal = self.open_cursor(cursor, args, None, None)?;
+        let columns = self
+            .cursors
+            .get(&portal)
+            .map(|c| c.columns.clone())
+            .unwrap_or_else(|| Arc::from([]));
+        let mut found = false;
+        let mut flow = Flow::Next;
+        loop {
+            let next_row = match self.cursors.get_mut(&portal) {
+                Some(open) => match step_cursor(open, EvalDirection::Next, true) {
+                    Ok((row, _)) => row,
+                    Err(e) => {
+                        self.cursors.remove(&portal);
+                        return Err(e);
+                    }
+                },
+                None => None,
+            };
+            let Some(row) = next_row else {
+                break;
+            };
+            found = true;
+            if let Err(e) = self.assign_row(target, &columns, Some(row)) {
+                self.cursors.remove(&portal);
+                return Err(e);
+            }
+            match self.iterate(repeat) {
+                Ok(ControlFlow::Continue(())) => {}
+                Ok(ControlFlow::Break(end)) => {
+                    flow = end;
+                    break;
+                }
+                Err(e) => {
+                    self.cursors.remove(&portal);
+                    return Err(e);
+                }
+            }
+        }
+        self.cursors.remove(&portal);
+        if !found {
+            self.assign_row(target, &columns, None)?;
+        }
+        self.set_found(found);
+        Ok(flow)
+    }
+
     fn is_taken(&mut self, jump: &'a Jump) -> SqlResult<bool> {
         match &jump.when {
             Some(condition) => self.is_true(condition),
@@ -1567,7 +1858,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             return Err(SqlError::internal("RETURN NEXT in a function without rows"));
         };
         if let Type::Scalar(_) = ty {
-            return Ok(vec![coerce(self.host, value, ty)?.into_value()?]);
+            return Ok(vec![coerce(self.host, value, ty, true)?.into_value()?]);
         }
         let width = match &value {
             Datum::Record(r) => Some(r.columns.len()),
@@ -1581,7 +1872,7 @@ impl<'a, 'h> Frame<'a, 'h> {
             )?;
         }
         let is_value = matches!(&value, Datum::Value(v) if !v.is_null());
-        match coerce(self.host, value, ty) {
+        match coerce(self.host, value, ty, true) {
             Ok(Datum::Record(r)) => {
                 let width = r.columns.len();
                 Ok(r.values.unwrap_or_else(|| vec![Value::Null; width]))
@@ -1630,7 +1921,7 @@ impl<'a, 'h> Frame<'a, 'h> {
         for row in result.rows {
             let mut out = Vec::with_capacity(types.len());
             for (value, ty) in row.into_iter().zip(&types) {
-                out.push(coerce(self.host, Datum::Value(value), ty)?.into_value()?);
+                out.push(coerce(self.host, Datum::Value(value), ty, true)?.into_value()?);
             }
             self.rows.push(out);
         }
@@ -1847,6 +2138,11 @@ impl StmtKind {
                 Query::Dynamic(_) => "at FOR over EXECUTE statement",
             },
             Self::ForEach { .. } => "at FOREACH over array",
+            Self::ForCursor { .. } => "at FOR over cursor",
+            Self::OpenCursor { .. } => "at OPEN",
+            Self::Fetch { .. } => "at FETCH",
+            Self::Move { .. } => "at MOVE",
+            Self::CloseCursor(_) => "at CLOSE",
             Self::Exit(_) => "at EXIT",
             Self::Continue(_) => "at CONTINUE",
             Self::Perform(_) => "at PERFORM",
@@ -1906,7 +2202,12 @@ fn added_item<'e>(expr: &'e Expr, is_array: &dyn Fn(&Expr) -> bool) -> Option<(&
 }
 
 /// Convert a value for a variable of type `ty`.
-fn coerce(host: &mut dyn PlPgSqlHost, value: Datum, ty: &Type) -> SqlResult<Datum> {
+fn coerce(
+    host: &mut dyn PlPgSqlHost,
+    value: Datum,
+    ty: &Type,
+    check_null_cast: bool,
+) -> SqlResult<Datum> {
     let not_composite = || SqlError::Pg {
         code: "42804",
         message: "cannot assign non-composite value to a record variable".into(),
@@ -1917,14 +2218,13 @@ fn coerce(host: &mut dyn PlPgSqlHost, value: Datum, ty: &Type) -> SqlResult<Datu
                 && !row_ty.is_record()
             {
                 let row = Type::Row(row_ty.columns().into(), Some(row_ty.clone()));
-                let coerced = coerce(host, value, &row)?;
+                let coerced = coerce(host, value, &row, check_null_cast)?;
                 return Ok(Datum::Value(coerced.into_value()?));
             }
             let value = value.into_value()?;
             value.loaded()?;
             Datum::Value(match (&ty.name, value) {
-                (_, Value::Null) => Value::Null,
-                // Only the database knows what the values of an enum are.
+                (_, Value::Null) if !check_null_cast => Value::Null,
                 (Some(name), value) => {
                     let cast = Expr::Cast {
                         expr: Box::new(Expr::Param(1)),
@@ -1940,6 +2240,7 @@ fn coerce(host: &mut dyn PlPgSqlHost, value: Datum, ty: &Type) -> SqlResult<Datu
                     };
                     host.eval(&cast, &params)?
                 }
+                (None, Value::Null) => Value::Null,
                 (None, value) => assign_cast(value, ty)?,
             })
         }
@@ -2204,4 +2505,224 @@ fn outside_handler(statement: &str) -> SqlError {
 
 fn given_twice(option: &str) -> SqlError {
     SqlError::syntax(format!("RAISE option already specified: {option}"))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum EvalDirection {
+    Next,
+    Prior,
+    First,
+    Last,
+    Absolute(i64),
+    Relative(i64),
+    ForwardCount(i64),
+    ForwardAll,
+    BackwardCount(i64),
+    BackwardAll,
+}
+
+fn no_scroll_error() -> SqlError {
+    SqlError::Pg {
+        code: "55000",
+        message: "cursor can only scan forward".into(),
+    }
+    .with_hint("Declare it with SCROLL option to enable backward scan.")
+}
+
+/// Move `cursor` according to `dir`. Returns `(fetched_row, row_count)`.
+fn step_cursor(
+    cursor: &mut OpenCursor,
+    dir: EvalDirection,
+    is_fetch: bool,
+) -> SqlResult<(Option<Vec<Value>>, u64)> {
+    let n = cursor.rows.len() as isize;
+    let row_at = |pos: isize, rows: &[Vec<Value>]| -> Option<Vec<Value>> {
+        if is_fetch && pos >= 0 && (pos as usize) < rows.len() {
+            Some(rows[pos as usize].clone())
+        } else {
+            None
+        }
+    };
+    match dir {
+        EvalDirection::Next => {
+            let next = cursor.pos + 1;
+            if next >= 0 && next < n {
+                cursor.pos = next;
+                Ok((row_at(next, &cursor.rows), 1))
+            } else {
+                cursor.pos = n;
+                Ok((None, 0))
+            }
+        }
+        EvalDirection::Prior => {
+            if !cursor.scrollable {
+                return Err(no_scroll_error());
+            }
+            let prev = cursor.pos - 1;
+            if prev >= 0 && prev < n {
+                cursor.pos = prev;
+                Ok((row_at(prev, &cursor.rows), 1))
+            } else {
+                cursor.pos = -1;
+                Ok((None, 0))
+            }
+        }
+        EvalDirection::First => {
+            if !cursor.scrollable {
+                return Err(no_scroll_error());
+            }
+            if n > 0 {
+                cursor.pos = 0;
+                Ok((row_at(0, &cursor.rows), 1))
+            } else {
+                cursor.pos = 0;
+                Ok((None, 0))
+            }
+        }
+        EvalDirection::Last => {
+            if !cursor.scrollable {
+                return Err(no_scroll_error());
+            }
+            if n > 0 {
+                cursor.pos = n - 1;
+                Ok((row_at(n - 1, &cursor.rows), 1))
+            } else {
+                cursor.pos = 0;
+                Ok((None, 0))
+            }
+        }
+        EvalDirection::Absolute(count) => {
+            if !cursor.scrollable {
+                return Err(no_scroll_error());
+            }
+            if count == 0 {
+                cursor.pos = -1;
+                return Ok((None, 0));
+            }
+            let target = if count > 0 {
+                (count as i128) - 1
+            } else {
+                (n as i128) + (count as i128)
+            };
+            if target < 0 {
+                cursor.pos = -1;
+                Ok((None, 0))
+            } else if target >= n as i128 {
+                cursor.pos = n;
+                Ok((None, 0))
+            } else {
+                let pos = target as isize;
+                cursor.pos = pos;
+                Ok((row_at(pos, &cursor.rows), 1))
+            }
+        }
+        EvalDirection::Relative(count) => {
+            if count <= 0 && !cursor.scrollable {
+                return Err(no_scroll_error());
+            }
+            let target = (cursor.pos as i128) + (count as i128);
+            if target < 0 {
+                cursor.pos = -1;
+                Ok((None, 0))
+            } else if target >= n as i128 {
+                cursor.pos = n;
+                Ok((None, 0))
+            } else {
+                let pos = target as isize;
+                cursor.pos = pos;
+                Ok((row_at(pos, &cursor.rows), 1))
+            }
+        }
+        EvalDirection::ForwardCount(count) => {
+            if count == 0 {
+                if is_fetch {
+                    let on_row = cursor.pos >= 0 && cursor.pos < n;
+                    return Ok((row_at(cursor.pos, &cursor.rows), u64::from(on_row)));
+                }
+                return Ok((None, 0));
+            }
+            if count < 0 {
+                if !cursor.scrollable {
+                    return Err(no_scroll_error());
+                }
+                let abs = -(count as i128);
+                return step_backward_count(cursor, abs, is_fetch);
+            }
+            step_forward_count(cursor, count as i128, is_fetch)
+        }
+        EvalDirection::BackwardCount(count) => {
+            if !cursor.scrollable {
+                return Err(no_scroll_error());
+            }
+            if count == 0 {
+                if is_fetch {
+                    let on_row = cursor.pos >= 0 && cursor.pos < n;
+                    return Ok((row_at(cursor.pos, &cursor.rows), u64::from(on_row)));
+                }
+                return Ok((None, 0));
+            }
+            if count < 0 {
+                let abs = -(count as i128);
+                return step_forward_count(cursor, abs, is_fetch);
+            }
+            step_backward_count(cursor, count as i128, is_fetch)
+        }
+        EvalDirection::ForwardAll => {
+            let avail = (n - (cursor.pos + 1)).max(0) as u64;
+            cursor.pos = n;
+            Ok((None, avail))
+        }
+        EvalDirection::BackwardAll => {
+            if !cursor.scrollable {
+                return Err(no_scroll_error());
+            }
+            let avail = cursor.pos.clamp(0, n) as u64;
+            cursor.pos = -1;
+            Ok((None, avail))
+        }
+    }
+}
+
+fn step_forward_count(
+    cursor: &mut OpenCursor,
+    count: i128,
+    is_fetch: bool,
+) -> SqlResult<(Option<Vec<Value>>, u64)> {
+    if is_fetch {
+        if count != 1 {
+            return Err(SqlError::syntax("FETCH cannot return multiple rows"));
+        }
+        return step_cursor(cursor, EvalDirection::Next, true);
+    }
+    let n = cursor.rows.len() as isize;
+    let avail = (n - (cursor.pos + 1)).max(0) as i128;
+    if count <= avail {
+        cursor.pos += count as isize;
+        Ok((None, count as u64))
+    } else {
+        cursor.pos = n;
+        Ok((None, avail as u64))
+    }
+}
+
+fn step_backward_count(
+    cursor: &mut OpenCursor,
+    count: i128,
+    is_fetch: bool,
+) -> SqlResult<(Option<Vec<Value>>, u64)> {
+    if is_fetch {
+        if count != 1 {
+            return Err(SqlError::syntax("FETCH cannot return multiple rows"));
+        }
+        return step_cursor(cursor, EvalDirection::Prior, true);
+    }
+    let n = cursor.rows.len() as isize;
+    let avail = cursor.pos.clamp(0, n) as i128;
+    if count <= avail {
+        cursor.pos -= count as isize;
+        Ok((None, count as u64))
+    } else {
+        cursor.pos = -1;
+        Ok((None, avail as u64))
+    }
 }

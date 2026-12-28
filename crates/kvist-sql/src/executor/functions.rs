@@ -518,11 +518,11 @@ impl Session {
                 false => col.data_type.clone(),
             };
             ty.name.clone_from(&col.type_display);
-            let is_enum = match &ty.name {
-                Some(name) => self.enum_named(name)?,
+            let keep_name = match &ty.name {
+                Some(name) => self.enum_named(name)? || self.find_domain(name)?.is_some(),
                 None => false,
             };
-            if !is_enum && ty.data_type.composite().is_none() {
+            if !keep_name && ty.data_type.composite().is_none() {
                 ty.name = None;
             }
             return Ok(());
@@ -538,6 +538,16 @@ impl Session {
         let (schema, base) = split_name(name);
         if let Some(found) = self.lookup_enum(schema, base)? {
             ty.name = Some(enum_name(&found));
+            return Ok(());
+        }
+        if let Some(found) = self.lookup_domain(schema, base)? {
+            let is_array = matches!(ty.data_type, DataType::Array(_));
+            ty.name = Some(found.column_type_name());
+            ty.data_type = if is_array && !matches!(found.base_type, DataType::Array(_)) {
+                DataType::Array(Box::new(found.base_type))
+            } else {
+                found.base_type
+            };
             return Ok(());
         }
         if let Some(found) = self.find_composite(name)? {
@@ -1723,6 +1733,12 @@ impl UserFunctions for Session {
         self.find_enum(name).ok().flatten().is_some()
     }
 
+    fn domain_base_type(&self, name: &str) -> Option<DataType> {
+        self.find_domain_in_search_path(name)
+            .ok()?
+            .map(|d| d.base_type)
+    }
+
     fn argument_types(
         &self,
         name: &str,
@@ -2082,12 +2098,22 @@ impl Session {
             given.push(eval(argument_value(arg))?);
         }
         let mut values = Vec::with_capacity(found.sources.len());
-        for source in &found.sources {
-            values.push(match source {
+        let inputs: Vec<&FunctionArg> = found.function.schema.inputs().collect();
+        for (idx, source) in found.sources.iter().enumerate() {
+            let mut val = match source {
                 Source::Given(i) => given[*i].clone(),
                 Source::Rest(i) => Value::array(given[*i..].to_vec())?,
                 Source::Default(e) => self.eval_apart(e, &Params::default())?,
-            });
+            };
+            if let Some(arg) = inputs.get(idx)
+                && let Some(tname) = arg.ty.name.as_deref()
+                && let Some(dom) = self.find_domain(tname)?
+            {
+                let is_array = matches!(arg.ty.data_type, DataType::Array(_))
+                    && !matches!(dom.base_type, DataType::Array(_));
+                val = self.check_domain_value(val, &dom, is_array)?;
+            }
+            values.push(val);
         }
         let is_null = found.function.schema.options.strict && values.iter().any(Value::is_null);
         Ok((found.function, (!is_null).then_some(values)))
@@ -2491,7 +2517,78 @@ fn call(target: Target<'_>, function: &UserFunction, values: Vec<Value>) -> SqlR
     if let Some(session) = shared {
         session.statement.borrow_mut().before = before;
     }
-    result
+    let result = result?;
+    let outputs: Vec<&FunctionArg> = function
+        .schema
+        .args
+        .iter()
+        .filter(|a| a.is_output())
+        .collect();
+    if !outputs.is_empty() {
+        return match result {
+            Returned::Value(v) if outputs.len() == 1 => {
+                let v = check_function_type_domain(target.session(), v, &outputs[0].ty)?;
+                Ok(Returned::Value(v))
+            }
+            Returned::Record(mut rec) => {
+                if let Some(vals) = &mut rec.values {
+                    for (val, arg) in vals.iter_mut().zip(&outputs) {
+                        *val = check_function_type_domain(target.session(), val.clone(), &arg.ty)?;
+                    }
+                }
+                Ok(Returned::Record(rec))
+            }
+            Returned::Rows(rows) => {
+                let mut checked = Vec::with_capacity(rows.len());
+                for mut row in rows {
+                    for (val, arg) in row.iter_mut().zip(&outputs) {
+                        *val = check_function_type_domain(target.session(), val.clone(), &arg.ty)?;
+                    }
+                    checked.push(row);
+                }
+                Ok(Returned::Rows(checked))
+            }
+            other => Ok(other),
+        };
+    }
+    let ret_ty = function.schema.returns.ty();
+    if ret_ty.name.is_some() {
+        return match result {
+            Returned::Value(v) => Ok(Returned::Value(check_function_type_domain(
+                target.session(),
+                v,
+                ret_ty,
+            )?)),
+            Returned::Rows(rows) => {
+                let mut checked = Vec::with_capacity(rows.len());
+                for mut row in rows {
+                    if let Some(first) = row.first_mut() {
+                        *first =
+                            check_function_type_domain(target.session(), first.clone(), ret_ty)?;
+                    }
+                    checked.push(row);
+                }
+                Ok(Returned::Rows(checked))
+            }
+            other => Ok(other),
+        };
+    }
+    Ok(result)
+}
+
+fn check_function_type_domain(
+    session: &Session,
+    val: Value,
+    ty: &FunctionType,
+) -> SqlResult<Value> {
+    if let Some(tname) = ty.name.as_deref()
+        && let Some(dom) = session.find_domain(tname)?
+    {
+        let is_array = matches!(ty.data_type, DataType::Array(_))
+            && !matches!(dom.base_type, DataType::Array(_));
+        return session.check_domain_value(val, &dom, is_array);
+    }
+    Ok(val)
 }
 
 impl Returned {
@@ -3422,6 +3519,7 @@ impl Session {
             pending_notifications: RefCell::default(),
             schema_cache: self.schema_cache.clone(),
             virtual_columns: RefCell::default(),
+            domain_check_depth: Cell::new(self.domain_check_depth.get()),
             directory: self.directory.clone(),
             references_cache: self.references_cache.clone(),
             outer_scope: RefCell::default(),

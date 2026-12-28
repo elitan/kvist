@@ -1,7 +1,9 @@
 //! The type that a text like `character varying(20)[]` means, for `'..'::regtype`.
 
 use super::*;
-use crate::pg_catalog::{base_type_oid, enum_array_type_oid, enum_type_oid};
+use crate::pg_catalog::{
+    base_type_oid, domain_array_type_oid, domain_type_oid, enum_array_type_oid, enum_type_oid,
+};
 
 impl Session {
     /// The OID of the type with this name, or of a number in a text.
@@ -34,6 +36,12 @@ impl Session {
                 return Ok(position.map(|i| match is_array {
                     true => enum_array_type_oid(i),
                     false => enum_type_oid(i),
+                }));
+            }
+            if let Some(found) = self.find_domain_in_search_path(&item)? {
+                return Ok(Some(match is_array {
+                    true => domain_array_type_oid(found.id),
+                    false => domain_type_oid(found.id),
                 }));
             }
             let composite = self.find_composite(&item)?;

@@ -860,7 +860,12 @@ fn is_rounded_constant(constant: &Expr, dt: &DataType, env: &RowEnv<'_>) -> bool
 pub(crate) fn is_const_or_param(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Param(_) => true,
-        Expr::Cast { expr, .. } | Expr::Unary { expr, .. } => is_const_or_param(expr),
+        Expr::Cast {
+            expr,
+            type_name: None,
+            ..
+        }
+        | Expr::Unary { expr, .. } => is_const_or_param(expr),
         _ => false,
     }
 }
@@ -869,7 +874,12 @@ pub(crate) fn is_const_or_param(expr: &Expr) -> bool {
 fn is_same_for_all_rows(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Param(_) => true,
-        Expr::Cast { expr, .. } | Expr::Unary { expr, .. } => is_same_for_all_rows(expr),
+        Expr::Cast {
+            expr,
+            type_name: None,
+            ..
+        }
+        | Expr::Unary { expr, .. } => is_same_for_all_rows(expr),
         Expr::Binary { left, right, .. } => {
             is_same_for_all_rows(left) && is_same_for_all_rows(right)
         }

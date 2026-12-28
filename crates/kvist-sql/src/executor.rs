@@ -98,6 +98,7 @@ mod dependent_tests;
 mod dependents;
 mod derived;
 mod describe;
+mod domains;
 mod ends;
 mod enums;
 mod exists;
@@ -1498,6 +1499,8 @@ pub struct Session {
     transitions: RefCell<Arc<CteMap>>,
     /// How many triggers are running, each because of the one before.
     trigger_depth: Cell<i64>,
+    /// Current recursion depth while evaluating domain `CHECK` constraints.
+    domain_check_depth: Cell<usize>,
     functions_cache: RefCell<FunctionsCache>,
     /// What is left for the functions of the running statement.
     function_budget: RefCell<Option<Budget>>,
@@ -1748,6 +1751,7 @@ impl Session {
             interrupt: Arc::default(),
             transitions: RefCell::default(),
             trigger_depth: Cell::new(0),
+            domain_check_depth: Cell::new(0),
             functions_cache: RefCell::default(),
             function_budget: RefCell::default(),
             function_may_write: Cell::new(false),
@@ -3445,6 +3449,17 @@ impl Session {
                 name,
                 action,
             } => self.exec_alter_enum(schema.as_deref(), name, action),
+            Statement::CreateDomain(create) => self.exec_create_domain(create),
+            Statement::AlterDomain {
+                schema,
+                name,
+                action,
+            } => self.exec_alter_domain(schema.as_deref(), name, action),
+            Statement::DropDomains {
+                names,
+                if_exists,
+                cascade,
+            } => self.exec_drop_domains(names, *if_exists, *cascade),
 
             // ---- DML / Query ----
             Statement::CopyFromStdin { .. } | Statement::CopyToStdout { .. } => {
@@ -5066,7 +5081,21 @@ impl Session {
                 let env = RowEnv::empty(params, &self.branch);
                 coerce_column_value(self.eval_expr_full(def, &env, &CteMap::new())?, col)
             }
-            None => Ok(Value::Null),
+            None => {
+                if let Some(disp) = col.type_display.as_deref()
+                    && let Some(domain) = self.find_domain(disp)?
+                    && !(matches!(col.data_type, DataType::Array(_))
+                        && !matches!(domain.base_type, DataType::Array(_)))
+                    && let Some(def) = self.domain_effective_default(&domain)?
+                {
+                    let env = RowEnv::empty(params, &self.branch);
+                    return coerce_column_value(
+                        self.eval_expr_full(&def, &env, &CteMap::new())?,
+                        col,
+                    );
+                }
+                Ok(Value::Null)
+            }
         }
     }
 
@@ -10316,6 +10345,9 @@ impl Session {
                             .get(1)
                             .and_then(|v| v.as_i64().ok().flatten())
                             .unwrap_or(-1) as i32;
+                        if let Some(name) = self.format_domain_oid(toid.into())? {
+                            return Ok(Value::Text(name));
+                        }
                         if let Some(ty) = self.composite_with_oid(toid.into())? {
                             return Ok(Value::Text(ty.pg_display_name()));
                         }
@@ -10598,9 +10630,17 @@ impl Session {
                 data_type,
                 numeric_precision,
                 numeric_scale,
+                type_name,
                 ..
-            } if contains_subquery(expr) => {
+            } if type_name.is_some() || contains_subquery(expr) => {
                 let v = self.eval_expr_full(expr, env, ctes)?;
+                if let Some(name) = type_name
+                    && let Some(domain) = self.find_domain_in_search_path(name)?
+                {
+                    let is_array = matches!(data_type, DataType::Array(_))
+                        && !matches!(domain.base_type, DataType::Array(_));
+                    return self.check_domain_value(v, &domain, is_array);
+                }
                 crate::eval::eval_cast(v, data_type, *numeric_precision, *numeric_scale)
             }
             Expr::InList {
@@ -10778,6 +10818,26 @@ impl Session {
         }
         if crate::pg_catalog::is_known_base_type_oid(oid) {
             return Ok(Value::Int64(oid));
+        }
+        if crate::pg_catalog::may_be_domain_oid(oid) {
+            let matched = self.with_catalog(|catalog, vw| {
+                for d in catalog.domains(vw)? {
+                    if crate::pg_catalog::domain_type_oid(d.id) == oid {
+                        return Ok(Some((d.clone(), false)));
+                    }
+                    if crate::pg_catalog::domain_array_type_oid(d.id) == oid {
+                        return Ok(Some((d.clone(), true)));
+                    }
+                }
+                Ok(None)
+            })?;
+            if let Some((d, is_array)) = matched {
+                return Ok(Value::Int64(if is_array {
+                    oid
+                } else {
+                    self.domain_root_base_oid(&d)?
+                }));
+            }
         }
         let exists = self.with_catalog(|catalog, vw| {
             let enums = catalog.enums(vw)?;
@@ -14767,10 +14827,12 @@ fn contains_subquery(expr: &Expr) -> bool {
             is_session_function(name) || args.iter().any(contains_subquery)
         }
         Expr::Binary { left, right, .. } => contains_subquery(left) || contains_subquery(right),
-        Expr::Unary { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Field { expr, .. }
-        | Expr::IsNull { expr, .. } => contains_subquery(expr),
+        Expr::Cast {
+            expr, type_name, ..
+        } => type_name.is_some() || contains_subquery(expr),
+        Expr::Unary { expr, .. } | Expr::Field { expr, .. } | Expr::IsNull { expr, .. } => {
+            contains_subquery(expr)
+        }
         Expr::Between {
             expr, low, high, ..
         } => contains_subquery(expr) || contains_subquery(low) || contains_subquery(high),

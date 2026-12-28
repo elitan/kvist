@@ -80,6 +80,11 @@ pub(crate) trait UserFunctions {
     fn is_enum(&self, _name: &str) -> bool {
         false
     }
+
+    /// Underlying base type of a domain with this name, if one exists.
+    fn domain_base_type(&self, _name: &str) -> Option<DataType> {
+        None
+    }
 }
 
 /// Finds the types that only the description of a result has.
@@ -333,12 +338,21 @@ impl TypeEnv<'_> {
             DataType::Array(item) => item,
             scalar => scalar,
         };
+        let is_array = matches!(data_type, DataType::Array(_));
         // Those of enums stay texts.
         let named = type_name.filter(|_| *item == DataType::Text);
-        match named.and_then(|name| self.functions.named_type(name)) {
-            Some(ty) => composite_type(ty, matches!(data_type, DataType::Array(_))),
-            None => data_type.clone(),
+        if let Some(name) = named {
+            if let Some(ty) = self.functions.named_type(name) {
+                return composite_type(ty, is_array);
+            }
+            if let Some(base) = self.functions.domain_base_type(name) {
+                return match (is_array, &base) {
+                    (true, DataType::Array(_)) | (false, _) => base,
+                    (true, _) => DataType::Array(Box::new(base)),
+                };
+            }
         }
+        data_type.clone()
     }
 }
 

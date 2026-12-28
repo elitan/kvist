@@ -112,6 +112,7 @@ impl RowField {
             numeric_precision: self.numeric_precision,
             numeric_scale: self.numeric_scale,
             type_display: self.type_name.clone(),
+            is_domain: false,
             char_max_length: self.char_max_length,
             generated_expr: None,
             identity: None,

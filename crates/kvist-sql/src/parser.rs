@@ -1989,6 +1989,9 @@ impl Parser {
                 options: self.parse_sequence_options()?,
             });
         }
+        if self.eat_kw("DOMAIN") {
+            return self.parse_create_domain();
+        }
         if self.eat_kw("TYPE") {
             let (schema, name) = self.parse_object_name()?;
             self.expect_kw("AS")?;
@@ -3152,6 +3155,7 @@ impl Parser {
             numeric_precision,
             numeric_scale,
             type_display,
+            is_domain: false,
             char_max_length,
             generated_expr: None,
             identity: None,
@@ -3410,7 +3414,8 @@ impl Parser {
                 }
                 DataType::Numeric
             }
-            "text" | "varchar" | "char" | "character" | "citext" | "name" | "bpchar" => {
+            "text" | "varchar" | "char" | "character" | "citext" | "name" | "bpchar"
+            | "refcursor" => {
                 let varying = self.eat_kw("VARYING") || base_lower == "varchar";
                 if self.eat(&Token::LParen) {
                     let problem = match self.next() {
@@ -3763,6 +3768,14 @@ impl Parser {
                 cascade,
             });
         }
+        if self.eat_kw("DOMAIN") {
+            let (names, if_exists, cascade) = self.parse_drop_names()?;
+            return Ok(Statement::DropDomains {
+                names,
+                if_exists,
+                cascade,
+            });
+        }
         if self.eat_kw("TYPE") {
             let if_exists = self.parse_if_exists()?;
             let (schema, name) = self.parse_object_name()?;
@@ -3800,6 +3813,9 @@ impl Parser {
         }
         if self.eat_kw("SEQUENCE") {
             return self.parse_alter_sequence();
+        }
+        if self.eat_kw("DOMAIN") {
+            return self.parse_alter_domain();
         }
         if self.eat_kw("TYPE") {
             return self.parse_alter_type();
@@ -4438,6 +4454,167 @@ impl Parser {
             schema,
             name,
             if_exists,
+            action,
+        })
+    }
+
+    fn parse_create_domain(&mut self) -> SqlResult<Statement> {
+        let (schema, name) = self.parse_object_name()?;
+        let _ = self.eat_kw("AS");
+        let (
+            base_type,
+            is_serial,
+            numeric_precision,
+            numeric_scale,
+            base_type_name,
+            char_max_length,
+        ) = self.parse_data_type_detailed()?;
+        if is_serial {
+            return Err(SqlError::Pg {
+                code: "42704",
+                message: "serial types cannot be used as domain base types".into(),
+            });
+        }
+        let mut default_expr = None;
+        let mut nullability: Option<bool> = None;
+        let mut checks = Vec::new();
+        while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
+            if self.eat_kw("COLLATE") {
+                let _ = self.parse_ident()?;
+                if self.eat(&Token::Dot) {
+                    let _ = self.parse_ident()?;
+                }
+            } else if self.eat_kw("DEFAULT") {
+                if default_expr.is_some() {
+                    return Err(SqlError::syntax(
+                        "multiple default values specified for domain",
+                    ));
+                }
+                default_expr = Some(self.parse_expr()?);
+            } else {
+                let constraint_name = if self.eat_kw("CONSTRAINT") {
+                    Some(self.parse_ident()?)
+                } else {
+                    None
+                };
+                if self.eat_kw("NOT") {
+                    self.expect_kw("NULL")?;
+                    if nullability == Some(false) {
+                        return Err(SqlError::syntax(
+                            "conflicting NULL/NOT NULL declarations for domain",
+                        ));
+                    }
+                    nullability = Some(true);
+                } else if self.eat_kw("NULL") {
+                    if nullability == Some(true) {
+                        return Err(SqlError::syntax(
+                            "conflicting NULL/NOT NULL declarations for domain",
+                        ));
+                    }
+                    nullability = Some(false);
+                } else if self.eat_kw("CHECK") {
+                    self.expect(&Token::LParen)?;
+                    let expr = self.parse_expr()?;
+                    self.expect(&Token::RParen)?;
+                    checks.push((constraint_name, expr));
+                } else {
+                    return Err(SqlError::syntax(format!(
+                        "unexpected token in CREATE DOMAIN: {:?}",
+                        self.peek()
+                    )));
+                }
+            }
+        }
+        Ok(Statement::CreateDomain(Box::new(CreateDomainStmt {
+            schema,
+            name,
+            base_type,
+            base_type_name,
+            char_max_length,
+            numeric_precision,
+            numeric_scale,
+            default_expr,
+            not_null: nullability.unwrap_or(false),
+            checks,
+        })))
+    }
+
+    fn parse_alter_domain(&mut self) -> SqlResult<Statement> {
+        let (schema, name) = self.parse_object_name()?;
+        let action = if self.eat_kw("SET") {
+            if self.eat_kw("DEFAULT") {
+                AlterDomainAction::SetDefault(self.parse_expr()?)
+            } else if self.eat_kw("NOT") {
+                self.expect_kw("NULL")?;
+                AlterDomainAction::SetNotNull
+            } else if self.eat_kw("SCHEMA") {
+                AlterDomainAction::SetSchema(self.parse_ident()?)
+            } else {
+                return Err(SqlError::syntax("unsupported ALTER DOMAIN SET action"));
+            }
+        } else if self.eat_kw("DROP") {
+            if self.eat_kw("DEFAULT") {
+                AlterDomainAction::DropDefault
+            } else if self.eat_kw("NOT") {
+                self.expect_kw("NULL")?;
+                AlterDomainAction::DropNotNull
+            } else if self.eat_kw("CONSTRAINT") {
+                let if_exists = self.parse_if_exists()?;
+                let cname = self.parse_ident()?;
+                let cascade = self.eat_kw("CASCADE");
+                let _ = !cascade && self.eat_kw("RESTRICT");
+                AlterDomainAction::DropConstraint {
+                    name: cname,
+                    if_exists,
+                    cascade,
+                }
+            } else {
+                return Err(SqlError::syntax("unsupported ALTER DOMAIN DROP action"));
+            }
+        } else if self.eat_kw("ADD") {
+            let cname = if self.eat_kw("CONSTRAINT") {
+                Some(self.parse_ident()?)
+            } else {
+                None
+            };
+            self.expect_kw("CHECK")?;
+            self.expect(&Token::LParen)?;
+            let expr = self.parse_expr()?;
+            self.expect(&Token::RParen)?;
+            let not_valid = if self.eat_kw("NOT") {
+                self.expect_kw("VALID")?;
+                true
+            } else {
+                false
+            };
+            AlterDomainAction::AddCheck {
+                name: cname,
+                expr,
+                not_valid,
+            }
+        } else if self.eat_kw("VALIDATE") {
+            self.expect_kw("CONSTRAINT")?;
+            AlterDomainAction::ValidateConstraint(self.parse_ident()?)
+        } else if self.eat_kw("RENAME") {
+            if self.eat_kw("CONSTRAINT") {
+                let old_name = self.parse_ident()?;
+                self.expect_kw("TO")?;
+                let new_name = self.parse_ident()?;
+                AlterDomainAction::RenameConstraint { old_name, new_name }
+            } else {
+                self.expect_kw("TO")?;
+                AlterDomainAction::RenameTo(self.parse_ident()?)
+            }
+        } else if self.eat_kw("OWNER") {
+            self.expect_kw("TO")?;
+            let _ = self.parse_ident()?;
+            AlterDomainAction::Nothing
+        } else {
+            return Err(SqlError::syntax("unsupported ALTER DOMAIN action"));
+        };
+        Ok(Statement::AlterDomain {
+            schema,
+            name,
             action,
         })
     }

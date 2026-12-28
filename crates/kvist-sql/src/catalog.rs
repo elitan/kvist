@@ -31,8 +31,8 @@ use crate::types::{
 /// Highest table catalog format version this build can read.
 /// - Absent / `1`: v0.3.2 and earlier.
 /// - `2`: tables requiring fail-closed rejection on v0.3.2 and earlier — currently tables with
-///   `ColumnDef.missing` defaults, Row-Level Security enabled/forced, or materialized views
-///   (serialized with `"stored_columns"` instead of `"columns"`).
+///   `ColumnDef.missing` defaults, domain-typed columns, Row-Level Security enabled/forced, or
+///   materialized views (serialized with `"stored_columns"` instead of `"columns"`).
 pub const MAX_TABLE_FORMAT_VERSION: u32 = 2;
 const TABLE_FORMAT_VERSION_V2: u32 = 2;
 
@@ -51,6 +51,7 @@ pub const PREFIX_CAT_TABLE: &[u8] = b"\x01cat/tbl/";
 pub const PREFIX_CAT_VIEW: &[u8] = b"\x01cat/view/";
 pub const PREFIX_CAT_ENUM: &[u8] = b"\x01cat/enum/";
 pub const PREFIX_CAT_COMPOSITE: &[u8] = b"\x01cat/composite/";
+pub const PREFIX_CAT_DOMAIN: &[u8] = b"\x01cat/domain/";
 pub const PREFIX_CAT_FUNCTION: &[u8] = b"\x01cat/func/";
 pub const PREFIX_CAT_SCHEMA: &[u8] = b"\x01cat/schema/";
 pub const PREFIX_CAT_DB: &[u8] = b"\x01cat/db/";
@@ -647,6 +648,65 @@ pub struct EnumSchema {
     pub renames: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DomainConstraint {
+    pub name: String,
+    pub expr: Expr,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub validated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DomainSchema {
+    #[serde(default)]
+    pub id: u32,
+    #[serde(default = "default_public_schema")]
+    pub schema: String,
+    pub name: String,
+    /// Resolved underlying storage DataType (following any parent domain chain).
+    pub base_type: DataType,
+    /// Immediate base type name when created over another domain, enum, or composite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_type_name: Option<String>,
+    /// True when the domain was declared as an array of `base_type_name` (e.g. `parent_domain[]`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base_is_array: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub char_max_length: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numeric_precision: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numeric_scale: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_expr: Option<Expr>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_null: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<DomainConstraint>,
+}
+
+impl DomainSchema {
+    /// Canonical type name stored in `ColumnDef::type_display` / `Expr::Cast::type_name`
+    /// (`name` in `public`, `schema.name` elsewhere).
+    pub fn column_type_name(&self) -> String {
+        if self.schema.eq_ignore_ascii_case("public") {
+            self.name.clone()
+        } else {
+            format!("{}.{}", self.schema, self.name)
+        }
+    }
+
+    /// Display name for error messages (`name` in `public`, `schema.name` elsewhere, quoted as needed).
+    pub fn shown_name(&self) -> String {
+        let name = pg_quote_ident(&self.name);
+        if self.schema.eq_ignore_ascii_case("public") {
+            name
+        } else {
+            format!("{}.{name}", pg_quote_ident(&self.schema))
+        }
+    }
+}
+
 /// A function that was made with `CREATE FUNCTION`, or a procedure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunctionSchema {
@@ -1104,11 +1164,17 @@ impl TableSchema {
         self.columns.iter().any(|c| c.missing.is_some())
     }
 
+    /// Whether any column uses a user-defined `DOMAIN` type.
+    pub fn has_domain_columns(&self) -> bool {
+        self.columns.iter().any(|c| c.is_domain)
+    }
+
     /// Whether this table requires the v2 catalog format (`"stored_columns"` + `"min_version": 2`)
-    /// so v0.3.2 and earlier fail closed instead of silently misreading rows, bypassing RLS, or
-    /// opening materialized views as writable regular tables.
+    /// so v0.3.2 and earlier fail closed instead of silently misreading rows, bypassing domain
+    /// constraints or RLS, or opening materialized views as writable regular tables.
     pub fn requires_v2_format(&self) -> bool {
         self.has_missing_defaults()
+            || self.has_domain_columns()
             || self.row_security_enabled
             || self.row_security_forced
             || self.is_matview()
@@ -2683,6 +2749,31 @@ pub fn load_composite<V: KvView + ?Sized>(
 pub fn list_composites<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<CompositeSchema>> {
     let entries = view.kv_scan_prefix(PREFIX_CAT_COMPOSITE)?;
     entries.iter().map(|(_, bytes)| from_json(bytes)).collect()
+}
+
+pub fn domain_catalog_key(schema: &str, name: &str) -> Vec<u8> {
+    let mut key = PREFIX_CAT_DOMAIN.to_vec();
+    key.extend_from_slice(format!("{schema}.{name}").to_ascii_lowercase().as_bytes());
+    key
+}
+
+pub fn load_domain<V: KvView + ?Sized>(
+    view: &V,
+    schema: &str,
+    name: &str,
+) -> SqlResult<Option<DomainSchema>> {
+    let raw = view.kv_get(&domain_catalog_key(schema, name))?;
+    raw.map(|raw| from_json(&raw)).transpose()
+}
+
+pub fn list_domains<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<DomainSchema>> {
+    let entries = view.kv_scan_prefix(PREFIX_CAT_DOMAIN)?;
+    let mut out: Vec<DomainSchema> = entries
+        .iter()
+        .map(|(_, bytes)| from_json(bytes))
+        .collect::<SqlResult<_>>()?;
+    out.sort_by_key(|d| d.id);
+    Ok(out)
 }
 
 pub fn list_functions<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<FunctionSchema>> {

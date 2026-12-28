@@ -2190,6 +2190,15 @@ impl Session {
                 // Expressions in the catalog run without a session that could look it up.
                 *data_type = composite_type(row.clone(), ty.is_array);
             }
+        } else if let Some(dom) = self.find_domain_in_search_path(name)? {
+            let is_array = matches!(data_type, DataType::Array(_))
+                && !matches!(dom.base_type, DataType::Array(_));
+            *name = dom.column_type_name();
+            *data_type = if is_array {
+                DataType::Array(Box::new(dom.base_type))
+            } else {
+                dom.base_type
+            };
         }
         Ok(ty)
     }

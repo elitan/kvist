@@ -13,10 +13,10 @@ use kvist_store::{
 };
 
 use crate::catalog::{
-    DbScopedView, KvView, PREFIX_CAT_COMPOSITE, PREFIX_CAT_FUNCTION, PREFIX_CAT_SEQ,
-    PREFIX_CAT_TABLE, PREFIX_CAT_VIEW, PREFIX_ROW, PREFIX_VEC, RowDecoder, TableSchema, decode_u64,
-    encode_row_key, encode_u64, is_counter_key, list_functions, list_views, row_key_table_id,
-    strip_db_namespace, to_json, type_name_in,
+    DbScopedView, KvView, PREFIX_CAT_COMPOSITE, PREFIX_CAT_DOMAIN, PREFIX_CAT_FUNCTION,
+    PREFIX_CAT_SEQ, PREFIX_CAT_TABLE, PREFIX_CAT_VIEW, PREFIX_ROW, PREFIX_VEC, RowDecoder,
+    TableSchema, decode_u64, encode_row_key, encode_u64, is_counter_key, list_functions,
+    list_views, row_key_table_id, strip_db_namespace, to_json, type_name_in,
 };
 use crate::entry_search::{Ids, Names, read_tables_where};
 use crate::error::SqlResult;
@@ -523,6 +523,7 @@ impl WriteSet {
                 PREFIX_CAT_VIEW,
                 PREFIX_CAT_FUNCTION,
                 PREFIX_CAT_COMPOSITE,
+                PREFIX_CAT_DOMAIN,
             ] {
                 let prefix = [&self.db_prefix, prefix].concat();
                 if base.scan_prefix(&prefix)? != head.scan_prefix(&prefix)? {

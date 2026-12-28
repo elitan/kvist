@@ -1027,6 +1027,7 @@ fn row_encode_decode_preserves_values_and_runtime_tags_for_every_data_type() {
                 numeric_precision: None,
                 numeric_scale: None,
                 type_display: None,
+                is_domain: false,
                 char_max_length: None,
                 generated_expr: None,
                 identity: None,

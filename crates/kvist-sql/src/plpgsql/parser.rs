@@ -320,6 +320,7 @@ impl Parser<'_> {
             ty,
             constant: false,
             not_null: false,
+            cursor: None,
         });
         self.variables.len() - 1
     }
@@ -331,7 +332,7 @@ impl Parser<'_> {
             maybe_record: match &self.variables[variable].ty {
                 TypeSpec::Record | TypeSpec::RowOf { .. } => true,
                 TypeSpec::Scalar(ty) => ty.name.is_some(),
-                TypeSpec::ColumnOf { .. } => false,
+                TypeSpec::ColumnOf { .. } | TypeSpec::RefCursor => false,
             },
         };
         let level = self.scopes.levels.last_mut().expect("in a block");
@@ -693,8 +694,11 @@ impl Parser<'_> {
             self.expect(';')?;
             return Ok(None);
         }
-        if ["cursor", "no", "scroll"].iter().any(|w| self.is_word(w)) {
-            return Err(no_cursors());
+        if self.is_word("cursor")
+            || self.is_word("scroll")
+            || (self.is_word("no") && matches!(self.peek(1), Tok::Word(w) if w == "scroll"))
+        {
+            return self.cursor_declaration(name, line);
         }
         let constant = self.eat_word("constant");
         let words = ["not", "default", "collate"];
@@ -741,6 +745,92 @@ impl Parser<'_> {
         Ok(Some(Declaration {
             variable,
             default,
+            line,
+        }))
+    }
+
+    /// `name [NO SCROLL | SCROLL] CURSOR [(arg1 type1, ...)] {FOR | IS} query;`
+    fn cursor_declaration(&mut self, name: String, line: usize) -> SqlResult<Option<Declaration>> {
+        let scroll = if self.eat_word("no") {
+            self.expect_word("scroll")?;
+            Some(false)
+        } else if self.eat_word("scroll") {
+            Some(true)
+        } else {
+            None
+        };
+        self.expect_word("cursor")?;
+        let mut param_specs = Vec::new();
+        if self.eat('(') && !self.eat(')') {
+            loop {
+                let pname = self.name()?;
+                let tstart = self.pos;
+                let mut depth = 0usize;
+                loop {
+                    match self.tok() {
+                        Tok::Eof | Tok::Punct(';') => return Err(self.unexpected()),
+                        Tok::Punct('(') => depth += 1,
+                        Tok::Punct(')') if depth == 0 => break,
+                        Tok::Punct(')') => depth -= 1,
+                        Tok::Punct(',') if depth == 0 => break,
+                        _ => {}
+                    }
+                    self.advance();
+                }
+                if self.pos == tstart {
+                    return Err(SqlError::syntax(format!(
+                        "missing data type declaration at or near \"{}\"",
+                        self.text(self.pos)
+                    )));
+                }
+                let pty = type_spec(
+                    self.src,
+                    &self.tokens[tstart..self.pos],
+                    &self.scopes,
+                    &self.variables,
+                )?;
+                param_specs.push((pname, pty));
+                if !self.eat(',') {
+                    break;
+                }
+            }
+            self.expect(')')?;
+        }
+        if !self.eat_word("for") && !self.eat_word("is") {
+            return Err(self.unexpected());
+        }
+        let mut params = Vec::with_capacity(param_specs.len());
+        let has_params = !param_specs.is_empty();
+        if has_params {
+            self.push_scope(None);
+            for (pname, pty) in param_specs {
+                let pvar = self.declare(&pname, pty)?;
+                params.push((pname, pvar));
+            }
+        }
+        let tokens = self.skip_until(&[], &[';'])?;
+        if tokens.is_empty() {
+            if has_params {
+                self.scopes.levels.pop();
+            }
+            return Err(self.unexpected());
+        }
+        let source = self.source(tokens);
+        self.expect(';')?;
+        let query = self.sql(source, SqlKind::Command);
+        if has_params {
+            self.scopes.levels.pop();
+        }
+        let query = query?;
+        let variable = self.declare(&name, TypeSpec::RefCursor)?;
+        self.variables[variable].cursor = Some(Box::new(BoundCursor {
+            params,
+            query,
+            scroll,
+        }));
+        Ok(Some(Declaration {
+            variable,
+            default: None,
             line,
         }))
     }
@@ -866,8 +956,7 @@ impl Parser<'_> {
         };
         match word.as_str() {
             "null" | "exit" | "continue" | "return" | "raise" | "assert" | "perform"
-            | "execute" | "get" => self.advance(),
-            "open" | "fetch" | "move" | "close" => return Err(no_cursors()),
+            | "execute" | "get" | "open" | "fetch" | "move" | "close" => self.advance(),
             _ => return self.command(),
         }
         match word.as_str() {
@@ -902,6 +991,10 @@ impl Parser<'_> {
                 self.expect(';')?;
                 Ok(StmtKind::Dynamic { command, into })
             }
+            "open" => self.open_cursor(),
+            "fetch" => self.fetch_or_move(true),
+            "move" => self.fetch_or_move(false),
+            "close" => self.close_cursor(),
             _ => self.get_diagnostics(),
         }
     }
@@ -1014,13 +1107,36 @@ impl Parser<'_> {
             depth == 0 && self.tokens[*i].tok == Tok::DotDot
         });
         let Some(dots) = range else {
+            self.pos = start;
+            const QUERIES: &[&str] = &[
+                "select", "with", "values", "insert", "update", "delete", "table", "show",
+                "explain", "merge",
+            ];
+            let is_query = *self.peek(0) == Tok::Punct('(')
+                || matches!(self.peek(0), Tok::Word(w) if QUERIES.contains(&w.as_str()));
+            if !is_query {
+                let cursor = self.cursor_var()?;
+                if self.variables[cursor].cursor.is_none() {
+                    return Err(SqlError::syntax(format!(
+                        "cursor \"{}\" has no bound query",
+                        self.variables[cursor].name
+                    )));
+                }
+                let args = self.cursor_args(cursor)?;
+                if self.pos != end {
+                    return Err(self.unexpected());
+                }
+                let target = self.cursor_loop_target(names)?;
+                self.pos = end;
+                return Ok(StmtKind::ForCursor {
+                    target,
+                    cursor,
+                    args,
+                    repeat: self.repeat(label)?,
+                });
+            }
             let target = self.loop_target(names)?;
             self.pos = start;
-            const QUERIES: &[&str] = &["select", "with", "values", "insert", "update", "delete"];
-            // Anything else would be the name of a cursor.
-            if matches!(self.peek(0), Tok::Word(w) if !QUERIES.contains(&w.as_str())) {
-                return Err(no_cursors());
-            }
             let query = self.source(tokens);
             let query = Query::Static(self.sql(query, SqlKind::Command)?);
             self.pos = end;
@@ -1070,6 +1186,296 @@ impl Parser<'_> {
             true => Ok(target),
             false => Err(self.unexpected()),
         }
+    }
+
+    /// Loop target for `FOR rec IN cur LOOP`: reuses declared variables, or auto-declares a
+    /// loop-local `RECORD` variable when a single undeclared identifier is given.
+    fn cursor_loop_target(&mut self, names: Range<usize>) -> SqlResult<Target> {
+        if names.len() == 1 {
+            self.pos = names.start;
+            let single = match self.tok() {
+                Tok::Word(w) if !RESERVED.contains(&w.as_str()) => Some(w.clone()),
+                Tok::Quoted(w) => Some(w.clone()),
+                _ => None,
+            };
+            if let Some(name) = single
+                && self.scopes.resolve(std::slice::from_ref(&name)).is_none()
+            {
+                let variable = self.declare(&name, TypeSpec::Record)?;
+                return Ok(vec![Place {
+                    variable,
+                    field: None,
+                    subscripts: Vec::new(),
+                }]);
+            }
+        }
+        self.loop_target(names)
+    }
+
+    /// Resolve a cursor variable name (optionally label-qualified).
+    fn cursor_var(&mut self) -> SqlResult<usize> {
+        let start = self.pos;
+        let mut parts = vec![match self.tok() {
+            Tok::Param(n) => format!("${n}"),
+            Tok::Word(w) if RESERVED.contains(&w.as_str()) => return Err(self.unexpected()),
+            Tok::Word(w) | Tok::Quoted(w) => w.clone(),
+            _ => return Err(self.unexpected()),
+        }];
+        self.advance();
+        while self.eat('.') {
+            parts.push(self.name()?);
+        }
+        let Some(Reference::Whole(variable)) = self.scopes.resolve(&parts) else {
+            self.pos = start;
+            let name = parts.join(".");
+            return Err(SqlError::syntax(format!(
+                "\"{name}\" is not a known variable"
+            )));
+        };
+        if self.variables[variable].ty != TypeSpec::RefCursor {
+            self.pos = start;
+            return Err(SqlError::Pg {
+                code: "42804",
+                message: format!(
+                    "cursor variable \"{}\" must be of type refcursor",
+                    self.variables[variable].name
+                ),
+            });
+        }
+        Ok(variable)
+    }
+
+    /// Optional `(arg1, arg2, ...)` or `(param := arg, ...)` for opening a bound cursor.
+    fn cursor_args(&mut self, cursor: usize) -> SqlResult<Vec<(usize, Sql)>> {
+        let params = self.variables[cursor]
+            .cursor
+            .as_ref()
+            .map(|c| c.params.clone())
+            .unwrap_or_default();
+        let mut raw = Vec::new();
+        if self.eat('(') && !self.eat(')') {
+            loop {
+                let named = matches!(self.tok(), Tok::Word(_) | Tok::Quoted(_))
+                    && (*self.peek(1) == Tok::Assign || self.is_op(1, "=>"));
+                let arg_name = if named {
+                    let n = self.name()?;
+                    self.advance();
+                    Some(n)
+                } else {
+                    None
+                };
+                let expr = self.expression_until(&[], &[',', ')'])?;
+                raw.push((arg_name, expr));
+                if !self.eat(',') {
+                    break;
+                }
+            }
+            self.expect(')')?;
+        }
+        if raw.len() != params.len() {
+            return Err(SqlError::syntax(format!(
+                "cursor \"{}\" has {} argument(s), but {} were provided",
+                self.variables[cursor].name,
+                params.len(),
+                raw.len()
+            )));
+        }
+        let mut bound: Vec<Option<Sql>> = vec![None; params.len()];
+        let mut saw_named = false;
+        for (i, (arg_name, expr)) in raw.into_iter().enumerate() {
+            if let Some(aname) = arg_name {
+                saw_named = true;
+                let Some(pos) = params.iter().position(|(p, _)| p == &aname) else {
+                    return Err(SqlError::syntax(format!(
+                        "cursor \"{}\" has no argument named \"{aname}\"",
+                        self.variables[cursor].name
+                    )));
+                };
+                if bound[pos].is_some() {
+                    return Err(SqlError::syntax(format!(
+                        "cursor argument \"{aname}\" specified more than once"
+                    )));
+                }
+                bound[pos] = Some(expr);
+            } else {
+                if saw_named {
+                    return Err(SqlError::syntax(
+                        "positional argument cannot follow named argument",
+                    ));
+                }
+                bound[i] = Some(expr);
+            }
+        }
+        Ok(params
+            .into_iter()
+            .zip(bound)
+            .filter_map(|((_, var), expr)| expr.map(|e| (var, e)))
+            .collect())
+    }
+
+    fn open_cursor(&mut self) -> SqlResult<StmtKind> {
+        let cursor = self.cursor_var()?;
+        let scroll = if self.eat_word("no") {
+            self.expect_word("scroll")?;
+            Some(false)
+        } else if self.eat_word("scroll") {
+            Some(true)
+        } else {
+            None
+        };
+        if self.eat_word("for") {
+            if self.variables[cursor].cursor.is_some() {
+                return Err(SqlError::syntax(format!(
+                    "cursor \"{}\" is already bound",
+                    self.variables[cursor].name
+                )));
+            }
+            let query = if self.eat_word("execute") {
+                let (dynamic, into) = self.dynamic(&[])?;
+                if into.is_some() {
+                    return Err(SqlError::syntax(
+                        "INTO is not allowed in OPEN ... FOR EXECUTE",
+                    ));
+                }
+                self.expect(';')?;
+                Query::Dynamic(dynamic)
+            } else {
+                let tokens = self.skip_until(&[], &[';'])?;
+                if tokens.is_empty() {
+                    return Err(self.unexpected());
+                }
+                let source = self.source(tokens);
+                self.expect(';')?;
+                Query::Static(self.sql(source, SqlKind::Command)?)
+            };
+            return Ok(StmtKind::OpenCursor {
+                cursor,
+                args: Vec::new(),
+                query: Some(query),
+                scroll,
+            });
+        }
+        if scroll.is_some() {
+            return Err(self.unexpected());
+        }
+        if self.variables[cursor].cursor.is_none() {
+            return Err(SqlError::syntax(format!(
+                "cursor \"{}\" has no bound query",
+                self.variables[cursor].name
+            )));
+        }
+        let args = self.cursor_args(cursor)?;
+        self.expect(';')?;
+        Ok(StmtKind::OpenCursor {
+            cursor,
+            args,
+            query: None,
+            scroll: None,
+        })
+    }
+
+    fn eat_from_in(&mut self) -> bool {
+        self.eat_word("from") || self.eat_word("in")
+    }
+
+    /// True if the current token starts a cursor variable directly followed by `INTO` (for `FETCH`)
+    /// or `;` (for `MOVE`), with no count expression in between.
+    fn is_cursor_at_end(&self, is_fetch: bool) -> bool {
+        if !matches!(self.tok(), Tok::Word(_) | Tok::Quoted(_)) {
+            return false;
+        }
+        let mut next = 1;
+        while *self.peek(next) == Tok::Punct('.') {
+            next += 2;
+        }
+        if is_fetch {
+            matches!(self.peek(next), Tok::Word(w) if w == "into")
+        } else {
+            *self.peek(next) == Tok::Punct(';')
+        }
+    }
+
+    fn fetch_or_move(&mut self, is_fetch: bool) -> SqlResult<StmtKind> {
+        let direction = if self.eat_from_in() || self.is_cursor_at_end(is_fetch) {
+            FetchDirection::Next
+        } else if self.eat_word("next") {
+            self.eat_from_in();
+            FetchDirection::Next
+        } else if self.eat_word("prior") {
+            self.eat_from_in();
+            FetchDirection::Prior
+        } else if self.eat_word("first") {
+            self.eat_from_in();
+            FetchDirection::First
+        } else if self.eat_word("last") {
+            self.eat_from_in();
+            FetchDirection::Last
+        } else if self.eat_word("all") {
+            self.eat_from_in();
+            FetchDirection::ForwardAll
+        } else if self.eat_word("absolute") {
+            let n = self.expression_until(&["from", "in"], &[])?;
+            self.advance();
+            FetchDirection::Absolute(n)
+        } else if self.eat_word("relative") {
+            let n = self.expression_until(&["from", "in"], &[])?;
+            self.advance();
+            FetchDirection::Relative(n)
+        } else if self.eat_word("forward") {
+            if self.eat_word("all") {
+                self.eat_from_in();
+                FetchDirection::ForwardAll
+            } else if self.eat_from_in() || self.is_cursor_at_end(is_fetch) {
+                FetchDirection::Forward(None)
+            } else {
+                let n = self.expression_until(&["from", "in"], &[])?;
+                self.advance();
+                FetchDirection::Forward(Some(n))
+            }
+        } else if self.eat_word("backward") {
+            if self.eat_word("all") {
+                self.eat_from_in();
+                FetchDirection::BackwardAll
+            } else if self.eat_from_in() || self.is_cursor_at_end(is_fetch) {
+                FetchDirection::Backward(None)
+            } else {
+                let n = self.expression_until(&["from", "in"], &[])?;
+                self.advance();
+                FetchDirection::Backward(Some(n))
+            }
+        } else {
+            let n = self.expression_until(&["from", "in"], &[])?;
+            self.advance();
+            FetchDirection::Forward(Some(n))
+        };
+        if is_fetch
+            && matches!(
+                direction,
+                FetchDirection::ForwardAll | FetchDirection::BackwardAll
+            )
+        {
+            return Err(SqlError::syntax("FETCH cannot return multiple rows"));
+        }
+        let cursor = self.cursor_var()?;
+        if is_fetch {
+            self.expect_word("into")?;
+            let target = self.target()?;
+            self.expect(';')?;
+            Ok(StmtKind::Fetch {
+                direction,
+                cursor,
+                target,
+            })
+        } else {
+            self.expect(';')?;
+            Ok(StmtKind::Move { direction, cursor })
+        }
+    }
+
+    fn close_cursor(&mut self) -> SqlResult<StmtKind> {
+        let cursor = self.cursor_var()?;
+        self.expect(';')?;
+        Ok(StmtKind::CloseCursor(cursor))
     }
 
     fn foreach(&mut self, label: Option<String>) -> SqlResult<StmtKind> {
@@ -1475,10 +1881,6 @@ impl Parser<'_> {
     }
 }
 
-fn no_cursors() -> SqlError {
-    SqlError::feature_not_supported("cursors are not supported in PL/pgSQL")
-}
-
 pub(super) fn unknown_condition(name: &str) -> SqlError {
     SqlError::Pg {
         code: "42704",
@@ -1495,6 +1897,7 @@ fn describe_type(ty: &TypeSpec) -> String {
         TypeSpec::Record => "record".into(),
         TypeSpec::RowOf { table, .. } => table.clone(),
         TypeSpec::ColumnOf { table, column, .. } => format!("{table}.{column}%TYPE"),
+        TypeSpec::RefCursor => "refcursor".into(),
     }
 }
 
@@ -1512,6 +1915,9 @@ fn type_spec(
     let Some(percent) = tokens.iter().position(|t| is_op(t, "%")) else {
         if matches!(tokens, [Token { tok: Tok::Word(w), .. }] if w == "record") {
             return Ok(TypeSpec::Record);
+        }
+        if matches!(tokens, [Token { tok: Tok::Word(w), .. }] if w == "refcursor") {
+            return Ok(TypeSpec::RefCursor);
         }
         return scalar_type(text).map(TypeSpec::Scalar);
     };
