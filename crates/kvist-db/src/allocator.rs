@@ -27,7 +27,7 @@ pub fn return_memory_when_idle() {
             )
         };
         if error != 0 {
-            tracing::warn!("no thread to return memory: error {error}");
+            eprintln!("Warning: no thread returns memory while the server is idle: error {error}");
         }
     }
 }
