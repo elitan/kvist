@@ -344,6 +344,9 @@ struct WriteState {
     next_tx_id: u64,
     /// Kept here, and not in `DagState`, while the store is open.
     free_pages: Vec<PageId>,
+    /// `true` when `free_pages` is known to be sorted strictly descending (largest at index 0,
+    /// smallest popped from the back). Cleared on `PageAlloc::release` / `rollback`.
+    free_pages_sorted: bool,
     /// The metadata of the last checkpoint.
     meta_pages: Vec<PageId>,
     /// Metadata of earlier checkpoints, which someone may still be reading.
@@ -351,6 +354,8 @@ struct WriteState {
     /// Metadata that nobody reads any more. Added to `free_pages` by the next checkpoint, and not
     /// earlier: after a crash, a page that is not on the list on disk must not have other content.
     freed_meta: Vec<PageId>,
+    /// `true` when `freed_meta` is sorted descending with no duplicates.
+    freed_meta_sorted: bool,
     /// [`Self::pages_in_use`] after the last checkpoint.
     pages_in_use_before: u64,
     /// This many [`Self::replay_steps`] call for a checkpoint.
@@ -1173,6 +1178,7 @@ impl StoreCore {
             &mut ws.free_pages,
             tx_id,
         );
+        alloc.free_pages_sorted = Some(&mut ws.free_pages_sorted);
         alloc.skip_hashes = true;
         alloc.stop = limits.stop;
         let mut applied = Self::apply_ops_staged(&mut alloc, root, ops);
@@ -1476,6 +1482,7 @@ impl StoreCore {
                     &mut ws.free_pages,
                     tx_id,
                 );
+                alloc.free_pages_sorted = Some(&mut ws.free_pages_sorted);
                 let outcome =
                     btree_three_way_merge(&mut alloc, base_root, tgt_root, src_root, *strategy);
                 if outcome.is_err() {
@@ -1795,7 +1802,14 @@ impl StoreCore {
         ws.next_tx_id += 1;
         // In front, so that the metadata only gets these if there is nothing else.
         let has_freed = !ws.freed_meta.is_empty();
-        ws.free_pages.splice(0..0, ws.freed_meta.drain(..));
+        if has_freed {
+            if !ws.freed_meta_sorted {
+                sort_free_pages(&mut ws.freed_meta);
+            }
+            ws.free_pages.splice(0..0, ws.freed_meta.drain(..));
+            ws.freed_meta_sorted = true;
+            ws.free_pages_sorted = false;
+        }
 
         {
             let mut dag = self.dag.write();
@@ -1847,6 +1861,7 @@ impl StoreCore {
         drop(dag);
         if has_freed {
             sort_free_pages(&mut ws.free_pages);
+            ws.free_pages_sorted = true;
         }
 
         let mut alloc = |n: usize| pages.drain(..n).collect::<Vec<_>>();
@@ -2322,7 +2337,7 @@ impl StoreCore {
                 *is_candidate = false;
             }
         }
-        let garbage: Vec<PageId> = (FIRST_DATA_PAGE..end)
+        let mut garbage: Vec<PageId> = (FIRST_DATA_PAGE..end)
             .filter(|&pid| is_candidate[pid as usize] && !refs.is_used(pid))
             .collect();
 
@@ -2353,10 +2368,14 @@ impl StoreCore {
                 self.cache.remove(pid);
             }
             self.cache.bump_gc_epoch();
+            // `garbage` was collected in ascending order; reverse off-lock so it is a single
+            // descending run that stable `sort_free_pages` merges with `ws.free_pages` in O(n).
+            garbage.reverse();
             ws = self.write_state.lock();
             self.check_writable()?;
             ws.free_pages.extend(&garbage);
             sort_free_pages(&mut ws.free_pages);
+            ws.free_pages_sorted = true;
             drop(ws);
             ws = self.checkpoint(&running)?;
             self.release_old_meta(&mut ws);
@@ -2434,28 +2453,64 @@ impl StoreCore {
             self.cache.remove(pid);
         }
         let released = ws.old_meta.len();
-        ws.freed_meta.append(&mut ws.old_meta);
+        if released > 0 {
+            ws.freed_meta.append(&mut ws.old_meta);
+            ws.freed_meta_sorted = false;
+        }
         released
     }
 
     /// Count contiguous unused pages at the end of the data file (`free_pages` ∪ `freed_meta`)
     /// without merging `freed_meta` into `free_pages` or changing `next_page_id`.
+    ///
+    /// When `free_pages` / `freed_meta` are already sorted descending (the normal steady state),
+    /// the tail check is O(1) via `.first()` and the walk is O(`unused`) with zero sorts.
     fn count_free_tail(
         end: PageId,
         free_pages: &mut Vec<PageId>,
+        free_pages_sorted: &mut bool,
         freed_meta: &mut Vec<PageId>,
+        freed_meta_sorted: &mut bool,
     ) -> usize {
         if end <= FIRST_DATA_PAGE {
             return 0;
         }
         let last = end - 1;
-        if !free_pages.contains(&last) && !freed_meta.contains(&last) {
+        if *free_pages_sorted {
+            debug_assert!(
+                free_pages.windows(2).all(|w| w[0] >= w[1]),
+                "free_pages_sorted flag drifted"
+            );
+        }
+        if *freed_meta_sorted {
+            debug_assert!(
+                freed_meta.windows(2).all(|w| w[0] >= w[1]),
+                "freed_meta_sorted flag drifted"
+            );
+        }
+        let in_free = if *free_pages_sorted {
+            free_pages.first() == Some(&last)
+        } else {
+            free_pages.contains(&last)
+        };
+        let in_meta = if *freed_meta_sorted {
+            freed_meta.first() == Some(&last)
+        } else {
+            freed_meta.contains(&last)
+        };
+        if !in_free && !in_meta {
             return 0;
         }
-        sort_free_pages(free_pages);
-        free_pages.dedup();
-        sort_free_pages(freed_meta);
-        freed_meta.dedup();
+        if !*free_pages_sorted {
+            sort_free_pages(free_pages);
+            free_pages.dedup();
+            *free_pages_sorted = true;
+        }
+        if !*freed_meta_sorted {
+            sort_free_pages(freed_meta);
+            freed_meta.dedup();
+            *freed_meta_sorted = true;
+        }
         let (mut i, mut j) = (0usize, 0usize);
         let mut expected = last;
         let mut unused = 0usize;
@@ -2464,14 +2519,14 @@ impl StoreCore {
             while i < free_pages.len() && free_pages[i] > expected {
                 i += 1;
             }
-            if i < free_pages.len() && free_pages[i] == expected {
+            while i < free_pages.len() && free_pages[i] == expected {
                 matched = true;
                 i += 1;
             }
             while j < freed_meta.len() && freed_meta[j] > expected {
                 j += 1;
             }
-            if j < freed_meta.len() && freed_meta[j] == expected {
+            while j < freed_meta.len() && freed_meta[j] == expected {
                 matched = true;
                 j += 1;
             }
@@ -2506,11 +2561,22 @@ impl StoreCore {
 
         let prev_gen = ws.superblock.generation;
         let prev_end = ws.superblock.next_page_id;
-        let prev_freed_meta = std::mem::take(&mut ws.freed_meta);
+        let mut prev_freed_meta = std::mem::take(&mut ws.freed_meta);
+        let prev_freed_meta_sorted = std::mem::replace(&mut ws.freed_meta_sorted, true);
         let mut restored_meta_on_err = prev_freed_meta.clone();
-        ws.free_pages.extend(prev_freed_meta);
-        sort_free_pages(&mut ws.free_pages);
-        ws.free_pages.dedup();
+        if !prev_freed_meta.is_empty() {
+            if !prev_freed_meta_sorted {
+                sort_free_pages(&mut prev_freed_meta);
+            }
+            ws.free_pages.extend(prev_freed_meta);
+            sort_free_pages(&mut ws.free_pages);
+            ws.free_pages.dedup();
+            ws.free_pages_sorted = true;
+        } else if !ws.free_pages_sorted {
+            sort_free_pages(&mut ws.free_pages);
+            ws.free_pages.dedup();
+            ws.free_pages_sorted = true;
+        }
         let unused = (ws.free_pages.iter().zip((FIRST_DATA_PAGE..prev_end).rev()))
             .take_while(|(free, last)| *free == last)
             .count();
@@ -2525,9 +2591,11 @@ impl StoreCore {
                 let meta_set: HashSet<PageId> = restored_meta_on_err.iter().copied().collect();
                 ws.free_pages.retain(|p| !meta_set.contains(p));
                 ws.freed_meta.append(&mut restored_meta_on_err);
+                ws.freed_meta_sorted = false;
             }
             sort_free_pages(&mut ws.free_pages);
             ws.free_pages.dedup();
+            ws.free_pages_sorted = true;
         }
         self.poison_on_err(res)?;
         let cut = prev_end.saturating_sub(ws.superblock.next_page_id) as usize;
@@ -2556,7 +2624,13 @@ impl StoreCore {
         for _ in 0..MAX_SHRINK_ITERS {
             let w = &mut *ws;
             let end = w.superblock.next_page_id;
-            let unused = Self::count_free_tail(end, &mut w.free_pages, &mut w.freed_meta);
+            let unused = Self::count_free_tail(
+                end,
+                &mut w.free_pages,
+                &mut w.free_pages_sorted,
+                &mut w.freed_meta,
+                &mut w.freed_meta_sorted,
+            );
             if unused == 0 {
                 break;
             }
@@ -2635,7 +2709,9 @@ fn assert_skip_drops_nothing(dag: &DagState, prune: &Prune, pinned: &[CommitId])
 /// Pages are taken from the end. Reuse the first ones in the file, so that the end of the file
 /// becomes unused over time.
 fn sort_free_pages(free: &mut [PageId]) {
-    free.sort_unstable_by(|a, b| b.cmp(a));
+    // Stable sort merges already-sorted descending runs (e.g. `ws.free_pages` + reversed `garbage`
+    // or `freed_meta`) in O(n) while holding `write_state`.
+    free.sort_by(|a, b| b.cmp(a));
 }
 
 /// Resolves once a commit is durable. Its writes are already visible to everyone.
@@ -3759,6 +3835,7 @@ impl KvistStore {
         let flusher = Flusher::new(Arc::clone(&wal_io));
         let mut ws = WriteState {
             free_pages: std::mem::take(&mut dag.free_pages),
+            free_pages_sorted: false,
             on_disk_superblock: superblock.clone(),
             superblock,
             // Set after replaying it.
@@ -3767,6 +3844,7 @@ impl KvistStore {
             meta_pages,
             old_meta: Vec::new(),
             freed_meta: Vec::new(),
+            freed_meta_sorted: true,
             pages_in_use_before: 0,
             max_replay_steps: 0,
             prune_epoch: 0,
