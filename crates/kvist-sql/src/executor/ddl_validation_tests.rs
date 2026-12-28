@@ -70,7 +70,13 @@ fn format_exact(res: SqlResult<Vec<QueryResult>>) -> Result<String, (String, Str
             .collect::<Vec<_>>()
             .join("; ")
     })
-    .map_err(|e| (e.sqlstate().to_string(), e.to_string()))
+    .map_err(|e| {
+        let msg = match e.fields().and_then(|f| f.detail.as_deref()) {
+            Some(detail) => format!("{e} | {detail}"),
+            None => e.to_string(),
+        };
+        (e.sqlstate().to_string(), msg)
+    })
 }
 
 type KvEntries = Vec<(Vec<u8>, Vec<u8>)>;
@@ -1130,5 +1136,637 @@ fn same_type_alter_repairs_mixed_text_and_interval_rows() {
             "INTERVAL" => assert!(matches!(decoded[1], Value::Interval(_)), "{decoded:?}"),
             _ => unreachable!(),
         }
+    }
+}
+
+#[test]
+fn fk_validation_parity_and_edge_cases() {
+    let compare = |setup: &str, sql: &str| {
+        let fast_store = store();
+        let mut fast = Session::new(fast_store.clone(), "main");
+        run(&mut fast, setup);
+        let fast_res = {
+            let _g = ForceFullScanGuard::set(false);
+            format_exact(fast.execute_sql(sql))
+        };
+
+        let old_store = store();
+        let mut old = Session::new(old_store.clone(), "main");
+        run(&mut old, setup);
+        let old_res = {
+            let _g = ForceFullScanGuard::set(true);
+            format_exact(old.execute_sql(sql))
+        };
+        assert_eq!(fast_res, old_res, "FK mismatch for: {sql}");
+        fast_res
+    };
+
+    // 1. Single-column integer PK (int->int, int->bigint, bigint->int overflow & in-range, int->oid negative).
+    assert!(
+        compare(
+            "CREATE TABLE p (id int PRIMARY KEY);
+             INSERT INTO p SELECT g FROM generate_series(1, 50) g;
+             CREATE TABLE c (id int PRIMARY KEY, pid int);
+             INSERT INTO c SELECT g, CASE WHEN g % 10 = 0 THEN NULL ELSE (g % 50) + 1 END
+             FROM generate_series(1, 3000) g;",
+            "ALTER TABLE c ADD CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id);"
+        )
+        .is_ok()
+    );
+
+    assert!(
+        compare(
+            "CREATE TABLE p (id bigint PRIMARY KEY);
+             INSERT INTO p VALUES (1), (2);
+             CREATE TABLE c (id int PRIMARY KEY, pid int);
+             INSERT INTO c VALUES (1, 1), (2, 2), (3, NULL);",
+            "ALTER TABLE c ADD CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id);"
+        )
+        .is_ok()
+    );
+
+    assert_eq!(
+        compare(
+            "CREATE TABLE p (id int PRIMARY KEY);
+             INSERT INTO p VALUES (1);
+             CREATE TABLE c (id int PRIMARY KEY, pid bigint);
+             INSERT INTO c VALUES (1, 1), (2, 5000000000);",
+            "ALTER TABLE c ADD CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id);"
+        )
+        .unwrap_err()
+        .0,
+        "22003"
+    );
+
+    // Negative int referencing oid PK: cast_to wraps, is_exact is false -> 23503.
+    assert_eq!(
+        compare(
+            "CREATE TABLE p (id oid PRIMARY KEY);
+             INSERT INTO p VALUES (1);
+             CREATE TABLE c (id int PRIMARY KEY, pid int);
+             INSERT INTO c VALUES (1, 1), (2, -1);",
+            "ALTER TABLE c ADD CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id);"
+        )
+        .unwrap_err()
+        .0,
+        "23503"
+    );
+
+    // 2. Non-integer PK (text, uuid), parent unique index, composite FK with partial NULLs,
+    //    reordered composite columns, and fractional numeric -> int.
+    assert!(
+        compare(
+            "CREATE TABLE p (code text PRIMARY KEY);
+             INSERT INTO p VALUES ('a'), ('b'), ('åäö');
+             CREATE TABLE c (id int PRIMARY KEY, code text);
+             INSERT INTO c VALUES (1, 'a'), (2, 'åäö'), (3, NULL);",
+            "ALTER TABLE c ADD CONSTRAINT fk_code FOREIGN KEY (code) REFERENCES p (code);"
+        )
+        .is_ok()
+    );
+
+    assert!(
+        compare(
+            "CREATE TABLE p (id int PRIMARY KEY, k1 int NOT NULL, k2 text NOT NULL, UNIQUE (k1, k2));
+             INSERT INTO p VALUES (1, 10, 'x'), (2, 20, 'y');
+             CREATE TABLE c (id int PRIMARY KEY, b text, a int);
+             INSERT INTO c VALUES (1, 'x', 10), (2, 'y', 20), (3, NULL, 999), (4, 'missing', NULL), (5, NULL, NULL);",
+            "ALTER TABLE c ADD CONSTRAINT fk_comp FOREIGN KEY (b, a) REFERENCES p (k2, k1);"
+        )
+        .is_ok()
+    );
+
+    assert_eq!(
+        compare(
+            "CREATE TABLE p (id int PRIMARY KEY);
+             INSERT INTO p VALUES (1), (2);
+             CREATE TABLE c (id int PRIMARY KEY, n numeric(10, 2));
+             INSERT INTO c VALUES (1, 1.00), (2, 1.50);",
+            "ALTER TABLE c ADD CONSTRAINT fk_num FOREIGN KEY (n) REFERENCES p (id);"
+        )
+        .unwrap_err()
+        .0,
+        "42804"
+    );
+
+    assert_eq!(
+        compare(
+            "CREATE TABLE p (n numeric PRIMARY KEY);
+             INSERT INTO p VALUES (1.00), (2.00);
+             CREATE TABLE c (id int PRIMARY KEY, n numeric(10, 2));
+             INSERT INTO c VALUES (1, 1.00), (2, 1.50);",
+            "ALTER TABLE c ADD CONSTRAINT fk_num FOREIGN KEY (n) REFERENCES p (n);"
+        )
+        .unwrap_err()
+        .0,
+        "23503"
+    );
+
+    // 3. Multi-threaded first-in-key-order error precedence (>2500 rows).
+    let setup_order = "
+        CREATE TABLE p (id int PRIMARY KEY);
+        INSERT INTO p SELECT g FROM generate_series(1, 100) g;
+        CREATE TABLE c (id int PRIMARY KEY, pid bigint);
+        INSERT INTO c SELECT g,
+            CASE WHEN g = 50 THEN 999 WHEN g = 2500 THEN 888 ELSE (g % 100) + 1 END
+        FROM generate_series(1, 3000) g;";
+    let err = compare(
+        setup_order,
+        "ALTER TABLE c ADD CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id);",
+    )
+    .unwrap_err();
+    assert_eq!(err.0, "23503");
+    assert!(
+        err.1.contains("(999)"),
+        "expected first failing key 999, got: {}",
+        err.1
+    );
+
+    // Overflow (22003) on row 50 vs missing key (23503) on row 2500 -> 22003 wins.
+    let setup_ovf_first = "
+        CREATE TABLE p (id int PRIMARY KEY);
+        INSERT INTO p SELECT g FROM generate_series(1, 100) g;
+        CREATE TABLE c (id int PRIMARY KEY, pid bigint);
+        INSERT INTO c SELECT g,
+            CASE WHEN g = 50 THEN 5000000000 WHEN g = 2500 THEN 888 ELSE (g % 100) + 1 END
+        FROM generate_series(1, 3000) g;";
+    assert_eq!(
+        compare(
+            setup_ovf_first,
+            "ALTER TABLE c ADD CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id);"
+        )
+        .unwrap_err()
+        .0,
+        "22003"
+    );
+
+    // Missing key (23503) on row 50 vs overflow (22003) on row 2500 -> 23503 wins.
+    let setup_fk_first = "
+        CREATE TABLE p (id int PRIMARY KEY);
+        INSERT INTO p SELECT g FROM generate_series(1, 100) g;
+        CREATE TABLE c (id int PRIMARY KEY, pid bigint);
+        INSERT INTO c SELECT g,
+            CASE WHEN g = 50 THEN 777 WHEN g = 2500 THEN 5000000000 ELSE (g % 100) + 1 END
+        FROM generate_series(1, 3000) g;";
+    let err = compare(
+        setup_fk_first,
+        "ALTER TABLE c ADD CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id);",
+    )
+    .unwrap_err();
+    assert_eq!(err.0, "23503");
+    assert!(err.1.contains("(777)"), "{}", err.1);
+
+    // Uncommitted orphan inserted at key 1 beats committed orphan at key 500.
+    let err = compare(
+        "CREATE TABLE p (id int PRIMARY KEY);
+         INSERT INTO p SELECT g FROM generate_series(1, 100) g;
+         CREATE TABLE c (id int PRIMARY KEY, pid int);
+         INSERT INTO c SELECT g, CASE WHEN g = 500 THEN 888 ELSE (g % 100) + 1 END
+         FROM generate_series(10, 2600) g;",
+        "BEGIN;
+         INSERT INTO c VALUES (1, 777);
+         ALTER TABLE c ADD CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id);",
+    )
+    .unwrap_err();
+    assert_eq!(err.0, "23503");
+    assert!(err.1.contains("(777)"), "{}", err.1);
+
+    // 4. NOT VALID + VALIDATE, ADD COLUMN with REFERENCES, and fallback paths (self-FK,
+    //    parent modified in same tx, SERIALIZABLE).
+    assert!(
+        compare(
+            "CREATE TABLE p (id int PRIMARY KEY);
+             INSERT INTO p VALUES (1), (2);
+             CREATE TABLE c (id int PRIMARY KEY, pid int);
+             INSERT INTO c VALUES (1, 1), (2, 2);
+             ALTER TABLE c ADD CONSTRAINT fk_nv FOREIGN KEY (pid) REFERENCES p (id) NOT VALID;",
+            "ALTER TABLE c VALIDATE CONSTRAINT fk_nv;"
+        )
+        .is_ok()
+    );
+
+    assert!(
+        compare(
+            "CREATE TABLE p (id int PRIMARY KEY);
+             INSERT INTO p VALUES (1), (2);
+             CREATE TABLE c (id int PRIMARY KEY, pid int);
+             INSERT INTO c VALUES (1, 1), (2, 2);",
+            "ALTER TABLE c ADD COLUMN x int REFERENCES p (id), ADD CONSTRAINT fk_pid FOREIGN KEY (pid) REFERENCES p (id);"
+        )
+        .is_ok()
+    );
+
+    // Self-referencing FK (fallback path).
+    assert!(
+        compare(
+            "CREATE TABLE n (id int PRIMARY KEY, parent_id int);
+             INSERT INTO n VALUES (1, NULL), (2, 1), (3, 2);",
+            "ALTER TABLE n ADD CONSTRAINT fk_self FOREIGN KEY (parent_id) REFERENCES n (id);"
+        )
+        .is_ok()
+    );
+
+    // Parent inserted in same tx (fallback path).
+    assert!(
+        compare(
+            "CREATE TABLE p (id int PRIMARY KEY);
+             CREATE TABLE c (id int PRIMARY KEY, pid int);
+             INSERT INTO c VALUES (1, 42);",
+            "BEGIN;
+             INSERT INTO p VALUES (42);
+             ALTER TABLE c ADD CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id);
+             COMMIT;"
+        )
+        .is_ok()
+    );
+
+    // SERIALIZABLE tx (fallback path).
+    assert!(
+        compare(
+            "CREATE TABLE p (id int PRIMARY KEY);
+             INSERT INTO p VALUES (1);
+             CREATE TABLE c (id int PRIMARY KEY, pid int);
+             INSERT INTO c VALUES (1, 1);",
+            "BEGIN ISOLATION LEVEL SERIALIZABLE;
+             ALTER TABLE c ADD CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id);
+             COMMIT;"
+        )
+        .is_ok()
+    );
+
+    // Uncommitted child fix + savepoint rollback.
+    assert!(
+        compare(
+            "CREATE TABLE p (id int PRIMARY KEY);
+             INSERT INTO p VALUES (1), (2);
+             CREATE TABLE c (id int PRIMARY KEY, pid int);
+             INSERT INTO c SELECT g, (g % 2) + 1 FROM generate_series(10, 2600) g;",
+            "BEGIN;
+             INSERT INTO c VALUES (1, 999);
+             SAVEPOINT sp1;
+             UPDATE c SET pid = 1 WHERE id = 1;
+             ALTER TABLE c ADD CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id);
+             ROLLBACK TO SAVEPOINT sp1;
+             DELETE FROM c WHERE id = 1;
+             ALTER TABLE c ADD CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id);
+             COMMIT;"
+        )
+        .is_ok()
+    );
+
+    // Interrupt honored on ADD CONSTRAINT FK and VALIDATE CONSTRAINT FK.
+    for sql in [
+        "ALTER TABLE c ADD CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id)",
+        "ALTER TABLE c VALIDATE CONSTRAINT fk_nv",
+    ] {
+        let st = store();
+        let mut s = Session::new(st.clone(), "main");
+        run(
+            &mut s,
+            "CREATE TABLE p (id int PRIMARY KEY);
+             INSERT INTO p SELECT g FROM generate_series(1, 50) g;
+             CREATE TABLE c (id int PRIMARY KEY, pid int);
+             INSERT INTO c SELECT g, (g % 50) + 1 FROM generate_series(1, 500) g;
+             ALTER TABLE c ADD CONSTRAINT fk_nv FOREIGN KEY (pid) REFERENCES p (id) NOT VALID;",
+        );
+        s.interrupt().terminate();
+        let err = s.execute_sql(sql).unwrap_err();
+        assert_eq!(
+            err.sqlstate(),
+            "57P01",
+            "expected interrupt for {sql}, got {err}"
+        );
+    }
+
+    // 7. Combined UNIQUE + FOREIGN KEY (ADD COLUMN and multi-action ALTER TABLE) with violations:
+    // verify the exact same first error as full scan, including on parallel-sized tables.
+    let setup_uq_fk = "
+        CREATE TABLE p (id int PRIMARY KEY);
+        INSERT INTO p SELECT g FROM generate_series(1, 3000) g;
+        CREATE TABLE c (id int PRIMARY KEY, pid int);
+        INSERT INTO c SELECT g,
+            CASE WHEN g = 100 THEN 1 WHEN g = 2500 THEN 99999 ELSE g END
+        FROM generate_series(1, 3000) g;";
+    assert!(
+        compare(
+            setup_uq_fk,
+            "ALTER TABLE c ADD COLUMN x int UNIQUE REFERENCES p (id);"
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        compare(
+            setup_uq_fk,
+            "ALTER TABLE c ADD COLUMN x int DEFAULT 99999 UNIQUE REFERENCES p (id);"
+        )
+        .unwrap_err()
+        .0,
+        "23505"
+    );
+    assert_eq!(
+        compare(
+            "CREATE TABLE p (id int PRIMARY KEY);
+             INSERT INTO p VALUES (1);
+             CREATE TABLE c (id int PRIMARY KEY, pid int);
+             INSERT INTO c VALUES (1, 1);",
+            "ALTER TABLE c ADD COLUMN x int DEFAULT 99999 UNIQUE REFERENCES p (id);"
+        )
+        .unwrap_err()
+        .0,
+        "23503"
+    );
+    assert_eq!(
+        compare(
+            setup_uq_fk,
+            "ALTER TABLE c ADD UNIQUE (pid), ADD FOREIGN KEY (pid) REFERENCES p (id);"
+        )
+        .unwrap_err()
+        .0,
+        "23505"
+    );
+    assert_eq!(
+        compare(
+            setup_uq_fk,
+            "ALTER TABLE c ADD FOREIGN KEY (pid) REFERENCES p (id), ADD UNIQUE (pid);"
+        )
+        .unwrap_err()
+        .0,
+        "23503"
+    );
+}
+
+/// Prove `effects.parents` holds the exact referenced parent keys so a concurrent DELETE of a
+/// referenced parent fails commit (40001), while deleting an unreferenced parent succeeds.
+#[test]
+fn fk_validation_concurrent_parent_delete_fails_commit() {
+    let ddl = "ALTER TABLE c ADD CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id)";
+    // Case 1: concurrent delete of referenced parent id=2 must abort s1's commit with 40001.
+    {
+        let st = store();
+        let mut s1 = Session::new(st.clone(), "main");
+        let mut s2 = Session::new(st.clone(), "main");
+        run(
+            &mut s1,
+            "CREATE TABLE p (id int PRIMARY KEY, label text);
+             INSERT INTO p VALUES (1, 'one'), (2, 'two'), (99, 'unused');
+             CREATE TABLE c (id int PRIMARY KEY, pid int);
+             INSERT INTO c VALUES (10, 1), (20, 2);",
+        );
+        run(&mut s1, "BEGIN");
+        {
+            let _g = ForceFullScanGuard::set(false);
+            run(&mut s1, ddl);
+        }
+        run(&mut s2, "DELETE FROM p WHERE id = 2");
+        let err = s1.execute_sql("COMMIT").unwrap_err();
+        assert_eq!(
+            err.sqlstate(),
+            "40001",
+            "expected serialization failure on concurrent delete of referenced parent, got {err}"
+        );
+    }
+
+    // Case 2: concurrent delete of unreferenced parent id=99 allows both ADD CONSTRAINT and
+    // VALIDATE CONSTRAINT to commit.
+    for (setup_extra, stmt) in [
+        ("", ddl),
+        (
+            "ALTER TABLE c ADD CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id) NOT VALID;",
+            "ALTER TABLE c VALIDATE CONSTRAINT fk_p",
+        ),
+    ] {
+        let st = store();
+        let mut s1 = Session::new(st.clone(), "main");
+        let mut s2 = Session::new(st.clone(), "main");
+        run(
+            &mut s1,
+            &format!(
+                "CREATE TABLE p (id int PRIMARY KEY, label text);
+                 INSERT INTO p VALUES (1, 'one'), (2, 'two'), (99, 'unused');
+                 CREATE TABLE c (id int PRIMARY KEY, pid int);
+                 INSERT INTO c VALUES (10, 1), (20, 2);
+                 {setup_extra}"
+            ),
+        );
+        run(&mut s1, "BEGIN");
+        {
+            let _g = ForceFullScanGuard::set(false);
+            run(&mut s1, stmt);
+        }
+        run(&mut s2, "DELETE FROM p WHERE id = 99");
+        run(&mut s1, "COMMIT");
+    }
+}
+
+/// Fails without PR B: streaming FK validation skips large overflow columns on BOTH child and
+/// parent tables (both integer PK and text PK).
+#[test]
+fn fk_validation_skips_overflow_pages_on_child_and_parent() {
+    let measure = |full_scan: bool, setup: &str, alter: &str| -> u64 {
+        let data = Arc::new(CountingIo::default());
+        let wal = Arc::new(CountingIo::default());
+        let st = KvistStore::open_with_io(
+            data.clone(),
+            wal.clone(),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let mut s = Session::new(st.clone(), "main");
+        run(&mut s, setup);
+        st.checkpoint().unwrap();
+        drop(s);
+        drop(st);
+
+        let st2 = KvistStore::open_with_io(
+            data.clone(),
+            wal.clone(),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let mut s2 = Session::new(st2.clone(), "main");
+        let before = data.reads.load(Ordering::SeqCst);
+        let _g = ForceFullScanGuard::set(full_scan);
+        run(&mut s2, alter);
+        data.reads.load(Ordering::SeqCst) - before
+    };
+
+    let setup_int = "
+        CREATE TABLE p (id int PRIMARY KEY, pbig text);
+        INSERT INTO p SELECT g, repeat('p', 20000) FROM generate_series(1, 40) g;
+        CREATE TABLE c (id int PRIMARY KEY, pid int, cbig text);
+        INSERT INTO c SELECT g, (g % 40) + 1, repeat('c', 20000) FROM generate_series(1, 80) g;
+        ALTER TABLE c ADD CONSTRAINT fk_nv FOREIGN KEY (pid) REFERENCES p (id) NOT VALID;";
+    for alter in [
+        "ALTER TABLE c ADD CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p (id)",
+        "ALTER TABLE c VALIDATE CONSTRAINT fk_nv",
+    ] {
+        let fast = measure(false, setup_int, alter);
+        let full = measure(true, setup_int, alter);
+        assert!(
+            fast * 3 < full,
+            "{alter}: expected overflow pages to be skipped (fast={fast}, full={full})"
+        );
+    }
+
+    let setup_text = "
+        CREATE TABLE p (code text PRIMARY KEY, pbig text);
+        INSERT INTO p SELECT 'k' || g, repeat('p', 20000) FROM generate_series(1, 40) g;
+        CREATE TABLE c (id int PRIMARY KEY, code text, cbig text);
+        INSERT INTO c SELECT g, 'k' || ((g % 40) + 1), repeat('c', 20000) FROM generate_series(1, 80) g;";
+    let fast = measure(
+        false,
+        setup_text,
+        "ALTER TABLE c ADD CONSTRAINT fk_code FOREIGN KEY (code) REFERENCES p (code)",
+    );
+    let full = measure(
+        true,
+        setup_text,
+        "ALTER TABLE c ADD CONSTRAINT fk_code FOREIGN KEY (code) REFERENCES p (code)",
+    );
+    assert!(
+        fast * 3 < full,
+        "text PK FK: expected overflow pages to be skipped (fast={fast}, full={full})"
+    );
+}
+
+/// Compare streaming FK validation against forced `table_rows` under random parent/child DML,
+/// transactions, savepoints, ADD CONSTRAINT, VALIDATE CONSTRAINT, and ADD COLUMN .. REFERENCES.
+#[test]
+fn fk_validation_matches_full_scan_under_random_workload() {
+    for seed in 0..8u64 {
+        let mut rng = Rng(seed + 901, 1);
+        let setup = "
+            CREATE TABLE p (id int PRIMARY KEY, code text UNIQUE);
+            INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, 'c');
+            CREATE TABLE c (id int PRIMARY KEY, pid int, code text);
+            INSERT INTO c VALUES (1, 1, 'a'), (2, 2, NULL), (3, NULL, 'b');";
+
+        let fast_store = store();
+        let old_store = store();
+        let mut fast = Session::new(fast_store.clone(), "main");
+        let mut old = Session::new(old_store.clone(), "main");
+        run(&mut fast, setup);
+        run(&mut old, setup);
+
+        let mut next_cid = 4i32;
+        let mut next_fk = 0usize;
+        let mut next_col = 0usize;
+        let mut in_tx = false;
+        let mut has_sp = false;
+
+        for step in 0..50 {
+            let sql = match rng.below(13) {
+                0 => {
+                    let id = next_cid;
+                    next_cid += 1;
+                    let pid = match rng.below(5) {
+                        0 => "NULL".to_string(),
+                        1 => "99".to_string(),
+                        _ => (rng.below(4) + 1).to_string(),
+                    };
+                    let code = match rng.below(5) {
+                        0 => "NULL",
+                        1 => "'a'",
+                        2 => "'b'",
+                        3 => "'c'",
+                        _ => "'missing'",
+                    };
+                    format!("INSERT INTO c (id, pid, code) VALUES ({id}, {pid}, {code})")
+                }
+                1 => {
+                    let id = rng.below(next_cid.max(2) as u64) + 1;
+                    let pid = if rng.below(2) == 0 { "1" } else { "NULL" };
+                    format!("UPDATE c SET pid = {pid} WHERE id = {id}")
+                }
+                2 => {
+                    let id = rng.below(next_cid.max(2) as u64) + 1;
+                    format!("DELETE FROM c WHERE id = {id}")
+                }
+                3 => {
+                    let id = rng.below(4) + 1;
+                    format!("INSERT INTO p VALUES ({id}, 'k{id}') ON CONFLICT DO NOTHING")
+                }
+                4 => {
+                    let id = rng.below(3) + 1;
+                    format!("DELETE FROM p WHERE id = {id}")
+                }
+                5 | 6 => {
+                    next_fk += 1;
+                    let nv = if rng.below(2) == 0 { " NOT VALID" } else { "" };
+                    if rng.below(2) == 0 {
+                        format!(
+                            "ALTER TABLE c ADD CONSTRAINT fk_{next_fk} FOREIGN KEY (pid) REFERENCES p (id){nv}"
+                        )
+                    } else {
+                        format!(
+                            "ALTER TABLE c ADD CONSTRAINT fk_{next_fk} FOREIGN KEY (code) REFERENCES p (code){nv}"
+                        )
+                    }
+                }
+                7 if next_fk > 0 => {
+                    let k = rng.below(next_fk as u64) + 1;
+                    format!("ALTER TABLE c VALIDATE CONSTRAINT fk_{k}")
+                }
+                8 => {
+                    next_col += 1;
+                    format!("ALTER TABLE c ADD COLUMN r{next_col} int REFERENCES p (id)")
+                }
+                9 if !in_tx => {
+                    in_tx = true;
+                    has_sp = false;
+                    "BEGIN".into()
+                }
+                10 if in_tx && !has_sp => {
+                    has_sp = true;
+                    "SAVEPOINT sp".into()
+                }
+                11 if in_tx => {
+                    if has_sp && rng.below(2) == 0 {
+                        has_sp = false;
+                        "ROLLBACK TO SAVEPOINT sp".into()
+                    } else {
+                        in_tx = false;
+                        has_sp = false;
+                        if rng.below(2) == 0 {
+                            "COMMIT"
+                        } else {
+                            "ROLLBACK"
+                        }
+                        .into()
+                    }
+                }
+                _ => "SELECT id, pid, code FROM c ORDER BY id".into(),
+            };
+
+            let fast_res = {
+                let _g = ForceFullScanGuard::set(false);
+                format_exact(fast.execute_sql(&sql))
+            };
+            let old_res = {
+                let _g = ForceFullScanGuard::set(true);
+                format_exact(old.execute_sql(&sql))
+            };
+            assert_eq!(fast_res, old_res, "seed={seed} step={step} sql={sql}");
+            if in_tx && fast_res.is_err() {
+                let _ = fast.execute_sql("ROLLBACK");
+                let _ = old.execute_sql("ROLLBACK");
+                in_tx = false;
+                has_sp = false;
+            }
+        }
+
+        if in_tx {
+            let _ = fast.execute_sql("COMMIT");
+            let _ = old.execute_sql("COMMIT");
+        }
+
+        let tid = table_id_of(&fast, "c");
+        assert_eq!(
+            dump_table_kv(&fast_store, tid),
+            dump_table_kv(&old_store, tid),
+            "seed={seed}: stored child bytes diverged"
+        );
     }
 }

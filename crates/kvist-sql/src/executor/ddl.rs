@@ -20,7 +20,10 @@ use crate::entry_search::{
 };
 use crate::eval::pg_quote_ident;
 use crate::extensions::list_extensions;
-use crate::foreign_keys::{has_unique_key, referenced_columns, resolve_new_key};
+use crate::foreign_keys::{
+    find_odd_key, fk_violation, has_unique_key, lookup_prefix, parent_lookup_range,
+    referenced_columns, resolve_new_key, snap_has_int_pk, snap_has_prefix,
+};
 use crate::plpgsql::TriggerTime;
 use crate::types::encode_value;
 
@@ -1450,8 +1453,9 @@ impl Session {
                     && (force_scan_on_ddl()
                         || unique_needs_rows(schema, &new.unique)
                         || !self.use_parallel_index(schema)?))
-                    || new.foreign_keys.iter().any(|fk| fk.validated)
-                    || (force_scan_on_ddl() && new.checks.iter().any(|c| c.validated));
+                    || (force_scan_on_ddl()
+                        && (new.checks.iter().any(|c| c.validated)
+                            || new.foreign_keys.iter().any(|fk| fk.validated)));
                 let rows = needs_rows.then(|| self.table_rows(schema)).transpose()?;
                 self.add_constraints(wb, effects, schema, new, rows.as_deref(), None)
             }
@@ -1721,8 +1725,8 @@ impl Session {
                 && (force_scan_on_ddl()
                     || unique_needs_rows(schema, &new.unique)
                     || !self.use_parallel_index(schema)?))
-                || !fks_are_null
-                || (force_scan_on_ddl() && new.checks.iter().any(|chk| chk.validated));
+                || (force_scan_on_ddl()
+                    && (!fks_are_null || new.checks.iter().any(|chk| chk.validated)));
             let rows = if needs_rows {
                 let mut rows = self.table_rows(&before)?;
                 for (_, row) in &mut rows {
@@ -1949,8 +1953,273 @@ impl Session {
         }
     }
 
-    /// Add constraints to a table. If `rows` is `None`, simple unique indexes and check constraints
-    /// are built/validated by streaming the table instead of reading all rows into memory.
+    /// Validate `fks` against existing rows without materializing the child table when safe.
+    /// Falls back to `table_rows` + `check_references` for self-referencing FKs, non-default
+    /// databases, SERIALIZABLE / tracked reads, or parents modified in the current transaction.
+    fn validate_foreign_keys(
+        &self,
+        wb: &WriteBatch,
+        effects: &mut Effects,
+        schema: &TableSchema,
+        fks: &[ForeignKeyConstraint],
+        added_null_col: Option<usize>,
+    ) -> SqlResult<()> {
+        if fks.is_empty() {
+            return Ok(());
+        }
+        let is_int = |dt: &DataType| {
+            matches!(
+                dt,
+                DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Oid
+            )
+        };
+        let is_wide_int = |from: &DataType, to: &DataType| {
+            from == to
+                || matches!(
+                    (from, to),
+                    (DataType::Int2, DataType::Int4 | DataType::Int8)
+                        | (DataType::Int4, DataType::Int8)
+                        | (DataType::Oid, DataType::Int8)
+                )
+        };
+        let can_stream_session = self.db_prefix.is_empty()
+            && !self.track_reads
+            && self
+                .tx
+                .as_ref()
+                .is_none_or(|tx| tx.isolation != IsolationLevel::Serializable && !tx.track_reads);
+
+        struct GeneralFkWorker {
+            row: Vec<Value>,
+            seen: HashSet<Vec<u8>>,
+            seen_odd: HashSet<Vec<u8>>,
+            odd_parents: Vec<Vec<u8>>,
+            odd: crate::old_keys::OddKeys,
+        }
+
+        for fk in fks {
+            let parent = self.with_view(|v| {
+                let mut ov = OverlayView::new(v);
+                ov.apply_batch(wb);
+                load_table_in_schema(&ov, &fk.ref_schema, &fk.ref_table)?
+                    .ok_or_else(|| SqlError::undefined_table(&fk.ref_table))
+            })?;
+            // Every existing row has NULL in a freshly-added column without a default.
+            if added_null_col.is_some_and(|c| fk.columns.contains(&c)) {
+                effects.catalog.push(parent.catalog_key());
+                continue;
+            }
+            let ref_cols = referenced_columns(fk, &parent)?;
+            let parent_range = parent_lookup_range(&parent, &ref_cols);
+            let parent_clean = can_stream_session
+                && parent.id != schema.id
+                && parent_range.as_ref().is_some_and(|(lo, hi)| {
+                    self.tx.as_ref().is_none_or(|tx| {
+                        let before = self.overlay_before();
+                        let ov = before.as_deref().unwrap_or(&tx.overlay);
+                        let row_lo = row_prefix(parent.id);
+                        let row_hi = next_prefix(&row_lo);
+                        overlay_range(ov, Some(lo), hi.as_deref()).next().is_none()
+                            && overlay_range(ov, Some(&row_lo), row_hi.as_deref())
+                                .next()
+                                .is_none()
+                    })
+                });
+
+            if !parent_clean {
+                let rows = self.table_rows(schema)?;
+                let mut single = schema.clone();
+                single.foreign_keys = vec![fk.clone()];
+                self.with_view(|v| {
+                    let mut ov = OverlayView::new(v);
+                    ov.apply_batch(wb);
+                    check_references(
+                        &ov,
+                        effects,
+                        &single,
+                        rows.iter().map(|(_, r)| r),
+                        &self.interrupt,
+                    )
+                })?;
+                continue;
+            }
+
+            let snap = match &self.tx {
+                Some(tx) => Arc::clone(&tx.snapshot),
+                None => self.statement_snapshot()?.0,
+            };
+            let mut wanted = vec![false; schema.columns.len()];
+            for &c in &fk.columns {
+                wanted[c] = true;
+            }
+            let end_col = wanted.iter().rposition(|&w| w).map_or(0, |i| i + 1);
+            let columns = wanted
+                .contains(&false)
+                .then(|| Columns::new(schema.id, wanted.clone()));
+            let decoder = RowDecoder::new(schema);
+            let first_err = FirstError::new();
+            let start = row_prefix(schema.id);
+            let end_key = next_prefix(&start);
+
+            let single_int_pk = fk.columns.len() == 1
+                && parent.has_pk_row_key()
+                && parent.primary_key == ref_cols
+                && is_int(&parent.columns[ref_cols[0]].data_type)
+                && is_int(&schema.columns[fk.columns[0]].data_type);
+
+            if single_int_pk {
+                let child_col = fk.columns[0];
+                let child_dt = &schema.columns[child_col].data_type;
+                let parent_dt = &parent.columns[ref_cols[0]].data_type;
+                let direct = is_wide_int(child_dt, parent_dt);
+                let workers = self.fold_keyed_range_until(
+                    (Some(start), end_key),
+                    None,
+                    columns.as_ref(),
+                    5,
+                    || {
+                        (
+                            row_not_loaded(schema.id, schema.columns.len()),
+                            HashSet::<i64>::new(),
+                        )
+                    },
+                    |(row, seen), key, raw| {
+                        if first_err.has_earlier(key) {
+                            return Ok(false);
+                        }
+                        decoder.decode_into_mask(raw, &wanted, end_col, row)?;
+                        let val = &row[child_col];
+                        if val.is_null() {
+                            return Ok(true);
+                        }
+                        let pk = match (direct, val) {
+                            (true, Value::Int64(id)) => *id,
+                            _ => match val.cast_to(parent_dt) {
+                                Ok(Value::Int64(id)) if Value::Int64(id) == *val => id,
+                                Ok(_) => {
+                                    first_err.record(key, fk_violation(schema, fk, &parent, row));
+                                    return Ok(false);
+                                }
+                                Err(e) => {
+                                    first_err.record(key, e);
+                                    return Ok(false);
+                                }
+                            },
+                        };
+                        if seen.contains(&pk) {
+                            return Ok(true);
+                        }
+                        if snap_has_int_pk(&snap, parent.id, pk)? {
+                            seen.insert(pk);
+                            Ok(true)
+                        } else {
+                            first_err.record(key, fk_violation(schema, fk, &parent, row));
+                            Ok(false)
+                        }
+                    },
+                )?;
+                self.interrupt.check()?;
+                first_err.into_result()?;
+
+                let mut merged = HashSet::<i64>::new();
+                for (_, set) in workers {
+                    if set.len() > merged.len() {
+                        let old = std::mem::replace(&mut merged, set);
+                        merged.extend(old);
+                    } else {
+                        merged.extend(set);
+                    }
+                }
+                effects.parents.reserve(merged.len());
+                for id in merged {
+                    effects
+                        .parents
+                        .push(encode_row_key_i64_stack(parent.id, id).to_vec());
+                }
+            } else {
+                let workers = self.fold_keyed_range_until(
+                    (Some(start), end_key),
+                    None,
+                    columns.as_ref(),
+                    5,
+                    || GeneralFkWorker {
+                        row: row_not_loaded(schema.id, schema.columns.len()),
+                        seen: HashSet::new(),
+                        seen_odd: HashSet::new(),
+                        odd_parents: Vec::new(),
+                        odd: crate::old_keys::OddKeys::default(),
+                    },
+                    |w, key, raw| {
+                        if first_err.has_earlier(key) {
+                            return Ok(false);
+                        }
+                        decoder.decode_into_mask(raw, &wanted, end_col, &mut w.row)?;
+                        let mut vals = Vec::with_capacity(fk.columns.len());
+                        for &c in &fk.columns {
+                            if w.row[c].is_null() {
+                                return Ok(true);
+                            }
+                            vals.push(w.row[c].clone());
+                        }
+                        let mut cast = Vec::with_capacity(ref_cols.len());
+                        for (v, &rc) in vals.iter().zip(&ref_cols) {
+                            match v.cast_to(&parent.columns[rc].data_type) {
+                                Ok(cv) => cast.push(cv),
+                                Err(e) => {
+                                    first_err.record(key, e);
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                        if vals != cast {
+                            first_err.record(key, fk_violation(schema, fk, &parent, &w.row));
+                            return Ok(false);
+                        }
+                        let prefix = lookup_prefix(&parent, &ref_cols, &cast)
+                            .expect("parent_lookup_range guaranteed prefix");
+                        if w.seen.contains(&prefix) || w.seen_odd.contains(&prefix) {
+                            return Ok(true);
+                        }
+                        if snap_has_prefix(&snap, &prefix)? {
+                            w.seen.insert(prefix);
+                            return Ok(true);
+                        }
+                        if let Some(found) =
+                            find_odd_key(&*snap, &parent, (&ref_cols, &cast), &prefix, &mut w.odd)?
+                        {
+                            w.seen_odd.insert(prefix);
+                            if !found.is_empty() {
+                                w.odd_parents.push(found);
+                            }
+                            return Ok(true);
+                        }
+                        first_err.record(key, fk_violation(schema, fk, &parent, &w.row));
+                        Ok(false)
+                    },
+                )?;
+                self.interrupt.check()?;
+                first_err.into_result()?;
+
+                let mut merged = HashSet::<Vec<u8>>::new();
+                for w in workers {
+                    if w.seen.len() > merged.len() {
+                        let old = std::mem::replace(&mut merged, w.seen);
+                        merged.extend(old);
+                    } else {
+                        merged.extend(w.seen);
+                    }
+                    effects.parents.extend(w.odd_parents);
+                }
+                effects.parents.extend(merged);
+            }
+            effects.catalog.push(parent.catalog_key());
+        }
+        Ok(())
+    }
+
+    /// Add constraints to a table. If `rows` is `None`, simple unique indexes, check constraints,
+    /// and foreign keys are built/validated by streaming the table instead of reading all rows into
+    /// memory.
     fn add_constraints(
         &self,
         wb: &mut WriteBatch,
@@ -2024,19 +2293,23 @@ impl Session {
         if validated_fks.is_empty() {
             return Ok(());
         }
-        let mut added = schema.clone();
-        added.foreign_keys = validated_fks;
-        self.with_view(|v| {
-            let mut ov = OverlayView::new(v);
-            ov.apply_batch(wb);
-            check_references(
-                &ov,
-                effects,
-                &added,
-                rows.unwrap_or(&[]).iter().map(|(_, r)| r),
-                &self.interrupt,
-            )
-        })
+        if let Some(rows) = rows {
+            let mut added = schema.clone();
+            added.foreign_keys = validated_fks;
+            self.with_view(|v| {
+                let mut ov = OverlayView::new(v);
+                ov.apply_batch(wb);
+                check_references(
+                    &ov,
+                    effects,
+                    &added,
+                    rows.iter().map(|(_, r)| r),
+                    &self.interrupt,
+                )
+            })
+        } else {
+            self.validate_foreign_keys(wb, effects, schema, &validated_fks, added_null_col)
+        }
     }
 
     /// Check the name of a new index, and delete what is in its place. Returns those deletes.
@@ -2527,20 +2800,25 @@ impl Session {
             if schema.foreign_keys[i].validated {
                 return Ok(());
             }
-            let rows = self.table_rows(schema)?;
-            let mut single = schema.clone();
-            single.foreign_keys = vec![schema.foreign_keys[i].clone()];
-            self.with_view(|v| {
-                let mut ov = OverlayView::new(v);
-                ov.apply_batch(wb);
-                check_references(
-                    &ov,
-                    effects,
-                    &single,
-                    rows.iter().map(|(_, r)| r),
-                    &self.interrupt,
-                )
-            })?;
+            if force_scan_on_ddl() {
+                let rows = self.table_rows(schema)?;
+                let mut single = schema.clone();
+                single.foreign_keys = vec![schema.foreign_keys[i].clone()];
+                self.with_view(|v| {
+                    let mut ov = OverlayView::new(v);
+                    ov.apply_batch(wb);
+                    check_references(
+                        &ov,
+                        effects,
+                        &single,
+                        rows.iter().map(|(_, r)| r),
+                        &self.interrupt,
+                    )
+                })?;
+            } else {
+                let fk = schema.foreign_keys[i].clone();
+                self.validate_foreign_keys(wb, effects, schema, std::slice::from_ref(&fk), None)?;
+            }
             schema.foreign_keys[i].validated = true;
             return Ok(());
         }
