@@ -11,9 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: main-dda, sha: dda66868a6cdd28fcacff57953e5de7d4b7e7d3d, with: "" }
-          - { name: skipidx, sha: 3e44d4fc2fc68860942ccb0eeaef3cbdbc69ca07, with: "" }
-          - { name: search, sha: 7dc5d19cc2fcd780d2c603b4f982be0198631031, with: "" }
+          - { name: main-286, sha: 286b10dfd0acd82b680376154242d124f7f3f0ca, with: "" }
+          - { name: late5, sha: f331f1e4b73c99f124b4bc0863cf4e064d72695b, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
