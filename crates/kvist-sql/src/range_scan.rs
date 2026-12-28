@@ -9,24 +9,11 @@ use crate::key_lookup::{
     FEW_LOOKUPS, FEW_PENDING_WRITES, Work, has_one_key, has_one_key_per_value, lookup_keys, work_of,
 };
 use crate::planner::{
-    BoundExpr, Planning, ScanPlan, build_range_bounds, collect_predicates, has_sorted_column_keys,
+    BoundExpr, KeyValue, Planning, Predicates, ScanPlan, build_range_bounds, has_sorted_column_keys,
 };
 
 /// So many rows of an index range are kept in memory, instead of a scan that is sent while it runs.
 const MAX_ROWS_INSTEAD_OF_SCAN: u64 = 1 << 16;
-
-type Conditions<'a> = Vec<(&'a str, &'a Expr)>;
-type Ranges<'a> = Vec<(&'a str, BinaryOp, &'a Expr)>;
-
-fn conditions<'a>(
-    schema: &TableSchema,
-    alias: Option<&str>,
-    filter: &'a Expr,
-) -> (Conditions<'a>, Ranges<'a>) {
-    let (mut eq, mut ranges) = (Vec::new(), Vec::new());
-    collect_predicates(filter, schema, alias, &mut eq, &mut ranges, &mut Vec::new());
-    (eq, ranges)
-}
 
 /// The range of a key whose first columns have one value each, and whose next one has bounds.
 /// `None` if there are no such bounds.
@@ -34,30 +21,31 @@ fn key_range(
     planning: &Planning<'_>,
     schema: &TableSchema,
     (index, columns): (Option<&IndexSchema>, &[usize]),
-    (equal, ranges): (&Conditions<'_>, &Ranges<'_>),
+    found: &Predicates<'_>,
 ) -> Option<ScanPlan> {
     let mut eq = Vec::new();
     for &c in columns {
         let column = &schema.columns[c];
-        let value = (equal.iter())
-            .find(|(name, _)| name.eq_ignore_ascii_case(&column.name))
-            .map(|(_, value)| *value)
+        let value = found.key_value(&column.name).filter(|value| match value {
             // Zero and NaN have several keys.
-            .filter(|value| {
+            KeyValue::Equal(value) => {
                 has_one_key_per_value(&column.data_type)
                     && has_one_key(value, &column.data_type, planning.env)
-            });
+            }
+            KeyValue::Null => true,
+        });
         let Some(value) = value else {
             break;
         };
-        eq.push((column.name.clone(), value.clone()));
+        eq.push((column.name.clone(), value));
     }
     let next = *columns.get(eq.len())?;
     let column = &schema.columns[next];
-    if !has_sorted_column_keys(column) {
-        return None;
-    }
-    let (low, high) = build_range_bounds(&column.name, ranges)?;
+    let ranges = match has_sorted_column_keys(column) {
+        true => &found.range[..],
+        false => &[],
+    };
+    let (low, high) = build_range_bounds(&column.name, ranges, &found.not_null)?;
     Some(ScanPlan::IndexRangeScan {
         table: schema.name.clone(),
         index: index.map(|i| (i.name.clone(), i.id, next)),
@@ -73,7 +61,7 @@ fn key_range(
 fn whole_index(
     schema: &TableSchema,
     index: &IndexSchema,
-    equal: &Conditions<'_>,
+    equal: &[(&str, &Expr)],
 ) -> Option<ScanPlan> {
     let first = *index.columns.first()?;
     let name = &schema.columns[first].name;
@@ -118,13 +106,8 @@ pub(crate) fn plan_primary_key_range(
     if !schema.has_pk_row_key() {
         return None;
     }
-    let (equal, ranges) = conditions(schema, alias, filter);
-    key_range(
-        planning,
-        schema,
-        (None, &schema.primary_key),
-        (&equal, &ranges),
-    )
+    let found = Predicates::of(filter, schema, alias);
+    key_range(planning, schema, (None, &schema.primary_key), &found)
 }
 
 struct Candidate {
@@ -183,7 +166,10 @@ fn reads_no_others(schema: &TableSchema, range: &ScanPlan, plan: &ScanPlan) -> b
         Some((_, _, column)) => *column,
         None => schema.primary_key[eq.len()],
     };
-    let has_value = |c: usize| (eq.iter()).any(|(name, _)| schema.col_index(name) == Some(c));
+    let has_value = |c: usize| {
+        let mut equal = eq.iter().filter(|(_, v)| matches!(v, KeyValue::Equal(_)));
+        equal.any(|(name, _)| schema.col_index(name) == Some(c))
+    };
     // Only a partial index knows which rows it leaves out.
     let id = index.as_ref().map(|(_, id, _)| *id);
     let own = match plan {
@@ -247,16 +233,19 @@ pub(crate) fn cheapest_scan(
         return Ok(plan);
     }
 
-    let (equal, ranges) = conditions(schema, alias, filter);
+    let found = Predicates::of(filter, schema, alias);
+    let (equal, ranges) = (&found.eq, &found.range);
     let is_key = |name: &str| {
         let first = schema.primary_key.first();
         first.is_some_and(|&c| name.eq_ignore_ascii_case(&schema.columns[c].name))
     };
     let is_partial = |i: &IndexSchema| i.where_clause.is_some();
     let has_partial = schema.indexes.iter().any(is_partial);
+    let has_null_tests = !found.null.is_empty() || !found.not_null.is_empty();
     if own_index == Some(None)
         && !has_partial
         && equal.is_empty()
+        && !has_null_tests
         && ranges.iter().all(|(name, ..)| is_key(name))
     {
         // No index finds fewer rows.
@@ -277,10 +266,10 @@ pub(crate) fn cheapest_scan(
         return Ok(plan);
     }
     let mut others = Vec::new();
-    if !ranges.is_empty() || has_partial {
+    if !ranges.is_empty() || !found.not_null.is_empty() || has_partial {
         for (index, columns) in lookup_keys(schema, alias, Some(filter), planning.env) {
-            let range = key_range(planning, schema, (index, columns), (&equal, &ranges));
-            others.extend(range.or_else(|| whole_index(schema, index?, &equal)));
+            let range = key_range(planning, schema, (index, columns), &found);
+            others.extend(range.or_else(|| whole_index(schema, index?, equal)));
         }
     }
     let equal_columns = |plan: &ScanPlan| match plan {
@@ -513,10 +502,10 @@ mod tests {
                 panic!("{sql}");
             };
             let filter = select.where_clause.unwrap();
-            let (equal, ranges) = conditions(&table, None, &filter);
+            let conditions = Predicates::of(&filter, &table, None);
             let found =
                 lookup_keys(&table, None, Some(&filter), planning.env).any(|(index, columns)| {
-                    key_range(&planning, &table, (index, columns), (&equal, &ranges)).is_some()
+                    key_range(&planning, &table, (index, columns), &conditions).is_some()
                 });
             assert_eq!(found, has_range, "{column}");
         }

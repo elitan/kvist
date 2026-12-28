@@ -12,7 +12,7 @@ use super::ordered::alternatives;
 use super::*;
 use crate::eval::eval_binary;
 use crate::key_lookup::is_in_lookup_key;
-use crate::planner::collect_predicates;
+use crate::planner::Predicates;
 
 /// Finding a row through an index costs about as much as this many rows of a scan with a compiled
 /// condition on one core.
@@ -397,12 +397,7 @@ fn narrowest_last(
     target: Target<'_>,
     env: &RowEnv<'_>,
 ) -> Option<Expr> {
-    let bounds = |e| {
-        let mut bounds = Vec::new();
-        let (eq, gin) = (&mut Vec::new(), &mut Vec::new());
-        collect_predicates(e, target.table, target.alias, eq, &mut bounds, gin);
-        bounds
-    };
+    let bounds = |e| Predicates::of(e, target.table, target.alias).range;
     let all: Vec<_> = conjuncts.iter().map(bounds).collect();
     let mut is_wider = vec![false; conjuncts.len()];
     for (i, known) in all.iter().enumerate().filter(|(i, _)| is_known[*i]) {

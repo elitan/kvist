@@ -21,7 +21,7 @@ pub(crate) const FLOAT: u8 = 0x03;
 /// Arrays, rows, and all types without a tag of their own.
 const OTHER: u8 = 0x09;
 pub(crate) const NUMERIC: u8 = 0x0A;
-const NULL: u8 = 0xFF;
+pub(crate) const NULL: u8 = 0xFF;
 
 type KeyRange = (Vec<u8>, Vec<u8>);
 type Entry = (Vec<u8>, Vec<u8>);

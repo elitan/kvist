@@ -47,8 +47,9 @@ use crate::old_keys::{
 };
 use crate::parser::{VARIADIC_ARG, argument_value, base_name, call, parse_sql};
 use crate::planner::{
-    BoundExpr, ExplainTables, Planning, ScanPlan, extract_col_for_scan, format_explain_query,
-    gives_text_vector, is_const_or_param, plan_table_scan, same_index_expr,
+    BoundExpr, ExplainTables, KeyValue, Planning, ScanPlan, extract_col_for_scan,
+    format_explain_query, gives_text_vector, is_const_or_param, known_columns, plan_table_scan,
+    same_index_expr,
 };
 use crate::plpgsql::{Budget, TriggerEvent};
 use crate::range_scan::plan_primary_key_range;
@@ -10736,7 +10737,12 @@ fn run_table_scan(
             let Some(prefix) = equal_prefix(schema, index, &eq, &env)? else {
                 return Ok(Vec::new());
             };
-            let mut odd = match first_tag(&start_key, &end_key, prefix.len()) {
+            let mut odd = match first_tag(
+                schema,
+                (index, eq.len()),
+                (&start_key, &end_key),
+                prefix.len(),
+            ) {
                 Some((before, tag)) => odd_entries(view, before, tag)?,
                 None => Vec::new(),
             };
@@ -10747,9 +10753,10 @@ fn run_table_scan(
             if let Some((_, id, _)) = index {
                 let idx = schema.indexes.iter().find(|i| i.id == *id);
                 let idx = idx.expect("planned index exists");
-                let has_bounds =
-                    !matches!((&low, &high), (BoundExpr::Unbounded, BoundExpr::Unbounded));
-                let may_repeat = idx.may_repeat_rows(schema, eq.len() + usize::from(has_bounds));
+                let may_repeat = idx.may_repeat_rows(
+                    schema,
+                    known_columns((&low, &high), schema, &idx.columns, eq.len()),
+                );
                 let columns = idx.key_len();
                 if in_table_order {
                     // This also reads each page of the table once.
@@ -11154,7 +11161,7 @@ fn key_start(index: Option<&(String, u32, usize)>) -> usize {
 fn equal_prefix(
     schema: &TableSchema,
     index: Option<&(String, u32, usize)>,
-    eq: &[(String, Expr)],
+    eq: &[(String, KeyValue)],
     env: &RowEnv<'_>,
 ) -> SqlResult<Option<Vec<u8>>> {
     let mut prefix = match index {
@@ -11164,11 +11171,17 @@ fn equal_prefix(
     for (name, value) in eq {
         let column = (schema.col_index(name))
             .ok_or_else(|| SqlError::internal("a planned column is missing"))?;
-        let (v, exact) = key_bound(eval_expr(value, env)?, &schema.columns[column].data_type)?;
-        if v.is_null() || !exact {
-            return Ok(None);
-        }
-        encode_sort_key(&[v], &mut prefix);
+        let value = match value {
+            KeyValue::Null => Value::Null,
+            KeyValue::Equal(value) => {
+                let data_type = &schema.columns[column].data_type;
+                match key_bound(eval_expr(value, env)?, data_type)? {
+                    (Value::Null, _) | (_, false) => return Ok(None),
+                    (value, true) => value,
+                }
+            }
+        };
+        encode_sort_key(&[value], &mut prefix);
     }
     Ok(Some(prefix))
 }
@@ -11177,7 +11190,7 @@ fn equal_prefix(
 pub(crate) fn index_range(
     schema: &TableSchema,
     index: Option<&(String, u32, usize)>,
-    eq: &[(String, Expr)],
+    eq: &[(String, KeyValue)],
     low: &BoundExpr,
     high: &BoundExpr,
     env: &RowEnv<'_>,
@@ -11186,10 +11199,7 @@ pub(crate) fn index_range(
     let Some(prefix) = equal_prefix(schema, index, eq, env)? else {
         return nothing(row_prefix(schema.id));
     };
-    let column = match index {
-        None => schema.primary_key[eq.len()],
-        Some((_, _, column)) => *column,
-    };
+    let column = bounded_column(schema, index, eq.len());
     let dt = &schema.columns[column].data_type;
     let mut start = prefix.clone();
     if let (BoundExpr::Unbounded, BoundExpr::Unbounded) = (low, high) {
@@ -11240,20 +11250,40 @@ pub(crate) fn index_range(
     }
 }
 
+/// The column that the bounds of an `IndexRangeScan` are for, which is after `equal` others.
+fn bounded_column(
+    schema: &TableSchema,
+    index: Option<&(String, u32, usize)>,
+    equal: usize,
+) -> usize {
+    match index {
+        None => schema.primary_key[equal],
+        Some((_, _, column)) => *column,
+    }
+}
+
 /// What comes before the first value in the keys of a range, which are `prefix` bytes, and the tag of
 /// that value.
 fn first_tag<'a>(
-    start: &'a Option<Vec<u8>>,
-    end: &'a Option<Vec<u8>>,
+    schema: &TableSchema,
+    (index, equal): (Option<&(String, u32, usize)>, usize),
+    (start, end): (&'a Option<Vec<u8>>, &'a Option<Vec<u8>>),
     prefix: usize,
 ) -> Option<(&'a [u8], u8)> {
-    // At least one of the two is the key of a value, so it has a tag.
+    // At least one of the two is the key of a value, or ends before NULL, so it has a tag.
     let key = [start, end].into_iter().flatten().max_by_key(|k| k.len())?;
-    Some((&key[..prefix], *key.get(prefix)?))
+    let tag = match *key.get(prefix)? {
+        crate::old_keys::NULL => {
+            let column = bounded_column(schema, index, equal);
+            ordered::tag_with_odd_keys(&schema.columns[column].data_type)?
+        }
+        tag => tag,
+    };
+    Some((&key[..prefix], tag))
 }
 
 /// The index, and the values of its first columns.
-type KeyColumns<'a> = (Option<&'a (String, u32, usize)>, &'a [(String, Expr)]);
+type KeyColumns<'a> = (Option<&'a (String, u32, usize)>, &'a [(String, KeyValue)]);
 
 /// Can rows of a range have keys of older versions, which are elsewhere?
 fn has_odd_entries(
@@ -11266,7 +11296,7 @@ fn has_odd_entries(
     let Some(prefix) = equal_prefix(schema, index, eq, env)? else {
         return Ok(false);
     };
-    if let Some((before, tag)) = first_tag(start, end, prefix.len())
+    if let Some((before, tag)) = first_tag(schema, (index, eq.len()), (start, end), prefix.len())
         && has_odd_keys(view, before, tag)?
     {
         return Ok(true);

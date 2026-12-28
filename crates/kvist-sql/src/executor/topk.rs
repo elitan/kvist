@@ -446,7 +446,12 @@ impl Session {
                 let index = index.as_ref();
                 if let Some((_, id, _)) = index {
                     match p.table.indexes.iter().find(|i| i.id == *id) {
-                        Some(i) if !i.may_repeat_rows(p.table, eq.len() + 1) => {
+                        Some(i)
+                            if !i.may_repeat_rows(
+                                p.table,
+                                known_columns((low, high), p.table, &i.columns, eq.len()),
+                            ) =>
+                        {
                             index_width = Some(i.key_len());
                         }
                         _ => return Ok(None),

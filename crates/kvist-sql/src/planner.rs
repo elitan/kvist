@@ -19,6 +19,7 @@ use crate::ast::{
 };
 use crate::builtins::is_builtin;
 use crate::catalog::{IndexSchema, KvView, TableSchema, format_expr_sql};
+use crate::compiled::split_and_conjuncts;
 use crate::error::SqlResult;
 use crate::eval::{RowEnv, eval_expr};
 use crate::executor::{
@@ -42,15 +43,24 @@ pub enum BoundExpr {
     Unbounded,
     Inclusive(Expr),
     Exclusive(Expr),
+    /// Any value. The keys of NULLs come after those.
+    NotNull,
     /// All of these hold. Which one leaves the fewest keys is known once they are computed.
     All(Vec<BoundExpr>),
+}
+
+/// What a key column has to be.
+#[derive(Debug, Clone)]
+pub enum KeyValue {
+    Equal(Expr),
+    Null,
 }
 
 impl BoundExpr {
     /// What to compare with, and whether equal values are allowed.
     pub(crate) fn parts(&self) -> Vec<(&Expr, bool)> {
         match self {
-            Self::Unbounded => Vec::new(),
+            Self::Unbounded | Self::NotNull => Vec::new(),
             Self::Inclusive(e) => vec![(e, true)],
             Self::Exclusive(e) => vec![(e, false)],
             Self::All(bounds) => bounds.iter().flat_map(Self::parts).collect(),
@@ -69,9 +79,26 @@ impl BoundExpr {
     }
 }
 
+/// How many columns of `key` can be searched for keys of older versions, if `bounds` are for the one
+/// after `equal` others. The floats in arrays are not easy to find.
+pub(crate) fn known_columns(
+    bounds: (&BoundExpr, &BoundExpr),
+    table: &TableSchema,
+    key: &[usize],
+    equal: usize,
+) -> usize {
+    let is_array = |c: &usize| matches!(table.columns[*c].data_type, DataType::Array(_));
+    let is_known = match bounds {
+        (BoundExpr::Unbounded, BoundExpr::Unbounded) => false,
+        (_, BoundExpr::NotNull) => !key.get(equal).is_some_and(is_array),
+        _ => true,
+    };
+    equal + usize::from(is_known)
+}
+
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 // One per scan, so its size does not matter.
-#[allow(clippy::large_enum_variant)]
 pub enum ScanPlan {
     PkLookup {
         table: String,
@@ -89,7 +116,7 @@ pub enum ScanPlan {
         /// `None` = Primary Key B+Tree, `Some((index_name, index_id, col_idx))` = Secondary B-Tree.
         index: Option<(String, u32, usize)>,
         /// Values of the first key columns. The bounds are for the column after those.
-        eq: Vec<(String, Expr)>,
+        eq: Vec<(String, KeyValue)>,
         low: BoundExpr,
         high: BoundExpr,
         /// Sort the rows by their keys, as the scan that this replaces would.
@@ -263,7 +290,12 @@ pub fn plan_table_scan(
 ) -> SqlResult<ScanPlan> {
     let is_useless = match where_clause {
         // What changes with each row may do more than give a result.
-        Some(w) => is_never_true(w, planning.env) || limit_hint == Some(0) && !contains_volatile(w),
+        Some(w) => {
+            is_never_true(w, planning.env)
+                || limit_hint == Some(0) && !contains_volatile(w)
+                // A live query has to run again when the column can have NULLs.
+                || wants_missing_nulls(w, schema, alias) && !planning.view.tracks_reads()
+        }
         None => limit_hint == Some(0),
     };
     if is_useless {
@@ -323,7 +355,7 @@ fn primary_key_range(
     if !schema.has_pk_row_key() || !has_sorted_column_keys(pk) {
         return None;
     }
-    let (low, high) = build_range_bounds(&pk.name, range_preds)?;
+    let (low, high) = build_range_bounds(&pk.name, range_preds, &[])?;
     Some(ScanPlan::IndexRangeScan {
         table: schema.name.clone(),
         index: None,
@@ -371,19 +403,17 @@ fn plan_by_rules(
     order_by: &[OrderByExpr],
     limit_hint: Option<usize>,
 ) -> ScanPlan {
-    let mut eq_preds: Vec<(&str, &Expr)> = Vec::new();
-    let mut range_preds: Vec<(&str, BinaryOp, &Expr)> = Vec::new();
-    let mut gin_preds: Vec<(&str, &Expr)> = Vec::new();
+    let mut found = Predicates::default();
     if let Some(w) = where_clause {
-        collect_predicates(
-            w,
-            schema,
-            alias,
-            &mut eq_preds,
-            &mut range_preds,
-            &mut gin_preds,
-        );
+        found.add(w, schema, alias);
     }
+    // Whether an index finds few NULLs or few values is not known here.
+    let Predicates {
+        eq: mut eq_preds,
+        range: mut range_preds,
+        gin: gin_preds,
+        ..
+    } = found;
     // All values that round to the same float are equal to it. They are next to each other.
     eq_preds.retain(|&(column, constant)| {
         let column_type = schema
@@ -553,7 +583,7 @@ fn plan_by_rules(
             && has_sorted_column_keys(&schema.columns[cidx])
         {
             let idx_col = &schema.columns[cidx].name;
-            if let Some((low, high)) = build_range_bounds(idx_col, &range_preds) {
+            if let Some((low, high)) = build_range_bounds(idx_col, &range_preds, &[]) {
                 return ScanPlan::IndexRangeScan {
                     table: schema.name.clone(),
                     index: Some((idx.name.clone(), idx.id, cidx)),
@@ -600,6 +630,7 @@ fn plan_by_rules(
 pub(crate) fn build_range_bounds(
     col: &str,
     range_preds: &[(&str, BinaryOp, &Expr)],
+    not_null: &[&str],
 ) -> Option<(BoundExpr, BoundExpr)> {
     let mut low = BoundExpr::Unbounded;
     let mut high = BoundExpr::Unbounded;
@@ -617,90 +648,161 @@ pub(crate) fn build_range_bounds(
             _ => {}
         }
     }
+    if !found && not_null.iter().any(|c| c.eq_ignore_ascii_case(col)) {
+        (found, high) = (true, BoundExpr::NotNull);
+    }
     if found { Some((low, high)) } else { None }
 }
 
-pub(crate) fn collect_predicates<'a>(
+/// What a condition tells about the columns of a table: everything that has to hold for a row.
+#[derive(Default)]
+pub(crate) struct Predicates<'a> {
+    /// `=` with a constant.
+    pub eq: Vec<(&'a str, &'a Expr)>,
+    /// Comparisons with a constant on the right.
+    pub range: Vec<(&'a str, BinaryOp, &'a Expr)>,
+    /// `@>` with a constant.
+    pub gin: Vec<(&'a str, &'a Expr)>,
+    /// `IS NULL`
+    pub null: Vec<&'a str>,
+    /// `IS NOT NULL`
+    pub not_null: Vec<&'a str>,
+}
+
+impl<'a> Predicates<'a> {
+    pub fn of(expr: &'a Expr, schema: &TableSchema, alias: Option<&str>) -> Self {
+        let mut found = Self::default();
+        found.add(expr, schema, alias);
+        found
+    }
+
+    pub fn add(&mut self, expr: &'a Expr, schema: &TableSchema, alias: Option<&str>) {
+        match expr {
+            Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } => {
+                self.add(left, schema, alias);
+                self.add(right, schema, alias);
+            }
+            Expr::Binary {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            } => {
+                if let Some(c) = extract_col_for_scan(left, schema, alias)
+                    && is_const_or_param(right)
+                {
+                    self.eq.push((c, right));
+                } else if let Some(c) = extract_col_for_scan(right, schema, alias)
+                    && is_const_or_param(left)
+                {
+                    self.eq.push((c, left));
+                }
+            }
+            Expr::Binary {
+                left,
+                op: op @ (BinaryOp::Gt | BinaryOp::Gte | BinaryOp::Lt | BinaryOp::Lte),
+                right,
+            } => {
+                if let Some(c) = extract_col_for_scan(left, schema, alias)
+                    && is_const_or_param(right)
+                {
+                    self.range.push((c, *op, right));
+                } else if let Some(c) = extract_col_for_scan(right, schema, alias)
+                    && is_const_or_param(left)
+                {
+                    let flipped = match op {
+                        BinaryOp::Gt => BinaryOp::Lt,
+                        BinaryOp::Gte => BinaryOp::Lte,
+                        BinaryOp::Lt => BinaryOp::Gt,
+                        BinaryOp::Lte => BinaryOp::Gte,
+                        _ => *op,
+                    };
+                    self.range.push((c, flipped, left));
+                }
+            }
+            Expr::Binary {
+                left,
+                op: BinaryOp::JsonContains,
+                right,
+            } => {
+                if let Some(c) = extract_col_for_scan(left, schema, alias)
+                    && is_const_or_param(right)
+                {
+                    self.gin.push((c, right));
+                }
+            }
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } => {
+                if let Some(c) = extract_col_for_scan(expr, schema, alias)
+                    && is_const_or_param(low)
+                    && is_const_or_param(high)
+                {
+                    self.range.push((c, BinaryOp::Gte, low));
+                    self.range.push((c, BinaryOp::Lte, high));
+                }
+            }
+            Expr::IsNull { expr, negated } => {
+                if let Some(c) = null_tested_column(expr, schema, alias)
+                    && may_be_null(schema, c)
+                {
+                    let tests = match negated {
+                        true => &mut self.not_null,
+                        false => &mut self.null,
+                    };
+                    tests.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What `column` has to be, if that is one value or NULL.
+    pub fn key_value(&self, column: &str) -> Option<KeyValue> {
+        let is_this = |name: &str| name.eq_ignore_ascii_case(column);
+        let equal = self.eq.iter().find(|(name, _)| is_this(name));
+        match equal {
+            Some((_, value)) => Some(KeyValue::Equal((*value).clone())),
+            None => (self.null.iter().any(|name| is_this(name))).then_some(KeyValue::Null),
+        }
+    }
+}
+
+/// The column in `column IS NULL`, if its key tells the answer. A row value is NULL if all of its
+/// fields are, which has another key.
+pub(crate) fn null_tested_column<'a>(
     expr: &'a Expr,
     schema: &TableSchema,
     alias: Option<&str>,
-    eq_out: &mut Vec<(&'a str, &'a Expr)>,
-    range_out: &mut Vec<(&'a str, BinaryOp, &'a Expr)>,
-    gin_out: &mut Vec<(&'a str, &'a Expr)>,
-) {
-    match expr {
-        Expr::Binary {
-            left,
-            op: BinaryOp::And,
-            right,
-        } => {
-            collect_predicates(left, schema, alias, eq_out, range_out, gin_out);
-            collect_predicates(right, schema, alias, eq_out, range_out, gin_out);
-        }
-        Expr::Binary {
-            left,
-            op: BinaryOp::Eq,
-            right,
-        } => {
-            if let Some(c) = extract_col_for_scan(left, schema, alias)
-                && is_const_or_param(right)
-            {
-                eq_out.push((c, right));
-            } else if let Some(c) = extract_col_for_scan(right, schema, alias)
-                && is_const_or_param(left)
-            {
-                eq_out.push((c, left));
-            }
-        }
-        Expr::Binary {
-            left,
-            op: op @ (BinaryOp::Gt | BinaryOp::Gte | BinaryOp::Lt | BinaryOp::Lte),
-            right,
-        } => {
-            if let Some(c) = extract_col_for_scan(left, schema, alias)
-                && is_const_or_param(right)
-            {
-                range_out.push((c, *op, right));
-            } else if let Some(c) = extract_col_for_scan(right, schema, alias)
-                && is_const_or_param(left)
-            {
-                let flipped = match op {
-                    BinaryOp::Gt => BinaryOp::Lt,
-                    BinaryOp::Gte => BinaryOp::Lte,
-                    BinaryOp::Lt => BinaryOp::Gt,
-                    BinaryOp::Lte => BinaryOp::Gte,
-                    _ => *op,
-                };
-                range_out.push((c, flipped, left));
-            }
-        }
-        Expr::Binary {
-            left,
-            op: BinaryOp::JsonContains,
-            right,
-        } => {
-            if let Some(c) = extract_col_for_scan(left, schema, alias)
-                && is_const_or_param(right)
-            {
-                gin_out.push((c, right));
-            }
-        }
-        Expr::Between {
+) -> Option<&'a str> {
+    let column = extract_col_for_scan(expr, schema, alias)?;
+    let data_type = &schema.columns[schema.col_index(column)?].data_type;
+    (!matches!(data_type, DataType::Composite(_))).then_some(column)
+}
+
+fn may_be_null(schema: &TableSchema, column: &str) -> bool {
+    (schema.col_index(column))
+        .is_some_and(|c| schema.columns[c].nullable && !schema.primary_key.contains(&c))
+}
+
+/// Does `condition` ask for NULLs in a column that cannot have any?
+fn wants_missing_nulls(condition: &Expr, schema: &TableSchema, alias: Option<&str>) -> bool {
+    let mut conjuncts = Vec::new();
+    split_and_conjuncts(condition, &mut conjuncts);
+    let mut before = conjuncts.into_iter().take_while(|e| !contains_volatile(e));
+    before.any(|e| match e {
+        Expr::IsNull {
             expr,
-            low,
-            high,
             negated: false,
-        } => {
-            if let Some(c) = extract_col_for_scan(expr, schema, alias)
-                && is_const_or_param(low)
-                && is_const_or_param(high)
-            {
-                range_out.push((c, BinaryOp::Gte, low));
-                range_out.push((c, BinaryOp::Lte, high));
-            }
-        }
-        _ => {}
-    }
+        } => null_tested_column(expr, schema, alias).is_some_and(|c| !may_be_null(schema, c)),
+        _ => false,
+    })
 }
 
 /// Extract a column name only if `expr` unambiguously refers to this table scan.

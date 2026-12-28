@@ -19,7 +19,9 @@ use crate::eval::{RowEnv, any_all_items, eval_expr};
 use crate::executor::{EncodedRange, index_range, key_bound};
 use crate::interrupt::Interrupt;
 use crate::partial_index::lists_all;
-use crate::planner::{Planning, ScanPlan, extract_col_for_scan, is_const_or_param};
+use crate::planner::{
+    KeyValue, Planning, ScanPlan, extract_col_for_scan, is_const_or_param, null_tested_column,
+};
 use crate::types::{DataType, Value, encode_sort_key};
 
 /// Finding a row by its key costs about as much as reading this many rows of a scan.
@@ -196,7 +198,8 @@ pub fn find_key_lookup(
             i.id == *index_id && i.expressions.is_empty() && i.columns.first() == Some(&column)
         }),
         ScanPlan::IndexRangeScan { eq, .. } => {
-            (eq.iter()).any(|(name, _)| schema.col_index(name) == Some(column))
+            let mut equal = eq.iter().filter(|(_, v)| matches!(v, KeyValue::Equal(_)));
+            equal.any(|(name, _)| schema.col_index(name) == Some(column))
         }
         _ => false,
     };
@@ -726,7 +729,7 @@ pub fn is_const_list(expr: &Expr) -> bool {
 }
 
 /// The column that `expr` allows only some constants for: `c = 1`, `c IN (1, 2)`, `c = ANY($1)`,
-/// and `OR` between such conditions.
+/// `c IS NULL`, and `OR` between such conditions.
 fn compared_column<'a>(
     expr: &'a Expr,
     schema: &TableSchema,
@@ -765,11 +768,16 @@ fn compared_column<'a>(
             );
             a.eq_ignore_ascii_case(b).then_some(a)
         }
+        Expr::IsNull {
+            expr,
+            negated: false,
+        } => null_tested_column(expr, schema, alias),
         _ => None,
     }
 }
 
-/// The constants of a condition accepted by [`compared_column`] on a column of type `dt`.
+/// The constants of a condition accepted by [`compared_column`] on a column of type `dt`. NULL if it
+/// asks for that: nothing equals NULL.
 fn constants(
     condition: &Expr,
     dt: &DataType,
@@ -777,11 +785,16 @@ fn constants(
     out: &mut Vec<Value>,
 ) -> SqlResult<()> {
     let env = planning.env;
+    let mut add = |value: Value| {
+        if !value.is_null() {
+            out.push(value);
+        }
+    };
     match condition {
         Expr::InList { list, .. } => {
             for item in list {
                 planning.interrupt.tick()?;
-                out.push(eval_expr(item, env)?);
+                add(eval_expr(item, env)?);
             }
         }
         Expr::AnyAll { right, .. } => {
@@ -791,7 +804,8 @@ fn constants(
                 DataType::Float4 => DataType::Float8,
                 dt => dt.clone(),
             };
-            out.extend(any_all_items(eval_expr(right, env)?, item)?.unwrap_or_default());
+            let items = any_all_items(eval_expr(right, env)?, item)?;
+            items.unwrap_or_default().into_iter().for_each(add);
         }
         Expr::Binary {
             left,
@@ -807,8 +821,9 @@ fn constants(
             } else {
                 left
             };
-            out.push(eval_expr(constant, env)?);
+            add(eval_expr(constant, env)?);
         }
+        Expr::IsNull { .. } => out.push(Value::Null),
         _ => return Err(SqlError::internal("not a comparison with constants")),
     }
     Ok(())
@@ -829,10 +844,13 @@ fn encoded_values(
         return Ok(None);
     }
     let mut keys = BTreeSet::new();
-    // `= NULL` is never true.
-    for v in values.into_iter().filter(|v| !v.is_null()) {
+    for v in values {
         planning.interrupt.tick()?;
-        match equal_value(v, dt) {
+        let found = match v {
+            Value::Null => Equal::One(v),
+            v => equal_value(v, dt),
+        };
+        match found {
             Equal::Unknown => return Ok(None),
             Equal::None => {}
             Equal::One(v) => {

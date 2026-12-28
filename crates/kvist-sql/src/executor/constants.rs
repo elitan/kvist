@@ -99,6 +99,9 @@ impl Session {
         if has_optional_part(&condition, false) {
             keep_needed(condition.to_mut(), &value);
         }
+        if has_wordy_null_test(&condition) {
+            shorten_null_tests(condition.to_mut(), &value, &column);
+        }
         let mut found = false;
         let mut look = |e: &Expr, _: &Expr, _| found |= is_foldable(e) || is_default(e);
         for_each_operand(&condition, &mut look);
@@ -130,6 +133,86 @@ impl Session {
             return before;
         }
         condition
+    }
+}
+
+const DISTINCT: &str = "__kvist_distinct_from";
+const NOT_DISTINCT: &str = "__kvist_not_distinct_from";
+
+/// Is there anything for [`shorten_null_tests`]?
+fn has_wordy_null_test(e: &Expr) -> bool {
+    match e {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And | BinaryOp::Or,
+            right,
+        } => has_wordy_null_test(left) || has_wordy_null_test(right),
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => matches!(**expr, Expr::IsNull { .. }),
+        Expr::Function { name, .. } => name == DISTINCT || name == NOT_DISTINCT,
+        _ => false,
+    }
+}
+
+/// Write `NOT (a IS NULL)` and `a IS DISTINCT FROM NULL` as `a IS NOT NULL`, and
+/// `a IS NOT DISTINCT FROM $1` as `a = $1`, or as `a IS NULL` if `$1` is NULL.
+fn shorten_null_tests(
+    e: &mut Expr,
+    value: &dyn Fn(&Expr) -> Option<Value>,
+    column: &dyn Fn(&Expr) -> Option<DataType>,
+) {
+    match e {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And | BinaryOp::Or,
+            right,
+        } => {
+            shorten_null_tests(left, value, column);
+            shorten_null_tests(right, value, column);
+        }
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => {
+            // A row value can be neither NULL nor NOT NULL.
+            if let Expr::IsNull { expr, negated } = &mut **expr
+                && column(expr).is_some_and(|t| !matches!(t, DataType::Composite(_)))
+            {
+                *e = Expr::IsNull {
+                    negated: !*negated,
+                    expr: Box::new(take(expr)),
+                };
+            }
+        }
+        Expr::Function { name, args, .. } if name == DISTINCT || name == NOT_DISTINCT => {
+            let [a, b] = &mut args[..] else {
+                return;
+            };
+            let (tested, other) = match is_const_or_param(b) {
+                true => (a, b),
+                false => (b, a),
+            };
+            let has_test = column(tested).is_some_and(|t| !matches!(t, DataType::Composite(_)));
+            let Some(value) = value(other).filter(|_| has_test && is_const_or_param(other)) else {
+                return;
+            };
+            let negated = name == DISTINCT;
+            *e = match value {
+                Value::Null => Expr::IsNull {
+                    expr: Box::new(take(tested)),
+                    negated,
+                },
+                _ if negated => return,
+                _ => Expr::Binary {
+                    left: Box::new(take(tested)),
+                    op: BinaryOp::Eq,
+                    right: Box::new(take(other)),
+                },
+            };
+        }
+        _ => {}
     }
 }
 

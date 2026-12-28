@@ -769,6 +769,47 @@ fn rows_without_the_last_columns_have_nulls_there() {
     }
 }
 
+/// All versions wrote an entry for each row to their indexes, also if it has no value.
+#[test]
+fn indexes_of_old_versions_find_rows_without_a_value() {
+    let mut checked = 0;
+    for (_dir, db) in [old_database(), v0_1_0_database()] {
+        let view = db.store().read_branch("main").unwrap();
+        for (_, raw) in view.scan_prefix(TABLES).unwrap() {
+            let table: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            let id = |of: &serde_json::Value| of["id"].as_u64().unwrap() as u32;
+            let schema = table["schema"].as_str().unwrap_or("public");
+            let from = format!("{schema}.{}", table["name"]);
+            for index in table["indexes"].as_array().unwrap() {
+                if index["method"] != "BTree" || !index["where_clause"].is_null() {
+                    continue;
+                }
+                let entries = view.scan_prefix(&index_prefix(id(&table), id(index)));
+                let rows = on(&db, "main", &format!("SELECT count(*) FROM {from}"));
+                assert_eq!(entries.unwrap().len().to_string(), rows, "{index}");
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 15, "{checked}");
+    let (_dir, db) = v0_1_0_database();
+    let plan = on(
+        &db,
+        "main",
+        "EXPLAIN SELECT * FROM unique_nulls WHERE grp IS NULL",
+    );
+    assert!(plan.contains("KeyLookup"), "{plan}");
+    let find = |condition| {
+        on(
+            &db,
+            "main",
+            &format!("SELECT * FROM unique_nulls WHERE {condition}"),
+        )
+    };
+    assert_ne!(find("grp IS NULL"), "");
+    assert_eq!(find("grp IS NULL"), find("(grp IS NULL) = true"));
+}
+
 /// A later version stored real numbers in tables of the first one. A new type for the column makes
 /// all keys the same.
 #[test]
