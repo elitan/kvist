@@ -869,6 +869,48 @@ impl LimitArg {
     }
 }
 
+/// Projection mask stored inline for tables up to 64 columns and on the heap for wider tables.
+enum ProjMask {
+    Inline([bool; 64]),
+    Heap(Vec<bool>),
+}
+
+impl ProjMask {
+    fn new(proj_cols: &[usize], max_col: usize) -> Self {
+        if max_col <= 64 {
+            let mut m = [false; 64];
+            for &ci in proj_cols {
+                m[ci] = true;
+            }
+            Self::Inline(m)
+        } else {
+            let mut m = vec![false; max_col];
+            for &ci in proj_cols {
+                m[ci] = true;
+            }
+            Self::Heap(m)
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self, max_col: usize) -> &[bool] {
+        match self {
+            Self::Inline(m) => &m[..max_col],
+            Self::Heap(m) => m,
+        }
+    }
+}
+
+/// Projected columns for `PkSelectPlan`, avoiding heap allocations for single-column lookups.
+enum PkProj {
+    Single(usize),
+    Many {
+        cols: Vec<usize>,
+        mask: ProjMask,
+        max_col: usize,
+    },
+}
+
 /// `SELECT columns FROM [schema.]t WHERE pk = $1 [AND 1=1] [LIMIT ..] [OFFSET ..]`
 struct PkSelectPlan {
     scope: PlanScope,
@@ -877,11 +919,9 @@ struct PkSelectPlan {
     pk: IntArg,
     limit: LimitArg,
     offset: LimitArg,
-    proj_cols: Vec<usize>,
-    /// Precomputed projection mask up to `max_col` (works for tables wider than 64 columns).
-    mask: Vec<bool>,
-    max_col: usize,
-    col_infos: Vec<ColumnInfo>,
+    proj: PkProj,
+    /// `None` borrows `portal.ps.cols` (zero-copy `Parse`); `Some` is used when compiled without `described`.
+    col_infos: Option<Vec<ColumnInfo>>,
 }
 
 /// `UPDATE t SET col = $1 WHERE pk = $2`, or `SET col = col +/- $1`
@@ -935,8 +975,8 @@ impl FastPlan {
         match stmt {
             Statement::Query(q) => {
                 let mut plan = compile_pk_select(session, q, described)?;
-                if described.is_none() {
-                    session.name_types(stmt, &[], &mut plan.col_infos);
+                if let Some(cols) = plan.col_infos.as_mut() {
+                    session.name_types(stmt, &[], cols);
                 }
                 Some(Self::PkSelect(plan))
             }
@@ -1004,32 +1044,41 @@ impl PkSelectPlan {
             return Ok(Some(Affected::returned(0)));
         }
         let key = encode_row_key_i64_stack(self.table_id, pk);
+        let col_infos = self.col_infos.as_deref().unwrap_or(&portal.ps.cols);
         let _zone_guard = session.use_time_zone();
-        let found = if let [col] = self.proj_cols[..] {
-            let Some(row) =
-                session.fast_read(&key, ver, |raw| self.decoder.decode_single(raw, col))?
-            else {
-                return Ok(None);
-            };
-            row.map(|val| {
-                val.and_then(|val| {
-                    let info = &self.col_infos[0];
-                    let fmt = *portal.result_formats.first().unwrap_or(&0);
-                    match info.own_oid {
-                        None => write_single_col_data_row(out, &val, &info.data_type, fmt),
-                        Some(_) => write_data_row(out, &[val], &self.col_infos, &[fmt]),
-                    }
+        let found = match &self.proj {
+            PkProj::Single(col) => {
+                let col = *col;
+                let Some(row) =
+                    session.fast_read(&key, ver, |raw| self.decoder.decode_single(raw, col))?
+                else {
+                    return Ok(None);
+                };
+                row.map(|val| {
+                    val.and_then(|val| {
+                        let info = &col_infos[0];
+                        let fmt = *portal.result_formats.first().unwrap_or(&0);
+                        match info.own_oid {
+                            None => write_single_col_data_row(out, &val, &info.data_type, fmt),
+                            Some(_) => write_data_row(out, &[val], col_infos, &[fmt]),
+                        }
+                    })
                 })
-            })
-        } else {
-            let Some(row) = session.fast_read(&key, ver, |raw| self.decode(raw))? else {
-                return Ok(None);
-            };
-            row.map(|row| {
-                row.and_then(|row| {
-                    write_data_row(out, &row, &self.col_infos, &portal.result_formats)
+            }
+            PkProj::Many {
+                cols,
+                mask,
+                max_col,
+            } => {
+                let Some(row) = session
+                    .fast_read(&key, ver, |raw| self.decode_many(raw, cols, mask, *max_col))?
+                else {
+                    return Ok(None);
+                };
+                row.map(|row| {
+                    row.and_then(|row| write_data_row(out, &row, col_infos, &portal.result_formats))
                 })
-            })
+            }
         };
         let (tag, rows) = match found {
             Some(Ok(())) => ("SELECT 1", 1),
@@ -1043,11 +1092,17 @@ impl PkSelectPlan {
         Ok(Some(Affected::returned(rows)))
     }
 
-    fn decode(&self, raw: &[u8]) -> SqlResult<Vec<Value>> {
-        let mut buf = vec![Value::Null; self.max_col];
+    fn decode_many(
+        &self,
+        raw: &[u8],
+        proj_cols: &[usize],
+        mask: &ProjMask,
+        max_col: usize,
+    ) -> SqlResult<Vec<Value>> {
+        let mut buf = vec![Value::Null; max_col];
         self.decoder
-            .decode_into_mask(raw, &self.mask, self.max_col, &mut buf)?;
-        Ok(self.proj_cols.iter().map(|&ci| buf[ci].clone()).collect())
+            .decode_into_mask(raw, mask.as_slice(max_col), max_col, &mut buf)?;
+        Ok(proj_cols.iter().map(|&ci| buf[ci].clone()).collect())
     }
 }
 
@@ -1909,20 +1964,45 @@ fn compile_pk_select(
         sel.where_clause.as_ref().and_then(single_conjunct),
     )?;
 
-    let mut proj_cols = Vec::with_capacity(sel.projection.len());
-    let mut col_infos = Vec::with_capacity(sel.projection.len());
+    let mut first_col: Option<usize> = None;
+    let mut proj_cols: Vec<usize> = Vec::new();
+    let mut col_infos = if described.is_some() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(sel.projection.len())
+    };
+    let mut proj_len = 0usize;
     let mut project = |ci: usize, name: Option<&String>| -> Option<()> {
         let col = &schema.columns[ci];
         // Composite values need `RowDecoder` to attach their `RowType`.
         if col.data_type.composite().is_some() {
             return None;
         }
-        proj_cols.push(ci);
-        col_infos.push(ColumnInfo {
-            name: name.unwrap_or(&col.name).clone(),
-            data_type: col.data_type.clone(),
-            own_oid: None,
-        });
+        let out_name = name.unwrap_or(&col.name);
+        if let Some(cols) = described {
+            let d = cols.get(proj_len)?;
+            if d.name != *out_name || d.data_type != col.data_type {
+                return None;
+            }
+        } else {
+            col_infos.push(ColumnInfo {
+                name: out_name.clone(),
+                data_type: col.data_type.clone(),
+                own_oid: None,
+            });
+        }
+        match first_col {
+            None => first_col = Some(ci),
+            Some(first) => {
+                if proj_cols.is_empty() {
+                    let cap = described.map_or(sel.projection.len().max(2), <[ColumnInfo]>::len);
+                    proj_cols.reserve(cap);
+                    proj_cols.push(first);
+                }
+                proj_cols.push(ci);
+            }
+        }
+        proj_len += 1;
         Some(())
     };
     for item in &sel.projection {
@@ -1950,17 +2030,25 @@ fn compile_pk_select(
             _ => return None,
         }
     }
-    if let Some(cols) = described {
-        if !same_columns(&col_infos, cols) {
+    let owned_col_infos = if let Some(cols) = described {
+        if proj_len != cols.len() {
             return None;
         }
-        col_infos = cols.to_vec();
-    }
-    let max_col = proj_cols.iter().copied().max().map_or(0, |m| m + 1);
-    let mut mask = vec![false; max_col];
-    for &ci in &proj_cols {
-        mask[ci] = true;
-    }
+        None
+    } else {
+        Some(col_infos)
+    };
+    let proj = if proj_len == 1 {
+        PkProj::Single(first_col?)
+    } else {
+        let max_col = proj_cols.iter().copied().max().map_or(0, |m| m + 1);
+        let mask = ProjMask::new(&proj_cols, max_col);
+        PkProj::Many {
+            cols: proj_cols,
+            mask,
+            max_col,
+        }
+    };
     Some(PkSelectPlan {
         scope,
         table_id: schema.id,
@@ -1968,10 +2056,8 @@ fn compile_pk_select(
         pk,
         limit,
         offset,
-        proj_cols,
-        mask,
-        max_col,
-        col_infos,
+        proj,
+        col_infos: owned_col_infos,
     })
 }
 
@@ -4391,7 +4477,7 @@ mod tests {
         else {
             panic!("expected FastPlan::PkSelect when described matches");
         };
-        assert_eq!(plan.col_infos[1].own_oid, Some(1043));
+        assert!(plan.col_infos.is_none());
     }
 
     #[test]
