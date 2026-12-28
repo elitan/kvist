@@ -135,8 +135,9 @@ impl Totals {
         Ok((0, 0))
     }
 
-    /// Add group `from` of `other`, which comes later in the table.
-    fn merge(&mut self, group: usize, other: &mut Self, from: usize) -> SqlResult<()> {
+    /// Add group `from` of `other`, which comes later in the table. Returns how much memory both had
+    /// allocated that is free now.
+    fn merge(&mut self, group: usize, other: &mut Self, from: usize) -> SqlResult<usize> {
         match (self, other) {
             (Self::Rows(all), Self::Rows(other)) => all[group] += other[from],
             (Self::Ints(all), Self::Ints(other)) => {
@@ -145,11 +146,13 @@ impl Totals {
             }
             (Self::Any(all), Self::Any(other)) => {
                 let other = std::mem::replace(&mut other[from], AggState::CountStar(0));
+                let before = held_by(&all[group])? + held_by(&other)?;
                 all[group].merge(other)?;
+                return Ok(before.saturating_sub(held_by(&all[group])?));
             }
             _ => return Err(SqlError::internal("these are not the same aggregates")),
         }
-        Ok(())
+        Ok(0)
     }
 
     /// The state of `call` for a group.
@@ -370,9 +373,12 @@ impl Groups {
                 }
                 (Index::Keys(all), Index::Keys(_)) => {
                     let key = keys[from].take().unwrap_or(HashableValue::Null);
+                    let size = key_size(&key);
                     match all.entry(key) {
                         Entry::Occupied(group) => {
-                            first.for_each(drop);
+                            // This part has them as well.
+                            self.allocated -=
+                                size + first.filter_map(|v| allocated(&v)).sum::<usize>();
                             Some(*group.get())
                         }
                         Entry::Vacant(new) => {
@@ -389,7 +395,7 @@ impl Groups {
                 None => self.add_group(aggregates),
             };
             for (totals, other) in self.totals.iter_mut().zip(&mut other.totals) {
-                totals.merge(group, other, from)?;
+                self.allocated -= totals.merge(group, other, from)?;
             }
         }
         Ok(())
@@ -464,7 +470,7 @@ impl Session {
         if self.needs_ctid.get()
             || self.is_tracking_reads()
             || !self.outer().is_empty()
-            || !may_stream_join(sel)
+            || !may_stream_join(&sel.from, &sel.joins)
             || !sel.is_plain_group_by()
             || has_grouping_funcs(sel)
             || self.finds_one_row(sel)?
@@ -565,6 +571,19 @@ impl Session {
             (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
         if is_serializable && !self.reads_all_rows(&plan, params)? {
             return Ok(None);
+        }
+        // With a `LEFT JOIN`, the plan does not know that `ON` alone may leave a few rows of a table.
+        let on = plan.left_of_on();
+        for (t, table) in plan.tables.iter().enumerate() {
+            let of_table = on.iter().filter(|(of, _)| *of == t);
+            let Some(condition) = of_table.map(|(_, c)| c.clone()).fold(None, and) else {
+                continue;
+            };
+            match self.few_rows(table, Some(condition), params)? {
+                Some((ScanPlan::SeqScan { .. }, _)) => {}
+                Some(_) if !is_serializable => {}
+                _ => return Ok(None),
+            }
         }
 
         let resolved = self.resolve_select(sel, names, types, ctes)?;
@@ -667,8 +686,8 @@ impl Session {
         if !driving.conditions.is_empty() && !self.keeps_many(&driving, (names, types), params)? {
             return Ok(None);
         }
-        for t in plan.filtered_first() {
-            if self.finds_few(t, table.rows, params)? {
+        for (t, rows) in plan.filtered_first() {
+            if self.finds_few(t, rows, params)? {
                 return Ok(None);
             }
         }
@@ -716,8 +735,11 @@ impl Session {
             }
         };
         let what = (&by, &aggregates[..]);
-        let Some(mut groups) = self.fold_groups(driving, &steps, what, &scratch, &env, &held)?
-        else {
+        let groups = match steps.have_no_match() {
+            true => Some(Groups::new(&by, &aggregates)),
+            false => self.fold_groups(driving, &steps, what, &scratch, &env, &held)?,
+        };
+        let Some(mut groups) = groups else {
             return Ok(None);
         };
         // Without `GROUP BY`, there is one group even if there are no rows.
@@ -757,8 +779,8 @@ impl Session {
         Ok(kept >= read / ROWS_PER_RESULT && found_in >= parts.len().min(2))
     }
 
-    /// Does the filter of a joined table leave so few rows that the usual way looks up those of the
-    /// largest one, which has `rows`?
+    /// Does the filter of a joined table leave so few rows that the usual way looks up those of another
+    /// one, which has `rows`?
     fn finds_few(&self, table: &JoinTable<'_>, rows: u64, params: &[Value]) -> SqlResult<bool> {
         // To read all of it does not take long, and then it is known.
         if table.rows < LEAST_ROWS_TO_LOOK as u64 {
@@ -799,9 +821,17 @@ impl Session {
             types,
             ..RowEnv::empty(params, &self.branch)
         };
+        let interrupt = &*self.interrupt;
         self.sample(table, range, used, |kept, row| {
-            // One that fails may have no match.
-            *kept += usize::from(all_hold(conditions, row, &env).unwrap_or(true));
+            *kept += usize::from(match all_hold(conditions, row, &env) {
+                Ok(is_kept) => is_kept,
+                Err(e @ (SqlError::ColumnNotRead { .. } | SqlError::Store(_))) => return Err(e),
+                // Maybe there is no match for it.
+                Err(_) => {
+                    interrupt.check()?;
+                    true
+                }
+            });
             Ok(())
         })
     }
@@ -1086,11 +1116,13 @@ impl Session {
         let (mut groups, mut counted) = (first.groups, first.counted);
         for part in parts {
             groups.merge(part.groups, aggregates, interrupt)?;
-            let size = groups.size().max(counted);
-            if !held.add(size - counted) {
+            // Only what is left of both parts counts.
+            counted += part.counted;
+            let size = groups.size();
+            if size > counted && !held.add(size - counted) {
                 return Ok(None);
             }
-            held.free(part.counted);
+            held.free(counted.saturating_sub(size));
             counted = size;
         }
         Ok(Some(groups))

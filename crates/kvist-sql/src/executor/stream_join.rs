@@ -50,6 +50,13 @@ pub(super) struct Step {
     filter: Vec<Check>,
 }
 
+impl Steps {
+    /// Is it known without reading the large table that nothing matches?
+    pub(super) fn have_no_match(&self) -> bool {
+        (self.steps.iter()).any(|s| !s.keeps_all && s.rows.len() == 0)
+    }
+}
+
 /// Where a step is, for the row that was read last.
 #[derive(Clone, Copy)]
 struct Place {
@@ -329,16 +336,41 @@ impl JoinPlan<'_> {
         (self.steps.iter().flat_map(|s| &s.keys)).any(|&(l, r, _)| has_key(l) || has_key(r))
     }
 
-    /// The tables with a filter by whose rows those of the large one could be looked up.
-    pub(super) fn filtered_first(&self) -> impl Iterator<Item = &JoinTable<'_>> {
-        let large = &self.tables[self.driving];
-        let is_key = |&(l, _, _): &(usize, usize, JoinKeys)| {
-            large.columns.contains(&l) && is_in_lookup_key(&large.table, l - large.columns.start)
-        };
-        (self.steps.iter())
-            .filter(move |s| s.keys.iter().any(is_key))
-            .map(|s| &self.tables[s.table])
-            .filter(|t| !t.keeps_all && !t.own.is_empty())
+    /// The tables with a filter by whose rows those of a table before them could be looked up, and how
+    /// many rows that one has.
+    pub(super) fn filtered_first(&self) -> impl Iterator<Item = (&JoinTable<'_>, u64)> {
+        (self.steps.iter()).filter_map(|s| {
+            let table = &self.tables[s.table];
+            let has_filter = !table.keeps_all && !table.own.is_empty();
+            let rows = s.keys.iter().filter_map(|&(l, _, _)| self.rows_by_key(l));
+            has_filter.then(|| rows.max()).flatten().map(|r| (table, r))
+        })
+    }
+
+    /// How many rows the table of a column has, if they can be looked up by it.
+    fn rows_by_key(&self, column: usize) -> Option<u64> {
+        let t = self.tables.iter().find(|t| t.columns.contains(&column))?;
+        is_in_lookup_key(&t.table, column - t.columns.start).then_some(t.rows)
+    }
+
+    /// The conditions of `ON` that decide alone which rows of a table are needed, if they are not among
+    /// its own because of a `LEFT JOIN`.
+    pub(super) fn left_of_on(&self) -> Vec<(usize, Expr)> {
+        let mut found = Vec::new();
+        for step in &self.steps {
+            for (_, c) in &step.on {
+                let mut used = vec![false; self.names.len()];
+                stream::mark_columns(c, &self.names, &mut used);
+                let uses = |t: &usize| used[self.tables[*t].columns.clone()].contains(&true);
+                let mut of = (0..self.tables.len()).filter(uses);
+                if let (Some(t), None) = (of.next(), of.next())
+                    && (t == step.table || !self.tables[step.table].keeps_all)
+                {
+                    found.push((t, c.clone()));
+                }
+            }
+        }
+        found
     }
 
     /// The columns of tables before a step that always have the same value as one of its own.
@@ -355,16 +387,6 @@ impl JoinPlan<'_> {
                 .map(|&(l, r, _)| (l, r))
                 .collect(),
         }
-    }
-
-    /// Would the usual way start with a table that has few rows left, and look up those of the next one?
-    fn may_start_with(&self, step: &PlannedStep) -> bool {
-        let is_key = |&(l, _, _): &(usize, usize, JoinKeys)| {
-            (self.tables.iter())
-                .find(|t| t.columns.contains(&l))
-                .is_some_and(|t| is_in_lookup_key(&t.table, l - t.columns.start))
-        };
-        !self.is_grouped || step.keys.iter().any(is_key)
     }
 
     /// All conditions that are left.
@@ -816,11 +838,24 @@ impl Session {
             let (table, keys) = (&plan.tables[step.table], &step.keys);
             #[cfg(test)]
             tests::HASHED.with_borrow_mut(|names| names.push(table.table.name.clone()));
-            let how = (plan.is_grouped, plan.may_start_with(step));
-            let rows = self.hash_table(table, wanted, keys, params, held, (how, &failed))?;
+            let how = (plan.is_grouped, &failed);
+            let rows = self.hash_table(table, wanted, keys, params, held, how)?;
             let Some(rows) = rows else {
                 return Ok(None);
             };
+            // By a few keys, the usual way looks up the rows of a table in between.
+            let is_few = |rows_of: u64| {
+                let found = rows.first.len() as u64;
+                found < table.rows / ROWS_PER_RESULT as u64 && found <= max_lookup_cost(rows_of)
+            };
+            let mut others = keys.iter().filter(|(l, _, _)| !driving.columns.contains(l));
+            if plan.is_grouped
+                && !table.keeps_all
+                && !table.own.is_empty()
+                && others.any(|&(l, _, _)| plan.rows_by_key(l).is_some_and(is_few))
+            {
+                return Ok(None);
+            }
             // By a few keys, the rows of the large table are looked up.
             for &(l, r, _) in keys {
                 let Some(at) = l.checked_sub(driving.columns.start) else {
@@ -1061,7 +1096,7 @@ impl Session {
     }
 
     /// Put the `wanted` columns of a table in memory, by its keys. `None` if that takes too much, or if
-    /// few rows meet its conditions and `few_is_enough`.
+    /// few rows meet its conditions and they are not for groups.
     fn hash_table(
         &self,
         table: &JoinTable<'_>,
@@ -1069,7 +1104,7 @@ impl Session {
         keys: &[(usize, usize, JoinKeys)],
         params: &[Value],
         held: &Held,
-        ((is_grouped, few_is_enough), failed): ((bool, bool), &AtomicBool),
+        (is_grouped, failed): (bool, &AtomicBool),
     ) -> SqlResult<Option<HashedRows>> {
         const INDEXED: usize = size_of::<(HashableValue, u32)>() + 1 + size_of::<u32>();
         let width = wanted.len();
@@ -1156,7 +1191,7 @@ impl Session {
                 }
             }
             if part.read == FIRST_ROWS
-                && few_is_enough
+                && !is_grouped
                 && !conditions.is_empty()
                 && part.values.len() / width < FIRST_ROWS / ROWS_PER_RESULT
             {
@@ -1207,7 +1242,7 @@ impl Session {
         };
         let count = parts.iter().map(|p| p.values.len()).sum::<usize>() / width;
         let read: usize = parts.iter().map(|p| p.read).sum();
-        let is_few = few_is_enough && !conditions.is_empty() && count < read / ROWS_PER_RESULT;
+        let is_few = !is_grouped && !conditions.is_empty() && count < read / ROWS_PER_RESULT;
         let bytes = parts.iter().map(|p| p.bytes).sum::<usize>();
         // The table for the keys has at least 1/8 more places than keys, and a power of two.
         let places = (count + count / 7 + 1).next_power_of_two();

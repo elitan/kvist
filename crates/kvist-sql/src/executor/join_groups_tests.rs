@@ -283,6 +283,23 @@ fn only_some_queries_are_grouped_here() {
                 "SELECT mid.t, count(*) FROM big JOIN mid {on} GROUP BY 1 ORDER BY 2 DESC LIMIT 3"
             ),
         ),
+        // After a comma, a join is a group of its own, see `open_groups`.
+        (
+            true,
+            "SELECT mid.t, count(*) FROM big, mid JOIN small ON small.id = mid.small_id WHERE mid.k = big.mid_k GROUP BY 1".into(),
+        ),
+        (
+            true,
+            "SELECT mid.t, count(*) FROM big, mid LEFT JOIN small ON small.id = mid.small_id WHERE small.n = big.n GROUP BY 1".into(),
+        ),
+        (
+            true,
+            "SELECT mid.t, count(small.id) FROM big, mid LEFT JOIN small ON small.id = mid.small_id WHERE mid.k = big.mid_k GROUP BY 1".into(),
+        ),
+        (
+            false,
+            "SELECT mid.t, count(small.id) FROM big, mid FULL JOIN small ON small.id = mid.small_id WHERE mid.k = big.mid_k GROUP BY 1".into(),
+        ),
         // The primary key stands for the other columns.
         (
             true,
@@ -512,6 +529,104 @@ fn a_serializable_transaction_reads_no_more_than_before() {
     assert_eq!((count, ranges), (0, reads("SERIALIZABLE", sql, true).1));
 }
 
+/// With a `LEFT JOIN`, a condition on one table stays in `ON`. The usual way looks up its rows by it.
+#[test]
+fn a_condition_of_on_that_finds_one_row() {
+    let mut a = with_tables();
+    let mut b = Session::new(a.store().clone(), "main");
+    for (table, from) in [
+        (
+            "small",
+            "big LEFT JOIN small ON big.n = small.n AND small.id = 5",
+        ),
+        (
+            "mid",
+            "big JOIN mid ON big.mid_k = mid.k AND mid.id = 5 LEFT JOIN small ON small.n = big.n",
+        ),
+        (
+            "small",
+            "big LEFT JOIN small ON big.n = small.n AND small.id < 5",
+        ),
+    ] {
+        let sql = format!("SELECT count(*), count(small.id) FROM {from}");
+        for s in [&mut a, &mut b] {
+            s.execute_sql("BEGIN ISOLATION LEVEL SERIALIZABLE; SAVEPOINT here")
+                .unwrap();
+            assert!(!compare(s, &sql).0, "{sql}");
+        }
+        // Both add a row that the other one has not looked for.
+        for (s, id) in [(&mut a, 10001), (&mut b, 10002)] {
+            s.execute_sql(&format!("INSERT INTO {table} (id) VALUES ({id}); COMMIT"))
+                .unwrap();
+        }
+        a.execute_sql(&format!("DELETE FROM {table} WHERE id > 10000"))
+            .unwrap();
+    }
+    // Here, all of the table has to be read.
+    let sql = "SELECT count(*), count(small.id) FROM big LEFT JOIN small ON big.n = small.n AND small.name <> 's5'";
+    assert!(compare(&mut a, sql).0);
+}
+
+/// Each part has all groups. After they are put together, only one of them counts.
+#[test]
+fn groups_that_several_parts_have_count_once() {
+    let names = [(None, "t".to_string()), (None, "n".to_string())];
+    let column = |name: &str| Expr::Identifier(name.into());
+    let max = Expr::Function {
+        name: "max".into(),
+        args: vec![column("t")],
+        distinct: false,
+        over: None,
+        filter: None,
+        order_by: Vec::new(),
+        function_id: None,
+    };
+    let env = RowEnv::empty(&[], "main");
+    let of = (&names[..], &[DataType::Text, DataType::Int4][..]);
+    let aggregates = [aggregate_of(&max, of, &[], &env).unwrap()];
+    let by = GroupBy::Values {
+        exprs: vec![row_expr(&column("t"), &names, &[]).unwrap()],
+        kept: vec![0],
+    };
+    let part = || {
+        let mut groups = Groups::new(&by, &aggregates);
+        for i in 0..500 {
+            let row = [
+                Value::Text(format!("{i} {}", "wide ".repeat(50)).into()),
+                Value::Int64(i),
+            ];
+            let matches = Matches::default();
+            let group = groups.find(&by, &aggregates, &matches, &row, &env).unwrap();
+            groups.add(group, &aggregates, &row, &env).unwrap();
+        }
+        groups
+    };
+    let (mut all, one) = (part(), part());
+    for _ in 0..7 {
+        all.merge(part(), &aggregates, &Interrupt::default())
+            .unwrap();
+    }
+    assert_eq!((all.len, all.size()), (500, one.size()));
+    assert!(one.size() > 500 * 3 * 250);
+}
+
+/// Its condition is in no `ON`, and there may be another one to join by.
+#[test]
+fn a_natural_join_keeps_its_condition() {
+    let mut s = with_tables();
+    s.execute_sql(
+        "CREATE TABLE many (id INT PRIMARY KEY, k INT, x INT);
+         INSERT INTO many SELECT i, i % 50, i % 40 FROM generate_series(1, 60000) i;
+         CREATE TABLE few (k INT, y INT); INSERT INTO few SELECT i, i FROM generate_series(1, 30) i",
+    )
+    .unwrap();
+    let from = "FROM many NATURAL JOIN few WHERE many.x = few.y";
+    let count = "(SELECT count(*) FROM many WHERE k = x AND k BETWEEN 1 AND 30)";
+    let want = run(&mut s, &format!("SELECT {count}")).0;
+    let (is_grouped, found) = compare(&mut s, &format!("SELECT count(*) {from}"));
+    assert_eq!((is_grouped, found), (false, want));
+}
+
 /// Then the usual way looks up the few rows that match, see `filtered_first`.
 #[test]
 fn a_filter_that_only_some_parts_of_the_table_meet() {
@@ -603,9 +718,9 @@ fn a_filter_on_another_table() {
     s.execute_sql(
         "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, city TEXT);
          INSERT INTO users SELECT i, CASE WHEN i % 1000 = 5 THEN 'Anna ' ELSE 'Person ' END || i, 'c' || i % 9
-         FROM generate_series(1, 10000) i;
+         FROM generate_series(1, 20000) i;
          CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, other_id INT);
-         INSERT INTO orders SELECT i, 1 + i % 10000, 1 + i % 10000 FROM generate_series(1, 50000) i;
+         INSERT INTO orders SELECT i, 1 + i % 20000, 1 + i % 20000 FROM generate_series(1, 50000) i;
          CREATE INDEX ON orders (user_id)",
     )
     .unwrap();
@@ -616,6 +731,11 @@ fn a_filter_on_another_table() {
         // Without an index, all of the large table has to be read.
         (true, "other_id", "u.name ILIKE 'anna%'"),
         (true, "other_id", "u.name < 'B'"),
+        // These are too many to look up their rows, with an index or without.
+        (true, "user_id", "u.id % 20 = 3"),
+        (true, "other_id", "u.id % 20 = 3"),
+        // Without any user, there is nothing to read.
+        (true, "other_id", "u.name ILIKE 'nobody%'"),
     ] {
         let sql = format!(
             "SELECT u.city, count(*) FROM orders o JOIN users u ON u.id = o.{column}
@@ -623,7 +743,16 @@ fn a_filter_on_another_table() {
         );
         let (found, rows) = compare(&mut s, &sql);
         assert_eq!(found, is_grouped, "{sql}");
-        assert!(!rows.unwrap().is_empty(), "{sql}");
+        let has_rows = !condition.contains("nobody");
+        assert_eq!(!rows.unwrap().is_empty(), has_rows, "{sql}");
+        if !has_rows {
+            let [none, all] = ["nobody", "p"].map(|name| {
+                subquery::FOLDED.take();
+                run(&mut s, &sql.replace("nobody", name)).0.unwrap();
+                subquery::FOLDED.take()
+            });
+            assert!(none < all / 2, "read about {none} rows of {all}");
+        }
     }
 }
 
