@@ -68,12 +68,53 @@ impl TierError {
     }
 }
 
+/// Result of a conditional compare-and-swap object write (`If-None-Match` / `If-Match`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CasPutOutcome {
+    /// The conditional write succeeded and stored the object with the returned `ETag`.
+    Written { etag: String },
+    /// The precondition failed (HTTP `412 Precondition Failed` or `409 Conflict`).
+    PreconditionFailed,
+}
+
 /// Minimal object storage backend trait (S3, Cloudflare R2, Tigris, MinIO, or local filesystem).
 /// Implementations need not retry: that happens here, see `with_retries`.
 pub trait ObjectStore: Send + Sync {
     fn put_object(&self, key: &str, bytes: &[u8]) -> TierResult<()>;
     fn get_object(&self, key: &str) -> TierResult<Vec<u8>>;
     fn exists(&self, key: &str) -> TierResult<bool>;
+
+    /// Fetch an object together with its `ETag` version token, or `Ok(None)` if absent (`404`).
+    fn get_object_with_etag(&self, _key: &str) -> TierResult<Option<(Vec<u8>, String)>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "object store does not support ETag reads",
+        )
+        .into())
+    }
+
+    /// Atomically create an object only if it does not yet exist (`If-None-Match: *`).
+    fn put_object_if_none_match(&self, _key: &str, _data: &[u8]) -> TierResult<CasPutOutcome> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "object store does not support conditional If-None-Match writes",
+        )
+        .into())
+    }
+
+    /// Atomically overwrite an object only if its current `ETag` matches `expected_etag` (`If-Match`).
+    fn put_object_if_match(
+        &self,
+        _key: &str,
+        _data: &[u8],
+        _expected_etag: &str,
+    ) -> TierResult<CasPutOutcome> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "object store does not support conditional If-Match writes",
+        )
+        .into())
+    }
 
     /// How many objects [`Self::put_objects`] should get at once.
     fn batch_size(&self) -> usize {
@@ -217,6 +258,49 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     outer.finalize().into()
 }
 
+fn canonicalize_sigv4_header_value(value: &str) -> String {
+    let trimmed = value.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut in_quotes = false;
+    let mut prev_space = false;
+    for ch in trimmed.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            prev_space = false;
+            out.push(ch);
+        } else if !in_quotes && (ch == ' ' || ch == '\t') {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            prev_space = false;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn validate_header_value<'a>(name: &str, value: &'a str) -> TierResult<&'a str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid {name} header value"),
+        )
+        .into());
+    }
+    Ok(trimmed)
+}
+
+fn is_s3_no_such_bucket(body: &[u8]) -> bool {
+    String::from_utf8_lossy(body).contains("NoSuchBucket")
+}
+
+fn is_s3_no_such_key(body: &[u8]) -> bool {
+    String::from_utf8_lossy(body).contains("NoSuchKey")
+}
+
 /// Compute AWS Signature Version 4 `Authorization`, `x-amz-date`, and `x-amz-content-sha256` headers.
 pub fn sign_s3_sigv4(
     cfg: &S3Config,
@@ -225,14 +309,66 @@ pub fn sign_s3_sigv4(
     payload: &[u8],
     amz_date: &str,
 ) -> (String, String) {
+    sign_s3_sigv4_with_headers(cfg, method, canonical_uri, payload, amz_date, &[])
+}
+
+/// Compute AWS Signature Version 4 `Authorization` and `x-amz-content-sha256` headers, including
+/// any optional extra canonical headers (sorted alphabetically by lowercase header name, e.g.
+/// `If-Match`, `If-None-Match`).
+///
+/// `amz_date` must be an ASCII ISO-8601 basic timestamp (`YYYYMMDDTHHMMSSZ`).
+pub fn sign_s3_sigv4_with_headers(
+    cfg: &S3Config,
+    method: &str,
+    canonical_uri: &str,
+    payload: &[u8],
+    amz_date: &str,
+    extra_headers: &[(&str, &str)],
+) -> (String, String) {
+    let amz_date = amz_date.trim();
+    assert!(
+        amz_date.is_ascii() && amz_date.len() >= 8,
+        "amz_date must be an ASCII YYYYMMDDTHHMMSSZ timestamp"
+    );
     let date_stamp = &amz_date[..8];
     let payload_hash = sha256_hex(payload);
 
-    let canonical_headers = format!(
-        "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
-        cfg.endpoint_host, payload_hash, amz_date
+    let mut canonical_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    canonical_map.insert(
+        "host".to_string(),
+        vec![canonicalize_sigv4_header_value(&cfg.endpoint_host)],
     );
-    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+    canonical_map.insert(
+        "x-amz-content-sha256".to_string(),
+        vec![payload_hash.clone()],
+    );
+    canonical_map.insert("x-amz-date".to_string(), vec![amz_date.to_string()]);
+    for &(name, value) in extra_headers {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.is_empty()
+            || matches!(
+                lower.as_str(),
+                "host" | "x-amz-content-sha256" | "x-amz-date"
+            )
+        {
+            continue;
+        }
+        canonical_map
+            .entry(lower)
+            .or_default()
+            .push(canonicalize_sigv4_header_value(value));
+    }
+
+    let mut canonical_headers = String::new();
+    let mut signed_header_names = Vec::with_capacity(canonical_map.len());
+    for (name, values) in &canonical_map {
+        canonical_headers.push_str(name);
+        canonical_headers.push(':');
+        canonical_headers.push_str(&values.join(","));
+        canonical_headers.push('\n');
+        signed_header_names.push(name.as_str());
+    }
+    let signed_headers = signed_header_names.join(";");
     let canonical_request = format!(
         "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
     );
@@ -284,26 +420,74 @@ impl S3HttpObjectStore {
         uri
     }
 
-    fn execute(&self, method: &str, key: &str, body: &[u8]) -> TierResult<(u16, Vec<u8>)> {
+    fn execute_with_headers(
+        &self,
+        method: &str,
+        key: &str,
+        body: &[u8],
+        extra_headers: &[(&str, &str)],
+    ) -> TierResult<crate::http::Response> {
         let uri = self.canonical_uri(key);
         let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-        let (auth, payload_hash) = sign_s3_sigv4(&self.cfg, method, &uri, body, &amz_date);
+        let mut normalized_extra = Vec::with_capacity(extra_headers.len());
+        for &(name, value) in extra_headers {
+            let trimmed_name = name.trim();
+            let lower = trimmed_name.to_ascii_lowercase();
+            if trimmed_name.is_empty()
+                || trimmed_name
+                    .bytes()
+                    .any(|b| b == b':' || b.is_ascii_whitespace() || b.is_ascii_control())
+                || matches!(
+                    lower.as_str(),
+                    "host"
+                        | "content-length"
+                        | "connection"
+                        | "authorization"
+                        | "x-amz-date"
+                        | "x-amz-content-sha256"
+                )
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid or reserved HTTP header name '{trimmed_name}'"),
+                )
+                .into());
+            }
+            let validated_value = validate_header_value(trimmed_name, value)?;
+            normalized_extra.push((
+                trimmed_name,
+                canonicalize_sigv4_header_value(validated_value),
+            ));
+        }
+        let extra_refs: Vec<(&str, &str)> = normalized_extra
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        let (auth, payload_hash) =
+            sign_s3_sigv4_with_headers(&self.cfg, method, &uri, body, &amz_date, &extra_refs);
 
-        let (status, body) = crate::http::send(&crate::http::Request {
+        let mut headers = Vec::with_capacity(3 + extra_refs.len());
+        headers.push(("x-amz-content-sha256", payload_hash.as_str()));
+        headers.push(("x-amz-date", amz_date.as_str()));
+        headers.extend(extra_refs);
+        headers.push(("Authorization", auth.as_str()));
+
+        let resp = crate::http::send_response(&crate::http::Request {
             authority: &self.cfg.endpoint_host,
             tls: self.cfg.use_tls,
             method,
             target: &uri,
-            headers: &[
-                ("x-amz-content-sha256", &payload_hash),
-                ("x-amz-date", &amz_date),
-                ("Authorization", &auth),
-            ],
+            headers: &headers,
             body,
             timeout: self.cfg.timeout,
             max_response: u64::MAX - 1,
         })?;
-        Ok((status, body))
+        Ok(resp)
+    }
+
+    fn execute(&self, method: &str, key: &str, body: &[u8]) -> TierResult<(u16, Vec<u8>)> {
+        let resp = self.execute_with_headers(method, key, body, &[])?;
+        Ok((resp.status, resp.body))
     }
 }
 
@@ -343,23 +527,271 @@ impl ObjectStore for S3HttpObjectStore {
             }),
         }
     }
+
+    fn get_object_with_etag(&self, key: &str) -> TierResult<Option<(Vec<u8>, String)>> {
+        with_retries(|| {
+            let resp = self.execute_with_headers("GET", key, &[], &[])?;
+            match resp.status {
+                200..300 => {
+                    let etag = resp.etag.ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "S3 GET response missing ETag header",
+                        )
+                    })?;
+                    Ok(Some((resp.body, etag)))
+                }
+                // Treat missing key as None, but surface 404 NoSuchBucket as an error.
+                404 if !is_s3_no_such_bucket(&resp.body) => Ok(None),
+                status => Err(TierError::Http {
+                    status,
+                    body: String::from_utf8_lossy(&resp.body).into_owned(),
+                }),
+            }
+        })
+    }
+
+    fn put_object_if_none_match(&self, key: &str, data: &[u8]) -> TierResult<CasPutOutcome> {
+        with_retries(|| {
+            let resp = self.execute_with_headers("PUT", key, data, &[("If-None-Match", "*")])?;
+            match resp.status {
+                200..300 => {
+                    let etag = resp.etag.ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "S3 conditional PUT response missing ETag header",
+                        )
+                    })?;
+                    Ok(CasPutOutcome::Written { etag })
+                }
+                // Never retry 412/409 precondition failures as transient errors.
+                409 | 412 => Ok(CasPutOutcome::PreconditionFailed),
+                // AWS S3 returns 404 NoSuchKey when If-Match targets a missing/deleted object.
+                404 if is_s3_no_such_key(&resp.body) && !is_s3_no_such_bucket(&resp.body) => {
+                    Ok(CasPutOutcome::PreconditionFailed)
+                }
+                status => Err(TierError::Http {
+                    status,
+                    body: String::from_utf8_lossy(&resp.body).into_owned(),
+                }),
+            }
+        })
+    }
+
+    fn put_object_if_match(
+        &self,
+        key: &str,
+        data: &[u8],
+        expected_etag: &str,
+    ) -> TierResult<CasPutOutcome> {
+        let expected_etag = validate_header_value("If-Match", expected_etag)?;
+        with_retries(|| {
+            let resp =
+                self.execute_with_headers("PUT", key, data, &[("If-Match", expected_etag)])?;
+            match resp.status {
+                200..300 => {
+                    let etag = resp.etag.ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "S3 conditional PUT response missing ETag header",
+                        )
+                    })?;
+                    Ok(CasPutOutcome::Written { etag })
+                }
+                // Never retry 412/409 precondition failures as transient errors.
+                409 | 412 => Ok(CasPutOutcome::PreconditionFailed),
+                // AWS S3 returns 404 NoSuchKey when If-Match targets a missing/deleted object.
+                404 if is_s3_no_such_key(&resp.body) && !is_s3_no_such_bucket(&resp.body) => {
+                    Ok(CasPutOutcome::PreconditionFailed)
+                }
+                status => Err(TierError::Http {
+                    status,
+                    body: String::from_utf8_lossy(&resp.body).into_owned(),
+                }),
+            }
+        })
+    }
+}
+
+// ============================================================================
+// 1b. In-Memory ObjectStore with Atomic Monotonic-ETag CAS
+// ============================================================================
+
+#[derive(Debug)]
+struct InMemoryObject {
+    bytes: Vec<u8>,
+    etag: String,
+}
+
+#[derive(Debug, Default)]
+struct InMemoryState {
+    next_version: u64,
+    objects: HashMap<String, InMemoryObject>,
+}
+
+impl InMemoryState {
+    fn next_etag(&mut self, data: &[u8]) -> String {
+        self.next_version += 1;
+        format!("\"mem-{}-{}\"", self.next_version, &sha256_hex(data)[..16])
+    }
+}
+
+/// Thread-safe in-memory [`ObjectStore`] with linearizable monotonic-version `ETag` CAS.
+#[derive(Debug, Default)]
+pub struct InMemoryObjectStore {
+    state: Mutex<InMemoryState>,
+}
+
+impl InMemoryObjectStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl ObjectStore for InMemoryObjectStore {
+    fn put_object(&self, key: &str, bytes: &[u8]) -> TierResult<()> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let etag = state.next_etag(bytes);
+        state.objects.insert(
+            key.to_string(),
+            InMemoryObject {
+                bytes: bytes.to_vec(),
+                etag,
+            },
+        );
+        Ok(())
+    }
+
+    fn get_object(&self, key: &str) -> TierResult<Vec<u8>> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .objects
+            .get(key)
+            .map(|o| o.bytes.clone())
+            .ok_or_else(|| TierError::Http {
+                status: 404,
+                body: "NoSuchKey".into(),
+            })
+    }
+
+    fn exists(&self, key: &str) -> TierResult<bool> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(state.objects.contains_key(key))
+    }
+
+    fn get_object_with_etag(&self, key: &str) -> TierResult<Option<(Vec<u8>, String)>> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(state
+            .objects
+            .get(key)
+            .map(|o| (o.bytes.clone(), o.etag.clone())))
+    }
+
+    fn put_object_if_none_match(&self, key: &str, data: &[u8]) -> TierResult<CasPutOutcome> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.objects.contains_key(key) {
+            return Ok(CasPutOutcome::PreconditionFailed);
+        }
+        let etag = state.next_etag(data);
+        state.objects.insert(
+            key.to_string(),
+            InMemoryObject {
+                bytes: data.to_vec(),
+                etag: etag.clone(),
+            },
+        );
+        Ok(CasPutOutcome::Written { etag })
+    }
+
+    fn put_object_if_match(
+        &self,
+        key: &str,
+        data: &[u8],
+        expected_etag: &str,
+    ) -> TierResult<CasPutOutcome> {
+        let expected_etag = validate_header_value("If-Match", expected_etag)?;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let matches = state
+            .objects
+            .get(key)
+            .is_some_and(|existing| existing.etag == expected_etag);
+        if !matches {
+            return Ok(CasPutOutcome::PreconditionFailed);
+        }
+        let etag = state.next_etag(data);
+        state.objects.insert(
+            key.to_string(),
+            InMemoryObject {
+                bytes: data.to_vec(),
+                etag: etag.clone(),
+            },
+        );
+        Ok(CasPutOutcome::Written { etag })
+    }
 }
 
 // ============================================================================
 // 2. Local Filesystem ObjectStore (S3-layout)
 // ============================================================================
 
+/// Process-wide per-bucket-root mutex so separate `LocalObjectStore` instances pointing at the
+/// same directory serialize CAS and write operations cleanly within a process.
+fn local_store_lock(root: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(lock) = locks.get(root).and_then(Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(root.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
+
+struct LocalCasGuard<'a> {
+    _file: Option<File>,
+    _mutex: std::sync::MutexGuard<'a, ()>,
+}
+
 /// Filesystem-backed S3-layout object store (used for local cloud backups & cold-recovery tests).
 pub struct LocalObjectStore {
     root: PathBuf,
+    cas_lock: Arc<Mutex<()>>,
 }
 
 impl LocalObjectStore {
     pub fn new(root: impl AsRef<Path>) -> TierResult<Self> {
         fs::create_dir_all(root.as_ref())?;
+        let canonical = fs::canonicalize(root.as_ref()).unwrap_or_else(|_| root.as_ref().into());
+        let cas_lock = local_store_lock(&canonical);
         Ok(Self {
-            root: root.as_ref().to_path_buf(),
+            root: canonical,
+            cas_lock,
         })
+    }
+
+    fn lock_cas(&self) -> TierResult<LocalCasGuard<'_>> {
+        let mutex = self.cas_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let lock_path = self.root.join(".kvist-cas.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        let locked_file = match file.lock() {
+            Ok(()) => Some(file),
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(LocalCasGuard {
+            _file: locked_file,
+            _mutex: mutex,
+        })
+    }
+
+    fn etag_for(bytes: &[u8]) -> String {
+        format!("\"{}\"", sha256_hex(bytes))
     }
 
     fn path_for(&self, key: &str) -> TierResult<PathBuf> {
@@ -427,8 +859,8 @@ pub(crate) fn remove_stale_tmp_files(dir: &Path) -> std::io::Result<()> {
 
 impl LocalObjectStore {
     /// Files get their names once all of them are on the disk, so after a crash a file with the
-    /// name of an object is complete.
-    fn put_files(&self, objects: &[(&str, &[u8])]) -> TierResult<()> {
+    /// name of an object is complete. Caller must hold [`Self::lock_cas`].
+    fn put_files_locked(&self, objects: &[(&str, &[u8])]) -> TierResult<()> {
         let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(objects.len());
         let res = (|| {
             for (key, bytes) in objects {
@@ -486,7 +918,8 @@ fn sync_files<'a>(files: impl Iterator<Item = &'a PathBuf> + Clone) -> std::io::
 
 impl ObjectStore for LocalObjectStore {
     fn put_object(&self, key: &str, bytes: &[u8]) -> TierResult<()> {
-        self.put_files(&[(key, bytes)])
+        let _guard = self.lock_cas()?;
+        self.put_files_locked(&[(key, bytes)])
     }
 
     /// Waiting for the disk takes about as long for many files as for one, and a page is small.
@@ -495,10 +928,11 @@ impl ObjectStore for LocalObjectStore {
     }
 
     fn put_objects(&self, objects: &[(String, Vec<u8>)]) -> TierResult<()> {
+        let _guard = self.lock_cas()?;
         let files: Vec<(&str, &[u8])> = (objects.iter())
             .map(|(key, bytes)| (key.as_str(), bytes.as_slice()))
             .collect();
-        self.put_files(&files)
+        self.put_files_locked(&files)
     }
 
     fn get_object(&self, key: &str) -> TierResult<Vec<u8>> {
@@ -507,6 +941,80 @@ impl ObjectStore for LocalObjectStore {
 
     fn exists(&self, key: &str) -> TierResult<bool> {
         Ok(self.path_for(key)?.exists())
+    }
+
+    fn get_object_with_etag(&self, key: &str) -> TierResult<Option<(Vec<u8>, String)>> {
+        let _guard = self.lock_cas()?;
+        let path = self.path_for(key)?;
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let etag = Self::etag_for(&bytes);
+                Ok(Some((bytes, etag)))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn put_object_if_none_match(&self, key: &str, data: &[u8]) -> TierResult<CasPutOutcome> {
+        let _guard = self.lock_cas()?;
+        let path = self.path_for(key)?;
+        if path.exists() {
+            return Ok(CasPutOutcome::PreconditionFailed);
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = unique_tmp_path(&path, "cas-create");
+        let stage_res = (|| -> std::io::Result<()> {
+            let mut file = create_private_file(&tmp)?;
+            file.write_all(data)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = stage_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        let link_res = fs::hard_link(&tmp, &path);
+        let _ = fs::remove_file(&tmp);
+        match link_res {
+            Ok(()) => {
+                sync_parent_dir(&path)?;
+                Ok(CasPutOutcome::Written {
+                    etag: Self::etag_for(data),
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Ok(CasPutOutcome::PreconditionFailed)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn put_object_if_match(
+        &self,
+        key: &str,
+        data: &[u8],
+        expected_etag: &str,
+    ) -> TierResult<CasPutOutcome> {
+        let expected_etag = validate_header_value("If-Match", expected_etag)?;
+        let _guard = self.lock_cas()?;
+        let path = self.path_for(key)?;
+        let current = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(CasPutOutcome::PreconditionFailed);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if Self::etag_for(&current) != expected_etag {
+            return Ok(CasPutOutcome::PreconditionFailed);
+        }
+        self.put_files_locked(&[(key, data)])?;
+        Ok(CasPutOutcome::Written {
+            etag: Self::etag_for(data),
+        })
     }
 }
 

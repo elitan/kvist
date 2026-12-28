@@ -37,7 +37,12 @@ pub(crate) struct Request<'a> {
 }
 
 pub(crate) fn send(req: &Request<'_>) -> Result<(u16, Vec<u8>)> {
-    POOL.send(req)
+    let resp = POOL.send_response(req)?;
+    Ok((resp.status, resp.body))
+}
+
+pub(crate) fn send_response(req: &Request<'_>) -> Result<Response> {
+    POOL.send_response(req)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -277,7 +282,7 @@ impl Pool {
         drop(dropped);
     }
 
-    fn send(&self, req: &Request<'_>) -> Result<(u16, Vec<u8>)> {
+    fn send_response(&self, req: &Request<'_>) -> Result<Response> {
         let mut head = format!(
             "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
             req.method,
@@ -317,13 +322,19 @@ impl Pool {
         })
     }
 
+    #[cfg(test)]
+    fn send(&self, req: &Request<'_>) -> Result<(u16, Vec<u8>)> {
+        let resp = self.send_response(req)?;
+        Ok((resp.status, resp.body))
+    }
+
     fn run_on(
         &self,
         stream: HttpStream,
         head: &[u8],
         req: &Request<'_>,
         key: &PoolKey,
-    ) -> std::result::Result<(u16, Vec<u8>), ExchangeError> {
+    ) -> std::result::Result<Response, ExchangeError> {
         if let Err(e) = stream.set_timeouts(req.timeout) {
             return Err(ExchangeError::BeforeResponse(e));
         }
@@ -331,7 +342,7 @@ impl Pool {
         if resp.keep_alive {
             self.checkin(key.clone(), stream);
         }
-        Ok((resp.status, resp.body))
+        Ok(resp)
     }
 }
 
@@ -408,9 +419,10 @@ fn tls(
 }
 
 #[derive(Debug)]
-struct Response {
-    status: u16,
-    body: Vec<u8>,
+pub(crate) struct Response {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub etag: Option<String>,
     keep_alive: bool,
 }
 
@@ -537,6 +549,7 @@ fn read_response<S: Read>(
         let mut chunked = false;
         let mut server_close = false;
         let mut server_keep_alive = false;
+        let mut etag: Option<String> = None;
         loop {
             let line = read_line(&mut reader).map_err(ExchangeError::Other)?;
             if line.is_empty() {
@@ -545,6 +558,7 @@ fn read_response<S: Read>(
             let Some((name, value)) = line.split_once(':') else {
                 continue;
             };
+            let name = name.trim();
             let value = value.trim();
             if name.eq_ignore_ascii_case("content-length") {
                 let parsed: u64 = value
@@ -570,6 +584,8 @@ fn read_response<S: Read>(
                         server_keep_alive = true;
                     }
                 }
+            } else if name.eq_ignore_ascii_case("etag") && !value.is_empty() {
+                etag = Some(value.to_string());
             }
         }
         if (100..200).contains(&status) {
@@ -604,6 +620,7 @@ fn read_response<S: Read>(
             Response {
                 status,
                 body,
+                etag,
                 keep_alive,
             },
             reader.into_inner(),
@@ -1272,5 +1289,41 @@ mod tests {
 
         drop(pool);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn extracts_etag_case_insensitively_and_preserves_keep_alive_on_412() {
+        let (r1, _) = read_response(
+            b"HTTP/1.1 200 OK\r\netag: \"abc123\"\r\nContent-Length: 2\r\n\r\nok".as_slice(),
+            "GET",
+            100,
+        )
+        .unwrap();
+        assert_eq!(r1.status, 200);
+        assert_eq!(r1.etag.as_deref(), Some("\"abc123\""));
+        assert!(r1.keep_alive);
+
+        let (r2, _) = read_response(
+            b"HTTP/1.1 100 Continue\r\nETag: \"ignored\"\r\n\r\nHTTP/1.1 200 OK\r\nETAG:   W/\"weak-1\"  \r\nContent-Length: 0\r\n\r\n"
+                .as_slice(),
+            "PUT",
+            100,
+        )
+        .unwrap();
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.etag.as_deref(), Some("W/\"weak-1\""));
+        assert!(r2.keep_alive);
+
+        let (r3, _) = read_response(
+            b"HTTP/1.1 412 Precondition Failed\r\nETag:   \r\nContent-Length: 4\r\n\r\nfail"
+                .as_slice(),
+            "PUT",
+            100,
+        )
+        .unwrap();
+        assert_eq!(r3.status, 412);
+        assert_eq!(r3.etag, None);
+        assert_eq!(r3.body, b"fail");
+        assert!(r3.keep_alive);
     }
 }
