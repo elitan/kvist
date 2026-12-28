@@ -62,6 +62,7 @@ mod tests {
         "READ_EVERYTHING",
         "REWRITE_ON_ADD",
         "ROWS",
+        "SCAN_ALL_ON_DDL",
         "SCAN_BUDGET",
         "TRIES",
         "VALUES_MADE",

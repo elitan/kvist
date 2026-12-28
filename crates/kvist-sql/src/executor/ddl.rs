@@ -22,6 +22,7 @@ use crate::eval::pg_quote_ident;
 use crate::extensions::list_extensions;
 use crate::foreign_keys::{has_unique_key, referenced_columns, resolve_new_key};
 use crate::plpgsql::TriggerTime;
+use crate::types::encode_value;
 
 type Rows = Vec<(Vec<u8>, Vec<Value>)>;
 /// Schema (if given) and name of a table, view, index or type.
@@ -31,6 +32,8 @@ pub(super) type ObjectName = (Option<String>, String);
 thread_local! {
     /// Force `ADD COLUMN` to read and rewrite all rows, to compare both paths.
     pub(crate) static REWRITE_ON_ADD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Force validation-only `ALTER TABLE` actions to use `table_rows`, to compare both paths.
+    pub(crate) static SCAN_ALL_ON_DDL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -41,6 +44,135 @@ fn force_rewrite_on_add() -> bool {
 #[cfg(not(test))]
 fn force_rewrite_on_add() -> bool {
     false
+}
+
+#[cfg(test)]
+fn force_scan_on_ddl() -> bool {
+    SCAN_ALL_ON_DDL.get()
+}
+
+#[cfg(not(test))]
+fn force_scan_on_ddl() -> bool {
+    false
+}
+
+/// Keeps the validation error from the earliest row in key order across parallel scan workers.
+struct FirstError {
+    found: std::sync::atomic::AtomicBool,
+    first: std::sync::Mutex<Option<(Vec<u8>, SqlError)>>,
+}
+
+impl FirstError {
+    fn new() -> Self {
+        Self {
+            found: std::sync::atomic::AtomicBool::new(false),
+            first: std::sync::Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    fn has_earlier(&self, key: &[u8]) -> bool {
+        if !self.found.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let guard = self.first.lock().unwrap();
+        guard.as_ref().is_some_and(|(k, _)| k.as_slice() < key)
+    }
+
+    fn record(&self, key: &[u8], err: SqlError) {
+        let mut guard = self.first.lock().unwrap();
+        if guard.as_ref().is_none_or(|(k, _)| key < k.as_slice()) {
+            *guard = Some((key.to_vec(), err));
+            self.found.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn into_result(self) -> SqlResult<()> {
+        match self.first.into_inner().unwrap() {
+            Some((_, err)) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+fn check_violated_error(schema: &TableSchema, cname: &str) -> SqlError {
+    SqlError::Pg {
+        code: "23514",
+        message: format!(
+            "check constraint \"{cname}\" of relation \"{}\" is violated by some row",
+            schema.name
+        ),
+    }
+    .on_constraint(schema, cname)
+}
+
+/// True if every value stored in `old` coerces to `new` without error and with identical encoded
+/// bytes in both rows and indexes (including for tables written by older versions).
+/// Only strict widenings qualify: same-type `ALTER TYPE` (e.g. `TEXT -> TEXT` or
+/// `INTERVAL -> INTERVAL`) is used to repair mixed legacy storage and must still scan rows.
+fn is_identity_widening(old: &ColumnDef, new: &ColumnDef) -> bool {
+    if old.type_display.is_some() || new.type_display.is_some() {
+        return false;
+    }
+    match (&old.data_type, &new.data_type) {
+        (DataType::Text, DataType::Text) => {
+            let old_max = old.char_max_length.or(old.numeric_precision.map(u32::from));
+            let new_max = new.char_max_length.or(new.numeric_precision.map(u32::from));
+            match (old_max, new_max) {
+                (Some(_), None) => true,
+                (Some(o), Some(n)) => n > o,
+                _ => false,
+            }
+        }
+        (DataType::Int2, DataType::Int4 | DataType::Int8)
+        | (DataType::Int4, DataType::Int8)
+        | (DataType::Oid, DataType::Int8)
+        | (DataType::Float4, DataType::Float8) => true,
+        (DataType::Vector(old_dim), DataType::Vector(0)) if *old_dim > 0 => true,
+        _ => false,
+    }
+}
+
+/// True if values of `old` usually keep the same encoded bytes under `new`, so a one-column
+/// streaming scan can validate them and fall back to a full rewrite only when a value changes.
+fn can_stream_validate_type(old: &ColumnDef, new: &ColumnDef) -> bool {
+    if old.type_display.is_some() || new.type_display.is_some() {
+        return false;
+    }
+    matches!(
+        (&old.data_type, &new.data_type),
+        (
+            DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Oid,
+            DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Oid,
+        ) | (DataType::Text, DataType::Text)
+            | (
+                DataType::Float4 | DataType::Float8,
+                DataType::Float4 | DataType::Float8,
+            )
+            | (DataType::Numeric, DataType::Numeric)
+            | (DataType::Vector(_), DataType::Vector(_))
+    )
+}
+
+fn encoded_value_eq(
+    old: &Value,
+    new: &Value,
+    old_buf: &mut Vec<u8>,
+    new_buf: &mut Vec<u8>,
+) -> bool {
+    match (old, new) {
+        (Value::Null, Value::Null) => true,
+        (Value::Int64(a), Value::Int64(b)) => a == b,
+        (Value::Text(a), Value::Text(b)) => a == b,
+        (Value::Float64(a), Value::Float64(b)) => a.to_bits() == b.to_bits(),
+        _ => {
+            old_buf.clear();
+            encode_value(old, old_buf);
+            new_buf.clear();
+            encode_value(new, new_buf);
+            old_buf == new_buf
+        }
+    }
 }
 
 fn is_null_default(expr: &Expr) -> bool {
@@ -1308,14 +1440,14 @@ impl Session {
                 let mut new = NewConstraints::for_table(schema);
                 new.add_table_constraint(&schema.columns, tc.clone())?;
                 let needs_rows = !new.unique.is_empty()
-                    || new.checks.iter().any(|c| c.validated)
-                    || new.foreign_keys.iter().any(|fk| fk.validated);
+                    || new.foreign_keys.iter().any(|fk| fk.validated)
+                    || (force_scan_on_ddl() && new.checks.iter().any(|c| c.validated));
                 let rows = if needs_rows {
-                    self.table_rows(schema)?
+                    Some(self.table_rows(schema)?)
                 } else {
-                    Vec::new()
+                    None
                 };
-                self.add_constraints(wb, effects, schema, new, &rows)
+                self.add_constraints(wb, effects, schema, new, rows.as_deref(), None)
             }
             AlterTableAction::DropConstraint {
                 name,
@@ -1350,8 +1482,12 @@ impl Session {
             }
             AlterTableAction::AlterColumnSetNotNull(name) => {
                 let c = column(schema, name)?;
-                if self.table_rows(schema)?.iter().any(|(_, r)| r[c].is_null()) {
-                    return Err(SqlError::contains_nulls(schema, &schema.columns[c].name));
+                if force_scan_on_ddl() {
+                    if self.table_rows(schema)?.iter().any(|(_, r)| r[c].is_null()) {
+                        return Err(SqlError::contains_nulls(schema, &schema.columns[c].name));
+                    }
+                } else {
+                    self.check_column_not_null(schema, c)?;
                 }
                 schema.columns[c].nullable = false;
                 Ok(())
@@ -1576,18 +1712,18 @@ impl Session {
             }
             let fks_are_null = new.foreign_keys.iter().all(|fk| fk.columns.contains(&c));
             let needs_rows = !new.unique.is_empty()
-                || new.checks.iter().any(|chk| chk.validated)
-                || !fks_are_null;
+                || !fks_are_null
+                || (force_scan_on_ddl() && new.checks.iter().any(|chk| chk.validated));
             let rows = if needs_rows {
                 let mut rows = self.table_rows(&before)?;
                 for (_, row) in &mut rows {
                     row.push(Value::Null);
                 }
-                rows
+                Some(rows)
             } else {
-                Vec::new()
+                None
             };
-            return self.add_constraints(wb, effects, schema, new, &rows);
+            return self.add_constraints(wb, effects, schema, new, rows.as_deref(), Some(c));
         }
 
         let mut rows = self.table_rows(&before)?;
@@ -1638,22 +1774,187 @@ impl Session {
                 new.add_table_constraint(&schema.columns, tc.clone())?;
             }
         }
-        self.add_constraints(wb, effects, schema, new, &rows)
+        self.add_constraints(wb, effects, schema, new, Some(&rows), None)
     }
 
-    /// Add constraints to a table that holds `rows`.
+    /// Check that column `c` has no NULL in any row, streaming in parallel without decoding values.
+    fn check_column_not_null(&self, schema: &TableSchema, c: usize) -> SqlResult<()> {
+        if !schema.columns[c].nullable {
+            self.record_table_range(schema.id);
+            return Ok(());
+        }
+        let mut wanted = vec![false; schema.columns.len()];
+        wanted[c] = true;
+        let columns = wanted
+            .contains(&false)
+            .then(|| Columns::new(schema.id, wanted));
+        let decoder = RowDecoder::new(schema);
+        let found_null = std::sync::atomic::AtomicBool::new(false);
+        let start = row_prefix(schema.id);
+        let end = next_prefix(&start);
+        self.fold_keyed_range_until(
+            (Some(start), end),
+            None,
+            columns.as_ref(),
+            1,
+            || (),
+            |_, _, raw| {
+                if found_null.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(false);
+                }
+                if decoder.is_null(raw, c)? {
+                    found_null.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+        )?;
+        self.interrupt.check()?;
+        if found_null.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(SqlError::contains_nulls(schema, &schema.columns[c].name));
+        }
+        Ok(())
+    }
+
+    /// Validate `checks` against existing rows without materializing the table.
+    /// `added_null_col` names a newly added column whose value is NULL in all existing rows.
+    fn validate_checks(
+        &self,
+        schema: &TableSchema,
+        checks: &[(String, Expr)],
+        added_null_col: Option<usize>,
+    ) -> SqlResult<()> {
+        if checks.is_empty() {
+            return Ok(());
+        }
+        let names = column_bindings(schema, &schema.name);
+        let types = column_types(schema);
+        let mut used = vec![false; schema.columns.len()];
+        for (_, expr) in checks {
+            super::stream::mark_columns(expr, &names, &mut used);
+        }
+        let parallel = checks
+            .iter()
+            .all(|(_, e)| super::parallel_filter::is_row_condition(e, &names));
+
+        // Pure checks touching only a newly-added NULL column (or no columns) give the same
+        // answer for every existing row.
+        let only_added_null =
+            parallel && (used.iter().enumerate()).all(|(i, &u)| !u || Some(i) == added_null_col);
+        if only_added_null {
+            self.record_table_range(schema.id);
+            if !self.table_has_rows(schema.id)? {
+                return Ok(());
+            }
+            let row = vec![Value::Null; schema.columns.len()];
+            let env = RowEnv {
+                col_names: &names,
+                values: &row,
+                types: &types,
+                params: &[],
+                active_branch: &self.branch,
+                outer: &[],
+            };
+            for (cname, expr) in checks {
+                if eval_expr(expr, &env)?.as_bool()? == Some(false) {
+                    return Err(check_violated_error(schema, cname));
+                }
+            }
+            return Ok(());
+        }
+
+        let end = used.iter().rposition(|&u| u).map_or(0, |i| i + 1);
+        let columns = used
+            .contains(&false)
+            .then(|| Columns::new(schema.id, used.clone()));
+        let decoder = RowDecoder::new(schema);
+
+        if parallel {
+            let compiled: Vec<Option<CompiledExpr>> = checks
+                .iter()
+                .map(|(_, e)| compile_expr(e, &names, &[]))
+                .collect();
+            let first_err = FirstError::new();
+            let branch = self.branch.as_str();
+            let start = row_prefix(schema.id);
+            let end_key = next_prefix(&start);
+            self.fold_keyed_range_until(
+                (Some(start), end_key),
+                None,
+                columns.as_ref(),
+                5,
+                || row_not_loaded(schema.id, schema.columns.len()),
+                |row, key, raw| {
+                    if first_err.has_earlier(key) {
+                        return Ok(false);
+                    }
+                    decoder.decode_into_mask(raw, &used, end, row)?;
+                    let env = RowEnv {
+                        col_names: &names,
+                        values: row,
+                        types: &types,
+                        params: &[],
+                        active_branch: branch,
+                        outer: &[],
+                    };
+                    for ((cname, expr), comp) in checks.iter().zip(&compiled) {
+                        let val = match comp {
+                            Some(c) => c.eval_val(row),
+                            None => eval_expr(expr, &env),
+                        };
+                        match val.and_then(|v| v.as_bool()) {
+                            Ok(Some(false)) => {
+                                first_err.record(key, check_violated_error(schema, cname));
+                                return Ok(false);
+                            }
+                            Ok(Some(true) | None) => {}
+                            Err(e) => {
+                                first_err.record(key, e);
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    Ok(true)
+                },
+            )?;
+            self.interrupt.check()?;
+            return first_err.into_result();
+        }
+
+        // Volatile or user-function checks run on the session thread, still streaming row by row.
+        let exprs: Vec<Expr> = checks.iter().map(|(_, e)| e.clone()).collect();
+        let mut row = row_not_loaded(schema.id, schema.columns.len());
+        let mut failed = None;
+        self.stream_table_rows(schema, columns.as_ref(), |raw| {
+            decoder.decode_into_mask(raw, &used, end, &mut row)?;
+            if let Some(pos) = failed_check(self, schema, &exprs, &row, &[])? {
+                failed = Some(check_violated_error(schema, &checks[pos].0));
+                return Ok(false);
+            }
+            Ok(true)
+        })?;
+        self.interrupt.check()?;
+        match failed {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Add constraints to a table. If `rows` is `None`, check constraints are validated by streaming
+    /// the table instead of reading all rows into memory.
     fn add_constraints(
         &self,
         wb: &mut WriteBatch,
         effects: &mut Effects,
         schema: &mut TableSchema,
         new: NewConstraints,
-        rows: &[(Vec<u8>, Vec<Value>)],
+        rows: Option<&[(Vec<u8>, Vec<Value>)]>,
+        added_null_col: Option<usize>,
     ) -> SqlResult<()> {
         for constraint in new.unique {
             let id = self.alloc_object_id(wb, schema.next_index_id())?;
             let idx = IndexSchema::of_constraint(id, &constraint);
-            self.build_index(wb, schema, idx, rows)?;
+            self.build_index(wb, schema, idx, rows.unwrap_or(&[]))?;
             schema.unique_constraints.push(constraint.columns);
             schema.unique_names.push(constraint.name);
         }
@@ -1675,19 +1976,20 @@ impl Session {
             .filter_map(|(i, &v)| v.then_some(i))
             .collect();
         if !to_validate.is_empty() {
-            let checked: Vec<Expr> = to_validate.iter().map(|&i| checks[i].clone()).collect();
-            for (_, row) in rows {
-                if let Some(pos) = failed_check(self, schema, &checked, row, &[])? {
-                    let i = to_validate[pos];
-                    return Err(SqlError::Pg {
-                        code: "23514",
-                        message: format!(
-                            "check constraint \"{}\" of relation \"{}\" is violated by some row",
-                            names[i], schema.name
-                        ),
+            if let Some(rows) = rows {
+                let checked: Vec<Expr> = to_validate.iter().map(|&i| checks[i].clone()).collect();
+                for (_, row) in rows {
+                    if let Some(pos) = failed_check(self, schema, &checked, row, &[])? {
+                        let i = to_validate[pos];
+                        return Err(check_violated_error(schema, &names[i]));
                     }
-                    .on_constraint(schema, &names[i]));
                 }
+            } else {
+                let checked: Vec<(String, Expr)> = to_validate
+                    .iter()
+                    .map(|&i| (names[i].clone(), checks[i].clone()))
+                    .collect();
+                self.validate_checks(schema, &checked, added_null_col)?;
             }
         }
         schema
@@ -1714,7 +2016,7 @@ impl Session {
                 &ov,
                 effects,
                 &added,
-                rows.iter().map(|(_, r)| r),
+                rows.unwrap_or(&[]).iter().map(|(_, r)| r),
                 &self.interrupt,
             )
         })
@@ -2140,21 +2442,20 @@ impl Session {
             if schema.check_is_validated(i) {
                 return Ok(());
             }
-            let rows = self.table_rows(schema)?;
-            let check = std::slice::from_ref(&schema.check_constraints[i]);
-            for (_, row) in &rows {
-                self.interrupt.tick()?;
-                if failed_check(self, schema, check, row, &[])?.is_some() {
-                    let cname = schema.check_constraint_name(i);
-                    return Err(SqlError::Pg {
-                        code: "23514",
-                        message: format!(
-                            "check constraint \"{cname}\" of relation \"{}\" is violated by some row",
-                            schema.name
-                        ),
+            if force_scan_on_ddl() {
+                let rows = self.table_rows(schema)?;
+                let check = std::slice::from_ref(&schema.check_constraints[i]);
+                for (_, row) in &rows {
+                    self.interrupt.tick()?;
+                    if failed_check(self, schema, check, row, &[])?.is_some() {
+                        let cname = schema.check_constraint_name(i);
+                        return Err(check_violated_error(schema, &cname));
                     }
-                    .on_constraint(schema, &cname));
                 }
+            } else {
+                let cname = schema.check_constraint_name(i);
+                let check = schema.check_constraints[i].clone();
+                self.validate_checks(schema, &[(cname, check)], None)?;
             }
             schema
                 .check_validated
@@ -2474,6 +2775,109 @@ impl Session {
         Ok(())
     }
 
+    /// Update column `c` in `schema` and re-check defaults, generated expressions, checks, and
+    /// indexes. Returns `(changed_by_schema, rules)`.
+    fn apply_column_type_metadata(
+        &self,
+        schema: &mut TableSchema,
+        c: usize,
+        col: ColumnDef,
+        is_other_type: bool,
+    ) -> SqlResult<(bool, super::columns::RowRules)> {
+        let old_name = schema.columns[c].name.clone();
+        schema.columns[c] = col;
+        // Expressions that use the altered column may bind to another overload for its new type.
+        for expr in row_exprs(schema) {
+            if uses_column(expr, &old_name) {
+                functions::unbind_functions(expr);
+            }
+        }
+        self.check_default(schema, c)?;
+        self.check_generated(schema, c)?;
+        for check in &schema.check_constraints {
+            self.check_table_expr(check, TableExpr::Check, schema)?;
+        }
+        let mut changed = false;
+        for i in 0..schema.indexes.len() {
+            let idx = &schema.indexes[i];
+            self.check_index_types(schema, idx)?;
+            let types = self.check_index_exprs(schema, idx)?;
+            // Other rows may match now.
+            changed |= is_other_type
+                && (idx.where_clause.as_ref()).is_some_and(|e| uses_column(e, &old_name));
+            if !idx.expression_types.is_empty() {
+                schema.indexes[i].expression_types = types;
+            }
+            // Other functions may be meant for the new type.
+            let idx = &schema.indexes[i];
+            changed |=
+                (idx.expressions.iter().chain(&idx.where_clause)).any(functions::has_user_call);
+        }
+        self.settle_exprs_in(schema)?;
+        let rules = self.row_rules(schema)?;
+        Ok((changed, rules))
+    }
+
+    /// Stream-validate column `c` under `col` without loading all rows. Returns `true` if any row
+    /// changed its encoded value (requiring a rewrite).
+    fn stream_validate_column_type(
+        &self,
+        schema: &TableSchema,
+        c: usize,
+        col: &ColumnDef,
+    ) -> SqlResult<bool> {
+        let mut wanted = vec![false; schema.columns.len()];
+        wanted[c] = true;
+        let columns = wanted
+            .contains(&false)
+            .then(|| Columns::new(schema.id, wanted.clone()));
+        let decoder = RowDecoder::new(schema);
+        let first_err = FirstError::new();
+        let any_changed = std::sync::atomic::AtomicBool::new(false);
+        let start = row_prefix(schema.id);
+        let end_key = next_prefix(&start);
+        self.fold_keyed_range_until(
+            (Some(start), end_key),
+            None,
+            columns.as_ref(),
+            5,
+            || {
+                (
+                    row_not_loaded(schema.id, schema.columns.len()),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            },
+            |(row, old_buf, new_buf), key, raw| {
+                if any_changed.load(std::sync::atomic::Ordering::Relaxed)
+                    || first_err.has_earlier(key)
+                {
+                    return Ok(false);
+                }
+                decoder.decode_into_mask(raw, &wanted, c + 1, row)?;
+                match coerce_column_value(row[c].clone(), col) {
+                    Ok(new_val) => {
+                        if !encoded_value_eq(&row[c], &new_val, old_buf, new_buf) {
+                            any_changed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(false);
+                        }
+                    }
+                    Err(e) => {
+                        first_err.record(key, e);
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+        )?;
+        self.interrupt.check()?;
+        if any_changed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(true);
+        }
+        first_err.into_result()?;
+        Ok(false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn change_column_type(
         &self,
@@ -2493,10 +2897,46 @@ impl Session {
         let using = using
             .map(|expr| self.resolve_expr(expr, &names, &types, &none))
             .transpose()?;
-        let mut rows = self.table_rows(schema)?;
         // Its values may have another order.
         let is_other_enum = col.type_display != schema.columns[c].type_display;
         let is_other_type = is_other_enum || col.data_type != schema.columns[c].data_type;
+        let old_name = schema.columns[c].name.clone();
+        let expr_idx_uses_col = is_other_type
+            && schema
+                .indexes
+                .iter()
+                .any(|idx| idx.expressions.iter().any(|e| uses_column(e, &old_name)));
+
+        if !force_scan_on_ddl()
+            && using.is_none()
+            && col.generated_expr.is_none()
+            && schema.columns[c].generated_expr.is_none()
+            && !expr_idx_uses_col
+        {
+            if is_identity_widening(&schema.columns[c], &col) {
+                let mut next = schema.clone();
+                let (schema_changed, rules) =
+                    self.apply_column_type_metadata(&mut next, c, col.clone(), is_other_type)?;
+                if !schema_changed && rules.is_empty() {
+                    self.record_table_range(schema.id);
+                    *schema = next;
+                    return Ok(());
+                }
+            } else if can_stream_validate_type(&schema.columns[c], &col) {
+                let rows_changed = self.stream_validate_column_type(schema, c, &col)?;
+                if !rows_changed {
+                    let mut next = schema.clone();
+                    let (schema_changed, rules) =
+                        self.apply_column_type_metadata(&mut next, c, col.clone(), is_other_type)?;
+                    if !schema_changed && rules.is_empty() {
+                        *schema = next;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        let mut rows = self.table_rows(schema)?;
         let mut changed = false;
         for (_, row) in &mut rows {
             let new = match using.as_deref() {
@@ -2519,36 +2959,9 @@ impl Session {
             row[c] = new;
         }
         let is_generated = col.generated_expr.is_some();
-        let old_name = schema.columns[c].name.clone();
-        schema.columns[c] = col;
-        // Expressions that use the altered column may bind to another overload for its new type.
-        for expr in row_exprs(schema) {
-            if uses_column(expr, &old_name) {
-                functions::unbind_functions(expr);
-            }
-        }
-        self.check_default(schema, c)?;
-        self.check_generated(schema, c)?;
-        for check in &schema.check_constraints {
-            self.check_table_expr(check, TableExpr::Check, schema)?;
-        }
-        for i in 0..schema.indexes.len() {
-            let idx = &schema.indexes[i];
-            self.check_index_types(schema, idx)?;
-            let types = self.check_index_exprs(schema, idx)?;
-            // Other rows may match now.
-            changed |= is_other_type
-                && (idx.where_clause.as_ref()).is_some_and(|e| uses_column(e, &old_name));
-            if !idx.expression_types.is_empty() {
-                schema.indexes[i].expression_types = types;
-            }
-            // Other functions may be meant for the new type.
-            let idx = &schema.indexes[i];
-            changed |=
-                (idx.expressions.iter().chain(&idx.where_clause)).any(functions::has_user_call);
-        }
-        self.settle_exprs_in(schema)?;
-        let rules = self.row_rules(schema)?;
+        let (schema_changed, rules) =
+            self.apply_column_type_metadata(schema, c, col, is_other_type)?;
+        changed |= schema_changed;
         if !changed && rules.is_empty() {
             return Ok(());
         }

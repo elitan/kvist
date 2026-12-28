@@ -89,6 +89,8 @@ mod constants;
 mod copy;
 mod ddl;
 #[cfg(test)]
+mod ddl_validation_tests;
+#[cfg(test)]
 mod deferrable_tests;
 #[cfg(test)]
 mod dependent_tests;
@@ -776,11 +778,11 @@ fn estimate_existing(base: &dyn KvView, keys: &[&[u8]]) -> SqlResult<f64> {
 }
 
 /// Fold over every row from `start` to before `end` in `base` with the pending writes in `overlay`
-/// applied on top, on several cores (or on the current thread when `single_core` is true).
-/// `fold` gets the key and the row. Returns the accumulators in key order. Only rows of `base` are
-/// shortened.
+/// applied on top, on several cores (or on the current thread when `single_core` is true),
+/// stopping when `fold` returns `Ok(false)`. `fold` gets the key and the row. Returns the
+/// accumulators in key order. Only rows of `base` are shortened.
 #[allow(clippy::too_many_arguments)]
-fn fold_rows<Acc: Send>(
+fn fold_rows_until<Acc: Send>(
     base: &ReadSnapshot,
     overlay: &OverlayMap,
     (start, end): (Option<&[u8]>, Option<&[u8]>),
@@ -788,7 +790,7 @@ fn fold_rows<Acc: Send>(
     row_cost: usize,
     single_core: bool,
     init: impl Fn() -> Acc + Sync,
-    fold: impl Fn(&mut Acc, &[u8], &[u8]) -> SqlResult<()> + Sync,
+    fold: impl Fn(&mut Acc, &[u8], &[u8]) -> SqlResult<bool> + Sync,
 ) -> SqlResult<Vec<Acc>> {
     let scan_error = |e| match e {
         Ok(e) => SqlError::from(e),
@@ -799,28 +801,39 @@ fn fold_rows<Acc: Send>(
         let mut acc = init();
         if writes.peek().is_none() {
             base.for_each_in_range((start, end), false, shorten, |k, raw| {
-                fold(&mut acc, k, raw).map(|()| true)
+                fold(&mut acc, k, raw)
             })
             .map_err(scan_error)?;
             return Ok(vec![acc]);
         }
+        let mut stopped = false;
         base.for_each_in_range((start, end), false, shorten, |k, raw| {
             while let Some((pk, v)) = writes.next_if(|(pk, _)| pk.as_slice() < k) {
-                if let Some(v) = v {
-                    fold(&mut acc, pk, v)?;
+                if let Some(v) = v
+                    && !fold(&mut acc, pk, v)?
+                {
+                    stopped = true;
+                    return Ok(false);
                 }
             }
-            match writes.next_if(|(pk, _)| pk.as_slice() == k) {
+            let go_on = match writes.next_if(|(pk, _)| pk.as_slice() == k) {
                 Some((_, Some(v))) => fold(&mut acc, k, v)?,
-                Some((_, None)) => {}
+                Some((_, None)) => true,
                 None => fold(&mut acc, k, raw)?,
+            };
+            if !go_on {
+                stopped = true;
             }
-            Ok(true)
+            Ok(go_on)
         })
         .map_err(scan_error)?;
-        for (pk, v) in writes {
-            if let Some(v) = v {
-                fold(&mut acc, pk, v)?;
+        if !stopped {
+            for (pk, v) in writes {
+                if let Some(v) = v
+                    && !fold(&mut acc, pk, v)?
+                {
+                    break;
+                }
             }
         }
         return Ok(vec![acc]);
@@ -832,9 +845,7 @@ fn fold_rows<Acc: Send>(
     };
     if writes.peek().is_none() {
         return base
-            .parallel_for_each_in_range((start, end), shorten, row_cost, init, |acc, k, raw| {
-                fold(acc, k, raw).map(|()| true)
-            })
+            .parallel_for_each_in_range((start, end), shorten, row_cost, init, fold)
             .map_err(scan_error);
     }
 
@@ -851,37 +862,46 @@ fn fold_rows<Acc: Send>(
                     (k.to_vec(), writes)
                 });
                 while let Some((pk, v)) = writes.next_if(|(pk, _)| pk.as_slice() < k) {
-                    if let Some(v) = v {
-                        fold(acc, pk, v)?;
+                    if let Some(v) = v
+                        && !fold(acc, pk, v)?
+                    {
+                        return Ok(false);
                     }
                 }
                 match writes.next_if(|(pk, _)| pk.as_slice() == k) {
-                    Some((_, Some(v))) => fold(acc, k, v)?,
-                    Some((_, None)) => {}
-                    None => fold(acc, k, raw)?,
+                    Some((_, Some(v))) => fold(acc, k, v),
+                    Some((_, None)) => Ok(true),
+                    None => fold(acc, k, raw),
                 }
-                Ok(true)
             },
         )
         .map_err(scan_error)?;
 
     // What is left are the gaps: before the first worker, and after each one up to the next.
     let mut out = vec![init()];
-    for (acc, state) in workers {
+    let mut stopped = false;
+    'gaps: for (acc, state) in workers {
         let Some((first_key, rest)) = state else {
             continue;
         };
         while let Some((pk, v)) = writes.next_if(|(pk, _)| **pk < first_key) {
-            if let (Some(v), Some(acc)) = (v, out.last_mut()) {
-                fold(acc, pk, v)?;
+            if let (Some(v), Some(acc)) = (v, out.last_mut())
+                && !fold(acc, pk, v)?
+            {
+                stopped = true;
+                break 'gaps;
             }
         }
         out.push(acc);
         writes = rest;
     }
-    for (pk, v) in writes {
-        if let (Some(v), Some(acc)) = (v, out.last_mut()) {
-            fold(acc, pk, v)?;
+    if !stopped {
+        for (pk, v) in writes {
+            if let (Some(v), Some(acc)) = (v, out.last_mut())
+                && !fold(acc, pk, v)?
+            {
+                break;
+            }
         }
     }
     Ok(out)
@@ -3851,12 +3871,28 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     fn fold_keyed_range<Acc: Send>(
         &self,
-        (start, end): EncodedRange,
+        range: EncodedRange,
         snapshot: Option<&ReadSnapshot>,
         columns: Option<&Columns<'_>>,
         row_cost: usize,
         init: impl Fn() -> Acc + Sync,
         fold: impl Fn(&mut Acc, &[u8], &[u8]) -> SqlResult<()> + Sync,
+    ) -> SqlResult<Vec<Acc>> {
+        self.fold_keyed_range_until(range, snapshot, columns, row_cost, init, |acc, key, raw| {
+            fold(acc, key, raw).map(|()| true)
+        })
+    }
+
+    /// Like [`Self::fold_keyed_range`], stopping a worker when `fold` returns `Ok(false)`.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_keyed_range_until<Acc: Send>(
+        &self,
+        (start, end): EncodedRange,
+        snapshot: Option<&ReadSnapshot>,
+        columns: Option<&Columns<'_>>,
+        row_cost: usize,
+        init: impl Fn() -> Acc + Sync,
+        fold: impl Fn(&mut Acc, &[u8], &[u8]) -> SqlResult<bool> + Sync,
     ) -> SqlResult<Vec<Acc>> {
         if limits_scans() || cfg!(test) {
             self.spend_scan((start.as_deref(), end.as_deref()))?;
@@ -3873,7 +3909,7 @@ impl Session {
         let single_core =
             self.limits.tier == BranchTier::Standard && self.interrupt.is_protected_active();
         if let Some(snap) = snapshot {
-            return fold_rows(
+            return fold_rows_until(
                 snap,
                 &OverlayMap::new(),
                 range,
@@ -3889,7 +3925,7 @@ impl Session {
                 tx.record_range(range.0, range.1);
                 let before = self.overlay_before();
                 let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                fold_rows(
+                fold_rows_until(
                     &tx.snapshot,
                     overlay,
                     range,
@@ -3902,7 +3938,7 @@ impl Session {
             }
             None => {
                 let snap = self.statement_snapshot()?.0;
-                fold_rows(
+                fold_rows_until(
                     &snap,
                     &OverlayMap::new(),
                     range,
@@ -3913,6 +3949,87 @@ impl Session {
                     fold,
                 )
             }
+        }
+    }
+
+    /// Stream all rows of `table` in key order on this thread, stopping when `f` returns `false`.
+    /// Releases `self.tx` before invoking `f`, so `f` may evaluate expressions that query `self`.
+    fn stream_table_rows(
+        &self,
+        table: &TableSchema,
+        columns: Option<&Columns<'_>>,
+        mut f: impl FnMut(&[u8]) -> SqlResult<bool>,
+    ) -> SqlResult<()> {
+        let start = row_prefix(table.id);
+        let end = next_prefix(&start);
+        if limits_scans() || cfg!(test) {
+            self.spend_scan((Some(&start), end.as_deref()))?;
+        }
+        let shorten = columns.map(|c| |row: &mut ValueReader<'_>| c.shorten(row));
+        let shorten = shorten.as_ref().map(|s| s as &Shorten<'_>);
+        let start = self.scope_physical_key(&start);
+        let end = end.map(|k| self.scope_physical_key(&k));
+        let range = (Some(start.as_slice()), end.as_deref());
+        let (snap, writes) = match &self.tx {
+            Some(tx) => {
+                tx.record_range(range.0, range.1);
+                let before = self.overlay_before();
+                let overlay = before.as_deref().unwrap_or(&tx.overlay);
+                let writes: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+                    overlay_range(overlay, range.0, range.1)
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                (Arc::clone(&tx.snapshot), writes)
+            }
+            None => (self.statement_snapshot()?.0, Vec::new()),
+        };
+        let mut writes = writes.into_iter().peekable();
+        let mut stopped = false;
+        let scan_error = |e| match e {
+            Ok(e) => SqlError::from(e),
+            Err(e) => e,
+        };
+        snap.for_each_in_range(range, false, shorten, |k, raw| {
+            self.interrupt.tick()?;
+            while let Some((_, v)) = writes.next_if(|(pk, _)| pk.as_slice() < k) {
+                if let Some(v) = v
+                    && !f(&v)?
+                {
+                    stopped = true;
+                    return Ok(false);
+                }
+            }
+            let go_on = match writes.next_if(|(pk, _)| pk.as_slice() == k) {
+                Some((_, Some(v))) => f(&v)?,
+                Some((_, None)) => true,
+                None => f(raw)?,
+            };
+            if !go_on {
+                stopped = true;
+            }
+            Ok(go_on)
+        })
+        .map_err(scan_error)?;
+        if !stopped {
+            for (_, v) in writes {
+                self.interrupt.tick()?;
+                if let Some(v) = v
+                    && !f(&v)?
+                {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a full-table scan range on the active transaction without reading rows.
+    fn record_table_range(&self, table_id: u32) {
+        if let Some(tx) = &self.tx {
+            let prefix = row_prefix(table_id);
+            let start = self.scope_physical_key(&prefix);
+            let end = next_prefix(&prefix).map(|k| self.scope_physical_key(&k));
+            tx.record_range(Some(&start), end.as_deref());
         }
     }
 

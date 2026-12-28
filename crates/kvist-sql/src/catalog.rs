@@ -24,7 +24,7 @@ use crate::plpgsql::{TriggerLevel, TriggerTime};
 use crate::same_names::{Stored, settle_own, settle_query};
 use crate::types::{
     Columns, DataType, Value, decode_row, decode_row_into_mask, decode_row_single, encode_sort_key,
-    row_not_loaded, sort_key_value_len, split_shortened,
+    row_column_is_null, row_not_loaded, sort_key_value_len, split_shortened,
 };
 
 pub const PREFIX_CAT_TABLE: &[u8] = b"\x01cat/tbl/";
@@ -2093,6 +2093,20 @@ impl RowDecoder {
             restore_type(&mut value, ty);
         }
         Ok(value)
+    }
+
+    /// Whether `column` in `raw` is NULL, without decoding any value.
+    #[inline]
+    pub fn is_null(&self, raw: &[u8], column: usize) -> SqlResult<bool> {
+        let width = self.check_width(raw)?;
+        if column >= width {
+            // Missing trailing columns read as NULL today.
+            return Ok(true);
+        }
+        row_column_is_null(raw, column).or_else(|e| {
+            let row = self.decode_fast_insert(raw).ok_or(e)?;
+            Ok(row.get(column).is_none_or(Value::is_null))
+        })
     }
 
     fn fix_numbers(&self, row: &mut [Value]) {
