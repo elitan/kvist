@@ -231,7 +231,7 @@ fn is_srf_call(expr: &Expr) -> bool {
         if ["unnest", "generate_series", "generate_subscripts"]
             .iter()
             .any(|n| name.eq_ignore_ascii_case(n))
-            || super::srf::is_builtin_srf(name))
+            || super::srf::is_builtin_set_srf(name))
 }
 
 pub(super) fn contains_srf(expr: &Expr) -> bool {

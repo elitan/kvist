@@ -601,6 +601,7 @@ impl<'a> Describer<'a> {
                 with_ordinality,
                 alias,
                 col_aliases,
+                col_defs,
                 ..
             } => {
                 let Some(call @ Expr::Function { name, args, .. }) = exprs.first() else {
@@ -609,7 +610,7 @@ impl<'a> Describer<'a> {
                 let types = args.iter().map(|e| static_type(e, &env)).collect();
                 let names = (alias, &col_aliases[..]);
                 let mut columns = (self.session)
-                    .function_columns(name, args, types, names, *with_ordinality)
+                    .function_columns(name, args, types, names, col_defs, *with_ordinality)
                     .unwrap_or_else(|e| {
                         self.report(e);
                         self.unsure();
@@ -631,24 +632,46 @@ impl<'a> Describer<'a> {
                 with_ordinality,
                 alias,
                 col_aliases,
+                col_defs,
                 ..
             } if matches!(
                 exprs.as_slice(),
                 [Expr::Function { name, .. }] if srf::is_builtin_srf(name)
             ) =>
             {
-                let Some(Expr::Function { name, .. }) = exprs.first() else {
+                let Some(Expr::Function { name, args, .. }) = exprs.first() else {
                     return Relation::default();
                 };
-                srf::builtin_srf_columns(name, alias, col_aliases, *with_ordinality)
+                (self.session)
+                    .resolve_builtin_srf_columns(
+                        name,
+                        args,
+                        alias,
+                        col_aliases,
+                        col_defs,
+                        *with_ordinality,
+                        Some(&env),
+                    )
+                    .unwrap_or_else(|e| {
+                        self.report(e);
+                        self.unsure();
+                        Relation::default()
+                    })
             }
             TableFactor::Unnest {
                 exprs,
                 with_ordinality,
                 alias,
                 col_aliases,
+                col_defs,
                 ..
             } => {
+                if !col_defs.is_empty() {
+                    self.report(SqlError::syntax(
+                        "a column definition list is only allowed for functions returning \"record\"",
+                    ));
+                    self.unsure();
+                }
                 let names = unnest_names(exprs.len(), *with_ordinality, alias, col_aliases);
                 let mut types: Vec<DataType> = (exprs.iter())
                     .map(|e| match static_type(e, &env) {
@@ -1392,7 +1415,32 @@ impl Describer<'_> {
                 expect_type(e, Some(ty), env);
             }
         }
-        args.iter().for_each(|e| self.visit_as(e, None, env));
+        if srf::is_populate_record_srf(name) {
+            if let Some(base) = args.first() {
+                if self.check_types
+                    && let Err(e) =
+                        (self.session).resolve_populate_record_fields(name, base, Some(env))
+                {
+                    self.report(e);
+                }
+                let inner_base = crate::parser::argument_value(base);
+                if let Expr::Cast {
+                    expr: inner,
+                    type_name: Some(_),
+                    ..
+                } = inner_base
+                {
+                    self.visit_as(inner, None, env);
+                } else {
+                    self.visit_as(base, None, env);
+                }
+            }
+            for e in args.iter().skip(1) {
+                self.visit_as(e, None, env);
+            }
+        } else {
+            args.iter().for_each(|e| self.visit_as(e, None, env));
+        }
     }
 
     fn visit_row(&self, row: &[Expr], wanted: &[DataType], env: &TypeEnv<'_>) {
@@ -2504,9 +2552,14 @@ impl Session {
         names: &Bindings,
         types: &[DataType],
         ctes: &CteMap,
-    ) -> Relation {
+    ) -> SqlResult<Relation> {
         let left = (names.to_vec(), types.to_vec());
-        Describer::new(self, Some(ctes)).factor(right, &left, None)
+        let describer = Describer::new(self, Some(ctes));
+        let rel = describer.factor(right, &left, None);
+        if let Some(err) = describer.problems.borrow_mut().first.take() {
+            return Err(err);
+        }
+        Ok(rel)
     }
 
     /// The static column types of a query.

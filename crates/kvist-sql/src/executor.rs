@@ -203,7 +203,7 @@ pub(crate) use select::{
 use sequences::{UsedSequences, save_sequence, sequence_columns};
 pub(crate) use sequences::{for_each_sequence_name, is_sequence_function};
 use settings::Settings;
-pub(crate) use srf::{builtin_srf_columns, is_builtin_srf};
+pub(crate) use srf::{builtin_srf_columns, is_builtin_srf, is_populate_record_srf};
 use stream::Offer;
 pub(crate) use stream::only_needs_row;
 pub use stream::{PART_BYTES, RowStream, is_pure_stream_function};
@@ -8456,7 +8456,7 @@ impl Session {
             });
         }
         let lwidth = left_names.len();
-        let (rnames, rtypes) = self.lateral_columns(&join.right, left_names, left_types, ctes);
+        let (rnames, rtypes) = self.lateral_columns(&join.right, left_names, left_types, ctes)?;
         let rwidth = rnames.len();
         let comb_names = [left_names, &rnames].concat();
         let comb_types = [left_types, &rtypes].concat();
@@ -8587,13 +8587,14 @@ impl Session {
                 with_ordinality,
                 alias,
                 col_aliases,
+                col_defs,
                 ..
             } => {
                 let Some(Expr::Function { name, args, .. }) = exprs.first() else {
                     return Err(SqlError::internal("expected a function call"));
                 };
                 let names = (alias, &col_aliases[..]);
-                self.scan_function(name, args, names, *with_ordinality, params, ctes)
+                self.scan_function(name, args, names, col_defs, *with_ordinality, params, ctes)
             }
             TableFactor::Unnest {
                 exprs,
@@ -8602,6 +8603,7 @@ impl Session {
                 with_ordinality,
                 alias,
                 col_aliases,
+                col_defs,
                 ..
             } if matches!(
                 exprs.as_slice(),
@@ -8616,6 +8618,7 @@ impl Session {
                     args,
                     alias,
                     col_aliases,
+                    col_defs,
                     *with_ordinality,
                     params,
                     ctes,
@@ -8626,8 +8629,14 @@ impl Session {
                 with_ordinality,
                 alias,
                 col_aliases,
+                col_defs,
                 ..
             } => {
+                if !col_defs.is_empty() {
+                    return Err(SqlError::syntax(
+                        "a column definition list is only allowed for functions returning \"record\"",
+                    ));
+                }
                 let outer = self.outer();
                 let env = RowEnv {
                     col_names: &[],
@@ -10490,6 +10499,9 @@ impl Session {
                     }
                 }
                 Ok(Value::Null)
+            }
+            Expr::Function { name, args, .. } if srf::is_populate_record_scalar(name) => {
+                self.eval_populate_record_scalar(name, args, env, ctes)
             }
             Expr::Function { name, args, .. } if args.iter().any(contains_subquery) => {
                 if name.eq_ignore_ascii_case("coalesce") {
@@ -14652,6 +14664,8 @@ fn is_session_function(name: &str) -> bool {
             | "pg_notify"
             | "pg_basetype"
             | "pg_relation_is_updatable"
+            | "json_populate_record"
+            | "jsonb_populate_record"
     ) || is_sequence_function(name)
         || is_kvist_session_fn(name)
         || !is_builtin(name)

@@ -1556,6 +1556,9 @@ pub enum TableFactor {
         alias: Option<String>,
         #[serde(default)]
         col_aliases: Vec<String>,
+        /// Typed column-definition list: `AS alias (col1 type1, col2 type2)` or `AS (col1 type1, ...)`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        col_defs: Vec<RowField>,
         #[serde(default)]
         lateral: bool,
     },

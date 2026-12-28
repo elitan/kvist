@@ -258,6 +258,7 @@ impl<'a> UsedNames<'a> {
                 with_ordinality: _,
                 alias: _,
                 col_aliases: _,
+                col_defs: _,
                 lateral: _,
             } => self.exprs(exprs),
         }

@@ -22,7 +22,8 @@ use crate::ast::{
     SetExpr, TableFactor, UnaryOp, WindowSpec,
 };
 use crate::builtins::is_builtin;
-use crate::catalog::format_expr_sql;
+use crate::catalog::{format_expr_sql, format_type_sql};
+use crate::composite::RowField;
 use crate::eval::{RowEnv, eval_expr, pg_quote_ident};
 use crate::executor::{
     default_expr_name, for_each_child_mut, is_ordered_set, is_sequence_function,
@@ -370,12 +371,45 @@ fn format_table(table: &TableFactor) -> String {
             with_ordinality,
             alias,
             col_aliases,
+            col_defs,
             lateral,
         } => {
             let mut sql = match exprs.as_slice() {
                 [call] if *without_unnest => format_expr_sql(call),
                 exprs => format!("unnest({})", list(exprs, ", ", format_expr_sql)),
             };
+            if !col_defs.is_empty() {
+                let defs = format_col_defs(col_defs);
+                let lateral = if *lateral { "LATERAL " } else { "" };
+                return if !col_aliases.is_empty() {
+                    let ord = if *with_ordinality {
+                        " WITH ORDINALITY"
+                    } else {
+                        ""
+                    };
+                    let alias = match alias {
+                        None => String::new(),
+                        Some(a) => format!(" AS {}", pg_quote_ident(a)),
+                    };
+                    format!(
+                        "{lateral}{sql} AS ({defs}){ord}{alias}({})",
+                        quoted_list(col_aliases)
+                    )
+                } else if *with_ordinality {
+                    match alias {
+                        Some(a) => format!(
+                            "{lateral}{sql} WITH ORDINALITY AS {}({defs})",
+                            pg_quote_ident(a)
+                        ),
+                        None => format!("{lateral}{sql} WITH ORDINALITY AS ({defs})"),
+                    }
+                } else {
+                    match alias {
+                        Some(a) => format!("{lateral}{sql} AS {}({defs})", pg_quote_ident(a)),
+                        None => format!("{lateral}{sql} AS ({defs})"),
+                    }
+                };
+            }
             if *with_ordinality {
                 sql.push_str(" WITH ORDINALITY");
             }
@@ -392,6 +426,19 @@ fn format_table(table: &TableFactor) -> String {
         columns => format!("({})", quoted_list(columns)),
     };
     format!("{lateral}{sql}{alias}{columns}")
+}
+
+fn format_col_defs(defs: &[RowField]) -> String {
+    list(defs, ", ", |f| {
+        let precision = f.char_max_length.or(f.numeric_precision.map(u32::from));
+        let dt = format_type_sql(
+            &f.data_type,
+            precision,
+            f.numeric_scale,
+            f.type_name.as_deref(),
+        );
+        format!("{} {dt}", pg_quote_ident(&f.name))
+    })
 }
 
 fn format_order_by(items: &[OrderByExpr]) -> String {

@@ -2212,43 +2212,85 @@ impl Parser {
         schema: Option<String>,
         name: String,
     ) -> SqlResult<Statement> {
+        let fields = self.parse_col_def_list_or_empty()?;
+        Ok(Statement::CreateComposite {
+            schema,
+            name,
+            fields,
+        })
+    }
+
+    /// `(col1 type1 [, col2 type2 ...])`, allowing empty `()` for `CREATE TYPE ... AS ()`.
+    fn parse_col_def_list_or_empty(&mut self) -> SqlResult<Vec<RowField>> {
         self.expect(&Token::LParen)?;
         let mut fields = Vec::new();
         while !self.eat(&Token::RParen) {
             if !fields.is_empty() {
                 self.expect(&Token::Comma)?;
             }
-            let name = self.parse_ident()?;
-            let (
-                data_type,
-                is_serial,
-                numeric_precision,
-                numeric_scale,
-                type_name,
-                char_max_length,
-            ) = self.parse_data_type_detailed()?;
-            if is_serial {
-                return Err(SqlError::Pg {
-                    code: "42704",
-                    message: "type \"serial\" does not exist".into(),
-                });
+            fields.push(self.parse_row_field()?);
+        }
+        Ok(fields)
+    }
+
+    /// Non-empty `(col1 type1 [, col2 type2 ...])` for `FROM` function column-definition lists.
+    fn parse_col_def_list(&mut self) -> SqlResult<Vec<RowField>> {
+        self.expect(&Token::LParen)?;
+        let mut fields = Vec::new();
+        loop {
+            fields.push(self.parse_row_field()?);
+            if !self.eat(&Token::Comma) {
+                break;
             }
-            if self.eat_kw("COLLATE") {
-                self.parse_object_name()?;
+        }
+        self.expect(&Token::RParen)?;
+        Ok(fields)
+    }
+
+    /// Either `(c1, c2)` (untyped column aliases) or `(c1 type1, c2 type2)` (typed column definitions).
+    fn parse_col_alias_or_def_list(&mut self) -> SqlResult<(Vec<String>, Vec<RowField>)> {
+        self.expect(&Token::LParen)?;
+        let first_name = self.parse_ident()?;
+        if matches!(self.peek(), Token::Comma | Token::RParen) {
+            let mut aliases = vec![first_name];
+            while self.eat(&Token::Comma) {
+                aliases.push(self.parse_ident()?);
             }
-            fields.push(RowField {
-                name,
-                data_type,
-                type_name,
-                numeric_precision,
-                numeric_scale,
-                char_max_length,
+            self.expect(&Token::RParen)?;
+            return Ok((aliases, Vec::new()));
+        }
+        let mut fields = vec![self.parse_row_field_rest(first_name)?];
+        while self.eat(&Token::Comma) {
+            fields.push(self.parse_row_field()?);
+        }
+        self.expect(&Token::RParen)?;
+        Ok((Vec::new(), fields))
+    }
+
+    fn parse_row_field(&mut self) -> SqlResult<RowField> {
+        let name = self.parse_ident()?;
+        self.parse_row_field_rest(name)
+    }
+
+    fn parse_row_field_rest(&mut self, name: String) -> SqlResult<RowField> {
+        let (data_type, is_serial, numeric_precision, numeric_scale, type_name, char_max_length) =
+            self.parse_data_type_detailed()?;
+        if is_serial {
+            return Err(SqlError::Pg {
+                code: "42704",
+                message: "type \"serial\" does not exist".into(),
             });
         }
-        Ok(Statement::CreateComposite {
-            schema,
+        if self.eat_kw("COLLATE") {
+            self.parse_object_name()?;
+        }
+        Ok(RowField {
             name,
-            fields,
+            data_type,
+            type_name,
+            numeric_precision,
+            numeric_scale,
+            char_max_length,
         })
     }
 
@@ -5634,10 +5676,12 @@ impl Parser {
                 with_ordinality,
                 alias,
                 col_aliases,
+                col_defs: Vec::new(),
                 lateral,
             });
         }
         // Generic table-valued function in FROM: e.g. `pg_catalog.pg_partition_ancestors(x) [WITH ORDINALITY] [AS a(c1, c2)]`
+        // or `jsonb_to_recordset(x) [AS] a(c1 int, c2 text)` or `jsonb_to_recordset(x) AS (c1 int, c2 text)`
         if self.eat(&Token::LParen) {
             let mut args = Vec::new();
             if !matches!(self.peek(), Token::RParen) {
@@ -5655,20 +5699,56 @@ impl Parser {
             if !is_builtin(&name) {
                 lateral = lateral || args.iter().any(may_use_tables);
             }
-            let with_ordinality = if self.is_kw("WITH") && self.is_kw_at(1, "ORDINALITY") {
+            let mut col_defs = Vec::new();
+            let (with_ordinality, mut alias, col_aliases) = if self.is_kw("AS")
+                && matches!(self.peek_at(1), Token::LParen)
+            {
                 self.next();
-                self.next();
-                true
+                col_defs = self.parse_col_def_list()?;
+                let with_ordinality = if self.is_kw("WITH") && self.is_kw_at(1, "ORDINALITY") {
+                    self.next();
+                    self.next();
+                    true
+                } else {
+                    false
+                };
+                let alias = self.parse_optional_alias(AFTER_TABLE)?;
+                let col_aliases = if alias.is_some() && matches!(self.peek(), Token::LParen) {
+                    self.parse_ident_list()?
+                } else {
+                    Vec::new()
+                };
+                (with_ordinality, alias, col_aliases)
             } else {
-                false
-            };
-            let mut alias = self.parse_optional_alias(AFTER_TABLE)?;
-            let col_aliases = if alias.is_some() && matches!(self.peek(), Token::LParen) {
-                self.parse_ident_list()?
-            } else {
-                Vec::new()
+                let with_ordinality = if self.is_kw("WITH") && self.is_kw_at(1, "ORDINALITY") {
+                    self.next();
+                    self.next();
+                    true
+                } else {
+                    false
+                };
+                if self.is_kw("AS") && matches!(self.peek_at(1), Token::LParen) {
+                    self.next();
+                    col_defs = self.parse_col_def_list()?;
+                    (with_ordinality, None, Vec::new())
+                } else {
+                    let alias = self.parse_optional_alias(AFTER_TABLE)?;
+                    let col_aliases = if alias.is_some() && matches!(self.peek(), Token::LParen) {
+                        let (aliases, defs) = self.parse_col_alias_or_def_list()?;
+                        col_defs = defs;
+                        aliases
+                    } else {
+                        Vec::new()
+                    };
+                    (with_ordinality, alias, col_aliases)
+                }
             };
             if let Some(columns) = empty_set_columns(&name) {
+                if !col_defs.is_empty() {
+                    return Err(SqlError::syntax(
+                        "a column definition list is only allowed for functions returning \"record\"",
+                    ));
+                }
                 return Ok(TableFactor::Subquery {
                     query: Box::new(select_no_rows(columns)),
                     alias: alias.or(Some(name)),
@@ -5696,6 +5776,7 @@ impl Parser {
                 with_ordinality,
                 alias,
                 col_aliases,
+                col_defs,
                 lateral,
             });
         }

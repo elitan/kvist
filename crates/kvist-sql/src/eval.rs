@@ -1454,6 +1454,11 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 s.chars().skip(skip).take(keep).collect()
             }))
         }
+        "json_to_record" | "jsonb_to_record" | "json_to_recordset" | "jsonb_to_recordset" => {
+            Err(SqlError::syntax(
+                "a column definition list is required for functions returning \"record\"",
+            ))
+        }
         "jsonb_array_elements"
         | "jsonb_array_elements_text"
         | "json_array_elements"
@@ -1465,6 +1470,10 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         | "jsonb_object_keys"
         | "json_object_keys"
         | "jsonb_path_query"
+        | "json_populate_record"
+        | "jsonb_populate_record"
+        | "json_populate_recordset"
+        | "jsonb_populate_recordset"
         | "regexp_matches"
         | "regexp_split_to_table"
         | "string_to_table" => Err(srf_not_allowed()),
