@@ -1381,6 +1381,24 @@ impl Session {
                     let mut ov = OverlayView::new(v);
                     ov.apply_batch(&wb);
                     for idx in &table.indexes {
+                        if idx.method == IndexMethod::Hnsw && !hnsw_force_row_by_row() {
+                            let mut builder =
+                                HnswBuilder::new((table.id, idx.id), idx.metric, &sess.interrupt);
+                            let col = idx.columns.first().copied();
+                            for (rk, row) in &new_rows {
+                                sess.interrupt.tick()?;
+                                if !index_matches_where(sess, &table, idx, row)? {
+                                    continue;
+                                }
+                                if let Some(cidx) = col
+                                    && let Value::Vector(vec) = &row[cidx]
+                                {
+                                    builder.insert(rk, vec)?;
+                                }
+                            }
+                            builder.finish(&mut wb)?;
+                            continue;
+                        }
                         let mut seen = HashSet::new();
                         for (rk, row) in &new_rows {
                             sess.interrupt.tick()?;
@@ -3340,6 +3358,45 @@ impl Session {
         Ok(())
     }
 
+    /// Build a fresh HNSW index by streaming only the needed columns into one in-memory graph,
+    /// then writing the header and each node once into `wb`.
+    fn build_hnsw_index(
+        &self,
+        wb: &mut WriteBatch,
+        schema: &TableSchema,
+        idx: &IndexSchema,
+    ) -> SqlResult<()> {
+        let mut used = vec![false; schema.columns.len()];
+        let col = idx.columns.first().copied();
+        if let Some(cidx) = col {
+            used[cidx] = true;
+        }
+        if let Some(pred) = &idx.where_clause {
+            let names = column_bindings(schema, &schema.name);
+            super::stream::mark_columns(pred, &names, &mut used);
+        }
+        let end = used.iter().rposition(|&u| u).map_or(0, |i| i + 1);
+        let columns = used
+            .contains(&false)
+            .then(|| Columns::new(schema.id, used.clone()));
+        let decoder = RowDecoder::new(schema);
+        let mut row = row_not_loaded(schema.id, schema.columns.len());
+        let mut builder = HnswBuilder::new((schema.id, idx.id), idx.metric, &self.interrupt);
+        self.stream_table_keyed_rows(schema, columns.as_ref(), |rk, raw| {
+            decoder.decode_into_mask(raw, &used, end, &mut row)?;
+            if !index_matches_where(self, schema, idx, &row)? {
+                return Ok(true);
+            }
+            if let Some(cidx) = col
+                && let Value::Vector(vec) = &row[cidx]
+            {
+                builder.insert(rk, vec)?;
+            }
+            Ok(true)
+        })?;
+        builder.finish(wb)
+    }
+
     /// Replace all rows and index entries of a table, for example because its primary key changed.
     /// `rows` holds the current keys, or with `rekey` those of rows that get a new key even
     /// without a primary key. Returns the rows with their new keys.
@@ -4609,6 +4666,11 @@ impl Session {
         if index_entries::is_simple(&schema, &idx) && self.use_parallel_index(&schema)? {
             let forgotten = self.start_index(&mut wb, &schema, &idx)?;
             self.add_index_entries(&mut wb, &schema, &idx)?;
+            schema.indexes.push(idx);
+            effects.all_changes_distinct = forgotten.is_empty() && self.has_clean_tx();
+        } else if idx.method == IndexMethod::Hnsw && !hnsw_force_row_by_row() {
+            let forgotten = self.start_index(&mut wb, &schema, &idx)?;
+            self.build_hnsw_index(&mut wb, &schema, &idx)?;
             schema.indexes.push(idx);
             effects.all_changes_distinct = forgotten.is_empty() && self.has_clean_tx();
         } else {

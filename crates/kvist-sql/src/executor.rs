@@ -40,11 +40,11 @@ use crate::memory::{
     estimate_row_bytes, estimate_value_bytes,
 };
 use crate::multimodal::{
-    HnswSearch, VectorMetric, add_fts_changes_from, fts_bm25_search, fts_delete_doc,
+    HnswBuilder, HnswSearch, VectorMetric, add_fts_changes_from, fts_bm25_search, fts_delete_doc,
     fts_docs_of_totals, fts_index_prefix, fts_insert_doc, gin_delete_doc, gin_delete_lexemes,
     gin_entry_row_key, gin_index_prefix, gin_insert_doc, gin_insert_lexemes, gin_search_contains,
-    gin_search_trigrams, gin_search_tsquery, hnsw_delete, hnsw_index_prefix, hnsw_insert,
-    hnsw_search_width, trigram_keys,
+    gin_search_trigrams, gin_search_tsquery, hnsw_delete, hnsw_force_row_by_row, hnsw_index_prefix,
+    hnsw_insert, hnsw_search_width, trigram_keys,
 };
 use crate::numeric::PgNumeric;
 use crate::old_keys::{
@@ -4322,6 +4322,16 @@ impl Session {
         columns: Option<&Columns<'_>>,
         mut f: impl FnMut(&[u8]) -> SqlResult<bool>,
     ) -> SqlResult<()> {
+        self.stream_table_keyed_rows(table, columns, |_, raw| f(raw))
+    }
+
+    /// Like [`Self::stream_table_rows`], also passing each row's logical (un-prefixed) key.
+    fn stream_table_keyed_rows(
+        &self,
+        table: &TableSchema,
+        columns: Option<&Columns<'_>>,
+        mut f: impl FnMut(&[u8], &[u8]) -> SqlResult<bool>,
+    ) -> SqlResult<()> {
         let start = row_prefix(table.id);
         let end = next_prefix(&start);
         if limits_scans() || cfg!(test) {
@@ -4329,6 +4339,7 @@ impl Session {
         }
         let shorten = columns.map(|c| |row: &mut ValueReader<'_>| c.shorten(row));
         let shorten = shorten.as_ref().map(|s| s as &Shorten<'_>);
+        let db_prefix = self.db_prefix.len();
         let start = self.scope_physical_key(&start);
         let end = end.map(|k| self.scope_physical_key(&k));
         let range = (Some(start.as_slice()), end.as_deref());
@@ -4347,9 +4358,9 @@ impl Session {
                 Overlay::new().snapshot_range(range.0, range.1),
             ),
         };
-        range_overlay.for_each_in_range(&snap, shorten, |_, raw| {
+        range_overlay.for_each_in_range(&snap, shorten, |k, raw| {
             self.interrupt.tick()?;
-            f(raw)
+            f(&k[db_prefix..], raw)
         })
     }
 

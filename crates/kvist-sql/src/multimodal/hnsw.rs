@@ -13,7 +13,7 @@
 //! fall back to comparing every vector when a graph yields too few.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::rc::Rc;
 
 use kvist_store::WriteBatch;
@@ -207,6 +207,8 @@ struct Graph<'a, V: KvView + ?Sized> {
     slots: Vec<Slot>,
     ids: HashMap<Rc<[u8]>, NodeId>,
     changed: BTreeSet<NodeId>,
+    visited: Vec<u32>,
+    visit_gen: u32,
 }
 
 impl<'a, V: KvView + ?Sized> Graph<'a, V> {
@@ -241,7 +243,33 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
             slots: Vec::new(),
             ids: HashMap::new(),
             changed: BTreeSet::new(),
+            visited: Vec::new(),
+            visit_gen: 0,
         }
+    }
+
+    fn next_visit_gen(&mut self) -> u32 {
+        self.visit_gen = self.visit_gen.wrapping_add(1);
+        if self.visit_gen == 0 {
+            self.visited.fill(0);
+            self.visit_gen = 1;
+        }
+        if self.visited.len() < self.slots.len() {
+            self.visited.resize(self.slots.len(), 0);
+        }
+        self.visit_gen
+    }
+
+    fn mark_visited(&mut self, id: NodeId, visit_gen: u32) -> bool {
+        if id >= self.visited.len() {
+            self.visited.resize(id + 1, 0);
+        }
+        let slot = &mut self.visited[id];
+        if *slot == visit_gen {
+            return false;
+        }
+        *slot = visit_gen;
+        true
     }
 
     fn id_of(&mut self, key: &[u8]) -> NodeId {
@@ -428,11 +456,12 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
         ef: usize,
         layer: usize,
     ) -> SqlResult<Vec<Candidate>> {
-        let mut seen: HashSet<NodeId> = HashSet::new();
+        let visit_gen = self.next_visit_gen();
         let mut open: BinaryHeap<Reverse<Candidate>> = BinaryHeap::new();
         let mut found: BinaryHeap<Candidate> = BinaryHeap::new();
+        let mut neighbors: Vec<NodeId> = Vec::with_capacity(MAX_LINKS);
         for &id in from {
-            if seen.insert(id) {
+            if self.mark_visited(id, visit_gen) {
                 let candidate = self.candidate(query, id)?;
                 open.push(Reverse(candidate.clone()));
                 found.push(candidate);
@@ -443,9 +472,11 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
             if found.len() >= ef && found.peek().is_some_and(|worst| current > *worst) {
                 break;
             }
-            for id in self.links(current.id, layer).to_vec() {
+            neighbors.clear();
+            neighbors.extend_from_slice(self.links(current.id, layer));
+            for &id in &neighbors {
                 self.interrupt.tick()?;
-                if !seen.insert(id) || !self.load(id)? {
+                if !self.mark_visited(id, visit_gen) || !self.load(id)? {
                     continue;
                 }
                 let candidate = self.candidate(query, id)?;
@@ -714,7 +745,17 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
     }
 
     fn encode_node(&self, node: &Node) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + node.vector.len() * 4 + 64);
+        let links_len: usize = node
+            .layers
+            .iter()
+            .map(|links| {
+                2 + links
+                    .iter()
+                    .map(|&id| 2 + self.slots[id].key.len())
+                    .sum::<usize>()
+            })
+            .sum();
+        let mut out = Vec::with_capacity(2 + node.vector.len() * 4 + 1 + links_len);
         out.extend_from_slice(&(node.vector.len() as u16).to_le_bytes());
         for v in &node.vector {
             out.extend_from_slice(&v.to_le_bytes());
@@ -729,6 +770,131 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
             }
         }
         out
+    }
+}
+
+/// Empty view for building a fresh HNSW index in memory without store lookups.
+struct EmptyView;
+
+impl KvView for EmptyView {
+    fn kv_get(&self, _: &[u8]) -> SqlResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    fn kv_scan_prefix(&self, _: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        Ok(Vec::new())
+    }
+
+    fn kv_range(&self, _: Option<&[u8]>, _: Option<&[u8]>) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        Ok(Vec::new())
+    }
+
+    fn kv_rough_size(&self, _: Option<&[u8]>, _: Option<&[u8]>) -> SqlResult<u64> {
+        Ok(0)
+    }
+}
+
+static EMPTY_VIEW: EmptyView = EmptyView;
+
+#[cfg(test)]
+thread_local!(static FORCE_HNSW_ROW_BY_ROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+#[cfg(test)]
+type FinishNodeHook = Box<dyn FnMut()>;
+
+#[cfg(test)]
+thread_local!(
+    static ON_HNSW_FINISH_NODE: std::cell::RefCell<Option<FinishNodeHook>> =
+        const { std::cell::RefCell::new(None) };
+);
+
+/// Test-only switch to force `CREATE INDEX ... USING hnsw` onto the per-row `hnsw_insert` path.
+#[inline]
+pub(crate) fn hnsw_force_row_by_row() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_HNSW_ROW_BY_ROW.get()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Builds a fresh HNSW index in memory and writes each node once at the end.
+pub struct HnswBuilder<'a> {
+    table_id: u32,
+    index_id: u32,
+    graph: Graph<'a, EmptyView>,
+}
+
+impl<'a> HnswBuilder<'a> {
+    pub fn new(
+        (table_id, index_id): (u32, u32),
+        metric: VectorMetric,
+        interrupt: &'a Interrupt,
+    ) -> Self {
+        let meta = Meta {
+            metric,
+            ..Meta::default()
+        };
+        Self {
+            table_id,
+            index_id,
+            graph: Graph::with_meta(&EMPTY_VIEW, table_id, index_id, meta, interrupt),
+        }
+    }
+
+    /// Adds a vector to the in-memory graph.
+    pub fn insert(&mut self, row_key: &[u8], vector: &[f32]) -> SqlResult<()> {
+        self.graph.interrupt.check()?;
+        // Nodes hold the number of dimensions in 16 bits.
+        if vector.len() > MAX_VECTOR_DIM {
+            return Err(SqlError::Pg {
+                code: "54000",
+                message: format!("vector cannot have more than {MAX_VECTOR_DIM} dimensions"),
+            });
+        }
+        self.graph.insert(row_key, vector)
+    }
+
+    /// Serializes the finished graph into `batch`, writing the header and each node once.
+    /// Does nothing if no vectors were inserted.
+    pub fn finish(mut self, batch: &mut WriteBatch) -> SqlResult<()> {
+        self.graph.interrupt.check()?;
+        if self.graph.meta.node_count == 0 {
+            return Ok(());
+        }
+        self.graph.visited = Vec::new();
+        self.graph.ids = HashMap::new();
+        let meta = self.graph.meta.encode();
+        batch.put(meta_key(self.table_id, self.index_id), meta);
+        let changed = std::mem::take(&mut self.graph.changed);
+        for id in changed {
+            #[cfg(test)]
+            ON_HNSW_FINISH_NODE.with(|hook| {
+                if let Some(f) = hook.borrow_mut().as_mut() {
+                    f();
+                }
+            });
+            self.graph.interrupt.tick()?;
+            let key = self.graph.node_key(&self.graph.slots[id].key);
+            let value = match &self.graph.slots[id].node {
+                SlotState::Loaded(node) => Some(self.graph.encode_node(node)),
+                _ => None,
+            };
+            // Release vector and link buffers as each node moves into `batch`.
+            if let SlotState::Loaded(node) = &mut self.graph.slots[id].node {
+                node.vector = Vec::new();
+                node.layers = Vec::new();
+            }
+            match value {
+                Some(value) => batch.put(key, value),
+                None => batch.delete(key),
+            };
+        }
+        self.graph.interrupt.check()?;
+        Ok(())
     }
 }
 
