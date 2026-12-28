@@ -11,8 +11,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: trace-main, sha: 41335834cecfd73221bb41f62a5c71a763dd032e, with: "" }
-          - { name: trace-pr, sha: 9968c5c74011d661cd3eef2912c082c8035b5a92, with: "" }
+          - { name: main-f41, sha: f41e5f91110a6c8b7bd2b6705cf418e1f22cf9ea, with: "" }
+          - { name: admit, sha: e46b2af6af2a882bad7fbad7d946d1564e31c353, with: "" }
+          - { name: no-admit, sha: 6028bc09786e085321b2447040578c9b5b8ca387, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
