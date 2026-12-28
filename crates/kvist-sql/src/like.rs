@@ -391,7 +391,7 @@ enum ExactMatcher {
     Exact(Box<[u8]>),
     Prefix(Box<[u8]>),
     Suffix(Box<[u8]>),
-    Contains(memmem::Finder<'static>),
+    Contains(Box<memmem::Finder<'static>>),
     Literals {
         prefix: Option<Box<[u8]>>,
         suffix: Option<Box<[u8]>>,
@@ -482,7 +482,9 @@ impl ExactMatcher {
                     (true, true) => Self::Exact(lit),
                     (true, false) => Self::Prefix(lit),
                     (false, true) => Self::Suffix(lit),
-                    (false, false) => Self::Contains(memmem::Finder::new(&lit).into_owned()),
+                    (false, false) => {
+                        Self::Contains(Box::new(memmem::Finder::new(&lit).into_owned()))
+                    }
                 };
             }
             let prefix = anchored_start.then(|| lits.remove(0));
