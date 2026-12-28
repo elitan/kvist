@@ -61,6 +61,7 @@ pub enum Statement {
         cascade: bool,
     },
     CreateTable(CreateTableStmt),
+    CreateTableAs(CreateTableAsStmt),
     DropTables {
         names: Vec<(Option<String>, String)>,
         if_exists: bool,
@@ -670,6 +671,35 @@ pub struct CreateTableStmt {
     pub if_not_exists: bool,
     pub columns: Vec<ColumnDef>,
     pub table_constraints: Vec<TableConstraint>,
+    pub likes: Vec<TableLike>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateTableAsStmt {
+    pub schema: Option<String>,
+    pub name: String,
+    pub if_not_exists: bool,
+    pub columns: Vec<String>,
+    pub query: Box<Query>,
+    pub with_data: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LikeOptions {
+    pub defaults: bool,
+    pub constraints: bool,
+    pub indexes: bool,
+    pub identity: bool,
+    pub generated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TableLike {
+    pub schema: Option<String>,
+    pub table: String,
+    pub options: LikeOptions,
+    /// Number of regular `ColumnDef`s parsed before this `LIKE` clause, to preserve column order.
+    pub insert_at: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

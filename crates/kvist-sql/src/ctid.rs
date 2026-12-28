@@ -24,6 +24,7 @@ pub(crate) fn statement_uses_ctid(stmt: &Statement) -> CtidUse {
     let mut f = Finder::default();
     match stmt {
         Statement::Query(q) => f.query(q),
+        Statement::CreateTableAs(ctas) => f.query(&ctas.query),
         Statement::Insert(i) => f.insert(i),
         Statement::Update(u) => f.update(u),
         Statement::Delete(d) => f.delete(d),
