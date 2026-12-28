@@ -1880,10 +1880,30 @@ impl Session {
         if !self.has_catalog_version() {
             return self.with_view(load);
         }
-        let mut key = name.to_ascii_lowercase();
-        if let Some(s) = schema {
-            key = format!("{}\0{key}", s.to_ascii_lowercase());
+        let key = table_cache_key(schema, name);
+        if let Some(found) = self.cached_table(&key) {
+            return Ok(Some(found));
         }
+        // Miss: load from the snapshot and cache under the version that snapshot belongs to.
+        let ver = match &self.tx {
+            Some(tx) => tx.cat_ver,
+            None => self.statement_snapshot()?.1,
+        };
+        // `None` if the name stands for a view, so the cache never has a table that is hidden by one.
+        let Some(schema) = load(&self.base_view()?)? else {
+            return Ok(None);
+        };
+        let mut cache = self.schema_cache.borrow_mut();
+        if cache.0 != ver {
+            *cache = (ver, HashMap::new());
+        }
+        cache.1.insert(key, Arc::clone(&schema));
+        Ok(Some(schema))
+    }
+
+    /// A table that the session has looked up before, if the running statement still sees it like
+    /// that. Requires `has_catalog_version`.
+    fn cached_table(&self, key: &str) -> Option<Arc<TableSchema>> {
         let ver = match &self.tx {
             Some(tx) => tx.cat_ver,
             None => {
@@ -1895,31 +1915,12 @@ impl Session {
                     .unwrap_or_else(|| self.catalog_version())
             }
         };
-        {
-            let cache = self.schema_cache.borrow();
-            if cache.0 == ver
-                && let Some(s) = cache.1.get(&key)
-            {
-                if self.in_statement && self.tx.is_none() {
-                    self.statement.borrow_mut().cat_ver = Some(ver);
-                }
-                return Ok(Some(Arc::clone(s)));
-            }
+        let cache = self.schema_cache.borrow();
+        let found = cache.1.get(key).filter(|_| cache.0 == ver)?;
+        if self.in_statement && self.tx.is_none() {
+            self.statement.borrow_mut().cat_ver = Some(ver);
         }
-        // Miss: load from the snapshot and cache under the version that snapshot belongs to.
-        let ver = match &self.tx {
-            Some(tx) => tx.cat_ver,
-            None => self.statement_snapshot()?.1,
-        };
-        let Some(schema) = load(&self.base_view()?)? else {
-            return Ok(None);
-        };
-        let mut cache = self.schema_cache.borrow_mut();
-        if cache.0 != ver {
-            *cache = (ver, HashMap::new());
-        }
-        cache.1.insert(key, Arc::clone(&schema));
-        Ok(Some(schema))
+        Some(Arc::clone(found))
     }
 
     /// Which tables have foreign keys to which, as the running statement sees them.
@@ -7906,12 +7907,26 @@ impl Session {
                     }
                 }
 
-                // Versioned SQL Views (`CREATE VIEW`)
+                // The check of the statement has looked the table up already. A live query has to note
+                // that it reads the catalog.
+                let can_be_cached = as_of.is_none()
+                    && !self.is_tracking_reads()
+                    && (self.in_statement || self.tx.is_some())
+                    && self.has_catalog_version();
+                let cached = can_be_cached
+                    .then(|| self.cached_table(&table_cache_key(schema.as_deref(), name)))
+                    .flatten();
                 let before_view = QueryId::default();
-                let sp = self.search_path();
-                let view_opt = find_view_in(&scoped_view, schema.as_deref(), name, &sp)?;
-                if let Some(vs) = view_opt {
-                    let vs = self.with_offsets(vs)?;
+                let relation = match cached {
+                    Some(table) => Some(Named::Table(table)),
+                    None => {
+                        let path = self.search_path();
+                        find_relation_in(&scoped_view, schema.as_deref(), name, &path)?
+                    }
+                };
+                // Versioned SQL Views (`CREATE VIEW`)
+                if let Some(Named::View(vs)) = relation {
+                    let vs = self.with_offsets(*vs)?;
                     let depth = self.view_depth.get();
                     // A few levels can fill the stack of a debug build.
                     if depth >= MAX_VIEW_DEPTH || self.check_stack().is_err() {
@@ -7943,8 +7958,7 @@ impl Session {
                     return Ok((names, types, qr.rows));
                 }
 
-                let tbl = resolve_table_in_search_path(&scoped_view, schema.as_deref(), name, &sp)?;
-                let Some(tbl) = tbl else {
+                let Some(Named::Table(tbl)) = relation else {
                     let Some(seq) = self.lookup_sequence(schema.as_deref(), name)? else {
                         return Err(SqlError::undefined_table(name));
                     };
@@ -12294,6 +12308,47 @@ pub(crate) fn copy_ops(src: &WriteBatch, dst: &mut WriteBatch) {
                 dst.delete(key.clone());
             }
         }
+    }
+}
+
+/// What a name in `FROM` stands for.
+enum Named {
+    Table(Arc<TableSchema>),
+    View(Box<ViewSchema>),
+}
+
+/// The first table or view with this name in the search path.
+#[inline(never)]
+fn find_relation_in(
+    view: &dyn KvView,
+    schema: Option<&str>,
+    name: &str,
+    search_path: &[String],
+) -> SqlResult<Option<Named>> {
+    let find = |schema: &str| match load_view_in_schema(view, schema, name)? {
+        Some(found) => Ok(Some(Named::View(Box::new(found)))),
+        None => {
+            let table = load_table_in_schema(view, schema, name)?;
+            Ok(table.map(|t| Named::Table(Arc::new(t))))
+        }
+    };
+    if let Some(schema) = schema {
+        return find(schema);
+    }
+    for schema in search_path {
+        if let Some(found) = find(schema)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// The key of a table in the schema cache of a session.
+fn table_cache_key(schema: Option<&str>, name: &str) -> String {
+    let name = name.to_ascii_lowercase();
+    match schema {
+        Some(schema) => format!("{}\0{name}", schema.to_ascii_lowercase()),
+        None => name,
     }
 }
 
