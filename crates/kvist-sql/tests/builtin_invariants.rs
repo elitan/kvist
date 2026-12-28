@@ -15,7 +15,8 @@ use std::sync::Arc;
 use kvist_sql::ast::Expr;
 use kvist_sql::catalog::{
     PREFIX_CAT_COMPOSITE, PREFIX_CAT_DB, PREFIX_CAT_ENUM, PREFIX_CAT_FUNCTION, PREFIX_CAT_META,
-    PREFIX_CAT_SCHEMA, PREFIX_CAT_SEQ, PREFIX_CAT_SEQUENCE, PREFIX_CAT_TABLE, PREFIX_CAT_VIEW,
+    PREFIX_CAT_SCHEMA, PREFIX_CAT_SEQ, PREFIX_CAT_SEQUENCE, PREFIX_CAT_STAT, PREFIX_CAT_TABLE,
+    PREFIX_CAT_VIEW,
 };
 use kvist_sql::diff::{
     CATALOG_DIFF_IGNORED, CATALOG_DIFF_KINDS, DiffOptions, branch_diff, schema_differs,
@@ -343,6 +344,7 @@ fn prefix_bytes_for_const_name(name: &str) -> &'static [u8] {
         "PREFIX_CAT_META" => PREFIX_CAT_META,
         "PREFIX_CAT_SEQUENCE" => PREFIX_CAT_SEQUENCE,
         "PREFIX_CAT_SEQ" => PREFIX_CAT_SEQ,
+        "PREFIX_CAT_STAT" => PREFIX_CAT_STAT,
         "PREFIX_CAT_EXTENSION" => PREFIX_CAT_EXTENSION,
         other => panic!(
             "New catalog prefix `{other}` was added without registering it in diff.rs & builtin_invariants.rs! \

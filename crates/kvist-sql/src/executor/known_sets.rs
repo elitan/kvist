@@ -534,7 +534,9 @@ impl Session {
         Ok(Resolved::Known)
     }
 
-    /// Rough count of rows in `table` that pass `before`, sampled from both ends.
+    /// Rough count of rows in `table` that pass `before`: uses cached `TableStats` in O(1)
+    /// when all `before` checks are estimable column predicates, falling back to sampling from
+    /// both ends otherwise.
     fn estimate_rows_after(
         &self,
         table: &TableSchema,
@@ -542,6 +544,9 @@ impl Session {
         before: &[Check<'_>],
         env: &RowEnv<'_>,
     ) -> SqlResult<Option<u64>> {
+        if let Some(est) = self.estimate_rows_after_with_stats(table, rows, before, env)? {
+            return Ok(Some(est));
+        }
         let decoder = RowDecoder::new(table);
         let start = row_prefix(table.id);
         let after = next_prefix(&start);
@@ -581,6 +586,36 @@ impl Session {
         Ok(Some(
             (rows as u128 * passed.max(1) as u128 / sampled as u128) as u64,
         ))
+    }
+
+    /// O(1) selectivity estimate for `before` using cached `\x01cat/stat/` statistics.
+    /// Returns `None` if the table has not been analyzed or any check cannot be estimated.
+    fn estimate_rows_after_with_stats(
+        &self,
+        table: &TableSchema,
+        rows: u64,
+        before: &[Check<'_>],
+        env: &RowEnv<'_>,
+    ) -> SqlResult<Option<u64>> {
+        if rows == 0 || before.is_empty() {
+            return Ok(None);
+        }
+        let Some(stats) = self.with_scan_view(|v| crate::stats::load_table_stats(v, table.id))?
+        else {
+            return Ok(None);
+        };
+        if stats.row_count == 0 {
+            return Ok(None);
+        }
+        let mut sel = 1.0f64;
+        for check in before {
+            let Some(part) = estimate_check_selectivity(&stats, check, env.params) else {
+                return Ok(None);
+            };
+            sel *= part;
+        }
+        let est = ((rows as f64) * sel.clamp(0.0, 1.0)).round().max(1.0) as u64;
+        Ok(Some(est.min(rows)))
     }
 
     /// Run `EXISTS` for one of the rows, which makes the set once that pays off.
@@ -648,6 +683,27 @@ impl Session {
             found,
         });
         Ok(Resolved::Known)
+    }
+}
+
+fn estimate_check_selectivity(
+    stats: &crate::stats::TableStats,
+    check: &Check<'_>,
+    params: &[Value],
+) -> Option<f64> {
+    match check {
+        Check::Row((_, expr)) => stats.estimate_expr_selectivity(expr, params),
+        Check::And(a, b) => {
+            let sa = estimate_check_selectivity(stats, a, params)?;
+            let sb = estimate_check_selectivity(stats, b, params)?;
+            Some((sa * sb).clamp(0.0, 1.0))
+        }
+        Check::Or(a, b) => {
+            let sa = estimate_check_selectivity(stats, a, params)?;
+            let sb = estimate_check_selectivity(stats, b, params)?;
+            Some((sa + sb - sa * sb).clamp(0.0, 1.0))
+        }
+        Check::Set(_) => None,
     }
 }
 

@@ -241,6 +241,9 @@ impl Session {
                 DependentView::MatView(table) => {
                     wb.delete(table.catalog_key());
                     self.delete_table_data(wb, &table)?;
+                    self.with_view(|v| {
+                        crate::stats::delete_table_stats_if_present(v, wb, table.id)
+                    })?;
                     effects.scanned.push(table.id);
                     effects.rekeyed.push(table.id);
                     effects.unread.push((table.schema, table.name));

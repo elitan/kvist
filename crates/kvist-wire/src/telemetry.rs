@@ -1026,7 +1026,10 @@ mod tests {
         let query = t.query("INSERT INTO t VALUES (1)").unwrap();
         let running = t.begin(Some(&query), &session);
         assert_eq!(telemetry.sessions()[0].state, SessionState::Active);
-        let insert = Statement::Analyze;
+        let insert = Statement::Analyze {
+            verbose: false,
+            targets: Vec::new(),
+        };
         let done = Ok(Affected::from_tag("INSERT 0 3"));
         t.end(running, Some(&query), &session, &insert, &done);
         t.ready(&session);

@@ -1319,6 +1319,13 @@ impl Session {
             if !with_data {
                 let mut wb = WriteBatch::new(&sess.branch).with_message(&message);
                 sess.delete_table_data(&mut wb, &table)?;
+                if sess
+                    .with_view(|v| crate::stats::load_table_stats(v, table.id))?
+                    .is_some()
+                {
+                    let empty = crate::stats::TableStats::empty(sess.now_us() / 1_000);
+                    crate::stats::save_table_stats_to_batch(&mut wb, table.id, &empty)?;
+                }
                 table.matview_populated = false;
                 save_table_to_batch(&mut wb, &table)?;
                 sess.commit_or_stage(wb, Effects::redefining(&table))?;
@@ -1439,6 +1446,7 @@ impl Session {
         for t in &dropped {
             wb.delete(t.catalog_key());
             self.delete_table_data(&mut wb, t)?;
+            self.with_view(|v| crate::stats::delete_table_stats_if_present(v, &mut wb, t.id))?;
         }
         self.commit_and_drop(wb, effects, functions)?;
         self.schema_cache.get_mut().1.clear();
@@ -1739,6 +1747,7 @@ impl Session {
         for t in &dropped {
             wb.delete(t.catalog_key());
             self.delete_table_data(&mut wb, t)?;
+            self.with_view(|v| crate::stats::delete_table_stats_if_present(v, &mut wb, t.id))?;
         }
         self.commit_and_drop(wb, effects, functions)?;
         Ok(QueryResult::empty("DROP TABLE"))
@@ -1795,9 +1804,17 @@ impl Session {
     }
 
     fn truncate(&mut self, tables: &[TableSchema], restart_identity: bool) -> SqlResult<()> {
+        let now_ms = self.now_us() / 1_000;
         let mut wb = WriteBatch::new(&self.branch).with_message("TRUNCATE TABLE");
         for t in tables {
             self.delete_table_data(&mut wb, t)?;
+            if self
+                .with_view(|v| crate::stats::load_table_stats(v, t.id))?
+                .is_some()
+            {
+                let empty = crate::stats::TableStats::empty(now_ms);
+                crate::stats::save_table_stats_to_batch(&mut wb, t.id, &empty)?;
+            }
             if t.has_missing_defaults() {
                 let mut cleared = t.clone();
                 cleared.clear_missing_defaults();
@@ -3552,6 +3569,7 @@ impl Session {
         self.drop_stale_references(wb, &before, schema, cascade, &what, &what)?;
 
         // Everything else refers to columns by position.
+        self.drop_column_stats(wb, schema.id, name)?;
         schema.columns.remove(c);
         for i in (schema.primary_key.iter_mut())
             .chain(schema.unique_constraints.iter_mut().flatten())
@@ -3897,6 +3915,18 @@ impl Session {
                 *column = new.to_string();
             }
         })?;
+        if let Some(mut stats) = self.load_stats_with_batch(wb, schema.id)? {
+            let mut renamed = false;
+            for col in &mut stats.columns {
+                if col.column_name.eq_ignore_ascii_case(&old) {
+                    col.column_name = new.to_string();
+                    renamed = true;
+                }
+            }
+            if renamed {
+                crate::stats::save_table_stats_to_batch(wb, schema.id, &stats)?;
+            }
+        }
         self.update_references(wb, schema, |fk| {
             for c in &mut fk.ref_columns {
                 if c.eq_ignore_ascii_case(&old) {
@@ -4184,6 +4214,9 @@ impl Session {
                     let (schema_changed, rules) =
                         self.apply_column_type_metadata(&mut next, c, next_col, is_other_type)?;
                     if !schema_changed && rules.is_empty() {
+                        if is_other_type {
+                            self.drop_column_stats(wb, schema.id, &old_name)?;
+                        }
                         self.record_table_range(schema.id);
                         *schema = next;
                         return Ok(());
@@ -4198,6 +4231,9 @@ impl Session {
                         let (schema_changed, rules) =
                             self.apply_column_type_metadata(&mut next, c, next_col, is_other_type)?;
                         if !schema_changed && rules.is_empty() {
+                            if is_other_type {
+                                self.drop_column_stats(wb, schema.id, &old_name)?;
+                            }
                             *schema = next;
                             return Ok(());
                         }
@@ -4236,13 +4272,20 @@ impl Session {
             schema.clear_missing_defaults();
         }
         changed |= schema_changed;
+        let invalidate_stats = is_other_type || using.is_some() || is_generated;
         if !changed && rules.is_empty() {
+            if invalidate_stats {
+                self.drop_column_stats(wb, schema.id, &old_name)?;
+            }
             return Ok(());
         }
         for (_, row) in &mut rows {
             rules.apply(self, schema, None, row)?;
         }
         if !changed && !is_generated {
+            if invalidate_stats {
+                self.drop_column_stats(wb, schema.id, &old_name)?;
+            }
             return Ok(());
         }
         let validated_checks: Vec<(usize, Expr)> = schema
@@ -4274,7 +4317,46 @@ impl Session {
             }
         }
         schema.clear_missing_defaults();
+        if invalidate_stats {
+            self.drop_column_stats(wb, schema.id, &old_name)?;
+        }
         self.rewrite_rows(wb, schema, rows, false).map(drop)
+    }
+
+    fn load_stats_with_batch(
+        &self,
+        wb: &WriteBatch,
+        table_id: u32,
+    ) -> SqlResult<Option<crate::stats::TableStats>> {
+        let key = crate::catalog::table_stats_key(table_id);
+        for op in wb.ops().iter().rev() {
+            match op {
+                KvOp::Put { key: k, value } if *k == key => {
+                    return Ok(Some(crate::catalog::from_json(value)?));
+                }
+                KvOp::Delete { key: k } if *k == key => return Ok(None),
+                _ => {}
+            }
+        }
+        self.with_view(|v| crate::stats::load_table_stats(v, table_id))
+    }
+
+    fn drop_column_stats(
+        &self,
+        wb: &mut WriteBatch,
+        table_id: u32,
+        col_name: &str,
+    ) -> SqlResult<()> {
+        if let Some(mut stats) = self.load_stats_with_batch(wb, table_id)? {
+            let before_len = stats.columns.len();
+            stats
+                .columns
+                .retain(|col| !col.column_name.eq_ignore_ascii_case(col_name));
+            if stats.columns.len() != before_len {
+                crate::stats::save_table_stats_to_batch(wb, table_id, &stats)?;
+            }
+        }
+        Ok(())
     }
 
     /// The foreign keys from and to the columns `retyped` must still fit their types, and all of

@@ -76,6 +76,7 @@ use crate::vectorized::{
 
 #[cfg(test)]
 mod add_column_tests;
+mod analyze;
 mod any_of;
 #[cfg(test)]
 mod catalog_filter_tests;
@@ -2193,8 +2194,10 @@ impl Session {
             self.scope_physical_key(&[0x01]),
             self.scope_physical_key(&[0x02]),
         );
-        overlay_range(&tx.overlay, Some(&start), Some(&end))
-            .any(|(k, _)| !is_counter_key(strip_db_namespace(k)))
+        overlay_range(&tx.overlay, Some(&start), Some(&end)).any(|(k, _)| {
+            let stripped = strip_db_namespace(k);
+            !is_counter_key(stripped) && !is_stats_key(stripped)
+        })
     }
 
     /// The snapshot (and its catalog version) all reads of the current autocommit statement use.
@@ -3143,7 +3146,7 @@ impl Session {
             | Statement::ResetAll
             | Statement::DiscardAll
             | Statement::Vacuum
-            | Statement::Analyze
+            | Statement::VacuumAnalyze { .. }
             // Those are asked about the statements in it.
             | Statement::Call(_)
             | Statement::Do(_)
@@ -3268,17 +3271,11 @@ impl Session {
                 Ok(QueryResult::empty("NOTIFY"))
             }
             Statement::Explain { analyze, inner } => self.exec_explain(*analyze, inner, params),
-            Statement::Vacuum => {
-                if self.tx.is_some() {
-                    return Err(SqlError::Pg {
-                        code: "25001",
-                        message: "VACUUM cannot run inside a transaction block".into(),
-                    });
-                }
-                self.store.vacuum()?;
-                Ok(QueryResult::empty("VACUUM"))
+            Statement::Vacuum => self.exec_vacuum(false, false, &[]),
+            Statement::VacuumAnalyze { verbose, targets } => {
+                self.exec_vacuum(true, *verbose, targets)
             }
-            Statement::Analyze => Ok(QueryResult::empty("ANALYZE")),
+            Statement::Analyze { verbose, targets } => self.exec_analyze(*verbose, targets),
             // Prepared statements belong to the connection.
             Statement::Deallocate(None) => Ok(QueryResult::empty("DEALLOCATE ALL")),
             Statement::Deallocate(Some(_)) => Ok(QueryResult::empty("DEALLOCATE")),

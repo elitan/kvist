@@ -284,6 +284,7 @@ enum CatalogPrefix {
     Object(CatalogKind),
     Meta,
     SeqCounter,
+    Stats,
 }
 
 /// Every schema object kind included in branch diffs.
@@ -344,7 +345,7 @@ impl CatalogKind {
 }
 
 impl CatalogPrefix {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Object(CatalogKind::Table),
         Self::Object(CatalogKind::View),
         Self::Object(CatalogKind::Function),
@@ -356,6 +357,7 @@ impl CatalogPrefix {
         Self::Object(CatalogKind::Database),
         Self::Meta,
         Self::SeqCounter,
+        Self::Stats,
     ];
 
     const fn prefix(self) -> &'static [u8] {
@@ -363,6 +365,7 @@ impl CatalogPrefix {
             Self::Object(kind) => kind.prefix(),
             Self::Meta => PREFIX_CAT_META,
             Self::SeqCounter => PREFIX_CAT_SEQ,
+            Self::Stats => PREFIX_CAT_STAT,
         }
     }
 
@@ -401,10 +404,11 @@ pub const CATALOG_DIFF_KINDS: &[(&[u8], &str)] = &[
     ),
 ];
 
-/// Catalog prefixes intentionally omitted from `branch_diff` (internal counters and sequence states).
+/// Catalog prefixes intentionally omitted from `branch_diff` (internal counters, sequence states, and stats).
 pub const CATALOG_DIFF_IGNORED: &[&[u8]] = &[
     CatalogPrefix::Meta.prefix(),
     CatalogPrefix::SeqCounter.prefix(),
+    CatalogPrefix::Stats.prefix(),
 ];
 
 /// Whether two commits differ in the definition of anything, in any database. Reads only the
@@ -419,7 +423,7 @@ pub fn schema_differs(store: &KvistStore, a: CommitId, b: CommitId) -> SqlResult
         for entry in CatalogPrefix::ALL {
             let kind = match entry {
                 CatalogPrefix::Object(kind) => kind.prefix(),
-                CatalogPrefix::Meta | CatalogPrefix::SeqCounter => continue,
+                CatalogPrefix::Meta | CatalogPrefix::SeqCounter | CatalogPrefix::Stats => continue,
             };
             let start = [prefix, kind].concat();
             let end = next_prefix(&start);
@@ -507,8 +511,10 @@ impl Database<'_> {
                 } => (key, Some(old_value), Some(new_value)),
             };
             let key = &key[self.prefix.len()..];
-            if let Some((CatalogPrefix::Meta | CatalogPrefix::SeqCounter, _)) =
-                CatalogPrefix::classify(key)
+            if let Some((
+                CatalogPrefix::Meta | CatalogPrefix::SeqCounter | CatalogPrefix::Stats,
+                _,
+            )) = CatalogPrefix::classify(key)
             {
                 continue;
             }
@@ -1959,7 +1965,8 @@ fn has_catalog_changes(
         let kind = match entry {
             CatalogPrefix::Object(CatalogKind::Database)
             | CatalogPrefix::Meta
-            | CatalogPrefix::SeqCounter => continue,
+            | CatalogPrefix::SeqCounter
+            | CatalogPrefix::Stats => continue,
             CatalogPrefix::Object(kind) => kind.prefix(),
         };
         let start = [prefix, kind].concat();
