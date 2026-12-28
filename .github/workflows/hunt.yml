@@ -11,8 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: pr-pages2, sha: bef54b6c4e2a9fce985cb3b2a9b522f2d2640495, with: "" }
-          - { name: pr-nulls, sha: e8fb3adb3e945486b6e9bc113450acddd4d45075, with: "" }
+          - { name: pr-plain, sha: d4b1af0324b672b98323a030569320894db4d90c, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
