@@ -7595,9 +7595,7 @@ impl Session {
                 });
                 if !matches!(
                     ty,
-                    Some(
-                        DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric
-                    )
+                    Some(DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric)
                 ) {
                     return true;
                 }
@@ -8130,11 +8128,8 @@ impl Session {
                 for k in 0..width {
                     ext_vals[k] = std::mem::replace(&mut values[base + k], Value::Null);
                 }
-                for (i, (totals, call)) in groups
-                    .totals
-                    .iter_mut()
-                    .zip(agg_exprs.iter())
-                    .enumerate()
+                for (i, (totals, call)) in
+                    groups.totals.iter_mut().zip(agg_exprs.iter()).enumerate()
                 {
                     ext_vals[width + i] = totals.take(group, call).finalize()?;
                 }

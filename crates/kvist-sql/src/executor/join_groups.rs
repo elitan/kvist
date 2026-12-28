@@ -489,8 +489,8 @@ impl Groups {
                 small,
                 map,
             } => {
-                let cap = map.as_ref().map_or(small.len(), GroupMap::len)
-                    + usize::from(null.is_some());
+                let cap =
+                    map.as_ref().map_or(small.len(), GroupMap::len) + usize::from(null.is_some());
                 let mut keys = group_map_with_capacity(cap);
                 if let Some(g) = null {
                     keys.insert(HashableValue::Null, g);
@@ -513,8 +513,8 @@ impl Groups {
                 Index::Keys(keys)
             }
             Index::Texts { null, small, map } => {
-                let cap = map.as_ref().map_or(small.len(), GroupMap::len)
-                    + usize::from(null.is_some());
+                let cap =
+                    map.as_ref().map_or(small.len(), GroupMap::len) + usize::from(null.is_some());
                 let mut keys = group_map_with_capacity(cap);
                 if let Some(g) = null {
                     keys.insert(HashableValue::Null, g);

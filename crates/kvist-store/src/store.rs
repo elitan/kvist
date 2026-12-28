@@ -2985,8 +2985,8 @@ impl ReadSnapshot {
                 return None;
             }
             let mut acc = init();
-            let res = scan_into(&mut acc, &subtrees[first(i)..first(i + 1)], &mut |_| ())
-                .map(|()| acc);
+            let res =
+                scan_into(&mut acc, &subtrees[first(i)..first(i + 1)], &mut |_| ()).map(|()| acc);
             if res.is_err() {
                 failed.fetch_min(i, Ordering::Relaxed);
             }
@@ -3071,8 +3071,9 @@ impl ReadSnapshot {
             }
             // Merge each finished part into the finished prefix as soon as its predecessor is
             // done so fewer per-part tables stay alive at once.
-            let mut pending: Vec<Option<std::result::Result<Acc, std::result::Result<StoreError, E>>>> =
-                (0..parts).map(|_| None).collect();
+            let mut pending: Vec<
+                Option<std::result::Result<Acc, std::result::Result<StoreError, E>>>,
+            > = (0..parts).map(|_| None).collect();
             while threads.get() > 0 {
                 match results.recv() {
                     Ok(Some(((i, res), took))) => {
