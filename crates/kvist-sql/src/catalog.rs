@@ -1860,6 +1860,21 @@ pub fn row_key_table_id(key: &[u8]) -> Option<u32> {
 /// Abstract read/write overlay so both autocommit and explicit MVCC transactions share one code path.
 pub trait KvView {
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>>;
+    /// Zero-copy point lookup passing the raw value slice to `f` when supported.
+    /// Returns `Ok(true)` if the key existed and `f` ran, or `Ok(false)` if absent.
+    fn kv_get_with(
+        &self,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]) -> SqlResult<()>,
+    ) -> SqlResult<bool> {
+        match self.kv_get(key)? {
+            Some(v) => {
+                f(&v)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
     fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>>;
     fn kv_range(
         &self,
@@ -1947,6 +1962,17 @@ pub trait KvView {
 impl KvView for ReadSnapshot {
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
         Ok(self.get(key)?)
+    }
+
+    fn kv_get_with(
+        &self,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]) -> SqlResult<()>,
+    ) -> SqlResult<bool> {
+        match self.get_with(key, f)? {
+            Some(res) => res.map(|()| true),
+            None => Ok(false),
+        }
     }
 
     fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -2065,6 +2091,18 @@ impl<V: KvView + ?Sized> KvView for DbScopedView<'_, V> {
             self.inner.kv_get(key)
         } else {
             self.inner.kv_get(&self.scope_key(key))
+        }
+    }
+
+    fn kv_get_with(
+        &self,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]) -> SqlResult<()>,
+    ) -> SqlResult<bool> {
+        if self.prefix.is_empty() {
+            self.inner.kv_get_with(key, f)
+        } else {
+            self.inner.kv_get_with(&self.scope_key(key), f)
         }
     }
 

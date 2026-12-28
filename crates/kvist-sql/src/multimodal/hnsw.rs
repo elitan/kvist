@@ -13,7 +13,7 @@
 //! fall back to comparing every vector when a graph yields too few.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::rc::Rc;
 
 use kvist_store::WriteBatch;
@@ -976,13 +976,153 @@ fn write_changes(batch: &mut WriteBatch, changes: Vec<(Vec<u8>, Option<Vec<u8>>)
     }
 }
 
+#[cfg(test)]
+thread_local!(static FORCE_GRAPH_HNSW_SEARCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Validates a stored HNSW node entry without heap allocation, fills `scratch` with its vector,
+/// and returns `(layers, links_bytes)` where `links_bytes` starts at layer 0's count.
+fn parse_raw_node<'r>(raw: &'r [u8], scratch: &mut Vec<f32>) -> SqlResult<(usize, &'r [u8])> {
+    let mut src = raw;
+    let dim = read_u16(&mut src)?;
+    let vec_bytes = read(&mut src, dim * 4)?;
+    let layers = usize::from(read(&mut src, 1)?[0]);
+    let links_bytes = src;
+    let mut scan = links_bytes;
+    for _ in 0..layers {
+        let count = read_u16(&mut scan)?;
+        for _ in 0..count {
+            let len = read_u16(&mut scan)?;
+            let _ = read(&mut scan, len)?;
+        }
+    }
+    scratch.clear();
+    scratch.extend(
+        vec_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b)),
+    );
+    Ok((layers, links_bytes))
+}
+
+/// Returns the encoded slice `[count: u16, (len: u16, key)...]` for `target_layer`, or `&[]`.
+fn layer_links_slice(links_bytes: &[u8], layers: usize, target_layer: usize) -> SqlResult<&[u8]> {
+    if target_layer >= layers {
+        return Ok(&[]);
+    }
+    let mut src = links_bytes;
+    for layer in 0..=target_layer {
+        let start = src;
+        let count = read_u16(&mut src)?;
+        for _ in 0..count {
+            let len = read_u16(&mut src)?;
+            let _ = read(&mut src, len)?;
+        }
+        if layer == target_layer {
+            return Ok(&start[..start.len() - src.len()]);
+        }
+    }
+    Ok(&[])
+}
+
+/// Calls `f` for each neighbor key encoded in a slice returned by [`layer_links_slice`].
+fn for_each_slice_link(
+    mut slice: &[u8],
+    mut f: impl FnMut(&[u8]) -> SqlResult<()>,
+) -> SqlResult<()> {
+    if slice.is_empty() {
+        return Ok(());
+    }
+    let count = read_u16(&mut slice)?;
+    for _ in 0..count {
+        let len = read_u16(&mut slice)?;
+        let key = read(&mut slice, len)?;
+        f(key)?;
+    }
+    Ok(())
+}
+
+#[inline]
+fn cmp_dist_key(da: f64, ka: &[u8], db: f64, kb: &[u8]) -> Ordering {
+    da.total_cmp(&db).then_with(|| ka.cmp(kb))
+}
+
+struct SearchCandidate {
+    distance: f64,
+    key: Box<[u8]>,
+}
+
+impl Ord for SearchCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_dist_key(self.distance, &self.key, other.distance, &other.key)
+    }
+}
+
+impl PartialOrd for SearchCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for SearchCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for SearchCandidate {}
+
+struct OpenCandidate {
+    distance: f64,
+    key: Box<[u8]>,
+    /// Encoded layer-0 neighbor list `[count: u16, (len: u16, key)...]`.
+    links: Box<[u8]>,
+}
+
+impl Ord for OpenCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_dist_key(self.distance, &self.key, other.distance, &other.key)
+    }
+}
+
+impl PartialOrd for OpenCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for OpenCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for OpenCandidate {}
+
+/// Loaded node snapshot used while descending upper layers or seeding layer 0.
+struct StepNode {
+    key: Box<[u8]>,
+    distance: f64,
+    layers: usize,
+    links: Box<[u8]>,
+}
+
 /// A nearest-neighbor search that can be asked for more and more results.
 pub struct HnswSearch<'a, V: KvView + ?Sized> {
+    view: &'a V,
+    #[cfg(test)]
+    table_id: u32,
+    #[cfg(test)]
+    index_id: u32,
+    prefix: Vec<u8>,
     /// `None` when the index is empty.
-    graph: Option<Graph<'a, V>>,
+    meta: Option<Meta>,
     query: &'a [f32],
     metric: VectorMetric,
     interrupt: &'a Interrupt,
+    key_buf: Vec<u8>,
+    scratch_vec: Vec<f32>,
 }
 
 impl<'a, V: KvView + ?Sized> HnswSearch<'a, V> {
@@ -994,17 +1134,32 @@ impl<'a, V: KvView + ?Sized> HnswSearch<'a, V> {
         metric: VectorMetric,
         interrupt: &'a Interrupt,
     ) -> SqlResult<Self> {
+        let meta = view
+            .kv_get(&meta_key(table_id, index_id))?
+            .map(|raw| Meta::decode(&raw))
+            .transpose()?;
+        let prefix = nodes_prefix(table_id, index_id);
+        let mut key_buf = Vec::with_capacity(prefix.len() + 32);
+        key_buf.extend_from_slice(&prefix);
         Ok(Self {
-            graph: Graph::open(view, table_id, index_id, interrupt)?,
+            view,
+            #[cfg(test)]
+            table_id,
+            #[cfg(test)]
+            index_id,
+            prefix,
+            meta,
             query,
             metric,
             interrupt,
+            key_buf,
+            scratch_vec: Vec::with_capacity(query.len()),
         })
     }
 
     /// Number of vectors in the index.
     pub fn len(&self) -> usize {
-        self.graph.as_ref().map_or(0, |g| g.meta.node_count)
+        self.meta.as_ref().map_or(0, |m| m.node_count)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1015,7 +1170,44 @@ impl<'a, V: KvView + ?Sized> HnswSearch<'a, V> {
     /// more than that or when the index was built for another distance.
     pub fn nearest(&mut self, ef: usize) -> SqlResult<Nearest> {
         self.interrupt.check()?;
-        let Some(graph) = &mut self.graph else {
+        #[cfg(test)]
+        if FORCE_GRAPH_HNSW_SEARCH.get() {
+            return self.nearest_via_graph(ef);
+        }
+        let Some(meta) = self.meta.as_ref() else {
+            return Ok(Vec::new());
+        };
+        if ef == 0 {
+            return Ok(Vec::new());
+        }
+        let count = meta.node_count;
+        let index_metric = meta.metric;
+        if ef < count
+            && index_metric == self.metric
+            && let Some(mut cur) = self.entry_point()?
+        {
+            let max_layer = self.meta.as_ref().map_or(0, |m| m.max_layer);
+            for layer in (1..=max_layer).rev() {
+                self.interrupt.tick()?;
+                cur = self.descend(cur, layer)?;
+            }
+            let found = self.search_layer(cur, ef)?;
+            let expected = ef.min(self.meta.as_ref().map_or(0, |m| m.node_count));
+            // A graph that yields fewer is damaged and cannot be trusted.
+            if found.len() >= expected {
+                return Ok(found
+                    .into_iter()
+                    .map(|c| (c.key.into_vec(), c.distance))
+                    .collect());
+            }
+        }
+        self.exact(ef)
+    }
+
+    #[cfg(test)]
+    fn nearest_via_graph(&mut self, ef: usize) -> SqlResult<Nearest> {
+        let Some(mut graph) = Graph::open(self.view, self.table_id, self.index_id, self.interrupt)?
+        else {
             return Ok(Vec::new());
         };
         let count = graph.meta.node_count;
@@ -1028,7 +1220,6 @@ impl<'a, V: KvView + ?Sized> HnswSearch<'a, V> {
                 from = graph.descend(self.query, from, layer)?;
             }
             let found = graph.search_layer(self.query, &[from], ef, 0)?;
-            // A graph that yields fewer is damaged and cannot be trusted.
             if found.len() >= ef.min(graph.meta.node_count) {
                 return Ok(found
                     .into_iter()
@@ -1039,18 +1230,206 @@ impl<'a, V: KvView + ?Sized> HnswSearch<'a, V> {
         self.exact(ef)
     }
 
-    /// The `limit` nearest vectors, by comparing all of them.
-    fn exact(&self, limit: usize) -> SqlResult<Nearest> {
-        self.interrupt.check()?;
-        let Some(graph) = &self.graph else {
-            return Ok(Vec::new());
+    fn load_step_node(&mut self, row_key: &[u8]) -> SqlResult<Option<StepNode>> {
+        self.key_buf.truncate(self.prefix.len());
+        self.key_buf.extend_from_slice(row_key);
+        let mut out: Option<StepNode> = None;
+        let query = self.query;
+        let metric = self.metric;
+        let scratch = &mut self.scratch_vec;
+        let found = self.view.kv_get_with(&self.key_buf, &mut |raw| {
+            let (layers, links_bytes) = parse_raw_node(raw, scratch)?;
+            let distance = vector_distance(query, scratch, metric)?;
+            out = Some(StepNode {
+                key: row_key.into(),
+                distance,
+                layers,
+                links: links_bytes.into(),
+            });
+            Ok(())
+        })?;
+        Ok(found.then(|| out.unwrap()))
+    }
+
+    fn entry_point(&mut self) -> SqlResult<Option<StepNode>> {
+        let (ep_key, node_count) = match self.meta.as_ref() {
+            Some(m) => (m.entry_point.clone(), m.node_count),
+            None => return Ok(None),
         };
-        let mut all = Nearest::new();
-        for (key, raw) in graph.view.kv_scan_prefix(&graph.prefix)? {
+        if let Some(key) = ep_key {
+            if let Some(node) = self.load_step_node(&key)? {
+                return Ok(Some(node));
+            }
+        } else if node_count == 0 {
+            return Ok(None);
+        }
+        self.elect_entry_point()
+    }
+
+    fn elect_entry_point(&mut self) -> SqlResult<Option<StepNode>> {
+        let mut count = 0usize;
+        let mut best: Option<StepNode> = None;
+        for (key, raw) in self.view.kv_scan_prefix(&self.prefix)? {
             self.interrupt.tick()?;
-            let (vector, _) = decode_entry(&raw, |_, _| {})?;
-            let distance = vector_distance(self.query, &vector, self.metric)?;
-            all.push((key[graph.prefix.len()..].to_vec(), distance));
+            let row_key = &key[self.prefix.len()..];
+            let (layers, links_bytes) = parse_raw_node(&raw, &mut self.scratch_vec)?;
+            count += 1;
+            let better = best
+                .as_ref()
+                .is_none_or(|b| (layers, Reverse(row_key)) > (b.layers, Reverse(b.key.as_ref())));
+            if better {
+                let distance = vector_distance(self.query, &self.scratch_vec, self.metric)?;
+                best = Some(StepNode {
+                    key: row_key.into(),
+                    distance,
+                    layers,
+                    links: links_bytes.into(),
+                });
+            }
+        }
+        if let Some(meta) = self.meta.as_mut() {
+            meta.node_count = count;
+            meta.entry_point = best.as_ref().map(|b| b.key.to_vec());
+            meta.max_layer = best.as_ref().map_or(0, |b| b.layers.saturating_sub(1));
+        }
+        Ok(best)
+    }
+
+    fn descend(&mut self, mut best: StepNode, layer: usize) -> SqlResult<StepNode> {
+        loop {
+            self.interrupt.tick()?;
+            let slice = layer_links_slice(&best.links, best.layers, layer)?;
+            let mut next: Option<StepNode> = None;
+            let view = self.view;
+            let prefix_len = self.prefix.len();
+            let key_buf = &mut self.key_buf;
+            let scratch = &mut self.scratch_vec;
+            let query = self.query;
+            let metric = self.metric;
+            let interrupt = self.interrupt;
+            for_each_slice_link(slice, |neighbor_key| {
+                interrupt.tick()?;
+                key_buf.truncate(prefix_len);
+                key_buf.extend_from_slice(neighbor_key);
+                view.kv_get_with(key_buf, &mut |raw| {
+                    let (n_layers, n_links) = parse_raw_node(raw, scratch)?;
+                    if n_layers <= layer {
+                        return Ok(());
+                    }
+                    let n_dist = vector_distance(query, scratch, metric)?;
+                    let (cur_dist, cur_key) = match next.as_ref() {
+                        Some(n) => (n.distance, n.key.as_ref()),
+                        None => (best.distance, best.key.as_ref()),
+                    };
+                    if cmp_dist_key(n_dist, neighbor_key, cur_dist, cur_key).is_lt() {
+                        next = Some(StepNode {
+                            key: neighbor_key.into(),
+                            distance: n_dist,
+                            layers: n_layers,
+                            links: n_links.into(),
+                        });
+                    }
+                    Ok(())
+                })?;
+                Ok(())
+            })?;
+            match next {
+                Some(better) => best = better,
+                None => return Ok(best),
+            }
+        }
+    }
+
+    fn search_layer(&mut self, from: StepNode, ef: usize) -> SqlResult<Vec<SearchCandidate>> {
+        let initial_cap = ef
+            .saturating_mul(8)
+            .min(self.meta.as_ref().map_or(0, |m| m.node_count))
+            .min(16_384);
+        let mut seen: HashSet<Box<[u8]>, foldhash::fast::RandomState> =
+            HashSet::with_capacity_and_hasher(initial_cap, Default::default());
+        let mut open: BinaryHeap<Reverse<OpenCandidate>> = BinaryHeap::new();
+        let mut found: BinaryHeap<SearchCandidate> = BinaryHeap::new();
+
+        let from_l0: Box<[u8]> = layer_links_slice(&from.links, from.layers, 0)?.into();
+        seen.insert(from.key.clone());
+        open.push(Reverse(OpenCandidate {
+            distance: from.distance,
+            key: from.key.clone(),
+            links: from_l0,
+        }));
+        found.push(SearchCandidate {
+            distance: from.distance,
+            key: from.key,
+        });
+
+        let view = self.view;
+        let prefix_len = self.prefix.len();
+        let key_buf = &mut self.key_buf;
+        let scratch = &mut self.scratch_vec;
+        let query = self.query;
+        let metric = self.metric;
+        let interrupt = self.interrupt;
+
+        while let Some(Reverse(current)) = open.pop() {
+            interrupt.tick()?;
+            if found.len() >= ef
+                && found.peek().is_some_and(|worst| {
+                    cmp_dist_key(current.distance, &current.key, worst.distance, &worst.key).is_gt()
+                })
+            {
+                break;
+            }
+            for_each_slice_link(&current.links, |neighbor_key| {
+                interrupt.tick()?;
+                if seen.contains(neighbor_key) {
+                    return Ok(());
+                }
+                seen.insert(neighbor_key.into());
+                key_buf.truncate(prefix_len);
+                key_buf.extend_from_slice(neighbor_key);
+                view.kv_get_with(key_buf, &mut |raw| {
+                    let (n_layers, n_links) = parse_raw_node(raw, scratch)?;
+                    let distance = vector_distance(query, scratch, metric)?;
+                    let keep = found.len() < ef
+                        || found.peek().is_some_and(|worst| {
+                            cmp_dist_key(distance, neighbor_key, worst.distance, &worst.key).is_lt()
+                        });
+                    if keep {
+                        let l0: Box<[u8]> = layer_links_slice(n_links, n_layers, 0)?.into();
+                        let key_box: Box<[u8]> = neighbor_key.into();
+                        open.push(Reverse(OpenCandidate {
+                            distance,
+                            key: key_box.clone(),
+                            links: l0,
+                        }));
+                        found.push(SearchCandidate {
+                            distance,
+                            key: key_box,
+                        });
+                        if found.len() > ef {
+                            found.pop();
+                        }
+                    }
+                    Ok(())
+                })?;
+                Ok(())
+            })?;
+        }
+        Ok(found.into_sorted_vec())
+    }
+
+    /// The `limit` nearest vectors, by comparing all of them.
+    fn exact(&mut self, limit: usize) -> SqlResult<Nearest> {
+        self.interrupt.check()?;
+        if self.meta.is_none() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut all = Nearest::new();
+        for (key, raw) in self.view.kv_scan_prefix(&self.prefix)? {
+            self.interrupt.tick()?;
+            let _ = parse_raw_node(&raw, &mut self.scratch_vec)?;
+            let distance = vector_distance(self.query, &self.scratch_vec, self.metric)?;
+            all.push((key[self.prefix.len()..].to_vec(), distance));
         }
         all.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         all.truncate(limit);
