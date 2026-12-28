@@ -250,7 +250,63 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
         }
     }
 
-    // 4. Host disk headroom
+    // 4. Query admission isolation telemetry
+    let adm = state.kvistdb.admission_stats();
+    let _ = writeln!(
+        out,
+        "# HELP kvist_admission_protected_active Currently executing protected-branch queries."
+    );
+    let _ = writeln!(out, "# TYPE kvist_admission_protected_active gauge");
+    let _ = writeln!(
+        out,
+        "kvist_admission_protected_active {}",
+        adm.protected_active
+    );
+    let _ = writeln!(
+        out,
+        "# HELP kvist_admission_standard_active Currently executing standard-branch admitted queries."
+    );
+    let _ = writeln!(out, "# TYPE kvist_admission_standard_active gauge");
+    let _ = writeln!(
+        out,
+        "kvist_admission_standard_active {}",
+        adm.standard_active
+    );
+    let _ = writeln!(
+        out,
+        "# HELP kvist_admission_standard_queued Standard-branch queries currently queued in async admission."
+    );
+    let _ = writeln!(out, "# TYPE kvist_admission_standard_queued gauge");
+    let _ = writeln!(
+        out,
+        "kvist_admission_standard_queued {}",
+        adm.standard_queued
+    );
+    let _ = writeln!(
+        out,
+        "# HELP kvist_admission_standard_throttled_total Cumulative standard-branch queries queued by admission."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE kvist_admission_standard_throttled_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "kvist_admission_standard_throttled_total {}",
+        adm.standard_throttled_total
+    );
+    let _ = writeln!(
+        out,
+        "# HELP kvist_admission_lock_bypass_total Cumulative standard-branch queries that bypassed queuing as lock-holders."
+    );
+    let _ = writeln!(out, "# TYPE kvist_admission_lock_bypass_total counter");
+    let _ = writeln!(
+        out,
+        "kvist_admission_lock_bypass_total {}",
+        adm.lock_bypass_total
+    );
+
+    // 5. Host disk headroom
     if let Ok(disk) = state.kvistdb.host_disk_usage() {
         let _ = writeln!(
             out,

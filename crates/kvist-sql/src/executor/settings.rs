@@ -226,6 +226,12 @@ impl Session {
         }
     }
 
+    /// Effective `statement_timeout` duration for this session (honoring any server ceiling).
+    pub fn statement_timeout(&self) -> Option<Duration> {
+        let ms = self.effective_timeout_ms("statement_timeout").ok()?;
+        (ms > 0).then(|| Duration::from_millis(ms))
+    }
+
     /// How long an open transaction may wait for its client.
     pub fn idle_in_transaction_timeout(&self) -> Option<Duration> {
         let ms = self
@@ -278,6 +284,7 @@ impl Session {
         }
         self.reset_settings()?;
         self.store.advisory_unlock_all(self.lock_owner);
+        self.session_advisory_locks.set(0);
         self.add_channel_action(ChannelAction::Unlisten(None))?;
         Ok(QueryResult::empty("DISCARD ALL"))
     }

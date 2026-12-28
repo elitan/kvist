@@ -45,7 +45,10 @@ pub use kvist_store::{
     StoreConfig, StoreError, StoreStats, TieredRetention, share_part_of_memory,
 };
 pub use kvist_wire::telemetry::{CancelOutcome, MAX_LOG_ENTRIES, MAX_STATEMENTS};
-pub use kvist_wire::{Drain, redact_sql, server_runtime};
+pub use kvist_wire::{
+    AdmissionConfig, AdmissionStats, DEFAULT_MAX_ACTIVE_QUERIES_PER_STANDARD_BRANCH, Drain,
+    QueryAdmission, redact_sql, server_runtime,
+};
 pub use manager::{
     BackupExport, BranchBackend, KvistDbBenchStep, KvistDbBranchCreated, KvistDbManager,
     PreparedRestore, check_disk_space, interrupted_restore, partial_backup_id,

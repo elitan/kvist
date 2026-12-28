@@ -398,3 +398,136 @@ fn concurrent_sql_regex_queries_share_bounded_cache_cleanly() {
         }
     });
 }
+
+#[test]
+fn session_holds_locks_and_standard_single_core_scan_matches_parallel_scan() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let store = test_store();
+    let mut s = Session::new(store.clone(), "main")
+        .with_limits(SessionLimits::for_tier(BranchTier::Standard));
+    s.execute_sql(
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL);
+         INSERT INTO t SELECT g, g * 3 FROM generate_series(1, 2000) AS g;",
+    )
+    .unwrap();
+
+    // 1. Lock-holder detection: read-only BEGIN holds no locks; UPDATE, FOR UPDATE, and advisory
+    // locks report `holds_locks() == true` and clear cleanly on COMMIT / ROLLBACK / unlock.
+    assert!(!s.holds_locks());
+    assert!(!s.in_write_transaction());
+
+    s.execute_sql("BEGIN; SELECT count(*) FROM t;").unwrap();
+    assert!(!s.holds_locks());
+    assert!(!s.in_write_transaction());
+    s.execute_sql("COMMIT;").unwrap();
+
+    s.execute_sql("BEGIN; UPDATE t SET v = v + 1 WHERE id = 1;")
+        .unwrap();
+    assert!(s.holds_locks());
+    assert!(s.in_write_transaction());
+    s.execute_sql("ROLLBACK;").unwrap();
+    assert!(!s.holds_locks());
+    assert!(!s.in_write_transaction());
+
+    s.execute_sql("BEGIN; SELECT v FROM t WHERE id = 2 FOR UPDATE;")
+        .unwrap();
+    assert!(s.holds_locks());
+    s.execute_sql("COMMIT;").unwrap();
+    assert!(!s.holds_locks());
+
+    s.execute_sql("SELECT pg_advisory_lock(42);").unwrap();
+    assert!(s.holds_locks());
+    s.execute_sql("SELECT pg_advisory_unlock(42);").unwrap();
+    assert!(!s.holds_locks());
+
+    // Regression: DISCARD ALL releases session advisory locks and clears holds_locks().
+    s.execute_sql("SELECT pg_advisory_lock(43);").unwrap();
+    assert!(s.holds_locks());
+    s.execute_sql("DISCARD ALL;").unwrap();
+    assert!(!s.holds_locks());
+
+    // Regression: PL/pgSQL EXCEPTION subtransaction rollback clears xact advisory locks,
+    // and reused function forks never resurrect unlocked session advisory locks.
+    s.execute_sql(
+        "CREATE FUNCTION grab_xact_and_fail() RETURNS INT LANGUAGE plpgsql AS $$
+         BEGIN
+             BEGIN
+                 PERFORM pg_advisory_xact_lock(777);
+                 RAISE EXCEPTION 'boom';
+             EXCEPTION WHEN others THEN
+                 RETURN 1;
+             END;
+         END;
+         $$;
+         CREATE FUNCTION grab_session_lock() RETURNS INT LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_advisory_lock(888);
+             RETURN 1;
+         END;
+         $$;
+         CREATE FUNCTION noop_fn() RETURNS INT LANGUAGE plpgsql AS $$
+         BEGIN
+             RETURN 1;
+         END;
+         $$;",
+    )
+    .unwrap();
+    s.execute_sql("BEGIN; SELECT grab_xact_and_fail();")
+        .unwrap();
+    assert!(
+        !s.holds_locks(),
+        "rolled-back PL/pgSQL subtransaction must not leave holds_locks() set"
+    );
+    s.execute_sql("COMMIT;").unwrap();
+
+    s.execute_sql("SELECT grab_session_lock(), pg_advisory_unlock(888), noop_fn();")
+        .unwrap();
+    assert!(
+        !s.holds_locks(),
+        "reused function fork after pg_advisory_unlock must not resurrect holds_locks()"
+    );
+
+    s.execute_sql("BEGIN; SAVEPOINT sp1; SELECT pg_advisory_xact_lock(99);")
+        .unwrap();
+    assert!(s.holds_locks());
+    s.execute_sql("ROLLBACK TO SAVEPOINT sp1;").unwrap();
+    assert!(!s.holds_locks());
+    s.execute_sql("COMMIT;").unwrap();
+
+    // 2. Single-core scan preference when protected_active > 0 produces exact same results as
+    // parallel scan on both clean snapshot and uncommitted transaction overlay (inserts/updates/deletes).
+    let protected_active = Arc::new(AtomicUsize::new(0));
+    s.interrupt()
+        .set_protected_active_counter(Arc::clone(&protected_active));
+    assert!(!s.interrupt().is_protected_active());
+
+    let par_clean = s
+        .execute_sql("SELECT count(*), sum(v) FROM t WHERE v % 2 = 0")
+        .unwrap();
+    protected_active.store(1, Ordering::Relaxed);
+    assert!(s.interrupt().is_protected_active());
+    let single_clean = s
+        .execute_sql("SELECT count(*), sum(v) FROM t WHERE v % 2 = 0")
+        .unwrap();
+    assert_eq!(par_clean[0].rows, single_clean[0].rows);
+
+    // Dirty overlay (insert + update + delete + boundary keys) must match identically too.
+    s.execute_sql(
+        "BEGIN;
+         INSERT INTO t VALUES (0, 100), (2001, 200);
+         UPDATE t SET v = 999 WHERE id = 500;
+         DELETE FROM t WHERE id = 1000;",
+    )
+    .unwrap();
+    protected_active.store(0, Ordering::Relaxed);
+    let par_dirty = s
+        .execute_sql("SELECT count(*), sum(v) FROM t WHERE v > 10")
+        .unwrap();
+    protected_active.store(1, Ordering::Relaxed);
+    let single_dirty = s
+        .execute_sql("SELECT count(*), sum(v) FROM t WHERE v > 10")
+        .unwrap();
+    assert_eq!(par_dirty[0].rows, single_dirty[0].rows);
+    s.execute_sql("ROLLBACK;").unwrap();
+}

@@ -26,8 +26,9 @@ use crate::error::{ErrorFields, SqlError, SqlResult, describe_key};
 use crate::eval::{OuterRow, RowEnv, WasRead, count_volatile_call, eval_expr, pin_now_us};
 use crate::foreign_keys::{ParentChange, check_references};
 use crate::interrupt::{
-    ClientWait, Interrupt, Locker, SessionLimits, format_duration_ms, instant_to_epoch_ms,
-    limits_scans, now_instant, parse_duration_ms, spend_scan, transaction_timeout_error,
+    BranchTier, ClientWait, Interrupt, Locker, SessionLimits, format_duration_ms,
+    instant_to_epoch_ms, limits_scans, now_instant, parse_duration_ms, spend_scan,
+    transaction_timeout_error,
 };
 use crate::interval::MICROS_PER_DAY;
 use crate::key_filter::{KeyFilter, KeyProbe};
@@ -351,6 +352,8 @@ struct TxState {
     savepoints: Vec<Savepoint>,
     /// Per-row exclusive locks held until `COMMIT` / `ROLLBACK` in `READ COMMITTED` mode.
     held_locks: LockSet,
+    /// True once this transaction acquired a transaction-scoped advisory lock (`pg_advisory_xact_lock`).
+    has_xact_advisory_locks: Cell<bool>,
     /// Exact keys read during this transaction (SSI anti-dependency + reactive ReadSet).
     read_keys: RefCell<HashSet<Vec<u8>>>,
     /// Key ranges `[start, end)` scanned during this transaction (SSI predicate + reactive ReadSet).
@@ -488,6 +491,7 @@ impl TxState {
             schema_deps: BTreeMap::new(),
             savepoints: Vec::new(),
             held_locks: LockSet::default(),
+            has_xact_advisory_locks: Cell::new(false),
             read_keys: RefCell::default(),
             read_ranges: RefCell::default(),
             full_table_scans: RefCell::default(),
@@ -769,14 +773,17 @@ fn estimate_existing(base: &dyn KvView, keys: &[&[u8]]) -> SqlResult<f64> {
 }
 
 /// Fold over every row from `start` to before `end` in `base` with the pending writes in `overlay`
-/// applied on top, on several cores. `fold` gets the key and the row. Returns the accumulators in key
-/// order. Only rows of `base` are shortened.
+/// applied on top, on several cores (or on the current thread when `single_core` is true).
+/// `fold` gets the key and the row. Returns the accumulators in key order. Only rows of `base` are
+/// shortened.
+#[allow(clippy::too_many_arguments)]
 fn fold_rows<Acc: Send>(
     base: &ReadSnapshot,
     overlay: &OverlayMap,
     (start, end): (Option<&[u8]>, Option<&[u8]>),
     shorten: Option<&Shorten<'_>>,
     row_cost: usize,
+    single_core: bool,
     init: impl Fn() -> Acc + Sync,
     fold: impl Fn(&mut Acc, &[u8], &[u8]) -> SqlResult<()> + Sync,
 ) -> SqlResult<Vec<Acc>> {
@@ -784,12 +791,42 @@ fn fold_rows<Acc: Send>(
         Ok(e) => SqlError::from(e),
         Err(e) => e,
     };
+    let mut writes = overlay_range(overlay, start, end).peekable();
+    if single_core {
+        let mut acc = init();
+        if writes.peek().is_none() {
+            base.for_each_in_range((start, end), false, shorten, |k, raw| {
+                fold(&mut acc, k, raw).map(|()| true)
+            })
+            .map_err(scan_error)?;
+            return Ok(vec![acc]);
+        }
+        base.for_each_in_range((start, end), false, shorten, |k, raw| {
+            while let Some((pk, v)) = writes.next_if(|(pk, _)| pk.as_slice() < k) {
+                if let Some(v) = v {
+                    fold(&mut acc, pk, v)?;
+                }
+            }
+            match writes.next_if(|(pk, _)| pk.as_slice() == k) {
+                Some((_, Some(v))) => fold(&mut acc, k, v)?,
+                Some((_, None)) => {}
+                None => fold(&mut acc, k, raw)?,
+            }
+            Ok(true)
+        })
+        .map_err(scan_error)?;
+        for (pk, v) in writes {
+            if let Some(v) = v {
+                fold(&mut acc, pk, v)?;
+            }
+        }
+        return Ok(vec![acc]);
+    }
     let share_state = thread_state::share();
     let init = || {
         share_state();
         init()
     };
-    let mut writes = overlay_range(overlay, start, end).peekable();
     if writes.peek().is_none() {
         return base
             .parallel_for_each_in_range((start, end), shorten, row_cost, init, |acc, k, raw| {
@@ -1393,6 +1430,8 @@ pub struct Session {
     pub(crate) read_all_columns: Cell<bool>,
     /// The running statement took or released a lock that it does not give back if it runs again.
     changed_session_locks: Cell<bool>,
+    /// Re-entrant count of session-scoped advisory locks currently held by this session.
+    session_advisory_locks: Cell<usize>,
     /// A column that scans leave out even though it is used, or `*`.
     #[cfg(test)]
     pub(crate) forget_column: Option<String>,
@@ -1636,6 +1675,7 @@ impl Session {
             first_rows_read: Cell::default(),
             read_all_columns: Cell::new(false),
             changed_session_locks: Cell::new(false),
+            session_advisory_locks: Cell::new(0),
             #[cfg(test)]
             forget_column: None,
             #[cfg(test)]
@@ -2329,6 +2369,32 @@ impl Session {
         }
     }
 
+    /// Whether this session currently holds row/table/advisory locks or has staged uncommitted
+    /// writes in an open transaction. Used for CockroachDB-style lock-holder priority bypass so
+    /// lock-holders finish and release locks immediately without priority inversion.
+    pub fn holds_locks(&self) -> bool {
+        if !self.statement_locks.is_empty() || self.session_advisory_locks.get() > 0 {
+            return true;
+        }
+        let Some(tx) = &self.tx else {
+            return false;
+        };
+        !tx.held_locks.is_empty()
+            || !tx.staged.is_empty()
+            || !tx.overlay.is_empty()
+            || tx.has_xact_advisory_locks.get()
+    }
+
+    /// Whether this session is inside an open transaction with staged writes or held locks.
+    pub fn in_write_transaction(&self) -> bool {
+        self.tx.as_ref().is_some_and(|tx| {
+            !tx.staged.is_empty()
+                || !tx.overlay.is_empty()
+                || !tx.held_locks.is_empty()
+                || tx.has_xact_advisory_locks.get()
+        })
+    }
+
     /// After an error, a transaction accepts nothing but its end.
     pub fn check_not_aborted(&self) -> SqlResult<()> {
         if self.tx.as_ref().is_some_and(|tx| tx.aborted) {
@@ -2356,10 +2422,13 @@ impl Session {
             Some(sp) => {
                 tx.held_locks.release_since(sp.locks);
                 (self.store).advisory_unlock_xact(self.lock_owner, &sp.advisory_locks);
+                tx.has_xact_advisory_locks
+                    .set(!sp.advisory_locks.is_empty());
             }
             None => {
                 tx.held_locks.clear();
                 self.store.advisory_unlock_xact(self.lock_owner, &[]);
+                tx.has_xact_advisory_locks.set(false);
             }
         }
     }
@@ -2649,6 +2718,8 @@ impl Session {
                         let saved_deferred_unique = sp.deferred_unique.clone();
                         tx.held_locks.release_since(locks);
                         store.advisory_unlock_xact(owner, &sp.advisory_locks);
+                        tx.has_xact_advisory_locks
+                            .set(!sp.advisory_locks.is_empty());
                         tx.channel_actions.truncate(sp.channel_actions);
                         tx.constraints_all = saved_constraints_all;
                         tx.constraint_modes = saved_constraint_modes;
@@ -3780,6 +3851,8 @@ impl Session {
         let shorten = shorten.as_ref().map(|s| s as &Shorten<'_>);
         let [start, end] = [start, end].map(|k| k.map(|k| self.scope_physical_key(&k)));
         let range = (start.as_deref(), end.as_deref());
+        let single_core =
+            self.limits.tier == BranchTier::Standard && self.interrupt.is_protected_active();
         if let Some(snap) = snapshot {
             return fold_rows(
                 snap,
@@ -3787,6 +3860,7 @@ impl Session {
                 range,
                 shorten,
                 row_cost,
+                single_core,
                 init,
                 fold,
             );
@@ -3796,7 +3870,16 @@ impl Session {
                 tx.record_range(range.0, range.1);
                 let before = self.overlay_before();
                 let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                fold_rows(&tx.snapshot, overlay, range, shorten, row_cost, init, fold)
+                fold_rows(
+                    &tx.snapshot,
+                    overlay,
+                    range,
+                    shorten,
+                    row_cost,
+                    single_core,
+                    init,
+                    fold,
+                )
             }
             None => {
                 let snap = self.statement_snapshot()?.0;
@@ -3806,6 +3889,7 @@ impl Session {
                     range,
                     shorten,
                     row_cost,
+                    single_core,
                     init,
                     fold,
                 )
@@ -9886,6 +9970,7 @@ impl Session {
                     }
                     "pg_advisory_unlock_all" => {
                         self.changed_session_locks.set(true);
+                        self.session_advisory_locks.set(0);
                         count_volatile_call();
                         self.store.advisory_unlock_all(self.lock_owner);
                         Ok(Value::Text(String::new()))
@@ -9907,13 +9992,40 @@ impl Session {
                         }
                         Ok(match name.as_str() {
                             "pg_advisory_unlock" => {
-                                Value::Bool(self.store.advisory_unlock(&key, owner))
+                                let unlocked = self.store.advisory_unlock(&key, owner);
+                                if unlocked {
+                                    self.session_advisory_locks
+                                        .set(self.session_advisory_locks.get().saturating_sub(1));
+                                }
+                                Value::Bool(unlocked)
                             }
                             "pg_advisory_lock" | "pg_advisory_xact_lock" => {
                                 self.locker().lock_advisory(&key, for_tx)?;
+                                if for_tx {
+                                    if let Some(tx) = &self.tx {
+                                        tx.has_xact_advisory_locks.set(true);
+                                    }
+                                } else {
+                                    self.session_advisory_locks
+                                        .set(self.session_advisory_locks.get().saturating_add(1));
+                                }
                                 Value::Text(String::new())
                             }
-                            _ => Value::Bool(self.store.try_advisory_lock(&key, owner, for_tx)),
+                            _ => {
+                                let acquired = self.store.try_advisory_lock(&key, owner, for_tx);
+                                if acquired {
+                                    if for_tx {
+                                        if let Some(tx) = &self.tx {
+                                            tx.has_xact_advisory_locks.set(true);
+                                        }
+                                    } else {
+                                        self.session_advisory_locks.set(
+                                            self.session_advisory_locks.get().saturating_add(1),
+                                        );
+                                    }
+                                }
+                                Value::Bool(acquired)
+                            }
                         })
                     }
                     _ => Err(SqlError::internal(format!(

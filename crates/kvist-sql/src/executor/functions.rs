@@ -3017,6 +3017,8 @@ impl PlPgSqlHost for Host<'_> {
             tx.read_only = sp.read_only;
             tx.local_settings = sp.local_settings;
             tx.aborted = false;
+            tx.has_xact_advisory_locks
+                .set(!sp.advisory_locks.is_empty());
             let settings = tx.rollback_settings.split_off(sp.rollback_settings_len);
             (fork.store).advisory_unlock_xact(fork.lock_owner, &sp.advisory_locks);
             fork.restore_setting_entries(settings);
@@ -3373,6 +3375,7 @@ impl Session {
             first_rows_read: Cell::default(),
             read_all_columns: self.read_all_columns.clone(),
             changed_session_locks: Cell::new(false),
+            session_advisory_locks: self.session_advisory_locks.clone(),
             #[cfg(test)]
             forget_column: self.forget_column.clone(),
             #[cfg(test)]
@@ -3406,6 +3409,9 @@ impl Session {
         }
         fork.used_sequences.swap(&self.used_sequences);
         fork.earlier_locks.swap(&self.earlier_locks);
+        fork.session_advisory_locks
+            .set(self.session_advisory_locks.get());
+        fork.changed_session_locks.set(false);
         Ok(())
     }
 
@@ -3432,6 +3438,8 @@ impl Session {
         self.retry.set(self.retry.get() || fork.retry.get());
         if fork.changed_session_locks.get() {
             self.changed_session_locks.set(true);
+            self.session_advisory_locks
+                .set(fork.session_advisory_locks.get());
         }
         self.fork.replace(Some(fork));
     }
@@ -3470,6 +3478,9 @@ impl Session {
         tx.overlay = done.overlay;
         tx.staged.extend(done.staged);
         tx.held_locks.extend_new(done.held_locks);
+        if done.has_xact_advisory_locks.get() {
+            tx.has_xact_advisory_locks.set(true);
+        }
         tx.read_keys.get_mut().extend(done.read_keys.into_inner());
         tx.read_ranges
             .get_mut()

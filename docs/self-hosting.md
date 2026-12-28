@@ -338,6 +338,7 @@ All environment variables are optional (see [`.env.example`](../.env.example)):
 | `KVIST_STANDARD_BRANCH_STATEMENT_TIMEOUT_MS` | unset | Non-overridable `statement_timeout` ceiling in ms for non-protected branches (`0` or unset: unlimited) |
 | `KVIST_STANDARD_BRANCH_IDLE_IN_TX_TIMEOUT_MS` | unset | Non-overridable `idle_in_transaction_session_timeout` ceiling in ms for non-protected branches (`0` or unset: unlimited) |
 | `KVIST_STANDARD_BRANCH_TRANSACTION_TIMEOUT_MS` | unset | Non-overridable `transaction_timeout` ceiling in ms for non-protected branches (`0` or unset: unlimited) |
+| `KVIST_STANDARD_BRANCH_MAX_CONCURRENT_QUERIES` | `4` | Maximum concurrent queries per non-protected branch before async priority queuing |
 | `BACKUP_SCHEDULE` / `BACKUP_KEEP` | daily / `14` | When to back up the control-plane database (`off` disables it), and how many to keep |
 | `BACKUP_DIR` | `data/backups` | Where those backups are stored |
 | `BACKUP_S3_BUCKET` and other `BACKUP_S3_*` | `S3_*` | Store them in S3 as well |
