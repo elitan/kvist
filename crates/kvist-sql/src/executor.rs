@@ -1504,6 +1504,9 @@ pub struct Session {
     function_may_write: Cell<bool>,
     /// True unless `check_statement` proved this statement cannot change session settings.
     settings_may_change: Cell<bool>,
+    /// Stable per-statement `QueryId` per `(policy_query_id, table_alias)` so distinct aliases
+    /// never collide in `subqueries` while repeated checks of the same alias reuse entries.
+    rls_query_ids: RefCell<HashMap<(QueryId, String), QueryId>>,
     /// Where the stack was when the running statement began.
     stack_start: Cell<usize>,
     /// Another session in the same transaction, for functions that write. See `functions.rs`.
@@ -1743,6 +1746,7 @@ impl Session {
             function_budget: RefCell::default(),
             function_may_write: Cell::new(false),
             settings_may_change: Cell::new(true),
+            rls_query_ids: RefCell::default(),
             functions_in_utc: Cell::new(false),
             stack_start: Cell::new(0),
             fork: RefCell::default(),
@@ -2213,6 +2217,7 @@ impl Session {
             self.function_budget.take();
             self.fork.take();
             self.subqueries.get_mut().clear();
+            self.rls_query_ids.get_mut().clear();
             self.retry.set(false);
             self.changed_session_locks.set(false);
             self.set_ctid_use(CtidUse::default());
@@ -2247,6 +2252,7 @@ impl Session {
         self.interrupt.finish();
         self.settings_may_change.set(true);
         self.subqueries.get_mut().clear();
+        self.rls_query_ids.get_mut().clear();
         self.function_budget.take();
         let done = std::mem::take(self.statement.get_mut());
         if let Some(sp) = self.tx.as_mut().and_then(|tx| tx.savepoints.last_mut()) {
@@ -10641,6 +10647,12 @@ impl Session {
     /// True when the running statement cannot change session settings.
     pub(super) fn settings_are_fixed(&self) -> bool {
         !self.settings_may_change.get() && self.pending_settings.borrow().is_empty()
+    }
+
+    pub(super) fn rls_query_id(&self, orig: QueryId, qual: &str) -> QueryId {
+        let mut ids = self.rls_query_ids.borrow_mut();
+        let key = (orig, qual.to_ascii_lowercase());
+        *ids.entry(key).or_default()
     }
 
     fn resolve_namespace_oid(&self, raw: &str) -> SqlResult<i64> {

@@ -147,14 +147,26 @@ fn policy_applies_to_cmd(policy: &PolicySchema, cmd: RlsCommand) -> bool {
 }
 
 /// Qualify references to `table`'s columns in `expr` with `qual` so the policy expression binds
-/// cleanly even when the table is aliased (e.g. `FROM docs d`).
-pub(super) fn qualify_policy_expr(expr: &Expr, table: &TableSchema, qual: &str) -> Expr {
+/// cleanly even when the table is aliased (e.g. `FROM docs d`), and give each `(subquery, qual)`
+/// its own stable per-statement `QueryId` so distinct aliases never collide in `Session::subqueries`.
+pub(super) fn qualify_policy_expr(
+    session: &Session,
+    expr: &Expr,
+    table: &TableSchema,
+    qual: &str,
+) -> Expr {
     let mut out = expr.clone();
-    qualify_expr_mut(&mut out, table, qual, false);
+    qualify_expr_mut(session, &mut out, table, qual, false);
     out
 }
 
-fn qualify_expr_mut(expr: &mut Expr, table: &TableSchema, qual: &str, in_subquery: bool) {
+fn qualify_expr_mut(
+    session: &Session,
+    expr: &mut Expr,
+    table: &TableSchema,
+    qual: &str,
+    in_subquery: bool,
+) {
     match expr {
         Expr::Identifier(col) if !in_subquery => {
             if table.col_index(col).is_some() {
@@ -177,19 +189,19 @@ fn qualify_expr_mut(expr: &mut Expr, table: &TableSchema, qual: &str, in_subquer
                 *expr = Expr::CompoundIdent(vec![qual.to_string(), col]);
             }
         }
-        Expr::Subquery(q) => qualify_query_mut(q, table, qual),
-        Expr::Exists { subquery, .. } => qualify_query_mut(subquery, table, qual),
+        Expr::Subquery(q) => qualify_query_mut(session, q, table, qual),
+        Expr::Exists { subquery, .. } => qualify_query_mut(session, subquery, table, qual),
         Expr::InSubquery {
             expr: inner,
             subquery,
             ..
         } => {
-            qualify_expr_mut(inner, table, qual, in_subquery);
-            qualify_query_mut(subquery, table, qual);
+            qualify_expr_mut(session, inner, table, qual, in_subquery);
+            qualify_query_mut(session, subquery, table, qual);
         }
         _ => {
             for_each_child_mut(expr, &mut |child| {
-                qualify_expr_mut(child, table, qual, in_subquery);
+                qualify_expr_mut(session, child, table, qual, in_subquery);
             });
         }
     }
@@ -216,19 +228,20 @@ fn query_shadows_name(sel: &SelectStmt, target_name: &str) -> bool {
             .any(|j| factor_shadows(&j.right, target_name))
 }
 
-fn qualify_query_mut(q: &mut Query, table: &TableSchema, qual: &str) {
+fn qualify_query_mut(session: &Session, q: &mut Query, table: &TableSchema, qual: &str) {
+    q.id = session.rls_query_id(q.id, qual);
     for cte in &mut q.with {
         if let CteBody::Query(cq) = &mut cte.body {
-            qualify_query_mut(cq, table, qual);
+            qualify_query_mut(session, cq, table, qual);
         }
     }
-    qualify_set_expr_mut(&mut q.body, table, qual);
+    qualify_set_expr_mut(session, &mut q.body, table, qual);
     for ob in &mut q.order_by {
-        qualify_expr_mut(&mut ob.expr, table, qual, true);
+        qualify_expr_mut(session, &mut ob.expr, table, qual, true);
     }
 }
 
-fn qualify_set_expr_mut(body: &mut SetExpr, table: &TableSchema, qual: &str) {
+fn qualify_set_expr_mut(session: &Session, body: &mut SetExpr, table: &TableSchema, qual: &str) {
     match body {
         SetExpr::Select(sel) => {
             // If this subquery shadows the outer table name in its own FROM clause, stop rewriting
@@ -238,88 +251,98 @@ fn qualify_set_expr_mut(body: &mut SetExpr, table: &TableSchema, qual: &str) {
             }
             for item in &mut sel.projection {
                 if let SelectItem::Expr { expr, .. } = item {
-                    qualify_expr_mut(expr, table, qual, true);
+                    qualify_expr_mut(session, expr, table, qual, true);
                 }
             }
             for f in &mut sel.from {
-                qualify_table_factor_mut(f, table, qual);
+                qualify_table_factor_mut(session, f, table, qual);
             }
             for j in &mut sel.joins {
-                qualify_table_factor_mut(&mut j.right, table, qual);
+                qualify_table_factor_mut(session, &mut j.right, table, qual);
                 if let Some(on) = &mut j.on {
-                    qualify_expr_mut(on, table, qual, true);
+                    qualify_expr_mut(session, on, table, qual, true);
                 }
             }
             if let Some(wc) = &mut sel.where_clause {
-                qualify_expr_mut(wc, table, qual, true);
+                qualify_expr_mut(session, wc, table, qual, true);
             }
             for g in &mut sel.group_by {
-                qualify_grouping_mut(g, table, qual);
+                qualify_grouping_mut(session, g, table, qual);
             }
             if let Some(h) = &mut sel.having {
-                qualify_expr_mut(h, table, qual, true);
+                qualify_expr_mut(session, h, table, qual, true);
             }
             for d in &mut sel.distinct_on {
-                qualify_expr_mut(d, table, qual, true);
+                qualify_expr_mut(session, d, table, qual, true);
             }
         }
-        SetExpr::Query(q) => qualify_query_mut(q, table, qual),
+        SetExpr::Query(q) => qualify_query_mut(session, q, table, qual),
         SetExpr::Union { left, right, .. }
         | SetExpr::Intersect { left, right, .. }
         | SetExpr::Except { left, right, .. } => {
-            qualify_set_expr_mut(left, table, qual);
-            qualify_set_expr_mut(right, table, qual);
+            qualify_set_expr_mut(session, left, table, qual);
+            qualify_set_expr_mut(session, right, table, qual);
         }
         SetExpr::Values(rows) => {
             for row in rows {
                 for e in row {
-                    qualify_expr_mut(e, table, qual, true);
+                    qualify_expr_mut(session, e, table, qual, true);
                 }
             }
         }
     }
 }
 
-fn qualify_grouping_mut(g: &mut GroupingElement, table: &TableSchema, qual: &str) {
+fn qualify_grouping_mut(
+    session: &Session,
+    g: &mut GroupingElement,
+    table: &TableSchema,
+    qual: &str,
+) {
     match g {
-        GroupingElement::Expr(e) => qualify_expr_mut(e, table, qual, true),
+        GroupingElement::Expr(e) => qualify_expr_mut(session, e, table, qual, true),
         GroupingElement::Set(set) => match set {
             GroupingSetExpr::Tuple(exprs) => {
                 for e in exprs {
-                    qualify_expr_mut(e, table, qual, true);
+                    qualify_expr_mut(session, e, table, qual, true);
                 }
             }
             GroupingSetExpr::Rollup(sets) | GroupingSetExpr::Cube(sets) => {
                 for s in sets {
                     for e in s {
-                        qualify_expr_mut(e, table, qual, true);
+                        qualify_expr_mut(session, e, table, qual, true);
                     }
                 }
             }
             GroupingSetExpr::GroupingSets(elems) => {
                 for elem in elems {
-                    qualify_grouping_mut(elem, table, qual);
+                    qualify_grouping_mut(session, elem, table, qual);
                 }
             }
         },
     }
 }
 
-fn qualify_table_factor_mut(tf: &mut TableFactor, table: &TableSchema, qual: &str) {
+fn qualify_table_factor_mut(
+    session: &Session,
+    tf: &mut TableFactor,
+    table: &TableSchema,
+    qual: &str,
+) {
     match tf {
-        TableFactor::Subquery { query, .. } => qualify_query_mut(query, table, qual),
+        TableFactor::Subquery { query, .. } => qualify_query_mut(session, query, table, qual),
         TableFactor::GenerateSeries {
             start, stop, step, ..
         } => {
-            qualify_expr_mut(start, table, qual, true);
-            qualify_expr_mut(stop, table, qual, true);
+            qualify_expr_mut(session, start, table, qual, true);
+            qualify_expr_mut(session, stop, table, qual, true);
             if let Some(s) = step {
-                qualify_expr_mut(s, table, qual, true);
+                qualify_expr_mut(session, s, table, qual, true);
             }
         }
         TableFactor::Unnest { exprs, .. } => {
             for e in exprs {
-                qualify_expr_mut(e, table, qual, true);
+                qualify_expr_mut(session, e, table, qual, true);
             }
         }
         TableFactor::Table { .. } => {}
@@ -645,7 +668,7 @@ impl Session {
                 continue;
             }
             if let Some(u) = &p.using_expr {
-                let expr = qualify_policy_expr(u, table, qual);
+                let expr = qualify_policy_expr(self, u, table, qual);
                 if p.permissive {
                     permissive.push(expr);
                 } else {
@@ -677,7 +700,7 @@ impl Session {
             }
             let effective = p.with_check_expr.as_ref().or(p.using_expr.as_ref());
             if let Some(e) = effective {
-                let expr = qualify_policy_expr(e, table, qual);
+                let expr = qualify_policy_expr(self, e, table, qual);
                 if p.permissive {
                     permissive.push(expr);
                 } else {
@@ -814,7 +837,7 @@ impl Session {
         table: &TableSchema,
     ) -> SqlResult<Expr> {
         // Normalize 3-part `schema.table.col` to 2-part `table.col` before validation.
-        let mut expr = qualify_policy_expr(expr, table, &table.name);
+        let mut expr = qualify_policy_expr(self, expr, table, &table.name);
         let names = column_bindings(table, &table.name);
         let types = column_types(table);
         let relation = (names, types);

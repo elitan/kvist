@@ -3466,6 +3466,7 @@ impl Session {
             function_budget: RefCell::new(Some(self.budget())),
             function_may_write: Cell::new(false),
             settings_may_change: Cell::new(true),
+            rls_query_ids: RefCell::default(),
             functions_in_utc: Cell::new(false),
             stack_start: self.stack_start.clone(),
             fork: RefCell::default(),
