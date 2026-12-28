@@ -525,3 +525,37 @@ fn standby_apply_replicated_wal_frames_fences_stale_terms() {
     drop(standby2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wait_durable_observes_flushed_wal_tap_frames_before_returning() {
+    let dir = std::env::temp_dir().join(format!(
+        "kvist-store-wal-tap-order-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let store = KvistStore::open(&dir, StoreConfig::default()).unwrap();
+    store.promote_to_primary(1).unwrap();
+
+    let tapped = Arc::new(parking_lot::Mutex::new(Vec::<WalFrame>::new()));
+    let tapped_clone = Arc::clone(&tapped);
+    let tap_id = store.register_wal_tap(Arc::new(move |frames| {
+        // Deliberately slow tap: if `wait_durable()` woke before `notify_taps`, the caller would
+        // unregister the tap and read 0 frames.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        tapped_clone.lock().extend_from_slice(frames);
+    }));
+
+    store
+        .put("main", b"order-k1".to_vec(), b"order-v1".to_vec())
+        .unwrap();
+    store.wait_durable().unwrap();
+    store.unregister_wal_tap(tap_id);
+
+    let frames = tapped.lock().clone();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].term, 1);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
