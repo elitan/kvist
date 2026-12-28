@@ -25,12 +25,15 @@ use crate::busy_cores::{BusyCore, in_parts, most_threads};
 use crate::cache::{CacheBudget, FxHashMap, PageCache};
 use crate::checkpoint::{ChainStart, Checkpointer, MetaWriter};
 use crate::dag::{
-    BranchInfo, CatalogVersion, CommitId, CommitNode, DagState, HistoryPolicy, MergeStrategy,
-    SnapshotInfo,
+    BranchInfo, CatalogVersion, CommitId, CommitNode, CompactCommit, DagState, HistoryPolicy,
+    MergeStrategy, PrunePlan, SnapshotInfo, plan_prune,
 };
 use crate::error::{Result, StoreError};
 use crate::flush::Flusher;
-use crate::gc::{GcState, PageRefs, Pages, Prune, PruneCheck, Pruned};
+use crate::gc::{
+    GcState, MAX_CONSECUTIVE_ABORTED_VACUUMS, MAX_PLAN_RETRIES, PageRefs, Pages, Prune, PruneCheck,
+    Pruned,
+};
 use crate::io::{Clock, DirLock, OsFileIo, StorageIo, SystemClock, sync_dir};
 use crate::locks::{AdvisoryKey, LockKey, LockTable, RowLockFuture, RowLockGuard};
 use crate::page::{PAGE_SIZE, Page, PageId, PageKind};
@@ -190,6 +193,12 @@ const MAX_DIRTY_PAGES: usize = 16_384;
 /// During a checkpoint, the limit goes down to this (16 MB), step by step.
 const MAX_DIRTY_PAGES_IN_CHECKPOINT: usize = 4_096;
 
+/// Commits scanned per short `dag.read()` chunk during off-lock prune planning and page-ref scans.
+const PRUNE_SCAN_CHUNK: usize = if cfg!(test) { 16 } else { 8_192 };
+
+/// Commits rewired or removed per `dag.write()` chunk during chunked prune apply.
+const PRUNE_APPLY_CHUNK: usize = if cfg!(test) { 4 } else { 4_096 };
+
 fn duration_ms(keep: Duration) -> u64 {
     u64::try_from(keep.as_millis()).unwrap_or(u64::MAX)
 }
@@ -199,31 +208,7 @@ const MAX_UNWRITTEN_PAGES: u64 = 1 << 24;
 
 /// Everything else relies on this, and could otherwise panic, loop, or take a branch for empty.
 fn check_dag(dag: &DagState, next_page_id: PageId) -> Result<()> {
-    let has = |id: CommitId| dag.commits.contains_key(&id.0);
-    let problem = if !dag.branches.contains_key(&dag.default_branch) {
-        "no default branch"
-    } else if !dag.branches.values().all(|b| has(b.head))
-        || !dag.snapshots.values().all(|s| has(s.commit))
-    {
-        "a branch or snapshot without its commit"
-    } else if (dag.commits.values())
-        .any(|c| c.root_page != 0 && !(FIRST_DATA_PAGE..next_page_id).contains(&c.root_page))
-    {
-        "a commit without its page"
-    } else if (dag.commits.values())
-        .any(|c| c.parent.max(c.second_parent).is_some_and(|p| p >= c.id))
-        || dag.undone.iter().any(|(restore, head)| head >= restore)
-    {
-        "a commit older than its parent"
-    } else if dag.commits.keys().any(|&id| id >= dag.next_commit_id)
-        || dag.branches.values().any(|b| b.id >= dag.next_branch_id)
-        || dag.next_commit_id.max(dag.next_branch_id) > 1 << 62
-    {
-        "ids that would be used again"
-    } else {
-        return Ok(());
-    };
-    Err(StoreError::Serialization(format!("DAG has {problem}")))
+    dag.check_invariants(next_page_id)
 }
 
 /// Point reads skip pinning a commit, which would serialize them on one mutex. They hold a slot
@@ -258,8 +243,7 @@ fn check_live_pages(io: &dyn StorageIo, superblock: &Superblock) -> Result<()> {
     let mut seen = HashSet::new();
     let (meta, len) = (superblock.dag_meta_page, superblock.dag_meta_len as usize);
     let dag = DagState::decode(&read_meta_blob(io, &cache, meta, len)?)?;
-    let roots = dag.commits.values().map(|c| c.root_page);
-    for root in roots.chain([meta]) {
+    for root in dag.all_root_pages().into_iter().chain([meta]) {
         collect_reachable_pages(io, &cache, root, &mut seen)?;
     }
     Ok(())
@@ -752,6 +736,18 @@ impl BranchQuotas {
     }
 }
 
+/// Test callback invoked during off-lock prune phases.
+#[cfg(test)]
+type PruneHook = Mutex<Option<Arc<dyn Fn(usize) + Send + Sync>>>;
+
+/// Atomic snapshot of page-GC bounds captured once prune finishes.
+struct PageGcSnapshot {
+    dropped: Vec<(u64, PageId)>,
+    not_in_trees: Vec<PageId>,
+    end: PageId,
+    next_commit: u64,
+}
+
 /// Shared immutable/concurrent resources enabling lock-free parallel MVCC reads!
 struct StoreCore {
     /// Dropped first: these finish writing before `_dir_lock` lets another process in.
@@ -817,6 +813,10 @@ struct StoreCore {
     reactive: Arc<ReactiveRegistry>,
     /// In-memory per-branch CoW delta storage quotas and fast-path byte estimates (leaf lock).
     quotas: Mutex<BranchQuotas>,
+    #[cfg(test)]
+    prune_after_plan_hook: PruneHook,
+    #[cfg(test)]
+    prune_chunk_hook: PruneHook,
 }
 
 impl StoreCore {
@@ -965,7 +965,7 @@ impl StoreCore {
     #[inline]
     fn sync_main_root(&self, dag: &DagState) {
         if let Some(mb) = dag.branches.get("main")
-            && let Some(c) = dag.commits.get(&mb.head.0)
+            && let Ok(c) = dag.commit(mb.head)
         {
             self.main_root_page.store(c.root_page, Ordering::Release);
         }
@@ -1084,7 +1084,7 @@ impl StoreCore {
                     let b = dag.branch(branch)?;
                     Ok(dag
                         .find_fork_base(b, second_parent)
-                        .and_then(|cid| dag.commits.get(&cid.0))
+                        .and_then(|cid| dag.commit(cid).ok())
                         .map_or(0, |c| c.root_page))
                 },
             );
@@ -1380,7 +1380,7 @@ impl StoreCore {
                             let b = dag.branch(target)?;
                             Ok(dag
                                 .find_fork_base(b, Some(src_head))
-                                .and_then(|cid| dag.commits.get(&cid.0))
+                                .and_then(|cid| dag.commit(cid).ok())
                                 .map_or(0, |c| c.root_page))
                         },
                     );
@@ -1530,7 +1530,7 @@ impl StoreCore {
     /// Write what a checkpoint can write without locking out writers, if it is worth it.
     fn write_in_advance(&self) -> Result<Option<WrittenHistory>> {
         let mut history = None;
-        if self.dag.read().commits.len() >= self.config.online_checkpoint.min_commits {
+        if self.dag.read().commit_count() >= self.config.online_checkpoint.min_commits {
             let written = self.write_history()?;
             let any = u64::from(written.start.has_pages());
             self.online_checkpoints.fetch_add(any, Ordering::Relaxed);
@@ -1674,7 +1674,7 @@ impl StoreCore {
         dag.encode_head(&mut head);
         let mut tail = Vec::new();
         let (count, _) = dag.encode_commits(from, usize::MAX, &mut tail);
-        if written + count != dag.commits.len()
+        if written + count != dag.commit_count()
             || history.as_ref().is_some_and(|h| h.head_len != head.len())
         {
             // Never write a checkpoint like this: the WAL still has everything.
@@ -1747,35 +1747,187 @@ impl StoreCore {
     /// use the first time. That runs without blocking readers or writers: pages are immutable, and
     /// writers only use pages that were free or unallocated when we started, which are never
     /// candidates.
+    fn build_prune(&self, policy: Option<&HistoryPolicy>) -> Prune {
+        match policy {
+            None => Prune::Nothing,
+            Some(HistoryPolicy::KeepAll) => Prune::Unreachable,
+            Some(HistoryPolicy::Window(keep)) => {
+                let keep_ms = duration_ms(*keep);
+                let now_ms = self.clock.now_ms();
+                Prune::Before {
+                    cutoff_ms: now_ms.saturating_sub(keep_ms),
+                    now_ms,
+                }
+            }
+            Some(HistoryPolicy::Tiered(tiered)) => Prune::Tiered {
+                now_ms: self.clock.now_ms(),
+                policy: tiered.clone(),
+            },
+        }
+    }
+
+    /// Collect `(commit_id, root_page)` for commits in `[from, end_exclusive)` in short
+    /// `dag.read()` chunks. Safe while holding `gc_lock.write()`, since no commit `< end_exclusive`
+    /// can be removed concurrently.
+    fn collect_roots_in_chunks(&self, from: u64, end_exclusive: u64) -> Vec<(u64, PageId)> {
+        let mut out = Vec::new();
+        let mut cur = from;
+        while cur < end_exclusive {
+            let next = {
+                let dag = self.dag.read();
+                dag.collect_roots_chunk(cur, end_exclusive, PRUNE_SCAN_CHUNK, &mut out)
+            };
+            match next {
+                Some(n) => {
+                    cur = n;
+                    std::thread::yield_now();
+                }
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// Collect [`CompactCommit`] records for commits in `[0, end_exclusive)` in short `dag.read()`
+    /// chunks for off-lock prune planning.
+    fn collect_compact_in_chunks(&self, end_exclusive: u64) -> Vec<CompactCommit> {
+        let mut out = Vec::new();
+        let mut cur = 0u64;
+        while cur < end_exclusive {
+            let next = {
+                let dag = self.dag.read();
+                dag.collect_compact_chunk(cur, end_exclusive, PRUNE_SCAN_CHUNK, &mut out)
+            };
+            match next {
+                Some(n) => {
+                    cur = n;
+                    std::thread::yield_now();
+                }
+                None => break,
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn fire_prune_after_plan_hook(&self, attempt: usize) {
+        let hook = self.prune_after_plan_hook.lock().clone();
+        if let Some(f) = hook {
+            f(attempt);
+        }
+    }
+
+    #[cfg(test)]
+    fn fire_prune_chunk_hook(&self, chunk_idx: usize) {
+        let hook = self.prune_chunk_hook.lock().clone();
+        if let Some(f) = hook {
+            f(chunk_idx);
+        }
+    }
+
+    /// Store `gc.pruned` after an off-lock plan completed, folding commits added since `T_snap`
+    /// into `next_expiry_ms` and keeping `plan.snap_prune_epoch` so any concurrent branch/snapshot
+    /// mutation causes the next vacuum to walk again.
+    fn finish_gc_pruned(&self, gc: &mut GcState, ws: &mut WriteState, plan: &PrunePlan) {
+        let final_now_ms = self.clock.now_ms();
+        let min_ts = ws.min_commit_ts_since_prune;
+        let max_ts = ws.max_commit_ts_since_prune;
+        ws.min_commit_ts_since_prune = u64::MAX;
+        ws.max_commit_ts_since_prune = 0;
+
+        let no_new = min_ts == u64::MAX;
+        let next_expiry = match &plan.how {
+            Prune::Nothing | Prune::Unreachable => Some(plan.next_expiry_ms),
+            &Prune::Before { cutoff_ms, .. } => {
+                if no_new {
+                    Some(plan.next_expiry_ms)
+                } else if min_ts > cutoff_ms && max_ts <= final_now_ms {
+                    Some(plan.next_expiry_ms.min(min_ts))
+                } else {
+                    None
+                }
+            }
+            Prune::Tiered { now_ms, policy } => {
+                if no_new {
+                    Some(plan.next_expiry_ms)
+                } else {
+                    let (full_window_ms, _, _) = policy.normalized_ms();
+                    let full_cutoff_ms = now_ms.saturating_sub(full_window_ms);
+                    if full_window_ms > 0 && min_ts > full_cutoff_ms && max_ts <= final_now_ms {
+                        Some(
+                            plan.next_expiry_ms
+                                .min(min_ts.saturating_add(full_window_ms).saturating_add(1)),
+                        )
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+
+        gc.pruned = next_expiry.map(|next_expiry_ms| Pruned {
+            how: plan.how.clone(),
+            lsn: ws.wal.current_lsn(),
+            prune_epoch: plan.snap_prune_epoch,
+            pinned: plan.pin_dependent.clone(),
+            next_expiry_ms,
+        });
+    }
+
+    /// Finish a vacuum that dropped zero commits when `known_refs` is already warm.
+    fn finish_noop_vacuum(
+        &self,
+        gc: &mut GcState,
+        known_refs: Option<PageRefs>,
+        mut ws: MutexGuard<'_, WriteState>,
+    ) -> Result<VacuumReport> {
+        gc.refs = known_refs;
+        let report = VacuumReport {
+            commits_removed: 0,
+            pages_freed: self.release_old_meta(&mut ws),
+            pages_truncated: self.shrink_data_file(&mut ws)?,
+        };
+        let lsn = ws.wal.current_lsn();
+        drop(ws);
+        // Like after a checkpoint, everything is durable once GC is done.
+        if gc.durable_lsn != lsn {
+            self.sync_wal()?;
+            gc.durable_lsn = lsn;
+        }
+        Ok(report)
+    }
+
+    /// Snapshot `(not_in_trees, end, next_commit)` atomically under `checkpoint_lock + write_state
+    /// + dag`.
+    fn snapshot_page_gc_window(ws: &WriteState, dag: &DagState) -> (Vec<PageId>, PageId, u64) {
+        let lists = [&ws.free_pages, &ws.freed_meta, &ws.old_meta, &ws.meta_pages];
+        let not_in_trees: Vec<PageId> = lists.into_iter().flatten().copied().collect();
+        (not_in_trees, ws.superblock.next_page_id, dag.next_commit_id)
+    }
+
+    /// Forget commits and make every page nothing refers to any more reusable.
+    ///
+    /// Only dropping a commit can make pages unused: a commit keeps all of its pages, and whatever
+    /// a transaction did not need went back to the free list right away. So there is nothing to
+    /// look for if no commit was dropped since the last time.
+    ///
+    /// When a prune walk is needed, it plans off-lock over a chunked `dag.read()` snapshot,
+    /// validates root safety under Chunk 0 locks (retrying up to 3 times, then deferring up to
+    /// 10 vacuums before a locked fallback), and applies rewires and commit removals in small
+    /// `dag.write()` chunks while holding `checkpoint_lock` so no checkpoint writes a half-applied
+    /// DAG. Page-ref updates also read commit roots in chunks off-lock.
     fn collect_garbage(&self, policy: Option<HistoryPolicy>) -> Result<VacuumReport> {
         let mut gc = self.gc_lock.write();
         // If anything goes wrong, the next GC looks at everything.
         let known_refs = gc.refs.take();
 
-        let (kept, dropped, not_in_trees, end, next_commit) = {
-            // The pages of a checkpoint in progress would look like garbage, and it must not lose
-            // commits. One that starts after this is fine: it only uses pages that we skip.
+        // Phase 1: fast-skip check (never acquires `dag.write()` when `can_skip` holds), or
+        // locked fallback after `MAX_CONSECUTIVE_ABORTED_VACUUMS` consecutive deferred vacuums.
+        let phase1: Option<PageGcSnapshot> = {
             let _checkpoint = self.checkpoint_lock.lock();
             let mut ws = self.write_state.lock();
             self.check_writable()?;
-            // Sample wall-clock time AFTER acquiring `write_state` so commits that landed while
-            // waiting on `checkpoint_lock` or `write_state` never appear newer than `now_ms`.
-            let prune = match policy {
-                None => Prune::Nothing,
-                Some(HistoryPolicy::KeepAll) => Prune::Unreachable,
-                Some(HistoryPolicy::Window(keep)) => {
-                    let keep_ms = duration_ms(keep);
-                    let now_ms = self.clock.now_ms();
-                    Prune::Before {
-                        cutoff_ms: now_ms.saturating_sub(keep_ms),
-                        now_ms,
-                    }
-                }
-                Some(HistoryPolicy::Tiered(tiered)) => Prune::Tiered {
-                    now_ms: self.clock.now_ms(),
-                    policy: tiered,
-                },
-            };
+            let prune = self.build_prune(policy.as_ref());
             let (skipped, debug_pins) = {
                 let pins = self.pinned_readers.lock();
                 let skipped = gc.can_skip(
@@ -1798,6 +1950,7 @@ impl StoreCore {
                 let debug_pins = ();
                 (skipped, debug_pins)
             };
+
             if skipped {
                 #[cfg(any(test, debug_assertions))]
                 {
@@ -1806,61 +1959,207 @@ impl StoreCore {
                 }
                 #[cfg(not(any(test, debug_assertions)))]
                 let _ = debug_pins;
+                gc.consecutive_aborted_vacuums = 0;
                 if known_refs.is_some() {
-                    gc.refs = known_refs;
-                    let report = VacuumReport {
-                        commits_removed: 0,
-                        pages_freed: self.release_old_meta(&mut ws),
-                        pages_truncated: self.shrink_data_file(&mut ws)?,
-                    };
-                    let lsn = ws.wal.current_lsn();
-                    drop(ws);
-                    // Like after a checkpoint, everything is durable once GC is done.
-                    if gc.durable_lsn != lsn {
-                        self.sync_wal()?;
-                        gc.durable_lsn = lsn;
-                    }
-                    return Ok(report);
+                    return self.finish_noop_vacuum(&mut gc, known_refs, ws);
                 }
                 let dag = self.dag.read();
-                let lists = [&ws.free_pages, &ws.freed_meta, &ws.old_meta, &ws.meta_pages];
-                let not_in_trees: Vec<PageId> = lists.into_iter().flatten().copied().collect();
-                (
-                    roots(&dag),
-                    Vec::new(),
+                let (not_in_trees, end, next_commit) = Self::snapshot_page_gc_window(&ws, &dag);
+                Some(PageGcSnapshot {
+                    dropped: Vec::new(),
                     not_in_trees,
-                    ws.superblock.next_page_id,
-                    dag.next_commit_id,
-                )
-            } else {
+                    end,
+                    next_commit,
+                })
+            } else if gc.consecutive_aborted_vacuums >= MAX_CONSECUTIVE_ABORTED_VACUUMS
+                || self.dag.read().commit_count() >= (u32::MAX - 1) as usize
+            {
                 let mut dag = self.dag.write();
                 let dropped = self.prune_commits(&mut gc, &mut ws, &mut dag, prune);
+                gc.consecutive_aborted_vacuums = 0;
                 if dropped.is_empty() && known_refs.is_some() {
-                    gc.refs = known_refs;
                     drop(dag);
-                    let report = VacuumReport {
-                        commits_removed: 0,
-                        pages_freed: self.release_old_meta(&mut ws),
-                        pages_truncated: self.shrink_data_file(&mut ws)?,
-                    };
-                    let lsn = ws.wal.current_lsn();
-                    drop(ws);
-                    // Like after a checkpoint, everything is durable once GC is done.
-                    if gc.durable_lsn != lsn {
-                        self.sync_wal()?;
-                        gc.durable_lsn = lsn;
-                    }
-                    return Ok(report);
+                    return self.finish_noop_vacuum(&mut gc, known_refs, ws);
                 }
-                let lists = [&ws.free_pages, &ws.freed_meta, &ws.old_meta, &ws.meta_pages];
-                let not_in_trees: Vec<PageId> = lists.into_iter().flatten().copied().collect();
-                (
-                    roots(&dag),
+                let (not_in_trees, end, next_commit) = Self::snapshot_page_gc_window(&ws, &dag);
+                Some(PageGcSnapshot {
                     dropped,
                     not_in_trees,
-                    ws.superblock.next_page_id,
-                    dag.next_commit_id,
-                )
+                    end,
+                    next_commit,
+                })
+            } else {
+                None
+            }
+        };
+
+        let PageGcSnapshot {
+            dropped,
+            not_in_trees,
+            end,
+            next_commit,
+        } = match phase1 {
+            Some(done) => done,
+            None => {
+                // Phase 2: off-lock planning + relaxed Chunk 0 validation (up to 3 attempts).
+                let mut committed_plan: Option<(PrunePlan, MutexGuard<'_, ()>)> = None;
+                let mut cold_noop: Option<(Vec<PageId>, PageId, u64)> = None;
+
+                for _attempt in 0..MAX_PLAN_RETRIES {
+                    let (prune, snap_meta) = {
+                        let ws = self.write_state.lock();
+                        self.check_writable()?;
+                        let prune = self.build_prune(policy.as_ref());
+                        let dag = self.dag.read();
+                        let pinned: Vec<CommitId> =
+                            self.pinned_readers.lock().keys().copied().collect();
+                        let meta = dag.snapshot_prune_meta(ws.prune_epoch, pinned);
+                        (prune, meta)
+                    };
+
+                    let commits = self.collect_compact_in_chunks(snap_meta.snap_next_commit_id);
+                    let plan = plan_prune(snap_meta, commits, &prune);
+                    // Build the boxed `PendingPrune` overlay off-lock before acquiring `dag.write()`.
+                    let pending = plan.make_pending_prune();
+
+                    #[cfg(test)]
+                    self.fire_prune_after_plan_hook(_attempt);
+
+                    let running = self.checkpoint_lock.lock();
+                    // Ensure chunked apply starts with full WAL headroom so writers do not stall
+                    // on `Need::AtOnce` while `checkpoint_lock` is held across apply chunks.
+                    let need_pre_ckpt = {
+                        let ws = self.write_state.lock();
+                        self.check_writable()?;
+                        self.config.auto_checkpoint_wal_bytes > 0
+                            && ws.wal.write_offset() >= self.config.auto_checkpoint_wal_bytes
+                    };
+                    if need_pre_ckpt {
+                        drop(self.checkpoint(&running)?);
+                    }
+
+                    let mut ws = self.write_state.lock();
+                    self.check_writable()?;
+                    let mut dag = self.dag.write();
+                    let pins = self.pinned_readers.lock();
+                    let Some((plan_min_ts, plan_max_ts)) = dag.validate_prune_plan(&plan, &pins)
+                    else {
+                        drop(pins);
+                        drop(dag);
+                        drop(ws);
+                        drop(running);
+                        continue;
+                    };
+                    drop(pins);
+
+                    if plan.is_noop(dag.history_floor_ms) {
+                        ws.min_commit_ts_since_prune = plan_min_ts;
+                        ws.max_commit_ts_since_prune = plan_max_ts;
+                        self.finish_gc_pruned(&mut gc, &mut ws, &plan);
+                        gc.consecutive_aborted_vacuums = 0;
+                        if known_refs.is_some() {
+                            drop(dag);
+                            return self.finish_noop_vacuum(&mut gc, known_refs, ws);
+                        }
+                        cold_noop = Some(Self::snapshot_page_gc_window(&ws, &dag));
+                        break;
+                    }
+
+                    // Chunk 0: install `pending_prune`, advance `history_floor_ms`, drop expired
+                    // `undone` edges, and keep `running` (`checkpoint_lock`) held until apply ends.
+                    dag.begin_chunked_prune(&plan, pending);
+                    if plan.bump_history_prune_epoch {
+                        self.history_prune_epoch.fetch_add(1, Ordering::Release);
+                    }
+                    ws.min_commit_ts_since_prune = plan_min_ts;
+                    ws.max_commit_ts_since_prune = plan_max_ts;
+                    drop(dag);
+                    drop(ws);
+                    committed_plan = Some((plan, running));
+                    break;
+                }
+
+                if let Some((not_in_trees, end, next_commit)) = cold_noop {
+                    PageGcSnapshot {
+                        dropped: Vec::new(),
+                        not_in_trees,
+                        end,
+                        next_commit,
+                    }
+                } else if let Some((plan, running)) = committed_plan {
+                    // Phase 3: apply rewires and commit removals in small `dag.write()` chunks.
+                    let mut chunk_idx = 0usize;
+                    for chunk in plan.rewires.chunks(PRUNE_APPLY_CHUNK) {
+                        #[cfg(test)]
+                        self.fire_prune_chunk_hook(chunk_idx);
+                        chunk_idx += 1;
+                        {
+                            let mut dag = self.dag.write();
+                            dag.apply_prune_rewire_chunk(chunk);
+                        }
+                        std::thread::yield_now();
+                    }
+                    let mut dropped = Vec::with_capacity(plan.to_drop.len());
+                    for chunk in plan.to_drop.chunks(PRUNE_APPLY_CHUNK) {
+                        #[cfg(test)]
+                        self.fire_prune_chunk_hook(chunk_idx);
+                        chunk_idx += 1;
+                        {
+                            let mut dag = self.dag.write();
+                            dag.apply_prune_remove_chunk(chunk, &mut dropped);
+                        }
+                        std::thread::yield_now();
+                    }
+                    // Also fire the hook once if only `undone_to_drop`/`history_floor_ms` changed.
+                    if chunk_idx == 0 {
+                        #[cfg(test)]
+                        self.fire_prune_chunk_hook(0);
+                    }
+
+                    // Final chunk: detach `pending_prune`, update `gc.pruned`, snapshot page GC
+                    // window, and drop the detached overlay only after releasing the locks.
+                    let mut ws = self.write_state.lock();
+                    let mut dag = self.dag.write();
+                    let old_pending = dag.finish_chunked_prune();
+                    if let Err(err) = self.check_writable() {
+                        drop(dag);
+                        drop(ws);
+                        drop(old_pending);
+                        return Err(err);
+                    }
+                    self.finish_gc_pruned(&mut gc, &mut ws, &plan);
+                    gc.consecutive_aborted_vacuums = 0;
+                    if dropped.is_empty() && known_refs.is_some() {
+                        drop(dag);
+                        let res = self.finish_noop_vacuum(&mut gc, known_refs, ws);
+                        drop(old_pending);
+                        return res;
+                    }
+                    let (not_in_trees, end, next_commit) = Self::snapshot_page_gc_window(&ws, &dag);
+                    drop(dag);
+                    drop(ws);
+                    drop(running);
+                    drop(old_pending);
+                    PageGcSnapshot {
+                        dropped,
+                        not_in_trees,
+                        end,
+                        next_commit,
+                    }
+                } else {
+                    // All `MAX_PLAN_RETRIES` plans conflicted with live roots/pins: defer until
+                    // the next vacuum instead of blocking everyone with a locked walk.
+                    gc.consecutive_aborted_vacuums =
+                        gc.consecutive_aborted_vacuums.saturating_add(1);
+                    gc.aborted_vacuums_total = gc.aborted_vacuums_total.saturating_add(1);
+                    if gc.consecutive_aborted_vacuums == 1 {
+                        eprintln!(
+                            "kvistdb: vacuum deferred after {MAX_PLAN_RETRIES} conflicted plans; will retry on next vacuum"
+                        );
+                    }
+                    gc.refs = known_refs;
+                    return Ok(VacuumReport::default());
+                }
             }
         };
 
@@ -1868,11 +2167,16 @@ impl StoreCore {
             io: &*self.data_io,
             cache: &self.cache,
         };
-        let refs =
-            known_refs.and_then(|refs| refs.update(pages, gc.counted_until, &kept, &dropped, end));
+        let refs = known_refs.and_then(|refs| {
+            let added = self.collect_roots_in_chunks(gc.counted_until, next_commit);
+            refs.update(pages, gc.counted_until, &added, &dropped, end)
+        });
         let refs = match refs {
             Some(refs) => refs,
-            None => PageRefs::of_all(pages, &kept, end)?,
+            None => {
+                let all_roots = self.collect_roots_in_chunks(0, next_commit);
+                PageRefs::of_all(pages, &all_roots, end)?
+            }
         };
         let mut is_candidate = vec![true; end as usize];
         for pid in not_in_trees {
@@ -1916,7 +2220,8 @@ impl StoreCore {
         })
     }
 
-    /// Returns the ids and roots of the commits that were dropped.
+    /// Locked fallback prune walk, used only after `MAX_CONSECUTIVE_ABORTED_VACUUMS` consecutive
+    /// deferred off-lock vacuums. Returns the ids and roots of the commits that were dropped.
     fn prune_commits(
         &self,
         gc: &mut GcState,
@@ -1929,25 +2234,16 @@ impl StoreCore {
             let pins = self.pinned_readers.lock();
             pins.keys().copied().collect()
         };
-        let mut dropped = roots(dag);
+        let mut dropped = dag.all_roots();
         let floor_before = dag.history_floor_ms;
         let undone_before = dag.undone.len();
         let mut next_expiry_ms = u64::MAX;
         let pin_dependent = match &prune {
             Prune::Nothing => Vec::new(),
-            Prune::Unreachable => {
-                let (live, pin_only) = dag.reachable_and_pin_only(&pinned, None);
-                dag.commits.retain(|id, _| live.contains(&CommitId(*id)));
-                let commits = &dag.commits;
-                dag.undone.retain(|restore, head| {
-                    commits.contains_key(&restore.0) && commits.contains_key(&head.0)
-                });
-                pin_only
-            }
+            Prune::Unreachable => dag.prune_unreachable_with_pin_deps(&pinned).1,
             &Prune::Before { cutoff_ms, .. } => {
                 let (_, pin_deps) = dag.prune_history_with_pin_deps(cutoff_ms, &pinned);
-                let times = dag.commits.values().map(|c| c.timestamp_ms);
-                next_expiry_ms = times.filter(|&t| t >= cutoff_ms).min().unwrap_or(u64::MAX);
+                next_expiry_ms = dag.min_timestamp_since(cutoff_ms);
                 pin_deps
             }
             Prune::Tiered { now_ms, policy } => {
@@ -1957,7 +2253,7 @@ impl StoreCore {
                 pin_deps
             }
         };
-        dropped.retain(|(id, _)| !dag.commits.contains_key(id));
+        dropped.retain(|&(id, _)| dag.commit(CommitId(id)).is_err());
         if (!dropped.is_empty() || dag.undone.len() != undone_before)
             && (matches!(prune, Prune::Tiered { .. })
                 || (matches!(prune, Prune::Before { .. }) && dag.history_floor_ms == floor_before))
@@ -2026,29 +2322,16 @@ impl StoreCore {
     }
 }
 
-/// The ids and root pages of all commits.
-fn roots(dag: &DagState) -> Vec<(u64, PageId)> {
-    dag.commits
-        .iter()
-        .map(|(&id, c)| (id, c.root_page))
-        .collect()
-}
-
 #[cfg(any(test, debug_assertions))]
 fn assert_skip_drops_nothing(dag: &DagState, prune: &Prune, pinned: &[CommitId]) {
     let mut clone = dag.clone();
-    let commits_before = clone.commits.len();
+    let commits_before = clone.commit_count();
     let undone_before = clone.undone.len();
     let floor_before = clone.history_floor_ms;
     match prune {
         Prune::Nothing => return,
         Prune::Unreachable => {
-            let live = clone.reachable_commits(pinned);
-            clone.commits.retain(|id, _| live.contains(&CommitId(*id)));
-            let commits = &clone.commits;
-            clone.undone.retain(|restore, head| {
-                commits.contains_key(&restore.0) && commits.contains_key(&head.0)
-            });
+            clone.prune_unreachable_with_pin_deps(pinned);
         }
         &Prune::Before { cutoff_ms, .. } => {
             clone.prune_history(cutoff_ms, pinned);
@@ -2058,10 +2341,10 @@ fn assert_skip_drops_nothing(dag: &DagState, prune: &Prune, pinned: &[CommitId])
         }
     }
     assert_eq!(
-        clone.commits.len(),
+        clone.commit_count(),
         commits_before,
         "vacuum skip missed {} droppable commits for {prune:?}",
-        commits_before - clone.commits.len()
+        commits_before - clone.commit_count()
     );
     assert_eq!(
         clone.undone.len(),
@@ -2986,7 +3269,7 @@ impl KvistStore {
         let init_main_root = dag
             .branches
             .get("main")
-            .and_then(|b| dag.commits.get(&b.head.0))
+            .and_then(|b| dag.commit(b.head).ok())
             .map(|c| c.root_page)
             .unwrap_or(0);
         let writeback = Writeback::new(
@@ -3032,6 +3315,10 @@ impl KvistStore {
             branch_deletes: AtomicU64::new(0),
             reactive: Arc::new(ReactiveRegistry::new()),
             quotas: Mutex::new(BranchQuotas::new(default_branch_quota)),
+            #[cfg(test)]
+            prune_after_plan_hook: Mutex::new(None),
+            #[cfg(test)]
+            prune_chunk_hook: Mutex::new(None),
         });
         let shared = Arc::new(StoreShared {
             checkpointer: Checkpointer::default(),
@@ -3108,10 +3395,7 @@ impl KvistStore {
         // clock that stood still or went back since the last run cannot hand out duplicate rowids.
         let (last_commit_ms, dag_rowid_floor) = {
             let dag = shared.dag.read();
-            (
-                dag.commits.values().map(|c| c.timestamp_ms).max(),
-                dag.next_implicit_rowid,
-            )
+            (dag.max_commit_timestamp_ms(), dag.next_implicit_rowid)
         };
         let rowid_ms = shared
             .clock
@@ -3440,7 +3724,7 @@ impl KvistStore {
 
     /// Lookup commit metadata (timestamp, parents, message) for `commit`.
     pub fn commit_node(&self, commit: CommitId) -> Result<CommitNode> {
-        self.shared.dag.read().commit(commit).cloned()
+        self.shared.dag.read().commit_cloned(commit)
     }
 
     /// Lookup a commit's timestamp in milliseconds since Unix epoch.
@@ -3448,8 +3732,8 @@ impl KvistStore {
         self.shared
             .dag
             .read()
-            .commits
-            .get(&commit.0)
+            .commit(commit)
+            .ok()
             .map(|c| c.timestamp_ms)
     }
 
@@ -4172,7 +4456,7 @@ impl KvistStore {
             if out.len() >= limit {
                 break;
             }
-            let node = dag.commit(cid)?.clone();
+            let node = dag.commit_cloned(cid)?;
             cur = node.parent;
             out.push(node);
         }
@@ -4182,14 +4466,16 @@ impl KvistStore {
     /// Number of commits in the history of `branch`, and the newest one. Counts up to `limit`.
     pub fn commit_count(&self, branch: &str, limit: usize) -> Result<(usize, CommitNode)> {
         let dag = self.shared.dag.read();
-        let head = dag.commit(dag.branch(branch)?.head)?;
+        let head_id = dag.branch(branch)?.head;
+        let head = dag.commit_cloned(head_id)?;
         let mut count = 1;
         let mut cur = head.parent;
         while let Some(cid) = cur.filter(|_| count < limit) {
-            cur = dag.commit(cid)?.parent;
+            let node = dag.commit(cid)?;
+            cur = dag.effective_parent(node);
             count += 1;
         }
-        Ok((count, head.clone()))
+        Ok((count, head))
     }
 
     /// Id of `branch`, or `None` if it does not exist. Ids are never reused.
@@ -4206,6 +4492,9 @@ impl KvistStore {
     /// True if `commit` is the head of `branch`, was that before a restore, or is an ancestor.
     pub fn branch_contains_commit(&self, branch: &str, commit: CommitId) -> Result<bool> {
         let dag = self.shared.dag.read();
+        if dag.is_doomed(commit) {
+            return Ok(false);
+        }
         let mut stack = vec![dag.branch(branch)?.head];
         let mut seen = HashSet::new();
         while let Some(cid) = stack.pop() {
@@ -4217,8 +4506,8 @@ impl KvistStore {
                 continue;
             }
             let node = dag.commit(cid)?;
-            stack.extend(node.parent);
-            stack.extend(node.second_parent);
+            stack.extend(dag.effective_parent(node));
+            stack.extend(dag.effective_second_parent(node));
             stack.extend(dag.undone.get(&cid));
         }
         Ok(false)
@@ -4226,16 +4515,12 @@ impl KvistStore {
 
     /// The newest `limit` commits of all branches, newest first.
     pub fn latest_commits(&self, limit: usize) -> Vec<CommitNode> {
-        let dag = self.shared.dag.read();
-        dag.commits.values().rev().take(limit).cloned().collect()
+        self.shared.dag.read().latest_commits(limit)
     }
 
     /// Time of the oldest commit that is still kept. Ignores commits without a time.
     pub fn oldest_commit_ms(&self) -> Option<u64> {
-        let dag = self.shared.dag.read();
-        // Not simply the first commit: the clock may have been set back.
-        let times = dag.commits.values().map(|c| c.timestamp_ms);
-        times.filter(|ms| *ms > 0).min()
+        self.shared.dag.read().oldest_commit_ms()
     }
 
     pub fn branch_head(&self, branch: &str) -> Result<CommitId> {
@@ -4348,7 +4633,7 @@ impl KvistStore {
 
     /// Total number of commits currently in the DAG (cheap shared lock, never blocks on `write_state`).
     pub fn total_commit_count(&self) -> usize {
-        self.shared.dag.read().commits.len()
+        self.shared.dag.read().commit_count()
     }
 
     /// Monotonic counter bumped whenever tiered thinning drops commits or restore edges.
@@ -4404,7 +4689,7 @@ impl KvistStore {
         let (io, cache) = (&*shared.data_io, &shared.cache);
         let mut live = HashSet::new();
         collect_reachable_pages(io, cache, ws.superblock.dag_meta_page, &mut live)?;
-        let roots: HashSet<PageId> = dag.commits.values().map(|c| c.root_page).collect();
+        let roots = dag.all_root_pages();
         let mut trees = TreeCheck::default();
         for root in roots {
             trees.check(io, cache, root)?;
@@ -4460,7 +4745,7 @@ impl KvistStore {
             (
                 dag.branches.len(),
                 dag.snapshots.len(),
-                dag.commits.len(),
+                dag.commit_count(),
                 dag.history_floor_ms,
             )
         };
@@ -4982,5 +5267,525 @@ mod vacuum_skip_tests {
             Some(lsn_after_cold),
             "commits arriving while vacuum waited on checkpoint_lock must not defeat skip"
         );
+    }
+}
+
+#[cfg(test)]
+mod offlock_prune_tests {
+    use super::*;
+    use crate::dag::{RetentionTier, TieredRetention};
+    use crate::io::SimIo;
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
+    struct MutableClock(AtomicU64);
+
+    impl MutableClock {
+        fn new(ms: u64) -> Self {
+            Self(AtomicU64::new(ms))
+        }
+        fn advance(&self, delta: u64) {
+            self.0.fetch_add(delta, Ordering::SeqCst);
+        }
+    }
+
+    impl Clock for MutableClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    struct PowerCutIo {
+        disk: Arc<SimIo>,
+        left: Arc<AtomicUsize>,
+    }
+
+    impl PowerCutIo {
+        fn step(&self) -> Result<()> {
+            let dec = |n: usize| n.checked_sub(1);
+            match self
+                .left
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, dec)
+            {
+                Ok(_) => Ok(()),
+                Err(_) => Err(std::io::Error::other("power cut").into()),
+            }
+        }
+    }
+
+    impl StorageIo for PowerCutIo {
+        fn read_at(&self, o: u64, b: &mut [u8]) -> Result<usize> {
+            self.disk.read_at(o, b)
+        }
+        fn write_at(&self, o: u64, b: &[u8]) -> Result<()> {
+            let res = self.step();
+            if res.is_ok() || (!b.is_empty() && self.left.load(Ordering::SeqCst) == 0) {
+                self.disk.write_at(o, b)?;
+            }
+            res
+        }
+        fn sync(&self) -> Result<()> {
+            self.step()?;
+            self.disk.sync()
+        }
+        fn len(&self) -> Result<u64> {
+            self.disk.len()
+        }
+        fn truncate(&self, len: u64) -> Result<()> {
+            self.step()?;
+            self.disk.truncate(len)
+        }
+    }
+
+    fn open_store(
+        data: Arc<dyn StorageIo>,
+        wal: Arc<dyn StorageIo>,
+        clock: Arc<MutableClock>,
+        policy: HistoryPolicy,
+    ) -> KvistStore {
+        let cfg = StoreConfig {
+            cache_pages: Some(256),
+            sync_wal_on_commit: false,
+            auto_checkpoint_wal_bytes: 0,
+            background_checkpoints: false,
+            online_checkpoint: OnlineCheckpoint::EARLY,
+            max_replay_steps: 100,
+            history_retention: None,
+            history_policy: Some(policy),
+            max_branch_bytes: None,
+        };
+        KvistStore::open_with_io(data, wal, clock, cfg).unwrap()
+    }
+
+    #[test]
+    fn operations_between_chunks_see_exact_post_prune_state() {
+        for is_tiered in [false, true] {
+            let data = Arc::new(SimIo::new());
+            let wal = Arc::new(SimIo::new());
+            let clock = Arc::new(MutableClock::new(100_000));
+            let policy = if is_tiered {
+                HistoryPolicy::Tiered(TieredRetention {
+                    full_window: Duration::from_millis(50),
+                    tiers: vec![RetentionTier {
+                        max_age: Duration::from_millis(200),
+                        interval: Duration::from_millis(40),
+                    }],
+                    preserve_ddl: true,
+                })
+            } else {
+                HistoryPolicy::Window(Duration::from_millis(100))
+            };
+            let store = open_store(data, wal, clock.clone(), policy);
+
+            // Seed 24 commits spaced 10 ms apart so chunk size 4 produces several chunks.
+            let mut commit_ids = Vec::new();
+            let mut commit_times = Vec::new();
+            for i in 0..24u32 {
+                clock.advance(10);
+                let cid = store
+                    .put("main", format!("k{}", i % 5), format!("v{i}"))
+                    .unwrap();
+                commit_ids.push(cid);
+                commit_times.push(clock.now_ms());
+                if i == 10 {
+                    store.create_branch("feat", "main").unwrap();
+                    store.put("feat", "f", "feat_val").unwrap();
+                }
+                if i == 16 {
+                    store.create_snapshot("keep_snap", "main").unwrap();
+                }
+            }
+            // Add a recent restore so `undone` is exercised too.
+            let restore_target_ts = commit_times[20];
+            clock.advance(10);
+            store
+                .restore_branch_at_time("main", None, "main", restore_target_ts)
+                .unwrap();
+
+            // Advance clock so early commits (0..10) expire beyond `max_age` / `window`.
+            clock.advance(250);
+            let recent_surviving_ts = clock.now_ms();
+            let recent_cid = store.put("main", "recent", "ok").unwrap();
+            let dropped_cid = commit_ids[2];
+            let dropped_ts = commit_times[2];
+            let expected_lca = store.merge_base("main", "feat").unwrap();
+
+            let chunks_seen = Arc::new(AtomicUsize::new(0));
+            let mid_as_of_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let mid_recent_parent: Arc<Mutex<Option<Option<CommitId>>>> =
+                Arc::new(Mutex::new(None));
+
+            {
+                let s = store.clone();
+                let chunks_seen = Arc::clone(&chunks_seen);
+                let mid_as_of_err = Arc::clone(&mid_as_of_err);
+                let mid_recent_parent = Arc::clone(&mid_recent_parent);
+                *store.shared.prune_chunk_hook.lock() = Some(Arc::new(move |idx| {
+                    chunks_seen.fetch_add(1, Ordering::SeqCst);
+                    if idx == 1 {
+                        // Between two chunks (`pending_prune` is active!):
+                        // 1. Doomed commit is treated as gone everywhere.
+                        assert!(matches!(
+                            s.read_commit(dropped_cid),
+                            Err(StoreError::CommitNotFound(_))
+                        ));
+                        assert!(matches!(
+                            s.create_branch_at_commit("bad_br", dropped_cid, recent_surviving_ts),
+                            Err(StoreError::CommitNotFound(_))
+                        ));
+                        assert!(matches!(
+                            s.reset_branch("feat", dropped_cid),
+                            Err(StoreError::CommitNotFound(_))
+                        ));
+                        assert!(matches!(
+                            s.commit_node(dropped_cid),
+                            Err(StoreError::CommitNotFound(_))
+                        ));
+                        assert_eq!(s.commit_timestamp_ms(dropped_cid), None);
+                        assert!(!s.branch_contains_commit("main", dropped_cid).unwrap());
+
+                        // 2. Time travel & restore to dropped time fail with `HistoryPruned`.
+                        let err = s
+                            .read_branch_as_of("main", dropped_ts)
+                            .err()
+                            .expect("dropped time must fail between chunks");
+                        assert!(
+                            matches!(err, StoreError::HistoryPruned { .. }),
+                            "unexpected error: {err:?}"
+                        );
+                        *mid_as_of_err.lock() = Some(format!("{err:?}"));
+                        assert!(matches!(
+                            s.restore_branch_at_time("feat", None, "main", dropped_ts),
+                            Err(StoreError::HistoryPruned { .. })
+                        ));
+
+                        // 3. Surviving reads, rewired parent, and merge_base match post-prune.
+                        assert_eq!(
+                            s.read_branch_as_of("main", recent_surviving_ts)
+                                .unwrap()
+                                .commit_id(),
+                            recent_cid
+                        );
+                        let node = s.commit_node(recent_cid).unwrap();
+                        *mid_recent_parent.lock() = Some(node.parent);
+                        assert_eq!(s.merge_base("main", "feat").unwrap(), expected_lca);
+
+                        // 4. Live writes, branch creation, snapshot, restore, and merge succeed
+                        //    between chunks!
+                        s.put("main", "during_chunk", "yes").unwrap();
+                        s.create_branch("mid_br", "main").unwrap();
+                        s.create_snapshot("mid_snap", "main").unwrap();
+                        s.merge_branch("feat", "main", MergeStrategy::SourceWins)
+                            .unwrap();
+                        s.restore_branch_at_time("mid_br", None, "main", recent_surviving_ts)
+                            .unwrap();
+                    }
+                }));
+            }
+
+            let rep = store.vacuum().unwrap();
+            *store.shared.prune_chunk_hook.lock() = None;
+            assert!(
+                chunks_seen.load(Ordering::SeqCst) >= 2,
+                "expected multiple apply chunks (is_tiered={is_tiered})"
+            );
+            assert!(rep.commits_removed >= 8, "{rep:?}");
+
+            // Time travel to dropped time AFTER vacuum gives the exact same error as mid-apply.
+            let after_err = store
+                .read_branch_as_of("main", dropped_ts)
+                .err()
+                .expect("dropped time must fail after vacuum");
+            assert_eq!(
+                Some(format!("{after_err:?}")),
+                *mid_as_of_err.lock(),
+                "mid-chunk HistoryPruned error must match post-prune error"
+            );
+            assert_eq!(
+                Some(store.commit_node(recent_cid).unwrap().parent),
+                *mid_recent_parent.lock(),
+                "mid-chunk rewired parent must match post-prune parent"
+            );
+
+            // All mid-chunk writes survived cleanly and audit has 0 leaks.
+            assert_eq!(
+                store.get("main", b"during_chunk").unwrap().as_deref(),
+                Some(b"yes".as_slice())
+            );
+            assert_eq!(
+                store.get("main", b"f").unwrap().as_deref(),
+                Some(b"feat_val".as_slice())
+            );
+            assert_eq!(
+                store.get("mid_br", b"recent").unwrap().as_deref(),
+                Some(b"ok".as_slice())
+            );
+            assert!(store.read_snapshot("mid_snap").is_ok());
+            assert_eq!(store.audit().unwrap().leaked, []);
+
+            // Follow-up vacuum also runs cleanly.
+            store.delete_branch("mid_br").unwrap();
+            store.vacuum().unwrap();
+            assert_eq!(store.audit().unwrap().leaked, []);
+        }
+    }
+
+    #[test]
+    fn crash_after_every_chunk_and_post_apply_checkpoint_recovers_cleanly() {
+        // Part A: simulated crash after every apply chunk, with WAL ops written between chunks!
+        let mut total_chunks = 0usize;
+        for crash_chunk in 0.. {
+            let data = Arc::new(SimIo::new());
+            let wal = Arc::new(SimIo::new());
+            let clock = Arc::new(MutableClock::new(100_000));
+            let policy = HistoryPolicy::Window(Duration::from_millis(60));
+            let store = open_store(data.clone(), wal.clone(), clock.clone(), policy.clone());
+
+            for i in 0..20u32 {
+                clock.advance(10);
+                store
+                    .put("main", format!("k{}", i % 6), format!("v{i}"))
+                    .unwrap();
+                if i == 8 {
+                    store.create_branch("dev", "main").unwrap();
+                    store.put("dev", "dev_k", "dev_v").unwrap();
+                }
+            }
+            store.checkpoint().unwrap();
+            clock.advance(200);
+            store.put("main", "fresh", "1").unwrap();
+            let lca_before = store.merge_base("main", "dev").unwrap();
+
+            let hit = Arc::new(AtomicBool::new(false));
+            let crashed_data = Arc::new(Mutex::new(None::<(Vec<u8>, Vec<u8>)>));
+            {
+                let s = store.clone();
+                let data_c = Arc::clone(&data);
+                let wal_c = Arc::clone(&wal);
+                let hit = Arc::clone(&hit);
+                let crashed_data = Arc::clone(&crashed_data);
+                *store.shared.prune_chunk_hook.lock() = Some(Arc::new(move |idx| {
+                    if idx == crash_chunk {
+                        hit.store(true, Ordering::SeqCst);
+                        // Commit new ops to WAL between chunks!
+                        s.put("main", "between", format!("c{idx}")).unwrap();
+                        s.create_branch("br_mid", "main").unwrap();
+                        s.merge_branch("dev", "main", MergeStrategy::SourceWins)
+                            .unwrap();
+                        s.wait_durable().unwrap();
+                        // Snapshot durable disk+WAL image right here (simulated power cut).
+                        let mut rng = StdRng::seed_from_u64(crash_chunk as u64 + 77);
+                        let d_clone = Arc::new(SimIo::with_contents({
+                            let mut b = vec![0u8; data_c.len().unwrap() as usize];
+                            data_c.read_at(0, &mut b).unwrap();
+                            b
+                        }));
+                        let w_clone = Arc::new(SimIo::with_contents({
+                            let mut b = vec![0u8; wal_c.len().unwrap() as usize];
+                            wal_c.read_at(0, &mut b).unwrap();
+                            b
+                        }));
+                        d_clone.simulate_crash(&mut rng);
+                        w_clone.simulate_crash(&mut rng);
+                        let mut db = vec![0u8; d_clone.len().unwrap() as usize];
+                        d_clone.read_at(0, &mut db).unwrap();
+                        let mut wb = vec![0u8; w_clone.len().unwrap() as usize];
+                        w_clone.read_at(0, &mut wb).unwrap();
+                        *crashed_data.lock() = Some((db, wb));
+                    }
+                }));
+            }
+
+            store.vacuum().unwrap();
+            *store.shared.prune_chunk_hook.lock() = None;
+            if !hit.load(Ordering::SeqCst) {
+                break;
+            }
+            total_chunks += 1;
+
+            let (db, wb) = crashed_data.lock().take().unwrap();
+            let rec = open_store(
+                Arc::new(SimIo::with_contents(db)),
+                Arc::new(SimIo::with_contents(wb)),
+                clock.clone(),
+                policy,
+            );
+            assert_eq!(
+                rec.get("main", b"between").unwrap().unwrap(),
+                format!("c{crash_chunk}").into_bytes()
+            );
+            assert_eq!(rec.get("main", b"dev_k").unwrap().unwrap(), b"dev_v");
+            assert_eq!(rec.get("br_mid", b"fresh").unwrap().unwrap(), b"1");
+            assert_eq!(rec.merge_base("br_mid", "dev").unwrap(), lca_before);
+            assert_eq!(rec.audit().unwrap().leaked, []);
+            rec.vacuum().unwrap();
+            assert_eq!(rec.audit().unwrap().leaked, []);
+        }
+        assert!(
+            total_chunks >= 3,
+            "expected >=3 chunks tested, got {total_chunks}"
+        );
+
+        // Part B: power cut at every disk write/sync of the post-apply checkpoints.
+        let mut ckpt_cuts = 0usize;
+        for cut_after in 0.. {
+            let data = Arc::new(SimIo::new());
+            let wal = Arc::new(SimIo::new());
+            let left = Arc::new(AtomicUsize::new(usize::MAX));
+            let clock = Arc::new(MutableClock::new(100_000));
+            let policy = HistoryPolicy::Window(Duration::from_millis(50));
+            let store = open_store(
+                Arc::new(PowerCutIo {
+                    disk: Arc::clone(&data),
+                    left: Arc::clone(&left),
+                }),
+                Arc::new(PowerCutIo {
+                    disk: Arc::clone(&wal),
+                    left: Arc::clone(&left),
+                }),
+                clock.clone(),
+                policy.clone(),
+            );
+            for i in 0..18u32 {
+                clock.advance(10);
+                store
+                    .put("main", format!("k{}", i % 5), format!("v{i}"))
+                    .unwrap();
+            }
+            store.create_snapshot("s0", "main").unwrap();
+            store.checkpoint().unwrap();
+            clock.advance(200);
+            store.put("main", "last", "ok").unwrap();
+            store.wait_durable().unwrap();
+
+            left.store(cut_after, Ordering::SeqCst);
+            let done = store.vacuum().is_ok();
+            drop(store);
+            let mut rng = StdRng::seed_from_u64(cut_after as u64 * 17 + 3);
+            data.simulate_crash(&mut rng);
+            wal.simulate_crash(&mut rng);
+
+            let rec = open_store(data, wal, clock, policy);
+            assert_eq!(rec.get("main", b"last").unwrap().unwrap(), b"ok");
+            assert!(rec.read_snapshot("s0").is_ok());
+            rec.audit().unwrap();
+            rec.vacuum().unwrap();
+            assert_eq!(rec.audit().unwrap().leaked, []);
+            ckpt_cuts = cut_after;
+            if done {
+                break;
+            }
+        }
+        assert!(
+            ckpt_cuts >= 6,
+            "expected >=6 checkpoint cuts, got {ckpt_cuts}"
+        );
+    }
+
+    #[test]
+    fn preview_branch_creation_during_planning_succeeds_without_retry() {
+        let data = Arc::new(SimIo::new());
+        let wal = Arc::new(SimIo::new());
+        let clock = Arc::new(MutableClock::new(100_000));
+        let policy = HistoryPolicy::Window(Duration::from_millis(50));
+        let store = open_store(data, wal, clock.clone(), policy);
+
+        for i in 0..20u32 {
+            clock.advance(10);
+            store.put("main", "k", format!("v{i}")).unwrap();
+        }
+        clock.advance(200);
+        store.put("main", "k", "latest").unwrap();
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        {
+            let s = store.clone();
+            let attempts = Arc::clone(&attempts);
+            *store.shared.prune_after_plan_hook.lock() = Some(Arc::new(move |attempt| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                // Create preview branches from `main` AND commit during planning!
+                s.create_branch(&format!("preview_{attempt}"), "main")
+                    .unwrap();
+                s.put("main", "k", format!("during_plan_{attempt}"))
+                    .unwrap();
+            }));
+        }
+
+        let rep = store.vacuum().unwrap();
+        *store.shared.prune_after_plan_hook.lock() = None;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "preview branch from live head must NOT cause plan retry"
+        );
+        assert!(rep.commits_removed >= 15, "{rep:?}");
+        assert_eq!(store.shared.gc_lock.read().aborted_vacuums_total, 0);
+        assert_eq!(store.audit().unwrap().leaked, []);
+    }
+
+    #[test]
+    fn conflicted_plans_defer_for_10_vacuums_then_fallback_succeeds() {
+        let data = Arc::new(SimIo::new());
+        let wal = Arc::new(SimIo::new());
+        let clock = Arc::new(MutableClock::new(100_000));
+        let policy = HistoryPolicy::Window(Duration::from_millis(50));
+        let store = open_store(data, wal, clock.clone(), policy);
+
+        let mut old_commits = Vec::new();
+        for i in 0..20u32 {
+            clock.advance(10);
+            old_commits.push(store.put("main", "k", format!("v{i}")).unwrap());
+        }
+        clock.advance(200);
+        store.put("main", "k", "latest").unwrap();
+
+        // Each time planning finishes, pin a doomed commit right before Chunk 0 validation so all
+        // 3 plan retries conflict and the vacuum defers (up to 10 consecutive vacuums).
+        let pinned_in_hook: Arc<Mutex<Vec<ReadSnapshot>>> = Arc::new(Mutex::new(Vec::new()));
+        let victim_idx = Arc::new(AtomicUsize::new(0));
+        let attempts_total = Arc::new(AtomicUsize::new(0));
+        {
+            let s = store.clone();
+            let pinned_in_hook = Arc::clone(&pinned_in_hook);
+            let victim_idx = Arc::clone(&victim_idx);
+            let attempts_total = Arc::clone(&attempts_total);
+            let victims = old_commits[1..16].to_vec();
+            *store.shared.prune_after_plan_hook.lock() = Some(Arc::new(move |_| {
+                attempts_total.fetch_add(1, Ordering::SeqCst);
+                let i = victim_idx.fetch_add(1, Ordering::SeqCst) % victims.len();
+                if let Ok(snap) = s.read_commit(victims[i]) {
+                    pinned_in_hook.lock().push(snap);
+                }
+            }));
+        }
+
+        for round in 1..=MAX_CONSECUTIVE_ABORTED_VACUUMS {
+            let rep = store.vacuum().unwrap();
+            // Drop temporary pins after the deferred vacuum returns so the next vacuum plans
+            // against the same droppable commits (and the 11th locked fallback can prune them).
+            pinned_in_hook.lock().clear();
+            assert_eq!(rep.commits_removed, 0, "round {round} should defer");
+            let gc = store.shared.gc_lock.read();
+            assert_eq!(gc.consecutive_aborted_vacuums, round);
+            assert_eq!(gc.aborted_vacuums_total, u64::from(round));
+        }
+        assert_eq!(
+            attempts_total.load(Ordering::SeqCst),
+            MAX_PLAN_RETRIES * MAX_CONSECUTIVE_ABORTED_VACUUMS as usize
+        );
+
+        // 11th vacuum takes the locked fallback directly (does NOT call `prune_after_plan_hook`),
+        // drops the expired commits, and resets `consecutive_aborted_vacuums` to 0.
+        let before_11 = attempts_total.load(Ordering::SeqCst);
+        let rep = store.vacuum().unwrap();
+        *store.shared.prune_after_plan_hook.lock() = None;
+        assert_eq!(
+            attempts_total.load(Ordering::SeqCst),
+            before_11,
+            "11th vacuum should use locked fallback"
+        );
+        assert!(rep.commits_removed >= 15, "{rep:?}");
+        assert_eq!(store.shared.gc_lock.read().consecutive_aborted_vacuums, 0);
+        assert_eq!(store.audit().unwrap().leaked, []);
     }
 }

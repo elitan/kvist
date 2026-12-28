@@ -120,6 +120,13 @@ impl Pruned {
     }
 }
 
+/// Maximum off-lock prune planning attempts per `collect_garbage` call before deferring.
+pub(crate) const MAX_PLAN_RETRIES: usize = 3;
+
+/// Number of consecutive deferred vacuums before falling back to a locked prune walk so vacuum
+/// cannot starve indefinitely under adversarial pin/root churn.
+pub(crate) const MAX_CONSECUTIVE_ABORTED_VACUUMS: u32 = 10;
+
 /// Only in memory. The first GC after opening a store looks at everything.
 #[derive(Default)]
 pub(crate) struct GcState {
@@ -130,6 +137,10 @@ pub(crate) struct GcState {
     pub pruned: Option<Pruned>,
     /// The last change that was on disk when GC had nothing to do.
     pub durable_lsn: u64,
+    /// Consecutive vacuums that gave up after [`MAX_PLAN_RETRIES`] conflicted off-lock plans.
+    pub consecutive_aborted_vacuums: u32,
+    /// Total deferred vacuums since open (for diagnostics and tests).
+    pub aborted_vacuums_total: u64,
 }
 
 impl GcState {
