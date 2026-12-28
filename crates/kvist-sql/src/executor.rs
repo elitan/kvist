@@ -8130,7 +8130,7 @@ impl Session {
             }
             let mut rows = vec![proj_row];
             let final_cols = settle_types(cols, &mut rows);
-            return Ok(Some((final_cols, apply_distinct(sel, rows))));
+            return Ok(Some((final_cols, apply_distinct(sel, rows)?)));
         }
 
         let Some(source) = &agg.source else {
@@ -8152,13 +8152,6 @@ impl Session {
             kept: agg.kept.clone(),
             kind,
         };
-        struct PartAcc {
-            scratch: Vec<Value>,
-            groups: join_groups::Groups,
-            mem: MemoryReservation,
-            last_tracked_len: usize,
-            last_tracked_alloc: usize,
-        }
         let tracking = memory::is_tracking_active();
 
         // Early stop for `SELECT DISTINCT ... LIMIT k [OFFSET o]` without `ORDER BY`: probe the
@@ -8213,140 +8206,207 @@ impl Session {
             None
         };
 
+        let fixed_parts = self.streaming_agg_needs_fixed_parts(agg, ctes);
         let (mut groups, _merged_mem) = if let Some(found) = early_groups {
-            let mut mem = MemoryReservation::new();
             if tracking {
-                found.sync_memory(&mut mem)?;
+                let mut mem = join_groups::GroupMemory::new();
+                found.sync_group_memory(&mut mem)?;
+                (found, Some(mem))
+            } else {
+                (found, None)
             }
-            (found, Some(mem))
-        } else if !self.streaming_agg_needs_fixed_parts(agg, ctes) {
-            let interrupt = &self.interrupt;
-            match self.fold_agg_source_merged(
-                (agg, source),
-                params,
-                || PartAcc {
-                    scratch: row_not_loaded(schema.id, num_cols),
-                    groups: join_groups::Groups::new(&by, &aggregates),
-                    mem: MemoryReservation::new(),
-                    last_tracked_len: 0,
-                    last_tracked_alloc: 0,
-                },
-                |acc| &mut acc.scratch,
-                |acc| {
-                    if !where_holds(&acc.scratch)? {
-                        return Ok(());
-                    }
-                    let group = acc
-                        .groups
-                        .find_row(&by, &aggregates, &acc.scratch, &row_env)?;
-                    acc.groups
-                        .add_row(group, &aggregates, &acc.scratch, &row_env)?;
-                    if tracking {
-                        let (new_len, new_alloc) = acc.groups.tracked_watermark();
-                        if new_len.saturating_sub(acc.last_tracked_len) >= 256
-                            || new_alloc.saturating_sub(acc.last_tracked_alloc) >= 16_384
-                        {
-                            acc.groups.sync_memory(&mut acc.mem)?;
-                            acc.last_tracked_len = new_len;
-                            acc.last_tracked_alloc = new_alloc;
+        } else if !tracking {
+            struct PartAcc {
+                scratch: Vec<Value>,
+                groups: join_groups::Groups,
+            }
+            if !fixed_parts {
+                let interrupt = &self.interrupt;
+                let groups = match self.fold_agg_source_merged(
+                    (agg, source),
+                    params,
+                    || PartAcc {
+                        scratch: row_not_loaded(schema.id, num_cols),
+                        groups: join_groups::Groups::new(&by, &aggregates),
+                    },
+                    |acc| &mut acc.scratch,
+                    |acc| {
+                        if !where_holds(&acc.scratch)? {
+                            return Ok(());
                         }
+                        let group =
+                            acc.groups
+                                .find_row(&by, &aggregates, &acc.scratch, &row_env)?;
+                        acc.groups
+                            .add_row(group, &aggregates, &acc.scratch, &row_env)
+                    },
+                    |dst, src| dst.groups.merge(src.groups, &aggregates, interrupt, false),
+                ) {
+                    Ok(Some(acc)) => acc.groups,
+                    Ok(None) => join_groups::Groups::new(&by, &aggregates),
+                    Err(e) => {
+                        self.if_retry_may_help(e)?;
+                        return Ok(None);
                     }
-                    Ok(())
-                },
-                |dst, src| {
-                    let PartAcc {
-                        groups: src_groups,
-                        mem: src_mem,
-                        ..
-                    } = src;
-                    dst.groups.merge(src_groups, &aggregates, interrupt, false)?;
-                    drop(src_mem);
-                    if tracking {
-                        dst.groups.sync_memory(&mut dst.mem)?;
+                };
+                (groups, None)
+            } else {
+                let partial_accs = match self.fold_agg_source(
+                    (agg, source),
+                    params,
+                    || PartAcc {
+                        scratch: row_not_loaded(schema.id, num_cols),
+                        groups: join_groups::Groups::new(&by, &aggregates),
+                    },
+                    |acc| &mut acc.scratch,
+                    |acc| {
+                        if !where_holds(&acc.scratch)? {
+                            return Ok(());
+                        }
+                        let group =
+                            acc.groups
+                                .find_row(&by, &aggregates, &acc.scratch, &row_env)?;
+                        acc.groups
+                            .add_row(group, &aggregates, &acc.scratch, &row_env)
+                    },
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.if_retry_may_help(e)?;
+                        return Ok(None);
                     }
-                    Ok(())
-                },
-            ) {
-                Ok(Some(mut acc)) => {
-                    if tracking {
-                        acc.groups.sync_memory(&mut acc.mem)?;
-                    }
-                    (acc.groups, Some(acc.mem))
+                };
+
+                // Merge parts in table key order so discovery order and float sums stay deterministic.
+                let mut parts = partial_accs.into_iter();
+                let mut groups = match parts.next() {
+                    Some(first) => first.groups,
+                    None => join_groups::Groups::new(&by, &aggregates),
+                };
+                for part in parts {
+                    groups.merge(part.groups, &aggregates, &self.interrupt, false)?;
                 }
-                Ok(None) => (join_groups::Groups::new(&by, &aggregates), None),
-                Err(e) => {
-                    self.if_retry_may_help(e)?;
-                    return Ok(None);
-                }
+                (groups, None)
             }
         } else {
-            let partial_accs = match self.fold_agg_source(
-                (agg, source),
-                params,
-                || PartAcc {
-                    scratch: row_not_loaded(schema.id, num_cols),
-                    groups: join_groups::Groups::new(&by, &aggregates),
-                    mem: MemoryReservation::new(),
-                    last_tracked_len: 0,
-                    last_tracked_alloc: 0,
-                },
-                |acc| &mut acc.scratch,
-                |acc| {
-                    if !where_holds(&acc.scratch)? {
-                        return Ok(());
-                    }
-                    let group = acc
-                        .groups
-                        .find_row(&by, &aggregates, &acc.scratch, &row_env)?;
-                    acc.groups
-                        .add_row(group, &aggregates, &acc.scratch, &row_env)?;
-                    if tracking {
-                        let (new_len, new_alloc) = acc.groups.tracked_watermark();
-                        if new_len.saturating_sub(acc.last_tracked_len) >= 256
-                            || new_alloc.saturating_sub(acc.last_tracked_alloc) >= 16_384
-                        {
-                            acc.groups.sync_memory(&mut acc.mem)?;
-                            acc.last_tracked_len = new_len;
-                            acc.last_tracked_alloc = new_alloc;
-                        }
-                    }
-                    Ok(())
-                },
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    self.if_retry_may_help(e)?;
-                    return Ok(None);
-                }
-            };
-
-            // Merge parts in table key order so discovery order and float sums stay deterministic.
-            let mut parts = partial_accs.into_iter();
-            let (mut groups, mut merged_mem) = match parts.next() {
-                Some(mut first) => {
-                    if tracking {
-                        first.groups.sync_memory(&mut first.mem)?;
-                    }
-                    (first.groups, first.mem)
-                }
-                None => (
-                    join_groups::Groups::new(&by, &aggregates),
-                    MemoryReservation::new(),
-                ),
-            };
-            for part in parts {
-                let PartAcc {
-                    groups: part_groups,
-                    mem: part_mem,
-                    ..
-                } = part;
-                groups.merge(part_groups, &aggregates, &self.interrupt, false)?;
-                drop(part_mem);
-                if tracking {
-                    groups.sync_memory(&mut merged_mem)?;
-                }
+            struct PartAcc {
+                scratch: Vec<Value>,
+                groups: join_groups::Groups,
+                mem: join_groups::GroupMemory,
             }
-            (groups, Some(merged_mem))
+            if !fixed_parts {
+                let interrupt = &self.interrupt;
+                match self.fold_agg_source_merged(
+                    (agg, source),
+                    params,
+                    || PartAcc {
+                        scratch: row_not_loaded(schema.id, num_cols),
+                        groups: join_groups::Groups::new(&by, &aggregates),
+                        mem: join_groups::GroupMemory::new(),
+                    },
+                    |acc| &mut acc.scratch,
+                    |acc| {
+                        if !where_holds(&acc.scratch)? {
+                            return Ok(());
+                        }
+                        let group = acc.groups.find_row_tracked(
+                            &by,
+                            &aggregates,
+                            &acc.scratch,
+                            &row_env,
+                            &mut acc.mem,
+                        )?;
+                        acc.groups.add_row_tracked(
+                            group,
+                            &aggregates,
+                            &acc.scratch,
+                            &row_env,
+                            &mut acc.mem,
+                        )
+                    },
+                    |dst, src| {
+                        let PartAcc {
+                            groups: src_groups,
+                            mem: src_mem,
+                            ..
+                        } = src;
+                        dst.groups
+                            .merge(src_groups, &aggregates, interrupt, false)?;
+                        drop(src_mem);
+                        dst.groups.sync_group_memory(&mut dst.mem)
+                    },
+                ) {
+                    Ok(Some(mut acc)) => {
+                        acc.groups.sync_group_memory(&mut acc.mem)?;
+                        (acc.groups, Some(acc.mem))
+                    }
+                    Ok(None) => (join_groups::Groups::new(&by, &aggregates), None),
+                    Err(e) => {
+                        self.if_retry_may_help(e)?;
+                        return Ok(None);
+                    }
+                }
+            } else {
+                let partial_accs = match self.fold_agg_source(
+                    (agg, source),
+                    params,
+                    || PartAcc {
+                        scratch: row_not_loaded(schema.id, num_cols),
+                        groups: join_groups::Groups::new(&by, &aggregates),
+                        mem: join_groups::GroupMemory::new(),
+                    },
+                    |acc| &mut acc.scratch,
+                    |acc| {
+                        if !where_holds(&acc.scratch)? {
+                            return Ok(());
+                        }
+                        let group = acc.groups.find_row_tracked(
+                            &by,
+                            &aggregates,
+                            &acc.scratch,
+                            &row_env,
+                            &mut acc.mem,
+                        )?;
+                        acc.groups.add_row_tracked(
+                            group,
+                            &aggregates,
+                            &acc.scratch,
+                            &row_env,
+                            &mut acc.mem,
+                        )
+                    },
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.if_retry_may_help(e)?;
+                        return Ok(None);
+                    }
+                };
+
+                // Merge parts in table key order so discovery order and float sums stay deterministic.
+                let mut parts = partial_accs.into_iter();
+                let (mut groups, mut merged_mem) = match parts.next() {
+                    Some(mut first) => {
+                        first.groups.sync_group_memory(&mut first.mem)?;
+                        (first.groups, first.mem)
+                    }
+                    None => (
+                        join_groups::Groups::new(&by, &aggregates),
+                        join_groups::GroupMemory::new(),
+                    ),
+                };
+                for part in parts {
+                    let PartAcc {
+                        groups: part_groups,
+                        mem: part_mem,
+                        ..
+                    } = part;
+                    groups.merge(part_groups, &aggregates, &self.interrupt, false)?;
+                    drop(part_mem);
+                    groups.sync_group_memory(&mut merged_mem)?;
+                }
+                (groups, Some(merged_mem))
+            }
         };
 
         let items: Vec<Expr> = (sel.projection.iter())
@@ -8490,7 +8550,7 @@ impl Session {
         let cols = self.select_columns(&sel.projection, col_bindings, col_types, ctes);
         let final_cols = settle_types(cols, &mut out_rows);
         let out_rows = if !*is_plain_distinct {
-            apply_distinct(sel, out_rows)
+            apply_distinct(sel, out_rows)?
         } else {
             out_rows
         };
@@ -12247,6 +12307,7 @@ impl Session {
         };
 
         // Group rows into hash buckets (chunked 1,024-row vectorized pass)
+        let track_mem = memory::is_tracking_active();
         let mut group_mem = MemoryReservation::new();
         let agg_state_bytes = agg_exprs.len() * std::mem::size_of::<AggState>() + 32;
         let mut groups: HashMap<GroupKey, (Vec<Value>, Vec<AggState>)> = HashMap::new();
@@ -12267,11 +12328,13 @@ impl Session {
                         std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
                         std::collections::hash_map::Entry::Vacant(vac) => {
                             let key = vac.key();
-                            group_mem.try_grow_with(|| {
-                                2 * estimate_group_key_bytes(&key.0)
-                                    + estimate_row_bytes(r)
-                                    + agg_state_bytes
-                            })?;
+                            if track_mem {
+                                group_mem.try_grow(
+                                    2 * estimate_group_key_bytes(&key.0)
+                                        + estimate_row_bytes(r)
+                                        + agg_state_bytes,
+                                )?;
+                            }
                             group_order.push(key.clone());
                             let states = agg_exprs
                                 .iter()
@@ -12315,17 +12378,21 @@ impl Session {
                 let gkey = GroupKey(gvals.iter().map(HashableValue::from_value).collect());
                 match grouped_rows.entry(gkey) {
                     std::collections::hash_map::Entry::Occupied(mut occ) => {
-                        group_mem.try_grow(std::mem::size_of::<usize>())?;
+                        if track_mem {
+                            group_mem.try_grow(std::mem::size_of::<usize>())?;
+                        }
                         occ.get_mut().push(r_idx);
                     }
                     std::collections::hash_map::Entry::Vacant(vac) => {
                         let key = vac.key();
-                        group_mem.try_grow_with(|| {
-                            2 * estimate_group_key_bytes(&key.0)
-                                + std::mem::size_of::<Vec<usize>>()
-                                + std::mem::size_of::<usize>()
-                                + 16
-                        })?;
+                        if track_mem {
+                            group_mem.try_grow(
+                                2 * estimate_group_key_bytes(&key.0)
+                                    + std::mem::size_of::<Vec<usize>>()
+                                    + std::mem::size_of::<usize>()
+                                    + 16,
+                            )?;
+                        }
                         group_order.push(key.clone());
                         vac.insert(vec![r_idx]);
                     }
@@ -12815,6 +12882,7 @@ impl Session {
                 continue;
             }
 
+            let track_mem = memory::is_tracking_active();
             let mut group_mem = MemoryReservation::new();
             let agg_state_bytes = agg_exprs.len() * std::mem::size_of::<AggState>() + 32;
             let mut groups: HashMap<GroupKey, (usize, Vec<AggState>)> = HashMap::new();
@@ -12833,9 +12901,11 @@ impl Session {
                         std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
                         std::collections::hash_map::Entry::Vacant(vac) => {
                             let key = vac.key();
-                            group_mem.try_grow_with(|| {
-                                2 * estimate_group_key_bytes(&key.0) + agg_state_bytes
-                            })?;
+                            if track_mem {
+                                group_mem.try_grow(
+                                    2 * estimate_group_key_bytes(&key.0) + agg_state_bytes,
+                                )?;
+                            }
                             group_order.push(key.clone());
                             let states = agg_exprs
                                 .iter()
@@ -12870,17 +12940,21 @@ impl Session {
                     let gkey = GroupKey(gkey_buf.clone());
                     match grouped_rows.entry(gkey) {
                         std::collections::hash_map::Entry::Occupied(mut occ) => {
-                            group_mem.try_grow(std::mem::size_of::<usize>())?;
+                            if track_mem {
+                                group_mem.try_grow(std::mem::size_of::<usize>())?;
+                            }
                             occ.get_mut().push(r_idx);
                         }
                         std::collections::hash_map::Entry::Vacant(vac) => {
                             let key = vac.key();
-                            group_mem.try_grow_with(|| {
-                                2 * estimate_group_key_bytes(&key.0)
-                                    + std::mem::size_of::<Vec<usize>>()
-                                    + std::mem::size_of::<usize>()
-                                    + 16
-                            })?;
+                            if track_mem {
+                                group_mem.try_grow(
+                                    2 * estimate_group_key_bytes(&key.0)
+                                        + std::mem::size_of::<Vec<usize>>()
+                                        + std::mem::size_of::<usize>()
+                                        + 16,
+                                )?;
+                            }
                             group_order.push(key.clone());
                             vac.insert(vec![r_idx]);
                         }

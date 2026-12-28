@@ -173,7 +173,7 @@ fn operators_exceeding_work_mem_return_53200_and_leak_zero_bytes() {
         ),
         (
             "seq_scan",
-            "SELECT count(*) FROM items WHERE length(payload) > 0",
+            "SELECT id, payload FROM items WHERE length(payload) > 0",
         ),
     ];
 
@@ -216,7 +216,7 @@ fn parallel_scan_and_parallel_group_by_account_memory_with_zero_leaks() {
     // >2,000 rows activates multi-threaded parallel filter & parallel streaming GROUP BY.
     s.execute_sql(
         "CREATE TABLE big (id INT PRIMARY KEY, k INT, body TEXT);
-         INSERT INTO big SELECT i, i, repeat('p', 300) FROM generate_series(1, 4000) i;",
+         INSERT INTO big SELECT i, i, repeat('p', 300) || i::text FROM generate_series(1, 4000) i;",
     )
     .unwrap();
     assert_zero_global(&global, "after big setup");
@@ -224,7 +224,7 @@ fn parallel_scan_and_parallel_group_by_account_memory_with_zero_leaks() {
     // Succeeds comfortably with 16MB work_mem and returns exact 0 tracked bytes afterward.
     s.execute_sql("SET work_mem = '16MB'").unwrap();
     let res = s
-        .execute_sql("SELECT k, count(*) FROM big WHERE id > 0 GROUP BY k")
+        .execute_sql("SELECT body, count(*) FROM big WHERE id > 0 GROUP BY body")
         .unwrap();
     assert_eq!(res[0].rows.len(), 4000);
     assert!(
@@ -236,10 +236,19 @@ fn parallel_scan_and_parallel_group_by_account_memory_with_zero_leaks() {
     // Same parallel queries fail with 53200 under 256kB work_mem and release 100% of worker bytes.
     s.execute_sql("SET work_mem = '256kB'").unwrap();
     let err1 = s
-        .execute_sql("SELECT k, count(*) FROM big WHERE id > 0 GROUP BY k")
+        .execute_sql("SELECT body, count(*) FROM big WHERE id > 0 GROUP BY body")
         .unwrap_err();
     assert_eq!(err1.sqlstate(), "53200");
     assert_zero_global(&global, "after parallel group-by oom");
+
+    // Compact key-only integer GROUP BY also enforces tight work_mem (64kB) and leaks zero bytes.
+    s.execute_sql("SET work_mem = '64kB'").unwrap();
+    let err_int = s
+        .execute_sql("SELECT k, count(*) FROM big WHERE id > 0 GROUP BY k")
+        .unwrap_err();
+    assert_eq!(err_int.sqlstate(), "53200");
+    assert_zero_global(&global, "after compact int group-by oom");
+    s.execute_sql("SET work_mem = '256kB'").unwrap();
 
     let err2 = s
         .execute_sql("SELECT id, body FROM big WHERE id > 0")
