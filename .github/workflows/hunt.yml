@@ -11,8 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: leak2, sha: 4b09beb0848ebfe384bc6e5dd6d9ddbe1a70a7f2, with: "" }
-          - { name: main-825, sha: 825362a53ed242f9b0d8359ead4ce11759fe450b, with: "" }
+          - { name: leak3, sha: 7f48c6aa509395123f8c88ac7560bb35b41e2566, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
