@@ -136,6 +136,8 @@ pub struct PageAlloc<'a> {
     pub stop: Option<&'a dyn Fn() -> bool>,
     /// Whether values may need [`Self::release_overflow`].
     wrote_overflow: bool,
+    /// Cleared whenever pages are pushed back onto `free_pages` out of descending order.
+    pub(crate) free_pages_sorted: Option<&'a mut bool>,
 }
 
 impl<'a> PageAlloc<'a> {
@@ -158,6 +160,7 @@ impl<'a> PageAlloc<'a> {
             skip_hashes: false,
             stop: None,
             wrote_overflow: false,
+            free_pages_sorted: None,
         }
     }
 
@@ -189,6 +192,9 @@ impl<'a> PageAlloc<'a> {
                 self.cache.remove(pid);
             }
             self.free_pages.push(pid);
+            if let Some(sorted) = self.free_pages_sorted.as_deref_mut() {
+                *sorted = false;
+            }
         }
         owned
     }
@@ -209,9 +215,15 @@ impl<'a> PageAlloc<'a> {
 
     /// Give back everything after a failure. Nothing may refer to pages of this transaction.
     pub fn rollback(&mut self) {
-        for pid in std::mem::take(&mut self.owned_in_tx) {
-            self.cache.remove(pid);
-            self.free_pages.push(pid);
+        let owned = std::mem::take(&mut self.owned_in_tx);
+        if !owned.is_empty() {
+            if let Some(sorted) = self.free_pages_sorted.as_deref_mut() {
+                *sorted = false;
+            }
+            for pid in owned {
+                self.cache.remove(pid);
+                self.free_pages.push(pid);
+            }
         }
         self.staged.clear();
     }

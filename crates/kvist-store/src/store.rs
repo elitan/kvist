@@ -344,6 +344,9 @@ struct WriteState {
     next_tx_id: u64,
     /// Kept here, and not in `DagState`, while the store is open.
     free_pages: Vec<PageId>,
+    /// `true` when `free_pages` is known to be sorted strictly descending (largest at index 0,
+    /// smallest popped from the back). Cleared on `PageAlloc::release` / `rollback`.
+    free_pages_sorted: bool,
     /// The metadata of the last checkpoint.
     meta_pages: Vec<PageId>,
     /// Metadata of earlier checkpoints, which someone may still be reading.
@@ -351,6 +354,8 @@ struct WriteState {
     /// Metadata that nobody reads any more. Added to `free_pages` by the next checkpoint, and not
     /// earlier: after a crash, a page that is not on the list on disk must not have other content.
     freed_meta: Vec<PageId>,
+    /// `true` when `freed_meta` is sorted descending with no duplicates.
+    freed_meta_sorted: bool,
     /// [`Self::pages_in_use`] after the last checkpoint.
     pages_in_use_before: u64,
     /// This many [`Self::replay_steps`] call for a checkpoint.
@@ -1173,6 +1178,7 @@ impl StoreCore {
             &mut ws.free_pages,
             tx_id,
         );
+        alloc.free_pages_sorted = Some(&mut ws.free_pages_sorted);
         alloc.skip_hashes = true;
         alloc.stop = limits.stop;
         let mut applied = Self::apply_ops_staged(&mut alloc, root, ops);
@@ -1476,6 +1482,7 @@ impl StoreCore {
                     &mut ws.free_pages,
                     tx_id,
                 );
+                alloc.free_pages_sorted = Some(&mut ws.free_pages_sorted);
                 let outcome =
                     btree_three_way_merge(&mut alloc, base_root, tgt_root, src_root, *strategy);
                 if outcome.is_err() {
@@ -1795,7 +1802,14 @@ impl StoreCore {
         ws.next_tx_id += 1;
         // In front, so that the metadata only gets these if there is nothing else.
         let has_freed = !ws.freed_meta.is_empty();
-        ws.free_pages.splice(0..0, ws.freed_meta.drain(..));
+        if has_freed {
+            if !ws.freed_meta_sorted {
+                sort_free_pages(&mut ws.freed_meta);
+            }
+            ws.free_pages.splice(0..0, ws.freed_meta.drain(..));
+            ws.freed_meta_sorted = true;
+            ws.free_pages_sorted = false;
+        }
 
         {
             let mut dag = self.dag.write();
@@ -1847,6 +1861,7 @@ impl StoreCore {
         drop(dag);
         if has_freed {
             sort_free_pages(&mut ws.free_pages);
+            ws.free_pages_sorted = true;
         }
 
         let mut alloc = |n: usize| pages.drain(..n).collect::<Vec<_>>();
@@ -2014,13 +2029,16 @@ impl StoreCore {
         &self,
         gc: &mut GcState,
         known_refs: Option<PageRefs>,
+        running: &MutexGuard<'_, ()>,
         mut ws: MutexGuard<'_, WriteState>,
     ) -> Result<VacuumReport> {
+        let pages_freed = self.release_old_meta(&mut ws);
+        let (pages_truncated, ws) = self.shrink_data_file(running, ws)?;
         gc.refs = known_refs;
         let report = VacuumReport {
             commits_removed: 0,
-            pages_freed: self.release_old_meta(&mut ws),
-            pages_truncated: self.shrink_data_file(&mut ws)?,
+            pages_freed,
+            pages_truncated,
         };
         let lsn = ws.wal.current_lsn();
         drop(ws);
@@ -2059,7 +2077,7 @@ impl StoreCore {
         // Phase 1: fast-skip check (never acquires `dag.write()` when `can_skip` holds), or
         // locked fallback after `MAX_CONSECUTIVE_ABORTED_VACUUMS` consecutive deferred vacuums.
         let phase1: Option<PageGcSnapshot> = {
-            let _checkpoint = self.checkpoint_lock.lock();
+            let running = self.checkpoint_lock.lock();
             let mut ws = self.write_state.lock();
             self.check_writable()?;
             let prune = self.build_prune(policy.as_ref());
@@ -2096,7 +2114,7 @@ impl StoreCore {
                 let _ = debug_pins;
                 gc.consecutive_aborted_vacuums = 0;
                 if known_refs.is_some() {
-                    return self.finish_noop_vacuum(&mut gc, known_refs, ws);
+                    return self.finish_noop_vacuum(&mut gc, known_refs, &running, ws);
                 }
                 let dag = self.dag.read();
                 let (not_in_trees, end, next_commit) = Self::snapshot_page_gc_window(&ws, &dag);
@@ -2114,7 +2132,7 @@ impl StoreCore {
                 gc.consecutive_aborted_vacuums = 0;
                 if dropped.is_empty() && known_refs.is_some() {
                     drop(dag);
-                    return self.finish_noop_vacuum(&mut gc, known_refs, ws);
+                    return self.finish_noop_vacuum(&mut gc, known_refs, &running, ws);
                 }
                 let (not_in_trees, end, next_commit) = Self::snapshot_page_gc_window(&ws, &dag);
                 Some(PageGcSnapshot {
@@ -2194,7 +2212,7 @@ impl StoreCore {
                         gc.consecutive_aborted_vacuums = 0;
                         if known_refs.is_some() {
                             drop(dag);
-                            return self.finish_noop_vacuum(&mut gc, known_refs, ws);
+                            return self.finish_noop_vacuum(&mut gc, known_refs, &running, ws);
                         }
                         cold_noop = Some(Self::snapshot_page_gc_window(&ws, &dag));
                         break;
@@ -2266,7 +2284,7 @@ impl StoreCore {
                     gc.consecutive_aborted_vacuums = 0;
                     if dropped.is_empty() && known_refs.is_some() {
                         drop(dag);
-                        let res = self.finish_noop_vacuum(&mut gc, known_refs, ws);
+                        let res = self.finish_noop_vacuum(&mut gc, known_refs, &running, ws);
                         drop(old_pending);
                         return res;
                     }
@@ -2319,7 +2337,7 @@ impl StoreCore {
                 *is_candidate = false;
             }
         }
-        let garbage: Vec<PageId> = (FIRST_DATA_PAGE..end)
+        let mut garbage: Vec<PageId> = (FIRST_DATA_PAGE..end)
             .filter(|&pid| is_candidate[pid as usize] && !refs.is_used(pid))
             .collect();
 
@@ -2332,20 +2350,38 @@ impl StoreCore {
         let mut ws = self.checkpoint(&running)?;
         let pages_freed = garbage.len() + self.release_old_meta(&mut ws);
         if !garbage.is_empty() {
-            // No branch can move while we hold `write_state`, so point reads that start now only
-            // see live pages. Wait for the ones that started earlier.
+            // Release `write_state` before waiting on point reads and evicting `garbage` from
+            // `PageCache`. No reader can re-insert a page in `garbage` afterwards:
+            // - Every commit that could reach `garbage` was already removed from `dag` before
+            //   `snapshot_page_gc_window` and persisted by the checkpoint above, and `garbage` is
+            //   not in `free_pages` yet so no writer can allocate it.
+            // - Pinned readers (`ReadSnapshot`, AS OF, `read_ahead`, diff/merge) only pin commits
+            //   that survived pruning (`refs.is_used == true`, disjoint from `garbage`).
+            // - Backups / replicas (`CheckpointReader`) and `audit()` take `gc_lock.read()`,
+            //   blocked by our `gc_lock.write()`.
+            // - Unpinned point reads (`get`/`get_with`) enter `point_reads` before reading
+            //   `head_root` (`main_root_page` or `dag.branch`), so any read starting now only sees
+            //   live heads; `wait_for_all()` waits for every earlier point read to finish.
+            drop(ws);
             self.point_reads.wait_for_all();
             for &pid in &garbage {
                 self.cache.remove(pid);
             }
             self.cache.bump_gc_epoch();
+            // `garbage` was collected in ascending order; reverse off-lock so it is a single
+            // descending run that stable `sort_free_pages` merges with `ws.free_pages` in O(n).
+            garbage.reverse();
+            ws = self.write_state.lock();
+            self.check_writable()?;
             ws.free_pages.extend(&garbage);
             sort_free_pages(&mut ws.free_pages);
+            ws.free_pages_sorted = true;
             drop(ws);
             ws = self.checkpoint(&running)?;
             self.release_old_meta(&mut ws);
         }
-        let pages_truncated = self.shrink_data_file(&mut ws)?;
+        let (pages_truncated, ws) = self.shrink_data_file(&running, ws)?;
+        drop(ws);
         gc.refs = Some(refs);
         gc.counted_until = next_commit;
         Ok(VacuumReport {
@@ -2417,43 +2453,222 @@ impl StoreCore {
             self.cache.remove(pid);
         }
         let released = ws.old_meta.len();
-        ws.freed_meta.append(&mut ws.old_meta);
+        if released > 0 {
+            ws.freed_meta.append(&mut ws.old_meta);
+            ws.freed_meta_sorted = false;
+        }
         released
     }
 
-    /// Cut unused pages off the end of the data file. Returns by how many it got smaller.
+    /// Count contiguous unused pages at the end of the data file (`free_pages` ∪ `freed_meta`)
+    /// without merging `freed_meta` into `free_pages` or changing `next_page_id`.
     ///
-    /// Only for GC, right after [`Self::release_old_meta`].
-    fn shrink_data_file(&self, ws: &mut WriteState) -> Result<usize> {
-        let before = ws.superblock.next_page_id;
-        // The metadata moves with each checkpoint. That can leave more unused pages at the end, but
-        // not for long: it goes to the first free pages.
-        loop {
-            let end = ws.superblock.next_page_id;
-            let last = end - 1;
-            if !ws.free_pages.contains(&last) && !ws.freed_meta.contains(&last) {
+    /// When `free_pages` / `freed_meta` are already sorted descending (the normal steady state),
+    /// the tail check is O(1) via `.first()` and the walk is O(`unused`) with zero sorts.
+    fn count_free_tail(
+        end: PageId,
+        free_pages: &mut Vec<PageId>,
+        free_pages_sorted: &mut bool,
+        freed_meta: &mut Vec<PageId>,
+        freed_meta_sorted: &mut bool,
+    ) -> usize {
+        if end <= FIRST_DATA_PAGE {
+            return 0;
+        }
+        let last = end - 1;
+        if *free_pages_sorted {
+            debug_assert!(
+                free_pages.windows(2).all(|w| w[0] >= w[1]),
+                "free_pages_sorted flag drifted"
+            );
+        }
+        if *freed_meta_sorted {
+            debug_assert!(
+                freed_meta.windows(2).all(|w| w[0] >= w[1]),
+                "freed_meta_sorted flag drifted"
+            );
+        }
+        let in_free = if *free_pages_sorted {
+            free_pages.first() == Some(&last)
+        } else {
+            free_pages.contains(&last)
+        };
+        let in_meta = if *freed_meta_sorted {
+            freed_meta.first() == Some(&last)
+        } else {
+            freed_meta.contains(&last)
+        };
+        if !in_free && !in_meta {
+            return 0;
+        }
+        if !*free_pages_sorted {
+            sort_free_pages(free_pages);
+            free_pages.dedup();
+            *free_pages_sorted = true;
+        }
+        if !*freed_meta_sorted {
+            sort_free_pages(freed_meta);
+            freed_meta.dedup();
+            *freed_meta_sorted = true;
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        let mut expected = last;
+        let mut unused = 0usize;
+        while expected >= FIRST_DATA_PAGE {
+            let mut matched = false;
+            while i < free_pages.len() && free_pages[i] > expected {
+                i += 1;
+            }
+            while i < free_pages.len() && free_pages[i] == expected {
+                matched = true;
+                i += 1;
+            }
+            while j < freed_meta.len() && freed_meta[j] > expected {
+                j += 1;
+            }
+            while j < freed_meta.len() && freed_meta[j] == expected {
+                matched = true;
+                j += 1;
+            }
+            if !matched {
                 break;
             }
-            ws.free_pages.append(&mut ws.freed_meta);
+            unused += 1;
+            expected -= 1;
+        }
+        unused
+    }
+
+    /// Run an online checkpoint (`write_in_advance` without `write_state`), then under `write_state`
+    /// merge `freed_meta` and trim any contiguous free tail right before `checkpoint_inner` syncs
+    /// both superblock slots.
+    ///
+    /// Keeping `freed_meta` and `next_page_id` untouched during `write_in_advance` means concurrent
+    /// commits cannot allocate `freed_meta` pages before the superblock flip, and any pages
+    /// allocated by concurrent commits or `write_history` are accounted for when `unused` is
+    /// recomputed under `write_state`. If `checkpoint_inner` fails before flipping the superblock,
+    /// the drained tail and `next_page_id` are restored into `WriteState` before poisoning.
+    fn checkpoint_and_trim_tail(
+        &self,
+        _: &MutexGuard<'_, ()>,
+    ) -> Result<(MutexGuard<'_, WriteState>, usize)> {
+        self.check_writable()?;
+        let _slow_down = self.writeback.slow_down();
+        let res = self.write_in_advance();
+        let history = self.poison_on_err(res)?;
+        let mut ws = self.write_state.lock();
+        self.check_writable()?;
+
+        let prev_gen = ws.superblock.generation;
+        let prev_end = ws.superblock.next_page_id;
+        let mut prev_freed_meta = std::mem::take(&mut ws.freed_meta);
+        let prev_freed_meta_sorted = std::mem::replace(&mut ws.freed_meta_sorted, true);
+        let mut restored_meta_on_err = prev_freed_meta.clone();
+        if !prev_freed_meta.is_empty() {
+            if !prev_freed_meta_sorted {
+                sort_free_pages(&mut prev_freed_meta);
+            }
+            ws.free_pages.extend(prev_freed_meta);
             sort_free_pages(&mut ws.free_pages);
             ws.free_pages.dedup();
-            let unused = (ws.free_pages.iter().zip((0..end).rev()))
-                .take_while(|(free, last)| *free == last)
-                .count();
-            ws.free_pages.drain(..unused);
-            ws.superblock.next_page_id = end - unused as u64;
-            // The superblocks must be durable before the file shrinks.
-            self.checkpoint_locked(ws)?;
-            self.release_old_meta(ws);
+            ws.free_pages_sorted = true;
+        } else if !ws.free_pages_sorted {
+            sort_free_pages(&mut ws.free_pages);
+            ws.free_pages.dedup();
+            ws.free_pages_sorted = true;
+        }
+        let unused = (ws.free_pages.iter().zip((FIRST_DATA_PAGE..prev_end).rev()))
+            .take_while(|(free, last)| *free == last)
+            .count();
+        let drained_tail: Vec<PageId> = ws.free_pages.drain(..unused).collect();
+        ws.superblock.next_page_id = prev_end - unused as u64;
+
+        let res = self.checkpoint_inner(&mut ws, history);
+        if res.is_err() && ws.superblock.generation == prev_gen {
+            ws.superblock.next_page_id = ws.superblock.next_page_id.max(prev_end);
+            ws.free_pages.extend(drained_tail);
+            if !restored_meta_on_err.is_empty() {
+                let meta_set: HashSet<PageId> = restored_meta_on_err.iter().copied().collect();
+                ws.free_pages.retain(|p| !meta_set.contains(p));
+                ws.freed_meta.append(&mut restored_meta_on_err);
+                ws.freed_meta_sorted = false;
+            }
+            sort_free_pages(&mut ws.free_pages);
+            ws.free_pages.dedup();
+            ws.free_pages_sorted = true;
+        }
+        self.poison_on_err(res)?;
+        let cut = prev_end.saturating_sub(ws.superblock.next_page_id) as usize;
+        Ok((ws, cut))
+    }
+
+    /// Cut unused pages off the end of the data file. Returns `(pages_truncated, ws)`.
+    ///
+    /// Only for GC, right after [`Self::release_old_meta`], holding `gc_lock` (write) and
+    /// `checkpoint_lock`.
+    fn shrink_data_file<'a>(
+        &'a self,
+        running: &MutexGuard<'_, ()>,
+        mut ws: MutexGuard<'a, WriteState>,
+    ) -> Result<(usize, MutexGuard<'a, WriteState>)> {
+        // Avoid paying an extra full-history checkpoint just to trim a handful of trailing
+        // `old_meta` pages: skip when the contiguous free tail is both `< 1 MiB` and `< 1%` of the
+        // file. Those pages remain reusable in `free_pages`/`freed_meta` and will be truncated once
+        // the free tail grows past either threshold.
+        const MIN_SHRINK_PAGES: usize = 256; // 1 MiB
+        const MAX_SHRINK_ITERS: usize = 4;
+
+        let mut total_truncated = 0usize;
+        // The metadata moves with each checkpoint. That can leave more unused pages at the end, but
+        // not for long: it goes to the first free pages.
+        for _ in 0..MAX_SHRINK_ITERS {
+            let w = &mut *ws;
+            let end = w.superblock.next_page_id;
+            let unused = Self::count_free_tail(
+                end,
+                &mut w.free_pages,
+                &mut w.free_pages_sorted,
+                &mut w.freed_meta,
+                &mut w.freed_meta_sorted,
+            );
+            if unused == 0 {
+                break;
+            }
+            if unused < MIN_SHRINK_PAGES && (unused as u64).saturating_mul(100) < end {
+                break;
+            }
+            // The superblocks must be durable before the file shrinks. Drop `write_state` so the
+            // checkpoint writes commit history off-lock instead of blocking writers.
+            drop(ws);
+            let (next_ws, cut) = self.checkpoint_and_trim_tail(running)?;
+            ws = next_ws;
+            total_truncated += cut;
+            self.release_old_meta(&mut ws);
+            if cut == 0 {
+                break;
+            }
         }
         // Also longer if we crashed right here the last time.
+        //
+        // Read the truncation bound under `write_state` right now, never from a length planned
+        // before `drop(ws)`:
+        // 1. We hold `write_state`, `checkpoint_lock`, and `gc_lock` (write), so no commit, online
+        //    checkpoint, or `CheckpointReader` can allocate or reference a new page.
+        // 2. Both superblock slots on disk were already synced by `checkpoint_inner` before it
+        //    returned (and `next_page_id` only grows between shrink checkpoints), so neither valid
+        //    superblock slot, nor any live head, nor any commit since the last checkpoint can
+        //    reference a page `>= ws.superblock.next_page_id`.
+        // 3. `self.writeback.pause()` acquires the exclusive data-file lock before `truncate`, so
+        //    no background writeback write or sync can be in flight past the cut; every dirty page
+        //    in `PageCache` was allocated `< ws.superblock.next_page_id`.
+        self.check_writable()?;
         let len = ws.superblock.next_page_id * PAGE_SIZE as u64;
         if self.data_io.len()? > len {
             let _file = self.writeback.pause()?;
             let res = (self.data_io.truncate(len)).and_then(|()| self.data_io.sync());
             self.poison_on_err(res)?;
         }
-        Ok(before.saturating_sub(ws.superblock.next_page_id) as usize)
+        Ok((total_truncated, ws))
     }
 }
 
@@ -2495,6 +2710,8 @@ fn assert_skip_drops_nothing(dag: &DagState, prune: &Prune, pinned: &[CommitId])
 /// Pages are taken from the end. Reuse the first ones in the file, so that the end of the file
 /// becomes unused over time.
 fn sort_free_pages(free: &mut [PageId]) {
+    // Stable sort merges already-sorted descending runs (e.g. `ws.free_pages` + reversed `garbage`
+    // or `freed_meta`) in O(n) while holding `write_state`.
     free.sort_by(|a, b| b.cmp(a));
 }
 
@@ -3619,6 +3836,7 @@ impl KvistStore {
         let flusher = Flusher::new(Arc::clone(&wal_io));
         let mut ws = WriteState {
             free_pages: std::mem::take(&mut dag.free_pages),
+            free_pages_sorted: false,
             on_disk_superblock: superblock.clone(),
             superblock,
             // Set after replaying it.
@@ -3627,6 +3845,7 @@ impl KvistStore {
             meta_pages,
             old_meta: Vec::new(),
             freed_meta: Vec::new(),
+            freed_meta_sorted: true,
             pages_in_use_before: 0,
             max_replay_steps: 0,
             prune_epoch: 0,
@@ -6707,5 +6926,257 @@ mod offlock_prune_tests {
         assert!(rep.commits_removed >= 15, "{rep:?}");
         assert_eq!(store.shared.gc_lock.read().consecutive_aborted_vacuums, 0);
         assert_eq!(store.audit().unwrap().leaked, []);
+    }
+}
+
+#[cfg(test)]
+mod online_shrink_tests {
+    use super::*;
+    use crate::io::{SimClock, SimIo};
+
+    /// Point 2: a tiny free tail (`< 256` pages AND `< 1%` of file) must not trigger an extra
+    /// shrink checkpoint, while crossing either threshold shrinks and truncates cleanly.
+    #[test]
+    fn shrink_threshold_skips_tiny_tail_and_shrinks_once_threshold_crossed() {
+        let data = Arc::new(SimIo::new());
+        let wal = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(1_000_000));
+        let store = KvistStore::open_with_io(
+            data.clone(),
+            wal.clone(),
+            clock.clone(),
+            StoreConfig {
+                history_retention: Some(Duration::ZERO),
+                auto_checkpoint_wal_bytes: 0,
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+
+        // Grow file past ~1,000 pages so a handful of tail pages is both < 256 pages and < 1%.
+        let mut big = WriteBatch::new("main");
+        for i in 0..270u32 {
+            big.put(format!("keep/{i:04}"), vec![1u8; 16_000]);
+        }
+        store.commit(big).unwrap();
+        store.checkpoint().unwrap();
+        store.vacuum().unwrap();
+        let base_pages = store.stats().next_page_id;
+        assert!(
+            base_pages >= 1_000,
+            "expected >= 1000 pages, got {base_pages}"
+        );
+
+        // Allocate 4 tail pages via a failed batch (`4 < 256` and `4 * 100 < base_pages`),
+        // checkpoint so they are on disk, then vacuum: shrink must skip the extra checkpoint!
+        let mut tiny = WriteBatch::new("main");
+        tiny.put("tiny/1", vec![2u8; 12_000]);
+        tiny.put(vec![0xFF; 5_000], "too long");
+        assert!(store.commit(tiny).is_err());
+        store.checkpoint().unwrap();
+        let gen_before = store.stats().checkpoint_generation;
+        let rep_tiny = store.vacuum().unwrap();
+        assert_eq!(
+            rep_tiny.pages_truncated, 0,
+            "tiny tail should skip extra shrink: {rep_tiny:?}"
+        );
+        assert_eq!(
+            store.stats().checkpoint_generation,
+            gen_before,
+            "tiny tail must not pay an extra checkpoint"
+        );
+        assert_eq!(store.audit().unwrap().leaked, []);
+
+        // Now allocate > 300 tail pages (>= 256 = 1 MiB) and vacuum: must shrink and truncate!
+        let mut large_tail = WriteBatch::new("main");
+        for i in 0..80u32 {
+            large_tail.put(format!("drop/{i:04}"), vec![3u8; 16_000]);
+        }
+        large_tail.put(vec![0xFF; 5_000], "too long");
+        assert!(store.commit(large_tail).is_err());
+        store.checkpoint().unwrap();
+        let rep_big = store.vacuum().unwrap();
+        assert!(
+            rep_big.pages_truncated >= 256,
+            "tail >= 1 MiB must shrink: {rep_big:?}"
+        );
+        assert!(data.len().unwrap() <= store.stats().next_page_id * PAGE_SIZE as u64);
+        assert_eq!(store.audit().unwrap().leaked, []);
+    }
+
+    /// Point 3 / Condition 4: concurrent unpinned point reads, pinned snapshots, AS OF reads,
+    /// `read_ahead`, and `read_checkpoint` while `vacuum` evicts garbage pages off `write_state`
+    /// and immediately reuses them.
+    #[test]
+    fn point_reads_snapshots_and_read_ahead_during_offlock_garbage_eviction() {
+        let data = Arc::new(SimIo::new());
+        let wal = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(1_000_000));
+        let store = KvistStore::open_with_io(
+            data,
+            wal,
+            clock.clone(),
+            StoreConfig {
+                cache_pages: Some(128),
+                history_retention: Some(Duration::ZERO),
+                online_checkpoint: OnlineCheckpoint::EARLY,
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+
+        for i in 0..64u32 {
+            store
+                .put("main", format!("k/{i:03}"), format!("v0/{i:03}"))
+                .unwrap();
+        }
+        store.create_snapshot("pinned_snap", "main").unwrap();
+
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            // Writers continuously overwrite keys (generating garbage pages to free and reuse).
+            for w in 0..2u32 {
+                let (store, stop, clock) = (&store, &stop, &clock);
+                sc.spawn(move || {
+                    for round in 1..=120u32 {
+                        clock.advance(5);
+                        let mut wb = WriteBatch::new("main");
+                        for i in 0..16u32 {
+                            let k = (w * 32 + i) % 64;
+                            wb.put(
+                                format!("k/{k:03}"),
+                                format!("v{round}/{k:03}-{}", "x".repeat(400)),
+                            );
+                        }
+                        store.commit(wb).unwrap();
+                    }
+                    stop.store(true, Ordering::Relaxed);
+                });
+            }
+            // Unpinned point readers (`get` & `get_with`).
+            for r in 0..2u32 {
+                let (store, stop) = (&store, &stop);
+                sc.spawn(move || {
+                    let mut i = r;
+                    while !stop.load(Ordering::Relaxed) {
+                        let key = format!("k/{:03}", i % 64);
+                        let v1 = store.get("main", key.as_bytes()).unwrap().unwrap();
+                        assert!(v1.starts_with(b"v"));
+                        let ok = store
+                            .get_with("main", key.as_bytes(), |b| b.starts_with(b"v"))
+                            .unwrap()
+                            .unwrap();
+                        assert!(ok);
+                        i = i.wrapping_add(1);
+                    }
+                });
+            }
+            // Pinned readers (`read_branch`, `read_snapshot`, `read_branch_as_of`, `read_ahead`,
+            // `read_checkpoint`).
+            sc.spawn(|| {
+                let keys: Vec<Vec<u8>> = (0..16u32)
+                    .map(|i| format!("k/{i:03}").into_bytes())
+                    .collect();
+                let key_refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+                while !stop.load(Ordering::Relaxed) {
+                    let snap = store.read_branch("main").unwrap();
+                    let _ahead = snap.read_ahead(key_refs.clone());
+                    for k in &keys {
+                        assert!(snap.get(k).unwrap().unwrap().starts_with(b"v"));
+                    }
+                    let saved = store.read_snapshot("pinned_snap").unwrap();
+                    assert_eq!(saved.get(b"k/000").unwrap().unwrap(), b"v0/000");
+                    let _ = store.read_branch_as_of("main", clock.now_ms());
+                    let _ckpt = store.read_checkpoint().unwrap();
+                }
+            });
+            // Repeated vacuums freeing and immediately reusing pages while readers run.
+            sc.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    store.vacuum().unwrap();
+                }
+            });
+        });
+        store.vacuum().unwrap();
+        assert_eq!(store.audit().unwrap().leaked, []);
+    }
+
+    /// Condition 5: concurrent `vacuum`, `checkpoint`, `create_branch`/`delete_branch`, commits,
+    /// reads, and `drop(store)` must never deadlock.
+    #[test]
+    fn concurrent_vacuum_checkpoint_branch_delete_and_close_never_deadlock() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for round in 0..3u32 {
+                let data = Arc::new(SimIo::new());
+                let wal = Arc::new(SimIo::new());
+                let clock = Arc::new(SimClock::new(1_000_000 + u64::from(round) * 10_000));
+                let store = KvistStore::open_with_io(
+                    data,
+                    wal,
+                    clock.clone(),
+                    StoreConfig {
+                        cache_pages: Some(128),
+                        history_retention: Some(Duration::ZERO),
+                        online_checkpoint: OnlineCheckpoint::EARLY,
+                        ..StoreConfig::default()
+                    },
+                )
+                .unwrap();
+                for i in 0..25u32 {
+                    store
+                        .put("main", format!("base/{i}"), vec![1u8; 4_000])
+                        .unwrap();
+                }
+                let stop = AtomicBool::new(false);
+                std::thread::scope(|sc| {
+                    // Branch create / write / delete loop.
+                    sc.spawn(|| {
+                        for b in 0..20u32 {
+                            let name = format!("tmp-{b}");
+                            store.create_branch(&name, "main").unwrap();
+                            for j in 0..4u32 {
+                                clock.advance(5);
+                                store
+                                    .put(&name, format!("k/{j}"), vec![2u8; 6_000])
+                                    .unwrap();
+                            }
+                            store.delete_branch(&name).unwrap();
+                        }
+                        stop.store(true, Ordering::Relaxed);
+                    });
+                    // Concurrent vacuums.
+                    sc.spawn(|| {
+                        while !stop.load(Ordering::Relaxed) {
+                            store.vacuum().unwrap();
+                        }
+                    });
+                    // Concurrent checkpoints + checkpoint readers.
+                    sc.spawn(|| {
+                        while !stop.load(Ordering::Relaxed) {
+                            store.checkpoint().unwrap();
+                            let _ = store.read_checkpoint().unwrap();
+                        }
+                    });
+                    // Concurrent point reads & main commits.
+                    sc.spawn(|| {
+                        let mut i = 0u32;
+                        while !stop.load(Ordering::Relaxed) {
+                            clock.advance(1);
+                            let _ = store.put("main", format!("m/{}", i % 16), vec![3u8; 2_000]);
+                            let _ = store.get("main", b"base/0");
+                            i = i.wrapping_add(1);
+                        }
+                    });
+                });
+                assert_eq!(store.audit().unwrap().leaked, []);
+                // Explicit close (`drop(store)`) while background threads shut down.
+                drop(store);
+            }
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("deadlock across vacuum + checkpoint + branch delete + close");
     }
 }
