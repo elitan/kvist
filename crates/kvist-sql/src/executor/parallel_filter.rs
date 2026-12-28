@@ -389,7 +389,7 @@ mod tests {
         "current_database", "current_schema", "current_schemas", "current_setting", "current_user",
         "currval", "format_type", "has_database_privilege", "has_function_privilege",
         "has_schema_privilege", "has_sequence_privilege", "has_table_privilege", "kvist_branch",
-        "kvist_current_commit", "kvist_last_commit", "lastval", "obj_description",
+        "kvist_current_commit", "kvist_last_commit", "lastval", "merge_action", "obj_description",
         "pg_backend_pid", "pg_collation_is_visible", "pg_current_wal_lsn", "pg_current_xact_id",
         "pg_database_size", "pg_encoding_to_char", "pg_function_is_visible",
         "pg_get_constraintdef", "pg_get_expr", "pg_get_function_arguments",
