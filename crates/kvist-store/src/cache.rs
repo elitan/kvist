@@ -96,6 +96,11 @@ struct TlsSlot {
 /// Neighbouring pages are written together, up to this many.
 const MAX_WRITE_PAGES: usize = 64;
 
+/// Sync the data file after this many pages (1 MB). Commits wait for a sync of the WAL, and that
+/// one is slow for as long as a sync of the data file goes on.
+/// Fewer in unit tests, so that the simulation gets to flushes with several syncs.
+pub(crate) const PAGES_PER_SYNC: usize = if cfg!(test) { 16 } else { 256 };
+
 struct TlsInternalCache {
     store_id: u64,
     gc_epoch: u64,
@@ -914,9 +919,14 @@ impl PageCache {
     /// Write all dirty pages to the data file, in the order of their ids, and sync it. Pages may
     /// change in the meantime, and then stay dirty, but only one thread at a time may call this.
     ///
-    /// All pages stay dirty, and so in memory, if this fails: after a failed sync, the disk may
-    /// have any version of them.
+    /// Pages without a successful sync stay dirty, and so in memory, if this fails: after a failed
+    /// sync, the disk may have any version of them.
     pub fn flush_dirty(&self, io: &dyn StorageIo) -> Result<usize> {
+        self.flush_dirty_and(io, || {})
+    }
+
+    /// Like `flush_dirty`. Calls `synced` after each sync, when its pages are not dirty anymore.
+    pub fn flush_dirty_and(&self, io: &dyn StorageIo, synced: impl Fn()) -> Result<usize> {
         let mut dirty: Vec<(PageId, Arc<Page>)> = Vec::new();
         for s in self.shards.iter() {
             let shard = s.0.read();
@@ -926,37 +936,43 @@ impl PageCache {
         dirty.sort_unstable_by_key(|(id, _)| *id);
 
         let mut buf = Vec::with_capacity(MAX_WRITE_PAGES * PAGE_SIZE);
-        for run in dirty.chunk_by(|(a, _), (b, _)| a + 1 == *b) {
-            for run in run.chunks(MAX_WRITE_PAGES) {
-                buf.clear();
-                for (_, page) in run {
-                    page.write_sealed(&mut buf);
+        // Also sync if there is nothing: the caller may have written something itself.
+        let nothing: &[_] = &[];
+        let parts = dirty.chunks(PAGES_PER_SYNC);
+        for part in parts.chain(dirty.is_empty().then_some(nothing)) {
+            for run in part.chunk_by(|(a, _), (b, _)| a + 1 == *b) {
+                for run in run.chunks(MAX_WRITE_PAGES) {
+                    buf.clear();
+                    for (_, page) in run {
+                        page.write_sealed(&mut buf);
+                    }
+                    io.write_at(run[0].0 * PAGE_SIZE as u64, &buf)?;
                 }
-                io.write_at(run[0].0 * PAGE_SIZE as u64, &buf)?;
             }
-        }
-        io.sync()?;
+            io.sync()?;
 
-        for (id, page) in &dirty {
-            let mut shard = self.shard(*id).write();
-            let promote = if let Some(entry) = shard.pages.get_mut(id)
-                && entry.dirty
-                && Arc::ptr_eq(&entry.page, page)
-            {
-                entry.dirty = false;
-                self.count(1, -1);
-                Some(entry.freq.swap(0, Ordering::Relaxed) > 0)
-            } else {
-                None
-            };
-            if let Some(was_hot) = promote {
-                let target = if was_hot || shard.ghost.contains(*id) {
-                    Queue::Main
+            for (id, page) in part {
+                let mut shard = self.shard(*id).write();
+                let promote = if let Some(entry) = shard.pages.get_mut(id)
+                    && entry.dirty
+                    && Arc::ptr_eq(&entry.page, page)
+                {
+                    entry.dirty = false;
+                    self.count(1, -1);
+                    Some(entry.freq.swap(0, Ordering::Relaxed) > 0)
                 } else {
-                    Queue::Small
+                    None
                 };
-                shard.enqueue_clean(*id, target);
+                if let Some(was_hot) = promote {
+                    let target = if was_hot || shard.ghost.contains(*id) {
+                        Queue::Main
+                    } else {
+                        Queue::Small
+                    };
+                    shard.enqueue_clean(*id, target);
+                }
             }
+            synced();
         }
         self.budget.make_room();
         Ok(dirty.len())

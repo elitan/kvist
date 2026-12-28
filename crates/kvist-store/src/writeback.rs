@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
-use crate::cache::PageCache;
+use crate::cache::{PAGES_PER_SYNC, PageCache};
 use crate::error::{Result, StoreError};
 use crate::io::StorageIo;
 
@@ -36,7 +36,7 @@ struct Shared {
 
 impl Shared {
     fn is_due(&self) -> bool {
-        self.cache.dirty_count() >= self.limit / 4
+        self.cache.dirty_count() >= PAGES_PER_SYNC.min(self.limit / 4)
     }
 
     fn run(&self) {
@@ -56,7 +56,11 @@ impl Shared {
             // after a failed flush or sync.
             if self.is_due() {
                 let _file = self.file.lock();
-                let res = self.cache.flush_dirty(&*self.io);
+                // Let waiting writers go on as soon as there is room.
+                let res = self.cache.flush_dirty_and(&*self.io, || {
+                    let _st = self.state.lock();
+                    self.done.notify_all();
+                });
                 let mut st = self.state.lock();
                 if let Err(e) = res {
                     st.error.get_or_insert_with(|| e.to_string());
@@ -135,5 +139,112 @@ impl Drop for Writeback {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::cache::CacheBudget;
+    use crate::io::SimIo;
+    use crate::page::{PAGE_SIZE, Page, PageKind};
+
+    /// Asks before each sync. Fails it on `false`.
+    struct AsksIo {
+        disk: SimIo,
+        /// Pages written since the last sync.
+        written: Mutex<usize>,
+        syncs: Mutex<Sender<usize>>,
+        answers: Mutex<Receiver<bool>>,
+    }
+
+    impl StorageIo for AsksIo {
+        fn read_at(&self, o: u64, b: &mut [u8]) -> Result<usize> {
+            self.disk.read_at(o, b)
+        }
+        fn write_at(&self, o: u64, b: &[u8]) -> Result<()> {
+            *self.written.lock() += b.len() / PAGE_SIZE;
+            self.disk.write_at(o, b)
+        }
+        fn sync(&self) -> Result<()> {
+            let written = std::mem::take(&mut *self.written.lock());
+            self.syncs.lock().send(written).unwrap();
+            if self.answers.lock().recv() != Ok(true) {
+                return Err(std::io::Error::other("no sync").into());
+            }
+            self.disk.sync()
+        }
+        fn len(&self) -> Result<u64> {
+            self.disk.len()
+        }
+        fn truncate(&self, len: u64) -> Result<()> {
+            self.disk.truncate(len)
+        }
+    }
+
+    const PAGES: usize = 2 * PAGES_PER_SYNC + 3;
+
+    fn setup() -> (Arc<PageCache>, Arc<AsksIo>, Receiver<usize>, Sender<bool>) {
+        let cache = Arc::new(PageCache::new(CacheBudget::new(1_000)));
+        for id in 0..PAGES as u64 {
+            cache.put_dirty(id, Page::new(PageKind::Overflow, 1));
+        }
+        let ((syncs, asked), (answer, answers)) = (channel(), channel());
+        let io = AsksIo {
+            disk: SimIo::new(),
+            written: Mutex::default(),
+            syncs: Mutex::new(syncs),
+            answers: Mutex::new(answers),
+        };
+        (cache, Arc::new(io), asked, answer)
+    }
+
+    #[test]
+    fn a_sync_covers_few_pages_and_a_failed_one_keeps_the_rest() {
+        let (cache, io, asked, answer) = setup();
+        [true, false]
+            .into_iter()
+            .for_each(|a| answer.send(a).unwrap());
+        assert!(cache.flush_dirty(&*io).is_err());
+        assert_eq!(cache.dirty_count(), PAGES - PAGES_PER_SYNC);
+
+        [true, true]
+            .into_iter()
+            .for_each(|a| answer.send(a).unwrap());
+        cache.flush_dirty(&*io).unwrap();
+        assert_eq!(cache.dirty_count(), 0);
+
+        // The caller may have written something itself.
+        answer.send(true).unwrap();
+        cache.flush_dirty(&*io).unwrap();
+        const N: usize = PAGES_PER_SYNC;
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [N, N, N, 3, 0]);
+    }
+
+    #[test]
+    fn writers_wait_for_one_sync_and_not_for_all() {
+        const SOON: Duration = Duration::from_secs(20);
+        let (cache, io, asked, answer) = setup();
+        let writeback = Writeback::new(cache.clone(), io, PAGES);
+        std::thread::scope(|s| {
+            let (send, go_on) = channel();
+            let writeback = &writeback;
+            s.spawn(move || {
+                writeback.throttle();
+                send.send(()).unwrap();
+            });
+            asked.recv_timeout(SOON).unwrap();
+            assert!(go_on.try_recv().is_err(), "there is no room yet");
+            answer.send(true).unwrap();
+            // The next sync has started, and gets no answer before the writer goes on.
+            let next = asked.recv_timeout(SOON);
+            let went_on = go_on.recv_timeout(SOON);
+            drop(answer);
+            next.expect("one sync for all pages");
+            went_on.expect("still waiting");
+        });
     }
 }
