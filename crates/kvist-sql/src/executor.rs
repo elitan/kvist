@@ -7111,21 +7111,34 @@ impl Session {
         if source.is_none() && ends.is_none() {
             return Ok(None);
         }
+        let mut mask = vec![false; schema.columns.len()];
         let where_c = match where_clause.as_deref() {
-            Some(_) if matches!(source, Some(AggSource::IndexCount(_))) => Vec::new(),
+            Some(_) if matches!(source, Some(AggSource::IndexCount(_))) => StreamingWhere::None,
             Some(wc) => {
                 let mut conjuncts = Vec::new();
                 split_and_conjuncts(wc, &mut conjuncts);
-                let mut checks = Vec::with_capacity(conjuncts.len());
-                for (_, c) in self.compile_conditions(conjuncts, &col_bindings, params, None) {
+                let ordered = self.compile_conditions(conjuncts, &col_bindings, params, None);
+                let mut checks = Vec::with_capacity(ordered.len());
+                for (_, c) in &ordered {
                     let Some(check) = join_groups::row_expr(c, &col_bindings, params) else {
                         return Ok(None);
                     };
+                    stream::mark_columns(&check.1, &col_bindings, &mut mask);
                     checks.push(check);
                 }
-                checks
+                let all_compiled = checks.iter().all(|c| c.0.is_some());
+                if all_compiled
+                    && let Some(combined) = checks
+                        .iter()
+                        .fold(None, |all, (_, c)| first_table::and(all, c.clone()))
+                    && let Some(ce) = compile_expr(&combined, &col_bindings, params)
+                {
+                    StreamingWhere::Compiled(ce)
+                } else {
+                    StreamingWhere::Checks(checks)
+                }
             }
-            None => Vec::new(),
+            None => StreamingWhere::None,
         };
         let mut group_c = Vec::with_capacity(group_by.len());
         for ge in &group_by {
@@ -7186,10 +7199,6 @@ impl Session {
         }
 
         // Compute exact projection-pushdown column mask!
-        let mut mask = vec![false; schema.columns.len()];
-        for wc in &where_c {
-            stream::mark_columns(&wc.1, &col_bindings, &mut mask);
-        }
         for gc in &group_c {
             stream::mark_columns(&gc.1, &col_bindings, &mut mask);
         }
@@ -7330,37 +7339,39 @@ impl Session {
             AggSource::Scan(_, keys) => {
                 let decoder = RowDecoder::new(&agg.schema);
                 let max_col = agg.mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
-                let has_interpreted = agg.where_c.iter().any(|c| c.0.is_none())
+                let has_interpreted = matches!(agg.where_c, StreamingWhere::Checks(_))
                     || agg.group_c.iter().any(|c| c.0.is_none())
                     || agg
                         .agg_args_c
                         .iter()
                         .any(|c| c.as_ref().is_some_and(|c| c.0.is_none()));
-                let row_cost = if has_interpreted {
-                    parallel_filter::ROW_COST
+                if !has_interpreted {
+                    self.fold_key_range(keys.clone(), Some(&columns), init, |acc, raw| {
+                        decoder.decode_into_mask(raw, &agg.mask, max_col, row(acc))?;
+                        fold(acc)
+                    })
                 } else {
-                    1
-                };
-                let has_failed = std::sync::atomic::AtomicBool::new(false);
-                self.fold_keyed_range(
-                    keys.clone(),
-                    None,
-                    Some(&columns),
-                    row_cost,
-                    init,
-                    |acc, _, raw| {
-                        if has_failed.load(std::sync::atomic::Ordering::Relaxed) {
-                            return Err(SqlError::internal("another thread has failed"));
-                        }
-                        let res = decoder
-                            .decode_into_mask(raw, &agg.mask, max_col, row(acc))
-                            .and_then(|()| fold(acc));
-                        if res.is_err() {
-                            has_failed.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        res
-                    },
-                )
+                    let has_failed = std::sync::atomic::AtomicBool::new(false);
+                    self.fold_keyed_range(
+                        keys.clone(),
+                        None,
+                        Some(&columns),
+                        parallel_filter::ROW_COST,
+                        init,
+                        |acc, _, raw| {
+                            if has_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                                return Err(SqlError::internal("another thread has failed"));
+                            }
+                            let res = decoder
+                                .decode_into_mask(raw, &agg.mask, max_col, row(acc))
+                                .and_then(|()| fold(acc));
+                            if res.is_err() {
+                                has_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            res
+                        },
+                    )
+                }
             }
             AggSource::Lookup(plan, filter) => {
                 let view = self.base_view()?;
@@ -7419,16 +7430,24 @@ impl Session {
         };
         let num_cols = schema.columns.len();
         let where_holds = |row: &[Value]| -> SqlResult<bool> {
-            for wc in where_c {
-                let ok = match &wc.0 {
-                    Some(compiled) => compiled.eval_bool(row)?,
-                    None => join_groups::value_of(wc, row, &row_env)?.as_bool()? == Some(true),
-                };
-                if !ok {
-                    return Ok(false);
+            match where_c {
+                StreamingWhere::None => Ok(true),
+                StreamingWhere::Compiled(ce) => ce.eval_bool(row),
+                StreamingWhere::Checks(checks) => {
+                    for wc in checks {
+                        let ok = match &wc.0 {
+                            Some(compiled) => compiled.eval_bool(row)?,
+                            None => {
+                                join_groups::value_of(wc, row, &row_env)?.as_bool()? == Some(true)
+                            }
+                        };
+                        if !ok {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
                 }
             }
-            Ok(true)
         };
 
         if group_c.is_empty() {
@@ -12682,6 +12701,13 @@ type Condition<'a> = (Option<CompiledExpr>, &'a Expr);
 /// The most rows of a `generate_series`, which are all in memory.
 const MAX_SERIES: usize = 10_000_000;
 
+/// Compiled or per-conjunct `WHERE` predicate for [`StreamingAgg`].
+enum StreamingWhere {
+    None,
+    Compiled(CompiledExpr),
+    Checks(Vec<stream::Check>),
+}
+
 /// Aggregates of one table that are computed while its rows are read.
 struct StreamingAgg<'a> {
     schema: Arc<TableSchema>,
@@ -12693,7 +12719,7 @@ struct StreamingAgg<'a> {
     /// What to try first.
     ends: Option<ends::Ends>,
     agg_exprs: Vec<Expr>,
-    where_c: Vec<stream::Check>,
+    where_c: StreamingWhere,
     group_c: Vec<stream::Check>,
     agg_args_c: Vec<Option<stream::Check>>,
     /// Columns of each group's first row needed by the select list or HAVING.
