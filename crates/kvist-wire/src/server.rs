@@ -20,11 +20,11 @@ use kvist_sql::catalog::{
 use kvist_sql::copy::write_record;
 use kvist_sql::extensions::PREFIX_CAT_EXTENSION;
 use kvist_sql::time_zone::{SessionZone, use_zone};
-use kvist_sql::types::{check_int_range, decode_row_into_mask, decode_row_single, encode_value};
+use kvist_sql::types::{check_int_range, encode_value};
 use kvist_sql::{
     BranchTier, ChannelAction, ClientWait, ColumnInfo, CompiledFor, DataType, Interrupt, PkUpdate,
-    QueryResult, RowStream, SESSION_TERMINATED, Session, SessionLimits, SqlError, SqlResult,
-    TRANSACTION_TIMEOUT_MESSAGE, TableSchema, Value, parse_one,
+    QueryResult, RowDecoder, RowStream, SESSION_TERMINATED, Session, SessionLimits, SqlError,
+    SqlResult, TRANSACTION_TIMEOUT_MESSAGE, TableSchema, Value, parse_one,
 };
 use kvist_store::{CommitEvent, KvistStore, LOCK_POLL};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -835,6 +835,7 @@ struct PkSelectPlan {
     scope: PlanScope,
     table_id: u32,
     num_cols: usize,
+    decoder: RowDecoder,
     pk: IntArg,
     proj_cols: Vec<usize>,
     col_infos: Vec<ColumnInfo>,
@@ -946,7 +947,9 @@ impl PkSelectPlan {
         let ver = self.scope.catalog_ver;
         let _zone_guard = session.use_time_zone();
         let found = if let [col] = self.proj_cols[..] {
-            let Some(row) = session.fast_read(&key, ver, |raw| decode_row_single(raw, col))? else {
+            let Some(row) =
+                session.fast_read(&key, ver, |raw| self.decoder.decode_single(raw, col))?
+            else {
                 return Ok(None);
             };
             row.map(|val| {
@@ -983,7 +986,8 @@ impl PkSelectPlan {
             max_col = max_col.max(ci + 1);
         }
         let mut buf = vec![Value::Null; self.num_cols];
-        decode_row_into_mask(raw, &mask[..self.num_cols], max_col, &mut buf)?;
+        self.decoder
+            .decode_into_mask(raw, &mask[..self.num_cols], max_col, &mut buf)?;
         Ok(self.proj_cols.iter().map(|&ci| buf[ci].clone()).collect())
     }
 }
@@ -1818,6 +1822,7 @@ fn compile_pk_select(session: &Session, q: &Query) -> Option<PkSelectPlan> {
         scope,
         table_id: schema.id,
         num_cols: schema.columns.len(),
+        decoder: RowDecoder::new(&schema),
         pk,
         proj_cols,
         col_infos,

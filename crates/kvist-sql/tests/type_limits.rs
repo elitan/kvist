@@ -4,7 +4,7 @@
 mod common;
 
 use common::{code, q, run, sess, store};
-use kvist_sql::types::{decode_row, encode_row};
+use kvist_sql::types::{decode_row_without_schema, encode_row};
 use kvist_sql::{Session, Value};
 
 fn nested(depth: usize) -> String {
@@ -59,7 +59,7 @@ fn deep_json_of_older_versions_can_still_be_read() {
         json = serde_json::Value::Array(vec![json]);
     }
     let row = encode_row(&[Value::Jsonb(json)]);
-    let read = decode_row(&row).unwrap();
+    let read = decode_row_without_schema(&row).unwrap();
     assert_eq!(read[0].to_pg_text(), nested(300));
 }
 

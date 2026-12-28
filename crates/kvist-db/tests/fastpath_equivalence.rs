@@ -27,6 +27,7 @@ type WireMsg = (u8, Vec<u8>);
 
 struct WireHarness {
     port: u16,
+    store: KvistStore,
     _stop: watch::Sender<bool>,
 }
 
@@ -42,9 +43,13 @@ impl WireHarness {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (stop, mut stopped) = watch::channel(false);
-        let server = PgWireServer::new(store);
+        let server = PgWireServer::new(store.clone());
         tokio::spawn(async move { server.serve_listener(listener, &mut stopped).await });
-        Self { port, _stop: stop }
+        Self {
+            port,
+            store,
+            _stop: stop,
+        }
     }
 
     async fn connect(&self) -> RawPgClient {
@@ -1071,5 +1076,263 @@ async fn fastpath_reads_and_writes_short_rows_after_add_column() {
         c_ref
             .simple("SELECT aid, delta, extra FROM phist ORDER BY aid")
             .await
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wire_pk_select_and_cdc_fill_missing_catalog_defaults() {
+    use kvist_db::cdc::poll_cdc_changes;
+    use kvist_sql::Value;
+    use kvist_sql::catalog::table_catalog_key_in_schema;
+    use kvist_sql::types::encode_value;
+    use kvist_store::WriteBatch;
+
+    let harness = WireHarness::start().await;
+    let mut c1 = harness.connect().await;
+    let mut c2 = harness.connect().await;
+
+    c1.simple(
+        "CREATE TABLE pkdef (id INT PRIMARY KEY, val INT);
+         INSERT INTO pkdef VALUES (1, 10), (2, 20), (3, 30);",
+    )
+    .await;
+
+    let opts = |fmt: i16| ExtOpts {
+        result_format: fmt,
+        close_after_execute: false,
+        split_sync: false,
+    };
+    let p_id1 = 1i32.to_be_bytes();
+    let p_id2 = 2i32.to_be_bytes();
+    let p_id3 = 3i32.to_be_bytes();
+
+    // Prepare and run statements on c1 BEFORE the catalog-default ALTER.
+    let before_val = c1
+        .extended(
+            "before_val",
+            "SELECT val FROM pkdef WHERE id = $1",
+            &[23],
+            &[1],
+            &[Some(&p_id1)],
+            opts(0),
+        )
+        .await;
+    assert_eq!(before_val[0].rows, vec![vec![Some("10".to_string())]]);
+
+    // Simulate a catalog-default ADD COLUMN (written by a newer version) on `pkdef`:
+    // adds `active BOOL NOT NULL DEFAULT true` and `label TEXT NOT NULL DEFAULT 'hi'`
+    // using `"stored_columns"` + `"min_version": 2`, leaving all rows short on disk.
+    let hex_of = |v: &Value| -> String {
+        let mut buf = Vec::new();
+        encode_value(v, &mut buf);
+        buf.iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let cat_key = table_catalog_key_in_schema("public", "pkdef");
+    let raw = harness
+        .store
+        .read_branch("main")
+        .unwrap()
+        .get(&cat_key)
+        .unwrap()
+        .unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let cols = json.as_object_mut().unwrap().remove("columns").unwrap();
+    let mut cols_arr = cols.as_array().unwrap().clone();
+    cols_arr.push(serde_json::json!({
+        "name": "active",
+        "data_type": "Bool",
+        "nullable": false,
+        "primary_key": false,
+        "unique": false,
+        "auto_increment": false,
+        "default_expr": { "Literal": { "Bool": true } },
+        "check_expr": null,
+        "references": null,
+        "missing": hex_of(&Value::Bool(true)),
+    }));
+    cols_arr.push(serde_json::json!({
+        "name": "label",
+        "data_type": "Text",
+        "nullable": false,
+        "primary_key": false,
+        "unique": false,
+        "auto_increment": false,
+        "default_expr": { "Literal": { "Text": "hi" } },
+        "check_expr": null,
+        "references": null,
+        "missing": hex_of(&Value::Text("hi".into())),
+    }));
+    cols_arr.push(serde_json::json!({
+        "name": "bonus",
+        "data_type": "Int4",
+        "nullable": false,
+        "primary_key": false,
+        "unique": false,
+        "auto_increment": false,
+        "default_expr": { "Literal": { "Int64": 100 } },
+        "check_expr": null,
+        "references": null,
+        "missing": hex_of(&Value::Int64(100)),
+    }));
+    json.as_object_mut()
+        .unwrap()
+        .insert("stored_columns".into(), serde_json::Value::Array(cols_arr));
+    json.as_object_mut()
+        .unwrap()
+        .insert("min_version".into(), serde_json::json!(2));
+    let mut wb = WriteBatch::new("main").with_message("simulate catalog default");
+    wb.put(cat_key, serde_json::to_vec(&json).unwrap());
+    let head_after_alter = harness.store.commit(wb).unwrap();
+
+    // Re-execute the statement prepared on c1 BEFORE the ALTER (re-plans cleanly on new catalog).
+    let mut bind_exec = Vec::new();
+    let mut bind = Vec::new();
+    bind.push(0); // portal ""
+    bind.extend_from_slice(b"before_val\0");
+    bind.extend_from_slice(&1u16.to_be_bytes());
+    bind.extend_from_slice(&1i16.to_be_bytes());
+    bind.extend_from_slice(&1u16.to_be_bytes());
+    bind.extend_from_slice(&4i32.to_be_bytes());
+    bind.extend_from_slice(&p_id2);
+    bind.extend_from_slice(&1u16.to_be_bytes());
+    bind.extend_from_slice(&0i16.to_be_bytes());
+    bind_exec.extend_from_slice(&frame(b'B', &bind));
+    bind_exec.extend_from_slice(&frame(b'D', b"P\0"));
+    bind_exec.extend_from_slice(&frame(b'E', b"\0\0\0\0\0"));
+    bind_exec.extend_from_slice(&frame(b'S', &[]));
+    c1.stream.write_all(&bind_exec).await.unwrap();
+    let reused = decode_tables(&c1.read_until_ready().await);
+    assert_eq!(reused[0].rows, vec![vec![Some("20".to_string())]]);
+
+    // Prepared single-column and multi-column PkSelectPlan on c2 (both text & binary formats)
+    // must return the `missing` defaults (`true` and `'hi'`) on short rows.
+    for fmt in [0i16, 1] {
+        let single_active = c2
+            .extended(
+                &format!("sel_active_{fmt}"),
+                "SELECT active FROM pkdef WHERE id = $1",
+                &[23],
+                &[1],
+                &[Some(&p_id1)],
+                opts(fmt),
+            )
+            .await;
+        assert_eq!(single_active[0].rows, vec![vec![Some("t".to_string())]]);
+
+        let single_label = c2
+            .extended(
+                &format!("sel_label_{fmt}"),
+                "SELECT label FROM pkdef WHERE id = $1",
+                &[23],
+                &[1],
+                &[Some(&p_id2)],
+                opts(fmt),
+            )
+            .await;
+        assert_eq!(single_label[0].rows, vec![vec![Some("hi".to_string())]]);
+
+        let multi = c2
+            .extended(
+                &format!("sel_multi_{fmt}"),
+                "SELECT id, val, active, label FROM pkdef WHERE id = $1",
+                &[23],
+                &[1],
+                &[Some(&p_id3)],
+                opts(fmt),
+            )
+            .await;
+        assert_eq!(
+            multi[0].rows,
+            vec![vec![
+                Some("3".to_string()),
+                Some("30".to_string()),
+                Some("t".to_string()),
+                Some("hi".to_string()),
+            ]]
+        );
+    }
+
+    // Fast PkUpdate on `val` (row 2 stays short), fast PkUpdate on missing column `bonus`
+    // (row 3 falls back from patch_row_i64 and computes 100 + 5 = 105), + full UPDATE on row 1.
+    let d5 = 5i64.to_be_bytes();
+    c2.extended(
+        "upd_val",
+        "UPDATE pkdef SET val = val + $1 WHERE id = $2",
+        &[20, 23],
+        &[1, 1],
+        &[Some(&d5), Some(&p_id2)],
+        opts(0),
+    )
+    .await;
+    c2.extended(
+        "upd_bonus",
+        "UPDATE pkdef SET bonus = bonus + $1 WHERE id = $2",
+        &[20, 23],
+        &[1, 1],
+        &[Some(&d5), Some(&p_id3)],
+        opts(0),
+    )
+    .await;
+    c2.simple("UPDATE pkdef SET active = false, label = 'set' WHERE id = 1")
+        .await;
+
+    let all = c2
+        .simple("SELECT id, val, active, label, bonus FROM pkdef ORDER BY id")
+        .await;
+    assert_eq!(
+        all[0].rows,
+        vec![
+            vec![
+                Some("1".into()),
+                Some("10".into()),
+                Some("f".into()),
+                Some("set".into()),
+                Some("100".into()),
+            ],
+            vec![
+                Some("2".into()),
+                Some("25".into()),
+                Some("t".into()),
+                Some("hi".into()),
+                Some("100".into()),
+            ],
+            vec![
+                Some("3".into()),
+                Some("30".into()),
+                Some("t".into()),
+                Some("hi".into()),
+                Some("105".into()),
+            ],
+        ]
+    );
+
+    // CDC decodes both old_row and new_row with `missing` filled in on short row 2!
+    let (_head, events) = poll_cdc_changes(&harness.store, "main", head_after_alter).unwrap();
+    let row2_ev = events
+        .iter()
+        .find(|e| {
+            e.table_name == "pkdef"
+                && e.new_row.as_ref().and_then(|r| r.get("id")) == Some(&serde_json::json!(2))
+        })
+        .expect("expected CDC event for row 2");
+    assert_eq!(
+        row2_ev.old_row.as_ref().unwrap()["active"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        row2_ev.old_row.as_ref().unwrap()["label"],
+        serde_json::json!("hi")
+    );
+    assert_eq!(
+        row2_ev.new_row.as_ref().unwrap()["active"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        row2_ev.new_row.as_ref().unwrap()["label"],
+        serde_json::json!("hi")
+    );
+    assert_eq!(
+        row2_ev.new_row.as_ref().unwrap()["val"],
+        serde_json::json!(25)
     );
 }

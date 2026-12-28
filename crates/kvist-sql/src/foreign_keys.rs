@@ -637,6 +637,7 @@ pub(crate) fn cascade(
                 effects.catalog.push(child.catalog_key());
                 effects.children.push(ChildRef {
                     table_id: child.id,
+                    decoder: RowDecoder::new(child),
                     columns: fk.columns.clone(),
                     keys: keys.keys().cloned().collect(),
                 });

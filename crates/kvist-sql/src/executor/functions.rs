@@ -3576,9 +3576,9 @@ impl Session {
                 };
                 is_related = effects.scanned.contains(&table);
                 if let Some(value) = value
-                    && effects.children.iter().any(|c| c.table_id == table)
+                    && let Some(first) = effects.children.iter().find(|c| c.table_id == table)
                 {
-                    let row = crate::types::decode_row(value)?;
+                    let row = first.decoder.decode(value)?;
                     let mut children = effects.children.iter().filter(|c| c.table_id == table);
                     is_related |= children.any(|c| c.matches(&row));
                 }

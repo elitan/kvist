@@ -6,7 +6,7 @@ mod common;
 use common::{code, q, run, script, sess, store};
 use kvist_sql::Session;
 use kvist_sql::catalog::TableSchema;
-use kvist_sql::types::{DataType, decode_row, encode_row};
+use kvist_sql::types::{DataType, decode_row_without_schema, encode_row};
 
 const POINT_HEX: &str = "0101000020E6100000E5D022DBF91132409EEFA7C64BA74D40";
 
@@ -464,7 +464,7 @@ fn stored_values_and_schemas_have_a_fixed_form() {
         hex,
         format!("02001119000000{POINT_HEX}1219000000{POINT_HEX}")
     );
-    assert_eq!(decode_row(&bytes).unwrap(), *row);
+    assert_eq!(decode_row_without_schema(&bytes).unwrap(), *row);
 
     let json = serde_json::to_string(row).unwrap();
     assert_eq!(

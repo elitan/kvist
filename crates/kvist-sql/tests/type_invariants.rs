@@ -14,15 +14,16 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use kvist_sql::ast::ColumnDef;
+use kvist_sql::catalog::TableSchema;
 use kvist_sql::clock::parse_timetz;
 use kvist_sql::composite::{CompositeSchema, Row, RowField, RowType};
 use kvist_sql::geo::{GeometryTypeConstraint, SpatialKind, SpatialValue};
 use kvist_sql::tsearch::{TsQuery, TsVector};
 use kvist_sql::types::{
-    DataType, ShownType, Value, decode_row, decode_row_into_mask, decode_row_single, encode_row,
-    encode_sort_key, sort_key_value_len,
+    DataType, ShownType, Value, encode_row, encode_sort_key, sort_key_value_len,
 };
-use kvist_sql::{PgInet, PgInterval, PgNumeric, Session};
+use kvist_sql::{PgInet, PgInterval, PgNumeric, RowDecoder, Session};
 use kvist_store::{KvistStore, SimClock, SimIo, StoreConfig};
 use serde_json::json;
 use uuid::Uuid;
@@ -1006,8 +1007,41 @@ fn row_encode_decode_preserves_values_and_runtime_tags_for_every_data_type() {
         row.extend(spec.samples.clone());
         row.push(Value::Int64(42));
 
+        let mut col_types = Vec::with_capacity(row.len());
+        col_types.push(DataType::Text);
+        col_types.extend(std::iter::repeat_n(dt.clone(), spec.samples.len()));
+        col_types.push(DataType::Int8);
+        let columns: Vec<ColumnDef> = col_types
+            .into_iter()
+            .enumerate()
+            .map(|(i, data_type)| ColumnDef {
+                name: format!("c{i}"),
+                data_type,
+                nullable: true,
+                primary_key: false,
+                unique: false,
+                auto_increment: false,
+                default_expr: None,
+                check_expr: None,
+                references: None,
+                numeric_precision: None,
+                numeric_scale: None,
+                type_display: None,
+                char_max_length: None,
+                generated_expr: None,
+                identity: None,
+                sequence_options: None,
+                missing: None,
+                missing_value: None,
+            })
+            .collect();
+        let schema = TableSchema::from_create(1, "t".into(), columns, Vec::new()).unwrap();
+        let decoder = RowDecoder::new(&schema);
+
         let encoded = encode_row(&row);
-        let decoded = decode_row(&encoded).unwrap_or_else(|e| panic!("{dt:?}: decode_row: {e}"));
+        let decoded = decoder
+            .decode(&encoded)
+            .unwrap_or_else(|e| panic!("{dt:?}: decode: {e}"));
         assert_eq!(decoded.len(), row.len(), "{dt:?}: column count");
 
         for (idx, (orig, got)) in row.iter().zip(&decoded).enumerate() {
@@ -1026,20 +1060,19 @@ fn row_encode_decode_preserves_values_and_runtime_tags_for_every_data_type() {
             }
 
             // Single-column projection decode must match full decode
-            let single = decode_row_single(&encoded, idx)
-                .unwrap_or_else(|e| panic!("{dt:?} col {idx}: decode_row_single: {e}"));
+            let single = decoder
+                .decode_single(&encoded, idx)
+                .unwrap_or_else(|e| panic!("{dt:?} col {idx}: decode_single: {e}"));
             assert_eq!(value_variant_tag(&single), value_variant_tag(orig));
-            assert_eq!(
-                &single, orig,
-                "{dt:?} col {idx}: decode_row_single mismatch"
-            );
+            assert_eq!(&single, orig, "{dt:?} col {idx}: decode_single mismatch");
         }
 
         // Masked decode (every other column) must match full decode on selected columns.
         let mask: Vec<bool> = (0..row.len()).map(|i| i % 2 == 1).collect();
         let mut masked_out = vec![Value::Null; row.len()];
-        decode_row_into_mask(&encoded, &mask, row.len(), &mut masked_out)
-            .unwrap_or_else(|e| panic!("{dt:?}: decode_row_into_mask: {e}"));
+        decoder
+            .decode_into_mask(&encoded, &mask, row.len(), &mut masked_out)
+            .unwrap_or_else(|e| panic!("{dt:?}: decode_into_mask: {e}"));
         for (idx, (orig, got)) in row.iter().zip(&masked_out).enumerate() {
             if mask[idx] {
                 assert_eq!(value_variant_tag(got), value_variant_tag(orig));

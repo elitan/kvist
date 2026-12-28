@@ -122,6 +122,8 @@ fn plain_column(data_type: DataType) -> ColumnDef {
         generated_expr: None,
         identity: None,
         sequence_options: None,
+        missing: None,
+        missing_value: None,
     }
 }
 

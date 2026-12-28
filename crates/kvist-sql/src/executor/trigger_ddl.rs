@@ -25,7 +25,7 @@ impl Owner {
     fn save(&self, wb: &mut WriteBatch) -> SqlResult<()> {
         match self {
             Self::Table(table) => {
-                wb.put(table.catalog_key(), to_json(table)?);
+                save_table_to_batch(wb, table)?;
             }
             Self::View(view) => {
                 let key = view_catalog_key_in_schema(&view.schema, &view.name);

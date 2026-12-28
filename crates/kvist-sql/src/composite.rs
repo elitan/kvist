@@ -116,6 +116,8 @@ impl RowField {
             generated_expr: None,
             identity: None,
             sequence_options: None,
+            missing: None,
+            missing_value: None,
         }
     }
 
