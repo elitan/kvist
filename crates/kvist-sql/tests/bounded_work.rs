@@ -1403,7 +1403,7 @@ fn a_live_query_that_time_or_a_setting_empties_reads_the_table() {
     let mut s = sess(&store());
     run(
         &mut s,
-        "CREATE TABLE few (id INT PRIMARY KEY); INSERT INTO few SELECT generate_series(1, 200);
+        "CREATE TABLE few (id INT PRIMARY KEY); INSERT INTO few SELECT generate_series(1, 400);
          SET app.shown = 'no'",
     );
     for condition in [

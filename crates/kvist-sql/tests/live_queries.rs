@@ -17,7 +17,7 @@ const SCHEMA: &str = "
     CREATE TABLE a (id INT PRIMARY KEY, k INT, v TEXT, m mood);
     CREATE INDEX a_k ON a (k);
     -- So many that it is worth looking up both sides of an OR.
-    INSERT INTO a (id) SELECT -g FROM generate_series(1, 150) g;
+    INSERT INTO a (id) SELECT -g FROM generate_series(1, 300) g;
     CREATE TABLE b (id INT PRIMARY KEY, a_id INT, n INT);
     CREATE INDEX b_a ON b (a_id);
     CREATE TABLE c (x INT, y INT, PRIMARY KEY (x, y));

@@ -43,7 +43,7 @@ fn value(rng: &mut Rng, column: &str) -> String {
     }
 }
 
-/// 400 rows and an index on every column but `v`.
+/// 400 rows and an index on every column but `v`, two of them only for some values of `v`.
 fn random_table(rng: &mut Rng) -> KvistStore {
     let st = store();
     let mut s = sess(&st);
@@ -51,6 +51,7 @@ fn random_table(rng: &mut Rng) -> KvistStore {
         &mut s,
         "CREATE TABLE t (id INT PRIMARY KEY, n NUMERIC, f FLOAT8, x TEXT, a INT, b INT,
                          ts TIMESTAMPTZ, v INT);
+         CREATE INDEX t_part_b ON t (b) WHERE v = 0; CREATE INDEX t_part_n ON t (n) WHERE v = 1;
          CREATE INDEX t_n ON t (n); CREATE INDEX t_f ON t (f); CREATE INDEX t_x ON t (lower(x));
          CREATE INDEX t_ab ON t (a, b); CREATE INDEX t_ba ON t (b, a DESC);
          CREATE INDEX t_ts ON t (ts);
@@ -134,7 +135,7 @@ fn explain(s: &mut Session, sql: &str) -> String {
 /// `COALESCE` hides the condition, so that it is checked for every row.
 #[test]
 fn each_side_finds_what_a_scan_finds() {
-    let (mut by_side, mut with_rows) = (0, 0);
+    let (mut by_side, mut with_rows, mut partial) = (0, 0, 0);
     for seed in 1..=4 {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
         let st = random_table(&mut rng);
@@ -204,12 +205,13 @@ fn each_side_finds_what_a_scan_finds() {
             let plan = explain(&mut s, &format!("SELECT * FROM t WHERE {wc}"));
             if plan.contains("AnyOf") {
                 by_side += 1;
+                partial += usize::from(plan.contains("t_part_"));
                 with_rows += usize::from(slow.1.as_ref().is_ok_and(|rows| !rows.is_empty()));
             }
         }
     }
-    println!("{by_side} with a plan for each side, {with_rows} of them with rows");
-    assert!(by_side > 250 && with_rows > 150, "{by_side}, {with_rows}");
+    println!("{by_side} with a plan for each side, {with_rows} with rows, {partial} partial");
+    assert!(by_side > 250 && with_rows > 150 && partial > 5);
 }
 
 /// 20,000 documents, 10 for each owner and 10 for each reader. Every other one is in org 1.
@@ -355,7 +357,7 @@ fn a_scan_stays_if_it_is_better() {
 }
 
 /// Reading a few rows takes less time than a plan for each side. A prepared statement notices when the
-/// table has grown.
+/// table has grown. The number of rows is an estimate, so this stays away from the limit.
 #[test]
 fn a_small_table_is_read_until_it_grows() {
     let prepared =
@@ -368,7 +370,7 @@ fn a_small_table_is_read_until_it_grows() {
             &mut s,
             "CREATE TABLE small (id INT PRIMARY KEY, k INT, pad TEXT); CREATE INDEX ON small (k)",
         );
-        for (from, to, plan) in [(1, 40, "SeqScan"), (41, 60, "AnyOf")] {
+        for (from, to, plan) in [(1, 100, "SeqScan"), (101, 300, "AnyOf")] {
             run(
                 &mut s,
                 &format!(

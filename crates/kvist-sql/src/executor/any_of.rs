@@ -8,8 +8,9 @@ use crate::planner::plan_one_way;
 
 /// A scan has to read this many rows for each lookup. As many lookups take about a quarter of its time.
 const SCANNED_ROWS_PER_SIDE_LOOKUP: u64 = 16;
-/// A scan of fewer rows takes less time than a plan for each side.
-const FEW_ROWS: u64 = 50;
+/// A scan of fewer rows takes less time than a plan for each side. If the rows are wide, that is only
+/// true for up to about 50, but their size is not known here.
+const FEW_ROWS: u64 = 200;
 /// All rows that the sides find are in memory together.
 const MAX_COST: u64 = 100_000;
 /// Planning takes time for each side, even if the last one shows that it was for nothing.
@@ -71,7 +72,15 @@ pub(crate) fn find_any_of(
     // so nobody has to sort them, or keep all of them in memory.
     if is_index && !order_by.is_empty() {
         let all = Some(usize::MAX);
-        let walk = plan_ordered_scan(schema, alias, Some(filter), order_by, all, other);
+        let walk = plan_ordered_scan(
+            Some(planning),
+            schema,
+            alias,
+            Some(filter),
+            order_by,
+            all,
+            other,
+        );
         if walk.is_some_and(|w| w.starts_after_a_row()) {
             return Ok(None);
         }
