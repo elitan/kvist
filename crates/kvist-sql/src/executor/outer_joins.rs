@@ -227,12 +227,19 @@ impl Session {
     }
 
     /// `query` with the joins that it runs with, for `EXPLAIN`.
-    pub(super) fn explained_joins<'q>(&self, query: &'q Query, params: &[Value]) -> Cow<'q, Query> {
+    pub(super) fn explained_joins<'q>(
+        &self,
+        query: &'q Query,
+        params: &[Value],
+    ) -> SqlResult<Cow<'q, Query>> {
         let reduced = match &query.body {
             SetExpr::Select(sel) => {
                 // Nothing is known about `WITH` queries, which did not run.
                 let none = CteMap::new();
                 let reduced = (query.with.is_empty()).then(|| self.reduce_outer_joins(sel, &none));
+                if kvist_store::offload_triggered() {
+                    return Err(SqlError::needs_offload());
+                }
                 let after_outer = reduced.flatten();
                 let current = after_outer.as_deref().unwrap_or(sel);
                 // In execution, `first_rows_of_join` (`ORDER BY ... LIMIT`) runs before
@@ -245,36 +252,41 @@ impl Session {
                 let wanted = query.limit.as_ref().and_then(number).and_then(|n| {
                     Some(n.saturating_add(query.offset.as_ref().map_or(Some(0), number)?))
                 });
-                let uses_ordered_join = !query.order_by.is_empty()
-                    && wanted.is_some()
-                    && self
-                        .explain_ordered_join(current, params, &query.order_by, wanted)
-                        .ok()
-                        .flatten()
-                        .is_some();
+                let uses_ordered_join = match wanted {
+                    Some(_) => {
+                        match self.explain_ordered_join(current, params, &query.order_by, wanted) {
+                            Ok(desc) => desc.is_some(),
+                            Err(e) if e.is_needs_offload() => return Err(e),
+                            Err(_) => false,
+                        }
+                    }
+                    None => false,
+                };
                 let reordered = if query.with.is_empty() && !uses_ordered_join {
-                    self.reorder_inner_joins(current, params, &none)
-                        .ok()
-                        .flatten()
-                        .map(|r| Box::new(r.sel))
+                    match self.reorder_inner_joins(current, params, &none) {
+                        Ok(Some(r)) => Some(Box::new(r.sel)),
+                        Ok(None) => None,
+                        Err(e) if e.is_needs_offload() => return Err(e),
+                        Err(_) => None,
+                    }
                 } else {
                     None
                 };
                 reordered.or(after_outer).map(SetExpr::Select)
             }
-            SetExpr::Query(q) => match self.explained_joins(q, params) {
+            SetExpr::Query(q) => match self.explained_joins(q, params)? {
                 Cow::Owned(q) => Some(SetExpr::Query(Box::new(q))),
                 Cow::Borrowed(_) => None,
             },
             _ => None,
         };
-        match reduced {
+        Ok(match reduced {
             Some(body) => Cow::Owned(Query {
                 body,
                 ..query.clone()
             }),
             None => Cow::Borrowed(query),
-        }
+        })
     }
 }
 

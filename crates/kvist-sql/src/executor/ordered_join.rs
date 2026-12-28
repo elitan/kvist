@@ -8,13 +8,15 @@
 //! The rows of the first table go into the join in the order of the table, and joins keep that order.
 //! So the sort that follows returns rows that tie in the same order as for the whole join.
 
+use super::catalog_tables::ReadBefore;
 use super::exists::EarlyCost;
 use super::joined_table::{conditions, equal_pairs, same_kind};
 use super::known_keys::list_query;
 use super::ordered::OrderedScan;
 use super::*;
 use crate::ast::reads_if_repeatable;
-use crate::key_lookup::starts_lookup_key;
+use crate::key_filter::{KeyColumn, KeyFilter};
+use crate::key_lookup::{is_in_lookup_key, starts_lookup_key};
 use crate::parser::may_be_named;
 
 /// All costs are in rows that are found by their key. The first tries together may cost this part of
@@ -32,13 +34,38 @@ const GROWTH: usize = 8;
 /// Joining fewer rows than this takes no longer than planning. That matters in a lateral join, which
 /// does it for each outer row.
 const MIN_FOUND: usize = 100;
+/// Without `ORDER BY`, tables smaller than this are already fast in a plain hash join.
+const UNORDERED_MIN_ROWS: usize = 1_000;
+/// Cap on filtered-out rows read in one try without `ORDER BY`, so a thrown-away try stays cheap.
+const UNORDERED_MAX_WASTE: usize = 2_000;
+/// Cap on a single 0-match retry without `ORDER BY` when no single-table RHS filter exists.
+const UNORDERED_ZERO_RETRY: usize = 256;
+/// Fraction (`1 / N`) of `table_rows` that an unordered in-memory `KeyFilter` scan may read before
+/// giving up and falling back to the usual join/scan (reusing already-read RHS/EXISTS keys and the
+/// built `KeyFilter`). `1 / 40` (2.5%) keeps late-match / no-match bail-out overhead under 5%.
+const UNORDERED_KEY_SCAN_PART: usize = 40;
+/// Maximum RHS / `EXISTS` key count for which we test an `IN`-list index lookup on table 0 before
+/// switching straight to in-memory `KeyFilter` streaming (avoids expensive `lookup_cost` probes on
+/// thousands of keys).
+const UNORDERED_MAX_FEW_KEYS: usize = 512;
+/// Small first-try batch size for unordered `EXISTS` so 0-match queries pay <= ~0.15 ms before
+/// materializing and reusing `Exists::Hashed`.
+const UNORDERED_EXISTS_FIRST_TRY: usize = 8;
 
 /// A join of which only the first rows are wanted.
 struct OrderedJoin {
     /// How many.
     wanted: usize,
-    /// How to find the first rows of the first table.
-    scan: OrderedScan,
+    /// Is there an `ORDER BY`?
+    is_ordered: bool,
+    /// True if an inner/cross joined table has unpushed filters (so `filtered_first` can solve
+    /// 0-match or very selective filters cheaply on fallback).
+    rhs_may_filter_first: bool,
+    /// True if every joined table (excluding `LATERAL`) has a usable index/PK lookup key.
+    all_joins_have_lookup_key: bool,
+    /// How to find the first rows of the first table. `None` for an unfiltered unordered scan
+    /// (`SeqScan` with `limit_pushdown`).
+    scan: Option<OrderedScan>,
     /// Roughly how many rows that table has, and how many the keys leave without a limit.
     table_rows: usize,
     found: usize,
@@ -56,8 +83,22 @@ impl OrderedJoin {
     fn max_cost(&self, share: f64) -> usize {
         let find = (self.table_rows / STREAMED_ROWS_PER_LOOKUP as usize).min(self.found);
         let usual = find + (self.found as f64 * share) as usize / JOINED_ROWS_PER_LOOKUP;
-        self.wanted + (usual / TRIES_PART).min(self.max_tries_cost)
+        let part = if self.is_ordered {
+            TRIES_PART
+        } else {
+            TRIES_PART * 2
+        };
+        self.wanted + (usual / part).min(self.max_tries_cost)
     }
+}
+
+/// RHS table(s) already scanned during an unordered 0-hit probe, reused on fallback so nothing is
+/// read twice (nor is the table-0 `KeyFilter` rebuilt if streaming bailed out).
+#[derive(Default)]
+pub(super) struct PrefetchedRhs {
+    pub tables: ReadBefore,
+    pub checked: Vec<usize>,
+    pub key_filter: Option<(usize, KeyFilter)>,
 }
 
 /// What came of joining the first rows alone.
@@ -67,7 +108,10 @@ pub(super) enum Tried {
     Done(Vec<ColumnInfo>, Vec<Vec<Value>>),
     /// There is no fast way. For another page of the same query there may be one, if it `is_sorted`
     /// by a column of the first table.
-    Not { is_sorted: bool },
+    Not {
+        is_sorted: bool,
+        prefetched: Option<Box<PrefetchedRhs>>,
+    },
 }
 
 /// What is known of the first table before a `SELECT` with joins runs.
@@ -76,6 +120,7 @@ pub(super) struct FirstTable<'a> {
     /// See [`Tried::Not`].
     pub is_sorted: bool,
     pub rows: Option<FirstRows<'a>>,
+    pub prefetched: Option<Box<PrefetchedRhs>>,
 }
 
 /// The first rows of the first table, to be joined alone.
@@ -116,14 +161,22 @@ impl Session {
         order_by: &[OrderByExpr],
         limit: Option<usize>,
     ) -> SqlResult<Tried> {
-        let Some(first) = self.sorted_first_table(sel, ctes, order_by, limit)? else {
-            return Ok(Tried::Not { is_sorted: false });
+        let Some((qual, table, known_rows)) =
+            self.sorted_first_table(sel, ctes, order_by, limit)?
+        else {
+            return Ok(Tried::Not {
+                is_sorted: false,
+                prefetched: None,
+            });
         };
-        // Rewrite enum comparisons to enum order before `first_rows` or `known_conditions`
-        // evaluates predicates on the first table (otherwise `<=` / `<` / `BETWEEN` run as text).
+        // Rewrite enum comparisons to enum order before `first_rows`, `probe_filtered_rhs`, or
+        // `stream_first_with_key_filter` evaluates predicates (otherwise `<`/`<=`/`BETWEEN` run as
+        // lexicographical text).
         let sel = self.with_enum_order(sel, params, ctes)?;
         let sel = &*sel;
-        let mut is_sorted = true;
+        let first = (qual, table);
+        let mut is_sorted = !order_by.is_empty();
+        let mut prefetched: Option<Box<PrefetchedRhs>> = None;
         let mut run = || {
             let known = self.known_conditions(sel, &first, params, ctes, true)?;
             let Some(known) = known else {
@@ -131,8 +184,16 @@ impl Session {
                 is_sorted = false;
                 return Ok(None);
             };
-            let plan =
-                self.plan_ordered_join(sel, first.clone(), known, params, ctes, order_by, limit)?;
+            let plan = self.plan_ordered_join(
+                sel,
+                first.clone(),
+                known_rows,
+                known,
+                params,
+                ctes,
+                order_by,
+                limit,
+            )?;
             let Some(join) = plan else {
                 return Ok(None);
             };
@@ -141,12 +202,22 @@ impl Session {
             if self.list_is_cheap(sel, &first, (few, 0), params, ctes)? {
                 return Ok(None);
             }
-            self.try_first_rows(sel, &first, &join, params, ctes, order_by, limit)
+            self.try_first_rows(
+                sel,
+                &first,
+                &join,
+                params,
+                ctes,
+                order_by,
+                limit,
+                &mut prefetched,
+            )
         };
         // It may be an error of a row that a join leaves out in the usual way.
         let res = run().or_else(|e| match &e.sqlstate()[..2] {
             // Out of resources, or the statement has to run again.
             "53" | "40" => Err(e),
+            _ if e.is_needs_offload() => Err(e),
             _ => self.if_retry_may_help(e).map(|()| None),
         });
         #[cfg(test)]
@@ -155,31 +226,71 @@ impl Session {
         }
         Ok(match res? {
             Some((columns, rows)) => Tried::Done(columns, rows),
-            None => Tried::Not { is_sorted },
+            None => Tried::Not {
+                is_sorted,
+                prefetched,
+            },
         })
     }
 
     /// The first table of a join, or the only one if `WHERE` has a subquery, and how its columns are
-    /// qualified. Only if `ORDER BY` starts with one of them and there is a limit.
+    /// qualified. Applies to `ORDER BY <first_table_col> ... LIMIT` as well as unordered `LIMIT`.
+    #[allow(clippy::type_complexity)]
     fn sorted_first_table<'a>(
         &self,
         sel: &'a SelectStmt,
         ctes: &CteMap,
         order_by: &[OrderByExpr],
         limit: Option<usize>,
-    ) -> SqlResult<Option<(&'a str, Arc<TableSchema>)>> {
-        let Some(key) = order_by.first() else {
+    ) -> SqlResult<Option<(&'a str, Arc<TableSchema>, Option<usize>)>> {
+        if rows_limit(sel, limit).is_none() {
             return Ok(None);
-        };
+        }
         // Without either, the scan of the table can stop by itself.
         let drops_rows_later = !sel.joins.is_empty()
             || sel.from.len() == 1 && sel.where_clause.as_ref().is_some_and(has_real_subquery);
-        if !drops_rows_later || rows_limit(sel, limit).is_none() {
+        if !drops_rows_later {
             return Ok(None);
         }
+        if order_by.is_empty() {
+            // Filterless `LEFT JOIN .. LIMIT` is already handled directly by `JoinLimit::before`.
+            if sel.where_clause.is_none()
+                && !sel.joins.is_empty()
+                && sel.joins.iter().all(|j| j.join_type == JoinType::Left)
+            {
+                return Ok(None);
+            }
+            if self.is_tracking_reads()
+                || (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable)
+            {
+                return Ok(None);
+            }
+            // Fast O(1) cached stats check before `plain_table` + `rough_rows` so small tables
+            // (< UNORDERED_MIN_ROWS) pay ~0%.
+            let cached_rows = self.fast_table_row_count(&sel.from[0], ctes);
+            if let Some(r) = cached_rows
+                && (r as usize) < UNORDERED_MIN_ROWS
+            {
+                return Ok(None);
+            }
+            let Some((qual, table)) = self.plain_table(&sel.from[0], ctes)? else {
+                return Ok(None);
+            };
+            let rows = match cached_rows {
+                Some(r) => r as usize,
+                None => self.rough_rows(&table)? as usize,
+            };
+            if rows < UNORDERED_MIN_ROWS {
+                return Ok(None);
+            }
+            return Ok(Some((qual, table, Some(rows))));
+        }
+        let key = &order_by[0];
         let alias = alias_of(&sel.from[0]);
         let first = self.plain_table(&sel.from[0], ctes)?;
-        Ok(first.filter(|(_, t)| extract_col_for_scan(&key.expr, t, alias).is_some()))
+        Ok(first
+            .filter(|(_, t)| extract_col_for_scan(&key.expr, t, alias).is_some())
+            .map(|(q, t)| (q, t, None)))
     }
 
     /// The conditions on the only table that get a value from [`Self::with_known_values`], with that
@@ -279,20 +390,33 @@ impl Session {
         ctes: &CteMap,
         order_by: &[OrderByExpr],
         limit: Option<usize>,
+        prefetched: &mut Option<Box<PrefetchedRhs>>,
     ) -> SqlResult<Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>> {
-        let mut n = join.wanted;
+        let mut n = if !join.is_ordered && sel.joins.is_empty() {
+            join.wanted.min(UNORDERED_EXISTS_FIRST_TRY)
+        } else if !join.is_ordered && !join.keeps_rows && sel.where_clause.is_some() {
+            join.wanted.max(24)
+        } else {
+            join.wanted
+        };
         let mut max_waste = match join.condition {
-            Some(_) => (join.max_cost(0.0) - n + n.saturating_mul(WASTE_PER_ROW))
+            Some(_) => (join.max_cost(0.0).saturating_sub(n) + n.saturating_mul(WASTE_PER_ROW))
                 .min(join.found / TRIES_PART),
             None => join.found / TRIES_PART,
         };
+        if !join.is_ordered {
+            let cap = (join.found / 40)
+                .min(UNORDERED_MAX_WASTE)
+                .max(n.saturating_mul(4));
+            max_waste = max_waste.min(cap);
+        }
         let mut spent = 0;
         loop {
             let Some(rows) = self.first_rows(sel, join, params, ctes, order_by, n, max_waste)?
             else {
                 return Ok(None);
             };
-            let is_first = n == join.wanted;
+            let is_first = spent == 0;
             let read = rows.2.len();
             #[cfg(test)]
             TRIES.with_borrow_mut(|tries| tries.joined.push(read));
@@ -306,11 +430,12 @@ impl Session {
                 .max(if is_first { few } else { 0 });
             let budget = ReadBudget(Cell::new(left));
             let first = FirstTable {
-                is_sorted: true,
+                is_sorted: join.is_ordered,
                 rows: Some(FirstRows {
                     rows,
                     budget: (!join.keeps_rows).then_some(&budget),
                 }),
+                prefetched: None,
             };
             let res = self.exec_select(sel, params, ctes, order_by, limit, None, first)?;
             let found = res.1.len();
@@ -318,13 +443,37 @@ impl Session {
                 return Ok(Some(res));
             }
             spent += left - budget.0.get();
-            n = match found {
-                0 => read.saturating_mul(GROWTH),
-                // A few more than what should be enough.
-                _ => (read.saturating_mul(join.wanted) / found).saturating_mul(3) / 2 + 1,
-            };
+            if !join.is_ordered && found == 0 {
+                // After a 0-hit first try on an RHS-filtered join or EXISTS, probe the RHS /
+                // EXISTS keys once and keep them: few/0 keys fall back reusing them (nothing read
+                // twice); many keys stream the driving table in memory against a KeyFilter up to
+                // the scan budget.
+                if is_first && self.outer().is_empty() {
+                    if sel.joins.is_empty() {
+                        return self.try_unordered_after_zero_exists(
+                            sel, table, join, params, ctes, order_by, limit,
+                        );
+                    }
+                    if join.rhs_may_filter_first && join.all_joins_have_lookup_key {
+                        return self.try_unordered_after_zero_rhs(
+                            sel, table, join, params, ctes, order_by, limit, prefetched,
+                        );
+                    }
+                }
+                if join.rhs_may_filter_first || sel.joins.is_empty() || read >= UNORDERED_ZERO_RETRY
+                {
+                    return Ok(None);
+                }
+                n = read.saturating_mul(GROWTH).min(UNORDERED_ZERO_RETRY);
+            } else {
+                n = match found {
+                    0 => read.saturating_mul(GROWTH),
+                    // A few more than what should be enough.
+                    _ => (read.saturating_mul(join.wanted) / found).saturating_mul(3) / 2 + 1,
+                };
+            }
             let left = max_cost.saturating_sub(spent);
-            let next = n.saturating_mul(seen) / read;
+            let next = n.saturating_mul(seen) / read.max(1);
             if next > left {
                 return Ok(None);
             }
@@ -335,6 +484,377 @@ impl Session {
                 return Ok(None);
             }
             max_waste = left - n;
+            if !join.is_ordered {
+                max_waste = max_waste.min(UNORDERED_MAX_WASTE);
+            }
+        }
+    }
+
+    /// After a 0-hit first try on an unordered `WHERE EXISTS (...) LIMIT`, materialize the `EXISTS`
+    /// key set once (cached in `self.subqueries` so fallback never re-runs it). Zero or few keys
+    /// fall back to `known_keys`; many keys stream the driving table against an in-memory
+    /// `KeyFilter` up to the budget.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn try_unordered_after_zero_exists(
+        &self,
+        sel: &SelectStmt,
+        first_table: &(&str, Arc<TableSchema>),
+        join: &OrderedJoin,
+        params: &[Value],
+        ctes: &CteMap,
+        order_by: &[OrderByExpr],
+        limit: Option<usize>,
+    ) -> SqlResult<Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>> {
+        let (qual, table) = first_table;
+        let Some(wc) = &sel.where_clause else {
+            return Ok(None);
+        };
+        let names = column_bindings(table, qual);
+        let types = column_types(table);
+        let wc_resolved = self.resolve_condition(wc, "WHERE", &names, &types, ctes)?;
+        let mut conjuncts = Vec::new();
+        split_and_conjuncts(&wc_resolved, &mut conjuncts);
+
+        let mut all_names = names.clone();
+        all_names.push((Some((*qual).to_string()), "ctid".into()));
+        let mut all_types = types.clone();
+        all_types.push(DataType::Text);
+
+        let rows = join.table_rows as u64;
+        let max_cost = (rows / SCANNED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS);
+        let max_early = EarlyCost {
+            known: max_cost,
+            unknown: rows / 10,
+        };
+        let max_few = (rows / 20).max(FEW_LOOKUPS);
+        let key_col =
+            |expr: &Expr| select::column_of(expr, &names).filter(|&c| c < table.columns.len());
+
+        let mut found_hashed = None;
+        for c in &conjuncts {
+            if let Expr::Exists {
+                subquery,
+                negated: false,
+            } = c
+            {
+                let helps = |keys: &[Expr]| {
+                    keys.iter()
+                        .any(|k| key_col(k).is_some_and(|col| is_in_lookup_key(table, col)))
+                        || keys.iter().any(|k| key_col(k).is_some())
+                };
+                if let Some(hashed) = self.exists_early(
+                    subquery,
+                    (&all_names, &all_types),
+                    max_early,
+                    helps,
+                    params,
+                    ctes,
+                )? {
+                    found_hashed = Some(hashed);
+                    break;
+                }
+            }
+        }
+        let Some(hashed) = found_hashed else {
+            return Ok(None);
+        };
+        // 0 keys: fallback hits cached `Exists::Hashed` -> `ScanPlan::NoRows` immediately.
+        if hashed.found.rows.is_empty() {
+            return Ok(None);
+        }
+        // Few keys: fallback hits cached `Exists::Hashed` -> fast index lookup on table 0. Skip
+        // `plan_known_keys` when there are many keys so we don't spend ~100ms+ building/probing a
+        // huge `IN` list only to discard it.
+        if hashed.found.rows.len() <= UNORDERED_MAX_FEW_KEYS
+            && let Some((plan, _)) = self.plan_known_keys(
+                (table, qual),
+                None,
+                Some(&wc_resolved),
+                None,
+                Some(max_early),
+                params,
+                ctes,
+            )?
+            && self.lookup_cost(table, &plan, params)? <= max_few
+        {
+            return Ok(None);
+        }
+        // Many keys: build an in-memory KeyFilter on table 0 from `hashed.found.rows` and stream
+        // table 0 once up to `max_scan`.
+        let mut key_cols = Vec::new();
+        for (i, key_expr) in hashed.keys.iter().enumerate() {
+            if let Some(col) = key_col(key_expr)
+                && let Some(rcol) = hashed.found.columns.get(i)
+                && let Some(kc) =
+                    KeyColumn::new((i, &rcol.data_type), (col, &table.columns[col].data_type))
+            {
+                key_cols.push(kc);
+            }
+        }
+        if key_cols.is_empty() {
+            return Ok(None);
+        }
+        let key_filter = KeyFilter::new(key_cols, &hashed.found.rows, &self.interrupt)?;
+        self.stream_first_with_key_filter(
+            sel,
+            first_table,
+            join,
+            &key_filter,
+            params,
+            ctes,
+            order_by,
+            limit,
+        )
+    }
+
+    /// After a 0-hit first try on an unordered join with an RHS filter, run the RHS filter once
+    /// and save the filtered RHS table in `prefetched` so fallback never reads it twice. Zero or
+    /// few keys fall back to `filtered_first`; many keys stream table 0 against a `KeyFilter`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn try_unordered_after_zero_rhs(
+        &self,
+        sel: &SelectStmt,
+        table: &(&str, Arc<TableSchema>),
+        join: &OrderedJoin,
+        params: &[Value],
+        ctes: &CteMap,
+        order_by: &[OrderByExpr],
+        limit: Option<usize>,
+        prefetched: &mut Option<Box<PrefetchedRhs>>,
+    ) -> SqlResult<Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>> {
+        let mut conjuncts = Vec::new();
+        if let Some(wc) = &sel.where_clause {
+            split_and_conjuncts(wc, &mut conjuncts);
+        }
+        let early = self.early_where(sel, &conjuncts, &self.outer(), params, ctes);
+        let used = (!self.read_all_columns.get()).then(|| UsedNames::of(sel, order_by, &[]));
+        #[cfg(test)]
+        let used = used.map(|u| u.without(self.forget_column.as_deref()));
+        let max_few = (join.table_rows as u64 / 20)
+            .max(FEW_LOOKUPS)
+            .min(UNORDERED_MAX_FEW_KEYS as u64);
+        let Some(probe) = self.probe_filtered_rhs(&early, used.as_ref(), max_few, ctes)? else {
+            return Ok(None);
+        };
+        *prefetched = Some(Box::new(PrefetchedRhs {
+            tables: probe.read,
+            checked: probe.checked,
+            key_filter: None,
+        }));
+        if probe.is_empty || probe.lookup_cost.is_some() {
+            return Ok(None);
+        }
+        let Some((rhs_place, key_filter)) = probe.key_filter else {
+            return Ok(None);
+        };
+        let res = self.stream_first_with_key_filter(
+            sel,
+            table,
+            join,
+            &key_filter,
+            params,
+            ctes,
+            order_by,
+            limit,
+        )?;
+        if res.is_none()
+            && let Some(pf) = prefetched.as_deref_mut()
+        {
+            pf.key_filter = Some((rhs_place, key_filter));
+        }
+        Ok(res)
+    }
+
+    /// Stream `table` once in table order using a resumable key cursor, decoding only the
+    /// `KeyFilter` (and compilable `on_first`) columns per row, and join/filter candidate batches
+    /// until `join.wanted` output rows are found or the scan budget (`table_rows / 40`) is hit.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn stream_first_with_key_filter(
+        &self,
+        sel: &SelectStmt,
+        (qual, table): &(&str, Arc<TableSchema>),
+        join: &OrderedJoin,
+        key_filter: &KeyFilter,
+        params: &[Value],
+        ctes: &CteMap,
+        order_by: &[OrderByExpr],
+        limit: Option<usize>,
+    ) -> SqlResult<Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>> {
+        let names = column_bindings(table, qual);
+        let types = column_types(table);
+        let num_cols = table.columns.len();
+
+        let mut own_preds = Vec::new();
+        if let Some(cond) = &join.condition {
+            let resolved = self.resolve_condition(cond, "WHERE", &names, &types, ctes)?;
+            let mut parts = Vec::new();
+            split_and_conjuncts(&resolved, &mut parts);
+            for p in parts {
+                if let Some(compiled) = compile_expr(p, &names, params) {
+                    own_preds.push(compiled);
+                }
+            }
+        }
+
+        let mut pred_mask = vec![false; num_cols];
+        for col in key_filter.columns() {
+            if col < num_cols {
+                pred_mask[col] = true;
+            }
+        }
+        for p in &own_preds {
+            p.mark_cols(&mut pred_mask);
+        }
+        let pred_end = pred_mask.iter().rposition(|&m| m).map_or(0, |i| i + 1);
+
+        let used = (!self.read_all_columns.get()).then(|| UsedNames::of(sel, order_by, &[]));
+        #[cfg(test)]
+        let used = used.map(|u| u.without(self.forget_column.as_deref()));
+        let out_cols_spec = used.as_ref().and_then(|u| u.columns_of(qual, table));
+        let decoder = RowDecoder::new(table);
+
+        let prefix = self.scope_physical_key(&row_prefix(table.id));
+        let end = next_prefix(&prefix);
+        let max_scan = (join.table_rows / UNORDERED_KEY_SCAN_PART).max(UNORDERED_ZERO_RETRY);
+
+        let mut start_after: Option<Vec<u8>> = None;
+        let mut total_scanned = 0usize;
+        let mut join_budget_left = join.max_cost(1.0);
+        let mut out_cols: Option<Vec<ColumnInfo>> = None;
+        let mut out_rows: Vec<Vec<Value>> = Vec::new();
+        let mut out_mem = MemoryReservation::new();
+        let tracking = memory::is_tracking_active();
+        let mut scratch = row_not_loaded(table.id, num_cols);
+
+        loop {
+            let need = join.wanted.saturating_sub(out_rows.len());
+            if need == 0 {
+                return Ok(Some((out_cols.unwrap_or_default(), out_rows)));
+            }
+            let budget_left = max_scan.saturating_sub(total_scanned);
+            if budget_left == 0 || join_budget_left == 0 {
+                return Ok(None);
+            }
+            let want_batch = (need + need / 2 + 8).min(join.wanted.saturating_mul(4).max(32));
+            let start_key = match &start_after {
+                Some(k) => {
+                    let mut next = Vec::with_capacity(k.len() + 1);
+                    next.extend_from_slice(k);
+                    next.push(0);
+                    next
+                }
+                None => prefix.clone(),
+            };
+            let range = (Some(start_key.as_slice()), end.as_deref());
+
+            let mut batch_rows: Vec<Vec<Value>> = Vec::with_capacity(want_batch.min(256));
+            let mut batch_mem = MemoryReservation::new();
+            let mut batch_scanned = 0usize;
+            let mut last_key: Option<Vec<u8>> = None;
+            let mut hit_stop = false;
+
+            let mut visit = |k: &[u8], raw: &[u8]| -> SqlResult<bool> {
+                self.interrupt.tick()?;
+                batch_scanned += 1;
+                decoder.decode_into_mask(raw, &pred_mask, pred_end, &mut scratch)?;
+                let mut passes = key_filter.may_match(&scratch);
+                if passes {
+                    for p in &own_preds {
+                        match p.eval_bool(&scratch) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                passes = false;
+                                break;
+                            }
+                            Err(e) if e.is_needs_offload() => return Err(e),
+                            // Keep row so `WHERE` after join reports any error only if it matches.
+                            Err(_) => {}
+                        }
+                    }
+                }
+                if passes {
+                    let row = match &out_cols_spec {
+                        Some(cols) => decoder.decode_columns(raw, cols)?,
+                        None => decoder.decode(raw)?,
+                    };
+                    if tracking {
+                        batch_mem.try_grow(memory::estimate_row_bytes(&row))?;
+                    }
+                    batch_rows.push(row);
+                    if batch_rows.len() >= want_batch {
+                        last_key = Some(k.to_vec());
+                        hit_stop = true;
+                        return Ok(false);
+                    }
+                }
+                if batch_scanned >= budget_left {
+                    hit_stop = true;
+                    return Ok(false);
+                }
+                Ok(true)
+            };
+
+            if let Some(tx) = &self.tx {
+                let before = self.overlay_before();
+                let overlay = before.as_deref().unwrap_or(&tx.overlay);
+                overlay.for_each_in_range(&tx.snapshot, range, None, &mut visit)?;
+            } else {
+                let (snap, _) = self.statement_snapshot()?;
+                snap.for_each_in_range(range, false, None, &mut visit)
+                    .map_err(stream::scan_error)?;
+            }
+
+            total_scanned += batch_scanned;
+            #[cfg(test)]
+            subquery::READS.with_borrow_mut(|(rows, _)| *rows += batch_scanned);
+            let reached_end = !hit_stop;
+
+            if !batch_rows.is_empty() {
+                #[cfg(test)]
+                TRIES.with_borrow_mut(|tries| tries.joined.push(batch_rows.len()));
+                let budget = ReadBudget(Cell::new(join_budget_left));
+                let first = FirstTable {
+                    is_sorted: false,
+                    rows: Some(FirstRows {
+                        rows: (names.clone(), types.clone(), batch_rows),
+                        budget: Some(&budget),
+                    }),
+                    prefetched: None,
+                };
+                let res = self.exec_select(sel, params, ctes, order_by, limit, None, first)?;
+                drop(batch_mem);
+                join_budget_left = budget.0.get();
+                out_cols = Some(res.0);
+                if tracking {
+                    let added: usize = res.1.iter().map(|r| memory::estimate_row_bytes(r)).sum();
+                    out_mem.try_grow(added)?;
+                }
+                out_rows.extend(res.1);
+                if out_rows.len() >= join.wanted {
+                    return Ok(Some((out_cols.unwrap(), out_rows)));
+                }
+            }
+
+            if reached_end {
+                if let Some(cols) = out_cols {
+                    return Ok(Some((cols, out_rows)));
+                }
+                let first = FirstTable {
+                    is_sorted: false,
+                    rows: Some(FirstRows {
+                        rows: (names, types, Vec::new()),
+                        budget: None,
+                    }),
+                    prefetched: None,
+                };
+                return Ok(Some(
+                    self.exec_select(sel, params, ctes, order_by, limit, None, first)?,
+                ));
+            }
+            if total_scanned >= max_scan || last_key.is_none() {
+                return Ok(None);
+            }
+            start_after = last_key;
         }
     }
 
@@ -355,6 +875,23 @@ impl Session {
         let used = (!self.read_all_columns.get()).then(|| UsedNames::of(sel, order_by, &[]));
         #[cfg(test)]
         let used = used.map(|u| u.without(self.forget_column.as_deref()));
+        if join.scan.is_none() {
+            let rows = self.scan_in_mode(ScanMode::TableOrder, || {
+                self.scan_table_factor(
+                    &sel.from[0],
+                    used.as_ref(),
+                    None,
+                    &[],
+                    Some(n),
+                    params,
+                    ctes,
+                    None,
+                    &[],
+                )
+            })?;
+            self.first_rows_read.set(rows.2.len());
+            return Ok(Some(rows));
+        }
         let asked = Asked {
             offer: None,
             where_done: Cell::new(false),
@@ -383,6 +920,7 @@ impl Session {
         &self,
         sel: &SelectStmt,
         (qual, table): (&str, Arc<TableSchema>),
+        known_rows: Option<usize>,
         known: Vec<Expr>,
         params: &[Value],
         ctes: &CteMap,
@@ -395,6 +933,7 @@ impl Session {
         // RIGHT and FULL joins make up rows for those that are missing on the left.
         let makes_rows = |j: &Join| matches!(j.join_type, JoinType::Right | JoinType::Full);
         if sel.joins.iter().any(makes_rows)
+            || table.is_unpopulated_matview()
             // A live query has to know all rows that may belong to its result at a later time.
             || self.is_tracking_reads()
             // With a primary key, `ctid` is the position in a full scan.
@@ -421,7 +960,8 @@ impl Session {
         let names = column_bindings(&table, qual);
         let types = column_types(&table);
         let on_first: Vec<&Expr> = early.on_last(&names, names.len(), &used).collect();
-        let keeps_rows = on_first.len() == conjuncts.len()
+        let on_first_len = on_first.len();
+        let keeps_rows = on_first_len == conjuncts.len()
             && sel.joins.iter().all(|j| j.join_type == JoinType::Left);
         let on_first = on_first.into_iter().cloned().chain(known);
         let condition = on_first.fold(None, first_table::and);
@@ -437,40 +977,53 @@ impl Session {
             }
             None => None,
         };
-        let plan = self.with_view(|view| {
-            let env = RowEnv::empty(params, &self.branch);
-            let stats_lookup = self.stats_lookup();
-            let planning = Planning {
-                view,
-                env: &env,
-                interrupt: &self.interrupt,
-                max_lookup_cost: u64::MAX,
-                known_rows: &[],
-                stats: Some(&stats_lookup),
-            };
-            let (bound, wanted) = (bound.as_ref(), Some(wanted));
-            let base = plan_table_scan(&planning, &table, alias, bound, order_by, wanted)?;
-            let scan = plan_ordered_scan(
-                Some(&planning),
-                &table,
-                alias,
-                bound,
-                order_by,
-                wanted,
-                &base,
-            );
-            let Some(mut scan) = scan else {
-                return Ok(None);
-            };
-            scan.may_give_up(usize::MAX);
-            if !scan.may_pay_off(view, &table, &env)? {
-                return Ok(None);
-            }
-            let found = scan.rows_without_limit(view, &table, &env, FAR)?;
-            Ok(Some((scan, found)))
-        })?;
-        let Some((scan, found)) = plan.filter(|(_, found)| *found >= MIN_FOUND) else {
+        let is_ordered = !order_by.is_empty();
+        let table_rows = match known_rows {
+            Some(r) => r,
+            None => self.rough_rows(&table)? as usize,
+        };
+        if !is_ordered && (table_rows < UNORDERED_MIN_ROWS || wanted >= table_rows / 2) {
             return Ok(None);
+        }
+        let (scan, found) = if !is_ordered && bound.is_none() {
+            (None, table_rows)
+        } else {
+            let plan = self.with_view(|view| {
+                let env = RowEnv::empty(params, &self.branch);
+                let stats_lookup = self.stats_lookup();
+                let planning = Planning {
+                    view,
+                    env: &env,
+                    interrupt: &self.interrupt,
+                    max_lookup_cost: u64::MAX,
+                    known_rows: &[],
+                    stats: Some(&stats_lookup),
+                };
+                let (bound, wanted) = (bound.as_ref(), Some(wanted));
+                let base = plan_table_scan(&planning, &table, alias, bound, order_by, wanted)?;
+                let scan = plan_ordered_scan(
+                    Some(&planning),
+                    &table,
+                    alias,
+                    bound,
+                    order_by,
+                    wanted,
+                    &base,
+                );
+                let Some(mut scan) = scan else {
+                    return Ok(None);
+                };
+                scan.may_give_up(usize::MAX);
+                if !scan.may_pay_off(view, &table, &env)? {
+                    return Ok(None);
+                }
+                let found = scan.rows_without_limit(view, &table, &env, FAR)?;
+                Ok(Some((scan, found)))
+            })?;
+            let Some((scan, found)) = plan.filter(|(_, found)| *found >= MIN_FOUND) else {
+                return Ok(None);
+            };
+            (Some(scan), found)
         };
 
         if !self.is_repeatable(sel)? {
@@ -480,10 +1033,28 @@ impl Session {
         if self.is_always_false(&early, ctes)? {
             return Ok(None);
         }
-        let table_rows = self.rough_rows(&table)? as usize;
+        let rhs_may_filter_first = !sel.joins.is_empty()
+            && sel.joins.iter().any(|j| {
+                matches!(j.join_type, JoinType::Inner | JoinType::Cross)
+                    && (on_first_len < conjuncts.len()
+                        || j.on.as_ref().is_some_and(|e| {
+                            matches!(
+                                e,
+                                Expr::Binary {
+                                    op: BinaryOp::And,
+                                    ..
+                                }
+                            )
+                        }))
+            });
         // Or it finds the rows of the first table by the filter of another one.
-        let mut max_tries_cost = MAX_TRIES_COST;
-        if !keeps_rows
+        let mut max_tries_cost = if is_ordered {
+            MAX_TRIES_COST
+        } else {
+            MAX_TRIES_COST / 5
+        };
+        if is_ordered
+            && !keeps_rows
             && let Some(cost) = self.cost_of_filtered_first(&early, MIN_FOUND as u64, ctes)?
         {
             let cost = cost as usize;
@@ -500,8 +1071,11 @@ impl Session {
             .min(max_tries_cost);
         }
 
-        let join = OrderedJoin {
+        let mut join = OrderedJoin {
             wanted,
+            is_ordered,
+            rhs_may_filter_first,
+            all_joins_have_lookup_key: true,
             scan,
             table_rows,
             found,
@@ -509,9 +1083,14 @@ impl Session {
             condition,
             keeps_rows,
         };
-        let may_repeat =
-            keeps_rows || self.is_cheap_to_repeat(&early, (&table, names), ctes, &join)?;
-        Ok(may_repeat.then_some(join))
+        if !keeps_rows {
+            let Some(all_keys) = self.is_cheap_to_repeat(&early, (&table, names), ctes, &join)?
+            else {
+                return Ok(None);
+            };
+            join.all_joins_have_lookup_key = all_keys;
+        }
+        Ok(Some(join))
     }
 
     /// Does it make no difference how often this part of a query runs? See [`reads_if_repeatable`].
@@ -538,27 +1117,30 @@ impl Session {
         Ok(any_row.is_empty())
     }
 
-    /// Do the joins read only a few rows for a few rows of the first `table`?
+    /// Do the joins read only a few rows for a few rows of the first `table`? Returns `Some(true)`
+    /// if every non-lateral joined table has a usable lookup key, `Some(false)` if one is small
+    /// enough to scan without a lookup key, or `None` if repeating would cost too much.
     fn is_cheap_to_repeat(
         &self,
         early: &EarlyWhere<'_>,
         (table, names): (&TableSchema, Vec<(Option<String>, String)>),
         ctes: &CteMap,
         first: &OrderedJoin,
-    ) -> SqlResult<bool> {
+    ) -> SqlResult<Option<bool>> {
         let max_cost = first.max_cost(1.0) as u64;
         let types = |t: &TableSchema| t.columns.iter().map(|c| c.data_type.clone()).collect();
         let mut left: Vec<Relation> = vec![(names, types(table), Vec::new())];
         if early.sel.joins.iter().any(|j| j.natural) {
-            return Ok(false);
+            return Ok(None);
         }
+        let mut all_have_key = true;
         for join in &early.sel.joins {
             // These run once for each row anyway.
             if is_lateral(&join.right) {
                 continue;
             }
             let Some((qual, right)) = self.plain_table(&join.right, ctes)? else {
-                return Ok(false);
+                return Ok(None);
             };
             let names = column_bindings(&right, qual);
             let conditions = conditions(join, Some(early));
@@ -568,12 +1150,15 @@ impl Session {
                         && same_kind(&left[t].1[l], &right.columns[r].data_type)
                 },
             );
-            if !has_key && self.rough_rows(&right)? / STREAMED_ROWS_PER_LOOKUP > max_cost {
-                return Ok(false);
+            if !has_key {
+                all_have_key = false;
+                if self.rough_rows(&right)? / STREAMED_ROWS_PER_LOOKUP > max_cost {
+                    return Ok(None);
+                }
             }
             left.push((names, types(&right), Vec::new()));
         }
-        Ok(true)
+        Ok(Some(all_have_key))
     }
 
     /// For `EXPLAIN`: how the first table is read, if only its first rows are joined.
@@ -589,21 +1174,36 @@ impl Session {
         if has_list(sel) {
             return Ok(None);
         }
-        let Some(first) = self.sorted_first_table(sel, &ctes, order_by, limit)? else {
+        let Some((qual, table, known_rows)) =
+            self.sorted_first_table(sel, &ctes, order_by, limit)?
+        else {
             return Ok(None);
         };
         let sel = self.with_enum_order(sel, params, &ctes)?;
         let sel = &*sel;
+        let first = (qual, table);
         // The values are not known, but which conditions get one is.
         if (self.known_conditions(sel, &first, params, &ctes, false)?).is_none() {
             return Ok(None);
         }
-        let join =
-            self.plan_ordered_join(sel, first, Vec::new(), params, &ctes, order_by, limit)?;
+        let table_name = first.1.name.clone();
+        let join = self.plan_ordered_join(
+            sel,
+            first,
+            known_rows,
+            Vec::new(),
+            params,
+            &ctes,
+            order_by,
+            limit,
+        )?;
         let Some(join) = join else {
             return Ok(None);
         };
-        Ok(Some(join.scan.describe()))
+        Ok(Some(match join.scan {
+            Some(scan) => scan.describe(),
+            None => format!("SeqScan on {table_name} (LIMIT pushdown={})", join.wanted),
+        }))
     }
 }
 
@@ -1033,6 +1633,702 @@ mod tests {
             let full = s.execute_sql(full_sql).unwrap()[0].rows.clone();
             let want = full[..full.len().min(20)].to_vec();
             assert_eq!(got, want, "wrong rows for: {sql}");
+        }
+    }
+
+    /// Unordered `LIMIT` on `INNER`/`LEFT` joins, two joins, and `EXISTS` reads only the first
+    /// rows of the driving table, skips small tables and filterless `LEFT JOIN`, and bails out
+    /// cheaply on 0-match / rare / end-of-table shapes.
+    #[test]
+    fn unordered_join_and_exists_limit_uses_first_rows_and_falls_back_cheaply() {
+        let mut s = session(
+            "CREATE TABLE shops (id INT PRIMARY KEY, name TEXT);
+             INSERT INTO shops SELECT i, 'sh' || i FROM generate_series(1, 500) i;
+             CREATE TABLE users (id INT PRIMARY KEY, name TEXT, tier TEXT);
+             INSERT INTO users SELECT i, 'u' || i, CASE WHEN i % 10 = 0 THEN 'pro' ELSE 'free' END
+             FROM generate_series(1, 2000) i;
+             CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, shop_id INT, status TEXT, v INT);
+             INSERT INTO orders SELECT
+                 i,
+                 1 + (i % 2000),
+                 1 + (i % 500),
+                 CASE WHEN i % 2 = 0 THEN 'paid' ELSE 'open' END,
+                 CASE WHEN i > 11950 THEN 999 ELSE i % 50 END
+             FROM generate_series(1, 12000) i;
+             CREATE INDEX ON orders (user_id);
+             CREATE TABLE tiny_l (id INT PRIMARY KEY, k INT);
+             INSERT INTO tiny_l SELECT i, 1 + (i % 100) FROM generate_series(1, 500) i;
+             CREATE TABLE tiny_r (id INT PRIMARY KEY, v INT);
+             INSERT INTO tiny_r SELECT i, i FROM generate_series(1, 100) i;",
+        );
+        let run_raw = |s: &mut Session, sql: &str| {
+            TRIES.take();
+            subquery::READS.take();
+            let res = s.execute_sql(sql).unwrap().pop().unwrap();
+            (res.rows, TRIES.take(), subquery::READS.take())
+        };
+
+        // Fast paths: INNER, INNER+OFFSET, INNER+WHERE drv/rhs, LEFT+WHERE rhs, two joins, EXISTS.
+        for (sql, want_len, max_reads) in [
+            (
+                "SELECT o.id, u.name FROM orders o JOIN users u ON u.id = o.user_id LIMIT 20",
+                20,
+                300,
+            ),
+            (
+                "SELECT o.id, u.name FROM orders o JOIN users u ON u.id = o.user_id LIMIT 20 OFFSET 200",
+                20,
+                1_000,
+            ),
+            (
+                "SELECT o.id, u.name FROM orders o JOIN users u ON u.id = o.user_id WHERE o.status = 'paid' LIMIT 20",
+                20,
+                400,
+            ),
+            (
+                "SELECT o.id, u.name FROM orders o JOIN users u ON u.id = o.user_id WHERE u.tier = 'pro' LIMIT 20",
+                20,
+                1_200,
+            ),
+            (
+                "SELECT o.id, u.name FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE u.tier IS NULL OR u.tier = 'pro' LIMIT 20",
+                20,
+                1_200,
+            ),
+            (
+                "SELECT o.id, u.name, sh.name FROM orders o JOIN users u ON u.id = o.user_id JOIN shops sh ON sh.id = o.shop_id LIMIT 20",
+                20,
+                400,
+            ),
+            (
+                "SELECT o.id FROM orders o WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = o.user_id AND u.tier = 'pro') LIMIT 20",
+                20,
+                1_500,
+            ),
+        ] {
+            let (rows, tries, reads) = run_raw(&mut s, sql);
+            assert_eq!(rows.len(), want_len, "{sql}");
+            assert!(!tries.joined.is_empty(), "expected unordered tries: {sql}");
+            assert!(
+                reads.0 <= max_reads,
+                "{sql}: read {} rows (max {max_reads})",
+                reads.0
+            );
+        }
+
+        // Filterless LEFT JOIN .. LIMIT and small tables (< 1,000 rows) skip `ordered_join`.
+        for sql in [
+            "SELECT o.id, u.name FROM orders o LEFT JOIN users u ON u.id = o.user_id LIMIT 20",
+            "SELECT l.id, r.v FROM tiny_l l JOIN tiny_r r ON r.id = l.k LIMIT 20",
+        ] {
+            let (rows, tries, _) = run_raw(&mut s, sql);
+            assert_eq!(rows.len(), 20, "{sql}");
+            assert!(tries.joined.is_empty(), "should skip ordered_join: {sql}");
+        }
+
+        // Cheap fallback on 0 matches and matches only at the end of the table.
+        for (sql, want_len, max_gave_up) in [
+            (
+                "SELECT o.id, u.name FROM orders o JOIN users u ON u.id = o.user_id WHERE u.tier = 'none' LIMIT 20",
+                0,
+                200,
+            ),
+            (
+                "SELECT o.id, u.name FROM orders o JOIN users u ON u.id = o.user_id WHERE o.v = 999 LIMIT 20",
+                20,
+                2_200,
+            ),
+            (
+                "SELECT o.id FROM orders o WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = o.user_id AND u.tier = 'none') LIMIT 20",
+                0,
+                200,
+            ),
+        ] {
+            let (rows, tries, _) = run_raw(&mut s, sql);
+            assert_eq!(rows.len(), want_len, "{sql}");
+            assert!(
+                tries.gave_up.0 <= max_gave_up,
+                "{sql}: threw away {} rows (max {max_gave_up})",
+                tries.gave_up.0
+            );
+        }
+    }
+
+    /// Edge cases for unordered `LIMIT`: `LIMIT 0`/`NULL`/`$1` prepared, `FETCH FIRST .. WITH TIES`,
+    /// `DISTINCT`/aggregates/windows/SRFs, volatile functions (`nextval`, `random`), `FOR UPDATE` /
+    /// `SKIP LOCKED`, subquery/CTE/view/`LATERAL`/`INSERT .. SELECT`, and errors past the limit.
+    #[test]
+    fn unordered_limit_edge_cases_and_safety() {
+        let mut s = session(
+            "CREATE SEQUENCE s_seq;
+             CREATE TABLE u (id INT PRIMARY KEY, name TEXT, tier TEXT);
+             INSERT INTO u SELECT i, 'u' || i, CASE WHEN i % 10 = 0 THEN 'pro' ELSE 'free' END
+             FROM generate_series(1, 2000) i;
+             CREATE TABLE o (id INT PRIMARY KEY, user_id INT, v INT);
+             INSERT INTO o SELECT i, 1 + (i % 2000), i % 100 FROM generate_series(1, 5000) i;
+             CREATE VIEW v_join AS SELECT o.id, u.name FROM o JOIN u ON u.id = o.user_id;
+             CREATE TABLE sink (id INT, name TEXT);",
+        );
+
+        // LIMIT 0 and LIMIT NULL.
+        assert_eq!(
+            s.execute_sql("SELECT o.id, u.name FROM o JOIN u ON u.id = o.user_id LIMIT 0")
+                .unwrap()[0]
+                .rows
+                .len(),
+            0
+        );
+        assert_eq!(
+            s.execute_sql("SELECT o.id, u.name FROM o JOIN u ON u.id = o.user_id LIMIT NULL")
+                .unwrap()[0]
+                .rows
+                .len(),
+            5000
+        );
+
+        // Parameterized `LIMIT $1` reused across different parameter values (including 0 and NULL).
+        let param_stmt = crate::parser::parse_one(
+            "SELECT o.id, u.name FROM o JOIN u ON u.id = o.user_id LIMIT $1",
+        )
+        .unwrap();
+        for (arg, want) in [
+            (Value::Int64(5), 5),
+            (Value::Int64(75), 75),
+            (Value::Int64(0), 0),
+            (Value::Null, 5000),
+        ] {
+            let res = s
+                .execute_stmt(&param_stmt, std::slice::from_ref(&arg))
+                .unwrap();
+            assert_eq!(res.rows.len(), want, "LIMIT $1 = {arg:?}");
+        }
+
+        // FETCH FIRST .. ONLY works; FETCH FIRST .. WITH TIES must fail (never silently truncate).
+        assert_eq!(
+            s.execute_sql(
+                "SELECT o.id, u.name FROM o JOIN u ON u.id = o.user_id FETCH FIRST 7 ROWS ONLY"
+            )
+            .unwrap()[0]
+                .rows
+                .len(),
+            7
+        );
+        assert!(
+            s.execute_sql(
+                "SELECT o.id, u.name FROM o JOIN u ON u.id = o.user_id FETCH FIRST 7 ROWS WITH TIES"
+            )
+            .is_err()
+        );
+
+        // DISTINCT, aggregates, window functions, and SRFs must never take unordered first-rows.
+        for sql in [
+            "SELECT DISTINCT u.tier FROM o JOIN u ON u.id = o.user_id LIMIT 2",
+            "SELECT u.tier, count(*) FROM o JOIN u ON u.id = o.user_id GROUP BY u.tier LIMIT 1",
+            "SELECT o.id, row_number() OVER () FROM o JOIN u ON u.id = o.user_id LIMIT 10",
+            "SELECT o.id, generate_series(1, 2) FROM o JOIN u ON u.id = o.user_id LIMIT 10",
+        ] {
+            TRIES.take();
+            let rows = &s.execute_sql(sql).unwrap()[0].rows;
+            assert!(TRIES.take().joined.is_empty(), "{sql}");
+            assert!(!rows.is_empty(), "{sql}");
+        }
+
+        // Volatile functions (`nextval`, `random`) must not run through multi-try retries.
+        for sql in [
+            "SELECT nextval('s_seq'), o.id FROM o JOIN u ON u.id = o.user_id WHERE u.tier = 'pro' LIMIT 5",
+            "SELECT o.id FROM o JOIN u ON u.id = o.user_id WHERE u.tier = 'pro' AND nextval('s_seq') > 0 LIMIT 5",
+            "SELECT random(), o.id FROM o JOIN u ON u.id = o.user_id WHERE u.tier = 'pro' LIMIT 5",
+        ] {
+            TRIES.take();
+            let rows = &s.execute_sql(sql).unwrap()[0].rows;
+            assert!(TRIES.take().joined.is_empty(), "volatile must skip: {sql}");
+            assert_eq!(rows.len(), 5, "{sql}");
+        }
+
+        // FOR UPDATE / SKIP LOCKED, subquery, CTE, view, LATERAL, and INSERT .. SELECT.
+        for (sql, want) in [
+            (
+                "SELECT o.id, u.name FROM o JOIN u ON u.id = o.user_id LIMIT 10 FOR UPDATE",
+                10,
+            ),
+            (
+                "SELECT o.id, u.name FROM o JOIN u ON u.id = o.user_id LIMIT 10 FOR UPDATE SKIP LOCKED",
+                10,
+            ),
+            (
+                "SELECT * FROM (SELECT o.id, u.name FROM o JOIN u ON u.id = o.user_id LIMIT 12) sub",
+                12,
+            ),
+            (
+                "WITH c AS (SELECT o.id, u.name FROM o JOIN u ON u.id = o.user_id LIMIT 15) SELECT * FROM c",
+                15,
+            ),
+            ("SELECT * FROM v_join LIMIT 11", 11),
+            (
+                "SELECT o.id, x.name FROM o CROSS JOIN LATERAL (SELECT u.name FROM u WHERE u.id = o.user_id) x LIMIT 13",
+                13,
+            ),
+        ] {
+            let rows = &s.execute_sql(sql).unwrap()[0].rows;
+            assert_eq!(rows.len(), want, "{sql}");
+        }
+        s.execute_sql(
+            "INSERT INTO sink SELECT o.id, u.name FROM o JOIN u ON u.id = o.user_id LIMIT 17",
+        )
+        .unwrap();
+        assert_eq!(
+            s.execute_sql("SELECT count(*) FROM sink").unwrap()[0].rows[0][0],
+            Value::Int64(17)
+        );
+
+        // An error on a row filtered out by the join does not fail when the usual way skips it.
+        let ok = s
+            .execute_sql(
+                "SELECT o.id, 1 / (o.id - 1) FROM o JOIN u ON u.id = o.user_id AND o.id > 1 LIMIT 5",
+            )
+            .unwrap();
+        assert_eq!(ok[0].rows.len(), 5);
+    }
+
+    /// `SERIALIZABLE` and live queries skip unordered first-rows so concurrent writes conflict,
+    /// and differential checks verify multiset containment across NULLs, duplicates, open-tx
+    /// uncommitted writes, and row-level security.
+    #[test]
+    fn unordered_limit_serializable_conflicts_and_differential_with_rls_and_tx() {
+        let mut a = session(
+            "CREATE TABLE u (id INT PRIMARY KEY, k INT, name TEXT, tenant INT);
+             INSERT INTO u SELECT i, CASE WHEN i % 13 = 0 THEN NULL ELSE i % 300 END, 'u' || i, i % 3
+             FROM generate_series(1, 1500) i;
+             CREATE INDEX ON u (k);
+             CREATE TABLE o (id INT PRIMARY KEY, k INT, tenant INT, v INT);
+             INSERT INTO o SELECT i, CASE WHEN i % 17 = 0 THEN NULL ELSE i % 300 END, i % 3, i % 50
+             FROM generate_series(1, 4000) i;",
+        );
+        let mut b = Session::new(a.store().clone(), "main");
+
+        // 1. Live query (`track_reads`) skips unordered tries.
+        a.execute_sql("SET kvist.track_reads = on").unwrap();
+        TRIES.take();
+        let _ = a
+            .execute_sql("SELECT o.id, u.name FROM o JOIN u ON u.k = o.k LIMIT 20")
+            .unwrap();
+        assert!(TRIES.take().joined.is_empty());
+        a.execute_sql("SET kvist.track_reads = off").unwrap();
+
+        // 2. `SERIALIZABLE` skips unordered tries and detects a concurrent write at the far end.
+        let sql_ser = "SELECT o.id, u.name FROM o JOIN u ON u.id = o.k LIMIT 20";
+        a.execute_sql("BEGIN ISOLATION LEVEL SERIALIZABLE").unwrap();
+        b.execute_sql("BEGIN ISOLATION LEVEL SERIALIZABLE").unwrap();
+        TRIES.take();
+        let _ = a.execute_sql(sql_ser).unwrap();
+        assert!(TRIES.take().joined.is_empty());
+        let _ = b.execute_sql(sql_ser).unwrap();
+        // Both write far past row 20 (ids 99991 / 99992): second commit must fail with 40001.
+        a.execute_sql("INSERT INTO o VALUES (99991, 10, 0, 1); COMMIT")
+            .unwrap();
+        b.execute_sql("INSERT INTO o VALUES (99992, 10, 0, 2)")
+            .unwrap();
+        assert_eq!(b.execute_sql("COMMIT").unwrap_err().sqlstate(), "40001");
+        b.execute_sql("ROLLBACK").unwrap();
+
+        // 3. Differential multiset check: returned rows are a valid multiset subset of the full
+        // query with exact expected length (with NULLs, duplicates, open-tx writes, and RLS).
+        let check_subset = |s: &mut Session, base_sql: &str, lim: usize, off: usize| {
+            let full = &s.execute_sql(base_sql).unwrap()[0].rows;
+            let mut counts: HashMap<Vec<String>, usize> = HashMap::new();
+            for r in full {
+                let k: Vec<String> = r.iter().map(Value::to_pg_text).collect();
+                *counts.entry(k).or_insert(0) += 1;
+            }
+            let limited_sql = if off > 0 {
+                format!("{base_sql} LIMIT {lim} OFFSET {off}")
+            } else {
+                format!("{base_sql} LIMIT {lim}")
+            };
+            let got = &s.execute_sql(&limited_sql).unwrap()[0].rows;
+            let want_len = full.len().saturating_sub(off).min(lim);
+            assert_eq!(got.len(), want_len, "{limited_sql}");
+            for r in got {
+                let k: Vec<String> = r.iter().map(Value::to_pg_text).collect();
+                let c = counts
+                    .get_mut(&k)
+                    .unwrap_or_else(|| panic!("row not in full result: {k:?} for {limited_sql}"));
+                assert!(*c > 0, "duplicate row beyond full multiset: {k:?}");
+                *c -= 1;
+            }
+        };
+
+        let queries = [
+            "SELECT o.id, u.id, u.name FROM o JOIN u ON u.k = o.k",
+            "SELECT o.id, u.id, u.name FROM o LEFT JOIN u ON u.k = o.k WHERE u.tenant = 1 OR u.id IS NULL",
+            "SELECT o.id, u.id FROM o JOIN u ON u.id = o.k WHERE o.v < 25 AND u.tenant = 0",
+            "SELECT o.id, o.v FROM o WHERE EXISTS (SELECT 1 FROM u WHERE u.k = o.k AND u.tenant = 2)",
+        ];
+        for q in queries {
+            check_subset(&mut a, q, 20, 0);
+            check_subset(&mut a, q, 15, 30);
+        }
+
+        // Open transaction with uncommitted INSERT, UPDATE, and DELETE on both tables.
+        a.execute_sql(
+            "BEGIN;
+             DELETE FROM o WHERE id <= 50;
+             UPDATE o SET k = 1, v = 3 WHERE id BETWEEN 51 AND 80;
+             INSERT INTO o VALUES (500001, 1, 1, 2);
+             INSERT INTO u VALUES (500001, 1, 'tx_user', 1);",
+        )
+        .unwrap();
+        for q in queries {
+            check_subset(&mut a, q, 20, 0);
+        }
+        a.execute_sql("ROLLBACK").unwrap();
+
+        // Row-level security: non-owner role sees only policy-visible rows.
+        a.execute_sql(
+            "ALTER TABLE o ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE u ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY p_o ON o FOR SELECT TO app_user USING (tenant = 1);
+             CREATE POLICY p_u ON u FOR SELECT TO app_user USING (tenant = 1);
+             SET ROLE app_user;",
+        )
+        .unwrap();
+        for q in [
+            "SELECT o.id, o.tenant, u.tenant FROM o JOIN u ON u.k = o.k",
+            "SELECT o.id, o.tenant FROM o WHERE EXISTS (SELECT 1 FROM u WHERE u.k = o.k)",
+        ] {
+            check_subset(&mut a, q, 20, 0);
+            let rows = &a.execute_sql(&format!("{q} LIMIT 20")).unwrap()[0].rows;
+            assert!(!rows.is_empty());
+            for r in rows {
+                assert_eq!(r[1], Value::Int64(1), "RLS leaked row: {r:?}");
+            }
+        }
+        a.execute_sql("RESET ROLE").unwrap();
+    }
+
+    /// Clustered/late matches (first match at id=60, 5%, and 50% of the table) on both `JOIN` and
+    /// `EXISTS`, plus zero-double-read reuse of probed RHS/EXISTS keys and `ANALYZE` small-table
+    /// fast skip.
+    #[test]
+    fn unordered_limit_clustered_late_matches_and_zero_double_read() {
+        // 20,000 orders, 2,000 users:
+        // - 'pro60':  200 users (10%), first order match at id = 60 (misses try 1 of 24 rows!)
+        // - 'late5':  200 users (10%), orders only exist at id > 1,000 (5% mark, inside 6.7% budget)
+        // - 'late50': 200 users (10%), orders only exist at id > 10,000 (50% mark, falls back)
+        // - 'few':    2 users (0.1%), orders at id > 5,000 (few keys -> fallback reuses RHS)
+        // - 'none':   0 users (0% -> fallback reuses empty RHS without scanning orders)
+        let mut s = session(
+            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, tier TEXT);
+             INSERT INTO users SELECT i, 'u' || i,
+                 CASE
+                     WHEN i <= 50 THEN 'vip'
+                     WHEN i BETWEEN 51 AND 250 THEN 'pro60'
+                     WHEN i BETWEEN 251 AND 450 THEN 'late5'
+                     WHEN i BETWEEN 451 AND 650 THEN 'late50'
+                     WHEN i IN (651, 652) THEN 'few'
+                     ELSE 'free'
+                 END
+             FROM generate_series(1, 2000) i;
+             CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, v INT);
+             INSERT INTO orders SELECT i,
+                 CASE
+                     WHEN i <= 59 THEN 1 + (i % 50)
+                     WHEN i <= 300 THEN 51 + (i % 200)
+                     WHEN i <= 10000 THEN 251 + (i % 200)
+                     WHEN i <= 10020 THEN 651 + (i % 2)
+                     ELSE 451 + (i % 200)
+                 END,
+                 i
+             FROM generate_series(1, 20000) i;
+             CREATE INDEX ON orders (user_id);
+             CREATE TABLE sm_u (id INT PRIMARY KEY, name TEXT);
+             INSERT INTO sm_u SELECT i, 'u' || i FROM generate_series(1, 100) i;
+             CREATE TABLE sm_o (id INT PRIMARY KEY, user_id INT);
+             INSERT INTO sm_o SELECT i, 1 + (i % 100) FROM generate_series(1, 400) i;
+             ANALYZE;",
+        );
+
+        let run_q = |s: &mut Session, sql: &str| {
+            TRIES.take();
+            subquery::READS.take();
+            let res = s.execute_sql(sql).unwrap().pop().unwrap();
+            (res.rows, TRIES.take(), subquery::READS.take())
+        };
+
+        // 1. First match at id=60 (JOIN & EXISTS): succeeds inside ordered_join without scanning
+        // all 20,000 orders!
+        for sql in [
+            "SELECT o.id, u.name FROM orders o JOIN users u ON u.id = o.user_id WHERE u.tier = 'pro60' LIMIT 20",
+            "SELECT o.id FROM orders o WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = o.user_id AND u.tier = 'pro60') LIMIT 20",
+        ] {
+            let (rows, tries, reads) = run_q(&mut s, sql);
+            assert_eq!(rows.len(), 20, "{sql}");
+            assert!(
+                tries.joined.len() >= 2,
+                "expected try 1 + key-filter batch: {sql}"
+            );
+            assert!(
+                reads.0 < 3_500,
+                "{sql}: read {} rows (should stay well under 20k)",
+                reads.0
+            );
+        }
+
+        // 2. First match at 1.5% (id=301, JOIN & EXISTS): succeeds inside the 2.5% KeyFilter budget!
+        for sql in [
+            "SELECT o.id, u.name FROM orders o JOIN users u ON u.id = o.user_id WHERE u.tier = 'late5' LIMIT 20",
+            "SELECT o.id FROM orders o WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = o.user_id AND u.tier = 'late5') LIMIT 20",
+        ] {
+            let (rows, tries, reads) = run_q(&mut s, sql);
+            assert_eq!(rows.len(), 20, "{sql}");
+            assert!(
+                tries.joined.len() >= 2,
+                "expected key-filter batch win inside 2.5%: {sql}"
+            );
+            assert!(
+                reads.0 < 3_500,
+                "{sql}: read {} rows (should stop around 1.5%)",
+                reads.0
+            );
+        }
+
+        // 3. First match at 50% (id=10,021, JOIN & EXISTS): stops at ~2.5% scan budget, falls back
+        // cleanly reusing probed RHS/EXISTS keys and KeyFilter, and returns 20 valid rows.
+        for sql in [
+            "SELECT o.id, u.name FROM orders o JOIN users u ON u.id = o.user_id WHERE u.tier = 'late50' LIMIT 20",
+            "SELECT o.id FROM orders o WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = o.user_id AND u.tier = 'late50') LIMIT 20",
+        ] {
+            let (rows, tries, _) = run_q(&mut s, sql);
+            assert_eq!(rows.len(), 20, "{sql}");
+            // Thrown-away work: ~24 (try 1) + 2,000 (users once) + ~500 (2.5% of 20k) < 3,500.
+            assert!(
+                tries.gave_up.0 < 3_500,
+                "{sql}: gave_up read {} rows (too high)",
+                tries.gave_up.0
+            );
+        }
+
+        // 4. 0-match & few-key fallbacks reuse probed keys without scanning `users` twice!
+        for (sql, want_len, max_total_reads) in [
+            (
+                "SELECT o.id, u.name FROM orders o JOIN users u ON u.id = o.user_id WHERE u.tier = 'none' LIMIT 20",
+                0,
+                2_300,
+            ),
+            (
+                "SELECT o.id FROM orders o WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = o.user_id AND u.tier = 'none') LIMIT 20",
+                0,
+                2_300,
+            ),
+            (
+                "SELECT o.id, u.name FROM orders o JOIN users u ON u.id = o.user_id WHERE u.tier = 'few' LIMIT 20",
+                20,
+                2_600,
+            ),
+            (
+                "SELECT o.id FROM orders o WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = o.user_id AND u.tier = 'few') LIMIT 20",
+                20,
+                2_600,
+            ),
+        ] {
+            let (rows, tries, reads) = run_q(&mut s, sql);
+            assert_eq!(rows.len(), want_len, "{sql}");
+            let total = tries.gave_up.0 + reads.0;
+            assert!(
+                total <= max_total_reads,
+                "{sql}: total reads {total} (gave_up={} + fallback={}) exceeded {max_total_reads} (double-read?)",
+                tries.gave_up.0,
+                reads.0
+            );
+        }
+
+        // 5. Analyzed small table skips via O(1) `fast_table_row_count`.
+        let (rows, tries, _) = run_q(
+            &mut s,
+            "SELECT o.id, u.name FROM sm_o o JOIN sm_u u ON u.id = o.user_id LIMIT 20",
+        );
+        assert_eq!(rows.len(), 20);
+        assert!(tries.joined.is_empty());
+    }
+
+    /// Review fixes:
+    /// 1. Enum comparisons (`<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, `EXISTS`) follow enum order
+    ///    even when `first_rows_of_join`, `probe_filtered_rhs`, or `stream_first_with_key_filter`
+    ///    runs (e.g. `'vip' < 'pro' < 'free'`, opposite of lexicographical text order).
+    /// 2. `SET kvist.as_of_commit` leaves the entire first-rows path so current-head RLS applies.
+    /// 3. Joined tables without a lookup key do not re-scan per batch in
+    ///    `stream_first_with_key_filter`, and `MemoryReservation` tracks streaming batches.
+    #[test]
+    fn unordered_limit_review_fixes_enum_as_of_rls_and_noidx() {
+        // 1. Enum order: 'vip' < 'pro' < 'free' (reverse of text order!).
+        let mut s = session(
+            "CREATE TYPE tier AS ENUM ('vip', 'pro', 'free');
+             CREATE TABLE users (id INT PRIMARY KEY, t tier);
+             INSERT INTO users SELECT i,
+                 CASE
+                     WHEN i <= 50 THEN 'free'::tier
+                     WHEN i <= 150 THEN 'vip'::tier
+                     ELSE 'pro'::tier
+                 END
+             FROM generate_series(1, 500) i;
+             CREATE TABLE orders (id INT PRIMARY KEY, user_id INT, t tier);
+             INSERT INTO orders SELECT i,
+                 CASE
+                     WHEN i <= 59 THEN 1 + ((i - 1) % 50)
+                     ELSE 51 + (i % 450)
+                 END,
+                 CASE WHEN i = 1 THEN 'vip'::tier ELSE 'pro'::tier END
+             FROM generate_series(1, 3000) i;
+             CREATE INDEX ON orders (user_id);
+             CREATE INDEX ON orders (t);",
+        );
+        // Unordered RHS enum `< 'pro'` (must match ONLY 'vip', NEVER 'free', even though
+        // 'free' < 'pro' in text order and first 59 orders are 'free' so try 1 gets 0 hits!).
+        for sql in [
+            "SELECT o.id, u.t FROM orders o JOIN users u ON u.id = o.user_id WHERE u.t < 'pro' LIMIT 20",
+            "SELECT o.id, u.t FROM orders o JOIN users u ON u.id = o.user_id WHERE u.t < 'pro'::tier LIMIT 20",
+            "SELECT o.id, u.t FROM orders o JOIN users u ON u.id = o.user_id WHERE u.t <= 'vip' LIMIT 20",
+            "SELECT o.id, u.t FROM orders o JOIN users u ON u.id = o.user_id WHERE u.t BETWEEN 'vip' AND 'vip' LIMIT 20",
+        ] {
+            let rows = &s.execute_sql(sql).unwrap()[0].rows;
+            assert_eq!(rows.len(), 20, "{sql}");
+            for r in rows {
+                assert_eq!(r[1], Value::Text("vip".into()), "text order leaked: {sql}");
+            }
+        }
+        // Unordered first-table enum `o.t <= 'pro'` and ordered `ORDER BY o.id LIMIT 20` must keep
+        // row 1 ('vip') and match full-query results.
+        for sql in [
+            "SELECT o.id, o.t FROM orders o JOIN users u ON u.id = o.user_id WHERE o.t <= 'pro' ORDER BY o.id LIMIT 20",
+            "SELECT o.id, o.t FROM orders o WHERE o.t <= 'pro' AND EXISTS (SELECT 1 FROM users u WHERE u.id = o.user_id) ORDER BY o.id LIMIT 20",
+            "SELECT o.id, o.t FROM orders o WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = o.user_id AND u.t < 'pro') ORDER BY o.id LIMIT 20",
+            "SELECT o.id, o.t FROM orders o JOIN users u ON u.id = o.user_id WHERE o.t IN ('vip', 'pro') ORDER BY o.id LIMIT 20",
+            "SELECT o.id, o.t FROM orders o JOIN users u ON u.id = o.user_id ORDER BY o.t, o.id LIMIT 20",
+        ] {
+            let got = s.execute_sql(sql).unwrap()[0].rows.clone();
+            let full_sql = sql.strip_suffix(" LIMIT 20").unwrap();
+            let full = s.execute_sql(full_sql).unwrap()[0].rows.clone();
+            assert_eq!(got, full[..full.len().min(20)], "enum mismatch: {sql}");
+        }
+
+        // 2. `SET kvist.as_of_commit` enforces current-head RLS via `resolve_table_cached`
+        //    (without globally disabling `ordered_join` for non-RLS time-travel queries).
+        let mut rls_s = session(
+            "CREATE TABLE u2 (id INT PRIMARY KEY, name TEXT);
+             INSERT INTO u2 SELECT i, 'u' || i FROM generate_series(1, 300) i;
+             CREATE TABLE o2 (id INT PRIMARY KEY, user_id INT);
+             INSERT INTO o2 SELECT i, 1 + (i % 300) FROM generate_series(1, 2000) i;",
+        );
+        let old_commit = rls_s.store().read_branch("main").unwrap().commit_id();
+        rls_s
+            .execute_sql(
+                "ALTER TABLE o2 ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY deny_all ON o2 FOR SELECT TO app_user USING (false);",
+            )
+            .unwrap();
+        rls_s
+            .execute_sql(&format!(
+                "SET kvist.as_of_commit = '{}'; SET ROLE app_user;",
+                old_commit.0
+            ))
+            .unwrap();
+        for sql in [
+            "SELECT o.id, u.name FROM o2 o JOIN u2 u ON u.id = o.user_id LIMIT 20",
+            "SELECT o.id, u.name FROM o2 o JOIN u2 u ON u.id = o.user_id ORDER BY o.id LIMIT 20",
+        ] {
+            TRIES.take();
+            let rows = &rls_s.execute_sql(sql).unwrap()[0].rows;
+            assert!(
+                TRIES.take().joined.is_empty(),
+                "as_of with HEAD RLS must skip ordered_join: {sql}"
+            );
+            assert!(rows.is_empty(), "as_of HEAD RLS leaked rows: {sql}");
+        }
+        // Without RLS enforced (superuser), pinned time-travel `ORDER BY .. LIMIT` still uses
+        // `ordered_join` instead of regressing to a full scan.
+        rls_s.execute_sql("RESET ROLE;").unwrap();
+        for sql in [
+            "SELECT o.id, u.name FROM o2 o JOIN u2 u ON u.id = o.user_id ORDER BY o.id LIMIT 20",
+            "SELECT o.id, u.name FROM o2 o JOIN u2 u ON u.id = o.user_id LIMIT 20",
+        ] {
+            TRIES.take();
+            let rows = &rls_s.execute_sql(sql).unwrap()[0].rows;
+            assert_eq!(rows.len(), 20, "as_of superuser rows: {sql}");
+            assert!(
+                !TRIES.take().joined.is_empty(),
+                "as_of superuser should keep ordered_join fast path: {sql}"
+            );
+        }
+        // At branch HEAD, RLS policy still hides all rows for `app_user` on unordered LIMIT too.
+        rls_s
+            .execute_sql("RESET kvist.as_of_commit; SET ROLE app_user;")
+            .unwrap();
+        for sql in [
+            "SELECT o.id, u.name FROM o2 o JOIN u2 u ON u.id = o.user_id LIMIT 20",
+            "SELECT o.id, u.name FROM o2 o JOIN u2 u ON u.id = o.user_id ORDER BY o.id LIMIT 20",
+        ] {
+            let rows = &rls_s.execute_sql(sql).unwrap()[0].rows;
+            assert!(rows.is_empty(), "HEAD RLS leaked rows: {sql}");
+        }
+        rls_s.execute_sql("RESET ROLE;").unwrap();
+
+        // 3. Joined table without a lookup key must not re-scan per batch in KeyFilter streaming.
+        let mut noidx = session(
+            "CREATE TABLE unidx (id INT PRIMARY KEY, k INT, tier TEXT);
+             INSERT INTO unidx SELECT i, i,
+                 CASE WHEN i <= 50 THEN 'vip' WHEN i <= 250 THEN 'pro' ELSE 'free' END
+             FROM generate_series(1, 500) i;
+             CREATE TABLE big (id INT PRIMARY KEY, k INT);
+             INSERT INTO big SELECT i,
+                 CASE WHEN i <= 59 THEN 1 + (i % 50) ELSE 51 + (i % 450) END
+             FROM generate_series(1, 5000) i;",
+        );
+        TRIES.take();
+        let rows = &noidx
+            .execute_sql(
+                "SELECT b.id, u.tier FROM big b JOIN unidx u ON u.k = b.k WHERE u.tier = 'pro' LIMIT 20",
+            )
+            .unwrap()[0]
+            .rows;
+        assert_eq!(rows.len(), 20);
+        // Must not enter multi-batch streaming when joined table `unidx` lacks an index on `k`.
+        assert!(
+            TRIES.take().joined.len() <= 1,
+            "unindexed joined table must not run multi-batch key-filter tries"
+        );
+    }
+
+    #[test]
+    fn explain_unordered_limit_propagates_needs_offload() {
+        let mut s = session(
+            "CREATE TABLE users (id INT PRIMARY KEY, tag TEXT);
+             INSERT INTO users SELECT i, CASE WHEN i <= 200 THEN 'pro_many' ELSE 'free' END
+             FROM generate_series(1, 500) i;
+             CREATE TABLE orders (id INT PRIMARY KEY, u_id INT);
+             INSERT INTO orders SELECT i, 1 + (i % 500) FROM generate_series(1, 3000) i;
+             CREATE INDEX ON orders (u_id);
+             CREATE VIEW v_orders AS SELECT id, u_id FROM orders;",
+        );
+        for sql in [
+            "EXPLAIN SELECT o.id, u.tag FROM orders o JOIN users u ON u.id = o.u_id WHERE u.tag = 'pro_many' LIMIT 20",
+            "EXPLAIN SELECT o.id, u.tag FROM v_orders o JOIN users u ON u.id = o.u_id WHERE u.tag = 'pro_many' LIMIT 20",
+        ] {
+            let stmt = crate::parse_sql(sql).unwrap().pop().unwrap();
+            let _ = s.execute_stmt(&stmt, &[]).unwrap();
+            let mut bailed = false;
+            for every in 1..=80u64 {
+                let _fault = kvist_store::enter_thread_inline_fault_inject(every);
+                let _guard = kvist_store::enter_inline_guard();
+                let res = s.execute_stmt(&stmt, &[]);
+                drop(_guard);
+                drop(_fault);
+                match res {
+                    Ok(_) => {}
+                    Err(e) if e.is_needs_offload() => bailed = true,
+                    Err(e) => panic!("unexpected error under fault injection (every={every}): {e}"),
+                }
+            }
+            assert!(bailed, "expected at least one NeedsOffload bail for: {sql}");
         }
     }
 }

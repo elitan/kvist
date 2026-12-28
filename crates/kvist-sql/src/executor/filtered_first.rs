@@ -87,6 +87,9 @@ struct Found<'a> {
     tables: Vec<Relation>,
     /// Conditions that hold for all rows of the tables.
     checked: Vec<&'a Expr>,
+    /// Already-built table-0 `KeyFilter` from an unordered `LIMIT` bail-out, tagged with the
+    /// single RHS `place` it was built from so `scan_filtered` can reuse it without rebuilding.
+    first_key_filter: Option<(usize, crate::key_filter::KeyFilter)>,
 }
 
 impl Found<'_> {
@@ -241,6 +244,21 @@ fn may_be_on_later_table(condition: &Expr, sel: &SelectStmt, has_outer: bool) ->
     }
 }
 
+/// Result of probing a selective RHS table once after a 0-hit unordered `LIMIT` try.
+pub(super) struct RhsProbe {
+    /// Already-scanned RHS table(s) (never place 0), to reuse on fallback without re-scanning.
+    pub read: ReadBefore,
+    /// Indices in `early.conjuncts` already enforced on those RHS table(s).
+    pub checked: Vec<usize>,
+    /// `true` if the filtered RHS table had 0 rows (so the join result is empty).
+    pub is_empty: bool,
+    /// `Some(cost)` if `filtered_first` can look up place 0 by index within `max_few`.
+    pub lookup_cost: Option<u64>,
+    /// Bloom filter on place 0 built from the filtered RHS rows (when there are many keys), tagged
+    /// with the RHS `place` so fallback can reuse it without rebuilding.
+    pub key_filter: Option<(usize, crate::key_filter::KeyFilter)>,
+}
+
 impl Session {
     /// If a filter on a later table, or a table of `WITH`, leaves only a few rows of the first one,
     /// find those by key. All that was read goes to `read`. Conditions of `WHERE` that need no further
@@ -251,6 +269,7 @@ impl Session {
         columns: Option<&UsedNames<'_>>,
         used: &mut [bool],
         read: &mut ReadBefore,
+        prefetched_key_filter: Option<(usize, crate::key_filter::KeyFilter)>,
         ctes: &CteMap,
     ) -> SqlResult<()> {
         #[cfg(test)]
@@ -271,7 +290,17 @@ impl Session {
                 }
                 Ok(Reached::Yes)
             }
-            Some(Start::Any(s)) => self.follow_filter(s, early, columns, None, &mut found, ctes),
+            Some(Start::Any(s)) => {
+                for source in &s.tables {
+                    if source.place > 0
+                        && let Some(rel) = read.take(source.place)
+                    {
+                        found.add(source.place, rel);
+                    }
+                }
+                found.first_key_filter = prefetched_key_filter;
+                self.follow_filter(s, early, columns, None, &mut found, ctes)
+            }
             None => Ok(Reached::No),
         });
         // It may be an error of a row that has no match in the tables before.
@@ -287,6 +316,126 @@ impl Session {
             read.insert(place, table);
         }
         Ok(())
+    }
+
+    /// Run the filter on the most selective RHS inner-joined table once without reading table 0,
+    /// returning its rows (for reuse in `ReadBefore` on fallback) plus either an index lookup cost
+    /// on table 0 (few keys) or a `KeyFilter` on table 0 (many keys).
+    pub(super) fn probe_filtered_rhs(
+        &self,
+        early: &EarlyWhere<'_>,
+        columns: Option<&UsedNames<'_>>,
+        max_few: u64,
+        ctes: &CteMap,
+    ) -> SqlResult<Option<RhsProbe>> {
+        #[cfg(test)]
+        if tests::OFF.get() {
+            return Ok(None);
+        }
+        let Some(Start::Any(sources)) = self.sources(early, columns, ctes)? else {
+            return Ok(None);
+        };
+        if sources.first_cost.is_some() || !sources.ctes.is_empty() {
+            return Ok(None);
+        }
+        let most_rows = sources.most_rows();
+        let has_filter = |s: &Source<'_>| {
+            !s.checked.is_empty()
+                || (s.own.iter()).any(|c| compile_expr(c, &s.names, early.params).is_some())
+        };
+        let mut best_cand: Option<((u64, u64), &Source<'_>)> = None;
+        for s in &sources.tables {
+            if s.place > 0 && s.rows <= most_rows / 2 && s.rows <= MOST_SCANNED && has_filter(s) {
+                let est = self.estimate_source_rows(s, early.params)?;
+                let key = (est, s.rows);
+                if best_cand.is_none_or(|(best_key, _)| key < best_key) {
+                    best_cand = Some((key, s));
+                }
+            }
+        }
+        let Some((_, source)) = best_cand else {
+            return Ok(None);
+        };
+        let mut checked_ptrs: Vec<&Expr> = Vec::new();
+        let rel = if !source.own.is_empty()
+            && let Some((_, keys)) = self.find_alone(source, early)?
+            && let Some(rel) = self.scan_joined_keys(&source.alone(), keys, early, columns, ctes)?
+        {
+            rel
+        } else {
+            let conditions = [&source.own[..], &source.checked].concat();
+            let mut flags = vec![false; conditions.len()];
+            let Some(rel) = self.try_streaming_filtered_scan(
+                (source.qual, &source.table),
+                columns,
+                &conditions,
+                &mut flags,
+                &[],
+                early.params,
+                ctes,
+            )?
+            else {
+                return Ok(None);
+            };
+            for (c, done) in conditions.into_iter().zip(flags) {
+                if done {
+                    checked_ptrs.push(c);
+                }
+            }
+            rel
+        };
+        let checked: Vec<usize> = early
+            .conjuncts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                checked_ptrs
+                    .iter()
+                    .any(|f| std::ptr::eq(*f, &**c))
+                    .then_some(i)
+            })
+            .collect();
+        let is_empty = rel.2.is_empty();
+        let rhs_rows = rel.2.len();
+        let mut found = Found::default();
+        found.add(source.place, rel);
+        let mut lookup_cost = None;
+        let mut key_filter = None;
+        if !is_empty {
+            let first = &sources.tables[0];
+            let first_table = sources.joined(first, &found);
+            if !first_table.pairs.is_empty() {
+                // Only plan an `IN`-list lookup on table 0 when the RHS produced few keys; with
+                // thousands of keys, building & probing `lookup_cost` costs ~100ms+ and never beats
+                // streaming table 0 against a `KeyFilter`.
+                if (rhs_rows as u64) <= max_few
+                    && let Some(keys) =
+                        self.plan_joined_keys(&found.tables, &first_table, early, max_few)?
+                {
+                    let cost = self.lookup_cost(&first.table, &keys.plan, early.params)?;
+                    if cost <= max_few {
+                        lookup_cost = Some(cost);
+                    }
+                }
+                if lookup_cost.is_none() {
+                    let mut filters = self.key_filters(&found.tables, &first_table)?;
+                    if !filters.is_empty() {
+                        key_filter = Some((source.place, filters.swap_remove(0)));
+                    }
+                }
+            }
+        }
+        let mut read = ReadBefore::default();
+        for (place, table) in found.places.into_iter().zip(found.tables) {
+            read.insert(place, table);
+        }
+        Ok(Some(RhsProbe {
+            read,
+            checked,
+            is_empty,
+            lookup_cost,
+            key_filter,
+        }))
     }
 
     /// What finding the rows of the first table as [`Self::read_filtered_first`] does would cost, as a
@@ -602,11 +751,12 @@ impl Session {
         found: &mut Found<'a>,
         ctes: &CteMap,
     ) -> SqlResult<Reached> {
+        let had_seeded = !found.tables.is_empty();
         for (place, cte) in std::mem::take(&mut sources.ctes) {
             found.add(place, cte);
         }
         // The tables of `WITH` are in memory already.
-        let is_filter = found.tables.is_empty();
+        let is_filter = found.tables.is_empty() || had_seeded;
         let sources = &sources;
         let max_cost = max_lookup_cost(sources.most_rows()) / sources.part();
         let mut max_cost = max_cost.max(FEW_LOOKUPS).min(max.unwrap_or(u64::MAX));
@@ -617,7 +767,7 @@ impl Session {
         let has_two_filters = is_filter && !sources.tables[0].own.is_empty();
         let scans_with_filter = has_two_filters && sources.first_cost.is_none();
 
-        let mut started = false;
+        let mut started = had_seeded;
         loop {
             if found.tables.iter().any(|(_, _, rows)| rows.is_empty()) {
                 for source in &sources.tables {
@@ -733,7 +883,17 @@ impl Session {
         };
         for (source, table) in left {
             if next.is_none() && is_read_anyway(source) {
-                let keys = self.key_filters(&found.tables, table)?;
+                let keys = if source.place == 0
+                    && found.places.len() == 1
+                    && found
+                        .first_key_filter
+                        .as_ref()
+                        .is_some_and(|(p, _)| *p == found.places[0])
+                {
+                    vec![found.first_key_filter.take().unwrap().1]
+                } else {
+                    self.key_filters(&found.tables, table)?
+                };
                 next = (!keys.is_empty()).then_some((*source, keys));
             }
         }
