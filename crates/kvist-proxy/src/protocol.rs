@@ -275,6 +275,53 @@ pub(crate) fn startup_with_client_addr(packet: &[u8], addr: &std::net::SocketAdd
     out
 }
 
+/// Re-inject `-c kvist.branch=<branch>` into a rewritten PG v3 `StartupMessage` when forwarding
+/// to a multi-branch remote `kvistdb` primary.
+pub(crate) fn startup_with_branch_route(packet: &[u8], branch: &str) -> Result<Vec<u8>> {
+    if packet.len() < 9 || packet.last() != Some(&0) {
+        return Err(KvistError::Proxy("malformed startup packet".into()));
+    }
+    let payload = &packet[8..];
+    let mut params: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+    while i < payload.len() {
+        if payload[i] == 0 {
+            break;
+        }
+        let key_end = payload[i..]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| KvistError::Proxy("unterminated startup parameter key".into()))?;
+        let key = String::from_utf8_lossy(&payload[i..i + key_end]).to_string();
+        i += key_end + 1;
+        let val_end = payload[i..]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| KvistError::Proxy("unterminated startup parameter value".into()))?;
+        let val = String::from_utf8_lossy(&payload[i..i + val_end]).to_string();
+        i += val_end + 1;
+        params.push((key, val));
+    }
+
+    let branch_opt = format!("-ckvist.branch={branch}");
+    if let Some((_, existing)) = params.iter_mut().find(|(k, _)| k == "options") {
+        let (_, mut rest) = take_route(existing);
+        rest.insert(0, branch_opt);
+        *existing = join_options(&rest);
+    } else {
+        params.push(("options".into(), join_options(&[branch_opt])));
+    }
+
+    let out = encode_v3_startup(&params);
+    if out.len() > MAX_STARTUP_LEN {
+        return Err(KvistError::Proxy(format!(
+            "startup packet too long after injecting remote branch route: {}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
 pub fn encode_v3_startup(params: &[(String, String)]) -> Vec<u8> {
     let mut payload = Vec::new();
     for (k, v) in params {

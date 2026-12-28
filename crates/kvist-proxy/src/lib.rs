@@ -10,8 +10,12 @@ pub use protocol::{
     CancelRequest, HandshakeStep, ParsedStartup, RouteResolution, encode_pg_error,
     read_handshake_step, read_startup_message,
 };
-pub use router::{BranchRoute, BranchRouteTable, ConnGuard, ConnStart, ProxyStats};
+pub use router::{
+    BranchRoute, BranchRouteTable, ConnGuard, ConnStart, PrimaryResolver, ProxyStats,
+    RemotePrimaryTarget, RouteTarget, validate_remote_pg_addr,
+};
 pub use server::{
-    BranchLifecycleController, ProxyConfig, ProxyServer, ProxyTlsConfig, WakeOutcome,
+    BranchLifecycleController, ProxyConfig, ProxyServer, ProxyTlsConfig, RemoteForwardConfig,
+    WakeOutcome,
 };
 pub use sni::{extract_tls_sni, route_key_from_sni};

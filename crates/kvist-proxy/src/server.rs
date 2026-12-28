@@ -1,30 +1,41 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use dashmap::DashMap;
 use kvist_core::{BranchLifecycleState, KvistError, Result};
-use rustls::ServerConfig;
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use sha2::{Digest, Sha256};
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
 
 use crate::protocol::{
     CancelRequest, HandshakeStep, KeySniffingStream, MAX_STARTUP_LEN, RouteResolution,
-    encode_pg_error, read_handshake_step, reject_unknown_branch_scram, startup_with_client_addr,
+    encode_pg_error, read_handshake_step, reject_unknown_branch_scram, startup_with_branch_route,
+    startup_with_client_addr,
 };
-use crate::router::{BranchRouteTable, ConnStart};
+use crate::router::{
+    BranchRouteTable, ConnStart, RemotePrimaryTarget, RouteTarget, validate_ip,
+    validate_remote_pg_addr,
+};
 use crate::sni::route_key_from_sni;
+
+/// PostgreSQL v3 `SSLRequest` packet (length 8, code 80877103).
+const PG_SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
+/// Maximum backoff between transient remote-primary connect retries during failover.
+const MAX_REMOTE_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
 /// How long a client may take to notice that its session has ended. After that the proxy hangs up.
 const LINGER: Duration = Duration::from_secs(3);
@@ -197,20 +208,122 @@ pub trait BranchLifecycleController: Send + Sync {
     fn end_sessions(&self) {}
 }
 
+/// Configuration for forwarding PostgreSQL wire sessions to a remote primary during HA failover.
+#[derive(Clone)]
+pub struct RemoteForwardConfig {
+    /// Timeout for a single TCP + optional upstream TLS handshake attempt.
+    pub connect_timeout: Duration,
+    /// Total retry budget when a remote primary is briefly unreachable during failover.
+    pub retry_window: Duration,
+    /// Initial backoff between retry attempts (exponentially doubles up to 250ms).
+    pub retry_initial_backoff: Duration,
+    /// Optional allowlist of permitted remote primary `host:port` endpoints (SSRF defense).
+    /// When `Some`, forwarding to any endpoint not in this list is refused with SQLSTATE `08006`.
+    pub allowed_primaries: Option<Vec<String>>,
+    /// Optional verified `rustls::ClientConfig` used when a [`RemotePrimaryTarget`] sets `use_tls = true`.
+    pub upstream_tls: Option<Arc<ClientConfig>>,
+}
+
+impl std::fmt::Debug for RemoteForwardConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteForwardConfig")
+            .field("connect_timeout", &self.connect_timeout)
+            .field("retry_window", &self.retry_window)
+            .field("retry_initial_backoff", &self.retry_initial_backoff)
+            .field("allowed_primaries", &self.allowed_primaries)
+            .field("upstream_tls", &self.upstream_tls.is_some())
+            .finish()
+    }
+}
+
+impl Default for RemoteForwardConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(3),
+            retry_window: Duration::from_secs(2),
+            retry_initial_backoff: Duration::from_millis(50),
+            allowed_primaries: None,
+            upstream_tls: None,
+        }
+    }
+}
+
+impl RemoteForwardConfig {
+    /// Restrict remote-primary forwarding to an explicit allowlist of `host:port` endpoints.
+    pub fn with_allowed_primaries(mut self, primaries: Vec<String>) -> Self {
+        self.allowed_primaries = Some(primaries);
+        self
+    }
+
+    /// Supply a custom `rustls::ClientConfig` for verified upstream TLS connections.
+    pub fn with_upstream_tls(mut self, cfg: Arc<ClientConfig>) -> Self {
+        self.upstream_tls = Some(cfg);
+        self
+    }
+
+    /// Build a verified `rustls::ClientConfig` trusting PEM-encoded CA certificate(s).
+    pub fn with_upstream_ca_pem(mut self, ca_pem: &[u8]) -> Result<Self> {
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(ca_pem)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| KvistError::Proxy(format!("invalid upstream CA PEM: {e}")))?;
+        if certs.is_empty() {
+            return Err(KvistError::Proxy(
+                "no certificates found in upstream CA PEM".into(),
+            ));
+        }
+        let mut roots = RootCertStore::empty();
+        for cert in certs {
+            roots
+                .add(cert)
+                .map_err(|e| KvistError::Proxy(format!("invalid upstream CA cert: {e}")))?;
+        }
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| KvistError::Proxy(format!("upstream TLS protocol config error: {e}")))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        self.upstream_tls = Some(Arc::new(client_cfg));
+        Ok(self)
+    }
+
+    /// Load PEM-encoded CA certificate(s) from disk for verified upstream TLS connections.
+    pub fn with_upstream_ca_path(self, path: &Path) -> Result<Self> {
+        let pem = std::fs::read(path).map_err(|e| {
+            KvistError::Proxy(format!(
+                "failed reading upstream CA {}: {e}",
+                path.display()
+            ))
+        })?;
+        self.with_upstream_ca_pem(&pem)
+    }
+}
+
+#[derive(Clone)]
+enum CancelTarget {
+    Local { branch_id: String },
+    Remote { target: RemotePrimaryTarget },
+}
+
 struct SharedProxyRuntime {
     routes: Arc<BranchRouteTable>,
     controller: Arc<dyn BranchLifecycleController>,
-    /// Maps `(backend_pid, secret_key) -> branch_id` for `CancelRequest` forwarding.
-    cancel_keys: DashMap<(i32, i32), String>,
+    /// Maps `(backend_pid, secret_key) -> cancel target` for `CancelRequest` forwarding.
+    cancel_keys: DashMap<(i32, i32), CancelTarget>,
     tls_acceptor: Option<Arc<RwLock<TlsAcceptor>>>,
     require_tls: bool,
     sni_base_domain: Option<String>,
+    remote_forward: RemoteForwardConfig,
+    local_listen_addr: Option<SocketAddr>,
     global_semaphore: Arc<Semaphore>,
     max_connections_per_branch: usize,
     require_branch_auth: bool,
     in_flight: AtomicUsize,
     drain_notify: Notify,
     stopping: CancellationToken,
+    /// Cancelled after `drain_timeout` expires so remote-forwarded sessions never leak tasks/FDs.
+    force_close: CancellationToken,
 }
 
 impl SharedProxyRuntime {
@@ -252,6 +365,7 @@ pub struct ProxyServer {
     config: ProxyConfig,
     routes: Arc<BranchRouteTable>,
     controller: Arc<dyn BranchLifecycleController>,
+    remote_forward: RemoteForwardConfig,
 }
 
 impl ProxyServer {
@@ -264,7 +378,15 @@ impl ProxyServer {
             config,
             routes,
             controller,
+            remote_forward: RemoteForwardConfig::default(),
         }
+    }
+
+    /// Configure timeouts, failover retry window, allowlist, and upstream TLS for
+    /// remote-primary forwarding.
+    pub fn with_remote_forward(mut self, remote_forward: RemoteForwardConfig) -> Self {
+        self.remote_forward = remote_forward;
+        self
     }
 
     pub fn routes(&self) -> &Arc<BranchRouteTable> {
@@ -339,6 +461,8 @@ impl ProxyServer {
             });
         }
 
+        let local_listen_addr = listener.local_addr().ok();
+        let force_close = CancellationToken::new();
         let runtime = Arc::new(SharedProxyRuntime {
             routes: Arc::clone(&self.routes),
             controller: Arc::clone(&self.controller),
@@ -346,12 +470,15 @@ impl ProxyServer {
             tls_acceptor,
             require_tls,
             sni_base_domain,
+            remote_forward: self.remote_forward.clone(),
+            local_listen_addr,
             global_semaphore: Arc::new(Semaphore::new(self.config.max_connections.max(1))),
             max_connections_per_branch: self.config.max_connections_per_branch.max(1),
             require_branch_auth: self.config.require_branch_auth,
             in_flight: AtomicUsize::new(0),
             drain_notify: Notify::new(),
             stopping: shutdown.clone(),
+            force_close: force_close.clone(),
         });
         let rejections = Arc::new(Semaphore::new(MAX_REJECTIONS));
 
@@ -420,6 +547,7 @@ impl ProxyServer {
         let drained = tokio::time::timeout(limit, runtime.no_connections()).await;
         if drained.is_err() {
             self.controller.end_sessions();
+            force_close.cancel();
             let _ = tokio::time::timeout(GOODBYE, runtime.no_connections()).await;
         }
         tracing::info!("kvist postgres wire proxy stopped");
@@ -580,20 +708,62 @@ async fn forward_cancel_request(runtime: &SharedProxyRuntime, cancel: CancelRequ
         );
         return Ok(());
     };
-    let branch_id = entry.value().clone();
+    let target = entry.value().clone();
     drop(entry);
 
-    let mut backend = runtime.controller.connect_branch(&branch_id)?;
-    backend
-        .write_all(&cancel.raw_bytes)
-        .await
-        .map_err(|e| KvistError::Proxy(format!("failed forwarding CancelRequest: {e}")))?;
-    let _ = backend.flush().await;
-    tracing::debug!(
-        pid = cancel.pid,
-        branch_id,
-        "forwarded PostgreSQL CancelRequest to branch backend"
-    );
+    match target {
+        CancelTarget::Local { branch_id } => {
+            let mut backend = runtime.controller.connect_branch(&branch_id)?;
+            backend
+                .write_all(&cancel.raw_bytes)
+                .await
+                .map_err(|e| KvistError::Proxy(format!("failed forwarding CancelRequest: {e}")))?;
+            let _ = backend.flush().await;
+            tracing::debug!(
+                pid = cancel.pid,
+                branch_id,
+                "forwarded PostgreSQL CancelRequest to local branch backend"
+            );
+        }
+        CancelTarget::Remote { target } => {
+            let deadline = Instant::now() + runtime.remote_forward.connect_timeout;
+            let cancel_fut = async {
+                let mut backend = connect_remote_primary(&target, runtime, deadline)
+                    .await
+                    .map_err(|e| {
+                        KvistError::Proxy(format!("failed forwarding CancelRequest: {e}"))
+                    })?;
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(KvistError::Proxy(
+                        "timed out forwarding CancelRequest to remote primary".into(),
+                    ));
+                }
+                tokio::time::timeout(rem, async {
+                    backend.write_all(&cancel.raw_bytes).await?;
+                    backend.flush().await?;
+                    let _ = backend.shutdown().await;
+                    Ok::<(), std::io::Error>(())
+                })
+                .await
+                .map_err(|_| {
+                    KvistError::Proxy("timed out writing CancelRequest to remote primary".into())
+                })?
+                .map_err(|e| KvistError::Proxy(format!("failed forwarding CancelRequest: {e}")))?;
+                Ok::<(), KvistError>(())
+            };
+            tokio::select! {
+                biased;
+                () = runtime.force_close.cancelled() => return Ok(()),
+                res = cancel_fut => res?,
+            }
+            tracing::debug!(
+                pid = cancel.pid,
+                remote = %target.pg_addr,
+                "forwarded PostgreSQL CancelRequest to remote primary"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -607,16 +777,14 @@ async fn proxy_startup_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // The rewritten packet can be longer than the one of the client. Look at it before the branch:
-    // if only the server of a branch refused it, clients could tell which branches exist.
-    let packet = match &peer {
+    let local_packet = match &peer {
         Some(addr) => startup_with_client_addr(&startup.rewritten_bytes, addr),
-        None => startup.rewritten_bytes,
+        None => startup.rewritten_bytes.clone(),
     };
-    if packet.len() > MAX_STARTUP_LEN {
+    if local_packet.len() > MAX_STARTUP_LEN {
         return Err(KvistError::Proxy(format!(
             "startup packet too long for a branch: {}",
-            packet.len()
+            local_packet.len()
         )));
     }
 
@@ -671,43 +839,121 @@ where
         return Ok(());
     };
 
-    let mut backend = match open_backend(&branch_id, &runtime).await {
-        Ok(stream) => stream,
-        Err(err) => {
-            tracing::warn!(branch = %route.branch_slug, error = %err, "proxy failed to wake branch");
-            let msg = if runtime.require_branch_auth {
-                "Kvist database backend temporarily unavailable.".to_string()
-            } else {
-                format!("Kvist failed to wake branch: {err}")
-            };
-            turn_away(&mut client, "57P03", &msg).await;
-            return Err(err);
-        }
+    let connected = match runtime.routes.resolve_target(&branch_id) {
+        RouteTarget::Local => match open_backend(&branch_id, &runtime).await {
+            Ok(stream) => ConnectedBackend::Local(stream),
+            Err(err) => {
+                tracing::warn!(branch = %route.branch_slug, error = %err, "proxy failed to wake branch");
+                let msg = if runtime.require_branch_auth {
+                    "Kvist database backend temporarily unavailable.".to_string()
+                } else {
+                    format!("Kvist failed to wake branch: {err}")
+                };
+                turn_away(&mut client, "57P03", &msg).await;
+                return Err(err);
+            }
+        },
+        RouteTarget::RemotePrimary(_) => match open_remote_or_local(&branch_id, &runtime).await {
+            Ok(backend) => backend,
+            Err(err) => {
+                let sqlstate = err.sqlstate();
+                tracing::warn!(
+                    branch = %route.branch_slug,
+                    sqlstate,
+                    error = %err,
+                    "proxy failed to reach remote primary"
+                );
+                let msg = if runtime.require_branch_auth {
+                    "Kvist database primary temporarily unavailable.".to_string()
+                } else {
+                    format!("Kvist remote primary unavailable: {err}")
+                };
+                turn_away(&mut client, sqlstate, &msg).await;
+                return Err(KvistError::Proxy(err.to_string()));
+            }
+        },
     };
 
-    // Forward the rewritten v3 StartupMessage cleanly to upstream PostgreSQL.
-    backend
-        .write_all(&packet)
-        .await
-        .map_err(|e| KvistError::Proxy(format!("failed forwarding startup packet: {e}")))?;
-
-    // Passively sniff BackendKeyData ('K') so CancelRequest packets can be routed to this branch.
     let cancel_guard = Arc::new(CancelKeyGuard {
         runtime: Arc::clone(&runtime),
         key: std::sync::Mutex::new(None),
     });
     let cancel_guard_cb = Arc::clone(&cancel_guard);
     let runtime_cb = Arc::clone(&runtime);
-    let mut wrapped_client = KeySniffingStream::new(client, move |pid, secret_key| {
-        runtime_cb
-            .cancel_keys
-            .insert((pid, secret_key), branch_id.clone());
-        if let Ok(mut g) = cancel_guard_cb.key.lock() {
-            *g = Some((pid, secret_key));
-        }
-    });
 
-    relay(&mut wrapped_client, backend, &runtime.stopping).await;
+    match connected {
+        ConnectedBackend::Local(mut backend) => {
+            backend
+                .write_all(&local_packet)
+                .await
+                .map_err(|e| KvistError::Proxy(format!("failed forwarding startup packet: {e}")))?;
+
+            let mut wrapped_client = KeySniffingStream::new(client, move |pid, secret_key| {
+                runtime_cb.cancel_keys.insert(
+                    (pid, secret_key),
+                    CancelTarget::Local {
+                        branch_id: branch_id.clone(),
+                    },
+                );
+                if let Ok(mut g) = cancel_guard_cb.key.lock() {
+                    *g = Some((pid, secret_key));
+                }
+            });
+
+            relay(&mut wrapped_client, backend, &runtime.stopping).await;
+        }
+        ConnectedBackend::Remote {
+            mut stream,
+            target: remote_target,
+        } => {
+            // Replay the standard PG v3 StartupMessage (optionally re-injecting `kvist.branch`
+            // when configured for a multi-branch remote `kvistdb` primary).
+            let remote_packet = match remote_target.forward_branch.as_deref() {
+                Some(branch) => startup_with_branch_route(&startup.rewritten_bytes, branch)?,
+                None => startup.rewritten_bytes,
+            };
+            let send_startup = async {
+                stream.write_all(&remote_packet).await?;
+                stream.flush().await
+            };
+            tokio::select! {
+                biased;
+                () = runtime.force_close.cancelled() => return Ok(()),
+                res = tokio::time::timeout(runtime.remote_forward.connect_timeout, send_startup) => {
+                    res.map_err(|_| {
+                        KvistError::Proxy(
+                            "timed out forwarding startup packet to remote primary".into(),
+                        )
+                    })?
+                    .map_err(|e| {
+                        KvistError::Proxy(format!(
+                            "failed forwarding startup packet to remote primary: {e}"
+                        ))
+                    })?;
+                }
+            }
+
+            let mut wrapped_client = KeySniffingStream::new(client, move |pid, secret_key| {
+                runtime_cb.cancel_keys.insert(
+                    (pid, secret_key),
+                    CancelTarget::Remote {
+                        target: remote_target.clone(),
+                    },
+                );
+                if let Ok(mut g) = cancel_guard_cb.key.lock() {
+                    *g = Some((pid, secret_key));
+                }
+            });
+
+            relay_stream(
+                &mut wrapped_client,
+                stream,
+                &runtime.stopping,
+                Some(&runtime.force_close),
+            )
+            .await;
+        }
+    }
     Ok(())
 }
 
@@ -730,10 +976,28 @@ pub(crate) async fn relay<C: AsyncRead + AsyncWrite + Unpin>(
     backend: DuplexStream,
     stopping: &CancellationToken,
 ) {
+    relay_stream(client, backend, stopping, None).await;
+}
+
+async fn relay_stream<C, B>(
+    client: &mut C,
+    backend: B,
+    stopping: &CancellationToken,
+    force_close: Option<&CancellationToken>,
+) where
+    C: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
     let (mut from_client, mut to_client) = tokio::io::split(client);
     let (mut from_backend, mut to_backend) = tokio::io::split(backend);
     // The client did not take an answer for a while.
     let stalled = Notify::new();
+    let forced = || async {
+        match force_close {
+            Some(tok) => tok.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
 
     {
         let mut requests = std::pin::pin!(async {
@@ -761,6 +1025,7 @@ pub(crate) async fn relay<C: AsyncRead + AsyncWrite + Unpin>(
         });
         let mut answers = std::pin::pin!(async {
             let mut buf = vec![0; 8 * 1024];
+            let enforce_write_ceiling = force_close.is_some();
             loop {
                 let len = match from_backend.read(&mut buf).await {
                     Ok(0) | Err(_) => return true,
@@ -770,10 +1035,18 @@ pub(crate) async fn relay<C: AsyncRead + AsyncWrite + Unpin>(
                     to_client.write_all(&buf[..len]).await?;
                     to_client.flush().await
                 });
+                let write_started = Instant::now();
                 let sent = loop {
                     match tokio::time::timeout(STALLED, &mut sending).await {
                         Ok(sent) => break sent,
-                        Err(_) => stalled.notify_one(),
+                        Err(_) => {
+                            // On TCP/TLS remote backends `to_backend.write(&[])` does not probe
+                            // peer EOF, so cap a stalled non-reading client at `LAST_ANSWERS`.
+                            if enforce_write_ceiling && write_started.elapsed() >= LAST_ANSWERS {
+                                return false;
+                            }
+                            stalled.notify_one();
+                        }
                     }
                 };
                 if sent.is_err() {
@@ -782,13 +1055,21 @@ pub(crate) async fn relay<C: AsyncRead + AsyncWrite + Unpin>(
             }
         });
         let client_is_there = tokio::select! {
+            biased;
+            () = forced() => return,
             sent = &mut answers => sent,
             why = &mut requests => match why {
-                NoMoreRequests::ClientDone => answers.await,
+                NoMoreRequests::ClientDone => tokio::select! {
+                    biased;
+                    () = forced() => false,
+                    sent = answers => sent,
+                },
                 NoMoreRequests::ClientLost => false,
-                NoMoreRequests::BackendGone => {
-                    tokio::time::timeout(LAST_ANSWERS, answers).await.unwrap_or(false)
-                }
+                NoMoreRequests::BackendGone => tokio::select! {
+                    biased;
+                    () = forced() => false,
+                    res = tokio::time::timeout(LAST_ANSWERS, answers) => res.unwrap_or(false),
+                },
             },
         };
         if !client_is_there {
@@ -802,8 +1083,361 @@ pub(crate) async fn relay<C: AsyncRead + AsyncWrite + Unpin>(
         tokio::io::copy(&mut from_client, &mut tokio::io::sink()).await
     };
     tokio::select! {
+        biased;
+        () = forced() => {}
         _ = hang_up => {}
         () = time_up(LINGER, stopping, LINGER_AT_STOP) => {}
+    }
+}
+
+enum RemoteStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for RemoteStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            RemoteStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            RemoteStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for RemoteStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            RemoteStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            RemoteStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            RemoteStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            RemoteStream::Tls(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            RemoteStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            RemoteStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+enum ConnectedBackend {
+    Local(DuplexStream),
+    Remote {
+        stream: RemoteStream,
+        target: RemotePrimaryTarget,
+    },
+}
+
+enum RemoteConnectError {
+    /// Transient failure (unreachable/timeout/reset) during failover; maps to SQLSTATE `57P03`.
+    Transient(String),
+    /// Policy, address validation, or TLS failure; maps to SQLSTATE `08006`.
+    Permanent(String),
+}
+
+impl RemoteConnectError {
+    fn sqlstate(&self) -> &'static str {
+        match self {
+            Self::Transient(_) => "57P03",
+            Self::Permanent(_) => "08006",
+        }
+    }
+}
+
+impl std::fmt::Display for RemoteConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transient(msg) | Self::Permanent(msg) => f.write_str(msg),
+        }
+    }
+}
+
+fn is_self_loop(candidate: SocketAddr, local: Option<SocketAddr>) -> bool {
+    let Some(local) = local else {
+        return false;
+    };
+    if candidate.port() != local.port() {
+        return false;
+    }
+    let cand_ip = candidate.ip().to_canonical();
+    let local_ip = local.ip().to_canonical();
+    cand_ip == local_ip || (local_ip.is_unspecified() && cand_ip.is_loopback())
+}
+
+fn is_allowed_primary(host: &str, port: u16, allowed: &Option<Vec<String>>) -> bool {
+    let Some(list) = allowed else {
+        return true;
+    };
+    list.iter().any(|entry| {
+        validate_remote_pg_addr(entry)
+            .map(|(h, p)| h == host && p == port)
+            .unwrap_or(false)
+    })
+}
+
+fn remaining_until(
+    deadline: Instant,
+    context: &str,
+) -> std::result::Result<Duration, RemoteConnectError> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(RemoteConnectError::Transient(format!(
+            "{context} timed out"
+        )));
+    }
+    Ok(rem)
+}
+
+/// Establish a single TCP (+ optional PostgreSQL `SSLRequest` + verified TLS) connection to
+/// `target` within a single shared `deadline`, enforcing address validation, allowlist checks,
+/// link-local/unspecified/multicast/IPv4-mapped IPv6 filtering, and self-loop protection.
+async fn connect_remote_primary(
+    target: &RemotePrimaryTarget,
+    runtime: &SharedProxyRuntime,
+    deadline: Instant,
+) -> std::result::Result<RemoteStream, RemoteConnectError> {
+    let (host, port) = validate_remote_pg_addr(&target.pg_addr)
+        .map_err(|e| RemoteConnectError::Permanent(e.to_string()))?;
+    if !is_allowed_primary(&host, port, &runtime.remote_forward.allowed_primaries) {
+        return Err(RemoteConnectError::Permanent(format!(
+            "remote primary '{}' is not in allowed_primaries",
+            target.pg_addr
+        )));
+    }
+
+    let lookup_rem = remaining_until(
+        deadline,
+        &format!("DNS lookup for remote primary '{}'", target.pg_addr),
+    )?;
+    let resolved: Vec<SocketAddr> = tokio::select! {
+        biased;
+        () = runtime.force_close.cancelled() => {
+            return Err(RemoteConnectError::Transient("proxy shutting down".into()));
+        }
+        res = tokio::time::timeout(lookup_rem, tokio::net::lookup_host((host.as_str(), port))) => {
+            res.map_err(|_| {
+                RemoteConnectError::Transient(format!(
+                    "DNS lookup timed out for remote primary '{}'",
+                    target.pg_addr
+                ))
+            })?
+            .map_err(|e| {
+                RemoteConnectError::Transient(format!(
+                    "DNS lookup failed for remote primary '{}': {e}",
+                    target.pg_addr
+                ))
+            })?
+            .collect()
+        }
+    };
+
+    if resolved.is_empty() {
+        return Err(RemoteConnectError::Transient(format!(
+            "no addresses resolved for remote primary '{}'",
+            target.pg_addr
+        )));
+    }
+
+    let mut permitted = Vec::with_capacity(resolved.len());
+    for addr in resolved {
+        if validate_ip(addr.ip(), &target.pg_addr).is_err() {
+            continue;
+        }
+        if is_self_loop(addr, runtime.local_listen_addr) {
+            return Err(RemoteConnectError::Permanent(format!(
+                "refusing to forward remote primary '{}' to proxy's own listener {addr}",
+                target.pg_addr
+            )));
+        }
+        permitted.push(addr);
+    }
+    if permitted.is_empty() {
+        return Err(RemoteConnectError::Permanent(format!(
+            "all resolved addresses for '{}' are disallowed",
+            target.pg_addr
+        )));
+    }
+
+    let mut last_err = None;
+    let mut tcp_opt = None;
+    for addr in permitted {
+        let Ok(rem) = remaining_until(deadline, &format!("connect to {addr}")) else {
+            last_err = Some(format!("connect to {addr} timed out"));
+            break;
+        };
+        let connected = tokio::select! {
+            biased;
+            () = runtime.force_close.cancelled() => {
+                return Err(RemoteConnectError::Transient("proxy shutting down".into()));
+            }
+            res = tokio::time::timeout(rem, TcpStream::connect(addr)) => res,
+        };
+        match connected {
+            Ok(Ok(stream)) => {
+                tcp_opt = Some(stream);
+                break;
+            }
+            Ok(Err(e)) => last_err = Some(format!("connect to {addr} failed: {e}")),
+            Err(_) => {
+                last_err = Some(format!("connect to {addr} timed out"));
+                break;
+            }
+        }
+    }
+    let mut tcp = tcp_opt.ok_or_else(|| {
+        RemoteConnectError::Transient(
+            last_err.unwrap_or_else(|| format!("unable to reach '{}'", target.pg_addr)),
+        )
+    })?;
+
+    let _ = tcp.set_nodelay(true);
+    if let Err(err) = detect_dead_peer(&tcp) {
+        tracing::debug!(error = %err, "failed to enable TCP keepalive on upstream primary socket");
+    }
+
+    if !target.use_tls {
+        return Ok(RemoteStream::Plain(tcp));
+    }
+
+    let tls_cfg = runtime
+        .remote_forward
+        .upstream_tls
+        .as_ref()
+        .ok_or_else(|| {
+            RemoteConnectError::Permanent(
+                "remote primary requested TLS, but ProxyServer has no upstream_tls ClientConfig"
+                    .into(),
+            )
+        })?;
+
+    let sni_name = target.tls_server_name.as_deref().unwrap_or(&host);
+    let server_name = ServerName::try_from(sni_name.to_string()).map_err(|_| {
+        RemoteConnectError::Permanent(format!("invalid upstream TLS server name '{sni_name}'"))
+    })?;
+
+    let tls_rem = remaining_until(
+        deadline,
+        &format!("upstream TLS handshake for '{}'", target.pg_addr),
+    )?;
+    let tls_fut = async {
+        tcp.write_all(&PG_SSL_REQUEST).await.map_err(|e| {
+            RemoteConnectError::Transient(format!("failed sending upstream SSLRequest: {e}"))
+        })?;
+        let mut resp = [0u8; 1];
+        tcp.read_exact(&mut resp).await.map_err(|e| {
+            RemoteConnectError::Transient(format!("failed reading upstream SSLRequest reply: {e}"))
+        })?;
+        if resp[0] != b'S' {
+            return Err(RemoteConnectError::Permanent(format!(
+                "remote primary '{}' declined TLS (replied {:?})",
+                target.pg_addr, resp[0] as char
+            )));
+        }
+        let connector = TlsConnector::from(Arc::clone(tls_cfg));
+        let tls = connector.connect(server_name, tcp).await.map_err(|e| {
+            RemoteConnectError::Permanent(format!("upstream TLS handshake failed: {e}"))
+        })?;
+        Ok(RemoteStream::Tls(Box::new(tls)))
+    };
+
+    tokio::select! {
+        biased;
+        () = runtime.force_close.cancelled() => {
+            Err(RemoteConnectError::Transient("proxy shutting down".into()))
+        }
+        res = tokio::time::timeout(tls_rem, tls_fut) => {
+            res.map_err(|_| {
+                RemoteConnectError::Transient(format!(
+                    "upstream TLS handshake timed out for '{}'",
+                    target.pg_addr
+                ))
+            })?
+        }
+    }
+}
+
+/// Connect to a remote primary with bounded retry during brief failover transitions.
+/// Re-evaluates `routes.resolve_target(branch_id)` on each retry so promotion to a new peer
+/// (or back to local) takes effect immediately.
+async fn open_remote_or_local(
+    branch_id: &str,
+    runtime: &SharedProxyRuntime,
+) -> std::result::Result<ConnectedBackend, RemoteConnectError> {
+    let started = Instant::now();
+    let retry_window = runtime.remote_forward.retry_window;
+    let retry_deadline = started + retry_window;
+    let mut backoff = runtime
+        .remote_forward
+        .retry_initial_backoff
+        .max(Duration::from_millis(10));
+    let mut attempt = 0u32;
+
+    loop {
+        if runtime.stopping.is_cancelled() || runtime.force_close.is_cancelled() {
+            return Err(RemoteConnectError::Transient("proxy shutting down".into()));
+        }
+        match runtime.routes.resolve_target(branch_id) {
+            RouteTarget::Local => {
+                let local = open_backend(branch_id, runtime)
+                    .await
+                    .map_err(|e| RemoteConnectError::Transient(e.to_string()))?;
+                return Ok(ConnectedBackend::Local(local));
+            }
+            RouteTarget::RemotePrimary(target) => {
+                let now = Instant::now();
+                let attempt_deadline = if retry_window.is_zero() {
+                    now + runtime.remote_forward.connect_timeout
+                } else if attempt == 0 {
+                    (now + runtime.remote_forward.connect_timeout).min(retry_deadline)
+                } else {
+                    if now >= retry_deadline {
+                        return Err(RemoteConnectError::Transient(format!(
+                            "remote primary '{}' unreachable within retry window",
+                            target.pg_addr
+                        )));
+                    }
+                    (now + runtime.remote_forward.connect_timeout).min(retry_deadline)
+                };
+                attempt += 1;
+
+                match connect_remote_primary(&target, runtime, attempt_deadline).await {
+                    Ok(stream) => return Ok(ConnectedBackend::Remote { stream, target }),
+                    Err(err @ RemoteConnectError::Permanent(_)) => return Err(err),
+                    Err(err @ RemoteConnectError::Transient(_)) => {
+                        let now = Instant::now();
+                        if runtime.stopping.is_cancelled()
+                            || runtime.force_close.is_cancelled()
+                            || now >= retry_deadline
+                        {
+                            return Err(err);
+                        }
+                        let sleep_for = backoff.min(retry_deadline.saturating_duration_since(now));
+                        tokio::select! {
+                            biased;
+                            () = runtime.force_close.cancelled() => return Err(err),
+                            () = runtime.stopping.cancelled() => return Err(err),
+                            () = tokio::time::sleep(sleep_for) => {}
+                        }
+                        backoff = (backoff * 2).min(MAX_REMOTE_RETRY_BACKOFF);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -986,7 +1620,13 @@ async fn run_idle_reaper(
             _ = ticker.tick() => {
                 let now = Utc::now();
                 for (route, active) in routes.idle_candidates() {
-                    if !route.auto_scale_to_zero || active > 0 {
+                    if !route.auto_scale_to_zero
+                        || active > 0
+                        || matches!(
+                            routes.resolve_target(&route.branch_id),
+                            RouteTarget::RemotePrimary(_)
+                        )
+                    {
                         continue;
                     }
                     let Ok(idle) = (now - route.last_active_at).to_std() else {

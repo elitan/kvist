@@ -3,19 +3,24 @@
 use std::error::Error;
 use std::ffi::OsStr;
 use std::io::BufReader;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kvist_db::KvistDb;
-use kvist_db::admin::{AdminServer, BranchPasswords, prepare_data_dir};
+use kvist_db::admin::{AdminServer, BranchPasswords, HaHttpServer, prepare_data_dir};
 use kvist_db::cli::mcp::McpServer;
-use kvist_db::cli::{Command, ServeOptions, USAGE, parse_args, run_branch, run_import, run_verify};
+use kvist_db::cli::{
+    Command, HaServeOptions, ServeOptions, USAGE, parse_args, run_branch, run_import, run_verify,
+};
 use kvist_db::handoff::{
     DataDirLock, Inherited, Socket, StopSignals, Upgrades, check_store, share,
 };
-use kvist_store::{HistoryPolicy, StoreConfig, TieredRetention};
+use kvist_db::{HaCoordinator, HaCoordinatorConfig, HaRole, KvistDb, NodeEndpoint};
+use kvist_store::{HistoryPolicy, KvistStore, StoreConfig, TieredRetention};
 use kvist_wire::{
-    AuthMode, DEFAULT_MAX_CONNECTIONS, PgWireServer, load_tls_acceptor, server_runtime,
+    AuthMode, DEFAULT_MAX_CONNECTIONS, PgWireServer, StoreResolver, load_tls_acceptor,
+    server_runtime,
 };
 use tokio::sync::watch;
 
@@ -147,6 +152,26 @@ async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<d
         max_branch_bytes: opts.max_branch_bytes,
         ..StoreConfig::default()
     };
+
+    if let Some(ha_opts) = opts.ha {
+        return serve_ha(
+            data_dir,
+            socket,
+            bound,
+            config,
+            tls,
+            opts.no_password,
+            opts.retention,
+            opts.drain_timeout,
+            opts.http_listen,
+            opts.admin_token,
+            *ha_opts,
+            upgrades,
+            lock,
+        )
+        .await;
+    }
+
     let db = KvistDb::open_with_config(&data_dir, config)?;
     let mut server = PgWireServer::new(db.store().clone());
     if let Some(tls) = tls {
@@ -170,6 +195,19 @@ async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<d
                 data_dir.display()
             )
         })?;
+    let (http_stop_tx, http_task) = match opts.http_listen {
+        Some(addr) => {
+            let http = HaHttpServer::bind(addr, None, opts.admin_token)
+                .await
+                .map_err(|e| format!("cannot listen on HTTP {addr}: {e}"))?;
+            let http_bound = http.local_addr()?;
+            println!("HTTP health endpoint listening on http://{http_bound}/healthz");
+            let (tx, rx) = watch::channel(false);
+            let task = tokio::spawn(http.serve(rx));
+            (Some(tx), Some(task))
+        }
+        None => (None, None),
+    };
     let mut signals = StopSignals::new()?;
     let admin_task = tokio::spawn(admin.serve());
     let listener = socket.listen().map_err(cannot_listen)?;
@@ -233,10 +271,206 @@ async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<d
     };
     let (served, ()) = tokio::join!(server.serve_listener(listener, &mut shutdown), stop);
     served?;
+    if let Some(tx) = http_stop_tx {
+        let _ = tx.send(true);
+    }
+    if let Some(task) = http_task {
+        let _ = task.await;
+    }
     checkpoint().await;
     // Dropping the task removes the socket file.
     admin_task.abort();
     let _ = admin_task.await;
+    lock.keep_until_exit();
+    Ok(())
+}
+
+struct HaStoreResolver {
+    coord: Arc<HaCoordinator>,
+    default_branch: String,
+}
+
+impl StoreResolver for HaStoreResolver {
+    fn resolve(
+        &self,
+        _database: &str,
+        _user: &str,
+        route_token: Option<&str>,
+    ) -> Result<(KvistStore, String), String> {
+        let store = self.coord.store().ok_or_else(|| {
+            let st = self.coord.status();
+            format!(
+                "HA node '{}' is currently {:?} and has no active store",
+                st.node_id, st.role
+            )
+        })?;
+        let branch = route_token
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.default_branch)
+            .to_string();
+        store
+            .branch_head(&branch)
+            .map_err(|e| format!("branch \"{branch}\" not found: {e}"))?;
+        Ok((store, branch))
+    }
+}
+
+fn concrete_advertise_addr(addr: SocketAddr) -> String {
+    if !addr.ip().is_unspecified() {
+        return addr.to_string();
+    }
+    let ip: IpAddr = match addr.ip() {
+        IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+    };
+    SocketAddr::new(ip, addr.port()).to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_ha(
+    data_dir: std::path::PathBuf,
+    socket: Socket,
+    bound: SocketAddr,
+    store_config: StoreConfig,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    no_password: bool,
+    retention: Option<Duration>,
+    drain_timeout: Duration,
+    http_listen: Option<SocketAddr>,
+    admin_token: Option<String>,
+    ha_opts: HaServeOptions,
+    upgrades: Upgrades,
+    mut lock: DataDirLock,
+) -> Result<(), Box<dyn Error>> {
+    let opened = ha_opts.open_stores()?;
+    let (config_store, object_store, wal_prefix) =
+        (opened.config_store, opened.object_store, opened.wal_prefix);
+    let pg_advertise = ha_opts
+        .advertise_pg
+        .clone()
+        .unwrap_or_else(|| concrete_advertise_addr(bound));
+    let repl_advertise = ha_opts
+        .advertise_repl
+        .clone()
+        .unwrap_or_else(|| concrete_advertise_addr(ha_opts.repl_listen));
+
+    let node = NodeEndpoint {
+        node_id: ha_opts.node_id.clone(),
+        pg_addr: pg_advertise,
+        repl_addr: repl_advertise,
+    };
+    let mut ha_cfg =
+        HaCoordinatorConfig::new(ha_opts.cluster_id.clone(), node, &data_dir, ha_opts.role);
+    ha_cfg.repl_bind_addr = Some(ha_opts.repl_listen.to_string());
+    ha_cfg.replication_secret = ha_opts.repl_secret.clone();
+    ha_cfg.sync_mode = ha_opts.sync_mode;
+    ha_cfg.sync_standbys = ha_opts.sync_standbys.clone();
+    ha_cfg.wal_fallback_prefix = wal_prefix;
+    ha_cfg.store_config = store_config;
+
+    let coord = Arc::new(HaCoordinator::start(ha_cfg, config_store, Some(object_store)).await?);
+    let (session_epoch_tx, session_epoch_rx) = watch::channel(0u64);
+    let epoch_coord = Arc::clone(&coord);
+    let epoch_task = tokio::spawn(async move {
+        let mut rx = epoch_coord.subscribe_status();
+        let mut last_role = rx.borrow().role;
+        while rx.changed().await.is_ok() {
+            let role = rx.borrow().role;
+            // Evict active PG sessions whenever the node steps down, is fenced, or stops so
+            // no idle connection pins a stale `KvistStore` / `DirLock` during KREP rejoin.
+            let should_evict = matches!(role, HaRole::Fenced | HaRole::Stopped)
+                || (last_role == HaRole::Primary && role != HaRole::Primary);
+            last_role = role;
+            if should_evict {
+                session_epoch_tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+            }
+        }
+    });
+
+    let resolver = Arc::new(HaStoreResolver {
+        coord: Arc::clone(&coord),
+        default_branch: "main".to_string(),
+    });
+    let mut server = PgWireServer::with_resolver(resolver).with_session_epoch(session_epoch_rx);
+    if let Some(tls) = tls {
+        server = server.with_tls(tls);
+    }
+    if !no_password {
+        let secret = BranchPasswords::load_or_create_secret(&data_dir)?;
+        let auth_coord = Arc::clone(&coord);
+        server = server.with_auth(AuthMode::PerBranch(Arc::new(move |branch| {
+            let store = auth_coord.store()?;
+            BranchPasswords::derive_for_store(&secret, &store, branch)
+        })));
+    }
+
+    let (http_stop_tx, http_task) = match http_listen {
+        Some(addr) => {
+            let http = HaHttpServer::bind(addr, Some(Arc::clone(&coord)), admin_token)
+                .await
+                .map_err(|e| format!("cannot listen on HTTP {addr}: {e}"))?;
+            let http_bound = http.local_addr()?;
+            println!("HTTP health & HA endpoint listening on http://{http_bound}/ha/status");
+            let (tx, rx) = watch::channel(false);
+            let task = tokio::spawn(http.serve(rx));
+            (Some(tx), Some(task))
+        }
+        None => (None, None),
+    };
+
+    let mut signals = StopSignals::new()?;
+    let listener = socket
+        .listen()
+        .map_err(|e| format!("cannot listen on {bound}: {e}"))?;
+    let sockets = vec![("pg", share(&listener)?)];
+
+    let st = coord.status();
+    println!(
+        "Kvist HA node '{}' (cluster '{}', role: {:?}, term: {}) listening on {bound} (data: {})",
+        st.node_id,
+        st.cluster_id,
+        st.role,
+        st.term,
+        data_dir.display()
+    );
+    match retention {
+        Some(d) => println!(
+            "Keeping {} hours of history (--retention-hours)",
+            d.as_secs() / 3600
+        ),
+        None => println!("Keeping all history; the data directory will keep growing"),
+    }
+    if no_password && !bound.ip().is_loopback() {
+        eprintln!("Warning: --no-password lets anyone on the network open every branch");
+    }
+
+    let drain = server.drain();
+    let (_never, mut shutdown) = watch::channel(false);
+    let checkpoint = || async {
+        if let Some(store) = coord.store() {
+            let _ = tokio::task::spawn_blocking(move || store.checkpoint()).await;
+        }
+    };
+    let stop = async {
+        let failed = |message| eprintln!("kvistdb: {message}");
+        let replaced = (upgrades.stop_requested(&mut signals, sockets, checkpoint, failed)).await;
+        println!("\nShutting down Kvist HA node...");
+        signals.exit_on_next(replaced);
+        lock.mark_draining();
+        drain.finish(drain_timeout).await;
+    };
+    let (served, ()) = tokio::join!(server.serve_listener(listener, &mut shutdown), stop);
+    served?;
+    epoch_task.abort();
+    let _ = epoch_task.await;
+    drop(server);
+    if let Some(tx) = http_stop_tx {
+        let _ = tx.send(true);
+    }
+    if let Some(task) = http_task {
+        let _ = task.await;
+    }
+    let _ = coord.stop().await;
     lock.keep_until_exit();
     Ok(())
 }

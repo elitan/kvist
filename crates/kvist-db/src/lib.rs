@@ -8,6 +8,7 @@ pub mod cli;
 pub mod client;
 pub mod embed;
 pub mod ha_coordinator;
+pub mod ha_http;
 pub mod ha_lease;
 pub mod ha_wal_fallback;
 pub mod handoff;
@@ -31,6 +32,7 @@ pub use client::{
 };
 pub use embed::KvistDb;
 pub use ha_coordinator::{HaCoordinator, HaCoordinatorConfig, HaInitialRole, HaRole, HaStatus};
+pub use ha_http::HaHttpServer;
 pub use ha_lease::{
     BootstrapParams, CasOutcome, ClusterState, ConfigStore, FallbackTransitionOutcome, HaSyncMode,
     LeaseRenewalOutcome, LocalLeaseGuard, NodeEndpoint, PromotionOutcome, PromotionParams,
@@ -50,9 +52,9 @@ pub use kvist_sql::{
     TierMemoryBudget, Value,
 };
 pub use kvist_store::{
-    BranchInfo, CommitId, DiffEntry, HistoryPolicy, PAGE_SIZE, RetentionTier, SnapshotInfo,
-    StoreConfig, StoreError, StoreRole, StoreStats, SuperblockRole, TieredRetention, WalFrame,
-    share_part_of_memory,
+    BranchInfo, CommitId, DiffEntry, HistoryPolicy, KvistStore, PAGE_SIZE, RetentionTier,
+    SnapshotInfo, StoreConfig, StoreError, StoreRole, StoreStats, SuperblockRole, TieredRetention,
+    WalFrame, share_part_of_memory,
 };
 pub use kvist_wire::telemetry::{CancelOutcome, MAX_LOG_ENTRIES, MAX_STATEMENTS};
 pub use kvist_wire::{

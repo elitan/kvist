@@ -1,8 +1,10 @@
 //! Command line of `kvistdb`.
 
 use std::ffi::OsString;
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::Target;
@@ -11,6 +13,9 @@ use super::exec::{ChildCommand, ExecOptions};
 use super::import::{ImportOptions, ImportTarget};
 use super::sync::SyncOptions;
 use crate::MAX_SAMPLES;
+use crate::ha_coordinator::HaInitialRole;
+use crate::ha_lease::{ConfigStore, HaSyncMode, S3CasConfigStore};
+use crate::tiering::{LocalObjectStore, ObjectStore, S3Config, S3HttpObjectStore};
 
 pub const USAGE: &str = "\
 Kvist: a Postgres-compatible database that branches instantly
@@ -19,6 +24,11 @@ Start the server:
   kvistdb [--data-dir <DIR>] [--listen <HOST:PORT>] [--no-password]
           [--tls-cert <PEM> --tls-key <PEM>] [--retention-hours <N|forever>]
           [--drain-timeout-secs <N>] [--max-branch-bytes <BYTES>]
+          [--http-listen <HOST:PORT>]
+          [--ha-node-id <ID> --ha-cluster-id <ID> --ha-config-store <URI>]
+          [--ha-role <auto|primary|standby>] [--ha-repl-listen <HOST:PORT>]
+          [--ha-advertise-pg <HOST:PORT>] [--ha-advertise-repl <HOST:PORT>]
+          [--ha-sync-mode <s3-wal-fallback|strict|async>] [--ha-sync-standbys <IDS>]
 
 Manage branches of the running server:
   kvistdb branch create <NAME> [--from <BRANCH>] [--at <TIME>] [--ttl <DURATION>]
@@ -68,6 +78,28 @@ Options:
   --max-branch-bytes <BYTES>
                      Maximum CoW delta bytes per branch, or set KVIST_MAX_BRANCH_BYTES
                      (0 or unset: unlimited)
+  --http-listen <ADDR>
+                     Optional HTTP health and HA admin address (/healthz, /readyz,
+                     /ha/status), or set KVIST_HTTP_LISTEN
+  --ha-node-id <ID>  Enable PacificA HA mode with this node ID (or KVIST_HA_NODE_ID)
+  --ha-cluster-id <ID>
+                     HA cluster identifier (or KVIST_HA_CLUSTER_ID)
+  --ha-config-store <URI>
+                     HA ConfigStore & WAL fallback URI: file://<DIR>, s3://<BUCKET>[/<PREFIX>],
+                     or https://<HOST>/<BUCKET>[/<PREFIX>] (or KVIST_HA_CONFIG_STORE)
+  --ha-role <auto|primary|standby>
+                     Initial HA startup role (or KVIST_HA_ROLE). Default: auto
+  --ha-repl-listen <ADDR>
+                     TCP address for HA replication (or KVIST_HA_REPL_LISTEN).
+                     Default: 127.0.0.1:5433
+  --ha-advertise-pg <HOST:PORT>
+                     PostgreSQL address advertised to HA peers (or KVIST_HA_ADVERTISE_PG)
+  --ha-advertise-repl <HOST:PORT>
+                     Replication address advertised to HA peers (or KVIST_HA_ADVERTISE_REPL)
+  --ha-sync-mode <s3-wal-fallback|strict|async>
+                     HA commit durability mode (or KVIST_HA_SYNC_MODE). Default: s3-wal-fallback
+  --ha-sync-standbys <IDS>
+                     Comma-separated standby node IDs for sync quorum (or KVIST_HA_SYNC_STANDBYS)
   --from <BRANCH>    Branch to copy. Default: main
   --base <BRANCH>    Branch to compare with. Default: main
   --samples <N>      Changed rows to show of each table, up to 100. Default: 3
@@ -103,8 +135,216 @@ pub const DRAIN_TIMEOUT_VAR: &str = "KVIST_DRAIN_TIMEOUT_SECS";
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default per-branch CoW delta byte cap (`0` or unset means unlimited).
 pub const MAX_BRANCH_BYTES_VAR: &str = "KVIST_MAX_BRANCH_BYTES";
+/// Optional HTTP health & HA admin listener address.
+pub const HTTP_LISTEN_VAR: &str = "KVIST_HTTP_LISTEN";
+/// Bearer token guarding mutating HA admin endpoints (`POST /ha/step-down`, `POST /ha/promote`).
+pub const ADMIN_TOKEN_VAR: &str = "KVIST_ADMIN_TOKEN";
+pub const HA_NODE_ID_VAR: &str = "KVIST_HA_NODE_ID";
+pub const HA_CLUSTER_ID_VAR: &str = "KVIST_HA_CLUSTER_ID";
+pub const HA_CONFIG_STORE_VAR: &str = "KVIST_HA_CONFIG_STORE";
+pub const HA_ROLE_VAR: &str = "KVIST_HA_ROLE";
+pub const HA_REPL_LISTEN_VAR: &str = "KVIST_HA_REPL_LISTEN";
+pub const HA_ADVERTISE_PG_VAR: &str = "KVIST_HA_ADVERTISE_PG";
+pub const HA_ADVERTISE_REPL_VAR: &str = "KVIST_HA_ADVERTISE_REPL";
+pub const HA_SYNC_MODE_VAR: &str = "KVIST_HA_SYNC_MODE";
+pub const HA_SYNC_STANDBYS_VAR: &str = "KVIST_HA_SYNC_STANDBYS";
+pub const HA_REPL_SECRET_VAR: &str = "KVIST_HA_REPL_SECRET";
 
-#[derive(Debug)]
+/// Opt-in PacificA HA coordinator configuration parsed from `kvistdb` CLI flags / env vars.
+#[derive(Clone)]
+pub struct HaServeOptions {
+    pub node_id: String,
+    pub cluster_id: String,
+    pub config_store: String,
+    pub role: HaInitialRole,
+    pub repl_listen: SocketAddr,
+    pub advertise_pg: Option<String>,
+    pub advertise_repl: Option<String>,
+    pub sync_mode: HaSyncMode,
+    pub sync_standbys: Vec<String>,
+    pub repl_secret: String,
+    pub s3_endpoint: Option<String>,
+    pub s3_region: String,
+    pub s3_access_key_id: Option<String>,
+    pub s3_secret_access_key: Option<String>,
+}
+
+impl std::fmt::Debug for HaServeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HaServeOptions")
+            .field("node_id", &self.node_id)
+            .field("cluster_id", &self.cluster_id)
+            .field("config_store", &self.config_store)
+            .field("role", &self.role)
+            .field("repl_listen", &self.repl_listen)
+            .field("advertise_pg", &self.advertise_pg)
+            .field("advertise_repl", &self.advertise_repl)
+            .field("sync_mode", &self.sync_mode)
+            .field("sync_standbys", &self.sync_standbys)
+            .field("has_repl_secret", &!self.repl_secret.is_empty())
+            .field("s3_endpoint", &self.s3_endpoint)
+            .field("s3_region", &self.s3_region)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Concrete stores opened from [`HaServeOptions::open_stores`].
+pub struct OpenedHaStores {
+    pub config_store: Arc<dyn ConfigStore>,
+    pub object_store: Arc<dyn ObjectStore>,
+    pub wal_prefix: String,
+}
+
+impl HaServeOptions {
+    /// Open the [`ConfigStore`] (`S3CasConfigStore`) and [`ObjectStore`] backing this HA node.
+    pub fn open_stores(&self) -> io::Result<OpenedHaStores> {
+        if let Some(dir) = self.config_store.strip_prefix("file://") {
+            let dir = dir.trim();
+            if dir.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "file:// HA config store URI needs a directory path",
+                ));
+            }
+            let obj: Arc<dyn ObjectStore> =
+                Arc::new(LocalObjectStore::new(dir).map_err(|e| io::Error::other(e.to_string()))?);
+            let prefix = self.cluster_id.clone();
+            let cfg: Arc<dyn ConfigStore> =
+                Arc::new(S3CasConfigStore::new(Arc::clone(&obj), &prefix));
+            return Ok(OpenedHaStores {
+                config_store: cfg,
+                object_store: obj,
+                wal_prefix: prefix,
+            });
+        }
+
+        let (endpoint_host, use_tls, bucket, prefix) =
+            if let Some(rest) = self.config_store.strip_prefix("s3://") {
+                let (bucket, prefix) = split_bucket_and_prefix(rest, &self.cluster_id)?;
+                let (ep, tls) = match self.s3_endpoint.as_deref() {
+                    Some(raw) => parse_endpoint_host(raw)?,
+                    None => (format!("s3.{}.amazonaws.com:443", self.s3_region), true),
+                };
+                (ep, tls, bucket, prefix)
+            } else if let Some(rest) = self
+                .config_store
+                .strip_prefix("https://")
+                .or_else(|| self.config_store.strip_prefix("http://"))
+            {
+                let use_tls = self.config_store.starts_with("https://");
+                let (host, path) = rest.split_once('/').ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "http(s):// HA config store URI must be http(s)://<host>/<bucket>[/<prefix>]",
+                )
+            })?;
+                let host = host.trim();
+                if host.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "missing host in HA config store URI",
+                    ));
+                }
+                let (bucket, prefix) = split_bucket_and_prefix(path, &self.cluster_id)?;
+                (host.to_string(), use_tls, bucket, prefix)
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unsupported --ha-config-store URI (use file://, s3://, http://, or https://)",
+                ));
+            };
+
+        let access_key = self
+            .s3_access_key_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "S3 HA config store requires KVIST_S3_ACCESS_KEY_ID (or S3_ACCESS_KEY_ID / AWS_ACCESS_KEY_ID)",
+                )
+            })?;
+        let secret_key = self
+            .s3_secret_access_key
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "S3 HA config store requires KVIST_S3_SECRET_ACCESS_KEY (or S3_SECRET_ACCESS_KEY / AWS_SECRET_ACCESS_KEY)",
+                )
+            })?;
+
+        let s3_cfg = S3Config::new(
+            endpoint_host,
+            bucket,
+            self.s3_region.clone(),
+            access_key,
+            secret_key,
+        )
+        .with_tls(use_tls);
+        let obj: Arc<dyn ObjectStore> = Arc::new(S3HttpObjectStore::new(s3_cfg));
+        let cfg: Arc<dyn ConfigStore> = Arc::new(S3CasConfigStore::new(Arc::clone(&obj), &prefix));
+        Ok(OpenedHaStores {
+            config_store: cfg,
+            object_store: obj,
+            wal_prefix: prefix,
+        })
+    }
+}
+
+fn split_bucket_and_prefix(rest: &str, default_prefix: &str) -> io::Result<(String, String)> {
+    let trimmed = rest.trim_matches('/');
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HA config store URI is missing a bucket name",
+        ));
+    }
+    let (bucket, prefix) = match trimmed.split_once('/') {
+        Some((b, p)) if !p.trim_matches('/').is_empty() => {
+            (b.to_string(), p.trim_matches('/').to_string())
+        }
+        Some((b, _)) => (b.to_string(), default_prefix.to_string()),
+        None => (trimmed.to_string(), default_prefix.to_string()),
+    };
+    if bucket.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HA config store URI is missing a bucket name",
+        ));
+    }
+    Ok((bucket, prefix))
+}
+
+fn parse_endpoint_host(raw: &str) -> io::Result<(String, bool)> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if let Some(host) = trimmed.strip_prefix("https://") {
+        if host.is_empty() || host.contains('/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid S3 endpoint URL",
+            ));
+        }
+        Ok((host.to_string(), true))
+    } else if let Some(host) = trimmed.strip_prefix("http://") {
+        if host.is_empty() || host.contains('/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid S3 endpoint URL",
+            ));
+        }
+        Ok((host.to_string(), false))
+    } else if !trimmed.is_empty() && !trimmed.contains('/') {
+        Ok((trimmed.to_string(), true))
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid S3 endpoint host",
+        ))
+    }
+}
+
 pub struct ServeOptions {
     pub data_dir: PathBuf,
     pub listen: SocketAddr,
@@ -116,6 +356,29 @@ pub struct ServeOptions {
     pub drain_timeout: Duration,
     /// `None` allows unlimited CoW delta bytes per branch.
     pub max_branch_bytes: Option<u64>,
+    /// Optional HTTP health & HA admin listener.
+    pub http_listen: Option<SocketAddr>,
+    /// Optional Bearer token guarding mutating HA admin HTTP actions.
+    pub admin_token: Option<String>,
+    /// Opt-in PacificA HA configuration (`None` = standalone mode).
+    pub ha: Option<Box<HaServeOptions>>,
+}
+
+impl std::fmt::Debug for ServeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServeOptions")
+            .field("data_dir", &self.data_dir)
+            .field("listen", &self.listen)
+            .field("no_password", &self.no_password)
+            .field("tls", &self.tls)
+            .field("retention", &self.retention)
+            .field("drain_timeout", &self.drain_timeout)
+            .field("max_branch_bytes", &self.max_branch_bytes)
+            .field("http_listen", &self.http_listen)
+            .field("has_admin_token", &self.admin_token.is_some())
+            .field("ha", &self.ha)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -222,6 +485,37 @@ pub fn parse_max_branch_bytes(value: &str) -> Option<Option<u64>> {
     Some((bytes > 0).then_some(bytes))
 }
 
+fn parse_ha_role(value: &str) -> Result<HaInitialRole, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(HaInitialRole::Auto),
+        "primary" => Ok(HaInitialRole::Primary),
+        "standby" => Ok(HaInitialRole::Standby),
+        _ => Err(format!(
+            "invalid HA role '{value}' (expected auto, primary, or standby)"
+        )),
+    }
+}
+
+fn parse_ha_sync_mode(value: &str) -> Result<HaSyncMode, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "s3-wal-fallback" | "s3_wal_fallback" => Ok(HaSyncMode::S3WalFallback),
+        "strict" => Ok(HaSyncMode::Strict),
+        "async" => Ok(HaSyncMode::Async),
+        _ => Err(format!(
+            "invalid HA sync mode '{value}' (expected s3-wal-fallback, strict, or async)"
+        )),
+    }
+}
+
+fn parse_ha_standbys(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 fn default_data_dir(home: Option<OsString>) -> PathBuf {
     let local = PathBuf::from("kvistdb-data");
     match home {
@@ -245,6 +539,16 @@ pub fn parse_args(
     let mut retention = None;
     let mut drain_timeout = None;
     let mut max_branch_bytes = None;
+    let mut http_listen = None;
+    let mut ha_node_id = None;
+    let mut ha_cluster_id = None;
+    let mut ha_config_store = None;
+    let mut ha_role = None;
+    let mut ha_repl_listen = None;
+    let mut ha_advertise_pg = None;
+    let mut ha_advertise_repl = None;
+    let mut ha_sync_mode = None;
+    let mut ha_sync_standbys = None;
     let mut from = None;
     let mut at = None;
     let mut ttl = None;
@@ -311,6 +615,64 @@ pub fn parse_args(
                 max_branch_bytes =
                     Some(limit.ok_or_else(|| format!("{arg} needs a whole number of bytes"))?);
             }
+            "--http-listen" => {
+                let v = value_str()?;
+                http_listen = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid --http-listen address: {v}"))?,
+                );
+            }
+            "--ha-node-id" => {
+                let v = value_str()?;
+                if v.trim().is_empty() {
+                    return Err("--ha-node-id must not be empty".into());
+                }
+                ha_node_id = Some(v);
+            }
+            "--ha-cluster-id" => {
+                let v = value_str()?;
+                if v.trim().is_empty() {
+                    return Err("--ha-cluster-id must not be empty".into());
+                }
+                ha_cluster_id = Some(v);
+            }
+            "--ha-config-store" => {
+                let v = value_str()?;
+                if v.trim().is_empty() {
+                    return Err("--ha-config-store must not be empty".into());
+                }
+                ha_config_store = Some(v);
+            }
+            "--ha-role" => {
+                ha_role = Some(parse_ha_role(&value_str()?)?);
+            }
+            "--ha-repl-listen" => {
+                let v = value_str()?;
+                ha_repl_listen = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid --ha-repl-listen address: {v}"))?,
+                );
+            }
+            "--ha-advertise-pg" => {
+                let v = value_str()?;
+                if v.trim().is_empty() {
+                    return Err("--ha-advertise-pg must not be empty".into());
+                }
+                ha_advertise_pg = Some(v);
+            }
+            "--ha-advertise-repl" => {
+                let v = value_str()?;
+                if v.trim().is_empty() {
+                    return Err("--ha-advertise-repl must not be empty".into());
+                }
+                ha_advertise_repl = Some(v);
+            }
+            "--ha-sync-mode" => {
+                ha_sync_mode = Some(parse_ha_sync_mode(&value_str()?)?);
+            }
+            "--ha-sync-standbys" => {
+                ha_sync_standbys = Some(parse_ha_standbys(&value_str()?));
+            }
             "--from" => from = Some(value_str()?),
             "--at" => at = Some(value_str()?),
             "--ttl" => ttl = Some(parse_ttl(&value_str()?)?),
@@ -367,6 +729,16 @@ pub fn parse_args(
             "--retention-hours",
             "--drain-timeout-secs",
             "--max-branch-bytes",
+            "--http-listen",
+            "--ha-node-id",
+            "--ha-cluster-id",
+            "--ha-config-store",
+            "--ha-role",
+            "--ha-repl-listen",
+            "--ha-advertise-pg",
+            "--ha-advertise-repl",
+            "--ha-sync-mode",
+            "--ha-sync-standbys",
         ],
         ["mcp"] => &["--url", "--api-key", "--project"],
         ["verify"] => &["--json"],
@@ -532,6 +904,151 @@ pub fn parse_args(
             (None, None) => None,
             _ => return Err("--tls-cert and --tls-key must be given together".into()),
         };
+        let http_listen = match http_listen {
+            Some(addr) => Some(addr),
+            None => match env_text(HTTP_LISTEN_VAR)? {
+                Some(raw) => Some(
+                    raw.parse()
+                        .map_err(|_| format!("invalid {HTTP_LISTEN_VAR} address: {raw}"))?,
+                ),
+                None => None,
+            },
+        };
+        let admin_token = env_text(ADMIN_TOKEN_VAR)?;
+
+        let ha_node_id = match ha_node_id {
+            Some(v) => Some(v),
+            None => env_text(HA_NODE_ID_VAR)?,
+        };
+        let ha_cluster_id = match ha_cluster_id {
+            Some(v) => Some(v),
+            None => env_text(HA_CLUSTER_ID_VAR)?,
+        };
+        let ha_config_store = match ha_config_store {
+            Some(v) => Some(v),
+            None => env_text(HA_CONFIG_STORE_VAR)?,
+        };
+        let ha_role_env = env_text(HA_ROLE_VAR)?;
+        let ha_repl_listen_env = env_text(HA_REPL_LISTEN_VAR)?;
+        let ha_advertise_pg = match ha_advertise_pg {
+            Some(v) => Some(v),
+            None => env_text(HA_ADVERTISE_PG_VAR)?,
+        };
+        let ha_advertise_repl = match ha_advertise_repl {
+            Some(v) => Some(v),
+            None => env_text(HA_ADVERTISE_REPL_VAR)?,
+        };
+        let ha_sync_mode_env = env_text(HA_SYNC_MODE_VAR)?;
+        let ha_sync_standbys_env = env_text(HA_SYNC_STANDBYS_VAR)?;
+
+        let any_ha = ha_node_id.is_some()
+            || ha_cluster_id.is_some()
+            || ha_config_store.is_some()
+            || ha_role.is_some()
+            || ha_role_env.is_some()
+            || ha_repl_listen.is_some()
+            || ha_repl_listen_env.is_some()
+            || ha_advertise_pg.is_some()
+            || ha_advertise_repl.is_some()
+            || ha_sync_mode.is_some()
+            || ha_sync_mode_env.is_some()
+            || ha_sync_standbys.is_some()
+            || ha_sync_standbys_env.is_some();
+
+        let ha = if any_ha {
+            let node_id =
+                ha_node_id.ok_or("HA mode requires --ha-node-id (or KVIST_HA_NODE_ID)")?;
+            let cluster_id =
+                ha_cluster_id.ok_or("HA mode requires --ha-cluster-id (or KVIST_HA_CLUSTER_ID)")?;
+            let config_store = ha_config_store
+                .ok_or("HA mode requires --ha-config-store (or KVIST_HA_CONFIG_STORE)")?;
+            if !(config_store.starts_with("file://")
+                || config_store.starts_with("s3://")
+                || config_store.starts_with("http://")
+                || config_store.starts_with("https://"))
+            {
+                return Err(
+                    "--ha-config-store must start with file://, s3://, http://, or https://".into(),
+                );
+            }
+            let role = match ha_role {
+                Some(r) => r,
+                None => match ha_role_env {
+                    Some(raw) => parse_ha_role(&raw)?,
+                    None => HaInitialRole::Auto,
+                },
+            };
+            let repl_listen = match ha_repl_listen {
+                Some(addr) => addr,
+                None => match ha_repl_listen_env {
+                    Some(raw) => raw
+                        .parse()
+                        .map_err(|_| format!("invalid {HA_REPL_LISTEN_VAR} address: {raw}"))?,
+                    None => SocketAddr::from(([127, 0, 0, 1], 5433)),
+                },
+            };
+            let sync_mode = match ha_sync_mode {
+                Some(m) => m,
+                None => match ha_sync_mode_env {
+                    Some(raw) => parse_ha_sync_mode(&raw)?,
+                    None => HaSyncMode::S3WalFallback,
+                },
+            };
+            let sync_standbys = match ha_sync_standbys {
+                Some(list) => list,
+                None => ha_sync_standbys_env
+                    .as_deref()
+                    .map(parse_ha_standbys)
+                    .unwrap_or_default(),
+            };
+            let repl_secret = env_text(HA_REPL_SECRET_VAR)?.unwrap_or_default();
+            if !repl_listen.ip().is_loopback() && repl_secret.is_empty() {
+                return Err(format!(
+                    "non-loopback --ha-repl-listen ({repl_listen}) requires {HA_REPL_SECRET_VAR}"
+                ));
+            }
+            let first_env = |names: &[&str]| -> Result<Option<String>, String> {
+                for name in names {
+                    if let Some(v) = env_text(name)? {
+                        return Ok(Some(v));
+                    }
+                }
+                Ok(None)
+            };
+            let s3_endpoint = first_env(&["KVIST_S3_ENDPOINT", "S3_ENDPOINT", "AWS_ENDPOINT_URL"])?;
+            let s3_region = first_env(&["KVIST_S3_REGION", "S3_REGION", "AWS_REGION"])?
+                .unwrap_or_else(|| "us-east-1".to_string());
+            let s3_access_key_id = first_env(&[
+                "KVIST_S3_ACCESS_KEY_ID",
+                "S3_ACCESS_KEY_ID",
+                "AWS_ACCESS_KEY_ID",
+            ])?;
+            let s3_secret_access_key = first_env(&[
+                "KVIST_S3_SECRET_ACCESS_KEY",
+                "S3_SECRET_ACCESS_KEY",
+                "AWS_SECRET_ACCESS_KEY",
+            ])?;
+
+            Some(Box::new(HaServeOptions {
+                node_id,
+                cluster_id,
+                config_store,
+                role,
+                repl_listen,
+                advertise_pg: ha_advertise_pg,
+                advertise_repl: ha_advertise_repl,
+                sync_mode,
+                sync_standbys,
+                repl_secret,
+                s3_endpoint,
+                s3_region,
+                s3_access_key_id,
+                s3_secret_access_key,
+            }))
+        } else {
+            None
+        };
+
         return Ok(Command::Serve(ServeOptions {
             data_dir: data_dir.unwrap_or_else(|| default_data_dir(env("HOME"))),
             listen: listen.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5432))),
@@ -540,6 +1057,9 @@ pub fn parse_args(
             retention: retention.unwrap_or(Some(Duration::from_secs(168 * 3600))),
             drain_timeout,
             max_branch_bytes,
+            http_listen,
+            admin_token,
+            ha,
         }));
     }
     if words == ["verify"] {
@@ -923,6 +1443,79 @@ mod tests {
             "verify --url http://x",
             "verify --from main",
             "verify --no-password",
+        ] {
+            assert!(parse(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn parses_ha_and_http_serve_options() {
+        let Ok(Command::Serve(opts)) = parse(
+            "--listen 127.0.0.1:5432 --http-listen 127.0.0.1:8080 \
+             --ha-node-id node-a --ha-cluster-id prod --ha-config-store file:///tmp/ha \
+             --ha-role primary --ha-repl-listen 127.0.0.1:5433 \
+             --ha-advertise-pg 10.0.0.1:5432 --ha-advertise-repl 10.0.0.1:5433 \
+             --ha-sync-mode strict --ha-sync-standbys node-b,node-c",
+        ) else {
+            panic!("expected Serve command");
+        };
+        assert_eq!(opts.http_listen, Some("127.0.0.1:8080".parse().unwrap()));
+        let ha = opts.ha.expect("expected HA options");
+        assert_eq!(ha.node_id, "node-a");
+        assert_eq!(ha.cluster_id, "prod");
+        assert_eq!(ha.config_store, "file:///tmp/ha");
+        assert_eq!(ha.role, HaInitialRole::Primary);
+        assert_eq!(ha.repl_listen, "127.0.0.1:5433".parse().unwrap());
+        assert_eq!(ha.advertise_pg.as_deref(), Some("10.0.0.1:5432"));
+        assert_eq!(ha.advertise_repl.as_deref(), Some("10.0.0.1:5433"));
+        assert_eq!(ha.sync_mode, HaSyncMode::Strict);
+        assert_eq!(ha.sync_standbys, vec!["node-b", "node-c"]);
+
+        // Env vars work too, and CLI flags override env vars.
+        let vars = [
+            (HTTP_LISTEN_VAR, "127.0.0.1:8081"),
+            (ADMIN_TOKEN_VAR, "secret-admin"),
+            (HA_NODE_ID_VAR, "env-node"),
+            (HA_CLUSTER_ID_VAR, "env-cluster"),
+            (HA_CONFIG_STORE_VAR, "s3://my-bucket/prefix"),
+            (HA_ROLE_VAR, "standby"),
+            (HA_REPL_LISTEN_VAR, "127.0.0.1:5444"),
+            (HA_SYNC_MODE_VAR, "async"),
+            (HA_SYNC_STANDBYS_VAR, "node-b"),
+            (HA_REPL_SECRET_VAR, "repl-secret"),
+        ];
+        let Ok(Command::Serve(opts)) = parse_with("--ha-node-id cli-node", &vars) else {
+            panic!("expected Serve from env");
+        };
+        assert_eq!(opts.http_listen, Some("127.0.0.1:8081".parse().unwrap()));
+        assert_eq!(opts.admin_token.as_deref(), Some("secret-admin"));
+        assert!(!format!("{opts:?}").contains("secret-admin"));
+        let ha = opts.ha.expect("expected HA from env");
+        assert_eq!(ha.node_id, "cli-node");
+        assert_eq!(ha.cluster_id, "env-cluster");
+        assert_eq!(ha.role, HaInitialRole::Standby);
+        assert_eq!(ha.sync_mode, HaSyncMode::Async);
+        assert_eq!(ha.repl_secret, "repl-secret");
+        assert!(!format!("{ha:?}").contains("repl-secret"));
+
+        // Standalone default keeps ha = None and http_listen = None.
+        let Ok(Command::Serve(plain)) = parse("") else {
+            panic!("expected standalone Serve");
+        };
+        assert!(plain.ha.is_none());
+        assert!(plain.http_listen.is_none());
+
+        // Missing required HA fields or invalid values fail cleanly.
+        for bad in [
+            "--ha-node-id node-a",
+            "--ha-node-id node-a --ha-cluster-id prod",
+            "--ha-node-id node-a --ha-cluster-id prod --ha-config-store ftp://bad",
+            "--ha-node-id node-a --ha-cluster-id prod --ha-config-store file:///tmp/ha --ha-role leader",
+            "--ha-node-id node-a --ha-cluster-id prod --ha-config-store file:///tmp/ha --ha-sync-mode bogus",
+            "--ha-node-id node-a --ha-cluster-id prod --ha-config-store file:///tmp/ha --ha-repl-listen 0.0.0.0:5433",
+            "--http-listen not-an-addr",
+            "branch list --ha-node-id node-a",
+            "branch list --http-listen 127.0.0.1:8080",
         ] {
             assert!(parse(bad).is_err(), "{bad} should be rejected");
         }

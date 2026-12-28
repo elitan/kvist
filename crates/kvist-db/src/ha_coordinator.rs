@@ -78,6 +78,9 @@ pub struct HaStatus {
 pub struct HaCoordinatorConfig {
     pub cluster_id: String,
     pub node: NodeEndpoint,
+    /// Optional local bind address for `ReplicationPrimary` when it differs from `node.repl_addr`
+    /// (e.g. bind `0.0.0.0:5433` while advertising `10.0.0.2:5433` in `ConfigStore`).
+    pub repl_bind_addr: Option<String>,
     pub data_dir: PathBuf,
     pub replication_secret: String,
     pub replication_server_tls: Option<ReplicationServerTls>,
@@ -128,6 +131,7 @@ impl HaCoordinatorConfig {
         Self {
             cluster_id: cluster_id.into(),
             node,
+            repl_bind_addr: None,
             data_dir: data_dir.into(),
             replication_secret: String::new(),
             replication_server_tls: None,
@@ -248,7 +252,7 @@ struct HaCoordinatorInner {
 /// Automatic PacificA HA Failover Coordinator for a single KvistDB node.
 pub struct HaCoordinator {
     inner: Arc<HaCoordinatorInner>,
-    loop_task: Option<tokio::task::JoinHandle<()>>,
+    loop_task: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for HaCoordinator {
@@ -352,7 +356,7 @@ impl HaCoordinator {
 
         Ok(Self {
             inner,
-            loop_task: Some(loop_task),
+            loop_task: parking_lot::Mutex::new(Some(loop_task)),
         })
     }
 
@@ -432,10 +436,12 @@ impl HaCoordinator {
     }
 
     /// Cleanly stop the coordinator loop and all background tasks WITHOUT surrendering the lease.
-    pub async fn shutdown(mut self) -> io::Result<()> {
+    /// Safe to call through a shared `Arc<HaCoordinator>` (idempotent).
+    pub async fn stop(&self) -> io::Result<()> {
         let _ = self.inner.shutdown_tx.send(true);
         self.inner.role_notify.notify_waiters();
-        if let Some(task) = self.loop_task.take() {
+        let task = self.loop_task.lock().take();
+        if let Some(task) = task {
             let _ = task.await;
         }
         self.inner.drain_emergency_fence_tasks().await;
@@ -454,9 +460,14 @@ impl HaCoordinator {
         Ok(())
     }
 
+    /// Cleanly stop the coordinator loop and all background tasks WITHOUT surrendering the lease.
+    pub async fn shutdown(self) -> io::Result<()> {
+        self.stop().await
+    }
+
     /// Simulate an abrupt crash (`SIGKILL`): stops all networking/background tasks immediately
     /// without surrendering the primary lease in `ConfigStore`, releasing local handles cleanly.
-    pub async fn crash(mut self) {
+    pub async fn crash(self) {
         let _ = self.inner.shutdown_tx.send(true);
         self.inner.role_notify.notify_waiters();
         {
@@ -465,7 +476,8 @@ impl HaCoordinator {
                 let _ = tx.send(true);
             }
         }
-        if let Some(task) = self.loop_task.take() {
+        let task = self.loop_task.lock().take();
+        if let Some(task) = task {
             task.abort();
             let _ = task.await;
         }
@@ -495,7 +507,7 @@ impl Drop for HaCoordinator {
                 let _ = tx.send(true);
             }
         }
-        if let Some(task) = self.loop_task.take() {
+        if let Some(task) = self.loop_task.get_mut().take() {
             task.abort();
         }
     }
@@ -595,9 +607,39 @@ impl HaCoordinatorInner {
     }
 
     async fn bind_repl_listener(&self) -> io::Result<(TcpListener, String)> {
-        let listener = TcpListener::bind(&self.config.node.repl_addr).await?;
+        let bind_addr = self
+            .config
+            .repl_bind_addr
+            .as_deref()
+            .unwrap_or(&self.config.node.repl_addr);
+        let listener = TcpListener::bind(bind_addr).await?;
         let local = listener.local_addr()?;
-        Ok((listener, local.to_string()))
+        if self.config.replication_secret.is_empty() && !local.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "non-loopback HA replication listener requires a non-empty replication_secret",
+            ));
+        }
+        let advertised = if self.config.repl_bind_addr.is_some()
+            && !self.config.node.repl_addr.trim().is_empty()
+            && !self.config.node.repl_addr.ends_with(":0")
+        {
+            self.config.node.repl_addr.clone()
+        } else if let Some(host) = self.config.node.repl_addr.strip_suffix(":0")
+            && self.config.repl_bind_addr.is_some()
+            && !host.is_empty()
+        {
+            format!("{host}:{}", local.port())
+        } else if local.ip().is_unspecified() {
+            let ip: std::net::IpAddr = match local.ip() {
+                std::net::IpAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                std::net::IpAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+            };
+            std::net::SocketAddr::new(ip, local.port()).to_string()
+        } else {
+            local.to_string()
+        };
+        Ok((listener, advertised))
     }
 
     async fn bootstrap_as_primary(self: &Arc<Self>) -> io::Result<()> {
