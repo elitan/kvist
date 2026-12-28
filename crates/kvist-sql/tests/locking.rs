@@ -546,10 +546,10 @@ fn updates_that_waited_for_a_lock_follow_the_new_schema() {
     std::thread::scope(|sc| {
         let other = sc.spawn(move || code(&mut b, "UPDATE t SET v = -50 WHERE id = 1"));
         sleep(ms(100));
-        run(&mut a, "ALTER TABLE t ADD CHECK (v > 0); COMMIT;");
-        assert_eq!(other.join().unwrap(), "23514");
+        run(&mut a, "ALTER TABLE t RENAME COLUMN v TO w; COMMIT;");
+        assert_eq!(other.join().unwrap(), "42703");
     });
-    assert_eq!(q(&mut a, "SELECT v FROM t"), "20");
+    assert_eq!(q(&mut a, "SELECT w FROM t"), "20");
 }
 
 #[test]

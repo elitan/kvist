@@ -165,6 +165,8 @@ SET kvist.as_of_commit = 'latest';
 
 A client that disconnects also stops its statement: a running statement looks for its client every `client_connection_check_interval`. The default is 1 second. In PostgreSQL it is 0, which never looks and lets the statement finish. So if a client sends a write and leaves before the answer, the write is rolled back if it is still running at a look. A `COMMIT` that has started is not stopped.
 
+While `CREATE INDEX`, `DROP INDEX` or an `ALTER TABLE` that reads or writes all rows runs, others can read the table, but writes to it wait. The statement itself first waits for open transactions that have written to the table. `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY` and `ALTER TABLE ... VALIDATE CONSTRAINT` let others write. If someone does, they have to start again, and after two such tries they make writes wait, too. In a transaction, they do that at once.
+
 If you embed Kvist in a program with a current-thread Tokio runtime, a disconnect is only seen after the statement.
 
 ## Sequences, enums and generated columns

@@ -3335,6 +3335,8 @@ impl Session {
             statement_locks: LockSet::default(),
             earlier_locks: RefCell::default(),
             retry: Cell::new(false),
+            attempt: 1,
+            is_first_in_tx: false,
             view_depth: self.view_depth.clone(),
             as_written: Cell::new(false),
             keep_table_order: Cell::new(false),

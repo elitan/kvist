@@ -1320,6 +1320,10 @@ pub struct Session {
     earlier_locks: RefCell<LockSet>,
     /// The running statement lost a race and must be run again on a newer snapshot.
     retry: Cell<bool>,
+    /// How often the running statement has started, with this time.
+    attempt: usize,
+    /// Nothing in the open transaction has read rows before the running statement.
+    is_first_in_tx: bool,
     /// Views currently being expanded.
     view_depth: Cell<usize>,
     /// The catalog keys of the views whose columns are being looked up, see `visit_view`.
@@ -1560,6 +1564,8 @@ impl Session {
             statement_locks: LockSet::default(),
             earlier_locks: RefCell::default(),
             retry: Cell::new(false),
+            attempt: 1,
+            is_first_in_tx: false,
             view_depth: Cell::new(0),
             visited_views: RefCell::default(),
             as_written: Cell::new(false),
@@ -2049,6 +2055,7 @@ impl Session {
         let notices = self.notice_count();
         let res = loop {
             attempt += 1;
+            self.attempt = attempt;
             if attempt > 1 {
                 self.undo_statement(staged, saved_constraints.as_ref());
                 self.forget_notices(notices);
@@ -2844,6 +2851,7 @@ impl Session {
         if is_write_stmt && self.is_read_only_tx() {
             return Err(read_only_error());
         }
+        self.is_first_in_tx = self.tx.as_ref().is_some_and(|tx| !tx.used);
         if let Some(tx) = &mut self.tx {
             tx.used |= !matches!(
                 stmt,
@@ -3035,7 +3043,8 @@ impl Session {
                 schema,
                 name,
                 if_exists,
-            } => self.exec_drop_index(schema.as_deref(), name, *if_exists),
+                concurrently,
+            } => self.exec_drop_index(schema.as_deref(), name, *if_exists, *concurrently),
             Statement::RenameIndex {
                 schema,
                 name,

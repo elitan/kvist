@@ -128,7 +128,6 @@ fn a_snapshot_keeps_the_definition_that_fits_its_rows() {
 /// whichever of the two comes first.
 #[test]
 fn serializable_transactions_conflict_with_a_changed_table() {
-    const ALTER: &str = "ALTER TABLE t DROP COLUMN b";
     let write = "INSERT INTO t SELECT id + 10, a, b FROM t WHERE id = 2 AND b = 20";
     for alter_first in [false, true] {
         let st = table();
@@ -138,7 +137,12 @@ fn serializable_transactions_conflict_with_a_changed_table() {
         if !alter_first {
             run(&mut s, write);
         }
-        run(&mut other, ALTER);
+        // Changes that go through all rows wait for a transaction that has written some.
+        let (alter, after) = match alter_first {
+            true => ("ALTER TABLE t DROP COLUMN b", "1|x;2|y"),
+            false => ("ALTER TABLE t RENAME COLUMN b TO c", "1|x|10;2|y|20"),
+        };
+        run(&mut other, alter);
         let mut got = Vec::new();
         if alter_first {
             // Its snapshot is older than the change.
@@ -147,7 +151,7 @@ fn serializable_transactions_conflict_with_a_changed_table() {
         }
         got.push(code(&mut s, "COMMIT"));
         assert!(got.contains(&"40001"), "{got:?}");
-        assert_eq!(q(&mut other, ALL), "1|x;2|y");
+        assert_eq!(q(&mut other, ALL), after);
         // One that only reads does not mind, before or after.
         assert_eq!(code(&mut s, "ROLLBACK"), "ok");
         run(&mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE");

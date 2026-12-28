@@ -12,6 +12,9 @@ use crate::ast::LockTablesStmt;
 use crate::catalog::row_key_table_id;
 use crate::commit::table_lock_key;
 
+/// How often `CREATE INDEX CONCURRENTLY` tries without a lock that others would have to wait for.
+const TRIES_WITHOUT_LOCK: usize = 2;
+
 impl Session {
     pub(super) fn exec_lock_tables(&mut self, lock: &LockTablesStmt) -> SqlResult<QueryResult> {
         if self.tx.is_none() {
@@ -136,6 +139,54 @@ impl Session {
         self.lock_changed_tables(&db_prefix, &ids)
     }
 
+    /// Let nobody else write to a table until the running statement is done, which reads all of it
+    /// and changes its definition. Otherwise it starts again whenever others have changed a row in
+    /// the meantime. Call this before reading rows.
+    ///
+    /// This is stricter than the `SHARE` of `CREATE INDEX` in PostgreSQL: only one of two such
+    /// statements could commit, so the other one waits instead of doing its work for nothing.
+    ///
+    /// With `concurrently`, others can go on writing, as long as there is hope to finish anyway.
+    pub(super) fn keep_out_writers(&mut self, id: u32, concurrently: bool) -> SqlResult<()> {
+        if self.is_as_of_pinned()
+            || self.is_read_only_tx()
+            || concurrently && self.attempt <= TRIES_WITHOUT_LOCK
+        {
+            return Ok(());
+        }
+        let mode = TableLockMode::ShareRowExclusive;
+        let key = table_lock_key(&self.db_prefix, id, mode);
+        let is_new = !self.holds_lock(&key) && !self.earlier_locks.get_mut().contains_key(&key);
+        let prefix = self.db_prefix.clone();
+        let waited = self.lock_table(&prefix, id, mode, true)? == Some(true);
+        if !is_new {
+            return Ok(());
+        }
+        if let Some(tx) = &mut self.tx {
+            // Then it can still take a new snapshot, whatever its isolation level.
+            tx.used = !self.is_first_in_tx;
+        }
+        // Someone may have changed the table, or its definition, just before.
+        let read = match &self.tx {
+            Some(tx) if !tx.sees_new_commits() => None,
+            Some(tx) => Some(tx.snapshot.commit_id()),
+            None => Some(self.statement_snapshot()?.0.commit_id()),
+        };
+        if let Some(read) = read
+            && self.store.read_branch(&self.branch)?.commit_id() != read
+        {
+            self.retry.set(true);
+            return Err(SqlError::serialization_failure());
+        }
+        if let Some(tx) = &mut self.tx {
+            tx.used = true;
+        }
+        match waited {
+            true => self.restart_after_waiting(),
+            false => Ok(()),
+        }
+    }
+
     /// The same for one table, without waiting. Returns whether that was possible.
     pub fn try_lock_changed_table(&mut self, id: u32) -> SqlResult<bool> {
         let prefix = self.db_prefix.clone();
@@ -194,4 +245,113 @@ pub(super) fn changed_tables(batch: &WriteBatch, effects: &Effects) -> Vec<u32> 
     // In the same order everywhere, so that two statements do not wait for each other.
     ids.sort_unstable();
     ids
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use kvist_store::{SimIo, StoreConfig, SystemClock};
+
+    use super::*;
+
+    fn sessions<const N: usize>(setup: &str) -> [Session; N] {
+        let io = || Arc::new(SimIo::new());
+        let config = StoreConfig::default();
+        let store = KvistStore::open_with_io(io(), io(), Arc::new(SystemClock), config).unwrap();
+        Session::new(store.clone(), "main")
+            .execute_sql(setup)
+            .unwrap();
+        [(); N].map(|()| Session::new(store.clone(), "main"))
+    }
+
+    const SETUP: &str = "CREATE TABLE t (id INT PRIMARY KEY, a INT); CREATE INDEX t_id ON t (id);
+        INSERT INTO t SELECT i, i FROM generate_series(1, 100) i";
+
+    /// Whoever waited reads the table once after that, not once for nothing.
+    #[test]
+    fn an_index_is_built_once() {
+        for sql in [
+            "CREATE INDEX t_a ON t (a)",
+            "DROP INDEX t_id",
+            "ALTER TABLE t ADD CONSTRAINT t_u UNIQUE (a)",
+        ] {
+            let [mut a] = sessions(SETUP);
+            a.execute_sql(sql).unwrap();
+            assert_eq!(a.attempt, 1, "{sql}: nobody else writes");
+
+            let [mut a, mut b] = sessions(SETUP);
+            a.execute_sql("BEGIN; UPDATE t SET a = 1000 WHERE id = 5")
+                .unwrap();
+            let waiter = std::thread::spawn(move || {
+                b.execute_sql(sql).unwrap();
+                b.attempt
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            a.execute_sql("COMMIT").unwrap();
+            assert_eq!(waiter.join().unwrap(), 2, "{sql}: wait, then do it");
+        }
+    }
+
+    /// A commit elsewhere between the snapshot and the lock costs one new start, before any work.
+    #[test]
+    fn writes_to_other_tables_cost_one_more_try_at_most() {
+        let [mut a, mut b] = sessions(SETUP);
+        a.execute_sql(
+            "CREATE TABLE other (id INT PRIMARY KEY, n INT); INSERT INTO other VALUES (1, 0)",
+        )
+        .unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    b.execute_sql("UPDATE other SET n = n + 1").unwrap();
+                }
+            });
+            let mut most = 0;
+            for _ in 0..30 {
+                for sql in ["CREATE INDEX t_a ON t (a)", "DROP INDEX t_a"] {
+                    a.execute_sql(sql).unwrap();
+                    most = most.max(a.attempt);
+                }
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(most <= 2, "{most} tries");
+        });
+    }
+
+    /// The table can change between the snapshot of a statement and its lock.
+    #[test]
+    fn what_was_read_before_the_lock_may_be_old() {
+        let [mut a, mut b] = sessions(SETUP);
+        let id = a.require_table(None, "t").unwrap().id;
+        let mut attempts = 0;
+        a.run_statement(|s| {
+            attempts += 1;
+            s.statement_snapshot()?;
+            if attempts == 1 {
+                b.execute_sql("INSERT INTO t VALUES (101, 101)").unwrap();
+            }
+            s.keep_out_writers(id, false)?;
+            assert_eq!(attempts, 2);
+            // It keeps the lock, and what happens elsewhere does not matter.
+            b.execute_sql("CREATE TABLE other (id INT)").unwrap();
+            s.keep_out_writers(id, false)
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        // Only the third time, it does not count on being faster than others.
+        let mut locked = Vec::new();
+        a.run_statement(|s| {
+            s.keep_out_writers(id, true)?;
+            locked.push(!s.statement_locks.is_empty());
+            match locked.len() {
+                3 => Ok(()),
+                _ => s.restart(),
+            }
+        })
+        .unwrap();
+        assert_eq!(locked, [false, false, true]);
+        assert!(a.statement_locks.is_empty());
+    }
 }

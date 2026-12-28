@@ -1139,7 +1139,15 @@ impl Session {
         };
         table.fill_names();
         let message = format!("ALTER TABLE {name}");
+        let mut long = actions.iter().filter(|a| a.may_take_long()).peekable();
+        let keep_out = long.peek().is_some();
+        // PostgreSQL lets others write during this one.
+        let concurrently =
+            self.tx.is_none() && long.all(|a| matches!(a, AlterTableAction::ValidateConstraint(_)));
         self.run_atomic_stmt(&message, |sess| {
+            if keep_out {
+                sess.keep_out_writers(table.id, concurrently)?;
+            }
             let mut retyped = Vec::new();
             let mut has_other_rows = false;
             for (i, action) in actions.iter().enumerate() {
@@ -2611,6 +2619,7 @@ impl Session {
         if ci.if_not_exists && self.relation_exists(&schema.schema, &name)? {
             return Ok(QueryResult::empty("CREATE INDEX"));
         }
+        self.keep_out_writers(schema.id, ci.concurrently && self.tx.is_none())?;
         let columns = column_positions(&schema.columns, &ci.columns, SqlError::undefined_column)?;
         if ci.method == IndexMethod::Bm25
             && (columns.iter()).any(|&c| schema.columns[c].data_type == DataType::TsVector)
@@ -2691,6 +2700,7 @@ impl Session {
         schema: Option<&str>,
         name: &str,
         if_exists: bool,
+        concurrently: bool,
     ) -> SqlResult<QueryResult> {
         let tables = self.with_view(|v| tables_with_index(v, name))?;
         let found = (self.schemas_of(schema).into_iter())
@@ -2715,6 +2725,7 @@ impl Session {
                 ),
             });
         }
+        self.keep_out_writers(before.id, concurrently && self.tx.is_none())?;
         let mut schema = before.clone();
         let mut wb = WriteBatch::new(&self.branch).with_message(format!("DROP INDEX {name}"));
         let (gone, kept) = (std::mem::take(&mut schema.indexes).into_iter())

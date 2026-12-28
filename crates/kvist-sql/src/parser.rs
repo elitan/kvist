@@ -1596,7 +1596,7 @@ impl Parser {
         }
         let unique = self.eat_kw("UNIQUE");
         if self.eat_kw("INDEX") {
-            let _ = self.eat_kw("CONCURRENTLY");
+            let concurrently = self.eat_kw("CONCURRENTLY");
             let if_not_exists = self.parse_if_not_exists()?;
             let name = if self.is_kw("ON") {
                 String::new()
@@ -1736,6 +1736,7 @@ impl Parser {
                 where_clause,
                 unique,
                 if_not_exists,
+                concurrently,
                 method,
                 metric,
                 access_method,
@@ -3355,7 +3356,7 @@ impl Parser {
             });
         }
         if self.eat_kw("INDEX") {
-            let _ = self.eat_kw("CONCURRENTLY");
+            let concurrently = self.eat_kw("CONCURRENTLY");
             let if_exists = self.parse_if_exists()?;
             let (schema, name) = self.parse_object_name()?;
             let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
@@ -3363,6 +3364,7 @@ impl Parser {
                 schema,
                 name,
                 if_exists,
+                concurrently,
             });
         }
         if self.eat_kw("VIEW") {

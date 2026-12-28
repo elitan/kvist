@@ -867,10 +867,10 @@ fn a_schema_change_stops_transactions_that_wrote_to_the_table() {
     run(&mut a, "BEGIN; UPDATE t SET x = 1");
     run(&mut b, "ALTER TABLE o ADD COLUMN y INT");
     assert_eq!(q(&mut a, "SELECT * FROM t WHERE i = 1"), "1|1");
-    run(&mut b, "ALTER TABLE t ADD COLUMN y INT DEFAULT 7");
+    run(&mut b, "ALTER TABLE t RENAME COLUMN x TO y");
     assert_eq!(code(&mut a, "SELECT y FROM t WHERE i = 1"), "40001");
     run(&mut a, "ROLLBACK");
-    assert_eq!(q(&mut a, "SELECT * FROM t WHERE i = 1"), "1|0|7");
+    assert_eq!(q(&mut a, "SELECT y FROM t WHERE i = 1"), "0");
 }
 
 #[test]
