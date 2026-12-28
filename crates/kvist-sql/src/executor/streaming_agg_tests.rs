@@ -965,3 +965,242 @@ fn randomized_having_functions_and_distinct_match_general_path() {
         assert_matches_general(&mut s, &sql);
     }
 }
+
+/// Format a result with exact bit patterns for floats so `-0.0` vs `+0.0` and last-ULP rounding
+/// differences are caught.
+fn run_exact_bytes(s: &mut Session, sql: &str) -> SnapshotResult {
+    let fmt = |v: &Value| match v {
+        Value::Null => "NULL".to_string(),
+        Value::Float64(f) => format!("f64:{:#018x}", f.to_bits()),
+        Value::Timestamp(us) => format!("tstz:{us}"),
+        Value::LocalTimestamp(us) => format!("ts:{us}"),
+        v => v.to_pg_text(),
+    };
+    s.execute_sql(sql)
+        .map(|mut out| {
+            let r = out.pop().unwrap();
+            let cols = r
+                .columns
+                .into_iter()
+                .map(|c| (c.name, c.data_type))
+                .collect();
+            let rows = r
+                .rows
+                .into_iter()
+                .map(|row| row.iter().map(fmt).collect())
+                .collect();
+            (cols, rows)
+        })
+        .map_err(|e| e.sqlstate())
+}
+
+#[test]
+fn one_thread_and_multi_thread_identical_for_all_aggregates() {
+    let mut s = Session::new(new_store(), "main");
+    s.execute_sql(
+        "SET statement_timeout = '60s';
+         CREATE TYPE mood2 AS ENUM ('sad', 'ok', 'happy');
+         CREATE TABLE agg_all (
+             id INT PRIMARY KEY,
+             g INT,
+             t TEXT,
+             u UUID,
+             ts TIMESTAMP,
+             tstz TIMESTAMPTZ,
+             val INT,
+             num NUMERIC,
+             f FLOAT8,
+             iv INTERVAL,
+             flag BOOL,
+             m mood2,
+             bits INT
+         );
+         INSERT INTO agg_all SELECT
+             i,
+             CASE WHEN i % 41 = 0 THEN NULL ELSE i % 35 END,
+             CASE WHEN i % 43 = 0 THEN NULL ELSE 'grp_' || (i % 35) END,
+             CASE WHEN i % 47 = 0 THEN NULL ELSE md5((i % 35)::text)::uuid END,
+             CASE WHEN i % 53 = 0 THEN NULL ELSE '2024-01-01 00:00:00'::timestamp + ((i % 25) * interval '1 hour') END,
+             CASE WHEN i % 59 = 0 THEN NULL ELSE '2024-01-01 00:00:00+00'::timestamptz + ((i % 25) * interval '1 hour') END,
+             CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 50) - 25 END,
+             CASE i % 7
+                 WHEN 0 THEN NULL
+                 WHEN 1 THEN 1.0::numeric
+                 WHEN 2 THEN 1.00::numeric
+                 WHEN 3 THEN 'NaN'::numeric
+                 ELSE ((i % 19) * 0.125)::numeric
+             END,
+             CASE i % 9
+                 WHEN 0 THEN NULL
+                 WHEN 1 THEN '-0.0'::float8
+                 WHEN 2 THEN 0.0::float8
+                 WHEN 3 THEN 'NaN'::float8
+                 WHEN 4 THEN 1e16::float8
+                 WHEN 5 THEN -1e16::float8
+                 ELSE ((i % 17) * 0.1)::float8
+             END,
+             CASE WHEN i % 11 = 0 THEN NULL ELSE ((i % 7) * interval '15 minutes') END,
+             CASE WHEN i % 5 = 0 THEN NULL ELSE (i % 2 = 0) END,
+             CASE i % 4 WHEN 0 THEN NULL WHEN 1 THEN 'happy'::mood2 WHEN 2 THEN 'sad'::mood2 ELSE 'ok'::mood2 END,
+             CASE WHEN i % 8 = 0 THEN NULL ELSE (i % 255) END
+         FROM generate_series(1, 2600) i;",
+    )
+    .unwrap();
+
+    // Queries where 1-thread, multi-thread, AND general path must all match bit-for-bit and in
+    // exact discovery order.
+    let exact_all_three = [
+        "SELECT g, count(*), count(val), count(DISTINCT t), sum(val), avg(val) FROM agg_all GROUP BY g",
+        "SELECT t, count(*), sum(val), avg(val), min(val), max(val) FROM agg_all GROUP BY t",
+        "SELECT u, count(*), sum(val), min(t), max(t) FROM agg_all GROUP BY u",
+        "SELECT ts, count(*), sum(val) FROM agg_all GROUP BY ts",
+        "SELECT tstz, count(*), sum(val) FROM agg_all GROUP BY tstz",
+        "SELECT g, sum(num), avg(num), min(num), max(num) FROM agg_all GROUP BY g",
+        "SELECT g, min(f), max(f) FROM agg_all GROUP BY g",
+        "SELECT g, sum(iv), avg(iv) FROM agg_all GROUP BY g",
+        "SELECT g, bool_and(flag), every(flag), bool_or(flag) FROM agg_all GROUP BY g",
+        "SELECT g, bit_and(bits), bit_or(bits), bit_xor(bits) FROM agg_all GROUP BY g",
+        "SELECT g, string_agg(t, ','), string_agg(DISTINCT t, '|') FROM agg_all GROUP BY g",
+        "SELECT g, array_agg(val), array_agg(DISTINCT val) FROM agg_all GROUP BY g",
+        "SELECT g, min(m), max(m) FROM agg_all GROUP BY g",
+        "SELECT g, t, count(*), sum(val) FROM agg_all GROUP BY g, t",
+        "SELECT date_trunc('day', ts), count(*), sum(val) FROM agg_all GROUP BY 1",
+        "SELECT t, count(*), sum(val) FROM agg_all GROUP BY t HAVING count(*) > 60 AND t IS NOT NULL",
+        "SELECT t, count(*) FROM agg_all GROUP BY t HAVING sum(val) > 0",
+        "SELECT DISTINCT g FROM agg_all",
+        "SELECT DISTINCT t FROM agg_all",
+        "SELECT DISTINCT u FROM agg_all",
+        "SELECT DISTINCT ts FROM agg_all",
+        "SELECT DISTINCT tstz FROM agg_all",
+        "SELECT DISTINCT num FROM agg_all",
+        "SELECT DISTINCT f FROM agg_all",
+    ];
+    for sql in exact_all_three {
+        let multi = run_exact_bytes(&mut s, sql);
+        let lone = kvist_store::with_single_scan_thread(|| run_exact_bytes(&mut s, sql));
+        DISABLE_STREAMING_AGG.set(true);
+        let general = run_exact_bytes(&mut s, sql);
+        DISABLE_STREAMING_AGG.set(false);
+        assert_eq!(lone, multi, "1-thread vs multi-thread mismatch for: {sql}");
+        assert_eq!(multi, general, "streaming vs general mismatch for: {sql}");
+    }
+
+    // Float sum/avg (non-associative 1e16 + 0.1 - 1e16): fixed 8-part merge order guarantees
+    // 1-thread and 8-thread return bit-for-bit identical results regardless of load.
+    for sql in [
+        "SELECT g, sum(f), avg(f) FROM agg_all WHERE f IS NOT NULL AND f = f GROUP BY g",
+        "SELECT t, sum(f), avg(f) FROM agg_all GROUP BY t",
+        "SELECT g, sum(f) FROM agg_all GROUP BY g HAVING count(*) > 10",
+    ] {
+        let multi = run_exact_bytes(&mut s, sql);
+        let lone = kvist_store::with_single_scan_thread(|| run_exact_bytes(&mut s, sql));
+        assert_eq!(
+            lone, multi,
+            "float sum/avg must be bit-identical between 1-thread and multi-thread: {sql}"
+        );
+    }
+
+    // Randomized 3-way check (multi-thread == lone-worker == general path).
+    let mut rng = Rng(0x7777_1234_abcd_ef01);
+    let keys = ["g", "t", "u", "ts", "tstz", "num", "m"];
+    let aggs = [
+        "count(*)",
+        "sum(val)",
+        "avg(val)",
+        "sum(num)",
+        "min(t)",
+        "max(m)",
+        "bool_or(flag)",
+        "bit_xor(bits)",
+        "count(DISTINCT val)",
+    ];
+    let havings = ["", "HAVING count(*) > 50", "HAVING sum(val) >= 0"];
+    for _ in 0..60 {
+        let k = rng.pick(&keys);
+        let a = rng.pick(&aggs);
+        let h = rng.pick(&havings);
+        let sql = format!("SELECT {k}, {a} FROM agg_all GROUP BY {k} {h}");
+        let multi = run_exact_bytes(&mut s, &sql);
+        let lone = kvist_store::with_single_scan_thread(|| run_exact_bytes(&mut s, &sql));
+        DISABLE_STREAMING_AGG.set(true);
+        let general = run_exact_bytes(&mut s, &sql);
+        DISABLE_STREAMING_AGG.set(false);
+        assert_eq!(lone, multi, "1-thread vs multi-thread mismatch: {sql}");
+        assert_eq!(multi, general, "streaming vs general mismatch: {sql}");
+    }
+}
+
+#[test]
+fn key_only_promotion_timestamp_and_having_error_order() {
+    use crate::catalog::encode_row_key;
+    use crate::types::encode_row;
+    use kvist_store::WriteBatch;
+
+    // 1. Legacy Value::Timestamp inside a LocalTimestamp (TIMESTAMP) column triggers key_only
+    // promotion cleanly in both first and later scan parts, across 1-thread and multi-thread.
+    for target_id in [5i64, 2550i64] {
+        let mut s = Session::new(new_store(), "main");
+        s.execute_sql(
+            "CREATE TABLE ts_odd (id INT PRIMARY KEY, ts TIMESTAMP, t TEXT, v INT);
+             INSERT INTO ts_odd SELECT
+                 i,
+                 '2024-01-01 00:00:00'::timestamp + ((i % 30) * interval '1 hour'),
+                 'k' || (i % 30),
+                 i % 7
+             FROM generate_series(1, 2600) i;",
+        )
+        .unwrap();
+        let table = s.load_table_cached("ts_odd").unwrap().unwrap();
+        let raw_key = s.scope_physical_key(&encode_row_key(table.id, &[Value::Int64(target_id)]));
+        let legacy_row = vec![
+            Value::Int64(target_id),
+            Value::Timestamp(1_704_067_200_000_000),
+            Value::Int64(12345), // wrong value kind in TEXT key_only column
+            Value::Int64(3),
+        ];
+        let mut wb = WriteBatch::new("main");
+        wb.put(raw_key, encode_row(&legacy_row));
+        s.store().commit(wb).unwrap();
+
+        for sql in [
+            "SELECT ts, count(*), sum(v) FROM ts_odd GROUP BY ts",
+            "SELECT t, count(*), sum(v) FROM ts_odd GROUP BY t",
+            "SELECT DISTINCT ts FROM ts_odd",
+            "SELECT DISTINCT t FROM ts_odd",
+            "SELECT t, count(*) FROM ts_odd GROUP BY t HAVING count(*) > 10",
+        ] {
+            let multi = run_snapshot(&mut s, sql);
+            let lone = kvist_store::with_single_scan_thread(|| run_snapshot(&mut s, sql));
+            DISABLE_STREAMING_AGG.set(true);
+            let general = run_snapshot(&mut s, sql);
+            DISABLE_STREAMING_AGG.set(false);
+            assert_eq!(lone, multi, "lone vs multi mismatch: {sql}");
+            assert_eq!(multi, general, "streaming vs general mismatch: {sql}");
+        }
+    }
+
+    // 2. HAVING evaluates for all groups before projecting any passing group, and preserves text
+    // keys across the zero-clone swap path.
+    let mut s = seed_session();
+    for sql in [
+        // Projection fails on first group ('s1'), HAVING fails on later group ('s5'):
+        // HAVING must run for all groups first and raise its error (22012) before projection's (22P02).
+        "SELECT t_small, CASE WHEN t_small = 's1' THEN 'bad'::int ELSE 1 END, count(*)
+         FROM items GROUP BY t_small
+         HAVING CASE WHEN t_small = 's5' THEN 1 / 0 ELSE count(*) END > 0",
+        // HAVING filters out the group whose projection would fail: must succeed with exact keys.
+        "SELECT t_small, CASE WHEN t_small = 's1' THEN 1 / 0 ELSE length(t_small) END, count(*)
+         FROM items GROUP BY t_small
+         HAVING t_small IS NOT NULL AND t_small <> 's1'",
+        // Pure key_only text + HAVING with compiled condition.
+        "SELECT t_many, count(*), sum(val) FROM items GROUP BY t_many HAVING count(*) > 25",
+    ] {
+        let multi = run_snapshot(&mut s, sql);
+        let lone = kvist_store::with_single_scan_thread(|| run_snapshot(&mut s, sql));
+        DISABLE_STREAMING_AGG.set(true);
+        let general = run_snapshot(&mut s, sql);
+        DISABLE_STREAMING_AGG.set(false);
+        assert_eq!(lone, multi, "lone vs multi mismatch: {sql}");
+        assert_eq!(multi, general, "streaming vs general mismatch: {sql}");
+    }
+}

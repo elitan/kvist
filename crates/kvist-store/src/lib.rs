@@ -37,7 +37,7 @@ pub use btree::{
     BTreeCursor, DiffEntry, DiffRange, DiffStats, DiffValue, Difference, MergeConflict, Shorten,
     ValueReader,
 };
-pub use busy_cores::{busy_cores, scans_parts};
+pub use busy_cores::{busy_cores, scans_parts, with_single_scan_thread};
 pub use cache::{Hit, share_part_of_memory};
 pub use dag::{
     BranchInfo, CatalogVersion, CommitId, CommitNode, HistoryPolicy, MergeStrategy, RetentionTier,
@@ -831,5 +831,144 @@ mod tests {
         assert_eq!(dag.find_fork_base(agent, None), Some(c2));
         let main = dag.branch("main").unwrap();
         assert_eq!(dag.find_fork_base(main, None), None);
+    }
+
+    #[test]
+    fn parallel_fold_in_range_lone_worker_eager_merge_and_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+        let clock = Arc::new(SimClock::new(1_000));
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+        let mut wb = WriteBatch::new("main");
+        for i in 0..4_000u32 {
+            wb.put(i.to_be_bytes(), vec![(i % 251) as u8; 48]);
+        }
+        store.commit(wb).unwrap();
+        let snap = store.read_branch("main").unwrap();
+
+        // 1. Lone worker: folds all parts into ONE accumulator (`init` once, `merge` never).
+        let inits = AtomicUsize::new(0);
+        let mut merges = 0usize;
+        let lone = with_single_scan_thread(|| {
+            snap.parallel_fold_in_range(
+                (None, None),
+                None,
+                1,
+                || {
+                    inits.fetch_add(1, Relaxed);
+                    Vec::<u32>::new()
+                },
+                |acc, k, _| -> std::result::Result<(), u32> {
+                    acc.push(u32::from_be_bytes(k.try_into().unwrap()));
+                    Ok(())
+                },
+                |dst, src| {
+                    merges += 1;
+                    dst.extend(src);
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap()
+        });
+        assert_eq!(inits.load(Relaxed), 1, "lone worker must allocate one Acc");
+        assert_eq!(merges, 0, "lone worker must never merge");
+        let expected: Vec<u32> = (0..4_000u32).collect();
+        assert_eq!(lone, expected);
+
+        // 2. Multi-thread eager prefix merge: merges strictly in ascending key order.
+        let inits_mt = AtomicUsize::new(0);
+        let mut merges_mt = 0usize;
+        let multi = snap
+            .parallel_fold_in_range(
+                (None, None),
+                None,
+                1,
+                || {
+                    inits_mt.fetch_add(1, Relaxed);
+                    Vec::<u32>::new()
+                },
+                |acc, k, _| -> std::result::Result<(), u32> {
+                    acc.push(u32::from_be_bytes(k.try_into().unwrap()));
+                    Ok(())
+                },
+                |dst, src| {
+                    merges_mt += 1;
+                    if let (Some(&last), Some(&first)) = (dst.last(), src.first()) {
+                        assert!(
+                            last < first,
+                            "eager merge out of key order: {last} >= {first}"
+                        );
+                    }
+                    dst.extend(src);
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(multi, expected);
+        assert!(
+            inits_mt.load(Relaxed) > 1,
+            "debug scan should use multiple parts"
+        );
+        assert!(merges_mt >= 1, "multi-part scan must merge parts");
+
+        // 3. Earliest error in key order wins even when a later part also fails.
+        let err_fn = |_acc: &mut usize, k: &[u8], _: &[u8]| -> std::result::Result<(), u32> {
+            let n = u32::from_be_bytes(k.try_into().unwrap());
+            if n == 500 || n == 3_500 {
+                return Err(n);
+            }
+            Ok(())
+        };
+        let err_lone = with_single_scan_thread(|| {
+            snap.parallel_fold_in_range(
+                (None, None),
+                None,
+                1,
+                || 0usize,
+                err_fn,
+                |a, b| {
+                    *a += b;
+                    Ok(())
+                },
+            )
+        });
+        assert!(matches!(err_lone, Err(Err(500))));
+        let err_mt = snap.parallel_fold_in_range(
+            (None, None),
+            None,
+            1,
+            || 0usize,
+            err_fn,
+            |a, b| {
+                *a += b;
+                Ok(())
+            },
+        );
+        assert!(matches!(err_mt, Err(Err(500))));
+
+        // 4. Error raised during `merge` stops cleanly and propagates.
+        let mut merge_calls = 0usize;
+        let err_merge = snap.parallel_fold_in_range(
+            (None, None),
+            None,
+            1,
+            || 0usize,
+            |acc, _, _| -> std::result::Result<(), &'static str> {
+                *acc += 1;
+                Ok(())
+            },
+            |dst, src| {
+                merge_calls += 1;
+                if merge_calls == 2 {
+                    return Err("merge-boom");
+                }
+                *dst += src;
+                Ok(())
+            },
+        );
+        assert!(matches!(err_merge, Err(Err("merge-boom"))));
     }
 }

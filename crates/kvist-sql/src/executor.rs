@@ -917,6 +917,56 @@ fn fold_rows_until<Acc: Send>(
     Ok(out)
 }
 
+/// Like [`fold_rows_until`], for associative in-order prefix folding and merging.
+/// When only one thread is granted and there are no pending writes in the range, all parts fold
+/// directly into a single accumulator; otherwise per-part accumulators are merged in key order.
+#[allow(clippy::too_many_arguments)]
+fn fold_rows_merged<Acc: Send>(
+    base: &ReadSnapshot,
+    overlay: &OverlayMap,
+    (start, end): (Option<&[u8]>, Option<&[u8]>),
+    shorten: Option<&Shorten<'_>>,
+    row_cost: usize,
+    single_core: bool,
+    init: impl Fn() -> Acc + Sync,
+    fold: impl Fn(&mut Acc, &[u8], &[u8]) -> SqlResult<()> + Sync,
+    mut merge: impl FnMut(&mut Acc, Acc) -> SqlResult<()>,
+) -> SqlResult<Option<Acc>> {
+    let scan_error = |e| match e {
+        Ok(e) => SqlError::from(e),
+        Err(e) => e,
+    };
+    let mut writes = overlay_range(overlay, start, end).peekable();
+    if !single_core && writes.peek().is_none() {
+        let share_state = thread_state::share();
+        let init = || {
+            share_state();
+            init()
+        };
+        return base
+            .parallel_fold_in_range((start, end), shorten, row_cost, init, fold, merge)
+            .map_err(scan_error);
+    }
+    let parts = fold_rows_until(
+        base,
+        overlay,
+        (start, end),
+        shorten,
+        row_cost,
+        single_core,
+        init,
+        |acc, k, raw| fold(acc, k, raw).map(|()| true),
+    )?;
+    let mut iter = parts.into_iter();
+    let Some(mut out) = iter.next() else {
+        return Ok(None);
+    };
+    for part in iter {
+        merge(&mut out, part)?;
+    }
+    Ok(Some(out))
+}
+
 impl TxState {
     fn view(&self) -> TxView<'_> {
         TxView {
@@ -4171,6 +4221,68 @@ impl Session {
         // A thread with fewer rows than `WORK_PER_CHECK / WORK_PER_ROW` did not look.
         self.interrupt.check()?;
         Ok(parts)
+    }
+
+    /// Like [`Self::fold_keyed_range`], folding all parts into one accumulator when only one
+    /// thread is granted and merging multi-thread parts in key order via `merge`.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_keyed_range_merged<Acc: Send>(
+        &self,
+        (start, end): EncodedRange,
+        columns: Option<&Columns<'_>>,
+        row_cost: usize,
+        init: impl Fn() -> Acc + Sync,
+        fold: impl Fn(&mut Acc, &[u8], &[u8]) -> SqlResult<()> + Sync,
+        merge: impl FnMut(&mut Acc, Acc) -> SqlResult<()>,
+    ) -> SqlResult<Option<Acc>> {
+        if limits_scans() || cfg!(test) {
+            self.spend_scan((start.as_deref(), end.as_deref()))?;
+        }
+        let interrupt = &*self.interrupt;
+        let fold = |acc: &mut Acc, key: &[u8], raw: &[u8]| {
+            interrupt.tick()?;
+            fold(acc, key, raw)
+        };
+        let shorten = columns.map(|c| |row: &mut ValueReader<'_>| c.shorten(row));
+        let shorten = shorten.as_ref().map(|s| s as &Shorten<'_>);
+        let [start, end] = [start, end].map(|k| k.map(|k| self.scope_physical_key(&k)));
+        let range = (start.as_deref(), end.as_deref());
+        let single_core =
+            self.limits.tier == BranchTier::Standard && self.interrupt.is_protected_active();
+        let out = match &self.tx {
+            Some(tx) => {
+                tx.record_range(range.0, range.1);
+                let before = self.overlay_before();
+                let overlay = before.as_deref().unwrap_or(&tx.overlay);
+                fold_rows_merged(
+                    &tx.snapshot,
+                    overlay,
+                    range,
+                    shorten,
+                    row_cost,
+                    single_core,
+                    init,
+                    fold,
+                    merge,
+                )?
+            }
+            None => {
+                let snap = self.statement_snapshot()?.0;
+                fold_rows_merged(
+                    &snap,
+                    &OverlayMap::new(),
+                    range,
+                    shorten,
+                    row_cost,
+                    single_core,
+                    init,
+                    fold,
+                    merge,
+                )?
+            }
+        };
+        self.interrupt.check()?;
+        Ok(out)
     }
 
     /// Stream all rows of `table` in key order on this thread, stopping when `f` returns `false`.
@@ -7519,6 +7631,116 @@ impl Session {
         }
     }
 
+    /// True if any aggregate in `agg` can produce a different result or overflow depending on how
+    /// the table is partitioned across parts (IEEE-754 float `sum`/`avg`, interval `sum`/`avg`, or
+    /// untyped/mixed `sum`/`avg`). Those keep the fixed 8-part merge order regardless of load.
+    fn streaming_agg_needs_fixed_parts(&self, agg: &StreamingAgg<'_>, ctes: &CteMap) -> bool {
+        for (ae, ac) in agg.agg_exprs.iter().zip(agg.agg_args_c.iter()) {
+            let Expr::Function { name, .. } = ae else {
+                return true;
+            };
+            let lower = name.to_ascii_lowercase();
+            if matches!(lower.as_str(), "sum" | "avg") {
+                let ty = ac.as_ref().and_then(|check| {
+                    self.with_types(&agg.col_bindings, &agg.col_types, ctes, |env| {
+                        static_type(&check.1, env)
+                    })
+                });
+                if !matches!(
+                    ty,
+                    Some(DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric)
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Like [`Self::fold_agg_source`], folding into a single accumulator when only one thread is
+    /// granted and merging per-part accumulators in key order via `merge`.
+    fn fold_agg_source_merged<Acc: Send>(
+        &self,
+        (agg, source): (&StreamingAgg<'_>, &AggSource),
+        params: &[Value],
+        init: impl Fn() -> Acc + Sync,
+        row: impl Fn(&mut Acc) -> &mut Vec<Value> + Sync,
+        fold: impl Fn(&mut Acc) -> SqlResult<()> + Sync,
+        merge: impl FnMut(&mut Acc, Acc) -> SqlResult<()>,
+    ) -> SqlResult<Option<Acc>> {
+        let columns = Columns::new(agg.schema.id, agg.mask.clone());
+        match source {
+            AggSource::Scan(_, keys) => {
+                let decoder = RowDecoder::new(&agg.schema);
+                let max_col = agg.mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
+                let has_interpreted = matches!(agg.where_c, StreamingWhere::Checks(_))
+                    || agg.group_c.iter().any(|c| c.0.is_none())
+                    || agg
+                        .agg_args_c
+                        .iter()
+                        .any(|c| c.as_ref().is_some_and(|c| c.0.is_none()));
+                if !has_interpreted {
+                    self.fold_keyed_range_merged(
+                        keys.clone(),
+                        Some(&columns),
+                        1,
+                        init,
+                        |acc, _, raw| {
+                            decoder.decode_into_mask(raw, &agg.mask, max_col, row(acc))?;
+                            fold(acc)
+                        },
+                        merge,
+                    )
+                } else {
+                    let has_failed = std::sync::atomic::AtomicBool::new(false);
+                    self.fold_keyed_range_merged(
+                        keys.clone(),
+                        Some(&columns),
+                        parallel_filter::ROW_COST,
+                        init,
+                        |acc, _, raw| {
+                            if has_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                                return Err(SqlError::internal("another thread has failed"));
+                            }
+                            let res = decoder
+                                .decode_into_mask(raw, &agg.mask, max_col, row(acc))
+                                .and_then(|()| fold(acc));
+                            if res.is_err() {
+                                has_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            res
+                        },
+                        merge,
+                    )
+                }
+            }
+            AggSource::Lookup(plan, filter) => {
+                let view = self.base_view()?;
+                let mut rows = run_table_scan(
+                    plan.clone(),
+                    &RowColumnsView::new(&view, &agg.schema, columns),
+                    &agg.schema,
+                    None,
+                    Some(filter),
+                    &[],
+                    params,
+                    &self.branch,
+                    &self.interrupt,
+                    &mut false,
+                )?;
+                rows.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+                let mut acc = init();
+                for (_, found) in rows {
+                    self.interrupt.tick()?;
+                    *row(&mut acc) = found;
+                    fold(&mut acc)?;
+                }
+                Ok(Some(acc))
+            }
+            AggSource::IndexCount(_) => unreachable!("IndexCount is counted without decoding rows"),
+        }
+    }
+
     /// `None` if the general path has to run it after all.
     #[allow(clippy::type_complexity)]
     fn run_streaming_agg(
@@ -7776,6 +7998,35 @@ impl Session {
 
         let mut groups = if let Some(found) = early_groups {
             found
+        } else if !self.streaming_agg_needs_fixed_parts(agg, ctes) {
+            let interrupt = &self.interrupt;
+            match self.fold_agg_source_merged(
+                (agg, source),
+                params,
+                || PartAcc {
+                    scratch: row_not_loaded(schema.id, num_cols),
+                    groups: join_groups::Groups::new(&by, &aggregates),
+                },
+                |acc| &mut acc.scratch,
+                |acc| {
+                    if !where_holds(&acc.scratch)? {
+                        return Ok(());
+                    }
+                    let group = acc
+                        .groups
+                        .find_row(&by, &aggregates, &acc.scratch, &row_env)?;
+                    acc.groups
+                        .add_row(group, &aggregates, &acc.scratch, &row_env)
+                },
+                |dst, src| dst.groups.merge(src.groups, &aggregates, interrupt, false),
+            ) {
+                Ok(Some(acc)) => acc.groups,
+                Ok(None) => join_groups::Groups::new(&by, &aggregates),
+                Err(e) => {
+                    self.if_retry_may_help(e)?;
+                    return Ok(None);
+                }
+            }
         } else {
             let partial_accs = match self.fold_agg_source(
                 (agg, source),
@@ -7850,7 +8101,7 @@ impl Session {
             }
         }
 
-        let mut values = std::mem::take(&mut groups.values).into_iter();
+        let mut values = groups.take_values();
         let project_group = |ext_vals: &mut [Value]| -> SqlResult<Vec<Value>> {
             if all_direct {
                 Ok(direct_cols
@@ -7886,17 +8137,20 @@ impl Session {
 
         let mut out_rows = if let Some(h) = &sel.having {
             // Evaluate `HAVING` across all groups before projecting any passing group, matching
-            // `rows_of_groups` error ordering exactly.
+            // `rows_of_groups` error ordering exactly while keeping only passing group numbers.
             let rewritten_h = rewrite_aggregates(h, agg_exprs);
             let compiled_h = compile_expr(&rewritten_h, &ext_names, params)
                 .filter(|_| stream::only_needs_row(&rewritten_h));
-            let mut passed: Vec<Vec<Value>> = Vec::new();
+            let mut ext_vals = vec![Value::Null; ext_names.len()];
+            let mut passed: Vec<u32> = Vec::new();
             for group in 0..groups.len {
                 self.interrupt.tick()?;
-                let mut ext_vals = Vec::with_capacity(ext_names.len());
-                ext_vals.extend(values.by_ref().take(width));
-                for (totals, call) in groups.totals.iter_mut().zip(agg_exprs.iter()) {
-                    ext_vals.push(totals.take(group, call).finalize()?);
+                let base = group * width;
+                for k in 0..width {
+                    std::mem::swap(&mut values[base + k], &mut ext_vals[k]);
+                }
+                for (i, (totals, call)) in groups.totals.iter().zip(agg_exprs.iter()).enumerate() {
+                    ext_vals[width + i] = totals.peek(group, call)?;
                 }
                 let ok = match &compiled_h {
                     Some(c) => c.eval_bool(&ext_vals)?,
@@ -7912,17 +8166,31 @@ impl Session {
                         self.eval_expr_full(&rewritten_h, &env, ctes)?.as_bool()? == Some(true)
                     }
                 };
+                for k in 0..width {
+                    std::mem::swap(&mut values[base + k], &mut ext_vals[k]);
+                }
                 if ok {
-                    passed.push(ext_vals);
+                    passed.push(group as u32);
                 }
             }
             let mut rows = Vec::with_capacity(passed.len());
-            for mut ext_vals in passed {
+            for group in passed {
                 self.interrupt.tick()?;
+                let group = group as usize;
+                let base = group * width;
+                for k in 0..width {
+                    ext_vals[k] = std::mem::replace(&mut values[base + k], Value::Null);
+                }
+                for (i, (totals, call)) in
+                    groups.totals.iter_mut().zip(agg_exprs.iter()).enumerate()
+                {
+                    ext_vals[width + i] = totals.take(group, call).finalize()?;
+                }
                 rows.push(project_group(&mut ext_vals)?);
             }
             rows
         } else {
+            let mut values = values.into_iter();
             let mut ext_vals = Vec::with_capacity(ext_names.len());
             let mut rows = Vec::with_capacity(groups.len);
             for group in 0..groups.len {

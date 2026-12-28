@@ -15,6 +15,7 @@ thread_local! {
     /// How often this thread is in the count.
     static COUNTED: Cell<usize> = const { Cell::new(0) };
     static IN_PARTS: Cell<bool> = const { Cell::new(false) };
+    static FORCE_ONE_THREAD: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A thread that reads for a query. It counts until this is dropped, also after an error or a panic.
@@ -110,4 +111,22 @@ pub(crate) fn in_parts<T>(f: impl FnOnce() -> T) -> T {
 /// depends on the threads that help it, so nothing should depend on what it does there.
 pub fn scans_parts() -> bool {
     IN_PARTS.get()
+}
+
+pub(crate) fn force_one_thread() -> bool {
+    FORCE_ONE_THREAD.get()
+}
+
+/// For tests: run scans on this thread without spawning helper threads, exercising the lone-worker
+/// path even when cores are free.
+#[doc(hidden)]
+pub fn with_single_scan_thread<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCE_ONE_THREAD.set(self.0);
+        }
+    }
+    let _restore = Restore(FORCE_ONE_THREAD.replace(true));
+    f()
 }
