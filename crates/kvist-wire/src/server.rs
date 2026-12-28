@@ -22,8 +22,9 @@ use kvist_sql::extensions::PREFIX_CAT_EXTENSION;
 use kvist_sql::time_zone::{SessionZone, use_zone};
 use kvist_sql::types::{check_int_range, decode_row_into_mask, decode_row_single, encode_value};
 use kvist_sql::{
-    ChannelAction, ClientWait, ColumnInfo, CompiledFor, DataType, Interrupt, PkUpdate, QueryResult,
-    RowStream, SESSION_TERMINATED, Session, SqlError, SqlResult, TableSchema, Value, parse_one,
+    BranchTier, ChannelAction, ClientWait, ColumnInfo, CompiledFor, DataType, Interrupt, PkUpdate,
+    QueryResult, RowStream, SESSION_TERMINATED, Session, SessionLimits, SqlError, SqlResult,
+    TRANSACTION_TIMEOUT_MESSAGE, TableSchema, Value, parse_one,
 };
 use kvist_store::{CommitEvent, KvistStore, LOCK_POLL};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -73,6 +74,10 @@ fn shrink_read_bytes_buf(buf: &mut BytesMut, oversized: &mut bool) {
 }
 /// Maximum concurrent client connections per `PgWireServer` instance (prevents task/FD exhaustion).
 pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+/// Maximum named prepared statements kept per wire connection (unnamed `""` is always allowed).
+pub const MAX_PREPARED_STATEMENTS_PER_CONN: usize = 1_024;
+/// Maximum named portals kept per wire connection (unnamed `""` is always allowed).
+pub const MAX_PORTALS_PER_CONN: usize = 256;
 /// How much either side of a connection within the process can send before the other one reads it.
 const LOCAL_BUFFER_BYTES: usize = 64 * 1024;
 /// Flush `COPY ... FROM STDIN` lines in 2 MiB chunks, and
@@ -448,6 +453,8 @@ pub struct PgWireServer {
     permits: Arc<Semaphore>,
     hub: NotifyHub,
     session_epoch: Option<watch::Receiver<u64>>,
+    session_limits: SessionLimits,
+    session_limits_rx: Option<watch::Receiver<SessionLimits>>,
     telemetry: Option<Arc<BranchTelemetry>>,
     drain: Drain,
 }
@@ -492,6 +499,8 @@ impl PgWireServer {
             permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
             hub,
             session_epoch: None,
+            session_limits: SessionLimits::unlimited(),
+            session_limits_rx: None,
             telemetry: None,
             drain: Drain::default(),
         }
@@ -507,6 +516,8 @@ impl PgWireServer {
             permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
             hub,
             session_epoch: None,
+            session_limits: SessionLimits::unlimited(),
+            session_limits_rx: None,
             telemetry: None,
             drain: Drain::default(),
         }
@@ -553,6 +564,26 @@ impl PgWireServer {
     /// active sessions authenticated under an older epoch are terminated with SQLSTATE `57P01`.
     pub fn with_session_epoch(mut self, epoch: watch::Receiver<u64>) -> Self {
         self.session_epoch = Some(epoch);
+        self
+    }
+
+    /// Enforce branch-tier timeout defaults and non-overridable upper ceilings on every new
+    /// session accepted by this server.
+    pub fn with_session_limits(mut self, limits: SessionLimits) -> Self {
+        self.session_limits = limits;
+        self.session_limits_rx = None;
+        self
+    }
+
+    /// Configure server-enforced timeout limits for a [`BranchTier`].
+    pub fn with_branch_tier(self, tier: BranchTier, standard_limits: SessionLimits) -> Self {
+        self.with_session_limits(SessionLimits::resolve_for_tier(tier, standard_limits))
+    }
+
+    /// Watch live [`SessionLimits`] updates (e.g. when branch protection is toggled dynamically).
+    pub fn with_session_limits_watch(mut self, limits: watch::Receiver<SessionLimits>) -> Self {
+        self.session_limits = *limits.borrow();
+        self.session_limits_rx = Some(limits);
         self
     }
 
@@ -662,6 +693,10 @@ impl PgWireServer {
         let login_timeout = self.login_timeout;
         let hub = self.hub.clone();
         let epoch_rx = self.session_epoch.clone();
+        let limits = self
+            .session_limits_rx
+            .as_ref()
+            .map_or(self.session_limits, |rx| *rx.borrow());
         let telemetry = self.telemetry.clone();
         let drain = self.drain.clone();
         // Not in the task, or a drain could miss a connection that was just accepted.
@@ -669,7 +704,7 @@ impl PgWireServer {
         tokio::spawn(async move {
             let _permit = permit;
             let _connected = connected;
-            let login = log_in(stream, peer, resolver, auth, tls, epoch_rx.clone());
+            let login = log_in(stream, peer, resolver, auth, tls, epoch_rx.clone(), limits);
             let login = tokio::select! {
                 res = tokio::time::timeout(login_timeout, login) => {
                     res.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
@@ -1853,6 +1888,7 @@ async fn log_in(
     auth: AuthMode,
     tls: Option<TlsAcceptor>,
     mut epoch_rx: Option<watch::Receiver<u64>>,
+    limits: SessionLimits,
 ) -> std::io::Result<Option<Client>> {
     // Only the proxy on this machine may speak for someone else.
     let may_be_proxy =
@@ -1971,7 +2007,7 @@ async fn log_in(
         }
     };
 
-    let mut session = Session::new_for_database(store, branch, active_db);
+    let mut session = Session::new_for_database(store, branch, active_db).with_limits(limits);
     if branch_id.is_none() || session.branch_id() != branch_id {
         write_fatal_error_response(&mut out, "57P01", BRANCH_DELETED);
         stream.write_all(&out).await?;
@@ -2606,6 +2642,12 @@ fn check_columns(cols: &[ColumnInfo]) -> SqlResult<()> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum IdleTimeoutKind {
+    IdleInTransaction,
+    Transaction,
+}
+
 struct Connection {
     link: Link,
     session: Session,
@@ -2623,7 +2665,7 @@ struct Connection {
     /// Until then the client is new, and a drain gives it time for its first statements.
     settled: Instant,
     /// The transaction ends at this time if the client says nothing until then.
-    idle_deadline: Option<Instant>,
+    idle_deadline: Option<(Instant, IdleTimeoutKind)>,
     /// After an error in the extended protocol.
     skip_until_sync: bool,
     reported: ReportedSettings,
@@ -2820,6 +2862,9 @@ impl Connection {
                 Err(Stop::Sql(e)) => {
                     // It may have failed because the session has to end.
                     self.check_revoked()?;
+                    if e.sqlstate() == "25P04" {
+                        return Err(Stop::Fatal("25P04", e.to_string()));
+                    }
                     self.fail(&e);
                     self.skip_until_sync = true;
                     // The client may wait for it before it sends Sync.
@@ -2846,14 +2891,34 @@ impl Connection {
             let sub = (self.listener.subscription.as_mut())
                 .filter(|_| self.session.tx_status_byte() == b'I');
             let Some(sub) = sub else {
-                let Some(deadline) = self.idle_deadline.take() else {
+                let idle = self.idle_deadline.take();
+                let tx = (self.session.tx_status_byte() != b'I')
+                    .then(|| self.session.transaction_deadline())
+                    .flatten()
+                    .map(|at| (at, IdleTimeoutKind::Transaction));
+                let next_deadline = match (idle, tx) {
+                    (Some(i), Some(t)) => Some(if t.0 <= i.0 { t } else { i }),
+                    (Some(i), None) => Some(i),
+                    (None, Some(t)) => Some(t),
+                    (None, None) => None,
+                };
+                let Some((deadline, kind)) = next_deadline else {
                     return self.link.read_frame().await;
                 };
+                let timeout_err = || match kind {
+                    IdleTimeoutKind::IdleInTransaction => Stop::Fatal(
+                        "25P03",
+                        "terminating connection due to idle-in-transaction timeout".into(),
+                    ),
+                    IdleTimeoutKind::Transaction => {
+                        Stop::Fatal("25P04", TRANSACTION_TIMEOUT_MESSAGE.into())
+                    }
+                };
+                if Instant::now() >= deadline {
+                    return Err(timeout_err());
+                }
                 let frame = tokio::time::timeout_at(deadline.into(), self.link.read_frame());
-                return frame.await.unwrap_or_else(|_| {
-                    let message = "terminating connection due to idle-in-transaction timeout";
-                    Err(Stop::Fatal("25P03", message.into()))
-                });
+                return frame.await.unwrap_or_else(|_| Err(timeout_err()));
             };
             let notification = tokio::select! {
                 biased;
@@ -2938,8 +3003,23 @@ impl Connection {
         self.link.idle_from = (status == b'I').then(|| self.settled.max(Instant::now()));
         self.idle_deadline = match status {
             b'I' => None,
-            _ => (self.session.idle_in_transaction_timeout())
-                .and_then(|timeout| Instant::now().checked_add(timeout)),
+            _ => {
+                let idle = self
+                    .session
+                    .idle_in_transaction_timeout()
+                    .and_then(|timeout| Instant::now().checked_add(timeout))
+                    .map(|at| (at, IdleTimeoutKind::IdleInTransaction));
+                let tx = self
+                    .session
+                    .transaction_deadline()
+                    .map(|at| (at, IdleTimeoutKind::Transaction));
+                match (idle, tx) {
+                    (Some(i), Some(t)) => Some(if t.0 <= i.0 { t } else { i }),
+                    (Some(i), None) => Some(i),
+                    (None, Some(t)) => Some(t),
+                    (None, None) => None,
+                }
+            }
         };
         Ok(())
     }
@@ -2949,6 +3029,9 @@ impl Connection {
         if self.session.in_implicit_transaction()
             && let Err(e) = self.commit_implicit().await
         {
+            if e.sqlstate() == "25P04" {
+                return Err(Stop::Fatal("25P04", e.to_string()));
+            }
             self.fail(&e);
         }
         self.ready().await
@@ -2992,6 +3075,9 @@ impl Connection {
             Err(Stop::Sql(e)) => {
                 // It may have failed because the session has to end.
                 self.check_revoked()?;
+                if e.sqlstate() == "25P04" {
+                    return Err(Stop::Fatal("25P04", e.to_string()));
+                }
                 self.fail(&e);
             }
             res => res?,
@@ -3152,6 +3238,10 @@ impl Connection {
         Ok(format!("SELECT {sent}").into())
     }
 
+    fn named_prepared_count(&self) -> usize {
+        self.prepared.len() - usize::from(self.prepared.contains_key(""))
+    }
+
     fn forget_statement(&mut self, name: &str) {
         self.prepared.remove(name);
         if self
@@ -3187,6 +3277,15 @@ impl Connection {
             oids.push(msg.i32()?);
         }
         msg.end()?;
+        if !name.is_empty()
+            && !self.prepared.contains_key(&name)
+            && self.named_prepared_count() >= MAX_PREPARED_STATEMENTS_PER_CONN
+        {
+            return Err(SqlError::Pg {
+                code: "53200",
+                message: "too many prepared statements on this connection".into(),
+            });
+        }
         let stmt = parse_one(sql);
         let tracked = stmt
             .as_ref()
@@ -3261,6 +3360,15 @@ impl Connection {
             self.portal_count += 1;
             portal.number = self.portal_count;
         } else {
+            if !self.portals.contains_key(portal_name) && self.portals.len() >= MAX_PORTALS_PER_CONN
+            {
+                let err = SqlError::Pg {
+                    code: "53200",
+                    message: "too many portals on this connection".into(),
+                };
+                failed(&err);
+                return Err(err);
+            }
             let mut portal = Portal::new(ps);
             bind(
                 &self.session,

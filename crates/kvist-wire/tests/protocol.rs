@@ -381,9 +381,9 @@ async fn startup_settings_that_cannot_be_are_refused() {
             r#"parameter "jit" requires a Boolean value"#,
         ),
         (
-            &[("transaction_timeout", "5s")],
+            &[("idle_session_timeout", "5s")],
             "0A000",
-            r#"parameter "transaction_timeout" is not supported"#,
+            r#"parameter "idle_session_timeout" is not supported"#,
         ),
         (
             &[("replication", "database")],

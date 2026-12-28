@@ -691,16 +691,19 @@ pub fn fts_bm25_search<V: KvView + ?Sized>(
     index_id: u32,
     query: &str,
     limit: usize,
+    interrupt: &crate::interrupt::Interrupt,
 ) -> SqlResult<Vec<(Vec<u8>, f64)>> {
     const K1: f64 = 1.5;
     const B: f64 = 0.75;
 
+    interrupt.check()?;
     let terms: BTreeSet<String> = count_terms(query).0.into_keys().collect();
     if terms.is_empty() {
         return Ok(Vec::new());
     }
     let mut postings = Vec::new();
     for term in terms {
+        interrupt.tick()?;
         let prefix = fts_term_prefix(table_id, index_id, &term);
         let entries = view.kv_scan_prefix(&prefix)?;
         if !entries.is_empty() {
@@ -717,9 +720,11 @@ pub fn fts_bm25_search<V: KvView + ?Sized>(
     // Length and score of each document. The length is `None` for a leftover posting.
     let mut scores: BTreeMap<Vec<u8>, (Option<f64>, f64)> = BTreeMap::new();
     for (prefix_len, entries) in postings {
+        interrupt.tick()?;
         let df = (entries.len() as f64).min(docs);
         let idf = ((docs - df + 0.5) / (df + 0.5) + 1.0).ln();
         for (key, count) in entries {
+            interrupt.tick()?;
             let row_key = &key[prefix_len..];
             if !scores.contains_key(row_key) {
                 let raw = view.kv_get(&fts_doclen_key(table_id, index_id, row_key))?;
@@ -732,6 +737,7 @@ pub fn fts_bm25_search<V: KvView + ?Sized>(
             }
         }
     }
+    interrupt.check()?;
     let mut ranked: Vec<(Vec<u8>, f64)> = (scores.into_iter())
         .filter_map(|(key, (len, score))| len.map(|_| (key, score)))
         .collect();
@@ -1128,8 +1134,17 @@ pub fn hybrid_search_rrf<V: KvView + ?Sized>(
     rrf_k: f64,
 ) -> SqlResult<Vec<(Vec<u8>, f64)>> {
     let fetch = (limit * 4).max(32);
-    let fts_hits = fts_bm25_search(view, table_id, fts_index_id, text_query, fetch)?;
-    let vec_hits = hnsw_search(view, table_id, vec_index_id, query_vec, fetch, metric)?;
+    let interrupt = crate::interrupt::Interrupt::default();
+    let fts_hits = fts_bm25_search(view, table_id, fts_index_id, text_query, fetch, &interrupt)?;
+    let vec_hits = hnsw_search(
+        view,
+        table_id,
+        vec_index_id,
+        query_vec,
+        fetch,
+        metric,
+        &interrupt,
+    )?;
 
     let mut scores: HashMap<Vec<u8>, f64> = HashMap::new();
     for (rank, (rk, _)) in fts_hits.into_iter().enumerate() {

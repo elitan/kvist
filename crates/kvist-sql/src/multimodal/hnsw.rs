@@ -21,6 +21,7 @@ use kvist_store::WriteBatch;
 use super::{BatchOverlayView, VectorMetric, vector_distance};
 use crate::catalog::{KvView, PREFIX_VEC};
 use crate::error::{SqlError, SqlResult};
+use crate::interrupt::Interrupt;
 use crate::types::MAX_VECTOR_DIM;
 
 /// Links a new vector gets on each layer.
@@ -199,6 +200,7 @@ fn level_of(row_key: &[u8]) -> usize {
 /// The part of an index's graph that was looked at so far, with changes not yet written.
 struct Graph<'a, V: KvView + ?Sized> {
     view: &'a V,
+    interrupt: &'a Interrupt,
     prefix: Vec<u8>,
     metric: VectorMetric,
     meta: Meta,
@@ -208,17 +210,31 @@ struct Graph<'a, V: KvView + ?Sized> {
 }
 
 impl<'a, V: KvView + ?Sized> Graph<'a, V> {
-    fn open(view: &'a V, table_id: u32, index_id: u32) -> SqlResult<Option<Self>> {
+    fn open(
+        view: &'a V,
+        table_id: u32,
+        index_id: u32,
+        interrupt: &'a Interrupt,
+    ) -> SqlResult<Option<Self>> {
         let Some(meta) = view.kv_get(&meta_key(table_id, index_id))? else {
             return Ok(None);
         };
         let meta = Meta::decode(&meta)?;
-        Ok(Some(Self::with_meta(view, table_id, index_id, meta)))
+        Ok(Some(Self::with_meta(
+            view, table_id, index_id, meta, interrupt,
+        )))
     }
 
-    fn with_meta(view: &'a V, table_id: u32, index_id: u32, meta: Meta) -> Self {
+    fn with_meta(
+        view: &'a V,
+        table_id: u32,
+        index_id: u32,
+        meta: Meta,
+        interrupt: &'a Interrupt,
+    ) -> Self {
         Self {
             view,
+            interrupt,
             prefix: nodes_prefix(table_id, index_id),
             metric: meta.metric,
             meta,
@@ -342,6 +358,7 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
     fn load_all(&mut self) -> SqlResult<Vec<NodeId>> {
         let mut all = Vec::new();
         for (key, raw) in self.view.kv_scan_prefix(&self.prefix)? {
+            self.interrupt.tick()?;
             let id = self.id_of(&key[self.prefix.len()..]);
             if matches!(self.slots[id].node, SlotState::NotLoaded) {
                 self.slots[id].node = SlotState::Loaded(self.decode_node(&raw)?);
@@ -390,8 +407,10 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
     fn descend(&mut self, query: &[f32], from: NodeId, layer: usize) -> SqlResult<NodeId> {
         let mut best = self.candidate(query, from)?;
         loop {
+            self.interrupt.tick()?;
             let mut next = best.clone();
             for id in self.live_links(best.id, layer)? {
+                self.interrupt.tick()?;
                 next = next.min(self.candidate(query, id)?);
             }
             if next.id == best.id {
@@ -420,10 +439,12 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
             }
         }
         while let Some(Reverse(current)) = open.pop() {
+            self.interrupt.tick()?;
             if found.len() >= ef && found.peek().is_some_and(|worst| current > *worst) {
                 break;
             }
             for id in self.links(current.id, layer).to_vec() {
+                self.interrupt.tick()?;
                 if !seen.insert(id) || !self.load(id)? {
                     continue;
                 }
@@ -558,6 +579,7 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
     }
 
     fn insert(&mut self, row_key: &[u8], vector: &[f32]) -> SqlResult<()> {
+        self.interrupt.check()?;
         let id = self.id_of(row_key);
         if self.load(id)? {
             self.remove(id)?;
@@ -576,16 +598,19 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
         };
         let top = self.meta.max_layer;
         for layer in (level + 1..=top).rev() {
+            self.interrupt.tick()?;
             nearest = self.descend(vector, nearest, layer)?;
         }
         let mut from = vec![nearest];
         for layer in (0..=level.min(top)).rev() {
+            self.interrupt.tick()?;
             let candidates = self.search_layer(vector, &from, EF_CONSTRUCTION, layer)?;
             let links = self.choose_links(&candidates)?;
             for &other in &links {
                 self.link(id, other, layer);
             }
             for &other in &links {
+                self.interrupt.tick()?;
                 self.shrink(other, layer)?;
             }
             from = candidates.into_iter().map(|c| c.id).collect();
@@ -715,7 +740,9 @@ pub fn hnsw_insert<V: KvView + ?Sized>(
     metric: VectorMetric,
     row_key: &[u8],
     vector: &[f32],
+    interrupt: &Interrupt,
 ) -> SqlResult<()> {
+    interrupt.check()?;
     // Nodes hold the number of dimensions in 16 bits.
     if vector.len() > MAX_VECTOR_DIM {
         return Err(SqlError::Pg {
@@ -726,12 +753,12 @@ pub fn hnsw_insert<V: KvView + ?Sized>(
     batch.enable_lookup_index();
     let (changes, meta) = {
         let view = BatchOverlayView { base: view, batch };
-        let mut graph = Graph::open(&view, table_id, index_id)?.unwrap_or_else(|| {
+        let mut graph = Graph::open(&view, table_id, index_id, interrupt)?.unwrap_or_else(|| {
             let meta = Meta {
                 metric,
                 ..Meta::default()
             };
-            Graph::with_meta(&view, table_id, index_id, meta)
+            Graph::with_meta(&view, table_id, index_id, meta, interrupt)
         });
         graph.insert(row_key, vector)?;
         let meta = graph.meta.encode();
@@ -749,11 +776,13 @@ pub fn hnsw_delete<V: KvView + ?Sized>(
     table_id: u32,
     index_id: u32,
     row_key: &[u8],
+    interrupt: &Interrupt,
 ) -> SqlResult<()> {
+    interrupt.check()?;
     batch.enable_lookup_index();
     let (changes, meta) = {
         let view = BatchOverlayView { base: view, batch };
-        let Some(mut graph) = Graph::open(&view, table_id, index_id)? else {
+        let Some(mut graph) = Graph::open(&view, table_id, index_id, interrupt)? else {
             return Ok(());
         };
         let id = graph.id_of(row_key);
@@ -787,6 +816,7 @@ pub struct HnswSearch<'a, V: KvView + ?Sized> {
     graph: Option<Graph<'a, V>>,
     query: &'a [f32],
     metric: VectorMetric,
+    interrupt: &'a Interrupt,
 }
 
 impl<'a, V: KvView + ?Sized> HnswSearch<'a, V> {
@@ -796,11 +826,13 @@ impl<'a, V: KvView + ?Sized> HnswSearch<'a, V> {
         index_id: u32,
         query: &'a [f32],
         metric: VectorMetric,
+        interrupt: &'a Interrupt,
     ) -> SqlResult<Self> {
         Ok(Self {
-            graph: Graph::open(view, table_id, index_id)?,
+            graph: Graph::open(view, table_id, index_id, interrupt)?,
             query,
             metric,
+            interrupt,
         })
     }
 
@@ -816,6 +848,7 @@ impl<'a, V: KvView + ?Sized> HnswSearch<'a, V> {
     /// About the `ef` nearest vectors, nearest first. All of them, exactly, when there are no
     /// more than that or when the index was built for another distance.
     pub fn nearest(&mut self, ef: usize) -> SqlResult<Nearest> {
+        self.interrupt.check()?;
         let Some(graph) = &mut self.graph else {
             return Ok(Vec::new());
         };
@@ -825,6 +858,7 @@ impl<'a, V: KvView + ?Sized> HnswSearch<'a, V> {
             && let Some(mut from) = graph.entry_point()?
         {
             for layer in (1..=graph.meta.max_layer).rev() {
+                graph.interrupt.tick()?;
                 from = graph.descend(self.query, from, layer)?;
             }
             let found = graph.search_layer(self.query, &[from], ef, 0)?;
@@ -841,11 +875,13 @@ impl<'a, V: KvView + ?Sized> HnswSearch<'a, V> {
 
     /// The `limit` nearest vectors, by comparing all of them.
     fn exact(&self, limit: usize) -> SqlResult<Nearest> {
+        self.interrupt.check()?;
         let Some(graph) = &self.graph else {
             return Ok(Vec::new());
         };
         let mut all = Nearest::new();
         for (key, raw) in graph.view.kv_scan_prefix(&graph.prefix)? {
+            self.interrupt.tick()?;
             let (vector, _) = decode_entry(&raw, |_, _| {})?;
             let distance = vector_distance(self.query, &vector, self.metric)?;
             all.push((key[graph.prefix.len()..].to_vec(), distance));
@@ -869,8 +905,9 @@ pub fn hnsw_search<V: KvView + ?Sized>(
     query: &[f32],
     k: usize,
     metric: VectorMetric,
+    interrupt: &Interrupt,
 ) -> SqlResult<Nearest> {
-    let mut search = HnswSearch::new(view, table_id, index_id, query, metric)?;
+    let mut search = HnswSearch::new(view, table_id, index_id, query, metric, interrupt)?;
     let mut nearest = search.nearest(hnsw_search_width(k))?;
     nearest.truncate(k);
     Ok(nearest)

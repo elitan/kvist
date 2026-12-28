@@ -3,14 +3,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use kvist_core::{KvistError, Result};
-use kvist_db::KvistDbManager;
+use kvist_db::{BranchTier, KvistDbManager};
 use kvist_proxy::{BranchLifecycleController, WakeOutcome};
 use northstack::Realtime;
 use sqlx::SqlitePool;
 use tokio::io::DuplexStream;
 use uuid::Uuid;
 
-use crate::db::{BranchEventType, BranchStatus};
+use crate::db::{Branch, BranchEventType, BranchStatus};
 
 /// Connects `kvist-proxy`'s wake-on-connect lifecycle directly to
 /// `KvistDbManager`, SQLite state, and `northstack::Realtime` SSE invalidations.
@@ -30,24 +30,20 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
         let branch_id = Uuid::parse_str(branch_id_str)
             .map_err(|e| KvistError::InvalidInput(format!("invalid branch uuid: {e}")))?;
 
-        let row = sqlx::query!(
-            r#"SELECT project_id, slug, password_version, store_branch_id,
-                      status AS "status: BranchStatus"
-               FROM branches WHERE id = $1"#,
-            branch_id
-        )
-        .fetch_optional(&self.db)
-        .await
-        .map_err(|e| KvistError::Runtime(format!("db error loading branch: {e}")))?
-        .ok_or_else(|| KvistError::NotFound(format!("branch {branch_id} not found")))?;
+        let row = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, branch_id)
+            .fetch_optional(&self.db)
+            .await
+            .map_err(|e| KvistError::Runtime(format!("db error loading branch: {e}")))?
+            .ok_or_else(|| KvistError::NotFound(format!("branch {branch_id} not found")))?;
 
         let expected_store_id = row.store_branch_id.and_then(|v| u64::try_from(v).ok());
-        let (_, wake_ms) = self.kvistdb.ensure_branch_running(
+        let (_, wake_ms) = self.kvistdb.ensure_branch_running_with_tier(
             &row.project_id.to_string(),
             branch_id_str,
             &row.slug,
             row.password_version.max(1) as u64,
             expected_store_id,
+            BranchTier::from_protected(row.protected),
         )?;
         // A frozen branch still has its server, so that it starts in no time.
         if wake_ms > 0.0 || row.status != BranchStatus::Running {

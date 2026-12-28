@@ -118,13 +118,24 @@ impl Fixture {
     /// Adds to `batch` only.
     fn insert_later(&mut self, batch: &mut WriteBatch, id: usize, vector: Vec<f32>) {
         let key = key(id);
-        hnsw_insert(&self.store, batch, INDEX, self.metric, &key, &vector).unwrap();
+        let interrupt = Interrupt::default();
+        hnsw_insert(
+            &self.store,
+            batch,
+            INDEX,
+            self.metric,
+            &key,
+            &vector,
+            &interrupt,
+        )
+        .unwrap();
         self.vectors.insert(key, vector);
     }
 
     fn delete_later(&mut self, batch: &mut WriteBatch, id: usize) {
         let key = key(id);
-        hnsw_delete(&self.store, batch, INDEX.0, INDEX.1, &key).unwrap();
+        let interrupt = Interrupt::default();
+        hnsw_delete(&self.store, batch, INDEX.0, INDEX.1, &key, &interrupt).unwrap();
         self.vectors.remove(&key);
     }
 
@@ -153,9 +164,19 @@ impl Fixture {
         const QUERIES: usize = 20;
         let dim = self.vectors.values().next().map_or(1, Vec::len);
         let mut hits = 0;
+        let interrupt = Interrupt::default();
         for _ in 0..QUERIES {
             let query = random.vector(dim);
-            let found = hnsw_search(&self.store, INDEX.0, INDEX.1, &query, k, self.metric).unwrap();
+            let found = hnsw_search(
+                &self.store,
+                INDEX.0,
+                INDEX.1,
+                &query,
+                k,
+                self.metric,
+                &interrupt,
+            )
+            .unwrap();
             assert_eq!(found.len(), k.min(self.vectors.len()));
             assert!(found.is_sorted_by(|a, b| a.1 <= b.1));
             let exact = self.exact(&query, k);
@@ -267,6 +288,7 @@ fn a_search_looks_at_a_small_part_of_the_index() {
         &query,
         5,
         VectorMetric::L2,
+        &Interrupt::default(),
     )
     .unwrap();
     let reads = fixture.store.reads.get();
@@ -384,7 +406,16 @@ fn equal_vectors_do_not_split_the_graph() {
     }
     fixture.store.apply(batch);
     fixture.check();
-    let found = hnsw_search(&fixture.store, 1, 2, &[5.0, 200.0], 3, VectorMetric::L2).unwrap();
+    let found = hnsw_search(
+        &fixture.store,
+        1,
+        2,
+        &[5.0, 200.0],
+        3,
+        VectorMetric::L2,
+        &Interrupt::default(),
+    )
+    .unwrap();
     let found: Vec<_> = found.into_iter().map(|(k, _)| k).collect();
     assert_eq!(found, [key(200), key(201), key(202)]);
     for id in 0..199 {
@@ -594,15 +625,24 @@ fn concurrent_writers_keep_the_graph_whole() {
 #[test]
 fn an_empty_search_finds_nothing() {
     let store = Memory::default();
+    let interrupt = Interrupt::default();
     assert!(
-        hnsw_search(&store, 1, 2, &[1.0], 5, VectorMetric::L2)
+        hnsw_search(&store, 1, 2, &[1.0], 5, VectorMetric::L2, &interrupt)
             .unwrap()
             .is_empty()
     );
     let (fixture, _) = Fixture::with_vectors(VectorMetric::L2, 3, 2);
     assert!(
-        hnsw_search(&fixture.store, 1, 2, &[1.0, 1.0], 0, VectorMetric::L2)
-            .unwrap()
-            .is_empty()
+        hnsw_search(
+            &fixture.store,
+            1,
+            2,
+            &[1.0, 1.0],
+            0,
+            VectorMetric::L2,
+            &interrupt,
+        )
+        .unwrap()
+        .is_empty()
     );
 }

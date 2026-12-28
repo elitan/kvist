@@ -70,7 +70,10 @@ pub use executor::{
     ChannelAction, CompiledFor, CopyIn, CopyOut, JOIN_MEMORY, PART_BYTES, PkUpdate, QueryResult,
     RowLockWait, RowStream, Session,
 };
-pub use interrupt::{ClientWait, Interrupt, SESSION_TERMINATED};
+pub use interrupt::{
+    BranchTier, ClientWait, Interrupt, SESSION_TERMINATED, SessionLimits,
+    TRANSACTION_TIMEOUT_MESSAGE,
+};
 pub use interval::PgInterval;
 pub use net::PgInet;
 pub use numeric::PgNumeric;

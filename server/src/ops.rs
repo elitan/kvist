@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Datelike, Utc};
 use kvist_core::{BranchLifecycleState, KvistError, Result};
-use kvist_db::{BranchBackend, interrupted_restore};
+use kvist_db::{BranchBackend, BranchTier, interrupted_restore};
 use kvist_proxy::BranchRoute;
 use northstack::{RpcResult, ensure};
 use serde::{Deserialize, Serialize};
@@ -278,12 +278,13 @@ async fn start_branch(state: &AppState, branch: Branch) -> Result<BranchEndpoint
     let pid = branch.project_id.to_string();
     let pw_version = branch.password_version.max(1) as u64;
     let expected_store_id = branch.store_branch_id.and_then(|v| u64::try_from(v).ok());
-    let (backend, wake_ms) = state.kvistdb.ensure_branch_running(
+    let (backend, wake_ms) = state.kvistdb.ensure_branch_running_with_tier(
         &pid,
         &bid,
         &branch.slug,
         pw_version,
         expected_store_id,
+        BranchTier::from_protected(branch.protected),
     )?;
     // A frozen branch still has its server, so that it starts in no time.
     if wake_ms > 0.0 || branch.status != BranchStatus::Running {
@@ -454,12 +455,13 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
 
         for mut branch in branches {
             let expected_store_id = branch.store_branch_id.and_then(|v| u64::try_from(v).ok());
-            match state.kvistdb.ensure_branch_running(
+            match state.kvistdb.ensure_branch_running_with_tier(
                 &project.id.to_string(),
                 &branch.id.to_string(),
                 &branch.slug,
                 branch.password_version.max(1) as u64,
                 expected_store_id,
+                BranchTier::from_protected(branch.protected),
             ) {
                 Ok((_, wake_ms)) => {
                     let store_bid = branch.store_branch_id.or_else(|| {

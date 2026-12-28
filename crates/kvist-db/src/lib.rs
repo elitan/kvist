@@ -36,8 +36,8 @@ pub use ha_lease::{
 };
 pub use kvist_core::PgError;
 pub use kvist_sql::{
-    BranchDiff, Change, DataType, DiffOptions, MAX_SAMPLES, QueryResult, RowSample, SchemaChange,
-    Session, SqlError, SqlResult, TableDiff, Value,
+    BranchDiff, BranchTier, Change, DataType, DiffOptions, MAX_SAMPLES, QueryResult, RowSample,
+    SchemaChange, Session, SessionLimits, SqlError, SqlResult, TableDiff, Value,
 };
 pub use kvist_store::{
     BranchInfo, CommitId, DiffEntry, HistoryPolicy, PAGE_SIZE, RetentionTier, SnapshotInfo,
