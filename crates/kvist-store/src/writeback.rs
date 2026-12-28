@@ -226,7 +226,7 @@ mod tests {
         }
     }
 
-    const PAGES: usize = 2 * PAGES_PER_SYNC + 3;
+    const PAGES: usize = 3 * PAGES_PER_SYNC + 3;
 
     fn setup() -> (Arc<PageCache>, Arc<AsksIo>, Receiver<usize>, Sender<bool>) {
         let cache = Arc::new(PageCache::new(CacheBudget::new(1_000)));
@@ -252,7 +252,7 @@ mod tests {
         assert!(flush_all(&cache, &*io).is_err());
         assert_eq!(cache.dirty_count(), PAGES - PAGES_PER_SYNC);
 
-        [true, true]
+        [true, true, true]
             .into_iter()
             .for_each(|a| answer.send(a).unwrap());
         flush_all(&cache, &*io).unwrap();
@@ -262,7 +262,7 @@ mod tests {
         answer.send(true).unwrap();
         flush_all(&cache, &*io).unwrap();
         const N: usize = PAGES_PER_SYNC;
-        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [N, N, N, 3, 0]);
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [N, N, N, N, 3, 0]);
     }
 
     /// Each sync takes 5 ms, and says how many pages were written before it.
@@ -378,6 +378,8 @@ mod tests {
             while !writeback.shared.next.is_locked() {
                 std::thread::yield_now();
             }
+            // Long enough for the next part to be larger.
+            std::thread::sleep(Duration::from_millis(5));
             answer.send(true).unwrap();
             let is_paused = paused.recv_timeout(SOON);
             let synced_too = asked.try_recv();
