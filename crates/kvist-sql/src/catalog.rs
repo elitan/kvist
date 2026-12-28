@@ -1471,6 +1471,97 @@ pub fn encode_row_key_i64_stack(table_id: u32, pk: i64) -> [u8; 14] {
     k
 }
 
+/// Zero-allocation stack-encoded row key for single-column UUID primary keys (22 bytes).
+#[inline]
+pub fn encode_row_key_uuid_stack(table_id: u32, pk: uuid::Uuid) -> [u8; 22] {
+    let mut k = [0u8; 22];
+    k[0] = PREFIX_ROW;
+    k[1..5].copy_from_slice(&table_id.to_be_bytes());
+    k[5] = 0x06;
+    k[6..22].copy_from_slice(pk.as_bytes());
+    k
+}
+
+/// Stack-backed row-key builder matching [`encode_row_key`] byte-for-byte without heap
+/// allocation for keys up to 96 bytes.
+pub struct RowKeyBuf {
+    stack: [u8; 96],
+    len: usize,
+    heap: Vec<u8>,
+}
+
+impl RowKeyBuf {
+    #[inline]
+    pub fn new(table_id: u32) -> Self {
+        let mut stack = [0u8; 96];
+        stack[0] = PREFIX_ROW;
+        stack[1..5].copy_from_slice(&table_id.to_be_bytes());
+        Self {
+            stack,
+            len: 5,
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if self.heap.is_empty() && self.len + bytes.len() <= self.stack.len() {
+            self.stack[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+        } else {
+            if self.heap.is_empty() {
+                self.heap.reserve(self.len + bytes.len());
+                self.heap.extend_from_slice(&self.stack[..self.len]);
+            }
+            self.heap.extend_from_slice(bytes);
+        }
+    }
+
+    #[inline]
+    pub fn push_i64(&mut self, v: i64) {
+        let mut buf = [0u8; 9];
+        buf[0] = 0x02;
+        let u = (v as u64) ^ (1u64 << 63);
+        buf[1..9].copy_from_slice(&u.to_be_bytes());
+        self.push_bytes(&buf);
+    }
+
+    #[inline]
+    pub fn push_uuid(&mut self, v: uuid::Uuid) {
+        let mut buf = [0u8; 17];
+        buf[0] = 0x06;
+        buf[1..17].copy_from_slice(v.as_bytes());
+        self.push_bytes(&buf);
+    }
+
+    #[inline]
+    pub fn push_text(&mut self, s: &str) {
+        self.push_bytes(&[0x04]);
+        let bytes = s.as_bytes();
+        if !bytes.contains(&0x00) {
+            self.push_bytes(bytes);
+        } else {
+            for &b in bytes {
+                if b == 0x00 {
+                    self.push_bytes(&[0x00, 0xFF]);
+                } else {
+                    self.push_bytes(&[b]);
+                }
+            }
+        }
+        self.push_bytes(&[0x00, 0x00]);
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        if self.heap.is_empty() {
+            &self.stack[..self.len]
+        } else {
+            &self.heap
+        }
+    }
+}
+
 pub fn encode_implicit_row_key(table_id: u32, rowid: u64) -> Vec<u8> {
     encode_row_key(table_id, &[Value::Int64(rowid as i64)])
 }
@@ -3604,6 +3695,42 @@ mod tests {
             violations.is_empty(),
             "raw row decoders called outside RowDecoder:\n{}",
             violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn stack_row_key_helpers_match_encode_row_key() {
+        let u = uuid::Uuid::parse_str("12345678-9abc-4def-8012-3456789abcde").unwrap();
+        assert_eq!(
+            encode_row_key_uuid_stack(7, u).as_slice(),
+            encode_row_key(7, &[Value::Uuid(u)]).as_slice()
+        );
+
+        let long_text = "x".repeat(140);
+        for s in ["", "plain", "åäö雪", "a\0b", long_text.as_str()] {
+            let mut b = RowKeyBuf::new(42);
+            b.push_text(s);
+            assert_eq!(
+                b.as_slice(),
+                encode_row_key(42, &[Value::Text(s.into())]).as_slice()
+            );
+        }
+
+        let mut comp = RowKeyBuf::new(99);
+        comp.push_i64(-12345);
+        comp.push_uuid(u);
+        comp.push_text(&long_text);
+        assert_eq!(
+            comp.as_slice(),
+            encode_row_key(
+                99,
+                &[
+                    Value::Int64(-12345),
+                    Value::Uuid(u),
+                    Value::Text(long_text.clone()),
+                ]
+            )
+            .as_slice()
         );
     }
 }
