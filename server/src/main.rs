@@ -1,26 +1,3 @@
-#[cfg(all(feature = "jemalloc", target_os = "linux", not(target_env = "musl")))]
-mod allocator {
-    use core::ffi::c_char;
-
-    #[global_allocator]
-    static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-    #[repr(transparent)]
-    struct MallocConf(*const c_char);
-
-    // SAFETY: points to a `'static` immutable NUL-terminated C string literal.
-    unsafe impl Sync for MallocConf {}
-
-    // Prefixed symbol (`_rjem_malloc_conf`) used by `tikv-jemalloc-sys` when
-    // `unprefixed_malloc_on_supported_platforms` is disabled. `cache_oblivious`
-    // is disabled at compile time via the `disable_cache_oblivious` feature
-    // because jemalloc 5.3 rejects it as a runtime `malloc_conf` option.
-    #[allow(non_upper_case_globals)]
-    #[unsafe(export_name = "_rjem_malloc_conf")]
-    #[used]
-    static malloc_conf: MallocConf = MallocConf(c"dirty_decay_ms:5000,muzzy_decay_ms:0".as_ptr());
-}
-
 use std::time::Duration;
 
 use kvist_db::handoff::Inherited;
@@ -31,6 +8,9 @@ use server::run::Mode;
 
 /// How long work that nobody waits for can hold up the exit.
 const EXIT_GRACE: Duration = Duration::from_secs(1);
+
+#[global_allocator]
+static ALLOCATOR: kvist_db::allocator::Allocator = kvist_db::allocator::Allocator;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -50,6 +30,7 @@ fn main() -> anyhow::Result<()> {
         Some(_) => unsafe { Inherited::take() }?,
         None => Inherited::default(),
     };
+    kvist_db::allocator::return_memory_when_idle();
     let cfg = KvistRuntimeConfig::from_env();
     // All projects are in this process. A `kvistdb` may be one of many on its machine.
     kvist_db::share_part_of_memory();

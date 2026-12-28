@@ -11,7 +11,7 @@ path = "src/bin/kvistdb.rs"
 
 [features]
 default = ["jemalloc"]
-jemalloc = ["dep:tikv-jemallocator"]
+jemalloc = ["dep:tikv-jemalloc-sys", "dep:tikv-jemallocator"]
 
 [dependencies]
 kvist-core.workspace = true
@@ -39,6 +39,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 ts-rs.workspace = true
 
 [target.'cfg(all(target_os = "linux", not(target_env = "musl")))'.dependencies]
+tikv-jemalloc-sys = { workspace = true, optional = true }
 tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
