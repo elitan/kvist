@@ -520,13 +520,29 @@ fn format_syntax(name: &str, args: &[Expr]) -> Option<String> {
             Some(regclass_literal(name))
         }
         ("__kvist_regclass" | "__kvist_regclass_text", _) => cast("regclass"),
+        ("__kvist_regclass_array", _) => cast("regclass[]"),
         ("__kvist_regtype", _) => cast("regtype"),
         ("__kvist_regtype_array", _) => cast("regtype[]"),
         ("__kvist_regnamespace", _) => cast("regnamespace"),
+        ("__kvist_regnamespace_array", _) => cast("regnamespace[]"),
         ("__kvist_regproc" | "__kvist_regproc_text" | "__kvist_regproc_oid", _) => cast("regproc"),
+        ("__kvist_regproc_array", _) => cast("regproc[]"),
         ("__kvist_regprocedure" | "__kvist_regprocedure_text" | "__kvist_regprocedure_oid", _) => {
             cast("regprocedure")
         }
+        ("__kvist_regprocedure_array", _) => cast("regprocedure[]"),
+        ("__kvist_regrole", _) => cast("regrole"),
+        ("__kvist_regrole_array", _) => cast("regrole[]"),
+        ("__kvist_regconfig", _) => cast("regconfig"),
+        ("__kvist_regconfig_array", _) => cast("regconfig[]"),
+        ("__kvist_regdictionary", _) => cast("regdictionary"),
+        ("__kvist_regdictionary_array", _) => cast("regdictionary[]"),
+        ("__kvist_regoper", _) => cast("regoper"),
+        ("__kvist_regoper_array", _) => cast("regoper[]"),
+        ("__kvist_regoperator", _) => cast("regoperator"),
+        ("__kvist_regoperator_array", _) => cast("regoperator[]"),
+        ("__kvist_regcollation", _) => cast("regcollation"),
+        ("__kvist_regcollation_array", _) => cast("regcollation[]"),
         ("__kvist_distinct_from", [a, b]) => Some(compare(a, "", b)),
         ("__kvist_not_distinct_from", [a, b]) => Some(compare(a, "NOT ", b)),
         (COMPARE_ROWS, [Expr::Literal(Value::Text(op)), a, b]) => {
@@ -558,7 +574,16 @@ fn format_syntax(name: &str, args: &[Expr]) -> Option<String> {
         (VARIADIC_ARG, [array]) => Some(format!("VARIADIC {}", sql(array))),
         ("__kvist_row", items) => Some(format!("ROW({})", list(items, ", ", sql))),
         ("extract", [Expr::Literal(Value::Text(field)), from]) => {
-            Some(format!("EXTRACT({field} FROM {})", sql(from)))
+            let is_ident = !field.is_empty()
+                && field
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            let f = if is_ident {
+                field.clone()
+            } else {
+                format!("'{}'", field.replace('\'', "''"))
+            };
+            Some(format!("EXTRACT({f} FROM {})", sql(from)))
         }
         ("overlay", [text, new, from, count @ ..]) if count.len() < 2 => {
             let count = count.first().map(|n| format!(" FOR {}", sql(n)));

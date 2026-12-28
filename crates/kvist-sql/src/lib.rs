@@ -43,6 +43,8 @@ mod parameters;
 pub mod parser;
 mod partial_index;
 pub mod pg_catalog;
+mod pgcrypto;
+mod pgcrypto_tables;
 pub mod planner;
 pub mod plpgsql;
 mod range_scan;

@@ -81,9 +81,7 @@ CREATE CONSTRAINT TRIGGER t AFTER INSERT ON users FOR EACH ROW EXECUTE FUNCTION 
 -- Functions
 SELECT to_date('2026', 'YYYY');
 SELECT age(now());
-SELECT ts_headline('one two', to_tsquery('one'));
 SELECT to_tsvector('german', 'Haus');
-SELECT crypt('a', gen_salt('bf'));
 SELECT uuid_generate_v1();
 SELECT ST_MakePoint(1, 2, 3);
 SELECT ST_Buffer('POINT(1 2)'::geometry, 1);
@@ -291,7 +289,7 @@ EXECUTE FUNCTION touch();
 |---|---|
 | `vector` | [Vector search](#full-text-and-vector-search) |
 | `pg_trgm` | All functions and operators, except `<<->` and its variants. Indexes with `gin_trgm_ops` or `gist_trgm_ops` |
-| `pgcrypto` | `digest`, `gen_random_bytes` and `gen_random_uuid` |
+| `pgcrypto` | `digest`, `gen_random_bytes`, `gen_random_uuid`, `gen_salt` (`bf`, `md5`) and `crypt` |
 | `rum` | Indexes on `TSVECTOR` columns, for `@@`. They are the same as `gin` indexes |
 | `uuid-ossp` | `uuid_generate_v4` |
 | `plpgsql` | The language of [functions](#functions) and triggers. Always installed |

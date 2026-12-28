@@ -5,12 +5,14 @@
 
 mod execute;
 pub mod functions;
+mod headline;
 mod query;
 mod rank;
 mod stem;
 mod tokenize;
 mod vector;
 
+pub use headline::{HeadlineOptions, headline};
 pub use query::{Node, Term, TsQuery};
 pub use rank::{Weights, rank, rank_cover_density};
 pub use vector::{Lexeme, Position, TsVector, Weight};
@@ -36,8 +38,8 @@ impl Config {
         let folded = name.trim().to_ascii_lowercase();
         let folded = folded.replace('"', "");
         match folded.strip_prefix("pg_catalog.").unwrap_or(&folded) {
-            "english" => Ok(Self::English),
-            "simple" => Ok(Self::Simple),
+            "english" | "13748" => Ok(Self::English),
+            "simple" | "3765" => Ok(Self::Simple),
             _ => Err(SqlError::Pg {
                 code: "42704",
                 message: format!("text search configuration \"{name}\" does not exist"),

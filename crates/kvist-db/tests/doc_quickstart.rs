@@ -431,7 +431,7 @@ async fn known_gaps_are_still_gaps() {
     let page = read("docs/sql.md");
     let blocks = blocks(section(&page, GAPS), "sql");
     let gaps: Vec<String> = blocks.iter().flat_map(|block| statements(block)).collect();
-    assert!(gaps.len() >= 40, "only found {} statements", gaps.len());
+    assert!(gaps.len() >= 35, "only found {} statements", gaps.len());
     let mut unexpected = Vec::new();
     for sql in gaps {
         match db.simple_query(&sql).await {

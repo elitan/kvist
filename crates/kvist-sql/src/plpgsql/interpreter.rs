@@ -784,6 +784,17 @@ impl<'a, 'h> Frame<'a, 'h> {
                 return Ok((Datum::Record(Record::new(columns, Some(values))), None));
             }
             Plan::Expr(expr) => self.with_params(&bound, |host, params| host.eval(expr, params))?,
+            Plan::DeferredError {
+                code,
+                message,
+                fields,
+            } => {
+                return Err(SqlError::from_parts(
+                    code,
+                    message.clone(),
+                    fields.as_deref(),
+                ));
+            }
             Plan::Statement(stmt) => {
                 let execute = |host: &mut dyn PlPgSqlHost, params: &Params| {
                     host.execute(stmt, params, Some(2))
@@ -832,8 +843,20 @@ impl<'a, 'h> Frame<'a, 'h> {
     /// Run a command as it is written.
     fn run(&mut self, sql: &'a Sql, max_rows: Option<usize>) -> SqlResult<QueryResult> {
         let bound = self.binding(sql)?;
-        let Plan::Statement(stmt) = &bound.plan else {
-            return Err(SqlError::internal("expected an SQL command"));
+        let stmt = match &bound.plan {
+            Plan::Statement(stmt) => stmt,
+            Plan::DeferredError {
+                code,
+                message,
+                fields,
+            } => {
+                return Err(SqlError::from_parts(
+                    code,
+                    message.clone(),
+                    fields.as_deref(),
+                ));
+            }
+            _ => return Err(SqlError::internal("expected an SQL command")),
         };
         check_command(stmt, false)?;
         self.with_params(&bound, |host, params| host.execute(stmt, params, max_rows))
@@ -869,6 +892,13 @@ impl<'a, 'h> Frame<'a, 'h> {
             let params = params(&args, &bound.params, &|v| format!("${}", v + 1), false)?;
             match bound.plan {
                 Plan::Statement(stmt) => (vec![*stmt], params),
+                Plan::DeferredError {
+                    code,
+                    message,
+                    fields,
+                } => {
+                    return Err(SqlError::from_parts(code, message, fields.as_deref()));
+                }
                 _ => return Err(SqlError::internal("expected an SQL command")),
             }
         } else if args.is_empty() {
@@ -1278,6 +1308,15 @@ impl<'a, 'h> Frame<'a, 'h> {
         match query {
             Query::Static(sql) => match &sql.bound.plan {
                 Plan::Statement(stmt) if returns_rows(stmt) => self.run(sql, None),
+                Plan::DeferredError {
+                    code,
+                    message,
+                    fields,
+                } => Err(SqlError::from_parts(
+                    code,
+                    message.clone(),
+                    fields.as_deref(),
+                )),
                 _ => Err(not_a_query()),
             },
             Query::Dynamic(dynamic) => self.run_dynamic(dynamic, Some(not_a_query)),
@@ -1361,8 +1400,20 @@ impl<'a, 'h> Frame<'a, 'h> {
     }
 
     fn command(&mut self, sql: &'a Sql, into: Option<&'a Destination>) -> SqlResult<()> {
-        let Plan::Statement(stmt) = &sql.bound.plan else {
-            return Err(SqlError::internal("expected an SQL command"));
+        let stmt = match &sql.bound.plan {
+            Plan::Statement(stmt) => stmt,
+            Plan::DeferredError {
+                code,
+                message,
+                fields,
+            } => {
+                return Err(SqlError::from_parts(
+                    code,
+                    message.clone(),
+                    fields.as_deref(),
+                ));
+            }
+            _ => return Err(SqlError::internal("expected an SQL command")),
         };
         if let (Statement::Call(_), None) = (&**stmt, into) {
             return self.call_procedure(sql);
@@ -2016,7 +2067,7 @@ fn bind_records(text: &str, args: &[Slot]) -> SqlResult<Bound> {
     let tokens = tokenize(text).map_err(|(_, e)| e)?;
     let is_variable = |name: &str| scopes.resolve(&[name.to_string()]).is_some();
     let source = sql_text(text, &tokens, is_variable);
-    let sql = Sql::new(0, source, SqlKind::Command, &scopes)?;
+    let sql = Sql::new(0, source, SqlKind::Command, &scopes, false)?;
     let Some(late) = &sql.late else {
         return Ok(*sql.bound);
     };

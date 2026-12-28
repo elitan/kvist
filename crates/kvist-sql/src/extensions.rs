@@ -157,6 +157,7 @@ pub(crate) fn undefined_function(name: &str, args: &[Value]) -> SqlError {
 pub fn result_type(name: &str) -> Option<DataType> {
     match name {
         "digest" | "gen_random_bytes" => Some(DataType::Bytea),
+        "gen_salt" | "crypt" => Some(DataType::Text),
         _ => trgm::result_type(name),
     }
 }
@@ -164,16 +165,27 @@ pub fn result_type(name: &str) -> Option<DataType> {
 /// Calls a function that `result_type` knows.
 pub(crate) fn call(name: &str, args: &[Value]) -> SqlResult<Value> {
     match (name, args) {
-        ("digest", [Value::Null, _] | [_, Value::Null]) | ("gen_random_bytes", [Value::Null]) => {
-            Ok(Value::Null)
-        }
+        ("digest", [Value::Null, _] | [_, Value::Null])
+        | ("gen_random_bytes", [Value::Null])
+        | ("gen_salt", [Value::Null] | [Value::Null, _] | [_, Value::Null])
+        | ("crypt", [Value::Null, _] | [_, Value::Null]) => Ok(Value::Null),
         ("digest", [Value::Text(data), Value::Text(kind)]) => digest(data.as_bytes(), kind),
         ("digest", [Value::Bytea(data), Value::Text(kind)]) => digest(data, kind),
         ("gen_random_bytes", [count]) => {
             let count = count.cast_to(&DataType::Int4)?.as_i64()?.unwrap_or(0);
             random_bytes(count)
         }
-        ("digest" | "gen_random_bytes", _) => Err(undefined_function(name, args)),
+        ("gen_salt", [Value::Text(kind)]) => crate::pgcrypto::gen_salt(kind, None).map(Value::Text),
+        ("gen_salt", [Value::Text(kind), iter_count]) => {
+            let count = iter_count.cast_to(&DataType::Int4)?.as_i64()?;
+            crate::pgcrypto::gen_salt(kind, count).map(Value::Text)
+        }
+        ("crypt", [Value::Text(password), Value::Text(salt)]) => {
+            crate::pgcrypto::crypt(password, salt).map(Value::Text)
+        }
+        ("digest" | "gen_random_bytes" | "gen_salt" | "crypt", _) => {
+            Err(undefined_function(name, args))
+        }
         _ => trgm::call(name, args),
     }
 }

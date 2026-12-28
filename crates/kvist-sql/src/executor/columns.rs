@@ -215,6 +215,7 @@ pub fn find_mutable_call(expr: &Expr) -> Option<String> {
             "random"
                 | "gen_random_uuid"
                 | "gen_random_bytes"
+                | "gen_salt"
                 | "show_limit"
                 | "uuid_generate_v4"
                 | "uuidv7"
@@ -236,6 +237,7 @@ pub fn find_mutable_call(expr: &Expr) -> Option<String> {
                 | "version"
                 | "to_char"
                 | "pg_sleep"
+                | "pg_notify"
                 | "concat"
                 | "concat_ws"
                 | "format"
@@ -250,7 +252,7 @@ pub fn find_mutable_call(expr: &Expr) -> Option<String> {
                 | "pg_postmaster_start_time"
         );
         // Without a configuration these take the one of the session.
-        let uses_config = args.len() == 1
+        let uses_config = (args.len() == 1
             && matches!(
                 name.as_str(),
                 "to_tsvector"
@@ -258,7 +260,18 @@ pub fn find_mutable_call(expr: &Expr) -> Option<String> {
                     | "plainto_tsquery"
                     | "phraseto_tsquery"
                     | "websearch_to_tsquery"
-            );
+            ))
+            || (name == "ts_headline"
+                && (args.len() == 2
+                    || (args.len() == 3
+                        && !matches!(
+                            &args[0],
+                            Expr::Function { name, .. } if name == "__kvist_regconfig"
+                        )
+                        && !matches!(
+                            &args[0],
+                            Expr::Literal(Value::Text(s)) if crate::tsearch::Config::from_name(s).is_ok()
+                        ))));
         if is_mutable
             || (name == "age" && args.len() == 1)
             || uses_config

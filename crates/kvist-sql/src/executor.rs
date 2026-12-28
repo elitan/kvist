@@ -1410,6 +1410,8 @@ pub struct Session {
     /// Deferred `set_config(name, val, is_local)` updates collected while evaluating expressions.
     /// `None` means reset to default (NULL passed to `set_config`); `Some(v)` stores `v` literally.
     pending_settings: RefCell<Vec<(String, Option<String>, bool)>>,
+    /// Deferred `pg_notify(channel, payload)` notifications collected while evaluating expressions.
+    pending_notifications: RefCell<Vec<ChannelAction>>,
     /// 1-nanosecond per-session schema cache invalidated automatically on DDL (`catalog`).
     schema_cache: RefCell<(u64, HashMap<String, Arc<TableSchema>>)>,
     /// Columns of the virtual tables that queries named so far. They never change.
@@ -1689,6 +1691,7 @@ impl Session {
             startup_settings: HashMap::new(),
             known_custom_settings: RefCell::new(HashSet::new()),
             pending_settings: RefCell::new(Vec::new()),
+            pending_notifications: RefCell::new(Vec::new()),
             outer_scope: RefCell::default(),
             in_statement: false,
             statement: RefCell::default(),
@@ -3375,7 +3378,10 @@ impl Session {
             // Also `GRANT` and others that have no effect.
             Statement::Empty => Ok(QueryResult::empty("")),
         };
-        if res.is_ok() && !self.pending_settings.get_mut().is_empty() {
+        if res.is_ok()
+            && (!self.pending_settings.get_mut().is_empty()
+                || !self.pending_notifications.get_mut().is_empty())
+        {
             // Those of functions came earlier.
             self.end_functions(Ok(()))?;
         }
@@ -3383,6 +3389,12 @@ impl Session {
         if res.is_ok() {
             for (k, v, is_local) in pending {
                 self.apply_set_config(&k, v.as_deref(), is_local)?;
+            }
+        }
+        let pending_notifies = std::mem::take(&mut *self.pending_notifications.borrow_mut());
+        if res.is_ok() {
+            for action in pending_notifies {
+                self.add_channel_action(action)?;
             }
         }
         // Names in catalog tables are only looked up when a row needs them.
@@ -9812,7 +9824,10 @@ impl Session {
             Expr::Function { name, args, .. }
                 if matches!(
                     name.as_str(),
-                    "__kvist_regclass" | "__kvist_regclass_text" | "__kvist_regclass_oid"
+                    "__kvist_regclass"
+                        | "__kvist_regclass_text"
+                        | "__kvist_regclass_oid"
+                        | "__kvist_regclass_array"
                 ) =>
             {
                 let v = if let Some(a0) = args.first() {
@@ -9820,6 +9835,9 @@ impl Session {
                 } else {
                     Value::Null
                 };
+                if name == "__kvist_regclass_array" {
+                    return eval_reg_array(v, |text| self.relation_oid(text));
+                }
                 match v {
                     Value::Null => Ok(Value::Null),
                     Value::Int64(oid) if name == "__kvist_regclass_oid" => Ok(Value::Int64(oid)),
@@ -9842,6 +9860,9 @@ impl Session {
                     return Ok(Value::Null);
                 }
                 let with_args = name.starts_with("__kvist_regprocedure");
+                if name.ends_with("_array") {
+                    return eval_reg_array(v, |text| self.function_with_name(text, with_args));
+                }
                 let is_given = matches!(args[0], Expr::Literal(_) | Expr::Param(_));
                 let oid = match v {
                     Value::Int64(oid) => oid,
@@ -9881,68 +9902,60 @@ impl Session {
                 if name == "__kvist_regtype" {
                     Ok(Value::Int64(parse_regtype_oid(&v.to_pg_text())?))
                 } else {
-                    let mut items: Vec<Value> = Vec::new();
-                    match v {
-                        Value::Array(arr) => {
-                            for el in arr {
-                                items.push(Value::Int64(parse_regtype_oid(&el.to_pg_text())?));
-                            }
-                        }
-                        other => {
-                            let s = other.to_pg_text();
-                            let inner = s
-                                .trim()
-                                .strip_prefix('{')
-                                .and_then(|x| x.strip_suffix('}'))
-                                .unwrap_or(s.trim());
-                            if !inner.is_empty() {
-                                for part in inner.split(',') {
-                                    items.push(Value::Int64(parse_regtype_oid(part)?));
-                                }
-                            }
-                        }
-                    }
-                    Ok(Value::Array(items))
+                    eval_reg_array(v, parse_regtype_oid)
                 }
             }
-            Expr::Function { name, args, .. } if name == "__kvist_regnamespace" => {
+            Expr::Function { name, args, .. }
+                if name == "__kvist_regnamespace" || name == "__kvist_regnamespace_array" =>
+            {
                 let v = if let Some(a0) = args.first() {
                     self.eval_expr_full(a0, env, ctes)?
                 } else {
                     Value::Null
                 };
+                if name == "__kvist_regnamespace_array" {
+                    return eval_reg_array(v, |text| self.resolve_namespace_oid(text));
+                }
                 match v {
                     Value::Null => Ok(Value::Null),
                     Value::Int64(oid) => Ok(Value::Int64(oid)),
-                    other => {
-                        let s = other.to_pg_text();
-                        let sname = s.trim().trim_matches('"');
-                        if let Ok(oid) = sname.parse::<i64>() {
-                            return Ok(Value::Int64(oid));
-                        }
-                        let oid = self.with_view(|vw| {
-                            if sname.eq_ignore_ascii_case("pg_catalog") {
-                                return Ok(Some(11i64));
-                            }
-                            if sname.eq_ignore_ascii_case("public") {
-                                return Ok(Some(2200i64));
-                            }
-                            if sname.eq_ignore_ascii_case("information_schema") {
-                                return Ok(Some(13000i64));
-                            }
-                            if load_schema(vw, sname)?.is_some() {
-                                Ok(Some(crate::catalog::schema_oid(vw, sname)))
-                            } else {
-                                Ok(None)
-                            }
-                        })?;
-                        match oid {
-                            Some(id) => Ok(Value::Int64(id)),
-                            None => Err(SqlError::Pg {
-                                code: "3F000",
-                                message: format!("schema \"{sname}\" does not exist"),
-                            }),
-                        }
+                    other => self
+                        .resolve_namespace_oid(&other.to_pg_text())
+                        .map(Value::Int64),
+                }
+            }
+            Expr::Function { name, args, .. }
+                if matches!(
+                    name.as_str(),
+                    "__kvist_regrole"
+                        | "__kvist_regrole_array"
+                        | "__kvist_regconfig"
+                        | "__kvist_regconfig_array"
+                        | "__kvist_regdictionary"
+                        | "__kvist_regdictionary_array"
+                        | "__kvist_regoper"
+                        | "__kvist_regoper_array"
+                        | "__kvist_regoperator"
+                        | "__kvist_regoperator_array"
+                        | "__kvist_regcollation"
+                        | "__kvist_regcollation_array"
+                ) =>
+            {
+                let v = if let Some(a0) = args.first() {
+                    self.eval_expr_full(a0, env, ctes)?
+                } else {
+                    Value::Null
+                };
+                let is_array = name.ends_with("_array");
+                let base = name.strip_suffix("_array").unwrap_or(name);
+                let resolve = |text: &str| resolve_other_reg_oid(base, text);
+                if is_array {
+                    eval_reg_array(v, resolve)
+                } else {
+                    match v {
+                        Value::Null => Ok(Value::Null),
+                        Value::Int64(oid) => Ok(Value::Int64(oid)),
+                        other => resolve(&other.to_pg_text()).map(Value::Int64),
                     }
                 }
             }
@@ -9982,6 +9995,9 @@ impl Session {
                         | "pg_get_triggerdef"
                         | "pg_trigger_depth"
                         | "pg_sleep"
+                        | "pg_notify"
+                        | "pg_basetype"
+                        | "pg_relation_is_updatable"
                 ) =>
             {
                 let lname = name.to_ascii_lowercase();
@@ -10110,6 +10126,9 @@ impl Session {
                     "pg_get_triggerdef" => self.trigger_text(&vals),
                     "pg_trigger_depth" => Ok(Value::Int64(self.trigger_depth.get())),
                     "pg_sleep" => self.sleep(&vals),
+                    "pg_notify" => self.eval_pg_notify(&vals),
+                    "pg_basetype" => self.eval_pg_basetype(&vals),
+                    "pg_relation_is_updatable" => self.eval_pg_relation_is_updatable(&vals),
                     "set_limit" => {
                         let [limit] = &vals[..] else {
                             return Err(crate::extensions::undefined_function(&lname, &vals));
@@ -10381,6 +10400,185 @@ impl Session {
     /// True when the running statement cannot change session settings.
     pub(super) fn settings_are_fixed(&self) -> bool {
         !self.settings_may_change.get() && self.pending_settings.borrow().is_empty()
+    }
+
+    fn resolve_namespace_oid(&self, raw: &str) -> SqlResult<i64> {
+        let trimmed = raw.trim();
+        let sname = if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+            trimmed[1..trimmed.len() - 1].replace("\"\"", "\"")
+        } else {
+            trimmed.to_ascii_lowercase()
+        };
+        if let Ok(oid) = sname.parse::<i64>() {
+            return Ok(oid);
+        }
+        let oid = self.with_view(|vw| {
+            if sname.eq_ignore_ascii_case("pg_catalog") {
+                return Ok(Some(11i64));
+            }
+            if sname.eq_ignore_ascii_case("public") {
+                return Ok(Some(2200i64));
+            }
+            if sname.eq_ignore_ascii_case("information_schema") {
+                return Ok(Some(13000i64));
+            }
+            if load_schema(vw, &sname)?.is_some() {
+                Ok(Some(crate::catalog::schema_oid(vw, &sname)))
+            } else {
+                Ok(None)
+            }
+        })?;
+        match oid {
+            Some(id) => Ok(id),
+            None => Err(SqlError::Pg {
+                code: "3F000",
+                message: format!("schema \"{sname}\" does not exist"),
+            }),
+        }
+    }
+
+    fn eval_pg_notify(&self, vals: &[Value]) -> SqlResult<Value> {
+        let [channel_val, payload_val] = vals else {
+            return Err(crate::extensions::undefined_function("pg_notify", vals));
+        };
+        count_volatile_call();
+        if channel_val.is_null() {
+            return Ok(Value::Text(String::new()));
+        }
+        let channel = channel_val.to_pg_text();
+        if channel.is_empty() {
+            return Err(SqlError::Pg {
+                code: "22023",
+                message: "channel name cannot be empty".into(),
+            });
+        }
+        let payload = if payload_val.is_null() {
+            String::new()
+        } else {
+            payload_val.to_pg_text()
+        };
+        if payload.len() >= 8000 {
+            return Err(SqlError::Pg {
+                code: "22023",
+                message: "payload string too long".into(),
+            });
+        }
+        self.pending_notifications
+            .borrow_mut()
+            .push(ChannelAction::Notify { channel, payload });
+        Ok(Value::Text(String::new()))
+    }
+
+    fn eval_pg_basetype(&self, vals: &[Value]) -> SqlResult<Value> {
+        let [arg] = vals else {
+            return Err(crate::extensions::undefined_function("pg_basetype", vals));
+        };
+        if arg.is_null() {
+            return Ok(Value::Null);
+        }
+        let oid = match arg {
+            Value::Int64(oid) => *oid,
+            Value::Text(s) => {
+                if let Ok(oid) = s.trim().parse::<i64>() {
+                    oid
+                } else {
+                    let catalog = self.catalog()?;
+                    let enums = self.with_view(|v| catalog.enums(v))?;
+                    self.type_oid(s, enums)?
+                }
+            }
+            other => other.as_i64()?.unwrap_or(0),
+        };
+        if oid <= 0 {
+            return Ok(Value::Int64(0));
+        }
+        if crate::pg_catalog::is_known_base_type_oid(oid) {
+            return Ok(Value::Int64(oid));
+        }
+        let exists = self.with_catalog(|catalog, vw| {
+            let enums = catalog.enums(vw)?;
+            for i in 0..enums.len() {
+                if crate::pg_catalog::enum_type_oid(i) == oid
+                    || crate::pg_catalog::enum_array_type_oid(i) == oid
+                {
+                    return Ok(true);
+                }
+            }
+            for t in crate::catalog::list_composites(vw)? {
+                let comp_oid = crate::pg_catalog::table_oid(t.id);
+                let arr_oid = crate::pg_catalog::composite_array_type_oid(&RowType::named(t));
+                if comp_oid == oid || arr_oid == oid {
+                    return Ok(true);
+                }
+            }
+            if catalog
+                .heads(vw)?
+                .iter()
+                .any(|t| crate::pg_catalog::table_oid(t.id) == oid)
+            {
+                return Ok(true);
+            }
+            if (0..catalog.views(vw)?.len()).any(|i| crate::pg_catalog::view_oid(i) == oid) {
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
+        Ok(Value::Int64(if exists { oid } else { 0 }))
+    }
+
+    fn eval_pg_relation_is_updatable(&self, vals: &[Value]) -> SqlResult<Value> {
+        let [rel, inc_triggers] = vals else {
+            return Err(crate::extensions::undefined_function(
+                "pg_relation_is_updatable",
+                vals,
+            ));
+        };
+        if rel.is_null() || inc_triggers.is_null() {
+            return Ok(Value::Null);
+        }
+        let oid = match rel {
+            Value::Int64(oid) => *oid,
+            Value::Text(name) => self.relation_oid(name)?,
+            other => other.as_i64()?.unwrap_or(0),
+        };
+        let include_triggers = inc_triggers
+            .cast_to(&DataType::Bool)?
+            .as_bool()?
+            .unwrap_or(false);
+        let mask = self.with_catalog(|catalog, vw| {
+            if catalog
+                .heads(vw)?
+                .iter()
+                .any(|t| crate::pg_catalog::table_oid(t.id) == oid)
+            {
+                // CMD_UPDATE (4) | CMD_INSERT (8) | CMD_DELETE (16) = 28
+                return Ok(28i64);
+            }
+            for (i, v) in catalog.views(vw)?.iter().enumerate() {
+                if crate::pg_catalog::view_oid(i) == oid {
+                    if !include_triggers {
+                        return Ok(0i64);
+                    }
+                    let mut m = 0i64;
+                    for tr in &v.triggers {
+                        if tr.enabled && tr.time == crate::plpgsql::TriggerTime::InsteadOf {
+                            if tr.events.update {
+                                m |= 4;
+                            }
+                            if tr.events.insert {
+                                m |= 8;
+                            }
+                            if tr.events.delete {
+                                m |= 16;
+                            }
+                        }
+                    }
+                    return Ok(m);
+                }
+            }
+            Ok(0i64)
+        })?;
+        Ok(Value::Int64(mask))
     }
 
     /// `current_setting(name [, missing_ok])`.
@@ -14034,6 +14232,94 @@ pub(crate) fn fraction_argument(call: &Expr) -> Option<&Expr> {
     }
 }
 
+fn eval_reg_array(v: Value, mut resolve: impl FnMut(&str) -> SqlResult<i64>) -> SqlResult<Value> {
+    fn map_elements(
+        arr: Vec<Value>,
+        resolve: &mut impl FnMut(&str) -> SqlResult<i64>,
+    ) -> SqlResult<Value> {
+        let mut items = Vec::with_capacity(arr.len());
+        for el in arr {
+            match el {
+                Value::Null => items.push(Value::Null),
+                Value::Int64(oid) => items.push(Value::Int64(oid)),
+                Value::Array(sub) => items.push(map_elements(sub, resolve)?),
+                other => items.push(Value::Int64(resolve(&other.to_pg_text())?)),
+            }
+        }
+        Ok(Value::Array(items))
+    }
+
+    if v.is_null() {
+        return Ok(Value::Null);
+    }
+    let arr = match v {
+        Value::Array(arr) => arr,
+        other => match other.cast_to(&DataType::Array(Box::new(DataType::Text)))? {
+            Value::Array(arr) => arr,
+            _ => return Ok(Value::Null),
+        },
+    };
+    map_elements(arr, &mut resolve)
+}
+
+fn resolve_other_reg_oid(kind: &str, raw: &str) -> SqlResult<i64> {
+    let trimmed = raw.trim();
+    if let Ok(oid) = trimmed.parse::<i64>() {
+        return Ok(oid);
+    }
+    let unquoted = if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        trimmed[1..trimmed.len() - 1].replace("\"\"", "\"")
+    } else {
+        trimmed.to_ascii_lowercase()
+    };
+    let bare = unquoted.strip_prefix("pg_catalog.").unwrap_or(&unquoted);
+    match kind {
+        "__kvist_regrole" => match unquoted.as_str() {
+            "postgres" => Ok(10),
+            "public" | "-" => Ok(0),
+            _ => Err(SqlError::Pg {
+                code: "42704",
+                message: format!("role \"{unquoted}\" does not exist"),
+            }),
+        },
+        "__kvist_regconfig" => match bare {
+            "english" => Ok(13748),
+            "simple" => Ok(3765),
+            "-" => Ok(0),
+            _ => Err(SqlError::Pg {
+                code: "42704",
+                message: format!("text search configuration \"{trimmed}\" does not exist"),
+            }),
+        },
+        "__kvist_regdictionary" => match bare {
+            "simple" => Ok(3765),
+            "english_stem" => Ok(13747),
+            "-" => Ok(0),
+            _ => Err(SqlError::Pg {
+                code: "42704",
+                message: format!("text search dictionary \"{trimmed}\" does not exist"),
+            }),
+        },
+        "__kvist_regcollation" => match bare {
+            "default" => Ok(100),
+            "c" | "C" | "posix" | "POSIX" => Ok(950),
+            "-" => Ok(0),
+            _ => Err(SqlError::Pg {
+                code: "42704",
+                message: format!("collation \"{trimmed}\" does not exist"),
+            }),
+        },
+        "__kvist_regoper" | "__kvist_regoperator" => match bare {
+            "-" => Ok(0),
+            _ => Err(SqlError::Pg {
+                code: "42883",
+                message: format!("operator does not exist: {trimmed}"),
+            }),
+        },
+        _ => Err(SqlError::internal(format!("unhandled reg type: {kind}"))),
+    }
+}
+
 /// Aggregates with `WITHIN GROUP`. The parser puts the expression to sort by before the others.
 pub(crate) fn is_ordered_set(name: &str) -> bool {
     ["percentile_cont", "percentile_disc", "mode"]
@@ -14048,15 +14334,31 @@ fn is_session_function(name: &str) -> bool {
         "__kvist_regclass"
             | "__kvist_regclass_text"
             | "__kvist_regclass_oid"
+            | "__kvist_regclass_array"
             | "__kvist_regproc"
             | "__kvist_regproc_text"
             | "__kvist_regproc_oid"
+            | "__kvist_regproc_array"
             | "__kvist_regprocedure"
             | "__kvist_regprocedure_text"
             | "__kvist_regprocedure_oid"
+            | "__kvist_regprocedure_array"
             | "__kvist_regtype"
             | "__kvist_regtype_array"
             | "__kvist_regnamespace"
+            | "__kvist_regnamespace_array"
+            | "__kvist_regrole"
+            | "__kvist_regrole_array"
+            | "__kvist_regconfig"
+            | "__kvist_regconfig_array"
+            | "__kvist_regdictionary"
+            | "__kvist_regdictionary_array"
+            | "__kvist_regoper"
+            | "__kvist_regoper_array"
+            | "__kvist_regoperator"
+            | "__kvist_regoperator_array"
+            | "__kvist_regcollation"
+            | "__kvist_regcollation_array"
             | "__kvist_array_subquery"
             | "pg_get_indexdef"
             | "pg_get_constraintdef"
@@ -14082,6 +14384,9 @@ fn is_session_function(name: &str) -> bool {
             | "pg_get_triggerdef"
             | "pg_trigger_depth"
             | "pg_sleep"
+            | "pg_notify"
+            | "pg_basetype"
+            | "pg_relation_is_updatable"
     ) || is_sequence_function(name)
         || is_kvist_session_fn(name)
         || !is_builtin(name)

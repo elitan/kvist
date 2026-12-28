@@ -142,6 +142,7 @@ fn shown_type_of(expr: &Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> Option<O
             let first = kids.first().cloned().flatten();
             match name.to_ascii_lowercase().as_str() {
                 "pg_sleep"
+                | "pg_notify"
                 | "pg_advisory_lock"
                 | "pg_advisory_xact_lock"
                 | "pg_advisory_unlock_all" => Some(Some(T::Shown(ShownType::VOID))),
@@ -774,6 +775,8 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "has_database_privilege"
         | "has_sequence_privilege"
         | "has_function_privilege"
+        | "has_any_column_privilege"
+        | "pg_has_role"
         | "pg_relation_is_publishable"
         | "kvist_unregister_read_set"
         | "starts_with"
@@ -797,12 +800,29 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "__kvist_regprocedure"
         | "__kvist_regprocedure_oid"
         | "__kvist_regnamespace"
+        | "__kvist_regrole"
+        | "__kvist_regconfig"
+        | "__kvist_regdictionary"
+        | "__kvist_regoper"
+        | "__kvist_regoperator"
+        | "__kvist_regcollation"
         | "pg_current_xact_id"
         | "nextval"
         | "currval"
         | "lastval"
         | "setval"
         | "pg_sequence_last_value" => T::Int8,
+        "__kvist_regclass_array"
+        | "__kvist_regproc_array"
+        | "__kvist_regprocedure_array"
+        | "__kvist_regtype_array"
+        | "__kvist_regnamespace_array"
+        | "__kvist_regrole_array"
+        | "__kvist_regconfig_array"
+        | "__kvist_regdictionary_array"
+        | "__kvist_regoper_array"
+        | "__kvist_regoperator_array"
+        | "__kvist_regcollation_array" => T::Array(Box::new(T::Int4)),
         "__kvist_enum_rank" => match first {
             Some(t) if t.composite().is_some() => t,
             Some(T::Array(_)) => T::Array(Box::new(T::Int4)),
@@ -923,7 +943,12 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "pg_get_function_identity_arguments"
         | "pg_get_function_result"
         | "pg_get_triggerdef" => T::Text,
-        "pg_trigger_depth" => T::Int4,
+        "pg_trigger_depth"
+        | "pg_basetype"
+        | "pg_relation_is_updatable"
+        | "_pg_truetypid"
+        | "_pg_truetypmod"
+        | "_pg_char_max_length" => T::Int4,
         "__kvist_row" | "jsonb_each" | "json_each" | "jsonb_each_text" | "json_each_text" => {
             T::Composite(RowType::RECORD)
         }

@@ -1638,6 +1638,79 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         | "has_database_privilege"
         | "has_sequence_privilege"
         | "has_function_privilege" => Ok(Value::Bool(true)),
+        "pg_has_role" | "has_any_column_privilege" => {
+            if !matches!(args.len(), 2 | 3) {
+                let vals = args
+                    .iter()
+                    .map(|a| eval_expr(a, env))
+                    .collect::<SqlResult<Vec<_>>>()?;
+                return Err(crate::extensions::undefined_function(&fname, &vals));
+            }
+            for a in args {
+                if eval_expr(a, env)?.is_null() {
+                    return Ok(Value::Null);
+                }
+            }
+            Ok(Value::Bool(true))
+        }
+        "_pg_truetypid" | "_pg_truetypmod" => {
+            if args.len() != 2 {
+                let vals = args
+                    .iter()
+                    .map(|a| eval_expr(a, env))
+                    .collect::<SqlResult<Vec<_>>>()?;
+                return Err(crate::extensions::undefined_function(&fname, &vals));
+            }
+            let attr = eval_expr(&args[0], env)?;
+            let ty = eval_expr(&args[1], env)?;
+            if attr.is_null() || ty.is_null() {
+                return Ok(Value::Null);
+            }
+            let (Value::Row(attr_row), Value::Row(type_row)) = (&attr, &ty) else {
+                return Err(crate::extensions::undefined_function(&fname, &[attr, ty]));
+            };
+            let is_domain = matches!(type_row.field("typtype")?, Value::Text(s) if s == "d");
+            if fname == "_pg_truetypid" {
+                let val = if is_domain {
+                    type_row.field("typbasetype")?
+                } else {
+                    attr_row.field("atttypid")?
+                };
+                Ok(val.clone())
+            } else {
+                let val = if is_domain {
+                    type_row.field("typtypmod")?
+                } else {
+                    attr_row.field("atttypmod")?
+                };
+                Ok(val.clone())
+            }
+        }
+        "_pg_char_max_length" => {
+            if args.len() != 2 {
+                let vals = args
+                    .iter()
+                    .map(|a| eval_expr(a, env))
+                    .collect::<SqlResult<Vec<_>>>()?;
+                return Err(crate::extensions::undefined_function(&fname, &vals));
+            }
+            let v0 = eval_expr(&args[0], env)?;
+            let v1 = eval_expr(&args[1], env)?;
+            if v0.is_null() || v1.is_null() {
+                return Ok(Value::Null);
+            }
+            let typid = v0.as_i64()?.unwrap_or(0);
+            let typmod = v1.as_i64()?.unwrap_or(-1);
+            if typmod == -1 {
+                Ok(Value::Null)
+            } else if matches!(typid, 1042 | 1043) {
+                Ok(Value::Int64(typmod - 4))
+            } else if matches!(typid, 1560 | 1562) {
+                Ok(Value::Int64(typmod))
+            } else {
+                Ok(Value::Null)
+            }
+        }
         "quote_ident" => {
             let v = eval_arg(args, 0, env)?;
             if v.is_null() {

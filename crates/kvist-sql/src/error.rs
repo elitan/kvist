@@ -60,6 +60,22 @@ pub struct ErrorFields {
 }
 
 impl SqlError {
+    /// Rebuilds a `Pg` or `Detailed` error from saved SQLSTATE, message and optional fields.
+    pub(crate) fn from_parts(
+        code: &'static str,
+        message: String,
+        fields: Option<&ErrorFields>,
+    ) -> Self {
+        match fields {
+            Some(fields) => Self::Detailed(Box::new(DetailedError {
+                code,
+                message,
+                fields: fields.clone(),
+            })),
+            None => Self::Pg { code, message },
+        }
+    }
+
     /// The optional fields, if there are any.
     pub fn fields(&self) -> Option<&ErrorFields> {
         match self {

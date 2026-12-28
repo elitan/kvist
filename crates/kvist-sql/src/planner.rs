@@ -1168,6 +1168,16 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
                 implicit: false,
             },
         },
+        Expr::Function { name, args, .. }
+            if name == "__kvist_regconfig"
+                && let [Expr::Literal(Value::Text(s))] = args.as_slice() =>
+        {
+            match crate::tsearch::Config::from_name(s) {
+                Ok(crate::tsearch::Config::English) => Expr::Literal(Value::Text("english".into())),
+                Ok(crate::tsearch::Config::Simple) => Expr::Literal(Value::Text("simple".into())),
+                Err(_) => Expr::Literal(Value::Text(s.clone())),
+            }
+        }
         Expr::Binary { left, op, right } => Expr::Binary {
             left: Box::new(simplify(left)),
             op: *op,

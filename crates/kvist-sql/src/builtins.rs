@@ -7,13 +7,13 @@ use crate::executor::is_agg_name;
 use crate::{encoding, extensions, geo, net, scalar, tsearch};
 
 static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
-    "abs acldefault aclexplode array_append array_cat array_fill array_length array_lower array_position array_prepend
+    "_pg_char_max_length _pg_truetypid _pg_truetypmod abs acldefault aclexplode array_append array_cat array_fill array_length array_lower array_position array_prepend
     array_to_string array_upper bm25_score btrim cardinality ceil ceiling char_length
     character_length clock_timestamp coalesce col_description concat concat_ws cume_dist
     current_branch current_database current_date current_schema current_schemas current_setting
     current_time current_user currval date_part date_trunc dense_rank extract first_value floor format
     format_type fts_match gen_random_uuid gen_uuid_v7 generate_series generate_subscripts get_byte greatest
-    has_database_privilege has_function_privilege has_schema_privilege has_sequence_privilege
+    has_any_column_privilege has_database_privilege has_function_privilege has_schema_privilege has_sequence_privilege
     has_table_privilege hashtext hashtextextended int2shl int2shr int4shl int4shr int8shl int8shr json_array_elements json_array_elements_text json_array_length json_build_array json_build_object json_each json_each_text json_extract_path
     json_extract_path_text json_object_keys json_strip_nulls json_typeof jsonb_array_elements jsonb_array_elements_text jsonb_array_length jsonb_build_array
     jsonb_build_object jsonb_each jsonb_each_text jsonb_extract_path jsonb_extract_path_text jsonb_object_keys jsonb_path_exists jsonb_path_query jsonb_path_query_array jsonb_path_query_first jsonb_set jsonb_strip_nulls
@@ -22,12 +22,12 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     left length localtime localtimestamp log lower lpad ltrim md5 merge_action nextval normalize now nth_value ntile nullif num_nonnulls num_nulls
     obj_description octet_length overlay
     percent_rank pg_advisory_lock pg_advisory_unlock pg_advisory_unlock_all pg_advisory_xact_lock
-    pg_backend_pid pg_collation_is_visible pg_current_wal_lsn pg_current_xact_id pg_database_size
+    pg_backend_pid pg_basetype pg_collation_is_visible pg_current_wal_lsn pg_current_xact_id pg_database_size
     pg_encoding_to_char pg_function_is_visible pg_get_constraintdef pg_get_expr
     pg_get_function_arguments pg_get_function_identity_arguments pg_get_function_result
     pg_get_functiondef pg_get_indexdef pg_get_partkeydef pg_get_ruledef pg_get_serial_sequence pg_get_statisticsobjdef_columns
-    pg_get_triggerdef pg_get_userbyid pg_get_viewdef pg_is_in_recovery pg_last_wal_replay_lsn
-    pg_partition_ancestors pg_partition_tree pg_postmaster_start_time pg_relation_is_publishable pg_relation_size
+    pg_get_triggerdef pg_get_userbyid pg_get_viewdef pg_has_role pg_is_in_recovery pg_last_wal_replay_lsn pg_notify
+    pg_partition_ancestors pg_partition_tree pg_postmaster_start_time pg_relation_is_publishable pg_relation_is_updatable pg_relation_size
     pg_sequence_last_value pg_size_pretty pg_table_is_visible pg_table_size pg_tablespace_location pg_total_relation_size
     pg_trigger_depth pg_try_advisory_lock pg_try_advisory_xact_lock pg_type_is_visible pg_typeof position pow power
     quote_ident quote_literal quote_nullable random rank regexp_match regexp_matches regexp_replace regexp_split_to_array regexp_split_to_table repeat replace right round row row_number
@@ -69,6 +69,7 @@ pub(crate) fn is_volatile_builtin(name: &str) -> bool {
             | "clock_timestamp"
             | "timeofday"
             | "gen_random_bytes"
+            | "gen_salt"
             | "set_limit"
             | "set_config"
             | "nextval"
@@ -78,6 +79,7 @@ pub(crate) fn is_volatile_builtin(name: &str) -> bool {
             | "txid_current"
             | "pg_current_xact_id"
             | "pg_sleep"
+            | "pg_notify"
             | "pg_advisory_lock"
             | "pg_advisory_xact_lock"
             | "pg_try_advisory_lock"

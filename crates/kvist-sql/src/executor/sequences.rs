@@ -232,6 +232,7 @@ impl Session {
             ("pg_proc", 1255),
             ("pg_class", 1259),
             ("pg_attrdef", 2604),
+            ("pg_cast", 2605),
             ("pg_constraint", 2606),
             ("pg_index", 2610),
             ("pg_namespace", 2615),

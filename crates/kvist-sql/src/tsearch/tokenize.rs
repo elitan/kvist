@@ -6,6 +6,9 @@ pub struct Token {
     pub text: String,
     /// Whether the token is a plain word, which the `english` configuration stems and filters.
     pub is_word: bool,
+    /// Character range `[start, end)` in the input text.
+    pub start: usize,
+    pub end: usize,
 }
 
 /// How a hyphenated or plain word is spelled.
@@ -118,7 +121,12 @@ impl Tokenizer<'_> {
 
     fn emit(&mut self, start: usize, end: usize, is_word: bool) {
         let text = self.c[start..end].iter().collect();
-        self.out.push(Token { text, is_word });
+        self.out.push(Token {
+            text,
+            is_word,
+            start,
+            end,
+        });
     }
 
     fn emit_other(&mut self, start: usize, end: usize) -> usize {
