@@ -117,7 +117,6 @@ impl RowStream {
         let start = self.joined.as_ref().map_or(0, |j| j.start);
         let own = start..start + self.wanted.len();
         let mut columns = Columns::new(self.table.id, self.wanted.clone());
-        let wanted_end = columns.end;
         if let Some(where_clause) = &self.where_clause {
             columns = columns.with_filter(LazyFilter {
                 where_clause,
@@ -137,6 +136,16 @@ impl RowStream {
             types: &self.types[own.clone()],
             ..env
         };
+        // The other columns are only decoded for rows that meet the conditions.
+        let mut checked = vec![false; self.wanted.len()];
+        for (_, condition) in &self.conditions {
+            mark_columns(condition, own_env.col_names, &mut checked);
+        }
+        let others: Vec<bool> = (self.wanted.iter().zip(&checked))
+            .map(|(wanted, checked)| *wanted && !checked)
+            .collect();
+        let checked_end = columns_end(&checked);
+        let others_end = columns_end(&others);
         let max_bytes = PART_BYTES.load(Relaxed);
         let mut bytes = 0;
         let mut row = match &mut self.joined {
@@ -176,11 +185,18 @@ impl RowStream {
                 return Ok(false);
             }
             let own_row = &mut row[own.clone()];
-            (self.decoder).decode_into_mask(raw, &self.wanted, wanted_end, own_row)?;
+            let decode_others = |own_row: &mut [Value]| match others_end {
+                0 => Ok(()),
+                end => (self.decoder).decode_into_mask(raw, &others, end, own_row),
+            };
+            if checked_end > 0 {
+                (self.decoder).decode_into_mask(raw, &checked, checked_end, own_row)?;
+            }
             let Some(joined) = &mut self.joined else {
                 if !all_hold(&self.conditions, &row, &env)? {
                     return Ok(true);
                 }
+                decode_others(&mut row)?;
                 if give.row(&mut row, None)? > 0 {
                     bytes += raw.len();
                 }
@@ -197,6 +213,7 @@ impl RowStream {
                     true
                 }
             };
+            decode_others(own_row)?;
             joined.begin(failed);
             Ok(give_joined(joined, &mut row, &mut give, &mut bytes)?
                 && bytes < max_bytes
@@ -294,6 +311,11 @@ impl RowStream {
             .map_err(scan_error)?;
         Ok(kept >= read / ROWS_PER_RESULT)
     }
+}
+
+/// One past the last of `columns`.
+fn columns_end(columns: &[bool]) -> usize {
+    columns.iter().rposition(|&c| c).map_or(0, |i| i + 1)
 }
 
 /// Puts rows in the result.
