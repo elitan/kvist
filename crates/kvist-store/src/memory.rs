@@ -1,6 +1,15 @@
-//! How much memory this process may use.
+//! How much memory and how many cores this process may use.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// The number of cores, or fewer if this process may not use all of them. `None` if the system does
+/// not tell. Asks only once, as that reads several files on Linux: too slow for each scan.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn cores() -> Option<usize> {
+    static CORES: OnceLock<Option<usize>> = OnceLock::new();
+    *CORES.get_or_init(|| std::thread::available_parallelism().ok().map(|n| n.get()))
+}
 
 /// Bytes of memory of the machine, or of the container or service if that has a lower limit.
 /// `None` if the system does not tell.

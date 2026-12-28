@@ -1389,6 +1389,7 @@ fn a_scan_of_few_rows_only_uses_threads_for_the_bytes_it_reads() {
     };
     assert_eq!(threads(Some(&read(0))), 1);
     assert_eq!(threads(Some(&read(500))), 1);
+    #[allow(clippy::disallowed_methods)]
     if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
         assert!(threads(Some(&read(90_000))) > 1);
         // Too short, so the whole value is read.
