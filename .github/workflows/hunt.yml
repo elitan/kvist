@@ -12,7 +12,7 @@ jobs:
       matrix:
         include:
           - { name: maincab, sha: cab4defe3d6de73dbd931473dc363b0e90cc0561, with: "" }
-          - { name: topk, sha: 0135527956870fd170bda87d5b846d512f7569ee, with: "" }
+          - { name: vecraw2, sha: 2a88617a3687860663a54cc689cac0fd81804c4a, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
