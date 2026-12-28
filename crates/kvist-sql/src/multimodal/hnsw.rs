@@ -41,10 +41,171 @@ type FastMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
 type FastSet<K> = HashSet<K, foldhash::fast::RandomState>;
 type GraphChanges = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
+enum NodeLinks {
+    /// Validated raw link bytes `[count: u16, (len: u16, key)...]` for `layer_count` layers.
+    /// Avoids interning untouched neighbor keys into `Graph::ids` on read-only nodes.
+    Raw {
+        layer_count: usize,
+        bytes: Vec<u8>,
+    },
+    Decoded(Vec<Vec<NodeId>>),
+}
+
+impl NodeLinks {
+    fn layer_count(&self) -> usize {
+        match self {
+            Self::Raw { layer_count, .. } => *layer_count,
+            Self::Decoded(layers) => layers.len(),
+        }
+    }
+
+    fn link_count(&self, layer: usize) -> usize {
+        match self {
+            Self::Raw { layer_count, bytes } => raw_layer_len(bytes, *layer_count, layer),
+            Self::Decoded(layers) => layers.get(layer).map_or(0, Vec::len),
+        }
+    }
+}
+
+fn raw_layer_start(bytes: &[u8], layer_count: usize, target_layer: usize) -> Option<usize> {
+    if target_layer >= layer_count {
+        return None;
+    }
+    if target_layer == 0 {
+        return Some(0);
+    }
+    let mut off = 0usize;
+    for _ in 0..target_layer {
+        let count = usize::from(u16::from_le_bytes([bytes[off], bytes[off + 1]]));
+        off += 2;
+        for _ in 0..count {
+            let len = usize::from(u16::from_le_bytes([bytes[off], bytes[off + 1]]));
+            off += 2 + len;
+        }
+    }
+    Some(off)
+}
+
+fn raw_layer_span(bytes: &[u8], layer_count: usize, target_layer: usize) -> Option<(usize, usize)> {
+    let start = raw_layer_start(bytes, layer_count, target_layer)?;
+    let count = usize::from(u16::from_le_bytes([bytes[start], bytes[start + 1]]));
+    let mut off = start + 2;
+    for _ in 0..count {
+        let len = usize::from(u16::from_le_bytes([bytes[off], bytes[off + 1]]));
+        off += 2 + len;
+    }
+    Some((start, off))
+}
+
+fn raw_layer_len(bytes: &[u8], layer_count: usize, target_layer: usize) -> usize {
+    let Some(start) = raw_layer_start(bytes, layer_count, target_layer) else {
+        return 0;
+    };
+    usize::from(u16::from_le_bytes([bytes[start], bytes[start + 1]]))
+}
+
+fn raw_has_link(bytes: &[u8], layer_count: usize, target_layer: usize, target_key: &[u8]) -> bool {
+    let Some(start) = raw_layer_start(bytes, layer_count, target_layer) else {
+        return false;
+    };
+    let count = usize::from(u16::from_le_bytes([bytes[start], bytes[start + 1]]));
+    let mut off = start + 2;
+    for _ in 0..count {
+        let len = usize::from(u16::from_le_bytes([bytes[off], bytes[off + 1]]));
+        off += 2;
+        if &bytes[off..off + len] == target_key {
+            return true;
+        }
+        off += len;
+    }
+    false
+}
+
+fn raw_push_link_if_absent(
+    bytes: &mut Vec<u8>,
+    layer_count: usize,
+    target_layer: usize,
+    new_key: &[u8],
+) -> bool {
+    let start = raw_layer_start(bytes, layer_count, target_layer).expect("layer in bounds");
+    let count = usize::from(u16::from_le_bytes([bytes[start], bytes[start + 1]]));
+    let mut off = start + 2;
+    for _ in 0..count {
+        let len = usize::from(u16::from_le_bytes([bytes[off], bytes[off + 1]]));
+        off += 2;
+        if &bytes[off..off + len] == new_key {
+            return false;
+        }
+        off += len;
+    }
+    let end = off;
+    let new_count = (count as u16) + 1;
+    bytes[start..start + 2].copy_from_slice(&new_count.to_le_bytes());
+    let add = 2 + new_key.len();
+    let old_len = bytes.len();
+    bytes.resize(old_len + add, 0);
+    if end < old_len {
+        bytes.copy_within(end..old_len, end + add);
+    }
+    bytes[end..end + 2].copy_from_slice(&(new_key.len() as u16).to_le_bytes());
+    bytes[end + 2..end + add].copy_from_slice(new_key);
+    true
+}
+
+fn raw_remove_link(
+    bytes: &mut Vec<u8>,
+    layer_count: usize,
+    target_layer: usize,
+    target_key: &[u8],
+) -> bool {
+    let Some(start) = raw_layer_start(bytes, layer_count, target_layer) else {
+        return false;
+    };
+    let orig_count = usize::from(u16::from_le_bytes([bytes[start], bytes[start + 1]]));
+    let mut count = orig_count;
+    let mut off = start + 2;
+    let mut i = 0;
+    while i < count {
+        let entry_start = off;
+        let len = usize::from(u16::from_le_bytes([bytes[off], bytes[off + 1]]));
+        let key_start = off + 2;
+        let entry_end = key_start + len;
+        if &bytes[key_start..entry_end] == target_key {
+            bytes.drain(entry_start..entry_end);
+            count -= 1;
+        } else {
+            off = entry_end;
+            i += 1;
+        }
+    }
+    if count == orig_count {
+        return false;
+    }
+    bytes[start..start + 2].copy_from_slice(&(count as u16).to_le_bytes());
+    true
+}
+
+fn raw_replace_layer(
+    bytes: &mut Vec<u8>,
+    layer_count: usize,
+    target_layer: usize,
+    new_keys: &[Rc<[u8]>],
+) {
+    let (start, end) = raw_layer_span(bytes, layer_count, target_layer).expect("layer in bounds");
+    let mut replacement =
+        Vec::with_capacity(2 + new_keys.iter().map(|k| 2 + k.len()).sum::<usize>());
+    replacement.extend_from_slice(&(new_keys.len() as u16).to_le_bytes());
+    for key in new_keys {
+        replacement.extend_from_slice(&(key.len() as u16).to_le_bytes());
+        replacement.extend_from_slice(key);
+    }
+    bytes.splice(start..end, replacement);
+}
+
 struct Node {
     vector: Vec<f32>,
     /// Links on each layer this vector is part of.
-    layers: Vec<Vec<NodeId>>,
+    links: NodeLinks,
 }
 
 /// A vector the graph knows about, loaded from the store when first needed.
@@ -206,6 +367,7 @@ struct Graph<'a, V: KvView + ?Sized> {
     interrupt: &'a Interrupt,
     prefix: Vec<u8>,
     key_buf: Vec<u8>,
+    link_scratch: Vec<u8>,
     metric: VectorMetric,
     meta: Meta,
     slots: Vec<Slot>,
@@ -243,7 +405,19 @@ fn decode_node_parts(
     links.resize_with(layers, Vec::new);
     Ok(Node {
         vector,
-        layers: links,
+        links: NodeLinks::Decoded(links),
+    })
+}
+
+fn decode_node_raw(raw: &[u8]) -> SqlResult<Node> {
+    let mut vector = Vec::new();
+    let (layer_count, links_bytes) = parse_raw_node(raw, &mut vector)?;
+    Ok(Node {
+        vector,
+        links: NodeLinks::Raw {
+            layer_count,
+            bytes: links_bytes.to_vec(),
+        },
     })
 }
 
@@ -278,6 +452,7 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
             interrupt,
             prefix,
             key_buf,
+            link_scratch: Vec::new(),
             metric: meta.metric,
             meta,
             slots: Vec::new(),
@@ -321,7 +496,11 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
     }
 
     fn decode_node(&mut self, raw: &[u8]) -> SqlResult<Node> {
-        decode_node_parts(&mut self.ids, &mut self.slots, raw)
+        #[cfg(test)]
+        if FORCE_GRAPH_HNSW_INSERT.get() {
+            return decode_node_parts(&mut self.ids, &mut self.slots, raw);
+        }
+        decode_node_raw(raw)
     }
 
     /// Reads a vector if needed. `false` means that it is not in the index.
@@ -330,10 +509,18 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
             self.key_buf.truncate(self.prefix.len());
             self.key_buf.extend_from_slice(&self.slots[id].key);
             let mut decoded: Option<Node> = None;
+            #[cfg(test)]
+            let eager_decode = FORCE_GRAPH_HNSW_INSERT.get();
+            #[cfg(not(test))]
+            let eager_decode = false;
             let ids = &mut self.ids;
             let slots = &mut self.slots;
             let found = self.view.kv_get_with(&self.key_buf, &mut |raw| {
-                decoded = Some(decode_node_parts(ids, slots, raw)?);
+                decoded = Some(if eager_decode {
+                    decode_node_parts(ids, slots, raw)?
+                } else {
+                    decode_node_raw(raw)?
+                });
                 Ok(())
             })?;
             self.slots[id].node = match found {
@@ -360,16 +547,109 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
         }
     }
 
-    fn links(&self, id: NodeId, layer: usize) -> &[NodeId] {
-        self.node(id).layers.get(layer).map_or(&[], Vec::as_slice)
+    fn link_count(&self, id: NodeId, layer: usize) -> usize {
+        self.node(id).links.link_count(layer)
+    }
+
+    /// Returns the neighbor `NodeId`s of `id` on `layer`, interning keys only for this layer.
+    fn layer_link_ids(&mut self, id: NodeId, layer: usize) -> Vec<NodeId> {
+        let links = match &self.slots[id].node {
+            SlotState::Loaded(node) => &node.links,
+            _ => unreachable!("HNSW node used before it was loaded"),
+        };
+        match links {
+            NodeLinks::Decoded(layers) => layers.get(layer).cloned().unwrap_or_default(),
+            NodeLinks::Raw { layer_count, bytes } => {
+                let Some((start, end)) = raw_layer_span(bytes, *layer_count, layer) else {
+                    return Vec::new();
+                };
+                self.link_scratch.clear();
+                self.link_scratch.extend_from_slice(&bytes[start..end]);
+                let count = usize::from(u16::from_le_bytes([
+                    self.link_scratch[0],
+                    self.link_scratch[1],
+                ]));
+                let mut out = Vec::with_capacity(count);
+                let mut off = 2;
+                let ids = &mut self.ids;
+                let slots = &mut self.slots;
+                for _ in 0..count {
+                    let len = usize::from(u16::from_le_bytes([
+                        self.link_scratch[off],
+                        self.link_scratch[off + 1],
+                    ]));
+                    off += 2;
+                    let oid = id_of_parts(ids, slots, &self.link_scratch[off..off + len]);
+                    out.push(oid);
+                    off += len;
+                }
+                out
+            }
+        }
+    }
+
+    /// Builds a bitmask of `layer` edges among `nodes` (`nodes.len() <= 64`) in one scan per node,
+    /// avoiding repeated O(N^2) raw-link scans in `shrink_one` and `reconnect`.
+    fn adjacency_mask(&self, nodes: &[NodeId], layer: usize) -> Vec<u64> {
+        debug_assert!(nodes.len() <= 64);
+        let mut by_key: Option<FastMap<&[u8], usize>> = None;
+        let mut by_id: Option<FastMap<NodeId, usize>> = None;
+        let mut adj = vec![0u64; nodes.len()];
+        for (i, &nid) in nodes.iter().enumerate() {
+            let mut mask = 0u64;
+            match &self.node(nid).links {
+                NodeLinks::Decoded(layers) => {
+                    if let Some(list) = layers.get(layer) {
+                        let map = by_id.get_or_insert_with(|| {
+                            let mut m =
+                                FastMap::with_capacity_and_hasher(nodes.len(), Default::default());
+                            for (idx, &id) in nodes.iter().enumerate() {
+                                m.insert(id, idx);
+                            }
+                            m
+                        });
+                        for &other in list {
+                            if let Some(&j) = map.get(&other) {
+                                mask |= 1u64 << j;
+                            }
+                        }
+                    }
+                }
+                NodeLinks::Raw { layer_count, bytes } => {
+                    if let Some(start) = raw_layer_start(bytes, *layer_count, layer) {
+                        let map = by_key.get_or_insert_with(|| {
+                            let mut m =
+                                FastMap::with_capacity_and_hasher(nodes.len(), Default::default());
+                            for (idx, &id) in nodes.iter().enumerate() {
+                                m.insert(&*self.slots[id].key, idx);
+                            }
+                            m
+                        });
+                        let count =
+                            usize::from(u16::from_le_bytes([bytes[start], bytes[start + 1]]));
+                        let mut off = start + 2;
+                        for _ in 0..count {
+                            let len = usize::from(u16::from_le_bytes([bytes[off], bytes[off + 1]]));
+                            off += 2;
+                            if let Some(&j) = map.get(&bytes[off..off + len]) {
+                                mask |= 1u64 << j;
+                            }
+                            off += len;
+                        }
+                    }
+                }
+            }
+            adj[i] = mask;
+        }
+        adj
     }
 
     /// The links of `id` that lead to vectors in the index on this layer, loaded.
     fn live_links(&mut self, id: NodeId, layer: usize) -> SqlResult<Vec<NodeId>> {
-        let mut live = self.links(id, layer).to_vec();
+        let mut live = self.layer_link_ids(id, layer);
         let mut error = None;
         live.retain(|&other| match self.load(other) {
-            Ok(found) => found && layer < self.node(other).layers.len(),
+            Ok(found) => found && layer < self.node(other).links.layer_count(),
             Err(e) => {
                 error = Some(e);
                 false
@@ -379,21 +659,74 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
     }
 
     fn linked(&self, a: NodeId, b: NodeId, layer: usize) -> bool {
-        self.links(a, layer).contains(&b)
+        match &self.node(a).links {
+            NodeLinks::Decoded(layers) => layers.get(layer).is_some_and(|l| l.contains(&b)),
+            NodeLinks::Raw { layer_count, bytes } => {
+                raw_has_link(bytes, *layer_count, layer, &self.slots[b].key)
+            }
+        }
     }
 
     fn link(&mut self, a: NodeId, b: NodeId, layer: usize) {
         for (from, to) in [(a, b), (b, a)] {
-            if !self.linked(from, to, layer) {
-                self.change(from).layers[layer].push(to);
+            let to_key = self.slots[to].key.clone();
+            let added = match &mut self.slots[from].node {
+                SlotState::Loaded(node) => match &mut node.links {
+                    NodeLinks::Decoded(layers) => {
+                        if layers[layer].contains(&to) {
+                            false
+                        } else {
+                            layers[layer].push(to);
+                            true
+                        }
+                    }
+                    NodeLinks::Raw { layer_count, bytes } => {
+                        raw_push_link_if_absent(bytes, *layer_count, layer, &to_key)
+                    }
+                },
+                _ => unreachable!("HNSW node changed before it was loaded"),
+            };
+            if added {
+                self.changed.insert(from);
             }
         }
     }
 
     fn unlink(&mut self, a: NodeId, b: NodeId, layer: usize) {
         for (from, to) in [(a, b), (b, a)] {
-            if self.linked(from, to, layer) {
-                self.change(from).layers[layer].retain(|&other| other != to);
+            let to_key = self.slots[to].key.clone();
+            let removed = match &mut self.slots[from].node {
+                SlotState::Loaded(node) => match &mut node.links {
+                    NodeLinks::Decoded(layers) => {
+                        let before = layers[layer].len();
+                        layers[layer].retain(|&other| other != to);
+                        layers[layer].len() != before
+                    }
+                    NodeLinks::Raw { layer_count, bytes } => {
+                        raw_remove_link(bytes, *layer_count, layer, &to_key)
+                    }
+                },
+                _ => unreachable!("HNSW node changed before it was loaded"),
+            };
+            if removed {
+                self.changed.insert(from);
+            }
+        }
+    }
+
+    fn set_layer_links(&mut self, id: NodeId, layer: usize, live: Vec<NodeId>) {
+        let keys: Option<Vec<Rc<[u8]>>> = match &self.node(id).links {
+            NodeLinks::Raw { .. } => Some(
+                live.iter()
+                    .map(|&oid| self.slots[oid].key.clone())
+                    .collect(),
+            ),
+            NodeLinks::Decoded(_) => None,
+        };
+        match &mut self.change(id).links {
+            NodeLinks::Decoded(layers) => layers[layer] = live,
+            NodeLinks::Raw { layer_count, bytes } => {
+                raw_replace_layer(bytes, *layer_count, layer, keys.as_deref().unwrap());
             }
         }
     }
@@ -446,7 +779,7 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
         self.meta.node_count = all.len();
         let best = all.into_iter().max_by_key(|&id| {
             (
-                self.node(id).layers.len(),
+                self.node(id).links.layer_count(),
                 Reverse(self.slots[id].key.clone()),
             )
         });
@@ -456,7 +789,8 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
 
     fn set_entry_point(&mut self, id: Option<NodeId>) {
         self.meta.entry_point = id.map(|id| self.slots[id].key.to_vec());
-        self.meta.max_layer = id.map_or(0, |id| self.node(id).layers.len().saturating_sub(1));
+        self.meta.max_layer =
+            id.map_or(0, |id| self.node(id).links.layer_count().saturating_sub(1));
     }
 
     /// Walks to the vector nearest to `query` on one layer, as far as links lead closer.
@@ -501,7 +835,16 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
                 break;
             }
             neighbors.clear();
-            neighbors.extend_from_slice(self.links(current.id, layer));
+            match &self.node(current.id).links {
+                NodeLinks::Decoded(layers) => {
+                    if let Some(l) = layers.get(layer) {
+                        neighbors.extend_from_slice(l);
+                    }
+                }
+                NodeLinks::Raw { .. } => {
+                    neighbors.extend(self.layer_link_ids(current.id, layer));
+                }
+            }
             for &id in &neighbors {
                 self.interrupt.tick()?;
                 if !self.mark_visited(id, visit_gen) || !self.load(id)? {
@@ -569,16 +912,17 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
     /// Drops links of `id` above the limit: the longest ones that others make redundant first,
     /// then by moving links to neighbors. Returns a neighbor that has too many links now.
     fn shrink_one(&mut self, id: NodeId, layer: usize) -> SqlResult<Option<NodeId>> {
-        if self.links(id, layer).len() <= MAX_LINKS {
+        if self.link_count(id, layer) <= MAX_LINKS {
             return Ok(None);
         }
         let live = self.live_links(id, layer)?;
-        let mut links = Vec::new();
-        for &other in &live {
-            links.push((self.distance(id, other)?, other));
+        let adj = (live.len() <= 64).then(|| self.adjacency_mask(&live, layer));
+        let mut links: Vec<(f64, NodeId, usize)> = Vec::with_capacity(live.len());
+        for (pos, &other) in live.iter().enumerate() {
+            links.push((self.distance(id, other)?, other, pos));
         }
-        if live.len() < self.links(id, layer).len() {
-            self.change(id).layers[layer] = live;
+        if live.len() < self.link_count(id, layer) {
+            self.set_layer_links(id, layer, live);
         }
         links.sort_by(|a, b| {
             let keys = || self.slots[b.1].key.cmp(&self.slots[a.1].key);
@@ -588,12 +932,15 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
         for shorter_only in [true, false] {
             let mut i = 0;
             while i < links.len() && links.len() > MAX_LINKS {
-                let (distance, other) = links[i];
+                let (distance, other, other_pos) = links[i];
                 let mut redundant = false;
-                for &(via_distance, via) in &links {
+                for &(via_distance, via, via_pos) in &links {
                     if via != other
                         && (!shorter_only || via_distance <= distance)
-                        && self.linked(other, via, layer)
+                        && match &adj {
+                            Some(adj) => (adj[other_pos] & (1u64 << via_pos)) != 0,
+                            None => self.linked(other, via, layer),
+                        }
                         && (!shorter_only || self.distance(other, via)? < distance)
                     {
                         redundant = true;
@@ -610,16 +957,16 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
         }
         // No two neighbors are linked now. Reach the farthest one through another instead.
         while links.len() > MAX_LINKS {
-            let has_room = |id: NodeId| self.links(id, layer).len() < MAX_LINKS;
+            let has_room = |id: NodeId| self.link_count(id, layer) < MAX_LINKS;
             let with_room: Vec<NodeId> = (links.iter().map(|l| l.1))
                 .filter(|&id| has_room(id))
                 .collect();
             let moved = (0..links.len())
                 .find(|&i| with_room.iter().any(|&id| id != links[i].1))
                 .unwrap_or(0);
-            let (_, other) = links.remove(moved);
+            let (_, other, _) = links.remove(moved);
             let mut via: Option<(f64, NodeId)> = None;
-            for &(_, id) in &links {
+            for &(_, id, _) in &links {
                 let distance = self.distance(other, id)?;
                 if (with_room.is_empty() || with_room.contains(&id))
                     && via.is_none_or(|best| distance < best.0)
@@ -630,7 +977,7 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
             let Some((_, via)) = via else { break };
             self.link(other, via, layer);
             self.unlink(id, other, layer);
-            if self.links(via, layer).len() > MAX_LINKS {
+            if self.link_count(via, layer) > MAX_LINKS {
                 return Ok(Some(via));
             }
         }
@@ -647,7 +994,7 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
         let level = level_of(row_key);
         self.slots[id].node = SlotState::Loaded(Node {
             vector: vector.to_vec(),
-            layers: vec![Vec::new(); level + 1],
+            links: NodeLinks::Decoded(vec![Vec::new(); level + 1]),
         });
         self.changed.insert(id);
         self.meta.node_count += 1;
@@ -684,7 +1031,7 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
     fn remove(&mut self, id: NodeId) -> SqlResult<()> {
         let was_entry_point = self.meta.entry_point.as_deref() == Some(&*self.slots[id].key);
         let mut heir = None;
-        for layer in (0..self.node(id).layers.len()).rev() {
+        for layer in (0..self.node(id).links.layer_count()).rev() {
             let peers = self.live_links(id, layer)?;
             for &peer in &peers {
                 self.unlink(id, peer, layer);
@@ -719,11 +1066,16 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
             }
             i
         }
+        let adj = (peers.len() <= 64).then(|| self.adjacency_mask(peers, layer));
         let mut group: Vec<usize> = (0..peers.len()).collect();
         let mut pairs = Vec::new();
         for (i, &a) in peers.iter().enumerate() {
             for (j, &b) in peers.iter().enumerate().skip(i + 1) {
-                if self.linked(a, b, layer) {
+                let is_linked = match &adj {
+                    Some(adj) => (adj[i] & (1u64 << j)) != 0,
+                    None => self.linked(a, b, layer),
+                };
+                if is_linked {
                     let (a, b) = (root(&mut group, i), root(&mut group, j));
                     group[a] = b;
                 } else {
@@ -745,7 +1097,7 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
         // Replace the lost link of peers that have room, or deletes would thin out the graph.
         let mut gained = vec![false; peers.len()];
         for (_, i, j) in pairs {
-            let room = |id| self.links(id, layer).len() < MAX_LINKS;
+            let room = |id| self.link_count(id, layer) < MAX_LINKS;
             if (!gained[i] || !gained[j]) && room(peers[i]) && room(peers[j]) {
                 self.link(peers[i], peers[j], layer);
                 gained[i] = true;
@@ -773,31 +1125,44 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
     }
 
     fn encode_node(&self, node: &Node) -> Vec<u8> {
-        let links_len: usize = node
-            .layers
-            .iter()
-            .map(|links| {
-                2 + links
+        match &node.links {
+            NodeLinks::Raw { layer_count, bytes } => {
+                let mut out = Vec::with_capacity(2 + node.vector.len() * 4 + 1 + bytes.len());
+                out.extend_from_slice(&(node.vector.len() as u16).to_le_bytes());
+                for v in &node.vector {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out.push(*layer_count as u8);
+                out.extend_from_slice(bytes);
+                out
+            }
+            NodeLinks::Decoded(layers) => {
+                let links_len: usize = layers
                     .iter()
-                    .map(|&id| 2 + self.slots[id].key.len())
-                    .sum::<usize>()
-            })
-            .sum();
-        let mut out = Vec::with_capacity(2 + node.vector.len() * 4 + 1 + links_len);
-        out.extend_from_slice(&(node.vector.len() as u16).to_le_bytes());
-        for v in &node.vector {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out.push(node.layers.len() as u8);
-        for links in &node.layers {
-            out.extend_from_slice(&(links.len() as u16).to_le_bytes());
-            for &id in links {
-                let key = &self.slots[id].key;
-                out.extend_from_slice(&(key.len() as u16).to_le_bytes());
-                out.extend_from_slice(key);
+                    .map(|links| {
+                        2 + links
+                            .iter()
+                            .map(|&id| 2 + self.slots[id].key.len())
+                            .sum::<usize>()
+                    })
+                    .sum();
+                let mut out = Vec::with_capacity(2 + node.vector.len() * 4 + 1 + links_len);
+                out.extend_from_slice(&(node.vector.len() as u16).to_le_bytes());
+                for v in &node.vector {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out.push(layers.len() as u8);
+                for links in layers {
+                    out.extend_from_slice(&(links.len() as u16).to_le_bytes());
+                    for &id in links {
+                        let key = &self.slots[id].key;
+                        out.extend_from_slice(&(key.len() as u16).to_le_bytes());
+                        out.extend_from_slice(key);
+                    }
+                }
+                out
             }
         }
-        out
     }
 }
 
@@ -916,7 +1281,7 @@ impl<'a> HnswBuilder<'a> {
             // Release vector and link buffers as each node moves into `batch`.
             if let SlotState::Loaded(node) = &mut self.graph.slots[id].node {
                 node.vector = Vec::new();
-                node.layers = Vec::new();
+                node.links = NodeLinks::Decoded(Vec::new());
             }
             match value {
                 Some(value) => batch.put(key, value),
@@ -1327,7 +1692,7 @@ fn hnsw_insert_fast<V: KvView + ?Sized>(
     let id = graph.id_of(row_key);
     graph.slots[id].node = SlotState::Loaded(Node {
         vector: vector.to_vec(),
-        layers: vec![Vec::new(); level + 1],
+        links: NodeLinks::Decoded(vec![Vec::new(); level + 1]),
     });
     graph.changed.insert(id);
     graph.meta.node_count += 1;
