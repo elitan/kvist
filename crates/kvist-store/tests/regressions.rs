@@ -1369,7 +1369,7 @@ fn a_scan_of_few_rows_only_uses_threads_for_the_bytes_it_reads() {
     }
     store.commit(wb).unwrap();
     let snap = store.read_branch("main").unwrap();
-    let threads = |shorten: Option<&kvist_store::Shorten<'_>>| {
+    let parts = |shorten: Option<&kvist_store::Shorten<'_>>| {
         let count = |rows: &mut u32, _: &[u8], _: &[u8]| {
             *rows += 1;
             Ok::<_, StoreError>(true)
@@ -1387,15 +1387,12 @@ fn a_scan_of_few_rows_only_uses_threads_for_the_bytes_it_reads() {
             Ok(ok.then_some(out))
         }
     };
-    assert_eq!(threads(Some(&read(0))), 1);
-    assert_eq!(threads(Some(&read(500))), 1);
-    #[allow(clippy::disallowed_methods)]
-    if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
-        assert!(threads(Some(&read(90_000))) > 1);
-        // Too short, so the whole value is read.
-        assert!(threads(Some(&read(100_000))) > 1);
-        assert!(threads(None) > 1);
-    }
+    assert_eq!(parts(Some(&read(0))), 1);
+    assert_eq!(parts(Some(&read(500))), 1);
+    assert!(parts(Some(&read(90_000))) > 1);
+    // Too short, so the whole value is read.
+    assert!(parts(Some(&read(100_000))) > 1);
+    assert!(parts(None) > 1);
 }
 
 /// `reset_branch` and `reset_branch_to_branch` record `undone` via `RestoreCommit` so `--at T`

@@ -7,19 +7,20 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, MutexGuard, ReentrantMutex, RwLock, RwLockReadGuard};
 
 use crate::btree::{
-    BTreeCursor, DiffEntry, DiffRange, DiffStats, Difference, MergeConflict, PageAlloc, Shorten,
-    TreeCheck, btree_bulk_put_sorted, btree_collect_range_subtrees, btree_count_exclusive_pages,
-    btree_delete, btree_diff, btree_estimate_range, btree_flatten_if_high,
-    btree_for_each_difference, btree_for_each_range, btree_for_each_range_rev, btree_get,
-    btree_get_with, btree_is_short_scan, btree_put, btree_range_limit, btree_range_rev_limit,
-    btree_rough_range_size, btree_split_keys, btree_three_way_merge, collect_reachable_pages,
-    read_meta_blob,
+    BTreeCursor, DiffEntry, DiffRange, DiffStats, Difference, MergeConflict, PageAlloc, ScanWork,
+    Shorten, TreeCheck, btree_bulk_put_sorted, btree_collect_range_subtrees,
+    btree_count_exclusive_pages, btree_delete, btree_diff, btree_estimate_range,
+    btree_flatten_if_high, btree_for_each_difference, btree_for_each_range,
+    btree_for_each_range_rev, btree_get, btree_get_with, btree_put, btree_range_limit,
+    btree_range_rev_limit, btree_rough_range_size, btree_scan_work, btree_split_keys,
+    btree_three_way_merge, collect_reachable_pages, read_meta_blob,
 };
+use crate::busy_cores::{BusyCore, in_parts, most_threads};
 use crate::cache::{CacheBudget, FxHashMap, PageCache};
 use crate::checkpoint::{ChainStart, Checkpointer, MetaWriter};
 use crate::dag::{
@@ -31,7 +32,6 @@ use crate::flush::Flusher;
 use crate::gc::{GcState, PageRefs, Pages, Prune, Pruned};
 use crate::io::{Clock, DirLock, OsFileIo, StorageIo, SystemClock, sync_dir};
 use crate::locks::{AdvisoryKey, LockKey, LockTable, RowLockFuture, RowLockGuard};
-use crate::memory;
 use crate::page::{PAGE_SIZE, Page, PageId, PageKind};
 use crate::reactive::{CommitEvent, ReactiveRegistry};
 use crate::superblock::{FIRST_DATA_PAGE, Superblock};
@@ -2037,6 +2037,25 @@ pub struct ReadSnapshot {
     pin: Arc<SnapshotPin>,
 }
 
+/// A long scan is cut into this many parts, each for one thread at a time.
+const PARTS: usize = 8;
+
+/// Less than this is not worth starting a thread.
+const TIME_PER_THREAD: Duration = Duration::from_micros(100);
+
+/// About as many narrow rows are read in that time. A scan with fewer rows is not cut. Tests have small
+/// tables, and should use threads too.
+const ROWS_PER_THREAD: usize = if cfg!(debug_assertions) { 200 } else { 2000 };
+
+/// Tells that a thread has ended, also after a panic.
+struct SendAtEnd<T>(std::sync::mpsc::Sender<Option<T>>);
+
+impl<T> Drop for SendAtEnd<T> {
+    fn drop(&mut self) {
+        let _ = self.0.send(None);
+    }
+}
+
 impl ReadSnapshot {
     pub fn commit_id(&self) -> CommitId {
         self.commit_id
@@ -2252,8 +2271,9 @@ impl ReadSnapshot {
         Ok(())
     }
 
-    /// Lock-free multi-core parallel prefix scan over disjoint B+Tree subtrees!
-    /// Distributes subtrees across up to `available_parallelism()` CPU cores using `std::thread::scope`.
+    /// Calls `fold` for each entry with this prefix, in several threads if it takes long and there are
+    /// free cores. Returns what `init` made for each part of the range, in key order. How many parts
+    /// there are depends on the entries alone, not on the number of threads.
     pub fn parallel_for_each_prefix<Acc, E, Init, Fold>(
         &self,
         prefix: &[u8],
@@ -2307,74 +2327,135 @@ impl ReadSnapshot {
         if root_page == 0 {
             return Ok(Vec::new());
         }
-        let max_workers = memory::cores().unwrap_or(4).clamp(1, 8);
-        let subtrees = btree_collect_range_subtrees(
-            &*self.shared.data_io,
-            &self.shared.cache,
-            root_page,
-            start,
-            end,
-            max_workers * 2,
-        )
-        .map_err(Ok)?;
-        let one_thread = subtrees.len() < 4
-            || max_workers <= 1
-            || btree_is_short_scan(
-                &*self.shared.data_io,
-                &self.shared.cache,
-                &subtrees,
-                shorten,
-            )
+        let (io, cache) = (&*self.shared.data_io, &*self.shared.cache);
+        let own_core = BusyCore::own();
+        let subtrees = btree_collect_range_subtrees(io, cache, root_page, start, end, 2 * PARTS)
             .map_err(Ok)?;
-        if one_thread {
+        let work = match subtrees.len() {
+            0..4 => ScanWork {
+                rows: 0,
+                is_cold: false,
+            },
+            _ => btree_scan_work(io, cache, &subtrees, shorten).map_err(Ok)?,
+        };
+        // `look` gets how many subtrees are done, a few times for each part.
+        let scan = |roots: &[PageId], look: &mut dyn FnMut(usize)| {
             let mut acc = init();
-            let _ = btree_for_each_range(
-                &*self.shared.data_io,
-                &self.shared.cache,
-                root_page,
-                start,
-                end,
-                shorten,
-                &mut |k, v| fold(&mut acc, k, v),
-            )?;
-            return Ok(vec![acc]);
+            let step = roots.len().div_ceil(4);
+            for (i, some) in roots.chunks(step).enumerate() {
+                for &root in some {
+                    let f = &mut |k: &[u8], v: &[u8]| fold(&mut acc, k, v);
+                    if !btree_for_each_range(io, cache, root, start, end, shorten, f)? {
+                        return Ok(acc);
+                    }
+                }
+                look(i * step + some.len());
+            }
+            Ok(acc)
+        };
+        if work.rows < ROWS_PER_THREAD {
+            return Ok(vec![scan(&[root_page], &mut |_| ())?]);
         }
 
-        let num_workers = max_workers.min(subtrees.len());
-        let chunk_size = subtrees.len().div_ceil(num_workers);
-        let io = &*self.shared.data_io;
-        let cache = &self.shared.cache;
-        let init_ref = &init;
-        let fold_ref = &fold;
-
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(num_workers);
-            for chunk in subtrees.chunks(chunk_size) {
-                handles.push(s.spawn(move || {
-                    let mut acc = init_ref();
-                    for &sub_root in chunk {
-                        let go_on = btree_for_each_range(
-                            io,
-                            cache,
-                            sub_root,
-                            start,
-                            end,
-                            shorten,
-                            &mut |k, v| fold_ref(&mut acc, k, v),
-                        )?;
-                        if !go_on {
-                            break;
-                        }
+        // The parts do not depend on the number of threads, as adding up the floats of other parts
+        // can give another result. For the same reason the first error in key order counts.
+        let parts = (2 * work.rows / ROWS_PER_THREAD)
+            .min(PARTS)
+            .min(subtrees.len());
+        // The larger ones come first, so that no thread is alone with one at the end.
+        let (size, larger) = (subtrees.len() / parts, subtrees.len() % parts);
+        let first = |part: usize| part * size + part.min(larger);
+        let (next, failed) = (AtomicUsize::new(0), AtomicUsize::new(usize::MAX));
+        let parts_left = || parts - next.load(Ordering::Relaxed).min(parts);
+        let scan_next = |look: &mut dyn FnMut(usize)| {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= parts || i > failed.load(Ordering::Relaxed) {
+                return None;
+            }
+            let res = scan(&subtrees[first(i)..first(i + 1)], look);
+            if res.is_err() {
+                failed.fetch_min(i, Ordering::Relaxed);
+            }
+            Some((i, res))
+        };
+        // Each helper sends its parts and the time they took, and nothing when it ends.
+        let (sender, results) = std::sync::mpsc::channel();
+        let mut done = std::thread::scope(|s| {
+            let scan_next = &scan_next;
+            let start = |core: Option<BusyCore>| {
+                let sender = SendAtEnd(sender.clone());
+                s.spawn(move || {
+                    let _core = core.map(BusyCore::for_this_thread);
+                    let mut begin = Instant::now();
+                    while let Some(part) = scan_next(&mut |_| ()) {
+                        let now = Instant::now();
+                        let _ = sender.0.send(Some((part, now - begin)));
+                        begin = now;
                     }
-                    Ok::<Acc, std::result::Result<StoreError, E>>(acc)
-                }));
+                });
+            };
+            // With this one, and later with the one that takes its core.
+            let threads = Cell::new(1);
+            let use_free_cores = |wanted: usize| {
+                for _ in 0..parts_left() {
+                    if threads.get() >= wanted.min(most_threads()) {
+                        break;
+                    }
+                    let Some(core) = BusyCore::if_free() else {
+                        break;
+                    };
+                    start(Some(core));
+                    threads.set(threads.get() + 1);
+                }
+            };
+            // The conditions of a query or the disk can take longer than the rows tell, and other
+            // scans end.
+            let look = |took: Duration, subtrees_done: usize| {
+                let left = subtrees.len() - first(parts - parts_left());
+                let time_left = took * left as u32 / subtrees_done as u32;
+                use_free_cores((time_left.as_nanos() / TIME_PER_THREAD.as_nanos()) as usize);
+            };
+
+            let mut done = Vec::with_capacity(parts);
+            if work.is_cold {
+                // They mostly wait for the disk, so they need no core of their own.
+                for _ in 1..crate::memory::cores().unwrap_or(4).min(parts) {
+                    start(None);
+                    threads.set(threads.get() + 1);
+                }
+            } else {
+                use_free_cores(work.rows / ROWS_PER_THREAD);
             }
-            let mut out = Vec::with_capacity(handles.len());
-            for h in handles {
-                out.push(h.join().unwrap()?);
+            while threads.get() == 1 {
+                let begin = Instant::now();
+                let look = &mut |subtrees_done| look(begin.elapsed(), subtrees_done);
+                let Some(part) = in_parts(|| scan_next(look)) else {
+                    break;
+                };
+                done.push(part);
             }
-            Ok(out)
-        })
+            // This thread only waits now. It has allocated what all of them read, and would slow them
+            // down with what it writes next to that.
+            if parts_left() > 0 {
+                start(Some(own_core.for_another_thread()));
+            } else {
+                drop(own_core);
+                threads.set(threads.get() - 1);
+            }
+            while threads.get() > 0 {
+                match results.recv() {
+                    Ok(Some((part, took))) => {
+                        let i = part.0;
+                        done.push(part);
+                        look(took, first(i + 1) - first(i));
+                    }
+                    _ => threads.set(threads.get() - 1),
+                }
+            }
+            done
+        });
+        done.sort_unstable_by_key(|(i, _)| *i);
+        done.into_iter().map(|(_, res)| res).collect()
     }
 
     pub fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -3079,8 +3160,7 @@ impl KvistStore {
         Ok(())
     }
 
-    /// Lock-free multi-core parallel prefix scan over disjoint B+Tree subtrees!
-    /// Distributes subtrees across up to `available_parallelism()` CPU cores using `std::thread::scope`.
+    /// [`ReadSnapshot::parallel_for_each_prefix`] of what the branch has now.
     pub fn parallel_for_each_prefix_on<Acc, E, Init, Fold>(
         &self,
         branch: &str,

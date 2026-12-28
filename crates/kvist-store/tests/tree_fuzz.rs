@@ -545,7 +545,7 @@ fn scans_of_few_rows_use_one_thread() {
     }
     store.commit(wb).unwrap();
     let snap = store.read_branch("main").unwrap();
-    let workers = |prefix| {
+    let parts = |prefix| {
         let count = |rows: &mut u32, _: &[u8], _: &[u8]| {
             *rows += 1;
             Ok::<_, ()>(true)
@@ -553,11 +553,8 @@ fn scans_of_few_rows_use_one_thread() {
         let rows = snap.parallel_for_each_prefix(prefix, || 0, count).unwrap();
         (rows.len(), rows.iter().sum())
     };
-    assert_eq!(workers(b"a"), (1, 60));
-    #[allow(clippy::disallowed_methods)]
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let (threads, rows) = workers(b"b");
-    assert_eq!((threads > 1, rows), (cores > 1, 4_940));
+    assert_eq!(parts(b"a"), (1, 60));
+    assert_eq!(parts(b"b"), (8, 4_940));
 }
 
 /// Workers used to go on with their next subtree after they were told to stop.

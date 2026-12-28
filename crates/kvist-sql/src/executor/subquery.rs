@@ -877,6 +877,9 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::{Barrier, RwLock};
+
     use kvist_store::{SimIo, StoreConfig, SystemClock};
 
     use super::*;
@@ -974,6 +977,34 @@ mod tests {
         }
     }
 
+    /// Run `f` while so many scans of other threads are under way that no core is free.
+    fn without_free_cores<T>(f: impl FnOnce() -> T) -> T {
+        const SCANS: usize = 400;
+        let other = session();
+        other.store.put("main", "k", "v").unwrap();
+        let (ready, done) = (Barrier::new(SCANS + 1), RwLock::new(()));
+        std::thread::scope(|s| {
+            let running = done.write().unwrap();
+            for _ in 0..SCANS {
+                s.spawn(|| {
+                    let wait = |_: &mut (), _: &[u8], _: &[u8]| {
+                        ready.wait();
+                        drop(done.read());
+                        Ok::<_, ()>(false)
+                    };
+                    let snapshot = other.store.read_branch("main").unwrap();
+                    snapshot
+                        .parallel_for_each_prefix(b"k", || (), wait)
+                        .unwrap();
+                });
+            }
+            ready.wait();
+            let res = catch_unwind(AssertUnwindSafe(f));
+            drop(running);
+            res.unwrap()
+        })
+    }
+
     /// Without the outer row, a join may have to read a large table. That is not tried for a few rows.
     #[test]
     fn exists_does_not_scan_a_large_table_for_a_few_rows() {
@@ -1013,11 +1044,49 @@ mod tests {
         .unwrap();
         let sql = "SELECT count(*) FROM orders o WHERE EXISTS (SELECT 1 FROM order_tags ot
                    JOIN tags t ON t.id = ot.tag_id WHERE ot.order_id = o.id AND t.name = 'tag-7')";
-        let before = crate::interrupt::ticks();
-        let res = s.execute_sql(sql).unwrap();
-        assert_eq!(res[0].rows[0][0].to_string(), "2000");
-        let steps = crate::interrupt::ticks() - before;
+        let mut run = || {
+            let before = crate::interrupt::ticks();
+            FOLDED.take();
+            let res = s.execute_sql(sql).unwrap();
+            assert_eq!(res[0].rows[0][0].to_string(), "2000");
+            (crate::interrupt::ticks() - before, FOLDED.take())
+        };
+        let (steps, scanned) = run();
         assert!(steps < 50_000, "{steps} steps");
+        // It also gives up as late, or not at all, if this thread does everything.
+        assert_eq!(without_free_cores(run), (steps, scanned));
+    }
+
+    /// A search that may not pay off gives up after as many rows, however many threads there are.
+    #[test]
+    fn a_search_gives_up_as_early_with_one_thread() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT);
+             INSERT INTO t SELECT i, i FROM generate_series(1, 20000) i",
+        )
+        .unwrap();
+        let mut run = || {
+            // How many scans of the table fit into the budget?
+            [30_000, 70_000, 130_000].map(|scanned| {
+                let mut scans = 0;
+                let res = crate::interrupt::with_budget(5_000, scanned, || {
+                    loop {
+                        s.execute_sql("SELECT count(*) FROM t WHERE a > 5")?;
+                        scans += 1;
+                    }
+                });
+                let res: SqlResult<()> = res;
+                assert!(res.unwrap_err().to_string().contains("too long"));
+                scans
+            })
+        };
+        let scans = run();
+        assert!(
+            scans[0] > 0 && scans[0] < scans[1] && scans[1] < scans[2],
+            "{scans:?}"
+        );
+        assert_eq!(without_free_cores(run), scans);
     }
 
     /// An index finds 500 jobs, and no other condition holds for any of them. The subquery would go

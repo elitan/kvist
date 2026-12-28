@@ -153,6 +153,10 @@ fn spend_budget() -> SqlResult<()> {
     let Some(left) = BUDGET.get() else {
         return Ok(());
     };
+    // Paid by `spend_scan`, whichever thread does it.
+    if kvist_store::scans_parts() {
+        return Ok(());
+    }
     BUDGET.set(Some(left.saturating_sub(1)));
     match left {
         0 => Err(too_long()),
@@ -303,7 +307,9 @@ impl Interrupt {
     #[inline]
     pub(crate) fn tick(&self) -> SqlResult<()> {
         #[cfg(test)]
-        ROWS.set(ROWS.get().wrapping_add(1));
+        if !kvist_store::scans_parts() {
+            ROWS.set(ROWS.get().wrapping_add(1));
+        }
         let done = WORK.get().saturating_add(WORK_PER_ROW);
         if done < WORK_PER_CHECK {
             WORK.set(done);
@@ -315,7 +321,8 @@ impl Interrupt {
     }
 }
 
-/// How often this thread has called [`Interrupt::tick`].
+/// How often this thread has called [`Interrupt::tick`], but for scans that several threads can
+/// share. `FOLDED` has the rows of those.
 #[cfg(test)]
 pub(crate) fn ticks() -> u32 {
     ROWS.get()

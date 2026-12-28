@@ -767,31 +767,67 @@ pub fn btree_collect_range_subtrees(
     Ok(frontier)
 }
 
-/// Whether scanning `subtrees` takes less time than starting threads for it. Counts rows, because
-/// the pages of wide rows are read much faster than those of narrow ones.
-pub fn btree_is_short_scan(
+/// How long it takes to scan some subtrees.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ScanWork {
+    /// As a number of narrow rows: 20,000 take a millisecond or less.
+    pub rows: usize,
+    /// Most of the leaves, or of the values with their own pages, are not in the cache. So the scan
+    /// mostly waits for the disk.
+    pub is_cold: bool,
+}
+
+/// Looks at a few leaves of `subtrees`, which the scan needs anyway.
+pub(crate) fn btree_scan_work(
     io: &dyn StorageIo,
     cache: &PageCache,
     subtrees: &[PageId],
     shorten: Option<&Shorten<'_>>,
-) -> Result<bool> {
-    // Tests have small tables, and should use threads too.
-    const FEW_ROWS: usize = if cfg!(debug_assertions) { 100 } else { 2000 };
+) -> Result<ScanWork> {
+    const LEAVES: usize = 8;
+    // The pages of wide rows are read much faster than those of narrow ones, but not for free.
+    const ROWS_PER_PAGE: usize = 5;
     // Copying this much of a value that has its own pages takes about as long as a row.
     const OVERFLOW_BYTES_PER_ROW: usize = 1024;
     // How far `shorten` reads into a value. The first one with its own pages stands for the others.
     let mut read_up_to = shorten.is_none().then_some(usize::MAX);
-    let mut rows = 0;
-    for &pid in subtrees {
-        let page = cache.get_no_promote(io, pid)?;
-        // Below an internal page there are many rows.
-        if page.kind() != PageKind::Leaf {
-            return Ok(false);
+    let (mut rows, mut missing) = (0_usize, 0);
+    let leaves = subtrees.len().min(LEAVES);
+    for i in 0..leaves {
+        // Spread out, and not at the ends: those can hold rows of other tables.
+        let mut pid = subtrees[(2 * i + 1) * subtrees.len() / (2 * leaves)];
+        let mut is_cached = cache.contains(pid);
+        let mut page = cache.get_no_promote(io, pid)?;
+        let mut depth = 0;
+        while page.kind() == PageKind::Internal {
+            check_depth(pid, depth)?;
+            depth += 1;
+            // There are many rows below. If this page was not in the cache, neither are they.
+            rows = usize::MAX;
+            if is_cached {
+                pid = page.internal_child_at(page.entry_count() / 2);
+                is_cached = cache.contains(pid);
+            }
+            if !is_cached {
+                break;
+            }
+            page = cache.get_no_promote(io, pid)?;
         }
+        if page.kind() == PageKind::Internal {
+            missing += 1;
+            continue;
+        }
+        rows = rows.saturating_add(ROWS_PER_PAGE + page.entry_count());
+        let mut is_first = true;
         for i in 0..page.entry_count() {
             let value = page.leaf_entry(i).1;
-            rows += 1;
-            if let LeafValueRef::Overflow { total_len, .. } = value {
+            if let LeafValueRef::Overflow {
+                total_len,
+                first_page,
+            } = value
+            {
+                let is_value_cached = !is_first || cache.contains(first_page);
+                is_first = false;
                 let end = match (read_up_to, shorten) {
                     (Some(end), _) => end,
                     (None, Some(shorten)) => {
@@ -802,14 +838,16 @@ pub fn btree_is_short_scan(
                     }
                     (None, None) => usize::MAX,
                 };
-                rows += end.min(total_len as usize) / OVERFLOW_BYTES_PER_ROW;
+                is_cached &= is_value_cached || end == 0;
+                rows = rows.saturating_add(end.min(total_len as usize) / OVERFLOW_BYTES_PER_ROW);
             }
         }
-        if rows >= FEW_ROWS {
-            return Ok(false);
-        }
+        missing += usize::from(!is_cached);
     }
-    Ok(true)
+    Ok(ScanWork {
+        rows: rows.saturating_mul(subtrees.len()) / leaves.max(1),
+        is_cold: 2 * missing > leaves,
+    })
 }
 
 /// Roughly how many entries `[start, end)` holds, for choosing a plan for each query. Reads about one
@@ -3119,4 +3157,87 @@ pub fn btree_three_way_merge(
         applied,
         conflicts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::cache::CacheBudget;
+    use crate::{KvistStore, SimIo, StoreConfig, SystemClock, WriteBatch};
+
+    /// A table is cold if most of its leaves are, whatever is known of the pages above them.
+    #[test]
+    fn a_scan_is_cold_if_most_leaves_are_not_in_the_cache() {
+        let io = Arc::new(SimIo::new());
+        let config = StoreConfig::default();
+        let store = KvistStore::open_with_io(
+            io.clone(),
+            Arc::new(SimIo::new()),
+            Arc::new(SystemClock),
+            config,
+        );
+        let store = store.unwrap();
+        let everything = |cache: &PageCache, root| {
+            let count =
+                &mut |_: &[u8], _: &[u8]| Ok::<_, std::result::Result<StoreError, ()>>(true);
+            btree_for_each_range(&*io, cache, root, None, None, None, count).unwrap();
+        };
+        // Leaves just below the root, and leaves below other internal pages.
+        for (rows, is_deep) in [(3_000, false), (100_000, true)] {
+            let mut batch = WriteBatch::new("main");
+            for i in 0..rows {
+                batch.put(format!("{i:06}"), "x".repeat(100).into_bytes());
+            }
+            let commit = store.commit(batch).unwrap();
+            store.checkpoint().unwrap();
+            let root = store.commit_node(commit).unwrap().root_page;
+            for cached in 0..=8 {
+                let cache = PageCache::new(CacheBudget::new(100_000));
+                let trees =
+                    btree_collect_range_subtrees(&*io, &cache, root, None, None, 16).unwrap();
+                let sample = |i: usize| trees[(2 * i + 1) * trees.len() / 16];
+                for pid in (0..cached).map(sample) {
+                    let page = cache.get_no_promote(&*io, pid).unwrap();
+                    assert_eq!(page.kind() == PageKind::Internal, is_deep);
+                    if is_deep {
+                        let leaf = page.internal_child_at(page.entry_count() / 2);
+                        cache.get_no_promote(&*io, leaf).unwrap();
+                    }
+                }
+                let work = || btree_scan_work(&*io, &cache, &trees, None).unwrap();
+                let first = work();
+                assert_eq!(first.is_cold, cached < 4, "{rows} rows, {cached} of 8");
+                everything(&cache, root);
+                let (rows, is_cold) = (first.rows, false);
+                assert_eq!(work(), ScanWork { rows, is_cold });
+            }
+        }
+
+        // The few leaves are read to find the subtrees, but their values are not.
+        let mut batch = WriteBatch::new("main");
+        for i in 0..100_000 {
+            batch.delete(format!("{i:06}"));
+        }
+        for i in 0..1_000 {
+            batch.put(format!("{i:06}"), vec![7; 10_000]);
+        }
+        let commit = store.commit(batch).unwrap();
+        store.checkpoint().unwrap();
+        let root = store.commit_node(commit).unwrap().root_page;
+        let cache = PageCache::new(CacheBudget::new(100_000));
+        let trees = btree_collect_range_subtrees(&*io, &cache, root, None, None, 16).unwrap();
+        assert!(trees.iter().all(|&pid| cache.contains(pid)) && trees.len() > 3);
+        let is_cold = |shorten| {
+            btree_scan_work(&*io, &cache, &trees, shorten)
+                .unwrap()
+                .is_cold
+        };
+        let only_length: &Shorten<'_> = &|_| Ok(Some(Vec::new()));
+        assert!(!is_cold(Some(only_length)));
+        assert!(is_cold(None));
+        everything(&cache, root);
+        assert!(!is_cold(None));
+    }
 }

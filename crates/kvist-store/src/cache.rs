@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Mutex, RwLock};
 
+use crate::busy_cores::while_waiting;
 use crate::error::Result;
 use crate::io::StorageIo;
 use crate::memory;
@@ -782,7 +783,7 @@ impl PageCache {
     fn read(io: &dyn StorageIo, page_id: PageId) -> Result<Arc<Page>> {
         let mut buf = [0u8; PAGE_SIZE];
         let offset = page_id * PAGE_SIZE as u64;
-        let n = io.read_at(offset, &mut buf)?;
+        let n = while_waiting(|| io.read_at(offset, &mut buf))?;
         if n < PAGE_SIZE {
             return Err(crate::error::StoreError::CorruptPage {
                 page_id,
@@ -897,6 +898,11 @@ impl PageCache {
         );
         drop(shard);
         self.budget.make_room();
+    }
+
+    /// Would reading this page not need the disk?
+    pub(crate) fn contains(&self, page_id: PageId) -> bool {
+        self.shard(page_id).read().pages.contains_key(&page_id)
     }
 
     pub fn remove(&self, page_id: PageId) {
