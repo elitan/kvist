@@ -1488,3 +1488,160 @@ fn window_functions_do_not_copy_rows() {
         assert_eq!(small(&mut s, &sql, max * ROWS), "80", "{sql}");
     }
 }
+
+/// Aggregates over `()` compute one value instead of a hash map, sort keys and N copies.
+#[test]
+fn over_empty_aggregates_do_not_allocate_per_row() {
+    let mut s = sess(&store());
+    const ROWS: usize = 40_000;
+    run(
+        &mut s,
+        &format!(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT, amount FLOAT8);
+             INSERT INTO t SELECT i, i % 100, 'åäö-' || (i % 50), i * 0.5
+                 FROM generate_series(1, {ROWS}) i"
+        ),
+    );
+    // Four OVER () aggregates together should add almost no per-row peak memory beyond the scan.
+    let sql = "SELECT id, count(*) OVER (), sum(a) OVER (), min(b) OVER (), max(amount) OVER ()
+               FROM t ORDER BY id LIMIT 5";
+    let (out, used) = peak(|| rows(&mut s, sql));
+    assert_eq!(
+        out,
+        "1|40000|1980000|åäö-0|20000\n\
+         2|40000|1980000|åäö-0|20000\n\
+         3|40000|1980000|åäö-0|20000\n\
+         4|40000|1980000|åäö-0|20000\n\
+         5|40000|1980000|åäö-0|20000"
+    );
+    // Without WindowColumn::Constant, four eval_window calls add ~18 MB on 40k rows.
+    assert!(
+        used < 450 * ROWS,
+        "OVER () aggregates used {} bytes/row",
+        used / ROWS
+    );
+}
+
+/// Edge cases for constant `OVER ()` window aggregates: NULLs, frames, UTF-8, errors, volatile
+/// functions, transactions with savepoints, and prepared statement types.
+#[test]
+fn over_empty_aggregate_edge_cases() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE e (id INT PRIMARY KEY, g TEXT, n INT, v NUMERIC);
+         INSERT INTO e VALUES
+             (1, 'åäö', 10, 1.50),
+             (2, NULL, NULL, NULL),
+             (3, '🔥', 30, 2.50),
+             (4, 'beta', 20, 3.00);
+         CREATE SEQUENCE seq_w;",
+    );
+    // Whole-partition frames vs non-whole frames (running ROWS and EXCLUDE CURRENT ROW).
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id,
+                    count(*) OVER (),
+                    count(g) OVER (),
+                    sum(n) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING),
+                    sum(n) OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                    sum(n) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                    sum(n) OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW),
+                    min(g) OVER (),
+                    max(g) OVER ()
+             FROM e ORDER BY id"
+        ),
+        "1|4|3|60|60|10|50|beta|🔥\n\
+         2|4|3|60|60|10|60|beta|🔥\n\
+         3|4|3|60|60|40|30|beta|🔥\n\
+         4|4|3|60|60|60|40|beta|🔥"
+    );
+    // All-NULL values and empty result keep exact column types.
+    let res = s
+        .execute_sql("SELECT id, count(*) OVER (), sum(v) OVER () FROM e WHERE id = 2")
+        .unwrap();
+    assert_eq!(res[0].columns[1].data_type, kvist_sql::DataType::Int8);
+    assert_eq!(res[0].columns[2].data_type, kvist_sql::DataType::Numeric);
+    assert_eq!(
+        res[0].rows[0],
+        vec![Value::Int64(2), Value::Int64(1), Value::Null]
+    );
+
+    let empty = s
+        .execute_sql("SELECT id, count(*) OVER (), sum(v) OVER () FROM e WHERE false")
+        .unwrap();
+    assert!(empty[0].rows.is_empty());
+    assert_eq!(empty[0].columns[1].data_type, kvist_sql::DataType::Int8);
+    assert_eq!(empty[0].columns[2].data_type, kvist_sql::DataType::Numeric);
+
+    // Volatile function inside OVER () still runs once per row.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id, sum(nextval('seq_w')) OVER () FROM e ORDER BY id LIMIT 2"
+        ),
+        "1|10\n2|10"
+    );
+    assert_eq!(rows(&mut s, "SELECT last_value FROM seq_w"), "4");
+
+    // Errors in aggregate argument and FILTER still fire.
+    assert_eq!(
+        code(&mut s, "SELECT sum(1 / (id - 3)) OVER () FROM e"),
+        "22012"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT count(*) FILTER (WHERE 1 / (id - 3) > 0) OVER () FROM e"
+        ),
+        "22012"
+    );
+
+    // Uncommitted transaction writes and savepoints.
+    run(&mut s, "BEGIN");
+    run(&mut s, "INSERT INTO e VALUES (5, 'new', 40, 4.00)");
+    run(&mut s, "SAVEPOINT sp1");
+    run(&mut s, "DELETE FROM e WHERE id = 1");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id, count(*) OVER (), sum(n) OVER () FROM e ORDER BY id LIMIT 2"
+        ),
+        "2|4|90\n3|4|90"
+    );
+    run(&mut s, "ROLLBACK TO SAVEPOINT sp1");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id, count(*) OVER (), sum(n) OVER () FROM e ORDER BY id LIMIT 2"
+        ),
+        "1|5|100\n2|5|100"
+    );
+    run(&mut s, "ROLLBACK");
+
+    // Prepared statement with parameters in WHERE, FILTER, string_agg separator, and LIMIT.
+    let stmt = parse_one(
+        "SELECT id, count(*) OVER (), count(*) FILTER (WHERE n >= $1) OVER (),
+                string_agg(g, $2) OVER ()
+         FROM e WHERE id <= $3 ORDER BY id LIMIT $4",
+    )
+    .unwrap();
+    let res = s
+        .execute_stmt(
+            &stmt,
+            &[
+                Value::Int64(20),
+                Value::Text("|".into()),
+                Value::Int64(4),
+                Value::Int64(2),
+            ],
+        )
+        .unwrap();
+    assert_eq!(res.columns[1].data_type, kvist_sql::DataType::Int8);
+    assert_eq!(res.columns[2].data_type, kvist_sql::DataType::Int8);
+    assert_eq!(res.rows.len(), 2);
+    assert_eq!(res.rows[0][1], Value::Int64(4));
+    assert_eq!(res.rows[0][2], Value::Int64(2));
+    assert_eq!(res.rows[0][3], Value::Text("åäö|🔥|beta".into()));
+}

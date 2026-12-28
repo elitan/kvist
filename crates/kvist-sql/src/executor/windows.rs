@@ -20,12 +20,33 @@ struct Partition<'a> {
     keys: Vec<Value>,
 }
 
+/// Values computed for one window function across the input rows.
+pub(super) enum WindowColumn {
+    PerRow(Vec<Value>),
+    /// Same value for every row (e.g., an aggregate over `()`).
+    Constant(Value),
+}
+
+impl WindowColumn {
+    pub(super) fn sample_type(&self) -> Option<DataType> {
+        match self {
+            Self::PerRow(vals) => vals.iter().find(|v| !v.is_null()).map(Value::data_type),
+            Self::Constant(val) => (!val.is_null()).then(|| val.data_type()),
+        }
+    }
+}
+
+enum WindowValues {
+    PerRow(std::vec::IntoIter<Value>),
+    Constant(Value),
+}
+
 /// The rows that a select list reads. Each one is freed when the next one is read, so that they do
 /// not fill the memory together with the rows of the result.
 pub(super) struct InputRows {
     rows: std::vec::IntoIter<Vec<Value>>,
     /// The values of each window function. They come after the columns of the row.
-    windows: Vec<std::vec::IntoIter<Value>>,
+    windows: Vec<WindowValues>,
     current: Vec<Value>,
 }
 
@@ -41,9 +62,16 @@ impl From<Vec<Vec<Value>>> for InputRows {
 
 impl InputRows {
     /// `windows` has the values of each window function for all rows.
-    pub(super) fn with_windows(rows: Vec<Vec<Value>>, windows: Vec<Vec<Value>>) -> Self {
+    pub(super) fn with_windows(rows: Vec<Vec<Value>>, windows: Vec<WindowColumn>) -> Self {
+        let windows = windows
+            .into_iter()
+            .map(|w| match w {
+                WindowColumn::PerRow(vals) => WindowValues::PerRow(vals.into_iter()),
+                WindowColumn::Constant(val) => WindowValues::Constant(val),
+            })
+            .collect();
         Self {
-            windows: windows.into_iter().map(Vec::into_iter).collect(),
+            windows,
             ..rows.into()
         }
     }
@@ -60,11 +88,29 @@ impl InputRows {
             // One buffer for all rows, as making each of them larger is slow.
             self.current.clear();
             self.current.append(&mut row);
-            let values = self.windows.iter_mut().filter_map(Iterator::next);
+            let values = self.windows.iter_mut().filter_map(|w| match w {
+                WindowValues::PerRow(iter) => iter.next(),
+                WindowValues::Constant(val) => Some(val.clone()),
+            });
             self.current.extend(values);
         }
         Some(&self.current)
     }
+}
+
+/// Does `spec` put all rows into one partition and give each row the whole partition?
+fn is_whole_partition(spec: &WindowSpec) -> bool {
+    spec.partition_by.is_empty()
+        && spec.order_by.is_empty()
+        && match &spec.frame {
+            None => true,
+            Some(frame) => {
+                frame.exclude == FrameExclusion::NoOthers
+                    && matches!(frame.start, FrameBound::UnboundedPreceding)
+                    && (matches!(frame.end, FrameBound::UnboundedFollowing)
+                        || (!frame.by_rows && matches!(frame.end, FrameBound::CurrentRow)))
+            }
+        }
 }
 
 impl Session {
@@ -77,7 +123,7 @@ impl Session {
         rows: &[Vec<Value>],
         params: &[Value],
         ctes: &CteMap,
-    ) -> SqlResult<Vec<Value>> {
+    ) -> SqlResult<WindowColumn> {
         let outer = self.outer();
         let Expr::Function {
             name,
@@ -102,6 +148,9 @@ impl Session {
                 "FILTER is not implemented for non-aggregate window functions",
             ));
         }
+        if rows.is_empty() {
+            return Ok(WindowColumn::PerRow(Vec::new()));
+        }
         let eval = |expr: &Expr, row: usize| {
             let env = RowEnv {
                 col_names: bindings,
@@ -113,6 +162,34 @@ impl Session {
             };
             self.eval_expr_full(expr, &env, ctes)
         };
+        if is_agg && is_whole_partition(spec) {
+            if name == "count"
+                && filter.is_none()
+                && matches!(args.as_slice(), [] | [Expr::Wildcard])
+            {
+                self.interrupt.check()?;
+                return Ok(WindowColumn::Constant(Value::Int64(rows.len() as i64)));
+            }
+            let const_env = RowEnv::empty(&[], &self.branch);
+            let mut state = make_agg_state(call, &const_env);
+            let is_pair = takes_pairs(call, &const_env);
+            for row in 0..rows.len() {
+                self.interrupt.tick()?;
+                if let Some(f) = filter
+                    && eval(f, row)?.as_bool()? != Some(true)
+                {
+                    continue;
+                }
+                match &args[..] {
+                    [] | [Expr::Wildcard] => state.update(&Value::Int64(1))?,
+                    [first, second, ..] if is_pair => {
+                        state.update_pair(&eval(first, row)?, &eval(second, row)?)?
+                    }
+                    [value, ..] => state.update(&eval(value, row)?)?,
+                }
+            }
+            return Ok(WindowColumn::Constant(state.finalize()?));
+        }
         let arg = |i: usize, row: usize| match args.get(i) {
             Some(e) => eval(e, row),
             None => Err(SqlError::Pg {
@@ -261,7 +338,7 @@ impl Session {
                 };
             }
         }
-        Ok(results)
+        Ok(WindowColumn::PerRow(results))
     }
 
     fn eval_window_aggregate(

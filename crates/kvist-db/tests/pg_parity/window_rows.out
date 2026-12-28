@@ -406,6 +406,53 @@ SELECT 0
 ?column?|count
  1|1
 SELECT 1
+-- Constant OVER () aggregates, frames, NULLs, FILTER, pair aggregates, and errors.
+# SELECT id, count(*) OVER (), count(g) OVER (), sum(v) OVER (), min(g) OVER (), max(g) OVER () FROM w ORDER BY id LIMIT 3
+id|count|count|sum|min|max
+ 1|20|16|315.00|g0|g2
+ 2|20|16|315.00|g0|g2
+ 3|20|16|315.00|g0|g2
+SELECT 3
+# SELECT id, count(*) FILTER (WHERE o > 1) OVER (), sum(o) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), sum(o) OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), sum(o) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), sum(o) OVER (RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM w WHERE id <= 4 ORDER BY id
+id|count|sum|sum|sum|sum
+ 1|2|6|6|1|5
+ 2|2|6|6|3|4
+ 3|2|6|6|6|3
+ 4|2|6|6|6|6
+SELECT 4
+# SELECT id, string_agg(g, '|') OVER (), string_agg(g, o::text) OVER (), jsonb_object_agg(id::text, g) OVER () FROM w WHERE id <= 6 ORDER BY id LIMIT 2
+id|string_agg|string_agg|jsonb_object_agg
+ 1|g1|g2|g0|g1|g0|g12g23g00g12g0|{"1": "g1", "2": "g2", "3": "g0", "4": "g1", "5": null, "6": "g0"}
+ 2|g1|g2|g0|g1|g0|g12g23g00g12g0|{"1": "g1", "2": "g2", "3": "g0", "4": "g1", "5": null, "6": "g0"}
+SELECT 2
+# SELECT id, count(g) OVER (), sum(o) OVER () FROM w WHERE g IS NULL ORDER BY id
+id|count|sum
+ 5|0|6
+ 10|0|6
+ 15|0|6
+ 20|0|6
+SELECT 4
+# SELECT id, count(*) OVER (), sum(v) OVER () FROM w WHERE false
+id|count|sum
+SELECT 0
+# SELECT max(d) FROM (SELECT sum(1 / (id - 10)) OVER () d FROM w) x
+ERROR 22012 division by zero
+# SELECT max(d) FROM (SELECT count(*) FILTER (WHERE 1 / (id - 10) > 0) OVER () d FROM w) x
+ERROR 22012 division by zero
+# SELECT g, count(*), count(*) OVER (), sum(count(*)) OVER () FROM w GROUP BY g ORDER BY g
+g|count|count|sum
+ g0|5|4|20
+ g1|6|4|20
+ g2|5|4|20
+ NULL|4|4|20
+SELECT 4
+# SELECT DISTINCT o, count(*) OVER () FROM w ORDER BY o
+o|count
+ 0|20
+ 1|20
+ 2|20
+ 3|20
+SELECT 4
 -- Errors in the middle of the list and of the rows, and the same session after them.
 # SELECT max(d) FROM (SELECT 1 / (id - 10) d, row_number() OVER (ORDER BY id) FROM w) x
 ERROR 22012 division by zero
