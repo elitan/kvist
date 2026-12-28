@@ -17,7 +17,8 @@ pub(super) const MIN_TABLE_ROWS: u64 = 500;
 /// 2/8/16/32/64 rows per group (1 and 8 clients; 8-client crossover is ~4-6 rows/group).
 const MIN_ROWS_PER_GROUP: u64 = 16;
 /// Groups sampled at each end (front and back) for the upfront rows-per-group decision.
-const SAMPLE_PER_SIDE: usize = 4;
+const SAMPLE_MIN_ROWS: usize = 64;
+const SAMPLE_MAX_ROWS: usize = 128;
 /// Check skipped-rows-per-group progress every this many groups so mid-table skew aborts fast.
 const CHECK_WINDOW: usize = 256;
 /// Maximum index entries fetched in one B-tree page call.
@@ -381,6 +382,11 @@ fn plan_group_skip(
             while key.get(at).is_some_and(|c| key[..at].contains(c)) {
                 at += 1;
             }
+        }
+        // When inner ORDER BY is empty (e.g. `DISTINCT ON (a) ... ORDER BY a`), only an index
+        // whose remaining suffix is exact ascending row_key preserves tie-breaking order.
+        if inner_obs.is_empty() && index.is_some() && part_end != index_width {
+            continue;
         }
         // Require at least one matched inner ORDER BY column (unless inner ORDER BY is empty/covered).
         if !inner_obs.is_empty() && at == part_end && !inner_complete {
@@ -852,86 +858,242 @@ impl GroupWalker<'_> {
     }
 }
 
-/// Sample up to `SAMPLE_PER_SIDE` groups from each end of `ranges` and decide up front whether
-/// group-skipping beats a full scan.
+/// Inspect one end of `[lo, hi)` in a single B-tree range call (`sample_n` entries) and return
+/// `(avg_rows_per_group, distinct_groups_seen, first_group_prefix)`.
+fn sample_side(
+    view: &dyn KvView,
+    plan: &GroupSkipPlan,
+    lo: &[u8],
+    hi: Option<&[u8]>,
+    sample_n: usize,
+    reverse: bool,
+) -> SqlResult<Option<(u64, usize, Vec<u8>)>> {
+    let entries = if reverse {
+        view.kv_range_rev_limit(Some(lo), hi, sample_n)?
+    } else {
+        view.kv_range_limit(Some(lo), hi, Some(sample_n))?
+    };
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let full = entries.len() == sample_n;
+    let mut first_prefix: Option<Vec<u8>> = None;
+    let mut cur: Option<&[u8]> = None;
+    let mut cur_count = 0u64;
+    let mut complete_groups = 0usize;
+    let mut complete_rows = 0u64;
+    let mut total_groups = 0usize;
+    for (ek, _) in &entries {
+        let off = plan.column_start(ek, plan.part_end)?;
+        let p = &ek[..off];
+        if cur == Some(p) {
+            cur_count += 1;
+        } else {
+            if cur.is_some() {
+                complete_groups += 1;
+                complete_rows += cur_count;
+            } else {
+                first_prefix = Some(p.to_vec());
+            }
+            cur = Some(p);
+            cur_count = 1;
+            total_groups += 1;
+        }
+    }
+    if !full || complete_groups == 0 {
+        complete_groups += 1;
+        complete_rows += cur_count;
+    }
+    let complete_avg = complete_rows / complete_groups as u64;
+    let total_avg = entries.len() as u64 / total_groups as u64;
+    Ok(Some((
+        complete_avg.max(total_avg),
+        total_groups,
+        first_prefix.unwrap_or_default(),
+    )))
+}
+
+/// Sample the front and back of `ranges` and decide up front whether group-skipping beats a full
+/// scan, returning `Some(est_rows_per_group)` when worth jumping. Uses two batch range calls when
+/// reads are untracked (minimizing B-tree descents), and 1-key probes + `rough_size` under
+/// `SERIALIZABLE` so interior keys are not added to read sets.
+/// When `refine_rpg` is true (competing against another index), refines single-group samples with
+/// a capped `rough_size` so `est_rows_per_group` is not capped at `SAMPLE_MAX_ROWS`.
 fn worth_jumping(
     view: &dyn KvView,
     plan: &GroupSkipPlan,
     ranges: &[Range],
     total_rows: u64,
-) -> SqlResult<bool> {
+    tracks_reads: bool,
+    refine_rpg: bool,
+) -> SqlResult<Option<u64>> {
     if total_rows < MIN_TABLE_ROWS {
-        return Ok(false);
+        return Ok(None);
     }
     if let Some(row_limit) = plan.stop_at_rows {
-        return Ok(row_limit <= MAX_TOPK_CAP && (row_limit as u64).saturating_mul(4) < total_rows);
+        let ok = row_limit <= MAX_TOPK_CAP && (row_limit as u64).saturating_mul(4) < total_rows;
+        return Ok(ok.then_some(total_rows));
     }
     let min_rpg = MIN_ROWS_PER_GROUP.saturating_mul(plan.per_group as u64);
     if plan.unfixed_part_len() == 0 {
-        return Ok(total_rows >= min_rpg);
+        return Ok((total_rows >= min_rpg).then_some(total_rows));
     }
-    let far = (min_rpg.saturating_mul(2) as usize).max(64);
-    let mut sizes: Vec<u64> = Vec::with_capacity(SAMPLE_PER_SIDE * 2);
 
-    // Sample from the front of the first range and the back of the last range.
-    if let Some((rlo, rhi)) = ranges.first() {
-        let mut lo = rlo.clone();
-        let hi = rhi.clone();
-        let mut exhausted = false;
-        for _ in 0..SAMPLE_PER_SIDE {
-            if hi.as_ref().is_some_and(|h| &lo >= h) {
-                exhausted = true;
-                break;
+    if tracks_reads {
+        let far = (min_rpg.saturating_mul(2) as usize).max(64);
+        let mut sizes: Vec<u64> = Vec::with_capacity(4);
+        for (rev, range) in [(false, ranges.first()), (true, ranges.last())] {
+            let Some((rlo, rhi)) = range else { continue };
+            let mut lo = rlo.clone();
+            let mut hi = rhi.clone();
+            for _ in 0..2 {
+                if hi.as_ref().is_some_and(|h| &lo >= h) {
+                    break;
+                }
+                let found = if rev {
+                    view.kv_range_rev_limit(Some(&lo), hi.as_deref(), 1)?
+                } else {
+                    view.kv_range_limit(Some(&lo), hi.as_deref(), Some(1))?
+                };
+                let Some((ek, _)) = found.into_iter().next() else {
+                    break;
+                };
+                let p_off = plan.column_start(&ek, plan.part_end)?;
+                let p = ek[..p_off].to_vec();
+                let p_next = next_prefix(&p);
+                let p_lo = p.clone().max(lo.clone());
+                let p_hi = min_opt(p_next.clone(), hi.clone());
+                sizes.push(rough_size(view, Some(&p_lo), p_hi.as_deref(), far)?);
+                if rev {
+                    hi = Some(p);
+                } else if let Some(nlo) = p_next {
+                    lo = nlo;
+                } else {
+                    break;
+                }
             }
-            let found = view.kv_range_limit(Some(&lo), hi.as_deref(), Some(1))?;
-            let Some((ek, _)) = found.into_iter().next() else {
-                exhausted = true;
-                break;
-            };
-            let p_end_off = plan.column_start(&ek, plan.part_end)?;
-            let p = ek[..p_end_off].to_vec();
-            let p_next = next_prefix(&p);
-            let p_lo = p.max(lo.clone());
-            let p_hi = min_opt(p_next.clone(), hi.clone());
-            sizes.push(rough_size(view, Some(&p_lo), p_hi.as_deref(), far)?);
-            let Some(next_lo) = p_next else {
-                exhausted = true;
-                break;
-            };
-            lo = next_lo;
         }
-        if exhausted && ranges.len() == 1 {
-            // Very few groups in the entire table: jumping is guaranteed to win.
-            return Ok(true);
+        if sizes.is_empty() {
+            return Ok(None);
         }
+        sizes.sort_unstable();
+        let med = sizes[sizes.len() / 2];
+        return Ok((med >= min_rpg).then_some(med));
     }
 
-    if let Some((rlo, rhi)) = ranges.last() {
-        let lo = rlo.clone();
-        let mut hi = rhi.clone();
-        for _ in 0..SAMPLE_PER_SIDE {
-            if hi.as_ref().is_some_and(|h| &lo >= h) {
-                break;
+    let sample_n = (min_rpg.saturating_mul(4) as usize).clamp(SAMPLE_MIN_ROWS, SAMPLE_MAX_ROWS);
+
+    let Some((flo, fhi)) = ranges.first() else {
+        return Ok(None);
+    };
+    let Some((front_rpg, front_groups, front_p0)) =
+        sample_side(view, plan, flo, fhi.as_deref(), sample_n, false)?
+    else {
+        return Ok(None);
+    };
+    let Some((blo, bhi)) = ranges.last() else {
+        return Ok(None);
+    };
+    let Some((back_rpg, back_groups, back_p0)) =
+        sample_side(view, plan, blo, bhi.as_deref(), sample_n, true)?
+    else {
+        return Ok(None);
+    };
+
+    let refine =
+        |rpg: u64, groups: usize, p0: &[u8], rlo: &[u8], rhi: Option<&[u8]>| -> SqlResult<u64> {
+            if !refine_rpg || groups > 1 || p0.is_empty() {
+                return Ok(rpg);
             }
-            let found = view.kv_range_rev_limit(Some(&lo), hi.as_deref(), 1)?;
-            let Some((ek, _)) = found.into_iter().next() else {
-                break;
-            };
-            let p_end_off = plan.column_start(&ek, plan.part_end)?;
-            let p = ek[..p_end_off].to_vec();
-            let p_lo = p.clone().max(lo.clone());
-            let p_hi = min_opt(next_prefix(&p), hi.clone());
-            sizes.push(rough_size(view, Some(&p_lo), p_hi.as_deref(), far)?);
-            hi = Some(p);
-        }
+            let p_lo = p0.max(rlo);
+            let p_hi = min_opt(next_prefix(p0), rhi.map(ToOwned::to_owned));
+            Ok(rough_size(view, Some(p_lo), p_hi.as_deref(), FEW_PENDING_WRITES)?.max(rpg))
+        };
+
+    if front_rpg >= min_rpg && back_rpg >= min_rpg {
+        let f = refine(front_rpg, front_groups, &front_p0, flo, fhi.as_deref())?;
+        let b = refine(back_rpg, back_groups, &back_p0, blo, bhi.as_deref())?;
+        return Ok(Some(f.saturating_add(b) / 2));
+    }
+    if front_rpg < min_rpg && back_rpg < min_rpg {
+        return Ok(None);
     }
 
-    if sizes.is_empty() {
-        return Ok(false);
+    // Skewed table (one end has large groups, the other has tiny groups): only jump if the end
+    // we start walking from has large groups beyond its very first group (so 1 giant group +
+    // many 1-row groups rejects up front while 90%-large + 10%-small tail still jumps).
+    let (start_rpg, start_groups, start_p0, rlo, rhi, rev) = if plan.outer_desc {
+        (back_rpg, back_groups, back_p0, blo, bhi, true)
+    } else {
+        (front_rpg, front_groups, front_p0, flo, fhi, false)
+    };
+    if start_rpg < min_rpg {
+        return Ok(None);
     }
-    sizes.sort_unstable();
-    // Median of front+back samples rejects uniform high-cardinality and 1-huge-group skew in O(1).
-    Ok(sizes[sizes.len() / 2] >= min_rpg)
+    if start_groups >= 2 {
+        return Ok(Some(start_rpg));
+    }
+    let (next_lo, next_hi) = if rev {
+        (rlo.clone(), Some(start_p0))
+    } else {
+        let Some(nlo) = next_prefix(&start_p0) else {
+            return Ok(Some(total_rows));
+        };
+        (nlo, rhi.clone())
+    };
+    if next_hi.as_ref().is_some_and(|h| &next_lo >= h) {
+        return Ok(Some(total_rows));
+    }
+    let Some((next_rpg, next_groups, next_p0)) =
+        sample_side(view, plan, &next_lo, next_hi.as_deref(), sample_n, rev)?
+    else {
+        return Ok(Some(total_rows));
+    };
+    if next_rpg < min_rpg {
+        return Ok(None);
+    }
+    let est = refine(
+        next_rpg,
+        next_groups,
+        &next_p0,
+        &next_lo,
+        next_hi.as_deref(),
+    )?;
+    Ok(Some(est))
+}
+
+/// Estimated `(matching_rows, lookup_cost)` of a non-SeqScan `base` plan, using a capped
+/// `rough_size` (`FEW_PENDING_WRITES`) so it costs at most one B-tree descent.
+/// Returns `Ok(None)` if evaluating `base`'s key expression fails (let `base` report the error).
+fn base_scan_work(
+    planning: &Planning<'_>,
+    schema: &TableSchema,
+    base: &ScanPlan,
+) -> SqlResult<Option<(u64, u64)>> {
+    let work = match base {
+        ScanPlan::KeyLookup(kl) => return Ok(Some((kl.cost, kl.cost))),
+        ScanPlan::AnyOf(any) => return Ok(Some((any.cost, any.cost))),
+        ScanPlan::NoRows { .. } => return Ok(Some((0, 0))),
+        _ => match crate::key_lookup::work_of(planning, schema, base) {
+            Ok(w) => w,
+            Err(_) => {
+                planning.interrupt.check()?;
+                return Ok(None);
+            }
+        },
+    };
+    match work {
+        crate::key_lookup::Work::Lookups(cost) => Ok(Some((cost, cost))),
+        crate::key_lookup::Work::Range((start, end), rows_per_lookup) => {
+            let rows = rough_size(
+                planning.view,
+                start.as_deref(),
+                end.as_deref(),
+                FEW_PENDING_WRITES,
+            )?;
+            Ok(Some((rows, rows / rows_per_lookup + 1)))
+        }
+    }
 }
 
 /// Output of a completed group-skip walk.
@@ -973,10 +1135,27 @@ pub(super) fn run<'a>(
     let Some(plan) = plan_group_skip(&planning, &spec, &base) else {
         return Ok(None);
     };
-    // Avoid polluting SERIALIZABLE read sets if a different selective index is better.
-    if spec.tracks_reads && !plan.within_base && spec.where_clause.is_some() {
-        return Ok(None);
-    }
+    // If `plan_table_scan` chose a different index/lookup (e.g. `WHERE user_id = $1` or
+    // `WHERE status = 'pending'`):
+    // - Under SERIALIZABLE (`tracks_reads`), always yield so we never expand read sets beyond
+    //   what `base` reads.
+    // - Otherwise, compare a capped `rough_size` of `base` against what the walk expects to touch
+    //   and yield only when `base` is cheaper (so selective lookups win while non-selective
+    //   indexes like 10% `status` still jump).
+    let base_work = if !plan.within_base && !matches!(base, ScanPlan::SeqScan { .. }) {
+        if spec.tracks_reads {
+            return Ok(None);
+        }
+        let Some((base_rows, base_cost)) = base_scan_work(&planning, spec.table, &base)? else {
+            return Ok(None);
+        };
+        if base_cost <= crate::key_lookup::FEW_LOOKUPS {
+            return Ok(None);
+        }
+        Some((base_rows, base_cost))
+    } else {
+        None
+    };
     let Some(ranges) = plan.ranges(spec.table, &env) else {
         return Ok(None);
     };
@@ -1020,8 +1199,68 @@ pub(super) fn run<'a>(
             FEW_PENDING_WRITES,
         )?);
     }
-    if !worth_jumping(probe_view, &plan, &ranges, total_rows)? {
+
+    let walk_row_divisor = if plan.index.is_some() {
+        1
+    } else {
+        crate::key_lookup::SCANNED_ROWS_PER_LOOKUP
+    };
+    // When `plan` narrows the scanned range with its own predicates (`eq`/`range`), `base_rows`
+    // still reflects the full table, so estimate selectivity against full table rows.
+    let table_rows = if base_work.is_some() && (!plan.eq.is_empty() || plan.has_range()) {
+        let rp = row_prefix(spec.table.id);
+        let rp_end = next_prefix(&rp);
+        rough_size(probe_view, Some(&rp), rp_end.as_deref(), FEW_PENDING_WRITES)?.max(total_rows)
+    } else {
+        total_rows
+    };
+    // Pre-check before sampling: if `base` is already cheaper than the minimum walk cost, yield
+    // immediately without spending sample descents.
+    if let Some((base_rows, base_cost)) = base_work {
+        let inv_p = table_rows.div_ceil(base_rows.max(1)).max(1);
+        let (min_groups, need_rows) = match plan.stop_at_rows {
+            Some(lim) => (
+                (lim as u64).div_ceil(plan.per_group as u64).max(1),
+                lim as u64,
+            ),
+            None => (1, plan.per_group as u64),
+        };
+        let min_entries = need_rows.saturating_mul(inv_p).min(total_rows);
+        let min_walk_cost = min_groups.saturating_add(min_entries / walk_row_divisor);
+        if base_cost <= min_walk_cost.saturating_mul(2) {
+            return Ok(None);
+        }
+    }
+
+    let Some(est_rpg) = worth_jumping(
+        probe_view,
+        &plan,
+        &ranges,
+        total_rows,
+        spec.tracks_reads,
+        base_work.is_some(),
+    )?
+    else {
         return Ok(None);
+    };
+
+    if let Some((base_rows, base_cost)) = base_work
+        && plan.stop_at_rows.is_none()
+    {
+        let inv_p = table_rows.div_ceil(base_rows.max(1)).max(1);
+        let est_groups = if plan.unfixed_part_len() == 0 {
+            1
+        } else {
+            (total_rows / est_rpg.max(1)).max(1)
+        };
+        let per_group_entries = (plan.per_group as u64)
+            .saturating_mul(inv_p)
+            .min(est_rpg.max(1));
+        let expected_entries = est_groups.saturating_mul(per_group_entries).min(total_rows);
+        let expected_walk_cost = est_groups.saturating_add(expected_entries / walk_row_divisor);
+        if base_cost <= expected_walk_cost.saturating_mul(2) {
+            return Ok(None);
+        }
     }
 
     let names = column_bindings(spec.table, spec.qual);

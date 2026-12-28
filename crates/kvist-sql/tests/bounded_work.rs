@@ -1790,3 +1790,36 @@ fn window_topn_group_skip_uses_bounded_memory() {
     );
     assert_eq!(out_lim.lines().count(), 20);
 }
+
+/// `SELECT DISTINCT ON (a) ... ORDER BY a, b DESC` jumps between index groups in O(G) memory.
+#[test]
+fn distinct_on_group_skip_uses_bounded_memory() {
+    const ROWS: usize = 30_000;
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        &format!(
+            "CREATE TABLE don (id INT8 PRIMARY KEY, a INT8, b INT8, x INT8, pad TEXT);
+             INSERT INTO don SELECT i, (i - 1) % 100, ((i * 7919) % {ROWS}) / 4, (i % 50) + 1,
+                 repeat('p', 120)
+             FROM generate_series(1, {ROWS}) i;
+             CREATE INDEX idx_don_ab ON don (a, b);"
+        ),
+    );
+    let _ = rows(
+        &mut s,
+        "SELECT DISTINCT ON (a) * FROM don ORDER BY a, b DESC LIMIT 1",
+    );
+    let out1 = small(
+        &mut s,
+        "SELECT DISTINCT ON (a) * FROM don ORDER BY a, b DESC",
+        4 * MB,
+    );
+    assert_eq!(out1.lines().count(), 100);
+    let out_lim = small(
+        &mut s,
+        "SELECT DISTINCT ON (a) * FROM don ORDER BY a, b DESC LIMIT 20",
+        2 * MB,
+    );
+    assert_eq!(out_lim.lines().count(), 20);
+}
