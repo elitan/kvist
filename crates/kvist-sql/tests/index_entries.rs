@@ -4,11 +4,13 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use common::{code, parallel, run, sess, store};
 use kvist_sql::Session;
+use kvist_store::{KvistStore, SimIo, StorageIo, StoreConfig, SystemClock};
 
 const INDEXES: &[&str] = &[
     "CREATE INDEX x ON t (a)",
@@ -426,6 +428,10 @@ fn concurrent_writers_produce_exact_index_entries() {
             "CREATE INDEX CONCURRENTLY fast ON t (a)",
             "CREATE INDEX old ON t (a) WHERE true",
         ),
+        (
+            "ALTER TABLE t ADD CONSTRAINT fast UNIQUE (a, id)",
+            "CREATE UNIQUE INDEX old ON t (a, id) WHERE true",
+        ),
     ] {
         let st = store();
         let mut s = sess(&st);
@@ -465,5 +471,525 @@ fn concurrent_writers_produce_exact_index_entries() {
         });
         run(&mut s, old_sql);
         assert_two_indexes_match(&s, None, idx_sql);
+    }
+}
+
+/// `ALTER TABLE ... ADD CONSTRAINT ... UNIQUE` and `ADD COLUMN ... UNIQUE` without default build
+/// their backing unique indexes via the parallel key builder and match `WHERE true` entry-for-entry.
+#[test]
+fn add_unique_constraint_and_column_match_old_path() {
+    for key in ["PRIMARY KEY", ""] {
+        let mut s = Session::new_for_database(store(), "main", "other");
+        run(
+            &mut s,
+            &format!(
+                "CREATE TABLE p (id INT PRIMARY KEY);
+                 INSERT INTO p VALUES (1), (2);
+                 CREATE TABLE t (id INT {key}, a INT, s TEXT, big TEXT, n NUMERIC);
+                 INSERT INTO t SELECT i, i * 17 % 10000,
+                    '0123456789abcdef_prefix_' || i, repeat('x', 2000), i / 2.0
+                 FROM generate_series(1, 300) i;"
+            ),
+        );
+        // Standalone ADD CONSTRAINT UNIQUE: single, multi-column, INCLUDE, DEFERRABLE, NUMERIC (old path).
+        for (alter, old) in [
+            (
+                "ALTER TABLE t ADD CONSTRAINT u1 UNIQUE (id)",
+                "CREATE UNIQUE INDEX old ON t (id) WHERE true",
+            ),
+            (
+                "ALTER TABLE t ADD CONSTRAINT u1 UNIQUE (s, a) INCLUDE (big)",
+                "CREATE UNIQUE INDEX old ON t (s, a) INCLUDE (big) WHERE true",
+            ),
+            (
+                "ALTER TABLE t ADD CONSTRAINT u1 UNIQUE NULLS NOT DISTINCT (s) DEFERRABLE INITIALLY DEFERRED",
+                "CREATE UNIQUE INDEX old ON t (s) NULLS NOT DISTINCT WHERE true",
+            ),
+            (
+                "ALTER TABLE t ADD CONSTRAINT u1 UNIQUE (n)",
+                "CREATE UNIQUE INDEX old ON t (n) WHERE true",
+            ),
+        ] {
+            run(&mut s, alter);
+            run(&mut s, old);
+            assert_two_indexes_match(&s, Some(300), &format!("{key}: {alter}"));
+            run(&mut s, "ALTER TABLE t DROP CONSTRAINT u1; DROP INDEX old;");
+        }
+
+        // ADD COLUMN ... UNIQUE without default (and with FK): all existing rows get NULL entries.
+        run(
+            &mut s,
+            "ALTER TABLE t ADD COLUMN tag INT UNIQUE REFERENCES p (id)",
+        );
+        run(&mut s, "CREATE UNIQUE INDEX old ON t (tag) WHERE true");
+        assert_two_indexes_match(&s, Some(300), &format!("{key}: add col unique"));
+        run(
+            &mut s,
+            "ALTER TABLE t DROP CONSTRAINT t_tag_key; DROP INDEX old;",
+        );
+
+        // ADD COLUMN ... UNIQUE NULLS NOT DISTINCT fails when >= 2 rows exist.
+        let err = s
+            .execute_sql("ALTER TABLE t ADD COLUMN tag2 INT UNIQUE NULLS NOT DISTINCT")
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), "23505");
+        assert_eq!(
+            err.fields().and_then(|f| f.detail.as_deref()),
+            Some("Key (tag2)=(null) is duplicated.")
+        );
+
+        // ADD COLUMN with non-null default still rewrites and catches duplicates.
+        let err = s
+            .execute_sql("ALTER TABLE t ADD COLUMN tag3 INT DEFAULT 5 UNIQUE")
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), "23505");
+        assert_eq!(
+            err.fields().and_then(|f| f.detail.as_deref()),
+            Some("Key (tag3)=(5) is duplicated.")
+        );
+
+        // Multi-action ALTER TABLE + transaction overlay.
+        run(
+            &mut s,
+            "BEGIN;
+             DELETE FROM t WHERE id <= 20;
+             INSERT INTO t (id, a, s, big, n) VALUES (999, 999, 'added', 'y', 999);
+             ALTER TABLE t ADD COLUMN z INT DEFAULT 7, ADD CONSTRAINT u_z UNIQUE (z, id);
+             COMMIT;",
+        );
+        run(&mut s, "CREATE UNIQUE INDEX old ON t (z, id) WHERE true");
+        assert_two_indexes_match(&s, Some(281), &format!("{key}: multi-action overlay"));
+    }
+
+    // ADD CONSTRAINT UNIQUE catches duplicates in-block, cross-block, and in overlay.
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT);
+         INSERT INTO t SELECT i, i FROM generate_series(1, 300) i;",
+    );
+    run(&mut s, "BEGIN; UPDATE t SET a = 7 WHERE id = 295;");
+    let err = s
+        .execute_sql("ALTER TABLE t ADD CONSTRAINT t_a_u UNIQUE (a)")
+        .unwrap_err();
+    assert_eq!(err.sqlstate(), "23505");
+    assert_eq!(err.to_string(), "could not create unique index \"t_a_u\"");
+    assert_eq!(
+        err.fields().and_then(|f| f.detail.as_deref()),
+        Some("Key (a)=(7) is duplicated.")
+    );
+    run(&mut s, "ROLLBACK");
+
+    // ADD COLUMN ... UNIQUE NULLS NOT DISTINCT succeeds on a 1-row table.
+    run(&mut s, "DELETE FROM t WHERE id > 1");
+    run(
+        &mut s,
+        "ALTER TABLE t ADD COLUMN tag INT UNIQUE NULLS NOT DISTINCT",
+    );
+    assert_eq!(code(&mut s, "INSERT INTO t VALUES (2, 2, NULL)"), "23505");
+}
+
+/// `ALTER TABLE ... ADD PRIMARY KEY` (both normal and `DEFERRABLE`): NULL rejection, duplicate
+/// detection matching PG 18, `old_rk == new_rk`, transaction overlay, another database, cancel,
+/// and concurrent writers.
+#[test]
+fn add_primary_key_parallel_correctness() {
+    // 1. Normal PK (rekeys rows, including when id == implicit rowid) + another database + overlay.
+    for deferrable in ["", " DEFERRABLE INITIALLY DEFERRED"] {
+        let mut s = Session::new_for_database(store(), "main", "other");
+        run(
+            &mut s,
+            "CREATE TABLE t (id INT, a INT, s TEXT);
+             INSERT INTO t SELECT i, (301 - i), '0123456789abcdef_' || i FROM generate_series(1, 300) i;",
+        );
+        // NULL in PK column fails with 23502.
+        run(&mut s, "BEGIN; INSERT INTO t VALUES (NULL, 999, 'null');");
+        let err = s
+            .execute_sql(&format!(
+                "ALTER TABLE t ADD CONSTRAINT t_pk PRIMARY KEY (id){deferrable}"
+            ))
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), "23502", "{deferrable}");
+        run(&mut s, "ROLLBACK");
+
+        // Duplicate in PK column fails with 23505 matching PG 18 message/detail/constraint.
+        run(&mut s, "BEGIN; UPDATE t SET id = 42 WHERE a = 20;");
+        let err = s
+            .execute_sql(&format!(
+                "ALTER TABLE t ADD CONSTRAINT t_pk PRIMARY KEY (id){deferrable}"
+            ))
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), "23505", "{deferrable}");
+        assert_eq!(err.to_string(), "could not create unique index \"t_pk\"");
+        let fields = err.fields().expect("error fields");
+        assert_eq!(
+            fields.detail.as_deref(),
+            Some("Key (id)=(42) is duplicated.")
+        );
+        assert_eq!(fields.constraint.as_deref(), Some("t_pk"));
+        assert_eq!(fields.table.as_deref(), Some("t"));
+        assert_eq!(fields.schema.as_deref(), Some("public"));
+        run(&mut s, "ROLLBACK");
+
+        // Transaction overlay (delete + update + insert) before ADD PRIMARY KEY.
+        run(
+            &mut s,
+            &format!(
+                "BEGIN;
+                 DELETE FROM t WHERE id <= 25;
+                 UPDATE t SET s = 'updated_' || id WHERE id % 10 = 0;
+                 INSERT INTO t VALUES (1, 1000, 'readded_1'), (500, 500, 'added_500');
+                 ALTER TABLE t ADD CONSTRAINT t_pk PRIMARY KEY (id){deferrable};
+                 COMMIT;"
+            ),
+        );
+        // Verify all 277 rows are present and point lookup by PK works.
+        assert_eq!(
+            common::rows(&mut s, "SELECT count(*), min(id), max(id) FROM t"),
+            "277|1|500",
+            "{deferrable}"
+        );
+        assert_eq!(
+            common::rows(&mut s, "SELECT s FROM t WHERE id = 1"),
+            "readded_1",
+            "{deferrable}"
+        );
+        assert_eq!(
+            common::rows(&mut s, "SELECT s FROM t WHERE id = 100"),
+            "updated_100",
+            "{deferrable}"
+        );
+        assert_eq!(
+            code(&mut s, "INSERT INTO t VALUES (1, 0, 'dup')"),
+            "23505",
+            "{deferrable}"
+        );
+        if !deferrable.is_empty() {
+            // Backing index entries match old path (`WHERE true`).
+            run(&mut s, "CREATE UNIQUE INDEX old ON t (id) WHERE true");
+            assert_two_indexes_match(&s, Some(277), "deferrable pk");
+        }
+    }
+
+    // 2. Concurrent writers during ADD PRIMARY KEY (normal + deferrable).
+    for pk_sql in [
+        "ALTER TABLE t ADD PRIMARY KEY (id)",
+        "ALTER TABLE t ADD PRIMARY KEY (id) DEFERRABLE",
+    ] {
+        let st = store();
+        let mut s = sess(&st);
+        run(
+            &mut s,
+            "CREATE TABLE t (id INT, n INT);
+             INSERT INTO t SELECT i, 0 FROM generate_series(1, 1500) i;",
+        );
+        let done = AtomicBool::new(false);
+        parallel(&st, 3, |t, s| {
+            if t == 2 {
+                run(s, "SET statement_timeout = '60s'");
+                let res = s.execute_sql(pk_sql);
+                done.store(true, Relaxed);
+                res.unwrap_or_else(|e| panic!("{pk_sql}: {e}"));
+                return;
+            }
+            let end = Instant::now() + Duration::from_secs(60);
+            for i in 0.. {
+                if done.load(Relaxed) || Instant::now() > end {
+                    break;
+                }
+                let extra = 10_000 + t * 100_000 + i;
+                run(s, &format!("INSERT INTO t VALUES ({extra}, 1)"));
+                if i > 0 {
+                    run(s, &format!("DELETE FROM t WHERE id = {}", extra - 1));
+                }
+            }
+        });
+        // Every remaining row must be reachable by PK lookup and have no duplicates.
+        let total = common::rows(&mut s, "SELECT count(*) FROM t");
+        let distinct = common::rows(&mut s, "SELECT count(DISTINCT id) FROM t");
+        assert_eq!(total, distinct, "{pk_sql}");
+        assert_eq!(
+            common::rows(&mut s, "SELECT id FROM t WHERE id = 777"),
+            "777"
+        );
+    }
+
+    // 3. Cancel stops ADD PRIMARY KEY cleanly without modifying schema.
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT, s TEXT);
+         INSERT INTO t SELECT i, repeat('p', 100) || i FROM generate_series(1, 15000) i;",
+    );
+    run(&mut s, "SET statement_timeout = '1ms'");
+    assert_eq!(code(&mut s, "ALTER TABLE t ADD PRIMARY KEY (id)"), "57014");
+    run(&mut s, "SET statement_timeout = 0");
+    // Table still has no PK, so a later ADD PRIMARY KEY succeeds.
+    run(&mut s, "ALTER TABLE t ADD PRIMARY KEY (id)");
+    assert_eq!(common::rows(&mut s, "SELECT count(*) FROM t"), "15000");
+}
+
+/// All raw row `(key, value)` pairs on `branch` (prefix `0x02`).
+fn stored_rows(store: &KvistStore, branch: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let snapshot = store.read_branch(branch).unwrap();
+    snapshot
+        .range(None, None)
+        .unwrap()
+        .into_iter()
+        .filter(|(key, _)| matches!(kvist_store::strip_database_prefix(key), [0x02, ..]))
+        .collect()
+}
+
+/// Dropping a primary key and adding it back makes old implicit row keys overlap with the new
+/// primary keys (`1..=300`). Verify all stored row bytes match the old `rewrite_rows` path,
+/// survive WAL replay across a restart, and isolate properly on a branch.
+#[test]
+fn add_primary_key_overlapping_keys_wal_replay_and_branch() {
+    let setup = "CREATE TABLE t (id INT PRIMARY KEY, a INT, s TEXT);
+        INSERT INTO t SELECT i, (301 - i), 'row_' || i FROM generate_series(1, 300) i;
+        ALTER TABLE t DROP CONSTRAINT t_pkey;";
+
+    // Store A: fast `rekey_primary_key` path (no secondary indexes).
+    let data_io = Arc::new(SimIo::new());
+    let wal_io = Arc::new(SimIo::new());
+    let open = || {
+        KvistStore::open_with_io(
+            data_io.clone(),
+            wal_io.clone(),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap()
+    };
+    let fast_store = open();
+    {
+        let mut s = Session::new(fast_store.clone(), "main");
+        run(&mut s, setup);
+        run(&mut s, "ALTER TABLE t ADD PRIMARY KEY (id)");
+    }
+
+    // Store B: old `rewrite_rows` path (forced by an existing secondary index, then dropped).
+    let old_store = store();
+    {
+        let mut s = sess(&old_store);
+        run(&mut s, setup);
+        run(&mut s, "CREATE INDEX tmp ON t (a)");
+        run(&mut s, "ALTER TABLE t ADD PRIMARY KEY (id)");
+        run(&mut s, "DROP INDEX tmp");
+    }
+
+    let expected_main = stored_rows(&old_store, "main");
+    assert_eq!(expected_main.len(), 300);
+    assert_eq!(stored_rows(&fast_store, "main"), expected_main);
+
+    // Restart without checkpointing so WAL replay reconstructs the rekeyed rows.
+    drop(fast_store);
+    assert!(
+        wal_io.len().unwrap() > 0,
+        "expected non-empty WAL for replay"
+    );
+    let reopened = open();
+    assert_eq!(stored_rows(&reopened, "main"), expected_main);
+    {
+        let mut s = Session::new(reopened.clone(), "main");
+        assert_eq!(
+            common::rows(&mut s, "SELECT s FROM t WHERE id = 1"),
+            "row_1"
+        );
+        assert_eq!(
+            common::rows(&mut s, "SELECT s FROM t WHERE id = 300"),
+            "row_300"
+        );
+    }
+
+    // Rekey on a branch with overlapping keys; `main` must stay untouched across WAL replay too.
+    reopened.create_branch("dev", "main").unwrap();
+    {
+        let mut s = Session::new(reopened.clone(), "dev");
+        run(&mut s, "ALTER TABLE t DROP CONSTRAINT t_pkey");
+        run(&mut s, "ALTER TABLE t ADD PRIMARY KEY (a)");
+    }
+    old_store.create_branch("dev", "main").unwrap();
+    {
+        let mut s = Session::new(old_store.clone(), "dev");
+        run(&mut s, "ALTER TABLE t DROP CONSTRAINT t_pkey");
+        run(&mut s, "CREATE INDEX tmp ON t (id)");
+        run(&mut s, "ALTER TABLE t ADD PRIMARY KEY (a)");
+        run(&mut s, "DROP INDEX tmp");
+    }
+    let expected_dev = stored_rows(&old_store, "dev");
+    assert_eq!(stored_rows(&reopened, "dev"), expected_dev);
+    assert_eq!(stored_rows(&reopened, "main"), expected_main);
+
+    drop(reopened);
+    let reopened2 = open();
+    assert_eq!(stored_rows(&reopened2, "dev"), expected_dev);
+    assert_eq!(stored_rows(&reopened2, "main"), expected_main);
+}
+
+/// `ADD PRIMARY KEY` in a transaction with uncommitted INSERT/UPDATE/DELETE followed by
+/// `ROLLBACK TO SAVEPOINT` restores the keyless table and overlay cleanly.
+#[test]
+fn add_primary_key_in_transaction_with_savepoint_rollback() {
+    for deferrable in ["", " DEFERRABLE"] {
+        let mut s = sess(&store());
+        run(
+            &mut s,
+            "CREATE TABLE t (id INT, s TEXT);
+             INSERT INTO t SELECT i, 'v' || i FROM generate_series(1, 300) i;",
+        );
+        // Savepoint after overlay mutations, before ADD PRIMARY KEY.
+        run(
+            &mut s,
+            &format!(
+                "BEGIN;
+                 DELETE FROM t WHERE id <= 10;
+                 UPDATE t SET s = 'changed' WHERE id = 50;
+                 INSERT INTO t VALUES (500, 'new');
+                 SAVEPOINT sp1;
+                 ALTER TABLE t ADD PRIMARY KEY (id){deferrable};"
+            ),
+        );
+        assert_eq!(
+            common::rows(&mut s, "SELECT count(*), min(id), max(id) FROM t"),
+            "291|11|500",
+            "{deferrable}"
+        );
+        assert_eq!(
+            common::rows(&mut s, "SELECT s FROM t WHERE id = 50"),
+            "changed",
+            "{deferrable}"
+        );
+        assert_eq!(
+            code(&mut s, "INSERT INTO t VALUES (50, 'dup')"),
+            "23505",
+            "{deferrable}"
+        );
+
+        run(&mut s, "ROLLBACK TO SAVEPOINT sp1");
+        // Overlay writes before sp1 remain, and PK is gone so duplicate and NULL succeed.
+        assert_eq!(
+            common::rows(&mut s, "SELECT count(*) FROM t"),
+            "291",
+            "{deferrable}"
+        );
+        assert_eq!(
+            common::rows(&mut s, "SELECT s FROM t WHERE id = 50"),
+            "changed",
+            "{deferrable}"
+        );
+        run(&mut s, "INSERT INTO t VALUES (50, 'dup'), (NULL, 'null')");
+        assert_eq!(
+            common::rows(&mut s, "SELECT count(*) FROM t"),
+            "293",
+            "{deferrable}"
+        );
+        run(&mut s, "ROLLBACK");
+
+        // Savepoint before overlay mutations + ADD PRIMARY KEY: rollback restores original table.
+        run(
+            &mut s,
+            &format!(
+                "BEGIN;
+                 SAVEPOINT sp2;
+                 DELETE FROM t WHERE id <= 20;
+                 UPDATE t SET s = 'gone' WHERE id = 100;
+                 INSERT INTO t VALUES (999, 'temp');
+                 ALTER TABLE t ADD PRIMARY KEY (id){deferrable};
+                 ROLLBACK TO SAVEPOINT sp2;
+                 COMMIT;"
+            ),
+        );
+        assert_eq!(
+            common::rows(&mut s, "SELECT count(*), min(id), max(id) FROM t"),
+            "300|1|300",
+            "{deferrable}"
+        );
+        assert_eq!(
+            common::rows(&mut s, "SELECT s FROM t WHERE id = 100"),
+            "v100",
+            "{deferrable}"
+        );
+        // Table is still keyless.
+        run(&mut s, "INSERT INTO t VALUES (NULL, 'still_keyless')");
+    }
+}
+
+/// Statements combining `UNIQUE` and `CHECK` (both in one `ADD COLUMN` and across multiple
+/// `ALTER TABLE` actions) report the same first error as the `table_rows` path.
+#[test]
+fn combined_unique_and_check_error_order() {
+    // Compare INT (streamed UNIQUE + streamed CHECK) against NUMERIC (table_rows UNIQUE + CHECK).
+    for ty in ["INT", "NUMERIC"] {
+        let mut s = sess(&store());
+        run(
+            &mut s,
+            &format!(
+                "CREATE TABLE t (id INT PRIMARY KEY, a {ty});
+                 INSERT INTO t VALUES (1, 10), (2, 10), (3, 20);"
+            ),
+        );
+
+        // ADD COLUMN x <ty> UNIQUE CHECK (x > 0): NULL satisfies both; later writes enforce both.
+        run(
+            &mut s,
+            &format!("ALTER TABLE t ADD COLUMN x {ty} UNIQUE CHECK (x > 0)"),
+        );
+        assert_eq!(code(&mut s, "INSERT INTO t VALUES (4, 30, -1)"), "23514");
+        run(&mut s, "INSERT INTO t VALUES (4, 30, 7)");
+        assert_eq!(code(&mut s, "INSERT INTO t VALUES (5, 40, 7)"), "23505");
+
+        // ADD COLUMN y <ty> UNIQUE CHECK (y IS NOT NULL): UNIQUE passes (NULLs distinct), CHECK fails.
+        assert_eq!(
+            code(
+                &mut s,
+                &format!("ALTER TABLE t ADD COLUMN y {ty} UNIQUE CHECK (y IS NOT NULL)")
+            ),
+            "23514",
+            "{ty}"
+        );
+
+        // ADD COLUMN y <ty> UNIQUE NULLS NOT DISTINCT CHECK (y IS NOT NULL): UNIQUE runs first (23505).
+        assert_eq!(
+            code(
+                &mut s,
+                &format!(
+                    "ALTER TABLE t ADD COLUMN y {ty} UNIQUE NULLS NOT DISTINCT CHECK (y IS NOT NULL)"
+                )
+            ),
+            "23505",
+            "{ty}"
+        );
+
+        // Multi-action ALTER TABLE: action order decides first error.
+        assert_eq!(
+            code(
+                &mut s,
+                "ALTER TABLE t ADD CONSTRAINT c_neg CHECK (a < 0), ADD CONSTRAINT u_a UNIQUE (a)"
+            ),
+            "23514",
+            "{ty}"
+        );
+        assert_eq!(
+            code(
+                &mut s,
+                "ALTER TABLE t ADD CONSTRAINT u_a UNIQUE (a), ADD CONSTRAINT c_neg CHECK (a < 0)"
+            ),
+            "23505",
+            "{ty}"
+        );
+
+        // With only 1 row, UNIQUE NULLS NOT DISTINCT passes and CHECK fails with 23514.
+        run(&mut s, "DELETE FROM t WHERE id > 1");
+        assert_eq!(
+            code(
+                &mut s,
+                &format!(
+                    "ALTER TABLE t ADD COLUMN z {ty} UNIQUE NULLS NOT DISTINCT CHECK (z IS NOT NULL)"
+                )
+            ),
+            "23514",
+            "{ty}"
+        );
     }
 }

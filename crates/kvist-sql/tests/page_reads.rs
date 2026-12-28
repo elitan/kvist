@@ -142,3 +142,29 @@ fn a_new_index_reads_only_its_columns() {
     });
     assert!(reads < 200, "{reads}");
 }
+
+#[test]
+fn add_unique_constraint_and_column_read_only_their_columns() {
+    for sql in [
+        "ALTER TABLE docs ADD CONSTRAINT docs_id_u UNIQUE (id)",
+        "ALTER TABLE docs ADD COLUMN tag INT UNIQUE",
+        "ALTER TABLE docs2 ADD PRIMARY KEY (id) DEFERRABLE",
+    ] {
+        let disks = Disks::default();
+        let setup = "CREATE TABLE docs (id INT PRIMARY KEY, body TEXT, a INT);
+            INSERT INTO docs SELECT i, repeat('x', 100000), i % 7 FROM generate_series(1, 100) i;
+            CREATE TABLE docs2 (id INT, body TEXT, a INT);
+            INSERT INTO docs2 SELECT i, repeat('x', 100000), i % 7 FROM generate_series(1, 100) i;";
+        let store = disks.open();
+        (Session::new(store.clone(), "main").execute_sql(setup)).unwrap();
+        store.checkpoint().unwrap();
+        drop(store);
+
+        let mut session = Session::new(disks.open(), "main");
+        let reads = disks.reads(|| {
+            let made = session.execute_sql(sql);
+            drop(made.unwrap());
+        });
+        assert!(reads < 200, "{sql}: {reads}");
+    }
+}
