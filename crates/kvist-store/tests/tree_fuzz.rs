@@ -49,6 +49,7 @@ impl Disks {
             online_checkpoint: OnlineCheckpoint::EARLY,
             max_replay_steps: 1_000,
             history_retention: Some(Duration::ZERO),
+            history_policy: None,
         };
         KvistStore::open_with_io(
             self.data.clone(),

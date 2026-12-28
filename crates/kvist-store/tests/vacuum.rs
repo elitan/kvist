@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
 use kvist_store::{
-    Clock, KvistStore, MergeStrategy, OnlineCheckpoint, PAGE_SIZE, PageAudit, SimClock, SimIo,
-    StorageIo, StoreConfig, StoreError, SystemClock, WriteBatch,
+    Clock, HistoryPolicy, KvistStore, MergeStrategy, OnlineCheckpoint, PAGE_SIZE, PageAudit,
+    RetentionTier, SimClock, SimIo, StorageIo, StoreConfig, StoreError, SystemClock,
+    TieredRetention, WriteBatch,
 };
 use rand::prelude::*;
 use rand::rngs::StdRng;
@@ -75,6 +76,7 @@ impl Disks {
             online_checkpoint: OnlineCheckpoint::EARLY,
             max_replay_steps: 100,
             history_retention: self.retention,
+            history_policy: None,
         };
         let (data, wal) = (self.data.clone(), self.wal.clone());
         KvistStore::open_with_io(data, wal, self.clock.clone(), config).unwrap()
@@ -559,6 +561,7 @@ fn vacuums_run_while_branches_come_and_go() {
             online_checkpoint: OnlineCheckpoint::EARLY,
             max_replay_steps: 100,
             history_retention: Some(Duration::from_millis(retention_ms)),
+            history_policy: None,
         };
         let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
         let store = KvistStore::open_with_io(data, wal, Arc::new(SystemClock), config).unwrap();
@@ -728,4 +731,296 @@ fn damaged_page_in_expired_or_deleted_history_does_not_stop_vacuum() {
     assert!(report.pages_freed >= 10, "{report:?}");
     disks.data.bad_page.store(0, SeqCst);
     exact_audit(&store, "deleted branch inside 24h retention");
+}
+
+/// Tiered vacuum thins old commits cleanly, preserves heads/snapshots/pinned/DDL/LCA/edge PITR,
+/// frees old CoW pages with zero leaks (`audit()`), and stays clean across checkpoint + reopen.
+#[test]
+fn tiered_vacuum_thins_history_audits_cleanly_and_survives_reopen() {
+    const SEC: u64 = 1_000;
+    const MIN: u64 = 60 * SEC;
+    const HOUR: u64 = 60 * MIN;
+    const DAY: u64 = 24 * HOUR;
+
+    let policy = TieredRetention::default_pitr();
+    let disks = Disks {
+        data: Arc::default(),
+        wal: Arc::default(),
+        clock: Arc::new(SimClock::new(1_700_000_000_000)),
+        retention: None,
+    };
+    let open_tiered = || {
+        let config = StoreConfig {
+            cache_pages: Some(512),
+            sync_wal_on_commit: false,
+            auto_checkpoint_wal_bytes: 0,
+            background_checkpoints: false,
+            online_checkpoint: OnlineCheckpoint::EARLY,
+            max_replay_steps: 100,
+            history_retention: None,
+            history_policy: Some(HistoryPolicy::Tiered(policy.clone())),
+        };
+        KvistStore::open_with_io(
+            disks.data.clone(),
+            disks.wal.clone(),
+            disks.clock.clone(),
+            config,
+        )
+        .unwrap()
+    };
+
+    let store = open_tiered();
+    load(&store);
+    assert_eq!(
+        store.history_policy(),
+        HistoryPolicy::Tiered(policy.clone())
+    );
+
+    // 1. Beyond 7d: write 10 commits (with a snapshot and a pinned reader).
+    let mut snap_val = Vec::new();
+    let mut pinned = None;
+    for i in 0..10u32 {
+        disks.clock.advance(HOUR);
+        let val = vec![(i + 10) as u8; 200];
+        store.put("main", "00000", val.clone()).unwrap();
+        if i == 3 {
+            store.create_snapshot("week_plus_snap", "main").unwrap();
+            snap_val = val;
+        }
+        if i == 5 {
+            pinned = Some(store.read_branch("main").unwrap());
+        }
+    }
+
+    // 2. Move into the 1h tier (24h..7d ago): advance 5 days so section 1 is >7d old by the end,
+    // then write 4 commits per hour over 5 hours + a DDL commit + a branch fork LCA.
+    disks.clock.advance(5 * DAY);
+    store.create_branch("feat", "main").unwrap();
+    store
+        .put("feat", "00001", vec![0xAA; 4 * PAGE_SIZE])
+        .unwrap();
+    let mut ddl_commit = kvist_store::CommitId(0);
+    for h in 0..5u32 {
+        for q in 0..4u32 {
+            disks.clock.advance(15 * MIN);
+            if h == 2 && q == 1 {
+                let mut wb = WriteBatch::new("main").with_message("ALTER TABLE t ADD COLUMN x INT");
+                wb.put("00002", vec![0xDD; 200]);
+                ddl_commit = store.commit(wb).unwrap();
+            } else {
+                store
+                    .put("main", "00000", vec![(h * 10 + q) as u8; 4 * PAGE_SIZE])
+                    .unwrap();
+            }
+        }
+    }
+
+    // 3. Move into the 1m tier (5m..24h ago): 5 commits per minute over 6 minutes.
+    disks.clock.advance(3 * DAY);
+    for _ in 0..6 {
+        for s in 0..5u8 {
+            disks.clock.advance(10 * SEC);
+            store
+                .put("main", "00000", vec![s.wrapping_add(100); 2 * PAGE_SIZE])
+                .unwrap();
+        }
+        disks.clock.advance(10 * SEC);
+    }
+
+    // 4. Move into full_window (last 5m): 12 commits spaced 10s apart (all must survive).
+    disks.clock.advance(10 * MIN);
+    let mut recent_ids = Vec::new();
+    for s in 0..12u8 {
+        disks.clock.advance(10 * SEC);
+        recent_ids.push(store.put("main", "00000", vec![s; 200]).unwrap());
+    }
+
+    let commits_before = store.total_commit_count();
+    let report = store.vacuum().unwrap();
+    assert!(
+        report.commits_removed >= 30,
+        "expected thinning: {report:?}"
+    );
+    assert!(
+        report.pages_freed > 0,
+        "expected reclaimed CoW pages: {report:?}"
+    );
+    assert!(store.total_commit_count() < commits_before);
+    exact_audit(&store, "after tiered vacuum");
+
+    // Verify all preserved commits & reads:
+    for cid in &recent_ids {
+        assert!(
+            store.commit_node(*cid).is_ok(),
+            "full_window commit {cid:?} must survive"
+        );
+    }
+    assert!(
+        store.commit_node(ddl_commit).is_ok(),
+        "DDL commit must survive"
+    );
+    assert_eq!(
+        store
+            .read_snapshot("week_plus_snap")
+            .unwrap()
+            .get(b"00000")
+            .unwrap(),
+        Some(snap_val.clone())
+    );
+    assert!(pinned.as_ref().unwrap().get(b"00000").unwrap().is_some());
+    assert_eq!(
+        store.get("feat", b"00001").unwrap(),
+        Some(vec![0xAA; 4 * PAGE_SIZE])
+    );
+
+    // Checkpoint, drop pinned reader, vacuum again, checkpoint + reopen, audit.
+    drop(pinned);
+    let report2 = store.vacuum().unwrap();
+    assert!(
+        report2.commits_removed >= 1,
+        "dropping pinned reader should prune it: {report2:?}"
+    );
+    exact_audit(&store, "after pinned reader drop");
+
+    store.checkpoint().unwrap();
+    drop(store);
+
+    let reopened = open_tiered();
+    assert_eq!(reopened.audit().unwrap().leaked, []);
+    reopened.vacuum().unwrap();
+    exact_audit(&reopened, "after reopen");
+    assert!(reopened.commit_node(ddl_commit).is_ok());
+    assert_eq!(
+        reopened
+            .read_snapshot("week_plus_snap")
+            .unwrap()
+            .get(b"00000")
+            .unwrap(),
+        Some(snap_val)
+    );
+    assert_eq!(
+        reopened.get("feat", b"00001").unwrap(),
+        Some(vec![0xAA; 4 * PAGE_SIZE])
+    );
+    assert_eq!(reopened.stats().commits, reopened.total_commit_count());
+    assert_eq!(
+        reopened.stats().history_policy,
+        HistoryPolicy::Tiered(policy)
+    );
+}
+
+/// `GcState::can_skip` skips idle tiered stores with zero disk I/O, wakes accurately at tier
+/// boundaries when `SimClock` advances, and invalidates immediately when `HistoryPolicy` changes.
+#[test]
+fn tiered_gc_can_skip_accuracy_and_policy_change_invalidation() {
+    const SEC: u64 = 1_000;
+    const MIN: u64 = 60 * SEC;
+
+    let policy = TieredRetention {
+        full_window: Duration::from_millis(5 * MIN),
+        tiers: vec![
+            RetentionTier {
+                max_age: Duration::from_millis(60 * MIN),
+                interval: Duration::from_millis(MIN),
+            },
+            RetentionTier {
+                max_age: Duration::from_millis(4 * 60 * MIN),
+                interval: Duration::from_millis(60 * MIN),
+            },
+        ],
+        preserve_ddl: true,
+    };
+
+    let disks = Disks {
+        data: Arc::default(),
+        wal: Arc::default(),
+        clock: Arc::new(SimClock::new(10 * 60 * MIN)),
+        retention: None,
+    };
+    let config = StoreConfig {
+        cache_pages: Some(512),
+        sync_wal_on_commit: false,
+        auto_checkpoint_wal_bytes: 0,
+        background_checkpoints: false,
+        online_checkpoint: OnlineCheckpoint::EARLY,
+        max_replay_steps: 100,
+        history_retention: None,
+        history_policy: Some(HistoryPolicy::Tiered(policy)),
+    };
+    let store = KvistStore::open_with_io(
+        disks.data.clone(),
+        disks.wal.clone(),
+        disks.clock.clone(),
+        config,
+    )
+    .unwrap();
+    load(&store);
+
+    // Write 10 commits inside minute 0 (spaced 2s apart) + 10 commits inside minute 2 (spaced 2s
+    // apart) + 1 newer commit in minute 5.
+    for _ in 0..10 {
+        disks.clock.advance(2 * SEC);
+        store.put("main", "00000", vec![1; 2 * PAGE_SIZE]).unwrap();
+    }
+    disks.clock.advance(2 * MIN);
+    for _ in 0..10 {
+        disks.clock.advance(2 * SEC);
+        store.put("main", "00000", vec![2; 2 * PAGE_SIZE]).unwrap();
+    }
+
+    // Warm `gc.refs` and `gc.pruned`. Everything is inside `full_window` (age < 5m).
+    store.vacuum().unwrap();
+    store.vacuum().unwrap();
+    let commits_full = store.total_commit_count();
+    assert_eq!(commits_full, 22); // initial + load + 20 puts
+
+    // Idle store at same timestamp: 0 reads, 0 writes.
+    let (rep, reads, writes) = disks.count(|| store.vacuum().unwrap());
+    assert_eq!((rep, reads, writes), (Default::default(), 0, 0));
+
+    // Advance 30s (still < 5m for all commits): must STILL skip with 0 reads, 0 writes!
+    disks.clock.advance(30 * SEC);
+    let (rep, reads, writes) = disks.count(|| store.vacuum().unwrap());
+    assert_eq!((rep, reads, writes), (Default::default(), 0, 0));
+
+    // Advance past `full_window` (5m) for the first burst (now ~5m30s old, in the 1m tier):
+    // `can_skip` MUST NOT skip; the 10 commits in minute 0 must thin down!
+    disks.clock.advance(3 * MIN);
+    let rep = store.vacuum().unwrap();
+    assert!(
+        rep.commits_removed >= 8,
+        "first burst should thin at 5m boundary: {rep:?}"
+    );
+    assert!(rep.pages_freed > 0);
+    exact_audit(&store, "after full_window -> 1m tier");
+
+    // Advance past 60m so both minute-0 and minute-2 winners enter the 1h tier and collapse!
+    disks.clock.advance(65 * MIN);
+    let rep = store.vacuum().unwrap();
+    assert!(
+        rep.commits_removed >= 8,
+        "second burst + 1m winners should thin at 60m boundary: {rep:?}"
+    );
+    exact_audit(&store, "after 1m -> 1h tier");
+
+    // Switching `HistoryPolicy` WITHOUT advancing clock or writing MUST invalidate `can_skip`!
+    // Add 3 fresh commits inside `full_window`, warm vacuum, then switch to `Window(ZERO)`.
+    for i in 0..3u8 {
+        disks.clock.advance(SEC);
+        store
+            .put("main", "00000", vec![i + 50; 2 * PAGE_SIZE])
+            .unwrap();
+    }
+    store.vacuum().unwrap();
+    let (rep, reads, writes) = disks.count(|| store.vacuum().unwrap());
+    assert_eq!((rep, reads, writes), (Default::default(), 0, 0));
+
+    store.set_history_policy(HistoryPolicy::Window(Duration::ZERO));
+    let rep = store.vacuum().unwrap();
+    assert!(
+        rep.commits_removed >= 3,
+        "policy change must invalidate skip cache: {rep:?}"
+    );
+    assert_eq!(store.total_commit_count(), 1);
+    exact_audit(&store, "after policy switch to Window(0)");
 }

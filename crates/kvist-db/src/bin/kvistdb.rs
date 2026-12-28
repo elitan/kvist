@@ -27,7 +27,7 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::io::BufReader;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kvist_db::KvistDb;
 use kvist_db::admin::{AdminServer, BranchPasswords, prepare_data_dir};
@@ -36,13 +36,15 @@ use kvist_db::cli::{Command, ServeOptions, USAGE, parse_args, run_branch, run_im
 use kvist_db::handoff::{
     DataDirLock, Inherited, Socket, StopSignals, Upgrades, check_store, share,
 };
-use kvist_store::StoreConfig;
+use kvist_store::{HistoryPolicy, StoreConfig, TieredRetention};
 use kvist_wire::{
     AuthMode, DEFAULT_MAX_CONNECTIONS, PgWireServer, load_tls_acceptor, server_runtime,
 };
 use tokio::sync::watch;
 
-const VACUUM_INTERVAL: Duration = Duration::from_secs(3600);
+const VACUUM_INTERVAL: Duration = Duration::from_secs(300);
+const VACUUM_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+const EARLY_VACUUM_COMMIT_DELTA: usize = 10_000;
 /// How long work that nobody waits for, like a vacuum, can hold up the exit.
 const EXIT_GRACE: Duration = Duration::from_secs(1);
 
@@ -148,8 +150,13 @@ async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<d
     };
     let bound = socket.local_addr()?;
 
+    let history_policy = match opts.retention {
+        Some(retention) => HistoryPolicy::Tiered(TieredRetention::for_window(retention)),
+        None => HistoryPolicy::KeepAll,
+    };
     let config = StoreConfig {
         history_retention: opts.retention,
+        history_policy: Some(history_policy),
         ..StoreConfig::default()
     };
     let db = KvistDb::open_with_config(&data_dir, config)?;
@@ -198,11 +205,23 @@ async fn serve(opts: ServeOptions, mut inherited: Inherited) -> Result<(), Box<d
 
     let db_vacuum = db.clone();
     tokio::spawn(async move {
+        let mut last_vacuum = Instant::now();
+        let mut last_commits = db_vacuum.store().total_commit_count();
         loop {
-            tokio::time::sleep(VACUUM_INTERVAL).await;
+            tokio::time::sleep(VACUUM_CHECK_INTERVAL).await;
+            let current_commits = db_vacuum.store().total_commit_count();
+            if last_vacuum.elapsed() < VACUUM_INTERVAL
+                && current_commits.saturating_sub(last_commits) < EARLY_VACUUM_COMMIT_DELTA
+            {
+                continue;
+            }
             let db = db_vacuum.clone();
             match tokio::task::spawn_blocking(move || db.vacuum()).await {
-                Ok(Ok(r)) => tracing::debug!(?r, "vacuumed"),
+                Ok(Ok(r)) => {
+                    last_vacuum = Instant::now();
+                    last_commits = db_vacuum.store().total_commit_count();
+                    tracing::debug!(?r, "vacuumed");
+                }
                 Ok(Err(e)) => eprintln!("kvistdb: vacuum failed: {e}"),
                 Err(e) => eprintln!("kvistdb: vacuum failed: {e}"),
             }

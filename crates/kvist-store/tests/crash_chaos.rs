@@ -434,6 +434,7 @@ fn a_crash_at_any_moment_loses_nothing_durable() {
             sync_wal_on_commit: sync,
             auto_checkpoint_wal_bytes: [4 * 1024, 64 * 1024, 0][rng.random_range(0..3)],
             history_retention: [None, Some(Duration::from_secs(1))][rng.random_range(0..2)],
+            history_policy: None,
             background_checkpoints: rng.random_bool(0.5),
             online_checkpoint: OnlineCheckpoint::EARLY,
             max_replay_steps: [50, 100_000][rng.random_range(0..2)],
