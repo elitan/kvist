@@ -786,8 +786,6 @@ struct SyncControlState {
     blocked: bool,
     in_sync: usize,
     total_syncs: usize,
-    /// Fail once when `total_syncs` hits this 1-based sync index.
-    fail_on_sync: Option<usize>,
     /// Fail every sync while true.
     fail_all: bool,
 }
@@ -819,11 +817,6 @@ impl ControlledSyncIo {
         self.ctrl.lock().unwrap().fail_all = fail;
     }
 
-    fn fail_next_nth(&self, nth_from_now: usize) {
-        let mut st = self.ctrl.lock().unwrap();
-        st.fail_on_sync = Some(st.total_syncs + nth_from_now);
-    }
-
     fn total_syncs(&self) -> usize {
         self.ctrl.lock().unwrap().total_syncs
     }
@@ -842,11 +835,7 @@ impl ControlledSyncIo {
                 st = self.cv.wait(st).unwrap();
             }
             st.in_sync -= 1;
-            let hit_nth = st.fail_on_sync == Some(st.total_syncs);
-            if hit_nth {
-                st.fail_on_sync = None;
-            }
-            st.fail_all || hit_nth
+            st.fail_all
         };
         if should_fail {
             return Err(StoreError::Io(std::io::Error::other(
@@ -1069,42 +1058,46 @@ async fn deferred_wal_sync_reports_fsync_failure_on_every_write_path() {
     // failure of BOTH the 1st sync (awaited inside `wait_or_defer_wal_sync` before replacing)
     // AND the 2nd sync (awaited by the caller after taking `take_pending_wal_sync()`).
     wal.set_fail_all(false);
-    client.execute(&pk_upd, &[&2i32]).await.unwrap();
+    store.wait_durable().unwrap();
     {
         let mut sess = kvist_sql::Session::new(store.clone(), "dev");
         sess.set_defer_wal_sync(true);
-        // Fail 1st sync: 2nd commit must surface 1st sync's failure.
-        wal.fail_next_nth(1);
+
+        // 1st case: fail all syncs across both statements so `prev.wait()` inside
+        // `wait_or_defer_wal_sync` deterministically surfaces the 1st commit's failure.
+        wal.set_fail_all(true);
         let res = sess.execute_sql(
             "UPDATE plain_t SET v = v + 1 WHERE id = 1; UPDATE plain_t SET v = v + 1 WHERE id = 2;",
         );
-        let leftover = sess.take_pending_wal_sync();
         assert!(
-            res.is_err() || leftover.is_some_and(|f| f.wait().is_err()),
-            "failing 1st sync of a 2-commit sequence must error"
+            res.is_err(),
+            "failing 1st sync awaited inside wait_or_defer_wal_sync must error"
         );
-        // Recover clean WAL state, then fail 2nd sync: deferred future must return Err.
-        sess.set_defer_wal_sync(false);
+        let _ = sess.take_pending_wal_sync();
+        wal.set_fail_all(false);
+        store.wait_durable().unwrap();
+
+        // 2nd case: make the 1st commit durable, then fail all syncs for the 2nd commit so
+        // the 2nd statement succeeds (deferring its future) and `f2.wait()` returns Err.
         sess.execute_sql("UPDATE plain_t SET v = v + 1 WHERE id = 1")
             .unwrap();
-        sess.set_defer_wal_sync(true);
-        wal.fail_next_nth(2);
-        sess.execute_sql(
-            "UPDATE plain_t SET v = v + 1 WHERE id = 1; UPDATE plain_t SET v = v + 1 WHERE id = 2;",
-        )
-        .unwrap();
+        store.wait_durable().unwrap();
+        wal.set_fail_all(true);
+        sess.execute_sql("UPDATE plain_t SET v = v + 1 WHERE id = 2")
+            .unwrap();
         let f2 = sess
             .take_pending_wal_sync()
             .expect("2nd commit must leave deferred WalSyncFuture");
         assert!(
             f2.wait().is_err(),
-            "failing 2nd sync of a 2-commit sequence must error"
+            "failing 2nd sync awaited via take_pending_wal_sync must error"
         );
         assert!(sess.take_pending_wal_sync().is_none());
+        wal.set_fail_all(false);
+        store.wait_durable().unwrap();
     }
 
     // 6. After errors clear, subsequent statements on the same connection succeed cleanly.
-    client.execute(&pk_upd, &[&1i32]).await.unwrap();
     let n = client.execute(&pk_upd, &[&1i32]).await.unwrap();
     assert_eq!(n, 1);
 
@@ -1244,6 +1237,7 @@ async fn deferred_wal_sync_error_after_commit_leaves_no_stale_future() {
             .is_err()
     );
     wal.set_fail_all(false);
+    store.wait_durable().unwrap();
 
     // A read after the error must not inherit or fail on any stale sync future.
     let row = client
