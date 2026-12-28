@@ -508,6 +508,61 @@ fn many_staged_rows_are_counted_if_needed() {
     }
 }
 
+/// All cores share the scan of an aggregate, so an index has to leave out more rows than for a query
+/// that returns them.
+#[test]
+fn aggregates_use_an_index_for_few_rows() {
+    let st = store();
+    let mut s = sess(&st);
+    // `few` has 1 % of the rows, `some` 4 %.
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT PRIMARY KEY, kind TEXT, at INT, done INT, note TEXT);
+         INSERT INTO a SELECT i, CASE WHEN i % 100 = 7 THEN 'few' WHEN i % 25 = 3 THEN 'some' ELSE 'most' END,
+             i * 7919 % 20000, CASE WHEN i % 100 <> 9 THEN 1 END, 'note' FROM generate_series(1, 20000) i;
+         CREATE INDEX a_kind ON a (kind);
+         CREATE INDEX a_at ON a (at);
+         CREATE INDEX a_open ON a (at) WHERE done IS NULL;
+         CREATE TABLE copy AS SELECT * FROM a",
+    );
+    let check = |s: &mut Session, cases: &[(&str, &str)]| {
+        for (cond, plan) in cases {
+            for what in ["count(*)", "count(note)", "sum(at)"] {
+                let explained = q(s, &format!("EXPLAIN SELECT {what} FROM a WHERE {cond}"));
+                assert!(explained.contains(plan), "{what}, {cond}: {explained}");
+                let result = |s: &mut Session, table| {
+                    q(s, &format!("SELECT {what} FROM {table} WHERE {cond}"))
+                };
+                assert_eq!(result(s, "a"), result(s, "copy"), "{what}, {cond}");
+            }
+        }
+    };
+    check(
+        &mut s,
+        &[
+            ("kind = 'few'", "a_kind"),
+            ("kind = 'some'", "SeqScan"),
+            ("done IS NULL", "a_open"),
+            // Its rows are read in the order of the index, which takes longer.
+            ("at < 200", "SeqScan"),
+            ("at < 40", "a_at"),
+        ],
+    );
+    // The sizes are those of now, not of an earlier time.
+    for table in ["a", "copy"] {
+        run(
+            &mut s,
+            &format!(
+                "INSERT INTO {table} SELECT i, 'few', i, 1, 'note' FROM generate_series(20001, 24000) i"
+            ),
+        );
+    }
+    check(
+        &mut s,
+        &[("kind = 'few'", "SeqScan"), ("done IS NULL", "a_open")],
+    );
+}
+
 /// A scan reads rows that an index leaves out. The other conditions do not see them.
 #[test]
 fn other_conditions_do_not_fail_for_rows_that_an_index_leaves_out() {

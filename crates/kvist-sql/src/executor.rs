@@ -6533,22 +6533,29 @@ impl Session {
         let size = rough_size(&view, from, to, FEW_PENDING_WRITES)?;
         let planning = planning((size / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS));
         let lookup = plan_table_scan(&planning, table, alias, Some(filter), &[], None)?;
-        let is_cheap = || {
+        let is_cheap = |rows_per_lookup: u64| {
             estimate_cost(&planning, table, &lookup, false)
-                .is_ok_and(|cost| cost <= (size / STREAMED_ROWS_PER_INDEX_ROW).max(FEW_LOOKUPS))
+                .is_ok_and(|cost| cost <= (size / rows_per_lookup).max(FEW_LOOKUPS))
         };
         let is_faster = match &lookup {
             ScanPlan::KeyLookup(_) | ScanPlan::NoRows { .. } => true,
-            ScanPlan::PkLookup { .. } | ScanPlan::IndexScan { .. } => is_cheap(),
+            ScanPlan::PkLookup { .. } | ScanPlan::IndexScan { .. } => {
+                is_cheap(STREAMED_ROWS_PER_LOOKUP)
+            }
             // The estimate does not know how many keys of older versions there are.
             ScanPlan::IndexRangeScan {
                 index,
                 eq,
                 low,
                 high,
+                in_table_order,
                 ..
             } => {
-                is_cheap() && {
+                let rows_per_lookup = match in_table_order {
+                    true => STREAMED_ROWS_PER_LOOKUP,
+                    false => STREAMED_ROWS_PER_INDEX_ROW,
+                };
+                is_cheap(rows_per_lookup) && {
                     let index = index.as_ref();
                     let keys = index_range(table, index, eq, low, high, &env)?;
                     !has_odd_entries(&view, table, (index, eq), &keys, &env)?
@@ -11228,13 +11235,13 @@ enum AggSource {
     Lookup(ScanPlan, Expr),
 }
 
-/// One row found by its key costs about as much as this many in a scan that aggregates on all cores
-/// without copying rows.
+/// One row found by its key, or by an index in the order of the table, costs about as much as this
+/// many small ones in a scan that aggregates on all cores without copying rows. It is less if the rows
+/// are large, or if other queries need the cores too.
 const STREAMED_ROWS_PER_LOOKUP: u64 = 64;
 
-/// The same for rows of one value or range of an index, which are all over the table. Reading them
-/// takes as long as a scan of about 170 times as many rows if all is in the cache, and 400 times if
-/// nothing is. The estimates can be wrong by a factor of two.
+/// The same for rows in the order of a range of an index, which are all over the table. It is about 90
+/// if all is in the cache, and far more if nothing is. The estimates can be wrong by a factor of two.
 const STREAMED_ROWS_PER_INDEX_ROW: u64 = 256;
 
 #[allow(clippy::too_many_arguments)]
