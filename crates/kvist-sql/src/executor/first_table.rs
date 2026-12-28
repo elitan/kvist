@@ -8,6 +8,12 @@ pub(super) fn max_lookup_cost(rows: u64) -> u64 {
     (rows / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often [`Session::plan_early_scan`] ran.
+    pub(super) static EARLY_PLANS: Cell<usize> = const { Cell::new(0) };
+}
+
 impl Session {
     /// Read the first table of the query, without the rows that fail a condition on that table alone.
     /// Conditions that need no further check are marked in `used`.
@@ -198,6 +204,8 @@ impl Session {
         max_lookup_cost: u64,
         known_rows: &[KnownRows],
     ) -> SqlResult<(ScanPlan, bool)> {
+        #[cfg(test)]
+        EARLY_PLANS.set(EARLY_PLANS.get() + 1);
         let condition = condition.map(|c| self.condition_for_indexes((table, qual), c, params));
         let condition = condition.as_deref();
         self.with_view(|view| {
