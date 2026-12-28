@@ -2916,6 +2916,183 @@ impl ReadSnapshot {
         done.into_iter().map(|(_, res)| res).collect()
     }
 
+    /// Like [`Self::parallel_for_each_in_range`], for callers whose accumulator is associative
+    /// under in-order prefix folding and merging.
+    ///
+    /// When only one thread is granted, all parts are folded in key order into a single
+    /// accumulator so only one table is allocated. If helper threads are granted late mid-scan
+    /// while the main thread is in part `k`, the main thread finishes part `k` into its prefix
+    /// accumulator (`0..=k`), helpers scan remaining parts `k+1..parts` into per-part
+    /// accumulators, and all parts are merged in strict key order.
+    pub fn parallel_fold_in_range<Acc, E, Init, Fold, Merge>(
+        &self,
+        (start, end): (Option<&[u8]>, Option<&[u8]>),
+        shorten: Option<&Shorten<'_>>,
+        row_cost: usize,
+        init: Init,
+        fold: Fold,
+        mut merge: Merge,
+    ) -> std::result::Result<Option<Acc>, std::result::Result<StoreError, E>>
+    where
+        Acc: Send,
+        E: Send,
+        Init: Fn() -> Acc + Sync,
+        Fold: Fn(&mut Acc, &[u8], &[u8]) -> std::result::Result<(), E> + Sync,
+        Merge: FnMut(&mut Acc, Acc) -> std::result::Result<(), E>,
+    {
+        let root_page = self.root_page;
+        if root_page == 0 {
+            return Ok(None);
+        }
+        let (io, cache) = (&*self.shared.data_io, &self.shared.cache);
+        let own_core = BusyCore::own();
+        let subtrees = btree_collect_range_subtrees(io, cache, root_page, start, end, 2 * PARTS)
+            .map_err(Ok)?;
+        let work = match subtrees.len() {
+            0..4 => ScanWork {
+                rows: 0,
+                is_cold: false,
+            },
+            _ => btree_scan_work(io, cache, &subtrees, shorten, row_cost).map_err(Ok)?,
+        };
+        let scan_into = |acc: &mut Acc, roots: &[PageId], look: &mut dyn FnMut(usize)| {
+            let step = roots.len().div_ceil(4);
+            for (i, some) in roots.chunks(step).enumerate() {
+                for &root in some {
+                    let f = &mut |k: &[u8], v: &[u8]| fold(acc, k, v).map(|()| true);
+                    btree_for_each_range(io, cache, root, start, end, shorten, f)?;
+                }
+                look(i * step + some.len());
+            }
+            Ok(())
+        };
+        if work.rows < ROWS_PER_THREAD {
+            let mut acc = init();
+            scan_into(&mut acc, &[root_page], &mut |_| ())?;
+            return Ok(Some(acc));
+        }
+
+        let parts = (2 * work.rows / ROWS_PER_THREAD)
+            .clamp(4, PARTS)
+            .min(subtrees.len());
+        let (size, larger) = (subtrees.len() / parts, subtrees.len() % parts);
+        let first = |part: usize| part * size + part.min(larger);
+        let (next, failed) = (AtomicUsize::new(0), AtomicUsize::new(usize::MAX));
+        let parts_left = || parts - next.load(Ordering::Relaxed).min(parts);
+        let scan_next = || {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= parts || i > failed.load(Ordering::Relaxed) {
+                return None;
+            }
+            let mut acc = init();
+            let res = scan_into(&mut acc, &subtrees[first(i)..first(i + 1)], &mut |_| ())
+                .map(|()| acc);
+            if res.is_err() {
+                failed.fetch_min(i, Ordering::Relaxed);
+            }
+            Some((i, res))
+        };
+        let single_thread = crate::busy_cores::force_one_thread();
+        let (sender, results) = std::sync::mpsc::channel();
+        let mut prefix: Option<Acc> = None;
+        let mut first_err: Option<(usize, std::result::Result<StoreError, E>)> = None;
+        let mut done = std::thread::scope(|s| {
+            let scan_next = &scan_next;
+            let start = |core: Option<BusyCore>| {
+                let sender = SendAtEnd(sender.clone());
+                s.spawn(move || {
+                    let _core = core.map(BusyCore::for_this_thread);
+                    let mut begin = Instant::now();
+                    while let Some(part) = scan_next() {
+                        let now = Instant::now();
+                        let _ = sender.0.send(Some((part, now - begin)));
+                        begin = now;
+                    }
+                });
+            };
+            let threads = Cell::new(1);
+            let use_free_cores = |wanted: usize| {
+                if single_thread {
+                    return;
+                }
+                for _ in 0..parts_left() {
+                    if threads.get() >= wanted.min(most_threads()) {
+                        break;
+                    }
+                    let Some(core) = BusyCore::if_free() else {
+                        break;
+                    };
+                    start(Some(core));
+                    threads.set(threads.get() + 1);
+                }
+            };
+            let look = |took: Duration, subtrees_done: usize| {
+                let left = subtrees.len() - first(parts - parts_left());
+                let time_left = took * left as u32 / subtrees_done as u32;
+                use_free_cores((time_left.as_nanos() / TIME_PER_THREAD.as_nanos()) as usize);
+            };
+
+            let mut done = Vec::with_capacity(parts);
+            if work.is_cold && !single_thread {
+                for _ in 1..crate::memory::cores().unwrap_or(4).min(parts) {
+                    start(None);
+                    threads.set(threads.get() + 1);
+                }
+            } else {
+                use_free_cores(work.rows / ROWS_PER_THREAD);
+            }
+            // While this thread is the sole worker, fold contiguous parts 0, 1, 2, ... directly
+            // into one accumulator. If a helper is granted late mid-part, it takes part `i + 1`
+            // while this thread finishes part `i` into `prefix` (`0..=i`).
+            while threads.get() == 1 {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= parts || i > failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let acc = prefix.get_or_insert_with(&init);
+                let begin = Instant::now();
+                let look = &mut |subtrees_done| look(begin.elapsed(), subtrees_done);
+                let res = in_parts(|| scan_into(acc, &subtrees[first(i)..first(i + 1)], look));
+                if let Err(e) = res {
+                    failed.fetch_min(i, Ordering::Relaxed);
+                    first_err = Some((i, e));
+                    break;
+                }
+            }
+            if first_err.is_none() && parts_left() > 0 {
+                start(Some(own_core.for_another_thread()));
+            } else {
+                drop(own_core);
+                threads.set(threads.get() - 1);
+            }
+            while threads.get() > 0 {
+                match results.recv() {
+                    Ok(Some((part, took))) => {
+                        let i = part.0;
+                        done.push(part);
+                        if first_err.is_none() {
+                            look(took, first(i + 1) - first(i));
+                        }
+                    }
+                    _ => threads.set(threads.get() - 1),
+                }
+            }
+            done
+        });
+        if let Some((_, e)) = first_err {
+            return Err(e);
+        }
+        done.sort_unstable_by_key(|(i, _)| *i);
+        for (_, res) in done {
+            let acc = res?;
+            match &mut prefix {
+                None => prefix = Some(acc),
+                Some(dst) => merge(dst, acc).map_err(Err)?,
+            }
+        }
+        Ok(prefix)
+    }
+
     pub fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         if prefix.is_empty() {
             return self.range(None, None);

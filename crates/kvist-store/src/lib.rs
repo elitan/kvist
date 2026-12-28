@@ -37,7 +37,7 @@ pub use btree::{
     BTreeCursor, DiffEntry, DiffRange, DiffStats, DiffValue, Difference, MergeConflict, Shorten,
     ValueReader,
 };
-pub use busy_cores::{busy_cores, scans_parts};
+pub use busy_cores::{busy_cores, scans_parts, with_single_scan_thread};
 pub use cache::{Hit, share_part_of_memory};
 pub use dag::{
     BranchInfo, CatalogVersion, CommitId, CommitNode, HistoryPolicy, MergeStrategy, RetentionTier,
