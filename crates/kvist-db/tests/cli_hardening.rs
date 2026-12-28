@@ -40,6 +40,19 @@ fn json_error(out: &Output) -> String {
     error["error"].as_str().unwrap().to_string()
 }
 
+/// Memory that a large query used would stay with an idle server otherwise.
+#[cfg(all(feature = "jemalloc", target_os = "linux", not(target_env = "musl")))]
+#[test]
+fn a_server_has_a_thread_that_returns_memory() {
+    let server = Server::start("returns-memory", &[]);
+    let names: Vec<String> = std::fs::read_dir(format!("/proc/{}/task", server.child.id()))
+        .unwrap()
+        .filter_map(|thread| std::fs::read_to_string(thread.ok()?.path().join("comm")).ok())
+        .collect();
+    let returns = |name: &String| name.starts_with("jemalloc_bg");
+    assert!(names.iter().any(returns), "{names:?}");
+}
+
 #[test]
 fn errors_never_show_secrets() {
     let urls = [

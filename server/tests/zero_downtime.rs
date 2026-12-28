@@ -106,6 +106,19 @@ async fn expect_goodbye(connection: Connection) {
     assert_eq!(error.code(), Some(&SqlState::ADMIN_SHUTDOWN), "{error}");
 }
 
+/// Memory that a large query used would stay with an idle server otherwise.
+#[cfg(all(feature = "jemalloc", target_os = "linux", not(target_env = "musl")))]
+#[tokio::test]
+async fn a_server_has_a_thread_that_returns_memory() {
+    let server = Server::start().await;
+    let names: Vec<String> = std::fs::read_dir(format!("/proc/{}/task", server.child.id()))
+        .unwrap()
+        .filter_map(|thread| std::fs::read_to_string(thread.ok()?.path().join("comm")).ok())
+        .collect();
+    let returns = |name: &String| name.starts_with("jemalloc_bg");
+    assert!(names.iter().any(returns), "{names:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sigusr2_replaces_the_server_without_refusing_anyone() {
     let mut server = Server::start().await;

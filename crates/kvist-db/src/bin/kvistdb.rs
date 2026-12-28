@@ -1,28 +1,5 @@
 //! Standalone single-binary KvistDB PostgreSQL-compatible server, plus its branch commands.
 
-#[cfg(all(feature = "jemalloc", target_os = "linux", not(target_env = "musl")))]
-mod allocator {
-    use core::ffi::c_char;
-
-    #[global_allocator]
-    static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-    #[repr(transparent)]
-    struct MallocConf(*const c_char);
-
-    // SAFETY: points to a `'static` immutable NUL-terminated C string literal.
-    unsafe impl Sync for MallocConf {}
-
-    // Prefixed symbol (`_rjem_malloc_conf`) used by `tikv-jemalloc-sys` when
-    // `unprefixed_malloc_on_supported_platforms` is disabled. `cache_oblivious`
-    // is disabled at compile time via the `disable_cache_oblivious` feature
-    // because jemalloc 5.3 rejects it as a runtime `malloc_conf` option.
-    #[allow(non_upper_case_globals)]
-    #[unsafe(export_name = "_rjem_malloc_conf")]
-    #[used]
-    static malloc_conf: MallocConf = MallocConf(c"dirty_decay_ms:5000,muzzy_decay_ms:0".as_ptr());
-}
-
 use std::error::Error;
 use std::ffi::OsStr;
 use std::io::BufReader;
@@ -47,6 +24,9 @@ const VACUUM_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const EARLY_VACUUM_COMMIT_DELTA: usize = 10_000;
 /// How long work that nobody waits for, like a vacuum, can hold up the exit.
 const EXIT_GRACE: Duration = Duration::from_secs(1);
+
+#[global_allocator]
+static ALLOCATOR: kvist_db::allocator::Allocator = kvist_db::allocator::Allocator;
 
 fn main() -> ExitCode {
     // Scripts that asked for JSON get errors in it as well.
@@ -96,7 +76,10 @@ fn main() -> ExitCode {
         Command::Verify { data_dir, json } => run_verify(&data_dir, json, &mut std::io::stdout()),
         // SAFETY: nothing has started a thread yet.
         Command::Serve(opts) => unsafe { Inherited::take() }
-            .and_then(|inherited| Ok((inherited, server_runtime(DEFAULT_MAX_CONNECTIONS)?)))
+            .and_then(|inherited| {
+                kvist_db::allocator::return_memory_when_idle();
+                Ok((inherited, server_runtime(DEFAULT_MAX_CONNECTIONS)?))
+            })
             .map_err(Into::into)
             .and_then(|(inherited, runtime)| {
                 let served = runtime.block_on(serve(opts, inherited));

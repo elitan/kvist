@@ -2,6 +2,7 @@
 //! immutable CoW page tiering to S3-compatible object storage, and Kvist control-plane manager.
 
 pub mod admin;
+pub mod allocator;
 pub mod cdc;
 pub mod cli;
 pub mod client;
