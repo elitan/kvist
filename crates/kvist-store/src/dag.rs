@@ -443,51 +443,63 @@ impl DagState {
         Ok(oldest)
     }
 
-    /// Return all commits reachable from live branches, snapshots, and pinned reader commits.
-    pub fn reachable_commits(&self, pinned: &[CommitId]) -> HashSet<CommitId> {
+    fn extend_undone(&self, live: &mut HashSet<CommitId>, min_restore_ms: Option<u64>) {
+        // Newest first: what a restore undid can contain older restores.
+        for (restore, head) in self.undone.iter().rev() {
+            if live.contains(restore)
+                && !live.contains(head)
+                && min_restore_ms.is_none_or(|min_ms| {
+                    self.commits
+                        .get(&restore.0)
+                        .is_some_and(|n| n.timestamp_ms > min_ms)
+                })
+            {
+                live.extend(self.ancestors([*head]));
+            }
+        }
+    }
+
+    /// Return all commits reachable from live branches, snapshots, and `pinned`, along with the
+    /// subset of `pinned` commits not already reachable from live branches and snapshots alone.
+    pub(crate) fn reachable_and_pin_only(
+        &self,
+        pinned: &[CommitId],
+        min_restore_ms: Option<u64>,
+    ) -> (HashSet<CommitId>, Vec<CommitId>) {
         let mut live = self.ancestors(
             self.branches
                 .values()
                 .map(|b| b.head)
-                .chain(self.snapshots.values().map(|s| s.commit))
-                .chain(pinned.iter().copied()),
+                .chain(self.snapshots.values().map(|s| s.commit)),
         );
-        // Newest first: what a restore undid can contain older restores.
-        for (restore, head) in self.undone.iter().rev() {
-            if live.contains(restore) && !live.contains(head) {
-                live.extend(self.ancestors([*head]));
-            }
+        self.extend_undone(&mut live, min_restore_ms);
+        let pin_only: Vec<CommitId> = pinned
+            .iter()
+            .copied()
+            .filter(|c| !live.contains(c))
+            .collect();
+        if !pin_only.is_empty() {
+            let extra = self.ancestors(pin_only.iter().copied());
+            live.extend(extra);
+            self.extend_undone(&mut live, min_restore_ms);
         }
-        live
+        (live, pin_only)
+    }
+
+    /// Return all commits reachable from live branches, snapshots, and pinned reader commits.
+    pub fn reachable_commits(&self, pinned: &[CommitId]) -> HashSet<CommitId> {
+        self.reachable_and_pin_only(pinned, None).0
     }
 
     /// Return all commits reachable from live branches, snapshots, and pinned reader commits,
     /// following only `undone` edges whose restore commit is newer than `min_restore_ms`.
+    #[cfg(test)]
     fn reachable_commits_after(
         &self,
         pinned: &[CommitId],
         min_restore_ms: u64,
     ) -> HashSet<CommitId> {
-        let mut live = self.ancestors(
-            self.branches
-                .values()
-                .map(|b| b.head)
-                .chain(self.snapshots.values().map(|s| s.commit))
-                .chain(pinned.iter().copied()),
-        );
-        // Newest first: what a restore undid can contain older restores.
-        for (restore, head) in self.undone.iter().rev() {
-            if live.contains(restore)
-                && !live.contains(head)
-                && self
-                    .commits
-                    .get(&restore.0)
-                    .is_some_and(|n| n.timestamp_ms > min_restore_ms)
-            {
-                live.extend(self.ancestors([*head]));
-            }
-        }
-        live
+        self.reachable_and_pin_only(pinned, Some(min_restore_ms)).0
     }
 
     /// Forget history older than `cutoff_ms` and return how many commits were dropped.
@@ -497,6 +509,17 @@ impl DagState {
     /// last group keeps [`Self::find_lca`] exact: a dropped commit always has one parent and one
     /// child, so whatever descends from it also descends from that child.
     pub fn prune_history(&mut self, cutoff_ms: u64, pinned: &[CommitId]) -> usize {
+        self.prune_history_with_pin_deps(cutoff_ms, pinned).0
+    }
+
+    /// Like [`Self::prune_history`], also returning the subset of `pinned` commits that may have
+    /// been kept solely because they were pinned (unreachable without pins or older than
+    /// `cutoff_ms`).
+    pub(crate) fn prune_history_with_pin_deps(
+        &mut self,
+        cutoff_ms: u64,
+        pinned: &[CommitId],
+    ) -> (usize, Vec<CommitId>) {
         // Exclude commits that no live branch, snapshot, or pinned reader can reach so deleted
         // branches reclaim space immediately instead of waiting for retention expiry (and a
         // damaged page in unreachable history never blocks GC).
@@ -506,7 +529,18 @@ impl DagState {
             .keys()
             .filter(|r| reachable_before.contains(r))
             .count();
-        let reachable = self.reachable_commits_after(pinned, cutoff_ms);
+        let (reachable, pin_only) = self.reachable_and_pin_only(pinned, Some(cutoff_ms));
+        let pin_dependent: Vec<CommitId> = pinned
+            .iter()
+            .copied()
+            .filter(|p| {
+                pin_only.contains(p)
+                    || !self
+                        .commits
+                        .get(&p.0)
+                        .is_some_and(|c| c.timestamp_ms >= cutoff_ms)
+            })
+            .collect();
         let mut keep: HashSet<CommitId> = self
             .commits
             .values()
@@ -518,7 +552,9 @@ impl DagState {
             .collect();
 
         self.keep_cutoff_anchors(cutoff_ms, &mut keep);
-        self.prune_to_keep(cutoff_ms, &reachable_before, undone_before_reachable, &keep)
+        let removed =
+            self.prune_to_keep(cutoff_ms, &reachable_before, undone_before_reachable, &keep);
+        (removed, pin_dependent)
     }
 
     /// Thin history according to a [`TieredRetention`] policy at `now_ms` and return how many
@@ -538,6 +574,19 @@ impl DagState {
         policy: &TieredRetention,
         pinned: &[CommitId],
     ) -> usize {
+        self.prune_history_tiered_with_pin_deps(now_ms, policy, pinned)
+            .0
+    }
+
+    /// Like [`Self::prune_history_tiered`], also returning the subset of `pinned` commits that
+    /// may have been kept solely because they were pinned (unreachable without pins or older than
+    /// `full_cutoff_ms`).
+    pub(crate) fn prune_history_tiered_with_pin_deps(
+        &mut self,
+        now_ms: u64,
+        policy: &TieredRetention,
+        pinned: &[CommitId],
+    ) -> (usize, Vec<CommitId>) {
         let (full_window_ms, tiers, max_age_ms) = policy.normalized_ms();
         let oldest_cutoff_ms = now_ms.saturating_sub(max_age_ms);
         let full_cutoff_ms = now_ms.saturating_sub(full_window_ms);
@@ -548,7 +597,18 @@ impl DagState {
             .keys()
             .filter(|r| reachable_before.contains(r))
             .count();
-        let reachable = self.reachable_commits_after(pinned, oldest_cutoff_ms);
+        let (reachable, pin_only) = self.reachable_and_pin_only(pinned, Some(oldest_cutoff_ms));
+        let pin_dependent: Vec<CommitId> = pinned
+            .iter()
+            .copied()
+            .filter(|p| {
+                pin_only.contains(p)
+                    || !self
+                        .commits
+                        .get(&p.0)
+                        .is_some_and(|c| c.timestamp_ms >= full_cutoff_ms)
+            })
+            .collect();
 
         let mut keep: HashSet<CommitId> = self
             .commits
@@ -652,12 +712,13 @@ impl DagState {
             }
         }
 
-        self.prune_to_keep(
+        let removed = self.prune_to_keep(
             oldest_cutoff_ms,
             &reachable_before,
             undone_before_reachable,
             &keep,
-        )
+        );
+        (removed, pin_dependent)
     }
 
     /// Earliest wall-clock `future_now > now_ms` at which any surviving commit or `undone` edge

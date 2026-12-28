@@ -1741,7 +1741,7 @@ impl StoreCore {
     /// use the first time. That runs without blocking readers or writers: pages are immutable, and
     /// writers only use pages that were free or unallocated when we started, which are never
     /// candidates.
-    fn collect_garbage(&self, prune: Prune) -> Result<VacuumReport> {
+    fn collect_garbage(&self, policy: Option<HistoryPolicy>) -> Result<VacuumReport> {
         let mut gc = self.gc_lock.write();
         // If anything goes wrong, the next GC looks at everything.
         let known_refs = gc.refs.take();
@@ -1752,6 +1752,24 @@ impl StoreCore {
             let _checkpoint = self.checkpoint_lock.lock();
             let mut ws = self.write_state.lock();
             self.check_writable()?;
+            // Sample wall-clock time AFTER acquiring `write_state` so commits that landed while
+            // waiting on `checkpoint_lock` or `write_state` never appear newer than `now_ms`.
+            let prune = match policy {
+                None => Prune::Nothing,
+                Some(HistoryPolicy::KeepAll) => Prune::Unreachable,
+                Some(HistoryPolicy::Window(keep)) => {
+                    let keep_ms = duration_ms(keep);
+                    let now_ms = self.clock.now_ms();
+                    Prune::Before {
+                        cutoff_ms: now_ms.saturating_sub(keep_ms),
+                        now_ms,
+                    }
+                }
+                Some(HistoryPolicy::Tiered(tiered)) => Prune::Tiered {
+                    now_ms: self.clock.now_ms(),
+                    policy: tiered,
+                },
+            };
             let (skipped, debug_pins) = {
                 let pins = self.pinned_readers.lock();
                 let skipped = gc.can_skip(
@@ -1909,26 +1927,30 @@ impl StoreCore {
         let floor_before = dag.history_floor_ms;
         let undone_before = dag.undone.len();
         let mut next_expiry_ms = u64::MAX;
-        match &prune {
-            Prune::Nothing => {}
+        let pin_dependent = match &prune {
+            Prune::Nothing => Vec::new(),
             Prune::Unreachable => {
-                let live = dag.reachable_commits(&pinned);
+                let (live, pin_only) = dag.reachable_and_pin_only(&pinned, None);
                 dag.commits.retain(|id, _| live.contains(&CommitId(*id)));
                 let commits = &dag.commits;
                 dag.undone.retain(|restore, head| {
                     commits.contains_key(&restore.0) && commits.contains_key(&head.0)
                 });
+                pin_only
             }
             &Prune::Before { cutoff_ms, .. } => {
-                dag.prune_history(cutoff_ms, &pinned);
+                let (_, pin_deps) = dag.prune_history_with_pin_deps(cutoff_ms, &pinned);
                 let times = dag.commits.values().map(|c| c.timestamp_ms);
                 next_expiry_ms = times.filter(|&t| t >= cutoff_ms).min().unwrap_or(u64::MAX);
+                pin_deps
             }
             Prune::Tiered { now_ms, policy } => {
-                dag.prune_history_tiered(*now_ms, policy, &pinned);
+                let (_, pin_deps) =
+                    dag.prune_history_tiered_with_pin_deps(*now_ms, policy, &pinned);
                 next_expiry_ms = dag.next_tiered_expiry_ms(*now_ms, policy);
+                pin_deps
             }
-        }
+        };
         dropped.retain(|(id, _)| !dag.commits.contains_key(id));
         if (!dropped.is_empty() || dag.undone.len() != undone_before)
             && (matches!(prune, Prune::Tiered { .. })
@@ -1942,7 +1964,7 @@ impl StoreCore {
             how: prune,
             lsn,
             prune_epoch: ws.prune_epoch,
-            pinned,
+            pinned: pin_dependent,
             next_expiry_ms,
         });
         dropped
@@ -4232,12 +4254,8 @@ impl KvistStore {
     }
 
     pub fn gc_pages(&self, prune_unreachable_commits: bool) -> Result<usize> {
-        let prune = if prune_unreachable_commits {
-            Prune::Unreachable
-        } else {
-            Prune::Nothing
-        };
-        let report = self.shared.collect_garbage(prune)?;
+        let policy = prune_unreachable_commits.then_some(HistoryPolicy::KeepAll);
+        let report = self.shared.collect_garbage(policy)?;
         Ok(report.pages_freed)
     }
 
@@ -4334,22 +4352,7 @@ impl KvistStore {
     /// Drop history according to the active [`HistoryPolicy`] and make its pages reusable.
     pub fn vacuum(&self) -> Result<VacuumReport> {
         let policy = self.history_policy();
-        let prune = match policy {
-            HistoryPolicy::KeepAll => Prune::Unreachable,
-            HistoryPolicy::Window(keep) => {
-                let keep_ms = duration_ms(keep);
-                let now_ms = self.shared.clock.now_ms();
-                Prune::Before {
-                    cutoff_ms: now_ms.saturating_sub(keep_ms),
-                    now_ms,
-                }
-            }
-            HistoryPolicy::Tiered(tiered) => Prune::Tiered {
-                now_ms: self.shared.clock.now_ms(),
-                policy: tiered,
-            },
-        };
-        self.shared.collect_garbage(prune)
+        self.shared.collect_garbage(Some(policy))
     }
 
     /// Write a checkpoint, if there is anything new, and read it for a backup or a replica.
@@ -4863,5 +4866,114 @@ mod vacuum_skip_tests {
             store.vacuum().unwrap();
             assert_eq!(store.audit().unwrap().leaked, [], "seed={seed}");
         }
+    }
+
+    #[test]
+    fn vacuum_fast_skip_ignores_transient_live_reader_pins() {
+        const SEC: u64 = 1_000;
+        const HOUR: u64 = 3600 * SEC;
+
+        let policies = [
+            HistoryPolicy::KeepAll,
+            HistoryPolicy::Window(Duration::from_secs(24 * 3600)),
+            HistoryPolicy::Tiered(TieredRetention::default_pitr()),
+        ];
+
+        for policy in policies {
+            let data = Arc::new(SimIo::new());
+            let wal = Arc::new(SimIo::new());
+            let clock = Arc::new(MutableClock::new(10 * 24 * HOUR));
+            let store = open_store(data, wal, clock.clone(), policy.clone());
+
+            store.put("main", "k", "v0").unwrap();
+            let snap_old = store.read_branch("main").unwrap();
+            for i in 1..=5u32 {
+                clock.advance(SEC);
+                store.put("main", "k", format!("v{i}")).unwrap();
+            }
+            let snap_head = store.read_branch("main").unwrap();
+
+            // Cold vacuum runs while both live readers are active. Neither commit depends on the
+            // pin to survive, so `Pruned::pinned` must stay empty.
+            store.vacuum().unwrap();
+            let lsn_after_cold = last_pruned_lsn(&store).unwrap();
+            assert!(
+                store
+                    .shared
+                    .gc_lock
+                    .read()
+                    .pruned
+                    .as_ref()
+                    .unwrap()
+                    .pinned
+                    .is_empty(),
+                "{policy:?}: live in-window pins should not populate Pruned::pinned"
+            );
+
+            // Both transient readers finish and new commits land.
+            drop(snap_old);
+            drop(snap_head);
+            for i in 6..=10u32 {
+                clock.advance(SEC);
+                store.put("main", "k", format!("v{i}")).unwrap();
+            }
+
+            // Next vacuum MUST skip without taking `dag.write()`.
+            {
+                let _dag_reader = store.shared.dag.read();
+                let rep = store.vacuum().unwrap();
+                assert_eq!(rep.commits_removed, 0);
+            }
+            assert_eq!(
+                last_pruned_lsn(&store),
+                Some(lsn_after_cold),
+                "{policy:?}: releasing transient live pins must not defeat skip"
+            );
+        }
+    }
+
+    #[test]
+    fn vacuum_fast_skip_samples_clock_after_waiting_for_checkpoint_lock() {
+        const SEC: u64 = 1_000;
+        const HOUR: u64 = 3600 * SEC;
+
+        let data = Arc::new(SimIo::new());
+        let wal = Arc::new(SimIo::new());
+        let clock = Arc::new(MutableClock::new(10 * 24 * HOUR));
+        let store = open_store(
+            data,
+            wal,
+            clock.clone(),
+            HistoryPolicy::Tiered(TieredRetention::default_pitr()),
+        );
+
+        store.put("main", "k", "v0").unwrap();
+        store.vacuum().unwrap();
+        let lsn_after_cold = last_pruned_lsn(&store).unwrap();
+
+        // Hold `checkpoint_lock` so a concurrent `vacuum()` blocks before `write_state`.
+        let ckpt_guard = store.shared.checkpoint_lock.lock();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let store_ref = &store;
+            let handle = s.spawn(move || {
+                let _ = entered_tx.send(());
+                store_ref.vacuum().unwrap()
+            });
+            entered_rx.recv().unwrap();
+            // Advance clock and commit while `vacuum()` is already inside `collect_garbage`
+            // waiting on `checkpoint_lock`.
+            std::thread::sleep(Duration::from_millis(10));
+            clock.advance(5 * SEC);
+            store.put("main", "k", "v_during_wait").unwrap();
+            drop(ckpt_guard);
+            let rep = handle.join().unwrap();
+            assert_eq!(rep.commits_removed, 0);
+        });
+        assert_eq!(
+            last_pruned_lsn(&store),
+            Some(lsn_after_cold),
+            "commits arriving while vacuum waited on checkpoint_lock must not defeat skip"
+        );
     }
 }
