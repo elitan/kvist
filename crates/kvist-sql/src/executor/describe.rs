@@ -306,7 +306,7 @@ impl<'a> Describer<'a> {
     }
 
     /// Let the statement read the transition tables of the running trigger.
-    fn add_transitions(&mut self) {
+    pub(super) fn add_transitions(&mut self) {
         for (name, table) in self.session.transitions.borrow().iter() {
             self.ctes.insert(name.clone(), table.columns.clone());
         }
@@ -828,7 +828,7 @@ impl<'a> Describer<'a> {
                     let column = match expr {
                         Expr::Identifier(name) => find(None, name),
                         Expr::CompoundIdent(parts) => match &parts[..] {
-                            [.., table, name] => find(Some(table), name),
+                            [table, name] => find(Some(table), name),
                             _ => None,
                         },
                         _ if include_casts => cast_source_column(expr),
@@ -1959,12 +1959,14 @@ impl Session {
         shown: Option<Rc<ShownTypes<'a>>>,
     ) -> Vec<ColumnInfo> {
         self.start_stack();
+        // It fails later if it can't be settled.
+        let settled = self.settled(stmt).unwrap_or(Cow::Borrowed(stmt));
         let params = RefCell::new(params.to_vec());
         let mut describer = Describer::new(self, None);
         describer.params = &params;
         describer.shown = shown;
         describer.add_transitions();
-        describer.statement(stmt)
+        describer.statement(&settled)
     }
 
     /// The types of all parameters of a statement: those in `known`, and what follows from where
@@ -1977,7 +1979,8 @@ impl Session {
         self.start_stack();
         let _zone_guard = self.use_time_zone();
         let params = RefCell::new(known.to_vec());
-        self.on_own_branch(self.visit_statement(stmt, &params, false))?;
+        let visit = |stmt: Cow<'_, Statement>| self.visit_statement(&stmt, &params, false);
+        self.on_own_branch(as_written(self.settled(stmt).and_then(visit)))?;
         Ok(params.into_inner())
     }
 

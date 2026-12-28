@@ -2,15 +2,17 @@ use crate::ast::*;
 use crate::builtins::is_builtin;
 use crate::catalog::is_trigram_class;
 use crate::composite::RowField;
+use crate::ctid::statement_uses_ctid;
 use crate::error::{SqlError, SqlResult};
 use crate::executor::{
     contains_aggregate, contains_grouping, contains_window, for_each_child, for_each_child_mut,
-    for_each_column, is_agg_name, is_aggregate_call, is_builtin_srf, is_ordered_set,
+    for_each_name, is_agg_name, is_aggregate_call, is_builtin_srf, is_ordered_set,
 };
 use crate::geo::{GeometryTypeConstraint, SpatialKind};
 use crate::lexer::{Token, tokenize};
 use crate::multimodal::VectorMetric;
 use crate::plpgsql::{TriggerLevel, TriggerTime};
+use crate::same_names;
 use crate::types::{DataType, Value};
 
 pub(crate) mod optional_rows;
@@ -32,7 +34,8 @@ pub fn parse_sql(sql: &str) -> SqlResult<Vec<Statement>> {
         Token::Param(n) => Some(*n),
         _ => None,
     });
-    let stmts = parse_tokens(tokens)?;
+    let mut stmts = parse_tokens(tokens)?;
+    stmts.iter_mut().for_each(settle_certain);
     match param {
         None => Ok(stmts),
         Some(n) => Err(SqlError::Pg {
@@ -68,8 +71,26 @@ fn parse_tokens(tokens: Vec<Token>) -> SqlResult<Vec<Statement>> {
     Ok(stmts)
 }
 
+/// Settle the names in `stmt` once and not each time that it runs, if that does not take the tables.
+/// An error comes when it runs: it must not keep the statements before it from running.
+pub(crate) fn settle_certain(stmt: &mut Statement) {
+    if statement_uses_ctid(stmt).has_open_names {
+        let mut settled = stmt.clone();
+        if same_names::settle(&mut settled, &same_names::Unknown).is_ok() {
+            *stmt = settled;
+        }
+    }
+}
+
 /// A single statement, which may have parameters.
 pub fn parse_one(sql: &str) -> SqlResult<Statement> {
+    let mut stmt = parse_unsettled(sql)?;
+    settle_certain(&mut stmt);
+    Ok(stmt)
+}
+
+/// `parse_one` for a function: a name in it can also be that of a variable.
+pub(crate) fn parse_unsettled(sql: &str) -> SqlResult<Statement> {
     let mut stmts = parse_tokens(tokenize(sql)?)?;
     match stmts.len() {
         0 => Ok(Statement::Empty),
@@ -634,10 +655,10 @@ fn only_outer_aggregates(expr: &Expr, from: &[TableFactor], joins: &[Join]) -> b
     fn is_own(expr: &Expr, from: &[TableFactor], joins: &[Join]) -> bool {
         let mut columns = 0;
         let mut outer = 0;
-        for_each_column(expr, &mut |table, _| {
+        for_each_name(expr, &mut |name| {
             columns += 1;
             let mut sources = from.iter().chain(joins.iter().map(|j| &j.right));
-            let is_outer = table.is_some_and(|t| !sources.any(|f| may_be_named(f, t)));
+            let is_outer = name.len() > 1 && !sources.any(|f| may_have(f, name));
             outer += usize::from(is_outer);
         });
         columns == 0 || outer < columns
@@ -650,6 +671,25 @@ fn only_outer_aggregates(expr: &Expr, from: &[TableFactor], joins: &[Join]) -> b
         all = all && only_outer_aggregates(e, from, joins)
     });
     all
+}
+
+/// Whether `name`, that of a column with its table, may be that of a column of `factor`.
+fn may_have(factor: &TableFactor, name: &[String]) -> bool {
+    if let Some((from, joins)) = factor.as_joins() {
+        return (from.iter())
+            .chain(joins.iter().map(|j| &j.right))
+            .any(|f| may_have(f, name));
+    }
+    let [schemas @ .., table, _] = name else {
+        return false;
+    };
+    may_be_named(factor, table)
+        && match (schemas.last(), factor) {
+            (Some(schema), TableFactor::Table { schema: of, .. }) => {
+                of.as_ref().is_none_or(|of| of.eq_ignore_ascii_case(schema))
+            }
+            _ => true,
+        }
 }
 
 /// Whether columns of `factor` may be written as `name.column`.
@@ -865,10 +905,10 @@ fn imply_lateral(first: &TableFactor, joins: &mut [Join]) {
         // Columns of an outer query do not need it, and joins are faster without.
         let mut uses_columns = false;
         let mut look = |expr: &Expr| {
-            for_each_column(expr, &mut |table, _| {
-                uses_columns |= table.is_none_or(|t| {
-                    may_be_named(first, t) || before.iter().any(|j| may_be_named(&j.right, t))
-                });
+            for_each_name(expr, &mut |name| {
+                uses_columns |= name.len() < 2
+                    || may_have(first, name)
+                    || before.iter().any(|j| may_have(&j.right, name));
             });
         };
         match &mut join.right {
@@ -5092,10 +5132,13 @@ impl Parser {
                 let expr = self.parse_expr()?;
                 // Handle `t.*`
                 if let Expr::CompoundIdent(parts) = &expr
-                    && let [.., table, star] = &parts[..]
+                    && let [table @ .., star] = &parts[..]
                     && star == "*"
                 {
-                    items.push(SelectItem::QualifiedWildcard(table.clone()));
+                    items.push(SelectItem::QualifiedWildcard(match table {
+                        [table] => table.clone(),
+                        _ => same_names::star_with_schema(table),
+                    }));
                 } else {
                     let alias = if self.eat_kw("AS") {
                         Some(self.parse_ident()?)
@@ -5342,15 +5385,13 @@ impl Parser {
             }
             // These joins do not reach the tables before the comma. In `ON`, the name of one of those is
             // that of a table of the query around this one. For the others it is the same.
-            let has_name = |table: &TableFactor, joins: &[Join], name: &str| {
-                may_be_named(table, name) || joins.iter().any(|j| may_be_named(&j.right, name))
+            let has_name = |table: &TableFactor, joins: &[Join], name: &[String]| {
+                may_have(table, name) || joins.iter().any(|j| may_have(&j.right, name))
             };
             let names_table_before = |on: &Expr| {
                 let mut found = false;
-                for_each_column(on, &mut |name, _| {
-                    found |= name.is_some_and(|name| {
-                        has_name(&first, &joins, name) && !has_name(&table, &own, name)
-                    });
+                for_each_name(on, &mut |name| {
+                    found |= has_name(&first, &joins, name) && !has_name(&table, &own, name);
                 });
                 found
             };
@@ -5362,7 +5403,7 @@ impl Parser {
                 // Which table has a column without one is only known later. See `Session::open_groups`.
                 let mut is_bare = false;
                 for on in own.iter().filter_map(|j| j.on.as_ref()) {
-                    for_each_column(on, &mut |name, _| is_bare |= name.is_none());
+                    for_each_name(on, &mut |name| is_bare |= name.len() == 1);
                 }
                 // These may use the tables before the comma.
                 let is_call = |t: &TableFactor| match t {

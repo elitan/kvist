@@ -9,17 +9,19 @@ use crate::ast::{
     FunctionType, IndexMethod, Query, TableConstraint, TriggerEvents, UnaryOp,
 };
 use crate::composite::{CompositeSchema, restore_type};
+use crate::ctid::query_uses_ctid;
 use crate::deparse::{format_call, format_query_expr, relation_name};
 use crate::entry_search::{Entries, Names, implicit_sequence, read_tables_where};
 use crate::error::{SqlError, SqlResult};
 use crate::eval::pg_quote_ident;
-use crate::executor::{enum_call_argument, for_each_child};
+use crate::executor::{enum_call_argument, for_each_child, row_exprs};
 use crate::geo::GeometryTypeConstraint;
 use crate::multimodal::VectorMetric;
 use crate::numeric::PgNumeric;
 use crate::parser::optional_rows::marked;
 use crate::pg_catalog::{VECTOR_ARRAY_OID, VECTOR_OID, enum_array_type_oid, enum_type_oid};
 use crate::plpgsql::{TriggerLevel, TriggerTime};
+use crate::same_names::{Stored, settle_own, settle_query};
 use crate::types::{
     Columns, DataType, Value, decode_row, decode_row_into_mask, decode_row_single, encode_sort_key,
     row_not_loaded, sort_key_value_len, split_shortened,
@@ -1819,6 +1821,12 @@ pub(crate) fn read_table(raw: &[u8]) -> SqlResult<TableSchema> {
         }
         move_keys_of_dropped_columns(&mut table);
     }
+    // Older versions stored names with a schema as they were written.
+    let name = table.name.clone();
+    for e in row_exprs(&mut table) {
+        // One that is not of this table fails where it is used.
+        let _ = settle_own(e, None, &name);
+    }
     for fk in &mut table.foreign_keys {
         if fk.ref_schema.is_empty() {
             fk.ref_schema = table.schema.clone();
@@ -2104,6 +2112,19 @@ fn drop_time_zone(value: &mut Value) {
     }
 }
 
+/// Read a view of the catalog.
+pub(crate) fn read_view(raw: &[u8]) -> SqlResult<ViewSchema> {
+    let mut view: ViewSchema = from_json(raw)?;
+    if view.reads.is_none() && query_uses_ctid(&view.query).has_open_names {
+        // If it is not certain what they mean, reading the view fails.
+        let mut query = view.query.clone();
+        if settle_query(&mut query, &Stored).is_ok() {
+            view.query = query;
+        }
+    }
+    Ok(view)
+}
+
 pub fn load_view<V: KvView + ?Sized>(view: &V, name: &str) -> SqlResult<Option<ViewSchema>> {
     load_view_in_schema(view, "public", name)
 }
@@ -2122,8 +2143,7 @@ pub fn load_view_in_schema<V: KvView + ?Sized>(
     };
     #[cfg(test)]
     VIEW_LOADS.set(VIEW_LOADS.get() + 1);
-    let vs: ViewSchema = from_json(&bytes)?;
-    Ok(Some(vs))
+    Ok(Some(read_view(&bytes)?))
 }
 
 pub fn list_views<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<ViewSchema>> {
@@ -2132,8 +2152,7 @@ pub fn list_views<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<ViewSchema>> {
     DECODED_VIEWS.set(DECODED_VIEWS.get() + entries.len());
     let mut out = Vec::with_capacity(entries.len());
     for (_, bytes) in entries {
-        let vs: ViewSchema = from_json(&bytes)?;
-        out.push(vs);
+        out.push(read_view(&bytes)?);
     }
     Ok(out)
 }

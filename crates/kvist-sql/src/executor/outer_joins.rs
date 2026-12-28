@@ -303,7 +303,7 @@ impl Finder<'_> {
         match expr {
             Expr::Identifier(name) => self.place_of(None, name),
             Expr::CompoundIdent(parts) => match &parts[..] {
-                [table, name] | [_, table, name] if name != "*" => self.place_of(Some(table), name),
+                [table, name] if name != "*" => self.place_of(Some(table), name),
                 _ => 0,
             },
             // One side can be enough for these to be true or false.

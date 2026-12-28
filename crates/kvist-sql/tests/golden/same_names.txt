@@ -1,0 +1,1300 @@
+-- Tables of the same name in different schemas, and names with a schema
+CREATE SCHEMA sales
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE SCHEMA archive
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE sales.orders (id int PRIMARY KEY, customer int, total int, state text)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE archive.orders (id int PRIMARY KEY, customer int, total int, state text)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE orders (id int PRIMARY KEY, customer int, total int, state text)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO sales.orders VALUES (1, 7, 10, 'new'), (2, 3, 20, 'new'), (3, 7, 30, 'new'), (4, 4, 40, 'new'), (9, 3, 90, 'new')
+=> {"affected":5,"names":[],"rows":[],"types":[]}
+INSERT INTO archive.orders VALUES (1, 7, 11, 'a'), (2, 7, 22, 'a'), (3, 4, 30, 'a'), (5, 3, 55, 'a'), (9, 9, 99, 'a')
+=> {"affected":5,"names":[],"rows":[],"types":[]}
+INSERT INTO orders VALUES (1, 7, 100, 'p'), (2, 7, 200, 'p'), (3, 4, 300, 'p')
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+CREATE TABLE sales.keys (id int, a int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE archive.keys (id int, b int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO sales.keys VALUES (1, 5), (2, 6)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+INSERT INTO archive.keys VALUES (2, 7), (3, 8)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+CREATE VIEW everything AS SELECT (SELECT string_agg(concat_ws(' ', id, customer, total, state), ', ' ORDER BY id) FROM sales.orders) AS sales, (SELECT string_agg(concat_ws(' ', id, customer, total, state), ', ' ORDER BY id) FROM archive.orders) AS archive, (SELECT string_agg(concat_ws(' ', id, customer, total, state), ', ' ORDER BY id) FROM public.orders) AS public
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+-- What Drizzle, Knex and SQLAlchemy write
+select "archive"."orders"."id", "archive"."orders"."customer", "archive"."orders"."total", "archive"."orders"."state" from "sales"."orders" inner join "archive"."orders" on "sales"."orders"."id" = "archive"."orders"."id" where "sales"."orders"."customer" = 7
+=> {"affected":2,"names":["id","customer","total","state"],"rows":[["1","7","11","a"],["3","4","30","a"]],"types":[23,23,23,25]}
+select "sales"."orders"."id", "sales"."orders"."total", "archive"."orders"."total" from "sales"."orders" inner join "archive"."orders" on "sales"."orders"."id" = "archive"."orders"."id" where "archive"."orders"."customer" = 7
+=> {"affected":2,"names":["id","total","total"],"rows":[["1","10","11"],["2","20","22"]],"types":[23,23,23]}
+select "sales"."orders"."id", "archive"."orders"."total" from "sales"."orders" inner join "archive"."orders" on "sales"."orders"."id" = "archive"."orders"."id" order by "archive"."orders"."id" desc limit 10
+=> {"affected":4,"names":["id","total"],"rows":[["9","99"],["3","30"],["2","22"],["1","11"]],"types":[23,23]}
+select "sales"."orders"."id" from "sales"."orders" inner join "archive"."orders" on "sales"."orders"."id" = "archive"."orders"."id" where "sales"."orders"."total" <> "archive"."orders"."total"
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["9"]],"types":[23]}
+select "sales"."orders"."id" from "sales"."orders" left join "archive"."orders" on "sales"."orders"."id" = "archive"."orders"."id" where "archive"."orders"."id" is null
+=> {"affected":1,"names":["id"],"rows":[["4"]],"types":[23]}
+select "id" from "sales"."orders" where exists (select 1 from "archive"."orders" where ("archive"."orders"."id" = "sales"."orders"."id" and "archive"."orders"."customer" = 7))
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+select "id" from "sales"."orders" where not exists (select 1 from "archive"."orders" where "archive"."orders"."id" = "sales"."orders"."id")
+=> {"affected":1,"names":["id"],"rows":[["4"]],"types":[23]}
+select "id", (select count(*) from "archive"."orders" where "customer" = "customer") from "sales"."orders" where "sales"."orders"."id" < 5
+=> {"affected":4,"names":["id","count"],"rows":[["1","5"],["2","5"],["3","5"],["4","5"]],"types":[23,20]}
+select "id" from "sales"."orders" where "sales"."orders"."id" in (select "id" from "archive"."orders" where "archive"."orders"."customer" = 7)
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+select "archive"."orders"."customer", count(*), sum("sales"."orders"."total") from "sales"."orders" inner join "archive"."orders" on "sales"."orders"."id" = "archive"."orders"."id" where "archive"."orders"."customer" < 5 group by "archive"."orders"."customer"
+=> {"affected":1,"names":["customer","count","sum"],"rows":[["4","1","30"]],"types":[23,20,20]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+update "sales"."orders" set "total" = "archive"."orders"."total" from "archive"."orders" where ("sales"."orders"."id" = "archive"."orders"."id" and "archive"."orders"."customer" = 7) returning "sales"."orders"."id", "sales"."orders"."total", "archive"."orders"."total"
+=> {"affected":2,"names":["id","total","total"],"rows":[["1","11","11"],["2","22","22"]],"types":[23,23,23]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 11 new, 2 3 22 new, 3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+update "sales"."orders" set "state" = 'old' where exists (select 1 from "archive"."orders" where ("archive"."orders"."id" = "sales"."orders"."id" and "archive"."orders"."customer" = 7))
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 10 old, 2 3 20 old, 3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+delete from "sales"."orders" where exists (select 1 from "archive"."orders" where ("archive"."orders"."id" = "sales"."orders"."id" and "archive"."orders"."customer" = 7))
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+delete from "sales"."orders" where not exists (select 1 from "archive"."orders" where "archive"."orders"."id" = "sales"."orders"."id")
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 10 new, 2 3 20 new, 3 7 30 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+insert into "archive"."orders" ("id", "customer", "total", "state") select "id", "customer", "total", "state" from "sales"."orders" where not exists (select 1 from "archive"."orders" where "archive"."orders"."id" = "sales"."orders"."id")
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 10 new, 2 3 20 new, 3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 4 4 40 new, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+select "orders"."id", "archive"."orders"."total" from "orders" inner join "archive"."orders" on "orders"."id" = "archive"."orders"."id" where "archive"."orders"."customer" = 7
+=> {"error":"42P09"}
+select "id" from "archive"."orders" where exists (select 1 from "orders" where ("orders"."id" = "archive"."orders"."id" and "orders"."customer" = 7))
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+select "sales"."orders".*, "archive"."orders"."total" as "old" from "sales"."orders" inner join "archive"."orders" on "sales"."orders"."id" = "archive"."orders"."id" where "sales"."orders"."customer" = 7
+=> {"affected":2,"names":["id","customer","total","state","old"],"rows":[["1","7","10","new","11"],["3","7","30","new","30"]],"types":[23,23,23,25,23]}
+select "id" from "sales"."orders" where exists (select * from "archive"."orders" where "archive"."orders"."id" = "sales"."orders"."id" and "archive"."orders"."customer" = 7)
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+update "sales"."orders" set "total" = "archive"."orders"."total" from "archive"."orders" where "sales"."orders"."id" = "archive"."orders"."id" and "archive"."orders"."customer" = 7 returning "sales"."orders"."id", "archive"."orders"."total"
+=> {"affected":2,"names":["id","total"],"rows":[["1","11"],["2","22"]],"types":[23,23]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 11 new, 2 3 22 new, 3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+delete from "sales"."orders" using "archive"."orders" where "sales"."orders"."id" = "archive"."orders"."id" and "archive"."orders"."customer" = 7
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT sales.orders.id, sales.orders.customer, sales.orders.total, sales.orders.state, archive.orders.id AS id_1, archive.orders.customer AS customer_1, archive.orders.total AS total_1, archive.orders.state AS state_1 FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id WHERE sales.orders.customer = 7
+=> {"affected":2,"names":["id","customer","total","state","id_1","customer_1","total_1","state_1"],"rows":[["1","7","10","new","1","7","11","a"],["3","7","30","new","3","4","30","a"]],"types":[23,23,23,25,23,23,23,25]}
+SELECT sales.orders.id, sales.orders.total, archive.orders.total AS total_1 FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id WHERE archive.orders.customer = 7
+=> {"affected":2,"names":["id","total","total_1"],"rows":[["1","10","11"],["2","20","22"]],"types":[23,23,23]}
+SELECT sales.orders.id, archive.orders.total FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id ORDER BY archive.orders.id DESC LIMIT 10
+=> {"affected":4,"names":["id","total"],"rows":[["9","99"],["3","30"],["2","22"],["1","11"]],"types":[23,23]}
+SELECT sales.orders.id FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id WHERE sales.orders.total != archive.orders.total
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["9"]],"types":[23]}
+SELECT sales.orders.id FROM sales.orders LEFT OUTER JOIN archive.orders ON sales.orders.id = archive.orders.id WHERE archive.orders.id IS NULL
+=> {"affected":1,"names":["id"],"rows":[["4"]],"types":[23]}
+SELECT sales.orders.id FROM sales.orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id AND archive.orders.customer = 7)
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+SELECT sales.orders.id FROM sales.orders WHERE NOT (EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id))
+=> {"affected":1,"names":["id"],"rows":[["4"]],"types":[23]}
+SELECT sales.orders.id, (SELECT count(*) AS count_1 FROM archive.orders WHERE archive.orders.customer = sales.orders.customer) AS anon_1 FROM sales.orders WHERE sales.orders.id < 5
+=> {"affected":4,"names":["id","anon_1"],"rows":[["1","2"],["2","1"],["3","2"],["4","1"]],"types":[23,20]}
+SELECT sales.orders.id FROM sales.orders WHERE sales.orders.id IN (SELECT archive.orders.id FROM archive.orders WHERE archive.orders.customer = 7)
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+SELECT archive.orders.customer, count(*) AS count_1, sum(sales.orders.total) AS sum_1 FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id WHERE archive.orders.customer < 5 GROUP BY archive.orders.customer
+=> {"affected":1,"names":["customer","count_1","sum_1"],"rows":[["4","1","30"]],"types":[23,20,20]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+UPDATE sales.orders SET total=archive.orders.total FROM archive.orders WHERE sales.orders.id = archive.orders.id AND archive.orders.customer = 7 RETURNING sales.orders.id, sales.orders.total, archive.orders.total AS total_1
+=> {"affected":2,"names":["id","total","total_1"],"rows":[["1","11","11"],["2","22","22"]],"types":[23,23,23]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 11 new, 2 3 22 new, 3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+UPDATE sales.orders SET state='old' WHERE EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id AND archive.orders.customer = 7)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 10 old, 2 3 20 old, 3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM sales.orders USING archive.orders WHERE sales.orders.id = archive.orders.id AND archive.orders.customer = 7
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM sales.orders WHERE NOT (EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id))
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 10 new, 2 3 20 new, 3 7 30 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO archive.orders (id, customer, total, state) SELECT sales.orders.id, sales.orders.customer, sales.orders.total, sales.orders.state FROM sales.orders WHERE NOT (EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id))
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 10 new, 2 3 20 new, 3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 4 4 40 new, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT orders_1.id, archive.orders.total FROM orders AS orders_1 JOIN archive.orders ON orders_1.id = archive.orders.id WHERE archive.orders.customer = 7
+=> {"affected":2,"names":["id","total"],"rows":[["1","11"],["2","22"]],"types":[23,23]}
+-- Writes
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM sales.orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id AND archive.orders.customer = 7)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM sales.orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE orders.id = sales.orders.id AND orders.customer = 7)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM sales.orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE orders.id = 2)
+=> {"affected":5,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[[null,"1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM sales.orders USING archive.orders WHERE sales.orders.id = archive.orders.id AND archive.orders.customer = 7 RETURNING *
+=> {"affected":2,"names":["id","customer","total","state","id","customer","total","state"],"rows":[["1","7","10","new","1","7","11","a"],["2","3","20","new","2","7","22","a"]],"types":[23,23,23,25,23,23,23,25]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM sales.orders USING archive.orders WHERE sales.orders.id = archive.orders.id AND archive.orders.customer = 7 RETURNING archive.orders.*
+=> {"affected":2,"names":["id","customer","total","state"],"rows":[["1","7","11","a"],["2","7","22","a"]],"types":[23,23,23,25]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM sales.orders WHERE sales.orders.id IN (SELECT archive.orders.id FROM archive.orders WHERE archive.orders.total > sales.orders.total)
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["3 7 30 new, 4 4 40 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM sales.orders WHERE id < 3 RETURNING sales.orders.id, (SELECT archive.orders.total FROM archive.orders WHERE archive.orders.id = sales.orders.id)
+=> {"affected":2,"names":["id","total"],"rows":[["1","11"],["2","22"]],"types":[23,23]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM sales.orders USING archive.orders WHERE orders.id = 1
+=> {"error":"42P09"}
+SELECT * FROM everything
+=> {"error":"25P02"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM sales.orders WHERE archive.orders.id = 1
+=> {"error":"42P01"}
+SELECT * FROM everything
+=> {"error":"25P02"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM sales.orders USING archive.orders, public.orders WHERE sales.orders.id = archive.orders.id AND public.orders.id = archive.orders.id AND public.orders.customer = 4
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 10 new, 2 3 20 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+UPDATE sales.orders SET total = (SELECT archive.orders.total FROM archive.orders WHERE archive.orders.id = sales.orders.id) WHERE EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id)
+=> {"affected":4,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 11 new, 2 3 22 new, 3 7 30 new, 4 4 40 new, 9 3 99 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+UPDATE sales.orders SET total = sales.orders.total + archive.orders.total, state = archive.orders.state FROM archive.orders WHERE archive.orders.id = sales.orders.id
+=> {"affected":4,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 21 a, 2 3 42 a, 3 7 60 a, 4 4 40 new, 9 3 189 a","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+UPDATE sales.orders SET total = public.orders.total FROM archive.orders JOIN public.orders ON public.orders.id = archive.orders.id WHERE sales.orders.id = archive.orders.id AND public.orders.customer = 7
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 100 new, 2 3 200 new, 3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+UPDATE sales.orders SET state = 'old' WHERE (sales.orders.id, sales.orders.customer) IN (SELECT archive.orders.id, archive.orders.customer FROM archive.orders)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 10 old, 2 3 20 new, 3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+UPDATE sales.orders AS o SET total = 0 FROM archive.orders WHERE o.id = archive.orders.id AND archive.orders.customer = 4
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 10 new, 2 3 20 new, 3 7 0 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+UPDATE sales.orders AS o SET total = 0 WHERE sales.orders.id = 1
+=> {"error":"42P01"}
+SELECT * FROM everything
+=> {"error":"25P02"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+UPDATE sales.orders SET total = 1 FROM archive.orders WHERE sales.orders.id = archive.orders.id AND archive.orders.id = 5 RETURNING sales.orders.*
+=> {"affected":0,"names":["id","customer","total","state"],"rows":[],"types":[23,23,23,25]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 10 new, 2 3 20 new, 3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO archive.orders SELECT sales.orders.* FROM sales.orders WHERE NOT EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 10 new, 2 3 20 new, 3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 4 4 40 new, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO public.orders SELECT sales.orders.id + 10, archive.orders.customer, sales.orders.total, 'j' FROM sales.orders JOIN archive.orders ON archive.orders.id = sales.orders.id WHERE archive.orders.customer = 7 RETURNING orders.id, customer
+=> {"affected":2,"names":["id","customer"],"rows":[["11","7"],["12","7"]],"types":[23,23]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 10 new, 2 3 20 new, 3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p, 11 7 10 j, 12 7 20 j"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO sales.orders VALUES (20, 1, 1, 'n') RETURNING sales.orders.id, sales.orders.*
+=> {"affected":1,"names":["id","id","customer","total","state"],"rows":[["20","20","1","1","n"]],"types":[23,23,23,23,25]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 10 new, 2 3 20 new, 3 7 30 new, 4 4 40 new, 9 3 90 new, 20 1 1 n","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO sales.orders VALUES (5, 1, 1, 'n') RETURNING (SELECT archive.orders.total FROM archive.orders WHERE archive.orders.id = sales.orders.id)
+=> {"affected":1,"names":["total"],"rows":[["55"]],"types":[23]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 10 new, 2 3 20 new, 3 7 30 new, 4 4 40 new, 5 1 1 n, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO sales.orders SELECT archive.orders.* FROM archive.orders WHERE archive.orders.customer = 7 ON CONFLICT (id) DO UPDATE SET total = sales.orders.total + excluded.total
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 21 new, 2 3 42 new, 3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO sales.orders SELECT * FROM archive.orders ON CONFLICT (id) DO UPDATE SET total = excluded.total, state = 'c' WHERE sales.orders.customer = excluded.customer AND EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id AND archive.orders.customer = 7)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 11 c, 2 3 20 new, 3 7 30 new, 4 4 40 new, 5 3 55 a, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO sales.orders SELECT * FROM archive.orders ON CONFLICT (id) DO UPDATE SET total = archive.orders.total
+=> {"error":"42P01"}
+SELECT * FROM everything
+=> {"error":"25P02"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+MERGE INTO sales.orders USING archive.orders ON sales.orders.id = archive.orders.id WHEN MATCHED AND archive.orders.customer = 7 THEN UPDATE SET total = archive.orders.total + sales.orders.total WHEN MATCHED AND sales.orders.total > 50 THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (archive.orders.id, archive.orders.customer, archive.orders.total, 'm')
+=> {"error":"42712"}
+SELECT * FROM everything
+=> {"error":"25P02"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+MERGE INTO sales.orders USING archive.orders ON sales.orders.id = archive.orders.id WHEN MATCHED AND archive.orders.customer = 7 THEN DELETE RETURNING sales.orders.id, archive.orders.total
+=> {"error":"42712"}
+SELECT * FROM everything
+=> {"error":"25P02"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+MERGE INTO sales.orders USING archive.orders ON sales.orders.id = archive.orders.id WHEN MATCHED AND orders.id = 1 THEN DELETE
+=> {"error":"42712"}
+SELECT * FROM everything
+=> {"error":"25P02"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+WITH gone AS (DELETE FROM sales.orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id AND archive.orders.customer = 7) RETURNING sales.orders.*) INSERT INTO public.orders SELECT gone.id + 10, customer, total, state FROM gone
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p, 11 7 10 new, 12 3 20 new"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+WITH old AS (SELECT archive.orders.id FROM archive.orders WHERE archive.orders.customer = 7) DELETE FROM sales.orders USING old WHERE sales.orders.id = old.id
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+WITH orders AS (SELECT 2 AS id) DELETE FROM sales.orders USING orders WHERE orders.id = 1
+=> {"error":"42712"}
+SELECT * FROM everything
+=> {"error":"25P02"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+WITH orders AS (SELECT 2 AS id) DELETE FROM sales.orders WHERE EXISTS (SELECT 1 FROM orders WHERE orders.id = sales.orders.id)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 10 new, 3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SET search_path = sales
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id AND archive.orders.customer = 7)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"error":"42P01"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SET search_path = archive
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM sales.orders WHERE EXISTS (SELECT 1 FROM orders WHERE archive.orders.id = sales.orders.id AND orders.customer = 7)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"error":"42P01"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SET search_path = sales
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM orders WHERE public.orders.id = 1
+=> {"error":"42P01"}
+SELECT * FROM everything
+=> {"error":"25P02"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM sales.orders WHERE nope.sales.orders.id = 1
+=> {"error":"0A000"}
+SELECT * FROM everything
+=> {"error":"25P02"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM sales.orders WHERE a.b.sales.orders.id = 1
+=> {"error":"42601"}
+SELECT * FROM everything
+=> {"error":"25P02"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+-- Reads
+SELECT sales.orders.id FROM sales.orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id AND EXISTS (SELECT 1 FROM public.orders WHERE public.orders.id = sales.orders.id AND public.orders.customer = archive.orders.customer))
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["3"]],"types":[23]}
+SELECT id FROM sales.orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE EXISTS (SELECT 1 FROM public.orders WHERE public.orders.id = sales.orders.id AND sales.orders.total > 10))
+=> {"affected":2,"names":["id"],"rows":[["2"],["3"]],"types":[23]}
+SELECT id FROM sales.orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE orders.id = 5)
+=> {"affected":5,"names":["id"],"rows":[["1"],["2"],["3"],["4"],["9"]],"types":[23]}
+SELECT id FROM sales.orders WHERE id = (SELECT max(sales.orders.id) FROM sales.orders)
+=> {"affected":1,"names":["id"],"rows":[["9"]],"types":[23]}
+SELECT sales.orders.id, (SELECT archive.orders.total FROM archive.orders WHERE archive.orders.id = sales.orders.id) FROM sales.orders
+=> {"affected":5,"names":["id","total"],"rows":[["1","11"],["2","22"],["3","30"],["4",null],["9","99"]],"types":[23,23]}
+SELECT sales.orders.total, archive.orders.total, public.orders.total FROM sales.orders JOIN archive.orders ON archive.orders.id = sales.orders.id LEFT JOIN public.orders ON public.orders.id = archive.orders.id
+=> {"affected":4,"names":["total","total","total"],"rows":[["10","11","100"],["20","22","200"],["30","30","300"],["90","99",null]],"types":[23,23,23]}
+SELECT sales.orders.id, archive.orders.total FROM sales.orders, archive.orders WHERE sales.orders.id = archive.orders.id AND sales.orders.customer = archive.orders.customer
+=> {"affected":1,"names":["id","total"],"rows":[["1","11"]],"types":[23,23]}
+SELECT id, sales.orders.total, archive.orders.total FROM sales.orders JOIN archive.orders USING (id)
+=> {"affected":4,"names":["id","total","total"],"rows":[["1","10","11"],["2","20","22"],["3","30","30"],["9","90","99"]],"types":[23,23,23]}
+SELECT * FROM sales.orders NATURAL JOIN archive.orders
+=> {"affected":0,"names":["id","customer","total","state"],"rows":[],"types":[23,23,23,25]}
+SELECT id, sales.orders.id, archive.orders.state FROM sales.orders NATURAL LEFT JOIN (SELECT archive.orders.id FROM archive.orders) x JOIN archive.orders USING (id)
+=> {"affected":4,"names":["id","id","state"],"rows":[["1","1","a"],["2","2","a"],["3","3","a"],["9","9","a"]],"types":[23,23,25]}
+WITH a AS (SELECT 1) SELECT sales.keys.id, archive.keys.b FROM sales.keys NATURAL JOIN archive.keys
+=> {"affected":1,"names":["id","b"],"rows":[["2","7"]],"types":[23,23]}
+SELECT sales.orders.id, archive.orders.id FROM sales.orders FULL JOIN archive.orders ON sales.orders.id = archive.orders.id
+=> {"affected":6,"names":["id","id"],"rows":[["1","1"],["2","2"],["3","3"],["4",null],["9","9"],[null,"5"]],"types":[23,23]}
+SELECT sales.orders.id, archive.orders.id FROM sales.orders RIGHT JOIN archive.orders ON sales.orders.id = archive.orders.id AND sales.orders.total > 15
+=> {"affected":5,"names":["id","id"],"rows":[[null,"1"],["2","2"],["3","3"],[null,"5"],["9","9"]],"types":[23,23]}
+SELECT * FROM sales.orders JOIN archive.orders USING (id, customer)
+=> {"affected":1,"names":["id","customer","total","state","total","state"],"rows":[["1","7","10","new","11","a"]],"types":[23,23,23,25,23,25]}
+SELECT id, public.orders.total, orders.id FROM sales.orders JOIN archive.orders USING (id) LEFT JOIN public.orders USING (id)
+=> {"error":"42P09"}
+SELECT * FROM sales.orders JOIN archive.orders USING (id) FULL JOIN public.orders USING (id)
+=> {"affected":4,"names":["id","customer","total","state","customer","total","state","customer","total","state"],"rows":[["1","7","10","new","7","11","a","7","100","p"],["2","3","20","new","7","22","a","7","200","p"],["3","7","30","new","4","30","a","4","300","p"],["9","3","90","new","9","99","a",null,null,null]],"types":[23,23,23,25,23,23,25,23,23,25]}
+SELECT * FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id WHERE archive.orders.customer = 7
+=> {"affected":2,"names":["id","customer","total","state","id","customer","total","state"],"rows":[["1","7","10","new","1","7","11","a"],["2","3","20","new","2","7","22","a"]],"types":[23,23,23,25,23,23,23,25]}
+SELECT archive.orders.*, sales.orders.* FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id WHERE archive.orders.customer = 7
+=> {"affected":2,"names":["id","customer","total","state","id","customer","total","state"],"rows":[["1","7","11","a","1","7","10","new"],["2","7","22","a","2","3","20","new"]],"types":[23,23,23,25,23,23,23,25]}
+SELECT public.orders.* FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id
+=> {"error":"42P01"}
+SELECT orders.* FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id
+=> {"error":"42P09"}
+SELECT orders.id FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id
+=> {"error":"42P09"}
+SELECT total FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id
+=> {"error":"42702"}
+SELECT sales.orders.nope FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id
+=> {"error":"42703"}
+SELECT 1 FROM sales.orders, sales.orders
+=> {"error":"42712"}
+SELECT sales.orders.id FROM sales.orders JOIN sales.orders ON true
+=> {"error":"42712"}
+SELECT sales.orders.id, o.id FROM sales.orders JOIN sales.orders o ON o.id = sales.orders.id + 1
+=> {"affected":3,"names":["id","id"],"rows":[["1","2"],["2","3"],["3","4"]],"types":[23,23]}
+SELECT 1 FROM sales.orders o, archive.orders o
+=> {"error":"42712"}
+SELECT 1 FROM sales.orders, archive.orders AS orders
+=> {"error":"42712"}
+SELECT sales.orders.id, orders.id FROM sales.orders JOIN (SELECT 5 AS id) AS orders ON true
+=> {"error":"42712"}
+SELECT sales.orders.id FROM sales.orders AS orders
+=> {"error":"42P01"}
+SELECT sales.orders.id FROM sales.orders s JOIN archive.orders ON true
+=> {"error":"42P01"}
+SELECT archive.orders.id FROM sales.orders
+=> {"error":"42P01"}
+SELECT id FROM sales.orders WHERE public.orders.id = 1
+=> {"error":"42P01"}
+SELECT id FROM sales.orders ORDER BY archive.orders.id
+=> {"error":"42P01"}
+SELECT id FROM sales.orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE public.orders.id = 1)
+=> {"error":"42P01"}
+SELECT nope.nope.id FROM sales.orders
+=> {"error":"42P01"}
+WITH a AS (SELECT archive.orders.id, archive.orders.total FROM archive.orders JOIN sales.orders ON sales.orders.id = archive.orders.id WHERE sales.orders.customer = 7) SELECT a.id, sales.orders.total, a.total FROM a JOIN sales.orders ON sales.orders.id = a.id
+=> {"affected":2,"names":["id","total","total"],"rows":[["1","10","11"],["3","30","30"]],"types":[23,23,23]}
+WITH orders AS (SELECT sales.orders.id FROM sales.orders WHERE sales.orders.customer = 7) SELECT orders.id FROM orders
+=> {"affected":2,"names":["id"],"rows":[["1"],["3"]],"types":[23]}
+WITH orders AS (SELECT 5 AS id) SELECT archive.orders.total FROM archive.orders WHERE EXISTS (SELECT 1 FROM orders WHERE orders.id = archive.orders.id)
+=> {"affected":1,"names":["total"],"rows":[["55"]],"types":[23]}
+WITH orders AS (SELECT 5 AS id) SELECT archive.orders.total FROM archive.orders JOIN orders ON true
+=> {"error":"42712"}
+WITH orders AS (SELECT 5 AS id) SELECT archive.orders.total, o.id FROM archive.orders JOIN orders o ON o.id = archive.orders.id
+=> {"affected":1,"names":["total","id"],"rows":[["55","5"]],"types":[23,23]}
+WITH RECURSIVE r AS (SELECT sales.orders.id FROM sales.orders WHERE id = 1 UNION ALL SELECT archive.orders.id FROM r JOIN archive.orders ON archive.orders.id = r.id + 1) SELECT * FROM r
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["3"]],"types":[23]}
+SELECT x.id, archive.orders.total FROM (SELECT sales.orders.id FROM sales.orders WHERE sales.orders.customer = 7) x JOIN archive.orders ON archive.orders.id = x.id
+=> {"affected":2,"names":["id","total"],"rows":[["1","11"],["3","30"]],"types":[23,23]}
+SELECT * FROM (SELECT sales.orders.id, archive.orders.total FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id) x WHERE x.total > 20
+=> {"affected":3,"names":["id","total"],"rows":[["2","22"],["3","30"],["9","99"]],"types":[23,23]}
+SELECT orders.id FROM (SELECT sales.orders.id FROM sales.orders WHERE id = 4) AS orders
+=> {"affected":1,"names":["id"],"rows":[["4"]],"types":[23]}
+SELECT sales.orders.id, l.t FROM sales.orders CROSS JOIN LATERAL (SELECT archive.orders.total AS t FROM archive.orders WHERE archive.orders.id = sales.orders.id) l
+=> {"affected":4,"names":["id","t"],"rows":[["1","11"],["2","22"],["3","30"],["9","99"]],"types":[23,23]}
+SELECT 1 FROM sales.orders, (SELECT sales.orders.id FROM archive.orders) l
+=> {"error":"42P01"}
+SELECT sales.orders.id FROM sales.orders WHERE sales.orders.customer = 3 UNION SELECT archive.orders.id FROM archive.orders WHERE archive.orders.customer = 7
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["9"]],"types":[23]}
+SELECT id FROM sales.orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id AND archive.orders.customer = 7 UNION SELECT 1 FROM public.orders WHERE public.orders.id = sales.orders.id AND public.orders.customer = 4)
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["3"]],"types":[23]}
+SELECT archive.orders.customer, count(*), sum(sales.orders.total), max(archive.orders.total) FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id GROUP BY archive.orders.customer
+=> {"affected":3,"names":["customer","count","sum","max"],"rows":[["9","1","90","99"],["4","1","30","30"],["7","2","30","22"]],"types":[23,20,20,23]}
+SELECT sales.orders.customer, archive.orders.customer, count(*) FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id GROUP BY sales.orders.customer, archive.orders.customer HAVING max(archive.orders.total) > 20
+=> {"affected":3,"names":["customer","customer","count"],"rows":[["3","7","1"],["3","9","1"],["7","4","1"]],"types":[23,23,20]}
+SELECT sales.orders.customer, archive.orders.customer FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id GROUP BY sales.orders.customer
+=> {"error":"42803"}
+SELECT sales.orders.id, sales.orders.total, count(archive.orders.id) FROM sales.orders LEFT JOIN archive.orders ON archive.orders.customer = sales.orders.customer GROUP BY sales.orders.id
+=> {"affected":5,"names":["id","total","count"],"rows":[["2","20","1"],["3","30","2"],["4","40","1"],["9","90","1"],["1","10","2"]],"types":[23,23,20]}
+SELECT sales.orders.customer, archive.orders.customer, GROUPING(sales.orders.customer, archive.orders.customer), count(*) FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id GROUP BY GROUPING SETS ((sales.orders.customer), (archive.orders.customer), ())
+=> {"affected":6,"names":["customer","customer","grouping","count"],"rows":[[null,null,"3","4"],["3",null,"1","2"],["7",null,"1","2"],[null,"9","2","1"],[null,"4","2","1"],[null,"7","2","2"]],"types":[23,23,23,20]}
+SELECT sales.orders.customer, archive.orders.customer, sum(archive.orders.total) FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id GROUP BY ROLLUP (sales.orders.customer, archive.orders.customer)
+=> {"affected":7,"names":["customer","customer","sum"],"rows":[[null,null,"162"],["7","7","11"],["3","7","22"],["3","9","99"],["7","4","30"],["3",null,"121"],["7",null,"41"]],"types":[23,23,20]}
+SELECT sales.orders.id FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id ORDER BY archive.orders.customer, sales.orders.total DESC
+=> {"affected":4,"names":["id"],"rows":[["3"],["2"],["1"],["9"]],"types":[23]}
+SELECT sales.orders.id FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id ORDER BY archive.orders.total - sales.orders.total DESC, sales.orders.id LIMIT 3
+=> {"affected":3,"names":["id"],"rows":[["9"],["2"],["1"]],"types":[23]}
+SELECT archive.orders.total AS id FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id ORDER BY id DESC
+=> {"affected":4,"names":["id"],"rows":[["99"],["30"],["22"],["11"]],"types":[23]}
+SELECT DISTINCT ON (archive.orders.customer) archive.orders.customer, sales.orders.id FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id ORDER BY archive.orders.customer, sales.orders.id DESC
+=> {"affected":3,"names":["customer","id"],"rows":[["4","3"],["7","2"],["9","9"]],"types":[23,23]}
+SELECT sales.orders.id, sum(archive.orders.total) OVER (PARTITION BY archive.orders.customer ORDER BY sales.orders.id) FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id
+=> {"affected":4,"names":["id","sum"],"rows":[["3","30"],["1","11"],["2","33"],["9","99"]],"types":[23,20]}
+SELECT count(*) FILTER (WHERE archive.orders.customer = 7), string_agg(sales.orders.id::text, ',' ORDER BY archive.orders.total DESC) FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id
+=> {"affected":1,"names":["count","string_agg"],"rows":[["2","9,3,2,1"]],"types":[20,25]}
+SELECT to_jsonb(archive.orders) FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id WHERE sales.orders.id = 1
+=> {"error":"42P01"}
+SELECT id, (SELECT to_jsonb(orders) FROM archive.orders WHERE archive.orders.id = sales.orders.id) FROM sales.orders WHERE id < 3
+=> {"affected":2,"names":["id","to_jsonb"],"rows":[["1","{\"id\": 1, \"state\": \"a\", \"total\": 11, \"customer\": 7}"],["2","{\"id\": 2, \"state\": \"a\", \"total\": 22, \"customer\": 7}"]],"types":[23,3802]}
+SELECT orders::text FROM sales.orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id AND archive.orders.customer = 4)
+=> {"affected":1,"names":["orders"],"rows":[["(3,7,30,new)"]],"types":[25]}
+SELECT to_jsonb(orders) FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id
+=> {"error":"42P09"}
+SELECT ROW(archive.orders.*) FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id WHERE sales.orders.id = 1
+=> {"affected":1,"names":["row"],"rows":[["(1,7,11,a)"]],"types":[2249]}
+SELECT count(archive.orders.*) FROM sales.orders LEFT JOIN archive.orders ON sales.orders.id = archive.orders.id
+=> {"affected":1,"names":["count"],"rows":[["4"]],"types":[20]}
+SELECT CASE WHEN archive.orders.customer = 7 THEN sales.orders.total::text ELSE archive.orders.state END FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id
+=> {"affected":4,"names":["state"],"rows":[["10"],["20"],["a"],["a"]],"types":[25]}
+SELECT id FROM sales.orders WHERE sales.orders.total > ALL (SELECT archive.orders.total FROM archive.orders WHERE archive.orders.customer = 7)
+=> {"affected":3,"names":["id"],"rows":[["3"],["4"],["9"]],"types":[23]}
+SELECT sales.orders.id FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id WHERE sales.orders.total BETWEEN 15 AND 95 AND archive.orders.state LIKE 'a%' AND archive.orders.total IN (22, 30)
+=> {"affected":2,"names":["id"],"rows":[["2"],["3"]],"types":[23]}
+SELECT id FROM sales.orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id) AND sales.orders.customer = 7
+=> {"affected":2,"names":["id"],"rows":[["1"],["3"]],"types":[23]}
+SELECT archive.orders.id FROM archive.orders WHERE archive.orders.id = (SELECT max(sales.orders.id) FROM sales.orders WHERE sales.orders.customer = 7)
+=> {"affected":1,"names":["id"],"rows":[["3"]],"types":[23]}
+SELECT sales.orders.id FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id WHERE archive.orders.customer = 7 FOR UPDATE OF orders
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+SELECT SALES.ORDERS.ID FROM Sales.Orders JOIN Archive.Orders ON SALES.ORDERS.ID = archive.orders.id WHERE ARCHIVE.orders.CUSTOMER = 7
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SET search_path = archive
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT orders.id, archive.orders.total FROM orders WHERE EXISTS (SELECT 1 FROM sales.orders WHERE sales.orders.id = archive.orders.id AND sales.orders.customer = 7)
+=> {"affected":2,"names":["id","total"],"rows":[["1","11"],["3","30"]],"types":[23,23]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SET search_path = sales, archive
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT sales.orders.id, archive.orders.total FROM orders JOIN archive.orders ON archive.orders.id = sales.orders.id
+=> {"affected":4,"names":["id","total"],"rows":[["1","11"],["2","22"],["3","30"],["9","99"]],"types":[23,23]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SET search_path = sales
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT 1 FROM orders JOIN sales.orders ON true
+=> {"error":"42712"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT public.orders.id FROM orders JOIN archive.orders ON archive.orders.id = public.orders.id
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["3"]],"types":[23]}
+SELECT pg_catalog.pg_class.relname FROM pg_class WHERE pg_catalog.pg_class.relname = 'orders' AND pg_class.relnamespace = (SELECT pg_namespace.oid FROM pg_catalog.pg_namespace WHERE pg_catalog.pg_namespace.nspname = 'sales')
+=> {"affected":1,"names":["relname"],"rows":[["orders"]],"types":[19]}
+-- Views, functions and what belongs to a table
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE VIEW v AS SELECT sales.orders.id, archive.orders.total AS old, sales.orders.total FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id WHERE archive.orders.customer = 7
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT * FROM v
+=> {"affected":2,"names":["id","old","total"],"rows":[["1","11","10"],["2","22","20"]],"types":[23,23,23]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE VIEW v AS SELECT * FROM sales.orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id AND archive.orders.customer = 7)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT id FROM v
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE VIEW v AS SELECT sales.orders.id, archive.orders.total FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT pg_get_viewdef('v'::regclass) LIKE '%archive.orders orders_1%'
+=> {"affected":1,"names":["?column?"],"rows":[["t"]],"types":[16]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE VIEW v AS SELECT sales.orders.id, archive.orders.total FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE archive.orders RENAME COLUMN total TO t2
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE sales.orders RENAME COLUMN id TO nr
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT * FROM v
+=> {"affected":4,"names":["id","total"],"rows":[["1","11"],["2","22"],["3","30"],["9","99"]],"types":[23,23]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE VIEW v AS SELECT sales.orders.id, archive.orders.total FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE archive.orders RENAME TO older
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT * FROM v
+=> {"affected":4,"names":["id","total"],"rows":[["1","11"],["2","22"],["3","30"],["9","99"]],"types":[23,23]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE VIEW archive.v AS SELECT id FROM sales.orders
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT archive.v.id, archive.orders.total FROM archive.v JOIN archive.orders ON archive.orders.id = archive.v.id
+=> {"affected":4,"names":["id","total"],"rows":[["1","11"],["2","22"],["3","30"],["9","99"]],"types":[23,23]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE SCHEMA w
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE VIEW w.orders AS SELECT id, total * 2 AS total FROM sales.orders
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT w.orders.total, sales.orders.total FROM w.orders JOIN sales.orders ON sales.orders.id = w.orders.id
+=> {"affected":5,"names":["total","total"],"rows":[["20","10"],["40","20"],["60","30"],["80","40"],["180","90"]],"types":[23,23]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE VIEW v AS SELECT public.orders.id FROM sales.orders JOIN archive.orders ON true
+=> {"error":"42P01"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE both_orders AS SELECT sales.orders.id, archive.orders.total FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id
+=> {"affected":4,"names":[],"rows":[],"types":[]}
+SELECT * FROM both_orders
+=> {"affected":4,"names":["id","total"],"rows":[["1","11"],["2","22"],["3","30"],["9","99"]],"types":[23,23]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE sales.c (id int, CHECK (sales.c.id > 0))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO sales.c VALUES (1)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+INSERT INTO sales.c VALUES (0)
+=> {"error":"23514"}
+SELECT * FROM everything
+=> {"error":"25P02"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE sales.c (id int, CHECK (archive.c.id > 0))
+=> {"error":"42P01"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE sales.orders ADD CHECK (sales.orders.id < 10)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO sales.orders VALUES (11, 1, 1, '')
+=> {"error":"23514"}
+SELECT * FROM everything
+=> {"error":"25P02"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE UNIQUE INDEX i ON sales.orders ((sales.orders.total + 1)) WHERE sales.orders.id > 0
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO sales.orders VALUES (11, 1, 10, '')
+=> {"error":"23505"}
+SELECT * FROM everything
+=> {"error":"25P02"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION f(n int) RETURNS bigint LANGUAGE sql AS 'SELECT sum(archive.orders.total) FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id WHERE sales.orders.customer = n'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT f(7)
+=> {"affected":1,"names":["f"],"rows":[["41"]],"types":[20]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION f(n int) RETURNS int LANGUAGE plpgsql AS 'DECLARE r int; BEGIN DELETE FROM sales.orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id AND archive.orders.customer = n); SELECT max(archive.orders.total) INTO r FROM archive.orders JOIN sales.orders ON sales.orders.id = archive.orders.id; RETURN r; END'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT f(7)
+=> {"affected":1,"names":["f"],"rows":[["99"]],"types":[23]}
+SELECT count(*) FROM sales.orders
+=> {"affected":1,"names":["count"],"rows":[["3"]],"types":[20]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["3 7 30 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION f(n int) RETURNS int LANGUAGE plpgsql AS 'BEGIN IF EXISTS (SELECT 1 FROM sales.orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id AND archive.orders.customer = n)) THEN RETURN (SELECT max(sales.orders.total) FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id AND archive.orders.customer = n); END IF; RETURN 0; END'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT f(7), f(8)
+=> {"affected":1,"names":["f","f"],"rows":[["20","0"]],"types":[23,23]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SET search_path = sales
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN (SELECT count(*) FROM orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id AND archive.orders.customer = 7)); END'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT f()
+=> {"affected":1,"names":["f"],"rows":[["2"]],"types":[23]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION t() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN DELETE FROM archive.orders WHERE archive.orders.id = OLD.id AND EXISTS (SELECT 1 FROM sales.orders WHERE sales.orders.customer = archive.orders.customer); RETURN OLD; END'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TRIGGER t BEFORE DELETE ON sales.orders FOR EACH ROW EXECUTE FUNCTION t()
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM sales.orders WHERE id < 4
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["4 4 40 new, 9 3 90 new","5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+-- Refused, as it is not certain which table is meant
+SELECT count(*) FROM orders, archive.keys, sales.keys k, archive.keys WHERE k.id = 1
+=> {"error":"42712"}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+UPDATE sales.orders SET total = 1 FROM (SELECT * FROM archive.orders) orders WHERE sales.orders.id = 1
+=> {"error":"42712"}
+SELECT * FROM everything
+=> {"error":"25P02"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT count(*), max(orders.total) FROM archive.keys JOIN orders ON orders.id < 20 JOIN sales.orders ON sales.orders.id = archive.keys.id WHERE orders.id = 2
+=> {"error":"42P09"}
+SELECT sales.orders.id FROM orders JOIN sales.orders ON sales.orders.id = 2 ORDER BY orders.total DESC
+=> {"error":"42P09"}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE VIEW twice AS SELECT public.orders.id, orders.id AS mine FROM public.orders JOIN sales.orders ON sales.orders.id = public.orders.id
+=> {"error":"42P09"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT sales.orders.total, archive.orders.total FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id
+=> {"affected":4,"names":["total","total"],"rows":[["10","11"],["20","22"],["30","30"],["90","99"]],"types":[23,23]}
+SELECT count(*) FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id WHERE archive.orders.customer = 7
+=> {"affected":1,"names":["count"],"rows":[["2"]],"types":[20]}
+SELECT count(*) FROM sales.orders, archive.orders WHERE sales.orders.id = archive.orders.id AND archive.orders.total = 22
+=> {"affected":1,"names":["count"],"rows":[["1"]],"types":[20]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM sales.orders USING archive.orders WHERE sales.orders.id = archive.orders.id AND archive.orders.customer = 4
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 10 new, 2 3 20 new, 4 4 40 new, 9 3 90 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+UPDATE sales.orders SET total = archive.orders.total FROM archive.orders WHERE sales.orders.id = archive.orders.id
+=> {"affected":4,"names":[],"rows":[],"types":[]}
+SELECT * FROM everything
+=> {"affected":1,"names":["sales","archive","public"],"rows":[["1 7 11 new, 2 3 22 new, 3 7 30 new, 4 4 40 new, 9 3 99 new","1 7 11 a, 2 7 22 a, 3 4 30 a, 5 3 55 a, 9 9 99 a","1 7 100 p, 2 7 200 p, 3 4 300 p"]],"types":[25,25,25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT s.total, a.total FROM sales.orders s JOIN archive.orders a ON s.id = a.id
+=> {"affected":4,"names":["total","total"],"rows":[["10","11"],["20","22"],["30","30"],["90","99"]],"types":[23,23]}
+SELECT orders.id, archive.orders.total FROM orders JOIN archive.orders ON orders.id = archive.orders.id
+=> {"error":"42P09"}
+-- One table, whose names have a schema
+CREATE TYPE place AS (city text, zip int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE users (id int PRIMARY KEY, name text, age int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO users VALUES (1, 'ann', 30), (2, 'bo', 20), (3, 'cy', 30)
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+CREATE TABLE homes (id int PRIMARY KEY, home place)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO homes VALUES (1, ('Oslo', 1)), (2, ('Rome', 2))
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+CREATE TABLE "My Users" ("Id" int PRIMARY KEY, "public" int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO "My Users" VALUES (1, 10)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+CREATE SCHEMA users
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE users.users (id int PRIMARY KEY, users int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO users.users VALUES (1, 100), (7, 700)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT public.users.id FROM public.users
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["3"]],"types":[23]}
+SELECT public.users.id, public.users.name FROM users ORDER BY public.users.name DESC
+=> {"affected":3,"names":["id","name"],"rows":[["3","cy"],["2","bo"],["1","ann"]],"types":[23,25]}
+SELECT PUBLIC.USERS.ID FROM Public.Users WHERE Public.Users.Age = 30
+=> {"affected":2,"names":["id"],"rows":[["1"],["3"]],"types":[23]}
+SELECT "public"."users"."id" FROM "public"."users"
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["3"]],"types":[23]}
+SELECT "public"."My Users"."Id", "public"."My Users"."public" FROM "My Users"
+=> {"affected":1,"names":["Id","public"],"rows":[["1","10"]],"types":[23,23]}
+SELECT "My Users".* FROM "public"."My Users" WHERE "public"."My Users"."Id" = 1
+=> {"affected":1,"names":["Id","public"],"rows":[["1","10"]],"types":[23,23]}
+SELECT public.users.* FROM users WHERE public.users.id = 1
+=> {"affected":1,"names":["id","name","age"],"rows":[["1","ann","30"]],"types":[23,25,23]}
+SELECT public.users.*, public.users.id AS again FROM public.users ORDER BY public.users.id LIMIT 2
+=> {"affected":2,"names":["id","name","age","again"],"rows":[["1","ann","30","1"],["2","bo","20","2"]],"types":[23,25,23,23]}
+SELECT public.users.id AS n FROM users ORDER BY n DESC
+=> {"affected":3,"names":["n"],"rows":[["3"],["2"],["1"]],"types":[23]}
+SELECT public.users.age, count(*), max(public.users.name) FROM users GROUP BY public.users.age ORDER BY public.users.age
+=> {"affected":2,"names":["age","count","max"],"rows":[["20","1","bo"],["30","2","cy"]],"types":[23,20,25]}
+SELECT public.users.age + 1 FROM users GROUP BY public.users.age + 1 HAVING count(public.users.id) > 1
+=> {"affected":1,"names":["?column?"],"rows":[["31"]],"types":[23]}
+SELECT public.users.age FROM users GROUP BY users.age
+=> {"affected":2,"names":["age"],"rows":[["30"],["20"]],"types":[23]}
+SELECT users.age FROM users GROUP BY public.users.age
+=> {"affected":2,"names":["age"],"rows":[["30"],["20"]],"types":[23]}
+SELECT age FROM users GROUP BY public.users.age ORDER BY users.age
+=> {"affected":2,"names":["age"],"rows":[["20"],["30"]],"types":[23]}
+SELECT public.users.age, count(*) FROM users GROUP BY ROLLUP (public.users.age)
+=> {"affected":3,"names":["age","count"],"rows":[[null,"3"],["30","2"],["20","1"]],"types":[23,20]}
+SELECT DISTINCT public.users.age FROM users
+=> {"affected":2,"names":["age"],"rows":[["30"],["20"]],"types":[23]}
+SELECT DISTINCT ON (public.users.age) public.users.name FROM users ORDER BY public.users.age, public.users.name
+=> {"affected":2,"names":["name"],"rows":[["bo"],["ann"]],"types":[25]}
+SELECT max(public.users.age), upper(public.users.name) FROM users WHERE public.users.id = 1 GROUP BY 2
+=> {"affected":1,"names":["max","upper"],"rows":[["30","ANN"]],"types":[23,25]}
+SELECT row_number() OVER (ORDER BY public.users.id DESC), public.users.id FROM users
+=> {"affected":3,"names":["row_number","id"],"rows":[["1","3"],["2","2"],["3","1"]],"types":[20,23]}
+SELECT public.users.id FROM users WHERE public.users.name LIKE 'a%' OR public.users.id IN (2, 5)
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+SELECT public.users.id, u.id FROM users JOIN users u ON u.id = public.users.id + 1
+=> {"affected":2,"names":["id","id"],"rows":[["1","2"],["2","3"]],"types":[23,23]}
+SELECT public.users.id, "My Users"."public" FROM users LEFT JOIN "My Users" ON "My Users"."Id" = public.users.id
+=> {"affected":3,"names":["id","public"],"rows":[["1","10"],["2",null],["3",null]],"types":[23,23]}
+SELECT public.users.id FROM users WHERE EXISTS (SELECT 1 FROM "My Users" WHERE "Id" = public.users.id)
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+SELECT public.users.id::text, public.users.id::bigint FROM users WHERE public.users.id = 2
+=> {"affected":1,"names":["id","id"],"rows":[["2","2"]],"types":[25,20]}
+SELECT to_jsonb(public.users.*) FROM users WHERE public.users.id = 2
+=> {"affected":1,"names":["to_jsonb"],"rows":[["{\"id\": 2, \"age\": 20, \"name\": \"bo\"}"]],"types":[3802]}
+SELECT to_jsonb(users.*) FROM public.users WHERE public.users.id = 2
+=> {"affected":1,"names":["to_jsonb"],"rows":[["{\"id\": 2, \"age\": 20, \"name\": \"bo\"}"]],"types":[3802]}
+SELECT (public.homes.home).city FROM homes WHERE public.homes.id = 1
+=> {"affected":1,"names":["city"],"rows":[["Oslo"]],"types":[25]}
+SELECT (homes.home).city, (home).zip FROM homes WHERE (public.homes.home).zip = 2
+=> {"affected":1,"names":["city","zip"],"rows":[["Rome","2"]],"types":[25,23]}
+SELECT (public.homes.home).* FROM homes WHERE id = 1
+=> {"affected":1,"names":["city","zip"],"rows":[["Oslo","1"]],"types":[25,23]}
+SELECT public.homes.home.city FROM homes
+=> {"error":"0A000"}
+SELECT homes.home.city FROM homes
+=> {"error":"42P01"}
+SELECT public.users.id FROM users FOR UPDATE OF users
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["3"]],"types":[23]}
+SELECT count(public.users) FROM users
+=> {"error":"42P01"}
+SELECT public.users FROM users
+=> {"error":"42P01"}
+SELECT public.users.id FROM users AS u
+=> {"error":"42P01"}
+SELECT users.users.id, users.users.users FROM users.users
+=> {"affected":2,"names":["id","users"],"rows":[["1","100"],["7","700"]],"types":[23,23]}
+SELECT users.id, users.users FROM users.users
+=> {"affected":2,"names":["id","users"],"rows":[["1","100"],["7","700"]],"types":[23,23]}
+SELECT users.users.* FROM users.users
+=> {"affected":2,"names":["id","users"],"rows":[["1","100"],["7","700"]],"types":[23,23]}
+SELECT users.users.id, public.users.name FROM users.users JOIN public.users ON public.users.id = users.users.id
+=> {"affected":1,"names":["id","name"],"rows":[["1","ann"]],"types":[23,25]}
+SELECT users.id FROM users.users WHERE users.users.users = 700
+=> {"affected":1,"names":["id"],"rows":[["7"]],"types":[23]}
+WITH users AS (SELECT 5 AS id) SELECT users.id FROM users
+=> {"affected":1,"names":["id"],"rows":[["5"]],"types":[23]}
+WITH users AS (SELECT 5 AS id) SELECT public.users.id FROM users
+=> {"error":"42P01"}
+WITH users AS (SELECT 5 AS id) SELECT public.users.id FROM public.users
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["3"]],"types":[23]}
+WITH u AS (SELECT public.users.id FROM users) SELECT * FROM u
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["3"]],"types":[23]}
+SELECT id FROM "My Users" AS users (id, x)
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+SELECT x.id FROM (SELECT public.users.id FROM users) x
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["3"]],"types":[23]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SET search_path = users, public
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT users.users.id FROM users
+=> {"affected":2,"names":["id"],"rows":[["1"],["7"]],"types":[23]}
+SELECT public.users.id FROM users
+=> {"error":"42P01"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO users VALUES (4, 'di', 40) RETURNING public.users.id, public.users.name
+=> {"affected":1,"names":["id","name"],"rows":[["4","di"]],"types":[23,25]}
+INSERT INTO public.users VALUES (5, 'ed', 50) RETURNING public.users.*
+=> {"affected":1,"names":["id","name","age"],"rows":[["5","ed","50"]],"types":[23,25,23]}
+INSERT INTO users VALUES (1, 'al', 1) ON CONFLICT (id) DO UPDATE SET name = public.users.name || excluded.name, age = public.users.age + excluded.age WHERE public.users.age > 5 RETURNING public.users.name, age
+=> {"affected":1,"names":["name","age"],"rows":[["annal","31"]],"types":[25,23]}
+UPDATE users SET age = public.users.age * 2 WHERE public.users.id = 1 RETURNING public.users.age
+=> {"affected":1,"names":["age"],"rows":[["62"]],"types":[23]}
+UPDATE users SET age = (SELECT max(public.users.age) FROM users) WHERE public.users.id = 1 RETURNING age
+=> {"affected":1,"names":["age"],"rows":[["62"]],"types":[23]}
+UPDATE public.users SET age = public.users.age + m."public" FROM "My Users" m WHERE m."Id" = public.users.id RETURNING public.users.id, m.*
+=> {"affected":1,"names":["id","Id","public"],"rows":[["1","1","10"]],"types":[23,23,23]}
+DELETE FROM users WHERE public.users.id = 2 RETURNING public.users.id
+=> {"affected":1,"names":["id"],"rows":[["2"]],"types":[23]}
+DELETE FROM public.users USING "My Users" WHERE "My Users"."Id" = public.users.id RETURNING public.users.name
+=> {"affected":1,"names":["name"],"rows":[["annal"]],"types":[25]}
+MERGE INTO users USING "My Users" m ON public.users.id = m."Id" + 2 WHEN MATCHED THEN UPDATE SET age = public.users.age + 1 RETURNING public.users.age
+=> {"affected":1,"names":["age"],"rows":[["31"]],"types":[23]}
+SELECT id, name, age FROM users ORDER BY id
+=> {"affected":3,"names":["id","name","age"],"rows":[["3","cy","31"],["4","di","40"],["5","ed","50"]],"types":[23,25,23]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+-- Names with a schema in what is stored
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE kept (id int DEFAULT 3, n int, twice int GENERATED ALWAYS AS (public.kept.n * 2) STORED, CHECK (public.kept.n > 0), CONSTRAINT small CHECK (public.kept.id < 100))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE UNIQUE INDEX kept_i ON kept ((public.kept.n + 1)) WHERE public.kept.id > 5
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX kept_j ON public.kept (lower((kept.n)::text))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE kept ADD COLUMN m int CHECK (public.kept.m <> 13)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE kept ALTER COLUMN m TYPE bigint USING public.kept.m + 1
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO kept (n, m) VALUES (1, 1), (2, 2) RETURNING public.kept.*
+=> {"affected":2,"names":["id","n","twice","m"],"rows":[["3","1","2","1"],["3","2","4","2"]],"types":[23,23,23,20]}
+INSERT INTO kept (id, n) VALUES (6, 1), (7, 2)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+SELECT public.kept.id FROM kept WHERE public.kept.n + 1 = 2 AND public.kept.id > 5
+=> {"affected":1,"names":["id"],"rows":[["6"]],"types":[23]}
+SAVEPOINT a
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO kept (n) VALUES (0)
+=> {"error":"23514"}
+ROLLBACK TO a
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO kept (id, n) VALUES (100, 3)
+=> {"error":"23514"}
+ROLLBACK TO a
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO kept (id, n) VALUES (8, 2)
+=> {"error":"23505"}
+ROLLBACK TO a
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO kept (n, m) VALUES (5, 13)
+=> {"error":"23514"}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE VIEW v AS SELECT public.users.id, public.users.name FROM users WHERE public.users.age = 30
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE VIEW stars AS SELECT public.users.* FROM public.users
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT * FROM v ORDER BY id
+=> {"affected":2,"names":["id","name"],"rows":[["1","ann"],["3","cy"]],"types":[23,25]}
+SELECT public.v.id FROM v ORDER BY public.v.id
+=> {"affected":2,"names":["id"],"rows":[["1"],["3"]],"types":[23]}
+SELECT public.stars.id, public.stars.name FROM stars WHERE public.stars.id = 1
+=> {"affected":1,"names":["id","name"],"rows":[["1","ann"]],"types":[23,25]}
+ALTER TABLE users RENAME COLUMN name TO label
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ALTER TABLE users RENAME TO people
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT * FROM v ORDER BY id
+=> {"affected":2,"names":["id","name"],"rows":[["1","ann"],["3","cy"]],"types":[23,25]}
+SELECT public.people.label FROM people WHERE public.people.id = 1
+=> {"affected":1,"names":["label"],"rows":[["ann"]],"types":[25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE FUNCTION f(n int) RETURNS SETOF int LANGUAGE sql AS 'SELECT public.users.id FROM users WHERE public.users.age = n ORDER BY public.users.id'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT * FROM f(30)
+=> {"affected":2,"names":["f"],"rows":[["1"],["3"]],"types":[23]}
+CREATE FUNCTION g(n int) RETURNS text LANGUAGE plpgsql AS 'DECLARE r record; s text := ''''; BEGIN FOR r IN SELECT public.users.id, public.users.name FROM users WHERE public.users.age = n ORDER BY public.users.id LOOP s := s || r.name; END LOOP; UPDATE users SET age = public.users.age + 1 WHERE public.users.id = n; IF (SELECT public.users.id FROM users WHERE public.users.id = 1) = 1 THEN s := s || ''!''; END IF; RETURN s; END'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT g(30)
+=> {"affected":1,"names":["g"],"rows":[["anncy!"]],"types":[25]}
+CREATE FUNCTION h() RETURNS int LANGUAGE plpgsql AS '<<public>> DECLARE users record; BEGIN SELECT 9 AS id INTO users; RETURN public.users.id; END'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT h()
+=> {"affected":1,"names":["h"],"rows":[["9"]],"types":[23]}
+CREATE FUNCTION old_name() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.name := NEW.name || (SELECT count(public.users.id) FROM users); RETURN NEW; END'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TRIGGER t BEFORE INSERT ON users FOR EACH ROW WHEN (NEW.id > 5) EXECUTE FUNCTION old_name()
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO users VALUES (8, 'x', 1) RETURNING public.users.name
+=> {"affected":1,"names":["name"],"rows":[["x3"]],"types":[25]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+-- The catalog
+SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class WHERE pg_catalog.pg_class.relname = 'users' AND pg_catalog.pg_class.relkind = 'r'
+=> {"affected":2,"names":["relname"],"rows":[["users"],["users"]],"types":[19]}
+SELECT pg_catalog.pg_class.relname FROM pg_class WHERE pg_catalog.pg_class.relname = 'My Users'
+=> {"affected":1,"names":["relname"],"rows":[["My Users"]],"types":[19]}
+SELECT pg_catalog.pg_type.typname FROM pg_catalog.pg_type JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_type.typnamespace WHERE pg_catalog.pg_type.typname = 'place' AND pg_catalog.pg_type_is_visible(pg_catalog.pg_type.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog' ORDER BY pg_catalog.pg_type.oid
+=> {"affected":1,"names":["typname"],"rows":[["place"]],"types":[19]}
+SELECT pg_catalog.pg_attribute.attname, pg_catalog.format_type(pg_catalog.pg_attribute.atttypid, pg_catalog.pg_attribute.atttypmod) AS t, (SELECT pg_catalog.pg_get_expr(pg_catalog.pg_attrdef.adbin, pg_catalog.pg_attrdef.adrelid) FROM pg_catalog.pg_attrdef WHERE pg_catalog.pg_attrdef.adrelid = pg_catalog.pg_attribute.attrelid AND pg_catalog.pg_attrdef.adnum = pg_catalog.pg_attribute.attnum) AS d FROM pg_catalog.pg_class LEFT OUTER JOIN pg_catalog.pg_attribute ON pg_catalog.pg_class.oid = pg_catalog.pg_attribute.attrelid AND pg_catalog.pg_attribute.attnum > 0 JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace WHERE pg_catalog.pg_class.relname IN ('users') AND pg_catalog.pg_namespace.nspname = 'public' ORDER BY pg_catalog.pg_class.relname, pg_catalog.pg_attribute.attnum
+=> {"affected":3,"names":["attname","t","d"],"rows":[["id","integer",null],["name","text",null],["age","integer",null]],"types":[19,25,25]}
+SELECT information_schema.tables.table_name FROM information_schema.tables WHERE information_schema.tables.table_name = 'My Users'
+=> {"affected":1,"names":["table_name"],"rows":[["My Users"]],"types":[19]}
+SELECT information_schema.columns.column_name FROM information_schema.columns WHERE information_schema.columns.table_schema = 'users' ORDER BY information_schema.columns.ordinal_position
+=> {"affected":2,"names":["column_name"],"rows":[["id"],["users"]],"types":[19]}
+SELECT pg_class.relname FROM information_schema.tables JOIN pg_class ON pg_class.relname = information_schema.tables.table_name WHERE information_schema.tables.table_schema = 'users'
+=> {"affected":2,"names":["relname"],"rows":[["users"],["users"]],"types":[19]}
+-- What only looks like it: names before they are settled, whole rows and tables that hide others
+CREATE SCHEMA s1
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE SCHEMA s2
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE s1.mix (id int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO s1.mix VALUES (1), (2), (3)
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+CREATE VIEW s2.mix AS SELECT 2 AS id
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE public.pg_jobs (id int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO public.pg_jobs VALUES (4)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+CREATE TABLE s1.t (a int, b int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE s2.t (a int, c int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO s1.t VALUES (1, 2), (NULL, NULL)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+INSERT INTO s2.t VALUES (1, 3), (5, 6)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+CREATE VIEW s1.v AS SELECT 1 AS a
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE VIEW s2.v AS SELECT 2 AS a
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE s1.u (id int, n int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO s1.u VALUES (1, 2), (2, 1)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+CREATE TABLE s2.u (id int, x int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO s2.u VALUES (1, 2), (2, 1), (3, 9)
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+CREATE TABLE s1.unnest (a int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO s1.unnest VALUES (1)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+CREATE TABLE s2.unnest (a int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO s2.unnest VALUES (1)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+CREATE TABLE s1.p (id int, a bool)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE UNIQUE INDEX p_i ON s1.p (id) WHERE a
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE s2.p (id int, a bool)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO s1.p VALUES (1, true)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+INSERT INTO s2.p VALUES (1, true), (2, true)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+CREATE TABLE s1.w (id int PRIMARY KEY, s_col int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO s1.w VALUES (1, 10)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+CREATE TABLE s2.w (id int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO s2.w VALUES (1)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SET search_path = s1, s2
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT s2.mix.id, (SELECT count(*) FROM mix WHERE s2.mix.id = mix.id) FROM s2.mix
+=> {"affected":1,"names":["id","count"],"rows":[["2","1"]],"types":[23,20]}
+SELECT s1.mix.id FROM mix ORDER BY s1.mix.id
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["3"]],"types":[23]}
+SELECT s1.mix.id, m.id FROM mix JOIN s2.mix m ON m.id = s1.mix.id
+=> {"affected":1,"names":["id","id"],"rows":[["2","2"]],"types":[23,23]}
+DELETE FROM s1.mix WHERE EXISTS (SELECT 1 FROM s2.mix WHERE s2.mix.id = s1.mix.id) RETURNING s1.mix.id
+=> {"affected":1,"names":["id"],"rows":[["2"]],"types":[23]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SET search_path = s2, s1
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT s2.mix.id, (SELECT count(*) FROM s1.mix WHERE s2.mix.id >= s1.mix.id) FROM mix
+=> {"affected":1,"names":["id","count"],"rows":[["2","2"]],"types":[23,20]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT public.pg_jobs.id FROM pg_jobs
+=> {"affected":1,"names":["id"],"rows":[["4"]],"types":[23]}
+SELECT s1.u.id, x FROM s1.u, generate_series(1, s1.u.n) AS x ORDER BY 1, 2
+=> {"affected":3,"names":["id","x"],"rows":[["1","1"],["1","2"],["2","1"]],"types":[23,23]}
+SELECT s1.u.id, x FROM s1.u, unnest(ARRAY[s1.u.n, 7]) AS x ORDER BY 1, 2
+=> {"affected":4,"names":["id","x"],"rows":[["1","2"],["1","7"],["2","1"],["2","7"]],"types":[23,23]}
+SELECT s1.u.id, s2.u.id, x FROM s1.u JOIN s2.u ON s2.u.id = s1.u.id, generate_series(1, s2.u.x) AS x ORDER BY 1, 2, 3
+=> {"error":"42702"}
+SELECT s1.u.id FROM s1.u GROUP BY s1.u.id HAVING EXISTS (SELECT 1 FROM s2.t WHERE s2.t.a = count(s1.u.id))
+=> {"affected":2,"names":["id"],"rows":[["2"],["1"]],"types":[23]}
+SELECT s1.t.a FROM s1.t GROUP BY s1.t.a HAVING EXISTS (SELECT 1 FROM s2.t WHERE s2.t.a = count(s1.t.a))
+=> {"affected":1,"names":["a"],"rows":[["1"]],"types":[23]}
+SELECT s1.u.id, (SELECT count(*) FROM s1.u, s2.t JOIN s2.u ON s1.u.id = s2.u.id) FROM s1.u ORDER BY 1
+=> {"affected":2,"names":["id","count"],"rows":[["1","4"],["2","4"]],"types":[23,20]}
+SELECT s1.t.a, (SELECT count(*) FROM s1.u, s2.t JOIN s2.u ON s1.t.a = s2.u.id) FROM s1.t ORDER BY 1
+=> {"affected":2,"names":["a","count"],"rows":[["1","4"],[null,"0"]],"types":[23,20]}
+SELECT count(*) FROM s1.u, s2.t JOIN s2.u ON s1.u.id = s2.u.id
+=> {"error":"42P01"}
+SELECT (SELECT sum(s1.u.n) FROM s2.t WHERE s2.t.a = 1) FROM s1.u
+=> {"affected":1,"names":["sum"],"rows":[["3"]],"types":[20]}
+SELECT (SELECT sum(s1.t.b) FROM s2.t WHERE s2.t.a = 1) FROM s1.t
+=> {"affected":1,"names":["sum"],"rows":[["2"]],"types":[20]}
+SELECT ROW(t)::text FROM s1.t WHERE EXISTS (SELECT 1 FROM s2.t)
+=> {"affected":2,"names":["row"],"rows":[["(\"(1,2)\")"],["(\"(,)\")"]],"types":[25]}
+SELECT ROW(t)::text FROM s1.t WHERE EXISTS (SELECT 1 FROM s2.t WHERE s2.t.a = s1.t.a)
+=> {"affected":1,"names":["row"],"rows":[["(\"(1,2)\")"]],"types":[25]}
+SELECT to_jsonb(t), t::text, t IS NULL FROM s1.t WHERE EXISTS (SELECT 1 FROM s2.t WHERE s2.t.a = s1.t.a)
+=> {"affected":1,"names":["to_jsonb","t","?column?"],"rows":[["{\"a\": 1, \"b\": 2}","(1,2)","f"]],"types":[3802,25,16]}
+SELECT count(t) FROM s1.t WHERE EXISTS (SELECT 1 FROM s2.t WHERE s2.t.a = s1.t.a)
+=> {"affected":1,"names":["count"],"rows":[["1"]],"types":[20]}
+CREATE TABLE s1.ctid (a int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE s2.ctid (a int)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO s1.ctid VALUES (1)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+INSERT INTO s2.ctid VALUES (1)
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT ctid::text LIKE '(0,%' FROM s1.ctid WHERE EXISTS (SELECT 1 FROM s2.ctid WHERE s2.ctid.a = s1.ctid.a)
+=> {"affected":1,"names":["?column?"],"rows":[["t"]],"types":[16]}
+WITH x AS (SELECT 1 AS a) SELECT t::text FROM x, s1.t WHERE EXISTS (SELECT 1 FROM s2.t WHERE s2.t.a = s1.t.a)
+=> {"affected":1,"names":["t"],"rows":[["(1,2)"]],"types":[25]}
+WITH x AS (SELECT * FROM s2.w) SELECT t::text FROM x, s1.t WHERE EXISTS (SELECT 1 FROM s2.t WHERE s2.t.a = s1.t.a)
+=> {"affected":1,"names":["t"],"rows":[["(1,2)"]],"types":[25]}
+WITH x AS (SELECT 1 AS t) SELECT t FROM x, s1.t WHERE EXISTS (SELECT 1 FROM s2.t WHERE s2.t.a = s1.t.a)
+=> {"affected":1,"names":["t"],"rows":[["1"]],"types":[23]}
+SELECT t::text FROM (SELECT * FROM s1.w) x, s1.t WHERE EXISTS (SELECT 1 FROM s2.t WHERE s2.t.a = s1.t.a)
+=> {"affected":1,"names":["t"],"rows":[["(1,2)"]],"types":[25]}
+SELECT t::text FROM s1.t, generate_series(1, 2) g WHERE EXISTS (SELECT 1 FROM s2.t WHERE s2.t.a = s1.t.a)
+=> {"affected":2,"names":["t"],"rows":[["(1,2)"],["(1,2)"]],"types":[25]}
+SELECT v::text FROM s1.v WHERE EXISTS (SELECT 1 FROM s2.v)
+=> {"affected":1,"names":["v"],"rows":[["(1)"]],"types":[25]}
+SELECT v::text FROM s1.v WHERE EXISTS (SELECT 1 FROM s2.v WHERE s2.v.a > s1.v.a)
+=> {"affected":1,"names":["v"],"rows":[["(1)"]],"types":[25]}
+SELECT (SELECT unnest FROM unnest(ARRAY[99])) FROM s1.unnest WHERE EXISTS (SELECT 1 FROM s2.unnest)
+=> {"affected":1,"names":["unnest"],"rows":[["99"]],"types":[23]}
+SELECT (SELECT unnest FROM unnest(ARRAY[99])) FROM s1.unnest WHERE EXISTS (SELECT 1 FROM s2.unnest WHERE s2.unnest.a = s1.unnest.a)
+=> {"affected":1,"names":["unnest"],"rows":[["99"]],"types":[23]}
+SELECT to_jsonb(s1.t.*) FROM s1.t LEFT JOIN s2.t ON s1.t.a = s2.t.a ORDER BY s1.t.a
+=> {"affected":2,"names":["to_jsonb"],"rows":[["{\"a\": 1, \"b\": 2}"],["{\"a\": null, \"b\": null}"]],"types":[3802]}
+SELECT to_jsonb(s2.t.*) FROM s1.t LEFT JOIN s2.t ON s1.t.a = s2.t.a ORDER BY s1.t.a
+=> {"affected":2,"names":["to_jsonb"],"rows":[["{\"a\": 1, \"c\": 3}"],[null]],"types":[3802]}
+SELECT to_jsonb(s1.t.*), to_jsonb(s2.t.*) FROM s1.t FULL JOIN s2.t ON s1.t.a = s2.t.a WHERE coalesce(s1.t.a, s2.t.a) > 0 ORDER BY s1.t.a, s2.t.a
+=> {"affected":2,"names":["to_jsonb","to_jsonb"],"rows":[["{\"a\": 1, \"b\": 2}","{\"a\": 1, \"c\": 3}"],[null,"{\"a\": 5, \"c\": 6}"]],"types":[3802,3802]}
+SELECT to_jsonb(s2.u.*) FROM s1.u LEFT JOIN s2.u ON s2.u.id = 9
+=> {"affected":2,"names":["to_jsonb"],"rows":[[null],[null]],"types":[3802]}
+SELECT (SELECT to_jsonb(s1.t.*) FROM s2.t LIMIT 1) FROM s2.w LEFT JOIN s1.t ON s1.t.a = 77
+=> {"affected":1,"names":["to_jsonb"],"rows":[[null]],"types":[3802]}
+SELECT 1 FROM s1.w WHERE EXISTS (SELECT 1 FROM s2.u AS w WHERE w.s_col = 10)
+=> {"error":"42703"}
+SELECT 1 FROM s1.w WHERE EXISTS (SELECT 1 FROM s2.w WHERE w.s_col = 10)
+=> {"error":"42703"}
+SELECT 1 FROM s1.w o WHERE EXISTS (SELECT 1 FROM s2.w o WHERE o.s_col = 10)
+=> {"error":"42703"}
+WITH w AS (SELECT 1 AS k) SELECT 1 FROM s1.w WHERE EXISTS (SELECT 1 FROM w WHERE w.s_col = 10)
+=> {"error":"42703"}
+SELECT 1 FROM s1.w WHERE EXISTS (SELECT 1 FROM s2.w WHERE s_col = 10)
+=> {"affected":1,"names":["?column?"],"rows":[["1"]],"types":[23]}
+SELECT 1 FROM s1.w WHERE (SELECT count(*) FROM s2.w x JOIN s2.w ON w.s_col = 10) > 0
+=> {"error":"42703"}
+SELECT 1 FROM s1.w JOIN LATERAL (SELECT w.s_col FROM s2.w) x ON true
+=> {"error":"42703"}
+DELETE FROM s1.w WHERE EXISTS (SELECT 1 FROM s2.w WHERE w.s_col = 10)
+=> {"error":"42703"}
+UPDATE s1.w SET s_col = 5 WHERE id IN (SELECT w.s_col FROM s2.w)
+=> {"error":"42703"}
+INSERT INTO s1.w (id, s_col) VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET s_col = 99 WHERE EXISTS (SELECT 1 FROM s2.w WHERE w.s_col = 10)
+=> {"error":"42703"}
+INSERT INTO s1.w (id, s_col) VALUES (1, 11) ON CONFLICT (id) DO UPDATE SET s_col = 99 WHERE EXISTS (SELECT 1 FROM s2.w WHERE s2.w.id = s1.w.id AND s1.w.s_col = 10) RETURNING s1.w.s_col
+=> {"affected":1,"names":["s_col"],"rows":[["99"]],"types":[23]}
+INSERT INTO s1.p (id, a) SELECT id, a FROM s2.p ON CONFLICT (id) WHERE s1.p.a DO NOTHING RETURNING id
+=> {"affected":1,"names":["id"],"rows":[["2"]],"types":[23]}
+INSERT INTO s1.p (id, a) SELECT s2.p.id, s2.p.a FROM s2.p ON CONFLICT (id) WHERE s1.p.a DO UPDATE SET a = s1.p.a RETURNING s1.p.id
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+INSERT INTO s1.p (id, a) SELECT s2.p.id, s2.p.a FROM s2.p ON CONFLICT (id) WHERE s2.p.a DO NOTHING
+=> {"error":"42P01"}
+SELECT s1.u.id FROM s1.u JOIN s2.u ON s2.u.id = s1.u.id FOR UPDATE OF u
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+CREATE FUNCTION rec() RETURNS int LANGUAGE plpgsql AS 'DECLARE t record; r int; BEGIN SELECT 99 AS x INTO t; SELECT t.x INTO r FROM s1.t WHERE EXISTS (SELECT 1 FROM s2.t WHERE s2.t.a = s1.t.a); RETURN r; END'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT rec()
+=> {"affected":1,"names":["rec"],"rows":[["99"]],"types":[23]}
+INSERT INTO s1.p AS x (id, a) VALUES (1, true) ON CONFLICT (id) WHERE x.a DO UPDATE SET id = 9 RETURNING x.id
+=> {"affected":1,"names":["id"],"rows":[["9"]],"types":[23]}
+SELECT s1.t.a FROM s1.t LEFT JOIN s2.t ON s1.t.a = s2.t.a WHERE s2.t.* IS NULL
+=> {"affected":1,"names":["a"],"rows":[[null]],"types":[23]}
+CREATE FUNCTION arg(t s2.t) RETURNS int LANGUAGE sql AS 'SELECT count(*)::int FROM s1.t WHERE EXISTS (SELECT 1 FROM s2.t WHERE s2.t.a = s1.t.a)'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT arg(ROW(1, 2))
+=> {"affected":1,"names":["arg"],"rows":[["1"]],"types":[23]}
+CREATE FUNCTION pair(a int) RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM s1.t JOIN s2.t ON s1.t.a = s2.t.a WHERE s2.t.a = pair.a'
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT pair(1), pair(5)
+=> {"affected":1,"names":["pair","pair"],"rows":[["1","0"]],"types":[20,20]}

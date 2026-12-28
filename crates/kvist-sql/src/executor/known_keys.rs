@@ -96,11 +96,9 @@ impl Session {
             true => self.plain_table(&from[0], ctes)?,
             false => None,
         };
-        // A table in another schema can have the same name as the target.
-        let schema = plain.as_ref().map_or("", |(_, table)| &table.schema);
         let left = [(target.to_vec(), Vec::new(), Vec::new())];
         let conjuncts_on_source: Vec<&Expr> = (conjuncts.iter().copied())
-            .filter(|c| !uses_left(c, &left, schema))
+            .filter(|c| !uses_left(c, &left))
             .collect();
         let early = self.early_where(&sel, &conjuncts_on_source, &Arc::default(), params, ctes);
         let mut used = vec![false; conjuncts_on_source.len()];

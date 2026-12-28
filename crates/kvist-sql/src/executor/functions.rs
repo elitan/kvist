@@ -3158,7 +3158,7 @@ impl Session {
 
     /// The value of `SELECT expr`.
     fn eval_apart(&self, expr: &Expr, params: &Params) -> SqlResult<Value> {
-        let eval = || {
+        let eval = |expr: &Expr| {
             let ctes = self.initial_ctes();
             if contains_aggregate(expr) || contains_window(expr) || contains_srf(expr) {
                 let q = select_expr(expr.clone());
@@ -3171,8 +3171,10 @@ impl Session {
             self.eval_expr_full(&expr, &env, &ctes)
         };
         self.apart(params, || {
-            self.set_ctid_use(expr_uses_ctid(expr));
-            eval().map_err(|e| self.explain_expr(expr, &Default::default(), e))
+            let settled = self.settled_expr(expr)?;
+            self.set_ctid_use(expr_uses_ctid(&settled));
+            let res = eval(&settled);
+            as_written(res.map_err(|e| self.explain_expr(&settled, &Default::default(), e)))
         })
     }
 
@@ -3183,8 +3185,13 @@ impl Session {
         params: &Params,
         max_rows: Option<usize>,
     ) -> SqlResult<QueryResult> {
-        self.apart(params, || {
-            self.check_statement(stmt)?;
+        let settled = self.settled(stmt)?;
+        let q = match &*settled {
+            Statement::Query(settled) => settled,
+            _ => q,
+        };
+        let run = || {
+            self.check_statement(&settled)?;
             self.set_ctid_use(query_uses_ctid(q));
             let is_plain = q.with.is_empty()
                 && q.locking.is_none()
@@ -3213,8 +3220,9 @@ impl Session {
                 _ => q,
             };
             (self.exec_query_with_ctes(q, &params.values, &ctes))
-                .map_err(|e| self.explain_column(stmt, e))
-        })
+                .map_err(|e| self.explain_column(&settled, e))
+        };
+        as_written(self.apart(params, run))
     }
 
     /// Run one statement or expression of a function in a fork, like `run_statement`, but without

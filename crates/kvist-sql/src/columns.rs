@@ -286,10 +286,10 @@ impl<'a> UsedNames<'a> {
             Expr::Identifier(name) => self.names.push((None, name)),
             Expr::CompoundIdent(parts) => match parts.as_slice() {
                 // `SELECT count(t.*)`
-                [.., q, name] if name == "*" => self.whole_rows.push(q),
-                [.., q, name] => self.names.push((Some(q), name)),
+                [q, name] if name == "*" => self.whole_rows.push(q),
+                [q, name] => self.names.push((Some(q), name)),
                 [name] => self.names.push((None, name)),
-                [] => {}
+                _ => {}
             },
             Expr::Binary { left, op: _, right }
             | Expr::AnyAll {

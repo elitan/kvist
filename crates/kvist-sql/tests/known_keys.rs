@@ -631,7 +631,7 @@ fn tables_with_the_same_name_are_not_mixed_up() {
              RETURNING x.r.k",
             "UPDATE x.r SET w = 1 FROM o, y.r WHERE o.id = u AND x.r.k = o.id AND x.r.v = 5
              RETURNING x.r.k",
-            "UPDATE x.r SET w = 1 FROM (SELECT * FROM y.r) r WHERE x.r.k = u AND x.r.v = 5
+            "UPDATE x.r SET w = 1 FROM (SELECT * FROM y.r) s WHERE x.r.k = u AND x.r.v = 5
              RETURNING x.r.k",
         ] {
             run(&mut s, "BEGIN");

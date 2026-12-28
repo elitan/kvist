@@ -15,16 +15,22 @@ struct Levels {
     found: Vec<Expr>,
 }
 
-/// Call `f` with the table, if given, and the name of every column in `expr`.
+/// Call `f` with the table, if given, and the name of every column in `expr`. In a statement that is
+/// not settled, this leaves out the schema.
 pub(crate) fn for_each_column(expr: &Expr, f: &mut dyn FnMut(Option<&str>, &str)) {
+    for_each_name(expr, &mut |parts| match parts {
+        [name] => f(None, name),
+        [.., table, name] => f(Some(table), name),
+        [] => {}
+    });
+}
+
+/// Call `f` with the parts of the name of every column in `expr`.
+pub(crate) fn for_each_name(expr: &Expr, f: &mut dyn FnMut(&[String])) {
     match expr {
-        Expr::Identifier(name) => f(None, name),
-        Expr::CompoundIdent(parts) => {
-            if let [.., table, name] = &parts[..] {
-                f(Some(table), name);
-            }
-        }
-        _ => for_each_child(expr, &mut |e| for_each_column(e, f)),
+        Expr::Identifier(name) => f(std::slice::from_ref(name)),
+        Expr::CompoundIdent(parts) => f(parts),
+        _ => for_each_child(expr, &mut |e| for_each_name(e, f)),
     }
 }
 

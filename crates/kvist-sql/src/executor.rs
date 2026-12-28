@@ -53,6 +53,7 @@ use crate::planner::{
 };
 use crate::plpgsql::{Budget, TriggerEvent};
 use crate::range_scan::plan_primary_key_range;
+use crate::same_names::without_marks;
 use crate::thread_state;
 use crate::time_zone;
 use crate::trgm;
@@ -111,6 +112,7 @@ mod ordered_join;
 #[cfg(test)]
 mod outer_join_tests;
 mod outer_joins;
+mod own_names;
 mod parallel_filter;
 mod procedures;
 #[cfg(test)]
@@ -160,10 +162,11 @@ use joins::{
 };
 use known_keys::OtherRows;
 use known_values::Target;
-pub(crate) use levels::for_each_column;
+pub(crate) use levels::{for_each_column, for_each_name};
 use next_table::NextJoin;
 pub(crate) use ordered::{OrderedScan, alternatives, is_or, plan_ordered_scan};
 use ordered_join::{FirstTable, Tried};
+use own_names::as_written;
 pub(crate) use select::explain_hints;
 use select::{
     ExpandedGroupingSets, Grouping, JoinLimit, OutputPlan, SortKey, active_columns_for_set,
@@ -2837,6 +2840,29 @@ impl Session {
         params: &[Value],
         offer: Option<&Offer>,
     ) -> SqlResult<QueryResult> {
+        let mut ctid_use = statement_uses_ctid(stmt);
+        let settled = match ctid_use.has_open_names || own_names::is_about_own(stmt) {
+            true => Some(as_written(self.settled(stmt))?),
+            false => None,
+        };
+        let (stmt, offer) = match &settled {
+            None => (stmt, offer),
+            // The rest of its rows can't be read by the names that were written.
+            Some(settled) => {
+                ctid_use = statement_uses_ctid(settled);
+                (&**settled, None)
+            }
+        };
+        as_written(self.execute_settled(stmt, params, offer, ctid_use))
+    }
+
+    fn execute_settled(
+        &mut self,
+        stmt: &Statement,
+        params: &[Value],
+        offer: Option<&Offer>,
+        ctid_use: CtidUse,
+    ) -> SqlResult<QueryResult> {
         let is_write_stmt = match stmt {
             Statement::Query(q) => q.with.iter().any(|c| !matches!(c.body, CteBody::Query(_))),
             Statement::Set { .. }
@@ -2877,7 +2903,7 @@ impl Session {
                     | Statement::Notify { .. }
             );
         }
-        self.set_ctid_use(statement_uses_ctid(stmt));
+        self.set_ctid_use(ctid_use);
 
         self.check_statement(stmt)?;
         if self.function_may_write.get() && self.tx.is_none() {
@@ -3437,7 +3463,7 @@ impl Session {
             .filter(|k| k.starts_with(PREFIX_CAT_VIEW) && !known(k))
         {
             if let Some(raw) = self.with_view(|v| v.kv_get(key))? {
-                let view: ViewSchema = from_json(&raw)?;
+                let view = read_view(&raw)?;
                 for (_, ty) in self.outputs_of_relation(&view.schema, &view.name)? {
                     ty.iter().for_each(|ty| ty.add_keys(&mut found));
                 }
@@ -4098,14 +4124,14 @@ impl Session {
             self.end_functions_on(schema, &[])?;
         }
 
+        let table = ins.alias.as_deref().unwrap_or(&schema.name);
         let arbiter = match &ins.on_conflict {
             Some(_) if is_view(schema) => {
                 return Err(SqlError::feature_not_supported("ON CONFLICT on a view"));
             }
-            Some(oc) => Arbiter::find(self, schema, oc)?,
+            Some(oc) => Arbiter::find(self, (schema, table), oc)?,
             None => None,
         };
-        let table = ins.alias.as_deref().unwrap_or(&schema.name);
         // `DO UPDATE` reads the old row and `excluded`.
         let update = match ins.on_conflict.as_ref().map(|oc| &oc.action) {
             Some(OnConflictAction::DoUpdate {
@@ -11265,7 +11291,9 @@ impl Session {
             data_type: DataType::Text,
             own_oid: None,
         }];
-        let rows = lines.into_iter().map(|l| vec![Value::Text(l)]).collect();
+        let rows = (lines.iter())
+            .map(|l| vec![Value::Text(without_marks(l))])
+            .collect();
         Ok(QueryResult::rows(cols, rows))
     }
 }
@@ -12214,8 +12242,12 @@ struct Arbiter {
 }
 
 impl Arbiter {
-    /// `None` means any unique key.
-    fn find(session: &Session, schema: &TableSchema, oc: &OnConflict) -> SqlResult<Option<Self>> {
+    /// `None` means any unique key. The name next to the schema is what the statement calls the table.
+    fn find(
+        session: &Session,
+        (schema, table): (&TableSchema, &str),
+        oc: &OnConflict,
+    ) -> SqlResult<Option<Self>> {
         let unique =
             || (schema.indexes.iter()).filter(|i| i.unique && i.method == IndexMethod::BTree);
         if let Some(name) = &oc.constraint_name {
@@ -12256,14 +12288,14 @@ impl Arbiter {
             .as_ref()
             .map(|pred| {
                 let mut pred = pred.clone();
-                session.qualify_functions((schema, &schema.name), &mut pred)?;
+                session.qualify_functions((schema, table), &mut pred)?;
                 Ok::<_, SqlError>(pred)
             })
             .transpose()?;
         // A partial index only counts if the target names the same rows.
         let covers = |i: &IndexSchema| match (&i.where_clause, &target_where) {
             (None, _) => true,
-            (Some(a), Some(b)) => same_index_expr(b, a, schema, None),
+            (Some(a), Some(b)) => same_index_expr(b, a, schema, Some(table)),
             (Some(_), None) => false,
         };
         let matching: Vec<&IndexSchema> = unique()

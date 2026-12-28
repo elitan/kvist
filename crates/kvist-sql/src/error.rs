@@ -82,6 +82,22 @@ impl SqlError {
         Self::Detailed(detailed)
     }
 
+    /// With `change` for all texts in it.
+    pub(crate) fn map_text(mut self, change: &dyn Fn(&str) -> String) -> Self {
+        match &mut self {
+            Self::Pg { message, .. } => *message = change(message),
+            Self::Detailed(e) => {
+                e.message = change(&e.message);
+                let f = &mut e.fields;
+                for text in [&mut f.detail, &mut f.hint, &mut f.table, &mut f.context] {
+                    *text = text.as_deref().map(change);
+                }
+            }
+            Self::Store(_) | Self::ColumnNotRead { .. } => {}
+        }
+        self
+    }
+
     /// A duplicate key that an index has while it is built is no fault of the row.
     pub(crate) fn of_new_index(mut self) -> Self {
         if let Self::Detailed(e) = &mut self

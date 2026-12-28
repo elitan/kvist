@@ -125,7 +125,7 @@ impl Scopes {
         let (table, column) = match expr {
             Expr::Identifier(name) => (None, name),
             Expr::CompoundIdent(parts) => match &parts[..] {
-                [.., table, name] => (Some(table.as_str()), name),
+                [table, name] => (Some(table.as_str()), name),
                 _ => return,
             },
             _ => return,

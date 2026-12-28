@@ -531,7 +531,7 @@ pub(super) fn is_row_expr(e: &Expr, names: &[(Option<String>, String)], depth: u
         // Not one of an enclosing query, and not the whole row.
         Expr::Identifier(name) => return is_column(None, name),
         Expr::CompoundIdent(parts) => {
-            return matches!(&parts[..], [.., table, name] if is_column(Some(table), name));
+            return matches!(&parts[..], [table, name] if is_column(Some(table), name));
         }
         Expr::Cast { type_name, .. } if type_name.is_some() => return false,
         Expr::Binary { .. }

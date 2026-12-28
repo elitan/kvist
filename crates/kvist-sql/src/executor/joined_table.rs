@@ -41,14 +41,10 @@ pub(super) fn conditions<'a>(join: &'a Join, early: Option<&'a EarlyWhere<'_>>) 
     conjuncts
 }
 
-/// Does `expr` use a column of the tables in `left`? The names of columns do not have the schema of
-/// their table, so with tables of the same name in two schemas, a column can seem to be on the right
-/// side as well. It means the first table, unless it is written with `schema`, that of the right one.
-pub(super) fn uses_left(expr: &Expr, left: &[Relation], schema: &str) -> bool {
-    let is_on_right = matches!(expr, Expr::CompoundIdent(parts)
-        if parts.len() > 2 && parts[parts.len() - 3].eq_ignore_ascii_case(schema));
-    let mut found = !is_on_right && left.iter().any(|rel| column_of(expr, &rel.0).is_some());
-    for_each_child(expr, &mut |e| found = found || uses_left(e, left, schema));
+/// Does `expr` use a column of the tables in `left`?
+pub(super) fn uses_left(expr: &Expr, left: &[Relation]) -> bool {
+    let mut found = left.iter().any(|rel| column_of(expr, &rel.0).is_some());
+    for_each_child(expr, &mut |e| found = found || uses_left(e, left));
     found
 }
 
@@ -196,8 +192,7 @@ impl Session {
                 // `join_commas` checks those that are compiled: there they must not fail.
                 let is_comma = join.join_type == JoinType::Cross;
                 let is_later = |c: &Expr| {
-                    is_comma && compile_expr(c, &names, params).is_some()
-                        || uses_left(c, left, &table.table.schema)
+                    is_comma && compile_expr(c, &names, params).is_some() || uses_left(c, left)
                 };
                 let of_left: Vec<bool> = all.iter().map(|c| is_later(c)).collect();
                 let scan = |all: &[&Expr], used: &mut [bool]| {
@@ -395,7 +390,7 @@ impl Session {
         let table = right.table;
         let mut condition: Option<Expr> = None;
         for &c in &right.conjuncts {
-            if uses_left(c, left, &table.schema) {
+            if uses_left(c, left) {
                 continue;
             }
             let reads = OuterReads::default();

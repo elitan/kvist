@@ -16,6 +16,7 @@ use super::*;
 use crate::eval::pg_quote_ident;
 use crate::parser::ROW;
 use crate::parser::optional_rows::{marked, row_of};
+use crate::same_names::is_hidden;
 use crate::typing::TypeEnv;
 
 /// A change that the views have to follow. Relations go by their schema and name.
@@ -49,7 +50,6 @@ type Outer<'a> = Option<(&'a TypeEnv<'a>, &'a Scope<'a>)>;
 
 /// A `FROM` item that has a name.
 struct Item {
-    schema: Option<String>,
     name: String,
     /// Its name in the bound query.
     new: String,
@@ -94,14 +94,8 @@ impl<'a> Scope<'a> {
         std::iter::successors(Some(self), |s| s.outer)
     }
 
-    fn item(&self, schema: Option<&str>, name: &str) -> Option<&Item> {
-        self.items.iter().find(|i| {
-            i.name.eq_ignore_ascii_case(name)
-                && match (schema, &i.schema) {
-                    (Some(schema), Some(of)) => of.eq_ignore_ascii_case(schema),
-                    _ => true,
-                }
-        })
+    fn item(&self, name: &str) -> Option<&Item> {
+        (self.items.iter()).find(|i| i.name.eq_ignore_ascii_case(name))
     }
 
     /// A column that `JOIN ... USING` names, if only an open item of `items` can have it.
@@ -391,7 +385,7 @@ impl Binder<'_> {
         let env = d.env(&relation, outer.map(|(env, _)| env), &subquery);
         let here = (&env, &scope);
         for table in locked {
-            if let Some(item) = scope.item(None, table) {
+            if let Some(item) = scope.item(table) {
                 table.clone_from(&item.new);
             }
         }
@@ -475,7 +469,7 @@ impl Binder<'_> {
     /// The columns that a `*` stands for.
     fn star(&self, star: SelectItem, scope: &Scope<'_>) -> Vec<SelectItem> {
         let (item, star) = match &star {
-            SelectItem::QualifiedWildcard(name) => match scope.item(None, name) {
+            SelectItem::QualifiedWildcard(name) => match scope.item(name) {
                 Some(item) => (Some(item), SelectItem::QualifiedWildcard(item.new.clone())),
                 None => return vec![star],
             },
@@ -528,10 +522,10 @@ impl Binder<'_> {
         if scope.chain().any(|s| s.named(name).next().is_some()) {
             return None;
         }
-        if scope.item(None, name).is_some() {
+        if scope.item(name).is_some() {
             return Some(self.star(SelectItem::QualifiedWildcard(name.to_string()), scope));
         }
-        let (scope, item) = scope.chain().find_map(|s| Some((s, s.item(None, name)?)))?;
+        let (scope, item) = scope.chain().find_map(|s| Some((s, s.item(name)?)))?;
         let columns = scope.columns_of(item).filter(is_plain_column);
         Some(
             columns
@@ -733,7 +727,6 @@ impl Binder<'_> {
             *tf = table;
         }
         let mut source = None;
-        let mut schema_of = None;
         let mut is_open = false;
         let mut name = relation.0.first().and_then(|(table, _)| table.clone());
         match tf {
@@ -744,14 +737,13 @@ impl Binder<'_> {
                 as_of,
             } => {
                 name = Some(alias.as_ref().unwrap_or(table).clone());
+                // The view gets a name that can be written.
+                alias.take_if(|a| is_hidden(a));
                 // An old version has the names and the columns of that time.
                 if as_of.is_none() {
                     source = self.source(d, schema.as_deref(), table)?;
                 }
                 if let Some(source) = &source {
-                    if alias.is_none() {
-                        schema_of = Some(source.0.clone());
-                    }
                     let new = self.new_relation(source);
                     (*schema, *table) = (Some(new.0.clone()), new.1.clone());
                     self.reads.borrow_mut().entry(new).or_default();
@@ -853,7 +845,6 @@ impl Binder<'_> {
                 scope.open.push(new.clone());
             }
             scope.items.push(Item {
-                schema: schema_of,
                 // The query can't name one that has got its name just now.
                 name: name.unwrap_or_default(),
                 new,
@@ -995,8 +986,7 @@ impl Binder<'_> {
             let (_, scope) = here;
             if is_whole_row(&arg)
                 && let Some(table) = row_of(&arg)
-                && let Some((scope, item)) =
-                    (scope.chain()).find_map(|s| Some((s, s.item(None, table)?)))
+                && let Some((scope, item)) = (scope.chain()).find_map(|s| Some((s, s.item(table)?)))
                 && !scope.open.contains(&item.new)
             {
                 for c in scope.columns_of(item).filter(is_plain_column) {
@@ -1032,7 +1022,7 @@ impl Binder<'_> {
                 if scope.open.is_empty() {
                     continue;
                 }
-                if let Some(item) = scope.item(None, name) {
+                if let Some(item) = scope.item(name) {
                     *expr = whole_row(item);
                 }
                 return true;
@@ -1047,7 +1037,7 @@ impl Binder<'_> {
             *expr = column.to.clone();
             return true;
         }
-        let Some(item) = scope.chain().find_map(|s| s.item(None, name)) else {
+        let Some(item) = scope.chain().find_map(|s| s.item(name)) else {
             return false;
         };
         *expr = whole_row(item);
@@ -1059,13 +1049,11 @@ impl Binder<'_> {
         let Expr::CompoundIdent(parts) = expr else {
             return false;
         };
-        let (schema, table, name) = match &parts[..] {
-            [.., schema, table, name] => (Some(schema.as_str()), table, name),
-            [table, name] => (None, table, name),
-            _ => return false,
+        let [table, name] = &parts[..] else {
+            return false;
         };
         for scope in scope.chain() {
-            let Some(item) = scope.item(schema, table) else {
+            let Some(item) = scope.item(table) else {
                 continue;
             };
             if name == "*" {

@@ -10,7 +10,7 @@ use crate::executor::for_each_child_mut;
 /// Do that for the whole rows in a query. It may have been done already.
 pub(super) fn mark(query: &mut Query) {
     if let SetExpr::Select(select) = &query.body {
-        let names = optional_tables_of(select);
+        let tables = tables_of(select);
         // `ORDER BY c` means the result with this name, if there is one.
         let is_result = |expr: &Expr| {
             let Expr::Identifier(name) = expr else {
@@ -22,8 +22,8 @@ pub(super) fn mark(query: &mut Query) {
             })
         };
         for item in &mut query.order_by {
-            if !names.is_empty() && !is_result(&item.expr) {
-                in_expr(&mut item.expr, &names);
+            if has_optional(&tables) && !is_result(&item.expr) {
+                in_expr(&mut item.expr, &tables);
             }
         }
     }
@@ -37,11 +37,11 @@ pub(super) fn mark_write<'e>(
     joins: &mut [Join],
     exprs: impl Iterator<Item = &'e mut Expr>,
 ) {
-    let mut names = Vec::new();
-    optional_tables(from, joins, false, &mut names);
-    if !names.is_empty() {
-        exprs.for_each(|e| in_expr(e, &names));
-        in_from(from, joins, &names);
+    let mut tables = Vec::new();
+    add_tables(from, joins, false, &mut tables);
+    if has_optional(&tables) {
+        exprs.for_each(|e| in_expr(e, &tables));
+        in_from(from, joins, &tables);
     }
 }
 
@@ -68,9 +68,9 @@ pub(crate) fn marked(expr: &Expr) -> Option<&Expr> {
 fn mark_body(body: &mut SetExpr) {
     match body {
         SetExpr::Select(select) => {
-            let names = optional_tables_of(select);
-            if !names.is_empty() {
-                in_select(select, &names);
+            let tables = tables_of(select);
+            if has_optional(&tables) {
+                in_select(select, &tables);
             }
         }
         SetExpr::Union { left, right, .. }
@@ -84,125 +84,166 @@ fn mark_body(body: &mut SetExpr) {
     }
 }
 
-fn optional_tables_of(select: &SelectStmt) -> Vec<String> {
-    let mut names = Vec::new();
-    optional_tables(&select.from, &select.joins, false, &mut names);
-    names
+/// A table that whole rows can be of.
+#[derive(Clone)]
+struct Source {
+    /// The schema that is written, or `None` if it has an alias.
+    schema: Option<String>,
+    has_alias: bool,
+    name: String,
+    /// Whether it may have no row.
+    is_optional: bool,
 }
 
-/// The names of tables that may have no row, or of all tables if `is_optional`.
-fn optional_tables(
-    from: &[TableFactor],
-    joins: &[Join],
-    is_optional: bool,
-    names: &mut Vec<String>,
-) {
+/// Whether `expr` is a whole row of an optional table. The innermost tables come first.
+fn is_optional_row(expr: &Expr, tables: &[Source]) -> bool {
+    let Some(name) = row_of(expr) else {
+        return false;
+    };
+    let mut named = tables.iter().filter(|t| t.name.eq_ignore_ascii_case(name));
+    let schema = match expr {
+        Expr::CompoundIdent(parts) => parts.len().checked_sub(3).map(|i| &parts[i]),
+        _ => None,
+    };
+    let table = match schema {
+        None => named.next(),
+        Some(schema) => {
+            let is_it = |t: &&Source| {
+                let of = t.schema.as_ref();
+                of.is_some_and(|of| of.eq_ignore_ascii_case(schema))
+            };
+            // Without a schema it may be the one.
+            let mut unknown = named.clone().filter(|t| t.schema.is_none() && !t.has_alias);
+            named.find(is_it).or_else(|| unknown.next())
+        }
+    };
+    table.is_some_and(|t| t.is_optional)
+}
+
+fn has_optional(tables: &[Source]) -> bool {
+    tables.iter().any(|t| t.is_optional)
+}
+
+fn tables_of(select: &SelectStmt) -> Vec<Source> {
+    let mut tables = Vec::new();
+    add_tables(&select.from, &select.joins, false, &mut tables);
+    tables
+}
+
+/// The tables of a `FROM`. They are all optional if `is_optional`.
+fn add_tables(from: &[TableFactor], joins: &[Join], is_optional: bool, tables: &mut Vec<Source>) {
     // Whether a later join makes the tables before it optional.
     let before = |i: usize| {
         let mut later = joins[i..].iter();
         is_optional || later.any(|j| matches!(j.join_type, JoinType::Right | JoinType::Full))
     };
     for table in from {
-        optional_names(table, before(0), names);
+        add_table(table, before(0), tables);
     }
     for (i, join) in joins.iter().enumerate() {
         let is_optional = matches!(join.join_type, JoinType::Left | JoinType::Full);
-        optional_names(&join.right, is_optional || before(i + 1), names);
+        add_table(&join.right, is_optional || before(i + 1), tables);
     }
 }
 
-fn optional_names(table: &TableFactor, is_optional: bool, names: &mut Vec<String>) {
+fn add_table(table: &TableFactor, is_optional: bool, tables: &mut Vec<Source>) {
     if let Some((from, joins)) = table.as_joins() {
-        optional_tables(from, joins, is_optional, names);
-    } else if is_optional {
-        names.extend(name_of(table).cloned());
+        return add_tables(from, joins, is_optional, tables);
     }
-}
-
-fn name_of(table: &TableFactor) -> Option<&String> {
-    match table {
-        TableFactor::Table { name, alias, .. } => Some(alias.as_ref().unwrap_or(name)),
+    let (schema, name, alias) = match table {
+        TableFactor::Table {
+            schema,
+            name,
+            alias,
+            ..
+        } => (schema.as_ref(), Some(name), alias),
         TableFactor::Subquery { alias, .. }
         | TableFactor::GenerateSeries { alias, .. }
-        | TableFactor::Unnest { alias, .. } => alias.as_ref(),
+        | TableFactor::Unnest { alias, .. } => (None, None, alias),
+    };
+    if let Some(name) = alias.as_ref().or(name) {
+        tables.push(Source {
+            schema: schema.filter(|_| alias.is_none()).cloned(),
+            has_alias: alias.is_some(),
+            name: name.clone(),
+            is_optional,
+        });
     }
 }
 
-fn in_select(select: &mut SelectStmt, names: &[String]) {
-    exprs_of(&mut select.projection).for_each(|e| in_expr(e, names));
+fn in_select(select: &mut SelectStmt, tables: &[Source]) {
+    exprs_of(&mut select.projection).for_each(|e| in_expr(e, tables));
     let others = (select.distinct_on.iter_mut())
         .chain(&mut select.where_clause)
         .chain(&mut select.having);
-    others.for_each(|e| in_expr(e, names));
-    select.for_each_group_expr_mut(&mut |e| in_expr(e, names));
-    in_from(&mut select.from, &mut select.joins, names);
+    others.for_each(|e| in_expr(e, tables));
+    select.for_each_group_expr_mut(&mut |e| in_expr(e, tables));
+    in_from(&mut select.from, &mut select.joins, tables);
 }
 
-fn in_from(from: &mut [TableFactor], joins: &mut [Join], names: &[String]) {
-    from.iter_mut().for_each(|table| in_table(table, names));
+fn in_from(from: &mut [TableFactor], joins: &mut [Join], tables: &[Source]) {
+    from.iter_mut().for_each(|table| in_table(table, tables));
     for join in joins {
-        in_table(&mut join.right, names);
-        join.on.iter_mut().for_each(|e| in_expr(e, names));
+        in_table(&mut join.right, tables);
+        join.on.iter_mut().for_each(|e| in_expr(e, tables));
     }
 }
 
-fn in_table(table: &mut TableFactor, names: &[String]) {
+fn in_table(table: &mut TableFactor, tables: &[Source]) {
     match table {
         TableFactor::Table { .. } => {}
         // Without `LATERAL` it can only see tables further out, which may have the same names.
         TableFactor::Subquery { query, lateral, .. } => {
             if *lateral {
-                in_query(query, names);
+                in_query(query, tables);
             }
         }
         TableFactor::GenerateSeries {
             start, stop, step, ..
         } => {
-            [start, stop].into_iter().for_each(|e| in_expr(e, names));
-            step.iter_mut().for_each(|e| in_expr(e, names));
+            [start, stop].into_iter().for_each(|e| in_expr(e, tables));
+            step.iter_mut().for_each(|e| in_expr(e, tables));
         }
-        TableFactor::Unnest { exprs, .. } => exprs.iter_mut().for_each(|e| in_expr(e, names)),
+        TableFactor::Unnest { exprs, .. } => exprs.iter_mut().for_each(|e| in_expr(e, tables)),
     }
 }
 
-fn in_query(query: &mut Query, names: &[String]) {
+fn in_query(query: &mut Query, tables: &[Source]) {
     for cte in &mut query.with {
         if let CteBody::Query(query) = &mut cte.body {
-            in_query(query, names);
+            in_query(query, tables);
         }
     }
-    in_body(&mut query.body, names);
+    in_body(&mut query.body, tables);
     for item in &mut query.order_by {
         // A name alone is that of a result.
         if !matches!(item.expr, Expr::Identifier(_)) {
-            in_expr(&mut item.expr, names);
+            in_expr(&mut item.expr, tables);
         }
     }
     let limits = query.limit.iter_mut().chain(&mut query.offset);
-    limits.for_each(|e| in_expr(e, names));
+    limits.for_each(|e| in_expr(e, tables));
 }
 
-fn in_body(body: &mut SetExpr, names: &[String]) {
+fn in_body(body: &mut SetExpr, tables: &[Source]) {
     match body {
         SetExpr::Select(select) => {
-            let mut own = Vec::new();
-            optional_tables(&select.from, &select.joins, true, &mut own);
-            let is_hidden = |name: &String| own.iter().any(|o| o.eq_ignore_ascii_case(name));
-            let names: Vec<String> = names.iter().filter(|n| !is_hidden(n)).cloned().collect();
-            if !names.is_empty() {
-                in_select(select, &names);
-            }
+            // Its own optional tables are done. They hide those further out.
+            let mut all = tables_of(select);
+            all.iter_mut().for_each(|t| t.is_optional = false);
+            all.extend_from_slice(tables);
+            in_select(select, &all);
         }
-        SetExpr::Query(query) => in_query(query, names),
+        SetExpr::Query(query) => in_query(query, tables),
         SetExpr::Union { left, right, .. }
         | SetExpr::Intersect { left, right, .. }
         | SetExpr::Except { left, right, .. } => {
-            in_body(left, names);
-            in_body(right, names);
+            in_body(left, tables);
+            in_body(right, tables);
         }
         SetExpr::Values(rows) => {
             let exprs = rows.iter_mut().flatten();
-            exprs.for_each(|e| in_expr(e, names));
+            exprs.for_each(|e| in_expr(e, tables));
         }
     }
 }
@@ -212,16 +253,16 @@ pub(crate) fn row_of(expr: &Expr) -> Option<&String> {
     match expr {
         Expr::Identifier(name) => Some(name),
         Expr::CompoundIdent(parts) => match &parts[..] {
-            [table, star] if star == "*" => Some(table),
+            [.., table, star] if star == "*" => Some(table),
             _ => None,
         },
         _ => None,
     }
 }
 
-fn in_expr(expr: &mut Expr, names: &[String]) {
-    if let Some(name) = row_of(expr) {
-        if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+fn in_expr(expr: &mut Expr, tables: &[Source]) {
+    if row_of(expr).is_some() {
+        if is_optional_row(expr, tables) {
             let row = std::mem::replace(expr, Expr::Default);
             let is_null = Expr::IsNull {
                 expr: Box::new(row.clone()),
@@ -245,7 +286,7 @@ fn in_expr(expr: &mut Expr, names: &[String]) {
         Expr::Function { name, args, .. } if name == ROW => {
             let is_star = |e: &Expr| matches!(e, Expr::CompoundIdent(_));
             let args = args.iter_mut().filter(|e| !is_star(e));
-            args.for_each(|e| in_expr(e, names));
+            args.for_each(|e| in_expr(e, tables));
         }
         _ => {
             match expr {
@@ -255,10 +296,10 @@ fn in_expr(expr: &mut Expr, names: &[String]) {
                 }
                 | Expr::InSubquery {
                     subquery: query, ..
-                } => in_query(query, names),
+                } => in_query(query, tables),
                 _ => {}
             }
-            for_each_child_mut(expr, &mut |e| in_expr(e, names));
+            for_each_child_mut(expr, &mut |e| in_expr(e, tables));
         }
     }
 }

@@ -311,8 +311,8 @@ pub(super) fn placeholder(what: &str, i: usize) -> String {
 // ---- Columns merged by `JOIN ... USING` ----
 
 /// Starts the qualifier of a merged column. The qualifiers of the columns it stands for follow, so
-/// that `*` can leave those out.
-const MERGED: char = '\0';
+/// that `*` can leave those out. Different from the marks in [`crate::same_names`].
+const MERGED: &str = "\0\0";
 
 fn merged_qualifiers(qualifier: Option<&str>) -> Option<impl Iterator<Item = &str>> {
     Some(qualifier?.strip_prefix(MERGED)?.split(MERGED))
@@ -446,8 +446,8 @@ pub(super) fn column_of(expr: &Expr, bindings: &Bindings) -> Option<usize> {
         Expr::Identifier(name) => bindings
             .iter()
             .position(|(_, c)| c.eq_ignore_ascii_case(name)),
-        Expr::CompoundIdent(parts) if parts.len() >= 2 => {
-            let (q, name) = (&parts[parts.len() - 2], &parts[parts.len() - 1]);
+        Expr::CompoundIdent(parts) => {
+            let [q, name] = &parts[..] else { return None };
             bindings.iter().position(|(t, c)| {
                 t.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(q))
                     && c.eq_ignore_ascii_case(name)

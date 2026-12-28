@@ -496,9 +496,9 @@ fn comma_joins_keep_the_order_of_rows_and_columns() {
     let sql = "SELECT count(*), min(a.p) FROM a, b, c, a d
                WHERE a.x = c.x AND b.y = d.x AND c.y < 5 AND b.q > -4";
     assert_eq!(q(&mut s, sql), "12|17");
-    // The second `c` has no name of its own: the first one counts.
+    // The second `c` has no name of its own.
     let sql = "SELECT count(*) FROM a, c, b, c WHERE c.x = 1 AND b.y = c.y AND a.x = c.x";
-    assert_eq!(q(&mut s, sql), "20");
+    assert_eq!(code(&mut s, sql), "42712");
 }
 
 /// Queries on tables that are read in several parts, against the plan for `ctid`, which reads all
@@ -558,20 +558,20 @@ fn large_joins_equal_those_that_read_all_rows() {
                 format!("m JOIN l ON l.id = m.id LEFT JOIN r ON {key}"),
                 format!("l LEFT JOIN r ON {key} FULL JOIN m ON m.id = l.id"),
                 format!("m, l LEFT JOIN r ON {key} WHERE m.id = l.id"),
-                // Here `r` is the first table with that name, and `o.r.j` is only in the other.
+                // Two tables are called `r` here.
                 format!("l JOIN r ON r.id < 20 JOIN o.r ON o.r.j = l.id WHERE {key}"),
                 format!("l LEFT JOIN r ON {key} JOIN o.r ON o.r.j = l.id WHERE r.x < 5"),
                 format!("l, r, o.r WHERE {key} AND o.r.j = l.id"),
                 format!("r, o.r, l WHERE {key} AND o.r.j = l.id"),
             ] {
-                // An expression with a name that two tables have is not a key: too slow here.
-                if key.contains(['+', '|']) && from.contains(", o.r") {
-                    continue;
-                }
                 let sql = |ctid: &str| {
-                    format!(
+                    let sql = format!(
                         "SELECT count(*), sum(l.id), sum(r.id), count(l.id), max(r.t){ctid} FROM {from}"
-                    )
+                    );
+                    match from.contains("o.r") {
+                        true => (sql.replace(" r.", " public.r.")).replace("(r.", "(public.r."),
+                        false => sql,
+                    }
                 };
                 let got = q(s, &sql(""));
                 // The plan for `ctid` does not depend on where it is used.

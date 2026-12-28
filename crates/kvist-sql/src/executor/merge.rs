@@ -294,7 +294,7 @@ impl Session {
         }) {
             return Err(SqlError::Pg {
                 code: "42712",
-                message: format!("table name \"{target_qual}\" specified more than once"),
+                message: format!("name \"{target_qual}\" specified more than once"),
             });
         }
 
