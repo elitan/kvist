@@ -1116,3 +1116,127 @@ fn rls_catalog_downgrade_barrier_round_trip() {
 
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn rls_subquery_cache_isolates_aliases_and_matches_pg_initplan() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE mem (team_id INT);
+         INSERT INTO mem VALUES (10);
+         CREATE TABLE docs (id INT PRIMARY KEY, team_id INT, grp INT);
+         INSERT INTO docs VALUES (1, 10, 1), (2, 10, 1), (3, 10, 2), (4, 20, 2);
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p ON docs FOR SELECT TO alice
+             USING (EXISTS (SELECT 1 FROM mem m WHERE m.team_id = docs.team_id));",
+    );
+
+    // Self-join, UNION ALL (distinct and same aliases), CTE used twice, and LEFT JOIN with self
+    // under a correlated EXISTS RLS policy.
+    run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT a.id, b.id FROM docs a JOIN docs b ON a.grp = b.grp WHERE a.id <> b.id ORDER BY a.id, b.id"
+        ),
+        "1|2\n2|1"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT a.id FROM docs a WHERE a.grp = 1 UNION ALL SELECT b.id FROM docs b WHERE b.grp = 2 ORDER BY 1"
+        ),
+        "1\n2\n3"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT a.id FROM docs a WHERE a.grp = 1 UNION ALL SELECT a.id FROM docs a WHERE a.grp = 2 ORDER BY 1"
+        ),
+        "1\n2\n3"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "WITH c AS (SELECT x.id, x.grp FROM docs x)
+             SELECT c1.id, c2.id FROM c c1 JOIN c c2 ON c1.grp = c2.grp WHERE c1.id < c2.id ORDER BY c1.id, c2.id"
+        ),
+        "1|2"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT a.id, b.id FROM docs a LEFT JOIN docs b ON a.id = b.id + 1 ORDER BY a.id"
+        ),
+        "1|~\n2|1\n3|2"
+    );
+    run(&mut s, "COMMIT;");
+
+    // PostgreSQL 18 InitPlan semantics: uncorrelated subqueries run once per statement even when
+    // set_config changes a setting mid-statement.
+    run(
+        &mut s,
+        "CREATE TABLE mem2 (user_id INT, team_id INT);
+         INSERT INTO mem2 VALUES (1, 10), (2, 20);
+         CREATE TABLE docs2 (id INT PRIMARY KEY, team_id INT);
+         INSERT INTO docs2 VALUES (1, 10), (2, 20), (3, 20);
+         ALTER TABLE docs2 ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p2 ON docs2 FOR ALL TO alice
+             USING (team_id IN (SELECT team_id FROM mem2 WHERE user_id = current_setting('app.u')::int))
+             WITH CHECK (team_id IN (SELECT team_id FROM mem2 WHERE user_id = current_setting('app.u')::int));",
+    );
+
+    // PG 18 case 1: per-row set_config with docs2 returns 1|1|1 and 2|2|1.
+    run(
+        &mut s,
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL app.u = '1';",
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT g, set_config('app.u', g::text, true), (SELECT min(id) FROM docs2 WHERE id >= g - 10)
+             FROM generate_series(1, 2) AS g
+             ORDER BY g"
+        ),
+        "1|1|1\n2|2|1"
+    );
+    run(&mut s, "COMMIT;");
+
+    // PG 18 case 2: BEFORE INSERT trigger changing app.u mid-INSERT still fails with 42501 on row 2.
+    run(
+        &mut s,
+        "CREATE FUNCTION set_u_trg() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM set_config('app.u', CASE WHEN NEW.team_id = 10 THEN '1' ELSE '2' END, true);
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER trg_u BEFORE INSERT ON docs2 FOR EACH ROW EXECUTE FUNCTION set_u_trg();",
+    );
+    run(
+        &mut s,
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL app.u = '1';",
+    );
+    assert_eq!(
+        code(&mut s, "INSERT INTO docs2 VALUES (10, 10), (11, 20)"),
+        "42501"
+    );
+    run(&mut s, "ROLLBACK;");
+
+    // PG 18 case 3: uncorrelated (SELECT random()) and (SELECT current_setting('app.x', true))
+    // return the same random() and same setting across all rows.
+    run(&mut s, "BEGIN; SET LOCAL app.x = 'init';");
+    let res = s
+        .execute_sql(
+            "SELECT g, set_config('app.x', g::text, true), (SELECT random()), (SELECT current_setting('app.x', true))
+             FROM generate_series(1, 3) AS g
+             ORDER BY g",
+        )
+        .unwrap();
+    let r = &res.last().unwrap().rows;
+    assert_eq!(r.len(), 3);
+    assert_eq!(r[0][2], r[1][2]);
+    assert_eq!(r[1][2], r[2][2]);
+    assert_eq!(r[0][3], r[1][3]);
+    assert_eq!(r[1][3], r[2][3]);
+    run(&mut s, "COMMIT;");
+}
