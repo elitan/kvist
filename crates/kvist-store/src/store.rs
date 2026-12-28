@@ -2995,8 +2995,9 @@ impl ReadSnapshot {
         let single_thread = crate::busy_cores::force_one_thread();
         let (sender, results) = std::sync::mpsc::channel();
         let mut prefix: Option<Acc> = None;
+        let mut next_merge: usize = 0;
         let mut first_err: Option<(usize, std::result::Result<StoreError, E>)> = None;
-        let mut done = std::thread::scope(|s| {
+        std::thread::scope(|s| {
             let scan_next = &scan_next;
             let start = |core: Option<BusyCore>| {
                 let sender = SendAtEnd(sender.clone());
@@ -3032,7 +3033,6 @@ impl ReadSnapshot {
                 use_free_cores((time_left.as_nanos() / TIME_PER_THREAD.as_nanos()) as usize);
             };
 
-            let mut done = Vec::with_capacity(parts);
             if work.is_cold && !single_thread {
                 for _ in 1..crate::memory::cores().unwrap_or(4).min(parts) {
                     start(None);
@@ -3049,14 +3049,18 @@ impl ReadSnapshot {
                 if i >= parts || i > failed.load(Ordering::Relaxed) {
                     break;
                 }
+                debug_assert_eq!(i, next_merge);
                 let acc = prefix.get_or_insert_with(&init);
                 let begin = Instant::now();
                 let look = &mut |subtrees_done| look(begin.elapsed(), subtrees_done);
                 let res = in_parts(|| scan_into(acc, &subtrees[first(i)..first(i + 1)], look));
-                if let Err(e) = res {
-                    failed.fetch_min(i, Ordering::Relaxed);
-                    first_err = Some((i, e));
-                    break;
+                match res {
+                    Ok(()) => next_merge = i + 1,
+                    Err(e) => {
+                        failed.fetch_min(i, Ordering::Relaxed);
+                        first_err = Some((i, e));
+                        break;
+                    }
                 }
             }
             if first_err.is_none() && parts_left() > 0 {
@@ -3065,30 +3069,50 @@ impl ReadSnapshot {
                 drop(own_core);
                 threads.set(threads.get() - 1);
             }
+            // Merge each finished part into the finished prefix as soon as its predecessor is
+            // done so fewer per-part tables stay alive at once.
+            let mut pending: Vec<Option<std::result::Result<Acc, std::result::Result<StoreError, E>>>> =
+                (0..parts).map(|_| None).collect();
             while threads.get() > 0 {
                 match results.recv() {
-                    Ok(Some((part, took))) => {
-                        let i = part.0;
-                        done.push(part);
+                    Ok(Some(((i, res), took))) => {
                         if first_err.is_none() {
                             look(took, first(i + 1) - first(i));
+                        }
+                        pending[i] = Some(res);
+                        while first_err.is_none() && next_merge < parts {
+                            let Some(ready) = pending[next_merge].take() else {
+                                break;
+                            };
+                            match ready {
+                                Ok(acc) => {
+                                    let merged = match &mut prefix {
+                                        None => {
+                                            prefix = Some(acc);
+                                            Ok(())
+                                        }
+                                        Some(dst) => merge(dst, acc),
+                                    };
+                                    if let Err(e) = merged {
+                                        failed.fetch_min(next_merge, Ordering::Relaxed);
+                                        first_err = Some((next_merge, Err(e)));
+                                        break;
+                                    }
+                                    next_merge += 1;
+                                }
+                                Err(e) => {
+                                    first_err = Some((next_merge, e));
+                                    break;
+                                }
+                            }
                         }
                     }
                     _ => threads.set(threads.get() - 1),
                 }
             }
-            done
         });
         if let Some((_, e)) = first_err {
             return Err(e);
-        }
-        done.sort_unstable_by_key(|(i, _)| *i);
-        for (_, res) in done {
-            let acc = res?;
-            match &mut prefix {
-                None => prefix = Some(acc),
-                Some(dst) => merge(dst, acc).map_err(Err)?,
-            }
         }
         Ok(prefix)
     }
