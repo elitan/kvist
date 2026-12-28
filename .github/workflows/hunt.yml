@@ -11,8 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: uniq1, sha: a03eaabea1ddb38816ec2800dfd54ce3d9279455, with: "" }
-          - { name: budget1, sha: 7a878cb570ce0bdb77b34dc2a15ad4a8c09e4aa1, with: "" }
+          - { name: trace-main, sha: 41335834cecfd73221bb41f62a5c71a763dd032e, with: "" }
+          - { name: trace-pr, sha: 9968c5c74011d661cd3eef2912c082c8035b5a92, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
