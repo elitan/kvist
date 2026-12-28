@@ -1451,9 +1451,6 @@ fn statements_that_cannot_run_in_parts() {
         "SELECT * FROM t WHERE CASE WHEN v = (SELECT 1) THEN true ELSE false END",
         "SELECT * FROM t WHERE v IN (SELECT 1)",
         "SELECT * FROM t WHERE v = ANY (SELECT 1)",
-        "SELECT * FROM t WHERE v = (SELECT nextval('q'))",
-        "SELECT * FROM t WHERE v = (SELECT f(1))",
-        "SELECT * FROM t WHERE v = (SELECT id FROM t LIMIT 1 FOR UPDATE)",
         "SELECT * FROM t WHERE v = (SELECT 1) AND random() > v",
         "SELECT DISTINCT v FROM t",
         "SELECT v FROM t GROUP BY v",
@@ -1487,6 +1484,38 @@ fn statements_that_cannot_run_in_parts() {
     );
     assert!(!can(&s, "SELECT * FROM t"));
     assert!(!can(&s, "SELECT * FROM t a JOIN t b ON a.id = b.id"));
+}
+
+/// A statement that hands over to a stream runs again if that cannot start. So it must not have run a
+/// subquery that writes or locks before.
+#[test]
+fn a_subquery_with_effects_runs_once() {
+    let _alone = alone(1);
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT); CREATE TABLE log (n INT); CREATE SEQUENCE q;
+         CREATE FUNCTION f(n INT) RETURNS INT LANGUAGE plpgsql AS
+             'BEGIN INSERT INTO log VALUES (n); RETURN n; END';
+         INSERT INTO t SELECT i, i FROM generate_series(1, 2000) i",
+    );
+    for (i, subquery) in (1..).zip([
+        "(SELECT f(nextval('q')::int) * 0)",
+        "(SELECT f(nextval('q')::int) * 0 FROM t WHERE id = 1 FOR UPDATE)",
+    ]) {
+        let sql = format!("SELECT * FROM t WHERE v > {subquery}");
+        let (result, was_large) = in_parts(&mut s, &parse_one(&sql).unwrap(), &[]);
+        assert_eq!((result.unwrap().1.len(), was_large), (2000, false), "{sql}");
+        let done = parse_one("SELECT last_value, (SELECT count(*) FROM log) FROM q").unwrap();
+        assert_eq!(
+            at_once(&mut s, &done, &[]).unwrap().1,
+            [[Value::Int64(i), Value::Int64(i)]],
+            "{sql}"
+        );
+    }
+    let sql = "SELECT * FROM t WHERE v > (SELECT id FROM t WHERE id = 1 FOR UPDATE)";
+    let (result, was_large) = in_parts(&mut s, &parse_one(sql).unwrap(), &[]);
+    assert_eq!((result.unwrap().1.len(), was_large), (1999, false));
 }
 
 /// Only parts of a large table match. Several threads look for them, unless they are many.

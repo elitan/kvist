@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::describe::{columns_of, settle_types};
-use super::known_values::as_if_known;
+use super::known_values::only_needs_row_and_values;
 use super::ordered::{
     IndexWalk, has_odd_keys, is_float, is_sortable_column, plan_index_walk, tag_with_odd_keys,
 };
@@ -747,13 +747,9 @@ impl Session {
             // FOR UPDATE locks all rows before it returns.
             && query.locking.is_none()
             && sel.projection.iter().all(is_certain)
-            && sel.where_clause.as_ref().is_none_or(|w| match has_real_subquery(w) {
-                false => only_needs_row(w),
-                // If it is known when the scan starts, only its value is left, see `known_values`.
-                true => {
-                    only_needs_row(&as_if_known(w)) && Statement::Query(query.clone()).is_read_only()
-                }
-            })
+            // The scan ends early only if all subqueries have become values, see `known_values`. So
+            // none that writes or locks has run then, and it can run again as a whole.
+            && sel.where_clause.as_ref().is_none_or(only_needs_row_and_values)
             // They are computed again when the stream begins.
             && query.order_by.iter().all(|ob| is_plain_key(&ob.expr))
             && is_fixed(&query.limit)
