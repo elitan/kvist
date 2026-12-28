@@ -8,8 +8,75 @@ pub const SUPERBLOCK_A_PAGE: PageId = 1;
 pub const SUPERBLOCK_B_PAGE: PageId = 2;
 pub const FIRST_DATA_PAGE: PageId = 3;
 
+/// Optional PacificA HA trailer stored in bytes `[72..120]` of the 4KB superblock page.
+/// Omitted (all zeros) when all HA fields are zero/default so v0.3.x superblocks remain
+/// byte-for-byte identical and backward-compatible.
+pub const HA_TRAILER_MAGIC: [u8; 4] = *b"KVHA";
+pub const HA_TRAILER_VERSION: u16 = 1;
+/// Core header flag bit stored in bytes `[12..16]` (covered by the core `[0..64]` checksum)
+/// indicating that a valid `[72..120]` HA trailer MUST be present. Prevents a byte-72 torn write
+/// over an older pre-HA slot from silently reverting to `Primary { term: 0 }`.
+const SUPERBLOCK_FLAG_HAS_HA_TRAILER: u32 = 1 << 0;
+const HA_TRAILER_START: usize = 72;
+const HA_TRAILER_END: usize = 120;
+
 /// Counters never get this high. Leaves room to count on without an overflow.
 const MAX_COUNTER: u64 = 1 << 62;
+
+/// PacificA replication role of a storage node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreRole {
+    Primary { term: u64 },
+    Standby { term: u64 },
+    Fenced { fenced_term: u64 },
+}
+
+impl StoreRole {
+    pub const fn is_primary(self) -> bool {
+        matches!(self, Self::Primary { .. })
+    }
+
+    pub const fn is_standby(self) -> bool {
+        matches!(self, Self::Standby { .. })
+    }
+
+    pub const fn is_fenced(self) -> bool {
+        matches!(self, Self::Fenced { .. })
+    }
+
+    /// Returns `true` when the store is not accepting writes (`Standby` or `Fenced`).
+    pub const fn is_in_recovery(self) -> bool {
+        !self.is_primary()
+    }
+
+    pub const fn term(self) -> u64 {
+        match self {
+            Self::Primary { term } | Self::Standby { term } => term,
+            Self::Fenced { fenced_term } => fenced_term,
+        }
+    }
+}
+
+/// Persisted role tag stored in the superblock HA trailer.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SuperblockRole {
+    #[default]
+    Primary = 0,
+    Standby = 1,
+    Fenced = 2,
+}
+
+impl SuperblockRole {
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Primary),
+            1 => Some(Self::Standby),
+            2 => Some(Self::Fenced),
+            _ => None,
+        }
+    }
+}
 
 /// Atomic dual-superblock stored at Page 1 and Page 2.
 /// Checkpoints alternate between A and B so a crash mid-write never corrupts the last valid commit.
@@ -23,6 +90,10 @@ pub struct Superblock {
     pub dag_meta_page: PageId,
     pub dag_meta_len: u64,
     pub wal_checkpoint_lsn: u64,
+    pub cluster_id: u128,
+    pub term: u64,
+    pub fenced_term: u64,
+    pub role: SuperblockRole,
 }
 
 impl Superblock {
@@ -35,13 +106,37 @@ impl Superblock {
             dag_meta_page: 0,
             dag_meta_len: 0,
             wal_checkpoint_lsn: 0,
+            cluster_id: 0,
+            term: 0,
+            fenced_term: 0,
+            role: SuperblockRole::Primary,
+        }
+    }
+
+    pub fn store_role(&self) -> StoreRole {
+        match self.role {
+            SuperblockRole::Primary => StoreRole::Primary { term: self.term },
+            SuperblockRole::Standby => StoreRole::Standby { term: self.term },
+            SuperblockRole::Fenced => StoreRole::Fenced {
+                fenced_term: self.fenced_term,
+            },
         }
     }
 
     pub fn encode(&self) -> [u8; PAGE_SIZE] {
         let mut buf = [0u8; PAGE_SIZE];
+        let has_ha_trailer = self.cluster_id != 0
+            || self.term != 0
+            || self.fenced_term != 0
+            || self.role != SuperblockRole::Primary;
+        let flags = if has_ha_trailer {
+            SUPERBLOCK_FLAG_HAS_HA_TRAILER
+        } else {
+            0
+        };
         buf[0..8].copy_from_slice(&SUPERBLOCK_MAGIC);
         buf[8..12].copy_from_slice(&self.version.to_le_bytes());
+        buf[12..16].copy_from_slice(&flags.to_le_bytes());
         buf[16..24].copy_from_slice(&self.generation.to_le_bytes());
         buf[24..32].copy_from_slice(&self.next_page_id.to_le_bytes());
         buf[32..40].copy_from_slice(&self.commit_seq.to_le_bytes());
@@ -50,6 +145,17 @@ impl Superblock {
         buf[56..64].copy_from_slice(&self.wal_checkpoint_lsn.to_le_bytes());
         let csum = checksum64(&buf[0..64]);
         buf[64..72].copy_from_slice(&csum.to_le_bytes());
+        if has_ha_trailer {
+            buf[72..76].copy_from_slice(&HA_TRAILER_MAGIC);
+            buf[76..78].copy_from_slice(&HA_TRAILER_VERSION.to_le_bytes());
+            buf[78] = self.role as u8;
+            buf[79] = 0;
+            buf[80..96].copy_from_slice(&self.cluster_id.to_le_bytes());
+            buf[96..104].copy_from_slice(&self.term.to_le_bytes());
+            buf[104..112].copy_from_slice(&self.fenced_term.to_le_bytes());
+            let ha_csum = checksum64(&buf[0..112]);
+            buf[112..120].copy_from_slice(&ha_csum.to_le_bytes());
+        }
         buf
     }
 
@@ -68,6 +174,51 @@ impl Superblock {
         if stored_csum != computed {
             return Err(StoreError::CorruptSuperblock("checksum mismatch".into()));
         }
+        let flags = u32::from_le_bytes(buf[12..16].try_into().unwrap());
+        if flags & !SUPERBLOCK_FLAG_HAS_HA_TRAILER != 0 {
+            return Err(StoreError::CorruptSuperblock(format!(
+                "unsupported superblock flags {flags:#x}"
+            )));
+        }
+        let expects_ha_trailer = (flags & SUPERBLOCK_FLAG_HAS_HA_TRAILER) != 0;
+        let (cluster_id, term, fenced_term, role) = if !expects_ha_trailer
+            && buf[HA_TRAILER_START..HA_TRAILER_END]
+                .iter()
+                .all(|&b| b == 0)
+        {
+            (0u128, 0u64, 0u64, SuperblockRole::Primary)
+        } else if buf[72..76] == HA_TRAILER_MAGIC {
+            let ha_version = u16::from_le_bytes(buf[76..78].try_into().unwrap());
+            if ha_version != HA_TRAILER_VERSION {
+                return Err(StoreError::CorruptSuperblock(format!(
+                    "unsupported HA trailer version {ha_version}"
+                )));
+            }
+            let stored_ha_csum = u64::from_le_bytes(buf[112..120].try_into().unwrap());
+            let computed_ha_csum = checksum64(&buf[0..112]);
+            if stored_ha_csum != computed_ha_csum {
+                return Err(StoreError::CorruptSuperblock(
+                    "HA trailer checksum mismatch".into(),
+                ));
+            }
+            if buf[79] != 0 {
+                return Err(StoreError::CorruptSuperblock(format!(
+                    "unsupported HA trailer flags {}",
+                    buf[79]
+                )));
+            }
+            let role = SuperblockRole::from_u8(buf[78]).ok_or_else(|| {
+                StoreError::CorruptSuperblock(format!("invalid HA role tag {}", buf[78]))
+            })?;
+            let cluster_id = u128::from_le_bytes(buf[80..96].try_into().unwrap());
+            let term = u64::from_le_bytes(buf[96..104].try_into().unwrap());
+            let fenced_term = u64::from_le_bytes(buf[104..112].try_into().unwrap());
+            (cluster_id, term, fenced_term, role)
+        } else {
+            return Err(StoreError::CorruptSuperblock(
+                "corrupt superblock HA trailer".into(),
+            ));
+        };
         let sb = Self {
             version,
             generation: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
@@ -76,9 +227,19 @@ impl Superblock {
             dag_meta_page: u64::from_le_bytes(buf[40..48].try_into().unwrap()),
             dag_meta_len: u64::from_le_bytes(buf[48..56].try_into().unwrap()),
             wal_checkpoint_lsn: u64::from_le_bytes(buf[56..64].try_into().unwrap()),
+            cluster_id,
+            term,
+            fenced_term,
+            role,
         };
         let pages = FIRST_DATA_PAGE..sb.next_page_id;
-        let counters = [sb.generation, sb.commit_seq, sb.wal_checkpoint_lsn];
+        let counters = [
+            sb.generation,
+            sb.commit_seq,
+            sb.wal_checkpoint_lsn,
+            sb.term,
+            sb.fenced_term,
+        ];
         if !(FIRST_DATA_PAGE..=MAX_PAGE_ID).contains(&sb.next_page_id)
             || counters.iter().any(|&c| c > MAX_COUNTER)
             || (sb.dag_meta_page != 0 && !pages.contains(&sb.dag_meta_page))
@@ -148,7 +309,18 @@ impl Superblock {
 
     /// Magic and checksum match, i.e. the page was fully written (possibly by a newer version).
     fn is_intact(buf: &[u8; PAGE_SIZE]) -> bool {
-        buf[0..8] == SUPERBLOCK_MAGIC
-            && u64::from_le_bytes(buf[64..72].try_into().unwrap()) == checksum64(&buf[0..64])
+        if buf[0..8] != SUPERBLOCK_MAGIC
+            || u64::from_le_bytes(buf[64..72].try_into().unwrap()) != checksum64(&buf[0..64])
+        {
+            return false;
+        }
+        let flags = u32::from_le_bytes(buf[12..16].try_into().unwrap());
+        let expects_ha_trailer = (flags & SUPERBLOCK_FLAG_HAS_HA_TRAILER) != 0;
+        let trailer = &buf[HA_TRAILER_START..HA_TRAILER_END];
+        if !expects_ha_trailer && trailer.iter().all(|&b| b == 0) {
+            return true;
+        }
+        buf[72..76] == HA_TRAILER_MAGIC
+            && u64::from_le_bytes(buf[112..120].try_into().unwrap()) == checksum64(&buf[0..112])
     }
 }

@@ -2695,6 +2695,12 @@ impl Session {
         isolation: Option<IsolationLevel>,
         read_only: Option<bool>,
     ) -> SqlResult<()> {
+        if read_only == Some(false) && self.store.is_in_recovery() {
+            return Err(SqlError::Pg {
+                code: "25006",
+                message: "cannot set transaction read-write mode during recovery".into(),
+            });
+        }
         let isolation = isolation.unwrap_or_else(|| self.default_isolation_level());
         let read_only = read_only.unwrap_or_else(|| self.default_read_only());
         let snapshot = self.open_read_snapshot()?;
@@ -2798,6 +2804,12 @@ impl Session {
 
     /// A transaction may always become read-only, but only an unused one may start to write.
     fn set_read_only(&mut self, read_only: bool) -> SqlResult<()> {
+        if !read_only && self.store.is_in_recovery() {
+            return Err(SqlError::Pg {
+                code: "25006",
+                message: "cannot set transaction read-write mode during recovery".into(),
+            });
+        }
         if let Some(tx) = self.tx.as_mut() {
             if tx.read_only && !read_only && tx.used {
                 return Err(SqlError::Pg {
@@ -3333,6 +3345,12 @@ impl Session {
                     } else {
                         "off".into()
                     }
+                } else if lower == "in_hot_standby" {
+                    if self.store.is_in_recovery() {
+                        "on".into()
+                    } else {
+                        "off".into()
+                    }
                 } else if lower == "is_superuser" {
                     if self.is_superuser() {
                         "on".into()
@@ -3617,6 +3635,14 @@ impl Session {
         if is_local && self.tx.is_none() {
             return Ok(());
         }
+        if lower == "transaction_read_only" {
+            let desired = match value {
+                Some(raw) => parse_bool_setting(raw.trim().trim_matches('\''))?,
+                None => self.default_read_only(),
+            };
+            self.set_read_only(desired)?;
+            return Ok(());
+        }
         if let Some(raw) = value {
             match lower {
                 "kvist.as_of_commit" => {
@@ -3681,17 +3707,21 @@ impl Session {
     }
 
     fn default_read_only(&self) -> bool {
-        self.settings
-            .get("default_transaction_read_only")
-            .and_then(|s| parse_bool_setting(s.trim().trim_matches('\'')).ok())
-            .unwrap_or(false)
+        self.store.is_in_recovery()
+            || self
+                .settings
+                .get("default_transaction_read_only")
+                .and_then(|s| parse_bool_setting(s.trim().trim_matches('\'')).ok())
+                .unwrap_or(false)
     }
 
     fn is_read_only_tx(&self) -> bool {
-        self.tx
-            .as_ref()
-            .map(|tx| tx.read_only)
-            .unwrap_or_else(|| self.default_read_only())
+        self.store.is_in_recovery()
+            || self
+                .tx
+                .as_ref()
+                .map(|tx| tx.read_only)
+                .unwrap_or_else(|| self.default_read_only())
     }
 
     fn exec_set(&mut self, name: &str, value: &str, is_local: bool) -> SqlResult<QueryResult> {
@@ -10909,6 +10939,7 @@ impl Session {
                         | "pg_get_function_result"
                         | "pg_get_triggerdef"
                         | "pg_trigger_depth"
+                        | "pg_is_in_recovery"
                         | "pg_sleep"
                         | "pg_notify"
                         | "pg_basetype"
@@ -11008,6 +11039,16 @@ impl Session {
                         }
                         self.eval_current_setting(&vals)
                     }
+                    "pg_is_in_recovery" => {
+                        if !vals.is_empty() {
+                            return Err(crate::extensions::undefined_function(
+                                "pg_is_in_recovery",
+                                &vals,
+                            ));
+                        }
+                        count_volatile_call();
+                        Ok(Value::Bool(self.store.is_in_recovery()))
+                    }
                     "set_config" => {
                         count_volatile_call();
                         let Some(key_v) = vals.first().filter(|v| !v.is_null()) else {
@@ -11024,6 +11065,31 @@ impl Session {
                             .unwrap_or(false);
                         if key == "kvist.as_of_commit" {
                             self.ensure_tx_can_move("kvist.as_of_commit")?;
+                        }
+                        if key == "transaction_read_only" {
+                            let desired = match raw_opt.as_deref() {
+                                Some(raw) => parse_bool_setting(raw.trim().trim_matches('\''))?,
+                                None => self.default_read_only(),
+                            };
+                            if !desired && self.store.is_in_recovery() {
+                                return Err(SqlError::Pg {
+                                    code: "25006",
+                                    message:
+                                        "cannot set transaction read-write mode during recovery"
+                                            .into(),
+                                });
+                            }
+                            let canonical = if desired || self.is_read_only_tx() {
+                                "on"
+                            } else {
+                                "off"
+                            };
+                            self.pending_settings.borrow_mut().push((
+                                key,
+                                Some(canonical.to_string()),
+                                is_local,
+                            ));
+                            return Ok(Value::Text(canonical.into()));
                         }
                         // Checked before any changes of the statement are committed.
                         let raw_opt = match raw_opt {
@@ -11590,10 +11656,8 @@ impl Session {
                     // A function may have changed it.
                     let fork = self.fork.borrow();
                     let settings = fork.as_ref().map_or(&self.settings, |f| &f.settings);
-                    settings
-                        .get(&key)
-                        .cloned()
-                        .or_else(|| self.dynamic_setting(&key))
+                    self.dynamic_setting(&key)
+                        .or_else(|| settings.get(&key).cloned())
                         .or_else(|| fixed_setting(&key).map(str::to_string))
                 }
             }
@@ -11666,6 +11730,13 @@ impl Session {
             }
             "default_transaction_read_only" => {
                 if self.default_read_only() {
+                    "on".into()
+                } else {
+                    "off".into()
+                }
+            }
+            "in_hot_standby" => {
+                if self.store.is_in_recovery() {
                     "on".into()
                 } else {
                     "off".into()
@@ -15382,6 +15453,7 @@ fn is_session_function(name: &str) -> bool {
             | "pg_get_function_result"
             | "pg_get_triggerdef"
             | "pg_trigger_depth"
+            | "pg_is_in_recovery"
             | "pg_sleep"
             | "pg_notify"
             | "pg_basetype"

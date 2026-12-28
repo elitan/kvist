@@ -23,6 +23,17 @@ impl Session {
                 message: "LOCK TABLE can only be used in transaction blocks".into(),
             });
         }
+        if !matches!(
+            lock.mode,
+            TableLockMode::AccessShare | TableLockMode::RowShare
+        ) {
+            if self.is_as_of_pinned() {
+                return Err(pinned_error());
+            }
+            if self.is_read_only_tx() {
+                return Err(read_only_error());
+            }
+        }
         let find = |s: &Self| -> SqlResult<Vec<(u32, String)>> {
             let tables = lock.tables.iter();
             let find = |(schema, name): &(Option<String>, String)| {

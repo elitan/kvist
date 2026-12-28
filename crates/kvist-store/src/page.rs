@@ -124,6 +124,27 @@ pub fn checksum64_prefix16(hdr16: &[u8; 16], payload: &[u8]) -> u64 {
     a ^ b.rotate_left(13)
 }
 
+/// Zero-copy checksum over a 24-byte WAL v2 header prefix and payload slice.
+#[inline]
+pub fn checksum64_prefix24(hdr24: &[u8; 24], payload: &[u8]) -> u64 {
+    let mut h = Hasher128::new(0x4b56_5354_4348_4b31);
+    h.update_u64((24 + payload.len()) as u64);
+    h.update_u64(u64::from_le_bytes(hdr24[0..8].try_into().unwrap()));
+    h.update_u64(u64::from_le_bytes(hdr24[8..16].try_into().unwrap()));
+    h.update_u64(u64::from_le_bytes(hdr24[16..24].try_into().unwrap()));
+    let (chunks, rem) = payload.as_chunks::<8>();
+    for &c in chunks {
+        h.update_u64(u64::from_le_bytes(c));
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        h.update_u64(u64::from_le_bytes(tail));
+    }
+    let Hash128(a, b) = h.finish();
+    a ^ b.rotate_left(13)
+}
+
 /// Raw 4KB slotted CoW page.
 ///
 /// Header layout (64 bytes):
