@@ -11,8 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: ddl1, sha: fe0094a53868fb68723cf4d795b7072c4539d617, with: "" }
-          - { name: main-602, sha: 6028bc09786e085321b2447040578c9b5b8ca387, with: "" }
+          - { name: uniq1, sha: a03eaabea1ddb38816ec2800dfd54ce3d9279455, with: "" }
+          - { name: budget1, sha: 7a878cb570ce0bdb77b34dc2a15ad4a8c09e4aa1, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
