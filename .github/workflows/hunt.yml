@@ -11,8 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: jg-main, sha: 66dcd3c82496707b381749ab8a2fe363c245e079, with: "" }
-          - { name: jg, sha: c2f3f017c9b2ab139ccb14185757cb5ddea2c218, with: "" }
+          - { name: hashf, sha: 99015f321264440d0a1695fec9b3c1acd16e7e2a, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
