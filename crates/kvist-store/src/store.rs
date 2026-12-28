@@ -4660,10 +4660,45 @@ impl KvistStore {
 
     // ---- Branching / Snapshot / Time-Travel / Diff / Merge API ----
 
+    /// Resolve the source commit and create `name` atomically under `write_state`, so a concurrent
+    /// commit + vacuum cannot prune the source commit between lookup and creation.
+    fn create_branch_from(
+        &self,
+        name: &str,
+        find: impl FnOnce() -> Result<CommitId>,
+    ) -> Result<CommitId> {
+        #[cfg(test)]
+        run_before_branch_create_hook();
+        let op = WalOp::CreateBranch {
+            name: name.to_string(),
+            from_commit: CommitId(0),
+            timestamp_ms: 0,
+        };
+        let staged = self.stage(
+            op,
+            |op| {
+                if let WalOp::CreateBranch {
+                    from_commit,
+                    timestamp_ms,
+                    ..
+                } = op
+                {
+                    *from_commit = find()?;
+                    *timestamp_ms = self.shared.clock.now_ms();
+                }
+                Ok::<_, StoreError>(())
+            },
+            || {},
+        )?;
+        let cid = staged.commit;
+        staged.wait()?;
+        Ok(cid.unwrap())
+    }
+
     pub fn create_branch(&self, name: &str, from_branch: &str) -> Result<CommitId> {
-        let from_commit = self.shared.dag.read().branch(from_branch)?.head;
-        let ts = self.shared.clock.now_ms();
-        self.create_branch_at_commit(name, from_commit, ts)
+        self.create_branch_from(name, || {
+            Ok(self.shared.dag.read().branch(from_branch)?.head)
+        })
     }
 
     pub fn create_branch_at_time(
@@ -4672,9 +4707,7 @@ impl KvistStore {
         from_branch: &str,
         timestamp_ms: u64,
     ) -> Result<CommitId> {
-        let from_commit = self.commit_at_time(from_branch, timestamp_ms)?;
-        let ts = self.shared.clock.now_ms();
-        self.create_branch_at_commit(name, from_commit, ts)
+        self.create_branch_from(name, || self.commit_at_time(from_branch, timestamp_ms))
     }
 
     fn commit_at_time(&self, branch: &str, timestamp_ms: u64) -> Result<CommitId> {
@@ -4817,13 +4850,31 @@ impl KvistStore {
     }
 
     pub fn create_snapshot(&self, name: &str, branch: &str) -> Result<CommitId> {
-        let commit = self.shared.dag.read().branch(branch)?.head;
-        let ts = self.shared.clock.now_ms();
-        let cid = self.execute_wal_op(WalOp::CreateSnapshot {
+        #[cfg(test)]
+        run_before_branch_create_hook();
+        let op = WalOp::CreateSnapshot {
             name: name.to_string(),
-            commit,
-            timestamp_ms: ts,
-        })?;
+            commit: CommitId(0),
+            timestamp_ms: 0,
+        };
+        let staged = self.stage(
+            op,
+            |op| {
+                if let WalOp::CreateSnapshot {
+                    commit,
+                    timestamp_ms,
+                    ..
+                } = op
+                {
+                    *commit = self.shared.dag.read().branch(branch)?.head;
+                    *timestamp_ms = self.shared.clock.now_ms();
+                }
+                Ok::<_, StoreError>(())
+            },
+            || {},
+        )?;
+        let cid = staged.commit;
+        staged.wait()?;
         Ok(cid.unwrap())
     }
 
@@ -7116,8 +7167,15 @@ mod online_shrink_tests {
     /// reads, and `drop(store)` must never deadlock.
     #[test]
     fn concurrent_vacuum_checkpoint_branch_delete_and_close_never_deadlock() {
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             for round in 0..3u32 {
                 let data = Arc::new(SimIo::new());
                 let wal = Arc::new(SimIo::new());
@@ -7143,6 +7201,7 @@ mod online_shrink_tests {
                 std::thread::scope(|sc| {
                     // Branch create / write / delete loop.
                     sc.spawn(|| {
+                        let _guard = StopOnDrop(&stop);
                         for b in 0..20u32 {
                             let name = format!("tmp-{b}");
                             store.create_branch(&name, "main").unwrap();
@@ -7154,16 +7213,17 @@ mod online_shrink_tests {
                             }
                             store.delete_branch(&name).unwrap();
                         }
-                        stop.store(true, Ordering::Relaxed);
                     });
                     // Concurrent vacuums.
                     sc.spawn(|| {
+                        let _guard = StopOnDrop(&stop);
                         while !stop.load(Ordering::Relaxed) {
                             store.vacuum().unwrap();
                         }
                     });
                     // Concurrent checkpoints + checkpoint readers.
                     sc.spawn(|| {
+                        let _guard = StopOnDrop(&stop);
                         while !stop.load(Ordering::Relaxed) {
                             store.checkpoint().unwrap();
                             let _ = store.read_checkpoint().unwrap();
@@ -7171,6 +7231,7 @@ mod online_shrink_tests {
                     });
                     // Concurrent point reads & main commits.
                     sc.spawn(|| {
+                        let _guard = StopOnDrop(&stop);
                         let mut i = 0u32;
                         while !stop.load(Ordering::Relaxed) {
                             clock.advance(1);
@@ -7186,8 +7247,150 @@ mod online_shrink_tests {
             }
             let _ = done_tx.send(());
         });
-        done_rx
-            .recv_timeout(Duration::from_secs(30))
-            .expect("deadlock across vacuum + checkpoint + branch delete + close");
+        match done_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(()) => handle.join().unwrap(),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if let Err(payload) = handle.join() {
+                    std::panic::resume_unwind(payload);
+                }
+                panic!("worker thread exited without signaling completion");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("deadlock across vacuum + checkpoint + branch delete + close");
+            }
+        }
+    }
+
+    /// Deterministic regression test: force a commit + vacuum (with zero history retention) right
+    /// before `create_branch`, `create_branch_at_time`, and `create_snapshot` acquire `write_state`,
+    /// pruning the prior head. All three must resolve the commit under `write_state` instead of
+    /// failing with `CommitNotFound`.
+    #[test]
+    fn create_branch_and_snapshot_survive_commit_and_vacuum_race() {
+        let data = Arc::new(SimIo::new());
+        let wal = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(1_000_000));
+        let store = KvistStore::open_with_io(
+            data,
+            wal,
+            clock.clone(),
+            StoreConfig {
+                cache_pages: Some(128),
+                history_retention: Some(Duration::ZERO),
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+
+        let c1 = store.put("main", b"k".to_vec(), b"v1".to_vec()).unwrap();
+        store.checkpoint().unwrap();
+
+        // 1. `create_branch`: hook advances `main` to `c2` and vacuums `c1` away before lock.
+        {
+            let st = store.clone();
+            let clk = clock.clone();
+            set_before_branch_create_hook(move || {
+                clk.advance(10);
+                st.put("main", b"k".to_vec(), b"v2".to_vec()).unwrap();
+                clk.advance(10);
+                st.vacuum().unwrap();
+                assert!(
+                    matches!(st.read_commit(c1), Err(StoreError::CommitNotFound(_))),
+                    "expected c1 ({c1:?}) to be pruned by zero-retention vacuum"
+                );
+            });
+        }
+        let b_head = store.create_branch("feat", "main").unwrap();
+        assert_eq!(b_head, store.branch_head("main").unwrap());
+        assert_eq!(
+            store.get("feat", b"k").unwrap().as_deref(),
+            Some(&b"v2"[..])
+        );
+        store.delete_branch("feat").unwrap();
+
+        // 2. `create_snapshot`: hook advances `main` to `c3` and vacuums `c2` away before lock.
+        let c2 = store.branch_head("main").unwrap();
+        {
+            let st = store.clone();
+            let clk = clock.clone();
+            set_before_branch_create_hook(move || {
+                clk.advance(10);
+                st.put("main", b"k".to_vec(), b"v3".to_vec()).unwrap();
+                clk.advance(10);
+                st.vacuum().unwrap();
+                assert!(
+                    matches!(st.read_commit(c2), Err(StoreError::CommitNotFound(_))),
+                    "expected c2 ({c2:?}) to be pruned by zero-retention vacuum"
+                );
+            });
+        }
+        let s_cid = store.create_snapshot("snap1", "main").unwrap();
+        assert_eq!(s_cid, store.branch_head("main").unwrap());
+        assert_eq!(
+            store
+                .read_snapshot("snap1")
+                .unwrap()
+                .get(b"k")
+                .unwrap()
+                .as_deref(),
+            Some(&b"v3"[..])
+        );
+        store.delete_snapshot("snap1").unwrap();
+
+        // 3. `create_branch_at_time`: hook prunes `c3` at `t3`; call resolves under `write_state`
+        //    and reports `HistoryPruned` cleanly instead of `CommitNotFound`.
+        let t3 = clock.now_ms();
+        let c3 = store.branch_head("main").unwrap();
+        {
+            let st = store.clone();
+            let clk = clock.clone();
+            set_before_branch_create_hook(move || {
+                clk.advance(10);
+                st.put("main", b"k".to_vec(), b"v4".to_vec()).unwrap();
+                clk.advance(10);
+                st.vacuum().unwrap();
+                assert!(
+                    matches!(st.read_commit(c3), Err(StoreError::CommitNotFound(_))),
+                    "expected c3 ({c3:?}) to be pruned by zero-retention vacuum"
+                );
+            });
+        }
+        let err = store.create_branch_at_time("pitr", "main", t3).unwrap_err();
+        assert!(
+            matches!(err, StoreError::HistoryPruned { .. }),
+            "expected HistoryPruned after pruned timestamp, got {err:?}"
+        );
+
+        // 4. Deleted source branch during race returns `BranchNotFound` cleanly.
+        store.create_branch("src", "main").unwrap();
+        {
+            let st = store.clone();
+            set_before_branch_create_hook(move || {
+                st.delete_branch("src").unwrap();
+            });
+        }
+        let err = store.create_branch("child", "src").unwrap_err();
+        assert!(
+            matches!(err, StoreError::BranchNotFound(ref n) if n == "src"),
+            "expected BranchNotFound(\"src\"), got {err:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_BRANCH_CREATE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_before_branch_create_hook(f: impl FnOnce() + 'static) {
+    BEFORE_BRANCH_CREATE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(test)]
+fn run_before_branch_create_hook() {
+    if let Some(f) = BEFORE_BRANCH_CREATE_HOOK.with(|slot| slot.borrow_mut().take()) {
+        f();
     }
 }
