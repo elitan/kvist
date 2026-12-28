@@ -650,7 +650,7 @@ fn object_of(kind: CatalogKind, raw: &[u8], side: &Side<'_>) -> SqlResult<Object
             object.stored = json(&t);
         }
         CatalogKind::View => {
-            let mut v: ViewSchema = from_json(raw)?;
+            let mut v = read_view(raw)?;
             v.triggers.sort_by(|a, b| a.name.cmp(&b.name));
             let name = relation(&v.schema, &v.name);
             object.name = label(&v.schema, &v.name);

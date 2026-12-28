@@ -1,0 +1,227 @@
+//! Tables of the same name in different schemas, in one statement. The expected results are those of
+//! PostgreSQL 18.
+
+mod common;
+
+use common::{code, q, run, sess, store, store_views};
+use kvist_sql::catalog::{TableSchema, table_catalog_key};
+use kvist_sql::{DataType, Session, Value, parse_one};
+
+const TABLES: &str = "CREATE SCHEMA sales; CREATE SCHEMA archive;
+    CREATE TABLE sales.orders (id int PRIMARY KEY, customer int, total int, state text);
+    CREATE TABLE archive.orders (id int PRIMARY KEY, customer int, total int, state text);
+    CREATE TABLE orders (id int PRIMARY KEY, customer int, total int, state text);
+    INSERT INTO sales.orders VALUES (1, 7, 10, 'new'), (2, 3, 20, 'new'), (3, 7, 30, 'new'),
+        (4, 4, 40, 'new'), (9, 3, 90, 'new');
+    INSERT INTO archive.orders VALUES (1, 7, 11, 'a'), (2, 7, 22, 'a'), (3, 4, 30, 'a'),
+        (5, 3, 55, 'a'), (9, 9, 99, 'a');
+    INSERT INTO orders VALUES (1, 7, 100, 'p'), (2, 7, 200, 'p'), (3, 4, 300, 'p');";
+
+fn orders() -> Session {
+    let mut s = sess(&store());
+    run(&mut s, TABLES);
+    s
+}
+
+#[test]
+fn delete_only_deletes_the_rows_that_exist_in_the_other_table() {
+    let mut s = orders();
+    run(
+        &mut s,
+        "DELETE FROM sales.orders WHERE EXISTS (SELECT 1 FROM archive.orders
+         WHERE archive.orders.id = sales.orders.id AND archive.orders.customer = 7)",
+    );
+    assert_eq!(
+        q(&mut s, "SELECT id FROM sales.orders ORDER BY id"),
+        "3;4;9"
+    );
+}
+
+const JOIN: &str = "FROM sales.orders JOIN archive.orders ON sales.orders.id = archive.orders.id";
+
+/// The golden tests have many more, with the results of PostgreSQL.
+#[test]
+fn no_name_is_taken_for_the_table_of_another_schema() {
+    let mut s = orders();
+    for (sql, want) in [
+        (
+            "DELETE FROM sales.orders WHERE archive.orders.id = 1",
+            "42P01",
+        ),
+        (
+            "UPDATE sales.orders SET total = public.orders.total",
+            "42P01",
+        ),
+        ("SELECT archive.orders.* FROM sales.orders", "42P01"),
+        (
+            "SELECT id FROM sales.orders GROUP BY archive.orders.id",
+            "42P01",
+        ),
+        (
+            "SELECT orders.id FROM sales.orders, archive.orders",
+            "42P09",
+        ),
+        (
+            "DELETE FROM sales.orders WHERE other.sales.orders.id = 1",
+            "0A000",
+        ),
+        (
+            "DELETE FROM sales.orders WHERE a.b.sales.orders.id = 1",
+            "42601",
+        ),
+        (
+            "CREATE INDEX i ON sales.orders ((archive.orders.id + 1))",
+            "42P01",
+        ),
+        (
+            "ALTER TABLE sales.orders ADD CHECK (archive.orders.id > 0)",
+            "42P01",
+        ),
+    ] {
+        assert_eq!(code(&mut s, sql), want, "{sql}");
+    }
+    let database = s.database().to_string();
+    let sql = format!("DELETE FROM sales.orders WHERE {database}.sales.orders.id = 1");
+    run(&mut s, &sql);
+    assert_eq!(q(&mut s, "SELECT count(*) FROM sales.orders"), "4");
+}
+
+#[test]
+fn a_prepared_statement_with_parameters_reads_the_right_table() {
+    let mut s = orders();
+    let sql = format!(
+        "SELECT sales.orders.id, archive.orders.state {JOIN} WHERE archive.orders.customer = $1"
+    );
+    let stmt = parse_one(&sql).unwrap();
+    assert_eq!(
+        s.parameter_types(&stmt, &[]).unwrap(),
+        [Some(DataType::Int4)]
+    );
+    for (customer, want) in [(7, 2), (9, 1), (3, 0)] {
+        let rows = s
+            .execute_stmt(&stmt, &[Value::Int64(customer)])
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), want, "{customer}");
+    }
+    // Which table this is depends on the search path of each run.
+    run(&mut s, "SET search_path = sales");
+    let sql = "SELECT count(*) FROM orders WHERE EXISTS (SELECT 1 FROM archive.orders
+        WHERE archive.orders.id = $1 AND archive.orders.id = sales.orders.id)";
+    let stmt = parse_one(sql).unwrap();
+    let res = s.execute_stmt(&stmt, &[Value::Int64(4)]).unwrap();
+    assert_eq!(res.rows, [[Value::Int64(0)]]);
+    run(&mut s, "SET search_path = public");
+    let err = s.execute_stmt(&stmt, &[Value::Int64(4)]).unwrap_err();
+    assert_eq!(err.sqlstate(), "42P01");
+}
+
+#[test]
+fn copy_reads_the_right_table() {
+    let mut s = orders();
+    let sql = format!(
+        "COPY (SELECT sales.orders.total, archive.orders.total {JOIN} ORDER BY sales.orders.id) TO STDOUT"
+    );
+    let mut out = s.begin_copy_out(&parse_one(&sql).unwrap()).unwrap();
+    let mut rows = Vec::new();
+    while let Some(part) = s.copy_out_rows(&mut out).unwrap() {
+        rows.extend(part);
+    }
+    let want = [(10, 11), (20, 22), (30, 30), (90, 99)];
+    let want = want.map(|(new, old)| [Value::Int64(new), Value::Int64(old)]);
+    assert_eq!(rows, want);
+}
+
+#[test]
+fn for_update_of_a_name_locks_all_tables_that_have_it() {
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s, TABLES);
+    run(&mut s, "BEGIN");
+    q(
+        &mut s,
+        &format!("SELECT sales.orders.id {JOIN} WHERE sales.orders.id = 1 FOR UPDATE OF orders"),
+    );
+    let mut other = sess(&st);
+    for table in ["sales.orders", "archive.orders"] {
+        let sql = |id| format!("SELECT id FROM {table} WHERE id = {id} FOR UPDATE NOWAIT");
+        assert_eq!(code(&mut other, &sql(1)), "55P03", "{table}");
+        assert_eq!(q(&mut other, &sql(2)), "2", "{table}");
+    }
+}
+
+/// Two tables of the same name get aliases that nobody may see.
+#[test]
+fn errors_and_plans_show_the_names_that_were_written() {
+    let mut s = orders();
+    for sql in [
+        format!("SELECT sales.orders.nope {JOIN}"),
+        format!("SELECT sales.orders.nope, $1 {JOIN}"),
+        format!("SELECT sales.orders.id, archive.orders.id {JOIN} GROUP BY sales.orders.id"),
+        format!("SELECT total {JOIN}"),
+        format!("SELECT id / 0 {JOIN}"),
+        format!("SELECT sales.orders.id::uuid {JOIN}"),
+        format!("SELECT 1 {JOIN} JOIN archive.orders ON true"),
+    ] {
+        let err = s.execute_sql(&sql).unwrap_err();
+        assert!(!format!("{err:?}").contains("\\0"), "{sql}: {err:?}");
+    }
+    let copy = parse_one(&format!("COPY (SELECT sales.orders.nope {JOIN}) TO STDOUT")).unwrap();
+    let Err(err) = s.begin_copy_out(&copy) else {
+        panic!("this column does not exist");
+    };
+    assert_eq!(err.sqlstate(), "42703");
+    assert!(!format!("{err:?}").contains("\\0"), "{err:?}");
+    let plan = q(
+        &mut s,
+        &format!("EXPLAIN SELECT * {JOIN} WHERE archive.orders.id = 1"),
+    );
+    assert!(plan.contains("orders") && !plan.contains('\0'), "{plan}");
+    let res = s.execute_sql(&format!("SELECT * {JOIN}")).unwrap();
+    let names: Vec<_> = res[0].columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names[..4], names[4..]);
+}
+
+/// Older versions stored the names in views and constraints as they were written.
+#[test]
+fn stored_names_of_older_versions_still_work() {
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s, TABLES);
+    let both = format!("SELECT sales.orders.total, archive.orders.total AS old {JOIN}");
+    store_views(
+        &st,
+        &[
+            (
+                "one",
+                "SELECT public.orders.id FROM orders WHERE public.orders.customer = 7",
+            ),
+            ("both", &both),
+            (
+                "unsure",
+                "SELECT orders.id FROM orders WHERE EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = 5)",
+            ),
+        ],
+    );
+    assert_eq!(q(&mut s, "SELECT * FROM one ORDER BY id"), "1;2");
+    assert_eq!(
+        q(&mut s, "SELECT * FROM both ORDER BY old"),
+        "10|11;20|22;30|30;90|99"
+    );
+    // It is not certain that they are two tables, so this is an error and never a wrong row.
+    assert_eq!(code(&mut s, "SELECT * FROM unsure"), "42P01");
+
+    run(&mut s, "CREATE TABLE c (id int, CHECK (id > 0))");
+    let key = table_catalog_key("c");
+    let raw = st.get("main", &key).unwrap().unwrap();
+    let mut table: TableSchema = serde_json::from_slice(&raw).unwrap();
+    let kvist_sql::ast::Expr::Binary { left, .. } = &mut table.check_constraints[0] else {
+        panic!("{:?}", table.check_constraints);
+    };
+    **left = kvist_sql::ast::Expr::CompoundIdent(vec!["public".into(), "c".into(), "id".into()]);
+    st.put("main", key, serde_json::to_vec(&table).unwrap())
+        .unwrap();
+    let mut s = sess(&st);
+    run(&mut s, "INSERT INTO c VALUES (1)");
+    assert_eq!(code(&mut s, "INSERT INTO c VALUES (0)"), "23514");
+}

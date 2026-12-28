@@ -322,7 +322,7 @@ fn a_view_does_not_follow_the_search_path() {
     run(
         &mut s,
         "CREATE VIEW other.mixed AS SELECT o.id, o.at, u.name FROM orders o JOIN public.users u ON u.id = o.user_id;
-         CREATE VIEW other.twice AS SELECT public.orders.id, public.orders.at, orders.id AS mine
+         CREATE VIEW other.twice AS SELECT public.orders.id, public.orders.at, other.orders.id AS mine
              FROM public.orders JOIN other.orders ON other.orders.id = public.orders.id + 5000",
     );
     for path in ["other, public", "public, other", "public"] {

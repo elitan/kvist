@@ -445,7 +445,7 @@ impl Renamer<'_> {
                 }
             },
             Expr::CompoundIdent(parts) => match &parts[..] {
-                [.., q, name] if is_own(q) => match self.column(name) {
+                [q, name] if is_own(q) => match self.column(name) {
                     Some(column) => column,
                     None => return false,
                 },
@@ -691,7 +691,7 @@ impl Session {
             Expr::Identifier(name) if is_own(name) && position(name).is_none() => return false,
             Expr::Identifier(name) => (None, name),
             Expr::CompoundIdent(parts) => match &parts[..] {
-                [.., q, name] => (Some(q.as_str()), name),
+                [q, name] => (Some(q.as_str()), name),
                 _ => return false,
             },
             Expr::Wildcard | Expr::Default => return false,
@@ -1027,7 +1027,7 @@ impl Session {
         let mut condition = None;
         for &c in &conjuncts {
             let reads = OuterReads::default();
-            let is_early = !uses_left(c, left, "")
+            let is_early = !uses_left(c, left)
                 && early.compile(c, &names, &reads).is_some()
                 && (reads.is_empty() || self.may_use_outer(&early.outer));
             // This only looks at the names.

@@ -202,7 +202,7 @@ fn eval_ref<'a>(expr: &'a Expr, env: &RowEnv<'a>) -> SqlResult<Cow<'a, Value>> {
         Expr::Param(n) => env.params.get(n.saturating_sub(1)),
         Expr::Identifier(name) => env.own_column(None, name)?,
         Expr::CompoundIdent(parts) => match &parts[..] {
-            [.., table, name] if name != "*" => env.own_column(Some(table), name)?,
+            [table, name] if name != "*" => env.own_column(Some(table), name)?,
             _ => None,
         },
         _ => None,
@@ -250,17 +250,13 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
             .cloned()
             .ok_or_else(|| SqlError::invalid_value(format!("missing parameter ${n}"))),
         Expr::Identifier(name) => env.lookup(None, name),
-        Expr::CompoundIdent(parts) => {
-            if parts.len() == 2 {
-                env.lookup(Some(&parts[0]), &parts[1])
-            } else if parts.len() >= 3 {
-                env.lookup(Some(&parts[parts.len() - 2]), &parts[parts.len() - 1])
-            } else if let Some(first) = parts.first() {
-                env.lookup(None, first)
-            } else {
-                Err(SqlError::syntax("empty identifier"))
-            }
-        }
+        Expr::CompoundIdent(parts) => match &parts[..] {
+            [table, name] => env.lookup(Some(table), name),
+            [name] => env.lookup(None, name),
+            // `same_names` has settled those with a schema.
+            [.., table, _] => Err(SqlError::missing_from_clause(table)),
+            [] => Err(SqlError::syntax("empty identifier")),
+        },
         Expr::Unary { op, expr } => eval_unary(*op, eval_expr(expr, env)?),
         Expr::Binary { left, op, right } => {
             // Short-circuit SQL three-valued logic for AND / OR

@@ -564,9 +564,9 @@ fn names_in_order_by_mean_the_same_as_ever() {
         ),
         // These two have the same name.
         (
-            "SELECT z FROM orders JOIN x.orders ON x.orders.z = 2805 ORDER BY orders.at DESC"
+            "SELECT z FROM orders JOIN x.orders ON x.orders.z = 2805 ORDER BY public.orders.at DESC"
                 .into(),
-            false,
+            true,
         ),
         (
             "SELECT z FROM orders o JOIN x.orders p ON p.id = o.id ORDER BY o.at DESC".into(),

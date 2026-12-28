@@ -24,7 +24,8 @@ use crate::ast::{
 };
 use crate::catalog::ColumnInfo;
 use crate::error::{SqlError, SqlResult};
-use crate::parser::{base_name, parse_one};
+use crate::parser::{base_name, parse_unsettled, settle_certain};
+use crate::same_names::star_parts;
 use crate::types::Value;
 
 /// How the parser writes `ROW(...)` and `(a, b)`.
@@ -332,8 +333,9 @@ impl<'a> Binder<'a> {
     }
 
     fn bind(&mut self, source: &str, kind: SqlKind) -> SqlResult<Bound> {
-        let mut stmt = parse_one(source)?;
+        let mut stmt = parse_unsettled(source)?;
         self.statement(&mut stmt)?;
+        settle_certain(&mut stmt);
         let params = std::mem::take(&mut self.params);
         if kind == SqlKind::Command {
             let plan = Plan::Statement(Box::new(stmt));
@@ -666,7 +668,8 @@ impl<'a> Binder<'a> {
             match &mut item {
                 SelectItem::Wildcard => {}
                 SelectItem::QualifiedWildcard(name) => {
-                    if let Some(variable) = self.lookup_star(std::slice::from_ref(name)) {
+                    let name: Vec<String> = star_parts(name).into_iter().map(Into::into).collect();
+                    if let Some(variable) = self.lookup_star(&name) {
                         let columns = self.expand(variable).into_iter();
                         out.extend(columns.map(|(expr, alias)| SelectItem::Expr { expr, alias }));
                         continue;
@@ -1133,7 +1136,8 @@ impl<'a> Binder<'a> {
                     out.extend(sources.iter().flat_map(|s| s.columns.iter().cloned()));
                 }
                 SelectItem::QualifiedWildcard(name) => {
-                    let named = sources.iter().filter(|s| s.alias.as_ref() == Some(name));
+                    let name = star_parts(name).pop();
+                    let named = sources.iter().filter(|s| s.alias.as_deref() == name);
                     out.extend(named.flat_map(|s| s.columns.iter().cloned()));
                 }
                 SelectItem::Expr { expr, alias } => {

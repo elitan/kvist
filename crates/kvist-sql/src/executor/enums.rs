@@ -416,8 +416,8 @@ impl Walk<'_> {
                 None => scope.row(name),
             },
             Expr::CompoundIdent(parts) => match &parts[..] {
-                [.., table, star] if star == "*" => scope.row(table),
-                [.., table, name] => scope.column(Some(table), name)?.ty.clone(),
+                [table, star] if star == "*" => scope.row(table),
+                [table, name] => scope.column(Some(table), name)?.ty.clone(),
                 _ => None,
             },
             Expr::Cast {

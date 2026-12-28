@@ -320,6 +320,7 @@ impl Session {
     }
 
     pub fn begin_copy_out(&mut self, stmt: &Statement) -> SqlResult<CopyOut> {
+        let stmt = &*self.settled(stmt)?;
         let Statement::CopyToStdout { source, format } = stmt else {
             return Err(SqlError::internal("not a COPY TO statement"));
         };
@@ -329,12 +330,13 @@ impl Session {
                 CopySource::Query(q) => {
                     s.set_ctid_use(query_uses_ctid(q));
                     let stmt = Statement::Query((**q).clone());
-                    s.check_statement(&stmt)?;
-                    let (first, rest) = match s.can_stream_query(q) {
+                    as_written(s.check_statement(&stmt))?;
+                    let res = match s.can_stream_query(q) {
                         true => s.read_first_part(q, &[], |s, offer| s.exec_query(q, &[], offer)),
                         false => s.exec_query(q, &[], None).map(|r| (r, None)),
                     }
-                    .map_err(|e| s.explain_column(&stmt, e))?;
+                    .map_err(|e| s.explain_column(&stmt, e));
+                    let (first, rest) = as_written(res)?;
                     Ok((
                         first.columns,
                         CopyRows::Query(first.rows, rest.map(Box::new)),

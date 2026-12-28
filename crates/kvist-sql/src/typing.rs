@@ -235,6 +235,20 @@ impl TypeEnv<'_> {
             || self.parent.is_some_and(|p| p.any_column(found))
     }
 
+    /// Whether the innermost table with this name has the column. `None` if there is no such table.
+    fn has_column_in(&self, table: &str, column: &str) -> Option<bool> {
+        let find = |names: &[(Option<String>, String)]| {
+            let is_it =
+                |q: &Option<String>| q.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(table));
+            let mut own = names.iter().filter(|(q, _)| is_it(q)).peekable();
+            own.peek()?;
+            Some(column == "*" || own.any(|(_, n)| n.eq_ignore_ascii_case(column)))
+        };
+        find(self.names)
+            .or_else(|| self.parent?.has_column_in(table, column))
+            .or_else(|| self.outer.iter().rev().find_map(|row| find(&row.names)))
+    }
+
     /// Fails if `expr` is the name of a column that does not exist.
     pub(crate) fn check_name(&self, expr: &Expr) -> SqlResult<()> {
         let is = |q: Option<&str>, name: &str| q.is_some_and(|q| q.eq_ignore_ascii_case(name));
@@ -246,17 +260,18 @@ impl TypeEnv<'_> {
                 Err(SqlError::undefined_column(name))
             }
             Expr::CompoundIdent(parts) => {
-                let [.., table, name] = &parts[..] else {
-                    return Ok(());
+                let [table, name] = &parts[..] else {
+                    // `same_names` has settled those with a schema.
+                    return match &parts[..] {
+                        [.., table, _] => Err(SqlError::missing_from_clause(table)),
+                        _ => Ok(()),
+                    };
                 };
-                if self.any_column(&|q, n| {
-                    is(q, table) && (name == "*" || n.eq_ignore_ascii_case(name))
-                }) {
-                    Ok(())
-                } else if self.any_column(&|q, _| is(q, table)) {
-                    Err(SqlError::undefined_column_in(table, name))
-                } else {
-                    Err(SqlError::missing_from_clause(table))
+                // The innermost table with this name hides those further out.
+                match self.has_column_in(table, name) {
+                    Some(true) => Ok(()),
+                    Some(false) => Err(SqlError::undefined_column_in(table, name)),
+                    None => Err(SqlError::missing_from_clause(table)),
                 }
             }
             _ => Ok(()),
@@ -270,7 +285,7 @@ impl TypeEnv<'_> {
         match expr {
             Expr::Identifier(name) if self.is_table(name) => Some(name),
             Expr::CompoundIdent(parts) => match &parts[..] {
-                [.., table, star] if star == "*" => Some(table),
+                [table, star] if star == "*" => Some(table),
                 _ => None,
             },
             _ => None,
@@ -945,10 +960,10 @@ fn type_of(expr: &Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> Option<T> {
             (env.column(None, name)).or_else(|| env.row_type(name).map(T::Composite))
         }
         Expr::CompoundIdent(parts) => match &parts[..] {
-            [.., q, star] if star == "*" => env.row_type(q).map(T::Composite),
-            [.., q, name] => env.column(Some(q), name),
+            [q, star] if star == "*" => env.row_type(q).map(T::Composite),
+            [q, name] => env.column(Some(q), name),
             [name] => env.column(None, name),
-            [] => None,
+            _ => None,
         },
         Expr::Binary { left, op, right } => match op {
             BinaryOp::Mod if is_text_literal(left) && is_text_literal(right) => Some(T::Bool),

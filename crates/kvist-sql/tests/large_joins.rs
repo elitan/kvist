@@ -349,7 +349,9 @@ fn which_joins_run_in_parts() {
     run(&mut s, LARGE);
     run(
         &mut s,
-        "CREATE TABLE nums (num INT PRIMARY KEY); INSERT INTO nums SELECT generate_series(0, 999)",
+        "CREATE TABLE nums (num INT PRIMARY KEY); INSERT INTO nums SELECT generate_series(0, 999);
+         CREATE SCHEMA old; CREATE TABLE old.users (id INT PRIMARY KEY);
+         INSERT INTO old.users SELECT generate_series(0, 999)",
     );
     let on = "events e JOIN users u ON u.id = e.user_id";
     for (rest, want) in [
@@ -359,6 +361,12 @@ fn which_joins_run_in_parts() {
         ("events e LEFT JOIN users u ON u.id = e.user_id", true),
         (
             "nums, events e JOIN users u ON u.id = user_id WHERE num = user_id",
+            true,
+        ),
+        // Two tables of the same name
+        (
+            "events e JOIN users ON public.users.id = e.user_id
+                 JOIN old.users ON old.users.id = public.users.id",
             true,
         ),
         ("events e JOIN users u ON u.code = e.code", true),

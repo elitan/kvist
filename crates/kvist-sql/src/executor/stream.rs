@@ -766,9 +766,6 @@ impl Session {
         types: Vec<Option<DataType>>,
         check: impl Fn(&Session) -> SqlResult<()>,
     ) -> SqlResult<(QueryResult, Option<(RowStream, ClientWait)>)> {
-        let Statement::Query(query) = stmt else {
-            return Err(SqlError::internal("only a query can be read in parts"));
-        };
         self.check_not_aborted()?;
         // Before the statement, so that no cancel gets lost between two parts.
         let running = self.wait_for_client()?;
@@ -776,6 +773,10 @@ impl Session {
         self.channel_actions.clear();
         let (first, rest) = self.run_statement(|s| {
             s.check_tables(&check)?;
+            let stmt = &*as_written(s.settled(stmt))?;
+            let Statement::Query(query) = stmt else {
+                return Err(SqlError::internal("only a query can be read in parts"));
+            };
             s.read_first_part(query, params, |s, offer| {
                 s.execute_offering(stmt, params, offer)
             })

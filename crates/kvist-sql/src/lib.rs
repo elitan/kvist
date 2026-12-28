@@ -47,6 +47,7 @@ pub mod planner;
 pub mod plpgsql;
 mod range_scan;
 mod regex;
+mod same_names;
 mod scalar;
 mod stored_times;
 mod suggest;
