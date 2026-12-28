@@ -94,6 +94,8 @@ pub(crate) struct CatalogReader<'a> {
     pub root: &'a dyn KvView,
     pub catalog: &'a CatalogLookup,
     pub view_columns: ViewColumns<'a>,
+    /// Whether `pg_stats` may expose column statistics for a table to the current session.
+    pub stats_visible: &'a dyn Fn(&TableSchema) -> SqlResult<bool>,
     /// `None` if only the names and types of the columns are of interest.
     pub wanted: Option<Wanted<'a>>,
 }

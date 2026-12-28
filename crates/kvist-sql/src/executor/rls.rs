@@ -582,16 +582,24 @@ impl Session {
         self.current_role() == "postgres"
     }
 
-    /// Current value of `row_security` GUC (`on`, `off`, `force`).
+    /// Current value of `row_security` GUC (`on`, `off`, `force`), honoring in-statement
+    /// `set_config('row_security', ...)` pending updates and active function forks.
     pub(super) fn row_security_setting(&self) -> RowSecurityGuc {
-        match self
-            .settings
-            .get("row_security")
-            .map(String::as_str)
-            .unwrap_or("on")
-            .to_ascii_lowercase()
-            .as_str()
+        let raw = if let Some(pending) = self
+            .pending_settings
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(k, _, _)| k == "row_security")
+            .map(|(_, v, _)| v.clone())
         {
+            pending
+        } else {
+            let fork = self.fork.borrow();
+            let settings = fork.as_ref().map_or(&self.settings, |f| &f.settings);
+            settings.get("row_security").cloned()
+        };
+        match raw.as_deref().unwrap_or("on").to_ascii_lowercase().as_str() {
             "off" => RowSecurityGuc::Off,
             "force" => RowSecurityGuc::Force,
             _ => RowSecurityGuc::On,
@@ -630,6 +638,23 @@ impl Session {
             RlsMode::Enforce => Ok(true),
             RlsMode::ErrorOnOff => Err(rls_off_error(&table.name)),
         }
+    }
+
+    /// Whether `pg_catalog.pg_stats` may expose column statistics (MCVs, histograms, etc.) for
+    /// `table` to the current role.
+    ///
+    /// Matches PostgreSQL's `pg_stats` view predicate:
+    /// `has_column_privilege(c.oid, a.attnum, 'select') AND (NOT c.relrowsecurity OR NOT row_security_active(c.oid))`.
+    ///
+    /// Uses `rls_mode(table) == RlsMode::Bypass` (rather than `rls_enforced(table)?`) to match
+    /// PostgreSQL's `row_security_active(c.oid)` (`check_enable_rls(..., noError = true)`): when a
+    /// non-superuser sets `row_security = off`, `pg_stats` hides the RLS-enabled table's rows
+    /// instead of failing the catalog query with `42501`.
+    ///
+    /// Kvist currently has no SQL `GRANT`/`REVOKE` ACLs (all roles hold `SELECT` unless restricted
+    /// by RLS); when per-table/column privileges are added, gate them here alongside RLS.
+    pub(super) fn table_stats_visible(&self, table: &TableSchema) -> bool {
+        self.rls_mode(table) == RlsMode::Bypass
     }
 
     /// Push `table.id` onto the active RLS evaluation stack, rejecting cycles with `42P17`.
