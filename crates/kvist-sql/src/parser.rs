@@ -52,6 +52,7 @@ fn parse_tokens(tokens: Vec<Token>) -> SqlResult<Vec<Statement>> {
         copied: 0,
         named_windows: false,
         order_by: None,
+        select_into: None,
     };
     let mut stmts = Vec::new();
     while !p.at_eof() {
@@ -309,6 +310,9 @@ struct Parser {
     named_windows: bool,
     /// `ORDER BY` of the current query, if it is parsed already.
     order_by: Option<Vec<OrderByExpr>>,
+    /// Target table of a top-level `SELECT ... INTO [TABLE] <name>`.
+    /// `Some(None)` allows `INTO`, `Some(Some(_))` records it, `None` forbids it.
+    select_into: Option<Option<ObjectName>>,
 }
 
 pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
@@ -799,6 +803,8 @@ const AFTER_TABLE: &[&str] = &[
     "RETURNING",
     "FETCH",
     "WINDOW",
+    "WITH",
+    "INTO",
 ];
 
 /// `SELECT * FROM first JOIN ...`, to use where one table is expected.
@@ -1162,9 +1168,7 @@ impl Parser {
             return self.parse_with_statement();
         }
         if self.is_kw("SELECT") || self.is_kw("VALUES") || matches!(self.peek(), Token::LParen) {
-            let mut query = self.parse_query()?;
-            show_regclasses(&mut query);
-            return Ok(Statement::Query(query));
+            return self.parse_top_level_query(Vec::new(), false);
         }
         if self.eat_kw("CREATE") {
             return self.parse_create();
@@ -1527,9 +1531,32 @@ impl Parser {
         if self.eat_kw("DELETE") {
             return Ok(Statement::Delete(self.parse_delete(with, recursive)?));
         }
-        let mut query = self.parse_query_after_with(with, recursive)?;
+        self.parse_top_level_query(with, recursive)
+    }
+
+    fn parse_top_level_query(&mut self, with: Vec<Cte>, recursive: bool) -> SqlResult<Statement> {
+        let allow_into = self.is_kw("SELECT");
+        let prev = self.select_into.take();
+        if allow_into {
+            self.select_into = Some(None);
+        }
+        let res = self.nested(|p| p.parse_query_after_with(with, recursive));
+        let into = self.select_into.take().flatten();
+        self.select_into = prev;
+        let mut query = res?;
         show_regclasses(&mut query);
-        Ok(Statement::Query(query))
+        if let Some((schema, name)) = into {
+            Ok(Statement::CreateTableAs(CreateTableAsStmt {
+                schema,
+                name,
+                if_not_exists: false,
+                columns: Vec::new(),
+                query: Box::new(query),
+                with_data: true,
+            }))
+        } else {
+            Ok(Statement::Query(query))
+        }
     }
 
     fn parse_create(&mut self) -> SqlResult<Statement> {
@@ -1777,13 +1804,46 @@ impl Parser {
         self.expect_kw("TABLE")?;
         let if_not_exists = self.parse_if_not_exists()?;
         let (schema, name) = self.parse_object_name()?;
+
+        // Check for `CREATE TABLE [IF NOT EXISTS] <name> [(col, ...)] [WITH (...)] [TABLESPACE ...] AS <query> [WITH [NO] DATA]`
+        if let Some(ctas_columns) = self.try_parse_ctas_header()? {
+            self.expect_kw("AS")?;
+            let mut query = self.parse_query()?;
+            show_regclasses(&mut query);
+            let with_data = if self.eat_kw("WITH") {
+                let no_data = self.eat_kw("NO");
+                self.expect_kw("DATA")?;
+                !no_data
+            } else {
+                true
+            };
+            return Ok(Statement::CreateTableAs(CreateTableAsStmt {
+                schema,
+                name,
+                if_not_exists,
+                columns: ctas_columns,
+                query: Box::new(query),
+                with_data,
+            }));
+        }
+
         self.expect(&Token::LParen)?;
 
         let mut columns = Vec::new();
         let mut table_constraints = Vec::new();
+        let mut likes = Vec::new();
 
         while !matches!(self.peek(), Token::RParen | Token::Eof) {
-            if self.is_kw("CONSTRAINT")
+            if self.eat_kw("LIKE") {
+                let (like_schema, like_table) = self.parse_object_name()?;
+                let options = self.parse_like_options()?;
+                likes.push(TableLike {
+                    schema: like_schema,
+                    table: like_table,
+                    options,
+                    insert_at: columns.len(),
+                });
+            } else if self.is_kw("CONSTRAINT")
                 || self.is_kw("PRIMARY")
                 || self.is_kw("UNIQUE")
                 || self.is_kw("FOREIGN")
@@ -1800,8 +1860,23 @@ impl Parser {
             }
         }
         self.expect(&Token::RParen)?;
-        // Optional PostgreSQL storage clauses like `WITH (fillfactor = 100)` or `TABLESPACE ...`
-        if self.eat_kw("WITH") && self.eat(&Token::LParen) {
+        self.skip_table_storage_clauses();
+
+        Ok(Statement::CreateTable(CreateTableStmt {
+            schema,
+            name,
+            if_not_exists,
+            columns,
+            table_constraints,
+            likes,
+        }))
+    }
+
+    /// Optional PostgreSQL storage clauses like `WITH (fillfactor = 100)` or `TABLESPACE ...`.
+    fn skip_table_storage_clauses(&mut self) {
+        if self.is_kw("WITH") && matches!(self.peek_at(1), Token::LParen) {
+            self.next();
+            self.next();
             let mut depth = 1usize;
             while !self.at_eof() && depth > 0 {
                 match self.next() {
@@ -1814,14 +1889,86 @@ impl Parser {
         if self.eat_kw("TABLESPACE") {
             let _ = self.parse_ident();
         }
+    }
 
-        Ok(Statement::CreateTable(CreateTableStmt {
-            schema,
-            name,
-            if_not_exists,
-            columns,
-            table_constraints,
-        }))
+    /// If the upcoming tokens form the header of `CREATE TABLE ... [(col, ...)] [WITH (...)]
+    /// [TABLESPACE ...] AS`, consume everything up to (but not including) `AS` and return the
+    /// optional column name list. Otherwise restore `self.pos` and return `Ok(None)`.
+    fn try_parse_ctas_header(&mut self) -> SqlResult<Option<Vec<String>>> {
+        let saved = self.pos;
+        if !matches!(self.peek(), Token::LParen) {
+            self.skip_table_storage_clauses();
+            if self.is_kw("AS") {
+                return Ok(Some(Vec::new()));
+            }
+            self.pos = saved;
+            return Ok(None);
+        }
+        self.next(); // consume '('
+        if matches!(self.peek(), Token::RParen) {
+            self.pos = saved;
+            return Ok(None);
+        }
+        let mut cols = Vec::new();
+        loop {
+            let Ok(col) = self.parse_ident() else {
+                self.pos = saved;
+                return Ok(None);
+            };
+            cols.push(col);
+            if self.eat(&Token::Comma) {
+                continue;
+            }
+            if self.eat(&Token::RParen) {
+                break;
+            }
+            self.pos = saved;
+            return Ok(None);
+        }
+        self.skip_table_storage_clauses();
+        if self.is_kw("AS") {
+            Ok(Some(cols))
+        } else {
+            self.pos = saved;
+            Ok(None)
+        }
+    }
+
+    /// Parse zero or more `{ INCLUDING | EXCLUDING } <like_option>` clauses left-to-right.
+    fn parse_like_options(&mut self) -> SqlResult<LikeOptions> {
+        let mut opts = LikeOptions::default();
+        while self.is_kw("INCLUDING") || self.is_kw("EXCLUDING") {
+            let include = self.eat_kw("INCLUDING");
+            if !include {
+                self.expect_kw("EXCLUDING")?;
+            }
+            if self.eat_kw("DEFAULTS") {
+                opts.defaults = include;
+            } else if self.eat_kw("CONSTRAINTS") {
+                opts.constraints = include;
+            } else if self.eat_kw("INDEXES") {
+                opts.indexes = include;
+            } else if self.eat_kw("IDENTITY") {
+                opts.identity = include;
+            } else if self.eat_kw("GENERATED") {
+                opts.generated = include;
+            } else if self.eat_kw("ALL") {
+                opts.defaults = include;
+                opts.constraints = include;
+                opts.indexes = include;
+                opts.identity = include;
+                opts.generated = include;
+            } else if self.eat_kw("COMMENTS")
+                || self.eat_kw("COMPRESSION")
+                || self.eat_kw("STORAGE")
+                || self.eat_kw("STATISTICS")
+            {
+                // Parsed cleanly as no-ops where Kvist does not store them separately.
+            } else {
+                return Err(self.syntax_error_here());
+            }
+        }
+        Ok(opts)
     }
 
     fn syntax_error_here(&self) -> SqlError {
@@ -4224,7 +4371,10 @@ impl Parser {
     }
 
     fn parse_query(&mut self) -> SqlResult<Query> {
-        self.nested(Self::parse_query_inner)
+        let prev = self.select_into.take();
+        let res = self.nested(Self::parse_query_inner);
+        self.select_into = prev;
+        res
     }
 
     fn parse_query_inner(&mut self) -> SqlResult<Query> {
@@ -4243,7 +4393,10 @@ impl Parser {
             let all = self.eat_kw("ALL");
             let _ = self.eat_kw("DISTINCT");
             let left = Box::new(body);
-            let right = Box::new(self.parse_intersect()?);
+            let prev = self.select_into.take();
+            let right = self.parse_intersect();
+            self.select_into = prev;
+            let right = Box::new(right?);
             body = if union {
                 SetExpr::Union { left, right, all }
             } else {
@@ -4377,9 +4530,12 @@ impl Parser {
             self.grow()?;
             let all = self.eat_kw("ALL");
             let _ = self.eat_kw("DISTINCT");
+            let prev = self.select_into.take();
+            let right = self.parse_set_expr_atom();
+            self.select_into = prev;
             body = SetExpr::Intersect {
                 left: Box::new(body),
-                right: Box::new(self.parse_set_expr_atom()?),
+                right: Box::new(right?),
                 all,
             };
         }
@@ -4441,6 +4597,7 @@ impl Parser {
         }
 
         let projection = self.parse_select_items(true)?;
+        self.parse_opt_into()?;
 
         let mut from = Vec::new();
         let mut joins = Vec::new();
@@ -4448,10 +4605,13 @@ impl Parser {
             let (first, joined) = self.parse_from_list()?;
             from.push(first);
             joins = joined;
+            self.parse_opt_into()?;
         }
 
         let where_clause = if self.eat_kw("WHERE") {
-            Some(self.parse_expr()?)
+            let expr = self.parse_expr()?;
+            self.parse_opt_into()?;
+            Some(expr)
         } else {
             None
         };
@@ -4465,13 +4625,16 @@ impl Parser {
                     break;
                 }
             }
+            self.parse_opt_into()?;
             g
         } else {
             Vec::new()
         };
 
         let having = if self.eat_kw("HAVING") {
-            Some(self.parse_expr()?)
+            let expr = self.parse_expr()?;
+            self.parse_opt_into()?;
+            Some(expr)
         } else {
             None
         };
@@ -4520,6 +4683,7 @@ impl Parser {
                     break;
                 }
             }
+            self.parse_opt_into()?;
         }
         if self.named_windows {
             // `ORDER BY` follows, and belongs to this query as well.
@@ -4544,6 +4708,36 @@ impl Parser {
         Ok(SetExpr::Select(Box::new(sel)))
     }
 
+    fn parse_opt_into(&mut self) -> SqlResult<()> {
+        if !self.is_kw("INTO") {
+            return Ok(());
+        }
+        match &self.select_into {
+            None => {
+                return Err(SqlError::syntax("SELECT ... INTO is not allowed here"));
+            }
+            Some(Some(_)) => {
+                return Err(SqlError::syntax("INTO specified more than once"));
+            }
+            Some(None) => {}
+        }
+        self.next();
+        if self.eat_kw("TEMP") || self.eat_kw("TEMPORARY") {
+            return Err(SqlError::feature_not_supported(
+                "temporary tables are not supported",
+            ));
+        }
+        if self.eat_kw("UNLOGGED") {
+            return Err(SqlError::feature_not_supported(
+                "UNLOGGED tables are not supported",
+            ));
+        }
+        let _ = self.eat_kw("TABLE");
+        let target = self.parse_object_name()?;
+        self.select_into = Some(Some(target));
+        Ok(())
+    }
+
     fn parse_select_items(&mut self, allow_empty: bool) -> SqlResult<Vec<SelectItem>> {
         let mut items = Vec::new();
         // PostgreSQL allows an empty SELECT target list (e.g., `EXISTS (SELECT FROM tbl WHERE ...)`),
@@ -4551,6 +4745,7 @@ impl Parser {
         if allow_empty
             && (matches!(self.peek(), Token::RParen | Token::Semi | Token::Eof)
                 || self.is_kw("FROM")
+                || self.is_kw("INTO")
                 || self.is_kw("WHERE")
                 || self.is_kw("GROUP")
                 || self.is_kw("HAVING")
@@ -4562,7 +4757,8 @@ impl Parser {
                 || self.is_kw("LIMIT")
                 || self.is_kw("OFFSET")
                 || self.is_kw("FETCH")
-                || self.is_kw("FOR"))
+                || self.is_kw("FOR")
+                || self.is_kw("WITH"))
         {
             return Ok(items);
         }
@@ -4604,6 +4800,7 @@ impl Parser {
                             "FETCH",
                             "WINDOW",
                             "RETURNING",
+                            "WITH",
                         ])?
                     };
                     items.push(SelectItem::Expr { expr, alias });
@@ -4685,8 +4882,9 @@ impl Parser {
                 }
             }
             self.expect(&Token::RParen)?;
-            let with_ordinality = if self.eat_kw("WITH") {
-                self.expect_kw("ORDINALITY")?;
+            let with_ordinality = if self.is_kw("WITH") && self.is_kw_at(1, "ORDINALITY") {
+                self.next();
+                self.next();
                 true
             } else {
                 false
@@ -4725,8 +4923,9 @@ impl Parser {
             if !is_builtin(&name) {
                 lateral = lateral || args.iter().any(may_use_tables);
             }
-            let with_ordinality = if self.eat_kw("WITH") {
-                self.expect_kw("ORDINALITY")?;
+            let with_ordinality = if self.is_kw("WITH") && self.is_kw_at(1, "ORDINALITY") {
+                self.next();
+                self.next();
                 true
             } else {
                 false

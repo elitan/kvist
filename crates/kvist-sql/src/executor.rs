@@ -2311,6 +2311,7 @@ impl Session {
             Statement::Insert(_)
             | Statement::Update(_)
             | Statement::Delete(_)
+            | Statement::CreateTableAs(_)
             | Statement::Call(_)
             | Statement::Do(_) => true,
             Statement::Query(q) => query_may_write(q),
@@ -2938,6 +2939,7 @@ impl Session {
                 cascade,
             } => self.exec_drop_extensions(names, *if_exists, *cascade),
             Statement::CreateTable(ct) => self.exec_create_table(ct),
+            Statement::CreateTableAs(ctas) => self.exec_create_table_as(ctas, params),
             Statement::DropTables {
                 names,
                 if_exists,

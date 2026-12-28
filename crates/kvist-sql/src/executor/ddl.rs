@@ -405,9 +405,28 @@ impl Session {
             }
             return Err(SqlError::duplicate_table(&ct.name));
         }
-        let mut columns = ct.columns.clone();
-        for col in &mut columns {
+        let mut regular_columns = ct.columns.clone();
+        for col in &mut regular_columns {
             self.resolve_column_type(col)?;
+        }
+        let (columns, table_constraints, extra_indexes) = if ct.likes.is_empty() {
+            (regular_columns, ct.table_constraints.clone(), Vec::new())
+        } else {
+            self.expand_table_likes(ct, &regular_columns, &mut effects)?
+        };
+        let pk_count = columns.iter().filter(|c| c.primary_key).count()
+            + table_constraints
+                .iter()
+                .filter(|tc| matches!(tc, TableConstraint::PrimaryKey { .. }))
+                .count();
+        if pk_count > 1 {
+            return Err(SqlError::Pg {
+                code: "42P16",
+                message: format!(
+                    "multiple primary keys for table \"{}\" are not allowed",
+                    ct.name
+                ),
+            });
         }
         let mut wb = WriteBatch::new(&self.branch)
             .with_message(format!("CREATE TABLE {in_schema}.{}", ct.name));
@@ -416,7 +435,7 @@ impl Session {
             in_schema,
             ct.name.clone(),
             columns,
-            ct.table_constraints.clone(),
+            table_constraints,
         )?;
         for idx in &schema.indexes {
             if self.relation_exists(&schema.schema, &idx.name)? {
@@ -425,6 +444,45 @@ impl Session {
         }
         let mut taken = vec![schema.name.clone()];
         taken.extend(schema.indexes.iter().map(|i| i.name.clone()));
+        for (src_col_names, src_idx) in extra_indexes {
+            let remapped_cols = src_idx
+                .columns
+                .iter()
+                .map(|&c| {
+                    let cname = &src_col_names[c];
+                    schema
+                        .col_index(cname)
+                        .ok_or_else(|| SqlError::undefined_column(cname))
+                })
+                .collect::<SqlResult<Vec<usize>>>()?;
+            let mut cols_part: Vec<String> = remapped_cols
+                .iter()
+                .map(|&c| schema.columns[c].name.clone())
+                .collect();
+            if cols_part.is_empty() {
+                cols_part.push("expr".to_string());
+            }
+            cols_part.extend_from_slice(&src_idx.include_columns);
+            let base = format!("{}_{}_idx", schema.name, cols_part.join("_"));
+            let mut idx_name = base.clone();
+            let mut n = 0;
+            while taken.iter().any(|t| t.eq_ignore_ascii_case(&idx_name))
+                || self.relation_exists(&schema.schema, &idx_name)?
+            {
+                n += 1;
+                idx_name = format!("{base}{n}");
+            }
+            taken.push(idx_name.clone());
+            let mut idx = IndexSchema {
+                id: self.alloc_object_id(&mut wb, schema.next_index_id())?,
+                name: idx_name,
+                columns: remapped_cols,
+                ..src_idx
+            };
+            idx.expression_types = self.check_index_exprs(&schema, &idx)?;
+            idx.trigram_keys = self.trigram_positions(&schema, &idx);
+            schema.indexes.push(idx);
+        }
         for c in 0..schema.columns.len() {
             self.check_new_column(&mut schema, c)?;
             if schema.columns[c].auto_increment {
@@ -440,6 +498,275 @@ impl Session {
         save_table_to_batch(&mut wb, &schema)?;
         self.commit_or_stage(wb, effects)?;
         Ok(QueryResult::empty("CREATE TABLE"))
+    }
+
+    /// Expand one or more `LIKE <source> [INCLUDING|EXCLUDING ...]` clauses in `CREATE TABLE`,
+    /// splicing copied columns at their original positions and collecting copied constraints and
+    /// secondary indexes.
+    #[allow(clippy::type_complexity)]
+    fn expand_table_likes(
+        &self,
+        ct: &CreateTableStmt,
+        regular_columns: &[ColumnDef],
+        effects: &mut Effects,
+    ) -> SqlResult<(
+        Vec<ColumnDef>,
+        Vec<TableConstraint>,
+        Vec<(Vec<String>, IndexSchema)>,
+    )> {
+        let mut columns = Vec::new();
+        let mut table_constraints = ct.table_constraints.clone();
+        let mut extra_indexes = Vec::new();
+        let mut used_constraint_names: HashSet<String> = table_constraints
+            .iter()
+            .filter_map(|tc| match tc {
+                TableConstraint::Check { name, .. }
+                | TableConstraint::Unique { name, .. }
+                | TableConstraint::PrimaryKey { name, .. }
+                | TableConstraint::ForeignKey { name, .. } => {
+                    name.as_ref().map(|n| n.to_ascii_lowercase())
+                }
+            })
+            .collect();
+        let mut regular_idx = 0usize;
+
+        for like in &ct.likes {
+            while regular_idx < like.insert_at {
+                columns.push(regular_columns[regular_idx].clone());
+                regular_idx += 1;
+            }
+            let mut source = self.require_table(like.schema.as_deref(), &like.table)?;
+            effects.catalog.push(source.catalog_key());
+            source.fill_names();
+
+            let owned_seqs = if like.options.identity {
+                let ids = HashSet::from([source.id]);
+                self.with_view(|v| sequences_owned_by(v, &ids))?
+            } else {
+                Vec::new()
+            };
+
+            for src_col in &source.columns {
+                let (identity, auto_increment, default_expr, sequence_options) =
+                    if let Some(id_kind) = src_col.identity {
+                        if like.options.identity {
+                            let src_seq = owned_seqs.iter().find(|s| {
+                                s.owner.as_ref().is_some_and(|(tid, cname)| {
+                                    *tid == source.id && cname.eq_ignore_ascii_case(&src_col.name)
+                                })
+                            });
+                            let seq_opts = src_seq.map(|s| {
+                                Box::new(SequenceOptions {
+                                    data_type: Some(s.data_type.clone()),
+                                    start: Some(s.start),
+                                    restart: None,
+                                    increment: Some(s.increment),
+                                    min_value: Some(Some(s.min_value)),
+                                    max_value: Some(Some(s.max_value)),
+                                    cycle: Some(s.cycle),
+                                    cache: Some(s.cache),
+                                    owned_by: None,
+                                    name: None,
+                                })
+                            });
+                            (Some(id_kind), true, None, seq_opts)
+                        } else {
+                            // Identity is not a DEFAULT; do not leak the source sequence's nextval.
+                            (None, false, None, None)
+                        }
+                    } else if like.options.defaults && src_col.generated_expr.is_none() {
+                        (None, false, src_col.default_expr.clone(), None)
+                    } else {
+                        (None, false, None, None)
+                    };
+
+                let generated_expr = if like.options.generated {
+                    src_col.generated_expr.clone()
+                } else {
+                    None
+                };
+
+                columns.push(ColumnDef {
+                    name: src_col.name.clone(),
+                    data_type: src_col.data_type.clone(),
+                    // NOT NULL is always copied in PostgreSQL.
+                    nullable: src_col.nullable,
+                    primary_key: false,
+                    unique: false,
+                    auto_increment,
+                    default_expr,
+                    check_expr: None,
+                    references: None,
+                    numeric_precision: src_col.numeric_precision,
+                    numeric_scale: src_col.numeric_scale,
+                    type_display: src_col.type_display.clone(),
+                    char_max_length: src_col.char_max_length,
+                    generated_expr,
+                    identity,
+                    sequence_options,
+                });
+            }
+
+            if like.options.constraints {
+                let auto_prefix = format!("{}_", source.name).to_ascii_lowercase();
+                for (i, expr) in source.check_constraints.iter().enumerate() {
+                    let src_name = source.check_constraint_name(i);
+                    let lower = src_name.to_ascii_lowercase();
+                    let name = if lower.starts_with(&auto_prefix)
+                        || used_constraint_names.contains(&lower)
+                    {
+                        None
+                    } else {
+                        used_constraint_names.insert(lower);
+                        Some(src_name)
+                    };
+                    table_constraints.push(TableConstraint::Check {
+                        name,
+                        expr: expr.clone(),
+                        not_valid: false,
+                    });
+                }
+            }
+
+            if like.options.indexes {
+                if !source.primary_key.is_empty() {
+                    let pk_cols = source
+                        .primary_key
+                        .iter()
+                        .map(|&c| source.columns[c].name.clone())
+                        .collect();
+                    table_constraints.push(TableConstraint::PrimaryKey {
+                        name: None,
+                        columns: pk_cols,
+                        include: source.pk_include.clone(),
+                        deferrable: source.pk_deferrable,
+                        initially_deferred: source.pk_initially_deferred,
+                    });
+                }
+                for (i, ucols) in source.unique_constraints.iter().enumerate() {
+                    let uname = source.unique_constraint_name(i);
+                    let backing = source
+                        .indexes
+                        .iter()
+                        .find(|idx| idx.name.eq_ignore_ascii_case(&uname));
+                    let cols = ucols
+                        .iter()
+                        .map(|&c| source.columns[c].name.clone())
+                        .collect();
+                    table_constraints.push(TableConstraint::Unique {
+                        name: None,
+                        columns: cols,
+                        include: backing
+                            .map(|b| b.include_columns.clone())
+                            .unwrap_or_default(),
+                        nulls_not_distinct: backing.is_some_and(|b| b.nulls_not_distinct),
+                        deferrable: backing.is_some_and(|b| b.deferrable),
+                        initially_deferred: backing.is_some_and(|b| b.initially_deferred),
+                    });
+                }
+                let src_col_names: Vec<String> =
+                    source.columns.iter().map(|c| c.name.clone()).collect();
+                for idx in &source.indexes {
+                    let is_pk_backing = source.pk_index_id == Some(idx.id);
+                    let is_unique_backing = (0..source.unique_constraints.len()).any(|i| {
+                        source
+                            .unique_constraint_name(i)
+                            .eq_ignore_ascii_case(&idx.name)
+                    });
+                    if !is_pk_backing && !is_unique_backing {
+                        extra_indexes.push((src_col_names.clone(), idx.clone()));
+                    }
+                }
+            }
+        }
+
+        while regular_idx < regular_columns.len() {
+            columns.push(regular_columns[regular_idx].clone());
+            regular_idx += 1;
+        }
+
+        Ok((columns, table_constraints, extra_indexes))
+    }
+
+    pub(super) fn exec_create_table_as(
+        &mut self,
+        ctas: &CreateTableAsStmt,
+        params: &[Value],
+    ) -> SqlResult<QueryResult> {
+        let mut effects = Effects::default();
+        let in_schema = self.schema_for_new(ctas.schema.as_deref(), &mut effects)?;
+        if self.relation_exists(&in_schema, &ctas.name)? {
+            if ctas.if_not_exists {
+                return Ok(affected_rows("SELECT", 0));
+            }
+            return Err(SqlError::duplicate_table(&ctas.name));
+        }
+        let message = format!("CREATE TABLE AS {in_schema}.{}", ctas.name);
+        self.run_atomic_stmt(&message, |sess| {
+            let mut effects = Effects::default();
+            let in_schema = sess.schema_for_new(ctas.schema.as_deref(), &mut effects)?;
+            if sess.relation_exists(&in_schema, &ctas.name)? {
+                if ctas.if_not_exists {
+                    return Ok(affected_rows("SELECT", 0));
+                }
+                return Err(SqlError::duplicate_table(&ctas.name));
+            }
+            let (mut col_specs, rows) = if ctas.with_data {
+                let result = sess.exec_query(&ctas.query, params, None)?;
+                let cols = sess.query_column_defs(&ctas.query, Some(&result.columns));
+                (cols, result.rows)
+            } else {
+                let cols = sess.query_column_defs(&ctas.query, None);
+                (cols, Vec::new())
+            };
+            if ctas.columns.len() > col_specs.len() {
+                return Err(SqlError::syntax(
+                    "CREATE TABLE specifies more column names than columns",
+                ));
+            }
+            for ((col, _), explicit) in col_specs.iter_mut().zip(&ctas.columns) {
+                col.name = explicit.clone();
+            }
+            let mut columns = Vec::with_capacity(col_specs.len());
+            for (mut col, needs_resolve) in col_specs {
+                if needs_resolve {
+                    sess.resolve_column_type(&mut col)?;
+                }
+                if is_pseudo_record(&col.data_type) {
+                    return Err(SqlError::Pg {
+                        code: "42P16",
+                        message: format!(
+                            "column \"{}\" has pseudo-type {}",
+                            col.name,
+                            col.data_type.pg_display_name()
+                        ),
+                    });
+                }
+                columns.push(col);
+            }
+            let mut wb = WriteBatch::new(&sess.branch).with_message(&message);
+            let schema = TableSchema::from_create_in_schema(
+                sess.alloc_object_id(&mut wb, 1)?,
+                in_schema,
+                ctas.name.clone(),
+                columns,
+                Vec::new(),
+            )?;
+            save_table_to_batch(&mut wb, &schema)?;
+            let count = rows.len() as u64;
+            for mut row in rows {
+                sess.interrupt.tick()?;
+                for (cidx, col) in schema.columns.iter().enumerate() {
+                    let val = std::mem::replace(&mut row[cidx], Value::Null);
+                    row[cidx] = coerce_column_value(val, col)?;
+                }
+                let rid = sess.store.next_implicit_rowid();
+                let rk = encode_row_key_i64_stack(schema.id, rid as i64).to_vec();
+                wb.put(rk, encode_row(&row));
+            }
+            sess.commit_or_stage(wb, effects)?;
+            Ok(affected_rows("SELECT", count))
+        })
     }
 
     /// Check what a new column says about its values.
@@ -2895,6 +3222,14 @@ fn elements_in_order<'a>(name: &str, elements: &'a [Statement]) -> SqlResult<Vec
     }
     out.sort_by_key(|(order, _)| *order);
     Ok(out.into_iter().map(|(_, element)| element).collect())
+}
+
+fn is_pseudo_record(ty: &DataType) -> bool {
+    match ty {
+        DataType::Composite(r) => r.is_record(),
+        DataType::Array(inner) => is_pseudo_record(inner),
+        _ => false,
+    }
 }
 
 fn undefined_schema(name: &str) -> SqlError {

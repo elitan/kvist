@@ -119,8 +119,54 @@ fn plain_column(data_type: DataType) -> ColumnDef {
     }
 }
 
-/// Columns of a query that may be columns of a table, with the name they have in the query.
-type Sources = Vec<(String, Option<ColumnDef>)>;
+/// Extract type modifiers (`VARCHAR(n)`, `NUMERIC(p, s)`, named enum/composite) from an explicit
+/// cast expression. Returns `(col_def, needs_resolve)`.
+fn cast_source_column(expr: &Expr) -> Option<(ColumnDef, bool)> {
+    let Expr::Cast {
+        data_type,
+        numeric_precision,
+        numeric_scale,
+        type_name,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let is_varchar = *data_type == DataType::Text && numeric_precision.is_some();
+    if is_varchar {
+        return Some((
+            ColumnDef {
+                char_max_length: numeric_precision.map(u32::from),
+                ..plain_column(DataType::Text)
+            },
+            false,
+        ));
+    }
+    if *data_type == DataType::Numeric && (numeric_precision.is_some() || numeric_scale.is_some()) {
+        return Some((
+            ColumnDef {
+                numeric_precision: *numeric_precision,
+                numeric_scale: *numeric_scale,
+                ..plain_column(DataType::Numeric)
+            },
+            false,
+        ));
+    }
+    if let Some(name) = type_name {
+        return Some((
+            ColumnDef {
+                type_display: Some(name.clone()),
+                ..plain_column(data_type.clone())
+            },
+            true,
+        ));
+    }
+    None
+}
+
+/// Columns of a query that may be columns of a table (or explicit casts), with the name they have
+/// in the query and whether `type_display` still needs `search_path` resolution.
+type Sources = Vec<(String, Option<(ColumnDef, bool)>)>;
 
 fn calls_function(expr: &Expr) -> bool {
     let mut found = matches!(expr, Expr::Function { .. });
@@ -698,15 +744,27 @@ impl<'a> Describer<'a> {
     /// For each output column of a query, the column of a table that it shows unchanged. Enums and the
     /// limits of types are only known from there.
     fn source_columns(&self, query: &Query) -> Vec<Option<ColumnDef>> {
-        self.sources(query).into_iter().map(|(_, c)| c).collect()
+        self.sources(query, false)
+            .into_iter()
+            .map(|(_, c)| c.map(|(col, _)| col))
+            .collect()
     }
 
-    fn sources(&self, query: &Query) -> Sources {
+    /// Like `source_columns`, also carrying explicit cast modifiers and whether `type_display`
+    /// came from an unresolved AST cast (rather than an already-resolved catalog column).
+    fn source_columns_with_casts(&self, query: &Query) -> Vec<Option<(ColumnDef, bool)>> {
+        self.sources(query, true)
+            .into_iter()
+            .map(|(_, c)| c)
+            .collect()
+    }
+
+    fn sources(&self, query: &Query, include_casts: bool) -> Sources {
         let select = match &query.body {
             // A `WITH` query can have the name of a table.
             _ if !query.with.is_empty() || self.depth > MAX_VIEW_DEPTH => return Vec::new(),
             SetExpr::Select(select) => select,
-            SetExpr::Query(query) => return self.nested().sources(query),
+            SetExpr::Query(query) => return self.nested().sources(query, include_casts),
             _ => return Vec::new(),
         };
         let mut tables: Vec<(Option<&str>, Sources)> = Vec::new();
@@ -715,7 +773,7 @@ impl<'a> Describer<'a> {
             .iter()
             .chain(select.joins.iter().map(|j| &j.right))
         {
-            tables.push(self.factor_sources(factor));
+            tables.push(self.factor_sources(factor, include_casts));
         }
         let find = |table: Option<&str>, name: &str| {
             let is_named = |t: &&(Option<&str>, Sources)| match (table, t.0) {
@@ -755,6 +813,7 @@ impl<'a> Describer<'a> {
                             [.., table, name] => find(Some(table), name),
                             _ => None,
                         },
+                        _ if include_casts => cast_source_column(expr),
                         _ => None,
                     };
                     let name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
@@ -766,7 +825,11 @@ impl<'a> Describer<'a> {
     }
 
     /// The name of a table in `FROM`, and its columns.
-    fn factor_sources<'t>(&self, factor: &'t TableFactor) -> (Option<&'t str>, Sources) {
+    fn factor_sources<'t>(
+        &self,
+        factor: &'t TableFactor,
+        include_casts: bool,
+    ) -> (Option<&'t str>, Sources) {
         match factor {
             TableFactor::Table {
                 schema,
@@ -785,7 +848,7 @@ impl<'a> Describer<'a> {
                                 char_max_length: c.char_max_length,
                                 ..plain_column(c.data_type.clone())
                             };
-                            (c.name.clone(), Some(column))
+                            (c.name.clone(), Some((column, false)))
                         })
                         .collect(),
                     _ => {
@@ -804,7 +867,7 @@ impl<'a> Describer<'a> {
                 col_aliases,
                 ..
             } if col_aliases.is_empty() => {
-                let columns = self.nested().sources(query);
+                let columns = self.nested().sources(query, include_casts);
                 match columns.is_empty() {
                     true => (Some(alias), self.unknown_sources(factor)),
                     false => (Some(alias), columns),
@@ -831,7 +894,7 @@ impl<'a> Describer<'a> {
         };
         let mut inner = self.nested();
         inner.depth += 1;
-        let sources = inner.sources(&view.query);
+        let sources = inner.sources(&view.query, false);
         (self.sources_of_views.borrow_mut()).insert(key, sources.clone());
         sources
     }
@@ -970,6 +1033,7 @@ impl Describer<'_> {
         }
         match stmt {
             Statement::Query(q) => self.visit_query(q, None, &[]),
+            Statement::CreateTableAs(ctas) => self.visit_query(&ctas.query, None, &[]),
             Statement::Insert(s) => self.visit_insert(s),
             Statement::Update(s) => self.visit_update(s),
             Statement::Delete(s) => self.visit_delete(s),
@@ -1909,6 +1973,49 @@ impl Session {
                 ColumnDef {
                     name: column.name,
                     ..source.unwrap_or_else(|| plain_column(column.data_type))
+                }
+            })
+            .collect()
+    }
+
+    /// Column definitions inferred for `CREATE TABLE ... AS <query>` (and `SELECT ... INTO`).
+    /// Uses `executed` when the query ran (`WITH DATA`), or static description for `WITH NO DATA`,
+    /// preserving type modifiers (enums, composites, numeric precision/scale, varchar length) while
+    /// leaving all columns nullable and unconstrained. Each pair's boolean indicates whether
+    /// `type_display` came from an unresolved AST cast and must be resolved via `search_path`.
+    pub(super) fn query_column_defs(
+        &self,
+        query: &Query,
+        executed: Option<&[ColumnInfo]>,
+    ) -> Vec<(ColumnDef, bool)> {
+        let describer = Describer::new(self, None);
+        let columns: Vec<ColumnInfo> = match executed {
+            Some(cols) => cols.to_vec(),
+            None => known(describer.query(query, None)),
+        };
+        let sources = describer.source_columns_with_casts(query);
+        let mut sources = (sources.len() == columns.len()).then_some(sources);
+        (columns.into_iter().enumerate())
+            .map(|(i, column)| {
+                let source = sources
+                    .as_mut()
+                    .and_then(|s| s[i].take())
+                    .filter(|(s, from_cast)| {
+                        s.data_type == column.data_type || (*from_cast && s.type_display.is_some())
+                    });
+                match source {
+                    Some((mut src, needs_resolve)) => {
+                        src.name = column.name;
+                        src.data_type = column.data_type;
+                        (src, needs_resolve)
+                    }
+                    None => (
+                        ColumnDef {
+                            name: column.name,
+                            ..plain_column(column.data_type)
+                        },
+                        false,
+                    ),
                 }
             })
             .collect()
