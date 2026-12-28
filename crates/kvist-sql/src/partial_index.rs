@@ -17,7 +17,18 @@ pub(crate) fn lists_all(
     filter: Option<&Expr>,
     env: &RowEnv<'_>,
 ) -> bool {
-    if index.method != IndexMethod::BTree || !index.expressions.is_empty() {
+    !index.is_expression_index() && has_entries_for_all(index, schema, alias, filter, env)
+}
+
+/// The same for an index on columns or expressions.
+pub(crate) fn has_entries_for_all(
+    index: &IndexSchema,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    filter: Option<&Expr>,
+    env: &RowEnv<'_>,
+) -> bool {
+    if index.method != IndexMethod::BTree {
         return false;
     }
     let (condition, filter) = match (&index.where_clause, filter) {

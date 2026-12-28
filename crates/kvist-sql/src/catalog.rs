@@ -231,6 +231,11 @@ impl IndexSchema {
             && self.where_clause.is_none()
     }
 
+    /// Does a value for the first key find at most one row?
+    pub(crate) fn finds_one_row(&self) -> bool {
+        self.unique && self.key_len() == 1
+    }
+
     /// The type of the first value in every entry of a B-Tree index of `table`.
     pub(crate) fn leading_type<'a>(&'a self, table: &'a TableSchema) -> Option<&'a DataType> {
         match self.is_expression_index() {

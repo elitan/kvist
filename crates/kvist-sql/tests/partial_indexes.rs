@@ -479,7 +479,7 @@ fn part(rng: &mut StdRng, column: &str) -> String {
         .choose(rng)
         .unwrap();
     let [x, y] = [(); 2].map(|()| value(rng, column));
-    match rng.random_range(0..14) {
+    match rng.random_range(0..16) {
         0 => format!("{column} IS NULL"),
         1 | 2 => format!("{column} IS NOT NULL"),
         3 => format!("{column} IN ({x}, {y})"),
@@ -495,6 +495,25 @@ fn part(rng: &mut StdRng, column: &str) -> String {
             "a IS NOT NULL",
             "a = false",
             "a IS TRUE",
+        ]
+        .choose(rng)
+        .unwrap()
+        .to_string(),
+        10 | 11 => [
+            "lower(t) = 'a'",
+            "'a ' = lower(t)",
+            "lower(t) IS NOT NULL",
+            "k % 3 = 1",
+            "k % 3 = 1.5",
+            "k % 3 = NULL",
+            "coalesce(n, 0) = 0",
+            "coalesce(n, 0) = 'NaN'",
+            "abs(f) = '-0'",
+            "abs(f) = 1",
+            "(k % 3 = 1 AND lower(t) = 'a')",
+            "(coalesce(n, 0) = 1 AND k = '9')",
+            "(k = 5.5 AND coalesce(n, 0) = 1)",
+            "(coalesce(n, 0) = 0.5 AND NULL = k)",
         ]
         .choose(rng)
         .unwrap()
@@ -533,6 +552,10 @@ fn find_what_a_scan_finds(seed: u64) {
                 "f",
                 "i, ts",
                 "ts DESC NULLS LAST",
+                "lower(t)",
+                "(k % 3), lower(t)",
+                "coalesce(n, 0), k",
+                "abs(f)",
             ]
             .choose(&mut rng)
             .unwrap();
@@ -751,7 +774,6 @@ fn few_rows_take_few_pages() {
     }
 }
 
-/// In a small table, reading all of it is about as good.
 /// A range of the primary key, or of an index of all rows on the same column, finds more rows than a
 /// partial index has.
 #[test]
@@ -802,6 +824,7 @@ fn a_range_does_not_replace_a_partial_index_if_a_function_may_fail() {
     assert_eq!(q(&mut s, sql), "19902", "{}", explain(&mut s, sql));
 }
 
+/// In a small table, reading all of it is about as good.
 #[test]
 fn small_tables_take_no_more_pages_than_before() {
     let st = store();
@@ -852,6 +875,443 @@ fn parameters_decide_at_each_run() {
         let plan = s.execute_stmt(&plan, &[Value::Null]).unwrap().rows;
         assert!(!format!("{plan:?}").contains("ship_failed"), "{plan:?}");
     }
+}
+
+/// Half of the rows are deleted. `kind` has 100 values, and `size` is `L` in most rows.
+fn people(st: &KvistStore, rows: u64) -> Session {
+    let mut s = sess(st);
+    run(
+        &mut s,
+        &format!(
+            "CREATE TABLE people (id INT PRIMARY KEY, email TEXT NOT NULL, org INT, gone INT, data JSONB, size TEXT, note TEXT);
+             INSERT INTO people SELECT i, 'User' || i / 2 || '.x', i % 10, CASE WHEN i % 2 = 0 THEN i END,
+                 jsonb_build_object('kind', 'k' || i / 2 % 100), CASE WHEN i % 20 = 1 THEN 'S' ELSE 'L' END, 'a longer note for row ' || i
+                 FROM generate_series(1, {rows}) i;
+             CREATE INDEX by_org ON people (org, lower(email)) WHERE gone IS NULL;
+             CREATE UNIQUE INDEX by_email ON people (lower(email)) WHERE gone IS NULL;
+             CREATE INDEX by_kind ON people ((data->>'kind')) WHERE gone IS NULL;
+             CREATE INDEX by_size ON people (lower(size)) WHERE gone IS NULL"
+        ),
+    );
+    s
+}
+
+#[test]
+fn expressions_are_looked_up_in_partial_indexes() {
+    let st = store();
+    let mut s = people(&st, 20_000);
+    let scan = pages(&st, &mut s, "SELECT * FROM people");
+    assert!(scan > 200, "{scan}");
+    for begin in ["", "BEGIN", "BEGIN ISOLATION LEVEL SERIALIZABLE"] {
+        run(&mut s, begin);
+        for (filter, index, found, max) in [
+            (
+                "lower(email) = 'user70.x' AND gone IS NULL",
+                "by_email",
+                1,
+                40,
+            ),
+            (
+                "gone IS NULL AND 'user70.x' = lower(people.email) AND id > 0",
+                "by_email",
+                1,
+                40,
+            ),
+            (
+                "lower(email) = 'user70.x' AND org = 1 AND gone IS NULL",
+                "by_email",
+                1,
+                40,
+            ),
+            (
+                "lower(email) = 'user70.x' AND gone IS NULL LIMIT 1",
+                "by_email",
+                1,
+                40,
+            ),
+            (
+                "lower(email) = 'User70.x' AND gone IS NULL",
+                "by_email",
+                0,
+                40,
+            ),
+            (
+                "data->>'kind' = 'k7' AND gone IS NULL",
+                "by_kind",
+                100,
+                scan * 2,
+            ),
+            (
+                "lower(size) = 's' AND gone IS NULL",
+                "by_size",
+                1_000,
+                scan * 8,
+            ),
+            // The index does not have all of them.
+            ("lower(email) = 'user70.x'", "SeqScan", 2, scan + 30),
+            (
+                "lower(email) = 'user70.x' AND gone = 140",
+                "SeqScan",
+                1,
+                scan + 30,
+            ),
+            (
+                "lower(email) = 'user70.x' OR gone IS NULL",
+                "SeqScan",
+                10_001,
+                scan + 30,
+            ),
+            (
+                "data->>'kind' = 'k7' AND gone > 0",
+                "SeqScan",
+                100,
+                scan + 30,
+            ),
+            // Another expression.
+            (
+                "upper(email) = 'USER70.X' AND gone IS NULL",
+                "SeqScan",
+                1,
+                scan + 30,
+            ),
+            // Reading the table is better, or a part of it.
+            (
+                "lower(size) = 'l' AND gone IS NULL",
+                "SeqScan",
+                9_000,
+                scan + 30,
+            ),
+            (
+                "lower(size) = 'l' AND gone IS NULL LIMIT 20",
+                "SeqScan",
+                20,
+                scan / 4,
+            ),
+            (
+                "lower(size) = 'l' AND gone IS NULL ORDER BY id LIMIT 20",
+                "",
+                20,
+                scan / 4,
+            ),
+            (
+                "lower(size) = 's' AND gone IS NULL ORDER BY id LIMIT 5",
+                "",
+                5,
+                scan / 4,
+            ),
+            (
+                "lower(size) = 's' AND gone IS NULL LIMIT 5",
+                "",
+                5,
+                scan / 4,
+            ),
+        ] {
+            let sql = format!("SELECT * FROM people WHERE {filter}");
+            assert_eq!(outcome(&mut s, &sql, false).unwrap().len(), found, "{sql}");
+            let plan = explain(&mut s, &sql);
+            assert!(plan.contains(index), "{begin} {sql}: {plan}");
+            let n = pages(&st, &mut s, &sql);
+            assert!(n <= max, "{begin} {sql}: {n} pages, not {max}");
+        }
+        if !begin.is_empty() {
+            run(&mut s, "ROLLBACK");
+        }
+    }
+    for change in ["UPDATE people SET note = 'x'", "DELETE FROM people"] {
+        let sql =
+            format!("BEGIN; {change} WHERE lower(email) = 'user70.x' AND gone IS NULL; ROLLBACK");
+        let n = pages(&st, &mut s, &sql);
+        assert!(n < 200, "{sql}: {n} pages");
+    }
+}
+
+/// Not if a partial one has values for more of its keys.
+#[test]
+fn an_index_with_all_rows_is_still_used() {
+    let st = store();
+    let mut s = people(&st, 5_000);
+    run(
+        &mut s,
+        "DROP INDEX by_email; CREATE INDEX whole ON people (lower(email))",
+    );
+    for (filter, index) in [("", "whole"), (" AND org = 1", "by_org")] {
+        let sql = format!(
+            "SELECT id FROM people WHERE lower(email) = 'user70.x' AND gone IS NULL{filter}"
+        );
+        assert_eq!(q(&mut s, &sql), "141");
+        let plan = explain(&mut s, &sql);
+        assert!(plan.contains(&format!("using {index}")), "{sql}: {plan}");
+    }
+}
+
+/// Each key makes the part of the index that is read smaller, whether or not it has all rows.
+#[test]
+fn all_keys_of_an_index_on_expressions_are_used() {
+    let st = store();
+    let mut s = people(&st, 20_000);
+    run(
+        &mut s,
+        "DROP INDEX by_email; DROP INDEX by_kind; CREATE INDEX whole ON people (lower(note), (id % 7), size)",
+    );
+    run(&mut s, "UPDATE people SET note = 'Same' WHERE id % 2 = 1");
+    let few = 60;
+    for (filter, index, found, max) in [
+        (
+            "lower(email) = 'user70.x' AND org = 1 AND gone IS NULL",
+            "by_org",
+            1,
+            few,
+        ),
+        (
+            "org = 1 AND gone IS NULL AND lower(email) = 'User70.x'",
+            "by_org",
+            0,
+            few,
+        ),
+        (
+            "lower(note) = 'same' AND id % 7 = 3 AND size = 'M'",
+            "whole",
+            0,
+            few,
+        ),
+        ("lower(note) = 'same' AND id % 7 = 3.5", "", 0, 40_000),
+        ("lower(note) = 'same' AND id % 7 = NULL", "", 0, 40_000),
+        (
+            "lower(note) = 'same' AND id % 7 = '3' AND size = 'S'",
+            "whole",
+            143,
+            1_000,
+        ),
+        // Nothing is known about the key in the middle.
+        (
+            "lower(note) = 'a longer note for row 8' AND size = 'L'",
+            "whole",
+            1,
+            few,
+        ),
+    ] {
+        let sql = format!("SELECT id FROM people WHERE {filter}");
+        assert_eq!(outcome(&mut s, &sql, false).unwrap().len(), found, "{sql}");
+        let plan = explain(&mut s, &sql);
+        assert!(plan.contains(index), "{sql}: {plan}");
+        let n = pages(&st, &mut s, &sql);
+        assert!(n <= max, "{sql}: {n} pages, not {max}");
+    }
+}
+
+/// [`people`] with `by_org`, whose second key is an expression, as the best index.
+fn people_by_org(st: &KvistStore, rows: u64) -> Session {
+    let mut s = people(st, rows);
+    run(&mut s, "DROP INDEX by_email");
+    let plan = explain(
+        &mut s,
+        "SELECT * FROM people WHERE org = 1 AND lower(email) = 'user70.x' AND gone IS NULL",
+    );
+    assert!(plan.contains("using by_org"), "{plan}");
+    s
+}
+
+/// The plan has the value of the second key in it, so it must not be used for another value.
+#[test]
+fn each_run_looks_up_its_own_values() {
+    let st = store();
+    let mut s = people_by_org(&st, 5_000);
+    let find = "SELECT id FROM people WHERE org = $1 AND lower(email) = $2 AND gone IS NULL";
+    run(
+        &mut s,
+        "CREATE FUNCTION find(o int, e text) RETURNS int LANGUAGE plpgsql AS $$ DECLARE r int; BEGIN
+             SELECT id INTO r FROM people WHERE org = o AND lower(email) = e AND gone IS NULL; RETURN r; END $$;
+         CREATE FUNCTION find_all() RETURNS SETOF int LANGUAGE plpgsql AS $$ DECLARE i int; r int; BEGIN
+             FOR i IN 70..73 LOOP
+                 SELECT id INTO r FROM people WHERE org = (2 * i + 1) % 10 AND lower(email) = 'user' || i || '.x' AND gone IS NULL;
+                 RETURN NEXT r;
+             END LOOP; END $$;
+         CREATE TABLE wanted (n INT PRIMARY KEY, o INT, e TEXT);
+         INSERT INTO wanted VALUES (1, 1, 'user70.x'), (2, 3, 'user71.x'), (3, 3, 'user70.x'), (4, 1, NULL), (5, 1, 'user75.x'), (6, 1, 'user70.x')",
+    );
+    let stmt = parse_one(find).unwrap();
+    let want = ["141", "143", "", "", "151", "141"];
+    for _ in 0..2 {
+        for (n, want) in want.iter().enumerate() {
+            let row = |s: &mut Session, column: &str| {
+                let sql = format!("SELECT {column} FROM wanted WHERE n = {}", n + 1);
+                s.execute_sql(&sql).unwrap()[0].rows[0][0].clone()
+            };
+            let params = [row(&mut s, "o"), row(&mut s, "e")];
+            let found = s.execute_stmt(&stmt, &params).unwrap().rows;
+            let found: Vec<_> = found.iter().map(|r| r[0].to_string()).collect();
+            assert_eq!(found.join(";"), *want, "{params:?}");
+        }
+        let all = want
+            .map(|w| if w.is_empty() { "NULL" } else { w })
+            .join(";");
+        for sql in [
+            "SELECT find(o, e) FROM wanted ORDER BY n",
+            "SELECT (SELECT id FROM people WHERE org = o AND lower(email) = e AND gone IS NULL) FROM wanted ORDER BY n",
+            "SELECT p.id FROM wanted LEFT JOIN LATERAL (SELECT id FROM people WHERE org = o AND lower(email) = e AND gone IS NULL) p ON true ORDER BY n",
+        ] {
+            assert_eq!(q(&mut s, sql), all, "{sql}");
+        }
+        assert_eq!(q(&mut s, "SELECT * FROM find_all()"), "141;143;145;147");
+    }
+}
+
+/// Others may add or change rows with the values that were looked up, also if there were none.
+#[test]
+fn a_lookup_by_all_keys_is_tracked() {
+    let [taken, free] = ["user70.x", "new.x"].map(|email| {
+        format!("SELECT id FROM people WHERE org = 1 AND lower(email) = '{email}' AND gone IS NULL")
+    });
+    let insert = |email: &str, org: i32| {
+        format!("INSERT INTO people (id, email, org) VALUES (ID, '{email}', {org})")
+    };
+    for (sql, change, matters) in [
+        (&free, insert("NEW.x", 1), true),
+        (&free, insert("NEW.x", 2), false),
+        (&free, insert("Newer.x", 1), false),
+        (&free, "UPDATE people SET email = 'New.x' WHERE id = ID - 9000 + 200".into(), true),
+        (&taken, insert("USER70.x", 1), true),
+        (&taken, "UPDATE people SET gone = NULL WHERE id = 140 AND ID > 0; UPDATE people SET org = 1 WHERE id = 140".into(), true),
+        (&taken, "UPDATE people SET gone = ID WHERE id = 141".into(), true),
+        (&taken, "UPDATE people SET email = 'ID' WHERE id = 141".into(), true),
+        (&taken, "UPDATE people SET org = ID WHERE id = 141".into(), true),
+    ] {
+        let st = store();
+        let mut a = people_by_org(&st, 5_000);
+        // Rows that are free to change into those of `free`.
+        run(&mut a, "UPDATE people SET org = 1 WHERE id IN (201, 202); UPDATE people SET gone = NULL WHERE id = 202");
+        let mut b = sess(&st);
+        for s in [&mut a, &mut b] {
+            run(s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+            run(s, sql);
+        }
+        run(&mut a, &change.replace("ID", "9001"));
+        run(&mut b, &change.replace("ID", "9002"));
+        run(&mut a, "COMMIT");
+        let end = b.execute_sql("COMMIT").map_or_else(|e| e.sqlstate(), |_| "ok");
+        assert_eq!(end, if matters { "40001" } else { "ok" }, "{sql}: {change}");
+
+        let told = Arc::new(Mutex::new(0));
+        let count = told.clone();
+        let st = store();
+        let mut s = people_by_org(&st, 5_000);
+        run(&mut s, "UPDATE people SET org = 1 WHERE id = 201");
+        st.on_commit_event_with_store(move |st, ev| {
+            *count.lock().unwrap() += st.reactive().match_commit(ev).len();
+        });
+        run(
+            &mut s,
+            &format!("BEGIN READ ONLY; SET LOCAL kvist.track_reads = on; {sql}; SELECT kvist_register_read_set('q'); COMMIT"),
+        );
+        run(&mut s, &change.replace("ID", "9001"));
+        assert_eq!(*told.lock().unwrap() > 0, matters, "{sql}: {change}");
+    }
+}
+
+/// Rows that the same transaction moves into the index, out of it, or to another place in it.
+#[test]
+fn a_transaction_finds_its_own_changes() {
+    for by_org in [false, true] {
+        let st = store();
+        let mut s = people(&st, 5_000);
+        if by_org {
+            run(&mut s, "DROP INDEX by_email");
+        }
+        let check = |s: &mut Session, at: &str| {
+            let mut found = Vec::new();
+            for email in ["user70.x", "user71.x", "moved.x"] {
+                let sql = |key: &str| {
+                    format!(
+                        "SELECT id FROM people WHERE lower({key}) = '{email}' AND org IN (1) AND org = 1 AND gone IS NULL ORDER BY id"
+                    )
+                };
+                assert!(!explain(s, &sql("email")).contains("SeqScan"));
+                let [index, scan] = ["email", "email || ''"].map(|key| q(s, &sql(key)));
+                assert_eq!(index, scan, "{at}: {email}, by_org: {by_org}");
+                found.push(index);
+            }
+            found.join("|")
+        };
+        assert_eq!(check(&mut s, "start"), "141||");
+        for end in ["ROLLBACK", "COMMIT"] {
+            run(&mut s, "BEGIN");
+            for (change, want) in [
+                (
+                    "UPDATE people SET gone = 1 WHERE lower(email) = 'user70.x' AND org = 1 AND gone IS NULL",
+                    "||",
+                ),
+                ("UPDATE people SET gone = NULL WHERE id = 141", "141||"),
+                (
+                    "SAVEPOINT a; UPDATE people SET email = 'Moved.x' WHERE lower(email) = 'user70.x' AND org = 1 AND gone IS NULL",
+                    "||141",
+                ),
+                ("UPDATE people SET org = 1 WHERE id = 143", "|143|141"),
+                ("ROLLBACK TO a", "141||"),
+                (
+                    "DELETE FROM people WHERE lower(email) = 'user70.x' AND org = 1 AND gone IS NULL",
+                    "||",
+                ),
+                (
+                    "UPDATE people SET gone = NULL, org = 1 WHERE id = 140",
+                    "140||",
+                ),
+                (
+                    "INSERT INTO people (id, email, org) VALUES (9001, 'MOVED.x', 1)",
+                    "140||9001",
+                ),
+                (
+                    "UPDATE people SET email = upper(email) WHERE id = 140",
+                    "140||9001",
+                ),
+            ] {
+                run(&mut s, change);
+                assert_eq!(check(&mut s, change), want, "{change}");
+            }
+            run(&mut s, end);
+            let want = if end == "COMMIT" {
+                "140||9001"
+            } else {
+                "141||"
+            };
+            assert_eq!(check(&mut s, end), want);
+        }
+    }
+}
+
+#[test]
+fn a_unique_partial_index_on_an_expression_finds_conflicts() {
+    let st = store();
+    let mut s = people(&st, 2_000);
+    let taken = "INSERT INTO people (id, email) VALUES (9001, 'USER70.x')";
+    let other = &mut sess(&st);
+    for (begin, end) in [("", ""), ("BEGIN", "ROLLBACK")] {
+        run(&mut s, begin);
+        assert_eq!(outcome(&mut s, taken, false), Err("23505"));
+        let change = "UPDATE people SET gone = NULL WHERE lower(email) = 'user70.x' AND gone = 140";
+        assert_eq!(outcome(&mut s, change, false), Err("23505"));
+        let change =
+            "UPDATE people SET email = 'USER71.x' WHERE lower(email) = 'user70.x' AND gone IS NULL";
+        assert_eq!(outcome(&mut s, change, false), Err("23505"));
+        run(&mut s, end);
+    }
+    run(&mut s, &format!("{taken} ON CONFLICT DO NOTHING"));
+    let found = "SELECT id, email FROM people WHERE lower(email) = 'user70.x' AND gone IS NULL";
+    assert_eq!(q(&mut s, found), "141|User70.x");
+    let upsert = "INSERT INTO people (id, email) VALUES (141, 'USER70.x'), (143, 'USER70.x')
+        ON CONFLICT (id) DO UPDATE SET email = excluded.email";
+    assert_eq!(outcome(&mut s, upsert, false), Err("23505"));
+    // A deleted row does not count, and one that comes back does.
+    run(
+        &mut s,
+        "UPDATE people SET gone = 1 WHERE lower(email) = 'user70.x' AND gone IS NULL",
+    );
+    assert_eq!(q(&mut s, found), "");
+    run(&mut s, &format!("{taken} ON CONFLICT DO NOTHING"));
+    assert_eq!(q(other, found), "9001|USER70.x");
+    assert_eq!(
+        outcome(other, "UPDATE people SET gone = NULL WHERE id = 141", false),
+        Err("23505")
+    );
 }
 
 /// Its result may change without a change of the row, so the entries say nothing.

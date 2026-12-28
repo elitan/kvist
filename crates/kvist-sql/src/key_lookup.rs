@@ -505,6 +505,12 @@ fn lookup_cost(
     Ok((cost <= max).then_some(cost))
 }
 
+/// The start of the entries that a [`ScanPlan::IndexScan`] reads.
+pub(crate) fn index_scan_prefix(table: u32, index: u32, key: Value, next: &[Value]) -> Vec<u8> {
+    let keys = [&[key], next].concat();
+    encode_index_lookup_prefix(table, index, &keys)
+}
+
 /// What a plan reads.
 pub(crate) enum Work {
     /// This costs as much as finding so many rows by their key.
@@ -538,7 +544,10 @@ pub(crate) fn work_of(
             all_rows()
         }
         ScanPlan::IndexScan {
-            index_id, key_expr, ..
+            index_id,
+            key_expr,
+            next_keys,
+            ..
         } => {
             let idx = schema.indexes.iter().find(|i| i.id == *index_id);
             let data_type =
@@ -551,7 +560,7 @@ pub(crate) fn work_of(
             if key.has_other_keys() {
                 all_rows()
             } else {
-                let prefix = encode_index_lookup_prefix(schema.id, *index_id, &[key]);
+                let prefix = index_scan_prefix(schema.id, *index_id, key, next_keys);
                 (prefix_range(prefix), 1)
             }
         }
