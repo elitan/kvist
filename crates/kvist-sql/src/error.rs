@@ -180,6 +180,21 @@ impl SqlError {
         }
     }
 
+    pub fn matview_not_populated(name: &str) -> Self {
+        Self::Pg {
+            code: "55000",
+            message: format!("materialized view \"{name}\" has not been populated"),
+        }
+        .with_hint("Use the REFRESH MATERIALIZED VIEW command.")
+    }
+
+    pub fn cannot_change_matview(name: &str) -> Self {
+        Self::Pg {
+            code: "42809",
+            message: format!("cannot change materialized view \"{name}\""),
+        }
+    }
+
     pub(crate) fn duplicate_constraint(name: &str, table: &str) -> Self {
         Self::Pg {
             code: "42710",

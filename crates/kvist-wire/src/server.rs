@@ -1902,7 +1902,8 @@ fn int_pk_lookup(schema: &TableSchema, qual: &str, cond: Option<&Expr>) -> Optio
 
 /// Does writing a row of this table take nothing but storing the row?
 fn is_plain_table(schema: &TableSchema) -> bool {
-    schema.indexes.is_empty()
+    !schema.is_matview()
+        && schema.indexes.is_empty()
         && schema.unique_constraints.is_empty()
         && schema.foreign_keys.is_empty()
         && schema.check_constraints.is_empty()
@@ -2229,7 +2230,7 @@ fn compile_pk_select(
     let schema = session
         .resolve_table_cached(tbl_schema.as_deref(), tbl_name)
         .ok()??;
-    if schema.row_security_enabled {
+    if schema.row_security_enabled || schema.is_matview() {
         return None;
     }
     let qual = alias.as_deref().unwrap_or(&schema.name);
@@ -4861,6 +4862,21 @@ mod tests {
             )
             .unwrap();
         assert!(FastPlan::compile(&other, &sel_orm, None).is_none());
+    }
+
+    #[test]
+    fn matview_rejects_fast_plan_insert() {
+        let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+        let clock = Arc::new(SystemClock);
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+        let mut session = Session::new(store, "main");
+        session
+            .execute_sql(
+                "CREATE TABLE src (a INT); CREATE MATERIALIZED VIEW mv AS SELECT a FROM src",
+            )
+            .unwrap();
+        let insert = "INSERT INTO mv (a) VALUES ($1)";
+        assert!(FastPlan::compile(&session, &parse_one(insert).unwrap(), None).is_none());
     }
 
     #[test]

@@ -254,6 +254,10 @@ impl Session {
                 let view = self.find_view(schema, name)?;
                 view.map(|v| Owner::View(Box::new(v))).ok_or(e)
             }
+            Ok(t) if t.is_matview() => Err(SqlError::Pg {
+                code: "42809",
+                message: format!("\"{}\" is a materialized view", t.name),
+            }),
             table => table.map(|t| Owner::Table(Box::new(t))),
         }
     }

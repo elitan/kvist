@@ -1270,6 +1270,25 @@ impl Parser {
         if self.eat_kw("ALTER") {
             return self.parse_alter();
         }
+        if self.eat_kw("REFRESH") {
+            self.expect_kw("MATERIALIZED")?;
+            self.expect_kw("VIEW")?;
+            let concurrently = self.eat_kw("CONCURRENTLY");
+            let (schema, name) = self.parse_object_name()?;
+            let with_data = if self.eat_kw("WITH") {
+                let no_data = self.eat_kw("NO");
+                self.expect_kw("DATA")?;
+                !no_data
+            } else {
+                true
+            };
+            return Ok(Statement::RefreshMaterializedView {
+                schema,
+                name,
+                concurrently,
+                with_data,
+            });
+        }
         if self.eat_kw("INSERT") {
             return Ok(Statement::Insert(self.parse_insert(Vec::new(), false)?));
         }
@@ -1879,6 +1898,50 @@ impl Parser {
         } else {
             false
         };
+        if self.eat_kw("MATERIALIZED") {
+            if or_replace {
+                return Err(SqlError::syntax(
+                    "CREATE OR REPLACE MATERIALIZED VIEW is not supported",
+                ));
+            }
+            self.expect_kw("VIEW")?;
+            let if_not_exists = self.parse_if_not_exists()?;
+            let (schema, name) = self.parse_object_name()?;
+            let mut columns = Vec::new();
+            if self.eat(&Token::LParen) {
+                loop {
+                    columns.push(self.parse_ident()?);
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+            }
+            if self.eat_kw("USING") {
+                let _ = self.parse_ident()?;
+            }
+            self.skip_table_storage_clauses();
+            self.expect_kw("AS")?;
+            let mut query = self.parse_query()?;
+            show_regclasses(&mut query);
+            let with_data = if self.eat_kw("WITH") {
+                let no_data = self.eat_kw("NO");
+                self.expect_kw("DATA")?;
+                !no_data
+            } else {
+                true
+            };
+            return Ok(Statement::CreateMaterializedView(
+                CreateMaterializedViewStmt {
+                    schema,
+                    name,
+                    if_not_exists,
+                    columns,
+                    query: Box::new(query),
+                    with_data,
+                },
+            ));
+        }
         if self.eat_kw("VIEW") {
             let (schema, name) = self.parse_object_name()?;
             self.expect_kw("AS")?;
@@ -3466,6 +3529,15 @@ impl Parser {
                 concurrently,
             });
         }
+        if self.eat_kw("MATERIALIZED") {
+            self.expect_kw("VIEW")?;
+            let (names, if_exists, cascade) = self.parse_drop_names()?;
+            return Ok(Statement::DropMaterializedViews {
+                names,
+                if_exists,
+                cascade,
+            });
+        }
         if self.eat_kw("VIEW") {
             let (names, if_exists, cascade) = self.parse_drop_names()?;
             return Ok(Statement::DropViews {
@@ -3561,6 +3633,10 @@ impl Parser {
     }
 
     fn parse_alter(&mut self) -> SqlResult<Statement> {
+        if self.eat_kw("MATERIALIZED") {
+            self.expect_kw("VIEW")?;
+            return self.parse_alter_materialized_view();
+        }
         if self.eat_kw("SEQUENCE") {
             return self.parse_alter_sequence();
         }
@@ -4137,6 +4213,47 @@ impl Parser {
         text.parse().map_err(|_| SqlError::Pg {
             code: "22003",
             message: format!("value \"{text}\" is out of range for type bigint"),
+        })
+    }
+
+    fn parse_alter_materialized_view(&mut self) -> SqlResult<Statement> {
+        let if_exists = self.parse_if_exists()?;
+        let (schema, name) = self.parse_object_name()?;
+        let action = if self.eat_kw("RENAME") {
+            if self.eat_kw("TO") {
+                AlterMaterializedViewAction::RenameTo(self.parse_ident()?)
+            } else {
+                let _ = self.eat_kw("COLUMN");
+                let old = self.parse_ident()?;
+                self.expect_kw("TO")?;
+                let new = self.parse_ident()?;
+                AlterMaterializedViewAction::RenameColumn { old, new }
+            }
+        } else if self.eat_kw("SET") {
+            if self.eat_kw("SCHEMA") {
+                AlterMaterializedViewAction::SetSchema(self.parse_ident()?)
+            } else if self.eat_kw("TABLESPACE") {
+                let _ = self.parse_ident()?;
+                AlterMaterializedViewAction::Nothing
+            } else {
+                return Err(SqlError::syntax(
+                    "unsupported ALTER MATERIALIZED VIEW action",
+                ));
+            }
+        } else if self.eat_kw("OWNER") {
+            self.expect_kw("TO")?;
+            let _ = self.parse_ident()?;
+            AlterMaterializedViewAction::Nothing
+        } else {
+            return Err(SqlError::syntax(
+                "unsupported ALTER MATERIALIZED VIEW action",
+            ));
+        };
+        Ok(Statement::AlterMaterializedView {
+            schema,
+            name,
+            if_exists,
+            action,
         })
     }
 

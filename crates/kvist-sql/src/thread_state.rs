@@ -61,6 +61,7 @@ mod tests {
         "MOST_ROWS",
         "OFF",
         "PUSHED_KEYS",
+        "QUALIFY_PUBLIC",
         "READS",
         "READ_EVERYTHING",
         "REWRITE_ON_ADD",

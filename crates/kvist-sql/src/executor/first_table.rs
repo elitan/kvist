@@ -295,6 +295,7 @@ impl Session {
         {
             return Ok(None);
         }
+        let table = table.filter(|t| !t.is_unpopulated_matview());
         Ok(table.map(|t| (alias.as_deref().unwrap_or(name), t)))
     }
 

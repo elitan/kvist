@@ -2,6 +2,19 @@
 //! [`format_expr_sql`].
 
 use std::borrow::Cow;
+use std::cell::Cell;
+
+thread_local! {
+    static QUALIFY_PUBLIC: Cell<bool> = const { Cell::new(false) };
+}
+
+struct QualifyPublicGuard(bool);
+
+impl Drop for QualifyPublicGuard {
+    fn drop(&mut self) {
+        QUALIFY_PUBLIC.set(self.0);
+    }
+}
 
 use crate::ast::{
     ColumnDef, Cte, CteBody, Expr, FrameBound, FrameExclusion, GroupingElement, GroupingSetExpr,
@@ -26,23 +39,36 @@ pub(crate) fn quoted_list<S: AsRef<str>>(names: &[S]) -> String {
     list(names, ", ", |n| pg_quote_ident(n.as_ref()))
 }
 
-/// `schema.name`, without a schema that is on every search path.
+/// `schema.name`, without a schema that is on every search path (unless `QUALIFY_PUBLIC` is active).
 pub(crate) fn relation_name(schema: Option<&str>, name: &str) -> String {
     match schema {
-        None | Some("" | "public") => pg_quote_ident(name),
+        None | Some("") => pg_quote_ident(name),
+        Some("public") if !QUALIFY_PUBLIC.get() => pg_quote_ident(name),
         Some(schema) => format!("{}.{}", pg_quote_ident(schema), pg_quote_ident(name)),
     }
 }
 
 /// The name of a sequence as an argument of `nextval` and the like. It is stored without the cast.
 pub(crate) fn regclass_literal(sequence: &str) -> String {
-    let short = sequence.strip_prefix("public.").unwrap_or(sequence);
+    let short = if QUALIFY_PUBLIC.get() {
+        sequence
+    } else {
+        sequence.strip_prefix("public.").unwrap_or(sequence)
+    };
     format!("'{}'::regclass", short.replace('\'', "''"))
 }
 
 /// The text of `pg_get_viewdef`.
 pub(crate) fn format_view_sql(query: &Query) -> String {
     format!("{};", format_query(&with_short_names(query)))
+}
+
+/// Stored SQL for a materialized view, preserving explicit `public.` qualification so
+/// `REFRESH MATERIALIZED VIEW` and dependency rewrites are unaffected by `search_path` changes.
+pub(crate) fn format_matview_sql(query: &Query) -> String {
+    let prev = QUALIFY_PUBLIC.replace(true);
+    let _guard = QualifyPublicGuard(prev);
+    format_view_sql(query)
 }
 
 /// The name in `FROM` that the columns of `table` have before them.

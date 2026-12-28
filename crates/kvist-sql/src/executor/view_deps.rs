@@ -4,7 +4,43 @@
 use super::ddl::ObjectName;
 use super::view_binding::Rename;
 use super::*;
+use crate::deparse::format_matview_sql;
+use crate::entry_search::tables_where;
 use crate::eval::pg_quote_ident;
+
+/// A view or materialized view that depends on other relations.
+pub(super) enum DependentView {
+    View(ViewSchema),
+    MatView(TableSchema),
+}
+
+impl DependentView {
+    pub(super) fn schema(&self) -> &str {
+        match self {
+            Self::View(v) => &v.schema,
+            Self::MatView(t) => &t.schema,
+        }
+    }
+
+    pub(super) fn name(&self) -> &str {
+        match self {
+            Self::View(v) => &v.name,
+            Self::MatView(t) => &t.name,
+        }
+    }
+
+    pub(super) fn kind(&self) -> &'static str {
+        match self {
+            Self::View(_) => "view",
+            Self::MatView(_) => "materialized view",
+        }
+    }
+}
+
+fn is_matview_raw(raw: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"\"matview_query\"";
+    raw.windows(NEEDLE.len()).any(|w| w == NEEDLE)
+}
 
 /// Something that views may need.
 #[derive(Clone)]
@@ -77,41 +113,58 @@ impl Session {
         }
     }
 
-    /// All views with what they read.
-    fn views_with_sources(&self) -> SqlResult<Vec<(ViewSchema, Vec<ViewSource>)>> {
-        (self.with_view(|v| list_views(v))?.into_iter())
-            .map(|mut view| {
-                let sources = match view.reads.take() {
-                    Some(sources) => {
-                        view.reads = Some(sources.clone());
-                        sources
-                    }
-                    None => self.bind_view(&view.query, None)?.reads,
-                };
-                Ok((view, sources))
-            })
-            .collect()
+    /// All views and materialized views with what they read.
+    fn views_with_sources(&self) -> SqlResult<Vec<(DependentView, Vec<ViewSource>)>> {
+        let mut out = Vec::new();
+        for mut view in self.with_view(|v| list_views(v))? {
+            let sources = match view.reads.take() {
+                Some(sources) => {
+                    view.reads = Some(sources.clone());
+                    sources
+                }
+                None => self.bind_view(&view.query, None)?.reads,
+            };
+            out.push((DependentView::View(view), sources));
+        }
+        let matviews = self.with_view(|v| tables_where(v, is_matview_raw))?;
+        for mut mv in matviews.into_iter().filter(TableSchema::is_matview) {
+            let sources = match mv.matview_reads.take() {
+                Some(sources) => {
+                    mv.matview_reads = Some(sources.clone());
+                    sources
+                }
+                None => match mv.matview_query.as_deref().map(crate::parse_one) {
+                    Some(Ok(Statement::Query(q))) => self.bind_view(&q, None)?.reads,
+                    _ => Vec::new(),
+                },
+            };
+            out.push((DependentView::MatView(mv), sources));
+        }
+        Ok(out)
     }
 
-    /// The views that use `needed` themselves.
-    pub(super) fn readers_of(&self, needed: &Needed<'_>) -> SqlResult<Vec<ViewSchema>> {
+    /// The views and materialized views that use `needed` themselves.
+    pub(super) fn readers_of(&self, needed: &Needed<'_>) -> SqlResult<Vec<DependentView>> {
         let views = self.views_with_sources()?.into_iter();
         let readers = views.filter(|(_, sources)| needed.is_read_by(sources));
         Ok(readers.map(|(view, _)| view).collect())
     }
 
-    /// The views that need one of `needed`, and those that need them in turn. Each comes with what
-    /// it depends on, and before those that need it.
-    pub(super) fn views_on(&self, needed: Vec<Needed<'_>>) -> SqlResult<Vec<(ViewSchema, String)>> {
+    /// The views and materialized views that need one of `needed`, and those that need them in
+    /// turn. Each comes with what it depends on, and before those that need it.
+    pub(super) fn views_on(
+        &self,
+        needed: Vec<Needed<'_>>,
+    ) -> SqlResult<Vec<(DependentView, String)>> {
         let mut views: Vec<Option<_>> = self.views_with_sources()?.into_iter().map(Some).collect();
         // One that reads itself is no reason to keep it.
         for view in &mut views {
-            let is_dropped = |(v, _): &(ViewSchema, _)| {
-                (needed.iter()).any(|n| n.column.is_none() && n.is(&v.schema, &v.name))
+            let is_dropped = |(v, _): &(DependentView, _)| {
+                (needed.iter()).any(|n| n.column.is_none() && n.is(v.schema(), v.name()))
             };
             view.take_if(|v| is_dropped(v));
         }
-        let mut found: Vec<(ViewSchema, String)> = Vec::new();
+        let mut found: Vec<(DependentView, String)> = Vec::new();
         let mut open: Vec<(Needed<'_>, usize)> = needed.into_iter().rev().map(|n| (n, 0)).collect();
         while let Some((needed, from)) = open.pop() {
             let next = (from..views.len()).find(|&i| {
@@ -119,9 +172,16 @@ impl Session {
             });
             let Some(i) = next else { continue };
             if let Some((view, _)) = views[i].take() {
-                let what = format!("view {}", self.shown_name(&view.schema, &view.name));
+                let what = format!(
+                    "{} {}",
+                    view.kind(),
+                    self.shown_name(view.schema(), view.name())
+                );
                 let on = Needed {
-                    relation: (view.schema.clone().into(), view.name.clone().into()),
+                    relation: (
+                        view.schema().to_string().into(),
+                        view.name().to_string().into(),
+                    ),
                     column: None,
                     what: what.clone(),
                 };
@@ -133,9 +193,10 @@ impl Session {
         Ok(found)
     }
 
-    /// Drop the views that depend on `needed`. Without `cascade`, those make the `DROP` of `objects`
-    /// fail, and so do the other reasons in `detail`, and functions on the rows of what goes. With
-    /// it, the caller has to drop [`Self::functions_on`] `needed` after that.
+    /// Drop the views and materialized views that depend on `needed`. Without `cascade`, those
+    /// make the `DROP` of `objects` fail, and so do the other reasons in `detail`, and functions
+    /// on the rows of what goes. With it, the caller has to drop [`Self::functions_on`] `needed`
+    /// after that.
     pub(super) fn drop_views_on(
         &self,
         wb: &mut WriteBatch,
@@ -159,8 +220,9 @@ impl Session {
             detail.extend(functions);
             for (view, on) in self.views_on(needed)? {
                 if known.insert(format!(
-                    "view {}",
-                    self.shown_name(&view.schema, &view.name)
+                    "{} {}",
+                    view.kind(),
+                    self.shown_name(view.schema(), view.name())
                 )) {
                     detail.push(on);
                 }
@@ -171,14 +233,26 @@ impl Session {
             };
         }
         for (view, _) in self.views_on(needed)? {
-            wb.delete(view_catalog_key_in_schema(&view.schema, &view.name));
-            effects.unread.push((view.schema, view.name));
+            match view {
+                DependentView::View(view) => {
+                    wb.delete(view_catalog_key_in_schema(&view.schema, &view.name));
+                    effects.unread.push((view.schema, view.name));
+                }
+                DependentView::MatView(table) => {
+                    wb.delete(table.catalog_key());
+                    self.delete_table_data(wb, &table)?;
+                    effects.scanned.push(table.id);
+                    effects.rekeyed.push(table.id);
+                    effects.unread.push((table.schema, table.name));
+                }
+            }
         }
         Ok(())
     }
 
-    /// Fails if a view shows or uses a column whose type is going to change. One of an older version
-    /// gets along with it: those columns may need another type to be stored like new ones.
+    /// Fails if a view or materialized view shows or uses a column whose type is going to change.
+    /// One of an older version gets along with it: those columns may need another type to be
+    /// stored like new ones.
     pub(super) fn check_no_view_uses(
         &self,
         effects: &mut Effects,
@@ -191,20 +265,36 @@ impl Session {
         let needed = self.needed_column(table, column);
         let views = self.with_view(|v| list_views(v))?;
         let is_reader = |v: &&ViewSchema| v.reads.as_ref().is_some_and(|r| needed.is_read_by(r));
-        let Some(view) = views.iter().find(is_reader) else {
-            return Ok(());
+        if let Some(view) = views.iter().find(is_reader) {
+            return Err(SqlError::feature_not_supported(
+                "cannot alter type of a column used by a view or rule",
+            )
+            .with_detail(format!(
+                "rule _RETURN on view {} depends on column \"{column}\"",
+                self.shown_name(&view.schema, &view.name)
+            )));
+        }
+        let matviews = self.with_view(|v| tables_where(v, is_matview_raw))?;
+        let mv_reader = |t: &&TableSchema| {
+            t.is_matview()
+                && t.matview_reads
+                    .as_ref()
+                    .is_some_and(|r| needed.is_read_by(r))
         };
-        Err(
-            SqlError::feature_not_supported("cannot alter type of a column used by a view or rule")
-                .with_detail(format!(
-                    "rule _RETURN on view {} depends on column \"{column}\"",
-                    self.shown_name(&view.schema, &view.name)
-                )),
-        )
+        if let Some(mv) = matviews.iter().find(mv_reader) {
+            return Err(SqlError::feature_not_supported(
+                "cannot alter type of a column used by a view or rule",
+            )
+            .with_detail(format!(
+                "rule _RETURN on materialized view {} depends on column \"{column}\"",
+                self.shown_name(&mv.schema, &mv.name)
+            )));
+        }
+        Ok(())
     }
 
-    /// Give a table, a sequence or a column its new name in all views. The change itself must not
-    /// have happened yet.
+    /// Give a table, a sequence or a column its new name in all views and materialized views.
+    /// The change itself must not have happened yet.
     pub(super) fn rename_in_views(
         &self,
         wb: &mut WriteBatch,
@@ -221,13 +311,28 @@ impl Session {
             column,
             what: String::new(),
         };
-        for (mut view, sources) in self.views_with_sources()? {
-            if needed.is_read_by(&sources) {
-                let bound = self.bind_view(&view.query, Some(rename))?;
-                view.query = bound.query;
-                // Some name in a view of an older version may be gone already.
-                view.reads = bound.problem.is_none().then_some(bound.reads);
-                save_view(wb, &view)?;
+        for (dep, sources) in self.views_with_sources()? {
+            if !needed.is_read_by(&sources) {
+                continue;
+            }
+            match dep {
+                DependentView::View(mut view) => {
+                    let bound = self.bind_view(&view.query, Some(rename))?;
+                    view.query = bound.query;
+                    // Some name in a view of an older version may be gone already.
+                    view.reads = bound.problem.is_none().then_some(bound.reads);
+                    save_view(wb, &view)?;
+                }
+                DependentView::MatView(mut table) => {
+                    if let Some(sql) = table.matview_query.as_deref()
+                        && let Ok(Statement::Query(query)) = crate::parse_one(sql)
+                    {
+                        let bound = self.bind_view(&query, Some(rename))?;
+                        table.matview_query = Some(format_matview_sql(&bound.query));
+                        table.matview_reads = bound.problem.is_none().then_some(bound.reads);
+                        save_table_to_batch(wb, &table)?;
+                    }
+                }
             }
         }
         Ok(())

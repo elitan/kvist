@@ -345,6 +345,15 @@ pub struct TableSchema {
     /// Minimum catalog format version required to read this table. Omitted for v1 tables.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_version: Option<u32>,
+    /// Defining SELECT query SQL for a materialized view (`None` for ordinary tables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matview_query: Option<String>,
+    /// Whether a materialized view is currently populated (`WITH DATA` vs `WITH NO DATA`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub matview_populated: bool,
+    /// The tables, views, materialized views, and sequences that `matview_query` reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matview_reads: Option<Vec<ViewSource>>,
 }
 
 impl Serialize for TableSchema {
@@ -387,6 +396,12 @@ impl Serialize for TableSchema {
             has_offsets: bool,
             #[serde(skip_serializing_if = "Option::is_none")]
             min_version: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            matview_query: Option<&'a str>,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            matview_populated: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            matview_reads: Option<&'a [ViewSource]>,
         }
 
         let Self {
@@ -413,6 +428,9 @@ impl Serialize for TableSchema {
             policies,
             has_offsets,
             min_version,
+            matview_query,
+            matview_populated,
+            matview_reads,
         } = self;
         let has_missing = self.has_missing_defaults();
         let (columns_field, stored_columns_field) = match has_missing {
@@ -452,6 +470,9 @@ impl Serialize for TableSchema {
             policies,
             has_offsets: *has_offsets,
             min_version,
+            matview_query: matview_query.as_deref(),
+            matview_populated: *matview_populated,
+            matview_reads: matview_reads.as_deref(),
         }
         .serialize(serializer)
     }
@@ -873,8 +894,15 @@ pub(crate) fn relation_kind(
     schema: &str,
     name: &str,
 ) -> SqlResult<Option<&'static str>> {
+    if let Some(raw) = view.kv_get(&table_catalog_key_in_schema(schema, name))? {
+        let head = TableHead::read(&raw)?;
+        return Ok(Some(if head.is_matview() {
+            "materialized view"
+        } else {
+            "table"
+        }));
+    }
     for (kind, key) in [
-        ("table", table_catalog_key_in_schema(schema, name)),
         ("view", view_catalog_key_in_schema(schema, name)),
         ("sequence", sequence_catalog_key(schema, name)),
     ] {
@@ -1054,7 +1082,18 @@ impl TableSchema {
             policies: Vec::new(),
             has_offsets: true,
             min_version: None,
+            matview_query: None,
+            matview_populated: false,
+            matview_reads: None,
         })
+    }
+
+    pub fn is_matview(&self) -> bool {
+        self.matview_query.is_some()
+    }
+
+    pub fn is_unpopulated_matview(&self) -> bool {
+        self.matview_query.is_some() && !self.matview_populated
     }
 
     /// Whether any column stores a catalog default value for older short rows.
@@ -2802,6 +2841,10 @@ pub(crate) struct TableHead {
     pub row_security_forced: bool,
     #[serde(default, deserialize_with = "count")]
     pub policies: usize,
+    #[serde(default)]
+    pub matview_query: Option<String>,
+    #[serde(default)]
+    pub matview_populated: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2908,7 +2951,13 @@ impl TableHead {
             policies: t.policies.len(),
             pk_index_id: t.pk_index_id,
             min_version: t.min_version,
+            matview_query: t.matview_query.clone(),
+            matview_populated: t.matview_populated,
         }
+    }
+
+    pub fn is_matview(&self) -> bool {
+        self.matview_query.is_some()
     }
 
     pub fn primary_key_name(&self) -> Option<String> {

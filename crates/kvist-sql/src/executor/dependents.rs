@@ -5,7 +5,7 @@ use std::cell::Cell;
 
 use super::ddl::uses_column;
 use super::enums::{EnumType, Task, TypePart};
-use super::view_deps::Needed;
+use super::view_deps::{DependentView, Needed};
 use super::*;
 use crate::composite::{CompositeSchema, RowType};
 use crate::entry_search::{Ids, Names, may_use_type, tables_where};
@@ -24,6 +24,7 @@ pub(super) enum Dependent {
     Field(CompositeSchema, String),
     Function(Box<FunctionSchema>),
     View(Box<ViewSchema>),
+    MatView(Box<TableSchema>),
 }
 
 pub(super) enum TablePart {
@@ -58,7 +59,7 @@ impl Dependent {
     fn drop_order(&self) -> u8 {
         match self {
             Self::Function(_) => 0,
-            Self::View(_) => 1,
+            Self::View(_) | Self::MatView(_) => 1,
             Self::Trigger { .. } => 2,
             Self::OfTable(_, _, part) => match part {
                 TablePart::Default(_) => 3,
@@ -347,6 +348,9 @@ impl Session {
                 }
             }
             Dependent::View(v) => format!("view {}", self.shown_name(&v.schema, &v.name)),
+            Dependent::MatView(t) => {
+                format!("materialized view {}", self.shown_name(&t.schema, &t.name))
+            }
         }
     }
 
@@ -386,7 +390,10 @@ impl Session {
     fn users_of_dependent(&self, dependent: &Dependent) -> SqlResult<Dependents> {
         let views_on = |needed: &Needed<'_>| -> SqlResult<Dependents> {
             let views = self.readers_of(needed)?.into_iter();
-            let on = |v| (Dependent::View(Box::new(v)), needed.what.clone());
+            let on = |dv| match dv {
+                DependentView::View(v) => (Dependent::View(Box::new(v)), needed.what.clone()),
+                DependentView::MatView(t) => (Dependent::MatView(Box::new(t)), needed.what.clone()),
+            };
             Ok(views.map(on).collect())
         };
         match dependent {
@@ -411,6 +418,12 @@ impl Session {
             }
             Dependent::View(view) => {
                 let needed = self.needed_relation("view", &view.schema, &view.name);
+                let mut out = views_on(&needed)?;
+                out.extend(self.functions_on_rows(std::slice::from_ref(&needed))?);
+                Ok(out)
+            }
+            Dependent::MatView(mv) => {
+                let needed = self.needed_relation("materialized view", &mv.schema, &mv.name);
                 let mut out = views_on(&needed)?;
                 out.extend(self.functions_on_rows(std::slice::from_ref(&needed))?);
                 Ok(out)
@@ -494,8 +507,9 @@ impl Session {
         }
         let views = self.views_on(needed.to_vec())?;
         let mut relations = needed.to_vec();
-        relations
-            .extend((views.iter()).map(|(v, _)| self.needed_relation("view", &v.schema, &v.name)));
+        relations.extend(
+            (views.iter()).map(|(v, _)| self.needed_relation(v.kind(), v.schema(), v.name())),
+        );
         self.functions_on_rows(&relations)
     }
 
@@ -528,6 +542,10 @@ impl Session {
                 Dependent::View(v) => {
                     let name = (Some(v.schema.clone()), v.name.clone());
                     self.exec_drop_views(&[name], true, true)?;
+                }
+                Dependent::MatView(t) => {
+                    let name = (Some(t.schema.clone()), t.name.clone());
+                    self.exec_drop_materialized_views(&[name], true, true)?;
                 }
             }
         }

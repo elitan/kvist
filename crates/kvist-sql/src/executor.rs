@@ -2596,6 +2596,8 @@ impl Session {
             | Statement::Update(_)
             | Statement::Delete(_)
             | Statement::CreateTableAs(_)
+            | Statement::CreateMaterializedView(_)
+            | Statement::RefreshMaterializedView { .. }
             | Statement::Merge(_)
             | Statement::Call(_)
             | Statement::Do(_) => true,
@@ -3334,6 +3336,29 @@ impl Session {
                 if_exists,
                 cascade,
             } => self.exec_drop_views(names, *if_exists, *cascade),
+            Statement::CreateMaterializedView(mv) => self.exec_create_materialized_view(mv, params),
+            Statement::RefreshMaterializedView {
+                schema,
+                name,
+                concurrently,
+                with_data,
+            } => self.exec_refresh_materialized_view(
+                schema.as_deref(),
+                name,
+                *concurrently,
+                *with_data,
+            ),
+            Statement::DropMaterializedViews {
+                names,
+                if_exists,
+                cascade,
+            } => self.exec_drop_materialized_views(names, *if_exists, *cascade),
+            Statement::AlterMaterializedView {
+                schema,
+                name,
+                if_exists,
+                action,
+            } => self.exec_alter_materialized_view(schema.as_deref(), name, *if_exists, action),
             Statement::CreateEnum {
                 schema,
                 name,
@@ -5890,7 +5915,10 @@ impl Session {
         if self.rls_enforced(&schema)? {
             return Ok(None);
         }
-        if !schema.has_pk_row_key() || schema.primary_key.len() != 1 {
+        if schema.is_unpopulated_matview()
+            || !schema.has_pk_row_key()
+            || schema.primary_key.len() != 1
+        {
             return Ok(None);
         }
         let pk_idx = schema.primary_key[0];
@@ -6890,6 +6918,9 @@ impl Session {
         let Some(schema) = table else {
             return Ok(None);
         };
+        if schema.is_unpopulated_matview() {
+            return Ok(None);
+        }
 
         let qual = alias.clone().unwrap_or_else(|| schema.name.clone());
         let rls_pred = self.rls_using_predicate(&schema, &qual, rls::RlsCommand::Select)?;
@@ -8893,6 +8924,9 @@ impl Session {
         Vec<DataType>,
         Vec<Vec<Value>>,
     )> {
+        if tbl.is_unpopulated_matview() {
+            return Err(SqlError::matview_not_populated(&tbl.name));
+        }
         let mode = self.scan_mode.take();
         let mut names = column_bindings(tbl, qual);
         let mut types = column_types(tbl);

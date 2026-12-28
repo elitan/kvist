@@ -480,6 +480,13 @@ impl Session {
     /// The table and column of `OWNED BY`, which must be in the same schema.
     fn sequence_owner(&self, schema: &str, owner: &SequenceOwner) -> SqlResult<(u32, String)> {
         let table = self.require_table(owner.schema.as_deref(), &owner.table)?;
+        if table.is_matview() {
+            return Err(SqlError::Pg {
+                code: "42809",
+                message: format!("sequence cannot be owned by relation \"{}\"", table.name),
+            }
+            .with_detail("This operation is not supported for materialized views."));
+        }
         if !table.schema.eq_ignore_ascii_case(schema) {
             return Err(SqlError::Pg {
                 code: "55000",
