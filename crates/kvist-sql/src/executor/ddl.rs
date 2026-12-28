@@ -183,6 +183,13 @@ fn is_null_default(expr: &Expr) -> bool {
     }
 }
 
+/// Whether any of `unique` needs `table_rows` instead of [`Session::add_index_entries`].
+fn unique_needs_rows(schema: &TableSchema, unique: &[NewUnique]) -> bool {
+    unique
+        .iter()
+        .any(|u| !index_entries::is_simple(schema, &IndexSchema::of_constraint(0, u)))
+}
+
 impl Session {
     // ---- Databases and schemas ----
 
@@ -1439,14 +1446,13 @@ impl Session {
             AlterTableAction::AddConstraint(tc) => {
                 let mut new = NewConstraints::for_table(schema);
                 new.add_table_constraint(&schema.columns, tc.clone())?;
-                let needs_rows = !new.unique.is_empty()
+                let needs_rows = (!new.unique.is_empty()
+                    && (force_scan_on_ddl()
+                        || unique_needs_rows(schema, &new.unique)
+                        || !self.use_parallel_index(schema)?))
                     || new.foreign_keys.iter().any(|fk| fk.validated)
                     || (force_scan_on_ddl() && new.checks.iter().any(|c| c.validated));
-                let rows = if needs_rows {
-                    Some(self.table_rows(schema)?)
-                } else {
-                    None
-                };
+                let rows = needs_rows.then(|| self.table_rows(schema)).transpose()?;
                 self.add_constraints(wb, effects, schema, new, rows.as_deref(), None)
             }
             AlterTableAction::DropConstraint {
@@ -1711,7 +1717,10 @@ impl Session {
                 new.add_table_constraint(&schema.columns, tc.clone())?;
             }
             let fks_are_null = new.foreign_keys.iter().all(|fk| fk.columns.contains(&c));
-            let needs_rows = !new.unique.is_empty()
+            let needs_rows = (!new.unique.is_empty()
+                && (force_scan_on_ddl()
+                    || unique_needs_rows(schema, &new.unique)
+                    || !self.use_parallel_index(schema)?))
                 || !fks_are_null
                 || (force_scan_on_ddl() && new.checks.iter().any(|chk| chk.validated));
             let rows = if needs_rows {
@@ -1940,8 +1949,8 @@ impl Session {
         }
     }
 
-    /// Add constraints to a table. If `rows` is `None`, check constraints are validated by streaming
-    /// the table instead of reading all rows into memory.
+    /// Add constraints to a table. If `rows` is `None`, simple unique indexes and check constraints
+    /// are built/validated by streaming the table instead of reading all rows into memory.
     fn add_constraints(
         &self,
         wb: &mut WriteBatch,
@@ -1954,7 +1963,15 @@ impl Session {
         for constraint in new.unique {
             let id = self.alloc_object_id(wb, schema.next_index_id())?;
             let idx = IndexSchema::of_constraint(id, &constraint);
-            self.build_index(wb, schema, idx, rows.unwrap_or(&[]))?;
+            match rows {
+                None if index_entries::is_simple(schema, &idx) => {
+                    self.start_index(wb, schema, &idx)?;
+                    self.add_index_entries(wb, schema, &idx)?;
+                    schema.indexes.push(idx);
+                }
+                Some(rows) => self.build_index(wb, schema, idx, rows)?,
+                None => return Err(SqlError::internal("missing rows for unique constraint")),
+            }
             schema.unique_constraints.push(constraint.columns);
             schema.unique_names.push(constraint.name);
         }
@@ -2136,17 +2153,56 @@ impl Session {
         deferrable: bool,
         initially_deferred: bool,
     ) -> SqlResult<()> {
-        let mut rows = self.table_rows(schema)?;
-        self.add_primary_key_to(
-            wb,
-            schema,
-            name,
-            columns,
-            include,
-            deferrable,
-            initially_deferred,
-            &mut rows,
-        )
+        if !schema.primary_key.is_empty() {
+            return Err(multiple_primary_keys(schema));
+        }
+        let pk_cols = column_positions(&schema.columns, columns, undefined_key_column)?;
+        let pk_include =
+            included_columns(&schema.columns, &pk_cols, include, undefined_key_column)?;
+        let use_fast = (deferrable || schema.indexes.is_empty())
+            && index_entries::pk_is_simple(schema, &pk_cols)
+            && self.use_parallel_index(schema)?;
+        if !use_fast {
+            let mut rows = self.table_rows(schema)?;
+            return self.add_primary_key_to(
+                wb,
+                schema,
+                name,
+                columns,
+                include,
+                deferrable,
+                initially_deferred,
+                &mut rows,
+            );
+        }
+        schema.primary_key = pk_cols;
+        schema.pk_include = pk_include;
+        for &c in &schema.primary_key {
+            schema.columns[c].primary_key = true;
+            schema.columns[c].nullable = false;
+        }
+        schema.pk_name = name;
+        schema.pk_deferrable = deferrable;
+        schema.pk_initially_deferred = initially_deferred;
+        if deferrable {
+            let idx_name = schema.primary_key_constraint_name();
+            let id = self.alloc_object_id(wb, schema.next_index_id())?;
+            schema.pk_index_id = Some(id);
+            let idx = IndexSchema::of_primary_key(
+                id,
+                idx_name,
+                schema.primary_key.clone(),
+                schema.pk_include.clone(),
+                initially_deferred,
+            );
+            self.start_index(wb, schema, &idx)?;
+            self.add_index_entries_checked(wb, schema, &idx, true)?;
+            schema.indexes.push(idx);
+        } else {
+            schema.pk_index_id = None;
+            self.rekey_primary_key(wb, schema)?;
+        }
+        Ok(())
     }
 
     /// `rows` get the new keys.
@@ -3196,7 +3252,7 @@ impl Session {
                 None => SqlError::feature_not_supported("rum indexes only cover tsvector values"),
             });
         }
-        if index_entries::is_simple(&schema, &idx) {
+        if index_entries::is_simple(&schema, &idx) && self.use_parallel_index(&schema)? {
             self.start_index(&mut wb, &schema, &idx)?;
             self.add_index_entries(&mut wb, &schema, &idx)?;
             schema.indexes.push(idx);

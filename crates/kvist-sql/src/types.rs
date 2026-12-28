@@ -1772,7 +1772,13 @@ impl<'a> Columns<'a> {
         if count > self.wanted.len() {
             return Ok(None);
         }
-        for run in self.wanted[..count.min(self.end)].chunk_by(|a, b| a == b) {
+        // Stop after the last wanted column that is actually present in this row so trailing
+        // unindexed overflow columns (e.g. after ADD COLUMN without rewrite) are not walked.
+        let end = self.wanted[..count.min(self.end)]
+            .iter()
+            .rposition(|&w| w)
+            .map_or(0, |i| i + 1);
+        for run in self.wanted[..end].chunk_by(|a, b| a == b) {
             let wanted = run[0];
             if !copy_values(row, run.len(), wanted.then_some(&mut out))? {
                 return Ok(None);
@@ -1781,8 +1787,7 @@ impl<'a> Columns<'a> {
                 out.resize(out.len() + run.len(), NOT_LOADED);
             }
         }
-        let rest = count.saturating_sub(self.end);
-        out.resize(out.len() + rest, NOT_LOADED);
+        out.resize(out.len() + count - end, NOT_LOADED);
         Ok(Some(out))
     }
 }
