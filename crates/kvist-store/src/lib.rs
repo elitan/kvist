@@ -11,6 +11,7 @@
 //! - Deterministic Simulation Testing (DST) harness for power-cut and torn-write fault injection
 
 pub mod btree;
+mod busy_cores;
 pub mod cache;
 mod checkpoint;
 #[cfg(test)]
@@ -35,6 +36,7 @@ pub use btree::{
     BTreeCursor, DiffEntry, DiffRange, DiffStats, DiffValue, Difference, MergeConflict, Shorten,
     ValueReader,
 };
+pub use busy_cores::{busy_cores, scans_parts};
 pub use cache::{Hit, share_part_of_memory};
 pub use dag::{
     BranchInfo, CatalogVersion, CommitId, CommitNode, HistoryPolicy, MergeStrategy, RetentionTier,
