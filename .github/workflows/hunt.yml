@@ -11,7 +11,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: addcol1, sha: eb6bb725f0244752962afbe6bf40c797ed5270b6, with: "" }
+          - { name: roundsbase, sha: 0c54db370ef779a04128a63c306947dd510492ab, with: "" }
+          - { name: roundsall, sha: ff36b9c0f1b80dac00194da7e1451db20b7ed35d, with: "" }
+          - { name: roundshalf, sha: aaf576b6f7f8562570159fcc82e3a59fe17617c6, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
