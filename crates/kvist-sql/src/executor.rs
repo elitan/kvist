@@ -100,6 +100,7 @@ mod fast;
 mod filtered_first;
 mod first_table;
 mod functions;
+mod in_lookup;
 mod index_count;
 mod joined_table;
 mod joins;
@@ -5350,7 +5351,10 @@ impl Session {
             }
             wc => conditions.extend(wc.map(|e| (None, e))),
         }
-        let all_hold = |conditions: &[Condition], values: &[Value]| -> SqlResult<bool> {
+        let all_hold = |conditions: &[Condition],
+                        outer_rows: Option<u64>,
+                        values: &[Value]|
+         -> SqlResult<bool> {
             self.interrupt.tick()?;
             let env = RowEnv {
                 col_names: &names,
@@ -5360,7 +5364,7 @@ impl Session {
                 active_branch: &self.branch,
                 outer: &[],
             };
-            self.all_true(conditions, &env, ctes)
+            self.all_true_for(conditions, outer_rows, &env, ctes)
         };
         // Another part of the same statement may have been first.
         let is_unchanged = |rk: &[u8]| match (&self.tx, &before) {
@@ -5392,12 +5396,13 @@ impl Session {
             }
         };
         // As in `filter_rows`, if all rows are in memory anyway.
-        let first = conditions.iter().position(|(_, e)| is_exists(e));
+        let is_lookup = |e: &Expr| is_exists(e) || in_lookup::positive_in_subquery(e).is_some();
+        let first = conditions.iter().position(|(_, e)| is_lookup(e));
         if let (None, Some(n @ 1..)) = (&parts, first) {
             let rest = conditions.split_off(n);
             let mut left = Vec::new();
             for (rk, row) in candidates {
-                if is_unchanged(&rk) && all_hold(&conditions, &row)? {
+                if is_unchanged(&rk) && all_hold(&conditions, None, &row)? {
                     left.push((rk, row));
                 }
             }
@@ -5405,12 +5410,17 @@ impl Session {
         }
         let mut subqueries = conditions.iter().filter(|(_, e)| contains_subquery(e));
         let counts = others.is_none()
-            && conditions.first().is_some_and(|(_, e)| is_exists(e))
+            && conditions.first().is_some_and(|(_, e)| is_lookup(e))
             && subqueries.nth(1).is_none();
+        let has_in = conditions
+            .iter()
+            .any(|(_, e)| in_lookup::positive_in_subquery(e).is_some());
         let all = match &parts {
-            Some(_) if counts => self.rough_rows(schema)?,
-            _ => candidates.len() as u64,
+            Some(_) if counts || has_in => self.rough_rows(schema)?,
+            Some(_) => 0,
+            None => candidates.len() as u64,
         };
+        let outer_rows = (others.is_none() && (parts.is_none() || has_in)).then_some(all);
         let mut rows = Vec::new();
         // These have no other rows to match.
         let parts = parts.into_iter().flatten().enumerate();
@@ -5432,7 +5442,7 @@ impl Session {
                 continue;
             }
             let Some((other_rows, _)) = &others else {
-                if all_hold(&conditions, &row)? {
+                if all_hold(&conditions, outer_rows, &row)? {
                     rows.push((rk, row));
                 }
                 continue;
@@ -5444,7 +5454,7 @@ impl Session {
             for i in 0..hits.map_or(other_rows.len(), <[usize]>::len) {
                 row.truncate(width);
                 row.extend_from_slice(&other_rows[hits.map_or(i, |h| h[i])]);
-                if all_hold(&conditions, &row)? {
+                if all_hold(&conditions, None, &row)? {
                     found = true;
                     break;
                 }
@@ -7557,9 +7567,11 @@ impl Session {
         // For a few rows, running the subqueries takes no longer than finding out if they can wait.
         let ctes_if_many = (rows.len() > 4).then_some(ctes);
         let conditions = self.compile_conditions(conditions, names, params, ctes_if_many);
-        // An `EXISTS` is checked alone, so that it is known for how many rows it runs. With a limit,
-        // nobody knows that.
-        let is_alone = |(_, e): &Condition| limit.is_none() && is_exists(e);
+        // An `EXISTS` (or positive `IN` that may run as one) is checked alone, so that it is known
+        // for how many rows it runs. With a limit, nobody knows that.
+        let is_alone = |(_, e): &Condition| {
+            limit.is_none() && (is_exists(e) || in_lookup::positive_in_subquery(e).is_some())
+        };
         debug_assert!(!conditions.is_empty());
         for step in conditions.chunk_by(|a, b| !is_alone(a) && !is_alone(b)) {
             rows = self.filter_step(rows, (names, types), step, limit, params, ctes)?;
@@ -7577,7 +7589,9 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Vec<Vec<Value>>> {
-        let counts = limit.is_none() && is_exists(conditions[0].1);
+        let counts = limit.is_none()
+            && (is_exists(conditions[0].1)
+                || in_lookup::positive_in_subquery(conditions[0].1).is_some());
         let outer = &self.outer()[..];
         let limit = limit.unwrap_or(usize::MAX);
         let mut kept = Vec::with_capacity(rows.len().min(limit));
@@ -7627,10 +7641,10 @@ impl Session {
                     active_branch: &self.branch,
                     outer,
                 };
-                if !self.all_true(plain, &env, ctes)? {
+                if !self.all_true_for(plain, Some(all), &env, ctes)? {
                     continue;
                 }
-                if self.all_true(others, &env, ctes)? {
+                if self.all_true_for(others, Some(all), &env, ctes)? {
                     kept.push(r);
                 }
                 // This row was the first one that needed a subquery.
@@ -9330,13 +9344,28 @@ impl Session {
         env: &RowEnv<'_>,
         ctes: &CteMap,
     ) -> SqlResult<bool> {
+        self.all_true_for(conditions, None, env, ctes)
+    }
+
+    fn all_true_for(
+        &self,
+        conditions: &[Condition<'_>],
+        outer_rows: Option<u64>,
+        env: &RowEnv<'_>,
+        ctes: &CteMap,
+    ) -> SqlResult<bool> {
         for (compiled, expr) in conditions {
             let holds = match compiled {
                 Some(c) => c.eval_bool(env.values)?,
                 None => {
                     #[cfg(test)]
                     known_values::INTERPRETED.set(known_values::INTERPRETED.get() + 1);
-                    self.eval_expr_full(expr, env, ctes)?.as_bool()? == Some(true)
+                    match (outer_rows, in_lookup::positive_in_subquery(expr)) {
+                        (Some(rows), Some((left, sq))) => {
+                            self.eval_in_where(left, sq, rows, env, ctes)?
+                        }
+                        _ => self.eval_expr_full(expr, env, ctes)?.as_bool()? == Some(true),
+                    }
                 }
             };
             if !holds {

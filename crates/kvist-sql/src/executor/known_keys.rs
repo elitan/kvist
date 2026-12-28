@@ -3,6 +3,7 @@
 
 use super::exists::EarlyCost;
 use super::first_table::{and, max_lookup_cost};
+use super::in_lookup::positive_in_subquery;
 use super::joined_table::{same_kind, uses_left};
 use super::*;
 use crate::key_lookup::{KnownRows, MAX_COMBINATIONS, columns_of_one_key, is_in_lookup_key};
@@ -15,7 +16,7 @@ const ROWS_PER_UNKNOWN_STEP: u64 = 10;
 /// A subquery that may tell the values of columns of the target.
 enum Source<'a> {
     /// `(columns) IN (query)`, with `None` for what is not a column that a key can use.
-    List(Vec<Option<usize>>, &'a Query),
+    List(&'a Expr, Vec<Option<usize>>, &'a Query, bool),
     /// `EXISTS (query)`
     Exists(&'a Query),
 }
@@ -232,7 +233,8 @@ impl Session {
                     let (expr, query) = list_query(c)?;
                     let columns: Vec<_> = row_items(expr).iter().map(key_column).collect();
                     let helps = columns.iter().any(Option::is_some);
-                    helps.then_some(Source::List(columns, query))
+                    let is_in = positive_in_subquery(c).is_some();
+                    helps.then_some(Source::List(expr, columns, query, is_in))
                 }
             })
             .collect();
@@ -321,7 +323,22 @@ impl Session {
         let mut is_known = false;
         for subquery in subqueries {
             let (result, columns) = match subquery {
-                Source::List(columns, query) => {
+                Source::List(expr, columns, query, is_in) => {
+                    if max_list.is_none()
+                        && is_in
+                        && self
+                            .prefers_in_lookup(
+                                expr,
+                                query,
+                                (&all_names, &all_types),
+                                rows,
+                                params,
+                                ctes,
+                            )?
+                            .is_some()
+                    {
+                        continue;
+                    }
                     let result = match max_list {
                         None => self.run_subquery_early(query, params, ctes)?,
                         Some(max) => self.run_subquery_within(query, max, params, ctes)?,
