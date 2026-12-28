@@ -1032,3 +1032,87 @@ fn audit_regressions_fast_inserts_barriers_dml_hnsw_udf_merge_asof() {
     );
     run(&mut s, "RESET ROLE;");
 }
+
+#[test]
+fn rls_catalog_downgrade_barrier_round_trip() {
+    use kvist_sql::catalog::table_catalog_key_in_schema;
+
+    let data_dir = std::env::temp_dir().join(format!(
+        "kvist_rls_downgrade_barrier_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let raw_catalog_json = |st: &KvistStore, name: &str| -> serde_json::Value {
+        let key = table_catalog_key_in_schema("public", name);
+        let raw = st.read_branch("main").unwrap().get(&key).unwrap().unwrap();
+        serde_json::from_slice(&raw).unwrap()
+    };
+
+    // 1. Plain table starts in v1 format (`"columns"`, no `"stored_columns"` or `"min_version"`).
+    {
+        let st = KvistStore::open(&data_dir, StoreConfig::default()).unwrap();
+        let mut s = Session::new(st.clone(), "main");
+        run(
+            &mut s,
+            "CREATE TABLE guarded (id INT PRIMARY KEY, owner TEXT NOT NULL);
+             INSERT INTO guarded VALUES (1, 'alice'), (2, 'bob');",
+        );
+        let v1 = raw_catalog_json(&st, "guarded");
+        assert!(v1.get("columns").is_some());
+        assert!(v1.get("stored_columns").is_none());
+        assert!(v1.get("min_version").is_none());
+
+        // 2. ENABLE ROW LEVEL SECURITY switches catalog entry to v2 (`"stored_columns"` + `"min_version": 2`).
+        run(
+            &mut s,
+            "ALTER TABLE guarded ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY p_owner ON guarded FOR SELECT TO alice USING (owner = 'alice');",
+        );
+        let v2 = raw_catalog_json(&st, "guarded");
+        assert!(v2.get("columns").is_none());
+        assert!(v2.get("stored_columns").is_some());
+        assert_eq!(v2.get("min_version"), Some(&serde_json::json!(2)));
+    }
+
+    // 3. Reopen from disk: RLS stays enforced, FORCE keeps v2 even after DISABLE, and
+    //    NO FORCE + DISABLE restores v1 format cleanly.
+    {
+        let st = KvistStore::open(&data_dir, StoreConfig::default()).unwrap();
+        let mut s = Session::new(st.clone(), "main");
+        run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+        assert_eq!(rows(&mut s, "SELECT id FROM guarded ORDER BY id"), "1");
+        run(&mut s, "COMMIT;");
+
+        run(
+            &mut s,
+            "ALTER TABLE guarded FORCE ROW LEVEL SECURITY;
+             ALTER TABLE guarded DISABLE ROW LEVEL SECURITY;",
+        );
+        let still_forced = raw_catalog_json(&st, "guarded");
+        assert!(still_forced.get("columns").is_none());
+        assert!(still_forced.get("stored_columns").is_some());
+        assert_eq!(still_forced.get("min_version"), Some(&serde_json::json!(2)));
+
+        run(&mut s, "ALTER TABLE guarded NO FORCE ROW LEVEL SECURITY;");
+        let restored = raw_catalog_json(&st, "guarded");
+        assert!(restored.get("columns").is_some());
+        assert!(restored.get("stored_columns").is_none());
+        assert!(restored.get("min_version").is_none());
+    }
+
+    // 4. Reopen again after disabling RLS: table loads cleanly and returns all rows to non-superuser.
+    {
+        let st = KvistStore::open(&data_dir, StoreConfig::default()).unwrap();
+        let mut s = Session::new(st, "main");
+        run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+        assert_eq!(rows(&mut s, "SELECT id FROM guarded ORDER BY id"), "1\n2");
+        run(&mut s, "COMMIT;");
+    }
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
