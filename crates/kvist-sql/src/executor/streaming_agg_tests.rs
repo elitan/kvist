@@ -1,0 +1,428 @@
+//! Differential and edge-case tests for single-table streaming `GROUP BY` using shared `Groups` /
+//! `Totals` against the general aggregation path (`DISABLE_STREAMING_AGG`).
+
+use std::cell::Cell;
+use std::sync::Arc;
+
+use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
+
+use super::*;
+
+thread_local! {
+    /// Force `plan_streaming_agg` to return `None` so tests can compare against the general path.
+    pub(crate) static DISABLE_STREAMING_AGG: Cell<bool> = const { Cell::new(false) };
+}
+
+fn new_store() -> KvistStore {
+    let io = || Arc::new(SimIo::new());
+    KvistStore::open_with_io(io(), io(), Arc::new(SystemClock), StoreConfig::default()).unwrap()
+}
+
+fn seed_session() -> Session {
+    let mut s = Session::new(new_store(), "main");
+    s.execute_sql(
+        "SET statement_timeout = '60s';
+         CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+         CREATE TYPE pair_t AS (a INT, b TEXT);
+         CREATE TABLE items (
+             id INT PRIMARY KEY,
+             g_small INT,
+             g_many INT,
+             t_small TEXT,
+             t_many TEXT,
+             u UUID,
+             ts TIMESTAMP,
+             f FLOAT8,
+             num NUMERIC,
+             flag BOOL,
+             m mood,
+             j JSONB,
+             arr INT[],
+             p pair_t,
+             val INT,
+             big BIGINT,
+             pad CHAR(4),
+             wide TEXT
+         );
+         INSERT INTO items SELECT
+             i,
+             CASE WHEN i % 17 = 0 THEN NULL ELSE i % 10 END,
+             CASE WHEN i % 23 = 0 THEN NULL ELSE (i * 37) % 120 END,
+             CASE WHEN i % 19 = 0 THEN NULL ELSE 's' || (i % 7) END,
+             CASE WHEN i % 29 = 0 THEN NULL ELSE 'k' || ((i * 13) % 80) END,
+             CASE WHEN i % 31 = 0 THEN NULL ELSE md5(((i * 11) % 60)::text)::uuid END,
+             CASE WHEN i % 37 = 0 THEN NULL ELSE '2024-01-01'::timestamp + ((i % 40) * interval '1 hour') END,
+             CASE i % 8 WHEN 0 THEN NULL WHEN 1 THEN -0.0::float8 WHEN 2 THEN 0.0::float8 WHEN 3 THEN 'NaN'::float8 ELSE ((i % 16) * 0.25)::float8 END,
+             CASE i % 6 WHEN 0 THEN NULL WHEN 1 THEN 1.0::numeric WHEN 2 THEN 1.00::numeric ELSE ((i % 20) * 0.5)::numeric END,
+             CASE WHEN i % 5 = 0 THEN NULL ELSE (i % 2 = 0) END,
+             CASE i % 4 WHEN 0 THEN NULL WHEN 1 THEN 'happy'::mood WHEN 2 THEN 'sad'::mood ELSE 'ok'::mood END,
+             CASE WHEN i % 9 = 0 THEN NULL ELSE jsonb_build_object('k', i % 15) END,
+             CASE WHEN i % 11 = 0 THEN NULL ELSE ARRAY[i % 5, i % 3] END,
+             CASE WHEN i % 13 = 0 THEN NULL ELSE ROW(i % 6, 'p' || (i % 3))::pair_t END,
+             CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 50) - 25 END,
+             CASE WHEN i % 10 = 0 THEN NULL ELSE (i % 7)::bigint * 1000000000000000::bigint END,
+             CASE i % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'a ' ELSE 'a  ' END,
+             repeat('w', 40) || (i % 5)
+         FROM generate_series(1, 2600) i;
+         CREATE TABLE empty_t (id INT PRIMARY KEY, k INT, t TEXT, v INT);",
+    )
+    .unwrap();
+    s
+}
+
+type SnapshotResult = Result<(Vec<(String, DataType)>, Vec<Vec<String>>), &'static str>;
+
+fn run_snapshot(s: &mut Session, sql: &str) -> SnapshotResult {
+    let fmt = |v: &Value| match v {
+        Value::Float64(f) if f.is_nan() => "NaN".to_string(),
+        Value::Float64(f) => format!("{:?}", f),
+        v => v.to_pg_text(),
+    };
+    let res = s.execute_sql(sql).map(|mut out| {
+        let r = out.pop().unwrap();
+        let cols = r
+            .columns
+            .into_iter()
+            .map(|c| (c.name, c.data_type))
+            .collect();
+        let rows = r
+            .rows
+            .into_iter()
+            .map(|row| row.iter().map(fmt).collect())
+            .collect();
+        (cols, rows)
+    });
+    res.map_err(|e| e.sqlstate())
+}
+
+fn assert_matches_general(s: &mut Session, sql: &str) {
+    let streaming = run_snapshot(s, sql);
+    DISABLE_STREAMING_AGG.set(true);
+    let general = run_snapshot(s, sql);
+    DISABLE_STREAMING_AGG.set(false);
+    assert_eq!(streaming, general, "mismatch for SQL: {sql}");
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next_usize(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % n
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.next_usize(items.len())]
+    }
+}
+
+#[test]
+fn randomized_streaming_group_by_matches_general_path() {
+    let mut s = seed_session();
+    let mut rng = Rng(0x517c_c1b7_2722_0a95);
+
+    let keys = [
+        "g_small",
+        "g_many",
+        "t_small",
+        "t_many",
+        "u",
+        "ts",
+        "f",
+        "num",
+        "flag",
+        "m",
+        "j",
+        "arr",
+        "p",
+        "pad",
+        "g_small + 1",
+        "CASE WHEN val > 0 THEN 'pos' ELSE 'nonpos' END",
+    ];
+    let aggs = [
+        "count(*)",
+        "count(val)",
+        "count(t_small)",
+        "count(DISTINCT val)",
+        "count(DISTINCT t_small)",
+        "sum(val)",
+        "avg(val)",
+        "sum(big)",
+        "sum(num)",
+        "avg(num)",
+        "sum(f)",
+        "avg(f)",
+        "min(val)",
+        "max(val)",
+        "min(t_many)",
+        "max(t_many)",
+        "min(m)",
+        "max(m)",
+        "min(u)",
+        "max(ts)",
+        "bool_and(flag)",
+        "bool_or(flag)",
+        "bit_and(val)",
+        "bit_or(val)",
+        "bit_xor(val)",
+        "sum(val + 2)",
+    ];
+    let wheres = [
+        "",
+        "WHERE id > 100",
+        "WHERE val > 0 AND g_small IS NOT NULL",
+        "WHERE g_many < 50",
+        "WHERE t_small = 's1' OR t_small IS NULL",
+        "WHERE id < 0",
+        "WHERE id <= 10",
+    ];
+
+    for _ in 0..350 {
+        let n_keys = rng.next_usize(3) + 1;
+        let mut gcols = Vec::with_capacity(n_keys);
+        for _ in 0..n_keys {
+            let k = rng.pick(&keys);
+            if !gcols.contains(&k) {
+                gcols.push(k);
+            }
+        }
+        let n_aggs = rng.next_usize(3) + 1;
+        let mut proj: Vec<String> = Vec::new();
+        // Sometimes omit grouped columns from SELECT list (`kept` empty or partial).
+        for (idx, k) in gcols.iter().enumerate() {
+            if idx == 0 && rng.next_usize(4) == 0 {
+                continue;
+            }
+            proj.push((*k).to_string());
+        }
+        for _ in 0..n_aggs {
+            proj.push(rng.pick(&aggs).to_string());
+        }
+        let where_sql = rng.pick(&wheres);
+        let order_sql = match rng.next_usize(4) {
+            0 => "",
+            1 => " ORDER BY 1 LIMIT 15",
+            2 => " ORDER BY 1 DESC NULLS FIRST LIMIT 10",
+            _ => " ORDER BY 1 LIMIT 5 OFFSET 2",
+        };
+        let sql = format!(
+            "SELECT {} FROM items {} GROUP BY {}{}",
+            proj.join(", "),
+            where_sql,
+            gcols.join(", "),
+            order_sql
+        );
+        assert_matches_general(&mut s, &sql);
+    }
+}
+
+#[test]
+fn edge_cases_exact_order_types_and_values() {
+    let mut s = seed_session();
+    let cases = [
+        // Exact numeric 1.0 vs 1.00 first-seen text preserved in group key.
+        "SELECT num, count(*), sum(num), avg(num) FROM items GROUP BY num",
+        // -0.0, 0.0, NaN grouping and float sums.
+        "SELECT f, count(*), sum(f), avg(f), min(f), max(f) FROM items GROUP BY f",
+        // Byte-exact text and trailing spaces (`CHAR(4)`).
+        "SELECT pad, count(*), min(pad), max(pad) FROM items GROUP BY pad",
+        // Enum min/max order.
+        "SELECT g_small, min(m), max(m), count(*) FROM items GROUP BY g_small",
+        // Jsonb, array, and composite keys.
+        "SELECT j, count(*), sum(val) FROM items GROUP BY j",
+        "SELECT arr, count(*), sum(val) FROM items GROUP BY arr",
+        "SELECT p, count(*), sum(val) FROM items GROUP BY p",
+        // Small vs large int & text group transitions (<=32 / >32, <=16 / >16) with NULLs.
+        "SELECT g_small, count(*), sum(val) FROM items GROUP BY g_small",
+        "SELECT g_many, count(*), sum(val), avg(val) FROM items GROUP BY g_many",
+        "SELECT t_small, count(*), sum(val) FROM items GROUP BY t_small",
+        "SELECT t_many, count(*), sum(val) FROM items GROUP BY t_many",
+        // UUID & Timestamp typed keys.
+        "SELECT u, count(*), min(id), max(id) FROM items GROUP BY u",
+        "SELECT ts, count(*), sum(val) FROM items GROUP BY ts",
+        // Bigint sum overflowing i64 -> Numeric promotion.
+        "SELECT g_small, sum(big), avg(big) FROM items GROUP BY g_small",
+        // Empty `kept` (grouped column not in projection).
+        "SELECT count(*), sum(val) FROM items GROUP BY g_many",
+        // Duplicate column references and arithmetic in projection.
+        "SELECT g_small, g_small, g_small + 10, count(*) + sum(val) FROM items GROUP BY g_small",
+        // Empty table with and without GROUP BY.
+        "SELECT k, count(*), sum(v) FROM empty_t GROUP BY k",
+        "SELECT count(*), sum(v), avg(v), min(t), max(t) FROM empty_t",
+        // Multi-column key with NULLs and mixed types.
+        "SELECT g_small, t_small, u, count(*) FROM items GROUP BY g_small, t_small, u",
+        // Error in WHERE / SELECT list (division by zero).
+        "SELECT g_small, count(*) FROM items WHERE 1 / (id - 10) > 0 GROUP BY g_small",
+        "SELECT g_small, 1 / (count(*) - count(*)) FROM items GROUP BY g_small",
+    ];
+    for sql in cases {
+        assert_matches_general(&mut s, sql);
+    }
+}
+
+#[test]
+fn short_rows_after_add_column_default_406() {
+    let mut s = Session::new(new_store(), "main");
+    s.execute_sql(
+        "CREATE TABLE short_t (id INT PRIMARY KEY, k INT);
+         INSERT INTO short_t SELECT i, i % 50 FROM generate_series(1, 2500) i;
+         ALTER TABLE short_t ADD COLUMN tag TEXT DEFAULT 'def-tag';
+         ALTER TABLE short_t ADD COLUMN weight INT DEFAULT 7;
+         INSERT INTO short_t SELECT i, i % 50, 'new-' || (i % 5), 3 FROM generate_series(2501, 2700) i;",
+    )
+    .unwrap();
+
+    for sql in [
+        "SELECT tag, count(*), sum(weight) FROM short_t GROUP BY tag",
+        "SELECT k, tag, count(*), sum(weight), avg(weight) FROM short_t GROUP BY k, tag",
+        "SELECT weight, count(*) FROM short_t GROUP BY weight",
+    ] {
+        assert_matches_general(&mut s, sql);
+    }
+}
+
+#[test]
+fn pending_writes_savepoints_and_as_of() {
+    let mut s = Session::new(new_store(), "main");
+    s.execute_sql(
+        "CREATE TABLE tx_t (id INT PRIMARY KEY, k INT, t TEXT, v INT);
+         INSERT INTO tx_t SELECT i, i % 60, 't' || (i % 40), i % 10 FROM generate_series(1, 2400) i;",
+    )
+    .unwrap();
+    let before = run_snapshot(&mut s, "SELECT k, count(*), sum(v) FROM tx_t GROUP BY k");
+
+    s.execute_sql(
+        "BEGIN;
+         INSERT INTO tx_t VALUES (3000, 999, 'added', 100), (3001, NULL, NULL, 50);
+         UPDATE tx_t SET v = v + 10 WHERE id <= 50;
+         DELETE FROM tx_t WHERE id BETWEEN 100 AND 150;",
+    )
+    .unwrap();
+    assert_matches_general(&mut s, "SELECT k, count(*), sum(v) FROM tx_t GROUP BY k");
+    assert_matches_general(&mut s, "SELECT t, count(*), sum(v) FROM tx_t GROUP BY t");
+
+    s.execute_sql("SAVEPOINT sp1; INSERT INTO tx_t VALUES (3002, 999, 'rolled', 500);")
+        .unwrap();
+    assert_matches_general(&mut s, "SELECT k, count(*), sum(v) FROM tx_t GROUP BY k");
+    s.execute_sql("ROLLBACK TO SAVEPOINT sp1;").unwrap();
+    assert_matches_general(&mut s, "SELECT k, count(*), sum(v) FROM tx_t GROUP BY k");
+    s.execute_sql("ROLLBACK;").unwrap();
+
+    let after = run_snapshot(&mut s, "SELECT k, count(*), sum(v) FROM tx_t GROUP BY k");
+    assert_eq!(before, after);
+
+    // Table-level `AS OF` snapshot must see the pre-update state identically on both paths.
+    let ts_before = s.execute_sql("SELECT now()").unwrap().pop().unwrap().rows[0][0].to_pg_text();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    s.execute_sql("UPDATE tx_t SET v = v + 1000 WHERE id <= 200;")
+        .unwrap();
+    let as_of_sql = format!("SELECT k, count(*), sum(v) FROM tx_t AS OF '{ts_before}' GROUP BY k");
+    assert_matches_general(&mut s, &as_of_sql);
+    let as_of_res = run_snapshot(&mut s, &as_of_sql);
+    assert_eq!(before, as_of_res);
+}
+
+#[test]
+fn serializable_conflict_and_prepared_params() {
+    let store = new_store();
+    let mut s1 = Session::new(store.clone(), "main");
+    let mut s2 = Session::new(store, "main");
+    s1.execute_sql(
+        "CREATE TABLE ser_t (id INT PRIMARY KEY, k INT, v INT);
+         INSERT INTO ser_t SELECT i, i % 50, i % 10 FROM generate_series(1, 2200) i;",
+    )
+    .unwrap();
+
+    // Prepared/parameterized statement (`$1`).
+    let stmt = crate::parse_one(
+        "SELECT k, count(*), sum(v) FROM ser_t WHERE v > $1 GROUP BY k ORDER BY k LIMIT 5",
+    )
+    .unwrap();
+    let r1 = s1.execute_stmt(&stmt, &[Value::Int64(5)]).unwrap();
+    DISABLE_STREAMING_AGG.set(true);
+    let r2 = s1.execute_stmt(&stmt, &[Value::Int64(5)]).unwrap();
+    DISABLE_STREAMING_AGG.set(false);
+    assert_eq!(r1.rows, r2.rows);
+    assert_eq!(r1.columns.len(), r2.columns.len());
+
+    // SERIALIZABLE read range must be recorded when streaming GROUP BY runs in a transaction.
+    s1.execute_sql("BEGIN ISOLATION LEVEL SERIALIZABLE;")
+        .unwrap();
+    s2.execute_sql("BEGIN ISOLATION LEVEL SERIALIZABLE;")
+        .unwrap();
+    s1.execute_sql("SELECT k, count(*) FROM ser_t GROUP BY k")
+        .unwrap();
+    s2.execute_sql("SELECT k, count(*) FROM ser_t GROUP BY k")
+        .unwrap();
+    s1.execute_sql("INSERT INTO ser_t VALUES (5000, 1, 1)")
+        .unwrap();
+    s2.execute_sql("INSERT INTO ser_t VALUES (5001, 2, 2)")
+        .unwrap();
+    s1.execute_sql("COMMIT;").unwrap();
+    let err = s2.execute_sql("COMMIT;").unwrap_err();
+    assert_eq!(err.sqlstate(), "40001");
+}
+
+#[test]
+fn live_query_read_tracking_and_forget_column_mask() {
+    let mut s = seed_session();
+
+    // Live query tracking falls back cleanly and still returns identical results.
+    let expected = run_snapshot(
+        &mut s,
+        "SELECT g_many, count(*), sum(val) FROM items GROUP BY g_many",
+    );
+    s.execute_sql("SET kvist.track_reads = on;").unwrap();
+    let tracked = run_snapshot(
+        &mut s,
+        "SELECT g_many, count(*), sum(val) FROM items GROUP BY g_many",
+    );
+    let has_reads = s.last_read_set.borrow().as_ref().is_some_and(|rs| {
+        !rs.ranges.is_empty() || !rs.keys.is_empty() || !rs.full_table_scans.is_empty()
+    });
+    s.execute_sql("SET kvist.track_reads = off;").unwrap();
+    assert_eq!(tracked, expected);
+    assert!(has_reads);
+
+    // `forget_column` confirms `mask` covers kept columns (retry fills `missed_column`).
+    for col in ["t_many", "g_many", "val"] {
+        s.forget_column = Some(col.to_string());
+        let sql = "SELECT t_many, g_many, sum(val) FROM items GROUP BY t_many, g_many";
+        let got = run_snapshot(&mut s, sql);
+        assert!(
+            !s.missed_column.take().is_empty(),
+            "expected miss for {col}"
+        );
+        s.forget_column = None;
+        let want = run_snapshot(&mut s, sql);
+        assert_eq!(got, want, "mismatch after retry for {col}");
+    }
+}
+
+#[test]
+fn cancel_interrupt_and_single_core_preview_branch() {
+    let mut s = seed_session();
+
+    // Preview branch (`BranchTier::Standard`) while protected branch is busy runs on 1 core
+    // and returns identical rows and order.
+    let protected = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    s.limits.tier = BranchTier::Standard;
+    s.interrupt.set_protected_active_counter(protected);
+    assert_matches_general(
+        &mut s,
+        "SELECT g_many, count(*), sum(val) FROM items GROUP BY g_many",
+    );
+    assert_matches_general(
+        &mut s,
+        "SELECT t_many, count(*), min(u) FROM items GROUP BY t_many",
+    );
+
+    // Terminated/cancelled interrupt aborts streaming GROUP BY promptly.
+    s.interrupt.terminate();
+    let err = s
+        .execute_sql("SELECT g_many, count(*) FROM items GROUP BY g_many")
+        .unwrap_err();
+    assert_eq!(err.sqlstate(), "57P01");
+}

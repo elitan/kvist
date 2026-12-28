@@ -45,6 +45,7 @@ mod tests {
         "DECODED_TABLES",
         "DECODED_VIEWS",
         "DECODE_ALL",
+        "DISABLE_STREAMING_AGG",
         "DISABLE_WINDOW_LIMIT",
         "DISABLE_WINDOW_ORDER_LIMIT",
         "EARLY_PLANS",
