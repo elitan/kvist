@@ -1,7 +1,7 @@
 import { api, type BranchView } from "northstack";
 import { Button } from "@/components/ui/button";
 import { changedObjects } from "@/lib/branch-diff";
-import { formatBytes, formatCount, plural, strategyLabel } from "@/lib/format";
+import { formatBranchDelta, formatBytes, formatCount, plural, strategyLabel } from "@/lib/format";
 import { ConnectCard } from "./connect-card";
 import { ChangeCounts } from "./data-diff";
 import { CliCard } from "./cli-card";
@@ -41,7 +41,14 @@ export function OverviewTab({ view }: { view: BranchView }) {
         <Stat label="Wakes" detail="Since Kvist started">
           <span className="tabular-nums">{formatCount(view.wakeCount)}</span>
         </Stat>
-        <Stat label="Logical size" detail="Shared CoW pages included">
+        <Stat
+          label="Logical size"
+          detail={
+            view.cowDeltaBytes !== null
+              ? formatBranchDelta(view.cowDeltaBytes, view.maxBranchBytes)
+              : "Shared CoW pages included"
+          }
+        >
           <span className="font-mono tabular-nums">
             {branch.logicalBytes > 0 ? formatBytes(branch.logicalBytes) : "–"}
           </span>

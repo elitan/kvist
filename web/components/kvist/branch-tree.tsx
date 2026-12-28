@@ -35,7 +35,16 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { formatCount, formatDateTime, formatDuration, plural, strategyLabel } from "@/lib/format";
+import {
+  formatBranchDelta,
+  formatBytes,
+  formatCount,
+  formatDateTime,
+  formatDuration,
+  formatPercent,
+  plural,
+  strategyLabel,
+} from "@/lib/format";
 import { flattenTree, withAncestors, type TreeNode } from "@/lib/tree";
 import { cn } from "@/lib/utils";
 import { CopyButton } from "./copy-button";
@@ -281,6 +290,20 @@ const BranchRow = memo(function BranchRow({
                 : view.parentSlug
                   ? `from ${view.parentSlug}`
                   : "parent deleted"}
+              {view.cowDeltaBytes !== null ? (
+                <>
+                  {" · "}
+                  <span
+                    className={cn(
+                      "tabular-nums",
+                      isNearBranchQuota(view.cowDeltaBytes, view.maxBranchBytes) && "text-warn",
+                    )}
+                    title={branchDeltaTooltip(view.cowDeltaBytes, view.maxBranchBytes)}
+                  >
+                    {formatBranchDelta(view.cowDeltaBytes, view.maxBranchBytes)}
+                  </span>
+                </>
+              ) : null}
             </span>
           </div>
         </div>
@@ -448,6 +471,44 @@ export function ExpiryPill({ iso }: { iso: string }) {
       <ClockIcon aria-hidden="true" className="size-3" />
       {secs > 0 ? `${formatDuration(secs)} left` : "Expiring"}
     </span>
+  );
+}
+
+function isNearBranchQuota(deltaBytes: number, maxBytes: number | null): boolean {
+  return maxBytes !== null && maxBytes > 0 && deltaBytes / maxBytes >= 0.85;
+}
+
+function branchDeltaTooltip(deltaBytes: number, maxBytes: number | null): string {
+  if (maxBytes !== null && maxBytes > 0) {
+    const pct = formatPercent((deltaBytes / maxBytes) * 100);
+    return `Copy-on-Write delta: ${formatBytes(deltaBytes)} of ${formatBytes(maxBytes)} branch quota (${pct})`;
+  }
+  return `Copy-on-Write delta: ${formatBytes(deltaBytes)} allocated on this branch`;
+}
+
+export function BranchDeltaBadge({
+  deltaBytes,
+  maxBytes,
+}: {
+  deltaBytes: number;
+  maxBytes: number | null;
+}) {
+  const nearQuota = isNearBranchQuota(deltaBytes, maxBytes);
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span
+          tabIndex={0}
+          className={cn(
+            "relative z-10 inline-flex h-5 shrink-0 items-center rounded-full border px-1.5 text-xs whitespace-nowrap tabular-nums outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50",
+            nearQuota ? "border-warn/30 text-warn" : "text-muted-foreground",
+          )}
+        >
+          {formatBranchDelta(deltaBytes, maxBytes)}
+        </span>
+      </TooltipTrigger>
+      <TooltipContent>{branchDeltaTooltip(deltaBytes, maxBytes)}</TooltipContent>
+    </Tooltip>
   );
 }
 

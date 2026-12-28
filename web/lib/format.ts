@@ -26,6 +26,12 @@ export function formatBytes(bytes: number): string {
   return `${value < 9.95 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
 }
 
+/** `128 kB delta`, or `128 kB / 512 MB` when a per-branch CoW quota is active. */
+export function formatBranchDelta(deltaBytes: number, maxBytes: number | null): string {
+  const used = formatBytes(deltaBytes);
+  return maxBytes !== null && maxBytes > 0 ? `${used} / ${formatBytes(maxBytes)}` : `${used} delta`;
+}
+
 export function formatCount(n: number): string {
   return n.toLocaleString("en-US");
 }

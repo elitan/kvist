@@ -77,6 +77,10 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             Ok(0)
         }
+        Command::Version => {
+            println!("kvistdb {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
         Command::Branch {
             target,
             json,

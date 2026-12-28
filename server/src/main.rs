@@ -33,8 +33,18 @@ use server::run::Mode;
 const EXIT_GRACE: Duration = Duration::from_secs(1);
 
 fn main() -> anyhow::Result<()> {
-    let args = std::env::args_os().skip(1);
-    let mode = Mode::from_args(args.map(|arg| arg.to_string_lossy().into_owned()));
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if matches!(
+        args.as_slice(),
+        [arg] if arg == "-V" || arg == "--version"
+    ) {
+        println!("kvist {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let mode = Mode::from_args(
+        args.into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned()),
+    );
     let inherited = match mode {
         // SAFETY: nothing has started a thread yet.
         Some(_) => unsafe { Inherited::take() }?,

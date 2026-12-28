@@ -137,6 +137,8 @@ pub struct KvistDbManager {
     commit_hook: Option<ManagerCommitHook>,
     /// Enforce per-branch SCRAM-SHA-256 passwords on every branch (default: true).
     auth_enabled: bool,
+    /// Optional default per-branch CoW delta byte cap applied to opened/created stores.
+    max_branch_bytes: Option<u64>,
     /// Sessions and query statistics of the branches that were opened.
     telemetry: BranchTelemetryMap,
     /// Set on shutdown, so that a long backup stops instead of holding up the exit.
@@ -160,6 +162,7 @@ impl KvistDbManager {
             deleted_projects: DashSet::new(),
             commit_hook: None,
             auth_enabled: true,
+            max_branch_bytes: None,
             telemetry: BranchTelemetryMap::default(),
             closing: AtomicBool::new(false),
             drain: Drain::default(),
@@ -176,6 +179,17 @@ impl KvistDbManager {
     pub fn with_slow_query_threshold(mut self, slow: Option<Duration>) -> Self {
         self.telemetry = BranchTelemetryMap::new(slow);
         self
+    }
+
+    /// Default per-branch CoW delta byte cap applied to opened/created stores (`None` or `0` = unlimited).
+    pub fn with_max_branch_bytes(mut self, max_branch_bytes: Option<u64>) -> Self {
+        self.max_branch_bytes = max_branch_bytes.filter(|&b| b > 0);
+        self
+    }
+
+    /// Active default per-branch CoW delta byte cap (`None` = unlimited).
+    pub fn max_branch_bytes(&self) -> Option<u64> {
+        self.max_branch_bytes
     }
 
     pub fn telemetry(&self) -> &BranchTelemetryMap {
@@ -233,8 +247,14 @@ impl KvistDbManager {
         let dir = self.project_dir(project_id);
         create_private_dir(&dir)?;
         tighten_store_file_permissions(&dir)?;
-        let store = KvistStore::open(&dir, StoreConfig::default())
-            .map_err(|e| KvistError::Storage(format!("failed opening KvistDB store: {e}")))?;
+        let store = KvistStore::open(
+            &dir,
+            StoreConfig {
+                max_branch_bytes: self.max_branch_bytes,
+                ..StoreConfig::default()
+            },
+        )
+        .map_err(|e| KvistError::Storage(format!("failed opening KvistDB store: {e}")))?;
         tighten_store_file_permissions(&dir)?;
         if self.auth_enabled {
             let pw = BranchPasswords::load_or_create(&dir, store.clone()).map_err(|e| {
@@ -923,6 +943,20 @@ impl KvistDbManager {
         store.branch_head(branch).map_err(store_err)
     }
 
+    /// Live CoW delta bytes allocated by writes on `branch_name` relative to its fork base
+    /// (or total live tree bytes for `main`).
+    pub fn branch_delta_bytes(&self, project_id: &str, branch_name: &str) -> Result<u64> {
+        let store = self.get_or_open_store(project_id)?;
+        store.branch_delta_bytes(branch_name).map_err(store_err)
+    }
+
+    /// Best-effort live CoW delta bytes for `branch_name` using an already-open store without
+    /// opening cold project stores from disk.
+    pub fn branch_delta_bytes_if_open(&self, project_id: &str, branch_name: &str) -> Option<u64> {
+        let store = self.stores.get(project_id)?.clone();
+        store.branch_delta_bytes(branch_name).ok()
+    }
+
     /// What `branch` changed compared to `base`. Can take seconds if that is a lot.
     pub fn branch_diff(
         &self,
@@ -1553,6 +1587,10 @@ fn stage_vault_archive(
     store.advance_implicit_rowid_floor(recovered_rowid_floor);
     store
         .create_branch_at_commit(stage_branch, kvist_store::CommitId(0), now_ms)
+        .map_err(|e| KvistError::Storage(e.to_string()))?;
+    // Temporary archive-restore staging branches must never fail due to per-branch write quotas.
+    store
+        .set_branch_quota(stage_branch, None)
         .map_err(|e| KvistError::Storage(e.to_string()))?;
 
     const MAX_CHUNK_ENTRIES: usize = 50_000;

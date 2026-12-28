@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
 use kvist_db::BranchDiff;
@@ -30,7 +31,10 @@ pub async fn overview(ctx: Ctx<AppState>, _input: ()) -> RpcResult<BranchOvervie
     let projects = sqlx::query!(r#"SELECT id, slug FROM projects"#)
         .fetch_all(&state.db)
         .await?;
-    let projects: HashMap<Uuid, String> = projects.into_iter().map(|p| (p.id, p.slug)).collect();
+    let projects: HashMap<Uuid, (String, String)> = projects
+        .into_iter()
+        .map(|p| (p.id, (p.slug, p.id.to_string())))
+        .collect();
 
     let branches = sqlx::query_as!(
         ListedBranch,
@@ -55,18 +59,32 @@ pub async fn overview(ctx: Ctx<AppState>, _input: ()) -> RpcResult<BranchOvervie
         .map(|s| (s.branch_id, s.active_connections))
         .collect();
 
-    let branches = branches
+    let max_branch_bytes = state.kvistdb.max_branch_bytes();
+    let entries: Vec<(ListedBranch, String, String)> = branches
         .into_iter()
         .filter_map(|branch| {
-            Some(BranchListItem {
-                // A project created since the first query is in the next list.
-                project_slug: projects.get(&branch.project_id)?.clone(),
-                parent_slug: (branch.parent_branch_id).and_then(|id| slugs.get(&id).cloned()),
-                active_connections: *connections.get(&branch.id.to_string()).unwrap_or(&0),
-                snapshot_count: *snapshots.get(&branch.id).unwrap_or(&0),
-                warm_standby_ready: false,
-                branch,
-            })
+            let (project_slug, project_id) = projects.get(&branch.project_id)?;
+            Some((branch, project_slug.clone(), project_id.clone()))
+        })
+        .collect();
+    let delta_targets: Vec<(String, String)> = entries
+        .iter()
+        .map(|(branch, _, project_id)| (project_id.clone(), branch.slug.clone()))
+        .collect();
+    let deltas = collect_branch_deltas(&state.kvistdb, delta_targets).await;
+    let branches = entries
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (branch, project_slug, _))| BranchListItem {
+            // A project created since the first query is in the next list.
+            project_slug,
+            parent_slug: (branch.parent_branch_id).and_then(|id| slugs.get(&id).cloned()),
+            active_connections: *connections.get(&branch.id.to_string()).unwrap_or(&0),
+            snapshot_count: *snapshots.get(&branch.id).unwrap_or(&0),
+            warm_standby_ready: false,
+            cow_delta_bytes: deltas.get(idx).copied().flatten(),
+            max_branch_bytes,
+            branch,
         })
         .collect();
     Ok(BranchOverview {
@@ -123,7 +141,11 @@ pub async fn list_branches_inner(
         .map(|s| (s.branch_id.clone(), s))
         .collect();
 
+    let max_branch_bytes = state.kvistdb.max_branch_bytes();
+    let project_ids: HashMap<Uuid, String> =
+        project_map.keys().map(|&id| (id, id.to_string())).collect();
     let mut out = Vec::with_capacity(branches.len());
+    let mut delta_targets = Vec::with_capacity(branches.len());
     for branch in branches {
         let Some(project) = project_map.get(&branch.project_id) else {
             continue;
@@ -135,6 +157,11 @@ pub async fn list_branches_inner(
         let stats = proxy_stats.get(&branch.id.to_string());
         let snapshot_count = snap_counts.get(&branch.id).copied().unwrap_or(0);
         let password = listed_password(state, &branch).map_err(map_kvist_err)?;
+        let project_id_str = project_ids
+            .get(&branch.project_id)
+            .cloned()
+            .unwrap_or_else(|| branch.project_id.to_string());
+        delta_targets.push((project_id_str, branch.slug.clone()));
         let connection = build_connection_info(
             &state.config,
             &project.slug,
@@ -153,9 +180,15 @@ pub async fn list_branches_inner(
             wake_count: stats.map(|s| s.wake_count).unwrap_or(0),
             snapshot_count,
             warm_standby_ready: false,
+            cow_delta_bytes: None,
+            max_branch_bytes,
             connection,
             branch,
         });
+    }
+    let deltas = collect_branch_deltas(&state.kvistdb, delta_targets).await;
+    for (view, delta) in out.iter_mut().zip(deltas) {
+        view.cow_delta_bytes = delta;
     }
 
     Ok(out)
@@ -1063,15 +1096,23 @@ pub async fn get_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<Br
     .fetch_one(&state.db)
     .await?;
 
+    let project_id = project.id.to_string();
     let stats = state.routes.stats(&branch.id.to_string());
     let password = state
         .kvistdb
         .branch_password(
-            &project.id.to_string(),
+            &project_id,
             &branch.slug,
             branch.password_version.max(1) as u64,
         )
         .map_err(map_kvist_err)?;
+    let cow_delta_bytes =
+        collect_branch_deltas(&state.kvistdb, vec![(project_id, branch.slug.clone())])
+            .await
+            .into_iter()
+            .next()
+            .flatten();
+    let max_branch_bytes = state.kvistdb.max_branch_bytes();
     let connection = build_connection_info(
         &state.config,
         &project.slug,
@@ -1090,9 +1131,31 @@ pub async fn get_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<Br
         wake_count: stats.as_ref().map(|s| s.wake_count).unwrap_or(0),
         snapshot_count,
         warm_standby_ready: false,
+        cow_delta_bytes,
+        max_branch_bytes,
         connection,
         branch,
     })
+}
+
+/// Best-effort live CoW delta bytes for each `(project_id, branch_slug)` using already-open
+/// stores, offloaded from Tokio worker threads so B+Tree page walks never starve async tasks.
+async fn collect_branch_deltas(
+    kvistdb: &Arc<kvist_db::KvistDbManager>,
+    targets: Vec<(String, String)>,
+) -> Vec<Option<u64>> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let kvistdb = Arc::clone(kvistdb);
+    tokio::task::spawn_blocking(move || {
+        targets
+            .into_iter()
+            .map(|(project_id, slug)| kvistdb.branch_delta_bytes_if_open(&project_id, &slug))
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 pub(super) async fn load_branch(state: &AppState, id: Uuid, what: &str) -> RpcResult<Branch> {

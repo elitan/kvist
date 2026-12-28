@@ -175,6 +175,21 @@ fn help_works_for_every_command() {
     assert_eq!(help(&["verify"]), text);
 }
 
+#[test]
+fn version_flags_print_exact_version_and_exit_cleanly() {
+    let expected = format!("kvistdb {}\n", env!("CARGO_PKG_VERSION"));
+    for flag in ["-V", "--version"] {
+        let out = Command::new(BIN).arg(flag).output().unwrap();
+        assert!(out.status.success(), "{flag} failed: {:?}", out.status);
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+        assert!(
+            out.stderr.is_empty(),
+            "{flag} wrote to stderr: {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 fn source_files(dir: &Path, found: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();

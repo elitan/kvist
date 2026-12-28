@@ -204,3 +204,101 @@ async fn pgwire_env_max_branch_bytes_enforces_quota() {
     let db_err = err.as_db_error().expect("expected PG ErrorResponse");
     assert_eq!(db_err.code(), &SqlState::DISK_FULL);
 }
+
+#[tokio::test]
+async fn manager_applies_max_branch_bytes_and_reports_delta_without_opening_cold_stores() {
+    let dir = std::env::temp_dir().join(format!("kv-mgr-quota-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let limit = 64 * 1024;
+    let mgr = kvist_db::KvistDbManager::new(&dir)
+        .unwrap()
+        .with_max_branch_bytes(Some(limit));
+    assert_eq!(mgr.max_branch_bytes(), Some(limit));
+
+    // Zero or None means unlimited.
+    let unlimited = kvist_db::KvistDbManager::new(&dir)
+        .unwrap()
+        .with_max_branch_bytes(Some(0));
+    assert_eq!(unlimited.max_branch_bytes(), None);
+
+    // Cold project is not opened by branch_delta_bytes_if_open.
+    assert_eq!(mgr.branch_delta_bytes_if_open("proj-cold", "main"), None);
+    assert!(!mgr.project_dir("proj-cold").exists());
+
+    mgr.create_root_branch("proj-1", "root-id").await.unwrap();
+    let store = mgr.get_or_open_store("proj-1").unwrap();
+    {
+        let mut sess = kvist_sql::Session::new(store.clone(), "main");
+        sess.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, body TEXT);
+             INSERT INTO t VALUES (1, 'seed');",
+        )
+        .unwrap();
+    }
+    mgr.create_branch("proj-1", "br-1", "dev", "main")
+        .await
+        .unwrap();
+    assert_eq!(mgr.branch_delta_bytes("proj-1", "dev").unwrap(), 0);
+    assert_eq!(mgr.branch_delta_bytes_if_open("proj-1", "dev"), Some(0));
+
+    // Writing on dev increases its CoW delta bytes.
+    {
+        let mut sess = kvist_sql::Session::new(store.clone(), "dev");
+        sess.execute_sql("INSERT INTO t VALUES (2, repeat('a', 4096));")
+            .unwrap();
+    }
+    let delta = mgr.branch_delta_bytes("proj-1", "dev").unwrap();
+    assert!(delta > 0, "expected positive CoW delta after write");
+    assert_eq!(mgr.branch_delta_bytes_if_open("proj-1", "dev"), Some(delta));
+
+    // Exceeding the manager's configured quota returns SQLSTATE 53100.
+    {
+        let mut sess = kvist_sql::Session::new(store, "dev");
+        let err = sess
+            .execute_sql(
+                "INSERT INTO t SELECT g, repeat('z', 1024) FROM generate_series(10, 200) AS g;",
+            )
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), "53100", "unexpected SQLSTATE: {err}");
+    }
+
+    // Archive backup restore staging must remain exempt from the default per-branch quota.
+    {
+        let store = mgr.get_or_open_store("proj-1").unwrap();
+        let mut sess = kvist_sql::Session::new(store, "main");
+        sess.execute_sql(
+            "INSERT INTO t SELECT g, repeat('m', 1024) FROM generate_series(2, 10) AS g;",
+        )
+        .unwrap();
+    }
+    let backup_id = "bk-quota-restore";
+    let exported = mgr.export_backup("proj-1", "main", backup_id).unwrap();
+    assert!(exported.logical_bytes > 0);
+    mgr.publish_backup("proj-1", backup_id).unwrap();
+    // Drop the live snapshot so restore goes through the cold archive staging path.
+    mgr.delete_snapshot("proj-1", &format!("_bk_{backup_id}"))
+        .unwrap();
+    mgr.shutdown_all().await;
+
+    let tight_mgr = kvist_db::KvistDbManager::new(&dir)
+        .unwrap()
+        .with_max_branch_bytes(Some(1024));
+    let restored = tight_mgr
+        .restore_backup_to_new_branch("proj-1", backup_id, "restored-id", "restored")
+        .await
+        .unwrap();
+    assert_eq!(
+        restored.timings.strategy,
+        "kvistdb_archive_disaster_recovery"
+    );
+
+    tight_mgr.shutdown_all().await;
+}

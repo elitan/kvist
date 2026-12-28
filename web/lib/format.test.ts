@@ -2,6 +2,7 @@ import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import {
   describePhases,
   formatAge,
+  formatBranchDelta,
   formatBytes,
   formatDateTime,
   formatDuration,
@@ -44,6 +45,13 @@ test("formatBytes moves to the next unit instead of showing 1024", () => {
     [3 * 1024 ** 5, "3072 TB"],
   ];
   for (const [bytes, text] of cases) expect(formatBytes(bytes)).toBe(text);
+});
+
+test("formatBranchDelta shows delta alone or against an active quota", () => {
+  expect(formatBranchDelta(0, null)).toBe("0 B delta");
+  expect(formatBranchDelta(128 * 1024, null)).toBe("128 kB delta");
+  expect(formatBranchDelta(128 * 1024, 0)).toBe("128 kB delta");
+  expect(formatBranchDelta(128 * 1024, 512 * 1024 * 1024)).toBe("128 kB / 512 MB");
 });
 
 test("formatPercent rounds down, but not past the number itself", () => {
