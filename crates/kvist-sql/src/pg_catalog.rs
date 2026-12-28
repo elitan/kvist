@@ -28,6 +28,7 @@ use crate::executor::for_each_sequence_name;
 use crate::extensions::{self, list_extensions};
 use crate::geo::SpatialKind;
 use crate::plpgsql::{TriggerLevel, TriggerTime};
+use crate::stats::load_table_stats;
 use crate::types::{DataType, Value};
 
 /// Case-insensitive lookup key of a table.
@@ -1725,6 +1726,125 @@ pub(crate) fn resolve_virtual_table(
     // pg_catalog.* (also resolvable unqualified like Postgres!)
     if matches!(sch.as_deref(), None | Some("pg_catalog")) && lower.starts_with("pg_") {
         match lower.as_str() {
+            "pg_stats" => {
+                let cols = vec![
+                    col("schemaname", DataType::Text),
+                    col("tablename", DataType::Text),
+                    col("attname", DataType::Text),
+                    col("inherited", DataType::Bool),
+                    col("null_frac", DataType::Float4),
+                    col("avg_width", DataType::Int4),
+                    col("n_distinct", DataType::Float4),
+                    col(
+                        "most_common_vals",
+                        DataType::Array(Box::new(DataType::Text)),
+                    ),
+                    col(
+                        "most_common_freqs",
+                        DataType::Array(Box::new(DataType::Float4)),
+                    ),
+                    col(
+                        "histogram_bounds",
+                        DataType::Array(Box::new(DataType::Text)),
+                    ),
+                    col("correlation", DataType::Float4),
+                    col(
+                        "most_common_elems",
+                        DataType::Array(Box::new(DataType::Text)),
+                    ),
+                    col(
+                        "most_common_elem_freqs",
+                        DataType::Array(Box::new(DataType::Float4)),
+                    ),
+                    col(
+                        "elem_count_histogram",
+                        DataType::Array(Box::new(DataType::Float4)),
+                    ),
+                ];
+                let table_filter = reader.filter(&cols, &["schemaname", "tablename"]);
+                let mut col_filter = reader.filter(&cols, &["schemaname", "tablename", "attname"]);
+                let mut rows = Vec::new();
+                for t in reader.tables(table_filter, |_| 1, |t, _, c| schema_and_name(t, 0, c))? {
+                    let Some(stats) = load_table_stats(view, t.id)? else {
+                        continue;
+                    };
+                    if stats.row_count == 0 {
+                        continue;
+                    }
+                    for cs in &stats.columns {
+                        if !t
+                            .columns
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(&cs.column_name))
+                        {
+                            continue;
+                        }
+                        let pass = col_filter.may_pass(|column| match column {
+                            0 => Value::Text(t.schema.clone()),
+                            1 => Value::Text(t.name.clone()),
+                            _ => Value::Text(cs.column_name.clone()),
+                        });
+                        if !pass {
+                            continue;
+                        }
+                        let mcv = if cs.most_common_vals.is_empty() {
+                            Value::Null
+                        } else {
+                            Value::Array(
+                                cs.most_common_vals
+                                    .iter()
+                                    .map(|v| Value::Text(v.to_pg_text()))
+                                    .collect(),
+                            )
+                        };
+                        let mcf = if cs.most_common_freqs.is_empty() {
+                            Value::Null
+                        } else {
+                            Value::Array(
+                                cs.most_common_freqs
+                                    .iter()
+                                    .map(|&f| Value::Float64(f64::from(f)))
+                                    .collect(),
+                            )
+                        };
+                        let hist = if cs.histogram_bounds.is_empty() {
+                            Value::Null
+                        } else {
+                            Value::Array(
+                                cs.histogram_bounds
+                                    .iter()
+                                    .map(|v| Value::Text(v.to_pg_text()))
+                                    .collect(),
+                            )
+                        };
+                        let corr = if cs.null_frac >= 1.0 {
+                            Value::Null
+                        } else {
+                            Value::Float64(f64::from(cs.correlation))
+                        };
+                        rows.push(vec![
+                            Value::Text(t.schema.clone()),
+                            Value::Text(t.name.clone()),
+                            Value::Text(cs.column_name.clone()),
+                            Value::Bool(false),
+                            Value::Float64(f64::from(cs.null_frac)),
+                            Value::Int64(i64::from(cs.avg_width)),
+                            Value::Float64(f64::from(cs.n_distinct)),
+                            mcv,
+                            mcf,
+                            hist,
+                            corr,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                        ]);
+                    }
+                }
+                return Ok(Some(VirtualTable {
+                    columns: cols,
+                    rows,
+                }));
+            }
             "pg_tables" => {
                 let cols = vec![
                     col("schemaname", DataType::Text),
@@ -1921,10 +2041,12 @@ pub(crate) fn resolve_virtual_table(
                         true
                     };
                     let row_estimate = LazyCell::new(|| {
-                        if is_populated {
-                            estimate_rows(view, t.id)
-                        } else {
-                            0.0
+                        if !is_populated {
+                            return 0.0;
+                        }
+                        match load_table_stats(view, t.id) {
+                            Ok(Some(stats)) => stats.row_count as f64,
+                            _ => estimate_rows(view, t.id),
                         }
                     });
                     let kind = if is_matview { "m" } else { "r" };

@@ -105,7 +105,14 @@ pub enum Statement {
         action: AlterEnumAction,
     },
     Vacuum,
-    Analyze,
+    VacuumAnalyze {
+        verbose: bool,
+        targets: Vec<AnalyzeTarget>,
+    },
+    Analyze {
+        verbose: bool,
+        targets: Vec<AnalyzeTarget>,
+    },
     /// Forget a prepared statement, or all of them.
     Deallocate(Option<String>),
     ResetAll,
@@ -1040,6 +1047,13 @@ pub struct AlterPolicyStmt {
     pub schema: Option<String>,
     pub table: String,
     pub action: AlterPolicyAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalyzeTarget {
+    pub schema: Option<String>,
+    pub table: String,
+    pub columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

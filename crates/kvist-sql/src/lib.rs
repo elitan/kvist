@@ -52,6 +52,7 @@ mod read_ahead;
 mod regex;
 mod same_names;
 mod scalar;
+pub mod stats;
 mod stored_times;
 mod suggest;
 mod thread_state;

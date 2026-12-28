@@ -1205,6 +1205,131 @@ impl Parser {
         }
     }
 
+    fn parse_analyze(&mut self) -> SqlResult<Statement> {
+        let mut verbose = false;
+        if self.eat(&Token::LParen) {
+            loop {
+                if self.eat(&Token::RParen) {
+                    break;
+                }
+                let opt = self.parse_ident()?.to_ascii_uppercase();
+                let flag = self.parse_optional_bool_option()?;
+                if opt == "VERBOSE" {
+                    verbose = flag.unwrap_or(true);
+                }
+                if !self.eat(&Token::Comma) {
+                    self.expect(&Token::RParen)?;
+                    break;
+                }
+            }
+        } else if self.eat_kw("VERBOSE") {
+            verbose = true;
+        }
+        let targets = self.parse_analyze_targets()?;
+        Ok(Statement::Analyze { verbose, targets })
+    }
+
+    fn parse_vacuum(&mut self) -> SqlResult<Statement> {
+        let mut analyze = false;
+        let mut verbose = false;
+        if self.eat(&Token::LParen) {
+            loop {
+                if self.eat(&Token::RParen) {
+                    break;
+                }
+                let opt = self.parse_ident()?.to_ascii_uppercase();
+                let flag = self.parse_optional_bool_option()?;
+                match opt.as_str() {
+                    "ANALYZE" | "ANALYSE" => analyze = flag.unwrap_or(true),
+                    "VERBOSE" => verbose = flag.unwrap_or(true),
+                    _ => {}
+                }
+                if !self.eat(&Token::Comma) {
+                    self.expect(&Token::RParen)?;
+                    break;
+                }
+            }
+        } else {
+            loop {
+                if self.eat_kw("FULL") || self.eat_kw("FREEZE") {
+                    continue;
+                }
+                if self.eat_kw("VERBOSE") {
+                    verbose = true;
+                    continue;
+                }
+                if self.eat_kw("ANALYZE") || self.eat_kw("ANALYSE") {
+                    analyze = true;
+                    continue;
+                }
+                break;
+            }
+        }
+        let targets = self.parse_analyze_targets()?;
+        if analyze {
+            Ok(Statement::VacuumAnalyze { verbose, targets })
+        } else {
+            Ok(Statement::Vacuum)
+        }
+    }
+
+    /// Parse an optional option argument inside `ANALYZE (...)` / `VACUUM (...)`.
+    /// Returns `Some(bool)` for boolean arguments, `None` when omitted or non-boolean.
+    fn parse_optional_bool_option(&mut self) -> SqlResult<Option<bool>> {
+        if matches!(self.peek(), Token::Comma | Token::RParen | Token::Eof) {
+            return Ok(None);
+        }
+        if self.eat_kw("TRUE") || self.eat_kw("ON") {
+            return Ok(Some(true));
+        }
+        if self.eat_kw("FALSE") || self.eat_kw("OFF") {
+            return Ok(Some(false));
+        }
+        // Accept numeric/string/ident arguments like `BUFFER_USAGE_LIMIT '256MB'`, `PARALLEL 2`,
+        // or string boolean literals like `ANALYZE 'false'`.
+        match self.next() {
+            Token::IntLit(1) => Ok(Some(true)),
+            Token::IntLit(0) => Ok(Some(false)),
+            Token::StringLit(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "t" | "on" | "1" | "yes" | "y" => Ok(Some(true)),
+                "false" | "f" | "off" | "0" | "no" | "n" => Ok(Some(false)),
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    fn parse_analyze_targets(&mut self) -> SqlResult<Vec<AnalyzeTarget>> {
+        let mut targets = Vec::new();
+        if self.at_eof() || matches!(self.peek(), Token::Semi) {
+            return Ok(targets);
+        }
+        loop {
+            let _ = self.eat_kw("ONLY");
+            let (schema, table) = self.parse_object_name()?;
+            let _ = self.eat(&Token::Star);
+            let mut columns = Vec::new();
+            if self.eat(&Token::LParen) {
+                loop {
+                    columns.push(self.parse_ident()?);
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+            }
+            targets.push(AnalyzeTarget {
+                schema,
+                table,
+                columns,
+            });
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(targets)
+    }
+
     fn parse_string_lit(&mut self) -> SqlResult<String> {
         match self.next() {
             Token::StringLit(s) => Ok(s),
@@ -1337,16 +1462,10 @@ impl Parser {
             return self.parse_lock();
         }
         if self.eat_kw("VACUUM") {
-            while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
-                self.next();
-            }
-            return Ok(Statement::Vacuum);
+            return self.parse_vacuum();
         }
         if self.eat_kw("ANALYZE") || self.eat_kw("ANALYSE") {
-            while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
-                self.next();
-            }
-            return Ok(Statement::Analyze);
+            return self.parse_analyze();
         }
         if self.eat_kw("BEGIN") || self.eat_kw("START") {
             let _ = self.eat_kw("TRANSACTION") || self.eat_kw("WORK");

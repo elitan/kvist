@@ -56,6 +56,8 @@ pub const PREFIX_CAT_SCHEMA: &[u8] = b"\x01cat/schema/";
 pub const PREFIX_CAT_DB: &[u8] = b"\x01cat/db/";
 pub const PREFIX_CAT_META: &[u8] = b"\x01cat/meta/";
 pub const PREFIX_CAT_SEQUENCE: &[u8] = b"\x01cat/sequence/";
+/// Per-table column statistics populated by `ANALYZE` (never mutated on OLTP DML).
+pub const PREFIX_CAT_STAT: &[u8] = b"\x01cat/stat/";
 /// States of sequences, which change without any regard for transactions.
 pub const PREFIX_CAT_SEQ: &[u8] = kvist_store::SEQUENCE_KEY_PREFIX;
 pub const PREFIX_ROW: u8 = 0x02;
@@ -1566,6 +1568,19 @@ pub fn seq_key(table_id: u32, col_tag: u32) -> Vec<u8> {
     k.extend_from_slice(&table_id.to_be_bytes());
     k.extend_from_slice(&col_tag.to_be_bytes());
     k
+}
+
+/// Catalog key for persisted per-table statistics (`\x01cat/stat/<table_id_be>`).
+pub fn table_stats_key(table_id: u32) -> Vec<u8> {
+    let mut k = Vec::with_capacity(PREFIX_CAT_STAT.len() + 4);
+    k.extend_from_slice(PREFIX_CAT_STAT);
+    k.extend_from_slice(&table_id.to_be_bytes());
+    k
+}
+
+/// Whether `key` (already stripped of any database namespace) is a table-statistics key.
+pub fn is_stats_key(key: &[u8]) -> bool {
+    key.starts_with(PREFIX_CAT_STAT)
 }
 
 /// The first part of a key from [`seq_key`].
