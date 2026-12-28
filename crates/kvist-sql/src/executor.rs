@@ -58,6 +58,7 @@ use crate::plpgsql::{Budget, TriggerEvent};
 use crate::range_scan::plan_primary_key_range;
 use crate::read_ahead::{ReadAhead, read_rows};
 use crate::same_names::without_marks;
+use crate::stats::TableStats;
 use crate::thread_state;
 use crate::time_zone;
 use crate::trgm;
@@ -1433,6 +1434,10 @@ enum CatalogSource {
 /// Columns by schema, if a query names one, and table.
 type ColumnsByTable = HashMap<(Option<String>, String), Vec<ColumnInfo>>;
 
+/// Versioned per-session `\x01cat/stat/<table_id>` cache (sorted by `table_id` for O(log N)
+/// hash-free lookups and minimal `Session` footprint).
+type StatsCache = (u64, Vec<(u32, Option<Arc<TableStats>>)>);
+
 /// Stands for the schemas of any pinned commit. The versions of a store start at 1.
 const NO_CATALOG_VERSION: u64 = 0;
 
@@ -1475,6 +1480,10 @@ pub struct Session {
     pending_notifications: RefCell<Vec<ChannelAction>>,
     /// 1-nanosecond per-session schema cache invalidated automatically on DDL (`catalog`).
     schema_cache: RefCell<(u64, HashMap<String, Arc<TableSchema>>)>,
+    /// O(1) per-session `\x01cat/stat/<table_id>` cache (`(cat_ver, table_id -> Option<Arc<TableStats>>)`),
+    /// invalidated automatically whenever `ANALYZE`, `TRUNCATE`, `ALTER TABLE`, or `DROP TABLE`
+    /// commits stats/DDL and advances `catalog`.
+    stats_cache: RefCell<StatsCache>,
     /// Columns of the virtual tables that queries named so far. They never change.
     virtual_columns: RefCell<ColumnsByTable>,
     /// Names and ids of everything in a `catalog_version`, for the tables of `pg_catalog`.
@@ -1749,6 +1758,7 @@ impl Session {
             branch_id: info.as_ref().map(|b| b.id),
             catalog: info.map(|b| b.catalog),
             schema_cache: RefCell::default(),
+            stats_cache: RefCell::default(),
             checked_deletes,
             db_prefix: db_namespace_prefix(&database),
             virtual_columns: RefCell::default(),
@@ -2220,6 +2230,259 @@ impl Session {
             self.statement.borrow_mut().cat_ver = Some(ver);
         }
         Some(Arc::clone(found))
+    }
+
+    /// O(1) session-cached lookup of persisted `\x01cat/stat/<table_id>` statistics.
+    ///
+    /// - Caches both `Some(Arc<TableStats>)` and `None` (unanalyzed) per `(cat_ver, table_id)`.
+    /// - Invalidated automatically when `ANALYZE`, `TRUNCATE`, `ALTER TABLE`, or `DROP TABLE`
+    ///   commits stats/DDL and bumps `catalog_version`.
+    /// - Inside an open transaction with staged writes, checks the active overlay first so
+    ///   uncommitted `ANALYZE`/`TRUNCATE`/`ALTER TABLE` (and `SAVEPOINT` rollbacks) are
+    ///   immediately reflected without polluting the committed versioned cache.
+    /// - Bypasses the cache for historical / `as_of_commit` snapshots.
+    pub fn load_table_stats_cached(&self, table_id: u32) -> SqlResult<Option<Arc<TableStats>>> {
+        if self.tx.is_none() && !self.is_as_of_pinned() {
+            let (ver, needs_pin) = {
+                let st = self.statement.borrow();
+                if let Some((_, v)) = st.snapshot {
+                    (v, false)
+                } else if let Some(v) = st.cat_ver {
+                    (v, false)
+                } else {
+                    (self.catalog_version(), self.in_statement)
+                }
+            };
+            if ver != NO_CATALOG_VERSION {
+                let cache = self.stats_cache.borrow();
+                if cache.0 == ver
+                    && let Ok(pos) = cache.1.binary_search_by_key(&table_id, |&(id, _)| id)
+                {
+                    let out = cache.1[pos].1.clone();
+                    if needs_pin {
+                        drop(cache);
+                        self.statement.borrow_mut().cat_ver = Some(ver);
+                    }
+                    return Ok(out);
+                }
+            }
+        }
+        self.load_table_stats_cached_slow(table_id)
+    }
+
+    /// Zero-allocation, zero-`Arc::clone` fast check for 2-table inner joins: returns `true` if
+    /// both tables hit `schema_cache` + `stats_cache` and either neither has stats OR table 0 is
+    /// already at least as selective as table 1 (so `[0, 1]` stays `[0, 1]`).
+    pub(super) fn fast_two_table_join_stays_in_order(
+        &self,
+        sel: &SelectStmt,
+        (s0, n0, a0): (Option<&str>, &str, Option<&str>),
+        (s1, n1, a1): (Option<&str>, &str, Option<&str>),
+        params: &[Value],
+    ) -> bool {
+        if self.tx.is_some()
+            || self.is_as_of_pinned()
+            || s0.is_some()
+            || s1.is_some()
+            || n0.bytes().any(|b| b.is_ascii_uppercase())
+            || n1.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            return false;
+        }
+        let (ver, needs_pin) = {
+            let st = self.statement.borrow();
+            if let Some((_, v)) = st.snapshot {
+                (v, false)
+            } else if let Some(v) = st.cat_ver {
+                (v, false)
+            } else {
+                (self.catalog_version(), self.in_statement)
+            }
+        };
+        if ver == NO_CATALOG_VERSION {
+            return false;
+        }
+        let sc = self.schema_cache.borrow();
+        if sc.0 != ver {
+            return false;
+        }
+        let (Some(t0), Some(t1)) = (sc.1.get(n0), sc.1.get(n1)) else {
+            return false;
+        };
+        if t0.is_unpopulated_matview() || t1.is_unpopulated_matview() {
+            return true;
+        }
+        let stc = self.stats_cache.borrow();
+        if stc.0 != ver {
+            return false;
+        }
+        let (Ok(p0), Ok(p1)) = (
+            stc.1.binary_search_by_key(&t0.id, |&(id, _)| id),
+            stc.1.binary_search_by_key(&t1.id, |&(id, _)| id),
+        ) else {
+            return false;
+        };
+        let st0 = stc.1[p0].1.as_deref().filter(|s| s.row_count > 0);
+        let st1 = stc.1[p1].1.as_deref().filter(|s| s.row_count > 0);
+        let stays = match (st0, st1) {
+            (None, None) => true,
+            (Some(stats0), Some(stats1)) => {
+                let q0 = a0.unwrap_or(n0);
+                let q1 = a1.unwrap_or(n1);
+                if q0.eq_ignore_ascii_case(q1) {
+                    true
+                } else {
+                    let has_later_right_or_full = sel.joins[1..]
+                        .iter()
+                        .any(|j| matches!(j.join_type, JoinType::Right | JoinType::Full));
+                    let on_is_plain_eq = !has_later_right_or_full
+                        && sel.joins[0].on.as_ref().is_some_and(|e| {
+                            matches!(
+                                e,
+                                Expr::Binary {
+                                    left,
+                                    op: BinaryOp::Eq,
+                                    right,
+                                } if matches!(left.as_ref(), Expr::Identifier(_) | Expr::CompoundIdent(_))
+                                    && matches!(right.as_ref(), Expr::Identifier(_) | Expr::CompoundIdent(_))
+                            )
+                        });
+                    if on_is_plain_eq && let Some(wc) = &sel.where_clause {
+                        let pk_match = t0.primary_key.len() == 1
+                            && match wc {
+                                Expr::Binary {
+                                    left,
+                                    op: BinaryOp::Eq,
+                                    right,
+                                } => {
+                                    let pk_col = &t0.columns[t0.primary_key[0]].name;
+                                    let is_t0_pk = |side: &Expr| match side {
+                                        Expr::CompoundIdent(p) if p.len() == 2 => {
+                                            p[0].eq_ignore_ascii_case(q0)
+                                                && p[1].eq_ignore_ascii_case(pk_col)
+                                        }
+                                        Expr::Identifier(c) => {
+                                            c.eq_ignore_ascii_case(pk_col)
+                                                && t1.col_index(pk_col).is_none()
+                                        }
+                                        _ => false,
+                                    };
+                                    let is_const = |side: &Expr| {
+                                        matches!(side, Expr::Literal(_) | Expr::Param(_))
+                                    };
+                                    (is_t0_pk(left) && is_const(right))
+                                        || (is_t0_pk(right) && is_const(left))
+                                }
+                                _ => false,
+                            };
+                        if pk_match {
+                            true
+                        } else {
+                            let env = RowEnv::empty(params, &self.branch);
+                            stats0
+                                .estimate_schema_expr_selectivity(t0, Some(q0), wc, &env)
+                                .is_some_and(|sel0| {
+                                    (stats1.row_count as f64) >= stats0.estimate_rows(sel0) * 0.9
+                                })
+                        }
+                    } else {
+                        false
+                    }
+                }
+            }
+            _ => false,
+        };
+        drop(stc);
+        drop(sc);
+        if stays && needs_pin {
+            self.statement.borrow_mut().cat_ver = Some(ver);
+        }
+        stays
+    }
+
+    #[inline(never)]
+    fn load_table_stats_cached_slow(&self, table_id: u32) -> SqlResult<Option<Arc<TableStats>>> {
+        if let Some(tx) = &self.tx {
+            let before = self.overlay_before();
+            let overlay = before.as_deref().unwrap_or(&tx.overlay);
+            if !overlay.is_empty() {
+                let phys_key = self.scope_physical_key(&table_stats_key(table_id));
+                if let Some(val) = overlay.get(&phys_key) {
+                    return match val {
+                        Some(raw) => Ok(Some(Arc::new(from_json::<TableStats>(raw)?))),
+                        None => Ok(None),
+                    };
+                }
+            }
+            if tx.cat_ver == NO_CATALOG_VERSION {
+                let base = BaseView {
+                    source: BaseSource::Snapshot(Arc::clone(&tx.snapshot)),
+                    prefix: &self.db_prefix,
+                };
+                return Ok(crate::stats::load_table_stats(&base, table_id)?.map(Arc::new));
+            }
+        }
+        if self.is_as_of_pinned() {
+            let base = self.base_view()?;
+            return Ok(crate::stats::load_table_stats(&base, table_id)?.map(Arc::new));
+        }
+        let ver = match &self.tx {
+            Some(tx) => tx.cat_ver,
+            None => {
+                let st = self.statement.borrow();
+                st.snapshot
+                    .as_ref()
+                    .map(|(_, v)| *v)
+                    .or(st.cat_ver)
+                    .unwrap_or_else(|| self.catalog_version())
+            }
+        };
+        if ver == NO_CATALOG_VERSION {
+            let base = self.base_view()?;
+            return Ok(crate::stats::load_table_stats(&base, table_id)?.map(Arc::new));
+        }
+        {
+            let cache = self.stats_cache.borrow();
+            if cache.0 == ver
+                && let Ok(pos) = cache.1.binary_search_by_key(&table_id, |&(id, _)| id)
+            {
+                let out = cache.1[pos].1.clone();
+                if self.in_statement && self.tx.is_none() {
+                    drop(cache);
+                    self.statement.borrow_mut().cat_ver = Some(ver);
+                }
+                return Ok(out);
+            }
+        }
+        let (ver, snap) = match &self.tx {
+            Some(tx) => (tx.cat_ver, Arc::clone(&tx.snapshot)),
+            None => {
+                let (snap, ver) = self.statement_snapshot()?;
+                (ver, snap)
+            }
+        };
+        let base = BaseView {
+            source: BaseSource::Snapshot(snap),
+            prefix: &self.db_prefix,
+        };
+        let stats = crate::stats::load_table_stats(&base, table_id)?.map(Arc::new);
+        if ver != NO_CATALOG_VERSION {
+            let mut cache = self.stats_cache.borrow_mut();
+            if cache.0 != ver {
+                cache.0 = ver;
+                cache.1.clear();
+            }
+            match cache.1.binary_search_by_key(&table_id, |&(id, _)| id) {
+                Ok(pos) => cache.1[pos].1 = stats.clone(),
+                Err(pos) => cache.1.insert(pos, (table_id, stats.clone())),
+            }
+        }
+        Ok(stats)
+    }
+
+    /// O(1) stats lookup callback for [`Planning`].
+    pub(super) fn stats_lookup(&self) -> impl Fn(u32) -> SqlResult<Option<Arc<TableStats>>> + '_ {
+        move |table_id| self.load_table_stats_cached(table_id)
     }
 
     /// Which tables have foreign keys to which, as the running statement sees them.
@@ -4059,6 +4322,7 @@ impl Session {
         params: &[Value],
     ) -> SqlResult<EncodedRange> {
         let env = RowEnv::empty(params, &self.branch);
+        let stats_lookup = self.stats_lookup();
         let range = |view: &dyn KvView, condition| {
             let planning = Planning {
                 view,
@@ -4066,6 +4330,7 @@ impl Session {
                 interrupt: &self.interrupt,
                 max_lookup_cost: u64::MAX,
                 known_rows: &[],
+                stats: Some(&stats_lookup),
             };
             // If a bound is no valid key, reading all rows tells what is wrong, if there are any.
             if let Some(plan) = plan_primary_key_range(&planning, table, Some(qual), condition)
@@ -5924,12 +6189,14 @@ impl Session {
         if let (BaseSource::Tx(tx), Some(before)) = (&mut base.source, &before) {
             tx.overlay = before;
         }
+        let stats_lookup = self.stats_lookup();
         let planning = Planning {
             view: &base,
             env: &RowEnv::empty(params, &self.branch),
             interrupt: &self.interrupt,
             max_lookup_cost: u64::MAX,
             known_rows: &[],
+            stats: Some(&stats_lookup),
         };
         let own_where = where_clause;
         let known_where = match where_clause {
@@ -7324,12 +7591,14 @@ impl Session {
             None => None,
         };
         let view = self.base_view()?;
+        let stats_lookup = self.stats_lookup();
         let planning = Planning {
             view: &view,
             env: &RowEnv::empty(params, &self.branch),
             interrupt: &self.interrupt,
             max_lookup_cost: u64::MAX,
             known_rows: &[],
+            stats: Some(&stats_lookup),
         };
         let own_where = where_clause.as_deref();
         let known = match own_where {
@@ -7519,12 +7788,14 @@ impl Session {
         };
         let view = self.base_view()?;
         let env = RowEnv::empty(params, &self.branch);
+        let stats_lookup = self.stats_lookup();
         let planning = |max_lookup_cost| Planning {
             view: &view,
             env: &env,
             interrupt: &self.interrupt,
             max_lookup_cost,
             known_rows: &[],
+            stats: Some(&stats_lookup),
         };
         if count_only
             && let Some(ic) =
@@ -8398,6 +8669,14 @@ impl Session {
             return Ok(found);
         }
 
+        // Cost-based inner-join ordering when persisted TableStats are cached.
+        let reordered = if !sel.joins.is_empty() && first.rows.is_none() && !first.is_sorted {
+            self.reorder_inner_joins(sel, params, ctes)?
+        } else {
+            None
+        };
+        let sel = reordered.as_ref().map_or(sel, |r| &r.sel);
+
         // Split WHERE into AND-conjuncts so single-table filters push down BEFORE Hash Joins!
         let mut conjuncts: Vec<&Expr> = Vec::new();
         if let Some(wc) = &sel.where_clause {
@@ -8407,7 +8686,7 @@ impl Session {
 
         let is_selected = Cell::new(false);
         // 1. Scan FROM + JOINs (with single-table predicate pushdown for Inner joins!)
-        let (col_bindings, col_types, mut rows) = if sel.from.is_empty() {
+        let (col_bindings, col_types, rows) = if sel.from.is_empty() {
             (Vec::new(), Vec::new(), vec![Vec::new()])
         } else {
             let used =
@@ -8635,6 +8914,15 @@ impl Session {
             }
             (names, types, cur_rows)
         };
+        let (mut col_bindings, mut col_types, mut rows) = (col_bindings, col_types, rows);
+        if let Some(meta) = &reordered
+            && sel
+                .projection
+                .iter()
+                .any(|item| matches!(item, SelectItem::Wildcard))
+        {
+            joins::restore_reordered_columns(meta, &mut col_bindings, &mut col_types, &mut rows);
+        }
 
         if !sel.joins.is_empty() {
             let items = sel.projection.iter().filter_map(|i| match i {
@@ -9685,12 +9973,14 @@ impl Session {
             }
         });
         let by_position = self.has_positional_ctid(tbl, qual);
+        let stats_lookup = self.stats_lookup();
         let planning = Planning {
             view,
             env: &RowEnv::empty(params, &self.branch),
             interrupt: &self.interrupt,
             max_lookup_cost: u64::MAX,
             known_rows,
+            stats: (!is_as_of).then_some(&stats_lookup as _),
         };
         let own_where = where_clause.as_deref();
         let target = Target {
@@ -13165,12 +13455,14 @@ impl Session {
                             .ok();
                         let condition = resolved.as_deref().unwrap_or(&condition);
                         let known = self.with_view(|view| {
+                            let stats_lookup = self.stats_lookup();
                             let planning = Planning {
                                 view,
                                 env: &RowEnv::empty(params, &self.branch),
                                 interrupt: &self.interrupt,
                                 max_lookup_cost: u64::MAX,
                                 known_rows: &[],
+                                stats: Some(&stats_lookup),
                             };
                             let target = Target {
                                 table,
@@ -13213,11 +13505,12 @@ impl Session {
                     },
                     inside: &|sel| {
                         let query = self.query_inside(sel, params)?;
-                        Ok(query.map(|q| self.explained_joins(&q).into_owned()))
+                        Ok(query.map(|q| self.explained_joins(&q, params).into_owned()))
                     },
                     depth: Cell::new(0),
                 };
                 let env = RowEnv::empty(params, &self.branch);
+                let stats_lookup = self.stats_lookup();
                 self.with_view(|view| {
                     let planning = Planning {
                         view,
@@ -13225,9 +13518,10 @@ impl Session {
                         interrupt: &self.interrupt,
                         max_lookup_cost: u64::MAX,
                         known_rows: &[],
+                        stats: Some(&stats_lookup),
                     };
                     let mut lines =
-                        format_explain_query(&self.explained_joins(q), &tables, &planning)?;
+                        format_explain_query(&self.explained_joins(q, params), &tables, &planning)?;
                     if has_known.get() {
                         lines.push("Subquery (runs first, for a key or a bound)".into());
                     }
@@ -13352,6 +13646,7 @@ pub(crate) fn scan_table_candidates(
         interrupt,
         max_lookup_cost: u64::MAX,
         known_rows: &[],
+        stats: None,
     };
     let plan = plan_table_scan(&planning, schema, alias, where_clause, order_by, limit_hint)?;
     run_table_scan(

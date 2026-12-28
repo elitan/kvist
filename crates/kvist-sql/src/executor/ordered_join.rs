@@ -195,12 +195,14 @@ impl Session {
         let (names, types) = (column_bindings(table, qual), column_types(table));
         let wc = self.resolve_condition(wc, "WHERE", &names, &types, ctes)?;
         let view = self.base_view()?;
+        let stats_lookup = self.stats_lookup();
         let planning = Planning {
             view: &view,
             env: &RowEnv::empty(params, &self.branch),
             interrupt: &self.interrupt,
             max_lookup_cost: u64::MAX,
             known_rows: &[],
+            stats: Some(&stats_lookup),
         };
         let target = Target {
             table,
@@ -433,12 +435,14 @@ impl Session {
         };
         let plan = self.with_view(|view| {
             let env = RowEnv::empty(params, &self.branch);
+            let stats_lookup = self.stats_lookup();
             let planning = Planning {
                 view,
                 env: &env,
                 interrupt: &self.interrupt,
                 max_lookup_cost: u64::MAX,
                 known_rows: &[],
+                stats: Some(&stats_lookup),
             };
             let (bound, wanted) = (bound.as_ref(), Some(wanted));
             let base = plan_table_scan(&planning, &table, alias, bound, order_by, wanted)?;

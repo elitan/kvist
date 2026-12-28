@@ -12,6 +12,7 @@ use crate::planner::{
     BoundExpr, KeyValue, Planning, Predicates, ScanPlan, build_range_bounds, expression_lookups,
     has_sorted_column_keys,
 };
+use crate::stats::{SEQSCAN_SELECTIVITY_CUTOFF, STATS_SEQSCAN_MIN_ROWS, TableStats};
 
 /// So many rows of an index range are kept in memory, instead of a scan that is sent while it runs.
 const MAX_ROWS_INSTEAD_OF_SCAN: u64 = 1 << 16;
@@ -201,6 +202,71 @@ fn reads_no_others(schema: &TableSchema, range: &ScanPlan, plan: &ScanPlan) -> b
     }
 }
 
+/// Estimate selectivity of a non-partial secondary B-Tree `IndexScan` or `IndexRangeScan`
+/// using cached `TableStats`. Returns `None` for primary-key scans, partial indexes, or
+/// expression indexes without column stats.
+fn secondary_plan_selectivity(
+    stats: &TableStats,
+    schema: &TableSchema,
+    plan: &ScanPlan,
+    env: &crate::eval::RowEnv<'_>,
+) -> Option<f64> {
+    match plan {
+        ScanPlan::IndexScan {
+            index_id,
+            key_expr,
+            next_keys,
+            ..
+        } => {
+            let idx = schema.indexes.iter().find(|i| i.id == *index_id)?;
+            if idx.where_clause.is_some() || idx.is_expression_index() || idx.columns.is_empty() {
+                return None;
+            }
+            let first_name = &schema.columns[idx.columns[0]].name;
+            let kv = KeyValue::Equal(key_expr.clone());
+            let mut sel = stats.estimate_key_value_selectivity(schema, first_name, &kv, env)?;
+            for (pos, val) in next_keys.iter().enumerate() {
+                let &cidx = idx.columns.get(pos + 1)?;
+                let cname = &schema.columns[cidx].name;
+                sel *= stats.estimate_eq_selectivity(cname, val)?;
+            }
+            Some(sel)
+        }
+        ScanPlan::IndexRangeScan {
+            index: Some((_, idx_id, col_idx)),
+            eq,
+            low,
+            high,
+            ..
+        } => {
+            let idx = schema.indexes.iter().find(|i| i.id == *idx_id)?;
+            if idx.where_clause.is_some() {
+                return None;
+            }
+            let mut sel = 1.0f64;
+            for (cname, kv) in eq {
+                sel *= stats.estimate_key_value_selectivity(schema, cname, kv, env)?;
+            }
+            sel *= stats.estimate_bound_selectivity(schema, *col_idx, low, high, env)?;
+            Some(sel)
+        }
+        _ => None,
+    }
+}
+
+/// True if `plan` is a non-partial secondary B-Tree `IndexRangeScan` whose cached `TableStats`
+/// selectivity exceeds [`SEQSCAN_SELECTIVITY_CUTOFF`].
+fn range_exceeds_seqscan_cutoff(
+    stats: &TableStats,
+    schema: &TableSchema,
+    plan: &ScanPlan,
+    env: &crate::eval::RowEnv<'_>,
+) -> bool {
+    matches!(plan, ScanPlan::IndexRangeScan { index: Some(_), .. })
+        && secondary_plan_selectivity(stats, schema, plan, env)
+            .is_some_and(|sel| sel > SEQSCAN_SELECTIVITY_CUTOFF)
+}
+
 /// The cheapest way to read all rows that `filter` allows, if `plan` is not that. `plan` stays if it
 /// is for something that this knows nothing about.
 ///
@@ -349,6 +415,18 @@ pub(crate) fn cheapest_scan(
             .is_some_and(|walk| walk.is_within_base() && walk.is_in_order())
     };
     let keeps_order = !reads_table && is_in_order(&plan);
+    // When `TableStats` is cached for a non-LIMIT, non-tracked query, prune non-partial secondary
+    // range scans whose selectivity exceeds `SEQSCAN_SELECTIVITY_CUTOFF` so `kv_rough_size` jitter
+    // cannot override a stats-driven `SeqScan` (and skip needless B+Tree probes).
+    if is_scan
+        && limit.is_none()
+        && !tracks_reads
+        && !others.is_empty()
+        && let Some(stats) = planning.table_stats(schema.id)?
+        && stats.row_count >= STATS_SEQSCAN_MIN_ROWS
+    {
+        others.retain(|p| !range_exceeds_seqscan_cutoff(&stats, schema, p, planning.env));
+    }
     // Of the rows that an index has for a value, it is enough to look at a part that has all that
     // match. `wider` has all of them.
     let mut wider = None;
@@ -363,7 +441,39 @@ pub(crate) fn cheapest_scan(
     {
         wider = Some(std::mem::replace(&mut plan, others.remove(narrower)));
     }
-    if !reads_table && !tracks_reads && walk.is_none() && may_read_others && !keeps_order {
+    // Only bypass the live `kv_rough_size` SeqScan comparison when uncommitted pending writes
+    // exist in the index range (e.g. after bulk `UPDATE`/`DELETE` + `ANALYZE` inside an open
+    // transaction, where `kv_rough_size + kv_pending_writes` double-counts deleted entries).
+    // For committed state (`pending == 0`), `kv_pending_writes(None, None, 1)` returns `0` in one
+    // instruction so autocommit and read-only-tx queries pay zero `table_stats` / `work_of` cost,
+    // and stale committed stats still automatically switch to `SeqScan` via live `kv_rough_size`!
+    let plan_verified_selective = !reads_table
+        && limit.is_none()
+        && !tracks_reads
+        && planning.view.kv_pending_writes(None, None, 1) > 0
+        && planning
+            .table_stats(schema.id)?
+            .filter(|s| s.row_count >= STATS_SEQSCAN_MIN_ROWS)
+            .and_then(|stats| secondary_plan_selectivity(&stats, schema, &plan, planning.env))
+            .is_some_and(|sel| sel <= SEQSCAN_SELECTIVITY_CUTOFF)
+        && work_of(planning, schema, &plan)
+            .ok()
+            .is_some_and(|w| match w {
+                Work::Range((start, end), _) => {
+                    planning
+                        .view
+                        .kv_pending_writes(start.as_deref(), end.as_deref(), 1)
+                        > 0
+                }
+                Work::Lookups(_) => false,
+            });
+    if !reads_table
+        && !tracks_reads
+        && walk.is_none()
+        && may_read_others
+        && !keeps_order
+        && !plan_verified_selective
+    {
         others.push(ScanPlan::SeqScan {
             table: schema.name.clone(),
             limit_pushdown: None,
@@ -500,6 +610,7 @@ mod tests {
             interrupt: &Default::default(),
             max_lookup_cost: u64::MAX,
             known_rows: &[],
+            stats: None,
         };
         for (column, has_range) in [("level", false), ("name", true)] {
             let sql = format!("SELECT * FROM jobs WHERE org = 7 AND {column} > 'b'");
@@ -587,6 +698,7 @@ mod tests {
                 interrupt: &Default::default(),
                 max_lookup_cost: u64::MAX,
                 known_rows: &[],
+                stats: None,
             };
             let limit = query.limit.is_some().then_some(20);
             let filter = select.where_clause.as_ref();
@@ -648,6 +760,7 @@ mod tests {
                 interrupt: &Default::default(),
                 max_lookup_cost: u64::MAX,
                 known_rows: &[],
+                stats: None,
             };
             let filter = select.where_clause.as_ref();
             let plan =

@@ -492,6 +492,7 @@ mod tests {
             interrupt: &s.interrupt,
             max_lookup_cost: u64::MAX,
             known_rows: &[],
+            stats: None,
         };
         let plan = plan_table_scan(&planning, &table, None, filter, &[], None).unwrap();
         let ScanPlan::AnyOf(mut any) = plan else {

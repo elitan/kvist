@@ -23,6 +23,7 @@ use crate::planner::{
     KeyValue, Planning, ScanPlan, extract_col_for_scan, is_const_or_param, null_tested_column,
 };
 use crate::read_ahead::ReadAhead;
+use crate::stats::{SEQSCAN_SELECTIVITY_CUTOFF, STATS_SEQSCAN_MIN_ROWS};
 use crate::types::{DataType, Value, encode_sort_key};
 
 /// Finding a row by its key costs about as much as reading this many rows of a scan.
@@ -204,6 +205,21 @@ pub fn find_key_lookup(
         }
         _ => false,
     };
+    let stats_for_cutoff = if matches!(
+        other,
+        ScanPlan::SeqScan {
+            limit_pushdown: None,
+            ..
+        }
+    ) && known_rows.is_empty()
+        && !planning.view.tracks_reads()
+    {
+        planning
+            .table_stats(schema.id)?
+            .filter(|s| s.row_count >= STATS_SEQSCAN_MIN_ROWS)
+    } else {
+        None
+    };
     let candidates: Vec<Candidate> = lookup_keys(schema, alias, Some(filter), planning.env)
         .map(|(index, cols)| {
             let is_known = |c: &&usize| {
@@ -227,6 +243,31 @@ pub fn find_key_lookup(
                 matches!(other, ScanPlan::IndexScan { index_id, .. } if i.id == *index_id)
                     || i.where_clause.is_none() && !(i.unique && i.key_len() == 1)
             };
+            // Skip non-partial secondary index lookups whose cached stats selectivity exceeds
+            // `SEQSCAN_SELECTIVITY_CUTOFF` when `other` is already `SeqScan` (still exempting
+            // unique full-key single-value equality lookups, which match at most one row).
+            let is_unique_single_eq = index.is_some_and(|idx| {
+                idx.unique
+                    && cols.len() == idx.columns.len()
+                    && cols
+                        .iter()
+                        .all(|c| conditions.get(c).is_some_and(|cs| cs.iter().any(is_eq)))
+            });
+            if let (Some(stats), Some(idx)) = (stats_for_cutoff.as_deref(), *index)
+                && idx.where_clause.is_none()
+                && !is_unique_single_eq
+                && !cols.is_empty()
+                && let Some(sel) = stats.estimate_key_columns_selectivity(
+                    schema,
+                    alias,
+                    cols,
+                    conditions,
+                    planning.env,
+                )
+                && sel > SEQSCAN_SELECTIVITY_CUTOFF
+            {
+                return false;
+            }
             // Not what `other` does already.
             match cols {
                 [] => false,
@@ -1143,6 +1184,7 @@ mod tests {
                     interrupt: &interrupt,
                     max_lookup_cost,
                     known_rows: &[],
+                    stats: None,
                 };
                 let other = ScanPlan::SeqScan {
                     table: "t".into(),

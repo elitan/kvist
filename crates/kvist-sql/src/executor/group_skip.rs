@@ -1117,12 +1117,14 @@ pub(super) fn run<'a>(
         }));
     }
     let env = RowEnv::empty(spec.params, &session.branch);
+    let stats_lookup = session.stats_lookup();
     let planning = Planning {
         view,
         env: &env,
         interrupt: &session.interrupt,
         max_lookup_cost: u64::MAX,
         known_rows: &[],
+        stats: Some(&stats_lookup),
     };
     let base = plan_table_scan(
         &planning,

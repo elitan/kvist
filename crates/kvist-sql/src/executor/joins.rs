@@ -4,16 +4,21 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use super::levels::for_each_column;
+use super::levels::{for_each_column, for_each_name};
 use super::ordered_join::ReadBudget;
 use super::select::{column_of, for_each_child, for_each_child_mut};
-use super::{CteMap, OuterReads, OuterRow, ScanMode, Session, contains_volatile, is_lateral};
+use super::{
+    CteMap, OuterReads, OuterRow, ScanMode, Session, contains_subquery, contains_volatile,
+    is_lateral,
+};
 use crate::ast::{BinaryOp, Expr, Join, JoinType, Query, SelectStmt, TableFactor};
+use crate::catalog::TableSchema;
 use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
 use crate::error::SqlResult;
+use crate::eval::RowEnv;
 use crate::interrupt::Interrupt;
 use crate::parser::may_be_named;
-use crate::types::Value;
+use crate::types::{DataType, Value};
 use crate::vectorized::{HashableValue, JoinKeys};
 
 type Bindings = [(Option<String>, String)];
@@ -599,6 +604,545 @@ pub(super) fn connected(edges: &[(usize, usize)], group: &[usize], left: &[usize
         (edges.iter()).any(|(a, b)| (a == t && group.contains(b)) || (b == t && group.contains(a)))
     };
     left.iter().copied().filter(is_connected).collect()
+}
+
+/// Result of cost-based inner-join reordering on the leading contiguous `INNER JOIN` block.
+pub(super) struct ReorderedJoins {
+    pub sel: SelectStmt,
+    /// Original index (in `0..order.len()`) placed at each position of the reordered prefix.
+    pub order: Vec<usize>,
+    /// Column count of each original table `0..order.len()`, for restoring `SELECT *` order.
+    pub orig_widths: Vec<usize>,
+}
+
+/// Restore `(col_bindings, col_types, rows)` column order for the leading reordered inner-join
+/// prefix back to original `FROM` order (used when `SELECT *` is present).
+pub(super) fn restore_reordered_columns(
+    meta: &ReorderedJoins,
+    bindings: &mut [(Option<String>, String)],
+    types: &mut [DataType],
+    rows: &mut [Vec<Value>],
+) {
+    let n = meta.order.len();
+    let mut new_offsets = vec![0usize; n];
+    let mut off = 0usize;
+    for &orig in &meta.order {
+        new_offsets[orig] = off;
+        off += meta.orig_widths[orig];
+    }
+    let prefix_width = off;
+    if bindings.len() < prefix_width || types.len() < prefix_width {
+        return;
+    }
+    let mut perm = Vec::with_capacity(prefix_width);
+    for (orig, &w) in meta.orig_widths.iter().enumerate() {
+        let start = new_offsets[orig];
+        perm.extend(start..start + w);
+    }
+    let orig_bindings: Vec<_> = perm.iter().map(|&i| bindings[i].clone()).collect();
+    let orig_types: Vec<_> = perm.iter().map(|&i| types[i].clone()).collect();
+    bindings[..prefix_width].clone_from_slice(&orig_bindings);
+    types[..prefix_width].clone_from_slice(&orig_types);
+    for row in rows {
+        if row.len() >= prefix_width {
+            let reordered: Vec<Value> = perm.iter().map(|&i| row[i].clone()).collect();
+            for (dst, val) in row[..prefix_width].iter_mut().zip(reordered) {
+                *dst = val;
+            }
+        }
+    }
+}
+
+/// Resolve a column expression (`a.col` or unambiguous `col`) to its table index in `0..tables.len()`.
+fn resolve_inner_block_col(
+    expr: &Expr,
+    tables: &[(&str, Arc<TableSchema>)],
+    allow_unqualified: bool,
+) -> Option<usize> {
+    match expr {
+        Expr::CompoundIdent(parts) if parts.len() == 2 => {
+            let (qual, col) = (&parts[0], &parts[1]);
+            tables
+                .iter()
+                .position(|(q, t)| q.eq_ignore_ascii_case(qual) && t.col_index(col).is_some())
+        }
+        Expr::Identifier(col) if allow_unqualified => {
+            let mut found = None;
+            for (idx, (_, t)) in tables.iter().enumerate() {
+                if t.col_index(col).is_some() {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(idx);
+                }
+            }
+            found
+        }
+        _ => None,
+    }
+}
+
+/// Bitmask of tables in `0..tables.len()` referenced by `expr`. Returns `None` if any column
+/// reference is ambiguous, schema-qualified (>2 parts), or refers to a table outside the block.
+fn inner_block_table_mask(
+    expr: &Expr,
+    tables: &[(&str, Arc<TableSchema>)],
+    allow_unqualified: bool,
+) -> Option<u64> {
+    let mut mask = 0u64;
+    let mut ok = true;
+    for_each_name(expr, &mut |parts| {
+        if !ok {
+            return;
+        }
+        match parts {
+            [name] => {
+                if !allow_unqualified {
+                    ok = false;
+                    return;
+                }
+                let mut found = None;
+                for (idx, (q, t)) in tables.iter().enumerate() {
+                    if t.col_index(name).is_some() || q.eq_ignore_ascii_case(name) {
+                        if found.is_some() {
+                            ok = false;
+                            return;
+                        }
+                        found = Some(idx);
+                    }
+                }
+                match found {
+                    Some(idx) => mask |= 1u64 << idx,
+                    None => ok = false,
+                }
+            }
+            [qual, col] => {
+                if let Some(idx) = tables.iter().position(|(q, t)| {
+                    q.eq_ignore_ascii_case(qual) && (col == "*" || t.col_index(col).is_some())
+                }) {
+                    mask |= 1u64 << idx;
+                } else {
+                    ok = false;
+                }
+            }
+            _ => ok = false,
+        }
+    });
+    ok.then_some(mask)
+}
+
+/// True if `expr` only uses infallible operators (column comparisons, logical connectives,
+/// literals/params, `BETWEEN`, `IN`, `IS [NOT] NULL`) so reordering `ON` clauses cannot introduce
+/// runtime errors (such as division by zero or invalid casts) on rows eliminated by another join.
+fn is_infallible_on_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identifier(_) | Expr::CompoundIdent(_) | Expr::Literal(_) | Expr::Param(_) => true,
+        Expr::Binary { left, op, right } => {
+            matches!(
+                op,
+                BinaryOp::And
+                    | BinaryOp::Or
+                    | BinaryOp::Eq
+                    | BinaryOp::Neq
+                    | BinaryOp::Lt
+                    | BinaryOp::Lte
+                    | BinaryOp::Gt
+                    | BinaryOp::Gte
+            ) && is_infallible_on_expr(left)
+                && is_infallible_on_expr(right)
+        }
+        Expr::Unary {
+            op: crate::ast::UnaryOp::Not,
+            expr,
+        }
+        | Expr::IsNull { expr, .. } => is_infallible_on_expr(expr),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            is_infallible_on_expr(expr) && is_infallible_on_expr(low) && is_infallible_on_expr(high)
+        }
+        Expr::InList { expr, list, .. } => {
+            is_infallible_on_expr(expr) && list.iter().all(is_infallible_on_expr)
+        }
+        _ => false,
+    }
+}
+
+impl Session {
+    /// Reorder the leading contiguous `INNER JOIN` block of `sel` by estimated post-filter
+    /// cardinality when at least one table in the block has persisted `TableStats`.
+    ///
+    /// Strictly preserves outer-join (`LEFT`/`RIGHT`/`FULL`) boundaries, `USING`/`NATURAL`,
+    /// `LATERAL`, volatile/fallible functions, subqueries, and unanalyzed-table behavior (returns
+    /// `None` immediately when no table in the block has `TableStats`).
+    #[inline(never)]
+    pub(super) fn reorder_inner_joins(
+        &self,
+        sel: &SelectStmt,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Option<Box<ReorderedJoins>>> {
+        if sel.from.len() != 1
+            || sel.joins.is_empty()
+            || sel.joins.iter().any(|j| j.has_using() || j.natural)
+            || self.as_written.get()
+            || self.keep_table_order.get()
+            || self.needs_ctid.get()
+            || self.is_tracking_reads()
+            || !self.transitions.borrow().is_empty()
+            || !self.outer().is_empty()
+        {
+            return Ok(None);
+        }
+
+        // Count the leading contiguous plain `INNER JOIN` prefix.
+        let inner_joins = sel
+            .joins
+            .iter()
+            .take_while(|j| {
+                j.join_type == JoinType::Inner
+                    && !j.natural
+                    && !j.has_using()
+                    && !is_lateral(&j.right)
+                    && j.on.is_some()
+            })
+            .count();
+        let n = 1 + inner_joins;
+        if n < 2 || n > u64::BITS as usize {
+            return Ok(None);
+        }
+
+        // Zero-allocation fast pre-check: check O(1) cached table stats first so unanalyzed joins
+        // exit immediately with zero heap allocations and zero `is_view` / `rls_enforced` lookups!
+        let factor_at = |i: usize| -> &TableFactor {
+            if i == 0 {
+                &sel.from[0]
+            } else {
+                &sel.joins[i - 1].right
+            }
+        };
+        if n == 2 {
+            let (
+                TableFactor::Table {
+                    schema: s0,
+                    name: n0,
+                    as_of: None,
+                    alias: a0,
+                },
+                TableFactor::Table {
+                    schema: s1,
+                    name: n1,
+                    as_of: None,
+                    alias: a1,
+                },
+            ) = (factor_at(0), factor_at(1))
+            else {
+                return Ok(None);
+            };
+            let (s0, s1) = (s0.as_deref(), s1.as_deref());
+            if super::is_system_name(s0, n0)
+                || super::is_system_name(s1, n1)
+                || (s0.is_none() && ctes.contains_key(&n0.to_ascii_lowercase()))
+                || (s1.is_none() && ctes.contains_key(&n1.to_ascii_lowercase()))
+            {
+                return Ok(None);
+            }
+            if self.fast_two_table_join_stays_in_order(
+                sel,
+                (s0, n0, a0.as_deref()),
+                (s1, n1, a1.as_deref()),
+                params,
+            ) {
+                return Ok(None);
+            }
+            let Some(t0) = self.resolve_table_cached(s0, n0)? else {
+                return Ok(None);
+            };
+            let Some(t1) = self.resolve_table_cached(s1, n1)? else {
+                return Ok(None);
+            };
+            if t0.is_unpopulated_matview() || t1.is_unpopulated_matview() {
+                return Ok(None);
+            }
+            let st0 = self
+                .load_table_stats_cached(t0.id)?
+                .filter(|s| s.row_count > 0);
+            let st1 = self
+                .load_table_stats_cached(t1.id)?
+                .filter(|s| s.row_count > 0);
+            if st0.is_none() && st1.is_none() {
+                return Ok(None);
+            }
+        } else {
+            let mut any_analyzed = false;
+            for i in 0..n {
+                let TableFactor::Table {
+                    schema,
+                    name,
+                    as_of: None,
+                    ..
+                } = factor_at(i)
+                else {
+                    return Ok(None);
+                };
+                let schema_ref = schema.as_deref();
+                if super::is_system_name(schema_ref, name)
+                    || schema_ref.is_none() && ctes.contains_key(&name.to_ascii_lowercase())
+                {
+                    return Ok(None);
+                }
+                let Some(table) = self.resolve_table_cached(schema_ref, name)? else {
+                    return Ok(None);
+                };
+                if table.is_unpopulated_matview() {
+                    return Ok(None);
+                }
+                if !any_analyzed
+                    && self
+                        .load_table_stats_cached(table.id)?
+                        .is_some_and(|s| s.row_count > 0)
+                {
+                    any_analyzed = true;
+                }
+            }
+            if !any_analyzed {
+                return Ok(None);
+            }
+        }
+
+        let all_factors = || sel.from.iter().chain(sel.joins.iter().map(|j| &j.right));
+        let factors: Vec<&TableFactor> = (0..n).map(factor_at).collect();
+        let mut tables: Vec<(&str, Arc<TableSchema>)> = Vec::with_capacity(n);
+        let mut all_stats = Vec::with_capacity(n);
+        let mut raw_refs: Vec<(Option<&str>, &str)> = Vec::with_capacity(n);
+        for &factor in &factors {
+            let TableFactor::Table {
+                schema,
+                name,
+                as_of: None,
+                alias,
+            } = factor
+            else {
+                return Ok(None);
+            };
+            let schema_ref = schema.as_deref();
+            let Some(table) = self.resolve_table_cached(schema_ref, name)? else {
+                return Ok(None);
+            };
+            let qual = alias.as_deref().unwrap_or(name);
+            if all_factors().filter(|f| may_be_named(f, qual)).count() != 1 {
+                return Ok(None);
+            }
+            let stats = self
+                .load_table_stats_cached(table.id)?
+                .filter(|s| s.row_count > 0);
+            all_stats.push(stats);
+            raw_refs.push((schema_ref, name));
+            tables.push((qual, table));
+        }
+
+        // Never reorder across volatile/fallible expressions or subqueries in ON/WHERE.
+        for j in &sel.joins[..inner_joins] {
+            let Some(on) = &j.on else {
+                return Ok(None);
+            };
+            if contains_volatile(on) || contains_subquery(on) || !is_infallible_on_expr(on) {
+                return Ok(None);
+            }
+        }
+        if let Some(wc) = &sel.where_clause
+            && contains_volatile(wc)
+        {
+            return Ok(None);
+        }
+
+        let has_trailing = inner_joins < sel.joins.len();
+        let has_later_right_or_full = sel.joins[inner_joins..]
+            .iter()
+            .any(|j| matches!(j.join_type, JoinType::Right | JoinType::Full));
+
+        // Collect all ON conjuncts from the inner block and build the join connectivity graph.
+        // Strictly scope each `joins[ji].on` to tables `0..=(ji + 1)` so invalid forward
+        // references are never silently masked by reordering!
+        let mut on_preds: Vec<(u64, &Expr)> = Vec::new();
+        let mut edges: Vec<(usize, usize)> = Vec::new();
+        let mut table_filters: Vec<Vec<&Expr>> = vec![Vec::new(); n];
+
+        for (ji, j) in sel.joins[..inner_joins].iter().enumerate() {
+            let visible = &tables[..=ji + 1];
+            let mut conjuncts = Vec::new();
+            if let Some(on) = &j.on {
+                split_and_conjuncts(on, &mut conjuncts);
+            }
+            for c in conjuncts {
+                let Some(mask) = inner_block_table_mask(c, visible, true) else {
+                    return Ok(None);
+                };
+                on_preds.push((mask, c));
+                if mask.count_ones() == 1 {
+                    let t = mask.trailing_zeros() as usize;
+                    table_filters[t].push(c);
+                } else if let Expr::Binary {
+                    left,
+                    op: BinaryOp::Eq,
+                    right,
+                } = c
+                    && let (Some(a), Some(b)) = (
+                        resolve_inner_block_col(left, visible, true),
+                        resolve_inner_block_col(right, visible, true),
+                    )
+                    && a != b
+                {
+                    edges.push((a, b));
+                }
+            }
+        }
+
+        // Include WHERE single-table filters and equi-join edges only when no later RIGHT/FULL
+        // join exists (a later RIGHT/FULL join can NULL-pad the inner block before WHERE runs).
+        if !has_later_right_or_full && let Some(wc) = &sel.where_clause {
+            let mut where_conjuncts = Vec::new();
+            split_and_conjuncts(wc, &mut where_conjuncts);
+            let allow_unqual = !has_trailing;
+            for c in where_conjuncts {
+                if let Some(mask) = inner_block_table_mask(c, &tables, allow_unqual) {
+                    if mask.count_ones() == 1 {
+                        let t = mask.trailing_zeros() as usize;
+                        table_filters[t].push(c);
+                    } else if let Expr::Binary {
+                        left,
+                        op: BinaryOp::Eq,
+                        right,
+                    } = c
+                        && let (Some(a), Some(b)) = (
+                            resolve_inner_block_col(left, &tables, allow_unqual),
+                            resolve_inner_block_col(right, &tables, allow_unqual),
+                        )
+                        && a != b
+                    {
+                        edges.push((a, b));
+                    }
+                }
+            }
+        }
+
+        // Estimate post-filter cardinality for each table in the leading inner-join block.
+        let env = RowEnv::empty(params, &self.branch);
+        let mut est_rows = Vec::with_capacity(n);
+        for t in 0..n {
+            let est = if let Some(stats) = &all_stats[t] {
+                let (qual, ref table) = tables[t];
+                let sel_frac = stats.estimate_conjuncts_selectivity(
+                    table,
+                    Some(qual),
+                    &table_filters[t],
+                    &env,
+                );
+                stats.estimate_rows(sel_frac)
+            } else {
+                (self.rough_rows(&tables[t].1)? as f64).max(1.0)
+            };
+            est_rows.push(est);
+        }
+
+        // Pick the driving table with the lowest estimated post-filter cardinality.
+        // Require a clear margin (>10% smaller) before moving away from table 0 to avoid churn.
+        let best_start = (0..n)
+            .min_by(|&a, &b| est_rows[a].total_cmp(&est_rows[b]).then_with(|| a.cmp(&b)))
+            .unwrap_or(0);
+        let start = if best_start != 0 && est_rows[best_start] < est_rows[0] * 0.9 {
+            best_start
+        } else {
+            0
+        };
+
+        // Greedy connected join order: always prefer tables connected by an equi-join edge to the
+        // already-joined set so we never introduce an unnecessary Cartesian product.
+        let mut order = Vec::with_capacity(n);
+        order.push(start);
+        let mut chosen_mask = 1u64 << start;
+        while order.len() < n {
+            let remaining: Vec<usize> = (0..n)
+                .filter(|&t| (chosen_mask & (1u64 << t)) == 0)
+                .collect();
+            let connected_next: Vec<usize> = remaining
+                .iter()
+                .copied()
+                .filter(|&t| {
+                    edges.iter().any(|&(a, b)| {
+                        (a == t && (chosen_mask & (1u64 << b)) != 0)
+                            || (b == t && (chosen_mask & (1u64 << a)) != 0)
+                    })
+                })
+                .collect();
+            let pool = if connected_next.is_empty() {
+                &remaining
+            } else {
+                &connected_next
+            };
+            let next = pool
+                .iter()
+                .copied()
+                .min_by(|&a, &b| est_rows[a].total_cmp(&est_rows[b]).then_with(|| a.cmp(&b)))
+                .unwrap();
+            order.push(next);
+            chosen_mask |= 1u64 << next;
+        }
+
+        if order.iter().enumerate().all(|(i, &orig)| i == orig) {
+            return Ok(None);
+        }
+
+        // Only when reordering actually changes the join order, verify views/RLS cannot shadow or
+        // filter any table in the inner-join block (avoids KV view lookups on non-reordered joins!).
+        for ((schema_ref, name), (_, table)) in raw_refs.iter().zip(&tables) {
+            if self.is_view(*schema_ref, name)? || self.rls_enforced(table)? {
+                return Ok(None);
+            }
+        }
+
+        // Reconstruct `SelectStmt` with reordered leading inner-join prefix, keeping every ON
+        // predicate strictly inside the inner-join block (never leaking across trailing outer joins).
+        let mut new_sel = sel.clone();
+        new_sel.from[0] = factors[order[0]].clone();
+        let mut placed_mask = 1u64 << order[0];
+        let mut used_on = vec![false; on_preds.len()];
+        for step in 1..n {
+            let orig_t = order[step];
+            placed_mask |= 1u64 << orig_t;
+            let mut step_on: Option<Expr> = None;
+            for (pi, &(mask, expr)) in on_preds.iter().enumerate() {
+                if !used_on[pi] && (mask & !placed_mask) == 0 {
+                    used_on[pi] = true;
+                    step_on = match step_on {
+                        None => Some(expr.clone()),
+                        Some(prev) => Some(Expr::Binary {
+                            left: Box::new(prev),
+                            op: BinaryOp::And,
+                            right: Box::new(expr.clone()),
+                        }),
+                    };
+                }
+            }
+            new_sel.joins[step - 1] = Join {
+                join_type: JoinType::Inner,
+                right: factors[orig_t].clone(),
+                on: Some(step_on.unwrap_or(Expr::Literal(Value::Bool(true)))),
+                using: Vec::new(),
+                natural: false,
+            };
+        }
+        if used_on.iter().any(|&u| !u) {
+            return Ok(None);
+        }
+
+        let orig_widths = tables.iter().map(|(_, t)| t.columns.len()).collect();
+        Ok(Some(Box::new(ReorderedJoins {
+            sel: new_sel,
+            order,
+            orig_widths,
+        })))
+    }
 }
 
 #[cfg(test)]

@@ -1032,12 +1032,14 @@ impl Session {
         if !reads_index && !sorts_all || scan.limit.is_some_and(|l| l < FEW_ROWS) {
             return Ok(None);
         }
+        let stats_lookup = self.stats_lookup();
         let planning = Planning {
             view: scan.view,
             env: &RowEnv::empty(scan.params, &self.branch),
             interrupt: &self.interrupt,
             max_lookup_cost: u64::MAX,
             known_rows: &[],
+            stats: Some(&stats_lookup),
         };
         let min_entries = PART_BYTES.load(Relaxed) / BYTES_PER_ROW;
         let table_order = match keeps_table_order(base) {
