@@ -1,6 +1,9 @@
 //! The SQL functions and operators of text search.
 
-use super::{Config, TsQuery, TsVector, Weights, json_to_tsvector, matches, to_tsvector};
+use super::{
+    Config, HeadlineOptions, TsQuery, TsVector, Weights, headline, json_to_tsvector, matches,
+    to_tsvector,
+};
 use crate::ast::BinaryOp;
 use crate::error::{SqlError, SqlResult};
 use crate::types::{DataType, Value};
@@ -16,6 +19,7 @@ pub fn result_type(name: &str) -> Option<DataType> {
         | "tsquery_phrase"
         | "tsquery_not" => DataType::TsQuery,
         "ts_rank" | "ts_rank_cd" => DataType::Float4,
+        "ts_headline" => DataType::Text,
         "numnode" => DataType::Int4,
         "tsvector_to_array" => DataType::Array(Box::new(DataType::Text)),
         _ => return None,
@@ -123,6 +127,55 @@ fn call_non_null(name: &str, args: &[Value]) -> SqlResult<Value> {
             Ok(Value::Float64(
                 score.to_string().parse().unwrap_or(f64::from(score)),
             ))
+        }
+        "ts_headline" => {
+            let (config, document, tsquery, options) = match args {
+                [doc, q] => (
+                    Config::default(),
+                    doc.to_pg_text(),
+                    query(q)?,
+                    HeadlineOptions::default(),
+                ),
+                [doc, q @ Value::TsQuery(_), opts] => (
+                    Config::default(),
+                    doc.to_pg_text(),
+                    query(q)?,
+                    HeadlineOptions::parse(&opts.to_pg_text())?,
+                ),
+                [cfg, doc, q @ Value::TsQuery(_)] => (
+                    Config::from_name(&cfg.to_pg_text())?,
+                    doc.to_pg_text(),
+                    query(q)?,
+                    HeadlineOptions::default(),
+                ),
+                [a, b, c] => {
+                    // Untyped text args: distinguish `(doc, query, options)` vs `(config, doc, query)`.
+                    let c_text = c.to_pg_text();
+                    if c_text.contains('=') {
+                        (
+                            Config::default(),
+                            a.to_pg_text(),
+                            query(b)?,
+                            HeadlineOptions::parse(&c_text)?,
+                        )
+                    } else {
+                        (
+                            Config::from_name(&a.to_pg_text())?,
+                            b.to_pg_text(),
+                            query(c)?,
+                            HeadlineOptions::default(),
+                        )
+                    }
+                }
+                [cfg, doc, q, opts] => (
+                    Config::from_name(&cfg.to_pg_text())?,
+                    doc.to_pg_text(),
+                    query(q)?,
+                    HeadlineOptions::parse(&opts.to_pg_text())?,
+                ),
+                _ => return Err(no_such_function(name, args)),
+            };
+            Ok(Value::Text(headline(config, &document, &tsquery, &options)))
         }
         "setweight" => {
             let [v, class] = args else {

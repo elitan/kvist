@@ -274,7 +274,12 @@ impl Parser<'_> {
 
     fn sql(&mut self, source: String, kind: SqlKind) -> SqlResult<Sql> {
         self.sql_count += 1;
-        Sql::new(self.sql_count, source, kind, &self.scopes)
+        Sql::new(self.sql_count, source, kind, &self.scopes, true)
+    }
+
+    fn sql_strict(&mut self, source: String, kind: SqlKind) -> SqlResult<Sql> {
+        self.sql_count += 1;
+        Sql::new(self.sql_count, source, kind, &self.scopes, false)
     }
 
     fn expression(&mut self, tokens: Range<usize>) -> SqlResult<Sql> {
@@ -512,7 +517,7 @@ impl Parser<'_> {
                 false => SqlKind::Command,
             };
             let source = self.source(tokens);
-            let command = self.sql(source, kind)?;
+            let command = self.sql_strict(source, kind)?;
             if is_last && !is_void && !command.gives_rows() {
                 body.clear();
                 break;

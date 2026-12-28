@@ -3258,7 +3258,10 @@ impl Parser {
                 DataType::Vector(dim)
             }
             "oid" => DataType::Oid,
-            "regclass" | "regtype" | "regnamespace" | "regproc" => DataType::Int4,
+            "regclass" | "regtype" | "regnamespace" | "regproc" | "regprocedure" | "regrole"
+            | "regconfig" | "regdictionary" | "regoper" | "regoperator" | "regcollation" => {
+                DataType::Int4
+            }
             _ => {
                 self.skip_type_modifiers();
                 type_display = Some(match type_schema {
@@ -5785,49 +5788,93 @@ impl Parser {
         if self.eat(&Token::Dot) {
             tname = self.parse_ident().unwrap_or_default();
         }
-        let is_array = matches!(self.peek(), Token::LBracket);
-        if tname.eq_ignore_ascii_case("regclass") {
-            lhs = call(REGCLASS.cast, vec![lhs]);
-        } else if tname.eq_ignore_ascii_case("regproc") && !is_array {
-            regclass_to_oid(&mut lhs);
-            lhs = call(REGPROC.cast, vec![lhs]);
-        } else if tname.eq_ignore_ascii_case("regprocedure") && !is_array {
-            regclass_to_oid(&mut lhs);
-            lhs = call(REGPROCEDURE.cast, vec![lhs]);
-        } else if tname.eq_ignore_ascii_case("regtype") {
-            let is_array = if self.eat(&Token::LBracket) {
-                self.expect(&Token::RBracket)?;
-                true
-            } else {
-                false
-            };
-            lhs = Expr::Function {
-                name: if is_array {
-                    "__kvist_regtype_array".into()
-                } else {
-                    "__kvist_regtype".into()
-                },
-                function_id: None,
-                args: vec![lhs],
-                distinct: false,
-                over: None,
-                filter: None,
-                order_by: Vec::new(),
-            };
-        } else if tname.eq_ignore_ascii_case("regnamespace") {
-            lhs = call("__kvist_regnamespace", vec![lhs]);
-        } else {
-            self.pos = save;
-            lhs = self.parse_cast(lhs)?;
-            if let Expr::Cast {
-                expr,
-                data_type: DataType::Text,
-                ..
-            } = &mut lhs
+        let consume_array = |parser: &mut Self| -> bool {
+            let mut is_array = false;
+            while matches!(parser.peek(), Token::LBracket)
+                && matches!(parser.peek_at(1), Token::RBracket)
             {
-                show_regclass(expr);
-            } else if let Expr::Cast { expr, .. } = &mut lhs {
-                regclass_to_oid(expr);
+                parser.next();
+                parser.next();
+                is_array = true;
+            }
+            is_array
+        };
+        let lower = tname.to_ascii_lowercase();
+        match lower.as_str() {
+            "regclass" => {
+                let is_array = consume_array(self);
+                lhs = call(
+                    if is_array {
+                        "__kvist_regclass_array"
+                    } else {
+                        REGCLASS.cast
+                    },
+                    vec![lhs],
+                );
+            }
+            "regproc" => {
+                let is_array = consume_array(self);
+                if is_array {
+                    lhs = call("__kvist_regproc_array", vec![lhs]);
+                } else {
+                    regclass_to_oid(&mut lhs);
+                    lhs = call(REGPROC.cast, vec![lhs]);
+                }
+            }
+            "regprocedure" => {
+                let is_array = consume_array(self);
+                if is_array {
+                    lhs = call("__kvist_regprocedure_array", vec![lhs]);
+                } else {
+                    regclass_to_oid(&mut lhs);
+                    lhs = call(REGPROCEDURE.cast, vec![lhs]);
+                }
+            }
+            "regtype" => {
+                let is_array = consume_array(self);
+                lhs = call(
+                    if is_array {
+                        "__kvist_regtype_array"
+                    } else {
+                        "__kvist_regtype"
+                    },
+                    vec![lhs],
+                );
+            }
+            "regnamespace" => {
+                let is_array = consume_array(self);
+                lhs = call(
+                    if is_array {
+                        "__kvist_regnamespace_array"
+                    } else {
+                        "__kvist_regnamespace"
+                    },
+                    vec![lhs],
+                );
+            }
+            "regrole" | "regconfig" | "regdictionary" | "regoper" | "regoperator"
+            | "regcollation" => {
+                let is_array = consume_array(self);
+                let fn_name = if is_array {
+                    format!("__kvist_{lower}_array")
+                } else {
+                    format!("__kvist_{lower}")
+                };
+                lhs = call(&fn_name, vec![lhs]);
+            }
+            _ => {
+                self.pos = save;
+                lhs = self.parse_cast(lhs)?;
+                if let Expr::Cast {
+                    expr,
+                    data_type: DataType::Text,
+                    ..
+                } = &mut lhs
+                {
+                    show_regclass(expr);
+                } else if let Expr::Cast { expr, .. } = &mut lhs {
+                    regclass_to_oid(expr);
+                }
             }
         }
         Ok(lhs)
@@ -6348,7 +6395,12 @@ impl Parser {
         }
         if self.eat_kw("EXTRACT") {
             self.expect(&Token::LParen)?;
-            let field = self.parse_ident()?;
+            let field = if let Token::StringLit(s) = self.peek().clone() {
+                self.next();
+                s
+            } else {
+                self.parse_ident()?
+            };
             self.expect_kw("FROM")?;
             let target = self.parse_expr()?;
             self.expect(&Token::RParen)?;

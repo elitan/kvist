@@ -23,7 +23,7 @@ use crate::ast::{
     SelectStmt, SetExpr, Statement, TableFactor, UpdateStmt, WindowSpec,
 };
 use crate::catalog::ColumnInfo;
-use crate::error::{SqlError, SqlResult};
+use crate::error::{ErrorFields, SqlError, SqlResult};
 use crate::parser::{base_name, parse_unsettled, settle_certain};
 use crate::same_names::star_parts;
 use crate::types::Value;
@@ -63,6 +63,13 @@ pub(super) enum Plan {
     /// An expression that needs no table, though a subquery in it may.
     Expr(Expr),
     Statement(Box<Statement>),
+    /// A parse-time `0A000` (`feature_not_supported`) error deferred to execution so
+    /// `BEGIN ... EXCEPTION WHEN OTHERS` blocks can catch it and roll back cleanly.
+    DeferredError {
+        code: &'static str,
+        message: String,
+        fields: Option<Box<ErrorFields>>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -173,9 +180,10 @@ impl Sql {
         source: String,
         kind: SqlKind,
         scopes: &Scopes,
+        defer_unsupported: bool,
     ) -> SqlResult<Self> {
         let mut binder = Binder::new(Mode::First(scopes), scopes.argv);
-        let bound = binder.bind(&source, kind)?;
+        let bound = binder.bind(&source, kind, defer_unsupported)?;
         let on_conflict = scopes.on_conflict;
         // With `use_column` or in `ORDER BY`, a conflict changes what a name means.
         let changes = |c: &Conflict| on_conflict == OnConflict::UseColumn || !c.outputs.is_empty();
@@ -204,6 +212,7 @@ impl Sql {
     pub(super) fn gives_rows(&self) -> bool {
         match &self.bound.plan {
             Plan::Statement(stmt) => returns_rows(stmt),
+            Plan::DeferredError { .. } => false,
             _ => true,
         }
     }
@@ -222,7 +231,7 @@ impl LateBinding {
             columns,
             not_variables,
         };
-        Binder::new(mode, self.argv).bind(&self.source, self.kind)
+        Binder::new(mode, self.argv).bind(&self.source, self.kind, false)
     }
 }
 
@@ -332,8 +341,22 @@ impl<'a> Binder<'a> {
         }
     }
 
-    fn bind(&mut self, source: &str, kind: SqlKind) -> SqlResult<Bound> {
-        let mut stmt = parse_unsettled(source)?;
+    fn bind(&mut self, source: &str, kind: SqlKind, defer_unsupported: bool) -> SqlResult<Bound> {
+        let mut stmt = match parse_unsettled(source) {
+            Ok(stmt) => stmt,
+            Err(e) if defer_unsupported && e.sqlstate() == "0A000" => {
+                let fields = e.fields().cloned().map(Box::new);
+                return Ok(Bound {
+                    plan: Plan::DeferredError {
+                        code: e.sqlstate(),
+                        message: e.to_string(),
+                        fields,
+                    },
+                    params: Vec::new(),
+                });
+            }
+            Err(e) => return Err(e),
+        };
         self.statement(&mut stmt)?;
         settle_certain(&mut stmt);
         let params = std::mem::take(&mut self.params);

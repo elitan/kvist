@@ -3022,6 +3022,7 @@ impl PlPgSqlHost for Host<'_> {
             let settings = tx.rollback_settings.split_off(sp.rollback_settings_len);
             (fork.store).advisory_unlock_xact(fork.lock_owner, &sp.advisory_locks);
             fork.restore_setting_entries(settings);
+            fork.schema_cache.get_mut().1.clear();
             Ok(())
         })
     }
@@ -3261,6 +3262,13 @@ impl Session {
                 result = Err(e);
             }
         }
+        for action in self.pending_notifications.take() {
+            if result.is_ok()
+                && let Err(e) = self.add_channel_action(action)
+            {
+                result = Err(e);
+            }
+        }
         let done = self.start_nested();
         if let Some(sp) = self.tx.as_mut().and_then(|tx| tx.savepoints.last_mut()) {
             sp.undo.record(done.replaced);
@@ -3345,6 +3353,7 @@ impl Session {
             startup_settings: self.startup_settings.clone(),
             known_custom_settings: self.known_custom_settings.clone(),
             pending_settings: RefCell::default(),
+            pending_notifications: RefCell::default(),
             schema_cache: self.schema_cache.clone(),
             virtual_columns: RefCell::default(),
             directory: self.directory.clone(),
@@ -3406,6 +3415,9 @@ impl Session {
         self.pending_settings.replace(own);
         for (name, value, is_local) in pending {
             fork.apply_set_config(&name, value.as_deref(), is_local)?;
+        }
+        for action in self.pending_notifications.take() {
+            fork.add_channel_action(action)?;
         }
         fork.used_sequences.swap(&self.used_sequences);
         fork.earlier_locks.swap(&self.earlier_locks);

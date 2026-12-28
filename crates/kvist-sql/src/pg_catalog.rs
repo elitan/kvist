@@ -207,7 +207,7 @@ const GEOGRAPHY_OID: i64 = 499_002;
 
 /// The built-in types: OID, name, length, category, element type and array type. The array types
 /// follow from these.
-const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 37] = [
+const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 45] = [
     (16, "bool", 1, "B", 0, 1000),
     (17, "bytea", -1, "U", 0, 1001),
     (18, "char", 1, "S", 0, 1002),
@@ -216,6 +216,7 @@ const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 37] = [
     (21, "int2", 2, "N", 0, 1005),
     (22, "int2vector", -1, "A", 21, 1006),
     (23, "int4", 4, "N", 0, 1007),
+    (24, "regproc", 4, "N", 0, 1008),
     (25, "text", -1, "S", 0, 1009),
     (26, "oid", 4, "N", 0, 1028),
     (30, "oidvector", -1, "A", 26, 1013),
@@ -233,6 +234,9 @@ const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 37] = [
     (1186, "interval", 16, "T", 0, 1187),
     (1266, "timetz", 12, "D", 0, 1270),
     (1700, "numeric", -1, "N", 0, 1231),
+    (2202, "regprocedure", 4, "N", 0, 2207),
+    (2203, "regoper", 4, "N", 0, 2208),
+    (2204, "regoperator", 4, "N", 0, 2209),
     (2205, "regclass", 4, "N", 0, 2210),
     (2206, "regtype", 4, "N", 0, 2211),
     (2249, "record", -1, "P", 0, 2287),
@@ -241,11 +245,24 @@ const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 37] = [
     (2950, "uuid", 16, "U", 0, 2951),
     (3614, "tsvector", -1, "U", 0, 3643),
     (3615, "tsquery", -1, "U", 0, 3645),
+    (3734, "regconfig", 4, "N", 0, 3735),
+    (3769, "regdictionary", 4, "N", 0, 3770),
     (3802, "jsonb", -1, "U", 0, 3807),
     (4089, "regnamespace", 4, "N", 0, 4090),
+    (4096, "regrole", 4, "N", 0, 4097),
+    (4191, "regcollation", 4, "N", 0, 4192),
     (GEOMETRY_OID, "geometry", -1, "U", 0, 499_001),
     (GEOGRAPHY_OID, "geography", -1, "U", 0, 499_003),
 ];
+
+/// Whether `oid` is one of the built-in scalar or array type OIDs.
+pub(crate) fn is_known_base_type_oid(oid: i64) -> bool {
+    oid == VECTOR_OID
+        || oid == VECTOR_ARRAY_OID
+        || BASE_TYPES
+            .iter()
+            .any(|t| t.0 == oid || (t.5 != 0 && t.5 == oid))
+}
 
 /// The OID of the built-in type with this name in the catalog, or of its array type.
 pub(crate) fn base_type_oid(name: &str, is_array: bool) -> Option<i64> {
@@ -3069,6 +3086,9 @@ pub(crate) fn resolve_virtual_table(
             "pg_proc" => {
                 return functions::pg_proc(view).map(Some);
             }
+            "pg_cast" => {
+                return Ok(Some(pg_cast()));
+            }
             name => {
                 return Ok(empty_catalog(name).map(|columns| VirtualTable {
                     columns,
@@ -3269,6 +3289,129 @@ fn empty_catalog(name: &str) -> Option<Vec<ColumnInfo>> {
         ],
         _ => return None,
     })
+}
+
+fn pg_cast() -> VirtualTable {
+    // Standard built-in casts: (castsource, casttarget, castfunc, castcontext, castmethod)
+    const BUILTIN_CASTS: &[(i64, i64, i64, &str, &str)] = &[
+        // Numeric conversions
+        (21, 23, 0, "i", "f"),    // int2 -> int4
+        (21, 20, 0, "i", "f"),    // int2 -> int8
+        (21, 700, 0, "i", "f"),   // int2 -> float4
+        (21, 701, 0, "i", "f"),   // int2 -> float8
+        (21, 1700, 0, "i", "f"),  // int2 -> numeric
+        (23, 21, 0, "a", "f"),    // int4 -> int2
+        (23, 20, 0, "i", "f"),    // int4 -> int8
+        (23, 700, 0, "i", "f"),   // int4 -> float4
+        (23, 701, 0, "i", "f"),   // int4 -> float8
+        (23, 1700, 0, "i", "f"),  // int4 -> numeric
+        (23, 16, 0, "e", "f"),    // int4 -> bool
+        (23, 26, 0, "i", "b"),    // int4 -> oid
+        (20, 21, 0, "a", "f"),    // int8 -> int2
+        (20, 23, 0, "a", "f"),    // int8 -> int4
+        (20, 700, 0, "i", "f"),   // int8 -> float4
+        (20, 701, 0, "i", "f"),   // int8 -> float8
+        (20, 1700, 0, "i", "f"),  // int8 -> numeric
+        (20, 26, 0, "i", "f"),    // int8 -> oid
+        (700, 21, 0, "a", "f"),   // float4 -> int2
+        (700, 23, 0, "a", "f"),   // float4 -> int4
+        (700, 20, 0, "a", "f"),   // float4 -> int8
+        (700, 701, 0, "i", "f"),  // float4 -> float8
+        (700, 1700, 0, "a", "f"), // float4 -> numeric
+        (701, 21, 0, "a", "f"),   // float8 -> int2
+        (701, 23, 0, "a", "f"),   // float8 -> int4
+        (701, 20, 0, "a", "f"),   // float8 -> int8
+        (701, 700, 0, "a", "f"),  // float8 -> float4
+        (701, 1700, 0, "a", "f"), // float8 -> numeric
+        (1700, 21, 0, "a", "f"),  // numeric -> int2
+        (1700, 23, 0, "a", "f"),  // numeric -> int4
+        (1700, 20, 0, "a", "f"),  // numeric -> int8
+        (1700, 700, 0, "i", "f"), // numeric -> float4
+        (1700, 701, 0, "i", "f"), // numeric -> float8
+        (16, 23, 0, "e", "f"),    // bool -> int4
+        (16, 25, 0, "a", "f"),    // bool -> text
+        // String / character binary-coercible casts
+        (25, 1042, 0, "i", "b"),   // text -> bpchar
+        (25, 1043, 0, "i", "b"),   // text -> varchar
+        (25, 19, 0, "i", "f"),     // text -> name
+        (25, 18, 0, "a", "f"),     // text -> "char"
+        (1042, 25, 0, "i", "f"),   // bpchar -> text
+        (1042, 1043, 0, "i", "b"), // bpchar -> varchar
+        (1042, 19, 0, "i", "f"),   // bpchar -> name
+        (1043, 25, 0, "i", "b"),   // varchar -> text
+        (1043, 1042, 0, "i", "b"), // varchar -> bpchar
+        (1043, 19, 0, "i", "f"),   // varchar -> name
+        (19, 25, 0, "i", "f"),     // name -> text
+        (19, 1042, 0, "a", "f"),   // name -> bpchar
+        (19, 1043, 0, "a", "f"),   // name -> varchar
+        (18, 25, 0, "a", "f"),     // "char" -> text
+        // Date / time casts
+        (1082, 1114, 0, "i", "f"), // date -> timestamp
+        (1082, 1184, 0, "i", "f"), // date -> timestamptz
+        (1114, 1082, 0, "a", "f"), // timestamp -> date
+        (1114, 1083, 0, "a", "f"), // timestamp -> time
+        (1114, 1184, 0, "i", "f"), // timestamp -> timestamptz
+        (1184, 1082, 0, "a", "f"), // timestamptz -> date
+        (1184, 1083, 0, "a", "f"), // timestamptz -> time
+        (1184, 1114, 0, "a", "f"), // timestamptz -> timestamp
+        (1184, 1266, 0, "a", "f"), // timestamptz -> timetz
+        (1083, 1266, 0, "i", "f"), // time -> timetz
+        (1083, 1186, 0, "i", "f"), // time -> interval
+        (1266, 1083, 0, "a", "f"), // timetz -> time
+        (1186, 1083, 0, "a", "f"), // interval -> time
+        // JSON / JSONB, network, OID & reg*
+        (114, 3802, 0, "a", "i"), // json -> jsonb
+        (3802, 114, 0, "a", "i"), // jsonb -> json
+        (869, 650, 0, "a", "f"),  // inet -> cidr
+        (650, 869, 0, "i", "b"),  // cidr -> inet
+        (26, 23, 0, "a", "b"),    // oid -> int4
+        (26, 20, 0, "i", "f"),    // oid -> int8
+        (26, 24, 0, "i", "b"),    // oid -> regproc
+        (26, 2202, 0, "i", "b"),  // oid -> regprocedure
+        (26, 2203, 0, "i", "b"),  // oid -> regoper
+        (26, 2204, 0, "i", "b"),  // oid -> regoperator
+        (26, 2205, 0, "i", "b"),  // oid -> regclass
+        (26, 2206, 0, "i", "b"),  // oid -> regtype
+        (26, 3734, 0, "i", "b"),  // oid -> regconfig
+        (26, 3769, 0, "i", "b"),  // oid -> regdictionary
+        (26, 4089, 0, "i", "b"),  // oid -> regnamespace
+        (26, 4096, 0, "i", "b"),  // oid -> regrole
+        (26, 4191, 0, "i", "b"),  // oid -> regcollation
+        (24, 26, 0, "i", "b"),    // regproc -> oid
+        (2202, 26, 0, "i", "b"),  // regprocedure -> oid
+        (2203, 26, 0, "i", "b"),  // regoper -> oid
+        (2204, 26, 0, "i", "b"),  // regoperator -> oid
+        (2205, 26, 0, "i", "b"),  // regclass -> oid
+        (2206, 26, 0, "i", "b"),  // regtype -> oid
+        (3734, 26, 0, "i", "b"),  // regconfig -> oid
+        (3769, 26, 0, "i", "b"),  // regdictionary -> oid
+        (4089, 26, 0, "i", "b"),  // regnamespace -> oid
+        (4096, 26, 0, "i", "b"),  // regrole -> oid
+        (4191, 26, 0, "i", "b"),  // regcollation -> oid
+    ];
+    let columns = vec![
+        col("oid", DataType::Int4),
+        col("castsource", DataType::Int4),
+        col("casttarget", DataType::Int4),
+        col("castfunc", DataType::Int4),
+        col("castcontext", DataType::Text),
+        col("castmethod", DataType::Text),
+    ];
+    let rows = BUILTIN_CASTS
+        .iter()
+        .enumerate()
+        .map(|(i, &(src, tgt, func, ctx, method))| {
+            vec![
+                Value::Int64(11000 + i as i64),
+                Value::Int64(src),
+                Value::Int64(tgt),
+                Value::Int64(func),
+                Value::Text(ctx.into()),
+                Value::Text(method.into()),
+            ]
+        })
+        .collect();
+    VirtualTable { columns, rows }
 }
 
 fn col(name: &str, data_type: DataType) -> ColumnInfo {

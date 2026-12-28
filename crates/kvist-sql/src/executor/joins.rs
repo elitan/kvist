@@ -541,18 +541,35 @@ pub(super) fn is_constant_cast(expr: &Expr) -> bool {
     let constant = |e: &Expr| matches!(e, Expr::Literal(_) | Expr::Param(_)) || is_constant_cast(e);
     match expr {
         Expr::Cast { expr, .. } => constant(expr),
+        Expr::ArrayLiteral(items) => items.iter().all(constant),
         Expr::Function { name, args, .. } => {
             matches!(
                 name.as_str(),
                 "__kvist_regclass"
                     | "__kvist_regclass_oid"
+                    | "__kvist_regclass_array"
                     | "__kvist_regproc"
                     | "__kvist_regproc_oid"
+                    | "__kvist_regproc_array"
                     | "__kvist_regprocedure"
                     | "__kvist_regprocedure_oid"
+                    | "__kvist_regprocedure_array"
                     | "__kvist_regtype"
                     | "__kvist_regtype_array"
                     | "__kvist_regnamespace"
+                    | "__kvist_regnamespace_array"
+                    | "__kvist_regrole"
+                    | "__kvist_regrole_array"
+                    | "__kvist_regconfig"
+                    | "__kvist_regconfig_array"
+                    | "__kvist_regdictionary"
+                    | "__kvist_regdictionary_array"
+                    | "__kvist_regoper"
+                    | "__kvist_regoper_array"
+                    | "__kvist_regoperator"
+                    | "__kvist_regoperator_array"
+                    | "__kvist_regcollation"
+                    | "__kvist_regcollation_array"
             ) && args.iter().all(constant)
         }
         _ => false,
