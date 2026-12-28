@@ -71,4 +71,12 @@ pub enum StoreError {
         used_bytes: u64,
         limit_bytes: u64,
     },
+
+    #[error("cannot execute write statement in a read-only transaction (store is in standby mode)")]
+    ReadOnly,
+
+    #[error(
+        "cannot execute write statement in a read-only transaction (store at term {current_term} is fenced by term {fenced_term})"
+    )]
+    Fenced { current_term: u64, fenced_term: u64 },
 }

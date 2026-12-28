@@ -44,6 +44,7 @@ pub use dag::{
     SnapshotInfo, TieredRetention, is_ddl_message,
 };
 pub use error::{Result, StoreError};
+pub use flush::{WalFrame, WalTap};
 pub use io::{
     Clock, DirLock, OsFileIo, SimClock, SimFaultConfig, SimFaultStats, SimIo, StorageIo,
     SystemClock,
@@ -57,7 +58,7 @@ pub use store::{
     ReadSnapshot, SEQUENCE_KEY_PREFIX, SequenceState, StoreConfig, StoreStats, VacuumReport,
     WalSyncFuture, WriteBatch, next_prefix, strip_database_prefix,
 };
-pub use superblock::FIRST_DATA_PAGE;
+pub use superblock::{FIRST_DATA_PAGE, StoreRole, SuperblockRole};
 pub use table_locks::{TableLockGuard, TableLockMode};
 pub use wal::KvOp;
 
