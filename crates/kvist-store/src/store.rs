@@ -187,6 +187,9 @@ pub struct PageAudit {
 /// loading a million rows waits for a slow disk.
 const MAX_DIRTY_PAGES: usize = 16_384;
 
+/// During a checkpoint, the limit goes down to this (16 MB), step by step.
+const MAX_DIRTY_PAGES_IN_CHECKPOINT: usize = 4_096;
+
 fn duration_ms(keep: Duration) -> u64 {
     u64::try_from(keep.as_millis()).unwrap_or(u64::MAX)
 }
@@ -1489,6 +1492,7 @@ impl StoreCore {
     /// which are both unchanged. `checkpoint_inner` does the rest, with writers locked out.
     fn checkpoint(&self, _: &MutexGuard<'_, ()>) -> Result<MutexGuard<'_, WriteState>> {
         self.check_writable()?;
+        let _slow_down = self.writeback.slow_down();
         let res = self.write_in_advance();
         let history = self.poison_on_err(res)?;
         let mut ws = self.write_state.lock();
@@ -2848,6 +2852,7 @@ impl KvistStore {
             Arc::clone(&cache),
             Arc::clone(&data_io),
             cache_pages.min(MAX_DIRTY_PAGES),
+            MAX_DIRTY_PAGES_IN_CHECKPOINT,
         );
         let history_policy = config.effective_history_policy();
         let default_branch_quota = config.max_branch_bytes;

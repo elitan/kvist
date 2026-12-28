@@ -19,6 +19,10 @@ use crate::io::StorageIo;
 struct State {
     has_work: bool,
     shutdown: bool,
+    /// Writers wait while there are more changed pages than this.
+    limit: usize,
+    /// A checkpoint is running.
+    checkpoint: bool,
     /// The first failure. It stays, so that the next checkpoint fails and stops all writes.
     error: Option<String>,
 }
@@ -26,8 +30,9 @@ struct State {
 struct Shared {
     cache: Arc<PageCache>,
     io: Arc<dyn StorageIo>,
-    /// Writers wait while there are more changed pages than this.
-    limit: usize,
+    /// [`State::limit`] while there is no checkpoint, and what it goes down to during one.
+    most: usize,
+    low: usize,
     state: Mutex<State>,
     work: Condvar,
     done: Condvar,
@@ -61,7 +66,7 @@ fn next_part(part: usize, count: usize, sync_took: Duration) -> (usize, usize) {
 
 impl Shared {
     fn is_due(&self) -> bool {
-        self.cache.dirty_count() >= self.part.load(Ordering::Relaxed).min(self.limit / 2)
+        self.cache.dirty_count() >= self.part.load(Ordering::Relaxed).min(self.low / 2)
     }
 
     fn take_file(&self) -> MutexGuard<'_, ()> {
@@ -74,13 +79,17 @@ impl Shared {
         let part = self.part.load(Ordering::Relaxed);
         self.cache.flush_dirty(&*self.io, part, |sync_took| {
             let [part, count] = [&self.part, &self.count].map(|n| n.load(Ordering::Relaxed));
-            let (part, count) = next_part(part, count, sync_took);
-            self.part.store(part, Ordering::Relaxed);
+            let (next, count) = next_part(part, count, sync_took);
+            self.part.store(next, Ordering::Relaxed);
             self.count.store(count, Ordering::Relaxed);
+            let mut st = self.state.lock();
+            if st.checkpoint {
+                // Writers get half of the room, so they slow down, but don't have to stop.
+                st.limit = st.limit.saturating_sub(part / 2).max(self.low);
+            }
             // Let waiting writers go on as soon as there is room.
-            let _st = self.state.lock();
             self.done.notify_all();
-            go_on().then_some(part)
+            go_on().then_some(next)
         })
     }
 
@@ -123,13 +132,20 @@ pub(crate) struct Writeback {
 }
 
 impl Writeback {
-    pub fn new(cache: Arc<PageCache>, io: Arc<dyn StorageIo>, limit: usize) -> Self {
+    /// Writers wait at `most` changed pages, and during a checkpoint at fewer and fewer, down to
+    /// `low`.
+    pub fn new(cache: Arc<PageCache>, io: Arc<dyn StorageIo>, most: usize, low: usize) -> Self {
+        let (most, low) = (most.max(4), low.min(most).max(4));
         Self {
             shared: Arc::new(Shared {
                 cache,
                 io,
-                limit: limit.max(4),
-                state: Mutex::default(),
+                most,
+                low,
+                state: Mutex::new(State {
+                    limit: most,
+                    ..State::default()
+                }),
                 work: Condvar::new(),
                 done: Condvar::new(),
                 file: Mutex::default(),
@@ -161,11 +177,20 @@ impl Writeback {
                 st.has_work = true;
                 shared.work.notify_one();
             }
-            if shared.cache.dirty_count() < shared.limit {
+            if shared.cache.dirty_count() < st.limit {
                 return;
             }
             shared.done.wait(&mut st);
         }
+    }
+
+    /// Call this at the start of a checkpoint. Until the result is dropped, writers have to wait
+    /// earlier with each sync, so that few pages are left for the part that locks them out.
+    pub fn slow_down(&self) -> SlowDown<'_> {
+        let mut st = self.shared.state.lock();
+        st.checkpoint = true;
+        st.limit = (self.shared.cache.dirty_count()).clamp(self.shared.low, self.shared.most);
+        SlowDown(&self.shared)
     }
 
     /// Write and sync all changed pages, and let waiting writers go on in the meantime.
@@ -180,6 +205,17 @@ impl Writeback {
             None => Ok(file),
             Some(e) => Err(StoreError::Io(std::io::Error::other(e.clone()))),
         }
+    }
+}
+
+pub(crate) struct SlowDown<'a>(&'a Shared);
+
+impl Drop for SlowDown<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock();
+        st.checkpoint = false;
+        st.limit = self.0.most;
+        self.0.done.notify_all();
     }
 }
 
@@ -307,7 +343,7 @@ mod tests {
             cache.put_dirty(id, Page::new(PageKind::Overflow, 1));
         }
         let io = Arc::new(SlowIo(SimIo::new(), Mutex::new(vec![0])));
-        let writeback = Writeback::new(cache, io.clone(), 64 * N);
+        let writeback = Writeback::new(cache, io.clone(), 64 * N, 64 * N);
         writeback.flush(&writeback.pause().unwrap()).unwrap();
         assert_eq!(*io.1.lock(), [N, N, N, N, 8 * N, 8 * N, 8 * N, 4 * N, 0]);
         // The thread does not start for less than that either.
@@ -331,7 +367,7 @@ mod tests {
     /// `checkpoint`: a checkpoint writes the pages, so the thread can't.
     fn writer_goes_on_after_one_sync(checkpoint: bool) {
         let (cache, io, asked, answer) = setup();
-        let writeback = &Writeback::new(cache, io, PAGES);
+        let writeback = &Writeback::new(cache, io, PAGES, PAGES);
         std::thread::scope(|s| {
             let ((send, go_on), (paused, is_paused), (start, started)) =
                 (channel(), channel(), channel());
@@ -377,7 +413,7 @@ mod tests {
     #[test]
     fn a_checkpoint_waits_for_one_sync_and_not_for_all() {
         let (cache, io, asked, answer) = setup();
-        let writeback = &Writeback::new(cache, io, 10 * PAGES);
+        let writeback = &Writeback::new(cache, io, 10 * PAGES, 10 * PAGES);
         writeback.throttle();
         asked.recv_timeout(SOON).unwrap();
         std::thread::scope(|s| {
@@ -401,6 +437,50 @@ mod tests {
             assert!(synced_too.is_err());
             next.expect("the other pages");
         });
+    }
+
+    #[test]
+    fn writers_wait_earlier_and_earlier_during_a_checkpoint() {
+        const N: usize = PAGES_PER_SYNC;
+        let cache = Arc::new(PageCache::new(CacheBudget::new(1_000)));
+        let change = |pages: usize| {
+            for id in 0..pages as u64 {
+                cache.put_dirty(id, Page::new(PageKind::Overflow, 1));
+            }
+        };
+        let io = Arc::new(SimIo::new());
+        let writeback = &Writeback::new(cache.clone(), io, 32 * N, 4 * N);
+        let limit = || writeback.shared.state.lock().limit;
+        change(24 * N);
+        let file = writeback.pause().unwrap();
+        writeback.flush(&file).unwrap();
+        assert_eq!(limit(), 32 * N, "no checkpoint");
+
+        change(24 * N);
+        let slow_down = writeback.slow_down();
+        assert_eq!(limit(), 24 * N, "no more than there are");
+        writeback.flush(&file).unwrap();
+        assert_eq!(limit(), 12 * N);
+        change(24 * N);
+        writeback.flush(&file).unwrap();
+        assert_eq!(limit(), 4 * N);
+
+        // The thread can't write anything, as we have `file`.
+        change(5 * N);
+        std::thread::scope(|s| {
+            let (send, go_on) = channel();
+            s.spawn(move || {
+                writeback.throttle();
+                send.send(()).unwrap();
+            });
+            let waits = go_on.recv_timeout(Duration::from_millis(100)).is_err();
+            drop(slow_down);
+            let went_on = go_on.recv_timeout(SOON);
+            drop(file);
+            assert!(waits);
+            went_on.expect("still waiting after the checkpoint");
+        });
+        assert_eq!(limit(), 32 * N);
     }
 
     #[test]
