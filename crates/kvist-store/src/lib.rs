@@ -10,6 +10,24 @@
 //! - Epoch-based free-page reclamation and retention-based history `vacuum()`
 //! - Deterministic Simulation Testing (DST) harness for power-cut and torn-write fault injection
 
+/// Only for measurements, never merge.
+pub(crate) mod trace {
+    use std::time::{Duration, Instant, SystemTime};
+    pub fn log(what: &str) {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        eprintln!("T {:.3} {what}", now.as_secs_f64());
+    }
+    pub fn ms(since: Instant) -> u128 {
+        since.elapsed().as_millis()
+    }
+    pub const LONG: Duration = Duration::from_millis(50);
+    pub fn env(name: &str) -> Option<usize> {
+        std::env::var(name).ok()?.parse().ok()
+    }
+}
+
 pub mod btree;
 pub mod cache;
 mod checkpoint;
