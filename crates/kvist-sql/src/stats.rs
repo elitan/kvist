@@ -11,9 +11,19 @@ use kvist_store::WriteBatch;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::ast::{BinaryOp, Expr, UnaryOp};
-use crate::catalog::{KvView, from_json, table_stats_key, to_json};
+use crate::catalog::{KvView, TableSchema, from_json, table_stats_key, to_json};
+use crate::compiled::split_and_conjuncts;
 use crate::error::SqlResult;
-use crate::types::{Value, decode_row_without_schema, encode_row, encode_value};
+use crate::eval::{RowEnv, any_all_items, eval_expr};
+use crate::planner::{BoundExpr, KeyValue, extract_col_for_scan, is_const_or_param};
+use crate::types::{DataType, Value, decode_row_without_schema, encode_row, encode_value};
+
+/// Selectivity threshold above which a full sequential scan is preferred over random
+/// secondary-index row fetches for non-LIMIT queries (matches `1 / SCANNED_ROWS_PER_LOOKUP`).
+pub const SEQSCAN_SELECTIVITY_CUTOFF: f64 = 0.25;
+
+/// Minimum analyzed table row count before the CBO applies the secondary-index-vs-SeqScan cutoff.
+pub const STATS_SEQSCAN_MIN_ROWS: u64 = 64;
 
 /// Current on-disk format version for [`TableStats`].
 pub const STATS_VERSION: u32 = 1;
@@ -151,6 +161,503 @@ impl TableStats {
         Some(estimate_is_null_selectivity(col, negated))
     }
 
+    /// Estimate selectivity of `col [NOT] IN (values...)`.
+    pub fn estimate_in_selectivity(
+        &self,
+        col_name: &str,
+        values: &[Value],
+        negated: bool,
+    ) -> Option<f64> {
+        let col = self.column(col_name)?;
+        let nonnull = (1.0 - f64::from(col.null_frac)).clamp(0.0, 1.0);
+        if values.is_empty() {
+            return Some(if negated { nonnull } else { 0.0 });
+        }
+        let mut distinct: Vec<&Value> = Vec::with_capacity(values.len());
+        for v in values {
+            if v.is_null() {
+                if negated {
+                    // SQL: `x NOT IN (..., NULL)` is never true.
+                    return Some(0.0);
+                }
+                continue;
+            }
+            if !distinct.iter().any(|d| d.cmp(&v) == Ordering::Equal) {
+                distinct.push(v);
+            }
+        }
+        let mut sum = 0.0f64;
+        for v in distinct {
+            sum += estimate_eq_selectivity_with_rows(col, v, self.row_count);
+            if sum >= nonnull {
+                sum = nonnull;
+                break;
+            }
+        }
+        if negated {
+            Some((nonnull - sum).clamp(0.0, nonnull))
+        } else {
+            Some(sum.clamp(0.0, nonnull))
+        }
+    }
+
+    /// Estimated post-filter row count (at least `1.0` when `row_count > 0`).
+    pub fn estimate_rows(&self, selectivity: f64) -> f64 {
+        if self.row_count == 0 {
+            return 0.0;
+        }
+        ((self.row_count as f64) * selectivity.clamp(0.0, 1.0)).max(1.0)
+    }
+
+    /// Estimate selectivity of a `BoundExpr` range `(low, high)` on column `col_idx` of `schema`.
+    pub fn estimate_bound_selectivity(
+        &self,
+        schema: &TableSchema,
+        col_idx: usize,
+        low: &BoundExpr,
+        high: &BoundExpr,
+        env: &RowEnv<'_>,
+    ) -> Option<f64> {
+        let col_def = schema.columns.get(col_idx)?;
+        let col_name = &col_def.name;
+        if matches!(low, BoundExpr::Unbounded) && matches!(high, BoundExpr::NotNull) {
+            return self.estimate_is_null_selectivity(col_name, true);
+        }
+        if matches!(low, BoundExpr::Unbounded) && matches!(high, BoundExpr::Unbounded) {
+            return Some(1.0);
+        }
+        let lower = tighten_lower_bound(low, &col_def.data_type, env)?;
+        let upper = tighten_upper_bound(high, &col_def.data_type, env)?;
+        self.estimate_range_selectivity(col_name, lower.as_ref(), upper.as_ref())
+    }
+
+    /// Schema- and alias-aware selectivity estimator for a single-table predicate expression.
+    ///
+    /// Supports `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `NOT BETWEEN`, `IS [NOT] NULL`,
+    /// `[NOT] IN (...)`, `= ANY(ARRAY[...])`, `AND`, `OR`, and `NOT`.
+    /// Combines multiple range bounds on the same column across an `AND` tree and coerces
+    /// constants to the column's `DataType` before comparing with MCVs/histograms.
+    pub fn estimate_schema_expr_selectivity(
+        &self,
+        schema: &TableSchema,
+        alias: Option<&str>,
+        expr: &Expr,
+        env: &RowEnv<'_>,
+    ) -> Option<f64> {
+        if self.row_count == 0 {
+            return Some(0.0);
+        }
+        if matches!(
+            expr,
+            Expr::Binary {
+                op: BinaryOp::And,
+                ..
+            }
+        ) {
+            let mut conjuncts = Vec::new();
+            split_and_conjuncts(expr, &mut conjuncts);
+            return self.estimate_conjuncts_exact(schema, alias, &conjuncts, env);
+        }
+        self.estimate_single_atom(schema, alias, expr, env)
+    }
+
+    /// Estimate combined selectivity of a list of single-table conjuncts on `(schema, alias)`.
+    ///
+    /// Ignores conjuncts that cannot be estimated (e.g. join predicates, other tables' columns, or
+    /// complex functions), returning `1.0` if no conjunct is estimable.
+    pub fn estimate_conjuncts_selectivity(
+        &self,
+        schema: &TableSchema,
+        alias: Option<&str>,
+        conjuncts: &[&Expr],
+        env: &RowEnv<'_>,
+    ) -> f64 {
+        if self.row_count == 0 || conjuncts.is_empty() {
+            return if self.row_count == 0 { 0.0 } else { 1.0 };
+        }
+        let mut flattened = Vec::with_capacity(conjuncts.len());
+        for c in conjuncts {
+            split_and_conjuncts(c, &mut flattened);
+        }
+        self.combine_conjuncts(schema, alias, &flattened, env, false)
+            .unwrap_or(1.0)
+    }
+
+    /// Estimate combined selectivity for a set of key columns constrained by `conditions`
+    /// (used by `find_key_lookup` to evaluate `=`, `IS NULL`, `IN (...)`, `= ANY(...)`).
+    pub fn estimate_key_columns_selectivity(
+        &self,
+        schema: &TableSchema,
+        alias: Option<&str>,
+        columns: &[usize],
+        by_column: &std::collections::HashMap<usize, Vec<&Expr>>,
+        env: &RowEnv<'_>,
+    ) -> Option<f64> {
+        if self.row_count == 0 || columns.is_empty() {
+            return None;
+        }
+        let mut combined = 1.0f64;
+        let mut any = false;
+        let mut any_zero = false;
+        for &col_idx in columns {
+            let conds = by_column.get(&col_idx)?;
+            let mut best_col_sel: Option<f64> = None;
+            for &cond in conds {
+                if let Some(s) = self.estimate_single_atom(schema, alias, cond, env) {
+                    best_col_sel = Some(best_col_sel.map_or(s, |prev| prev.min(s)));
+                }
+            }
+            let sel = best_col_sel?;
+            any = true;
+            if sel <= 0.0 {
+                any_zero = true;
+            }
+            combined *= sel;
+        }
+        if !any {
+            return None;
+        }
+        Some(self.floor_combined(combined, any_zero))
+    }
+
+    /// Estimate selectivity for `col_idx = expr` without cloning `expr` or already-typed constants.
+    pub fn estimate_eq_expr_selectivity(
+        &self,
+        schema: &TableSchema,
+        col_idx: usize,
+        expr: &Expr,
+        env: &RowEnv<'_>,
+    ) -> Option<f64> {
+        let col_def = schema.columns.get(col_idx)?;
+        let col = self.column_at(col_idx, &col_def.name)?;
+        let direct = |v: &Value| {
+            !v.is_null()
+                && (matches!(
+                    (v, &col_def.data_type),
+                    (
+                        Value::Int64(_),
+                        DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Oid
+                    ) | (Value::Text(_), DataType::Text)
+                        | (Value::Bool(_), DataType::Bool)
+                        | (Value::Float64(_), DataType::Float4 | DataType::Float8)
+                ) || v.data_type() == col_def.data_type)
+        };
+        match expr {
+            Expr::Literal(v) if direct(v) => {
+                return Some(estimate_eq_selectivity_with_rows(col, v, self.row_count));
+            }
+            Expr::Param(idx) => {
+                let v = idx.checked_sub(1).and_then(|i| env.params.get(i))?;
+                if direct(v) {
+                    return Some(estimate_eq_selectivity_with_rows(col, v, self.row_count));
+                }
+            }
+            _ => {}
+        }
+        let val = eval_const_for_col(expr, &col_def.data_type, env)?;
+        Some(estimate_eq_selectivity_with_rows(col, &val, self.row_count))
+    }
+
+    /// O(1) column stats lookup using schema column order first, falling back to linear scan.
+    #[inline]
+    fn column_at(&self, col_idx: usize, name: &str) -> Option<&ColumnStats> {
+        if let Some(c) = self.columns.get(col_idx)
+            && c.column_name.eq_ignore_ascii_case(name)
+        {
+            return Some(c);
+        }
+        self.column(name)
+    }
+
+    /// Estimate selectivity for a single-column `KeyValue` (`col = expr` or `col IS NULL`).
+    pub fn estimate_key_value_selectivity(
+        &self,
+        schema: &TableSchema,
+        col_name: &str,
+        kv: &KeyValue,
+        env: &RowEnv<'_>,
+    ) -> Option<f64> {
+        match kv {
+            KeyValue::Null => self.estimate_is_null_selectivity(col_name, false),
+            KeyValue::Equal(expr) => {
+                let col_idx = schema.col_index(col_name)?;
+                let val = eval_const_for_col(expr, &schema.columns[col_idx].data_type, env)?;
+                self.estimate_eq_selectivity(col_name, &val)
+            }
+        }
+    }
+
+    fn floor_combined(&self, combined: f64, any_zero: bool) -> f64 {
+        if any_zero {
+            return 0.0;
+        }
+        let floor = (1.0 / (self.row_count.max(1) as f64)).min(1e-6);
+        combined.clamp(floor, 1.0)
+    }
+
+    fn estimate_conjuncts_exact(
+        &self,
+        schema: &TableSchema,
+        alias: Option<&str>,
+        conjuncts: &[&Expr],
+        env: &RowEnv<'_>,
+    ) -> Option<f64> {
+        self.combine_conjuncts(schema, alias, conjuncts, env, true)
+    }
+
+    fn combine_conjuncts(
+        &self,
+        schema: &TableSchema,
+        alias: Option<&str>,
+        conjuncts: &[&Expr],
+        env: &RowEnv<'_>,
+        require_all: bool,
+    ) -> Option<f64> {
+        // Group simple range bounds per column so `x >= 10 AND y = 5 AND x <= 20` combines into
+        // one range estimate on `x`.
+        let mut ranges: Vec<(usize, Bound<Value>, Bound<Value>)> = Vec::new();
+        let mut combined = 1.0f64;
+        let mut any = false;
+        let mut any_zero = false;
+
+        for &expr in conjuncts {
+            if let Some((col_idx, op, val)) = extract_schema_col_const_cmp(expr, schema, alias, env)
+                && matches!(
+                    op,
+                    BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte
+                )
+            {
+                let slot = if let Some(entry) = ranges.iter_mut().find(|(c, _, _)| *c == col_idx) {
+                    entry
+                } else {
+                    ranges.push((col_idx, Bound::Unbounded, Bound::Unbounded));
+                    ranges.last_mut().unwrap()
+                };
+                match op {
+                    BinaryOp::Gt => tighten_lower(&mut slot.1, Bound::Excluded(val)),
+                    BinaryOp::Gte => tighten_lower(&mut slot.1, Bound::Included(val)),
+                    BinaryOp::Lt => tighten_upper(&mut slot.2, Bound::Excluded(val)),
+                    BinaryOp::Lte => tighten_upper(&mut slot.2, Bound::Included(val)),
+                    _ => {}
+                }
+                continue;
+            }
+            match self.estimate_single_atom(schema, alias, expr, env) {
+                Some(sel) => {
+                    any = true;
+                    if sel <= 0.0 {
+                        any_zero = true;
+                    }
+                    combined *= sel;
+                }
+                None if require_all => return None,
+                None => {}
+            }
+        }
+
+        for (col_idx, lo, hi) in ranges {
+            let col_name = &schema.columns[col_idx].name;
+            match self.estimate_range_selectivity(col_name, lo.as_ref(), hi.as_ref()) {
+                Some(sel) => {
+                    any = true;
+                    if sel <= 0.0 {
+                        any_zero = true;
+                    }
+                    combined *= sel;
+                }
+                None if require_all => return None,
+                None => {}
+            }
+        }
+
+        if !any {
+            return if require_all { None } else { Some(1.0) };
+        }
+        Some(self.floor_combined(combined, any_zero))
+    }
+
+    fn estimate_single_atom(
+        &self,
+        schema: &TableSchema,
+        alias: Option<&str>,
+        expr: &Expr,
+        env: &RowEnv<'_>,
+    ) -> Option<f64> {
+        match expr {
+            Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } => {
+                let mut parts = Vec::new();
+                split_and_conjuncts(left, &mut parts);
+                split_and_conjuncts(right, &mut parts);
+                self.estimate_conjuncts_exact(schema, alias, &parts, env)
+            }
+            Expr::Binary {
+                left,
+                op: BinaryOp::Or,
+                right,
+            } => {
+                let a = self.estimate_schema_expr_selectivity(schema, alias, left, env)?;
+                let b = self.estimate_schema_expr_selectivity(schema, alias, right, env)?;
+                Some((a + b - a * b).clamp(0.0, 1.0))
+            }
+            Expr::Binary { left, op, right } => {
+                // Fast zero-clone path for `col = literal/$param` (dominant OLTP predicate).
+                if *op == BinaryOp::Eq {
+                    if let Some(col_name) = extract_col_for_scan(left, schema, alias)
+                        && let Some(col_idx) = schema.col_index(col_name)
+                        && is_const_or_param(right)
+                    {
+                        return self.estimate_eq_expr_selectivity(schema, col_idx, right, env);
+                    }
+                    if let Some(col_name) = extract_col_for_scan(right, schema, alias)
+                        && let Some(col_idx) = schema.col_index(col_name)
+                        && is_const_or_param(left)
+                    {
+                        return self.estimate_eq_expr_selectivity(schema, col_idx, left, env);
+                    }
+                }
+                let (col_idx, cmp_op, val) =
+                    extract_schema_col_const_cmp(expr, schema, alias, env)?;
+                let col_name = &schema.columns[col_idx].name;
+                match cmp_op {
+                    BinaryOp::Eq => self.estimate_eq_selectivity(col_name, &val),
+                    BinaryOp::Neq => {
+                        if val.is_null() {
+                            return Some(0.0);
+                        }
+                        let col = self.column(col_name)?;
+                        let nonnull = (1.0 - f64::from(col.null_frac)).clamp(0.0, 1.0);
+                        let eq = estimate_eq_selectivity_with_rows(col, &val, self.row_count);
+                        Some((nonnull - eq).clamp(0.0, nonnull))
+                    }
+                    BinaryOp::Lt => self.estimate_range_selectivity(
+                        col_name,
+                        Bound::Unbounded,
+                        Bound::Excluded(&val),
+                    ),
+                    BinaryOp::Lte => self.estimate_range_selectivity(
+                        col_name,
+                        Bound::Unbounded,
+                        Bound::Included(&val),
+                    ),
+                    BinaryOp::Gt => self.estimate_range_selectivity(
+                        col_name,
+                        Bound::Excluded(&val),
+                        Bound::Unbounded,
+                    ),
+                    BinaryOp::Gte => self.estimate_range_selectivity(
+                        col_name,
+                        Bound::Included(&val),
+                        Bound::Unbounded,
+                    ),
+                    _ => None,
+                }
+            }
+            Expr::IsNull {
+                expr: inner,
+                negated,
+            } => {
+                let col_name = extract_col_for_scan(inner, schema, alias)?;
+                self.estimate_is_null_selectivity(col_name, *negated)
+            }
+            Expr::Between {
+                expr: inner,
+                low,
+                high,
+                negated,
+            } => {
+                let col_name = extract_col_for_scan(inner, schema, alias)?;
+                let col_idx = schema.col_index(col_name)?;
+                let dt = &schema.columns[col_idx].data_type;
+                let lo = eval_const_for_col(low, dt, env)?;
+                let hi = eval_const_for_col(high, dt, env)?;
+                if *negated {
+                    match (lo.is_null(), hi.is_null()) {
+                        (true, true) => Some(0.0),
+                        (true, false) => self.estimate_range_selectivity(
+                            col_name,
+                            Bound::Excluded(&hi),
+                            Bound::Unbounded,
+                        ),
+                        (false, true) => self.estimate_range_selectivity(
+                            col_name,
+                            Bound::Unbounded,
+                            Bound::Excluded(&lo),
+                        ),
+                        (false, false) => {
+                            let sel = self.estimate_range_selectivity(
+                                col_name,
+                                Bound::Included(&lo),
+                                Bound::Included(&hi),
+                            )?;
+                            let col = self.column(col_name)?;
+                            let nonnull = (1.0 - f64::from(col.null_frac)).clamp(0.0, 1.0);
+                            Some((nonnull - sel).clamp(0.0, nonnull))
+                        }
+                    }
+                } else {
+                    self.estimate_range_selectivity(
+                        col_name,
+                        Bound::Included(&lo),
+                        Bound::Included(&hi),
+                    )
+                }
+            }
+            Expr::InList {
+                expr: inner,
+                list,
+                negated,
+            } => {
+                let col_name = extract_col_for_scan(inner, schema, alias)?;
+                let col_idx = schema.col_index(col_name)?;
+                let dt = &schema.columns[col_idx].data_type;
+                let mut vals = Vec::with_capacity(list.len());
+                for item in list {
+                    vals.push(eval_const_for_col(item, dt, env)?);
+                }
+                self.estimate_in_selectivity(col_name, &vals, *negated)
+            }
+            Expr::AnyAll {
+                expr: inner,
+                op: BinaryOp::Eq,
+                all: false,
+                right,
+            } => {
+                if !is_const_array_expr(right) {
+                    return None;
+                }
+                let col_name = extract_col_for_scan(inner, schema, alias)?;
+                let col_idx = schema.col_index(col_name)?;
+                let dt = &schema.columns[col_idx].data_type;
+                let rhs = eval_expr(right, env).ok()?;
+                let items = any_all_items(rhs, dt.clone()).ok()??;
+                let mut vals = Vec::with_capacity(items.len());
+                for item in items {
+                    vals.push(coerce_value_for_col(item, dt)?);
+                }
+                self.estimate_in_selectivity(col_name, &vals, false)
+            }
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr: inner,
+            } => {
+                if let Expr::IsNull {
+                    expr: target,
+                    negated,
+                } = inner.as_ref()
+                {
+                    let col_name = extract_col_for_scan(target, schema, alias)?;
+                    return self.estimate_is_null_selectivity(col_name, !*negated);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// Estimate selectivity of a simple single-table predicate expression (`=`, `<>`, `<`, `<=`,
     /// `>`, `>=`, `BETWEEN`, `IS [NOT] NULL`, `AND`, `OR`).
     ///
@@ -272,6 +779,18 @@ impl TableStats {
                         Bound::Included(&hi),
                     )
                 }
+            }
+            Expr::InList {
+                expr: inner,
+                list,
+                negated,
+            } => {
+                let col_name = extract_column_name(inner)?;
+                let mut vals = Vec::with_capacity(list.len());
+                for item in list {
+                    vals.push(extract_const_value(item, params)?);
+                }
+                self.estimate_in_selectivity(col_name, &vals, *negated)
             }
             Expr::Unary {
                 op: UnaryOp::Not,
@@ -769,7 +1288,7 @@ pub fn estimate_eq_selectivity_with_rows(col: &ColumnStats, value: &Value, row_c
         return 0.0;
     }
     for (mcv, &freq) in col.most_common_vals.iter().zip(&col.most_common_freqs) {
-        if mcv.cmp(value) == Ordering::Equal {
+        if mcv.cmp_sql(value) == Some(Ordering::Equal) {
             return f64::from(freq).clamp(0.0, 1.0);
         }
     }
@@ -1063,6 +1582,169 @@ fn extract_col_const_cmp<'a>(
         return Some((col, flip_cmp(op)?, val));
     }
     None
+}
+
+fn is_const_array_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::ArrayLiteral(items) => items.iter().all(is_const_or_param),
+        Expr::Cast {
+            expr,
+            is_domain: false,
+            ..
+        } => is_const_array_expr(expr),
+        _ => is_const_or_param(expr),
+    }
+}
+
+fn coerce_value_for_col(val: Value, dt: &DataType) -> Option<Value> {
+    if val.is_null() {
+        return Some(Value::Null);
+    }
+    if &val.data_type() == dt {
+        return Some(val);
+    }
+    let casted = val.cast_to(dt).ok()?;
+    // Reject lossy fractional-to-integer coercions (e.g. `1.4` -> `Int64(1)`) so `x = 1.4`
+    // doesn't spuriously match integer MCV `1`.
+    if matches!(
+        dt,
+        DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Oid
+    ) && matches!(val, Value::Float64(_) | Value::Numeric(_))
+        && casted.cmp_sql(&val) != Some(Ordering::Equal)
+    {
+        return None;
+    }
+    Some(casted)
+}
+
+fn eval_const_for_col(expr: &Expr, dt: &DataType, env: &RowEnv<'_>) -> Option<Value> {
+    match expr {
+        Expr::Literal(v) => return coerce_value_for_col(v.clone(), dt),
+        Expr::Param(idx) => {
+            let v = idx.checked_sub(1).and_then(|i| env.params.get(i))?;
+            return coerce_value_for_col(v.clone(), dt);
+        }
+        _ => {}
+    }
+    if !is_const_or_param(expr) {
+        return None;
+    }
+    let val = eval_expr(expr, env).ok()?;
+    coerce_value_for_col(val, dt)
+}
+
+fn extract_schema_col_const_cmp(
+    expr: &Expr,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    env: &RowEnv<'_>,
+) -> Option<(usize, BinaryOp, Value)> {
+    let Expr::Binary { left, op, right } = expr else {
+        return None;
+    };
+    if !matches!(
+        op,
+        BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte
+    ) {
+        return None;
+    }
+    if let Some(col_name) = extract_col_for_scan(left, schema, alias)
+        && let Some(col_idx) = schema.col_index(col_name)
+        && let Some(val) = eval_const_for_col(right, &schema.columns[col_idx].data_type, env)
+    {
+        return Some((col_idx, *op, val));
+    }
+    if let Some(col_name) = extract_col_for_scan(right, schema, alias)
+        && let Some(col_idx) = schema.col_index(col_name)
+        && let Some(val) = eval_const_for_col(left, &schema.columns[col_idx].data_type, env)
+    {
+        return Some((col_idx, flip_cmp(*op)?, val));
+    }
+    None
+}
+
+fn bound_is_null(bound: &Bound<Value>) -> bool {
+    matches!(bound, Bound::Included(v) | Bound::Excluded(v) if v.is_null())
+}
+
+fn tighten_lower(current: &mut Bound<Value>, next: Bound<Value>) {
+    if bound_is_null(current) {
+        return;
+    }
+    if bound_is_null(&next) {
+        *current = next;
+        return;
+    }
+    match (&*current, &next) {
+        (Bound::Unbounded, _) => *current = next,
+        (Bound::Included(a), Bound::Included(b)) if b.cmp(a) == Ordering::Greater => {
+            *current = next;
+        }
+        (Bound::Included(a), Bound::Excluded(b)) if b.cmp(a) != Ordering::Less => {
+            *current = next;
+        }
+        (Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b))
+            if b.cmp(a) == Ordering::Greater =>
+        {
+            *current = next;
+        }
+        _ => {}
+    }
+}
+
+fn tighten_upper(current: &mut Bound<Value>, next: Bound<Value>) {
+    if bound_is_null(current) {
+        return;
+    }
+    if bound_is_null(&next) {
+        *current = next;
+        return;
+    }
+    match (&*current, &next) {
+        (Bound::Unbounded, _) => *current = next,
+        (Bound::Included(a), Bound::Included(b)) if b.cmp(a) == Ordering::Less => {
+            *current = next;
+        }
+        (Bound::Included(a), Bound::Excluded(b)) if b.cmp(a) != Ordering::Greater => {
+            *current = next;
+        }
+        (Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b))
+            if b.cmp(a) == Ordering::Less =>
+        {
+            *current = next;
+        }
+        _ => {}
+    }
+}
+
+fn tighten_lower_bound(bound: &BoundExpr, dt: &DataType, env: &RowEnv<'_>) -> Option<Bound<Value>> {
+    match bound {
+        BoundExpr::Unbounded | BoundExpr::NotNull => Some(Bound::Unbounded),
+        BoundExpr::Inclusive(e) => Some(Bound::Included(eval_const_for_col(e, dt, env)?)),
+        BoundExpr::Exclusive(e) => Some(Bound::Excluded(eval_const_for_col(e, dt, env)?)),
+        BoundExpr::All(parts) => {
+            let mut cur = Bound::Unbounded;
+            for p in parts {
+                tighten_lower(&mut cur, tighten_lower_bound(p, dt, env)?);
+            }
+            Some(cur)
+        }
+    }
+}
+
+fn tighten_upper_bound(bound: &BoundExpr, dt: &DataType, env: &RowEnv<'_>) -> Option<Bound<Value>> {
+    match bound {
+        BoundExpr::Unbounded | BoundExpr::NotNull => Some(Bound::Unbounded),
+        BoundExpr::Inclusive(e) => Some(Bound::Included(eval_const_for_col(e, dt, env)?)),
+        BoundExpr::Exclusive(e) => Some(Bound::Excluded(eval_const_for_col(e, dt, env)?)),
+        BoundExpr::All(parts) => {
+            let mut cur = Bound::Unbounded;
+            for p in parts {
+                tighten_upper(&mut cur, tighten_upper_bound(p, dt, env)?);
+            }
+            Some(cur)
+        }
+    }
 }
 
 fn combine_column_range<'a>(

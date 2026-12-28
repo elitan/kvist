@@ -600,8 +600,7 @@ impl Session {
         if rows == 0 || before.is_empty() {
             return Ok(None);
         }
-        let Some(stats) = self.with_scan_view(|v| crate::stats::load_table_stats(v, table.id))?
-        else {
+        let Some(stats) = self.load_table_stats_cached(table.id)? else {
             return Ok(None);
         };
         if stats.row_count == 0 {
@@ -609,7 +608,7 @@ impl Session {
         }
         let mut sel = 1.0f64;
         for check in before {
-            let Some(part) = estimate_check_selectivity(&stats, check, env.params) else {
+            let Some(part) = estimate_check_selectivity(&stats, table, check, env) else {
                 return Ok(None);
             };
             sel *= part;
@@ -688,19 +687,20 @@ impl Session {
 
 fn estimate_check_selectivity(
     stats: &crate::stats::TableStats,
+    table: &TableSchema,
     check: &Check<'_>,
-    params: &[Value],
+    env: &RowEnv<'_>,
 ) -> Option<f64> {
     match check {
-        Check::Row((_, expr)) => stats.estimate_expr_selectivity(expr, params),
+        Check::Row((_, expr)) => stats.estimate_schema_expr_selectivity(table, None, expr, env),
         Check::And(a, b) => {
-            let sa = estimate_check_selectivity(stats, a, params)?;
-            let sb = estimate_check_selectivity(stats, b, params)?;
+            let sa = estimate_check_selectivity(stats, table, a, env)?;
+            let sb = estimate_check_selectivity(stats, table, b, env)?;
             Some((sa * sb).clamp(0.0, 1.0))
         }
         Check::Or(a, b) => {
-            let sa = estimate_check_selectivity(stats, a, params)?;
-            let sb = estimate_check_selectivity(stats, b, params)?;
+            let sa = estimate_check_selectivity(stats, table, a, env)?;
+            let sb = estimate_check_selectivity(stats, table, b, env)?;
             Some((sa + sb - sa * sb).clamp(0.0, 1.0))
         }
         Check::Set(_) => None,

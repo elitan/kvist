@@ -221,15 +221,42 @@ impl Session {
     }
 
     /// `query` with the joins that it runs with, for `EXPLAIN`.
-    pub(super) fn explained_joins<'q>(&self, query: &'q Query) -> Cow<'q, Query> {
+    pub(super) fn explained_joins<'q>(&self, query: &'q Query, params: &[Value]) -> Cow<'q, Query> {
         let reduced = match &query.body {
             SetExpr::Select(sel) => {
                 // Nothing is known about `WITH` queries, which did not run.
                 let none = CteMap::new();
                 let reduced = (query.with.is_empty()).then(|| self.reduce_outer_joins(sel, &none));
-                reduced.flatten().map(SetExpr::Select)
+                let after_outer = reduced.flatten();
+                let current = after_outer.as_deref().unwrap_or(sel);
+                // In execution, `first_rows_of_join` (`ORDER BY ... LIMIT`) runs before
+                // `exec_select` / `reorder_inner_joins`, so skip reordering in `EXPLAIN` when an
+                // ordered-join plan will drive from the written first table.
+                let number = |e: &Expr| match e {
+                    Expr::Literal(crate::types::Value::Int64(n)) => usize::try_from(*n).ok(),
+                    _ => None,
+                };
+                let wanted = query.limit.as_ref().and_then(number).and_then(|n| {
+                    Some(n.saturating_add(query.offset.as_ref().map_or(Some(0), number)?))
+                });
+                let uses_ordered_join = !query.order_by.is_empty()
+                    && wanted.is_some()
+                    && self
+                        .explain_ordered_join(current, params, &query.order_by, wanted)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                let reordered = if query.with.is_empty() && !uses_ordered_join {
+                    self.reorder_inner_joins(current, params, &none)
+                        .ok()
+                        .flatten()
+                        .map(|r| Box::new(r.sel))
+                } else {
+                    None
+                };
+                reordered.or(after_outer).map(SetExpr::Select)
             }
-            SetExpr::Query(q) => match self.explained_joins(q) {
+            SetExpr::Query(q) => match self.explained_joins(q, params) {
                 Cow::Owned(q) => Some(SetExpr::Query(Box::new(q))),
                 Cow::Borrowed(_) => None,
             },

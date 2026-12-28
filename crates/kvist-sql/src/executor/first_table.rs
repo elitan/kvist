@@ -239,12 +239,14 @@ impl Session {
         let condition = condition.map(|c| self.condition_for_indexes((table, qual), c, params));
         let condition = condition.as_deref();
         self.with_view(|view| {
+            let stats_lookup = self.stats_lookup();
             let planning = Planning {
                 view,
                 env: &RowEnv::empty(params, &self.branch),
                 interrupt: &self.interrupt,
                 max_lookup_cost,
                 known_rows,
+                stats: Some(&stats_lookup),
             };
             let plan = plan_table_scan(&planning, table, Some(qual), condition, &[], None)?;
             let finds_few_rows = match &plan {
@@ -271,12 +273,14 @@ impl Session {
             return Ok(lookup.cost);
         }
         self.with_view(|view| {
+            let stats_lookup = self.stats_lookup();
             let planning = Planning {
                 view,
                 env: &RowEnv::empty(params, &self.branch),
                 interrupt: &self.interrupt,
                 max_lookup_cost: u64::MAX,
                 known_rows: &[],
+                stats: Some(&stats_lookup),
             };
             estimate_cost(&planning, table, plan, false)
         })

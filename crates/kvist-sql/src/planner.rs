@@ -14,6 +14,7 @@
 //! - `SeqScan` (CoW B+Tree scan with optional early-stop `LIMIT` pushdown)
 
 use std::cell::Cell;
+use std::sync::Arc;
 
 use crate::ast::{
     BinaryOp, ColumnDef, Expr, IndexMethod, OrderByExpr, Query, SelectStmt, SetExpr, TableFactor,
@@ -25,13 +26,17 @@ use crate::error::SqlResult;
 use crate::eval::{RowEnv, eval_expr};
 use crate::executor::{
     AnyOf, OrderedScan, and, contains_volatile, explain_hints, find_any_of, for_each_child,
-    is_never_true, key_bound, on_one_table, plan_ordered_scan,
+    is_never_true, key_bound, on_one_table, only_needs_row, plan_ordered_scan,
 };
 use crate::interrupt::Interrupt;
-use crate::key_lookup::{KeyLookup, KnownRows, find_key_lookup, has_one_key_per_value, is_rounded};
+use crate::key_lookup::{
+    KeyLookup, KnownRows, SCANNED_ROWS_PER_LOOKUP, find_key_lookup, has_one_key_per_value,
+    is_rounded,
+};
 use crate::multimodal::VectorMetric;
 use crate::partial_index::{has_entries_for_all, lists_all};
 use crate::range_scan::cheapest_scan;
+use crate::stats::{SEQSCAN_SELECTIVITY_CUTOFF, STATS_SEQSCAN_MIN_ROWS, TableStats};
 use crate::stored_times::{has_times, is_time, passes_times, pin_times, uses_session_zone};
 use crate::time_zone;
 use crate::trgm;
@@ -268,6 +273,9 @@ impl ScanPlan {
     }
 }
 
+/// Optional O(1) lookup for cached `\x01cat/stat/<table_id>` statistics.
+pub type StatsLookup<'a> = &'a dyn Fn(u32) -> SqlResult<Option<Arc<TableStats>>>;
+
 /// What choosing a plan needs to know besides the statement.
 pub struct Planning<'a> {
     /// Only for estimates.
@@ -278,6 +286,19 @@ pub struct Planning<'a> {
     pub max_lookup_cost: u64,
     /// The rows that are wanted match one of each of these, besides the condition.
     pub(crate) known_rows: &'a [KnownRows],
+    /// Optional O(1) session-cached `\x01cat/stat/<table_id>` lookup (`None` for historical
+    /// `AS OF` snapshots or standalone unit tests).
+    pub stats: Option<StatsLookup<'a>>,
+}
+
+impl Planning<'_> {
+    /// O(1) session-cached lookup of persisted `\x01cat/stat/<table_id>` statistics.
+    pub(crate) fn table_stats(&self, table_id: u32) -> SqlResult<Option<Arc<TableStats>>> {
+        match self.stats {
+            Some(lookup) => lookup(table_id),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Choose the optimal scan operator for a single table given `WHERE`, `ORDER BY`, and `LIMIT`.
@@ -327,14 +348,15 @@ pub(crate) fn plan_one_way(
             table: schema.name.clone(),
         });
     }
-    let mut plan = plan_by_rules(
+    let mut plan = plan_by_rules_inner(
+        Some(planning),
         planning.env,
         schema,
         alias,
         where_clause,
         order_by,
         limit_hint,
-    );
+    )?;
     if let Some(filter) = where_clause {
         let walk = plan_ordered_scan(
             Some(planning),
@@ -419,6 +441,7 @@ pub(crate) fn has_sorted_column_keys(col: &ColumnDef) -> bool {
 }
 
 /// The first operator that fits, without looking at the data. [`cheapest_scan`] does that.
+#[cfg(test)]
 fn plan_by_rules(
     env: &RowEnv<'_>,
     schema: &TableSchema,
@@ -427,6 +450,21 @@ fn plan_by_rules(
     order_by: &[OrderByExpr],
     limit_hint: Option<usize>,
 ) -> ScanPlan {
+    plan_by_rules_inner(None, env, schema, alias, where_clause, order_by, limit_hint)
+        .expect("rule-only planning is infallible")
+}
+
+/// Choose a single-table scan plan, consulting cached `\x01cat/stat/` statistics when available
+/// (and falling back 100% to existing rule-based behavior when unanalyzed).
+fn plan_by_rules_inner(
+    planning: Option<&Planning<'_>>,
+    env: &RowEnv<'_>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    where_clause: Option<&Expr>,
+    order_by: &[OrderByExpr],
+    limit_hint: Option<usize>,
+) -> SqlResult<ScanPlan> {
     let mut found = Predicates::default();
     if let Some(w) = where_clause {
         found.add(w, schema, alias);
@@ -436,7 +474,8 @@ fn plan_by_rules(
         eq: mut eq_preds,
         range: mut range_preds,
         gin: gin_preds,
-        ..
+        null: null_preds,
+        not_null: not_null_preds,
     } = found;
     // All values that round to the same float are equal to it. They are next to each other.
     eq_preds.retain(|&(column, constant)| {
@@ -451,17 +490,17 @@ fn plan_by_rules(
         is_one
     });
 
-    // 1. Primary Key single-column equality lookup (O(log N) fastest path!)
+    // 1. Primary Key single-column equality lookup (O(log N) fastest path — zero stats overhead!)
     if schema.has_pk_row_key() && schema.primary_key.len() == 1 {
         let pk_col = &schema.columns[schema.primary_key[0]].name;
         if let Some((_, val_expr)) = eq_preds
             .iter()
             .find(|(c, _)| c.eq_ignore_ascii_case(pk_col))
         {
-            return ScanPlan::PkLookup {
+            return Ok(ScanPlan::PkLookup {
                 table: schema.name.clone(),
                 pk_expr: (*val_expr).clone(),
-            };
+            });
         }
     }
 
@@ -484,14 +523,14 @@ fn plan_by_rules(
                 && i.columns == vec![col_idx]
         })
     {
-        return ScanPlan::HnswVectorScan {
+        return Ok(ScanPlan::HnswVectorScan {
             table: schema.name.clone(),
             index_name: idx.name.clone(),
             index_id: idx.id,
             query_expr: (**query).clone(),
             metric,
             k: k.max(1),
-        };
+        });
     }
 
     // 3. Check BM25 FTS fast path: `ORDER BY bm25_score(col, 'query') DESC LIMIT k`
@@ -507,31 +546,76 @@ fn plan_by_rules(
             i.method == IndexMethod::Bm25 && i.where_clause.is_none() && i.columns == vec![col_idx]
         })
     {
-        return ScanPlan::Bm25FtsScan {
+        return Ok(ScanPlan::Bm25FtsScan {
             table: schema.name.clone(),
             index_name: idx.name.clone(),
             index_id: idx.id,
             query_expr: args[1].clone(),
             k: k.max(1),
-        };
+        });
     }
 
-    // 4. Secondary B-Tree equality lookup on the leading column (skip expression indexes)
     let lists_all = |idx: &&IndexSchema| lists_all(idx, schema, alias, where_clause, env);
-    for idx in schema.indexes.iter().filter(lists_all) {
-        if let Some(&first_col) = idx.columns.first() {
-            let idx_col = &schema.columns[first_col].name;
-            if let Some((_, val_expr)) = eq_preds
-                .iter()
-                .find(|(c, _)| c.eq_ignore_ascii_case(idx_col))
-            {
-                return ScanPlan::IndexScan {
+
+    // 3b. Selectivity-aware B-Tree index selection when `TableStats` is cached for this table.
+    // Out-of-line so Step 1 (`PkLookup`) keeps a minimal stack frame and hot I-cache footprint.
+    let mut suppressed_skewed_btree = false;
+    let mut deferred_range_pick: Option<DeferredRange> = None;
+    if let (Some(planning), Some(filter)) = (planning, where_clause)
+        && (!eq_preds.is_empty() || !range_preds.is_empty() || !not_null_preds.is_empty())
+    {
+        match plan_btree_with_stats(
+            planning,
+            schema,
+            alias,
+            filter,
+            &eq_preds,
+            &range_preds,
+            &null_preds,
+            &not_null_preds,
+            order_by,
+            limit_hint,
+        )? {
+            StatsBtreeChoice::PickEq(idx_pos, val_expr) => {
+                let idx = &schema.indexes[idx_pos];
+                return Ok(ScanPlan::IndexScan {
                     table: schema.name.clone(),
                     index_name: idx.name.clone(),
                     index_id: idx.id,
-                    key_expr: (*val_expr).clone(),
+                    key_expr: val_expr.clone(),
                     next_keys: Vec::new(),
-                };
+                });
+            }
+            StatsBtreeChoice::PickPkRange => {
+                deferred_range_pick = Some(DeferredRange::Pk);
+                suppressed_skewed_btree = true;
+            }
+            StatsBtreeChoice::PickSecRange(idx_pos) => {
+                deferred_range_pick = Some(DeferredRange::Sec(idx_pos));
+                suppressed_skewed_btree = true;
+            }
+            StatsBtreeChoice::PreferSeqScan => suppressed_skewed_btree = true,
+            StatsBtreeChoice::Fallback => {}
+        }
+    }
+
+    // 4. Secondary B-Tree equality lookup on the leading column (skip expression indexes)
+    if !suppressed_skewed_btree {
+        for idx in schema.indexes.iter().filter(lists_all) {
+            if let Some(&first_col) = idx.columns.first() {
+                let idx_col = &schema.columns[first_col].name;
+                if let Some((_, val_expr)) = eq_preds
+                    .iter()
+                    .find(|(c, _)| c.eq_ignore_ascii_case(idx_col))
+                {
+                    return Ok(ScanPlan::IndexScan {
+                        table: schema.name.clone(),
+                        index_name: idx.name.clone(),
+                        index_id: idx.id,
+                        key_expr: (*val_expr).clone(),
+                        next_keys: Vec::new(),
+                    });
+                }
             }
         }
     }
@@ -543,7 +627,7 @@ fn plan_by_rules(
             .filter(|(idx, _)| idx.finds_one_row() || idx.where_clause.is_none())
             .min_by_key(|(idx, _)| !idx.finds_one_row());
         if let Some((_, plan)) = found {
-            return plan;
+            return Ok(plan);
         }
     }
 
@@ -559,12 +643,12 @@ fn plan_by_rules(
                 .iter()
                 .find(|(c, _)| c.eq_ignore_ascii_case(idx_col))
             {
-                return ScanPlan::GinJsonbScan {
+                return Ok(ScanPlan::GinJsonbScan {
                     table: schema.name.clone(),
                     index_name: idx.name.clone(),
                     index_id: idx.id,
                     needle_expr: (*needle_expr).clone(),
-                };
+                });
             }
         }
     }
@@ -576,38 +660,67 @@ fn plan_by_rules(
                 && idx.where_clause.is_none()
                 && let Some(query_expr) = find_text_query(w, idx, schema, alias)
             {
-                return ScanPlan::GinTextScan {
+                return Ok(ScanPlan::GinTextScan {
                     table: schema.name.clone(),
                     index_name: idx.name.clone(),
                     index_id: idx.id,
                     query_expr: query_expr.clone(),
-                };
+                });
             }
         }
     }
 
-    // 6. Primary Key B-Tree Range Scan (`pk > a`, `pk BETWEEN a AND b`, etc.)
-    if let Some(plan) = primary_key_range(schema, &range_preds) {
-        return plan;
+    // 6. Primary Key / Secondary B-Tree Range Scan (deferred CBO range pick or rule fallback)
+    if let Some(pick) = deferred_range_pick {
+        match pick {
+            DeferredRange::Pk => {
+                if let Some(plan) = primary_key_range(schema, &range_preds) {
+                    return Ok(plan);
+                }
+            }
+            DeferredRange::Sec(idx_pos) => {
+                let idx = &schema.indexes[idx_pos];
+                let cidx = idx.columns[0];
+                let idx_col = &schema.columns[cidx].name;
+                if let Some((low, high)) =
+                    build_range_bounds(idx_col, &range_preds, &not_null_preds)
+                {
+                    return Ok(ScanPlan::IndexRangeScan {
+                        table: schema.name.clone(),
+                        index: Some((idx.name.clone(), idx.id, cidx)),
+                        eq: Vec::new(),
+                        low,
+                        high,
+                        in_table_order: false,
+                        limit_pushdown: None,
+                    });
+                }
+            }
+        }
+    }
+    if !suppressed_skewed_btree && let Some(plan) = primary_key_range(schema, &range_preds) {
+        return Ok(plan);
     }
 
     // 7. Secondary B-Tree Range Scan (skip expression indexes)
-    for idx in schema.indexes.iter().filter(lists_all) {
-        if idx.columns.len() == 1
-            && let Some(&cidx) = idx.columns.first()
-            && has_sorted_column_keys(&schema.columns[cidx])
-        {
-            let idx_col = &schema.columns[cidx].name;
-            if let Some((low, high)) = build_range_bounds(idx_col, &range_preds, &[]) {
-                return ScanPlan::IndexRangeScan {
-                    table: schema.name.clone(),
-                    index: Some((idx.name.clone(), idx.id, cidx)),
-                    eq: Vec::new(),
-                    low,
-                    high,
-                    in_table_order: false,
-                    limit_pushdown: None,
-                };
+    if !suppressed_skewed_btree {
+        for idx in schema.indexes.iter().filter(lists_all) {
+            if idx.columns.len() == 1
+                && let Some(&cidx) = idx.columns.first()
+                && has_sorted_column_keys(&schema.columns[cidx])
+            {
+                let idx_col = &schema.columns[cidx].name;
+                if let Some((low, high)) = build_range_bounds(idx_col, &range_preds, &[]) {
+                    return Ok(ScanPlan::IndexRangeScan {
+                        table: schema.name.clone(),
+                        index: Some((idx.name.clone(), idx.id, cidx)),
+                        eq: Vec::new(),
+                        low,
+                        high,
+                        in_table_order: false,
+                        limit_pushdown: None,
+                    });
+                }
             }
         }
     }
@@ -617,14 +730,14 @@ fn plan_by_rules(
         for idx in schema.indexes.iter().filter(|i| i.where_clause.is_none()) {
             for &position in &idx.trigram_keys {
                 if let Some((op, query)) = find_trigram_query(w, idx, position, schema, alias) {
-                    return ScanPlan::GinTrigramScan {
+                    return Ok(ScanPlan::GinTrigramScan {
                         table: schema.name.clone(),
                         index_name: idx.name.clone(),
                         index_id: idx.id,
                         position,
                         op,
                         query_expr: query.clone(),
-                    };
+                    });
                 }
             }
         }
@@ -636,9 +749,375 @@ fn plan_by_rules(
     } else {
         None
     };
-    ScanPlan::SeqScan {
+    Ok(ScanPlan::SeqScan {
         table: schema.name.clone(),
         limit_pushdown,
+    })
+}
+
+enum DeferredRange {
+    Pk,
+    Sec(usize),
+}
+
+enum StatsBtreeChoice<'a> {
+    PickEq(usize, &'a Expr),
+    PickPkRange,
+    PickSecRange(usize),
+    PreferSeqScan,
+    Fallback,
+}
+
+#[derive(Clone, Copy)]
+enum CandidateKind<'a> {
+    PkRange,
+    SecEq(usize, &'a Expr),
+    SecRange(usize),
+}
+
+struct StatsCandidate<'a> {
+    kind: CandidateKind<'a>,
+    sel: f64,
+    cost: f64,
+    is_pk: bool,
+    is_partial: bool,
+    is_unique_full: bool,
+    matched_cols: usize,
+    ordinal: usize,
+}
+
+impl<'a> StatsCandidate<'a> {
+    fn is_better_than(&self, other: &Self) -> bool {
+        self.cost
+            .total_cmp(&other.cost)
+            .then_with(|| other.is_pk.cmp(&self.is_pk))
+            .then_with(|| other.matched_cols.cmp(&self.matched_cols))
+            .then_with(|| other.is_unique_full.cmp(&self.is_unique_full))
+            .then_with(|| self.ordinal.cmp(&other.ordinal))
+            .is_lt()
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn plan_btree_with_stats<'a>(
+    planning: &Planning<'_>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    filter: &Expr,
+    eq_preds: &[(&str, &'a Expr)],
+    range_preds: &[(&str, BinaryOp, &'a Expr)],
+    null_preds: &[&str],
+    not_null_preds: &[&str],
+    order_by: &[OrderByExpr],
+    limit_hint: Option<usize>,
+) -> SqlResult<StatsBtreeChoice<'a>> {
+    // Skip stats lookup on LIMIT queries when at most one B-Tree index/PK-range can match
+    // (the SeqScan cutoff never fires with LIMIT, so there is no choice to arbitrate).
+    let needs_stats_choice = if limit_hint.is_some() {
+        let mut possible = usize::from(
+            schema.has_pk_row_key()
+                && schema.primary_key.len() == 1
+                && !range_preds.is_empty()
+                && range_preds.iter().any(|(c, _, _)| {
+                    c.eq_ignore_ascii_case(&schema.columns[schema.primary_key[0]].name)
+                }),
+        );
+        for idx in &schema.indexes {
+            if idx.is_expression_index() || idx.columns.is_empty() {
+                continue;
+            }
+            let first = &schema.columns[idx.columns[0]].name;
+            if eq_preds.iter().any(|(c, _)| c.eq_ignore_ascii_case(first))
+                || range_preds
+                    .iter()
+                    .any(|(c, _, _)| c.eq_ignore_ascii_case(first))
+                || not_null_preds.iter().any(|c| c.eq_ignore_ascii_case(first))
+            {
+                possible += 1;
+                if possible >= 2 {
+                    break;
+                }
+            }
+        }
+        possible >= 2
+    } else {
+        !schema.indexes.is_empty() || schema.has_pk_row_key()
+    };
+    if !needs_stats_choice {
+        return Ok(StatsBtreeChoice::Fallback);
+    }
+    let Some(stats) = planning.table_stats(schema.id)? else {
+        return Ok(StatsBtreeChoice::Fallback);
+    };
+    if stats.row_count == 0 {
+        return Ok(StatsBtreeChoice::Fallback);
+    }
+    Ok(choose_btree_plan_with_stats(
+        planning,
+        &stats,
+        schema,
+        alias,
+        filter,
+        eq_preds,
+        range_preds,
+        null_preds,
+        not_null_preds,
+        order_by,
+        limit_hint,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_btree_plan_with_stats<'a>(
+    planning: &Planning<'_>,
+    stats: &TableStats,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    filter: &Expr,
+    eq_preds: &[(&str, &'a Expr)],
+    range_preds: &[(&str, BinaryOp, &'a Expr)],
+    null_preds: &[&str],
+    not_null_preds: &[&str],
+    order_by: &[OrderByExpr],
+    limit_hint: Option<usize>,
+) -> StatsBtreeChoice<'a> {
+    let env = planning.env;
+    let rows = stats.row_count as f64;
+    let mut best: Option<StatsCandidate<'a>> = None;
+    let mut missing_stats = false;
+    let mut ordinal = 0usize;
+    let mut consider = |cand: StatsCandidate<'a>| {
+        if best.as_ref().is_none_or(|cur| cand.is_better_than(cur)) {
+            best = Some(cand);
+        }
+    };
+
+    // Candidate A: Primary Key B-Tree Range Scan (sequential row scan, 4x cheaper per row!).
+    if !range_preds.is_empty()
+        && let &[pk_idx] = schema.primary_key.as_slice()
+        && schema.has_pk_row_key()
+        && has_sorted_column_keys(&schema.columns[pk_idx])
+        && let Some((low, high)) =
+            build_range_bounds(&schema.columns[pk_idx].name, range_preds, &[])
+    {
+        if let Some(sel) = stats.estimate_bound_selectivity(schema, pk_idx, &low, &high, env) {
+            consider(StatsCandidate {
+                kind: CandidateKind::PkRange,
+                sel,
+                cost: sel * rows / (SCANNED_ROWS_PER_LOOKUP as f64),
+                is_pk: true,
+                is_partial: false,
+                is_unique_full: false,
+                matched_cols: 1,
+                ordinal,
+            });
+            ordinal += 1;
+        } else {
+            missing_stats = true;
+        }
+    }
+
+    // Candidate B: Eligible non-expression secondary B-Tree indexes (equality or range).
+    for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+        if idx.is_expression_index()
+            || idx.columns.is_empty()
+            || !lists_all(idx, schema, alias, Some(filter), env)
+        {
+            continue;
+        }
+        let first_col = idx.columns[0];
+        let first_name = &schema.columns[first_col].name;
+
+        // 1. Equality on leading column.
+        if let Some((_, val_expr)) = eq_preds
+            .iter()
+            .find(|(c, _)| c.eq_ignore_ascii_case(first_name))
+        {
+            if idx.finds_one_row() {
+                return StatsBtreeChoice::PickEq(idx_pos, val_expr);
+            }
+            // Score all matched leading equality/null columns (plus range on next column).
+            let mut sel = 1.0f64;
+            let mut matched = 0usize;
+            let mut any_zero = false;
+            let mut all_eq_nonnull = true;
+            let mut ok = true;
+            for &cidx in &idx.columns {
+                let cname = &schema.columns[cidx].name;
+                if let Some((_, expr)) =
+                    eq_preds.iter().find(|(c, _)| c.eq_ignore_ascii_case(cname))
+                {
+                    let Some(s) = stats.estimate_eq_expr_selectivity(schema, cidx, expr, env)
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    if s <= 0.0 {
+                        any_zero = true;
+                    }
+                    sel *= s;
+                    matched += 1;
+                } else if null_preds.iter().any(|c| c.eq_ignore_ascii_case(cname)) {
+                    let Some(s) = stats.estimate_is_null_selectivity(cname, false) else {
+                        ok = false;
+                        break;
+                    };
+                    if s <= 0.0 {
+                        any_zero = true;
+                    }
+                    sel *= s;
+                    matched += 1;
+                    all_eq_nonnull = false;
+                } else {
+                    if (!range_preds.is_empty() || !not_null_preds.is_empty())
+                        && has_sorted_column_keys(&schema.columns[cidx])
+                        && let Some((lo, hi)) =
+                            build_range_bounds(cname, range_preds, not_null_preds)
+                        && let Some(s) =
+                            stats.estimate_bound_selectivity(schema, cidx, &lo, &hi, env)
+                    {
+                        if s <= 0.0 {
+                            any_zero = true;
+                        }
+                        sel *= s;
+                        matched += 1;
+                        all_eq_nonnull = false;
+                    }
+                    break;
+                }
+            }
+            if !ok {
+                missing_stats = true;
+                continue;
+            }
+            let is_unique_full = idx.unique
+                && all_eq_nonnull
+                && matched >= idx.columns.len()
+                && idx.where_clause.is_none();
+            let sel = if is_unique_full {
+                (1.0 / rows.max(1.0)).min(1.0)
+            } else if any_zero {
+                0.0
+            } else {
+                let floor = (1.0 / rows.max(1.0)).min(1e-6);
+                sel.clamp(floor, 1.0)
+            };
+            consider(StatsCandidate {
+                kind: CandidateKind::SecEq(idx_pos, val_expr),
+                sel,
+                cost: sel * rows,
+                is_pk: false,
+                is_partial: idx.where_clause.is_some(),
+                is_unique_full,
+                matched_cols: matched,
+                ordinal,
+            });
+            ordinal += 1;
+            continue;
+        }
+
+        // 2. Range or `IS NOT NULL` on leading column.
+        if (!range_preds.is_empty() || !not_null_preds.is_empty())
+            && has_sorted_column_keys(&schema.columns[first_col])
+            && let Some((low, high)) = build_range_bounds(first_name, range_preds, not_null_preds)
+        {
+            let is_only_not_null =
+                matches!(low, BoundExpr::Unbounded) && matches!(high, BoundExpr::NotNull);
+            let Some(sel) = stats.estimate_bound_selectivity(schema, first_col, &low, &high, env)
+            else {
+                if !is_only_not_null {
+                    missing_stats = true;
+                }
+                continue;
+            };
+            if is_only_not_null && sel > SEQSCAN_SELECTIVITY_CUTOFF {
+                continue;
+            }
+            consider(StatsCandidate {
+                kind: CandidateKind::SecRange(idx_pos),
+                sel,
+                cost: sel * rows,
+                is_pk: false,
+                is_partial: idx.where_clause.is_some(),
+                is_unique_full: false,
+                matched_cols: 1,
+                ordinal,
+            });
+            ordinal += 1;
+        }
+    }
+
+    let Some(best) = best else {
+        return StatsBtreeChoice::Fallback;
+    };
+    if missing_stats {
+        return StatsBtreeChoice::Fallback;
+    }
+
+    // Skewed Index-vs-SeqScan cutoff for non-LIMIT queries on non-partial secondary indexes.
+    if !best.is_pk
+        && !best.is_partial
+        && !best.is_unique_full
+        && limit_hint.is_none()
+        && !planning.view.tracks_reads()
+        && stats.row_count >= STATS_SEQSCAN_MIN_ROWS
+        && best.sel > SEQSCAN_SELECTIVITY_CUTOFF
+        && only_needs_row(filter)
+    {
+        let keeps_order = if order_by.is_empty() {
+            false
+        } else {
+            let plan = match best.kind {
+                CandidateKind::SecEq(idx_pos, val_expr) => {
+                    let idx = &schema.indexes[idx_pos];
+                    Some(ScanPlan::IndexScan {
+                        table: schema.name.clone(),
+                        index_name: idx.name.clone(),
+                        index_id: idx.id,
+                        key_expr: val_expr.clone(),
+                        next_keys: Vec::new(),
+                    })
+                }
+                CandidateKind::SecRange(idx_pos) => {
+                    let idx = &schema.indexes[idx_pos];
+                    let cidx = idx.columns[0];
+                    build_range_bounds(&schema.columns[cidx].name, range_preds, not_null_preds).map(
+                        |(low, high)| ScanPlan::IndexRangeScan {
+                            table: schema.name.clone(),
+                            index: Some((idx.name.clone(), idx.id, cidx)),
+                            eq: Vec::new(),
+                            low,
+                            high,
+                            in_table_order: false,
+                            limit_pushdown: None,
+                        },
+                    )
+                }
+                CandidateKind::PkRange => None,
+            };
+            plan.is_some_and(|p| {
+                plan_ordered_scan(
+                    Some(planning),
+                    schema,
+                    alias,
+                    Some(filter),
+                    order_by,
+                    Some(usize::MAX),
+                    &p,
+                )
+                .is_some_and(|w| w.is_within_base() && w.is_in_order())
+            })
+        };
+        if !keeps_order {
+            return StatsBtreeChoice::PreferSeqScan;
+        }
+    }
+
+    match best.kind {
+        CandidateKind::PkRange => StatsBtreeChoice::PickPkRange,
+        CandidateKind::SecEq(idx_pos, val_expr) => StatsBtreeChoice::PickEq(idx_pos, val_expr),
+        CandidateKind::SecRange(idx_pos) => StatsBtreeChoice::PickSecRange(idx_pos),
     }
 }
 
@@ -1426,9 +1905,18 @@ fn format_explain_select(
                     let wc = (tables.condition)(&schema, alias.unwrap_or(name), wc.as_ref())?;
                     let wc = wc.as_ref();
                     let lim_hint = lim_hint.filter(|_| sel.joins.is_empty());
-                    let base = plan_table_scan(planning, &schema, alias, wc, &order_by, lim_hint)?;
-                    plan_ordered_scan(
-                        Some(planning),
+                    let scan_planning = Planning {
+                        stats: if as_of.is_some() {
+                            None
+                        } else {
+                            planning.stats
+                        },
+                        ..*planning
+                    };
+                    let base =
+                        plan_table_scan(&scan_planning, &schema, alias, wc, &order_by, lim_hint)?;
+                    let mut out = plan_ordered_scan(
+                        Some(&scan_planning),
                         &schema,
                         alias,
                         wc,
@@ -1436,7 +1924,28 @@ fn format_explain_select(
                         lim_hint,
                         &base,
                     )
-                    .map_or_else(|| base.describe(), |scan| scan.describe())
+                    .map_or_else(|| base.describe(), |scan| scan.describe());
+                    if as_of.is_none()
+                        && !matches!(base, ScanPlan::NoRows { .. })
+                        && let Some(stats) = scan_planning.table_stats(schema.id)?
+                        && stats.row_count > 0
+                    {
+                        let sel_frac = match wc {
+                            Some(expr) => stats.estimate_conjuncts_selectivity(
+                                &schema,
+                                alias,
+                                &[expr],
+                                scan_planning.env,
+                            ),
+                            None => 1.0,
+                        };
+                        let mut est = stats.estimate_rows(sel_frac).round() as u64;
+                        if let Some(lim) = lim_hint {
+                            est = est.min(lim as u64);
+                        }
+                        out.push_str(&format!(" [est_rows={est}]"));
+                    }
+                    out
                 } else {
                     format!("VirtualScan on {name}")
                 };

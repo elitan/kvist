@@ -891,12 +891,14 @@ impl Session {
                     }
                 });
                 self.with_scan_view(|view| {
+                    let stats_lookup = self.stats_lookup();
                     let planning = Planning {
                         view,
                         env: &RowEnv::empty(params, &self.branch),
                         interrupt: &self.interrupt,
                         max_lookup_cost: u64::MAX,
                         known_rows: &[],
+                        stats: Some(&stats_lookup),
                     };
                     let base = plan_table_scan(
                         &planning,

@@ -1079,12 +1079,14 @@ impl Session {
                 snapshot: snapshot.as_ref(),
             };
             let env = &RowEnv::empty(params, &self.branch);
+            let stats_lookup = self.stats_lookup();
             let planning = Planning {
                 view,
                 env,
                 interrupt: &self.interrupt,
                 max_lookup_cost: 0,
                 known_rows: &[],
+                stats: Some(&stats_lookup),
             };
             // `base` was chosen without the order. An index that has it is worth reading more rows.
             let in_order = match scan.order_by {

@@ -1534,6 +1534,7 @@ mod tests {
                 interrupt: &interrupt,
                 max_lookup_cost: u64::MAX,
                 known_rows: &[],
+                stats: None,
             };
             let plan =
                 plan_table_scan(&planning, &table, None, wc, &q.order_by, Some(limit)).unwrap();

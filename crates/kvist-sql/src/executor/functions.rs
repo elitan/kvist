@@ -3525,6 +3525,7 @@ impl Session {
             pending_settings: RefCell::default(),
             pending_notifications: RefCell::default(),
             schema_cache: self.schema_cache.clone(),
+            stats_cache: self.stats_cache.clone(),
             virtual_columns: RefCell::default(),
             domain_check_depth: Cell::new(self.domain_check_depth.get()),
             directory: self.directory.clone(),

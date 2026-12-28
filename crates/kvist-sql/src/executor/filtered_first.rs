@@ -537,6 +537,25 @@ impl Session {
         Ok(Some(Start::Any(sources)))
     }
 
+    /// Estimate post-filter row count for `source` using O(1) cached `TableStats` when available,
+    /// falling back to `source.rows` when unanalyzed.
+    fn estimate_source_rows(&self, source: &Source<'_>, params: &[Value]) -> SqlResult<u64> {
+        let Some(stats) = self.load_table_stats_cached(source.table.id)? else {
+            return Ok(source.rows);
+        };
+        if stats.row_count == 0 {
+            return Ok(source.rows);
+        }
+        let env = RowEnv::empty(params, &self.branch);
+        let sel = stats.estimate_conjuncts_selectivity(
+            &source.table,
+            Some(source.qual),
+            &source.own,
+            &env,
+        );
+        Ok(stats.estimate_rows(sel).round() as u64)
+    }
+
     /// How to find the rows of the table by its own conditions, and what that costs, if it is fast.
     fn find_alone(
         &self,
@@ -696,11 +715,17 @@ impl Session {
                 !s.checked.is_empty()
                     || (s.own.iter()).any(|c| compile_expr(c, &s.names, early.params).is_some())
             };
-            next = (left.iter())
-                .filter(|(s, _)| s.place > 0 && is_small(s) && s.rows <= MOST_SCANNED)
-                .filter(|(s, _)| has_filter(s))
-                .min_by_key(|(s, _)| s.rows)
-                .map(|(s, _)| (*s, Vec::new()));
+            let mut best_cand: Option<((u64, u64), &Source<'a>)> = None;
+            for &(s, _) in left {
+                if s.place > 0 && is_small(s) && s.rows <= MOST_SCANNED && has_filter(s) {
+                    let est = self.estimate_source_rows(s, early.params)?;
+                    let key = (est, s.rows);
+                    if best_cand.is_none_or(|(best_key, _)| key < best_key) {
+                        best_cand = Some((key, s));
+                    }
+                }
+            }
+            next = best_cand.map(|(_, s)| (s, Vec::new()));
         }
         // The usual way reads most of these as well, unless the first table has a filter.
         let is_read_anyway = |s: &Source<'_>| {
