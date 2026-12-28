@@ -43,7 +43,7 @@ fn is_impure_call(call: &Expr, name: &str) -> bool {
 }
 
 /// True if `expr` has no volatile/session-mutating calls, subqueries, or SRFs anywhere inside.
-fn is_pure_tree(expr: &Expr) -> bool {
+pub(super) fn is_pure_tree(expr: &Expr) -> bool {
     let mut ok = match expr {
         Expr::Function { name, .. } => !is_impure_call(expr, name),
         Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => false,
@@ -60,7 +60,7 @@ fn is_pure_tree(expr: &Expr) -> bool {
 
 /// Can `expr` (containing no window calls) be evaluated only for returned rows without risking a
 /// missed runtime error on skipped rows? Matches the strict guard of PR #393.
-fn is_infallible_value_expr(expr: &Expr) -> bool {
+pub(super) fn is_infallible_value_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Param(_) | Expr::Identifier(_) | Expr::CompoundIdent(_) => true,
         Expr::Unary {
@@ -203,7 +203,7 @@ fn safe_comparable(a: &Option<DataType>, b: &Option<DataType>) -> bool {
 }
 
 /// Strict infallibility check for a boolean predicate (`WHERE` or window `FILTER`).
-fn is_infallible_pred(
+pub(super) fn is_infallible_pred(
     expr: &Expr,
     bindings: &Bindings,
     types: &[DataType],
@@ -290,7 +290,7 @@ fn is_infallible_pred(
 }
 
 /// Extract a constant integer from a literal, negated literal, or bound parameter.
-fn const_i64(expr: &Expr, params: &[Value]) -> Option<i64> {
+pub(super) fn const_i64(expr: &Expr, params: &[Value]) -> Option<i64> {
     match expr {
         Expr::Literal(Value::Int64(n)) => Some(*n),
         Expr::Unary {
@@ -511,7 +511,7 @@ fn window_lookahead(
 }
 
 /// Column index in `table` if `expr` is a plain reference to one of its columns.
-fn table_col(expr: &Expr, table: &TableSchema, alias: Option<&str>) -> Option<usize> {
+pub(super) fn table_col(expr: &Expr, table: &TableSchema, alias: Option<&str>) -> Option<usize> {
     extract_col_for_scan(expr, table, alias).and_then(|name| table.col_index(name))
 }
 

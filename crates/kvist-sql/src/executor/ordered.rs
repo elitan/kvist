@@ -491,7 +491,7 @@ fn compares(condition: &Expr, name: &str, schema: &TableSchema, alias: Option<&s
 
 /// `e` as a value of a key column, and whether that is exact. `None` if comparing with it could
 /// give another result than comparing keys, or fails.
-fn operand(e: &Expr, dt: &DataType, env: &RowEnv<'_>) -> Option<(Value, bool)> {
+pub(super) fn operand(e: &Expr, dt: &DataType, env: &RowEnv<'_>) -> Option<(Value, bool)> {
     use DataType as T;
     let v = eval_expr(e, env).ok()?;
     let comparable = match (&v, dt) {
