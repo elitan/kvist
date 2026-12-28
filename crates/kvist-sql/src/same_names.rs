@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::error::{SqlError, SqlResult};
-use crate::executor::{default_expr_name, for_each_child_mut};
+use crate::executor::{default_expr_name, for_each_child, for_each_child_mut};
 
 /// In an alias that nobody wrote, before and after the schema that follows the name of the table. SQL
 /// can't have it.
@@ -136,6 +136,200 @@ struct Settler<'a> {
     seen: HashMap<String, HashSet<Of>>,
     /// Whether `seen` is complete, so that names can be settled.
     is_ready: bool,
+}
+
+/// Settle a single-table statement with an explicit schema in place, without cloning or allocating.
+/// Returns `false` if the statement needs the general settler.
+pub(crate) fn settle_single_table(stmt: &mut Statement) -> bool {
+    let (schema, table) = match stmt {
+        Statement::Query(Query {
+            with,
+            body: SetExpr::Select(sel),
+            ..
+        }) if with.is_empty() && sel.joins.is_empty() => match &sel.from[..] {
+            [
+                TableFactor::Table {
+                    schema: Some(s),
+                    name: t,
+                    alias: None,
+                    ..
+                },
+            ] => (s.clone(), t.clone()),
+            _ => return false,
+        },
+        Statement::Update(UpdateStmt {
+            with,
+            schema: Some(s),
+            table: t,
+            alias: None,
+            from,
+            from_joins,
+            ..
+        }) if with.is_empty() && from.is_empty() && from_joins.is_empty() => (s.clone(), t.clone()),
+        Statement::Delete(DeleteStmt {
+            with,
+            schema: Some(s),
+            table: t,
+            alias: None,
+            using,
+            using_joins,
+            ..
+        }) if with.is_empty() && using.is_empty() && using_joins.is_empty() => {
+            (s.clone(), t.clone())
+        }
+        _ => return false,
+    };
+    let mut check = SingleTableVisit::Check {
+        schema: &schema,
+        table: &table,
+        ok: true,
+    };
+    check.statement(stmt);
+    if !matches!(check, SingleTableVisit::Check { ok: true, .. }) {
+        return false;
+    }
+    SingleTableVisit::Strip { table: &table }.statement(stmt);
+    true
+}
+
+enum SingleTableVisit<'a> {
+    Check {
+        schema: &'a str,
+        table: &'a str,
+        ok: bool,
+    },
+    Strip {
+        table: &'a str,
+    },
+}
+
+impl SingleTableVisit<'_> {
+    fn items(&mut self, list: &mut [SelectItem]) {
+        for item in list {
+            match item {
+                SelectItem::Wildcard => {}
+                SelectItem::QualifiedWildcard(name) => match self {
+                    Self::Check { schema, table, ok } => {
+                        *ok = *ok && can_strip_star(name, schema, table);
+                    }
+                    Self::Strip { table } => {
+                        if star_parts(name).len() > 1 {
+                            *name = (*table).to_string();
+                        }
+                    }
+                },
+                SelectItem::Expr { expr, .. } => self.expr(expr),
+            }
+        }
+    }
+
+    fn expr(&mut self, expr: &mut Expr) {
+        match self {
+            Self::Check { schema, table, ok } => {
+                *ok = *ok && can_strip_expr(expr, schema, table);
+            }
+            Self::Strip { .. } => strip_expr(expr),
+        }
+    }
+
+    fn statement(&mut self, stmt: &mut Statement) {
+        match stmt {
+            Statement::Query(Query {
+                with: _,
+                recursive: _,
+                body: SetExpr::Select(sel),
+                order_by,
+                limit,
+                offset,
+                locking: _,
+                id: _,
+            }) => {
+                let SelectStmt {
+                    distinct: _,
+                    distinct_on,
+                    projection,
+                    from: _,
+                    joins: _,
+                    where_clause,
+                    group_by: _,
+                    group_by_distinct: _,
+                    having,
+                } = &mut **sel;
+                self.items(projection);
+                distinct_on.iter_mut().for_each(|e| self.expr(e));
+                where_clause.iter_mut().for_each(|e| self.expr(e));
+                having.iter_mut().for_each(|e| self.expr(e));
+                sel.for_each_group_expr_mut(&mut |e| self.expr(e));
+                order_by.iter_mut().for_each(|o| self.expr(&mut o.expr));
+                limit.iter_mut().for_each(|e| self.expr(e));
+                offset.iter_mut().for_each(|e| self.expr(e));
+            }
+            Statement::Update(UpdateStmt {
+                with: _,
+                recursive: _,
+                schema: _,
+                table: _,
+                alias: _,
+                assignments,
+                from: _,
+                from_joins: _,
+                where_clause,
+                returning,
+            }) => {
+                assignments.iter_mut().for_each(|(_, e)| self.expr(e));
+                where_clause.iter_mut().for_each(|e| self.expr(e));
+                self.items(returning);
+            }
+            Statement::Delete(DeleteStmt {
+                with: _,
+                recursive: _,
+                schema: _,
+                table: _,
+                alias: _,
+                using: _,
+                using_joins: _,
+                where_clause,
+                returning,
+            }) => {
+                where_clause.iter_mut().for_each(|e| self.expr(e));
+                self.items(returning);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn can_strip_star(name: &str, schema: &str, table: &str) -> bool {
+    match star_parts(name).as_slice() {
+        [_] => true,
+        [s, t] => s.eq_ignore_ascii_case(schema) && t.eq_ignore_ascii_case(table),
+        _ => false,
+    }
+}
+
+fn can_strip_expr(expr: &Expr, schema: &str, table: &str) -> bool {
+    match expr {
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => false,
+        Expr::CompoundIdent(parts) if parts.len() > 2 => matches!(
+            parts.as_slice(),
+            [s, t, _] if s.eq_ignore_ascii_case(schema) && t.eq_ignore_ascii_case(table)
+        ),
+        _ => {
+            let mut ok = true;
+            for_each_child(expr, &mut |e| ok = ok && can_strip_expr(e, schema, table));
+            ok
+        }
+    }
+}
+
+fn strip_expr(expr: &mut Expr) {
+    if let Expr::CompoundIdent(parts) = expr
+        && parts.len() == 3
+    {
+        parts.remove(0);
+        return;
+    }
+    for_each_child_mut(expr, &mut strip_expr);
 }
 
 /// Settle the names in `stmt`. After an error it is not complete.
