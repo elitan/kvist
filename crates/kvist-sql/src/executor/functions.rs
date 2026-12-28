@@ -3621,9 +3621,9 @@ impl Session {
             let in_utc = fork.settings.in_utc();
             std::mem::replace(&mut fork.settings, in_utc)
         });
-        let outer = self.functions_in_utc.replace(true);
+        let _outer = CellGuard::set(&self.functions_in_utc, true);
         let result = time_zone::in_utc(f);
-        self.functions_in_utc.set(outer);
+        drop(_outer);
         if let Some(fork) = self.fork.borrow_mut().as_mut() {
             fork.settings = settings_before.unwrap_or_else(|| self.settings.clone());
         }

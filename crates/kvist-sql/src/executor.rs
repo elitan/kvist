@@ -1748,9 +1748,69 @@ impl Drop for Session {
     }
 }
 
+/// Compact snapshot of transaction state captured before an inline Tokio-worker execution attempt.
+/// If an inline attempt hands off to the offload pool with a mutated mark, the wire server aborts
+/// the transaction and returns an error rather than re-running the statement with altered state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionInlineMark {
+    tx_open: bool,
+    tx_aborted: bool,
+    savepoint_count: usize,
+    overlay_len: usize,
+    staged_len: usize,
+}
+
+/// Restores a [`Cell`] to its previous value on drop (including early `?` / `NeedsOffload`).
+pub(super) struct CellGuard<'a, T: Copy> {
+    cell: &'a Cell<T>,
+    prev: T,
+}
+
+impl<'a, T: Copy> CellGuard<'a, T> {
+    pub(super) fn set(cell: &'a Cell<T>, value: T) -> Self {
+        let prev = cell.replace(value);
+        Self { cell, prev }
+    }
+}
+
+impl<T: Copy> Drop for CellGuard<'_, T> {
+    fn drop(&mut self) {
+        self.cell.set(self.prev);
+    }
+}
+
 impl Session {
     pub fn new(store: KvistStore, branch: impl Into<String>) -> Self {
         Self::new_for_database(store, branch, "postgres")
+    }
+
+    /// Whether the session's current transaction/sequence state permits an inline attempt.
+    /// Inside an open transaction unsaved sequences are only persisted on `COMMIT`/`ROLLBACK` or
+    /// timeout rollback, so regular in-tx reads/writes keep the fast path and inline execution.
+    pub fn allows_inline_now(&self) -> bool {
+        !(self.tx.is_none() && self.has_unsaved_sequences())
+    }
+
+    /// Snapshot transaction state before an inline attempt so the wire layer can verify no
+    /// transaction mutation leaked across an inline-to-offload handover.
+    #[inline]
+    pub fn inline_mark(&self) -> SessionInlineMark {
+        match &self.tx {
+            Some(tx) => SessionInlineMark {
+                tx_open: true,
+                tx_aborted: tx.aborted,
+                savepoint_count: tx.savepoints.len(),
+                overlay_len: tx.overlay.len(),
+                staged_len: tx.staged.len(),
+            },
+            None => SessionInlineMark {
+                tx_open: false,
+                tx_aborted: false,
+                savepoint_count: 0,
+                overlay_len: 0,
+                staged_len: 0,
+            },
+        }
     }
 
     /// Apply server-enforced branch tier & timeout limits to this session.
@@ -1882,7 +1942,7 @@ impl Session {
     /// AST nodes / > 32 KB literals) are attempted inline; every side-effect or blocking site also
     /// enforces a runtime `NeedsOffload` barrier as defense-in-depth.
     pub fn can_try_inline(&self, stmt: &Statement) -> bool {
-        !self.has_unsaved_sequences() && Self::stmt_can_try_inline(stmt)
+        !(self.tx.is_none() && self.has_unsaved_sequences()) && Self::stmt_can_try_inline(stmt)
     }
 
     /// Stateless AST eligibility check for inline worker execution (also cacheable on
@@ -2333,6 +2393,21 @@ impl Session {
                     active_rls,
                 )?);
             }
+            Expr::Cast {
+                type_name: Some(name),
+                ..
+            } => {
+                // A cast to a domain with a CHECK constraint can run arbitrary functions or locks
+                // inside `check_domain_value`; refuse demotion when any domain in its chain has
+                // CHECK constraints.
+                if let Some(domain) = self.find_domain_in_search_path(name)? {
+                    for d in self.domain_chain(&domain)? {
+                        if !d.constraints.is_empty() {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         let mut res: SqlResult<bool> = Ok(true);
@@ -2528,6 +2603,7 @@ impl Session {
     /// Make reads see `target`, or the newest commit again for `None`.
     fn pin_commit(&mut self, target: Option<CommitId>, is_local: bool) -> SqlResult<()> {
         self.ensure_tx_can_move("kvist.as_of_commit")?;
+        interrupt::before_side_effect("pin_commit")?;
         if !is_local {
             self.as_of_commit = target;
         }
@@ -3154,6 +3230,12 @@ impl Session {
             self.index_use.take();
             self.names_exist.take();
             self.view_depth.set(0);
+            self.joins_are_known.set(false);
+            self.keep_table_order.set(false);
+            self.makes_set.set(false);
+            self.scan_mode.take();
+            self.inserting.set(None);
+            self.enums_of_views.take();
             self.rls_active_tables.borrow_mut().clear();
             *self.statement.get_mut() = StatementState::default();
             let mem_guard = if tracking_active {
@@ -3203,6 +3285,14 @@ impl Session {
                 res.as_ref().err()
             );
             tracing::warn!("NeedsOffload was swallowed inside run_statement; forcing offload");
+            Err(SqlError::needs_offload())
+        } else if inline_attempt
+            && res.as_ref().is_err_and(|e| e.sqlstate() == "25P04")
+            && self.has_unsaved_sequences()
+        {
+            // Rolling back on transaction_timeout persists unsaved sequences to WAL; bail before
+            // taking `self.tx` so the offloaded retry runs the rollback off-worker cleanly.
+            kvist_store::mark_offload_triggered();
             Err(SqlError::needs_offload())
         } else {
             res
@@ -3370,6 +3460,12 @@ impl Session {
         if let Some(deadline) = self.transaction_deadline()
             && Instant::now() >= deadline
         {
+            // Bail BEFORE `rollback_for_transaction_timeout()` calls `self.tx.take()` if unsaved
+            // sequences must be persisted to WAL, so the retry stays inside the transaction and
+            // reports `25P04` cleanly on the offload pool without executing the statement.
+            if self.has_unsaved_sequences() {
+                interrupt::before_side_effect("rollback_timeout_sequences")?;
+            }
             self.rollback_for_transaction_timeout();
             return Err(transaction_timeout_error());
         }
@@ -3821,6 +3917,9 @@ impl Session {
                         .iter()
                         .rposition(|sp| sp.name.eq_ignore_ascii_case(sp_name))
                     {
+                        if tx.as_of_commit != tx.savepoints[pos].as_of_commit {
+                            interrupt::before_side_effect("rollback_savepoint_as_of")?;
+                        }
                         // Newest first, so that the oldest value of a key wins.
                         for sp in tx.savepoints[pos..].iter_mut().rev() {
                             std::mem::take(&mut sp.undo).undo(&mut tx.overlay);
@@ -7721,10 +7820,9 @@ impl Session {
         let mut read = || -> SqlResult<(QueryResult, bool)> {
             inner.limit =
                 max_rows.map(|n| Expr::Literal(Value::Int64(i64::try_from(n).unwrap_or(i64::MAX))));
-            self.needs_ctid.set(needs_ctid);
-            let res = self.exec_query_body(&inner, params, ctes, None);
-            self.needs_ctid.set(outer_needs_ctid);
-            let res = res?;
+            let _ctid = CellGuard::set(&self.needs_ctid, needs_ctid);
+            let res = self.exec_query_body(&inner, params, ctes, None)?;
+            drop(_ctid);
             let may_have_more = in_steps && max_rows.is_some_and(|n| res.rows.len() >= n);
             // With so many locked, reading all at once is faster than another step.
             max_rows = (max_rows.map(|n| n.saturating_mul(4).max(16))).filter(|n| *n <= 4096);
@@ -10852,8 +10950,8 @@ impl Session {
                     if depth >= MAX_VIEW_DEPTH || self.check_stack().is_err() {
                         return Err(describe::view_too_deep(name));
                     }
-                    self.view_depth.set(depth + 1);
-                    let outer_needs_ctid = self.needs_ctid.get();
+                    let _view_depth = CellGuard::set(&self.view_depth, depth + 1);
+                    let _outer_needs_ctid = CellGuard::set(&self.needs_ctid, self.needs_ctid.get());
                     let outer_ctid_use = self.set_ctid_use(query_uses_ctid(&vs.query));
                     // The view cannot see the `WITH` queries around it.
                     let derived = Derived {
@@ -10864,8 +10962,8 @@ impl Session {
                     let condition = where_clause.filter(|_| as_of.is_none());
                     let res = self.exec_derived(derived, condition, params, &CteMap::new());
                     self.set_ctid_use(outer_ctid_use);
-                    self.needs_ctid.set(outer_needs_ctid);
-                    self.view_depth.set(depth);
+                    drop(_outer_needs_ctid);
+                    drop(_view_depth);
                     // Reading the view again gives its subqueries new ids.
                     (self.subqueries.borrow_mut()).retain(|id, _| *id < before_view);
                     let qr = res?;
@@ -11691,7 +11789,7 @@ impl Session {
         width: usize,
         used: &[bool],
         ctes: &CteMap,
-    ) -> EarlyFilter<'a> {
+    ) -> SqlResult<EarlyFilter<'a>> {
         let start = names.len() - width;
         let conditions = early.on_last(names, width, used);
         let (names, types) = (&names[start..], &types[start..]);
@@ -11699,11 +11797,15 @@ impl Session {
         for c in conditions {
             // An invalid condition is reported when `WHERE` runs. The types of outer columns are
             // only known before their values are filled in.
-            if let Ok(c) = self.resolve_condition(c, "WHERE", names, types, ctes) {
-                filter.add(early, &c, names);
+            match self.resolve_condition(c, "WHERE", names, types, ctes) {
+                Ok(c) => {
+                    filter.add(early, &c, names);
+                }
+                Err(e) if e.is_needs_offload() => return Err(e),
+                Err(_) => {}
             }
         }
-        filter
+        Ok(filter)
     }
 
     /// How many of the first joins are commas (or `CROSS JOIN`s) that [`Self::join_commas`] can do.
@@ -11737,7 +11839,7 @@ impl Session {
             let width = table_names.len();
             names.append(table_names);
             types.append(table_types);
-            let filter = self.early_filter(early, (&names, &types), width, used, ctes);
+            let filter = self.early_filter(early, (&names, &types), width, used, ctes)?;
             filter.keep_own(rows, &self.interrupt)?;
             filters.push(filter);
         }

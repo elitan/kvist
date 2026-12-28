@@ -3764,13 +3764,13 @@ mod check_cache_tests {
             .pop()
             .unwrap();
         let cache = StatementCheckCache::new();
-        // Force a cold-page/catalog bail on the very first read during check_statement_cached.
-        kvist_store::set_inline_fault_inject_every(1);
+        // Force a cold-page/catalog bail on the very first read during check_statement_cached
+        // using the thread-local fault guard so parallel unit tests are never affected.
         let res = {
+            let _fault = kvist_store::enter_thread_inline_fault_inject(1);
             let _guard = kvist_store::enter_inline_guard();
             s.check_statement_cached(&sel, &cache)
         };
-        kvist_store::set_inline_fault_inject_every(0);
         assert!(
             res.as_ref().is_err_and(SqlError::is_needs_offload),
             "cold view/RLS check under BailOnBlock must return Err(NeedsOffload), got {res:?}"

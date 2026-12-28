@@ -1266,6 +1266,7 @@ impl FastMultiPlan {
 
         session.check_transaction_timeout()?;
         session.start_interrupt()?;
+        let prev_used = session.tx.as_ref().map(|tx| tx.used);
         let res = session.interrupt.check().and_then(|()| match &self.shape {
             MultiShape::IndexSelect {
                 index_id,
@@ -1286,8 +1287,16 @@ impl FastMultiPlan {
             ),
         });
         if res.as_ref().is_err_and(SqlError::is_needs_offload) {
+            if let (Some(tx), Some(used)) = (&mut session.tx, prev_used) {
+                tx.used = used;
+            }
             session.interrupt.mark_handoff();
         } else {
+            if matches!(res, Ok(None))
+                && let (Some(tx), Some(used)) = (&mut session.tx, prev_used)
+            {
+                tx.used = used;
+            }
             session.interrupt.finish();
         }
         res

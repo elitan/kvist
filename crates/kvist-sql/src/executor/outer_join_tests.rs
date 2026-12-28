@@ -801,3 +801,45 @@ fn random_queries_give_the_same_rows() {
         "{changed} {found} {failed}"
     );
 }
+
+#[test]
+fn joins_are_known_resets_when_open_groups_bails_inline() {
+    let mut s = session();
+    s.execute_sql(
+        "CREATE TABLE ja (id INT PRIMARY KEY, x INT, y INT);
+         CREATE TABLE jb (id INT PRIMARY KEY, y INT);
+         CREATE TABLE jc (id INT PRIMARY KEY, z INT, v INT);
+         CREATE VIEW v_ja AS SELECT id, x, y FROM ja;
+         INSERT INTO ja VALUES (1, 10, 1);
+         INSERT INTO jb VALUES (1, 1);
+         INSERT INTO jc VALUES (1, 1, 10);",
+    )
+    .unwrap();
+    // Comma join with an unopenable group (`v_ja` is a view that also has column `y`, so
+    // `can_open` reads the view catalog entry on every call and leaves the group closed) plus a
+    // LEFT JOIN reduced to INNER JOIN (`WHERE jb.y = 1`): `exec_inner_joins` sets
+    // `joins_are_known = true` and recurses into `exec_set_expr`, where `open_groups` reads the
+    // view again. Injecting `NeedsOffload` on that read must NOT leave `joins_are_known == true`.
+    let sql = "SELECT v_ja.id FROM v_ja LEFT JOIN jb ON jb.id = v_ja.id, jb AS jb2 JOIN jc ON y = z \
+               WHERE jb.y = 1 AND jc.v = v_ja.x";
+    let stmt = crate::parse_sql(sql).unwrap().pop().unwrap();
+    // Sanity check: query runs cleanly and actually triggers outer-join reduction.
+    let res_ok = s.execute_stmt(&stmt, &[]).unwrap();
+    assert_eq!(res_ok.rows.len(), 1);
+    let mut bailed = false;
+    for every in 1..=60u64 {
+        let _fault = kvist_store::enter_thread_inline_fault_inject(every);
+        let _guard = kvist_store::enter_inline_guard();
+        let res = s.execute_stmt(&stmt, &[]);
+        drop(_guard);
+        drop(_fault);
+        if res.as_ref().is_err_and(SqlError::is_needs_offload) {
+            bailed = true;
+            assert!(
+                !s.joins_are_known.get(),
+                "joins_are_known leaked as true after inline NeedsOffload bail (every={every})"
+            );
+        }
+    }
+    assert!(bailed, "expected at least one inline NeedsOffload bail");
+}

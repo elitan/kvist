@@ -64,13 +64,14 @@ pub use table_locks::{TableLockGuard, TableLockMode};
 pub use wal::KvOp;
 pub use worker_guard::{
     BailReason, INLINE_COLD_READ_CAP_NS, INLINE_COLD_READ_MAX_AVG_NS, INLINE_MAX_COLD_PAGES,
-    INLINE_MAX_DURATION, OffloadDemoteGuard, WorkerBlockGuard, WorkerBlockMode,
-    assert_blocking_allowed, check_blocking_allowed, check_inline_time, check_page_read_allowed,
-    clear_offload_demote, disarm_offload_demote, enter_blocking_allowed, enter_inline_guard,
-    enter_inline_guard_no_clock, enter_offload_demote, enter_panic_on_block, is_inline_attempt,
-    is_offload_demote_disarmed, mark_offload_triggered, mark_tokio_worker_thread,
-    maybe_demote_offload_thread, maybe_inject_inline_offload, offload_triggered,
-    record_page_read_ns, set_inline_fault_inject_every, worker_block_mode,
+    INLINE_MAX_DURATION, OffloadDemoteGuard, ThreadInlineFaultInjectGuard, WorkerBlockGuard,
+    WorkerBlockMode, assert_blocking_allowed, check_blocking_allowed, check_inline_time,
+    check_page_read_allowed, clear_offload_demote, disarm_offload_demote, enter_blocking_allowed,
+    enter_inline_guard, enter_inline_guard_no_clock, enter_offload_demote, enter_panic_on_block,
+    enter_thread_inline_fault_inject, is_inline_attempt, is_offload_demote_disarmed,
+    mark_offload_triggered, mark_tokio_worker_thread, maybe_demote_offload_thread,
+    maybe_inject_inline_offload, offload_triggered, record_page_read_ns,
+    set_inline_fault_inject_every, worker_block_mode,
 };
 pub use writeback::{DEFAULT_PROTECTED_ACTIVE_WINDOW, DEFAULT_STANDARD_DIRTY_LIMIT_PCT, WriteTier};
 

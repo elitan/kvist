@@ -1561,14 +1561,21 @@ impl Session {
                     out.extend(self.table_columns(&t, qualifier)?);
                     return Ok(());
                 }
+                struct EnumsOfViewsGuard<'a, T>(&'a RefCell<Option<T>>, bool);
+                impl<T> Drop for EnumsOfViewsGuard<'_, T> {
+                    fn drop(&mut self) {
+                        if self.1 {
+                            self.0.take();
+                        }
+                    }
+                }
                 let is_first = self.enums_of_views.borrow().is_none();
                 if is_first {
                     self.enums_of_views.replace(Some(HashMap::new()));
                 }
+                let _enums_guard = EnumsOfViewsGuard(&self.enums_of_views, is_first);
                 let columns = self.view_enums(schema.as_deref(), name);
-                if is_first {
-                    self.enums_of_views.take();
-                }
+                drop(_enums_guard);
                 add(columns?, Some(qualifier), &[]);
             }
             TableFactor::Unnest {
@@ -1725,9 +1732,9 @@ impl Session {
         let Some(view) = view else {
             return Ok(Vec::new());
         };
-        self.view_depth.set(depth + 1);
+        let _depth = CellGuard::set(&self.view_depth, depth + 1);
         let res = self.query_enums(&view.query, None, (&CteMap::new()).into());
-        self.view_depth.set(depth);
+        drop(_depth);
         let columns = res?;
         if let Some(views) = &mut *self.enums_of_views.borrow_mut() {
             views.insert(key, columns.clone());

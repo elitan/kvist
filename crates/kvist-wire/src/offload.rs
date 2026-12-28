@@ -432,7 +432,7 @@ impl OffloadPool {
         let job: Job = Box::new(move || {
             let _ = catch_unwind(AssertUnwindSafe(move || drop(value)));
         });
-        self.normal.enqueue(job, None);
+        self.normal.enqueue(job, Some(&self.low));
     }
 
     /// Run `f` on the offload pool at `priority` and await its result.
@@ -663,5 +663,65 @@ mod tests {
         .expect("Normal job must not deadlock behind busy lock waiters when spawn fails");
         assert_eq!(holder, 42);
         assert_eq!(waiter.await.unwrap(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_drop_worker_migrates_to_low_tier_after_demotion() {
+        let pool: &'static OffloadPool = Box::leak(Box::new(OffloadPool::with_low_cap(2)));
+        struct SignalOnDrop(Option<oneshot::Sender<()>>);
+        impl Drop for SignalOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        // First worker in `normal` is created by `spawn_drop`.
+        let (done_tx, done_rx) = oneshot::channel();
+        pool.spawn_drop(SignalOnDrop(Some(done_tx)));
+        done_rx.await.unwrap();
+        // Give the worker a brief moment to enter the idle wait loop on `normal`.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // Run a CPU-heavy Demotable job on that worker so it demotes itself.
+        let (was_demoted, exceeded) = pool
+            .run_with_priority(OffloadPriority::Demotable, || {
+                let start = thread_cpu_time_ns();
+                while thread_cpu_time_ns().saturating_sub(start) < 15_000_000 {
+                    std::hint::spin_loop();
+                    check_cpu_demote();
+                }
+                check_cpu_demote();
+                #[cfg(not(target_os = "linux"))]
+                if JOB_EXCEEDED_CPU.get() {
+                    THREAD_DEMOTED.set(true);
+                }
+                THREAD_DEMOTED.get()
+            })
+            .await;
+        assert!(
+            exceeded,
+            "15 ms CPU burn must cross 5 ms demotion threshold"
+        );
+        #[cfg(target_os = "linux")]
+        if setpriority_was_refused() {
+            // In restricted sandboxes where setpriority fails, THREAD_DEMOTED stays false.
+            return;
+        }
+        assert!(was_demoted, "worker should have lowered its priority");
+
+        // Give the demoted worker a moment to finish migrating out of `normal` into `low`.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let low_threads = pool.low.state.lock().unwrap().threads;
+        assert!(
+            low_threads >= 1,
+            "demoted worker spawned by spawn_drop must migrate to Low tier (low.threads={low_threads})"
+        );
+        let next_normal_was_demoted = pool.run_normal(|| THREAD_DEMOTED.get()).await;
+        assert!(
+            !next_normal_was_demoted,
+            "Normal job must not run on a previously demoted nice +15 thread"
+        );
     }
 }

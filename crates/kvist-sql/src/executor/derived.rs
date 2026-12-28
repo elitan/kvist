@@ -584,7 +584,7 @@ impl Session {
                     }
                     Err(e) => self.if_original_may_work(e)?,
                 }
-                self.keep_table_order.set(in_order);
+                let _keep = CellGuard::set(&self.keep_table_order, in_order);
                 return self
                     .run_as_written(|| self.exec_query_with_ctes(derived.query, params, ctes));
             }
@@ -605,10 +605,8 @@ impl Session {
     pub(super) fn run_as_written<T>(&self, run: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
         #[cfg(test)]
         ordered_join::count_as_written();
-        let before = self.as_written.replace(true);
-        let res = run();
-        self.as_written.set(before);
-        res
+        let _guard = CellGuard::set(&self.as_written, true);
+        run()
     }
 
     /// The query with a copy of those conditions in its `WHERE` that it can check. `None` if there
@@ -1203,9 +1201,9 @@ impl Session {
         let depth = self.view_depth.get();
         let mut has_failed = false;
         if let Some(joined) = self.merge_joins(last, limit_hint, ctes)? {
-            self.view_depth.set(depth + joined.views);
+            let _depth = CellGuard::set(&self.view_depth, depth + joined.views);
             let done = self.exec_joined(&joined, params, ctes, limit_hint);
-            self.view_depth.set(depth);
+            drop(_depth);
             match done {
                 Ok(None) => {}
                 Ok(found) => return Ok(found),
@@ -1222,19 +1220,17 @@ impl Session {
             return Ok(None);
         }
         let run = |sel, order_by| {
-            self.keep_table_order.set(in_order);
+            let _keep = CellGuard::set(&self.keep_table_order, in_order);
             let first = FirstTable::default();
-            let res = self.exec_select(sel, params, ctes, order_by, limit_hint, None, first);
-            self.keep_table_order.set(false);
-            res
+            self.exec_select(sel, params, ctes, order_by, limit_hint, None, first)
         };
         if has_failed {
             return self.run_as_written(|| run(sel, order_by)).map(Some);
         }
         let (last, last_order, views) = last;
-        self.view_depth.set(depth + views);
+        let _depth = CellGuard::set(&self.view_depth, depth + views);
         let res = run(last, last_order);
-        self.view_depth.set(depth);
+        drop(_depth);
         match res {
             Err(e) if merged.is_some() => {
                 self.if_original_may_work(e)?;

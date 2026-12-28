@@ -360,7 +360,7 @@ impl Session {
         }
     }
 
-    pub(super) fn has_unsaved_sequences(&self) -> bool {
+    pub fn has_unsaved_sequences(&self) -> bool {
         !self.used_sequences.borrow().unsaved.is_empty()
     }
 

@@ -20,8 +20,52 @@ static INLINE_FAULT_INJECT_EVERY: AtomicU64 = AtomicU64::new(0);
 #[cfg(debug_assertions)]
 static INLINE_FAULT_INJECT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Debug/test-only switch: raise [`StoreError::NeedsOffload`] on every `every`-th inline page or
-/// catalog read (`0` disables). Compiles to a no-op in release builds.
+#[cfg(debug_assertions)]
+thread_local! {
+    static THREAD_FAULT_INJECT_EVERY: Cell<u64> = const { Cell::new(0) };
+    static THREAD_FAULT_INJECT_COUNTER: Cell<u64> = const { Cell::new(0) };
+}
+
+/// RAII guard for thread-local inline fault injection (safe under parallel unit tests).
+pub struct ThreadInlineFaultInjectGuard {
+    #[cfg(debug_assertions)]
+    prev_every: u64,
+    #[cfg(debug_assertions)]
+    prev_counter: u64,
+}
+
+impl Drop for ThreadInlineFaultInjectGuard {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            THREAD_FAULT_INJECT_EVERY.set(self.prev_every);
+            THREAD_FAULT_INJECT_COUNTER.set(self.prev_counter);
+        }
+    }
+}
+
+/// Debug/test-only thread-local switch: raise [`StoreError::NeedsOffload`] on every `every`-th
+/// inline page or catalog read on the current thread (`0` disables). Restores previous state on
+/// drop so parallel unit tests never interfere with each other. No-op in release builds.
+#[inline]
+pub fn enter_thread_inline_fault_inject(every: u64) -> ThreadInlineFaultInjectGuard {
+    #[cfg(debug_assertions)]
+    {
+        ThreadInlineFaultInjectGuard {
+            prev_every: THREAD_FAULT_INJECT_EVERY.replace(every),
+            prev_counter: THREAD_FAULT_INJECT_COUNTER.replace(0),
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = every;
+        ThreadInlineFaultInjectGuard {}
+    }
+}
+
+/// Debug/test-only process-wide switch (for isolated multi-thread wire tests): raise
+/// [`StoreError::NeedsOffload`] on every `every`-th inline page or catalog read (`0` disables).
+/// Compiles to a no-op in release builds.
 #[inline]
 pub fn set_inline_fault_inject_every(every: u64) {
     #[cfg(debug_assertions)]
@@ -39,6 +83,17 @@ pub fn set_inline_fault_inject_every(every: u64) {
 pub fn maybe_inject_inline_offload() -> Result<()> {
     #[cfg(debug_assertions)]
     if MODE.get() == WorkerBlockMode::BailOnBlock {
+        let tl_every = THREAD_FAULT_INJECT_EVERY.get();
+        if tl_every > 0 {
+            let n = THREAD_FAULT_INJECT_COUNTER.get().wrapping_add(1);
+            THREAD_FAULT_INJECT_COUNTER.set(n);
+            if n.is_multiple_of(tl_every) {
+                OFFLOAD_TRIGGERED.set(true);
+                BAIL_REASON.set(BailReason::ColdPage);
+                return Err(StoreError::NeedsOffload);
+            }
+            return Ok(());
+        }
         let every = INLINE_FAULT_INJECT_EVERY.load(Ordering::Relaxed);
         if every > 0 {
             let n = INLINE_FAULT_INJECT_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;

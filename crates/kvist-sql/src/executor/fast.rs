@@ -179,7 +179,7 @@ impl Session {
             && !self.is_as_of_pinned()
             && !self.is_tracking_reads()
             && !self.has_staged_ddl()
-            && !self.has_unsaved_sequences()
+            && !(self.tx.is_none() && self.has_unsaved_sequences())
     }
 
     /// May fast-path writes run without falling back to `execute_stmt`?
@@ -234,6 +234,11 @@ impl Session {
         };
         // Checked last: a reader never sees a new schema's rows with the old version.
         let row = (self.catalog_version() == catalog_ver).then_some(row);
+        if row.is_none()
+            && let (Some(tx), Some(used)) = (&mut self.tx, prev_used)
+        {
+            tx.used = used;
+        }
         self.on_own_branch(Ok(row))
     }
 
@@ -241,10 +246,15 @@ impl Session {
     /// Returns `Ok(false)` if the schema has changed since `catalog_ver`.
     pub fn fast_no_rows(&mut self, catalog_ver: u64) -> SqlResult<bool> {
         self.check_transaction_timeout()?;
+        let prev_used = self.tx.as_ref().map(|tx| tx.used);
         if let Some(tx) = &mut self.tx {
             tx.used = true;
         }
-        self.on_own_branch(Ok(self.catalog_version() == catalog_ver))
+        let ok = self.catalog_version() == catalog_ver;
+        if !ok && let (Some(tx), Some(used)) = (&mut self.tx, prev_used) {
+            tx.used = used;
+        }
+        self.on_own_branch(Ok(ok))
     }
 
     /// Lock a row for the next `fast_update`. Returns what to wait for if it is taken.
@@ -368,6 +378,9 @@ impl Session {
     /// `COMMIT`, but without waiting for the disk: the client may only be told about the success
     /// once the returned future resolves.
     pub fn stage_commit(&mut self) -> SqlResult<(&'static str, Option<WalSyncFuture>)> {
+        if self.tx.is_some() || self.has_unsaved_sequences() || self.commit_writes_wal() {
+            crate::interrupt::before_side_effect("stage_commit")?;
+        }
         // Before `SET LOCAL` timeouts are undone: this can wait for row locks.
         let started = self.start_interrupt();
         self.interrupt.ignore_client();
@@ -407,6 +420,18 @@ impl Session {
     /// May `stage_commit` keep its thread for longer than a few small writes take?
     pub fn commit_may_block(&self) -> bool {
         const MAX_INLINE_COMMIT_OVERLAY_BYTES: usize = 64 * 1024;
+        if self.commit_writes_wal() {
+            let write_tier = match self.limits.tier {
+                BranchTier::Protected => kvist_store::WriteTier::Protected,
+                BranchTier::Standard => kvist_store::WriteTier::Standard,
+            };
+            if self
+                .store
+                .would_throttle_for_branch(self.branch_id, write_tier)
+            {
+                return true;
+            }
+        }
         self.tx.as_ref().is_some_and(|tx| {
             // The other levels lock their rows now, `READ COMMITTED` did it earlier.
             tx.isolation != IsolationLevel::ReadCommitted

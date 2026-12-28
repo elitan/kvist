@@ -464,8 +464,10 @@ impl Session {
                         _ => return Ok(None),
                     }
                 }
-                let Ok(keys) = index_range(p.table, index, eq, low, high, &env) else {
-                    return Ok(None);
+                let keys = match index_range(p.table, index, eq, low, high, &env) {
+                    Ok(k) => k,
+                    Err(e) if e.is_needs_offload() => return Err(e),
+                    Err(_) => return Ok(None),
                 };
                 if has_odd_entries(p.view, p.table, (index, eq), &keys, &env)? {
                     return Ok(None);

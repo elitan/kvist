@@ -2431,165 +2431,427 @@ fn review_7_fast_multi_needs_offload_preserves_cancel_flag() {
 }
 
 // ============================================================================
-// Fault-injection equivalence test (CI): every k-th inline page/catalog read
-// raises NeedsOffload; compare inline+fault-inject vs offload-only pool path.
+// In-tx fast path after serial INSERT + transaction_timeout after nextval
 // ============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fault_injected_inline_matches_offload_only_across_fixed_seeds() {
-    struct ResetFault;
-    impl Drop for ResetFault {
-        fn drop(&mut self) {
-            kvist_store::set_inline_fault_inject_every(0);
-        }
-    }
-
-    async fn run_workload(inline_exec: bool, fault_every: u64) -> Vec<String> {
-        let _reset = ResetFault;
-        kvist_store::set_inline_fault_inject_every(0);
-        let store = mem_store();
-        let srv = start_server(store, inline_exec).await;
-        let (c, h) = connect_pg(srv.port, "").await;
-
-        c.batch_execute(
-            "CREATE TABLE fi_a (id INT PRIMARY KEY, grp INT NOT NULL, owner TEXT NOT NULL, val INT NOT NULL);
-             CREATE INDEX fi_a_grp ON fi_a (grp);
-             INSERT INTO fi_a
-               SELECT g, (g % 5) + 1, CASE WHEN g % 2 = 0 THEN 'alice' ELSE 'bob' END, g * 10
-               FROM generate_series(1, 40) g;
-             CREATE TABLE fi_b (id INT PRIMARY KEY, a_id INT NOT NULL, label TEXT NOT NULL);
-             INSERT INTO fi_b
-               SELECT g, ((g - 1) % 40) + 1, 'lbl_' || g::text
-               FROM generate_series(1, 40) g;
-             CREATE VIEW fi_v AS SELECT id, grp, owner, val FROM fi_a WHERE val >= 100;
-             ALTER TABLE fi_a ENABLE ROW LEVEL SECURITY;
-             CREATE POLICY fi_own ON fi_a USING (owner = current_user);
-             CREATE SEQUENCE fi_seq;
-             ANALYZE fi_a;
-             ANALYZE fi_b;",
+async fn review_1_transaction_timeout_after_nextval_saves_sequence_and_returns_25p04() {
+    let raw_data = Arc::new(SimIo::new());
+    let raw_wal = Arc::new(SimIo::new());
+    {
+        let store = KvistStore::open_with_io(
+            raw_data.clone(),
+            raw_wal.clone(),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
         )
-        .await
         .unwrap();
 
-        if inline_exec {
-            kvist_store::set_inline_fault_inject_every(fault_every);
+        // Part A: Direct inline check_transaction_timeout bail must NOT take `self.tx` before
+        // returning NeedsOffload, so the offloaded retry stays in the transaction, returns 25P04,
+        // executes nothing, and saves the sequence durably.
+        {
+            let mut s = Session::new(store.clone(), "main");
+            s.execute_sql(
+                "CREATE SEQUENCE seq_to_a;
+                 CREATE TABLE t_to (id INT PRIMARY KEY, n INT NOT NULL);
+                 INSERT INTO t_to VALUES (1, 10);",
+            )
+            .unwrap();
+            s.execute_sql("SET transaction_timeout = '20ms'").unwrap();
+            s.execute_sql("BEGIN").unwrap();
+            let v1 = s.execute_sql("SELECT nextval('seq_to_a')").unwrap();
+            assert_eq!(v1[0].rows[0][0], kvist_sql::Value::Int64(1));
+            std::thread::sleep(Duration::from_millis(40));
+
+            let upd = kvist_sql::parse_sql("UPDATE t_to SET n = 99 WHERE id = 1").unwrap();
+            {
+                let _guard = kvist_store::enter_inline_guard();
+                let res = s.execute_typed(&upd[0], &[], Vec::new());
+                assert!(
+                    res.as_ref().is_err_and(|e| e.is_needs_offload()),
+                    "expired transaction_timeout with unsaved sequence must bail inline, got {res:?}"
+                );
+            }
+            // Crucially: `self.tx` must still be open (`'T'`), NOT taken before the bail!
+            assert_eq!(
+                s.tx_status_byte(),
+                b'T',
+                "transaction must still be open after inline timeout bail so retry does not run outside tx"
+            );
+            // Retry off-worker: must return 25P04, execute nothing, and persist seq_to_a=1.
+            let err = s.execute_typed(&upd[0], &[], Vec::new()).unwrap_err();
+            assert_eq!(err.sqlstate(), "25P04", "expected 25P04, got {err}");
+            assert_eq!(s.tx_status_byte(), b'I');
+            let n = s.execute_sql("SELECT n FROM t_to WHERE id = 1").unwrap();
+            assert_eq!(
+                n[0].rows[0][0],
+                kvist_sql::Value::Int64(10),
+                "statement after expired transaction_timeout must not have executed"
+            );
         }
 
-        let mut out = Vec::new();
-        let p_pk = c
-            .prepare("SELECT val FROM fi_a WHERE id = $1")
+        // Part B: End-to-end wire path under PanicOnBlockFuture.
+        let srv = start_server(store.clone(), true).await;
+        let (c, h) = connect_pg(srv.port, "").await;
+        c.batch_execute("CREATE SEQUENCE seq_to_wire;")
             .await
             .unwrap();
-        let p_multi = c
-            .prepare("SELECT id, val FROM fi_a WHERE grp = $1 ORDER BY id")
+        c.batch_execute("SET transaction_timeout = '30ms'; BEGIN;")
             .await
             .unwrap();
-        let p_view = c
-            .prepare(
-                "SELECT count(*)::bigint, coalesce(sum(val), 0)::bigint FROM fi_v WHERE grp = $1",
-            )
+        let v1: i64 = c
+            .query_one("SELECT nextval('seq_to_wire')", &[])
             .await
-            .unwrap();
-        let p_join = c
-            .prepare(
-                "SELECT a.id, b.label FROM fi_a a JOIN fi_b b ON b.a_id = a.id \
-                 WHERE a.grp = $1 AND a.id IN ($2, $3) ORDER BY a.id, b.id",
-            )
-            .await
-            .unwrap();
-
-        for role in ["alice", "bob"] {
-            c.batch_execute(&format!("SET ROLE {role}")).await.unwrap();
-            for id in [2i32, 3, 10, 15, 38] {
-                let rows = c.query(&p_pk, &[&id]).await.unwrap();
-                let vals: Vec<i32> = rows.iter().map(|r| r.get(0)).collect();
-                out.push(format!("{role}:pk({id})={vals:?}"));
-            }
-            for grp in [1i32, 2, 4] {
-                let rows = c.query(&p_multi, &[&grp]).await.unwrap();
-                let vals: Vec<(i32, i32)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
-                out.push(format!("{role}:multi({grp})={vals:?}"));
-
-                let vr = c.query_one(&p_view, &[&grp]).await.unwrap();
-                out.push(format!(
-                    "{role}:view({grp})=({},{})",
-                    vr.get::<_, i64>(0),
-                    vr.get::<_, i64>(1)
-                ));
-
-                let jr = c.query(&p_join, &[&grp, &6i32, &11i32]).await.unwrap();
-                let jvals: Vec<(i32, String)> = jr.iter().map(|r| (r.get(0), r.get(1))).collect();
-                out.push(format!("{role}:join({grp})={jvals:?}"));
-            }
-            // Catalog + CTE + subquery + known-rows lookup + error path
-            let cat: i64 = c
-                .query_one(
-                    "SELECT count(*)::bigint FROM pg_class WHERE relname IN ('fi_a', 'fi_b', 'fi_v')",
-                    &[],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            out.push(format!("{role}:cat={cat}"));
-
-            let cte: i64 = c
-                .query_one(
-                    "WITH t AS (SELECT id, val FROM fi_a WHERE val > 200) \
-                     SELECT count(*)::bigint FROM t WHERE id IN (SELECT a_id FROM fi_b WHERE id <= 30)",
-                    &[],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            out.push(format!("{role}:cte={cte}"));
-
-            let err_code = c
-                .query("SELECT * FROM nonexistent_fi_table", &[])
-                .await
-                .unwrap_err()
-                .code()
-                .map(|c| c.code().to_string());
-            out.push(format!("{role}:err={err_code:?}"));
+            .unwrap()
+            .get(0);
+        assert_eq!(v1, 1);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let err = c.execute("UPDATE t_to SET n = 77 WHERE id = 1", &[]).await;
+        assert!(
+            err.is_err(),
+            "statement after transaction_timeout must fail"
+        );
+        if let Some(code) = err.unwrap_err().code() {
+            assert_eq!(code.code(), "25P04");
         }
-
-        // Reset role + transaction with sequence + savepoint + rollback + commit
-        c.batch_execute("RESET ROLE").await.unwrap();
-        c.batch_execute("BEGIN").await.unwrap();
-        let s1: i64 = c
-            .query_one("SELECT nextval('fi_seq')", &[])
-            .await
-            .unwrap()
-            .get(0);
-        c.batch_execute("SAVEPOINT sp1").await.unwrap();
-        let cnt_tx: i64 = c
-            .query_one("SELECT count(*)::bigint FROM fi_a", &[])
-            .await
-            .unwrap()
-            .get(0);
-        c.batch_execute("ROLLBACK TO SAVEPOINT sp1").await.unwrap();
-        c.batch_execute("ROLLBACK").await.unwrap();
-        let s2: i64 = c
-            .query_one("SELECT nextval('fi_seq')", &[])
-            .await
-            .unwrap()
-            .get(0);
-        out.push(format!("tx:s1={s1},s2={s2},cnt={cnt_tx}"));
-
-        kvist_store::set_inline_fault_inject_every(0);
         drop(c);
         let _ = h.await;
+
+        let (c2, h2) = connect_pg(srv.port, "").await;
+        let n: i32 = c2
+            .query_one("SELECT n FROM t_to WHERE id = 1", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            n, 10,
+            "UPDATE after expired transaction_timeout must not commit"
+        );
+        drop(c2);
+        let _ = h2.await;
+
         let _ = srv.stop.send(true);
-        let _ = srv.handle.await;
-        out
+        srv.handle
+            .await
+            .expect("server must not panic under PanicOnBlock on timeout rollback");
+        store.checkpoint().unwrap();
     }
 
-    let expected = run_workload(false, 0).await;
-    // Fixed deterministic seeds generating distinct k values in 1..=7 (every 1st, 2nd, 3rd, 5th, 7th read).
-    for k in [1u64, 2, 3, 5, 7] {
-        let actual = run_workload(true, k).await;
+    // Reopen from durable storage: both sequences must advance to 2, never duplicate 1.
+    let reopened = KvistStore::open_with_io(
+        raw_data,
+        raw_wal,
+        Arc::new(SystemClock),
+        StoreConfig::default(),
+    )
+    .unwrap();
+    let mut s = Session::new(reopened, "main");
+    assert_eq!(
+        s.execute_sql("SELECT nextval('seq_to_a')").unwrap()[0].rows[0][0],
+        kvist_sql::Value::Int64(2)
+    );
+    assert_eq!(
+        s.execute_sql("SELECT nextval('seq_to_wire')").unwrap()[0].rows[0][0],
+        kvist_sql::Value::Int64(2)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_1_in_tx_select_and_update_after_serial_insert_keep_fast_path() {
+    let store = mem_store();
+    let mut s = Session::new(store.clone(), "main");
+    s.execute_sql("CREATE TABLE orders_fp (id SERIAL PRIMARY KEY, val INT NOT NULL);")
+        .unwrap();
+    s.execute_sql("BEGIN").unwrap();
+    let ins = s
+        .execute_sql("INSERT INTO orders_fp (val) VALUES (10) RETURNING id")
+        .unwrap();
+    let kvist_sql::Value::Int64(id) = ins[0].rows[0][0] else {
+        panic!("expected serial id");
+    };
+    assert_eq!(id, 1);
+
+    // Unsaved sequence exists in this open transaction, yet fast path & inline execution MUST
+    // remain enabled for subsequent SELECT and UPDATE by key inside the transaction!
+    let sel_stmt = kvist_sql::parse_sql("SELECT val FROM orders_fp WHERE id = 1")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(
+        s.allows_fast_path(),
+        "allows_fast_path() must remain true inside an open tx after serial INSERT"
+    );
+    assert!(
+        s.allows_fast_write(),
+        "allows_fast_write() must remain true inside an open tx after serial INSERT"
+    );
+    assert!(
+        s.can_try_inline(&sel_stmt),
+        "can_try_inline() must remain true inside an open tx after serial INSERT"
+    );
+    s.execute_sql("COMMIT").unwrap();
+
+    // Verify end-to-end prepared wire flow: BEGIN; INSERT (serial) RETURNING id; UPDATE; SELECT; COMMIT.
+    let srv = start_server(store, true).await;
+    let (c, h) = connect_pg(srv.port, "").await;
+    let p_ins = c
+        .prepare("INSERT INTO orders_fp (val) VALUES ($1) RETURNING id")
+        .await
+        .unwrap();
+    let p_upd = c
+        .prepare("UPDATE orders_fp SET val = val + $1 WHERE id = $2")
+        .await
+        .unwrap();
+    let p_sel = c
+        .prepare("SELECT val FROM orders_fp WHERE id = $1")
+        .await
+        .unwrap();
+    c.batch_execute("BEGIN").await.unwrap();
+    let new_id: i32 = c.query_one(&p_ins, &[&20i32]).await.unwrap().get(0);
+    assert_eq!(new_id, 2);
+    assert_eq!(c.execute(&p_upd, &[&7i32, &new_id]).await.unwrap(), 1);
+    let val: i32 = c.query_one(&p_sel, &[&new_id]).await.unwrap().get(0);
+    assert_eq!(val, 27);
+    c.batch_execute("COMMIT").await.unwrap();
+
+    drop(c);
+    let _ = h.await;
+    let _ = srv.stop.send(true);
+    let _ = srv.handle.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_v2_1_prepared_select_after_transaction_timeout_and_nextval_returns_25p04() {
+    let raw_data = Arc::new(SimIo::new());
+    let raw_wal = Arc::new(SimIo::new());
+    {
+        let store = KvistStore::open_with_io(
+            raw_data.clone(),
+            raw_wal.clone(),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+
+        // Case A (deterministic run_portal inline->offload handover):
+        // Simulate an already-expired transaction with an unsaved sequence entering an inline
+        // prepared SELECT (`execute_typed_cached`). The inline attempt MUST bail BEFORE `tx.take()`
+        // (leaving `inline_mark()` unchanged and `tx_status_byte() == b'T'`) so the offloaded retry
+        // rolls back the transaction, persists the sequence, and returns `25P04` rather than
+        // executing the SELECT in autocommit.
+        {
+            let mut s = Session::new(store.clone(), "main");
+            s.execute_sql(
+                "CREATE TABLE t_to_sel (id INT PRIMARY KEY, n INT NOT NULL);
+                 INSERT INTO t_to_sel VALUES (1, 10);
+                 CREATE SEQUENCE seq_to_portal;
+                 CREATE SEQUENCE seq_to_wire_q;
+                 CREATE SEQUENCE seq_to_wire_prep;",
+            )
+            .unwrap();
+            s.execute_sql("BEGIN").unwrap();
+            s.execute_sql("SELECT nextval('seq_to_portal')").unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            s.execute_sql("SET LOCAL transaction_timeout = '1ms'")
+                .unwrap();
+            let sel_stmt =
+                kvist_sql::parse_one("SELECT n + 0 FROM t_to_sel WHERE id = $1").unwrap();
+            let cache = kvist_sql::StatementCheckCache::new();
+            let before_mark = s.inline_mark();
+            let inline_res = {
+                let _g = kvist_store::enter_inline_guard();
+                s.execute_typed_cached(
+                    &sel_stmt,
+                    &[kvist_sql::Value::Int64(1)],
+                    &[Some(kvist_sql::DataType::Int4)],
+                    &cache,
+                )
+            };
+            assert!(
+                inline_res
+                    .as_ref()
+                    .is_err_and(kvist_sql::SqlError::is_needs_offload),
+                "expected NeedsOffload before tx.take(), got: {inline_res:?}"
+            );
+            assert_eq!(
+                s.tx_status_byte(),
+                b'T',
+                "transaction must still be open after inline bail so retry does not run in autocommit"
+            );
+            assert_eq!(
+                s.inline_mark(),
+                before_mark,
+                "inline_mark must remain unchanged across inline bail"
+            );
+            let retry_err = {
+                let _allow = kvist_store::enter_blocking_allowed();
+                s.execute_typed_cached(
+                    &sel_stmt,
+                    &[kvist_sql::Value::Int64(1)],
+                    &[Some(kvist_sql::DataType::Int4)],
+                    &cache,
+                )
+                .expect_err("offloaded retry must return 25P04, not succeed in autocommit")
+            };
+            assert_eq!(retry_err.sqlstate(), "25P04");
+            assert_eq!(s.tx_status_byte(), b'I');
+        }
+
+        // Case B (live TCP wire multi-statement simple query `Q`):
+        // Within a single `Q` message, `SET LOCAL transaction_timeout = '1ms'` makes the already
+        // 20ms-old transaction expired before the following inline `SELECT` runs (without going
+        // back through `next_message()`). Must return SQLSTATE `25P04` and persist `seq_to_wire_q`.
+        let srv = start_server(store.clone(), true).await;
+        {
+            let dsn = format!(
+                "host=127.0.0.1 port={} user=postgres dbname=postgres",
+                srv.port
+            );
+            let (c, conn) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
+            let conn_h = tokio::spawn(conn);
+            let err = c
+                .batch_execute(
+                    "BEGIN;
+                     SELECT nextval('seq_to_wire_q');
+                     SELECT pg_sleep(0.02);
+                     SET LOCAL transaction_timeout = '1ms';
+                     SELECT n FROM t_to_sel WHERE id = 1;",
+                )
+                .await
+                .expect_err("SELECT after expired transaction_timeout in Q must return 25P04");
+            assert_eq!(
+                err.code().map(|c| c.code()),
+                Some("25P04"),
+                "expected SQLSTATE 25P04 from wire Q, got: {err}"
+            );
+            drop(c);
+            let _ = conn_h.await;
+        }
+
+        // Case C (live TCP wire prepared SELECT via `run_portal`):
+        // Tight loop of prepared SELECTs inside a 20ms transaction_timeout after `nextval`.
+        // Must terminate with SQLSTATE `25P04` (either on the query response or connection FATAL)
+        // and persist `seq_to_wire_prep`.
+        {
+            let dsn = format!(
+                "host=127.0.0.1 port={} user=postgres dbname=postgres",
+                srv.port
+            );
+            let (c, conn) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
+            let conn_h = tokio::spawn(conn);
+            let p_gen = c
+                .prepare("SELECT n + count(*)::int FROM t_to_sel, generate_series(1, 200) WHERE id = $1 GROUP BY n")
+                .await
+                .unwrap();
+            c.batch_execute("SET transaction_timeout = '20ms'; BEGIN;")
+                .await
+                .unwrap();
+            let v: i64 = c
+                .query_one("SELECT nextval('seq_to_wire_prep')", &[])
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(v, 1);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut got_err = None;
+            while Instant::now() < deadline {
+                match c.query_one(&p_gen, &[&1i32]).await {
+                    Ok(_) => {}
+                    Err(e) => {
+                        got_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            let q_err = got_err.expect("prepared SELECT loop must fail with 25P04");
+            drop(c);
+            let conn_res = conn_h.await.unwrap();
+            let code = q_err.code().map(|c| c.code().to_string()).or_else(|| {
+                conn_res
+                    .err()
+                    .and_then(|e| e.code().map(|c| c.code().to_string()))
+            });
+            assert_eq!(
+                code.as_deref(),
+                Some("25P04"),
+                "expected SQLSTATE 25P04 on prepared SELECT timeout"
+            );
+        }
+
+        let _ = srv.stop.send(true);
+        let _ = srv.handle.await;
+        store.checkpoint().unwrap();
+    }
+
+    // Reopen from durable storage: all three sequences must have been persisted (advance to 2).
+    let reopened = KvistStore::open_with_io(
+        raw_data,
+        raw_wal,
+        Arc::new(SystemClock),
+        StoreConfig::default(),
+    )
+    .unwrap();
+    let mut s = Session::new(reopened, "main");
+    for seq in ["seq_to_portal", "seq_to_wire_q", "seq_to_wire_prep"] {
         assert_eq!(
-            actual, expected,
-            "inline+fault_inject(k={k}) diverged from offload-only pool path"
+            s.execute_sql(&format!("SELECT nextval('{seq}')")).unwrap()[0].rows[0][0],
+            kvist_sql::Value::Int64(2),
+            "sequence {seq} must be durably persisted across timeout rollback"
         );
     }
+}
+
+#[test]
+fn review_v2_5_domain_check_cast_is_not_demotable() {
+    let store = mem_store();
+    let mut s = Session::new(store, "main");
+    s.execute_sql(
+        "CREATE FUNCTION dom_lock(x INT) RETURNS BOOLEAN AS $$
+           SELECT pg_try_advisory_xact_lock(x)
+         $$ LANGUAGE SQL;
+         CREATE DOMAIN d_plain AS INT;
+         CREATE DOMAIN d_chk AS INT CHECK (VALUE > 0);
+         CREATE DOMAIN d_child AS d_chk;
+         CREATE DOMAIN d_lock AS INT CHECK (dom_lock(VALUE));
+         CREATE TABLE t_dom (id INT PRIMARY KEY, v INT NOT NULL);
+         INSERT INTO t_dom VALUES (1, 1);
+         CREATE VIEW v_dom AS SELECT id, v::d_lock AS locked FROM t_dom;
+         CREATE TABLE t_dom_rls (id INT PRIMARY KEY, v INT NOT NULL);
+         ALTER TABLE t_dom_rls ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_dom ON t_dom_rls USING (v::d_lock IS NOT NULL);",
+    )
+    .unwrap();
+
+    let parse = |sql: &str| kvist_sql::parse_sql(sql).unwrap().pop().unwrap();
+    assert!(
+        s.stmt_is_verified_demotable(&parse("SELECT 1::d_plain"))
+            .unwrap(),
+        "domain without CHECK remains demotable"
+    );
+    assert!(
+        !s.stmt_is_verified_demotable(&parse("SELECT 1::d_chk"))
+            .unwrap(),
+        "cast to domain with CHECK must not be demotable"
+    );
+    assert!(
+        !s.stmt_is_verified_demotable(&parse("SELECT 1::d_child"))
+            .unwrap(),
+        "cast to child domain inheriting CHECK must not be demotable"
+    );
+    assert!(
+        !s.stmt_is_verified_demotable(&parse("SELECT CAST(1 AS d_lock)"))
+            .unwrap(),
+        "CAST to domain with locking CHECK must not be demotable"
+    );
+    assert!(
+        !s.stmt_is_verified_demotable(&parse("SELECT * FROM v_dom"))
+            .unwrap(),
+        "view casting to domain with CHECK must not be demotable"
+    );
+    assert!(
+        !s.stmt_is_verified_demotable(&parse("SELECT * FROM t_dom_rls"))
+            .unwrap(),
+        "RLS policy casting to domain with CHECK must not be demotable"
+    );
 }

@@ -146,6 +146,7 @@ mod tests {
     ///   outside the statement, OR
     /// - `GUARDED_SIDE_EFFECT_VOLATILES`: mutates session/store/RNG/lock/sequence/reactive state
     ///   and MUST call `before_side_effect` and return `false` from `function_is_demotable_read`.
+    ///
     /// Adding a new volatile builtin without classifying and guarding it fails this test.
     #[test]
     fn all_volatile_builtins_are_audited_for_inline_safety() {

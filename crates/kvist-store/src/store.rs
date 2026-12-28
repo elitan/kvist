@@ -6088,6 +6088,31 @@ impl KvistStore {
         }
     }
 
+    /// Lock-free hint of whether writeback backpressure would block a commit for `tier`.
+    #[inline]
+    pub fn would_throttle(&self, tier: WriteTier) -> bool {
+        self.shared.writeback.would_throttle(tier)
+    }
+
+    /// Lock-free hint of whether writeback backpressure would block a commit on `branch_id`
+    /// (also honoring `hint_tier` if the caller already knows it is [`WriteTier::Standard`]).
+    ///
+    /// In the common case (`dirty < standard_limit` or `dirty >= limit`) this does two relaxed
+    /// atomic loads with no locks. Only when dirty pages are in the middle `[standard_limit, limit)`
+    /// band AND a `Protected` write occurred within the active window does it check the branch tier.
+    #[inline]
+    pub fn would_throttle_for_branch(&self, branch_id: Option<u64>, hint_tier: WriteTier) -> bool {
+        match self.shared.writeback.throttle_state() {
+            Some(would) => would,
+            None => {
+                matches!(hint_tier, WriteTier::Standard)
+                    || (self.shared.standard_branch_count.load(Ordering::Acquire) > 0
+                        && branch_id
+                            .is_some_and(|id| self.shared.standard_branches.lock().contains(&id)))
+            }
+        }
+    }
+
     /// Set the default per-branch CoW delta byte quota for branches without an explicit override.
     /// `None` disables the default quota (unlimited).
     pub fn set_default_branch_quota(&self, max_bytes: Option<u64>) {
