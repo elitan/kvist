@@ -2650,10 +2650,10 @@ fn query_uses_stable_session(q: &Query) -> bool {
             Expr::Function { name, .. } if is_stable_session_function(name) => return true,
             Expr::Subquery(q)
             | Expr::Exists { subquery: q, .. }
-            | Expr::InSubquery { subquery: q, .. } => {
-                if query_uses_stable_session(q) {
-                    return true;
-                }
+            | Expr::InSubquery { subquery: q, .. }
+                if query_uses_stable_session(q) =>
+            {
+                return true;
             }
             _ => {}
         }
@@ -2735,10 +2735,10 @@ impl SettingsCheck<'_> {
             }
             Expr::Subquery(q)
             | Expr::Exists { subquery: q, .. }
-            | Expr::InSubquery { subquery: q, .. } => {
-                if self.query(q) {
-                    return true;
-                }
+            | Expr::InSubquery { subquery: q, .. }
+                if self.query(q) =>
+            {
+                return true;
             }
             _ => {}
         }
