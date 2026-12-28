@@ -98,6 +98,7 @@ mod functions;
 mod joined_table;
 mod joins;
 mod known_keys;
+mod known_sets;
 mod known_values;
 mod levels;
 mod merge;
@@ -5170,9 +5171,16 @@ impl Session {
             None => None,
         };
         let found = match (&by_key, &plan, scan_where.as_deref()) {
-            (None, Some(ScanPlan::SeqScan { .. }), Some(wc)) if !with_ctid => {
-                self.scan_matching((schema, &names, &types), wc, None, None, None, params, ctes)?
-            }
+            (None, Some(ScanPlan::SeqScan { .. }), Some(wc)) if !with_ctid => self.scan_matching(
+                (schema, &names, &types),
+                wc,
+                None,
+                None,
+                None,
+                params,
+                ctes,
+                true,
+            )?,
             _ => None,
         };
         let is_checked = found.as_ref().is_some_and(|f| f.is_checked);
@@ -8326,7 +8334,17 @@ impl Session {
             ) => {
                 let columns = columns_view.as_ref().map(|v| &v.columns);
                 let from = (tbl, &names[..], &types[..]);
-                self.scan_matching(from, wc, columns, snapshot, max_bytes, params, ctes)
+                let may_have_sets = !is_as_of && (limit.is_none() || !own_order_by.is_empty());
+                self.scan_matching(
+                    from,
+                    wc,
+                    columns,
+                    snapshot,
+                    max_bytes,
+                    params,
+                    ctes,
+                    may_have_sets,
+                )
             }
             _ => Ok(None),
         };

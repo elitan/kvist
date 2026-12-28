@@ -11,6 +11,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
+use super::known_sets::Check;
 use super::levels::for_each_column;
 use super::select::for_each_child;
 use super::stream::{holds, mark_columns};
@@ -18,7 +19,7 @@ use super::*;
 
 /// How deep a condition may be nested, where a function counts as several levels. The stack of the
 /// threads is much smaller than that of the session.
-const MAX_DEPTH: usize = 128;
+pub(super) const MAX_DEPTH: usize = 128;
 const DEPTH_OF_FUNCTION: usize = 8;
 
 /// Built-in functions that only look at their arguments. All others need the session, the clock or
@@ -69,7 +70,7 @@ const SOMETIMES_ROW_FUNCTIONS: &[&str] = &[
 #[cfg(test)]
 thread_local! {
     /// How many rows the scans of this thread have found here, and whether all conditions were checked.
-    static FOUND: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) };
+    pub(super) static FOUND: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// A table, with the names and types of its columns.
@@ -159,7 +160,7 @@ pub(super) struct Matching {
 
 /// The first conditions of a `WHERE`, up to one that a thread without a session can't check.
 struct RowCheck<'a> {
-    conditions: Vec<Condition<'a>>,
+    conditions: Vec<Check<'a>>,
     is_complete: bool,
     /// The columns that they use, and one past the last.
     columns: Vec<bool>,
@@ -168,6 +169,7 @@ struct RowCheck<'a> {
     types: &'a [DataType],
     params: &'a [Value],
     branch: &'a str,
+    interrupt: &'a Interrupt,
 }
 
 impl RowCheck<'_> {
@@ -177,8 +179,8 @@ impl RowCheck<'_> {
             types: self.types,
             ..RowEnv::empty(self.params, self.branch)
         };
-        for (compiled, expr) in &self.conditions {
-            if !holds(compiled.as_ref(), expr, row, &env)? {
+        for c in &self.conditions {
+            if !c.holds(row, &env, self.interrupt)? {
                 return Ok(false);
             }
         }
@@ -202,12 +204,16 @@ impl Session {
         max_bytes: Option<usize>,
         params: &[Value],
         ctes: &CteMap,
+        // Not if a few rows are enough: these may not be worth a set.
+        may_have_sets: bool,
     ) -> SqlResult<Option<Matching>> {
         // A live query notes each key that it reads.
         if self.is_tracking_reads() {
             return Ok(None);
         }
-        let Some(check) = self.row_check(where_clause, (names, types), params, ctes) else {
+        let source = (table, names, types);
+        let check = self.row_check(source, where_clause, params, ctes, may_have_sets)?;
+        let Some(check) = check else {
             return Ok(None);
         };
         let decoder = RowDecoder::new(table);
@@ -280,31 +286,35 @@ impl Session {
         }))
     }
 
-    /// `None` if the first condition already needs more than the row.
+    /// `None` if the first condition already needs more than a thread has.
     fn row_check<'a>(
         &'a self,
+        (table, names, types): Source<'a>,
         where_clause: &'a Expr,
-        (names, types): (&'a [(Option<String>, String)], &'a [DataType]),
         params: &'a [Value],
         ctes: &CteMap,
-    ) -> Option<RowCheck<'a>> {
+        may_have_sets: bool,
+    ) -> SqlResult<Option<RowCheck<'a>>> {
         let mut conjuncts = Vec::new();
         split_and_conjuncts(where_clause, &mut conjuncts);
         let all = conjuncts.len();
+        // With an outer row, this would run for each of them.
+        let may_have_sets = may_have_sets && self.outer().is_empty();
         // Those after it may have effects, or fail, for a row that it leaves out.
-        let conditions: Vec<Condition> =
+        let conditions: Vec<Check> =
             (self.compile_conditions(conjuncts, names, params, Some(ctes)))
                 .into_iter()
-                .take_while(|(_, c)| is_row_expr(c, names, MAX_DEPTH))
+                .map_while(|(_, c)| Check::new(c, names, params, may_have_sets))
                 .collect();
+        let conditions = self.with_known_sets(table, conditions, (names, types), params, ctes)?;
         if conditions.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mut columns = vec![false; names.len()];
-        for (_, c) in &conditions {
-            mark_columns(c, names, &mut columns);
+        for c in &conditions {
+            c.mark_columns(names, &mut columns);
         }
-        Some(RowCheck {
+        Ok(Some(RowCheck {
             is_complete: conditions.len() == all,
             conditions,
             end: columns.iter().rposition(|&c| c).map_or(0, |i| i + 1),
@@ -313,7 +323,8 @@ impl Session {
             types,
             params,
             branch: &self.branch,
-        })
+            interrupt: &self.interrupt,
+        }))
     }
 }
 
@@ -437,9 +448,14 @@ impl Session {
     }
 }
 
+/// Can a thread that reads a table check `condition` on its columns?
+pub(super) fn is_row_condition(condition: &Expr, names: &[(Option<String>, String)]) -> bool {
+    is_row_expr(condition, names, MAX_DEPTH)
+}
+
 /// Can a thread that knows no more of the session than [`thread_state`] compute this, with the result
 /// that the usual way has? `depth` is how many levels may follow.
-fn is_row_expr(e: &Expr, names: &[(Option<String>, String)], depth: usize) -> bool {
+pub(super) fn is_row_expr(e: &Expr, names: &[(Option<String>, String)], depth: usize) -> bool {
     let is_column = |table: Option<&String>, name: &str| {
         names.iter().any(|(q, n)| {
             let of_table = |t: &String| q.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(t));
@@ -698,8 +714,8 @@ mod tests {
                 "name ILIKE '%99' AND at < now() - interval '1 day'",
                 (20, true),
             ),
-            // Up to a condition that needs the session.
-            ("name ILIKE '%99' AND id IN (SELECT id FROM t)", (20, false)),
+            // A subquery has run before. Up to a condition that needs the session.
+            ("name ILIKE '%99' AND id IN (SELECT id FROM t)", (20, true)),
             ("name ILIKE '%99' AND random() >= 0 AND n = 5", (20, false)),
         ] {
             let sql = format!("SELECT name FROM t WHERE {condition}");
