@@ -651,14 +651,14 @@ pub(crate) fn reject_calls(expr: &Expr, place: &str) -> SqlResult<()> {
 }
 
 /// Whether all aggregates/grouping ops in `expr` are about tables that are neither in `from` nor `joins`.
-fn only_outer_aggregates(expr: &Expr, from: &[TableFactor], joins: &[Join]) -> bool {
+pub(crate) fn only_outer_aggregates(expr: &Expr, from: &[TableFactor], joins: &[Join]) -> bool {
     fn is_own(expr: &Expr, from: &[TableFactor], joins: &[Join]) -> bool {
         let mut columns = 0;
         let mut outer = 0;
         for_each_name(expr, &mut |name| {
             columns += 1;
             let mut sources = from.iter().chain(joins.iter().map(|j| &j.right));
-            let is_outer = name.len() > 1 && !sources.any(|f| may_have(f, name));
+            let is_outer = name.len() > 1 && !sources.any(|f| definitely_has(f, name));
             outer += usize::from(is_outer);
         });
         columns == 0 || outer < columns
@@ -673,6 +673,33 @@ fn only_outer_aggregates(expr: &Expr, from: &[TableFactor], joins: &[Join]) -> b
     all
 }
 
+/// Whether `name`, that of a column with its table, is known to be of `factor` without
+/// `search_path`. An unqualified table could be in another schema, so it does not match a
+/// schema-qualified name here.
+fn definitely_has(factor: &TableFactor, name: &[String]) -> bool {
+    if let Some((from, joins)) = factor.as_joins() {
+        return (from.iter())
+            .chain(joins.iter().map(|j| &j.right))
+            .any(|f| definitely_has(f, name));
+    }
+    let [schemas @ .., table, _] = name else {
+        return false;
+    };
+    may_be_named(factor, table)
+        && match (schemas.last(), factor) {
+            (
+                Some(schema),
+                TableFactor::Table {
+                    schema: Some(of),
+                    alias: None,
+                    ..
+                },
+            ) => of.eq_ignore_ascii_case(schema),
+            (Some(_), _) => false,
+            (None, _) => true,
+        }
+}
+
 /// Whether `name`, that of a column with its table, may be that of a column of `factor`.
 fn may_have(factor: &TableFactor, name: &[String]) -> bool {
     if let Some((from, joins)) = factor.as_joins() {
@@ -685,10 +712,16 @@ fn may_have(factor: &TableFactor, name: &[String]) -> bool {
     };
     may_be_named(factor, table)
         && match (schemas.last(), factor) {
-            (Some(schema), TableFactor::Table { schema: of, .. }) => {
-                of.as_ref().is_none_or(|of| of.eq_ignore_ascii_case(schema))
-            }
-            _ => true,
+            (
+                Some(schema),
+                TableFactor::Table {
+                    schema: of,
+                    alias: None,
+                    ..
+                },
+            ) => of.as_ref().is_none_or(|of| of.eq_ignore_ascii_case(schema)),
+            (Some(_), _) => false,
+            (None, _) => true,
         }
 }
 
@@ -5391,7 +5424,7 @@ impl Parser {
             let names_table_before = |on: &Expr| {
                 let mut found = false;
                 for_each_name(on, &mut |name| {
-                    found |= has_name(&first, &joins, name) && !has_name(&table, &own, name);
+                    found |= has_name(&first, &joins, name);
                 });
                 found
             };

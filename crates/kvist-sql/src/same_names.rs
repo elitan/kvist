@@ -336,6 +336,12 @@ impl Settler<'_> {
             .collect::<Vec<_>>();
         self.items(&mut sel.projection)?;
         self.exprs(sel.where_clause.iter_mut().chain(&mut sel.having))?;
+        if self.is_ready
+            && let Some(wc) = &sel.where_clause
+            && !crate::parser::only_outer_aggregates(wc, &sel.from, &sel.joins)
+        {
+            crate::parser::reject_calls(wc, "WHERE")?;
+        }
         let mut res = Ok(());
         sel.for_each_group_expr_mut(&mut |e| {
             if res.is_ok() {

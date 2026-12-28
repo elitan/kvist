@@ -225,3 +225,61 @@ fn stored_names_of_older_versions_still_work() {
     run(&mut s, "INSERT INTO c VALUES (1)");
     assert_eq!(code(&mut s, "INSERT INTO c VALUES (0)"), "23514");
 }
+
+#[test]
+fn unqualified_table_is_not_guessed_to_match_a_schema() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE SCHEMA s3;
+         CREATE TABLE s1.a (id int PRIMARY KEY);
+         CREATE TABLE s1.o (id int PRIMARY KEY, k int);
+         CREATE TABLE s2.o (id int PRIMARY KEY, k int);
+         CREATE TABLE s3.o (id int PRIMARY KEY, k int);
+         INSERT INTO s1.a VALUES (1), (2), (3), (4);
+         INSERT INTO s1.o VALUES (1, 10), (2, 20), (3, 10), (4, 30);
+         INSERT INTO s2.o VALUES (1, 10), (2, 30), (3, 20), (5, 10);
+         INSERT INTO s3.o VALUES (1, 20), (2, 10), (4, 10), (6, 30);",
+    );
+    // In `s2.o, o JOIN s1.a ON s2.o.id = s1.a.id`, `o` is `s3.o`, so `ON` cannot see the inner
+    // `s2.o` before the comma and must correlate with the outer `s2.o` (keeps id = 5).
+    run(&mut s, "SET search_path = s3, s1, s2");
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s2.o.id, s3.o.id, s1.a.id FROM s2.o, o JOIN s1.a ON s2.o.id = s1.a.id",
+        ),
+        "42P01",
+    );
+    run(
+        &mut s,
+        "DELETE FROM s2.o WHERE EXISTS (SELECT 1 FROM s2.o, o JOIN s1.a ON s2.o.id = s1.a.id)",
+    );
+    assert_eq!(q(&mut s, "SELECT id FROM s2.o ORDER BY id"), "5");
+
+    // Outer aggregate in `HAVING` when the inner table is unqualified (`o` is `s1.o`, not `s2.o`).
+    run(&mut s, "INSERT INTO s2.o VALUES (1, 10), (2, 30), (3, 20)");
+    run(&mut s, "SET search_path = s1, s2, s3");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT s2.o.k FROM s2.o GROUP BY s2.o.k
+             HAVING EXISTS (SELECT 1 FROM o WHERE o.id = count(s2.o.id)) ORDER BY 1",
+        ),
+        "10;20;30",
+    );
+    // When `o` resolves to `s2.o`, the aggregate belongs to the inner `WHERE` and must fail.
+    run(&mut s, "SET search_path = s2, s1, s3");
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s2.o.k FROM s2.o GROUP BY s2.o.k
+             HAVING EXISTS (SELECT 1 FROM o WHERE o.id = count(s2.o.id))",
+        ),
+        "42803",
+    );
+    assert_eq!(
+        code(&mut s, "SELECT 1 FROM o WHERE count(s2.o.id) > 0"),
+        "42803"
+    );
+}
