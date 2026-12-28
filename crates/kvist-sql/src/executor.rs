@@ -105,6 +105,7 @@ mod fast;
 mod filtered_first;
 mod first_table;
 mod functions;
+mod group_skip;
 mod hashed_rows;
 mod in_lookup;
 mod index_count;
@@ -154,6 +155,7 @@ mod view_binding;
 mod view_deps;
 mod window_limit;
 mod window_order_limit;
+mod window_topn;
 mod windows;
 mod writes;
 
@@ -6597,20 +6599,7 @@ impl Session {
         // Without it, the scan does not know that its order matters.
         let offer = offer.filter(|_| scan_order.is_some());
         let scan_order = scan_order.unwrap_or_default();
-        if let Some(res) = self.try_exec_window_limit(
-            body,
-            &plan,
-            &query.order_by,
-            &scan_order,
-            &enum_keys,
-            (lim_val, off_val),
-            limit_hint,
-            params,
-            ctes,
-        )? {
-            return Ok(res);
-        }
-        if let Some(res) = self.try_exec_ordered_window_limit(
+        if let Some(res) = self.try_exec_window_fast_paths(
             body,
             &plan,
             &query.order_by,

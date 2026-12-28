@@ -1751,3 +1751,42 @@ fn ordered_window_limit_uses_bounded_memory() {
         assert_eq!(out.lines().count(), 20, "{sql}");
     }
 }
+
+/// Newest-row-per-group queries with an index on (a, b) jump from group to group in O(G*k) memory.
+#[test]
+fn window_topn_group_skip_uses_bounded_memory() {
+    const ROWS: usize = 30_000;
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        &format!(
+            "CREATE TABLE wt (id INT8 PRIMARY KEY, a INT8, b INT8, x INT8, pad TEXT);
+             INSERT INTO wt SELECT i, (i - 1) % 100, ((i * 7919) % {ROWS}) / 4, (i % 50) + 1,
+                 repeat('p', 120)
+             FROM generate_series(1, {ROWS}) i;
+             CREATE INDEX idx_wt_ab ON wt (a, b);"
+        ),
+    );
+    let _ = rows(
+        &mut s,
+        "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY a ORDER BY b DESC) rn FROM wt) s WHERE rn = 1 LIMIT 1",
+    );
+    let out1 = small(
+        &mut s,
+        "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY a ORDER BY b DESC) rn FROM wt) s WHERE rn = 1",
+        4 * MB,
+    );
+    assert_eq!(out1.lines().count(), 100);
+    let out3 = small(
+        &mut s,
+        "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY a ORDER BY b DESC) rn FROM wt) s WHERE rn <= 3",
+        4 * MB,
+    );
+    assert_eq!(out3.lines().count(), 300);
+    let out_lim = small(
+        &mut s,
+        "SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY a ORDER BY b DESC) rn FROM wt) s WHERE rn = 1 ORDER BY a LIMIT 20",
+        2 * MB,
+    );
+    assert_eq!(out_lim.lines().count(), 20);
+}

@@ -37,6 +37,7 @@ mod tests {
     const OWN: &[&str] = &[
         "ASKED",
         "BEFORE_WINDOW_ORDER_SCAN",
+        "BEFORE_WINDOW_TOPN_SCAN",
         "BETWEEN_WINDOW_READS",
         "BUDGET",
         "CACHE",
@@ -48,6 +49,7 @@ mod tests {
         "DISABLE_STREAMING_AGG",
         "DISABLE_WINDOW_LIMIT",
         "DISABLE_WINDOW_ORDER_LIMIT",
+        "DISABLE_WINDOW_TOPN",
         "EARLY_PLANS",
         "FOLDED",
         "FORCE_FULL_COMMIT_CHECKS",
@@ -76,6 +78,7 @@ mod tests {
         "VOLATILE_CALLS",
         "WINDOW_LIMIT_HITS",
         "WINDOW_ORDER_LIMIT_HITS",
+        "WINDOW_TOPN_HITS",
         "WORK",
         "ZONED",
     ];
