@@ -28,6 +28,7 @@ use crate::executor::{
 use crate::interrupt::Interrupt;
 use crate::key_lookup::{KeyLookup, KnownRows, find_key_lookup, has_one_key_per_value, is_rounded};
 use crate::multimodal::VectorMetric;
+use crate::partial_index::lists_all;
 use crate::range_scan::cheapest_scan;
 use crate::stored_times::{has_times, is_time, passes_times, pin_times, uses_session_zone};
 use crate::time_zone;
@@ -445,13 +446,10 @@ fn plan_by_rules(
         };
     }
 
-    // 4. Secondary B-Tree equality lookup on the leading column (skip partial and expression indexes)
-    for idx in &schema.indexes {
-        if idx.method == IndexMethod::BTree
-            && idx.where_clause.is_none()
-            && idx.expressions.is_empty()
-            && let Some(&first_col) = idx.columns.first()
-        {
+    // 4. Secondary B-Tree equality lookup on the leading column (skip expression indexes)
+    let lists_all = |idx: &&IndexSchema| lists_all(idx, schema, alias, where_clause, env);
+    for idx in schema.indexes.iter().filter(lists_all) {
+        if let Some(&first_col) = idx.columns.first() {
             let idx_col = &schema.columns[first_col].name;
             if let Some((_, val_expr)) = eq_preds
                 .iter()
@@ -532,12 +530,9 @@ fn plan_by_rules(
         return plan;
     }
 
-    // 7. Secondary B-Tree Range Scan (skip partial & expression indexes)
-    for idx in &schema.indexes {
-        if idx.method == IndexMethod::BTree
-            && idx.where_clause.is_none()
-            && idx.expressions.is_empty()
-            && idx.columns.len() == 1
+    // 7. Secondary B-Tree Range Scan (skip expression indexes)
+    for idx in schema.indexes.iter().filter(lists_all) {
+        if idx.columns.len() == 1
             && let Some(&cidx) = idx.columns.first()
             && has_sorted_column_keys(&schema.columns[cidx])
         {
@@ -1235,8 +1230,16 @@ fn format_explain_select(
                     let wc = wc.as_ref();
                     let lim_hint = lim_hint.filter(|_| sel.joins.is_empty());
                     let base = plan_table_scan(planning, &schema, alias, wc, &order_by, lim_hint)?;
-                    plan_ordered_scan(&schema, alias, wc, &order_by, lim_hint, &base)
-                        .map_or_else(|| base.describe(), |scan| scan.describe())
+                    plan_ordered_scan(
+                        Some(planning),
+                        &schema,
+                        alias,
+                        wc,
+                        &order_by,
+                        lim_hint,
+                        &base,
+                    )
+                    .map_or_else(|| base.describe(), |scan| scan.describe())
                 } else {
                     format!("VirtualScan on {name}")
                 };

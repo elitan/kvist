@@ -1,0 +1,1051 @@
+//! A partial index must only be used if it has all rows that a query asks for. Then the query must
+//! find what a scan finds, and read little more than those rows.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::{q, rows, run, sess, store};
+use kvist_sql::{Session, Value, parse_one};
+use kvist_store::KvistStore;
+use rand::prelude::*;
+use rand::rngs::StdRng;
+
+/// The rows, or the error.
+fn outcome(s: &mut Session, sql: &str, ordered: bool) -> Result<Vec<String>, &'static str> {
+    let in_tx = s.tx_status_byte() != b'I';
+    if in_tx {
+        run(s, "SAVEPOINT before");
+    }
+    let res = s.execute_sql(sql).map_err(|e| e.sqlstate());
+    if in_tx && res.is_err() {
+        run(s, "ROLLBACK TO before");
+    }
+    let row = |r: &Vec<Value>| r.iter().map(Value::to_string).collect::<Vec<_>>().join("|");
+    let mut rows: Vec<_> = res?.last().unwrap().rows.iter().map(row).collect();
+    if !ordered {
+        rows.sort();
+    }
+    Ok(rows)
+}
+
+fn explain(s: &mut Session, sql: &str) -> String {
+    outcome(s, &format!("EXPLAIN {sql}"), true)
+        .unwrap_or_default()
+        .join("\n")
+}
+
+/// The pages of tables and indexes that a query visits.
+fn pages(st: &KvistStore, s: &mut Session, sql: &str) -> u64 {
+    let visited = || st.stats().cache_hits + st.stats().cache_misses;
+    // The first time also reads the catalog.
+    run(s, sql);
+    let before = visited();
+    run(s, sql);
+    visited() - before
+}
+
+/// `few` and `copy` have the same rows. Nearly all have only an `id`.
+fn few_values(s: &mut Session) {
+    let columns = "id INT PRIMARY KEY, k INT, i INT, b BIGINT, n NUMERIC, f FLOAT8, r REAL, t TEXT, c CHAR(4),
+        v VARCHAR(4), a BOOL, d DATE, ts TIMESTAMPTZ";
+    run(
+        s,
+        &format!(
+            "CREATE TABLE few ({columns}); CREATE TABLE copy ({columns});
+             INSERT INTO few (id) SELECT i FROM generate_series(1, 400) i;
+             INSERT INTO few SELECT 400 + i, i, i % 4, 9007199254740990 + i, (i % 5) / 2.0,
+                 (ARRAY['NaN', '-0', '0', '0.1', '1', 'Infinity', '-1'])[i % 7 + 1]::float8, i / 10.0,
+                 (ARRAY['a', 'b', 'a ', 'A', ''])[i % 5 + 1], (ARRAY['a', 'b', 'a '])[i % 3 + 1],
+                 (ARRAY['a', 'b', 'a '])[i % 3 + 1], i % 2 = 0, '2025-01-01'::date + i % 3,
+                 '2025-01-01 00:00+00'::timestamptz + i * interval '6 hours'
+                 FROM generate_series(1, 12) i;
+             INSERT INTO copy SELECT * FROM few"
+        ),
+    );
+}
+
+#[test]
+fn only_an_index_with_all_rows_is_used() {
+    let st = store();
+    let mut s = sess(&st);
+    few_values(&mut s);
+    // The condition of the index, those that allow no other rows, and those that do.
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            "n = 1",
+            &[
+                "n = 1",
+                "n = 1.0",
+                "1.00 = n",
+                "n = '1'",
+                "n IN (1.0)",
+                "n = 1 AND k > 3",
+                "few.n = 1",
+            ],
+            &[
+                "n = 2",
+                "n >= 1",
+                "n = 1 OR k = 3",
+                "NOT n = 1",
+                "n IN (1, 2)",
+                "k = 1",
+                "n = NULL",
+                "n = k",
+            ],
+        ),
+        (
+            "n > 1",
+            &[
+                "n > 1",
+                "n > 1.5",
+                "n = 2",
+                "n >= 1.01",
+                "n IN (2, 1.5)",
+                "n BETWEEN 1.5 AND 9",
+                "2 < n",
+                "n = 'NaN'",
+                "n = 1.5 OR n = 2",
+                "n > 1 AND n < 9",
+                "(n > 2 OR n = 2) AND k > 0",
+            ],
+            &[
+                "n >= 1",
+                "n > 0.5",
+                "n = 1",
+                "n < 5",
+                "n IN (1, 2)",
+                "n BETWEEN 1 AND 9",
+                "n <> 1",
+                "n = 2 OR k = 1",
+                "n IS NOT NULL",
+                "NOT n > 1",
+                "n NOT BETWEEN -5 AND 9",
+                "n NOT IN (0, 1)",
+            ],
+        ),
+        (
+            "n BETWEEN 1 AND 2",
+            &[
+                "n BETWEEN 1 AND 2",
+                "n = 1.5",
+                "n >= 1 AND n <= 2",
+                "n IN (1, 2)",
+                "n BETWEEN 1.1 AND 1.9",
+            ],
+            &["n >= 1", "n <= 2", "n BETWEEN 1 AND 3", "n BETWEEN 0 AND 2"],
+        ),
+        (
+            "f >= 0",
+            &[
+                "f = 0",
+                "f = '-0'::float8",
+                "f > 0",
+                "f = 'NaN'",
+                "f >= '-0'",
+            ],
+            &["f > -1", "f < 5"],
+        ),
+        (
+            "f > 0",
+            &["f > 0", "f = 'NaN'", "f = 1"],
+            &["f = 0", "f = '-0'", "f >= '-0'"],
+        ),
+        (
+            "f < 5",
+            &["f < 5", "f = 1", "f < 0"],
+            &["f = 'NaN'", "f <= 5", "f < 'NaN'"],
+        ),
+        (
+            "i <> 1",
+            &["i <> 1", "i = 2", "i > 1", "i < 1", "i IN (0, 2)"],
+            &["i > 0", "i IN (0, 1)", "i IS NOT NULL", "i >= 1"],
+        ),
+        (
+            "i > 1",
+            &["i > 1", "i = 2", "i > 2"],
+            &["i > 0.5", "i >= 1", "i > 1 OR true"],
+        ),
+        // More digits than a `FLOAT` has.
+        (
+            "b > 9007199254740992",
+            &["b > 9007199254740992", "b = 9007199254740993"],
+            &["b > 9007199254740992::float8", "b > 9007199254740991"],
+        ),
+        (
+            "t = 'a'",
+            &[
+                "t = 'a'",
+                "'a' = t",
+                "t IN ('a')",
+                "t = 'a' AND lower(t) = 'a'",
+            ],
+            &[
+                "t = 'a '",
+                "t = 'A'",
+                "lower(t) = 'a'",
+                "t LIKE 'a'",
+                "t > 'a'",
+            ],
+        ),
+        (
+            "t IN ('a', 'b')",
+            &["t = 'a'", "t IN ('b', 'a')", "t = 'a' OR t = 'b'"],
+            &[
+                "t IN ('a', 'c')",
+                "t = 'c'",
+                "t = 'a' OR k = 1",
+                "t NOT IN ('a', 'b')",
+            ],
+        ),
+        (
+            "t = 'a' OR i = 2",
+            &["t = 'a'", "i = 2", "i = 2 OR t = 'a'", "t = 'a' AND k = 5"],
+            &["i = 3", "t = 'a' OR i = 3"],
+        ),
+        (
+            "t = 'a' AND i > 0",
+            &["i = 2 AND t = 'a'", "t = 'a' AND k > 1 AND i > 0"],
+            &["t = 'a'", "i > 0", "t = 'a' OR i > 0"],
+        ),
+        (
+            "t IS NOT NULL",
+            &[
+                "t IS NOT NULL",
+                "t = 'a'",
+                "t > ''",
+                "t LIKE 'a%'",
+                "t IN ('a', 'b')",
+                "t BETWEEN 'a' AND 'b'",
+                "t <> 'a'",
+                "t = v",
+            ],
+            &[
+                "t IS NULL",
+                "t IS DISTINCT FROM 'a'",
+                "coalesce(t, 'a') = 'a'",
+                "k = 1",
+                "t = 'a' OR k = 1",
+                "(t = 'a') IS NOT TRUE",
+            ],
+        ),
+        (
+            "i IS NOT NULL",
+            &["i = 1", "i < 5", "i > 1.5"],
+            &["i IS NOT DISTINCT FROM NULL", "i + 1 IS NULL"],
+        ),
+        (
+            "t = 'a' AND i IS NULL",
+            &["i IS NULL AND t = 'a'"],
+            &[
+                "t = 'a'",
+                "t = 'a' AND i IS NOT NULL",
+                "t = 'a' AND k IS NULL",
+            ],
+        ),
+        (
+            "a",
+            &["a", "a = true", "a AND k > 1"],
+            &["NOT a", "a = false", "a IS NOT TRUE", "a IS NOT NULL"],
+        ),
+        (
+            "NOT a",
+            &["NOT a", "a = false"],
+            &["a", "a IS NOT TRUE", "a IS NULL"],
+        ),
+        ("a = false", &["NOT a", "a = false"], &["a"]),
+        ("a IS NOT NULL", &["a", "NOT a", "a = true"], &["a IS NULL"]),
+        (
+            "lower(t) = 'a'",
+            &["lower(t) = 'a'", "k > 3 AND lower(t) = 'a'"],
+            &[
+                "t = 'a'",
+                "upper(t) = 'a'",
+                "lower(t) = 'b'",
+                "lower(v) = 'a'",
+            ],
+        ),
+        (
+            "c > 'a'",
+            &["c > 'a'", "c = 'b'", "c > 'b'"],
+            &["c = 'a'", "c >= 'a'", "c > 'A'"],
+        ),
+        (
+            "c > 'a '",
+            &["c > 'a '", "c = 'b'"],
+            &["c = 'a'", "c >= 'a'", "c > 'a'"],
+        ),
+        ("c = 'a '", &["c = 'a '"], &["c = 'a'", "c = 'a  '"]),
+        (
+            "v > 'a '",
+            &["v > 'a '", "v = 'b'"],
+            &["v = 'a'", "v = 'a '", "v > 'a'"],
+        ),
+        (
+            "d > '2025-01-01'",
+            &[
+                "d > '2025-01-01'",
+                "d = '2025-01-02'",
+                "d > '2025-01-01'::date",
+            ],
+            &["d >= '2025-01-01'", "d > '2024-12-31'"],
+        ),
+        (
+            "ts > '2025-01-02 00:00+00'",
+            &["ts > '2025-01-02 00:00+00'", "ts > '2025-01-02 02:00+01'"],
+            &["ts > '2025-01-02 02:00+03'"],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (condition, allowed, others) in cases {
+        run(
+            &mut s,
+            &format!("CREATE INDEX part ON few (k) WHERE {condition}"),
+        );
+        for (filters, is_used) in [(allowed, true), (others, false)] {
+            for filter in *filters {
+                let plan = explain(&mut s, &format!("SELECT * FROM few WHERE {filter}"));
+                if plan.contains("using part") != is_used {
+                    wrong.push(format!("{filter} with an index WHERE {condition}: {plan}"));
+                }
+                let [found, scanned] = ["few", "copy"].map(|t| {
+                    let filter = filter.replace("few.", &format!("{t}."));
+                    outcome(&mut s, &format!("SELECT * FROM {t} WHERE {filter}"), false).unwrap()
+                });
+                if found != scanned {
+                    wrong.push(format!(
+                        "{filter} with an index WHERE {condition} finds {found:?}, not {scanned:?}"
+                    ));
+                }
+            }
+        }
+        run(&mut s, "DROP INDEX part");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The labels of an enum are stored as text, but are in the order of the type.
+#[test]
+fn labels_have_an_order_of_their_own() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+         CREATE TABLE few (id INT PRIMARY KEY, k INT, m mood); CREATE TABLE copy (id INT PRIMARY KEY, k INT, m mood);
+         INSERT INTO few SELECT i, i, CASE WHEN i <= 9 THEN (ARRAY['sad', 'ok', 'happy'])[i % 3 + 1]::mood END
+             FROM generate_series(1, 400) i;
+         INSERT INTO copy SELECT * FROM few",
+    );
+    let conditions = [
+        "m > 'ok'",
+        "m >= 'ok'",
+        "m < 'ok'",
+        "m <= 'ok'",
+        "m = 'ok'",
+        "m = 'sad'",
+        "m = 'happy'",
+        "m <> 'ok'",
+        "m <> 'sad'",
+        "m IN ('sad', 'happy')",
+        "m IN ('ok', 'sad')",
+        "m BETWEEN 'sad' AND 'ok'",
+        "'ok' < m",
+        "m IS NOT NULL",
+        "m > 'sad' AND m < 'happy'",
+    ];
+    for (i, condition) in conditions.iter().enumerate() {
+        run(
+            &mut s,
+            &format!("CREATE INDEX few_{i} ON few (k) WHERE {condition}"),
+        );
+    }
+    let mut used = 0;
+    for (change, ok) in [
+        ("SELECT 1", "ok"),
+        ("ALTER TYPE mood ADD VALUE 'angry' BEFORE 'sad'", "ok"),
+        (
+            "INSERT INTO TBL VALUES (501, 1, 'angry'), (502, 2, 'happy')",
+            "ok",
+        ),
+        ("UPDATE TBL SET m = 'angry' WHERE id = 3", "ok"),
+        ("ALTER TYPE mood RENAME VALUE 'ok' TO 'zen'", "zen"),
+        ("UPDATE TBL SET m = 'zen' WHERE id IN (4, 501)", "zen"),
+    ] {
+        for table in ["few", "copy"]
+            .iter()
+            .take(if change.contains("TBL") { 2 } else { 1 })
+        {
+            run(&mut s, &change.replace("TBL", table));
+        }
+        // Only one index at a time, so that each one is tried.
+        for (i, index) in conditions.iter().enumerate() {
+            run(&mut s, "BEGIN");
+            for other in (0..conditions.len()).filter(|other| *other != i) {
+                run(&mut s, &format!("DROP INDEX few_{other}"));
+            }
+            for condition in conditions {
+                let condition = condition.replace("'ok'", &format!("'{ok}'"));
+                let sql = format!("SELECT id, m FROM TBL WHERE {condition}");
+                let [found, scanned] = ["few", "copy"]
+                    .map(|t| outcome(&mut s, &sql.replace("TBL", t), false).unwrap());
+                assert_eq!(
+                    found, scanned,
+                    "{condition} with an index WHERE {index} after {change}"
+                );
+                used += usize::from(explain(&mut s, &sql.replace("TBL", "few")).contains("few_"));
+            }
+            run(&mut s, "ROLLBACK");
+        }
+    }
+    assert!(used > 60, "{used} plans used an index");
+}
+
+/// Something to compare a column with, often of another type.
+fn value(rng: &mut StdRng, column: &str) -> &'static str {
+    let values: &[&str] = match column {
+        "k" => &["1", "3", "5.5", "7", "'9'", "12", "NULL", "4::float8"],
+        "i" => &["0", "1", "2", "1.0", "1.5", "2::float8", "'3'"],
+        "b" => &[
+            "9007199254740992",
+            "9007199254740993",
+            "9007199254740992::float8",
+            "9007199254740994.0",
+            "'9007199254740995'",
+        ],
+        "n" => &[
+            "0",
+            "1",
+            "1.0",
+            "1.5",
+            "2.00",
+            "0.5::float8",
+            "'NaN'",
+            "'NaN'::float8",
+            "1::float8",
+        ],
+        "f" => &[
+            "0",
+            "'-0'",
+            "-0.0::float8",
+            "'NaN'",
+            "0.1",
+            "0.1::float8",
+            "1",
+            "'Infinity'",
+            "'NaN'::numeric",
+            "0.1::real",
+        ],
+        "r" => &[
+            "0.1",
+            "0.1::real",
+            "0.1::float8",
+            "0.3",
+            "1",
+            "'0.7'",
+            "0.7::real",
+        ],
+        "t" | "c" | "v" => &[
+            "'a'",
+            "'b'",
+            "'a '",
+            "'a  '",
+            "'A'",
+            "''",
+            "'a'::char(3)",
+            "'b'::varchar",
+            "'ab'::char(1)",
+        ],
+        "d" | "ts" => &[
+            "'2025-01-01'",
+            "'2025-01-02'",
+            "'2025-01-02'::date",
+            "'2025-01-02 00:00'::timestamp",
+            "'2025-01-01 12:00+00'::timestamptz",
+            "'2025-01-03 00:00+00'",
+            "'infinity'",
+        ],
+        _ => &["true", "false", "'t'"],
+    };
+    values.choose(rng).unwrap()
+}
+
+const COLUMNS: [&str; 11] = ["k", "i", "b", "n", "f", "r", "t", "c", "v", "d", "ts"];
+
+fn part(rng: &mut StdRng, column: &str) -> String {
+    let op = ["=", "=", "=", "<", "<=", ">", ">=", "<>"]
+        .choose(rng)
+        .unwrap();
+    let [x, y] = [(); 2].map(|()| value(rng, column));
+    match rng.random_range(0..14) {
+        0 => format!("{column} IS NULL"),
+        1 | 2 => format!("{column} IS NOT NULL"),
+        3 => format!("{column} IN ({x}, {y})"),
+        4 => format!("{column} BETWEEN {x} AND {y}"),
+        5 => format!("{x} {op} {column}"),
+        6 => format!("NOT {column} {op} {x}"),
+        7 => format!("({column} {op} {x} OR {column} = {y})"),
+        8 => format!("{column} IS DISTINCT FROM {x}"),
+        9 => [
+            "a",
+            "NOT a",
+            "a = true",
+            "a IS NOT NULL",
+            "a = false",
+            "a IS TRUE",
+        ]
+        .choose(rng)
+        .unwrap()
+        .to_string(),
+        _ => format!("{column} {op} {x}"),
+    }
+}
+
+fn condition(rng: &mut StdRng, columns: &[&str]) -> String {
+    let mut parts = Vec::new();
+    for _ in 0..rng.random_range(1..4) {
+        let column = columns.choose(rng).unwrap();
+        parts.push(part(rng, column));
+    }
+    let is_or = rng.random_range(0..5) == 0;
+    parts.join(if is_or { " OR " } else { " AND " })
+}
+
+fn find_what_a_scan_finds(seed: u64) {
+    let st = store();
+    let mut s = sess(&st);
+    few_values(&mut s);
+    let mut rng = StdRng::seed_from_u64(seed);
+    let (mut used, mut failed) = (0, 0);
+    for round in 0..40 {
+        // Few columns, so that a query often has the condition of an index.
+        let columns: Vec<_> = COLUMNS.choose_multiple(&mut rng, 2).copied().collect();
+        let mut conditions = Vec::new();
+        for i in 0..4 {
+            let condition = condition(&mut rng, &columns);
+            let key = [
+                "k",
+                "n, id",
+                "t, k",
+                "id DESC",
+                "f",
+                "i, ts",
+                "ts DESC NULLS LAST",
+            ]
+            .choose(&mut rng)
+            .unwrap();
+            let sql = format!("CREATE INDEX part{i} ON few ({key}) WHERE {condition}");
+            if outcome(&mut s, &sql, true).is_ok() {
+                conditions.push(condition);
+            }
+        }
+        if round % 3 > 0 {
+            let level = ["READ COMMITTED", "SERIALIZABLE"][round % 2];
+            run(&mut s, &format!("BEGIN ISOLATION LEVEL {level}"));
+            for t in ["few", "copy"] {
+                run(
+                    &mut s,
+                    &format!(
+                        "INSERT INTO {t} SELECT id + 50, k, i, b, n, f, r, t, c, v, a, d, ts FROM {t} WHERE id > 400;
+                         UPDATE {t} SET i = i + 1, t = 'a', n = NULL, f = 0, a = NOT a WHERE id % 5 = 0 AND id > 400;
+                         DELETE FROM {t} WHERE id % 7 = 0"
+                    ),
+                );
+            }
+        }
+        for _ in 0..12 {
+            let mut filter = condition(&mut rng, &columns);
+            if !conditions.is_empty() && rng.random_range(0..3) == 0 {
+                let known = conditions.choose(&mut rng).unwrap();
+                filter = format!("({known}) AND ({filter})");
+            }
+            let order = ["id", "k, id", "n DESC, id", "ts, id DESC", "f, t, id"]
+                .choose(&mut rng)
+                .unwrap();
+            let limit = [3, 20, 1000].choose(&mut rng).unwrap();
+            for (sql, ordered) in [
+                (format!("SELECT * FROM TBL WHERE {filter}"), false),
+                (
+                    format!("SELECT id FROM TBL WHERE {filter} ORDER BY {order} LIMIT {limit}"),
+                    true,
+                ),
+                (
+                    format!("SELECT count(*), max(k), min(ts) FROM TBL WHERE {filter}"),
+                    false,
+                ),
+                (
+                    format!("SELECT count(*) FROM (SELECT id FROM TBL WHERE {filter} LIMIT 5) l"),
+                    false,
+                ),
+                (
+                    format!("BEGIN; UPDATE TBL SET k = 5, a = true WHERE {filter} RETURNING id"),
+                    false,
+                ),
+                (
+                    format!("BEGIN; DELETE FROM TBL WHERE {filter} RETURNING id"),
+                    false,
+                ),
+            ] {
+                let in_tx = s.tx_status_byte() != b'I';
+                let change = sql.strip_prefix("BEGIN; ");
+                if change.is_some() {
+                    run(&mut s, if in_tx { "SAVEPOINT change" } else { "BEGIN" });
+                }
+                let sql = change.unwrap_or(&sql);
+                let [found, scanned] =
+                    ["few", "copy"].map(|t| outcome(&mut s, &sql.replace("TBL", t), ordered));
+                if change.is_some() {
+                    run(
+                        &mut s,
+                        if in_tx {
+                            "ROLLBACK TO change"
+                        } else {
+                            "ROLLBACK"
+                        },
+                    );
+                }
+                failed += usize::from(scanned.is_err());
+                assert_eq!(found, scanned, "{sql}\n{conditions:?}");
+            }
+            let plan = explain(&mut s, &format!("SELECT * FROM few WHERE {filter}"));
+            used += usize::from(plan.contains("using part"));
+        }
+        if round % 3 > 0 {
+            run(&mut s, "ROLLBACK");
+        }
+        for i in 0..4 {
+            run(&mut s, &format!("DROP INDEX IF EXISTS part{i}"));
+        }
+    }
+    assert!(used > 60, "{used} plans used a partial index");
+    assert!(failed < 600, "{failed} queries failed");
+}
+
+#[test]
+fn queries_find_what_a_scan_finds() {
+    std::thread::scope(|sc| {
+        for seed in 0..3 {
+            sc.spawn(move || find_what_a_scan_finds(seed));
+        }
+    });
+}
+
+/// `sN` is NULL in N permille of the rows, spread evenly. `late` is NULL in the last 20 rows.
+fn shipments(st: &KvistStore, rows: u64) -> Session {
+    let mut s = sess(st);
+    run(
+        &mut s,
+        &format!(
+            "CREATE TABLE ship (id INT PRIMARY KEY, org INT NOT NULL, status TEXT NOT NULL, at INT NOT NULL,
+                 s1 INT, s10 INT, s100 INT, s900 INT, late INT, note TEXT);
+             INSERT INTO ship SELECT i, i % 50, CASE WHEN i % 1000 = 7 THEN 'failed' WHEN i % 10 = 0 THEN 'open' ELSE 'paid' END, i,
+                 CASE WHEN i % 1000 > 0 THEN i END, CASE WHEN i % 100 > 0 THEN i END, CASE WHEN i % 10 > 0 THEN i END,
+                 CASE WHEN i % 10 = 0 THEN i END, CASE WHEN i <= {rows} - 20 THEN i END, 'a longer note for row ' || i
+                 FROM generate_series(1, {rows}) i;
+             CREATE INDEX ship_s1 ON ship (id) WHERE s1 IS NULL;
+             CREATE INDEX ship_s10 ON ship (id) WHERE s10 IS NULL;
+             CREATE INDEX ship_s100 ON ship (id) WHERE s100 IS NULL;
+             CREATE INDEX ship_s900 ON ship (id) WHERE s900 IS NULL;
+             CREATE INDEX ship_late ON ship (at) WHERE late IS NULL;
+             CREATE INDEX ship_failed ON ship (org) WHERE status = 'failed';
+             CREATE INDEX ship_paid ON ship (org, at) WHERE status = 'paid'"
+        ),
+    );
+    s
+}
+
+#[test]
+fn few_rows_take_few_pages() {
+    let st = store();
+    let mut s = shipments(&st, 20_000);
+    let scan = pages(&st, &mut s, "SELECT * FROM ship");
+    assert!(scan > 200, "{scan}");
+    for begin in ["", "BEGIN", "BEGIN ISOLATION LEVEL SERIALIZABLE"] {
+        run(&mut s, begin);
+        for (query, max) in [
+            ("SELECT * FROM ship WHERE s1 IS NULL", scan / 2),
+            (
+                "SELECT * FROM ship WHERE s1 IS NULL AND note LIKE '%7'",
+                scan / 2,
+            ),
+            ("SELECT count(*) FROM ship WHERE s1 IS NULL", scan / 2),
+            ("SELECT * FROM ship WHERE late IS NULL", scan / 2),
+            (
+                "SELECT * FROM ship WHERE late IS NULL ORDER BY id LIMIT 20",
+                scan / 2,
+            ),
+            ("SELECT * FROM ship WHERE late IS NULL LIMIT 20", scan / 2),
+            (
+                "SELECT * FROM ship WHERE late IS NULL ORDER BY at DESC LIMIT 5",
+                scan / 4,
+            ),
+            ("SELECT * FROM ship WHERE status = 'failed'", scan / 2),
+            (
+                "SELECT * FROM ship WHERE status = 'failed' AND org = 7",
+                scan / 2,
+            ),
+            (
+                "SELECT * FROM ship WHERE status = 'paid' AND org = 7 ORDER BY at DESC LIMIT 20",
+                scan / 2,
+            ),
+            (
+                "SELECT * FROM ship WHERE status = 'paid' AND org = 7 AND at > 19000",
+                scan / 2,
+            ),
+            (
+                "SELECT * FROM ship WHERE s10 IS NULL ORDER BY id LIMIT 20",
+                scan / 2,
+            ),
+            // Enough rows are near the start of the table.
+            (
+                "SELECT * FROM ship WHERE s100 IS NULL ORDER BY id LIMIT 20",
+                scan / 2,
+            ),
+            (
+                "SELECT * FROM ship WHERE s900 IS NULL ORDER BY id LIMIT 20",
+                scan / 4,
+            ),
+            ("SELECT * FROM ship WHERE s900 IS NULL LIMIT 20", scan / 4),
+            ("SELECT * FROM ship WHERE id > 100 AND s1 IS NULL", scan / 2),
+            (
+                "SELECT * FROM ship WHERE id > 100 AND s100 IS NULL ORDER BY id LIMIT 20",
+                scan / 2,
+            ),
+            (
+                "SELECT * FROM ship WHERE id > 100 AND s900 IS NULL ORDER BY id LIMIT 20",
+                scan / 4,
+            ),
+            (
+                "SELECT * FROM ship WHERE id > 100 AND s900 IS NULL",
+                scan + 30,
+            ),
+            // Many rows are read by a scan.
+            ("SELECT * FROM ship WHERE s900 IS NULL", scan + 30),
+            ("SELECT count(note) FROM ship WHERE s900 IS NULL", scan + 30),
+            ("SELECT * FROM ship WHERE status = 'paid'", scan + 30),
+            (
+                "SELECT * FROM ship WHERE status = 'paid' ORDER BY id LIMIT 20",
+                scan / 4,
+            ),
+        ] {
+            let stops_in_index = !query.contains("late IS NULL") || query.contains("ORDER BY at");
+            if begin.contains("SERIALIZABLE") && query.contains("LIMIT") && !stops_in_index {
+                // A limit then stays with the scan, whatever the index.
+                continue;
+            }
+            let n = pages(&st, &mut s, query);
+            assert!(n <= max, "{begin} {query}: {n} pages, not {max}");
+        }
+        if !begin.is_empty() {
+            run(&mut s, "ROLLBACK");
+        }
+    }
+    for change in [
+        "UPDATE ship SET note = 'x' WHERE status = 'failed'",
+        "DELETE FROM ship WHERE status = 'failed'",
+    ] {
+        let n = pages(&st, &mut s, &format!("BEGIN; {change}; ROLLBACK"));
+        assert!(n < scan * 3 / 2, "{change}: {n} pages, not {scan}");
+    }
+}
+
+/// In a small table, reading all of it is about as good.
+/// A range of the primary key, or of an index of all rows on the same column, finds more rows than a
+/// partial index has.
+#[test]
+fn a_range_does_not_hide_a_smaller_partial_index() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE jobs (id INT PRIMARY KEY, k INT, done_at DATE, note TEXT);
+         INSERT INTO jobs SELECT i, i * 7919 % 20000, CASE WHEN i % 1000 > 0 THEN '2025-01-01'::date END, repeat('x', 100)
+             FROM generate_series(1, 20000) i;
+         CREATE INDEX jobs_k ON jobs (k);
+         CREATE INDEX open_k ON jobs (k) WHERE done_at IS NULL",
+    );
+    for (range, count) in [
+        ("id > 1000", 19),
+        ("k > 1000", 18),
+        ("k > 1000 AND id > 1000", 17),
+    ] {
+        let sql = format!("SELECT count(*), min(note) FROM jobs WHERE {range} AND done_at IS NULL");
+        let plan = explain(&mut s, &sql);
+        assert!(plan.contains("open_k"), "{sql}: {plan}");
+        assert!(
+            q(&mut s, &sql).starts_with(&format!("{count}|")),
+            "{sql}: {}",
+            q(&mut s, &sql)
+        );
+        assert!(pages(&st, &mut s, &sql) < 100, "{sql}");
+    }
+}
+
+#[test]
+fn small_tables_take_no_more_pages_than_before() {
+    let st = store();
+    let mut s = shipments(&st, 1_000);
+    let scan = pages(&st, &mut s, "SELECT * FROM ship");
+    for column in ["s1", "s10", "s900", "late"] {
+        for end in ["", " ORDER BY id LIMIT 20", " LIMIT 20", " ORDER BY note"] {
+            let sql = format!("SELECT * FROM ship WHERE {column} IS NULL{end}");
+            let n = pages(&st, &mut s, &sql);
+            assert!(n <= scan + 30, "{sql}: {n} pages, not {scan}");
+        }
+    }
+}
+
+/// The value decides at each run if the index has all rows.
+#[test]
+fn parameters_decide_at_each_run() {
+    let st = store();
+    let mut s = shipments(&st, 5_000);
+    let sql = "SELECT count(*), min(id) FROM ship WHERE status = $1";
+    let [query, plan] = [
+        sql.to_string(),
+        format!("EXPLAIN {}", sql.replace("count(*), min(id)", "*")),
+    ]
+    .map(|sql| parse_one(&sql).unwrap());
+    for _ in 0..3 {
+        for (status, found, index) in [
+            ("failed", "5|7", true),
+            ("paid", "4495|1", false),
+            ("open", "500|10", false),
+            ("", "0|NULL", false),
+        ] {
+            let params = [Value::Text(status.into())];
+            let rows = |s: &mut Session, stmt| {
+                let rows = s.execute_stmt(stmt, &params).unwrap().rows;
+                let row =
+                    |r: Vec<Value>| r.iter().map(Value::to_string).collect::<Vec<_>>().join("|");
+                rows.into_iter().map(row).collect::<Vec<_>>().join("\n")
+            };
+            assert_eq!(rows(&mut s, &query), found, "{status}");
+            let plan = rows(&mut s, &plan);
+            assert_eq!(
+                plan.contains("using ship_failed"),
+                index,
+                "{status}: {plan}"
+            );
+        }
+        let plan = s.execute_stmt(&plan, &[Value::Null]).unwrap().rows;
+        assert!(!format!("{plan:?}").contains("ship_failed"), "{plan:?}");
+    }
+}
+
+/// Its result may change without a change of the row, so the entries say nothing.
+#[test]
+fn functions_of_the_user_can_change() {
+    let st = store();
+    let mut s = shipments(&st, 5_000);
+    run(
+        &mut s,
+        "CREATE FUNCTION f(i INT) RETURNS BOOL IMMUTABLE LANGUAGE sql AS 'SELECT i = 5';
+         CREATE INDEX ship_f ON ship (org) WHERE f(id);
+         CREATE OR REPLACE FUNCTION f(i INT) RETURNS BOOL IMMUTABLE LANGUAGE sql AS 'SELECT i = 6'",
+    );
+    assert_eq!(q(&mut s, "SELECT id FROM ship WHERE f(id)"), "6");
+}
+
+#[test]
+fn write_skew_through_a_partial_index_fails() {
+    for (filter, change, conflict) in [
+        (
+            "status = 'failed'",
+            "INSERT INTO ship (id, org, at, status) VALUES (ID, 1, 1, 'failed')",
+            true,
+        ),
+        (
+            "status = 'failed'",
+            "INSERT INTO ship (id, org, at, status) VALUES (ID, 1, 1, 'new')",
+            false,
+        ),
+        // Rows that enter and leave.
+        (
+            "status = 'failed'",
+            "UPDATE ship SET status = 'failed' WHERE id = ID - 9000",
+            true,
+        ),
+        (
+            "status = 'failed'",
+            "UPDATE ship SET status = 'open' WHERE id = (ID - 9000) * 1000 + 7",
+            true,
+        ),
+        (
+            "status = 'failed'",
+            "DELETE FROM ship WHERE id = (ID - 9000) * 1000 + 7",
+            true,
+        ),
+        (
+            "status = 'failed'",
+            "UPDATE ship SET note = 'x' WHERE id = (ID - 9000) * 1000 + 7",
+            true,
+        ),
+        (
+            "s1 IS NULL",
+            "UPDATE ship SET s1 = NULL WHERE id = ID - 9000",
+            true,
+        ),
+        (
+            "s1 IS NULL",
+            "UPDATE ship SET s1 = 5 WHERE id = (ID - 9000) * 1000",
+            true,
+        ),
+        (
+            "status = 'failed' AND org = 7",
+            "INSERT INTO ship (id, org, at, status) VALUES (ID, 7, 1, 'failed')",
+            true,
+        ),
+    ] {
+        for what in ["*", "count(*)"] {
+            let st = store();
+            let mut a = shipments(&st, 5_000);
+            let mut b = sess(&st);
+            let sql = format!("SELECT {what} FROM ship WHERE {filter}");
+            let plan = explain(&mut a, &format!("SELECT * FROM ship WHERE {filter}"));
+            assert!(plan.contains("using ship_"), "{plan}");
+            for s in [&mut a, &mut b] {
+                run(s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+                run(s, &sql);
+            }
+            run(&mut a, &change.replace("ID", "9001"));
+            run(&mut b, &change.replace("ID", "9002"));
+            run(&mut a, "COMMIT");
+            let end = b
+                .execute_sql("COMMIT")
+                .map_or_else(|e| e.sqlstate(), |_| "ok");
+            assert_eq!(
+                end,
+                if conflict { "40001" } else { "ok" },
+                "{filter}: {change}"
+            );
+        }
+    }
+}
+
+/// A live query must be told of all rows that come into the index, leave it or change in it.
+#[test]
+fn live_queries_are_told_of_every_change() {
+    let st = store();
+    let mut s = shipments(&st, 3_000);
+    let named = Arc::new(Mutex::new(BTreeSet::new()));
+    let log = named.clone();
+    st.on_commit_event_with_store(move |st, ev| {
+        log.lock().unwrap().extend(st.reactive().match_commit(ev));
+    });
+    let queries = [
+        "SELECT * FROM ship WHERE status = 'failed' ORDER BY id",
+        "SELECT id, note FROM ship WHERE status = 'failed' AND org = 7 ORDER BY id",
+        "SELECT count(*) FROM ship WHERE s1 IS NULL",
+        "SELECT id FROM ship WHERE s1 IS NULL AND note <> 'x' ORDER BY id",
+        "SELECT id FROM ship WHERE s10 IS NULL ORDER BY id LIMIT 4",
+        "SELECT id FROM ship WHERE status = 'paid' AND org = 7 ORDER BY at DESC LIMIT 3",
+        "SELECT max(note) FROM ship WHERE late IS NULL",
+    ];
+    let load = |s: &mut Session, i: usize| {
+        let sql = queries[i];
+        let text = format!(
+            "BEGIN READ ONLY; SET LOCAL kvist.track_reads = on; {sql};
+             SELECT kvist_register_read_set('{i}'); COMMIT;"
+        );
+        format!("{:?}", s.execute_sql(&text).unwrap()[2].rows)
+    };
+    let mut shown: Vec<_> = (0..queries.len()).map(|i| load(&mut s, i)).collect();
+    let mut rng = StdRng::seed_from_u64(5);
+    let mut changed = 0;
+    for _ in 0..300 {
+        let (id, org) = (
+            rng.random_range(1..40) * 100 + [0, 7, 57].choose(&mut rng).unwrap(),
+            rng.random_range(6..9),
+        );
+        let status = ["failed", "paid", "open"].choose(&mut rng).unwrap();
+        let column = ["s1", "s10", "late"].choose(&mut rng).unwrap();
+        let sql = match rng.random_range(0..8) {
+            0 => format!("DELETE FROM ship WHERE id = {id}"),
+            1 | 2 => format!(
+                "INSERT INTO ship (id, org, status, at) VALUES ({id}, {org}, '{status}', {id}) ON CONFLICT (id) DO UPDATE SET status = '{status}'"
+            ),
+            3 => format!("UPDATE ship SET {column} = NULL WHERE id = {id}"),
+            4 => format!("UPDATE ship SET {column} = 1 WHERE id = {id}"),
+            5 => format!("UPDATE ship SET note = 'x' || {org} WHERE id = {id}"),
+            6 => format!("UPDATE ship SET org = {org}, at = at + 1000 WHERE id = {id}"),
+            _ => format!("UPDATE ship SET status = '{status}' WHERE id = {id}"),
+        };
+        named.lock().unwrap().clear();
+        run(&mut s, &sql);
+        let told = named.lock().unwrap().clone();
+        for (i, shown) in shown.iter_mut().enumerate() {
+            let now = load(&mut s, i);
+            if now != *shown {
+                assert!(
+                    told.contains(&i.to_string()),
+                    "{sql} changed {}",
+                    queries[i]
+                );
+                changed += 1;
+                *shown = now;
+            }
+        }
+    }
+    assert!(changed > 100, "{changed}");
+}
+
+#[test]
+fn a_change_waits_and_looks_again() {
+    let st = store();
+    let mut a = shipments(&st, 5_000);
+    run(
+        &mut a,
+        "BEGIN; UPDATE ship SET status = 'open' WHERE id = 1007",
+    );
+    let other = {
+        let st = st.clone();
+        std::thread::spawn(move || {
+            let mut b = sess(&st);
+            run(&mut b, "SET lock_timeout = '20s'");
+            rows(
+                &mut b,
+                "WITH u AS (UPDATE ship SET note = 'b' WHERE status = 'failed' RETURNING id) SELECT id FROM u ORDER BY id",
+            )
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    run(&mut a, "COMMIT");
+    // One of the rows is no longer in the index.
+    assert_eq!(other.join().unwrap(), "7\n2007\n3007\n4007");
+}
+
+#[test]
+fn branches_and_the_past_have_their_own_rows() {
+    let st = store();
+    let mut s = shipments(&st, 5_000);
+    st.create_branch("b", "main").unwrap();
+    let pause = || std::thread::sleep(Duration::from_millis(20));
+    pause();
+    let before = q(&mut s, "SELECT clock_timestamp()::text");
+    pause();
+    run(
+        &mut s,
+        "UPDATE ship SET status = 'failed' WHERE id = 9; UPDATE ship SET status = 'paid' WHERE id = 7",
+    );
+    let mut b = Session::new(st.clone(), "b");
+    run(
+        &mut b,
+        "DELETE FROM ship WHERE id = 1007; DROP INDEX ship_s1",
+    );
+    let find = |s: &mut Session, from: &str| {
+        q(
+            s,
+            &format!("SELECT id FROM {from} WHERE status = 'failed' AND at < 3000 ORDER BY id"),
+        )
+    };
+    assert_eq!(find(&mut s, "ship"), "9;1007;2007");
+    assert_eq!(find(&mut b, "ship"), "7;2007");
+    assert_eq!(
+        find(&mut s, &format!("ship AS OF '{before}'")),
+        "7;1007;2007"
+    );
+    assert_eq!(q(&mut b, "SELECT count(*) FROM ship WHERE s1 IS NULL"), "5");
+}

@@ -2177,6 +2177,43 @@ fn lookups_find_the_keys_of_all_versions() {
     );
 }
 
+/// Partial indexes of older versions can lack rows, so they are left alone. If they have all rows, they
+/// find those with old keys too.
+#[test]
+fn partial_indexes_find_the_keys_of_all_versions() {
+    let (_dir, db) = tables_with_both_kinds_of_keys();
+    // All rows meet this, and each query asks for a value of one of the columns.
+    let condition = "n IS NOT NULL OR g IS NOT NULL OR w IS NOT NULL";
+    let index = format!("CREATE INDEX some ON plain (id) WHERE {condition}");
+    assert_eq!(on(&db, "main", &index), "");
+    let set_finds_rows = |finds_rows: bool| {
+        let view = db.store().read_branch("main").unwrap();
+        for (key, raw) in view.scan_prefix(TABLES).unwrap() {
+            let mut table: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            if table["name"] == "plain" {
+                let indexes = table["indexes"].as_array_mut().unwrap();
+                let condition = indexes.last().unwrap()["where_clause"].clone();
+                assert!(condition.is_object());
+                for index in indexes {
+                    index["where_clause"] = condition.clone();
+                    index["finds_rows"] = finds_rows.into();
+                }
+                let raw = serde_json::to_vec(&table).unwrap();
+                db.store().put("main", key, raw).unwrap();
+            }
+        }
+    };
+    for finds_rows in [false, true] {
+        set_finds_rows(finds_rows);
+        let plan = on(&db, "main", "EXPLAIN SELECT * FROM plain WHERE n = 10");
+        assert_eq!(plan.contains("plain_n"), finds_rows, "{plan}");
+    }
+    let mut wrong = wrong_lookups(&db, "NUMERIC");
+    set_key_type(&db, "Float8");
+    wrong.extend(wrong_lookups(&db, "FLOAT8"));
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
 /// Changed and deleted rows leave no index entries behind, whichever key they had.
 #[test]
 fn old_index_entries_go_away_with_their_rows() {

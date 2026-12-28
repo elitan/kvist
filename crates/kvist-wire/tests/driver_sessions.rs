@@ -514,3 +514,43 @@ async fn coordinates_are_numbers_and_shapes_text_for_a_driver() {
     let row = c.query_one(sql, &[]).await.unwrap();
     assert_eq!((row.get(0), row.get(1), row.get(2)), (1.0f64, wkt, true));
 }
+
+/// The value decides at each run if a partial index has all rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn prepared_statements_use_a_partial_index_only_when_it_fits() {
+    let server = start().await;
+    let c = server.connect("").await;
+    c.batch_execute(
+        "CREATE TABLE jobs (id INT PRIMARY KEY, org INT NOT NULL, status TEXT NOT NULL);
+         INSERT INTO jobs SELECT i, i % 7, CASE WHEN i % 500 = 0 THEN 'open' ELSE 'done' END FROM generate_series(1, 5000) i;
+         CREATE INDEX jobs_open ON jobs (org) WHERE status = 'open'",
+    )
+    .await
+    .unwrap();
+    // The driver gives them names.
+    let query = c
+        .prepare("SELECT id FROM jobs WHERE status = $1")
+        .await
+        .unwrap();
+    let plan = c
+        .prepare("EXPLAIN SELECT id FROM jobs WHERE status = $1")
+        .await
+        .unwrap();
+    for (status, rows) in [
+        ("open", 10),
+        ("done", 4990),
+        ("open", 10),
+        ("new", 0),
+        ("open", 10),
+    ] {
+        assert_eq!(
+            c.query(&query, &[&status]).await.unwrap().len(),
+            rows,
+            "{status}"
+        );
+        let plan = c.query(&plan, &[&status]).await.unwrap();
+        let plan: Vec<String> = plan.iter().map(|r| r.get(0)).collect();
+        let is_used = plan.iter().any(|line| line.contains("jobs_open"));
+        assert_eq!(is_used, status == "open", "{status}: {plan:?}");
+    }
+}

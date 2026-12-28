@@ -1211,7 +1211,7 @@ pub(super) fn any_user_call(items: &[SelectItem]) -> bool {
     (items.iter()).any(|i| matches!(i, SelectItem::Expr { expr, .. } if has_user_call(expr)))
 }
 
-pub(super) fn has_user_call(expr: &Expr) -> bool {
+pub(crate) fn has_user_call(expr: &Expr) -> bool {
     let mut found = matches!(expr, Expr::Function { name, .. } if !is_builtin(name));
     for_each_child(expr, &mut |e| found = found || has_user_call(e));
     found
