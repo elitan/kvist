@@ -22,8 +22,8 @@ use crate::catalog::{IndexSchema, KvView, TableSchema, format_expr_sql};
 use crate::error::SqlResult;
 use crate::eval::{RowEnv, eval_expr};
 use crate::executor::{
-    and, contains_volatile, explain_hints, for_each_child, is_never_true, on_one_table,
-    plan_ordered_scan,
+    OrderedScan, and, contains_volatile, explain_hints, for_each_child, is_never_true,
+    on_one_table, plan_ordered_scan,
 };
 use crate::interrupt::Interrupt;
 use crate::key_lookup::{KeyLookup, KnownRows, find_key_lookup, has_one_key_per_value, is_rounded};
@@ -280,7 +280,23 @@ pub fn plan_table_scan(
         limit_hint,
     );
     if let Some(filter) = where_clause {
-        plan = cheapest_scan(planning, schema, alias, filter, order_by, limit_hint, plan)?;
+        let walk = plan_ordered_scan(
+            Some(planning),
+            schema,
+            alias,
+            where_clause,
+            order_by,
+            limit_hint,
+            &plan,
+        );
+        let ends_at_limit = |w: &OrderedScan| w.ends_at_limit(filter, schema, alias);
+        if walk.as_ref().is_some_and(ends_at_limit) && !planning.view.tracks_reads() {
+            return Ok(plan);
+        }
+        let walk = walk.as_ref();
+        plan = cheapest_scan(
+            planning, schema, alias, filter, order_by, limit_hint, plan, walk,
+        )?;
     }
     Ok(match (&plan, where_clause) {
         (

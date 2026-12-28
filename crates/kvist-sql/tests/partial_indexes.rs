@@ -783,6 +783,25 @@ fn a_range_does_not_hide_a_smaller_partial_index() {
     }
 }
 
+/// A function of the user may fail for the rows that the partial index leaves out, so a range of
+/// another index does not replace it, even if that has fewer rows.
+#[test]
+fn a_range_does_not_replace_a_partial_index_if_a_function_may_fail() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE jobs (id INT PRIMARY KEY, org INT, at INT, done INT);
+         INSERT INTO jobs SELECT i, i % 4, i, CASE WHEN i % 100 > 3 THEN 1 END FROM generate_series(1, 20000) i;
+         CREATE INDEX open_org ON jobs (org) WHERE done IS NULL;
+         CREATE INDEX jobs_org_at ON jobs (org, at);
+         CREATE FUNCTION is_open(done INT) RETURNS BOOL LANGUAGE plpgsql AS $$
+             BEGIN IF done IS NOT NULL THEN RAISE EXCEPTION 'done'; END IF; RETURN true; END $$",
+    );
+    let sql = "SELECT id FROM jobs WHERE is_open(done) AND org = 2 AND at > 19890 AND done IS NULL";
+    assert_eq!(q(&mut s, sql), "19902", "{}", explain(&mut s, sql));
+}
+
 #[test]
 fn small_tables_take_no_more_pages_than_before() {
     let st = store();

@@ -157,7 +157,7 @@ use known_keys::OtherRows;
 use known_values::Target;
 pub(crate) use levels::for_each_column;
 use next_table::NextJoin;
-pub(crate) use ordered::{alternatives, is_or, plan_ordered_scan};
+pub(crate) use ordered::{OrderedScan, alternatives, is_or, plan_ordered_scan};
 use ordered_join::{FirstTable, Tried};
 pub(crate) use select::explain_hints;
 use select::{

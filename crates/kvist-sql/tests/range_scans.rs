@@ -704,6 +704,51 @@ fn rows_of_a_range_are_locked() {
     assert_eq!(code(&mut b, locked), "55P03");
 }
 
+/// The index has all conditions, so a page is read without looking for a better plan.
+#[test]
+fn pages_skip_locked_rows_and_large_offsets() {
+    let st = store();
+    let mut a = orders(&st, 40_000);
+    let mut b = sess(&st);
+    let page = "SELECT id FROM o WHERE org = 7 AND at > 1000 ORDER BY at";
+    let ids = |from: i32, n: i32| {
+        let ids: Vec<_> = (0..n).map(|i| (from + 100 * i).to_string()).collect();
+        ids.join(";")
+    };
+    run(&mut a, &format!("BEGIN; {page} LIMIT 30 FOR UPDATE"));
+    for (limit, expected) in [
+        ("LIMIT 3", ids(1007, 3)),
+        ("LIMIT 3 FOR UPDATE SKIP LOCKED", ids(4007, 3)),
+        ("LIMIT 3 OFFSET 2 FOR UPDATE SKIP LOCKED", ids(4207, 3)),
+        ("LIMIT 3 OFFSET 380", ids(39_007, 3)),
+        ("LIMIT 30 OFFSET 380", ids(39_007, 10)),
+        ("LIMIT 3 OFFSET 5000", String::new()),
+        ("LIMIT 100000 OFFSET 385", ids(39_507, 5)),
+    ] {
+        assert_eq!(
+            common::rows(&mut b, &format!("{page} {limit}")).replace('\n', ";"),
+            expected,
+            "{limit}"
+        );
+    }
+    let sql = format!("{page} LIMIT 3 FOR UPDATE NOWAIT");
+    assert_eq!(code(&mut b, &sql), "55P03");
+    // Conditions that the index does not have are checked for each row.
+    for (condition, expected) in [
+        ("length(note) = 10 AND id % 3 = 1", "10207;10507;10807"),
+        ("status LIKE 'p%' AND note LIKE '%99_7'", "9907;19907;29907"),
+        (
+            "(SELECT count(*) FROM tags WHERE o = id) = 1 AND id > 39700",
+            "39707;39807;39907",
+        ),
+    ] {
+        let sql = format!(
+            "SELECT id FROM o WHERE org = 7 AND at > 1000 AND {condition} ORDER BY at LIMIT 3"
+        );
+        assert_eq!(q(&mut b, &sql), expected, "{sql}");
+    }
+}
+
 #[test]
 fn branches_and_the_past_have_their_own_rows() {
     let st = store();
