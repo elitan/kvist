@@ -11,8 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: bulk2, sha: 74152fd8dbbe9112e9abd28348174ae323bc3da2, with: "" }
-          - { name: bulkbase, sha: a2ef2cc62f31d9b3323cbcf09ca1912807e6d9a8, with: "" }
+          - { name: group1b, sha: a2a5cc90c189b503a5004d4a631900a02afc9167, with: "" }
+          - { name: main-2da, sha: 2da78b33fd5c70ce0bc5cff3adc4aeeebe927a30, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
