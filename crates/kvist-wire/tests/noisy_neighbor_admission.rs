@@ -422,20 +422,22 @@ async fn lock_holder_bypasses_saturated_dev_queue_without_priority_inversion() {
         t0.elapsed()
     );
     assert!(
-        admission.stats().lock_bypass_total >= 3,
-        "expected lock_bypass_total >= 3, got {}",
+        admission.stats().lock_bypass_total >= 2,
+        "expected lock_bypass_total >= 2, got {}",
         admission.stats().lock_bypass_total
     );
 
-    // 4. Verify a read-only `BEGIN` (holding NO locks!) does NOT bypass the saturated queue for
-    // `SELECT`, while its read-only `COMMIT` still completes immediately so its ReadSnapshot is
-    // not pinned behind queued queries.
+    // 4. Verify a read-only `BEGIN` (holding NO locks!) completes trivial inline reads without
+    // queuing, while offloaded reads do NOT bypass the saturated queue, and its read-only
+    // `COMMIT` still completes immediately so its ReadSnapshot is not pinned behind queued queries.
     let (ro_client, ro_conn) = connect(dev_port, "options='-c statement_timeout=100ms'").await;
     ro_client.batch_execute("BEGIN;").await.unwrap();
+    let inline_one: i32 = ro_client.query_one("SELECT 1", &[]).await.unwrap().get(0);
+    assert_eq!(inline_one, 1);
     let ro_err = ro_client
-        .query_one("SELECT 1", &[])
+        .query_one("SELECT count(*) FROM generate_series(1, 5000)", &[])
         .await
-        .expect_err("read-only BEGIN without locks must NOT bypass saturated queue");
+        .expect_err("read-only BEGIN without locks must NOT bypass saturated queue on offload");
     assert_eq!(ro_err.code().map(|c| c.code()), Some("57014"));
     tokio::time::timeout(
         Duration::from_millis(600),
@@ -507,23 +509,27 @@ async fn queued_dev_queries_respect_statement_timeout_transaction_timeout_cancel
     })
     .await;
 
-    // 1. Queued query respects `statement_timeout` (57014) without leaking slots.
+    // 0. Trivial inline query completes immediately without consuming an admission slot.
     let (stmt_client, stmt_conn) = connect(dev_port, "options='-c statement_timeout=100ms'").await;
+    let inline_val: i32 = stmt_client.query_one("SELECT 1", &[]).await.unwrap().get(0);
+    assert_eq!(inline_val, 1);
+
+    // 1. Queued offloaded query respects `statement_timeout` (57014) without leaking slots.
     let t0 = Instant::now();
     let err = stmt_client
-        .query_one("SELECT 1", &[])
+        .query_one("SELECT count(*) FROM generate_series(1, 5000)", &[])
         .await
         .expect_err("expected queued statement_timeout");
     assert_eq!(err.code().map(|c| c.code()), Some("57014"));
     assert!(t0.elapsed() < Duration::from_secs(1));
     assert_eq!(admission.stats().standard_queued, 0);
 
-    // 2. Queued query inside an open read-only transaction respects `transaction_timeout` (25P04).
+    // 2. Queued offloaded query inside an open read-only transaction respects `transaction_timeout` (25P04).
     let (tx_client, tx_conn) = connect(dev_port, "options='-c transaction_timeout=100ms'").await;
     tx_client.batch_execute("BEGIN;").await.unwrap();
     let t1 = Instant::now();
     let err = tx_client
-        .query_one("SELECT 1", &[])
+        .query_one("SELECT count(*) FROM generate_series(1, 5000)", &[])
         .await
         .expect_err("expected queued transaction_timeout");
     assert_eq!(err.code().map(|c| c.code()), Some("25P04"));
@@ -532,11 +538,13 @@ async fn queued_dev_queries_respect_statement_timeout_transaction_timeout_cancel
     let _ = tx_conn.await;
     assert_eq!(admission.stats().standard_queued, 0);
 
-    // 3. Queued query wakes immediately on PostgreSQL CancelRequest (`CancelKey` -> 57014).
+    // 3. Queued offloaded query wakes immediately on PostgreSQL CancelRequest (`CancelKey` -> 57014).
     let (cancel_client, cancel_conn) = connect(dev_port, "").await;
     let cancel_token = cancel_client.cancel_token();
     let queued_query = tokio::spawn(async move {
-        let res = cancel_client.query_one("SELECT 1", &[]).await;
+        let res = cancel_client
+            .query_one("SELECT count(*) FROM generate_series(1, 5000)", &[])
+            .await;
         (res, cancel_client)
     });
     wait_for(Duration::from_secs(2), || {
@@ -593,7 +601,9 @@ async fn queued_dev_queries_respect_statement_timeout_transaction_timeout_cancel
 
     let (shut_client, shut_conn) = connect(dev_port, "").await;
     let shut_query = tokio::spawn(async move {
-        let res = shut_client.query_one("SELECT 1", &[]).await;
+        let res = shut_client
+            .query_one("SELECT count(*) FROM generate_series(1, 5000)", &[])
+            .await;
         drop(shut_client);
         let _ = shut_conn.await;
         res

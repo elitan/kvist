@@ -25,7 +25,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,11 @@ use tokio::sync::{Notify, oneshot};
 /// Default maximum concurrent queries allowed per `BranchTier::Standard` branch when admission is
 /// enabled.
 pub const DEFAULT_MAX_ACTIVE_QUERIES_PER_STANDARD_BRANCH: usize = 4;
+
+/// Default time `BranchTier::Protected` must remain continuously idle before queued `Standard`
+/// branches expand from `standard_contended_slots` back to `standard_burst_slots`. Prevents
+/// 1–2 client protected workloads from leaking full burst scans during brief inter-query gaps.
+pub const DEFAULT_PROTECTED_IDLE_HOLDOFF: Duration = Duration::from_millis(3);
 
 /// Configuration for [`QueryAdmission`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +126,20 @@ pub enum AdmissionError {
 #[repr(align(64))]
 struct CachePadded<T>(T);
 
+struct ProtectedSlot {
+    active: Arc<AtomicUsize>,
+    /// Bumped on Protected `1 -> 0` exits while Standard waiters are queued so the single holdoff
+    /// timer detects continued Protected traffic without acquiring `state`.
+    activity_gen: AtomicU64,
+}
+
+struct QueuedSlot {
+    queued: AtomicUsize,
+    /// True while the single Protected-idle holdoff timer keeps the Standard budget at
+    /// `standard_contended_slots`.
+    holdoff_active: AtomicBool,
+}
+
 struct Waiter {
     id: u64,
     tx: oneshot::Sender<AdmissionPermit>,
@@ -137,6 +156,8 @@ struct StandardState {
     /// Invariant: a branch appears at most once, and iff `queues.get(b)` is non-empty.
     branch_order: VecDeque<Arc<str>>,
     next_waiter_id: u64,
+    /// Ensures at most one background holdoff timer task runs at a time.
+    holdoff_timer_running: bool,
 }
 
 enum Grants {
@@ -181,10 +202,11 @@ impl Grants {
 /// Shared async priority admission scheduler across branches of a server or project.
 pub struct QueryAdmission {
     config: AdmissionConfig,
+    protected_idle_holdoff: Duration,
     /// Isolated cache line so Protected increments never false-share with Standard state.
-    protected_active: CachePadded<Arc<AtomicUsize>>,
-    /// Isolated cache line so Protected's drop check (`standard_queued == 0`) stays in L1.
-    standard_queued: CachePadded<AtomicUsize>,
+    protected: CachePadded<ProtectedSlot>,
+    /// Isolated cache line so Protected's drop check (`queued == 0`) stays in L1.
+    queued: CachePadded<QueuedSlot>,
     standard_active: AtomicUsize,
     standard_throttled_total: AtomicU64,
     lock_bypass_total: AtomicU64,
@@ -201,13 +223,27 @@ impl QueryAdmission {
     pub fn new(config: AdmissionConfig) -> Self {
         Self {
             config: config.normalized(),
-            protected_active: CachePadded(Arc::new(AtomicUsize::new(0))),
-            standard_queued: CachePadded(AtomicUsize::new(0)),
+            protected_idle_holdoff: DEFAULT_PROTECTED_IDLE_HOLDOFF,
+            protected: CachePadded(ProtectedSlot {
+                active: Arc::new(AtomicUsize::new(0)),
+                activity_gen: AtomicU64::new(0),
+            }),
+            queued: CachePadded(QueuedSlot {
+                queued: AtomicUsize::new(0),
+                holdoff_active: AtomicBool::new(false),
+            }),
             standard_active: AtomicUsize::new(0),
             standard_throttled_total: AtomicU64::new(0),
             lock_bypass_total: AtomicU64::new(0),
             state: Mutex::new(StandardState::default()),
         }
+    }
+
+    /// Override how long `BranchTier::Protected` must stay idle before queued `Standard` queries
+    /// expand from `standard_contended_slots` back to `standard_burst_slots`.
+    pub fn with_protected_idle_holdoff(mut self, holdoff: Duration) -> Self {
+        self.protected_idle_holdoff = holdoff;
+        self
     }
 
     pub fn config(&self) -> AdmissionConfig {
@@ -218,15 +254,15 @@ impl QueryAdmission {
     /// [`Interrupt::set_protected_active_counter`] so `Standard` scans yield parallel threads
     /// whenever a protected branch is active.
     pub fn protected_active_counter(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.protected_active.0)
+        Arc::clone(&self.protected.0.active)
     }
 
     /// Lightweight lock-free snapshot of admission counters.
     pub fn stats(&self) -> AdmissionStats {
         AdmissionStats {
-            protected_active: self.protected_active.0.load(Ordering::Relaxed),
+            protected_active: self.protected.0.active.load(Ordering::Relaxed),
             standard_active: self.standard_active.load(Ordering::Relaxed),
-            standard_queued: self.standard_queued.0.load(Ordering::Relaxed),
+            standard_queued: self.queued.0.queued.load(Ordering::Relaxed),
             standard_throttled_total: self.standard_throttled_total.load(Ordering::Relaxed),
             lock_bypass_total: self.lock_bypass_total.load(Ordering::Relaxed),
         }
@@ -251,30 +287,119 @@ impl QueryAdmission {
 
     #[inline]
     fn enter_protected(&self) {
-        // Entry only raises `protected_active` and never reads `standard_queued`. A Standard query
-        // racing on the 0 -> 1 edge may observe 0 and take one burst slot, which is equivalent to
+        // Entry only raises `protected.active` and never reads `queued`. A Standard query racing
+        // on the 0 -> 1 edge may observe 0 and take one burst slot, which is equivalent to
         // entering immediately before this Protected query; no wake-up can be lost.
-        self.protected_active.0.fetch_add(1, Ordering::Relaxed);
+        self.protected.0.active.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     fn exit_protected(self: &Arc<Self>) {
         // Release pairs with any subsequent Acquire/SeqCst observation; only the 1 -> 0 transition
         // can raise the global Standard budget from `contended` back to `burst`.
-        let prev = self.protected_active.0.fetch_sub(1, Ordering::Release);
+        let prev = self.protected.0.active.fetch_sub(1, Ordering::Release);
         if prev == 1 {
-            // Dekker Store-Load barrier paired with `fence(SeqCst)` in `enqueue_standard` between
-            // `standard_queued.fetch_add(1, Relaxed)` and re-reading `protected_active`. Because
-            // both `SeqCst` fences sit in the single total `SeqCst` order:
-            //   (a) if this fence precedes the waiter's fence, the waiter sees `protected_active == 0`
-            //       and claims a burst slot immediately;
-            //   (b) if the waiter's fence precedes this fence, we see `standard_queued > 0` below
-            //       and wake as many queued waiters as now fit under `burst`.
+            // Dekker Store-Load barrier paired with `fence(SeqCst)` in `acquire_standard_queued`
+            // between updating `queued` and re-reading `protected.active`. Because both `SeqCst`
+            // fences sit in the single total `SeqCst` order:
+            //   (a) if this fence precedes the waiter's fence, the waiter sees `active == 0`
+            //       and claims capacity immediately;
+            //   (b) if the waiter's fence precedes this fence, we see `queued > 0` below and
+            //       either extend/arm the holdoff timer or wake immediately when holdoff is zero.
             fence(Ordering::SeqCst);
-            if self.standard_queued.0.load(Ordering::Relaxed) > 0 {
-                self.wake_eligible();
+            if self.queued.0.queued.load(Ordering::Relaxed) > 0 {
+                self.on_protected_idle();
             }
         }
+    }
+
+    /// Cold path reached only when Protected transitions `1 -> 0` while Standard queries are queued.
+    /// Keeps `main` lock-free once the single holdoff timer is already armed.
+    #[cold]
+    fn on_protected_idle(self: &Arc<Self>) {
+        if self.protected_idle_holdoff.is_zero() {
+            self.wake_eligible();
+            return;
+        }
+        // Dekker pair with the holdoff timer's disarm path: bump `activity_gen` before checking
+        // `holdoff_active` so the timer either sees our new generation and keeps the holdoff armed,
+        // or we observe `holdoff_active == false` and re-arm below.
+        self.protected
+            .0
+            .activity_gen
+            .fetch_add(1, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        if self.queued.0.holdoff_active.load(Ordering::Relaxed) {
+            return;
+        }
+        let grants = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.branch_order.is_empty() {
+                Grants::Empty
+            } else {
+                self.arm_burst_holdoff_locked(&mut state);
+                let budget = self.effective_standard_budget();
+                self.grant_eligible_locked(&mut state, budget)
+            }
+        };
+        grants.dispatch();
+    }
+
+    fn arm_burst_holdoff_locked(self: &Arc<Self>, state: &mut StandardState) {
+        if self.protected_idle_holdoff.is_zero() {
+            return;
+        }
+        self.queued.0.holdoff_active.store(true, Ordering::Release);
+        if state.holdoff_timer_running {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            // No Tokio runtime (sync test): do not leave holdoff stuck armed.
+            self.queued.0.holdoff_active.store(false, Ordering::Release);
+            return;
+        };
+        state.holdoff_timer_running = true;
+        let weak = Arc::downgrade(self);
+        let holdoff = self.protected_idle_holdoff;
+        handle.spawn(async move {
+            let mut seen_gen = weak.upgrade().map_or(0, |adm| {
+                adm.protected.0.activity_gen.load(Ordering::Acquire)
+            });
+            loop {
+                tokio::time::sleep(holdoff).await;
+                let Some(adm) = weak.upgrade() else {
+                    return;
+                };
+                let active = adm.protected.0.active.load(Ordering::Acquire);
+                let cur_gen = adm.protected.0.activity_gen.load(Ordering::Acquire);
+                if active > 0 || cur_gen != seen_gen {
+                    seen_gen = cur_gen;
+                    if adm.queued.0.queued.load(Ordering::Relaxed) > 0 || active > 0 {
+                        continue;
+                    }
+                }
+                let grants = {
+                    let mut st = adm.state.lock().unwrap_or_else(|e| e.into_inner());
+                    // Dekker barrier paired with `on_protected_idle`: clear `holdoff_active`
+                    // before checking `active`/`activity_gen` so either we observe concurrent
+                    // Protected activity and re-arm, or Protected observes `false` and re-arms.
+                    adm.queued.0.holdoff_active.store(false, Ordering::Relaxed);
+                    fence(Ordering::SeqCst);
+                    let active2 = adm.protected.0.active.load(Ordering::Relaxed);
+                    let gen2 = adm.protected.0.activity_gen.load(Ordering::Relaxed);
+                    if (active2 > 0 || gen2 != seen_gen) && !st.branch_order.is_empty() {
+                        adm.queued.0.holdoff_active.store(true, Ordering::Release);
+                        seen_gen = gen2;
+                        continue;
+                    }
+                    st.holdoff_timer_running = false;
+                    let budget = adm.effective_standard_budget();
+                    adm.grant_eligible_locked(&mut st, budget)
+                };
+                grants.dispatch();
+                return;
+            }
+        });
     }
 
     /// O(1) lock-free CockroachDB-style lock-holder priority bypass (never waits).
@@ -296,7 +421,9 @@ impl QueryAdmission {
 
     #[inline]
     fn effective_standard_budget(&self) -> usize {
-        if self.protected_active.0.load(Ordering::Relaxed) > 0 {
+        if self.protected.0.active.load(Ordering::Relaxed) > 0
+            || self.queued.0.holdoff_active.load(Ordering::Acquire)
+        {
             self.config.standard_contended_slots
         } else {
             self.config.standard_burst_slots
@@ -321,8 +448,9 @@ impl QueryAdmission {
             while q.front().is_some_and(|w| w.tx.is_closed()) {
                 q.pop_front();
                 state.queued_count -= 1;
-                self.standard_queued
+                self.queued
                     .0
+                    .queued
                     .store(state.queued_count, Ordering::Relaxed);
             }
             if q.is_empty() {
@@ -336,8 +464,9 @@ impl QueryAdmission {
             }
             let waiter = q.pop_front().unwrap();
             state.queued_count -= 1;
-            self.standard_queued
+            self.queued
                 .0
+                .queued
                 .store(state.queued_count, Ordering::Relaxed);
             if q.is_empty() {
                 state.queues.remove(&branch);
@@ -399,8 +528,9 @@ impl QueryAdmission {
             while q.front().is_some_and(|w| w.tx.is_closed()) {
                 q.pop_front();
                 state.queued_count -= 1;
-                self.standard_queued
+                self.queued
                     .0
+                    .queued
                     .store(state.queued_count, Ordering::Relaxed);
             }
             if !q.is_empty() {
@@ -478,6 +608,9 @@ impl QueryAdmission {
             if state.branch_order.is_empty() {
                 Grants::Empty
             } else {
+                if self.protected.0.active.load(Ordering::Relaxed) > 0 {
+                    self.arm_burst_holdoff_locked(&mut state);
+                }
                 let budget = self.effective_standard_budget();
                 self.grant_eligible_locked(&mut state, budget)
             }
@@ -602,14 +735,18 @@ impl QueryAdmission {
                     state.branch_order.push_back(Arc::clone(branch_id));
                 }
                 state.queued_count += 1;
-                self.standard_queued
+                self.queued
                     .0
+                    .queued
                     .store(state.queued_count, Ordering::Relaxed);
                 self.standard_throttled_total
                     .fetch_add(1, Ordering::Relaxed);
                 // Dekker barrier paired with `exit_protected`: ensures either Protected sees
-                // `standard_queued > 0` or we observe `protected_active == 0` below.
+                // `queued > 0` or we observe `protected.active == 0` below.
                 fence(Ordering::SeqCst);
+                if self.protected.0.active.load(Ordering::Relaxed) > 0 {
+                    self.arm_burst_holdoff_locked(&mut state);
+                }
                 let budget = self.effective_standard_budget();
                 if state.standard_active < budget {
                     let extra = self.grant_eligible_locked(&mut state, budget);
@@ -664,8 +801,9 @@ impl QueryAdmission {
                         if removed > 0 {
                             state.queued_count -= removed;
                             self.admission
-                                .standard_queued
+                                .queued
                                 .0
+                                .queued
                                 .store(state.queued_count, Ordering::Relaxed);
                         }
                         if empty {
@@ -1399,5 +1537,72 @@ mod tests {
         assert!(st.per_branch.is_empty());
         assert!(st.queues.is_empty());
         assert!(st.branch_order.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn protected_idle_holdoff_keeps_contended_cap_across_short_gaps_then_opens_burst() {
+        let admission = Arc::new(
+            QueryAdmission::new(AdmissionConfig {
+                max_active_queries_per_standard_branch: 4,
+                standard_burst_slots: 4,
+                standard_contended_slots: 1,
+            })
+            .with_protected_idle_holdoff(Duration::from_millis(25)),
+        );
+
+        let prot = admission.acquire_protected();
+        let hold = admission.try_acquire_standard("b0").unwrap();
+
+        let mut waiters = Vec::new();
+        for idx in 1..=3usize {
+            let adm = Arc::clone(&admission);
+            let branch = format!("b{idx}");
+            waiters.push(tokio::spawn(async move {
+                let i = Interrupt::default();
+                adm.acquire(
+                    &branch,
+                    BranchTier::Standard,
+                    false,
+                    &i,
+                    Some(Duration::from_secs(2)),
+                    None,
+                    std::future::pending(),
+                )
+                .await
+                .unwrap()
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while admission.stats().standard_queued < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        drop(prot);
+        for _ in 0..7 {
+            tokio::time::sleep(Duration::from_millis(8)).await;
+            assert_eq!(
+                admission.stats().standard_active,
+                1,
+                "burst must not open while protected keeps arriving within holdoff"
+            );
+            let pulse = admission.acquire_protected();
+            drop(pulse);
+        }
+
+        let mut held = vec![hold];
+        for w in waiters {
+            let p = tokio::time::timeout(Duration::from_millis(500), w)
+                .await
+                .expect("burst must open once protected is truly idle")
+                .unwrap();
+            held.push(p);
+        }
+        assert_eq!(admission.stats().standard_active, 4);
+        drop(held);
+        assert_eq!(admission.stats().standard_active, 0);
+        assert_eq!(admission.stats().standard_queued, 0);
     }
 }

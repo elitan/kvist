@@ -136,7 +136,7 @@ impl Session {
                 all
             }
         };
-        self.early_filter(&early, (&names, &types), names.len(), &used, ctes)
+        self.early_filter(&early, (&names, &types), names.len(), &used, ctes)?
             .keep_own(&mut rows, &self.interrupt)?;
         Ok((names, types, rows))
     }

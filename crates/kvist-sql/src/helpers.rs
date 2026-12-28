@@ -403,8 +403,14 @@ pub(crate) fn format(template: &str, args: &[Value]) -> SqlResult<String> {
 /// How long a text or `bytea` can be that an expression builds, in bytes.
 const MAX_TEXT_BYTES: usize = 100_000_000;
 
+/// Maximum text or `bytea` size allowed during an inline attempt on a Tokio worker.
+const INLINE_MAX_TEXT_BYTES: usize = 32 * 1024;
+
 /// To be called before a text or `bytea` of this size is built.
 pub(crate) fn check_text_size(bytes: usize) -> SqlResult<()> {
+    if bytes > INLINE_MAX_TEXT_BYTES && kvist_store::is_inline_attempt() {
+        return Err(SqlError::needs_offload());
+    }
     if bytes <= MAX_TEXT_BYTES {
         return Ok(());
     }

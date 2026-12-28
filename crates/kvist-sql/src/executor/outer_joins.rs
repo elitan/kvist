@@ -68,9 +68,13 @@ impl Session {
         if self.joins_are_known.replace(false) {
             return None;
         }
-        let reduced = SetExpr::Select(self.reduce_outer_joins(sel, ctes)?);
+        let reduced = self.reduce_outer_joins(sel, ctes);
+        if kvist_store::offload_triggered() {
+            return Some(Err(SqlError::needs_offload()));
+        }
+        let reduced = SetExpr::Select(reduced?);
         let run = |body| self.exec_set_expr(body, params, ctes, order_by, limit_hint, offer);
-        self.joins_are_known.set(true);
+        let _known = CellGuard::set(&self.joins_are_known, true);
         // An inner join may apply a condition to rows that the outer join leaves out before.
         Some(run(&reduced).or_else(|e| {
             self.if_original_may_work(e)?;
@@ -92,7 +96,11 @@ impl Session {
         };
         let joins = match joins {
             Joins::Unknown => {
-                let joins = match self.reduce_outer_joins(sel, ctes) {
+                let reduced = self.reduce_outer_joins(sel, ctes);
+                if kvist_store::offload_triggered() {
+                    return Err(SqlError::needs_offload());
+                }
+                let joins = match reduced {
                     Some(sel) => Joins::Inner(Arc::new(Query {
                         with: Vec::new(),
                         recursive: false,
@@ -111,10 +119,8 @@ impl Session {
             known => known,
         };
         let run = |query| {
-            self.joins_are_known.set(true);
-            let res = self.exec_query_with_ctes(query, params, ctes);
-            self.joins_are_known.set(false);
-            res
+            let _known = CellGuard::set(&self.joins_are_known, true);
+            self.exec_query_with_ctes(query, params, ctes)
         };
         let Joins::Inner(inner) = joins else {
             return run(sq);

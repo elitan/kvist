@@ -141,7 +141,9 @@ impl Session {
             Some((v, directory)) if *v == version => Arc::clone(directory),
             _ => {
                 let directory = Directory::shared(version, &self.db_prefix);
-                *kept = Some((version, Arc::clone(&directory)));
+                if !kvist_store::offload_triggered() {
+                    *kept = Some((version, Arc::clone(&directory)));
+                }
                 directory
             }
         };
@@ -304,8 +306,10 @@ impl Session {
         let Some(table) = table else {
             return Ok(None);
         };
-        let mut cache = self.virtual_columns.borrow_mut();
-        cache.insert(key, table.columns.clone());
+        if !kvist_store::offload_triggered() {
+            let mut cache = self.virtual_columns.borrow_mut();
+            cache.insert(key, table.columns.clone());
+        }
         Ok(Some(table.columns))
     }
 

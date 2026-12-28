@@ -1317,6 +1317,7 @@ dependencies = [
  "hmac 0.13.0",
  "kvist-sql",
  "kvist-store",
+ "libc",
  "rand 0.9.5",
  "rustls",
  "serde_json",

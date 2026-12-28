@@ -281,6 +281,7 @@ impl Session {
     }
 
     pub(super) fn next_value(&self, seq: &SequenceSchema) -> SqlResult<i64> {
+        crate::interrupt::before_side_effect("nextval")?;
         self.check_may_change("nextval")?;
         let key = self.scope_physical_key(&seq.state_key());
         let value = (self.store).update_sequence(
@@ -306,6 +307,7 @@ impl Session {
     }
 
     fn set_value(&self, seq: &SequenceSchema, value: i64, is_called: bool) -> SqlResult<()> {
+        crate::interrupt::before_side_effect("setval")?;
         self.check_may_change("setval")?;
         if !(seq.min_value..=seq.max_value).contains(&value) {
             return Err(SqlError::Pg {
@@ -358,7 +360,7 @@ impl Session {
         }
     }
 
-    pub(super) fn has_unsaved_sequences(&self) -> bool {
+    pub fn has_unsaved_sequences(&self) -> bool {
         !self.used_sequences.borrow().unsaved.is_empty()
     }
 
@@ -376,15 +378,19 @@ impl Session {
         if self.used_sequences.get_mut().unsaved.is_empty() {
             return Ok(None);
         }
+        crate::interrupt::before_side_effect("stage_sequences")?;
         let mut wb = WriteBatch::new(&self.branch)
             .for_branch_id(self.branch_id)
             .with_message("sequences");
         self.save_sequences(&mut wb, |_| false);
-        self.used_sequences.get_mut().unsaved.clear();
         if wb.is_empty() {
+            if !kvist_store::offload_triggered() {
+                self.used_sequences.get_mut().unsaved.clear();
+            }
             return Ok(None);
         }
         let (commit, staged) = (self.store).stage_commit(wb, merge_counters, || {})?;
+        self.used_sequences.get_mut().unsaved.clear();
         self.last_commit_id = Some(commit);
         Ok(Some(staged))
     }

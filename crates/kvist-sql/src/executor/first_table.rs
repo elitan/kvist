@@ -45,7 +45,7 @@ impl Session {
         let use_outer = self.may_use_outer(&early.outer);
         // Drop the rows that `early` leaves out without other tables.
         let filter = |rows: &mut Vec<Vec<Value>>, names: &[_], types: &[_], used: &[bool]| {
-            let filter = self.early_filter(early, (names, types), names.len(), used, ctes);
+            let filter = self.early_filter(early, (names, types), names.len(), used, ctes)?;
             filter.keep_own(rows, &self.interrupt)?;
             if use_outer {
                 filter.keep_by_outer(rows, &self.interrupt)
@@ -198,20 +198,15 @@ impl Session {
 
     /// Call `scan` for a plain table.
     pub(super) fn scan_in_mode<T>(&self, mode: ScanMode, scan: impl FnOnce() -> T) -> T {
-        self.scan_mode.set(mode);
-        let res = scan();
-        // If it failed before it came to the table.
-        self.scan_mode.take();
-        res
+        let _mode = CellGuard::set(&self.scan_mode, mode);
+        scan()
     }
 
     /// Call `run` for a query whose result becomes a set. If this only selects columns of a table, all
     /// cores take them out of the rows. The result is the same as without this.
     pub(super) fn for_a_set<T>(&self, run: impl FnOnce() -> T) -> T {
-        self.makes_set.set(true);
-        let res = run();
-        self.makes_set.set(false);
-        res
+        let _makes_set = CellGuard::set(&self.makes_set, true);
+        run()
     }
 
     /// Roughly how many rows `table` has.

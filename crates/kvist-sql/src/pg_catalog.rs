@@ -2254,22 +2254,32 @@ pub(crate) fn resolve_virtual_table(
                     } else {
                         true
                     };
-                    let row_estimate = LazyCell::new(|| {
+                    let row_estimate = LazyCell::new(|| -> SqlResult<f64> {
                         if !is_populated {
-                            return 0.0;
+                            return Ok(0.0);
                         }
                         match load_table_stats(view, t.id) {
-                            Ok(Some(stats)) => stats.row_count as f64,
-                            _ => estimate_rows(view, t.id),
+                            Ok(Some(stats)) => Ok(stats.row_count as f64),
+                            Err(e) if e.is_needs_offload() => Err(e),
+                            _ => Ok(estimate_rows(view, t.id)),
                         }
                     });
+                    let eval_estimate = || -> SqlResult<f64> {
+                        (*row_estimate).as_ref().copied().map_err(|e| {
+                            if e.is_needs_offload() {
+                                crate::error::SqlError::needs_offload()
+                            } else {
+                                crate::error::SqlError::internal(e.to_string())
+                            }
+                        })
+                    };
                     let kind = if is_matview { "m" } else { "r" };
                     let row = ClassRow::new(table_oid(t.id), &t.name, namespace, kind);
                     if may_pass(&row) {
                         let row = ClassRow {
                             row_type: table_oid(t.id),
                             access_method: 2,
-                            row_estimate: *row_estimate,
+                            row_estimate: eval_estimate()?,
                             columns: t.columns.len(),
                             checks: t.check_constraints,
                             has_index: count_indexes(t) > 0,
@@ -2289,7 +2299,7 @@ pub(crate) fn resolve_virtual_table(
                             let method = index.map_or("btree", |i| i.method_name());
                             let row = ClassRow {
                                 access_method: access_method_oid(method),
-                                row_estimate: *row_estimate,
+                                row_estimate: eval_estimate()?,
                                 columns: index
                                     .map_or(t.primary_key + t.pk_include, |i| i.all_columns()),
                                 ..row

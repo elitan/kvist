@@ -408,6 +408,7 @@ impl Flusher {
             if let Some(res) = st.outcome(lsn, term) {
                 return res;
             }
+            crate::worker_guard::assert_blocking_allowed("wal_sync");
             self.shared.done.wait(&mut st);
         }
     }

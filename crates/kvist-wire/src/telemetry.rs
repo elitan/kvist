@@ -16,7 +16,9 @@ use kvist_sql::ast::Statement;
 use kvist_sql::{Interrupt, Session, SqlError, SqlResult};
 use tokio::sync::Notify;
 
-use crate::fingerprint::{normalize, normalize_all, normalize_broken, redact_message};
+#[cfg(test)]
+use crate::fingerprint::normalize;
+use crate::fingerprint::{normalize_all, normalize_broken, redact_message};
 
 /// Different queries with statistics of their own, per branch.
 pub const MAX_STATEMENTS: usize = 256;
@@ -638,9 +640,21 @@ impl Tracker {
         }))
     }
 
-    /// For a prepared statement.
+    /// Whether telemetry tracking is active on this connection.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// For a prepared statement (used by unit tests; wire paths normalize in `parse_frame_into_prepared`).
+    #[cfg(test)]
     pub fn query(&self, sql: &str) -> Option<TrackedQuery> {
         self.0.as_ref().map(|t| t.query(normalize(sql)))
+    }
+
+    /// Like [`Self::query`], using a statement text already normalized off the worker thread.
+    pub fn query_normalized(&self, text: String) -> Option<TrackedQuery> {
+        self.0.as_ref().map(|t| t.query(text))
     }
 
     /// For the `count` statements of a simple query that was parsed. Statements without a `;`
@@ -648,6 +662,13 @@ impl Tracker {
     pub fn queries(&self, sql: &str, count: usize) -> Vec<TrackedQuery> {
         self.0.as_ref().map_or_else(Vec::new, |t| {
             let texts = normalize_all(sql, count);
+            texts.into_iter().map(|text| t.query(text)).collect()
+        })
+    }
+
+    /// Like [`Self::queries`], using statement texts already normalized off the worker thread.
+    pub fn queries_normalized(&self, texts: Vec<String>) -> Vec<TrackedQuery> {
+        self.0.as_ref().map_or_else(Vec::new, |t| {
             texts.into_iter().map(|text| t.query(text)).collect()
         })
     }

@@ -957,8 +957,9 @@ impl Walk<'_> {
             (row_key, self.filter.read(&raw))
         };
         match &row {
-            // Then the whole statement has to read more columns.
+            // Then the whole statement has to read more columns or offload.
             Err(SqlError::ColumnNotRead { .. }) => {}
+            Err(e) if e.is_needs_offload() => {}
             Err(_) if !self.scan.within_base => return Ok(false),
             _ => {}
         }

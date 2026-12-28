@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -25,10 +25,10 @@ use kvist_sql::types::{check_int_range, encode_value};
 use kvist_sql::{
     BranchTier, ChannelAction, ClientWait, ColumnInfo, CompiledFor, DataType, FastMultiPlan,
     FastParams, GlobalMemoryBudget, Interrupt, PkUpdate, QueryResult, RowDecoder, RowStream,
-    SESSION_TERMINATED, Session, SessionLimits, SqlError, SqlResult, StatementCheckCache,
-    TRANSACTION_TIMEOUT_MESSAGE, TableSchema, Value, parse_one,
+    SESSION_TERMINATED, Session, SessionInlineMark, SessionLimits, SqlError, SqlResult,
+    StatementCheckCache, TRANSACTION_TIMEOUT_MESSAGE, TableSchema, Value, parse_one,
 };
-use kvist_store::{CommitEvent, KvistStore, LOCK_POLL};
+use kvist_store::{BailReason, CommitEvent, KvistStore, LOCK_POLL};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
@@ -43,7 +43,8 @@ use crate::auth::{
 use crate::client_stream::ClientStream;
 use crate::codec::*;
 use crate::drain::{Drain, DrainWatch, NEW_CLIENT_GRACE};
-use crate::fingerprint::COPY_FAILED;
+use crate::fingerprint::{COPY_FAILED, normalize, normalize_all};
+use crate::offload::{OffloadPool, OffloadPriority, inline_exec_enabled};
 use crate::startup::StartupParams;
 use crate::telemetry::{Affected, BranchTelemetry, Running, TrackedQuery, Tracker};
 
@@ -60,6 +61,145 @@ const WIRE_BUF_INIT_CAP: usize = 16 * 1024;
 const WIRE_BUF_MAX_IDLE_CAP: usize = 64 * 1024;
 /// Shrink empty reusable per-connection `Vec`s / maps once their capacity exceeds this.
 const PORTAL_VEC_MAX_IDLE_CAP: usize = 64;
+
+/// Maximum SQL text bytes allowed on a Tokio worker before offloading parse/execution.
+const INLINE_MAX_SQL_BYTES: usize = 8 * 1024;
+/// Maximum total bound parameter payload bytes allowed for an inline execution attempt.
+const INLINE_MAX_PARAM_BYTES: usize = 32 * 1024;
+/// Maximum estimated row payload bytes encoded directly on a Tokio worker before offloading.
+const INLINE_MAX_ENCODE_BYTES: usize = 64 * 1024;
+/// Cooperative yield interval while draining pipelined buffered frames inline on a Tokio worker.
+const INLINE_YIELD_INTERVAL: Duration = Duration::from_micros(500);
+/// Weighted frame stride between monotonic clock checks in `maybe_yield_inline`. Normal frames
+/// (`Bind`, `FastPlan::PkSelect`, `FastPlan::MultiSelect`) count as 1 so a standard
+/// `Bind + Execute + Sync` round-trip performs zero clock reads; general inline queries count as
+/// [`INLINE_GENERAL_QUERY_FRAME_WEIGHT`] so two of them always trigger a clock check.
+const INLINE_YIELD_FRAME_STRIDE: u16 = 16;
+const INLINE_GENERAL_QUERY_FRAME_WEIGHT: u16 = 8;
+
+/// Future wrapper that enables `WorkerBlockMode::PanicOnBlock` on every `poll` in debug/test
+/// builds, so even `#[tokio::test]` suites (which don't use `server_runtime`) immediately panic
+/// if any connection path blocks on a Tokio worker outside an inline or offload guard.
+#[cfg(any(debug_assertions, test))]
+struct PanicOnBlockFuture(Pin<Box<dyn std::future::Future<Output = ()> + Send>>);
+
+#[cfg(any(debug_assertions, test))]
+impl std::future::Future for PanicOnBlockFuture {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let _guard = kvist_store::enter_panic_on_block();
+        self.get_mut().0.as_mut().poll(cx)
+    }
+}
+
+/// RAII cleanup for an inline-to-offload `Interrupt` handoff: if admission wait, cancellation, or
+/// task drop aborts before the offloaded re-run consumes the handoff, `Drop` clears `running`.
+struct HandoffGuard {
+    interrupt: Option<Arc<Interrupt>>,
+}
+
+impl HandoffGuard {
+    fn inactive() -> Self {
+        Self { interrupt: None }
+    }
+
+    fn arm(&mut self, interrupt: Arc<Interrupt>) {
+        self.interrupt = Some(interrupt);
+    }
+
+    fn disarm(&mut self) {
+        self.interrupt = None;
+    }
+}
+
+impl Drop for HandoffGuard {
+    fn drop(&mut self) {
+        if let Some(interrupt) = self.interrupt.take() {
+            interrupt.cancel_handoff();
+        }
+    }
+}
+
+/// Bounded estimator returning `false` once `values` exceed `budget` estimated bytes/nodes.
+fn values_fit_budget(values: &[Value], budget: &mut usize) -> bool {
+    for v in values {
+        if !value_fits_budget(v, budget) {
+            return false;
+        }
+    }
+    true
+}
+
+fn value_fits_budget(v: &Value, budget: &mut usize) -> bool {
+    let cost = match v {
+        Value::Text(s) => s.len(),
+        Value::Bytea(b) => b.len(),
+        Value::Vector(v) => v.len().saturating_mul(4),
+        Value::Array(items) => {
+            if *budget <= items.len() {
+                return false;
+            }
+            *budget -= items.len();
+            return values_fit_budget(items, budget);
+        }
+        Value::Jsonb(j) => return json_fits_budget(j, budget),
+        Value::Row(r) => return values_fit_budget(r.values(), budget),
+        _ => 16,
+    };
+    if cost > *budget {
+        return false;
+    }
+    *budget -= cost;
+    true
+}
+
+fn json_fits_budget(j: &serde_json::Value, budget: &mut usize) -> bool {
+    match j {
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            if *budget < 8 {
+                return false;
+            }
+            *budget -= 8;
+            true
+        }
+        serde_json::Value::String(s) => {
+            let cost = s.len().saturating_add(4);
+            if cost > *budget {
+                return false;
+            }
+            *budget -= cost;
+            true
+        }
+        serde_json::Value::Array(arr) => {
+            if *budget < 8 {
+                return false;
+            }
+            *budget -= 8;
+            arr.iter().all(|v| json_fits_budget(v, budget))
+        }
+        serde_json::Value::Object(map) => {
+            if *budget < 8 {
+                return false;
+            }
+            *budget -= 8;
+            map.iter().all(|(k, v)| {
+                let kc = k.len().saturating_add(4);
+                if kc > *budget {
+                    return false;
+                }
+                *budget -= kc;
+                json_fits_budget(v, budget)
+            })
+        }
+    }
+}
+
+#[inline]
+fn row_exceeds_inline_encode(row: &[Value]) -> bool {
+    let mut budget = INLINE_MAX_ENCODE_BYTES;
+    !values_fit_budget(row, &mut budget)
+}
 
 #[inline]
 fn shrink_bytes_buf(buf: &mut BytesMut) {
@@ -480,6 +620,7 @@ pub struct PgWireServer {
     telemetry: Option<Arc<BranchTelemetry>>,
     drain: Drain,
     fast_multi_enabled: bool,
+    inline_exec: bool,
 }
 
 /// Same as PostgreSQL's default `authentication_timeout`.
@@ -530,6 +671,7 @@ impl PgWireServer {
             telemetry: None,
             drain: Drain::default(),
             fast_multi_enabled: true,
+            inline_exec: inline_exec_enabled(),
         }
     }
 
@@ -551,6 +693,7 @@ impl PgWireServer {
             telemetry: None,
             drain: Drain::default(),
             fast_multi_enabled: true,
+            inline_exec: inline_exec_enabled(),
         }
     }
 
@@ -558,6 +701,13 @@ impl PgWireServer {
     #[doc(hidden)]
     pub fn with_fast_multi(mut self, enabled: bool) -> Self {
         self.fast_multi_enabled = enabled;
+        self
+    }
+
+    /// Override whether inline execution on Tokio workers is enabled for this server
+    /// (defaults to `KVIST_INLINE_EXEC`, which is `true`).
+    pub fn with_inline_exec(mut self, enabled: bool) -> Self {
+        self.inline_exec = enabled;
         self
     }
 
@@ -762,9 +912,10 @@ impl PgWireServer {
         let telemetry = self.telemetry.clone();
         let drain = self.drain.clone();
         let fast_multi_enabled = self.fast_multi_enabled;
+        let inline_exec = self.inline_exec;
         // Not in the task, or a drain could miss a connection that was just accepted.
         let connected = drain.connection();
-        tokio::spawn(async move {
+        let task = async move {
             let _permit = permit;
             let _connected = connected;
             let login = log_in(
@@ -800,6 +951,7 @@ impl PgWireServer {
                         telemetry,
                         admission,
                         admission_branch_id,
+                        inline_exec,
                     )
                     .await
                 }
@@ -809,7 +961,11 @@ impl PgWireServer {
             if let Err(e) = res {
                 debug!(?peer, error = %e, "pgwire connection closed");
             }
-        });
+        };
+        #[cfg(any(debug_assertions, test))]
+        tokio::spawn(PanicOnBlockFuture(Box::pin(task)));
+        #[cfg(not(any(debug_assertions, test)))]
+        tokio::spawn(task);
     }
 }
 
@@ -817,6 +973,12 @@ fn too_many_clients() -> BytesMut {
     let mut err = BytesMut::new();
     write_error_response(&mut err, "53300", "sorry, too many clients already");
     err
+}
+
+enum WriteChunk {
+    Done,
+    Flush,
+    LargeRow(Vec<Value>),
 }
 
 /// What a statement was compiled for: table ids and columns depend on the schema version, the
@@ -1116,6 +1278,17 @@ enum FastPlan {
     KeylessInsert(KeylessInsertPlan),
 }
 
+/// Outcome of attempting a compiled [`FastPlan`].
+enum FastRunOutcome {
+    /// Fast plan handled the statement and wrote its response to `out`.
+    Done(Affected),
+    /// Fast plan did not apply (e.g. schema/limit/type mismatch); fall back to the general path.
+    Fallback,
+    /// Fast select bailed with `NeedsOffload` (cold page or oversized row); skip a redundant
+    /// second inline attempt on the general path and go straight to offload.
+    Offload(BailReason),
+}
+
 impl FastPlan {
     #[cfg(test)]
     fn compile(
@@ -1150,40 +1323,91 @@ impl FastPlan {
         }
     }
 
-    /// Writes the result to `out`, or returns `None` if this takes `Session::execute_stmt`.
+    /// Writes the result to `out`, or returns [`FastRunOutcome::Fallback`] /
+    /// [`FastRunOutcome::Offload`] if the general executor must run.
     async fn run<'a>(
         &self,
         session: &mut Session,
         portal: &Portal,
         out: &mut BytesMut,
         permit: &mut Option<FastPermit<'a>>,
-    ) -> SqlResult<Option<Affected>> {
+    ) -> SqlResult<FastRunOutcome> {
         if !session.allows_fast_path() {
-            return Ok(None);
+            return Ok(FastRunOutcome::Fallback);
         }
         let written = match self {
             Self::PkSelect(plan) => {
                 if !plan.scope.matches(session) {
-                    return Ok(None);
+                    return Ok(FastRunOutcome::Fallback);
                 }
-                return plan.run(session, portal, out);
+                let out_len = out.len();
+                // O(1) single-key lookup: skip monotonic clock read, still guard cold pages/big rows.
+                let inline = kvist_store::enter_inline_guard_no_clock();
+                let res = plan.run(session, portal, out);
+                let triggered = inline.offload_triggered();
+                let reason = inline.bail_reason();
+                drop(inline);
+                if triggered && !res.as_ref().is_err_and(SqlError::is_needs_offload) {
+                    debug_assert!(false, "NeedsOffload was swallowed inside PkSelectPlan::run");
+                    out.truncate(out_len);
+                    return Ok(FastRunOutcome::Offload(reason));
+                }
+                return match res {
+                    Ok(Some(done)) => Ok(FastRunOutcome::Done(done)),
+                    Ok(None) => Ok(FastRunOutcome::Fallback),
+                    Err(e) if e.is_needs_offload() => {
+                        debug_assert_eq!(
+                            out.len(),
+                            out_len,
+                            "PkSelectPlan wrote bytes before NeedsOffload"
+                        );
+                        out.truncate(out_len);
+                        Ok(FastRunOutcome::Offload(reason))
+                    }
+                    Err(e) => Err(e),
+                };
             }
-            Self::MultiSelect(plan) => return run_multi_select(plan, session, portal, out),
+            Self::MultiSelect(plan) => {
+                let out_len = out.len();
+                // MultiSelect can touch up to 128 rows: keep the single clock read and bail guard.
+                let inline = kvist_store::enter_inline_guard();
+                let res = run_multi_select(plan, session, portal, out);
+                let triggered = inline.offload_triggered();
+                let reason = inline.bail_reason();
+                drop(inline);
+                if triggered && !res.as_ref().is_err_and(SqlError::is_needs_offload) {
+                    debug_assert!(false, "NeedsOffload was swallowed inside run_multi_select");
+                    out.truncate(out_len);
+                    return Ok(FastRunOutcome::Offload(reason));
+                }
+                return match res {
+                    Ok(Some(done)) => Ok(FastRunOutcome::Done(done)),
+                    Ok(None) => Ok(FastRunOutcome::Fallback),
+                    Err(e) if e.is_needs_offload() => {
+                        out.truncate(out_len);
+                        Ok(FastRunOutcome::Offload(reason))
+                    }
+                    Err(e) => Err(e),
+                };
+            }
             Self::PkUpdate(plan) if session.allows_fast_write() => {
                 if !plan.scope.matches(session) {
-                    return Ok(None);
+                    return Ok(FastRunOutcome::Fallback);
                 }
                 (plan.run(session, Some(portal), permit).await?).map(|n| ("UPDATE", n))
             }
             Self::KeylessInsert(plan) if session.allows_fast_write() => {
                 if !plan.scope.matches(session) {
-                    return Ok(None);
+                    return Ok(FastRunOutcome::Fallback);
                 }
                 (plan.run(session, portal, permit).await?).map(|n| ("INSERT 0", n))
             }
-            Self::PkUpdate(_) | Self::KeylessInsert(_) => return Ok(None),
+            Self::PkUpdate(_) | Self::KeylessInsert(_) => return Ok(FastRunOutcome::Fallback),
         };
-        Ok(written.map(|(tag, n)| complete(out, &format!("{tag} {n}"))))
+        Ok(match written {
+            Some((tag, n)) => FastRunOutcome::Done(complete(out, &format!("{tag} {n}"))),
+            None => FastRunOutcome::Fallback,
+        })
     }
 }
 
@@ -1203,7 +1427,12 @@ fn run_multi_select(
     let saved_len = out.len();
     let _zone_guard = session.use_time_zone();
     let res = plan.run(session, params, &portal.ps.param_types, |row| {
-        write_data_row(out, row, col_infos, &portal.result_formats)
+        write_data_row(out, row, col_infos, &portal.result_formats)?;
+        if out.len().saturating_sub(saved_len) > INLINE_MAX_ENCODE_BYTES {
+            kvist_store::mark_offload_triggered();
+            return Err(SqlError::needs_offload());
+        }
+        Ok(())
     });
     match res {
         Ok(Some(rows)) => {
@@ -1243,7 +1472,9 @@ fn run_multi_select(
         }
         Err(e) => {
             out.truncate(saved_len);
-            session.fail_transaction();
+            if !e.is_needs_offload() {
+                session.fail_transaction();
+            }
             Err(e)
         }
     }
@@ -1377,7 +1608,9 @@ impl PkSelectPlan {
             Some(Ok(())) => ("SELECT 1", 1),
             None => ("SELECT 0", 0),
             Some(Err(e)) => {
-                session.fail_transaction();
+                if !e.is_needs_offload() {
+                    session.fail_transaction();
+                }
                 return Err(e);
             }
         };
@@ -1511,6 +1744,120 @@ async fn lock_row<'a>(
     Ok(())
 }
 
+/// Boxed session slot owned by [`Connection`], enabling O(1) pointer move onto the low-priority
+/// offload pool without cloning or locking on the inline fast path.
+struct SessionSlot(Option<Box<Session>>);
+
+impl SessionSlot {
+    fn new(session: Session) -> Self {
+        Self(Some(Box::new(session)))
+    }
+
+    fn take(&mut self) -> Box<Session> {
+        self.0.take().expect("session missing during offload")
+    }
+
+    fn put(&mut self, session: Box<Session>) {
+        self.0 = Some(session);
+    }
+
+    /// Drop the owned session, offloading to `OffloadPool::Normal` if `Session::drop` may write
+    /// unsaved sequences to WAL.
+    async fn finish(mut self) {
+        if let Some(session) = self.0.take() {
+            if session.has_unsaved_sequences() {
+                OffloadPool::global()
+                    .run_normal(move || drop(session))
+                    .await;
+            } else {
+                drop(session);
+            }
+        }
+    }
+}
+
+impl Drop for SessionSlot {
+    fn drop(&mut self) {
+        if let Some(session) = self.0.take() {
+            if session.has_unsaved_sequences() {
+                OffloadPool::global().spawn_drop(session);
+            } else {
+                drop(session);
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for SessionSlot {
+    type Target = Session;
+
+    #[inline]
+    fn deref(&self) -> &Session {
+        self.0.as_deref().expect("session missing during offload")
+    }
+}
+
+impl std::ops::DerefMut for SessionSlot {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Session {
+        self.0
+            .as_deref_mut()
+            .expect("session missing during offload")
+    }
+}
+
+/// Determine the offload scheduling tier for a statement on `session`.
+///
+/// Writes, DML, DDL, `FOR UPDATE`, user-defined functions, advisory locks, sequences, and any
+/// statement in a session currently holding locks always run at [`OffloadPriority::Normal`]
+/// (`nice 0`, unbounded, never demoted). Pure read-only queries (`demotable_read == true`) start
+/// at [`OffloadPriority::Demotable`] (`nice 0`, demoting in place after 5 ms CPU) or go directly
+/// to [`OffloadPriority::Low`] while `was_heavy` is set.
+fn offload_priority(session: &Session, demotable_read: bool, was_heavy: bool) -> OffloadPriority {
+    if session.holds_locks() || !demotable_read {
+        return OffloadPriority::Normal;
+    }
+    if was_heavy {
+        OffloadPriority::Low
+    } else {
+        OffloadPriority::Demotable
+    }
+}
+
+/// Run a statement on the offload pool at `priority` while deferring any autocommit WAL `fsync`
+/// until after the offload thread returns and any standard-tier admission slot is released.
+/// Returns `(result, exceeded_cpu_threshold)`.
+async fn run_offloaded_async_wal<'a, T, F>(
+    slot: &mut SessionSlot,
+    permit: &mut Option<FastPermit<'a>>,
+    priority: OffloadPriority,
+    f: F,
+) -> SqlResult<(T, bool)>
+where
+    F: FnOnce(&mut Session) -> SqlResult<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let mut session = slot.take();
+    let ((session, res, synced), demoted) = OffloadPool::global()
+        .run_with_priority(priority, move || {
+            session.set_defer_wal_sync(true);
+            let res = f(&mut session);
+            session.set_defer_wal_sync(false);
+            let synced = session.take_pending_wal_sync();
+            (session, res, synced)
+        })
+        .await;
+    slot.put(session);
+    let val = res?;
+    if let Some(synced) = synced {
+        if permit.as_ref().is_some_and(|p| !p.is_protected()) {
+            let _ = permit.take();
+        }
+        synced.await?;
+    }
+    Ok((val, demoted))
+}
+
 /// Run a statement inside `block_in_place` while deferring any autocommit WAL `fsync` until after
 /// `block_in_place` returns and any standard-tier admission slot has been released.
 async fn run_sync_async_wal<'a, T>(
@@ -1534,27 +1881,84 @@ async fn run_sync_async_wal<'a, T>(
     Ok(val)
 }
 
+/// Verify that an inline attempt did not mutate transaction state before handing off to retry.
+/// If it did, abort the transaction and return an error rather than re-running the statement.
+fn verify_inline_handoff_session(
+    session: &mut Session,
+    before: SessionInlineMark,
+    site: &'static str,
+) -> SqlResult<()> {
+    let after = session.inline_mark();
+    if after != before {
+        debug_assert_eq!(
+            after, before,
+            "inline attempt mutated transaction state before {site} handover"
+        );
+        tracing::error!(
+            site,
+            ?before,
+            ?after,
+            "inline attempt mutated transaction state before handover; aborting transaction"
+        );
+        session.fail_transaction();
+        return Err(SqlError::internal(
+            "transaction state changed before inline offload handover",
+        ));
+    }
+    Ok(())
+}
+
 /// Run a small write. It only waits for the disk outside of a transaction block.
 async fn run_write_async_wal<'a, R>(
     session: &mut Session,
     permit: &mut Option<FastPermit<'a>>,
-    f: impl FnOnce(&mut Session) -> SqlResult<R>,
+    mut f: impl FnMut(&mut Session) -> SqlResult<R>,
 ) -> SqlResult<R> {
     if session.tx_status_byte() == b'T' {
-        f(session)
+        let pre_mark = session.inline_mark();
+        let inline = kvist_store::enter_inline_guard();
+        let res = f(session);
+        let triggered = inline.offload_triggered();
+        drop(inline);
+        if !triggered && !res.as_ref().is_err_and(SqlError::is_needs_offload) {
+            return res;
+        }
+        verify_inline_handoff_session(session, pre_mark, "run_write_async_wal")?;
+        run_sync(|| f(session))
     } else {
         run_sync_async_wal(session, permit, f).await
     }
 }
 
 async fn commit<'a>(
-    session: &mut Session,
+    slot: &mut SessionSlot,
     permit: &mut Option<FastPermit<'a>>,
 ) -> SqlResult<&'static str> {
-    let (tag, synced) = if session.commit_may_block() {
-        run_sync(|| session.stage_commit())?
+    commit_inner(slot, permit).await.map(|(tag, _)| tag)
+}
+
+async fn commit_inner<'a>(
+    slot: &mut SessionSlot,
+    permit: &mut Option<FastPermit<'a>>,
+) -> SqlResult<(&'static str, bool)> {
+    let offloaded = slot.commit_may_block();
+    let (tag, synced) = if offloaded {
+        let mut session = slot.take();
+        let (session, res) = OffloadPool::global()
+            .run_normal(move || {
+                let res = session.stage_commit();
+                (session, res)
+            })
+            .await;
+        slot.put(session);
+        res?
     } else {
-        session.stage_commit()?
+        // Small READ COMMITTED commits (<= 64 overlay keys, no deferred unique checks, and not
+        // near writeback dirty-page throttling) stage directly into the WAL buffer on the worker
+        // as `main` does — offloading them regressed TPC-B by 13-21% at 1-200 clients. Durability
+        // (`fsync`) is still awaited asynchronously.
+        let _allow = kvist_store::enter_blocking_allowed();
+        slot.stage_commit()?
     };
     // Release standard-tier admission slot before awaiting async WAL fsync.
     if permit.as_ref().is_some_and(|p| !p.is_protected()) {
@@ -1563,67 +1967,7 @@ async fn commit<'a>(
     if let Some(synced) = synced {
         synced.await?;
     }
-    Ok(tag)
-}
-
-/// Run any statement. Those that may take a while give their thread up first, so that other
-/// connections and cancel requests are still served.
-async fn run_statement<'a>(
-    session: &mut Session,
-    stmt: &Statement,
-    params: &[Value],
-    types: &[Option<DataType>],
-    permit: &mut Option<FastPermit<'a>>,
-) -> SqlResult<QueryResult> {
-    let types = types.to_vec();
-    match stmt {
-        Statement::Commit => Ok(QueryResult::empty(commit(session, permit).await?)),
-        Statement::ReleaseSavepoint(name)
-        | Statement::Rollback {
-            to_savepoint: Some(name),
-        } if session.changes_since_savepoint(name) > 1_000 => {
-            run_sync(|| session.execute_typed(stmt, params, types))
-        }
-        Statement::Begin { .. }
-        | Statement::Rollback { .. }
-        | Statement::Savepoint(_)
-        | Statement::ReleaseSavepoint(_)
-        | Statement::Set { .. }
-        | Statement::Show { .. } => session.execute_typed(stmt, params, types),
-        _ => run_sync_async_wal(session, permit, |s| s.execute_typed(stmt, params, types)).await,
-    }
-}
-
-/// [`run_statement`] for a prepared statement, reusing its [`StatementCheckCache`].
-async fn run_prepared_statement<'a>(
-    session: &mut Session,
-    ps: &PreparedStmt,
-    params: &[Value],
-    permit: &mut Option<FastPermit<'a>>,
-) -> SqlResult<QueryResult> {
-    match &ps.stmt {
-        Statement::Commit => Ok(QueryResult::empty(commit(session, permit).await?)),
-        Statement::ReleaseSavepoint(name)
-        | Statement::Rollback {
-            to_savepoint: Some(name),
-        } if session.changes_since_savepoint(name) > 1_000 => run_sync(|| {
-            session.execute_typed_cached(&ps.stmt, params, &ps.param_types, &ps.check_cache)
-        }),
-        Statement::Begin { .. }
-        | Statement::Rollback { .. }
-        | Statement::Savepoint(_)
-        | Statement::ReleaseSavepoint(_)
-        | Statement::Set { .. }
-        | Statement::Show { .. } => {
-            session.execute_typed_cached(&ps.stmt, params, &ps.param_types, &ps.check_cache)
-        }
-        _ => {
-            run_sync_async_wal(session, permit, |s| {
-                s.execute_typed_cached(&ps.stmt, params, &ps.param_types, &ps.check_cache)
-            })
-            .await
-        }
-    }
+    Ok((tag, offloaded))
 }
 
 /// Run a write that commits on its own, but only if all of its rows can be encoded as `formats`.
@@ -1812,6 +2156,8 @@ struct Prepared {
     param_types: Vec<Option<DataType>>,
     /// False for the unnamed statement `""`, which is typically one-shot (`Parse+Bind+Execute`).
     named: bool,
+    /// Whether this statement's SQL length and AST shape allow an inline attempt on a Tokio worker.
+    inline_eligible: bool,
 }
 
 struct PreparedStmt {
@@ -1820,8 +2166,19 @@ struct PreparedStmt {
     /// The columns it returned when it was prepared.
     cols: Vec<ColumnInfo>,
     describe: Option<DescribeCache>,
+    /// Whether this statement (including all referenced views and RLS policies at this catalog
+    /// version) is verified safe for CPU demotion / bounded `Low` tier.
+    demotable_read: bool,
     /// Remembers a successful `check_statement` while catalog/session inputs match.
     check_cache: StatementCheckCache,
+    /// Set once a demotable offloaded read exceeds 5 ms CPU; cleared if a `Low` run finishes
+    /// under 5 ms CPU.
+    was_heavy: AtomicBool,
+    /// Consecutive inline bails caused by work/side-effect (not cold pages). After 3 in a row,
+    /// skip inline and offload directly until the 64th run or a parameter size-class change.
+    consecutive_work_bails: AtomicU8,
+    skip_inline_runs: AtomicU8,
+    last_param_bucket: AtomicU8,
 }
 
 impl std::ops::Deref for PreparedStmt {
@@ -1852,6 +2209,9 @@ impl PreparedStmt {
             write_description(&mut text_wire, &source.stmt, &cols, &[0]);
             DescribeCache { scope, text_wire }
         });
+        let demotable_read = session
+            .stmt_is_verified_demotable(&source.stmt)
+            .unwrap_or(false);
         let check_cache = if source.named {
             StatementCheckCache::new()
         } else {
@@ -1862,7 +2222,52 @@ impl PreparedStmt {
             fast_plan,
             cols,
             describe,
+            demotable_read,
             check_cache,
+            was_heavy: AtomicBool::new(false),
+            consecutive_work_bails: AtomicU8::new(0),
+            skip_inline_runs: AtomicU8::new(0),
+            last_param_bucket: AtomicU8::new(0),
+        }
+    }
+
+    /// Whether to attempt inline execution for this prepared statement, skipping repeated
+    /// work/side-effect bails after 3 in a row (re-probing every 64th run or on param size change).
+    #[inline]
+    fn should_try_inline(&self, param_bucket: u8) -> bool {
+        if !self.inline_eligible {
+            return false;
+        }
+        if self.consecutive_work_bails.load(Ordering::Relaxed) < 3 {
+            return true;
+        }
+        if self.last_param_bucket.swap(param_bucket, Ordering::Relaxed) != param_bucket {
+            return true;
+        }
+        self.skip_inline_runs
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+            .is_multiple_of(64)
+    }
+
+    #[inline]
+    fn record_inline_ok(&self) {
+        if self.consecutive_work_bails.load(Ordering::Relaxed) != 0 {
+            self.consecutive_work_bails.store(0, Ordering::Relaxed);
+            self.skip_inline_runs.store(0, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn record_inline_bail(&self, reason: BailReason, param_bucket: u8) {
+        if reason == BailReason::WorkOrSideEffect {
+            self.last_param_bucket
+                .store(param_bucket, Ordering::Relaxed);
+            let prev = self.consecutive_work_bails.load(Ordering::Relaxed);
+            if prev < 3 {
+                self.consecutive_work_bails
+                    .store(prev + 1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1894,6 +2299,9 @@ impl PreparedStmt {
     /// statement.
     fn check_columns(&self, session: &Session, told: &[ColumnInfo]) -> SqlResult<()> {
         let now = self.columns(session);
+        if kvist_store::offload_triggered() {
+            return Err(SqlError::needs_offload());
+        }
         // Without columns, the statement fails or has none.
         if now.is_empty() || told.is_empty() || same_columns(&now, told) {
             return Ok(());
@@ -1978,6 +2386,27 @@ impl Portal {
             number: 0,
             run: Run::Dropped,
         }
+    }
+
+    /// Whether bound parameter payloads fit within the inline Tokio-worker size cap, returning
+    /// `Some(size_bucket)` (0 = tiny, 1 = medium, 2 = large) when eligible.
+    #[inline]
+    fn inline_param_bucket(&self) -> Option<u8> {
+        if self.fast_i64_valid || self.params.is_empty() {
+            return Some(0);
+        }
+        let mut budget = INLINE_MAX_PARAM_BYTES;
+        if !values_fit_budget(&self.params, &mut budget) {
+            return None;
+        }
+        let used = INLINE_MAX_PARAM_BYTES - budget;
+        Some(if used <= 128 {
+            0
+        } else if used <= 4096 {
+            1
+        } else {
+            2
+        })
     }
 
     /// Release bound parameter values and shrink backing storage if oversized.
@@ -2562,9 +2991,15 @@ fn run_sync<R>(f: impl FnOnce() -> R) -> R {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             // Single audited bridge from async wire tasks into sync SQL/store execution.
             #[allow(clippy::disallowed_methods)]
-            tokio::task::block_in_place(f)
+            tokio::task::block_in_place(|| {
+                let _allow = kvist_store::enter_blocking_allowed();
+                f()
+            })
         }
-        _ => f(),
+        _ => {
+            let _allow = kvist_store::enter_blocking_allowed();
+            f()
+        }
     }
 }
 
@@ -2776,15 +3211,22 @@ async fn log_in(
     let active_db = if kvist_sql::catalog::is_default_database(&database) {
         "postgres".to_string()
     } else {
-        let explicit_exists = store
-            .read_branch(&branch)
-            .ok()
-            .and_then(|snap| {
-                kvist_sql::catalog::load_database(&snap, &database)
+        let store_cl = store.clone();
+        let branch_cl = branch.clone();
+        let db_cl = database.clone();
+        let explicit_exists = OffloadPool::global()
+            .run_normal(move || {
+                store_cl
+                    .read_branch(&branch_cl)
                     .ok()
-                    .flatten()
+                    .and_then(|snap| {
+                        kvist_sql::catalog::load_database(&snap, &db_cl)
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some()
             })
-            .is_some();
+            .await;
         if explicit_exists {
             database.to_ascii_lowercase()
         } else if database.eq_ignore_ascii_case(&branch) {
@@ -2935,6 +3377,14 @@ struct AdmissionGate {
 }
 
 impl AdmissionGate {
+    /// Acquire a zero-`Arc`-clone `Protected` permit on inline attempts while skipping `Standard`
+    /// admission until/unless the query actually offloads.
+    #[inline]
+    fn try_fast_protected(&self, session: &Session) -> Option<FastPermit<'_>> {
+        let admission = self.admission.as_ref()?;
+        (session.limits().tier == BranchTier::Protected).then(|| admission.acquire_protected_fast())
+    }
+
     /// Synchronous zero-allocation fast path: `None` admission, `Protected`, `LockBypass`, or a
     /// free `Standard` slot. Returns `None` only when a `Standard` query must wait in the queue.
     #[inline]
@@ -3164,7 +3614,9 @@ impl Link {
         }
     }
 
-    /// Write rows as they are in `zone`.
+    /// Write rows as they are in `zone`. Rows whose estimated payload exceeds
+    /// `INLINE_MAX_ENCODE_BYTES` (e.g. multi-megabyte JSONB/text/bytea values) are encoded on
+    /// `OffloadPool::Normal` so a Tokio worker is never blocked serializing huge values.
     async fn write_rows(
         &mut self,
         mut rows: impl Iterator<Item = Vec<Value>>,
@@ -3172,28 +3624,53 @@ impl Link {
         formats: &[i16],
         zone: Option<Arc<SessionZone>>,
     ) -> Result<(), Stop> {
-        while !self.write_some_rows(&mut rows, cols, formats, zone.clone())? {
-            self.flush_chunk().await?;
+        loop {
+            match self.write_some_rows(&mut rows, cols, formats, zone.clone())? {
+                WriteChunk::Done => return Ok(()),
+                WriteChunk::Flush => self.flush_chunk().await?,
+                WriteChunk::LargeRow(row) => {
+                    if !self.out.is_empty() {
+                        self.flush_chunk().await?;
+                    }
+                    let cols_owned = cols.to_vec();
+                    let fmts_owned = formats.to_vec();
+                    let zone_owned = zone.clone();
+                    let encoded = OffloadPool::global()
+                        .run_normal(move || {
+                            let _zone_guard = use_zone(zone_owned);
+                            let mut buf = BytesMut::new();
+                            write_data_row(&mut buf, &row, &cols_owned, &fmts_owned)?;
+                            Ok::<BytesMut, SqlError>(buf)
+                        })
+                        .await?;
+                    self.out.extend_from_slice(&encoded);
+                    if self.out.len() > MAX_BUFFERED_ANSWERS {
+                        self.flush_chunk().await?;
+                    }
+                }
+            }
         }
-        Ok(())
     }
 
-    /// Write rows until there are enough to send. Returns whether those were all.
+    /// Write rows until there are enough to send or a very large row needs offloaded encoding.
     fn write_some_rows(
         &mut self,
         rows: &mut impl Iterator<Item = Vec<Value>>,
         cols: &[ColumnInfo],
         formats: &[i16],
         zone: Option<Arc<SessionZone>>,
-    ) -> SqlResult<bool> {
+    ) -> SqlResult<WriteChunk> {
         let _zone_guard = use_zone(zone);
         for row in rows {
+            if row_exceeds_inline_encode(&row) {
+                return Ok(WriteChunk::LargeRow(row));
+            }
             write_data_row(&mut self.out, &row, cols, formats)?;
             if self.out.len() > MAX_BUFFERED_ANSWERS {
-                return Ok(false);
+                return Ok(WriteChunk::Flush);
             }
         }
-        Ok(true)
+        Ok(WriteChunk::Done)
     }
 
     /// Read more rows of a large result once the client has taken those before, `sent` so far.
@@ -3366,6 +3843,129 @@ fn check_format(format: i16) -> SqlResult<()> {
     }
 }
 
+/// Single shared Parse implementation used by both inline attempts and `OffloadPool::Normal`.
+fn parse_frame_into_prepared(
+    session: &mut Session,
+    frame: &[u8],
+    name_exists: bool,
+    named_count: usize,
+    track: bool,
+) -> SqlResult<(String, Option<String>, PreparedStmt)> {
+    let mut msg = Fields { buf: frame };
+    let name = msg.text()?.to_string();
+    let sql = msg.text()?;
+    let sql_len = sql.len();
+    let mut oids = Vec::new();
+    for _ in 0..msg.u16()? {
+        oids.push(msg.i32()?);
+    }
+    msg.end()?;
+    if !name.is_empty() && !name_exists && named_count >= MAX_PREPARED_STATEMENTS_PER_CONN {
+        return Err(SqlError::Pg {
+            code: "53200",
+            message: "too many prepared statements on this connection".into(),
+        });
+    }
+    let stmt = parse_one(sql)?;
+    if !matches!(stmt, Statement::Empty) {
+        check_can_run(session, &stmt)?;
+    }
+    session.refresh_catalog();
+    let known = (oids.iter())
+        .map(|&oid| param_type(session, oid))
+        .collect::<SqlResult<Vec<_>>>()?;
+    let param_types = session.parameter_types(&stmt, &known)?;
+    oids.resize(param_types.len(), 0);
+    for (oid, t) in oids.iter_mut().zip(&param_types) {
+        if *oid == 0 {
+            // Drivers need to know how to encode it.
+            *oid = t.as_ref().unwrap_or(&DataType::Text).pg_oid();
+        }
+    }
+    if name_exists {
+        return Err(SqlError::Pg {
+            code: "42P05",
+            message: format!("prepared statement \"{name}\" already exists"),
+        });
+    }
+    let normalized = track.then(|| normalize(sql));
+    let inline_eligible = sql_len <= INLINE_MAX_SQL_BYTES && Session::stmt_can_try_inline(&stmt);
+    let source = Arc::new(Prepared {
+        stmt,
+        tracked: None,
+        param_oids: oids,
+        param_types,
+        named: !name.is_empty(),
+        inline_eligible,
+    });
+    let ps = PreparedStmt::new(session, source);
+    if kvist_store::offload_triggered() {
+        return Err(SqlError::needs_offload());
+    }
+    Ok((name, normalized, ps))
+}
+
+/// Single shared Bind implementation used by both inline attempts and `OffloadPool::Normal`.
+fn bind_frame_into_portal(
+    session: &Session,
+    frame: &[u8],
+    ps: Arc<PreparedStmt>,
+    existing_portal: Option<Portal>,
+    name: &str,
+) -> (Arc<PreparedStmt>, Portal, SqlResult<()>) {
+    let active_ps = if !ps.is_current(session) {
+        ps.renewed(session, false).unwrap_or(ps)
+    } else {
+        ps
+    };
+    let mut portal = existing_portal.unwrap_or_else(|| Portal::new(&active_ps));
+    let res = (|| -> SqlResult<()> {
+        let mut msg = Fields { buf: frame };
+        let _ = msg.text()?;
+        let _ = msg.text()?;
+        bind(session, &mut portal, &active_ps, name, &mut msg)
+    })();
+    (active_ps, portal, res)
+}
+
+enum DescribeOutcome {
+    Statement(Option<Arc<PreparedStmt>>),
+    Portal(Option<Vec<ColumnInfo>>),
+}
+
+/// Single shared Describe implementation used by both inline attempts and `OffloadPool::Normal`.
+fn describe_with_session(
+    session: &mut Session,
+    kind: u8,
+    ps: &Arc<PreparedStmt>,
+    formats: &[i16],
+    out: &mut BytesMut,
+) -> SqlResult<DescribeOutcome> {
+    session.refresh_catalog();
+    ps.check_describe(session)?;
+    match kind {
+        b'S' => {
+            let renewed = if !ps.is_current(session) {
+                ps.renewed(session, true)
+            } else {
+                None
+            };
+            let active = renewed.as_ref().unwrap_or(ps);
+            write_parameter_description(out, &active.param_oids);
+            active.describe(session, &[0], out);
+            Ok(DescribeOutcome::Statement(renewed))
+        }
+        b'P' => {
+            let told = (!ps.is_current(session)).then(|| ps.columns(session).into_owned());
+            ps.describe(session, formats, out);
+            Ok(DescribeOutcome::Portal(told))
+        }
+        other => Err(protocol_violation(format!(
+            "invalid DESCRIBE message subtype {other}"
+        ))),
+    }
+}
+
 /// Fill `portal` with what a Bind message has after the names.
 fn bind(
     session: &Session,
@@ -3373,8 +3973,6 @@ fn bind(
     ps: &Arc<PreparedStmt>,
     name: &str,
     msg: &mut Fields,
-    portals: &HashMap<String, Portal>,
-    portal_name: &str,
 ) -> SqlResult<()> {
     let formats = msg.formats()?;
     let count = usize::from(msg.u16()?);
@@ -3393,12 +3991,6 @@ fn bind(
     }
     check_can_run(session, &ps.stmt)?;
     let _zone_guard = session.use_time_zone();
-    if portals.contains_key(portal_name) {
-        return Err(SqlError::Pg {
-            code: "42P03",
-            message: format!("cursor \"{portal_name}\" already exists"),
-        });
-    }
     portal.run = Run::Dropped;
     portal.told = None;
     if !Arc::ptr_eq(&portal.ps, ps) {
@@ -3549,7 +4141,7 @@ enum IdleTimeoutKind {
 
 struct Connection {
     link: Link,
-    session: Session,
+    session: SessionSlot,
     listener: Listener,
     prepared: HashMap<String, Arc<PreparedStmt>>,
     /// The statement of the last Bind, which is likely that of the next one.
@@ -3568,6 +4160,17 @@ struct Connection {
     /// After an error in the extended protocol.
     skip_until_sync: bool,
     reported: ReportedSettings,
+    inline_exec: bool,
+    /// Start of the current uninterrupted inline pipeline burst; yields after 500 µs.
+    inline_burst_started: Option<Instant>,
+    /// Weighted inline frames executed since the last yield/flush/clock check.
+    inline_burst_frames: u16,
+    #[cfg(test)]
+    fast_pk_select_hits: u64,
+    #[cfg(test)]
+    fast_pk_update_hits: u64,
+    #[cfg(test)]
+    fast_fallback_hits: u64,
 }
 
 /// What the client was told about the settings of its session.
@@ -3600,6 +4203,7 @@ async fn handle_connection(
     telemetry: Option<Arc<BranchTelemetry>>,
     admission: Option<Arc<QueryAdmission>>,
     admission_branch_id: Option<Arc<str>>,
+    inline_exec: bool,
 ) -> std::io::Result<()> {
     let Client {
         stream,
@@ -3661,7 +4265,7 @@ async fn handle_connection(
             },
             idle_from: Some(settled),
         },
-        session,
+        session: SessionSlot::new(session),
         listener: Listener {
             hub,
             pid,
@@ -3678,17 +4282,35 @@ async fn handle_connection(
         idle_deadline: None,
         skip_until_sync: false,
         reported,
+        inline_exec,
+        inline_burst_started: None,
+        inline_burst_frames: 0,
+        #[cfg(test)]
+        fast_pk_select_hits: 0,
+        #[cfg(test)]
+        fast_pk_update_hits: 0,
+        #[cfg(test)]
+        fast_fallback_hits: 0,
     };
     match conn.serve().await {
-        Ok(()) | Err(Stop::Closed) => Ok(()),
-        Err(Stop::Io(e)) => Err(e),
-        Err(Stop::Sql(e)) => Err(std::io::Error::other(e)),
+        Ok(()) | Err(Stop::Closed) => {
+            conn.session.finish().await;
+            Ok(())
+        }
+        Err(Stop::Io(e)) => {
+            conn.session.finish().await;
+            Err(e)
+        }
+        Err(Stop::Sql(e)) => {
+            conn.session.finish().await;
+            Err(std::io::Error::other(e))
+        }
         Err(Stop::Fatal(code, message)) => {
             // There could be rows of a branch that was replaced.
             let hides_results = code == "57P01" && conn.check_can_report().is_err();
             let Connection { link, session, .. } = conn;
-            // Release its locks before telling anyone.
-            drop(session);
+            // Release its locks and persist any unsaved sequences off-worker before telling anyone.
+            session.finish().await;
             let Link {
                 mut stream,
                 mut out,
@@ -3747,12 +4369,18 @@ impl Connection {
             }
             let res = match kind {
                 b'Q' => self.simple_query(body).await,
-                b'P' => self.parse(body).map_err(Stop::Sql),
-                b'B' => self.bind(body).map_err(Stop::Sql),
-                b'D' => self.describe(body).map_err(Stop::Sql),
+                b'P' => self.parse_async(body).await.map_err(Stop::Sql),
+                b'B' => match self.try_bind_inline(body.clone()) {
+                    Some(res) => res.map_err(Stop::Sql),
+                    None => self.bind_offloaded(body).await.map_err(Stop::Sql),
+                },
+                b'D' => self.describe_async(body).await.map_err(Stop::Sql),
                 b'E' => self.execute(body).await,
                 b'C' => self.close(body).map_err(Stop::Sql),
-                b'H' if body.is_empty() => self.link.flush().await,
+                b'H' if body.is_empty() => {
+                    self.reset_inline_burst();
+                    self.link.flush().await
+                }
                 b'S' if body.is_empty() => self.sync().await,
                 b'H' => Err(protocol_violation("invalid message format").into()),
                 b'S' => {
@@ -3767,8 +4395,20 @@ impl Connection {
                 _ => Ok(()),
             };
             match res {
-                Ok(()) if self.link.out.len() <= MAX_BUFFERED_ANSWERS => {}
-                Ok(()) => self.link.flush().await?,
+                Ok(()) if self.link.out.len() <= MAX_BUFFERED_ANSWERS => {
+                    if self.link.read_pos < self.link.read_buf.len() {
+                        self.inline_burst_frames = self.inline_burst_frames.saturating_add(1);
+                        if self.inline_burst_frames >= INLINE_YIELD_FRAME_STRIDE {
+                            self.maybe_yield_inline_slow().await;
+                        }
+                    } else {
+                        self.reset_inline_burst();
+                    }
+                }
+                Ok(()) => {
+                    self.reset_inline_burst();
+                    self.link.flush().await?;
+                }
                 // Only messages of the extended protocol get here.
                 Err(Stop::Sql(e)) => {
                     // It may have failed because the session has to end.
@@ -3783,6 +4423,27 @@ impl Connection {
                 }
                 Err(stop) => return Err(stop),
             }
+        }
+    }
+
+    #[inline]
+    fn reset_inline_burst(&mut self) {
+        self.inline_burst_started = None;
+        self.inline_burst_frames = 0;
+    }
+
+    /// Yield cooperatively if this connection has been running pipelined inline frames on one
+    /// Tokio worker for at least [`INLINE_YIELD_INTERVAL`] without an `.await` point.
+    #[cold]
+    async fn maybe_yield_inline_slow(&mut self) {
+        self.inline_burst_frames = 0;
+        match self.inline_burst_started {
+            Some(started) if started.elapsed() >= INLINE_YIELD_INTERVAL => {
+                self.inline_burst_started = None;
+                tokio::task::yield_now().await;
+            }
+            Some(_) => {}
+            None => self.inline_burst_started = Some(Instant::now()),
         }
     }
 
@@ -3854,7 +4515,13 @@ impl Connection {
     fn fail(&mut self, e: &SqlError) {
         if self.session.in_implicit_transaction() {
             let rollback = Statement::Rollback { to_savepoint: None };
-            let _ = self.session.execute_stmt(&rollback, &[]);
+            if self.session.has_unsaved_sequences() {
+                run_sync(|| {
+                    let _ = self.session.execute_stmt(&rollback, &[]);
+                });
+            } else {
+                let _ = self.session.execute_stmt(&rollback, &[]);
+            }
             self.link.tracker.transaction_ended(false);
             self.drop_portals();
         } else {
@@ -4009,16 +4676,51 @@ impl Connection {
 
     async fn run_simple_query(&mut self, body: Range<usize>) -> Result<(), Stop> {
         self.forget_statement("");
-        let mut msg = Fields {
-            buf: &self.link.read_buf[body.clone()],
-        };
-        let sql = msg.text()?;
-        msg.end()?;
-        let mut stmts =
-            kvist_sql::parse_sql(sql).inspect_err(|e| self.link.tracker.parse_failed(sql, e))?;
-        let queries = match stmts.len() {
-            0 => Vec::new(),
-            n => self.link.tracker.queries(sql, n),
+        let sql_fits_inline = body.len() <= INLINE_MAX_SQL_BYTES;
+        let (mut stmts, queries) = if sql_fits_inline {
+            let mut msg = Fields {
+                buf: &self.link.read_buf[body],
+            };
+            let sql = msg.text()?;
+            msg.end()?;
+            let stmts = kvist_sql::parse_sql(sql)
+                .inspect_err(|e| self.link.tracker.parse_failed(sql, e))?;
+            let queries = match stmts.len() {
+                0 => Vec::new(),
+                n => self.link.tracker.queries(sql, n),
+            };
+            (stmts, queries)
+        } else {
+            let raw = self.link.read_buf[body.clone()].to_vec();
+            let track = self.link.tracker.is_enabled();
+            let parsed = OffloadPool::global()
+                .run_normal(move || -> SqlResult<(Vec<Statement>, Vec<String>)> {
+                    let mut msg = Fields { buf: &raw };
+                    let sql = msg.text()?;
+                    msg.end()?;
+                    let stmts = kvist_sql::parse_sql(sql)?;
+                    let normalized = if track && !stmts.is_empty() {
+                        normalize_all(sql, stmts.len())
+                    } else {
+                        Vec::new()
+                    };
+                    Ok((stmts, normalized))
+                })
+                .await;
+            let (stmts, normalized) = match parsed {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let mut msg = Fields {
+                        buf: &self.link.read_buf[body],
+                    };
+                    if let Ok(sql) = msg.text() {
+                        self.link.tracker.parse_failed(sql, &e);
+                    }
+                    return Err(Stop::Sql(e));
+                }
+            };
+            let queries = self.link.tracker.queries_normalized(normalized);
+            (stmts, queries)
         };
         if stmts.is_empty() {
             stmts.push(Statement::Empty);
@@ -4029,6 +4731,12 @@ impl Connection {
         // Several statements are one transaction.
         let several = stmts.len() > 1;
         for (i, stmt) in stmts.iter().enumerate() {
+            if i > 0 {
+                self.inline_burst_frames = self.inline_burst_frames.saturating_add(1);
+                if self.inline_burst_frames >= INLINE_YIELD_FRAME_STRIDE {
+                    self.maybe_yield_inline_slow().await;
+                }
+            }
             self.check_revoked()?;
             let query = queries.get(i);
             let running = self.link.tracker.begin(query, &self.session);
@@ -4043,7 +4751,7 @@ impl Connection {
             }
             let res = match is_copy {
                 true => self.copy(stmt).await.map(Cow::from),
-                false => self.run_simple(stmt).await,
+                false => self.run_simple(stmt, sql_fits_inline).await,
             };
             let tag = self.finish(running, query, stmt, res, |tag| Affected::from_tag(tag))?;
             self.end_statement(stmt)?;
@@ -4123,7 +4831,7 @@ impl Connection {
             | Statement::Set { .. }
             | Statement::Show { .. } => true,
             Statement::Commit if !session.commit_may_block() => true,
-            Statement::Rollback { to_savepoint: None } => true,
+            Statement::Rollback { to_savepoint: None } if !session.has_unsaved_sequences() => true,
             Statement::ReleaseSavepoint(name)
             | Statement::Rollback {
                 to_savepoint: Some(name),
@@ -4133,33 +4841,216 @@ impl Connection {
     }
 
     /// Run one statement of a simple query and write its rows as text.
-    async fn run_simple(&mut self, stmt: &Statement) -> Result<Cow<'static, str>, Stop> {
-        let mut permit = if Self::bypasses_admission(&self.session, stmt) {
+    async fn run_simple(
+        &mut self,
+        stmt: &Statement,
+        sql_fits_inline: bool,
+    ) -> Result<Cow<'static, str>, Stop> {
+        let bypass = Self::bypasses_admission(&self.session, stmt);
+        let try_inline =
+            !bypass && sql_fits_inline && self.inline_exec && self.session.can_try_inline(stmt);
+        let mut permit = if bypass {
             None
+        } else if try_inline {
+            // Protected tracks active count inline; Standard skips admission unless it offloads.
+            self.link.gate.try_fast_protected(&self.session)
         } else {
             admit_link!(self.link, &self.session)
         };
         if let Statement::Update(upd) = stmt
             && self.session.allows_fast_write()
-            && let Some(plan) = compile_pk_update(&self.session, upd)
+            && let Some(plan) = {
+                let inline = kvist_store::enter_inline_guard();
+                let plan = compile_pk_update(&self.session, upd);
+                let triggered = inline.offload_triggered();
+                drop(inline);
+                if triggered { None } else { plan }
+            }
             && let Some(n) = plan.run(&mut self.session, None, &mut permit).await?
         {
             return Ok(format!("UPDATE {n}").into());
         }
         // If `PkUpdatePlan` released its standard permit during async row-lock wait and then
-        // fell back to the general executor, re-admit before entering `block_in_place`.
-        if permit.is_none() && !Self::bypasses_admission(&self.session, stmt) {
+        // fell back to the general executor, re-admit before offloading.
+        if !try_inline && permit.is_none() && !bypass {
             permit = admit_link!(self.link, &self.session);
         }
-        let (mut qr, rest) = match stmt {
-            stmt if self.session.can_stream(stmt) => {
-                let session = &mut self.session;
-                run_sync(|| session.execute_in_parts(stmt, &[], Vec::new(), |_| Ok(())))?
+        let mut handoff = HandoffGuard::inactive();
+        let inline_res = if try_inline {
+            let pre_mark = self.session.inline_mark();
+            let out_len = self.link.out.len();
+            let inline = kvist_store::enter_inline_guard();
+            let inline_start = inline.started_at();
+            let res = if self.session.can_stream(stmt) {
+                self.session
+                    .execute_in_parts(stmt, &[], Vec::new(), |_| Ok(()))
+            } else {
+                self.session
+                    .execute_typed(stmt, &[], Vec::new())
+                    .map(|qr| (qr, None))
+            };
+            let triggered = inline.offload_triggered();
+            drop(inline);
+            if triggered && !res.as_ref().is_err_and(SqlError::is_needs_offload) {
+                debug_assert!(
+                    false,
+                    "NeedsOffload was swallowed inside run_simple inline attempt"
+                );
+                self.link.out.truncate(out_len);
+                verify_inline_handoff_session(&mut self.session, pre_mark, "run_simple_swallowed")?;
+                handoff.arm(self.session.interrupt());
+                None
+            } else {
+                match res {
+                    Ok(pair) => {
+                        self.inline_burst_frames = self
+                            .inline_burst_frames
+                            .saturating_add(INLINE_GENERAL_QUERY_FRAME_WEIGHT - 1);
+                        if self.inline_burst_started.is_none() {
+                            self.inline_burst_started = inline_start;
+                        }
+                        Some(pair)
+                    }
+                    Err(e) if e.is_needs_offload() => {
+                        debug_assert_eq!(
+                            self.link.out.len(),
+                            out_len,
+                            "run_simple wrote wire bytes before NeedsOffload"
+                        );
+                        verify_inline_handoff_session(&mut self.session, pre_mark, "run_simple")?;
+                        handoff.arm(self.session.interrupt());
+                        None
+                    }
+                    Err(e) => return Err(Stop::Sql(e)),
+                }
             }
-            _ => (
-                run_statement(&mut self.session, stmt, &[], &[], &mut permit).await?,
-                None,
-            ),
+        } else {
+            None
+        };
+        let (mut qr, rest) = match inline_res {
+            Some(pair) => pair,
+            None => {
+                if permit.is_none() && !bypass {
+                    permit = admit_link!(self.link, &self.session);
+                }
+                self.inline_burst_started = None;
+                self.inline_burst_frames = 0;
+                let prio = offload_priority(
+                    &self.session,
+                    self.session.stmt_is_verified_demotable_nonblocking(stmt),
+                    false,
+                );
+                let out = match stmt {
+                    stmt if self.session.can_stream(stmt) => {
+                        let stmt_owned = stmt.clone();
+                        run_offloaded_async_wal(&mut self.session, &mut permit, prio, move |s| {
+                            s.execute_in_parts(&stmt_owned, &[], Vec::new(), |_| Ok(()))
+                        })
+                        .await?
+                        .0
+                    }
+                    Statement::Commit => (
+                        QueryResult::empty(commit(&mut self.session, &mut permit).await?),
+                        None,
+                    ),
+                    Statement::Begin { .. }
+                    | Statement::Savepoint(_)
+                    | Statement::Set { .. }
+                    | Statement::Show { .. } => {
+                        let pre_mark = self.session.inline_mark();
+                        let inline = kvist_store::enter_inline_guard();
+                        let res = self.session.execute_typed(stmt, &[], Vec::new());
+                        let triggered = inline.offload_triggered();
+                        drop(inline);
+                        if !triggered && !res.as_ref().is_err_and(SqlError::is_needs_offload) {
+                            (res?, None)
+                        } else {
+                            verify_inline_handoff_session(
+                                &mut self.session,
+                                pre_mark,
+                                "run_simple_ctrl",
+                            )?;
+                            let stmt_owned = stmt.clone();
+                            let (qr, _) = run_offloaded_async_wal(
+                                &mut self.session,
+                                &mut permit,
+                                OffloadPriority::Normal,
+                                move |s| s.execute_typed(&stmt_owned, &[], Vec::new()),
+                            )
+                            .await?;
+                            (qr, None)
+                        }
+                    }
+                    Statement::Rollback { to_savepoint: None }
+                        if !self.session.has_unsaved_sequences() =>
+                    {
+                        let pre_mark = self.session.inline_mark();
+                        let inline = kvist_store::enter_inline_guard();
+                        let res = self.session.execute_typed(stmt, &[], Vec::new());
+                        let triggered = inline.offload_triggered();
+                        drop(inline);
+                        if !triggered && !res.as_ref().is_err_and(SqlError::is_needs_offload) {
+                            (res?, None)
+                        } else {
+                            verify_inline_handoff_session(
+                                &mut self.session,
+                                pre_mark,
+                                "run_simple_rollback",
+                            )?;
+                            let stmt_owned = stmt.clone();
+                            let (qr, _) = run_offloaded_async_wal(
+                                &mut self.session,
+                                &mut permit,
+                                OffloadPriority::Normal,
+                                move |s| s.execute_typed(&stmt_owned, &[], Vec::new()),
+                            )
+                            .await?;
+                            (qr, None)
+                        }
+                    }
+                    Statement::ReleaseSavepoint(name)
+                    | Statement::Rollback {
+                        to_savepoint: Some(name),
+                    } if self.session.changes_since_savepoint(name) <= 1_000 => {
+                        let pre_mark = self.session.inline_mark();
+                        let inline = kvist_store::enter_inline_guard();
+                        let res = self.session.execute_typed(stmt, &[], Vec::new());
+                        let triggered = inline.offload_triggered();
+                        drop(inline);
+                        if !triggered && !res.as_ref().is_err_and(SqlError::is_needs_offload) {
+                            (res?, None)
+                        } else {
+                            verify_inline_handoff_session(
+                                &mut self.session,
+                                pre_mark,
+                                "run_simple_savepoint",
+                            )?;
+                            let stmt_owned = stmt.clone();
+                            let (qr, _) = run_offloaded_async_wal(
+                                &mut self.session,
+                                &mut permit,
+                                OffloadPriority::Normal,
+                                move |s| s.execute_typed(&stmt_owned, &[], Vec::new()),
+                            )
+                            .await?;
+                            (qr, None)
+                        }
+                    }
+                    _ => {
+                        let stmt_owned = stmt.clone();
+                        let (qr, _) = run_offloaded_async_wal(
+                            &mut self.session,
+                            &mut permit,
+                            prio,
+                            move |s| s.execute_typed(&stmt_owned, &[], Vec::new()),
+                        )
+                        .await?;
+                        (qr, None)
+                    }
+                };
+                handoff.disarm();
+                out
+            }
         };
         drop(permit);
         self.check_can_report()?;
@@ -4204,182 +5095,382 @@ impl Connection {
         }
     }
 
-    fn parse(&mut self, body: Range<usize>) -> SqlResult<()> {
-        let res = self.prepare(body.clone());
-        if let Err(e) = &res {
-            let mut msg = Fields {
-                buf: &self.link.read_buf[body],
+    async fn parse_async(&mut self, body: Range<usize>) -> SqlResult<()> {
+        // Peek the statement name once so neither inline nor offloaded parse clones `self.prepared`.
+        // As in PostgreSQL, parsing the unnamed statement `""` forgets any previous unnamed
+        // statement even if parsing, type resolution, or planning fails (inline or offloaded).
+        let (name_exists, named_count) = {
+            let mut peek = Fields {
+                buf: &self.link.read_buf[body.clone()],
             };
-            if let (Ok(_), Ok(sql)) = (msg.text(), msg.text()) {
-                self.link.tracker.parse_failed(sql, e);
+            let name = peek.text()?;
+            let is_empty = name.is_empty();
+            let exists = !is_empty && self.prepared.contains_key(name);
+            let count = self.named_prepared_count();
+            if is_empty {
+                self.forget_statement("");
             }
-        }
-        res
-    }
-
-    fn prepare(&mut self, body: Range<usize>) -> SqlResult<()> {
-        let mut msg = Fields {
-            buf: &self.link.read_buf[body.clone()],
+            (exists, count)
         };
-        let name = msg.text()?.to_string();
-        let sql = msg.text()?;
-        let mut oids = Vec::new();
-        for _ in 0..msg.u16()? {
-            oids.push(msg.i32()?);
-        }
-        msg.end()?;
-        if !name.is_empty()
-            && !self.prepared.contains_key(&name)
-            && self.named_prepared_count() >= MAX_PREPARED_STATEMENTS_PER_CONN
+        let track = self.link.tracker.is_enabled();
+        let parsed = if body.len() <= INLINE_MAX_SQL_BYTES {
+            let inline = kvist_store::enter_inline_guard();
+            let res = parse_frame_into_prepared(
+                &mut self.session,
+                &self.link.read_buf[body.clone()],
+                name_exists,
+                named_count,
+                track,
+            );
+            let triggered = inline.offload_triggered();
+            drop(inline);
+            if !triggered && !res.as_ref().is_err_and(SqlError::is_needs_offload) {
+                Some(res)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let res = match parsed {
+            Some(res) => res,
+            None => {
+                self.reset_inline_burst();
+                let raw = self.link.read_buf[body.clone()].to_vec();
+                let mut session = self.session.take();
+                let (session, res) = OffloadPool::global()
+                    .run_normal(move || {
+                        let r = parse_frame_into_prepared(
+                            &mut session,
+                            &raw,
+                            name_exists,
+                            named_count,
+                            track,
+                        );
+                        (session, r)
+                    })
+                    .await;
+                self.session.put(session);
+                res
+            }
+        };
+        let (name, normalized, mut ps) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                let mut msg = Fields {
+                    buf: &self.link.read_buf[body],
+                };
+                if let (Ok(_), Ok(sql)) = (msg.text(), msg.text()) {
+                    self.link.tracker.parse_failed(sql, &e);
+                }
+                return Err(e);
+            }
+        };
+        if let Some(norm) = normalized
+            && let Some(tracked) = self.link.tracker.query_normalized(norm)
+            && let Some(src) = Arc::get_mut(&mut ps.source)
         {
-            return Err(SqlError::Pg {
-                code: "53200",
-                message: "too many prepared statements on this connection".into(),
-            });
+            src.tracked = Some(tracked);
         }
-        let stmt = parse_one(sql);
-        let tracked = stmt
-            .as_ref()
-            .ok()
-            .and_then(|_| self.link.tracker.query(sql));
-        if name.is_empty() {
-            self.forget_statement("");
-        }
-        let stmt = stmt?;
-        if !matches!(stmt, Statement::Empty) {
-            check_can_run(&self.session, &stmt)?;
-        }
-        self.session.refresh_catalog();
-        let known = (oids.iter())
-            .map(|&oid| param_type(&self.session, oid))
-            .collect::<SqlResult<Vec<_>>>()?;
-        let param_types = self.session.parameter_types(&stmt, &known)?;
-        oids.resize(param_types.len(), 0);
-        for (oid, t) in oids.iter_mut().zip(&param_types) {
-            if *oid == 0 {
-                // Drivers need to know how to encode it.
-                *oid = t.as_ref().unwrap_or(&DataType::Text).pg_oid();
-            }
-        }
-        if self.prepared.contains_key(&name) {
-            return Err(SqlError::Pg {
-                code: "42P05",
-                message: format!("prepared statement \"{name}\" already exists"),
-            });
-        }
-        let source = Prepared {
-            stmt,
-            tracked,
-            param_oids: oids,
-            param_types,
-            named: !name.is_empty(),
-        };
-        let ps = Arc::new(PreparedStmt::new(&self.session, source.into()));
+        let ps = Arc::new(ps);
         self.prepared.insert(name.clone(), Arc::clone(&ps));
         self.last_stmt = Some((name, ps));
         write_parse_complete(&mut self.link.out);
         Ok(())
     }
 
-    fn bind(&mut self, body: Range<usize>) -> SqlResult<()> {
+    /// Synchronous fast-path Bind: borrows `last_stmt` and `unnamed_portal` in place with zero
+    /// `Arc::clone`, zero `Portal` moves, and no monotonic clock read. Returns `None` if the
+    /// frame exceeds `INLINE_MAX_PARAM_BYTES` or hits a blocking site (`NeedsOffload`), in which
+    /// case the caller runs [`Self::bind_offloaded`].
+    fn try_bind_inline(&mut self, body: Range<usize>) -> Option<SqlResult<()>> {
+        if body.len() > INLINE_MAX_PARAM_BYTES {
+            return None;
+        }
         let mut msg = Fields {
-            buf: &self.link.read_buf[body.clone()],
+            buf: &self.link.read_buf[body],
         };
-        let portal_name = msg.text()?;
-        let name = msg.text()?;
+        let portal_name = match msg.text() {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        let name = match msg.text() {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
         if self.last_stmt.as_ref().is_none_or(|(last, _)| last != name) {
-            let ps = self
-                .prepared
-                .get(name)
-                .ok_or_else(|| undefined_statement(name))?;
+            let Some(ps) = self.prepared.get(name) else {
+                return Some(Err(undefined_statement(name)));
+            };
             self.last_stmt = Some((name.to_string(), Arc::clone(ps)));
         }
         let Some((_, ps)) = &mut self.last_stmt else {
-            return Err(undefined_statement(name));
+            return Some(Err(undefined_statement(name)));
         };
-        if !ps.is_current(&self.session)
-            && let Some(new) = ps.renewed(&self.session, false)
-        {
-            *ps = new;
-            self.prepared.insert(name.to_string(), Arc::clone(ps));
-        }
-        let failed = |e: &SqlError| self.link.tracker.bind_failed(ps.tracked.as_ref(), e);
-        if portal_name.is_empty() {
-            // Its buffers are used again, so this allocates nothing.
-            let portal = self.unnamed_portal.get_or_insert_with(|| Portal::new(ps));
-            bind(&self.session, portal, ps, name, &mut msg, &self.portals, "")
-                .inspect_err(failed)?;
-            self.portal_count += 1;
-            portal.number = self.portal_count;
-        } else {
+        let portal_is_empty = portal_name.is_empty();
+        if !portal_is_empty {
             if !self.portals.contains_key(portal_name) && self.portals.len() >= MAX_PORTALS_PER_CONN
             {
                 let err = SqlError::Pg {
                     code: "53200",
                     message: "too many portals on this connection".into(),
                 };
-                failed(&err);
-                return Err(err);
+                self.link.tracker.bind_failed(ps.tracked.as_ref(), &err);
+                return Some(Err(err));
             }
+            if self.portals.contains_key(portal_name) {
+                let err = SqlError::Pg {
+                    code: "42P03",
+                    message: format!("cursor \"{portal_name}\" already exists"),
+                };
+                self.link.tracker.bind_failed(ps.tracked.as_ref(), &err);
+                return Some(Err(err));
+            }
+        }
+        let inline = kvist_store::enter_inline_guard_no_clock();
+        if !ps.is_current(&self.session) {
+            let renewed = ps.renewed(&self.session, false);
+            if inline.offload_triggered() {
+                drop(inline);
+                return None;
+            }
+            if let Some(new) = renewed {
+                *ps = new;
+                self.prepared.insert(name.to_string(), Arc::clone(ps));
+            }
+        }
+        if portal_is_empty {
+            let portal = self.unnamed_portal.get_or_insert_with(|| Portal::new(ps));
+            let res = bind(&self.session, portal, ps, name, &mut msg);
+            let triggered = inline.offload_triggered();
+            drop(inline);
+            if triggered || res.as_ref().is_err_and(SqlError::is_needs_offload) {
+                return None;
+            }
+            if let Err(e) = res {
+                self.link.tracker.bind_failed(ps.tracked.as_ref(), &e);
+                return Some(Err(e));
+            }
+            self.portal_count += 1;
+            portal.number = self.portal_count;
+        } else {
             let mut portal = Portal::new(ps);
-            bind(
-                &self.session,
-                &mut portal,
-                ps,
-                name,
-                &mut msg,
-                &self.portals,
-                portal_name,
-            )
-            .inspect_err(failed)?;
+            let res = bind(&self.session, &mut portal, ps, name, &mut msg);
+            let triggered = inline.offload_triggered();
+            drop(inline);
+            if triggered || res.as_ref().is_err_and(SqlError::is_needs_offload) {
+                return None;
+            }
+            if let Err(e) = res {
+                self.link.tracker.bind_failed(ps.tracked.as_ref(), &e);
+                return Some(Err(e));
+            }
             self.portal_count += 1;
             portal.number = self.portal_count;
             self.portals.insert(portal_name.to_string(), portal);
         }
         write_bind_complete(&mut self.link.out);
+        Some(Ok(()))
+    }
+
+    /// Cold offload fallback for Bind frames exceeding `INLINE_MAX_PARAM_BYTES` or hitting a
+    /// blocking site (e.g. cold catalog/schema page during renewal or custom type decode).
+    #[cold]
+    async fn bind_offloaded(&mut self, body: Range<usize>) -> SqlResult<()> {
+        let (portal_is_empty, ps, reused_portal, name_cl) = {
+            let mut msg = Fields {
+                buf: &self.link.read_buf[body.clone()],
+            };
+            let portal_name = msg.text()?;
+            let name = msg.text()?;
+            let portal_is_empty = portal_name.is_empty();
+            let ps = if let Some((last, ps)) = &self.last_stmt
+                && last == name
+            {
+                Arc::clone(ps)
+            } else {
+                let ps = self
+                    .prepared
+                    .get(name)
+                    .ok_or_else(|| undefined_statement(name))?;
+                let ps = Arc::clone(ps);
+                self.last_stmt = Some((name.to_string(), Arc::clone(&ps)));
+                ps
+            };
+            if !portal_is_empty {
+                if !self.portals.contains_key(portal_name)
+                    && self.portals.len() >= MAX_PORTALS_PER_CONN
+                {
+                    let err = SqlError::Pg {
+                        code: "53200",
+                        message: "too many portals on this connection".into(),
+                    };
+                    self.link.tracker.bind_failed(ps.tracked.as_ref(), &err);
+                    return Err(err);
+                }
+                if self.portals.contains_key(portal_name) {
+                    let err = SqlError::Pg {
+                        code: "42P03",
+                        message: format!("cursor \"{portal_name}\" already exists"),
+                    };
+                    self.link.tracker.bind_failed(ps.tracked.as_ref(), &err);
+                    return Err(err);
+                }
+            }
+            let existing_portal = if portal_is_empty {
+                self.unnamed_portal.take()
+            } else {
+                None
+            };
+            (portal_is_empty, ps, existing_portal, name.to_string())
+        };
+        self.reset_inline_burst();
+        let frame = self.link.read_buf[body.clone()].to_vec();
+        let session = self.session.take();
+        let ps_cl = Arc::clone(&ps);
+        let (session, (active_ps, mut portal, res)) = OffloadPool::global()
+            .run_normal(move || {
+                let out = bind_frame_into_portal(&session, &frame, ps_cl, reused_portal, &name_cl);
+                (session, out)
+            })
+            .await;
+        self.session.put(session);
+        if !Arc::ptr_eq(&active_ps, &ps) {
+            let mut msg = Fields {
+                buf: &self.link.read_buf[body.clone()],
+            };
+            let _ = msg.text()?;
+            let owned = msg.text()?.to_string();
+            self.prepared.insert(owned.clone(), Arc::clone(&active_ps));
+            self.last_stmt = Some((owned, Arc::clone(&active_ps)));
+        }
+        if let Err(e) = res {
+            self.link
+                .tracker
+                .bind_failed(active_ps.tracked.as_ref(), &e);
+            if portal_is_empty {
+                self.unnamed_portal = Some(portal);
+            }
+            return Err(e);
+        }
+        self.portal_count += 1;
+        portal.number = self.portal_count;
+        if portal_is_empty {
+            self.unnamed_portal = Some(portal);
+        } else {
+            let mut msg = Fields {
+                buf: &self.link.read_buf[body],
+            };
+            let portal_name = msg.text()?.to_string();
+            self.portals.insert(portal_name, portal);
+        }
+        write_bind_complete(&mut self.link.out);
         Ok(())
     }
 
-    fn describe(&mut self, body: Range<usize>) -> SqlResult<()> {
-        let mut msg = Fields {
-            buf: &self.link.read_buf[body.clone()],
+    #[cfg(test)]
+    async fn bind_async(&mut self, body: Range<usize>) -> SqlResult<()> {
+        match self.try_bind_inline(body.clone()) {
+            Some(res) => res,
+            None => self.bind_offloaded(body).await,
+        }
+    }
+
+    async fn describe_async(&mut self, body: Range<usize>) -> SqlResult<()> {
+        let (kind, name_len) = {
+            let mut msg = Fields {
+                buf: &self.link.read_buf[body.clone()],
+            };
+            let kind = msg.bytes(1)?[0];
+            let name = msg.text()?;
+            let name_len = name.len();
+            msg.end()?;
+            (kind, name_len)
         };
-        let kind = msg.bytes(1)?[0];
-        let name = msg.text()?;
-        msg.end()?;
-        self.session.refresh_catalog();
-        let out = &mut self.link.out;
-        match kind {
-            b'S' => {
-                let ps = (self.prepared.get_mut(name)).ok_or_else(|| undefined_statement(name))?;
-                ps.check_describe(&self.session)?;
-                if !ps.is_current(&self.session)
-                    && let Some(new) = ps.renewed(&self.session, true)
-                {
-                    *ps = new;
-                    self.last_stmt = None;
+        let name_range = (body.start + 1)..(body.start + 1 + name_len);
+        let out_len = self.link.out.len();
+        let inline_res = {
+            let name = std::str::from_utf8(&self.link.read_buf[name_range.clone()])
+                .expect("validated UTF-8 describe name");
+            let (ps, formats): (&Arc<PreparedStmt>, &[i16]) = match kind {
+                b'S' => {
+                    let ps = if let Some((last, ps)) = &self.last_stmt
+                        && last == name
+                    {
+                        ps
+                    } else {
+                        self.prepared
+                            .get(name)
+                            .ok_or_else(|| undefined_statement(name))?
+                    };
+                    (ps, &[])
                 }
-                write_parameter_description(out, &ps.param_oids);
-                ps.describe(&self.session, &[0], out);
+                b'P' => {
+                    let portal = match name {
+                        "" => self.unnamed_portal.as_ref(),
+                        _ => self.portals.get(name),
+                    };
+                    let portal = portal
+                        .filter(|p| !matches!(p.run, Run::Dropped))
+                        .ok_or_else(|| undefined_portal(name))?;
+                    (&portal.ps, portal.result_formats.as_slice())
+                }
+                other => {
+                    return Err(protocol_violation(format!(
+                        "invalid DESCRIBE message subtype {other}"
+                    )));
+                }
+            };
+            let inline = kvist_store::enter_inline_guard();
+            let res =
+                describe_with_session(&mut self.session, kind, ps, formats, &mut self.link.out);
+            let triggered = inline.offload_triggered();
+            drop(inline);
+            if !triggered && !res.as_ref().is_err_and(SqlError::is_needs_offload) {
+                Ok(res?)
+            } else {
+                self.link.out.truncate(out_len);
+                Err((Arc::clone(ps), formats.to_vec()))
             }
-            b'P' => {
+        };
+        let outcome = match inline_res {
+            Ok(outcome) => outcome,
+            Err((ps, formats)) => {
+                self.reset_inline_burst();
+                let mut session = self.session.take();
+                let (session, res) = OffloadPool::global()
+                    .run_normal(move || {
+                        let mut buf = BytesMut::new();
+                        let r = describe_with_session(&mut session, kind, &ps, &formats, &mut buf)
+                            .map(|o| (o, buf));
+                        (session, r)
+                    })
+                    .await;
+                self.session.put(session);
+                let (outcome, buf) = res?;
+                self.link.out.extend_from_slice(&buf);
+                outcome
+            }
+        };
+        match outcome {
+            DescribeOutcome::Statement(Some(new_ps)) => {
+                let name = std::str::from_utf8(&self.link.read_buf[name_range])
+                    .expect("validated UTF-8 describe name")
+                    .to_string();
+                self.prepared.insert(name, new_ps);
+                self.last_stmt = None;
+            }
+            DescribeOutcome::Statement(None) => {}
+            DescribeOutcome::Portal(told) => {
+                let name = std::str::from_utf8(&self.link.read_buf[name_range])
+                    .expect("validated UTF-8 describe name");
                 let portal = match name {
                     "" => self.unnamed_portal.as_mut(),
                     _ => self.portals.get_mut(name),
                 };
-                let portal = (portal.filter(|p| !matches!(p.run, Run::Dropped)))
-                    .ok_or_else(|| undefined_portal(name))?;
-                portal.ps.check_describe(&self.session)?;
-                portal.told = (!portal.ps.is_current(&self.session))
-                    .then(|| portal.ps.columns(&self.session).into_owned());
-                portal
-                    .ps
-                    .describe(&self.session, &portal.result_formats, out);
-            }
-            other => {
-                return Err(protocol_violation(format!(
-                    "invalid DESCRIBE message subtype {other}"
-                )));
+                if let Some(portal) = portal {
+                    portal.told = told;
+                }
             }
         }
         Ok(())
@@ -4481,7 +5572,7 @@ impl Connection {
     async fn run_portal(
         &mut self,
         body: Range<usize>,
-        ps: &PreparedStmt,
+        ps: &Arc<PreparedStmt>,
         max_rows: usize,
         shares_transaction: bool,
     ) -> Result<Affected, Stop> {
@@ -4503,11 +5594,34 @@ impl Connection {
             self.link.write_tag(&tag);
             return Ok(Affected::from_tag(&tag));
         }
-        let (mut permit, portal) = if Self::bypasses_admission(&self.session, &ps.stmt) {
+        let bypass = Self::bypasses_admission(&self.session, &ps.stmt);
+        let fast_select = matches!(
+            ps.fast_plan,
+            Some(FastPlan::PkSelect(_) | FastPlan::MultiSelect(_))
+        );
+        // Fast-path selects skip `inline_param_bucket()` and `should_try_inline()` up front so
+        // `FastPlan::PkSelect` pays zero extra atomic/size overhead on the hot path.
+        let mut param_bucket = None;
+        let mut general_inline = false;
+        let try_inline = if bypass || !self.inline_exec || !self.session.allows_inline_now() {
+            false
+        } else if fast_select {
+            true
+        } else {
+            param_bucket = portal.inline_param_bucket();
+            general_inline = param_bucket.is_some_and(|b| ps.should_try_inline(b));
+            general_inline
+        };
+        let (mut permit, portal) = if bypass {
             (None, portal)
+        } else if try_inline {
+            // Protected tracks active count inline; Standard skips admission unless it offloads.
+            (self.link.gate.try_fast_protected(&self.session), portal)
         } else {
             admit_portal!(self, portal, body.clone())
         };
+        let mut handoff = HandoffGuard::inactive();
+        let mut fast_bailed_offload = false;
         if let Some(plan) = &ps.fast_plan
             && max_rows == 0
             && portal.told.is_none()
@@ -4515,68 +5629,385 @@ impl Connection {
                 .result_formats
                 .iter()
                 .all(|&f| check_format(f).is_ok())
-            && let Some(done) = plan
+        {
+            let pre_mark = self.session.inline_mark();
+            match plan
                 .run(&mut self.session, portal, &mut self.link.out, &mut permit)
                 .await?
-        {
-            drop(permit);
-            portal.run = Run::Done(
-                matches!(plan, FastPlan::PkSelect(_) | FastPlan::MultiSelect(_))
-                    .then_some("SELECT 0"),
-            );
-            portal.clear_params();
-            self.check_can_report()?;
-            return Ok(done);
+            {
+                FastRunOutcome::Done(done) => {
+                    #[cfg(test)]
+                    match plan {
+                        FastPlan::PkSelect(_) => self.fast_pk_select_hits += 1,
+                        FastPlan::PkUpdate(_) => self.fast_pk_update_hits += 1,
+                        _ => {}
+                    }
+                    drop(permit);
+                    portal.run = Run::Done(
+                        matches!(plan, FastPlan::PkSelect(_) | FastPlan::MultiSelect(_))
+                            .then_some("SELECT 0"),
+                    );
+                    portal.clear_params();
+                    self.check_can_report()?;
+                    return Ok(done);
+                }
+                FastRunOutcome::Fallback => {
+                    #[cfg(test)]
+                    {
+                        self.fast_fallback_hits += 1;
+                    }
+                    if fast_select
+                        && self.inline_exec
+                        && !bypass
+                        && self.session.allows_inline_now()
+                    {
+                        param_bucket = portal.inline_param_bucket();
+                        general_inline = param_bucket.is_some_and(|b| ps.should_try_inline(b));
+                    }
+                }
+                FastRunOutcome::Offload(reason) => {
+                    // Cold page or oversized row: skip a redundant second inline attempt on the
+                    // general path that would hit the same page/row.
+                    verify_inline_handoff_session(&mut self.session, pre_mark, "fast_plan")?;
+                    fast_bailed_offload = true;
+                    if matches!(plan, FastPlan::MultiSelect(_)) {
+                        handoff.arm(self.session.interrupt());
+                    }
+                    if let Some(b) = param_bucket.or_else(|| portal.inline_param_bucket()) {
+                        ps.record_inline_bail(reason, b);
+                    }
+                }
+            }
         }
         // If `FastPlan::PkUpdate` released its standard permit during async row-lock wait and
-        // fell back to the general executor, re-admit before entering `block_in_place`.
-        let portal = if permit.is_none() && !Self::bypasses_admission(&self.session, &ps.stmt) {
-            let (p, portal) = admit_portal!(self, portal, body);
+        // fell back to the general executor, re-admit before offloading.
+        let mut portal = if !try_inline && permit.is_none() && !bypass {
+            let (p, portal) = admit_portal!(self, portal, body.clone());
             permit = p;
             portal
         } else {
             portal
         };
-        let told = portal.told.as_deref().unwrap_or(&ps.cols);
-        let formats = &portal.result_formats;
         let mut rest = None;
-        let qr = if !shares_transaction
-            && formats.iter().any(|&f| f != 0)
-            && returns_written_rows(&ps.stmt)
-        {
+        let inline_qr = if try_inline && general_inline && !fast_bailed_offload {
+            let pre_mark = self.session.inline_mark();
+            let told = portal.told.as_deref().unwrap_or(&ps.cols);
             let params = portal.params();
-            run_sync_async_wal(&mut self.session, &mut permit, |s| {
-                run_encodable_write(s, ps, &params, formats, told)
-            })
-            .await?
-        } else if self.session.can_stream(&ps.stmt) {
-            let params = portal.params();
-            let (session, check) = (&mut self.session, |s: &Session| match told {
-                [] => Ok(()),
-                told => ps.check_columns(s, told),
-            });
-            let qr;
-            (qr, rest) = run_sync(|| {
-                session.execute_in_parts_cached(
+            let out_len = self.link.out.len();
+            let inline = kvist_store::enter_inline_guard();
+            let inline_start = inline.started_at();
+            let res = if self.session.can_stream(&ps.stmt) {
+                let check = |s: &Session| match told {
+                    [] => Ok(()),
+                    told => ps.check_columns(s, told),
+                };
+                self.session.execute_in_parts_cached(
                     &ps.stmt,
                     &params,
                     &ps.param_types,
                     &ps.check_cache,
                     check,
                 )
-            })?;
-            qr
-        } else if told.is_empty() {
-            let params = portal.params();
-            run_prepared_statement(&mut self.session, ps, &params, &mut permit).await?
+            } else if told.is_empty() {
+                self.session
+                    .execute_typed_cached(&ps.stmt, &params, &ps.param_types, &ps.check_cache)
+                    .map(|qr| (qr, None))
+            } else {
+                let check = |s: &Session| ps.check_columns(s, told);
+                self.session
+                    .execute_checked_cached(
+                        &ps.stmt,
+                        &params,
+                        &ps.param_types,
+                        &ps.check_cache,
+                        check,
+                    )
+                    .map(|qr| (qr, None))
+            };
+            let triggered = inline.offload_triggered();
+            let reason = inline.bail_reason();
+            drop(inline);
+            if triggered && !res.as_ref().is_err_and(SqlError::is_needs_offload) {
+                debug_assert!(
+                    false,
+                    "NeedsOffload was swallowed inside run_portal inline attempt"
+                );
+                self.link.out.truncate(out_len);
+                verify_inline_handoff_session(&mut self.session, pre_mark, "run_portal_swallowed")?;
+                if let Some(b) = param_bucket {
+                    ps.record_inline_bail(reason, b);
+                }
+                handoff.arm(self.session.interrupt());
+                None
+            } else {
+                match res {
+                    Ok((qr, r)) => {
+                        ps.record_inline_ok();
+                        self.inline_burst_frames = self
+                            .inline_burst_frames
+                            .saturating_add(INLINE_GENERAL_QUERY_FRAME_WEIGHT - 1);
+                        if self.inline_burst_started.is_none() {
+                            self.inline_burst_started = inline_start;
+                        }
+                        rest = r;
+                        Some(qr)
+                    }
+                    Err(e) if e.is_needs_offload() => {
+                        debug_assert_eq!(
+                            self.link.out.len(),
+                            out_len,
+                            "run_portal wrote wire bytes before NeedsOffload"
+                        );
+                        verify_inline_handoff_session(&mut self.session, pre_mark, "run_portal")?;
+                        if let Some(b) = param_bucket {
+                            ps.record_inline_bail(reason, b);
+                        }
+                        handoff.arm(self.session.interrupt());
+                        None
+                    }
+                    Err(e) => return Err(Stop::Sql(e)),
+                }
+            }
         } else {
-            let params = portal.params();
-            let check = |s: &Session| ps.check_columns(s, told);
-            run_sync_async_wal(&mut self.session, &mut permit, |s| {
-                s.execute_checked_cached(&ps.stmt, &params, &ps.param_types, &ps.check_cache, check)
-            })
-            .await?
+            None
         };
+        let qr = match inline_qr {
+            Some(qr) => qr,
+            None => {
+                if permit.is_none() && !bypass {
+                    let (p, p_ref) = admit_portal!(self, portal, body);
+                    permit = p;
+                    portal = p_ref;
+                }
+                self.inline_burst_started = None;
+                self.inline_burst_frames = 0;
+                let verified_demotable = ps.demotable_read
+                    && ps.is_current(&self.session)
+                    && !self.session.has_staged_ddl()
+                    && !self.session.is_as_of_pinned();
+                let prio = offload_priority(
+                    &self.session,
+                    verified_demotable,
+                    ps.was_heavy.load(Ordering::Relaxed),
+                );
+                let told = portal.told.as_deref().unwrap_or(&ps.cols);
+                let formats = &portal.result_formats;
+                let (qr, demoted) = if !shares_transaction
+                    && formats.iter().any(|&f| f != 0)
+                    && returns_written_rows(&ps.stmt)
+                {
+                    let ps_owned = Arc::clone(ps);
+                    let params = portal.params().into_owned();
+                    let formats_owned = formats.clone();
+                    let told_owned = told.to_vec();
+                    run_offloaded_async_wal(
+                        &mut self.session,
+                        &mut permit,
+                        OffloadPriority::Normal,
+                        move |s| {
+                            run_encodable_write(s, &ps_owned, &params, &formats_owned, &told_owned)
+                        },
+                    )
+                    .await?
+                } else if self.session.can_stream(&ps.stmt) {
+                    let ps_owned = Arc::clone(ps);
+                    let params = portal.params().into_owned();
+                    let told_owned = told.to_vec();
+                    let ((qr, r), demoted) =
+                        run_offloaded_async_wal(&mut self.session, &mut permit, prio, move |s| {
+                            let check = |s: &Session| match told_owned.as_slice() {
+                                [] => Ok(()),
+                                t => ps_owned.check_columns(s, t),
+                            };
+                            s.execute_in_parts_cached(
+                                &ps_owned.stmt,
+                                &params,
+                                &ps_owned.param_types,
+                                &ps_owned.check_cache,
+                                check,
+                            )
+                        })
+                        .await?;
+                    rest = r;
+                    (qr, demoted)
+                } else if told.is_empty() {
+                    match &ps.stmt {
+                        Statement::Commit => (
+                            QueryResult::empty(commit(&mut self.session, &mut permit).await?),
+                            false,
+                        ),
+                        Statement::Begin { .. }
+                        | Statement::Savepoint(_)
+                        | Statement::Set { .. }
+                        | Statement::Show { .. } => {
+                            let pre_mark = self.session.inline_mark();
+                            let params = portal.params();
+                            let inline = kvist_store::enter_inline_guard();
+                            let res = self.session.execute_typed_cached(
+                                &ps.stmt,
+                                &params,
+                                &ps.param_types,
+                                &ps.check_cache,
+                            );
+                            let triggered = inline.offload_triggered();
+                            drop(inline);
+                            if !triggered && !res.as_ref().is_err_and(SqlError::is_needs_offload) {
+                                (res?, false)
+                            } else {
+                                verify_inline_handoff_session(
+                                    &mut self.session,
+                                    pre_mark,
+                                    "run_portal_ctrl",
+                                )?;
+                                let ps_owned = Arc::clone(ps);
+                                let params = params.into_owned();
+                                run_offloaded_async_wal(
+                                    &mut self.session,
+                                    &mut permit,
+                                    OffloadPriority::Normal,
+                                    move |s| {
+                                        s.execute_typed_cached(
+                                            &ps_owned.stmt,
+                                            &params,
+                                            &ps_owned.param_types,
+                                            &ps_owned.check_cache,
+                                        )
+                                    },
+                                )
+                                .await?
+                            }
+                        }
+                        Statement::Rollback { to_savepoint: None }
+                            if !self.session.has_unsaved_sequences() =>
+                        {
+                            let pre_mark = self.session.inline_mark();
+                            let params = portal.params();
+                            let inline = kvist_store::enter_inline_guard();
+                            let res = self.session.execute_typed_cached(
+                                &ps.stmt,
+                                &params,
+                                &ps.param_types,
+                                &ps.check_cache,
+                            );
+                            let triggered = inline.offload_triggered();
+                            drop(inline);
+                            if !triggered && !res.as_ref().is_err_and(SqlError::is_needs_offload) {
+                                (res?, false)
+                            } else {
+                                verify_inline_handoff_session(
+                                    &mut self.session,
+                                    pre_mark,
+                                    "run_portal_rollback",
+                                )?;
+                                let ps_owned = Arc::clone(ps);
+                                let params = params.into_owned();
+                                run_offloaded_async_wal(
+                                    &mut self.session,
+                                    &mut permit,
+                                    OffloadPriority::Normal,
+                                    move |s| {
+                                        s.execute_typed_cached(
+                                            &ps_owned.stmt,
+                                            &params,
+                                            &ps_owned.param_types,
+                                            &ps_owned.check_cache,
+                                        )
+                                    },
+                                )
+                                .await?
+                            }
+                        }
+                        Statement::ReleaseSavepoint(name)
+                        | Statement::Rollback {
+                            to_savepoint: Some(name),
+                        } if self.session.changes_since_savepoint(name) <= 1_000 => {
+                            let pre_mark = self.session.inline_mark();
+                            let params = portal.params();
+                            let inline = kvist_store::enter_inline_guard();
+                            let res = self.session.execute_typed_cached(
+                                &ps.stmt,
+                                &params,
+                                &ps.param_types,
+                                &ps.check_cache,
+                            );
+                            let triggered = inline.offload_triggered();
+                            drop(inline);
+                            if !triggered && !res.as_ref().is_err_and(SqlError::is_needs_offload) {
+                                (res?, false)
+                            } else {
+                                verify_inline_handoff_session(
+                                    &mut self.session,
+                                    pre_mark,
+                                    "run_portal_savepoint",
+                                )?;
+                                let ps_owned = Arc::clone(ps);
+                                let params = params.into_owned();
+                                run_offloaded_async_wal(
+                                    &mut self.session,
+                                    &mut permit,
+                                    OffloadPriority::Normal,
+                                    move |s| {
+                                        s.execute_typed_cached(
+                                            &ps_owned.stmt,
+                                            &params,
+                                            &ps_owned.param_types,
+                                            &ps_owned.check_cache,
+                                        )
+                                    },
+                                )
+                                .await?
+                            }
+                        }
+                        _ => {
+                            let ps_owned = Arc::clone(ps);
+                            let params = portal.params().into_owned();
+                            run_offloaded_async_wal(
+                                &mut self.session,
+                                &mut permit,
+                                prio,
+                                move |s| {
+                                    s.execute_typed_cached(
+                                        &ps_owned.stmt,
+                                        &params,
+                                        &ps_owned.param_types,
+                                        &ps_owned.check_cache,
+                                    )
+                                },
+                            )
+                            .await?
+                        }
+                    }
+                } else {
+                    let ps_owned = Arc::clone(ps);
+                    let params = portal.params().into_owned();
+                    let told_owned = told.to_vec();
+                    run_offloaded_async_wal(&mut self.session, &mut permit, prio, move |s| {
+                        let check = |s: &Session| ps_owned.check_columns(s, &told_owned);
+                        s.execute_checked_cached(
+                            &ps_owned.stmt,
+                            &params,
+                            &ps_owned.param_types,
+                            &ps_owned.check_cache,
+                            check,
+                        )
+                    })
+                    .await?
+                };
+                handoff.disarm();
+                match prio {
+                    OffloadPriority::Demotable if demoted => {
+                        ps.was_heavy.store(true, Ordering::Relaxed);
+                    }
+                    OffloadPriority::Low if !demoted => {
+                        ps.was_heavy.store(false, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+                qr
+            }
+        };
+        let told = portal.told.as_deref().unwrap_or(&ps.cols);
+        let formats = &portal.result_formats;
         drop(permit);
         for notice in self.session.take_notices() {
             write_notice(&mut self.link.out, &notice);
@@ -5175,7 +6606,7 @@ mod tests {
                 },
                 idle_from: Some(settled),
             },
-            session,
+            session: SessionSlot::new(session),
             listener: Listener {
                 hub: NotifyHub::default(),
                 pid: 1,
@@ -5192,6 +6623,12 @@ mod tests {
             idle_deadline: None,
             skip_until_sync: false,
             reported: ReportedSettings::default(),
+            inline_exec: true,
+            inline_burst_started: None,
+            inline_burst_frames: 0,
+            fast_pk_select_hits: 0,
+            fast_pk_update_hits: 0,
+            fast_fallback_hits: 0,
         };
 
         // Send a multi-megabyte extended-protocol Bind payload and echo it back as a 2 MiB row.
@@ -5243,7 +6680,7 @@ mod tests {
 
         let (k, body) = conn.link.read_frame().await.unwrap();
         assert_eq!(k, b'P');
-        conn.parse(body).unwrap();
+        conn.parse_async(body).await.unwrap();
 
         let (k, body) = conn.link.read_frame().await.unwrap();
         assert_eq!(k, b'B');
@@ -5251,7 +6688,7 @@ mod tests {
             conn.link.read_buf.capacity() > WIRE_BUF_MAX_IDLE_CAP,
             "2 MiB Bind should expand read_buf beyond 64 KiB"
         );
-        conn.bind(body).unwrap();
+        conn.bind_async(body).await.unwrap();
         let portal = conn.unnamed_portal.as_mut().unwrap();
         portal.params.reserve(512);
         portal.result_formats.reserve(512);
@@ -5360,5 +6797,348 @@ mod tests {
         assert_eq!(read_buf.capacity(), WIRE_BUF_INIT_CAP);
 
         writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn in_tx_select_and_update_after_serial_insert_hit_fast_path_counters() {
+        let store = KvistStore::open_with_io(
+            Arc::new(SimIo::new()),
+            Arc::new(SimIo::new()),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let mut session = Session::new(store, "main");
+        session
+            .execute_sql("CREATE TABLE orders_fp (id SERIAL PRIMARY KEY, val INT NOT NULL)")
+            .unwrap();
+
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let drain = Drain::default();
+        let tracker = Tracker::new(None, &session, 1, "postgres", None);
+        let settled = Instant::now();
+        let mut conn = Connection {
+            link: Link {
+                stream: ClientStream::new(WireStream::Local(server)),
+                read_buf: BytesMut::with_capacity(WIRE_BUF_INIT_CAP),
+                read_pos: 0,
+                read_buf_oversized: false,
+                out: BytesMut::with_capacity(4096),
+                revocation: Revocation {
+                    shutdown: shutdown_rx,
+                    epoch: None,
+                    login_epoch: None,
+                    drain: drain.watch(),
+                    drains: true,
+                },
+                tracker,
+                gate: AdmissionGate {
+                    admission: None,
+                    branch_id: Arc::from("main"),
+                },
+                idle_from: Some(settled),
+            },
+            session: SessionSlot::new(session),
+            listener: Listener {
+                hub: NotifyHub::default(),
+                pid: 1,
+                channels: HashSet::new(),
+                subscription: None,
+            },
+            prepared: HashMap::new(),
+            last_stmt: None,
+            portals: HashMap::new(),
+            unnamed_portal: None,
+            portal_count: 0,
+            savepoints: Vec::new(),
+            settled,
+            idle_deadline: None,
+            skip_until_sync: false,
+            reported: ReportedSettings::default(),
+            inline_exec: true,
+            inline_burst_started: None,
+            inline_burst_frames: 0,
+            fast_pk_select_hits: 0,
+            fast_pk_update_hits: 0,
+            fast_fallback_hits: 0,
+        };
+
+        fn push_parse(buf: &mut BytesMut, name: &str, sql: &str, oids: &[i32]) {
+            let mut p = Vec::new();
+            p.extend_from_slice(name.as_bytes());
+            p.push(0);
+            p.extend_from_slice(sql.as_bytes());
+            p.push(0);
+            p.extend_from_slice(&(oids.len() as u16).to_be_bytes());
+            for &oid in oids {
+                p.extend_from_slice(&oid.to_be_bytes());
+            }
+            buf.extend_from_slice(b"P");
+            buf.extend_from_slice(&((4 + p.len()) as i32).to_be_bytes());
+            buf.extend_from_slice(&p);
+        }
+
+        fn push_bind_text(buf: &mut BytesMut, stmt: &str, params: &[&str]) {
+            let mut p = Vec::new();
+            p.push(0); // unnamed portal
+            p.extend_from_slice(stmt.as_bytes());
+            p.push(0);
+            p.extend_from_slice(&0u16.to_be_bytes()); // all text param formats
+            p.extend_from_slice(&(params.len() as u16).to_be_bytes());
+            for val in params {
+                p.extend_from_slice(&(val.len() as i32).to_be_bytes());
+                p.extend_from_slice(val.as_bytes());
+            }
+            p.extend_from_slice(&0u16.to_be_bytes()); // all text result formats
+            buf.extend_from_slice(b"B");
+            buf.extend_from_slice(&((4 + p.len()) as i32).to_be_bytes());
+            buf.extend_from_slice(&p);
+        }
+
+        fn push_exec_sync(buf: &mut BytesMut) {
+            buf.extend_from_slice(b"E\0\0\0\x09\0\0\0\0\0");
+            buf.extend_from_slice(b"S\0\0\0\x04");
+        }
+
+        let mut wire = BytesMut::new();
+        push_parse(
+            &mut wire,
+            "s_ins",
+            "INSERT INTO orders_fp (val) VALUES ($1) RETURNING id",
+            &[23],
+        );
+        push_parse(
+            &mut wire,
+            "s_upd",
+            "UPDATE orders_fp SET val = val + $1 WHERE id = $2",
+            &[23, 23],
+        );
+        push_parse(
+            &mut wire,
+            "s_sel",
+            "SELECT val FROM orders_fp WHERE id = $1",
+            &[23],
+        );
+        // Simple BEGIN
+        wire.extend_from_slice(b"Q\0\0\0\x0aBEGIN\0");
+        // Serial INSERT inside tx -> creates unsaved sequence while tx is open.
+        push_bind_text(&mut wire, "s_ins", &["20"]);
+        push_exec_sync(&mut wire);
+        // UPDATE by PK inside the same tx -> must take FastPlan::PkUpdate.
+        push_bind_text(&mut wire, "s_upd", &["7", "1"]);
+        push_exec_sync(&mut wire);
+        // SELECT by PK inside the same tx -> must take FastPlan::PkSelect.
+        push_bind_text(&mut wire, "s_sel", &["1"]);
+        push_exec_sync(&mut wire);
+        // Simple COMMIT
+        wire.extend_from_slice(b"Q\0\0\0\x0bCOMMIT\0");
+        wire.extend_from_slice(b"X\0\0\0\x04");
+
+        let client_task = tokio::spawn(async move {
+            client.write_all(&wire).await.unwrap();
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).await.unwrap();
+            out
+        });
+
+        conn.serve().await.unwrap();
+        let upd_hits = conn.fast_pk_update_hits;
+        let sel_hits = conn.fast_pk_select_hits;
+        let fb_hits = conn.fast_fallback_hits;
+        drop(conn);
+        let raw_reply = client_task.await.unwrap();
+
+        assert_eq!(
+            upd_hits, 1,
+            "UPDATE by key after serial INSERT in open tx must hit FastPlan::PkUpdate"
+        );
+        assert_eq!(
+            sel_hits, 1,
+            "SELECT by key after serial INSERT in open tx must hit FastPlan::PkSelect"
+        );
+        assert_eq!(
+            fb_hits, 0,
+            "neither UPDATE nor SELECT by key should fall back from FastPlan after serial INSERT"
+        );
+        assert!(
+            raw_reply.windows(2).any(|w| w == b"27"),
+            "SELECT val after UPDATE should return 27"
+        );
+    }
+
+    #[test]
+    fn inline_handoff_detects_mutated_session_mark() {
+        let store = KvistStore::open_with_io(
+            Arc::new(SimIo::new()),
+            Arc::new(SimIo::new()),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let mut session = Session::new(store, "main");
+        session.execute_sql("BEGIN").unwrap();
+        let before = session.inline_mark();
+        // Matching mark passes.
+        verify_inline_handoff_session(&mut session, before, "unchanged").unwrap();
+        // Mutate transaction state (savepoint added) as if an inline attempt leaked state.
+        session.execute_sql("SAVEPOINT sp1").unwrap();
+        assert_ne!(session.inline_mark(), before);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            verify_inline_handoff_session(&mut session, before, "mutated")
+        }));
+        if cfg!(debug_assertions) {
+            assert!(
+                res.is_err(),
+                "debug builds must panic when inline handoff observes mutated transaction state"
+            );
+        } else {
+            assert!(
+                res.unwrap().is_err(),
+                "release builds must return error and abort transaction on mutated mark"
+            );
+            assert_eq!(session.tx_status_byte(), b'E');
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preview_commit_offloads_when_dirty_pages_above_standard_limit_and_stays_inline_below()
+    {
+        use kvist_store::{StorageIo, WriteTier};
+
+        /// Wraps `SimIo` so a test can hold writeback `sync()` briefly to build dirty pages above
+        /// the Standard watermark without modifying any production writeback logic.
+        struct HoldSyncIo {
+            inner: SimIo,
+            hold: std::sync::atomic::AtomicBool,
+            notify: std::sync::Condvar,
+            mu: Mutex<()>,
+        }
+        impl HoldSyncIo {
+            fn new() -> Self {
+                Self {
+                    inner: SimIo::new(),
+                    hold: std::sync::atomic::AtomicBool::new(false),
+                    notify: std::sync::Condvar::new(),
+                    mu: Mutex::new(()),
+                }
+            }
+            fn set_hold(&self, v: bool) {
+                self.hold.store(v, Ordering::Release);
+                if !v {
+                    let _g = self.mu.lock().unwrap();
+                    self.notify.notify_all();
+                }
+            }
+        }
+        impl StorageIo for HoldSyncIo {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> kvist_store::Result<usize> {
+                self.inner.read_at(offset, buf)
+            }
+            fn write_at(&self, offset: u64, data: &[u8]) -> kvist_store::Result<()> {
+                self.inner.write_at(offset, data)
+            }
+            fn sync(&self) -> kvist_store::Result<()> {
+                let mut g = self.mu.lock().unwrap();
+                while self.hold.load(Ordering::Acquire) {
+                    g = self.notify.wait(g).unwrap();
+                }
+                drop(g);
+                self.inner.sync()
+            }
+            fn len(&self) -> kvist_store::Result<u64> {
+                self.inner.len()
+            }
+            fn truncate(&self, len: u64) -> kvist_store::Result<()> {
+                self.inner.truncate(len)
+            }
+        }
+
+        let data_io = Arc::new(HoldSyncIo::new());
+        let wal_io = Arc::new(SimIo::new());
+        let cfg = StoreConfig {
+            cache_pages: Some(32), // most = 32, Standard watermark (50%) = 16
+            ..StoreConfig::default()
+        };
+        let store =
+            KvistStore::open_with_io(data_io.clone(), wal_io, Arc::new(SystemClock), cfg).unwrap();
+
+        let mut main_s = Session::new(store.clone(), "main");
+        main_s
+            .execute_sql("CREATE TABLE wb_t (id INT PRIMARY KEY, pad TEXT NOT NULL)")
+            .unwrap();
+        store.create_branch("dev", "main").unwrap();
+        store
+            .set_branch_write_tier("dev", WriteTier::Standard)
+            .unwrap();
+        store.checkpoint().unwrap();
+
+        let dev_limits = SessionLimits {
+            tier: BranchTier::Standard,
+            ..SessionLimits::default()
+        };
+        let mut dev_slot =
+            SessionSlot::new(Session::new(store.clone(), "dev").with_limits(dev_limits));
+
+        // 1. Below dirty limit: small COMMIT on preview branch stays inline (`offloaded == false`).
+        dev_slot.execute_sql("BEGIN").unwrap();
+        dev_slot
+            .execute_sql("INSERT INTO wb_t VALUES (1, 'a')")
+            .unwrap();
+        assert!(
+            !dev_slot.commit_may_block(),
+            "small preview COMMIT below dirty limit must stay inline"
+        );
+        let (tag, offloaded) = commit_inner(&mut dev_slot, &mut None).await.unwrap();
+        assert_eq!(tag, "COMMIT");
+        assert!(
+            !offloaded,
+            "small preview COMMIT below dirty limit must execute inline on worker"
+        );
+
+        // 2. Push dirty pages above the Standard watermark (16) via Protected (`main`) writes while
+        //    holding writeback `sync()` so dirty stays >= 16 and < 32.
+        data_io.set_hold(true);
+        let big = "x".repeat(4500);
+        for i in 10..34 {
+            main_s
+                .execute_sql(&format!("INSERT INTO wb_t VALUES ({i}, '{big}')"))
+                .unwrap();
+            if store.would_throttle(WriteTier::Standard) {
+                break;
+            }
+        }
+        assert!(
+            store.would_throttle(WriteTier::Standard),
+            "expected Standard tier dirty watermark to be exceeded after main writes"
+        );
+        assert!(
+            !store.would_throttle(WriteTier::Protected),
+            "Protected tier should still have headroom below 100% dirty limit"
+        );
+
+        // Preview branch COMMIT must now offload to the pool (`offloaded == true`).
+        dev_slot.execute_sql("BEGIN").unwrap();
+        dev_slot
+            .execute_sql("INSERT INTO wb_t VALUES (2, 'b')")
+            .unwrap();
+        assert!(
+            dev_slot.commit_may_block(),
+            "preview COMMIT above Standard dirty limit must report commit_may_block() == true"
+        );
+
+        // Release writeback sync shortly after starting the offloaded commit so it completes.
+        let io_release = data_io.clone();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            io_release.set_hold(false);
+        });
+        let (tag, offloaded) = commit_inner(&mut dev_slot, &mut None).await.unwrap();
+        releaser.await.unwrap();
+        assert_eq!(tag, "COMMIT");
+        assert!(
+            offloaded,
+            "preview COMMIT above Standard dirty limit must go to OffloadPool"
+        );
     }
 }

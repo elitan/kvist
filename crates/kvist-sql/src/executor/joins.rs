@@ -524,21 +524,31 @@ pub(super) fn keep_rows(
         if res.is_ok() {
             res = interrupt.tick();
         }
-        res.is_err() || may_pass(preds, row)
+        if res.is_err() {
+            return true;
+        }
+        match may_pass(preds, row) {
+            Ok(keep) => keep,
+            Err(e) => {
+                res = Err(e);
+                true
+            }
+        }
     });
     res
 }
 
 /// `false` if `WHERE` is sure to leave out `row`.
-fn may_pass(preds: &[CompiledExpr], row: &[Value]) -> bool {
+fn may_pass(preds: &[CompiledExpr], row: &[Value]) -> SqlResult<bool> {
     for p in preds {
         match p.eval_bool(row) {
             Ok(true) => {}
-            Ok(false) => return false,
-            Err(_) => return true,
+            Ok(false) => return Ok(false),
+            Err(e) if e.is_needs_offload() => return Err(e),
+            Err(_) => return Ok(true),
         }
     }
-    true
+    Ok(true)
 }
 
 /// A cast of a constant, which has the same value for every row.

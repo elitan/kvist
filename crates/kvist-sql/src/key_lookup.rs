@@ -386,17 +386,21 @@ fn cheapest_key(
     // Defer `estimate_cost(other)`: a single-key full PK / unique non-partial non-deferrable
     // non-NULL lookup (or a small `SeqScan` replacement within `floor`) needs no rough-size probe.
     let cached_limit = std::cell::Cell::new(None::<u64>);
-    let get_limit = || -> u64 {
+    let get_limit = || -> SqlResult<u64> {
         if let Some(limit) = cached_limit.get() {
-            return limit;
+            return Ok(limit);
         }
-        let mut limit = estimate_cost(planning, schema, other, count_all).unwrap_or(0);
+        let mut limit = match estimate_cost(planning, schema, other, count_all) {
+            Ok(cost) => cost,
+            Err(e) if e.is_needs_offload() => return Err(e),
+            Err(_) => 0,
+        };
         if is_scan {
             limit = limit.max(FEW_LOOKUPS);
         }
         let limit = limit.min(planning.max_lookup_cost);
         cached_limit.set(Some(limit));
-        limit
+        Ok(limit)
     };
     let mut best: Option<KeyLookup> = None;
     // Rows first: they give fewer keys than all combinations of their values.
@@ -426,7 +430,7 @@ fn cheapest_key(
                     {
                         Some(floor)
                     }
-                    None => Some(get_limit()),
+                    None => Some(get_limit()?),
                 };
                 if matched > 0
                     && let Some(max) = max
@@ -505,7 +509,7 @@ fn cheapest_key(
                 // Reading more rows for each of fewer keys may be cheaper.
                 consider(Cow::Borrowed(&keys), matched, has_null)?;
                 let max = MAX_COMBINATIONS.max(rows.len());
-                if combinations as u64 > get_limit() || keys.len() > 1 && combinations > max {
+                if combinations as u64 > get_limit()? || keys.len() > 1 && combinations > max {
                     keys.clear();
                     matched = 0;
                     break;
@@ -775,6 +779,7 @@ fn known_rows(
         .collect();
     match values {
         Ok(values) => KnownRows::new(schema, columns, values, planning.interrupt),
+        Err(e) if e.is_needs_offload() => Err(e),
         // Left to the filter, see `encoded_values`.
         Err(_) => planning.interrupt.check().map(|()| None),
     }

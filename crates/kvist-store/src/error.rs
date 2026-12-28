@@ -65,6 +65,11 @@ pub enum StoreError {
     #[error("the commit was stopped")]
     Stopped,
 
+    /// Internal unwind signal: an inline query attempt on a Tokio worker hit a blocking site
+    /// (disk I/O, lock wait, CPU budget, or side effect) and must re-run on the offload pool.
+    #[error("statement requires offload from worker thread")]
+    NeedsOffload,
+
     #[error("branch \"{branch}\" exceeded storage quota ({used_bytes} / {limit_bytes} bytes)")]
     QuotaExceeded {
         branch: String,

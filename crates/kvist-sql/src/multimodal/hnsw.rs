@@ -875,6 +875,7 @@ impl<'a> HnswBuilder<'a> {
 
     /// Adds a vector to the in-memory graph.
     pub fn insert(&mut self, row_key: &[u8], vector: &[f32]) -> SqlResult<()> {
+        kvist_store::check_blocking_allowed("hnsw_build")?;
         self.graph.interrupt.check()?;
         // Nodes hold the number of dimensions in 16 bits.
         if vector.len() > MAX_VECTOR_DIM {
@@ -889,6 +890,7 @@ impl<'a> HnswBuilder<'a> {
     /// Serializes the finished graph into `batch`, writing the header and each node once.
     /// Does nothing if no vectors were inserted.
     pub fn finish(mut self, batch: &mut WriteBatch) -> SqlResult<()> {
+        kvist_store::check_blocking_allowed("hnsw_build")?;
         self.graph.interrupt.check()?;
         if self.graph.meta.node_count == 0 {
             return Ok(());

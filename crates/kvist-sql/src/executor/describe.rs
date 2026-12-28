@@ -803,25 +803,41 @@ impl<'a> Describer<'a> {
             data_type: DataType::Text,
             own_oid: None,
         };
-        if let Ok(Some(table)) = self.session.resolve_table_cached(schema, name) {
-            if table.row_security_enabled {
-                self.mark_rls();
+        match self.session.resolve_table_cached(schema, name) {
+            Ok(Some(table)) => {
+                if table.row_security_enabled {
+                    self.mark_rls();
+                }
+                return table.columns.iter().map(info).chain([ctid()]).collect();
             }
-            return table.columns.iter().map(info).chain([ctid()]).collect();
+            Ok(None) => {}
+            Err(e) if e.is_needs_offload() => {
+                self.report(e);
+                return Vec::new();
+            }
+            Err(_) => {}
         }
-        if let Ok(Some(mut columns)) = self.session.catalog_columns(schema, name) {
-            if self.shown.is_some() {
-                for c in &mut columns {
-                    if let Some(vector) = ShownType::of_vector_column(&c.name) {
-                        c.data_type = DataType::Shown(vector);
+        match self.session.catalog_columns(schema, name) {
+            Ok(Some(mut columns)) => {
+                if self.shown.is_some() {
+                    for c in &mut columns {
+                        if let Some(vector) = ShownType::of_vector_column(&c.name) {
+                            c.data_type = DataType::Shown(vector);
+                        }
                     }
                 }
+                // Clients also ask for catalog columns that only PostgreSQL has.
+                if !self.check_catalog {
+                    self.unsure();
+                }
+                return columns;
             }
-            // Clients also ask for catalog columns that only PostgreSQL has.
-            if !self.check_catalog {
-                self.unsure();
+            Ok(None) => {}
+            Err(e) if e.is_needs_offload() => {
+                self.report(e);
+                return Vec::new();
             }
-            return columns;
+            Err(_) => {}
         }
         if self.depth >= MAX_VIEW_DEPTH {
             // Running the query fails here too.
@@ -878,6 +894,10 @@ impl<'a> Describer<'a> {
                 columns
             }
             Ok((columns, None)) => columns,
+            Err(e) if e.is_needs_offload() => {
+                self.report(e);
+                Vec::new()
+            }
             Err(_) => self.unsure(),
         }
     }
@@ -2154,7 +2174,11 @@ impl Session {
     ) -> Vec<ColumnInfo> {
         self.start_stack();
         // It fails later if it can't be settled.
-        let settled = self.settled(stmt).unwrap_or(Cow::Borrowed(stmt));
+        let settled = match self.settled(stmt) {
+            Ok(s) => s,
+            Err(e) if e.is_needs_offload() => return Vec::new(),
+            Err(_) => Cow::Borrowed(stmt),
+        };
         let params = RefCell::new(params.to_vec());
         let mut describer = Describer::new(self, None);
         describer.params = &params;
@@ -2262,13 +2286,33 @@ impl Session {
 
                 // Cache miss: pin `ver` before checking so concurrent DDL invalidates the
                 // recorded entry instead of caching mixed versions.
-                if self.tx.is_none() {
+                let pinned_ver = if self.tx.is_none() {
                     let mut st = self.statement.borrow_mut();
                     if st.snapshot.is_none() && st.cat_ver.is_none() {
                         st.cat_ver = Some(ver);
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+                let flags = match self.visit_statement(stmt, &self.param_types.clone(), true) {
+                    Ok(flags) => flags,
+                    Err(e) => {
+                        if pinned_ver && !self.in_statement {
+                            self.statement.borrow_mut().cat_ver = None;
+                        }
+                        return Err(e);
+                    }
+                };
+                // Never persist any cache entry if an inline attempt triggered offload.
+                if kvist_store::offload_triggered() {
+                    if pinned_ver && !self.in_statement {
+                        self.statement.borrow_mut().cat_ver = None;
+                    }
+                    return Err(SqlError::needs_offload());
                 }
-                let flags = self.visit_statement(stmt, &self.param_types.clone(), true)?;
                 // Only remember successful checks (`Ok`), never errors, and never `AS OF` queries.
                 if !flags.has_as_of
                     && self.can_use_check_cache()
@@ -2327,6 +2371,9 @@ impl Session {
             }
         }
         let first = problems.first;
+        if kvist_store::offload_triggered() {
+            return Err(SqlError::needs_offload());
+        }
         first.map_or(Ok(flags), |e| Err(self.explain_column(stmt, e)))
     }
 
@@ -2396,6 +2443,9 @@ impl Session {
         describer.add_transitions();
         describer.scopes = Some(Rc::clone(&scopes));
         visit(&describer);
+        if kvist_store::offload_triggered() {
+            return SqlError::needs_offload();
+        }
         scopes.add_to(error)
     }
 
@@ -3171,15 +3221,11 @@ impl SettingsCheck<'_> {
                         }
                         changes
                     }
-                    Ok(None) => {
-                        if let Ok(Some(tbl)) =
-                            self.session.resolve_table_cached(schema.as_deref(), name)
-                            && tbl.row_security_enabled
-                        {
-                            return self.rls_policies(&tbl);
-                        }
-                        false
-                    }
+                    Ok(None) => match self.session.resolve_table_cached(schema.as_deref(), name) {
+                        Ok(Some(tbl)) if tbl.row_security_enabled => self.rls_policies(&tbl),
+                        Ok(_) => false,
+                        Err(_) => true,
+                    },
                     Err(_) => true,
                 }
             }
@@ -3677,5 +3723,61 @@ mod check_cache_tests {
         );
         assert!(!cached_may_change());
         assert_eq!(r_force.rows.len(), 0);
+    }
+
+    #[test]
+    fn cold_inline_bail_never_poisons_check_cache_entry() {
+        let raw_data = Arc::new(kvist_store::SimIo::new());
+        let raw_wal = Arc::new(kvist_store::SimIo::new());
+        {
+            let seed = KvistStore::open_with_io(
+                raw_data.clone(),
+                raw_wal.clone(),
+                Arc::new(kvist_store::SystemClock),
+                kvist_store::StoreConfig::default(),
+            )
+            .unwrap();
+            let mut s = Session::new(seed.clone(), "main");
+            s.execute_sql(
+                "CREATE TABLE rls_t (id INT PRIMARY KEY, owner TEXT);
+                 ALTER TABLE rls_t ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY p_own ON rls_t USING (owner = current_user);
+                 CREATE VIEW rls_v AS SELECT id, owner FROM rls_t;",
+            )
+            .unwrap();
+            seed.checkpoint().unwrap();
+        }
+        // Reopen with cold cache (unknown pread EWMA == 0 -> every cold page read bails inline).
+        let store = KvistStore::open_with_io(
+            raw_data,
+            raw_wal,
+            Arc::new(kvist_store::SystemClock),
+            kvist_store::StoreConfig {
+                cache_pages: Some(2),
+                ..kvist_store::StoreConfig::default()
+            },
+        )
+        .unwrap();
+        let s = Session::new(store, "main");
+        let sel = parse_sql("SELECT id FROM rls_v WHERE id = 1")
+            .unwrap()
+            .pop()
+            .unwrap();
+        let cache = StatementCheckCache::new();
+        // Force a cold-page/catalog bail on the very first read during check_statement_cached
+        // using the thread-local fault guard so parallel unit tests are never affected.
+        let res = {
+            let _fault = kvist_store::enter_thread_inline_fault_inject(1);
+            let _guard = kvist_store::enter_inline_guard();
+            s.check_statement_cached(&sel, &cache)
+        };
+        assert!(
+            res.as_ref().is_err_and(SqlError::is_needs_offload),
+            "cold view/RLS check under BailOnBlock must return Err(NeedsOffload), got {res:?}"
+        );
+        assert!(
+            cache.entry.lock().unwrap().is_none(),
+            "bailed inline check_statement_cached poisoned check_cache with wrong CheckedStmt!"
+        );
     }
 }

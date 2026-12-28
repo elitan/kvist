@@ -527,7 +527,7 @@ impl Session {
     /// Is there a condition in `WHERE` that is false for all rows?
     pub(super) fn is_always_false(&self, early: &EarlyWhere<'_>, ctes: &CteMap) -> SqlResult<bool> {
         let used = vec![false; early.conjuncts.len()];
-        let constant = self.early_filter(early, (&[], &[]), 0, &used, ctes);
+        let constant = self.early_filter(early, (&[], &[]), 0, &used, ctes)?;
         let mut any_row = vec![Vec::new()];
         constant.keep_own(&mut any_row, &self.interrupt)?;
         constant.outer_reads.not_used();

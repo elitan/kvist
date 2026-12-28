@@ -312,6 +312,14 @@ impl Overlay {
         !self.deleted_ranges.is_empty()
     }
 
+    /// Total key + value bytes in `pending` (called only when `len() <= 64`).
+    pub(super) fn pending_bytes(&self) -> usize {
+        self.pending
+            .iter()
+            .map(|(k, v)| k.len() + v.as_ref().map_or(0, Vec::len))
+            .sum()
+    }
+
     /// True if `key` is covered by a `DeleteRange` in this overlay.
     pub(super) fn is_range_deleted(&self, key: &[u8]) -> bool {
         self.deleted_ranges.contains(key)

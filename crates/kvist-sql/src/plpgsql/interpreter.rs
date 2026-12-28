@@ -1050,8 +1050,9 @@ impl<'a, 'h> Frame<'a, 'h> {
     fn is_fatal(&self, e: &SqlError) -> bool {
         self.budget.is_used_up()
             || self.host.must_end(e)
-            // The statement is run again with all columns.
+            // The statement is run again with all columns or on the offload pool.
             || matches!(e, SqlError::ColumnNotRead { .. })
+            || e.is_needs_offload()
             // The connection is going away.
             || e.sqlstate().starts_with("57P")
     }
@@ -1877,6 +1878,7 @@ impl<'a, 'h> Frame<'a, 'h> {
                 let width = r.columns.len();
                 Ok(r.values.unwrap_or_else(|| vec![Value::Null; width]))
             }
+            Err(e) if e.is_needs_offload() => Err(e),
             Err(_) if is_value => Err(not_a_row()),
             Err(e) => Err(e),
             Ok(_) => Err(not_assigned("the returned record")),

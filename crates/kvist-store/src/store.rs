@@ -299,6 +299,7 @@ impl CheckpointReader<'_> {
         }
         let mut buf = [0u8; PAGE_SIZE];
         if pid >= FIRST_DATA_PAGE {
+            crate::worker_guard::check_blocking_allowed("direct_page_read")?;
             // Pages that were allocated but never written can be missing at the end of the file.
             self.data_io.read_at(pid * PAGE_SIZE as u64, &mut buf)?;
         }
@@ -315,6 +316,7 @@ impl CheckpointReader<'_> {
     /// Like `read_page_checked`, for the pages from `first` on that fit into `buf`, a multiple of
     /// [`PAGE_SIZE`] long.
     pub fn read_pages_checked(&self, first: PageId, buf: &mut [u8]) -> Result<()> {
+        crate::worker_guard::check_blocking_allowed("direct_pages_read")?;
         let n = self.data_io.read_at(first * PAGE_SIZE as u64, buf)?;
         buf[n..].fill(0);
         for (pid, page) in (first..).zip(buf.as_chunks_mut::<PAGE_SIZE>().0) {
@@ -1786,6 +1788,7 @@ impl StoreCore {
     }
 
     fn checkpoint_inner(&self, ws: &mut WriteState, history: Option<WrittenHistory>) -> Result<()> {
+        crate::worker_guard::check_blocking_allowed("checkpoint")?;
         let file = self.writeback.pause()?;
         let (meta_page, meta_len, meta_pages) = self.write_meta(ws, history)?;
 
@@ -2844,6 +2847,7 @@ impl WalSyncFuture {
 
     /// Block until the commit is durable.
     pub fn wait(mut self) -> Result<()> {
+        crate::worker_guard::check_blocking_allowed("wal_sync")?;
         let res = self.store.shared.flusher.wait(self.lsn, self.term);
         self.finish(res)
     }
@@ -3317,6 +3321,7 @@ impl ReadSnapshot {
             Some((i, res))
         };
         // Each helper sends its parts and the time they took, and nothing when it ends.
+        crate::worker_guard::check_blocking_allowed("parallel_scan").map_err(Ok)?;
         let (sender, results) = std::sync::mpsc::channel();
         let mut done = std::thread::scope(|s| {
             let scan_next = &scan_next;
@@ -3472,6 +3477,7 @@ impl ReadSnapshot {
             }
             Some((i, res))
         };
+        crate::worker_guard::check_blocking_allowed("parallel_scan").map_err(Ok)?;
         let single_thread = crate::busy_cores::force_one_thread();
         let (sender, results) = std::sync::mpsc::channel();
         let mut prefix: Option<Acc> = None;
@@ -4289,6 +4295,8 @@ impl KvistStore {
         validate: impl FnOnce(&mut WalOp) -> std::result::Result<(), E>,
         on_applied: impl FnOnce(),
     ) -> std::result::Result<WalSyncFuture, E> {
+        crate::worker_guard::check_blocking_allowed("wal_stage_commit")?;
+        crate::worker_guard::disarm_offload_demote();
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let shared = &*self.shared;
         // Fail closed immediately in memory before waiting on `write_state` (e.g. while `fence()`
@@ -6080,6 +6088,31 @@ impl KvistStore {
         }
     }
 
+    /// Lock-free hint of whether writeback backpressure would block a commit for `tier`.
+    #[inline]
+    pub fn would_throttle(&self, tier: WriteTier) -> bool {
+        self.shared.writeback.would_throttle(tier)
+    }
+
+    /// Lock-free hint of whether writeback backpressure would block a commit on `branch_id`
+    /// (also honoring `hint_tier` if the caller already knows it is [`WriteTier::Standard`]).
+    ///
+    /// In the common case (`dirty < standard_limit` or `dirty >= limit`) this does two relaxed
+    /// atomic loads with no locks. Only when dirty pages are in the middle `[standard_limit, limit)`
+    /// band AND a `Protected` write occurred within the active window does it check the branch tier.
+    #[inline]
+    pub fn would_throttle_for_branch(&self, branch_id: Option<u64>, hint_tier: WriteTier) -> bool {
+        match self.shared.writeback.throttle_state() {
+            Some(would) => would,
+            None => {
+                matches!(hint_tier, WriteTier::Standard)
+                    || (self.shared.standard_branch_count.load(Ordering::Acquire) > 0
+                        && branch_id
+                            .is_some_and(|id| self.shared.standard_branches.lock().contains(&id)))
+            }
+        }
+    }
+
     /// Set the default per-branch CoW delta byte quota for branches without an explicit override.
     /// `None` disables the default quota (unlimited).
     pub fn set_default_branch_quota(&self, max_bytes: Option<u64>) {
@@ -6241,6 +6274,12 @@ impl KvistStore {
             }
         }
         Ok(audit)
+    }
+
+    /// Current relaxed moving average of data-page `pread` latency in nanoseconds (`0` if no
+    /// cold page has been read yet).
+    pub fn page_read_ewma_ns(&self) -> u64 {
+        self.shared.cache.page_read_ewma_ns()
     }
 
     pub fn stats(&self) -> StoreStats {

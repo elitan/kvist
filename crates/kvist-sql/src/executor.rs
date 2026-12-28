@@ -25,7 +25,7 @@ use crate::error::{ErrorFields, SqlError, SqlResult, describe_key};
 use crate::eval::{OuterRow, RowEnv, WasRead, count_volatile_call, eval_expr, pin_now_us};
 use crate::foreign_keys::{ParentChange, check_references};
 use crate::interrupt::{
-    BranchTier, ClientWait, Interrupt, Locker, SessionLimits, format_duration_ms,
+    self, BranchTier, ClientWait, Interrupt, Locker, SessionLimits, format_duration_ms,
     instant_to_epoch_ms, limits_scans, now_instant, parse_duration_ms, spend_scan,
     transaction_timeout_error,
 };
@@ -419,6 +419,9 @@ struct TxState {
     has_xact_advisory_locks: Cell<bool>,
     /// Exact keys read during this transaction (SSI anti-dependency + reactive ReadSet).
     read_keys: RefCell<HashSet<Vec<u8>>>,
+    /// Keys newly inserted into `read_keys` during an inline attempt, removed if the attempt
+    /// unwinds with `NeedsOffload` so earlier SSI notes are preserved and partial ones are dropped.
+    inline_added_read_keys: RefCell<Vec<Vec<u8>>>,
     /// Key ranges `[start, end)` scanned during this transaction (SSI predicate + reactive ReadSet).
     read_ranges: RefCell<ReadRangeList>,
     /// Tables scanned via unindexed full-table `SeqScan` during this transaction.
@@ -498,6 +501,7 @@ impl TxState {
             held_locks: LockSet::default(),
             has_xact_advisory_locks: Cell::new(false),
             read_keys: RefCell::default(),
+            inline_added_read_keys: RefCell::default(),
             read_ranges: RefCell::default(),
             full_table_scans: RefCell::default(),
             channel_actions: Vec::new(),
@@ -562,8 +566,11 @@ impl TxState {
 
     /// Remember a read of `key`, if this transaction tracks it.
     fn record_key(&self, key: &[u8]) {
-        if self.track_reads || self.tracks_reads_of(key) {
-            self.read_keys.borrow_mut().insert(key.to_vec());
+        if (self.track_reads || self.tracks_reads_of(key))
+            && self.read_keys.borrow_mut().insert(key.to_vec())
+            && kvist_store::is_inline_attempt()
+        {
+            self.inline_added_read_keys.borrow_mut().push(key.to_vec());
         }
     }
 
@@ -1319,6 +1326,306 @@ struct PendingLocks {
     rows: Option<(Arc<ReadSnapshot>, BTreeSet<Vec<u8>>)>,
 }
 
+/// Bounded AST complexity checker rejecting queries whose planning or expression evaluation
+/// could exceed the inline Tokio-worker budget (large join graphs, huge `IN` lists, large literal
+/// payloads, or giant expression trees).
+struct InlineAstBudget {
+    tables_left: usize,
+    nodes_left: usize,
+}
+
+impl InlineAstBudget {
+    const MAX_IN_LIST: usize = 64;
+    const MAX_VALUES_ROWS: usize = 64;
+    const MAX_LITERAL_BYTES: usize = 32 * 1024;
+
+    fn spend_node(&mut self) -> bool {
+        let Some(left) = self.nodes_left.checked_sub(1) else {
+            return false;
+        };
+        self.nodes_left = left;
+        true
+    }
+
+    fn spend_table(&mut self) -> bool {
+        let Some(left) = self.tables_left.checked_sub(1) else {
+            return false;
+        };
+        self.tables_left = left;
+        true
+    }
+
+    fn check_query(&mut self, q: &Query) -> bool {
+        if !self.spend_node() || q.locking.is_some() {
+            return false;
+        }
+        for cte in &q.with {
+            match &cte.body {
+                CteBody::Query(cq) => {
+                    if !self.check_query(cq) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        if !self.check_set_expr(&q.body) {
+            return false;
+        }
+        for ob in &q.order_by {
+            if !self.check_expr(&ob.expr) {
+                return false;
+            }
+        }
+        if let Some(e) = &q.limit
+            && !self.check_expr(e)
+        {
+            return false;
+        }
+        if let Some(e) = &q.offset
+            && !self.check_expr(e)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn check_set_expr(&mut self, body: &SetExpr) -> bool {
+        if !self.spend_node() {
+            return false;
+        }
+        match body {
+            SetExpr::Select(sel) => self.check_select(sel),
+            SetExpr::Query(q) => self.check_query(q),
+            SetExpr::Union { left, right, .. }
+            | SetExpr::Intersect { left, right, .. }
+            | SetExpr::Except { left, right, .. } => {
+                self.check_set_expr(left) && self.check_set_expr(right)
+            }
+            SetExpr::Values(rows) => {
+                rows.len() <= Self::MAX_VALUES_ROWS
+                    && rows.iter().all(|r| r.iter().all(|e| self.check_expr(e)))
+            }
+        }
+    }
+
+    fn check_select(&mut self, sel: &SelectStmt) -> bool {
+        for item in &sel.projection {
+            if let SelectItem::Expr { expr, .. } = item
+                && !self.check_expr(expr)
+            {
+                return false;
+            }
+        }
+        for tf in &sel.from {
+            if !self.check_table_factor(tf) {
+                return false;
+            }
+        }
+        for j in &sel.joins {
+            if !self.check_table_factor(&j.right) {
+                return false;
+            }
+            if let Some(on) = &j.on
+                && !self.check_expr(on)
+            {
+                return false;
+            }
+        }
+        if let Some(w) = &sel.where_clause
+            && !self.check_expr(w)
+        {
+            return false;
+        }
+        let mut ok = true;
+        sel.for_each_group_expr(&mut |e| {
+            if ok && !self.check_expr(e) {
+                ok = false;
+            }
+        });
+        if !ok {
+            return false;
+        }
+        for e in &sel.distinct_on {
+            if !self.check_expr(e) {
+                return false;
+            }
+        }
+        if let Some(h) = &sel.having
+            && !self.check_expr(h)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn check_table_factor(&mut self, tf: &TableFactor) -> bool {
+        if !self.spend_table() {
+            return false;
+        }
+        match tf {
+            TableFactor::Table { .. } => true,
+            TableFactor::Subquery { query, .. } => self.check_query(query),
+            TableFactor::GenerateSeries {
+                start, stop, step, ..
+            } => {
+                self.check_expr(start)
+                    && self.check_expr(stop)
+                    && step.as_ref().is_none_or(|e| self.check_expr(e))
+            }
+            TableFactor::Unnest { exprs, .. } => exprs.iter().all(|e| self.check_expr(e)),
+        }
+    }
+
+    fn check_expr(&mut self, expr: &Expr) -> bool {
+        if !self.spend_node() {
+            return false;
+        }
+        match expr {
+            Expr::InList { list, .. } if list.len() > Self::MAX_IN_LIST => return false,
+            Expr::Literal(Value::Text(s)) if s.len() > Self::MAX_LITERAL_BYTES => return false,
+            Expr::Literal(Value::Bytea(b)) if b.len() > Self::MAX_LITERAL_BYTES => return false,
+            Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => return self.check_query(q),
+            Expr::InSubquery { expr, subquery, .. } => {
+                return self.check_expr(expr) && self.check_query(subquery);
+            }
+            _ => {}
+        }
+        let mut ok = true;
+        select::for_each_child(expr, &mut |child| {
+            if ok && !self.check_expr(child) {
+                ok = false;
+            }
+        });
+        ok
+    }
+}
+
+/// Fast AST predicate checking that `q` contains no row locking, no write CTEs, and no call to
+/// any user-defined function or side-effecting builtin (advisory locks, sequences, `set_config`,
+/// `set_limit`, `pg_notify`, `pg_sleep`, `kvist_*register_*`, `txid_current`, `random`).
+fn query_is_demotable_read(q: &Query) -> bool {
+    if q.locking.is_some() {
+        return false;
+    }
+    for cte in &q.with {
+        match &cte.body {
+            CteBody::Query(cq) if query_is_demotable_read(cq) => {}
+            _ => return false,
+        }
+    }
+    set_expr_is_demotable_read(&q.body)
+        && q.order_by.iter().all(|ob| expr_is_demotable_read(&ob.expr))
+        && q.limit.as_ref().is_none_or(expr_is_demotable_read)
+        && q.offset.as_ref().is_none_or(expr_is_demotable_read)
+}
+
+fn set_expr_is_demotable_read(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(sel) => select_is_demotable_read(sel),
+        SetExpr::Query(q) => query_is_demotable_read(q),
+        SetExpr::Union { left, right, .. }
+        | SetExpr::Intersect { left, right, .. }
+        | SetExpr::Except { left, right, .. } => {
+            set_expr_is_demotable_read(left) && set_expr_is_demotable_read(right)
+        }
+        SetExpr::Values(rows) => rows.iter().all(|r| r.iter().all(expr_is_demotable_read)),
+    }
+}
+
+fn select_is_demotable_read(sel: &SelectStmt) -> bool {
+    let proj_ok = sel.projection.iter().all(|item| match item {
+        SelectItem::Expr { expr, .. } => expr_is_demotable_read(expr),
+        _ => true,
+    });
+    if !proj_ok
+        || !sel.from.iter().all(table_factor_is_demotable_read)
+        || !sel.joins.iter().all(|j| {
+            table_factor_is_demotable_read(&j.right)
+                && j.on.as_ref().is_none_or(expr_is_demotable_read)
+        })
+        || !sel.where_clause.as_ref().is_none_or(expr_is_demotable_read)
+        || !sel.distinct_on.iter().all(expr_is_demotable_read)
+        || !sel.having.as_ref().is_none_or(expr_is_demotable_read)
+    {
+        return false;
+    }
+    let mut group_ok = true;
+    sel.for_each_group_expr(&mut |e| {
+        if group_ok && !expr_is_demotable_read(e) {
+            group_ok = false;
+        }
+    });
+    group_ok
+}
+
+fn table_factor_is_demotable_read(tf: &TableFactor) -> bool {
+    match tf {
+        TableFactor::Table { .. } => true,
+        TableFactor::Subquery { query, .. } => query_is_demotable_read(query),
+        TableFactor::GenerateSeries {
+            start, stop, step, ..
+        } => {
+            expr_is_demotable_read(start)
+                && expr_is_demotable_read(stop)
+                && step.as_ref().is_none_or(expr_is_demotable_read)
+        }
+        TableFactor::Unnest { exprs, is_call, .. } => {
+            // `is_call == true` denotes a catalog (user-defined) set-returning function.
+            !*is_call && exprs.iter().all(expr_is_demotable_read)
+        }
+    }
+}
+
+fn function_is_demotable_read(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let bare = match lower.split_once('.') {
+        Some(("pg_catalog", bare)) => bare,
+        Some(_) => return false, // Schema-qualified user function.
+        None => lower.as_str(),
+    };
+    if !crate::builtins::is_builtin(bare) {
+        return false;
+    }
+    !(bare.contains("advisory_")
+        || bare.starts_with("kvist_register_")
+        || bare.starts_with("kvist_unregister_")
+        || matches!(
+            bare,
+            "nextval"
+                | "setval"
+                | "set_config"
+                | "set_limit"
+                | "pg_notify"
+                | "pg_sleep"
+                | "txid_current"
+                | "pg_current_xact_id"
+                | "random"
+        ))
+}
+
+fn expr_is_demotable_read(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function {
+            name, function_id, ..
+        } if function_id.is_some() || !function_is_demotable_read(name) => return false,
+        Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => {
+            return query_is_demotable_read(q);
+        }
+        Expr::InSubquery { expr, subquery, .. } => {
+            return expr_is_demotable_read(expr) && query_is_demotable_read(subquery);
+        }
+        _ => {}
+    }
+    let mut ok = true;
+    select::for_each_child(expr, &mut |child| {
+        if ok && !expr_is_demotable_read(child) {
+            ok = false;
+        }
+    });
+    ok
+}
+
 /// Retries of a statement that keeps losing races before it fails with SQLSTATE `40001`.
 /// Every lost race means another writer committed.
 const MAX_ATTEMPTS: usize = 100;
@@ -1441,9 +1748,69 @@ impl Drop for Session {
     }
 }
 
+/// Compact snapshot of transaction state captured before an inline Tokio-worker execution attempt.
+/// If an inline attempt hands off to the offload pool with a mutated mark, the wire server aborts
+/// the transaction and returns an error rather than re-running the statement with altered state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionInlineMark {
+    tx_open: bool,
+    tx_aborted: bool,
+    savepoint_count: usize,
+    overlay_len: usize,
+    staged_len: usize,
+}
+
+/// Restores a [`Cell`] to its previous value on drop (including early `?` / `NeedsOffload`).
+pub(super) struct CellGuard<'a, T: Copy> {
+    cell: &'a Cell<T>,
+    prev: T,
+}
+
+impl<'a, T: Copy> CellGuard<'a, T> {
+    pub(super) fn set(cell: &'a Cell<T>, value: T) -> Self {
+        let prev = cell.replace(value);
+        Self { cell, prev }
+    }
+}
+
+impl<T: Copy> Drop for CellGuard<'_, T> {
+    fn drop(&mut self) {
+        self.cell.set(self.prev);
+    }
+}
+
 impl Session {
     pub fn new(store: KvistStore, branch: impl Into<String>) -> Self {
         Self::new_for_database(store, branch, "postgres")
+    }
+
+    /// Whether the session's current transaction/sequence state permits an inline attempt.
+    /// Inside an open transaction unsaved sequences are only persisted on `COMMIT`/`ROLLBACK` or
+    /// timeout rollback, so regular in-tx reads/writes keep the fast path and inline execution.
+    pub fn allows_inline_now(&self) -> bool {
+        !(self.tx.is_none() && self.has_unsaved_sequences())
+    }
+
+    /// Snapshot transaction state before an inline attempt so the wire layer can verify no
+    /// transaction mutation leaked across an inline-to-offload handover.
+    #[inline]
+    pub fn inline_mark(&self) -> SessionInlineMark {
+        match &self.tx {
+            Some(tx) => SessionInlineMark {
+                tx_open: true,
+                tx_aborted: tx.aborted,
+                savepoint_count: tx.savepoints.len(),
+                overlay_len: tx.overlay.len(),
+                staged_len: tx.staged.len(),
+            },
+            None => SessionInlineMark {
+                tx_open: false,
+                tx_aborted: false,
+                savepoint_count: 0,
+                overlay_len: 0,
+                staged_len: 0,
+            },
+        }
     }
 
     /// Apply server-enforced branch tier & timeout limits to this session.
@@ -1567,6 +1934,496 @@ impl Session {
             pending_wal_sync: None,
             fast_multi_enabled: true,
         }
+    }
+
+    /// Whether `stmt` is eligible for an inline attempt on a Tokio worker before falling back to
+    /// the offload pool. Only read-only queries without write CTEs, row-locking clauses, large
+    /// join graphs (> 4 tables), large `IN` lists (> 64 items), or large expression trees (> 256
+    /// AST nodes / > 32 KB literals) are attempted inline; every side-effect or blocking site also
+    /// enforces a runtime `NeedsOffload` barrier as defense-in-depth.
+    pub fn can_try_inline(&self, stmt: &Statement) -> bool {
+        !(self.tx.is_none() && self.has_unsaved_sequences()) && Self::stmt_can_try_inline(stmt)
+    }
+
+    /// Stateless AST eligibility check for inline worker execution (also cacheable on
+    /// `PreparedStmt` at `Parse` time).
+    pub fn stmt_can_try_inline(stmt: &Statement) -> bool {
+        let Statement::Query(q) = stmt else {
+            return false;
+        };
+        let mut budget = InlineAstBudget {
+            tables_left: 4,
+            nodes_left: 256,
+        };
+        budget.check_query(q)
+    }
+
+    /// Whether `stmt` is a pure read-only query eligible for CPU-priority demotion (`nice +15`)
+    /// or the bounded `Low` offload tier. Rejects any statement with row locking, write CTEs,
+    /// user-defined functions, advisory locks, sequence mutations, `set_config`, `set_limit`,
+    /// `pg_notify`, `kvist_*register_*`, `pg_sleep`, or other side-effecting calls so lock
+    /// holders and writers always stay at normal priority (`nice 0`).
+    pub fn stmt_is_demotable_read(stmt: &Statement) -> bool {
+        let Statement::Query(q) = stmt else {
+            return false;
+        };
+        query_is_demotable_read(q)
+    }
+
+    /// Whether `stmt` is verified safe for CPU-priority demotion (`nice +15`) or the bounded
+    /// `Low` offload tier after inspecting all referenced views and RLS policies. Any view or RLS
+    /// policy that contains `FOR UPDATE`, write CTEs, user-defined functions, advisory locks,
+    /// sequences, `set_config`, `pg_notify`, `pg_sleep`, or unknown/cyclic relations returns
+    /// `Ok(false)` (if in doubt, stay on `Normal`). Propagates `NeedsOffload` on cold catalog reads.
+    pub fn stmt_is_verified_demotable(&self, stmt: &Statement) -> SqlResult<bool> {
+        if !Self::stmt_is_demotable_read(stmt) || self.has_staged_ddl() || self.is_as_of_pinned() {
+            return Ok(false);
+        }
+        let Statement::Query(q) = stmt else {
+            return Ok(false);
+        };
+        let mut active_views = HashSet::new();
+        let mut clean_views = HashSet::new();
+        let mut active_rls = Vec::new();
+        let ok = self.query_is_verified_demotable(
+            q,
+            0,
+            &HashSet::new(),
+            &mut active_views,
+            &mut clean_views,
+            &mut active_rls,
+        )?;
+        if kvist_store::offload_triggered() {
+            return Err(SqlError::needs_offload());
+        }
+        Ok(ok)
+    }
+
+    /// Non-blocking wrapper around [`Self::stmt_is_verified_demotable`] for one-shot simple
+    /// queries: returns `false` (`OffloadPriority::Normal`) on any error or cold catalog read.
+    pub fn stmt_is_verified_demotable_nonblocking(&self, stmt: &Statement) -> bool {
+        let inline = kvist_store::enter_inline_guard_no_clock();
+        let res = self.stmt_is_verified_demotable(stmt);
+        let triggered = inline.offload_triggered();
+        drop(inline);
+        !triggered && matches!(res, Ok(true))
+    }
+
+    fn query_is_verified_demotable(
+        &self,
+        q: &Query,
+        depth: usize,
+        outer_ctes: &HashSet<String>,
+        active_views: &mut HashSet<(String, String)>,
+        clean_views: &mut HashSet<(String, String)>,
+        active_rls: &mut Vec<u32>,
+    ) -> SqlResult<bool> {
+        if depth > MAX_VIEW_DEPTH || !query_is_demotable_read(q) {
+            return Ok(false);
+        }
+        let mut ctes = outer_ctes.clone();
+        for cte in &q.with {
+            ctes.insert(cte.name.to_ascii_lowercase());
+            let CteBody::Query(cq) = &cte.body else {
+                return Ok(false);
+            };
+            if !self.query_is_verified_demotable(
+                cq,
+                depth,
+                &ctes,
+                active_views,
+                clean_views,
+                active_rls,
+            )? {
+                return Ok(false);
+            }
+        }
+        if !self.set_expr_is_verified_demotable(
+            &q.body,
+            depth,
+            &ctes,
+            active_views,
+            clean_views,
+            active_rls,
+        )? {
+            return Ok(false);
+        }
+        for o in &q.order_by {
+            if !self.expr_is_verified_demotable(
+                &o.expr,
+                depth,
+                &ctes,
+                active_views,
+                clean_views,
+                active_rls,
+            )? {
+                return Ok(false);
+            }
+        }
+        for e in [&q.limit, &q.offset].into_iter().flatten() {
+            if !self.expr_is_verified_demotable(
+                e,
+                depth,
+                &ctes,
+                active_views,
+                clean_views,
+                active_rls,
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn set_expr_is_verified_demotable(
+        &self,
+        body: &SetExpr,
+        depth: usize,
+        ctes: &HashSet<String>,
+        active_views: &mut HashSet<(String, String)>,
+        clean_views: &mut HashSet<(String, String)>,
+        active_rls: &mut Vec<u32>,
+    ) -> SqlResult<bool> {
+        match body {
+            SetExpr::Select(sel) => {
+                for item in &sel.projection {
+                    if let SelectItem::Expr { expr, .. } = item
+                        && !self.expr_is_verified_demotable(
+                            expr,
+                            depth,
+                            ctes,
+                            active_views,
+                            clean_views,
+                            active_rls,
+                        )?
+                    {
+                        return Ok(false);
+                    }
+                }
+                for tf in &sel.from {
+                    if !self.table_factor_is_verified_demotable(
+                        tf,
+                        depth,
+                        ctes,
+                        active_views,
+                        clean_views,
+                        active_rls,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                for j in &sel.joins {
+                    if !self.table_factor_is_verified_demotable(
+                        &j.right,
+                        depth,
+                        ctes,
+                        active_views,
+                        clean_views,
+                        active_rls,
+                    )? {
+                        return Ok(false);
+                    }
+                    if let Some(on) = &j.on
+                        && !self.expr_is_verified_demotable(
+                            on,
+                            depth,
+                            ctes,
+                            active_views,
+                            clean_views,
+                            active_rls,
+                        )?
+                    {
+                        return Ok(false);
+                    }
+                }
+                for e in sel
+                    .where_clause
+                    .iter()
+                    .chain(sel.distinct_on.iter())
+                    .chain(sel.having.iter())
+                {
+                    if !self.expr_is_verified_demotable(
+                        e,
+                        depth,
+                        ctes,
+                        active_views,
+                        clean_views,
+                        active_rls,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                let mut group_res: SqlResult<bool> = Ok(true);
+                sel.for_each_group_expr(&mut |e| {
+                    if matches!(group_res, Ok(true)) {
+                        group_res = self.expr_is_verified_demotable(
+                            e,
+                            depth,
+                            ctes,
+                            active_views,
+                            clean_views,
+                            active_rls,
+                        );
+                    }
+                });
+                group_res
+            }
+            SetExpr::Query(q) => self.query_is_verified_demotable(
+                q,
+                depth,
+                ctes,
+                active_views,
+                clean_views,
+                active_rls,
+            ),
+            SetExpr::Union { left, right, .. }
+            | SetExpr::Intersect { left, right, .. }
+            | SetExpr::Except { left, right, .. } => Ok(self.set_expr_is_verified_demotable(
+                left,
+                depth,
+                ctes,
+                active_views,
+                clean_views,
+                active_rls,
+            )? && self
+                .set_expr_is_verified_demotable(
+                    right,
+                    depth,
+                    ctes,
+                    active_views,
+                    clean_views,
+                    active_rls,
+                )?),
+            SetExpr::Values(rows) => {
+                for row in rows {
+                    for e in row {
+                        if !self.expr_is_verified_demotable(
+                            e,
+                            depth,
+                            ctes,
+                            active_views,
+                            clean_views,
+                            active_rls,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn table_factor_is_verified_demotable(
+        &self,
+        tf: &TableFactor,
+        depth: usize,
+        ctes: &HashSet<String>,
+        active_views: &mut HashSet<(String, String)>,
+        clean_views: &mut HashSet<(String, String)>,
+        active_rls: &mut Vec<u32>,
+    ) -> SqlResult<bool> {
+        match tf {
+            TableFactor::Table {
+                schema,
+                name,
+                as_of,
+                ..
+            } => {
+                if as_of.is_some() {
+                    return Ok(false);
+                }
+                // Check views even when a CTE has the same name (a CTE body can read a shadowed
+                // view); if a matching view exists, verify its full definition.
+                if let Some(view) = self.find_view(schema.as_deref(), name)? {
+                    let key = (
+                        view.schema.to_ascii_lowercase(),
+                        view.name.to_ascii_lowercase(),
+                    );
+                    if clean_views.contains(&key) {
+                        return Ok(true);
+                    }
+                    if depth >= MAX_VIEW_DEPTH || !active_views.insert(key.clone()) {
+                        return Ok(false);
+                    }
+                    let ok = self.query_is_verified_demotable(
+                        &view.query,
+                        depth + 1,
+                        &HashSet::new(),
+                        active_views,
+                        clean_views,
+                        active_rls,
+                    )?;
+                    active_views.remove(&key);
+                    if ok {
+                        clean_views.insert(key);
+                    }
+                    return Ok(ok);
+                }
+                if schema.is_none() && ctes.contains(&name.to_ascii_lowercase()) {
+                    return Ok(true);
+                }
+                if let Some(tbl) = self.resolve_table_cached(schema.as_deref(), name)? {
+                    if !tbl.row_security_enabled {
+                        return Ok(true);
+                    }
+                    if active_rls.contains(&tbl.id) {
+                        return Ok(false);
+                    }
+                    active_rls.push(tbl.id);
+                    let mut ok = true;
+                    for policy in &tbl.policies {
+                        for expr in [&policy.using_expr, &policy.with_check_expr]
+                            .into_iter()
+                            .flatten()
+                        {
+                            if !expr_is_demotable_read(expr)
+                                || !self.expr_is_verified_demotable(
+                                    expr,
+                                    depth + 1,
+                                    &HashSet::new(),
+                                    active_views,
+                                    clean_views,
+                                    active_rls,
+                                )?
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    active_rls.pop();
+                    return Ok(ok);
+                }
+                if catalog_tables::is_system_name(schema.as_deref(), name) {
+                    return Ok(true);
+                }
+                // Unknown relation (or sequence): if in doubt, stay on Normal.
+                Ok(false)
+            }
+            TableFactor::Subquery { query, .. } => self.query_is_verified_demotable(
+                query,
+                depth,
+                ctes,
+                active_views,
+                clean_views,
+                active_rls,
+            ),
+            TableFactor::GenerateSeries {
+                start, stop, step, ..
+            } => {
+                for e in [Some(start), Some(stop), step.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if !self.expr_is_verified_demotable(
+                        e,
+                        depth,
+                        ctes,
+                        active_views,
+                        clean_views,
+                        active_rls,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            TableFactor::Unnest { exprs, is_call, .. } => {
+                if *is_call {
+                    return Ok(false);
+                }
+                for e in exprs {
+                    if !self.expr_is_verified_demotable(
+                        e,
+                        depth,
+                        ctes,
+                        active_views,
+                        clean_views,
+                        active_rls,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn expr_is_verified_demotable(
+        &self,
+        expr: &Expr,
+        depth: usize,
+        ctes: &HashSet<String>,
+        active_views: &mut HashSet<(String, String)>,
+        clean_views: &mut HashSet<(String, String)>,
+        active_rls: &mut Vec<u32>,
+    ) -> SqlResult<bool> {
+        match expr {
+            Expr::Function {
+                name, function_id, ..
+            } if function_id.is_some() || !function_is_demotable_read(name) => return Ok(false),
+            Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => {
+                return self.query_is_verified_demotable(
+                    q,
+                    depth,
+                    ctes,
+                    active_views,
+                    clean_views,
+                    active_rls,
+                );
+            }
+            Expr::InSubquery { expr, subquery, .. } => {
+                return Ok(self.expr_is_verified_demotable(
+                    expr,
+                    depth,
+                    ctes,
+                    active_views,
+                    clean_views,
+                    active_rls,
+                )? && self.query_is_verified_demotable(
+                    subquery,
+                    depth,
+                    ctes,
+                    active_views,
+                    clean_views,
+                    active_rls,
+                )?);
+            }
+            Expr::Cast {
+                type_name: Some(name),
+                ..
+            } => {
+                // A cast to a domain with a CHECK constraint can run arbitrary functions or locks
+                // inside `check_domain_value`; refuse demotion when any domain in its chain has
+                // CHECK constraints.
+                if let Some(domain) = self.find_domain_in_search_path(name)? {
+                    for d in self.domain_chain(&domain)? {
+                        if !d.constraints.is_empty() {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut res: SqlResult<bool> = Ok(true);
+        select::for_each_child(expr, &mut |child| {
+            if matches!(res, Ok(true)) {
+                res = self.expr_is_verified_demotable(
+                    child,
+                    depth,
+                    ctes,
+                    active_views,
+                    clean_views,
+                    active_rls,
+                );
+            }
+        });
+        res
     }
 
     /// Defer autocommit WAL `fsync` into [`Self::take_pending_wal_sync`] instead of blocking.
@@ -1746,6 +2603,7 @@ impl Session {
     /// Make reads see `target`, or the newest commit again for `None`.
     fn pin_commit(&mut self, target: Option<CommitId>, is_local: bool) -> SqlResult<()> {
         self.ensure_tx_can_move("kvist.as_of_commit")?;
+        interrupt::before_side_effect("pin_commit")?;
         if !is_local {
             self.as_of_commit = target;
         }
@@ -1932,6 +2790,7 @@ impl Session {
             return self.with_view(load);
         }
         let key = table_cache_key(schema, name);
+        kvist_store::maybe_inject_inline_offload()?;
         if let Some(found) = self.cached_table(&key) {
             return Ok(Some(found));
         }
@@ -1944,11 +2803,13 @@ impl Session {
         let Some(schema) = load(&self.base_view()?)? else {
             return Ok(None);
         };
-        let mut cache = self.schema_cache.borrow_mut();
-        if cache.0 != ver {
-            *cache = (ver, HashMap::new());
+        if !kvist_store::offload_triggered() {
+            let mut cache = self.schema_cache.borrow_mut();
+            if cache.0 != ver {
+                *cache = (ver, HashMap::new());
+            }
+            cache.1.insert(key, Arc::clone(&schema));
         }
-        cache.1.insert(key, Arc::clone(&schema));
         Ok(Some(schema))
     }
 
@@ -2209,7 +3070,7 @@ impl Session {
             prefix: &self.db_prefix,
         };
         let stats = crate::stats::load_table_stats(&base, table_id)?.map(Arc::new);
-        if ver != NO_CATALOG_VERSION {
+        if ver != NO_CATALOG_VERSION && !kvist_store::offload_triggered() {
             let mut cache = self.stats_cache.borrow_mut();
             if cache.0 != ver {
                 cache.0 = ver;
@@ -2244,7 +3105,9 @@ impl Session {
             return Ok(Arc::clone(refs));
         }
         let refs = load()?;
-        *self.references_cache.borrow_mut() = Some((ver, Arc::clone(&refs)));
+        if !kvist_store::offload_triggered() {
+            *self.references_cache.borrow_mut() = Some((ver, Arc::clone(&refs)));
+        }
         Ok(refs)
     }
 
@@ -2320,6 +3183,23 @@ impl Session {
             self.interrupt.clone(),
         );
         let interrupt_gen = self.start_interrupt()?;
+        interrupt::reset_work_for_statement();
+        let inline_attempt = kvist_store::is_inline_attempt();
+        let saved_tx_inline = if inline_attempt {
+            self.tx.as_mut().map(|tx| {
+                tx.inline_added_read_keys.get_mut().clear();
+                (
+                    tx.used,
+                    tx.read_ranges.get_mut().len(),
+                    tx.full_table_scans.get_mut().len(),
+                )
+            })
+        } else {
+            None
+        };
+        let saved_last_read_set = inline_attempt
+            .then(|| self.last_read_set.borrow().clone())
+            .flatten();
         let staged = self.tx.as_ref().map_or(0, |tx| tx.staged.len());
         let saved_constraints = self.tx.as_ref().map(|tx| ConstraintSnapshot {
             all: tx.constraints_all,
@@ -2350,6 +3230,12 @@ impl Session {
             self.index_use.take();
             self.names_exist.take();
             self.view_depth.set(0);
+            self.joins_are_known.set(false);
+            self.keep_table_order.set(false);
+            self.makes_set.set(false);
+            self.scan_mode.take();
+            self.inserting.set(None);
+            self.enums_of_views.take();
             self.rls_active_tables.borrow_mut().clear();
             *self.statement.get_mut() = StatementState::default();
             let mem_guard = if tracking_active {
@@ -2371,6 +3257,9 @@ impl Session {
                 self.return_query_memory_budget(returned);
             }
             self.keep_pending_locks(res.is_ok());
+            if res.as_ref().is_err_and(SqlError::is_needs_offload) {
+                break res;
+            }
             if let Err(SqlError::ColumnNotRead { table_id, column }) = res
                 && !self.read_all_columns.replace(true)
             {
@@ -2386,11 +3275,65 @@ impl Session {
             }
             std::thread::yield_now();
         };
-        self.interrupt.finish();
+        let res = if inline_attempt
+            && kvist_store::offload_triggered()
+            && !res.as_ref().is_err_and(SqlError::is_needs_offload)
+        {
+            debug_assert!(
+                false,
+                "NeedsOffload was raised during inline attempt but swallowed (result: {:?})",
+                res.as_ref().err()
+            );
+            tracing::warn!("NeedsOffload was swallowed inside run_statement; forcing offload");
+            Err(SqlError::needs_offload())
+        } else if inline_attempt
+            && res.as_ref().is_err_and(|e| e.sqlstate() == "25P04")
+            && self.has_unsaved_sequences()
+        {
+            // Rolling back on transaction_timeout persists unsaved sequences to WAL; bail before
+            // taking `self.tx` so the offloaded retry runs the rollback off-worker cleanly.
+            kvist_store::mark_offload_triggered();
+            Err(SqlError::needs_offload())
+        } else {
+            res
+        };
         self.settings_may_change.set(true);
         self.subqueries.get_mut().clear();
         self.rls_query_ids.get_mut().clear();
         self.function_budget.take();
+        if res.as_ref().is_err_and(SqlError::is_needs_offload) {
+            // Preserve `running`, `cancelled`, and `deadline` across the inline-to-offload
+            // handoff so `statement_timeout` counts from the first start and cancels cannot race.
+            self.interrupt.mark_handoff();
+            // Unwind inline attempt cleanly: drop any partial overlay/deps, notices, or SSI/ReadSet
+            // entries recorded during the attempt without aborting an open transaction.
+            self.undo_statement(staged, saved_constraints.as_ref());
+            self.forget_notices(notices);
+            self.pending_settings.get_mut().clear();
+            self.pending_notifications.get_mut().clear();
+            self.rls_active_tables.get_mut().clear();
+            self.first_rows_read.set(0);
+            *self.statement.get_mut() = StatementState::default();
+            self.statement_locks.clear();
+            self.earlier_locks.get_mut().clear();
+            if let (Some(tx), Some((prev_used, ranges_len, scans_len))) =
+                (&mut self.tx, saved_tx_inline)
+            {
+                tx.used = prev_used;
+                let rk = tx.read_keys.get_mut();
+                for k in tx.inline_added_read_keys.get_mut().drain(..) {
+                    rk.remove(&k);
+                }
+                tx.read_ranges.get_mut().truncate(ranges_len);
+                tx.full_table_scans.get_mut().truncate(scans_len);
+            }
+            *self.last_read_set.get_mut() = saved_last_read_set;
+            return res;
+        }
+        self.interrupt.finish();
+        if let Some(tx) = &mut self.tx {
+            tx.inline_added_read_keys.get_mut().clear();
+        }
         let done = std::mem::take(self.statement.get_mut());
         if let Some(sp) = self.tx.as_mut().and_then(|tx| tx.savepoints.last_mut()) {
             // Also after an error: an aborted transaction keeps what the statement wrote so far.
@@ -2517,6 +3460,12 @@ impl Session {
         if let Some(deadline) = self.transaction_deadline()
             && Instant::now() >= deadline
         {
+            // Bail BEFORE `rollback_for_transaction_timeout()` calls `self.tx.take()` if unsaved
+            // sequences must be persisted to WAL, so the retry stays inside the transaction and
+            // reports `25P04` cleanly on the offload pool without executing the statement.
+            if self.has_unsaved_sequences() {
+                interrupt::before_side_effect("rollback_timeout_sequences")?;
+            }
             self.rollback_for_transaction_timeout();
             return Err(transaction_timeout_error());
         }
@@ -2882,6 +3831,7 @@ impl Session {
     }
 
     fn add_channel_action(&mut self, action: ChannelAction) -> SqlResult<()> {
+        interrupt::before_side_effect("channel_action")?;
         if let ChannelAction::Notify { payload, .. } = &action
             && payload.len() >= 8000
         {
@@ -2941,6 +3891,9 @@ impl Session {
                 Ok(QueryResult::empty(tag))
             }
             Statement::Rollback { to_savepoint: None } => {
+                if self.has_unsaved_sequences() {
+                    interrupt::before_side_effect("rollback_sequences")?;
+                }
                 if let Some(tx) = self.tx.take() {
                     self.restore_tx_settings(tx, true);
                 }
@@ -2964,6 +3917,9 @@ impl Session {
                         .iter()
                         .rposition(|sp| sp.name.eq_ignore_ascii_case(sp_name))
                     {
+                        if tx.as_of_commit != tx.savepoints[pos].as_of_commit {
+                            interrupt::before_side_effect("rollback_savepoint_as_of")?;
+                        }
                         // Newest first, so that the oldest value of a key wins.
                         for sp in tx.savepoints[pos..].iter_mut().rev() {
                             std::mem::take(&mut sp.undo).undo(&mut tx.overlay);
@@ -3206,6 +4162,7 @@ impl Session {
         message: &str,
         f: impl FnOnce(&mut Self) -> SqlResult<T>,
     ) -> SqlResult<T> {
+        interrupt::before_side_effect("run_in_own_tx")?;
         let snapshot = self.statement_snapshot()?;
         let one_snapshot = self.default_isolation_level() != IsolationLevel::ReadCommitted;
         let (level, read_only) = (IsolationLevel::ReadCommitted, self.is_read_only_tx());
@@ -3446,11 +4403,18 @@ impl Session {
                 Ok(QueryResult::empty("NOTIFY"))
             }
             Statement::Explain { analyze, inner } => self.exec_explain(*analyze, inner, params),
-            Statement::Vacuum => self.exec_vacuum(false, false, &[]),
+            Statement::Vacuum => {
+                kvist_store::check_blocking_allowed("vacuum")?;
+                self.exec_vacuum(false, false, &[])
+            }
             Statement::VacuumAnalyze { verbose, targets } => {
+                kvist_store::check_blocking_allowed("vacuum")?;
                 self.exec_vacuum(true, *verbose, targets)
             }
-            Statement::Analyze { verbose, targets } => self.exec_analyze(*verbose, targets),
+            Statement::Analyze { verbose, targets } => {
+                kvist_store::check_blocking_allowed("analyze")?;
+                self.exec_analyze(*verbose, targets)
+            }
             // Prepared statements belong to the connection.
             Statement::Deallocate(None) => Ok(QueryResult::empty("DEALLOCATE ALL")),
             Statement::Deallocate(Some(_)) => Ok(QueryResult::empty("DEALLOCATE")),
@@ -3861,16 +4825,38 @@ impl Session {
     /// `batch` holds keys inside the session's database.
     fn commit_or_stage(&mut self, batch: WriteBatch, effects: Effects) -> SqlResult<()> {
         let prefix = self.db_prefix.clone();
-        self.write(scope_write_batch(batch, &prefix), effects, &prefix)
+        self.write_inner(scope_write_batch(batch, &prefix), effects, &prefix, false)
+    }
+
+    /// Stage a fast-path single-row write inside an open explicit transaction (`tx.overlay` only;
+    /// no WAL or disk write). Skips the generic `before_side_effect("write")` barrier because
+    /// [`Self::stage`] checks every fallible read/lock before mutating `tx.overlay` and
+    /// `run_statement` unwinds any partial `schema_deps` on `NeedsOffload`.
+    pub(super) fn stage_fast_in_tx(
+        &mut self,
+        batch: WriteBatch,
+        effects: Effects,
+    ) -> SqlResult<()> {
+        debug_assert!(self.tx.is_some());
+        let prefix = self.db_prefix.clone();
+        self.write_inner(scope_write_batch(batch, &prefix), effects, &prefix, true)
     }
 
     /// `batch` holds complete keys, and `effects` keys inside the database with `db_prefix`.
-    fn write(
+    fn write(&mut self, batch: WriteBatch, effects: Effects, db_prefix: &[u8]) -> SqlResult<()> {
+        self.write_inner(batch, effects, db_prefix, false)
+    }
+
+    fn write_inner(
         &mut self,
         mut batch: WriteBatch,
         effects: Effects,
         db_prefix: &[u8],
+        skip_in_tx_barrier: bool,
     ) -> SqlResult<()> {
+        if !(skip_in_tx_barrier && self.tx.is_some()) {
+            interrupt::before_side_effect("write")?;
+        }
         if batch.is_empty() && effects.locked.is_empty() {
             return Ok(());
         }
@@ -6834,10 +7820,9 @@ impl Session {
         let mut read = || -> SqlResult<(QueryResult, bool)> {
             inner.limit =
                 max_rows.map(|n| Expr::Literal(Value::Int64(i64::try_from(n).unwrap_or(i64::MAX))));
-            self.needs_ctid.set(needs_ctid);
-            let res = self.exec_query_body(&inner, params, ctes, None);
-            self.needs_ctid.set(outer_needs_ctid);
-            let res = res?;
+            let _ctid = CellGuard::set(&self.needs_ctid, needs_ctid);
+            let res = self.exec_query_body(&inner, params, ctes, None)?;
+            drop(_ctid);
             let may_have_more = in_steps && max_rows.is_some_and(|n| res.rows.len() >= n);
             // With so many locked, reading all at once is faster than another step.
             max_rows = (max_rows.map(|n| n.saturating_mul(4).max(16))).filter(|n| *n <= 4096);
@@ -7272,6 +8257,9 @@ impl Session {
             SetExpr::Select(sel) => {
                 let context = (order_by, limit_hint, offer);
                 let sel = &*self.open_groups(sel, ctes);
+                if kvist_store::offload_triggered() {
+                    return Err(SqlError::needs_offload());
+                }
                 if let Some(done) = self.exec_inner_joins(body, sel, params, ctes, context) {
                     return done;
                 }
@@ -9962,8 +10950,8 @@ impl Session {
                     if depth >= MAX_VIEW_DEPTH || self.check_stack().is_err() {
                         return Err(describe::view_too_deep(name));
                     }
-                    self.view_depth.set(depth + 1);
-                    let outer_needs_ctid = self.needs_ctid.get();
+                    let _view_depth = CellGuard::set(&self.view_depth, depth + 1);
+                    let _outer_needs_ctid = CellGuard::set(&self.needs_ctid, self.needs_ctid.get());
                     let outer_ctid_use = self.set_ctid_use(query_uses_ctid(&vs.query));
                     // The view cannot see the `WITH` queries around it.
                     let derived = Derived {
@@ -9974,8 +10962,8 @@ impl Session {
                     let condition = where_clause.filter(|_| as_of.is_none());
                     let res = self.exec_derived(derived, condition, params, &CteMap::new());
                     self.set_ctid_use(outer_ctid_use);
-                    self.needs_ctid.set(outer_needs_ctid);
-                    self.view_depth.set(depth);
+                    drop(_outer_needs_ctid);
+                    drop(_view_depth);
                     // Reading the view again gives its subqueries new ids.
                     (self.subqueries.borrow_mut()).retain(|id, _| *id < before_view);
                     let qr = res?;
@@ -10801,7 +11789,7 @@ impl Session {
         width: usize,
         used: &[bool],
         ctes: &CteMap,
-    ) -> EarlyFilter<'a> {
+    ) -> SqlResult<EarlyFilter<'a>> {
         let start = names.len() - width;
         let conditions = early.on_last(names, width, used);
         let (names, types) = (&names[start..], &types[start..]);
@@ -10809,11 +11797,15 @@ impl Session {
         for c in conditions {
             // An invalid condition is reported when `WHERE` runs. The types of outer columns are
             // only known before their values are filled in.
-            if let Ok(c) = self.resolve_condition(c, "WHERE", names, types, ctes) {
-                filter.add(early, &c, names);
+            match self.resolve_condition(c, "WHERE", names, types, ctes) {
+                Ok(c) => {
+                    filter.add(early, &c, names);
+                }
+                Err(e) if e.is_needs_offload() => return Err(e),
+                Err(_) => {}
             }
         }
-        filter
+        Ok(filter)
     }
 
     /// How many of the first joins are commas (or `CROSS JOIN`s) that [`Self::join_commas`] can do.
@@ -10847,7 +11839,7 @@ impl Session {
             let width = table_names.len();
             names.append(table_names);
             types.append(table_types);
-            let filter = self.early_filter(early, (&names, &types), width, used, ctes);
+            let filter = self.early_filter(early, (&names, &types), width, used, ctes)?;
             filter.keep_own(rows, &self.interrupt)?;
             filters.push(filter);
         }
@@ -11688,6 +12680,7 @@ impl Session {
                         Ok(Value::Bool(self.store.is_in_recovery()))
                     }
                     "set_config" => {
+                        interrupt::before_side_effect("set_config")?;
                         count_volatile_call();
                         let Some(key_v) = vals.first().filter(|v| !v.is_null()) else {
                             return Ok(Value::Null);
@@ -11761,6 +12754,7 @@ impl Session {
                     "pg_basetype" => self.eval_pg_basetype(&vals),
                     "pg_relation_is_updatable" => self.eval_pg_relation_is_updatable(&vals),
                     "set_limit" => {
+                        interrupt::before_side_effect("set_limit")?;
                         let [limit] = &vals[..] else {
                             return Err(crate::extensions::undefined_function(&lname, &vals));
                         };
@@ -11773,6 +12767,7 @@ impl Session {
                         Ok(trgm::show_limit())
                     }
                     "pg_advisory_unlock_all" => {
+                        interrupt::before_side_effect("pg_advisory_unlock_all")?;
                         self.changed_session_locks.set(true);
                         self.session_advisory_locks.set(0);
                         count_volatile_call();
@@ -11784,6 +12779,7 @@ impl Session {
                     | "pg_advisory_xact_lock"
                     | "pg_try_advisory_lock"
                     | "pg_try_advisory_xact_lock" => {
+                        interrupt::before_side_effect("pg_advisory_lock")?;
                         count_volatile_call();
                         let Some(key) = self.advisory_key(&vals)? else {
                             return Ok(Value::Null);
@@ -12086,6 +13082,7 @@ impl Session {
     }
 
     fn eval_pg_notify(&self, vals: &[Value]) -> SqlResult<Value> {
+        interrupt::before_side_effect("pg_notify")?;
         let [channel_val, payload_val] = vals else {
             return Err(crate::extensions::undefined_function("pg_notify", vals));
         };
@@ -12401,6 +13398,7 @@ impl Session {
     /// `pg_sleep(seconds)`. It returns `void`, which looks like an empty text.
     #[inline(never)]
     fn sleep(&self, args: &[Value]) -> SqlResult<Value> {
+        kvist_store::check_blocking_allowed("pg_sleep")?;
         let [seconds] = args else {
             return Err(crate::extensions::undefined_function("pg_sleep", args));
         };
@@ -12465,6 +13463,7 @@ impl Session {
                 Ok(Value::Int64(cid.0 as i64))
             }
             "kvist_register_read_set" => {
+                interrupt::before_side_effect("kvist_register_read_set")?;
                 let Some(a0) = args.first() else {
                     return Err(SqlError::invalid_value(
                         "kvist_register_read_set(sub_id) requires 1 argument",
@@ -12509,6 +13508,9 @@ impl Session {
                             };
                             rs.intersects(&synthetic)
                         }
+                        Err(StoreError::NeedsOffload) => {
+                            return Err(StoreError::NeedsOffload.into());
+                        }
                         Err(_) => true,
                     }
                 } else {
@@ -12519,6 +13521,7 @@ impl Session {
                 Ok(Value::Text(json))
             }
             "kvist_unregister_read_set" => {
+                interrupt::before_side_effect("kvist_unregister_read_set")?;
                 let Some(a0) = args.first() else {
                     return Err(SqlError::invalid_value(
                         "kvist_unregister_read_set(sub_id) requires 1 argument",
@@ -12530,6 +13533,7 @@ impl Session {
                 ))
             }
             "kvist_unregister_read_sets_by_prefix" => {
+                interrupt::before_side_effect("kvist_unregister_read_sets_by_prefix")?;
                 let Some(a0) = args.first() else {
                     return Err(SqlError::invalid_value(
                         "kvist_unregister_read_sets_by_prefix(prefix) requires 1 argument",
@@ -12790,6 +13794,7 @@ impl Session {
                                 }
                                 keyed.push((ks, ri));
                             }
+                            kvist_store::check_inline_time()?;
                             keyed.sort_by(|(ka, _), (kb, _)| {
                                 for (i, ob) in order_by.iter().enumerate() {
                                     let cmp = compare_order_values(
@@ -13351,6 +14356,7 @@ impl Session {
                                     }
                                     keyed.push((ks, ri));
                                 }
+                                kvist_store::check_inline_time()?;
                                 keyed.sort_by(|(ka, _), (kb, _)| {
                                     for (i, ob) in order_by.iter().enumerate() {
                                         let cmp = compare_order_values(
@@ -14511,6 +15517,7 @@ impl NearestRows<'_> {
                         // Let the full scan raise errors, as it may not get to this row.
                         Some(row) => match self.passes(&names, row) {
                             Ok(passes) => passes,
+                            Err(e) if e.is_needs_offload() => return Err(e),
                             Err(_) => return Ok(None),
                         },
                         None => false,

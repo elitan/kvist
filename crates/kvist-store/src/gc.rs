@@ -242,6 +242,7 @@ impl PageRefs {
             }
             Ok(())
         };
+        crate::worker_guard::check_blocking_allowed("gc")?;
         std::thread::scope(|scope| {
             let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
             let mut res = work();

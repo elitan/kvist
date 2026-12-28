@@ -83,6 +83,8 @@ struct Shared {
     last_protected_write_ms: AtomicU64,
     /// Duration (ms) after a `Protected` data write during which `Standard` throttling is active.
     protected_active_window_ms: u64,
+    /// Lock-free mirror of [`State::limit`] for [`Writeback::would_throttle`].
+    limit_hint: AtomicUsize,
     state: Mutex<State>,
     work: Condvar,
     done_protected: Condvar,
@@ -217,6 +219,7 @@ impl Shared {
             if st.checkpoint {
                 // Writers get half of the room, so they slow down, but don't have to stop.
                 st.limit = st.limit.saturating_sub(part / 2).max(self.low);
+                self.limit_hint.store(st.limit, Ordering::Relaxed);
             }
             // Let waiting writers go on as soon as there is room.
             self.notify_waiters(&mut st);
@@ -326,6 +329,7 @@ impl Writeback {
                 epoch: Instant::now(),
                 last_protected_write_ms: AtomicU64::new(0),
                 protected_active_window_ms,
+                limit_hint: AtomicUsize::new(most),
                 state: Mutex::new(State {
                     limit: most,
                     ..State::default()
@@ -354,6 +358,42 @@ impl Writeback {
         if shared.last_protected_write_ms.load(Ordering::Relaxed) != now {
             shared.last_protected_write_ms.store(now, Ordering::Relaxed);
         }
+    }
+
+    /// Lock-free hint of whether [`Self::throttle`] for `tier` may block right now.
+    ///
+    /// Reads only atomics (zero mutex acquisition):
+    /// - `Protected`: `dirty_count() >= limit_hint`.
+    /// - `Standard`: `dirty_count() >= limit_hint`, or `dirty_count() >= standard_limit(limit_hint)`
+    ///   while a `Protected` write occurred within the active window.
+    #[inline]
+    pub fn would_throttle(&self, tier: WriteTier) -> bool {
+        let shared = &self.shared;
+        let dirty = shared.cache.dirty_count();
+        let limit = shared.limit_hint.load(Ordering::Relaxed);
+        if dirty >= limit {
+            return true;
+        }
+        matches!(tier, WriteTier::Standard)
+            && dirty >= shared.standard_limit(limit)
+            && shared.protected_active_remaining().is_some()
+    }
+
+    /// Lock-free dirty-page check against the lower (`Standard`) watermark and `Protected` window.
+    /// Returns `Some(true)` if every tier would throttle (`dirty >= limit`), `Some(false)` if no
+    /// tier would throttle, or `None` if only `WriteTier::Standard` branches would throttle.
+    #[inline]
+    pub fn throttle_state(&self) -> Option<bool> {
+        let shared = &self.shared;
+        let dirty = shared.cache.dirty_count();
+        let limit = shared.limit_hint.load(Ordering::Relaxed);
+        if dirty >= limit {
+            return Some(true);
+        }
+        if dirty >= shared.standard_limit(limit) && shared.protected_active_remaining().is_some() {
+            return None;
+        }
+        Some(false)
     }
 
     /// Call this after changing pages, without holding locks. Waits if the disk can't keep up.
@@ -392,6 +432,7 @@ impl Writeback {
                 if shared.cache.dirty_count() < st.limit {
                     return;
                 }
+                crate::worker_guard::assert_blocking_allowed("writeback_throttle");
                 st.protected_waiters += 1;
                 while st.error.is_none()
                     && !st.shutdown
@@ -422,6 +463,7 @@ impl Writeback {
                 if dirty < eff_limit {
                     return;
                 }
+                crate::worker_guard::assert_blocking_allowed("writeback_throttle");
                 let start_flushed = st.flushed_pages;
                 if st.standard_waiters == 0 {
                     st.last_starvation_wake_flushed = st.flushed_pages;
@@ -522,6 +564,7 @@ impl Writeback {
         let mut st = self.shared.state.lock();
         st.checkpoint = true;
         st.limit = (self.shared.cache.dirty_count()).clamp(self.shared.low, self.shared.most);
+        self.shared.limit_hint.store(st.limit, Ordering::Relaxed);
         SlowDown(&self.shared)
     }
 
@@ -547,6 +590,7 @@ impl Drop for SlowDown<'_> {
         let mut st = self.0.state.lock();
         st.checkpoint = false;
         st.limit = self.0.most;
+        self.0.limit_hint.store(st.limit, Ordering::Relaxed);
         self.0.notify_waiters(&mut st);
     }
 }
@@ -1155,5 +1199,37 @@ mod tests {
                 "all 3 staggered Standard waiters must wake via starvation credits, got {woken:?}"
             );
         });
+    }
+
+    #[test]
+    fn would_throttle_reflects_both_tiers_and_checkpoint_slow_down() {
+        let io = Arc::new(SimIo::new());
+        let cache = Arc::new(PageCache::new(CacheBudget::new(64)));
+        let writeback =
+            Writeback::with_tier_config(cache.clone(), io, 20, 10, 50, Duration::from_secs(2));
+
+        // Below Standard watermark (10): neither tier throttles.
+        for id in 0..8u64 {
+            cache.put_dirty(id, Page::new(PageKind::Overflow, 1));
+        }
+        assert!(!writeback.would_throttle(WriteTier::Standard));
+        assert!(!writeback.would_throttle(WriteTier::Protected));
+
+        // Between Standard watermark (10) and Protected limit (20): Standard throttles only once
+        // Protected write activity is recent; Protected stays unthrottled.
+        for id in 8..12u64 {
+            cache.put_dirty(id, Page::new(PageKind::Overflow, 1));
+        }
+        assert!(!writeback.would_throttle(WriteTier::Standard));
+        writeback.note_protected_write();
+        assert!(writeback.would_throttle(WriteTier::Standard));
+        assert!(!writeback.would_throttle(WriteTier::Protected));
+
+        // At Protected limit (20): both tiers throttle.
+        for id in 12..20u64 {
+            cache.put_dirty(id, Page::new(PageKind::Overflow, 1));
+        }
+        assert!(writeback.would_throttle(WriteTier::Standard));
+        assert!(writeback.would_throttle(WriteTier::Protected));
     }
 }
