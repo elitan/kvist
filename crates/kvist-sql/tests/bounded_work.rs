@@ -1645,3 +1645,77 @@ fn over_empty_aggregate_edge_cases() {
     assert_eq!(res.rows[0][2], Value::Int64(2));
     assert_eq!(res.rows[0][3], Value::Text("åäö|🔥|beta".into()));
 }
+
+/// Paginated queries with `OVER ()` aggregates read only the page and stream the aggregate without
+/// materializing all rows, while live queries still track full-table reads.
+#[test]
+fn window_limit_split_uses_bounded_memory_and_tracks_live_reads() {
+    let mut s = sess(&store());
+    const ROWS: usize = 40_000;
+    run(
+        &mut s,
+        &format!(
+            "CREATE TABLE u (id INT PRIMARY KEY, name TEXT);
+             INSERT INTO u SELECT i, 'user-' || i FROM generate_series(1, 500) i;
+             CREATE TABLE t (
+                 id INT PRIMARY KEY,
+                 user_id INT,
+                 status TEXT,
+                 created_at INT,
+                 v INT,
+                 body TEXT
+             );
+             INSERT INTO t SELECT i, (i % 500) + 1,
+                 CASE WHEN i % 5 = 0 THEN 'open' ELSE 'closed' END,
+                 ((i::BIGINT * 7919) % 1000003)::INT,
+                 i % 100,
+                 repeat('x', 200)
+             FROM generate_series(1, {ROWS}) i;
+             CREATE INDEX idx_status_created ON t (status, created_at);"
+        ),
+    );
+
+    // All three indexed split forms must stay well under 2 MB (full scan of 40k wide rows is ~20 MB).
+    for (sql, want_first) in [
+        (
+            "SELECT id, count(*) OVER () FROM t ORDER BY id LIMIT 5",
+            "1|40000",
+        ),
+        (
+            "SELECT *, count(*) OVER () AS total FROM t ORDER BY id LIMIT 5",
+            &format!("1|2|closed|7919|1|{}|40000", "x".repeat(200)),
+        ),
+        (
+            "SELECT t.id, u.name, count(*) OVER () AS total FROM t LEFT JOIN u ON u.id = t.user_id ORDER BY t.id LIMIT 5",
+            "1|user-2|40000",
+        ),
+        (
+            "SELECT id, status, count(*) OVER () FROM t WHERE status = 'open' ORDER BY created_at DESC LIMIT 5 OFFSET 20",
+            "",
+        ),
+    ] {
+        let out = small(&mut s, sql, 2 * MB);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 5, "{sql}");
+        if !want_first.is_empty() {
+            assert_eq!(lines[0], want_first, "{sql}");
+        } else {
+            assert!(lines[0].ends_with("|8000"), "{sql}: {}", lines[0]);
+        }
+    }
+
+    // Live queries (track_reads = on) stay off the split path and still note the full table scan.
+    let (_, _, full_scans) = reads(
+        &mut s,
+        "SELECT id, count(*) OVER () FROM t ORDER BY id LIMIT 5",
+    );
+    assert_eq!(full_scans, 1);
+
+    // Volatile function in select list or WHERE stays off split path.
+    run(&mut s, "CREATE SEQUENCE seq_wl");
+    let _ = rows(
+        &mut s,
+        "SELECT id, nextval('seq_wl'), count(*) OVER () FROM t WHERE id <= 100 ORDER BY id LIMIT 5",
+    );
+    assert_eq!(rows(&mut s, "SELECT last_value FROM seq_wl"), "100");
+}

@@ -99,7 +99,7 @@ impl InputRows {
 }
 
 /// Does `spec` put all rows into one partition and give each row the whole partition?
-fn is_whole_partition(spec: &WindowSpec) -> bool {
+pub(super) fn is_whole_partition(spec: &WindowSpec) -> bool {
     spec.partition_by.is_empty()
         && spec.order_by.is_empty()
         && match &spec.frame {

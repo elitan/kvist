@@ -36,12 +36,14 @@ mod tests {
     #[rustfmt::skip]
     const OWN: &[&str] = &[
         "ASKED",
+        "BETWEEN_WINDOW_READS",
         "BUDGET",
         "CACHE",
         "COPIED_VALUES",
         "DECODED_TABLES",
         "DECODED_VIEWS",
         "DECODE_ALL",
+        "DISABLE_WINDOW_LIMIT",
         "EARLY_PLANS",
         "FOLDED",
         "FOUND",
@@ -63,6 +65,7 @@ mod tests {
         "VALUES_MADE",
         "VIEW_LOADS",
         "VOLATILE_CALLS",
+        "WINDOW_LIMIT_HITS",
         "WORK",
         "ZONED",
     ];
