@@ -76,7 +76,7 @@ fn compared(rng: &mut Rng) -> String {
         "x" if rng.below(4) > 0 => "lower(x)",
         c => c,
     };
-    match rng.below(12) {
+    match rng.below(15) {
         0 => format!("{name} IN ({one}, {})", value(rng, column)),
         1 => format!("{name} BETWEEN {one} AND {}", value(rng, column)),
         2 => format!("{name} > {one}"),
@@ -84,6 +84,9 @@ fn compared(rng: &mut Rng) -> String {
         4 => format!("({name} = {one} AND v = {})", rng.below(3)),
         5 => format!("(a = {} AND b = {})", rng.below(250), rng.below(60)),
         6 => format!("{one} = {name}"),
+        7 => format!("({name} IS NULL AND v = {})", rng.below(3)),
+        8 => format!("(a IS NULL AND b = {})", rng.below(60)),
+        9 => format!("(a = {} AND b IS NOT NULL)", rng.below(250)),
         _ => format!("{name} = {one}"),
     }
 }

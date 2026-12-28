@@ -349,7 +349,12 @@ impl Found<'_> {
                 let Some(prefix) = equal_prefix(schema, index.as_ref(), eq, env)? else {
                     return Ok(true);
                 };
-                let mut odd = match first_tag(&start, &end, prefix.len()) {
+                let mut odd = match first_tag(
+                    schema,
+                    (index.as_ref(), eq.len()),
+                    (&start, &end),
+                    prefix.len(),
+                ) {
                     Some((before, tag)) => odd_entries(self.view, before, tag)?,
                     None => Vec::new(),
                 };
@@ -599,6 +604,7 @@ mod tests {
         for (condition, want) in [
             ("(a = 6 AND n > 400) OR k = 3", 11),
             ("(a = 7 AND n > 400) OR k = 4", 11),
+            ("(a = 6 AND n IS NOT NULL) OR k = 3", 51),
             ("(a = 6 AND n BETWEEN 1.5 AND 11.5) OR k = 8", 3),
             ("(n = 1.5 AND a > 3) OR k = 3", 2),
             ("(n = 1.75 AND a > 3) OR k = 4", 2),
