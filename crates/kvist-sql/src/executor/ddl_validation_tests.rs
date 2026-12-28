@@ -1040,15 +1040,17 @@ fn fold_rows_until_single_core_early_stop_with_pending_writes() {
 
     // Pending writes: insert before first (5), update (20 -> 200), delete (30), insert between (35),
     // and two inserts after the last base row (50, 60).
-    let mut overlay = OverlayMap::new();
+    let mut overlay = Overlay::new();
     let rk = |id: i64| encode_row_key(tbl.id, &[Value::Int64(id)]);
     let rv = |id: i64, v: i64| encode_row(&[Value::Int64(id), Value::Int64(v)]);
-    overlay.insert(rk(5), Some(rv(5, 5)));
-    overlay.insert(rk(20), Some(rv(20, 200)));
-    overlay.insert(rk(30), None);
-    overlay.insert(rk(35), Some(rv(35, 35)));
-    overlay.insert(rk(50), Some(rv(50, 50)));
-    overlay.insert(rk(60), Some(rv(60, 60)));
+    let mut wb = WriteBatch::new("main");
+    wb.put(rk(5), rv(5, 5));
+    wb.put(rk(20), rv(20, 200));
+    wb.delete(rk(30));
+    wb.put(rk(35), rv(35, 35));
+    wb.put(rk(50), rv(50, 50));
+    wb.put(rk(60), rv(60, 60));
+    overlay.apply_batch_ref(&wb);
 
     let all_expected = vec![
         (5, 5),
@@ -1061,24 +1063,24 @@ fn fold_rows_until_single_core_early_stop_with_pending_writes() {
     ];
     let decoder = RowDecoder::new(&tbl);
     let scan_until = |stop_at: Option<i64>| -> Vec<(i64, i64)> {
-        let parts = fold_rows_until(
-            &snap,
-            &overlay,
-            (Some(&start), end.as_deref()),
-            None,
-            1,
-            true,
-            Vec::new,
-            |acc, _, raw| {
-                let row = decoder.decode(raw)?;
-                let (Value::Int64(id), Value::Int64(v)) = (&row[0], &row[1]) else {
-                    unreachable!();
-                };
-                acc.push((*id, *v));
-                Ok(stop_at != Some(*id))
-            },
-        )
-        .unwrap();
+        let parts = overlay
+            .fold_rows_until(
+                &snap,
+                (Some(&start), end.as_deref()),
+                None,
+                1,
+                true,
+                Vec::new,
+                |acc, _, raw| {
+                    let row = decoder.decode(raw)?;
+                    let (Value::Int64(id), Value::Int64(v)) = (&row[0], &row[1]) else {
+                        unreachable!();
+                    };
+                    acc.push((*id, *v));
+                    Ok(stop_at != Some(*id))
+                },
+            )
+            .unwrap();
         assert_eq!(parts.len(), 1);
         parts.into_iter().next().unwrap()
     };

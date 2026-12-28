@@ -1773,9 +1773,16 @@ fn unwrap_single_child(alloc: &mut PageAlloc<'_>, mut pid: PageId) -> Result<Pag
     Ok(pid)
 }
 
-/// Release any tree pages in `pid`'s subtree that were allocated inside the current transaction.
+/// Release any tree pages in `root`'s subtree that were allocated inside the current transaction.
 /// Older committed pages are never touched so other branches and snapshots keep reading them.
-fn release_owned_subtree(alloc: &mut PageAlloc<'_>, root: PageId) -> Result<()> {
+/// Pass `release_overflow = true` only when the subtree's entries are discarded (e.g.
+/// `btree_delete_range`); pass `false` when surviving entries were copied into a new leaf so their
+/// intra-transaction overflow chains remain live.
+fn release_owned_subtree(
+    alloc: &mut PageAlloc<'_>,
+    root: PageId,
+    release_overflow: bool,
+) -> Result<()> {
     if root == 0 || !alloc.owned_in_tx.contains(&root) {
         return Ok(());
     }
@@ -1784,15 +1791,25 @@ fn release_owned_subtree(alloc: &mut PageAlloc<'_>, root: PageId) -> Result<()> 
         if !alloc.owned_in_tx.contains(&pid) {
             continue;
         }
-        {
+        let owned_leaf = {
             let page = alloc.read_page(pid)?;
-            if page.kind() == PageKind::Internal {
-                for i in 0..=page.entry_count() {
-                    let child = page.internal_child_at(i);
-                    if alloc.owned_in_tx.contains(&child) {
-                        stack.push(child);
+            match page.kind() {
+                PageKind::Internal => {
+                    for i in 0..=page.entry_count() {
+                        let child = page.internal_child_at(i);
+                        if alloc.owned_in_tx.contains(&child) {
+                            stack.push(child);
+                        }
                     }
+                    None
                 }
+                PageKind::Leaf if release_overflow && alloc.wrote_overflow => Some(page.clone()),
+                _ => None,
+            }
+        };
+        if let Some(leaf) = owned_leaf {
+            for i in 0..leaf.entry_count() {
+                alloc.release_overflow(&leaf, i)?;
             }
         }
         alloc.release(pid);
@@ -2394,6 +2411,96 @@ fn leftmost_leaf(alloc: &PageAlloc<'_>, mut pid: PageId) -> Result<PageId> {
     unreachable!()
 }
 
+/// Delete every key `k` with `start <= k < end` in O(height) CoW page updates without reading the
+/// interior of the deleted subtree. Existing committed pages in `[start, end)` remain untouched
+/// for concurrent/historical readers until GC reclaims them; intra-transaction pages in the cut
+/// subtree are released immediately.
+pub fn btree_delete_range(
+    alloc: &mut PageAlloc<'_>,
+    root: PageId,
+    start: &[u8],
+    end: &[u8],
+) -> Result<PageId> {
+    const MERGE_BOUNDARY_BYTES: usize = (PAGE_SIZE - HEADER_SIZE) * 85 / 100;
+    if root == 0 || start >= end {
+        return Ok(root);
+    }
+    let (mut left, rest) = btree_split_at(alloc, root, start)?;
+    let (mid, mut right) = btree_split_at(alloc, rest, end)?;
+    if mid != 0 {
+        release_owned_subtree(alloc, mid, true)?;
+    }
+
+    // Merge underfull boundary leaves across the cut so repeated range deletes never leave sparse
+    // one-row leaves behind (matching `btree_delete`'s sibling-merge invariant).
+    let mut middle = 0;
+    if left != 0 && right != 0 {
+        let l_pid = rightmost_leaf(alloc, left)?;
+        let r_pid = leftmost_leaf(alloc, right)?;
+        let (l_used, l_cut) = {
+            let l = alloc.read_page(l_pid)?;
+            let cut = (l.entry_count() > 0).then(|| l.leaf_key(0).to_vec());
+            (l.used_bytes(), cut)
+        };
+        let (r_used, r_cut) = {
+            let r = alloc.read_page(r_pid)?;
+            let n = r.entry_count();
+            let cut = (n > 0).then(|| {
+                let last = r.leaf_key(n - 1);
+                let mut after = Vec::with_capacity(last.len() + 1);
+                after.extend_from_slice(last);
+                after.push(0);
+                after
+            });
+            (r.used_bytes(), cut)
+        };
+        if l_used + r_used <= MERGE_BOUNDARY_BYTES
+            && let (Some(l_cut), Some(r_cut)) = (l_cut, r_cut)
+        {
+            let mut packer = LeafPacker::new(alloc.tx_id);
+            let (new_left, popped_l) = btree_split_at(alloc, left, &l_cut)?;
+            left = new_left;
+            if popped_l != 0 {
+                let page = read_owned_page(alloc, popped_l)?;
+                for i in 0..page.entry_count() {
+                    let (k, val) = page.leaf_entry(i);
+                    packer.push(alloc, k, val)?;
+                }
+                release_owned_subtree(alloc, popped_l, false)?;
+            }
+            let (popped_r, new_right) = btree_split_at(alloc, right, &r_cut)?;
+            right = new_right;
+            if popped_r != 0 {
+                let page = read_owned_page(alloc, popped_r)?;
+                for i in 0..page.entry_count() {
+                    let (k, val) = page.leaf_entry(i);
+                    packer.push(alloc, k, val)?;
+                }
+                release_owned_subtree(alloc, popped_r, false)?;
+            }
+            middle = packer.finish(alloc)?;
+        }
+    }
+
+    let lm = match (left, middle) {
+        (0, m) => m,
+        (l, 0) => l,
+        (l, m) => {
+            let sep = btree_min_key(alloc, m)?.expect("non-empty merged leaf has min key");
+            btree_concat_auto(alloc, l, m, sep)?
+        }
+    };
+    let merged = match (lm, right) {
+        (0, r) => r,
+        (l, 0) => l,
+        (l, r) => {
+            let sep = btree_min_key(alloc, r)?.expect("non-empty right has min key");
+            btree_concat_auto(alloc, l, r, sep)?
+        }
+    };
+    unwrap_single_child(alloc, merged)
+}
+
 /// Bulk-replace a dense sorted slice of `Put`/`Delete` operations (`Some(val)` = Put, `None` =
 /// Delete) in one pass: splits `root` at `[lo, hi_excl)` in O(log N), merge-scans any surviving
 /// entries in the middle subtree directly into ~96%-full leaves, and splices back in O(log N).
@@ -2436,7 +2543,7 @@ pub fn btree_replace_range(
                     let (k, val) = page.leaf_entry(i);
                     packer.push(alloc, k, val)?;
                 }
-                release_owned_subtree(alloc, popped)?;
+                release_owned_subtree(alloc, popped, false)?;
             }
         }
     }
@@ -2487,7 +2594,7 @@ pub fn btree_replace_range(
                 other => return Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
             }
         }
-        release_owned_subtree(alloc, mid)?;
+        release_owned_subtree(alloc, mid, false)?;
     }
 
     for &(op_key, op_val) in &sorted_ops[op_idx..] {
@@ -2520,7 +2627,7 @@ pub fn btree_replace_range(
                     let (k, val) = page.leaf_entry(i);
                     packer.push(alloc, k, val)?;
                 }
-                release_owned_subtree(alloc, popped)?;
+                release_owned_subtree(alloc, popped, false)?;
             }
         }
     }
@@ -2581,6 +2688,7 @@ pub fn btree_apply_mixed_ops(
             root = match kv {
                 KvOp::Put { key, value } => btree_put(alloc, root, key, value)?,
                 KvOp::Delete { key } => btree_delete(alloc, root, key)?.0,
+                KvOp::DeleteRange { start, end } => btree_delete_range(alloc, root, start, end)?,
             };
         }
         return Ok(root);
@@ -2590,6 +2698,9 @@ pub fn btree_apply_mixed_ops(
         match kv {
             KvOp::Put { key, value } => sorted.push((key, Some(value))),
             KvOp::Delete { key } => sorted.push((key, None)),
+            KvOp::DeleteRange { .. } => {
+                unreachable!("apply_ops_staged splits DeleteRange before btree_apply_mixed_ops")
+            }
         }
     }
     // Stable sort + dedup so the last op for any key wins (matching sequential semantics).
@@ -4336,6 +4447,9 @@ mod tests {
                     r = match op {
                         KvOp::Put { key, value } => btree_put(&mut alloc, r, key, value).unwrap(),
                         KvOp::Delete { key } => btree_delete(&mut alloc, r, key).unwrap().0,
+                        KvOp::DeleteRange { start, end } => {
+                            btree_delete_range(&mut alloc, r, start, end).unwrap()
+                        }
                     };
                 }
                 r
@@ -4601,5 +4715,127 @@ mod tests {
             bulk_wide_post <= old_wide_post,
             "wide post-vac file bulk={bulk_wide_post} B vs old={old_wide_post} B"
         );
+    }
+
+    #[test]
+    fn delete_range_random_matches_per_key() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let make_key = |table: u32, id: u32, long: bool| -> Vec<u8> {
+            let mut k = Vec::with_capacity(if long { MAX_KEY_LEN } else { 9 });
+            k.push(0x02);
+            k.extend_from_slice(&table.to_be_bytes());
+            if long {
+                k.resize(MAX_KEY_LEN - 4, b'k');
+            }
+            k.extend_from_slice(&id.to_be_bytes());
+            k
+        };
+
+        let dump = |io: &SimIo, cache: &PageCache, root: PageId| -> Vec<(Vec<u8>, Vec<u8>)> {
+            let mut out = Vec::new();
+            let mut f = |k: &[u8], v: &[u8]| {
+                out.push((k.to_vec(), v.to_vec()));
+                Ok::<_, Infallible>(true)
+            };
+            btree_for_each_range(io, cache, root, None, None, None, &mut f).unwrap();
+            out
+        };
+
+        for seed in 0..16u64 {
+            let mut rng = StdRng::seed_from_u64(seed + 91_000);
+            let long_keys = seed % 4 == 3;
+            let io_a = SimIo::new();
+            let io_b = SimIo::new();
+            let cache_a = PageCache::new(CacheBudget::new(200_000));
+            let cache_b = PageCache::new(CacheBudget::new(200_000));
+            let (mut next_a, mut next_b) = (10u64, 10u64);
+            let (mut free_a, mut free_b) = (Vec::new(), Vec::new());
+            let (mut root_a, mut root_b) = (0u64, 0u64);
+            let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+
+            for step in 0..30u64 {
+                let tx = step + 1;
+                let mut alloc_a = PageAlloc::new(&io_a, &cache_a, &mut next_a, &mut free_a, tx);
+                let mut alloc_b = PageAlloc::new(&io_b, &cache_b, &mut next_b, &mut free_b, tx);
+                alloc_a.skip_hashes = true;
+                alloc_b.skip_hashes = true;
+
+                // Mix intra-tx puts (including overflow), range deletes, and post-delete puts.
+                let ops_count = rng.random_range(1..=4);
+                for _ in 0..ops_count {
+                    match rng.random_range(0..5) {
+                        0..=2 => {
+                            let t = rng.random_range(1..=4u32);
+                            let n = rng.random_range(1..=60u32);
+                            let base = rng.random_range(0..500u32);
+                            for i in 0..n {
+                                let k = make_key(t, base + i, long_keys);
+                                let len = if rng.random_bool(0.12) {
+                                    rng.random_range(MAX_INLINE_VAL_LEN + 1..6_000)
+                                } else {
+                                    rng.random_range(0..80)
+                                };
+                                let mut v = vec![0u8; len];
+                                rng.fill(&mut v[..]);
+                                model.insert(k.clone(), v.clone());
+                                root_a = btree_put(&mut alloc_a, root_a, &k, &v).unwrap();
+                                root_b = btree_put(&mut alloc_b, root_b, &k, &v).unwrap();
+                            }
+                        }
+                        3 => {
+                            let t = rng.random_range(1..=4u32);
+                            let lo = make_key(t, rng.random_range(0..400), long_keys);
+                            let hi = make_key(t, rng.random_range(0..600), long_keys);
+                            root_a = btree_delete_range(&mut alloc_a, root_a, &lo, &hi).unwrap();
+                            if lo < hi {
+                                let gone: Vec<Vec<u8>> = model
+                                    .range(lo.clone()..hi.clone())
+                                    .map(|(k, _)| k.clone())
+                                    .collect();
+                                for k in gone {
+                                    model.remove(&k);
+                                    root_b = btree_delete(&mut alloc_b, root_b, &k).unwrap().0;
+                                }
+                            }
+                        }
+                        _ => {
+                            // Full table prefix wipe (like TRUNCATE / DROP TABLE).
+                            let t = rng.random_range(1..=4u32);
+                            let mut lo = Vec::with_capacity(5);
+                            lo.push(0x02);
+                            lo.extend_from_slice(&t.to_be_bytes());
+                            let hi = crate::next_prefix(&lo).unwrap();
+                            root_a = btree_delete_range(&mut alloc_a, root_a, &lo, &hi).unwrap();
+                            let gone: Vec<Vec<u8>> =
+                                model.range(lo..hi).map(|(k, _)| k.clone()).collect();
+                            for k in gone {
+                                model.remove(&k);
+                                root_b = btree_delete(&mut alloc_b, root_b, &k).unwrap().0;
+                            }
+                        }
+                    }
+                }
+                alloc_a.finish_batch(root_a).unwrap();
+                alloc_b.finish_batch(root_b).unwrap();
+
+                let pages_a = btree_verify(&io_a, &cache_a, root_a)
+                    .unwrap_or_else(|e| panic!("seed={seed} step={step} delete_range verify: {e}"));
+                let _ = btree_verify(&io_b, &cache_b, root_b).unwrap();
+                let dump_a = dump(&io_a, &cache_a, root_a);
+                let dump_b = dump(&io_b, &cache_b, root_b);
+                assert!(
+                    dump_a == dump_b,
+                    "seed={seed} step={step}: delete_range ({}) != per-key ({})",
+                    dump_a.len(),
+                    dump_b.len()
+                );
+                if model.is_empty() {
+                    assert_eq!(root_a, 0);
+                    assert!(pages_a.is_empty());
+                }
+            }
+        }
     }
 }

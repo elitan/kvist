@@ -427,16 +427,15 @@ impl Session {
         let mut wb = WriteBatch::new(&self.branch).with_message(format!("DROP DATABASE {name}"));
         wb.delete(db_catalog_key(&name));
         let prefix = db_namespace_prefix(&name);
-        let (tables, entries) = self.with_root_view(|rv| {
+        let tables = self.with_root_view(|rv| {
             let db = DbScopedView {
                 inner: rv,
                 prefix: &prefix,
             };
-            Ok((list_tables(&db)?, rv.kv_scan_prefix(&prefix)?))
+            let tables = list_tables(&db)?;
+            delete_prefix(rv, &mut wb, &prefix)?;
+            Ok(tables)
         })?;
-        for (k, _) in entries {
-            wb.delete(k);
-        }
         let effects = Effects {
             scanned: tables.iter().map(|t| t.id).collect(),
             rekeyed: tables.iter().map(|t| t.id).collect(),
@@ -2046,11 +2045,29 @@ impl Session {
         schema: &TableSchema,
     ) -> SqlResult<()> {
         self.with_view(|v| {
+            delete_prefix(v, wb, &row_prefix(schema.id))?;
+            for idx in &schema.indexes {
+                delete_index_entries_for_method(v, wb, schema.id, idx)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Delete existing row and index keys of `schema` one by one without emitting `DeleteRange`.
+    /// Used by in-place row rewrites (`rekey == false`, e.g. `ALTER TYPE ... RENAME VALUE` /
+    /// `DROP ATTRIBUTE`) that do not acquire a writer-excluding table lock and must not block on
+    /// uncommitted inserts of other rows.
+    pub(super) fn delete_table_data_per_key(
+        &self,
+        wb: &mut WriteBatch,
+        schema: &TableSchema,
+    ) -> SqlResult<()> {
+        self.with_view(|v| {
             for (k, _) in v.kv_scan_prefix(&row_prefix(schema.id))? {
                 wb.delete(k);
             }
             for idx in &schema.indexes {
-                delete_index_entries(v, wb, schema.id, idx.id)?;
+                delete_index_entries_per_key(v, wb, schema.id, idx.id)?;
             }
             Ok(())
         })
@@ -2970,12 +2987,13 @@ impl Session {
                     self.tx.as_ref().is_none_or(|tx| {
                         let before = self.overlay_before();
                         let ov = before.as_deref().unwrap_or(&tx.overlay);
+                        let p_lo = self.scope_physical_key(lo);
+                        let p_hi = hi.as_deref().map(|k| self.scope_physical_key(k));
                         let row_lo = row_prefix(parent.id);
-                        let row_hi = next_prefix(&row_lo);
-                        overlay_range(ov, Some(lo), hi.as_deref()).next().is_none()
-                            && overlay_range(ov, Some(&row_lo), row_hi.as_deref())
-                                .next()
-                                .is_none()
+                        let row_hi = next_prefix(&row_lo).map(|k| self.scope_physical_key(&k));
+                        let row_lo = self.scope_physical_key(&row_lo);
+                        !ov.has_changes_in(Some(&p_lo), p_hi.as_deref())
+                            && !ov.has_changes_in(Some(&row_lo), row_hi.as_deref())
                     })
                 });
 
@@ -3284,7 +3302,7 @@ impl Session {
         }
         // An index that older versions forgot may have had the same id.
         let mut forgotten = WriteBatch::new(&self.branch);
-        self.with_view(|v| delete_index_entries(v, &mut forgotten, schema.id, idx.id))?;
+        self.with_view(|v| delete_index_entries_if_any(v, &mut forgotten, schema.id, idx.id))?;
         copy_ops(&forgotten, wb);
         Ok(forgotten)
     }
@@ -3332,7 +3350,11 @@ impl Session {
         rows: Rows,
         rekey: bool,
     ) -> SqlResult<Rows> {
-        self.delete_table_data(wb, schema)?;
+        if rekey {
+            self.delete_table_data(wb, schema)?;
+        } else {
+            self.delete_table_data_per_key(wb, schema)?;
+        }
         self.with_view(|v| {
             let mut ov = OverlayView::new(v);
             ov.apply_batch(wb);
@@ -3558,7 +3580,7 @@ impl Session {
             });
         schema.indexes = kept;
         for idx in &gone {
-            self.with_view(|v| delete_index_entries(v, wb, schema.id, idx.id))?;
+            self.with_view(|v| delete_index_entries_for_method(v, wb, schema.id, idx))?;
         }
         // By name, as the column can also be in the `INCLUDE` of the index.
         retain_named(
@@ -3678,7 +3700,7 @@ impl Session {
                 && let Some(pos) = schema.indexes.iter().position(|i| i.id == id)
             {
                 let idx = schema.indexes.remove(pos);
-                self.with_view(|v| delete_index_entries(v, wb, schema.id, idx.id))?;
+                self.with_view(|v| delete_index_entries_for_method(v, wb, schema.id, &idx))?;
             }
             self.drop_stale_references(wb, &before, schema, cascade, &what, &index)?;
             let rows = self.table_rows(schema)?;
@@ -3691,7 +3713,7 @@ impl Session {
             schema.unique_constraints.remove(i);
             if let Some(i) = schema.indexes.iter().position(|i| is_named(&i.name)) {
                 let idx = schema.indexes.remove(i);
-                self.with_view(|v| delete_index_entries(v, wb, schema.id, idx.id))?;
+                self.with_view(|v| delete_index_entries_for_method(v, wb, schema.id, &idx))?;
             }
             self.drop_stale_references(wb, &before, schema, cascade, &what, &index)?;
             return Ok(true);
@@ -4348,7 +4370,7 @@ impl Session {
         self.rewrite_rows(wb, schema, rows, false).map(drop)
     }
 
-    fn load_stats_with_batch(
+    pub(super) fn load_stats_with_batch(
         &self,
         wb: &WriteBatch,
         table_id: u32,
@@ -4360,6 +4382,11 @@ impl Session {
                     return Ok(Some(crate::catalog::from_json(value)?));
                 }
                 KvOp::Delete { key: k } if *k == key => return Ok(None),
+                KvOp::DeleteRange { start, end }
+                    if key.as_slice() >= start.as_slice() && key.as_slice() < end.as_slice() =>
+                {
+                    return Ok(None);
+                }
                 _ => {}
             }
         }
@@ -4631,7 +4658,7 @@ impl Session {
         let gone: Vec<IndexSchema> = gone;
         schema.indexes = kept;
         for idx in gone {
-            self.with_view(|v| delete_index_entries(v, &mut wb, schema.id, idx.id))?;
+            self.with_view(|v| delete_index_entries_for_method(v, &mut wb, schema.id, &idx))?;
         }
         let what = format!("index {}", pg_quote_ident(name));
         self.drop_stale_references(&mut wb, before, &mut schema, false, &what, &what)?;

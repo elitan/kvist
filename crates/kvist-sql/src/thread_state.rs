@@ -59,6 +59,7 @@ mod tests {
         "FOLDED",
         "FORCE_FULL_COMMIT_CHECKS",
         "FORCE_OLD_RLS_EVAL",
+        "FORCE_PER_KEY_DELETE_RANGE",
         "FOUND",
         "GROUPED",
         "HASHED",

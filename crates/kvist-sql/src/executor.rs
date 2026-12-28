@@ -3,11 +3,9 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ops::Bound;
 use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use kvist_store::btree::sample_positions;
 use kvist_store::{
     AdvisoryKey, CatalogVersion, CommitId, DiffEntry, KeyRange, KvOp, KvistStore, PagesAhead,
     ReadSet, ReadSnapshot, Shorten, StoreError, ValueReader, WalSyncFuture, WriteBatch,
@@ -42,11 +40,11 @@ use crate::memory::{
     estimate_row_bytes, estimate_value_bytes,
 };
 use crate::multimodal::{
-    HnswSearch, VectorMetric, add_fts_changes, fts_bm25_search, fts_delete_doc, fts_docs_of_totals,
-    fts_index_prefix, fts_insert_doc, gin_delete_doc, gin_delete_lexemes, gin_entry_row_key,
-    gin_index_prefix, gin_insert_doc, gin_insert_lexemes, gin_search_contains, gin_search_trigrams,
-    gin_search_tsquery, hnsw_delete, hnsw_index_prefix, hnsw_insert, hnsw_search_width,
-    trigram_keys,
+    HnswSearch, VectorMetric, add_fts_changes_from, fts_bm25_search, fts_delete_doc,
+    fts_docs_of_totals, fts_index_prefix, fts_insert_doc, gin_delete_doc, gin_delete_lexemes,
+    gin_entry_row_key, gin_index_prefix, gin_insert_doc, gin_insert_lexemes, gin_search_contains,
+    gin_search_trigrams, gin_search_tsquery, hnsw_delete, hnsw_index_prefix, hnsw_insert,
+    hnsw_search_width, trigram_keys,
 };
 use crate::numeric::PgNumeric;
 use crate::old_keys::{
@@ -97,6 +95,47 @@ mod ddl;
 mod ddl_validation_tests;
 #[cfg(test)]
 mod deferrable_tests;
+#[cfg(test)]
+mod delete_range_tests;
+mod overlay;
+use overlay::{FunctionChanges, Overlay, OverlayLookup, OverlayUndo, UndoLog};
+
+#[cfg(test)]
+thread_local! {
+    /// Oracle test switch: turns every `delete_prefix` / `rekey_primary_key` range delete into
+    /// per-key deletes so both paths can be compared end-to-end.
+    pub(crate) static FORCE_PER_KEY_DELETE_RANGE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn force_per_key_delete_range() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_PER_KEY_DELETE_RANGE.get()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Delete every key with `prefix` via O(height) `DeleteRange` (or per-key deletes when the oracle
+/// test switch `FORCE_PER_KEY_DELETE_RANGE` is active).
+pub(crate) fn delete_prefix(
+    view: &dyn KvView,
+    wb: &mut WriteBatch,
+    prefix: &[u8],
+) -> SqlResult<()> {
+    if !force_per_key_delete_range()
+        && let Some(end) = next_prefix(prefix)
+    {
+        wb.delete_range(prefix.to_vec(), end);
+        return Ok(());
+    }
+    for (k, _) in view.kv_scan_prefix(prefix)? {
+        wb.delete(k);
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod dependent_tests;
 mod dependents;
@@ -313,9 +352,6 @@ impl QueryResult {
     }
 }
 
-/// `None` for a deleted key.
-type OverlayValue = Option<Vec<u8>>;
-type OverlayMap = BTreeMap<Vec<u8>, OverlayValue>;
 /// Encoded `[start, end)`.
 pub(crate) type EncodedRange = (Option<Vec<u8>>, Option<Vec<u8>>);
 type ReadRangeList = Vec<EncodedRange>;
@@ -365,8 +401,8 @@ struct TxState {
     local_settings: Vec<(String, Option<String>)>,
     /// All settings changed in this transaction (both `SET` and `SET LOCAL`) with previous values (undone on ROLLBACK).
     rollback_settings: Vec<(String, Option<String>)>,
-    /// `Some(v)` = pending Put, `None` = pending Delete.
-    overlay: OverlayMap,
+    /// Uncommitted point writes and range deletes (`Overlay` keeps both fields private).
+    overlay: Overlay,
     /// One entry per writing statement, re-checked against the branch head at `COMMIT`.
     staged: Vec<WriteSet>,
     /// Raw catalog entries of the tables written to, as first seen.
@@ -431,64 +467,6 @@ struct Savepoint {
     deferred_unique: Vec<DeferredUniqueCheck>,
 }
 
-/// How to get an `OverlayMap` back to what it was at a savepoint.
-#[derive(Default)]
-struct UndoLog {
-    /// Keys it did not have. Bulk loads only write such keys, so these cost no more than a push.
-    added: Vec<Vec<u8>>,
-    /// The first value replaced since. Useless for keys that are also in `added`.
-    replaced: BTreeMap<Vec<u8>, OverlayValue>,
-}
-
-impl UndoLog {
-    fn len(&self) -> usize {
-        self.added.len() + self.replaced.len()
-    }
-
-    /// Add what a statement replaced, in this order.
-    fn record(&mut self, replaced: Vec<(Vec<u8>, Option<OverlayValue>)>) {
-        for (key, old) in replaced {
-            match old {
-                Some(old) => _ = self.replaced.entry(key).or_insert(old),
-                None => self.added.push(key),
-            }
-        }
-    }
-
-    /// Add the log of the next savepoint, which is being released.
-    fn absorb(&mut self, mut newer: UndoLog) {
-        // Move the smaller part: a large log must not make every later release slow.
-        if newer.added.len() > self.added.len() {
-            std::mem::swap(&mut self.added, &mut newer.added);
-        }
-        self.added.append(&mut newer.added);
-        if newer.replaced.len() > self.replaced.len() {
-            for (key, old) in std::mem::take(&mut self.replaced) {
-                newer.replaced.insert(key, old);
-            }
-            self.replaced = newer.replaced;
-        } else {
-            for (key, old) in newer.replaced {
-                self.replaced.entry(key).or_insert(old);
-            }
-        }
-    }
-
-    /// The same as what `record` takes, in the order of `undo`.
-    fn into_replaced(self) -> impl Iterator<Item = (Vec<u8>, Option<OverlayValue>)> {
-        let added = self.added.into_iter().map(|key| (key, None));
-        added.chain((self.replaced.into_iter()).map(|(key, old)| (key, Some(old))))
-    }
-
-    fn undo(self, overlay: &mut OverlayMap) {
-        overlay.extend(self.replaced);
-        // Last, because some of these were replaced after they had been added.
-        for key in self.added {
-            overlay.remove(&key);
-        }
-    }
-}
-
 impl TxState {
     fn new(
         isolation: IsolationLevel,
@@ -508,7 +486,7 @@ impl TxState {
             track_reads,
             local_settings: Vec::new(),
             rollback_settings: Vec::new(),
-            overlay: BTreeMap::new(),
+            overlay: Overlay::new(),
             staged: Vec::new(),
             schema_deps: BTreeMap::new(),
             savepoints: Vec::new(),
@@ -630,96 +608,9 @@ impl TxState {
     }
 }
 
-/// Entries of `map` with `start <= key < end`.
-fn overlay_range<'a>(
-    map: &'a OverlayMap,
-    start: Option<&[u8]>,
-    end: Option<&[u8]>,
-) -> impl DoubleEndedIterator<Item = (&'a Vec<u8>, &'a Option<Vec<u8>>)> + use<'a> {
-    let lo = start.map_or(Bound::Unbounded, Bound::Included);
-    // `BTreeMap::range` panics on inverted bounds.
-    let empty = matches!((start, end), (Some(s), Some(e)) if s > e);
-    let hi = match end {
-        _ if empty => lo.map(|_| start.unwrap_or_default()),
-        Some(e) => Bound::Excluded(e),
-        None => Bound::Unbounded,
-    };
-    map.range::<[u8], _>((lo, hi)).filter(move |_| !empty)
-}
-
-/// See [`KvView::kv_pending_writes`].
-fn pending_writes(map: &OverlayMap, start: Option<&[u8]>, end: Option<&[u8]>, far: usize) -> usize {
-    let n = overlay_range(map, start, end).take(far).count();
-    if n < far { n } else { map.len() }
-}
-
-/// Scan `base` with the pending writes in `overlay` applied on top, backward if `rev`.
-fn scan_with_overlay(
-    base: &dyn KvView,
-    overlay: &OverlayMap,
-    start: Option<&[u8]>,
-    end: Option<&[u8]>,
-    limit: Option<usize>,
-    rev: bool,
-    columns: Option<&Columns<'_>>,
-) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    let limit = limit.unwrap_or(usize::MAX);
-    let scan = |start: Option<&[u8]>, end: Option<&[u8]>, n: usize| match columns {
-        Some(columns) if rev => base.kv_range_rev_columns(start, end, n, columns),
-        Some(columns) => base.kv_range_columns(start, end, Some(n), columns),
-        None if rev => base.kv_range_rev_limit(start, end, n),
-        None => base.kv_range_limit(start, end, Some(n)),
-    };
-    if overlay_range(overlay, start, end).next().is_none() {
-        return scan(start, end, limit);
-    }
-    let (mut lo, mut hi) = (start.map(Vec::from), end.map(Vec::from));
-    let mut out = Vec::new();
-    // Pending deletes hide entries of `base`, so one page of it may not be enough.
-    let mut page = limit.max(64);
-    loop {
-        let rows = scan(lo.as_deref(), hi.as_deref(), page)?;
-        let last = (rows.last().map(|(k, _)| k.clone())).filter(|_| rows.len() == page);
-        let covered = scanned_span(lo.as_deref(), hi.as_deref(), last.as_deref(), rev);
-        let pending = overlay_range(overlay, covered.0.as_deref(), covered.1.as_deref());
-        let mut pending: Box<dyn Iterator<Item = _>> = match rev {
-            true => Box::new(pending.rev()),
-            false => Box::new(pending),
-        };
-        let mut next = pending.next();
-        let mut rows = rows.into_iter().peekable();
-        while out.len() < limit {
-            let order = match (rows.peek(), next) {
-                (None, None) => break,
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (Some((k, _)), Some((p, _))) if rev => p.cmp(k),
-                (Some((k, _)), Some((p, _))) => k.cmp(p),
-            };
-            if order.is_le() {
-                let row = rows.next();
-                out.extend(row.filter(|_| order.is_lt()));
-            }
-            if order.is_ge() {
-                out.extend(next.and_then(|(k, v)| Some((k.clone(), v.clone()?))));
-                next = pending.next();
-            }
-        }
-        match last {
-            Some(k) if out.len() < limit && rev => hi = Some(k),
-            Some(mut k) if out.len() < limit => {
-                k.push(0);
-                lo = Some(k);
-            }
-            _ => return Ok(out),
-        }
-        page = page.saturating_mul(2);
-    }
-}
-
 /// The part of `[start, end)` that a scan has seen if it stopped at `last`. The rest had no
 /// influence on its result.
-fn scanned_span(
+pub(super) fn scanned_span(
     start: Option<&[u8]>,
     end: Option<&[u8]>,
     last: Option<&[u8]>,
@@ -754,226 +645,6 @@ impl TxState {
     }
 }
 
-/// Pending puts, and pending deletes, that `estimate_with_overlay` looks up at most.
-const ESTIMATE_PENDING_WRITES: usize = 512;
-
-/// `kv_estimate_range` of `base` with the pending writes in `overlay` applied on top.
-fn estimate_with_overlay(
-    base: &dyn KvView,
-    overlay: &OverlayMap,
-    start: Option<&[u8]>,
-    end: Option<&[u8]>,
-) -> SqlResult<u64> {
-    let mut count = base.kv_estimate_range(start, end)? as f64;
-    let (mut puts, mut deletes) = (Vec::new(), Vec::new());
-    for (k, v) in overlay_range(overlay, start, end) {
-        if v.is_some() { &mut puts } else { &mut deletes }.push(k.as_slice());
-    }
-    // Only puts of new keys and deletes of existing keys change the count.
-    count += puts.len() as f64 - estimate_existing(base, &puts)?;
-    count -= estimate_existing(base, &deletes)?;
-    // A negative number becomes 0.
-    Ok(count.round() as u64)
-}
-
-/// How many of `keys` exist in `base`, exact up to `ESTIMATE_PENDING_WRITES` keys.
-fn estimate_existing(base: &dyn KvView, keys: &[&[u8]]) -> SqlResult<f64> {
-    if keys.is_empty() {
-        return Ok(0.0);
-    }
-    let looked_up = keys.len().min(ESTIMATE_PENDING_WRITES);
-    let mut found = 0usize;
-    let mut key_end = Vec::new();
-    for i in sample_positions(keys.len(), looked_up) {
-        key_end.clear();
-        key_end.extend_from_slice(keys[i]);
-        key_end.push(0);
-        // Counts the key without reading its value.
-        found += usize::from(base.kv_estimate_range(Some(keys[i]), Some(&key_end))? > 0);
-    }
-    Ok(found as f64 * (keys.len() as f64 / looked_up as f64))
-}
-
-/// Fold over every row from `start` to before `end` in `base` with the pending writes in `overlay`
-/// applied on top, on several cores (or on the current thread when `single_core` is true),
-/// stopping when `fold` returns `Ok(false)`. `fold` gets the key and the row. Returns the
-/// accumulators in key order. Only rows of `base` are shortened.
-#[allow(clippy::too_many_arguments)]
-fn fold_rows_until<Acc: Send>(
-    base: &ReadSnapshot,
-    overlay: &OverlayMap,
-    (start, end): (Option<&[u8]>, Option<&[u8]>),
-    shorten: Option<&Shorten<'_>>,
-    row_cost: usize,
-    single_core: bool,
-    init: impl Fn() -> Acc + Sync,
-    fold: impl Fn(&mut Acc, &[u8], &[u8]) -> SqlResult<bool> + Sync,
-) -> SqlResult<Vec<Acc>> {
-    let scan_error = |e| match e {
-        Ok(e) => SqlError::from(e),
-        Err(e) => e,
-    };
-    let mut writes = overlay_range(overlay, start, end).peekable();
-    if single_core {
-        let mut acc = init();
-        if writes.peek().is_none() {
-            base.for_each_in_range((start, end), false, shorten, |k, raw| {
-                fold(&mut acc, k, raw)
-            })
-            .map_err(scan_error)?;
-            return Ok(vec![acc]);
-        }
-        let mut stopped = false;
-        base.for_each_in_range((start, end), false, shorten, |k, raw| {
-            while let Some((pk, v)) = writes.next_if(|(pk, _)| pk.as_slice() < k) {
-                if let Some(v) = v
-                    && !fold(&mut acc, pk, v)?
-                {
-                    stopped = true;
-                    return Ok(false);
-                }
-            }
-            let go_on = match writes.next_if(|(pk, _)| pk.as_slice() == k) {
-                Some((_, Some(v))) => fold(&mut acc, k, v)?,
-                Some((_, None)) => true,
-                None => fold(&mut acc, k, raw)?,
-            };
-            if !go_on {
-                stopped = true;
-            }
-            Ok(go_on)
-        })
-        .map_err(scan_error)?;
-        if !stopped {
-            for (pk, v) in writes {
-                if let Some(v) = v
-                    && !fold(&mut acc, pk, v)?
-                {
-                    break;
-                }
-            }
-        }
-        return Ok(vec![acc]);
-    }
-    let share_state = thread_state::share();
-    let init = || {
-        share_state();
-        init()
-    };
-    if writes.peek().is_none() {
-        return base
-            .parallel_for_each_in_range((start, end), shorten, row_cost, init, fold)
-            .map_err(scan_error);
-    }
-
-    // Every worker applies the pending writes from its first to its last key.
-    let workers = base
-        .parallel_for_each_in_range(
-            (start, end),
-            shorten,
-            row_cost,
-            || (init(), None),
-            |(acc, state), k, raw| {
-                let (_, writes) = state.get_or_insert_with(|| {
-                    let writes = overlay_range(overlay, Some(k), end).peekable();
-                    (k.to_vec(), writes)
-                });
-                while let Some((pk, v)) = writes.next_if(|(pk, _)| pk.as_slice() < k) {
-                    if let Some(v) = v
-                        && !fold(acc, pk, v)?
-                    {
-                        return Ok(false);
-                    }
-                }
-                match writes.next_if(|(pk, _)| pk.as_slice() == k) {
-                    Some((_, Some(v))) => fold(acc, k, v),
-                    Some((_, None)) => Ok(true),
-                    None => fold(acc, k, raw),
-                }
-            },
-        )
-        .map_err(scan_error)?;
-
-    // What is left are the gaps: before the first worker, and after each one up to the next.
-    let mut out = vec![init()];
-    let mut stopped = false;
-    'gaps: for (acc, state) in workers {
-        let Some((first_key, rest)) = state else {
-            continue;
-        };
-        while let Some((pk, v)) = writes.next_if(|(pk, _)| **pk < first_key) {
-            if let (Some(v), Some(acc)) = (v, out.last_mut())
-                && !fold(acc, pk, v)?
-            {
-                stopped = true;
-                break 'gaps;
-            }
-        }
-        out.push(acc);
-        writes = rest;
-    }
-    if !stopped {
-        for (pk, v) in writes {
-            if let (Some(v), Some(acc)) = (v, out.last_mut())
-                && !fold(acc, pk, v)?
-            {
-                break;
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Like [`fold_rows_until`], for associative in-order prefix folding and merging.
-/// When only one thread is granted and there are no pending writes in the range, all parts fold
-/// directly into a single accumulator; otherwise per-part accumulators are merged in key order.
-#[allow(clippy::too_many_arguments)]
-fn fold_rows_merged<Acc: Send>(
-    base: &ReadSnapshot,
-    overlay: &OverlayMap,
-    (start, end): (Option<&[u8]>, Option<&[u8]>),
-    shorten: Option<&Shorten<'_>>,
-    row_cost: usize,
-    single_core: bool,
-    init: impl Fn() -> Acc + Sync,
-    fold: impl Fn(&mut Acc, &[u8], &[u8]) -> SqlResult<()> + Sync,
-    mut merge: impl FnMut(&mut Acc, Acc) -> SqlResult<()>,
-) -> SqlResult<Option<Acc>> {
-    let scan_error = |e| match e {
-        Ok(e) => SqlError::from(e),
-        Err(e) => e,
-    };
-    let mut writes = overlay_range(overlay, start, end).peekable();
-    if !single_core && writes.peek().is_none() {
-        let share_state = thread_state::share();
-        let init = || {
-            share_state();
-            init()
-        };
-        return base
-            .parallel_fold_in_range((start, end), shorten, row_cost, init, fold, merge)
-            .map_err(scan_error);
-    }
-    let parts = fold_rows_until(
-        base,
-        overlay,
-        (start, end),
-        shorten,
-        row_cost,
-        single_core,
-        init,
-        |acc, k, raw| fold(acc, k, raw).map(|()| true),
-    )?;
-    let mut iter = parts.into_iter();
-    let Some(mut out) = iter.next() else {
-        return Ok(None);
-    };
-    for part in iter {
-        merge(&mut out, part)?;
-    }
-    Ok(Some(out))
-}
-
 impl TxState {
     fn view(&self) -> TxView<'_> {
         TxView {
@@ -987,7 +658,7 @@ impl TxState {
 #[derive(Clone, Copy)]
 struct TxView<'a> {
     tx: &'a TxState,
-    overlay: &'a OverlayMap,
+    overlay: &'a Overlay,
 }
 
 impl KvView for TxView<'_> {
@@ -996,13 +667,14 @@ impl KvView for TxView<'_> {
         if let Some(docs) = fts_docs_of_totals(key) {
             // Totals are only written on commit. Count what this transaction changed so far.
             let end = next_prefix(&docs);
-            let changes = overlay_range(self.overlay, Some(&docs), end.as_deref());
-            return add_fts_changes(&*self.tx.snapshot, key, changes);
+            let (cleared, changes) = self.overlay.fts_changes(key, &docs, end.as_deref());
+            return add_fts_changes_from(&*self.tx.snapshot, key, cleared, changes);
         }
-        if let Some(ov) = self.overlay.get(key) {
-            return Ok(ov.clone());
+        match self.overlay.lookup(key) {
+            OverlayLookup::Put(v) => Ok(Some(v.to_vec())),
+            OverlayLookup::Deleted => Ok(None),
+            OverlayLookup::Unchanged => self.tx.snapshot.kv_get(key),
         }
-        self.tx.snapshot.kv_get(key)
     }
 
     fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -1027,15 +699,9 @@ impl KvView for TxView<'_> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        let rows = scan_with_overlay(
-            &*self.tx.snapshot,
-            self.overlay,
-            start,
-            end,
-            limit,
-            false,
-            None,
-        )?;
+        let rows = self
+            .overlay
+            .scan_with(&*self.tx.snapshot, start, end, limit, false, None)?;
         (self.tx).record_scan(start, end, stopped_at(&rows, limit), false);
         Ok(rows)
     }
@@ -1047,24 +713,19 @@ impl KvView for TxView<'_> {
         limit: usize,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
         let limit = Some(limit);
-        let rows = scan_with_overlay(
-            &*self.tx.snapshot,
-            self.overlay,
-            start,
-            end,
-            limit,
-            true,
-            None,
-        )?;
+        let rows = self
+            .overlay
+            .scan_with(&*self.tx.snapshot, start, end, limit, true, None)?;
         (self.tx).record_scan(start, end, stopped_at(&rows, limit), true);
         Ok(rows)
     }
 
     fn kv_get_columns(&self, key: &[u8], columns: &Columns<'_>) -> SqlResult<Option<Vec<u8>>> {
         self.tx.record_key(key);
-        match self.overlay.get(key) {
-            Some(written) => Ok(written.clone()),
-            None => self.tx.snapshot.kv_get_columns(key, columns),
+        match self.overlay.lookup(key) {
+            OverlayLookup::Put(v) => Ok(Some(v.to_vec())),
+            OverlayLookup::Deleted => Ok(None),
+            OverlayLookup::Unchanged => self.tx.snapshot.kv_get_columns(key, columns),
         }
     }
 
@@ -1075,9 +736,9 @@ impl KvView for TxView<'_> {
         limit: Option<usize>,
         columns: &Columns<'_>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        let columns = Some(columns);
-        let (base, overlay) = (&*self.tx.snapshot, self.overlay);
-        let rows = scan_with_overlay(base, overlay, start, end, limit, false, columns)?;
+        let rows =
+            self.overlay
+                .scan_with(&*self.tx.snapshot, start, end, limit, false, Some(columns))?;
         (self.tx).record_scan(start, end, stopped_at(&rows, limit), false);
         Ok(rows)
     }
@@ -1089,16 +750,17 @@ impl KvView for TxView<'_> {
         limit: usize,
         columns: &Columns<'_>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        let (limit, columns) = (Some(limit), Some(columns));
-        let (base, overlay) = (&*self.tx.snapshot, self.overlay);
-        let rows = scan_with_overlay(base, overlay, start, end, limit, true, columns)?;
+        let limit = Some(limit);
+        let rows =
+            self.overlay
+                .scan_with(&*self.tx.snapshot, start, end, limit, true, Some(columns))?;
         (self.tx).record_scan(start, end, stopped_at(&rows, limit), true);
         Ok(rows)
     }
 
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         self.tx.record_range(start, end);
-        estimate_with_overlay(&*self.tx.snapshot, self.overlay, start, end)
+        self.overlay.estimate_with(&*self.tx.snapshot, start, end)
     }
 
     fn tracks_reads(&self) -> bool {
@@ -1114,7 +776,7 @@ impl KvView for TxView<'_> {
     }
 
     fn kv_pending_writes(&self, start: Option<&[u8]>, end: Option<&[u8]>, far: usize) -> usize {
-        pending_writes(self.overlay, start, end, far)
+        self.overlay.pending_writes(start, end, far)
     }
 }
 
@@ -1239,37 +901,29 @@ impl KvView for TrackingSnapshotView<'_> {
 /// Read-write view that applies uncommitted `WriteBatch` ops immediately for intra-statement visibility.
 pub(crate) struct OverlayView<'a> {
     base: &'a dyn KvView,
-    pending: OverlayMap,
+    pending: Overlay,
 }
 
 impl<'a> OverlayView<'a> {
     pub(crate) fn new(base: &'a dyn KvView) -> Self {
         Self {
             base,
-            pending: BTreeMap::new(),
+            pending: Overlay::new(),
         }
     }
 
     pub(crate) fn apply_batch(&mut self, batch: &WriteBatch) {
-        for op in batch.ops() {
-            match op {
-                KvOp::Put { key, value } => {
-                    self.pending.insert(key.clone(), Some(value.clone()));
-                }
-                KvOp::Delete { key } => {
-                    self.pending.insert(key.clone(), None);
-                }
-            }
-        }
+        self.pending.apply_batch_ref(batch);
     }
 }
 
 impl KvView for OverlayView<'_> {
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
-        if let Some(v) = self.pending.get(key) {
-            return Ok(v.clone());
+        match self.pending.lookup(key) {
+            OverlayLookup::Put(v) => Ok(Some(v.to_vec())),
+            OverlayLookup::Deleted => Ok(None),
+            OverlayLookup::Unchanged => self.base.kv_get(key),
         }
-        self.base.kv_get(key)
     }
 
     fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -1294,11 +948,12 @@ impl KvView for OverlayView<'_> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        scan_with_overlay(self.base, &self.pending, start, end, limit, false, None)
+        self.pending
+            .scan_with(self.base, start, end, limit, false, None)
     }
 
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
-        estimate_with_overlay(self.base, &self.pending, start, end)
+        self.pending.estimate_with(self.base, start, end)
     }
 
     fn tracks_reads(&self) -> bool {
@@ -1314,8 +969,7 @@ impl KvView for OverlayView<'_> {
     }
 
     fn kv_pending_writes(&self, start: Option<&[u8]>, end: Option<&[u8]>, far: usize) -> usize {
-        self.base.kv_pending_writes(start, end, far)
-            + pending_writes(&self.pending, start, end, far)
+        self.base.kv_pending_writes(start, end, far) + self.pending.pending_writes(start, end, far)
     }
 }
 
@@ -1416,9 +1070,9 @@ struct StatementState {
     /// Catalog version of a cached schema used before `snapshot` was taken.
     cat_ver: Option<u64>,
     /// What the statement replaced in the overlay of the open transaction, in this order.
-    replaced: Vec<(Vec<u8>, Option<OverlayValue>)>,
+    replaced: Vec<OverlayUndo>,
     /// What the transaction had written before the statement, if that is what queries read.
-    before: Option<Arc<OverlayMap>>,
+    before: Option<Arc<Overlay>>,
     /// What it added to `schema_deps` of the open transaction.
     new_deps: Vec<Vec<u8>>,
     before_functions: Option<functions::BeforeFunctions>,
@@ -2294,9 +1948,9 @@ impl Session {
             self.scope_physical_key(&[0x01]),
             self.scope_physical_key(&[0x02]),
         );
-        overlay_range(&tx.overlay, Some(&start), Some(&end)).any(|(k, _)| {
+        tx.overlay.has_non_counter_change_in(&start, &end, |k| {
             let stripped = strip_db_namespace(k);
-            !is_counter_key(stripped) && !is_stats_key(stripped)
+            is_counter_key(stripped) || is_stats_key(stripped)
         })
     }
 
@@ -2462,11 +2116,8 @@ impl Session {
         self.undo_functions();
         let Some(tx) = &mut self.tx else { return };
         let done = self.statement.get_mut();
-        for (key, old) in done.replaced.drain(..).rev() {
-            match old {
-                Some(old) => tx.overlay.insert(key, old),
-                None => tx.overlay.remove(&key),
-            };
+        for op in done.replaced.drain(..).rev() {
+            tx.overlay.undo_one(op);
         }
         for key in done.new_deps.drain(..) {
             tx.schema_deps.remove(&key);
@@ -3151,12 +2802,7 @@ impl Session {
             .for_branch_id(self.branch_id)
             .with_message(message);
         self.save_sequences(&mut wb, |key| tx.overlay.contains_key(key));
-        for (k, v) in std::mem::take(&mut tx.overlay) {
-            match v {
-                Some(v) => wb.put(k, v),
-                None => wb.delete(k),
-            };
-        }
+        std::mem::take(&mut tx.overlay).into_batch(&mut wb);
         // Statements of a `READ COMMITTED` transaction may each have seen another commit. Then
         // there is no single one that all of them are checked against.
         if wb.len() > 1
@@ -3932,11 +3578,33 @@ impl Session {
         }
         if self.has_unsaved_sequences() {
             let written: HashSet<Vec<u8>> = (batch.ops().iter())
-                .map(|op| match op {
-                    KvOp::Put { key, .. } | KvOp::Delete { key } => key.clone(),
+                .filter_map(|op| match op {
+                    KvOp::Put { key, .. } | KvOp::Delete { key } => Some(key.clone()),
+                    KvOp::DeleteRange { .. } => None,
                 })
                 .collect();
-            self.save_sequences(&mut batch, |key| written.contains(key));
+            let mut deleted_ranges: Vec<(Vec<u8>, Vec<u8>)> = (batch.ops().iter())
+                .filter_map(|op| match op {
+                    KvOp::DeleteRange { start, end } if start < end => {
+                        Some((start.clone(), end.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            deleted_ranges.sort_by(|a, b| a.0.cmp(&b.0));
+            deleted_ranges.dedup_by(|next, last| {
+                let overlaps = next.0 <= last.1;
+                if overlaps && next.1 > last.1 {
+                    last.1 = std::mem::take(&mut next.1);
+                }
+                overlaps
+            });
+            self.save_sequences(&mut batch, |key| {
+                written.contains(key) || {
+                    let after = deleted_ranges.partition_point(|(s, _)| s.as_slice() <= key);
+                    after > 0 && key < deleted_ranges[after - 1].1.as_slice()
+                }
+            });
         }
         let (store, retry, locker) = (&self.store, &self.retry, self.locker());
         let why = Arc::<StopReason>::default();
@@ -4081,14 +3749,7 @@ impl Session {
             }
         }
         let replaced = &mut self.statement.get_mut().replaced;
-        for op in batch.into_ops() {
-            let (key, value) = match op {
-                KvOp::Put { key, value } => (key, Some(value)),
-                KvOp::Delete { key } => (key, None),
-            };
-            let old = tx.overlay.insert(key.clone(), value);
-            replaced.push((key, old));
-        }
+        tx.overlay.apply_batch_into(batch, replaced);
         tx.staged.push(ws);
         Ok(())
     }
@@ -4113,7 +3774,7 @@ impl Session {
     }
 
     /// What the open transaction had written before a statement that also changes tables.
-    fn overlay_before(&self) -> Option<Arc<OverlayMap>> {
+    fn overlay_before(&self) -> Option<Arc<Overlay>> {
         self.statement.borrow().before.clone()
     }
 
@@ -4233,20 +3894,11 @@ impl Session {
                 tx.record_range(range.0, range.1);
                 let before = self.overlay_before();
                 let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                fold_rows_until(&tx.snapshot, overlay, range, shorten, 1, true, init, fold)?
+                overlay.fold_rows_until(&tx.snapshot, range, shorten, 1, true, init, fold)?
             }
             None => {
                 let snap = self.statement_snapshot()?.0;
-                fold_rows_until(
-                    &snap,
-                    &OverlayMap::new(),
-                    range,
-                    shorten,
-                    1,
-                    true,
-                    init,
-                    fold,
-                )?
+                Overlay::new().fold_rows_until(&snap, range, shorten, 1, true, init, fold)?
             }
         };
         // A short scan may not hit `interrupt.tick()`'s check threshold.
@@ -4280,9 +3932,8 @@ impl Session {
         let single_core =
             self.limits.tier == BranchTier::Standard && self.interrupt.is_protected_active();
         let parts = if let Some(snap) = snapshot {
-            fold_rows_until(
+            Overlay::new().fold_rows_until(
                 snap,
-                &OverlayMap::new(),
                 range,
                 shorten,
                 row_cost,
@@ -4296,9 +3947,8 @@ impl Session {
                     tx.record_range(range.0, range.1);
                     let before = self.overlay_before();
                     let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                    fold_rows_until(
+                    overlay.fold_rows_until(
                         &tx.snapshot,
-                        overlay,
                         range,
                         shorten,
                         row_cost,
@@ -4309,9 +3959,8 @@ impl Session {
                 }
                 None => {
                     let snap = self.statement_snapshot()?.0;
-                    fold_rows_until(
+                    Overlay::new().fold_rows_until(
                         &snap,
-                        &OverlayMap::new(),
                         range,
                         shorten,
                         row_cost,
@@ -4358,9 +4007,8 @@ impl Session {
                 tx.record_range(range.0, range.1);
                 let before = self.overlay_before();
                 let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                fold_rows_merged(
+                overlay.fold_rows_merged(
                     &tx.snapshot,
-                    overlay,
                     range,
                     shorten,
                     row_cost,
@@ -4372,9 +4020,8 @@ impl Session {
             }
             None => {
                 let snap = self.statement_snapshot()?.0;
-                fold_rows_merged(
+                Overlay::new().fold_rows_merged(
                     &snap,
-                    &OverlayMap::new(),
                     range,
                     shorten,
                     row_cost,
@@ -4407,57 +4054,25 @@ impl Session {
         let start = self.scope_physical_key(&start);
         let end = end.map(|k| self.scope_physical_key(&k));
         let range = (Some(start.as_slice()), end.as_deref());
-        let (snap, writes) = match &self.tx {
+        let (snap, range_overlay) = match &self.tx {
             Some(tx) => {
                 tx.record_range(range.0, range.1);
                 let before = self.overlay_before();
                 let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                let writes: Vec<(Vec<u8>, Option<Vec<u8>>)> =
-                    overlay_range(overlay, range.0, range.1)
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                (Arc::clone(&tx.snapshot), writes)
+                (
+                    Arc::clone(&tx.snapshot),
+                    overlay.snapshot_range(range.0, range.1),
+                )
             }
-            None => (self.statement_snapshot()?.0, Vec::new()),
+            None => (
+                self.statement_snapshot()?.0,
+                Overlay::new().snapshot_range(range.0, range.1),
+            ),
         };
-        let mut writes = writes.into_iter().peekable();
-        let mut stopped = false;
-        let scan_error = |e| match e {
-            Ok(e) => SqlError::from(e),
-            Err(e) => e,
-        };
-        snap.for_each_in_range(range, false, shorten, |k, raw| {
+        range_overlay.for_each_in_range(&snap, shorten, |_, raw| {
             self.interrupt.tick()?;
-            while let Some((_, v)) = writes.next_if(|(pk, _)| pk.as_slice() < k) {
-                if let Some(v) = v
-                    && !f(&v)?
-                {
-                    stopped = true;
-                    return Ok(false);
-                }
-            }
-            let go_on = match writes.next_if(|(pk, _)| pk.as_slice() == k) {
-                Some((_, Some(v))) => f(&v)?,
-                Some((_, None)) => true,
-                None => f(raw)?,
-            };
-            if !go_on {
-                stopped = true;
-            }
-            Ok(go_on)
+            f(raw)
         })
-        .map_err(scan_error)?;
-        if !stopped {
-            for (_, v) in writes {
-                self.interrupt.tick()?;
-                if let Some(v) = v
-                    && !f(&v)?
-                {
-                    break;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Record a full-table scan range on the active transaction without reading rows.
@@ -6162,7 +5777,7 @@ impl Session {
         let is_unchanged = |rk: &[u8]| match (&self.tx, &before) {
             (Some(tx), Some(before)) => {
                 let key = [&self.db_prefix, rk].concat();
-                tx.overlay.get(&key) == before.get(&key)
+                tx.overlay.lookup(&key) == before.lookup(&key)
             }
             _ => true,
         };
@@ -12291,6 +11906,7 @@ impl Session {
                                 commit_id: head,
                                 timestamp_ms: 0,
                                 written_keys: written,
+                                deleted_ranges: Vec::new(),
                                 full_branch_invalidation: false,
                                 rewound: false,
                             };
@@ -15319,8 +14935,9 @@ fn replace_row(
     Ok(new_rk)
 }
 
-/// Delete all entries of one index, whatever its kind.
-pub(crate) fn delete_index_entries(
+/// Delete all entries of one index, whatever its kind, using per-key deletes (only keys present in
+/// `view`, without emitting `DeleteRange`).
+pub(crate) fn delete_index_entries_per_key(
     view: &dyn KvView,
     wb: &mut WriteBatch,
     table_id: u32,
@@ -15337,6 +14954,48 @@ pub(crate) fn delete_index_entries(
         }
     }
     Ok(())
+}
+
+/// Delete all entries of one index only if any exist under its prefixes (avoids emitting no-op
+/// `DeleteRange` ops when initializing a brand-new index id).
+pub(crate) fn delete_index_entries_if_any(
+    view: &dyn KvView,
+    wb: &mut WriteBatch,
+    table_id: u32,
+    index_id: u32,
+) -> SqlResult<()> {
+    for prefix in [
+        index_prefix(table_id, index_id),
+        fts_index_prefix(table_id, index_id),
+        hnsw_index_prefix(table_id, index_id),
+        gin_index_prefix(table_id, index_id),
+    ] {
+        let end = next_prefix(&prefix);
+        if !view
+            .kv_range_limit(Some(&prefix), end.as_deref(), Some(1))?
+            .is_empty()
+        {
+            delete_prefix(view, wb, &prefix)?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete all entries of one index whose method is known (emitting a single `DeleteRange`).
+pub(crate) fn delete_index_entries_for_method(
+    view: &dyn KvView,
+    wb: &mut WriteBatch,
+    table_id: u32,
+    idx: &IndexSchema,
+) -> SqlResult<()> {
+    let prefix = match idx.method {
+        IndexMethod::BTree => index_prefix(table_id, idx.id),
+        IndexMethod::Gin => gin_index_prefix(table_id, idx.id),
+        IndexMethod::Bm25 => fts_index_prefix(table_id, idx.id),
+        IndexMethod::Hnsw => hnsw_index_prefix(table_id, idx.id),
+        IndexMethod::Gist => return Ok(()),
+    };
+    delete_prefix(view, wb, &prefix)
 }
 
 fn insert_all_indexes(
@@ -15623,6 +15282,9 @@ pub(crate) fn copy_ops(src: &WriteBatch, dst: &mut WriteBatch) {
             }
             KvOp::Delete { key } => {
                 dst.delete(key.clone());
+            }
+            KvOp::DeleteRange { start, end } => {
+                dst.delete_range(start.clone(), end.clone());
             }
         }
     }

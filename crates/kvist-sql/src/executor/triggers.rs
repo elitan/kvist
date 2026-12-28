@@ -65,6 +65,7 @@ pub(super) struct Meddling {
     /// How much of what the statement has replaced is known already.
     seen: usize,
     keys: HashSet<Vec<u8>>,
+    deleted_ranges: super::overlay::RangeSet,
 }
 
 /// A row that an `UPDATE` or `DELETE` has found: its key, its values with those of joined tables,
@@ -185,7 +186,22 @@ impl Meddling {
             return Ok(());
         }
         self.seen = statement.replaced.len();
-        self.keys.extend(new.iter().map(|(key, _)| key.clone()));
+        for op in new {
+            match op {
+                OverlayUndo::Key { key, .. } => {
+                    self.keys.insert(key.clone());
+                }
+                OverlayUndo::Range {
+                    removed,
+                    added_range,
+                    ..
+                } => {
+                    self.keys.extend(removed.iter().map(|(k, _)| k.clone()));
+                    self.deleted_ranges
+                        .insert(added_range.0.clone(), added_range.1.clone());
+                }
+            }
+        }
         if self.has(session, &table.catalog_key()) {
             return Err(table_changed_by_function());
         }
@@ -198,7 +214,11 @@ impl Meddling {
     }
 
     fn has(&self, session: &Session, key: &[u8]) -> bool {
-        !self.keys.is_empty() && self.keys.contains(&session.scope_physical_key(key))
+        if self.keys.is_empty() && self.deleted_ranges.is_empty() {
+            return false;
+        }
+        let phys = session.scope_physical_key(key);
+        self.keys.contains(&phys) || self.deleted_ranges.contains(&phys)
     }
 
     /// Fails if a trigger was faster than the statement, which would undo what it did.

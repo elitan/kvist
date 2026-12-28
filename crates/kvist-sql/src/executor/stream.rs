@@ -907,7 +907,7 @@ impl Session {
         };
         let notes_reads = tx.track_reads || tx.isolation == IsolationLevel::Serializable;
         // The rows that the transaction wrote itself are not in the snapshot.
-        let has_changes = || overlay_range(&tx.overlay, start, end).next().is_some();
+        let has_changes = || tx.overlay.has_changes_in(start, end);
         Ok((!notes_reads && !has_changes()).then(|| Arc::clone(&tx.snapshot)))
     }
 

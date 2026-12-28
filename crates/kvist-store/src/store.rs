@@ -37,7 +37,7 @@ use crate::gc::{
 use crate::io::{Clock, DirLock, OsFileIo, StorageIo, SystemClock, sync_dir};
 use crate::locks::{AdvisoryKey, LockKey, LockTable, RowLockFuture, RowLockGuard};
 use crate::page::{PAGE_SIZE, Page, PageId, PageKind};
-use crate::reactive::{CommitEvent, ReactiveRegistry};
+use crate::reactive::{CommitEvent, KeyRange, ReactiveRegistry};
 use crate::read_ahead::PagesAhead;
 use crate::superblock::{FIRST_DATA_PAGE, StoreRole, Superblock, SuperblockRole};
 use crate::table_locks::{TableLockGuard, TableLockMode};
@@ -610,6 +610,7 @@ struct PendingNotify {
     commit_id: CommitId,
     timestamp_ms: u64,
     written_keys: Vec<Vec<u8>>,
+    deleted_ranges: Vec<KeyRange>,
     full_branch_invalidation: bool,
     rewound: bool,
 }
@@ -894,20 +895,31 @@ impl StoreCore {
             _ => return None,
         };
         let mut written_keys = Vec::new();
+        let mut deleted_ranges = Vec::new();
         if let Some(ops) = ops
             && self.has_commit_event_listeners.load(Ordering::Acquire)
         {
-            written_keys.extend(ops.iter().map(|kv| match kv {
-                KvOp::Put { key, .. } | KvOp::Delete { key } => key.clone(),
-            }));
+            for kv in ops {
+                match kv {
+                    KvOp::Put { key, .. } | KvOp::Delete { key } => {
+                        written_keys.push(key.clone());
+                    }
+                    KvOp::DeleteRange { start, end } if start < end => {
+                        deleted_ranges.push(KeyRange::new(Some(start.clone()), Some(end.clone())));
+                    }
+                    KvOp::DeleteRange { .. } => {}
+                }
+            }
             written_keys.sort();
             written_keys.dedup();
+            KeyRange::merge(&mut deleted_ranges);
         }
         Some(PendingNotify {
             branch: branch.clone(),
             commit_id: CommitId(0),
             timestamp_ms,
             written_keys,
+            deleted_ranges,
             full_branch_invalidation: ops.is_none(),
             rewound,
         })
@@ -1185,9 +1197,15 @@ impl StoreCore {
         if let Err(StoreError::CorruptPage { .. }) = applied {
             alloc.rollback();
             // Maybe nothing is wrong except that the tree is too high.
-            let keys = ops.iter().map(|op| match op {
-                KvOp::Put { key, .. } | KvOp::Delete { key } => key.as_slice(),
-            });
+            let keys = ops
+                .iter()
+                .flat_map(|op| match op {
+                    KvOp::Put { key, .. } | KvOp::Delete { key } => [Some(key.as_slice()), None],
+                    KvOp::DeleteRange { start, end } => {
+                        [Some(start.as_slice()), Some(end.as_slice())]
+                    }
+                })
+                .flatten();
             if let Ok(flat) = btree_flatten_if_high(&mut alloc, root, keys)
                 && flat != root
             {
@@ -1235,6 +1253,13 @@ impl StoreCore {
 
         let touches_schema = ops.iter().any(|kv| match kv {
             KvOp::Put { key, .. } | KvOp::Delete { key } => is_schema_key(key),
+            KvOp::DeleteRange { start, end } => {
+                start < end
+                    && (is_schema_key(start)
+                        || strip_database_prefix(start)
+                            .first()
+                            .is_none_or(|&b| b <= 0x01))
+            }
         });
         let mut dag = self.dag.write();
         let cid = dag.add_commit(
@@ -1286,6 +1311,30 @@ impl StoreCore {
         mut root: PageId,
         ops: &[KvOp],
     ) -> Result<PageId> {
+        if ops.iter().any(|o| matches!(o, KvOp::DeleteRange { .. })) {
+            let mut seg_start = 0usize;
+            for (i, kv) in ops.iter().enumerate() {
+                if let KvOp::DeleteRange { start, end } = kv {
+                    if seg_start < i {
+                        root = Self::apply_point_ops_staged(alloc, root, &ops[seg_start..i])?;
+                    }
+                    root = crate::btree::btree_delete_range(alloc, root, start, end)?;
+                    seg_start = i + 1;
+                }
+            }
+            if seg_start < ops.len() {
+                root = Self::apply_point_ops_staged(alloc, root, &ops[seg_start..])?;
+            }
+            return Ok(root);
+        }
+        Self::apply_point_ops_staged(alloc, root, ops)
+    }
+
+    fn apply_point_ops_staged(
+        alloc: &mut PageAlloc<'_>,
+        mut root: PageId,
+        ops: &[KvOp],
+    ) -> Result<PageId> {
         if ops.len() >= 128 && ops.iter().all(|o| matches!(o, KvOp::Put { .. })) {
             let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(ops.len());
             for kv in ops {
@@ -1310,6 +1359,7 @@ impl StoreCore {
                 root = match kv {
                     KvOp::Put { key, value } => btree_put(alloc, root, key, value)?,
                     KvOp::Delete { key } => btree_delete(alloc, root, key)?.0,
+                    KvOp::DeleteRange { .. } => unreachable!(),
                 };
             }
         }
@@ -3555,10 +3605,16 @@ impl WriteBatch {
         }
         let mut idx = HashMap::with_capacity(self.ops.len());
         for (i, op) in self.ops.iter().enumerate() {
-            let k = match op {
-                KvOp::Put { key, .. } | KvOp::Delete { key } => key.clone(),
-            };
-            idx.insert(k, i);
+            match op {
+                KvOp::Put { key, .. } | KvOp::Delete { key } => {
+                    idx.insert(key.clone(), i);
+                }
+                KvOp::DeleteRange { start, end } => {
+                    idx.retain(|k, _| {
+                        k.as_slice() < start.as_slice() || k.as_slice() >= end.as_slice()
+                    });
+                }
+            }
         }
         self.lookup_index = Some(idx);
     }
@@ -3574,6 +3630,7 @@ impl WriteBatch {
         match &self.ops[idx] {
             KvOp::Put { value, .. } => Some(Some(value.as_slice())),
             KvOp::Delete { .. } => Some(None),
+            KvOp::DeleteRange { .. } => None,
         }
     }
 
@@ -3610,13 +3667,22 @@ impl WriteBatch {
         }
         self.lookup_index = None;
         for op in &mut self.ops {
-            let key = match op {
-                KvOp::Put { key, .. } | KvOp::Delete { key } => key,
-            };
-            let mut prefixed = Vec::with_capacity(prefix.len() + key.len());
-            prefixed.extend_from_slice(prefix);
-            prefixed.extend_from_slice(key);
-            *key = prefixed;
+            match op {
+                KvOp::Put { key, .. } | KvOp::Delete { key } => {
+                    let mut prefixed = Vec::with_capacity(prefix.len() + key.len());
+                    prefixed.extend_from_slice(prefix);
+                    prefixed.extend_from_slice(key);
+                    *key = prefixed;
+                }
+                KvOp::DeleteRange { start, end } => {
+                    for bound in [start, end] {
+                        let mut prefixed = Vec::with_capacity(prefix.len() + bound.len());
+                        prefixed.extend_from_slice(prefix);
+                        prefixed.extend_from_slice(bound);
+                        *bound = prefixed;
+                    }
+                }
+            }
         }
         self
     }
@@ -3654,6 +3720,23 @@ impl WriteBatch {
         self
     }
 
+    /// Delete every key `k` with `start <= k < end` in O(height).
+    pub fn delete_range(
+        &mut self,
+        start: impl Into<Vec<u8>>,
+        end: impl Into<Vec<u8>>,
+    ) -> &mut Self {
+        let start = start.into();
+        let end = end.into();
+        if start >= end {
+            return self;
+        }
+        // Invalidate the point-only lookup index so views like `BatchOverlayView` scan ranges.
+        self.lookup_index = None;
+        self.ops.push(KvOp::DeleteRange { start, end });
+        self
+    }
+
     /// Reduce the batch to what it changes in `base`: the last write of every key, in key order,
     /// without those that leave the key as it is. That is much cheaper to apply, and does not
     /// need the writer lock.
@@ -3667,6 +3750,13 @@ impl WriteBatch {
         mut is_checked: impl FnMut(&[u8]) -> std::result::Result<bool, E>,
     ) -> std::result::Result<Self, E> {
         self.lookup_index = None;
+        if self
+            .ops
+            .iter()
+            .any(|op| matches!(op, KvOp::DeleteRange { .. }))
+        {
+            return self.net_changes_with_ranges(base, is_checked);
+        }
         // The sort is stable, so the last write of a key stays the last.
         self.ops.sort_by(|a, b| a.key().cmp(b.key()));
         self.ops.dedup_by(|next, prev| {
@@ -3684,6 +3774,7 @@ impl WriteBatch {
             let (key, new) = match op {
                 KvOp::Put { key, value } => (key, Some(value)),
                 KvOp::Delete { key } => (key, None),
+                KvOp::DeleteRange { .. } => return Ok(false),
             };
             let is_same = |old: &[u8]| new.is_some_and(|new| new == old);
             let (io, cache) = (&*base.shared.data_io, &base.shared.cache);
@@ -3702,6 +3793,78 @@ impl WriteBatch {
                 )
         });
         res.map(|()| self)
+    }
+
+    fn net_changes_with_ranges<E: From<StoreError>>(
+        mut self,
+        base: &ReadSnapshot,
+        mut is_checked: impl FnMut(&[u8]) -> std::result::Result<bool, E>,
+    ) -> std::result::Result<Self, E> {
+        // Collapse chronological ops into merged deleted ranges (applied first) plus final
+        // point writes (applied after the ranges).
+        let mut ranges: Vec<KeyRange> = Vec::new();
+        let mut points: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        for op in std::mem::take(&mut self.ops) {
+            match op {
+                KvOp::Put { key, value } => {
+                    points.insert(key, Some(value));
+                }
+                KvOp::Delete { key } => {
+                    points.insert(key, None);
+                }
+                KvOp::DeleteRange { start, end } if start < end => {
+                    let gone: Vec<Vec<u8>> = points
+                        .range::<[u8], _>((
+                            std::ops::Bound::Included(start.as_slice()),
+                            std::ops::Bound::Excluded(end.as_slice()),
+                        ))
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for k in gone {
+                        points.remove(&k);
+                    }
+                    ranges.push(KeyRange::new(Some(start), Some(end)));
+                }
+                KvOp::DeleteRange { .. } => {}
+            }
+        }
+        KeyRange::merge(&mut ranges);
+
+        let mut out = Vec::with_capacity(ranges.len() + points.len());
+        for r in &ranges {
+            if let (Some(start), Some(end)) = (&r.start, &r.end) {
+                out.push(KvOp::DeleteRange {
+                    start: start.clone(),
+                    end: end.clone(),
+                });
+            }
+        }
+        let mut gap = Gap::default();
+        let (io, cache) = (&*base.shared.data_io, &base.shared.cache);
+        for (key, new) in points {
+            let in_deleted = KeyRange::any_contains(&ranges, &key);
+            if in_deleted {
+                // `DeleteRange` already wipes `key`; only a subsequent `Put` matters, and it must
+                // NEVER be dropped even if `base` held the same bytes.
+                if let Some(value) = new {
+                    out.push(KvOp::Put { key, value });
+                }
+                continue;
+            }
+            if is_checked(&key)? {
+                let is_same = |old: &[u8]| new.as_deref().is_some_and(|n| n == old);
+                let same = btree_get_ascending(io, cache, base.root_page, &key, &mut gap, is_same)?;
+                if same.unwrap_or(new.is_none()) {
+                    continue;
+                }
+            }
+            match new {
+                Some(value) => out.push(KvOp::Put { key, value }),
+                None => out.push(KvOp::Delete { key }),
+            }
+        }
+        self.ops = out;
+        Ok(self)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -4147,6 +4310,7 @@ impl KvistStore {
             dispatch.queue.borrow_mut().extend(ready.map(|mut p| {
                 if force_resync {
                     p.written_keys.clear();
+                    p.deleted_ranges.clear();
                     p.full_branch_invalidation = true;
                 }
                 p
@@ -4182,6 +4346,7 @@ impl KvistStore {
             commit_id: item.commit_id,
             timestamp_ms: item.timestamp_ms,
             written_keys: item.written_keys,
+            deleted_ranges: item.deleted_ranges,
             full_branch_invalidation: item.full_branch_invalidation,
             rewound: item.rewound,
         };

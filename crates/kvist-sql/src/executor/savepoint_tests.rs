@@ -521,7 +521,7 @@ fn a_savepoint_remembers_only_what_changes_after_it() {
 /// What savepoints did before they had undo logs: copy everything.
 struct Copied {
     name: String,
-    overlay: OverlayMap,
+    overlay: Overlay,
     staged: usize,
     locks: HashSet<Vec<u8>>,
     local_settings: Vec<(String, Option<String>)>,

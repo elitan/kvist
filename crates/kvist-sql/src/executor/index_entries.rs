@@ -347,10 +347,11 @@ impl Session {
         let decoder = RowDecoder::new(schema);
         let prefix = row_prefix(schema.id);
         let end = next_prefix(&prefix);
+        let use_delete_range = !force_per_key_delete_range() && end.is_some();
         let db_prefix = self.db_prefix.len();
         let interrupt = &*self.interrupt;
         let parts = self.fold_keyed_range(
-            (Some(prefix.clone()), end),
+            (Some(prefix.clone()), end.clone()),
             None,
             None,
             4,
@@ -378,14 +379,16 @@ impl Session {
                 let key_end = block.bytes.len();
                 block.bytes.extend_from_slice(raw);
                 block.add(start, key_end, ROW_PREFIX_LEN);
-                let old_rk = &key[db_prefix..];
-                if min_old.as_deref().is_none_or(|m| old_rk < m) {
-                    *min_old = Some(old_rk.to_vec());
+                if !use_delete_range {
+                    let old_rk = &key[db_prefix..];
+                    if min_old.as_deref().is_none_or(|m| old_rk < m) {
+                        *min_old = Some(old_rk.to_vec());
+                    }
+                    if max_old.as_deref().is_none_or(|m| old_rk > m) {
+                        *max_old = Some(old_rk.to_vec());
+                    }
+                    old_keys.push(old_rk.to_vec());
                 }
-                if max_old.as_deref().is_none_or(|m| old_rk > m) {
-                    *max_old = Some(old_rk.to_vec());
-                }
-                old_keys.push(old_rk.to_vec());
                 if block.is_full() {
                     interrupt.check()?;
                     block.sort();
@@ -401,17 +404,19 @@ impl Session {
         let mut min_old: Option<Vec<u8>> = None;
         let mut max_old: Option<Vec<u8>> = None;
         for (_, mut last, full, old_keys, lo, hi) in parts {
-            if let Some(lo) = lo
-                && min_old.as_ref().is_none_or(|m| lo < *m)
-            {
-                min_old = Some(lo);
+            if !use_delete_range {
+                if let Some(lo) = lo
+                    && min_old.as_ref().is_none_or(|m| lo < *m)
+                {
+                    min_old = Some(lo);
+                }
+                if let Some(hi) = hi
+                    && max_old.as_ref().is_none_or(|m| hi > *m)
+                {
+                    max_old = Some(hi);
+                }
+                all_old_keys.push(old_keys);
             }
-            if let Some(hi) = hi
-                && max_old.as_ref().is_none_or(|m| hi > *m)
-            {
-                max_old = Some(hi);
-            }
-            all_old_keys.push(old_keys);
             blocks.extend(full);
             if !last.entries.is_empty() {
                 self.interrupt.check()?;
@@ -424,26 +429,35 @@ impl Session {
         if total == 0 {
             return Ok(true);
         }
-        let min_new = blocks
-            .iter()
-            .filter_map(|b| b.entries.first().map(|e| b.key(e)))
-            .min();
-        let max_new = blocks
-            .iter()
-            .filter_map(|b| b.entries.last().map(|e| b.key(e)))
-            .max();
-        let disjoint = match (min_old.as_deref(), max_old.as_deref(), min_new, max_new) {
-            (Some(o_min), Some(o_max), Some(n_min), Some(n_max)) => n_max < o_min || o_max < n_min,
-            _ => true,
-        };
-        // Delete all old row keys before putting new ones so `new_rk == old_rk` keeps the Put.
-        wb.reserve(total * 2 + 1);
-        for chunk in all_old_keys {
-            for old_rk in chunk {
-                self.interrupt.tick()?;
-                wb.delete(old_rk);
+        let disjoint = if use_delete_range {
+            wb.reserve(total + 2);
+            wb.delete_range(prefix, end.unwrap());
+            true
+        } else {
+            let min_new = blocks
+                .iter()
+                .filter_map(|b| b.entries.first().map(|e| b.key(e)))
+                .min();
+            let max_new = blocks
+                .iter()
+                .filter_map(|b| b.entries.last().map(|e| b.key(e)))
+                .max();
+            let disjoint = match (min_old.as_deref(), max_old.as_deref(), min_new, max_new) {
+                (Some(o_min), Some(o_max), Some(n_min), Some(n_max)) => {
+                    n_max < o_min || o_max < n_min
+                }
+                _ => true,
+            };
+            // Delete all old row keys before putting new ones so `new_rk == old_rk` keeps the Put.
+            wb.reserve(total * 2 + 1);
+            for chunk in all_old_keys {
+                for old_rk in chunk {
+                    self.interrupt.tick()?;
+                    wb.delete(old_rk);
+                }
             }
-        }
+            disjoint
+        };
 
         let mut has_prev = false;
         let mut emit = |new_rk: &[u8], raw: &[u8]| -> SqlResult<()> {

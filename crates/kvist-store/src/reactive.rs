@@ -30,6 +30,8 @@ pub struct CommitEvent {
     pub timestamp_ms: u64,
     /// Sorted, deduplicated keys written or deleted in this commit.
     pub written_keys: Vec<Vec<u8>>,
+    /// Sorted, merged half-open `[start, end)` key ranges bulk-deleted in this commit.
+    pub deleted_ranges: Vec<KeyRange>,
     /// True for full-branch mutations (merge, reset, snapshot restore) that invalidate
     /// every active subscription on `branch`.
     pub full_branch_invalidation: bool,
@@ -71,6 +73,22 @@ impl KeyRange {
         after > 0 && ranges[after - 1].contains(key)
     }
 
+    /// Does any range in `ranges` (which come from [`Self::merge`]) overlap `target`?
+    pub fn any_intersects(ranges: &[Self], target: &Self) -> bool {
+        if ranges.is_empty() {
+            return false;
+        }
+        let first = match &target.start {
+            Some(s) => {
+                ranges.partition_point(|r| r.end.as_deref().is_some_and(|e| e <= s.as_slice()))
+            }
+            None => 0,
+        };
+        ranges
+            .get(first)
+            .is_some_and(|r| r.intersects_range(target))
+    }
+
     #[inline]
     pub fn contains(&self, key: &[u8]) -> bool {
         let ge_start = match &self.start {
@@ -84,6 +102,20 @@ impl KeyRange {
             Some(e) => key < e.as_slice(),
             None => true,
         }
+    }
+
+    /// Returns true if this half-open range `[start, end)` overlaps `other`.
+    #[inline]
+    pub fn intersects_range(&self, other: &Self) -> bool {
+        let a_lt_d = match (&self.start, &other.end) {
+            (Some(a), Some(d)) => a < d,
+            _ => true,
+        };
+        let c_lt_b = match (&other.start, &self.end) {
+            (Some(c), Some(b)) => c < b,
+            _ => true,
+        };
+        a_lt_d && c_lt_b
     }
 
     /// Returns true if any key in the sorted slice `sorted_keys` falls within `[start, end)`.
@@ -189,7 +221,7 @@ impl ReadSet {
         if event.full_branch_invalidation {
             return true;
         }
-        if event.written_keys.is_empty() {
+        if event.written_keys.is_empty() && event.deleted_ranges.is_empty() {
             return false;
         }
         // Check exact point reads first (fast O(min(|W|, |R|))).
@@ -207,10 +239,20 @@ impl ReadSet {
                     }
                 }
             }
+            if !event.deleted_ranges.is_empty()
+                && self
+                    .keys
+                    .iter()
+                    .any(|rk| KeyRange::any_contains(&event.deleted_ranges, rk))
+            {
+                return true;
+            }
         }
-        // Check scanned key ranges using binary search over sorted `written_keys`.
+        // Check scanned key ranges using binary search over sorted `written_keys` and `deleted_ranges`.
         for range in &self.ranges {
-            if range.intersects_sorted(&event.written_keys) {
+            if range.intersects_sorted(&event.written_keys)
+                || KeyRange::any_intersects(&event.deleted_ranges, range)
+            {
                 return true;
             }
         }
@@ -474,8 +516,8 @@ impl From<ReadSet> for Reads {
 }
 
 impl Reads {
-    /// Is one of the sorted keys `written` among them? Stops at the first.
-    fn any_of(&self, written: &[Vec<u8>]) -> bool {
+    /// Is one of the sorted keys `written` or `deleted_ranges` among them? Stops at the first.
+    fn any_of(&self, written: &[Vec<u8>], deleted_ranges: &[KeyRange]) -> bool {
         let key_hit = if written.len() <= self.keys.len() {
             let read = |w: &Vec<u8>| self.keys.binary_search_by(|k| (**k).cmp(w)).is_ok();
             written.iter().any(read)
@@ -483,7 +525,20 @@ impl Reads {
             let was_written = |k: &Arc<[u8]>| written.binary_search_by(|w| (**w).cmp(k)).is_ok();
             self.keys.iter().any(was_written)
         };
-        key_hit || self.ranges.iter().any(|r| r.intersects_sorted(written))
+        if key_hit {
+            return true;
+        }
+        if !deleted_ranges.is_empty()
+            && self
+                .keys
+                .iter()
+                .any(|k| KeyRange::any_contains(deleted_ranges, k))
+        {
+            return true;
+        }
+        self.ranges
+            .iter()
+            .any(|r| r.intersects_sorted(written) || KeyRange::any_intersects(deleted_ranges, r))
     }
 }
 
@@ -528,19 +583,25 @@ impl BranchSubs {
     /// Every subscription for which [`ReadSet::intersects`] is true, sorted.
     fn affected_by(&self, event: &CommitEvent) -> Vec<String> {
         let written = &event.written_keys;
+        let ranges = &event.deleted_ranges;
         let hit = if event.full_branch_invalidation {
             self.subs.keys().collect()
+        } else if !ranges.is_empty() {
+            self.check_each(written, ranges)
         } else {
-            (self.look_up(written)).unwrap_or_else(|| self.check_each(written))
+            (self.look_up(written)).unwrap_or_else(|| self.check_each(written, ranges))
         };
         let mut ids: Vec<String> = hit.into_iter().map(|id| id.to_string()).collect();
         ids.sort_unstable();
         ids
     }
 
-    /// The readers of `written`, without the indexes.
-    fn check_each(&self, written: &[Vec<u8>]) -> Vec<&SubId> {
-        let subs = self.subs.iter().filter(|(_, reads)| reads.any_of(written));
+    /// The readers of `written` or `deleted_ranges`, without the indexes.
+    fn check_each(&self, written: &[Vec<u8>], deleted_ranges: &[KeyRange]) -> Vec<&SubId> {
+        let subs = self
+            .subs
+            .iter()
+            .filter(|(_, reads)| reads.any_of(written, deleted_ranges));
         subs.map(|(id, _)| id).collect()
     }
 
@@ -736,6 +797,7 @@ mod tests {
             commit_id: CommitId(11),
             timestamp_ms: 1000,
             written_keys: vec![b"idx:org_b:order42".to_vec(), b"row:order:42".to_vec()],
+            deleted_ranges: vec![],
             full_branch_invalidation: false,
             rewound: false,
         };
@@ -747,6 +809,7 @@ mod tests {
             commit_id: CommitId(12),
             timestamp_ms: 1001,
             written_keys: vec![b"row:member:alice".to_vec()],
+            deleted_ranges: vec![],
             full_branch_invalidation: false,
             rewound: false,
         };
@@ -758,6 +821,7 @@ mod tests {
             commit_id: CommitId(13),
             timestamp_ms: 1002,
             written_keys: vec![],
+            deleted_ranges: vec![],
             full_branch_invalidation: true,
             rewound: false,
         };
@@ -788,6 +852,7 @@ mod tests {
                     commit_id: CommitId(11),
                     timestamp_ms: 0,
                     written_keys: vec![key],
+                    deleted_ranges: vec![],
                     full_branch_invalidation: false,
                     rewound: false,
                 })
@@ -931,6 +996,7 @@ mod tests {
                             commit_id: CommitId(2),
                             timestamp_ms: 0,
                             written_keys: written,
+                            deleted_ranges: vec![],
                             full_branch_invalidation: rng.random_ratio(1, 20),
                             rewound: false,
                         };
@@ -944,9 +1010,11 @@ mod tests {
                         if let Some(subs) = reg.by_branch.read().unwrap().get(branch)
                             && !ev.full_branch_invalidation
                         {
-                            let mut each: Vec<_> = (subs.check_each(&ev.written_keys).into_iter())
-                                .map(|id| id.to_string())
-                                .collect();
+                            let mut each: Vec<_> = (subs
+                                .check_each(&ev.written_keys, &ev.deleted_ranges)
+                                .into_iter())
+                            .map(|id| id.to_string())
+                            .collect();
                             each.sort();
                             assert_eq!(each, want, "seed {seed} step {step}");
                         }
@@ -1024,6 +1092,7 @@ mod tests {
                     commit_id: CommitId(2),
                     timestamp_ms: 0,
                     written_keys: written,
+                    deleted_ranges: vec![],
                     full_branch_invalidation: false,
                     rewound: false,
                 };
@@ -1058,5 +1127,47 @@ mod tests {
             index.containing(&key(n + 5), &mut found);
             assert_eq!(found, [&SubId::from(n.to_string())]);
         }
+    }
+
+    #[test]
+    fn delete_range_commit_event_wakes_only_matching_subscriptions() {
+        let reg = ReactiveRegistry::new();
+
+        let mut rs_pt = ReadSet::new("main", CommitId(1));
+        rs_pt.record_key(b"\x02\x00\x00\x00\x01row42".to_vec());
+        reg.register("sub_pt", rs_pt);
+
+        let mut rs_range = ReadSet::new("main", CommitId(1));
+        rs_range.record_range(
+            Some(b"\x02\x00\x00\x00\x01a".to_vec()),
+            Some(b"\x02\x00\x00\x00\x01z".to_vec()),
+        );
+        reg.register("sub_range", rs_range);
+
+        let mut rs_other_tbl = ReadSet::new("main", CommitId(1));
+        rs_other_tbl.record_key(b"\x02\x00\x00\x00\x02row42".to_vec());
+        rs_other_tbl.record_range(
+            Some(b"\x02\x00\x00\x00\x02".to_vec()),
+            Some(b"\x02\x00\x00\x00\x03".to_vec()),
+        );
+        reg.register("sub_other_tbl", rs_other_tbl);
+
+        let mut rs_other_branch = ReadSet::new("dev", CommitId(1));
+        rs_other_branch.record_key(b"\x02\x00\x00\x00\x01row42".to_vec());
+        reg.register("sub_other_branch", rs_other_branch);
+
+        let ev = CommitEvent {
+            branch: "main".into(),
+            commit_id: CommitId(2),
+            timestamp_ms: 100,
+            written_keys: vec![],
+            deleted_ranges: vec![KeyRange::new(
+                Some(b"\x02\x00\x00\x00\x01".to_vec()),
+                Some(b"\x02\x00\x00\x00\x02".to_vec()),
+            )],
+            full_branch_invalidation: false,
+            rewound: false,
+        };
+        assert_eq!(reg.match_commit(&ev), vec!["sub_pt", "sub_range"]);
     }
 }

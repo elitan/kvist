@@ -482,3 +482,167 @@ async fn zero_rpo_wal_frame_streaming_kack_failover_stale_fencing_and_verify() {
     assert!(report.errors.is_empty());
     assert!(report.commits > 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_range_wal_standby_and_crash_recovery_term_zero_and_nonzero() {
+    for term in [0u64, 3u64] {
+        let dir = TempDir::new().unwrap();
+        let prim_dir = dir.path().join("primary");
+        let stby_dir = dir.path().join("standby");
+
+        let prim_db = KvistDb::open(&prim_dir).unwrap();
+        prim_db
+            .store()
+            .set_cluster_id(0xDEAD_BEEF_0000_0000u128 | u128::from(term))
+            .unwrap();
+        if term > 0 {
+            prim_db.store().promote_to_primary(term).unwrap();
+        }
+        prim_db
+            .execute(
+                "CREATE TABLE t (id INT PRIMARY KEY, a INT, note TEXT);
+                 CREATE INDEX idx_a ON t (a);
+                 CREATE TABLE dropped (id INT PRIMARY KEY, v INT);
+                 CREATE TABLE keep (id INT PRIMARY KEY, v TEXT);
+                 INSERT INTO t VALUES (1, 10, 'old1'), (2, 20, 'old2'), (3, 30, 'old3');
+                 INSERT INTO dropped VALUES (1, 100), (2, 200);
+                 INSERT INTO keep VALUES (1, 'stay');",
+            )
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let prim_addr = listener.local_addr().unwrap();
+        let (prim_stop_tx, prim_stop_rx) = watch::channel(false);
+        let primary_srv =
+            ReplicationPrimary::new(prim_db.store().clone()).with_secret("delrange-ha-secret");
+        let watermark = primary_srv.standby_watermark();
+        let prim_task = tokio::spawn(async move {
+            let _ = primary_srv.serve(listener, prim_stop_rx).await;
+        });
+
+        let (stby_stop_tx, stby_stop_rx) = watch::channel(false);
+        let follower = WalStandbyReplica::new(prim_addr, &stby_dir)
+            .with_secret("delrange-ha-secret")
+            .spawn_follower(Duration::from_millis(20), stby_stop_rx);
+
+        let init_lsn = prim_db.store().current_lsn();
+        watermark
+            .wait_for_lsn(term, init_lsn, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        // Now stream DDL commits containing WAL `KvOp::DeleteRange` (tag 3): TRUNCATE, DROP INDEX,
+        // and DROP TABLE, interleaved with normal inserts so replay order is verified.
+        prim_db
+            .execute(
+                "TRUNCATE TABLE t;
+                 INSERT INTO t VALUES (10, 100, 'fresh1'), (20, 200, 'fresh2');
+                 DROP INDEX idx_a;
+                 DROP TABLE dropped;
+                 INSERT INTO keep VALUES (2, 'after');",
+            )
+            .unwrap();
+
+        let final_lsn = prim_db.store().current_lsn();
+        watermark
+            .wait_for_lsn(term, final_lsn, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let status = follower.status();
+        assert!(
+            status.wal_frames_received > 0,
+            "term={term}: expected DeleteRange commits streamed over KWAL frames, got {status:?}"
+        );
+
+        let _ = stby_stop_tx.send(true);
+        follower.join().await.unwrap();
+        let _ = prim_stop_tx.send(true);
+        let _ = prim_task.await;
+
+        let expected_t = vec![
+            vec![
+                Value::Int64(10),
+                Value::Int64(100),
+                Value::Text("fresh1".into()),
+            ],
+            vec![
+                Value::Int64(20),
+                Value::Int64(200),
+                Value::Text("fresh2".into()),
+            ],
+        ];
+        let expected_keep = vec![
+            vec![Value::Int64(1), Value::Text("stay".into())],
+            vec![Value::Int64(2), Value::Text("after".into())],
+        ];
+
+        // Copy primary files BEFORE dropping (simulates crash with un-checkpointed WAL tag 3).
+        let crash_prim_dir = dir.path().join("crash_primary");
+        std::fs::create_dir_all(&crash_prim_dir).unwrap();
+        for name in ["kvist.data", "kvist.wal"] {
+            std::fs::copy(prim_dir.join(name), crash_prim_dir.join(name)).unwrap();
+        }
+        drop(prim_db);
+
+        // 1. Standby (reopening its WAL with DeleteRange tag 3 at `term`) matches primary.
+        let stby_store = KvistStore::open(&stby_dir, StoreConfig::default()).unwrap();
+        {
+            let mut s = Session::new(stby_store.clone(), "main");
+            assert_eq!(
+                s.execute_sql("SELECT id, a, note FROM t ORDER BY id")
+                    .unwrap()[0]
+                    .rows,
+                expected_t,
+                "term={term}: standby rows in t"
+            );
+            assert_eq!(
+                s.execute_sql("SELECT id, v FROM keep ORDER BY id").unwrap()[0].rows,
+                expected_keep,
+                "term={term}: standby rows in keep"
+            );
+            let err = s.execute_sql("SELECT * FROM dropped").unwrap_err();
+            assert_eq!(
+                err.sqlstate(),
+                "42P01",
+                "term={term}: dropped table must be gone on standby"
+            );
+        }
+        drop(stby_store);
+        let stby_report = verify_dir(&stby_dir).expect("verify standby dir");
+        assert!(
+            stby_report.ok,
+            "term={term}: standby verify failed: {stby_report:?}"
+        );
+
+        // 2. Crash recovery of un-checkpointed primary WAL with DeleteRange tag 3 at `term`.
+        let crash_report = verify_dir(&crash_prim_dir).expect("verify uncheckpointed crash dir");
+        assert!(
+            crash_report.ok,
+            "term={term}: crash verify failed: {crash_report:?}"
+        );
+        let crash_store = KvistStore::open(&crash_prim_dir, StoreConfig::default()).unwrap();
+        {
+            let mut s = Session::new(crash_store.clone(), "main");
+            assert_eq!(
+                s.execute_sql("SELECT id, a, note FROM t ORDER BY id")
+                    .unwrap()[0]
+                    .rows,
+                expected_t,
+                "term={term}: crash-recovered rows in t"
+            );
+            assert_eq!(
+                s.execute_sql("SELECT id, v FROM keep ORDER BY id").unwrap()[0].rows,
+                expected_keep,
+                "term={term}: crash-recovered rows in keep"
+            );
+            let err = s.execute_sql("SELECT * FROM dropped").unwrap_err();
+            assert_eq!(
+                err.sqlstate(),
+                "42P01",
+                "term={term}: dropped table must be gone after crash"
+            );
+        }
+        drop(crash_store);
+    }
+}
