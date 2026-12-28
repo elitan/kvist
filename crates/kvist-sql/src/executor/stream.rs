@@ -8,12 +8,15 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use kvist_store::PAGE_SIZE;
+
 use super::describe::{columns_of, settle_types};
 use super::known_values::only_needs_row_and_values;
 use super::ordered::{
     IndexWalk, has_odd_keys, is_float, is_sortable_column, plan_index_walk, tag_with_odd_keys,
 };
 use super::select::star_columns;
+use super::stream_cores::{MOST_PARTS, Reader};
 use super::stream_join::{FIRST_ROWS, Joined, ROWS_PER_RESULT, allocated, may_stream_join};
 use super::*;
 use crate::eval::effective_now_us;
@@ -79,6 +82,16 @@ pub struct RowStream {
     pub(super) joined: Option<Box<Joined>>,
     /// Did most rows of the last part meet the conditions?
     keeps_most: bool,
+    /// May other threads read rows?
+    may_share: bool,
+    /// How many parts to read next. 0 before the first one, which this thread reads.
+    parts: usize,
+    /// About how many rows one part has.
+    rows_per_part: usize,
+    /// How many rows the client still wants for now, if it does not take all.
+    needed: Option<usize>,
+    /// What failed after the last rows that were given.
+    failed: Option<SqlError>,
     params: Vec<Value>,
     branch: String,
     now_us: i64,
@@ -108,12 +121,21 @@ pub(super) enum Output {
 impl RowStream {
     /// Was the last row read?
     pub fn is_done(&self) -> bool {
-        self.source.is_none() && !self.joined.as_ref().is_some_and(|j| j.is_open)
+        let is_open = self.joined.as_ref().is_some_and(|j| j.is_open);
+        self.source.is_none() && !is_open && self.failed.is_none()
+    }
+
+    /// The client only wants this many rows for now. So the next part is not much larger.
+    pub fn needs_only(&mut self, rows: usize) {
+        self.needed = Some(rows);
     }
 
     /// The next rows. There may be none even if [`Self::is_done`] was false.
     pub(super) fn next_part(&mut self, interrupt: &Interrupt) -> SqlResult<Vec<Vec<Value>>> {
         interrupt.check()?;
+        if let Some(e) = self.failed.take() {
+            return Err(e);
+        }
         let mut out = Vec::new();
         // Where the columns of `table` are in a row.
         let start = self.joined.as_ref().map_or(0, |j| j.start);
@@ -138,19 +160,43 @@ impl RowStream {
             types: &self.types[own.clone()],
             ..env
         };
-        // The other columns are only decoded for rows that meet the conditions. If most of them do, it
-        // is faster to go through each row once.
-        let at_once = self.keeps_most;
         let mut checked = vec![false; self.wanted.len()];
         for (_, condition) in &self.conditions {
             mark_columns(condition, own_env.col_names, &mut checked);
         }
-        let others: Vec<bool> = (self.wanted.iter().zip(&checked))
-            .map(|(wanted, checked)| *wanted && !checked)
-            .collect();
-        let wanted_end = columns_end(&self.wanted);
-        let checked_end = columns_end(&checked);
-        let others_end = columns_end(&others);
+        let decode = Decode::new(&self.decoder, &self.wanted, checked, self.keeps_most);
+        // With a limit, it is only known after all rows before it whether a row is needed.
+        let takes_all = self.skip == 0 && self.limit.is_none();
+        let parts = match self.needed.take() {
+            Some(rows) => (self.parts).min(rows.div_ceil(self.rows_per_part.max(1))),
+            None => self.parts,
+        };
+        if parts > 0
+            && takes_all
+            && self.may_share
+            && let Some(Source::Table((start, end), false)) = &self.source
+        {
+            let reader = Reader {
+                snapshot: &self.snapshot,
+                decode: &decode,
+                conditions: &self.conditions,
+                outputs: &self.outputs,
+                types: &self.columns,
+                columns: &columns,
+                env: &env,
+                interrupt,
+            };
+            let range = (start.as_deref(), end.as_deref());
+            let round = reader.round(range, parts)?;
+            self.rows_per_part = round.rows.len() / round.parts;
+            self.parts = match round.has_large_rows {
+                true => 1,
+                false => (2 * parts).min(MOST_PARTS),
+            };
+            self.keeps_most = decode.is_better_at_once(round.seen, round.kept);
+            (self.source, self.failed) = (round.rest, round.failed);
+            return Ok(round.rows);
+        }
         let max_bytes = PART_BYTES.load(Relaxed);
         let mut bytes = 0;
         // Of one table: rows read, and those that meet the conditions.
@@ -192,18 +238,7 @@ impl RowStream {
                 return Ok(false);
             }
             let own_row = &mut row[own.clone()];
-            let decode_others = |own_row: &mut [Value]| match others_end {
-                0 => Ok(()),
-                end => (self.decoder).decode_into_mask(raw, &others, end, own_row),
-            };
-            // If that fails, it may be for a value of a row that is left out.
-            let has_all = at_once
-                && (self.decoder)
-                    .decode_into_mask(raw, &self.wanted, wanted_end, own_row)
-                    .is_ok();
-            if !has_all && checked_end > 0 {
-                (self.decoder).decode_into_mask(raw, &checked, checked_end, own_row)?;
-            }
+            let has_all = decode.start(raw, own_row)?;
             let Some(joined) = &mut self.joined else {
                 seen += 1;
                 if !all_hold(&self.conditions, &row, &env)? {
@@ -211,7 +246,7 @@ impl RowStream {
                 }
                 kept += 1;
                 if !has_all {
-                    decode_others(&mut row)?;
+                    decode.others(raw, &mut row)?;
                 }
                 if give.row(&mut row, None)? > 0 {
                     bytes += raw.len();
@@ -229,7 +264,9 @@ impl RowStream {
                     true
                 }
             };
-            decode_others(own_row)?;
+            if !has_all {
+                decode.others(raw, own_row)?;
+            }
             joined.begin(failed);
             Ok(give_joined(joined, &mut row, &mut give, &mut bytes)?
                 && bytes < max_bytes
@@ -268,22 +305,17 @@ impl RowStream {
             },
         };
         self.source = rest.filter(|_| self.limit != Some(0));
-        self.keeps_most = others_end > 0 && checked_end > 0 && 4 * kept > 3 * seen;
+        self.keeps_most = decode.is_better_at_once(seen, kept);
         if let Some(joined) = &mut self.joined {
             joined.row = row;
         }
-        let has_right_types = |rows: &mut [Vec<Value>]| {
-            let known = (self.columns.iter()).map(|c| (c.name.clone(), Some(c.data_type.clone())));
-            settle_types(known.collect(), rows) == self.columns
+        // The first parts are small, so that little is read for nothing if the client wants no more.
+        self.parts = match bytes > out.len().saturating_mul(PAGE_SIZE) {
+            true => 1,
+            false => 2,
         };
-        if !has_right_types(&mut out) {
-            cast_intervals(&self.columns, &mut out)?;
-            if !has_right_types(&mut out) {
-                return Err(SqlError::internal(
-                    "a value does not have the type of its column",
-                ));
-            }
-        }
+        self.rows_per_part = out.len();
+        settle(&self.columns, &mut out)?;
         Ok(out)
     }
 
@@ -330,23 +362,98 @@ impl RowStream {
     }
 }
 
+/// Decodes the wanted columns of a row, those of the conditions first. The others only matter if the row
+/// meets these.
+pub(super) struct Decode<'a> {
+    decoder: &'a RowDecoder,
+    /// Each with one past its last column.
+    wanted: (&'a [bool], usize),
+    checked: (Vec<bool>, usize),
+    others: (Vec<bool>, usize),
+    /// If most rows meet the conditions, it is faster to go through each row once.
+    at_once: bool,
+}
+
+impl<'a> Decode<'a> {
+    fn new(decoder: &'a RowDecoder, wanted: &'a [bool], checked: Vec<bool>, at_once: bool) -> Self {
+        let others: Vec<bool> = (wanted.iter().zip(&checked))
+            .map(|(wanted, checked)| *wanted && !checked)
+            .collect();
+        Self {
+            decoder,
+            wanted: (wanted, columns_end(wanted)),
+            checked: {
+                let end = columns_end(&checked);
+                (checked, end)
+            },
+            others: {
+                let end = columns_end(&others);
+                (others, end)
+            },
+            at_once,
+        }
+    }
+
+    /// Decode what the conditions need. True if the other columns are there as well.
+    pub(super) fn start(&self, raw: &[u8], row: &mut [Value]) -> SqlResult<bool> {
+        // If that fails, it may be for a value of a row that is left out.
+        let (wanted, end) = self.wanted;
+        if self.at_once && (self.decoder.decode_into_mask(raw, wanted, end, row)).is_ok() {
+            return Ok(true);
+        }
+        if self.checked.1 > 0 {
+            (self.decoder).decode_into_mask(raw, &self.checked.0, self.checked.1, row)?;
+        }
+        Ok(false)
+    }
+
+    pub(super) fn others(&self, raw: &[u8], row: &mut [Value]) -> SqlResult<()> {
+        match self.others.1 {
+            0 => Ok(()),
+            end => (self.decoder).decode_into_mask(raw, &self.others.0, end, row),
+        }
+    }
+
+    /// Is one step better for the next part, if `kept` of the `seen` rows met the conditions?
+    fn is_better_at_once(&self, seen: usize, kept: usize) -> bool {
+        self.checked.1 > 0 && self.others.1 > 0 && 4 * kept > 3 * seen
+    }
+}
+
+/// Make sure that the values have the types that the client was told.
+pub(super) fn settle(columns: &[ColumnInfo], rows: &mut [Vec<Value>]) -> SqlResult<()> {
+    let has_right_types = |rows: &mut [Vec<Value>]| {
+        let known = (columns.iter()).map(|c| (c.name.clone(), Some(c.data_type.clone())));
+        settle_types(known.collect(), rows) == columns
+    };
+    if !has_right_types(rows) {
+        cast_intervals(columns, rows)?;
+        if !has_right_types(rows) {
+            return Err(SqlError::internal(
+                "a value does not have the type of its column",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// One past the last of `columns`.
 fn columns_end(columns: &[bool]) -> usize {
     columns.iter().rposition(|&c| c).map_or(0, |i| i + 1)
 }
 
 /// Puts rows in the result.
-struct Give<'a> {
-    outputs: &'a [Output],
-    env: &'a RowEnv<'a>,
-    skip: &'a mut usize,
-    limit: &'a mut Option<usize>,
-    out: &'a mut Vec<Vec<Value>>,
+pub(super) struct Give<'a> {
+    pub(super) outputs: &'a [Output],
+    pub(super) env: &'a RowEnv<'a>,
+    pub(super) skip: &'a mut usize,
+    pub(super) limit: &'a mut Option<usize>,
+    pub(super) out: &'a mut Vec<Vec<Value>>,
 }
 
 impl Give<'_> {
     /// Returns about how large the values are, at least 1, or 0 if `OFFSET` skips the row.
-    fn row(&mut self, row: &mut [Value], joined: Option<&Joined>) -> SqlResult<usize> {
+    pub(super) fn row(&mut self, row: &mut [Value], joined: Option<&Joined>) -> SqlResult<usize> {
         if *self.skip > 0 {
             *self.skip -= 1;
             return Ok(0);
@@ -404,7 +511,7 @@ fn cast_intervals(columns: &[ColumnInfo], rows: &mut [Vec<Value>]) -> SqlResult<
 }
 
 /// What is left of a range after `key`.
-fn rest_of(
+pub(super) fn rest_of(
     start: Option<Vec<u8>>,
     end: Option<Vec<u8>>,
     mut key: Vec<u8>,
@@ -1099,6 +1206,11 @@ impl Session {
             limit: None,
             joined: None,
             keeps_most: false,
+            may_share: false,
+            parts: 0,
+            rows_per_part: 0,
+            needed: None,
+            failed: None,
             params: params.to_vec(),
             branch: self.branch.clone(),
             // The clock of the statement, also outside of a transaction.
@@ -1149,6 +1261,7 @@ impl Session {
             used.fill(true);
         }
         stream.wanted = used;
+        stream.may_share = stream.needs_only_rows();
 
         let first = match stream.next_part(&self.interrupt) {
             Ok(rows) => rows,

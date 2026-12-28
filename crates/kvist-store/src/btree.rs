@@ -767,6 +767,36 @@ pub fn btree_collect_range_subtrees(
     Ok(frontier)
 }
 
+/// A key about `leaves` leaves after `start`, to cut a long range there. `None` if `end`, or that of the
+/// tree, comes first. Reads one page of each level above the leaves, and one leaf.
+pub(crate) fn btree_key_after(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    leaves: usize,
+) -> Result<Option<Vec<u8>>> {
+    let (mut pid, mut depth) = (root, 0);
+    // Where the page ends that was read last, and the key in it.
+    let (mut page_end, mut key) = (None, None);
+    while pid != 0 {
+        check_depth(pid, depth)?;
+        depth += 1;
+        let page = cache.get(io, pid)?;
+        if page.kind() != PageKind::Internal {
+            break;
+        }
+        let child = start.map_or(0, |s| page.internal_find_child(s).0);
+        let key_of = |i: usize| (i < page.entry_count()).then(|| page.internal_key(i).to_vec());
+        key = key_of(child + leaves.max(1) - 1).or_else(|| page_end.clone());
+        page_end = key_of(child).or(page_end);
+        pid = page.internal_child_at(child);
+    }
+    // Always further on, also in a damaged tree.
+    Ok(key.filter(|k| start.is_none_or(|s| s < &k[..]) && end.is_none_or(|e| &k[..] < e)))
+}
+
 /// How long it takes to scan some subtrees.
 #[derive(Debug, PartialEq)]
 pub(crate) struct ScanWork {

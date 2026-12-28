@@ -690,6 +690,34 @@ async fn portals_that_are_not_read_to_the_end() {
     assert!(!kinds[at..].contains(&b'D'), "{at} of {}", kinds.len());
 }
 
+/// Several threads read ahead of the client. It only hears of an error once it asks for that row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_portal_gets_all_rows_before_an_error() {
+    let _alone = alone(16 * 1024).await;
+    let srv = start().await;
+    let mut c = Raw::connect(&srv).await;
+    c.run(
+        "CREATE TABLE t (id INT PRIMARY KEY, v TEXT);
+         INSERT INTO t SELECT i, repeat('x', 200) FROM generate_series(1, 3000) i",
+    )
+    .await;
+    let sql = "SELECT id FROM t WHERE 10 / (id - 2000) < 50";
+    let list = |ids: std::ops::RangeInclusive<i32>| ids.map(|i| i.to_string()).collect::<Vec<_>>();
+    let fetch = |max| Batch::default().execute("a", max).sync();
+    for _ in 0..5 {
+        c.run("BEGIN").await;
+        let begin = Batch::default().parse(sql).bind("a", 0);
+        let mut found = c.ask(begin.execute("a", 1).sync()).await;
+        for max in [600, 1, 1200, 197] {
+            found.extend(c.ask(fetch(max)).await);
+        }
+        assert_eq!((ids(&found), code(&found)), (list(1..=1999), None));
+        let msgs = c.ask(fetch(1)).await;
+        assert_eq!((rows(&msgs), code(&msgs).as_deref()), (0, Some("22012")));
+        c.run("ROLLBACK").await;
+    }
+}
+
 async fn wait_until_gone(srv: &Server, pid: i32) {
     let since = Instant::now();
     while srv.telemetry.sessions().iter().any(|s| s.pid == pid) {

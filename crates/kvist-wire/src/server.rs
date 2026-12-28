@@ -1433,6 +1433,9 @@ impl Portal {
                 break;
             }
             let Some(stream) = rest else { break };
+            if max > 0 {
+                stream.needs_only(max - sent);
+            }
             let part = link.next_part(session, running, stream, sent).await;
             let is_done = stream.is_done();
             match part {

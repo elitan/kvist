@@ -16,9 +16,9 @@ use crate::btree::{
     Shorten, TreeCheck, btree_bulk_put_sorted, btree_collect_range_subtrees,
     btree_count_exclusive_pages, btree_delete, btree_diff, btree_estimate_range,
     btree_flatten_if_high, btree_for_each_difference, btree_for_each_range,
-    btree_for_each_range_rev, btree_get, btree_get_with, btree_put, btree_range_limit,
-    btree_range_rev_limit, btree_rough_range_size, btree_scan_work, btree_split_keys,
-    btree_three_way_merge, collect_reachable_pages, read_meta_blob,
+    btree_for_each_range_rev, btree_get, btree_get_with, btree_key_after, btree_put,
+    btree_range_limit, btree_range_rev_limit, btree_rough_range_size, btree_scan_work,
+    btree_split_keys, btree_three_way_merge, collect_reachable_pages, read_meta_blob,
 };
 use crate::busy_cores::{BusyCore, in_parts, most_threads};
 use crate::cache::{CacheBudget, FxHashMap, PageCache};
@@ -2456,6 +2456,82 @@ impl ReadSnapshot {
         });
         done.sort_unstable_by_key(|(i, _)| *i);
         done.into_iter().map(|(_, res)| res).collect()
+    }
+
+    /// Read the beginning of a long range with up to `threads` threads, as many as there are free cores.
+    /// `None`, and nothing read, if there is only this one.
+    ///
+    /// Each thread calls `scan` with the next piece of about `leaves` leaves and its number, until one
+    /// of them returns `false`. All pieces that were begun are ended, and no thread is left after that.
+    /// Returns what `scan` made of them in key order, and where the rest of the range starts.
+    #[allow(clippy::type_complexity)]
+    pub fn scan_pieces<T: Send>(
+        &self,
+        (start, end): (Option<&[u8]>, Option<&[u8]>),
+        leaves: usize,
+        threads: usize,
+        scan: impl Fn(usize, (Option<&[u8]>, Option<&[u8]>)) -> (T, bool) + Sync,
+    ) -> Option<(Vec<T>, Option<Vec<u8>>)> {
+        struct Left {
+            /// Where the next piece starts, or `None` after the last one.
+            start: Option<Option<Vec<u8>>>,
+            pieces: usize,
+        }
+        let own_core = BusyCore::own();
+        let helpers: Vec<BusyCore> = (1..threads).map_while(|_| BusyCore::if_free()).collect();
+        if helpers.is_empty() {
+            return None;
+        }
+        let left = Mutex::new(Left {
+            start: Some(start.map(<[u8]>::to_vec)),
+            pieces: 0,
+        });
+        let is_over = AtomicBool::new(false);
+        let next_piece = || {
+            let mut left = left.lock();
+            if is_over.load(Ordering::Relaxed) {
+                return None;
+            }
+            let start = left.start.take()?;
+            let (io, cache) = (&*self.shared.data_io, &*self.shared.cache);
+            // If a page cannot be read, the scan fails there as well, in its turn.
+            let cut = btree_key_after(io, cache, self.root_page, start.as_deref(), end, leaves);
+            let cut = cut.unwrap_or(None);
+            left.start = cut.clone().map(Some);
+            left.pieces += 1;
+            Some((left.pieces - 1, start, cut))
+        };
+        let scan_pieces = || {
+            let mut done = Vec::new();
+            while let Some((i, start, cut)) = next_piece() {
+                let (res, goes_on) = scan(i, (start.as_deref(), cut.as_deref().or(end)));
+                if !goes_on {
+                    is_over.store(true, Ordering::Relaxed);
+                }
+                done.push((i, res));
+            }
+            done
+        };
+        let mut done = std::thread::scope(|s| {
+            let scan_pieces = &scan_pieces;
+            let help = |core: BusyCore| {
+                s.spawn(move || {
+                    let _core = core;
+                    scan_pieces()
+                })
+            };
+            let helpers: Vec<_> = helpers.into_iter().map(help).collect();
+            let mut done = in_parts(scan_pieces);
+            // This thread only waits now.
+            drop(own_core);
+            for helper in helpers {
+                done.extend(helper.join().unwrap());
+            }
+            done
+        });
+        done.sort_unstable_by_key(|(i, _)| *i);
+        let done = done.into_iter().map(|(_, res)| res).collect();
+        Some((done, left.into_inner().start.flatten()))
     }
 
     pub fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {

@@ -124,6 +124,7 @@ mod shown_types;
 mod sliding;
 mod srf;
 mod stream;
+mod stream_cores;
 mod stream_join;
 mod subquery;
 mod table_locks;
