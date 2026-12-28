@@ -132,9 +132,9 @@ fn in_select(select: &mut SelectStmt, names: &[String]) {
     exprs_of(&mut select.projection).for_each(|e| in_expr(e, names));
     let others = (select.distinct_on.iter_mut())
         .chain(&mut select.where_clause)
-        .chain(&mut select.group_by)
         .chain(&mut select.having);
     others.for_each(|e| in_expr(e, names));
+    select.for_each_group_expr_mut(&mut |e| in_expr(e, names));
     in_from(&mut select.from, &mut select.joins, names);
 }
 

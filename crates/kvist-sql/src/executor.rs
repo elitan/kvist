@@ -162,13 +162,16 @@ pub(crate) use ordered::{OrderedScan, alternatives, is_or, plan_ordered_scan};
 use ordered_join::{FirstTable, Tried};
 pub(crate) use select::explain_hints;
 use select::{
-    Grouping, JoinLimit, OutputPlan, SortKey, check_unambiguous, collect_aggregates, collect_srfs,
-    collect_windows, contains_srf, has_aggregates, merge_using_columns, placeholder,
-    resolve_group_by, rewrite_aggregates, rewrite_srfs, rewrite_windows, rows_limit, scan_limit,
-    star_columns,
+    ExpandedGroupingSets, Grouping, JoinLimit, OutputPlan, SortKey, active_columns_for_set,
+    canonical, check_unambiguous, collect_aggregates, collect_groupings, collect_srfs,
+    collect_windows, column_of, contains_srf, expand_grouping_sets, has_aggregates,
+    has_grouping_funcs, is_grouping_call, merge_using_columns, placeholder, resolve_group_by,
+    rewrite_aggregates, rewrite_grouping_exprs, rewrite_groupings, rewrite_srfs, rewrite_windows,
+    rows_limit, scan_limit, star_columns,
 };
 pub(crate) use select::{
-    contains_aggregate, contains_window, for_each_child, for_each_child_mut, is_aggregate_call,
+    contains_aggregate, contains_grouping, contains_window, for_each_child, for_each_child_mut,
+    is_aggregate_call,
 };
 use sequences::{UsedSequences, save_sequence, sequence_columns};
 pub(crate) use sequences::{for_each_sequence_name, is_sequence_function};
@@ -5628,6 +5631,7 @@ impl Session {
                 joins: Vec::new(),
                 where_clause: None,
                 group_by: Vec::new(),
+                group_by_distinct: false,
                 having: None,
             })),
             order_by: outer_q.order_by.clone(),
@@ -5742,7 +5746,10 @@ impl Session {
         let SetExpr::Select(sel) = &query.body else {
             return Err(unsupported("UNION, INTERSECT, EXCEPT or VALUES"));
         };
-        let computed = |i: &SelectItem| matches!(i, SelectItem::Expr { expr, .. } if contains_aggregate(expr) || contains_window(expr));
+        let computed = |i: &SelectItem| {
+            matches!(i, SelectItem::Expr { expr, .. }
+                if contains_aggregate(expr) || contains_grouping(expr) || contains_window(expr))
+        };
         if sel.distinct
             || !sel.group_by.is_empty()
             || sel.having.is_some()
@@ -6260,6 +6267,7 @@ impl Session {
         if !self.outer().is_empty()
             || self.read_all_columns.get()
             || !has_aggregates(sel)
+            || !sel.is_plain_group_by()
             || self.is_tracking_reads()
             || self.needs_ctid.get()
             || sel.distinct
@@ -6273,7 +6281,7 @@ impl Session {
             if let SelectItem::Expr { expr, .. } = item {
                 let mut aggs = Vec::new();
                 collect_aggregates(expr, &mut aggs);
-                if contains_window(expr) || contains_srf(expr) {
+                if contains_grouping(expr) || contains_window(expr) || contains_srf(expr) {
                     return Ok(None);
                 }
                 for a in &aggs {
@@ -7259,12 +7267,10 @@ impl Session {
                 SelectItem::Expr { expr, .. } => Some(expr),
                 _ => None,
             });
-            for e in (items.chain(&sel.where_clause))
-                .chain(&sel.group_by)
-                .chain(&sel.having)
-            {
+            for e in items.chain(&sel.where_clause).chain(&sel.having) {
                 check_unambiguous(e, &col_bindings)?;
             }
+            sel.try_for_each_group_expr(&mut |e| check_unambiguous(e, &col_bindings))?;
         }
 
         // 2. Apply any remaining (unpushed) WHERE conjuncts (compiled when possible!)
@@ -7449,21 +7455,49 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
-        let group_by = resolve_group_by(sel, names)?;
-        self.check_grouping(sel, &group_by, names, ctes)?;
         let outer_aggs = (outer_aggs.iter())
             .map(|e| Ok(self.resolve_expr(e, names, types, ctes)?.into_owned()))
             .collect::<SqlResult<Vec<Expr>>>()?;
-        let (columns, rows) = self.exec_vectorized_aggregation(
-            sel,
-            &group_by,
-            &outer_aggs,
-            names,
-            types,
-            rows,
-            params,
-            ctes,
-        )?;
+        let has_outer_grouping = outer_aggs.iter().any(is_grouping_call);
+        let (columns, rows) =
+            if sel.is_plain_group_by() && !has_grouping_funcs(sel) && !has_outer_grouping {
+                let group_by = resolve_group_by(sel, names)?;
+                self.check_grouping(sel, &group_by, &group_by, &outer_aggs, names, ctes)?;
+                self.exec_vectorized_aggregation(
+                    sel,
+                    &group_by,
+                    &outer_aggs,
+                    names,
+                    types,
+                    rows,
+                    params,
+                    ctes,
+                )?
+            } else {
+                let expanded = expand_grouping_sets(sel, names)?;
+                let common_exprs: Vec<Expr> = (0..expanded.all_exprs.len())
+                    .filter(|idx| expanded.sets.iter().all(|s| s.contains(idx)))
+                    .map(|idx| expanded.all_exprs[idx].clone())
+                    .collect();
+                self.check_grouping(
+                    sel,
+                    &expanded.all_exprs,
+                    &common_exprs,
+                    &outer_aggs,
+                    names,
+                    ctes,
+                )?;
+                self.exec_grouping_sets_aggregation(
+                    sel,
+                    &expanded,
+                    &outer_aggs,
+                    names,
+                    types,
+                    rows,
+                    params,
+                    ctes,
+                )?
+            };
         Ok((columns, apply_distinct(sel, rows)))
     }
 
@@ -9926,10 +9960,12 @@ impl Session {
         &self,
         sel: &SelectStmt,
         group_by: &[Expr],
+        common_group_by: &[Expr],
+        outer_aggs: &[Expr],
         bindings: &[(Option<String>, String)],
         ctes: &CteMap,
     ) -> SqlResult<()> {
-        let mut grouping = Grouping::new(group_by, bindings);
+        let mut grouping = Grouping::new_with_common(group_by, common_group_by, bindings);
         for tf in sel.from.iter().chain(sel.joins.iter().map(|j| &j.right)) {
             if let TableFactor::Table {
                 schema,
@@ -9941,6 +9977,11 @@ impl Session {
                 && let Some(table) = self.resolve_table_cached(schema.as_deref(), name)?
             {
                 grouping.add_table(alias.as_ref().unwrap_or(name), &table);
+            }
+        }
+        for oa in outer_aggs {
+            if is_grouping_call(oa) {
+                grouping.check(oa)?;
             }
         }
         if let Some(h) = &sel.having {
@@ -10256,6 +10297,516 @@ impl Session {
             .map(|item| match item {
                 SelectItem::Expr { expr, alias } => SelectItem::Expr {
                     expr: rewrite_aggregates(expr, &agg_exprs[..own_aggs]),
+                    alias: (alias.clone()).or_else(|| Some(default_expr_name(expr))),
+                },
+                other => other.clone(),
+            })
+            .collect();
+        self.project_items(
+            &items, &ext_names, &ext_types, &ext_rows, None, params, ctes,
+        )
+    }
+
+    /// Aggregation with `GROUPING SETS` / `ROLLUP` / `CUBE` / `GROUP BY ()` / `GROUP BY DISTINCT`
+    /// or `GROUPING(...)` bitmask expressions.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn exec_grouping_sets_aggregation(
+        &self,
+        sel: &SelectStmt,
+        expanded: &ExpandedGroupingSets,
+        outer_aggs: &[Expr],
+        col_bindings: &[(Option<String>, String)],
+        col_types: &[DataType],
+        rows: &[Vec<Value>],
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
+        let outer = self.outer();
+
+        let mut agg_exprs: Vec<Expr> = Vec::new();
+        let mut grouping_funcs: Vec<Expr> = Vec::new();
+        let mut seen_gfuncs: HashSet<String> = HashSet::new();
+        let mut add_gfuncs = |expr: &Expr| {
+            let mut found = Vec::new();
+            collect_groupings(expr, &mut found);
+            for gf in found {
+                if seen_gfuncs.insert(format!("{gf:?}")) {
+                    grouping_funcs.push(gf);
+                }
+            }
+        };
+        for item in &sel.projection {
+            if let SelectItem::Expr { expr, .. } = item {
+                collect_aggregates(expr, &mut agg_exprs);
+                add_gfuncs(expr);
+            }
+        }
+        if let Some(h) = &sel.having {
+            collect_aggregates(h, &mut agg_exprs);
+            add_gfuncs(h);
+        }
+        let own_aggs = agg_exprs.len();
+        let own_gfuncs = grouping_funcs.len();
+        // Outer hoisted entries (`placeholder("outer", i)`) may be either aggregates or `GROUPING(...)`.
+        let mut outer_agg_slots: Vec<(usize, usize)> = Vec::new();
+        let mut outer_gfunc_slots: Vec<(usize, usize)> = Vec::new();
+        for (outer_i, oa) in outer_aggs.iter().enumerate() {
+            if is_grouping_call(oa) {
+                let gf_idx = grouping_funcs.len();
+                grouping_funcs.push(oa.clone());
+                outer_gfunc_slots.push((outer_i, gf_idx));
+            } else {
+                let agg_idx = agg_exprs.len();
+                agg_exprs.push(oa.clone());
+                outer_agg_slots.push((outer_i, agg_idx));
+            }
+        }
+
+        // Base tables in FROM/JOIN for PK functional dependency tracking per grouping set.
+        let mut pk_tables: Vec<(String, Arc<TableSchema>)> = Vec::new();
+        for tf in sel.from.iter().chain(sel.joins.iter().map(|j| &j.right)) {
+            if let TableFactor::Table {
+                schema,
+                name,
+                alias,
+                ..
+            } = tf
+                && !(schema.is_none() && ctes.contains_key(&name.to_ascii_lowercase()))
+                && let Some(table) = self.resolve_table_cached(schema.as_deref(), name)?
+            {
+                pk_tables.push((alias.as_ref().unwrap_or(name).clone(), table));
+            }
+        }
+
+        // Non-column grouping expressions that reference columns (e.g. `a + b`, `lower(dept)`) get
+        // placeholder slots so rolled-up sets evaluate them to NULL while active sets expose the
+        // computed group key. Column-free constants (`1`, `'foo'`, `1 + 1`) are skipped so they
+        // never rewrite unrelated constants in SELECT/HAVING (matching PG's `search_indexed_tlist_for_non_var`).
+        let mut non_col_exprs: Vec<(usize, usize)> = Vec::new();
+        let mut expr_slots: Vec<(String, usize)> = Vec::new();
+        for (expr_idx, gexpr) in expanded.all_exprs.iter().enumerate() {
+            let mut has_col = false;
+            for_each_column(gexpr, &mut |_, _| has_col = true);
+            if has_col && column_of(gexpr, col_bindings).is_none() {
+                let slot = non_col_exprs.len();
+                non_col_exprs.push((expr_idx, slot));
+                expr_slots.push((expanded.all_canon[expr_idx].clone(), slot));
+            }
+        }
+
+        // Pre-evaluate every distinct grouping expression ONCE per input row.
+        let compiled_all_groups: Vec<Option<CompiledExpr>> = expanded
+            .all_exprs
+            .iter()
+            .map(|ge| compile_expr(ge, col_bindings, params))
+            .collect();
+        let mut row_gvals: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+        let mut row_ghashes: Vec<Vec<HashableValue>> = Vec::with_capacity(rows.len());
+        if !expanded.all_exprs.is_empty() {
+            for r in rows {
+                self.interrupt.tick()?;
+                let mut vals = Vec::with_capacity(expanded.all_exprs.len());
+                let mut hashes = Vec::with_capacity(expanded.all_exprs.len());
+                for (ge, compiled) in expanded.all_exprs.iter().zip(&compiled_all_groups) {
+                    let v = if let Some(ce) = compiled {
+                        ce.eval_val(r)?
+                    } else {
+                        let env = RowEnv {
+                            col_names: col_bindings,
+                            values: r,
+                            types: col_types,
+                            params,
+                            active_branch: &self.branch,
+                            outer: &outer,
+                        };
+                        self.eval_expr_full(ge, &env, ctes)?
+                    };
+                    hashes.push(HashableValue::from_value(&v));
+                    vals.push(v);
+                }
+                row_gvals.push(vals);
+                row_ghashes.push(hashes);
+            }
+        }
+
+        let empty_env = RowEnv::empty(params, &self.branch);
+        let has_special_agg = agg_exprs.iter().any(|ae| match ae {
+            Expr::Function {
+                filter, order_by, ..
+            } => filter.is_some() || !order_by.is_empty() || takes_pairs(ae, &empty_env),
+            _ => false,
+        });
+        let compiled_aggs: Option<Vec<Option<CompiledExpr>>> = if has_special_agg {
+            None
+        } else {
+            agg_exprs
+                .iter()
+                .map(|ae| {
+                    if let Expr::Function { args, .. } = ae {
+                        if matches!(args.first(), Some(Expr::Wildcard) | None) {
+                            Some(None)
+                        } else {
+                            compile_expr(&args[0], col_bindings, params).map(Some)
+                        }
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        // Extended schema: [table cols..., non-col grp slots..., gfunc slots..., agg slots...]
+        let mut ext_names = col_bindings.to_vec();
+        let mut ext_types = col_types.to_vec();
+        let grp_offset = ext_names.len();
+        for &(expr_idx, slot) in &non_col_exprs {
+            let known = self.with_types(col_bindings, col_types, ctes, |env| {
+                static_type(&expanded.all_exprs[expr_idx], env)
+            });
+            ext_names.push((None, placeholder("grp", slot)));
+            ext_types.push(known.unwrap_or(DataType::Text));
+        }
+        for j in 0..grouping_funcs.len() {
+            let name = outer_gfunc_slots
+                .iter()
+                .find_map(|&(outer_i, gf_idx)| (gf_idx == j).then(|| placeholder("outer", outer_i)))
+                .unwrap_or_else(|| placeholder("gfunc", j));
+            ext_names.push((None, name));
+            ext_types.push(DataType::Int4);
+        }
+        let agg_offset = ext_names.len();
+        for (i, agg) in agg_exprs.iter().enumerate() {
+            let known = self.with_types(col_bindings, col_types, ctes, |env| static_type(agg, env));
+            let name = outer_agg_slots
+                .iter()
+                .find_map(|&(outer_i, agg_idx)| {
+                    (agg_idx == i).then(|| placeholder("outer", outer_i))
+                })
+                .unwrap_or_else(|| placeholder("agg", i));
+            ext_names.push((None, name));
+            ext_types.push(known.unwrap_or(DataType::Text));
+        }
+
+        let rewrite_expr = |e: &Expr| {
+            let e = rewrite_aggregates(e, &agg_exprs[..own_aggs]);
+            let e = rewrite_groupings(&e, &grouping_funcs[..own_gfuncs]);
+            rewrite_grouping_exprs(&e, &expr_slots, col_bindings)
+        };
+        let rewrite_direct_arg = |e: &Expr| {
+            let e = rewrite_groupings(e, &grouping_funcs[..own_gfuncs]);
+            rewrite_grouping_exprs(&e, &expr_slots, col_bindings)
+        };
+        let having = sel.having.as_ref().map(rewrite_expr);
+
+        let mut ext_rows: Vec<Vec<Value>> = Vec::new();
+        for set_indices in &expanded.sets {
+            self.interrupt.tick()?;
+            let active_cols =
+                active_columns_for_set(&expanded.all_exprs, set_indices, col_bindings, &pk_tables);
+            let gfunc_vals: Vec<Value> = grouping_funcs
+                .iter()
+                .map(|gf| {
+                    let Expr::Grouping(args) = gf else {
+                        return Value::Int64(0);
+                    };
+                    let mut mask: i64 = 0;
+                    for arg in args {
+                        let canon = canonical(arg, col_bindings);
+                        let active = set_indices
+                            .iter()
+                            .any(|&idx| expanded.all_canon[idx] == canon);
+                        mask = (mask << 1) | i64::from(!active);
+                    }
+                    Value::Int64(mask)
+                })
+                .collect();
+
+            if rows.is_empty() {
+                // PG semantics: an empty grouping set `()` emits 1 row on 0 input rows;
+                // non-empty grouping sets emit 0 rows on 0 input rows.
+                if !set_indices.is_empty() {
+                    continue;
+                }
+                let mut prefix = Vec::with_capacity(agg_offset);
+                prefix.extend(std::iter::repeat_n(Value::Null, col_bindings.len()));
+                prefix.extend(std::iter::repeat_n(Value::Null, non_col_exprs.len()));
+                prefix.extend(gfunc_vals.iter().cloned());
+                let mut states = Vec::with_capacity(agg_exprs.len());
+                for ae in &agg_exprs {
+                    let mut state = make_agg_state(ae, &empty_env);
+                    if let Some(fraction) = fraction_argument(ae) {
+                        let rewritten = rewrite_direct_arg(fraction);
+                        let env = RowEnv {
+                            col_names: &ext_names[..agg_offset],
+                            values: &prefix,
+                            types: &ext_types[..agg_offset],
+                            params,
+                            active_branch: &self.branch,
+                            outer: &outer,
+                        };
+                        state.set_fraction(self.eval_expr_full(&rewritten, &env, ctes)?);
+                    }
+                    states.push(state);
+                }
+                let mut row = Vec::with_capacity(ext_names.len());
+                row.extend(prefix);
+                for state in states {
+                    row.push(state.finalize()?);
+                }
+                if let Some(h) = &having {
+                    let env = RowEnv {
+                        col_names: &ext_names,
+                        values: &row,
+                        types: &ext_types,
+                        params,
+                        active_branch: &self.branch,
+                        outer: &outer,
+                    };
+                    if self.eval_expr_full(h, &env, ctes)?.as_bool()? != Some(true) {
+                        continue;
+                    }
+                }
+                ext_rows.push(row);
+                continue;
+            }
+
+            let mut groups: HashMap<GroupKey, (usize, Vec<AggState>)> = HashMap::new();
+            let mut group_order: Vec<GroupKey> = Vec::new();
+
+            if let Some(ca) = &compiled_aggs {
+                let mut gkey_buf = Vec::with_capacity(set_indices.len());
+                for (r_idx, r) in rows.iter().enumerate() {
+                    self.interrupt.tick()?;
+                    gkey_buf.clear();
+                    for &idx in set_indices {
+                        gkey_buf.push(row_ghashes[r_idx][idx].clone());
+                    }
+                    let gkey = GroupKey(gkey_buf.clone());
+                    let entry = groups.entry(gkey.clone()).or_insert_with(|| {
+                        group_order.push(gkey);
+                        let states = agg_exprs
+                            .iter()
+                            .map(|ae| make_agg_state(ae, &empty_env))
+                            .collect();
+                        (r_idx, states)
+                    });
+                    for (st, ac) in entry.1.iter_mut().zip(ca.iter()) {
+                        match ac {
+                            None => st.update(&Value::Int64(1))?,
+                            Some(ce) => {
+                                if let Some(n) = ce.eval_i64(r) {
+                                    st.update(&Value::Int64(n))?;
+                                } else {
+                                    let av = ce.eval_val(r)?;
+                                    st.update(&av)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut grouped_rows: HashMap<GroupKey, Vec<usize>> = HashMap::new();
+                let mut gkey_buf = Vec::with_capacity(set_indices.len());
+                for (r_idx, _) in rows.iter().enumerate() {
+                    self.interrupt.tick()?;
+                    gkey_buf.clear();
+                    for &idx in set_indices {
+                        gkey_buf.push(row_ghashes[r_idx][idx].clone());
+                    }
+                    let gkey = GroupKey(gkey_buf.clone());
+                    grouped_rows
+                        .entry(gkey.clone())
+                        .or_insert_with(|| {
+                            group_order.push(gkey);
+                            Vec::new()
+                        })
+                        .push(r_idx);
+                }
+
+                for gkey in &group_order {
+                    let r_indices = &grouped_rows[gkey];
+                    let first_idx = r_indices[0];
+                    let mut states = Vec::with_capacity(agg_exprs.len());
+                    for ae in &agg_exprs {
+                        let mut st = make_agg_state(ae, &empty_env);
+                        let is_pair = takes_pairs(ae, &empty_env);
+                        if let Expr::Function {
+                            args,
+                            filter,
+                            order_by,
+                            ..
+                        } = ae
+                        {
+                            let ordered_indices: Vec<usize> = if order_by.is_empty() {
+                                r_indices.clone()
+                            } else {
+                                let mut keyed: Vec<(Vec<Value>, usize)> =
+                                    Vec::with_capacity(r_indices.len());
+                                for &ri in r_indices {
+                                    self.interrupt.tick()?;
+                                    let env = RowEnv {
+                                        col_names: col_bindings,
+                                        values: &rows[ri],
+                                        types: col_types,
+                                        params,
+                                        active_branch: &self.branch,
+                                        outer: &outer,
+                                    };
+                                    let mut ks = Vec::with_capacity(order_by.len());
+                                    for ob in order_by {
+                                        ks.push(self.eval_expr_full(&ob.expr, &env, ctes)?);
+                                    }
+                                    keyed.push((ks, ri));
+                                }
+                                keyed.sort_by(|(ka, _), (kb, _)| {
+                                    for (i, ob) in order_by.iter().enumerate() {
+                                        let cmp = compare_order_values(
+                                            &ka[i],
+                                            &kb[i],
+                                            ob.asc,
+                                            ob.nulls_first,
+                                        );
+                                        if cmp != Ordering::Equal {
+                                            return cmp;
+                                        }
+                                    }
+                                    Ordering::Equal
+                                });
+                                keyed.into_iter().map(|(_, ri)| ri).collect()
+                            };
+
+                            for ri in ordered_indices {
+                                self.interrupt.tick()?;
+                                let env = RowEnv {
+                                    col_names: col_bindings,
+                                    values: &rows[ri],
+                                    types: col_types,
+                                    params,
+                                    active_branch: &self.branch,
+                                    outer: &outer,
+                                };
+                                if let Some(fexpr) = filter
+                                    && self.eval_expr_full(fexpr, &env, ctes)?.as_bool()?
+                                        != Some(true)
+                                {
+                                    continue;
+                                }
+                                if is_pair {
+                                    let kv = self.eval_expr_full(&args[0], &env, ctes)?;
+                                    let vv = self.eval_expr_full(&args[1], &env, ctes)?;
+                                    st.update_pair(&kv, &vv)?;
+                                } else if matches!(args.first(), Some(Expr::Wildcard) | None) {
+                                    st.update(&Value::Int64(1))?;
+                                } else {
+                                    let av = self.eval_expr_full(&args[0], &env, ctes)?;
+                                    st.update(&av)?;
+                                }
+                            }
+                        }
+                        if let Some(fraction) = fraction_argument(ae) {
+                            let mut prefix = Vec::with_capacity(agg_offset);
+                            for (ci, val) in rows[first_idx].iter().enumerate() {
+                                prefix.push(if active_cols[ci] {
+                                    val.clone()
+                                } else {
+                                    Value::Null
+                                });
+                            }
+                            for &(expr_idx, _) in &non_col_exprs {
+                                if set_indices.contains(&expr_idx) {
+                                    prefix.push(row_gvals[first_idx][expr_idx].clone());
+                                } else {
+                                    prefix.push(Value::Null);
+                                }
+                            }
+                            prefix.extend(gfunc_vals.iter().cloned());
+                            let rewritten = rewrite_direct_arg(fraction);
+                            let env = RowEnv {
+                                col_names: &ext_names[..agg_offset],
+                                values: &prefix,
+                                types: &ext_types[..agg_offset],
+                                params,
+                                active_branch: &self.branch,
+                                outer: &outer,
+                            };
+                            st.set_fraction(self.eval_expr_full(&rewritten, &env, ctes)?);
+                        }
+                        states.push(st);
+                    }
+                    groups.insert(gkey.clone(), (first_idx, states));
+                }
+            }
+
+            for gkey in group_order {
+                let Some((first_idx, states)) = groups.remove(&gkey) else {
+                    continue;
+                };
+                let mut row = Vec::with_capacity(ext_names.len());
+                for (ci, val) in rows[first_idx].iter().enumerate() {
+                    row.push(if active_cols[ci] {
+                        val.clone()
+                    } else {
+                        Value::Null
+                    });
+                }
+                for &(expr_idx, _) in &non_col_exprs {
+                    if set_indices.contains(&expr_idx) {
+                        row.push(row_gvals[first_idx][expr_idx].clone());
+                    } else {
+                        row.push(Value::Null);
+                    }
+                }
+                row.extend(gfunc_vals.iter().cloned());
+                for state in states {
+                    row.push(state.finalize()?);
+                }
+                if let Some(h) = &having {
+                    let env = RowEnv {
+                        col_names: &ext_names,
+                        values: &row,
+                        types: &ext_types,
+                        params,
+                        active_branch: &self.branch,
+                        outer: &outer,
+                    };
+                    if self.eval_expr_full(h, &env, ctes)?.as_bool()? != Some(true) {
+                        continue;
+                    }
+                }
+                ext_rows.push(row);
+            }
+        }
+
+        // Infer dynamic types for any non-column grouping exprs or aggregates without a static type.
+        for &(expr_idx, slot) in &non_col_exprs {
+            if self
+                .with_types(col_bindings, col_types, ctes, |env| {
+                    static_type(&expanded.all_exprs[expr_idx], env)
+                })
+                .is_none()
+            {
+                let i = grp_offset + slot;
+                if let Some(v) = ext_rows.iter().map(|r| &r[i]).find(|v| !v.is_null()) {
+                    ext_types[i] = v.data_type();
+                }
+            }
+        }
+        for (i, agg) in agg_exprs.iter().enumerate() {
+            if self
+                .with_types(col_bindings, col_types, ctes, |env| static_type(agg, env))
+                .is_none()
+            {
+                let col_i = agg_offset + i;
+                if let Some(v) = ext_rows.iter().map(|r| &r[col_i]).find(|v| !v.is_null()) {
+                    ext_types[col_i] = v.data_type();
+                }
+            }
+        }
+
+        let items: Vec<SelectItem> = (sel.projection.iter())
+            .map(|item| match item {
+                SelectItem::Expr { expr, alias } => SelectItem::Expr {
+                    expr: rewrite_expr(expr),
                     alias: (alias.clone()).or_else(|| Some(default_expr_name(expr))),
                 },
                 other => other.clone(),
@@ -13005,6 +13556,7 @@ pub(crate) fn default_expr_name(expr: &Expr) -> String {
                 .filter(|(_, strong)| *strong)
                 .or_else(|| Some(("case".into(), false))),
             Expr::ArrayLiteral(_) => strong("array"),
+            Expr::Grouping(_) => strong("grouping"),
             Expr::Exists { negated: false, .. } => strong("exists"),
             Expr::Subquery(q) => {
                 let mut body = &q.body;

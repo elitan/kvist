@@ -172,11 +172,13 @@ fn rewrite_set_expr_merge_action(
                 .distinct_on
                 .iter_mut()
                 .chain(&mut sel.where_clause)
-                .chain(&mut sel.group_by)
                 .chain(&mut sel.having)
             {
                 rewrite_expr_merge_action(e, placeholder_col, replaced)?;
             }
+            sel.try_for_each_group_expr_mut(&mut |e| {
+                rewrite_expr_merge_action(e, placeholder_col, replaced)
+            })?;
             for join in &mut sel.joins {
                 if let Some(e) = &mut join.on {
                     rewrite_expr_merge_action(e, placeholder_col, replaced)?;

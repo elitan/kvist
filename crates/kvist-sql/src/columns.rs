@@ -195,6 +195,7 @@ impl<'a> UsedNames<'a> {
             joins: _,
             where_clause: _,
             group_by,
+            group_by_distinct: _,
             having,
         } = s;
         self.exprs(distinct_on);
@@ -205,7 +206,10 @@ impl<'a> UsedNames<'a> {
                 SelectItem::Expr { expr, alias: _ } => self.expr(expr),
             }
         }
-        self.exprs(group_by.iter().chain(having));
+        for g in group_by {
+            g.for_each_expr(&mut |e| self.expr(e));
+        }
+        self.exprs(having);
     }
 
     fn joins(&mut self, joins: &'a [Join]) {
@@ -371,7 +375,7 @@ impl<'a> UsedNames<'a> {
                     self.window(over);
                 }
             }
-            Expr::ArrayLiteral(items) => self.exprs(items),
+            Expr::ArrayLiteral(items) | Expr::Grouping(items) => self.exprs(items),
         }
     }
 

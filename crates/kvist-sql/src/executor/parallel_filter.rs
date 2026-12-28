@@ -475,6 +475,7 @@ fn is_row_expr(e: &Expr, names: &[(Option<String>, String)], depth: usize) -> bo
             function_id: None,
         } if order_by.is_empty() && is_row_function(name, args.len()) => DEPTH_OF_FUNCTION,
         Expr::Function { .. }
+        | Expr::Grouping(_)
         | Expr::InSubquery { .. }
         | Expr::Exists { .. }
         | Expr::Subquery(_)

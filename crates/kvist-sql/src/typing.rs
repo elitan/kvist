@@ -1002,6 +1002,7 @@ fn type_of(expr: &Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> Option<T> {
             Some(t @ T::Array(_)) => t,
             t => T::Array(Box::new(t.unwrap_or(T::Text))),
         }),
+        Expr::Grouping(_) => Some(T::Int4),
     }
 }
 

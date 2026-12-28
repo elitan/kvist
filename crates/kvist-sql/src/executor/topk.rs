@@ -213,6 +213,7 @@ fn is_pure_row_expr(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> b
         }
         Expr::Wildcard
         | Expr::Default
+        | Expr::Grouping(_)
         | Expr::Subquery(_)
         | Expr::InSubquery { .. }
         | Expr::Exists { .. } => false,

@@ -485,6 +485,7 @@ impl Session {
                     right: Box::new(right),
                 }),
                 group_by: Vec::new(),
+                group_by_distinct: false,
                 having: None,
             })),
             order_by: Vec::new(),

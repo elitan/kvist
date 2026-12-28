@@ -4,9 +4,9 @@
 use std::borrow::Cow;
 
 use crate::ast::{
-    ColumnDef, Cte, CteBody, Expr, FrameBound, FrameExclusion, Join, JoinType, LockWaitPolicy,
-    OrderByExpr, Query, RowLockMode, SelectItem, SelectStmt, SetExpr, TableFactor, UnaryOp,
-    WindowSpec,
+    ColumnDef, Cte, CteBody, Expr, FrameBound, FrameExclusion, GroupingElement, GroupingSetExpr,
+    Join, JoinType, LockWaitPolicy, OrderByExpr, Query, RowLockMode, SelectItem, SelectStmt,
+    SetExpr, TableFactor, UnaryOp, WindowSpec,
 };
 use crate::builtins::is_builtin;
 use crate::catalog::format_expr_sql;
@@ -105,11 +105,11 @@ fn with_short_names(query: &Query) -> Cow<'_, Query> {
     });
     for expr in items
         .chain(&mut select.where_clause)
-        .chain(&mut select.group_by)
         .chain(&mut select.having)
     {
         shorten(expr, &table, &|_| true);
     }
+    select.for_each_group_expr_mut(&mut |expr| shorten(expr, &table, &|_| true));
     for expr in
         (select.distinct_on.iter_mut()).chain(query.order_by.iter_mut().map(|o| &mut o.expr))
     {
@@ -230,13 +230,43 @@ fn format_select(select: &SelectStmt) -> String {
         sql.push_str(&format!("\n  WHERE {}", format_expr_sql(filter)));
     }
     if !select.group_by.is_empty() {
-        let keys = list(&select.group_by, ", ", format_expr_sql);
-        sql.push_str(&format!("\n  GROUP BY {keys}"));
+        let distinct = if select.group_by_distinct {
+            "DISTINCT "
+        } else {
+            ""
+        };
+        let keys = list(&select.group_by, ", ", format_grouping_element);
+        sql.push_str(&format!("\n  GROUP BY {distinct}{keys}"));
     }
     if let Some(filter) = &select.having {
         sql.push_str(&format!("\n HAVING {}", format_expr_sql(filter)));
     }
     sql
+}
+
+fn format_grouping_element(elem: &GroupingElement) -> String {
+    let format_item = |exprs: &Vec<Expr>| match exprs.as_slice() {
+        [single] => format_expr_sql(single),
+        _ => format!("({})", list(exprs, ", ", format_expr_sql)),
+    };
+    match elem {
+        GroupingElement::Expr(e) => format_expr_sql(e),
+        GroupingElement::Set(GroupingSetExpr::Tuple(exprs)) => {
+            format!("({})", list(exprs, ", ", format_expr_sql))
+        }
+        GroupingElement::Set(GroupingSetExpr::Rollup(items)) => {
+            format!("ROLLUP({})", list(items, ", ", format_item))
+        }
+        GroupingElement::Set(GroupingSetExpr::Cube(items)) => {
+            format!("CUBE({})", list(items, ", ", format_item))
+        }
+        GroupingElement::Set(GroupingSetExpr::GroupingSets(elems)) => {
+            format!(
+                "GROUPING SETS({})",
+                list(elems, ", ", format_grouping_element)
+            )
+        }
+    }
 }
 
 fn format_from(from: &[TableFactor], joins: &[Join]) -> String {
@@ -415,6 +445,7 @@ pub(crate) fn format_query_expr(expr: &Expr) -> Option<String> {
                 op.symbol()
             )
         }
+        Expr::Grouping(args) => format!("GROUPING({})", list(args, ", ", format_expr_sql)),
         _ => return None,
     })
 }
