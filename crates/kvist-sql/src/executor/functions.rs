@@ -2267,6 +2267,7 @@ impl Session {
         let types = self.param_types.take();
         let subqueries = self.subqueries.take();
         let index_use = self.index_use.take();
+        let names_exist = self.names_exist.take();
         let needs_ctid = self.needs_ctid.get();
         let ctid_use = self.set_ctid_use(CtidUse::default());
         let inserting = self.inserting.take();
@@ -2281,6 +2282,7 @@ impl Session {
         self.set_ctid_use(ctid_use);
         self.needs_ctid.set(needs_ctid);
         self.index_use.set(index_use);
+        self.names_exist.set(names_exist);
         self.subqueries.replace(subqueries);
         self.param_types.replace(types);
         self.outer_scope.replace(outer);
@@ -3133,6 +3135,7 @@ impl Session {
         let types = self.param_types.replace(params.types.clone());
         let subqueries = self.subqueries.take();
         let index_use = self.index_use.take();
+        let names_exist = self.names_exist.take();
         let needs_ctid = self.needs_ctid.get();
         let ctid_use = self.set_ctid_use(CtidUse::default());
         let result = f();
@@ -3140,6 +3143,7 @@ impl Session {
         self.param_types.replace(types);
         self.subqueries.replace(subqueries);
         self.index_use.set(index_use);
+        self.names_exist.set(names_exist);
         self.set_ctid_use(ctid_use);
         self.needs_ctid.set(needs_ctid);
         result
@@ -3219,6 +3223,7 @@ impl Session {
         self.outer_scope.take();
         self.subqueries.get_mut().clear();
         self.index_use.take();
+        self.names_exist.take();
         self.set_ctid_use(CtidUse::default());
         // Earlier statements of the function could have changed them.
         let _zone_guard = self.use_time_zone();
@@ -3338,6 +3343,7 @@ impl Session {
             enums_of_views: RefCell::default(),
             subqueries: RefCell::default(),
             index_use: Cell::default(),
+            names_exist: Cell::default(),
             pending_locks: RefCell::default(),
             needs_ctid: Cell::new(false),
             ctid_use: RefCell::default(),

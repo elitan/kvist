@@ -1090,7 +1090,7 @@ impl Session {
             split_and_conjuncts(w, &mut conjuncts);
         }
         stream.conditions = (self
-            .compile_conditions(conjuncts, names, params)
+            .compile_conditions(conjuncts, names, params, None)
             .into_iter())
         .map(|(compiled, e)| (compiled, e.clone()))
         .collect();

@@ -506,7 +506,7 @@ impl Session {
         if let Some(wc) = p.where_clause {
             split_and_conjuncts(wc, &mut conjuncts);
         }
-        let conditions = self.compile_conditions(conjuncts, p.names, p.params);
+        let conditions = self.compile_conditions(conjuncts, p.names, p.params, None);
         let compiled_order: Vec<Option<CompiledExpr>> = resolved_order
             .iter()
             .map(|e| compile_expr(e, p.names, p.params))
