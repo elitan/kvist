@@ -41,6 +41,11 @@ impl Held {
         own <= JOIN_MEMORY.per_query.load(Relaxed) && all <= JOIN_MEMORY.per_server.load(Relaxed)
     }
 
+    /// What it holds now.
+    pub(super) fn now(&self) -> usize {
+        self.0.load(Relaxed)
+    }
+
     pub(super) fn free(&self, bytes: usize) {
         self.0.fetch_sub(bytes, Relaxed);
         JOIN_MEMORY.used.fetch_sub(bytes, Relaxed);
@@ -100,6 +105,16 @@ pub(super) struct HashedRows {
 }
 
 impl HashedRows {
+    /// The first row with `key`. The others follow in `next`.
+    pub(super) fn find(&self, key: &HashableValue) -> Option<u32> {
+        self.first.get(key).copied()
+    }
+
+    /// How many rows there are.
+    pub(super) fn len(&self) -> usize {
+        self.next.len()
+    }
+
     pub(super) fn row(&self, row: u32) -> &[Value] {
         let start = row as usize * self.width;
         &self.values[start..start + self.width]

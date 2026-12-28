@@ -621,6 +621,9 @@ mod tests {
     }
 
     /// The `count(*)` that `sql` returns, and the most rows that a step of its comma join built.
+    /// With this, a query joins its tables before it groups them, see `join_groups`.
+    const USUAL: &str = "count(DISTINCT 1)";
+
     fn count(s: &mut Session, sql: &str) -> (String, usize) {
         MOST_ROWS.set(0);
         let res = s.execute_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -955,7 +958,7 @@ mod tests {
                 ("l FULL JOIN r ON r.k = l.k", &all),
             ] {
                 KEPT_ROWS.set(0);
-                let sql = format!("SELECT count(*) FROM {from}");
+                let sql = format!("SELECT count(*), {USUAL} FROM {from}");
                 let rows = count(&mut s, &sql).0;
                 let n = KEPT_ROWS.get();
                 assert!(kept.contains(&n), "{n} rows: {begin} {sql}");
@@ -998,7 +1001,7 @@ mod tests {
             ),
         ] {
             KEPT_ROWS.set(0);
-            let sql = format!("SELECT count(*) FROM {from}");
+            let sql = format!("SELECT count(*), {USUAL} FROM {from}");
             assert_eq!(count(&mut s, &sql).0, rows.to_string(), "{sql}");
             // The keys of the other table may let some more rows pass.
             let n = KEPT_ROWS.get();

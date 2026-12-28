@@ -24,6 +24,9 @@ const TIMES_LARGER: u64 = 2;
 /// result is not that large.
 pub(super) const ROWS_PER_RESULT: usize = 10;
 
+/// After how many pairs of rows to look whether they become rows of the result.
+const MOST_PAIRS: usize = 50_000;
+
 /// After how many rows of a table to look at [`ROWS_PER_RESULT`].
 pub(super) const FIRST_ROWS: usize = 2_000;
 
@@ -31,14 +34,16 @@ pub(super) const FIRST_ROWS: usize = 2_000;
 const SAMPLED_ROWS: usize = 500;
 
 /// A table that is joined to those before it.
-struct Step {
+pub(super) struct Step {
     /// A `LEFT JOIN`
-    keeps_all: bool,
+    pub(super) keeps_all: bool,
     /// Columns of the joined row that have the key.
     keys: Vec<(usize, JoinKeys)>,
-    rows: HashedRows,
+    pub(super) rows: HashedRows,
+    /// The columns of the joined row that a hashed one has.
+    pub(super) columns: Vec<usize>,
     /// Which value of a hashed row goes where in the joined one, for expressions and other keys.
-    fill: Vec<(usize, usize)>,
+    pub(super) fill: Vec<(usize, usize)>,
     /// What is left of `ON`, if it has to be known here whether there is a match.
     on: Vec<Check>,
     /// Conditions that need this table and those before it.
@@ -55,69 +60,77 @@ struct Place {
     has_match: bool,
 }
 
-/// The tables that are joined to the one that a [`RowStream`] reads.
-pub(super) struct Joined {
-    /// Where the columns of that table start in a joined row.
-    pub(super) start: usize,
-    steps: Vec<Step>,
+/// The tables that are joined to the one that is read, for all threads that read it.
+pub(super) struct Steps {
+    pub(super) steps: Vec<Step>,
     /// The conditions that were checked before all tables were joined, for when one of them failed. If
     /// the row has no match in a later table, that is no error.
     again: Vec<Check>,
     /// The same for those on one joined table alone. Empty if its rows have met all of them.
     on_hashed: Vec<Check>,
-    has_failed: bool,
-    /// The joined row, only with the values that expressions and keys need.
-    pub(super) row: Vec<Value>,
-    places: Vec<Place>,
-    /// May the row that was read last have more matches?
-    pub(super) is_open: bool,
-    /// How many rows were read, and how many joined ones they gave.
-    pub(super) seen: (usize, usize),
-    _held: Held,
+    /// Can the usual way still run if this one is slower?
+    pub(super) may_give_up: bool,
 }
 
-impl Joined {
-    /// Begin with the matches of the row that is in `row` now. `failed` if a condition on it did.
+/// Where a thread is in the matches of the row that it read last.
+#[derive(Default)]
+pub(super) struct Matches {
+    has_failed: bool,
+    places: Vec<Place>,
+    /// Pairs that needed another table to be a match, for [`Self::is_wasteful`].
+    tried: usize,
+    found: usize,
+}
+
+impl Matches {
+    /// Begin with the matches of another row. `failed` if a condition on it did.
     pub(super) fn begin(&mut self, failed: bool) {
-        self.is_open = true;
         self.places.clear();
         self.has_failed = failed;
     }
 
-    /// Go on to the next match. `false` after the last one.
-    pub(super) fn next_match(
+    /// Go on to the next match of the row that is in `row`. `false` after the last one.
+    pub(super) fn next(
         &mut self,
+        joined: &Steps,
         row: &mut [Value],
         env: &RowEnv<'_>,
         interrupt: &Interrupt,
     ) -> SqlResult<bool> {
         loop {
-            if !self.next_pair(row, env, interrupt)? {
-                self.is_open = false;
+            if !self.next_pair(joined, row, env, interrupt)? {
                 return Ok(false);
             }
-            let again = self.has_failed.then_some(&self.again);
-            let conditions = again.into_iter().flatten().chain(&self.on_hashed);
+            let again = self.has_failed.then_some(&joined.again);
+            let conditions = again.into_iter().flatten().chain(&joined.on_hashed);
             if all_hold(conditions, row, env)? {
-                self.seen.1 += 1;
+                self.found += 1;
                 return Ok(true);
             }
         }
     }
 
+    /// Have nearly all pairs of rows no match in a later table? The usual way knows that before it makes
+    /// them, see `next_table`.
+    fn is_wasteful(&self) -> bool {
+        self.tried > MOST_PAIRS && self.found < self.tried / ROWS_PER_RESULT
+    }
+
     /// The same without the conditions that have to be checked at the end.
     fn next_pair(
         &mut self,
+        joined: &Steps,
         row: &mut [Value],
         env: &RowEnv<'_>,
         interrupt: &Interrupt,
     ) -> SqlResult<bool> {
+        let steps = &joined.steps;
         if self.places.is_empty() {
-            self.places.push(self.steps[0].find(row)?);
+            self.places.push(steps[0].find(row)?);
         }
         while let Some(last) = self.places.len().checked_sub(1) {
             interrupt.tick()?;
-            let (place, step) = (&mut self.places[last], &self.steps[last]);
+            let (place, step) = (&mut self.places[last], &steps[last]);
             if place.next != NONE {
                 place.row = place.next;
                 place.next = step.rows.next[place.row as usize];
@@ -144,24 +157,68 @@ impl Joined {
                     self.has_failed = true;
                 }
             }
-            match self.steps.get(last + 1) {
-                Some(next) => self.places.push(next.find(row)?),
-                None => return Ok(true),
+            let Some(next) = steps.get(last + 1) else {
+                return Ok(true);
+            };
+            self.tried += 1;
+            if joined.may_give_up && self.is_wasteful() {
+                return Err(SqlError::internal("this join makes too many pairs"));
             }
+            self.places.push(next.find(row)?);
         }
         Ok(false)
     }
 
+    /// Which row of a joined table the current match has. `NONE` for the NULLs of a `LEFT JOIN`.
+    pub(super) fn row_of(&self, step: usize) -> u32 {
+        self.places[step].row
+    }
+}
+
+/// What a [`RowStream`] needs for a join.
+pub(super) struct Joined {
+    /// Where the columns of the table that it reads start in a joined row.
+    pub(super) start: usize,
+    steps: Steps,
+    matches: Matches,
+    /// The joined row, only with the values that expressions and keys need.
+    pub(super) row: Vec<Value>,
+    /// May the row that was read last have more matches?
+    pub(super) is_open: bool,
+    /// How many rows were read, and how many joined ones they gave.
+    pub(super) seen: (usize, usize),
+    _held: Held,
+}
+
+impl Joined {
+    /// Begin with the matches of the row that is in `row` now. `failed` if a condition on it did.
+    pub(super) fn begin(&mut self, failed: bool) {
+        self.is_open = true;
+        self.matches.begin(failed);
+    }
+
+    /// Go on to the next match. `false` after the last one.
+    pub(super) fn next_match(
+        &mut self,
+        row: &mut [Value],
+        env: &RowEnv<'_>,
+        interrupt: &Interrupt,
+    ) -> SqlResult<bool> {
+        self.is_open = self.matches.next(&self.steps, row, env, interrupt)?;
+        self.seen.1 += usize::from(self.is_open);
+        Ok(self.is_open)
+    }
+
     /// Is this certainly the last match of the row that was read?
     pub(super) fn is_last(&self) -> bool {
-        self.places.iter().all(|p| p.next == NONE)
+        self.matches.places.iter().all(|p| p.next == NONE)
     }
 
     /// The value that a joined table has in the current match.
     pub(super) fn value(&self, step: usize, column: usize) -> &Value {
-        match self.places[step].row {
+        match self.matches.row_of(step) {
             NONE => &Value::Null,
-            row => &self.steps[step].rows.row(row)[column],
+            row => &self.steps.steps[step].rows.row(row)[column],
         }
     }
 }
@@ -182,27 +239,139 @@ impl Step {
                 row_key(texts.iter().zip(self.keys.iter().map(|(_, keys)| keys)))
             }
         };
-        let first = key.and_then(|key| self.rows.first.get(&key));
         Ok(Place {
             row: NONE,
-            next: first.copied().unwrap_or(NONE),
+            next: key.and_then(|key| self.rows.find(&key)).unwrap_or(NONE),
             has_match: false,
         })
     }
 }
 
 /// A table of the join.
-struct JoinTable<'q> {
-    qual: &'q str,
-    table: Arc<TableSchema>,
+pub(super) struct JoinTable<'q> {
+    pub(super) qual: &'q str,
+    pub(super) table: Arc<TableSchema>,
     /// Roughly how many it has.
-    rows: u64,
+    pub(super) rows: u64,
     /// Where its columns are in a joined row.
-    columns: std::ops::Range<usize>,
+    pub(super) columns: std::ops::Range<usize>,
     /// A `LEFT JOIN`
-    keeps_all: bool,
+    pub(super) keeps_all: bool,
     /// Conditions of `WHERE` on this table alone.
-    own: Vec<Expr>,
+    pub(super) own: Vec<Expr>,
+}
+
+/// How to join tables by reading the largest one and looking up the rows of the others by a key.
+pub(super) struct JoinPlan<'q> {
+    pub(super) tables: Vec<JoinTable<'q>>,
+    /// The one to read.
+    pub(super) driving: usize,
+    /// How the usual way would read that, and the conditions on it.
+    base: (ScanPlan, Option<Expr>),
+    /// The columns of a joined row.
+    pub(super) names: Vec<(Option<String>, String)>,
+    pub(super) types: Vec<DataType>,
+    /// The other tables in the order in which they are joined.
+    steps: Vec<PlannedStep>,
+    again: Vec<Check>,
+    on_hashed: Vec<Check>,
+    /// Are the joined rows only put in groups, see `join_groups`?
+    pub(super) is_grouped: bool,
+}
+
+/// What becomes a [`Step`].
+struct PlannedStep {
+    table: usize,
+    /// Columns of the joined row that have to be equal: one of the tables before, and one of this table.
+    keys: Vec<(usize, usize, JoinKeys)>,
+    on: Vec<Check>,
+    filter: Vec<Check>,
+}
+
+impl JoinPlan<'_> {
+    pub(super) fn mark(&self, checks: &[Check], used: &mut [bool]) {
+        (checks.iter()).for_each(|(_, c)| stream::mark_columns(c, &self.names, used));
+    }
+
+    /// The columns that a joined row has to have for the join itself.
+    pub(super) fn needed(&self) -> Vec<bool> {
+        let mut needed = vec![false; self.names.len()];
+        for step in &self.steps {
+            for &(l, r, _) in &step.keys {
+                (needed[l], needed[r]) = (true, true);
+            }
+            self.mark(&step.on, &mut needed);
+            self.mark(&step.filter, &mut needed);
+        }
+        needed
+    }
+
+    /// Those to read if a joined row has to have the `needed` ones.
+    pub(super) fn wanted(&self, needed: &[bool]) -> Vec<bool> {
+        let mut wanted = needed.to_vec();
+        self.mark(&self.again, &mut wanted);
+        self.mark(&self.on_hashed, &mut wanted);
+        wanted
+    }
+
+    /// Where the columns of each step are in a joined row.
+    pub(super) fn columns_of_steps(&self) -> impl Iterator<Item = std::ops::Range<usize>> {
+        (self.steps.iter()).map(|s| self.tables[s.table].columns.clone())
+    }
+
+    /// Can rows of a table be looked up by the values of another one?
+    pub(super) fn has_lookup_key(&self) -> bool {
+        let has_key = |c: usize| {
+            (self.tables.iter())
+                .find(|t| t.columns.contains(&c))
+                .is_some_and(|t| is_in_lookup_key(&t.table, c - t.columns.start))
+        };
+        (self.steps.iter().flat_map(|s| &s.keys)).any(|&(l, r, _)| has_key(l) || has_key(r))
+    }
+
+    /// The tables with a filter by whose rows those of the large one could be looked up.
+    pub(super) fn filtered_first(&self) -> impl Iterator<Item = &JoinTable<'_>> {
+        let large = &self.tables[self.driving];
+        let is_key = |&(l, _, _): &(usize, usize, JoinKeys)| {
+            large.columns.contains(&l) && is_in_lookup_key(&large.table, l - large.columns.start)
+        };
+        (self.steps.iter())
+            .filter(move |s| s.keys.iter().any(is_key))
+            .map(|s| &self.tables[s.table])
+            .filter(|t| !t.keeps_all && !t.own.is_empty())
+    }
+
+    /// The columns of tables before a step that always have the same value as one of its own.
+    pub(super) fn twins(&self, step: usize) -> Vec<(usize, usize)> {
+        use DataType::{Int2, Int4, Int8, Text, Uuid};
+        let step = &self.steps[step];
+        let is_same = |&&(l, r, _): &&(usize, usize, JoinKeys)| {
+            self.types[l] == self.types[r]
+                && matches!(self.types[l], Int2 | Int4 | Int8 | Text | Uuid)
+        };
+        match self.tables[step.table].keeps_all {
+            true => Vec::new(),
+            false => (step.keys.iter().filter(is_same))
+                .map(|&(l, r, _)| (l, r))
+                .collect(),
+        }
+    }
+
+    /// Would the usual way start with a table that has few rows left, and look up those of the next one?
+    fn may_start_with(&self, step: &PlannedStep) -> bool {
+        let is_key = |&(l, _, _): &(usize, usize, JoinKeys)| {
+            (self.tables.iter())
+                .find(|t| t.columns.contains(&l))
+                .is_some_and(|t| is_in_lookup_key(&t.table, l - t.columns.start))
+        };
+        !self.is_grouped || step.keys.iter().any(is_key)
+    }
+
+    /// All conditions that are left.
+    pub(super) fn checks(&self) -> impl Iterator<Item = &Check> {
+        let of_steps = self.steps.iter().flat_map(|s| s.on.iter().chain(&s.filter));
+        of_steps.chain(&self.again).chain(&self.on_hashed)
+    }
 }
 
 /// Two columns of a joined row that have to be equal, and the conjunct that says so.
@@ -308,7 +477,7 @@ impl Session {
         let SetExpr::Select(sel) = &query.body else {
             return Ok(None);
         };
-        let Some(mut tables) = self.tables_of_join(sel, &ctes)? else {
+        let Some(tables) = self.tables_of_join(sel, &ctes)? else {
             return Ok(None);
         };
         let Some(driving) = driving_table(&tables) else {
@@ -320,12 +489,133 @@ impl Session {
         if limit.is_some_and(|l| (l.saturating_add(skip) as u64) < others) {
             return Ok(None);
         }
+        let sel = self.with_enum_order(sel, params, &ctes)?;
+        let Some(plan) = self.plan_join(&sel, tables, driving, params, &ctes)? else {
+            return Ok(None);
+        };
+        let table = &plan.tables[driving];
+        let own = table.columns.clone();
+        let Some(order_by) = self.order_of_table(query, table, &plan.names, &ctes)? else {
+            return Ok(None);
+        };
+        for item in &sel.projection {
+            if let SelectItem::Expr { expr, .. } = item {
+                select::check_unambiguous(expr, &plan.names)?;
+            }
+        }
+        let Some((source, snapshot, condition)) =
+            self.source_of_join(table, plan.base.clone(), &order_by, params)?
+        else {
+            return Ok(None);
+        };
+
+        // Without `ORDER BY`, the usual way only starts from a later table for one key that is a
+        // whole number.
+        let is_int = |c: usize| !matches!(plan.types[c], DataType::Text | DataType::Uuid);
+        let has_int_key = |s: &PlannedStep| matches!(s.keys[..], [(l, _, _)] if is_int(l));
+        if driving > 0 && order_by.is_empty() && !plan.steps.iter().all(has_int_key) {
+            return Ok(None);
+        }
+
+        // Another page may be made in the usual way, so rows that tie have to come in the same order.
+        // That is the order of the first table, or not known.
+        if !order_by.is_empty() && (limit.is_some() || skip > 0) {
+            let in_order = driving == 0 && plan.steps.iter().is_sorted_by_key(|s| s.table);
+            let is_sorted_by = |c: &usize| {
+                (order_by.iter())
+                    .any(|ob| select::column_of(&ob.expr, &plan.names[own.clone()]) == Some(*c))
+            };
+            let no_ties = !table.table.primary_key.is_empty()
+                && table.table.primary_key.iter().all(is_sorted_by)
+                && plan.tables.len() == 2;
+            if !in_order && !no_ties {
+                return Ok(None);
+            }
+        }
+
+        let mut stream = self.new_stream(&table.table, (source, snapshot), condition, params);
+        (stream.limit, stream.skip) = (limit, skip);
+        (stream.names, stream.types) = (plan.names.clone(), plan.types.clone());
+        let (names, types) = (&stream.names, &stream.types);
+        stream.conditions = (table.own.iter())
+            .map(|c| (compile_expr(c, &names[own.clone()], params), c.clone()))
+            .collect();
+        let sel = self.resolve_select(&sel, names, types, &ctes)?;
+        let found = self.outputs_of(&sel.projection, (names, types), params, &ctes)?;
+        let Some((outputs, columns)) = found else {
+            return Ok(None);
+        };
+        (stream.outputs, stream.columns) = (outputs, columns);
+
+        // Which columns a joined row has to have, and which others to read.
+        let mut needed = plan.needed();
+        for output in &stream.outputs {
+            if let Output::Expr(output) = output {
+                stream::mark_columns(&output.1, &stream.names, &mut needed);
+            }
+        }
+        let mut wanted = plan.wanted(&needed);
+        let of_outputs = stream::take_unused(&mut stream.outputs, &stream.names);
+        (wanted.iter_mut().zip(of_outputs)).for_each(|(w, used)| *w |= used);
+        if self.read_all_columns.get() {
+            wanted.fill(true);
+        }
+        stream.wanted = wanted[own.clone()].to_vec();
+        if !stream.keeps_many(own.clone(), &self.interrupt)? {
+            return Ok(None);
+        }
+
+        // The places of the columns in the hashed rows.
+        let of_steps =
+            (plan.steps.iter().enumerate()).map(|(i, s)| (i, plan.tables[s.table].columns.clone()));
+        for (step, columns) in of_steps {
+            for output in &mut stream.outputs {
+                if let Output::Take(c) | Output::Copy(c) = output
+                    && columns.contains(c)
+                {
+                    let place = wanted[columns.start..*c].iter().filter(|w| **w).count();
+                    *output = Output::Joined(step, place);
+                }
+            }
+        }
+        let held = Held::default();
+        let Some(steps) = self.hash_tables(plan, (&mut needed, &wanted), params, &held)? else {
+            return Ok(None);
+        };
+        stream.joined = Some(Box::new(Joined {
+            start: own.start,
+            steps,
+            matches: Matches::default(),
+            row: vec![Value::Null; stream.names.len()],
+            is_open: false,
+            seen: (0, 0),
+            _held: held,
+        }));
+
+        let first = stream.next_part(&self.interrupt)?;
+        let (read, found) = stream.joined.as_ref().map_or((0, 0), |j| j.seen);
+        if !stream.is_done() && found < read / ROWS_PER_RESULT {
+            return Ok(None);
+        }
+        let first = QueryResult::rows(stream.columns.clone(), first);
+        Ok(Some((first, (!stream.is_done()).then_some(stream))))
+    }
+
+    /// How to join `tables` by their keys when `driving` is read. `None` if the usual way may be faster, or
+    /// if this cannot be done.
+    pub(super) fn plan_join<'q>(
+        &self,
+        sel: &SelectStmt,
+        mut tables: Vec<JoinTable<'q>>,
+        driving: usize,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Option<JoinPlan<'q>>> {
         let has_left = tables.iter().any(|t| t.keeps_all);
         let names: Vec<_> = (tables.iter())
             .flat_map(|t| column_bindings(&t.table, t.qual))
             .collect();
         let types: Vec<_> = tables.iter().flat_map(|t| column_types(&t.table)).collect();
-        let sel = self.with_enum_order(sel, params, &ctes)?;
 
         // The conjuncts of each `ON`, and those of `WHERE` with the number of tables.
         let mut conjuncts: Vec<(usize, Expr)> = Vec::new();
@@ -342,7 +632,7 @@ impl Session {
                 return Ok(None);
             }
             select::check_unambiguous(condition, names)?;
-            let condition = self.resolve_condition(condition, what, names, types, &ctes)?;
+            let condition = self.resolve_condition(condition, what, names, types, ctes)?;
             // An enum has become a function that looks up its labels.
             if !only_needs_row(&condition) {
                 return Ok(None);
@@ -407,20 +697,6 @@ impl Session {
                 return Ok(None);
             }
         }
-        let Some(order_by) = self.order_of_table(query, &tables[driving], &names, &ctes)? else {
-            return Ok(None);
-        };
-        for item in &sel.projection {
-            if let SelectItem::Expr { expr, .. } = item {
-                select::check_unambiguous(expr, &names)?;
-            }
-        }
-        let Some((source, snapshot, condition)) =
-            self.source_of_join(&tables[driving], base, &order_by, params)?
-        else {
-            return Ok(None);
-        };
-
         // Join the tables in the order of `FROM`, as far as there is a key for them.
         let mut plan: Vec<(usize, Vec<&Equal>)> = Vec::new();
         let mut joined = vec![driving];
@@ -448,38 +724,6 @@ impl Session {
             joined.push(t);
             plan.push((t, keys));
         }
-        // Without `ORDER BY`, the usual way only starts from a later table for one key that is a
-        // whole number.
-        let is_int = |e: &Equal| {
-            types[e.columns.0] != DataType::Text && types[e.columns.0] != DataType::Uuid
-        };
-        if driving > 0
-            && order_by.is_empty()
-            && !plan
-                .iter()
-                .all(|(_, keys)| matches!(keys[..], [key] if is_int(key)))
-        {
-            return Ok(None);
-        }
-
-        // Another page may be made in the usual way, so rows that tie have to come in the same order.
-        // That is the order of the first table, or not known.
-        if !order_by.is_empty() && (limit.is_some() || skip > 0) {
-            let in_order = driving == 0 && plan.iter().is_sorted_by_key(|(t, _)| *t);
-            let table = &tables[driving].table;
-            let is_sorted_by = |c: &usize| {
-                (order_by.iter()).any(|ob| {
-                    select::column_of(&ob.expr, &names[ranges[driving].clone()]) == Some(*c)
-                })
-            };
-            let no_ties = !table.primary_key.is_empty()
-                && table.primary_key.iter().all(is_sorted_by)
-                && tables.len() == 2;
-            if !in_order && !no_ties {
-                return Ok(None);
-            }
-        }
-
         // What is left to check, and where.
         let mut is_key = vec![false; conjuncts.len()];
         for key in plan.iter().flat_map(|(_, keys)| keys) {
@@ -517,87 +761,71 @@ impl Session {
             }
         }
 
-        let driving_table = &tables[driving].table;
-        let mut stream = self.new_stream(driving_table, (source, snapshot), condition, params);
-        (stream.limit, stream.skip) = (limit, skip);
-        (stream.names, stream.types) = (names, types);
-        let (names, types) = (&stream.names, &stream.types);
-        let own_names = &names[tables[driving].columns.clone()];
-        stream.conditions = (tables[driving].own.iter())
-            .map(|c| (compile_expr(c, own_names, params), c.clone()))
-            .collect();
-        let sel = self.resolve_select(&sel, names, types, &ctes)?;
-        let found = self.outputs_of(&sel.projection, (names, types), params, &ctes)?;
-        let Some((outputs, columns)) = found else {
-            return Ok(None);
-        };
-        (stream.outputs, stream.columns) = (outputs, columns);
-
-        // Which columns a joined row has to have, and which others to read.
-        let mark = |checks: &[Check], used: &mut [bool]| {
-            (checks.iter()).for_each(|(_, c)| stream::mark_columns(c, &stream.names, used));
-        };
-        let mut needed = vec![false; stream.names.len()];
-        for key in plan.iter().flat_map(|(_, keys)| keys) {
-            needed[key.columns.0] = true;
-            needed[key.columns.1] = true;
-        }
-        ons.iter()
-            .chain(&filters)
-            .for_each(|on| mark(on, &mut needed));
-        for output in &stream.outputs {
-            if let Output::Expr(output) = output {
-                stream::mark_columns(&output.1, &stream.names, &mut needed);
-            }
-        }
-        let mut wanted = needed.clone();
-        mark(&again, &mut wanted);
-        mark(&on_hashed, &mut wanted);
-        let of_outputs = stream::take_unused(&mut stream.outputs, &stream.names);
-        (wanted.iter_mut().zip(of_outputs)).for_each(|(w, used)| *w |= used);
-        if self.read_all_columns.get() {
-            wanted.fill(true);
-        }
-        stream.wanted = wanted[tables[driving].columns.clone()].to_vec();
-        if !stream.keeps_many(tables[driving].columns.clone(), &self.interrupt)? {
-            return Ok(None);
-        }
-
-        let held = Held::default();
-        let failed = AtomicBool::new(false);
-        let plan: Vec<_> = (plan.into_iter())
-            .map(|(t, keys)| {
-                let own = tables[t].columns.clone();
-                let keys: Vec<(usize, usize, JoinKeys)> = (keys.into_iter())
+        let steps = (plan.into_iter().zip(filters))
+            .map(|((table, keys), filter)| {
+                let own = &ranges[table];
+                let keys = (keys.into_iter())
                     .map(|e| match own.contains(&e.columns.0) {
                         true => (e.columns.1, e.columns.0, e.keys),
                         false => (e.columns.0, e.columns.1, e.keys),
                     })
                     .collect();
-                let wanted: Vec<usize> = own.filter(|c| wanted[*c]).collect();
-                (t, keys, wanted)
+                PlannedStep {
+                    table,
+                    keys,
+                    on: std::mem::take(&mut ons[table]),
+                    filter,
+                }
             })
+            .collect();
+        Ok(Some(JoinPlan {
+            tables,
+            driving,
+            base,
+            names,
+            types,
+            steps,
+            again,
+            on_hashed,
+            is_grouped: false,
+        }))
+    }
+
+    /// Put the other tables of `plan` in memory. `None` if that takes too much, or if the usual way may
+    /// be faster. Of a joined row, only `needed` columns are filled in, and `wanted` ones can be looked up.
+    pub(super) fn hash_tables(
+        &self,
+        plan: JoinPlan<'_>,
+        (needed, wanted): (&mut [bool], &[bool]),
+        params: &[Value],
+        held: &Held,
+    ) -> SqlResult<Option<Steps>> {
+        let failed = AtomicBool::new(false);
+        let driving = &plan.tables[plan.driving];
+        let columns: Vec<Vec<usize>> = (plan.steps.iter())
+            .map(|s| plan.tables[s.table].columns.clone())
+            .map(|own| own.filter(|c| wanted[*c]).collect())
             .collect();
         // Those with a condition come first. If it leaves only a few rows, the usual way starts with
         // them as well, see `filtered_first`, and may not need all of the others.
-        let mut order: Vec<usize> = (0..plan.len()).collect();
-        order.sort_by_key(|&i| tables[plan[i].0].own.is_empty());
-        let mut hashed: Vec<Option<HashedRows>> = plan.iter().map(|_| None).collect();
+        let mut order: Vec<usize> = (0..plan.steps.len()).collect();
+        order.sort_by_key(|&i| plan.tables[plan.steps[i].table].own.is_empty());
+        let mut hashed: Vec<Option<HashedRows>> = order.iter().map(|_| None).collect();
         for i in order {
-            let (t, keys, wanted) = &plan[i];
-            let table = &tables[*t];
+            let (step, wanted) = (&plan.steps[i], &columns[i]);
+            let (table, keys) = (&plan.tables[step.table], &step.keys);
             #[cfg(test)]
             tests::HASHED.with_borrow_mut(|names| names.push(table.table.name.clone()));
-            let rows = self.hash_table(table, wanted, keys, params, &held, &failed)?;
+            let how = (plan.is_grouped, plan.may_start_with(step));
+            let rows = self.hash_table(table, wanted, keys, params, held, (how, &failed))?;
             let Some(rows) = rows else {
                 return Ok(None);
             };
             // By a few keys, the rows of the large table are looked up.
             for &(l, r, _) in keys {
-                let Some(at) = l.checked_sub(tables[driving].columns.start) else {
+                let Some(at) = l.checked_sub(driving.columns.start) else {
                     continue;
                 };
-                let driving = &tables[driving];
                 let column = wanted.iter().position(|w| *w == r).unwrap_or(0);
                 if !table.keeps_all
                     && at < driving.table.columns.len()
@@ -615,55 +843,32 @@ impl Session {
             }
             hashed[i] = Some(rows);
         }
-        let mut steps = Vec::new();
-        for ((t, keys, wanted), rows) in plan.into_iter().zip(hashed.into_iter().flatten()) {
-            for output in &mut stream.outputs {
-                if let Output::Take(c) | Output::Copy(c) = output
-                    && let Some(place) = wanted.iter().position(|w| w == c)
-                {
-                    *output = Output::Joined(steps.len(), place);
-                }
-            }
-            steps.push(Step {
-                keeps_all: tables[t].keeps_all,
-                keys: keys.iter().map(|&(l, _, k)| (l, k)).collect(),
-                rows,
-                fill: wanted.into_iter().enumerate().collect(),
-                on: std::mem::take(&mut ons[t]),
-                filter: std::mem::take(&mut filters[steps.len()]),
-            });
+        let hashed = hashed.into_iter().flatten().zip(columns);
+        let failed = failed.into_inner();
+        if failed {
+            plan.mark(&plan.on_hashed, needed);
         }
-        match failed.into_inner() {
-            true => mark(&on_hashed, &mut needed),
-            false => on_hashed.clear(),
-        }
-        for step in &mut steps {
-            step.fill.retain(|(_, column)| needed[*column]);
-        }
-        stream.joined = Some(Box::new(Joined {
-            start: tables[driving].columns.start,
-            places: Vec::with_capacity(steps.len()),
-            steps,
-            again,
-            on_hashed,
-            has_failed: false,
-            row: vec![Value::Null; stream.names.len()],
-            is_open: false,
-            seen: (0, 0),
-            _held: held,
-        }));
-
-        let first = stream.next_part(&self.interrupt)?;
-        let (read, found) = stream.joined.as_ref().map_or((0, 0), |j| j.seen);
-        if !stream.is_done() && found < read / ROWS_PER_RESULT {
-            return Ok(None);
-        }
-        let first = QueryResult::rows(stream.columns.clone(), first);
-        Ok(Some((first, (!stream.is_done()).then_some(stream))))
+        let steps = (plan.steps.into_iter().zip(hashed)).map(|(step, (rows, columns))| Step {
+            keeps_all: plan.tables[step.table].keeps_all,
+            keys: step.keys.iter().map(|&(l, _, k)| (l, k)).collect(),
+            rows,
+            fill: (columns.iter().copied().enumerate())
+                .filter(|(_, column)| needed[*column])
+                .collect(),
+            columns,
+            on: step.on,
+            filter: step.filter,
+        });
+        Ok(Some(Steps {
+            steps: steps.collect(),
+            again: plan.again,
+            on_hashed: if failed { plan.on_hashed } else { Vec::new() },
+            may_give_up: plan.is_grouped,
+        }))
     }
 
     /// Does `WHERE` give the primary key of a table?
-    fn finds_one_row(&self, sel: &SelectStmt) -> SqlResult<bool> {
+    pub(super) fn finds_one_row(&self, sel: &SelectStmt) -> SqlResult<bool> {
         let mut conjuncts = Vec::new();
         if let Some(condition) = &sel.where_clause {
             split_and_conjuncts(condition, &mut conjuncts);
@@ -712,7 +917,7 @@ impl Session {
     }
 
     /// The tables of a join. `None` if one of them is no plain table, or if two have the same name.
-    fn tables_of_join<'q>(
+    pub(super) fn tables_of_join<'q>(
         &self,
         sel: &'q SelectStmt,
         ctes: &CteMap,
@@ -774,7 +979,7 @@ impl Session {
 
     /// How to read the rows of `table` that meet its own conditions and `more`. `None` if that is by a
     /// few keys.
-    fn few_rows(
+    pub(super) fn few_rows(
         &self,
         table: &JoinTable<'_>,
         more: Option<Expr>,
@@ -856,7 +1061,7 @@ impl Session {
     }
 
     /// Put the `wanted` columns of a table in memory, by its keys. `None` if that takes too much, or if
-    /// few rows meet its conditions.
+    /// few rows meet its conditions and `few_is_enough`.
     fn hash_table(
         &self,
         table: &JoinTable<'_>,
@@ -864,7 +1069,7 @@ impl Session {
         keys: &[(usize, usize, JoinKeys)],
         params: &[Value],
         held: &Held,
-        failed: &AtomicBool,
+        ((is_grouped, few_is_enough), failed): ((bool, bool), &AtomicBool),
     ) -> SqlResult<Option<HashedRows>> {
         const INDEXED: usize = size_of::<(HashableValue, u32)>() + 1 + size_of::<u32>();
         let width = wanted.len();
@@ -875,17 +1080,32 @@ impl Session {
         }
         let start = table.columns.start;
         let own: Vec<usize> = wanted.iter().map(|c| c - start).collect();
-        let place = |c: usize| own.iter().position(|o| *o == c - start).unwrap_or(0);
-        let keys: Vec<(usize, JoinKeys)> = keys.iter().map(|&(_, r, k)| (place(r), k)).collect();
+        let place = |c: usize| {
+            let not_read = || SqlError::ColumnNotRead {
+                table_id: table.table.id,
+                column: (c - start) as u16,
+            };
+            (own.iter().position(|o| *o == c - start)).ok_or_else(not_read)
+        };
+        let keys: Vec<(usize, JoinKeys)> = (keys.iter())
+            .map(|&(_, r, k)| Ok((place(r)?, k)))
+            .collect::<SqlResult<_>>()?;
         let names = column_bindings(&table.table, table.qual);
-        // The others may need more of the session than other threads have, see `thread_state`.
-        let conditions: Vec<CompiledExpr> = (table.own.iter())
-            .filter_map(|c| compile_expr(c, &names, params))
+        // The others may need more of the session than other threads have, see `thread_state`. For
+        // groups, they were checked.
+        let conditions: Vec<Check> = (table.own.iter())
+            .map(|c| (compile_expr(c, &names, params), c.clone()))
+            .filter(|(compiled, _)| compiled.is_some() || is_grouped)
             .collect();
         if conditions.len() < table.own.len() {
             failed.store(true, Relaxed);
         }
         let types = column_types(&table.table);
+        let env = RowEnv {
+            col_names: &names,
+            types: &types,
+            ..RowEnv::empty(params, &self.branch)
+        };
         let interrupt = &*self.interrupt;
         let mut mask = vec![false; names.len()];
         own.iter().for_each(|c| mask[*c] = true);
@@ -922,7 +1142,7 @@ impl Session {
             Err(SqlError::internal("this table is not put in memory"))
         };
         let new_part = || Part {
-            row: vec![Value::Null; names.len()],
+            row: row_not_loaded(table.table.id, names.len()),
             ..Part::default()
         };
         let parts = self.fold_key_range(range, Some(&columns), new_part, |part, raw| {
@@ -936,12 +1156,13 @@ impl Session {
                 }
             }
             if part.read == FIRST_ROWS
+                && few_is_enough
                 && !conditions.is_empty()
                 && part.values.len() / width < FIRST_ROWS / ROWS_PER_RESULT
             {
                 return give_up();
             }
-            match matches_all(&conditions, &part.row) {
+            match all_hold(&conditions, &part.row, &env) {
                 Ok(true) => {}
                 Ok(false) => return Ok(()),
                 // Maybe for a row without a match.
@@ -986,7 +1207,7 @@ impl Session {
         };
         let count = parts.iter().map(|p| p.values.len()).sum::<usize>() / width;
         let read: usize = parts.iter().map(|p| p.read).sum();
-        let is_few = !conditions.is_empty() && count < read / ROWS_PER_RESULT;
+        let is_few = few_is_enough && !conditions.is_empty() && count < read / ROWS_PER_RESULT;
         let bytes = parts.iter().map(|p| p.bytes).sum::<usize>();
         // The table for the keys has at least 1/8 more places than keys, and a power of two.
         let places = (count + count / 7 + 1).next_power_of_two();
