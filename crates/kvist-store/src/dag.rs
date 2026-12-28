@@ -5,8 +5,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cache::FxHashMap;
 use crate::error::{Result, StoreError};
+use crate::gc::Prune;
 use crate::page::PageId;
+use crate::superblock::FIRST_DATA_PAGE;
 
 /// One resolution tier in a [`TieredRetention`] policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +212,144 @@ pub enum MergeStrategy {
     TargetWins,
 }
 
+/// In-memory overlay active between Chunk 0 and the Final Chunk of a chunked prune.
+///
+/// While present, every `DagState` accessor treats commits in `doomed` as already removed and
+/// resolves `parent`/`second_parent` of surviving commits through `rewires`, so readers and
+/// concurrent writers observe the exact post-prune DAG at every yield point between chunks.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingPrune {
+    /// Sorted ascending by `CommitId`.
+    doomed: Vec<CommitId>,
+    /// Sorted ascending by `CommitId`: `(id, new_parent, new_second_parent)`.
+    rewires: Vec<(CommitId, Option<CommitId>, Option<CommitId>)>,
+    /// Count of doomed commits not yet physically removed from `DagState::commits`.
+    remaining_doomed: usize,
+}
+
+impl PendingPrune {
+    #[inline]
+    fn is_doomed(&self, id: CommitId) -> bool {
+        self.doomed.binary_search(&id).is_ok()
+    }
+
+    #[inline]
+    fn rewired(&self, id: CommitId) -> Option<(Option<CommitId>, Option<CommitId>)> {
+        self.rewires
+            .binary_search_by_key(&id, |&(cid, _, _)| cid)
+            .ok()
+            .map(|idx| {
+                let (_, p1, p2) = self.rewires[idx];
+                (p1, p2)
+            })
+    }
+}
+
+/// Compact 32-byte commit record copied in short `dag.read()` chunks for off-lock prune planning.
+///
+/// Bit 63 of `second_parent_and_ddl` packs `is_ddl` (valid because `check_invariants` bounds
+/// `next_commit_id < 1 << 62`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CompactCommit {
+    pub id: u64,
+    pub timestamp_ms: u64,
+    pub parent: u64,
+    second_parent_and_ddl: u64,
+}
+
+const DDL_BIT: u64 = 1u64 << 63;
+
+impl CompactCommit {
+    #[inline]
+    fn from_node(c: &CommitNode) -> Self {
+        let sp = c.second_parent.map_or(0, |p| p.0);
+        debug_assert_eq!(sp & DDL_BIT, 0, "commit id exceeded 62-bit invariant");
+        let second_parent_and_ddl = sp
+            | if is_ddl_message(&c.message) {
+                DDL_BIT
+            } else {
+                0
+            };
+        Self {
+            id: c.id.0,
+            timestamp_ms: c.timestamp_ms,
+            parent: c.parent.map_or(0, |p| p.0),
+            second_parent_and_ddl,
+        }
+    }
+
+    #[inline]
+    fn second_parent(&self) -> u64 {
+        self.second_parent_and_ddl & !DDL_BIT
+    }
+
+    #[inline]
+    fn is_ddl(&self) -> bool {
+        (self.second_parent_and_ddl & DDL_BIT) != 0
+    }
+}
+
+/// Lightweight DAG metadata captured at snapshot time `T_snap` for off-lock prune planning.
+pub(crate) struct PruneSnapMeta {
+    pub snap_prune_epoch: u64,
+    pub snap_next_commit_id: u64,
+    pub history_floor_ms: u64,
+    pub branches: Vec<CommitId>,
+    pub snapshots: Vec<CommitId>,
+    /// Sorted ascending by restore `CommitId`.
+    pub undone: Vec<(CommitId, CommitId)>,
+    pub pinned: Vec<CommitId>,
+}
+
+/// Result of off-lock dense-array prune planning, ready for relaxed validation and chunked apply.
+pub(crate) struct PrunePlan {
+    pub how: Prune,
+    pub snap_prune_epoch: u64,
+    pub snap_next_commit_id: u64,
+    /// Sorted ascending by `CommitId`.
+    pub to_drop: Vec<CommitId>,
+    /// Sorted ascending by `CommitId`: `(id, new_parent, new_second_parent)`.
+    pub rewires: Vec<(CommitId, Option<CommitId>, Option<CommitId>)>,
+    /// Restore keys to remove from `DagState::undone`, sorted ascending.
+    pub undone_to_drop: Vec<CommitId>,
+    pub new_floor_ms: u64,
+    pub next_expiry_ms: u64,
+    pub pin_dependent: Vec<CommitId>,
+    pub bump_history_prune_epoch: bool,
+    /// Surviving commits at `T_snap` that were NOT reachable from any live branch (only from
+    /// detached snapshots or pins). Sorted ascending. If a new branch is forked from one of these
+    /// during planning, its cutoff anchor / tier buckets below it were not walked at `T_snap`.
+    non_branch_survivors: Vec<CommitId>,
+    /// Branch heads present at `T_snap`, sorted ascending (for fast unchanged-branch checks).
+    snap_branch_heads: Vec<CommitId>,
+    /// Whether any commit edge along `previous` had non-monotonic timestamps at `T_snap`.
+    was_non_monotonic: bool,
+}
+
+impl PrunePlan {
+    #[inline]
+    pub fn is_doomed(&self, id: CommitId) -> bool {
+        self.to_drop.binary_search(&id).is_ok()
+    }
+
+    #[inline]
+    pub fn is_noop(&self, current_floor_ms: u64) -> bool {
+        self.to_drop.is_empty()
+            && self.undone_to_drop.is_empty()
+            && self.new_floor_ms <= current_floor_ms
+    }
+
+    #[inline]
+    fn is_non_branch_survivor(&self, id: CommitId) -> bool {
+        self.non_branch_survivors.binary_search(&id).is_ok()
+    }
+
+    #[inline]
+    fn was_snap_branch_head(&self, id: CommitId) -> bool {
+        self.snap_branch_heads.binary_search(&id).is_ok()
+    }
+}
+
 /// 64-bit Commit / Branch / Snapshot DAG + Free-page allocator state.
 /// Persisted atomically on checkpoint as a linked chain of `PageKind::Meta` pages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,7 +357,8 @@ pub struct DagState {
     pub default_branch: String,
     pub next_commit_id: u64,
     pub next_branch_id: u64,
-    pub commits: BTreeMap<u64, CommitNode>,
+    /// Private so every access outside `dag.rs` goes through methods that honor `pending_prune`.
+    commits: BTreeMap<u64, CommitNode>,
     pub branches: BTreeMap<String, BranchInfo>,
     pub snapshots: BTreeMap<String, SnapshotInfo>,
     pub free_pages: Vec<PageId>,
@@ -229,6 +371,9 @@ pub struct DagState {
     /// take what was undone for merged. Time travel and pruning do follow it.
     #[serde(default)]
     pub undone: BTreeMap<CommitId, CommitId>,
+    /// Active chunked-prune overlay (in-memory only; checkpoints never run while `Some`).
+    #[serde(skip)]
+    pending_prune: Option<Box<PendingPrune>>,
 }
 
 fn put_str(out: &mut Vec<u8>, s: &str) {
@@ -270,6 +415,7 @@ impl DagState {
             history_floor_ms: 0,
             next_implicit_rowid: 0,
             undone: BTreeMap::new(),
+            pending_prune: None,
         }
     }
 
@@ -279,10 +425,238 @@ impl DagState {
             .ok_or_else(|| StoreError::BranchNotFound(name.to_string()))
     }
 
+    #[inline]
+    pub(crate) fn is_doomed(&self, id: CommitId) -> bool {
+        self.pending_prune
+            .as_deref()
+            .is_some_and(|p| p.is_doomed(id))
+    }
+
+    #[inline]
     pub fn commit(&self, id: CommitId) -> Result<&CommitNode> {
+        if let Some(pending) = self.pending_prune.as_deref()
+            && pending.is_doomed(id)
+        {
+            return Err(StoreError::CommitNotFound(id.0));
+        }
         self.commits
             .get(&id.0)
             .ok_or(StoreError::CommitNotFound(id.0))
+    }
+
+    /// Clone a visible commit node with its `parent`/`second_parent` already resolved through any
+    /// active `pending_prune` rewires.
+    pub fn commit_cloned(&self, id: CommitId) -> Result<CommitNode> {
+        let mut node = self.commit(id)?.clone();
+        if let Some(pending) = self.pending_prune.as_deref()
+            && let Some((p1, p2)) = pending.rewired(id)
+        {
+            node.parent = p1;
+            node.second_parent = p2;
+        }
+        Ok(node)
+    }
+
+    #[inline]
+    pub(crate) fn effective_parent(&self, node: &CommitNode) -> Option<CommitId> {
+        match self.pending_prune.as_deref() {
+            None => node.parent,
+            Some(pending) => pending.rewired(node.id).map_or(node.parent, |(p1, _)| p1),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn effective_second_parent(&self, node: &CommitNode) -> Option<CommitId> {
+        match self.pending_prune.as_deref() {
+            None => node.second_parent,
+            Some(pending) => pending
+                .rewired(node.id)
+                .map_or(node.second_parent, |(_, p2)| p2),
+        }
+    }
+
+    /// Number of visible commits (excluding doomed commits not yet removed from `commits`).
+    #[inline]
+    pub fn commit_count(&self) -> usize {
+        match self.pending_prune.as_deref() {
+            None => self.commits.len(),
+            Some(pending) => self.commits.len().saturating_sub(pending.remaining_doomed),
+        }
+    }
+
+    /// Newest `limit` visible commits across all branches, newest first, with rewired parents.
+    pub fn latest_commits(&self, limit: usize) -> Vec<CommitNode> {
+        let pending = self.pending_prune.as_deref();
+        self.commits
+            .values()
+            .rev()
+            .filter(|c| pending.is_none_or(|p| !p.is_doomed(c.id)))
+            .take(limit)
+            .map(|c| {
+                let mut cloned = c.clone();
+                if let Some(p) = pending
+                    && let Some((p1, p2)) = p.rewired(c.id)
+                {
+                    cloned.parent = p1;
+                    cloned.second_parent = p2;
+                }
+                cloned
+            })
+            .collect()
+    }
+
+    /// Time of the oldest visible commit with a non-zero timestamp.
+    pub fn oldest_commit_ms(&self) -> Option<u64> {
+        let pending = self.pending_prune.as_deref();
+        self.commits
+            .values()
+            .filter(|c| c.timestamp_ms > 0 && pending.is_none_or(|p| !p.is_doomed(c.id)))
+            .map(|c| c.timestamp_ms)
+            .min()
+    }
+
+    /// Maximum timestamp across all visible commits.
+    pub(crate) fn max_commit_timestamp_ms(&self) -> Option<u64> {
+        let pending = self.pending_prune.as_deref();
+        self.commits
+            .values()
+            .filter(|c| pending.is_none_or(|p| !p.is_doomed(c.id)))
+            .map(|c| c.timestamp_ms)
+            .max()
+    }
+
+    /// Smallest timestamp `>= cutoff_ms` across visible commits, or `u64::MAX` if none.
+    pub(crate) fn min_timestamp_since(&self, cutoff_ms: u64) -> u64 {
+        let pending = self.pending_prune.as_deref();
+        self.commits
+            .values()
+            .filter(|c| c.timestamp_ms >= cutoff_ms && pending.is_none_or(|p| !p.is_doomed(c.id)))
+            .map(|c| c.timestamp_ms)
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Unique B+Tree root pages across all visible commits.
+    pub(crate) fn all_root_pages(&self) -> HashSet<PageId> {
+        let pending = self.pending_prune.as_deref();
+        self.commits
+            .values()
+            .filter(|c| pending.is_none_or(|p| !p.is_doomed(c.id)))
+            .map(|c| c.root_page)
+            .collect()
+    }
+
+    /// All visible `(commit_id, root_page)` pairs.
+    pub(crate) fn all_roots(&self) -> Vec<(u64, PageId)> {
+        let pending = self.pending_prune.as_deref();
+        self.commits
+            .iter()
+            .filter(|(_, c)| pending.is_none_or(|p| !p.is_doomed(c.id)))
+            .map(|(&id, c)| (id, c.root_page))
+            .collect()
+    }
+
+    /// Append up to `limit` `(commit_id, root_page)` pairs with `from <= id < end_exclusive`.
+    /// Returns the next id to continue from, or `None` when done.
+    pub(crate) fn collect_roots_chunk(
+        &self,
+        from: u64,
+        end_exclusive: u64,
+        limit: usize,
+        out: &mut Vec<(u64, PageId)>,
+    ) -> Option<u64> {
+        debug_assert!(self.pending_prune.is_none());
+        let mut last = None;
+        let mut count = 0;
+        for (&id, c) in self.commits.range(from..end_exclusive).take(limit) {
+            out.push((id, c.root_page));
+            last = Some(id);
+            count += 1;
+        }
+        (count == limit).then(|| last.unwrap().saturating_add(1))
+    }
+
+    /// Append up to `limit` [`CompactCommit`] entries with `from <= id < end_exclusive`.
+    /// Returns the next id to continue from, or `None` when done.
+    pub(crate) fn collect_compact_chunk(
+        &self,
+        from: u64,
+        end_exclusive: u64,
+        limit: usize,
+        out: &mut Vec<CompactCommit>,
+    ) -> Option<u64> {
+        debug_assert!(self.pending_prune.is_none());
+        let mut last = None;
+        let mut count = 0;
+        for (&id, c) in self.commits.range(from..end_exclusive).take(limit) {
+            out.push(CompactCommit::from_node(c));
+            last = Some(id);
+            count += 1;
+        }
+        (count == limit).then(|| last.unwrap().saturating_add(1))
+    }
+
+    /// Capture the lightweight metadata needed by [`plan_prune`].
+    pub(crate) fn snapshot_prune_meta(
+        &self,
+        snap_prune_epoch: u64,
+        pinned: Vec<CommitId>,
+    ) -> PruneSnapMeta {
+        PruneSnapMeta {
+            snap_prune_epoch,
+            snap_next_commit_id: self.next_commit_id,
+            history_floor_ms: self.history_floor_ms,
+            branches: self.branches.values().map(|b| b.head).collect(),
+            snapshots: self.snapshots.values().map(|s| s.commit).collect(),
+            undone: self.undone.iter().map(|(&r, &h)| (r, h)).collect(),
+            pinned,
+        }
+    }
+
+    /// Structural invariants checked after decoding a persisted DAG.
+    pub(crate) fn check_invariants(&self, next_page_id: PageId) -> Result<()> {
+        let has = |id: CommitId| self.commits.contains_key(&id.0);
+        let problem = if !self.branches.contains_key(&self.default_branch) {
+            "no default branch"
+        } else if !self.branches.values().all(|b| has(b.head))
+            || !self.snapshots.values().all(|s| has(s.commit))
+        {
+            "a branch or snapshot without its commit"
+        } else if (self.commits.values())
+            .any(|c| c.root_page != 0 && !(FIRST_DATA_PAGE..next_page_id).contains(&c.root_page))
+        {
+            "a commit without its page"
+        } else if (self.commits.values())
+            .any(|c| c.parent.max(c.second_parent).is_some_and(|p| p >= c.id))
+            || self.undone.iter().any(|(restore, head)| head >= restore)
+        {
+            "a commit older than its parent"
+        } else if self.commits.keys().any(|&id| id >= self.next_commit_id)
+            || self.branches.values().any(|b| b.id >= self.next_branch_id)
+            || self.next_commit_id.max(self.next_branch_id) > 1 << 62
+        {
+            "ids that would be used again"
+        } else {
+            return Ok(());
+        };
+        Err(StoreError::Serialization(format!("DAG has {problem}")))
+    }
+
+    /// Drop only commits unreachable from live branches, snapshots, and `pinned`.
+    /// Returns `(removed_count, pin_dependent)`.
+    pub(crate) fn prune_unreachable_with_pin_deps(
+        &mut self,
+        pinned: &[CommitId],
+    ) -> (usize, Vec<CommitId>) {
+        debug_assert!(self.pending_prune.is_none());
+        let before = self.commits.len();
+        let (live, pin_only) = self.reachable_and_pin_only(pinned, None);
+        self.commits.retain(|id, _| live.contains(&CommitId(*id)));
+        let commits = &self.commits;
+        self.undone.retain(|restore, head| {
+            commits.contains_key(&restore.0) && commits.contains_key(&head.0)
+        });
+        (before - self.commits.len(), pin_only)
     }
 
     pub fn add_commit(
@@ -333,7 +707,10 @@ impl DagState {
 
     /// What was the head of the branch before `node`.
     fn previous(&self, node: &CommitNode) -> Option<CommitId> {
-        self.undone.get(&node.id).copied().or(node.parent)
+        self.undone
+            .get(&node.id)
+            .copied()
+            .or_else(|| self.effective_parent(node))
     }
 
     /// Find the Lowest Common Ancestor (LCA) of two commits in the Commit DAG: of all commits that
@@ -386,8 +763,13 @@ impl DagState {
             if from == BOTH {
                 return Some(id);
             }
-            if let Some(node) = self.commits.get(&id.0) {
-                let parents = [node.parent, node.second_parent].into_iter().flatten();
+            if let Ok(node) = self.commit(id) {
+                let parents = [
+                    self.effective_parent(node),
+                    self.effective_second_parent(node),
+                ]
+                .into_iter()
+                .flatten();
                 queue.extend(parents.map(|p| (p, from)));
             }
         }
@@ -413,8 +795,13 @@ impl DagState {
             if from == BOTH {
                 return (Some(id), visited);
             }
-            if let Some(node) = self.commits.get(&id.0) {
-                let parents = [node.parent, node.second_parent].into_iter().flatten();
+            if let Ok(node) = self.commit(id) {
+                let parents = [
+                    self.effective_parent(node),
+                    self.effective_second_parent(node),
+                ]
+                .into_iter()
+                .flatten();
                 queue.extend(parents.map(|p| (p, from)));
             }
         }
@@ -884,6 +1271,10 @@ impl DagState {
 
     /// Everything up to and including the number of commits.
     pub(crate) fn encode_head(&self, out: &mut Vec<u8>) {
+        debug_assert!(
+            self.pending_prune.is_none(),
+            "checkpoint must never serialize a pending prune"
+        );
         put_str(out, &self.default_branch);
         out.extend_from_slice(&self.next_commit_id.to_le_bytes());
         out.extend_from_slice(&(self.commits.len() as u32).to_le_bytes());
@@ -896,6 +1287,10 @@ impl DagState {
         limit: usize,
         out: &mut Vec<u8>,
     ) -> (usize, Option<u64>) {
+        debug_assert!(
+            self.pending_prune.is_none(),
+            "checkpoint must never serialize a pending prune"
+        );
         let (mut count, mut last) = (0, None);
         for c in self.commits.range(from..).map(|(_, c)| c).take(limit) {
             out.extend_from_slice(&c.id.0.to_le_bytes());
@@ -926,6 +1321,10 @@ impl DagState {
     }
 
     pub(crate) fn encode_tail(&self, free_pages: &[PageId], out: &mut Vec<u8>) {
+        debug_assert!(
+            self.pending_prune.is_none(),
+            "checkpoint must never serialize a pending prune"
+        );
         out.extend_from_slice(&(free_pages.len() as u32).to_le_bytes());
         for &pid in free_pages {
             out.extend_from_slice(&pid.to_le_bytes());
@@ -1095,7 +1494,725 @@ impl DagState {
             history_floor_ms,
             next_implicit_rowid,
             undone,
+            pending_prune: None,
         })
+    }
+
+    /// Validate whether `plan` (computed off-lock at `T_snap`) is safe to apply against the
+    /// current DAG under Chunk 0 locks.
+    ///
+    /// **Proof of safety (relaxed root check instead of rejecting on any `prune_epoch` change):**
+    /// Every `d` in `plan.to_drop` is either (A) unreachable from `keep_S` at `T_snap` (no
+    /// surviving commit `< snap_next_commit_id` descends from `d`), or (B) a linear-stretch
+    /// interior commit (`second_parent == None`, `children == 1` in `surviving_S ∪ dropped_B`,
+    /// bypassed in `plan.rewires`).
+    ///
+    /// We check:
+    /// 1. Every current branch head, snapshot commit, and pinned commit is not in `plan.to_drop`.
+    /// 2. Both ends of every surviving `undone` edge (not in `plan.undone_to_drop`) are not in
+    ///    `plan.to_drop`.
+    /// 3. For every commit added since `T_snap` (`id >= plan.snap_next_commit_id`), neither
+    ///    `parent` nor `second_parent` is in `plan.to_drop`.
+    /// 4. When `!plan.to_drop.is_empty()` under `Before`/`Tiered`: every boundary crossing into
+    ///    `< snap_next_commit_id` — either a live branch head `< snap_next_commit_id` or a
+    ///    `parent`/`undone` edge from a post-snapshot commit (`id >= snap_next_commit_id`) into
+    ///    `< snap_next_commit_id` — that was not already a branch head at `T_snap` must be
+    ///    branch-reachable at `T_snap` (not in `non_branch_survivors`, so no detached snapshot/pin
+    ///    is revived onto a branch without its cutoff anchor / tier buckets), and if
+    ///    `plan.was_non_monotonic` under `Tiered`, must lie inside `full_window`. This runs in
+    ///    O(branches + new_commits) with no per-branch walk.
+    ///
+    /// Under (1)–(4):
+    /// - No branch, snapshot, pin, surviving `undone` edge, or post-snapshot commit can point to a
+    ///   dropped commit (zero dangling references).
+    /// - Every Category B dropped commit still has at most one child in the combined DAG, so
+    ///   collapsing it preserves exact `find_lca` for all pairs of surviving and new commits.
+    /// - Every live branch's lineage below `snap_next_commit_id` is a suffix of a branch lineage
+    ///   already walked at `T_snap`, preserving cutoff anchors and tier bucket winners.
+    /// - Saving `plan.snap_prune_epoch` in `GcState::pruned` ensures that any branch/snapshot/
+    ///   merge/restore that ran during planning or apply causes the next vacuum to walk again.
+    ///
+    /// Returns `Some((plan_window_min_ts, plan_window_max_ts))` across commits added since
+    /// `T_snap` (and their parents) when safe, or `None` if planning must be restarted.
+    pub(crate) fn validate_prune_plan(
+        &self,
+        plan: &PrunePlan,
+        pinned: &FxHashMap<CommitId, usize>,
+    ) -> Option<(u64, u64)> {
+        debug_assert!(self.pending_prune.is_none());
+        let check_boundary_retention = !plan.to_drop.is_empty()
+            && matches!(plan.how, Prune::Before { .. } | Prune::Tiered { .. });
+        let full_cutoff_ms = match &plan.how {
+            Prune::Tiered { now_ms, policy } => {
+                let (full_window_ms, _, _) = policy.normalized_ms();
+                Some(now_ms.saturating_sub(full_window_ms))
+            }
+            _ => None,
+        };
+        let boundary_ok = |cid: CommitId| -> bool {
+            if plan.was_snap_branch_head(cid) {
+                return true;
+            }
+            if plan.is_doomed(cid) || plan.is_non_branch_survivor(cid) {
+                return false;
+            }
+            if plan.was_non_monotonic
+                && let Some(fc) = full_cutoff_ms
+                && self.commits.get(&cid.0).is_none_or(|n| n.timestamp_ms < fc)
+            {
+                return false;
+            }
+            true
+        };
+
+        // 1. Live roots (branches, snapshots, pins) must not be in `to_drop`, and any branch head
+        //    pointing into `< snap_next_commit_id` satisfies Condition 4.
+        if !plan.to_drop.is_empty() {
+            for b in self.branches.values() {
+                if plan.is_doomed(b.head) {
+                    return None;
+                }
+                if check_boundary_retention
+                    && b.head.0 < plan.snap_next_commit_id
+                    && !boundary_ok(b.head)
+                {
+                    return None;
+                }
+            }
+            for s in self.snapshots.values() {
+                if plan.is_doomed(s.commit) {
+                    return None;
+                }
+            }
+            for &p in pinned.keys() {
+                if plan.is_doomed(p) {
+                    return None;
+                }
+            }
+            // 2. Both ends of every surviving `undone` edge must not be in `to_drop`.
+            for (&restore, &head) in &self.undone {
+                if plan.undone_to_drop.binary_search(&restore).is_ok() {
+                    continue;
+                }
+                if plan.is_doomed(restore) || plan.is_doomed(head) {
+                    return None;
+                }
+            }
+        }
+
+        // 3 & 4. No commit added since `T_snap` may have a parent or second_parent in `to_drop`,
+        //    any edge from `>= snap_next_commit_id` into `< snap_next_commit_id` must satisfy
+        //    Condition 4, and track min/max timestamps of commits added since `T_snap` (plus their
+        //    parents).
+        let mut min_ts = u64::MAX;
+        let mut max_ts = 0u64;
+        for c in self
+            .commits
+            .range(plan.snap_next_commit_id..)
+            .map(|(_, c)| c)
+        {
+            min_ts = min_ts.min(c.timestamp_ms);
+            max_ts = max_ts.max(c.timestamp_ms);
+            for p in [c.parent, c.second_parent].into_iter().flatten() {
+                if !plan.to_drop.is_empty() && plan.is_doomed(p) {
+                    return None;
+                }
+                if let Some(pnode) = self.commits.get(&p.0) {
+                    min_ts = min_ts.min(pnode.timestamp_ms);
+                }
+            }
+            if check_boundary_retention {
+                if let Some(p) = c.parent
+                    && p.0 < plan.snap_next_commit_id
+                    && !boundary_ok(p)
+                {
+                    return None;
+                }
+                if !self.undone.is_empty()
+                    && let Some(&u) = self.undone.get(&c.id)
+                    && u.0 < plan.snap_next_commit_id
+                    && !boundary_ok(u)
+                {
+                    return None;
+                }
+            }
+        }
+
+        Some((min_ts, max_ts))
+    }
+
+    /// Chunk 0 of a chunked prune: install `pending_prune`, advance `history_floor_ms`, and drop
+    /// expired `undone` edges so every reader immediately observes the exact post-prune state.
+    pub(crate) fn begin_chunked_prune(&mut self, plan: &PrunePlan) {
+        debug_assert!(self.pending_prune.is_none());
+        self.history_floor_ms = self.history_floor_ms.max(plan.new_floor_ms);
+        for restore in &plan.undone_to_drop {
+            self.undone.remove(restore);
+        }
+        if !plan.to_drop.is_empty() || !plan.rewires.is_empty() {
+            self.pending_prune = Some(Box::new(PendingPrune {
+                remaining_doomed: plan.to_drop.len(),
+                doomed: plan.to_drop.clone(),
+                rewires: plan.rewires.clone(),
+            }));
+        }
+    }
+
+    /// Apply one chunk of surviving-commit parent rewires under `dag.write()`.
+    pub(crate) fn apply_prune_rewire_chunk(
+        &mut self,
+        chunk: &[(CommitId, Option<CommitId>, Option<CommitId>)],
+    ) {
+        for &(id, p1, p2) in chunk {
+            if let Some(node) = self.commits.get_mut(&id.0) {
+                node.parent = p1;
+                node.second_parent = p2;
+            }
+        }
+    }
+
+    /// Physically remove one chunk of doomed commits under `dag.write()`, recording their
+    /// `(commit_id, root_page)` pairs in `dropped`.
+    pub(crate) fn apply_prune_remove_chunk(
+        &mut self,
+        chunk: &[CommitId],
+        dropped: &mut Vec<(u64, PageId)>,
+    ) {
+        let mut removed = 0usize;
+        for &id in chunk {
+            if let Some(node) = self.commits.remove(&id.0) {
+                dropped.push((node.id.0, node.root_page));
+                removed += 1;
+            }
+        }
+        if let Some(pending) = self.pending_prune.as_deref_mut() {
+            pending.remaining_doomed = pending.remaining_doomed.saturating_sub(removed);
+        }
+    }
+
+    /// Final chunk of a chunked prune: clear `pending_prune` once all rewires and removals have
+    /// been applied.
+    pub(crate) fn finish_chunked_prune(&mut self) {
+        if let Some(pending) = self.pending_prune.take() {
+            debug_assert_eq!(pending.remaining_doomed, 0);
+        }
+    }
+}
+
+const NONE_IDX: u32 = u32::MAX;
+
+/// Off-lock dense-array planner producing the exact same commit drops, parent rewires, `undone`
+/// drops, `history_floor_ms`, `next_expiry_ms`, and `pin_dependent` set as the locked prune.
+pub(crate) fn plan_prune(
+    meta: PruneSnapMeta,
+    commits: Vec<CompactCommit>,
+    prune: &Prune,
+) -> PrunePlan {
+    let mut snap_branch_heads = meta.branches.clone();
+    snap_branch_heads.sort_unstable();
+    snap_branch_heads.dedup();
+
+    if matches!(prune, Prune::Nothing) || commits.is_empty() {
+        return PrunePlan {
+            how: prune.clone(),
+            snap_prune_epoch: meta.snap_prune_epoch,
+            snap_next_commit_id: meta.snap_next_commit_id,
+            to_drop: Vec::new(),
+            rewires: Vec::new(),
+            undone_to_drop: Vec::new(),
+            new_floor_ms: meta.history_floor_ms,
+            next_expiry_ms: u64::MAX,
+            pin_dependent: Vec::new(),
+            bump_history_prune_epoch: false,
+            non_branch_survivors: Vec::new(),
+            snap_branch_heads,
+            was_non_monotonic: false,
+        };
+    }
+
+    let n = commits.len();
+    debug_assert!(n < NONE_IDX as usize);
+
+    let idx_of = |id: u64| -> u32 {
+        if id == 0 {
+            return NONE_IDX;
+        }
+        commits
+            .binary_search_by_key(&id, |c| c.id)
+            .ok()
+            .map_or(NONE_IDX, |i| i as u32)
+    };
+
+    // Resolve parent indices once; fast-path `i - 1` avoids binary search for 99.9% of edges.
+    let mut parent = vec![NONE_IDX; n];
+    let mut second_parent = vec![NONE_IDX; n];
+    for (i, c) in commits.iter().enumerate() {
+        if c.parent != 0 {
+            parent[i] = if i > 0 && commits[i - 1].id == c.parent {
+                (i - 1) as u32
+            } else {
+                idx_of(c.parent)
+            };
+        }
+        let sp = c.second_parent();
+        if sp != 0 {
+            second_parent[i] = if i > 0 && commits[i - 1].id == sp {
+                (i - 1) as u32
+            } else {
+                idx_of(sp)
+            };
+        }
+    }
+
+    // Compact undone table sorted by restore_idx (only allocated when restores exist).
+    let mut undone_pairs: Vec<(u32, u32)> = Vec::with_capacity(meta.undone.len());
+    for &(r, h) in &meta.undone {
+        undone_pairs.push((idx_of(r.0), idx_of(h.0)));
+    }
+    let previous = |i: u32| -> u32 {
+        if !undone_pairs.is_empty()
+            && let Ok(pos) = undone_pairs.binary_search_by_key(&i, |&(ri, _)| ri)
+        {
+            return undone_pairs[pos].1;
+        }
+        parent[i as usize]
+    };
+
+    let branch_idxs: Vec<u32> = meta.branches.iter().map(|c| idx_of(c.0)).collect();
+    let snap_idxs: Vec<u32> = meta.snapshots.iter().map(|c| idx_of(c.0)).collect();
+    let pin_idxs: Vec<u32> = meta.pinned.iter().map(|c| idx_of(c.0)).collect();
+
+    let mut stack: Vec<u32> = Vec::new();
+    let mark_ancestors = |seeds: &[u32], seen: &mut [u8], bit: u8, stack: &mut Vec<u32>| {
+        stack.clear();
+        for &s in seeds {
+            if s != NONE_IDX && (seen[s as usize] & bit) == 0 {
+                seen[s as usize] |= bit;
+                stack.push(s);
+            }
+        }
+        while let Some(i) = stack.pop() {
+            for p in [parent[i as usize], second_parent[i as usize]] {
+                if p != NONE_IDX && (seen[p as usize] & bit) == 0 {
+                    seen[p as usize] |= bit;
+                    stack.push(p);
+                }
+            }
+        }
+    };
+
+    let extend_undone =
+        |seen: &mut [u8], bit: u8, min_restore_ms: Option<u64>, stack: &mut Vec<u32>| {
+            for &(ri, hi) in undone_pairs.iter().rev() {
+                if ri != NONE_IDX
+                    && hi != NONE_IDX
+                    && (seen[ri as usize] & bit) != 0
+                    && (seen[hi as usize] & bit) == 0
+                    && min_restore_ms
+                        .is_none_or(|min_ms| commits[ri as usize].timestamp_ms > min_ms)
+                {
+                    mark_ancestors(&[hi], seen, bit, stack);
+                }
+            }
+        };
+
+    // Bit 0 (`1`): reachable from branches ∪ snapshots (then extended with pins).
+    // Bit 1 (`2`): reachable from branches alone (for Catch #2 detached-snapshot validation).
+    let compute_reachable =
+        |min_restore_ms: Option<u64>, stack: &mut Vec<u32>| -> (Vec<u8>, Vec<CommitId>) {
+            let mut seen = vec![0u8; n];
+            mark_ancestors(&branch_idxs, &mut seen, 0b11, stack);
+            extend_undone(&mut seen, 0b11, min_restore_ms, stack);
+            mark_ancestors(&snap_idxs, &mut seen, 0b01, stack);
+            extend_undone(&mut seen, 0b01, min_restore_ms, stack);
+            let mut pin_only_ids = Vec::new();
+            let mut pin_only_idxs = Vec::new();
+            for (&cid, &idx) in meta.pinned.iter().zip(&pin_idxs) {
+                if idx == NONE_IDX || (seen[idx as usize] & 0b01) == 0 {
+                    pin_only_ids.push(cid);
+                    if idx != NONE_IDX {
+                        pin_only_idxs.push(idx);
+                    }
+                }
+            }
+            if !pin_only_idxs.is_empty() {
+                mark_ancestors(&pin_only_idxs, &mut seen, 0b01, stack);
+                extend_undone(&mut seen, 0b01, min_restore_ms, stack);
+            }
+            (seen, pin_only_ids)
+        };
+
+    if matches!(prune, Prune::Unreachable) {
+        let (live, pin_only) = compute_reachable(None, &mut stack);
+        let mut to_drop = Vec::new();
+        let mut non_branch_survivors = Vec::new();
+        for (i, c) in commits.iter().enumerate() {
+            if (live[i] & 0b01) == 0 {
+                to_drop.push(CommitId(c.id));
+            } else if (live[i] & 0b10) == 0 {
+                non_branch_survivors.push(CommitId(c.id));
+            }
+        }
+        let mut undone_to_drop = Vec::new();
+        for (&(r, _), &(ri, hi)) in meta.undone.iter().zip(&undone_pairs) {
+            if ri == NONE_IDX
+                || hi == NONE_IDX
+                || (live[ri as usize] & 0b01) == 0
+                || (live[hi as usize] & 0b01) == 0
+            {
+                undone_to_drop.push(r);
+            }
+        }
+        return PrunePlan {
+            how: prune.clone(),
+            snap_prune_epoch: meta.snap_prune_epoch,
+            snap_next_commit_id: meta.snap_next_commit_id,
+            to_drop,
+            rewires: Vec::new(),
+            undone_to_drop,
+            new_floor_ms: meta.history_floor_ms,
+            next_expiry_ms: u64::MAX,
+            pin_dependent: pin_only,
+            bump_history_prune_epoch: false,
+            non_branch_survivors,
+            snap_branch_heads,
+            was_non_monotonic: false,
+        };
+    }
+
+    // `Before` or `Tiered` retention.
+    let (oldest_cutoff_ms, full_cutoff_ms, tiers, preserve_ddl, tiered_now_ms) = match prune {
+        &Prune::Before { cutoff_ms, .. } => (cutoff_ms, cutoff_ms, Vec::new(), false, None),
+        Prune::Tiered { now_ms, policy } => {
+            let (full_window_ms, tiers, max_age_ms) = policy.normalized_ms();
+            (
+                now_ms.saturating_sub(max_age_ms),
+                now_ms.saturating_sub(full_window_ms),
+                tiers,
+                policy.preserve_ddl,
+                Some((*now_ms, policy)),
+            )
+        }
+        Prune::Nothing | Prune::Unreachable => unreachable!(),
+    };
+
+    let (reachable_before, _) = compute_reachable(None, &mut stack);
+    let undone_before_reachable = undone_pairs
+        .iter()
+        .filter(|&&(ri, _)| ri != NONE_IDX && (reachable_before[ri as usize] & 0b01) != 0)
+        .count();
+    let reachable_before_cutoff = commits
+        .iter()
+        .enumerate()
+        .filter(|&(i, c)| (reachable_before[i] & 0b01) != 0 && c.timestamp_ms < oldest_cutoff_ms)
+        .count();
+    drop(reachable_before);
+
+    let (reachable, pin_only) = compute_reachable(Some(oldest_cutoff_ms), &mut stack);
+    let pin_dependent: Vec<CommitId> = meta
+        .pinned
+        .iter()
+        .zip(&pin_idxs)
+        .filter_map(|(&p, &idx)| {
+            let ts_ok = idx != NONE_IDX && commits[idx as usize].timestamp_ms >= full_cutoff_ms;
+            if pin_only.contains(&p) || !ts_ok {
+                Some(p)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut keep = vec![0u8; n];
+    for (i, c) in commits.iter().enumerate() {
+        if (reachable[i] & 0b01) != 0 && c.timestamp_ms >= full_cutoff_ms {
+            keep[i] = 1;
+        }
+    }
+    for &idx in branch_idxs.iter().chain(&snap_idxs).chain(&pin_idxs) {
+        if idx != NONE_IDX {
+            keep[idx as usize] = 1;
+        }
+    }
+
+    if preserve_ddl {
+        for (i, c) in commits.iter().enumerate() {
+            if (reachable[i] & 0b01) != 0 && c.timestamp_ms >= oldest_cutoff_ms && c.is_ddl() {
+                keep[i] = 1;
+            }
+        }
+    }
+
+    if tiered_now_ms.is_some() {
+        for &(ri, hi) in &undone_pairs {
+            if ri != NONE_IDX
+                && (reachable[ri as usize] & 0b01) != 0
+                && commits[ri as usize].timestamp_ms > oldest_cutoff_ms
+            {
+                keep[ri as usize] = 1;
+                if hi != NONE_IDX && (reachable[hi as usize] & 0b01) != 0 {
+                    keep[hi as usize] = 1;
+                }
+            }
+        }
+    }
+
+    // `keep_cutoff_anchors` on dense indices.
+    {
+        let mut walked = vec![0u8; n];
+        for &head_idx in &branch_idxs {
+            let mut cur = head_idx;
+            let mut last = NONE_IDX;
+            let mut hit_walked = false;
+            while cur != NONE_IDX {
+                if walked[cur as usize] != 0 {
+                    hit_walked = true;
+                    break;
+                }
+                walked[cur as usize] = 1;
+                last = cur;
+                if commits[cur as usize].timestamp_ms <= oldest_cutoff_ms {
+                    break;
+                }
+                cur = previous(cur);
+            }
+            if !hit_walked && last != NONE_IDX {
+                keep[last as usize] = 1;
+            }
+        }
+    }
+
+    let mut was_non_monotonic = false;
+    if let Some((now_ms, _)) = tiered_now_ms
+        && !tiers.is_empty()
+    {
+        let is_monotonic = (0..n).all(|i| {
+            let p = previous(i as u32);
+            p == NONE_IDX || commits[p as usize].timestamp_ms <= commits[i].timestamp_ms
+        });
+        was_non_monotonic = !is_monotonic;
+        let mut visited_empty = vec![0u8; n];
+        let mut visited_clean = if is_monotonic {
+            vec![0u8; n]
+        } else {
+            Vec::new()
+        };
+        for &head_idx in &branch_idxs {
+            let mut buckets: HashMap<(usize, u64), (u64, u64, u32)> = HashMap::new();
+            let mut cur = head_idx;
+            while cur != NONE_IDX {
+                let node = &commits[cur as usize];
+                if node.timestamp_ms <= oldest_cutoff_ms {
+                    break;
+                }
+                if buckets.is_empty() {
+                    if visited_empty[cur as usize] != 0 {
+                        break;
+                    }
+                    visited_empty[cur as usize] = 1;
+                }
+                if is_monotonic && visited_clean[cur as usize] != 0 {
+                    break;
+                }
+                if node.timestamp_ms < full_cutoff_ms {
+                    let age_ms = now_ms.saturating_sub(node.timestamp_ms);
+                    let tier_idx =
+                        tiers.partition_point(|&(tier_max_age_ms, _)| age_ms > tier_max_age_ms);
+                    if let Some(&(_, interval_ms)) = tiers.get(tier_idx) {
+                        let Some(bucket) = node.timestamp_ms.checked_div(interval_ms) else {
+                            keep[cur as usize] = 1;
+                            if is_monotonic {
+                                visited_clean[cur as usize] = 1;
+                            }
+                            cur = previous(cur);
+                            continue;
+                        };
+                        let key = (tier_idx, bucket);
+                        let candidate = (node.timestamp_ms, node.id, cur);
+                        let is_new_bucket = !buckets.contains_key(&key);
+                        buckets
+                            .entry(key)
+                            .and_modify(|best| {
+                                if (candidate.0, candidate.1) > (best.0, best.1) {
+                                    *best = candidate;
+                                }
+                            })
+                            .or_insert(candidate);
+                        if is_monotonic && is_new_bucket {
+                            visited_clean[cur as usize] = 1;
+                        }
+                    }
+                }
+                cur = previous(cur);
+            }
+            for &(_, _, idx) in buckets.values() {
+                keep[idx as usize] = 1;
+            }
+        }
+    }
+
+    // `prune_to_keep` on dense arrays: retain `ancestors(keep)`, collapse linear stretches.
+    let mut alive = vec![0u8; n];
+    {
+        let keep_seeds: Vec<u32> = (0..n).filter(|&i| keep[i] != 0).map(|i| i as u32).collect();
+        mark_ancestors(&keep_seeds, &mut alive, 1, &mut stack);
+    }
+
+    let mut cur_parent = parent.clone();
+    let mut cur_second = second_parent.clone();
+    let mut children = vec![0u32; n];
+    let mut remap = vec![NONE_IDX; n];
+
+    loop {
+        children.fill(0);
+        for i in 0..n {
+            if alive[i] == 0 {
+                continue;
+            }
+            if cur_second[i] == cur_parent[i] {
+                cur_second[i] = NONE_IDX;
+            }
+            if cur_parent[i] != NONE_IDX {
+                children[cur_parent[i] as usize] += 1;
+            }
+            if cur_second[i] != NONE_IDX {
+                children[cur_second[i] as usize] += 1;
+            }
+        }
+        let mut any_dropped = false;
+        for i in 0..n {
+            if alive[i] != 0 && keep[i] == 0 && cur_second[i] == NONE_IDX && children[i] == 1 {
+                alive[i] = 0;
+                let p = cur_parent[i];
+                remap[i] = if p == NONE_IDX {
+                    NONE_IDX
+                } else {
+                    remap[p as usize]
+                };
+                any_dropped = true;
+            } else {
+                remap[i] = i as u32;
+            }
+        }
+        if !any_dropped {
+            break;
+        }
+        for i in 0..n {
+            if alive[i] == 0 {
+                continue;
+            }
+            let mut p1 = if cur_parent[i] == NONE_IDX {
+                NONE_IDX
+            } else {
+                remap[cur_parent[i] as usize]
+            };
+            let mut p2 = if cur_second[i] == NONE_IDX {
+                NONE_IDX
+            } else {
+                remap[cur_second[i] as usize]
+            };
+            if p1 == NONE_IDX {
+                p1 = p2;
+                p2 = NONE_IDX;
+            }
+            cur_parent[i] = p1;
+            cur_second[i] = p2;
+        }
+    }
+
+    let mut to_drop = Vec::new();
+    let mut rewires = Vec::new();
+    let mut non_branch_survivors = Vec::new();
+    let mut kept_before_cutoff = 0usize;
+    let mut next_expiry_ms = u64::MAX;
+
+    let (full_window_ms, max_age_ms) = match tiered_now_ms {
+        Some((_, policy)) => {
+            let (fw, _, ma) = policy.normalized_ms();
+            (fw, ma)
+        }
+        None => (0, 0),
+    };
+
+    for (i, c) in commits.iter().enumerate() {
+        if alive[i] == 0 {
+            to_drop.push(CommitId(c.id));
+            continue;
+        }
+        if (reachable[i] & 0b10) == 0 {
+            non_branch_survivors.push(CommitId(c.id));
+        }
+        if cur_parent[i] != parent[i] || cur_second[i] != second_parent[i] {
+            let p1 =
+                (cur_parent[i] != NONE_IDX).then(|| CommitId(commits[cur_parent[i] as usize].id));
+            let p2 =
+                (cur_second[i] != NONE_IDX).then(|| CommitId(commits[cur_second[i] as usize].id));
+            rewires.push((CommitId(c.id), p1, p2));
+        }
+        let ts = c.timestamp_ms;
+        if ts < oldest_cutoff_ms {
+            kept_before_cutoff += 1;
+        }
+        match tiered_now_ms {
+            None => {
+                if ts >= oldest_cutoff_ms && ts < next_expiry_ms {
+                    next_expiry_ms = ts;
+                }
+            }
+            Some((now_ms, _)) => {
+                let mut consider = |t: u64| {
+                    if t > now_ms && t < next_expiry_ms {
+                        next_expiry_ms = t;
+                    }
+                };
+                consider(ts.saturating_add(full_window_ms).saturating_add(1));
+                for &(tier_max_age_ms, _) in &tiers {
+                    consider(ts.saturating_add(tier_max_age_ms).saturating_add(1));
+                }
+                consider(ts.saturating_add(max_age_ms));
+                consider(ts.saturating_add(max_age_ms).saturating_add(1));
+            }
+        }
+    }
+
+    let mut undone_to_drop = Vec::new();
+    for (&(r, _), &(ri, hi)) in meta.undone.iter().zip(&undone_pairs) {
+        let keep_edge = ri != NONE_IDX
+            && hi != NONE_IDX
+            && alive[ri as usize] != 0
+            && alive[hi as usize] != 0
+            && commits[ri as usize].timestamp_ms > oldest_cutoff_ms;
+        if !keep_edge {
+            undone_to_drop.push(r);
+        }
+    }
+
+    let undone_surviving = meta.undone.len() - undone_to_drop.len();
+    let new_floor_ms = if kept_before_cutoff < reachable_before_cutoff
+        || undone_surviving < undone_before_reachable
+    {
+        meta.history_floor_ms.max(oldest_cutoff_ms)
+    } else {
+        meta.history_floor_ms
+    };
+    let bump_history_prune_epoch = (!to_drop.is_empty() || !undone_to_drop.is_empty())
+        && (tiered_now_ms.is_some()
+            || (matches!(prune, Prune::Before { .. }) && new_floor_ms == meta.history_floor_ms));
+
+    PrunePlan {
+        how: prune.clone(),
+        snap_prune_epoch: meta.snap_prune_epoch,
+        snap_next_commit_id: meta.snap_next_commit_id,
+        to_drop,
+        rewires,
+        undone_to_drop,
+        new_floor_ms,
+        next_expiry_ms,
+        pin_dependent,
+        bump_history_prune_epoch,
+        non_branch_survivors,
+        snap_branch_heads,
+        was_non_monotonic,
     }
 }
 
@@ -2227,5 +3344,530 @@ mod tests {
             0
         );
         assert_eq!(dag.commits.len(), expected.commits.len());
+    }
+
+    #[test]
+    fn compact_commit_is_32_bytes() {
+        assert_eq!(std::mem::size_of::<CompactCommit>(), 32);
+    }
+
+    #[test]
+    fn offlock_plan_matches_locked_prune_on_random_dags() {
+        use rand::{Rng, SeedableRng, rngs::StdRng, seq::IteratorRandom};
+
+        for allow_backwards in [false, true] {
+            for seed in 0..80u64 {
+                let mut rng = StdRng::seed_from_u64(
+                    seed ^ if allow_backwards {
+                        0x0FF_BAD1
+                    } else {
+                        0x0FF_600D
+                    },
+                );
+                let mut dag = DagState::initial(1_000);
+                let mut now_ms = 1_000u64;
+                let mut names = 0u32;
+                let mut snaps = 0u32;
+
+                for step in 1..rng.random_range(40..170) {
+                    if allow_backwards && rng.random_bool(0.15) {
+                        now_ms = now_ms.saturating_sub(rng.random_range(1..20));
+                    } else if rng.random_bool(0.15) {
+                        now_ms += rng.random_range(15..60);
+                    } else {
+                        now_ms += rng.random_range(0..6);
+                    }
+
+                    let any = CommitId(*dag.commits.keys().choose(&mut rng).unwrap());
+                    let mut pick = || dag.branches.values().choose(&mut rng).unwrap().clone();
+                    let (x, y) = (pick(), pick());
+                    let msg = if rng.random_bool(0.06) {
+                        "ALTER TABLE t ADD COLUMN c INT".to_string()
+                    } else {
+                        String::new()
+                    };
+
+                    match rng.random_range(0..100) {
+                        0..42 => {
+                            let h = dag.add_commit(Some(x.head), None, 0, now_ms, msg);
+                            dag.branches.get_mut(&x.name).unwrap().head = h;
+                        }
+                        42..55 => {
+                            let h = dag.add_commit(Some(x.head), Some(y.head), 0, now_ms, msg);
+                            dag.branches.get_mut(&x.name).unwrap().head = h;
+                        }
+                        55..60 => {
+                            let _ = dag.add_restore(&x.name, any, now_ms, "restore".into());
+                        }
+                        60..72 => {
+                            names += 1;
+                            let name = format!("b{names}");
+                            let fh = dag.add_commit(Some(any), None, 0, now_ms, msg);
+                            dag.branches.insert(
+                                name.clone(),
+                                BranchInfo {
+                                    name,
+                                    head: fh,
+                                    created_at_ms: now_ms,
+                                    id: u64::from(names) + 1,
+                                    catalog: CatalogVersion::default(),
+                                },
+                            );
+                        }
+                        72..78 if x.name != "main" => {
+                            dag.branches.remove(&x.name);
+                        }
+                        78..83 => {
+                            snaps += 1;
+                            let sname = format!("s{snaps}");
+                            dag.snapshots.insert(
+                                sname.clone(),
+                                SnapshotInfo {
+                                    name: sname,
+                                    commit: any,
+                                    created_at_ms: now_ms,
+                                },
+                            );
+                        }
+                        83..86 if !dag.snapshots.is_empty() => {
+                            let k = dag.snapshots.keys().choose(&mut rng).unwrap().clone();
+                            dag.snapshots.remove(&k);
+                        }
+                        _ => {
+                            let prune = match rng.random_range(0..3) {
+                                0 => Prune::Unreachable,
+                                1 => Prune::Before {
+                                    cutoff_ms: now_ms.saturating_sub(rng.random_range(0..=100)),
+                                    now_ms,
+                                },
+                                _ => Prune::Tiered {
+                                    now_ms,
+                                    policy: TieredRetention {
+                                        full_window: Duration::from_millis(
+                                            rng.random_range(0..=35),
+                                        ),
+                                        tiers: vec![
+                                            RetentionTier {
+                                                max_age: Duration::from_millis(
+                                                    rng.random_range(10..=120),
+                                                ),
+                                                interval: Duration::from_millis(
+                                                    rng.random_range(5..=20),
+                                                ),
+                                            },
+                                            RetentionTier {
+                                                max_age: Duration::from_millis(
+                                                    rng.random_range(60..=300),
+                                                ),
+                                                interval: Duration::from_millis(
+                                                    rng.random_range(15..=50),
+                                                ),
+                                            },
+                                        ],
+                                        preserve_ddl: rng.random_bool(0.5),
+                                    },
+                                },
+                            };
+                            let mut pinned = vec![any];
+                            if rng.random_bool(0.5) {
+                                let p2 = CommitId(*dag.commits.keys().choose(&mut rng).unwrap());
+                                if p2 != any {
+                                    pinned.push(p2);
+                                }
+                            }
+
+                            // 1. Locked reference prune.
+                            let mut expected = dag.clone();
+                            let (exp_next_expiry, mut exp_pin_deps) = match &prune {
+                                Prune::Nothing => (u64::MAX, Vec::new()),
+                                Prune::Unreachable => {
+                                    let (_, pd) = expected.prune_unreachable_with_pin_deps(&pinned);
+                                    (u64::MAX, pd)
+                                }
+                                &Prune::Before { cutoff_ms, .. } => {
+                                    let (_, pd) =
+                                        expected.prune_history_with_pin_deps(cutoff_ms, &pinned);
+                                    (expected.min_timestamp_since(cutoff_ms), pd)
+                                }
+                                Prune::Tiered { now_ms, policy } => {
+                                    let (_, pd) = expected.prune_history_tiered_with_pin_deps(
+                                        *now_ms, policy, &pinned,
+                                    );
+                                    (expected.next_tiered_expiry_ms(*now_ms, policy), pd)
+                                }
+                            };
+                            exp_pin_deps.sort_unstable();
+
+                            // 2. Off-lock dense planner + 4-commit chunked apply.
+                            let meta = dag.snapshot_prune_meta(0, pinned.clone());
+                            let mut compact = Vec::new();
+                            let mut cur = 0u64;
+                            while let Some(next) = dag.collect_compact_chunk(
+                                cur,
+                                meta.snap_next_commit_id,
+                                16,
+                                &mut compact,
+                            ) {
+                                cur = next;
+                            }
+                            let plan = plan_prune(meta, compact, &prune);
+                            let mut act_pin_deps = plan.pin_dependent.clone();
+                            act_pin_deps.sort_unstable();
+                            assert_eq!(
+                                act_pin_deps, exp_pin_deps,
+                                "backwards={allow_backwards} seed={seed} step={step}: pin_dependent"
+                            );
+                            assert_eq!(
+                                plan.next_expiry_ms, exp_next_expiry,
+                                "backwards={allow_backwards} seed={seed} step={step}: next_expiry_ms"
+                            );
+
+                            let check_mid_view = |d: &DagState, phase: &str| {
+                                assert_eq!(
+                                    d.commit_count(),
+                                    expected.commit_count(),
+                                    "{phase} seed={seed} step={step}: commit_count"
+                                );
+                                assert_eq!(
+                                    d.history_floor_ms, expected.history_floor_ms,
+                                    "{phase} seed={seed} step={step}: floor"
+                                );
+                                assert_eq!(
+                                    d.undone, expected.undone,
+                                    "{phase} seed={seed} step={step}: undone"
+                                );
+                                for &doomed in &plan.to_drop {
+                                    assert!(
+                                        d.commit(doomed).is_err(),
+                                        "{phase} seed={seed} step={step}: doomed {doomed:?} visible"
+                                    );
+                                }
+                                for c in expected.commits.values() {
+                                    let got = d.commit_cloned(c.id).unwrap();
+                                    assert_eq!(
+                                        (got.parent, got.second_parent),
+                                        (c.parent, c.second_parent),
+                                        "{phase} seed={seed} step={step}: rewired parents on {:?}",
+                                        c.id
+                                    );
+                                }
+                                for b in d.branches.keys() {
+                                    for probe in [0, now_ms.saturating_sub(50), now_ms] {
+                                        assert_eq!(
+                                            d.commit_at(b, probe).ok(),
+                                            expected.commit_at(b, probe).ok(),
+                                            "{phase} seed={seed} step={step}: commit_at({b}, {probe})"
+                                        );
+                                    }
+                                }
+                                let heads: Vec<CommitId> =
+                                    d.branches.values().map(|b| b.head).collect();
+                                for &a in &heads {
+                                    for &b in &heads {
+                                        assert_eq!(
+                                            d.find_lca(a, b).ok(),
+                                            expected.find_lca(a, b).ok(),
+                                            "{phase} seed={seed} step={step}: find_lca({a:?},{b:?})"
+                                        );
+                                    }
+                                }
+                            };
+
+                            dag.begin_chunked_prune(&plan);
+                            check_mid_view(&dag, "chunk0");
+                            for chunk in plan.rewires.chunks(4) {
+                                dag.apply_prune_rewire_chunk(chunk);
+                                check_mid_view(&dag, "rewire_chunk");
+                            }
+                            let mut dropped = Vec::new();
+                            for chunk in plan.to_drop.chunks(4) {
+                                dag.apply_prune_remove_chunk(chunk, &mut dropped);
+                                check_mid_view(&dag, "remove_chunk");
+                            }
+                            dag.finish_chunked_prune();
+
+                            assert_eq!(dropped.len(), plan.to_drop.len());
+                            let actual_shape: Vec<_> = dag
+                                .commits
+                                .values()
+                                .map(|c| (c.id, c.parent, c.second_parent))
+                                .collect();
+                            let expected_shape: Vec<_> = expected
+                                .commits
+                                .values()
+                                .map(|c| (c.id, c.parent, c.second_parent))
+                                .collect();
+                            assert_eq!(
+                                actual_shape, expected_shape,
+                                "backwards={allow_backwards} seed={seed} step={step}: final shape"
+                            );
+                            assert_eq!(dag.undone, expected.undone);
+                            assert_eq!(dag.history_floor_ms, expected.history_floor_ms);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn relaxed_validation_preserves_invariants_under_concurrent_mutations() {
+        use rand::{Rng, SeedableRng, rngs::StdRng, seq::IteratorRandom};
+
+        let mut accepted_with_mutations = 0usize;
+        let mut rejected_unsafe = 0usize;
+
+        for seed in 0..120u64 {
+            let mut rng = StdRng::seed_from_u64(seed ^ 0xA11_5AFE);
+            let mut dag = DagState::initial(1_000);
+            let mut now_ms = 1_000u64;
+            let mut names = 0u32;
+            let mut snaps = 0u32;
+
+            // Build an initial rich DAG.
+            for _ in 0..80 {
+                now_ms += rng.random_range(1..10);
+                let any = CommitId(*dag.commits.keys().choose(&mut rng).unwrap());
+                let mut pick = || dag.branches.values().choose(&mut rng).unwrap().clone();
+                let (x, y) = (pick(), pick());
+                match rng.random_range(0..100) {
+                    0..50 => {
+                        let h = dag.add_commit(Some(x.head), None, 0, now_ms, String::new());
+                        dag.branches.get_mut(&x.name).unwrap().head = h;
+                    }
+                    50..62 => {
+                        let h =
+                            dag.add_commit(Some(x.head), Some(y.head), 0, now_ms, String::new());
+                        dag.branches.get_mut(&x.name).unwrap().head = h;
+                    }
+                    62..68 => {
+                        let _ = dag.add_restore(&x.name, any, now_ms, "restore".into());
+                    }
+                    68..80 => {
+                        names += 1;
+                        let name = format!("b{names}");
+                        let fh = dag.add_commit(Some(any), None, 0, now_ms, String::new());
+                        let bid = dag.next_branch_id;
+                        dag.next_branch_id += 1;
+                        dag.branches.insert(
+                            name.clone(),
+                            BranchInfo {
+                                name,
+                                head: fh,
+                                created_at_ms: now_ms,
+                                id: bid,
+                                catalog: CatalogVersion::default(),
+                            },
+                        );
+                    }
+                    80..86 if x.name != "main" => {
+                        dag.branches.remove(&x.name);
+                    }
+                    86..94 => {
+                        snaps += 1;
+                        let sname = format!("s{snaps}");
+                        dag.snapshots.insert(
+                            sname.clone(),
+                            SnapshotInfo {
+                                name: sname,
+                                commit: any,
+                                created_at_ms: now_ms,
+                            },
+                        );
+                    }
+                    _ if !dag.snapshots.is_empty() => {
+                        let k = dag.snapshots.keys().choose(&mut rng).unwrap().clone();
+                        dag.snapshots.remove(&k);
+                    }
+                    _ => {}
+                }
+            }
+
+            let prune = match seed % 3 {
+                0 => Prune::Unreachable,
+                1 => Prune::Before {
+                    cutoff_ms: now_ms.saturating_sub(150),
+                    now_ms,
+                },
+                _ => Prune::Tiered {
+                    now_ms,
+                    policy: TieredRetention {
+                        full_window: Duration::from_millis(40),
+                        tiers: vec![RetentionTier {
+                            max_age: Duration::from_millis(200),
+                            interval: Duration::from_millis(25),
+                        }],
+                        preserve_ddl: true,
+                    },
+                },
+            };
+
+            let meta = dag.snapshot_prune_meta(1, Vec::new());
+            let mut compact = Vec::new();
+            let mut cur = 0u64;
+            while let Some(next) =
+                dag.collect_compact_chunk(cur, meta.snap_next_commit_id, 16, &mut compact)
+            {
+                cur = next;
+            }
+            let plan = plan_prune(meta, compact, &prune);
+
+            // Apply concurrent mutations between `T_snap` and Chunk 0.
+            let mut pins = FxHashMap::default();
+            for _ in 0..rng.random_range(1..8) {
+                now_ms += rng.random_range(1..5);
+                let any = CommitId(*dag.commits.keys().choose(&mut rng).unwrap());
+                let mut pick = || dag.branches.values().choose(&mut rng).unwrap().clone();
+                let (x, y) = (pick(), pick());
+                match rng.random_range(0..100) {
+                    0..35 => {
+                        // Linear commit on existing branch.
+                        let h = dag.add_commit(Some(x.head), None, 0, now_ms, String::new());
+                        dag.branches.get_mut(&x.name).unwrap().head = h;
+                    }
+                    35..55 => {
+                        // Preview branch from a live branch head (safe!).
+                        names += 1;
+                        let name = format!("preview_{names}");
+                        let bid = dag.next_branch_id;
+                        dag.next_branch_id += 1;
+                        dag.branches.insert(
+                            name.clone(),
+                            BranchInfo {
+                                name,
+                                head: x.head,
+                                created_at_ms: now_ms,
+                                id: bid,
+                                catalog: CatalogVersion::default(),
+                            },
+                        );
+                    }
+                    55..68 => {
+                        // Branch from an arbitrary commit (may be doomed or detached snapshot!).
+                        names += 1;
+                        let name = format!("any_{names}");
+                        let fh = if rng.random_bool(0.5) {
+                            dag.add_commit(Some(any), None, 0, now_ms, String::new())
+                        } else {
+                            any
+                        };
+                        let bid = dag.next_branch_id;
+                        dag.next_branch_id += 1;
+                        dag.branches.insert(
+                            name.clone(),
+                            BranchInfo {
+                                name,
+                                head: fh,
+                                created_at_ms: now_ms,
+                                id: bid,
+                                catalog: CatalogVersion::default(),
+                            },
+                        );
+                    }
+                    68..76 => {
+                        // Merge two live branches.
+                        let h =
+                            dag.add_commit(Some(x.head), Some(y.head), 0, now_ms, String::new());
+                        dag.branches.get_mut(&x.name).unwrap().head = h;
+                    }
+                    76..84 => {
+                        // Restore to a live branch head or arbitrary commit.
+                        let target = if rng.random_bool(0.5) { y.head } else { any };
+                        let _ = dag.add_restore(&x.name, target, now_ms, "restore".into());
+                    }
+                    84..92 if x.name != "main" => {
+                        dag.branches.remove(&x.name);
+                    }
+                    _ => {
+                        *pins.entry(any).or_insert(0) += 1;
+                    }
+                }
+            }
+
+            let heads_before: Vec<CommitId> = dag.branches.values().map(|b| b.head).collect();
+            let lcas_before: Vec<_> = heads_before
+                .iter()
+                .flat_map(|a| heads_before.iter().map(move |b| (*a, *b)))
+                .map(|(a, b)| (a, b, dag.find_lca(a, b).ok()))
+                .collect();
+            let oldest_cutoff = match &prune {
+                Prune::Before { cutoff_ms, .. } => Some(*cutoff_ms),
+                Prune::Tiered { now_ms, policy } => {
+                    Some(now_ms.saturating_sub(policy.normalized_ms().2))
+                }
+                _ => None,
+            };
+            let anchors_before: Vec<_> = oldest_cutoff
+                .map(|c| {
+                    dag.branches
+                        .keys()
+                        .map(|b| (b.clone(), dag.commit_at(b, c).ok()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if dag.validate_prune_plan(&plan, &pins).is_some() {
+                accepted_with_mutations += 1;
+                dag.begin_chunked_prune(&plan);
+                for chunk in plan.rewires.chunks(4) {
+                    dag.apply_prune_rewire_chunk(chunk);
+                }
+                let mut dropped = Vec::new();
+                for chunk in plan.to_drop.chunks(4) {
+                    dag.apply_prune_remove_chunk(chunk, &mut dropped);
+                }
+                dag.finish_chunked_prune();
+
+                // Every invariant MUST hold after applying the validated plan!
+                dag.check_invariants(u64::MAX)
+                    .unwrap_or_else(|e| panic!("seed={seed}: check_invariants failed: {e}"));
+                for &p in pins.keys() {
+                    assert!(dag.commits.contains_key(&p.0), "seed={seed}: dropped pin");
+                }
+                for (&r, &h) in &dag.undone {
+                    assert!(
+                        dag.commits.contains_key(&r.0) && dag.commits.contains_key(&h.0),
+                        "seed={seed}: dangling undone ({r:?}, {h:?})"
+                    );
+                }
+                for c in dag.commits.values() {
+                    if let Some(p) = c.parent {
+                        assert!(dag.commits.contains_key(&p.0), "seed={seed}: dangling p1");
+                    }
+                    if let Some(p2) = c.second_parent {
+                        assert!(dag.commits.contains_key(&p2.0), "seed={seed}: dangling p2");
+                    }
+                }
+                for (a, b, expected_lca) in lcas_before {
+                    assert_eq!(
+                        dag.find_lca(a, b).ok(),
+                        expected_lca,
+                        "seed={seed}: LCA changed for ({a:?}, {b:?})"
+                    );
+                }
+                if let Some(c) = oldest_cutoff {
+                    for (b, before_anchor) in anchors_before {
+                        if c >= dag.history_floor_ms {
+                            assert_eq!(
+                                dag.commit_at(&b, c).ok(),
+                                before_anchor,
+                                "seed={seed}: anchor changed for {b} at {c}"
+                            );
+                        }
+                    }
+                }
+            } else {
+                rejected_unsafe += 1;
+            }
+        }
+
+        assert!(
+            accepted_with_mutations > 20,
+            "expected many concurrent plans accepted: {accepted_with_mutations}"
+        );
+        assert!(
+            rejected_unsafe > 5,
+            "expected some genuinely unsafe plans rejected: {rejected_unsafe}"
+        );
     }
 }
