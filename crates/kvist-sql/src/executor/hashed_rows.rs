@@ -27,7 +27,7 @@ pub static JOIN_MEMORY: JoinMemory = JoinMemory {
 pub(super) const COUNTED_BYTES: usize = 16 * 1024;
 
 /// About what the allocator adds to a value.
-const PER_ALLOCATION: usize = 16;
+pub(super) const PER_ALLOCATION: usize = 16;
 
 /// The memory that the hash tables of one query hold. It counts until this is dropped.
 #[derive(Default)]

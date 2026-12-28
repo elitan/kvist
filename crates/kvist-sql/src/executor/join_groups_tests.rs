@@ -600,9 +600,12 @@ fn groups_that_several_parts_have_count_once() {
     let env = RowEnv::empty(&[], "main");
     let of = (&names[..], &[DataType::Text, DataType::Int4][..]);
     let aggregates = [aggregate_of(&max, of, &[], &env).unwrap()];
+    let exprs = vec![row_expr(&column("t"), &names, &[]).unwrap()];
+    let kind = KeyKind::of(&exprs, of.1);
     let by = GroupBy::Values {
-        exprs: vec![row_expr(&column("t"), &names, &[]).unwrap()],
+        exprs,
         kept: vec![0],
+        kind,
     };
     let part = || {
         let mut groups = Groups::new(&by, &aggregates);
@@ -619,7 +622,7 @@ fn groups_that_several_parts_have_count_once() {
     };
     let (mut all, one) = (part(), part());
     for _ in 0..7 {
-        all.merge(part(), &aggregates, &Interrupt::default())
+        all.merge(part(), &aggregates, &Interrupt::default(), true)
             .unwrap();
     }
     assert_eq!((all.len, all.size()), (500, one.size()));

@@ -141,6 +141,8 @@ mod sliding;
 mod srf;
 mod stream;
 mod stream_join;
+#[cfg(test)]
+mod streaming_agg_tests;
 mod subquery;
 mod table_locks;
 mod topk;
@@ -6853,6 +6855,10 @@ impl Session {
         // Not for `EXPLAIN`, see `with_known_values`.
         run: bool,
     ) -> SqlResult<Option<StreamingAgg<'a>>> {
+        #[cfg(test)]
+        if streaming_agg_tests::DISABLE_STREAMING_AGG.get() {
+            return Ok(None);
+        }
         if !self.outer().is_empty()
             || self.read_all_columns.get()
             || !has_aggregates(sel)
@@ -7063,6 +7069,28 @@ impl Session {
             }
         }
 
+        // Compute the columns of a group's first row that the select list needs.
+        let mut kept = Vec::new();
+        if !group_by.is_empty() {
+            if grouping.may_use_whole_row(&sel.projection) {
+                kept.extend(0..schema.columns.len());
+            } else {
+                let mut with_calls = col_bindings.clone();
+                with_calls.extend((0..agg_exprs.len()).map(|i| (None, placeholder("agg", i))));
+                let mut used = vec![false; with_calls.len()];
+                for item in &sel.projection {
+                    if let SelectItem::Expr { expr, .. } = item {
+                        stream::mark_columns(
+                            &rewrite_aggregates(expr, &agg_exprs),
+                            &with_calls,
+                            &mut used,
+                        );
+                    }
+                }
+                kept.extend((0..schema.columns.len()).filter(|c| used[*c]));
+            }
+        }
+
         // Compute exact projection-pushdown column mask!
         let mut mask = vec![false; schema.columns.len()];
         if let Some(wc) = &where_c {
@@ -7074,9 +7102,8 @@ impl Session {
         for ac in agg_args_c.iter().flatten() {
             ac.mark_cols(&mut mask);
         }
-        // The select list sees the first row of each group.
-        if !group_by.is_empty() && grouping.may_use_whole_row(&sel.projection) {
-            mask.fill(true);
+        for &c in &kept {
+            mask[c] = true;
         }
 
         #[cfg(test)]
@@ -7093,6 +7120,7 @@ impl Session {
             where_c,
             group_c,
             agg_args_c,
+            kept,
             mask,
             sel: resolved,
         }))
@@ -7374,33 +7402,43 @@ impl Session {
         let Some(source) = &agg.source else {
             return Ok(None);
         };
-        // Parallel Multi-Core GROUP BY streaming path (TPC-H Q1!):
-        // Each core maintains its own zero-alloc small-group table (<=32 groups) or HashMap, then merges!
-        struct LocalGroupAcc {
-            scratch: Vec<Value>,
-            gkey_vals: Vec<Value>,
-            small: Vec<(Vec<Value>, Vec<Value>, Vec<AggState>)>,
-            big: Option<(
-                HashMap<GroupKey, (Vec<Value>, Vec<AggState>)>,
-                Vec<GroupKey>,
-            )>,
-        }
-        let init_states: Vec<AggState> = agg_exprs
+        // Parallel Multi-Core GROUP BY streaming path using shared compact `Groups` / `Totals`:
+        // stores only the `kept` columns of each group's first row and uses typed zero-alloc key maps.
+        let aggregates: Vec<join_groups::Aggregate> = agg_exprs
             .iter()
-            .map(|ae| make_agg_state(ae, &empty_env))
+            .zip(agg_args_c.iter())
+            .map(|(ae, ac)| {
+                join_groups::streaming_aggregate_of(ae, ac.clone(), col_types, &empty_env)
+            })
             .collect();
+        let group_checks: Vec<stream::Check> = group_c
+            .iter()
+            .cloned()
+            .map(|c| (Some(c), Expr::Literal(Value::Null)))
+            .collect();
+        let kind = join_groups::KeyKind::of(&group_checks, col_types);
+        let by = join_groups::GroupBy::Values {
+            exprs: group_checks,
+            kept: agg.kept.clone(),
+            kind,
+        };
+        let row_env = RowEnv {
+            col_names: col_bindings,
+            types: col_types,
+            ..empty_env
+        };
+        struct PartAcc {
+            scratch: Vec<Value>,
+            groups: join_groups::Groups,
+        }
         let where_ref = where_c.as_ref();
-        let group_ref = group_c;
-        let agg_args_ref = agg_args_c;
 
         let partial_accs = self.fold_agg_source(
             (agg, source),
             params,
-            || LocalGroupAcc {
+            || PartAcc {
                 scratch: row_not_loaded(schema.id, num_cols),
-                gkey_vals: Vec::with_capacity(group_ref.len()),
-                small: Vec::new(),
-                big: None,
+                groups: join_groups::Groups::new(&by, &aggregates),
             },
             |acc| &mut acc.scratch,
             |acc| {
@@ -7409,125 +7447,23 @@ impl Session {
                 {
                     return Ok(());
                 }
-
-                let states_mut: &mut Vec<AggState> = if let Some((ref mut map, ref mut order)) =
-                    acc.big
-                {
-                    let mut hvals = Vec::with_capacity(group_ref.len());
-                    for gc in group_ref {
-                        let gv = gc.eval_val(&acc.scratch)?;
-                        hvals.push(HashableValue::from_value(&gv));
-                    }
-                    let gk = GroupKey(hvals);
-                    let entry = map.entry(gk.clone()).or_insert_with(|| {
-                        order.push(gk);
-                        (acc.scratch.clone(), init_states.clone())
-                    });
-                    &mut entry.1
-                } else {
-                    let mut hit_idx = None;
-                    for (gi, (kvals, _, _)) in acc.small.iter().enumerate() {
-                        let mut all_eq = true;
-                        for (ki, gc) in group_ref.iter().enumerate() {
-                            let eq = match (gc, &kvals[ki]) {
-                                (CompiledExpr::Col(ci), kv) => &acc.scratch[*ci] == kv,
-                                _ => gc.eval_val(&acc.scratch)? == kvals[ki],
-                            };
-                            if !eq {
-                                all_eq = false;
-                                break;
-                            }
-                        }
-                        if all_eq {
-                            hit_idx = Some(gi);
-                            break;
-                        }
-                    }
-                    if let Some(gi) = hit_idx {
-                        &mut acc.small[gi].2
-                    } else if acc.small.len() < 32 {
-                        acc.gkey_vals.clear();
-                        for gc in group_ref {
-                            acc.gkey_vals.push(gc.eval_val(&acc.scratch)?);
-                        }
-                        acc.small.push((
-                            acc.gkey_vals.clone(),
-                            acc.scratch.clone(),
-                            init_states.clone(),
-                        ));
-                        &mut acc.small.last_mut().unwrap().2
-                    } else {
-                        let mut map = HashMap::with_capacity(64);
-                        let mut order = Vec::with_capacity(64);
-                        for (kv, sr, st) in acc.small.drain(..) {
-                            let gk = GroupKey(kv.iter().map(HashableValue::from_value).collect());
-                            order.push(gk.clone());
-                            map.insert(gk, (sr, st));
-                        }
-                        let mut hvals = Vec::with_capacity(group_ref.len());
-                        for gc in group_ref {
-                            let gv = gc.eval_val(&acc.scratch)?;
-                            hvals.push(HashableValue::from_value(&gv));
-                        }
-                        let gk = GroupKey(hvals);
-                        order.push(gk.clone());
-                        map.insert(gk.clone(), (acc.scratch.clone(), init_states.clone()));
-                        acc.big = Some((map, order));
-                        &mut acc.big.as_mut().unwrap().0.get_mut(&gk).unwrap().1
-                    }
-                };
-
-                for (st, ac) in states_mut.iter_mut().zip(agg_args_ref.iter()) {
-                    match ac {
-                        None => st.update(&Value::Int64(1))?,
-                        Some(ce) => {
-                            if let Some(n) = ce.eval_i64(&acc.scratch) {
-                                st.update(&Value::Int64(n))?;
-                            } else {
-                                let v = ce.eval_val(&acc.scratch)?;
-                                st.update(&v)?;
-                            }
-                        }
-                    }
-                }
-                Ok(())
+                let group = acc
+                    .groups
+                    .find_row(&by, &aggregates, &acc.scratch, &row_env)?;
+                acc.groups
+                    .add_row(group, &aggregates, &acc.scratch, &row_env)
             },
         )?;
 
-        // Merge thread-local group accumulators preserving deterministic discovery order
-        let mut merged_map: HashMap<GroupKey, (Vec<Value>, Vec<AggState>)> = HashMap::new();
-        let mut merged_order: Vec<GroupKey> = Vec::new();
-        for p in partial_accs {
-            if let Some((mut map, order)) = p.big {
-                for gk in order {
-                    let (sr, st) = map.remove(&gk).unwrap();
-                    if let Some((_, existing)) = merged_map.get_mut(&gk) {
-                        for (dst, src) in existing.iter_mut().zip(st) {
-                            dst.merge(src)?;
-                        }
-                    } else {
-                        merged_order.push(gk.clone());
-                        merged_map.insert(gk, (sr, st));
-                    }
-                }
-            } else {
-                for (kv, sr, st) in p.small {
-                    let gk = GroupKey(kv.iter().map(HashableValue::from_value).collect());
-                    if let Some((_, existing)) = merged_map.get_mut(&gk) {
-                        for (dst, src) in existing.iter_mut().zip(st) {
-                            dst.merge(src)?;
-                        }
-                    } else {
-                        merged_order.push(gk.clone());
-                        merged_map.insert(gk, (sr, st));
-                    }
-                }
-            }
+        // Merge parts in table key order so discovery order and float sums stay deterministic.
+        let mut parts = partial_accs.into_iter();
+        let mut groups = match parts.next() {
+            Some(first) => first.groups,
+            None => join_groups::Groups::new(&by, &aggregates),
+        };
+        for part in parts {
+            groups.merge(part.groups, &aggregates, &self.interrupt, false)?;
         }
-        let finalized_groups: Vec<(Vec<Value>, Vec<AggState>)> = merged_order
-            .into_iter()
-            .map(|gk| merged_map.remove(&gk).unwrap())
-            .collect();
 
         let items: Vec<Expr> = (sel.projection.iter())
             .filter_map(|item| match item {
@@ -7535,24 +7471,75 @@ impl Session {
                 _ => None,
             })
             .collect();
-        let mut ext_names = col_bindings.clone();
-        ext_names.extend((0..agg_exprs.len()).map(|i| (None, placeholder("agg", i))));
-        let mut out_rows = Vec::with_capacity(finalized_groups.len());
-        for (mut ext_vals, states) in finalized_groups {
-            for state in states {
-                ext_vals.push(state.finalize()?);
+        let kept = &agg.kept;
+        let width = kept.len();
+        let mut ext_names: Vec<(Option<String>, String)> =
+            Vec::with_capacity(width + agg_exprs.len());
+        let mut ext_types: Vec<DataType> = Vec::with_capacity(width + agg_exprs.len());
+        for &c in kept {
+            ext_names.push(col_bindings[c].clone());
+            ext_types.push(col_types[c].clone());
+        }
+        for (i, ae) in agg_exprs.iter().enumerate() {
+            let known = self.with_types(col_bindings, col_types, ctes, |env| static_type(ae, env));
+            ext_names.push((None, placeholder("agg", i)));
+            ext_types.push(known.unwrap_or(DataType::Text));
+        }
+        let direct_cols: Vec<Option<usize>> = items
+            .iter()
+            .map(|item| match compile_expr(item, &ext_names, params) {
+                Some(CompiledExpr::Col(idx)) => Some(idx),
+                _ => None,
+            })
+            .collect();
+        let all_direct = direct_cols.iter().all(Option::is_some);
+        let mut ref_counts = vec![0usize; ext_names.len()];
+        if all_direct {
+            for idx in direct_cols.iter().flatten() {
+                ref_counts[*idx] += 1;
             }
-            let env = RowEnv {
-                col_names: &ext_names,
-                values: &ext_vals,
-                types: col_types,
-                params,
-                active_branch: &self.branch,
-                outer: &outer,
+        }
+
+        let mut values = std::mem::take(&mut groups.values).into_iter();
+        let mut ext_vals = Vec::with_capacity(ext_names.len());
+        let mut out_rows = Vec::with_capacity(groups.len);
+        for group in 0..groups.len {
+            self.interrupt.tick()?;
+            ext_vals.clear();
+            ext_vals.extend(values.by_ref().take(width));
+            for (totals, call) in groups.totals.iter_mut().zip(agg_exprs.iter()) {
+                ext_vals.push(totals.take(group, call).finalize()?);
+            }
+            let proj_row = if all_direct {
+                direct_cols
+                    .iter()
+                    .map(|idx| {
+                        let i = idx.unwrap();
+                        if ref_counts[i] == 1 {
+                            std::mem::replace(&mut ext_vals[i], Value::Null)
+                        } else {
+                            ext_vals[i].clone()
+                        }
+                    })
+                    .collect()
+            } else {
+                let env = RowEnv {
+                    col_names: &ext_names,
+                    values: &ext_vals,
+                    types: &ext_types,
+                    params,
+                    active_branch: &self.branch,
+                    outer: &outer,
+                };
+                items
+                    .iter()
+                    .zip(&direct_cols)
+                    .map(|(item, direct)| match direct {
+                        Some(idx) => Ok(ext_vals[*idx].clone()),
+                        None => self.eval_expr_full(item, &env, ctes),
+                    })
+                    .collect::<SqlResult<_>>()?
             };
-            let proj_row = (items.iter())
-                .map(|item| self.eval_expr_full(item, &env, ctes))
-                .collect::<SqlResult<_>>()?;
             out_rows.push(proj_row);
         }
         let cols = self.select_columns(&sel.projection, col_bindings, col_types, ctes);
@@ -12429,6 +12416,8 @@ struct StreamingAgg<'a> {
     where_c: Option<CompiledExpr>,
     group_c: Vec<CompiledExpr>,
     agg_args_c: Vec<Option<CompiledExpr>>,
+    /// Columns of each group's first row needed by the select list.
+    kept: Vec<usize>,
     /// The columns to read.
     mask: Vec<bool>,
 }

@@ -10,7 +10,9 @@
 use std::sync::atomic::Ordering::Relaxed;
 
 use super::first_table::{and, max_lookup_cost};
-use super::hashed_rows::{COUNTED_BYTES, Held, JOIN_MEMORY, NONE, allocated, key_size};
+use super::hashed_rows::{
+    COUNTED_BYTES, Held, JOIN_MEMORY, NONE, PER_ALLOCATION, allocated, key_size,
+};
 use super::parallel_filter::{ROW_COST, is_row_condition};
 use super::select::{
     check_unambiguous, contains_srf, contains_window, has_grouping_funcs, resolve_group_by,
@@ -42,8 +44,14 @@ const FEW_SAMPLED_ROWS: usize = 64;
 /// With fewer rows in the largest table, [`Session::has_many_groups`] is not worth it.
 const ROWS_TO_SAMPLE: u64 = 100_000;
 
+/// Up to this many integer groups are kept in a small list before switching to a hash map.
+const SMALL_INT_GROUPS: usize = 32;
+
+/// Up to this many text groups are kept in a small list before switching to a hash map.
+const SMALL_TEXT_GROUPS: usize = 16;
+
 /// What to compute for each group.
-struct Aggregate {
+pub(super) struct Aggregate {
     /// `None` for `count(*)`.
     arg: Option<Check>,
     what: What,
@@ -53,12 +61,14 @@ enum What {
     /// `count`
     Rows,
     /// `sum` or `avg` of a column that only has whole numbers.
-    Ints,
+    Ints {
+        is_avg: bool,
+    },
     Any(AggState),
 }
 
 /// One aggregate for all groups.
-enum Totals {
+pub(super) enum Totals {
     Rows(Vec<i64>),
     /// How many there are, and their sum.
     Ints(Vec<(i64, i128)>),
@@ -69,7 +79,7 @@ impl Totals {
     fn new(of: &Aggregate) -> Self {
         match of.what {
             What::Rows => Self::Rows(Vec::new()),
-            What::Ints => Self::Ints(Vec::new()),
+            What::Ints { .. } => Self::Ints(Vec::new()),
             What::Any(_) => Self::Any(Vec::new()),
         }
     }
@@ -79,7 +89,19 @@ impl Totals {
             (Self::Rows(all), _) => all.push(0),
             (Self::Ints(all), _) => all.push((0, 0)),
             (Self::Any(all), What::Any(state)) => all.push(state.clone()),
-            (Self::Any(_), _) => {}
+            (Self::Any(all), What::Ints { is_avg }) => all.push(AggState::of_ints(*is_avg, 0, 0)),
+            (Self::Any(_), What::Rows) => {}
+        }
+    }
+
+    #[cold]
+    fn promote_to_any(&mut self, is_avg: bool) {
+        if let Self::Ints(all) = self {
+            let states = std::mem::take(all)
+                .into_iter()
+                .map(|(count, sum)| AggState::of_ints(is_avg, count, sum))
+                .collect();
+            *self = Self::Any(states);
         }
     }
 
@@ -99,6 +121,7 @@ impl Totals {
         of: &Aggregate,
         row: &[Value],
         env: &RowEnv<'_>,
+        strict_size: bool,
     ) -> SqlResult<(usize, usize)> {
         match self {
             Self::Rows(all) => {
@@ -114,16 +137,25 @@ impl Totals {
                 let Some((Some(CompiledExpr::Col(c)), _)) = &of.arg else {
                     return Err(SqlError::internal("this is not a column"));
                 };
-                let (count, sum) = &mut all[group];
                 match row[*c].loaded()? {
                     Value::Null => {}
-                    Value::Int64(n) => (*count, *sum) = (*count + 1, *sum + i128::from(*n)),
-                    _ => return Err(SqlError::internal("this is not a whole number")),
+                    Value::Int64(n) => {
+                        let (count, sum) = &mut all[group];
+                        *sum = sum
+                            .checked_add(i128::from(*n))
+                            .ok_or_else(|| SqlError::out_of_range("bigint"))?;
+                        *count += 1;
+                    }
+                    _ => {
+                        let is_avg = matches!(of.what, What::Ints { is_avg: true });
+                        self.promote_to_any(is_avg);
+                        return self.add(group, of, row, env, strict_size);
+                    }
                 }
             }
             Self::Any(all) => {
                 let state = &mut all[group];
-                let before = held_by(state)?;
+                let before = held_by(state, strict_size)?;
                 match &of.arg {
                     None => state.update(&Value::Int64(1))?,
                     Some((Some(CompiledExpr::Col(c)), _)) => state.update(row[*c].loaded()?)?,
@@ -132,7 +164,7 @@ impl Totals {
                         None => state.update(&value_of(arg, row, env)?)?,
                     },
                 }
-                return Ok((held_by(state)?, before));
+                return Ok((held_by(state, strict_size)?, before));
             }
         }
         Ok((0, 0))
@@ -140,18 +172,35 @@ impl Totals {
 
     /// Add group `from` of `other`, which comes later in the table. Returns how much memory both had
     /// allocated that is free now.
-    fn merge(&mut self, group: usize, other: &mut Self, from: usize) -> SqlResult<usize> {
+    fn merge(
+        &mut self,
+        group: usize,
+        other: &mut Self,
+        from: usize,
+        of: &Aggregate,
+        strict_size: bool,
+    ) -> SqlResult<usize> {
+        if let What::Ints { is_avg } = of.what {
+            match (&*self, &*other) {
+                (Self::Ints(_), Self::Any(_)) => self.promote_to_any(is_avg),
+                (Self::Any(_), Self::Ints(_)) => other.promote_to_any(is_avg),
+                _ => {}
+            }
+        }
         match (self, other) {
             (Self::Rows(all), Self::Rows(other)) => all[group] += other[from],
             (Self::Ints(all), Self::Ints(other)) => {
                 all[group].0 += other[from].0;
-                all[group].1 += other[from].1;
+                all[group].1 = all[group]
+                    .1
+                    .checked_add(other[from].1)
+                    .ok_or_else(|| SqlError::out_of_range("bigint"))?;
             }
             (Self::Any(all), Self::Any(other)) => {
                 let other = std::mem::replace(&mut other[from], AggState::CountStar(0));
-                let before = held_by(&all[group])? + held_by(&other)?;
+                let before = held_by(&all[group], strict_size)? + held_by(&other, strict_size)?;
                 all[group].merge(other)?;
-                return Ok(before.saturating_sub(held_by(&all[group])?));
+                return Ok(before.saturating_sub(held_by(&all[group], strict_size)?));
             }
             _ => return Err(SqlError::internal("these are not the same aggregates")),
         }
@@ -159,7 +208,7 @@ impl Totals {
     }
 
     /// The state of `call` for a group.
-    fn take(&mut self, group: usize, call: &Expr) -> AggState {
+    pub(super) fn take(&mut self, group: usize, call: &Expr) -> AggState {
         match self {
             Self::Rows(all) => AggState::CountStar(all[group]),
             Self::Ints(all) => AggState::of_ints(is_call(call, "avg"), all[group].0, all[group].1),
@@ -169,13 +218,37 @@ impl Totals {
 }
 
 /// What the state of an aggregate has allocated. Only `min` and `max` keep a value that may be large.
-fn held_by(state: &AggState) -> SqlResult<usize> {
+fn held_by(state: &AggState, strict: bool) -> SqlResult<usize> {
     match state {
-        AggState::Min(Some(v)) | AggState::Max(Some(v)) => {
-            allocated(v).ok_or_else(|| SqlError::internal("the size of this value is not known"))
-        }
+        AggState::Min(Some(v)) | AggState::Max(Some(v)) => match allocated(v) {
+            Some(bytes) => Ok(bytes),
+            None if !strict => Ok(0),
+            None => Err(SqlError::internal("the size of this value is not known")),
+        },
         _ => Ok(0),
     }
+}
+
+fn value_size(value: &Value, strict: bool) -> SqlResult<usize> {
+    match allocated(value) {
+        Some(bytes) => Ok(bytes),
+        None if !strict => Ok(0),
+        None => Err(SqlError::internal("the size of this value is not known")),
+    }
+}
+
+fn text_size(s: &String) -> usize {
+    s.capacity() + PER_ALLOCATION
+}
+
+fn slice_key_size(items: &[HashableValue]) -> usize {
+    let own = size_of_val(items) + PER_ALLOCATION;
+    own + items.iter().map(key_size).sum::<usize>()
+}
+
+fn map_bytes<K, V>(map: &HashMap<K, V>) -> usize {
+    // It has 1/8 more places than it says, and a byte for each.
+    (map.capacity() + map.capacity() / 7) * (size_of::<(K, V)>() + 1)
 }
 
 fn is_call(expr: &Expr, of: &str) -> bool {
@@ -198,8 +271,41 @@ fn value_of((compiled, expr): &Check, row: &[Value], env: &RowEnv<'_>) -> SqlRes
     }
 }
 
-/// How to find the group of a joined row.
-enum GroupBy {
+/// How keys are stored and looked up for [`GroupBy::Values`].
+pub(super) enum KeyKind {
+    /// Single column of `Int2 | Int4 | Int8 | Timestamp | Timestamptz`.
+    Int(usize),
+    /// Single column of `Text` (compared by exact bytes).
+    Text(usize),
+    /// Single column of `Uuid`.
+    Uuid(usize),
+    /// Two or more group-by expressions.
+    Multi,
+    /// Any other single expression or type.
+    Any,
+}
+
+impl KeyKind {
+    pub(super) fn of(exprs: &[Check], types: &[DataType]) -> Self {
+        match exprs {
+            [(Some(CompiledExpr::Col(c)), _)] => match types[*c] {
+                DataType::Int2
+                | DataType::Int4
+                | DataType::Int8
+                | DataType::Timestamp
+                | DataType::Timestamptz => Self::Int(*c),
+                DataType::Text => Self::Text(*c),
+                DataType::Uuid => Self::Uuid(*c),
+                _ => Self::Any,
+            },
+            [_] => Self::Any,
+            _ => Self::Multi,
+        }
+    }
+}
+
+/// How to find the group of a row.
+pub(super) enum GroupBy {
     /// There is only one.
     All,
     /// It follows from the row of one joined table: the number of the group for each of its rows, and
@@ -212,7 +318,11 @@ enum GroupBy {
         kept: Vec<usize>,
     },
     /// The columns that the select list needs are those of the first row.
-    Values { exprs: Vec<Check>, kept: Vec<usize> },
+    Values {
+        exprs: Vec<Check>,
+        kept: Vec<usize>,
+        kind: KeyKind,
+    },
 }
 
 /// Finds a group.
@@ -220,29 +330,125 @@ enum Index {
     All,
     /// For each number, where the group is, and the reverse.
     Numbers(Vec<u32>, Vec<u32>),
+    Ints {
+        null: Option<u32>,
+        small: Vec<(i64, u32)>,
+        map: Option<HashMap<i64, u32>>,
+    },
+    Texts {
+        null: Option<u32>,
+        small: Vec<(String, u32)>,
+        map: Option<HashMap<String, u32>>,
+    },
+    Uuids {
+        null: Option<u32>,
+        map: HashMap<[u8; 16], u32>,
+    },
+    Multi {
+        map: HashMap<Box<[HashableValue]>, u32>,
+        buf: Vec<HashableValue>,
+    },
     Keys(HashMap<HashableValue, u32>),
 }
 
+impl Index {
+    /// Convert a typed single-column index to the general `Keys` index if a row holds an
+    /// unexpected `Value` variant (legacy format, `ALTER TYPE` without rewrite, etc.).
+    #[cold]
+    fn promote_to_keys(&mut self) {
+        let next = match std::mem::replace(self, Self::All) {
+            Self::Ints { null, small, map } => {
+                let cap =
+                    map.as_ref().map_or(small.len(), HashMap::len) + usize::from(null.is_some());
+                let mut keys = HashMap::with_capacity(cap);
+                if let Some(g) = null {
+                    keys.insert(HashableValue::Null, g);
+                }
+                if let Some(m) = map {
+                    for (k, g) in m {
+                        keys.insert(HashableValue::Int64(k), g);
+                    }
+                } else {
+                    for (k, g) in small {
+                        keys.insert(HashableValue::Int64(k), g);
+                    }
+                }
+                Self::Keys(keys)
+            }
+            Self::Texts { null, small, map } => {
+                let cap =
+                    map.as_ref().map_or(small.len(), HashMap::len) + usize::from(null.is_some());
+                let mut keys = HashMap::with_capacity(cap);
+                if let Some(g) = null {
+                    keys.insert(HashableValue::Null, g);
+                }
+                if let Some(m) = map {
+                    for (k, g) in m {
+                        keys.insert(HashableValue::Text(k), g);
+                    }
+                } else {
+                    for (k, g) in small {
+                        keys.insert(HashableValue::Text(k), g);
+                    }
+                }
+                Self::Keys(keys)
+            }
+            Self::Uuids { null, map } => {
+                let mut keys = HashMap::with_capacity(map.len() + usize::from(null.is_some()));
+                if let Some(g) = null {
+                    keys.insert(HashableValue::Null, g);
+                }
+                for (k, g) in map {
+                    keys.insert(HashableValue::Uuid(k), g);
+                }
+                Self::Keys(keys)
+            }
+            other => other,
+        };
+        *self = next;
+    }
+}
+
 /// The groups of one part of the table, in the order of their first rows.
-struct Groups {
+pub(super) struct Groups {
     index: Index,
-    len: usize,
+    pub(super) len: usize,
     /// The first row of each group: the values that the select list needs, or the row of the joined
     /// table that has them.
-    values: Vec<Value>,
+    pub(super) values: Vec<Value>,
     rows: Vec<u32>,
-    totals: Vec<Totals>,
+    pub(super) totals: Vec<Totals>,
     /// What keys and values have allocated.
     allocated: usize,
 }
 
 impl Groups {
-    fn new(by: &GroupBy, aggregates: &[Aggregate]) -> Self {
+    pub(super) fn new(by: &GroupBy, aggregates: &[Aggregate]) -> Self {
         Self {
             index: match by {
                 GroupBy::All => Index::All,
                 GroupBy::Row { count, .. } => Index::Numbers(vec![NONE; *count], Vec::new()),
-                GroupBy::Values { .. } => Index::Keys(HashMap::new()),
+                GroupBy::Values { kind, exprs, .. } => match kind {
+                    KeyKind::Int(_) => Index::Ints {
+                        null: None,
+                        small: Vec::new(),
+                        map: None,
+                    },
+                    KeyKind::Text(_) => Index::Texts {
+                        null: None,
+                        small: Vec::new(),
+                        map: None,
+                    },
+                    KeyKind::Uuid(_) => Index::Uuids {
+                        null: None,
+                        map: HashMap::new(),
+                    },
+                    KeyKind::Multi => Index::Multi {
+                        map: HashMap::new(),
+                        buf: Vec::with_capacity(exprs.len()),
+                    },
+                    KeyKind::Any => Index::Keys(HashMap::new()),
+                },
             },
             len: 0,
             values: Vec::new(),
@@ -256,10 +462,17 @@ impl Groups {
         let index = match &self.index {
             Index::All => 0,
             Index::Numbers(of, numbers) => (of.capacity() + numbers.capacity()) * size_of::<u32>(),
-            // It has 1/8 more places than it says, and a byte for each.
-            Index::Keys(keys) => {
-                (keys.capacity() + keys.capacity() / 7) * (size_of::<(HashableValue, u32)>() + 1)
+            Index::Ints { small, map, .. } => {
+                small.capacity() * size_of::<(i64, u32)>() + map.as_ref().map_or(0, map_bytes)
             }
+            Index::Texts { small, map, .. } => {
+                small.capacity() * size_of::<(String, u32)>() + map.as_ref().map_or(0, map_bytes)
+            }
+            Index::Uuids { map, .. } => map_bytes(map),
+            Index::Multi { map, buf } => {
+                buf.capacity() * size_of::<HashableValue>() + map_bytes(map)
+            }
+            Index::Keys(keys) => map_bytes(keys),
         };
         index
             + self.values.capacity() * size_of::<Value>()
@@ -284,6 +497,26 @@ impl Groups {
         self.len - 1
     }
 
+    fn push_kept(&mut self, kept: &[usize], row: &[Value], strict_size: bool) -> SqlResult<()> {
+        for c in kept {
+            let value = row[*c].loaded()?;
+            self.allocated += value_size(value, strict_size)?;
+            self.values.push(value.clone());
+        }
+        Ok(())
+    }
+
+    /// The group of a single-table row (no join matches).
+    pub(super) fn find_row(
+        &mut self,
+        by: &GroupBy,
+        aggregates: &[Aggregate],
+        row: &[Value],
+        env: &RowEnv<'_>,
+    ) -> SqlResult<usize> {
+        self.find_inner(by, aggregates, None, row, env, false)
+    }
+
     /// The group of the current match, whose row is in `row`.
     fn find(
         &mut self,
@@ -293,9 +526,21 @@ impl Groups {
         row: &[Value],
         env: &RowEnv<'_>,
     ) -> SqlResult<usize> {
+        self.find_inner(by, aggregates, Some(matches), row, env, true)
+    }
+
+    fn find_inner(
+        &mut self,
+        by: &GroupBy,
+        aggregates: &[Aggregate],
+        matches: Option<&Matches>,
+        row: &[Value],
+        env: &RowEnv<'_>,
+        strict_size: bool,
+    ) -> SqlResult<usize> {
         match (by, &mut self.index) {
             (GroupBy::Row { step, numbers, .. }, Index::Numbers(places, known)) => {
-                let found = matches.row_of(*step);
+                let found = matches.expect("row grouping needs matches").row_of(*step);
                 let number = match found {
                     NONE => numbers[numbers.len() - 1],
                     row => numbers[row as usize],
@@ -308,24 +553,120 @@ impl Groups {
                 known.push(number);
                 self.rows.push(found);
             }
-            (GroupBy::Values { exprs, kept }, Index::Keys(keys)) => {
+            (
+                GroupBy::Values {
+                    kept,
+                    kind: KeyKind::Int(col),
+                    ..
+                },
+                Index::Ints { null, small, map },
+            ) => {
+                let val = match row[*col].loaded()? {
+                    Value::Null => None,
+                    Value::Int64(n) | Value::Timestamp(n) | Value::LocalTimestamp(n) => Some(*n),
+                    _ => {
+                        self.index.promote_to_keys();
+                        return self.find_inner(by, aggregates, matches, row, env, strict_size);
+                    }
+                };
+                let next = self.len as u32;
+                if let Some(existing) = lookup_or_insert_int(null, small, map, val, next) {
+                    return Ok(existing as usize);
+                }
+                self.push_kept(kept, row, strict_size)?;
+            }
+            (
+                GroupBy::Values {
+                    kept,
+                    kind: KeyKind::Text(col),
+                    ..
+                },
+                Index::Texts { null, small, map },
+            ) => {
+                let val = match row[*col].loaded()? {
+                    Value::Null => None,
+                    Value::Text(s) => Some(s.as_str()),
+                    _ => {
+                        self.index.promote_to_keys();
+                        return self.find_inner(by, aggregates, matches, row, env, strict_size);
+                    }
+                };
+                let next = self.len as u32;
+                let (existing, added_bytes) = lookup_or_insert_text(null, small, map, val, next);
+                if let Some(group) = existing {
+                    return Ok(group as usize);
+                }
+                self.allocated += added_bytes;
+                self.push_kept(kept, row, strict_size)?;
+            }
+            (
+                GroupBy::Values {
+                    kept,
+                    kind: KeyKind::Uuid(col),
+                    ..
+                },
+                Index::Uuids { null, map },
+            ) => {
+                let val = match row[*col].loaded()? {
+                    Value::Null => None,
+                    Value::Uuid(u) => Some(*u.as_bytes()),
+                    _ => {
+                        self.index.promote_to_keys();
+                        return self.find_inner(by, aggregates, matches, row, env, strict_size);
+                    }
+                };
+                match val {
+                    None => {
+                        if let Some(g) = *null {
+                            return Ok(g as usize);
+                        }
+                        *null = Some(self.len as u32);
+                    }
+                    Some(bytes) => {
+                        if let Some(&g) = map.get(&bytes) {
+                            return Ok(g as usize);
+                        }
+                        map.insert(bytes, self.len as u32);
+                    }
+                }
+                self.push_kept(kept, row, strict_size)?;
+            }
+            (GroupBy::Values { exprs, kept, .. }, Index::Multi { map, buf }) => {
+                buf.clear();
+                for expr in exprs {
+                    buf.push(single_key(expr, row, env)?);
+                }
+                if let Some(&group) = map.get(buf.as_slice()) {
+                    return Ok(group as usize);
+                }
+                let key: Box<[HashableValue]> = buf.drain(..).collect();
+                self.allocated += slice_key_size(&key);
+                map.insert(key, self.len as u32);
+                self.push_kept(kept, row, strict_size)?;
+            }
+            (GroupBy::Values { exprs, kept, .. }, Index::Keys(keys)) => {
                 let key = group_key(exprs, row, env)?;
                 if let Some(group) = keys.get(&key) {
                     return Ok(*group as usize);
                 }
                 self.allocated += key_size(&key);
                 keys.insert(key, self.len as u32);
-                for c in kept {
-                    let value = row[*c].loaded()?;
-                    self.allocated += allocated(value)
-                        .ok_or_else(|| SqlError::internal("the size of this value is not known"))?;
-                    self.values.push(value.clone());
-                }
+                self.push_kept(kept, row, strict_size)?;
             }
             _ if self.len > 0 => return Ok(0),
             _ => {}
         }
         Ok(self.add_group(aggregates))
+    }
+
+    pub(super) fn add_row(
+        &mut self,
+        group: usize,
+        aggregates: &[Aggregate],
+        row: &[Value],
+        env: &RowEnv<'_>,
+    ) -> SqlResult<()> {
+        self.add_inner(group, aggregates, row, env, false)
     }
 
     fn add(
@@ -335,27 +676,93 @@ impl Groups {
         row: &[Value],
         env: &RowEnv<'_>,
     ) -> SqlResult<()> {
+        self.add_inner(group, aggregates, row, env, true)
+    }
+
+    fn add_inner(
+        &mut self,
+        group: usize,
+        aggregates: &[Aggregate],
+        row: &[Value],
+        env: &RowEnv<'_>,
+        strict_size: bool,
+    ) -> SqlResult<()> {
         for (totals, of) in self.totals.iter_mut().zip(aggregates) {
-            let (more, less) = totals.add(group, of, row, env)?;
-            self.allocated = self.allocated + more - less;
+            let (more, less) = totals.add(group, of, row, env, strict_size)?;
+            self.allocated = self.allocated.saturating_add(more).saturating_sub(less);
         }
         Ok(())
     }
 
     /// Add the groups of the next part of the table.
-    fn merge(
+    pub(super) fn merge(
         &mut self,
         mut other: Self,
         aggregates: &[Aggregate],
         interrupt: &Interrupt,
+        strict_size: bool,
     ) -> SqlResult<()> {
-        // Its keys in the order of its groups.
+        if other.len == 0 {
+            return Ok(());
+        }
+        if self.len == 0 {
+            *self = other;
+            return Ok(());
+        }
+        if std::mem::discriminant(&self.index) != std::mem::discriminant(&other.index) {
+            self.index.promote_to_keys();
+            other.index.promote_to_keys();
+        }
+        // Extract keys from `other` in its discovery order (`0..other.len`).
+        let mut int_keys: Vec<Option<i64>> = Vec::new();
+        let mut text_keys: Vec<Option<String>> = Vec::new();
+        let mut uuid_keys: Vec<Option<[u8; 16]>> = Vec::new();
+        let mut multi_keys: Vec<Option<Box<[HashableValue]>>> = Vec::new();
         let mut keys: Vec<Option<HashableValue>> = Vec::new();
-        if let Index::Keys(of) = &mut other.index {
-            keys.resize_with(other.len, || None);
-            for (key, group) in of.drain() {
-                keys[group as usize] = Some(key);
+        match &mut other.index {
+            Index::Ints { small, map, .. } => {
+                int_keys.resize(other.len, None);
+                if let Some(of) = map.as_mut() {
+                    for (k, g) in of.drain() {
+                        int_keys[g as usize] = Some(k);
+                    }
+                } else {
+                    for (k, g) in small.drain(..) {
+                        int_keys[g as usize] = Some(k);
+                    }
+                }
             }
+            Index::Texts { small, map, .. } => {
+                text_keys.resize_with(other.len, || None);
+                if let Some(of) = map.as_mut() {
+                    for (k, g) in of.drain() {
+                        text_keys[g as usize] = Some(k);
+                    }
+                } else {
+                    for (k, g) in small.drain(..) {
+                        text_keys[g as usize] = Some(k);
+                    }
+                }
+            }
+            Index::Uuids { map, .. } => {
+                uuid_keys.resize(other.len, None);
+                for (k, g) in map.drain() {
+                    uuid_keys[g as usize] = Some(k);
+                }
+            }
+            Index::Multi { map, .. } => {
+                multi_keys.resize_with(other.len, || None);
+                for (k, g) in map.drain() {
+                    multi_keys[g as usize] = Some(k);
+                }
+            }
+            Index::Keys(of) => {
+                keys.resize_with(other.len, || None);
+                for (key, group) in of.drain() {
+                    keys[group as usize] = Some(key);
+                }
+            }
+            Index::All | Index::Numbers(..) => {}
         }
         self.allocated += other.allocated;
         let kept = other.values.len().checked_div(other.len).unwrap_or(0);
@@ -374,14 +781,88 @@ impl Groups {
                     }
                     is_known
                 }
+                (Index::Ints { null, small, map }, Index::Ints { .. }) => {
+                    let next = self.len as u32;
+                    match lookup_or_insert_int(null, small, map, int_keys[from], next) {
+                        Some(group) => {
+                            let freed: usize = first.filter_map(|v| allocated(&v)).sum();
+                            self.allocated = self.allocated.saturating_sub(freed);
+                            Some(group)
+                        }
+                        None => {
+                            self.values.extend(first);
+                            None
+                        }
+                    }
+                }
+                (Index::Texts { null, small, map }, Index::Texts { .. }) => {
+                    let next = self.len as u32;
+                    let key = text_keys[from].take();
+                    let size = key.as_ref().map_or(0, text_size);
+                    match lookup_or_insert_owned_text(null, small, map, key, next) {
+                        Some(group) => {
+                            let freed: usize =
+                                size + first.filter_map(|v| allocated(&v)).sum::<usize>();
+                            self.allocated = self.allocated.saturating_sub(freed);
+                            Some(group)
+                        }
+                        None => {
+                            self.values.extend(first);
+                            None
+                        }
+                    }
+                }
+                (Index::Uuids { null, map }, Index::Uuids { .. }) => {
+                    let existing = match uuid_keys[from] {
+                        None => match *null {
+                            Some(g) => Some(g),
+                            None => {
+                                *null = Some(self.len as u32);
+                                None
+                            }
+                        },
+                        Some(bytes) => match map.entry(bytes) {
+                            Entry::Occupied(g) => Some(*g.get()),
+                            Entry::Vacant(new) => {
+                                new.insert(self.len as u32);
+                                None
+                            }
+                        },
+                    };
+                    if existing.is_some() {
+                        let freed: usize = first.filter_map(|v| allocated(&v)).sum();
+                        self.allocated = self.allocated.saturating_sub(freed);
+                    } else {
+                        self.values.extend(first);
+                    }
+                    existing
+                }
+                (Index::Multi { map, .. }, Index::Multi { .. }) => {
+                    let key = multi_keys[from].take().unwrap_or_default();
+                    let size = slice_key_size(&key);
+                    match map.entry(key) {
+                        Entry::Occupied(group) => {
+                            let freed: usize =
+                                size + first.filter_map(|v| allocated(&v)).sum::<usize>();
+                            self.allocated = self.allocated.saturating_sub(freed);
+                            Some(*group.get())
+                        }
+                        Entry::Vacant(new) => {
+                            new.insert(self.len as u32);
+                            self.values.extend(first);
+                            None
+                        }
+                    }
+                }
                 (Index::Keys(all), Index::Keys(_)) => {
                     let key = keys[from].take().unwrap_or(HashableValue::Null);
                     let size = key_size(&key);
                     match all.entry(key) {
                         Entry::Occupied(group) => {
                             // This part has them as well.
-                            self.allocated -=
+                            let freed: usize =
                                 size + first.filter_map(|v| allocated(&v)).sum::<usize>();
+                            self.allocated = self.allocated.saturating_sub(freed);
                             Some(*group.get())
                         }
                         Entry::Vacant(new) => {
@@ -397,22 +878,160 @@ impl Groups {
                 Some(group) => group as usize,
                 None => self.add_group(aggregates),
             };
-            for (totals, other) in self.totals.iter_mut().zip(&mut other.totals) {
-                self.allocated -= totals.merge(group, other, from)?;
+            for ((totals, other), of) in self
+                .totals
+                .iter_mut()
+                .zip(&mut other.totals)
+                .zip(aggregates)
+            {
+                let freed = totals.merge(group, other, from, of, strict_size)?;
+                self.allocated = self.allocated.saturating_sub(freed);
             }
         }
         Ok(())
     }
 }
 
-fn group_key(exprs: &[Check], row: &[Value], env: &RowEnv<'_>) -> SqlResult<HashableValue> {
-    let key = |expr: &Check| match expr {
+fn lookup_or_insert_int(
+    null: &mut Option<u32>,
+    small: &mut Vec<(i64, u32)>,
+    map: &mut Option<HashMap<i64, u32>>,
+    val: Option<i64>,
+    next: u32,
+) -> Option<u32> {
+    let Some(n) = val else {
+        if let Some(g) = *null {
+            return Some(g);
+        }
+        *null = Some(next);
+        return None;
+    };
+    if let Some(m) = map.as_mut() {
+        return match m.entry(n) {
+            Entry::Occupied(g) => Some(*g.get()),
+            Entry::Vacant(v) => {
+                v.insert(next);
+                None
+            }
+        };
+    }
+    for &(k, g) in small.iter() {
+        if k == n {
+            return Some(g);
+        }
+    }
+    if small.len() < SMALL_INT_GROUPS {
+        small.push((n, next));
+    } else {
+        let mut m = HashMap::with_capacity(SMALL_INT_GROUPS * 2);
+        for (k, g) in small.drain(..) {
+            m.insert(k, g);
+        }
+        m.insert(n, next);
+        *map = Some(m);
+    }
+    None
+}
+
+fn lookup_or_insert_text(
+    null: &mut Option<u32>,
+    small: &mut Vec<(String, u32)>,
+    map: &mut Option<HashMap<String, u32>>,
+    val: Option<&str>,
+    next: u32,
+) -> (Option<u32>, usize) {
+    let Some(s) = val else {
+        if let Some(g) = *null {
+            return (Some(g), 0);
+        }
+        *null = Some(next);
+        return (None, 0);
+    };
+    if let Some(m) = map.as_mut() {
+        if let Some(&g) = m.get(s) {
+            return (Some(g), 0);
+        }
+        let owned = s.to_string();
+        let bytes = text_size(&owned);
+        m.insert(owned, next);
+        return (None, bytes);
+    }
+    for (k, g) in small.iter() {
+        if k.as_str() == s {
+            return (Some(*g), 0);
+        }
+    }
+    let owned = s.to_string();
+    let bytes = text_size(&owned);
+    if small.len() < SMALL_TEXT_GROUPS {
+        small.push((owned, next));
+    } else {
+        let mut m = HashMap::with_capacity(SMALL_TEXT_GROUPS * 2);
+        for (k, g) in small.drain(..) {
+            m.insert(k, g);
+        }
+        m.insert(owned, next);
+        *map = Some(m);
+    }
+    (None, bytes)
+}
+
+fn lookup_or_insert_owned_text(
+    null: &mut Option<u32>,
+    small: &mut Vec<(String, u32)>,
+    map: &mut Option<HashMap<String, u32>>,
+    val: Option<String>,
+    next: u32,
+) -> Option<u32> {
+    let Some(s) = val else {
+        if let Some(g) = *null {
+            return Some(g);
+        }
+        *null = Some(next);
+        return None;
+    };
+    if let Some(m) = map.as_mut() {
+        return match m.entry(s) {
+            Entry::Occupied(g) => Some(*g.get()),
+            Entry::Vacant(v) => {
+                v.insert(next);
+                None
+            }
+        };
+    }
+    for (k, g) in small.iter() {
+        if k == &s {
+            return Some(*g);
+        }
+    }
+    if small.len() < SMALL_TEXT_GROUPS {
+        small.push((s, next));
+    } else {
+        let mut m = HashMap::with_capacity(SMALL_TEXT_GROUPS * 2);
+        for (k, g) in small.drain(..) {
+            m.insert(k, g);
+        }
+        m.insert(s, next);
+        *map = Some(m);
+    }
+    None
+}
+
+fn single_key(expr: &Check, row: &[Value], env: &RowEnv<'_>) -> SqlResult<HashableValue> {
+    match expr {
         (Some(CompiledExpr::Col(c)), _) => Ok(HashableValue::from_value(row[*c].loaded()?)),
         expr => Ok(HashableValue::from_value(&value_of(expr, row, env)?)),
-    };
+    }
+}
+
+fn group_key(exprs: &[Check], row: &[Value], env: &RowEnv<'_>) -> SqlResult<HashableValue> {
     match exprs {
-        [expr] => key(expr),
-        exprs => (exprs.iter().map(key).collect::<SqlResult<_>>()).map(HashableValue::List),
+        [expr] => single_key(expr, row, env),
+        exprs => (exprs
+            .iter()
+            .map(|e| single_key(e, row, env))
+            .collect::<SqlResult<_>>())
+        .map(HashableValue::List),
     }
 }
 
@@ -716,10 +1335,14 @@ impl Session {
         };
         let by = match of_row {
             _ if exprs.is_empty() => GroupBy::All,
-            None => GroupBy::Values {
-                exprs,
-                kept: kept.clone(),
-            },
+            None => {
+                let kind = KeyKind::of(&exprs, &types);
+                GroupBy::Values {
+                    exprs,
+                    kept: kept.clone(),
+                    kind,
+                }
+            }
             Some((at, twins)) => {
                 let (step, by) = (&steps.steps[at], (&exprs[..], &twins[..]));
                 let Some((numbers, count)) = self.number_rows(step, by, &scratch, &env, &held)?
@@ -1134,7 +1757,7 @@ impl Session {
         };
         let (mut groups, mut counted) = (first.groups, first.counted);
         for part in parts {
-            groups.merge(part.groups, aggregates, interrupt)?;
+            groups.merge(part.groups, aggregates, interrupt, true)?;
             // Only what is left of both parts counts.
             counted += part.counted;
             let size = groups.size();
@@ -1222,11 +1845,45 @@ fn aggregate_of(
         Some((Some(CompiledExpr::Col(c)), _))
             if is_int(c) && !is_call(call, "min") && !is_call(call, "max") =>
         {
-            What::Ints
+            What::Ints {
+                is_avg: is_call(call, "avg"),
+            }
         }
         _ => What::Any(make_agg_state(call, env)),
     };
     Some(Aggregate { arg, what })
+}
+
+/// Build an [`Aggregate`] for a single-table streaming aggregate whose argument is already
+/// compiled (or `None` for `count(*)`).
+pub(super) fn streaming_aggregate_of(
+    call: &Expr,
+    arg: Option<CompiledExpr>,
+    types: &[DataType],
+    env: &RowEnv<'_>,
+) -> Aggregate {
+    let distinct = matches!(call, Expr::Function { distinct: true, .. });
+    let arg_check = arg.map(|c| (Some(c), Expr::Literal(Value::Null)));
+    let is_int = |c: &usize| {
+        use DataType::{Int2, Int4, Int8};
+        matches!(types[*c], Int2 | Int4 | Int8)
+    };
+    let what = if !distinct && is_call(call, "count") {
+        What::Rows
+    } else if !distinct
+        && (is_call(call, "sum") || is_call(call, "avg"))
+        && matches!(&arg_check, Some((Some(CompiledExpr::Col(c)), _)) if is_int(c))
+    {
+        What::Ints {
+            is_avg: is_call(call, "avg"),
+        }
+    } else {
+        What::Any(make_agg_state(call, env))
+    };
+    Aggregate {
+        arg: arg_check,
+        what,
+    }
 }
 
 #[cfg(test)]
