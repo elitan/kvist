@@ -274,6 +274,7 @@ async fn standard_branch_tier_enforces_non_overridable_ceilings_over_wire() {
         max_transaction_timeout: Some(Duration::from_secs(5)),
         default_lock_timeout: None,
         max_lock_timeout: None,
+        ..SessionLimits::for_tier(BranchTier::Standard)
     };
 
     let (std_port, std_stop, std_handle) = start_server(

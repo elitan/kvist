@@ -37,6 +37,10 @@ use crate::key_lookup::{
     FEW_LOOKUPS, FEW_PENDING_WRITES, KnownRows, SCANNED_ROWS_PER_LOOKUP, estimate_cost,
     index_scan_prefix, is_rounded, rough_size,
 };
+use crate::memory::{
+    self, GlobalMemoryBudget, MemoryReservation, QueryMemoryBudget, estimate_group_key_bytes,
+    estimate_row_bytes, estimate_value_bytes,
+};
 use crate::multimodal::{
     HnswSearch, VectorMetric, add_fts_changes, fts_bm25_search, fts_delete_doc, fts_docs_of_totals,
     fts_index_prefix, fts_insert_doc, gin_delete_doc, gin_delete_lexemes, gin_entry_row_key,
@@ -232,6 +236,8 @@ struct CteResult {
     enums: Vec<Option<EnumType>>,
     /// It changes data and has no `RETURNING`, so nothing can be read from it.
     is_unreadable: bool,
+    /// RAII memory reservation covering `rows` for the lifetime of this CTE in `CteMap`.
+    _mem: Option<Arc<MemoryReservation>>,
 }
 
 impl CteResult {
@@ -241,6 +247,7 @@ impl CteResult {
             rows: Arc::new(rows),
             enums: Vec::new(),
             is_unreadable: false,
+            _mem: None,
         }
     }
 }
@@ -1463,6 +1470,11 @@ pub struct Session {
     settings: Settings,
     /// Server-enforced branch tier & timeout limits (default: unlimited).
     limits: SessionLimits,
+    /// Optional process-wide query memory budget shared across branches/projects.
+    memory_budget: Option<Arc<GlobalMemoryBudget>>,
+    /// Per-session cached unshared `QueryMemoryBudget` reused across OLTP statements to avoid
+    /// heap allocation and global `Arc` refcount atomics when queries stay under one batch.
+    reusable_budget: Option<Arc<QueryMemoryBudget>>,
     /// What `RESET` goes back to, where that is not the default of the server.
     startup_settings: HashMap<String, String>,
     /// Custom settings (names with a dot) that have ever been set in this session.
@@ -1629,6 +1641,7 @@ fn fixed_setting(name: &str) -> Option<&'static str> {
         | "lock_timeout"
         | "idle_in_transaction_session_timeout"
         | "transaction_timeout" => "0",
+        "work_mem" => "64MB",
         "client_connection_check_interval" => "1s",
         "application_name" => "",
         trgm::SIMILARITY_THRESHOLD => "0.3",
@@ -1719,6 +1732,13 @@ impl Session {
         self
     }
 
+    /// Attach a shared [`GlobalMemoryBudget`] to this session for tiered/global memory tracking
+    /// and non-primary OOM shedding.
+    pub fn with_memory_budget(mut self, budget: Arc<GlobalMemoryBudget>) -> Self {
+        self.memory_budget = Some(budget);
+        self
+    }
+
     pub fn new_for_database(
         store: KvistStore,
         branch: impl Into<String>,
@@ -1767,6 +1787,8 @@ impl Session {
             last_read_set: RefCell::new(None),
             settings,
             limits: SessionLimits::unlimited(),
+            memory_budget: None,
+            reusable_budget: None,
             startup_settings: HashMap::new(),
             known_custom_settings: RefCell::new(HashSet::new()),
             pending_settings: RefCell::new(Vec::new()),
@@ -2301,13 +2323,19 @@ impl Session {
     fn run_statement<T>(&mut self, mut f: impl FnMut(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
         self.check_transaction_timeout()?;
         self.check_not_aborted()?;
+        let enforced_work_mem = self.enforced_work_mem_bytes()?;
+        let global_cap_active = self.memory_budget.as_ref().is_some_and(|g| {
+            g.limit_bytes() > 0
+                || (self.limits.tier == BranchTier::Standard && g.standard_tier().limit_bytes() > 0)
+        });
+        let tracking_active = enforced_work_mem > 0 || global_cap_active;
         let _now_guard = pin_now_us(Some(self.now_us()));
         let _zone_guard = self.use_time_zone();
         let _trgm_guard = trgm::use_session(
             trgm::Limits::from_settings(|n| self.setting(n)),
             self.interrupt.clone(),
         );
-        self.start_interrupt()?;
+        let interrupt_gen = self.start_interrupt()?;
         let staged = self.tx.as_ref().map_or(0, |tx| tx.staged.len());
         let saved_constraints = self.tx.as_ref().map(|tx| ConstraintSnapshot {
             all: tx.constraints_all,
@@ -2340,12 +2368,24 @@ impl Session {
             self.view_depth.set(0);
             self.rls_active_tables.borrow_mut().clear();
             *self.statement.get_mut() = StatementState::default();
+            let mem_guard = if tracking_active {
+                let query_budget = self.take_query_memory_budget(enforced_work_mem, interrupt_gen);
+                Some(memory::enter_query(query_budget))
+            } else if memory::is_tracking_active() {
+                Some(memory::enter_inactive())
+            } else {
+                None
+            };
             self.in_statement = true;
             let res = (self.interrupt.check())
                 .and_then(|()| self.refresh_snapshot())
                 .and_then(|()| f(self));
             let res = self.end_functions(res);
             self.in_statement = false;
+            self.subqueries.get_mut().clear();
+            if let Some(returned) = mem_guard.and_then(memory::MemoryScopeGuard::finish) {
+                self.return_query_memory_budget(returned);
+            }
             self.keep_pending_locks(res.is_ok());
             if let Err(SqlError::ColumnNotRead { table_id, column }) = res
                 && !self.read_all_columns.replace(true)
@@ -2440,8 +2480,41 @@ impl Session {
         }
     }
 
+    /// Reuse this session's unshared zero-charged `QueryMemoryBudget` when available so OLTP
+    /// statements avoid heap allocation and global `Arc` refcount atomics.
+    fn take_query_memory_budget(
+        &mut self,
+        work_mem_bytes: u64,
+        interrupt_gen: u64,
+    ) -> Arc<QueryMemoryBudget> {
+        if let Some(mut cached) = self.reusable_budget.take()
+            && let Some(inner) = Arc::get_mut(&mut cached)
+            && inner.matches_global(self.memory_budget.as_ref())
+            && inner.reset_for_query(self.limits.tier, work_mem_bytes, interrupt_gen)
+        {
+            return cached;
+        }
+        QueryMemoryBudget::new_with_generation(
+            self.limits.tier,
+            work_mem_bytes,
+            self.memory_budget.clone(),
+            Some(self.interrupt()),
+            interrupt_gen,
+        )
+    }
+
+    /// Cache an unshared zero-charged `QueryMemoryBudget` back onto the session for reuse.
+    fn return_query_memory_budget(&mut self, budget: Arc<QueryMemoryBudget>) {
+        if Arc::strong_count(&budget) == 1
+            && Arc::weak_count(&budget) == 0
+            && budget.used_bytes() == 0
+        {
+            self.reusable_budget = Some(budget);
+        }
+    }
+
     /// From now on, the running statement can be cancelled or time out.
-    fn start_interrupt(&self) -> SqlResult<()> {
+    fn start_interrupt(&self) -> SqlResult<u64> {
         let client_interval =
             (self.settings.get("client_connection_check_interval")).map_or(Ok(1_000), |v| {
                 parse_duration_ms(
@@ -2450,13 +2523,12 @@ impl Session {
                 )
             })?;
         let tx_deadline = self.transaction_deadline().map_or(0, instant_to_epoch_ms);
-        self.interrupt.start(
+        Ok(self.interrupt.start(
             self.effective_timeout_ms("statement_timeout")?,
             tx_deadline,
             self.effective_timeout_ms("lock_timeout")?,
             client_interval,
-        );
-        Ok(())
+        ))
     }
 
     /// Abort and roll back the open explicit transaction if `transaction_timeout` has elapsed.
@@ -3344,6 +3416,8 @@ impl Session {
                         &lower,
                         self.settings.get(&lower).map(String::as_str),
                     )
+                } else if lower == "work_mem" {
+                    self.effective_work_mem_display(self.settings.get(&lower).map(String::as_str))
                 } else if let Some(value) = self.settings.get(&lower) {
                     value.clone()
                 } else {
@@ -4541,6 +4615,7 @@ impl Session {
         let mut default_cells: HashSet<(usize, usize)> = HashSet::new();
 
         // Materialize raw input rows
+        let mut vals_mem = MemoryReservation::new();
         let input_rows: Vec<Vec<Value>> = match &ins.source {
             InsertSource::DefaultValues => vec![Vec::new()],
             InsertSource::Values(val_rows) => {
@@ -4548,6 +4623,7 @@ impl Session {
                 let env = RowEnv::empty(params, &self.branch);
                 let mut out = Vec::with_capacity(val_rows.len());
                 for (ri, vr) in val_rows.iter().enumerate() {
+                    self.interrupt.tick()?;
                     let mut r = Vec::with_capacity(vr.len());
                     for (ci, e) in vr.iter().enumerate() {
                         if matches!(e, Expr::Default) {
@@ -4574,6 +4650,7 @@ impl Session {
                             r.push(v);
                         }
                     }
+                    vals_mem.try_grow_row(&r)?;
                     out.push(r);
                 }
                 out
@@ -6390,13 +6467,35 @@ impl Session {
         for (col, name) in cols.iter_mut().zip(&cte.columns) {
             col.name.clone_from(name);
         }
+        let mut rec_mem = MemoryReservation::new();
         let mut seen: HashSet<GroupKey> = HashSet::new();
-        let mut is_new = |r: &Vec<Value>| {
-            union_all || seen.insert(GroupKey(r.iter().map(HashableValue::from_value).collect()))
-        };
-        let mut working: Vec<Vec<Value>> = base_rows;
-        working.retain(&mut is_new);
+        let mut working: Vec<Vec<Value>> = Vec::with_capacity(base_rows.len());
+        let tracking = memory::is_tracking_active();
+        for r in base_rows {
+            if union_all {
+                rec_mem.try_grow_row(&r)?;
+                working.push(r);
+            } else {
+                let gk = GroupKey(r.iter().map(HashableValue::from_value).collect());
+                let kbytes = if tracking {
+                    estimate_group_key_bytes(&gk.0) + 16
+                } else {
+                    0
+                };
+                if seen.insert(gk) {
+                    if tracking {
+                        rec_mem.try_grow(kbytes + estimate_row_bytes(&r))?;
+                    }
+                    working.push(r);
+                }
+            }
+        }
         let mut all_rows = working.clone();
+        if tracking {
+            for r in &all_rows {
+                rec_mem.try_grow_row(r)?;
+            }
+        }
 
         let cte_key = cte.name.to_ascii_lowercase();
         let max_iters = 10_000usize;
@@ -6454,7 +6553,31 @@ impl Session {
             }
             working = rows;
             settle_types(cols.iter().map(wanted).collect(), &mut working);
-            working.retain(&mut is_new);
+            if !union_all {
+                let mut filtered = Vec::with_capacity(working.len());
+                for r in working {
+                    self.interrupt.tick()?;
+                    let gk = GroupKey(r.iter().map(HashableValue::from_value).collect());
+                    let kbytes = if tracking {
+                        estimate_group_key_bytes(&gk.0) + 16
+                    } else {
+                        0
+                    };
+                    if seen.insert(gk) {
+                        if tracking {
+                            rec_mem.try_grow(kbytes)?;
+                        }
+                        filtered.push(r);
+                    }
+                }
+                working = filtered;
+            }
+            if tracking {
+                for r in &working {
+                    self.interrupt.tick()?;
+                    rec_mem.try_grow_row(r)?;
+                }
+            }
             all_rows.extend_from_slice(&working);
         }
         self.forget_subqueries_of_cte(&cte_key);
@@ -6838,7 +6961,15 @@ impl Session {
         for (col, name) in qr.columns.iter_mut().zip(&cte.columns) {
             col.name.clone_from(name);
         }
+        let cte_mem = if memory::is_tracking_active() {
+            let mut m = MemoryReservation::new();
+            memory::track_rows(&qr.rows, &mut m)?;
+            Some(Arc::new(m))
+        } else {
+            None
+        };
         let mut res = CteResult::new(qr.columns, qr.rows);
+        res._mem = cte_mem;
         res.enums = self.enums_of_cte(cte, recursive, ctes)?;
         res.is_unreadable = match &cte.body {
             CteBody::Query(_) => false,
@@ -6926,12 +7057,30 @@ impl Session {
         }
 
         if !plan.distinct_on.is_empty() {
+            let mut distinct_mem = MemoryReservation::new();
+            let tracking = memory::is_tracking_active();
             let mut seen: HashSet<GroupKey> = HashSet::new();
             let keys: Vec<usize> = plan.distinct_on.iter().filter_map(key_column).collect();
-            rows.retain(|row| {
-                let key = keys.iter().map(|&i| HashableValue::from_value(&row[i]));
-                seen.insert(GroupKey(key.collect()))
-            });
+            let mut kept = Vec::with_capacity(rows.len());
+            for row in rows {
+                self.interrupt.tick()?;
+                let key: Vec<HashableValue> = keys
+                    .iter()
+                    .map(|&i| HashableValue::from_value(&row[i]))
+                    .collect();
+                let kbytes = if tracking {
+                    estimate_group_key_bytes(&key) + 16
+                } else {
+                    0
+                };
+                if seen.insert(GroupKey(key)) {
+                    if tracking {
+                        distinct_mem.try_grow(kbytes)?;
+                    }
+                    kept.push(row);
+                }
+            }
+            rows = kept;
         }
         if !plan.hidden.is_empty() {
             cols.truncate(width);
@@ -6971,6 +7120,7 @@ impl Session {
                     ..RowEnv::empty(params, &self.branch)
                 };
                 let types = self.with_types(&[], &[], ctes, |env| values_types(vrows, env))?;
+                let mut vals_mem = MemoryReservation::new();
                 let mut rows = Vec::with_capacity(vrows.len());
                 for vr in vrows {
                     self.interrupt.tick()?;
@@ -6984,6 +7134,7 @@ impl Session {
                             _ => v,
                         });
                     }
+                    vals_mem.try_grow_row(&r)?;
                     rows.push(r);
                 }
                 let names = (1..).map(|i| format!("column{i}"));
@@ -6995,15 +7146,49 @@ impl Session {
                     self.exec_operands("UNION", left, right, params, ctes)?;
                 rows.extend(right);
                 if !*all {
+                    let mut set_mem = MemoryReservation::new();
+                    let tracking = memory::is_tracking_active();
                     let mut seen: HashSet<GroupKey> = HashSet::new();
-                    rows.retain(|r| seen.insert(row_key(r)));
+                    let mut kept = Vec::with_capacity(rows.len());
+                    for r in rows {
+                        self.interrupt.tick()?;
+                        let gk = row_key(&r);
+                        let kbytes = if tracking {
+                            estimate_group_key_bytes(&gk.0) + 16
+                        } else {
+                            0
+                        };
+                        if seen.insert(gk) {
+                            if tracking {
+                                set_mem.try_grow(kbytes)?;
+                            }
+                            kept.push(r);
+                        }
+                    }
+                    rows = kept;
                 }
                 Ok((cols, rows))
             }
             SetExpr::Intersect { left, right, all } => {
                 let (cols, mut rows, right) =
                     self.exec_operands("INTERSECT", left, right, params, ctes)?;
-                let mut counts = count_rows(&right);
+                let mut set_mem = MemoryReservation::new();
+                let tracking = memory::is_tracking_active();
+                let mut counts: HashMap<GroupKey, usize> = HashMap::new();
+                for r in &right {
+                    self.interrupt.tick()?;
+                    let gk = row_key(r);
+                    let kbytes = if tracking {
+                        estimate_group_key_bytes(&gk.0) + 24
+                    } else {
+                        0
+                    };
+                    let entry = counts.entry(gk).or_insert(0);
+                    if *entry == 0 && tracking {
+                        set_mem.try_grow(kbytes)?;
+                    }
+                    *entry += 1;
+                }
                 rows.retain(|r| match counts.get_mut(&row_key(r)) {
                     Some(n) if *n > 0 => {
                         // Without `ALL`, each row comes out once.
@@ -7015,25 +7200,53 @@ impl Session {
                 Ok((cols, rows))
             }
             SetExpr::Except { left, right, all } => {
-                let (cols, mut rows, right) =
+                let (cols, rows, right) =
                     self.exec_operands("EXCEPT", left, right, params, ctes)?;
-                let mut counts = count_rows(&right);
-                rows.retain(|r| match counts.entry(row_key(r)) {
-                    Entry::Occupied(mut n) if *n.get() > 0 => {
-                        if *all {
-                            *n.get_mut() -= 1;
-                        }
-                        false
+                let mut set_mem = MemoryReservation::new();
+                let tracking = memory::is_tracking_active();
+                let mut counts: HashMap<GroupKey, usize> = HashMap::new();
+                for r in &right {
+                    self.interrupt.tick()?;
+                    let gk = row_key(r);
+                    let kbytes = if tracking {
+                        estimate_group_key_bytes(&gk.0) + 24
+                    } else {
+                        0
+                    };
+                    let entry = counts.entry(gk).or_insert(0);
+                    if *entry == 0 && tracking {
+                        set_mem.try_grow(kbytes)?;
                     }
-                    Entry::Occupied(_) => true,
-                    Entry::Vacant(n) => {
-                        if !*all {
-                            n.insert(1);
+                    *entry += 1;
+                }
+                let mut kept = Vec::with_capacity(rows.len());
+                for r in rows {
+                    self.interrupt.tick()?;
+                    let gk = row_key(&r);
+                    let kbytes = if tracking {
+                        estimate_group_key_bytes(&gk.0) + 24
+                    } else {
+                        0
+                    };
+                    match counts.entry(gk) {
+                        Entry::Occupied(mut n) if *n.get() > 0 => {
+                            if *all {
+                                *n.get_mut() -= 1;
+                            }
                         }
-                        true
+                        Entry::Occupied(_) => kept.push(r),
+                        Entry::Vacant(n) => {
+                            if !*all {
+                                if tracking {
+                                    set_mem.try_grow(kbytes)?;
+                                }
+                                n.insert(1);
+                            }
+                            kept.push(r);
+                        }
                     }
-                });
-                Ok((cols, rows))
+                }
+                Ok((cols, kept))
             }
             SetExpr::Select(sel) => {
                 let context = (order_by, limit_hint, offer);
@@ -7942,7 +8155,11 @@ impl Session {
         struct PartAcc {
             scratch: Vec<Value>,
             groups: join_groups::Groups,
+            mem: MemoryReservation,
+            last_tracked_len: usize,
+            last_tracked_alloc: usize,
         }
+        let tracking = memory::is_tracking_active();
 
         // Early stop for `SELECT DISTINCT ... LIMIT k [OFFSET o]` without `ORDER BY`: probe the
         // first 4,096 rows sequentially and return as soon as `want` distinct groups are found.
@@ -7996,8 +8213,12 @@ impl Session {
             None
         };
 
-        let mut groups = if let Some(found) = early_groups {
-            found
+        let (mut groups, _merged_mem) = if let Some(found) = early_groups {
+            let mut mem = MemoryReservation::new();
+            if tracking {
+                found.sync_memory(&mut mem)?;
+            }
+            (found, Some(mem))
         } else if !self.streaming_agg_needs_fixed_parts(agg, ctes) {
             let interrupt = &self.interrupt;
             match self.fold_agg_source_merged(
@@ -8006,6 +8227,9 @@ impl Session {
                 || PartAcc {
                     scratch: row_not_loaded(schema.id, num_cols),
                     groups: join_groups::Groups::new(&by, &aggregates),
+                    mem: MemoryReservation::new(),
+                    last_tracked_len: 0,
+                    last_tracked_alloc: 0,
                 },
                 |acc| &mut acc.scratch,
                 |acc| {
@@ -8016,12 +8240,40 @@ impl Session {
                         .groups
                         .find_row(&by, &aggregates, &acc.scratch, &row_env)?;
                     acc.groups
-                        .add_row(group, &aggregates, &acc.scratch, &row_env)
+                        .add_row(group, &aggregates, &acc.scratch, &row_env)?;
+                    if tracking {
+                        let (new_len, new_alloc) = acc.groups.tracked_watermark();
+                        if new_len.saturating_sub(acc.last_tracked_len) >= 256
+                            || new_alloc.saturating_sub(acc.last_tracked_alloc) >= 16_384
+                        {
+                            acc.groups.sync_memory(&mut acc.mem)?;
+                            acc.last_tracked_len = new_len;
+                            acc.last_tracked_alloc = new_alloc;
+                        }
+                    }
+                    Ok(())
                 },
-                |dst, src| dst.groups.merge(src.groups, &aggregates, interrupt, false),
+                |dst, src| {
+                    let PartAcc {
+                        groups: src_groups,
+                        mem: src_mem,
+                        ..
+                    } = src;
+                    dst.groups.merge(src_groups, &aggregates, interrupt, false)?;
+                    drop(src_mem);
+                    if tracking {
+                        dst.groups.sync_memory(&mut dst.mem)?;
+                    }
+                    Ok(())
+                },
             ) {
-                Ok(Some(acc)) => acc.groups,
-                Ok(None) => join_groups::Groups::new(&by, &aggregates),
+                Ok(Some(mut acc)) => {
+                    if tracking {
+                        acc.groups.sync_memory(&mut acc.mem)?;
+                    }
+                    (acc.groups, Some(acc.mem))
+                }
+                Ok(None) => (join_groups::Groups::new(&by, &aggregates), None),
                 Err(e) => {
                     self.if_retry_may_help(e)?;
                     return Ok(None);
@@ -8034,6 +8286,9 @@ impl Session {
                 || PartAcc {
                     scratch: row_not_loaded(schema.id, num_cols),
                     groups: join_groups::Groups::new(&by, &aggregates),
+                    mem: MemoryReservation::new(),
+                    last_tracked_len: 0,
+                    last_tracked_alloc: 0,
                 },
                 |acc| &mut acc.scratch,
                 |acc| {
@@ -8044,7 +8299,18 @@ impl Session {
                         .groups
                         .find_row(&by, &aggregates, &acc.scratch, &row_env)?;
                     acc.groups
-                        .add_row(group, &aggregates, &acc.scratch, &row_env)
+                        .add_row(group, &aggregates, &acc.scratch, &row_env)?;
+                    if tracking {
+                        let (new_len, new_alloc) = acc.groups.tracked_watermark();
+                        if new_len.saturating_sub(acc.last_tracked_len) >= 256
+                            || new_alloc.saturating_sub(acc.last_tracked_alloc) >= 16_384
+                        {
+                            acc.groups.sync_memory(&mut acc.mem)?;
+                            acc.last_tracked_len = new_len;
+                            acc.last_tracked_alloc = new_alloc;
+                        }
+                    }
+                    Ok(())
                 },
             ) {
                 Ok(p) => p,
@@ -8056,14 +8322,31 @@ impl Session {
 
             // Merge parts in table key order so discovery order and float sums stay deterministic.
             let mut parts = partial_accs.into_iter();
-            let mut groups = match parts.next() {
-                Some(first) => first.groups,
-                None => join_groups::Groups::new(&by, &aggregates),
+            let (mut groups, mut merged_mem) = match parts.next() {
+                Some(mut first) => {
+                    if tracking {
+                        first.groups.sync_memory(&mut first.mem)?;
+                    }
+                    (first.groups, first.mem)
+                }
+                None => (
+                    join_groups::Groups::new(&by, &aggregates),
+                    MemoryReservation::new(),
+                ),
             };
             for part in parts {
-                groups.merge(part.groups, &aggregates, &self.interrupt, false)?;
+                let PartAcc {
+                    groups: part_groups,
+                    mem: part_mem,
+                    ..
+                } = part;
+                groups.merge(part_groups, &aggregates, &self.interrupt, false)?;
+                drop(part_mem);
+                if tracking {
+                    groups.sync_memory(&mut merged_mem)?;
+                }
             }
-            groups
+            (groups, Some(merged_mem))
         };
 
         let items: Vec<Expr> = (sel.projection.iter())
@@ -8637,7 +8920,7 @@ impl Session {
 
         if is_selected.get() {
             let columns = self.select_columns(&sel.projection, &col_bindings, &col_types, ctes);
-            return Ok((settle_types(columns, &mut rows), apply_distinct(sel, rows)));
+            return Ok((settle_types(columns, &mut rows), apply_distinct(sel, rows)?));
         }
 
         // 4. Window functions, set-returning functions and plain expressions
@@ -8650,7 +8933,7 @@ impl Session {
             params,
             ctes,
         )?;
-        Ok((out_cols, apply_distinct(sel, out_rows)))
+        Ok((out_cols, apply_distinct(sel, out_rows)?))
     }
 
     /// `eval_lateral_join` for the join of `sel` at position `at`, without the values and rows that
@@ -8844,7 +9127,7 @@ impl Session {
                     ctes,
                 )?
             };
-        Ok((columns, apply_distinct(sel, rows)))
+        Ok((columns, apply_distinct(sel, rows)?))
     }
 
     fn apply_join(
@@ -9137,6 +9420,7 @@ impl Session {
         let on = (join.on.as_ref())
             .map(|on| self.resolve_condition(on, "JOIN/ON", &comb_names, &comb_types, ctes))
             .transpose()?;
+        let mut join_mem = MemoryReservation::new();
         let mut out_rows = Vec::new();
         let wanted = limit.unwrap_or(usize::MAX);
 
@@ -9191,6 +9475,7 @@ impl Session {
                 };
                 if ok {
                     matched = true;
+                    join_mem.try_grow_row(&comb)?;
                     out_rows.push(comb);
                 }
             }
@@ -9198,6 +9483,7 @@ impl Session {
                 let mut comb = Vec::with_capacity(lwidth + rwidth);
                 comb.extend(lrow);
                 comb.resize(lwidth + rwidth, Value::Null);
+                join_mem.try_grow_row(&comb)?;
                 out_rows.push(comb);
             }
         }
@@ -10010,6 +10296,7 @@ impl Session {
             })
             .collect();
         let data_type = series_type(&known);
+        let mut series_mem = MemoryReservation::new();
         let mut out = Vec::new();
         // Whether there may be another value.
         let goes_on = |out: &Vec<Value>| {
@@ -10062,6 +10349,7 @@ impl Session {
                 None => None,
             };
             while (if dir > 0 { cur <= end } else { cur >= end }) && goes_on(&out)? {
+                series_mem.try_grow(std::mem::size_of::<Value>())?;
                 out.push(match data_type {
                     DataType::Timestamp => Value::LocalTimestamp(cur),
                     _ => Value::Timestamp(cur),
@@ -10086,6 +10374,7 @@ impl Session {
             while let Some(cur) = next.filter(|c| if step > 0 { *c <= stop } else { *c >= stop })
                 && goes_on(&out)?
             {
+                series_mem.try_grow(std::mem::size_of::<Value>())?;
                 out.push(Value::Int64(cur));
                 next = cur.checked_add(step);
             }
@@ -10101,7 +10390,9 @@ impl Session {
         }
         let up = step > PgNumeric::zero();
         while (if up { cur <= stop } else { cur >= stop }) && goes_on(&out)? {
-            out.push(Value::Numeric(cur.clone()));
+            let val = Value::Numeric(cur.clone());
+            series_mem.try_grow_with(|| estimate_value_bytes(&val))?;
+            out.push(val);
             cur = cur.add(&step)?;
         }
         Ok((data_type, out))
@@ -10411,6 +10702,7 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<Vec<Vec<Value>>> {
         let mut out = Vec::new();
+        let mut join_mem = MemoryReservation::new();
         let mut matched_right = vec![false; right_rows.len()];
         let wanted = limit.unwrap_or(usize::MAX);
         let widths = (lwidth, rwidth);
@@ -10433,6 +10725,7 @@ impl Session {
                 if let Some(joined) = join_pair(lrow, &right_rows[ri])? {
                     matched = true;
                     matched_right[ri] = true;
+                    join_mem.try_grow_row(&joined)?;
                     out.push(joined);
                 }
             }
@@ -10440,6 +10733,7 @@ impl Session {
                 let mut comb = Vec::with_capacity(lwidth + rwidth);
                 comb.extend_from_slice(&lrow[..lwidth]);
                 comb.resize(lwidth + rwidth, Value::Null);
+                join_mem.try_grow_row(&comb)?;
                 out.push(comb);
             }
         }
@@ -10449,6 +10743,7 @@ impl Session {
                 if !matched_right[ri] {
                     let mut comb = vec![Value::Null; lwidth];
                     comb.extend_from_slice(&rrow[..rwidth]);
+                    join_mem.try_grow_row(&comb)?;
                     out.push(comb);
                 }
             }
@@ -11032,6 +11327,8 @@ impl Session {
                         };
                         let returned = if is_capped_timeout(&key) {
                             self.effective_timeout_display(&key, raw_opt.as_deref())
+                        } else if key == "work_mem" {
+                            self.effective_work_mem_display(raw_opt.as_deref())
                         } else {
                             raw_opt.clone().unwrap_or_default()
                         };
@@ -11578,6 +11875,18 @@ impl Session {
                     self.effective_timeout_display(&key, settings.get(&key).map(String::as_str))
                 }
             })
+        } else if key == "work_mem" {
+            Some(match pending_entry {
+                Some(Some(v)) => self.effective_work_mem_display(Some(&v)),
+                Some(None) => {
+                    self.effective_work_mem_display(self.initial_setting(&key).as_deref())
+                }
+                None => {
+                    let fork = self.fork.borrow();
+                    let settings = fork.as_ref().map_or(&self.settings, |f| &f.settings);
+                    self.effective_work_mem_display(settings.get(&key).map(String::as_str))
+                }
+            })
         } else {
             match pending_entry {
                 Some(Some(v)) => Some(v),
@@ -11938,6 +12247,8 @@ impl Session {
         };
 
         // Group rows into hash buckets (chunked 1,024-row vectorized pass)
+        let mut group_mem = MemoryReservation::new();
+        let agg_state_bytes = agg_exprs.len() * std::mem::size_of::<AggState>() + 32;
         let mut groups: HashMap<GroupKey, (Vec<Value>, Vec<AggState>)> = HashMap::new();
         let mut group_order: Vec<GroupKey> = Vec::new();
 
@@ -11952,14 +12263,23 @@ impl Session {
                         gkey_buf.push(HashableValue::from_value(&gv));
                     }
                     let gkey = GroupKey(gkey_buf.clone());
-                    let entry = groups.entry(gkey.clone()).or_insert_with(|| {
-                        group_order.push(gkey);
-                        let states = agg_exprs
-                            .iter()
-                            .map(|ae| make_agg_state(ae, &empty_env))
-                            .collect();
-                        (r.clone(), states)
-                    });
+                    let entry = match groups.entry(gkey) {
+                        std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(vac) => {
+                            let key = vac.key();
+                            group_mem.try_grow_with(|| {
+                                2 * estimate_group_key_bytes(&key.0)
+                                    + estimate_row_bytes(r)
+                                    + agg_state_bytes
+                            })?;
+                            group_order.push(key.clone());
+                            let states = agg_exprs
+                                .iter()
+                                .map(|ae| make_agg_state(ae, &empty_env))
+                                .collect();
+                            vac.insert((r.clone(), states))
+                        }
+                    };
                     for (st, ac) in entry.1.iter_mut().zip(ca.iter()) {
                         match ac {
                             None => st.update(&Value::Int64(1))?,
@@ -11993,13 +12313,23 @@ impl Session {
                     gvals.push(self.eval_expr_full(ge, &env, ctes)?);
                 }
                 let gkey = GroupKey(gvals.iter().map(HashableValue::from_value).collect());
-                grouped_rows
-                    .entry(gkey.clone())
-                    .or_insert_with(|| {
-                        group_order.push(gkey);
-                        Vec::new()
-                    })
-                    .push(r_idx);
+                match grouped_rows.entry(gkey) {
+                    std::collections::hash_map::Entry::Occupied(mut occ) => {
+                        group_mem.try_grow(std::mem::size_of::<usize>())?;
+                        occ.get_mut().push(r_idx);
+                    }
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        let key = vac.key();
+                        group_mem.try_grow_with(|| {
+                            2 * estimate_group_key_bytes(&key.0)
+                                + std::mem::size_of::<Vec<usize>>()
+                                + std::mem::size_of::<usize>()
+                                + 16
+                        })?;
+                        group_order.push(key.clone());
+                        vac.insert(vec![r_idx]);
+                    }
+                }
             }
 
             for gkey in &group_order {
@@ -12485,6 +12815,8 @@ impl Session {
                 continue;
             }
 
+            let mut group_mem = MemoryReservation::new();
+            let agg_state_bytes = agg_exprs.len() * std::mem::size_of::<AggState>() + 32;
             let mut groups: HashMap<GroupKey, (usize, Vec<AggState>)> = HashMap::new();
             let mut group_order: Vec<GroupKey> = Vec::new();
 
@@ -12497,14 +12829,21 @@ impl Session {
                         gkey_buf.push(row_ghashes[r_idx][idx].clone());
                     }
                     let gkey = GroupKey(gkey_buf.clone());
-                    let entry = groups.entry(gkey.clone()).or_insert_with(|| {
-                        group_order.push(gkey);
-                        let states = agg_exprs
-                            .iter()
-                            .map(|ae| make_agg_state(ae, &empty_env))
-                            .collect();
-                        (r_idx, states)
-                    });
+                    let entry = match groups.entry(gkey) {
+                        std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(vac) => {
+                            let key = vac.key();
+                            group_mem.try_grow_with(|| {
+                                2 * estimate_group_key_bytes(&key.0) + agg_state_bytes
+                            })?;
+                            group_order.push(key.clone());
+                            let states = agg_exprs
+                                .iter()
+                                .map(|ae| make_agg_state(ae, &empty_env))
+                                .collect();
+                            vac.insert((r_idx, states))
+                        }
+                    };
                     for (st, ac) in entry.1.iter_mut().zip(ca.iter()) {
                         match ac {
                             None => st.update(&Value::Int64(1))?,
@@ -12529,13 +12868,23 @@ impl Session {
                         gkey_buf.push(row_ghashes[r_idx][idx].clone());
                     }
                     let gkey = GroupKey(gkey_buf.clone());
-                    grouped_rows
-                        .entry(gkey.clone())
-                        .or_insert_with(|| {
-                            group_order.push(gkey);
-                            Vec::new()
-                        })
-                        .push(r_idx);
+                    match grouped_rows.entry(gkey) {
+                        std::collections::hash_map::Entry::Occupied(mut occ) => {
+                            group_mem.try_grow(std::mem::size_of::<usize>())?;
+                            occ.get_mut().push(r_idx);
+                        }
+                        std::collections::hash_map::Entry::Vacant(vac) => {
+                            let key = vac.key();
+                            group_mem.try_grow_with(|| {
+                                2 * estimate_group_key_bytes(&key.0)
+                                    + std::mem::size_of::<Vec<usize>>()
+                                    + std::mem::size_of::<usize>()
+                                    + 16
+                            })?;
+                            group_order.push(key.clone());
+                            vac.insert(vec![r_idx]);
+                        }
+                    }
                 }
 
                 for gkey in &group_order {
@@ -12818,6 +13167,7 @@ impl Session {
 
         let outer = self.outer();
         let wanted = rows.len().min(limit.unwrap_or(usize::MAX));
+        let mut proj_mem = MemoryReservation::new();
         let mut out_rows = Vec::with_capacity(wanted);
         let counts = has_subquery(projection)
             && projection.iter().all(|item| match item {
@@ -12839,7 +13189,9 @@ impl Session {
                 active_branch: &self.branch,
                 outer: &outer,
             };
-            out_rows.push(self.project_row(projection, &star, &env, ctes)?);
+            let projected = self.project_row(projection, &star, &env, ctes)?;
+            proj_mem.try_grow_row(&projected)?;
+            out_rows.push(projected);
         }
         if counts {
             self.set_current_row(0, 0);
@@ -12881,6 +13233,7 @@ impl Session {
         let out_cols = self.select_columns(&items, &ext_names, &ext_types, ctes);
         let outer = self.outer();
         let wanted = limit.unwrap_or(usize::MAX);
+        let mut proj_mem = MemoryReservation::new();
         let mut out_rows = Vec::new();
         while out_rows.len() < wanted
             && let Some(r) = rows.next()
@@ -12914,7 +13267,9 @@ impl Session {
                     types: &ext_types,
                     ..env
                 };
-                out_rows.push(self.project_row(&items, &star, &env, ctes)?);
+                let projected = self.project_row(&items, &star, &env, ctes)?;
+                proj_mem.try_grow_row(&projected)?;
+                out_rows.push(projected);
             }
         }
         let out_cols = settle_types(out_cols, &mut out_rows);
@@ -13544,10 +13899,13 @@ fn run_table_scan(
             let pref = row_prefix(schema.id);
             let raw =
                 view.kv_range_limit(Some(&pref), next_prefix(&pref).as_deref(), limit_pushdown)?;
+            let mut scan_mem = MemoryReservation::new();
             let mut out = Vec::with_capacity(raw.len());
             for (rk, rv) in raw {
                 interrupt.tick()?;
-                out.push((rk, rows.decode(&rv)?));
+                let row = rows.decode(&rv)?;
+                scan_mem.try_grow_with(|| rk.len() + estimate_row_bytes(&row))?;
+                out.push((rk, row));
             }
             Ok(out)
         }
@@ -13560,11 +13918,14 @@ fn all_rows(
     interrupt: &Interrupt,
 ) -> SqlResult<KeyedRows> {
     let rows = RowDecoder::new(schema);
+    let mut scan_mem = MemoryReservation::new();
     view.kv_scan_prefix(&row_prefix(schema.id))?
         .into_iter()
         .map(|(rk, rv)| {
             interrupt.tick()?;
-            Ok((rk, rows.decode(&rv)?))
+            let row = rows.decode(&rv)?;
+            scan_mem.try_grow_with(|| rk.len() + estimate_row_bytes(&row))?;
+            Ok((rk, row))
         })
         .collect()
 }
@@ -14853,7 +15214,7 @@ fn idx_has_user_call(idx: &IndexSchema) -> bool {
 }
 
 fn is_fatal_delete_error(session: &Session, e: &SqlError) -> bool {
-    session.interrupt.check().is_err() || matches!(e, SqlError::Store(_))
+    session.interrupt.check().is_err() || matches!(e, SqlError::Store(_) | SqlError::OutOfMemory(_))
 }
 
 /// Remove every entry of `row_key` from `idx` by scanning it, for when a user function changed
@@ -15175,14 +15536,6 @@ fn check_columns(qr: &QueryResult, n: usize) -> SqlResult<()> {
 /// What makes two rows equal for `DISTINCT` and set operations.
 fn row_key(row: &[Value]) -> GroupKey {
     GroupKey(row.iter().map(HashableValue::from_value).collect())
-}
-
-fn count_rows(rows: &[Vec<Value>]) -> HashMap<GroupKey, usize> {
-    let mut counts = HashMap::new();
-    for r in rows {
-        *counts.entry(row_key(r)).or_insert(0) += 1;
-    }
-    counts
 }
 
 fn matches_all(preds: &[CompiledExpr], row: &[Value]) -> SqlResult<bool> {
@@ -15588,12 +15941,29 @@ fn make_agg_state(ae: &Expr, env: &RowEnv<'_>) -> AggState {
 }
 
 /// `DISTINCT`. That of `DISTINCT ON` comes after sorting.
-fn apply_distinct(sel: &SelectStmt, mut rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+fn apply_distinct(sel: &SelectStmt, rows: Vec<Vec<Value>>) -> SqlResult<Vec<Vec<Value>>> {
     if sel.distinct && sel.distinct_on.is_empty() {
+        let mut distinct_mem = MemoryReservation::new();
+        let tracking = memory::is_tracking_active();
         let mut seen: HashSet<GroupKey> = HashSet::new();
-        rows.retain(|r| seen.insert(row_key(r)));
+        let mut kept = Vec::with_capacity(rows.len());
+        for r in rows {
+            let gk = row_key(&r);
+            let kbytes = if tracking {
+                estimate_group_key_bytes(&gk.0) + 16
+            } else {
+                0
+            };
+            if seen.insert(gk) {
+                if tracking {
+                    distinct_mem.try_grow(kbytes)?;
+                }
+                kept.push(r);
+            }
+        }
+        return Ok(kept);
     }
-    rows
+    Ok(rows)
 }
 
 fn compare_order_values(a: &Value, b: &Value, asc: bool, nulls_first: Option<bool>) -> Ordering {

@@ -17,7 +17,9 @@ use dashmap::{DashMap, DashSet, Entry};
 use kvist_core::{
     BranchLifecycleState, ComputeHandle, KvistError, PhaseTimings, Result, StorageUsage,
 };
-use kvist_sql::{BranchDiff, BranchTier, DiffOptions, SessionLimits, SqlError};
+use kvist_sql::{
+    BranchDiff, BranchTier, DiffOptions, GlobalMemoryBudget, MemoryStats, SessionLimits, SqlError,
+};
 use kvist_store::{
     CommitId, HistoryPolicy, KvistStore, StoreConfig, StoreError, TieredRetention, VacuumReport,
 };
@@ -145,6 +147,8 @@ pub struct KvistDbManager {
     max_branch_bytes: Option<u64>,
     /// Server-enforced timeout ceilings applied to non-protected (`BranchTier::Standard`) branches.
     standard_branch_limits: SessionLimits,
+    /// Shared process-wide query memory budget across all branches/projects.
+    memory_budget: Arc<GlobalMemoryBudget>,
     /// Shared async priority query admission scheduler across all branches.
     admission: Arc<QueryAdmission>,
     /// Sessions and query statistics of the branches that were opened.
@@ -172,6 +176,7 @@ impl KvistDbManager {
             auth_enabled: true,
             max_branch_bytes: None,
             standard_branch_limits: SessionLimits::for_tier(BranchTier::Standard),
+            memory_budget: Arc::new(GlobalMemoryBudget::unlimited()),
             admission: Arc::new(QueryAdmission::new(AdmissionConfig::default())),
             telemetry: BranchTelemetryMap::default(),
             closing: AtomicBool::new(false),
@@ -210,6 +215,22 @@ impl KvistDbManager {
             ..limits
         };
         self
+    }
+
+    /// Configure the shared process-wide [`GlobalMemoryBudget`] across all branches.
+    pub fn with_memory_budget(mut self, memory_budget: Arc<GlobalMemoryBudget>) -> Self {
+        self.memory_budget = memory_budget;
+        self
+    }
+
+    /// Shared [`GlobalMemoryBudget`] used across all branches managed by this instance.
+    pub fn memory_budget(&self) -> &Arc<GlobalMemoryBudget> {
+        &self.memory_budget
+    }
+
+    /// Lightweight lock-free snapshot of cross-branch query memory counters.
+    pub fn memory_stats(&self) -> MemoryStats {
+        self.memory_budget.stats()
     }
 
     /// Configure the shared async priority [`QueryAdmission`] scheduler across all branches.
@@ -455,6 +476,7 @@ impl KvistDbManager {
             .with_notify_hub(&hub)
             .with_session_epoch(version_rx.clone())
             .with_session_limits_watch(limits_rx)
+            .with_memory_budget(Arc::clone(&self.memory_budget))
             .with_admission(Arc::clone(&self.admission))
             .with_admission_branch_id(branch_id)
             .with_drain(self.drain.clone())

@@ -13,6 +13,7 @@ use crate::error::{SqlError, SqlResult};
 use crate::helpers::check_text_size;
 use crate::interrupt::Interrupt;
 use crate::interval::{MICROS_PER_DAY, PgInterval};
+use crate::memory::{MemoryReservation, estimate_hashable_bytes};
 use crate::numeric::PgNumeric;
 use crate::time_zone;
 use crate::types::{DataType, Value};
@@ -472,33 +473,52 @@ pub fn vectorized_hash_join(
 
     // Fast Int64 Inner Join path: ALWAYS build the hash table on the SMALLER side!
     if join_type == JoinType::Inner && keys.ints {
+        const ENTRY_BYTES: usize = std::mem::size_of::<i64>()
+            + std::mem::size_of::<Vec<usize>>()
+            + std::mem::size_of::<usize>()
+            + 16;
         if left_rows.len() <= right_rows.len() {
+            let mut ht_mem = MemoryReservation::new();
             let mut ht: HashMap<i64, Vec<usize>> = HashMap::with_capacity(left_rows.len());
             for (li, lrow) in left_rows.iter().enumerate() {
                 interrupt.tick()?;
                 if let Value::Int64(k) = lrow[left_key_idx] {
-                    ht.entry(k).or_default().push(li);
+                    let bucket = ht.entry(k).or_default();
+                    let delta = if bucket.is_empty() {
+                        ENTRY_BYTES
+                    } else {
+                        std::mem::size_of::<usize>()
+                    };
+                    ht_mem.try_grow(delta)?;
+                    bucket.push(li);
                 }
             }
             if keys.keep_left_order {
+                let mut pairs_mem = MemoryReservation::new();
                 let mut pairs = Vec::new();
                 for (ri, rrow) in right_rows.iter().enumerate() {
                     interrupt.tick()?;
                     if let Value::Int64(k) = rrow[right_key_idx] {
                         for &li in ht.get(&k).into_iter().flatten() {
                             interrupt.tick()?;
+                            pairs_mem.try_grow(std::mem::size_of::<(usize, usize)>())?;
                             pairs.push((li, ri));
                         }
                     }
                 }
                 pairs.sort_unstable();
+                let mut out_mem = MemoryReservation::new();
                 let mut out = Vec::with_capacity(pairs.len());
                 for (li, ri) in pairs {
                     interrupt.tick()?;
-                    out.extend(join_pair(&left_rows[li], &right_rows[ri])?);
+                    if let Some(joined) = join_pair(&left_rows[li], &right_rows[ri])? {
+                        out_mem.try_grow_row(&joined)?;
+                        out.push(joined);
+                    }
                 }
                 return Ok(out);
             }
+            let mut out_mem = MemoryReservation::new();
             let mut out = Vec::with_capacity(left_rows.len().max(right_rows.len() / 2));
             for rrow in right_rows {
                 interrupt.tick()?;
@@ -507,19 +527,31 @@ pub fn vectorized_hash_join(
                 {
                     for &li in l_indices {
                         interrupt.tick()?;
-                        out.extend(join_pair(&left_rows[li], rrow)?);
+                        if let Some(joined) = join_pair(&left_rows[li], rrow)? {
+                            out_mem.try_grow_row(&joined)?;
+                            out.push(joined);
+                        }
                     }
                 }
             }
             return Ok(out);
         } else {
+            let mut ht_mem = MemoryReservation::new();
             let mut ht: HashMap<i64, Vec<usize>> = HashMap::with_capacity(right_rows.len());
             for (ri, rrow) in right_rows.iter().enumerate() {
                 interrupt.tick()?;
                 if let Value::Int64(k) = rrow[right_key_idx] {
-                    ht.entry(k).or_default().push(ri);
+                    let bucket = ht.entry(k).or_default();
+                    let delta = if bucket.is_empty() {
+                        ENTRY_BYTES
+                    } else {
+                        std::mem::size_of::<usize>()
+                    };
+                    ht_mem.try_grow(delta)?;
+                    bucket.push(ri);
                 }
             }
+            let mut out_mem = MemoryReservation::new();
             let mut out = Vec::with_capacity(right_rows.len().max(left_rows.len() / 2));
             for lrow in left_rows {
                 interrupt.tick()?;
@@ -528,7 +560,10 @@ pub fn vectorized_hash_join(
                 {
                     for &ri in r_indices {
                         interrupt.tick()?;
-                        out.extend(join_pair(lrow, &right_rows[ri])?);
+                        if let Some(joined) = join_pair(lrow, &right_rows[ri])? {
+                            out_mem.try_grow_row(&joined)?;
+                            out.push(joined);
+                        }
                     }
                 }
             }
@@ -537,16 +572,34 @@ pub fn vectorized_hash_join(
     }
 
     // Build hash table on right side: key -> Vec<right_row_idx>
+    let mut ht_mem = MemoryReservation::new();
     let mut ht: HashMap<HashableValue, Vec<usize>> = HashMap::with_capacity(right_rows.len());
     for (r_idx, r) in right_rows.iter().enumerate() {
         interrupt.tick()?;
         let v = &r[right_key_idx];
         if !v.is_null() {
-            ht.entry(keys.key(v)).or_default().push(r_idx);
+            let key = keys.key(v);
+            let tracking = crate::memory::is_tracking_active();
+            let kbytes = if tracking {
+                estimate_hashable_bytes(&key)
+            } else {
+                0
+            };
+            let bucket = ht.entry(key).or_default();
+            if tracking {
+                let delta = if bucket.is_empty() {
+                    kbytes + std::mem::size_of::<Vec<usize>>() + std::mem::size_of::<usize>() + 16
+                } else {
+                    std::mem::size_of::<usize>()
+                };
+                ht_mem.try_grow(delta)?;
+            }
+            bucket.push(r_idx);
         }
     }
 
     let mut matched_right = vec![false; right_rows.len()];
+    let mut out_mem = MemoryReservation::new();
     let mut out = Vec::with_capacity(left_rows.len());
 
     // Probe in CHUNK_SIZE batches
@@ -568,6 +621,7 @@ pub fn vectorized_hash_join(
                     };
                     matched = true;
                     matched_right[ri] = true;
+                    out_mem.try_grow_row(&joined)?;
                     out.push(joined);
                 }
             }
@@ -575,6 +629,7 @@ pub fn vectorized_hash_join(
                 let mut combined = Vec::with_capacity(left_width + right_width);
                 combined.extend_from_slice(&lrow[..left_width]);
                 combined.resize(left_width + right_width, Value::Null);
+                out_mem.try_grow_row(&combined)?;
                 out.push(combined);
             }
         }
@@ -586,6 +641,7 @@ pub fn vectorized_hash_join(
             if !matched_right[ri] {
                 let mut combined = vec![Value::Null; left_width];
                 combined.extend_from_slice(&rrow[..right_width]);
+                out_mem.try_grow_row(&combined)?;
                 out.push(combined);
             }
         }
@@ -735,6 +791,7 @@ pub fn vectorized_hash_join_multi(
             interrupt,
         );
     }
+    let mut ht_mem = MemoryReservation::new();
     let mut ht: HashMap<Vec<HashableValue>, Vec<usize>> = HashMap::with_capacity(right_rows.len());
     for (r_idx, r) in right_rows.iter().enumerate() {
         interrupt.tick()?;
@@ -749,11 +806,27 @@ pub fn vectorized_hash_join_multi(
             k.push(keys.key(v));
         }
         if !any_null {
-            ht.entry(k).or_default().push(r_idx);
+            let tracking = crate::memory::is_tracking_active();
+            let kbytes = if tracking {
+                crate::memory::estimate_group_key_bytes(&k)
+            } else {
+                0
+            };
+            let bucket = ht.entry(k).or_default();
+            if tracking {
+                let delta = if bucket.is_empty() {
+                    kbytes + std::mem::size_of::<Vec<usize>>() + std::mem::size_of::<usize>() + 16
+                } else {
+                    std::mem::size_of::<usize>()
+                };
+                ht_mem.try_grow(delta)?;
+            }
+            bucket.push(r_idx);
         }
     }
 
     let mut matched_right = vec![false; right_rows.len()];
+    let mut out_mem = MemoryReservation::new();
     let mut out = Vec::with_capacity(left_rows.len());
     let mut probe_key = Vec::with_capacity(key_pairs.len());
 
@@ -785,6 +858,7 @@ pub fn vectorized_hash_join_multi(
                     };
                     matched = true;
                     matched_right[ri] = true;
+                    out_mem.try_grow_row(&joined)?;
                     out.push(joined);
                 }
             }
@@ -792,6 +866,7 @@ pub fn vectorized_hash_join_multi(
                 let mut combined = Vec::with_capacity(left_width + right_width);
                 combined.extend_from_slice(&lrow[..left_width]);
                 combined.resize(left_width + right_width, Value::Null);
+                out_mem.try_grow_row(&combined)?;
                 out.push(combined);
             }
         }
@@ -803,6 +878,7 @@ pub fn vectorized_hash_join_multi(
             if !matched_right[ri] {
                 let mut combined = vec![Value::Null; left_width];
                 combined.extend_from_slice(&rrow[..right_width]);
+                out_mem.try_grow_row(&combined)?;
                 out.push(combined);
             }
         }

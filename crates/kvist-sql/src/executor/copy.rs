@@ -270,14 +270,18 @@ impl Session {
         let target_cols = insert_columns(&schema, &copy.columns)?;
         let rules = self.row_rules(&schema)?;
         let (records, buf) = copy.reader.records();
+        let mut copy_mem = crate::memory::MemoryReservation::new();
         let mut rows = Vec::with_capacity(records.len());
         let mut defaults = HashSet::new();
         for (i, record) in records.iter().enumerate() {
+            self.interrupt.tick()?;
             let target = (&*schema, &target_cols[..], &rules);
             let row = copied_row(copy, target, (record, buf), |column| {
                 defaults.insert((i, column));
-            });
-            rows.push(row.map_err(|e| copy.at_record(record, e))?);
+            })
+            .map_err(|e| copy.at_record(record, e))?;
+            copy_mem.try_grow_row(&row)?;
+            rows.push(row);
         }
         let ins = InsertStmt {
             overriding: Some(Overriding::System),

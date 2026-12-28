@@ -286,16 +286,20 @@ pub(super) fn eval_builtin_srf_rows(name: &str, args: &[Value]) -> SqlResult<Vec
                     code: "22023",
                     message: "cannot extract elements from a scalar".into(),
                 }),
-                serde_json::Value::Array(items) => Ok(items
-                    .into_iter()
-                    .map(|v| {
-                        vec![if as_text {
+                serde_json::Value::Array(items) => {
+                    let mut srf_mem = crate::memory::MemoryReservation::new();
+                    let mut out = Vec::with_capacity(items.len());
+                    for v in items {
+                        let row = vec![if as_text {
                             jsonb_as_text(v)
                         } else {
                             Value::Jsonb(v)
-                        }]
-                    })
-                    .collect()),
+                        }];
+                        srf_mem.try_grow_row(&row)?;
+                        out.push(row);
+                    }
+                    Ok(out)
+                }
                 _ => Err(SqlError::Pg {
                     code: "22023",
                     message: "cannot extract elements from an object".into(),
@@ -312,17 +316,21 @@ pub(super) fn eval_builtin_srf_rows(name: &str, args: &[Value]) -> SqlResult<Vec
                     code: "22023",
                     message: "cannot deconstruct a scalar".into(),
                 }),
-                serde_json::Value::Object(map) => Ok(map
-                    .into_iter()
-                    .map(|(k, v)| {
+                serde_json::Value::Object(map) => {
+                    let mut srf_mem = crate::memory::MemoryReservation::new();
+                    let mut out = Vec::with_capacity(map.len());
+                    for (k, v) in map {
                         let val = if as_text {
                             jsonb_as_text(v)
                         } else {
                             Value::Jsonb(v)
                         };
-                        vec![Value::Text(k), val]
-                    })
-                    .collect()),
+                        let row = vec![Value::Text(k), val];
+                        srf_mem.try_grow_row(&row)?;
+                        out.push(row);
+                    }
+                    Ok(out)
+                }
                 _ => Err(SqlError::Pg {
                     code: "22023",
                     message: "cannot deconstruct an array as an object".into(),
@@ -439,10 +447,14 @@ pub(super) fn eval_builtin_srf_rows(name: &str, args: &[Value]) -> SqlResult<Vec
             if d.is_empty() {
                 return Ok(vec![vec![make_val(text)]]);
             }
-            Ok(text
-                .split(&d)
-                .map(|part| vec![make_val(part.to_string())])
-                .collect())
+            let mut srf_mem = crate::memory::MemoryReservation::new();
+            let mut out = Vec::new();
+            for part in text.split(&d) {
+                let row = vec![make_val(part.to_string())];
+                srf_mem.try_grow_row(&row)?;
+                out.push(row);
+            }
+            Ok(out)
         }
         _ => Err(extensions::undefined_function(name, args)),
     }

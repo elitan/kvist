@@ -104,25 +104,54 @@ impl EarlyCost {
 /// The rows that a subquery found, but for those with a NULL.
 pub(super) enum KeySet {
     /// Of a single column.
-    Values(HashSet<HashableValue>),
-    Rows(HashSet<Vec<HashableValue>>),
+    Values(HashSet<HashableValue>, crate::memory::MemoryReservation),
+    Rows(
+        HashSet<Vec<HashableValue>>,
+        crate::memory::MemoryReservation,
+    ),
 }
 
 impl KeySet {
     fn new(found: &[Vec<Value>], keys: &[JoinKeys], interrupt: &Interrupt) -> SqlResult<Self> {
         let mut set = match keys {
-            [_] => Self::Values(HashSet::with_capacity(found.len())),
-            _ => Self::Rows(HashSet::with_capacity(found.len())),
+            [_] => Self::Values(
+                HashSet::with_capacity(found.len()),
+                crate::memory::MemoryReservation::new(),
+            ),
+            _ => Self::Rows(
+                HashSet::with_capacity(found.len()),
+                crate::memory::MemoryReservation::new(),
+            ),
         };
+        let tracking = crate::memory::is_tracking_active();
         for row in found {
             interrupt.tick()?;
             if row.iter().any(Value::is_null) {
                 continue;
             }
             match &mut set {
-                Self::Values(set) => set.insert(keys[0].key(&row[0])),
-                Self::Rows(set) => {
-                    set.insert(keys.iter().zip(row).map(|(k, v)| k.key(v)).collect())
+                Self::Values(set, mem) => {
+                    let k = keys[0].key(&row[0]);
+                    let bytes = if tracking {
+                        crate::memory::estimate_hashable_bytes(&k) + 8
+                    } else {
+                        0
+                    };
+                    if set.insert(k) && tracking {
+                        mem.try_grow(bytes)?;
+                    }
+                }
+                Self::Rows(set, mem) => {
+                    let k: Vec<HashableValue> =
+                        keys.iter().zip(row).map(|(k, v)| k.key(v)).collect();
+                    let bytes = if tracking {
+                        crate::memory::estimate_group_key_bytes(&k) + 8
+                    } else {
+                        0
+                    };
+                    if set.insert(k) && tracking {
+                        mem.try_grow(bytes)?;
+                    }
                 }
             };
         }
@@ -131,8 +160,8 @@ impl KeySet {
 
     pub fn contains(&self, mut key: impl Iterator<Item = HashableValue>) -> bool {
         match self {
-            Self::Values(set) => key.next().is_some_and(|key| set.contains(&key)),
-            Self::Rows(set) => set.contains(&key.collect::<Vec<_>>()),
+            Self::Values(set, _) => key.next().is_some_and(|key| set.contains(&key)),
+            Self::Rows(set, _) => set.contains(&key.collect::<Vec<_>>()),
         }
     }
 }

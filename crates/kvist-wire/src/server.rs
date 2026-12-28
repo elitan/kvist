@@ -23,9 +23,10 @@ use kvist_sql::extensions::PREFIX_CAT_EXTENSION;
 use kvist_sql::time_zone::{SessionZone, use_zone};
 use kvist_sql::types::{check_int_range, encode_value};
 use kvist_sql::{
-    BranchTier, ChannelAction, ClientWait, ColumnInfo, CompiledFor, DataType, Interrupt, PkUpdate,
-    QueryResult, RowDecoder, RowStream, SESSION_TERMINATED, Session, SessionLimits, SqlError,
-    SqlResult, StatementCheckCache, TRANSACTION_TIMEOUT_MESSAGE, TableSchema, Value, parse_one,
+    BranchTier, ChannelAction, ClientWait, ColumnInfo, CompiledFor, DataType, GlobalMemoryBudget,
+    Interrupt, PkUpdate, QueryResult, RowDecoder, RowStream, SESSION_TERMINATED, Session,
+    SessionLimits, SqlError, SqlResult, StatementCheckCache, TRANSACTION_TIMEOUT_MESSAGE,
+    TableSchema, Value, parse_one,
 };
 use kvist_store::{CommitEvent, KvistStore, LOCK_POLL};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -457,6 +458,7 @@ pub struct PgWireServer {
     session_epoch: Option<watch::Receiver<u64>>,
     session_limits: SessionLimits,
     session_limits_rx: Option<watch::Receiver<SessionLimits>>,
+    memory_budget: Option<Arc<GlobalMemoryBudget>>,
     admission: Option<Arc<QueryAdmission>>,
     admission_branch_id: Option<Arc<str>>,
     telemetry: Option<Arc<BranchTelemetry>>,
@@ -505,6 +507,7 @@ impl PgWireServer {
             session_epoch: None,
             session_limits: SessionLimits::unlimited(),
             session_limits_rx: None,
+            memory_budget: None,
             admission: None,
             admission_branch_id: None,
             telemetry: None,
@@ -524,6 +527,7 @@ impl PgWireServer {
             session_epoch: None,
             session_limits: SessionLimits::unlimited(),
             session_limits_rx: None,
+            memory_budget: None,
             admission: None,
             admission_branch_id: None,
             telemetry: None,
@@ -592,6 +596,13 @@ impl PgWireServer {
     pub fn with_session_limits_watch(mut self, limits: watch::Receiver<SessionLimits>) -> Self {
         self.session_limits = *limits.borrow();
         self.session_limits_rx = Some(limits);
+        self
+    }
+
+    /// Share a [`GlobalMemoryBudget`] across branches to enforce global/tiered query memory
+    /// caps and proactive `BranchTier::Standard` OOM shedding.
+    pub fn with_memory_budget(mut self, budget: Arc<GlobalMemoryBudget>) -> Self {
+        self.memory_budget = Some(budget);
         self
     }
 
@@ -719,6 +730,7 @@ impl PgWireServer {
             .session_limits_rx
             .as_ref()
             .map_or(self.session_limits, |rx| *rx.borrow());
+        let memory_budget = self.memory_budget.clone();
         let admission = self.admission.clone();
         let admission_branch_id = self.admission_branch_id.clone();
         let telemetry = self.telemetry.clone();
@@ -728,7 +740,16 @@ impl PgWireServer {
         tokio::spawn(async move {
             let _permit = permit;
             let _connected = connected;
-            let login = log_in(stream, peer, resolver, auth, tls, epoch_rx.clone(), limits);
+            let login = log_in(
+                stream,
+                peer,
+                resolver,
+                auth,
+                tls,
+                epoch_rx.clone(),
+                limits,
+                memory_budget,
+            );
             let login = tokio::select! {
                 res = tokio::time::timeout(login_timeout, login) => {
                     res.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
@@ -2541,6 +2562,7 @@ struct Client {
 }
 
 /// Startup and authentication. `None` if the client was turned away or only sent a cancel request.
+#[allow(clippy::too_many_arguments)]
 async fn log_in(
     stream: WireStream,
     peer: Option<SocketAddr>,
@@ -2549,6 +2571,7 @@ async fn log_in(
     tls: Option<TlsAcceptor>,
     mut epoch_rx: Option<watch::Receiver<u64>>,
     limits: SessionLimits,
+    memory_budget: Option<Arc<GlobalMemoryBudget>>,
 ) -> std::io::Result<Option<Client>> {
     // Only the proxy on this machine may speak for someone else.
     let may_be_proxy =
@@ -2668,6 +2691,7 @@ async fn log_in(
     };
 
     let mut session = Session::new_for_database(store, branch, active_db).with_limits(limits);
+    session.set_memory_budget(memory_budget);
     if branch_id.is_none() || session.branch_id() != branch_id {
         write_fatal_error_response(&mut out, "57P01", BRANCH_DELETED);
         stream.write_all(&out).await?;

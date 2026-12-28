@@ -603,6 +603,25 @@ impl Groups {
         out
     }
 
+    /// Current `(group_count, allocated_bytes)` watermark used to detect growth without walking
+    /// every row or recomputing [`Self::size`] on hits to existing groups.
+    #[inline]
+    pub(super) fn tracked_watermark(&self) -> (usize, usize) {
+        (self.len, self.allocated)
+    }
+
+    /// Synchronize `mem` with this table's current live [`Self::size`] (growing or shrinking).
+    pub(super) fn sync_memory(&self, mem: &mut crate::memory::MemoryReservation) -> SqlResult<()> {
+        let current = self.size();
+        let tracked = mem.bytes();
+        if current > tracked {
+            mem.try_grow(current - tracked)?;
+        } else if current < tracked {
+            mem.shrink(tracked - current);
+        }
+        Ok(())
+    }
+
     pub(super) fn size(&self) -> usize {
         let index = match &self.index {
             Index::All => 0,
@@ -1307,7 +1326,7 @@ impl Session {
         let from = (&names[..], &types[..]);
         let (columns, rows) =
             self.rows_of_groups(&sel, calls, from, Some(&kept), rows, params, ctes)?;
-        Ok((columns, apply_distinct(&sel, rows)))
+        Ok((columns, apply_distinct(&sel, rows)?))
     }
 
     fn join_groups<'s>(
@@ -1616,7 +1635,11 @@ impl Session {
         self.sample(table, range, used, rows, |kept, row| {
             *kept += usize::from(match all_hold(conditions, row, &env) {
                 Ok(is_kept) => is_kept,
-                Err(e @ (SqlError::ColumnNotRead { .. } | SqlError::Store(_))) => return Err(e),
+                Err(
+                    e @ (SqlError::ColumnNotRead { .. }
+                    | SqlError::Store(_)
+                    | SqlError::OutOfMemory(_)),
+                ) => return Err(e),
                 // Maybe there is no match for it.
                 Err(_) => {
                     interrupt.check()?;
@@ -1862,7 +1885,11 @@ impl Session {
             let failed = match all_hold(&driving.conditions, own_row, &own_env) {
                 Ok(true) => false,
                 Ok(false) => return Ok(()),
-                Err(e @ (SqlError::ColumnNotRead { .. } | SqlError::Store(_))) => return Err(e),
+                Err(
+                    e @ (SqlError::ColumnNotRead { .. }
+                    | SqlError::Store(_)
+                    | SqlError::OutOfMemory(_)),
+                ) => return Err(e),
                 // Maybe there is no match for it.
                 Err(_) => {
                     interrupt.check()?;

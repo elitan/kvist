@@ -356,7 +356,7 @@ impl Session {
         let res = match self.tx.take() {
             None => Ok(("COMMIT", None)),
             Some(tx) if tx.aborted => {
-                let checked = started.and_then(|()| self.interrupt.check());
+                let checked = started.and_then(|_| self.interrupt.check());
                 self.restore_tx_settings(tx, true);
                 let _ = self.save_unsaved_sequences(false);
                 checked.map(|()| ("ROLLBACK", None))
@@ -366,7 +366,7 @@ impl Session {
                 let rollback_settings = std::mem::take(&mut tx.rollback_settings);
                 let channel_actions = std::mem::take(&mut tx.channel_actions);
                 let r = started
-                    .and_then(|()| self.interrupt.check())
+                    .and_then(|_| self.interrupt.check())
                     .and_then(|()| self.commit_state(&mut tx, "sql tx commit", None))
                     .map(|staged| ("COMMIT", staged));
                 if r.is_ok() {
