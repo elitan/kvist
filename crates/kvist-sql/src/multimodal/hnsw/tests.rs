@@ -1927,3 +1927,75 @@ fn fast_insert_honors_cancel() {
     assert!(batch.is_empty());
     interrupt.finish();
 }
+
+#[test]
+fn raw_links_multi_layer_and_dangling_shrink_match_decoded_oracle() {
+    // Build a 120-node graph (multi-layer + full MAX_LINKS nodes), then delete one neighbor
+    // entry directly from the store to simulate a damaged dangling link and verify shrink +
+    // delete on raw link bytes produce identical PREFIX_VEC bytes to the decoded oracle.
+    let (mut base, mut rng) = Fixture::with_vectors(VectorMetric::L2, 120, 4);
+    let interrupt = Interrupt::default();
+
+    // Remove one non-entry node directly without updating neighbors to create dangling links.
+    let mraw = base.store.entries[&meta_key(INDEX.0, INDEX.1)].clone();
+    let meta = Meta::decode(&mraw).unwrap();
+    let ep_full = [nodes_prefix(INDEX.0, INDEX.1), meta.entry_point.unwrap()].concat();
+    let victim = base
+        .store
+        .entries
+        .keys()
+        .find(|k| k.starts_with(&nodes_prefix(INDEX.0, INDEX.1)) && **k != ep_full)
+        .unwrap()
+        .clone();
+    base.store.entries.remove(&victim);
+
+    let mut s_oracle = base.store.clone();
+    let mut s_fast = base.store.clone();
+    for i in 0..20u64 {
+        let key = (500 + i).to_be_bytes();
+        let v = rng.vector(4);
+        let mut bo = WriteBatch::new("main");
+        with_graph_insert(|| {
+            hnsw_insert(
+                &s_oracle,
+                &mut bo,
+                INDEX,
+                VectorMetric::L2,
+                &key,
+                &v,
+                &interrupt,
+            )
+            .unwrap();
+        });
+        s_oracle.apply(bo);
+
+        let mut bf = WriteBatch::new("main");
+        hnsw_insert(
+            &s_fast,
+            &mut bf,
+            INDEX,
+            VectorMetric::L2,
+            &key,
+            &v,
+            &interrupt,
+        )
+        .unwrap();
+        s_fast.apply(bf);
+        assert_eq!(s_fast.entries, s_oracle.entries, "insert step {i}");
+    }
+
+    // Delete 15 nodes (including multi-layer nodes) through both paths and compare every byte.
+    for i in 0..15u64 {
+        let key = (10 + i * 3).to_be_bytes();
+        let mut bo = WriteBatch::new("main");
+        with_graph_insert(|| {
+            hnsw_delete(&s_oracle, &mut bo, INDEX.0, INDEX.1, &key, &interrupt).unwrap();
+        });
+        s_oracle.apply(bo);
+
+        let mut bf = WriteBatch::new("main");
+        hnsw_delete(&s_fast, &mut bf, INDEX.0, INDEX.1, &key, &interrupt).unwrap();
+        s_fast.apply(bf);
+        assert_eq!(s_fast.entries, s_oracle.entries, "delete step {i}");
+    }
+}
