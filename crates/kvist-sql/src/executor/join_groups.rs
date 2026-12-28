@@ -61,7 +61,9 @@ enum What {
     /// `count`
     Rows,
     /// `sum` or `avg` of a column that only has whole numbers.
-    Ints,
+    Ints {
+        is_avg: bool,
+    },
     Any(AggState),
 }
 
@@ -77,7 +79,7 @@ impl Totals {
     fn new(of: &Aggregate) -> Self {
         match of.what {
             What::Rows => Self::Rows(Vec::new()),
-            What::Ints => Self::Ints(Vec::new()),
+            What::Ints { .. } => Self::Ints(Vec::new()),
             What::Any(_) => Self::Any(Vec::new()),
         }
     }
@@ -87,7 +89,19 @@ impl Totals {
             (Self::Rows(all), _) => all.push(0),
             (Self::Ints(all), _) => all.push((0, 0)),
             (Self::Any(all), What::Any(state)) => all.push(state.clone()),
-            (Self::Any(_), _) => {}
+            (Self::Any(all), What::Ints { is_avg }) => all.push(AggState::of_ints(*is_avg, 0, 0)),
+            (Self::Any(_), What::Rows) => {}
+        }
+    }
+
+    #[cold]
+    fn promote_to_any(&mut self, is_avg: bool) {
+        if let Self::Ints(all) = self {
+            let states = std::mem::take(all)
+                .into_iter()
+                .map(|(count, sum)| AggState::of_ints(is_avg, count, sum))
+                .collect();
+            *self = Self::Any(states);
         }
     }
 
@@ -123,16 +137,20 @@ impl Totals {
                 let Some((Some(CompiledExpr::Col(c)), _)) = &of.arg else {
                     return Err(SqlError::internal("this is not a column"));
                 };
-                let (count, sum) = &mut all[group];
                 match row[*c].loaded()? {
                     Value::Null => {}
                     Value::Int64(n) => {
+                        let (count, sum) = &mut all[group];
                         *sum = sum
                             .checked_add(i128::from(*n))
                             .ok_or_else(|| SqlError::out_of_range("bigint"))?;
                         *count += 1;
                     }
-                    _ => return Err(SqlError::internal("this is not a whole number")),
+                    _ => {
+                        let is_avg = matches!(of.what, What::Ints { is_avg: true });
+                        self.promote_to_any(is_avg);
+                        return self.add(group, of, row, env, strict_size);
+                    }
                 }
             }
             Self::Any(all) => {
@@ -159,8 +177,16 @@ impl Totals {
         group: usize,
         other: &mut Self,
         from: usize,
+        of: &Aggregate,
         strict_size: bool,
     ) -> SqlResult<usize> {
+        if let What::Ints { is_avg } = of.what {
+            match (&*self, &*other) {
+                (Self::Ints(_), Self::Any(_)) => self.promote_to_any(is_avg),
+                (Self::Any(_), Self::Ints(_)) => other.promote_to_any(is_avg),
+                _ => {}
+            }
+        }
         match (self, other) {
             (Self::Rows(all), Self::Rows(other)) => all[group] += other[from],
             (Self::Ints(all), Self::Ints(other)) => {
@@ -325,6 +351,64 @@ enum Index {
     Keys(HashMap<HashableValue, u32>),
 }
 
+impl Index {
+    /// Convert a typed single-column index to the general `Keys` index if a row holds an
+    /// unexpected `Value` variant (legacy format, `ALTER TYPE` without rewrite, etc.).
+    #[cold]
+    fn promote_to_keys(&mut self) {
+        let next = match std::mem::replace(self, Self::All) {
+            Self::Ints { null, small, map } => {
+                let cap =
+                    map.as_ref().map_or(small.len(), HashMap::len) + usize::from(null.is_some());
+                let mut keys = HashMap::with_capacity(cap);
+                if let Some(g) = null {
+                    keys.insert(HashableValue::Null, g);
+                }
+                if let Some(m) = map {
+                    for (k, g) in m {
+                        keys.insert(HashableValue::Int64(k), g);
+                    }
+                } else {
+                    for (k, g) in small {
+                        keys.insert(HashableValue::Int64(k), g);
+                    }
+                }
+                Self::Keys(keys)
+            }
+            Self::Texts { null, small, map } => {
+                let cap =
+                    map.as_ref().map_or(small.len(), HashMap::len) + usize::from(null.is_some());
+                let mut keys = HashMap::with_capacity(cap);
+                if let Some(g) = null {
+                    keys.insert(HashableValue::Null, g);
+                }
+                if let Some(m) = map {
+                    for (k, g) in m {
+                        keys.insert(HashableValue::Text(k), g);
+                    }
+                } else {
+                    for (k, g) in small {
+                        keys.insert(HashableValue::Text(k), g);
+                    }
+                }
+                Self::Keys(keys)
+            }
+            Self::Uuids { null, map } => {
+                let mut keys = HashMap::with_capacity(map.len() + usize::from(null.is_some()));
+                if let Some(g) = null {
+                    keys.insert(HashableValue::Null, g);
+                }
+                for (k, g) in map {
+                    keys.insert(HashableValue::Uuid(k), g);
+                }
+                Self::Keys(keys)
+            }
+            other => other,
+        };
+        *self = next;
+    }
+}
+
 /// The groups of one part of the table, in the order of their first rows.
 pub(super) struct Groups {
     index: Index,
@@ -480,7 +564,10 @@ impl Groups {
                 let val = match row[*col].loaded()? {
                     Value::Null => None,
                     Value::Int64(n) | Value::Timestamp(n) | Value::LocalTimestamp(n) => Some(*n),
-                    _ => return Err(SqlError::internal("this is not a whole number")),
+                    _ => {
+                        self.index.promote_to_keys();
+                        return self.find_inner(by, aggregates, matches, row, env, strict_size);
+                    }
                 };
                 let next = self.len as u32;
                 if let Some(existing) = lookup_or_insert_int(null, small, map, val, next) {
@@ -499,7 +586,10 @@ impl Groups {
                 let val = match row[*col].loaded()? {
                     Value::Null => None,
                     Value::Text(s) => Some(s.as_str()),
-                    _ => return Err(SqlError::internal("this is not text")),
+                    _ => {
+                        self.index.promote_to_keys();
+                        return self.find_inner(by, aggregates, matches, row, env, strict_size);
+                    }
                 };
                 let next = self.len as u32;
                 let (existing, added_bytes) = lookup_or_insert_text(null, small, map, val, next);
@@ -520,7 +610,10 @@ impl Groups {
                 let val = match row[*col].loaded()? {
                     Value::Null => None,
                     Value::Uuid(u) => Some(*u.as_bytes()),
-                    _ => return Err(SqlError::internal("this is not a uuid")),
+                    _ => {
+                        self.index.promote_to_keys();
+                        return self.find_inner(by, aggregates, matches, row, env, strict_size);
+                    }
                 };
                 match val {
                     None => {
@@ -615,6 +708,10 @@ impl Groups {
         if self.len == 0 {
             *self = other;
             return Ok(());
+        }
+        if std::mem::discriminant(&self.index) != std::mem::discriminant(&other.index) {
+            self.index.promote_to_keys();
+            other.index.promote_to_keys();
         }
         // Extract keys from `other` in its discovery order (`0..other.len`).
         let mut int_keys: Vec<Option<i64>> = Vec::new();
@@ -781,8 +878,13 @@ impl Groups {
                 Some(group) => group as usize,
                 None => self.add_group(aggregates),
             };
-            for (totals, other) in self.totals.iter_mut().zip(&mut other.totals) {
-                let freed = totals.merge(group, other, from, strict_size)?;
+            for ((totals, other), of) in self
+                .totals
+                .iter_mut()
+                .zip(&mut other.totals)
+                .zip(aggregates)
+            {
+                let freed = totals.merge(group, other, from, of, strict_size)?;
                 self.allocated = self.allocated.saturating_sub(freed);
             }
         }
@@ -1743,7 +1845,9 @@ fn aggregate_of(
         Some((Some(CompiledExpr::Col(c)), _))
             if is_int(c) && !is_call(call, "min") && !is_call(call, "max") =>
         {
-            What::Ints
+            What::Ints {
+                is_avg: is_call(call, "avg"),
+            }
         }
         _ => What::Any(make_agg_state(call, env)),
     };
@@ -1770,7 +1874,9 @@ pub(super) fn streaming_aggregate_of(
         && (is_call(call, "sum") || is_call(call, "avg"))
         && matches!(&arg_check, Some((Some(CompiledExpr::Col(c)), _)) if is_int(c))
     {
-        What::Ints
+        What::Ints {
+            is_avg: is_call(call, "avg"),
+        }
     } else {
         What::Any(make_agg_state(call, env))
     };

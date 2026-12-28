@@ -426,3 +426,69 @@ fn cancel_interrupt_and_single_core_preview_branch() {
         .unwrap_err();
     assert_eq!(err.sqlstate(), "57P01");
 }
+
+#[test]
+fn unexpected_stored_value_kinds_promote_without_error() {
+    use crate::catalog::encode_row_key;
+    use crate::numeric::PgNumeric;
+    use crate::types::encode_row;
+    use kvist_store::WriteBatch;
+
+    // Test both in the first scan part (id = 5) and in a later scan part (id = 2590).
+    for target_id in [5i64, 2590i64] {
+        let mut s = Session::new(new_store(), "main");
+        s.execute_sql(
+            "CREATE TABLE odd_t (id INT PRIMARY KEY, ki INT, kt TEXT, ku UUID, v INT);
+             INSERT INTO odd_t SELECT i, i % 40, 'k' || (i % 40), md5((i % 40)::text)::uuid, i % 10
+             FROM generate_series(1, 2600) i;",
+        )
+        .unwrap();
+
+        let table = s.load_table_cached("odd_t").unwrap().unwrap();
+        let raw_key = s.scope_physical_key(&encode_row_key(table.id, &[Value::Int64(target_id)]));
+
+        // Overwrite row with "wrong" value kinds: Numeric in INT key, Int64 in TEXT key,
+        // Text in UUID key, and Numeric in INT sum/avg column.
+        let mixed_row = vec![
+            Value::Int64(target_id),
+            Value::Numeric(PgNumeric::parse("42.5").unwrap()),
+            Value::Int64(999),
+            Value::Text("legacy-uuid-text".into()),
+            Value::Numeric(PgNumeric::parse("1.25").unwrap()),
+        ];
+        let mut batch = WriteBatch::new("main");
+        batch.put(raw_key.clone(), encode_row(&mixed_row));
+        s.store().commit(batch).unwrap();
+
+        for sql in [
+            "SELECT ki, count(*), sum(v), avg(v) FROM odd_t GROUP BY ki",
+            "SELECT kt, count(*), sum(v), avg(v) FROM odd_t GROUP BY kt",
+            "SELECT ku, count(*), sum(v), avg(v) FROM odd_t GROUP BY ku",
+            "SELECT ki, count(*) FROM odd_t GROUP BY ki",
+            "SELECT kt, count(*) FROM odd_t GROUP BY kt",
+            "SELECT ku, count(*) FROM odd_t GROUP BY ku",
+            "SELECT id % 50, sum(v), avg(v) FROM odd_t GROUP BY 1",
+        ] {
+            assert_matches_general(&mut s, sql);
+        }
+
+        // Also test a genuinely non-summable Text value inside INT column `v`: must raise
+        // PostgreSQL 42883 (same as general path), never an internal error.
+        let bad_sum_row = vec![
+            Value::Int64(target_id),
+            Value::Int64(1),
+            Value::Text("k1".into()),
+            Value::Uuid(uuid::Uuid::nil()),
+            Value::Text("not-a-number".into()),
+        ];
+        let mut batch2 = WriteBatch::new("main");
+        batch2.put(raw_key, encode_row(&bad_sum_row));
+        s.store().commit(batch2).unwrap();
+
+        assert_matches_general(&mut s, "SELECT ki, sum(v) FROM odd_t GROUP BY ki");
+        let err = s
+            .execute_sql("SELECT ki, sum(v) FROM odd_t GROUP BY ki")
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), "42883");
+    }
+}
