@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ast::{
     ColumnDef, Expr, ForeignKeyAction, FunctionArg, FunctionKind, FunctionOptions, FunctionReturns,
-    FunctionType, IndexMethod, Query, TableConstraint, TriggerEvents, UnaryOp,
+    FunctionType, IndexMethod, PolicyCommand, Query, TableConstraint, TriggerEvents, UnaryOp,
 };
 use crate::composite::{CompositeSchema, restore_type};
 use crate::ctid::query_uses_ctid;
@@ -330,6 +330,15 @@ pub struct TableSchema {
     /// Sorted by name, which is the order they fire in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub triggers: Vec<TriggerSchema>,
+    /// Whether PostgreSQL Row-Level Security (`ENABLE ROW LEVEL SECURITY`) is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub row_security_enabled: bool,
+    /// Whether `FORCE ROW LEVEL SECURITY` is enabled (applies RLS to table owner too).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub row_security_forced: bool,
+    /// Row-level security policies on this table, sorted by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policies: Vec<PolicySchema>,
     /// Whether the times in expressions have an offset: see [`crate::stored_times`].
     #[serde(default)]
     pub has_offsets: bool,
@@ -369,6 +378,12 @@ impl Serialize for TableSchema {
             indexes: &'a [IndexSchema],
             #[serde(skip_serializing_if = "<[TriggerSchema]>::is_empty")]
             triggers: &'a [TriggerSchema],
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            row_security_enabled: bool,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            row_security_forced: bool,
+            #[serde(skip_serializing_if = "<[PolicySchema]>::is_empty")]
+            policies: &'a [PolicySchema],
             has_offsets: bool,
             #[serde(skip_serializing_if = "Option::is_none")]
             min_version: Option<u32>,
@@ -393,6 +408,9 @@ impl Serialize for TableSchema {
             check_validated,
             indexes,
             triggers,
+            row_security_enabled,
+            row_security_forced,
+            policies,
             has_offsets,
             min_version,
         } = self;
@@ -429,10 +447,70 @@ impl Serialize for TableSchema {
             check_validated,
             indexes,
             triggers,
+            row_security_enabled: *row_security_enabled,
+            row_security_forced: *row_security_forced,
+            policies,
             has_offsets: *has_offsets,
             min_version,
         }
         .serialize(serializer)
+    }
+}
+
+/// A row-level security policy on a table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicySchema {
+    pub id: u32,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub permissive: bool,
+    #[serde(default)]
+    pub command: PolicyCommand,
+    /// Role names to which the policy applies (`"public"` means all roles).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub using_expr: Option<Expr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with_check_expr: Option<Expr>,
+}
+
+impl PolicySchema {
+    /// Format as a `CREATE POLICY ...` SQL statement (without trailing semicolon).
+    pub fn to_create_sql(&self, schema: &str, table: &str) -> String {
+        let mut sql = format!(
+            "CREATE POLICY {} ON {} AS {} FOR {}",
+            pg_quote_ident(&self.name),
+            relation_name(Some(schema), table),
+            if self.permissive {
+                "PERMISSIVE"
+            } else {
+                "RESTRICTIVE"
+            },
+            self.command.pg_name(),
+        );
+        let roles: Vec<String> = if self.roles.is_empty() {
+            vec!["PUBLIC".into()]
+        } else {
+            self.roles
+                .iter()
+                .map(|r| {
+                    if r.eq_ignore_ascii_case("public") {
+                        "PUBLIC".into()
+                    } else {
+                        pg_quote_ident(r)
+                    }
+                })
+                .collect()
+        };
+        sql.push_str(&format!(" TO {}", roles.join(", ")));
+        if let Some(u) = &self.using_expr {
+            sql.push_str(&format!(" USING ({})", format_expr_sql(u)));
+        }
+        if let Some(wc) = &self.with_check_expr {
+            sql.push_str(&format!(" WITH CHECK ({})", format_expr_sql(wc)));
+        }
+        sql
     }
 }
 
@@ -971,6 +1049,9 @@ impl TableSchema {
             check_constraints: parts.checks.into_iter().map(|c| c.expr).collect(),
             indexes,
             triggers: Vec::new(),
+            row_security_enabled: false,
+            row_security_forced: false,
+            policies: Vec::new(),
             has_offsets: true,
             min_version: None,
         })
@@ -2715,6 +2796,12 @@ pub(crate) struct TableHead {
     pub triggers: usize,
     #[serde(default)]
     min_version: Option<u32>,
+    #[serde(default)]
+    pub row_security_enabled: bool,
+    #[serde(default)]
+    pub row_security_forced: bool,
+    #[serde(default, deserialize_with = "count")]
+    pub policies: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2816,6 +2903,9 @@ impl TableHead {
             check_constraints: t.check_constraints.len(),
             indexes: t.indexes.iter().map(index).collect(),
             triggers: t.triggers.len(),
+            row_security_enabled: t.row_security_enabled,
+            row_security_forced: t.row_security_forced,
+            policies: t.policies.len(),
             pk_index_id: t.pk_index_id,
             min_version: t.min_version,
         }

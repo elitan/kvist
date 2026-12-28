@@ -203,6 +203,7 @@ impl Session {
         self.check_not_aborted()?;
         let found = self.copy_table(schema.as_deref(), table, "to");
         let found = self.on_own_branch(found)?;
+        let _ = self.rls_enforced(&found)?;
         if self.is_as_of_pinned() || self.is_read_only_tx() {
             return Err(SqlError::Pg {
                 code: "25006",
@@ -367,6 +368,12 @@ impl Session {
         columns: Option<&[String]>,
     ) -> SqlResult<(Vec<ColumnInfo>, CopyRows)> {
         let found = self.copy_table(schema, table, "from")?;
+        if self.rls_enforced(&found)? {
+            return Err(SqlError::feature_not_supported(
+                "COPY TO not supported with row-level security",
+            )
+            .with_hint("Use the COPY (SELECT ...) TO query."));
+        }
         let positions = copy_columns(&found, columns)?;
         let infos = (positions.iter())
             .map(|&c| ColumnInfo {

@@ -10,7 +10,7 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     "_pg_char_max_length _pg_truetypid _pg_truetypmod abs acldefault aclexplode array_append array_cat array_fill array_length array_lower array_position array_prepend
     array_to_string array_upper bm25_score btrim cardinality ceil ceiling char_length
     character_length clock_timestamp coalesce col_description concat concat_ws cume_dist
-    current_branch current_database current_date current_schema current_schemas current_setting
+    current_branch current_database current_date current_role current_schema current_schemas current_setting
     current_time current_user currval date_part date_trunc dense_rank extract first_value floor format
     format_type fts_match gen_random_uuid gen_uuid_v7 generate_series generate_subscripts get_byte greatest
     has_any_column_privilege has_database_privilege has_function_privilege has_schema_privilege has_sequence_privilege

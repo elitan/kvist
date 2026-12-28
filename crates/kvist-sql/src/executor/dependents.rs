@@ -561,7 +561,7 @@ impl Session {
         {
             return Ok(());
         }
-        self.exec_alter_table(Some(schema), table, &[action], &[])?;
+        self.exec_alter_table(Some(schema), table, false, &[action], &[])?;
         Ok(())
     }
 }

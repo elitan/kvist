@@ -232,6 +232,7 @@ pub fn find_mutable_call(expr: &Expr) -> Option<String> {
                 | "timeofday"
                 | "txid_current"
                 | "pg_current_xact_id"
+                | "current_role"
                 | "current_user"
                 | "session_user"
                 | "version"

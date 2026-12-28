@@ -1,0 +1,1034 @@
+//! Integration tests for PostgreSQL Row-Level Security (RLS).
+
+mod common;
+
+use common::{code, rows, run, sess, store};
+use kvist_sql::{Session, compute_schema_diff, render_schema_diff_sql};
+use kvist_store::{KvistStore, StoreConfig};
+
+fn affected(s: &mut Session, sql: &str) -> u64 {
+    s.execute_sql(sql).unwrap().last().unwrap().rows_affected
+}
+
+#[test]
+fn ddl_lifecycle_and_pg_catalog_views() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE SCHEMA auth;
+         CREATE TABLE auth.schema_migrations (version TEXT PRIMARY KEY);
+         ALTER TABLE auth.schema_migrations ENABLE ROW LEVEL SECURITY;
+         INSERT INTO auth.schema_migrations VALUES ('20260101');",
+    );
+    // Superuser/owner bypasses ENABLE (without FORCE) — Supabase Auth migration pattern.
+    assert_eq!(
+        rows(&mut s, "SELECT version FROM auth.schema_migrations"),
+        "20260101"
+    );
+
+    // IF EXISTS on missing table succeeds cleanly.
+    run(
+        &mut s,
+        "ALTER TABLE IF EXISTS no_such_table ENABLE ROW LEVEL SECURITY;",
+    );
+
+    // ALTER TABLE ENABLE/DISABLE TRIGGER still works alongside ROW LEVEL SECURITY!
+    run(
+        &mut s,
+        "CREATE TABLE docs (id INT PRIMARY KEY, tenant_id INT NOT NULL, title TEXT, secret INT DEFAULT 1);
+         CREATE FUNCTION noop_trg() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+         CREATE TRIGGER trg_docs BEFORE INSERT ON docs FOR EACH ROW EXECUTE FUNCTION noop_trg();
+         ALTER TABLE docs DISABLE TRIGGER trg_docs;
+         ALTER TABLE docs ENABLE TRIGGER trg_docs;
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;",
+    );
+
+    // pg_class exposes relrowsecurity and relforcerowsecurity.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT relname, relrowsecurity, relforcerowsecurity
+             FROM pg_catalog.pg_class
+             WHERE relname IN ('docs', 'schema_migrations')
+             ORDER BY relname"
+        ),
+        "docs|t|t\nschema_migrations|t|f"
+    );
+
+    // CREATE POLICY with various clauses.
+    run(
+        &mut s,
+        "CREATE POLICY p_tenant ON docs
+             AS PERMISSIVE FOR ALL TO PUBLIC
+             USING (tenant_id = current_setting('app.tenant')::int)
+             WITH CHECK (tenant_id = current_setting('app.tenant')::int);
+         CREATE POLICY p_restrict ON docs
+             AS RESTRICTIVE FOR SELECT TO app_user, current_user
+             USING (secret > 0);
+         CREATE POLICY p_ins ON docs
+             FOR INSERT TO app_user
+             WITH CHECK (title IS NOT NULL);",
+    );
+
+    // Duplicate policy -> 42710.
+    assert_eq!(
+        code(&mut s, "CREATE POLICY p_tenant ON docs USING (true)"),
+        "42710"
+    );
+    // Clause mismatches -> 42601.
+    assert_eq!(
+        code(
+            &mut s,
+            "CREATE POLICY bad_sel ON docs FOR SELECT WITH CHECK (true)"
+        ),
+        "42601"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "CREATE POLICY bad_del ON docs FOR DELETE WITH CHECK (true)"
+        ),
+        "42601"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "CREATE POLICY bad_ins ON docs FOR INSERT USING (true)"
+        ),
+        "42601"
+    );
+    // Non-boolean policy expression -> 42804.
+    assert_eq!(
+        code(&mut s, "CREATE POLICY bad_ty ON docs USING (tenant_id)"),
+        "42804"
+    );
+    // Unknown column -> 42703.
+    assert_eq!(
+        code(
+            &mut s,
+            "CREATE POLICY bad_col ON docs USING (no_such_col = 1)"
+        ),
+        "42703"
+    );
+
+    // Introspect pg_policies.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT schemaname, tablename, policyname, permissive, cmd, roles
+             FROM pg_catalog.pg_policies
+             WHERE tablename = 'docs'
+             ORDER BY policyname"
+        ),
+        "public|docs|p_ins|PERMISSIVE|INSERT|{app_user}\n\
+         public|docs|p_restrict|RESTRICTIVE|SELECT|{app_user,postgres}\n\
+         public|docs|p_tenant|PERMISSIVE|ALL|{public}"
+    );
+
+    // Introspect pg_policy.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT polname, polcmd, polpermissive
+             FROM pg_catalog.pg_policy
+             ORDER BY polname"
+        ),
+        "p_ins|a|t\np_restrict|r|f\np_tenant|*|t"
+    );
+
+    // ALTER POLICY RENAME + MODIFY.
+    run(
+        &mut s,
+        "ALTER POLICY p_ins ON docs RENAME TO p_insert_only;
+         ALTER POLICY p_insert_only ON docs TO PUBLIC WITH CHECK (title <> '');",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "ALTER POLICY p_insert_only ON docs RENAME TO p_tenant"
+        ),
+        "42710"
+    );
+    assert_eq!(
+        code(&mut s, "ALTER POLICY missing_pol ON docs USING (true)"),
+        "42704"
+    );
+
+    // DROP POLICY + IF EXISTS.
+    assert_eq!(code(&mut s, "DROP POLICY missing_pol ON docs"), "42704");
+    run(&mut s, "DROP POLICY IF EXISTS missing_pol ON docs;");
+    run(&mut s, "DROP POLICY p_insert_only ON docs;");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT policyname FROM pg_catalog.pg_policies ORDER BY policyname"
+        ),
+        "p_restrict\np_tenant"
+    );
+
+    // Column dependency on DROP COLUMN (blocked without CASCADE, dropped with CASCADE).
+    assert_eq!(code(&mut s, "ALTER TABLE docs DROP COLUMN secret"), "2BP01");
+    run(&mut s, "ALTER TABLE docs DROP COLUMN secret CASCADE;");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT policyname FROM pg_catalog.pg_policies ORDER BY policyname"
+        ),
+        "p_tenant"
+    );
+
+    // RENAME COLUMN & RENAME TABLE preserve policies cleanly.
+    run(
+        &mut s,
+        "ALTER TABLE docs RENAME COLUMN tenant_id TO org_id;
+         ALTER TABLE docs RENAME TO documents;",
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT tablename, policyname FROM pg_catalog.pg_policies"
+        ),
+        "documents|p_tenant"
+    );
+    // Policy still works after column + table rename!
+    run(
+        &mut s,
+        "BEGIN;
+         SET LOCAL app.tenant = '7';
+         INSERT INTO documents VALUES (1, 7, 'ok');
+         COMMIT;",
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "BEGIN; SET LOCAL app.tenant = '7'; SELECT id, org_id, title FROM documents;"
+        ),
+        "1|7|ok"
+    );
+    run(&mut s, "COMMIT;");
+
+    // DROP TABLE cleans up policies.
+    run(&mut s, "DROP TABLE documents;");
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM pg_catalog.pg_policies"),
+        "0"
+    );
+}
+
+#[test]
+fn default_deny_permissive_or_restrictive_and_roles() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE notes (
+             id INT PRIMARY KEY,
+             tenant_id INT NOT NULL,
+             owner TEXT NOT NULL,
+             archived BOOL NOT NULL DEFAULT false,
+             body TEXT NOT NULL
+         );
+         INSERT INTO notes VALUES
+             (1, 1, 'alice', false, 't1-alice-active'),
+             (2, 1, 'bob',   false, 't1-bob-active'),
+             (3, 1, 'alice', true,  't1-alice-archived'),
+             (4, 2, 'alice', false, 't2-alice-active');
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;",
+    );
+
+    // 1. Default-deny when RLS is active (via SET LOCAL ROLE) and zero policies exist.
+    run(&mut s, "BEGIN; SET LOCAL ROLE app_user;");
+    assert_eq!(
+        rows(&mut s, "SELECT current_user, current_role, session_user"),
+        "app_user|app_user|postgres"
+    );
+    assert_eq!(rows(&mut s, "SHOW is_superuser"), "off");
+    assert_eq!(rows(&mut s, "SELECT id FROM notes"), "");
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO notes VALUES (99, 1, 'alice', false, 'denied')"
+        ),
+        "42501"
+    );
+    run(&mut s, "ROLLBACK;");
+
+    // After ROLLBACK, role resets back to postgres (superuser).
+    assert_eq!(
+        rows(&mut s, "SELECT current_user, session_user"),
+        "postgres|postgres"
+    );
+    assert_eq!(rows(&mut s, "SHOW is_superuser"), "on");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM notes"), "4");
+
+    // 2. Only RESTRICTIVE policy without any PERMISSIVE policy -> still default-deny!
+    run(
+        &mut s,
+        "CREATE POLICY only_active ON notes AS RESTRICTIVE FOR ALL TO PUBLIC USING (NOT archived);",
+    );
+    run(&mut s, "BEGIN; SET LOCAL ROLE app_user;");
+    assert_eq!(rows(&mut s, "SELECT id FROM notes"), "");
+    run(&mut s, "ROLLBACK;");
+
+    // 3. Two PERMISSIVE policies (ORed) + one RESTRICTIVE policy (ANDed):
+    //    ((tenant_id = 1 AND owner = 'alice') OR (owner = 'bob')) AND (NOT archived)
+    run(
+        &mut s,
+        "CREATE POLICY p_alice ON notes AS PERMISSIVE FOR SELECT TO app_user
+             USING (tenant_id = current_setting('app.tenant')::int AND owner = 'alice');
+         CREATE POLICY p_bob ON notes AS PERMISSIVE FOR SELECT TO app_user
+             USING (owner = 'bob');",
+    );
+    run(
+        &mut s,
+        "BEGIN;
+         SET LOCAL ROLE app_user;
+         SET LOCAL app.tenant = '1';",
+    );
+    // Sees id 1 (t1 alice active) and id 2 (t1 bob active); hides id 3 (archived -> restrictive)
+    // and id 4 (t2 alice -> neither permissive matches).
+    assert_eq!(rows(&mut s, "SELECT id FROM notes ORDER BY id"), "1\n2");
+
+    // Role isolation: another role `other_role` does NOT match `TO app_user` policies -> sees 0 rows.
+    run(&mut s, "SET LOCAL ROLE other_role;");
+    assert_eq!(rows(&mut s, "SELECT id FROM notes ORDER BY id"), "");
+    run(&mut s, "COMMIT;");
+
+    // NULL from current_setting(..., true) evaluates to deny, never allow!
+    run(&mut s, "BEGIN; SET LOCAL ROLE app_user;");
+    // app.tenant is unset; switch p_alice to missing_ok=true and drop p_bob.
+    run(&mut s, "ROLLBACK;");
+    run(
+        &mut s,
+        "DROP POLICY p_bob ON notes;
+         ALTER POLICY p_alice ON notes USING (tenant_id = current_setting('app.missing_tenant', true)::int);",
+    );
+    run(&mut s, "BEGIN; SET LOCAL ROLE app_user;");
+    assert_eq!(rows(&mut s, "SELECT id FROM notes"), "");
+    run(&mut s, "COMMIT;");
+}
+
+#[test]
+fn multi_tenant_dml_upsert_merge_copy_and_rollback() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE items (
+             id INT PRIMARY KEY,
+             tenant_id INT NOT NULL,
+             name TEXT NOT NULL
+         );
+         CREATE INDEX idx_items_tenant ON items (tenant_id);
+         INSERT INTO items VALUES
+             (1, 1, 't1-a'),
+             (2, 1, 't1-b'),
+             (3, 2, 't2-a');
+         ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY tenant_iso ON items FOR ALL TO app_user
+             USING (tenant_id = current_setting('app.tenant')::int)
+             WITH CHECK (tenant_id = current_setting('app.tenant')::int);",
+    );
+
+    // SELECT / INSERT / UPDATE / DELETE as tenant 1.
+    run(
+        &mut s,
+        "BEGIN;
+         SET LOCAL ROLE app_user;
+         SET LOCAL app.tenant = '1';",
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id, name FROM items ORDER BY id"),
+        "1|t1-a\n2|t1-b"
+    );
+
+    // Valid INSERT succeeds.
+    run(&mut s, "INSERT INTO items VALUES (4, 1, 't1-c');");
+    // Cross-tenant INSERT fails with 42501 and does not leave partial rows behind!
+    run(&mut s, "SAVEPOINT sp1;");
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO items VALUES (5, 1, 'ok'), (6, 2, 'bad')"
+        ),
+        "42501"
+    );
+    run(&mut s, "ROLLBACK TO SAVEPOINT sp1;");
+    assert_eq!(rows(&mut s, "SELECT id FROM items ORDER BY id"), "1\n2\n4");
+
+    // UPDATE on invisible row (tenant 2) affects 0 rows.
+    assert_eq!(
+        affected(&mut s, "UPDATE items SET name = 'hacked' WHERE id = 3"),
+        0
+    );
+
+    // UPDATE moving own row to another tenant fails WITH CHECK (42501) and rolls back cleanly.
+    run(&mut s, "SAVEPOINT sp2;");
+    assert_eq!(
+        code(&mut s, "UPDATE items SET tenant_id = 2 WHERE id = 1"),
+        "42501"
+    );
+    run(&mut s, "ROLLBACK TO SAVEPOINT sp2;");
+    assert_eq!(
+        rows(&mut s, "SELECT tenant_id FROM items WHERE id = 1"),
+        "1"
+    );
+
+    // Valid UPDATE succeeds.
+    run(&mut s, "UPDATE items SET name = 't1-a-v2' WHERE id = 1;");
+
+    // DELETE on invisible row affects 0 rows; DELETE on own row succeeds.
+    assert_eq!(affected(&mut s, "DELETE FROM items WHERE id = 3"), 0);
+    assert_eq!(affected(&mut s, "DELETE FROM items WHERE id = 2"), 1);
+
+    // INSERT ... ON CONFLICT DO UPDATE:
+    // - On own conflicting row (id=1, tenant=1) -> succeeds.
+    run(
+        &mut s,
+        "INSERT INTO items VALUES (1, 1, 't1-a-upserted')
+         ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name;",
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT name FROM items WHERE id = 1"),
+        "t1-a-upserted"
+    );
+    // - On another tenant's conflicting row (id=3, tenant=2) -> fails 42501!
+    run(&mut s, "SAVEPOINT sp3;");
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO items VALUES (3, 1, 'hijack')
+             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name"
+        ),
+        "42501"
+    );
+    run(&mut s, "ROLLBACK TO SAVEPOINT sp3;");
+
+    // MERGE INTO:
+    // - Updates own row (id=1), inserts own new row (id=10); does NOT see or delete tenant 2 row (id=3).
+    run(
+        &mut s,
+        "MERGE INTO items t
+         USING (VALUES (1, 1, 't1-merged'), (10, 1, 't1-new')) AS src(id, tenant_id, name)
+         ON t.id = src.id
+         WHEN MATCHED THEN UPDATE SET name = src.name
+         WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.tenant_id, src.name);",
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id, name FROM items ORDER BY id"),
+        "1|t1-merged\n4|t1-c\n10|t1-new"
+    );
+    // - MERGE inserting a cross-tenant row fails 42501!
+    run(&mut s, "SAVEPOINT sp4;");
+    assert_eq!(
+        code(
+            &mut s,
+            "MERGE INTO items t
+             USING (VALUES (20, 2, 'bad-merge')) AS src(id, tenant_id, name)
+             ON t.id = src.id
+             WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.tenant_id, src.name)"
+        ),
+        "42501"
+    );
+    run(&mut s, "ROLLBACK TO SAVEPOINT sp4;");
+
+    // COPY FROM enforces INSERT WITH CHECK!
+    run(&mut s, "SAVEPOINT sp5;");
+    assert_eq!(
+        s.exec_copy_from_text("items", None, '\t', "30\t1\tcopy-ok\n")
+            .unwrap(),
+        1
+    );
+    let err = s
+        .exec_copy_from_text("items", None, '\t', "31\t2\tcopy-bad\n")
+        .unwrap_err();
+    assert_eq!(err.sqlstate(), "42501");
+    run(&mut s, "ROLLBACK TO SAVEPOINT sp5;");
+
+    // COPY tbl TO STDOUT rejects with 0A000 under active RLS.
+    run(&mut s, "SAVEPOINT sp6;");
+    let copy_to = kvist_sql::parse_one("COPY items TO STDOUT").unwrap();
+    assert_eq!(
+        s.begin_copy_out(&copy_to).err().unwrap().sqlstate(),
+        "0A000"
+    );
+    run(&mut s, "ROLLBACK TO SAVEPOINT sp6;");
+    // COPY (SELECT * FROM items) TO STDOUT works and filters via RLS!
+    let copy_sel =
+        kvist_sql::parse_one("COPY (SELECT id FROM items ORDER BY id) TO STDOUT").unwrap();
+    let mut out = s.begin_copy_out(&copy_sel).unwrap();
+    let exported = s.copy_out_rows(&mut out).unwrap().unwrap();
+    assert_eq!(exported.len(), 3);
+
+    run(&mut s, "COMMIT;");
+
+    // Verify tenant 2's row (id=3) is completely untouched!
+    assert_eq!(
+        rows(&mut s, "SELECT id, tenant_id, name FROM items WHERE id = 3"),
+        "3|2|t2-a"
+    );
+}
+
+#[test]
+fn explain_uses_index_scan_for_rls_current_setting_predicate() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE events (id INT PRIMARY KEY, tenant_id INT NOT NULL, payload TEXT);
+         CREATE INDEX idx_events_tenant ON events (tenant_id);
+         INSERT INTO events
+             SELECT g, (g % 50) + 1, 'msg-' || g FROM generate_series(1, 500) g;
+         ALTER TABLE events ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_tenant ON events FOR ALL TO app_user
+             USING (tenant_id = current_setting('app.tenant')::int);",
+    );
+
+    run(
+        &mut s,
+        "BEGIN;
+         SET LOCAL ROLE app_user;
+         SET LOCAL app.tenant = '7';",
+    );
+    let plan = rows(&mut s, "EXPLAIN SELECT * FROM events");
+    assert!(
+        plan.contains("Index"),
+        "expected EXPLAIN to use an index scan from RLS USING predicate, got:\n{plan}"
+    );
+    // Also verify exact row count for tenant 7 (500 / 50 = 10 rows).
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM events"), "10");
+    run(&mut s, "COMMIT;");
+}
+
+#[test]
+fn force_no_force_disable_and_row_security_guc_modes() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE secrets (id INT PRIMARY KEY, owner TEXT NOT NULL);
+         INSERT INTO secrets VALUES (1, 'postgres'), (2, 'alice');
+         ALTER TABLE secrets ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY own ON secrets FOR ALL TO PUBLIC USING (owner = current_user);",
+    );
+
+    // Default: postgres bypasses ENABLE (without FORCE).
+    assert_eq!(rows(&mut s, "SHOW row_security"), "on");
+    assert_eq!(rows(&mut s, "SELECT id FROM secrets ORDER BY id"), "1\n2");
+
+    // SET row_security = force -> even postgres without FORCE enforces RLS!
+    run(&mut s, "SET row_security = force;");
+    assert_eq!(rows(&mut s, "SHOW row_security"), "force");
+    assert_eq!(rows(&mut s, "SELECT id FROM secrets ORDER BY id"), "1");
+    run(&mut s, "RESET row_security;");
+    assert_eq!(rows(&mut s, "SHOW row_security"), "on");
+    assert_eq!(rows(&mut s, "SELECT id FROM secrets ORDER BY id"), "1\n2");
+
+    // FORCE ROW LEVEL SECURITY -> enforces on owner (postgres).
+    run(&mut s, "ALTER TABLE secrets FORCE ROW LEVEL SECURITY;");
+    assert_eq!(rows(&mut s, "SELECT id FROM secrets ORDER BY id"), "1");
+
+    // Superuser can bypass FORCE with SET row_security = off.
+    run(&mut s, "SET row_security = off;");
+    assert_eq!(rows(&mut s, "SELECT id FROM secrets ORDER BY id"), "1\n2");
+    run(&mut s, "SET row_security = on;");
+
+    // Non-superuser with SET row_security = off -> SQLSTATE 42501!
+    run(
+        &mut s,
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL row_security = off;",
+    );
+    assert_eq!(code(&mut s, "SELECT * FROM secrets"), "42501");
+    run(&mut s, "ROLLBACK;");
+
+    // Non-superuser with row_security = on sees only alice's row.
+    run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+    assert_eq!(rows(&mut s, "SELECT id FROM secrets ORDER BY id"), "2");
+    run(&mut s, "COMMIT;");
+
+    // NO FORCE -> postgres bypasses again, alice still enforced!
+    run(&mut s, "ALTER TABLE secrets NO FORCE ROW LEVEL SECURITY;");
+    assert_eq!(rows(&mut s, "SELECT id FROM secrets ORDER BY id"), "1\n2");
+    run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+    assert_eq!(rows(&mut s, "SELECT id FROM secrets ORDER BY id"), "2");
+    run(&mut s, "COMMIT;");
+
+    // DISABLE ROW LEVEL SECURITY -> everyone bypasses!
+    run(&mut s, "ALTER TABLE secrets DISABLE ROW LEVEL SECURITY;");
+    run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+    assert_eq!(rows(&mut s, "SELECT id FROM secrets ORDER BY id"), "1\n2");
+    run(&mut s, "COMMIT;");
+}
+
+#[test]
+fn bypass_resistance_joins_views_ctes_subqueries_barrier_and_recursion() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE memberships (user_id INT, tenant_id INT);
+         INSERT INTO memberships VALUES (100, 1);
+         CREATE TABLE projects (id INT PRIMARY KEY, name TEXT);
+         INSERT INTO projects VALUES (1, 'Alpha'), (2, 'Beta');
+         CREATE TABLE tasks (
+             id INT PRIMARY KEY,
+             project_id INT NOT NULL,
+             tenant_id INT NOT NULL,
+             divisor INT NOT NULL
+         );
+         INSERT INTO tasks VALUES
+             (1, 1, 1, 2),
+             (2, 2, 2, 0);
+         CREATE VIEW v_tasks AS SELECT * FROM tasks;
+         ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_member ON tasks FOR ALL TO app_user
+             USING (tenant_id IN (
+                 SELECT m.tenant_id FROM memberships m
+                 WHERE m.user_id = current_setting('app.user_id')::int
+             ));",
+    );
+
+    run(
+        &mut s,
+        "BEGIN;
+         SET LOCAL ROLE app_user;
+         SET LOCAL app.user_id = '100';",
+    );
+
+    // 1. Subquery policy works via direct SELECT, VIEW, CTE, EXISTS, IN.
+    assert_eq!(rows(&mut s, "SELECT id FROM tasks"), "1");
+    assert_eq!(rows(&mut s, "SELECT id FROM v_tasks"), "1");
+    assert_eq!(
+        rows(&mut s, "WITH c AS (SELECT * FROM tasks) SELECT id FROM c"),
+        "1"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT p.id FROM projects p WHERE EXISTS (SELECT 1 FROM tasks t WHERE t.project_id = p.id)"
+        ),
+        "1"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT p.id FROM projects p WHERE p.id IN (SELECT t.project_id FROM tasks t)"
+        ),
+        "1"
+    );
+
+    // 2. LEFT JOIN filters right table BEFORE joining (project 2 stays with NULL task!).
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT p.id, t.id FROM projects p LEFT JOIN tasks t ON p.id = t.project_id ORDER BY p.id"
+        ),
+        "1|1\n2|~"
+    );
+
+    // 3. Security barrier: division by zero on hidden row (id=2 has divisor=0) MUST NOT fire!
+    assert_eq!(
+        rows(&mut s, "SELECT id FROM tasks WHERE 10 / divisor = 5"),
+        "1"
+    );
+
+    // 4. CTE shadowing attack MUST NOT hijack the policy's `memberships` subquery!
+    assert_eq!(
+        rows(
+            &mut s,
+            "WITH memberships AS (SELECT 100 AS user_id, 2 AS tenant_id)
+             SELECT id FROM tasks ORDER BY id"
+        ),
+        "1"
+    );
+    run(&mut s, "COMMIT;");
+
+    // 5. Infinite recursion detection -> SQLSTATE 42P17!
+    run(
+        &mut s,
+        "CREATE TABLE rec (id INT PRIMARY KEY);
+         INSERT INTO rec VALUES (1);
+         ALTER TABLE rec ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY self_ref ON rec FOR SELECT TO app_user
+             USING (EXISTS (SELECT 1 FROM rec r WHERE r.id = rec.id));",
+    );
+    run(&mut s, "BEGIN; SET LOCAL ROLE app_user;");
+    assert_eq!(code(&mut s, "SELECT * FROM rec"), "42P17");
+    run(&mut s, "ROLLBACK;");
+}
+
+#[test]
+fn update_returning_and_select_policy_interaction() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE docs (id INT PRIMARY KEY, visible BOOL NOT NULL, editable BOOL NOT NULL, body TEXT);
+         INSERT INTO docs VALUES
+             (1, true,  true,  'both'),
+             (2, true,  false, 'view-only'),
+             (3, false, true,  'hidden-editable');
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_sel ON docs FOR SELECT TO app_user USING (visible);
+         CREATE POLICY p_upd ON docs FOR UPDATE TO app_user USING (editable) WITH CHECK (editable);",
+    );
+
+    run(&mut s, "BEGIN; SET LOCAL ROLE app_user;");
+    // UPDATE with WHERE reads columns -> requires BOTH SELECT USING and UPDATE USING -> only id=1!
+    assert_eq!(
+        affected(
+            &mut s,
+            "UPDATE docs SET body = 'changed' WHERE id IN (1, 2, 3)"
+        ),
+        1
+    );
+
+    // UPDATE making visible=false with RETURNING fails 42501 (cannot RETURN a row failing SELECT USING)!
+    run(&mut s, "SAVEPOINT sp;");
+    assert_eq!(
+        code(
+            &mut s,
+            "UPDATE docs SET visible = false WHERE id = 1 RETURNING id"
+        ),
+        "42501"
+    );
+    run(&mut s, "ROLLBACK TO SAVEPOINT sp;");
+
+    // INSERT ... RETURNING checks SELECT USING on inserted row too!
+    run(
+        &mut s,
+        "CREATE POLICY p_ins ON docs FOR INSERT TO app_user WITH CHECK (true);",
+    );
+    run(&mut s, "SAVEPOINT sp2;");
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO docs VALUES (4, false, true, 'blind') RETURNING id"
+        ),
+        "42501"
+    );
+    run(&mut s, "ROLLBACK TO SAVEPOINT sp2;");
+    // Without RETURNING, blind insert succeeds.
+    run(&mut s, "INSERT INTO docs VALUES (4, false, true, 'blind');");
+    run(&mut s, "COMMIT;");
+}
+
+#[test]
+fn persistence_across_restart_branch_isolation_and_schema_diff() {
+    let data_dir = std::env::temp_dir().join(format!(
+        "kvist_rls_persist_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // 1. Create table, enable RLS, create policy, insert rows, close store.
+    {
+        let st = KvistStore::open(&data_dir, StoreConfig::default()).unwrap();
+        let mut s = Session::new(st.clone(), "main");
+        run(
+            &mut s,
+            "CREATE TABLE accounts (id INT PRIMARY KEY, tenant_id INT NOT NULL);
+             INSERT INTO accounts VALUES (1, 1), (2, 2);
+             ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY p_iso ON accounts FOR ALL TO app_user
+                 USING (tenant_id = current_setting('app.tenant')::int);",
+        );
+        // Branch `dev` inherits RLS & policies from `main`.
+        st.create_branch("dev", "main").unwrap();
+        let mut dev = Session::new(st.clone(), "dev");
+        run(
+            &mut dev,
+            "ALTER TABLE accounts FORCE ROW LEVEL SECURITY;
+             CREATE POLICY p_extra ON accounts AS RESTRICTIVE FOR SELECT TO PUBLIC USING (id > 0);",
+        );
+
+        // Schema diff between main and dev captures FORCE ROW LEVEL SECURITY + p_extra!
+        let main_snap = st.read_branch("main").unwrap();
+        let dev_snap = st.read_branch("dev").unwrap();
+        let diff = compute_schema_diff(&st, &main_snap, &dev_snap, &[]).unwrap();
+        let sql = render_schema_diff_sql(&diff).join("\n");
+        assert!(
+            sql.contains("FORCE ROW LEVEL SECURITY"),
+            "diff should emit FORCE ROW LEVEL SECURITY: {sql}"
+        );
+        assert!(
+            sql.contains("CREATE POLICY p_extra"),
+            "diff should emit CREATE POLICY p_extra: {sql}"
+        );
+    }
+
+    // 2. Reopen store from disk and verify persistence + branch isolation!
+    {
+        let st = KvistStore::open(&data_dir, StoreConfig::default()).unwrap();
+        let mut main = Session::new(st.clone(), "main");
+        let mut dev = Session::new(st, "dev");
+
+        // main still has relrowsecurity=true, relforcerowsecurity=false, 1 policy.
+        assert_eq!(
+            rows(
+                &mut main,
+                "SELECT relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class WHERE relname = 'accounts'"
+            ),
+            "t|f"
+        );
+        assert_eq!(
+            rows(&mut main, "SELECT policyname FROM pg_catalog.pg_policies"),
+            "p_iso"
+        );
+        run(
+            &mut main,
+            "BEGIN; SET LOCAL ROLE app_user; SET LOCAL app.tenant = '1';",
+        );
+        assert_eq!(rows(&mut main, "SELECT id FROM accounts"), "1");
+        run(&mut main, "COMMIT;");
+
+        // dev has relrowsecurity=true, relforcerowsecurity=true, 2 policies.
+        assert_eq!(
+            rows(
+                &mut dev,
+                "SELECT relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class WHERE relname = 'accounts'"
+            ),
+            "t|t"
+        );
+        assert_eq!(
+            rows(
+                &mut dev,
+                "SELECT policyname FROM pg_catalog.pg_policies ORDER BY policyname"
+            ),
+            "p_extra\np_iso"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn audit_regressions_fast_inserts_barriers_dml_hnsw_udf_merge_asof() {
+    let mut s = sess(&store());
+
+    // 1. Keyless-table INSERT and bulk (>16 rows) PK INSERT must enforce RLS WITH CHECK!
+    run(
+        &mut s,
+        "CREATE TABLE logs (owner TEXT, msg TEXT);
+         ALTER TABLE logs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_logs ON logs FOR INSERT TO alice WITH CHECK (owner = 'alice');
+
+         CREATE TABLE bulk_docs (id INT PRIMARY KEY, owner TEXT);
+         ALTER TABLE bulk_docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_bulk ON bulk_docs FOR INSERT TO alice WITH CHECK (owner = 'alice');",
+    );
+    run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+    run(&mut s, "SAVEPOINT sp_k;");
+    assert_eq!(
+        code(&mut s, "INSERT INTO logs VALUES ('bob', 'forged')"),
+        "42501"
+    );
+    run(&mut s, "ROLLBACK TO SAVEPOINT sp_k;");
+    run(&mut s, "INSERT INTO logs VALUES ('alice', 'ok');");
+
+    run(&mut s, "SAVEPOINT sp_b;");
+    assert_eq!(
+        code(
+            &mut s,
+            "INSERT INTO bulk_docs SELECT g, 'bob' FROM generate_series(1, 20) g"
+        ),
+        "42501"
+    );
+    run(&mut s, "ROLLBACK TO SAVEPOINT sp_b;");
+    run(
+        &mut s,
+        "INSERT INTO bulk_docs SELECT g, 'alice' FROM generate_series(1, 20) g;",
+    );
+    run(&mut s, "COMMIT;");
+
+    // 2. Security barrier on SELECT count(*), UPDATE, DELETE when RLS evaluates to NULL or uses subquery!
+    run(
+        &mut s,
+        "CREATE TABLE sec_barrier (id INT PRIMARY KEY, owner TEXT, pin INT);
+         INSERT INTO sec_barrier VALUES (1, NULL, 0), (2, 'bob', 0), (3, 'alice', 1);
+         ALTER TABLE sec_barrier ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_sec ON sec_barrier FOR ALL TO alice USING (owner = 'alice');",
+    );
+    run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM sec_barrier WHERE 1 / pin = 1"),
+        "1"
+    );
+    assert_eq!(
+        affected(&mut s, "UPDATE sec_barrier SET pin = 2 WHERE 1 / pin = 1"),
+        1
+    );
+    assert_eq!(
+        affected(&mut s, "DELETE FROM sec_barrier WHERE 2 / pin = 1"),
+        1
+    );
+    run(&mut s, "ROLLBACK;");
+
+    // Subquery policy security barrier on UPDATE/DELETE:
+    run(
+        &mut s,
+        "CREATE TABLE allowed_users (u TEXT);
+         INSERT INTO allowed_users VALUES ('alice');
+         DROP POLICY p_sec ON sec_barrier;
+         CREATE POLICY p_sec_sub ON sec_barrier FOR ALL TO alice
+             USING (owner IN (SELECT u FROM allowed_users));",
+    );
+    run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+    assert_eq!(
+        affected(&mut s, "UPDATE sec_barrier SET pin = 99 WHERE 1 / pin = 1"),
+        1
+    );
+    run(&mut s, "ROLLBACK;");
+
+    // 3. Correlated subquery and ctid in DELETE/UPDATE must still enforce SELECT RLS!
+    run(
+        &mut s,
+        "CREATE TABLE secret_docs (id INT PRIMARY KEY, owner TEXT, secret TEXT);
+         CREATE TABLE probe (x TEXT);
+         INSERT INTO secret_docs VALUES (1, 'bob', 's3cr3t');
+         INSERT INTO probe VALUES ('s3cr3t');
+         ALTER TABLE secret_docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY sel_p ON secret_docs FOR SELECT TO alice USING (owner = 'alice');
+         CREATE POLICY del_p ON secret_docs FOR DELETE TO alice USING (true);",
+    );
+    run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+    assert_eq!(
+        affected(
+            &mut s,
+            "DELETE FROM secret_docs WHERE EXISTS (SELECT 1 FROM probe WHERE probe.x = secret_docs.secret)"
+        ),
+        0
+    );
+    assert_eq!(
+        affected(&mut s, "DELETE FROM secret_docs WHERE ctid = '(0,1)'"),
+        0
+    );
+    run(&mut s, "COMMIT;");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM secret_docs"), "1");
+
+    // 4. HNSW vector index scan inside DO block (unfolded current_user) respects RLS!
+    run(
+        &mut s,
+        "CREATE TABLE vecs (id INT PRIMARY KEY, owner TEXT, v VECTOR(2));
+         CREATE INDEX idx_vecs_hnsw ON vecs USING hnsw (v vector_l2_ops);
+         INSERT INTO vecs VALUES (1, 'postgres', '[0,0]'), (2, 'alice', '[1,1]');
+         ALTER TABLE vecs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_vec ON vecs FOR SELECT TO alice USING (owner = current_user);
+         CREATE TABLE vec_out (id INT);",
+    );
+    run(
+        &mut s,
+        "BEGIN;
+         SET LOCAL ROLE alice;
+         DO $$ DECLARE r INT; BEGIN
+             SELECT id INTO r FROM vecs ORDER BY v <-> '[0,0]' LIMIT 1;
+             INSERT INTO vec_out VALUES (r);
+         END $$;
+         COMMIT;",
+    );
+    assert_eq!(rows(&mut s, "SELECT id FROM vec_out"), "2");
+
+    // 5. UDF-based RLS policy detects infinite recursion with 42P17!
+    run(
+        &mut s,
+        "CREATE TABLE udf_rec (id INT PRIMARY KEY, owner TEXT);
+         INSERT INTO udf_rec VALUES (1, 'alice');
+         CREATE FUNCTION check_udf_rec(doc_id INT) RETURNS BOOL LANGUAGE sql AS $$
+             SELECT EXISTS (SELECT 1 FROM udf_rec WHERE id = doc_id);
+         $$;
+         ALTER TABLE udf_rec ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_udf_rec ON udf_rec FOR ALL TO alice USING (check_udf_rec(id));",
+    );
+    run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+    assert_eq!(code(&mut s, "UPDATE udf_rec SET owner = 'alice'"), "42P17");
+    run(&mut s, "ROLLBACK;");
+
+    // 6. MERGE BEFORE UPDATE trigger must NOT swallow UPDATE USING violation!
+    run(
+        &mut s,
+        "CREATE TABLE m_tgt (id INT PRIMARY KEY, can_upd BOOL);
+         INSERT INTO m_tgt VALUES (1, false);
+         CREATE FUNCTION skip_upd() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER trg_skip BEFORE UPDATE ON m_tgt FOR EACH ROW EXECUTE FUNCTION skip_upd();
+         ALTER TABLE m_tgt ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY m_sel ON m_tgt FOR SELECT TO alice USING (true);
+         CREATE POLICY m_upd ON m_tgt FOR UPDATE TO alice USING (can_upd);",
+    );
+    run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+    assert_eq!(
+        code(
+            &mut s,
+            "MERGE INTO m_tgt t USING (VALUES (1)) AS s(id) ON t.id = s.id
+             WHEN MATCHED THEN UPDATE SET can_upd = true"
+        ),
+        "42501"
+    );
+    run(&mut s, "ROLLBACK;");
+
+    // 7. Zero-row INSERT and COPY FROM still raise 42501 when row_security = off!
+    run(&mut s, "CREATE TABLE empty_src (id INT, owner TEXT);");
+    run(
+        &mut s,
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL row_security = off;",
+    );
+    run(&mut s, "SAVEPOINT sp_z1;");
+    assert_eq!(
+        code(&mut s, "INSERT INTO bulk_docs SELECT * FROM empty_src"),
+        "42501"
+    );
+    run(&mut s, "ROLLBACK TO SAVEPOINT sp_z1;");
+    let copy_err = s
+        .exec_copy_from_text("bulk_docs", None, '\t', "")
+        .unwrap_err();
+    assert_eq!(copy_err.sqlstate(), "42501");
+    run(&mut s, "ROLLBACK;");
+
+    // 8. Time-travel (kvist.as_of_commit) cannot bypass RLS enabled after that commit!
+    run(
+        &mut s,
+        "CREATE TABLE hist_tbl (id INT PRIMARY KEY, owner TEXT);
+         INSERT INTO hist_tbl VALUES (1, 'bob'), (2, 'alice');",
+    );
+    let before_rls = rows(&mut s, "SELECT kvist_current_commit()");
+    run(
+        &mut s,
+        "ALTER TABLE hist_tbl ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_hist ON hist_tbl FOR SELECT TO alice USING (owner = 'alice');",
+    );
+    run(
+        &mut s,
+        &format!(
+            "BEGIN;
+             SET LOCAL ROLE alice;
+             SET LOCAL kvist.as_of_commit = '{before_rls}';"
+        ),
+    );
+    assert_eq!(rows(&mut s, "SELECT id FROM hist_tbl ORDER BY id"), "2");
+    run(&mut s, "COMMIT;");
+
+    // 9. 3-part schema.table.col in policy, DROP COLUMN ignoring subquery other-table col,
+    //    and in-statement set_config('role', ...) reflected by current_user!
+    run(
+        &mut s,
+        "CREATE TABLE other_tbl (tag TEXT);
+         CREATE TABLE q_tbl (id INT PRIMARY KEY, owner TEXT, tag TEXT);
+         INSERT INTO q_tbl VALUES (1, 'alice', 'x'), (2, 'bob', 'y');
+         INSERT INTO other_tbl VALUES ('x');
+         ALTER TABLE q_tbl ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_3part ON q_tbl FOR SELECT TO alice
+             USING (public.q_tbl.owner = current_user AND EXISTS (SELECT 1 FROM other_tbl WHERE other_tbl.tag = 'x'));",
+    );
+    run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+    assert_eq!(rows(&mut s, "SELECT d.id FROM q_tbl d"), "1");
+    run(&mut s, "COMMIT;");
+    // Dropping q_tbl.tag must NOT be blocked by `other_tbl.tag` inside the policy subquery!
+    run(&mut s, "ALTER TABLE q_tbl DROP COLUMN tag;");
+
+    // In-statement set_config('role', 'alice', false) immediately updates current_user/current_role!
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT set_config('role', 'alice', false), current_user, current_role, current_setting('is_superuser')"
+        ),
+        "alice|alice|alice|off"
+    );
+    run(&mut s, "RESET ROLE;");
+}

@@ -11,7 +11,7 @@ Kvist speaks the PostgreSQL protocol and aims for the SQL that most applications
 | Protocol | Simple and extended queries, pipelining, text and binary values, `COPY`, `LISTEN`/`NOTIFY`, query cancellation, SCRAM-SHA-256 and TLS |
 | Errors | SQLSTATE codes with the schema, table, column, constraint, detail and hint |
 | Types | `SMALLINT`/`INT`/`BIGINT`, `REAL`/`DOUBLE PRECISION`, `NUMERIC`, `BOOL`, `TEXT`/`VARCHAR`/`CHAR`, `BYTEA`, `UUID`, `INET`/`CIDR`, `DATE`, `TIME`/`TIMETZ`, `TIMESTAMP`/`TIMESTAMPTZ`, `INTERVAL`, `JSON`/`JSONB`, arrays, enums, composite types, `TSVECTOR`/`TSQUERY`, `VECTOR(N)`, `GEOMETRY`/`GEOGRAPHY` |
-| Tables | Schemas, views, sequences, `SERIAL`, identity and stored generated columns, `CREATE TABLE ... AS`, `SELECT ... INTO`, `CREATE TABLE (LIKE ...)`, `ALTER TABLE` (including `NOT VALID`, `VALIDATE` and `RENAME CONSTRAINT`), `ALTER INDEX ... RENAME TO`, `CHECK`, foreign keys (also between schemas, and with `SET NULL (column)`), `UNIQUE NULLS NOT DISTINCT`, deferrable `UNIQUE` and `PRIMARY KEY` |
+| Tables | Schemas, views, sequences, `SERIAL`, identity and stored generated columns, `CREATE TABLE ... AS`, `SELECT ... INTO`, `CREATE TABLE (LIKE ...)`, `ALTER TABLE` (including `NOT VALID`, `VALIDATE`, `RENAME CONSTRAINT`, and row-level security `ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`), `CREATE`/`ALTER`/`DROP POLICY`, `ALTER INDEX ... RENAME TO`, `CHECK`, foreign keys (also between schemas, and with `SET NULL (column)`), `UNIQUE NULLS NOT DISTINCT`, deferrable `UNIQUE` and `PRIMARY KEY` |
 | Indexes | `btree`, `gin`, `rum`, `hnsw`, `bm25`, `brin` and in part `gist`. Unique, partial, on expressions and with `INCLUDE` |
 | Queries | Joins (including `NATURAL`), `LATERAL`, CTEs (also recursive), subqueries, window functions, `GROUPING SETS`/`ROLLUP`/`CUBE` and `GROUPING()`, ordered-set aggregates (`percentile_cont`, `percentile_disc`, `mode`), `DISTINCT ON`, `ON CONFLICT`, `MERGE`, `RETURNING`, `ILIKE`, `SIMILAR TO`, regular expressions, `EXPLAIN` |
 | Code | [Functions](#functions) and procedures in SQL and PL/pgSQL, `DO` blocks, and [triggers](#triggers) |
@@ -47,10 +47,8 @@ CREATE AGGREGATE total (INT) (sfunc = int4pl, stype = INT);
 CREATE RULE keep AS ON DELETE TO users DO INSTEAD NOTHING;
 CREATE EXTENSION hstore;
 
--- Roles and policies: every connection to a branch can do everything on it
+-- Roles: every connection to a branch logs in as postgres (use SET ROLE with row-level security)
 CREATE ROLE app;
-CREATE POLICY own ON users USING (true);
-ALTER TABLE users ENABLE ROW LEVEL SECURITY;
 
 -- Statements. Prepared statements and cursors of drivers work, as they use the protocol
 PREPARE one AS SELECT 1;

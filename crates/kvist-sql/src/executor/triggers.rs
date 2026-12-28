@@ -293,6 +293,9 @@ impl Session {
             check_validated: Vec::new(),
             indexes: Vec::new(),
             triggers: view.triggers,
+            row_security_enabled: false,
+            row_security_forced: false,
+            policies: Vec::new(),
             has_offsets: view.has_offsets,
             min_version: None,
         }

@@ -1278,7 +1278,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             Value::Text("public".into()),
             Value::Text("pg_catalog".into()),
         ])),
-        "current_user" | "session_user" => Ok(Value::Text("postgres".into())),
+        "current_user" | "current_role" | "session_user" => Ok(Value::Text("postgres".into())),
         "current_branch" | "kvist_branch" => Ok(Value::Text(env.active_branch.to_string())),
         "pg_get_userbyid" => Ok(Value::Text("postgres".into())),
         "pg_tablespace_location" => {

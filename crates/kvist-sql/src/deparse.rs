@@ -601,6 +601,8 @@ fn format_syntax(name: &str, args: &[Expr]) -> Option<String> {
             Some(name.to_ascii_uppercase() + &decimals.unwrap_or_default())
         }
         ("current_user", []) => Some("CURRENT_USER".into()),
+        ("current_role", []) => Some("CURRENT_ROLE".into()),
+        ("session_user", []) => Some("SESSION_USER".into()),
         ("position", [text, part]) => Some(format!("POSITION({} IN {})", sql(part), sql(text))),
         ("normalize", [text]) => Some(format!("NORMALIZE({})", sql(text))),
         ("normalize", [text, Expr::Literal(Value::Text(form))]) => {

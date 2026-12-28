@@ -921,6 +921,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "version"
         | "merge_action"
         | "current_database"
+        | "current_role"
         | "current_schema"
         | "current_user"
         | "session_user"

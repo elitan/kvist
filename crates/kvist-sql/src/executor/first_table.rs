@@ -290,6 +290,11 @@ impl Session {
             return Ok(None);
         }
         let table = self.resolve_table_cached(schema, name)?;
+        if let Some(t) = &table
+            && self.rls_enforced(t)?
+        {
+            return Ok(None);
+        }
         Ok(table.map(|t| (alias.as_deref().unwrap_or(name), t)))
     }
 

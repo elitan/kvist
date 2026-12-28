@@ -433,6 +433,7 @@ pub(crate) fn own_exprs(stmt: &mut Statement) -> Option<(Option<String>, String,
             schema,
             name,
             actions,
+            ..
         } => {
             let mut exprs = Vec::new();
             for action in actions {

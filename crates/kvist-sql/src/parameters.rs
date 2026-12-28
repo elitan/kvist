@@ -214,7 +214,15 @@ pub(crate) fn check_value(name: &str, value: &str) -> SqlResult<String> {
             "off" => return Err(unsupported(name, value)),
             on => on,
         },
-        "default_transaction_read_only" | "row_security" => boolean(name, value)?,
+        "default_transaction_read_only" => boolean(name, value)?,
+        "row_security" => choice(name, value, "on off force")?,
+        "role" => {
+            let trimmed = value.trim().trim_matches('\'').trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                return Ok("none".into());
+            }
+            return Ok(trimmed.to_string());
+        }
         "synchronous_commit" => choice(name, value, "local remote_write remote_apply on off")?,
         "default_transaction_isolation" => match value.to_ascii_lowercase().as_str() {
             "serializable" => "serializable",
