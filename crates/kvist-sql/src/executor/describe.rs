@@ -991,6 +991,7 @@ impl<'a> Describer<'a> {
                         .map(|c| {
                             let column = ColumnDef {
                                 type_display: c.type_display.clone(),
+                                is_domain: c.is_domain,
                                 numeric_precision: c.numeric_precision,
                                 numeric_scale: c.numeric_scale,
                                 char_max_length: c.char_max_length,
