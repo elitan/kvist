@@ -22,6 +22,7 @@ use crate::partial_index::lists_all;
 use crate::planner::{
     KeyValue, Planning, ScanPlan, extract_col_for_scan, is_const_or_param, null_tested_column,
 };
+use crate::read_ahead::ReadAhead;
 use crate::types::{DataType, Value, encode_sort_key};
 
 /// Finding a row by its key costs about as much as reading this many rows of a scan.
@@ -484,11 +485,13 @@ fn lookup_cost(
     };
     let mut cost = keys.len() as u64 * per_key;
     if !whole_row_key {
-        for (key, _) in keys {
+        let mut ahead = ReadAhead::default();
+        for (i, (key, _)) in keys.iter().enumerate() {
             if cost > max {
                 break;
             }
             planning.interrupt.tick()?;
+            ahead.before(planning.view, keys[i..].iter().map(|(key, _)| &key[..]));
             let end = next_prefix(key);
             let far = if count_all {
                 // This many are too expensive.

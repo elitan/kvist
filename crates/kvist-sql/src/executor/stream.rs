@@ -264,6 +264,7 @@ impl RowStream {
                 if let Some(raw) = self.snapshot.get_shortened(&key, &shorten)?
                     && !read(&raw)?
                 {
+                    walk.pause();
                     break (!walk.is_done()).then_some(Source::Index(walk));
                 }
             },

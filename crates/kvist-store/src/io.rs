@@ -32,6 +32,13 @@ pub trait StorageIo: Send + Sync {
     fn preallocate(&self, _len: u64) -> Result<()> {
         Ok(())
     }
+    /// Does [`Self::will_read`] do anything?
+    fn can_read_ahead(&self) -> bool {
+        false
+    }
+    /// Optional hint that this part is read soon, so that it can be on its way until then. If that
+    /// fails, reading it takes longer.
+    fn will_read(&self, _offset: u64, _len: u64) {}
 }
 
 /// Abstract wall clock so commit timestamps are deterministic under DST.
@@ -226,6 +233,18 @@ impl StorageIo for OsFileIo {
         // The next `sync` makes the size durable. Losing it in a crash does no harm.
         self.file.set_len(target_len)?;
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn can_read_ahead(&self) -> bool {
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn will_read(&self, offset: u64, len: u64) {
+        use std::os::unix::io::AsRawFd;
+        let (fd, offset, len) = (self.file.as_raw_fd(), offset as i64, len as i64);
+        unsafe { libc::posix_fadvise(fd, offset, len, libc::POSIX_FADV_WILLNEED) };
     }
 }
 

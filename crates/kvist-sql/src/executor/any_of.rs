@@ -437,15 +437,21 @@ pub(super) fn run(
         }
     }
     let decoder = RowDecoder::new(schema);
-    let mut rows = Vec::with_capacity(found.rows.len());
-    for (key, row) in found.rows {
+    let mut found: Vec<_> = found.rows.into_iter().collect();
+    let mut rows = Vec::with_capacity(found.len());
+    let mut ahead = ReadAhead::default();
+    for i in 0..found.len() {
         interrupt.tick()?;
-        let row = match row {
+        let row = match found[i].1.take() {
             Some(row) => Some(row),
-            None => view.kv_get(&key)?,
+            None => {
+                let missing = found[i..].iter().filter(|(_, row)| row.is_none());
+                ahead.before(view, missing.map(|(key, _)| &key[..]));
+                view.kv_get(&found[i].0)?
+            }
         };
         if let Some(row) = row {
-            rows.push((key, decoder.decode(&row)?));
+            rows.push((std::mem::take(&mut found[i].0), decoder.decode(&row)?));
         }
     }
     Ok(Ok(rows))

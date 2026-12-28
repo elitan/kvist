@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use kvist_store::page::MAX_KEY_LEN;
 use kvist_store::wal::KvOp;
-use kvist_store::{WriteBatch, next_prefix};
+use kvist_store::{PagesAhead, WriteBatch, next_prefix};
 use serde::{Deserialize, Serialize};
 
 pub use hnsw::*;
@@ -1077,6 +1077,10 @@ impl<V: KvView + ?Sized> KvView for BatchOverlayView<'_, V> {
 
     fn tracks_reads(&self) -> bool {
         self.base.tracks_reads()
+    }
+
+    fn kv_read_ahead(&self, keys: Vec<&[u8]>) -> PagesAhead {
+        self.base.kv_read_ahead(keys)
     }
 
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {

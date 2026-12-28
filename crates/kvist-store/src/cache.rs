@@ -11,6 +11,7 @@ use crate::error::Result;
 use crate::io::StorageIo;
 use crate::memory;
 use crate::page::{Hash128, PAGE_SIZE, Page, PageId, PageKind};
+use crate::read_ahead::count_page_read;
 
 const NUM_SHARDS: usize = 64;
 const TLS_SLOTS: usize = 64;
@@ -468,6 +469,10 @@ pub struct CacheBudget {
     limit: usize,
     clean: AtomicUsize,
     dirty: AtomicUsize,
+    /// Not in a cache yet, see [`crate::PagesAhead`].
+    pub(crate) ahead: AtomicUsize,
+    /// Statements that these pages are for.
+    pub(crate) ahead_for: AtomicUsize,
     caches: Mutex<Vec<Member>>,
 }
 
@@ -485,6 +490,8 @@ impl CacheBudget {
             limit: pages.max(MIN_PAGES),
             clean: AtomicUsize::new(0),
             dirty: AtomicUsize::new(0),
+            ahead: AtomicUsize::new(0),
+            ahead_for: AtomicUsize::new(0),
             caches: Mutex::default(),
         })
     }
@@ -597,7 +604,7 @@ pub struct PageCache {
     store_id: u64,
     gc_epoch: AtomicU64,
     shards: Arc<[PaddedShard]>,
-    budget: Arc<CacheBudget>,
+    pub(crate) budget: Arc<CacheBudget>,
     /// Pages that can be dropped.
     clean: Arc<AtomicUsize>,
     shard_hits: Vec<PaddedCounter>,
@@ -781,6 +788,7 @@ impl PageCache {
     }
 
     fn read(io: &dyn StorageIo, page_id: PageId) -> Result<Arc<Page>> {
+        count_page_read();
         let mut buf = [0u8; PAGE_SIZE];
         let offset = page_id * PAGE_SIZE as u64;
         let n = while_waiting(|| io.read_at(offset, &mut buf))?;

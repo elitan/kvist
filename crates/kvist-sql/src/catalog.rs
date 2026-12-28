@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use kvist_store::{ReadSnapshot, SequenceState, WriteBatch, next_prefix};
+use kvist_store::{PagesAhead, ReadSnapshot, SequenceState, WriteBatch, next_prefix};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -1444,6 +1444,12 @@ pub trait KvView {
         false
     }
 
+    /// The first of these keys is read next, and then the others. Their pages can be on their way
+    /// until then. This is never a tracked read, and only changes how long the others take.
+    fn kv_read_ahead(&self, _keys: Vec<&[u8]>) -> PagesAhead {
+        PagesAhead::default()
+    }
+
     /// Like `kv_get` for the key of a row, but columns that are not in `columns` may be left out.
     fn kv_get_columns(&self, key: &[u8], columns: &Columns<'_>) -> SqlResult<Option<Vec<u8>>> {
         let _ = columns;
@@ -1514,6 +1520,10 @@ impl KvView for ReadSnapshot {
 
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         Ok(self.rough_range_size(start, end)?)
+    }
+
+    fn kv_read_ahead(&self, keys: Vec<&[u8]>) -> PagesAhead {
+        self.read_ahead(keys)
     }
 
     fn kv_get_columns(&self, key: &[u8], columns: &Columns<'_>) -> SqlResult<Option<Vec<u8>>> {
@@ -1676,6 +1686,14 @@ impl<V: KvView + ?Sized> KvView for DbScopedView<'_, V> {
 
     fn tracks_reads(&self) -> bool {
         self.inner.tracks_reads()
+    }
+
+    fn kv_read_ahead(&self, keys: Vec<&[u8]>) -> PagesAhead {
+        if self.prefix.is_empty() {
+            return self.inner.kv_read_ahead(keys);
+        }
+        let keys: Vec<_> = keys.into_iter().map(|key| self.scope_key(key)).collect();
+        (self.inner).kv_read_ahead(keys.iter().map(Vec::as_slice).collect())
     }
 
     fn kv_get_columns(&self, key: &[u8], columns: &Columns<'_>) -> SqlResult<Option<Vec<u8>>> {
