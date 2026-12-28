@@ -3141,6 +3141,7 @@ impl Session {
         let subqueries = self.subqueries.take();
         let index_use = self.index_use.take();
         let names_exist = self.names_exist.take();
+        let settings_may_change = self.settings_may_change.replace(true);
         let needs_ctid = self.needs_ctid.get();
         let ctid_use = self.set_ctid_use(CtidUse::default());
         let result = f();
@@ -3149,6 +3150,7 @@ impl Session {
         self.subqueries.replace(subqueries);
         self.index_use.set(index_use);
         self.names_exist.set(names_exist);
+        self.settings_may_change.set(settings_may_change);
         self.set_ctid_use(ctid_use);
         self.needs_ctid.set(needs_ctid);
         result
@@ -3237,6 +3239,7 @@ impl Session {
         self.subqueries.get_mut().clear();
         self.index_use.take();
         self.names_exist.take();
+        let outer_settings_may_change = self.settings_may_change.replace(true);
         self.set_ctid_use(CtidUse::default());
         // Earlier statements of the function could have changed them.
         let _zone_guard = self.use_time_zone();
@@ -3246,6 +3249,7 @@ impl Session {
         );
         self.start_nested();
         let result = f(self);
+        self.settings_may_change.set(outer_settings_may_change);
         self.keep_pending_locks(result.is_ok());
         let mut result = self.end_functions(result);
         for (name, value, is_local) in self.pending_settings.take() {
@@ -3337,6 +3341,7 @@ impl Session {
             },
             limits: self.limits,
             startup_settings: self.startup_settings.clone(),
+            known_custom_settings: self.known_custom_settings.clone(),
             pending_settings: RefCell::default(),
             schema_cache: self.schema_cache.clone(),
             virtual_columns: RefCell::default(),
@@ -3381,6 +3386,7 @@ impl Session {
             functions_cache: self.functions_cache.clone(),
             function_budget: RefCell::new(Some(self.budget())),
             function_may_write: Cell::new(false),
+            settings_may_change: Cell::new(true),
             functions_in_utc: Cell::new(false),
             stack_start: self.stack_start.clone(),
             fork: RefCell::default(),
@@ -3435,6 +3441,9 @@ impl Session {
         let Some(mut fork) = self.fork.get_mut().take() else {
             return result;
         };
+        self.known_custom_settings
+            .get_mut()
+            .extend(fork.known_custom_settings.take());
         self.retry.set(self.retry.get() || fork.retry.get());
         if result.is_err()
             && self.retry.get()

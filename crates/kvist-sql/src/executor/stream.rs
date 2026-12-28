@@ -772,7 +772,10 @@ impl Session {
             || !sel.group_by.is_empty()
             || sel.having.is_some();
         // The types have to be known before the first row, see there. That also leaves out
-        // aggregates, window functions, `unnest` and all functions that may write.
+        // aggregates, window functions, `unnest`, all functions that may write, and session
+        // functions (`current_setting`, `current_schema`, `current_schemas`, `current_database`).
+        // A portal that uses those runs to completion on its first fetch, keeping the values from
+        // the start even if `SET` runs between fetches.
         let is_certain = |item: &SelectItem| match item {
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => true,
             SelectItem::Expr { expr, .. } => has_certain_type(expr),
