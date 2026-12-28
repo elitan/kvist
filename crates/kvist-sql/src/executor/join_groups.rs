@@ -256,12 +256,20 @@ fn is_call(expr: &Expr, of: &str) -> bool {
 }
 
 /// An expression that the threads of a scan can compute. `None` for all others.
-fn row_expr(e: &Expr, names: &[(Option<String>, String)], params: &[Value]) -> Option<Check> {
+pub(super) fn row_expr(
+    e: &Expr,
+    names: &[(Option<String>, String)],
+    params: &[Value],
+) -> Option<Check> {
     let compiled = compile_expr(e, names, params).filter(|_| only_needs_row(e));
     (compiled.is_some() || is_row_condition(e, names)).then(|| (compiled, e.clone()))
 }
 
-fn value_of((compiled, expr): &Check, row: &[Value], env: &RowEnv<'_>) -> SqlResult<Value> {
+pub(super) fn value_of(
+    (compiled, expr): &Check,
+    row: &[Value],
+    env: &RowEnv<'_>,
+) -> SqlResult<Value> {
     match compiled {
         Some(compiled) => compiled.eval_val(row),
         None => {
@@ -1854,16 +1862,15 @@ fn aggregate_of(
     Some(Aggregate { arg, what })
 }
 
-/// Build an [`Aggregate`] for a single-table streaming aggregate whose argument is already
-/// compiled (or `None` for `count(*)`).
+/// Build an [`Aggregate`] for a single-table streaming aggregate whose argument is a pure row
+/// expression (or `None` for `count(*)`).
 pub(super) fn streaming_aggregate_of(
     call: &Expr,
-    arg: Option<CompiledExpr>,
+    arg: Option<Check>,
     types: &[DataType],
     env: &RowEnv<'_>,
 ) -> Aggregate {
     let distinct = matches!(call, Expr::Function { distinct: true, .. });
-    let arg_check = arg.map(|c| (Some(c), Expr::Literal(Value::Null)));
     let is_int = |c: &usize| {
         use DataType::{Int2, Int4, Int8};
         matches!(types[*c], Int2 | Int4 | Int8)
@@ -1872,7 +1879,7 @@ pub(super) fn streaming_aggregate_of(
         What::Rows
     } else if !distinct
         && (is_call(call, "sum") || is_call(call, "avg"))
-        && matches!(&arg_check, Some((Some(CompiledExpr::Col(c)), _)) if is_int(c))
+        && matches!(&arg, Some((Some(CompiledExpr::Col(c)), _)) if is_int(c))
     {
         What::Ints {
             is_avg: is_call(call, "avg"),
@@ -1880,10 +1887,7 @@ pub(super) fn streaming_aggregate_of(
     } else {
         What::Any(make_agg_state(call, env))
     };
-    Aggregate {
-        arg: arg_check,
-        what,
-    }
+    Aggregate { arg, what }
 }
 
 #[cfg(test)]

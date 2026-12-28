@@ -562,3 +562,159 @@ fn rls_policy_group_by_distinct_and_having_see_only_visible_rows() {
         assert_matches_general(&mut s, sql);
     }
 }
+
+#[test]
+fn having_pure_functions_and_select_distinct_match_general_path() {
+    let mut s = seed_session();
+    let cases = [
+        // HAVING with GROUP BY (compiled and non-compiled predicates, filtering out all/some/none).
+        "SELECT g_small, count(*), sum(val) FROM items GROUP BY g_small HAVING count(*) > 200",
+        "SELECT g_many, count(*), sum(val) FROM items GROUP BY g_many HAVING sum(val) > 50 ORDER BY 3 DESC, 1 LIMIT 15",
+        "SELECT g_many, count(*) FROM items GROUP BY g_many HAVING count(*) > 999999",
+        "SELECT t_many, count(*) FROM items GROUP BY t_many HAVING lower(t_many) > 'k40'",
+        // HAVING referencing grouped column not in SELECT list.
+        "SELECT count(*) FROM items GROUP BY g_small HAVING g_small > 5",
+        // HAVING without GROUP BY (non-empty and empty table).
+        "SELECT count(*), sum(val) FROM items HAVING count(*) > 100",
+        "SELECT count(*), sum(val) FROM items HAVING count(*) < 0",
+        "SELECT count(*), sum(v) FROM empty_t HAVING count(*) = 0",
+        "SELECT count(*), sum(v) FROM empty_t HAVING count(*) > 0",
+        // Error in SELECT must NOT fire for groups filtered out by HAVING.
+        "SELECT g_small, 1 / (g_small - 1) FROM items GROUP BY g_small HAVING g_small > 2",
+        // Error in HAVING MUST fire even if an earlier group passes HAVING and fails in SELECT.
+        "SELECT g_small, 1 / (g_small - 1) FROM items GROUP BY g_small HAVING 1 / (g_small - 2) >= -100",
+        // Pure functions & `%` in GROUP BY, WHERE, and aggregate args.
+        "SELECT date_trunc('day', ts), count(*), sum(val) FROM items GROUP BY 1",
+        "SELECT date_trunc('hour', ts), count(*), sum(abs(val)) FROM items WHERE id % 3 = 0 GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 15",
+        "SELECT id % 13, lower(t_small), count(*), sum(val % 7) FROM items GROUP BY 1, 2",
+        "SELECT coalesce(g_small, -1), count(*) FROM items GROUP BY 1",
+        // SELECT DISTINCT: typed int/text/uuid, multi-col, expressions, edge-case values, empty.
+        "SELECT DISTINCT g_small FROM items",
+        "SELECT DISTINCT g_many FROM items",
+        "SELECT DISTINCT t_many FROM items",
+        "SELECT DISTINCT u FROM items",
+        "SELECT DISTINCT g_small, t_small FROM items",
+        "SELECT DISTINCT date_trunc('day', ts) FROM items",
+        "SELECT DISTINCT num FROM items",
+        "SELECT DISTINCT f FROM items",
+        "SELECT DISTINCT pad FROM items",
+        "SELECT DISTINCT m FROM items ORDER BY m",
+        "SELECT DISTINCT j FROM items",
+        "SELECT DISTINCT arr FROM items",
+        "SELECT DISTINCT p FROM items",
+        "SELECT DISTINCT 42 FROM items",
+        "SELECT DISTINCT 42 FROM empty_t",
+        "SELECT DISTINCT k FROM empty_t",
+        // SELECT DISTINCT with LIMIT + OFFSET, with and without ORDER BY (high and low cardinality).
+        "SELECT DISTINCT g_many FROM items LIMIT 20",
+        "SELECT DISTINCT g_many FROM items LIMIT 20 OFFSET 10",
+        "SELECT DISTINCT g_small FROM items LIMIT 20",
+        "SELECT DISTINCT t_many FROM items WHERE val > 0 LIMIT 15 OFFSET 5",
+        "SELECT DISTINCT g_many FROM items ORDER BY g_many DESC LIMIT 20 OFFSET 5",
+        "SELECT DISTINCT g_many FROM items LIMIT 0",
+        // SELECT DISTINCT ON stays on the general path and still matches.
+        "SELECT DISTINCT ON (g_small) g_small, id, val FROM items ORDER BY g_small, id LIMIT 10",
+        // SELECT DISTINCT combined with GROUP BY and HAVING.
+        "SELECT DISTINCT count(*) FROM items GROUP BY g_small HAVING count(*) > 100",
+        // Volatile function stays on general path cleanly.
+        "SELECT g_small, count(*) FROM items WHERE random() >= 0.0 GROUP BY g_small",
+    ];
+    for sql in cases {
+        assert_matches_general(&mut s, sql);
+    }
+
+    // User-defined function stays on the general path and returns identical results.
+    s.execute_sql(
+        "CREATE FUNCTION double_it(x INT) RETURNS INT LANGUAGE SQL AS $$ SELECT x * 2 $$;",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT double_it(g_small), count(*) FROM items GROUP BY 1",
+        "SELECT DISTINCT double_it(g_small) FROM items",
+        "SELECT g_small, sum(double_it(val)) FROM items GROUP BY g_small HAVING count(*) > 100",
+    ] {
+        assert_matches_general(&mut s, sql);
+    }
+}
+
+#[test]
+fn randomized_having_functions_and_distinct_match_general_path() {
+    let mut s = seed_session();
+    let mut rng = Rng(0x243f_6a88_85a3_08d3);
+
+    let keys = [
+        "g_small",
+        "g_many",
+        "t_small",
+        "t_many",
+        "u",
+        "ts",
+        "f",
+        "num",
+        "pad",
+        "date_trunc('day', ts)",
+        "date_trunc('hour', ts)",
+        "id % 17",
+        "lower(t_small)",
+        "coalesce(g_small, -1)",
+    ];
+    let aggs = [
+        "count(*)",
+        "count(val)",
+        "sum(val)",
+        "avg(val)",
+        "sum(abs(val))",
+        "min(t_small)",
+        "max(m)",
+        "count(DISTINCT t_small)",
+    ];
+    let wheres = [
+        "",
+        "WHERE id % 2 = 0",
+        "WHERE lower(t_small) >= 's2' OR t_small IS NULL",
+        "WHERE val > -10 AND g_many < 90",
+        "WHERE id < 0",
+    ];
+    let havings = [
+        "",
+        "HAVING count(*) > 5",
+        "HAVING count(*) >= 20",
+        "HAVING sum(val) > 0",
+        "HAVING count(*) > 99999",
+    ];
+
+    for i in 0..200 {
+        let where_sql = rng.pick(&wheres);
+        let sql = if i % 2 == 0 {
+            let k1 = rng.pick(&keys);
+            let k2 = rng.pick(&keys);
+            let a = rng.pick(&aggs);
+            let h = rng.pick(&havings);
+            let ord = match rng.next_usize(3) {
+                0 => "",
+                1 => " ORDER BY 1 LIMIT 15",
+                _ => " ORDER BY 2 DESC, 1 LIMIT 10 OFFSET 2",
+            };
+            if rng.next_usize(3) == 0 && k1 != k2 {
+                format!("SELECT {k1}, {k2}, {a} FROM items {where_sql} GROUP BY 1, 2 {h}{ord}")
+            } else {
+                format!("SELECT {k1}, {a} FROM items {where_sql} GROUP BY 1 {h}{ord}")
+            }
+        } else {
+            let k1 = rng.pick(&keys);
+            let k2 = rng.pick(&keys);
+            let ord = match rng.next_usize(4) {
+                0 => "",
+                1 => " LIMIT 20",
+                2 => " LIMIT 15 OFFSET 5",
+                _ => " ORDER BY 1 LIMIT 15 OFFSET 3",
+            };
+            if rng.next_usize(3) == 0 && k1 != k2 {
+                format!("SELECT DISTINCT {k1}, {k2} FROM items {where_sql}{ord}")
+            } else {
+                format!("SELECT DISTINCT {k1} FROM items {where_sql}{ord}")
+            }
+        };
+        assert_matches_general(&mut s, &sql);
+    }
+}
