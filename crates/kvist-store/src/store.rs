@@ -2458,7 +2458,8 @@ impl ReadSnapshot {
         done.into_iter().map(|(_, res)| res).collect()
     }
 
-    /// Read the beginning of a long range with up to `threads` threads, as many as there are free cores.
+    /// Read the beginning of a long range with up to `threads` threads, if there are free cores, and at
+    /// most half of all.
     /// `None`, and nothing read, if there is only this one.
     ///
     /// Each thread calls `scan` with the next piece of about `leaves` leaves and its number, until one
@@ -2478,6 +2479,9 @@ impl ReadSnapshot {
             pieces: usize,
         }
         let own_core = BusyCore::own();
+        // The others are for short statements, which are not counted.
+        let half = crate::memory::cores().unwrap_or(4) / 2;
+        let threads = threads.min(half.max(2));
         let helpers: Vec<BusyCore> = (1..threads).map_while(|_| BusyCore::if_free()).collect();
         if helpers.is_empty() {
             return None;

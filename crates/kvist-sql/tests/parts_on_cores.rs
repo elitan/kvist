@@ -297,9 +297,12 @@ fn some_queries_stay_on_one_core() {
     }
 }
 
-/// A client that takes few rows at a time does not make threads read ahead of it.
+/// A client that takes few rows at a time does not make threads read ahead of it. If there are several,
+/// they leave half of the cores for short statements.
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn few_rows_at_a_time_are_read_by_one_core() {
+    let half = thread::available_parallelism().unwrap().get() / 2;
     let _alone = alone(8192);
     let mut s = sess(&store());
     table(&mut s);
@@ -315,5 +318,6 @@ fn few_rows_at_a_time_are_read_by_one_core() {
             }
         });
         assert_eq!(cores > 1, wants_threads, "{rows} rows: {cores} cores");
+        assert!(cores <= half.max(2), "{cores} cores");
     }
 }
