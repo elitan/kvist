@@ -12,38 +12,38 @@
 class Kvist < Formula
   desc "Postgres-compatible database that branches instantly"
   homepage "https://github.com/elitan/kvist"
-  version "0.3.2"
+  version "0.3.3"
   license "MIT"
 
   on_macos do
     depends_on arch: :arm64
 
-    url "https://github.com/elitan/kvist/releases/download/v0.3.2/kvistdb-macos-aarch64.tar.gz"
+    url "https://github.com/elitan/kvist/releases/download/v0.3.3/kvistdb-macos-aarch64.tar.gz"
     sha256 "REPLACE_WITH_SHA256_FOR_KVISTDB_MACOS_AARCH64"
 
     resource "kvist" do
-      url "https://github.com/elitan/kvist/releases/download/v0.3.2/kvist-macos-aarch64.tar.gz"
+      url "https://github.com/elitan/kvist/releases/download/v0.3.3/kvist-macos-aarch64.tar.gz"
       sha256 "REPLACE_WITH_SHA256_FOR_KVIST_MACOS_AARCH64"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/elitan/kvist/releases/download/v0.3.2/kvistdb-linux-aarch64.tar.gz"
+      url "https://github.com/elitan/kvist/releases/download/v0.3.3/kvistdb-linux-aarch64.tar.gz"
       sha256 "REPLACE_WITH_SHA256_FOR_KVISTDB_LINUX_AARCH64"
 
       resource "kvist" do
-        url "https://github.com/elitan/kvist/releases/download/v0.3.2/kvist-linux-aarch64.tar.gz"
+        url "https://github.com/elitan/kvist/releases/download/v0.3.3/kvist-linux-aarch64.tar.gz"
         sha256 "REPLACE_WITH_SHA256_FOR_KVIST_LINUX_AARCH64"
       end
     end
 
     on_intel do
-      url "https://github.com/elitan/kvist/releases/download/v0.3.2/kvistdb-linux-x86_64.tar.gz"
+      url "https://github.com/elitan/kvist/releases/download/v0.3.3/kvistdb-linux-x86_64.tar.gz"
       sha256 "REPLACE_WITH_SHA256_FOR_KVISTDB_LINUX_X86_64"
 
       resource "kvist" do
-        url "https://github.com/elitan/kvist/releases/download/v0.3.2/kvist-linux-x86_64.tar.gz"
+        url "https://github.com/elitan/kvist/releases/download/v0.3.3/kvist-linux-x86_64.tar.gz"
         sha256 "REPLACE_WITH_SHA256_FOR_KVIST_LINUX_X86_64"
       end
     end
