@@ -732,9 +732,24 @@ pub struct ColumnDef {
     /// Whether this is an identity column. Its default is then the next value of its sequence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<Identity>,
+    /// Encoded value (`encode_value` bytes as lowercase hex) for rows stored before this column
+    /// was added. Untouched by later `SET DEFAULT` / `DROP DEFAULT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+    /// Pre-decoded value of [`Self::missing`], filled once on catalog load.
+    #[serde(skip)]
+    pub missing_value: Option<Value>,
     /// Options of the sequence to create for a new `SERIAL` or identity column.
     #[serde(skip)]
     pub sequence_options: Option<Box<SequenceOptions>>,
+}
+
+impl ColumnDef {
+    /// Record the value that older short rows take for this column.
+    pub fn set_missing(&mut self, value: Value) {
+        self.missing = Some(crate::types::encode_missing_value(&value));
+        self.missing_value = Some(value);
+    }
 }
 
 /// `GENERATED ... AS IDENTITY`

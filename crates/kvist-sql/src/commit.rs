@@ -14,7 +14,7 @@ use kvist_store::{
 
 use crate::catalog::{
     DbScopedView, KvView, PREFIX_CAT_COMPOSITE, PREFIX_CAT_FUNCTION, PREFIX_CAT_SEQ,
-    PREFIX_CAT_TABLE, PREFIX_CAT_VIEW, PREFIX_ROW, PREFIX_VEC, TableSchema, decode_u64,
+    PREFIX_CAT_TABLE, PREFIX_CAT_VIEW, PREFIX_ROW, PREFIX_VEC, RowDecoder, TableSchema, decode_u64,
     encode_row_key, encode_u64, is_counter_key, list_functions, list_views, row_key_table_id,
     strip_db_namespace, to_json, type_name_in,
 };
@@ -23,7 +23,7 @@ use crate::error::SqlResult;
 use crate::interrupt::{Interrupt, Locker};
 use crate::multimodal::update_fts_stats;
 use crate::old_keys::OddKeys;
-use crate::types::{Value, decode_row};
+use crate::types::Value;
 
 /// Row locks only avoid needless retries and aborts; correctness comes from `still_valid`.
 /// Writes of more rows than this take no locks, but still wait for the locks of others.
@@ -211,6 +211,7 @@ impl Effects {
 /// Rows of table `table_id` whose `columns` hold one of `keys` (see [`ChildRef::matches`]).
 pub(crate) struct ChildRef {
     pub table_id: u32,
+    pub decoder: RowDecoder,
     pub columns: Vec<usize>,
     pub keys: HashSet<Vec<u8>>,
 }
@@ -493,8 +494,8 @@ impl WriteSet {
                 .iter()
                 .filter(|c| c.table_id == tid)
                 .peekable();
-            if refs.peek().is_some() {
-                let row = decode_row(new)?;
+            if let Some(first) = refs.peek() {
+                let row = first.decoder.decode(new)?;
                 if refs.any(|c| c.matches(&row)) {
                     return Ok(false);
                 }

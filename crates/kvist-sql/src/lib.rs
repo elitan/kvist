@@ -62,7 +62,7 @@ mod typing;
 pub mod vectorized;
 
 pub use builtins::is_builtin;
-pub use catalog::{ColumnInfo, TableSchema, list_tables, load_table};
+pub use catalog::{ColumnInfo, RowDecoder, TableSchema, list_tables, load_table};
 pub use diff::{
     BranchDiff, Change, DiffBaseMode, DiffOptions, MAX_SAMPLES, QualifiedName, RowSample,
     SchemaChange, SchemaDiff, SchemaDiffSql, TableDiff, branch_diff, branch_diff_sql,

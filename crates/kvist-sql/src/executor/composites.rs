@@ -262,7 +262,7 @@ impl Session {
             }
             let mut wb = WriteBatch::new(&self.branch).with_message("ALTER TYPE");
             if let Some((of, position)) = change.dropped {
-                self.drop_field_in_rows(&mut wb, &table, &changed, (of, position))?;
+                self.drop_field_in_rows(&mut wb, &table, &mut changed, (of, position))?;
             }
             save_table_to_batch(&mut wb, &changed)?;
             self.commit_or_stage(wb, Effects::redefining(&changed))?;
@@ -274,7 +274,7 @@ impl Session {
         &self,
         wb: &mut WriteBatch,
         table: &TableSchema,
-        changed: &TableSchema,
+        changed: &mut TableSchema,
         (of, position): (&CompositeSchema, usize),
     ) -> SqlResult<()> {
         let has_it = |ty: &DataType| ty.composite().is_some_and(|t| t.is(of) || t.contains(of));
@@ -291,6 +291,7 @@ impl Session {
                 restore_type(&mut row[c], &changed.columns[c].data_type);
             }
         }
+        changed.clear_missing_defaults();
         match self.rewrite_rows(wb, changed, rows, false) {
             // PostgreSQL keeps them, and only stops new ones.
             Err(e) if e.sqlstate() == "23505" => Err(SqlError::feature_not_supported(format!(

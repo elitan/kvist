@@ -1907,7 +1907,48 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
     out
 }
 
-pub fn decode_row(src: &[u8]) -> SqlResult<Vec<Value>> {
+/// Encode a single value as lowercase hex of `encode_value` bytes for `ColumnDef.missing`.
+pub(crate) fn encode_missing_value(v: &Value) -> String {
+    let mut raw = Vec::new();
+    encode_value(v, &mut raw);
+    let mut hex = String::with_capacity(raw.len() * 2);
+    for b in raw {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Decode `ColumnDef.missing` hex back into a runtime `Value`.
+pub(crate) fn decode_missing_value(hex: &str) -> SqlResult<Value> {
+    let (pairs, rem) = hex.as_bytes().as_chunks::<2>();
+    if !rem.is_empty() {
+        return Err(SqlError::internal("corrupt missing column value"));
+    }
+    let mut raw = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let s = std::str::from_utf8(pair)
+            .map_err(|_| SqlError::internal("corrupt missing column value"))?;
+        let b = u8::from_str_radix(s, 16)
+            .map_err(|_| SqlError::internal("corrupt missing column value"))?;
+        raw.push(b);
+    }
+    let mut pos = 0;
+    let val = decode_value(&raw, &mut pos)?;
+    if pos != raw.len() {
+        return Err(SqlError::internal("corrupt missing column value"));
+    }
+    Ok(val)
+}
+
+/// Decode a stored row when no `TableSchema` is available (e.g. a dropped table in CDC).
+/// All schema-aware readers must use [`crate::catalog::RowDecoder`] so missing trailing
+/// columns get their catalog default.
+pub fn decode_row_without_schema(src: &[u8]) -> SqlResult<Vec<Value>> {
+    decode_row(src)
+}
+
+pub(crate) fn decode_row(src: &[u8]) -> SqlResult<Vec<Value>> {
     let (src, shortened) = split_shortened(src);
     if src.len() < 2 {
         return Err(SqlError::internal("corrupt row payload"));
@@ -1930,7 +1971,7 @@ pub fn decode_row(src: &[u8]) -> SqlResult<Vec<Value>> {
 /// stopping immediately after `max_col` (skipping trailing columns completely!).
 /// Returns whether any of the values is a float.
 #[inline]
-pub fn decode_row_into_mask(
+pub(crate) fn decode_row_into_mask(
     src: &[u8],
     mask: &[bool],
     max_col: usize,
@@ -1981,7 +2022,7 @@ pub(crate) fn row_has_floats(src: &[u8]) -> SqlResult<bool> {
 
 /// Decode a single column `target_idx` from a raw binary row slice without decoding any other column!
 #[inline]
-pub fn decode_row_single(src: &[u8], target_idx: usize) -> SqlResult<Value> {
+pub(crate) fn decode_row_single(src: &[u8], target_idx: usize) -> SqlResult<Value> {
     if src.len() < 2 {
         return Err(SqlError::internal("corrupt row payload"));
     }

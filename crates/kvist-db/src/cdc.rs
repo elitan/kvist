@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use kvist_sql::catalog::{
     DbScopedView, PREFIX_DB_NS, TableSchema, list_tables, row_key_table_id, strip_db_namespace,
 };
-use kvist_sql::types::{Value, decode_row};
+use kvist_sql::types::{Value, decode_row_without_schema};
 use kvist_store::{CommitId, DiffEntry, KvistStore, ReadSnapshot, StoreError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -199,7 +199,7 @@ fn decode_row_json(
 ) -> kvist_sql::SqlResult<serde_json::Value> {
     let vals = match schema {
         Some(s) => s.decode_row(raw)?,
-        None => decode_row(raw)?,
+        None => decode_row_without_schema(raw)?,
     };
     if let Some(s) = schema {
         let mut map = serde_json::Map::new();

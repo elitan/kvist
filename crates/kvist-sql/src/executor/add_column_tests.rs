@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use kvist_store::{KvistStore, SimIo, StorageIo, StoreConfig, SystemClock};
 
-use super::ddl::REWRITE_ON_ADD;
+use super::ddl::{CATALOG_DEFAULT_ON_ADD, REWRITE_ON_ADD, SCAN_ALL_ON_DDL};
 use super::savepoint_tests::{Rng, run, store};
 use super::*;
 use crate::diff::{DiffOptions, branch_diff};
@@ -24,6 +24,36 @@ impl ForceRewriteGuard {
 impl Drop for ForceRewriteGuard {
     fn drop(&mut self) {
         REWRITE_ON_ADD.set(self.0);
+    }
+}
+
+struct CatalogDefaultGuard(bool);
+
+impl CatalogDefaultGuard {
+    fn set(enabled: bool) -> Self {
+        let prev = CATALOG_DEFAULT_ON_ADD.replace(enabled);
+        Self(prev)
+    }
+}
+
+impl Drop for CatalogDefaultGuard {
+    fn drop(&mut self) {
+        CATALOG_DEFAULT_ON_ADD.set(self.0);
+    }
+}
+
+struct ScanAllGuard(bool);
+
+impl ScanAllGuard {
+    fn set(scan_all: bool) -> Self {
+        let prev = SCAN_ALL_ON_DDL.replace(scan_all);
+        Self(prev)
+    }
+}
+
+impl Drop for ScanAllGuard {
+    fn drop(&mut self) {
+        SCAN_ALL_ON_DDL.set(self.0);
     }
 }
 
@@ -1000,4 +1030,968 @@ fn concurrent_transactions_with_add_column() {
         rows_text(&mut s, "SELECT count(*), count(concurrent_col) FROM t"),
         "103|0"
     );
+}
+
+/// Compare catalog-default `ADD COLUMN` (`CATALOG_DEFAULT_ON_ADD = true`) against forced rewrite
+/// under random DDL (constant/STABLE defaults, SET/DROP DEFAULT, ALTER TYPE on both the missing
+/// column and another column, DROP COLUMN, TRUNCATE), DML, savepoints, queries, and branch diffs.
+#[test]
+fn catalog_default_matches_rewrite_under_random_workload() {
+    let mut fast_total_keys = 0usize;
+    let mut rewrite_total_keys = 0usize;
+
+    for seed in 0..8u64 {
+        let mut rng = Rng(seed + 707, 1);
+        let setup = "
+            CREATE TABLE p (id INT PRIMARY KEY, label TEXT);
+            INSERT INTO p VALUES (1, 'one'), (2, 'two'), (3, 'three');
+            CREATE TABLE t (id INT PRIMARY KEY, a INT, note VARCHAR(40));
+            INSERT INTO t SELECT g, g * 10, 'n' || g FROM generate_series(1, 20) g;";
+
+        let make_side = |catalog_def: bool, rewrite: bool| {
+            let _g1 = CatalogDefaultGuard::set(catalog_def);
+            let _g2 = ForceRewriteGuard::set(rewrite);
+            let st = store();
+            let written = Arc::new(AtomicUsize::new(0));
+            let sum = Arc::clone(&written);
+            st.on_commit_event(move |ev| {
+                sum.fetch_add(ev.written_keys.len(), Ordering::Relaxed);
+            });
+            let mut s = Session::new(st.clone(), "main");
+            run(&mut s, setup);
+            st.create_branch("before", "main").unwrap();
+            written.store(0, Ordering::Relaxed);
+            (st, s, written)
+        };
+
+        let (fast_st, mut fast_s, fast_w) = make_side(true, false);
+        let (rew_st, mut rew_s, rew_w) = make_side(false, true);
+
+        let mut next_col = 0usize;
+        let mut next_con = 0usize;
+        let mut next_id = 21i64;
+        let mut in_tx = false;
+        let mut has_sp = false;
+        let mut has_pk = true;
+        let mut added_cols: Vec<(String, &'static str)> = Vec::new();
+        let mut tx_snapshot_cols = added_cols.clone();
+        let mut sp_snapshot_cols = added_cols.clone();
+        let mut tx_snapshot_pk = has_pk;
+        let mut sp_snapshot_pk = has_pk;
+        let mut note_is_text = false;
+        let mut tx_snapshot_note = note_is_text;
+        let mut sp_snapshot_note = note_is_text;
+        let mut changed_default = false;
+        let mut tx_snapshot_cd = changed_default;
+        let mut sp_snapshot_cd = changed_default;
+
+        let mut exec_both = |sql: &str| -> Result<String, String> {
+            let r_fast = {
+                let _g1 = CatalogDefaultGuard::set(true);
+                let _g2 = ForceRewriteGuard::set(false);
+                format_results(fast_s.execute_sql(sql))
+            };
+            let r_rew = {
+                let _g1 = CatalogDefaultGuard::set(false);
+                let _g2 = ForceRewriteGuard::set(true);
+                format_results(rew_s.execute_sql(sql))
+            };
+            assert_eq!(r_fast, r_rew, "seed={seed} sql={sql}");
+            r_fast
+        };
+
+        for _step in 0..90 {
+            let roll = rng.below(100);
+            let sql = if roll < 20 {
+                let cname = format!("d{next_col}");
+                next_col += 1;
+                let (ty, clause) = match rng.below(12) {
+                    0 => ("BOOL", " NOT NULL DEFAULT true"),
+                    1 => ("INT", " NOT NULL DEFAULT 7"),
+                    2 => ("TEXT", " NOT NULL DEFAULT 'def'"),
+                    3 => ("NUMERIC(10, 2)", " NOT NULL DEFAULT 12.30"),
+                    4 => ("JSONB", " NOT NULL DEFAULT '{\"k\":1}'::jsonb"),
+                    5 => ("BYTEA", " DEFAULT '\\xdeadbeef'::bytea"),
+                    6 => ("INT[]", " DEFAULT ARRAY[1, 2]"),
+                    7 => ("INT", " NOT NULL DEFAULT 1 REFERENCES p (id)"),
+                    8 => ("INT", " NOT NULL DEFAULT 5 CHECK (true)"),
+                    9 => ("INT", " NOT NULL DEFAULT 5 CHECK (false)"),
+                    10 => ("INT", " DEFAULT 1 UNIQUE"),
+                    _ => ("TEXT", " DEFAULT repeat('z', 1200)"),
+                };
+                let stmt = format!("ALTER TABLE t ADD COLUMN {cname} {ty}{clause}");
+                if exec_both(&stmt).is_ok() {
+                    added_cols.push((cname, ty));
+                }
+                continue;
+            } else if roll < 25 && !added_cols.is_empty() {
+                // SET DEFAULT / DROP DEFAULT (must not alter existing short rows' missing value)
+                let idx = rng.below(added_cols.len() as u64) as usize;
+                let (cname, ty) = &added_cols[idx];
+                let stmt = match (*ty, rng.below(2)) {
+                    ("INT", 0) => format!("ALTER TABLE t ALTER COLUMN {cname} SET DEFAULT 2"),
+                    ("BOOL", 0) => format!("ALTER TABLE t ALTER COLUMN {cname} SET DEFAULT false"),
+                    ("TEXT", 0) => {
+                        format!("ALTER TABLE t ALTER COLUMN {cname} SET DEFAULT 'changed'")
+                    }
+                    _ => format!("ALTER TABLE t ALTER COLUMN {cname} DROP DEFAULT"),
+                };
+                if exec_both(&stmt).is_ok() {
+                    changed_default = true;
+                }
+                continue;
+            } else if roll < 31 && !added_cols.is_empty() {
+                // SET NOT NULL / DROP NOT NULL, CHECK, and ADD UNIQUE on missing columns
+                let idx = rng.below(added_cols.len() as u64) as usize;
+                let (cname, ty) = &added_cols[idx];
+                let con = next_con;
+                next_con += 1;
+                match rng.below(5) {
+                    0 => format!("ALTER TABLE t ALTER COLUMN {cname} SET NOT NULL"),
+                    1 => format!("ALTER TABLE t ALTER COLUMN {cname} DROP NOT NULL"),
+                    2 if *ty == "INT" || *ty == "BIGINT" || *ty == "SMALLINT" => {
+                        format!("ALTER TABLE t ADD CONSTRAINT chk_{con} CHECK ({cname} > 0)")
+                    }
+                    3 => format!(
+                        "ALTER TABLE t ADD CONSTRAINT chk_{con} CHECK ({cname} IS NOT NULL)"
+                    ),
+                    _ if *ty == "INT" || *ty == "BIGINT" || *ty == "TEXT" => {
+                        if rng.below(2) == 0 {
+                            format!("ALTER TABLE t ADD CONSTRAINT uq_{con} UNIQUE (id, {cname})")
+                        } else {
+                            format!("ALTER TABLE t ADD CONSTRAINT uq_{con} UNIQUE ({cname})")
+                        }
+                    }
+                    _ => continue,
+                }
+            } else if roll < 35 && !in_tx {
+                // DROP PRIMARY KEY and ADD PRIMARY KEY (normal and DEFERRABLE)
+                if has_pk {
+                    if exec_both("ALTER TABLE t DROP CONSTRAINT t_pkey").is_ok() {
+                        has_pk = false;
+                    }
+                } else {
+                    let stmt = if rng.below(2) == 0 {
+                        "ALTER TABLE t ADD PRIMARY KEY (id)"
+                    } else {
+                        "ALTER TABLE t ADD PRIMARY KEY (id) DEFERRABLE INITIALLY DEFERRED"
+                    };
+                    if exec_both(stmt).is_ok() {
+                        has_pk = true;
+                    }
+                }
+                continue;
+            } else if roll < 42 && !added_cols.is_empty() {
+                // ALTER TYPE with and without rewrite (identity widening, stream validate, rewrite)
+                if !note_is_text && rng.below(3) == 0 {
+                    if exec_both("ALTER TABLE t ALTER COLUMN note TYPE TEXT").is_ok() {
+                        note_is_text = true;
+                    }
+                    continue;
+                }
+                let idx = rng.below(added_cols.len() as u64) as usize;
+                let (cname, ty) = added_cols[idx].clone();
+                let target = match ty {
+                    "INT" => match rng.below(3) {
+                        0 => Some(("BIGINT", "BIGINT")),
+                        1 => Some(("SMALLINT", "SMALLINT")),
+                        _ => Some(("TEXT", "TEXT")),
+                    },
+                    "NUMERIC(10, 2)" => Some(("NUMERIC(10, 4)", "NUMERIC(10, 4)")),
+                    _ => None,
+                };
+                if let Some((new_ty, sql_ty)) = target {
+                    let stmt = format!("ALTER TABLE t ALTER COLUMN {cname} TYPE {sql_ty}");
+                    if exec_both(&stmt).is_ok() {
+                        added_cols[idx] = (cname, new_ty);
+                    }
+                }
+                continue;
+            } else if roll < 47 && !added_cols.is_empty() {
+                let idx = rng.below(added_cols.len() as u64) as usize;
+                let (cname, old_ty) = added_cols[idx].clone();
+                if rng.below(2) == 0 {
+                    let (new_ty, def) = if old_ty == "TEXT" {
+                        ("INT", "42")
+                    } else {
+                        ("TEXT", "'readded'")
+                    };
+                    let stmt = format!(
+                        "ALTER TABLE t DROP COLUMN {cname}, ADD COLUMN {cname} {new_ty} DEFAULT {def}"
+                    );
+                    if exec_both(&stmt).is_ok() {
+                        added_cols[idx] = (cname, new_ty);
+                    }
+                } else {
+                    let stmt = format!("ALTER TABLE t DROP COLUMN {cname}");
+                    if exec_both(&stmt).is_ok() {
+                        added_cols.remove(idx);
+                    }
+                }
+                continue;
+            } else if roll < 57 {
+                let id = next_id;
+                next_id += 1;
+                format!(
+                    "INSERT INTO t (id, a, note) VALUES ({id}, {}, 'ins{id}')",
+                    id * 3
+                )
+            } else if roll < 68 {
+                let id = (rng.below(next_id as u64) + 1) as i64;
+                if added_cols.is_empty() || rng.below(2) == 0 {
+                    format!("UPDATE t SET a = a + 1 WHERE id = {id}")
+                } else {
+                    let (cname, ty) = &added_cols[rng.below(added_cols.len() as u64) as usize];
+                    let val = match *ty {
+                        "BOOL" => "false".to_string(),
+                        "INT" | "BIGINT" | "SMALLINT" => ((rng.below(3) + 1) as i64).to_string(),
+                        "NUMERIC(10, 2)" => "99.50".to_string(),
+                        "NUMERIC(10, 4)" => "99.5000".to_string(),
+                        "JSONB" => "'{\"u\":2}'::jsonb".to_string(),
+                        "BYTEA" => "'\\x0102'::bytea".to_string(),
+                        "INT[]" => "ARRAY[9]".to_string(),
+                        _ => format!("'u{id}'"),
+                    };
+                    format!("UPDATE t SET {cname} = {val} WHERE id = {id}")
+                }
+            } else if roll < 73 {
+                let id = (rng.below(next_id as u64) + 1) as i64;
+                format!("DELETE FROM t WHERE id = {id}")
+            } else if roll < 82 {
+                if !in_tx {
+                    if exec_both("BEGIN").is_ok() {
+                        in_tx = true;
+                        has_sp = false;
+                        tx_snapshot_cols = added_cols.clone();
+                        tx_snapshot_pk = has_pk;
+                        tx_snapshot_note = note_is_text;
+                        tx_snapshot_cd = changed_default;
+                    }
+                } else if !has_sp && rng.below(2) == 0 {
+                    if exec_both("SAVEPOINT sp1").is_ok() {
+                        has_sp = true;
+                        sp_snapshot_cols = added_cols.clone();
+                        sp_snapshot_pk = has_pk;
+                        sp_snapshot_note = note_is_text;
+                        sp_snapshot_cd = changed_default;
+                    }
+                } else if has_sp && rng.below(2) == 0 {
+                    if exec_both("ROLLBACK TO sp1").is_ok() {
+                        added_cols = sp_snapshot_cols.clone();
+                        has_pk = sp_snapshot_pk;
+                        note_is_text = sp_snapshot_note;
+                        changed_default = sp_snapshot_cd;
+                    }
+                } else if rng.below(2) == 0 {
+                    let _ = exec_both("COMMIT");
+                    in_tx = false;
+                    has_sp = false;
+                } else {
+                    let _ = exec_both("ROLLBACK");
+                    in_tx = false;
+                    has_sp = false;
+                    added_cols = tx_snapshot_cols.clone();
+                    has_pk = tx_snapshot_pk;
+                    note_is_text = tx_snapshot_note;
+                    changed_default = tx_snapshot_cd;
+                }
+                continue;
+            } else if roll < 87 && !added_cols.is_empty() && !in_tx {
+                let (cname, ty) = &added_cols[rng.below(added_cols.len() as u64) as usize];
+                if *ty == "INT" || *ty == "TEXT" || *ty == "BOOL" {
+                    format!("CREATE INDEX IF NOT EXISTS idx_{cname} ON t ({cname})")
+                } else {
+                    continue;
+                }
+            } else {
+                match rng.below(6) {
+                    0 => "SELECT * FROM t ORDER BY id".to_string(),
+                    1 if !added_cols.is_empty() => {
+                        let (cname, _) = &added_cols[rng.below(added_cols.len() as u64) as usize];
+                        format!("SELECT count(*), count({cname}) FROM t")
+                    }
+                    2 if !added_cols.is_empty() => {
+                        let (cname, _) = &added_cols[rng.below(added_cols.len() as u64) as usize];
+                        format!("SELECT id, {cname} FROM t ORDER BY {cname}, id LIMIT 5")
+                    }
+                    3 => "SELECT a % 3, count(*) FROM t GROUP BY a % 3 ORDER BY 1".to_string(),
+                    4 => "SELECT t.id, p.label FROM t LEFT JOIN p ON p.id = t.a / 10 ORDER BY t.id LIMIT 10".to_string(),
+                    _ => "SELECT id, a, note FROM t WHERE id IN (1, 5, 10, 20) ORDER BY id".to_string(),
+                }
+            };
+            let _ = exec_both(&sql);
+        }
+
+        if in_tx {
+            let _ = exec_both("COMMIT");
+        }
+        let _ = exec_both("SELECT * FROM t ORDER BY id");
+
+        let opts = DiffOptions::default();
+        let fast_fwd = branch_diff(&fast_st, "before", "main", opts).unwrap();
+        let rew_fwd = branch_diff(&rew_st, "before", "main", opts).unwrap();
+        assert_eq!(
+            fast_fwd.schema, rew_fwd.schema,
+            "seed={seed} forward schema diff mismatch"
+        );
+        let fast_rev = branch_diff(&fast_st, "main", "before", opts).unwrap();
+        let rew_rev = branch_diff(&rew_st, "main", "before", opts).unwrap();
+        assert_eq!(
+            fast_rev.schema, rew_rev.schema,
+            "seed={seed} reverse schema diff mismatch"
+        );
+        // After `SET/DROP DEFAULT`, `REWRITE_ON_ADD` loses the original default so `diff.rs`
+        // reports untouched rows as modified, whereas `missing_value` remembers the original
+        // value and keeps untouched rows out of the diff.
+        if !changed_default {
+            assert_eq!(
+                fast_fwd, rew_fwd,
+                "seed={seed} forward branch diff mismatch"
+            );
+            assert_eq!(
+                fast_rev, rew_rev,
+                "seed={seed} reverse branch diff mismatch"
+            );
+        } else {
+            let counts = |d: &crate::diff::BranchDiff| -> Vec<(String, u64, u64)> {
+                d.tables
+                    .iter()
+                    .map(|t| (t.name.clone(), t.added, t.removed))
+                    .collect()
+            };
+            assert_eq!(counts(&fast_fwd), counts(&rew_fwd));
+            assert_eq!(counts(&fast_rev), counts(&rew_rev));
+        }
+
+        fast_total_keys += fast_w.load(Ordering::Relaxed);
+        rewrite_total_keys += rew_w.load(Ordering::Relaxed);
+    }
+
+    assert!(
+        fast_total_keys < rewrite_total_keys,
+        "expected catalog-default ({fast_total_keys}) to write fewer keys than rewrite ({rewrite_total_keys})"
+    );
+}
+
+#[test]
+fn catalog_default_lifecycle_and_edge_cases() {
+    let _g = CatalogDefaultGuard::set(true);
+    let st = store();
+    let mut s = Session::new(st.clone(), "main");
+
+    let raw_catalog = |st: &KvistStore, name: &str| -> String {
+        let key = table_catalog_key_in_schema("public", name);
+        let raw = st
+            .read_branch("main")
+            .unwrap()
+            .kv_get(&key)
+            .unwrap()
+            .unwrap();
+        String::from_utf8(raw).unwrap()
+    };
+
+    // 1. Empty table does NOT write `missing` or `"stored_columns"`.
+    run(
+        &mut s,
+        "CREATE TABLE empty_t (id INT PRIMARY KEY);
+         ALTER TABLE empty_t ADD COLUMN active BOOL NOT NULL DEFAULT true;",
+    );
+    let empty_json = raw_catalog(&st, "empty_t");
+    assert!(empty_json.contains("\"columns\""));
+    assert!(!empty_json.contains("\"stored_columns\""));
+    assert!(!empty_json.contains("\"min_version\""));
+
+    // 2. Same transaction: rows inserted BEFORE ALTER, SAVEPOINT around ALTER + ROLLBACK TO,
+    //    then two ALTERs with defaults one after the other, then DROP of the first of the two.
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(20));
+         INSERT INTO t VALUES (1, 'one');
+         BEGIN;
+         INSERT INTO t VALUES (2, 'two');
+         SAVEPOINT sp;
+         ALTER TABLE t ADD COLUMN rolled INT NOT NULL DEFAULT 999;
+         ROLLBACK TO sp;
+         ALTER TABLE t ADD COLUMN d1 INT NOT NULL DEFAULT 10;
+         ALTER TABLE t ADD COLUMN d2 TEXT NOT NULL DEFAULT 'hi';
+         COMMIT;",
+    );
+    assert_eq!(
+        s.execute_sql("SELECT rolled FROM t")
+            .unwrap_err()
+            .sqlstate(),
+        "42703"
+    );
+    assert_eq!(
+        rows_text(&mut s, "SELECT id, a, d1, d2 FROM t ORDER BY id"),
+        "1|one|10|hi\n2|two|10|hi"
+    );
+    let cat_json = raw_catalog(&st, "t");
+    assert!(cat_json.contains("\"stored_columns\""));
+    assert!(cat_json.contains("\"min_version\":2"));
+
+    // 3. SET DEFAULT / DROP DEFAULT does not change existing short rows' missing value.
+    run(
+        &mut s,
+        "ALTER TABLE t ALTER COLUMN d1 SET DEFAULT 55;
+         ALTER TABLE t ALTER COLUMN d2 DROP NOT NULL;
+         ALTER TABLE t ALTER COLUMN d2 DROP DEFAULT;
+         INSERT INTO t (id, a) VALUES (3, 'three');",
+    );
+    assert_eq!(
+        rows_text(&mut s, "SELECT id, a, d1, d2 FROM t ORDER BY id"),
+        "1|one|10|hi\n2|two|10|hi\n3|three|55|~"
+    );
+
+    // 4. `missing` + later `ALTER COLUMN ... TYPE` of ANOTHER column without a rewrite:
+    //    rows 1 and 2 stay width 2 on disk, `d1` and `d2` keep their `missing` values.
+    run(&mut s, "ALTER TABLE t ALTER COLUMN a TYPE TEXT");
+    let tbl = load_table(&st.read_branch("main").unwrap(), "t")
+        .unwrap()
+        .unwrap();
+    let raw_row_1 = st
+        .read_branch("main")
+        .unwrap()
+        .kv_get(&encode_row_key(tbl.id, &[Value::Int64(1)]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(u16::from_le_bytes([raw_row_1[0], raw_row_1[1]]), 2);
+    assert_eq!(
+        rows_text(&mut s, "SELECT id, a, d1, d2 FROM t ORDER BY id"),
+        "1|one|10|hi\n2|two|10|hi\n3|three|55|~"
+    );
+
+    // Also ALTER TYPE on `d1` itself without rewrite (INT -> BIGINT) preserves `missing`.
+    run(&mut s, "ALTER TABLE t ALTER COLUMN d1 TYPE BIGINT");
+    assert_eq!(
+        rows_text(&mut s, "SELECT id, d1, d2 FROM t ORDER BY id"),
+        "1|10|hi\n2|10|hi\n3|55|~"
+    );
+
+    // 5. DROP COLUMN of the first of the two missing columns rewrites all rows and clears `missing`.
+    run(&mut s, "ALTER TABLE t DROP COLUMN d1");
+    assert_eq!(
+        rows_text(&mut s, "SELECT id, a, d2 FROM t ORDER BY id"),
+        "1|one|hi\n2|two|hi\n3|three|~"
+    );
+    let after_drop = raw_catalog(&st, "t");
+    assert!(after_drop.contains("\"columns\""));
+    assert!(!after_drop.contains("\"stored_columns\""));
+    assert!(!after_drop.contains("\"min_version\""));
+
+    // 6. CREATE TABLE LIKE strips `missing`, and TRUNCATE clears `missing`.
+    run(
+        &mut s,
+        "ALTER TABLE t ADD COLUMN flag BOOL NOT NULL DEFAULT true;
+         CREATE TABLE t_copy (LIKE t INCLUDING ALL);
+         TRUNCATE TABLE t;",
+    );
+    assert!(!raw_catalog(&st, "t_copy").contains("\"stored_columns\""));
+    assert!(!raw_catalog(&st, "t").contains("\"stored_columns\""));
+    assert!(!raw_catalog(&st, "t").contains("\"min_version\""));
+
+    // 7. ALTER TYPE on a column whose `missing` cannot convert after all rows were updated to NULL.
+    run(
+        &mut s,
+        "CREATE TABLE coerce_t (id INT PRIMARY KEY);
+         INSERT INTO coerce_t VALUES (1);
+         ALTER TABLE coerce_t ADD COLUMN x INT DEFAULT 42;
+         ALTER TABLE coerce_t ALTER COLUMN x DROP DEFAULT;
+         UPDATE coerce_t SET x = NULL WHERE id = 1;
+         ALTER TABLE coerce_t ALTER COLUMN x TYPE DATE;",
+    );
+    assert_eq!(rows_text(&mut s, "SELECT id, x FROM coerce_t"), "1|~");
+    assert!(!raw_catalog(&st, "coerce_t").contains("\"stored_columns\""));
+
+    // 8. Non-eligible defaults fall back to rewrite and do NOT set `missing`:
+    //    > 1 KB default, ENUM, COMPOSITE, UNIQUE, volatile (`random()`).
+    run(
+        &mut s,
+        "CREATE TYPE mood AS ENUM ('happy', 'sad');
+         CREATE TYPE pair AS (x INT, y INT);
+         CREATE TABLE fb (id INT PRIMARY KEY);
+         INSERT INTO fb VALUES (1);
+         ALTER TABLE fb ADD COLUMN big TEXT DEFAULT repeat('x', 1100);
+         ALTER TABLE fb ADD COLUMN m mood DEFAULT 'happy';
+         ALTER TABLE fb ADD COLUMN pr pair DEFAULT ROW(1, 2)::pair;
+         ALTER TABLE fb ADD COLUMN u INT DEFAULT 5 UNIQUE;
+         ALTER TABLE fb ADD COLUMN r DOUBLE PRECISION DEFAULT random();",
+    );
+    assert!(!raw_catalog(&st, "fb").contains("\"stored_columns\""));
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT id, length(big), m, (pr).x, u, r IS NOT NULL FROM fb"
+        ),
+        "1|1100|happy|1|5|t"
+    );
+
+    // 9. Single-col CHECK, multi-col CHECK, single-col FK, and REPEATABLE READ snapshot before ALTER.
+    run(
+        &mut s,
+        "CREATE TABLE parents (id INT PRIMARY KEY);
+         INSERT INTO parents VALUES (1), (2);
+         CREATE TABLE kids (id INT PRIMARY KEY, a INT);
+         INSERT INTO kids VALUES (1, 10), (2, 20);",
+    );
+    assert_eq!(
+        s.execute_sql("ALTER TABLE kids ADD COLUMN bad INT DEFAULT -1 CHECK (bad > 0)")
+            .unwrap_err()
+            .sqlstate(),
+        "23514"
+    );
+    assert_eq!(
+        s.execute_sql("ALTER TABLE kids ADD COLUMN bad_fk INT DEFAULT 99 REFERENCES parents(id)")
+            .unwrap_err()
+            .sqlstate(),
+        "23503"
+    );
+    assert_eq!(
+        s.execute_sql("ALTER TABLE kids ADD COLUMN bad_mc INT DEFAULT 15 CHECK (bad_mc > a)")
+            .unwrap_err()
+            .sqlstate(),
+        "23514"
+    );
+
+    // REPEATABLE READ snapshot taken BEFORE ALTER sees old schema and gets 40001 on write.
+    let mut rr = Session::new(st.clone(), "main");
+    run(
+        &mut rr,
+        "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT id, a FROM kids ORDER BY id",
+    );
+    run(
+        &mut s,
+        "ALTER TABLE kids ADD COLUMN pid INT NOT NULL DEFAULT 1 REFERENCES parents(id) ON DELETE RESTRICT;
+         ALTER TABLE kids ADD COLUMN ok INT NOT NULL DEFAULT 30 CHECK (ok > a);",
+    );
+    assert_eq!(
+        rows_text(&mut rr, "SELECT * FROM kids ORDER BY id"),
+        "1|10\n2|20"
+    );
+    assert_eq!(
+        rr.execute_sql("INSERT INTO kids (id, a) VALUES (3, 30); COMMIT")
+            .unwrap_err()
+            .sqlstate(),
+        "40001"
+    );
+    run(&mut rr, "ROLLBACK");
+
+    // FK parent DELETE must see short rows' `missing` default = 1 (RESTRICT -> 23001).
+    assert_eq!(
+        s.execute_sql("DELETE FROM parents WHERE id = 1")
+            .unwrap_err()
+            .sqlstate(),
+        "23001"
+    );
+    run(&mut s, "DELETE FROM parents WHERE id = 2");
+
+    // 10. All reader paths return catalog default on short rows (indexes created later + UPDATE/DELETE,
+    //     LazyFilter, Top-K, GROUP BY, IN/EXISTS, streamed scan, COPY, triggers, DEFAULT now()).
+    run(
+        &mut s,
+        "CREATE TABLE r (id INT PRIMARY KEY, grp INT, pad TEXT);
+         INSERT INTO r SELECT g, g % 3, repeat('p', 120) FROM generate_series(1, 300) g;
+         ALTER TABLE r ADD COLUMN tag INT NOT NULL DEFAULT 7;
+         ALTER TABLE r ADD COLUMN label TEXT NOT NULL DEFAULT 'def';
+         ALTER TABLE r ADD COLUMN j JSONB NOT NULL DEFAULT '{\"k\":1}'::jsonb;
+         ALTER TABLE r ADD COLUMN ts TIMESTAMPTZ NOT NULL DEFAULT now();
+         CREATE INDEX r_tag ON r (tag);
+         CREATE INDEX r_j ON r USING gin (j);
+         UPDATE r SET tag = 99, label = 'upd', j = '{\"k\":2}'::jsonb WHERE id = 1;
+         DELETE FROM r WHERE id = 2;",
+    );
+    assert_eq!(
+        rows_text(&mut s, "SELECT count(*) FROM r WHERE tag = 7"),
+        "298"
+    );
+    assert_eq!(rows_text(&mut s, "SELECT id FROM r WHERE tag = 99"), "1");
+    assert_eq!(
+        rows_text(&mut s, "SELECT count(*) FROM r WHERE j @> '{\"k\":1}'"),
+        "298"
+    );
+    assert_eq!(rows_text(&mut s, "SELECT count(DISTINCT ts) FROM r"), "1");
+    assert_eq!(
+        rows_text(&mut s, "SELECT id, tag, label FROM r ORDER BY id LIMIT 3"),
+        "1|99|upd\n3|7|def\n4|7|def"
+    );
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT grp, sum(tag) FROM r GROUP BY grp ORDER BY grp"
+        ),
+        "0|700\n1|792\n2|693"
+    );
+
+    // 11. Pages written do not scale with rows for catalog-default ADD COLUMN.
+    let (_r100, w100, k100) = measure_alter(
+        100,
+        "ALTER TABLE t ADD COLUMN active BOOL NOT NULL DEFAULT true CHECK (active)",
+        false,
+        None,
+    );
+    let (_r10k, w10k, k10k) = measure_alter(
+        10_000,
+        "ALTER TABLE t ADD COLUMN active BOOL NOT NULL DEFAULT true CHECK (active)",
+        false,
+        None,
+    );
+    assert_eq!(k100, 1);
+    assert_eq!(k10k, 1);
+    assert!(
+        w10k <= w100 + 3,
+        "catalog-default pages written grew with rows: 100->{w100}, 10k->{w10k}"
+    );
+}
+
+#[test]
+fn catalog_default_branch_merge_and_truncate_rollback() {
+    let _g = CatalogDefaultGuard::set(true);
+
+    // (a1) Branch `feat` does ADD COLUMN ... DEFAULT while `main` gets new rows; merge `feat` -> `main`.
+    let st = store();
+    let mut main_s = Session::new(st.clone(), "main");
+    run(
+        &mut main_s,
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT);
+         INSERT INTO t VALUES (1, 10);",
+    );
+    st.create_branch("feat", "main").unwrap();
+    run(&mut main_s, "INSERT INTO t VALUES (2, 20), (3, 30);");
+    let mut feat_s = Session::new(st.clone(), "feat");
+    run(
+        &mut feat_s,
+        "ALTER TABLE t ADD COLUMN active BOOL NOT NULL DEFAULT true;
+         ALTER TABLE t ADD COLUMN tag TEXT NOT NULL DEFAULT 'from-feat';",
+    );
+    st.merge_branch("feat", "main", kvist_store::MergeStrategy::AbortOnConflict)
+        .unwrap();
+    assert_eq!(
+        rows_text(&mut main_s, "SELECT id, v, active, tag FROM t ORDER BY id"),
+        "1|10|t|from-feat\n2|20|t|from-feat\n3|30|t|from-feat"
+    );
+
+    // (a2) Reverse: `main` does ADD COLUMN ... DEFAULT while `feat2` gets new rows; merge `feat2` -> `main`.
+    run(
+        &mut main_s,
+        "CREATE TABLE t2 (id INT PRIMARY KEY, v INT);
+         INSERT INTO t2 VALUES (1, 10);",
+    );
+    st.create_branch("feat2", "main").unwrap();
+    run(
+        &mut main_s,
+        "ALTER TABLE t2 ADD COLUMN label TEXT NOT NULL DEFAULT 'from-main';",
+    );
+    let mut feat2_s = Session::new(st.clone(), "feat2");
+    run(&mut feat2_s, "INSERT INTO t2 VALUES (2, 20), (3, 30);");
+    st.merge_branch("feat2", "main", kvist_store::MergeStrategy::AbortOnConflict)
+        .unwrap();
+    assert_eq!(
+        rows_text(&mut main_s, "SELECT id, v, label FROM t2 ORDER BY id"),
+        "1|10|from-main\n2|20|from-main\n3|30|from-main"
+    );
+
+    // (b) TRUNCATE in a rolled-back transaction keeps both rows and the catalog default.
+    run(
+        &mut main_s,
+        "BEGIN;
+         TRUNCATE TABLE t2;
+         ROLLBACK;",
+    );
+    assert_eq!(
+        rows_text(&mut main_s, "SELECT id, v, label FROM t2 ORDER BY id"),
+        "1|10|from-main\n2|20|from-main\n3|30|from-main"
+    );
+    let key = table_catalog_key_in_schema("public", "t2");
+    let raw = String::from_utf8(
+        st.read_branch("main")
+            .unwrap()
+            .kv_get(&key)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(raw.contains("\"stored_columns\""));
+    assert!(raw.contains("\"min_version\":2"));
+}
+
+#[test]
+fn catalog_default_with_streamed_ddl_and_parallel_pk() {
+    let _g = CatalogDefaultGuard::set(true);
+
+    let raw_catalog = |st: &KvistStore, name: &str| -> String {
+        let key = table_catalog_key_in_schema("public", name);
+        let raw = st
+            .read_branch("main")
+            .unwrap()
+            .kv_get(&key)
+            .unwrap()
+            .unwrap();
+        String::from_utf8(raw).unwrap()
+    };
+
+    // 1. #403 RowDecoder::is_null & streamed SET NOT NULL / CHECK / ALTER TYPE fast paths,
+    //    verified under both streaming (`SCAN_ALL_ON_DDL = false`) and `table_rows` (`true`).
+    for scan_all in [false, true] {
+        let _sg = ScanAllGuard::set(scan_all);
+        let st = store();
+        let mut s = Session::new(st.clone(), "main");
+        run(
+            &mut s,
+            "CREATE TABLE s1 (id INT PRIMARY KEY, a VARCHAR(20), pad TEXT);
+             INSERT INTO s1 SELECT g, 'v' || g, repeat('x', CASE WHEN g % 5 = 0 THEN 12000 ELSE 10 END)
+             FROM generate_series(1, 200) g;
+             ALTER TABLE s1 ADD COLUMN d INT DEFAULT 42;
+             ALTER TABLE s1 ADD COLUMN n INT DEFAULT NULL;",
+        );
+        // Direct check of RowDecoder::is_null on a short row with non-null `missing` vs NULL.
+        let tbl = load_table(&st.read_branch("main").unwrap(), "s1")
+            .unwrap()
+            .unwrap();
+        let dec = RowDecoder::new(&tbl);
+        let raw_1 = st
+            .read_branch("main")
+            .unwrap()
+            .kv_get(&encode_row_key(tbl.id, &[Value::Int64(1)]))
+            .unwrap()
+            .unwrap();
+        assert!(!dec.is_null(&raw_1, 3).unwrap());
+        assert!(dec.is_null(&raw_1, 4).unwrap());
+
+        // SET NOT NULL on non-null `missing` succeeds; on NULL-missing fails with 23502.
+        run(&mut s, "ALTER TABLE s1 ALTER COLUMN d SET NOT NULL");
+        assert_eq!(
+            s.execute_sql("ALTER TABLE s1 ALTER COLUMN n SET NOT NULL")
+                .unwrap_err()
+                .sqlstate(),
+            "23502"
+        );
+        // Streamed CHECK validation on `missing` column (pass and fail).
+        run(&mut s, "ALTER TABLE s1 ADD CONSTRAINT d_pos CHECK (d > 0)");
+        assert_eq!(
+            s.execute_sql("ALTER TABLE s1 ADD CONSTRAINT d_big CHECK (d > 100)")
+                .unwrap_err()
+                .sqlstate(),
+            "23514"
+        );
+        // Identity widening on ANOTHER column (`a`: VARCHAR(20) -> TEXT) preserves `d.missing`.
+        run(&mut s, "ALTER TABLE s1 ALTER COLUMN a TYPE TEXT");
+        assert!(raw_catalog(&st, "s1").contains("\"stored_columns\""));
+        assert_eq!(
+            rows_text(&mut s, "SELECT count(*), min(d), max(d) FROM s1"),
+            "200|42|42"
+        );
+        // Identity widening on `d` itself (INT -> BIGINT) preserves `d.missing`.
+        run(&mut s, "ALTER TABLE s1 ALTER COLUMN d TYPE BIGINT");
+        assert!(raw_catalog(&st, "s1").contains("\"stored_columns\""));
+        assert_eq!(
+            rows_text(&mut s, "SELECT count(*), min(d), max(d) FROM s1"),
+            "200|42|42"
+        );
+        // Streaming one-column narrowing (BIGINT -> SMALLINT): succeeds when `missing` fits (42),
+        // fails with 22003 when `missing` overflows SMALLINT.
+        run(&mut s, "ALTER TABLE s1 ALTER COLUMN d TYPE SMALLINT");
+        assert!(raw_catalog(&st, "s1").contains("\"stored_columns\""));
+        assert_eq!(
+            rows_text(&mut s, "SELECT count(*), min(d) FROM s1"),
+            "200|42"
+        );
+        run(&mut s, "ALTER TABLE s1 ADD COLUMN big_d INT DEFAULT 100000");
+        assert_eq!(
+            s.execute_sql("ALTER TABLE s1 ALTER COLUMN big_d TYPE SMALLINT")
+                .unwrap_err()
+                .sqlstate(),
+            "22003"
+        );
+        // NUMERIC(10, 2) -> NUMERIC(10, 4) changes encoded bytes -> rewrites & clears `missing`.
+        run(
+            &mut s,
+            "ALTER TABLE s1 ADD COLUMN price NUMERIC(10, 2) DEFAULT 1.50;
+             ALTER TABLE s1 ALTER COLUMN price TYPE NUMERIC(10, 4);",
+        );
+        assert!(!raw_catalog(&st, "s1").contains("\"stored_columns\""));
+        assert_eq!(
+            rows_text(&mut s, "SELECT min(price), max(price), min(d) FROM s1"),
+            "1.5000|1.5000|42"
+        );
+    }
+
+    // 2. #404 ADD PRIMARY KEY (fast rekey, DEFERRABLE, small-table/indexed, PK on added column)
+    //    plus Columns::shorten on large overflow rows (>12 KB) reading ONLY a missing column.
+    let st = store();
+    let mut s = Session::new(st.clone(), "main");
+    run(
+        &mut s,
+        "CREATE TABLE pk_fast (id INT, pad TEXT);
+         INSERT INTO pk_fast SELECT g, repeat('p', CASE WHEN g % 10 = 0 THEN 12000 ELSE 20 END)
+         FROM generate_series(1, 2000) g;
+         ALTER TABLE pk_fast ADD COLUMN flag BOOL NOT NULL DEFAULT true;
+         ALTER TABLE pk_fast ADD COLUMN tag INT NOT NULL DEFAULT 7;",
+    );
+    // Fast parallel rekey copies raw short row bytes -> `missing` MUST remain in catalog!
+    run(&mut s, "ALTER TABLE pk_fast ADD PRIMARY KEY (id)");
+    assert!(raw_catalog(&st, "pk_fast").contains("\"stored_columns\""));
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT count(*), count(*) FILTER (WHERE flag), sum(tag) FROM pk_fast"
+        ),
+        "2000|2000|14000"
+    );
+    // Querying ONLY the missing column on large overflow rows (Columns::shorten end == 0).
+    assert_eq!(rows_text(&mut s, "SELECT sum(tag) FROM pk_fast"), "14000");
+    // ADD UNIQUE on a missing column with >1 row must detect duplicates (23505).
+    assert_eq!(
+        s.execute_sql("ALTER TABLE pk_fast ADD UNIQUE (tag)")
+            .unwrap_err()
+            .sqlstate(),
+        "23505"
+    );
+
+    // DEFERRABLE PK also keeps rows short -> `missing` MUST remain in catalog!
+    run(
+        &mut s,
+        "CREATE TABLE pk_def (id INT, pad TEXT);
+         INSERT INTO pk_def SELECT g, repeat('q', CASE WHEN g % 10 = 0 THEN 12000 ELSE 20 END)
+         FROM generate_series(1, 2000) g;
+         ALTER TABLE pk_def ADD COLUMN tag INT NOT NULL DEFAULT 9;
+         ALTER TABLE pk_def ADD PRIMARY KEY (id) DEFERRABLE INITIALLY DEFERRED;",
+    );
+    assert!(raw_catalog(&st, "pk_def").contains("\"stored_columns\""));
+    assert_eq!(
+        rows_text(&mut s, "SELECT count(*), sum(tag) FROM pk_def"),
+        "2000|18000"
+    );
+
+    // Small-table PK (with existing index -> full rewrite) and ADD COLUMN ... PRIMARY KEY
+    // both rewrite rows at full width and clear `missing`.
+    run(
+        &mut s,
+        "CREATE TABLE pk_small (id INT, v INT);
+         CREATE INDEX pk_small_v ON pk_small (v);
+         INSERT INTO pk_small VALUES (1, 10), (2, 20);
+         ALTER TABLE pk_small ADD COLUMN tag INT NOT NULL DEFAULT 5;
+         ALTER TABLE pk_small ADD PRIMARY KEY (id);",
+    );
+    assert!(!raw_catalog(&st, "pk_small").contains("\"stored_columns\""));
+    assert_eq!(
+        rows_text(&mut s, "SELECT id, tag FROM pk_small ORDER BY id"),
+        "1|5\n2|5"
+    );
+
+    run(
+        &mut s,
+        "CREATE TABLE pk_addcol (v INT);
+         INSERT INTO pk_addcol VALUES (10);
+         ALTER TABLE pk_addcol ADD COLUMN tag INT NOT NULL DEFAULT 3;
+         ALTER TABLE pk_addcol ADD COLUMN id INT DEFAULT 1 PRIMARY KEY;",
+    );
+    assert!(!raw_catalog(&st, "pk_addcol").contains("\"stored_columns\""));
+    assert_eq!(
+        rows_text(&mut s, "SELECT v, tag, id FROM pk_addcol"),
+        "10|3|1"
+    );
+
+    // 3. #409 streamed ADD / VALIDATE FOREIGN KEY on a child column with a catalog default
+    //    AND referencing a parent column with a catalog default (both streaming & full scan).
+    for scan_all in [false, true] {
+        let _sg = ScanAllGuard::set(scan_all);
+        let st = store();
+        let mut s = Session::new(st.clone(), "main");
+        run(
+            &mut s,
+            "CREATE TABLE fk_parent (id INT PRIMARY KEY);
+             INSERT INTO fk_parent VALUES (1), (2);
+             CREATE TABLE fk_child (id INT PRIMARY KEY, pad TEXT);
+             INSERT INTO fk_child SELECT g, repeat('f', CASE WHEN g % 10 = 0 THEN 12000 ELSE 16 END)
+             FROM generate_series(1, 200) g;
+             ALTER TABLE fk_child ADD COLUMN pid INT NOT NULL DEFAULT 1;
+             ALTER TABLE fk_child ADD COLUMN bad_pid INT NOT NULL DEFAULT 99;",
+        );
+        // ADD FOREIGN KEY on child column with catalog default: valid (1) passes, invalid (99) fails 23503.
+        run(
+            &mut s,
+            "ALTER TABLE fk_child ADD CONSTRAINT fk_pid FOREIGN KEY (pid) REFERENCES fk_parent (id) ON DELETE RESTRICT",
+        );
+        assert_eq!(
+            s.execute_sql(
+                "ALTER TABLE fk_child ADD CONSTRAINT fk_bad FOREIGN KEY (bad_pid) REFERENCES fk_parent (id)"
+            )
+            .unwrap_err()
+            .sqlstate(),
+            "23503"
+        );
+        // NOT VALID + VALIDATE CONSTRAINT on child column with catalog default (pass & fail).
+        run(
+            &mut s,
+            "ALTER TABLE fk_child ADD CONSTRAINT fk_pid_nv FOREIGN KEY (pid) REFERENCES fk_parent (id) NOT VALID;
+             ALTER TABLE fk_child VALIDATE CONSTRAINT fk_pid_nv;
+             ALTER TABLE fk_child ADD CONSTRAINT fk_bad_nv FOREIGN KEY (bad_pid) REFERENCES fk_parent (id) NOT VALID;",
+        );
+        assert_eq!(
+            s.execute_sql("ALTER TABLE fk_child VALIDATE CONSTRAINT fk_bad_nv")
+                .unwrap_err()
+                .sqlstate(),
+            "23503"
+        );
+        // Deleting referenced parent 1 must fail RESTRICT (23001); unreferenced parent 2 succeeds.
+        assert_eq!(
+            s.execute_sql("DELETE FROM fk_parent WHERE id = 1")
+                .unwrap_err()
+                .sqlstate(),
+            "23001"
+        );
+        run(&mut s, "DELETE FROM fk_parent WHERE id = 2");
+
+        // Parent column itself has a catalog default (`missing`), indexed by UNIQUE / PK on short row:
+        // ADD FOREIGN KEY and VALIDATE CONSTRAINT from child referencing that parent column!
+        run(
+            &mut s,
+            "CREATE TABLE p_def (id INT);
+             INSERT INTO p_def VALUES (1);
+             ALTER TABLE p_def ADD COLUMN code INT NOT NULL DEFAULT 77;
+             ALTER TABLE p_def ADD CONSTRAINT p_def_code_uq UNIQUE (code);
+             CREATE TABLE c_def (id INT PRIMARY KEY, pad TEXT);
+             INSERT INTO c_def SELECT g, repeat('c', CASE WHEN g % 10 = 0 THEN 12000 ELSE 16 END)
+             FROM generate_series(1, 50) g;
+             ALTER TABLE c_def ADD COLUMN pcode INT NOT NULL DEFAULT 77;
+             ALTER TABLE c_def ADD COLUMN bad_pcode INT NOT NULL DEFAULT 88;",
+        );
+        assert!(raw_catalog(&st, "p_def").contains("\"stored_columns\""));
+        assert!(raw_catalog(&st, "c_def").contains("\"stored_columns\""));
+        run(
+            &mut s,
+            "ALTER TABLE c_def ADD CONSTRAINT c_def_fk FOREIGN KEY (pcode) REFERENCES p_def (code) ON DELETE RESTRICT;
+             ALTER TABLE c_def ADD CONSTRAINT c_def_fk_nv FOREIGN KEY (pcode) REFERENCES p_def (code) NOT VALID;
+             ALTER TABLE c_def VALIDATE CONSTRAINT c_def_fk_nv;",
+        );
+        assert_eq!(
+            s.execute_sql(
+                "ALTER TABLE c_def ADD CONSTRAINT c_def_bad FOREIGN KEY (bad_pcode) REFERENCES p_def (code)"
+            )
+            .unwrap_err()
+            .sqlstate(),
+            "23503"
+        );
+        assert_eq!(
+            s.execute_sql("DELETE FROM p_def WHERE id = 1")
+                .unwrap_err()
+                .sqlstate(),
+            "23001"
+        );
+
+        // Parent column with catalog default as PRIMARY KEY (fast `rekey_primary_key` keeps row short).
+        run(
+            &mut s,
+            "CREATE TABLE p_pk (v INT);
+             INSERT INTO p_pk VALUES (10);
+             ALTER TABLE p_pk ADD COLUMN k INT NOT NULL DEFAULT 55;
+             ALTER TABLE p_pk ADD PRIMARY KEY (k);
+             CREATE TABLE c_pk (id INT PRIMARY KEY);
+             INSERT INTO c_pk VALUES (1), (2);
+             ALTER TABLE c_pk ADD COLUMN pk_ref INT NOT NULL DEFAULT 55;
+             ALTER TABLE c_pk ADD CONSTRAINT c_pk_fk FOREIGN KEY (pk_ref) REFERENCES p_pk (k) NOT VALID;
+             ALTER TABLE c_pk VALIDATE CONSTRAINT c_pk_fk;",
+        );
+        assert!(raw_catalog(&st, "p_pk").contains("\"stored_columns\""));
+    }
 }

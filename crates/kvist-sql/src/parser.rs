@@ -2924,6 +2924,8 @@ impl Parser {
             generated_expr: None,
             identity: None,
             sequence_options: None,
+            missing: None,
+            missing_value: None,
         };
         let mut constraints = Vec::new();
         loop {

@@ -37,7 +37,13 @@ thread_local! {
     pub(crate) static REWRITE_ON_ADD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Force validation-only `ALTER TABLE` actions to use `table_rows`, to compare both paths.
     pub(crate) static SCAN_ALL_ON_DDL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Store non-null `ADD COLUMN ... DEFAULT` values in the catalog instead of rewriting rows.
+    /// Test-only in this change so readers are exercised before production writes it.
+    pub(crate) static CATALOG_DEFAULT_ON_ADD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+/// Largest encoded default value stored in a table's catalog entry.
+const MAX_MISSING_BYTES: usize = 1024;
 
 #[cfg(test)]
 fn force_rewrite_on_add() -> bool {
@@ -56,6 +62,16 @@ fn force_scan_on_ddl() -> bool {
 
 #[cfg(not(test))]
 fn force_scan_on_ddl() -> bool {
+    false
+}
+
+#[cfg(test)]
+fn catalog_default_on_add() -> bool {
+    CATALOG_DEFAULT_ON_ADD.get()
+}
+
+#[cfg(not(test))]
+fn catalog_default_on_add() -> bool {
     false
 }
 
@@ -178,6 +194,33 @@ fn encoded_value_eq(
     }
 }
 
+/// Update `col.missing` for its new type. Returns `true` if a full row rewrite is required.
+fn coerce_missing_for_type(col: &mut ColumnDef, has_using: bool) -> bool {
+    let Some(missing) = col.missing_value.take() else {
+        return false;
+    };
+    if has_using || col.type_display.is_some() || col.data_type.composite().is_some() {
+        col.missing = None;
+        return true;
+    }
+    match coerce_column_value(missing, col) {
+        Ok(coerced) if coerced.is_null() => {
+            col.missing = None;
+            false
+        }
+        Ok(coerced)
+            if crate::types::encode_missing_value(&coerced).len() <= MAX_MISSING_BYTES * 2 =>
+        {
+            col.set_missing(coerced);
+            false
+        }
+        _ => {
+            col.missing = None;
+            true
+        }
+    }
+}
+
 fn is_null_default(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(Value::Null) => true,
@@ -191,6 +234,20 @@ fn unique_needs_rows(schema: &TableSchema, unique: &[NewUnique]) -> bool {
     unique
         .iter()
         .any(|u| !index_entries::is_simple(schema, &IndexSchema::of_constraint(0, u)))
+}
+
+/// Whether `expr` is non-volatile, has no subqueries, and only mentions `col_name`.
+fn only_uses_column(expr: &Expr, col_name: &str) -> bool {
+    if super::exists::is_volatile(expr) || contains_subquery(expr) {
+        return false;
+    }
+    let mut ok = true;
+    super::levels::for_each_column(expr, &mut |table, name| {
+        if table.is_some() || !name.eq_ignore_ascii_case(col_name) {
+            ok = false;
+        }
+    });
+    ok
 }
 
 impl Session {
@@ -770,6 +827,8 @@ impl Session {
                     generated_expr,
                     identity,
                     sequence_options,
+                    missing: None,
+                    missing_value: None,
                 });
             }
 
@@ -1208,6 +1267,11 @@ impl Session {
         let mut wb = WriteBatch::new(&self.branch).with_message("TRUNCATE TABLE");
         for t in tables {
             self.delete_table_data(&mut wb, t)?;
+            if t.has_missing_defaults() {
+                let mut cleared = t.clone();
+                cleared.clear_missing_defaults();
+                save_table_to_batch(&mut wb, &cleared)?;
+            }
             if restart_identity {
                 self.restart_owned_sequences(&mut wb, t)?;
             }
@@ -1739,6 +1803,81 @@ impl Session {
             return self.add_constraints(wb, effects, schema, new, rows.as_deref(), Some(c));
         }
 
+        let has_unique_constraint = !new.unique.is_empty()
+            || constraints
+                .iter()
+                .any(|tc| matches!(tc, TableConstraint::Unique { .. }));
+        let can_use_catalog_default = catalog_default_on_add()
+            && !force_rewrite_on_add()
+            && sequence.is_none()
+            && col.identity.is_none()
+            && col.generated_expr.is_none()
+            && !col.primary_key
+            && !has_pk_constraint
+            && !has_unique_constraint
+            && col.type_display.is_none()
+            && col.data_type.composite().is_none()
+            && col
+                .default_expr
+                .as_ref()
+                .is_some_and(|e| !super::exists::is_volatile(e) && !contains_subquery(e));
+        if can_use_catalog_default {
+            if !self.table_has_rows(schema.id)? {
+                for tc in constraints {
+                    new.add_table_constraint(&schema.columns, tc.clone())?;
+                }
+                return self.add_constraints(wb, effects, schema, new, Some(&[]), Some(c));
+            }
+            let val = self.default_value(&schema.columns[c], params)?;
+            if !schema.columns[c].nullable && val.is_null() {
+                return Err(SqlError::contains_nulls(schema, &schema.columns[c].name));
+            }
+            let fits = val.is_null()
+                || crate::types::encode_missing_value(&val).len() <= MAX_MISSING_BYTES * 2;
+            if fits {
+                if !val.is_null() {
+                    schema.columns[c].set_missing(val.clone());
+                }
+                for tc in constraints {
+                    new.add_table_constraint(&schema.columns, tc.clone())?;
+                }
+                let col_name = schema.columns[c].name.as_str();
+                let has_multi_col_fk = new
+                    .foreign_keys
+                    .iter()
+                    .any(|fk| fk.validated && fk.columns != [c]);
+                let has_single_col_fk = !val.is_null()
+                    && new
+                        .foreign_keys
+                        .iter()
+                        .any(|fk| fk.validated && fk.columns == [c]);
+                let has_multi_col_check = new
+                    .checks
+                    .iter()
+                    .any(|chk| chk.validated && !only_uses_column(&chk.expr, col_name));
+                let needs_all_rows = has_multi_col_fk
+                    || (has_single_col_fk && has_multi_col_check)
+                    || (force_scan_on_ddl() && new.checks.iter().any(|chk| chk.validated));
+                if needs_all_rows {
+                    let rows = self.table_rows(schema)?;
+                    return self.add_constraints(wb, effects, schema, new, Some(&rows), Some(c));
+                }
+                if has_single_col_fk {
+                    let mut synthetic = vec![Value::Null; schema.columns.len()];
+                    synthetic[c] = val;
+                    return self.add_constraints(
+                        wb,
+                        effects,
+                        schema,
+                        new,
+                        Some(&[(Vec::new(), synthetic)]),
+                        Some(c),
+                    );
+                }
+                return self.add_constraints(wb, effects, schema, new, None, Some(c));
+            }
+        }
+
         let mut rows = self.table_rows(&before)?;
         for (_, row) in &mut rows {
             // Per row: the default may be random.
@@ -1754,6 +1893,7 @@ impl Session {
                 return Err(SqlError::contains_nulls(schema, &col.name));
             }
         }
+        schema.clear_missing_defaults();
         if is_primary {
             schema.primary_key = vec![c];
             rows = self.rewrite_rows(wb, schema, rows, true)?;
@@ -1850,16 +1990,21 @@ impl Session {
             .iter()
             .all(|(_, e)| super::parallel_filter::is_row_condition(e, &names));
 
-        // Pure checks touching only a newly-added NULL column (or no columns) give the same
-        // answer for every existing row.
-        let only_added_null =
+        // Pure checks touching only a newly-added column with a uniform value (NULL or catalog
+        // `missing` default) or no columns give the same answer for every existing row.
+        let only_added =
             parallel && (used.iter().enumerate()).all(|(i, &u)| !u || Some(i) == added_null_col);
-        if only_added_null {
+        if only_added {
             self.record_table_range(schema.id);
             if !self.table_has_rows(schema.id)? {
                 return Ok(());
             }
-            let row = vec![Value::Null; schema.columns.len()];
+            let mut row = vec![Value::Null; schema.columns.len()];
+            if let Some(c) = added_null_col
+                && let Some(val) = &schema.columns[c].missing_value
+            {
+                row[c] = val.clone();
+            }
             let env = RowEnv {
                 col_names: &names,
                 values: &row,
@@ -2005,7 +2150,9 @@ impl Session {
                     .ok_or_else(|| SqlError::undefined_table(&fk.ref_table))
             })?;
             // Every existing row has NULL in a freshly-added column without a default.
-            if added_null_col.is_some_and(|c| fk.columns.contains(&c)) {
+            if added_null_col.is_some_and(|c| {
+                schema.columns[c].missing_value.is_none() && fk.columns.contains(&c)
+            }) {
                 effects.catalog.push(parent.catalog_key());
                 continue;
             }
@@ -2527,6 +2674,7 @@ impl Session {
         } else {
             schema.pk_index_id = None;
         }
+        schema.clear_missing_defaults();
         *rows = self.rewrite_rows(wb, schema, std::mem::take(rows), true)?;
         Ok(())
     }
@@ -2642,6 +2790,7 @@ impl Session {
         for (_, row) in &mut rows {
             row.remove(c);
         }
+        schema.clear_missing_defaults();
         if in_primary_key {
             return self.rewrite_rows(wb, schema, rows, true);
         }
@@ -2716,6 +2865,7 @@ impl Session {
             }
             self.drop_stale_references(wb, &before, schema, cascade, &what, &index)?;
             let rows = self.table_rows(schema)?;
+            schema.clear_missing_defaults();
             self.rewrite_rows(wb, schema, rows, true)?;
             return Ok(true);
         }
@@ -3218,7 +3368,7 @@ impl Session {
         wb: &mut WriteBatch,
         schema: &mut TableSchema,
         c: usize,
-        col: ColumnDef,
+        mut col: ColumnDef,
         using: Option<&Expr>,
         params: &[Value],
     ) -> SqlResult<()> {
@@ -3248,23 +3398,29 @@ impl Session {
             && !expr_idx_uses_col
         {
             if is_identity_widening(&schema.columns[c], &col) {
-                let mut next = schema.clone();
-                let (schema_changed, rules) =
-                    self.apply_column_type_metadata(&mut next, c, col.clone(), is_other_type)?;
-                if !schema_changed && rules.is_empty() {
-                    self.record_table_range(schema.id);
-                    *schema = next;
-                    return Ok(());
-                }
-            } else if can_stream_validate_type(&schema.columns[c], &col) {
-                let rows_changed = self.stream_validate_column_type(schema, c, &col)?;
-                if !rows_changed {
+                let mut next_col = col.clone();
+                if !coerce_missing_for_type(&mut next_col, false) {
                     let mut next = schema.clone();
                     let (schema_changed, rules) =
-                        self.apply_column_type_metadata(&mut next, c, col.clone(), is_other_type)?;
+                        self.apply_column_type_metadata(&mut next, c, next_col, is_other_type)?;
                     if !schema_changed && rules.is_empty() {
+                        self.record_table_range(schema.id);
                         *schema = next;
                         return Ok(());
+                    }
+                }
+            } else if can_stream_validate_type(&schema.columns[c], &col) {
+                let mut next_col = col.clone();
+                if !coerce_missing_for_type(&mut next_col, false) {
+                    let rows_changed = self.stream_validate_column_type(schema, c, &next_col)?;
+                    if !rows_changed {
+                        let mut next = schema.clone();
+                        let (schema_changed, rules) =
+                            self.apply_column_type_metadata(&mut next, c, next_col, is_other_type)?;
+                        if !schema_changed && rules.is_empty() {
+                            *schema = next;
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -3292,9 +3448,13 @@ impl Session {
             let [new] = new;
             row[c] = new;
         }
+        changed |= coerce_missing_for_type(&mut col, using.is_some());
         let is_generated = col.generated_expr.is_some();
         let (schema_changed, rules) =
             self.apply_column_type_metadata(schema, c, col, is_other_type)?;
+        if rows.is_empty() {
+            schema.clear_missing_defaults();
+        }
         changed |= schema_changed;
         if !changed && rules.is_empty() {
             return Ok(());
@@ -3333,6 +3493,7 @@ impl Session {
                 return Err(SqlError::check_violation(schema, &name, row));
             }
         }
+        schema.clear_missing_defaults();
         self.rewrite_rows(wb, schema, rows, false).map(drop)
     }
 
@@ -3842,6 +4003,7 @@ impl Session {
                         }
                     }
                 }
+                changed.clear_missing_defaults();
                 self.rewrite_rows(&mut wb, &changed, rows, false)?;
             } else if to_json(&table)? == to_json(&changed)? {
                 continue;

@@ -647,9 +647,13 @@ fn object_of(kind: CatalogKind, raw: &[u8], side: &Side<'_>) -> SqlResult<Object
             object.id = Some(t.id);
             object.lines = table_lines(&t, side)?;
             // `'x'` and `'x'::text` are the same default, and so are NULL and none.
+            // `missing` and `min_version` describe how rows are stored, not the schema.
+            t.min_version = None;
             for c in &mut t.columns {
                 let default = c.default_expr.as_ref().filter(|_| has_default(c));
                 c.default_expr = default.map(|e| shown_expr(e, c));
+                c.missing = None;
+                c.missing_value = None;
             }
             object.stored = json(&t);
         }
@@ -1335,6 +1339,9 @@ fn at(row: &[Value], column: usize) -> &Value {
 
 /// What `ADD COLUMN` gives the rows that are there already, unless it can differ between them.
 fn first_value(c: &ColumnDef) -> Option<Value> {
+    if let Some(missing) = &c.missing_value {
+        return Some(missing.clone());
+    }
     if c.auto_increment || c.identity.is_some() {
         return None;
     }

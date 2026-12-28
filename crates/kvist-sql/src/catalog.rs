@@ -23,9 +23,27 @@ use crate::pg_catalog::{VECTOR_ARRAY_OID, VECTOR_OID, enum_array_type_oid, enum_
 use crate::plpgsql::{TriggerLevel, TriggerTime};
 use crate::same_names::{Stored, settle_own, settle_query};
 use crate::types::{
-    Columns, DataType, Value, decode_row, decode_row_into_mask, decode_row_single, encode_sort_key,
-    row_column_is_null, row_not_loaded, sort_key_value_len, split_shortened,
+    Columns, DataType, Value, decode_missing_value, decode_row, decode_row_into_mask,
+    decode_row_single, encode_sort_key, row_column_is_null, row_not_loaded, sort_key_value_len,
+    split_shortened,
 };
+
+/// Highest table catalog format version this build can read.
+/// - Absent / `1`: v0.3.2 and earlier.
+/// - `2`: tables with `ColumnDef.missing` defaults (serialized with `"stored_columns"`).
+pub const MAX_TABLE_FORMAT_VERSION: u32 = 2;
+const TABLE_FORMAT_VERSION_MISSING: u32 = 2;
+
+fn check_min_version(name: &str, min_version: Option<u32>) -> SqlResult<()> {
+    if let Some(v) = min_version
+        && v > MAX_TABLE_FORMAT_VERSION
+    {
+        return Err(SqlError::feature_not_supported(format!(
+            "table \"{name}\" uses catalog format version {v}, which requires a newer version of Kvist"
+        )));
+    }
+    Ok(())
+}
 
 pub const PREFIX_CAT_TABLE: &[u8] = b"\x01cat/tbl/";
 pub const PREFIX_CAT_VIEW: &[u8] = b"\x01cat/view/";
@@ -272,13 +290,14 @@ impl IndexSchema {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct TableSchema {
     pub id: u32,
     /// Empty while reading an entry from before there were schemas: see [`read_table`].
     #[serde(default)]
     pub schema: String,
     pub name: String,
+    #[serde(alias = "stored_columns")]
     pub columns: Vec<ColumnDef>,
     /// Column indices forming the PRIMARY KEY. If empty, an implicit hidden rowid (`u64`) is used.
     pub primary_key: Vec<usize>,
@@ -314,6 +333,107 @@ pub struct TableSchema {
     /// Whether the times in expressions have an offset: see [`crate::stored_times`].
     #[serde(default)]
     pub has_offsets: bool,
+    /// Minimum catalog format version required to read this table. Omitted for v1 tables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_version: Option<u32>,
+}
+
+impl Serialize for TableSchema {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct TableSchemaRef<'a> {
+            id: u32,
+            schema: &'a str,
+            name: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            columns: Option<&'a [ColumnDef]>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            stored_columns: Option<&'a [ColumnDef]>,
+            primary_key: &'a [usize],
+            pk_name: &'a Option<String>,
+            #[serde(skip_serializing_if = "<[String]>::is_empty")]
+            pk_include: &'a [String],
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            pk_deferrable: bool,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            pk_initially_deferred: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pk_index_id: Option<u32>,
+            unique_constraints: &'a [Vec<usize>],
+            unique_names: &'a [String],
+            foreign_keys: &'a [ForeignKeyConstraint],
+            check_constraints: &'a [Expr],
+            check_names: &'a [String],
+            #[serde(skip_serializing_if = "all_true")]
+            check_validated: &'a [bool],
+            indexes: &'a [IndexSchema],
+            #[serde(skip_serializing_if = "<[TriggerSchema]>::is_empty")]
+            triggers: &'a [TriggerSchema],
+            has_offsets: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            min_version: Option<u32>,
+        }
+
+        let Self {
+            id,
+            schema,
+            name,
+            columns,
+            primary_key,
+            pk_name,
+            pk_include,
+            pk_deferrable,
+            pk_initially_deferred,
+            pk_index_id,
+            unique_constraints,
+            unique_names,
+            foreign_keys,
+            check_constraints,
+            check_names,
+            check_validated,
+            indexes,
+            triggers,
+            has_offsets,
+            min_version,
+        } = self;
+        let has_missing = self.has_missing_defaults();
+        let (columns_field, stored_columns_field) = match has_missing {
+            true => (None, Some(columns.as_slice())),
+            false => (Some(columns.as_slice()), None),
+        };
+        let min_version = match has_missing {
+            true => Some(
+                min_version
+                    .unwrap_or(TABLE_FORMAT_VERSION_MISSING)
+                    .max(TABLE_FORMAT_VERSION_MISSING),
+            ),
+            false => *min_version,
+        };
+        TableSchemaRef {
+            id: *id,
+            schema,
+            name,
+            columns: columns_field,
+            stored_columns: stored_columns_field,
+            primary_key,
+            pk_name,
+            pk_include,
+            pk_deferrable: *pk_deferrable,
+            pk_initially_deferred: *pk_initially_deferred,
+            pk_index_id: *pk_index_id,
+            unique_constraints,
+            unique_names,
+            foreign_keys,
+            check_constraints,
+            check_names,
+            check_validated,
+            indexes,
+            triggers,
+            has_offsets: *has_offsets,
+            min_version,
+        }
+        .serialize(serializer)
+    }
 }
 
 /// A trigger of a table or view.
@@ -852,7 +972,22 @@ impl TableSchema {
             indexes,
             triggers: Vec::new(),
             has_offsets: true,
+            min_version: None,
         })
+    }
+
+    /// Whether any column stores a catalog default value for older short rows.
+    pub fn has_missing_defaults(&self) -> bool {
+        self.columns.iter().any(|c| c.missing.is_some())
+    }
+
+    /// Clear all catalog-stored missing defaults after every row has been rewritten at full width.
+    pub fn clear_missing_defaults(&mut self) {
+        for c in &mut self.columns {
+            c.missing = None;
+            c.missing_value = None;
+        }
+        self.min_version = None;
     }
 
     /// Whether rows are keyed directly by `primary_key` in KV (false when keyless or deferrable PK).
@@ -1834,12 +1969,28 @@ pub(crate) fn read_table(raw: &[u8]) -> SqlResult<TableSchema> {
     #[cfg(test)]
     DECODED_TABLES.set(DECODED_TABLES.get() + 1);
     let mut table: TableSchema = from_json(raw)?;
+    check_min_version(&table.name, table.min_version)?;
     if table.schema.is_empty() {
         table.schema = default_public_schema();
         for col in &mut table.columns {
             use_first_storage_type(&mut col.data_type);
         }
         move_keys_of_dropped_columns(&mut table);
+    }
+    for col in &mut table.columns {
+        if let Some(hex) = &col.missing {
+            let mut val = decode_missing_value(hex)?;
+            if is_timestamp_type(&col.data_type) {
+                drop_time_zone(&mut val);
+            }
+            if col.data_type == DataType::Numeric {
+                to_numeric(&mut val);
+            }
+            if col.data_type.composite().is_some() {
+                restore_type(&mut val, &col.data_type);
+            }
+            col.missing_value = Some(val);
+        }
     }
     // Older versions stored names with a schema as they were written.
     let name = table.name.clone();
@@ -1949,9 +2100,17 @@ fn use_first_storage_type(data_type: &mut DataType) {
     }
 }
 
-/// Reads rows of a table that any version wrote.
-#[derive(Debug)]
-pub(crate) struct RowDecoder {
+fn is_timestamp_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Array(element) => is_timestamp_type(element),
+        other => *other == DataType::Timestamp,
+    }
+}
+
+/// Reads rows of a table that any version wrote, filling missing trailing columns with their
+/// catalog default (or `NULL`).
+#[derive(Debug, Clone)]
+pub struct RowDecoder {
     columns: usize,
     /// Older versions stored `timestamp` as `timestamptz`.
     timestamps: Vec<usize>,
@@ -1959,51 +2118,94 @@ pub(crate) struct RowDecoder {
     numbers: Vec<usize>,
     /// Columns with rows as values, whose types are not stored with them.
     composites: Vec<(usize, DataType)>,
+    /// Values for missing trailing columns. Empty when all missing columns are `NULL`.
+    missing: Vec<Value>,
+    /// Fast guard for single-column decode when no type fixups are needed.
+    needs_fix: bool,
 }
 
 impl RowDecoder {
     pub fn new(table: &TableSchema) -> Self {
-        fn is_timestamp(data_type: &DataType) -> bool {
-            match data_type {
-                DataType::Array(element) => is_timestamp(element),
-                other => *other == DataType::Timestamp,
-            }
-        }
         let types = || table.columns.iter().map(|c| &c.data_type).enumerate();
+        let timestamps: Vec<usize> = types()
+            .filter(|(_, t)| is_timestamp_type(t))
+            .map(|(i, _)| i)
+            .collect();
+        let numbers: Vec<usize> = types()
+            .filter(|(_, t)| **t == DataType::Numeric)
+            .map(|(i, _)| i)
+            .collect();
+        let composites: Vec<(usize, DataType)> = types()
+            .filter(|(_, t)| t.composite().is_some())
+            .map(|(i, t)| (i, t.clone()))
+            .collect();
+        let has_missing = table
+            .columns
+            .iter()
+            .any(|c| c.missing_value.is_some() || c.missing.is_some());
+        let missing = if has_missing {
+            table
+                .columns
+                .iter()
+                .map(|c| {
+                    if let Some(v) = &c.missing_value {
+                        v.clone()
+                    } else if let Some(hex) = &c.missing {
+                        decode_missing_value(hex).unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let needs_fix = !timestamps.is_empty() || !numbers.is_empty() || !composites.is_empty();
         Self {
             columns: table.columns.len(),
-            timestamps: types()
-                .filter(|(_, t)| is_timestamp(t))
-                .map(|(i, _)| i)
-                .collect(),
-            numbers: types()
-                .filter(|(_, t)| **t == DataType::Numeric)
-                .map(|(i, _)| i)
-                .collect(),
-            composites: types()
-                .filter(|(_, t)| t.composite().is_some())
-                .map(|(i, t)| (i, t.clone()))
-                .collect(),
+            timestamps,
+            numbers,
+            composites,
+            missing,
+            needs_fix,
+        }
+    }
+
+    #[inline]
+    fn missing_at(&self, column: usize) -> Value {
+        match self.missing.get(column) {
+            Some(v) => v.clone(),
+            None => Value::Null,
         }
     }
 
     /// Leaves floats in `numeric` columns as they are. Keys of the first version are for those.
     pub fn with_old_numbers(mut self) -> Self {
         self.numbers.clear();
+        self.needs_fix = !self.timestamps.is_empty() || !self.composites.is_empty();
         self
     }
 
     pub fn decode(&self, raw: &[u8]) -> SqlResult<Vec<Value>> {
         self.check_width(raw)?;
         let mut row = decode_row(raw).or_else(|e| self.decode_fast_insert(raw).ok_or(e))?;
-        row.resize(self.columns, Value::Null);
-        self.fix_numbers(&mut row);
-        self.fix(&mut row);
+        if row.len() < self.columns {
+            if self.missing.is_empty() {
+                row.resize(self.columns, Value::Null);
+            } else {
+                let start = row.len();
+                row.extend(self.missing[start..self.columns].iter().cloned());
+            }
+        }
+        if self.needs_fix {
+            self.fix_numbers(&mut row);
+            self.fix(&mut row);
+        }
         Ok(row)
     }
 
-    /// Returns how many of the columns the row has. Merges of older versions could leave out the
-    /// last ones, which are NULL then.
+    /// Returns how many of the columns the row has. Older rows may omit trailing columns, which
+    /// then take their catalog `missing` value (or `NULL`).
     #[inline]
     fn check_width(&self, raw: &[u8]) -> SqlResult<usize> {
         let count = (split_shortened(raw).0.first_chunk()).map(|n| u16::from_le_bytes(*n) as usize);
@@ -2057,15 +2259,27 @@ impl RowDecoder {
             }
         };
         // `out` may still hold another row.
-        for c in width..max_col {
-            if mask[c] {
-                out[c] = Value::Null;
+        if width < max_col {
+            if self.missing.is_empty() {
+                for c in width..max_col {
+                    if mask[c] {
+                        out[c] = Value::Null;
+                    }
+                }
+            } else {
+                for c in width..max_col {
+                    if mask[c] {
+                        out[c] = self.missing[c].clone();
+                    }
+                }
             }
         }
         if has_floats {
             self.fix_numbers(out);
         }
-        self.fix(out);
+        if self.needs_fix {
+            self.fix(out);
+        }
         Ok(())
     }
 
@@ -2077,20 +2291,26 @@ impl RowDecoder {
     }
 
     /// See [`decode_row_single`].
+    #[inline]
     pub fn decode_single(&self, raw: &[u8], column: usize) -> SqlResult<Value> {
-        self.check_width(raw)?;
+        let width = self.check_width(raw)?;
+        if column >= width {
+            return Ok(self.missing_at(column));
+        }
         let mut value = decode_row_single(raw, column).or_else(|e| {
             let row = self.decode_fast_insert(raw);
             row.and_then(|r| r.into_iter().nth(column)).ok_or(e)
         })?;
-        if self.timestamps.contains(&column) {
-            drop_time_zone(&mut value);
-        }
-        if self.numbers.contains(&column) {
-            to_numeric(&mut value);
-        }
-        if let Some((_, ty)) = self.composites.iter().find(|(c, _)| *c == column) {
-            restore_type(&mut value, ty);
+        if self.needs_fix {
+            if self.timestamps.contains(&column) {
+                drop_time_zone(&mut value);
+            }
+            if self.numbers.contains(&column) {
+                to_numeric(&mut value);
+            }
+            if let Some((_, ty)) = self.composites.iter().find(|(c, _)| *c == column) {
+                restore_type(&mut value, ty);
+            }
         }
         Ok(value)
     }
@@ -2100,8 +2320,7 @@ impl RowDecoder {
     pub fn is_null(&self, raw: &[u8], column: usize) -> SqlResult<bool> {
         let width = self.check_width(raw)?;
         if column >= width {
-            // Missing trailing columns read as NULL today.
-            return Ok(true);
+            return Ok(self.missing_at(column).is_null());
         }
         row_column_is_null(raw, column).or_else(|e| {
             let row = self.decode_fast_insert(raw).ok_or(e)?;
@@ -2111,16 +2330,22 @@ impl RowDecoder {
 
     fn fix_numbers(&self, row: &mut [Value]) {
         for &c in &self.numbers {
-            to_numeric(&mut row[c]);
+            if let Some(v) = row.get_mut(c) {
+                to_numeric(v);
+            }
         }
     }
 
     fn fix(&self, row: &mut [Value]) {
         for &c in &self.timestamps {
-            drop_time_zone(&mut row[c]);
+            if let Some(v) = row.get_mut(c) {
+                drop_time_zone(v);
+            }
         }
         for (c, ty) in &self.composites {
-            restore_type(&mut row[*c], ty);
+            if let Some(v) = row.get_mut(*c) {
+                restore_type(v, ty);
+            }
         }
     }
 }
@@ -2378,6 +2603,7 @@ pub(crate) struct TableHead {
     #[serde(default)]
     pub schema: String,
     pub name: String,
+    #[serde(alias = "stored_columns")]
     pub columns: Vec<ColumnHead>,
     #[serde(deserialize_with = "count")]
     pub primary_key: usize,
@@ -2396,6 +2622,8 @@ pub(crate) struct TableHead {
     pk_index_id: Option<u32>,
     #[serde(default, deserialize_with = "count")]
     pub triggers: usize,
+    #[serde(default)]
+    min_version: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2450,6 +2678,7 @@ fn count<'de, D: Deserializer<'de>>(list: D) -> Result<usize, D::Error> {
 impl TableHead {
     fn read(raw: &[u8]) -> SqlResult<Self> {
         let mut head: Self = from_json(raw)?;
+        check_min_version(&head.name, head.min_version)?;
         if head.schema.is_empty() {
             head = Self::of(&read_table(raw)?);
         }
@@ -2497,6 +2726,7 @@ impl TableHead {
             indexes: t.indexes.iter().map(index).collect(),
             triggers: t.triggers.len(),
             pk_index_id: t.pk_index_id,
+            min_version: t.min_version,
         }
     }
 
@@ -3230,5 +3460,131 @@ mod tests {
             let refused = SqlError::too_complex().to_string();
             assert_eq!(saved.unwrap().unwrap_err().to_string(), refused, "{expr}");
         }
+    }
+
+    #[test]
+    fn stored_columns_barrier_and_min_version_checks() {
+        let Statement::CreateTable(create) =
+            parse_sql("CREATE TABLE items (id INT PRIMARY KEY, active BOOL)")
+                .unwrap()
+                .remove(0)
+        else {
+            panic!()
+        };
+        let mut table =
+            TableSchema::from_create(1, "items".into(), create.columns, create.table_constraints)
+                .unwrap();
+
+        // Normal tables serialize `"columns"` and omit `"stored_columns"` / `"min_version"`.
+        let plain = String::from_utf8(to_json(&table).unwrap()).unwrap();
+        assert!(plain.contains("\"columns\":"));
+        assert!(!plain.contains("\"stored_columns\":"));
+        assert!(!plain.contains("\"min_version\":"));
+
+        // Tables with a `missing` value serialize `"stored_columns"` (omitting `"columns"`)
+        // and `"min_version":2` so versions before PR A reject them cleanly.
+        table.columns[1].set_missing(Value::Bool(true));
+        let with_missing = to_json(&table).unwrap();
+        let text = String::from_utf8(with_missing.clone()).unwrap();
+        assert!(text.contains("\"stored_columns\":"));
+        assert!(!text.contains("\"columns\":"));
+        assert!(text.contains("\"min_version\":2"));
+
+        // Both `read_table` and `TableHead::read` accept `"stored_columns"` and pre-decode `missing`.
+        let loaded = read_table(&with_missing).unwrap();
+        assert_eq!(loaded.columns[1].missing_value, Some(Value::Bool(true)));
+        let head = TableHead::read(&with_missing).unwrap();
+        assert_eq!(head.columns.len(), 2);
+
+        // Clearing missing defaults restores `"columns"` and omits `"min_version"`.
+        table.clear_missing_defaults();
+        let cleared = String::from_utf8(to_json(&table).unwrap()).unwrap();
+        assert!(cleared.contains("\"columns\":"));
+        assert!(!cleared.contains("\"stored_columns\":"));
+        assert!(!cleared.contains("\"min_version\":"));
+
+        // Future `min_version` fails with a clear error in both `read_table` and `TableHead::read`.
+        table.min_version = Some(MAX_TABLE_FORMAT_VERSION + 1);
+        let future = to_json(&table).unwrap();
+        let err = read_table(&future).unwrap_err();
+        assert_eq!(err.sqlstate(), "0A000");
+        assert!(
+            err.to_string()
+                .contains("requires a newer version of Kvist"),
+            "unexpected error: {err}"
+        );
+        let head_err = TableHead::read(&future).unwrap_err();
+        assert_eq!(head_err.sqlstate(), "0A000");
+        assert!(
+            head_err
+                .to_string()
+                .contains("requires a newer version of Kvist"),
+            "unexpected head error: {head_err}"
+        );
+    }
+
+    /// Every schema-aware row reader in `kvist-sql`, `kvist-wire`, and `kvist-db` must go through
+    /// `RowDecoder`, never calling raw `decode_row*` directly.
+    #[test]
+    fn every_row_reader_uses_row_decoder() {
+        use std::path::Path;
+
+        fn check_dir(root: &Path, dir: &Path, violations: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    check_dir(root, &path, violations);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let rel = path.strip_prefix(root).unwrap().to_string_lossy();
+                // Allowed definitions and central decoder implementation.
+                if matches!(
+                    rel.as_ref(),
+                    "kvist-sql/src/types.rs" | "kvist-sql/src/catalog.rs"
+                ) || rel.ends_with("_tests.rs")
+                {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&path).unwrap();
+                // Stop scanning at `#[cfg(test)]` so unit tests in source files can test helpers.
+                let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+                for (lineno, line) in prod.lines().enumerate() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with("//") {
+                        continue;
+                    }
+                    for pat in ["decode_row(", "decode_row_into_mask(", "decode_row_single("] {
+                        if let Some(pos) = line.find(pat) {
+                            let prev = pos.checked_sub(1).and_then(|i| line.as_bytes().get(i));
+                            // Ignore method calls like `schema.decode_row(&raw)` (preceded by `.`).
+                            if prev != Some(&b'.') {
+                                violations.push(format!("{rel}:{}: {trimmed}", lineno + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let crates_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut violations = Vec::new();
+        for krate in ["kvist-sql", "kvist-wire", "kvist-db"] {
+            check_dir(
+                crates_root,
+                &crates_root.join(krate).join("src"),
+                &mut violations,
+            );
+        }
+        assert!(
+            violations.is_empty(),
+            "raw row decoders called outside RowDecoder:\n{}",
+            violations.join("\n")
+        );
     }
 }

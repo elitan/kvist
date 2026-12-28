@@ -271,6 +271,8 @@ impl Session {
             generated_expr: None,
             identity: None,
             sequence_options: None,
+            missing: None,
+            missing_value: None,
         };
         TableSchema {
             pk_include: Vec::new(),
@@ -292,6 +294,7 @@ impl Session {
             indexes: Vec::new(),
             triggers: view.triggers,
             has_offsets: view.has_offsets,
+            min_version: None,
         }
     }
 
