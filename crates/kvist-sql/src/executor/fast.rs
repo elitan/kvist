@@ -133,16 +133,12 @@ impl Session {
         let plain_tx = self.tx.as_ref().is_none_or(|tx| {
             !tx.aborted && tx.isolation == IsolationLevel::ReadCommitted && !tx.track_reads
         });
-        plain_tx
-            && self.is_default_database()
-            && !self.is_as_of_pinned()
-            && !self.is_tracking_reads()
-            && !self.has_staged_ddl()
+        plain_tx && !self.is_as_of_pinned() && !self.is_tracking_reads() && !self.has_staged_ddl()
     }
 
     /// May fast-path writes run without falling back to `execute_stmt`?
     pub fn allows_fast_write(&self) -> bool {
-        self.allows_fast_path() && !self.is_read_only_tx()
+        self.allows_fast_path() && self.is_default_database() && !self.is_read_only_tx()
     }
 
     /// Point read of the newest version of a row, or the one written by the open transaction.
@@ -157,9 +153,22 @@ impl Session {
         if let Some(tx) = &mut self.tx {
             tx.used = true;
         }
-        let row = match self.tx.as_ref().and_then(|tx| tx.overlay.get(key)) {
+        let mut stack_key = [0u8; 64];
+        let heap_key;
+        let physical_key: &[u8] = if self.db_prefix.is_empty() {
+            key
+        } else if self.db_prefix.len() + key.len() <= stack_key.len() {
+            let p = self.db_prefix.len();
+            stack_key[..p].copy_from_slice(&self.db_prefix);
+            stack_key[p..p + key.len()].copy_from_slice(key);
+            &stack_key[..p + key.len()]
+        } else {
+            heap_key = self.scope_physical_key(key);
+            &heap_key
+        };
+        let row = match self.tx.as_ref().and_then(|tx| tx.overlay.get(physical_key)) {
             Some(written) => written.as_deref().map(f),
-            None => match self.store.get_with(&self.branch, key, f) {
+            None => match self.store.get_with(&self.branch, physical_key, f) {
                 Ok(row) => row,
                 Err(e) => {
                     self.fail_transaction();
@@ -170,6 +179,16 @@ impl Session {
         // Checked last: a reader never sees a new schema's rows with the old version.
         let row = (self.catalog_version() == catalog_ver).then_some(row);
         self.on_own_branch(Ok(row))
+    }
+
+    /// Fast empty result (e.g. `LIMIT 0` or `OFFSET >= 1` on a single-row lookup).
+    /// Returns `Ok(false)` if the schema has changed since `catalog_ver`.
+    pub fn fast_no_rows(&mut self, catalog_ver: u64) -> SqlResult<bool> {
+        self.check_transaction_timeout()?;
+        if let Some(tx) = &mut self.tx {
+            tx.used = true;
+        }
+        self.on_own_branch(Ok(self.catalog_version() == catalog_ver))
     }
 
     /// Lock a row for the next `fast_update`. Returns what to wait for if it is taken.
