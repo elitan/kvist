@@ -1520,8 +1520,8 @@ impl StoreCore {
             {
                 break;
             }
-            let _file = self.writeback.pause()?;
-            self.cache.flush_dirty(&*self.data_io)?;
+            let file = self.writeback.pause()?;
+            self.writeback.flush(&file)?;
             if self.cache.dirty_count() < self.config.online_checkpoint.min_dirty_pages {
                 break;
             }
@@ -1530,12 +1530,12 @@ impl StoreCore {
     }
 
     fn checkpoint_inner(&self, ws: &mut WriteState, history: Option<WrittenHistory>) -> Result<()> {
-        let _file = self.writeback.pause()?;
+        let file = self.writeback.pause()?;
         let (meta_page, meta_len, meta_pages) = self.write_meta(ws, history)?;
 
         // 1. Flush and sync all dirty CoW data + meta pages to data file (readers continue uninterrupted!).
         // The sync also covers what was written in advance.
-        self.cache.flush_dirty(&*self.data_io)?;
+        self.writeback.flush(&file)?;
 
         // 2. Flip inactive dual-superblock atomically. A crash before the end of this leaves the
         // other superblock and the WAL.

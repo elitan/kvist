@@ -935,12 +935,9 @@ impl PageCache {
     ///
     /// Pages without a successful sync stay dirty, and so in memory, if this fails: after a failed
     /// sync, the disk may have any version of them.
-    pub fn flush_dirty(&self, io: &dyn StorageIo) -> Result<usize> {
-        self.flush_dirty_and(io, || {})
-    }
-
-    /// Like `flush_dirty`. Calls `synced` after each sync, when its pages are not dirty anymore.
-    pub fn flush_dirty_and(&self, io: &dyn StorageIo, synced: impl Fn()) -> Result<usize> {
+    ///
+    /// Calls `synced` after each sync, when its pages are not dirty any more.
+    pub fn flush_dirty(&self, io: &dyn StorageIo, synced: impl Fn()) -> Result<()> {
         let mut dirty: Vec<(PageId, Arc<Page>)> = Vec::new();
         for s in self.shards.iter() {
             let shard = s.0.read();
@@ -950,10 +947,11 @@ impl PageCache {
         dirty.sort_unstable_by_key(|(id, _)| *id);
 
         let mut buf = Vec::with_capacity(MAX_WRITE_PAGES * PAGE_SIZE);
+        let mut dirty = dirty.into_iter();
         // Also sync if there is nothing: the caller may have written something itself.
-        let nothing: &[_] = &[];
-        let parts = dirty.chunks(PAGES_PER_SYNC);
-        for part in parts.chain(dirty.is_empty().then_some(nothing)) {
+        loop {
+            // Let go of these at the end of the round: writers go on, and need the memory.
+            let part: Vec<_> = dirty.by_ref().take(PAGES_PER_SYNC).collect();
             for run in part.chunk_by(|(a, _), (b, _)| a + 1 == *b) {
                 for run in run.chunks(MAX_WRITE_PAGES) {
                     buf.clear();
@@ -965,7 +963,7 @@ impl PageCache {
             }
             io.sync()?;
 
-            for (id, page) in part {
+            for (id, page) in &part {
                 let mut shard = self.shard(*id).write();
                 let promote = if let Some(entry) = shard.pages.get_mut(id)
                     && entry.dirty
@@ -987,9 +985,12 @@ impl PageCache {
                 }
             }
             synced();
+            if dirty.len() == 0 {
+                break;
+            }
         }
         self.budget.make_room();
-        Ok(dirty.len())
+        Ok(())
     }
 }
 
@@ -1071,7 +1072,7 @@ pub(crate) mod tests {
             page.set_payload_len(1);
             cache.put_dirty(pid, page);
         }
-        cache.flush_dirty(&io).unwrap();
+        cache.flush_dirty(&io, || {}).unwrap();
         io
     }
 
@@ -1136,7 +1137,7 @@ pub(crate) mod tests {
         assert!((900..=1_000).contains(&counted(&budget).0));
         check_counts(&budget, &[&load, &other]);
 
-        load.flush_dirty(&io).unwrap();
+        load.flush_dirty(&io, || {}).unwrap();
         assert_eq!(counted(&budget).1, 0);
         assert!((3_600..=4_000).contains(&counted(&budget).0));
         check_counts(&budget, &[&load, &other]);
@@ -1171,7 +1172,7 @@ pub(crate) mod tests {
                         }
                         // Only one thread at a time may write the pages of a cache.
                         if t < 2 && i % 500 == 0 {
-                            caches[t as usize].flush_dirty(io).unwrap();
+                            caches[t as usize].flush_dirty(io, || {}).unwrap();
                         }
                         // 4 threads can be past the check at the same time.
                         // A flush can make all dirty pages clean at once.
@@ -1184,7 +1185,7 @@ pub(crate) mod tests {
         });
         check_counts(&budget, &[&caches[0], &caches[1]]);
         for cache in &caches {
-            cache.flush_dirty(&io).unwrap();
+            cache.flush_dirty(&io, || {}).unwrap();
         }
         check_counts(&budget, &[&caches[0], &caches[1]]);
         assert!(counted(&budget).0 <= 600);
@@ -1222,7 +1223,7 @@ pub(crate) mod tests {
                 cache.remove(pid);
                 cache.put_dirty(pid, Page::new(PageKind::Leaf, 1));
             }
-            cache.flush_dirty(&io).unwrap();
+            cache.flush_dirty(&io, || {}).unwrap();
         }
         let queued = |s: &PaddedShard| {
             let shard = s.0.read();
