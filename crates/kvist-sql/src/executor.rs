@@ -4000,6 +4000,53 @@ impl Session {
         })
     }
 
+    /// Like [`Self::fold_keyed_range_until`], always running sequentially on the current thread
+    /// (used for bounded early-stop prefix probes such as `SELECT DISTINCT ... LIMIT k`).
+    fn fold_key_range_until_seq<Acc: Send>(
+        &self,
+        (start, end): EncodedRange,
+        columns: Option<&Columns<'_>>,
+        init: impl Fn() -> Acc + Sync,
+        fold: impl Fn(&mut Acc, &[u8]) -> SqlResult<bool> + Sync,
+    ) -> SqlResult<Vec<Acc>> {
+        if limits_scans() || cfg!(test) {
+            self.spend_scan((start.as_deref(), end.as_deref()))?;
+        }
+        let interrupt = &*self.interrupt;
+        let fold = |acc: &mut Acc, _: &[u8], raw: &[u8]| {
+            interrupt.tick()?;
+            fold(acc, raw)
+        };
+        let shorten = columns.map(|c| |row: &mut ValueReader<'_>| c.shorten(row));
+        let shorten = shorten.as_ref().map(|s| s as &Shorten<'_>);
+        let [start, end] = [start, end].map(|k| k.map(|k| self.scope_physical_key(&k)));
+        let range = (start.as_deref(), end.as_deref());
+        let parts = match &self.tx {
+            Some(tx) => {
+                tx.record_range(range.0, range.1);
+                let before = self.overlay_before();
+                let overlay = before.as_deref().unwrap_or(&tx.overlay);
+                fold_rows_until(&tx.snapshot, overlay, range, shorten, 1, true, init, fold)?
+            }
+            None => {
+                let snap = self.statement_snapshot()?.0;
+                fold_rows_until(
+                    &snap,
+                    &OverlayMap::new(),
+                    range,
+                    shorten,
+                    1,
+                    true,
+                    init,
+                    fold,
+                )?
+            }
+        };
+        // A short scan may not hit `interrupt.tick()`'s check threshold.
+        self.interrupt.check()?;
+        Ok(parts)
+    }
+
     /// Like [`Self::fold_keyed_range`], stopping a worker when `fold` returns `Ok(false)`.
     #[allow(clippy::too_many_arguments)]
     fn fold_keyed_range_until<Acc: Send>(
@@ -4025,8 +4072,8 @@ impl Session {
         let range = (start.as_deref(), end.as_deref());
         let single_core =
             self.limits.tier == BranchTier::Standard && self.interrupt.is_protected_active();
-        if let Some(snap) = snapshot {
-            return fold_rows_until(
+        let parts = if let Some(snap) = snapshot {
+            fold_rows_until(
                 snap,
                 &OverlayMap::new(),
                 range,
@@ -4035,38 +4082,42 @@ impl Session {
                 single_core,
                 init,
                 fold,
-            );
-        }
-        match &self.tx {
-            Some(tx) => {
-                tx.record_range(range.0, range.1);
-                let before = self.overlay_before();
-                let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                fold_rows_until(
-                    &tx.snapshot,
-                    overlay,
-                    range,
-                    shorten,
-                    row_cost,
-                    single_core,
-                    init,
-                    fold,
-                )
+            )?
+        } else {
+            match &self.tx {
+                Some(tx) => {
+                    tx.record_range(range.0, range.1);
+                    let before = self.overlay_before();
+                    let overlay = before.as_deref().unwrap_or(&tx.overlay);
+                    fold_rows_until(
+                        &tx.snapshot,
+                        overlay,
+                        range,
+                        shorten,
+                        row_cost,
+                        single_core,
+                        init,
+                        fold,
+                    )?
+                }
+                None => {
+                    let snap = self.statement_snapshot()?.0;
+                    fold_rows_until(
+                        &snap,
+                        &OverlayMap::new(),
+                        range,
+                        shorten,
+                        row_cost,
+                        single_core,
+                        init,
+                        fold,
+                    )?
+                }
             }
-            None => {
-                let snap = self.statement_snapshot()?.0;
-                fold_rows_until(
-                    &snap,
-                    &OverlayMap::new(),
-                    range,
-                    shorten,
-                    row_cost,
-                    single_core,
-                    init,
-                    fold,
-                )
-            }
-        }
+        };
+        // A thread with fewer rows than `WORK_PER_CHECK / WORK_PER_ROW` did not look.
+        self.interrupt.check()?;
+        Ok(parts)
     }
 
     /// Stream all rows of `table` in key order on this thread, stopping when `f` returns `false`.
@@ -6915,50 +6966,69 @@ impl Session {
         if streaming_agg_tests::DISABLE_STREAMING_AGG.get() {
             return Ok(None);
         }
+        let is_agg = has_aggregates(sel);
+        let is_plain_distinct = !is_agg && sel.distinct && sel.distinct_on.is_empty();
         if !self.outer().is_empty()
             || self.read_all_columns.get()
-            || !has_aggregates(sel)
+            || (!is_agg && !is_plain_distinct)
             || !sel.is_plain_group_by()
             || self.is_tracking_reads()
             || self.needs_ctid.get()
-            || sel.distinct
-            || sel.having.is_some()
+            || !sel.distinct_on.is_empty()
             || sel.from.len() != 1
             || !sel.joins.is_empty()
+            || (is_plain_distinct && sel.projection.is_empty())
         {
             return Ok(None);
         }
-        for item in &sel.projection {
-            if let SelectItem::Expr { expr, .. } = item {
-                let mut aggs = Vec::new();
-                collect_aggregates(expr, &mut aggs);
-                if contains_grouping(expr) || contains_window(expr) || contains_srf(expr) {
-                    return Ok(None);
+        let check_agg_expr = |expr: &Expr| -> bool {
+            let mut aggs = Vec::new();
+            collect_aggregates(expr, &mut aggs);
+            if contains_grouping(expr) || contains_window(expr) || contains_srf(expr) {
+                return false;
+            }
+            for a in &aggs {
+                if takes_pairs(a, &RowEnv::empty(params, &self.branch)) {
+                    return false;
                 }
-                for a in &aggs {
-                    if takes_pairs(a, &RowEnv::empty(params, &self.branch)) {
-                        return Ok(None);
-                    }
-                    if let Expr::Function {
-                        name,
-                        filter,
-                        order_by,
-                        ..
-                    } = a
+                if let Expr::Function {
+                    name,
+                    filter,
+                    order_by,
+                    ..
+                } = a
+                {
+                    let l = name.to_ascii_lowercase();
+                    if filter.is_some()
+                        || !order_by.is_empty()
+                        || matches!(
+                            l.as_str(),
+                            "json_agg" | "jsonb_agg" | "json_object_agg" | "jsonb_object_agg"
+                        )
                     {
-                        let l = name.to_ascii_lowercase();
-                        if filter.is_some()
-                            || !order_by.is_empty()
-                            || matches!(
-                                l.as_str(),
-                                "json_agg" | "jsonb_agg" | "json_object_agg" | "jsonb_object_agg"
-                            )
-                        {
-                            return Ok(None);
-                        }
+                        return false;
                     }
                 }
             }
+            true
+        };
+        for item in &sel.projection {
+            match item {
+                SelectItem::Expr { expr, .. } => {
+                    if !check_agg_expr(expr) {
+                        return Ok(None);
+                    }
+                    if is_plain_distinct && contains_subquery(expr) {
+                        return Ok(None);
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+        if let Some(h) = &sel.having
+            && !check_agg_expr(h)
+        {
+            return Ok(None);
         }
         let TableFactor::Table {
             schema: of_schema,
@@ -7004,24 +7074,45 @@ impl Session {
         let resolved = self.resolve_select(sel, &col_bindings, &col_types, ctes)?;
         let sel = &*resolved;
 
-        // The general path reports errors, and knows about columns that depend on the primary key.
-        let Ok(group_by) = resolve_group_by(sel, &col_bindings) else {
-            return Ok(None);
-        };
-        let grouping = Grouping::new(&group_by, &col_bindings);
-        if grouping.check_output(&sel.projection).is_err() {
-            return Ok(None);
-        }
-
-        // Collect aggregate expressions and compile WHERE, GROUP BY, and AGG args!
-        let mut agg_exprs: Vec<Expr> = Vec::new();
-        for item in &sel.projection {
-            if let SelectItem::Expr { expr, .. } = item {
-                collect_aggregates(expr, &mut agg_exprs);
-            } else {
+        // For pure `SELECT DISTINCT e1, e2`, treat the projection expressions as the grouping keys.
+        let (group_by, agg_exprs): (Vec<Expr>, Vec<Expr>) = if is_plain_distinct {
+            let exprs: Vec<Expr> = sel
+                .projection
+                .iter()
+                .filter_map(|item| match item {
+                    SelectItem::Expr { expr, .. } => Some(expr.clone()),
+                    _ => None,
+                })
+                .collect();
+            (exprs, Vec::new())
+        } else {
+            // The general path reports errors, and knows about columns that depend on the primary key.
+            let Ok(group_by) = resolve_group_by(sel, &col_bindings) else {
+                return Ok(None);
+            };
+            let grouping = Grouping::new(&group_by, &col_bindings);
+            if grouping.check_output(&sel.projection).is_err() {
                 return Ok(None);
             }
-        }
+            if let Some(h) = &sel.having
+                && grouping.check(h).is_err()
+            {
+                return Ok(None);
+            }
+            let mut aggs = Vec::new();
+            for item in &sel.projection {
+                if let SelectItem::Expr { expr, .. } = item {
+                    collect_aggregates(expr, &mut aggs);
+                } else {
+                    return Ok(None);
+                }
+            }
+            if let Some(h) = &sel.having {
+                collect_aggregates(h, &mut aggs);
+            }
+            (group_by, aggs)
+        };
+        let grouping = Grouping::new(&group_by, &col_bindings);
 
         let combined_where = rls::combine_rls_and_where(rls_pred, sel.where_clause.as_ref());
         let where_clause = match &combined_where {
@@ -7086,36 +7177,49 @@ impl Session {
         if source.is_none() && ends.is_none() {
             return Ok(None);
         }
+        let mut mask = vec![false; schema.columns.len()];
         let where_c = match where_clause.as_deref() {
-            Some(_) if matches!(source, Some(AggSource::IndexCount(_))) => None,
+            Some(_) if matches!(source, Some(AggSource::IndexCount(_))) => StreamingWhere::None,
             Some(wc) => {
                 let mut conjuncts = Vec::new();
                 split_and_conjuncts(wc, &mut conjuncts);
-                let all = (self
-                    .compile_conditions(conjuncts, &col_bindings, params, None)
-                    .into_iter())
-                .fold(None, |all, (_, c)| first_table::and(all, c.clone()));
-                let Some(c) = all.and_then(|wc| compile_expr(&wc, &col_bindings, params)) else {
-                    return Ok(None);
-                };
-                Some(c)
+                let ordered = self.compile_conditions(conjuncts, &col_bindings, params, None);
+                let mut checks = Vec::with_capacity(ordered.len());
+                for (_, c) in &ordered {
+                    let Some(check) = join_groups::row_expr(c, &col_bindings, params) else {
+                        return Ok(None);
+                    };
+                    stream::mark_columns(&check.1, &col_bindings, &mut mask);
+                    checks.push(check);
+                }
+                let all_compiled = checks.iter().all(|c| c.0.is_some());
+                if all_compiled
+                    && let Some(combined) = checks
+                        .iter()
+                        .fold(None, |all, (_, c)| first_table::and(all, c.clone()))
+                    && let Some(ce) = compile_expr(&combined, &col_bindings, params)
+                {
+                    StreamingWhere::Compiled(ce)
+                } else {
+                    StreamingWhere::Checks(checks)
+                }
             }
-            None => None,
+            None => StreamingWhere::None,
         };
         let mut group_c = Vec::with_capacity(group_by.len());
         for ge in &group_by {
-            let Some(c) = compile_expr(ge, &col_bindings, params) else {
+            let Some(c) = join_groups::row_expr(ge, &col_bindings, params) else {
                 return Ok(None);
             };
             group_c.push(c);
         }
-        let mut agg_args_c: Vec<Option<CompiledExpr>> = Vec::with_capacity(agg_exprs.len());
+        let mut agg_args_c: Vec<Option<stream::Check>> = Vec::with_capacity(agg_exprs.len());
         for ae in &agg_exprs {
             if let Expr::Function { args, .. } = ae {
                 if matches!(args.first(), Some(Expr::Wildcard) | None) {
                     agg_args_c.push(None);
                 } else {
-                    let Some(c) = compile_expr(&args[0], &col_bindings, params) else {
+                    let Some(c) = join_groups::row_expr(&args[0], &col_bindings, params) else {
                         return Ok(None);
                     };
                     agg_args_c.push(Some(c));
@@ -7125,10 +7229,16 @@ impl Session {
             }
         }
 
-        // Compute the columns of a group's first row that the select list needs.
+        // Compute the columns of a group's first row that the select list or HAVING needs.
         let mut kept = Vec::new();
         if !group_by.is_empty() {
-            if grouping.may_use_whole_row(&sel.projection) {
+            let uses_whole = !is_plain_distinct
+                && (grouping.may_use_whole_row(&sel.projection)
+                    || sel
+                        .having
+                        .as_ref()
+                        .is_some_and(|h| grouping.expr_may_use_whole_row(h)));
+            if uses_whole {
                 kept.extend(0..schema.columns.len());
             } else {
                 let mut with_calls = col_bindings.clone();
@@ -7143,20 +7253,23 @@ impl Session {
                         );
                     }
                 }
+                if let Some(h) = &sel.having {
+                    stream::mark_columns(
+                        &rewrite_aggregates(h, &agg_exprs),
+                        &with_calls,
+                        &mut used,
+                    );
+                }
                 kept.extend((0..schema.columns.len()).filter(|c| used[*c]));
             }
         }
 
         // Compute exact projection-pushdown column mask!
-        let mut mask = vec![false; schema.columns.len()];
-        if let Some(wc) = &where_c {
-            wc.mark_cols(&mut mask);
-        }
         for gc in &group_c {
-            gc.mark_cols(&mut mask);
+            stream::mark_columns(&gc.1, &col_bindings, &mut mask);
         }
         for ac in agg_args_c.iter().flatten() {
-            ac.mark_cols(&mut mask);
+            stream::mark_columns(&ac.1, &col_bindings, &mut mask);
         }
         for &c in &kept {
             mask[c] = true;
@@ -7178,6 +7291,7 @@ impl Session {
             agg_args_c,
             kept,
             mask,
+            is_plain_distinct,
             sel: resolved,
         }))
     }
@@ -7291,10 +7405,39 @@ impl Session {
             AggSource::Scan(_, keys) => {
                 let decoder = RowDecoder::new(&agg.schema);
                 let max_col = agg.mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
-                self.fold_key_range(keys.clone(), Some(&columns), init, |acc, raw| {
-                    decoder.decode_into_mask(raw, &agg.mask, max_col, row(acc))?;
-                    fold(acc)
-                })
+                let has_interpreted = matches!(agg.where_c, StreamingWhere::Checks(_))
+                    || agg.group_c.iter().any(|c| c.0.is_none())
+                    || agg
+                        .agg_args_c
+                        .iter()
+                        .any(|c| c.as_ref().is_some_and(|c| c.0.is_none()));
+                if !has_interpreted {
+                    self.fold_key_range(keys.clone(), Some(&columns), init, |acc, raw| {
+                        decoder.decode_into_mask(raw, &agg.mask, max_col, row(acc))?;
+                        fold(acc)
+                    })
+                } else {
+                    let has_failed = std::sync::atomic::AtomicBool::new(false);
+                    self.fold_keyed_range(
+                        keys.clone(),
+                        None,
+                        Some(&columns),
+                        parallel_filter::ROW_COST,
+                        init,
+                        |acc, _, raw| {
+                            if has_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                                return Err(SqlError::internal("another thread has failed"));
+                            }
+                            let res = decoder
+                                .decode_into_mask(raw, &agg.mask, max_col, row(acc))
+                                .and_then(|()| fold(acc));
+                            if res.is_err() {
+                                has_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            res
+                        },
+                    )
+                }
             }
             AggSource::Lookup(plan, filter) => {
                 let view = self.base_view()?;
@@ -7330,6 +7473,7 @@ impl Session {
         agg: &StreamingAgg<'_>,
         params: &[Value],
         ctes: &CteMap,
+        distinct_limit: Option<usize>,
     ) -> SqlResult<Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>> {
         let StreamingAgg {
             schema,
@@ -7340,11 +7484,37 @@ impl Session {
             where_c,
             group_c,
             agg_args_c,
+            is_plain_distinct,
             ..
         } = agg;
         let outer = self.outer();
         let empty_env = RowEnv::empty(params, &self.branch);
+        let row_env = RowEnv {
+            col_names: col_bindings,
+            types: col_types,
+            ..empty_env
+        };
         let num_cols = schema.columns.len();
+        let where_holds = |row: &[Value]| -> SqlResult<bool> {
+            match where_c {
+                StreamingWhere::None => Ok(true),
+                StreamingWhere::Compiled(ce) => ce.eval_bool(row),
+                StreamingWhere::Checks(checks) => {
+                    for wc in checks {
+                        let ok = match &wc.0 {
+                            Some(compiled) => compiled.eval_bool(row)?,
+                            None => {
+                                join_groups::value_of(wc, row, &row_env)?.as_bool()? == Some(true)
+                            }
+                        };
+                        if !ok {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+            }
+        };
 
         if group_c.is_empty() {
             // Parallel Multi-Core Global Aggregation (TPC-H Q6!): lock-free B+Tree subtrees -> register accumulators!
@@ -7352,7 +7522,6 @@ impl Session {
                 .iter()
                 .map(|ae| make_agg_state(ae, &empty_env))
                 .collect();
-            let where_ref = where_c.as_ref();
             let agg_args_ref = agg_args_c;
             let at_ends = match &agg.ends {
                 Some(ends) => self.read_ends(ends, schema, params, init_states.clone())?,
@@ -7388,25 +7557,25 @@ impl Session {
                     states
                 }
                 (None, Some(source)) => {
-                    let partials = self.fold_agg_source(
+                    let partials = match self.fold_agg_source(
                         (agg, source),
                         params,
                         || (row_not_loaded(schema.id, num_cols), init_states.clone()),
                         |(scratch, _)| scratch,
                         |(scratch, states)| {
-                            if let Some(wc) = where_ref
-                                && !wc.eval_bool(scratch)?
-                            {
+                            if !where_holds(scratch)? {
                                 return Ok(());
                             }
                             for (st, ac) in states.iter_mut().zip(agg_args_ref.iter()) {
                                 match ac {
                                     None => st.update(&Value::Int64(1))?,
-                                    Some(ce) => {
-                                        if let Some(n) = ce.eval_i64(scratch) {
+                                    Some(arg) => {
+                                        if let Some(n) =
+                                            arg.0.as_ref().and_then(|ce| ce.eval_i64(scratch))
+                                        {
                                             st.update(&Value::Int64(n))?;
                                         } else {
-                                            let v = ce.eval_val(scratch)?;
+                                            let v = join_groups::value_of(arg, scratch, &row_env)?;
                                             st.update(&v)?;
                                         }
                                     }
@@ -7414,7 +7583,15 @@ impl Session {
                             }
                             Ok(())
                         },
-                    )?;
+                    ) {
+                        Ok(p) => p,
+                        // Let the sequential general path raise the exact error of the first
+                        // failing row in table order (while propagating cancel/store/column bugs).
+                        Err(e) => {
+                            self.if_retry_may_help(e)?;
+                            return Ok(None);
+                        }
+                    };
                     let mut states = init_states;
                     for (_, p_states) in partials {
                         for (dst, src) in states.iter_mut().zip(p_states) {
@@ -7430,19 +7607,32 @@ impl Session {
                 .map(AggState::finalize)
                 .collect::<SqlResult<_>>()?;
             let mut ext_names = col_bindings.clone();
+            let mut ext_types = col_types.clone();
             let mut ext_vals = vec![Value::Null; schema.columns.len()];
             for (i, val) in agg_results.into_iter().enumerate() {
+                let known = self.with_types(col_bindings, col_types, ctes, |env| {
+                    static_type(&agg_exprs[i], env)
+                });
                 ext_names.push((None, placeholder("agg", i)));
+                ext_types.push(known.unwrap_or_else(|| val.data_type()));
                 ext_vals.push(val);
             }
             let env = RowEnv {
                 col_names: &ext_names,
                 values: &ext_vals,
-                types: col_types,
+                types: &ext_types,
                 params,
                 active_branch: &self.branch,
                 outer: &outer,
             };
+            let cols = self.select_columns(&sel.projection, col_bindings, col_types, ctes);
+            if let Some(h) = &sel.having {
+                let rewritten_h = rewrite_aggregates(h, agg_exprs);
+                if self.eval_expr_full(&rewritten_h, &env, ctes)?.as_bool()? != Some(true) {
+                    let mut rows = Vec::new();
+                    return Ok(Some((settle_types(cols, &mut rows), rows)));
+                }
+            }
             let mut proj_row = Vec::with_capacity(sel.projection.len());
             for item in &sel.projection {
                 if let SelectItem::Expr { expr, .. } = item {
@@ -7450,16 +7640,17 @@ impl Session {
                     proj_row.push(self.eval_expr_full(&rewritten, &env, ctes)?);
                 }
             }
-            let cols = self.select_columns(&sel.projection, col_bindings, col_types, ctes);
             let mut rows = vec![proj_row];
-            return Ok(Some((settle_types(cols, &mut rows), rows)));
+            let final_cols = settle_types(cols, &mut rows);
+            return Ok(Some((final_cols, apply_distinct(sel, rows))));
         }
 
         let Some(source) = &agg.source else {
             return Ok(None);
         };
-        // Parallel Multi-Core GROUP BY streaming path using shared compact `Groups` / `Totals`:
-        // stores only the `kept` columns of each group's first row and uses typed zero-alloc key maps.
+        // Parallel Multi-Core GROUP BY / DISTINCT streaming path using shared compact `Groups` /
+        // `Totals`: stores only the `kept` columns of each group's first row and uses typed
+        // zero-alloc key maps.
         let aggregates: Vec<join_groups::Aggregate> = agg_exprs
             .iter()
             .zip(agg_args_c.iter())
@@ -7467,59 +7658,109 @@ impl Session {
                 join_groups::streaming_aggregate_of(ae, ac.clone(), col_types, &empty_env)
             })
             .collect();
-        let group_checks: Vec<stream::Check> = group_c
-            .iter()
-            .cloned()
-            .map(|c| (Some(c), Expr::Literal(Value::Null)))
-            .collect();
-        let kind = join_groups::KeyKind::of(&group_checks, col_types);
+        let kind = join_groups::KeyKind::of(group_c, col_types);
         let by = join_groups::GroupBy::Values {
-            exprs: group_checks,
+            exprs: group_c.clone(),
             kept: agg.kept.clone(),
             kind,
-        };
-        let row_env = RowEnv {
-            col_names: col_bindings,
-            types: col_types,
-            ..empty_env
         };
         struct PartAcc {
             scratch: Vec<Value>,
             groups: join_groups::Groups,
         }
-        let where_ref = where_c.as_ref();
 
-        let partial_accs = self.fold_agg_source(
-            (agg, source),
-            params,
-            || PartAcc {
-                scratch: row_not_loaded(schema.id, num_cols),
-                groups: join_groups::Groups::new(&by, &aggregates),
-            },
-            |acc| &mut acc.scratch,
-            |acc| {
-                if let Some(wc) = where_ref
-                    && !wc.eval_bool(&acc.scratch)?
-                {
-                    return Ok(());
-                }
-                let group = acc
-                    .groups
-                    .find_row(&by, &aggregates, &acc.scratch, &row_env)?;
-                acc.groups
-                    .add_row(group, &aggregates, &acc.scratch, &row_env)
-            },
-        )?;
-
-        // Merge parts in table key order so discovery order and float sums stay deterministic.
-        let mut parts = partial_accs.into_iter();
-        let mut groups = match parts.next() {
-            Some(first) => first.groups,
-            None => join_groups::Groups::new(&by, &aggregates),
+        // Early stop for `SELECT DISTINCT ... LIMIT k [OFFSET o]` without `ORDER BY`: probe the
+        // first 4,096 rows sequentially and return as soon as `want` distinct groups are found.
+        const DISTINCT_EARLY_MAX_WANT: usize = 256;
+        const DISTINCT_EARLY_PROBE_ROWS: usize = 4_096;
+        let early_groups = if *is_plain_distinct
+            && let Some(want) = distinct_limit
+            && want > 0
+            && want <= DISTINCT_EARLY_MAX_WANT
+            && let AggSource::Scan(_, keys) = source
+        {
+            let columns = Columns::new(schema.id, agg.mask.clone());
+            let decoder = RowDecoder::new(schema);
+            let max_col = agg.mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
+            struct EarlyAcc {
+                scratch: Vec<Value>,
+                groups: join_groups::Groups,
+                read: usize,
+                hit_probe_cap: bool,
+            }
+            let mut parts = self.fold_key_range_until_seq(
+                keys.clone(),
+                Some(&columns),
+                || EarlyAcc {
+                    scratch: row_not_loaded(schema.id, num_cols),
+                    groups: join_groups::Groups::new(&by, &aggregates),
+                    read: 0,
+                    hit_probe_cap: false,
+                },
+                |acc, raw| {
+                    if acc.read >= DISTINCT_EARLY_PROBE_ROWS {
+                        acc.hit_probe_cap = true;
+                        return Ok(false);
+                    }
+                    acc.read += 1;
+                    decoder.decode_into_mask(raw, &agg.mask, max_col, &mut acc.scratch)?;
+                    if !where_holds(&acc.scratch)? {
+                        return Ok(true);
+                    }
+                    acc.groups
+                        .find_row(&by, &aggregates, &acc.scratch, &row_env)?;
+                    Ok(acc.groups.len < want)
+                },
+            )?;
+            match parts.pop() {
+                Some(acc) if acc.groups.len >= want || !acc.hit_probe_cap => Some(acc.groups),
+                None => Some(join_groups::Groups::new(&by, &aggregates)),
+                _ => None,
+            }
+        } else {
+            None
         };
-        for part in parts {
-            groups.merge(part.groups, &aggregates, &self.interrupt, false)?;
-        }
+
+        let mut groups = if let Some(found) = early_groups {
+            found
+        } else {
+            let partial_accs = match self.fold_agg_source(
+                (agg, source),
+                params,
+                || PartAcc {
+                    scratch: row_not_loaded(schema.id, num_cols),
+                    groups: join_groups::Groups::new(&by, &aggregates),
+                },
+                |acc| &mut acc.scratch,
+                |acc| {
+                    if !where_holds(&acc.scratch)? {
+                        return Ok(());
+                    }
+                    let group = acc
+                        .groups
+                        .find_row(&by, &aggregates, &acc.scratch, &row_env)?;
+                    acc.groups
+                        .add_row(group, &aggregates, &acc.scratch, &row_env)
+                },
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.if_retry_may_help(e)?;
+                    return Ok(None);
+                }
+            };
+
+            // Merge parts in table key order so discovery order and float sums stay deterministic.
+            let mut parts = partial_accs.into_iter();
+            let mut groups = match parts.next() {
+                Some(first) => first.groups,
+                None => join_groups::Groups::new(&by, &aggregates),
+            };
+            for part in parts {
+                groups.merge(part.groups, &aggregates, &self.interrupt, false)?;
+            }
+            groups
+        };
 
         let items: Vec<Expr> = (sel.projection.iter())
             .filter_map(|item| match item {
@@ -7557,17 +7798,9 @@ impl Session {
         }
 
         let mut values = std::mem::take(&mut groups.values).into_iter();
-        let mut ext_vals = Vec::with_capacity(ext_names.len());
-        let mut out_rows = Vec::with_capacity(groups.len);
-        for group in 0..groups.len {
-            self.interrupt.tick()?;
-            ext_vals.clear();
-            ext_vals.extend(values.by_ref().take(width));
-            for (totals, call) in groups.totals.iter_mut().zip(agg_exprs.iter()) {
-                ext_vals.push(totals.take(group, call).finalize()?);
-            }
-            let proj_row = if all_direct {
-                direct_cols
+        let project_group = |ext_vals: &mut [Value]| -> SqlResult<Vec<Value>> {
+            if all_direct {
+                Ok(direct_cols
                     .iter()
                     .map(|idx| {
                         let i = idx.unwrap();
@@ -7577,11 +7810,11 @@ impl Session {
                             ext_vals[i].clone()
                         }
                     })
-                    .collect()
+                    .collect())
             } else {
                 let env = RowEnv {
                     col_names: &ext_names,
-                    values: &ext_vals,
+                    values: ext_vals,
                     types: &ext_types,
                     params,
                     active_branch: &self.branch,
@@ -7594,12 +7827,69 @@ impl Session {
                         Some(idx) => Ok(ext_vals[*idx].clone()),
                         None => self.eval_expr_full(item, &env, ctes),
                     })
-                    .collect::<SqlResult<_>>()?
-            };
-            out_rows.push(proj_row);
-        }
+                    .collect()
+            }
+        };
+
+        let mut out_rows = if let Some(h) = &sel.having {
+            // Evaluate `HAVING` across all groups before projecting any passing group, matching
+            // `rows_of_groups` error ordering exactly.
+            let rewritten_h = rewrite_aggregates(h, agg_exprs);
+            let compiled_h = compile_expr(&rewritten_h, &ext_names, params)
+                .filter(|_| stream::only_needs_row(&rewritten_h));
+            let mut passed: Vec<Vec<Value>> = Vec::new();
+            for group in 0..groups.len {
+                self.interrupt.tick()?;
+                let mut ext_vals = Vec::with_capacity(ext_names.len());
+                ext_vals.extend(values.by_ref().take(width));
+                for (totals, call) in groups.totals.iter_mut().zip(agg_exprs.iter()) {
+                    ext_vals.push(totals.take(group, call).finalize()?);
+                }
+                let ok = match &compiled_h {
+                    Some(c) => c.eval_bool(&ext_vals)?,
+                    None => {
+                        let env = RowEnv {
+                            col_names: &ext_names,
+                            values: &ext_vals,
+                            types: &ext_types,
+                            params,
+                            active_branch: &self.branch,
+                            outer: &outer,
+                        };
+                        self.eval_expr_full(&rewritten_h, &env, ctes)?.as_bool()? == Some(true)
+                    }
+                };
+                if ok {
+                    passed.push(ext_vals);
+                }
+            }
+            let mut rows = Vec::with_capacity(passed.len());
+            for mut ext_vals in passed {
+                self.interrupt.tick()?;
+                rows.push(project_group(&mut ext_vals)?);
+            }
+            rows
+        } else {
+            let mut ext_vals = Vec::with_capacity(ext_names.len());
+            let mut rows = Vec::with_capacity(groups.len);
+            for group in 0..groups.len {
+                self.interrupt.tick()?;
+                ext_vals.clear();
+                ext_vals.extend(values.by_ref().take(width));
+                for (totals, call) in groups.totals.iter_mut().zip(agg_exprs.iter()) {
+                    ext_vals.push(totals.take(group, call).finalize()?);
+                }
+                rows.push(project_group(&mut ext_vals)?);
+            }
+            rows
+        };
         let cols = self.select_columns(&sel.projection, col_bindings, col_types, ctes);
         let final_cols = settle_types(cols, &mut out_rows);
+        let out_rows = if !*is_plain_distinct {
+            apply_distinct(sel, out_rows)
+        } else {
+            out_rows
+        };
         Ok(Some((final_cols, out_rows)))
     }
 
@@ -7727,9 +8017,16 @@ impl Session {
         let sel = &*sel;
         // Fast path 0: Streaming Zero-Copy Single-Table Vectorized Aggregation (TPC-H Q1/Q6)!
         let outer = self.outer();
+        let distinct_limit = limit_hint.filter(|_| {
+            order_by.is_empty()
+                && sel.distinct
+                && sel.distinct_on.is_empty()
+                && !has_aggregates(sel)
+        });
         if outer_aggs.is_empty()
+            && !(makes_set && !has_aggregates(sel))
             && let Some(agg) = self.plan_streaming_agg(sel, params, ctes, true)?
-            && let Some(res) = self.run_streaming_agg(&agg, params, ctes)?
+            && let Some(res) = self.run_streaming_agg(&agg, params, ctes, distinct_limit)?
         {
             return Ok(res);
         }
@@ -12507,6 +12804,13 @@ type Condition<'a> = (Option<CompiledExpr>, &'a Expr);
 /// The most rows of a `generate_series`, which are all in memory.
 const MAX_SERIES: usize = 10_000_000;
 
+/// Compiled or per-conjunct `WHERE` predicate for [`StreamingAgg`].
+enum StreamingWhere {
+    None,
+    Compiled(CompiledExpr),
+    Checks(Vec<stream::Check>),
+}
+
 /// Aggregates of one table that are computed while its rows are read.
 struct StreamingAgg<'a> {
     schema: Arc<TableSchema>,
@@ -12518,13 +12822,15 @@ struct StreamingAgg<'a> {
     /// What to try first.
     ends: Option<ends::Ends>,
     agg_exprs: Vec<Expr>,
-    where_c: Option<CompiledExpr>,
-    group_c: Vec<CompiledExpr>,
-    agg_args_c: Vec<Option<CompiledExpr>>,
-    /// Columns of each group's first row needed by the select list.
+    where_c: StreamingWhere,
+    group_c: Vec<stream::Check>,
+    agg_args_c: Vec<Option<stream::Check>>,
+    /// Columns of each group's first row needed by the select list or HAVING.
     kept: Vec<usize>,
     /// The columns to read.
     mask: Vec<bool>,
+    /// True for `SELECT DISTINCT ...` without aggregates or `GROUP BY`.
+    is_plain_distinct: bool,
 }
 
 enum AggSource {

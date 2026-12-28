@@ -965,7 +965,7 @@ impl<'a> Grouping<'a> {
         })
     }
 
-    fn expr_may_use_whole_row(&self, expr: &Expr) -> bool {
+    pub(super) fn expr_may_use_whole_row(&self, expr: &Expr) -> bool {
         if is_aggregate_call(expr)
             || column_of(expr, self.bindings).is_some()
             || self.groups.contains(&canonical(expr, self.bindings))

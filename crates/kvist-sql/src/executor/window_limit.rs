@@ -463,7 +463,8 @@ impl Session {
         let Some(agg) = self.plan_streaming_agg(&agg_sel, params, ctes, true)? else {
             return Ok(None);
         };
-        let Some((agg_cols, mut agg_rows)) = self.run_streaming_agg(&agg, params, ctes)? else {
+        let Some((agg_cols, mut agg_rows)) = self.run_streaming_agg(&agg, params, ctes, None)?
+        else {
             return Ok(None);
         };
         #[cfg(test)]
