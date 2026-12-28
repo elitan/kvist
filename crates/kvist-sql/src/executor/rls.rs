@@ -9,6 +9,439 @@ use crate::ast::{
 use crate::catalog::{PolicySchema, save_table_to_batch};
 use crate::eval::pg_quote_ident;
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only toggle forcing legacy per-row `eval_rls_row` for differential tests.
+    pub(crate) static FORCE_OLD_RLS_EVAL: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+pub(super) fn force_old_rls_eval() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_OLD_RLS_EVAL.get()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Whether `expr` can be evaluated via `CompiledExpr::eval_bool` with identical error behavior
+/// to SQL 3-valued `eval_val()?.as_bool()? == Some(true)`. Only differs when `AND` has a fallible
+/// RHS (since `eval_bool` short-circuits on `NULL` LHS).
+fn can_use_fast_bool(expr: &CompiledExpr) -> bool {
+    fn may_error(e: &CompiledExpr) -> bool {
+        match e {
+            CompiledExpr::Col(_) | CompiledExpr::Lit(_) => false,
+            CompiledExpr::Add(_, _)
+            | CompiledExpr::Sub(_, _)
+            | CompiledExpr::Mul(_, _)
+            | CompiledExpr::Div(_, _)
+            | CompiledExpr::Neg(_)
+            | CompiledExpr::Cast(_, _)
+            | CompiledExpr::LikeDynamic { .. } => true,
+            CompiledExpr::Eq(a, b)
+            | CompiledExpr::NotEq(a, b)
+            | CompiledExpr::Lt(a, b)
+            | CompiledExpr::LtEq(a, b)
+            | CompiledExpr::Gt(a, b)
+            | CompiledExpr::GtEq(a, b)
+            | CompiledExpr::And(a, b)
+            | CompiledExpr::Or(a, b) => may_error(a) || may_error(b),
+            CompiledExpr::Not(a)
+            | CompiledExpr::IsNull { expr: a, .. }
+            | CompiledExpr::InSet { expr: a, .. }
+            | CompiledExpr::Like { expr: a, .. } => may_error(a),
+            CompiledExpr::Between {
+                expr, low, high, ..
+            } => may_error(expr) || may_error(low) || may_error(high),
+            CompiledExpr::InList { expr, list, .. } => {
+                may_error(expr) || list.iter().any(may_error)
+            }
+            CompiledExpr::Case {
+                operand,
+                when_then,
+                else_result,
+            } => {
+                operand.as_ref().is_some_and(|e| may_error(e))
+                    || when_then.iter().any(|(w, t)| may_error(w) || may_error(t))
+                    || else_result.as_ref().is_some_and(|e| may_error(e))
+            }
+        }
+    }
+    match expr {
+        CompiledExpr::And(a, b) => !may_error(b) && can_use_fast_bool(a) && can_use_fast_bool(b),
+        CompiledExpr::Or(a, b) => can_use_fast_bool(a) && can_use_fast_bool(b),
+        _ => true,
+    }
+}
+
+/// Evaluate the first `RLS_PREPARE_AFTER` rows of a scan or write directly via `eval_rls_row`
+/// before paying one-time AST folding/compilation cost, so 1-row PK lookups and small scans stay
+/// free of prepare overhead.
+pub(super) const RLS_PREPARE_AFTER: usize = 4;
+
+/// Pre-resolved (and, when pure, compiled) RLS predicate for a single scan or statement.
+///
+/// Invariance rule: only state that cannot change while the statement runs may be fixed here —
+/// `role`, `row_security`, custom settings, and `search_path` ONLY when `session.settings_are_fixed()`
+/// is true, plus `branch`, `snapshot`, and `catalog` (never reused across statements).
+/// Initialization is lazy and deferred until more than [`RLS_PREPARE_AFTER`] rows are checked
+/// (and never performed for single-row unique lookups), so 0-row and 1-row scans never pay
+/// preparation cost or shift error timing.
+pub(super) struct PreparedRlsCheck<'a> {
+    table: &'a TableSchema,
+    qual: &'a str,
+    pred: &'a Expr,
+    seen: usize,
+    never_prepare: bool,
+    state: Option<PreparedRlsState>,
+}
+
+enum PreparedRlsState {
+    /// Dynamic fallback (settings may change mid-statement, or forced by tests).
+    Dynamic,
+    Const(bool),
+    Compiled {
+        expr: CompiledExpr,
+        fast_bool: bool,
+    },
+    Interpreted(Box<InterpretedRls>),
+}
+
+struct InterpretedRls {
+    expr: Expr,
+    names: Vec<(Option<String>, String)>,
+    types: Vec<DataType>,
+    empty_ctes: CteMap,
+}
+
+/// Guard held across a pure RLS-only row loop (like `scan_table` / `scan_merge_target_rows`)
+/// to avoid per-row `rls_active_tables` / `outer_scope` churn. Never hold while evaluating user
+/// `WHERE` clauses.
+pub(super) struct RlsLoopGuard<'a> {
+    _rec: RlsRecursionGuard<'a>,
+    _outer: ClearOuterGuard<'a>,
+}
+
+impl<'a> PreparedRlsCheck<'a> {
+    pub(super) fn new(table: &'a TableSchema, qual: &'a str, pred: &'a Expr) -> Self {
+        Self {
+            table,
+            qual,
+            pred,
+            seen: 0,
+            never_prepare: false,
+            state: None,
+        }
+    }
+
+    /// Never fold or compile (e.g. when the scan plan is known to return at most one row).
+    pub(super) fn with_never_prepare(mut self, never_prepare: bool) -> Self {
+        self.never_prepare = never_prepare;
+        self
+    }
+
+    fn init(&mut self, session: &Session, params: &[Value]) -> SqlResult<&PreparedRlsState> {
+        if self.state.is_none() {
+            let state = if force_old_rls_eval() || !session.settings_are_fixed() {
+                PreparedRlsState::Dynamic
+            } else if let Expr::Literal(Value::Bool(b)) = self.pred {
+                PreparedRlsState::Const(*b)
+            } else {
+                let names = column_bindings(self.table, self.qual);
+                let types = column_types(self.table);
+                let empty_ctes = CteMap::new();
+                let resolved =
+                    session.resolve_condition(self.pred, "POLICY", &names, &types, &empty_ctes)?;
+                let folded = session.fold_stable_session(&resolved, params);
+                if let Expr::Literal(Value::Bool(b)) = folded.as_ref() {
+                    PreparedRlsState::Const(*b)
+                } else if !rls_needs_eval_row(&folded)
+                    && let Some(compiled) = compile_expr(&folded, &names, params)
+                {
+                    let fast_bool = can_use_fast_bool(&compiled);
+                    PreparedRlsState::Compiled {
+                        expr: compiled,
+                        fast_bool,
+                    }
+                } else {
+                    PreparedRlsState::Interpreted(Box::new(InterpretedRls {
+                        expr: folded.into_owned(),
+                        names,
+                        types,
+                        empty_ctes,
+                    }))
+                }
+            };
+            self.state = Some(state);
+        }
+        Ok(self.state.as_ref().expect("initialized above"))
+    }
+
+    /// Check one row when the caller is NOT holding an [`RlsLoopGuard`].
+    pub(super) fn check_row(
+        &mut self,
+        session: &Session,
+        row: &[Value],
+        params: &[Value],
+    ) -> SqlResult<bool> {
+        let table = self.table;
+        let qual = self.qual;
+        let pred = self.pred;
+        if self.state.is_none() && (self.never_prepare || self.seen < RLS_PREPARE_AFTER) {
+            self.seen += 1;
+            return session.eval_rls_row(table, qual, pred, row, params);
+        }
+        match self.init(session, params)? {
+            PreparedRlsState::Dynamic => session.eval_rls_row(table, qual, pred, row, params),
+            PreparedRlsState::Const(b) => Ok(*b),
+            PreparedRlsState::Compiled { expr, fast_bool } => {
+                session.interrupt.tick()?;
+                let slice = &row[..table.columns.len()];
+                if *fast_bool {
+                    expr.eval_bool(slice)
+                } else {
+                    Ok(expr.eval_val(slice)?.as_bool()? == Some(true))
+                }
+            }
+            PreparedRlsState::Interpreted(interp) => {
+                let _rec = session.enter_rls_eval(table)?;
+                let saved =
+                    std::mem::replace(&mut *session.outer_scope.borrow_mut(), Arc::new(Vec::new()));
+                let _outer = ClearOuterGuard { session, saved };
+                let env = RowEnv {
+                    col_names: &interp.names,
+                    values: &row[..table.columns.len()],
+                    types: &interp.types,
+                    params,
+                    active_branch: &session.branch,
+                    outer: &[],
+                };
+                let val = session.eval_expr_full(&interp.expr, &env, &interp.empty_ctes)?;
+                Ok(val.as_bool()? == Some(true))
+            }
+        }
+    }
+
+    /// Prepare for a pure RLS-only row loop, returning an optional guard to hold across the loop.
+    pub(super) fn begin_loop<'s>(
+        &mut self,
+        session: &'s Session,
+        params: &[Value],
+    ) -> SqlResult<Option<RlsLoopGuard<'s>>> {
+        let table = self.table;
+        match self.init(session, params)? {
+            PreparedRlsState::Interpreted(_) => {
+                let rec = session.enter_rls_eval(table)?;
+                let saved =
+                    std::mem::replace(&mut *session.outer_scope.borrow_mut(), Arc::new(Vec::new()));
+                Ok(Some(RlsLoopGuard {
+                    _rec: rec,
+                    _outer: ClearOuterGuard { session, saved },
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Check one row while the guard returned by [`Self::begin_loop`] is held.
+    pub(super) fn check_row_in_loop(
+        &self,
+        session: &Session,
+        row: &[Value],
+        params: &[Value],
+    ) -> SqlResult<bool> {
+        match self
+            .state
+            .as_ref()
+            .expect("begin_loop must be called first")
+        {
+            PreparedRlsState::Dynamic => {
+                session.eval_rls_row(self.table, self.qual, self.pred, row, params)
+            }
+            PreparedRlsState::Const(b) => Ok(*b),
+            PreparedRlsState::Compiled { expr, fast_bool } => {
+                session.interrupt.tick()?;
+                let slice = &row[..self.table.columns.len()];
+                if *fast_bool {
+                    expr.eval_bool(slice)
+                } else {
+                    Ok(expr.eval_val(slice)?.as_bool()? == Some(true))
+                }
+            }
+            PreparedRlsState::Interpreted(interp) => {
+                session.interrupt.tick()?;
+                let env = RowEnv {
+                    col_names: &interp.names,
+                    values: &row[..self.table.columns.len()],
+                    types: &interp.types,
+                    params,
+                    active_branch: &session.branch,
+                    outer: &[],
+                };
+                let val = session.eval_expr_full(&interp.expr, &env, &interp.empty_ctes)?;
+                Ok(val.as_bool()? == Some(true))
+            }
+        }
+    }
+}
+
+/// Owned per-statement RLS cache for `Writes` (`INSERT`/`UPDATE`/`DELETE`/`COPY`/`MERGE`).
+/// Only constructed when `schema.row_security_enabled` is true; non-RLS tables hold `None`.
+#[derive(Default)]
+pub(super) struct WriteRls {
+    insert_check: Option<Option<OwnedRlsCheck>>,
+    update_check: Option<Option<OwnedRlsCheck>>,
+    select_using: Option<Option<OwnedRlsCheck>>,
+    update_using: Option<Option<OwnedRlsCheck>>,
+    delete_using: Option<Option<OwnedRlsCheck>>,
+}
+
+struct OwnedRlsCheck {
+    pred: Expr,
+    state: PreparedRlsState,
+}
+
+impl OwnedRlsCheck {
+    fn build(
+        session: &Session,
+        table: &TableSchema,
+        pred: Expr,
+        params: &[Value],
+    ) -> SqlResult<Self> {
+        let mut tmp = PreparedRlsCheck::new(table, &table.name, &pred);
+        let _ = tmp.init(session, params)?;
+        let state = tmp.state.expect("initialized");
+        Ok(Self { pred, state })
+    }
+
+    fn check(
+        &self,
+        session: &Session,
+        table: &TableSchema,
+        row: &[Value],
+        params: &[Value],
+    ) -> SqlResult<bool> {
+        match &self.state {
+            PreparedRlsState::Dynamic => {
+                session.eval_rls_row(table, &table.name, &self.pred, row, params)
+            }
+            PreparedRlsState::Const(b) => Ok(*b),
+            PreparedRlsState::Compiled { expr, fast_bool } => {
+                session.interrupt.tick()?;
+                let slice = &row[..table.columns.len()];
+                if *fast_bool {
+                    expr.eval_bool(slice)
+                } else {
+                    Ok(expr.eval_val(slice)?.as_bool()? == Some(true))
+                }
+            }
+            PreparedRlsState::Interpreted(interp) => {
+                let _rec = session.enter_rls_eval(table)?;
+                let saved =
+                    std::mem::replace(&mut *session.outer_scope.borrow_mut(), Arc::new(Vec::new()));
+                let _outer = ClearOuterGuard { session, saved };
+                let env = RowEnv {
+                    col_names: &interp.names,
+                    values: &row[..table.columns.len()],
+                    types: &interp.types,
+                    params,
+                    active_branch: &session.branch,
+                    outer: &[],
+                };
+                let val = session.eval_expr_full(&interp.expr, &env, &interp.empty_ctes)?;
+                Ok(val.as_bool()? == Some(true))
+            }
+        }
+    }
+}
+
+impl WriteRls {
+    pub(super) fn enforce_with_check(
+        &mut self,
+        session: &Session,
+        table: &TableSchema,
+        cmd: RlsCommand,
+        row: &[Value],
+        params: &[Value],
+        returning: bool,
+    ) -> SqlResult<()> {
+        if force_old_rls_eval() || !session.settings_are_fixed() {
+            return session.enforce_rls_with_check(table, cmd, row, params, returning);
+        }
+        let slot = match cmd {
+            RlsCommand::Insert => &mut self.insert_check,
+            RlsCommand::Update => &mut self.update_check,
+            _ => return session.enforce_rls_with_check(table, cmd, row, params, returning),
+        };
+        if slot.is_none() {
+            let built = match session.rls_with_check_predicate(table, &table.name, cmd)? {
+                Some(pred) => Some(OwnedRlsCheck::build(session, table, pred, params)?),
+                None => None,
+            };
+            *slot = Some(built);
+        }
+        if let Some(check) = slot.as_ref().and_then(Option::as_ref)
+            && !check.check(session, table, row, params)?
+        {
+            return Err(rls_violation(&table.name));
+        }
+        if returning {
+            self.enforce_using_slot(session, table, RlsCommand::Select, row, params)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn enforce_using(
+        &mut self,
+        session: &Session,
+        table: &TableSchema,
+        cmd: RlsCommand,
+        check_select: bool,
+        row: &[Value],
+        params: &[Value],
+    ) -> SqlResult<()> {
+        if force_old_rls_eval() || !session.settings_are_fixed() {
+            return session.enforce_rls_using(table, cmd, check_select, row, params);
+        }
+        if check_select {
+            self.enforce_using_slot(session, table, RlsCommand::Select, row, params)?;
+        }
+        self.enforce_using_slot(session, table, cmd, row, params)
+    }
+
+    fn enforce_using_slot(
+        &mut self,
+        session: &Session,
+        table: &TableSchema,
+        cmd: RlsCommand,
+        row: &[Value],
+        params: &[Value],
+    ) -> SqlResult<()> {
+        let slot = match cmd {
+            RlsCommand::Select => &mut self.select_using,
+            RlsCommand::Update => &mut self.update_using,
+            RlsCommand::Delete => &mut self.delete_using,
+            RlsCommand::Insert => return Ok(()),
+        };
+        if slot.is_none() {
+            let built = match session.rls_using_predicate(table, &table.name, cmd)? {
+                Some(pred) => Some(OwnedRlsCheck::build(session, table, pred, params)?),
+                None => None,
+            };
+            *slot = Some(built);
+        }
+        if let Some(check) = slot.as_ref().and_then(Option::as_ref)
+            && !check.check(session, table, row, params)?
+        {
+            return Err(rls_using_violation(&table.name));
+        }
+        Ok(())
+    }
+}
+
 /// Whether an RLS predicate must evaluate through `eval_rls_row` (with empty CTEs, empty outer
 /// scope, and recursion guard `42P17`) rather than fast scan filters: true whenever it contains a
 /// subquery or a user-defined function call.
@@ -125,7 +558,7 @@ pub(super) fn combine_rls_and_where(rls: Option<Expr>, user_where: Option<&Expr>
     }
 }
 
-fn policy_applies_to_role(policy: &PolicySchema, current_role: &str) -> bool {
+pub(super) fn policy_applies_to_role(policy: &PolicySchema, current_role: &str) -> bool {
     if policy.roles.is_empty() {
         return true;
     }
@@ -579,7 +1012,24 @@ impl Session {
 
     /// Whether the current role is the superuser/owner (`postgres`).
     pub(super) fn is_superuser(&self) -> bool {
-        self.current_role() == "postgres"
+        if let Some(pending) = self
+            .pending_settings
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(k, _, _)| k == "role")
+        {
+            return match pending.1.as_deref() {
+                Some(r) if !r.is_empty() && !r.eq_ignore_ascii_case("none") => r == "postgres",
+                _ => true,
+            };
+        }
+        let fork = self.fork.borrow();
+        let settings = fork.as_ref().map_or(&self.settings, |f| &f.settings);
+        match settings.get("role").map(String::as_str) {
+            Some(r) if !r.is_empty() && !r.eq_ignore_ascii_case("none") => r == "postgres",
+            _ => true,
+        }
     }
 
     /// Current value of `row_security` GUC (`on`, `off`, `force`), honoring in-statement
@@ -703,6 +1153,45 @@ impl Session {
         }
         let combined = combine_policy_exprs(permissive, restrictive);
         Ok(Some(combined))
+    }
+
+    /// Combined `USING` RLS predicate for `UPDATE` or `DELETE`, including `SELECT` policies when
+    /// `reads_target` is true. Deduplicates when both select the exact same non-volatile policies
+    /// (the common `FOR ALL` case) and settings are fixed.
+    pub(super) fn rls_dml_using_predicate(
+        &self,
+        table: &TableSchema,
+        qual: &str,
+        cmd: RlsCommand,
+        reads_target: bool,
+    ) -> SqlResult<Option<Expr>> {
+        if !self.rls_enforced(table)? {
+            return Ok(None);
+        }
+        if !reads_target {
+            return self.rls_using_predicate(table, qual, cmd);
+        }
+        if !force_old_rls_eval() && self.settings_are_fixed() {
+            let role = self.current_role();
+            let same_policies = table.policies.iter().all(|p| {
+                if !policy_applies_to_role(p, &role) || p.using_expr.is_none() {
+                    return true;
+                }
+                let for_sel = policy_applies_to_cmd(p, RlsCommand::Select);
+                let for_cmd = policy_applies_to_cmd(p, cmd);
+                for_sel == for_cmd
+                    && (!for_cmd
+                        || p.using_expr
+                            .as_ref()
+                            .is_none_or(|e| !contains_volatile(e) && !functions::has_user_call(e)))
+            });
+            if same_policies {
+                return self.rls_using_predicate(table, qual, cmd);
+            }
+        }
+        let rls_sel = self.rls_using_predicate(table, qual, RlsCommand::Select)?;
+        let rls_cmd = self.rls_using_predicate(table, qual, cmd)?;
+        Ok(combine_rls_and_where(rls_sel, rls_cmd.as_ref()))
     }
 
     /// Combined `WITH CHECK` RLS predicate for `(table, cmd)`, qualified with `qual`.
@@ -1542,5 +2031,348 @@ fn rename_tbl_in_grouping(
                 }
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
+
+    fn mem_store() -> KvistStore {
+        KvistStore::open_with_io(
+            Arc::new(SimIo::new()),
+            Arc::new(SimIo::new()),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap()
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[(self.next() as usize) % items.len()]
+        }
+    }
+
+    struct ForceOldGuard(bool);
+    impl ForceOldGuard {
+        fn set(v: bool) -> Self {
+            Self(FORCE_OLD_RLS_EVAL.replace(v))
+        }
+    }
+    impl Drop for ForceOldGuard {
+        fn drop(&mut self) {
+            FORCE_OLD_RLS_EVAL.set(self.0);
+        }
+    }
+
+    fn exec_outcome(
+        s: &mut Session,
+        sql: &str,
+        force_old: bool,
+    ) -> Result<(Vec<Vec<Value>>, u64), String> {
+        let _g = ForceOldGuard::set(force_old);
+        match s.execute_sql(sql) {
+            Ok(results) => {
+                let last = results.last().unwrap();
+                Ok((last.rows.clone(), last.rows_affected))
+            }
+            Err(e) => Err(e.sqlstate().to_string()),
+        }
+    }
+
+    #[test]
+    fn differential_random_rls_matches_legacy() {
+        let mut rng = Rng(0x51a7_c0de_f00d_beef);
+        let roles = ["alice", "bob", "postgres"];
+        let cmds = ["ALL", "SELECT", "INSERT", "UPDATE", "DELETE"];
+        let preds = [
+            "tenant_id = 1",
+            "tenant_id = 2",
+            "tenant_id = current_setting('app.tenant', true)::int",
+            "owner = current_user",
+            "team_id IN (SELECT team_id FROM members WHERE user_id = current_setting('app.user_id', true)::int)",
+            "EXISTS (SELECT 1 FROM members m WHERE m.team_id = t.team_id AND m.user_id = current_setting('app.user_id', true)::int)",
+            "true",
+            "false",
+            "random() >= 0.0 AND tenant_id = 1",
+            "val IS NOT NULL AND tenant_id = 1",
+            "NULL::boolean AND (1 / 0 = 1)",
+            "tenant_id = current_setting('app.bad_int')::int",
+        ];
+
+        for trial in 0..24 {
+            let store_new = mem_store();
+            let store_old = mem_store();
+            let mut s_new = Session::new(store_new, "main");
+            let mut s_old = Session::new(store_old, "main");
+
+            let ddl = "
+                CREATE TABLE members (user_id INT, team_id INT);
+                CREATE INDEX idx_members_user ON members(user_id);
+                INSERT INTO members VALUES (1, 10), (1, 20), (2, 20), (2, 30);
+                CREATE TABLE t (
+                    id INT PRIMARY KEY,
+                    tenant_id INT,
+                    team_id INT,
+                    owner TEXT,
+                    status INT,
+                    val INT
+                );
+                CREATE INDEX idx_t_tenant ON t(tenant_id);
+                CREATE INDEX idx_t_tenant_status ON t(tenant_id, status);
+            ";
+            s_new.execute_sql(ddl).unwrap();
+            s_old.execute_sql(ddl).unwrap();
+
+            // Cover 0 rows (empty table error timing), small tables, and >=220 rows (parallel_filter).
+            let n_rows = match trial % 6 {
+                0 => 0,
+                5 => 220,
+                _ => 12,
+            };
+            if n_rows > 0 {
+                let mut vals = Vec::with_capacity(n_rows);
+                for id in 1..=n_rows {
+                    let tenant = (rng.next() % 3) as i64 + 1;
+                    let team = ((rng.next() % 3) as i64 + 1) * 10;
+                    let owner = if rng.next().is_multiple_of(2) {
+                        "alice"
+                    } else {
+                        "bob"
+                    };
+                    let status = (rng.next() % 3) as i64;
+                    let val = if rng.next().is_multiple_of(5) {
+                        "NULL".to_string()
+                    } else {
+                        ((rng.next() % 10) as i64).to_string()
+                    };
+                    vals.push(format!(
+                        "({id}, {tenant}, {team}, '{owner}', {status}, {val})"
+                    ));
+                }
+                let ins = format!("INSERT INTO t VALUES {};", vals.join(", "));
+                s_new.execute_sql(&ins).unwrap();
+                s_old.execute_sql(&ins).unwrap();
+            }
+
+            let force = if rng.next().is_multiple_of(2) {
+                ", FORCE ROW LEVEL SECURITY"
+            } else {
+                ""
+            };
+            let enable = format!("ALTER TABLE t ENABLE ROW LEVEL SECURITY{force};");
+            s_new.execute_sql(&enable).unwrap();
+            s_old.execute_sql(&enable).unwrap();
+
+            let n_policies = (rng.next() % 4) + 1;
+            for p_idx in 0..n_policies {
+                let kind = if rng.next().is_multiple_of(4) {
+                    "RESTRICTIVE"
+                } else {
+                    "PERMISSIVE"
+                };
+                let cmd = *rng.pick(&cmds);
+                let to_role = *rng.pick(&["PUBLIC", "alice", "bob"]);
+                // Keep bad_int / div-by-zero less frequent so most trials exercise full DML.
+                let pred_pool = if trial % 5 == 0 {
+                    &preds[..]
+                } else {
+                    &preds[..preds.len() - 2]
+                };
+                let using_p = *rng.pick(pred_pool);
+                let check_p = *rng.pick(pred_pool);
+                let policy_sql = match cmd {
+                    "INSERT" => format!(
+                        "CREATE POLICY p_{p_idx} ON t AS {kind} FOR INSERT TO {to_role} WITH CHECK ({check_p});"
+                    ),
+                    "SELECT" | "DELETE" => format!(
+                        "CREATE POLICY p_{p_idx} ON t AS {kind} FOR {cmd} TO {to_role} USING ({using_p});"
+                    ),
+                    _ => {
+                        if rng.next().is_multiple_of(2) {
+                            format!(
+                                "CREATE POLICY p_{p_idx} ON t AS {kind} FOR {cmd} TO {to_role} USING ({using_p}) WITH CHECK ({check_p});"
+                            )
+                        } else {
+                            format!(
+                                "CREATE POLICY p_{p_idx} ON t AS {kind} FOR {cmd} TO {to_role} USING ({using_p});"
+                            )
+                        }
+                    }
+                };
+                s_new.execute_sql(&policy_sql).unwrap();
+                s_old.execute_sql(&policy_sql).unwrap();
+            }
+
+            let active_role = *rng.pick(&roles);
+            let tenant_val = *rng.pick(&["1", "2"]);
+            let user_val = *rng.pick(&["1", "2"]);
+            let bad_int = if rng.next().is_multiple_of(2) {
+                "''"
+            } else {
+                "'1'"
+            };
+            let setup = format!(
+                "SET app.tenant = '{tenant_val}';
+                 SET app.user_id = '{user_val}';
+                 SET app.bad_int = {bad_int};
+                 SET ROLE {active_role};"
+            );
+            s_new.execute_sql(&setup).unwrap();
+            s_old.execute_sql(&setup).unwrap();
+
+            let stmts = [
+                "SELECT id, val FROM t ORDER BY id",
+                "SELECT id, val FROM t WHERE status = 1 ORDER BY id",
+                "SELECT id, val FROM t WHERE status = 1 ORDER BY id DESC LIMIT 5",
+                "SELECT count(*) FROM t",
+                "SELECT count(*) FROM t WHERE status = 1",
+                "SELECT status, count(*) FROM t GROUP BY status ORDER BY status",
+                "SELECT a.id, b.id FROM t a JOIN t b ON a.id = b.id ORDER BY a.id LIMIT 10",
+                "INSERT INTO t VALUES (1001, 1, 10, 'alice', 1, 5)",
+                "INSERT INTO t VALUES (1002, 2, 20, 'bob', 1, 6) RETURNING id",
+                "INSERT INTO t VALUES (1, 1, 10, 'alice', 1, 99) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val",
+                "UPDATE t SET val = COALESCE(val, 0) + 1 WHERE id = 1",
+                "UPDATE t SET val = COALESCE(val, 0) + 1 WHERE id = 2 RETURNING id, val",
+                "DELETE FROM t WHERE id = 3",
+                "DELETE FROM t WHERE id = 4 RETURNING id",
+                "MERGE INTO t USING (VALUES (5, 1, 10, 'alice', 1, 77), (1003, 1, 10, 'alice', 1, 88)) AS s(id, tenant_id, team_id, owner, status, val) ON t.id = s.id WHEN MATCHED THEN UPDATE SET val = s.val WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.tenant_id, s.team_id, s.owner, s.status, s.val)",
+                "SELECT id, val FROM t ORDER BY id",
+            ];
+
+            for stmt in stmts {
+                let res_new = exec_outcome(&mut s_new, stmt, false);
+                let res_old = exec_outcome(&mut s_old, stmt, true);
+                assert_eq!(
+                    res_new, res_old,
+                    "mismatch on trial {trial} (n_rows={n_rows}, role={active_role}) for: {stmt}"
+                );
+            }
+
+            // Re-run one prepared statement across two sessions with changing settings/roles
+            // AND test SET LOCAL ROLE + ROLLBACK TO SAVEPOINT.
+            let prep =
+                crate::parse_one("SELECT id, val FROM t WHERE status = $1 ORDER BY id").unwrap();
+            let mut s2_new = Session::new(s_new.store.clone(), "main");
+            let mut s2_old = Session::new(s_old.store.clone(), "main");
+            let role2 = *rng.pick(&roles);
+            let tenant2 = *rng.pick(&["1", "2"]);
+            let user2 = *rng.pick(&["1", "2"]);
+            let setup2 = format!(
+                "SET app.tenant = '{tenant2}';
+                 SET app.user_id = '{user2}';
+                 SET app.bad_int = {bad_int};
+                 SET ROLE {role2};"
+            );
+            s2_new.execute_sql(&setup2).unwrap();
+            s2_old.execute_sql(&setup2).unwrap();
+
+            let exec_prep = |s: &mut Session, force_old: bool| -> Result<Vec<Vec<Value>>, String> {
+                let _g = ForceOldGuard::set(force_old);
+                s.execute_stmt(&prep, &[Value::Int64(1)])
+                    .map(|r| r.rows)
+                    .map_err(|e| e.sqlstate().to_string())
+            };
+            for step in 0..3 {
+                let next_t = *rng.pick(&["1", "2"]);
+                let next_u = *rng.pick(&["1", "2"]);
+                let next_r = *rng.pick(&roles);
+                let flip = format!(
+                    "SET app.tenant = '{next_t}'; SET app.user_id = '{next_u}'; SET ROLE {next_r};"
+                );
+                if step % 2 == 0 {
+                    s_new.execute_sql(&flip).unwrap();
+                    s_old.execute_sql(&flip).unwrap();
+                } else {
+                    s2_new.execute_sql(&flip).unwrap();
+                    s2_old.execute_sql(&flip).unwrap();
+                }
+                assert_eq!(
+                    exec_prep(&mut s_new, false),
+                    exec_prep(&mut s_old, true),
+                    "prepared session-1 mismatch trial {trial} step {step}"
+                );
+                assert_eq!(
+                    exec_prep(&mut s2_new, false),
+                    exec_prep(&mut s2_old, true),
+                    "prepared session-2 mismatch trial {trial} step {step}"
+                );
+            }
+
+            // SET LOCAL ROLE + SAVEPOINT + SET LOCAL ROLE/setting + ROLLBACK TO SAVEPOINT.
+            let sp_role1 = *rng.pick(&roles);
+            let sp_role2 = *rng.pick(&roles);
+            let sp_tenant = *rng.pick(&["1", "2"]);
+            let sp_begin = format!(
+                "BEGIN; SET LOCAL ROLE {sp_role1}; SAVEPOINT sp1; SET LOCAL ROLE {sp_role2}; SET LOCAL app.tenant = '{sp_tenant}';"
+            );
+            s_new.execute_sql(&sp_begin).unwrap();
+            s_old.execute_sql(&sp_begin).unwrap();
+            assert_eq!(
+                exec_prep(&mut s_new, false),
+                exec_prep(&mut s_old, true),
+                "savepoint inner mismatch trial {trial}"
+            );
+            s_new.execute_sql("ROLLBACK TO SAVEPOINT sp1;").unwrap();
+            s_old.execute_sql("ROLLBACK TO SAVEPOINT sp1;").unwrap();
+            assert_eq!(
+                exec_prep(&mut s_new, false),
+                exec_prep(&mut s_old, true),
+                "savepoint after rollback mismatch trial {trial}"
+            );
+            s_new.execute_sql("COMMIT;").unwrap();
+            s_old.execute_sql("COMMIT;").unwrap();
+        }
+    }
+
+    #[test]
+    fn parallel_scan_matching_rls_barrier_skips_second_check_safely() {
+        let store = mem_store();
+        let mut s = Session::new(store, "main");
+        s.execute_sql(
+            "CREATE TABLE big (id INT PRIMARY KEY, tenant_id INT, status INT, divisor INT);
+             INSERT INTO big
+             SELECT g, CASE WHEN g <= 50 THEN 1 ELSE 2 END, g % 3,
+                    CASE WHEN g <= 50 THEN 1 ELSE 0 END
+             FROM generate_series(1, 250) AS g;
+             ALTER TABLE big ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+             CREATE POLICY p_tenant ON big FOR ALL TO alice
+                 USING (tenant_id = current_setting('app.tenant')::int);
+             SET app.tenant = '1';
+             SET ROLE alice;",
+        )
+        .unwrap();
+
+        super::super::parallel_filter::FOUND.with_borrow_mut(Vec::clear);
+        let res_new = exec_outcome(
+            &mut s,
+            "SELECT count(*) FROM big WHERE status = 1 AND 1 / divisor = 1",
+            false,
+        )
+        .unwrap();
+        let found_records = super::super::parallel_filter::FOUND.with_borrow(|f| f.clone());
+        assert!(
+            found_records.iter().any(|&(n, checked)| n == 50 && checked),
+            "expected scan_matching to completely check the 50-row RLS predicate, got {found_records:?}"
+        );
+        let res_old = exec_outcome(
+            &mut s,
+            "SELECT count(*) FROM big WHERE status = 1 AND 1 / divisor = 1",
+            true,
+        )
+        .unwrap();
+        assert_eq!(res_new, res_old);
+        assert_eq!(res_new.0, vec![vec![Value::Int64(17)]]);
     }
 }

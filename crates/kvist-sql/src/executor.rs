@@ -5646,13 +5646,12 @@ impl Session {
             &upd.from,
             &upd.from_joins,
         );
-        let rls_sel = if reads_target {
-            self.rls_using_predicate(&schema, table_qual, rls::RlsCommand::Select)?
-        } else {
-            None
-        };
-        let rls_upd = self.rls_using_predicate(&schema, table_qual, rls::RlsCommand::Update)?;
-        let rls_filter = rls::combine_rls_and_where(rls_sel, rls_upd.as_ref());
+        let rls_filter = self.rls_dml_using_predicate(
+            &schema,
+            table_qual,
+            rls::RlsCommand::Update,
+            reads_target,
+        )?;
 
         let mut targets = self.scan_targets(
             &schema,
@@ -5788,13 +5787,12 @@ impl Session {
             &del.using,
             &del.using_joins,
         );
-        let rls_sel = if reads_target {
-            self.rls_using_predicate(&schema, table_qual, rls::RlsCommand::Select)?
-        } else {
-            None
-        };
-        let rls_del = self.rls_using_predicate(&schema, table_qual, rls::RlsCommand::Delete)?;
-        let rls_filter = rls::combine_rls_and_where(rls_sel, rls_del.as_ref());
+        let rls_filter = self.rls_dml_using_predicate(
+            &schema,
+            table_qual,
+            rls::RlsCommand::Delete,
+            reads_target,
+        )?;
 
         let mut targets = self.scan_targets(
             &schema,
@@ -6030,6 +6028,9 @@ impl Session {
         };
         let is_checked = found.as_ref().is_some_and(|f| f.is_checked);
         let mut parts = None;
+        let plan_at_most_one = plan
+            .as_ref()
+            .is_some_and(|p| plan_is_at_most_one_row(p, schema));
         let mut candidates = match (by_key.or(found.map(|f| f.rows)), plan) {
             (Some(rows), _) => rows,
             (None, None) => self.view_rows(schema)?,
@@ -6139,6 +6140,7 @@ impl Session {
         let outer_rows = (others.is_none() && (parts.is_none() || has_in)).then_some(all);
         let mut rows = Vec::new();
         // These have no other rows to match.
+        let has_parts = parts.is_some();
         let parts = parts.into_iter().flatten().enumerate();
         let parts = parts.map(|(i, candidate)| {
             candidate.map(|(rk, mut row): (Vec<u8>, Vec<Value>)| {
@@ -6147,6 +6149,11 @@ impl Session {
                 }
                 (rk, row)
             })
+        });
+        let never_prepare =
+            plan_at_most_one || (!has_parts && candidates.len() <= rls::RLS_PREPARE_AFTER);
+        let mut rls_check = rls_filter.map(|pred| {
+            rls::PreparedRlsCheck::new(schema, table, pred).with_never_prepare(never_prepare)
         });
         let candidates = candidates.into_iter().map(Ok).chain(parts);
         for (i, candidate) in (0..).zip(candidates) {
@@ -6157,8 +6164,8 @@ impl Session {
             if !is_unchanged(&rk) {
                 continue;
             }
-            if let Some(pred) = rls_filter
-                && !self.eval_rls_row(schema, table, pred, &row, params)?
+            if let Some(check) = &mut rls_check
+                && !check.check_row(self, &row, params)?
             {
                 continue;
             }
@@ -9804,6 +9811,8 @@ impl Session {
                 let columns = columns_view.as_ref().map(|v| &v.columns);
                 let from = (tbl, &names[..], &types[..]);
                 let may_have_sets = !is_as_of && (limit.is_none() || !own_order_by.is_empty());
+                let empty_ctes = CteMap::new();
+                let match_ctes = if barrier_split { &empty_ctes } else { ctes };
                 self.scan_matching(
                     from,
                     own_where,
@@ -9812,7 +9821,7 @@ impl Session {
                     snapshot,
                     max_bytes,
                     params,
-                    ctes,
+                    match_ctes,
                     may_have_sets,
                 )
             }
@@ -9860,6 +9869,7 @@ impl Session {
             _ => None,
         };
         let mut where_done = walked.is_some();
+        let mut rls_checked_by_matching = false;
         let mut is_selected = false;
         if matches!(mode, ScanMode::FirstRows(_)) {
             let Some(walked) = &walked else {
@@ -9868,6 +9878,7 @@ impl Session {
             };
             self.first_rows_read.set(walked.seen);
         }
+        let base_at_most_one = plan_is_at_most_one_row(&base, tbl);
         let mut scanned = match (first_part, walked) {
             (Some(rows), _) => rows,
             (None, Some(walked)) => {
@@ -9940,6 +9951,15 @@ impl Session {
                     let rows = if let Some(found) = found {
                         was_full_scan = true;
                         where_done = found.is_checked;
+                        // Under `barrier_split`, `own_where` is the exact resolved `rls_pred`
+                        // (when `!rls_needs_eval && !by_position`). If `scan_matching` checked
+                        // every conjunct of it, skip re-evaluating the same predicate per row.
+                        rls_checked_by_matching = found.is_checked
+                            && barrier_split
+                            && own_where.is_some()
+                            && !rls_needs_eval
+                            && !by_position
+                            && !rls::force_old_rls_eval();
                         is_selected = found.is_selected;
                         found.rows
                     } else {
@@ -9975,9 +9995,11 @@ impl Session {
             // Rows that tie in `ORDER BY` stay in this order, whichever way they were found.
             scanned.sort_by(|(a, _), (b, _)| a.cmp(b));
         }
-        // Always enforce RLS before returning from `scan_table` unless `where_done` already checked
-        // the exact RLS predicate without a barrier split.
-        let rls_already_checked = where_done && !barrier_split && !rls_needs_eval;
+        // Always enforce RLS before returning from `scan_table` unless the scan already checked
+        // the exact RLS predicate (`where_done` without barrier split, or `scan_matching` checking
+        // the exact `rls_pred` under `barrier_split`).
+        let rls_already_checked =
+            !rls_needs_eval && ((where_done && !barrier_split) || rls_checked_by_matching);
         if let Some(asked) = asked {
             asked.where_done.set(where_done && !barrier_split);
             asked.is_selected.set(is_selected);
@@ -9985,30 +10007,79 @@ impl Session {
         if was_full_scan && self.is_tracking_reads() {
             self.record_full_table_scan(&tbl.name);
         }
+        let rls_to_check = rls_pred.as_ref().filter(|_| !rls_already_checked);
         // Hardly any query uses it, and it would be a text for each row.
         if !self.needs_ctid.get() {
             let mut rows = Vec::with_capacity(scanned.len());
-            for (_, r) in scanned {
-                if let Some(pred) = rls_pred.as_ref().filter(|_| !rls_already_checked)
-                    && !self.eval_rls_row(tbl, qual, pred, &r, params)?
-                {
-                    continue;
+            if let Some(pred) = rls_to_check
+                && !scanned.is_empty()
+            {
+                if base_at_most_one || scanned.len() <= rls::RLS_PREPARE_AFTER {
+                    for (_, r) in scanned {
+                        if self.eval_rls_row(tbl, qual, pred, &r, params)? {
+                            rows.push(r);
+                        }
+                    }
+                } else {
+                    let mut iter = scanned.into_iter();
+                    for (_, r) in iter.by_ref().take(rls::RLS_PREPARE_AFTER) {
+                        if self.eval_rls_row(tbl, qual, pred, &r, params)? {
+                            rows.push(r);
+                        }
+                    }
+                    let mut check = rls::PreparedRlsCheck::new(tbl, qual, pred);
+                    let _guard = check.begin_loop(self, params)?;
+                    for (_, r) in iter {
+                        if check.check_row_in_loop(self, &r, params)? {
+                            rows.push(r);
+                        }
+                    }
                 }
-                rows.push(r);
+            } else {
+                for (_, r) in scanned {
+                    rows.push(r);
+                }
             }
             return Ok((names, types, rows));
         }
         names.push((Some(qual.to_string()), "ctid".into()));
         types.push(DataType::Text);
         let mut rows = Vec::with_capacity(scanned.len());
-        for (i, (rk, mut r)) in scanned.into_iter().enumerate() {
-            if let Some(pred) = rls_pred.as_ref().filter(|_| !rls_already_checked)
-                && !self.eval_rls_row(tbl, qual, pred, &r, params)?
-            {
-                continue;
+        if let Some(pred) = rls_to_check
+            && !scanned.is_empty()
+        {
+            if base_at_most_one || scanned.len() <= rls::RLS_PREPARE_AFTER {
+                for (i, (rk, mut r)) in scanned.into_iter().enumerate() {
+                    if !self.eval_rls_row(tbl, qual, pred, &r, params)? {
+                        continue;
+                    }
+                    r.push(ctid(&rk, has_rowid, i));
+                    rows.push(r);
+                }
+            } else {
+                let mut iter = scanned.into_iter().enumerate();
+                for (i, (rk, mut r)) in iter.by_ref().take(rls::RLS_PREPARE_AFTER) {
+                    if !self.eval_rls_row(tbl, qual, pred, &r, params)? {
+                        continue;
+                    }
+                    r.push(ctid(&rk, has_rowid, i));
+                    rows.push(r);
+                }
+                let mut check = rls::PreparedRlsCheck::new(tbl, qual, pred);
+                let _guard = check.begin_loop(self, params)?;
+                for (i, (rk, mut r)) in iter {
+                    if !check.check_row_in_loop(self, &r, params)? {
+                        continue;
+                    }
+                    r.push(ctid(&rk, has_rowid, i));
+                    rows.push(r);
+                }
             }
-            r.push(ctid(&rk, has_rowid, i));
-            rows.push(r);
+        } else {
+            for (i, (rk, mut r)) in scanned.into_iter().enumerate() {
+                r.push(ctid(&rk, has_rowid, i));
+                rows.push(r);
+            }
         }
         Ok((names, types, rows))
     }
@@ -13189,6 +13260,25 @@ impl Session {
 // ============================================================================
 // Internal Helpers: Index Maintenance, Constraints, Fast-Path Scans, Rewrites
 // ============================================================================
+
+/// True when `plan` can return at most one row from `table`.
+fn plan_is_at_most_one_row(plan: &ScanPlan, table: &TableSchema) -> bool {
+    match plan {
+        ScanPlan::NoRows { .. } | ScanPlan::PkLookup { .. } => true,
+        ScanPlan::KeyLookup(lookup) => {
+            lookup.keys.len() <= 1
+                && (lookup.whole_row_key
+                    || lookup.index.as_ref().is_some_and(|(_, id)| {
+                        table.indexes.iter().any(|idx| {
+                            idx.id == *id
+                                && idx.is_unique_key()
+                                && idx.columns.len() == lookup.columns.len()
+                        })
+                    }))
+        }
+        _ => false,
+    }
+}
 
 /// A part of a `WHERE`, compiled if that is possible.
 type Condition<'a> = (Option<CompiledExpr>, &'a Expr);
