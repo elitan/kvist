@@ -9,12 +9,13 @@
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::describe::{columns_of, settle_types};
+use super::hashed_rows::allocated;
 use super::known_values::only_needs_row_and_values;
 use super::ordered::{
     IndexWalk, has_odd_keys, is_float, is_sortable_column, plan_index_walk, tag_with_odd_keys,
 };
 use super::select::star_columns;
-use super::stream_join::{FIRST_ROWS, Joined, ROWS_PER_RESULT, allocated, may_stream_join};
+use super::stream_join::{FIRST_ROWS, Joined, ROWS_PER_RESULT, may_stream_join};
 use super::*;
 use crate::eval::effective_now_us;
 use crate::typing::TypeEnv;

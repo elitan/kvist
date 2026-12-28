@@ -4,9 +4,10 @@
 //! which are made before the first row and stay until the last one. So this is only for joins with one
 //! large table. The usual way takes over whenever something is uncertain, as long as no row was sent.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::first_table::{and, max_lookup_cost};
+use super::hashed_rows::{COUNTED_BYTES, HashedRows, Held, JOIN_MEMORY, NONE, allocated, key_size};
 use super::joins::row_key;
 use super::stream::{
     Check, FirstPart, Output, PART_BYTES, RowStream, Source, all_hold, only_needs_row,
@@ -14,23 +15,6 @@ use super::stream::{
 use super::*;
 use crate::key_lookup::is_in_lookup_key;
 use crate::vectorized::kinds;
-
-/// What the hash tables of joins may take.
-#[doc(hidden)]
-pub struct JoinMemory {
-    pub per_query: AtomicUsize,
-    pub per_server: AtomicUsize,
-    /// What they take now.
-    pub used: AtomicUsize,
-}
-
-/// Only tests change the limits.
-#[doc(hidden)]
-pub static JOIN_MEMORY: JoinMemory = JoinMemory {
-    per_query: AtomicUsize::new(64 << 20),
-    per_server: AtomicUsize::new(256 << 20),
-    used: AtomicUsize::new(0),
-};
 
 /// A table is only read in parts if it has at least this many rows for each row of another one. The
 /// number of rows is an estimate, and which table is larger can decide the order of the result.
@@ -45,89 +29,6 @@ pub(super) const FIRST_ROWS: usize = 2_000;
 
 /// After how many rows to look whether the rest can fit at all.
 const SAMPLED_ROWS: usize = 500;
-
-/// How many bytes to count at once.
-const COUNTED_BYTES: usize = 16 * 1024;
-
-/// About what the allocator adds to a value.
-const PER_ALLOCATION: usize = 16;
-
-/// The memory that the hash tables of one query hold. It counts until this is dropped.
-#[derive(Default)]
-struct Held(AtomicUsize);
-
-impl Held {
-    /// Returns whether that is still within the limits.
-    fn add(&self, bytes: usize) -> bool {
-        let own = self.0.fetch_add(bytes, Relaxed) + bytes;
-        let all = JOIN_MEMORY.used.fetch_add(bytes, Relaxed) + bytes;
-        own <= JOIN_MEMORY.per_query.load(Relaxed) && all <= JOIN_MEMORY.per_server.load(Relaxed)
-    }
-
-    fn free(&self, bytes: usize) {
-        self.0.fetch_sub(bytes, Relaxed);
-        JOIN_MEMORY.used.fetch_sub(bytes, Relaxed);
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        JOIN_MEMORY.used.fetch_sub(*self.0.get_mut(), Relaxed);
-    }
-}
-
-/// What a value has allocated. `None` for types whose size is not known here.
-pub(super) fn allocated(value: &Value) -> Option<usize> {
-    fn json(value: &serde_json::Value) -> usize {
-        use serde_json::Value::*;
-        const ITEM: usize = size_of::<serde_json::Value>();
-        match value {
-            Null | Bool(_) | Number(_) => 0,
-            String(s) => s.capacity() + PER_ALLOCATION,
-            Array(items) => {
-                items.capacity() * ITEM + PER_ALLOCATION + items.iter().map(json).sum::<usize>()
-            }
-            Object(map) => (map.iter())
-                .map(|(k, v)| k.capacity() + size_of::<std::string::String>() + ITEM + json(v))
-                .map(|bytes| bytes + 2 * PER_ALLOCATION)
-                .sum(),
-        }
-    }
-    Some(match value {
-        Value::Text(s) => s.capacity() + PER_ALLOCATION,
-        Value::Bytea(b) => b.capacity() + PER_ALLOCATION,
-        Value::Numeric(n) => 2 * n.digits.capacity() + PER_ALLOCATION,
-        Value::Vector(v) => 4 * v.capacity() + PER_ALLOCATION,
-        Value::Jsonb(v) => json(v),
-        Value::Array(items) => {
-            let own = items.capacity() * size_of::<Value>() + PER_ALLOCATION;
-            (items.iter()).try_fold(own, |sum, v| Some(sum + allocated(v)?))?
-        }
-        Value::Row(_) | Value::TsVector(_) | Value::TsQuery(_) | Value::Spatial(_) => return None,
-        _ => 0,
-    })
-}
-
-const NONE: u32 = u32::MAX;
-
-/// The rows of a table by their key, without those that have NULL there.
-struct HashedRows {
-    /// How many values a row has.
-    width: usize,
-    /// All rows, one after the other.
-    values: Vec<Value>,
-    /// The first row with each key.
-    first: HashMap<HashableValue, u32>,
-    /// For each row, the next one with the same key, or `NONE`.
-    next: Vec<u32>,
-}
-
-impl HashedRows {
-    fn row(&self, row: u32) -> &[Value] {
-        let start = row as usize * self.width;
-        &self.values[start..start + self.width]
-    }
-}
 
 /// A table that is joined to those before it.
 struct Step {
@@ -1121,19 +1022,6 @@ impl Session {
             }
         }
         Ok(held.add(key_bytes).then_some(rows))
-    }
-}
-
-/// What a key has allocated.
-fn key_size(key: &HashableValue) -> usize {
-    match key {
-        HashableValue::Text(s) => s.capacity() + PER_ALLOCATION,
-        HashableValue::Bytes(b) => b.capacity() + PER_ALLOCATION,
-        HashableValue::List(items) => {
-            let own = items.capacity() * size_of::<HashableValue>() + PER_ALLOCATION;
-            own + items.iter().map(key_size).sum::<usize>()
-        }
-        _ => 0,
     }
 }
 

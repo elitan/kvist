@@ -100,6 +100,7 @@ mod fast;
 mod filtered_first;
 mod first_table;
 mod functions;
+mod hashed_rows;
 mod in_lookup;
 mod index_count;
 mod joined_table;
@@ -160,6 +161,7 @@ pub use fast::{CompiledFor, PkUpdate, RowLockWait};
 pub(crate) use first_table::and;
 use functions::{FunctionsCache, Notices};
 pub(crate) use functions::{definition as function_definition, has_user_call};
+pub use hashed_rows::JOIN_MEMORY;
 pub(crate) use joins::on_one_table;
 use joins::{
     EarlyFilter, EarlyWhere, JoinKey, Joined, RowIndex, connected, equal_columns, is_constant_cast,
@@ -193,7 +195,6 @@ pub(crate) use srf::{builtin_srf_columns, is_builtin_srf};
 use stream::Offer;
 pub(crate) use stream::only_needs_row;
 pub use stream::{PART_BYTES, RowStream, is_pure_stream_function};
-pub use stream_join::JOIN_MEMORY;
 use subquery::{IndexUse, OuterReads, Subquery};
 pub(crate) use topk::MAX_TOPK_CAP;
 pub(crate) use trigger_ddl::definition as trigger_definition;
