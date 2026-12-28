@@ -42,7 +42,7 @@ tracing.workspace = true
 ts-rs.workspace = true
 uuid.workspace = true
 
-[target.'cfg(all(unix, not(target_env = "musl")))'.dependencies]
+[target.'cfg(all(target_os = "linux", not(target_env = "musl")))'.dependencies]
 tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]

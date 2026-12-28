@@ -1,6 +1,6 @@
 //! Standalone single-binary KvistDB PostgreSQL-compatible server, plus its branch commands.
 
-#[cfg(all(feature = "jemalloc", unix, not(target_env = "musl")))]
+#[cfg(all(feature = "jemalloc", target_os = "linux", not(target_env = "musl")))]
 mod allocator {
     use core::ffi::c_char;
 
