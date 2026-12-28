@@ -36,7 +36,7 @@ struct Shared {
 
 impl Shared {
     fn is_due(&self) -> bool {
-        self.cache.dirty_count() >= (self.limit / 4).min(crate::times::sync_pages())
+        self.cache.dirty_count() >= (self.limit / 4).min(crate::times::due_pages())
     }
 
     fn run(&self) {
@@ -56,7 +56,12 @@ impl Shared {
             // after a failed flush or sync.
             if self.is_due() {
                 let _file = self.file.lock();
-                let res = self.cache.flush_dirty(&*self.io);
+                let res = self.cache.flush_dirty_and(&*self.io, &|| {
+                    if crate::times::wake_after_each_sync() {
+                        let _st = self.state.lock();
+                        self.done.notify_all();
+                    }
+                });
                 let mut st = self.state.lock();
                 if let Err(e) = res {
                     st.error.get_or_insert_with(|| e.to_string());

@@ -34,6 +34,18 @@ pub fn sync_pages() -> usize {
     *N.get_or_init(|| setting("KVIST_TEST_SYNC_PAGES", usize::MAX).max(1))
 }
 
+/// Changed pages that start the writeback. As many as in one sync, if not set.
+pub fn due_pages() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| setting("KVIST_TEST_DUE_PAGES", sync_pages()).max(1))
+}
+
+/// Let waiting writers go on after each sync, not only after the last one.
+pub fn wake_after_each_sync() -> bool {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| setting("KVIST_TEST_WAKE", 0)) > 0
+}
+
 /// Have the kernel start writing after this many bytes, or never.
 pub fn hint_bytes() -> usize {
     static N: OnceLock<usize> = OnceLock::new();

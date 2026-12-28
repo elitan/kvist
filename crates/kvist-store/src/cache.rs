@@ -917,6 +917,11 @@ impl PageCache {
     /// All pages stay dirty, and so in memory, if this fails: after a failed sync, the disk may
     /// have any version of them.
     pub fn flush_dirty(&self, io: &dyn StorageIo) -> Result<usize> {
+        self.flush_dirty_and(io, &|| {})
+    }
+
+    /// Calls `synced` after each sync, when its pages are clean.
+    pub fn flush_dirty_and(&self, io: &dyn StorageIo, synced: &dyn Fn()) -> Result<usize> {
         let mut dirty: Vec<(PageId, Arc<Page>)> = Vec::new();
         for s in self.shards.iter() {
             let shard = s.0.read();
@@ -980,6 +985,7 @@ impl PageCache {
                     shard.enqueue_clean(*id, target);
                 }
             }
+            synced();
         }
         self.budget.make_room();
         Ok(dirty.len())
