@@ -11,8 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: multi2, sha: af0cc7fdf3bc09b61c2d7ec9024b20342f506b14, with: "" }
-          - { name: main-8a3, sha: 8a37f8c747960cc13ac7e608baf21a22585ea8a8, with: "" }
+          - { name: hnsw, sha: 6b11914688c14c4e911e31000a1879328f8fe26b, with: "" }
+          - { name: main-28a, sha: 28acdc54adbdef41bf4c7c5d3873d9028072d205, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
