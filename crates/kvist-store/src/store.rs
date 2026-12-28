@@ -13,11 +13,11 @@ use parking_lot::{Mutex, MutexGuard, ReentrantMutex, RwLock, RwLockReadGuard};
 
 use crate::btree::{
     BTreeCursor, DiffEntry, DiffRange, DiffStats, Difference, MergeConflict, PageAlloc, Shorten,
-    btree_bulk_put_sorted, btree_collect_range_subtrees, btree_delete, btree_diff,
+    TreeCheck, btree_bulk_put_sorted, btree_collect_range_subtrees, btree_delete, btree_diff,
     btree_estimate_range, btree_flatten_if_high, btree_for_each_difference, btree_for_each_range,
     btree_for_each_range_rev, btree_get, btree_get_with, btree_is_short_scan, btree_put,
     btree_range_limit, btree_range_rev_limit, btree_rough_range_size, btree_split_keys,
-    btree_three_way_merge, btree_verify, collect_reachable_pages, read_meta_blob,
+    btree_three_way_merge, collect_reachable_pages, read_meta_blob,
 };
 use crate::cache::{CacheBudget, FxHashMap, PageCache};
 use crate::checkpoint::{ChainStart, Checkpointer, MetaWriter};
@@ -3814,9 +3814,11 @@ impl KvistStore {
         let mut live = HashSet::new();
         collect_reachable_pages(io, cache, ws.superblock.dag_meta_page, &mut live)?;
         let roots: HashSet<PageId> = dag.commits.values().map(|c| c.root_page).collect();
+        let mut trees = TreeCheck::default();
         for root in roots {
-            live.extend(btree_verify(io, cache, root)?);
+            trees.check(io, cache, root)?;
         }
+        live.extend(trees.pages);
         let bad = |page_id, reason: &str| {
             Err(StoreError::CorruptPage {
                 page_id,
