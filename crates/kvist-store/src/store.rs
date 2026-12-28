@@ -3816,6 +3816,7 @@ impl KvistStore {
         Ok((lca, diff_src, conflicts))
     }
 
+    /// Note: KV-level merges can leave index entries out of sync with rows, which `IndexCount` trusts.
     pub fn merge_branch(
         &self,
         source: &str,

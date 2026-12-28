@@ -48,7 +48,11 @@ fn few_rows_take_few_pages() {
     assert!(all > 300, "{all} pages");
     // How the rows are found, and the largest part of the table that this may read.
     for (sql, plan, part) in [
-        ("SELECT count(*) FROM x WHERE id = 77", "PkLookup", 0.1),
+        (
+            "SELECT count(*) FROM x WHERE id = 77",
+            "IndexOnlyCount on x using PRIMARY KEY",
+            0.1,
+        ),
         ("SELECT sum(f) FROM public.x WHERE id = 77", "PkLookup", 0.1),
         (
             "SELECT count(DISTINCT b), min(id), max(t) FROM x AS o WHERE o.a = 5",
@@ -88,7 +92,7 @@ fn few_rows_take_few_pages() {
         ),
         (
             "SELECT count(*) FROM x WHERE a IN (3, 4)",
-            "KeyLookup on x using x_a",
+            "IndexOnlyCount on x using x_a",
             0.3,
         ),
         (
@@ -98,11 +102,15 @@ fn few_rows_take_few_pages() {
         ),
         (
             "SELECT count(*) FROM x WHERE d >= '2020-01-05' AND d < '2020-01-07'",
-            "IndexRangeScan on x using x_d",
+            "IndexOnlyCount on x using x_d",
             0.2,
         ),
         // Nothing equals NULL.
-        ("SELECT count(*) FROM x WHERE b = NULL", "IndexScan", 0.1),
+        (
+            "SELECT count(*) FROM x WHERE b = NULL",
+            "IndexOnlyCount on x using x_b",
+            0.1,
+        ),
         (
             "SELECT count(*) FROM x WHERE id > 5 AND id < 2",
             "PRIMARY KEY",
@@ -111,7 +119,7 @@ fn few_rows_take_few_pages() {
         // A part of the table.
         (
             "SELECT count(*) FROM x WHERE id <= 5000",
-            "IndexRangeScan on x using PRIMARY KEY",
+            "IndexOnlyCount on x using PRIMARY KEY",
             0.3,
         ),
         (
@@ -119,8 +127,14 @@ fn few_rows_take_few_pages() {
             "IndexRangeScan on x using PRIMARY KEY",
             0.3,
         ),
+        // Counting index entries alone beats a full scan even for a large fraction of the table.
+        (
+            "SELECT count(*) FROM x WHERE b = 1",
+            "IndexOnlyCount on x using x_b",
+            0.3,
+        ),
         // Reading each row by its key would take longer.
-        ("SELECT count(*) FROM x WHERE b = 1", "SeqScan", 1.2),
+        ("SELECT sum(f) FROM x WHERE b = 1", "SeqScan", 1.2),
         ("SELECT count(*) FROM x WHERE f > 50", "SeqScan", 1.2),
         ("SELECT count(*) FROM x WHERE id > 0", "PRIMARY KEY", 1.2),
         // An equal value can have another key.
