@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use super::first_table::{and, max_lookup_cost};
 use super::hashed_rows::{COUNTED_BYTES, Held, JOIN_MEMORY, NONE, allocated, key_size};
-use super::parallel_filter::is_row_condition;
+use super::parallel_filter::{ROW_COST, is_row_condition};
 use super::select::{
     check_unambiguous, contains_srf, contains_window, has_grouping_funcs, resolve_group_by,
 };
@@ -936,8 +936,9 @@ impl Session {
             }
         };
         let range = (start.as_deref(), end.as_deref());
-        let parts = (snapshot.parallel_for_each_in_range(range, Some(&shorten), new_part, read))
-            .map_err(scan_error)?;
+        let parts =
+            (snapshot.parallel_for_each_in_range(range, Some(&shorten), ROW_COST, new_part, read))
+                .map_err(scan_error)?;
         Ok(parts.into_iter().map(|p| (p.1, p.2)).collect())
     }
 
@@ -1116,7 +1117,14 @@ impl Session {
                 SqlError::internal("this thread has failed")
             })
         };
-        let parts = self.fold_key_range(driving.range, Some(&columns), new_part, read);
+        let parts = self.fold_keyed_range(
+            driving.range,
+            None,
+            Some(&columns),
+            ROW_COST,
+            new_part,
+            |part, _, raw| read(part, raw),
+        );
         if let Some(e) = failure.into_inner() {
             return Err(e);
         }
