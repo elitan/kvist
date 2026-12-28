@@ -644,6 +644,7 @@ struct ClassRow<'a> {
     has_triggers: bool,
     row_security: bool,
     force_row_security: bool,
+    is_populated: bool,
 }
 
 impl<'a> ClassRow<'a> {
@@ -662,12 +663,14 @@ impl<'a> ClassRow<'a> {
             has_triggers: false,
             row_security: false,
             force_row_security: false,
+            is_populated: true,
         }
     }
 
     fn into_row(self) -> Vec<Value> {
         let is_table = self.kind == "r";
         let is_view = self.kind == "v";
+        let is_matview = self.kind == "m";
         vec![
             Value::Int64(self.oid),
             Value::Text(self.name.to_string()),
@@ -678,7 +681,11 @@ impl<'a> ClassRow<'a> {
             Value::Int64(self.access_method),
             Value::Int64(if is_view { 0 } else { self.oid }),
             Value::Int64(0),
-            Value::Int64(if is_view { 0 } else { 1 }),
+            Value::Int64(if is_view || (is_matview && !self.is_populated) {
+                0
+            } else {
+                1
+            }),
             Value::Float64(self.row_estimate),
             Value::Int64(0),
             Value::Int64(0),
@@ -688,18 +695,18 @@ impl<'a> ClassRow<'a> {
             Value::Text(self.kind.into()),
             Value::Int64(self.columns as i64),
             Value::Int64(self.checks as i64),
-            // The query of a view is a rule.
-            Value::Bool(is_view),
+            // The query of a view or materialized view is a rule.
+            Value::Bool(is_view || is_matview),
             Value::Bool(self.has_triggers),
             Value::Bool(false),
             Value::Bool(self.row_security),
             Value::Bool(self.force_row_security),
-            Value::Bool(true),
+            Value::Bool(self.is_populated),
             Value::Text(if is_table { "d" } else { "n" }.into()),
             Value::Bool(false),
             Value::Int64(0),
-            Value::Int64(is_table.into()),
-            Value::Int64(is_table.into()),
+            Value::Int64((is_table || is_matview).into()),
+            Value::Int64((is_table || is_matview).into()),
             Value::Null,
             Value::Null,
             Value::Null,
@@ -1141,6 +1148,7 @@ pub(crate) fn resolve_virtual_table(
                 ];
                 let mut filter = reader.filter(&cols, &["table_schema", "table_name"]);
                 let mut rows: Vec<Vec<Value>> = (reader.heads()?.iter())
+                    .filter(|t| !t.is_matview())
                     .filter(|t| filter.may_pass(|column| schema_and_name(t, 0, column)))
                     .map(|t| {
                         vec![
@@ -1234,6 +1242,9 @@ pub(crate) fn resolve_virtual_table(
                 let mut rows = Vec::new();
                 for relation in relations_with_columns(reader, filter, value)? {
                     let table = relation.table.as_deref();
+                    if table.is_some_and(TableSchema::is_matview) {
+                        continue;
+                    }
                     let columns = relation.columns();
                     let sequences = match columns.iter().any(|c| c.identity.is_some()) {
                         true => reader.sequences()?,
@@ -1727,6 +1738,7 @@ pub(crate) fn resolve_virtual_table(
                 ];
                 let mut filter = reader.filter(&cols, &["schemaname", "tablename"]);
                 let rows = (reader.heads()?.iter())
+                    .filter(|t| !t.is_matview())
                     .filter(|t| filter.may_pass(|column| schema_and_name(t, 0, column)))
                     .map(|t| {
                         vec![
@@ -1902,8 +1914,21 @@ pub(crate) fn resolve_virtual_table(
                 });
                 for t in heads {
                     let namespace = namespace_of(&t.schema);
-                    let row_estimate = LazyCell::new(|| estimate_rows(view, t.id));
-                    let row = ClassRow::new(table_oid(t.id), &t.name, namespace, "r");
+                    let is_matview = t.is_matview();
+                    let is_populated = if is_matview {
+                        t.matview_populated
+                    } else {
+                        true
+                    };
+                    let row_estimate = LazyCell::new(|| {
+                        if is_populated {
+                            estimate_rows(view, t.id)
+                        } else {
+                            0.0
+                        }
+                    });
+                    let kind = if is_matview { "m" } else { "r" };
+                    let row = ClassRow::new(table_oid(t.id), &t.name, namespace, kind);
                     if may_pass(&row) {
                         let row = ClassRow {
                             row_type: table_oid(t.id),
@@ -1917,6 +1942,7 @@ pub(crate) fn resolve_virtual_table(
                                 || fk_targets.contains(&table_key(&t.schema, &t.name)),
                             row_security: t.row_security_enabled,
                             force_row_security: t.row_security_forced,
+                            is_populated,
                             ..row
                         };
                         rows.push(row.into_row());
@@ -2588,6 +2614,37 @@ pub(crate) fn resolve_virtual_table(
                             Value::Text(v.name.clone()),
                             Value::Text("postgres".into()),
                             Value::Text(format_view_sql(&v.query)),
+                        ]
+                    })
+                    .collect();
+                return Ok(Some(VirtualTable {
+                    columns: cols,
+                    rows,
+                }));
+            }
+            "pg_matviews" => {
+                let cols = vec![
+                    col("schemaname", DataType::Text),
+                    col("matviewname", DataType::Text),
+                    col("matviewowner", DataType::Text),
+                    col("tablespace", DataType::Text),
+                    col("hasindexes", DataType::Bool),
+                    col("ispopulated", DataType::Bool),
+                    col("definition", DataType::Text),
+                ];
+                let mut filter = reader.filter(&cols, &["schemaname", "matviewname"]);
+                let rows = (reader.heads()?.iter())
+                    .filter(|t| t.is_matview())
+                    .filter(|t| filter.may_pass(|column| schema_and_name(t, 0, column)))
+                    .map(|t| {
+                        vec![
+                            Value::Text(t.schema.clone()),
+                            Value::Text(t.name.clone()),
+                            Value::Text("postgres".into()),
+                            Value::Null,
+                            Value::Bool(count_indexes(t) > 0),
+                            Value::Bool(t.matview_populated),
+                            Value::Text(t.matview_query.clone().unwrap_or_default()),
                         ]
                     })
                     .collect();
@@ -3310,12 +3367,6 @@ fn empty_catalog(name: &str) -> Option<Vec<ColumnInfo>> {
             col("pid", DataType::Int4),
             col("mode", DataType::Text),
             col("granted", DataType::Bool),
-        ],
-        "pg_matviews" => vec![
-            col("schemaname", DataType::Text),
-            col("matviewname", DataType::Text),
-            col("matviewowner", DataType::Text),
-            col("definition", DataType::Text),
         ],
         "pg_operator" => vec![
             col("oid", DataType::Int4),

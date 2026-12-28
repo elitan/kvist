@@ -461,6 +461,7 @@ impl Settler<'_> {
         match stmt {
             Statement::Query(q) => self.query(q),
             Statement::CreateTableAs(ctas) => self.query(&mut ctas.query),
+            Statement::CreateMaterializedView(mv) => self.query(&mut mv.query),
             Statement::CreateView { query, .. } => self.query(query),
             Statement::CopyToStdout {
                 source: CopySource::Query(q),

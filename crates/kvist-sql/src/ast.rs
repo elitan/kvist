@@ -140,6 +140,24 @@ pub enum Statement {
         if_exists: bool,
         cascade: bool,
     },
+    CreateMaterializedView(CreateMaterializedViewStmt),
+    RefreshMaterializedView {
+        schema: Option<String>,
+        name: String,
+        concurrently: bool,
+        with_data: bool,
+    },
+    DropMaterializedViews {
+        names: Vec<(Option<String>, String)>,
+        if_exists: bool,
+        cascade: bool,
+    },
+    AlterMaterializedView {
+        schema: Option<String>,
+        name: String,
+        if_exists: bool,
+        action: AlterMaterializedViewAction,
+    },
     CreateEnum {
         schema: Option<String>,
         name: String,
@@ -693,6 +711,24 @@ pub struct CreateTableAsStmt {
     pub columns: Vec<String>,
     pub query: Box<Query>,
     pub with_data: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateMaterializedViewStmt {
+    pub schema: Option<String>,
+    pub name: String,
+    pub if_not_exists: bool,
+    pub columns: Vec<String>,
+    pub query: Box<Query>,
+    pub with_data: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlterMaterializedViewAction {
+    RenameTo(String),
+    RenameColumn { old: String, new: String },
+    SetSchema(String),
+    Nothing,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

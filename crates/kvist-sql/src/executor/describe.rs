@@ -1083,6 +1083,7 @@ impl Describer<'_> {
         match stmt {
             Statement::Query(q) => self.visit_query(q, None, &[]),
             Statement::CreateTableAs(ctas) => self.visit_query(&ctas.query, None, &[]),
+            Statement::CreateMaterializedView(mv) => self.visit_query(&mv.query, None, &[]),
             Statement::Insert(s) => self.visit_insert(s),
             Statement::Update(s) => self.visit_update(s),
             Statement::Delete(s) => self.visit_delete(s),
@@ -2060,6 +2061,7 @@ impl Session {
         match stmt {
             Statement::Query(q) => check.query(q),
             Statement::CreateTableAs(ctas) => check.query(&ctas.query),
+            Statement::CreateMaterializedView(mv) => check.query(&mv.query),
             Statement::Insert(s) => check.insert(s),
             Statement::Update(s) => check.update(s),
             Statement::Delete(s) => check.delete(s),

@@ -104,6 +104,9 @@ pub(crate) fn resolve_new_key(
         found
     };
     let parent = other.as_ref().unwrap_or(schema);
+    if parent.is_matview() {
+        return Err(not_a_table(&parent.name));
+    }
     fk.ref_schema = parent.schema.clone();
     fk.ref_table = parent.name.clone();
     let cols = referenced_columns(fk, parent)?;

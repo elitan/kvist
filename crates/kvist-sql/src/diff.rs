@@ -645,7 +645,13 @@ fn object_of(kind: CatalogKind, raw: &[u8], side: &Side<'_>) -> SqlResult<Object
             sort_parts(&mut t);
             object.name = label(&t.schema, &t.name);
             object.id = Some(t.id);
-            object.lines = table_lines(&t, side)?;
+            if t.is_matview() {
+                object.kind = "materialized view";
+                object.is_list = false;
+                object.lines = matview_lines(&t);
+            } else {
+                object.lines = table_lines(&t, side)?;
+            }
             // `'x'` and `'x'::text` are the same default, and so are NULL and none.
             // `missing` and `min_version` describe how rows are stored, not the schema.
             t.min_version = None;
@@ -780,6 +786,26 @@ fn type_sql(c: &ColumnDef) -> String {
     let precision = c.char_max_length.or(c.numeric_precision.map(u32::from));
     let name = c.type_display.as_deref();
     format_type_sql(&c.data_type, precision, c.numeric_scale, name)
+}
+
+fn matview_lines(t: &TableSchema) -> Vec<Line> {
+    let name = relation(&t.schema, &t.name);
+    let mut lines = vec![format!("CREATE MATERIALIZED VIEW {name} AS").into()];
+    if let Some(query) = &t.matview_query {
+        lines.extend(query.split('\n').map(|line| {
+            let item = line.strip_suffix(',');
+            Line {
+                text: item.unwrap_or(line).into(),
+                has_comma: item.is_some(),
+            }
+        }));
+    }
+    lines.extend(
+        t.indexes
+            .iter()
+            .map(|i| format!("{};", format_index_def(t, i)).into()),
+    );
+    lines
 }
 
 fn table_lines(t: &TableSchema, side: &Side<'_>) -> SqlResult<Vec<Line>> {
@@ -1000,10 +1026,10 @@ impl Database<'_> {
     /// The tables with the same name, and then those with the same id, which were renamed.
     fn table_pairs(&self) -> Vec<TablePair<'_>> {
         let mut pairs = BTreeMap::<_, TablePair<'_>>::new();
-        for t in self.old.tables.values() {
+        for t in self.old.tables.values().filter(|t| !t.is_matview()) {
             pairs.entry((&t.schema, &t.name)).or_default().0 = Some(t);
         }
-        for t in self.new.tables.values() {
+        for t in self.new.tables.values().filter(|t| !t.is_matview()) {
             pairs.entry((&t.schema, &t.name)).or_default().1 = Some(t);
         }
         let gone = pairs.values().filter(|(_, new)| new.is_none());
@@ -2201,8 +2227,11 @@ pub fn compute_schema_diff(
     let mut renamed_col_by_table: HashMap<u32, HashMap<String, String>> = HashMap::new();
     let mut created_identity_owners: HashSet<(u32, String)> = HashSet::new();
 
-    // 5. Tables
+    // 5. Tables (mask materialized views per-side so structured SQL diff never emits CREATE TABLE
+    //    for matviews, while still emitting DROP/CREATE TABLE if a name switches table <-> matview)
     for (old_t, new_t) in &raw_tables {
+        let old_t = old_t.as_ref().filter(|t| !t.is_matview());
+        let new_t = new_t.as_ref().filter(|t| !t.is_matview());
         match (old_t, new_t) {
             (None, Some(t)) => {
                 added_table_names.insert(QualifiedName::new(&t.schema, &t.name));

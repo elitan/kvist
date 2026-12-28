@@ -238,6 +238,9 @@ impl Session {
 
     fn resolve_merge_target(&self, merge: &MergeStmt) -> SqlResult<Arc<TableSchema>> {
         if let Some(table) = self.resolve_table_cached(merge.schema.as_deref(), &merge.table)? {
+            if table.is_matview() {
+                return Err(SqlError::cannot_change_matview(&table.name));
+            }
             return Ok(table);
         }
         if let Some(view) = self.find_view(merge.schema.as_deref(), &merge.table)? {

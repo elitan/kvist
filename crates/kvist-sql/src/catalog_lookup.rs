@@ -297,11 +297,17 @@ impl CatalogLookup {
     /// Look up `pg_get_viewdef(oid)`.
     pub(crate) fn viewdef(&self, view: &dyn KvView, oid: i64) -> SqlResult<Option<String>> {
         // The position of a view gives its oid.
-        let Ok(position) = usize::try_from(oid - view_oid(0)) else {
-            return Ok(None);
-        };
-        let found = self.views(view)?.get(position);
-        Ok(found.map(|v| format_view_sql(&v.query)))
+        if let Ok(position) = usize::try_from(oid - view_oid(0))
+            && let Some(found) = self.views(view)?.get(position)
+        {
+            return Ok(Some(format_view_sql(&found.query)));
+        }
+        for head in self.heads(view)? {
+            if head.is_matview() && table_oid(head.id) == oid {
+                return Ok(head.matview_query.clone());
+            }
+        }
+        Ok(None)
     }
 
     fn relations(&self, view: &dyn KvView) -> SqlResult<&Relations> {

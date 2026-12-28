@@ -14,6 +14,7 @@ use super::enums::{EnumType, Task, TypePart, row_exprs};
 use super::functions::replace_function;
 use super::sequences::{check_identity_type, delete_sequences, with_altered};
 use crate::ctid::relations_in;
+use crate::deparse::format_matview_sql;
 use crate::entry_search::{
     Children, Names, sequences_in_schema, sequences_owned_by, tables_in_schema, tables_referencing,
     tables_where, use_pending,
@@ -227,6 +228,102 @@ fn is_null_default(expr: &Expr) -> bool {
         Expr::Cast { expr, .. } => is_null_default(expr),
         _ => false,
     }
+}
+
+/// Whether `query` contains any positional parameter (`$1`, `$2`, ...).
+fn query_has_param(query: &Query) -> bool {
+    fn expr_has_param(expr: &Expr) -> bool {
+        if matches!(expr, Expr::Param(_)) {
+            return true;
+        }
+        match expr {
+            Expr::Subquery(q) | Expr::Exists { subquery: q, .. } if query_has_param(q) => {
+                return true;
+            }
+            Expr::InSubquery { expr, subquery, .. }
+                if expr_has_param(expr) || query_has_param(subquery) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        let mut found = false;
+        for_each_child(expr, &mut |child| {
+            if !found && expr_has_param(child) {
+                found = true;
+            }
+        });
+        found
+    }
+
+    fn factor_has_param(tf: &TableFactor) -> bool {
+        if let Some((from, joins)) = tf.as_joins() {
+            return from.iter().any(factor_has_param)
+                || joins.iter().any(|j| {
+                    factor_has_param(&j.right) || j.on.as_ref().is_some_and(expr_has_param)
+                });
+        }
+        match tf {
+            TableFactor::Table { .. } => false,
+            TableFactor::Subquery { query, .. } => query_has_param(query),
+            TableFactor::GenerateSeries {
+                start, stop, step, ..
+            } => {
+                expr_has_param(start)
+                    || expr_has_param(stop)
+                    || step.as_ref().is_some_and(expr_has_param)
+            }
+            TableFactor::Unnest { exprs, .. } => exprs.iter().any(expr_has_param),
+        }
+    }
+
+    fn set_has_param(body: &SetExpr) -> bool {
+        match body {
+            SetExpr::Select(sel) => {
+                sel.distinct_on.iter().any(expr_has_param)
+                    || sel.projection.iter().any(|item| match item {
+                        SelectItem::Expr { expr, .. } => expr_has_param(expr),
+                        _ => false,
+                    })
+                    || sel.from.iter().any(factor_has_param)
+                    || sel.joins.iter().any(|j| {
+                        factor_has_param(&j.right) || j.on.as_ref().is_some_and(expr_has_param)
+                    })
+                    || sel.where_clause.as_ref().is_some_and(expr_has_param)
+                    || sel.group_by.iter().any(|g| match g {
+                        GroupingElement::Expr(e) => expr_has_param(e),
+                        GroupingElement::Set(s) => grouping_set_has_param(s),
+                    })
+                    || sel.having.as_ref().is_some_and(expr_has_param)
+            }
+            SetExpr::Values(rows) => rows.iter().any(|r| r.iter().any(expr_has_param)),
+            SetExpr::Query(q) => query_has_param(q),
+            SetExpr::Union { left, right, .. }
+            | SetExpr::Intersect { left, right, .. }
+            | SetExpr::Except { left, right, .. } => set_has_param(left) || set_has_param(right),
+        }
+    }
+
+    fn grouping_set_has_param(s: &GroupingSetExpr) -> bool {
+        match s {
+            GroupingSetExpr::Tuple(exprs) => exprs.iter().any(expr_has_param),
+            GroupingSetExpr::Rollup(items) | GroupingSetExpr::Cube(items) => {
+                items.iter().any(|i| i.iter().any(expr_has_param))
+            }
+            GroupingSetExpr::GroupingSets(elems) => elems.iter().any(|g| match g {
+                GroupingElement::Expr(e) => expr_has_param(e),
+                GroupingElement::Set(inner) => grouping_set_has_param(inner),
+            }),
+        }
+    }
+
+    query.with.iter().any(|c| match &c.body {
+        CteBody::Query(q) => query_has_param(q),
+        _ => false,
+    }) || set_has_param(&query.body)
+        || query.order_by.iter().any(|o| expr_has_param(&o.expr))
+        || query.limit.as_ref().is_some_and(expr_has_param)
+        || query.offset.as_ref().is_some_and(expr_has_param)
 }
 
 /// Whether any of `unique` needs `table_rows` instead of [`Session::add_index_entries`].
@@ -483,10 +580,22 @@ impl Session {
                 sess.drop_extension(e, true)?;
             }
             if !tables.is_empty() {
-                let names: Vec<ObjectName> = (tables.into_iter())
-                    .map(|t| (Some(t.schema), t.name))
-                    .collect();
-                sess.exec_drop_tables(&names, false, true)?;
+                let (matviews, regular): (Vec<_>, Vec<_>) =
+                    tables.into_iter().partition(TableSchema::is_matview);
+                if !matviews.is_empty() {
+                    let names: Vec<ObjectName> = matviews
+                        .into_iter()
+                        .map(|t| (Some(t.schema), t.name))
+                        .collect();
+                    sess.exec_drop_materialized_views(&names, false, true)?;
+                }
+                if !regular.is_empty() {
+                    let names: Vec<ObjectName> = regular
+                        .into_iter()
+                        .map(|t| (Some(t.schema), t.name))
+                        .collect();
+                    sess.exec_drop_tables(&names, false, true)?;
+                }
             }
             let left = sess.with_view(|v| sequences_in_schema(v, &name))?;
             let names: Vec<ObjectName> = (left.into_iter())
@@ -994,6 +1103,425 @@ impl Session {
         })
     }
 
+    pub(super) fn exec_create_materialized_view(
+        &mut self,
+        mv: &CreateMaterializedViewStmt,
+        _params: &[Value],
+    ) -> SqlResult<QueryResult> {
+        if query_may_write(&mv.query) {
+            return Err(SqlError::feature_not_supported(
+                "materialized views cannot contain data-modifying statements in WITH",
+            ));
+        }
+        if query_has_param(&mv.query) {
+            return Err(SqlError::feature_not_supported(
+                "materialized views may not be defined using bound parameters",
+            ));
+        }
+        let mut effects = Effects::default();
+        let in_schema = self.schema_for_new(mv.schema.as_deref(), &mut effects)?;
+        if self.relation_exists(&in_schema, &mv.name)? {
+            if mv.if_not_exists {
+                return Ok(affected_rows("SELECT", 0));
+            }
+            return Err(SqlError::duplicate_table(&mv.name));
+        }
+        let message = format!("CREATE MATERIALIZED VIEW {in_schema}.{}", mv.name);
+        let res = self.run_atomic_stmt(&message, |sess| {
+            let mut effects = Effects::default();
+            let in_schema = sess.schema_for_new(mv.schema.as_deref(), &mut effects)?;
+            if sess.relation_exists(&in_schema, &mv.name)? {
+                if mv.if_not_exists {
+                    return Ok(affected_rows("SELECT", 0));
+                }
+                return Err(SqlError::duplicate_table(&mv.name));
+            }
+            sess.check_query(&mv.query)?;
+            let mut bound = sess.bind_view(&mv.query, None)?;
+            if let Some(problem) = bound.problem {
+                return Err(problem);
+            }
+            sess.pin_times_in_query(&mut bound.query)?;
+            effects.catalog.extend(bound.types);
+            for source in &bound.reads {
+                let (s, n) = (&source.schema, &source.name);
+                effects.catalog.extend([
+                    table_catalog_key_in_schema(s, n),
+                    view_catalog_key_in_schema(s, n),
+                    sequence_catalog_key(s, n),
+                ]);
+            }
+            let (mut col_specs, rows) = if mv.with_data {
+                let result = sess.exec_query(&bound.query, &[], None)?;
+                let cols = sess.query_column_defs(&bound.query, Some(&result.columns));
+                (cols, result.rows)
+            } else {
+                let cols = sess.query_column_defs(&bound.query, None);
+                (cols, Vec::new())
+            };
+            if mv.columns.len() > col_specs.len() {
+                return Err(SqlError::syntax(
+                    "CREATE MATERIALIZED VIEW specifies more column names than columns",
+                ));
+            }
+            for ((col, _), explicit) in col_specs.iter_mut().zip(&mv.columns) {
+                col.name = explicit.clone();
+            }
+            let mut columns = Vec::with_capacity(col_specs.len());
+            for (mut col, needs_resolve) in col_specs {
+                if needs_resolve {
+                    sess.resolve_column_type(&mut col)?;
+                }
+                if is_pseudo_record(&col.data_type) {
+                    return Err(SqlError::Pg {
+                        code: "42P16",
+                        message: format!(
+                            "column \"{}\" has pseudo-type {}",
+                            col.name,
+                            col.data_type.pg_display_name()
+                        ),
+                    });
+                }
+                columns.push(col);
+            }
+            let mut wb = WriteBatch::new(&sess.branch).with_message(&message);
+            let mut schema = TableSchema::from_create_in_schema(
+                sess.alloc_object_id(&mut wb, 1)?,
+                in_schema,
+                mv.name.clone(),
+                columns,
+                Vec::new(),
+            )?;
+            schema.matview_query = Some(format_matview_sql(&bound.query));
+            schema.matview_populated = mv.with_data;
+            schema.matview_reads = Some(bound.reads);
+            save_table_to_batch(&mut wb, &schema)?;
+            let count = rows.len() as u64;
+            for mut row in rows {
+                sess.interrupt.tick()?;
+                for (cidx, col) in schema.columns.iter().enumerate() {
+                    let val = std::mem::replace(&mut row[cidx], Value::Null);
+                    row[cidx] = coerce_column_value(val, col)?;
+                }
+                let rid = sess.store.next_implicit_rowid();
+                let rk = encode_row_key_i64_stack(schema.id, rid as i64).to_vec();
+                wb.put(rk, encode_row(&row));
+            }
+            sess.commit_or_stage(wb, effects)?;
+            sess.schema_cache.get_mut().1.clear();
+            Ok(affected_rows("SELECT", count))
+        });
+        if res.is_ok() {
+            self.schema_cache.get_mut().1.clear();
+        }
+        res
+    }
+
+    fn require_matview(&self, schema: Option<&str>, name: &str) -> SqlResult<TableSchema> {
+        match self.require_table(schema, name) {
+            Ok(t) if t.is_matview() => Ok(t),
+            Ok(_) => Err(SqlError::Pg {
+                code: "42809",
+                message: format!("\"{name}\" is not a materialized view"),
+            }),
+            Err(e) if e.sqlstate() == "42P01" => {
+                for s in self.schemas_of(schema) {
+                    if self.with_view(|v| relation_kind(v, &s, name))?.is_some() {
+                        return Err(SqlError::Pg {
+                            code: "42809",
+                            message: format!("\"{name}\" is not a materialized view"),
+                        });
+                    }
+                }
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn check_refresh_concurrently(&self, table: &TableSchema, with_data: bool) -> SqlResult<()> {
+        if !with_data {
+            return Err(SqlError::feature_not_supported(
+                "CONCURRENTLY and WITH NO DATA options cannot be used together",
+            ));
+        }
+        if !table.matview_populated {
+            return Err(SqlError::Pg {
+                code: "55000",
+                message: "CONCURRENTLY cannot be used when the materialized view is not populated"
+                    .into(),
+            });
+        }
+        let has_unique = table.indexes.iter().any(|idx| {
+            idx.unique
+                && idx.where_clause.is_none()
+                && idx.expressions.is_empty()
+                && !idx.columns.is_empty()
+        });
+        if !has_unique {
+            return Err(SqlError::Pg {
+                code: "55000",
+                message: format!(
+                    "cannot refresh materialized view \"{}\" concurrently",
+                    self.shown_name(&table.schema, &table.name)
+                ),
+            }
+            .with_hint(
+                "Create a unique index with no WHERE clause on one or more columns of the materialized view.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Run `f` with `search_path = "public"`, since non-`public` relations in stored matview SQL
+    /// are schema-qualified while any unqualified name belongs to `public`.
+    fn with_search_path_public<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> SqlResult<T>,
+    ) -> SqlResult<T> {
+        let path = self.search_path();
+        if path.len() == 1 && path[0].eq_ignore_ascii_case("public") {
+            return f(self);
+        }
+        let old = self.settings.get("search_path").cloned();
+        self.settings.insert("search_path".into(), "public".into());
+        self.schema_cache.get_mut().1.clear();
+        let res = f(self);
+        match old {
+            Some(old) => self.settings.insert("search_path".into(), old),
+            None => self.settings.remove("search_path"),
+        };
+        self.schema_cache.get_mut().1.clear();
+        res
+    }
+
+    pub(super) fn exec_refresh_materialized_view(
+        &mut self,
+        schema: Option<&str>,
+        name: &str,
+        concurrently: bool,
+        with_data: bool,
+    ) -> SqlResult<QueryResult> {
+        let initial = self.require_matview(schema, name)?;
+        if concurrently {
+            self.check_refresh_concurrently(&initial, with_data)?;
+        }
+        let message = format!(
+            "REFRESH MATERIALIZED VIEW {}.{}",
+            initial.schema, initial.name
+        );
+        let res = self.run_atomic_stmt(&message, |sess| {
+            let mut table = sess.require_matview(schema, name)?;
+            if concurrently {
+                sess.check_refresh_concurrently(&table, with_data)?;
+            }
+            sess.keep_out_writers(table.id, false)?;
+            if !with_data {
+                let mut wb = WriteBatch::new(&sess.branch).with_message(&message);
+                sess.delete_table_data(&mut wb, &table)?;
+                table.matview_populated = false;
+                save_table_to_batch(&mut wb, &table)?;
+                sess.commit_or_stage(wb, Effects::redefining(&table))?;
+                sess.schema_cache.get_mut().1.clear();
+                return Ok(QueryResult::empty("REFRESH MATERIALIZED VIEW"));
+            }
+            let query_sql = table
+                .matview_query
+                .as_deref()
+                .ok_or_else(|| SqlError::internal("materialized view is missing defining query"))?;
+            let Statement::Query(query) = crate::parse_one(query_sql)? else {
+                return Err(SqlError::internal(
+                    "materialized view defining query is invalid",
+                ));
+            };
+            let result = sess.with_search_path_public(|s| s.exec_query(&query, &[], None))?;
+            if result.columns.len() != table.columns.len() {
+                return Err(SqlError::Pg {
+                    code: "42P16",
+                    message: format!(
+                        "materialized view \"{}\" query returned {} columns, expected {}",
+                        table.name,
+                        result.columns.len(),
+                        table.columns.len()
+                    ),
+                });
+            }
+            let mut wb = WriteBatch::new(&sess.branch).with_message(&message);
+            sess.delete_table_data(&mut wb, &table)?;
+            let mut new_rows: Vec<(Vec<u8>, Vec<Value>)> = Vec::with_capacity(result.rows.len());
+            for mut row in result.rows {
+                sess.interrupt.tick()?;
+                for (cidx, col) in table.columns.iter().enumerate() {
+                    let val = std::mem::replace(&mut row[cidx], Value::Null);
+                    row[cidx] = coerce_column_value(val, col)?;
+                }
+                let rid = sess.store.next_implicit_rowid();
+                let rk = encode_row_key_i64_stack(table.id, rid as i64).to_vec();
+                wb.put(rk.clone(), encode_row(&row));
+                new_rows.push((rk, row));
+            }
+            if !table.indexes.is_empty() {
+                sess.with_view(|v| {
+                    let mut ov = OverlayView::new(v);
+                    ov.apply_batch(&wb);
+                    for idx in &table.indexes {
+                        let mut seen = HashSet::new();
+                        for (rk, row) in &new_rows {
+                            sess.interrupt.tick()?;
+                            let key =
+                                unique_prefix(sess, &table, idx, &as_column_types(&table, row))?;
+                            if key.is_some_and(|p| !seen.insert(p)) {
+                                return Err(sess.duplicate_key(&table, idx, row)?);
+                            }
+                            let mut step = WriteBatch::new(&sess.branch);
+                            insert_single_index_entry(sess, &ov, &mut step, &table, idx, rk, row)?;
+                            if idx.method == IndexMethod::Hnsw {
+                                ov.apply_batch(&step);
+                            }
+                            copy_ops(&step, &mut wb);
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            table.matview_populated = true;
+            save_table_to_batch(&mut wb, &table)?;
+            sess.commit_or_stage(wb, Effects::redefining(&table))?;
+            sess.schema_cache.get_mut().1.clear();
+            Ok(QueryResult::empty("REFRESH MATERIALIZED VIEW"))
+        });
+        if res.is_ok() {
+            self.schema_cache.get_mut().1.clear();
+        }
+        res
+    }
+
+    pub(super) fn exec_drop_materialized_views(
+        &mut self,
+        names: &[ObjectName],
+        if_exists: bool,
+        cascade: bool,
+    ) -> SqlResult<QueryResult> {
+        let mut dropped: Vec<TableSchema> = Vec::new();
+        for (schema, name) in names {
+            match self.require_table(schema.as_deref(), name) {
+                Ok(t) if !t.is_matview() => {
+                    self.missing_relation("materialized view", schema.as_deref(), name, if_exists)?;
+                }
+                Ok(t) if dropped.iter().any(|d| d.id == t.id) => {}
+                Ok(t) => dropped.push(t),
+                Err(e) if e.sqlstate() == "42P01" => {
+                    self.missing_relation("materialized view", schema.as_deref(), name, if_exists)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if dropped.is_empty() {
+            return Ok(QueryResult::empty("DROP MATERIALIZED VIEW"));
+        }
+        let list: Vec<&str> = dropped.iter().map(|t| t.name.as_str()).collect();
+        let mut wb = WriteBatch::new(&self.branch)
+            .with_message(format!("DROP MATERIALIZED VIEW {}", list.join(", ")));
+        let mut effects = Effects {
+            scanned: dropped.iter().map(|t| t.id).collect(),
+            rekeyed: dropped.iter().map(|t| t.id).collect(),
+            ..Effects::default()
+        };
+        let needed: Vec<Needed<'_>> = (dropped.iter())
+            .map(|t| self.needed_relation("materialized view", &t.schema, &t.name))
+            .collect();
+        let objects: Vec<String> = needed.iter().map(|n| n.what.clone()).collect();
+        let functions = match cascade {
+            true => self.functions_on(&needed)?,
+            false => Vec::new(),
+        };
+        self.drop_views_on(&mut wb, &mut effects, needed, &objects, Vec::new(), cascade)?;
+        for t in &dropped {
+            wb.delete(t.catalog_key());
+            self.delete_table_data(&mut wb, t)?;
+        }
+        self.commit_and_drop(wb, effects, functions)?;
+        self.schema_cache.get_mut().1.clear();
+        Ok(QueryResult::empty("DROP MATERIALIZED VIEW"))
+    }
+
+    pub(super) fn exec_alter_materialized_view(
+        &mut self,
+        schema: Option<&str>,
+        name: &str,
+        if_exists: bool,
+        action: &AlterMaterializedViewAction,
+    ) -> SqlResult<QueryResult> {
+        match self.require_matview(schema, name) {
+            Ok(_) => {}
+            Err(e) if if_exists && e.sqlstate() == "42P01" => {
+                return Ok(QueryResult::empty("ALTER MATERIALIZED VIEW"));
+            }
+            Err(e) => return Err(e),
+        }
+        if matches!(action, AlterMaterializedViewAction::Nothing) {
+            return Ok(QueryResult::empty("ALTER MATERIALIZED VIEW"));
+        }
+        let message = format!("ALTER MATERIALIZED VIEW {name}");
+        let res = self.run_atomic_stmt(&message, |sess| {
+            let mut table = sess.require_matview(schema, name)?;
+            let mut wb = WriteBatch::new(&sess.branch).with_message(&message);
+            let mut effects = Effects::redefining(&table);
+            match action {
+                AlterMaterializedViewAction::RenameTo(new) => {
+                    sess.rename_table(&mut wb, &mut effects, &mut table, new)?;
+                }
+                AlterMaterializedViewAction::RenameColumn { old, new } => {
+                    let c = table
+                        .col_index(old)
+                        .ok_or_else(|| SqlError::undefined_column_of(&table.name, old))?;
+                    if table.col_index(new).is_some_and(|i| i != c) {
+                        return Err(SqlError::duplicate_column_of(&table.name, new));
+                    }
+                    sess.rename_column(&mut wb, &mut effects, &mut table, c, new)?;
+                }
+                AlterMaterializedViewAction::SetSchema(new_schema) => {
+                    let target = new_schema.to_ascii_lowercase();
+                    if sess.with_view(|v| Ok(load_schema(v, &target)?.is_none()))? {
+                        return Err(undefined_schema(&target));
+                    }
+                    if !table.schema.eq_ignore_ascii_case(&target) {
+                        if sess.relation_exists(&target, &table.name)? {
+                            return Err(SqlError::duplicate_table(&table.name));
+                        }
+                        for idx in &table.indexes {
+                            if sess.relation_exists(&target, &idx.name)? {
+                                return Err(SqlError::duplicate_table(&idx.name));
+                            }
+                        }
+                        let old_schema = table.schema.clone();
+                        let rename = Rename::Relation {
+                            old: (&old_schema, &table.name),
+                            new: (&target, &table.name),
+                        };
+                        sess.rename_in_views(&mut wb, &mut effects, rename)?;
+                        wb.delete(table.catalog_key());
+                        table.schema = target.clone();
+                        effects.catalog.push(table.catalog_key());
+                        if target != "public" {
+                            effects.catalog.push(schema_catalog_key(&target));
+                        }
+                    }
+                }
+                AlterMaterializedViewAction::Nothing => return Ok(()),
+            }
+            save_table_to_batch(&mut wb, &table)?;
+            sess.commit_or_stage(wb, effects)?;
+            sess.schema_cache.get_mut().1.clear();
+            Ok(())
+        });
+        if res.is_ok() {
+            self.schema_cache.get_mut().1.clear();
+        }
+        res?;
+        Ok(QueryResult::empty("ALTER MATERIALIZED VIEW"))
+    }
+
     /// Check what a new column says about its values.
     fn check_new_column(&self, schema: &mut TableSchema, c: usize) -> SqlResult<()> {
         let col = &schema.columns[c];
@@ -1107,6 +1635,9 @@ impl Session {
         let mut dropped: Vec<TableSchema> = Vec::new();
         for (schema, name) in names {
             match self.require_table(schema.as_deref(), name) {
+                Ok(t) if t.is_matview() => {
+                    self.missing_relation("table", schema.as_deref(), name, if_exists)?;
+                }
                 Ok(t) if dropped.iter().any(|d| d.id == t.id) => {}
                 Ok(t) => dropped.push(t),
                 Err(e) if e.sqlstate() == "42P01" => {
@@ -1294,6 +1825,9 @@ impl Session {
         let mut out: Vec<TableSchema> = Vec::new();
         for (schema, name) in names {
             let t = self.require_table(schema.as_deref(), name)?;
+            if t.is_matview() {
+                return Err(SqlError::cannot_change_matview(&t.name));
+            }
             if !out.iter().any(|o| o.id == t.id) {
                 out.push(t);
             }
@@ -1333,7 +1867,11 @@ impl Session {
         }
     }
 
-    fn delete_table_data(&self, wb: &mut WriteBatch, schema: &TableSchema) -> SqlResult<()> {
+    pub(super) fn delete_table_data(
+        &self,
+        wb: &mut WriteBatch,
+        schema: &TableSchema,
+    ) -> SqlResult<()> {
         self.with_view(|v| {
             for (k, _) in v.kv_scan_prefix(&row_prefix(schema.id))? {
                 wb.delete(k);
@@ -1411,6 +1949,22 @@ impl Session {
             }
             (table, _) => table?,
         };
+        if table.is_matview()
+            && !actions.iter().all(|a| {
+                matches!(
+                    a,
+                    AlterTableAction::RenameTable(_)
+                        | AlterTableAction::RenameColumn { .. }
+                        | AlterTableAction::Nothing
+                )
+            })
+        {
+            return Err(SqlError::Pg {
+                code: "42809",
+                message: format!("\"{}\" is not a table", table.name),
+            }
+            .with_hint("Use ALTER MATERIALIZED VIEW to alter a materialized view."));
+        }
         table.fill_names();
         let message = format!("ALTER TABLE {name}");
         let mut long = actions.iter().filter(|a| a.may_take_long()).peekable();

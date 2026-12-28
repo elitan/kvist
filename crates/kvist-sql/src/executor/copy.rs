@@ -164,6 +164,20 @@ impl Session {
         direction: &str,
     ) -> SqlResult<Arc<TableSchema>> {
         if let Some(found) = self.resolve_table_cached(schema, table)? {
+            if found.is_matview() {
+                let e = SqlError::Pg {
+                    code: "42809",
+                    message: format!(
+                        "cannot copy {direction} materialized view \"{}\"",
+                        found.name
+                    ),
+                };
+                return Err(if direction == "from" {
+                    e.with_hint("Try the COPY (SELECT ...) TO variant.")
+                } else {
+                    e
+                });
+            }
             return Ok(found);
         }
         let mut kind = None;

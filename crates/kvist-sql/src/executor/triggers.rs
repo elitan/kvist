@@ -226,6 +226,9 @@ impl Session {
         event: TriggerEvent,
     ) -> SqlResult<Arc<TableSchema>> {
         if let Some(table) = self.resolve_table_cached(schema, name)? {
+            if table.is_matview() {
+                return Err(SqlError::cannot_change_matview(&table.name));
+            }
             return Ok(table);
         }
         let view = self
@@ -298,6 +301,9 @@ impl Session {
             policies: Vec::new(),
             has_offsets: view.has_offsets,
             min_version: None,
+            matview_query: None,
+            matview_populated: false,
+            matview_reads: None,
         }
     }
 
