@@ -74,6 +74,7 @@ type SnapshotResult = Result<(Vec<(String, DataType)>, Vec<Vec<String>>), &'stat
 
 fn run_snapshot(s: &mut Session, sql: &str) -> SnapshotResult {
     let fmt = |v: &Value| match v {
+        Value::Null => "NULL".to_string(),
         Value::Float64(f) if f.is_nan() => "NaN".to_string(),
         Value::Float64(f) => format!("{:?}", f),
         v => v.to_pg_text(),
@@ -634,6 +635,252 @@ fn having_pure_functions_and_select_distinct_match_general_path() {
         "SELECT g_small, sum(double_it(val)) FROM items GROUP BY g_small HAVING count(*) > 100",
     ] {
         assert_matches_general(&mut s, sql);
+    }
+}
+
+#[test]
+fn distinct_spelling_order_probe_boundary_having_rls_tx_and_serializable() {
+    // 1. DISTINCT spelling & discovery order for -0.0/0.0, NaN, numeric 1.0/1.00, NULLs.
+    let mut s = Session::new(new_store(), "main");
+    s.execute_sql(
+        "CREATE TABLE sp_a (id INT PRIMARY KEY, f FLOAT8, n NUMERIC, k INT, t TEXT);
+         INSERT INTO sp_a VALUES
+             (1, '-0.0'::float8, 1.0, 30, 'z'),
+             (2, '0.0'::float8, 1.00, NULL, NULL),
+             (3, 'NaN'::float8, NULL, 10, 'a'),
+             (4, 'NaN'::float8, 1.000, 30, 'z'),
+             (5, NULL, 1.0, 20, 'm'),
+             (6, '-0.0'::float8, NULL, 10, 'a');
+         CREATE TABLE sp_b (id INT PRIMARY KEY, f FLOAT8, n NUMERIC);
+         INSERT INTO sp_b VALUES
+             (1, '0.0'::float8, 1.00),
+             (2, '-0.0'::float8, 1.0),
+             (3, NULL, NULL),
+             (4, 'NaN'::float8, 1.000);",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT DISTINCT f FROM sp_a",
+        "SELECT DISTINCT n FROM sp_a",
+        "SELECT DISTINCT f FROM sp_b",
+        "SELECT DISTINCT n FROM sp_b",
+        "SELECT DISTINCT k FROM sp_a",
+        "SELECT DISTINCT t FROM sp_a",
+        "SELECT DISTINCT k, t FROM sp_a",
+        "SELECT DISTINCT f, n FROM sp_a",
+    ] {
+        assert_matches_general(&mut s, sql);
+    }
+    // Verify exact first-seen spelling is returned.
+    assert_eq!(
+        run_snapshot(&mut s, "SELECT DISTINCT n FROM sp_a")
+            .unwrap()
+            .1,
+        vec![vec!["1.0"], vec!["NULL"]]
+    );
+    assert_eq!(
+        run_snapshot(&mut s, "SELECT DISTINCT n FROM sp_b")
+            .unwrap()
+            .1,
+        vec![vec!["1.00"], vec!["NULL"]]
+    );
+    assert_eq!(
+        run_snapshot(&mut s, "SELECT DISTINCT f FROM sp_a")
+            .unwrap()
+            .1,
+        vec![vec!["-0.0"], vec!["NaN"], vec!["NULL"]]
+    );
+    assert_eq!(
+        run_snapshot(&mut s, "SELECT DISTINCT f FROM sp_b")
+            .unwrap()
+            .1,
+        vec![vec!["0.0"], vec!["NULL"], vec!["NaN"]]
+    );
+
+    // 2. LIMIT + OFFSET across the 4,096-row early-stop probe cap, and errors before/after stop.
+    s.execute_sql(
+        "CREATE TABLE probe_t (id INT PRIMARY KEY, k INT, d INT);
+         INSERT INTO probe_t SELECT
+             i,
+             CASE WHEN i <= 4500 THEN (i % 5) + 1 ELSE 100 + (i % 40) END,
+             CASE WHEN i = 4800 THEN 0 ELSE 1 END
+         FROM generate_series(1, 5200) i;",
+    )
+    .unwrap();
+    for sql in [
+        // Hits the 4,096-row probe cap (only 5 groups in first 4,500 rows) and falls back cleanly.
+        "SELECT DISTINCT k FROM probe_t LIMIT 10",
+        "SELECT DISTINCT k FROM probe_t LIMIT 10 OFFSET 3",
+        // Fewer total distinct values than LIMIT.
+        "SELECT DISTINCT k FROM probe_t WHERE id <= 4500 LIMIT 10 OFFSET 2",
+        // Satisfied well within the probe cap.
+        "SELECT DISTINCT k FROM probe_t LIMIT 3 OFFSET 1",
+        // With ORDER BY, early stop does not apply, so row 4800's error fires identically.
+        "SELECT DISTINCT k FROM probe_t WHERE 1 / d > 0 ORDER BY k LIMIT 3",
+        "SELECT DISTINCT k + (1 / d) FROM probe_t ORDER BY 1 LIMIT 3",
+    ] {
+        assert_matches_general(&mut s, sql);
+    }
+    // Error BEFORE early stop (row 3 has d = 0): both streaming and general raise 22012.
+    s.execute_sql(
+        "CREATE TABLE err_early (id INT PRIMARY KEY, d INT);
+         INSERT INTO err_early SELECT i, CASE WHEN i = 3 THEN 0 ELSE 1 END
+         FROM generate_series(1, 500) i;",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT DISTINCT id FROM err_early WHERE 1 / d > 0 LIMIT 10",
+        "SELECT DISTINCT id + (1 / d) FROM err_early LIMIT 10",
+    ] {
+        assert_matches_general(&mut s, sql);
+        assert_eq!(run_snapshot(&mut s, sql).unwrap_err(), "22012");
+    }
+    // Error AFTER early stop (rows 1..4500 have 5 distinct k; row 4800 has d = 0):
+    // early stop returns 3 rows without scanning row 4800 (matching PostgreSQL 18).
+    assert_eq!(
+        run_snapshot(
+            &mut s,
+            "SELECT DISTINCT k FROM probe_t WHERE 1 / d > 0 LIMIT 3"
+        )
+        .unwrap()
+        .1
+        .len(),
+        3
+    );
+    assert_eq!(
+        run_snapshot(&mut s, "SELECT DISTINCT k + (1 / d) FROM probe_t LIMIT 3")
+            .unwrap()
+            .1
+            .len(),
+        3
+    );
+
+    // 3. HAVING with subquery & HAVING error in a later group vs SELECT error in an earlier group.
+    s.execute_sql(
+        "CREATE TABLE hav_t (id INT PRIMARY KEY, k INT, txt TEXT);
+         INSERT INTO hav_t VALUES
+             (1, 1, '10'), (2, 1, '10'),
+             (3, 2, 'bad'), (4, 2, 'bad'),
+             (5, 3, '30');",
+    )
+    .unwrap();
+    for sql in [
+        // Group 1 passes HAVING and would fail SELECT (22012), group 2 fails HAVING (22P02):
+        // HAVING runs for all groups before SELECT projection, so 22P02 wins.
+        "SELECT k, 1 / (k - 1) FROM hav_t GROUP BY k, txt HAVING txt::int > 0",
+        // Subqueries in HAVING (with and without GROUP BY).
+        "SELECT k, count(*) FROM hav_t GROUP BY k HAVING count(*) >= (SELECT count(*) / 3 FROM hav_t)",
+        "SELECT count(*) FROM hav_t HAVING count(*) > (SELECT 2)",
+        "SELECT count(*) FROM hav_t HAVING count(*) > (SELECT 99)",
+    ] {
+        assert_matches_general(&mut s, sql);
+    }
+    assert_eq!(
+        run_snapshot(
+            &mut s,
+            "SELECT k, 1 / (k - 1) FROM hav_t GROUP BY k, txt HAVING txt::int > 0"
+        )
+        .unwrap_err(),
+        "22P02"
+    );
+
+    // 4. RLS with NO user WHERE where SELECT list fails only on hidden rows (must NOT fail).
+    s.execute_sql(
+        "CREATE TABLE rls_secret (
+             id INT PRIMARY KEY,
+             tenant_id INT NOT NULL,
+             k INT NOT NULL,
+             pin INT NOT NULL
+         );
+         INSERT INTO rls_secret SELECT
+             i,
+             CASE WHEN i % 3 = 0 THEN 1 ELSE 2 END,
+             i % 25,
+             CASE WHEN i % 3 = 0 THEN 1 ELSE 0 END
+         FROM generate_series(1, 1500) i;
+         ALTER TABLE rls_secret ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY rls_only_t1 ON rls_secret FOR SELECT TO rls_reader USING (tenant_id = 1);
+         SET ROLE rls_reader;",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT DISTINCT 1 / pin, k FROM rls_secret",
+        "SELECT DISTINCT 1 / pin, k FROM rls_secret LIMIT 5",
+        "SELECT k, sum(1 / pin) FROM rls_secret GROUP BY k ORDER BY k",
+        "SELECT k, 1 / min(pin) FROM rls_secret GROUP BY k HAVING count(*) > 5 ORDER BY k",
+    ] {
+        assert_matches_general(&mut s, sql);
+        assert!(
+            run_snapshot(&mut s, sql).is_ok(),
+            "hidden row leaked: {sql}"
+        );
+    }
+    s.execute_sql("RESET ROLE;").unwrap();
+
+    // 5. Inside a transaction with uncommitted INSERT/UPDATE/DELETE + SAVEPOINT.
+    s.execute_sql(
+        "BEGIN;
+         INSERT INTO sp_a VALUES (7, 2.5, 2.50, 99, 'new'), (8, 2.5, 2.5, 99, 'new');
+         UPDATE sp_a SET k = 77 WHERE id = 1;
+         DELETE FROM sp_a WHERE id = 3;
+         SAVEPOINT sp1;
+         INSERT INTO sp_a VALUES (9, 3.5, 3.50, 88, 'sp');",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT DISTINCT k FROM sp_a",
+        "SELECT DISTINCT k FROM sp_a LIMIT 3",
+        "SELECT DISTINCT k FROM sp_a LIMIT 3 OFFSET 1",
+        "SELECT k % 10, count(*) FROM sp_a GROUP BY 1 HAVING count(*) >= 1",
+        "SELECT DISTINCT n FROM sp_a",
+    ] {
+        assert_matches_general(&mut s, sql);
+    }
+    s.execute_sql("ROLLBACK TO SAVEPOINT sp1;").unwrap();
+    for sql in [
+        "SELECT DISTINCT k FROM sp_a",
+        "SELECT DISTINCT k FROM sp_a LIMIT 3",
+        "SELECT k, count(*) FROM sp_a GROUP BY k HAVING count(*) >= 2",
+    ] {
+        assert_matches_general(&mut s, sql);
+    }
+    s.execute_sql("ROLLBACK;").unwrap();
+
+    // 6. SERIALIZABLE conflict detection for HAVING, pure functions, and early-stop DISTINCT LIMIT.
+    let store = new_store();
+    let mut s1 = Session::new(store.clone(), "main");
+    let mut s2 = Session::new(store, "main");
+    s1.execute_sql(
+        "CREATE TABLE ser_d (id INT PRIMARY KEY, k INT);
+         CREATE TABLE ser_log (id INT PRIMARY KEY);
+         INSERT INTO ser_d SELECT i, i FROM generate_series(1, 500) i;",
+    )
+    .unwrap();
+    for (idx, query) in [
+        "SELECT DISTINCT k FROM ser_d LIMIT 5",
+        "SELECT k % 10, count(*) FROM ser_d GROUP BY 1 HAVING count(*) > 5",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s1.execute_sql("BEGIN ISOLATION LEVEL SERIALIZABLE;")
+            .unwrap();
+        s1.execute_sql(query).unwrap();
+        // Concurrent session writes a row far past the LIMIT 5 early-stop prefix.
+        s2.execute_sql(&format!(
+            "INSERT INTO ser_d VALUES ({}, {});",
+            10_000 + idx,
+            10_000 + idx
+        ))
+        .unwrap();
+        s1.execute_sql(&format!("INSERT INTO ser_log VALUES ({idx});"))
+            .unwrap();
+        let err = s1.execute_sql("COMMIT;").unwrap_err();
+        assert_eq!(
+            err.sqlstate(),
+            "40001",
+            "expected SSI conflict for: {query}"
+        );
     }
 }
 
