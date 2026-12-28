@@ -7,6 +7,7 @@ use serde_json::Value as Json;
 
 use crate::error::{SqlError, SqlResult};
 use crate::extensions::undefined_function;
+use crate::interrupt::Interrupt;
 use crate::json_number::{self, Kind};
 use crate::numeric::PgNumeric;
 use crate::regex;
@@ -80,6 +81,7 @@ pub(crate) fn eval_jsonb_path(
         root: &target,
         vars: &vars,
         ops: 0,
+        interrupt: None,
     };
     match run.items(&path.path, None) {
         Ok(found) => Ok(Some(found.into_iter().cloned().collect())),
@@ -794,9 +796,17 @@ struct Run<'a> {
     root: &'a Json,
     vars: &'a serde_json::Map<String, Json>,
     ops: usize,
+    interrupt: Option<&'a Interrupt>,
 }
 
 impl<'a> Run<'a> {
+    fn check_interrupt(&self) -> SqlResult<()> {
+        match self.interrupt {
+            Some(interrupt) => interrupt.check(),
+            None => crate::interrupt::check_running(),
+        }
+    }
+
     fn count(&mut self) -> SqlResult<()> {
         self.count_work(1)
     }
@@ -810,7 +820,7 @@ impl<'a> Run<'a> {
             return Err(too_large());
         }
         if before / CHECK_EVERY != self.ops / CHECK_EVERY {
-            crate::interrupt::check_running()?;
+            self.check_interrupt()?;
         }
         Ok(())
     }
@@ -861,6 +871,7 @@ impl<'a> Run<'a> {
             Root::Literal(v) => v,
         }];
         for step in &path.steps {
+            self.count()?;
             found = self.step(step, found)?;
         }
         Ok(found)
@@ -871,6 +882,7 @@ impl<'a> Run<'a> {
         match step {
             Step::Member(key) => {
                 for item in self.unwrap(items)? {
+                    self.count()?;
                     if json_number::kind(item) != Kind::Object {
                         let message = "jsonpath member accessor can only be applied to an object";
                         self.fail("2203C", message)?;
@@ -884,6 +896,7 @@ impl<'a> Run<'a> {
             }
             Step::WildcardMember => {
                 for item in self.unwrap(items)? {
+                    self.count()?;
                     match item {
                         Json::Object(map) if json_number::digits(item).is_none() => {
                             for v in map.values() {
@@ -899,6 +912,7 @@ impl<'a> Run<'a> {
             }
             Step::WildcardArray => {
                 for item in items {
+                    self.count()?;
                     match item {
                         Json::Array(elems) => {
                             for elem in elems {
@@ -915,6 +929,7 @@ impl<'a> Run<'a> {
             }
             Step::Subscripts(subscripts) => {
                 for item in items {
+                    self.count()?;
                     let slice = match item {
                         Json::Array(elems) => elems.as_slice(),
                         other if self.mode == Mode::Lax => std::slice::from_ref(other),
@@ -925,6 +940,7 @@ impl<'a> Run<'a> {
                         }
                     };
                     for subscript in subscripts {
+                        self.count()?;
                         self.subscript(subscript, slice, &mut out)?;
                     }
                 }

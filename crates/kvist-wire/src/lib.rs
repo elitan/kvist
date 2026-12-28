@@ -14,10 +14,11 @@ mod tls;
 pub use auth::AuthMode;
 pub use drain::{Drain, NEW_CLIENT_GRACE};
 pub use fingerprint::redact_sql;
+pub use kvist_sql::{BranchTier, SessionLimits};
 pub use runtime::server_runtime;
 pub use server::{
-    DEFAULT_MAX_CONNECTIONS, NotifyHub, PgWireServer, PinnedBranchResolver, SingleStoreResolver,
-    StoreResolver,
+    DEFAULT_MAX_CONNECTIONS, MAX_PORTALS_PER_CONN, MAX_PREPARED_STATEMENTS_PER_CONN, NotifyHub,
+    PgWireServer, PinnedBranchResolver, SingleStoreResolver, StoreResolver,
 };
 pub use telemetry::BranchTelemetry;
 pub use tls::load_tls_acceptor;

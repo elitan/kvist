@@ -3,11 +3,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kvist_db::KvistDbManager;
 use kvist_db::cli::{
     DEFAULT_DRAIN_TIMEOUT, DRAIN_TIMEOUT_VAR, MAX_BRANCH_BYTES_VAR, parse_drain_timeout,
     parse_max_branch_bytes,
 };
+use kvist_db::{BranchTier, KvistDbManager, SessionLimits};
 use kvist_proxy::{BranchRouteTable, ProxyTlsConfig};
 use northstack::Realtime;
 use sqlx::SqlitePool;
@@ -82,6 +82,12 @@ fn parse_max_branch_bytes_env(raw: Option<String>) -> Option<u64> {
     }
 }
 
+fn env_positive_ms(key: &str) -> Option<u64> {
+    env_parsed::<u64>(key)
+        .filter(|&ms| ms > 0)
+        .map(|ms| ms.min(i32::MAX as u64))
+}
+
 /// Runtime configuration for the Kvist control plane & embedded PostgreSQL-wire proxy.
 #[derive(Clone)]
 pub struct KvistRuntimeConfig {
@@ -112,6 +118,15 @@ pub struct KvistRuntimeConfig {
     pub drain_timeout: Duration,
     /// Optional default per-branch CoW delta byte cap (`KVIST_MAX_BRANCH_BYTES`; `0` or unset = unlimited).
     pub max_branch_bytes: Option<u64>,
+    /// Optional non-overridable `statement_timeout` ceiling (ms) for non-protected branches
+    /// (`KVIST_STANDARD_BRANCH_STATEMENT_TIMEOUT_MS`; `0` or unset = unlimited).
+    pub standard_branch_statement_timeout_ms: Option<u64>,
+    /// Optional non-overridable `idle_in_transaction_session_timeout` ceiling (ms) for
+    /// non-protected branches (`KVIST_STANDARD_BRANCH_IDLE_IN_TX_TIMEOUT_MS`; `0` or unset = unlimited).
+    pub standard_branch_idle_in_tx_timeout_ms: Option<u64>,
+    /// Optional non-overridable `transaction_timeout` ceiling (ms) for non-protected branches
+    /// (`KVIST_STANDARD_BRANCH_TRANSACTION_TIMEOUT_MS`; `0` or unset = unlimited).
+    pub standard_branch_transaction_timeout_ms: Option<u64>,
     /// Require login session (or Bearer API key) on all dashboard RPC procedures and SSE.
     pub auth_required: bool,
     /// When true (dev opt-out), disables per-branch SCRAM-SHA-256 passwords on the database proxy.
@@ -154,6 +169,18 @@ impl std::fmt::Debug for KvistRuntimeConfig {
             .field("allow_signup", &self.allow_signup)
             .field("public_metrics", &self.public_metrics)
             .field("max_branch_bytes", &self.max_branch_bytes)
+            .field(
+                "standard_branch_statement_timeout_ms",
+                &self.standard_branch_statement_timeout_ms,
+            )
+            .field(
+                "standard_branch_idle_in_tx_timeout_ms",
+                &self.standard_branch_idle_in_tx_timeout_ms,
+            )
+            .field(
+                "standard_branch_transaction_timeout_ms",
+                &self.standard_branch_transaction_timeout_ms,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -164,6 +191,26 @@ impl KvistRuntimeConfig {
         u64::try_from(self.slow_query_ms)
             .ok()
             .map(Duration::from_millis)
+    }
+
+    /// Server-enforced timeout ceilings applied to `BranchTier::Standard` (non-protected) branches.
+    pub fn standard_branch_limits(&self) -> SessionLimits {
+        SessionLimits {
+            tier: BranchTier::Standard,
+            max_statement_timeout: self
+                .standard_branch_statement_timeout_ms
+                .filter(|&ms| ms > 0)
+                .map(Duration::from_millis),
+            max_idle_in_transaction_timeout: self
+                .standard_branch_idle_in_tx_timeout_ms
+                .filter(|&ms| ms > 0)
+                .map(Duration::from_millis),
+            max_transaction_timeout: self
+                .standard_branch_transaction_timeout_ms
+                .filter(|&ms| ms > 0)
+                .map(Duration::from_millis),
+            ..SessionLimits::for_tier(BranchTier::Standard)
+        }
     }
 
     /// Load production-safe defaults from environment variables (used by the `app` binary).
@@ -188,6 +235,15 @@ impl KvistRuntimeConfig {
                 .and_then(|secs| parse_drain_timeout(&secs))
                 .unwrap_or(DEFAULT_DRAIN_TIMEOUT),
             max_branch_bytes: parse_max_branch_bytes_env(env_non_empty(MAX_BRANCH_BYTES_VAR)),
+            standard_branch_statement_timeout_ms: env_positive_ms(
+                "KVIST_STANDARD_BRANCH_STATEMENT_TIMEOUT_MS",
+            ),
+            standard_branch_idle_in_tx_timeout_ms: env_positive_ms(
+                "KVIST_STANDARD_BRANCH_IDLE_IN_TX_TIMEOUT_MS",
+            ),
+            standard_branch_transaction_timeout_ms: env_positive_ms(
+                "KVIST_STANDARD_BRANCH_TRANSACTION_TIMEOUT_MS",
+            ),
             auth_required: !env_bool("KVIST_AUTH_DISABLED", false),
             db_auth_disabled: env_bool("KVIST_DB_AUTH_DISABLED", false),
             allow_open_api: env_bool("KVIST_ALLOW_OPEN_API", false),

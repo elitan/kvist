@@ -474,6 +474,7 @@ pub fn vectorized_hash_join(
         if left_rows.len() <= right_rows.len() {
             let mut ht: HashMap<i64, Vec<usize>> = HashMap::with_capacity(left_rows.len());
             for (li, lrow) in left_rows.iter().enumerate() {
+                interrupt.tick()?;
                 if let Value::Int64(k) = lrow[left_key_idx] {
                     ht.entry(k).or_default().push(li);
                 }
@@ -481,6 +482,7 @@ pub fn vectorized_hash_join(
             if keys.keep_left_order {
                 let mut pairs = Vec::new();
                 for (ri, rrow) in right_rows.iter().enumerate() {
+                    interrupt.tick()?;
                     if let Value::Int64(k) = rrow[right_key_idx] {
                         for &li in ht.get(&k).into_iter().flatten() {
                             interrupt.tick()?;
@@ -498,6 +500,7 @@ pub fn vectorized_hash_join(
             }
             let mut out = Vec::with_capacity(left_rows.len().max(right_rows.len() / 2));
             for rrow in right_rows {
+                interrupt.tick()?;
                 if let Value::Int64(k) = rrow[right_key_idx]
                     && let Some(l_indices) = ht.get(&k)
                 {
@@ -511,12 +514,14 @@ pub fn vectorized_hash_join(
         } else {
             let mut ht: HashMap<i64, Vec<usize>> = HashMap::with_capacity(right_rows.len());
             for (ri, rrow) in right_rows.iter().enumerate() {
+                interrupt.tick()?;
                 if let Value::Int64(k) = rrow[right_key_idx] {
                     ht.entry(k).or_default().push(ri);
                 }
             }
             let mut out = Vec::with_capacity(right_rows.len().max(left_rows.len() / 2));
             for lrow in left_rows {
+                interrupt.tick()?;
                 if let Value::Int64(k) = lrow[left_key_idx]
                     && let Some(r_indices) = ht.get(&k)
                 {
@@ -533,6 +538,7 @@ pub fn vectorized_hash_join(
     // Build hash table on right side: key -> Vec<right_row_idx>
     let mut ht: HashMap<HashableValue, Vec<usize>> = HashMap::with_capacity(right_rows.len());
     for (r_idx, r) in right_rows.iter().enumerate() {
+        interrupt.tick()?;
         let v = &r[right_key_idx];
         if !v.is_null() {
             ht.entry(keys.key(v)).or_default().push(r_idx);
@@ -545,6 +551,7 @@ pub fn vectorized_hash_join(
     // Probe in CHUNK_SIZE batches
     for chunk in left_rows.chunks(CHUNK_SIZE) {
         for lrow in chunk {
+            interrupt.tick()?;
             let lv = &lrow[left_key_idx];
             let mut matched = false;
             if !lv.is_null()
@@ -574,6 +581,7 @@ pub fn vectorized_hash_join(
 
     if matches!(join_type, JoinType::Right | JoinType::Full) {
         for (ri, rrow) in right_rows.iter().enumerate() {
+            interrupt.tick()?;
             if !matched_right[ri] {
                 let mut combined = vec![Value::Null; left_width];
                 combined.extend_from_slice(&rrow[..right_width]);
@@ -728,6 +736,7 @@ pub fn vectorized_hash_join_multi(
     }
     let mut ht: HashMap<Vec<HashableValue>, Vec<usize>> = HashMap::with_capacity(right_rows.len());
     for (r_idx, r) in right_rows.iter().enumerate() {
+        interrupt.tick()?;
         let mut any_null = false;
         let mut k = Vec::with_capacity(key_pairs.len());
         for (_, ri, keys) in key_pairs {
@@ -749,6 +758,7 @@ pub fn vectorized_hash_join_multi(
 
     for chunk in left_rows.chunks(CHUNK_SIZE) {
         for lrow in chunk {
+            interrupt.tick()?;
             probe_key.clear();
             let mut any_null = false;
             for (li, _, keys) in key_pairs {
@@ -788,6 +798,7 @@ pub fn vectorized_hash_join_multi(
 
     if matches!(join_type, JoinType::Right | JoinType::Full) {
         for (ri, rrow) in right_rows.iter().enumerate() {
+            interrupt.tick()?;
             if !matched_right[ri] {
                 let mut combined = vec![Value::Null; left_width];
                 combined.extend_from_slice(&rrow[..right_width]);

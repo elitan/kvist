@@ -26,7 +26,8 @@ use crate::error::{ErrorFields, SqlError, SqlResult, describe_key};
 use crate::eval::{OuterRow, RowEnv, WasRead, count_volatile_call, eval_expr, pin_now_us};
 use crate::foreign_keys::{ParentChange, check_references};
 use crate::interrupt::{
-    ClientWait, Interrupt, Locker, limits_scans, parse_duration_ms, spend_scan,
+    ClientWait, Interrupt, Locker, SessionLimits, format_duration_ms, instant_to_epoch_ms,
+    limits_scans, now_instant, parse_duration_ms, spend_scan, transaction_timeout_error,
 };
 use crate::interval::MICROS_PER_DAY;
 use crate::key_filter::{KeyFilter, KeyProbe};
@@ -311,6 +312,8 @@ struct ConstraintSnapshot {
 struct TxState {
     /// Microseconds since 1970.
     started_us: i64,
+    /// Monotonic wall-clock start of the transaction (for PG 17 `transaction_timeout`).
+    started_at: Instant,
     isolation: IsolationLevel,
     read_only: bool,
     /// A statement other than `SET` or `SHOW` has run, so the isolation level is fixed.
@@ -355,6 +358,8 @@ struct TxState {
     aborted: bool,
     /// Begun by `begin_implicit`, and no `BEGIN` has followed.
     implicit: bool,
+    /// Internal single-statement autocommit transaction created by `run_in_own_tx`.
+    own_statement: bool,
     /// Runs one statement of a session whose isolation level is higher than `isolation`.
     one_snapshot: bool,
 }
@@ -457,6 +462,7 @@ impl TxState {
     ) -> Self {
         Self {
             started_us: chrono::Utc::now().timestamp_micros(),
+            started_at: now_instant(),
             isolation,
             read_only,
             used: false,
@@ -480,6 +486,7 @@ impl TxState {
             deferred_unique: Vec::new(),
             aborted: false,
             implicit: false,
+            own_statement: false,
             one_snapshot: false,
         }
     }
@@ -1303,6 +1310,8 @@ pub struct Session {
     /// Last accumulated `ReadSet` for standalone auto-commit tracked queries.
     last_read_set: RefCell<Option<ReadSet>>,
     settings: Settings,
+    /// Server-enforced branch tier & timeout limits (default: unlimited).
+    limits: SessionLimits,
     /// What `RESET` goes back to, where that is not the default of the server.
     startup_settings: HashMap<String, String>,
     /// Deferred `set_config(name, val, is_local)` updates collected while evaluating expressions.
@@ -1442,7 +1451,10 @@ fn fixed_setting(name: &str) -> Option<&'static str> {
         "wal_level" => "replica",
         "client_min_messages" => "notice",
         "lc_collate" | "lc_ctype" | "lc_messages" | "lc_monetary" | "lc_numeric" | "lc_time" => "C",
-        "statement_timeout" | "lock_timeout" | "idle_in_transaction_session_timeout" => "0",
+        "statement_timeout"
+        | "lock_timeout"
+        | "idle_in_transaction_session_timeout"
+        | "transaction_timeout" => "0",
         "client_connection_check_interval" => "1s",
         "application_name" => "",
         trgm::SIMILARITY_THRESHOLD => "0.3",
@@ -1452,14 +1464,18 @@ fn fixed_setting(name: &str) -> Option<&'static str> {
     })
 }
 
-fn is_duration(name: &str) -> bool {
+fn is_capped_timeout(name: &str) -> bool {
     matches!(
         name,
         "statement_timeout"
             | "lock_timeout"
             | "idle_in_transaction_session_timeout"
-            | "client_connection_check_interval"
+            | "transaction_timeout"
     )
+}
+
+fn is_duration(name: &str) -> bool {
+    is_capped_timeout(name) || name == "client_connection_check_interval"
 }
 
 fn no_savepoint(name: &str) -> SqlError {
@@ -1523,6 +1539,12 @@ impl Session {
         Self::new_for_database(store, branch, "postgres")
     }
 
+    /// Apply server-enforced branch tier & timeout limits to this session.
+    pub fn with_limits(mut self, limits: SessionLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     pub fn new_for_database(
         store: KvistStore,
         branch: impl Into<String>,
@@ -1566,6 +1588,7 @@ impl Session {
             channel_actions: Vec::new(),
             last_read_set: RefCell::new(None),
             settings,
+            limits: SessionLimits::unlimited(),
             startup_settings: HashMap::new(),
             pending_settings: RefCell::new(Vec::new()),
             outer_scope: RefCell::default(),
@@ -2046,6 +2069,7 @@ impl Session {
     /// Run one statement: fresh snapshot, automatic retry after lost races, and transaction abort
     /// on error. `f` must not have side effects before its final `commit_or_stage`.
     fn run_statement<T>(&mut self, mut f: impl FnMut(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
+        self.check_transaction_timeout()?;
         self.check_not_aborted()?;
         let _now_guard = pin_now_us(Some(self.now_us()));
         let _zone_guard = self.use_time_zone();
@@ -2120,7 +2144,11 @@ impl Session {
             self.store.advisory_unlock_xact(self.lock_owner, &[]);
         }
         if res.is_err() {
-            self.fail_transaction();
+            if res.as_ref().is_err_and(|e| e.sqlstate() == "25P04") {
+                self.rollback_for_transaction_timeout();
+            } else {
+                self.fail_transaction();
+            }
         }
         if self.tx.is_none() && self.has_unsaved_sequences() {
             let saved = self.save_unsaved_sequences(res.is_ok());
@@ -2179,17 +2207,44 @@ impl Session {
 
     /// From now on, the running statement can be cancelled or time out.
     fn start_interrupt(&self) -> SqlResult<()> {
-        let ms = |name, default| {
-            (self.settings.get(name)).map_or(Ok(default), |v| {
-                parse_duration_ms(name, v.trim().trim_matches('\''))
-            })
-        };
+        let client_interval =
+            (self.settings.get("client_connection_check_interval")).map_or(Ok(1_000), |v| {
+                parse_duration_ms(
+                    "client_connection_check_interval",
+                    v.trim().trim_matches('\''),
+                )
+            })?;
+        let tx_deadline = self.transaction_deadline().map_or(0, instant_to_epoch_ms);
         self.interrupt.start(
-            ms("statement_timeout", 0)?,
-            ms("lock_timeout", 0)?,
-            ms("client_connection_check_interval", 1_000)?,
+            self.effective_timeout_ms("statement_timeout")?,
+            tx_deadline,
+            self.effective_timeout_ms("lock_timeout")?,
+            client_interval,
         );
         Ok(())
+    }
+
+    /// Abort and roll back the open explicit transaction if `transaction_timeout` has elapsed.
+    pub(super) fn check_transaction_timeout(&mut self) -> SqlResult<()> {
+        if let Some(deadline) = self.transaction_deadline()
+            && Instant::now() >= deadline
+        {
+            self.rollback_for_transaction_timeout();
+            return Err(transaction_timeout_error());
+        }
+        Ok(())
+    }
+
+    /// Cleanly roll back the open transaction after `transaction_timeout` (`25P04`), releasing
+    /// all locks and restoring pre-transaction settings.
+    pub(super) fn rollback_for_transaction_timeout(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            self.restore_tx_settings(tx, true);
+        }
+        self.statement_locks.clear();
+        self.earlier_locks.get_mut().clear();
+        self.store.advisory_unlock_xact(self.lock_owner, &[]);
+        let _ = self.save_unsaved_sequences(false);
     }
 
     /// For `COPY ... FROM STDIN`: the statement is running until the result is dropped.
@@ -2494,6 +2549,7 @@ impl Session {
                 isolation,
                 read_only,
             } => {
+                self.check_transaction_timeout()?;
                 self.check_not_aborted()?;
                 if self.tx.is_none() {
                     self.begin(*isolation, *read_only)?;
@@ -2529,6 +2585,7 @@ impl Session {
             Statement::Rollback {
                 to_savepoint: Some(sp_name),
             } => {
+                self.check_transaction_timeout()?;
                 let undo_settings;
                 let as_of_changed;
                 {
@@ -2585,6 +2642,7 @@ impl Session {
                 Ok(QueryResult::empty("ROLLBACK"))
             }
             Statement::Savepoint(name) => {
+                self.check_transaction_timeout()?;
                 self.check_not_aborted()?;
                 self.transaction_block("SAVEPOINT")?;
                 let advisory_locks = self.store.advisory_locks_of_xact(self.lock_owner);
@@ -2608,6 +2666,7 @@ impl Session {
                 Ok(QueryResult::empty("SAVEPOINT"))
             }
             Statement::ReleaseSavepoint(name) => {
+                self.check_transaction_timeout()?;
                 self.check_not_aborted()?;
                 let tx = self.transaction_block("RELEASE SAVEPOINT")?;
                 let named = |sp: &Savepoint| sp.name.eq_ignore_ascii_case(name);
@@ -2785,6 +2844,7 @@ impl Session {
         let one_snapshot = self.default_isolation_level() != IsolationLevel::ReadCommitted;
         let (level, read_only) = (IsolationLevel::ReadCommitted, self.is_read_only_tx());
         self.tx = Some(TxState {
+            own_statement: true,
             one_snapshot,
             ..TxState::new(level, read_only, snapshot, false)
         });
@@ -2930,6 +2990,11 @@ impl Session {
                     } else {
                         "off".into()
                     }
+                } else if is_capped_timeout(&lower) {
+                    self.effective_timeout_display(
+                        &lower,
+                        self.settings.get(&lower).map(String::as_str),
+                    )
                 } else if let Some(value) = self.settings.get(&lower) {
                     value.clone()
                 } else {
@@ -9579,16 +9644,35 @@ impl Session {
                             .rev()
                             .find(|(k, _, _)| *k == key)
                             .map(|(_, v, _)| v.clone());
-                        let val = match pending_entry {
-                            Some(Some(v)) => v,
-                            Some(None) => self.initial_setting(&key).unwrap_or_default(),
-                            None => {
-                                // A function may have changed it.
-                                let fork = self.fork.borrow();
-                                let settings =
-                                    fork.as_ref().map_or(&self.settings, |f| &f.settings);
-                                (settings.get(&key).cloned())
-                                    .unwrap_or_else(|| fixed_setting(&key).unwrap_or("").into())
+                        let val = if is_capped_timeout(&key) {
+                            match pending_entry {
+                                Some(Some(v)) => self.effective_timeout_display(&key, Some(&v)),
+                                Some(None) => self.effective_timeout_display(
+                                    &key,
+                                    self.initial_setting(&key).as_deref(),
+                                ),
+                                None => {
+                                    let fork = self.fork.borrow();
+                                    let settings =
+                                        fork.as_ref().map_or(&self.settings, |f| &f.settings);
+                                    self.effective_timeout_display(
+                                        &key,
+                                        settings.get(&key).map(String::as_str),
+                                    )
+                                }
+                            }
+                        } else {
+                            match pending_entry {
+                                Some(Some(v)) => v,
+                                Some(None) => self.initial_setting(&key).unwrap_or_default(),
+                                None => {
+                                    // A function may have changed it.
+                                    let fork = self.fork.borrow();
+                                    let settings =
+                                        fork.as_ref().map_or(&self.settings, |f| &f.settings);
+                                    (settings.get(&key).cloned())
+                                        .unwrap_or_else(|| fixed_setting(&key).unwrap_or("").into())
+                                }
                             }
                         };
                         Ok(Value::Text(val))
@@ -9615,7 +9699,11 @@ impl Session {
                             Some(raw) => Some(self.checked_setting(&key, &raw)?),
                             None => self.initial_setting(&key),
                         };
-                        let returned = raw_opt.clone().unwrap_or_default();
+                        let returned = if is_capped_timeout(&key) {
+                            self.effective_timeout_display(&key, raw_opt.as_deref())
+                        } else {
+                            raw_opt.clone().unwrap_or_default()
+                        };
                         self.pending_settings
                             .borrow_mut()
                             .push((key, raw_opt, is_local));
@@ -11666,6 +11754,7 @@ fn run_table_scan(
                     branch,
                     k,
                     has_tie_breaker: order_by.len() > 1,
+                    interrupt,
                 };
                 if let Some(rows) = nearest.find(index_id, &query, metric)? {
                     return Ok(rows);
@@ -11696,7 +11785,7 @@ fn run_table_scan(
                 return all_rows(view, schema, interrupt);
             }
             let q = eval_expr(&query_expr, &env)?.to_pg_text();
-            let hits = fts_bm25_search(view, schema.id, index_id, &q, k)?;
+            let hits = fts_bm25_search(view, schema.id, index_id, &q, k, interrupt)?;
             if hits.len() < k {
                 // Fall back to exact scan when fewer than `k` rows match the inverted index
                 // so `ORDER BY bm25_score(...) DESC LIMIT k` still returns zero-score rows.
@@ -11800,6 +11889,7 @@ struct NearestRows<'a> {
     k: usize,
     /// Whether another sort key decides between rows at the same distance.
     has_tie_breaker: bool,
+    interrupt: &'a Interrupt,
 }
 
 impl NearestRows<'_> {
@@ -11820,11 +11910,19 @@ impl NearestRows<'_> {
         // One more row shows whether the last place is contested.
         let wanted = self.k.saturating_add(usize::from(self.has_tie_breaker));
         let names = column_bindings(self.schema, self.alias.unwrap_or(&self.schema.name));
-        let mut search = HnswSearch::new(self.view, self.schema.id, index_id, query, metric)?;
+        let mut search = HnswSearch::new(
+            self.view,
+            self.schema.id,
+            index_id,
+            query,
+            metric,
+            self.interrupt,
+        )?;
         // Rows that were looked at, `None` for those that do not pass.
         let mut checked: HashMap<Vec<u8>, Option<Vec<Value>>> = HashMap::new();
         let mut width = hnsw_search_width(wanted);
         loop {
+            self.interrupt.check()?;
             let mut pool = search.nearest(width)?;
             let is_complete = pool.len() >= search.len();
             if self.filter.is_some() && !is_complete {
@@ -11833,6 +11931,7 @@ impl NearestRows<'_> {
             }
             let mut found: Vec<(Vec<u8>, f64)> = Vec::new();
             for (key, distance) in pool {
+                self.interrupt.tick()?;
                 if found.len() == wanted {
                     break;
                 }
@@ -12961,7 +13060,15 @@ fn insert_single_index_entry(
             if let Some(&cidx) = idx.columns.first()
                 && let Value::Vector(vec) = &row[cidx]
             {
-                hnsw_insert(view, wb, (table_id, idx.id), idx.metric, row_key, vec)?;
+                hnsw_insert(
+                    view,
+                    wb,
+                    (table_id, idx.id),
+                    idx.metric,
+                    row_key,
+                    vec,
+                    &session.interrupt,
+                )?;
             }
         }
         IndexMethod::Gist => {}
@@ -13034,7 +13141,7 @@ fn delete_row_from_index(
             }
         }
         IndexMethod::Hnsw => {
-            hnsw_delete(view, wb, schema.id, idx.id, row_key)?;
+            hnsw_delete(view, wb, schema.id, idx.id, row_key, &session.interrupt)?;
         }
         IndexMethod::Bm25 | IndexMethod::Gist => {}
     }
@@ -13155,7 +13262,7 @@ fn delete_all_indexes(
                 }
             }
             IndexMethod::Hnsw => {
-                hnsw_delete(view, wb, schema.id, idx.id, row_key)?;
+                hnsw_delete(view, wb, schema.id, idx.id, row_key, &session.interrupt)?;
             }
             IndexMethod::Gist => {}
         }

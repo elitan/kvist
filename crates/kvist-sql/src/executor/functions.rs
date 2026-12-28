@@ -1067,6 +1067,9 @@ impl Session {
 
     /// The value for `SET name FROM CURRENT`.
     fn current_setting(&self, name: &str) -> SqlResult<String> {
+        if is_capped_timeout(name) {
+            return Ok(self.effective_timeout_display(name, self.setting(name)));
+        }
         let value = self.setting(name).or_else(|| fixed_setting(name));
         let list = |value: &str| {
             let names = value.split(',').map(str::trim);
@@ -3059,6 +3062,7 @@ impl TxState {
         let snapshot = (Arc::clone(&self.snapshot), self.cat_ver);
         Self {
             started_us: self.started_us,
+            started_at: self.started_at,
             used: true,
             as_of_commit: self.as_of_commit,
             local_settings: self.local_settings.clone(),
@@ -3070,6 +3074,7 @@ impl TxState {
             constraints_all: self.constraints_all,
             constraint_modes: self.constraint_modes.clone(),
             deferred_unique: self.deferred_unique.clone(),
+            own_statement: self.own_statement,
             one_snapshot: self.one_snapshot,
             ..Self::new(self.isolation, self.read_only, snapshot, self.track_reads)
         }
@@ -3322,6 +3327,7 @@ impl Session {
                 true => self.settings.in_utc(),
                 false => self.settings.clone(),
             },
+            limits: self.limits,
             startup_settings: self.startup_settings.clone(),
             pending_settings: RefCell::default(),
             schema_cache: self.schema_cache.clone(),

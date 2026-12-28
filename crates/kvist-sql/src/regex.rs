@@ -2,17 +2,23 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use regex::{Captures, Regex, RegexBuilder};
 
 use crate::error::{SqlError, SqlResult};
 use crate::helpers::check_text_size;
 
-/// Compiled patterns kept per thread.
-const CACHE_SIZE: usize = 32;
-/// Memory for one of them in bytes.
-const CACHED_BYTES: usize = 1 << 20;
-/// Of patterns that need more, like `\w{1,255}`, only two are kept.
+/// Maximum compiled regular expressions kept in the process-global cache.
+const GLOBAL_MAX_ENTRIES: usize = 256;
+/// Maximum estimated compiled NFA byte budget kept in the process-global cache (32 MiB).
+const GLOBAL_MAX_BYTES: usize = 32 << 20;
+/// Fast per-thread cache size pointing at the same shared `Arc<Regex>` instances.
+const TLS_CACHE_SIZE: usize = 4;
+/// Tiered compiled-size bounds so typical patterns account cleanly against `GLOBAL_MAX_BYTES`.
+const SMALL_BYTES: usize = 64 << 10;
+const MEDIUM_BYTES: usize = 1 << 20;
+/// Maximum compiled NFA size allowed for complex patterns like `\w{1,255}`.
 const MAX_BYTES: usize = 16 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -38,14 +44,137 @@ impl From<Flags> for CompileFlags {
     }
 }
 
+type CacheKey = (String, CompileFlags);
+
 #[derive(Default)]
-struct Cache {
-    small: HashMap<(String, CompileFlags), Regex>,
-    large: VecDeque<((String, CompileFlags), Regex)>,
+struct GlobalCache {
+    entries: HashMap<CacheKey, (Arc<Regex>, usize)>,
+    order: VecDeque<CacheKey>,
+    total_bytes: usize,
+}
+
+impl GlobalCache {
+    fn get(&self, key: &CacheKey) -> Option<(Arc<Regex>, usize)> {
+        self.entries.get(key).map(|(re, sz)| (Arc::clone(re), *sz))
+    }
+
+    fn insert_or_get(&mut self, key: CacheKey, re: Arc<Regex>, est_bytes: usize) -> Arc<Regex> {
+        if let Some((existing, _)) = self.entries.get(&key) {
+            return Arc::clone(existing);
+        }
+        while !self.order.is_empty()
+            && (self.entries.len() >= GLOBAL_MAX_ENTRIES
+                || self.total_bytes.saturating_add(est_bytes) > GLOBAL_MAX_BYTES)
+        {
+            if let Some(oldest) = self.order.pop_front()
+                && let Some((_, sz)) = self.entries.remove(&oldest)
+            {
+                self.total_bytes = self.total_bytes.saturating_sub(sz);
+            }
+        }
+        if est_bytes <= GLOBAL_MAX_BYTES {
+            self.entries
+                .insert(key.clone(), (Arc::clone(&re), est_bytes));
+            self.order.push_back(key);
+            self.total_bytes = self.total_bytes.saturating_add(est_bytes);
+        }
+        re
+    }
+}
+
+fn global_cache() -> &'static Mutex<GlobalCache> {
+    static GLOBAL: OnceLock<Mutex<GlobalCache>> = OnceLock::new();
+    GLOBAL.get_or_init(|| Mutex::new(GlobalCache::default()))
 }
 
 thread_local! {
-    static CACHE: RefCell<Cache> = RefCell::default();
+    /// Tiny lock-free per-thread MRU ring of shared `Arc<Regex>` handles.
+    static CACHE: RefCell<VecDeque<(CacheKey, Arc<Regex>)>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn tls_get(pattern: &str, compile: CompileFlags) -> Option<Arc<Regex>> {
+    CACHE.with_borrow(|cache| {
+        cache
+            .iter()
+            .find(|((p, f), _)| *f == compile && p == pattern)
+            .map(|(_, re)| Arc::clone(re))
+    })
+}
+
+fn tls_put(key: CacheKey, re: Arc<Regex>) {
+    CACHE.with_borrow_mut(|cache| {
+        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+            cache.remove(pos);
+        }
+        if cache.len() >= TLS_CACHE_SIZE {
+            cache.pop_back();
+        }
+        cache.push_front((key, re));
+    });
+}
+
+fn compile_regex(pattern: &str, compile: CompileFlags) -> SqlResult<(Arc<Regex>, usize)> {
+    let translated = if compile.pretranslated {
+        pattern.to_string()
+    } else if compile.literal {
+        regex::escape(pattern)
+    } else {
+        translate(pattern, compile.expanded)?
+    };
+    let build = |max_bytes| {
+        RegexBuilder::new(&translated)
+            .case_insensitive(compile.ignore_case)
+            .multi_line(compile.multi_line)
+            .dot_matches_new_line(compile.dot_matches_new_line)
+            .ignore_whitespace(compile.expanded && !compile.literal && !compile.pretranslated)
+            .size_limit(max_bytes)
+            .build()
+    };
+    for &limit in &[SMALL_BYTES, MEDIUM_BYTES, MAX_BYTES] {
+        match build(limit) {
+            Ok(re) => return Ok((Arc::new(re), limit)),
+            Err(regex::Error::CompiledTooBig(_)) if limit < MAX_BYTES => continue,
+            Err(regex::Error::CompiledTooBig(_)) => return Err(invalid("it is too complex")),
+            Err(_) => return Err(invalid(&format!("\"{pattern}\""))),
+        }
+    }
+    Err(invalid("it is too complex"))
+}
+
+fn get_or_compile_with(pattern: &str, compile: CompileFlags) -> SqlResult<Arc<Regex>> {
+    if let Some(re) = tls_get(pattern, compile) {
+        return Ok(re);
+    }
+    let key = (pattern.to_string(), compile);
+    {
+        let cache = global_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((re, est_bytes)) = cache.get(&key) {
+            drop(cache);
+            if est_bytes <= MEDIUM_BYTES {
+                tls_put(key, Arc::clone(&re));
+            }
+            return Ok(re);
+        }
+    }
+    // Compile outside the global lock so slow regex builds never stall other sessions.
+    let (compiled, est_bytes) = compile_regex(pattern, compile)?;
+    let shared = {
+        let mut cache = global_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.insert_or_get(key.clone(), compiled, est_bytes)
+    };
+    if est_bytes <= MEDIUM_BYTES {
+        tls_put(key, Arc::clone(&shared));
+    }
+    Ok(shared)
+}
+
+#[cfg(test)]
+pub(crate) fn get_or_compile(pattern: &str, flags: Flags) -> SqlResult<Arc<Regex>> {
+    get_or_compile_with(pattern, CompileFlags::from(flags))
 }
 
 fn with_regex<T>(pattern: &str, ignore_case: bool, f: impl Fn(&Regex) -> T) -> SqlResult<T> {
@@ -68,47 +197,8 @@ fn with_regex_compile<T>(
     compile: CompileFlags,
     f: impl Fn(&Regex) -> T,
 ) -> SqlResult<T> {
-    CACHE.with_borrow_mut(|cache| {
-        let key = (pattern.to_string(), compile);
-        let large = cache.large.iter().find(|(k, _)| *k == key);
-        if let Some(re) = cache.small.get(&key).or(large.map(|(_, re)| re)) {
-            return Ok(f(re));
-        }
-        let translated = if compile.pretranslated {
-            pattern.to_string()
-        } else if compile.literal {
-            regex::escape(pattern)
-        } else {
-            translate(pattern, compile.expanded)?
-        };
-        let build = |max_bytes| {
-            RegexBuilder::new(&translated)
-                .case_insensitive(compile.ignore_case)
-                .multi_line(compile.multi_line)
-                .dot_matches_new_line(compile.dot_matches_new_line)
-                .ignore_whitespace(compile.expanded && !compile.literal && !compile.pretranslated)
-                .size_limit(max_bytes)
-                .build()
-        };
-        match build(CACHED_BYTES) {
-            Ok(re) => {
-                if cache.small.len() >= CACHE_SIZE {
-                    cache.small.clear();
-                }
-                let out = f(&re);
-                cache.small.insert(key, re);
-                Ok(out)
-            }
-            Err(regex::Error::CompiledTooBig(_)) => {
-                let re = build(MAX_BYTES).map_err(|_| invalid("it is too complex"))?;
-                let out = f(&re);
-                cache.large.truncate(1);
-                cache.large.push_front((key, re));
-                Ok(out)
-            }
-            Err(_) => Err(invalid(&format!("\"{pattern}\""))),
-        }
-    })
+    let re = get_or_compile_with(pattern, compile)?;
+    Ok(f(&re))
 }
 
 pub fn is_match(text: &str, pattern: &str, ignore_case: bool) -> SqlResult<bool> {
@@ -805,5 +895,55 @@ mod tests {
                 "text={text:?} pattern={pattern:?} flags={flags:?}"
             );
         }
+    }
+
+    #[test]
+    fn global_cache_shares_arc_across_threads_and_bounds_entries_and_bytes() {
+        let shared_pat = "^kvist_shared_regex_arc_[0-9]+$";
+        let first = get_or_compile(shared_pat, Flags::default()).unwrap();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || get_or_compile(shared_pat, Flags::default()).unwrap())
+            })
+            .collect();
+        for h in handles {
+            let other = h.join().unwrap();
+            assert!(
+                Arc::ptr_eq(&first, &other),
+                "threads must share the same compiled Arc<Regex>"
+            );
+        }
+
+        // Flood more than GLOBAL_MAX_ENTRIES distinct patterns across threads.
+        for i in 0..(GLOBAL_MAX_ENTRIES + 64) {
+            let pat = format!("^kvist_evict_pat_{i}_[a-z]+$");
+            let re = get_or_compile(&pat, Flags::default()).unwrap();
+            assert!(re.is_match(&format!("kvist_evict_pat_{i}_abc")));
+        }
+
+        let (entries, order, bytes) = {
+            let cache = global_cache().lock().unwrap();
+            (cache.entries.len(), cache.order.len(), cache.total_bytes)
+        };
+        assert!(
+            entries <= GLOBAL_MAX_ENTRIES,
+            "entries {entries} > {GLOBAL_MAX_ENTRIES}"
+        );
+        assert_eq!(entries, order);
+        assert!(
+            bytes <= GLOBAL_MAX_BYTES,
+            "bytes {bytes} > {GLOBAL_MAX_BYTES}"
+        );
+
+        // Large patterns stay within GLOBAL_MAX_BYTES and do not leak into TLS.
+        for i in 0..4 {
+            let large = format!(r"^p{i}_\w{{0,255}}$");
+            assert!(is_match(&format!("p{i}_abc"), &large, false).unwrap());
+        }
+        let bytes_after_large = global_cache().lock().unwrap().total_bytes;
+        assert!(
+            bytes_after_large <= GLOBAL_MAX_BYTES,
+            "bytes after large patterns {bytes_after_large} > {GLOBAL_MAX_BYTES}"
+        );
     }
 }

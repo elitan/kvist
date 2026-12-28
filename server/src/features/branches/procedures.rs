@@ -717,6 +717,10 @@ async fn update_branch_locked(
         .await;
     }
     if patch.protected.is_some() {
+        state.kvistdb.set_branch_tier(
+            &branch.id.to_string(),
+            kvist_db::BranchTier::from_protected(protected),
+        );
         audit(
             state,
             &branch,

@@ -507,7 +507,8 @@ fn check_bm25(st: &KvistStore, branch: &str) {
             inner: &snapshot,
             lengths: Cell::new(0),
         };
-        let found = fts_bm25_search(&view, table.id, index.id, query, 1_000).unwrap();
+        let interrupt = kvist_sql::Interrupt::default();
+        let found = fts_bm25_search(&view, table.id, index.id, query, 1_000, &interrupt).unwrap();
         assert_eq!(found.len(), expected.len(), "{query} on {branch}");
         for ((_, score), expected) in found.iter().zip(&expected) {
             assert!(

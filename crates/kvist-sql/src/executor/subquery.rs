@@ -1166,7 +1166,7 @@ mod tests {
             loads("enums", &mut || drop(s.with_enum_order(sel, &[], &ctes)));
             assert!(s.enums_of_views.borrow().is_none());
             // Both can be stopped.
-            s.interrupt.start(1, 0, 0);
+            s.interrupt.start(1, 0, 0, 0);
             std::thread::sleep(std::time::Duration::from_millis(5));
             let code = |e: SqlError| e.sqlstate().to_string();
             assert_eq!(

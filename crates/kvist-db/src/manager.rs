@@ -17,7 +17,7 @@ use dashmap::{DashMap, DashSet, Entry};
 use kvist_core::{
     BranchLifecycleState, ComputeHandle, KvistError, PhaseTimings, Result, StorageUsage,
 };
-use kvist_sql::{BranchDiff, DiffOptions, SqlError};
+use kvist_sql::{BranchDiff, BranchTier, DiffOptions, SessionLimits, SqlError};
 use kvist_store::{
     CommitId, HistoryPolicy, KvistStore, StoreConfig, StoreError, TieredRetention, VacuumReport,
 };
@@ -62,6 +62,7 @@ struct RunningBranch {
     project_id: String,
     started_at: chrono::DateTime<chrono::Utc>,
     shutdown_tx: watch::Sender<bool>,
+    limits_tx: watch::Sender<SessionLimits>,
 }
 
 /// Result of creating a branch on KvistDB (mirrors `kvist_engine::BranchCreated`).
@@ -139,6 +140,8 @@ pub struct KvistDbManager {
     auth_enabled: bool,
     /// Optional default per-branch CoW delta byte cap applied to opened/created stores.
     max_branch_bytes: Option<u64>,
+    /// Server-enforced timeout ceilings applied to non-protected (`BranchTier::Standard`) branches.
+    standard_branch_limits: SessionLimits,
     /// Sessions and query statistics of the branches that were opened.
     telemetry: BranchTelemetryMap,
     /// Set on shutdown, so that a long backup stops instead of holding up the exit.
@@ -163,6 +166,7 @@ impl KvistDbManager {
             commit_hook: None,
             auth_enabled: true,
             max_branch_bytes: None,
+            standard_branch_limits: SessionLimits::for_tier(BranchTier::Standard),
             telemetry: BranchTelemetryMap::default(),
             closing: AtomicBool::new(false),
             drain: Drain::default(),
@@ -190,6 +194,24 @@ impl KvistDbManager {
     /// Active default per-branch CoW delta byte cap (`None` = unlimited).
     pub fn max_branch_bytes(&self) -> Option<u64> {
         self.max_branch_bytes
+    }
+
+    /// Server-enforced session timeout limits applied to `BranchTier::Standard` (non-protected)
+    /// branches. Protected branches (e.g. `main`) always run with `SessionLimits::unlimited()`.
+    pub fn with_standard_branch_limits(mut self, limits: SessionLimits) -> Self {
+        self.standard_branch_limits = SessionLimits {
+            tier: BranchTier::Standard,
+            ..limits
+        };
+        self
+    }
+
+    /// Update the protection tier of a running branch so new sessions pick up the updated ceilings.
+    pub fn set_branch_tier(&self, branch_id: &str, tier: BranchTier) {
+        if let Some(running) = self.running.get(branch_id) {
+            let limits = SessionLimits::resolve_for_tier(tier, self.standard_branch_limits);
+            let _ = running.limits_tx.send(limits);
+        }
     }
 
     pub fn telemetry(&self) -> &BranchTelemetryMap {
@@ -351,6 +373,7 @@ impl KvistDbManager {
 
     /// Start a PG wire v3 server strictly pinned to `(store, branch_slug, expected_branch_id)` with
     /// per-branch SCRAM-SHA-256 auth, unless it is running already.
+    #[allow(clippy::too_many_arguments)]
     fn start_branch(
         &self,
         branch_id: &str,
@@ -359,6 +382,7 @@ impl KvistDbManager {
         store: KvistStore,
         password_version: u64,
         expected_store_branch_id: Option<u64>,
+        tier: BranchTier,
     ) -> Result<(BranchBackend, ComputeHandle, u64)> {
         let actual_branch_id = store.branch_id(branch_slug).ok_or_else(|| {
             KvistError::NotFound(format!("branch '{branch_slug}' not found in KvistStore"))
@@ -371,9 +395,11 @@ impl KvistDbManager {
             )));
         }
 
+        let limits = SessionLimits::resolve_for_tier(tier, self.standard_branch_limits);
         let slot = match self.running.entry(branch_id.to_string()) {
             Entry::Occupied(e) => {
                 self.version_channel(branch_id, password_version);
+                let _ = e.get().limits_tx.send(limits);
                 let handle = self.handle_of(branch_id, e.get());
                 return Ok((e.get().backend.clone(), handle, actual_branch_id));
             }
@@ -402,9 +428,11 @@ impl KvistDbManager {
             expected_branch_id: actual_branch_id,
         });
         let version_rx = version_tx.subscribe();
+        let (limits_tx, limits_rx) = watch::channel(limits);
         let mut srv = PgWireServer::with_resolver(resolver)
             .with_notify_hub(&hub)
             .with_session_epoch(version_rx.clone())
+            .with_session_limits_watch(limits_rx)
             .with_drain(self.drain.clone())
             .with_telemetry(self.telemetry.open(project_id, branch_id));
 
@@ -429,6 +457,7 @@ impl KvistDbManager {
             project_id: project_id.to_string(),
             started_at: chrono::Utc::now(),
             shutdown_tx,
+            limits_tx,
         };
         let started = (
             branch.backend.clone(),
@@ -458,8 +487,15 @@ impl KvistDbManager {
     ) -> Result<KvistDbBranchCreated> {
         let t0 = Instant::now();
         let store = self.get_or_open_store(project_id)?;
-        let (_, handle, store_branch_id) =
-            self.start_branch(branch_id, project_id, "main", store, 1, None)?;
+        let (_, handle, store_branch_id) = self.start_branch(
+            branch_id,
+            project_id,
+            "main",
+            store,
+            1,
+            None,
+            BranchTier::Protected,
+        )?;
         let password = self.branch_password(project_id, "main", 1)?;
         let total_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
         Ok(KvistDbBranchCreated {
@@ -494,7 +530,15 @@ impl KvistDbManager {
         let clone_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
         let store_id = store.branch_id(branch_slug);
         let started = self
-            .start_branch(branch_id, project_id, branch_slug, store.clone(), 1, None)
+            .start_branch(
+                branch_id,
+                project_id,
+                branch_slug,
+                store.clone(),
+                1,
+                None,
+                BranchTier::Standard,
+            )
             .and_then(|started| {
                 let password = self.branch_password(project_id, branch_slug, 1)?;
                 Ok((started, password))
@@ -595,6 +639,26 @@ impl KvistDbManager {
         password_version: u64,
         expected_store_branch_id: Option<u64>,
     ) -> Result<(BranchBackend, f64)> {
+        self.ensure_branch_running_with_tier(
+            project_id,
+            branch_id,
+            branch_slug,
+            password_version,
+            expected_store_branch_id,
+            BranchTier::from_protected(branch_slug == "main"),
+        )
+    }
+
+    /// Start a branch with an explicit [`BranchTier`], unless it is running already.
+    pub fn ensure_branch_running_with_tier(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        branch_slug: &str,
+        password_version: u64,
+        expected_store_branch_id: Option<u64>,
+        tier: BranchTier,
+    ) -> Result<(BranchBackend, f64)> {
         let store = self.get_or_open_store(project_id)?;
         if let Some(want) = expected_store_branch_id
             && store.branch_id(branch_slug) != Some(want)
@@ -605,6 +669,8 @@ impl KvistDbManager {
         }
         if let Some(b) = self.running.get(branch_id) {
             self.set_branch_password_version(branch_id, password_version);
+            let limits = SessionLimits::resolve_for_tier(tier, self.standard_branch_limits);
+            let _ = b.limits_tx.send(limits);
             return Ok((b.backend.clone(), 0.0));
         }
         let t0 = Instant::now();
@@ -615,6 +681,7 @@ impl KvistDbManager {
             store,
             password_version,
             expected_store_branch_id,
+            tier,
         )?;
         Ok((backend, round4(t0.elapsed().as_secs_f64() * 1000.0)))
     }

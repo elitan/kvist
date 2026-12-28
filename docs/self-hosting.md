@@ -335,6 +335,9 @@ All environment variables are optional (see [`.env.example`](../.env.example)):
 | `KVIST_CACHE_MB` | a quarter of the memory, 256 to 1024 | Memory for data pages, shared by all projects. Also works for `kvistdb`, where the default is 256 (see [Memory](#memory)) |
 | `KVIST_MAX_COPY_BYTES` | `268435456` | Largest `COPY FROM STDIN` (256 MiB). Also works for `kvistdb` |
 | `KVIST_MAX_BRANCH_BYTES` | unset | Maximum CoW delta bytes per branch (`0` or unset: unlimited). Also works for `kvistdb` |
+| `KVIST_STANDARD_BRANCH_STATEMENT_TIMEOUT_MS` | unset | Non-overridable `statement_timeout` ceiling in ms for non-protected branches (`0` or unset: unlimited) |
+| `KVIST_STANDARD_BRANCH_IDLE_IN_TX_TIMEOUT_MS` | unset | Non-overridable `idle_in_transaction_session_timeout` ceiling in ms for non-protected branches (`0` or unset: unlimited) |
+| `KVIST_STANDARD_BRANCH_TRANSACTION_TIMEOUT_MS` | unset | Non-overridable `transaction_timeout` ceiling in ms for non-protected branches (`0` or unset: unlimited) |
 | `BACKUP_SCHEDULE` / `BACKUP_KEEP` | daily / `14` | When to back up the control-plane database (`off` disables it), and how many to keep |
 | `BACKUP_DIR` | `data/backups` | Where those backups are stored |
 | `BACKUP_S3_BUCKET` and other `BACKUP_S3_*` | `S3_*` | Store them in S3 as well |

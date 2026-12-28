@@ -3,6 +3,7 @@
 use memchr::memmem;
 
 use crate::error::{SqlError, SqlResult};
+use crate::interrupt::count_work;
 
 /// Byte length of the UTF-8 character starting with `first_byte`.
 #[inline]
@@ -54,6 +55,13 @@ fn trailing_escape_error() -> SqlError {
 
 /// SQL `LIKE` / `ILIKE` pattern matching (`%` = 0+ chars, `_` = 1 char, `\` = escape).
 pub fn sql_like(text: &str, pattern: &str, case_insensitive: bool) -> SqlResult<bool> {
+    if text.len() >= 1024
+        && pattern.len() >= 16
+        && let Some(compiled) = LikePattern::compile(pattern, case_insensitive)
+    {
+        count_work(text.len())?;
+        return Ok(compiled.is_match(text));
+    }
     if !case_insensitive {
         like_bytes(text.as_bytes(), pattern.as_bytes())
     } else if text.is_ascii() && pattern.is_ascii() {
@@ -145,6 +153,7 @@ fn like_bytes(t: &[u8], p: &[u8]) -> SqlResult<bool> {
             }
         }
         if star_pi != usize::MAX {
+            count_work(ti.saturating_sub(star_ti).max(1))?;
             star_ti += utf8_char_len(t[star_ti]);
             ti = star_ti;
             pi = star_pi;
@@ -195,6 +204,7 @@ fn like_ascii_ci(t: &[u8], p: &[u8]) -> SqlResult<bool> {
             }
         }
         if star_pi != usize::MAX {
+            count_work(ti.saturating_sub(star_ti).max(1))?;
             star_ti += 1;
             ti = star_ti;
             pi = star_pi;

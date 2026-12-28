@@ -189,11 +189,63 @@ impl Session {
             .or_else(|| default_setting(name).map(str::to_string))
     }
 
+    /// Server-enforced branch tier & timeout limits active on this session.
+    pub fn limits(&self) -> SessionLimits {
+        self.limits
+    }
+
+    /// Configure server-enforced branch tier & timeout limits on this session.
+    pub fn set_limits(&mut self, limits: SessionLimits) {
+        self.limits = limits;
+    }
+
+    /// Effective timeout in milliseconds for one of the managed timeout GUCs (`statement_timeout`,
+    /// `idle_in_transaction_session_timeout`, `transaction_timeout`, `lock_timeout`), applying any
+    /// server-enforced ceiling/default in `self.limits`.
+    pub(super) fn effective_timeout_ms(&self, name: &str) -> SqlResult<u64> {
+        let configured = self
+            .settings
+            .get(name)
+            .map(|v| parse_duration_ms(name, v.trim().trim_matches('\'')))
+            .transpose()?;
+        Ok(self.limits.effective_timeout_ms(name, configured).0)
+    }
+
+    /// Effective display string for a managed timeout GUC (`SHOW`, `current_setting`, `set_config`),
+    /// returning the clamped canonical value when a server ceiling or default applies, or the
+    /// client's raw value otherwise.
+    pub(super) fn effective_timeout_display(&self, name: &str, raw: Option<&str>) -> String {
+        let configured =
+            raw.and_then(|v| parse_duration_ms(name, v.trim().trim_matches('\'')).ok());
+        let (effective, clamped) = self.limits.effective_timeout_ms(name, configured);
+        if clamped {
+            format_duration_ms(effective)
+        } else {
+            raw.map(str::to_string)
+                .unwrap_or_else(|| format_duration_ms(effective))
+        }
+    }
+
     /// How long an open transaction may wait for its client.
     pub fn idle_in_transaction_timeout(&self) -> Option<Duration> {
-        let name = "idle_in_transaction_session_timeout";
-        let ms = parse_duration_ms(name, self.setting(name)?.trim().trim_matches('\'')).ok()?;
+        let ms = self
+            .effective_timeout_ms("idle_in_transaction_session_timeout")
+            .ok()?;
         (ms > 0).then(|| Duration::from_millis(ms))
+    }
+
+    /// Effective PG 17 `transaction_timeout` duration for this session.
+    pub fn transaction_timeout(&self) -> Option<Duration> {
+        let ms = self.effective_timeout_ms("transaction_timeout").ok()?;
+        (ms > 0).then(|| Duration::from_millis(ms))
+    }
+
+    /// Monotonic wall-clock deadline of the active transaction (explicit `BEGIN ...` or implicit
+    /// multi-statement / unsynced extended-query transaction), if `transaction_timeout` is active.
+    pub fn transaction_deadline(&self) -> Option<Instant> {
+        let tx = self.tx.as_ref().filter(|tx| !tx.own_statement)?;
+        let timeout = self.transaction_timeout()?;
+        tx.started_at.checked_add(timeout)
     }
 
     /// `RESET ALL`

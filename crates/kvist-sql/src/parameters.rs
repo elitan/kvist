@@ -104,7 +104,7 @@ const NOT_SUPPORTED: &str = "
     gin_fuzzy_search_limit icu_validation_level idle_session_timeout local_preload_libraries
     password_encryption quote_all_identifiers restrict_nonsystem_relation_kind scram_iterations
     session_replication_role temp_tablespaces timezone_abbreviations transaction_deferrable
-    transaction_isolation transaction_read_only transaction_timeout transform_null_equals
+    transaction_isolation transaction_read_only transform_null_equals
     wal_sender_timeout xmlbinary xmloption";
 
 /// What a setting that does nothing can be set to.
