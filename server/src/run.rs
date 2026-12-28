@@ -183,6 +183,9 @@ pub async fn run(
             .with_slow_query_threshold(cfg.slow_query_threshold())
             .with_max_branch_bytes(cfg.max_branch_bytes)
             .with_standard_branch_limits(cfg.standard_branch_limits())
+            .with_query_admission(Arc::new(kvist_db::QueryAdmission::new(
+                cfg.query_admission_config(),
+            )))
             .with_commit_hook(move |project_id, branch, cid| {
                 commits.record(project_id, branch, cid.0);
             }),

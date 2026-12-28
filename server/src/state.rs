@@ -7,7 +7,10 @@ use kvist_db::cli::{
     DEFAULT_DRAIN_TIMEOUT, DRAIN_TIMEOUT_VAR, MAX_BRANCH_BYTES_VAR, parse_drain_timeout,
     parse_max_branch_bytes,
 };
-use kvist_db::{BranchTier, KvistDbManager, SessionLimits};
+use kvist_db::{
+    AdmissionConfig, BranchTier, DEFAULT_MAX_ACTIVE_QUERIES_PER_STANDARD_BRANCH, KvistDbManager,
+    SessionLimits,
+};
 use kvist_proxy::{BranchRouteTable, ProxyTlsConfig};
 use northstack::Realtime;
 use sqlx::SqlitePool;
@@ -127,6 +130,9 @@ pub struct KvistRuntimeConfig {
     /// Optional non-overridable `transaction_timeout` ceiling (ms) for non-protected branches
     /// (`KVIST_STANDARD_BRANCH_TRANSACTION_TIMEOUT_MS`; `0` or unset = unlimited).
     pub standard_branch_transaction_timeout_ms: Option<u64>,
+    /// Maximum concurrent queries per non-protected (`BranchTier::Standard`) branch
+    /// (`KVIST_STANDARD_BRANCH_MAX_CONCURRENT_QUERIES`, default `4`).
+    pub standard_branch_max_concurrent_queries: usize,
     /// Require login session (or Bearer API key) on all dashboard RPC procedures and SSE.
     pub auth_required: bool,
     /// When true (dev opt-out), disables per-branch SCRAM-SHA-256 passwords on the database proxy.
@@ -181,6 +187,10 @@ impl std::fmt::Debug for KvistRuntimeConfig {
                 "standard_branch_transaction_timeout_ms",
                 &self.standard_branch_transaction_timeout_ms,
             )
+            .field(
+                "standard_branch_max_concurrent_queries",
+                &self.standard_branch_max_concurrent_queries,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -211,6 +221,11 @@ impl KvistRuntimeConfig {
                 .map(Duration::from_millis),
             ..SessionLimits::for_tier(BranchTier::Standard)
         }
+    }
+
+    /// Query admission configuration shared across all branches managed by this server.
+    pub fn query_admission_config(&self) -> AdmissionConfig {
+        AdmissionConfig::with_max_per_standard_branch(self.standard_branch_max_concurrent_queries)
     }
 
     /// Load production-safe defaults from environment variables (used by the `app` binary).
@@ -244,6 +259,11 @@ impl KvistRuntimeConfig {
             standard_branch_transaction_timeout_ms: env_positive_ms(
                 "KVIST_STANDARD_BRANCH_TRANSACTION_TIMEOUT_MS",
             ),
+            standard_branch_max_concurrent_queries: env_parsed::<usize>(
+                "KVIST_STANDARD_BRANCH_MAX_CONCURRENT_QUERIES",
+            )
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_ACTIVE_QUERIES_PER_STANDARD_BRANCH),
             auth_required: !env_bool("KVIST_AUTH_DISABLED", false),
             db_auth_disabled: env_bool("KVIST_DB_AUTH_DISABLED", false),
             allow_open_api: env_bool("KVIST_ALLOW_OPEN_API", false),

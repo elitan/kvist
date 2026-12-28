@@ -21,7 +21,10 @@ use kvist_sql::{BranchDiff, BranchTier, DiffOptions, SessionLimits, SqlError};
 use kvist_store::{
     CommitId, HistoryPolicy, KvistStore, StoreConfig, StoreError, TieredRetention, VacuumReport,
 };
-use kvist_wire::{AuthMode, Drain, NotifyHub, PgWireServer, PinnedBranchResolver};
+use kvist_wire::{
+    AdmissionConfig, AdmissionStats, AuthMode, Drain, NotifyHub, PgWireServer,
+    PinnedBranchResolver, QueryAdmission,
+};
 use tokio::io::DuplexStream;
 use tokio::sync::watch;
 
@@ -142,6 +145,8 @@ pub struct KvistDbManager {
     max_branch_bytes: Option<u64>,
     /// Server-enforced timeout ceilings applied to non-protected (`BranchTier::Standard`) branches.
     standard_branch_limits: SessionLimits,
+    /// Shared async priority query admission scheduler across all branches.
+    admission: Arc<QueryAdmission>,
     /// Sessions and query statistics of the branches that were opened.
     telemetry: BranchTelemetryMap,
     /// Set on shutdown, so that a long backup stops instead of holding up the exit.
@@ -167,6 +172,7 @@ impl KvistDbManager {
             auth_enabled: true,
             max_branch_bytes: None,
             standard_branch_limits: SessionLimits::for_tier(BranchTier::Standard),
+            admission: Arc::new(QueryAdmission::new(AdmissionConfig::default())),
             telemetry: BranchTelemetryMap::default(),
             closing: AtomicBool::new(false),
             drain: Drain::default(),
@@ -204,6 +210,22 @@ impl KvistDbManager {
             ..limits
         };
         self
+    }
+
+    /// Configure the shared async priority [`QueryAdmission`] scheduler across all branches.
+    pub fn with_query_admission(mut self, admission: Arc<QueryAdmission>) -> Self {
+        self.admission = admission;
+        self
+    }
+
+    /// Shared [`QueryAdmission`] scheduler used across all branches managed by this instance.
+    pub fn admission(&self) -> &Arc<QueryAdmission> {
+        &self.admission
+    }
+
+    /// Lightweight lock-free snapshot of cross-branch query admission counters.
+    pub fn admission_stats(&self) -> AdmissionStats {
+        self.admission.stats()
     }
 
     /// Update the protection tier of a running branch so new sessions pick up the updated ceilings.
@@ -433,6 +455,8 @@ impl KvistDbManager {
             .with_notify_hub(&hub)
             .with_session_epoch(version_rx.clone())
             .with_session_limits_watch(limits_rx)
+            .with_admission(Arc::clone(&self.admission))
+            .with_admission_branch_id(branch_id)
             .with_drain(self.drain.clone())
             .with_telemetry(self.telemetry.open(project_id, branch_id));
 

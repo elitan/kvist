@@ -73,8 +73,8 @@ pub use executor::{
     RowLockWait, RowStream, Session,
 };
 pub use interrupt::{
-    BranchTier, ClientWait, Interrupt, SESSION_TERMINATED, SessionLimits,
-    TRANSACTION_TIMEOUT_MESSAGE,
+    BranchTier, ClientWait, Interrupt, QueuedWaitGuard, SESSION_TERMINATED, SessionLimits,
+    TRANSACTION_TIMEOUT_MESSAGE, transaction_timeout_error,
 };
 pub use interval::PgInterval;
 pub use net::PgInet;

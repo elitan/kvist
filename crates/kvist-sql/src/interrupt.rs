@@ -2,7 +2,7 @@
 //! `transaction_timeout`, `lock_timeout`, and server-enforced branch tier ceilings.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -192,11 +192,21 @@ pub(crate) fn format_duration_ms(ms: u64) -> String {
 /// Looks whether a client is still connected. Says when to look again, or `None` if it is gone.
 type Look = Box<dyn Fn() -> Option<Duration> + Send + Sync>;
 
+/// Optional callback invoked when a statement is cancelled or terminated while queued.
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct RunState {
+    running: bool,
+    wake: Option<Wake>,
+}
+
 /// Stops the running statement of a session from another thread.
 #[derive(Default)]
 pub struct Interrupt {
-    /// A statement is running. Guards against a late cancel hitting the next statement.
-    running: Mutex<bool>,
+    /// A statement is running (or queued in admission). Guards against a late cancel hitting the
+    /// next statement, and holds the optional async wake callback while queued.
+    running: Mutex<RunState>,
     /// It is made of several steps, which don't start and finish on their own.
     in_steps: AtomicBool,
     cancelled: AtomicBool,
@@ -215,6 +225,9 @@ pub struct Interrupt {
     client_interval: AtomicU64,
     /// Milliseconds since `epoch()`, 0 = never.
     next_look: AtomicU64,
+    /// Optional shared counter of currently executing `BranchTier::Protected` queries. When > 0,
+    /// `BranchTier::Standard` scans stay single-core so protected branches get all CPU cores.
+    protected_active: OnceLock<Arc<AtomicUsize>>,
     /// What happens while the next commit is applied.
     #[cfg(test)]
     pub(crate) in_commit: Mutex<Option<InCommit>>,
@@ -372,17 +385,77 @@ fn now_ms() -> u64 {
 impl Interrupt {
     /// Cancel the running statement. Returns `false` if there is none.
     pub fn cancel(&self) -> bool {
-        let running = self.running.lock().unwrap();
-        if *running {
-            self.cancelled.store(true, Ordering::Relaxed);
+        let (was_running, wake) = {
+            let state = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            if state.running {
+                self.cancelled.store(true, Ordering::Release);
+            }
+            (
+                state.running,
+                state.running.then(|| state.wake.clone()).flatten(),
+            )
+        };
+        if let Some(wake) = wake {
+            wake();
         }
-        *running
+        was_running
     }
 
     /// Stop the running statement and make every later one fail. The connection's owner ends the
     /// session once it sees `is_terminated`.
     pub fn terminate(&self) {
         self.terminated.store(true, Ordering::Release);
+        let wake = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wake
+            .clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    /// Attach the shared count of active `BranchTier::Protected` queries so `BranchTier::Standard`
+    /// scans dynamically yield multi-core worker threads while protected branches are running.
+    pub fn set_protected_active_counter(&self, counter: Arc<AtomicUsize>) {
+        let _ = self.protected_active.set(counter);
+    }
+
+    /// Returns `true` when at least one `BranchTier::Protected` query is currently executing.
+    #[inline]
+    pub fn is_protected_active(&self) -> bool {
+        self.protected_active
+            .get()
+            .is_some_and(|c| c.load(Ordering::Relaxed) > 0)
+    }
+
+    /// Remaining time until the currently running statement's `statement_timeout` deadline, if
+    /// one is active (e.g. across streaming `ClientWait` chunks). Returns `Some(Duration::ZERO)`
+    /// once already expired.
+    pub fn remaining_statement_timeout(&self) -> Option<Duration> {
+        let deadline = self.deadline.load(Ordering::Relaxed);
+        if deadline == 0 {
+            return None;
+        }
+        Some(Duration::from_millis(deadline.saturating_sub(now_ms())))
+    }
+
+    /// Mark this interrupt as active while a statement waits asynchronously in query admission,
+    /// invoking `wake` whenever [`Self::cancel`] or [`Self::terminate`] is called.
+    pub fn begin_queued_wait(&self, wake: Arc<dyn Fn() + Send + Sync>) -> QueuedWaitGuard<'_> {
+        let mut state = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let was_running = state.running;
+        let prev_wake = state.wake.replace(wake);
+        if !was_running {
+            state.running = true;
+        }
+        QueuedWaitGuard {
+            interrupt: self,
+            was_running,
+            prev_wake,
+            finished: false,
+        }
     }
 
     pub fn is_terminated(&self) -> bool {
@@ -427,7 +500,7 @@ impl Interrupt {
             (self.next_look).store(after(client_interval), Ordering::Relaxed);
         }
         self.lock_timeout.store(lock_timeout, Ordering::Relaxed);
-        *self.running.lock().unwrap() = true;
+        self.running.lock().unwrap().running = true;
     }
 
     pub(crate) fn finish(&self) {
@@ -435,16 +508,16 @@ impl Interrupt {
         if self.in_steps.load(Ordering::Relaxed) {
             return;
         }
-        let mut running = self.running.lock().unwrap();
-        *running = false;
-        self.cancelled.store(false, Ordering::Relaxed);
+        let mut state = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        state.running = false;
+        self.cancelled.store(false, Ordering::Release);
         self.deadline.store(0, Ordering::Relaxed);
         self.tx_deadline.store(0, Ordering::Relaxed);
         self.next_look.store(0, Ordering::Relaxed);
     }
 
     /// Fails if the running statement has to stop.
-    pub(crate) fn check(&self) -> SqlResult<()> {
+    pub fn check(&self) -> SqlResult<()> {
         let stop = |why: &str| {
             Err(SqlError::Pg {
                 code: "57014",
@@ -457,7 +530,7 @@ impl Interrupt {
                 message: SESSION_TERMINATED.into(),
             });
         }
-        if self.cancelled.load(Ordering::Relaxed) {
+        if self.cancelled.load(Ordering::Acquire) {
             return stop("user request");
         }
         let deadline = self.deadline.load(Ordering::Relaxed);
@@ -564,6 +637,74 @@ pub(crate) fn check_branch(store: &KvistStore, branch: &str, id: u64) -> SqlResu
     match store.branch_id(branch) {
         Some(current) if current == id => Ok(()),
         _ => Err(StoreError::BranchNotFound(branch.to_string()).into()),
+    }
+}
+
+/// Restores [`Interrupt`] state when an async admission wait ends or is dropped.
+pub struct QueuedWaitGuard<'a> {
+    interrupt: &'a Interrupt,
+    was_running: bool,
+    prev_wake: Option<Wake>,
+    finished: bool,
+}
+
+impl QueuedWaitGuard<'_> {
+    /// Atomically finish the queued wait while checking whether a concurrent [`Interrupt::cancel`]
+    /// or [`Interrupt::terminate`] fired before `running` was cleared (zero cancel-swallow race).
+    pub fn finish(mut self) -> SqlResult<()> {
+        let (terminated, cancelled) = {
+            let mut state = self
+                .interrupt
+                .running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let terminated = self.interrupt.is_terminated();
+            let cancelled = self.interrupt.cancelled.load(Ordering::Acquire);
+            state.wake = self.prev_wake.take();
+            if !self.was_running && !self.interrupt.in_steps.load(Ordering::Relaxed) {
+                state.running = false;
+                self.interrupt.cancelled.store(false, Ordering::Release);
+                self.interrupt.deadline.store(0, Ordering::Relaxed);
+                self.interrupt.tx_deadline.store(0, Ordering::Relaxed);
+                self.interrupt.next_look.store(0, Ordering::Relaxed);
+            }
+            self.finished = true;
+            (terminated, cancelled)
+        };
+        if terminated {
+            return Err(SqlError::Pg {
+                code: "57P01",
+                message: SESSION_TERMINATED.into(),
+            });
+        }
+        if cancelled {
+            return Err(SqlError::Pg {
+                code: "57014",
+                message: "canceling statement due to user request".into(),
+            });
+        }
+        self.interrupt.check()
+    }
+}
+
+impl Drop for QueuedWaitGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut state = self
+            .interrupt
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.wake = self.prev_wake.take();
+        if !self.was_running && !self.interrupt.in_steps.load(Ordering::Relaxed) {
+            state.running = false;
+            self.interrupt.cancelled.store(false, Ordering::Release);
+            self.interrupt.deadline.store(0, Ordering::Relaxed);
+            self.interrupt.tx_deadline.store(0, Ordering::Relaxed);
+            self.interrupt.next_look.store(0, Ordering::Relaxed);
+        }
     }
 }
 

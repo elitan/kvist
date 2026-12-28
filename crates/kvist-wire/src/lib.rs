@@ -1,5 +1,6 @@
 //! KvistDB native PostgreSQL Wire Protocol v3 server (Simple + Extended Query, Text & Binary codecs).
 
+pub mod admission;
 pub mod auth;
 mod client_stream;
 pub mod codec;
@@ -11,6 +12,10 @@ pub mod startup;
 pub mod telemetry;
 mod tls;
 
+pub use admission::{
+    AdmissionConfig, AdmissionError, AdmissionPermit, AdmissionStats,
+    DEFAULT_MAX_ACTIVE_QUERIES_PER_STANDARD_BRANCH, QueryAdmission,
+};
 pub use auth::AuthMode;
 pub use drain::{Drain, NEW_CLIENT_GRACE};
 pub use fingerprint::redact_sql;
