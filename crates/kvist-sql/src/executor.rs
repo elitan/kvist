@@ -1197,6 +1197,26 @@ impl KvView for BaseView<'_> {
         self.scoped().kv_range_limit(start, end, limit)
     }
 
+    fn kv_range_rev_limit(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.scoped().kv_range_rev_limit(start, end, limit)
+    }
+
+    fn kv_range_rev_columns(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+        columns: &Columns<'_>,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.scoped()
+            .kv_range_rev_columns(start, end, limit, columns)
+    }
+
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         self.scoped().kv_estimate_range(start, end)
     }
@@ -7332,35 +7352,63 @@ impl Session {
             return self.filter_rows(rows, (names, types), rest, None, params, ctes);
         }
         let outer = &self.outer()[..];
-        let conditions = conditions.iter().map(|e| &**e).collect();
-        let conditions = self.compile_conditions(conditions, names, params);
         let limit = limit.unwrap_or(usize::MAX);
         let mut kept = Vec::with_capacity(rows.len().min(limit));
-        let all = rows.len();
-        for (i, r) in rows.into_iter().enumerate() {
-            self.interrupt.tick()?;
-            if kept.len() >= limit {
-                break;
+        let is_worth_it = rows.len() > known_values::FEW_ROWS;
+        let all = rows.len() as u64;
+        let mut rows = (0..).zip(rows);
+        'known: loop {
+            let conditions: Vec<_> = (conditions.iter())
+                .map(|e| match is_worth_it {
+                    true => self.with_known_results(e),
+                    false => Cow::Borrowed(&**e),
+                })
+                .collect();
+            let mut unknown = Vec::new();
+            // Conditions before the first one that needs a subquery.
+            let mut plain = conditions.len();
+            for (i, e) in conditions.iter().enumerate().filter(|_| is_worth_it) {
+                known_values::collect_values(e, true, &mut unknown);
+                if !unknown.is_empty() {
+                    plain = plain.min(i);
+                }
+            }
+            // This keeps the order as long as one needs a subquery.
+            let conditions = conditions.iter().map(|e| &**e).collect();
+            let conditions = self.compile_conditions(conditions, names, params);
+            let (plain, others) = conditions.split_at(plain);
+            for (i, r) in rows.by_ref() {
+                self.interrupt.tick()?;
+                if kept.len() >= limit {
+                    break;
+                }
+                if first.is_some() {
+                    self.set_current_row(i, all);
+                }
+                let env = RowEnv {
+                    col_names: names,
+                    values: &r,
+                    types,
+                    params,
+                    active_branch: &self.branch,
+                    outer,
+                };
+                if !self.all_true(plain, &env, ctes)? {
+                    continue;
+                }
+                if self.all_true(others, &env, ctes)? {
+                    kept.push(r);
+                }
+                // This row was the first one that needed a subquery.
+                if unknown.iter().any(|q| self.known_value(q).is_some()) {
+                    continue 'known;
+                }
             }
             if first.is_some() {
-                self.set_current_row(i as u64, all as u64);
+                self.set_current_row(0, 0);
             }
-            let env = RowEnv {
-                col_names: names,
-                values: &r,
-                types,
-                params,
-                active_branch: &self.branch,
-                outer,
-            };
-            if self.all_true(&conditions, &env, ctes)? {
-                kept.push(r);
-            }
+            return Ok(kept);
         }
-        if first.is_some() {
-            self.set_current_row(0, 0);
-        }
-        Ok(kept)
     }
 
     /// The result of a query with aggregates or `GROUP BY` for the rows of its `FROM`.
@@ -8123,18 +8171,22 @@ impl Session {
             known_rows,
         };
         let own_where = where_clause.as_deref();
+        let target = Target {
+            table: tbl,
+            alias,
+            names: &names,
+            types: &types,
+        };
         let known_where = match own_where {
             Some(wc) if !by_position => {
-                let target = Target {
-                    table: tbl,
-                    alias,
-                    names: &names,
-                    types: &types,
-                };
                 self.with_known_values(&planning, target, wc, ctes, true)?
             }
             _ => None,
         };
+        // An index could have used the value, but the table is read. All cores do that sooner than one
+        // that sends the rows in parts.
+        let is_known_for_key = known_where.is_some()
+            && own_where.is_some_and(|wc| known_values::has_operand(wc, target));
         let for_indexes = |c| self.condition_for_indexes((tbl, qual), c, params);
         let where_clause = (known_where.as_ref().or(own_where)).map(for_indexes);
         let where_clause = where_clause.as_deref();
@@ -8217,8 +8269,10 @@ impl Session {
             }
             _ => Ok(None),
         };
-        let offer =
-            (asked.and_then(|a| a.offer)).filter(|_| !by_position && !self.needs_ctid.get());
+        let offer = (asked.and_then(|a| a.offer)).filter(|_| {
+            let is_scan = matches!(base, ScanPlan::SeqScan { .. });
+            !by_position && !self.needs_ctid.get() && !(is_scan && is_known_for_key)
+        });
         // Only a large result is worth sending in parts.
         let few = match offer {
             Some(_) if limit.is_none() && stream::is_key_order(tbl, alias, order_by) => {
@@ -8982,7 +9036,11 @@ impl Session {
         for (compiled, expr) in conditions {
             let holds = match compiled {
                 Some(c) => c.eval_bool(env.values)?,
-                None => self.eval_expr_full(expr, env, ctes)?.as_bool()? == Some(true),
+                None => {
+                    #[cfg(test)]
+                    known_values::INTERPRETED.set(known_values::INTERPRETED.get() + 1);
+                    self.eval_expr_full(expr, env, ctes)?.as_bool()? == Some(true)
+                }
             };
             if !holds {
                 return Ok(false);

@@ -271,6 +271,9 @@ fn the_rows_are_the_same_as_at_once() {
         "WHERE id IN (SELECT v FROM texts)",
         "WHERE EXISTS (SELECT 1 FROM texts x WHERE x.v = t.n)",
         "WHERE n > (SELECT min(v) FROM texts)",
+        "WHERE n * 2 > (SELECT avg(v) FROM texts)",
+        "WHERE k <> (SELECT 1 / 0)",
+        "WHERE id > (SELECT id FROM texts WHERE part = t.id)",
         "WHERE CASE WHEN n IN (SELECT v FROM texts WHERE part > 60) THEN true ELSE id > 2 END",
     ];
     let orders = [
@@ -394,7 +397,8 @@ fn the_rows_are_the_same_as_at_once() {
         if in_tx {
             run(&mut s, "SAVEPOINT a");
         }
-        let want = text(&at_once(&mut s, &stmt, params));
+        let at_once = at_once(&mut s, &stmt, params);
+        let want = text(&at_once);
         if in_tx {
             run(&mut s, "ROLLBACK TO a");
         }
@@ -402,13 +406,28 @@ fn the_rows_are_the_same_as_at_once() {
         PART_BYTES.store(size, Relaxed);
         // A row that is left out may fail or not, which also depends on the plan.
         let may_fail = want == BAD_ROW && (sql.contains("LIMIT") || sql.contains("OFFSET"));
+        // Such a join may start with the other table. `large_joins.rs` has more about the order.
+        let any_order = table.contains(" JOIN ") && rest[1].is_empty();
+        let same_rows = |got: &Result| match (got, &at_once) {
+            (Ok(got), Ok(want)) if any_order => {
+                let sorted = |rows: &[Vec<Value>]| {
+                    let mut rows: Vec<_> = rows.iter().map(|r| format!("{r:?}")).collect();
+                    rows.sort_unstable();
+                    rows
+                };
+                // Which rows are left out also depends on the order.
+                got.1.len() == want.1.len()
+                    && (!rest[2].is_empty() || sorted(&got.1) == sorted(&want.1))
+            }
+            _ => false,
+        };
         let mut check = |run_parts: fn(&mut Session, &Statement, &[Value]) -> (Result, bool)| {
             let (got, is_parted) = run_parts(&mut s, &stmt, params);
             if in_tx {
                 run(&mut s, "ROLLBACK TO a");
             }
             assert!(
-                text(&got) == want || may_fail && got.is_ok(),
+                text(&got) == want || same_rows(&got) || may_fail && got.is_ok(),
                 "{sql} in parts of {size}, round {round}: {} instead of {want}",
                 text(&got)
             );
@@ -932,6 +951,33 @@ fn which_statements_run_in_parts() {
             "SELECT CASE WHEN n > 5 THEN 'a' WHEN n > 2 THEN NULL ELSE coalesce(NULL, 'b') END, v FROM t",
             true,
         ),
+        // Of the subquery, only the value is left.
+        ("SELECT * FROM t WHERE n + 0 > (SELECT 5)", true),
+        (
+            "SELECT * FROM t WHERE n + 0 >= (SELECT 5) ORDER BY id DESC",
+            true,
+        ),
+        ("SELECT * FROM t WHERE id > (SELECT 5)", true),
+        // An index could have used it, but reading the table on all cores is faster.
+        ("SELECT * FROM t WHERE n > (SELECT 5)", false),
+        (
+            "SELECT * FROM t WHERE n + 0 > (SELECT 5) AND n > (SELECT 5)",
+            false,
+        ),
+        ("SELECT * FROM t WHERE n % 2 >= (SELECT 0)", true),
+        // Half of the rows are few enough to come at once, as with a constant.
+        ("SELECT * FROM t WHERE n % 2 = 0", false),
+        ("SELECT * FROM t WHERE n % 2 = (SELECT 0)", false),
+        (
+            "SELECT * FROM t WHERE n * 4000 > (SELECT avg(n) FROM t)",
+            true,
+        ),
+        ("SELECT * FROM t WHERE n = (SELECT 5)", false),
+        ("SELECT * FROM t WHERE n % 2 = (SELECT 1 / 0)", false),
+        (
+            "SELECT * FROM t WHERE n > (SELECT x.n - 1 FROM t x WHERE x.id = t.id)",
+            false,
+        ),
         // Numbers have no time to round down to.
         ("SELECT date_trunc('day', n), v FROM t", false),
         ("SELECT * FROM t LIMIT 5", false),
@@ -946,6 +992,110 @@ fn which_statements_run_in_parts() {
     ] {
         let stmt = parse_one(sql).unwrap();
         assert_eq!(in_parts(&mut s, &stmt, &[]).1, want, "{sql}");
+    }
+}
+
+/// A subquery in `WHERE` reads the same version of the table as all parts.
+#[test]
+fn a_subquery_has_the_snapshot_of_the_rows() {
+    let _alone = alone(1);
+    let st = store();
+    let (mut s, mut other) = (sess(&st), sess(&st));
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT); CREATE INDEX t_n ON t (n);
+         INSERT INTO t SELECT i, i FROM generate_series(1, 500) i",
+    );
+    for (i, sql) in [
+        "SELECT id FROM t WHERE n + 0 >= (SELECT min(n) FROM t)",
+        "SELECT id FROM t WHERE n * 2 >= (SELECT 2 * min(n) FROM t)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for begin in ["", "BEGIN", "BEGIN ISOLATION LEVEL REPEATABLE READ"] {
+            run(&mut s, begin);
+            let stmt = parse_one(sql).unwrap();
+            assert!(s.can_stream(&stmt), "{sql}");
+            let (first, rest) = s
+                .execute_in_parts(&stmt, &[], Vec::new(), |_| Ok(()))
+                .unwrap();
+            let (mut stream, running) = rest.expect(sql);
+            run(
+                &mut other,
+                "UPDATE t SET n = n + 100; DELETE FROM t WHERE id > 25",
+            );
+            let rest = all_rows(&s, &mut stream).unwrap();
+            assert_eq!(first.rows.len() + rest.len(), 500, "{i} {begin}");
+            drop(running);
+            run(
+                &mut other,
+                "DELETE FROM t; INSERT INTO t SELECT i, i FROM generate_series(1, 500) i",
+            );
+            if !begin.is_empty() {
+                // Its own changes count, for the subquery and for the rows.
+                run(&mut s, "ROLLBACK; BEGIN; UPDATE t SET n = -n WHERE id < 10");
+                let (result, _) = in_parts(&mut s, &stmt, &[]);
+                assert_eq!(result.unwrap().1.len(), 500, "{sql}");
+                run(&mut s, "ROLLBACK");
+            }
+        }
+    }
+}
+
+/// If a subquery has no value, the first row that needs it reports that, and nobody else.
+#[test]
+fn a_subquery_without_a_value_fails_before_the_first_part() {
+    let _alone = alone(1_000);
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT, v TEXT); CREATE INDEX t_n ON t (n);
+         INSERT INTO t SELECT i, i, 'text ' || i FROM generate_series(1, 500) i;
+         CREATE TABLE none (id INT PRIMARY KEY, n INT, v TEXT);
+         CREATE SEQUENCE q;
+         CREATE FUNCTION f() RETURNS INT LANGUAGE plpgsql AS 'BEGIN RETURN 5; END'",
+    );
+    for (subquery, want) in [
+        ("(SELECT 1 / 0)", Err("22012")),
+        ("(SELECT 1 / (count(*) - 500)::int FROM t)", Err("22012")),
+        ("(SELECT id FROM t)", Err("21000")),
+        (
+            "(SELECT 1 / (x.id - 400) FROM t x WHERE x.id = t.id)",
+            Err("22012"),
+        ),
+        // These have one, but cannot run early.
+        ("(SELECT nextval('q')::int * 0 + 5)", Ok(495)),
+        ("(SELECT f())", Ok(495)),
+        ("(SELECT x.id - 1 FROM t x WHERE x.id = t.id)", Ok(500)),
+        ("(SELECT 5)", Ok(495)),
+        ("(SELECT NULL::int)", Ok(0)),
+        ("(SELECT id FROM none)", Ok(0)),
+    ] {
+        for column in ["n", "n + 0", "0 + (SELECT 0) + n"] {
+            for order in ["", "ORDER BY id DESC", "ORDER BY n"] {
+                let mut check = |from: &str, want: std::result::Result<usize, &str>| {
+                    let sql = format!("SELECT * FROM {from} AND {column} > {subquery} {order}");
+                    let stmt = parse_one(&sql).unwrap();
+                    let results = [
+                        at_once(&mut s, &stmt, &[]),
+                        in_parts(&mut s, &stmt, &[]).0,
+                        // Whatever `can_stream` thinks.
+                        offered(&mut s, &stmt, &[]).0,
+                    ];
+                    for result in results {
+                        let got = result.map(|r| r.1.len());
+                        let got = got.as_ref().map(|n| *n).map_err(|e| e.sqlstate());
+                        assert_eq!(got, want, "{sql}");
+                    }
+                };
+                check("t WHERE true", want);
+                check("t WHERE v LIKE 'text%'", want);
+                check("t WHERE v = 'no'", Ok(0));
+                check("none t WHERE true", Ok(0));
+            }
+        }
     }
 }
 
@@ -1274,6 +1424,7 @@ fn statements_that_cannot_run_in_parts() {
         "SELECT id, v::text FROM t WHERE abs(v) > 3 ORDER BY id LIMIT 10 OFFSET 5",
         "SELECT * FROM t WHERE v < extract(epoch FROM now())",
         "SELECT id AS x, v FROM t ORDER BY 1, t.v DESC, x",
+        "SELECT * FROM t WHERE v > (SELECT avg(v) FROM t) - 1 AND id > 5",
         "SELECT v * 2 + 1, lower(v::text) || 'x', CASE WHEN v IN (1, 2) THEN now() END FROM t",
         "SELECT * FROM t a JOIN t b ON a.id = b.id LEFT JOIN t c ON c.v = b.v",
         "SELECT a.id FROM t a, t b WHERE a.id = b.v ORDER BY a.id",
@@ -1322,6 +1473,8 @@ fn statements_that_cannot_run_in_parts() {
         "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM t)",
         "SELECT * FROM t WHERE CASE WHEN v = (SELECT 1) THEN true ELSE false END",
         "SELECT * FROM t WHERE v IN (SELECT 1)",
+        "SELECT * FROM t WHERE v = ANY (SELECT 1)",
+        "SELECT * FROM t WHERE v = (SELECT 1) AND random() > v",
         "SELECT DISTINCT v FROM t",
         "SELECT v FROM t GROUP BY v",
         "SELECT max(v) FROM t",
@@ -1354,6 +1507,38 @@ fn statements_that_cannot_run_in_parts() {
     );
     assert!(!can(&s, "SELECT * FROM t"));
     assert!(!can(&s, "SELECT * FROM t a JOIN t b ON a.id = b.id"));
+}
+
+/// A statement that hands over to a stream runs again if that cannot start. So it must not have run a
+/// subquery that writes or locks before.
+#[test]
+fn a_subquery_with_effects_runs_once() {
+    let _alone = alone(1);
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT); CREATE TABLE log (n INT); CREATE SEQUENCE q;
+         CREATE FUNCTION f(n INT) RETURNS INT LANGUAGE plpgsql AS
+             'BEGIN INSERT INTO log VALUES (n); RETURN n; END';
+         INSERT INTO t SELECT i, i FROM generate_series(1, 2000) i",
+    );
+    for (i, subquery) in (1..).zip([
+        "(SELECT f(nextval('q')::int) * 0)",
+        "(SELECT f(nextval('q')::int) * 0 FROM t WHERE id = 1 FOR UPDATE)",
+    ]) {
+        let sql = format!("SELECT * FROM t WHERE v > {subquery}");
+        let (result, was_large) = in_parts(&mut s, &parse_one(&sql).unwrap(), &[]);
+        assert_eq!((result.unwrap().1.len(), was_large), (2000, false), "{sql}");
+        let done = parse_one("SELECT last_value, (SELECT count(*) FROM log) FROM q").unwrap();
+        assert_eq!(
+            at_once(&mut s, &done, &[]).unwrap().1,
+            [[Value::Int64(i), Value::Int64(i)]],
+            "{sql}"
+        );
+    }
+    let sql = "SELECT * FROM t WHERE v > (SELECT id FROM t WHERE id = 1 FOR UPDATE)";
+    let (result, was_large) = in_parts(&mut s, &parse_one(sql).unwrap(), &[]);
+    assert_eq!((result.unwrap().1.len(), was_large), (1999, false));
 }
 
 /// Only parts of a large table match. Several threads look for them, unless they are many.

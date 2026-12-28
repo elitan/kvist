@@ -124,6 +124,22 @@ fn compared(rng: &mut Rng) -> String {
     }
 }
 
+/// The same for something that no index has.
+fn compared_in_a_scan(rng: &mut Rng) -> String {
+    let k = 1 + rng.below(44);
+    match rng.below(10) {
+        0 => "v = (SELECT 1 / 0)".into(),
+        1 => "v < (SELECT id FROM s)".into(),
+        2 => "(v = 0 OR a > (SELECT 1 / 0))".into(),
+        3 => "(SELECT NULL::int) > v".into(),
+        4 => format!("x || '' <> (SELECT x FROM s WHERE k = {k})"),
+        5 => "a + b BETWEEN (SELECT min(a) FROM s) AND (SELECT avg(a) FROM s) + 60".into(),
+        6 => format!("NOT v + a = (SELECT a FROM s WHERE k = {k})"),
+        7 => "n * 2 > (SELECT avg(n) FROM s WHERE n <> 'NaN')".into(),
+        _ => format!("a - v > (SELECT min(a) FROM s WHERE k < {k})"),
+    }
+}
+
 /// There is no `max` of a UUID in older versions of PostgreSQL.
 fn plain(column: &str) -> &str {
     match column {
@@ -174,6 +190,11 @@ fn known_values_find_what_a_scan_finds() {
             if rng.below(3) == 0 {
                 let own = ["b = 3", "v = 0", "a > 20", "b IN (1, 2)", "x IS NOT NULL"];
                 conditions.insert(0, rng.pick(&own).into());
+            }
+            match rng.below(6) {
+                0 => conditions.push(compared_in_a_scan(&mut rng)),
+                1 => conditions[0] = compared_in_a_scan(&mut rng),
+                _ => {}
             }
             // A page then tries its first rows with the value and checks this for them.
             if rng.below(4) == 0 {
@@ -627,6 +648,12 @@ fn a_subquery_that_no_row_needs_changes_nothing() {
             format!("DELETE FROM orders WHERE note = 'no' AND id = {subquery}"),
             format!("SELECT count(*) FROM orders WHERE note = 'no' AND id < {subquery}"),
             format!("SELECT * FROM orders WHERE id = 1 OR id < 1 AND id = {subquery}"),
+            // No index has these.
+            format!("SELECT * FROM empty WHERE id % 2 = {subquery}"),
+            format!("SELECT * FROM orders WHERE 1 = 0 AND id % 2 = {subquery}"),
+            format!("SELECT * FROM orders WHERE note = 'no' AND id % 2 = {subquery}"),
+            format!("SELECT count(*) FROM orders WHERE note = 'no' AND id % 2 = {subquery}"),
+            format!("DELETE FROM orders WHERE note = 'no' AND id % 2 = {subquery}"),
         ] {
             assert_eq!(code(&mut s, &sql), "ok", "{sql}");
         }
@@ -641,6 +668,9 @@ fn a_subquery_that_no_row_needs_changes_nothing() {
             format!("SELECT count(*) FROM orders WHERE id = {subquery}"),
             format!("UPDATE orders SET note = '' WHERE id = {subquery}"),
             format!("DELETE FROM orders WHERE id BETWEEN 1 AND {subquery}"),
+            format!("SELECT * FROM orders WHERE id % 2 = {subquery}"),
+            format!("SELECT count(*) FROM orders WHERE id % 2 = {subquery}"),
+            format!("UPDATE orders SET note = '' WHERE id % 2 = {subquery}"),
         ] {
             assert_eq!(code(&mut s, &sql), want, "{sql}");
         }
@@ -1080,4 +1110,171 @@ fn a_parameter_in_the_subquery_can_have_any_type() {
     assert_eq!(find(Value::Text("user9".into())).as_deref(), Some("9"));
     assert_eq!(find(Value::Text("user10".into())).as_deref(), Some("10"));
     assert_eq!(find(Value::Null), None);
+}
+
+/// The value of a subquery keeps the type that the subquery has: it is no string without a type.
+#[test]
+fn values_are_compared_with_the_type_of_the_subquery() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        r#"CREATE TYPE mood AS ENUM ('sad','ok','happy');
+CREATE TABLE t (id int PRIMARY KEY, x text, c char(5), vc varchar(5), d date, ts timestamptz, lt timestamp, m mood, j jsonb, i interval, n numeric, f float8, r real, b bool, u uuid, by bytea, a int[], tm time);
+INSERT INTO t VALUES (1,'ab','ab','ab','2026-01-01','2026-01-01 00:00+00','2026-01-01','sad','{"a": 1}','1 day',1.10,1.1,1.1,true,'00000000-0000-0000-0000-000000000001','\x01','{1,2}','10:00'),
+ (2,'ab   ','b','b ','2026-01-02','2026-01-02 00:00+00','2026-01-02','ok','[1]','24:00',0.3,0.1::float8+0.2::float8,0.3,false,'00000000-0000-0000-0000-000000000002','\x02','{1,NULL}','11:00'),
+ (3,'','','','infinity','infinity','infinity','happy','null','1 mon','NaN','NaN','NaN',NULL,NULL,'','{}','12:00'),
+ (4,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
+ (5,'10','10','9','2025-12-31','2025-12-31 23:00+00','2025-12-31 23:00','ok','"ab"','30 days',9007199254740993,9007199254740992,0,true,'00000000-0000-0000-0000-000000000003','\x0102','{2}','09:00');
+INSERT INTO t (id) SELECT g FROM generate_series(100, 400) g;"#,
+    );
+    let mut differences = Vec::new();
+    // The ids of the first five rows, or the error, in PostgreSQL 18. The others make the table large
+    // enough for the values to be found before the scan.
+    for (condition, want) in [
+        ("x = (SELECT 'ab'::char(5))", "1"),
+        ("x || '' = (SELECT 'ab'::char(5))", "1"),
+        ("x = (SELECT c FROM t WHERE id = 2)", "-"),
+        ("c = (SELECT 'ab')", "1"),
+        ("c = (SELECT 'ab   '::text)", "-"),
+        ("c = (SELECT 'ab '::varchar)", "1"),
+        ("c < (SELECT 'b'::char(1))", "1 3 5"),
+        ("vc = (SELECT 'b'::char(5))", "2"),
+        ("vc = (SELECT 'b '::text)", "2"),
+        ("x > (SELECT '9'::text)", "1 2"),
+        ("x < (SELECT 9)", "42883"),
+        ("d = (SELECT '2026-01-01'::text)", "42883"),
+        ("d = (SELECT '2026-01-01')", "42883"),
+        ("d + 0 = (SELECT '2026-01-01')", "42883"),
+        ("d >= (SELECT '2026-01-01'::timestamptz)", "1 2 3"),
+        ("d >= (SELECT '2026-01-01 00:00'::timestamp)", "1 2 3"),
+        ("d + 1 > (SELECT '2026-01-02'::date)", "2 3"),
+        ("ts = (SELECT '2026-01-01'::text)", "42883"),
+        ("ts > (SELECT 'x')", "42883"),
+        ("ts >= (SELECT '2026-01-02'::date)", "2 3"),
+        ("ts >= (SELECT '2026-01-01 00:00'::timestamp)", "1 2 3"),
+        ("lt >= (SELECT '2026-01-02'::date)", "2 3"),
+        ("lt < (SELECT max(lt) FROM t)", "1 2 5"),
+        ("tm > (SELECT '10:00'::text)", "42883"),
+        ("tm > (SELECT '10:00'::time)", "2 3"),
+        ("m = (SELECT 'ok'::mood)", "2 5"),
+        ("m > (SELECT 'sad'::mood)", "2 3 5"),
+        ("m = (SELECT 'ok')", "42883"),
+        ("m = (SELECT 'ok'::text)", "42883"),
+        ("m < (SELECT max(m) FROM t)", "1 2 5"),
+        ("j = (SELECT '{\"a\":1}'::jsonb)", "1"),
+        ("j = (SELECT '{\"a\":1}'::text)", "42883"),
+        ("j = (SELECT 'null'::jsonb)", "3"),
+        ("j @> (SELECT '1'::jsonb)", "2"),
+        ("j->>'a' = (SELECT '1')", "1"),
+        ("j->'a' = (SELECT 1)", "42883"),
+        ("i = (SELECT '24 hours'::interval)", "1 2"),
+        ("i > (SELECT '29 days'::interval)", "3 5"),
+        ("i = (SELECT '1 day'::text)", "42883"),
+        ("i * 2 = (SELECT '2 days'::interval)", "1 2"),
+        ("n = (SELECT 1.1::float8)", "1"),
+        ("n = (SELECT 1.1::numeric)", "1"),
+        ("n = (SELECT 'NaN'::numeric)", "3"),
+        ("n > (SELECT 'NaN'::float8)", "-"),
+        ("n < (SELECT 'NaN'::float8)", "1 2 5"),
+        ("n = (SELECT 9007199254740992::float8)", "5"),
+        ("n > (SELECT avg(n) FROM t WHERE id < 3)", "1 3 5"),
+        ("f = (SELECT 'NaN'::float8)", "3"),
+        ("f >= (SELECT 'NaN'::numeric)", "3"),
+        ("f = (SELECT 0.3::numeric)", "-"),
+        ("f = (SELECT 9007199254740993::bigint)", "5"),
+        ("f < (SELECT 1.1)", "2"),
+        ("r = (SELECT 1.1::real)", "1"),
+        ("r = (SELECT 1.1::float8)", "-"),
+        ("r = (SELECT 0.3::numeric)", "-"),
+        ("id = (SELECT 2.0)", "2"),
+        ("id = (SELECT '2')", "42883"),
+        ("id < (SELECT 2.5::float8)", "1 2"),
+        ("id * 2 = (SELECT 4::bigint)", "2"),
+        ("id = (SELECT true)", "42883"),
+        ("b = (SELECT true)", "1 5"),
+        ("b = (SELECT 'true')", "42883"),
+        ("b <> (SELECT NULL::bool)", "-"),
+        ("b = (SELECT 1)", "42883"),
+        (
+            "u = (SELECT '00000000-0000-0000-0000-000000000001'::uuid)",
+            "1",
+        ),
+        (
+            "u = (SELECT '00000000-0000-0000-0000-000000000001'::text)",
+            "42883",
+        ),
+        (
+            "u > (SELECT '00000000-0000-0000-0000-000000000001')",
+            "42883",
+        ),
+        ("by = (SELECT '\\x01'::bytea)", "1"),
+        ("by > (SELECT '\\x01'::bytea)", "2 5"),
+        ("by = (SELECT '\\x01'::text)", "42883"),
+        ("a = (SELECT '{1,2}'::int[])", "1"),
+        ("a = (SELECT ARRAY[1, NULL])", "2"),
+        ("a < (SELECT '{2}'::int[])", "1 2 3"),
+        ("a = (SELECT '{1,2}'::text)", "42883"),
+        ("id = (SELECT NULL::int)", "-"),
+        ("NOT id = (SELECT NULL::int)", "-"),
+        ("(id = (SELECT NULL::int)) IS NULL", "1 2 3 4 5"),
+        ("(SELECT NULL::int) IS NULL", "1 2 3 4 5"),
+        ("id < (SELECT NULL)", "42883"),
+        ("x = (SELECT NULL)", "-"),
+        ("n BETWEEN (SELECT 0) AND (SELECT 1.1::float8)", "1 2"),
+        ("id BETWEEN (SELECT 2) AND (SELECT NULL::int)", "-"),
+        ("id NOT BETWEEN (SELECT 2) AND (SELECT 3)", "1 4 5"),
+        ("-(SELECT 2) = -id", "2"),
+        ("(SELECT 'x') = x", "-"),
+        ("x LIKE (SELECT 'a%')", "1 2"),
+        ("x || (SELECT 'z') = 'abz'", "1"),
+        ("id = (SELECT 1)::bigint", "1"),
+        ("x = (SELECT 1)::text || '0'", "5"),
+        ("(SELECT true)", "1 2 3 4 5"),
+        ("(SELECT false)", "-"),
+        ("(SELECT NULL::bool)", "-"),
+        ("(SELECT 1) = 1", "1 2 3 4 5"),
+    ] {
+        let ids = |wc: &str| {
+            format!(
+                "SELECT coalesce(string_agg(id::text, ' ' ORDER BY id) FILTER (WHERE id < 100), '-') FROM t WHERE {wc}"
+            )
+        };
+        let mut got = |sql: &str| match s.execute_sql(sql) {
+            Ok(res) => res.last().unwrap().rows[0][0].to_pg_text(),
+            Err(e) => e.sqlstate().to_string(),
+        };
+        let hidden = got(&ids(&format!("COALESCE({condition}, false)")));
+        for sql in [
+            ids(condition),
+            ids(&format!("{condition} AND id + 0 > 0")),
+            format!(
+                "SELECT coalesce(string_agg(id::text, ' ' ORDER BY id) FILTER (WHERE id < 100), '-')
+                 FROM (SELECT id FROM t WHERE {condition} ORDER BY id + 0) t"
+            ),
+        ] {
+            let got = got(&sql);
+            assert_eq!(got, hidden, "not as without the value: {sql}");
+        }
+        if hidden != want {
+            differences.push(format!("{condition} -> {hidden}"));
+        }
+    }
+    // Kvist also does this if each row is compared with the subquery itself.
+    let known = [
+        "c = (SELECT 'ab '::varchar) -> -",
+        "vc = (SELECT 'b'::char(5)) -> -",
+        "d = (SELECT '2026-01-01') -> 1",
+        "d + 0 = (SELECT '2026-01-01') -> 1",
+        "ts > (SELECT 'x') -> -",
+        "m = (SELECT 'ok') -> 2 5",
+        "m = (SELECT 'ok'::text) -> 2 5",
+        "r = (SELECT 1.1::float8) -> 1",
+        "r = (SELECT 0.3::numeric) -> 2",
+        "id = (SELECT '2') -> 2",
+        "b = (SELECT 'true') -> 1 5",
+        "u > (SELECT '00000000-0000-0000-0000-000000000001') -> 2 5",
+        "id < (SELECT NULL) -> -",
+    ];
+    assert_eq!(differences, known);
 }
