@@ -62,8 +62,9 @@ pub mod vectorized;
 pub use builtins::is_builtin;
 pub use catalog::{ColumnInfo, TableSchema, list_tables, load_table};
 pub use diff::{
-    BranchDiff, Change, DiffOptions, MAX_SAMPLES, RowSample, SchemaChange, TableDiff, branch_diff,
-    schema_differs,
+    BranchDiff, Change, DiffBaseMode, DiffOptions, MAX_SAMPLES, QualifiedName, RowSample,
+    SchemaChange, SchemaDiff, SchemaDiffSql, TableDiff, branch_diff, branch_diff_sql,
+    branch_diff_sql_in_database, compute_schema_diff, render_schema_diff_sql, schema_differs,
 };
 pub use error::{ErrorFields, SqlError, SqlResult};
 pub use executor::{

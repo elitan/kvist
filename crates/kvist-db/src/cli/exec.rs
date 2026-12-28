@@ -13,6 +13,12 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use super::{Backend, Branch};
 
 #[derive(Debug, Clone)]
+pub struct ChildCommand {
+    pub program: OsString,
+    pub args: Vec<OsString>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ExecOptions {
     pub name: String,
     pub from: Option<String>,
@@ -30,6 +36,15 @@ pub(super) struct Report {
     pub exit_code: u8,
     pub created: bool,
     pub deleted: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ResetExecReport {
+    pub branch: Branch,
+    pub from: String,
+    pub reset: bool,
+    pub exit_code: u8,
 }
 
 /// Signals that would end this process before it deleted the branch.
@@ -112,16 +127,17 @@ fn exit_code(status: ExitStatus) -> u8 {
     }
 }
 
-async fn run_command(
-    options: &ExecOptions,
+async fn run_child(
+    program: &OsString,
+    args: &[OsString],
     branch: &Branch,
     url: &str,
     json: bool,
     signals: &mut Signals,
 ) -> u8 {
-    let mut command = tokio::process::Command::new(&options.program);
+    let mut command = tokio::process::Command::new(program);
     command
-        .args(&options.args)
+        .args(args)
         .env("DATABASE_URL", url)
         .env("KVIST_BRANCH", &branch.name);
     if json {
@@ -131,7 +147,7 @@ async fn run_command(
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
-            let program = options.program.to_string_lossy();
+            let program = program.to_string_lossy();
             print_error(json, &format!("cannot run {program}: {e}"));
             return if e.kind() == ErrorKind::NotFound {
                 127
@@ -251,7 +267,17 @@ pub(super) fn exec(
             // A signal during the setup was meant for the command, which does not run yet.
             match tokio::time::timeout(Duration::from_millis(1), signals.next()).await {
                 Ok(signal) => 128 + signal as u8,
-                Err(_) => run_command(options, &branch, &url, json, &mut signals).await,
+                Err(_) => {
+                    run_child(
+                        &options.program,
+                        &options.args,
+                        &branch,
+                        &url,
+                        json,
+                        &mut signals,
+                    )
+                    .await
+                }
             }
         })
     });
@@ -281,5 +307,61 @@ pub(super) fn exec(
         exit_code,
         created,
         deleted,
+    })
+}
+
+/// Reset a branch in O(1) and immediately run a command against it (for example, replaying
+/// migrations on a fresh copy of `main`). Refuses protected branches.
+pub(super) fn reset_and_exec(
+    backend: &dyn Backend,
+    name: &str,
+    from: Option<&str>,
+    command: &ChildCommand,
+    json: bool,
+) -> Result<ResetExecReport, String> {
+    let existing = backend.info(name)?;
+    if existing.protected {
+        return Err(format!(
+            "{} is protected, so branch reset -- <command> does not reset it",
+            existing.name
+        ));
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut signals = runtime
+        .block_on(async { Signals::new() })
+        .map_err(|e| e.to_string())?;
+
+    let mut branch = backend.reset(&existing.name, from)?;
+    let from_name = from
+        .map(str::to_string)
+        .or_else(|| branch.parent.clone())
+        .unwrap_or_else(|| "main".into());
+    let url = backend.url(&branch.name)?;
+    let exit_code = runtime.block_on(async {
+        match tokio::time::timeout(Duration::from_millis(1), signals.next()).await {
+            Ok(signal) => 128 + signal as u8,
+            Err(_) => {
+                run_child(
+                    &command.program,
+                    &command.args,
+                    &branch,
+                    &url,
+                    json,
+                    &mut signals,
+                )
+                .await
+            }
+        }
+    });
+    // The report ends up in logs, so leave out the password.
+    branch.url = None;
+    Ok(ResetExecReport {
+        branch,
+        from: from_name,
+        reset: true,
+        exit_code,
     })
 }
