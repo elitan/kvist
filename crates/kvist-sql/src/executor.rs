@@ -2095,11 +2095,12 @@ impl Session {
             let overlay = before.as_deref().unwrap_or(&tx.overlay);
             if !overlay.is_empty() {
                 let phys_key = self.scope_physical_key(&table_stats_key(table_id));
-                if let Some(val) = overlay.get(&phys_key) {
-                    return match val {
-                        Some(raw) => Ok(Some(Arc::new(from_json::<TableStats>(raw)?))),
-                        None => Ok(None),
-                    };
+                match overlay.lookup(&phys_key) {
+                    OverlayLookup::Put(raw) => {
+                        return Ok(Some(Arc::new(from_json::<TableStats>(raw)?)));
+                    }
+                    OverlayLookup::Deleted => return Ok(None),
+                    OverlayLookup::Unchanged => {}
                 }
             }
             if tx.cat_ver == NO_CATALOG_VERSION {
