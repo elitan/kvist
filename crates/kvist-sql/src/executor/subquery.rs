@@ -2,6 +2,7 @@
 
 use super::describe::Needs;
 use super::exists::Exists;
+use super::in_lookup::InAsExists;
 use super::known_sets::{Found, FoundKinds};
 use super::outer_joins::Joins;
 use super::*;
@@ -37,6 +38,8 @@ pub(super) struct Subquery {
     early_error: Option<SqlError>,
     /// Only for the subquery of an `EXISTS`.
     exists: Exists,
+    /// Cached `EXISTS` rewrite for `x IN (SELECT ...)` in `WHERE`.
+    in_exists: Option<Option<InAsExists>>,
     /// `EXISTS` runs this instead, which ends at the first row.
     first_row: Option<Arc<Query>>,
     joins: Joins,
@@ -366,6 +369,7 @@ impl Session {
             row_lists: Default::default(),
             early_error: None,
             exists: Exists::default(),
+            in_exists: None,
             first_row: None,
             is_read_only: None,
             joins: Joins::default(),
@@ -629,6 +633,27 @@ impl Session {
         }
     }
 
+    pub(super) fn in_exists_plan(&self, sq: &Query) -> Option<Option<InAsExists>> {
+        self.subqueries.borrow().get(&sq.id)?.in_exists.clone()
+    }
+
+    pub(super) fn set_in_exists_plan(&self, sq: &Query, plan: Option<InAsExists>) {
+        if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
+            entry.in_exists = Some(plan);
+        }
+    }
+
+    pub(super) fn has_subquery_entry(&self, sq: &Query) -> bool {
+        self.subqueries.borrow().contains_key(&sq.id)
+    }
+
+    /// Whether `sq` already has a cached result, and whether it ignores the outer row (populates
+    /// its entry if missing).
+    pub(super) fn subquery_row_usage(&self, sq: &Query, ctes: &CteMap) -> SqlResult<(bool, bool)> {
+        let (state, known) = self.subquery_state(sq, ctes)?;
+        Ok((known.is_some(), state.ignores_row))
+    }
+
     /// First column of a subquery's rows.
     pub(super) fn exec_array_subquery(
         &self,
@@ -867,6 +892,7 @@ impl Session {
                 s.kinds = None;
                 s.lists = Default::default();
                 s.row_lists = Default::default();
+                s.in_exists = None;
                 if let Exists::Hashed(_) = s.exists {
                     s.exists = Exists::first();
                 }

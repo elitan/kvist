@@ -392,7 +392,12 @@ impl Session {
 
     /// What it costs to read the only table of `query`, as a number of rows found by their key. `None`
     /// if that does not tell.
-    fn rough_cost(&self, query: &Query, params: &[Value], ctes: &CteMap) -> SqlResult<Option<u64>> {
+    pub(super) fn rough_cost(
+        &self,
+        query: &Query,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Option<u64>> {
         let SetExpr::Select(sel) = &query.body else {
             return Ok(None);
         };
@@ -605,7 +610,7 @@ impl Session {
 }
 
 /// Is `=` between values of these types decided by their hash keys?
-fn has_equal_keys(a: &DataType, b: &DataType) -> bool {
+pub(super) fn has_equal_keys(a: &DataType, b: &DataType) -> bool {
     use DataType as T;
     let is_number = |t: &T| {
         matches!(

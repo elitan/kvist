@@ -10,6 +10,7 @@
 use std::sync::OnceLock;
 
 use super::exists::{Exists, KeySet, PART_TO_GUESS};
+use super::in_lookup::lookup_is_clearly_cheaper;
 use super::parallel_filter::{MAX_DEPTH, MIN_ROWS, is_row_condition, is_row_expr};
 use super::stream::{holds, mark_columns};
 use super::subquery::{InList, RowList};
@@ -20,6 +21,8 @@ use crate::vectorized::kinds;
 
 /// How many of the first and of the last rows may tell if a subquery is needed.
 const LOOKED_AT: usize = 100;
+/// How many rows from each end to sample when estimating how many survive conditions before `IN`.
+const SAMPLE_FOR_IN: usize = 250;
 /// `EXISTS` runs for the first rows to find out if a lookup pays off. If it does for all rows, that is
 /// known after one part of so many, see [`PART_TO_GUESS`]. If not, this was for nothing.
 const PART_FOR_EXISTS: u64 = PART_TO_GUESS;
@@ -334,7 +337,7 @@ impl Session {
                     end = 0;
                 }
             }
-            end = self.resolve_for_some_rows(&checks[..end], table, &env, ctes)?;
+            end = self.resolve_for_some_rows(&checks[..end], table, rows, &env, ctes)?;
         }
         let known = checks[..end].iter().take_while(|c| c.is_known()).count();
         checks.truncate(known);
@@ -347,6 +350,7 @@ impl Session {
         &self,
         checks: &[Check<'_>],
         table: &TableSchema,
+        rows: u64,
         env: &RowEnv<'_>,
         ctes: &CteMap,
     ) -> SqlResult<usize> {
@@ -388,7 +392,10 @@ impl Session {
                         values: &row,
                         ..*env
                     };
-                    match self.or_never(self.resolve_in(set, &env, ctes))? {
+                    let is_top_positive_in =
+                        matches!(&checks[at], Check::Set(s) if !s.negated && s.wanted.is_some());
+                    let before = is_top_positive_in.then_some(&checks[..at]);
+                    match self.or_never(self.resolve_in(set, table, rows, before, &env, ctes))? {
                         Resolved::Known => {}
                         Resolved::NotYet => break,
                         Resolved::Never => end = at,
@@ -456,12 +463,43 @@ impl Session {
     fn resolve_in(
         &self,
         set: &SetCheck<'_>,
+        table: &TableSchema,
+        rows: u64,
+        before: Option<&[Check<'_>]>,
         env: &RowEnv<'_>,
         ctes: &CteMap,
     ) -> SqlResult<Resolved> {
         let Some(wanted) = set.wanted else {
             return Ok(Resolved::Never);
         };
+        if let (Some(before), [left]) = (before, wanted) {
+            if self
+                .prefers_in_lookup(
+                    left,
+                    set.subquery,
+                    (env.col_names, env.types),
+                    rows,
+                    env.params,
+                    ctes,
+                )?
+                .is_some()
+            {
+                return Ok(Resolved::Never);
+            }
+            if !before.is_empty()
+                && let Some((plan, _)) = self.in_lookup_plan_for(
+                    left,
+                    set.subquery,
+                    (env.col_names, env.types),
+                    env.params,
+                    ctes,
+                )?
+                && let Some(est_outer) = self.estimate_rows_after(table, rows, before, env)?
+                && lookup_is_clearly_cheaper(est_outer, plan.inner_scan_rows)
+            {
+                return Ok(Resolved::Never);
+            }
+        }
         let Some(result) = self.run_subquery_early(set.subquery, env.params, ctes)? else {
             return Ok(Resolved::Never);
         };
@@ -494,6 +532,55 @@ impl Session {
             found,
         });
         Ok(Resolved::Known)
+    }
+
+    /// Rough count of rows in `table` that pass `before`, sampled from both ends.
+    fn estimate_rows_after(
+        &self,
+        table: &TableSchema,
+        rows: u64,
+        before: &[Check<'_>],
+        env: &RowEnv<'_>,
+    ) -> SqlResult<Option<u64>> {
+        let decoder = RowDecoder::new(table);
+        let start = row_prefix(table.id);
+        let after = next_prefix(&start);
+        let (start, after) = (Some(&start[..]), after.as_deref());
+        let (mut sampled, mut passed) = (0u64, 0u64);
+        for backwards in [false, true] {
+            let raw_rows = self.with_scan_view(|view| match backwards {
+                false => view.kv_range_limit(start, after, Some(SAMPLE_FOR_IN)),
+                true => view.kv_range_rev_limit(start, after, SAMPLE_FOR_IN),
+            })?;
+            for (_, raw) in raw_rows {
+                self.interrupt.tick()?;
+                sampled += 1;
+                let row = decoder.decode(&raw)?;
+                let mut ok = true;
+                for check in before {
+                    match check.holds(&row, env, &self.interrupt) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            ok = false;
+                            break;
+                        }
+                        Err(e) => {
+                            self.if_retry_may_help(e)?;
+                            return Ok(None);
+                        }
+                    }
+                }
+                if ok {
+                    passed += 1;
+                }
+            }
+        }
+        if sampled == 0 {
+            return Ok(None);
+        }
+        Ok(Some(
+            (rows as u128 * passed.max(1) as u128 / sampled as u128) as u64,
+        ))
     }
 
     /// Run `EXISTS` for one of the rows, which makes the set once that pays off.
