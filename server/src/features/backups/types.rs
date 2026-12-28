@@ -53,6 +53,42 @@ pub struct UpdateBackupPolicyInput {
     pub s3_prefix: Option<String>,
 }
 
+/// One resolution tier in the effective tiered PITR retention policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PitrRetentionTier {
+    /// Commits up to this age (in seconds) are covered by this tier.
+    pub max_age_secs: u64,
+    /// Target spacing between kept recovery points in this tier (in seconds).
+    /// `0` means full resolution (every commit is kept).
+    pub interval_secs: u64,
+}
+
+/// Honest tiered PITR retention and storage status for a project's store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PitrRetentionStatus {
+    /// Configured PITR retention window in seconds (`0` when PITR is off).
+    pub history_retention_secs: u64,
+    /// Effective recovery-point resolution tiers derived from `TieredRetention::for_window(...)`.
+    /// Empty when PITR is disabled.
+    pub tiers: Vec<PitrRetentionTier>,
+    /// Whether DDL / schema-change commits are always preserved within the retention window.
+    pub preserve_ddl: bool,
+    /// Named snapshots and branch heads are always preserved regardless of commit age.
+    pub preserve_snapshots: bool,
+    /// Earliest reachable recovery timestamp in the store right now (Unix ms), or `null` if none.
+    pub history_floor_ms: Option<u64>,
+    /// Total commits currently retained in the project's Commit DAG (`StoreStats::commits`).
+    pub retained_commits: u64,
+    /// Current size of the project's CoW data file (`kvist.data`) in bytes.
+    pub data_file_bytes: u64,
+    /// Current size of the project's WAL file (`kvist.wal`) in bytes.
+    pub wal_file_bytes: u64,
+    /// Reusable freed pages inside the data file in bytes.
+    pub free_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupStatusOutput {
@@ -70,6 +106,7 @@ pub struct BackupStatusOutput {
     pub s3_credentials_configured: bool,
     pub disk_available_bytes: Option<u64>,
     pub disk_used_percent: Option<f64>,
+    pub history_retention: PitrRetentionStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use kvist_core::BranchLifecycleState;
-use kvist_db::{KvistDbBranchCreated, sha256_path_unless, verify_backup_sha256_unless};
+use kvist_db::{
+    KvistDbBranchCreated, PAGE_SIZE, TieredRetention, sha256_path_unless,
+    verify_backup_sha256_unless,
+};
 use northstack::{Ctx, RpcError, RpcResult, S3Config, ensure};
 use serde_json::json;
 use sqlx::SqlitePool;
@@ -243,31 +246,72 @@ pub async fn status(
 
     let pitr_enabled = policy.pitr_retention_hours > 0;
     let now = Utc::now();
+    let configured_window_secs = policy.pitr_retention_hours.max(0).unsigned_abs() * 3600;
     let policy_floor = now - ChronoDuration::hours(policy.pitr_retention_hours);
+    let effective_floor = now
+        - ChronoDuration::seconds(
+            super::jobs::effective_history_retention(policy.pitr_retention_hours).as_secs() as i64,
+        );
 
-    // Point-in-time recovery follows the root branch.
-    let pitr_earliest_at = match root.filter(|_| pitr_enabled) {
-        Some(root) => {
-            let kvistdb = Arc::clone(&ctx.state.kvistdb);
-            let project_id = input.project_id.to_string();
-            let floor_ms = policy_floor.timestamp_millis().max(0) as u64;
-            let earliest_ms = tokio::task::spawn_blocking(move || {
-                let history = kvistdb.history(&project_id)?;
-                history.earliest_ms(&root.slug, floor_ms)
-            })
-            .await
-            .map_err(RpcError::internal)?;
-            earliest_ms
-                .ok()
+    // Point-in-time recovery follows the root branch; read live store stats in the same blocking call.
+    let (pitr_earliest_at, store_stats, store_earliest_ms) = {
+        let kvistdb = Arc::clone(&ctx.state.kvistdb);
+        let project_id = input.project_id.to_string();
+        let root_slug = root.as_ref().map(|r| r.slug.clone());
+        let policy_floor_ms = policy_floor.timestamp_millis().max(0) as u64;
+        let effective_floor_ms = effective_floor.timestamp_millis().max(0) as u64;
+        tokio::task::spawn_blocking(move || {
+            let stats = kvistdb.store_stats(&project_id).ok();
+            let earliest_ms = match root_slug {
+                Some(slug) => {
+                    let floor_ms = if pitr_enabled {
+                        policy_floor_ms
+                    } else {
+                        effective_floor_ms
+                    };
+                    kvistdb
+                        .history(&project_id)
+                        .and_then(|history| history.earliest_ms(&slug, floor_ms))
+                        .ok()
+                        .flatten()
+                }
+                None => None,
+            };
+            let pitr_earliest = pitr_enabled
+                .then_some(earliest_ms)
                 .flatten()
-                .and_then(|ms| DateTime::<Utc>::from_timestamp_millis(ms as i64))
-        }
-        None => None,
+                .and_then(|ms| DateTime::<Utc>::from_timestamp_millis(ms as i64));
+            (pitr_earliest, stats, earliest_ms)
+        })
+        .await
+        .map_err(RpcError::internal)?
     };
     let pitr_latest_at = if pitr_enabled && pitr_earliest_at.is_some() {
         Some(now)
     } else {
         None
+    };
+
+    let (tiers, preserve_ddl) = pitr_tiers_for_window(Duration::from_secs(configured_window_secs));
+    let history_floor_ms = store_earliest_ms.or_else(|| {
+        store_stats
+            .as_ref()
+            .and_then(|s| (s.history_floor_ms > 0).then_some(s.history_floor_ms))
+    });
+    let history_retention = PitrRetentionStatus {
+        history_retention_secs: configured_window_secs,
+        tiers,
+        preserve_ddl,
+        preserve_snapshots: true,
+        history_floor_ms,
+        retained_commits: store_stats.as_ref().map_or(0, |s| s.commits as u64),
+        data_file_bytes: store_stats
+            .as_ref()
+            .map_or(0, |s| s.next_page_id.saturating_mul(PAGE_SIZE as u64)),
+        wal_file_bytes: store_stats.as_ref().map_or(0, |s| s.wal_bytes),
+        free_bytes: store_stats.as_ref().map_or(0, |s| {
+            (s.free_pages as u64).saturating_mul(PAGE_SIZE as u64)
+        }),
     };
 
     let disk = ctx.state.kvistdb.host_disk_usage().ok();
@@ -287,7 +331,27 @@ pub async fn status(
         s3_credentials_configured: ctx.state.config.s3_credentials_configured(),
         disk_available_bytes: disk.as_ref().map(|d| d.available_bytes),
         disk_used_percent: disk.as_ref().map(|d| d.used_percent),
+        history_retention,
     })
+}
+
+/// Convert `TieredRetention::for_window(window)` into API resolution tiers.
+fn pitr_tiers_for_window(window: Duration) -> (Vec<PitrRetentionTier>, bool) {
+    let policy = TieredRetention::for_window(window);
+    let mut tiers = Vec::with_capacity(policy.tiers.len() + 1);
+    if !policy.full_window.is_zero() {
+        tiers.push(PitrRetentionTier {
+            max_age_secs: policy.full_window.as_secs(),
+            interval_secs: 0,
+        });
+    }
+    for tier in policy.tiers {
+        tiers.push(PitrRetentionTier {
+            max_age_secs: tier.max_age.as_secs(),
+            interval_secs: tier.interval.as_secs(),
+        });
+    }
+    (tiers, policy.preserve_ddl)
 }
 
 pub async fn list(ctx: Ctx<AppState>, input: ProjectBackupInput) -> RpcResult<ListBackupsOutput> {

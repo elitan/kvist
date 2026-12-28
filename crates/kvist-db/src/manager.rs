@@ -885,6 +885,12 @@ impl KvistDbManager {
         }
     }
 
+    /// Read-only storage and history statistics for a project's store.
+    pub fn store_stats(&self, project_id: &str) -> Result<kvist_store::StoreStats> {
+        let store = self.get_or_open_store(project_id)?;
+        Ok(store.stats())
+    }
+
     /// Time a CoW branch, an O(delta) diff, a snapshot and a rollback on a project's live store.
     pub async fn run_live_benchmark(&self, project_id: &str) -> Result<Vec<KvistDbBenchStep>> {
         let store = self.get_or_open_store(project_id)?;

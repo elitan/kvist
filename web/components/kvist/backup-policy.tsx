@@ -4,11 +4,13 @@ import { ChevronRightIcon } from "lucide-react";
 import { api, type BackupPolicy, type UpdateBackupPolicyInput } from "northstack";
 import { Collapsible } from "radix-ui";
 import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { formatDuration, plural } from "@/lib/format";
+import { formatTierPill, formatTierWindow, previewTiersForHours } from "@/lib/pitr";
 import { cn } from "@/lib/utils";
 import { ConfirmDialog, FormError } from "./confirm-dialog";
 import { PanelBoundary, SkeletonRows } from "./panel-boundary";
@@ -155,39 +157,53 @@ function PolicyForm({ projectId, rootSlug }: { projectId: string; rootSlug: stri
           label="Point-in-time window"
           hint={`How far back ${rootSlug} can go. You get the nearest saved point from the time you pick or before.`}
         >
-          <div className="flex flex-wrap items-center gap-3">
-            <Segmented
-              aria-labelledby="policy-pitr"
-              aria-describedby="policy-pitr-hint"
-              value={isCustom ? "custom" : hours}
-              options={[...PITR_PRESETS, { value: "custom", label: "Custom" }]}
-              onChange={(next) => {
-                setPickedCustom(next === "custom");
-                setPitrText(next === "custom" ? hours : next);
-              }}
-            />
-            {isCustom ? (
-              <div className="flex items-center gap-2">
-                <Input
-                  type="number"
-                  inputMode="numeric"
-                  min={0}
-                  max={MAX_PITR_HOURS}
-                  step={1}
-                  value={hours}
-                  onChange={(event) => {
-                    setPickedCustom(true);
-                    setPitrText(event.target.value);
-                  }}
-                  aria-label="Point-in-time window in hours"
-                  aria-invalid={!isPitrValid}
-                  className="h-8 w-24 font-mono tabular-nums"
-                />
-                <span className="text-xs text-muted-foreground tabular-nums">
-                  {isPitrValid
-                    ? `hours${pitrHours >= 24 ? `, ${formatDuration(pitrHours * 3600)}` : ""}`
-                    : `hours, 0 to ${MAX_PITR_HOURS}`}
-                </span>
+          <div className="flex flex-col gap-2.5">
+            <div className="flex flex-wrap items-center gap-3">
+              <Segmented
+                aria-labelledby="policy-pitr"
+                aria-describedby="policy-pitr-hint"
+                value={isCustom ? "custom" : hours}
+                options={[...PITR_PRESETS, { value: "custom", label: "Custom" }]}
+                onChange={(next) => {
+                  setPickedCustom(next === "custom");
+                  setPitrText(next === "custom" ? hours : next);
+                }}
+              />
+              {isCustom ? (
+                <div className="flex items-center gap-2">
+                  <Input
+                    type="number"
+                    inputMode="numeric"
+                    min={0}
+                    max={MAX_PITR_HOURS}
+                    step={1}
+                    value={hours}
+                    onChange={(event) => {
+                      setPickedCustom(true);
+                      setPitrText(event.target.value);
+                    }}
+                    aria-label="Point-in-time window in hours"
+                    aria-invalid={!isPitrValid}
+                    className="h-8 w-24 font-mono tabular-nums"
+                  />
+                  <span className="text-xs text-muted-foreground tabular-nums">
+                    {isPitrValid
+                      ? `hours${pitrHours >= 24 ? `, ${formatDuration(pitrHours * 3600)}` : ""}`
+                      : `hours, 0 to ${MAX_PITR_HOURS}`}
+                  </span>
+                </div>
+              ) : null}
+            </div>
+            {isNative && isPitrValid && pitrHours > 0 ? (
+              <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums">
+                {previewTiersForHours(pitrHours).map((tier) => (
+                  <Badge key={tier.maxAgeSecs} variant="outline" className="font-normal">
+                    {formatTierPill(tier)}
+                  </Badge>
+                ))}
+                <Badge variant="secondary" className="font-normal">
+                  DDL &amp; snapshots kept
+                </Badge>
               </div>
             ) : null}
           </div>
@@ -297,13 +313,13 @@ function PolicyForm({ projectId, rootSlug }: { projectId: string; rootSlug: stri
         title={
           isOff
             ? "Turn off point-in-time recovery?"
-            : `Shorten the window to ${formatDuration(pitrHours * 3600)}?`
+            : `Shorten the window to ${formatTierWindow(pitrHours * 3600)}?`
         }
         description={
           <p>
             {isOff
-              ? "Kvist deletes the recorded history within about 15 minutes."
-              : `Kvist deletes history older than ${formatDuration(pitrHours * 3600)} within about 15 minutes.`}{" "}
+              ? "Kvist deletes the recorded history within about 5 minutes."
+              : `Kvist deletes history older than ${formatTierWindow(pitrHours * 3600)} within about 5 minutes.`}{" "}
             Turning the window back up won't bring it back. Backups in the vault aren't affected.
           </p>
         }

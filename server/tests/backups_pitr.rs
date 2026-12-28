@@ -15,8 +15,9 @@ use northstack::testing::Client;
 use serde_json::json;
 
 use server::db::BackupPolicy;
+use server::features::backups::RunHistoryMaintenance;
 use server::features::backups::types::{
-    BackupStatusOutput, CreateBackupOutput, ListBackupsOutput, RecoveryOutput,
+    BackupStatusOutput, CreateBackupOutput, ListBackupsOutput, PitrRetentionTier, RecoveryOutput,
 };
 use server::features::explorer::types::RunSqlOutput;
 use server::features::projects::types::CreateProjectOutput;
@@ -263,12 +264,230 @@ async fn continuous_pitr_and_long_term_backup_recovery_e2e() {
         .unwrap();
     assert!(status.pitr_enabled);
     assert!(status.pitr_earliest_at.is_some());
+    assert_eq!(status.history_retention.history_retention_secs, 168 * 3600);
+    assert_eq!(
+        status.history_retention.tiers,
+        vec![
+            PitrRetentionTier {
+                max_age_secs: 300,
+                interval_secs: 0,
+            },
+            PitrRetentionTier {
+                max_age_secs: 24 * 3600,
+                interval_secs: 60,
+            },
+            PitrRetentionTier {
+                max_age_secs: 168 * 3600,
+                interval_secs: 3600,
+            },
+        ]
+    );
+    assert!(status.history_retention.preserve_ddl);
+    assert!(status.history_retention.preserve_snapshots);
+    assert!(status.history_retention.retained_commits >= 4);
+    assert!(status.history_retention.data_file_bytes > 0);
+    assert_eq!(
+        status.history_retention.history_floor_ms,
+        status.pitr_earliest_at.map(|t| t.timestamp_millis() as u64)
+    );
 
     let list: ListBackupsOutput = client
         .call("backups.list", &json!({ "projectId": proj.project.id }))
         .await
         .unwrap();
     assert_eq!(list.backups.len(), 1);
+
+    kvistdb.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn pitr_status_reflects_configured_tiers_and_history_maintenance_cron() {
+    let db = northstack::testing::db(&MIGRATOR).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let kvistdb = Arc::new(KvistDbManager::new(tmp.path()).unwrap());
+    let routes = Arc::new(BranchRouteTable::new());
+    let realtime = Realtime::new().allow_anonymous();
+    let state = AppState::new(
+        db.pool(),
+        Arc::clone(&kvistdb),
+        routes,
+        realtime.clone(),
+        KvistRuntimeConfig::default(),
+    );
+    let app = server::build_with_realtime(realtime);
+    let client = Client::new(app.router(state.clone(), db.pool(), Duration::from_secs(30)));
+
+    let proj: CreateProjectOutput = client
+        .call("projects.create", &json!({ "name": "Tiered PITR" }))
+        .await
+        .unwrap();
+
+    // 1. Fresh project with 24h retention: 2 tiers (no 1h tier), honest earliest floor near now.
+    let _: BackupPolicy = client
+        .call(
+            "backups.updatePolicy",
+            &json!({
+                "projectId": proj.project.id,
+                "pitrRetentionHours": 24,
+                "backupRetentionDays": 30,
+                "scheduleIntervalHours": 24
+            }),
+        )
+        .await
+        .unwrap();
+
+    let status_24h: BackupStatusOutput = client
+        .call("backups.status", &json!({ "projectId": proj.project.id }))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_24h.history_retention.history_retention_secs,
+        24 * 3600
+    );
+    assert_eq!(
+        status_24h.history_retention.tiers,
+        vec![
+            PitrRetentionTier {
+                max_age_secs: 300,
+                interval_secs: 0,
+            },
+            PitrRetentionTier {
+                max_age_secs: 24 * 3600,
+                interval_secs: 60,
+            },
+        ]
+    );
+    let floor_ms = status_24h
+        .history_retention
+        .history_floor_ms
+        .expect("fresh project must expose earliest reachable commit timestamp");
+    let now_ms = Utc::now().timestamp_millis() as u64;
+    assert!(
+        now_ms.saturating_sub(floor_ms) < 60_000,
+        "fresh project floor should be near creation time, not 24h ago (delta={}ms)",
+        now_ms.saturating_sub(floor_ms)
+    );
+    let commits_before = status_24h.history_retention.retained_commits;
+    assert!(commits_before >= 1);
+
+    // Writing a commit increases retained_commits immediately.
+    let _: RunSqlOutput = client
+        .call(
+            "explorer.runSql",
+            &json!({
+                "branchId": proj.root_branch.id,
+                "sql": "CREATE TABLE items (id INT PRIMARY KEY); INSERT INTO items VALUES (1);",
+                "confirmProtectedWrite": true
+            }),
+        )
+        .await
+        .unwrap();
+
+    // 2. Switching to 30d updates the tier breakdown to 5m / 24h / 30d.
+    let _: BackupPolicy = client
+        .call(
+            "backups.updatePolicy",
+            &json!({
+                "projectId": proj.project.id,
+                "pitrRetentionHours": 720,
+                "backupRetentionDays": 30,
+                "scheduleIntervalHours": 24
+            }),
+        )
+        .await
+        .unwrap();
+
+    let status_30d: BackupStatusOutput = client
+        .call("backups.status", &json!({ "projectId": proj.project.id }))
+        .await
+        .unwrap();
+    assert_eq!(
+        status_30d.history_retention.tiers,
+        vec![
+            PitrRetentionTier {
+                max_age_secs: 300,
+                interval_secs: 0,
+            },
+            PitrRetentionTier {
+                max_age_secs: 24 * 3600,
+                interval_secs: 60,
+            },
+            PitrRetentionTier {
+                max_age_secs: 720 * 3600,
+                interval_secs: 3600,
+            },
+        ]
+    );
+    assert!(status_30d.history_retention.retained_commits > commits_before);
+    assert!(status_30d.history_retention.data_file_bytes > 0);
+
+    // 3. Firing the dedicated `backups.maintain_history` cron applies the tiered policy to the
+    //    live store WITHOUT taking a scheduled backup (even though daily backups are due).
+    app.cron_ref()
+        .fire(&db.pool(), "backups.maintain_history", Utc::now())
+        .await
+        .unwrap();
+    app.jobs_ref()
+        .run_pending(&db.pool(), state.clone())
+        .await
+        .unwrap();
+
+    let store_stats = kvistdb.store_stats(&proj.project.id.to_string()).unwrap();
+    assert_eq!(
+        store_stats.history_policy,
+        kvist_db::HistoryPolicy::Tiered(kvist_db::TieredRetention::for_window(
+            Duration::from_secs(720 * 3600)
+        ))
+    );
+    let backups: ListBackupsOutput = client
+        .call("backups.list", &json!({ "projectId": proj.project.id }))
+        .await
+        .unwrap();
+    assert!(
+        backups.backups.is_empty(),
+        "history maintenance cron must not trigger scheduled backups"
+    );
+
+    // 4. Disabling PITR (0h) clears tiers and pitr_earliest_at while still reporting live stats.
+    let _: BackupPolicy = client
+        .call(
+            "backups.updatePolicy",
+            &json!({
+                "projectId": proj.project.id,
+                "pitrRetentionHours": 0,
+                "backupRetentionDays": 30,
+                "scheduleIntervalHours": 0
+            }),
+        )
+        .await
+        .unwrap();
+
+    let status_off: BackupStatusOutput = client
+        .call("backups.status", &json!({ "projectId": proj.project.id }))
+        .await
+        .unwrap();
+    assert!(!status_off.pitr_enabled);
+    assert!(status_off.pitr_earliest_at.is_none());
+    assert_eq!(status_off.history_retention.history_retention_secs, 0);
+    assert!(status_off.history_retention.tiers.is_empty());
+    assert!(status_off.history_retention.retained_commits > commits_before);
+    assert!(status_off.history_retention.history_floor_ms.is_some());
+
+    // 5. Graceful shutdown: once `stop_long_work` is set, `RunHistoryMaintenance` exits cleanly
+    //    without changing the store's active policy.
+    kvistdb.stop_long_work();
+    northstack::enqueue(&db.pool(), &RunHistoryMaintenance)
+        .await
+        .unwrap();
+    app.jobs_ref().run_pending(&db.pool(), state).await.unwrap();
+    let stats_after_closing = kvistdb.store_stats(&proj.project.id.to_string()).unwrap();
+    assert_eq!(
+        stats_after_closing.history_policy,
+        kvist_db::HistoryPolicy::Tiered(kvist_db::TieredRetention::for_window(
+            Duration::from_secs(720 * 3600)
+        )),
+        "history maintenance must bail out immediately when server is shutting down"
+    );
 
     kvistdb.shutdown_all().await;
 }
