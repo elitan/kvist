@@ -10,7 +10,7 @@ mod run;
 pub mod s3;
 pub mod types;
 
-pub use jobs::RunBackupMaintenance;
+pub use jobs::{RunBackupMaintenance, RunHistoryMaintenance};
 pub use leftovers::{DeleteS3Object, delete_s3_objects_now, queue_s3_deletes};
 pub use procedures::{check_pitr_window, ensure_backup_policy};
 pub use run::{BackupRuns, reconcile_interrupted_backups};
@@ -38,12 +38,19 @@ pub fn rpc() -> Rpc<AppState> {
 pub fn jobs() -> Jobs<AppState> {
     Jobs::new()
         .register(jobs::run_backup_maintenance)
+        .register(jobs::run_history_maintenance)
         .register(leftovers::delete_s3_object)
 }
 
 pub fn cron() -> Cron {
     // Run every 15 minutes: scheduled backups, fast PITR anchor snapshots, and retention pruning.
-    Cron::new().add("backups.maintenance", "0 */15 * * * *", |_| {
-        jobs::RunBackupMaintenance
-    })
+    // Check history thinning every minute so `KvistDbManager::maintain_history` enforces its
+    // 5-minute vacuum interval and 10,000-commit early trigger promptly without delaying backups.
+    Cron::new()
+        .add("backups.maintenance", "0 */15 * * * *", |_| {
+            jobs::RunBackupMaintenance
+        })
+        .add("backups.maintain_history", "0 * * * * *", |_| {
+            jobs::RunHistoryMaintenance
+        })
 }

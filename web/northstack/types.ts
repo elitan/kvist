@@ -97,6 +97,8 @@ export type { OrgRole } from "./types/OrgRole";
 export type { OrphanGcReport } from "./types/OrphanGcReport";
 export type { PhaseTimings } from "./types/PhaseTimings";
 export type { PinBackupInput } from "./types/PinBackupInput";
+export type { PitrRetentionStatus } from "./types/PitrRetentionStatus";
+export type { PitrRetentionTier } from "./types/PitrRetentionTier";
 export type { Project } from "./types/Project";
 export type { ProjectBackupInput } from "./types/ProjectBackupInput";
 export type { ProjectIdInput } from "./types/ProjectIdInput";

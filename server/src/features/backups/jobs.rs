@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use kvist_core::KvistError;
 use northstack::{ErrorCode, RpcError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -23,6 +24,19 @@ pub struct RunBackupMaintenance;
 
 impl northstack::Job for RunBackupMaintenance {
     const KIND: &'static str = "backups.maintenance";
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RunHistoryMaintenance;
+
+impl northstack::Job for RunHistoryMaintenance {
+    const KIND: &'static str = "backups.maintain_history";
+}
+
+/// Effective store retention duration for a project's backup policy.
+/// With PITR off (`0h`), the last hour stays available for `AS OF` queries and undoing mistakes.
+pub(crate) fn effective_history_retention(pitr_retention_hours: i64) -> Duration {
+    Duration::from_secs(pitr_retention_hours.max(1).unsigned_abs() * 3600)
 }
 
 /// How long the maintenance job waits for scheduled backups before it goes on with the rest.
@@ -76,31 +90,7 @@ pub async fn run_backup_maintenance(
     }
 
     // 6. Forget history outside the PITR window so its disk space can be reused
-    for (project_id, slug, pitr_hours) in histories {
-        // The vacuum would wait until the copy is done. A later run gets it.
-        if state.backups.is_copying(project_id) {
-            continue;
-        }
-        let project_id = project_id.to_string();
-        let kvistdb = std::sync::Arc::clone(&state.kvistdb);
-        // With PITR off, the last hour stays available for `AS OF` queries and undoing mistakes.
-        let keep = Duration::from_secs(pitr_hours.max(1).unsigned_abs() * 3600);
-        let res = tokio::task::spawn_blocking(move || kvistdb.maintain_history(&project_id, keep))
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|res| res.map_err(Into::into));
-        match res {
-            Ok(Some(r)) => tracing::info!(
-                project = %slug,
-                commits = r.commits_removed,
-                pages = r.pages_freed,
-                truncated = r.pages_truncated,
-                "vacuumed project history"
-            ),
-            Ok(None) => {}
-            Err(err) => tracing::warn!(project = %slug, error = %err, "history vacuum failed"),
-        }
-    }
+    maintain_project_histories(&state, histories).await;
 
     let data_dir = state.kvistdb.data_dir().to_path_buf();
     tokio::task::spawn_blocking(move || remove_old_temporary_files(&data_dir)).await?;
@@ -119,6 +109,86 @@ pub async fn run_backup_maintenance(
 
     state.realtime.invalidate_many(["backups", "snapshots"]);
     Ok(())
+}
+
+/// Runs every minute so `KvistDbManager::maintain_history` enforces its 5-minute vacuum interval
+/// and 10,000-commit early trigger promptly without waiting for the 15-minute backup schedule.
+pub async fn run_history_maintenance(
+    state: AppState,
+    _job: RunHistoryMaintenance,
+) -> anyhow::Result<()> {
+    if state.kvistdb.is_closing() {
+        return Ok(());
+    }
+    state.kvistdb.forget_unused_histories();
+    let projects = sqlx::query_as!(Project, r#"SELECT * FROM projects ORDER BY created_at ASC"#)
+        .fetch_all(&state.db)
+        .await?;
+
+    let mut histories = Vec::with_capacity(projects.len());
+    for project in projects {
+        if state.kvistdb.is_closing() {
+            return Ok(());
+        }
+        match ensure_backup_policy(&state.db, project.id).await {
+            Ok(policy) => histories.push((project.id, project.slug, policy.pitr_retention_hours)),
+            Err(err) if err.code == ErrorCode::NotFound => continue,
+            Err(err) => tracing::warn!(
+                project = %project.slug,
+                error = %err,
+                "failed loading backup policy for history maintenance"
+            ),
+        }
+    }
+
+    if maintain_project_histories(&state, histories).await > 0 {
+        state.realtime.invalidate("backups");
+    }
+    Ok(())
+}
+
+/// Apply tiered history thinning to every project that is due. Returns how many projects
+/// reclaimed commits or pages.
+async fn maintain_project_histories(
+    state: &AppState,
+    histories: Vec<(Uuid, String, i64)>,
+) -> usize {
+    let Some(_turn) = state.backups.history_turn() else {
+        return 0;
+    };
+    let mut vacuumed = 0;
+    for (project_id, slug, pitr_hours) in histories {
+        if state.kvistdb.is_closing() {
+            break;
+        }
+        // The vacuum would wait until the copy is done. A later run gets it.
+        if state.backups.is_copying(project_id) {
+            continue;
+        }
+        let project_id = project_id.to_string();
+        let kvistdb = std::sync::Arc::clone(&state.kvistdb);
+        let keep = effective_history_retention(pitr_hours);
+        let res =
+            tokio::task::spawn_blocking(move || kvistdb.maintain_history(&project_id, keep)).await;
+        match res {
+            Ok(Ok(Some(r)))
+                if r.commits_removed > 0 || r.pages_freed > 0 || r.pages_truncated > 0 =>
+            {
+                vacuumed += 1;
+                tracing::info!(
+                    project = %slug,
+                    commits = r.commits_removed,
+                    pages = r.pages_freed,
+                    truncated = r.pages_truncated,
+                    "vacuumed project history"
+                );
+            }
+            Ok(Ok(_)) | Ok(Err(KvistError::NotFound(_))) => {}
+            Ok(Err(err)) => tracing::warn!(project = %slug, error = %err, "history vacuum failed"),
+            Err(err) => tracing::warn!(project = %slug, error = %err, "history vacuum failed"),
+        }
+    }
+    vacuumed
 }
 
 async fn report_failure(state: &AppState, project: &Project, error: &str) {

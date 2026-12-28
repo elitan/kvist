@@ -47,6 +47,7 @@ pub struct BackupRuns {
     /// Projects whose store is being copied. The upload after that does not use the store.
     copying: ProjectLocks,
     scheduled: Arc<Mutex<()>>,
+    history_maintenance: Arc<Mutex<()>>,
     scheduled_uploads: Semaphore,
     /// One download per backup at a time.
     pub(super) downloading: ProjectLocks,
@@ -61,6 +62,7 @@ impl Default for BackupRuns {
             projects: DashMap::default(),
             copying: ProjectLocks::default(),
             scheduled: Arc::default(),
+            history_maintenance: Arc::default(),
             scheduled_uploads: Semaphore::new(SCHEDULED_UPLOADS),
             downloading: ProjectLocks::default(),
             checks: LongWork::default(),
@@ -89,6 +91,11 @@ impl BackupRuns {
     /// Held by the task that works through the scheduled backups, so that there is only one.
     pub(super) fn scheduled_turn(&self) -> Option<OwnedMutexGuard<()>> {
         Arc::clone(&self.scheduled).try_lock_owned().ok()
+    }
+
+    /// Held by the task that thins project commit histories, so slow vacuums never pile up.
+    pub(super) fn history_turn(&self) -> Option<OwnedMutexGuard<()>> {
+        Arc::clone(&self.history_maintenance).try_lock_owned().ok()
     }
 
     async fn claim(&self, project_id: Uuid, wait: Duration) -> RpcResult<OwnedMutexGuard<()>> {

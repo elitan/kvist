@@ -224,6 +224,12 @@ function SourceSummary({ source }: { source: RecoverySource }) {
           <dd className="font-mono">#{source.commitId}</dd>
         </>
       ) : null}
+      {source.kind === "pitr" && source.resolution ? (
+        <>
+          <dt className="text-muted-foreground">Resolution</dt>
+          <dd>{source.resolution}</dd>
+        </>
+      ) : null}
       <dt className="text-muted-foreground">
         {source.kind === "pitr" ? "Recover to" : "Data from"}
       </dt>

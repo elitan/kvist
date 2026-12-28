@@ -15,7 +15,7 @@ import { currentTimeZone } from "./use-time-zone";
 
 /** What to recover: a moment in the PITR window, or one stored backup. */
 export type RecoverySource =
-  | { kind: "pitr"; projectId: string; targetTime: string; commitId?: number }
+  | { kind: "pitr"; projectId: string; targetTime: string; commitId?: number; resolution?: string }
   | { kind: "backup"; backup: Backup };
 
 /** The moment the recovered data comes from. */

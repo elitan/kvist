@@ -1,7 +1,8 @@
 import { useState, type ReactNode } from "react";
 import { GitBranchPlusIcon, HistoryIcon } from "lucide-react";
-import { api, type BackupStatusOutput } from "northstack";
+import { api, type BackupStatusOutput, type PitrRetentionStatus } from "northstack";
 import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -13,6 +14,13 @@ import {
   formatSpan,
   plural,
 } from "@/lib/format";
+import {
+  formatPreservedNote,
+  formatStoreStorage,
+  formatTierPill,
+  formatTierWindow,
+  tierForAge,
+} from "@/lib/pitr";
 import { fromWallInput, offsetLabel, toUtcIso, toWallInput } from "@/lib/timezone";
 import { FormError } from "./confirm-dialog";
 import { toastBackedUp } from "./create-backup-dialog";
@@ -105,7 +113,13 @@ function Recovery({
   const iso = new Date(value * 1000).toISOString();
   const nearest = anchors.filter((anchor) => anchor.time <= value).at(-1);
   const twin = twinOf(value, zone);
-  const source: RecoverySource = { kind: "pitr", projectId, targetTime: iso };
+  const activeTier = tierForAge(status.historyRetention.tiers, Math.max(0, end - value));
+  const source: RecoverySource = {
+    kind: "pitr",
+    projectId,
+    targetTime: iso,
+    resolution: isNative && activeTier ? formatTierPill(activeTier) : undefined,
+  };
 
   return (
     <>
@@ -216,7 +230,16 @@ function Recovery({
           </div>
         </div>
       </div>
-      <PitrStats status={status} rootSlug={rootSlug} covered={end - start} isNative={isNative} />
+      {isNative && status.historyRetention.tiers.length > 0 ? (
+        <RetentionTiers retention={status.historyRetention} />
+      ) : null}
+      <PitrStats
+        status={status}
+        rootSlug={rootSlug}
+        covered={end - start}
+        isNative={isNative}
+        zone={zone}
+      />
     </>
   );
 }
@@ -306,30 +329,71 @@ function ExactTimeInput({
   );
 }
 
+function RetentionTiers({ retention }: { retention: PitrRetentionStatus }) {
+  const preserved = formatPreservedNote(retention.preserveDdl, retention.preserveSnapshots);
+  return (
+    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 border-t bg-muted/20 px-4 py-2.5 text-xs">
+      <span className="text-muted-foreground">Recovery resolution</span>
+      <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+        {retention.tiers.map((tier) => (
+          <Badge key={tier.maxAgeSecs} variant="outline" className="font-normal">
+            {formatTierPill(tier)}
+          </Badge>
+        ))}
+        {preserved ? (
+          <Badge variant="secondary" className="font-normal">
+            {preserved}
+          </Badge>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 function PitrStats({
   status,
   rootSlug,
   covered,
   isNative,
+  zone,
 }: {
   status: BackupStatusOutput;
   rootSlug: string;
   covered: number;
   isNative: boolean;
+  zone: string;
 }) {
   const retention = status.policy.pitrRetentionHours * 3600;
   const isFull = covered >= retention - 120;
+  const { historyRetention } = status;
+  const earliestIso =
+    historyRetention.historyFloorMs !== null
+      ? new Date(historyRetention.historyFloorMs).toISOString()
+      : status.pitrEarliestAt;
+  const retentionLabel = formatTierWindow(retention);
+  const windowDetail = earliestIso
+    ? isFull
+      ? `Since ${formatDateTime(earliestIso, zone)} · moves forward with time`
+      : `Since ${formatDateTime(earliestIso, zone)} · grows to ${retentionLabel}`
+    : isFull
+      ? "Moves forward with time"
+      : `Grows to ${retentionLabel}`;
+
   return (
     <dl className="grid grid-cols-2 gap-px border-t bg-border lg:grid-cols-4">
-      <Stat
-        label="Recoverable window"
-        detail={isFull ? "Moves forward with time" : `Grows to ${formatDuration(retention)}`}
-      >
-        <span className="tabular-nums">{formatDuration(isFull ? retention : covered)}</span>
+      <Stat label="Recoverable window" detail={<span className="tabular-nums">{windowDetail}</span>}>
+        <span className="tabular-nums">{isFull ? retentionLabel : formatDuration(covered)}</span>
       </Stat>
       {isNative ? (
-        <Stat label="Precision" detail="Its exact time shows before you recover">
-          Nearest saved point
+        <Stat
+          label="Retained history"
+          detail={
+            <span className="tabular-nums">
+              {formatStoreStorage(historyRetention.dataFileBytes, historyRetention.walFileBytes)}
+            </span>
+          }
+        >
+          <span className="tabular-nums">{plural(historyRetention.retainedCommits, "commit")}</span>
         </Stat>
       ) : (
         <Stat label="WAL archive" detail={formatBytes(status.walTotalBytes)}>
