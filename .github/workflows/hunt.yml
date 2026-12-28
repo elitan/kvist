@@ -11,8 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: don2, sha: 8bb01c021ebc847643b15c50e568ea454c707208, with: "" }
-          - { name: main-734, sha: 73425154ba7217a1285a94737a5b642af28077ea, with: "" }
+          - { name: late-offload, sha: f9a3f41ef2bf8d4fa0cd1af363ac60a5df5d5f7c, with: "" }
+          - { name: main-9a6b, sha: 9a6b27eafe7abd0206099dd226f260fd2004eecc, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
