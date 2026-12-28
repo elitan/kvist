@@ -22,7 +22,7 @@ use crate::btree::{
     read_meta_blob,
 };
 use crate::busy_cores::{BusyCore, in_parts, most_threads};
-use crate::cache::{CacheBudget, FxHashMap, PageCache};
+use crate::cache::{CacheBudget, FxHashMap, FxHashSet, PageCache};
 use crate::checkpoint::{ChainStart, Checkpointer, MetaWriter};
 use crate::dag::{
     BranchInfo, CatalogVersion, CommitId, CommitNode, CompactCommit, DagState, HistoryPolicy,
@@ -42,7 +42,9 @@ use crate::read_ahead::PagesAhead;
 use crate::superblock::{FIRST_DATA_PAGE, StoreRole, Superblock, SuperblockRole};
 use crate::table_locks::{TableLockGuard, TableLockMode};
 use crate::wal::{KvOp, Wal, WalOp, WalReader, decode_wal_frame};
-use crate::writeback::Writeback;
+use crate::writeback::{
+    DEFAULT_PROTECTED_ACTIVE_WINDOW, DEFAULT_STANDARD_DIRTY_LIMIT_PCT, WriteTier, Writeback,
+};
 
 /// When a checkpoint does part of its work before it locks out writers. This is not a setting:
 /// tests make it lower, so that small databases get there too.
@@ -101,6 +103,14 @@ pub struct StoreConfig {
     ///
     /// Enforced atomically before WAL append on branches without an explicit per-branch override.
     pub max_branch_bytes: Option<u64>,
+    /// Percentage (`1..=100`, default `50`) of the store's dirty-page ceiling at which
+    /// [`WriteTier::Standard`] branches trigger eager background writeback and pause when
+    /// [`WriteTier::Protected`] write activity is recent.
+    pub standard_dirty_limit_pct: u8,
+    /// How long after a [`WriteTier::Protected`] data commit [`WriteTier::Standard`] branches
+    /// enforce [`Self::standard_dirty_limit_pct`] before falling back to the full dirty-page
+    /// ceiling (default: 2s).
+    pub protected_write_active_window: Duration,
     #[doc(hidden)]
     pub online_checkpoint: OnlineCheckpoint,
     /// Run an automatic checkpoint after this many [`WriteState::replay_steps`], or later if the
@@ -133,6 +143,8 @@ impl Default for StoreConfig {
             history_retention: None,
             history_policy: None,
             max_branch_bytes: None,
+            standard_dirty_limit_pct: DEFAULT_STANDARD_DIRTY_LIMIT_PCT,
+            protected_write_active_window: DEFAULT_PROTECTED_ACTIVE_WINDOW,
             online_checkpoint: OnlineCheckpoint::default(),
             max_replay_steps: 100_000, // About a second
         }
@@ -436,6 +448,18 @@ struct WrittenHistory {
     commits: usize,
     /// Commits from this id on are not included.
     end: u64,
+}
+
+/// Return the branch whose B+Tree pages are dirtied by `op`, or `None` for metadata-only DAG ops.
+#[inline]
+fn dirtying_branch(op: &WalOp) -> Option<&str> {
+    match op {
+        WalOp::CommitBatch { branch, .. } | WalOp::CommitMergeBatch { branch, .. } => {
+            Some(branch.as_str())
+        }
+        WalOp::MergeBranch { target, .. } => Some(target.as_str()),
+        _ => None,
+    }
 }
 
 /// Callback invoked in nanoseconds whenever a new `CommitId` lands on a branch.
@@ -825,6 +849,10 @@ struct StoreCore {
     reactive: Arc<ReactiveRegistry>,
     /// In-memory per-branch CoW delta storage quotas and fast-path byte estimates (leaf lock).
     quotas: Mutex<BranchQuotas>,
+    /// Immutable `BranchInfo::id` set for branches assigned [`WriteTier::Standard`] (leaf lock).
+    standard_branches: Mutex<FxHashSet<u64>>,
+    /// Lock-free count of [`WriteTier::Standard`] branches (fast-path skip when `0`).
+    standard_branch_count: AtomicUsize,
     #[cfg(test)]
     prune_after_plan_hook: PruneHook,
     #[cfg(test)]
@@ -1088,8 +1116,24 @@ impl StoreCore {
     fn poison_on_err<T>(&self, res: Result<T>) -> Result<T> {
         if let Err(e) = &res {
             let _ = self.poisoned.set(e.to_string());
+            self.writeback.mark_poisoned();
         }
         res
+    }
+
+    #[inline]
+    fn write_tier_for_branch(&self, branch: &str) -> WriteTier {
+        if self.standard_branch_count.load(Ordering::Acquire) == 0 {
+            return WriteTier::Protected;
+        }
+        let Some(branch_id) = self.dag.read().branches.get(branch).map(|b| b.id) else {
+            return WriteTier::Protected;
+        };
+        if self.standard_branches.lock().contains(&branch_id) {
+            WriteTier::Standard
+        } else {
+            WriteTier::Protected
+        }
     }
 
     fn unpin(&self, commit: CommitId) {
@@ -1436,6 +1480,13 @@ impl StoreCore {
                     return Err(StoreError::BranchNotFound(name.clone()));
                 };
                 self.quotas.lock().on_branch_deleted(removed.id);
+                if self.standard_branch_count.load(Ordering::Acquire) > 0 {
+                    let mut tiers = self.standard_branches.lock();
+                    if tiers.remove(&removed.id) {
+                        self.standard_branch_count
+                            .store(tiers.len(), Ordering::Release);
+                    }
+                }
                 self.sequences.lock().remove(name);
                 // Prune reactive subscriptions while `write_state` + `dag` write
                 // lock are held so a concurrently recreated branch with the same slug cannot lose
@@ -4034,11 +4085,13 @@ impl KvistStore {
             .and_then(|b| dag.commit(b.head).ok())
             .map(|c| c.root_page)
             .unwrap_or(0);
-        let writeback = Writeback::new(
+        let writeback = Writeback::with_tier_config(
             Arc::clone(&cache),
             Arc::clone(&data_io),
             cache_pages.min(MAX_DIRTY_PAGES),
             MAX_DIRTY_PAGES_IN_CHECKPOINT,
+            config.standard_dirty_limit_pct,
+            config.protected_write_active_window,
         );
         let history_policy = config.effective_history_policy();
         let default_branch_quota = config.max_branch_bytes;
@@ -4077,6 +4130,8 @@ impl KvistStore {
             branch_deletes: AtomicU64::new(0),
             reactive: Arc::new(ReactiveRegistry::new()),
             quotas: Mutex::new(BranchQuotas::new(default_branch_quota)),
+            standard_branches: Mutex::default(),
+            standard_branch_count: AtomicUsize::new(0),
             #[cfg(test)]
             prune_after_plan_hook: Mutex::new(None),
             #[cfg(test)]
@@ -4156,7 +4211,7 @@ impl KvistStore {
                     }
                     shared.apply_op_locked(&mut guard, &rec.op, Limits::default())?;
                     if !read_only {
-                        shared.writeback.throttle();
+                        shared.writeback.throttle(WriteTier::Protected);
                     }
                 }
             }
@@ -4236,8 +4291,11 @@ impl KvistStore {
     ) -> std::result::Result<WalSyncFuture, E> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let shared = &*self.shared;
+        // Fail closed immediately in memory before waiting on `write_state` (e.g. while `fence()`
+        // or `demote_to_standby()` is syncing superblocks to disk).
+        shared.check_writable()?;
         let sync = shared.config.sync_wal_on_commit;
-        let (commit, lsn, term, need, unsynced_tap) = {
+        let (commit, lsn, term, need, unsynced_tap, data_write_tier) = {
             let mut ws = shared.write_state.lock();
             shared.check_writable()?;
             validate(&mut op)?;
@@ -4250,6 +4308,8 @@ impl KvistStore {
                 stop,
             };
             let commit = shared.apply_op_locked(&mut ws, &op, limits)?;
+            let data_write_tier =
+                dirtying_branch(&op).map(|branch| shared.write_tier_for_branch(branch));
             let commit_id = commit.map_or(0, |c| c.0);
             let term = ws.wal.current_term();
             let (lsn, unsynced_tap) = if sync {
@@ -4287,6 +4347,7 @@ impl KvistStore {
                 term,
                 ws.checkpoint_need(&shared.config),
                 unsynced_tap,
+                data_write_tier,
             )
         };
         on_applied();
@@ -4297,7 +4358,12 @@ impl KvistStore {
             shared.flusher.flush();
         }
         shared.maybe_auto_checkpoint(need)?;
-        shared.writeback.throttle();
+        if data_write_tier == Some(WriteTier::Protected) {
+            shared.writeback.note_protected_write();
+        }
+        shared
+            .writeback
+            .throttle(data_write_tier.unwrap_or(WriteTier::Protected));
         Ok(WalSyncFuture {
             store: self.clone(),
             commit,
@@ -5513,6 +5579,7 @@ impl KvistStore {
             let msg =
                 "cannot promote store after fencing aborted unsynced writes; reopen to recover";
             let _ = self.shared.poisoned.set(msg.into());
+            self.shared.writeback.mark_poisoned();
             return Err(StoreError::Poisoned(msg.into()));
         }
         // Drain any already-appended local WAL records before advancing term (propagating real I/O
@@ -5546,6 +5613,7 @@ impl KvistStore {
         }
         ws.wal.set_term(new_term);
         self.shared.flusher.unfence();
+        self.shared.writeback.unfence();
         self.shared.set_role_in_memory(
             StoreRole::Primary { term: new_term },
             new_term,
@@ -5587,6 +5655,17 @@ impl KvistStore {
         } else {
             false
         };
+        // Fence writeback during the demotion transition so racing writers that just released
+        // `write_state` exit immediately instead of blocking behind superblock sync; cleared on
+        // drop unless poisoned.
+        self.shared.writeback.fence();
+        struct UnfenceWriteback<'a>(&'a Writeback);
+        impl Drop for UnfenceWriteback<'_> {
+            fn drop(&mut self) {
+                self.0.unfence();
+            }
+        }
+        let _unfence_wb = UnfenceWriteback(&self.shared.writeback);
 
         let _running = self.shared.checkpoint_lock.lock();
         let mut ws = self.shared.write_state.lock();
@@ -5613,6 +5692,7 @@ impl KvistStore {
             // resurrect aborted writes or write past a WAL hole; reopening recovers cleanly.
             let msg = "store demoted after aborting unsynced writes; reopen to recover cleanly";
             let _ = self.shared.poisoned.set(msg.into());
+            self.shared.writeback.mark_poisoned();
             return Ok(());
         }
         self.shared.flusher.unfence();
@@ -5648,6 +5728,7 @@ impl KvistStore {
             new_term,
         );
         let aborted_unsynced = self.shared.flusher.fence(prev_term, new_term);
+        self.shared.writeback.fence();
 
         let _running = self.shared.checkpoint_lock.lock();
         let mut ws = self.shared.write_state.lock();
@@ -5667,6 +5748,7 @@ impl KvistStore {
                 .shared
                 .poisoned
                 .set("store fenced while unsynced writes were in flight; reopen to recover".into());
+            self.shared.writeback.mark_poisoned();
         }
         Ok(())
     }
@@ -5907,7 +5989,7 @@ impl KvistStore {
         };
         drop(_running);
         self.shared.maybe_auto_checkpoint(need)?;
-        self.shared.writeback.throttle();
+        self.shared.writeback.throttle(WriteTier::Protected);
         Ok((flush_lsn, latest_commit_id))
     }
 
@@ -5929,6 +6011,65 @@ impl KvistStore {
     /// Change the active [`HistoryPolicy`] on an open store.
     pub fn set_history_policy(&self, policy: HistoryPolicy) {
         *self.shared.history_policy.write() = policy;
+    }
+
+    /// Set the writeback dirty-page priority tier for `branch`.
+    ///
+    /// Branches default to [`WriteTier::Protected`] when unset. Keyed by immutable
+    /// [`BranchInfo::id`] and cleaned up automatically when `branch` is deleted.
+    pub fn set_branch_write_tier(&self, branch: &str, tier: WriteTier) -> Result<()> {
+        self.set_branch_write_tier_if_id(branch, None, tier)
+    }
+
+    /// Atomically set the writeback priority tier for `branch` only if its immutable
+    /// [`BranchInfo::id`] matches `expected_branch_id` (when `Some`).
+    ///
+    /// Holds `dag.read()` across the tier map update so a concurrent `DeleteBranch` cannot race
+    /// and leave a deleted branch ID leaked in `standard_branches`.
+    pub fn set_branch_write_tier_if_id(
+        &self,
+        branch: &str,
+        expected_branch_id: Option<u64>,
+        tier: WriteTier,
+    ) -> Result<()> {
+        let promoted = {
+            let dag = self.shared.dag.read();
+            let branch_id = dag.branch(branch)?.id;
+            if let Some(exp) = expected_branch_id
+                && branch_id != exp
+            {
+                return Err(StoreError::BranchNotFound(branch.to_string()));
+            }
+            let mut tiers = self.shared.standard_branches.lock();
+            let changed = match tier {
+                WriteTier::Standard => {
+                    tiers.insert(branch_id);
+                    false
+                }
+                WriteTier::Protected => tiers.remove(&branch_id),
+            };
+            self.shared
+                .standard_branch_count
+                .store(tiers.len(), Ordering::Release);
+            changed
+        };
+        if promoted {
+            self.shared.writeback.abort_waiters();
+        }
+        Ok(())
+    }
+
+    /// Return the active [`WriteTier`] for `branch`.
+    pub fn branch_write_tier(&self, branch: &str) -> Result<WriteTier> {
+        let branch_id = self.shared.dag.read().branch(branch)?.id;
+        if self.shared.standard_branch_count.load(Ordering::Acquire) == 0 {
+            return Ok(WriteTier::Protected);
+        }
+        if self.shared.standard_branches.lock().contains(&branch_id) {
+            Ok(WriteTier::Standard)
+        } else {
+            Ok(WriteTier::Protected)
+        }
     }
 
     /// Set the default per-branch CoW delta byte quota for branches without an explicit override.
@@ -6192,6 +6333,7 @@ mod vacuum_skip_tests {
             history_retention: None,
             history_policy: Some(policy),
             max_branch_bytes: None,
+            ..StoreConfig::default()
         };
         KvistStore::open_with_io(data, wal, clock, cfg).unwrap()
     }
@@ -6719,6 +6861,7 @@ mod offlock_prune_tests {
             history_retention: None,
             history_policy: Some(policy),
             max_branch_bytes: None,
+            ..StoreConfig::default()
         };
         KvistStore::open_with_io(data, wal, clock, cfg).unwrap()
     }

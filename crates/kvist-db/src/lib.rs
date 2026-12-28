@@ -52,9 +52,10 @@ pub use kvist_sql::{
     TierMemoryBudget, Value,
 };
 pub use kvist_store::{
-    BranchInfo, CommitId, DiffEntry, HistoryPolicy, KvistStore, PAGE_SIZE, RetentionTier,
-    SnapshotInfo, StoreConfig, StoreError, StoreRole, StoreStats, SuperblockRole, TieredRetention,
-    WalFrame, share_part_of_memory,
+    BranchInfo, CommitId, DEFAULT_PROTECTED_ACTIVE_WINDOW, DEFAULT_STANDARD_DIRTY_LIMIT_PCT,
+    DiffEntry, HistoryPolicy, KvistStore, PAGE_SIZE, RetentionTier, SnapshotInfo, StoreConfig,
+    StoreError, StoreRole, StoreStats, SuperblockRole, TieredRetention, WalFrame, WriteTier,
+    share_part_of_memory,
 };
 pub use kvist_wire::telemetry::{CancelOutcome, MAX_LOG_ENTRIES, MAX_STATEMENTS};
 pub use kvist_wire::{

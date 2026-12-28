@@ -22,6 +22,7 @@ use kvist_sql::{
 };
 use kvist_store::{
     CommitId, HistoryPolicy, KvistStore, StoreConfig, StoreError, TieredRetention, VacuumReport,
+    WriteTier,
 };
 use kvist_wire::{
     AdmissionConfig, AdmissionStats, AuthMode, Drain, NotifyHub, PgWireServer,
@@ -62,9 +63,19 @@ impl BranchBackend {
     }
 }
 
+#[inline]
+fn to_write_tier(tier: BranchTier) -> WriteTier {
+    match tier {
+        BranchTier::Protected => WriteTier::Protected,
+        BranchTier::Standard => WriteTier::Standard,
+    }
+}
+
 struct RunningBranch {
     backend: BranchBackend,
     project_id: String,
+    branch_slug: String,
+    store_branch_id: u64,
     started_at: chrono::DateTime<chrono::Utc>,
     shutdown_tx: watch::Sender<bool>,
     limits_tx: watch::Sender<SessionLimits>,
@@ -249,11 +260,19 @@ impl KvistDbManager {
         self.admission.stats()
     }
 
-    /// Update the protection tier of a running branch so new sessions pick up the updated ceilings.
+    /// Update the protection tier of a running branch so sessions and store writeback pick up the
+    /// updated ceilings immediately.
     pub fn set_branch_tier(&self, branch_id: &str, tier: BranchTier) {
         if let Some(running) = self.running.get(branch_id) {
             let limits = SessionLimits::resolve_for_tier(tier, self.standard_branch_limits);
             let _ = running.limits_tx.send(limits);
+            if let Some(store) = self.stores.get(&running.project_id) {
+                let _ = store.set_branch_write_tier_if_id(
+                    &running.branch_slug,
+                    Some(running.store_branch_id),
+                    to_write_tier(tier),
+                );
+            }
         }
     }
 
@@ -443,6 +462,11 @@ impl KvistDbManager {
             Entry::Occupied(e) => {
                 self.version_channel(branch_id, password_version);
                 let _ = e.get().limits_tx.send(limits);
+                let _ = store.set_branch_write_tier_if_id(
+                    branch_slug,
+                    Some(actual_branch_id),
+                    to_write_tier(tier),
+                );
                 let handle = self.handle_of(branch_id, e.get());
                 return Ok((e.get().backend.clone(), handle, actual_branch_id));
             }
@@ -458,6 +482,11 @@ impl KvistDbManager {
                 "branch '{branch_slug}' was deleted or replaced during wake"
             )));
         }
+        let _ = store.set_branch_write_tier_if_id(
+            branch_slug,
+            Some(actual_branch_id),
+            to_write_tier(tier),
+        );
 
         let version_tx = self.version_channel(branch_id, password_version);
         let hub = self
@@ -501,6 +530,8 @@ impl KvistDbManager {
                 shutdown,
             },
             project_id: project_id.to_string(),
+            branch_slug: branch_slug.to_string(),
+            store_branch_id: actual_branch_id,
             started_at: chrono::Utc::now(),
             shutdown_tx,
             limits_tx,
@@ -717,6 +748,11 @@ impl KvistDbManager {
             self.set_branch_password_version(branch_id, password_version);
             let limits = SessionLimits::resolve_for_tier(tier, self.standard_branch_limits);
             let _ = b.limits_tx.send(limits);
+            let _ = store.set_branch_write_tier_if_id(
+                branch_slug,
+                Some(b.store_branch_id),
+                to_write_tier(tier),
+            );
             return Ok((b.backend.clone(), 0.0));
         }
         let t0 = Instant::now();
@@ -1771,4 +1807,72 @@ pub fn check_disk_space(path: &Path, bytes: u64) -> Result<()> {
 
 fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn manager_syncs_branch_write_tiers_to_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "kvist-mgr-write-tier-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mgr = KvistDbManager::new(&dir).unwrap().with_auth_enabled(false);
+
+        mgr.create_root_branch("proj-1", "br-main").await.unwrap();
+        mgr.create_branch("proj-1", "br-dev", "dev", "main")
+            .await
+            .unwrap();
+
+        let store = mgr.get_or_open_store("proj-1").unwrap();
+        assert_eq!(
+            store.branch_write_tier("main").unwrap(),
+            WriteTier::Protected
+        );
+        assert_eq!(store.branch_write_tier("dev").unwrap(), WriteTier::Standard);
+
+        // Dynamic tier toggle updates KvistStore immediately.
+        mgr.set_branch_tier("br-dev", BranchTier::Protected);
+        assert_eq!(
+            store.branch_write_tier("dev").unwrap(),
+            WriteTier::Protected
+        );
+        mgr.set_branch_tier("br-dev", BranchTier::Standard);
+        assert_eq!(store.branch_write_tier("dev").unwrap(), WriteTier::Standard);
+
+        // Stopping and re-waking via ensure_branch_running_with_tier syncs the requested tier.
+        mgr.stop_branch("br-dev");
+        mgr.ensure_branch_running_with_tier(
+            "proj-1",
+            "br-dev",
+            "dev",
+            1,
+            None,
+            BranchTier::Protected,
+        )
+        .unwrap();
+        assert_eq!(
+            store.branch_write_tier("dev").unwrap(),
+            WriteTier::Protected
+        );
+
+        // Already-running fast path also syncs updated tier.
+        mgr.ensure_branch_running_with_tier(
+            "proj-1",
+            "br-dev",
+            "dev",
+            1,
+            None,
+            BranchTier::Standard,
+        )
+        .unwrap();
+        assert_eq!(store.branch_write_tier("dev").unwrap(), WriteTier::Standard);
+
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

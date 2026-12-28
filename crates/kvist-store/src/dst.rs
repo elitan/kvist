@@ -101,6 +101,7 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
         max_branch_bytes: None,
         online_checkpoint: OnlineCheckpoint::EARLY,
         max_replay_steps: 150,
+        ..StoreConfig::default()
     };
 
     let mut store = KvistStore::open_with_io(
@@ -519,6 +520,7 @@ pub fn run_fsyncgate_dst(seed: u64, rounds: usize) -> FsyncgateDstReport {
         max_branch_bytes: None,
         online_checkpoint: OnlineCheckpoint::EARLY,
         max_replay_steps: 100,
+        ..StoreConfig::default()
     };
 
     // Linear history of states that have been applied to the in-memory DAG during the current
@@ -812,6 +814,7 @@ mod tests {
                 max_branch_bytes: None,
                 online_checkpoint: OnlineCheckpoint::EARLY,
                 max_replay_steps: 150,
+                ..StoreConfig::default()
             };
             let mut store = KvistStore::open_with_io(
                 data_io.clone(),
@@ -1020,6 +1023,7 @@ mod tests {
                 max_branch_bytes: None,
                 online_checkpoint: OnlineCheckpoint::EARLY,
                 max_replay_steps: 150,
+                ..StoreConfig::default()
             };
             let mut store = KvistStore::open_with_io(
                 data_io.clone(),
@@ -1241,6 +1245,133 @@ mod tests {
                 "delrange_shrink seed={seed}: expected online shrink truncation, got {truncated_total}"
             );
             drop(store);
+        }
+    }
+
+    #[test]
+    fn dst_mixed_protected_and_standard_write_tiers() {
+        use crate::WriteTier;
+
+        for seed in 1..=4u64 {
+            let mut rng = StdRng::seed_from_u64(seed + 0x71E4_0000);
+            let data_io = Arc::new(SimIo::new());
+            let wal_io = Arc::new(SimIo::new());
+            let clock = Arc::new(SimClock::new(1_700_000_000_000));
+            let config = StoreConfig {
+                cache_pages: Some(32), // Small dirty-page ceiling exercises 50% Standard watermark!
+                sync_wal_on_commit: true,
+                auto_checkpoint_wal_bytes: 32 * 1024,
+                background_checkpoints: false,
+                history_retention: Some(HISTORY_RETENTION),
+                standard_dirty_limit_pct: 50,
+                protected_write_active_window: Duration::from_secs(5),
+                online_checkpoint: OnlineCheckpoint::EARLY,
+                max_replay_steps: 120,
+                ..StoreConfig::default()
+            };
+
+            let mut store = KvistStore::open_with_io(
+                data_io.clone(),
+                wal_io.clone(),
+                clock.clone(),
+                config.clone(),
+            )
+            .unwrap();
+            let mut oracle: BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>> =
+                BTreeMap::from([("main".into(), BTreeMap::new())]);
+            let mut next_br = 1usize;
+
+            for step in 0..250usize {
+                clock.advance(rng.random_range(1..40));
+                let branches: Vec<String> = oracle.keys().cloned().collect();
+                let active = branches[rng.random_range(0..branches.len())].clone();
+                match rng.random_range(0..100u8) {
+                    0..55 => {
+                        let mut wb = WriteBatch::new(&active);
+                        let map = oracle.get_mut(&active).unwrap();
+                        for _ in 0..rng.random_range(1..=6) {
+                            let key = format!("k/{:03}", rng.random_range(0..120)).into_bytes();
+                            if rng.random_bool(0.8) {
+                                let len = if rng.random_bool(0.25) {
+                                    rng.random_range(4096..8192)
+                                } else {
+                                    rng.random_range(16..128)
+                                };
+                                let mut val = vec![0u8; len];
+                                rng.fill(&mut val[..]);
+                                wb.put(key.clone(), val.clone());
+                                map.insert(key, val);
+                            } else {
+                                wb.delete(key.clone());
+                                map.remove(&key);
+                            }
+                        }
+                        store.commit(wb).unwrap();
+                    }
+                    55..70 if oracle.len() < 6 => {
+                        let name = format!("dev-{next_br}");
+                        next_br += 1;
+                        store.create_branch(&name, &active).unwrap();
+                        store
+                            .set_branch_write_tier(&name, WriteTier::Standard)
+                            .unwrap();
+                        let cloned = oracle.get(&active).unwrap().clone();
+                        oracle.insert(name, cloned);
+                    }
+                    70..80 if oracle.len() > 2 => {
+                        let victim: Vec<String> = oracle
+                            .keys()
+                            .filter(|b| b.as_str() != "main")
+                            .cloned()
+                            .collect();
+                        let victim = &victim[rng.random_range(0..victim.len())];
+                        store.delete_branch(victim).unwrap();
+                        oracle.remove(victim);
+                    }
+                    80..90 if active != "main" => {
+                        let tier = if rng.random_bool(0.7) {
+                            WriteTier::Standard
+                        } else {
+                            WriteTier::Protected
+                        };
+                        store.set_branch_write_tier(&active, tier).unwrap();
+                        assert_eq!(store.branch_write_tier(&active).unwrap(), tier);
+                    }
+                    90..95 => {
+                        store.checkpoint().unwrap();
+                    }
+                    _ => {
+                        drop(store);
+                        data_io.drop_unsynced();
+                        wal_io.drop_unsynced();
+                        store = KvistStore::open_with_io(
+                            data_io.clone(),
+                            wal_io.clone(),
+                            clock.clone(),
+                            config.clone(),
+                        )
+                        .unwrap();
+                        for b in oracle.keys().filter(|b| b.as_str() != "main") {
+                            store.set_branch_write_tier(b, WriteTier::Standard).unwrap();
+                        }
+                    }
+                }
+                if step % 50 == 49 {
+                    audit(&store, &format!("mixed_tiers seed={seed} step={step}"));
+                }
+            }
+
+            for (b, expected) in &oracle {
+                let got: BTreeMap<Vec<u8>, Vec<u8>> = store
+                    .read_branch(b)
+                    .unwrap()
+                    .range(None, None)
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+                assert_eq!(&got, expected, "mixed_tiers seed={seed} branch={b}");
+            }
+            audit(&store, &format!("mixed_tiers seed={seed} final"));
         }
     }
 }
