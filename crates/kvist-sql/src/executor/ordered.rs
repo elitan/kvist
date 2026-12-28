@@ -128,6 +128,33 @@ impl OrderedScan {
         })
     }
 
+    /// Does this read the rows that the limit asks for, and no others? Then no plan is better, except
+    /// to look up a single row by its whole key, or to read rows by a primary key instead of an index.
+    pub(crate) fn ends_at_limit(
+        &self,
+        filter: &Expr,
+        schema: &TableSchema,
+        alias: Option<&str>,
+    ) -> bool {
+        let mut used = self.key[..self.used_columns()].iter();
+        let is_key = |c: &usize| schema.primary_key.first() == Some(c);
+        let reads_rows = self.index.is_none() || !used.clone().any(is_key);
+        self.within_base
+            && self.has_range()
+            && reads_rows
+            && (!self.sorted || self.is_in_order())
+            // With odd keys, `run` leaves the rows to the other plan.
+            && used.all(|&c| tag_with_odd_keys(&schema.columns[c].data_type).is_none())
+            && self.covers(filter, schema, alias)
+    }
+
+    /// Does this read the index that `plan` reads a range of?
+    pub(crate) fn uses_index_of(&self, plan: &ScanPlan) -> bool {
+        let id = self.index.as_ref().map(|(_, id)| *id);
+        matches!(plan, ScanPlan::IndexRangeScan { index, .. }
+            if index.as_ref().map(|(_, id, _)| *id) == id)
+    }
+
     pub(crate) fn is_within_base(&self) -> bool {
         self.within_base
     }

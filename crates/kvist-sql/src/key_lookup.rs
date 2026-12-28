@@ -190,6 +190,16 @@ pub fn find_key_lookup(
     if conditions.is_empty() && known_rows.is_empty() {
         return Ok(None);
     }
+    // Does `other` read all rows with one value of this column, or fewer of them?
+    let has_one_value = |column: usize| match other {
+        ScanPlan::IndexScan { index_id, .. } => schema.indexes.iter().any(|i| {
+            i.id == *index_id && i.expressions.is_empty() && i.columns.first() == Some(&column)
+        }),
+        ScanPlan::IndexRangeScan { eq, .. } => {
+            (eq.iter()).any(|(name, _)| schema.col_index(name) == Some(column))
+        }
+        _ => false,
+    };
     let candidates: Vec<Candidate> = lookup_keys(schema, alias, Some(filter), planning.env)
         .map(|(index, cols)| {
             let is_known = |c: &&usize| {
@@ -199,8 +209,6 @@ pub fn find_key_lookup(
             (index, &cols[..known])
         })
         .filter(|(index, cols)| {
-            let is_other = matches!(other, ScanPlan::IndexScan { index_id, .. }
-                if index.is_some_and(|i| i.id == *index_id));
             let is_eq = |c: &&Expr| {
                 matches!(
                     c,
@@ -210,10 +218,19 @@ pub fn find_key_lookup(
                     }
                 )
             };
+            // All indexes with all rows find as many for a value, except if there is only one.
+            let is_as_good = |i: &IndexSchema| {
+                matches!(other, ScanPlan::IndexScan { index_id, .. } if i.id == *index_id)
+                    || i.where_clause.is_none() && !(i.unique && i.key_len() == 1)
+            };
             // Not what `other` does already.
             match cols {
                 [] => false,
-                [col] => !(is_other && conditions.get(col).is_some_and(|c| c.iter().any(is_eq))),
+                [col] => {
+                    !(index.is_some_and(is_as_good)
+                        && has_one_value(*col)
+                        && conditions.get(col).is_some_and(|c| c.iter().any(is_eq)))
+                }
                 _ => true,
             }
         })

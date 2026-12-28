@@ -4,7 +4,7 @@
 use crate::ast::{BinaryOp, Expr, OrderByExpr};
 use crate::catalog::{IndexSchema, TableSchema};
 use crate::error::SqlResult;
-use crate::executor::{MAX_TOPK_CAP, only_needs_row, plan_ordered_scan};
+use crate::executor::{MAX_TOPK_CAP, OrderedScan, only_needs_row, plan_ordered_scan};
 use crate::key_lookup::{
     FEW_LOOKUPS, FEW_PENDING_WRITES, Work, has_one_key, has_one_key_per_value, lookup_keys, work_of,
 };
@@ -184,6 +184,17 @@ fn reads_no_others(schema: &TableSchema, range: &ScanPlan, plan: &ScanPlan) -> b
         None => schema.primary_key[eq.len()],
     };
     let has_value = |c: usize| (eq.iter()).any(|(name, _)| schema.col_index(name) == Some(c));
+    // Only a partial index knows which rows it leaves out.
+    let id = index.as_ref().map(|(_, id, _)| *id);
+    let own = match plan {
+        ScanPlan::IndexScan { index_id, .. } => Some(*index_id),
+        ScanPlan::IndexRangeScan { index, .. } => index.as_ref().map(|(_, id, _)| *id),
+        _ => None,
+    };
+    let is_partial = |i: &IndexSchema| Some(i.id) == own && i.where_clause.is_some();
+    if own != id && schema.indexes.iter().any(is_partial) {
+        return false;
+    }
     match plan {
         ScanPlan::SeqScan { .. } => true,
         ScanPlan::IndexScan { index_id, .. } => {
@@ -205,7 +216,8 @@ fn reads_no_others(schema: &TableSchema, range: &ScanPlan, plan: &ScanPlan) -> b
 /// is for something that this knows nothing about.
 ///
 /// With a `limit`, a walk through what `plan` reads can end early, so it only gives way to a plan
-/// that is likely to be faster than that.
+/// that is likely to be faster than that. `walk` is that walk.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cheapest_scan(
     planning: &Planning<'_>,
     schema: &TableSchema,
@@ -213,7 +225,8 @@ pub(crate) fn cheapest_scan(
     filter: &Expr,
     order_by: &[OrderByExpr],
     limit: Option<usize>,
-    plan: ScanPlan,
+    mut plan: ScanPlan,
+    walk: Option<&OrderedScan>,
 ) -> SqlResult<ScanPlan> {
     let own_index = match &plan {
         ScanPlan::SeqScan { .. } => None,
@@ -308,15 +321,6 @@ pub(crate) fn cheapest_scan(
         others.retain(|p| reads_no_others(schema, p, &plan));
     }
 
-    let walk = plan_ordered_scan(
-        Some(planning),
-        schema,
-        alias,
-        Some(filter),
-        order_by,
-        limit,
-        &plan,
-    );
     let is_only_equality = matches!(
         filter,
         Expr::Binary {
@@ -328,7 +332,8 @@ pub(crate) fn cheapest_scan(
         // The walk finds a common value soon, and it compares itself with `plan`.
         return Ok(plan);
     }
-    let walk = limit.filter(|_| walk.is_some_and(|walk| walk.is_within_base()));
+    let ends_early = walk.filter(|walk| walk.is_within_base());
+    let walk = limit.filter(|_| ends_early.is_some());
     // Without a limit, rows in the right order can be sent while they are read.
     let is_in_order = |plan: &ScanPlan| {
         let all = Some(usize::MAX);
@@ -346,14 +351,29 @@ pub(crate) fn cheapest_scan(
             .is_some_and(|walk| walk.is_within_base() && walk.is_in_order())
     };
     let keeps_order = !reads_table && is_in_order(&plan);
+    // Of the rows that an index has for a value, it is enough to look at a part that has all that
+    // match. `wider` has all of them.
+    let mut wider = None;
+    if matches!(plan, ScanPlan::IndexScan { .. })
+        && let Some(narrower) = others.iter().position(|p| {
+            let is_as_good = match ends_early {
+                Some(walk) => walk.uses_index_of(p),
+                None => !keeps_order || is_in_order(p),
+            };
+            is_as_good && reads_no_others(schema, p, &plan)
+        })
+    {
+        wider = Some(std::mem::replace(&mut plan, others.remove(narrower)));
+    }
     if !reads_table && !tracks_reads && walk.is_none() && may_read_others && !keeps_order {
         others.push(ScanPlan::SeqScan {
             table: schema.name.clone(),
             limit_pushdown: None,
         });
     }
-    if others.is_empty() {
-        return Ok(plan);
+    if others.is_empty() && (wider.is_none() || walk.is_some()) {
+        // The walk uses all conditions, whatever it starts from.
+        return Ok(wider.unwrap_or(plan));
     }
 
     // The estimates can be wrong, and the rows can be anywhere in the table. A scan that only keeps
@@ -367,7 +387,7 @@ pub(crate) fn cheapest_scan(
     // If a key cannot be computed, `plan` reports why.
     let Ok(own) = Candidate::new(planning, schema, plan.clone()) else {
         planning.interrupt.check()?;
-        return Ok(plan);
+        return Ok(wider.unwrap_or(plan));
     };
 
     // Those with values for more columns go first. The first one with little to read will do.
@@ -375,7 +395,8 @@ pub(crate) fn cheapest_scan(
         let (cost, is_known) = c.cost(planning, FEW_PENDING_WRITES);
         is_known && cost <= FEW_LOOKUPS
     };
-    let (narrow, wide): (Vec<_>, Vec<_>) = (others.into_iter()).partition(|p| equal_columns(p) > 0);
+    let (narrow, wide): (Vec<_>, Vec<_>) =
+        (others.into_iter()).partition(|p| wider.is_none() && equal_columns(p) > 0);
     let mut candidates = Vec::new();
     let (mut own, mut own_at) = (Some(own), 0);
     for other in narrow
@@ -453,8 +474,9 @@ mod tests {
 
     use super::*;
     use crate::ast::{Query, SetExpr, Statement};
-    use crate::catalog::load_table;
+    use crate::catalog::{KvView, load_table};
     use crate::eval::RowEnv;
+    use crate::planner::plan_table_scan;
     use crate::{Session, parse_one};
 
     /// Comparisons of enums are ranks when they get here. If one is not, its keys are still in the
@@ -497,6 +519,81 @@ mod tests {
                     key_range(&planning, &table, (index, columns), (&equal, &ranges)).is_some()
                 });
             assert_eq!(found, has_range, "{column}");
+        }
+    }
+
+    /// Counts the estimates.
+    struct Estimates<'a>(&'a kvist_store::ReadSnapshot, std::cell::Cell<u32>);
+
+    impl KvView for Estimates<'_> {
+        fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
+            self.0.kv_get(key)
+        }
+        fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+            self.0.kv_scan_prefix(prefix)
+        }
+        fn kv_range(
+            &self,
+            start: Option<&[u8]>,
+            end: Option<&[u8]>,
+        ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+            self.0.kv_range(start, end)
+        }
+        fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
+            self.1.set(self.1.get() + 1);
+            self.0.kv_rough_size(start, end)
+        }
+    }
+
+    /// For a page of rows, that would take a good part of the time.
+    #[test]
+    fn plans_that_cannot_win_are_not_compared() {
+        let io = || Arc::new(SimIo::new());
+        let config = StoreConfig::default();
+        let store = KvistStore::open_with_io(io(), io(), Arc::new(SystemClock), config).unwrap();
+        let mut s = Session::new(store.clone(), "main");
+        s.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, org INT, at INT, status INT);
+             INSERT INTO t SELECT i, i % 10, i, i % 7 FROM generate_series(1, 5000) i;
+             CREATE INDEX t_org_at ON t (org, at);
+             CREATE INDEX t_org_status ON t (org, status);
+             CREATE INDEX t_at ON t (at);",
+        )
+        .unwrap();
+        let snapshot = store.read_branch("main").unwrap();
+        let table = load_table(&snapshot, "t").unwrap().unwrap();
+        for (rest, estimates) in [
+            ("org = 7 AND at > 900 ORDER BY at DESC LIMIT 20", 0),
+            ("org = 7 AND at > 900 LIMIT 20", 0),
+            ("at BETWEEN 900 AND 2000 ORDER BY at LIMIT 20", 0),
+            ("id > 900 ORDER BY id LIMIT 20", 0),
+            ("org = 7 ORDER BY at DESC LIMIT 20", 0),
+            // Another plan can be better: all after 900, or those of this status.
+            (
+                "org = 7 AND at > 900 AND status > 2 ORDER BY at LIMIT 20",
+                3,
+            ),
+            ("org = 7 AND at > 900", 3),
+        ] {
+            let sql = format!("SELECT * FROM t WHERE {rest}");
+            let Statement::Query(query) = parse_one(&sql).unwrap() else {
+                panic!("{sql}");
+            };
+            let SetExpr::Select(select) = &query.body else {
+                panic!("{sql}");
+            };
+            let view = Estimates(&snapshot, Default::default());
+            let planning = Planning {
+                view: &view,
+                env: &RowEnv::empty(&[], "main"),
+                interrupt: &Default::default(),
+                max_lookup_cost: u64::MAX,
+                known_rows: &[],
+            };
+            let limit = query.limit.is_some().then_some(20);
+            let filter = select.where_clause.as_ref();
+            plan_table_scan(&planning, &table, None, filter, &query.order_by, limit).unwrap();
+            assert_eq!(view.1.get(), estimates, "{sql}");
         }
     }
 }
