@@ -13,6 +13,7 @@ use super::ordered::{
     IndexWalk, has_odd_keys, is_float, is_sortable_column, plan_index_walk, tag_with_odd_keys,
 };
 use super::select::star_columns;
+use super::stream_join::{FIRST_ROWS, Joined, ROWS_PER_RESULT, allocated, may_stream_join};
 use super::*;
 use crate::eval::effective_now_us;
 use crate::typing::TypeEnv;
@@ -22,11 +23,11 @@ use crate::typing::TypeEnv;
 pub static PART_BYTES: AtomicUsize = AtomicUsize::new(256 * 1024);
 
 /// A `WHERE` with a limit below this stops soon enough, and may use a better index.
-const FEW_ROWS: usize = 1_000;
+pub(super) const FEW_ROWS: usize = 1_000;
 
 /// How many bytes to expect in a row that was not read. An index range with fewer entries than this
 /// makes for one part is read as usual.
-const BYTES_PER_ROW: usize = 256;
+pub(super) const BYTES_PER_ROW: usize = 256;
 
 /// A result up to this size is not sent in parts if finding its rows takes reading the whole table:
 /// several cores are then done sooner.
@@ -49,6 +50,8 @@ pub(super) fn is_key_order(
 pub(super) struct Offer {
     /// What has to take over. The statement has failed then.
     taken: OnceCell<Box<RowStream>>,
+    /// What is left of a join, if the result of the statement is its first part.
+    pub(super) rest_of_join: OnceCell<RowStream>,
 }
 
 /// The rows of a large result that were not read yet.
@@ -58,18 +61,21 @@ pub struct RowStream {
     source: Option<Source>,
     table: TableSchema,
     decoder: RowDecoder,
-    names: Vec<(Option<String>, String)>,
-    types: Vec<DataType>,
-    /// Columns to read.
-    wanted: Vec<bool>,
+    /// The columns of `table`, or of all tables of a join.
+    pub(super) names: Vec<(Option<String>, String)>,
+    pub(super) types: Vec<DataType>,
+    /// Columns of `table` to read.
+    pub(super) wanted: Vec<bool>,
+    /// The condition on `table`.
     where_clause: Option<Expr>,
     /// The parts of `where_clause`.
-    conditions: Vec<(Option<CompiledExpr>, Expr)>,
-    outputs: Vec<Output>,
-    columns: Vec<ColumnInfo>,
+    pub(super) conditions: Vec<Check>,
+    pub(super) outputs: Vec<Output>,
+    pub(super) columns: Vec<ColumnInfo>,
     /// What is left of `OFFSET` and `LIMIT`.
-    skip: usize,
-    limit: Option<usize>,
+    pub(super) skip: usize,
+    pub(super) limit: Option<usize>,
+    pub(super) joined: Option<Box<Joined>>,
     params: Vec<Value>,
     branch: String,
     now_us: i64,
@@ -77,40 +83,45 @@ pub struct RowStream {
     trgm_limits: trgm::Limits,
 }
 
-enum Source {
+pub(super) enum Source {
     /// The rows in a range of keys, and whether to begin with the last one.
     Table(EncodedRange, bool),
     Index(Box<IndexWalk>),
 }
 
+/// A condition, compiled if possible.
+pub(super) type Check = (Option<CompiledExpr>, Expr);
+
 /// Where the value of an output column comes from.
-enum Output {
+pub(super) enum Output {
     /// A column of the table that no later output needs.
     Take(usize),
     Copy(usize),
-    Expr(Box<(Option<CompiledExpr>, Expr)>),
+    /// A joined table, and the place of the value in its hashed rows.
+    Joined(usize, usize),
+    Expr(Box<Check>),
 }
 
 impl RowStream {
     /// Was the last row read?
     pub fn is_done(&self) -> bool {
-        self.source.is_none()
+        self.source.is_none() && !self.joined.as_ref().is_some_and(|j| j.is_open)
     }
 
     /// The next rows. There may be none even if [`Self::is_done`] was false.
-    fn next_part(&mut self, interrupt: &Interrupt) -> SqlResult<Vec<Vec<Value>>> {
+    pub(super) fn next_part(&mut self, interrupt: &Interrupt) -> SqlResult<Vec<Vec<Value>>> {
         interrupt.check()?;
         let mut out = Vec::new();
-        let Some(source) = self.source.take() else {
-            return Ok(out);
-        };
+        // Where the columns of `table` are in a row.
+        let start = self.joined.as_ref().map_or(0, |j| j.start);
+        let own = start..start + self.wanted.len();
         let mut columns = Columns::new(self.table.id, self.wanted.clone());
         let wanted_end = columns.end;
         if let Some(where_clause) = &self.where_clause {
             columns = columns.with_filter(LazyFilter {
                 where_clause,
                 table: &self.table,
-                names: &self.names,
+                names: &self.names[own.clone()],
                 params: &self.params,
                 made: OnceLock::new(),
             });
@@ -120,52 +131,80 @@ impl RowStream {
             types: &self.types,
             ..RowEnv::empty(&self.params, &self.branch)
         };
+        let own_env = RowEnv {
+            col_names: &self.names[own.clone()],
+            types: &self.types[own.clone()],
+            ..env
+        };
         let max_bytes = PART_BYTES.load(Relaxed);
         let mut bytes = 0;
-        let mut row = vec![Value::Null; self.names.len()];
+        let mut row = match &mut self.joined {
+            Some(joined) => std::mem::take(&mut joined.row),
+            None => vec![Value::Null; self.names.len()],
+        };
+        let mut give = Give {
+            outputs: &self.outputs,
+            env: &env,
+            skip: &mut self.skip,
+            limit: &mut self.limit,
+            out: &mut out,
+        };
+        // Give the matches of the row that was read last. False if the part is full before the end.
+        let give_joined =
+            |joined: &mut Joined, row: &mut [Value], give: &mut Give<'_>, bytes: &mut usize| {
+                while joined.is_open {
+                    if *give.limit == Some(0) {
+                        joined.is_open = false;
+                    } else if *bytes >= max_bytes {
+                        return Ok::<_, SqlError>(false);
+                    } else if joined.next_match(row, &env, interrupt)? {
+                        *bytes += give.row(row, Some(joined))?;
+                    }
+                }
+                Ok(true)
+            };
+        let mut goes_on = true;
+        if let Some(joined) = &mut self.joined {
+            goes_on = give_joined(joined, &mut row, &mut give, &mut bytes)?;
+        }
         let shorten = |row: &mut ValueReader<'_>| columns.shorten(row);
         // False if this was the last row of the part.
         let mut read = |raw: &[u8]| -> SqlResult<bool> {
             interrupt.tick()?;
-            if self.limit == Some(0) {
+            if *give.limit == Some(0) {
                 return Ok(false);
             }
-            (self.decoder).decode_into_mask(raw, &self.wanted, wanted_end, &mut row)?;
-            for (compiled, expr) in &self.conditions {
-                if !holds(compiled.as_ref(), expr, &row, &env)? {
+            let own_row = &mut row[own.clone()];
+            (self.decoder).decode_into_mask(raw, &self.wanted, wanted_end, own_row)?;
+            let Some(joined) = &mut self.joined else {
+                if !all_hold(&self.conditions, &row, &env)? {
                     return Ok(true);
                 }
-            }
-            if self.skip > 0 {
-                self.skip -= 1;
-                return Ok(true);
-            }
-            let values = (self.outputs.iter()).map(|output| match output {
-                Output::Take(i) => {
-                    row[*i].loaded()?;
-                    Ok(std::mem::replace(&mut row[*i], Value::Null))
+                if give.row(&mut row, None)? > 0 {
+                    bytes += raw.len();
                 }
-                Output::Copy(i) => row[*i].loaded().cloned(),
-                Output::Expr(output) => match &**output {
-                    (Some(compiled), _) => compiled.eval_val(&row),
-                    (None, expr) => eval_expr(
-                        expr,
-                        &RowEnv {
-                            values: &row,
-                            ..env
-                        },
-                    ),
-                },
-            });
-            out.push(values.collect::<SqlResult<_>>()?);
-            if let Some(limit) = &mut self.limit {
-                *limit -= 1;
-            }
+                return Ok(bytes < max_bytes && *give.limit != Some(0));
+            };
+            joined.seen.0 += 1;
             bytes += raw.len();
-            Ok(bytes < max_bytes && self.limit != Some(0))
+            let failed = match all_hold(&self.conditions, own_row, &own_env) {
+                Ok(true) => false,
+                Ok(false) => return Ok(bytes < max_bytes),
+                // Maybe there is no match for it.
+                Err(_) => {
+                    interrupt.check()?;
+                    true
+                }
+            };
+            joined.begin(failed);
+            Ok(give_joined(joined, &mut row, &mut give, &mut bytes)?
+                && bytes < max_bytes
+                && *give.limit != Some(0))
         };
-        let rest = match source {
-            Source::Table((start, end), backwards) => {
+        let rest = match self.source.take() {
+            source if !goes_on => source,
+            None => None,
+            Some(Source::Table((start, end), backwards)) => {
                 let mut last = None;
                 (self.snapshot)
                     .for_each_in_range(
@@ -183,7 +222,7 @@ impl RowStream {
                     .map_err(scan_error)?;
                 last.map(|key| Source::Table(rest_of(start, end, key, backwards), backwards))
             }
-            Source::Index(mut walk) => loop {
+            Some(Source::Index(mut walk)) => loop {
                 let Some(key) = walk.next_row(&self.snapshot, interrupt)? else {
                     break None;
                 };
@@ -195,6 +234,9 @@ impl RowStream {
             },
         };
         self.source = rest.filter(|_| self.limit != Some(0));
+        if let Some(joined) = &mut self.joined {
+            joined.row = row;
+        }
         let has_right_types = |rows: &mut [Vec<Value>]| {
             let known = (self.columns.iter()).map(|c| (c.name.clone(), Some(c.data_type.clone())));
             settle_types(known.collect(), rows) == self.columns
@@ -208,6 +250,103 @@ impl RowStream {
             }
         }
         Ok(out)
+    }
+
+    /// Do many of the first rows meet the conditions on them? An index only has such rows.
+    pub(super) fn keeps_many(
+        &self,
+        own: std::ops::Range<usize>,
+        interrupt: &Interrupt,
+    ) -> SqlResult<bool> {
+        let Some(Source::Table((start, end), backwards)) = &self.source else {
+            return Ok(true);
+        };
+        if self.conditions.is_empty() {
+            return Ok(true);
+        }
+        let mut used = vec![false; self.wanted.len()];
+        for (_, expr) in &self.conditions {
+            mark_columns(expr, &self.names[own.clone()], &mut used);
+        }
+        let columns = Columns::new(self.table.id, used);
+        let shorten = |row: &mut ValueReader<'_>| columns.shorten(row);
+        let env = RowEnv {
+            col_names: &self.names[own.clone()],
+            types: &self.types[own],
+            ..RowEnv::empty(&self.params, &self.branch)
+        };
+        let mut row = vec![Value::Null; self.wanted.len()];
+        let (mut read, mut kept) = (0, 0);
+        (self.snapshot)
+            .for_each_in_range(
+                (start.as_deref(), end.as_deref()),
+                *backwards,
+                Some(&shorten),
+                |_, raw| {
+                    interrupt.tick()?;
+                    (self.decoder).decode_into_mask(raw, &columns.wanted, columns.end, &mut row)?;
+                    read += 1;
+                    kept += usize::from(all_hold(&self.conditions, &row, &env)?);
+                    Ok(read < FIRST_ROWS)
+                },
+            )
+            .map_err(scan_error)?;
+        Ok(kept >= read / ROWS_PER_RESULT)
+    }
+}
+
+/// Puts rows in the result.
+struct Give<'a> {
+    outputs: &'a [Output],
+    env: &'a RowEnv<'a>,
+    skip: &'a mut usize,
+    limit: &'a mut Option<usize>,
+    out: &'a mut Vec<Vec<Value>>,
+}
+
+impl Give<'_> {
+    /// Returns about how large the values are, at least 1, or 0 if `OFFSET` skips the row.
+    fn row(&mut self, row: &mut [Value], joined: Option<&Joined>) -> SqlResult<usize> {
+        if *self.skip > 0 {
+            *self.skip -= 1;
+            return Ok(0);
+        }
+        // The next match needs the row again.
+        let is_last = joined.is_none_or(Joined::is_last);
+        let values = (self.outputs.iter()).map(|output| match output {
+            Output::Take(i) if is_last => {
+                row[*i].loaded()?;
+                Ok(std::mem::replace(&mut row[*i], Value::Null))
+            }
+            Output::Take(i) | Output::Copy(i) => row[*i].loaded().cloned(),
+            Output::Joined(step, column) => match joined {
+                Some(joined) => joined.value(*step, *column).loaded().cloned(),
+                None => Err(SqlError::internal("there is no joined table")),
+            },
+            Output::Expr(output) => match &**output {
+                (Some(compiled), _) => compiled.eval_val(row),
+                (None, expr) => eval_expr(
+                    expr,
+                    &RowEnv {
+                        values: row,
+                        ..*self.env
+                    },
+                ),
+            },
+        });
+        let values: Vec<Value> = values.collect::<SqlResult<_>>()?;
+        // For one table, that of the stored row counts.
+        let bytes = match joined {
+            Some(_) => (values.iter())
+                .map(|v| 32 + allocated(v).unwrap_or(256))
+                .sum(),
+            None => 0,
+        };
+        self.out.push(values);
+        if let Some(limit) = self.limit {
+            *limit -= 1;
+        }
+        Ok(bytes.max(1))
     }
 }
 
@@ -236,6 +375,20 @@ fn rest_of(
     }
     key.push(0);
     (Some(key), end)
+}
+
+/// Are all conditions true for `row`?
+pub(super) fn all_hold<'c>(
+    conditions: impl IntoIterator<Item = &'c Check>,
+    row: &[Value],
+    env: &RowEnv<'_>,
+) -> SqlResult<bool> {
+    for (compiled, expr) in conditions {
+        if !holds(compiled.as_ref(), expr, row, env)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(super) fn holds(
@@ -567,10 +720,12 @@ impl Session {
         // These note everything that was read, up to the end of the statement.
         let notes_reads = self.is_tracking_reads()
             || (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
-        // Joins need one side in memory. Subqueries, functions and views are not followed.
-        let one_table = sel.joins.is_empty()
-            && matches!(&sel.from[..], [TableFactor::Table { .. }])
-            && query.with.is_empty();
+        // Subqueries, functions and views are not followed.
+        let only_tables = query.with.is_empty()
+            && match sel.joins.is_empty() {
+                true => matches!(&sel.from[..], [TableFactor::Table { .. }]),
+                false => may_stream_join(sel),
+            };
         // These need all rows before the first one comes out.
         let needs_all = sel.distinct
             || !sel.distinct_on.is_empty()
@@ -586,7 +741,7 @@ impl Session {
             (e.as_ref()).is_none_or(|e| matches!(e, Expr::Literal(_) | Expr::Param(_)))
         };
         !notes_reads
-            && one_table
+            && only_tables
             && !needs_all
             // FOR UPDATE locks all rows before it returns.
             && query.locking.is_none()
@@ -635,7 +790,7 @@ impl Session {
         let offer = Offer::default();
         let res = run(self, Some(&offer));
         let Some(stream) = offer.taken.into_inner() else {
-            return Ok((res?, None));
+            return Ok((res?, offer.rest_of_join.into_inner()));
         };
         match self.start_stream(*stream, query, params)? {
             Some(started) => Ok(started),
@@ -679,45 +834,13 @@ impl Session {
         if scan.where_clause.is_some_and(|w| !only_needs_row(w)) {
             return Ok(None);
         }
-        if let Some((walk, snapshot)) = self.index_walk(base, scan)? {
-            return self.take_offer(offer, scan, snapshot, Source::Index(Box::new(walk)));
-        }
-        let env = RowEnv::empty(scan.params, &self.branch);
-        let (start, end) = match base {
-            ScanPlan::SeqScan { .. } => {
-                let prefix = row_prefix(table.id);
-                let end = next_prefix(&prefix);
-                (Some(prefix), end)
-            }
-            ScanPlan::IndexRangeScan {
-                index: None,
-                eq,
-                low,
-                high,
-                ..
-            } if eq.is_empty() => index_range(table, None, eq, low, high, &env)?,
-            _ => return Ok(None),
-        };
-        let stops_early = scan.where_clause.is_some() && scan.limit.is_some_and(|l| l < FEW_ROWS);
-        let backwards = match key_order(table, scan.alias, scan.order_by) {
-            Some(backwards) if !stops_early => backwards,
-            _ => return Ok(None),
-        };
-        let needs_key_order =
-            !scan.order_by.is_empty() || matches!(base, ScanPlan::IndexRangeScan { .. });
-        if needs_key_order && self.has_odd_row_keys(scan)? {
+        let Some((source, snapshot)) = self.stream_source(base, scan)? else {
             return Ok(None);
-        }
-        let scope = |key: Vec<u8>| [&self.db_prefix[..], &key].concat();
-        let (start, end) = (start.map(scope), end.map(scope));
-        let range = (start.as_deref(), end.as_deref());
-        let snapshot = match scan.snapshot {
-            Some(snapshot) => Arc::clone(snapshot),
-            None => match self.plain_snapshot(range.0, range.1)? {
-                Some(snapshot) => snapshot,
-                None => return Ok(None),
-            },
         };
+        let Source::Table((start, end), backwards) = source else {
+            return self.take_offer(offer, scan, snapshot, source);
+        };
+        let range = (start.as_deref(), end.as_deref());
 
         let limit = scan.limit.filter(|_| scan.where_clause.is_none());
         let limit = limit.unwrap_or(usize::MAX);
@@ -759,6 +882,56 @@ impl Session {
             snapshot,
             Source::Table((start, end), backwards),
         )
+    }
+
+    /// Where to read the rows of a scan from in parts, in the right order. `None` if it has to run as
+    /// usual.
+    pub(super) fn stream_source(
+        &self,
+        base: &ScanPlan,
+        scan: &FirstPart<'_>,
+    ) -> SqlResult<Option<(Source, Arc<ReadSnapshot>)>> {
+        let table = scan.table;
+        if let Some((walk, snapshot)) = self.index_walk(base, scan)? {
+            return Ok(Some((Source::Index(Box::new(walk)), snapshot)));
+        }
+        let env = RowEnv::empty(scan.params, &self.branch);
+        let (start, end) = match base {
+            ScanPlan::SeqScan { .. } => {
+                let prefix = row_prefix(table.id);
+                let end = next_prefix(&prefix);
+                (Some(prefix), end)
+            }
+            ScanPlan::IndexRangeScan {
+                index: None,
+                eq,
+                low,
+                high,
+                ..
+            } if eq.is_empty() => index_range(table, None, eq, low, high, &env)?,
+            _ => return Ok(None),
+        };
+        let stops_early = scan.where_clause.is_some() && scan.limit.is_some_and(|l| l < FEW_ROWS);
+        let backwards = match key_order(table, scan.alias, scan.order_by) {
+            Some(backwards) if !stops_early => backwards,
+            _ => return Ok(None),
+        };
+        let needs_key_order =
+            !scan.order_by.is_empty() || matches!(base, ScanPlan::IndexRangeScan { .. });
+        if needs_key_order && self.has_odd_row_keys(scan)? {
+            return Ok(None);
+        }
+        let scope = |key: Vec<u8>| [&self.db_prefix[..], &key].concat();
+        let (start, end) = (start.map(scope), end.map(scope));
+        let range = (start.as_deref(), end.as_deref());
+        let snapshot = match scan.snapshot {
+            Some(snapshot) => Arc::clone(snapshot),
+            None => match self.plain_snapshot(range.0, range.1)? {
+                Some(snapshot) => snapshot,
+                None => return Ok(None),
+            },
+        };
+        Ok(Some((Source::Table((start, end), backwards), snapshot)))
     }
 
     /// Did older versions write keys that are elsewhere in the order of the rows?
@@ -847,31 +1020,49 @@ impl Session {
         snapshot: Arc<ReadSnapshot>,
         source: Source,
     ) -> SqlResult<Option<KeyedRows>> {
-        let stream = Box::new(RowStream {
+        let mut stream = self.new_stream(
+            scan.table,
+            (source, snapshot),
+            scan.where_clause.cloned(),
+            scan.params,
+        );
+        (stream.names, stream.types) = (scan.names.to_vec(), scan.types.to_vec());
+        if offer.taken.set(Box::new(stream)).is_err() {
+            return Err(SqlError::internal("two scans got the same offer"));
+        }
+        Err(SqlError::internal("this result has to be read in parts"))
+    }
+
+    /// A stream that still needs its columns and conditions.
+    pub(super) fn new_stream(
+        &self,
+        table: &TableSchema,
+        (source, snapshot): (Source, Arc<ReadSnapshot>),
+        where_clause: Option<Expr>,
+        params: &[Value],
+    ) -> RowStream {
+        RowStream {
             snapshot,
             source: Some(source),
-            table: scan.table.clone(),
-            decoder: RowDecoder::new(scan.table),
-            names: scan.names.to_vec(),
-            types: scan.types.to_vec(),
+            table: table.clone(),
+            decoder: RowDecoder::new(table),
+            names: Vec::new(),
+            types: Vec::new(),
             wanted: Vec::new(),
-            where_clause: scan.where_clause.cloned(),
+            where_clause,
             conditions: Vec::new(),
             outputs: Vec::new(),
             columns: Vec::new(),
             skip: 0,
             limit: None,
-            params: scan.params.to_vec(),
+            joined: None,
+            params: params.to_vec(),
             branch: self.branch.clone(),
             // The clock of the statement, also outside of a transaction.
             now_us: effective_now_us(),
             zone: time_zone::current(),
             trgm_limits: trgm::Limits::from_settings(|n| self.setting(n)),
-        });
-        if offer.taken.set(stream).is_err() {
-            return Err(SqlError::internal("two scans got the same offer"));
         }
-        Err(SqlError::internal("this result has to be read in parts"))
     }
 
     /// Read the first part. `None` if `query` cannot be read in parts after all.
@@ -891,7 +1082,6 @@ impl Session {
         let sel = self.with_enum_order(sel, params, &ctes)?;
         let sel = self.resolve_select(&sel, names, types, &ctes)?;
 
-        let compile = |e: &Expr| compile_expr(e, names, params);
         let mut conjuncts = Vec::new();
         if let Some(w) = &stream.where_clause {
             split_and_conjuncts(w, &mut conjuncts);
@@ -901,67 +1091,14 @@ impl Session {
             .into_iter())
         .map(|(compiled, e)| (compiled, e.clone()))
         .collect();
-        for item in &sel.projection {
-            match item {
-                SelectItem::Wildcard => {
-                    (stream.outputs).extend(star_columns(names).into_iter().map(Output::Copy));
-                }
-                SelectItem::QualifiedWildcard(q) => {
-                    (stream.outputs).extend(columns_of(names, q).into_iter().map(Output::Copy));
-                }
-                SelectItem::Expr { expr, .. } => {
-                    let output = match compile(expr) {
-                        Some(CompiledExpr::Col(i)) => Output::Copy(i),
-                        compiled => {
-                            let is_certain = has_certain_type(expr)
-                                && has_plain_inputs(expr, names, types)
-                                && self.with_types(names, types, &ctes, |env| {
-                                    has_known_types(expr, env) && has_fitting_arguments(expr, env)
-                                });
-                            if !is_certain {
-                                return Ok(None);
-                            }
-                            Output::Expr(Box::new((compiled, expr.clone())))
-                        }
-                    };
-                    stream.outputs.push(output);
-                }
-            }
-        }
-        let columns = self.select_columns(&sel.projection, names, types, &ctes);
-        if columns.len() != stream.outputs.len() {
-            return Ok(None);
-        }
-        let is_text = |output: &Output| matches!(output, Output::Expr(e) if is_untyped_text(&e.1));
-        let Some(columns) = (columns.into_iter().zip(&stream.outputs))
-            .map(|((name, data_type), output)| {
-                let data_type = data_type.or_else(|| is_text(output).then_some(DataType::Text))?;
-                Some(ColumnInfo {
-                    name,
-                    data_type,
-                    own_oid: None,
-                })
-            })
-            .collect::<Option<Vec<_>>>()
-            // The fields of a composite type have types of their own.
-            .filter(|c| c.iter().all(|c| c.data_type.composite().is_none()))
-        else {
+        let found = self.outputs_of(&sel.projection, (names, types), params, &ctes)?;
+        let Some((outputs, columns)) = found else {
             return Ok(None);
         };
-        stream.columns = columns;
+        (stream.outputs, stream.columns) = (outputs, columns);
 
         // Once rows were sent, it is too late to find out that a column is missing.
-        let mut used = vec![false; names.len()];
-        for output in stream.outputs.iter_mut().rev() {
-            match output {
-                Output::Take(i) | Output::Copy(i) => {
-                    if !std::mem::replace(&mut used[*i], true) {
-                        *output = Output::Take(*i);
-                    }
-                }
-                Output::Expr(output) => mark_columns(&output.1, names, &mut used),
-            }
-        }
+        let mut used = take_unused(&mut stream.outputs, names);
         for (_, expr) in &stream.conditions {
             mark_columns(expr, names, &mut used);
         }
@@ -978,4 +1115,82 @@ impl Session {
         let first = QueryResult::rows(stream.columns.clone(), first);
         Ok(Some((first, (!stream.is_done()).then_some(stream))))
     }
+
+    /// Where the values of a select list come from, and its columns. `None` if a type is not certain.
+    /// All expressions have to be resolved.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn outputs_of(
+        &self,
+        items: &[SelectItem],
+        (names, types): (&select::Bindings, &[DataType]),
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Option<(Vec<Output>, Vec<ColumnInfo>)>> {
+        let mut outputs = Vec::new();
+        for item in items {
+            match item {
+                SelectItem::Wildcard => {
+                    outputs.extend(star_columns(names).into_iter().map(Output::Copy));
+                }
+                SelectItem::QualifiedWildcard(q) => {
+                    outputs.extend(columns_of(names, q).into_iter().map(Output::Copy));
+                }
+                SelectItem::Expr { expr, .. } => {
+                    let output = match compile_expr(expr, names, params) {
+                        Some(CompiledExpr::Col(i)) => Output::Copy(i),
+                        compiled => {
+                            let is_certain = has_certain_type(expr)
+                                && has_plain_inputs(expr, names, types)
+                                && self.with_types(names, types, ctes, |env| {
+                                    has_known_types(expr, env) && has_fitting_arguments(expr, env)
+                                });
+                            if !is_certain {
+                                return Ok(None);
+                            }
+                            Output::Expr(Box::new((compiled, expr.clone())))
+                        }
+                    };
+                    outputs.push(output);
+                }
+            }
+        }
+        let columns = self.select_columns(items, names, types, ctes);
+        if columns.len() != outputs.len() {
+            return Ok(None);
+        }
+        let is_text = |output: &Output| matches!(output, Output::Expr(e) if is_untyped_text(&e.1));
+        let Some(columns) = (columns.into_iter().zip(&outputs))
+            .map(|((name, data_type), output)| {
+                let data_type = data_type.or_else(|| is_text(output).then_some(DataType::Text))?;
+                Some(ColumnInfo {
+                    name,
+                    data_type,
+                    own_oid: None,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            // The fields of a composite type have types of their own.
+            .filter(|c| c.iter().all(|c| c.data_type.composite().is_none()))
+        else {
+            return Ok(None);
+        };
+        Ok(Some((outputs, columns)))
+    }
+}
+
+/// Let the last output that uses a column take its value. Returns the columns that are used.
+pub(super) fn take_unused(outputs: &mut [Output], names: &[(Option<String>, String)]) -> Vec<bool> {
+    let mut used = vec![false; names.len()];
+    for output in outputs.iter_mut().rev() {
+        match output {
+            Output::Take(i) | Output::Copy(i) => {
+                if !std::mem::replace(&mut used[*i], true) {
+                    *output = Output::Take(*i);
+                }
+            }
+            Output::Joined(..) => {}
+            Output::Expr(output) => mark_columns(&output.1, names, &mut used),
+        }
+    }
+    used
 }
