@@ -11,8 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: pr339b, sha: 5dda6eb1edd380d78c8c84fc1c2a537f57eb1467, with: "" }
-          - { name: pplan2, sha: 071c89d0a0f635508217b88b544235d2380138c9, with: "" }
+          - { name: pr-idxlock, sha: e9488d5d66129fe5104912003f9658aa0d9389c0, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
