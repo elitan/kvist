@@ -1816,3 +1816,788 @@ fn late_prepare_threshold_errors_order_and_call_counts() {
         }
     }
 }
+
+#[test]
+fn pr2_leakproof_index_ordered_limit_streaming_agg_and_barrier() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE docs (
+             id INT PRIMARY KEY,
+             uk INT UNIQUE NOT NULL,
+             tenant_id INT NOT NULL,
+             status INT NOT NULL,
+             created_at INT NOT NULL,
+             pin INT NOT NULL,
+             tag TEXT NOT NULL
+         );
+         -- Rows 1..=10 and 191..=200 belong to tenant 2 (hidden from tenant 1) with pin=0 and bad tag!
+         -- Rows 11..=190 belong to tenant 1 (visible) with pin=1 and numeric tag.
+         INSERT INTO docs
+         SELECT g,
+                g,
+                CASE WHEN g <= 10 OR g > 190 THEN 2 ELSE 1 END,
+                g % 2,
+                g,
+                CASE WHEN g <= 10 OR g > 190 THEN 0 ELSE 1 END,
+                CASE WHEN g <= 10 OR g > 190 THEN 'bad_hidden' ELSE g::text END
+         FROM generate_series(1, 200) AS g;
+         CREATE INDEX idx_docs_tenant ON docs(tenant_id);
+         CREATE INDEX idx_docs_tenant_created ON docs(tenant_id, created_at);
+         CREATE INDEX idx_docs_status_created ON docs(status, created_at);
+         CREATE INDEX idx_docs_created ON docs(created_at);
+
+         CREATE SEQUENCE notice_calls;
+         CREATE FUNCTION leaky_fn(x INT) RETURNS BOOL LANGUAGE plpgsql VOLATILE AS $$
+         BEGIN
+             PERFORM nextval('notice_calls');
+             RETURN x > 0;
+         END $$;
+
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_tenant ON docs FOR ALL TO app_user
+             USING (tenant_id = current_setting('app.tenant')::int)
+             WITH CHECK (tenant_id = current_setting('app.tenant')::int);
+         SET ROLE app_user;
+         SET app.tenant = '1';",
+    );
+
+    // 1. LIMIT 1 where the first 10 matching rows (200, 198, ..., 192 and 199..191) are hidden:
+    //    ordered index walk must count LIMIT strictly AFTER the RLS policy.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id FROM docs WHERE status = 0 ORDER BY created_at DESC LIMIT 1"
+        ),
+        "190"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id FROM docs WHERE status = 1 ORDER BY created_at ASC LIMIT 1"
+        ),
+        "11"
+    );
+    // Unique index range with LIMIT 1 where first 10 rows (uk 1..10) are hidden.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id FROM docs WHERE uk >= 1 ORDER BY uk ASC LIMIT 1"
+        ),
+        "11"
+    );
+
+    // 2. EXPLAIN shows ordered backward index walk + LIMIT pushdown for leakproof WHERE + RLS.
+    let plan = rows(
+        &mut s,
+        "EXPLAIN SELECT id, created_at FROM docs WHERE status = 1 ORDER BY created_at DESC LIMIT 5",
+    );
+    assert!(
+        plan.contains("LIMIT pushdown=5") && plan.contains("backward"),
+        "expected ordered backward LIMIT pushdown on RLS + leakproof WHERE, got:\n{plan}"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id FROM docs WHERE status = 1 ORDER BY created_at DESC LIMIT 5"
+        ),
+        "189\n187\n185\n183\n181"
+    );
+
+    // 3. COUNT(*) from index only when policy is covered; never counts hidden rows.
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM docs WHERE created_at >= 180"),
+        "11"
+    );
+    let idx_count_plan = rows(
+        &mut s,
+        "EXPLAIN SELECT count(*) FROM docs WHERE created_at >= 180",
+    );
+    assert!(
+        idx_count_plan.contains("IndexOnlyCount")
+            && idx_count_plan.contains("idx_docs_tenant_created"),
+        "expected IndexOnlyCount covering policy + created_at, got:\n{idx_count_plan}"
+    );
+    // Unindexed leakproof WHERE `status = 1`: must NOT use IndexOnlyCount on tenant_id alone.
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM docs WHERE status = 1"),
+        "90"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT status, count(*) FROM docs WHERE created_at >= 100 GROUP BY status ORDER BY status"
+        ),
+        "0|46\n1|45"
+    );
+
+    // 4. MIN/MAX from index end skips the 10 hidden rows at both ends.
+    assert_eq!(
+        rows(&mut s, "SELECT min(created_at), max(created_at) FROM docs"),
+        "11|190"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT min(created_at), max(created_at) FROM docs WHERE status = 1"
+        ),
+        "11|189"
+    );
+
+    // 5. Security barrier: non-leakproof user WHERE mixed with leakproof WHERE never sees hidden
+    //    rows (pin = 0, tag = 'bad_hidden', leaky_fn sequence).
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id FROM docs WHERE status = 1 AND 1 / pin > 0 ORDER BY created_at DESC LIMIT 3"
+        ),
+        "189\n187\n185"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*) FROM docs WHERE status = 0 AND tag::int > 0"
+        ),
+        "90"
+    );
+    let before: i64 = rows(&mut s, "SELECT nextval('notice_calls')")
+        .parse()
+        .unwrap();
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT count(*) FROM docs WHERE created_at >= 185 AND leaky_fn(id)"
+        ),
+        "6"
+    );
+    let after: i64 = rows(&mut s, "SELECT nextval('notice_calls')")
+        .parse()
+        .unwrap();
+    // Only the 6 visible rows (185..190) may invoke leaky_fn — NEVER the 10 hidden rows (191..200)!
+    assert_eq!(after - before - 1, 6);
+
+    // 6. EXPLAIN ANALYZE only exposes visible row count.
+    let ea = rows(
+        &mut s,
+        "EXPLAIN ANALYZE SELECT id FROM docs WHERE status = 1 AND created_at >= 185",
+    );
+    assert!(
+        ea.contains("(rows=3)"),
+        "expected EXPLAIN ANALYZE to show only visible rows=3, got:\n{ea}"
+    );
+
+    // 7. UPDATE / DELETE / FOR UPDATE with leakproof + non-leakproof WHERE never touch or fail on
+    //    hidden rows.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id FROM docs WHERE created_at >= 188 AND 1 / pin > 0 ORDER BY id FOR UPDATE"
+        ),
+        "188\n189\n190"
+    );
+    assert_eq!(
+        affected(
+            &mut s,
+            "UPDATE docs SET status = status WHERE created_at >= 188 AND 1 / pin > 0"
+        ),
+        3
+    );
+    assert_eq!(
+        affected(
+            &mut s,
+            "DELETE FROM docs WHERE created_at = 195 AND 1 / pin > 0"
+        ),
+        0
+    );
+
+    // 8. Streaming HAVING, SELECT DISTINCT (#424), and SELECT DISTINCT ON (#432) never surface
+    //    or leak hidden rows (191..200 have pin=0 and tag='bad_hidden').
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT DISTINCT status FROM docs WHERE created_at >= 185 ORDER BY status"
+        ),
+        "0\n1"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT status, count(*) FROM docs WHERE created_at >= 180 GROUP BY status HAVING count(*) > 5"
+        ),
+        "0|6"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT DISTINCT ON (status) id, status FROM docs WHERE created_at >= 180 ORDER BY status, created_at DESC"
+        ),
+        "190|0\n189|1"
+    );
+}
+
+#[test]
+fn pr2_enum_and_domain_columns_leakproof_and_error_parity() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TYPE rls_mood AS ENUM ('happy', 'sad', 'calm');
+         CREATE DOMAIN rls_pos_int AS INT CHECK (VALUE > 0);
+         CREATE TABLE ed_with_hidden (
+             id INT PRIMARY KEY,
+             tenant_id INT NOT NULL,
+             mood rls_mood NOT NULL,
+             score rls_pos_int NOT NULL
+         );
+         CREATE TABLE ed_empty (
+             id INT PRIMARY KEY,
+             tenant_id INT NOT NULL,
+             mood rls_mood NOT NULL,
+             score rls_pos_int NOT NULL
+         );
+         INSERT INTO ed_with_hidden VALUES
+             (1, 2, 'sad', 10),
+             (2, 2, 'calm', 20),
+             (3, 1, 'happy', 30);
+         CREATE INDEX idx_ed_mood ON ed_with_hidden (mood);
+         CREATE INDEX idx_ed_score ON ed_with_hidden (score);
+         ALTER TABLE ed_with_hidden ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         ALTER TABLE ed_empty ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_h ON ed_with_hidden FOR ALL TO app_user
+             USING (tenant_id = current_setting('app.tenant')::int);
+         CREATE POLICY p_e ON ed_empty FOR ALL TO app_user
+             USING (tenant_id = current_setting('app.tenant')::int);
+         SET ROLE app_user;
+         SET app.tenant = '1';",
+    );
+
+    // Enum columns store `DataType::Text` (ScalarClass::Text), domain `rls_pos_int` stores
+    // `DataType::Int4` (ScalarClass::Numeric): both return exact visible rows.
+    assert_eq!(
+        rows(&mut s, "SELECT id FROM ed_with_hidden WHERE mood = 'happy'"),
+        "3"
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id FROM ed_with_hidden WHERE mood = 'sad'"),
+        ""
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id FROM ed_with_hidden WHERE score = 30"),
+        "3"
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id FROM ed_with_hidden WHERE score = 10"),
+        ""
+    );
+
+    // Invalid enum label MUST give the exact same error/result whether hidden rows exist or not.
+    let err_with_hidden = s
+        .execute_sql("SELECT id FROM ed_with_hidden WHERE mood = 'no_such_label'")
+        .unwrap_err();
+    let err_empty = s
+        .execute_sql("SELECT id FROM ed_empty WHERE mood = 'no_such_label'")
+        .unwrap_err();
+    assert_eq!(err_with_hidden.sqlstate(), err_empty.sqlstate());
+    assert_eq!(err_with_hidden.sqlstate(), "22P02");
+
+    // Same parity when tenant has ZERO visible rows (only hidden rows vs empty table).
+    run(&mut s, "SET app.tenant = '999';");
+    let err_only_hidden = s
+        .execute_sql("SELECT id FROM ed_with_hidden WHERE mood = 'no_such_label'")
+        .unwrap_err();
+    let err_empty2 = s
+        .execute_sql("SELECT id FROM ed_empty WHERE mood = 'no_such_label'")
+        .unwrap_err();
+    assert_eq!(err_only_hidden.sqlstate(), err_empty2.sqlstate());
+    assert_eq!(err_only_hidden.sqlstate(), "22P02");
+}
+
+#[test]
+fn pr2_differential_where_shapes_and_barrier_order_limit() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE rls_t (
+             id INT PRIMARY KEY,
+             uid UUID NOT NULL,
+             tenant_id INT NOT NULL,
+             status INT NOT NULL,
+             created_at TIMESTAMPTZ NOT NULL,
+             pin INT NOT NULL,
+             tag TEXT
+         );
+         CREATE TABLE plain_t (
+             id INT PRIMARY KEY,
+             uid UUID NOT NULL,
+             tenant_id INT NOT NULL,
+             status INT NOT NULL,
+             created_at TIMESTAMPTZ NOT NULL,
+             pin INT NOT NULL,
+             tag TEXT
+         );
+         -- Hidden rows (1..=40, 161..=200) belong to tenant 2 with trap pin=0.
+         -- Visible rows (41..=160) belong to tenant 1: rows 151..=160 have pin=10 (so 100/pin=10
+         -- fails barrier `100/pin > 20`), rows 41..=150 have pin=2 (passes `100/pin > 20`).
+         INSERT INTO rls_t
+         SELECT g,
+                ('00000000-0000-0000-0000-' || lpad(to_hex(g), 12, '0'))::uuid,
+                CASE WHEN g <= 40 OR g > 160 THEN 2 ELSE 1 END,
+                g % 4,
+                date_trunc('day', now()) - ((200 - g) * interval '1 hour'),
+                CASE WHEN g <= 40 OR g > 160 THEN 0 WHEN g > 150 THEN 10 ELSE 2 END,
+                CASE WHEN g % 7 = 0 THEN NULL ELSE 't' || (g % 5)::text END
+         FROM generate_series(1, 200) AS g;
+         INSERT INTO plain_t SELECT * FROM rls_t WHERE tenant_id = 1;
+
+         CREATE INDEX idx_rls_tenant ON rls_t (tenant_id);
+         CREATE INDEX idx_rls_tc ON rls_t (tenant_id, created_at);
+         CREATE INDEX idx_rls_uid ON rls_t (uid);
+
+         -- Helper table for uncorrelated `id IN (SELECT ...)` with its OWN RLS policy!
+         CREATE TABLE wanted (id INT PRIMARY KEY, owner_tenant INT NOT NULL);
+         INSERT INTO wanted VALUES (10, 1), (45, 1), (50, 1), (55, 2), (100, 1), (170, 1);
+         ALTER TABLE wanted ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_wanted ON wanted FOR SELECT TO app_user
+             USING (owner_tenant = current_setting('app.tenant')::int);
+
+         ALTER TABLE rls_t ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_rls ON rls_t FOR ALL TO app_user
+             USING (tenant_id = current_setting('app.tenant')::int)
+             WITH CHECK (tenant_id = current_setting('app.tenant')::int);
+
+         SET ROLE app_user;
+         SET app.tenant = '1';
+         SET app.target = '100';",
+    );
+
+    let uid_100 = "00000000-0000-0000-0000-000000000064";
+    let uid_50 = "00000000-0000-0000-0000-000000000032";
+    let uid_hidden = "00000000-0000-0000-0000-00000000000a";
+
+    // Compare every WHERE shape on `rls_t` vs `plain_t` (which holds ONLY the visible rows).
+    let queries = [
+        // Shape 1: columnless expressions
+        format!("SELECT id FROM {{T}} WHERE uid = '{uid_100}'::uuid"),
+        format!("SELECT id FROM {{T}} WHERE uid = '{uid_hidden}'::uuid"),
+        "SELECT id FROM {T} WHERE id = 99::int + 1".into(),
+        "SELECT id FROM {T} WHERE created_at > now() - interval '3 days' ORDER BY created_at DESC LIMIT 10".into(),
+        "SELECT id FROM {T} WHERE id = current_setting('app.target')::int".into(),
+        "SELECT id FROM {T} WHERE created_at >= date_trunc('day', now()) - interval '4 days' ORDER BY created_at ASC LIMIT 8 OFFSET 2".into(),
+        // Shape 2: = ANY(...)
+        "SELECT id FROM {T} WHERE id = ANY(ARRAY[10, 45, 50, 100, 170]) ORDER BY id".into(),
+        format!("SELECT id FROM {{T}} WHERE uid = ANY('{{{uid_hidden},{uid_50},{uid_100}}}'::uuid[]) ORDER BY id"),
+        "SELECT id FROM {T} WHERE id = ANY(ARRAY[45, NULL, 100]) ORDER BY id".into(),
+        // Shape 3: uncorrelated & empty & correlated IN (SELECT ...) (with wanted's OWN RLS!)
+        "SELECT id FROM {T} WHERE id IN (SELECT id FROM wanted) ORDER BY id".into(),
+        "SELECT id FROM {T} WHERE id IN (SELECT id FROM wanted WHERE id < 0) ORDER BY id".into(),
+        "SELECT id FROM {T} WHERE id IN (SELECT w.id FROM wanted w WHERE w.id = {T}.id) ORDER BY id".into(),
+        // Mixed AND/OR/NOT, IS DISTINCT FROM, BETWEEN, IS NULL, LIMIT/OFFSET, ORDER BY both ways
+        "SELECT id FROM {T} WHERE (status = 1 OR status = 2) AND NOT (id BETWEEN 60 AND 120) ORDER BY id DESC LIMIT 12 OFFSET 3".into(),
+        "SELECT id FROM {T} WHERE tag IS DISTINCT FROM 't1' AND tag IS NOT NULL ORDER BY created_at ASC LIMIT 10".into(),
+        // Aggregates & ends
+        "SELECT count(*) FROM {T} WHERE status = 1 AND created_at > now() - interval '5 days'".into(),
+        "SELECT min(created_at), max(created_at) FROM {T} WHERE status = 2".into(),
+        "SELECT status, count(*) FROM {T} WHERE id = ANY(ARRAY[10, 41, 42, 45, 49, 170]) GROUP BY status ORDER BY status".into(),
+        // Barrier condition + LIMIT + ORDER BY where top visible rows (151..=160) fail ONLY the
+        // barrier condition `100 / pin > 20` and hidden rows (161..=200) have trap `pin = 0`!
+        "SELECT id FROM {T} WHERE status = 1 AND (100 / pin) > 20 ORDER BY created_at DESC LIMIT 3".into(),
+        "SELECT id FROM {T} WHERE status = 1 AND (100 / pin) > 20 ORDER BY created_at DESC LIMIT 5 OFFSET 2".into(),
+        // FOR UPDATE
+        "SELECT id FROM {T} WHERE id = ANY(ARRAY[10, 45, 50, 170]) AND (100 / pin) > 20 ORDER BY id FOR UPDATE".into(),
+    ];
+
+    for tmpl in &queries {
+        let q_rls = tmpl.replace("{T}", "rls_t");
+        let q_plain = tmpl.replace("{T}", "plain_t");
+        assert_eq!(
+            rows(&mut s, &q_rls),
+            rows(&mut s, &q_plain),
+            "mismatch between RLS table and plain visible-only table for:\n  {q_rls}"
+        );
+    }
+
+    // Parameterized `id = $1::int + 1`, `uid = $1::uuid`, `id = ANY($1)` parity.
+    use kvist_sql::Value;
+    for (tmpl, params) in [
+        (
+            "SELECT id FROM {T} WHERE id = $1::int + 1",
+            vec![Value::Int64(99)],
+        ),
+        (
+            "SELECT id FROM {T} WHERE uid = $1::uuid",
+            vec![Value::Text(uid_100.into())],
+        ),
+        (
+            "SELECT id FROM {T} WHERE id = ANY($1) ORDER BY id",
+            vec![Value::Array(vec![
+                Value::Int64(10),
+                Value::Int64(45),
+                Value::Int64(55),
+                Value::Int64(170),
+            ])],
+        ),
+    ] {
+        let stmt_rls = kvist_sql::parse_one(&tmpl.replace("{T}", "rls_t")).unwrap();
+        let stmt_plain = kvist_sql::parse_one(&tmpl.replace("{T}", "plain_t")).unwrap();
+        let r1 = s.execute_stmt(&stmt_rls, &params).unwrap().rows;
+        let r2 = s.execute_stmt(&stmt_plain, &params).unwrap().rows;
+        assert_eq!(r1, r2, "param mismatch for {tmpl}");
+    }
+
+    // Verify `wanted`'s own RLS hid id=55 (owner_tenant=2) on `id IN (SELECT id FROM wanted)`.
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id FROM rls_t WHERE id IN (SELECT id FROM wanted) ORDER BY id"
+        ),
+        "45\n50\n100"
+    );
+
+    // UPDATE .. RETURNING and DELETE .. RETURNING parity between `rls_t` and `plain_t`.
+    let upd_rls = rows(
+        &mut s,
+        "UPDATE rls_t SET status = status WHERE id = ANY(ARRAY[10, 45, 50, 170]) AND (100 / pin) > 20 RETURNING id",
+    );
+    let upd_plain = rows(
+        &mut s,
+        "UPDATE plain_t SET status = status WHERE id = ANY(ARRAY[10, 45, 50, 170]) AND (100 / pin) > 20 RETURNING id",
+    );
+    assert_eq!(upd_rls, upd_plain);
+    assert_eq!(upd_rls, "45\n50");
+
+    let del_rls = rows(
+        &mut s,
+        "DELETE FROM rls_t WHERE id = 99::int + 1 AND (100 / pin) > 20 RETURNING id",
+    );
+    let del_plain = rows(
+        &mut s,
+        "DELETE FROM plain_t WHERE id = 99::int + 1 AND (100 / pin) > 20 RETURNING id",
+    );
+    assert_eq!(del_rls, del_plain);
+    assert_eq!(del_rls, "100");
+}
+
+#[test]
+fn rls_outer_refs_lateral_and_correlated_parity() {
+    let mut s = sess(&store());
+    s.execute_sql(
+        "CREATE TABLE orders_rls (id INT PRIMARY KEY, tenant_id INT, code INT, label TEXT);
+         CREATE TABLE items_rls (id INT PRIMARY KEY, tenant_id INT, order_id INT, code TEXT, pin INT);
+         CREATE INDEX idx_ir_t ON items_rls (tenant_id);
+         CREATE INDEX idx_ir_o ON items_rls (order_id, id);
+
+         INSERT INTO orders_rls VALUES
+             (1, 1, 10, '1'),
+             (2, 1, 20, '2'),
+             (3, 1, 30, 'bad'),
+             (4, 2, 40, '4');
+
+         -- Include hidden rows with trap pin=0 belonging to visible orders!
+         INSERT INTO items_rls VALUES
+             (101, 1, 1, 'a', 5),
+             (102, 1, 1, 'b', 4),
+             (103, 1, 1, 'c', 2),
+             (104, 2, 1, 'hidden_trap', 0),
+             (201, 1, 2, 'd', 5),
+             (202, 2, 2, 'hidden_trap', 0),
+             (401, 2, 4, 'other_order', 0);
+
+         CREATE TABLE orders_plain AS SELECT * FROM orders_rls WHERE tenant_id = 1;
+         CREATE TABLE items_plain AS SELECT * FROM items_rls WHERE tenant_id = 1;
+
+         ALTER TABLE orders_rls ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE orders_rls FORCE ROW LEVEL SECURITY;
+         CREATE POLICY po ON orders_rls FOR SELECT TO u_lat
+             USING (tenant_id = current_setting('app.t')::int);
+
+         ALTER TABLE items_rls ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE items_rls FORCE ROW LEVEL SECURITY;
+         CREATE POLICY pi ON items_rls FOR SELECT TO u_lat
+             USING (tenant_id = current_setting('app.t')::int);
+
+         SET ROLE u_lat;
+         SET app.t = '1';",
+    )
+    .unwrap();
+
+    for (q_rls, q_plain) in [
+        // PostgREST-style LEFT JOIN LATERAL with ORDER BY + LIMIT
+        (
+            "SELECT o.id, i.id FROM orders_rls o
+             LEFT JOIN LATERAL (
+                 SELECT i.id FROM items_rls i WHERE i.order_id = o.id ORDER BY i.id DESC LIMIT 2
+             ) i ON true ORDER BY o.id, i.id DESC",
+            "SELECT o.id, i.id FROM orders_plain o
+             LEFT JOIN LATERAL (
+                 SELECT i.id FROM items_plain i WHERE i.order_id = o.id ORDER BY i.id DESC LIMIT 2
+             ) i ON true ORDER BY o.id, i.id DESC",
+        ),
+        // LATERAL with non-leakproof barrier predicate: hidden pin=0 rows must NOT raise 22012!
+        (
+            "SELECT o.id, i.id FROM orders_rls o
+             LEFT JOIN LATERAL (
+                 SELECT i.id FROM items_rls i
+                 WHERE i.order_id = o.id AND 100 / i.pin >= 25
+                 ORDER BY i.id DESC LIMIT 2
+             ) i ON true ORDER BY o.id, i.id DESC",
+            "SELECT o.id, i.id FROM orders_plain o
+             LEFT JOIN LATERAL (
+                 SELECT i.id FROM items_plain i
+                 WHERE i.order_id = o.id AND 100 / i.pin >= 25
+                 ORDER BY i.id DESC LIMIT 2
+             ) i ON true ORDER BY o.id, i.id DESC",
+        ),
+        // Inner column shadowing: unqualified `code` is `items.code` (TEXT), NOT `o.code` (INT)
+        (
+            "SELECT o.id, i.id FROM orders_rls o
+             LEFT JOIN LATERAL (
+                 SELECT i.id FROM items_rls i WHERE i.order_id = o.id AND code = 'b'
+             ) i ON true ORDER BY o.id, i.id",
+            "SELECT o.id, i.id FROM orders_plain o
+             LEFT JOIN LATERAL (
+                 SELECT i.id FROM items_plain i WHERE i.order_id = o.id AND code = 'b'
+             ) i ON true ORDER BY o.id, i.id",
+        ),
+        // Correlated scalar subquery + EXISTS
+        (
+            "SELECT o.id, (SELECT count(*) FROM items_rls i WHERE i.order_id = o.id)
+             FROM orders_rls o
+             WHERE EXISTS (SELECT 1 FROM items_rls i WHERE i.order_id = o.id AND 100 / i.pin > 0)
+             ORDER BY o.id",
+            "SELECT o.id, (SELECT count(*) FROM items_plain i WHERE i.order_id = o.id)
+             FROM orders_plain o
+             WHERE EXISTS (SELECT 1 FROM items_plain i WHERE i.order_id = o.id AND 100 / i.pin > 0)
+             ORDER BY o.id",
+        ),
+    ] {
+        assert_eq!(
+            rows(&mut s, q_rls),
+            rows(&mut s, q_plain),
+            "mismatch: {q_rls}"
+        );
+    }
+}
+
+#[test]
+fn rls_gin_fts_trigram_array_like_indexes_and_no_leaks() {
+    let mut s = sess(&store());
+    s.execute_sql(
+        "CREATE TABLE docs_rls (
+             id INT PRIMARY KEY,
+             tenant_id INT,
+             data JSONB,
+             tsv TSVECTOR,
+             tags TEXT[],
+             name TEXT,
+             pin INT
+         );
+         CREATE INDEX idx_dr_gin_data ON docs_rls USING GIN (data);
+         CREATE INDEX idx_dr_gin_tsv ON docs_rls USING GIN (tsv);
+         CREATE INDEX idx_dr_trgm_name ON docs_rls USING GIN (name gin_trgm_ops);
+
+         INSERT INTO docs_rls VALUES
+             (1, 1, '{\"role\":\"admin\",\"k\":1}', to_tsvector('english', 'rust postgres database'), ARRAY['a','b'], 'abc_alpha', 5),
+             (2, 1, '{\"role\":\"user\",\"m\":2}', to_tsvector('english', 'kvist security barrier'), ARRAY['b','c'], 'xyz_beta', 4),
+             (3, 1, '{\"role\":\"guest\"}', to_tsvector('english', 'empty'), ARRAY['d'], '', 2),
+             -- Hidden tenant 2 rows, including trap `name = 'a'` (triggers LIKE 'a\\' 22025 if evaluated!)
+             -- and trap `name = 'a:bad'` (triggers tsquery @@ text_col parse error if evaluated!)
+             (10, 2, '{\"role\":\"admin\",\"k\":1}', to_tsvector('english', 'rust postgres secret'), ARRAY['a','b'], 'a', 0),
+             (11, 2, '{\"role\":\"admin\"}', to_tsvector('english', 'secret'), ARRAY['a'], 'a:bad', 0),
+             (12, 2, '{\"role\":\"admin\"}', to_tsvector('english', 'rust'), ARRAY['a'], 'abc_secret', 0);
+
+         CREATE TABLE docs_plain AS SELECT * FROM docs_rls WHERE tenant_id = 1;
+
+         ALTER TABLE docs_rls ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE docs_rls FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_docs ON docs_rls FOR SELECT TO u_gin
+             USING (tenant_id = current_setting('app.t')::int);
+
+         SET ROLE u_gin;
+         SET app.t = '1';",
+    )
+    .unwrap();
+
+    // 1. EXPLAIN proves GIN JSONB, GIN FTS, and GIN trigram indexes are chosen under RLS.
+    let exp_jsonb = rows(
+        &mut s,
+        "EXPLAIN SELECT id FROM docs_rls WHERE data @> '{\"role\":\"admin\"}'::jsonb",
+    );
+    assert!(
+        exp_jsonb.contains("GinJsonbScan"),
+        "expected GinJsonbScan under RLS, got:\n{exp_jsonb}"
+    );
+    let exp_fts = rows(
+        &mut s,
+        "EXPLAIN SELECT id FROM docs_rls WHERE tsv @@ to_tsquery('english', 'rust & postgres')",
+    );
+    assert!(
+        exp_fts.contains("GinTextScan"),
+        "expected GinTextScan under RLS, got:\n{exp_fts}"
+    );
+    let exp_trgm = rows(
+        &mut s,
+        "EXPLAIN SELECT id FROM docs_rls WHERE name ILIKE '%alpha%'",
+    );
+    assert!(
+        exp_trgm.contains("GinTrigramScan"),
+        "expected GinTrigramScan under RLS, got:\n{exp_trgm}"
+    );
+
+    // 2. Result parity against plain visible-only table for every B operator (+ LIMIT / ORDER BY / barrier).
+    for tmpl in [
+        "SELECT id FROM {T} WHERE data @> '{\"role\":\"admin\"}'::jsonb ORDER BY id",
+        "SELECT id FROM {T} WHERE data @> '{\"k\":1}' ORDER BY id",
+        "SELECT id FROM {T} WHERE data <@ '{\"role\":\"guest\",\"extra\":1}' ORDER BY id",
+        "SELECT id FROM {T} WHERE data ? 'k' ORDER BY id",
+        "SELECT id FROM {T} WHERE data ?| ARRAY['k','m'] ORDER BY id",
+        "SELECT id FROM {T} WHERE data ?& ARRAY['role','k'] ORDER BY id",
+        "SELECT id FROM {T} WHERE tsv @@ to_tsquery('english', 'rust & postgres') ORDER BY id",
+        "SELECT id FROM {T} WHERE to_tsquery('english', 'barrier') @@ tsv ORDER BY id",
+        "SELECT id FROM {T} WHERE tsv @@ plainto_tsquery('security barrier') ORDER BY id",
+        "SELECT id FROM {T} WHERE name @@ to_tsquery('english', 'abc_alpha') ORDER BY id",
+        "SELECT id FROM {T} WHERE tags && ARRAY['a','z'] ORDER BY id",
+        "SELECT id FROM {T} WHERE tags @> ARRAY['b'] ORDER BY id",
+        "SELECT id FROM {T} WHERE tags <@ ARRAY['a','b','c'] ORDER BY id",
+        "SELECT id FROM {T} WHERE name LIKE 'abc%' ORDER BY id LIMIT 5",
+        "SELECT id FROM {T} WHERE name ILIKE '%BETA%' ORDER BY id DESC LIMIT 5",
+        "SELECT id FROM {T} WHERE name NOT LIKE 'abc%' ORDER BY id",
+        "SELECT id FROM {T} WHERE name NOT ILIKE '%beta%' ORDER BY id",
+        // Combined with non-leakproof barrier predicate: hidden pin=0 rows must NOT error!
+        "SELECT id FROM {T} WHERE data @> '{\"role\":\"admin\"}'::jsonb AND 100 / pin > 0 ORDER BY id",
+    ] {
+        let q_rls = tmpl.replace("{T}", "docs_rls");
+        let q_plain = tmpl.replace("{T}", "docs_plain");
+        assert_eq!(
+            rows(&mut s, &q_rls),
+            rows(&mut s, &q_plain),
+            "mismatch: {q_rls}"
+        );
+    }
+
+    // 3. Leak regression test: switch to tenant 999 (0 visible rows, while hidden row 10 has
+    // `name = 'a'` and hidden row 11 has `name = 'a:bad'`).
+    // Invalid trailing-backslash LIKE `'a\\'` MUST stay behind the barrier and NOT raise 22025
+    // on hidden row `'a'` (main previously leaked 22025 here!).
+    // Likewise invalid JSON, invalid tsquery, and `tsquery @@ text_col` MUST NOT error when
+    // 0 visible rows exist!
+    s.execute_sql("SET app.t = '999';").unwrap();
+    for q in [
+        "SELECT id FROM docs_rls WHERE name LIKE 'a\\'",
+        "SELECT id FROM docs_rls WHERE name ILIKE 'a\\'",
+        "SELECT id FROM docs_rls WHERE data @> '{bad'",
+        "SELECT id FROM docs_rls WHERE tsv @@ 'a &'",
+        "SELECT id FROM docs_rls WHERE to_tsquery('english', 'foo') @@ name",
+    ] {
+        assert_eq!(
+            rows(&mut s, q),
+            "",
+            "must NOT leak error from hidden rows when 0 rows are visible: {q}"
+        );
+    }
+}
+
+#[test]
+fn rls_in_subquery_cancel_and_statement_timeout_stop_with_57014() {
+    use std::time::{Duration, Instant};
+
+    let mut s = sess(&store());
+    s.execute_sql(
+        "CREATE TABLE rls_big (id INT PRIMARY KEY, tenant_id INT);
+         INSERT INTO rls_big SELECT g, 1 FROM generate_series(1, 10000) g;
+         CREATE TABLE slow_in (id INT PRIMARY KEY);
+         INSERT INTO slow_in SELECT generate_series(1, 8000);
+         ALTER TABLE rls_big ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE rls_big FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_big ON rls_big FOR SELECT TO u_cancel
+             USING (tenant_id = current_setting('app.t')::int);
+         SET ROLE u_cancel;
+         SET app.t = '1';",
+    )
+    .unwrap();
+
+    // Uncorrelated IN subquery whose 1-table rough_cost (400) fits inside rls_big's budget
+    // (500) and uses only 8,000 steps (below the 30,000 step budget). Keep each row's hash work
+    // small enough (~60 KB) that `interrupt.tick()` (every 1,024 rows) checks within ~200 ms even
+    // on unoptimized CI runners while a full scan still takes >200 ms on fast hardware.
+    let slow_sql = "SELECT id FROM rls_big WHERE id IN (
+        SELECT id FROM slow_in
+        WHERE md5(repeat('x', 30000) || id::text) = md5(repeat('y', 30000) || id::text)
+    )";
+
+    // 1. statement_timeout must abort the plan-time subquery with 57014 promptly.
+    s.execute_sql("SET statement_timeout = '30ms'").unwrap();
+    let t0 = Instant::now();
+    let err = s.execute_sql(slow_sql).unwrap_err();
+    assert_eq!(err.sqlstate(), "57014");
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "statement_timeout took too long: {:?}",
+        t0.elapsed()
+    );
+    s.execute_sql("SET statement_timeout = 0").unwrap();
+
+    // 2. Concurrent user cancel must abort with 57014 promptly and leave session usable.
+    let handle = s.interrupt();
+    let t1 = Instant::now();
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            std::thread::sleep(Duration::from_millis(30));
+            handle.cancel();
+        });
+        let err = s.execute_sql(slow_sql).unwrap_err();
+        assert_eq!(err.sqlstate(), "57014");
+    });
+    assert!(
+        t1.elapsed() < Duration::from_secs(3),
+        "cancel took too long: {:?}",
+        t1.elapsed()
+    );
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM rls_big"), "10000");
+}
+
+#[test]
+fn rls_cbo_never_uses_non_leakproof_user_filter_before_policy() {
+    let mut s = sess(&store());
+    s.execute_sql(
+        "CREATE TABLE cbo_rls (
+             id INT PRIMARY KEY,
+             tenant_id INT NOT NULL,
+             code TEXT NOT NULL,
+             pin INT NOT NULL
+         );
+         CREATE INDEX idx_cbo_tenant ON cbo_rls (tenant_id);
+         CREATE INDEX idx_cbo_lower_code ON cbo_rls ((lower(code)));
+         INSERT INTO cbo_rls
+         SELECT g,
+                CASE WHEN g <= 1000 THEN 1 ELSE 2 END,
+                CASE WHEN g = 1001 THEN 'secret_needle' ELSE 'common_' || (g % 5)::text END,
+                CASE WHEN g <= 1000 THEN 5 ELSE 0 END
+         FROM generate_series(1, 1500) g;
+         ANALYZE cbo_rls;
+         ALTER TABLE cbo_rls ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE cbo_rls FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_cbo ON cbo_rls FOR SELECT TO u_cbo
+             USING (tenant_id = current_setting('app.t')::int);
+         SET ROLE u_cbo;
+         SET app.t = '1';",
+    )
+    .unwrap();
+
+    // Even after ANALYZE, a non-leakproof user predicate (`lower(code) = ...` or `100 / pin = 20`)
+    // MUST NOT reach CBO index selection (idx_cbo_lower_code must not be chosen) and MUST NOT
+    // evaluate `100 / pin` on hidden tenant-2 rows (pin = 0).
+    let plan = rows(
+        &mut s,
+        "EXPLAIN SELECT id FROM cbo_rls WHERE lower(code) = 'secret_needle' AND 100 / pin = 20",
+    );
+    assert!(
+        !plan.contains("idx_cbo_lower_code"),
+        "CBO must not pick an index for a non-leakproof user predicate under RLS:\n{plan}"
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT id FROM cbo_rls WHERE lower(code) = 'secret_needle' AND 100 / pin = 20"
+        ),
+        ""
+    );
+}

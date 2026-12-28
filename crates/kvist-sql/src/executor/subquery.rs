@@ -515,7 +515,8 @@ impl Session {
         if matches!(
             e,
             SqlError::ColumnNotRead { .. } | SqlError::Store(_) | SqlError::OutOfMemory(_)
-        ) {
+        ) || matches!(e.sqlstate(), "40001" | "40P01")
+        {
             return Err(e);
         }
         self.interrupt.check()?;

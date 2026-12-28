@@ -176,6 +176,7 @@ pub(super) struct TopKScanParams<'a> {
     pub(super) columns: Option<&'a Columns<'a>>,
     pub(super) base: &'a ScanPlan,
     pub(super) where_clause: Option<&'a Expr>,
+    pub(super) barrier_prefix: usize,
     pub(super) order_by: &'a [OrderByExpr],
     pub(super) limit: usize,
     /// Do rows that tie stay in the order of the table, whatever `base` is?
@@ -511,7 +512,8 @@ impl Session {
         if let Some(wc) = p.where_clause {
             split_and_conjuncts(wc, &mut conjuncts);
         }
-        let conditions = self.compile_conditions(conjuncts, p.names, p.params, None);
+        let conditions =
+            self.compile_conditions_guarded(conjuncts, p.names, p.params, None, p.barrier_prefix);
         let compiled_order: Vec<Option<CompiledExpr>> = resolved_order
             .iter()
             .map(|e| compile_expr(e, p.names, p.params))

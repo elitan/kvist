@@ -5939,17 +5939,40 @@ impl Session {
             .filter(|p| !rls::rls_needs_eval_row(p))
             .map(|p| self.resolve_condition(p, "POLICY", &names, &types, &CteMap::new()))
             .transpose()?;
-        let combined_plan_where = match (rls_for_plan.as_deref(), where_clause.filter(|_| is_alone))
-        {
-            (Some(r), Some(w)) => Some(Expr::Binary {
-                left: Box::new(r.clone()),
-                op: BinaryOp::And,
-                right: Box::new(w.clone()),
-            }),
-            (Some(r), None) => Some(r.clone()),
+        // When RLS is active, only leakproof user WHERE conjuncts may join the policy for index
+        // planning (non-leakproof predicates stay strictly after RLS in the row loop).
+        let plan_user_where = match (rls_filter, where_clause.filter(|_| is_alone)) {
+            (Some(rls_p), Some(w)) => {
+                let in_subquery_budget = if rls::has_in_subquery(w) {
+                    self.rls_in_subquery_budget(
+                        &planning,
+                        schema,
+                        alias,
+                        rls_for_plan.as_deref(),
+                        rls::rls_needs_eval_row(rls_p),
+                        params,
+                        &[],
+                    )?
+                } else {
+                    None
+                };
+                let ctx = rls::RlsSplitCtx {
+                    session: self,
+                    names: &names,
+                    types: &types,
+                    outer: &[],
+                    params,
+                    ctes: Some(ctes),
+                    allow_subquery_eval: true,
+                    in_subquery_budget,
+                };
+                rls::split_where_for_rls(Some(w), &ctx)?.leakproof_user
+            }
             (None, Some(w)) => Some(w.clone()),
-            (None, None) => None,
+            (_, None) => None,
         };
+        let combined_plan_where =
+            rls::combine_rls_and_where(rls_for_plan.map(Cow::into_owned), plan_user_where.as_ref());
         let scan_where = combined_plan_where
             .as_ref()
             .filter(|_| is_alone)
@@ -6005,6 +6028,7 @@ impl Session {
                     params,
                     ctes,
                     true,
+                    0,
                 )?
             }
             _ => None,
@@ -7377,21 +7401,67 @@ impl Session {
 
         let qual = alias.clone().unwrap_or_else(|| schema.name.clone());
         let rls_pred = self.rls_using_predicate(&schema, &qual, rls::RlsCommand::Select)?;
-        // Bail out to `exec_select` -> `scan_table` if the RLS policy uses subqueries/UDFs OR if
-        // there is also a user `WHERE` clause (preserving strict security-barrier evaluation so
-        // leaky predicates like `1 / pin = 1` never run when RLS evaluates to false or NULL).
-        if rls_pred
-            .as_ref()
-            .is_some_and(|p| sel.where_clause.is_some() || rls::rls_needs_eval_row(p))
-        {
-            return Ok(None);
-        }
         let col_bindings: Vec<(Option<String>, String)> = schema
             .columns
             .iter()
             .map(|c| (Some(qual.clone()), c.name.clone()))
             .collect();
         let col_types: Vec<DataType> = schema.columns.iter().map(|c| c.data_type.clone()).collect();
+        let view = self.base_view()?;
+        let stats_lookup = self.stats_lookup();
+        let planning = Planning {
+            view: &view,
+            env: &RowEnv::empty(params, &self.branch),
+            interrupt: &self.interrupt,
+            max_lookup_cost: u64::MAX,
+            known_rows: &[],
+            stats: Some(&stats_lookup),
+        };
+        // Bail out to `exec_select` -> `scan_table` if the RLS policy uses subqueries/UDFs OR if
+        // any user `WHERE` conjunct is non-leakproof (preserving strict security-barrier evaluation
+        // so leaky predicates like `1 / pin = 1` never run on hidden rows).
+        let rls_split = if let Some(p) = &rls_pred {
+            if rls::rls_needs_eval_row(p)
+                || (rls::force_old_rls_eval() && sel.where_clause.is_some())
+            {
+                return Ok(None);
+            }
+            let in_subquery_budget = if run
+                && sel.where_clause.as_ref().is_some_and(rls::has_in_subquery)
+            {
+                let empty_ctes = CteMap::new();
+                let rls_res =
+                    self.resolve_condition(p, "POLICY", &col_bindings, &col_types, &empty_ctes)?;
+                self.rls_in_subquery_budget(
+                    &planning,
+                    &schema,
+                    alias.as_deref(),
+                    Some(&rls_res),
+                    false,
+                    params,
+                    &[],
+                )?
+            } else {
+                None
+            };
+            let ctx = rls::RlsSplitCtx {
+                session: self,
+                names: &col_bindings,
+                types: &col_types,
+                outer: &[],
+                params,
+                ctes: Some(ctes),
+                allow_subquery_eval: run,
+                in_subquery_budget,
+            };
+            let split = rls::split_where_for_rls(sel.where_clause.as_ref(), &ctx)?;
+            if split.has_barrier_user {
+                return Ok(None);
+            }
+            Some(split)
+        } else {
+            None
+        };
         let resolved = self.resolve_select(sel, &col_bindings, &col_types, ctes)?;
         let sel = &*resolved;
 
@@ -7435,44 +7505,72 @@ impl Session {
         };
         let grouping = Grouping::new(&group_by, &col_bindings);
 
-        let combined_where = rls::combine_rls_and_where(rls_pred, sel.where_clause.as_ref());
-        let where_clause = match &combined_where {
-            Some(wc) => {
-                Some(self.resolve_condition(wc, "WHERE", &col_bindings, &col_types, ctes)?)
-            }
-            None => None,
+        let effective_user_where = match &rls_split {
+            Some(split) => split.leakproof_user.as_ref(),
+            None => sel.where_clause.as_ref(),
         };
-        let view = self.base_view()?;
-        let stats_lookup = self.stats_lookup();
-        let planning = Planning {
-            view: &view,
-            env: &RowEnv::empty(params, &self.branch),
-            interrupt: &self.interrupt,
-            max_lookup_cost: u64::MAX,
-            known_rows: &[],
-            stats: Some(&stats_lookup),
+        let (where_clause, own_where_for_known, known, barrier_prefix) = if let Some(pred) =
+            rls_pred.as_ref()
+        {
+            // Keep policy conjuncts strictly on the left and count them AFTER index/session
+            // folding so `plan_ends` / `ordered::run` never reorder user predicates ahead of
+            // the policy.
+            let empty_ctes = CteMap::new();
+            let rls_res =
+                self.resolve_condition(pred, "POLICY", &col_bindings, &col_types, &empty_ctes)?;
+            let rls_idx = self.condition_for_indexes((&schema, &qual), &rls_res, params);
+            let rls_folded = self.fold_stable_session(&rls_idx, params).into_owned();
+            let prefix = rls::count_and_conjuncts(&rls_folded);
+            let user_folded = match effective_user_where {
+                Some(wc) => {
+                    let user_res =
+                        self.resolve_condition(wc, "WHERE", &col_bindings, &col_types, ctes)?;
+                    let user_idx = self.condition_for_indexes((&schema, &qual), &user_res, params);
+                    Some(self.fold_stable_session(&user_idx, params).into_owned())
+                }
+                None => None,
+            };
+            (
+                rls::combine_rls_and_where(Some(rls_folded), user_folded.as_ref()).map(Cow::Owned),
+                None,
+                None,
+                prefix,
+            )
+        } else {
+            let resolved_where = match effective_user_where {
+                Some(wc) => {
+                    Some(self.resolve_condition(wc, "WHERE", &col_bindings, &col_types, ctes)?)
+                }
+                None => None,
+            };
+            let own_where = resolved_where.as_deref();
+            let known = match own_where {
+                Some(wc) if has_real_subquery(wc) => {
+                    let target = Target {
+                        table: &schema,
+                        alias: alias.as_deref(),
+                        names: &col_bindings,
+                        types: &col_types,
+                    };
+                    self.with_known_values(&planning, target, wc, ctes, run)?
+                }
+                _ => None,
+            };
+            let for_indexes = |c: &Expr| -> Expr {
+                let c = self.condition_for_indexes((&schema, &qual), c, params);
+                match self.fold_stable_session(&c, params) {
+                    Cow::Borrowed(_) => c.into_owned(),
+                    Cow::Owned(folded) => folded,
+                }
+            };
+            let folded = known.as_ref().or(own_where).map(for_indexes);
+            (
+                folded.map(Cow::Owned),
+                resolved_where.map(Cow::into_owned),
+                known,
+                0,
+            )
         };
-        let own_where = where_clause.as_deref();
-        let known = match own_where {
-            Some(wc) if has_real_subquery(wc) => {
-                let target = Target {
-                    table: &schema,
-                    alias: alias.as_deref(),
-                    names: &col_bindings,
-                    types: &col_types,
-                };
-                self.with_known_values(&planning, target, wc, ctes, run)?
-            }
-            _ => None,
-        };
-        let for_indexes = |c| {
-            let c = self.condition_for_indexes((&schema, &qual), c, params);
-            match self.fold_stable_session(&c, params) {
-                Cow::Borrowed(_) => c,
-                Cow::Owned(folded) => Cow::Owned(folded),
-            }
-        };
-        let where_clause = known.as_ref().or(own_where).map(for_indexes);
         let filter = where_clause.as_deref();
         // The general path runs other subqueries.
         if filter.is_some_and(has_real_subquery) {
@@ -7482,8 +7580,13 @@ impl Session {
         let count_only =
             index_count::is_count_only_agg(&schema, alias, filter, &agg_exprs, &group_by);
         let mut source = self.plan_agg_source(&schema, alias, filter, count_only, params)?;
-        if let Some(own) = known.as_ref().and(own_where).map(for_indexes)
-            && let Some(AggSource::Scan(plan, _) | AggSource::Lookup(plan, _)) = &source
+        if let Some(own) = known.as_ref().and(own_where_for_known.as_ref()).map(|c| {
+            let c = self.condition_for_indexes((&schema, &qual), c, params);
+            match self.fold_stable_session(&c, params) {
+                Cow::Borrowed(_) => c,
+                Cow::Owned(folded) => Cow::Owned(folded),
+            }
+        }) && let Some(AggSource::Scan(plan, _) | AggSource::Lookup(plan, _)) = &source
         {
             // The general path can use an index for the other conditions.
             let own = plan_table_scan(&planning, &schema, alias, Some(&own), &[], None)?;
@@ -7494,7 +7597,13 @@ impl Session {
             }
         }
         let ends = match group_by.is_empty() && !matches!(source, Some(AggSource::IndexCount(_))) {
-            true => self.plan_ends((&schema, alias), filter, &agg_exprs, source.as_ref())?,
+            true => self.plan_ends(
+                (&schema, alias),
+                filter,
+                barrier_prefix,
+                &agg_exprs,
+                source.as_ref(),
+            )?,
             false => None,
         };
         if source.is_none() && ends.is_none() {
@@ -7506,7 +7615,13 @@ impl Session {
             Some(wc) => {
                 let mut conjuncts = Vec::new();
                 split_and_conjuncts(wc, &mut conjuncts);
-                let ordered = self.compile_conditions(conjuncts, &col_bindings, params, None);
+                let ordered = self.compile_conditions_guarded(
+                    conjuncts,
+                    &col_bindings,
+                    params,
+                    None,
+                    barrier_prefix,
+                );
                 let mut checks = Vec::with_capacity(ordered.len());
                 for (_, c) in &ordered {
                     let Some(check) = join_groups::row_expr(c, &col_bindings, params) else {
@@ -7516,6 +7631,9 @@ impl Session {
                     checks.push(check);
                 }
                 let all_compiled = checks.iter().all(|c| c.0.is_some());
+                // Every user conjunct here is proven leakproof (`!has_barrier_user`), and `checks`
+                // already has the RLS policy strictly on the left (`barrier_prefix`). Keeping
+                // `StreamingWhere::Compiled` preserves the compiled lone-worker fast path (#436).
                 if all_compiled
                     && let Some(combined) = checks
                         .iter()
@@ -9927,37 +10045,10 @@ impl Session {
         // When RLS is active, keep all columns decoded so policy predicates never see pruned NULLs,
         // and disable streaming (`offer`) so unfiltered rows are never streamed to the client.
         let used = used.filter(|_| !rls_active);
-        // Security barrier: if BOTH RLS and a user WHERE are present (or RLS uses subqueries/UDFs),
-        // keep `user_where` out of per-row scan filters (still allow index planning!) and let
-        // `exec_select` run `user_where` AFTER RLS has filtered out hidden rows.
-        let barrier_split = rls_active && (where_clause.is_some() || rls_needs_eval);
-        let plan_where_owned = if !rls_needs_eval {
-            rls::combine_rls_and_where(rls_pred.clone(), where_clause)
-        } else {
-            where_clause.cloned()
-        };
-        let scan_filter_owned = if barrier_split {
-            rls_pred.as_ref().filter(|_| !rls_needs_eval).cloned()
-        } else {
-            plan_where_owned.clone()
-        };
-        let where_clause = match &plan_where_owned {
-            Some(wc) => Some(self.resolve_condition(wc, "WHERE", &names, &types, ctes)?),
-            None => None,
-        };
-        let scan_filter_resolved = match &scan_filter_owned {
-            Some(wc) if barrier_split => {
-                Some(self.resolve_condition(wc, "WHERE", &names, &types, &CteMap::new())?)
-            }
-            _ => None,
-        };
-        let limit_hint = limit_hint.filter(|_| {
-            !barrier_split && {
-                let condition = where_clause.as_deref();
-                !self.limit_depends_on_time(condition, order_by, (tbl, alias), params)
-            }
-        });
-        let by_position = self.has_positional_ctid(tbl, qual);
+        // Bind outer-row column values (for correlated subqueries / LATERAL) into literals
+        // so `plan_table_scan` can use PK/secondary indexes instead of O(N*M) SeqScans.
+        let outer = self.outer();
+        let binds = self.may_use_outer(&outer);
         let stats_lookup = self.stats_lookup();
         let planning = Planning {
             view,
@@ -9967,7 +10058,120 @@ impl Session {
             known_rows,
             stats: (!is_as_of).then_some(&stats_lookup as _),
         };
-        let own_where = where_clause.as_deref();
+        let empty_ctes_scan = CteMap::new();
+        let rls_resolved = match rls_pred.as_ref().filter(|_| !rls_needs_eval) {
+            Some(pred) => {
+                Some(self.resolve_condition(pred, "POLICY", &names, &types, &empty_ctes_scan)?)
+            }
+            None => None,
+        };
+        // Security barrier: split user `WHERE` conjuncts into leakproof vs barrier predicates.
+        // Only leakproof user conjuncts may join `rls_pred` (policy strictly on the LEFT) for
+        // index selection, ordered/LIMIT walks, top-K, and parallel scans. Any non-leakproof user
+        // conjunct (or subquery/UDF policy) stays behind the barrier and runs strictly AFTER RLS.
+        let rls_split = if rls_active {
+            let split_outer: &[OuterRow] = if binds { &outer } else { &[] };
+            let in_subquery_budget =
+                if outer.is_empty() && where_clause.is_some_and(rls::has_in_subquery) {
+                    self.rls_in_subquery_budget(
+                        &planning,
+                        tbl,
+                        alias,
+                        rls_resolved.as_deref(),
+                        rls_needs_eval,
+                        params,
+                        split_outer,
+                    )?
+                } else {
+                    None
+                };
+            let ctx = rls::RlsSplitCtx {
+                session: self,
+                names: &names,
+                types: &types,
+                outer: split_outer,
+                params,
+                ctes: Some(ctes),
+                allow_subquery_eval: true,
+                in_subquery_budget,
+            };
+            Some(rls::split_where_for_rls(where_clause, &ctx)?)
+        } else {
+            None
+        };
+        let has_barrier_user = rls_split.as_ref().is_some_and(|s| s.has_barrier_user);
+        let barrier_split = rls_active
+            && (rls_needs_eval
+                || has_barrier_user
+                || (rls::force_old_rls_eval() && where_clause.is_some()));
+        // When RLS is active without `rls_needs_eval`, fold policy + leakproof user WHERE ONCE so
+        // `barrier_prefix` is the exact top-level AND conjunct count of the policy after index
+        // folding, keeping policy strictly left of all user predicates without double resolution.
+        let (rls_combined_idx, barrier_prefix) =
+            if let (Some(rls_res), Some(split)) = (&rls_resolved, &rls_split) {
+                let rls_for_idx = if matches!(
+                    &**rls_res,
+                    Expr::Binary {
+                        left,
+                        op: BinaryOp::Eq
+                            | BinaryOp::Neq
+                            | BinaryOp::Lt
+                            | BinaryOp::Lte
+                            | BinaryOp::Gt
+                            | BinaryOp::Gte,
+                        right,
+                    } if matches!(&**left, Expr::Identifier(_) | Expr::CompoundIdent(_))
+                        && matches!(&**right, Expr::Literal(_))
+                ) {
+                    rls_res.as_ref().clone()
+                } else {
+                    self.condition_for_indexes((tbl, qual), rls_res, params)
+                        .into_owned()
+                };
+                let prefix = rls::count_and_conjuncts(&rls_for_idx);
+                let user_for_idx = match &split.leakproof_user {
+                    Some(uw) => {
+                        let user_res =
+                            self.resolve_condition(uw, "WHERE", &names, &types, &empty_ctes_scan)?;
+                        Some(
+                            self.condition_for_indexes((tbl, qual), &user_res, params)
+                                .into_owned(),
+                        )
+                    }
+                    None => None,
+                };
+                (
+                    rls::combine_rls_and_where(Some(rls_for_idx), user_for_idx.as_ref()),
+                    prefix,
+                )
+            } else {
+                (None, 0)
+            };
+        let resolved_other = if rls_combined_idx.is_none() {
+            let src = match &rls_split {
+                Some(split) => split.leakproof_user.as_ref(),
+                None => where_clause,
+            };
+            match src {
+                Some(wc) => Some(self.resolve_condition(
+                    wc,
+                    "WHERE",
+                    &names,
+                    &types,
+                    if rls_active { &empty_ctes_scan } else { ctes },
+                )?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let own_where = rls_combined_idx.as_ref().or(resolved_other.as_deref());
+        let limit_hint = limit_hint.filter(|_| {
+            !barrier_split && {
+                !self.limit_depends_on_time(own_where, order_by, (tbl, alias), params)
+            }
+        });
+        let by_position = self.has_positional_ctid(tbl, qual);
         let target = Target {
             table: tbl,
             alias,
@@ -9975,7 +10179,7 @@ impl Session {
             types: &types,
         };
         let known_where = match own_where {
-            Some(wc) if !by_position => {
+            Some(wc) if !by_position && !rls_active => {
                 self.with_known_values(&planning, target, wc, ctes, true)?
             }
             _ => None,
@@ -9985,14 +10189,14 @@ impl Session {
         let is_known_for_key = known_where.is_some()
             && own_where.is_some_and(|wc| known_values::has_operand(wc, target));
         let for_indexes = |c| self.condition_for_indexes((tbl, qual), c, params);
-        let where_clause = (known_where.as_ref().or(own_where)).map(for_indexes);
+        let where_clause = if rls_combined_idx.is_some() {
+            rls_combined_idx.as_ref().map(Cow::Borrowed)
+        } else {
+            (known_where.as_ref().or(own_where)).map(for_indexes)
+        };
         let where_clause = where_clause.as_deref();
-        // Bind outer-row column values (for correlated subqueries / LATERAL) into literals
-        // so `plan_table_scan` can use PK/secondary indexes instead of O(N*M) SeqScans.
-        let outer = self.outer();
         let reads = OuterReads::default();
         let bind = |e: &Expr| bind_outer_refs(e, tbl, alias, &outer, &reads);
-        let binds = self.may_use_outer(&outer);
         let bound_where = where_clause.filter(|_| binds).map(bind);
         let bound_order_by: Option<Vec<OrderByExpr>> = binds.then(|| {
             let bind = |o: &OrderByExpr| OrderByExpr {
@@ -10060,15 +10264,11 @@ impl Session {
         }
         // The rows that match, if all of the table has to be read for them. Conditions with values of
         // an enclosing query run later, which notes that the result depends on these.
-        let own_where = if barrier_split {
-            scan_filter_resolved
-                .as_deref()
-                .filter(|_| !by_position)
-                .map(|c| self.condition_for_indexes((tbl, qual), c, params))
+        let own_where = if barrier_split && rls_needs_eval {
+            None
         } else {
-            where_clause.filter(|_| !by_position).map(Cow::Borrowed)
+            where_clause.filter(|_| !by_position)
         };
-        let own_where = own_where.as_deref();
         let select = (asked.and_then(|a| a.select))
             .filter(|_| {
                 !rls_active
@@ -10087,7 +10287,7 @@ impl Session {
                 let from = (tbl, &names[..], &types[..]);
                 let may_have_sets = !is_as_of && (limit.is_none() || !own_order_by.is_empty());
                 let empty_ctes = CteMap::new();
-                let match_ctes = if barrier_split { &empty_ctes } else { ctes };
+                let match_ctes = if rls_active { &empty_ctes } else { ctes };
                 self.scan_matching(
                     from,
                     own_where,
@@ -10098,6 +10298,7 @@ impl Session {
                     params,
                     match_ctes,
                     may_have_sets,
+                    barrier_prefix,
                 )
             }
             _ => Ok(None),
@@ -10138,9 +10339,10 @@ impl Session {
         let walked = match &ordered {
             _ if barrier_split || first_part.is_some() || few.is_some() => None,
             // Rows that are read before a walk gives up count as read, too.
-            Some(scan) if !tracks_reads || scan.other.is_none() || scan.starts_at_lookup() => {
-                self.try_plan(|| ordered::run(self, scan, row_view, tbl, alias, wc, params))?
-            }
+            Some(scan) if !tracks_reads || scan.other.is_none() || scan.starts_at_lookup() => self
+                .try_plan(|| {
+                    ordered::run(self, scan, row_view, tbl, alias, wc, params, barrier_prefix)
+                })?,
             _ => None,
         };
         let mut where_done = walked.is_some();
@@ -10171,7 +10373,7 @@ impl Session {
             (None, None) => {
                 // Not for each row of an enclosing query again.
                 let known_keys = match wc {
-                    Some(_) if outer.is_empty() && few.is_none() => {
+                    Some(_) if !rls_active && outer.is_empty() && few.is_none() => {
                         let target = (tbl, qual);
                         self.plan_known_keys(target, Some(&base), wc, None, None, params, ctes)?
                     }
@@ -10203,6 +10405,7 @@ impl Session {
                             columns: columns_view.as_ref().map(|v| &v.columns),
                             base: &base,
                             where_clause: wc,
+                            barrier_prefix,
                             order_by,
                             limit: cap,
                             in_table_order: ordered.as_ref().is_some_and(|scan| scan.sorted),
@@ -10913,9 +11116,35 @@ impl Session {
         // Only if subqueries run for the rows that are left.
         ctes: Option<&CteMap>,
     ) -> Vec<Condition<'e>> {
+        self.compile_conditions_guarded(conjuncts, names, params, ctes, 0)
+    }
+
+    /// Like [`Self::compile_conditions`], keeping the first `barrier_prefix` conjuncts (an active
+    /// RLS policy) strictly in front so cheap-first reordering never moves any user predicate ahead
+    /// of the policy.
+    fn compile_conditions_guarded<'e>(
+        &self,
+        conjuncts: Vec<&'e Expr>,
+        names: &[(Option<String>, String)],
+        params: &[Value],
+        ctes: Option<&CteMap>,
+        barrier_prefix: usize,
+    ) -> Vec<Condition<'e>> {
         let mut conditions: Vec<Condition> = (conjuncts.into_iter())
             .map(|e| (compile_expr(e, names, params), e))
             .collect();
+        if barrier_prefix > 0 {
+            let split = barrier_prefix.min(conditions.len());
+            let rest = &mut conditions[split..];
+            if rest.len() >= 2
+                && rest
+                    .iter()
+                    .all(|(c, e)| c.is_some() || only_needs_row(e) && has_names(e, names))
+            {
+                rest.sort_by_cached_key(|(_, e)| !self.is_comparison(e, params));
+            }
+            return conditions;
+        }
         // A wrong name has to be reported, even if no row gets there. `cheapest_scan` does not read
         // more rows for the other ones that cannot wait.
         let can_wait = |(compiled, e): &Condition| {
@@ -13506,19 +13735,37 @@ impl Session {
                 let tables = ExplainTables {
                     find: &|name| tables.get(&name.to_ascii_lowercase()).cloned(),
                     condition: &|table, name, condition| {
+                        let names = column_bindings(table, name);
+                        let types = column_types(table);
                         let rls_pred =
                             self.rls_using_predicate(table, name, rls::RlsCommand::Select)?;
                         let combined = match rls_pred {
-                            Some(p) if !rls::rls_needs_eval_row(&p) => {
-                                rls::combine_rls_and_where(Some(p), condition)
+                            Some(p) => {
+                                let ctx = rls::RlsSplitCtx {
+                                    session: self,
+                                    names: &names,
+                                    types: &types,
+                                    outer: &[],
+                                    params,
+                                    ctes: None,
+                                    allow_subquery_eval: false,
+                                    in_subquery_budget: None,
+                                };
+                                let split = rls::split_where_for_rls(condition, &ctx)?;
+                                if !rls::rls_needs_eval_row(&p) {
+                                    rls::combine_rls_and_where(
+                                        Some(p),
+                                        split.leakproof_user.as_ref(),
+                                    )
+                                } else {
+                                    split.leakproof_user
+                                }
                             }
-                            _ => condition.cloned(),
+                            None => condition.cloned(),
                         };
                         let Some(condition) = combined else {
                             return Ok(None);
                         };
-                        let names = column_bindings(table, name);
-                        let types = column_types(table);
                         let resolved = self
                             .resolve_condition(&condition, "WHERE", &names, &types, &CteMap::new())
                             .ok();

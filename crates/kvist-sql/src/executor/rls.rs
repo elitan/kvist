@@ -547,14 +547,1475 @@ fn or_expr(a: Expr, b: Expr) -> Expr {
     }
 }
 
-/// Combine an optional RLS predicate on the LEFT of an optional user `WHERE` clause so the RLS
-/// predicate short-circuits first (acting as a security barrier against leaky predicates).
+/// Built-in scalar comparability classes whose comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`,
+/// `BETWEEN`, `IN`, `IS [NOT] DISTINCT FROM`, `ANY`/`ALL`) are total and infallible in Kvist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarClass {
+    Bool,
+    Numeric,
+    Text,
+    Bytea,
+    Uuid,
+    Inet,
+    TimePoint,
+    TimeOfDay,
+    Interval,
+}
+
+/// Cap on uncorrelated `IN (SELECT ...)` rows materialized into a constant `InList` for RLS.
+const MAX_RLS_IN_SUBQUERY_ROWS: usize = 10_000;
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn scalar_class(dt: &DataType) -> Option<ScalarClass> {
+    match dt {
+        DataType::Bool => Some(ScalarClass::Bool),
+        DataType::Int2
+        | DataType::Int4
+        | DataType::Int8
+        | DataType::Oid
+        | DataType::Float4
+        | DataType::Float8
+        | DataType::Numeric => Some(ScalarClass::Numeric),
+        DataType::Text => Some(ScalarClass::Text),
+        DataType::Bytea => Some(ScalarClass::Bytea),
+        DataType::Uuid => Some(ScalarClass::Uuid),
+        DataType::Inet | DataType::Cidr => Some(ScalarClass::Inet),
+        DataType::Date | DataType::Timestamp | DataType::Timestamptz => {
+            Some(ScalarClass::TimePoint)
+        }
+        DataType::Time | DataType::Timetz => Some(ScalarClass::TimeOfDay),
+        DataType::Interval => Some(ScalarClass::Interval),
+        DataType::Jsonb
+        | DataType::Vector(_)
+        | DataType::TsVector
+        | DataType::TsQuery
+        | DataType::Spatial(_)
+        | DataType::Composite(_)
+        | DataType::Array(_)
+        | DataType::Shown(_) => None,
+    }
+}
+
+/// `Some(None)` for SQL `NULL`, `Some(Some(class))` for a built-in scalar value, `None` otherwise.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn value_class(v: &Value) -> Option<Option<ScalarClass>> {
+    match v {
+        Value::Null => Some(None),
+        Value::Bool(_) => Some(Some(ScalarClass::Bool)),
+        Value::Int64(_) | Value::Float64(_) | Value::Numeric(_) => Some(Some(ScalarClass::Numeric)),
+        Value::Text(_) => Some(Some(ScalarClass::Text)),
+        Value::Bytea(_) => Some(Some(ScalarClass::Bytea)),
+        Value::Uuid(_) => Some(Some(ScalarClass::Uuid)),
+        Value::Inet(_) => Some(Some(ScalarClass::Inet)),
+        Value::Date(_) | Value::Timestamp(_) | Value::LocalTimestamp(_) => {
+            Some(Some(ScalarClass::TimePoint))
+        }
+        Value::Time(_) | Value::Timetz(_) => Some(Some(ScalarClass::TimeOfDay)),
+        Value::Interval(_) => Some(Some(ScalarClass::Interval)),
+        Value::NotLoaded { .. }
+        | Value::Jsonb(_)
+        | Value::Array(_)
+        | Value::Vector(_)
+        | Value::TsVector(_)
+        | Value::TsQuery(_)
+        | Value::Spatial(_)
+        | Value::Row(_) => None,
+    }
+}
+
+/// Budget for eagerly materializing uncorrelated `col IN (SELECT ...)` into a constant `InList`
+/// during RLS splitting without scanning a huge subquery when scanning the RLS subset (or using
+/// `in_lookup`) is cheaper.
+#[derive(Clone, Copy)]
+pub(super) struct RlsInSubqueryBudget {
+    /// Estimated rows read by the RLS policy alone (for `prefers_in_lookup`).
+    pub(super) outer_rows: u64,
+    /// Work budget passed to `run_subquery_within`.
+    pub(super) early: super::exists::EarlyCost,
+}
+
+/// Context for [`split_where_for_rls`] and [`is_leakproof_predicate`].
+pub(super) struct RlsSplitCtx<'a> {
+    pub(super) session: &'a Session,
+    pub(super) names: &'a [(Option<String>, String)],
+    pub(super) types: &'a [DataType],
+    /// Outer query rows whose values `bind_outer_refs` will bind before index planning and
+    /// ordered/top-K scans. Empty whenever `bind_outer_refs` will not run.
+    pub(super) outer: &'a [OuterRow],
+    pub(super) params: &'a [Value],
+    pub(super) ctes: Option<&'a CteMap>,
+    /// False during plain `EXPLAIN` (without `ANALYZE`) so subqueries are not executed.
+    pub(super) allow_subquery_eval: bool,
+    /// Optional work budget for eagerly executing an uncached uncorrelated `IN (SELECT ...)`.
+    /// `None` disables uncached eager execution (e.g. empty/tiny tenant or plain `EXPLAIN`).
+    pub(super) in_subquery_budget: Option<RlsInSubqueryBudget>,
+}
+
+enum LeakproofOperand<'a> {
+    Column(&'a DataType, ScalarClass, Expr),
+    /// Reference to an outer query column (LATERAL / correlated subquery). Kept as its original
+    /// `Expr` so `bind_outer_refs` + `OuterReads` bookkeeping remains exact.
+    Outer(ScalarClass, Expr),
+    Const(Value, Option<ScalarClass>, Expr),
+}
+
+impl LeakproofOperand<'_> {
+    fn into_expr(self) -> Expr {
+        match self {
+            LeakproofOperand::Column(_, _, e)
+            | LeakproofOperand::Outer(_, e)
+            | LeakproofOperand::Const(_, _, e) => e,
+        }
+    }
+}
+
+/// True iff `expr` matches any column, table alias (whole-row reference), or synthetic `ctid` of
+/// the inner table. Mirrors `RowEnv::lookup_own` shadowing so an inner column never falls through
+/// to an outer scope.
+fn inner_table_matches_ident(expr: &Expr, names: &[(Option<String>, String)]) -> bool {
+    match expr {
+        Expr::Identifier(name) => {
+            name.eq_ignore_ascii_case("ctid")
+                || names.iter().any(|(t, c)| {
+                    c.eq_ignore_ascii_case(name)
+                        || t.as_deref().is_some_and(|tn| tn.eq_ignore_ascii_case(name))
+                })
+        }
+        Expr::CompoundIdent(parts) if parts.len() == 2 => {
+            let (q, c) = (&parts[0], &parts[1]);
+            names.iter().any(|(t, col)| {
+                t.as_deref().is_some_and(|tn| tn.eq_ignore_ascii_case(q))
+                    && (col.eq_ignore_ascii_case(c) || c.eq_ignore_ascii_case("ctid") || c == "*")
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Resolve a table column's type. Returns `None` if no column matches OR if more than one column
+/// matches ignoring ASCII case (e.g. `"A"` text and `a` int), or if the column is synthetic `ctid`.
+fn resolve_table_col_type<'a>(
+    expr: &Expr,
+    names: &[(Option<String>, String)],
+    types: &'a [DataType],
+) -> Option<&'a DataType> {
+    let mut matched: Option<usize> = None;
+    match expr {
+        Expr::Identifier(name) => {
+            for (i, (_, c)) in names.iter().enumerate() {
+                if c.eq_ignore_ascii_case(name) {
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some(i);
+                }
+            }
+        }
+        Expr::CompoundIdent(parts) if parts.len() == 2 => {
+            for (i, (t, c)) in names.iter().enumerate() {
+                if t.as_deref()
+                    .is_some_and(|tn| tn.eq_ignore_ascii_case(&parts[0]))
+                    && c.eq_ignore_ascii_case(&parts[1])
+                {
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some(i);
+                }
+            }
+        }
+        _ => return None,
+    }
+    let idx = matched?;
+    // Never treat synthetic `ctid` as a leakproof scalar column.
+    if names[idx].1.eq_ignore_ascii_case("ctid") {
+        return None;
+    }
+    types.get(idx)
+}
+
+/// Resolve an outer query column's type, walking `outer` innermost-first identically to
+/// `RowEnv::lookup`. Caller must ensure `!inner_table_matches_ident(expr, names)`. Returns `None`
+/// if ambiguous within a scope, synthetic `ctid`, or a whole-row table reference.
+fn resolve_outer_col_type<'a>(expr: &Expr, outer: &'a [OuterRow]) -> Option<&'a DataType> {
+    for row in outer.iter().rev() {
+        let mut matched: Option<usize> = None;
+        match expr {
+            Expr::Identifier(name) => {
+                if name.eq_ignore_ascii_case("ctid") {
+                    return None;
+                }
+                for (i, (_, c)) in row.names.iter().enumerate() {
+                    if c.eq_ignore_ascii_case(name) {
+                        if matched.is_some() {
+                            return None;
+                        }
+                        matched = Some(i);
+                    }
+                }
+                if matched.is_none()
+                    && row
+                        .names
+                        .iter()
+                        .any(|(t, _)| t.as_deref().is_some_and(|tn| tn.eq_ignore_ascii_case(name)))
+                {
+                    // Whole-row table match in this outer scope stops further outer lookup.
+                    return None;
+                }
+            }
+            Expr::CompoundIdent(parts) if parts.len() == 2 => {
+                let (q, col_name) = (&parts[0], &parts[1]);
+                for (i, (t, c)) in row.names.iter().enumerate() {
+                    if t.as_deref().is_some_and(|tn| tn.eq_ignore_ascii_case(q))
+                        && c.eq_ignore_ascii_case(col_name)
+                    {
+                        if matched.is_some() {
+                            return None;
+                        }
+                        matched = Some(i);
+                    }
+                }
+                if matched.is_none()
+                    && (col_name.eq_ignore_ascii_case("ctid") || col_name == "*")
+                    && row
+                        .names
+                        .iter()
+                        .any(|(t, _)| t.as_deref().is_some_and(|tn| tn.eq_ignore_ascii_case(q)))
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        if let Some(idx) = matched {
+            if row.names[idx].1.eq_ignore_ascii_case("ctid") {
+                return None;
+            }
+            return row.types.get(idx);
+        }
+    }
+    None
+}
+
+/// True iff `expr` contains a positive `Expr::InSubquery` under top-level `AND`s.
+pub(super) fn has_in_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => has_in_subquery(left) || has_in_subquery(right),
+        Expr::InSubquery { negated: false, .. } => true,
+        _ => false,
+    }
+}
+
+/// Closed allowlist of immutable and statement-stable built-in functions that may be evaluated
+/// ONCE at plan time inside a columnless expression (never receiving any table column).
+fn is_safe_const_builtin(name: &str, settings_fixed: bool) -> bool {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        // Immutable date/time built-ins
+        "date_trunc"
+        | "date_part"
+        | "extract"
+        | "make_date"
+        | "make_time"
+        | "make_timestamp"
+        | "make_timestamptz"
+        | "make_interval"
+        | "to_timestamp"
+        | "to_date"
+        | "age"
+        | "justify_days"
+        | "justify_hours"
+        | "justify_interval"
+        // Immutable math built-ins
+        | "abs"
+        | "ceil"
+        | "ceiling"
+        | "floor"
+        | "round"
+        | "trunc"
+        | "sign"
+        | "sqrt"
+        | "cbrt"
+        | "power"
+        | "pow"
+        | "exp"
+        | "ln"
+        | "log"
+        | "log10"
+        | "mod"
+        | "div"
+        | "greatest"
+        | "least"
+        // Immutable string/general built-ins
+        | "lower"
+        | "upper"
+        | "initcap"
+        | "trim"
+        | "btrim"
+        | "ltrim"
+        | "rtrim"
+        | "left"
+        | "right"
+        | "substr"
+        | "substring"
+        | "length"
+        | "char_length"
+        | "character_length"
+        | "octet_length"
+        | "concat"
+        | "concat_ws"
+        | "replace"
+        | "reverse"
+        | "repeat"
+        | "lpad"
+        | "rpad"
+        | "split_part"
+        | "md5"
+        | "encode"
+        | "decode"
+        | "coalesce"
+        | "nullif"
+        // Immutable array builders (for `= ANY(...)` and array operators)
+        | "string_to_array"
+        | "array_cat"
+        | "array_append"
+        | "array_prepend"
+        // Immutable full-text query constructors (default text search config is fixed "english")
+        | "to_tsquery"
+        | "plainto_tsquery"
+        | "phraseto_tsquery"
+        | "websearch_to_tsquery"
+        // Internal desugared distinctness operators
+        | "__kvist_distinct_from"
+        | "__kvist_not_distinct_from"
+        // Statement/transaction-stable time functions (fixed for the running statement)
+        | "now"
+        | "current_timestamp"
+        | "transaction_timestamp"
+        | "statement_timestamp"
+        | "current_date"
+        | "current_time"
+        | "localtime"
+        | "localtimestamp" => true,
+        // Session-stable functions: allowed only while session settings are proven fixed.
+        "current_setting" | "current_user" | "session_user" | "current_schema"
+        | "current_database" => settings_fixed,
+        _ => false,
+    }
+}
+
+/// True when `dt` is a safe built-in scalar, 1-D array of safe built-in scalars, `jsonb`, or
+/// `tsquery` (for columnless plan-time constant casts like `$1::uuid`, `'{...}'::uuid[]`,
+/// `'{"a":1}'::jsonb`, or `'foo & bar'::tsquery`).
+fn is_safe_const_cast_type(dt: &DataType) -> bool {
+    match dt {
+        DataType::Array(inner) => scalar_class(inner).is_some(),
+        DataType::Jsonb | DataType::TsQuery => true,
+        other => scalar_class(other).is_some(),
+    }
+}
+
+/// Closed-`match` check: true iff `expr` references NO table column, NO outer column, NO subquery,
+/// NO UDF, and NO volatile function, so it can be safely evaluated ONCE at plan time.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn is_safe_columnless_expr(expr: &Expr, params: &[Value], settings_fixed: bool) -> bool {
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::Param(n) => n.checked_sub(1).and_then(|i| params.get(i)).is_some(),
+        Expr::Unary { op, expr: inner } => match op {
+            UnaryOp::Not | UnaryOp::Neg | UnaryOp::Plus => {
+                is_safe_columnless_expr(inner, params, settings_fixed)
+            }
+        },
+        Expr::Binary { left, op, right } => {
+            let op_ok = match op {
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Mod
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::ShiftLeft
+                | BinaryOp::ShiftRight
+                | BinaryOp::Concat
+                | BinaryOp::Eq
+                | BinaryOp::Neq
+                | BinaryOp::Lt
+                | BinaryOp::Lte
+                | BinaryOp::Gt
+                | BinaryOp::Gte
+                | BinaryOp::And
+                | BinaryOp::Or => true,
+                BinaryOp::Like
+                | BinaryOp::ILike
+                | BinaryOp::NotLike
+                | BinaryOp::NotILike
+                | BinaryOp::RegexMatch
+                | BinaryOp::RegexIMatch
+                | BinaryOp::RegexNotMatch
+                | BinaryOp::RegexNotIMatch
+                | BinaryOp::JsonGet
+                | BinaryOp::JsonGetText
+                | BinaryOp::JsonPath
+                | BinaryOp::JsonPathText
+                | BinaryOp::JsonContains
+                | BinaryOp::ContainedBy
+                | BinaryOp::ArrayOverlap
+                | BinaryOp::JsonKeyExists
+                | BinaryOp::JsonKeyAny
+                | BinaryOp::JsonKeyAll
+                | BinaryOp::VecL2
+                | BinaryOp::VecCosine
+                | BinaryOp::VecIp
+                | BinaryOp::TsMatch
+                | BinaryOp::Similar
+                | BinaryOp::WordSimilar
+                | BinaryOp::HasSimilarWord
+                | BinaryOp::StrictWordSimilar
+                | BinaryOp::HasStrictSimilarWord
+                | BinaryOp::NetWithinEq
+                | BinaryOp::NetContainsEq => false,
+            };
+            op_ok
+                && is_safe_columnless_expr(left, params, settings_fixed)
+                && is_safe_columnless_expr(right, params, settings_fixed)
+        }
+        Expr::Cast {
+            expr: inner,
+            data_type,
+            type_name: None,
+            is_domain: false,
+            ..
+        } => {
+            is_safe_const_cast_type(data_type)
+                && is_safe_columnless_expr(inner, params, settings_fixed)
+        }
+        Expr::Cast { .. } => false,
+        Expr::Function {
+            name,
+            function_id: None,
+            args,
+            distinct: false,
+            over: None,
+            filter: None,
+            order_by,
+        } if order_by.is_empty() && is_safe_const_builtin(name, settings_fixed) => args
+            .iter()
+            .all(|a| is_safe_columnless_expr(a, params, settings_fixed)),
+        Expr::Function { .. } => false,
+        Expr::ArrayLiteral(items) => items
+            .iter()
+            .all(|e| is_safe_columnless_expr(e, params, settings_fixed)),
+        Expr::IsNull { expr: inner, .. } => is_safe_columnless_expr(inner, params, settings_fixed),
+        Expr::Between {
+            expr: v, low, high, ..
+        } => {
+            is_safe_columnless_expr(v, params, settings_fixed)
+                && is_safe_columnless_expr(low, params, settings_fixed)
+                && is_safe_columnless_expr(high, params, settings_fixed)
+        }
+        Expr::InList { expr: v, list, .. } => {
+            is_safe_columnless_expr(v, params, settings_fixed)
+                && list
+                    .iter()
+                    .all(|e| is_safe_columnless_expr(e, params, settings_fixed))
+        }
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            operand
+                .as_ref()
+                .is_none_or(|o| is_safe_columnless_expr(o, params, settings_fixed))
+                && when_then.iter().all(|(w, t)| {
+                    is_safe_columnless_expr(w, params, settings_fixed)
+                        && is_safe_columnless_expr(t, params, settings_fixed)
+                })
+                && else_expr
+                    .as_ref()
+                    .is_none_or(|e| is_safe_columnless_expr(e, params, settings_fixed))
+        }
+        Expr::Identifier(_)
+        | Expr::CompoundIdent(_)
+        | Expr::InSubquery { .. }
+        | Expr::AnyAll { .. }
+        | Expr::Subscript { .. }
+        | Expr::Field { .. }
+        | Expr::Exists { .. }
+        | Expr::Subquery(_)
+        | Expr::Grouping(_)
+        | Expr::Wildcard
+        | Expr::Default => false,
+    }
+}
+
+/// Fatal errors that must NEVER be swallowed during plan-time RLS splitting/evaluation
+/// (cancel, statement/transaction timeout, lost connection, serialization/deadlock, OOM,
+/// storage, or missing-column retry signals).
+fn is_fatal_plan_error(e: &SqlError) -> bool {
+    if matches!(
+        e,
+        SqlError::ColumnNotRead { .. } | SqlError::Store(_) | SqlError::OutOfMemory(_)
+    ) {
+        return true;
+    }
+    let code = e.sqlstate();
+    matches!(
+        code,
+        "57014" | "57P01" | "25P04" | "40001" | "40P01" | "53200"
+    ) || code.starts_with("08")
+}
+
+/// Convert a recoverable plan-time SQL error into `Ok(None)` (leaving the predicate behind the
+/// RLS barrier), while propagating fatal/interrupt errors immediately to end the statement.
+fn check_plan_err<T>(session: &Session, res: SqlResult<T>) -> SqlResult<Option<T>> {
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if is_fatal_plan_error(&e) => Err(e),
+        Err(e) => {
+            session.if_retry_may_help(e)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Evaluate a proven-safe columnless expression ONCE at plan time. Returns `Ok(None)` if it is not
+/// columnless/safe OR if evaluation hits a recoverable SQL error (leaving it behind the barrier),
+/// while propagating fatal errors (cancel, timeout, lost connection, serialization, OOM, store).
+fn eval_columnless(ctx: &RlsSplitCtx<'_>, expr: &Expr) -> SqlResult<Option<Value>> {
+    if !is_safe_columnless_expr(expr, ctx.params, ctx.session.settings_are_fixed()) {
+        return Ok(None);
+    }
+    match expr {
+        Expr::Literal(v) => Ok(Some(v.clone())),
+        Expr::Param(n) => Ok(n.checked_sub(1).and_then(|i| ctx.params.get(i)).cloned()),
+        _ => {
+            let env = RowEnv::empty(ctx.params, &ctx.session.branch);
+            if !uses_stable_session(expr) {
+                return check_plan_err(ctx.session, eval_expr(expr, &env));
+            }
+            let empty_ctes = CteMap::new();
+            let Some(resolved) = check_plan_err(
+                ctx.session,
+                ctx.session.resolve_expr(expr, &[], &[], &empty_ctes),
+            )?
+            else {
+                return Ok(None);
+            };
+            check_plan_err(
+                ctx.session,
+                ctx.session.eval_expr_full(&resolved, &env, &empty_ctes),
+            )
+        }
+    }
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn leakproof_operand<'a>(
+    ctx: &'a RlsSplitCtx<'a>,
+    expr: &Expr,
+) -> SqlResult<Option<LeakproofOperand<'a>>> {
+    match expr {
+        Expr::Identifier(_) | Expr::CompoundIdent(_) => {
+            if inner_table_matches_ident(expr, ctx.names) {
+                let Some(dt) = resolve_table_col_type(expr, ctx.names, ctx.types) else {
+                    return Ok(None);
+                };
+                let Some(class) = scalar_class(dt) else {
+                    return Ok(None);
+                };
+                return Ok(Some(LeakproofOperand::Column(dt, class, expr.clone())));
+            }
+            let Some(dt) = resolve_outer_col_type(expr, ctx.outer) else {
+                return Ok(None);
+            };
+            let Some(class) = scalar_class(dt) else {
+                return Ok(None);
+            };
+            Ok(Some(LeakproofOperand::Outer(class, expr.clone())))
+        }
+        Expr::Literal(v) => {
+            Ok(value_class(v).map(|class| LeakproofOperand::Const(v.clone(), class, expr.clone())))
+        }
+        Expr::Param(n) => Ok(n
+            .checked_sub(1)
+            .and_then(|i| ctx.params.get(i))
+            .and_then(|v| {
+                value_class(v).map(|class| LeakproofOperand::Const(v.clone(), class, expr.clone()))
+            })),
+        // Any columnless expression (e.g. `$1::uuid`, `$1::int + 1`, `now() - interval '7 days'`,
+        // `current_setting('x')::int`, `date_trunc('day', now())`): evaluate ONCE at plan time;
+        // on `Ok(val)` treat as constant literal, on recoverable `Err` return `Ok(None)`.
+        Expr::Cast { .. }
+        | Expr::Binary { .. }
+        | Expr::Unary { .. }
+        | Expr::IsNull { .. }
+        | Expr::Between { .. }
+        | Expr::InList { .. }
+        | Expr::Case { .. }
+        | Expr::Function { .. }
+        | Expr::ArrayLiteral(_) => {
+            let Some(val) = eval_columnless(ctx, expr)? else {
+                return Ok(None);
+            };
+            let Some(class) = value_class(&val) else {
+                return Ok(None);
+            };
+            let lit = Expr::Literal(val.clone());
+            Ok(Some(LeakproofOperand::Const(val, class, lit)))
+        }
+        Expr::InSubquery { .. }
+        | Expr::AnyAll { .. }
+        | Expr::Subscript { .. }
+        | Expr::Field { .. }
+        | Expr::Exists { .. }
+        | Expr::Subquery(_)
+        | Expr::Grouping(_)
+        | Expr::Wildcard
+        | Expr::Default => Ok(None),
+    }
+}
+
+fn value_compatible_with_col(dt: &DataType, cc: ScalarClass, val: &Value) -> bool {
+    match value_class(val) {
+        Some(None) => true,
+        Some(Some(vc)) if vc == cc => true,
+        Some(Some(ScalarClass::Text)) => matches!(val, Value::Text(_)) && val.cast_to(dt).is_ok(),
+        _ => false,
+    }
+}
+
+fn operands_compatible(a: &LeakproofOperand<'_>, b: &LeakproofOperand<'_>) -> bool {
+    match (a, b) {
+        // Two columns or column vs outer column: allowed ONLY in the same built-in scalar class
+        // (never via a text cast).
+        (LeakproofOperand::Column(_, ca, _), LeakproofOperand::Column(_, cb, _))
+        | (LeakproofOperand::Column(_, ca, _), LeakproofOperand::Outer(cb, _))
+        | (LeakproofOperand::Outer(ca, _), LeakproofOperand::Column(_, cb, _))
+        | (LeakproofOperand::Outer(ca, _), LeakproofOperand::Outer(cb, _)) => ca == cb,
+        // Column vs constant/param: same class, NULL, or untyped text literal that casts cleanly.
+        (LeakproofOperand::Column(dt, cc, _), LeakproofOperand::Const(val, _, _))
+        | (LeakproofOperand::Const(val, _, _), LeakproofOperand::Column(dt, cc, _)) => {
+            value_compatible_with_col(dt, *cc, val)
+        }
+        // Outer column vs constant/param: NULL or exact same class.
+        (LeakproofOperand::Outer(ca, _), LeakproofOperand::Const(_, cb, _))
+        | (LeakproofOperand::Const(_, cb, _), LeakproofOperand::Outer(ca, _)) => {
+            cb.is_none() || *cb == Some(*ca)
+        }
+        (LeakproofOperand::Const(_, ca, _), LeakproofOperand::Const(_, cb, _)) => {
+            ca.is_none() || cb.is_none() || ca == cb
+        }
+    }
+}
+
+/// Validate a columnless LIKE/ILIKE pattern (`NULL` or text with no trailing unescaped `\`).
+fn eval_validated_like_pattern(
+    ctx: &RlsSplitCtx<'_>,
+    expr: &Expr,
+    ignore_case: bool,
+) -> SqlResult<Option<Value>> {
+    let Some(pat) = eval_columnless(ctx, expr)? else {
+        return Ok(None);
+    };
+    Ok(match &pat {
+        Value::Null => Some(pat),
+        Value::Text(s) if crate::like::LikePattern::compile(s, ignore_case).is_some() => Some(pat),
+        _ => None,
+    })
+}
+
+/// Evaluate and validate a columnless JSONB constant operand once at plan time (`NULL`, `Jsonb`,
+/// or valid JSON text cast to `Jsonb`). Any parse error returns `Ok(None)` (stays behind barrier).
+fn eval_validated_jsonb_const(ctx: &RlsSplitCtx<'_>, expr: &Expr) -> SqlResult<Option<Value>> {
+    let Some(val) = eval_columnless(ctx, expr)? else {
+        return Ok(None);
+    };
+    Ok(match val {
+        Value::Null | Value::Jsonb(_) => Some(val),
+        Value::Text(_) => val.cast_to(&DataType::Jsonb).ok(),
+        _ => None,
+    })
+}
+
+/// Evaluate and validate a columnless `TsQuery` constant operand once at plan time (`NULL`,
+/// `TsQuery`, or valid tsquery text cast to `TsQuery`).
+fn eval_validated_tsquery_const(ctx: &RlsSplitCtx<'_>, expr: &Expr) -> SqlResult<Option<Value>> {
+    let Some(val) = eval_columnless(ctx, expr)? else {
+        return Ok(None);
+    };
+    Ok(match val {
+        Value::Null | Value::TsQuery(_) => Some(val),
+        Value::Text(_) => val.cast_to(&DataType::TsQuery).ok(),
+        _ => None,
+    })
+}
+
+/// Element type expected by `eval::any_all_items` for a leakproof scalar column type.
+fn any_all_item_type(dt: &DataType) -> DataType {
+    match dt {
+        DataType::Int2 | DataType::Int4 | DataType::Oid => DataType::Int8,
+        DataType::Float4 => DataType::Float8,
+        other => other.clone(),
+    }
+}
+
+/// True iff `q` is a read-only, non-volatile query safe to evaluate once as an uncorrelated
+/// `col IN (SELECT ...)` constant list (still subject to its own tables' RLS).
+fn subquery_safe_for_rls_in_list(q: &Query, settings_fixed: bool) -> bool {
+    fn expr_safe(e: &Expr, settings_fixed: bool) -> bool {
+        if contains_volatile(e) {
+            return false;
+        }
+        let mut ok = true;
+        match e {
+            Expr::Function {
+                name, function_id, ..
+            } => {
+                if function_id.is_some()
+                    || !crate::builtins::is_builtin(name)
+                    || name.eq_ignore_ascii_case("set_config")
+                    || name.eq_ignore_ascii_case("set_limit")
+                    || (!settings_fixed && uses_stable_session(e))
+                {
+                    return false;
+                }
+            }
+            Expr::Subquery(sub)
+            | Expr::Exists { subquery: sub, .. }
+            | Expr::InSubquery { subquery: sub, .. }
+                if !subquery_safe_for_rls_in_list(sub, settings_fixed) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        for_each_child(e, &mut |child| {
+            if ok && !expr_safe(child, settings_fixed) {
+                ok = false;
+            }
+        });
+        ok
+    }
+    fn factor_safe(tf: &TableFactor, settings_fixed: bool) -> bool {
+        match tf {
+            TableFactor::Table { .. } => true,
+            TableFactor::Subquery { query, .. } => {
+                subquery_safe_for_rls_in_list(query, settings_fixed)
+            }
+            TableFactor::GenerateSeries {
+                start, stop, step, ..
+            } => {
+                expr_safe(start, settings_fixed)
+                    && expr_safe(stop, settings_fixed)
+                    && step.as_ref().is_none_or(|e| expr_safe(e, settings_fixed))
+            }
+            TableFactor::Unnest { exprs, is_call, .. } => {
+                !*is_call && exprs.iter().all(|e| expr_safe(e, settings_fixed))
+            }
+        }
+    }
+    fn set_safe(body: &SetExpr, settings_fixed: bool) -> bool {
+        match body {
+            SetExpr::Select(sel) => {
+                let mut group_ok = true;
+                sel.for_each_group_expr(&mut |e| {
+                    if group_ok && !expr_safe(e, settings_fixed) {
+                        group_ok = false;
+                    }
+                });
+                group_ok
+                    && sel.distinct_on.iter().all(|e| expr_safe(e, settings_fixed))
+                    && sel.projection.iter().all(|i| match i {
+                        SelectItem::Expr { expr, .. } => expr_safe(expr, settings_fixed),
+                        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => true,
+                    })
+                    && sel.from.iter().all(|f| factor_safe(f, settings_fixed))
+                    && sel.joins.iter().all(|j| {
+                        factor_safe(&j.right, settings_fixed)
+                            && j.on.as_ref().is_none_or(|e| expr_safe(e, settings_fixed))
+                    })
+                    && sel
+                        .where_clause
+                        .as_ref()
+                        .is_none_or(|e| expr_safe(e, settings_fixed))
+                    && sel
+                        .having
+                        .as_ref()
+                        .is_none_or(|e| expr_safe(e, settings_fixed))
+            }
+            SetExpr::Query(inner) => subquery_safe_for_rls_in_list(inner, settings_fixed),
+            SetExpr::Union { left, right, .. }
+            | SetExpr::Intersect { left, right, .. }
+            | SetExpr::Except { left, right, .. } => {
+                set_safe(left, settings_fixed) && set_safe(right, settings_fixed)
+            }
+            SetExpr::Values(rows) => rows.iter().flatten().all(|e| expr_safe(e, settings_fixed)),
+        }
+    }
+    q.locking.is_none()
+        && q.with.iter().all(|c| match &c.body {
+            CteBody::Query(cq) => subquery_safe_for_rls_in_list(cq, settings_fixed),
+            _ => false,
+        })
+        && set_safe(&q.body, settings_fixed)
+        && q.order_by
+            .iter()
+            .all(|o| expr_safe(&o.expr, settings_fixed))
+        && q.limit
+            .as_ref()
+            .is_none_or(|e| expr_safe(e, settings_fixed))
+        && q.offset
+            .as_ref()
+            .is_none_or(|e| expr_safe(e, settings_fixed))
+}
+
+/// Closed-`match` PostgreSQL-style leakproof check and constant-side rewriter: returns
+/// `Some(rewritten)` ONLY when `expr` can neither fail nor produce observable side effects
+/// (`NOTICE`, writes, correlated subqueries, UDFs) for any row values of this table.
+/// Every `Expr`, `BinaryOp`, `UnaryOp`, and `DataType` variant is matched exhaustively so new
+/// variants cannot silently become leakproof.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn rewrite_leakproof_predicate(ctx: &RlsSplitCtx<'_>, expr: &Expr) -> SqlResult<Option<Expr>> {
+    match expr {
+        Expr::Literal(v) => Ok(matches!(v, Value::Bool(_) | Value::Null).then(|| expr.clone())),
+        Expr::Param(n) => Ok(n
+            .checked_sub(1)
+            .and_then(|i| ctx.params.get(i))
+            .filter(|v| matches!(v, Value::Bool(_) | Value::Null))
+            .map(|_| expr.clone())),
+        Expr::Identifier(_) | Expr::CompoundIdent(_) => {
+            let dt = if inner_table_matches_ident(expr, ctx.names) {
+                resolve_table_col_type(expr, ctx.names, ctx.types)
+            } else {
+                resolve_outer_col_type(expr, ctx.outer)
+            };
+            Ok((dt == Some(&DataType::Bool)).then(|| expr.clone()))
+        }
+        Expr::Unary { op, expr: inner } => match op {
+            UnaryOp::Not => {
+                let Some(inner_rw) = rewrite_leakproof_predicate(ctx, inner)? else {
+                    return Ok(None);
+                };
+                Ok(Some(Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(inner_rw),
+                }))
+            }
+            UnaryOp::Neg | UnaryOp::Plus => Ok(None),
+        },
+        Expr::Binary { left, op, right } => match op {
+            BinaryOp::And | BinaryOp::Or => {
+                let Some(l) = rewrite_leakproof_predicate(ctx, left)? else {
+                    return Ok(None);
+                };
+                let Some(r) = rewrite_leakproof_predicate(ctx, right)? else {
+                    return Ok(None);
+                };
+                Ok(Some(Expr::Binary {
+                    left: Box::new(l),
+                    op: *op,
+                    right: Box::new(r),
+                }))
+            }
+            BinaryOp::Eq
+            | BinaryOp::Neq
+            | BinaryOp::Lt
+            | BinaryOp::Lte
+            | BinaryOp::Gt
+            | BinaryOp::Gte => {
+                let Some(a) = leakproof_operand(ctx, left)? else {
+                    return Ok(None);
+                };
+                let Some(b) = leakproof_operand(ctx, right)? else {
+                    return Ok(None);
+                };
+                Ok(operands_compatible(&a, &b).then(|| Expr::Binary {
+                    left: Box::new(a.into_expr()),
+                    op: *op,
+                    right: Box::new(b.into_expr()),
+                }))
+            }
+            // `text_col [NOT] [I]LIKE <valid const pattern>`: `LikePattern::compile` validates
+            // there is no trailing unescaped `\`, proving `sql_like` cannot fail for any text or
+            // NULL column value; invalid patterns (which can raise 22025) stay behind the barrier.
+            BinaryOp::Like | BinaryOp::ILike | BinaryOp::NotLike | BinaryOp::NotILike => {
+                if resolve_table_col_type(left, ctx.names, ctx.types) != Some(&DataType::Text) {
+                    return Ok(None);
+                }
+                let ignore_case = matches!(op, BinaryOp::ILike | BinaryOp::NotILike);
+                let Some(pat) = eval_validated_like_pattern(ctx, right, ignore_case)? else {
+                    return Ok(None);
+                };
+                Ok(Some(Expr::Binary {
+                    left: left.clone(),
+                    op: *op,
+                    right: Box::new(Expr::Literal(pat)),
+                }))
+            }
+            // `jsonb_col @> <valid const jsonb>` (served by `GinJsonbScan`): `jsonb_contains` is
+            // infallible once the RHS is validated and typed at plan time. Never allowed on `text`
+            // columns (which parse JSON per row). Unindexed array/jsonb operators (`&&`, `<@`,
+            // `?`, `?|`, `?&`) stay behind the barrier where they have no index gain.
+            BinaryOp::JsonContains => {
+                if resolve_table_col_type(left, ctx.names, ctx.types) != Some(&DataType::Jsonb) {
+                    return Ok(None);
+                }
+                let Some(rhs) = eval_validated_jsonb_const(ctx, right)? else {
+                    return Ok(None);
+                };
+                Ok(Some(Expr::Binary {
+                    left: left.clone(),
+                    op: *op,
+                    right: Box::new(Expr::Literal(rhs)),
+                }))
+            }
+            // `tsvector_col @@ <valid const tsquery>` (either side) or
+            // `text_col @@ <const TsQuery>` (left-side text ONLY; `tsquery @@ text_col` parses
+            // the column as a tsvector and can fail on hidden rows, so it is rejected).
+            BinaryOp::TsMatch => {
+                if resolve_table_col_type(left, ctx.names, ctx.types) == Some(&DataType::TsVector) {
+                    let Some(q) = eval_validated_tsquery_const(ctx, right)? else {
+                        return Ok(None);
+                    };
+                    return Ok(Some(Expr::Binary {
+                        left: left.clone(),
+                        op: *op,
+                        right: Box::new(Expr::Literal(q)),
+                    }));
+                }
+                if resolve_table_col_type(right, ctx.names, ctx.types) == Some(&DataType::TsVector)
+                {
+                    let Some(q) = eval_validated_tsquery_const(ctx, left)? else {
+                        return Ok(None);
+                    };
+                    return Ok(Some(Expr::Binary {
+                        left: Box::new(Expr::Literal(q)),
+                        op: *op,
+                        right: right.clone(),
+                    }));
+                }
+                if resolve_table_col_type(left, ctx.names, ctx.types) == Some(&DataType::Text) {
+                    let Some(q) = eval_columnless(ctx, right)? else {
+                        return Ok(None);
+                    };
+                    if matches!(q, Value::Null | Value::TsQuery(_)) {
+                        return Ok(Some(Expr::Binary {
+                            left: left.clone(),
+                            op: *op,
+                            right: Box::new(Expr::Literal(q)),
+                        }));
+                    }
+                }
+                Ok(None)
+            }
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::ShiftLeft
+            | BinaryOp::ShiftRight
+            | BinaryOp::Concat
+            | BinaryOp::RegexMatch
+            | BinaryOp::RegexIMatch
+            | BinaryOp::RegexNotMatch
+            | BinaryOp::RegexNotIMatch
+            | BinaryOp::JsonGet
+            | BinaryOp::JsonGetText
+            | BinaryOp::JsonPath
+            | BinaryOp::JsonPathText
+            | BinaryOp::ContainedBy
+            | BinaryOp::ArrayOverlap
+            | BinaryOp::JsonKeyExists
+            | BinaryOp::JsonKeyAny
+            | BinaryOp::JsonKeyAll
+            | BinaryOp::VecL2
+            | BinaryOp::VecCosine
+            | BinaryOp::VecIp
+            | BinaryOp::Similar
+            | BinaryOp::WordSimilar
+            | BinaryOp::HasSimilarWord
+            | BinaryOp::StrictWordSimilar
+            | BinaryOp::HasStrictSimilarWord
+            | BinaryOp::NetWithinEq
+            | BinaryOp::NetContainsEq => Ok(None),
+        },
+        Expr::IsNull {
+            expr: inner,
+            negated,
+        } => {
+            let Some(op) = leakproof_operand(ctx, inner)? else {
+                return Ok(None);
+            };
+            if matches!(op, LeakproofOperand::Outer(_, _)) {
+                return Ok(None);
+            }
+            Ok(Some(Expr::IsNull {
+                expr: Box::new(op.into_expr()),
+                negated: *negated,
+            }))
+        }
+        Expr::Between {
+            expr: v,
+            low,
+            high,
+            negated,
+        } => {
+            let Some(vo) = leakproof_operand(ctx, v)? else {
+                return Ok(None);
+            };
+            let Some(lo) = leakproof_operand(ctx, low)? else {
+                return Ok(None);
+            };
+            let Some(hi) = leakproof_operand(ctx, high)? else {
+                return Ok(None);
+            };
+            Ok(
+                (operands_compatible(&vo, &lo) && operands_compatible(&vo, &hi)).then(|| {
+                    Expr::Between {
+                        expr: Box::new(vo.into_expr()),
+                        low: Box::new(lo.into_expr()),
+                        high: Box::new(hi.into_expr()),
+                        negated: *negated,
+                    }
+                }),
+            )
+        }
+        Expr::InList {
+            expr: v,
+            list,
+            negated,
+        } => {
+            let Some(vo) = leakproof_operand(ctx, v)? else {
+                return Ok(None);
+            };
+            if matches!(vo, LeakproofOperand::Outer(_, _)) {
+                return Ok(None);
+            }
+            let mut rw_list = Vec::with_capacity(list.len());
+            for item in list {
+                let Some(io) = leakproof_operand(ctx, item)? else {
+                    return Ok(None);
+                };
+                if !matches!(io, LeakproofOperand::Const(_, _, _)) || !operands_compatible(&vo, &io)
+                {
+                    return Ok(None);
+                }
+                rw_list.push(io.into_expr());
+            }
+            Ok(Some(Expr::InList {
+                expr: Box::new(vo.into_expr()),
+                list: rw_list,
+                negated: *negated,
+            }))
+        }
+        // `col <op> ANY/ALL(<const array>)` (e.g. `= ANY($1)`, `= ANY(ARRAY[...])`,
+        // `= ANY('{...}'::uuid[])`): evaluate the columnless RHS once at plan time and verify
+        // every array element is NULL or compatible with the column's scalar class.
+        Expr::AnyAll {
+            expr: left,
+            op,
+            all,
+            right,
+        } => {
+            let op_ok = match op {
+                BinaryOp::Eq
+                | BinaryOp::Neq
+                | BinaryOp::Lt
+                | BinaryOp::Lte
+                | BinaryOp::Gt
+                | BinaryOp::Gte => true,
+                BinaryOp::And
+                | BinaryOp::Or
+                | BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Mod
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::ShiftLeft
+                | BinaryOp::ShiftRight
+                | BinaryOp::Concat
+                | BinaryOp::Like
+                | BinaryOp::ILike
+                | BinaryOp::NotLike
+                | BinaryOp::NotILike
+                | BinaryOp::RegexMatch
+                | BinaryOp::RegexIMatch
+                | BinaryOp::RegexNotMatch
+                | BinaryOp::RegexNotIMatch
+                | BinaryOp::JsonGet
+                | BinaryOp::JsonGetText
+                | BinaryOp::JsonPath
+                | BinaryOp::JsonPathText
+                | BinaryOp::JsonContains
+                | BinaryOp::ContainedBy
+                | BinaryOp::ArrayOverlap
+                | BinaryOp::JsonKeyExists
+                | BinaryOp::JsonKeyAny
+                | BinaryOp::JsonKeyAll
+                | BinaryOp::VecL2
+                | BinaryOp::VecCosine
+                | BinaryOp::VecIp
+                | BinaryOp::TsMatch
+                | BinaryOp::Similar
+                | BinaryOp::WordSimilar
+                | BinaryOp::HasSimilarWord
+                | BinaryOp::StrictWordSimilar
+                | BinaryOp::HasStrictSimilarWord
+                | BinaryOp::NetWithinEq
+                | BinaryOp::NetContainsEq => false,
+            };
+            if !op_ok {
+                return Ok(None);
+            }
+            let Some(LeakproofOperand::Column(dt, cc, left_rw)) = leakproof_operand(ctx, left)?
+            else {
+                return Ok(None);
+            };
+            let Some(raw_arr) = eval_columnless(ctx, right)? else {
+                return Ok(None);
+            };
+            if raw_arr.is_null() {
+                return Ok(Some(Expr::AnyAll {
+                    expr: Box::new(left_rw),
+                    op: *op,
+                    all: *all,
+                    right: Box::new(Expr::Literal(Value::Null)),
+                }));
+            }
+            let item_dt = any_all_item_type(dt);
+            let Some(items) =
+                check_plan_err(ctx.session, crate::eval::any_all_items(raw_arr, item_dt))?
+                    .flatten()
+            else {
+                return Ok(None);
+            };
+            if !items.iter().all(|el| value_compatible_with_col(dt, cc, el)) {
+                return Ok(None);
+            }
+            Ok(Some(Expr::AnyAll {
+                expr: Box::new(left_rw),
+                op: *op,
+                all: *all,
+                right: Box::new(Expr::Literal(Value::Array(items))),
+            }))
+        }
+        // Uncorrelated `col IN (SELECT ...)`: only at top-level (`ctx.outer.is_empty()`, matching
+        // `plan_known_keys` so LATERAL loops keep their outer-ref index and reuse `eval_in_where`'s
+        // cached subquery once across outer rows). Respects `prefers_in_lookup` and
+        // `in_subquery_budget` so empty/small tenants never scan a 100k+ subquery upfront.
+        // Fatal errors (cancel, timeout, lost connection, serialization, OOM, store) are never
+        // swallowed and abort the statement immediately.
+        Expr::InSubquery {
+            expr: left,
+            subquery,
+            negated: false,
+        } if ctx.allow_subquery_eval && ctx.outer.is_empty() => {
+            let Some(ctes) = ctx.ctes else {
+                return Ok(None);
+            };
+            let Some(LeakproofOperand::Column(dt, cc, left_rw)) = leakproof_operand(ctx, left)?
+            else {
+                return Ok(None);
+            };
+            let qr = if let Some(cached) = ctx.session.known_result(subquery) {
+                if cached.rows.len() > MAX_RLS_IN_SUBQUERY_ROWS {
+                    return Ok(None);
+                }
+                if !subquery_safe_for_rls_in_list(subquery, ctx.session.settings_are_fixed()) {
+                    return Ok(None);
+                }
+                cached
+            } else {
+                let Some(budget) = ctx.in_subquery_budget else {
+                    return Ok(None);
+                };
+                if !subquery_safe_for_rls_in_list(subquery, ctx.session.settings_are_fixed()) {
+                    return Ok(None);
+                }
+                let Some(needs) =
+                    check_plan_err(ctx.session, ctx.session.query_needs(subquery, ctes))?.flatten()
+                else {
+                    return Ok(None);
+                };
+                if needs.outer_row {
+                    return Ok(None);
+                }
+                if check_plan_err(
+                    ctx.session,
+                    ctx.session.prefers_in_lookup(
+                        left,
+                        subquery,
+                        (ctx.names, ctx.types),
+                        budget.outer_rows,
+                        ctx.params,
+                        ctes,
+                    ),
+                )?
+                .flatten()
+                .is_some()
+                {
+                    return Ok(None);
+                }
+                let Some(qr) = check_plan_err(
+                    ctx.session,
+                    ctx.session
+                        .run_subquery_within(subquery, budget.early, ctx.params, ctes),
+                )?
+                .flatten() else {
+                    return Ok(None);
+                };
+                if qr.rows.len() > MAX_RLS_IN_SUBQUERY_ROWS {
+                    return Ok(None);
+                }
+                qr
+            };
+            if qr.rows.is_empty() {
+                // `NULL IN (SELECT empty)` is FALSE in SQL, whereas empty `Expr::InList` returns
+                // NULL for NULL input; fold directly to `false` for exact 3VL parity.
+                return Ok(Some(Expr::Literal(Value::Bool(false))));
+            }
+            let mut list = Vec::with_capacity(qr.rows.len());
+            for row in &qr.rows {
+                let [val] = row.as_slice() else {
+                    return Ok(None);
+                };
+                if !value_compatible_with_col(dt, cc, val) {
+                    return Ok(None);
+                }
+                list.push(Expr::Literal(val.clone()));
+            }
+            Ok(Some(Expr::InList {
+                expr: Box::new(left_rw),
+                list,
+                negated: false,
+            }))
+        }
+        Expr::InSubquery { .. } => Ok(None),
+        // Parser desugars `IS [NOT] DISTINCT FROM` and `IS [NOT] TRUE/FALSE` into these two
+        // infallible internal operators. All other column-bearing functions are rejected.
+        Expr::Function {
+            name,
+            function_id: None,
+            args,
+            distinct: false,
+            over: None,
+            filter: None,
+            order_by,
+        } if order_by.is_empty()
+            && args.len() == 2
+            && (name.eq_ignore_ascii_case("__kvist_distinct_from")
+                || name.eq_ignore_ascii_case("__kvist_not_distinct_from")) =>
+        {
+            let Some(a) = leakproof_operand(ctx, &args[0])? else {
+                return Ok(None);
+            };
+            let Some(b) = leakproof_operand(ctx, &args[1])? else {
+                return Ok(None);
+            };
+            if matches!(a, LeakproofOperand::Outer(_, _))
+                || matches!(b, LeakproofOperand::Outer(_, _))
+            {
+                return Ok(None);
+            }
+            Ok(operands_compatible(&a, &b).then(|| Expr::Function {
+                name: name.clone(),
+                function_id: None,
+                args: vec![a.into_expr(), b.into_expr()],
+                distinct: false,
+                over: None,
+                filter: None,
+                order_by: Vec::new(),
+            }))
+        }
+        // Pure columnless boolean expression (e.g. `current_setting('app.flag')::bool`).
+        Expr::Function { .. } | Expr::Cast { .. } | Expr::Case { .. } => {
+            let Some(val) = eval_columnless(ctx, expr)? else {
+                return Ok(None);
+            };
+            Ok(matches!(val, Value::Bool(_) | Value::Null).then_some(Expr::Literal(val)))
+        }
+        Expr::Subscript { .. }
+        | Expr::Field { .. }
+        | Expr::Exists { .. }
+        | Expr::Subquery(_)
+        | Expr::ArrayLiteral(_)
+        | Expr::Grouping(_)
+        | Expr::Wildcard
+        | Expr::Default => Ok(None),
+    }
+}
+
+/// True iff `expr` passes the closed-`match` PostgreSQL-style leakproof check under `ctx`.
+#[cfg(test)]
+pub(super) fn is_leakproof_predicate(ctx: &RlsSplitCtx<'_>, expr: &Expr) -> bool {
+    rewrite_leakproof_predicate(ctx, expr).unwrap().is_some()
+}
+
+/// Result of splitting a user `WHERE` clause against an active RLS policy using the leakproof rule.
+pub(super) struct RlsWhereSplit {
+    /// Safe user `WHERE` conjuncts (with safe columnless expressions / `= ANY(...)` / uncorrelated
+    /// `IN (SELECT ...)` evaluated once into constants) that may join the RLS policy for
+    /// index/ordered/LIMIT/parallel scan planning.
+    pub(super) leakproof_user: Option<Expr>,
+    /// True if at least one user `WHERE` conjunct is NOT leakproof and must stay behind the RLS
+    /// security barrier (never entering index planning, ordered/LIMIT scans, or streaming agg).
+    pub(super) has_barrier_user: bool,
+}
+
+/// Single shared helper partitioning a user `WHERE` clause into leakproof vs barrier conjuncts.
+pub(super) fn split_where_for_rls(
+    user_where: Option<&Expr>,
+    ctx: &RlsSplitCtx<'_>,
+) -> SqlResult<RlsWhereSplit> {
+    let Some(wc) = user_where else {
+        return Ok(RlsWhereSplit {
+            leakproof_user: None,
+            has_barrier_user: false,
+        });
+    };
+    if !matches!(
+        wc,
+        Expr::Binary {
+            op: BinaryOp::And,
+            ..
+        }
+    ) {
+        return Ok(match rewrite_leakproof_predicate(ctx, wc)? {
+            Some(rw) => RlsWhereSplit {
+                leakproof_user: Some(rw),
+                has_barrier_user: false,
+            },
+            None => RlsWhereSplit {
+                leakproof_user: None,
+                has_barrier_user: true,
+            },
+        });
+    }
+    let mut conjuncts = Vec::new();
+    split_and_conjuncts(wc, &mut conjuncts);
+    let mut leakproof_user: Option<Expr> = None;
+    let mut has_barrier_user = false;
+    for c in conjuncts {
+        if let Some(rw) = rewrite_leakproof_predicate(ctx, c)? {
+            leakproof_user = Some(match leakproof_user {
+                Some(acc) => and_expr(acc, rw),
+                None => rw,
+            });
+        } else {
+            has_barrier_user = true;
+        }
+    }
+    Ok(RlsWhereSplit {
+        leakproof_user,
+        has_barrier_user,
+    })
+}
+
+/// Count top-level `AND` conjuncts of `expr`.
+pub(super) fn count_and_conjuncts(expr: &Expr) -> usize {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => count_and_conjuncts(left) + count_and_conjuncts(right),
+        _ => 1,
+    }
+}
+
+/// Combine an optional RLS policy expression (placed strictly on the LEFT) with an optional user
+/// `WHERE` clause (placed on the RIGHT).
 pub(super) fn combine_rls_and_where(rls: Option<Expr>, user_where: Option<&Expr>) -> Option<Expr> {
     match (rls, user_where) {
         (None, None) => None,
         (None, Some(w)) => Some(w.clone()),
         (Some(r), None) => Some(r),
         (Some(r), Some(w)) => Some(and_expr(r, w.clone())),
+    }
+}
+
+impl Session {
+    /// Compute the work budget for eagerly materializing an uncorrelated `col IN (SELECT ...)`
+    /// inside [`split_where_for_rls`]. Mirrors `plan_known_keys` cost gating so:
+    /// - Empty or tiny RLS subsets (`cost / 2 < FEW_LOOKUPS`) NEVER run a subquery eagerly.
+    /// - Small tenants skip eager execution of huge subqueries so `in_lookup` probes instead.
+    /// - Inside correlated/LATERAL outer loops (`!outer.is_empty()`), only tiny subqueries are
+    ///   materialized eagerly; larger ones fall back to the cached subquery result / `in_lookup`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rls_in_subquery_budget(
+        &self,
+        planning: &Planning<'_>,
+        table: &TableSchema,
+        alias: Option<&str>,
+        rls_resolved: Option<&Expr>,
+        rls_needs_eval: bool,
+        params: &[Value],
+        outer: &[OuterRow],
+    ) -> SqlResult<Option<RlsInSubqueryBudget>> {
+        let start = row_prefix(table.id);
+        let rows = planning
+            .view
+            .kv_rough_size(Some(&start), next_prefix(&start).as_deref())?;
+        if rows == 0 {
+            return Ok(None);
+        }
+        let mut max_cost = (rows / SCANNED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS);
+        let mut outer_rows = rows;
+        let mut unknown = rows / 10;
+        if let Some(rls_expr) = rls_resolved.filter(|_| !rls_needs_eval) {
+            let qual = alias.unwrap_or(&table.name);
+            let for_idx = self.condition_for_indexes((table, qual), rls_expr, params);
+            let reads = OuterReads::default();
+            let bound =
+                (!outer.is_empty()).then(|| bind_outer_refs(&for_idx, table, alias, outer, &reads));
+            let rls_wc = bound.as_ref().unwrap_or(&for_idx);
+            let own = match plan_table_scan(planning, table, alias, Some(rls_wc), &[], None) {
+                Ok(plan) => plan,
+                Err(e) => return self.if_retry_may_help(e).map(|()| None),
+            };
+            match own {
+                ScanPlan::SeqScan { .. } => {}
+                ScanPlan::KeyLookup(_)
+                | ScanPlan::IndexScan { .. }
+                | ScanPlan::AnyOf(_)
+                | ScanPlan::IndexRangeScan { .. } => {
+                    let cost = match &own {
+                        ScanPlan::KeyLookup(lookup) => lookup.cost,
+                        _ => estimate_cost(planning, table, &own, false)?,
+                    };
+                    max_cost = max_cost.min(cost / 2);
+                    if max_cost < FEW_LOOKUPS {
+                        return Ok(None);
+                    }
+                    outer_rows = cost.min(rows);
+                    let scanned = cost.saturating_mul(SCANNED_ROWS_PER_LOOKUP).min(rows);
+                    unknown = scanned / 10;
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(RlsInSubqueryBudget {
+            outer_rows,
+            early: super::exists::EarlyCost {
+                known: max_cost,
+                unknown,
+            },
+        }))
     }
 }
 
@@ -2363,8 +3824,8 @@ mod tests {
         .unwrap();
         let found_records = super::super::parallel_filter::FOUND.with_borrow(|f| f.clone());
         assert!(
-            found_records.iter().any(|&(n, checked)| n == 50 && checked),
-            "expected scan_matching to completely check the 50-row RLS predicate, got {found_records:?}"
+            found_records.iter().any(|&(n, checked)| n == 17 && checked),
+            "expected scan_matching to check RLS + leakproof status=1 (17 rows) while keeping 1/divisor behind barrier, got {found_records:?}"
         );
         let res_old = exec_outcome(
             &mut s,
@@ -2374,5 +3835,865 @@ mod tests {
         .unwrap();
         assert_eq!(res_new, res_old);
         assert_eq!(res_new.0, vec![vec![Value::Int64(17)]]);
+    }
+
+    #[test]
+    fn leakproof_all_type_operator_pairs_infallible() {
+        use crate::clock::PgTimeTz;
+        use crate::eval::eval_expr;
+        use crate::interval::PgInterval;
+        use crate::net::PgInet;
+        use crate::numeric::PgNumeric;
+
+        let sample_values = |dt: &DataType| -> Vec<Value> {
+            match dt {
+                DataType::Bool => vec![Value::Null, Value::Bool(false), Value::Bool(true)],
+                DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Oid => {
+                    vec![
+                        Value::Null,
+                        Value::Int64(i64::MIN),
+                        Value::Int64(0),
+                        Value::Int64(i64::MAX),
+                    ]
+                }
+                DataType::Float4 | DataType::Float8 => vec![
+                    Value::Null,
+                    Value::Float64(f64::NAN),
+                    Value::Float64(f64::NEG_INFINITY),
+                    Value::Float64(-0.0),
+                    Value::Float64(0.0),
+                    Value::Float64(f64::INFINITY),
+                ],
+                DataType::Numeric => vec![
+                    Value::Null,
+                    Value::Numeric(PgNumeric::parse("NaN").unwrap()),
+                    Value::Numeric(PgNumeric::parse("Infinity").unwrap()),
+                    Value::Numeric(PgNumeric::parse("-Infinity").unwrap()),
+                    Value::Numeric(PgNumeric::parse("1e1000").unwrap()),
+                    Value::Numeric(PgNumeric::parse("-1e1000").unwrap()),
+                    Value::Numeric(PgNumeric::from_i64(0)),
+                ],
+                DataType::Text => vec![
+                    Value::Null,
+                    Value::Text(String::new()),
+                    Value::Text("not_an_int".into()),
+                    Value::Text("äöü🚀".into()),
+                ],
+                DataType::Bytea => vec![
+                    Value::Null,
+                    Value::Bytea(vec![]),
+                    Value::Bytea(vec![0, 255]),
+                ],
+                DataType::Uuid => vec![
+                    Value::Null,
+                    Value::Uuid(uuid::Uuid::from_bytes([0u8; 16])),
+                    Value::Uuid(uuid::Uuid::from_bytes([0xffu8; 16])),
+                ],
+                DataType::Inet | DataType::Cidr => vec![
+                    Value::Null,
+                    Value::Inet(PgInet::parse_inet("127.0.0.1/32").unwrap()),
+                    Value::Inet(PgInet::parse_cidr("::1/128").unwrap()),
+                ],
+                DataType::Date => vec![
+                    Value::Null,
+                    Value::Date(i32::MIN),
+                    Value::Date(0),
+                    Value::Date(i32::MAX),
+                ],
+                DataType::Time => vec![Value::Null, Value::Time(0), Value::Time(86_399_999_999)],
+                DataType::Timetz => vec![
+                    Value::Null,
+                    Value::Timetz(PgTimeTz {
+                        micros: 0,
+                        offset: 0,
+                    }),
+                    Value::Timetz(PgTimeTz {
+                        micros: 86_399_999_999,
+                        offset: -28800,
+                    }),
+                ],
+                DataType::Timestamp => vec![
+                    Value::Null,
+                    Value::LocalTimestamp(i64::MIN),
+                    Value::LocalTimestamp(0),
+                    Value::LocalTimestamp(i64::MAX),
+                ],
+                DataType::Timestamptz => vec![
+                    Value::Null,
+                    Value::Timestamp(i64::MIN),
+                    Value::Timestamp(0),
+                    Value::Timestamp(i64::MAX),
+                ],
+                DataType::Interval => vec![
+                    Value::Null,
+                    Value::Interval(PgInterval::parse("1 day").unwrap()),
+                    Value::Interval(PgInterval::parse("-100 years").unwrap()),
+                ],
+                _ => vec![Value::Null],
+            }
+        };
+
+        let all_types = [
+            DataType::Bool,
+            DataType::Int2,
+            DataType::Int4,
+            DataType::Int8,
+            DataType::Oid,
+            DataType::Float4,
+            DataType::Float8,
+            DataType::Numeric,
+            DataType::Text,
+            DataType::Bytea,
+            DataType::Uuid,
+            DataType::Inet,
+            DataType::Cidr,
+            DataType::Date,
+            DataType::Time,
+            DataType::Timetz,
+            DataType::Timestamp,
+            DataType::Timestamptz,
+            DataType::Interval,
+        ];
+        let cmp_ops = [
+            BinaryOp::Eq,
+            BinaryOp::Neq,
+            BinaryOp::Lt,
+            BinaryOp::Lte,
+            BinaryOp::Gt,
+            BinaryOp::Gte,
+        ];
+
+        let store = mem_store();
+        let s = Session::new(store, "main");
+        let make_ctx = |names: &'static [(Option<String>, String)],
+                        types: &'static [DataType],
+                        params: &'static [Value]| RlsSplitCtx {
+            session: &s,
+            names,
+            types,
+            outer: &[],
+            params,
+            ctes: None,
+            allow_subquery_eval: false,
+            in_subquery_budget: None,
+        };
+        let _ = make_ctx;
+
+        for t1 in &all_types {
+            for t2 in &all_types {
+                let names = vec![
+                    (Some("t".into()), "a".into()),
+                    (Some("t".into()), "b".into()),
+                ];
+                let types = vec![t1.clone(), t2.clone()];
+                let ctx = RlsSplitCtx {
+                    session: &s,
+                    names: &names,
+                    types: &types,
+                    outer: &[],
+                    params: &[],
+                    ctes: None,
+                    allow_subquery_eval: false,
+                    in_subquery_budget: None,
+                };
+                let vals1 = sample_values(t1);
+                let vals2 = sample_values(t2);
+                let col_a = Expr::Identifier("a".into());
+                let col_b = Expr::Identifier("b".into());
+
+                for &op in &cmp_ops {
+                    let expr = Expr::Binary {
+                        left: Box::new(col_a.clone()),
+                        op,
+                        right: Box::new(col_b.clone()),
+                    };
+                    let allowed = is_leakproof_predicate(&ctx, &expr);
+                    assert_eq!(
+                        allowed,
+                        scalar_class(t1) == scalar_class(t2),
+                        "unexpected leakproof result for {t1:?} {op:?} {t2:?}"
+                    );
+                    if !allowed {
+                        continue;
+                    }
+                    let compiled = compile_expr(&expr, &names, &[]);
+                    for v1 in &vals1 {
+                        for v2 in &vals2 {
+                            let row = vec![v1.clone(), v2.clone()];
+                            let env = RowEnv {
+                                col_names: &names,
+                                values: &row,
+                                types: &types,
+                                params: &[],
+                                active_branch: "main",
+                                outer: &[],
+                            };
+                            assert!(
+                                eval_expr(&expr, &env).is_ok(),
+                                "eval_expr failed on leakproof {t1:?} {op:?} {t2:?} ({v1:?}, {v2:?})"
+                            );
+                            if let Some(c) = &compiled {
+                                assert!(
+                                    c.eval_val(&row).is_ok(),
+                                    "compiled eval failed on leakproof {t1:?} {op:?} {t2:?} ({v1:?}, {v2:?})"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // IS [NOT] DISTINCT FROM over every pair.
+                for fname in ["__kvist_distinct_from", "__kvist_not_distinct_from"] {
+                    let expr = Expr::Function {
+                        name: fname.into(),
+                        function_id: None,
+                        args: vec![col_a.clone(), col_b.clone()],
+                        distinct: false,
+                        over: None,
+                        filter: None,
+                        order_by: vec![],
+                    };
+                    if is_leakproof_predicate(&ctx, &expr) {
+                        for v1 in &vals1 {
+                            for v2 in &vals2 {
+                                let row = vec![v1.clone(), v2.clone()];
+                                let env = RowEnv {
+                                    col_names: &names,
+                                    values: &row,
+                                    types: &types,
+                                    params: &[],
+                                    active_branch: "main",
+                                    outer: &[],
+                                };
+                                assert!(eval_expr(&expr, &env).is_ok());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Unary IS [NOT] NULL, BETWEEN, and IN (const_list) for each scalar type.
+            let names = vec![(Some("t".into()), "a".into())];
+            let types = vec![t1.clone()];
+            let ctx = RlsSplitCtx {
+                session: &s,
+                names: &names,
+                types: &types,
+                outer: &[],
+                params: &[],
+                ctes: None,
+                allow_subquery_eval: false,
+                in_subquery_budget: None,
+            };
+            let vals = sample_values(t1);
+            let col_a = Expr::Identifier("a".into());
+            for negated in [false, true] {
+                let is_null = Expr::IsNull {
+                    expr: Box::new(col_a.clone()),
+                    negated,
+                };
+                assert!(is_leakproof_predicate(&ctx, &is_null));
+                let between = Expr::Between {
+                    expr: Box::new(col_a.clone()),
+                    low: Box::new(Expr::Literal(vals[0].clone())),
+                    high: Box::new(Expr::Literal(vals[vals.len() - 1].clone())),
+                    negated,
+                };
+                assert!(is_leakproof_predicate(&ctx, &between));
+                let in_list = Expr::InList {
+                    expr: Box::new(col_a.clone()),
+                    list: vals.iter().cloned().map(Expr::Literal).collect(),
+                    negated,
+                };
+                assert!(is_leakproof_predicate(&ctx, &in_list));
+                for v in &vals {
+                    let row = vec![v.clone()];
+                    let env = RowEnv {
+                        col_names: &names,
+                        values: &row,
+                        types: &types,
+                        params: &[],
+                        active_branch: "main",
+                        outer: &[],
+                    };
+                    assert!(eval_expr(&is_null, &env).is_ok());
+                    assert!(eval_expr(&between, &env).is_ok());
+                    assert!(eval_expr(&in_list, &env).is_ok());
+                }
+            }
+        }
+
+        // Non-leakproof expressions MUST return false.
+        let names = vec![
+            (Some("t".into()), "i".into()),
+            (Some("t".into()), "s".into()),
+            (Some("t".into()), "j".into()),
+            (Some("t".into()), "tsv".into()),
+            (Some("t".into()), "tags".into()),
+            (Some("t".into()), "ip".into()),
+        ];
+        let types = vec![
+            DataType::Int4,
+            DataType::Text,
+            DataType::Jsonb,
+            DataType::TsVector,
+            DataType::Array(Box::new(DataType::Text)),
+            DataType::Inet,
+        ];
+        let ctx = RlsSplitCtx {
+            session: &s,
+            names: &names,
+            types: &types,
+            outer: &[],
+            params: &[],
+            ctes: None,
+            allow_subquery_eval: false,
+            in_subquery_budget: None,
+        };
+        for bad_sql in [
+            "1 / i = 1",
+            "i + 1 = 2",
+            "-i = 1",
+            "s::int = 1",
+            "i = 'not_an_int'",
+            "i = 'not_an_int'::int",
+            "i = 1 / 0",
+            "i = random()::int",
+            "i = s",
+            // Invalid trailing backslash in LIKE/ILIKE can raise 22025 -> stays behind barrier.
+            "s LIKE 'a\\'",
+            "s ILIKE 'a\\'",
+            "s LIKE s",
+            "s ~ 'a'",
+            // Invalid JSON / text column with @> / invalid tsquery / tsquery @@ text_col
+            "j @> '{bad'",
+            "s @> '{}'::jsonb",
+            "j ?| '{bad'",
+            "tsv @@ 'a &'",
+            "to_tsquery('english', 'foo') @@ s",
+            "tags && '{bad'",
+            "ip && '10.0.0.0/8'::inet",
+            "coalesce(i, 0) = 1",
+            "CASE WHEN i > 0 THEN true ELSE false END",
+        ] {
+            let stmt = crate::parser::parse_sql(&format!("SELECT 1 FROM t WHERE {bad_sql}"))
+                .unwrap()
+                .pop()
+                .unwrap();
+            let Statement::Query(q) = stmt else {
+                unreachable!()
+            };
+            let SetExpr::Select(sel) = q.body else {
+                unreachable!()
+            };
+            let wc = sel.where_clause.unwrap();
+            assert!(
+                !is_leakproof_predicate(&ctx, &wc),
+                "must NOT be leakproof: {bad_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn leakproof_columnless_any_and_case_ambiguous_columns() {
+        let store = mem_store();
+        let mut s = Session::new(store, "main");
+        s.execute_sql("SET app.u = '42';").unwrap();
+        // Mark settings fixed to test stable session functions on the RHS.
+        s.settings_may_change.set(false);
+
+        let parse_where = |where_sql: &str| {
+            let stmt = crate::parse_one(&format!("SELECT 1 FROM t WHERE {where_sql}")).unwrap();
+            let Statement::Query(q) = stmt else {
+                unreachable!()
+            };
+            let SetExpr::Select(sel) = q.body else {
+                unreachable!()
+            };
+            sel.where_clause.unwrap()
+        };
+
+        let names = vec![
+            (Some("t".into()), "id".into()),
+            (Some("t".into()), "uid".into()),
+            (Some("t".into()), "created_at".into()),
+            (Some("t".into()), "day".into()),
+            (Some("t".into()), "user_id".into()),
+        ];
+        let types = vec![
+            DataType::Int4,
+            DataType::Uuid,
+            DataType::Timestamptz,
+            DataType::Timestamptz,
+            DataType::Int4,
+        ];
+        let uuid_p = [Value::Text("00000000-0000-0000-0000-00000000002a".into())];
+        let int_p = [Value::Int64(41)];
+        let arr_p = [Value::Array(vec![
+            Value::Int64(1),
+            Value::Null,
+            Value::Int64(2),
+        ])];
+        let uuid_arr_p = [Value::Text("{00000000-0000-0000-0000-000000000001}".into())];
+        let empty_p: [Value; 0] = [];
+        for (ok_sql, p) in [
+            ("uid = $1::uuid", &uuid_p[..]),
+            ("id = $1::int + 1", &int_p[..]),
+            ("created_at > now() - interval '7 days'", &empty_p[..]),
+            ("user_id = current_setting('app.u')::int", &empty_p[..]),
+            ("day >= date_trunc('day', now())", &empty_p[..]),
+            ("id = ANY($1)", &arr_p[..]),
+            ("id = ANY(ARRAY[1, 2, NULL])", &empty_p[..]),
+            ("uid = ANY($1::uuid[])", &uuid_arr_p[..]),
+            (
+                "uid = ANY('{00000000-0000-0000-0000-000000000001}'::uuid[])",
+                &empty_p[..],
+            ),
+        ] {
+            let ctx = RlsSplitCtx {
+                session: &s,
+                names: &names,
+                types: &types,
+                outer: &[],
+                params: p,
+                ctes: None,
+                allow_subquery_eval: false,
+                in_subquery_budget: None,
+            };
+            let wc = parse_where(ok_sql);
+            assert!(
+                is_leakproof_predicate(&ctx, &wc),
+                "expected leakproof: {ok_sql}"
+            );
+        }
+
+        // Unfixed settings must reject `current_setting(...)` on the RHS.
+        s.settings_may_change.set(true);
+        let ctx_unfixed = RlsSplitCtx {
+            session: &s,
+            names: &names,
+            types: &types,
+            outer: &[],
+            params: &empty_p,
+            ctes: None,
+            allow_subquery_eval: false,
+            in_subquery_budget: None,
+        };
+        assert!(!is_leakproof_predicate(
+            &ctx_unfixed,
+            &parse_where("user_id = current_setting('app.u')::int")
+        ));
+        // Invalid cast / array stays behind the barrier.
+        assert!(!is_leakproof_predicate(
+            &ctx_unfixed,
+            &parse_where("id = ANY('{not_an_int}'::int[])")
+        ));
+        assert!(!is_leakproof_predicate(
+            &ctx_unfixed,
+            &parse_where("uid = 'not-a-uuid'::uuid")
+        ));
+
+        // B.4: Case-ambiguous columns (`"A"` text and `a` int) MUST return None so we never
+        // pick the wrong column's type.
+        let ambig_names = vec![
+            (Some("t".into()), "A".into()),
+            (Some("t".into()), "a".into()),
+        ];
+        let ambig_types = vec![DataType::Text, DataType::Int4];
+        assert!(
+            resolve_table_col_type(&Expr::Identifier("a".into()), &ambig_names, &ambig_types)
+                .is_none()
+        );
+        assert!(
+            resolve_table_col_type(
+                &Expr::CompoundIdent(vec!["t".into(), "A".into()]),
+                &ambig_names,
+                &ambig_types
+            )
+            .is_none()
+        );
+        let ambig_ctx = RlsSplitCtx {
+            session: &s,
+            names: &ambig_names,
+            types: &ambig_types,
+            outer: &[],
+            params: &[],
+            ctes: None,
+            allow_subquery_eval: false,
+            in_subquery_budget: None,
+        };
+        assert!(!is_leakproof_predicate(&ambig_ctx, &parse_where("a = 1")));
+        assert!(!is_leakproof_predicate(
+            &ambig_ctx,
+            &parse_where("\"A\" = 'x'")
+        ));
+    }
+
+    /// Exhaustive unit proof for Fix A (outer row refs, shadowing, strict same-class matching)
+    /// and Fix B (GIN / FTS / trigram / array / LIKE / ILIKE infallibility over edge values).
+    #[test]
+    fn leakproof_outer_refs_and_gin_fts_like_infallible() {
+        let store = mem_store();
+        let s = Session::new(store, "main");
+        let parse_where = |where_sql: &str| {
+            let stmt = crate::parse_one(&format!("SELECT 1 FROM items WHERE {where_sql}")).unwrap();
+            let Statement::Query(q) = stmt else {
+                unreachable!()
+            };
+            let SetExpr::Select(sel) = q.body else {
+                unreachable!()
+            };
+            sel.where_clause.unwrap()
+        };
+
+        // Fix A: Outer row references (LATERAL / correlated subqueries).
+        let names = vec![
+            (Some("items".into()), "id".into()),
+            (Some("items".into()), "order_id".into()),
+            (Some("items".into()), "code".into()),
+        ];
+        let types = vec![DataType::Int4, DataType::Int8, DataType::Text];
+        let outer = vec![OuterRow {
+            names: vec![
+                (Some("o".into()), "id".into()),
+                (Some("o".into()), "label".into()),
+                (Some("o".into()), "code".into()),
+            ],
+            values: vec![
+                Value::Int64(42),
+                Value::Text("abc".into()),
+                Value::Int64(99),
+            ],
+            types: vec![DataType::Int4, DataType::Text, DataType::Int4],
+            was_read: WasRead::default(),
+            chose_rows: WasRead::default(),
+        }];
+        let ctx_a = RlsSplitCtx {
+            session: &s,
+            names: &names,
+            types: &types,
+            outer: &outer,
+            params: &[],
+            ctes: None,
+            allow_subquery_eval: false,
+            in_subquery_budget: None,
+        };
+        // Same scalar class: Int8 vs outer Int4 -> leakproof, expression left untouched for bind_outer_refs!
+        let eq_outer = parse_where("items.order_id = o.id");
+        let rw = rewrite_leakproof_predicate(&ctx_a, &eq_outer)
+            .unwrap()
+            .expect("same-class outer ref");
+        assert_eq!(
+            format!("{rw:?}"),
+            format!("{eq_outer:?}"),
+            "outer ref Expr must remain untouched"
+        );
+        // Unqualified outer ref not in inner table -> allowed when same class.
+        assert!(is_leakproof_predicate(&ctx_a, &parse_where("code = label")));
+        // Cross-class outer ref (Int8 vs outer Text) -> REJECTED (no text cast!).
+        assert!(!is_leakproof_predicate(
+            &ctx_a,
+            &parse_where("items.order_id = o.label")
+        ));
+        // Inner column shadowing: unqualified `code` resolves to inner Text, NOT outer Int4!
+        assert!(!is_leakproof_predicate(
+            &ctx_a,
+            &parse_where("items.order_id = code")
+        ));
+        // Qualified `o.code` IS outer Int4 -> allowed against inner Int8!
+        assert!(is_leakproof_predicate(
+            &ctx_a,
+            &parse_where("items.order_id = o.code")
+        ));
+
+        // Fix B: GIN / FTS / trigram / array / LIKE / ILIKE infallibility over edge values.
+        let b_names = vec![
+            (Some("t".into()), "data".into()),
+            (Some("t".into()), "tsv".into()),
+            (Some("t".into()), "tags".into()),
+            (Some("t".into()), "name".into()),
+        ];
+        let b_types = vec![
+            DataType::Jsonb,
+            DataType::TsVector,
+            DataType::Array(Box::new(DataType::Text)),
+            DataType::Text,
+        ];
+        let ctx_b = RlsSplitCtx {
+            session: &s,
+            names: &b_names,
+            types: &b_types,
+            outer: &[],
+            params: &[],
+            ctes: None,
+            allow_subquery_eval: false,
+            in_subquery_budget: None,
+        };
+        let b_ok_sqls = [
+            "data @> '{\"k\": 1}'::jsonb",
+            "data @> '{\"k\": 1}'",
+            "tsv @@ to_tsquery('english', 'foo & bar')",
+            "tsv @@ plainto_tsquery('hello world')",
+            "to_tsquery('english', 'foo') @@ tsv",
+            "name @@ to_tsquery('english', 'foo')",
+            "name LIKE 'abc%'",
+            "name ILIKE '%x%'",
+            "name NOT LIKE 'z%'",
+            "name NOT ILIKE '%q%'",
+            "name LIKE 'a\\\\'", // escaped trailing backslash IS valid!
+        ];
+        // Non-indexed operators stay behind the barrier.
+        assert!(!is_leakproof_predicate(
+            &ctx_b,
+            &parse_where("tags && ARRAY['a', 'b']")
+        ));
+        assert!(!is_leakproof_predicate(&ctx_b, &parse_where("data ? 'k'")));
+        let sample_jsonb = [
+            Value::Null,
+            Value::Jsonb(serde_json::json!(null)),
+            Value::Jsonb(serde_json::json!(42)),
+            Value::Jsonb(serde_json::json!("k")),
+            Value::Jsonb(serde_json::json!([])),
+            Value::Jsonb(serde_json::json!(["k", 1, null])),
+            Value::Jsonb(serde_json::json!({"k": 1, "nested": {"x": [true, null]}})),
+        ];
+        let sample_tsv = [
+            Value::Null,
+            Value::Text("".into()).cast_to(&DataType::TsVector).unwrap(),
+            Value::Text("foo:1 bar:2".into())
+                .cast_to(&DataType::TsVector)
+                .unwrap(),
+        ];
+        let sample_arr = [
+            Value::Null,
+            Value::Array(vec![]),
+            Value::Array(vec![Value::Null]),
+            Value::Array(vec![Value::Text("a".into()), Value::Null]),
+        ];
+        let sample_text = [
+            Value::Null,
+            Value::Text("".into()),
+            Value::Text("a".into()),
+            Value::Text("abc\\def".into()),
+            Value::Text("héllo_🚀_X".into()),
+        ];
+
+        for sql in b_ok_sqls {
+            let wc = parse_where(sql);
+            let rw = rewrite_leakproof_predicate(&ctx_b, &wc)
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected leakproof: {sql}"));
+            for j in &sample_jsonb {
+                for tsv in &sample_tsv {
+                    for arr in &sample_arr {
+                        for txt in &sample_text {
+                            let row = vec![j.clone(), tsv.clone(), arr.clone(), txt.clone()];
+                            let env = RowEnv {
+                                col_names: &b_names,
+                                values: &row,
+                                types: &b_types,
+                                params: &[],
+                                active_branch: "main",
+                                outer: &[],
+                            };
+                            assert!(
+                                eval_expr(&rw, &env).is_ok(),
+                                "rewritten B predicate failed for `{sql}` on row {row:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Deterministic `READS` proof for:
+    /// - A: PostgREST-style LATERAL with RLS uses `idx_lat_items_order` (zero full scans, small index reads).
+    /// - C1: Uncorrelated `IN (SELECT ...)` inside LATERAL runs the subquery AT MOST ONCE across 25 outer rows.
+    /// - C2: Empty tenant and small tenant (20 rows) with `id IN (SELECT id FROM big_list)` (5,000 indexed rows)
+    ///   NEVER full-scan `big_list` (`in_lookup` / 0-row skip).
+    #[test]
+    fn rls_lateral_index_and_in_subquery_reads() {
+        let store = mem_store();
+        let mut s = Session::new(store, "main");
+        s.execute_sql(
+            "CREATE TABLE lat_orders (id INT PRIMARY KEY, tenant_id INT);
+             CREATE INDEX idx_lo_t ON lat_orders (tenant_id, id);
+             INSERT INTO lat_orders SELECT g, CASE WHEN g <= 25 THEN 1 ELSE 2 END FROM generate_series(1, 100) g;
+
+             CREATE TABLE lat_items (id INT PRIMARY KEY, tenant_id INT, order_id INT, val INT);
+             CREATE INDEX idx_li_t ON lat_items (tenant_id);
+             CREATE INDEX idx_li_o ON lat_items (order_id, id);
+             INSERT INTO lat_items
+             SELECT g,
+                    CASE WHEN g <= 2000 THEN 1 WHEN g <= 2020 THEN 10 ELSE 2 END,
+                    1 + (g % 50),
+                    g
+             FROM generate_series(1, 3000) g;
+
+             CREATE TABLE picked_sm (id INT PRIMARY KEY);
+             INSERT INTO picked_sm SELECT g * 10 FROM generate_series(1, 10) g;
+
+             CREATE TABLE big_list (id INT PRIMARY KEY);
+             INSERT INTO big_list SELECT generate_series(1, 5000);
+
+             ALTER TABLE lat_orders ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE lat_orders FORCE ROW LEVEL SECURITY;
+             CREATE POLICY p_lo ON lat_orders FOR SELECT TO app_user
+                 USING (tenant_id = current_setting('app.t')::int);
+
+             ALTER TABLE lat_items ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE lat_items FORCE ROW LEVEL SECURITY;
+             CREATE POLICY p_li ON lat_items FOR SELECT TO app_user
+                 USING (tenant_id = current_setting('app.t')::int);
+
+             SET ROLE app_user;
+             SET app.t = '1';",
+        )
+        .unwrap();
+
+        let items_id = s.load_table_cached("lat_items").unwrap().unwrap().id;
+        let picked_id = s.load_table_cached("picked_sm").unwrap().unwrap().id;
+        let big_id = s.load_table_cached("big_list").unwrap().unwrap().id;
+
+        // A: LATERAL with RLS on both tables uses index on order_id (0 full scans of lat_items).
+        super::subquery::READS.take();
+        let res = s
+            .execute_sql(
+                "SELECT o.id, i.id
+                 FROM lat_orders o
+                 LEFT JOIN LATERAL (
+                     SELECT i.id FROM lat_items i
+                     WHERE i.order_id = o.id
+                     ORDER BY i.id DESC
+                     LIMIT 3
+                 ) i ON true
+                 ORDER BY o.id, i.id DESC",
+            )
+            .unwrap();
+        assert_eq!(res[0].rows.len(), 75);
+        let (idx_rows, scanned) = super::subquery::READS.take();
+        assert!(
+            !scanned.contains(&items_id),
+            "LATERAL with RLS full-scanned lat_items: {scanned:?}"
+        );
+        // 25 outer rows * ~3-5 rows via order_id index (far below 25 * 2000 = 50,000!).
+        assert!(
+            idx_rows < 2500,
+            "LATERAL with RLS read too many index rows: {idx_rows}"
+        );
+
+        // C1: Uncorrelated IN (SELECT ...) inside LATERAL must run `picked_sm` AT MOST ONCE!
+        super::subquery::READS.take();
+        let res = s
+            .execute_sql(
+                "SELECT o.id, i.id
+                 FROM lat_orders o
+                 LEFT JOIN LATERAL (
+                     SELECT i.id FROM lat_items i
+                     WHERE i.order_id = o.id AND i.id IN (SELECT id FROM picked_sm)
+                     ORDER BY i.id
+                 ) i ON true
+                 ORDER BY o.id, i.id",
+            )
+            .unwrap();
+        assert!(!res[0].rows.is_empty());
+        let (_, scanned) = super::subquery::READS.take();
+        let picked_scans = scanned.iter().filter(|&&id| id == picked_id).count();
+        assert!(
+            picked_scans <= 1,
+            "uncorrelated IN subquery inside LATERAL ran {picked_scans} times (expected <= 1): {scanned:?}"
+        );
+
+        // C2a: Empty tenant (tenant 999 -> 0 rows) must NOT scan `big_list` at all.
+        s.execute_sql("SET app.t = '999';").unwrap();
+        super::subquery::READS.take();
+        let res = s
+            .execute_sql("SELECT count(*) FROM lat_items WHERE id IN (SELECT id FROM big_list)")
+            .unwrap();
+        assert_eq!(res[0].rows[0][0], Value::Int64(0));
+        let (idx_rows, scanned) = super::subquery::READS.take();
+        assert!(
+            !scanned.contains(&big_id),
+            "empty tenant eagerly scanned big_list: {scanned:?}"
+        );
+        assert!(idx_rows <= 5, "empty tenant read {idx_rows} index rows");
+
+        // C2b: Small tenant (tenant 10 -> 20 rows) must NOT full-scan 5,000-row indexed `big_list`.
+        s.execute_sql("SET app.t = '10';").unwrap();
+        super::subquery::READS.take();
+        let res = s
+            .execute_sql("SELECT count(*) FROM lat_items WHERE id IN (SELECT id FROM big_list)")
+            .unwrap();
+        assert_eq!(res[0].rows[0][0], Value::Int64(20));
+        let (_, scanned) = super::subquery::READS.take();
+        assert!(
+            !scanned.contains(&big_id),
+            "small tenant full-scanned big_list instead of using in_lookup: {scanned:?}"
+        );
+    }
+
+    /// Direct unit proof that `split_where_for_rls` propagates cancel/timeout (`57014`) instead of
+    /// swallowing it and falling back to the barrier path.
+    #[test]
+    fn split_where_for_rls_propagates_cancel_and_timeout() {
+        let store = mem_store();
+        let mut s = Session::new(store, "main");
+        s.execute_sql(
+            "CREATE TABLE t_src (id INT PRIMARY KEY);
+             INSERT INTO t_src SELECT generate_series(1, 500);",
+        )
+        .unwrap();
+
+        let stmt = crate::parse_one(
+            "SELECT id FROM items WHERE id IN (SELECT id FROM t_src WHERE md5(repeat('x', 4000) || id::text) = 'never')",
+        )
+        .unwrap();
+        let Statement::Query(q) = stmt else {
+            unreachable!()
+        };
+        let SetExpr::Select(sel) = q.body else {
+            unreachable!()
+        };
+        let wc = sel.where_clause.unwrap();
+        let names = vec![(Some("items".into()), "id".into())];
+        let types = vec![DataType::Int4];
+        let empty_ctes = CteMap::new();
+        let budget = RlsInSubqueryBudget {
+            outer_rows: 100_000,
+            early: super::exists::EarlyCost {
+                known: 10_000,
+                unknown: 100_000,
+            },
+        };
+
+        // 1. Cancel armed while plan-time IN subquery runs -> must return Err("57014"), NOT Ok!
+        let handle = s.interrupt();
+        s.interrupt.start(0, 0, 0, 0);
+        handle.cancel();
+        let ctx = RlsSplitCtx {
+            session: &s,
+            names: &names,
+            types: &types,
+            outer: &[],
+            params: &[],
+            ctes: Some(&empty_ctes),
+            allow_subquery_eval: true,
+            in_subquery_budget: Some(budget),
+        };
+        let err = split_where_for_rls(Some(&wc), &ctx)
+            .err()
+            .expect("cancel during plan-time IN subquery must return Err");
+        assert_eq!(err.sqlstate(), "57014");
+        s.interrupt.finish();
+
+        // 2. Expired statement_timeout -> must return Err("57014"), NOT Ok!
+        s.interrupt.start(1, 0, 0, 0);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let err = split_where_for_rls(Some(&wc), &ctx)
+            .err()
+            .expect("statement_timeout during plan-time IN subquery must return Err");
+        assert_eq!(err.sqlstate(), "57014");
+        s.interrupt.finish();
     }
 }
