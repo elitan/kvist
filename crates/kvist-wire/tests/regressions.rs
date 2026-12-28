@@ -2123,3 +2123,94 @@ async fn fast_writes_respect_read_only_transactions() {
     let cnt = check.execute_sql("SELECT COUNT(*) FROM ro_log").unwrap();
     assert_eq!(cnt[0].rows, vec![vec![kvist_sql::Value::Int64(0)]]);
 }
+
+#[tokio::test]
+async fn prepared_rls_revalidates_across_role_settings_local_reset_and_ddl() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    let setup = "CREATE TABLE mems (user_id INT, team_id INT);
+                 CREATE INDEX idx_mems_user ON mems(user_id);
+                 INSERT INTO mems VALUES (1, 10), (2, 20);
+                 CREATE TABLE docs (id INT PRIMARY KEY, tenant_id INT, team_id INT);
+                 INSERT INTO docs VALUES (1, 1, 10), (2, 2, 20);
+                 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY p_alice ON docs FOR ALL TO alice
+                     USING (team_id IN (SELECT team_id FROM mems WHERE user_id = current_setting('app.user_id')::int));
+                 CREATE POLICY p_bob ON docs FOR ALL TO bob
+                     USING (tenant_id = current_setting('app.tenant')::int);";
+    assert_eq!(c.query(setup).await.0, None);
+
+    // Prepare once before any SET ROLE / SET app.* / DDL.
+    c.send(
+        b'P',
+        b"q\0SELECT id FROM docs WHERE id >= $1 ORDER BY id\0\0\0",
+    )
+    .await;
+    assert_eq!(c.sync().await, (None, b'I'));
+
+    let exec_q = async |c: &mut Raw| -> Vec<String> {
+        let mut b = Vec::new();
+        b.push(0);
+        b.extend_from_slice(b"q\0");
+        b.extend_from_slice(&0u16.to_be_bytes());
+        b.extend_from_slice(&1u16.to_be_bytes());
+        b.extend_from_slice(&1i32.to_be_bytes());
+        b.extend_from_slice(b"1");
+        b.extend_from_slice(&0u16.to_be_bytes());
+        c.send(b'B', &b).await;
+        c.send(b'E', b"\0\0\0\0\0").await;
+        c.send(b'S', b"").await;
+        c.until(b'Z')
+            .await
+            .into_iter()
+            .filter(|(k, _)| *k == b'D')
+            .map(|(_, v)| {
+                let len = i32::from_be_bytes(v[2..6].try_into().unwrap()) as usize;
+                String::from_utf8(v[6..6 + len].to_vec()).unwrap()
+            })
+            .collect()
+    };
+
+    // Superuser sees both rows.
+    assert_eq!(exec_q(&mut c).await, vec!["1", "2"]);
+
+    // SET ROLE alice + subquery setting changes.
+    assert_eq!(
+        c.query("SET ROLE alice; SET app.user_id = '1'").await.0,
+        None
+    );
+    assert_eq!(exec_q(&mut c).await, vec!["1"]);
+    assert_eq!(c.query("SET app.user_id = '2'").await.0, None);
+    assert_eq!(exec_q(&mut c).await, vec!["2"]);
+
+    // SET LOCAL + COMMIT reverts to prior setting ('2').
+    assert_eq!(c.query("BEGIN; SET LOCAL app.user_id = '1'").await.0, None);
+    assert_eq!(exec_q(&mut c).await, vec!["1"]);
+    assert_eq!(c.query("COMMIT").await.0, None);
+    assert_eq!(exec_q(&mut c).await, vec!["2"]);
+
+    // SET ROLE bob + SET app.tenant + RESET.
+    assert_eq!(c.query("SET ROLE bob; SET app.tenant = '1'").await.0, None);
+    assert_eq!(exec_q(&mut c).await, vec!["1"]);
+    assert_eq!(c.query("SET app.tenant = '2'").await.0, None);
+    assert_eq!(exec_q(&mut c).await, vec!["2"]);
+    assert_eq!(c.query("RESET ROLE").await.0, None);
+    assert_eq!(exec_q(&mut c).await, vec!["1", "2"]);
+
+    // DDL on policy takes effect on the already-prepared statement.
+    assert_eq!(
+        c.query("ALTER POLICY p_bob ON docs USING (tenant_id = 1)")
+            .await
+            .0,
+        None
+    );
+    assert_eq!(c.query("SET ROLE bob").await.0, None);
+    assert_eq!(exec_q(&mut c).await, vec!["1"]);
+    assert_eq!(
+        c.query("RESET ROLE; ALTER TABLE docs DISABLE ROW LEVEL SECURITY; SET ROLE bob")
+            .await
+            .0,
+        None
+    );
+    assert_eq!(exec_q(&mut c).await, vec!["1", "2"]);
+}

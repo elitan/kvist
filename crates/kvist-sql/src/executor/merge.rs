@@ -657,18 +657,57 @@ impl Session {
         let raw_rows = base.kv_range(Some(&pref), end.as_deref())?;
         let has_rowid = schema.has_implicit_rowid();
         let mut out = Vec::with_capacity(raw_rows.len());
-        for (i, (rk, raw)) in raw_rows.into_iter().enumerate() {
-            self.interrupt.tick()?;
-            let mut row = schema.decode_row(&raw)?;
-            if let Some(pred) = &rls_pred
-                && !self.eval_rls_row(schema, &schema.name, pred, &row, params)?
-            {
-                continue;
+        if let Some(pred) = &rls_pred
+            && !raw_rows.is_empty()
+        {
+            if raw_rows.len() <= super::rls::RLS_PREPARE_AFTER {
+                for (i, (rk, raw)) in raw_rows.into_iter().enumerate() {
+                    self.interrupt.tick()?;
+                    let mut row = schema.decode_row(&raw)?;
+                    if !self.eval_rls_row(schema, &schema.name, pred, &row, params)? {
+                        continue;
+                    }
+                    if with_ctid {
+                        row.push(ctid(&rk, has_rowid, i));
+                    }
+                    out.push((rk, row));
+                }
+            } else {
+                let mut iter = raw_rows.into_iter().enumerate();
+                for (i, (rk, raw)) in iter.by_ref().take(super::rls::RLS_PREPARE_AFTER) {
+                    self.interrupt.tick()?;
+                    let mut row = schema.decode_row(&raw)?;
+                    if !self.eval_rls_row(schema, &schema.name, pred, &row, params)? {
+                        continue;
+                    }
+                    if with_ctid {
+                        row.push(ctid(&rk, has_rowid, i));
+                    }
+                    out.push((rk, row));
+                }
+                let mut check = super::rls::PreparedRlsCheck::new(schema, &schema.name, pred);
+                let _guard = check.begin_loop(self, params)?;
+                for (i, (rk, raw)) in iter {
+                    self.interrupt.tick()?;
+                    let mut row = schema.decode_row(&raw)?;
+                    if !check.check_row_in_loop(self, &row, params)? {
+                        continue;
+                    }
+                    if with_ctid {
+                        row.push(ctid(&rk, has_rowid, i));
+                    }
+                    out.push((rk, row));
+                }
             }
-            if with_ctid {
-                row.push(ctid(&rk, has_rowid, i));
+        } else {
+            for (i, (rk, raw)) in raw_rows.into_iter().enumerate() {
+                self.interrupt.tick()?;
+                let mut row = schema.decode_row(&raw)?;
+                if with_ctid {
+                    row.push(ctid(&rk, has_rowid, i));
+                }
+                out.push((rk, row));
             }
-            out.push((rk, row));
         }
         Ok(out)
     }
@@ -975,13 +1014,8 @@ impl Session {
     ) -> SqlResult<()> {
         let width = ctx.schema.columns.len();
         let old_cols = old_target[..width].to_vec();
-        self.enforce_rls_using(
-            ctx.schema,
-            super::rls::RlsCommand::Update,
-            false,
-            &old_cols,
-            ctx.params,
-        )?;
+        ctx.writes
+            .enforce_rls_using(self, super::rls::RlsCommand::Update, false, &old_cols)?;
         ctx.writes.update(ov, rk, old_cols, new_row, self)?;
         ctx.modified_targets.insert(ti);
         if ctx.scopes.has_returning {
@@ -1020,13 +1054,8 @@ impl Session {
     ) -> SqlResult<()> {
         let width = ctx.schema.columns.len();
         let old_cols = old_target[..width].to_vec();
-        self.enforce_rls_using(
-            ctx.schema,
-            super::rls::RlsCommand::Delete,
-            false,
-            &old_cols,
-            ctx.params,
-        )?;
+        ctx.writes
+            .enforce_rls_using(self, super::rls::RlsCommand::Delete, false, &old_cols)?;
         ctx.writes.delete(ov, rk.to_vec(), old_cols, self)?;
         ctx.modified_targets.insert(ti);
         if ctx.scopes.has_returning {
@@ -1080,12 +1109,11 @@ impl Session {
                 if ctx.modified_targets.contains(&ti) {
                     return Err(merge_cardinality_error());
                 }
-                self.enforce_rls_using(
-                    ctx.schema,
+                ctx.writes.enforce_rls_using(
+                    self,
                     super::rls::RlsCommand::Update,
                     false,
                     &both_vals[..width],
-                    ctx.params,
                 )?;
                 let env = RowEnv {
                     col_names: ctx.scopes.both_names,
@@ -1184,12 +1212,11 @@ impl Session {
                 if ctx.modified_targets.contains(&ti) {
                     return Err(merge_cardinality_error());
                 }
-                self.enforce_rls_using(
-                    ctx.schema,
+                ctx.writes.enforce_rls_using(
+                    self,
                     super::rls::RlsCommand::Update,
                     false,
                     &tgt[..width],
-                    ctx.params,
                 )?;
                 let env = RowEnv {
                     col_names: ctx.scopes.target_names,
@@ -1246,12 +1273,11 @@ impl Session {
                 if ctx.modified_targets.contains(&ti) {
                     return Err(merge_cardinality_error());
                 }
-                self.enforce_rls_using(
-                    ctx.schema,
+                ctx.writes.enforce_rls_using(
+                    self,
                     super::rls::RlsCommand::Update,
                     false,
                     &both_vals[..width],
-                    ctx.params,
                 )?;
                 let env = RowEnv {
                     col_names: ctx.scopes.both_names,
@@ -1288,12 +1314,11 @@ impl Session {
                 if ctx.modified_targets.contains(&ti) {
                     return Err(merge_cardinality_error());
                 }
-                self.enforce_rls_using(
-                    ctx.schema,
+                ctx.writes.enforce_rls_using(
+                    self,
                     super::rls::RlsCommand::Delete,
                     false,
                     &both_vals[..width],
-                    ctx.params,
                 )?;
                 let event = (TriggerEvent::Delete, Vec::new());
                 if self
@@ -1405,12 +1430,11 @@ impl Session {
                 if ctx.modified_targets.contains(&ti) {
                     return Err(merge_cardinality_error());
                 }
-                self.enforce_rls_using(
-                    ctx.schema,
+                ctx.writes.enforce_rls_using(
+                    self,
                     super::rls::RlsCommand::Update,
                     false,
                     &tgt[..width],
-                    ctx.params,
                 )?;
                 let env = RowEnv {
                     col_names: ctx.scopes.target_names,
@@ -1447,12 +1471,11 @@ impl Session {
                 if ctx.modified_targets.contains(&ti) {
                     return Err(merge_cardinality_error());
                 }
-                self.enforce_rls_using(
-                    ctx.schema,
+                ctx.writes.enforce_rls_using(
+                    self,
                     super::rls::RlsCommand::Delete,
                     false,
                     &tgt[..width],
-                    ctx.params,
                 )?;
                 let event = (TriggerEvent::Delete, Vec::new());
                 if self
