@@ -660,7 +660,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
         BinaryOp::Like | BinaryOp::ILike | BinaryOp::NotLike | BinaryOp::NotILike => {
             let ignore_case = matches!(op, BinaryOp::ILike | BinaryOp::NotILike);
             let negated = matches!(op, BinaryOp::NotLike | BinaryOp::NotILike);
-            let hit = sql_like(&lv.to_pg_text(), &rv.to_pg_text(), ignore_case)?;
+            let hit = sql_like(&lv.as_pg_text(), &rv.as_pg_text(), ignore_case)?;
             Ok(Value::Bool(hit != negated))
         }
         BinaryOp::RegexMatch
@@ -1849,7 +1849,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             if pattern.is_null() || escape.is_null() {
                 return Ok(Value::Null);
             }
-            like_escape(&pattern.to_pg_text(), &escape.to_pg_text()).map(Value::Text)
+            crate::like::like_escape(&pattern.as_pg_text(), &escape.as_pg_text()).map(Value::Text)
         }
         "__kvist_similar_to" => {
             let text = eval_arg(args, 0, env)?;
@@ -2880,76 +2880,7 @@ pub fn value_to_json(v: Value) -> serde_json::Value {
 
 /// SQL `LIKE` / `ILIKE` pattern matching (`%` = 0+ chars, `_` = 1 char).
 pub fn sql_like(text: &str, pattern: &str, case_insensitive: bool) -> SqlResult<bool> {
-    let chars = |s: &str| -> Vec<char> {
-        if case_insensitive {
-            s.to_lowercase().chars().collect()
-        } else {
-            s.chars().collect()
-        }
-    };
-    let (t, p) = (chars(text), chars(pattern));
-    let (mut ti, mut pi) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-
-    while ti < t.len() {
-        // `\` takes the next character literally.
-        let escaped = p.get(pi) == Some(&'\\');
-        let wanted = p.get(pi + usize::from(escaped));
-        if escaped && wanted.is_none() {
-            return Err(SqlError::Pg {
-                code: "22025",
-                message: "LIKE pattern must not end with escape character".into(),
-            });
-        }
-        if !escaped && wanted == Some(&'%') {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if (!escaped && wanted == Some(&'_')) || wanted == Some(&t[ti]) {
-            ti += 1;
-            pi += 1 + usize::from(escaped);
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return Ok(false);
-        }
-    }
-    while pi < p.len() && p[pi] == '%' {
-        pi += 1;
-    }
-    Ok(pi == p.len())
-}
-
-/// Turn a `LIKE` pattern with its own escape character into one that uses `\`.
-fn like_escape(pattern: &str, escape: &str) -> SqlResult<String> {
-    let mut chars = escape.chars();
-    let escape = chars.next();
-    if chars.next().is_some() {
-        return Err(SqlError::Pg {
-            code: "22019",
-            message: "invalid escape string".into(),
-        });
-    }
-    let mut out = String::with_capacity(pattern.len());
-    let mut escaped = false;
-    for c in pattern.chars() {
-        if !escaped && Some(c) == escape {
-            escaped = true;
-            continue;
-        }
-        if escaped || c == '\\' {
-            out.push('\\');
-        }
-        out.push(c);
-        escaped = false;
-    }
-    if escaped {
-        out.push('\\');
-    }
-    Ok(out)
+    crate::like::sql_like(text, pattern, case_insensitive)
 }
 
 /// Quote a PostgreSQL identifier when it contains uppercase/special characters or is a reserved keyword.

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -1037,6 +1038,15 @@ impl Value {
                 self.data_type().pg_display_name(),
                 target.pg_display_name()
             ),
+        }
+    }
+
+    /// Borrow as `&str` when this is already `Value::Text`, otherwise format as PostgreSQL text.
+    #[inline]
+    pub(crate) fn as_pg_text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Text(s) => Cow::Borrowed(s.as_str()),
+            other => Cow::Owned(other.to_pg_text()),
         }
     }
 
