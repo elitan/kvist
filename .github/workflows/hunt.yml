@@ -11,9 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: main-28a, sha: 28acdc54adbdef41bf4c7c5d3873d9028072d205, with: "" }
-          - { name: shrink2, sha: 9e9de06e0e95c1dad079c162e8ff38a17b3d84d3, with: "" }
-          - { name: delrange2, sha: 3add955500f19efac19dd645c34b4eebdca04e84, with: "" }
+          - { name: late2, sha: 8167cc88b3f7a7c74aa4979de0d406a6b103dfbe, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
