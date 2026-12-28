@@ -99,6 +99,7 @@ mod joins;
 mod known_keys;
 mod known_values;
 mod levels;
+mod merge;
 #[cfg(test)]
 mod netting_tests;
 mod next_table;
@@ -2340,6 +2341,7 @@ impl Session {
             | Statement::Update(_)
             | Statement::Delete(_)
             | Statement::CreateTableAs(_)
+            | Statement::Merge(_)
             | Statement::Call(_)
             | Statement::Do(_) => true,
             Statement::Query(q) => query_may_write(q),
@@ -3069,6 +3071,7 @@ impl Session {
             Statement::Insert(ins) => self.exec_insert(ins, params),
             Statement::Update(upd) => self.exec_update(upd, params),
             Statement::Delete(del) => self.exec_delete(del, params),
+            Statement::Merge(merge) => self.exec_merge(merge, params),
             Statement::Query(q) => self.exec_query(q, params, offer),
             Statement::Begin { .. }
             | Statement::Commit

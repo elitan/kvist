@@ -883,6 +883,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "jsonb_extract_path_text"
         | "json_extract_path_text"
         | "version"
+        | "merge_action"
         | "current_database"
         | "current_schema"
         | "current_user"

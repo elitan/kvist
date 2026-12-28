@@ -70,6 +70,8 @@ pub(super) struct Describer<'a> {
     scopes: Option<Rc<Scopes>>,
     /// Tell enums and `varchar` from `text`.
     shown: Option<Rc<ShownTypes<'a>>>,
+    /// Only true while visiting the `RETURNING` list of a `MERGE` statement.
+    in_merge_returning: bool,
 }
 
 /// What a subquery reads besides its own tables.
@@ -286,6 +288,7 @@ impl<'a> Describer<'a> {
             check_catalog: false,
             scopes: None,
             shown: None,
+            in_merge_returning: false,
         }
     }
 
@@ -323,6 +326,7 @@ impl<'a> Describer<'a> {
             check_catalog: self.check_catalog,
             scopes: self.scopes.clone(),
             shown: self.shown.clone(),
+            in_merge_returning: self.in_merge_returning,
         }
     }
 
@@ -993,6 +997,18 @@ impl<'a> Describer<'a> {
                     &s.returning,
                 ))
             }
+            Statement::Merge(s) => {
+                self.add_ctes(&s.with, s.recursive, None);
+                let from = std::slice::from_ref(&s.source);
+                known(self.returning(
+                    &s.schema,
+                    &s.table,
+                    s.alias.as_ref(),
+                    from,
+                    &[],
+                    &s.returning,
+                ))
+            }
             Statement::Show { name } => text(name),
             Statement::Explain { .. } => text("QUERY PLAN"),
             Statement::Call(call) => {
@@ -1037,6 +1053,7 @@ impl Describer<'_> {
             Statement::Insert(s) => self.visit_insert(s),
             Statement::Update(s) => self.visit_update(s),
             Statement::Delete(s) => self.visit_delete(s),
+            Statement::Merge(s) => self.visit_merge(s),
             Statement::Call(call) => drop(self.call_types(call)),
             _ => {}
         }
@@ -1072,6 +1089,36 @@ impl Describer<'_> {
             }
         }
         infer_params(expr, env);
+        if let Expr::Function {
+            name,
+            args,
+            distinct,
+            over,
+            filter,
+            order_by,
+            ..
+        } = expr
+            && name.eq_ignore_ascii_case("merge_action")
+        {
+            if !self.in_merge_returning {
+                self.problems.borrow_mut().first.get_or_insert_with(|| {
+                    SqlError::Pg {
+                        code: "42601",
+                        message: "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command".into(),
+                    }
+                });
+            } else if !args.is_empty()
+                || *distinct
+                || over.is_some()
+                || filter.is_some()
+                || !order_by.is_empty()
+            {
+                self.problems
+                    .borrow_mut()
+                    .first
+                    .get_or_insert_with(|| SqlError::syntax("MERGE_ACTION() takes no arguments"));
+            }
+        }
         if let Expr::Function { name, args, .. } = expr
             && self.check_types
             && !is_builtin(name)
@@ -1643,6 +1690,86 @@ impl Describer<'_> {
             inner.visit_condition(e, "WHERE", &env);
         }
         inner.visit_items(&s.returning, &env);
+        self.close_scope();
+    }
+
+    fn visit_merge(&self, s: &MergeStmt) {
+        self.open_scope();
+        let mut inner = self.nested();
+        for clause in &s.clauses {
+            match &clause.action {
+                MergeAction::Insert { .. } => {
+                    inner.note_triggers(&s.schema, &s.table, TriggerEvent::Insert, &[]);
+                }
+                MergeAction::Update { assignments } => {
+                    inner.note_triggers(&s.schema, &s.table, TriggerEvent::Update, assignments);
+                }
+                MergeAction::Delete => {
+                    inner.note_triggers(&s.schema, &s.table, TriggerEvent::Delete, &[]);
+                }
+                MergeAction::DoNothing => {}
+            }
+        }
+        inner.visit_ctes(&s.with, s.recursive, None);
+        let target = inner.target(&s.schema, &s.table, s.alias.as_ref(), &[], &[]);
+        if inner.scopes.is_some() {
+            inner.note_target(s.alias.as_ref().unwrap_or(&s.table), &target);
+        }
+        let from = std::slice::from_ref(&s.source);
+        inner.visit_from(from, &[], None);
+        let source = inner.from(from, &[], None);
+        let mut both = target.clone();
+        both.0.extend(source.0.iter().cloned());
+        both.1.extend(source.1.iter().cloned());
+        let subquery = |q: &Query, env: &TypeEnv<'_>| inner.query_types_in(q, env);
+        let target_env = inner.env(&target, None, &subquery);
+        let source_env = inner.env(&source, None, &subquery);
+        let both_env = inner.env(&both, None, &subquery);
+        inner.visit_condition(&s.on, "ON", &both_env);
+        let type_of = |name: &str| {
+            let i = target
+                .0
+                .iter()
+                .position(|(_, n)| n.eq_ignore_ascii_case(name));
+            i.map(|i| target.1[i].clone())
+        };
+        for clause in &s.clauses {
+            let env = match clause.match_kind {
+                MergeMatchKind::Matched => &both_env,
+                MergeMatchKind::NotMatchedByTarget => &source_env,
+                MergeMatchKind::NotMatchedBySource => &target_env,
+            };
+            if let Some(cond) = &clause.condition {
+                inner.visit_condition(cond, "WHEN", env);
+            }
+            match &clause.action {
+                MergeAction::Update { assignments } => {
+                    for (name, e) in assignments {
+                        inner.visit_as(e, type_of(name), env);
+                    }
+                }
+                MergeAction::Insert {
+                    columns,
+                    values: Some(vals),
+                    ..
+                } => {
+                    let wanted: Vec<DataType> = match columns {
+                        Some(names) => names
+                            .iter()
+                            .map(|n| type_of(n).unwrap_or(DataType::Text))
+                            .collect(),
+                        None => target.1.clone(),
+                    };
+                    inner.visit_row(vals, &wanted, &source_env);
+                }
+                MergeAction::Insert { values: None, .. }
+                | MergeAction::Delete
+                | MergeAction::DoNothing => {}
+            }
+        }
+        let mut ret_describer = inner.nested();
+        ret_describer.in_merge_returning = true;
+        ret_describer.visit_items(&s.returning, &both_env);
         self.close_scope();
     }
 }

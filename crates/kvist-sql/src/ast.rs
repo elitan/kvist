@@ -176,6 +176,7 @@ pub enum Statement {
     Insert(InsertStmt),
     Update(UpdateStmt),
     Delete(DeleteStmt),
+    Merge(Box<MergeStmt>),
     Begin {
         isolation: Option<IsolationLevel>,
         read_only: Option<bool>,
@@ -1032,6 +1033,50 @@ pub struct DeleteStmt {
     pub using_joins: Vec<Join>,
     pub where_clause: Option<Expr>,
     pub returning: Vec<SelectItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeStmt {
+    #[serde(default)]
+    pub with: Vec<Cte>,
+    #[serde(default)]
+    pub recursive: bool,
+    #[serde(default)]
+    pub schema: Option<String>,
+    pub table: String,
+    pub alias: Option<String>,
+    pub source: TableFactor,
+    pub on: Expr,
+    pub clauses: Vec<MergeWhenClause>,
+    pub returning: Vec<SelectItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeMatchKind {
+    Matched,
+    NotMatchedByTarget,
+    NotMatchedBySource,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeWhenClause {
+    pub match_kind: MergeMatchKind,
+    pub condition: Option<Expr>,
+    pub action: MergeAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum MergeAction {
+    Update {
+        assignments: Vec<(String, Expr)>,
+    },
+    Delete,
+    Insert {
+        columns: Option<Vec<String>>,
+        overriding: Option<Overriding>,
+        values: Option<Vec<Expr>>,
+    },
+    DoNothing,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

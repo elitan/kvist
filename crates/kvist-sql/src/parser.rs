@@ -1188,6 +1188,11 @@ impl Parser {
         if self.eat_kw("DELETE") {
             return Ok(Statement::Delete(self.parse_delete(Vec::new(), false)?));
         }
+        if self.eat_kw("MERGE") {
+            return Ok(Statement::Merge(Box::new(
+                self.parse_merge(Vec::new(), false)?,
+            )));
+        }
         if self.eat_kw("TRUNCATE") {
             let _ = self.eat_kw("TABLE");
             let mut tables = Vec::new();
@@ -1530,6 +1535,11 @@ impl Parser {
         }
         if self.eat_kw("DELETE") {
             return Ok(Statement::Delete(self.parse_delete(with, recursive)?));
+        }
+        if self.eat_kw("MERGE") {
+            return Ok(Statement::Merge(Box::new(
+                self.parse_merge(with, recursive)?,
+            )));
         }
         self.parse_top_level_query(with, recursive)
     }
@@ -4366,6 +4376,148 @@ impl Parser {
             using,
             using_joins,
             where_clause,
+            returning,
+        })
+    }
+
+    fn parse_merge(&mut self, with: Vec<Cte>, recursive: bool) -> SqlResult<MergeStmt> {
+        self.expect_kw("INTO")?;
+        let _ = self.eat_kw("ONLY");
+        let (schema, table) = self.parse_object_name()?;
+        let _ = self.eat(&Token::Star);
+        let alias = self.parse_optional_alias(&["USING"])?;
+        self.expect_kw("USING")?;
+        let _ = self.eat_kw("ONLY");
+        let source = self.parse_table_factor()?;
+        self.expect_kw("ON")?;
+        let on = self.parse_expr()?;
+        let mut clauses = Vec::new();
+        while self.eat_kw("WHEN") {
+            let match_kind = if self.eat_kw("MATCHED") {
+                MergeMatchKind::Matched
+            } else {
+                self.expect_kw("NOT")?;
+                self.expect_kw("MATCHED")?;
+                if self.eat_kw("BY") {
+                    if self.eat_kw("SOURCE") {
+                        MergeMatchKind::NotMatchedBySource
+                    } else if self.eat_kw("TARGET") {
+                        MergeMatchKind::NotMatchedByTarget
+                    } else {
+                        return Err(SqlError::syntax(
+                            "expected SOURCE or TARGET after WHEN NOT MATCHED BY",
+                        ));
+                    }
+                } else {
+                    MergeMatchKind::NotMatchedByTarget
+                }
+            };
+            let condition = if self.eat_kw("AND") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            self.expect_kw("THEN")?;
+            let action = if self.eat_kw("DO") {
+                self.expect_kw("NOTHING")?;
+                MergeAction::DoNothing
+            } else if self.eat_kw("UPDATE") {
+                if match_kind == MergeMatchKind::NotMatchedByTarget {
+                    return Err(SqlError::syntax(
+                        "UPDATE is not supported in WHEN NOT MATCHED BY TARGET",
+                    ));
+                }
+                self.expect_kw("SET")?;
+                MergeAction::Update {
+                    assignments: self.parse_assignments()?,
+                }
+            } else if self.eat_kw("DELETE") {
+                if match_kind == MergeMatchKind::NotMatchedByTarget {
+                    return Err(SqlError::syntax(
+                        "DELETE is not supported in WHEN NOT MATCHED BY TARGET",
+                    ));
+                }
+                MergeAction::Delete
+            } else if self.eat_kw("INSERT") {
+                if match_kind != MergeMatchKind::NotMatchedByTarget {
+                    return Err(SqlError::syntax(
+                        "INSERT is only supported in WHEN NOT MATCHED [BY TARGET]",
+                    ));
+                }
+                let columns = if matches!(self.peek(), Token::LParen) {
+                    Some(self.parse_ident_list()?)
+                } else {
+                    None
+                };
+                let overriding = if self.eat_kw("OVERRIDING") {
+                    let overriding = match self.eat_kw("USER") {
+                        true => Overriding::User,
+                        false => {
+                            self.expect_kw("SYSTEM")?;
+                            Overriding::System
+                        }
+                    };
+                    self.expect_kw("VALUE")?;
+                    Some(overriding)
+                } else {
+                    None
+                };
+                let values = if self.eat_kw("DEFAULT") {
+                    self.expect_kw("VALUES")?;
+                    None
+                } else {
+                    self.expect_kw("VALUES")?;
+                    self.expect(&Token::LParen)?;
+                    let mut row = Vec::new();
+                    if !matches!(self.peek(), Token::RParen) {
+                        loop {
+                            row.push(if self.eat_kw("DEFAULT") {
+                                Expr::Default
+                            } else {
+                                self.parse_expr()?
+                            });
+                            if !self.eat(&Token::Comma) {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(&Token::RParen)?;
+                    Some(row)
+                };
+                MergeAction::Insert {
+                    columns,
+                    overriding,
+                    values,
+                }
+            } else {
+                return Err(SqlError::syntax(format!(
+                    "expected UPDATE, DELETE, INSERT, or DO NOTHING after THEN, found {:?}",
+                    self.peek()
+                )));
+            };
+            clauses.push(MergeWhenClause {
+                match_kind,
+                condition,
+                action,
+            });
+        }
+        if clauses.is_empty() {
+            return Err(SqlError::syntax("MERGE requires at least one WHEN clause"));
+        }
+        let returning = if self.eat_kw("RETURNING") {
+            self.parse_select_items(false)?
+        } else {
+            Vec::new()
+        };
+        Ok(MergeStmt {
+            with,
+            recursive,
+            schema,
+            table,
+            alias,
+            source,
+            on,
+            clauses,
             returning,
         })
     }

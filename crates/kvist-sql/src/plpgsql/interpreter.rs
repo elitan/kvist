@@ -1388,7 +1388,10 @@ impl<'a, 'h> Frame<'a, 'h> {
         self.row_count = result.count(max_rows);
         let changes_rows = matches!(
             **stmt,
-            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
+            Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::Merge(_)
         );
         if into.is_some() || changes_rows {
             self.set_found(self.row_count > 0);
@@ -2028,6 +2031,7 @@ pub(super) fn returns_rows(stmt: &Statement) -> bool {
         Statement::Insert(s) => !s.returning.is_empty(),
         Statement::Update(s) => !s.returning.is_empty(),
         Statement::Delete(s) => !s.returning.is_empty(),
+        Statement::Merge(s) => !s.returning.is_empty(),
         _ => false,
     }
 }
