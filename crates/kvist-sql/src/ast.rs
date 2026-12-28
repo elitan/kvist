@@ -1928,6 +1928,10 @@ pub enum Expr {
         /// Added by `typing::resolve` (such as narrow arithmetic overflow checks), not written in SQL.
         #[serde(skip)]
         implicit: bool,
+        /// Set by `typing::resolve` / `qualify_type` when `type_name` resolves to a domain so
+        /// planners do not bypass domain `CHECK` / `NOT NULL` validation.
+        #[serde(skip)]
+        is_domain: bool,
     },
     Case {
         operand: Option<Box<Expr>>,

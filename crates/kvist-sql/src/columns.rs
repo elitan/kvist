@@ -316,6 +316,7 @@ impl<'a> UsedNames<'a> {
                 numeric_scale: _,
                 type_name: _,
                 implicit: _,
+                is_domain: _,
             } => self.expr(expr),
             Expr::Between {
                 expr,

@@ -13706,6 +13706,7 @@ fn bind_outer_refs<'a>(
             numeric_scale,
             type_name,
             implicit,
+            is_domain,
         } => Expr::Cast {
             expr: bind(inner),
             data_type: data_type.clone(),
@@ -13713,6 +13714,7 @@ fn bind_outer_refs<'a>(
             numeric_scale: *numeric_scale,
             type_name: type_name.clone(),
             implicit: *implicit,
+            is_domain: *is_domain,
         },
         Expr::Between {
             expr: e,

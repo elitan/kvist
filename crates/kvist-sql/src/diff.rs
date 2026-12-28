@@ -349,7 +349,7 @@ impl CatalogKind {
 }
 
 impl CatalogPrefix {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Object(CatalogKind::Table),
         Self::Object(CatalogKind::View),
         Self::Object(CatalogKind::Function),

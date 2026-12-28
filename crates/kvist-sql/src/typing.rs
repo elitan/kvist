@@ -1658,6 +1658,7 @@ fn wrap(expr: &mut Expr, data_type: &T) {
         numeric_scale: None,
         type_name: None,
         implicit: true,
+        is_domain: false,
     };
 }
 
@@ -2284,15 +2285,20 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
         Expr::Cast {
             data_type: to,
             type_name,
+            is_domain,
             ..
         } => {
-            if type_name.is_some() {
-                *to = env.cast_type(to, type_name.as_ref());
+            if let Some(name) = type_name.as_ref() {
+                *to = env.cast_type(to, Some(name));
+                if env.functions.domain_base_type(name).is_some() {
+                    *is_domain = true;
+                }
             }
             // Only a string can become an enum; a composite can cast to neither an enum nor an
             // unknown type.
             if let (Some(from @ T::Composite(_)), Some(name)) = (&kids[0], &type_name)
                 && to.composite().is_none()
+                && !*is_domain
                 && matches!(to, T::Text | T::Array(_))
             {
                 if env.functions.is_enum(name) {

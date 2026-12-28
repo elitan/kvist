@@ -1009,6 +1009,7 @@ fn select_no_rows(columns: &[(&str, DataType)]) -> Query {
                 numeric_scale: None,
                 type_name: None,
                 implicit: false,
+                is_domain: false,
             },
             alias: Some((*name).into()),
         })
@@ -3544,6 +3545,7 @@ impl Parser {
             numeric_scale,
             type_name,
             implicit: false,
+            is_domain: false,
         })
     }
 

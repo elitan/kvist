@@ -2233,6 +2233,7 @@ fn coerce(
                         numeric_scale: ty.scale,
                         type_name: Some(name.clone()),
                         implicit: false,
+                        is_domain: false,
                     };
                     let params = Params {
                         values: vec![value],

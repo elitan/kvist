@@ -385,6 +385,7 @@ fn cast(expr: Expr, data_type: DataType) -> Expr {
         numeric_scale: None,
         type_name: None,
         implicit: false,
+        is_domain: false,
     }
 }
 

@@ -645,6 +645,7 @@ impl Walk<'_> {
                 numeric_precision: None,
                 numeric_scale: None,
                 implicit: false,
+                is_domain: false,
             };
         }
         *expr = call(RANK, inner, t);
@@ -2176,6 +2177,7 @@ impl Session {
         let Expr::Cast {
             type_name: Some(name),
             data_type,
+            is_domain,
             ..
         } = expr
         else {
@@ -2199,6 +2201,7 @@ impl Session {
             } else {
                 dom.base_type
             };
+            *is_domain = true;
         }
         Ok(ty)
     }
