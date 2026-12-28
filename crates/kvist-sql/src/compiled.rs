@@ -14,6 +14,7 @@ use crate::eval::{
     RowEnv, any_all_items, eval_binary, eval_expr, is_array_text, is_pg_zero_based_vector_expr,
 };
 use crate::key_lookup::is_const_list;
+use crate::like::{LikePattern, like_escape, sql_like};
 use crate::types::{DataType, Value, check_int_range};
 use crate::vectorized::HashableValue;
 
@@ -62,6 +63,19 @@ pub enum CompiledExpr {
         operand: Option<Box<CompiledExpr>>,
         when_then: Vec<(CompiledExpr, CompiledExpr)>,
         else_result: Option<Box<CompiledExpr>>,
+    },
+    /// `LIKE` / `ILIKE` / `NOT LIKE` / `NOT ILIKE` with a constant pattern (`None` if SQL NULL).
+    Like {
+        expr: Box<CompiledExpr>,
+        pattern: Option<Arc<LikePattern>>,
+        negated: bool,
+    },
+    /// `LIKE` / `ILIKE` / `NOT LIKE` / `NOT ILIKE` with a per-row pattern expression.
+    LikeDynamic {
+        expr: Box<CompiledExpr>,
+        pattern: Box<CompiledExpr>,
+        ignore_case: bool,
+        negated: bool,
     },
 }
 
@@ -181,6 +195,80 @@ fn compile_list(expr: &Expr, params: &[Value]) -> Option<Value> {
     (is_const_list(expr).then(|| eval_expr(expr, &RowEnv::empty(params, "")).ok())).flatten()
 }
 
+/// Extract a constant value from a compiled expression (literals, parameters, and valid casts of
+/// them).
+fn const_like_value(expr: &CompiledExpr) -> Option<Value> {
+    match expr {
+        CompiledExpr::Lit(v) => Some(v.clone()),
+        CompiledExpr::Cast(inner, ty) => const_like_value(inner)?.into_type(ty).ok(),
+        _ => None,
+    }
+}
+
+fn compile_like(
+    left: &Expr,
+    op: BinaryOp,
+    right: &Expr,
+    col_bindings: &[(Option<String>, String)],
+    params: &[Value],
+) -> Option<CompiledExpr> {
+    let ignore_case = matches!(op, BinaryOp::ILike | BinaryOp::NotILike);
+    let negated = matches!(op, BinaryOp::NotLike | BinaryOp::NotILike);
+    let expr = Box::new(compile_expr(left, col_bindings, params)?);
+    if let Expr::Function {
+        name,
+        args,
+        distinct: false,
+        over: None,
+        filter: None,
+        order_by,
+        ..
+    } = right
+        && name == "__kvist_like_escape"
+        && args.len() == 2
+        && order_by.is_empty()
+    {
+        let pat_val = const_like_value(&compile_expr(&args[0], col_bindings, params)?)?;
+        let esc_val = const_like_value(&compile_expr(&args[1], col_bindings, params)?)?;
+        if pat_val.is_null() || esc_val.is_null() {
+            return Some(CompiledExpr::Like {
+                expr,
+                pattern: None,
+                negated,
+            });
+        }
+        let escaped = like_escape(&pat_val.as_pg_text(), &esc_val.as_pg_text()).ok()?;
+        let compiled = LikePattern::compile(&escaped, ignore_case)?;
+        return Some(CompiledExpr::Like {
+            expr,
+            pattern: Some(Arc::new(compiled)),
+            negated,
+        });
+    }
+    let rhs = compile_expr(right, col_bindings, params)?;
+    if let Some(val) = const_like_value(&rhs) {
+        if val.is_null() {
+            return Some(CompiledExpr::Like {
+                expr,
+                pattern: None,
+                negated,
+            });
+        }
+        let compiled = LikePattern::compile(&val.as_pg_text(), ignore_case)?;
+        return Some(CompiledExpr::Like {
+            expr,
+            pattern: Some(Arc::new(compiled)),
+            negated,
+        });
+    }
+    Some(CompiledExpr::LikeDynamic {
+        expr,
+        pattern: Box::new(rhs),
+        ignore_case,
+        negated,
+    })
+}
+
 /// Compile an AST `Expr` against `col_bindings` into a zero-string-lookup `CompiledExpr`.
 /// Returns `None` for expressions containing subqueries, functions, or unbound outer refs
 /// (which fall back cleanly to the general interpreter).
@@ -208,6 +296,12 @@ pub fn compile_expr(
             Some(CompiledExpr::Col(idx))
         }
         Expr::Binary { left, op, right } => {
+            if matches!(
+                op,
+                BinaryOp::Like | BinaryOp::ILike | BinaryOp::NotLike | BinaryOp::NotILike
+            ) {
+                return compile_like(left, *op, right, col_bindings, params);
+            }
             let l = Box::new(compile_expr(left, col_bindings, params)?);
             let r = Box::new(compile_expr(right, col_bindings, params)?);
             match op {
@@ -227,11 +321,37 @@ pub fn compile_expr(
             }
         }
         Expr::Unary { op, expr } => {
-            let inner = Box::new(compile_expr(expr, col_bindings, params)?);
-            match op {
-                UnaryOp::Not => Some(CompiledExpr::Not(inner)),
-                UnaryOp::Neg => Some(CompiledExpr::Neg(inner)),
-                UnaryOp::Plus => Some(*inner),
+            let inner = compile_expr(expr, col_bindings, params)?;
+            match (op, inner) {
+                (
+                    UnaryOp::Not,
+                    CompiledExpr::Like {
+                        expr,
+                        pattern,
+                        negated,
+                    },
+                ) => Some(CompiledExpr::Like {
+                    expr,
+                    pattern,
+                    negated: !negated,
+                }),
+                (
+                    UnaryOp::Not,
+                    CompiledExpr::LikeDynamic {
+                        expr,
+                        pattern,
+                        ignore_case,
+                        negated,
+                    },
+                ) => Some(CompiledExpr::LikeDynamic {
+                    expr,
+                    pattern,
+                    ignore_case,
+                    negated: !negated,
+                }),
+                (UnaryOp::Not, inner) => Some(CompiledExpr::Not(Box::new(inner))),
+                (UnaryOp::Neg, inner) => Some(CompiledExpr::Neg(Box::new(inner))),
+                (UnaryOp::Plus, inner) => Some(inner),
             }
         }
         Expr::Cast {
@@ -358,7 +478,12 @@ impl CompiledExpr {
             | CompiledExpr::Neg(a)
             | CompiledExpr::Cast(a, _)
             | CompiledExpr::IsNull { expr: a, .. }
-            | CompiledExpr::InSet { expr: a, .. } => a.mark_cols(mask),
+            | CompiledExpr::InSet { expr: a, .. }
+            | CompiledExpr::Like { expr: a, .. } => a.mark_cols(mask),
+            CompiledExpr::LikeDynamic { expr, pattern, .. } => {
+                expr.mark_cols(mask);
+                pattern.mark_cols(mask);
+            }
             CompiledExpr::Between {
                 expr, low, high, ..
             } => {
@@ -433,6 +558,20 @@ impl CompiledExpr {
                 };
                 hit.map(|h| h != *negated)
             }
+            Self::Like {
+                expr,
+                pattern: Some(pat),
+                negated,
+            } => expr.eval_str(row).map(|s| pat.is_match(s) != *negated),
+            Self::LikeDynamic {
+                expr,
+                pattern,
+                ignore_case,
+                negated,
+            } => match (expr.eval_str(row), pattern.eval_str(row)) {
+                (Some(t), Some(p)) => return Ok(sql_like(t, p, *ignore_case)? != *negated),
+                _ => None,
+            },
             _ => None,
         };
         match fast {
@@ -488,6 +627,7 @@ impl CompiledExpr {
                 _ => None,
             },
             CompiledExpr::Lit(Value::Text(s)) => Some(s.as_str()),
+            CompiledExpr::Cast(inner, DataType::Text) => inner.eval_str(row),
             _ => None,
         }
     }
@@ -634,6 +774,34 @@ impl CompiledExpr {
                     Some(e) => e.eval_val(row),
                     None => Ok(Value::Null),
                 }
+            }
+            CompiledExpr::Like {
+                expr,
+                pattern,
+                negated,
+            } => {
+                let v = expr.eval_val(row)?;
+                if v.is_null() {
+                    return Ok(Value::Null);
+                }
+                let Some(pat) = pattern else {
+                    return Ok(Value::Null);
+                };
+                Ok(Value::Bool(pat.is_match(&v.as_pg_text()) != *negated))
+            }
+            CompiledExpr::LikeDynamic {
+                expr,
+                pattern,
+                ignore_case,
+                negated,
+            } => {
+                let lv = expr.eval_val(row)?;
+                let rv = pattern.eval_val(row)?;
+                if lv.is_null() || rv.is_null() {
+                    return Ok(Value::Null);
+                }
+                let hit = sql_like(&lv.as_pg_text(), &rv.as_pg_text(), *ignore_case)?;
+                Ok(Value::Bool(hit != *negated))
             }
         }
     }

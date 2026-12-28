@@ -34,6 +34,7 @@ mod jsonpath;
 mod key_filter;
 mod key_lookup;
 pub mod lexer;
+mod like;
 pub mod multimodal;
 pub mod net;
 pub mod numeric;

@@ -6563,6 +6563,15 @@ impl Session {
         let size = rough_size(&view, from, to, FEW_PENDING_WRITES)?;
         let planning = planning((size / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS));
         let lookup = plan_table_scan(&planning, table, alias, Some(filter), &[], None)?;
+        // Leave GIN / trigram index scans to the general path so aggregates keep using them.
+        if matches!(
+            lookup,
+            ScanPlan::GinTrigramScan { .. }
+                | ScanPlan::GinJsonbScan { .. }
+                | ScanPlan::GinTextScan { .. }
+        ) {
+            return Ok(None);
+        }
         let is_cheap = || {
             estimate_cost(&planning, table, &lookup, false)
                 .is_ok_and(|cost| cost <= (size / STREAMED_ROWS_PER_INDEX_ROW).max(FEW_LOOKUPS))
