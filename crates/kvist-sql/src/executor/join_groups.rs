@@ -7,7 +7,7 @@
 //!
 //! The usual way takes over whenever something is uncertain or fails, or takes too much memory.
 
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use foldhash::fast::RandomState as GroupHasher;
 
@@ -1432,8 +1432,8 @@ impl Session {
                 GroupBy::Row { step, kept, .. } => match groups.rows[group] {
                     NONE => vec![Value::Null; width],
                     row => {
-                        let row = steps.steps[*step].rows.row(row);
-                        kept.iter().map(|c| row[*c].clone()).collect()
+                        let rows = &steps.steps[*step].rows;
+                        kept.iter().map(|c| rows.get_value(row, *c)).collect()
                     }
                 },
                 _ => values.by_ref().take(width).collect(),
@@ -1622,7 +1622,18 @@ impl Session {
         for t in &plan.tables {
             self.with_view(|view| self.count_read(view, t.table.id, None))?;
         }
-        let hashed = self.hash_tables(plan, (&mut needed, &wanted), params, &held)?;
+        let mut keep = needed.clone();
+        (keep.iter_mut().zip(&grouped)).for_each(|(k, used)| *k |= used);
+        kept.iter().for_each(|c| keep[*c] = true);
+        if let Some((_, twins)) = &of_row {
+            for &(_, r) in twins {
+                keep[r] = true;
+            }
+        }
+        if self.read_all_columns.get() {
+            keep.fill(true);
+        }
+        let hashed = self.hash_tables(plan, (&mut needed, &wanted, &keep), params, &held)?;
         let Some(steps) = hashed else {
             return Ok(None);
         };
@@ -1658,10 +1669,12 @@ impl Session {
                 }
             }
         };
+        let fixed_parts =
+            join_aggregates_need_fixed_parts(self, &calls, &aggregates, (&names, &types), ctes);
         let what = (&by, &aggregates[..]);
         let groups = match steps.have_no_match() {
             true => Some(Groups::new(&by, &aggregates)),
-            false => self.fold_groups(driving, &steps, what, &scratch, &env, &held)?,
+            false => self.fold_groups(driving, &steps, what, &scratch, &env, &held, fixed_parts)?,
         };
         let Some(mut groups) = groups else {
             return Ok(None);
@@ -1900,15 +1913,18 @@ impl Session {
         if !held.add((count + 1) * size_of::<u32>()) {
             return Ok(None);
         }
-        let mut groups: HashMap<HashableValue, u32> = HashMap::new();
+        let mut groups: GroupMap<HashableValue, u32> = new_group_map();
         let mut numbers = Vec::with_capacity(count + 1);
         let mut row = scratch.to_vec();
         let (mut bytes, mut all_bytes) = (0, 0);
         for i in 0..count + usize::from(step.keeps_all) {
             self.interrupt.tick()?;
             for (place, &c) in step.columns.iter().enumerate() {
+                if !step.rows.has_col(place) {
+                    continue;
+                }
                 match i < count {
-                    true => row[c].clone_from(&step.rows.row(i as u32)[place]),
+                    true => step.rows.copy_value(i as u32, place, &mut row[c]),
                     false => row[c] = Value::Null,
                 }
             }
@@ -1935,6 +1951,7 @@ impl Session {
 
     /// Read the largest table and put its rows with their matches in groups. `None` if that takes too much
     /// memory.
+    #[allow(clippy::too_many_arguments)]
     fn fold_groups(
         &self,
         driving: Driving,
@@ -1943,6 +1960,7 @@ impl Session {
         scratch: &[Value],
         env: &RowEnv<'_>,
         held: &Held,
+        fixed_parts: bool,
     ) -> SqlResult<Option<Groups>> {
         let own = driving.own.clone();
         let own_env = RowEnv {
@@ -1963,38 +1981,49 @@ impl Session {
         let decoder = RowDecoder::new(&driving.table);
         let interrupt = &*self.interrupt;
         let too_large = || SqlError::internal("these groups take too much memory");
-        // About how many rows a part has.
-        let rows = match &driving.condition {
+        // About how many rows the scan reads in total and per part.
+        let total_rows = match &driving.condition {
             None => driving.rows,
             Some(_) => {
                 let (start, end) = (driving.range.0.as_deref(), driving.range.1.as_deref());
                 self.with_view(|v| rough_size(v, start, end, FEW_PENDING_WRITES))?
             }
         };
-        let rows = usize::try_from(rows).unwrap_or(usize::MAX) / PARTS;
+        let total_rows = usize::try_from(total_rows).unwrap_or(usize::MAX);
+        let rows_per_part = total_rows / PARTS;
         let most = JOIN_MEMORY.per_query.load(Relaxed) as f64;
         let tables = held.now();
-        let new_part = || Part {
-            row: scratch.to_vec(),
-            matches: Matches::default(),
-            groups: Groups::new(by, aggregates),
-            counted: 0,
-            read: 0,
-            look_at: match rows >= LEAST_ROWS_TO_LOOK {
-                true => rows / FIRST_LOOK,
-                false => usize::MAX,
-            },
-            before: 0,
+        let live_parts = AtomicUsize::new(0);
+        let new_part = || {
+            live_parts.fetch_add(1, Relaxed);
+            Part {
+                row: scratch.to_vec(),
+                matches: Matches::default(),
+                groups: Groups::new(by, aggregates),
+                counted: 0,
+                read: 0,
+                look_at: match rows_per_part >= LEAST_ROWS_TO_LOOK {
+                    true => rows_per_part / FIRST_LOOK,
+                    false => usize::MAX,
+                },
+                before: 0,
+            }
         };
         let read = |part: &mut Part, raw: &[u8]| {
             if part.read == part.look_at {
                 let now = part.groups.len;
-                if part.before > 0 && part.read < rows {
-                    let groups = expected_groups(part.read, part.before, now, rows);
+                let live = if fixed_parts {
+                    PARTS
+                } else {
+                    live_parts.load(Relaxed).max(1)
+                };
+                let est_rows = total_rows / live;
+                if part.before > 0 && part.read < est_rows {
+                    let groups = expected_groups(part.read, part.before, now, est_rows);
                     let fixed = part.groups.fixed_size() as f64;
                     let each = (part.groups.size() as f64 - fixed) / now as f64;
                     // The number of rows is an estimate, so this has to be clear.
-                    if tables as f64 + (fixed + groups * each) * PARTS as f64 > most * 1.25 {
+                    if tables as f64 + (fixed + groups * each) * live as f64 > most * 1.25 {
                         return Err(too_large());
                     }
                 }
@@ -2046,6 +2075,44 @@ impl Session {
                 SqlError::internal("this thread has failed")
             })
         };
+        if !fixed_parts {
+            let merged = self.fold_keyed_range_merged(
+                driving.range,
+                Some(&columns),
+                ROW_COST,
+                new_part,
+                |part, _, raw| read(part, raw),
+                |dst, src| {
+                    if failure.get().is_some() {
+                        return Err(SqlError::internal("another thread has failed"));
+                    }
+                    let res = (|| {
+                        dst.groups.merge(src.groups, aggregates, interrupt, true)?;
+                        live_parts.fetch_sub(1, Relaxed);
+                        // Only what is left of both parts counts.
+                        dst.counted += src.counted;
+                        let size = dst.groups.size();
+                        if size > dst.counted && !held.add(size - dst.counted) {
+                            return Err(too_large());
+                        }
+                        held.free(dst.counted.saturating_sub(size));
+                        dst.counted = size;
+                        Ok(())
+                    })();
+                    res.map_err(|e| {
+                        let _ = failure.set(e);
+                        SqlError::internal("this thread has failed")
+                    })
+                },
+            );
+            if let Some(e) = failure.into_inner() {
+                return Err(e);
+            }
+            return Ok(Some(match merged? {
+                Some(part) => part.groups,
+                None => Groups::new(by, aggregates),
+            }));
+        }
         let parts = self.fold_keyed_range(
             driving.range,
             None,
@@ -2103,6 +2170,34 @@ struct Driving {
     wanted: Vec<bool>,
     condition: Option<Expr>,
     conditions: Vec<Check>,
+}
+
+/// True if any aggregate in a grouped join can vary with part boundaries (float/interval/untyped
+/// `sum`/`avg`), so it keeps the fixed 8-part merge order regardless of load.
+fn join_aggregates_need_fixed_parts(
+    session: &Session,
+    calls: &[Expr],
+    aggregates: &[Aggregate],
+    (names, types): (&[(Option<String>, String)], &[DataType]),
+    ctes: &CteMap,
+) -> bool {
+    for (call, agg) in calls.iter().zip(aggregates) {
+        if matches!(agg.what, What::Rows | What::Ints { .. }) {
+            continue;
+        }
+        if is_call(call, "sum") || is_call(call, "avg") {
+            let ty = agg.arg.as_ref().and_then(|(_, e)| {
+                session.with_types(names, types, ctes, |env| static_type(e, env))
+            });
+            if !matches!(
+                ty,
+                Some(DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric)
+            ) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The table to read: the largest one, or with a `LEFT JOIN` the first one if that is the largest.

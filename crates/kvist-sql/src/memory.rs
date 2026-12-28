@@ -521,6 +521,83 @@ impl GlobalMemoryBudget {
         }
     }
 
+    /// Speculative reservation that never sheds other queries and never records OOM/shed metrics.
+    /// Used by optional fast paths (like `hashed_rows::Held`) that fall back cleanly when full.
+    fn try_reserve_no_shed(&self, tier: BranchTier, delta: u64) -> bool {
+        if delta == 0 {
+            return true;
+        }
+        match tier {
+            BranchTier::Standard => {
+                if self.standard_tier.try_reserve(delta).is_err() {
+                    return false;
+                }
+                let limit = self.limit_bytes.load(Ordering::Relaxed);
+                if limit == 0 {
+                    let next = self.used_bytes.fetch_add(delta, Ordering::AcqRel) + delta;
+                    self.standard_used_bytes.fetch_add(delta, Ordering::AcqRel);
+                    self.update_peak(next);
+                    return true;
+                }
+                let watermark = self.standard_watermark_bytes();
+                let mut cur = self.used_bytes.load(Ordering::Acquire);
+                loop {
+                    let reclaiming = self.shed_reclaiming_bytes.load(Ordering::Acquire);
+                    let effective = cur.saturating_sub(reclaiming);
+                    if effective.saturating_add(delta) > watermark {
+                        self.standard_tier.release(delta);
+                        return false;
+                    }
+                    let next = cur.saturating_add(delta);
+                    match self.used_bytes.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            self.standard_used_bytes.fetch_add(delta, Ordering::AcqRel);
+                            self.update_peak(next);
+                            return true;
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+            BranchTier::Protected => {
+                let limit = self.limit_bytes.load(Ordering::Relaxed);
+                if limit == 0 {
+                    let next = self.used_bytes.fetch_add(delta, Ordering::AcqRel) + delta;
+                    self.protected_used_bytes.fetch_add(delta, Ordering::AcqRel);
+                    self.update_peak(next);
+                    return true;
+                }
+                let mut cur = self.used_bytes.load(Ordering::Acquire);
+                loop {
+                    let reclaiming = self.shed_reclaiming_bytes.load(Ordering::Acquire);
+                    let effective = cur.saturating_sub(reclaiming);
+                    if effective.saturating_add(delta) > limit {
+                        return false;
+                    }
+                    let next = cur.saturating_add(delta);
+                    match self.used_bytes.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            self.protected_used_bytes.fetch_add(delta, Ordering::AcqRel);
+                            self.update_peak(next);
+                            return true;
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+        }
+    }
+
     fn charge_unconditional(&self, tier: BranchTier, delta: u64) {
         if delta == 0 {
             return;
@@ -924,17 +1001,56 @@ impl QueryMemoryBudget {
         res
     }
 
-    /// Direct reservation bypassing thread-local batching (used by shared cross-thread structures
-    /// like `hashed_rows::Held`).
-    pub(crate) fn reserve_direct(self: &Arc<Self>, bytes: u64) -> SqlResult<()> {
+    /// Direct speculative reservation that never records OOM/shed counters and never sheds other
+    /// queries (used by `hashed_rows::Held`, which falls back cleanly when memory is tight).
+    pub(crate) fn try_reserve_direct_no_oom(self: &Arc<Self>, bytes: u64) -> bool {
         if bytes == 0 {
-            return Ok(());
+            return true;
         }
         let delta = bytes.min(i64::MAX as u64) as i64;
-        self.apply_delta(delta, true)
+        let mut register_id = 0u64;
+        let ok = {
+            let mut acct = self.accounting.lock().unwrap_or_else(|e| e.into_inner());
+            let new_net = acct.net_bytes.saturating_add(delta);
+            let new_charged = new_net.max(0) as u64;
+            let old_charged = acct.charged_bytes;
+            if new_charged > old_charged {
+                let inc = new_charged - old_charged;
+                if acct.shed || (self.work_mem_bytes > 0 && new_charged > self.work_mem_bytes) {
+                    return false;
+                }
+                if let Some(ref g) = self.global
+                    && !g.try_reserve_no_shed(self.tier, inc)
+                {
+                    return false;
+                }
+                acct.net_bytes = new_net;
+                acct.charged_bytes = new_charged;
+                self.charged_snapshot.store(new_charged, Ordering::Release);
+                self.update_peak(new_charged);
+                if self.tier == BranchTier::Standard
+                    && !acct.registered
+                    && let Some(ref g) = self.global
+                {
+                    acct.registered = true;
+                    let id = g.next_id();
+                    acct.id = id;
+                    register_id = id;
+                }
+            } else {
+                acct.net_bytes = new_net;
+            }
+            true
+        };
+        if register_id != 0
+            && let Some(ref g) = self.global
+        {
+            g.register_standard(register_id, Arc::downgrade(self));
+        }
+        ok
     }
 
-    /// Direct release bypassing thread-local batching (pairs with [`Self::reserve_direct`]).
+    /// Direct release bypassing thread-local batching (pairs with [`Self::try_reserve_direct_no_oom`]).
     pub(crate) fn release_direct(self: &Arc<Self>, bytes: u64) {
         if bytes == 0 {
             return;

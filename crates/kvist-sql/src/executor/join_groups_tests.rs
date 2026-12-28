@@ -819,3 +819,817 @@ fn growth_of_groups_is_estimated() {
     // Each row has its own.
     assert!(expected_groups(7_800, 3_900, 7_800, 125_000) > 120_000.0);
 }
+
+/// `Held` / `JOIN_MEMORY` counts the exact size of typed `HashedRows` (unique vs duplicate keys,
+/// omitted vs retained key columns, wide duplicate text strings, UUID, and multi-column keys).
+#[test]
+fn hashed_rows_held_matches_real_size_and_frees_on_drop() {
+    use super::super::hashed_rows::HashedIndex;
+
+    let mut s = Session::new(store(), "main");
+    s.execute_sql(
+        "SET statement_timeout = '30s';
+         CREATE TABLE hr_uniq (id INT PRIMARY KEY, k8 BIGINT, v INT);
+         INSERT INTO hr_uniq SELECT i, i::bigint * 10000000000, i * 3 FROM generate_series(1, 2000) i;
+         CREATE TABLE hr_dup (id INT PRIMARY KEY, k INT, t TEXT, u UUID, v INT);
+         INSERT INTO hr_dup SELECT
+             i,
+             i % 200,
+             (i % 200)::text || ' ' || repeat('wide ', 50),
+             md5((i % 200)::text)::uuid,
+             i % 50
+         FROM generate_series(1, 2000) i;
+         CREATE TABLE hr_big (id INT PRIMARY KEY, k INT, k8 BIGINT, t TEXT, u UUID, v INT);
+         INSERT INTO hr_big SELECT
+             i,
+             i % 200,
+             (i % 200)::bigint * 10000000000,
+             (i % 200)::text || ' ' || repeat('wide ', 50),
+             md5((i % 200)::text)::uuid,
+             i % 50
+         FROM generate_series(1, 6000) i;",
+    )
+    .unwrap();
+
+    let build_step = |sql: &str, keep_key: bool| {
+        let stmt = crate::parser::parse_sql(sql).unwrap().pop().unwrap();
+        let Statement::Query(q) = stmt else {
+            panic!("expected query");
+        };
+        let SetExpr::Select(sel) = q.body else {
+            panic!("expected select");
+        };
+        let ctes = CteMap::new();
+        let tables = s.tables_of_join(&sel, &ctes).unwrap().unwrap();
+        let driving = largest_table(&tables).unwrap();
+        let mut plan = s
+            .plan_join(&sel, tables, driving, &[], &ctes)
+            .unwrap()
+            .unwrap();
+        plan.is_grouped = true;
+        let mut needed = plan.needed();
+        let wanted = plan.wanted(&needed);
+        let mut keep = needed.clone();
+        if keep_key {
+            keep = wanted.clone();
+        }
+        let held = Held::default();
+        let steps = s
+            .hash_tables(plan, (&mut needed, &wanted, &keep), &[], &held)
+            .unwrap()
+            .unwrap();
+        let rows = &steps.steps[0].rows;
+        assert_eq!(
+            held.now(),
+            rows.size(),
+            "Held must equal HashedRows::size() for {sql}"
+        );
+        (
+            rows.size(),
+            rows.len(),
+            rows.next.len(),
+            matches!(rows.first, HashedIndex::Int32s(_)),
+            matches!(rows.first, HashedIndex::Ints(_)),
+            matches!(rows.first, HashedIndex::Texts(_)),
+            matches!(rows.first, HashedIndex::Uuids(_)),
+            matches!(rows.first, HashedIndex::Any(_)),
+        )
+    };
+
+    // 1. Unique INT4 key with omitted key column: lazy `next` stays empty, compact `Int32s`
+    // index (9 B/slot) + 4-byte `Int32s` `v` column.
+    let (size_u, len_u, next_u, is_i32, _, _, _, _) = build_step(
+        "SELECT count(*), sum(r.v) FROM hr_big b JOIN hr_uniq r ON r.id = b.k",
+        false,
+    );
+    assert!(is_i32);
+    assert_eq!((len_u, next_u), (2000, 0));
+    assert!(
+        size_u < 2000 * 48,
+        "compact unique Int32 HashedRows too large: {size_u}"
+    );
+
+    // 1b. BIGINT (INT8) key uses 64-bit `Ints` index.
+    let (_, _, _, _, is_i64, _, _, _) = build_step(
+        "SELECT count(*), sum(r.v) FROM hr_big b JOIN hr_uniq r ON r.k8 = b.k8",
+        false,
+    );
+    assert!(is_i64);
+
+    // 2. Duplicate INT4 key: `next` allocated (2000 entries).
+    let (_, len_d, next_d, is_i32_d, _, _, _, _) = build_step(
+        "SELECT count(*), sum(r.v) FROM hr_big b JOIN hr_dup r ON r.k = b.k",
+        false,
+    );
+    assert!(is_i32_d);
+    assert_eq!((len_d, next_d), (2000, 2000));
+
+    // 3. Duplicate wide TEXT keys (200 distinct 255-byte strings across 2000 rows):
+    // when key column is dropped, duplicate strings are freed so only ~200 strings remain.
+    let (size_t_drop, _, _, _, _, is_txt_drop, _, _) = build_step(
+        "SELECT count(*), sum(r.v) FROM hr_big b JOIN hr_dup r ON r.t = b.t",
+        false,
+    );
+    let (size_t_keep, _, _, _, _, is_txt_keep, _, _) = build_step(
+        "SELECT count(*), sum(r.v) FROM hr_big b JOIN hr_dup r ON r.t = b.t",
+        true,
+    );
+    assert!(is_txt_drop && is_txt_keep);
+    assert!(
+        size_t_drop < size_t_keep / 2,
+        "dropped duplicate text keys should use far less memory: drop={size_t_drop} keep={size_t_keep}"
+    );
+    assert!(size_t_drop > 200 * 250);
+
+    // 4. UUID key and multi-column (`Any`) key.
+    let (_, _, _, _, _, _, is_uuid, _) = build_step(
+        "SELECT count(*), sum(r.v) FROM hr_big b JOIN hr_dup r ON r.u = b.u",
+        false,
+    );
+    assert!(is_uuid);
+    let (_, _, _, _, _, _, _, is_any) = build_step(
+        "SELECT count(*), sum(r.v) FROM hr_big b JOIN hr_dup r ON r.k = b.k AND r.v = b.v",
+        false,
+    );
+    assert!(is_any);
+
+    // 5. `MemoryTracker` / `QueryMemoryBudget` (`work_mem`) tracks the typed `HashedRows` table
+    // via `Held`, releases all bytes on drop, and rejects builds that exceed `work_mem`.
+    {
+        let budget = crate::memory::QueryMemoryBudget::new(
+            crate::interrupt::BranchTier::Protected,
+            16 * 1024 * 1024,
+            None,
+            None,
+        );
+        let _guard = crate::memory::enter_query(Arc::clone(&budget));
+        let sql = "SELECT count(*), sum(r.v) FROM hr_big b JOIN hr_uniq r ON r.id = b.k";
+        let stmt = crate::parser::parse_sql(sql).unwrap().pop().unwrap();
+        let Statement::Query(q) = stmt else {
+            panic!("expected query");
+        };
+        let SetExpr::Select(sel) = q.body else {
+            panic!("expected select");
+        };
+        let ctes = CteMap::new();
+        let tables = s.tables_of_join(&sel, &ctes).unwrap().unwrap();
+        let driving = largest_table(&tables).unwrap();
+        let mut plan = s
+            .plan_join(&sel, tables, driving, &[], &ctes)
+            .unwrap()
+            .unwrap();
+        plan.is_grouped = true;
+        let mut needed = plan.needed();
+        let wanted = plan.wanted(&needed);
+        let keep = needed.clone();
+        {
+            let held = Held::default();
+            let steps = s
+                .hash_tables(plan, (&mut needed, &wanted, &keep), &[], &held)
+                .unwrap()
+                .unwrap();
+            let sz = steps.steps[0].rows.size() as u64;
+            assert_eq!(budget.used_bytes(), sz);
+            assert!(budget.peak_bytes() >= sz);
+        }
+        assert_eq!(budget.used_bytes(), 0);
+    }
+    {
+        // Tight `work_mem` (64 KiB) forces `hash_tables` to reject the >100 KiB typed table and
+        // release all bytes cleanly; end-to-end `SET work_mem = '64kB'` surfaces SQLSTATE 53200.
+        let tight = crate::memory::QueryMemoryBudget::new(
+            crate::interrupt::BranchTier::Protected,
+            64 * 1024,
+            None,
+            None,
+        );
+        {
+            let _guard = crate::memory::enter_query(Arc::clone(&tight));
+            let sql = "SELECT count(*), sum(r.v) FROM hr_big b JOIN hr_dup r ON r.t = b.t";
+            let stmt = crate::parser::parse_sql(sql).unwrap().pop().unwrap();
+            let Statement::Query(q) = stmt else {
+                panic!("expected query");
+            };
+            let SetExpr::Select(sel) = q.body else {
+                panic!("expected select");
+            };
+            let ctes = CteMap::new();
+            let tables = s.tables_of_join(&sel, &ctes).unwrap().unwrap();
+            let driving = largest_table(&tables).unwrap();
+            let mut plan = s
+                .plan_join(&sel, tables, driving, &[], &ctes)
+                .unwrap()
+                .unwrap();
+            plan.is_grouped = true;
+            let mut needed = plan.needed();
+            let wanted = plan.wanted(&needed);
+            let keep = wanted.clone();
+            let held = Held::default();
+            let steps = s
+                .hash_tables(plan, (&mut needed, &wanted, &keep), &[], &held)
+                .unwrap();
+            assert!(steps.is_none(), "64 KiB work_mem must reject wide table");
+        }
+        assert_eq!(tight.used_bytes(), 0);
+
+        s.execute_sql("SET work_mem = '64kB'").unwrap();
+        let err = s
+            .execute_sql("SELECT b.t, count(*), sum(r.v) FROM hr_big b JOIN hr_dup r ON r.t = b.t GROUP BY b.t")
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), "53200");
+        s.execute_sql("RESET work_mem").unwrap();
+    }
+}
+
+/// 3-way differential test (1 thread, multi-thread, general path) covering every join equality
+/// type, NULLs, duplicates on both sides, residual ON, WHERE on both sides, LEFT/SEMI/ANTI and
+/// non-grouped streaming joins, float/interval fixed parts, promotion, and open transactions.
+#[test]
+fn three_way_join_equality_types_duplicates_residual_on_where_and_tx() {
+    use crate::catalog::encode_row_key;
+    use crate::numeric::PgNumeric;
+    use crate::types::encode_row;
+    use kvist_store::WriteBatch;
+
+    let mut s = Session::new(store(), "main");
+    s.execute_sql(
+        "SET statement_timeout = '60s';
+         CREATE TABLE jr (
+             id INT PRIMARY KEY,
+             k2 SMALLINT,
+             k4 INT,
+             k8 BIGINT,
+             knum NUMERIC,
+             kf FLOAT8,
+             kt TEXT,
+             kv VARCHAR(32),
+             kc CHAR(4),
+             ku UUID,
+             kts TIMESTAMP,
+             ktz TIMESTAMPTZ,
+             kd DATE,
+             iv INTERVAL,
+             val INT,
+             fval FLOAT8,
+             tag TEXT
+         );
+         INSERT INTO jr SELECT
+             i,
+             CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 40)::smallint END,
+             CASE WHEN i % 13 = 0 THEN NULL ELSE i % 40 END,
+             CASE WHEN i % 17 = 0 THEN NULL ELSE (i % 40)::bigint END,
+             CASE i % 6 WHEN 0 THEN NULL WHEN 1 THEN 1.0::numeric WHEN 2 THEN 1.00::numeric ELSE (i % 20)::numeric END,
+             CASE i % 7 WHEN 0 THEN NULL WHEN 1 THEN '-0.0'::float8 WHEN 2 THEN 0.0::float8 WHEN 3 THEN 'NaN'::float8 ELSE (i % 20)::float8 END,
+             CASE WHEN i % 9 = 0 THEN NULL ELSE 't' || (i % 35) END,
+             CASE WHEN i % 9 = 0 THEN NULL ELSE 't' || (i % 35) END,
+             CASE i % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'a ' ELSE 'b' END,
+             CASE WHEN i % 10 = 0 THEN NULL ELSE md5((i % 35)::text)::uuid END,
+             CASE WHEN i % 12 = 0 THEN NULL ELSE '2024-01-01 00:00:00'::timestamp + ((i % 20) * interval '1 day') END,
+             CASE WHEN i % 12 = 0 THEN NULL ELSE '2024-01-01 00:00:00+00'::timestamptz + ((i % 20) * interval '1 day') END,
+             CASE WHEN i % 12 = 0 THEN NULL ELSE ('2024-01-01'::date + (i % 20)) END,
+             CASE WHEN i % 8 = 0 THEN NULL ELSE ((i % 5) * interval '10 minutes') END,
+             CASE WHEN i % 5 = 0 THEN NULL ELSE (i % 30) - 10 END,
+             CASE i % 5 WHEN 0 THEN 1e16::float8 WHEN 1 THEN -1e16::float8 WHEN 2 THEN 0.1::float8 ELSE (i % 9) * 0.25 END,
+             'r' || i
+         FROM generate_series(1, 220) i;
+
+         CREATE TABLE jl (
+             id INT PRIMARY KEY,
+             k2 SMALLINT,
+             k4 INT,
+             k8 BIGINT,
+             knum NUMERIC,
+             kf FLOAT8,
+             kt TEXT,
+             kv VARCHAR(32),
+             kc CHAR(4),
+             ku UUID,
+             kts TIMESTAMP,
+             ktz TIMESTAMPTZ,
+             kd DATE,
+             val INT
+         );
+         INSERT INTO jl SELECT
+             i,
+             CASE WHEN i % 19 = 0 THEN NULL ELSE (i % 45)::smallint END,
+             CASE WHEN i % 23 = 0 THEN NULL ELSE i % 45 END,
+             CASE WHEN i % 29 = 0 THEN NULL ELSE (i % 45)::bigint END,
+             CASE i % 6 WHEN 0 THEN NULL WHEN 1 THEN 1.00::numeric WHEN 2 THEN 1.0::numeric ELSE (i % 22)::numeric END,
+             CASE i % 7 WHEN 0 THEN NULL WHEN 1 THEN 0.0::float8 WHEN 2 THEN '-0.0'::float8 WHEN 3 THEN 'NaN'::float8 ELSE (i % 22)::float8 END,
+             CASE WHEN i % 11 = 0 THEN NULL ELSE 't' || (i % 40) END,
+             CASE WHEN i % 11 = 0 THEN NULL ELSE 't' || (i % 40) END,
+             CASE i % 3 WHEN 0 THEN 'a  ' WHEN 1 THEN 'a' ELSE 'b ' END,
+             CASE WHEN i % 13 = 0 THEN NULL ELSE md5((i % 40)::text)::uuid END,
+             CASE WHEN i % 14 = 0 THEN NULL ELSE '2024-01-01 00:00:00'::timestamp + ((i % 22) * interval '1 day') END,
+             CASE WHEN i % 14 = 0 THEN NULL ELSE '2024-01-01 00:00:00+00'::timestamptz + ((i % 22) * interval '1 day') END,
+             CASE WHEN i % 14 = 0 THEN NULL ELSE ('2024-01-01'::date + (i % 22)) END,
+             CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 25) - 5 END
+         FROM generate_series(1, 2600) i;",
+    )
+    .unwrap();
+
+    let fmt = |v: &Value| match v {
+        Value::Null => "NULL".to_string(),
+        Value::Float64(f) => format!("f64:{:#018x}", f.to_bits()),
+        v => v.to_pg_text(),
+    };
+    let snap = |s: &mut Session, sql: &str| -> Result<Vec<Vec<String>>, String> {
+        s.execute_sql(sql)
+            .map(|mut out| {
+                out.pop()
+                    .unwrap()
+                    .rows
+                    .into_iter()
+                    .map(|r| r.iter().map(fmt).collect())
+                    .collect()
+            })
+            .map_err(|e| e.sqlstate().to_string())
+    };
+    let check_3way = |s: &mut Session, sql: &str| {
+        let multi = snap(s, sql);
+        let lone = kvist_store::with_single_scan_thread(|| snap(s, sql));
+        IS_OFF.set(true);
+        let general = snap(s, sql);
+        IS_OFF.set(false);
+        assert_eq!(lone, multi, "1-thread vs multi-thread mismatch: {sql}");
+        assert_eq!(multi, general, "streaming vs general mismatch: {sql}");
+    };
+
+    for sql in [
+        // INT2 / INT4 / INT8 against each other (typed Ints, duplicates on both sides, match order).
+        "SELECT l.k4, count(*), sum(r.val), min(r.tag), max(r.tag) FROM jl l JOIN jr r ON r.k2 = l.k8 GROUP BY l.k4",
+        "SELECT r.k8, count(*), sum(l.val), avg(r.val) FROM jl l JOIN jr r ON r.k8 = l.k4 GROUP BY r.k8",
+        "SELECT count(*), sum(r.val), sum(l.val) FROM jl l JOIN jr r ON r.id = l.k4",
+        // Cross-type numeric / float / -0.0 / 0.0 / NaN / 1.0 vs 1.00.
+        "SELECT l.k4, count(*), sum(r.val) FROM jl l JOIN jr r ON r.knum = l.k4 GROUP BY l.k4 ORDER BY 1",
+        "SELECT l.k4, count(*), sum(r.val) FROM jl l JOIN jr r ON r.kf = l.k4 GROUP BY l.k4 ORDER BY 1",
+        "SELECT r.knum, count(*) FROM jl l JOIN jr r ON r.knum = l.knum GROUP BY r.knum ORDER BY 1",
+        "SELECT r.kf, count(*) FROM jl l JOIN jr r ON r.kf = l.kf GROUP BY r.kf ORDER BY 1",
+        // Text vs Varchar, Char(n) padding, UUID, Timestamp vs Timestamptz, Date vs Timestamp.
+        "SELECT l.kt, count(*), sum(r.val), min(r.tag) FROM jl l JOIN jr r ON r.kv = l.kt GROUP BY l.kt",
+        "SELECT l.kc, count(*) FROM jl l JOIN jr r ON r.kc = l.kc GROUP BY l.kc ORDER BY 1",
+        "SELECT l.ku, count(*), sum(r.val) FROM jl l JOIN jr r ON r.ku = l.ku GROUP BY l.ku",
+        "SELECT l.kts, count(*) FROM jl l JOIN jr r ON r.ktz = l.kts GROUP BY l.kts ORDER BY 1",
+        "SELECT l.kd, count(*) FROM jl l JOIN jr r ON r.kts = l.kd GROUP BY l.kd ORDER BY 1",
+        // Multi-column join key, LEFT JOIN, residual ON, WHERE on both sides.
+        "SELECT l.k4, count(*), count(r.id), sum(r.val) FROM jl l LEFT JOIN jr r ON r.k4 = l.k4 AND r.val > l.val GROUP BY l.k4",
+        "SELECT r.kt, count(*), sum(l.val) FROM jl l JOIN jr r ON r.k4 = l.k4 AND r.kt = l.kt WHERE l.val > 0 AND r.val < 15 GROUP BY r.kt",
+        // Interval sum/avg (fixed 8-part order).
+        "SELECT l.k4 % 5, count(*), sum(r.iv), avg(r.iv) FROM jl l JOIN jr r ON r.k4 = l.k4 GROUP BY 1",
+        // SEMI / ANTI and plain streaming join without GROUP BY (exercises HashedRows in stream_join).
+        "SELECT l.id, r.tag FROM jl l JOIN jr r ON r.id = l.k4 WHERE l.id <= 100 ORDER BY l.id, r.id",
+        "SELECT l.id, r.tag FROM jl l LEFT JOIN jr r ON r.k4 = l.k4 WHERE l.id <= 60 ORDER BY l.id, r.id",
+        "SELECT count(*) FROM jl l WHERE EXISTS (SELECT 1 FROM jr r WHERE r.k4 = l.k4)",
+        "SELECT count(*) FROM jl l WHERE NOT EXISTS (SELECT 1 FROM jr r WHERE r.k4 = l.k4)",
+    ] {
+        check_3way(&mut s, sql);
+    }
+
+    // Float sum/avg (non-associative 1e16 + 0.1 - 1e16): 1-thread must equal multi-thread bit-for-bit.
+    for sql in [
+        "SELECT l.k4, sum(r.fval), avg(r.fval) FROM jl l JOIN jr r ON r.k4 = l.k4 GROUP BY l.k4",
+        "SELECT r.kt, sum(r.fval) FROM jl l JOIN jr r ON r.kt = l.kt GROUP BY r.kt",
+    ] {
+        let multi = snap(&mut s, sql);
+        let lone = kvist_store::with_single_scan_thread(|| snap(&mut s, sql));
+        assert_eq!(
+            lone, multi,
+            "float join sum/avg 1-thread vs multi-thread: {sql}"
+        );
+    }
+
+    // Open transaction with pending writes on both tables.
+    s.execute_sql(
+        "BEGIN;
+         INSERT INTO jr (id, k4, kt, val, tag) VALUES (9999, 7, 't7', 1000, 'tx_r');
+         UPDATE jl SET val = 77 WHERE id = 10;
+         DELETE FROM jl WHERE id = 11;",
+    )
+    .unwrap();
+    check_3way(
+        &mut s,
+        "SELECT l.k4, count(*), sum(r.val), sum(l.val) FROM jl l JOIN jr r ON r.k4 = l.k4 GROUP BY l.k4",
+    );
+    check_3way(
+        &mut s,
+        "SELECT l.kt, count(*), min(r.tag), max(r.tag) FROM jl l JOIN jr r ON r.kt = l.kt GROUP BY l.kt",
+    );
+    s.execute_sql("ROLLBACK").unwrap();
+
+    // Randomized 3-way differential check (40 queries).
+    let mut rng = Random(0x51a7_9b23_c0de_f00d);
+    let join_clauses = [
+        "JOIN jr r ON r.k4 = l.k4",
+        "JOIN jr r ON r.k2 = l.k8",
+        "JOIN jr r ON r.kt = l.kt",
+        "JOIN jr r ON r.ku = l.ku",
+        "JOIN jr r ON r.k4 = l.k4 AND r.kt = l.kt",
+        "LEFT JOIN jr r ON r.k4 = l.k4",
+        "LEFT JOIN jr r ON r.kt = l.kt AND r.val > l.val",
+    ];
+    let group_exprs = ["l.k4", "r.k4", "l.kt", "r.kt", "l.k4 % 7", "r.val % 5"];
+    let agg_exprs = [
+        "count(*)",
+        "count(r.val)",
+        "sum(l.val)",
+        "sum(r.val)",
+        "min(r.tag)",
+        "max(r.tag)",
+    ];
+    let wheres = [
+        "",
+        "WHERE l.val > 0",
+        "WHERE r.val IS NOT NULL AND r.val < 10",
+        "WHERE l.k4 IS NOT NULL AND r.k4 > 5",
+    ];
+    for _ in 0..40 {
+        let j = rng.pick(&join_clauses);
+        let g = rng.pick(&group_exprs);
+        let a1 = rng.pick(&agg_exprs);
+        let a2 = rng.pick(&agg_exprs);
+        let w = rng.pick(&wheres);
+        let sql = format!("SELECT {g}, {a1}, {a2} FROM jl l {j} {w} GROUP BY {g}");
+        check_3way(&mut s, &sql);
+    }
+
+    // Unexpected stored Value kind in a compact Int column (`jr.val`) and in probe column (`jl.k4`).
+    let jr_tbl = s.load_table_cached("jr").unwrap().unwrap();
+    let jr_key = s.scope_physical_key(&encode_row_key(jr_tbl.id, &[Value::Int64(5)]));
+    let mut jr_odd = vec![Value::Null; jr_tbl.columns.len()];
+    jr_odd[0] = Value::Int64(5);
+    jr_odd[2] = Value::Int64(5);
+    jr_odd[6] = Value::Text("t5".into());
+    jr_odd[14] = Value::Numeric(PgNumeric::parse("12.5").unwrap()); // unexpected Numeric in INT val
+    jr_odd[16] = Value::Text("odd_r".into());
+    let mut wb = WriteBatch::new("main");
+    wb.put(jr_key, encode_row(&jr_odd));
+    let jl_tbl = s.load_table_cached("jl").unwrap().unwrap();
+    let jl_key = s.scope_physical_key(&encode_row_key(jl_tbl.id, &[Value::Int64(5)]));
+    let mut jl_odd = vec![Value::Null; jl_tbl.columns.len()];
+    jl_odd[0] = Value::Int64(5);
+    jl_odd[2] = Value::Numeric(PgNumeric::parse("5.0").unwrap()); // whole Numeric probing Ints index
+    jl_odd[13] = Value::Int64(9);
+    wb.put(jl_key, encode_row(&jl_odd));
+    s.store().commit(wb).unwrap();
+
+    check_3way(
+        &mut s,
+        "SELECT r.k4, count(*), sum(r.val) FROM jl l JOIN jr r ON r.k4 = l.k4 GROUP BY r.k4",
+    );
+}
+
+/// Edge-case differential test for `HashedIndex::Int32s` and `HashedCol::Int32s`:
+/// `i32::MIN/MAX`, `NULL`s, `INT4` joined with `INT8` probe values outside `i32` (including
+/// modulo-2^32 wraparound traps), out-of-range `i64` promotion in build key & value columns,
+/// and early pre-scan bailout when `work_mem` headroom cannot fit the estimated build peak.
+#[test]
+fn int32_hashed_rows_edges_promotion_and_early_fallback() {
+    use crate::catalog::encode_row_key;
+    use crate::types::encode_row;
+    use kvist_store::WriteBatch;
+
+    let mut s = Session::new(store(), "main");
+    s.execute_sql(
+        "SET statement_timeout = '30s';
+         CREATE TABLE i32_r (id INT PRIMARY KEY, k4 INT, v4 INT);
+         INSERT INTO i32_r VALUES
+             (1, -2147483648, -2147483648),
+             (2, 2147483647, 2147483647),
+             (3, 0, NULL),
+             (4, -1, 42),
+             (5, 5, 100),
+             (6, NULL, 999);
+         INSERT INTO i32_r SELECT i, i % 100, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 50 END
+         FROM generate_series(7, 400) i;
+
+         CREATE TABLE i64_l (id INT PRIMARY KEY, k8 BIGINT, v INT);
+         INSERT INTO i64_l VALUES
+             (1, -2147483648, 1),
+             (2, 2147483647, 2),
+             (3, 2147483648, 3),
+             (4, -2147483649, 4),
+             (5, 4294967301, 5),
+             (6, -4294967291, 6),
+             (7, 5, 7),
+             (8, 0, 8),
+             (9, -1, 9),
+             (10, NULL, 10);
+         INSERT INTO i64_l SELECT
+             i,
+             CASE i % 6
+                 WHEN 0 THEN 2147483648::bigint + (i % 20)
+                 WHEN 1 THEN -2147483649::bigint - (i % 20)
+                 WHEN 2 THEN 4294967296::bigint + (i % 100)
+                 WHEN 3 THEN NULL
+                 ELSE (i % 100)::bigint
+             END,
+             i % 30
+         FROM generate_series(11, 5000) i;",
+    )
+    .unwrap();
+
+    // Verify `Int4` build joined with `Int8` probe: i32::MIN/MAX match, NULLs don't match,
+    // out-of-range i64 and `(1<<32) + k` wraparound traps do NOT match.
+    for sql in [
+        "SELECT l.k8, count(*), sum(r.v4) FROM i64_l l JOIN i32_r r ON r.k4 = l.k8 GROUP BY l.k8 ORDER BY 1",
+        "SELECT l.k8, count(*), count(r.id), sum(r.v4) FROM i64_l l LEFT JOIN i32_r r ON r.k4 = l.k8 GROUP BY l.k8 ORDER BY 1",
+        "SELECT l.id, r.v4 FROM i64_l l JOIN i32_r r ON r.k4 = l.k8 WHERE l.id <= 10 ORDER BY l.id, r.id",
+    ] {
+        let (grouped, found) = compare(&mut s, sql);
+        if sql.contains("GROUP BY") {
+            assert!(grouped, "{sql}");
+        }
+        let rows = found.unwrap();
+        assert!(!rows.is_empty(), "{sql}");
+    }
+    // Explicitly assert out-of-range / wraparound probe rows (ids 3, 4, 5, 6, 10) yield 0 matches.
+    let res = s
+        .execute_sql(
+            "SELECT count(*) FROM i64_l l JOIN i32_r r ON r.k4 = l.k8 WHERE l.id IN (3, 4, 5, 6, 10)",
+        )
+        .unwrap();
+    assert_eq!(res[0].rows[0][0], Value::Int64(0));
+
+    // Promote `HashedCol::Int32s -> Ints` (out-of-range value) and `HashedIndex::Int32s -> Ints`
+    // (out-of-range key) from legacy/unvalidated storage; verify exact match against general path.
+    let r_tbl = s.load_table_cached("i32_r").unwrap().unwrap();
+    let mut wb = WriteBatch::new("main");
+    let big_key: i64 = (1i64 << 32) + 5; // 4294967301, matches i64_l.id = 5!
+    let big_val: i64 = 5_000_000_000;
+    wb.put(
+        s.scope_physical_key(&encode_row_key(r_tbl.id, &[Value::Int64(401)])),
+        encode_row(&[
+            Value::Int64(401),
+            Value::Int64(big_key),
+            Value::Int64(big_val),
+        ]),
+    );
+    s.store().commit(wb).unwrap();
+
+    for sql in [
+        "SELECT l.k8, count(*), sum(r.v4) FROM i64_l l JOIN i32_r r ON r.k4 = l.k8 GROUP BY l.k8 ORDER BY 1",
+        "SELECT count(*), sum(r.v4) FROM i64_l l JOIN i32_r r ON r.k4 = l.k8 WHERE l.k8 = 4294967301",
+    ] {
+        let (_, found) = compare(&mut s, sql);
+        let rows = found.unwrap();
+        assert!(!rows.is_empty(), "{sql}");
+    }
+    let res = s
+        .execute_sql(
+            "SELECT count(*), sum(r.v4) FROM i64_l l JOIN i32_r r ON r.k4 = l.k8 WHERE l.k8 = 4294967301",
+        )
+        .unwrap();
+    assert_eq!(res[0].rows[0][0], Value::Int64(1));
+    assert_eq!(res[0].rows[0][1], Value::Int64(big_val));
+
+    // Early pre-scan bailout: a tight QueryMemoryBudget rejects the build before scanning and
+    // leaves zero reserved bytes in the budget.
+    let tight = crate::memory::QueryMemoryBudget::new(
+        crate::interrupt::BranchTier::Protected,
+        1024,
+        None,
+        None,
+    );
+    {
+        let _guard = crate::memory::enter_query(Arc::clone(&tight));
+        let sql = "SELECT count(*), sum(r.v4) FROM i64_l l JOIN i32_r r ON r.k4 = l.k8";
+        let stmt = crate::parser::parse_sql(sql).unwrap().pop().unwrap();
+        let Statement::Query(q) = stmt else {
+            panic!("expected query");
+        };
+        let SetExpr::Select(sel) = q.body else {
+            panic!("expected select");
+        };
+        let ctes = CteMap::new();
+        let tables = s.tables_of_join(&sel, &ctes).unwrap().unwrap();
+        let driving = largest_table(&tables).unwrap();
+        let mut plan = s
+            .plan_join(&sel, tables, driving, &[], &ctes)
+            .unwrap()
+            .unwrap();
+        plan.is_grouped = true;
+        let mut needed = plan.needed();
+        let wanted = plan.wanted(&needed);
+        let keep = needed.clone();
+        let held = Held::default();
+        let steps = s
+            .hash_tables(plan, (&mut needed, &wanted, &keep), &[], &held)
+            .unwrap();
+        assert!(steps.is_none());
+        assert_eq!(held.now(), 0);
+    }
+    assert_eq!(tight.used_bytes(), 0);
+    assert_eq!(tight.peak_bytes(), 0);
+}
+
+/// Review regression tests:
+/// 1. A transaction deleting 99% of the build table still uses `try_join_groups` under tight
+///    `work_mem` (not rejected by stale `rough_size`).
+/// 2. Falling back from `Held::add` leaves `GlobalMemoryBudget` OOM and shed counters at 0 and
+///    does not shed active `Standard` queries.
+/// 3. Merging a promoted part reserves the widest column representation across all parts before
+///    allocating so `used <= reserved`.
+#[test]
+fn tx_delete_99pct_fallback_no_oom_metrics_and_promoted_merge_reservation() {
+    use crate::catalog::encode_row_key;
+    use crate::numeric::PgNumeric;
+    use crate::types::encode_row;
+    use kvist_store::WriteBatch;
+
+    let mut s = Session::new(store(), "main");
+    s.execute_sql(
+        "SET statement_timeout = '30s';
+         CREATE TABLE del_r (id INT PRIMARY KEY, v INT);
+         INSERT INTO del_r SELECT i, i % 50 FROM generate_series(1, 10000) i;
+         CREATE TABLE del_l (id INT PRIMARY KEY, r_id INT, x INT);
+         INSERT INTO del_l SELECT i, 1 + (i % 10000), i % 20 FROM generate_series(1, 20000) i;",
+    )
+    .unwrap();
+
+    // 1. Delete 99% of `del_r` (10,000 -> 100 rows) in an open transaction under `work_mem = 64kB`
+    // (too small for 10,000 rows ~240 KiB, plenty for 100 rows ~5 KiB): must still use streaming path.
+    s.execute_sql("BEGIN; DELETE FROM del_r WHERE id > 100;")
+        .unwrap();
+    let sql = "SELECT r.id % 5, count(*), sum(r.v), sum(l.x) FROM del_l l JOIN del_r r ON r.id = l.r_id GROUP BY r.id % 5 ORDER BY 1";
+    let budget = crate::memory::QueryMemoryBudget::new(
+        crate::interrupt::BranchTier::Protected,
+        64 * 1024,
+        None,
+        None,
+    );
+    let (grouped, found) = {
+        let _guard = crate::memory::enter_query(Arc::clone(&budget));
+        compare(&mut s, sql)
+    };
+    assert!(
+        grouped,
+        "99%-deleted build table must still use streaming join path"
+    );
+    assert_eq!(found.unwrap().len(), 5);
+    assert_eq!(budget.used_bytes(), 0);
+    s.execute_sql("ROLLBACK").unwrap();
+
+    // 2. Fallback on `Held::add` leaves `GlobalMemoryBudget` OOM/shed counters at 0 and does not
+    // shed active `Standard` queries.
+    let global = Arc::new(crate::memory::GlobalMemoryBudget::new(128 * 1024));
+    let std_active = crate::memory::QueryMemoryBudget::new(
+        crate::interrupt::BranchTier::Standard,
+        64 * 1024,
+        Some(Arc::clone(&global)),
+        None,
+    );
+    assert!(std_active.try_reserve_direct_no_oom(32 * 1024));
+    for tier in [
+        crate::interrupt::BranchTier::Protected,
+        crate::interrupt::BranchTier::Standard,
+    ] {
+        let q =
+            crate::memory::QueryMemoryBudget::new(tier, 64 * 1024, Some(Arc::clone(&global)), None);
+        {
+            let _guard = crate::memory::enter_query(Arc::clone(&q));
+            let stmt = crate::parser::parse_sql(sql).unwrap().pop().unwrap();
+            let Statement::Query(query) = stmt else {
+                panic!("expected query");
+            };
+            let SetExpr::Select(sel) = query.body else {
+                panic!("expected select");
+            };
+            let ctes = CteMap::new();
+            let tables = s.tables_of_join(&sel, &ctes).unwrap().unwrap();
+            let driving = largest_table(&tables).unwrap();
+            let mut plan = s
+                .plan_join(&sel, tables, driving, &[], &ctes)
+                .unwrap()
+                .unwrap();
+            plan.is_grouped = true;
+            let mut needed = plan.needed();
+            let wanted = plan.wanted(&needed);
+            let keep = needed.clone();
+            let held = Held::default();
+            let steps = s
+                .hash_tables(plan, (&mut needed, &wanted, &keep), &[], &held)
+                .unwrap();
+            assert!(steps.is_none(), "64 KiB budget must reject 10k-row build");
+            assert_eq!(held.now(), 0);
+        }
+        assert_eq!(q.used_bytes(), 0);
+    }
+    let stats = global.stats();
+    assert_eq!(stats.oom_rejected_protected_total, 0);
+    assert_eq!(stats.oom_rejected_standard_total, 0);
+    assert_eq!(stats.standard_shed_total, 0);
+    assert!(
+        !std_active.is_shed(),
+        "fallback must not shed Standard queries"
+    );
+    std_active.release_direct(32 * 1024);
+    assert_eq!(global.stats().used_bytes, 0);
+
+    // 3. Promoted part in a later key range: merge computes the widest column type (`Values`)
+    // across all parts BEFORE reserving and allocating, so `used <= reserved` and tight `work_mem`
+    // rejects before allocating the 32 B/row `Values` column.
+    let r_tbl = s.load_table_cached("del_r").unwrap().unwrap();
+    let mut wb = WriteBatch::new("main");
+    wb.put(
+        s.scope_physical_key(&encode_row_key(r_tbl.id, &[Value::Int64(9995)])),
+        encode_row(&[
+            Value::Int64(9995),
+            Value::Numeric(PgNumeric::parse("7.5").unwrap()),
+        ]),
+    );
+    s.store().commit(wb).unwrap();
+
+    // Exact reservation check when `work_mem` is ample: merged `v` column has exact `Values`
+    // footprint and `Held::now() == rows.size() <= budget.peak_bytes()`.
+    let wide_budget = crate::memory::QueryMemoryBudget::new(
+        crate::interrupt::BranchTier::Protected,
+        16 * 1024 * 1024,
+        None,
+        None,
+    );
+    let rows_size = {
+        let _guard = crate::memory::enter_query(Arc::clone(&wide_budget));
+        let stmt = crate::parser::parse_sql(sql).unwrap().pop().unwrap();
+        let Statement::Query(query) = stmt else {
+            panic!("expected query");
+        };
+        let SetExpr::Select(sel) = query.body else {
+            panic!("expected select");
+        };
+        let ctes = CteMap::new();
+        let tables = s.tables_of_join(&sel, &ctes).unwrap().unwrap();
+        let driving = largest_table(&tables).unwrap();
+        let mut plan = s
+            .plan_join(&sel, tables, driving, &[], &ctes)
+            .unwrap()
+            .unwrap();
+        plan.is_grouped = true;
+        let mut needed = plan.needed();
+        let v_col = plan
+            .names
+            .iter()
+            .position(|(t, c)| t.as_deref() == Some("r") && c == "v")
+            .unwrap();
+        needed[v_col] = true;
+        let wanted = plan.wanted(&needed);
+        let keep = needed.clone();
+        let held = Held::default();
+        let steps = s
+            .hash_tables(plan, (&mut needed, &wanted, &keep), &[], &held)
+            .unwrap()
+            .unwrap();
+        let rows = &steps.steps[0].rows;
+        assert_eq!(held.now(), rows.size());
+        assert_eq!(wide_budget.used_bytes(), rows.size() as u64);
+        assert!(wide_budget.peak_bytes() >= rows.size() as u64);
+        rows.size()
+    };
+    assert_eq!(wide_budget.used_bytes(), 0);
+    // 10,000 promoted `Value`s take >= 320,000 bytes (vs 40,000 bytes for `Int32s`).
+    assert!(rows_size >= 10_000 * size_of::<Value>());
+
+    // Tight `work_mem` (260 KiB: fits 10k `Int32s` parts ~100 KiB + 40 KiB, does NOT fit 320 KiB
+    // promoted `Values` merge): must reject BEFORE allocating `Values` and record 0 OOMs.
+    let tight_global = Arc::new(crate::memory::GlobalMemoryBudget::new(16 * 1024 * 1024));
+    let tight_merge = crate::memory::QueryMemoryBudget::new(
+        crate::interrupt::BranchTier::Protected,
+        260 * 1024,
+        Some(Arc::clone(&tight_global)),
+        None,
+    );
+    {
+        let _guard = crate::memory::enter_query(Arc::clone(&tight_merge));
+        let stmt = crate::parser::parse_sql(sql).unwrap().pop().unwrap();
+        let Statement::Query(query) = stmt else {
+            panic!("expected query");
+        };
+        let SetExpr::Select(sel) = query.body else {
+            panic!("expected select");
+        };
+        let ctes = CteMap::new();
+        let tables = s.tables_of_join(&sel, &ctes).unwrap().unwrap();
+        let driving = largest_table(&tables).unwrap();
+        let mut plan = s
+            .plan_join(&sel, tables, driving, &[], &ctes)
+            .unwrap()
+            .unwrap();
+        plan.is_grouped = true;
+        let mut needed = plan.needed();
+        let v_col = plan
+            .names
+            .iter()
+            .position(|(t, c)| t.as_deref() == Some("r") && c == "v")
+            .unwrap();
+        needed[v_col] = true;
+        let wanted = plan.wanted(&needed);
+        let keep = needed.clone();
+        let held = Held::default();
+        let steps = s
+            .hash_tables(plan, (&mut needed, &wanted, &keep), &[], &held)
+            .unwrap();
+        assert!(steps.is_none());
+        assert!(tight_merge.peak_bytes() <= 260 * 1024);
+    }
+    assert_eq!(tight_merge.used_bytes(), 0);
+    assert_eq!(tight_global.stats().oom_rejected_protected_total, 0);
+}
