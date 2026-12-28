@@ -28,6 +28,7 @@ pub(crate) fn statement_uses_ctid(stmt: &Statement) -> CtidUse {
         Statement::Insert(i) => f.insert(i),
         Statement::Update(u) => f.update(u),
         Statement::Delete(d) => f.delete(d),
+        Statement::Merge(m) => f.merge(m),
         Statement::Explain { inner, .. } => return statement_uses_ctid(inner),
         _ => {}
     }
@@ -294,7 +295,53 @@ impl<'a> Finder<'a> {
         self.named.truncate(in_scope);
     }
 
-    /// Bring the names of these tables into scope.
+    fn merge(&mut self, m: &'a MergeStmt) {
+        let MergeStmt {
+            with,
+            recursive,
+            schema: _,
+            table,
+            alias,
+            source,
+            on,
+            clauses,
+            returning,
+        } = m;
+        let in_scope = self.named.len();
+        self.with(with, *recursive);
+        let outer_tables = self.tables.len();
+        self.tables.push(alias.as_ref().unwrap_or(table));
+        let sources = std::slice::from_ref(source);
+        self.add_tables(sources, &[]);
+        self.tables(sources, &[]);
+        self.expr(on);
+        for MergeWhenClause {
+            match_kind: _,
+            condition,
+            action,
+        } in clauses
+        {
+            self.exprs(condition);
+            match action {
+                MergeAction::Update { assignments } => {
+                    self.exprs(assignments.iter().map(|(_, e)| e));
+                }
+                MergeAction::Insert {
+                    columns: _,
+                    overriding: _,
+                    values,
+                } => {
+                    if let Some(vals) = values {
+                        self.exprs(vals);
+                    }
+                }
+                MergeAction::Delete | MergeAction::DoNothing => {}
+            }
+        }
+        self.items(returning);
+        self.tables.truncate(outer_tables);
+        self.named.truncate(in_scope);
+    }
     fn add_tables(&mut self, from: &'a [TableFactor], joins: &'a [Join]) {
         for t in from.iter().chain(joins.iter().map(|j| &j.right)) {
             match t {

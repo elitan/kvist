@@ -13,7 +13,7 @@ Kvist speaks the PostgreSQL protocol and aims for the SQL that most applications
 | Types | `SMALLINT`/`INT`/`BIGINT`, `REAL`/`DOUBLE PRECISION`, `NUMERIC`, `BOOL`, `TEXT`/`VARCHAR`/`CHAR`, `BYTEA`, `UUID`, `INET`/`CIDR`, `DATE`, `TIME`/`TIMETZ`, `TIMESTAMP`/`TIMESTAMPTZ`, `INTERVAL`, `JSON`/`JSONB`, arrays, enums, composite types, `TSVECTOR`/`TSQUERY`, `VECTOR(N)`, `GEOMETRY`/`GEOGRAPHY` |
 | Tables | Schemas, views, sequences, `SERIAL`, identity and stored generated columns, `CREATE TABLE ... AS`, `SELECT ... INTO`, `CREATE TABLE (LIKE ...)`, `ALTER TABLE` (including `NOT VALID`, `VALIDATE` and `RENAME CONSTRAINT`), `ALTER INDEX ... RENAME TO`, `CHECK`, foreign keys (also between schemas, and with `SET NULL (column)`), `UNIQUE NULLS NOT DISTINCT`, deferrable `UNIQUE` and `PRIMARY KEY` |
 | Indexes | `btree`, `gin`, `rum`, `hnsw`, `bm25`, `brin` and in part `gist`. Unique, partial, on expressions and with `INCLUDE` |
-| Queries | Joins, `LATERAL`, CTEs (also recursive), subqueries, window functions, `DISTINCT ON`, `ON CONFLICT`, `RETURNING`, `ILIKE`, regular expressions, `EXPLAIN` |
+| Queries | Joins, `LATERAL`, CTEs (also recursive), subqueries, window functions, `DISTINCT ON`, `ON CONFLICT`, `MERGE`, `RETURNING`, `ILIKE`, regular expressions, `EXPLAIN` |
 | Code | [Functions](#functions) and procedures in SQL and PL/pgSQL, `DO` blocks, and [triggers](#triggers) |
 | Transactions | `READ COMMITTED`, `REPEATABLE READ`, `SERIALIZABLE`, savepoints, row locks, `LOCK TABLE`, advisory locks and deadlock detection |
 
@@ -55,7 +55,6 @@ ALTER TABLE users ENABLE ROW LEVEL SECURITY;
 -- Statements. Prepared statements and cursors of drivers work, as they use the protocol
 PREPARE one AS SELECT 1;
 DECLARE c CURSOR WITH HOLD FOR SELECT 1;
-MERGE INTO users USING users AS u ON users.id = u.id WHEN MATCHED THEN DELETE;
 COPY users TO STDOUT WITH (FORMAT binary);
 COPY users FROM STDIN WITH (ON_ERROR ignore);
 COPY users FROM STDIN WHERE id > 1;

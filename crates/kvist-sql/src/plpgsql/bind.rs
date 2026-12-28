@@ -19,8 +19,8 @@ use super::interpreter::returns_rows;
 use super::lexer::{Tok, Token, no_parameter};
 use crate::ast::{
     BinaryOp, Cte, CteBody, DeleteStmt, Expr, FrameBound, InsertSource, InsertStmt, Join,
-    OnConflictAction, OrderByExpr, Query, SelectItem, SelectStmt, SetExpr, Statement, TableFactor,
-    UpdateStmt, WindowSpec,
+    MergeAction, MergeMatchKind, MergeStmt, OnConflictAction, OrderByExpr, Query, SelectItem,
+    SelectStmt, SetExpr, Statement, TableFactor, UpdateStmt, WindowSpec,
 };
 use crate::catalog::ColumnInfo;
 use crate::error::{SqlError, SqlResult};
@@ -482,6 +482,7 @@ impl<'a> Binder<'a> {
             Statement::Insert(s) => self.insert(s),
             Statement::Update(s) => self.update(s),
             Statement::Delete(s) => self.delete(s),
+            Statement::Merge(s) => self.merge(s),
             Statement::Explain { inner, .. } => self.statement(inner),
             Statement::Call(call) => call.args.iter_mut().try_for_each(|arg| self.expr(arg)),
             // Like in PostgreSQL, other commands don't see variables.
@@ -922,6 +923,49 @@ impl<'a> Binder<'a> {
         self.sources.push(vec![target]);
         self.factors(&mut s.using, &mut s.using_joins)?;
         self.opt_expr(s.where_clause.as_mut())?;
+        self.select_items(&mut s.returning)?;
+        self.sources.pop();
+        self.ctes.truncate(outer_ctes);
+        Ok(())
+    }
+
+    fn merge(&mut self, s: &mut MergeStmt) -> SqlResult<()> {
+        let outer_ctes = self.ctes.len();
+        self.with(&mut s.with, s.recursive)?;
+        // Bind the source without the target in scope (e.g. `USING generate_series(1, n)`).
+        self.sources.push(Vec::new());
+        self.factor(&mut s.source)?;
+        let source_entries = self.sources.pop().unwrap_or_default();
+        let target = self.target(&s.schema, &s.table, &s.alias);
+        let mut both = Vec::with_capacity(1 + source_entries.len());
+        both.push(target.clone());
+        both.extend(source_entries.iter().cloned());
+
+        self.sources.push(both.clone());
+        self.expr(&mut s.on)?;
+        self.sources.pop();
+
+        for clause in &mut s.clauses {
+            let scope = match clause.match_kind {
+                MergeMatchKind::Matched => both.clone(),
+                MergeMatchKind::NotMatchedByTarget => source_entries.clone(),
+                MergeMatchKind::NotMatchedBySource => vec![target.clone()],
+            };
+            self.sources.push(scope);
+            self.opt_expr(clause.condition.as_mut())?;
+            match &mut clause.action {
+                MergeAction::Update { assignments } => self.assignments(assignments)?,
+                MergeAction::Insert {
+                    values: Some(vals), ..
+                } => self.expr_list(vals)?,
+                MergeAction::Insert { values: None, .. }
+                | MergeAction::Delete
+                | MergeAction::DoNothing => {}
+            }
+            self.sources.pop();
+        }
+
+        self.sources.push(both);
         self.select_items(&mut s.returning)?;
         self.sources.pop();
         self.ctes.truncate(outer_ctes);

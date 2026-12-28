@@ -61,7 +61,7 @@ pub(super) type Queue = VecDeque<Waiting>;
 
 /// What triggers changed while a statement was looking at its rows one by one.
 #[derive(Default)]
-struct Meddling {
+pub(super) struct Meddling {
     /// How much of what the statement has replaced is known already.
     seen: usize,
     keys: HashSet<Vec<u8>>,
@@ -176,7 +176,7 @@ impl TriggerSchema {
 
 impl Meddling {
     /// Find out what triggers have changed since the last time.
-    fn look(&mut self, session: &Session, table: &TableSchema) -> SqlResult<()> {
+    pub(super) fn look(&mut self, session: &Session, table: &TableSchema) -> SqlResult<()> {
         let statement = session.statement.borrow();
         let new = &statement.replaced[self.seen..];
         if new.is_empty() {
@@ -191,7 +191,7 @@ impl Meddling {
     }
 
     /// The statement itself has written something.
-    fn skip(&mut self, session: &Session) {
+    pub(super) fn skip(&mut self, session: &Session) {
         self.seen = session.statement.borrow().replaced.len();
     }
 
@@ -200,7 +200,12 @@ impl Meddling {
     }
 
     /// Fails if a trigger was faster than the statement, which would undo what it did.
-    fn check(&self, session: &Session, key: &[u8], event: TriggerEvent) -> SqlResult<()> {
+    pub(super) fn check(
+        &self,
+        session: &Session,
+        key: &[u8],
+        event: TriggerEvent,
+    ) -> SqlResult<()> {
         match self.has(session, key) {
             true => Err(modified_by_function(event)),
             false => Ok(()),

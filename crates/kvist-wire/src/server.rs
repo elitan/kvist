@@ -2553,6 +2553,7 @@ fn returns_written_rows(stmt: &Statement) -> bool {
         Statement::Insert(s) => !s.returning.is_empty(),
         Statement::Update(s) => !s.returning.is_empty(),
         Statement::Delete(s) => !s.returning.is_empty(),
+        Statement::Merge(s) => !s.returning.is_empty(),
         Statement::Query(q) => q
             .with
             .iter()

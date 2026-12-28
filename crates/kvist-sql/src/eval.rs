@@ -1265,6 +1265,11 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         "version" => Ok(Value::Text(
             "PostgreSQL 17.0 (KvistDB 0.3.0 native Rust CoW engine)".into(),
         )),
+        "merge_action" => Err(SqlError::Pg {
+            code: "42601",
+            message: "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command"
+                .into(),
+        }),
         "current_database" => Ok(Value::Text("postgres".into())),
         "current_schema" => Ok(Value::Text("public".into())),
         "current_schemas" => Ok(Value::Array(vec![

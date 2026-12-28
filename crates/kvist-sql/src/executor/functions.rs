@@ -3618,6 +3618,7 @@ fn written_by(stmt: &Statement) -> Option<&'static str> {
         Statement::Insert(_) => "INSERT",
         Statement::Update(_) => "UPDATE",
         Statement::Delete(_) => "DELETE",
+        Statement::Merge(_) => "MERGE",
         Statement::Call(_) => "CALL",
         Statement::Do(_) => "DO",
         Statement::LockTables(_) => "LOCK TABLE",
