@@ -403,6 +403,29 @@ pub fn renew_primary_lease(
     }
 }
 
+/// Atomically surrender the primary lease in the current epoch (`lease_until_ms = 0`) via
+/// `If-Match` for a planned graceful switchover after the local store has been fenced/demoted.
+///
+/// Standbys immediately observe the expired lease and can promote to `epoch + 1` without waiting
+/// for `lease_ttl`.
+pub fn surrender_primary_lease(
+    store: &dyn ConfigStore,
+    current: &VersionedClusterState,
+    primary_node_id: &str,
+) -> io::Result<LeaseRenewalOutcome> {
+    current.state.validate()?;
+    if current.state.primary.node_id != primary_node_id {
+        return Ok(LeaseRenewalOutcome::Fenced);
+    }
+    let mut next = current.state.clone();
+    next.lease_until_ms = 0;
+    validate_transition(&current.state, &next)?;
+    match store.cas_state(&current.version, &next)? {
+        CasOutcome::Committed(updated) => Ok(LeaseRenewalOutcome::Renewed(updated)),
+        CasOutcome::Conflict => Ok(LeaseRenewalOutcome::Fenced),
+    }
+}
+
 /// Parameters for promoting a standby to `epoch + 1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromotionParams {
@@ -571,6 +594,32 @@ impl LocalLeaseGuard {
     pub fn record_renewal(&mut self, renewed_at_mono: Instant) {
         if !self.fenced && renewed_at_mono > self.last_renewed_mono {
             self.last_renewed_mono = renewed_at_mono;
+        }
+    }
+
+    /// Record a successful lease renewal bounded by the actual wall-clock extension committed in
+    /// `ConfigStore` (`new_lease_until_ms - prev_lease_until_ms`).
+    ///
+    /// If the primary's wall clock stepped backward and `renew_primary_lease` clamped
+    /// `new_lease_until_ms == prev_lease_until_ms`, `last_renewed_mono` does NOT advance, so the
+    /// primary still self-fences before standbys observe lease expiry.
+    pub fn record_bounded_renewal(
+        &mut self,
+        renewed_at_mono: Instant,
+        prev_lease_until_ms: u64,
+        new_lease_until_ms: u64,
+    ) {
+        if self.fenced {
+            return;
+        }
+        let extended_ms = new_lease_until_ms.saturating_sub(prev_lease_until_ms);
+        let max_mono = self
+            .last_renewed_mono
+            .checked_add(Duration::from_millis(extended_ms))
+            .unwrap_or(renewed_at_mono);
+        let bounded = renewed_at_mono.min(max_mono);
+        if bounded > self.last_renewed_mono {
+            self.last_renewed_mono = bounded;
         }
     }
 
