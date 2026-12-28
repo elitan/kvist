@@ -10,3 +10,4 @@
 - Markdown: do not repeat what code, `--help` or OpenAPI already says. `doc_quickstart.rs` and `doc_rest.rs` run the commands, SQL and requests in `README.md` and `docs/`; update the page when they fail.
 - Commit and PR titles use `type(scope): short description`.
 - Use `gh` for GitHub work. Be concise and use simple words.
+- Read `docs/decisions.md` before proposing or researching architecture changes so settled choices and "Won't Do" items are not re-litigated.
