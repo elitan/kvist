@@ -131,7 +131,11 @@ pub(crate) fn resolve_new_key(
 
 /// Prefix of all row or index keys of rows with `cols = vals`, if the primary key or an index
 /// starts with these columns.
-fn lookup_prefix(table: &TableSchema, cols: &[usize], vals: &[Value]) -> Option<Vec<u8>> {
+pub(crate) fn lookup_prefix(
+    table: &TableSchema,
+    cols: &[usize],
+    vals: &[Value],
+) -> Option<Vec<u8>> {
     let ordered = |key: &[usize]| -> Option<Row> {
         let lead = key.get(..cols.len())?;
         (lead.iter())
@@ -150,6 +154,124 @@ fn lookup_prefix(table: &TableSchema, cols: &[usize], vals: &[Value]) -> Option<
             i.method == IndexMethod::BTree && !i.is_expression_index() && i.where_clause.is_none()
         })
         .find_map(|i| ordered(&i.columns).map(|v| encode_index_lookup_prefix(table.id, i.id, &v)))
+}
+
+/// Key range `[start, end)` of the primary key or B-Tree index that [`lookup_prefix`] searches on
+/// `table` for `cols`, or `None` if no key starts with `cols`.
+pub(crate) fn parent_lookup_range(
+    table: &TableSchema,
+    cols: &[usize],
+) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let matches_lead = |key: &[usize]| {
+        key.get(..cols.len())
+            .is_some_and(|lead| lead.iter().all(|k| cols.contains(k)))
+    };
+    let prefix = if table.has_pk_row_key() && matches_lead(&table.primary_key) {
+        row_prefix(table.id)
+    } else {
+        let idx = table.indexes.iter().find(|i| {
+            i.method == IndexMethod::BTree
+                && !i.is_expression_index()
+                && i.where_clause.is_none()
+                && matches_lead(&i.columns)
+        })?;
+        index_prefix(table.id, idx.id)
+    };
+    let end = next_prefix(&prefix);
+    Some((prefix, end))
+}
+
+/// Zero-allocation existence check for a single-column integer primary key directly on a snapshot,
+/// without reading overflow pages or copying row values.
+#[inline]
+pub(crate) fn snap_has_int_pk(
+    snap: &kvist_store::ReadSnapshot,
+    table_id: u32,
+    pk: i64,
+) -> SqlResult<bool> {
+    let key = encode_row_key_i64_stack(table_id, pk);
+    let mut end = [0u8; 15];
+    end[..14].copy_from_slice(&key);
+    let skip = |_: &mut kvist_store::ValueReader<'_>| Ok(Some(Vec::new()));
+    let mut found = false;
+    snap.for_each_in_range(
+        (Some(key.as_slice()), Some(end.as_slice())),
+        false,
+        Some(&skip),
+        |_, _| {
+            found = true;
+            Ok::<bool, SqlError>(false)
+        },
+    )
+    .map_err(|e| match e {
+        Ok(e) => SqlError::from(e),
+        Err(e) => e,
+    })?;
+    Ok(found)
+}
+
+/// Existence check for any key starting with `prefix` directly on a snapshot, without reading
+/// overflow pages or copying row values.
+#[inline]
+pub(crate) fn snap_has_prefix(snap: &kvist_store::ReadSnapshot, prefix: &[u8]) -> SqlResult<bool> {
+    let end = next_prefix(prefix);
+    let skip = |_: &mut kvist_store::ValueReader<'_>| Ok(Some(Vec::new()));
+    let mut found = false;
+    snap.for_each_in_range(
+        (Some(prefix), end.as_deref()),
+        false,
+        Some(&skip),
+        |_, _| {
+            found = true;
+            Ok::<bool, SqlError>(false)
+        },
+    )
+    .map_err(|e| match e {
+        Ok(e) => SqlError::from(e),
+        Err(e) => e,
+    })?;
+    Ok(found)
+}
+
+/// Search `odd` keys next to `prefix` for a matching parent row written by an older version.
+pub(crate) fn find_odd_key(
+    view: &dyn KvView,
+    table: &TableSchema,
+    (cols, vals): (&[usize], &[Value]),
+    prefix: &[u8],
+    odd: &mut OddKeys,
+) -> SqlResult<Option<Vec<u8>>> {
+    for (key, _) in odd.next_to(view, prefix, values_start(prefix))? {
+        // The statement may have changed or deleted the row since.
+        let Some(value) = view.kv_get(&key)? else {
+            continue;
+        };
+        let row = row_of(view, table, (&key, &value))?;
+        if row.is_some_and(|(_, row)| has_values(&row, cols, vals)) {
+            return Ok(Some(key));
+        }
+    }
+    Ok(None)
+}
+
+/// Standard `23503` violation for a row of `schema` missing its parent in `parent`.
+pub(crate) fn fk_violation(
+    schema: &TableSchema,
+    fk: &ForeignKeyConstraint,
+    parent: &TableSchema,
+    row: &[Value],
+) -> SqlError {
+    let constraint = fk.constraint_name(&schema.name);
+    let key = describe_key(schema, &fk.columns, row, false);
+    SqlError::foreign_key_violation(
+        format!(
+            "insert or update on table \"{}\" violates foreign key constraint \"{constraint}\"",
+            schema.name
+        ),
+        format!("Key {key} is not present in table \"{}\".", parent.name),
+        schema,
+        &constraint,
+    )
 }
 
 fn has_prefix(view: &dyn KvView, prefix: &[u8]) -> SqlResult<bool> {
@@ -202,17 +324,7 @@ fn find_key(
         if has_prefix(view, &prefix)? {
             return Ok(Some(prefix));
         }
-        for (key, _) in odd.next_to(view, &prefix, values_start(&prefix))? {
-            // The statement may have changed or deleted the row since.
-            let Some(value) = view.kv_get(&key)? else {
-                continue;
-            };
-            let row = row_of(view, table, (&key, &value))?;
-            if row.is_some_and(|(_, row)| has_values(&row, cols, vals)) {
-                return Ok(Some(key));
-            }
-        }
-        return Ok(None);
+        return find_odd_key(view, table, (cols, vals), &prefix, odd);
     }
     for (_, raw) in view.kv_scan_prefix(&row_prefix(table.id))? {
         interrupt.tick()?;
@@ -265,17 +377,7 @@ pub(crate) fn check_references<'a>(
                 false => None,
             };
             let Some(found) = found else {
-                let constraint = fk.constraint_name(&schema.name);
-                let key = describe_key(schema, &fk.columns, row, false);
-                return Err(SqlError::foreign_key_violation(
-                    format!(
-                        "insert or update on table \"{}\" violates foreign key constraint \"{constraint}\"",
-                        schema.name
-                    ),
-                    format!("Key {key} is not present in table \"{}\".", parent.name),
-                    schema,
-                    &constraint,
-                ));
+                return Err(fk_violation(schema, fk, &parent, row));
             };
             // The parent must not be deleted before this commits.
             effects
