@@ -1,6 +1,6 @@
 {
   "name": "@kvist/react",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Convex-grade React hooks, commit-aware optimistic updates, and live CommitId time-travel DevTools for KvistDB",
   "type": "module",
   "main": "./src/index.ts",
