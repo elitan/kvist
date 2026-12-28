@@ -655,3 +655,676 @@ fn an_empty_search_finds_nothing() {
         .is_empty()
     );
 }
+
+fn with_row_by_row<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_HNSW_ROW_BY_ROW.set(self.0);
+        }
+    }
+    let prev = FORCE_HNSW_ROW_BY_ROW.replace(true);
+    let _reset = Reset(prev);
+    f()
+}
+
+fn fresh_store() -> KvistStore {
+    KvistStore::open_with_io(
+        Arc::new(SimIo::new()),
+        Arc::new(SimIo::new()),
+        Arc::new(SystemClock),
+        StoreConfig::default(),
+    )
+    .unwrap()
+}
+
+/// Raw `(suffix, value)` pairs stored for `index_name` on `table_name`, with the
+/// `(PREFIX_VEC, table_id, index_id)` prefix stripped so two indexes can be compared byte-for-byte.
+fn index_bytes(store: &KvistStore, table_name: &str, index_name: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let snapshot: ReadSnapshot = store.read_branch("main").unwrap();
+    let schema = load_table(&snapshot, table_name).unwrap().unwrap();
+    let index = schema
+        .indexes
+        .iter()
+        .find(|i| i.name == index_name)
+        .unwrap();
+    let prefix = hnsw_index_prefix(schema.id, index.id);
+    snapshot
+        .kv_scan_prefix(&prefix)
+        .unwrap()
+        .into_iter()
+        .map(|(k, v)| (k[prefix.len()..].to_vec(), v))
+        .collect()
+}
+
+#[test]
+fn bulk_builder_writes_each_node_once_in_key_order_and_matches_row_by_row() {
+    let interrupt = Interrupt::default();
+    let mut empty = WriteBatch::new("main");
+    HnswBuilder::new(INDEX, VectorMetric::L2, &interrupt)
+        .finish(&mut empty)
+        .unwrap();
+    assert!(empty.is_empty());
+
+    for metric in METRICS {
+        let mut random = Random(101 + metric.tag() as u64);
+        let mut reference = Fixture::new(metric);
+        let mut builder = HnswBuilder::new(INDEX, metric, &interrupt);
+        let mut ref_batch = WriteBatch::new("main");
+        let dup_a = vec![0.25, -0.5, 0.75, -0.25, 0.5, -0.75];
+        let dup_b = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut count = 0usize;
+        for id in 0..400 {
+            if id % 11 == 0 {
+                continue;
+            }
+            let vec = match id % 10 {
+                1 => dup_a.clone(),
+                2 => dup_b.clone(),
+                _ => random.vector(6),
+            };
+            reference.insert_later(&mut ref_batch, id, vec.clone());
+            builder.insert(&key(id), &vec).unwrap();
+            count += 1;
+        }
+        reference.store.apply(ref_batch);
+
+        let mut bulk_batch = WriteBatch::new("main");
+        builder.finish(&mut bulk_batch).unwrap();
+
+        // Exactly 1 header + 1 entry per vector, all Puts in strictly ascending key order.
+        assert_eq!(bulk_batch.ops().len(), count + 1, "{metric:?}");
+        let keys: Vec<&[u8]> = bulk_batch
+            .ops()
+            .iter()
+            .map(|op| match op {
+                KvOp::Put { key, .. } => key.as_slice(),
+                KvOp::Delete { .. } | KvOp::DeleteRange { .. } => {
+                    panic!("unexpected delete in fresh build")
+                }
+            })
+            .collect();
+        assert!(
+            keys.windows(2).all(|w| w[0] < w[1]),
+            "{metric:?}: keys not strictly sorted"
+        );
+
+        let mut bulk_store = Memory::default();
+        bulk_store.apply(bulk_batch);
+        assert_eq!(
+            bulk_store.entries, reference.store.entries,
+            "{metric:?}: bulk graph bytes differ from row-by-row"
+        );
+        check_graph(&bulk_store, INDEX);
+    }
+}
+
+fn assert_create_index_parity_2k(opclass: &str, metric: VectorMetric) {
+    let store = fresh_store();
+    let mut session = Session::new(store.clone(), "main");
+    session
+        .execute_sql("CREATE TABLE vecs (id INT PRIMARY KEY, grp INT, active BOOL, emb VECTOR(8))")
+        .unwrap();
+
+    let mut random = Random(2026 + metric.tag() as u64);
+    let dup_a = "[0.25,-0.5,0.75,-0.25,0.5,-0.75,0.25,0.5]";
+    let dup_b = "[1,0,0,0,0,0,0,0]";
+    // Insert 2,200 rows with NULLs and exact duplicates, then delete ~200 rows before indexing.
+    for chunk_start in (0..2_200usize).step_by(200) {
+        let vals: Vec<String> = (chunk_start..chunk_start + 200)
+            .map(|id| {
+                let emb = match id % 10 {
+                    0 => "NULL".to_string(),
+                    1 => format!("'{dup_a}'"),
+                    2 => format!("'{dup_b}'"),
+                    _ => format!("'{:?}'", random.vector(8)),
+                };
+                format!("({id}, {}, {}, {emb})", id % 20, id % 3 != 0)
+            })
+            .collect();
+        session
+            .execute_sql(&format!("INSERT INTO vecs VALUES {}", vals.join(", ")))
+            .unwrap();
+    }
+    session
+        .execute_sql("DELETE FROM vecs WHERE id % 11 = 0")
+        .unwrap();
+
+    let live_count = session
+        .execute_sql("SELECT COUNT(*) FROM vecs")
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(live_count, Some(2_000));
+
+    session
+        .execute_sql(&format!(
+            "CREATE INDEX idx_bulk ON vecs USING hnsw (emb {opclass})"
+        ))
+        .unwrap();
+    with_row_by_row(|| {
+        session
+            .execute_sql(&format!(
+                "CREATE INDEX idx_ref ON vecs USING hnsw (emb {opclass})"
+            ))
+            .unwrap();
+    });
+
+    let bulk = index_bytes(&store, "vecs", "idx_bulk");
+    let reference = index_bytes(&store, "vecs", "idx_ref");
+    assert_eq!(
+        bulk, reference,
+        "{opclass}: stored HNSW entries differ from row-by-row build"
+    );
+
+    let snapshot: ReadSnapshot = store.read_branch("main").unwrap();
+    let schema = load_table(&snapshot, "vecs").unwrap().unwrap();
+    let idx = schema
+        .indexes
+        .iter()
+        .find(|i| i.name == "idx_bulk")
+        .unwrap();
+    check_graph(&snapshot, (schema.id, idx.id));
+
+    // Verify Recall@10 against exact brute-force scan across 15 queries.
+    let mut vectors: Vec<(Vec<u8>, Vec<f32>)> = Vec::new();
+    let prefix = nodes_prefix(schema.id, idx.id);
+    for (k, raw) in snapshot.kv_scan_prefix(&prefix).unwrap() {
+        let (v, _) = decode_entry(&raw, |_, _| {}).unwrap();
+        vectors.push((k[prefix.len()..].to_vec(), v));
+    }
+    let interrupt = Interrupt::default();
+    let mut hits = 0usize;
+    let queries = 15usize;
+    for _ in 0..queries {
+        let q = random.vector(8);
+        let got = hnsw_search(&snapshot, schema.id, idx.id, &q, 10, metric, &interrupt).unwrap();
+        let mut exact: Vec<(f64, &[u8])> = vectors
+            .iter()
+            .map(|(k, v)| (vector_distance(&q, v, metric).unwrap(), k.as_slice()))
+            .collect();
+        exact.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        let top10: BTreeSet<&[u8]> = exact.iter().take(10).map(|(_, k)| *k).collect();
+        hits += got
+            .iter()
+            .filter(|(k, _)| top10.contains(k.as_slice()))
+            .count();
+    }
+    let recall = hits as f64 / (queries * 10) as f64;
+    assert!(recall >= 0.95, "{opclass}: recall@10 {recall} < 0.95");
+}
+
+#[test]
+fn sql_create_index_parity_2k_l2() {
+    assert_create_index_parity_2k("vector_l2_ops", VectorMetric::L2);
+}
+
+#[test]
+fn sql_create_index_parity_2k_cosine() {
+    assert_create_index_parity_2k("vector_cosine_ops", VectorMetric::Cosine);
+}
+
+#[test]
+fn sql_create_index_parity_2k_ip() {
+    assert_create_index_parity_2k("vector_ip_ops", VectorMetric::InnerProduct);
+}
+
+#[test]
+fn sql_create_index_partial_wide_missing_default_tx_and_matview() {
+    let store = fresh_store();
+    let mut session = Session::new(store.clone(), "main");
+
+    // 1. Empty table & all-NULL table emit zero HNSW keys (not even a header).
+    session
+        .execute_sql("CREATE TABLE empty_v (id INT PRIMARY KEY, emb VECTOR(4))")
+        .unwrap();
+    session
+        .execute_sql("CREATE INDEX empty_bulk ON empty_v USING hnsw (emb)")
+        .unwrap();
+    with_row_by_row(|| {
+        session
+            .execute_sql("CREATE INDEX empty_ref ON empty_v USING hnsw (emb)")
+            .unwrap();
+    });
+    assert!(index_bytes(&store, "empty_v", "empty_bulk").is_empty());
+    assert_eq!(
+        index_bytes(&store, "empty_v", "empty_bulk"),
+        index_bytes(&store, "empty_v", "empty_ref")
+    );
+    session
+        .execute_sql("INSERT INTO empty_v VALUES (1, NULL), (2, NULL)")
+        .unwrap();
+    session
+        .execute_sql("CREATE INDEX nulls_bulk ON empty_v USING hnsw (emb)")
+        .unwrap();
+    assert!(index_bytes(&store, "empty_v", "nulls_bulk").is_empty());
+
+    // 2. Wide table + ADD COLUMN DEFAULT (catalog missing_value) + partial WHERE + tx overlay.
+    session
+        .execute_sql(
+            "CREATE TABLE wide_v (id INT PRIMARY KEY, pad TEXT, active BOOL, emb VECTOR(4))",
+        )
+        .unwrap();
+    let mut random = Random(77);
+    let pad = "p".repeat(4_096);
+    for id in 0..80 {
+        let emb = if id % 9 == 0 {
+            "NULL".to_string()
+        } else {
+            format!("'{:?}'", random.vector(4))
+        };
+        session
+            .execute_sql(&format!(
+                "INSERT INTO wide_v VALUES ({id}, '{pad}', {}, {emb})",
+                id % 2 == 0
+            ))
+            .unwrap();
+    }
+    session
+        .execute_sql("ALTER TABLE wide_v ADD COLUMN def_emb VECTOR(4) DEFAULT '[0.1,0.2,0.3,0.4]'")
+        .unwrap();
+
+    // Partial index parity.
+    session
+        .execute_sql("CREATE INDEX part_bulk ON wide_v USING hnsw (emb) WHERE active = true")
+        .unwrap();
+    with_row_by_row(|| {
+        session
+            .execute_sql("CREATE INDEX part_ref ON wide_v USING hnsw (emb) WHERE active = true")
+            .unwrap();
+    });
+    assert_eq!(
+        index_bytes(&store, "wide_v", "part_bulk"),
+        index_bytes(&store, "wide_v", "part_ref")
+    );
+
+    // Catalog missing_value default column parity.
+    session
+        .execute_sql("CREATE INDEX def_bulk ON wide_v USING hnsw (def_emb)")
+        .unwrap();
+    with_row_by_row(|| {
+        session
+            .execute_sql("CREATE INDEX def_ref ON wide_v USING hnsw (def_emb)")
+            .unwrap();
+    });
+    assert_eq!(
+        index_bytes(&store, "wide_v", "def_bulk"),
+        index_bytes(&store, "wide_v", "def_ref")
+    );
+
+    // Transaction with uncommitted inserts/updates/deletes + savepoint rollback.
+    session.execute_sql("BEGIN").unwrap();
+    session
+        .execute_sql("DELETE FROM wide_v WHERE id < 10")
+        .unwrap();
+    session
+        .execute_sql(&format!(
+            "INSERT INTO wide_v VALUES (200, '{pad}', true, '[0.9,0.1,0.2,0.3]', '[0.5,0.5,0.5,0.5]')"
+        ))
+        .unwrap();
+    session.execute_sql("SAVEPOINT sp").unwrap();
+    session
+        .execute_sql("CREATE INDEX tx_bulk ON wide_v USING hnsw (emb)")
+        .unwrap();
+    session.execute_sql("ROLLBACK TO sp").unwrap();
+    session
+        .execute_sql("CREATE INDEX tx_bulk ON wide_v USING hnsw (emb)")
+        .unwrap();
+    with_row_by_row(|| {
+        session
+            .execute_sql("CREATE INDEX tx_ref ON wide_v USING hnsw (emb)")
+            .unwrap();
+    });
+    session.execute_sql("COMMIT").unwrap();
+    assert_eq!(
+        index_bytes(&store, "wide_v", "tx_bulk"),
+        index_bytes(&store, "wide_v", "tx_ref")
+    );
+
+    // Subsequent DML on top of the bulk-built index keeps graph invariants intact.
+    session
+        .execute_sql(&format!(
+            "INSERT INTO wide_v VALUES (201, '{pad}', true, '[0.4,0.4,0.4,0.4]', '[0.1,0.2,0.3,0.4]')"
+        ))
+        .unwrap();
+    session
+        .execute_sql("UPDATE wide_v SET emb = '[0.8,0.8,0.8,0.8]' WHERE id = 200")
+        .unwrap();
+    session
+        .execute_sql("DELETE FROM wide_v WHERE id = 20")
+        .unwrap();
+    let snapshot: ReadSnapshot = store.read_branch("main").unwrap();
+    let schema = load_table(&snapshot, "wide_v").unwrap().unwrap();
+    let tx_idx = schema.indexes.iter().find(|i| i.name == "tx_bulk").unwrap();
+    check_graph(&snapshot, (schema.id, tx_idx.id));
+
+    // Materialized view REFRESH with HNSW index.
+    session
+        .execute_sql(
+            "CREATE MATERIALIZED VIEW mv_v AS SELECT id, emb FROM wide_v WHERE emb IS NOT NULL",
+        )
+        .unwrap();
+    session
+        .execute_sql("CREATE INDEX mv_idx ON mv_v USING hnsw (emb vector_cosine_ops)")
+        .unwrap();
+    session
+        .execute_sql("REFRESH MATERIALIZED VIEW mv_v")
+        .unwrap();
+    let snapshot: ReadSnapshot = store.read_branch("main").unwrap();
+    let mv_schema = load_table(&snapshot, "mv_v").unwrap().unwrap();
+    let mv_idx = mv_schema
+        .indexes
+        .iter()
+        .find(|i| i.name == "mv_idx")
+        .unwrap();
+    let keys = check_graph(&snapshot, (mv_schema.id, mv_idx.id));
+    let expected = session
+        .execute_sql("SELECT COUNT(*) FROM mv_v")
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap()
+        .unwrap() as usize;
+    assert_eq!(keys.len(), expected);
+}
+
+#[test]
+fn cancel_and_statement_timeout_stop_build_within_100ms() {
+    use std::time::{Duration, Instant};
+
+    let store = fresh_store();
+    let mut setup = Session::new(store.clone(), "main");
+    setup
+        .execute_sql("CREATE TABLE big_v (id INT PRIMARY KEY, emb VECTOR(64))")
+        .unwrap();
+    let mut random = Random(999);
+    for chunk_start in (0..1_200usize).step_by(100) {
+        let vals: Vec<String> = (chunk_start..chunk_start + 100)
+            .map(|id| format!("({id}, '{:?}')", random.vector(64)))
+            .collect();
+        setup
+            .execute_sql(&format!("INSERT INTO big_v VALUES {}", vals.join(", ")))
+            .unwrap();
+    }
+
+    // 1. Explicit cancellation stops within 100 ms and leaves no partial index.
+    let mut session = Session::new(store.clone(), "main");
+    let cancel = session.interrupt();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5));
+        let sent = Instant::now();
+        cancel.cancel();
+        let _ = tx.send(sent);
+    });
+    let err = session
+        .execute_sql("CREATE INDEX cancel_idx ON big_v USING hnsw (emb)")
+        .expect_err("expected cancel error");
+    let cancel_sent = rx.recv().unwrap();
+    handle.join().unwrap();
+    let after_cancel = cancel_sent.elapsed();
+    assert_eq!(err.sqlstate(), "57014", "unexpected error: {err}");
+    assert!(
+        after_cancel < Duration::from_millis(100),
+        "cancel took {after_cancel:?} (> 100 ms)"
+    );
+    let snapshot: ReadSnapshot = store.read_branch("main").unwrap();
+    let schema = load_table(&snapshot, "big_v").unwrap().unwrap();
+    assert!(
+        schema.indexes.is_empty(),
+        "canceled build left index behind"
+    );
+
+    // 2. statement_timeout stops within 100 ms past the deadline and leaves no partial index.
+    let mut timeout_session = Session::new(store.clone(), "main");
+    timeout_session
+        .execute_sql("SET statement_timeout = '5ms'")
+        .unwrap();
+    let started = Instant::now();
+    let err = timeout_session
+        .execute_sql("CREATE INDEX timeout_idx ON big_v USING hnsw (emb)")
+        .expect_err("expected statement_timeout error");
+    let elapsed = started.elapsed();
+    assert_eq!(err.sqlstate(), "57014", "unexpected error: {err}");
+    assert!(
+        elapsed < Duration::from_millis(105),
+        "statement_timeout took {elapsed:?} (> 100 ms past 5 ms deadline)"
+    );
+    let snapshot: ReadSnapshot = store.read_branch("main").unwrap();
+    let schema = load_table(&snapshot, "big_v").unwrap().unwrap();
+    assert!(
+        schema.indexes.is_empty(),
+        "timed-out build left index behind"
+    );
+}
+
+#[test]
+fn build_does_not_hold_write_lock_for_other_tables() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let store = fresh_store();
+    let mut setup = Session::new(store.clone(), "main");
+    setup
+        .execute_sql(
+            "CREATE TABLE hnsw_t (id INT PRIMARY KEY, emb VECTOR(64));
+             CREATE TABLE other_t (id INT PRIMARY KEY);",
+        )
+        .unwrap();
+    let mut random = Random(555);
+    for chunk_start in (0..1_000usize).step_by(100) {
+        let vals: Vec<String> = (chunk_start..chunk_start + 100)
+            .map(|id| format!("({id}, '{:?}')", random.vector(64)))
+            .collect();
+        setup
+            .execute_sql(&format!("INSERT INTO hnsw_t VALUES {}", vals.join(", ")))
+            .unwrap();
+    }
+
+    let done = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let done_writer = Arc::clone(&done);
+    let start_writer = Arc::clone(&start);
+    let writer_store = store.clone();
+    let writer = std::thread::spawn(move || {
+        let mut s = Session::new(writer_store, "main");
+        let mut commits_during_build = 0usize;
+        let mut worst_commit = Duration::ZERO;
+        start_writer.wait();
+        for id in 0..200 {
+            if done_writer.load(Ordering::Acquire) {
+                break;
+            }
+            let t0 = Instant::now();
+            s.execute_sql(&format!("INSERT INTO other_t VALUES ({id})"))
+                .unwrap();
+            let dt = t0.elapsed();
+            if !done_writer.load(Ordering::Acquire) {
+                commits_during_build += 1;
+                worst_commit = worst_commit.max(dt);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (commits_during_build, worst_commit)
+    });
+
+    let mut builder = Session::new(store.clone(), "main");
+    start.wait();
+    builder
+        .execute_sql("CREATE INDEX hnsw_t_idx ON hnsw_t USING hnsw (emb)")
+        .unwrap();
+    done.store(true, Ordering::Release);
+
+    let (commits_during_build, worst_commit) = writer.join().unwrap();
+    assert!(
+        commits_during_build >= 1,
+        "other client could not commit during HNSW build"
+    );
+    assert!(
+        worst_commit < Duration::from_millis(200),
+        "other client waited {worst_commit:?} during HNSW build"
+    );
+}
+
+#[test]
+fn cancel_stops_build_during_finish() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let store = fresh_store();
+    let mut setup = Session::new(store.clone(), "main");
+    setup
+        .execute_sql("CREATE TABLE fin_v (id INT PRIMARY KEY, emb VECTOR(8))")
+        .unwrap();
+    let mut random = Random(1234);
+    for chunk_start in (0..2_500usize).step_by(250) {
+        let vals: Vec<String> = (chunk_start..chunk_start + 250)
+            .map(|id| format!("({id}, '{:?}')", random.vector(8)))
+            .collect();
+        setup
+            .execute_sql(&format!("INSERT INTO fin_v VALUES {}", vals.join(", ")))
+            .unwrap();
+    }
+
+    let mut session = Session::new(store.clone(), "main");
+    let cancel = session.interrupt();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_hook = Arc::clone(&seen);
+    let cancel_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let cancel_at_hook = Arc::clone(&cancel_at);
+
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            ON_HNSW_FINISH_NODE.set(None);
+        }
+    }
+    let _clear = ClearHook;
+    ON_HNSW_FINISH_NODE.set(Some(Box::new(move || {
+        let done = seen_hook.fetch_add(1, Ordering::Relaxed);
+        if done == 100 {
+            *cancel_at_hook.lock().unwrap() = Some(Instant::now());
+            cancel.cancel();
+        }
+    })));
+
+    let err = session
+        .execute_sql("CREATE INDEX fin_idx ON fin_v USING hnsw (emb)")
+        .expect_err("expected cancel error during finish");
+    assert_eq!(err.sqlstate(), "57014", "unexpected error: {err}");
+    let after_cancel = cancel_at
+        .lock()
+        .unwrap()
+        .expect("finish hook did not fire")
+        .elapsed();
+    let encoded = seen.load(Ordering::Relaxed);
+    assert!(
+        encoded < 2_000,
+        "cancel did not stop mid-finish (encoded {encoded} / 2500 nodes)"
+    );
+    assert!(
+        after_cancel < Duration::from_millis(100),
+        "cancel during finish took {after_cancel:?} (> 100 ms)"
+    );
+
+    let snapshot: ReadSnapshot = store.read_branch("main").unwrap();
+    let schema = load_table(&snapshot, "fin_v").unwrap().unwrap();
+    assert!(
+        schema.indexes.is_empty(),
+        "canceled finish left index behind"
+    );
+    let leftover = snapshot.kv_scan_prefix(&[PREFIX_VEC]).unwrap();
+    assert!(
+        leftover.is_empty(),
+        "canceled finish left vector keys behind"
+    );
+}
+
+#[test]
+fn sql_hnsw_after_truncate_drop_and_refresh_in_same_tx() {
+    let store = fresh_store();
+    let mut session = Session::new(store.clone(), "main");
+    let mut random = Random(438);
+
+    session
+        .execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, emb VECTOR(4));
+             CREATE INDEX t_idx ON t USING hnsw (emb vector_cosine_ops);",
+        )
+        .unwrap();
+    let initial: Vec<String> = (0..60)
+        .map(|id| format!("({id}, '{:?}')", random.vector(4)))
+        .collect();
+    session
+        .execute_sql(&format!("INSERT INTO t VALUES {}", initial.join(", ")))
+        .unwrap();
+    session
+        .execute_sql(
+            "CREATE MATERIALIZED VIEW mv AS SELECT id, emb FROM t;
+             CREATE INDEX mv_idx ON mv USING hnsw (emb vector_cosine_ops);",
+        )
+        .unwrap();
+
+    // TRUNCATE + re-insert + DROP/CREATE INDEX + REFRESH MATERIALIZED VIEW in one transaction.
+    let replacement: Vec<String> = (100..140)
+        .map(|id| format!("({id}, '{:?}')", random.vector(4)))
+        .collect();
+    session.execute_sql("BEGIN").unwrap();
+    session.execute_sql("TRUNCATE t").unwrap();
+    session
+        .execute_sql(&format!("INSERT INTO t VALUES {}", replacement.join(", ")))
+        .unwrap();
+    session.execute_sql("DROP INDEX t_idx").unwrap();
+    session
+        .execute_sql("CREATE INDEX t_idx ON t USING hnsw (emb vector_cosine_ops)")
+        .unwrap();
+    session.execute_sql("REFRESH MATERIALIZED VIEW mv").unwrap();
+    // Query inside the transaction before commit must see only the replacement rows.
+    let in_tx = session
+        .execute_sql("SELECT id FROM t ORDER BY emb <=> '[1,0,0,0]' LIMIT 5")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(in_tx.rows.len(), 5);
+    assert!(
+        in_tx
+            .rows
+            .iter()
+            .all(|r| r[0].as_i64().unwrap().unwrap() >= 100)
+    );
+    session.execute_sql("COMMIT").unwrap();
+
+    let snapshot: ReadSnapshot = store.read_branch("main").unwrap();
+    let t_schema = load_table(&snapshot, "t").unwrap().unwrap();
+    let t_idx = t_schema.indexes.iter().find(|i| i.name == "t_idx").unwrap();
+    let t_keys = check_graph(&snapshot, (t_schema.id, t_idx.id));
+    assert_eq!(t_keys.len(), 40);
+
+    let mv_schema = load_table(&snapshot, "mv").unwrap().unwrap();
+    let mv_idx = mv_schema
+        .indexes
+        .iter()
+        .find(|i| i.name == "mv_idx")
+        .unwrap();
+    let mv_keys = check_graph(&snapshot, (mv_schema.id, mv_idx.id));
+    assert_eq!(mv_keys.len(), 40);
+
+    // Re-creating after TRUNCATE with zero new rows in the same transaction produces an empty graph.
+    session.execute_sql("BEGIN").unwrap();
+    session.execute_sql("TRUNCATE t").unwrap();
+    session.execute_sql("DROP INDEX t_idx").unwrap();
+    session
+        .execute_sql("CREATE INDEX t_idx ON t USING hnsw (emb vector_cosine_ops)")
+        .unwrap();
+    session.execute_sql("COMMIT").unwrap();
+    assert!(index_bytes(&store, "t", "t_idx").is_empty());
+
+    // Refreshing the materialized view to empty also clears its HNSW graph cleanly.
+    session.execute_sql("REFRESH MATERIALIZED VIEW mv").unwrap();
+    assert!(index_bytes(&store, "mv", "mv_idx").is_empty());
+}
