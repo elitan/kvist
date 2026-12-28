@@ -10,6 +10,7 @@ use kvist_store::{AdvisoryKey, KvistStore, StoreError, TableLockMode};
 
 use crate::commit::{Guard, LockSet};
 use crate::error::{SqlError, SqlResult};
+use crate::memory::DEFAULT_WORK_MEM_BYTES;
 
 /// How much work is done between two looks at the clock: one step of a long calculation is 1.
 const WORK_PER_CHECK: usize = 1 << 20;
@@ -77,6 +78,10 @@ pub struct SessionLimits {
     pub max_transaction_timeout: Option<Duration>,
     pub default_lock_timeout: Option<Duration>,
     pub max_lock_timeout: Option<Duration>,
+    /// Optional default `work_mem` in bytes for this session.
+    pub default_work_mem_bytes: Option<u64>,
+    /// Optional non-overridable upper ceiling on `work_mem` in bytes for this session.
+    pub max_work_mem_bytes: Option<u64>,
 }
 
 impl SessionLimits {
@@ -92,6 +97,8 @@ impl SessionLimits {
             max_transaction_timeout: None,
             default_lock_timeout: None,
             max_lock_timeout: None,
+            default_work_mem_bytes: None,
+            max_work_mem_bytes: None,
         }
     }
 
@@ -169,6 +176,38 @@ impl SessionLimits {
             },
         }
     }
+
+    /// Resolve effective display `work_mem` bytes (`SHOW` / `current_setting` / `set_config`),
+    /// returning `(effective_bytes, clamped)`.
+    /// `configured_bytes` is `None` when the client has not explicitly set `work_mem`.
+    pub(crate) fn effective_work_mem_bytes(&self, configured_bytes: Option<u64>) -> (u64, bool) {
+        let explicit_default = self.default_work_mem_bytes.filter(|&b| b > 0);
+        let max_bytes = self.max_work_mem_bytes.filter(|&b| b > 0);
+        match (configured_bytes, max_bytes) {
+            (Some(v), Some(cap)) if v > cap => (cap, true),
+            (Some(v), _) => (v, false),
+            (None, Some(cap)) => (explicit_default.map_or(cap, |d| d.min(cap)), true),
+            (None, None) => match explicit_default {
+                Some(d) => (d, true),
+                None => (DEFAULT_WORK_MEM_BYTES, false),
+            },
+        }
+    }
+
+    /// Resolve the hard per-query `work_mem` enforcement cap in bytes (`0` = unlimited).
+    ///
+    /// Standalone `kvistdb` / `BranchTier::Protected` runs without a hard per-query cap unless
+    /// the client explicitly set `work_mem` or a server default/ceiling applies.
+    pub(crate) fn enforced_work_mem_bytes(&self, configured_bytes: Option<u64>) -> u64 {
+        let explicit_default = self.default_work_mem_bytes.filter(|&b| b > 0);
+        let max_bytes = self.max_work_mem_bytes.filter(|&b| b > 0);
+        match (configured_bytes, max_bytes) {
+            (Some(v), Some(cap)) => v.min(cap),
+            (Some(v), None) => v,
+            (None, Some(cap)) => explicit_default.map_or(cap, |d| d.min(cap)),
+            (None, None) => explicit_default.unwrap_or(0),
+        }
+    }
 }
 
 /// Format a timeout duration in milliseconds in PostgreSQL's canonical `SHOW` style.
@@ -198,6 +237,7 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 #[derive(Default)]
 struct RunState {
     running: bool,
+    generation: u64,
     wake: Option<Wake>,
 }
 
@@ -210,6 +250,8 @@ pub struct Interrupt {
     /// It is made of several steps, which don't start and finish on their own.
     in_steps: AtomicBool,
     cancelled: AtomicBool,
+    /// Running statement was proactively shed under global query memory pressure (`53200`).
+    oom_shed: AtomicBool,
     /// The whole session has to end. Never cleared.
     terminated: AtomicBool,
     /// When the statement last found its lock taken: milliseconds since `epoch()`, 0 = never.
@@ -401,6 +443,42 @@ impl Interrupt {
         was_running
     }
 
+    /// Current statement generation token (monotonically incremented by [`Self::start`]).
+    pub(crate) fn current_generation(&self) -> u64 {
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    /// Proactively shed the running statement due to global query memory pressure (`53200`).
+    /// Unlike [`Self::terminate`], the session remains usable for subsequent queries.
+    pub fn shed_for_oom(&self) {
+        self.shed_for_oom_generation(0);
+    }
+
+    /// Generation-gated variant of [`Self::shed_for_oom`]: when `expected_gen != 0`, only fires
+    /// if the exact statement identified by `expected_gen` is still running, preventing a late
+    /// shed from killing a subsequent innocent statement on the same session.
+    pub(crate) fn shed_for_oom_generation(&self, expected_gen: u64) {
+        let wake = {
+            let state = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            if expected_gen != 0 && (!state.running || state.generation != expected_gen) {
+                return;
+            }
+            self.oom_shed.store(true, Ordering::Release);
+            state.wake.clone()
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    /// Returns `true` if the running statement was marked shed due to OOM pressure.
+    pub fn is_oom_shed(&self) -> bool {
+        self.oom_shed.load(Ordering::Acquire)
+    }
+
     /// Stop the running statement and make every later one fail. The connection's owner ends the
     /// session once it sees `is_terminated`.
     pub fn terminate(&self) {
@@ -485,9 +563,9 @@ impl Interrupt {
         tx_deadline: u64,
         lock_timeout: u64,
         client_interval: u64,
-    ) {
+    ) -> u64 {
         if self.in_steps.load(Ordering::Relaxed) {
-            return;
+            return self.current_generation();
         }
         let after = |ms| match ms {
             0 => 0,
@@ -500,7 +578,11 @@ impl Interrupt {
             (self.next_look).store(after(client_interval), Ordering::Relaxed);
         }
         self.lock_timeout.store(lock_timeout, Ordering::Relaxed);
-        self.running.lock().unwrap().running = true;
+        self.oom_shed.store(false, Ordering::Release);
+        let mut state = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1).max(1);
+        state.running = true;
+        state.generation
     }
 
     pub(crate) fn finish(&self) {
@@ -511,6 +593,7 @@ impl Interrupt {
         let mut state = self.running.lock().unwrap_or_else(|e| e.into_inner());
         state.running = false;
         self.cancelled.store(false, Ordering::Release);
+        self.oom_shed.store(false, Ordering::Release);
         self.deadline.store(0, Ordering::Relaxed);
         self.tx_deadline.store(0, Ordering::Relaxed);
         self.next_look.store(0, Ordering::Relaxed);
@@ -532,6 +615,11 @@ impl Interrupt {
         }
         if self.cancelled.load(Ordering::Acquire) {
             return stop("user request");
+        }
+        if self.oom_shed.load(Ordering::Acquire) {
+            return Err(SqlError::out_of_memory(
+                "out of memory: standard-branch query shed due to global query memory pressure",
+            ));
         }
         let deadline = self.deadline.load(Ordering::Relaxed);
         let tx_deadline = self.tx_deadline.load(Ordering::Relaxed);

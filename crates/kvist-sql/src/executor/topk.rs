@@ -316,6 +316,7 @@ impl Session {
         let names: Vec<(Option<String>, String)> =
             cols.iter().map(|c| (None, c.name.clone())).collect();
         let types: Vec<DataType> = cols.iter().map(|c| c.data_type.clone()).collect();
+        let mut sort_mem = crate::memory::MemoryReservation::new();
         let mut keyed = Vec::with_capacity(rows.len());
         for row in rows {
             self.interrupt.tick()?;
@@ -338,6 +339,9 @@ impl Session {
                     _ => value,
                 });
             }
+            sort_mem.try_grow_with(|| {
+                crate::memory::estimate_row_bytes(&keys) + crate::memory::estimate_row_bytes(&row)
+            })?;
             keyed.push((keys, row));
         }
         keyed.sort_by(|(a, _), (b, _)| compare_order_keys(a, b, order_by));

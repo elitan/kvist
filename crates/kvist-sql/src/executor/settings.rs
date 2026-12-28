@@ -18,6 +18,9 @@ pub(super) struct Settings {
     version: u64,
     /// The time zone that belongs to a name, so that it is not looked up for every statement.
     zone: RefCell<Option<(String, Option<Arc<SessionZone>>)>>,
+    /// Parsed `work_mem` bytes cached by `version` so statements never re-parse or hash-lookup
+    /// `"work_mem"` on every query.
+    work_mem_cache: Cell<Option<(u64, Option<u64>)>>,
 }
 
 impl Deref for Settings {
@@ -47,6 +50,7 @@ impl FromIterator<(String, String)> for Settings {
             values: settings.into_iter().collect(),
             version: 0,
             zone: RefCell::default(),
+            work_mem_cache: Cell::new(None),
         }
     }
 }
@@ -87,6 +91,22 @@ impl Settings {
             }
         }
     }
+
+    /// Cached parsed `work_mem` bytes (`None` if not explicitly configured on this session).
+    pub(super) fn parsed_work_mem_bytes(&self) -> SqlResult<Option<u64>> {
+        if let Some((ver, cached)) = self.work_mem_cache.get()
+            && ver == self.version
+        {
+            return Ok(cached);
+        }
+        let parsed = self
+            .values
+            .get("work_mem")
+            .map(|v| crate::memory::parse_work_mem_bytes(v))
+            .transpose()?;
+        self.work_mem_cache.set(Some((self.version, parsed)));
+        Ok(parsed)
+    }
 }
 
 impl Session {
@@ -106,7 +126,7 @@ impl Session {
     pub fn set_at_startup(&mut self, name: &str, value: &str) -> SqlResult<()> {
         let name = name.to_ascii_lowercase();
         check_startup_name(&name)?;
-        let value = match is_duration(&name) {
+        let value = match is_duration(&name) || name == "work_mem" {
             true => value.trim_matches('\''),
             false => value,
         };
@@ -143,6 +163,10 @@ impl Session {
             }
             "kvist.track_reads" => drop(parse_bool_setting(trimmed)?),
             "default_text_search_config" => tsearch::Config::check_default(trimmed)?,
+            "work_mem" => {
+                let bytes = crate::memory::parse_work_mem_bytes(trimmed)?;
+                return Ok(crate::memory::format_bytes_pg(bytes));
+            }
             _ if is_duration(name) => drop(parse_duration_ms(name, trimmed)?),
             _ if trgm::is_threshold(name) => drop(trgm::parse_threshold(name, value)?),
             _ => {
@@ -222,6 +246,39 @@ impl Session {
     /// Configure server-enforced branch tier & timeout limits on this session.
     pub fn set_limits(&mut self, limits: SessionLimits) {
         self.limits = limits;
+    }
+
+    /// Optional shared [`crate::memory::GlobalMemoryBudget`] attached to this session.
+    pub fn memory_budget(&self) -> Option<&Arc<crate::memory::GlobalMemoryBudget>> {
+        self.memory_budget.as_ref()
+    }
+
+    /// Attach or replace the shared [`crate::memory::GlobalMemoryBudget`] on this session.
+    pub fn set_memory_budget(&mut self, budget: Option<Arc<crate::memory::GlobalMemoryBudget>>) {
+        self.memory_budget = budget;
+        self.reusable_budget = None;
+    }
+
+    /// Effective `work_mem` in bytes for display (`SHOW` / `current_setting`), applying any
+    /// server-enforced ceiling in `self.limits`.
+    pub fn effective_work_mem_bytes(&self) -> SqlResult<u64> {
+        let configured = self.settings.parsed_work_mem_bytes()?;
+        Ok(self.limits.effective_work_mem_bytes(configured).0)
+    }
+
+    /// Hard per-query `work_mem` enforcement cap in bytes (`0` = unlimited until the client
+    /// explicitly sets `work_mem` or a server ceiling/default applies).
+    pub(super) fn enforced_work_mem_bytes(&self) -> SqlResult<u64> {
+        let configured = self.settings.parsed_work_mem_bytes()?;
+        Ok(self.limits.enforced_work_mem_bytes(configured))
+    }
+
+    /// Effective display string for `work_mem` (`SHOW`, `current_setting`, `set_config`),
+    /// returning the clamped canonical PostgreSQL size string.
+    pub(super) fn effective_work_mem_display(&self, raw: Option<&str>) -> String {
+        let configured = raw.and_then(|v| crate::memory::parse_work_mem_bytes(v).ok());
+        let (effective, _clamped) = self.limits.effective_work_mem_bytes(configured);
+        crate::memory::format_bytes_pg(effective)
     }
 
     /// Effective timeout in milliseconds for one of the managed timeout GUCs (`statement_timeout`,

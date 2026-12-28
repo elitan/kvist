@@ -175,6 +175,7 @@ pub(super) struct InList {
     keys: JoinKeys,
     values: HashSet<HashableValue>,
     has_null: bool,
+    _mem: crate::memory::MemoryReservation,
 }
 
 impl InList {
@@ -183,12 +184,24 @@ impl InList {
             keys,
             values: HashSet::with_capacity(qr.rows.len()),
             has_null: false,
+            _mem: crate::memory::MemoryReservation::new(),
         };
+        let tracking = crate::memory::is_tracking_active();
         for r in &qr.rows {
             interrupt.tick()?;
             match &r[0] {
                 Value::Null => new.has_null = true,
-                v => drop(new.values.insert(keys.key(v))),
+                v => {
+                    let k = keys.key(v);
+                    let bytes = if tracking {
+                        crate::memory::estimate_hashable_bytes(&k) + 8
+                    } else {
+                        0
+                    };
+                    if new.values.insert(k) && tracking {
+                        new._mem.try_grow(bytes)?;
+                    }
+                }
             }
         }
         Ok(new)
@@ -215,6 +228,7 @@ pub(super) struct RowList {
     /// Those without NULL.
     rows: HashSet<Vec<HashableValue>>,
     with_null: HashSet<Vec<HashableValue>>,
+    _mem: crate::memory::MemoryReservation,
 }
 
 impl RowList {
@@ -223,14 +237,24 @@ impl RowList {
             keys,
             rows: HashSet::with_capacity(qr.rows.len()),
             with_null: HashSet::new(),
+            _mem: crate::memory::MemoryReservation::new(),
         };
+        let tracking = crate::memory::is_tracking_active();
         for row in &qr.rows {
             interrupt.tick()?;
             let key = new.key(row);
-            match row.iter().any(Value::is_null) {
+            let bytes = if tracking {
+                crate::memory::estimate_group_key_bytes(&key) + 8
+            } else {
+                0
+            };
+            let inserted = match row.iter().any(Value::is_null) {
                 true => new.with_null.insert(key),
                 false => new.rows.insert(key),
             };
+            if inserted && tracking {
+                new._mem.try_grow(bytes)?;
+            }
         }
         Ok(new)
     }
@@ -488,7 +512,10 @@ impl Session {
             Ok(result) => return Ok(Some(result)),
             Err(e) => e,
         };
-        if matches!(e, SqlError::ColumnNotRead { .. } | SqlError::Store(_)) {
+        if matches!(
+            e,
+            SqlError::ColumnNotRead { .. } | SqlError::Store(_) | SqlError::OutOfMemory(_)
+        ) {
             return Err(e);
         }
         self.interrupt.check()?;

@@ -1354,27 +1354,191 @@ fn domain_plpgsql_null_assignment_and_out_params_and_returns_table() {
 }
 
 #[test]
-fn domain_column_uses_v2_table_format_for_fail_closed_downgrade() {
+fn domain_column_uses_v3_table_format_for_fail_closed_downgrade() {
     let (st, mut s) = session(
         "CREATE DOMAIN pos_num AS INT CHECK (VALUE > 0);
-         CREATE TABLE v2_dom (id INT PRIMARY KEY, n pos_num);",
+         CREATE TABLE v3_dom (id INT PRIMARY KEY, n pos_num);",
     );
 
-    let key = kvist_sql::catalog::table_catalog_key_in_schema("public", "v2_dom");
-    let raw = st.get("main", &key).unwrap().unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let key = kvist_sql::catalog::table_catalog_key_in_schema("public", "v3_dom");
+    let raw_json = |st: &KvistStore| -> serde_json::Value {
+        let raw = st.get("main", &key).unwrap().unwrap();
+        serde_json::from_slice(&raw).unwrap()
+    };
+
+    // 1. Domain table uses v3 (`"stored_columns"`, no `"columns"`, `"min_version": 3`) so both
+    //    v0.3.2 and v0.3.3 fail closed instead of silently skipping domain constraints.
+    let json = raw_json(&st);
     assert!(
         json.get("columns").is_none(),
         "tables with domain columns must omit v1 `columns` so v0.3.2 fails closed"
     );
     assert!(json.get("stored_columns").is_some());
-    assert_eq!(json.get("min_version"), Some(&serde_json::json!(2)));
+    assert_eq!(json.get("min_version"), Some(&serde_json::json!(3)));
 
-    // Dropping the domain column restores v1 `columns` format cleanly
-    run(&mut s, "ALTER TABLE v2_dom DROP COLUMN n;");
-    let raw_after = st.get("main", &key).unwrap().unwrap();
-    let json_after: serde_json::Value = serde_json::from_slice(&raw_after).unwrap();
-    assert!(json_after.get("columns").is_some());
-    assert!(json_after.get("stored_columns").is_none());
-    assert!(json_after.get("min_version").is_none());
+    // 2. Adding a catalog-stored missing default and then clearing it via TRUNCATE keeps v3.
+    run(&mut s, "INSERT INTO v3_dom VALUES (1, 10);");
+    run(
+        &mut s,
+        "ALTER TABLE v3_dom ADD COLUMN tag TEXT DEFAULT 'ok';",
+    );
+    let with_missing = raw_json(&st);
+    assert!(with_missing.get("columns").is_none());
+    assert!(with_missing.get("stored_columns").is_some());
+    assert_eq!(with_missing.get("min_version"), Some(&serde_json::json!(3)));
+
+    run(&mut s, "TRUNCATE v3_dom;");
+    let after_truncate = raw_json(&st);
+    assert!(after_truncate.get("columns").is_none());
+    assert!(after_truncate.get("stored_columns").is_some());
+    assert_eq!(
+        after_truncate.get("min_version"),
+        Some(&serde_json::json!(3))
+    );
+
+    // 3. Toggling RLS on a domain table keeps v3.
+    run(&mut s, "ALTER TABLE v3_dom ENABLE ROW LEVEL SECURITY;");
+    assert_eq!(
+        raw_json(&st).get("min_version"),
+        Some(&serde_json::json!(3))
+    );
+    run(&mut s, "ALTER TABLE v3_dom DISABLE ROW LEVEL SECURITY;");
+    assert_eq!(
+        raw_json(&st).get("min_version"),
+        Some(&serde_json::json!(3))
+    );
+
+    // 4. Dropping the domain column while RLS is enabled downgrades v3 -> v2, and disabling RLS
+    //    afterwards restores v1 (`"columns"`, no `"min_version"`).
+    run(&mut s, "ALTER TABLE v3_dom ENABLE ROW LEVEL SECURITY;");
+    run(&mut s, "ALTER TABLE v3_dom DROP COLUMN n;");
+    let rls_only = raw_json(&st);
+    assert!(rls_only.get("columns").is_none());
+    assert!(rls_only.get("stored_columns").is_some());
+    assert_eq!(rls_only.get("min_version"), Some(&serde_json::json!(2)));
+
+    run(&mut s, "ALTER TABLE v3_dom DISABLE ROW LEVEL SECURITY;");
+    let v1_after_drop = raw_json(&st);
+    assert!(v1_after_drop.get("columns").is_some());
+    assert!(v1_after_drop.get("stored_columns").is_none());
+    assert!(v1_after_drop.get("min_version").is_none());
+
+    // 5. ALTER TABLE ADD COLUMN (domain) upgrades v1 -> v3, and ALTER COLUMN TYPE back to INT
+    //    downgrades v3 -> v1 (or v3 -> v2 if RLS is enabled).
+    run(&mut s, "ALTER TABLE v3_dom ADD COLUMN m pos_num;");
+    let re_added = raw_json(&st);
+    assert!(re_added.get("columns").is_none());
+    assert!(re_added.get("stored_columns").is_some());
+    assert_eq!(re_added.get("min_version"), Some(&serde_json::json!(3)));
+
+    run(&mut s, "ALTER TABLE v3_dom ENABLE ROW LEVEL SECURITY;");
+    run(&mut s, "ALTER TABLE v3_dom ALTER COLUMN m TYPE INT;");
+    let retyped_with_rls = raw_json(&st);
+    assert!(retyped_with_rls.get("columns").is_none());
+    assert!(retyped_with_rls.get("stored_columns").is_some());
+    assert_eq!(
+        retyped_with_rls.get("min_version"),
+        Some(&serde_json::json!(2))
+    );
+
+    run(&mut s, "ALTER TABLE v3_dom DISABLE ROW LEVEL SECURITY;");
+    run(&mut s, "ALTER TABLE v3_dom ALTER COLUMN m TYPE pos_num;");
+    assert_eq!(
+        raw_json(&st).get("min_version"),
+        Some(&serde_json::json!(3))
+    );
+    run(&mut s, "ALTER TABLE v3_dom ALTER COLUMN m TYPE INT;");
+    let retyped_plain = raw_json(&st);
+    assert!(retyped_plain.get("columns").is_some());
+    assert!(retyped_plain.get("stored_columns").is_none());
+    assert!(retyped_plain.get("min_version").is_none());
+
+    // 6. Two domain columns: dropping only one keeps v3; dropping the last restores v1.
+    run(
+        &mut s,
+        "CREATE TABLE v3_two (id INT PRIMARY KEY, a pos_num, b pos_num);",
+    );
+    let two_key = kvist_sql::catalog::table_catalog_key_in_schema("public", "v3_two");
+    let table_json = |st: &KvistStore, name: &str| -> serde_json::Value {
+        let k = kvist_sql::catalog::table_catalog_key_in_schema("public", name);
+        serde_json::from_slice(&st.get("main", &k).unwrap().unwrap()).unwrap()
+    };
+    assert_eq!(
+        table_json(&st, "v3_two").get("min_version"),
+        Some(&serde_json::json!(3))
+    );
+    run(&mut s, "ALTER TABLE v3_two DROP COLUMN a;");
+    let one_left =
+        serde_json::from_slice::<serde_json::Value>(&st.get("main", &two_key).unwrap().unwrap())
+            .unwrap();
+    assert!(one_left.get("columns").is_none());
+    assert!(one_left.get("stored_columns").is_some());
+    assert_eq!(one_left.get("min_version"), Some(&serde_json::json!(3)));
+    run(&mut s, "ALTER TABLE v3_two DROP COLUMN b;");
+    let none_left = table_json(&st, "v3_two");
+    assert!(none_left.get("columns").is_some());
+    assert!(none_left.get("stored_columns").is_none());
+    assert!(none_left.get("min_version").is_none());
+
+    // 7. Array domain column (`pos_num[]`), domain-over-domain, CTAS (WITH DATA / WITH NO DATA /
+    //    cast), materialized view, and CREATE TABLE (LIKE ...) all emit v3 (`"stored_columns"` +
+    //    `"min_version": 3`).
+    run(&mut s, "ALTER TABLE v3_dom ALTER COLUMN m TYPE pos_num;");
+    run(&mut s, "INSERT INTO v3_dom (id, m) VALUES (1, 42);");
+    run(
+        &mut s,
+        "CREATE DOMAIN child_num AS pos_num CHECK (VALUE < 100);
+         CREATE TABLE v3_arr (id INT PRIMARY KEY, vals pos_num[]);
+         CREATE TABLE v3_child (id INT PRIMARY KEY, c child_num);
+         CREATE TABLE v3_like (LIKE v3_dom);
+         CREATE TABLE v3_ctas AS SELECT id, m FROM v3_dom;
+         CREATE TABLE v3_ctas_nodata AS SELECT id, m FROM v3_dom WITH NO DATA;
+         CREATE TABLE v3_ctas_cast AS SELECT 1::pos_num AS m;
+         CREATE MATERIALIZED VIEW v3_mv AS SELECT id, m FROM v3_dom;",
+    );
+    for tbl in [
+        "v3_arr",
+        "v3_child",
+        "v3_like",
+        "v3_ctas",
+        "v3_ctas_nodata",
+        "v3_ctas_cast",
+        "v3_mv",
+    ] {
+        let j = table_json(&st, tbl);
+        assert!(
+            j.get("columns").is_none(),
+            "{tbl} must omit v1 `columns` so v0.3.2 fails closed"
+        );
+        assert!(
+            j.get("stored_columns").is_some(),
+            "{tbl} must serialize `stored_columns`"
+        );
+        assert_eq!(
+            j.get("min_version"),
+            Some(&serde_json::json!(3)),
+            "{tbl} must require catalog format v3"
+        );
+    }
+
+    // 8. DROP DOMAIN CASCADE drops dependent domain columns and restores v1 on every surviving
+    //    table (while dropping the dependent materialized view).
+    run(&mut s, "DROP DOMAIN pos_num CASCADE;");
+    for tbl in [
+        "v3_dom",
+        "v3_arr",
+        "v3_child",
+        "v3_like",
+        "v3_ctas",
+        "v3_ctas_nodata",
+        "v3_ctas_cast",
+    ] {
+        let j = table_json(&st, tbl);
+        assert!(
+            j.get("columns").is_some(),
+            "{tbl} should restore v1 `columns` after DROP DOMAIN CASCADE"
+        );
+        assert!(j.get("stored_columns").is_none());
+        assert!(j.get("min_version").is_none());
+    }
 }

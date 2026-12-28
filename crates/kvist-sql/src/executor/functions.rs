@@ -1080,6 +1080,9 @@ impl Session {
         if is_capped_timeout(name) {
             return Ok(self.effective_timeout_display(name, self.setting(name)));
         }
+        if name == "work_mem" {
+            return Ok(self.effective_work_mem_display(self.setting(name)));
+        }
         let value = self.setting(name).or_else(|| fixed_setting(name));
         let list = |value: &str| {
             let names = value.split(',').map(str::trim);
@@ -3515,6 +3518,8 @@ impl Session {
                 false => self.settings.clone(),
             },
             limits: self.limits,
+            memory_budget: self.memory_budget.clone(),
+            reusable_budget: None,
             startup_settings: self.startup_settings.clone(),
             known_custom_settings: self.known_custom_settings.clone(),
             pending_settings: RefCell::default(),
@@ -3575,6 +3580,7 @@ impl Session {
             notices: Arc::clone(&self.notices),
             defer_wal_sync: false,
             pending_wal_sync: None,
+            fast_multi_enabled: self.fast_multi_enabled,
         }))
     }
 

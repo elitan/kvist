@@ -139,6 +139,8 @@ struct Found {
     /// Rows read, and bytes of those that match, since the last check.
     read: usize,
     bytes: usize,
+    /// Memory held by `rows`; automatically released if the speculative scan aborts or falls back.
+    mem: crate::memory::MemoryReservation,
 }
 
 /// How much the threads may find together.
@@ -280,8 +282,17 @@ impl Session {
             Some(max_bytes) => Some(Budget::new(max_bytes, self.rough_rows(table)?)),
             None => None,
         };
+        // Precompute fixed per-row Vec<Value> overhead once so the hot loop charges `raw.len()`
+        // directly instead of walking every `Value` in each row.
+        let select_row_fixed = select.map_or(0, |s| {
+            std::mem::size_of::<Vec<Value>>() + s.columns.len() * std::mem::size_of::<Value>() + 16
+        });
+        let full_row_fixed = std::mem::size_of::<Vec<Value>>()
+            + table.columns.len() * std::mem::size_of::<Value>()
+            + 16;
         // One thread is enough to know that this was for nothing.
         let has_failed = AtomicBool::new(false);
+        let fatal_error: OnceLock<SqlError> = OnceLock::new();
         let read = |found: &mut Found, key: &[u8], raw: &[u8]| {
             if let Some(budget) = &budget {
                 found.read += 1;
@@ -302,6 +313,7 @@ impl Session {
                     value.loaded()?;
                     row.push(std::mem::replace(value, Value::Null));
                 }
+                found.mem.try_grow(raw.len() + select_row_fixed)?;
                 found.rows.push((Vec::new(), row));
                 return Ok(());
             }
@@ -309,6 +321,9 @@ impl Session {
                 Some(columns) => decoder.decode_columns(raw, columns)?,
                 None => decoder.decode(raw)?,
             };
+            found
+                .mem
+                .try_grow(raw.len() + key.len().saturating_sub(prefix) + full_row_fixed)?;
             found.rows.push((key[prefix..].to_vec(), row));
             Ok(())
         };
@@ -326,23 +341,52 @@ impl Session {
                 rows: Vec::new(),
                 read: 0,
                 bytes: 0,
+                mem: crate::memory::MemoryReservation::new(),
             },
             |found, key, raw| {
                 if has_failed.load(Relaxed) {
                     return Err(SqlError::internal("another thread has failed"));
                 }
-                read(found, key, raw).inspect_err(|_| has_failed.store(true, Relaxed))
+                match read(found, key, raw) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        has_failed.store(true, Relaxed);
+                        if matches!(
+                            e,
+                            SqlError::ColumnNotRead { .. }
+                                | SqlError::Store(_)
+                                | SqlError::OutOfMemory(_)
+                        ) {
+                            let _ = fatal_error.set(e);
+                            return Err(SqlError::internal("another thread has failed"));
+                        }
+                        Err(e)
+                    }
+                }
             },
         );
         let parts = match found {
             Ok(parts) => {
                 let rest = parts.iter().map(|p| p.bytes).sum();
                 if budget.is_some_and(|b| !b.was_enough(rest)) {
+                    // Dropping `parts` releases every worker's `MemoryReservation` cleanly!
                     return Ok(None);
                 }
                 parts
             }
-            Err(e) => return self.if_retry_may_help(e).map(|()| None),
+            Err(e) => {
+                let err = fatal_error.into_inner().unwrap_or(e);
+                // On a speculative `max_bytes` check before `RowStream` streaming, exceeding
+                // `work_mem` simply falls back to streaming (unless the query itself was shed).
+                if max_bytes.is_some() && matches!(err, SqlError::OutOfMemory(_)) {
+                    self.interrupt.check()?;
+                    if let Some(b) = crate::memory::current_query() {
+                        b.check_shed()?;
+                    }
+                    return Ok(None);
+                }
+                return self.if_retry_may_help(err).map(|()| None);
+            }
         };
         // A thread with few rows did not look.
         self.interrupt.check()?;
@@ -456,7 +500,11 @@ impl TableCheck<'_> {
             match holds(c.compiled.as_ref(), &c.condition, row, &env) {
                 Ok(true) => {}
                 Ok(false) => return Ok(false),
-                Err(e @ (SqlError::ColumnNotRead { .. } | SqlError::Store(_))) => return Err(e),
+                Err(
+                    e @ (SqlError::ColumnNotRead { .. }
+                    | SqlError::Store(_)
+                    | SqlError::OutOfMemory(_)),
+                ) => return Err(e),
                 Err(_) => {
                     // It may have been stopped.
                     self.interrupt.check()?;

@@ -85,6 +85,7 @@ pub struct RowStream {
     now_us: i64,
     zone: Option<Arc<time_zone::SessionZone>>,
     trgm_limits: trgm::Limits,
+    memory_budget: Option<Arc<crate::memory::QueryMemoryBudget>>,
 }
 
 pub(super) enum Source {
@@ -871,10 +872,28 @@ impl Session {
 
     /// More rows of a result, after the first ones were sent.
     pub fn next_rows(&self, stream: &mut RowStream) -> SqlResult<Vec<Vec<Value>>> {
+        if let Some(ref budget) = stream.memory_budget
+            && let Err(e) = budget.check_shed()
+        {
+            stream.source = None;
+            stream.joined = None;
+            stream.memory_budget = None;
+            return Err(e);
+        }
         let _now_guard = pin_now_us(Some(stream.now_us));
         let _zone_guard = time_zone::use_zone(stream.zone.clone());
         let _trgm_guard = trgm::use_session(stream.trgm_limits, self.interrupt());
-        stream.next_part(&self.interrupt)
+        let _mem_guard = stream
+            .memory_budget
+            .as_ref()
+            .map(|b| crate::memory::enter_query(Arc::clone(b)));
+        let res = stream.next_part(&self.interrupt);
+        if res.is_err() {
+            stream.source = None;
+            stream.joined = None;
+            stream.memory_budget = None;
+        }
+        res
     }
 
     /// The snapshot that the running statement reads `[start, end)` from, if that is all it takes.
@@ -1136,6 +1155,7 @@ impl Session {
             now_us: effective_now_us(),
             zone: time_zone::current(),
             trgm_limits: trgm::Limits::from_settings(|n| self.setting(n)),
+            memory_budget: crate::memory::current_query(),
         }
     }
 

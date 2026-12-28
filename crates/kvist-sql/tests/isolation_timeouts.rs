@@ -136,6 +136,7 @@ fn branch_tier_standard_enforces_non_overridable_ceilings_while_protected_is_unr
         max_transaction_timeout: Some(Duration::from_millis(250)),
         default_lock_timeout: None,
         max_lock_timeout: Some(Duration::from_millis(300)),
+        ..SessionLimits::for_tier(BranchTier::Standard)
     };
 
     // Standard tier starts at default (clamped to ceiling) or ceiling when default is None.

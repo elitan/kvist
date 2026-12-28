@@ -187,7 +187,10 @@ impl Session {
     /// May the scan that failed with `e` work without the condition? Not if the statement was stopped
     /// or has to run again.
     pub(super) fn if_retry_may_help(&self, e: SqlError) -> SqlResult<()> {
-        if matches!(e, SqlError::ColumnNotRead { .. } | SqlError::Store(_)) {
+        if matches!(
+            e,
+            SqlError::ColumnNotRead { .. } | SqlError::Store(_) | SqlError::OutOfMemory(_)
+        ) {
             return Err(e);
         }
         self.interrupt.check()

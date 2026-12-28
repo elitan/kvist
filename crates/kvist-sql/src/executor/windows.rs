@@ -199,22 +199,48 @@ impl Session {
         };
         let int_arg = |i: usize, row: usize| arg(i, row)?.as_i64();
 
+        let mut part_mem = crate::memory::MemoryReservation::new();
         let mut partitions: HashMap<GroupKey, Vec<usize>> = HashMap::new();
+        let tracking = crate::memory::is_tracking_active();
         for row in 0..rows.len() {
-            let key = (spec.partition_by.iter())
+            self.interrupt.tick()?;
+            let key: Vec<HashableValue> = (spec.partition_by.iter())
                 .map(|e| Ok(HashableValue::from_value(&eval(e, row)?)))
                 .collect::<SqlResult<_>>()?;
-            partitions.entry(GroupKey(key)).or_default().push(row);
+            let kbytes = if tracking {
+                crate::memory::estimate_group_key_bytes(&key)
+            } else {
+                0
+            };
+            let entry = partitions.entry(GroupKey(key)).or_default();
+            if tracking {
+                let delta = if entry.is_empty() {
+                    kbytes + std::mem::size_of::<Vec<usize>>() + std::mem::size_of::<usize>() + 16
+                } else {
+                    std::mem::size_of::<usize>()
+                };
+                part_mem.try_grow(delta)?;
+            }
+            entry.push(row);
         }
 
+        part_mem.try_grow_with(|| rows.len() * std::mem::size_of::<Value>())?;
         let mut results = vec![Value::Null; rows.len()];
         for sorted in partitions.into_values() {
-            let mut keyed = (sorted.into_iter())
-                .map(|row| {
-                    let keys = spec.order_by.iter().map(|ob| eval(&ob.expr, row));
-                    Ok((keys.collect::<SqlResult<Vec<_>>>()?, row))
-                })
-                .collect::<SqlResult<Vec<_>>>()?;
+            let mut sort_mem = crate::memory::MemoryReservation::new();
+            let mut keyed = Vec::with_capacity(sorted.len());
+            for row in sorted {
+                self.interrupt.tick()?;
+                let keys = spec
+                    .order_by
+                    .iter()
+                    .map(|ob| eval(&ob.expr, row))
+                    .collect::<SqlResult<Vec<_>>>()?;
+                sort_mem.try_grow_with(|| {
+                    crate::memory::estimate_row_bytes(&keys) + std::mem::size_of::<usize>()
+                })?;
+                keyed.push((keys, row));
+            }
             let compare = |a: &[Value], b: &[Value]| {
                 (spec.order_by.iter().enumerate())
                     .map(|(i, ob)| compare_order_values(&a[i], &b[i], ob.asc, ob.nulls_first))

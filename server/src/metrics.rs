@@ -306,7 +306,56 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
         adm.lock_bypass_total
     );
 
-    // 5. Host disk headroom
+    // 5. Query memory budget & OOM shedding telemetry
+    let mem = state.kvistdb.memory_stats();
+    let _ = writeln!(
+        out,
+        "# HELP kvist_query_memory_bytes Current tracked query memory bytes by branch tier."
+    );
+    let _ = writeln!(out, "# TYPE kvist_query_memory_bytes gauge");
+    let _ = writeln!(
+        out,
+        "kvist_query_memory_bytes{{tier=\"protected\"}} {}",
+        mem.protected_used_bytes
+    );
+    let _ = writeln!(
+        out,
+        "kvist_query_memory_bytes{{tier=\"standard\"}} {}",
+        mem.standard_used_bytes
+    );
+    let _ = writeln!(
+        out,
+        "# HELP kvist_query_memory_limit_bytes Configured global query memory limit in bytes (0 = unlimited)."
+    );
+    let _ = writeln!(out, "# TYPE kvist_query_memory_limit_bytes gauge");
+    let _ = writeln!(out, "kvist_query_memory_limit_bytes {}", mem.limit_bytes);
+    let _ = writeln!(
+        out,
+        "# HELP kvist_query_oom_rejected_total Cumulative SQLSTATE 53200 out-of-memory rejections by branch tier."
+    );
+    let _ = writeln!(out, "# TYPE kvist_query_oom_rejected_total counter");
+    let _ = writeln!(
+        out,
+        "kvist_query_oom_rejected_total{{tier=\"protected\"}} {}",
+        mem.oom_rejected_protected_total
+    );
+    let _ = writeln!(
+        out,
+        "kvist_query_oom_rejected_total{{tier=\"standard\"}} {}",
+        mem.oom_rejected_standard_total
+    );
+    let _ = writeln!(
+        out,
+        "# HELP kvist_standard_memory_shed_total Cumulative standard-branch queries shed under global query memory pressure."
+    );
+    let _ = writeln!(out, "# TYPE kvist_standard_memory_shed_total counter");
+    let _ = writeln!(
+        out,
+        "kvist_standard_memory_shed_total {}",
+        mem.standard_shed_total
+    );
+
+    // 6. Host disk headroom
     if let Ok(disk) = state.kvistdb.host_disk_usage() {
         let _ = writeln!(
             out,

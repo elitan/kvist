@@ -410,6 +410,64 @@ enum Index {
     Keys(GroupMap<HashableValue, u32>),
 }
 
+/// Batched memory reservation state for single-table streaming `GROUP BY` partitions.
+/// Only touched on cold new-group inserts or when an aggregate state grows `Groups::allocated`.
+pub(super) struct GroupMemory {
+    reservation: crate::memory::MemoryReservation,
+    next_sync_len: usize,
+    next_sync_alloc: usize,
+}
+
+impl GroupMemory {
+    const SYNC_GROUP_STRIDE: usize = 256;
+    const SYNC_ALLOC_STRIDE: usize = 16 * 1024;
+
+    pub(super) fn new() -> Self {
+        Self {
+            reservation: crate::memory::MemoryReservation::new(),
+            next_sync_len: Self::SYNC_GROUP_STRIDE,
+            next_sync_alloc: Self::SYNC_ALLOC_STRIDE,
+        }
+    }
+}
+
+trait GroupTracker {
+    fn on_growth(&mut self, groups: &Groups) -> SqlResult<()>;
+    fn on_alloc(&mut self, groups: &Groups) -> SqlResult<()>;
+}
+
+struct NoTrack;
+
+impl GroupTracker for NoTrack {
+    #[inline(always)]
+    fn on_growth(&mut self, _groups: &Groups) -> SqlResult<()> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn on_alloc(&mut self, _groups: &Groups) -> SqlResult<()> {
+        Ok(())
+    }
+}
+
+impl GroupTracker for GroupMemory {
+    #[inline(always)]
+    fn on_growth(&mut self, groups: &Groups) -> SqlResult<()> {
+        if groups.len >= self.next_sync_len || groups.allocated >= self.next_sync_alloc {
+            groups.sync_memory_cold(self)?;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn on_alloc(&mut self, groups: &Groups) -> SqlResult<()> {
+        if groups.allocated >= self.next_sync_alloc {
+            groups.sync_memory_cold(self)?;
+        }
+        Ok(())
+    }
+}
+
 /// The groups of one part of the table, in the order of their first rows.
 pub(super) struct Groups {
     index: Index,
@@ -603,6 +661,28 @@ impl Groups {
         out
     }
 
+    /// Synchronize `mem` with this table's current live [`Self::size`] (growing or shrinking).
+    pub(super) fn sync_group_memory(&self, mem: &mut GroupMemory) -> SqlResult<()> {
+        let current = self.size();
+        let tracked = mem.reservation.bytes();
+        if current > tracked {
+            mem.reservation.try_grow(current - tracked)?;
+        } else if current < tracked {
+            mem.reservation.shrink(tracked - current);
+        }
+        mem.next_sync_len = self.len.saturating_add(GroupMemory::SYNC_GROUP_STRIDE);
+        mem.next_sync_alloc = self
+            .allocated
+            .saturating_add(GroupMemory::SYNC_ALLOC_STRIDE);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_memory_cold(&self, mem: &mut GroupMemory) -> SqlResult<()> {
+        self.sync_group_memory(mem)
+    }
+
     pub(super) fn size(&self) -> usize {
         let index = match &self.index {
             Index::All => 0,
@@ -659,7 +739,19 @@ impl Groups {
         row: &[Value],
         env: &RowEnv<'_>,
     ) -> SqlResult<usize> {
-        self.find_inner(by, aggregates, None, row, env, false)
+        self.find_inner(by, aggregates, None, row, env, false, &mut NoTrack)
+    }
+
+    /// Like [`Self::find_row`], charging `mem` only on the cold new-group insertion path.
+    pub(super) fn find_row_tracked(
+        &mut self,
+        by: &GroupBy,
+        aggregates: &[Aggregate],
+        row: &[Value],
+        env: &RowEnv<'_>,
+        mem: &mut GroupMemory,
+    ) -> SqlResult<usize> {
+        self.find_inner(by, aggregates, None, row, env, false, mem)
     }
 
     /// The group of the current match, whose row is in `row`.
@@ -671,10 +763,11 @@ impl Groups {
         row: &[Value],
         env: &RowEnv<'_>,
     ) -> SqlResult<usize> {
-        self.find_inner(by, aggregates, Some(matches), row, env, true)
+        self.find_inner(by, aggregates, Some(matches), row, env, true, &mut NoTrack)
     }
 
-    fn find_inner(
+    #[allow(clippy::too_many_arguments)]
+    fn find_inner<T: GroupTracker>(
         &mut self,
         by: &GroupBy,
         aggregates: &[Aggregate],
@@ -682,6 +775,7 @@ impl Groups {
         row: &[Value],
         env: &RowEnv<'_>,
         strict_size: bool,
+        tracker: &mut T,
     ) -> SqlResult<usize> {
         match (by, &mut self.index) {
             (GroupBy::Row { step, numbers, .. }, Index::Numbers(places, known)) => {
@@ -710,7 +804,15 @@ impl Groups {
             ) => {
                 let Some(val) = int_kind.extract(row[*col].loaded()?) else {
                     self.promote_to_keys();
-                    return self.find_inner(by, aggregates, matches, row, env, strict_size);
+                    return self.find_inner(
+                        by,
+                        aggregates,
+                        matches,
+                        row,
+                        env,
+                        strict_size,
+                        tracker,
+                    );
                 };
                 let next = self.len as u32;
                 if let Some(existing) = lookup_or_insert_int(null, small, map, val, next) {
@@ -733,7 +835,15 @@ impl Groups {
                     Value::Text(s) => Some(s.as_str()),
                     _ => {
                         self.promote_to_keys();
-                        return self.find_inner(by, aggregates, matches, row, env, strict_size);
+                        return self.find_inner(
+                            by,
+                            aggregates,
+                            matches,
+                            row,
+                            env,
+                            strict_size,
+                            tracker,
+                        );
                     }
                 };
                 let next = self.len as u32;
@@ -759,7 +869,15 @@ impl Groups {
                     Value::Uuid(u) => Some(*u.as_bytes()),
                     _ => {
                         self.promote_to_keys();
-                        return self.find_inner(by, aggregates, matches, row, env, strict_size);
+                        return self.find_inner(
+                            by,
+                            aggregates,
+                            matches,
+                            row,
+                            env,
+                            strict_size,
+                            tracker,
+                        );
                     }
                 };
                 match val {
@@ -805,7 +923,9 @@ impl Groups {
             _ if self.len > 0 => return Ok(0),
             _ => {}
         }
-        Ok(self.add_group(aggregates))
+        let idx = self.add_group(aggregates);
+        tracker.on_growth(self)?;
+        Ok(idx)
     }
 
     pub(super) fn add_row(
@@ -815,7 +935,19 @@ impl Groups {
         row: &[Value],
         env: &RowEnv<'_>,
     ) -> SqlResult<()> {
-        self.add_inner(group, aggregates, row, env, false)
+        self.add_inner(group, aggregates, row, env, false, &mut NoTrack)
+    }
+
+    /// Like [`Self::add_row`], charging `mem` only when an aggregate state actually grows `allocated`.
+    pub(super) fn add_row_tracked(
+        &mut self,
+        group: usize,
+        aggregates: &[Aggregate],
+        row: &[Value],
+        env: &RowEnv<'_>,
+        mem: &mut GroupMemory,
+    ) -> SqlResult<()> {
+        self.add_inner(group, aggregates, row, env, false, mem)
     }
 
     fn add(
@@ -825,20 +957,28 @@ impl Groups {
         row: &[Value],
         env: &RowEnv<'_>,
     ) -> SqlResult<()> {
-        self.add_inner(group, aggregates, row, env, true)
+        self.add_inner(group, aggregates, row, env, true, &mut NoTrack)
     }
 
-    fn add_inner(
+    fn add_inner<T: GroupTracker>(
         &mut self,
         group: usize,
         aggregates: &[Aggregate],
         row: &[Value],
         env: &RowEnv<'_>,
         strict_size: bool,
+        tracker: &mut T,
     ) -> SqlResult<()> {
+        let mut grew = false;
         for (totals, of) in self.totals.iter_mut().zip(aggregates) {
             let (more, less) = totals.add(group, of, row, env, strict_size)?;
-            self.allocated = self.allocated.saturating_add(more).saturating_sub(less);
+            if more != 0 || less != 0 {
+                self.allocated = self.allocated.saturating_add(more).saturating_sub(less);
+                grew |= more != 0;
+            }
+        }
+        if grew {
+            tracker.on_alloc(self)?;
         }
         Ok(())
     }
@@ -1307,7 +1447,7 @@ impl Session {
         let from = (&names[..], &types[..]);
         let (columns, rows) =
             self.rows_of_groups(&sel, calls, from, Some(&kept), rows, params, ctes)?;
-        Ok((columns, apply_distinct(&sel, rows)))
+        Ok((columns, apply_distinct(&sel, rows)?))
     }
 
     fn join_groups<'s>(
@@ -1616,7 +1756,11 @@ impl Session {
         self.sample(table, range, used, rows, |kept, row| {
             *kept += usize::from(match all_hold(conditions, row, &env) {
                 Ok(is_kept) => is_kept,
-                Err(e @ (SqlError::ColumnNotRead { .. } | SqlError::Store(_))) => return Err(e),
+                Err(
+                    e @ (SqlError::ColumnNotRead { .. }
+                    | SqlError::Store(_)
+                    | SqlError::OutOfMemory(_)),
+                ) => return Err(e),
                 // Maybe there is no match for it.
                 Err(_) => {
                     interrupt.check()?;
@@ -1862,7 +2006,11 @@ impl Session {
             let failed = match all_hold(&driving.conditions, own_row, &own_env) {
                 Ok(true) => false,
                 Ok(false) => return Ok(()),
-                Err(e @ (SqlError::ColumnNotRead { .. } | SqlError::Store(_))) => return Err(e),
+                Err(
+                    e @ (SqlError::ColumnNotRead { .. }
+                    | SqlError::Store(_)
+                    | SqlError::OutOfMemory(_)),
+                ) => return Err(e),
                 // Maybe there is no match for it.
                 Err(_) => {
                     interrupt.check()?;

@@ -1215,7 +1215,11 @@ impl Session {
                 Ok(true) => {}
                 Ok(false) => return Ok(()),
                 // Maybe for a row without a match.
-                Err(e @ (SqlError::ColumnNotRead { .. } | SqlError::Store(_))) => return Err(e),
+                Err(
+                    e @ (SqlError::ColumnNotRead { .. }
+                    | SqlError::Store(_)
+                    | SqlError::OutOfMemory(_)),
+                ) => return Err(e),
                 Err(_) => {
                     interrupt.check()?;
                     failed.store(true, Relaxed);
@@ -1248,6 +1252,7 @@ impl Session {
             Ok(())
         });
         let parts = match parts {
+            Err(e @ SqlError::OutOfMemory(_)) => return Err(e),
             Err(_) if gives_up.into_inner() => {
                 self.interrupt.check()?;
                 return Ok(None);

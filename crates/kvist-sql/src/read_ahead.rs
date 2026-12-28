@@ -86,13 +86,17 @@ pub(crate) fn read_rows(
     mut keys: Vec<Vec<u8>>,
     interrupt: &Interrupt,
 ) -> SqlResult<Vec<(Vec<u8>, Vec<Value>)>> {
+    let mut scan_mem = crate::memory::MemoryReservation::new();
     let mut out = Vec::with_capacity(keys.len());
     let mut ahead = ReadAhead::default();
     for i in 0..keys.len() {
         interrupt.tick()?;
         ahead.before(view, keys[i..].iter().map(Vec::as_slice));
         if let Some(raw) = view.kv_get(&keys[i])? {
-            out.push((std::mem::take(&mut keys[i]), rows.decode(&raw)?));
+            let row = rows.decode(&raw)?;
+            let key_len = keys[i].len();
+            scan_mem.try_grow_with(|| key_len + crate::memory::estimate_row_bytes(&row))?;
+            out.push((std::mem::take(&mut keys[i]), row));
         }
     }
     Ok(out)

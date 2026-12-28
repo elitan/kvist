@@ -916,4 +916,90 @@ mod tests {
             }
         }
     }
+
+    /// Condition 5 DST extension: randomized branch create/delete, bulk insert + bulk delete
+    /// (> 256-page tail to trigger online `shrink_data_file`), vacuum, checkpoint, and crash/reopen
+    /// with oracle + `audit()` verification on every seed.
+    #[test]
+    fn dst_online_shrink_bulk_delete_branch_delete_and_crash_recovery() {
+        for seed in 1..=4u64 {
+            let mut rng = StdRng::seed_from_u64(0x5B00_0000 + seed);
+            let data_io = Arc::new(SimIo::new());
+            let wal_io = Arc::new(SimIo::new());
+            let clock = Arc::new(SimClock::new(1_700_000_000_000));
+            let config = StoreConfig {
+                cache_pages: Some(128),
+                sync_wal_on_commit: true,
+                auto_checkpoint_wal_bytes: 32 * 1024,
+                background_checkpoints: true,
+                history_retention: Some(Duration::ZERO),
+                online_checkpoint: OnlineCheckpoint::EARLY,
+                max_replay_steps: 100,
+                ..StoreConfig::default()
+            };
+            let mut store = KvistStore::open_with_io(
+                data_io.clone(),
+                wal_io.clone(),
+                clock.clone(),
+                config.clone(),
+            )
+            .unwrap();
+            let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            let mut truncated_total = 0usize;
+
+            for round in 0..8u32 {
+                // Build > 25 commits + a temporary branch with bulk data (> 300 pages), then
+                // delete the branch so `vacuum` frees and online-shrinks the tail.
+                for i in 0..25u32 {
+                    clock.advance(5);
+                    let k = format!("k/{round}/{i}").into_bytes();
+                    let v = vec![(round + i) as u8; 64];
+                    store.put("main", k.clone(), v.clone()).unwrap();
+                    oracle.insert(k, v);
+                }
+                let br = format!("ephemeral-{round}");
+                store.create_branch(&br, "main").unwrap();
+                let mut bulk = WriteBatch::new(&br);
+                for j in 0..75u32 {
+                    bulk.put(format!("tmp/{j:03}"), vec![round as u8; 16_000]);
+                }
+                store.commit(bulk).unwrap();
+                store.checkpoint().unwrap();
+                store.delete_branch(&br).unwrap();
+                clock.advance(10);
+
+                let rep = store.vacuum().unwrap();
+                truncated_total += rep.pages_truncated;
+                audit(&store, &format!("seed={seed} round={round} post-vacuum"));
+
+                // Crash + drop unsynced writes + reopen on half the rounds.
+                if rng.random_bool(0.5) {
+                    drop(store);
+                    data_io.drop_unsynced();
+                    wal_io.drop_unsynced();
+                    store = KvistStore::open_with_io(
+                        data_io.clone(),
+                        wal_io.clone(),
+                        clock.clone(),
+                        config.clone(),
+                    )
+                    .unwrap();
+                    audit(&store, &format!("seed={seed} round={round} post-crash"));
+                    let got: BTreeMap<Vec<u8>, Vec<u8>> = store
+                        .read_branch("main")
+                        .unwrap()
+                        .range(None, None)
+                        .unwrap()
+                        .into_iter()
+                        .collect();
+                    assert_eq!(got, oracle, "seed={seed} round={round}: oracle mismatch");
+                }
+            }
+            assert!(
+                truncated_total >= 256,
+                "seed={seed}: expected online shrink truncation, got {truncated_total}"
+            );
+            drop(store);
+        }
+    }
 }

@@ -31,14 +31,27 @@ use crate::types::{
 /// Highest table catalog format version this build can read.
 /// - Absent / `1`: v0.3.2 and earlier.
 /// - `2`: tables requiring fail-closed rejection on v0.3.2 and earlier — currently tables with
-///   `ColumnDef.missing` defaults, domain-typed columns, Row-Level Security enabled/forced, or
-///   materialized views (serialized with `"stored_columns"` instead of `"columns"`).
-pub const MAX_TABLE_FORMAT_VERSION: u32 = 2;
+///   `ColumnDef.missing` defaults, Row-Level Security enabled/forced, or materialized views
+///   (serialized with `"stored_columns"` instead of `"columns"`). `v0.3.3` reads all of these.
+/// - `3`: tables requiring fail-closed rejection on v0.3.3 and earlier — currently tables with
+///   domain-typed columns (`ColumnDef.is_domain`), which v0.3.3 does not recognize and would
+///   otherwise open without enforcing domain `NOT NULL` or `CHECK` constraints (also serialized
+///   with `"stored_columns"` instead of `"columns"` so v0.3.2 and earlier fail closed too).
+pub const MAX_TABLE_FORMAT_VERSION: u32 = 3;
 const TABLE_FORMAT_VERSION_V2: u32 = 2;
+const TABLE_FORMAT_VERSION_V3: u32 = 3;
 
 fn check_min_version(name: &str, min_version: Option<u32>) -> SqlResult<()> {
+    check_min_version_against(name, min_version, MAX_TABLE_FORMAT_VERSION)
+}
+
+fn check_min_version_against(
+    name: &str,
+    min_version: Option<u32>,
+    max_version: u32,
+) -> SqlResult<()> {
     if let Some(v) = min_version
-        && v > MAX_TABLE_FORMAT_VERSION
+        && v > max_version
     {
         return Err(SqlError::feature_not_supported(format!(
             "table \"{name}\" uses catalog format version {v}, which requires a newer version of Kvist"
@@ -432,19 +445,12 @@ impl Serialize for TableSchema {
             row_security_forced,
             policies,
             has_offsets,
-            min_version,
+            min_version: _,
             matview_query,
             matview_populated,
             matview_reads,
         } = self;
-        let min_version = match self.requires_v2_format() {
-            true => Some(
-                min_version
-                    .unwrap_or(TABLE_FORMAT_VERSION_V2)
-                    .max(TABLE_FORMAT_VERSION_V2),
-            ),
-            false => (*min_version).filter(|&v| v > TABLE_FORMAT_VERSION_V2),
-        };
+        let min_version = self.effective_min_version();
         let (columns_field, stored_columns_field) = match min_version.is_some() {
             true => (None, Some(columns.as_slice())),
             false => (Some(columns.as_slice()), None),
@@ -1169,15 +1175,36 @@ impl TableSchema {
         self.columns.iter().any(|c| c.is_domain)
     }
 
-    /// Whether this table requires the v2 catalog format (`"stored_columns"` + `"min_version": 2`)
-    /// so v0.3.2 and earlier fail closed instead of silently misreading rows, bypassing domain
-    /// constraints or RLS, or opening materialized views as writable regular tables.
-    pub fn requires_v2_format(&self) -> bool {
-        self.has_missing_defaults()
-            || self.has_domain_columns()
+    /// Minimum catalog format version required by the features currently present on this table:
+    /// - `Some(3)`: domain-typed columns (`ColumnDef.is_domain`), so v0.3.3 and earlier fail
+    ///   closed instead of silently skipping domain `NOT NULL` / `CHECK` enforcement.
+    /// - `Some(2)`: catalog-stored `missing` defaults, Row-Level Security enabled/forced, or
+    ///   materialized views, so v0.3.2 and earlier fail closed while v0.3.3 reads them safely.
+    /// - `None`: plain v1 table format (`"columns"`, no `"min_version"`).
+    pub fn required_format_version(&self) -> Option<u32> {
+        if self.has_domain_columns() {
+            Some(TABLE_FORMAT_VERSION_V3)
+        } else if self.has_missing_defaults()
             || self.row_security_enabled
             || self.row_security_forced
             || self.is_matview()
+        {
+            Some(TABLE_FORMAT_VERSION_V2)
+        } else {
+            None
+        }
+    }
+
+    /// Effective `min_version` to persist: the version required by current features, while always
+    /// preserving any higher future `min_version > MAX_TABLE_FORMAT_VERSION`.
+    fn effective_min_version(&self) -> Option<u32> {
+        let future = self.min_version.filter(|&v| v > MAX_TABLE_FORMAT_VERSION);
+        match (self.required_format_version(), future) {
+            (Some(req), Some(fut)) => Some(req.max(fut)),
+            (Some(req), None) => Some(req),
+            (None, Some(fut)) => Some(fut),
+            (None, None) => None,
+        }
     }
 
     /// Clear all catalog-stored missing defaults after every row has been rewritten at full width.
@@ -1186,9 +1213,7 @@ impl TableSchema {
             c.missing = None;
             c.missing_value = None;
         }
-        if !self.requires_v2_format() && self.min_version == Some(TABLE_FORMAT_VERSION_V2) {
-            self.min_version = None;
-        }
+        self.min_version = self.effective_min_version();
     }
 
     /// Whether rows are keyed directly by `primary_key` in KV (false when keyless or deferrable PK).
@@ -4000,8 +4025,9 @@ mod tests {
         assert!(still_rls.get("stored_columns").is_some());
         assert_eq!(still_rls.get("min_version"), Some(&serde_json::json!(2)));
 
-        // 6. Disabling RLS or clearing missing defaults must NOT clear a future `min_version > 2`,
-        //    and serialization must still omit `"columns"` so v0.3.2 fails closed on future versions.
+        // 6. Disabling RLS or clearing missing defaults must NOT clear a future
+        //    `min_version > MAX_TABLE_FORMAT_VERSION`, and serialization must still omit
+        //    `"columns"` so v0.3.2 fails closed on future versions.
         both.row_security_enabled = false;
         both.min_version = Some(MAX_TABLE_FORMAT_VERSION + 1);
         both.clear_missing_defaults();
@@ -4045,6 +4071,222 @@ mod tests {
             assert_eq!(head_mv.matview_populated, populated);
             assert_eq!(head_mv.columns.len(), 2);
         }
+    }
+
+    #[test]
+    fn domain_v3_downgrade_fail_closed_barrier() {
+        /// Mirrors Kvist v0.3.2's `TableSchema`: requires `"columns"` and ignores unknown fields.
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        struct LegacyV032TableSchema {
+            id: u32,
+            name: String,
+            columns: Vec<serde_json::Value>,
+        }
+
+        /// Mirrors Kvist v0.3.3's `TableSchema`: accepts `"stored_columns"` and `min_version <= 2`,
+        /// ignores unknown column fields (such as `is_domain`), and rejects `min_version > 2` with
+        /// SQLSTATE `0A000`.
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        struct LegacyV033TableSchema {
+            id: u32,
+            name: String,
+            #[serde(alias = "stored_columns")]
+            columns: Vec<serde_json::Value>,
+            #[serde(default)]
+            min_version: Option<u32>,
+        }
+
+        impl LegacyV033TableSchema {
+            fn read(raw: &[u8]) -> SqlResult<Self> {
+                let t: Self = from_json(raw)?;
+                check_min_version_against(&t.name, t.min_version, TABLE_FORMAT_VERSION_V2)?;
+                Ok(t)
+            }
+        }
+
+        assert_eq!(MAX_TABLE_FORMAT_VERSION, 3);
+
+        let Statement::CreateTable(create) =
+            parse_sql("CREATE TABLE orders (id INT PRIMARY KEY, amount INT, note TEXT)")
+                .unwrap()
+                .remove(0)
+        else {
+            panic!()
+        };
+        let mut table =
+            TableSchema::from_create(1, "orders".into(), create.columns, create.table_constraints)
+                .unwrap();
+
+        // 1. Plain v1 table has no `min_version`; both v0.3.2 and v0.3.3 accept it.
+        assert_eq!(table.required_format_version(), None);
+        let plain = to_json(&table).unwrap();
+        LegacyV033TableSchema::read(&plain).expect("v0.3.3 should read v1 table");
+        serde_json::from_slice::<LegacyV032TableSchema>(&plain)
+            .expect("v0.3.2 should read v1 table");
+
+        // 2. v2-only features (missing defaults, RLS, matview) stay at `min_version: 2`, so
+        //    v0.3.3 accepts them while v0.3.2 fails closed.
+        let mut v2_missing = table.clone();
+        v2_missing.columns[2].set_missing(Value::Text("ok".into()));
+        assert_eq!(v2_missing.required_format_version(), Some(2));
+        let raw_missing = to_json(&v2_missing).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&raw_missing)
+                .unwrap()
+                .get("min_version"),
+            Some(&serde_json::json!(2))
+        );
+        LegacyV033TableSchema::read(&raw_missing).expect("v0.3.3 should read missing-default v2");
+        assert!(serde_json::from_slice::<LegacyV032TableSchema>(&raw_missing).is_err());
+
+        let mut v2_rls = table.clone();
+        v2_rls.row_security_enabled = true;
+        assert_eq!(v2_rls.required_format_version(), Some(2));
+        let raw_rls = to_json(&v2_rls).unwrap();
+        LegacyV033TableSchema::read(&raw_rls).expect("v0.3.3 should read RLS v2");
+        assert!(serde_json::from_slice::<LegacyV032TableSchema>(&raw_rls).is_err());
+
+        let mut v2_mv = table.clone();
+        v2_mv.matview_query = Some("SELECT 1 AS id, 2 AS amount, 'a'::text AS note".into());
+        assert_eq!(v2_mv.required_format_version(), Some(2));
+        let raw_mv = to_json(&v2_mv).unwrap();
+        LegacyV033TableSchema::read(&raw_mv).expect("v0.3.3 should read matview v2");
+        assert!(serde_json::from_slice::<LegacyV032TableSchema>(&raw_mv).is_err());
+
+        // 3. Domain-typed column requires v3: emits `"stored_columns"` (no `"columns"`) and
+        //    `"min_version": 3`. Current build reads it; both v0.3.3 (0A000) and v0.3.2 fail closed.
+        table.columns[1].type_display = Some("pos_int".into());
+        table.columns[1].is_domain = true;
+        assert_eq!(table.required_format_version(), Some(3));
+        let raw_dom = to_json(&table).unwrap();
+        let dom_val: serde_json::Value = serde_json::from_slice(&raw_dom).unwrap();
+        assert!(dom_val.get("columns").is_none());
+        assert!(dom_val.get("stored_columns").is_some());
+        assert_eq!(dom_val.get("min_version"), Some(&serde_json::json!(3)));
+
+        let err_v033 = LegacyV033TableSchema::read(&raw_dom).unwrap_err();
+        assert_eq!(err_v033.sqlstate(), "0A000");
+        assert!(
+            err_v033
+                .to_string()
+                .contains("requires a newer version of Kvist"),
+            "unexpected v0.3.3 error: {err_v033}"
+        );
+        assert!(
+            serde_json::from_slice::<LegacyV032TableSchema>(&raw_dom).is_err(),
+            "v0.3.2 must fail closed on v3 domain table"
+        );
+
+        let mut loaded = read_table(&raw_dom).unwrap();
+        assert_eq!(loaded.min_version, Some(3));
+        assert!(loaded.has_domain_columns());
+        let head = TableHead::read(&raw_dom).unwrap();
+        assert_eq!(head.min_version, Some(3));
+        assert_eq!(head.columns.len(), 3);
+
+        // 4. Overlap: clearing missing defaults or toggling RLS on a domain table preserves
+        //    `min_version = Some(3)` and `"stored_columns"`.
+        loaded.columns[2].set_missing(Value::Text("default".into()));
+        loaded.row_security_enabled = true;
+        let raw_overlap = to_json(&loaded).unwrap();
+        let mut overlap = read_table(&raw_overlap).unwrap();
+        assert_eq!(overlap.min_version, Some(3));
+
+        overlap.clear_missing_defaults();
+        assert_eq!(overlap.min_version, Some(3));
+        let raw_after_clear = to_json(&overlap).unwrap();
+        let val_after_clear: serde_json::Value = serde_json::from_slice(&raw_after_clear).unwrap();
+        assert!(val_after_clear.get("columns").is_none());
+        assert!(val_after_clear.get("stored_columns").is_some());
+        assert_eq!(
+            val_after_clear.get("min_version"),
+            Some(&serde_json::json!(3))
+        );
+
+        overlap.row_security_enabled = false;
+        let raw_no_rls = to_json(&overlap).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&raw_no_rls)
+                .unwrap()
+                .get("min_version"),
+            Some(&serde_json::json!(3))
+        );
+
+        // 5. Removing the domain column downgrades `min_version` from 3 -> 2 when RLS or missing
+        //    defaults remain, and 3 -> None (v1 `"columns"`) when plain.
+        let mut with_rls = read_table(&raw_overlap).unwrap();
+        with_rls.columns[1].is_domain = false;
+        with_rls.columns[1].type_display = None;
+        with_rls.clear_missing_defaults();
+        assert_eq!(with_rls.min_version, Some(2));
+        let raw_rls_only = to_json(&with_rls).unwrap();
+        let val_rls_only: serde_json::Value = serde_json::from_slice(&raw_rls_only).unwrap();
+        assert!(val_rls_only.get("columns").is_none());
+        assert!(val_rls_only.get("stored_columns").is_some());
+        assert_eq!(val_rls_only.get("min_version"), Some(&serde_json::json!(2)));
+        LegacyV033TableSchema::read(&raw_rls_only)
+            .expect("v0.3.3 should read table once domain column is removed and only RLS remains");
+        assert!(serde_json::from_slice::<LegacyV032TableSchema>(&raw_rls_only).is_err());
+
+        let mut with_missing = read_table(&raw_overlap).unwrap();
+        with_missing.row_security_enabled = false;
+        with_missing.columns[1].is_domain = false;
+        with_missing.columns[1].type_display = None;
+        let raw_missing_only = to_json(&with_missing).unwrap();
+        let val_missing_only: serde_json::Value =
+            serde_json::from_slice(&raw_missing_only).unwrap();
+        assert!(val_missing_only.get("columns").is_none());
+        assert!(val_missing_only.get("stored_columns").is_some());
+        assert_eq!(
+            val_missing_only.get("min_version"),
+            Some(&serde_json::json!(2))
+        );
+        LegacyV033TableSchema::read(&raw_missing_only).expect(
+            "v0.3.3 should read table once domain column is removed and only missing defaults remain",
+        );
+
+        with_rls.row_security_enabled = false;
+        let raw_plain = to_json(&with_rls).unwrap();
+        let val_plain: serde_json::Value = serde_json::from_slice(&raw_plain).unwrap();
+        assert!(val_plain.get("columns").is_some());
+        assert!(val_plain.get("stored_columns").is_none());
+        assert!(val_plain.get("min_version").is_none());
+        LegacyV033TableSchema::read(&raw_plain).expect("v0.3.3 should read restored v1 table");
+        serde_json::from_slice::<LegacyV032TableSchema>(&raw_plain)
+            .expect("v0.3.2 should read restored v1 table");
+
+        // 6. Future `min_version = MAX_TABLE_FORMAT_VERSION + 1` (4) is refused with `0A000` by
+        //    both `read_table` and `TableHead::read`, fails closed on v0.3.2 / v0.3.3, and is
+        //    never clobbered by `clear_missing_defaults()`, RLS toggles, or removing domain cols.
+        let mut future = read_table(&raw_overlap).unwrap();
+        future.min_version = Some(MAX_TABLE_FORMAT_VERSION + 1);
+        future.clear_missing_defaults();
+        assert_eq!(future.min_version, Some(MAX_TABLE_FORMAT_VERSION + 1));
+        future.row_security_enabled = false;
+        future.columns[1].is_domain = false;
+        future.columns[1].type_display = None;
+        let raw_future = to_json(&future).unwrap();
+        let val_future: serde_json::Value = serde_json::from_slice(&raw_future).unwrap();
+        assert!(val_future.get("columns").is_none());
+        assert!(val_future.get("stored_columns").is_some());
+        assert_eq!(
+            val_future.get("min_version"),
+            Some(&serde_json::json!(MAX_TABLE_FORMAT_VERSION + 1))
+        );
+        assert_eq!(read_table(&raw_future).unwrap_err().sqlstate(), "0A000");
+        assert_eq!(
+            TableHead::read(&raw_future).unwrap_err().sqlstate(),
+            "0A000"
+        );
+        assert_eq!(
+            LegacyV033TableSchema::read(&raw_future)
+                .unwrap_err()
+                .sqlstate(),
+            "0A000"
+        );
+        assert!(serde_json::from_slice::<LegacyV032TableSchema>(&raw_future).is_err());
     }
 
     /// Every schema-aware row reader in `kvist-sql`, `kvist-wire`, and `kvist-db` must go through
