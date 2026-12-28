@@ -1215,3 +1215,105 @@ fn names_are_looked_up_from_the_inside() {
         assert_eq!(answer(&mut s, &sql), want, "{sql}");
     }
 }
+
+/// What compares a column with a constant is checked first, wherever it is written. That may leave
+/// out a row that fails, but not make one fail.
+#[test]
+fn a_comparison_after_a_subquery_is_checked_first() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT);
+         INSERT INTO t SELECT g, g FROM generate_series(1, 50) g;
+         INSERT INTO t VALUES (99, NULL);
+         CREATE TABLE d (id INT PRIMARY KEY, t_id INT, z INT);
+         INSERT INTO d SELECT g, g, g - 1 FROM generate_series(1, 50) g;
+         CREATE VIEW v AS SELECT id, t_id, z FROM d WHERE id % 2 = 0;
+         CREATE SEQUENCE calls;
+         CREATE FUNCTION called(i INT) RETURNS INT AS $$ SELECT nextval('calls')::int + i $$ LANGUAGE SQL;",
+    );
+    let ids = |s: &mut Session, condition: &str| {
+        let sql = format!("SELECT id FROM t WHERE {condition} ORDER BY id");
+        let result = s.execute_sql(&sql).map_err(|e| e.sqlstate().to_string())?;
+        let ids = result[0].rows.iter().map(|r| format!("{:?}", r[0]));
+        Ok::<String, String>(ids.collect::<Vec<_>>().join(" "))
+    };
+    // All of them, in any order, are the same.
+    let subqueries = [
+        "EXISTS (SELECT 1 FROM d WHERE d.t_id = t.id AND d.z % 3 = 0)",
+        "NOT EXISTS (SELECT 1 FROM v WHERE v.t_id = t.id)",
+        "id IN (SELECT t_id FROM d WHERE z > 5)",
+        "id NOT IN (SELECT t_id FROM d WHERE z > 45)",
+        "n > (SELECT avg(z) / 2 FROM d)",
+        "(n IS NULL OR EXISTS (SELECT 1 FROM d WHERE d.id = t.n))",
+        "NOT (n = (SELECT max(z) FROM d WHERE d.t_id = t.id))",
+    ];
+    for a in subqueries {
+        for b in subqueries {
+            for c in [
+                "n < 20",
+                "id BETWEEN 10 AND 30",
+                "id >= 40",
+                "n = 13",
+                "n < 0",
+            ] {
+                let want = ids(&mut s, &format!("{c} AND {a} AND {b}")).unwrap();
+                for sql in [
+                    format!("{a} AND {b} AND {c}"),
+                    format!("{a} AND {c} AND {b}"),
+                ] {
+                    assert_eq!(ids(&mut s, &sql).unwrap(), want, "{sql}");
+                }
+            }
+        }
+    }
+    // Fails for the row with z = 0 alone, which is not needed.
+    let fails = "EXISTS (SELECT 1 FROM d WHERE d.t_id = t.id AND 1 / d.z > 0)";
+    assert_eq!(ids(&mut s, fails), Err("22012".into()));
+    assert_eq!(
+        ids(&mut s, &format!("{fails} AND n = 2")),
+        Ok("Int64(2)".into())
+    );
+    assert_eq!(
+        ids(&mut s, &format!("{fails} AND n = 1")),
+        Err("22012".into())
+    );
+    // What can fail itself stays where it is.
+    let not_one = "NOT EXISTS (SELECT 1 FROM d WHERE d.t_id = t.id AND d.z = 0)";
+    let divides = format!("{not_one} AND 10 / (n - 1) = 5 AND n < 9");
+    assert_eq!(ids(&mut s, &divides), Ok("Int64(3)".into()));
+    // Wrong names, also where nobody knows the columns before.
+    for wrong in [
+        "EXISTS (SELECT 1 FROM d WHERE d.t_id = t.id AND d.nope = 1)",
+        "id IN (SELECT nope FROM d)",
+        "EXISTS (SELECT 1 FROM pg_class c WHERE c.nope = 1 AND t.id > 0)",
+        "id IN (SELECT nope FROM pg_class)",
+        "EXISTS (SELECT 1 FROM pg_class c) AND EXISTS (SELECT 1 FROM d WHERE d.nope = t.id)",
+    ] {
+        for sql in [format!("{wrong} AND n < 0"), format!("n < 0 AND {wrong}")] {
+            let got = ids(&mut s, &sql);
+            // PostgreSQL always reports it.
+            let is_late = sql.starts_with("n <") && sql.contains("pg_class");
+            assert_eq!(got.is_err(), !is_late, "{sql}: {got:?}");
+        }
+    }
+    // Calls with an effect are not left out.
+    for (condition, want) in [
+        (
+            "id IN (SELECT called(t.id) FROM d WHERE d.id = 1) AND n = 3",
+            "51",
+        ),
+        (
+            "called(id) > 0 AND EXISTS (SELECT 1 FROM d WHERE d.id = t.id) AND n = 3",
+            "51",
+        ),
+    ] {
+        run(&mut s, "ALTER SEQUENCE calls RESTART");
+        ids(&mut s, condition).unwrap();
+        assert_eq!(
+            q(&mut s, "SELECT last_value FROM calls"),
+            want,
+            "{condition}"
+        );
+    }
+}

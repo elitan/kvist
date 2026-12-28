@@ -1021,6 +1021,76 @@ mod tests {
         }
     }
 
+    /// In any order, the comparison is first, the value is a constant once it is known, and `EXISTS`
+    /// still knows how many rows it runs for.
+    #[test]
+    fn a_comparison_a_value_and_exists_in_any_order() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, n INT, v INT);
+             INSERT INTO t SELECT g, g, g % 100 FROM generate_series(1, 4000) g;
+             CREATE TABLE m (id INT PRIMARY KEY, t_id INT, kind TEXT);
+             INSERT INTO m SELECT g, g, CASE WHEN g % 3 = 0 THEN 'a' ELSE 'b' END
+             FROM generate_series(1, 20000) g;
+             CREATE INDEX ON m (t_id);
+             CREATE TABLE u (x INT);
+             INSERT INTO u SELECT g FROM generate_series(1, 99) g",
+        )
+        .unwrap();
+        let id = |name: &str| s.load_table_cached(name).unwrap().unwrap().id;
+        let (m, u) = (id("m"), id("u"));
+        let exists = "EXISTS (SELECT 1 FROM m WHERE m.t_id = t.id AND m.kind = 'a')";
+        let value = "v > (SELECT x FROM u WHERE x = 50)";
+        // For how many rows the comparison holds, the value as well, and all three.
+        for (comparison, first, both, want) in [
+            ("n < 5", 4, 0, 0),
+            ("n < 0", 0, 0, 0),
+            // None of the first and the last rows needs the value.
+            ("n BETWEEN 1001 AND 1800", 800, 392, 130),
+            ("n < 4000", 3999, 1960, 654),
+        ] {
+            for [a, b, c] in [
+                [comparison, value, exists],
+                [comparison, exists, value],
+                [value, comparison, exists],
+                [value, exists, comparison],
+                [exists, comparison, value],
+                [exists, value, comparison],
+            ] {
+                for sql in [
+                    format!("SELECT id FROM t WHERE {a} AND {b} AND {c}"),
+                    // No scan checks the comparison before.
+                    format!(
+                        "SELECT id FROM (SELECT * FROM t OFFSET 0) t WHERE {a} AND {b} AND {c}"
+                    ),
+                    format!("UPDATE t SET v = v WHERE {a} AND {b} AND {c} RETURNING id"),
+                ] {
+                    let runs = match sql.find("v >") < sql.find("EXISTS") {
+                        true => both,
+                        false => first,
+                    };
+                    INTERPRETED.set(0);
+                    subquery::READS.take();
+                    let res = s.execute_sql(&sql).unwrap();
+                    assert_eq!(res[0].rows.len(), want, "{sql}");
+                    let (found, scanned) = subquery::READS.take();
+                    // Once at most, and only if a row needs it.
+                    let reads = scanned.iter().filter(|t| **t == u).count();
+                    assert_eq!(reads, usize::from(first > 0), "{sql}");
+                    // One run reads as much as 20 rows of a scan, and `m` has 20,000.
+                    let is_lookup = runs > 1000;
+                    assert_eq!(scanned.contains(&m), is_lookup, "{sql}");
+                    // `UPDATE` checks all conditions of a row together.
+                    if sql.starts_with("SELECT") {
+                        assert!(!is_lookup || found < 200, "{sql}: {found} rows");
+                        let most = runs + 1;
+                        assert!(INTERPRETED.get() <= most, "{}: {sql}", INTERPRETED.get());
+                    }
+                }
+            }
+        }
+    }
+
     /// Asking for the last rows must not read all of the table.
     #[test]
     fn the_last_rows_are_read_alone() {

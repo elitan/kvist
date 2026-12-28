@@ -39,6 +39,8 @@ pub(super) struct Subquery {
     /// `EXISTS` runs this instead, which ends at the first row.
     first_row: Option<Arc<Query>>,
     joins: Joins,
+    /// See `subquery_is_read_only`.
+    is_read_only: Option<bool>,
 }
 
 /// How to run a subquery that has no result to reuse.
@@ -364,6 +366,7 @@ impl Session {
             early_error: None,
             exists: Exists::default(),
             first_row: None,
+            is_read_only: None,
             joins: Joins::default(),
         };
         let state = new.state();
@@ -472,7 +475,7 @@ impl Session {
         }
         let has_failed = |s: &Subquery| s.early_error.is_some();
         if self.subqueries.borrow().get(&sq.id).is_some_and(has_failed)
-            || !self.is_read_only_with_views(sq)?
+            || !self.subquery_is_read_only(sq)?
         {
             return Ok(None);
         }
@@ -523,6 +526,58 @@ impl Session {
             }
         }
         Ok(true)
+    }
+
+    /// May a condition that has subqueries be checked after others that leave out rows? Not if it does
+    /// something for each row. The names in the subqueries have to be known.
+    pub(super) fn subqueries_can_wait(
+        &self,
+        e: &Expr,
+        names: &[(Option<String>, String)],
+        ctes: &CteMap,
+    ) -> SqlResult<bool> {
+        if only_needs_row(e) {
+            return Ok(has_names(e, names));
+        }
+        let all = |exprs: &[&Expr]| -> SqlResult<bool> {
+            for e in exprs {
+                if !self.subqueries_can_wait(e, names, ctes)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        match e {
+            Expr::Binary { left, right, .. } => all(&[left, right]),
+            Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => all(&[expr]),
+            Expr::InSubquery { expr, subquery, .. } => {
+                Ok(all(&[expr])? && self.subquery_can_wait(subquery, ctes)?)
+            }
+            Expr::Subquery(subquery) => self.subquery_can_wait(subquery, ctes),
+            Expr::Exists { subquery, .. } => {
+                self.exists_state(subquery, ctes)?;
+                self.subquery_can_wait(subquery, ctes)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn subquery_can_wait(&self, sq: &Query, ctes: &CteMap) -> SqlResult<bool> {
+        self.subquery_state(sq, ctes)?;
+        self.subquery_is_read_only(sq)
+    }
+
+    /// [`Self::is_read_only_with_views`], which takes longer than some queries, once per statement.
+    pub(super) fn subquery_is_read_only(&self, sq: &Query) -> SqlResult<bool> {
+        let known = self.subqueries.borrow().get(&sq.id).map(|s| s.is_read_only);
+        if let Some(Some(known)) = known {
+            return Ok(known);
+        }
+        let is_read_only = self.is_read_only_with_views(sq)?;
+        if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
+            entry.is_read_only = Some(is_read_only);
+        }
+        Ok(is_read_only)
     }
 
     /// What is known about the subquery of an `EXISTS`. `None` if its result is known, or if it is

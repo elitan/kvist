@@ -1980,7 +1980,11 @@ impl Session {
         describer.add_transitions();
         describer.visit_statement(stmt);
         self.interrupt.check()?;
-        let first = describer.problems.take().first;
+        let problems = describer.problems.take();
+        if check_types {
+            self.names_exist.set(!problems.unsure);
+        }
+        let first = problems.first;
         first.map_or(Ok(()), |e| Err(self.explain_column(stmt, e)))
     }
 

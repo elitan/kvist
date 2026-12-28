@@ -192,6 +192,7 @@ impl Session {
     /// it is no condition for this, it failed for a row, or the rows found have clearly more than
     /// `max_bytes`.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn scan_matching(
         &self,
         (table, names, types): Source<'_>,
@@ -200,12 +201,13 @@ impl Session {
         snapshot: Option<&Arc<ReadSnapshot>>,
         max_bytes: Option<usize>,
         params: &[Value],
+        ctes: &CteMap,
     ) -> SqlResult<Option<Matching>> {
         // A live query notes each key that it reads.
         if self.is_tracking_reads() {
             return Ok(None);
         }
-        let Some(check) = self.row_check(where_clause, (names, types), params) else {
+        let Some(check) = self.row_check(where_clause, (names, types), params, ctes) else {
             return Ok(None);
         };
         let decoder = RowDecoder::new(table);
@@ -284,15 +286,17 @@ impl Session {
         where_clause: &'a Expr,
         (names, types): (&'a [(Option<String>, String)], &'a [DataType]),
         params: &'a [Value],
+        ctes: &CteMap,
     ) -> Option<RowCheck<'a>> {
         let mut conjuncts = Vec::new();
         split_and_conjuncts(where_clause, &mut conjuncts);
         let all = conjuncts.len();
         // Those after it may have effects, or fail, for a row that it leaves out.
-        let conditions: Vec<Condition> = (self.compile_conditions(conjuncts, names, params))
-            .into_iter()
-            .take_while(|(_, c)| is_row_expr(c, names, MAX_DEPTH))
-            .collect();
+        let conditions: Vec<Condition> =
+            (self.compile_conditions(conjuncts, names, params, Some(ctes)))
+                .into_iter()
+                .take_while(|(_, c)| is_row_expr(c, names, MAX_DEPTH))
+                .collect();
         if conditions.is_empty() {
             return None;
         }

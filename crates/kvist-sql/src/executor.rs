@@ -1332,6 +1332,8 @@ pub struct Session {
     enums_of_views: RefCell<Option<enums::EnumsOfViews>>,
     /// Of the running subquery, not counting those inside of it.
     index_use: Cell<IndexUse>,
+    /// The running statement was checked, and all of its names exist.
+    names_exist: Cell<bool>,
     /// Subqueries of the running statement, with the results that do not depend on an outer row.
     subqueries: RefCell<HashMap<QueryId, Subquery>>,
     /// Rows locked by `SELECT ... FOR UPDATE` in the running statement.
@@ -1562,6 +1564,7 @@ impl Session {
             joins_are_known: Cell::new(false),
             enums_of_views: RefCell::default(),
             index_use: Cell::default(),
+            names_exist: Cell::default(),
             subqueries: RefCell::default(),
             pending_locks: RefCell::default(),
             needs_ctid: Cell::new(false),
@@ -2055,6 +2058,7 @@ impl Session {
             self.set_ctid_use(CtidUse::default());
             self.outer_scope.take();
             self.index_use.take();
+            self.names_exist.take();
             self.view_depth.set(0);
             *self.statement.get_mut() = StatementState::default();
             self.in_statement = true;
@@ -5164,7 +5168,7 @@ impl Session {
         };
         let found = match (&by_key, &plan, scan_where.as_deref()) {
             (None, Some(ScanPlan::SeqScan { .. }), Some(wc)) if !with_ctid => {
-                self.scan_matching((schema, &names, &types), wc, None, None, None, params)?
+                self.scan_matching((schema, &names, &types), wc, None, None, None, params, ctes)?
             }
             _ => None,
         };
@@ -5201,7 +5205,7 @@ impl Session {
             Some(wc) if others.is_none() => {
                 let mut conjuncts = Vec::new();
                 split_and_conjuncts(wc, &mut conjuncts);
-                conditions = self.compile_conditions(conjuncts, &names, params);
+                conditions = self.compile_conditions(conjuncts, &names, params, Some(ctes));
             }
             wc => conditions.extend(wc.map(|e| (None, e))),
         }
@@ -6406,7 +6410,7 @@ impl Session {
                 let mut conjuncts = Vec::new();
                 split_and_conjuncts(wc, &mut conjuncts);
                 let all = (self
-                    .compile_conditions(conjuncts, &col_bindings, params)
+                    .compile_conditions(conjuncts, &col_bindings, params, None)
                     .into_iter())
                 .fold(None, |all, (_, c)| first_table::and(all, c.clone()));
                 let Some(c) = all.and_then(|wc| compile_expr(&wc, &col_bindings, params)) else {
@@ -7331,26 +7335,42 @@ impl Session {
 
     /// The rows for which all conditions are true, or the first of them if `limit` are enough.
     ///
-    /// Not a part of `exec_select`, which needs a small stack frame for nested views.
+    /// `conditions` has at least one. Not a part of `exec_select`, which needs a small stack frame for
+    /// nested views.
     fn filter_rows(
         &self,
-        rows: Vec<Vec<Value>>,
+        mut rows: Vec<Vec<Value>>,
         (names, types): (&[(Option<String>, String)], &[DataType]),
         conditions: &[Cow<'_, Expr>],
         limit: Option<usize>,
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Vec<Vec<Value>>> {
+        let conditions = conditions.iter().map(|e| &**e).collect();
+        // For a few rows, running the subqueries takes no longer than finding out if they can wait.
+        let ctes_if_many = (rows.len() > 4).then_some(ctes);
+        let conditions = self.compile_conditions(conditions, names, params, ctes_if_many);
         // An `EXISTS` is checked alone, so that it is known for how many rows it runs. With a limit,
         // nobody knows that.
-        let first = (conditions.iter().position(|e| is_exists(e))).filter(|_| limit.is_none());
-        if let Some(n) = first
-            && conditions.len() > 1
-        {
-            let (before, rest) = conditions.split_at(n.max(1));
-            let rows = self.filter_rows(rows, (names, types), before, None, params, ctes)?;
-            return self.filter_rows(rows, (names, types), rest, None, params, ctes);
+        let is_alone = |(_, e): &Condition| limit.is_none() && is_exists(e);
+        debug_assert!(!conditions.is_empty());
+        for step in conditions.chunk_by(|a, b| !is_alone(a) && !is_alone(b)) {
+            rows = self.filter_step(rows, (names, types), step, limit, params, ctes)?;
         }
+        Ok(rows)
+    }
+
+    /// `filter_rows` for conditions that are checked together, in this order.
+    fn filter_step(
+        &self,
+        rows: Vec<Vec<Value>>,
+        (names, types): (&[(Option<String>, String)], &[DataType]),
+        conditions: &[Condition<'_>],
+        limit: Option<usize>,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Vec<Vec<Value>>> {
+        let counts = limit.is_none() && is_exists(conditions[0].1);
         let outer = &self.outer()[..];
         let limit = limit.unwrap_or(usize::MAX);
         let mut kept = Vec::with_capacity(rows.len().min(limit));
@@ -7358,31 +7378,38 @@ impl Session {
         let all = rows.len() as u64;
         let mut rows = (0..).zip(rows);
         'known: loop {
-            let conditions: Vec<_> = (conditions.iter())
-                .map(|e| match is_worth_it {
+            let filled: Vec<_> = (conditions.iter())
+                .map(|(_, e)| match is_worth_it {
                     true => self.with_known_results(e),
-                    false => Cow::Borrowed(&**e),
+                    false => Cow::Borrowed(*e),
                 })
                 .collect();
             let mut unknown = Vec::new();
             // Conditions before the first one that needs a subquery.
-            let mut plain = conditions.len();
-            for (i, e) in conditions.iter().enumerate().filter(|_| is_worth_it) {
+            let mut plain = filled.len();
+            for (i, e) in filled.iter().enumerate().filter(|_| is_worth_it) {
                 known_values::collect_values(e, true, &mut unknown);
                 if !unknown.is_empty() {
                     plain = plain.min(i);
                 }
             }
-            // This keeps the order as long as one needs a subquery.
-            let conditions = conditions.iter().map(|e| &**e).collect();
-            let conditions = self.compile_conditions(conditions, names, params);
+            let compiled;
+            let conditions = match filled.iter().any(|e| matches!(e, Cow::Owned(_))) {
+                true => {
+                    // This keeps the order as long as one needs a subquery.
+                    let filled = filled.iter().map(|e| &**e).collect();
+                    compiled = self.compile_conditions(filled, names, params, None);
+                    &compiled[..]
+                }
+                false => conditions,
+            };
             let (plain, others) = conditions.split_at(plain);
             for (i, r) in rows.by_ref() {
                 self.interrupt.tick()?;
                 if kept.len() >= limit {
                     break;
                 }
-                if first.is_some() {
+                if counts {
                     self.set_current_row(i, all);
                 }
                 let env = RowEnv {
@@ -7404,7 +7431,7 @@ impl Session {
                     continue 'known;
                 }
             }
-            if first.is_some() {
+            if counts {
                 self.set_current_row(0, 0);
             }
             return Ok(kept);
@@ -8265,7 +8292,7 @@ impl Session {
             ) => {
                 let columns = columns_view.as_ref().map(|v| &v.columns);
                 let from = (tbl, &names[..], &types[..]);
-                self.scan_matching(from, wc, columns, snapshot, max_bytes, params)
+                self.scan_matching(from, wc, columns, snapshot, max_bytes, params, ctes)
             }
             _ => Ok(None),
         };
@@ -8990,6 +9017,8 @@ impl Session {
         conjuncts: Vec<&'e Expr>,
         names: &[(Option<String>, String)],
         params: &[Value],
+        // Only if subqueries run for the rows that are left.
+        ctes: Option<&CteMap>,
     ) -> Vec<Condition<'e>> {
         let mut conditions: Vec<Condition> = (conjuncts.into_iter())
             .map(|e| (compile_expr(e, names, params), e))
@@ -8999,8 +9028,20 @@ impl Session {
         let can_wait = |(compiled, e): &Condition| {
             compiled.is_some() || only_needs_row(e) && has_names(e, names)
         };
-        if conditions.len() > 1 && conditions.iter().all(can_wait) {
+        if conditions.len() < 2 {
+            return conditions;
+        }
+        if conditions.iter().all(can_wait) {
             conditions.sort_by_cached_key(|(_, e)| !self.is_comparison(e, params));
+        } else if let Some(ctes) = ctes.filter(|_| self.names_exist.get()) {
+            let is_late = |(_, e): &Condition| !self.is_comparison(e, params);
+            // An error comes back when the subquery runs.
+            let subqueries_can_wait = |c: &Condition| {
+                can_wait(c) || self.subqueries_can_wait(c.1, names, ctes).unwrap_or(false)
+            };
+            if !conditions.is_sorted_by_key(is_late) && conditions.iter().all(subqueries_can_wait) {
+                conditions.sort_by_cached_key(is_late);
+            }
         }
         conditions
     }

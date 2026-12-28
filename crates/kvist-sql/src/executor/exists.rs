@@ -266,7 +266,7 @@ impl Session {
             let Some(parts) = self.exists_parts(sq, &env, ctes)? else {
                 return Ok(None);
             };
-            if !helps(&parts.keys) || !self.is_read_only_with_views(sq)? {
+            if !helps(&parts.keys) || !self.subquery_is_read_only(sq)? {
                 return Ok(None);
             }
             let Some(steps) = max.steps(self.rough_cost(&parts.query, params, ctes)?) else {
@@ -707,6 +707,7 @@ mod tests {
         .unwrap();
         let m = s.load_table_cached("m").unwrap().unwrap().id;
         let has = "EXISTS (SELECT 1 FROM m WHERE m.o_id = o.id AND m.kind = 'a')";
+        let by_key = "EXISTS (SELECT 1 FROM m WHERE m.id = o.id AND m.kind < 'c')";
         let joined = "EXISTS (SELECT 1 FROM m JOIN k ON k.kind = m.kind WHERE m.o_id = o.id AND k.name = 'x')";
         // These rows are read by an index, too.
         let outer = |sql: &str| {
@@ -727,6 +728,12 @@ mod tests {
                 "1332",
                 true,
             ),
+            // The comparison goes first, and then each `EXISTS` still knows its rows.
+            (
+                counted(&format!("{has} AND n < 4000 AND {by_key}")),
+                "1333",
+                true,
+            ),
             (
                 counted(&format!("n <> 7 AND n + 0 > 0 AND {joined} AND {has}")),
                 "1333",
@@ -740,6 +747,14 @@ mod tests {
             // Too few rows, or too few that get there.
             (counted(&format!("n <= 900 AND {has}")), "300", false),
             (counted(&format!("abs(n) % 5 = 0 AND {has}")), "266", false),
+            // What is no comparison stays before `EXISTS`, whatever goes to the front.
+            (
+                counted(&format!(
+                    "abs(n) % 5 = 0 AND {has} AND n < 4000 AND {by_key}"
+                )),
+                "266",
+                false,
+            ),
             // Only the first ones do.
             (
                 counted(&format!(
@@ -789,6 +804,20 @@ mod tests {
                 !is_early || found < outer(&sql) + 200,
                 "{sql}: {found} rows"
             );
+        }
+        // A comparison after it goes first, so it only runs for three rows.
+        for sql in [
+            counted(&format!("{has} AND n <= 3")),
+            format!(
+                "SELECT count(*) FROM o WHERE id < 3999 AND NOT {has} AND n <= 3 AND abs(n) > 0"
+            ),
+            format!("UPDATE o SET x = 0 WHERE {has} AND n <= 3"),
+        ] {
+            subquery::READS.take();
+            s.execute_sql(&sql).unwrap();
+            let (found, scanned) = subquery::READS.take();
+            let found = found - outer(&sql).min(found);
+            assert!(!scanned.contains(&m) && found < 20, "{sql}: {found} rows");
         }
         // The same for the rows that a statement changes.
         for (sql, is_early) in [
