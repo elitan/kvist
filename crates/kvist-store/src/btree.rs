@@ -13,6 +13,7 @@ use crate::page::{
     PAGE_SIZE, Page, PageId, PageKind, mix64,
 };
 use crate::read_ahead::PagesAhead;
+use crate::wal::KvOp;
 
 /// Structural diff entry between two CoW B+Tree roots.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1696,6 +1697,97 @@ fn btree_height(alloc: &PageAlloc<'_>, mut pid: PageId) -> Result<usize> {
     unreachable!()
 }
 
+/// Height of the *leftmost* spine (0 = empty, 1 = single leaf, ...), walked by `prepend_at_depth`.
+fn btree_left_height(alloc: &PageAlloc<'_>, mut pid: PageId) -> Result<usize> {
+    if pid == 0 {
+        return Ok(0);
+    }
+    for height in 1.. {
+        check_height(pid, height)?;
+        let page = alloc.read_page(pid)?;
+        match page.kind() {
+            PageKind::Leaf => return Ok(height),
+            PageKind::Internal => pid = page.internal_child_at(0),
+            other => return Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
+        }
+    }
+    unreachable!()
+}
+
+/// Return the minimum key currently stored in `root` (descending leftmost spine in O(log N)).
+fn btree_min_key(alloc: &PageAlloc<'_>, mut pid: PageId) -> Result<Option<Vec<u8>>> {
+    if pid == 0 {
+        return Ok(None);
+    }
+    for height in 0.. {
+        check_height(pid, height)?;
+        let page = alloc.read_page(pid)?;
+        match page.kind() {
+            PageKind::Leaf => {
+                if page.entry_count() == 0 {
+                    return Ok(None);
+                }
+                return Ok(Some(page.leaf_key(0).to_vec()));
+            }
+            PageKind::Internal => {
+                pid = page.internal_child_at(0);
+            }
+            other => {
+                return Err(StoreError::CorruptPage {
+                    page_id: pid,
+                    reason: format!("unexpected page kind {other:?} in btree_min_key"),
+                });
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// Strip leading 0-entry internal nodes so a standalone subtree never has a single-child root.
+fn unwrap_single_child(alloc: &mut PageAlloc<'_>, mut pid: PageId) -> Result<PageId> {
+    while pid != 0 {
+        let only_child = {
+            let page = alloc.read_page(pid)?;
+            if page.kind() != PageKind::Internal || page.entry_count() > 0 {
+                None
+            } else {
+                Some(page.extra())
+            }
+        };
+        let Some(child) = only_child else { break };
+        alloc.release(pid);
+        pid = child;
+    }
+    Ok(pid)
+}
+
+/// Release any tree pages in `pid`'s subtree that were allocated inside the current transaction.
+/// Older committed pages are never touched so other branches and snapshots keep reading them.
+fn release_owned_subtree(alloc: &mut PageAlloc<'_>, root: PageId) -> Result<()> {
+    if root == 0 || !alloc.owned_in_tx.contains(&root) {
+        return Ok(());
+    }
+    let mut stack = vec![root];
+    while let Some(pid) = stack.pop() {
+        if !alloc.owned_in_tx.contains(&pid) {
+            continue;
+        }
+        {
+            let page = alloc.read_page(pid)?;
+            if page.kind() == PageKind::Internal {
+                for i in 0..=page.entry_count() {
+                    let child = page.internal_child_at(i);
+                    if alloc.owned_in_tx.contains(&child) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        alloc.release(pid);
+    }
+    Ok(())
+}
+
 /// Return the maximum key currently stored in `root` (descending rightmost spine in O(log N)).
 fn btree_max_key(alloc: &PageAlloc<'_>, mut pid: PageId) -> Result<Option<Vec<u8>>> {
     if pid == 0 {
@@ -2037,6 +2129,517 @@ fn split_internal_entries(
         sep_key: promoted_sep,
         right: right_pid,
     })
+}
+
+/// Owned handle to a read-only page (zero-copy `Arc<Page>` when cached, cloned only if staged
+/// in the current transaction) so callers can inspect entries while mutating `PageAlloc`.
+enum OwnedPage {
+    Cached(Arc<Page>),
+    Staged(Page),
+}
+
+impl Deref for OwnedPage {
+    type Target = Page;
+
+    fn deref(&self) -> &Page {
+        match self {
+            Self::Cached(p) => p,
+            Self::Staged(p) => p,
+        }
+    }
+}
+
+fn read_owned_page(alloc: &PageAlloc<'_>, pid: PageId) -> Result<OwnedPage> {
+    if let Some(p) = alloc.staged.get(&pid) {
+        return Ok(OwnedPage::Staged(p.clone()));
+    }
+    Ok(OwnedPage::Cached(alloc.cache.get(alloc.io, pid)?))
+}
+
+/// Concatenate two disjoint non-empty subtrees (`all keys in left < sep_key <= all keys in right`)
+/// using their exact spine heights so all leaves stay at the same depth.
+fn btree_concat_auto(
+    alloc: &mut PageAlloc<'_>,
+    left: PageId,
+    right: PageId,
+    sep_key: Vec<u8>,
+) -> Result<PageId> {
+    let left = unwrap_single_child(alloc, left)?;
+    let right = unwrap_single_child(alloc, right)?;
+    let hl = btree_height(alloc, left)?;
+    let hr = btree_left_height(alloc, right)?;
+    btree_concat_disjoint(alloc, left, hl, right, hr, sep_key)
+}
+
+/// Split the CoW B+Tree rooted at `root` at `split_key` in O(height) CoW page updates.
+/// Returns `(left, right)` where every key in `left` is `< split_key` and every key in `right`
+/// is `>= split_key`. Either side is `0` when empty.
+fn btree_split_at(
+    alloc: &mut PageAlloc<'_>,
+    root: PageId,
+    split_key: &[u8],
+) -> Result<(PageId, PageId)> {
+    if root == 0 {
+        return Ok((0, 0));
+    }
+    let (l, r) = split_at_recursive(alloc, (root, 0), split_key)?;
+    Ok((
+        unwrap_single_child(alloc, l)?,
+        unwrap_single_child(alloc, r)?,
+    ))
+}
+
+fn split_at_recursive(
+    alloc: &mut PageAlloc<'_>,
+    (pid, height): (PageId, usize),
+    split_key: &[u8],
+) -> Result<(PageId, PageId)> {
+    check_height(pid, height)?;
+    let (kind, n, split_idx, child_pid) = {
+        let page = alloc.read_page(pid)?;
+        let kind = page.kind();
+        let n = page.entry_count();
+        match kind {
+            PageKind::Leaf => {
+                let cut = match page.leaf_search(split_key) {
+                    Ok(i) | Err(i) => i,
+                };
+                (kind, n, cut, 0)
+            }
+            PageKind::Internal => {
+                let (idx, child) = page.internal_find_child(split_key);
+                (kind, n, idx, child)
+            }
+            other => return Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
+        }
+    };
+
+    if kind == PageKind::Leaf {
+        if split_idx == 0 {
+            return Ok((0, pid));
+        }
+        if split_idx == n {
+            return Ok((pid, 0));
+        }
+        let entries = alloc.read_page(pid)?.leaf_entries_owned();
+        if alloc.owned_in_tx.contains(&pid) {
+            alloc.release(pid);
+        }
+        let left_pid = alloc.alloc_page();
+        alloc.store_page(
+            left_pid,
+            Page::rebuild_leaf(alloc.tx_id, &entries[..split_idx]),
+        )?;
+        let right_pid = alloc.alloc_page();
+        alloc.store_page(
+            right_pid,
+            Page::rebuild_leaf(alloc.tx_id, &entries[split_idx..]),
+        )?;
+        return Ok((left_pid, right_pid));
+    }
+
+    let (sub_l, sub_r) = split_at_recursive(alloc, (child_pid, height + 1), split_key)?;
+    if split_idx == 0 && sub_l == 0 {
+        return Ok((0, pid));
+    }
+    if split_idx == n && sub_r == 0 {
+        return Ok((pid, 0));
+    }
+
+    let (entries, rightmost) = alloc.read_page(pid)?.internal_entries_owned();
+    if alloc.owned_in_tx.contains(&pid) {
+        alloc.release(pid);
+    }
+
+    let left_prefix = match split_idx {
+        0 => 0,
+        1 => entries[0].1,
+        _ => {
+            let lp = alloc.alloc_page();
+            let last_child = entries[split_idx - 1].1;
+            let page = Page::rebuild_internal(alloc.tx_id, &entries[..split_idx - 1], last_child);
+            alloc.store_page(lp, page)?;
+            lp
+        }
+    };
+    let left = match (left_prefix, sub_l) {
+        (0, 0) => 0,
+        (lp, 0) => lp,
+        (0, sl) => sl,
+        (lp, sl) => btree_concat_auto(alloc, lp, sl, entries[split_idx - 1].0.clone())?,
+    };
+
+    let right_suffix = if split_idx == n {
+        0
+    } else if split_idx + 1 == n {
+        rightmost
+    } else {
+        let rp = alloc.alloc_page();
+        let page = Page::rebuild_internal(alloc.tx_id, &entries[split_idx + 1..], rightmost);
+        alloc.store_page(rp, page)?;
+        rp
+    };
+    let right = match (sub_r, right_suffix) {
+        (0, 0) => 0,
+        (sr, 0) => sr,
+        (0, rp) => rp,
+        (sr, rp) => btree_concat_auto(alloc, sr, rp, entries[split_idx].0.clone())?,
+    };
+
+    Ok((left, right))
+}
+
+/// Streaming bottom-up leaf packer matching `build_sorted_subtree`'s ~96% fill factor.
+struct LeafPacker {
+    level: Vec<(Vec<u8>, PageId)>,
+    cur_leaf: Page,
+    cur_first_key: Option<Vec<u8>>,
+}
+
+impl LeafPacker {
+    fn new(tx_id: u64) -> Self {
+        Self {
+            level: Vec::new(),
+            cur_leaf: Page::new(PageKind::Leaf, tx_id),
+            cur_first_key: None,
+        }
+    }
+
+    fn push(&mut self, alloc: &mut PageAlloc<'_>, key: &[u8], val: LeafValueRef<'_>) -> Result<()> {
+        if !self.cur_leaf.leaf_put_ref(key, val.clone()) {
+            alloc.check_stop()?;
+            let pid = alloc.alloc_page();
+            let full =
+                std::mem::replace(&mut self.cur_leaf, Page::new(PageKind::Leaf, alloc.tx_id));
+            alloc.store_page(pid, full)?;
+            self.level.push((self.cur_first_key.take().unwrap(), pid));
+            let ok = self.cur_leaf.leaf_put_ref(key, val);
+            assert!(ok, "single entry must fit in fresh leaf");
+        }
+        if self.cur_first_key.is_none() {
+            self.cur_first_key = Some(key.to_vec());
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, alloc: &mut PageAlloc<'_>) -> Result<PageId> {
+        if self.cur_leaf.entry_count() > 0 {
+            let pid = alloc.alloc_page();
+            alloc.store_page(pid, self.cur_leaf)?;
+            self.level.push((self.cur_first_key.unwrap(), pid));
+        }
+        if self.level.is_empty() {
+            return Ok(0);
+        }
+        Ok(build_internal_levels(alloc, self.level)?.0)
+    }
+}
+
+/// Whether `[lo, hi_excl)` in `root` is small enough (at most `max_existing` rough entries) that
+/// replacing the range in one packed pass beats per-key deletes and puts.
+pub fn btree_is_dense_range(
+    alloc: &PageAlloc<'_>,
+    root: PageId,
+    lo: &[u8],
+    hi_excl: &[u8],
+    max_existing: u64,
+) -> Result<bool> {
+    if root == 0 {
+        return Ok(true);
+    }
+    if !alloc.staged.is_empty() {
+        return Ok(false);
+    }
+    let existing = btree_rough_range_size(alloc.io, alloc.cache, root, Some(lo), Some(hi_excl))?;
+    Ok(existing <= max_existing)
+}
+
+/// Return the rightmost leaf page of `pid` (O(height)).
+fn rightmost_leaf(alloc: &PageAlloc<'_>, mut pid: PageId) -> Result<PageId> {
+    for height in 0.. {
+        check_height(pid, height)?;
+        let page = alloc.read_page(pid)?;
+        match page.kind() {
+            PageKind::Leaf => return Ok(pid),
+            PageKind::Internal => pid = page.extra(),
+            other => return Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
+        }
+    }
+    unreachable!()
+}
+
+/// Return the leftmost leaf page of `pid` (O(height)).
+fn leftmost_leaf(alloc: &PageAlloc<'_>, mut pid: PageId) -> Result<PageId> {
+    for height in 0.. {
+        check_height(pid, height)?;
+        let page = alloc.read_page(pid)?;
+        match page.kind() {
+            PageKind::Leaf => return Ok(pid),
+            PageKind::Internal => pid = page.internal_child_at(0),
+            other => return Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
+        }
+    }
+    unreachable!()
+}
+
+/// Bulk-replace a dense sorted slice of `Put`/`Delete` operations (`Some(val)` = Put, `None` =
+/// Delete) in one pass: splits `root` at `[lo, hi_excl)` in O(log N), merge-scans any surviving
+/// entries in the middle subtree directly into ~96%-full leaves, and splices back in O(log N).
+pub fn btree_replace_range(
+    alloc: &mut PageAlloc<'_>,
+    root: PageId,
+    sorted_ops: &[(&[u8], Option<&[u8]>)],
+) -> Result<PageId> {
+    const MERGE_BOUNDARY_BYTES: usize = (PAGE_SIZE - HEADER_SIZE) * 85 / 100;
+    if sorted_ops.is_empty() {
+        return Ok(root);
+    }
+    let lo = sorted_ops[0].0;
+    let last_key = sorted_ops.last().unwrap().0;
+    let mut hi = Vec::with_capacity(last_key.len() + 1);
+    hi.extend_from_slice(last_key);
+    hi.push(0);
+
+    let (mut left, rest) = btree_split_at(alloc, root, lo)?;
+    let (mid, mut right) = btree_split_at(alloc, rest, &hi)?;
+
+    let has_puts = sorted_ops.iter().any(|(_, v)| v.is_some());
+    let mut packer = LeafPacker::new(alloc.tx_id);
+
+    // Absorb an underfull rightmost leaf of `left` into the packer so shrinking/deleting ranges
+    // merges small boundary leaves instead of leaving sparse one-row leaves behind.
+    if left != 0 && (mid != 0 || has_puts || right != 0) {
+        let l_leaf_pid = rightmost_leaf(alloc, left)?;
+        let l_cut = {
+            let l_leaf = alloc.read_page(l_leaf_pid)?;
+            (l_leaf.entry_count() > 0 && l_leaf.used_bytes() < MERGE_BOUNDARY_BYTES)
+                .then(|| l_leaf.leaf_key(0).to_vec())
+        };
+        if let Some(cut) = l_cut {
+            let (new_left, popped) = btree_split_at(alloc, left, &cut)?;
+            left = new_left;
+            if popped != 0 {
+                let page = read_owned_page(alloc, popped)?;
+                for i in 0..page.entry_count() {
+                    let (k, val) = page.leaf_entry(i);
+                    packer.push(alloc, k, val)?;
+                }
+                release_owned_subtree(alloc, popped)?;
+            }
+        }
+    }
+
+    let mut op_idx = 0usize;
+
+    if mid != 0 {
+        let mut stack: Vec<(PageId, usize)> = vec![(mid, 0)];
+        while let Some((pid, depth)) = stack.pop() {
+            check_height(pid, depth)?;
+            alloc.check_stop()?;
+            let page = read_owned_page(alloc, pid)?;
+            match page.kind() {
+                PageKind::Internal => {
+                    for i in (0..=page.entry_count()).rev() {
+                        stack.push((page.internal_child_at(i), depth + 1));
+                    }
+                }
+                PageKind::Leaf => {
+                    let n = page.entry_count();
+                    for i in 0..n {
+                        let old_key = page.leaf_key(i);
+                        while let Some(&(op_key, op_val)) = sorted_ops.get(op_idx) {
+                            if op_key >= old_key {
+                                break;
+                            }
+                            if let Some(v) = op_val {
+                                let val = alloc.new_value(op_key, v)?;
+                                packer.push(alloc, op_key, val)?;
+                            }
+                            op_idx += 1;
+                        }
+                        if let Some(&(op_key, op_val)) = sorted_ops.get(op_idx)
+                            && op_key == old_key
+                        {
+                            alloc.release_overflow(&page, i)?;
+                            if let Some(v) = op_val {
+                                let val = alloc.new_value(op_key, v)?;
+                                packer.push(alloc, op_key, val)?;
+                            }
+                            op_idx += 1;
+                        } else {
+                            let (k, old_val) = page.leaf_entry(i);
+                            packer.push(alloc, k, old_val)?;
+                        }
+                    }
+                }
+                other => return Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
+            }
+        }
+        release_owned_subtree(alloc, mid)?;
+    }
+
+    for &(op_key, op_val) in &sorted_ops[op_idx..] {
+        if let Some(v) = op_val {
+            let val = alloc.new_value(op_key, v)?;
+            packer.push(alloc, op_key, val)?;
+        }
+    }
+
+    // Absorb an underfull leftmost leaf of `right` symmetrically.
+    if right != 0 && (left != 0 || mid != 0 || has_puts) {
+        let r_leaf_pid = leftmost_leaf(alloc, right)?;
+        let r_cut = {
+            let r_leaf = alloc.read_page(r_leaf_pid)?;
+            let n = r_leaf.entry_count();
+            (n > 0 && r_leaf.used_bytes() < MERGE_BOUNDARY_BYTES).then(|| {
+                let last = r_leaf.leaf_key(n - 1);
+                let mut after = Vec::with_capacity(last.len() + 1);
+                after.extend_from_slice(last);
+                after.push(0);
+                after
+            })
+        };
+        if let Some(cut) = r_cut {
+            let (popped, new_right) = btree_split_at(alloc, right, &cut)?;
+            right = new_right;
+            if popped != 0 {
+                let page = read_owned_page(alloc, popped)?;
+                for i in 0..page.entry_count() {
+                    let (k, val) = page.leaf_entry(i);
+                    packer.push(alloc, k, val)?;
+                }
+                release_owned_subtree(alloc, popped)?;
+            }
+        }
+    }
+
+    let new_mid = packer.finish(alloc)?;
+    let lm = match (left, new_mid) {
+        (0, m) => m,
+        (l, 0) => l,
+        (l, m) => {
+            let sep = btree_min_key(alloc, m)?.expect("non-empty new_mid has min key");
+            btree_concat_auto(alloc, l, m, sep)?
+        }
+    };
+    let merged = match (lm, right) {
+        (0, r) => r,
+        (l, 0) => l,
+        (l, r) => {
+            let sep = btree_min_key(alloc, r)?.expect("non-empty right has min key");
+            btree_concat_auto(alloc, l, r, sep)?
+        }
+    };
+    unwrap_single_child(alloc, merged)
+}
+
+fn is_dense_delete_run(
+    alloc: &PageAlloc<'_>,
+    root: PageId,
+    run: &[(&[u8], Option<&[u8]>)],
+) -> Result<bool> {
+    // Engage bulk range replace only when the run deletes at least 128 keys (e.g. ADD PRIMARY KEY,
+    // TRUNCATE, DROP TABLE/INDEX, bulk DELETE) and touches a dense fraction of the existing range.
+    if run.iter().filter(|(_, v)| v.is_none()).count() < 128 {
+        return Ok(false);
+    }
+    let lo = run[0].0;
+    let last = run.last().unwrap().0;
+    let mut hi = Vec::with_capacity(last.len() + 1);
+    hi.extend_from_slice(last);
+    hi.push(0);
+    btree_is_dense_range(alloc, root, lo, &hi, (run.len() as u64).saturating_mul(4))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FORCE_KEY_BY_KEY_MIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Apply a large batch of mixed `Put`/`Delete` ops, replacing dense table/index ranges in bulk
+/// via [`btree_replace_range`] while applying unrelated or sparse keys individually.
+pub fn btree_apply_mixed_ops(
+    alloc: &mut PageAlloc<'_>,
+    mut root: PageId,
+    ops: &[KvOp],
+) -> Result<PageId> {
+    #[cfg(test)]
+    if FORCE_KEY_BY_KEY_MIXED.get() {
+        for kv in ops {
+            root = match kv {
+                KvOp::Put { key, value } => btree_put(alloc, root, key, value)?,
+                KvOp::Delete { key } => btree_delete(alloc, root, key)?.0,
+            };
+        }
+        return Ok(root);
+    }
+    let mut sorted: Vec<(&[u8], Option<&[u8]>)> = Vec::with_capacity(ops.len());
+    for kv in ops {
+        match kv {
+            KvOp::Put { key, value } => sorted.push((key, Some(value))),
+            KvOp::Delete { key } => sorted.push((key, None)),
+        }
+    }
+    // Stable sort + dedup so the last op for any key wins (matching sequential semantics).
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    sorted.dedup_by(|next, prev| {
+        let same = next.0 == prev.0;
+        if same {
+            prev.1 = next.1;
+        }
+        same
+    });
+
+    // Partition by 5-byte prefix (SQL table row / index prefixes) so dense table ranges replace in
+    // bulk without reading or rewriting unrelated tables or catalog pages.
+    let mut bulk_runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < sorted.len() {
+        let prefix = sorted[i].0.get(..5);
+        let mut j = i + 1;
+        if let Some(p) = prefix {
+            while j < sorted.len() && sorted[j].0.get(..5) == Some(p) {
+                j += 1;
+            }
+        }
+        if j - i >= 128 && is_dense_delete_run(alloc, root, &sorted[i..j])? {
+            bulk_runs.push((i, j));
+        }
+        i = j;
+    }
+    if bulk_runs.is_empty() && sorted.len() >= 128 && is_dense_delete_run(alloc, root, &sorted)? {
+        bulk_runs.push((0, sorted.len()));
+    }
+    if bulk_runs.is_empty() {
+        for &(key, val) in &sorted {
+            root = match val {
+                Some(v) => btree_put(alloc, root, key, v)?,
+                None => btree_delete(alloc, root, key)?.0,
+            };
+        }
+        return Ok(root);
+    }
+
+    for &(s, e) in &bulk_runs {
+        root = btree_replace_range(alloc, root, &sorted[s..e])?;
+    }
+    let mut cursor = 0usize;
+    for &(s, e) in &bulk_runs {
+        for &(key, val) in &sorted[cursor..s] {
+            root = match val {
+                Some(v) => btree_put(alloc, root, key, v)?,
+                None => btree_delete(alloc, root, key)?.0,
+            };
+        }
+        cursor = e;
+    }
+    for &(key, val) in &sorted[cursor..] {
+        root = match val {
+            Some(v) => btree_put(alloc, root, key, v)?,
+            None => btree_delete(alloc, root, key)?.0,
+        };
+    }
+    Ok(root)
 }
 
 /// O(N) Sorted Bulk B+Tree Loader!
@@ -3680,5 +4283,311 @@ mod tests {
         assert!(is_cold(None));
         everything(&cache, root);
         assert!(!is_cold(None));
+    }
+
+    /// Random differential test comparing `btree_apply_mixed_ops` (bulk range replace) against
+    /// key-by-key `btree_put`/`btree_delete`, verifying `btree_verify` and exact KV equality
+    /// after every step across neighbours, empty ranges, one-page trees, overflow values, and
+    /// long/prefix keys.
+    #[test]
+    fn bulk_replace_random_matches_key_by_key() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let make_key = |table: u32, id: u32, long: bool| -> Vec<u8> {
+            let mut k = Vec::with_capacity(if long { MAX_KEY_LEN } else { 9 });
+            k.push(0x02);
+            k.extend_from_slice(&table.to_be_bytes());
+            if long {
+                k.resize(MAX_KEY_LEN - 4, b'k');
+            }
+            k.extend_from_slice(&id.to_be_bytes());
+            k
+        };
+
+        let run_step = |io: &SimIo,
+                        cache: &PageCache,
+                        next_pid: &mut PageId,
+                        free: &mut Vec<PageId>,
+                        root: PageId,
+                        tx_id: u64,
+                        ops: &[KvOp],
+                        bulk: bool|
+         -> PageId {
+            let mut alloc = PageAlloc::new(io, cache, next_pid, free, tx_id);
+            alloc.skip_hashes = true;
+            let new_root = if bulk {
+                btree_apply_mixed_ops(&mut alloc, root, ops).unwrap()
+            } else {
+                let mut r = root;
+                for op in ops {
+                    r = match op {
+                        KvOp::Put { key, value } => btree_put(&mut alloc, r, key, value).unwrap(),
+                        KvOp::Delete { key } => btree_delete(&mut alloc, r, key).unwrap().0,
+                    };
+                }
+                r
+            };
+            alloc.finish_batch(new_root).unwrap();
+            new_root
+        };
+
+        let dump = |io: &SimIo, cache: &PageCache, root: PageId| -> Vec<(Vec<u8>, Vec<u8>)> {
+            let mut out = Vec::new();
+            let mut f = |k: &[u8], v: &[u8]| {
+                out.push((k.to_vec(), v.to_vec()));
+                Ok::<_, Infallible>(true)
+            };
+            btree_for_each_range(io, cache, root, None, None, None, &mut f).unwrap();
+            out
+        };
+
+        for seed in 0..16u64 {
+            let mut rng = StdRng::seed_from_u64(seed + 77_000);
+            let long_keys = seed % 4 == 3;
+            let io_a = SimIo::new();
+            let io_b = SimIo::new();
+            let cache_a = PageCache::new(CacheBudget::new(200_000));
+            let cache_b = PageCache::new(CacheBudget::new(200_000));
+            let (mut next_a, mut next_b) = (10u64, 10u64);
+            let (mut free_a, mut free_b) = (Vec::new(), Vec::new());
+            let (mut root_a, mut root_b) = (0u64, 0u64);
+            let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+
+            for step in 0..25u64 {
+                let mut ops = Vec::new();
+                let mode = match step {
+                    // Explicitly hit empty tree, one-page tree, empty middle range, and wipe.
+                    0 => 0, // empty tree bulk delete
+                    1 => 1, // one-page tree with 3 neighbour tables
+                    2 => 2, // empty middle range fill + neighbour preservation
+                    3 => 3, // wipe entire tree to 0
+                    _ => rng.random_range(4..10),
+                };
+                match mode {
+                    0 => {
+                        for i in 0..140u32 {
+                            ops.push(KvOp::Delete {
+                                key: make_key(2, i, long_keys),
+                            });
+                        }
+                    }
+                    1 => {
+                        for t in 1..=3u32 {
+                            for i in 0..3u32 {
+                                let k = make_key(t, i, false);
+                                let v = vec![t as u8; 16];
+                                model.insert(k.clone(), v.clone());
+                                ops.push(KvOp::Put { key: k, value: v });
+                            }
+                        }
+                    }
+                    2 => {
+                        for i in 0..140u32 {
+                            let k = make_key(2, i, long_keys);
+                            model.remove(&k);
+                            ops.push(KvOp::Delete { key: k });
+                        }
+                        for i in 200..350u32 {
+                            let k = make_key(2, i, long_keys);
+                            let v = if i % 15 == 0 {
+                                vec![(i & 0xFF) as u8; MAX_INLINE_VAL_LEN + 2_500]
+                            } else {
+                                vec![(i & 0xFF) as u8; 32]
+                            };
+                            model.insert(k.clone(), v.clone());
+                            ops.push(KvOp::Put { key: k, value: v });
+                        }
+                    }
+                    3 => {
+                        for k in std::mem::take(&mut model).into_keys() {
+                            ops.push(KvOp::Delete { key: k });
+                        }
+                        for i in 0..140u32 {
+                            ops.push(KvOp::Delete {
+                                key: make_key(2, 900_000 + i, long_keys),
+                            });
+                        }
+                    }
+                    _ => {
+                        let t = rng.random_range(1..=4u32);
+                        let prefix = [0x02u8]
+                            .into_iter()
+                            .chain(t.to_be_bytes())
+                            .collect::<Vec<_>>();
+                        let existing: Vec<Vec<u8>> = model
+                            .keys()
+                            .filter(|k| k.starts_with(&prefix))
+                            .cloned()
+                            .collect();
+                        let frac = [0.25, 0.75, 1.0][rng.random_range(0..3)];
+                        let mut dels = 0u32;
+                        for k in existing {
+                            if rng.random_bool(frac) {
+                                model.remove(&k);
+                                ops.push(KvOp::Delete { key: k });
+                                dels += 1;
+                            }
+                        }
+                        for pad in 0..135u32.saturating_sub(dels) {
+                            let k = make_key(t, 800_000 + pad, long_keys);
+                            model.remove(&k);
+                            ops.push(KvOp::Delete { key: k });
+                        }
+                        let puts = [0u32, 1, 25, 180][rng.random_range(0..4)];
+                        let base = rng.random_range(0..50_000u32);
+                        for i in 0..puts {
+                            let k = make_key(t, base + i, long_keys);
+                            let len = match rng.random_range(0..20) {
+                                0 => 0,
+                                1..=16 => rng.random_range(1..120),
+                                17..=18 => rng.random_range(MAX_INLINE_VAL_LEN + 1..6_000),
+                                _ => rng.random_range(6_000..10_000),
+                            };
+                            let mut v = vec![0u8; len];
+                            rng.fill(&mut v[..]);
+                            model.insert(k.clone(), v.clone());
+                            ops.push(KvOp::Put { key: k, value: v });
+                        }
+                        // Also write a catalog key outside the table range.
+                        let cat_k = format!("\x01cat/tbl/{t}").into_bytes();
+                        let cat_v = format!("s{seed}:{step}").into_bytes();
+                        model.insert(cat_k.clone(), cat_v.clone());
+                        ops.push(KvOp::Put {
+                            key: cat_k,
+                            value: cat_v,
+                        });
+                    }
+                }
+
+                let tx = step + 1;
+                root_a = run_step(
+                    &io_a,
+                    &cache_a,
+                    &mut next_a,
+                    &mut free_a,
+                    root_a,
+                    tx,
+                    &ops,
+                    true,
+                );
+                root_b = run_step(
+                    &io_b,
+                    &cache_b,
+                    &mut next_b,
+                    &mut free_b,
+                    root_b,
+                    tx,
+                    &ops,
+                    false,
+                );
+
+                // `btree_verify` checks uniform leaf depth, separator bounds, no duplicate pages,
+                // and no shared overflow chains after every single step.
+                let pages_a = btree_verify(&io_a, &cache_a, root_a)
+                    .unwrap_or_else(|e| panic!("seed={seed} step={step} bulk verify: {e}"));
+                let _pages_b = btree_verify(&io_b, &cache_b, root_b)
+                    .unwrap_or_else(|e| panic!("seed={seed} step={step} per-key verify: {e}"));
+
+                let dump_a = dump(&io_a, &cache_a, root_a);
+                let dump_b = dump(&io_b, &cache_b, root_b);
+                assert!(
+                    dump_a == dump_b,
+                    "seed={seed} step={step}: bulk ({}) != per-key ({})",
+                    dump_a.len(),
+                    dump_b.len()
+                );
+                let want: Vec<(Vec<u8>, Vec<u8>)> =
+                    model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                assert!(dump_a == want, "seed={seed} step={step}: model mismatch");
+                if model.is_empty() {
+                    assert_eq!(root_a, 0, "seed={seed} step={step}: empty tree root != 0");
+                    assert!(pages_a.is_empty());
+                }
+            }
+        }
+    }
+
+    /// Measure live page count and on-disk data file size after a full-table rekey (bulk range
+    /// replace vs key-by-key deletes + puts) followed by vacuum.
+    #[test]
+    fn bulk_replace_uses_fewer_pages_and_smaller_file_than_key_by_key() {
+        let measure = |n_rows: u32, val_len: usize, bulk: bool| -> (usize, u64, u64) {
+            let data = Arc::new(SimIo::new());
+            let wal = Arc::new(SimIo::new());
+            let clock = Arc::new(crate::SimClock::new(1_000));
+            let config = StoreConfig {
+                history_retention: Some(std::time::Duration::ZERO),
+                background_checkpoints: false,
+                ..StoreConfig::default()
+            };
+            let store = KvistStore::open_with_io(data.clone(), wal, clock.clone(), config).unwrap();
+            let row_key = |pfx: u8, id: u32| -> Vec<u8> {
+                let mut k = Vec::with_capacity(10);
+                k.push(0x02);
+                k.extend_from_slice(&1u32.to_be_bytes());
+                k.push(pfx);
+                k.extend_from_slice(&id.to_be_bytes());
+                k
+            };
+            let mut init = WriteBatch::new("main");
+            for i in 0..n_rows {
+                init.put(row_key(0, i), vec![(i & 0xFF) as u8; val_len]);
+            }
+            store.commit(init).unwrap();
+
+            // Rekey into pseudo-random primary-key order (like ADD PRIMARY KEY on a keyless table)
+            // in ONE commit so bulk vs key-by-key sees the exact same batch.
+            let mut wb = WriteBatch::new("main");
+            for i in 0..n_rows {
+                wb.delete(row_key(0, i));
+            }
+            for i in 0..n_rows {
+                let pk = ((i as u64 * 2_654_435_761) % n_rows as u64) as u32;
+                wb.put(row_key(1, pk), vec![(i & 0xFF) as u8; val_len]);
+            }
+            FORCE_KEY_BY_KEY_MIXED.set(!bulk);
+            store.commit(wb).unwrap();
+            FORCE_KEY_BY_KEY_MIXED.set(false);
+            store.checkpoint().unwrap();
+            let bytes_before_vac = data.len().unwrap();
+            clock.advance(10);
+            store.vacuum().unwrap();
+            let audit = store.audit().unwrap();
+            assert_eq!(audit.leaked, []);
+            (audit.live, bytes_before_vac, data.len().unwrap())
+        };
+
+        let (bulk_narrow_pages, bulk_narrow_pre, bulk_narrow_post) = measure(10_000, 48, true);
+        let (old_narrow_pages, old_narrow_pre, old_narrow_post) = measure(10_000, 48, false);
+        println!(
+            "10k narrow rekey (1 commit): bulk={bulk_narrow_pages} live pages (pre-vac {bulk_narrow_pre} B, post-vac {bulk_narrow_post} B) vs key-by-key={old_narrow_pages} live pages (pre-vac {old_narrow_pre} B, post-vac {old_narrow_post} B)"
+        );
+        assert!(
+            bulk_narrow_pages < old_narrow_pages * 75 / 100,
+            "narrow bulk={bulk_narrow_pages} vs old={old_narrow_pages}"
+        );
+        assert!(
+            bulk_narrow_pre < old_narrow_pre,
+            "narrow pre-vac file bulk={bulk_narrow_pre} B vs old={old_narrow_pre} B"
+        );
+        assert!(
+            bulk_narrow_post <= old_narrow_post,
+            "narrow post-vac file bulk={bulk_narrow_post} B vs old={old_narrow_post} B"
+        );
+
+        let (bulk_wide_pages, bulk_wide_pre, bulk_wide_post) = measure(500, 6_000, true);
+        let (old_wide_pages, old_wide_pre, old_wide_post) = measure(500, 6_000, false);
+        println!(
+            "500 wide (6 KB) rekey (1 commit): bulk={bulk_wide_pages} live pages (pre-vac {bulk_wide_pre} B, post-vac {bulk_wide_post} B) vs key-by-key={old_wide_pages} live pages (pre-vac {old_wide_pre} B, post-vac {old_wide_post} B)"
+        );
+        assert!(
+            bulk_wide_pages <= old_wide_pages,
+            "wide bulk={bulk_wide_pages} vs old={old_wide_pages}"
+        );
+        assert!(
+            bulk_wide_post <= old_wide_post,
+            "wide post-vac file bulk={bulk_wide_post} B vs old={old_wide_post} B"
+        );
     }
 }

@@ -1174,6 +1174,8 @@ impl StoreCore {
                 same
             });
             root = btree_bulk_put_sorted(alloc, root, &pairs)?;
+        } else if ops.len() >= 128 {
+            root = crate::btree::btree_apply_mixed_ops(alloc, root, ops)?;
         } else {
             for kv in ops {
                 root = match kv {

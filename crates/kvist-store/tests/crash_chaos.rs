@@ -654,3 +654,174 @@ fn concurrent_writers_survive_power_cuts() {
     assert!(online > 0);
     println!("{lost} commits were lost before anyone was told that they are durable");
 }
+
+/// Cut power at EVERY single disk write, sync, and truncate during a bulk range replace (with
+/// neighbour tables, overflow values, and a branch holding the old root), checkpoint, branch
+/// deletion, and vacuum. After every cut the store must reopen cleanly, pass `audit()`, and match
+/// one of the valid committed states.
+#[test]
+fn bulk_replace_survives_a_crash_at_every_write() {
+    let config = StoreConfig {
+        cache_pages: Some(128),
+        sync_wal_on_commit: true,
+        auto_checkpoint_wal_bytes: 0,
+        background_checkpoints: false,
+        online_checkpoint: OnlineCheckpoint::EARLY,
+        max_replay_steps: 200,
+        history_retention: Some(Duration::ZERO),
+        history_policy: None,
+        max_branch_bytes: None,
+    };
+    let row_key = |table: u32, pfx: u8, id: u32| -> Vec<u8> {
+        let mut k = Vec::with_capacity(10);
+        k.push(0x02);
+        k.extend_from_slice(&table.to_be_bytes());
+        k.push(pfx);
+        k.extend_from_slice(&id.to_be_bytes());
+        k
+    };
+    let build_base = || -> (Machine, Contents, Contents, Contents) {
+        let m = Machine::new(config.clone());
+        let store = m.open().unwrap();
+        let mut wb = WriteBatch::new("main");
+        for i in 0..40u32 {
+            wb.put(row_key(1, 0, i), vec![1; 40]);
+            wb.put(row_key(3, 0, i), vec![3; 40]);
+        }
+        for i in 0..160u32 {
+            let v = if i % 20 == 0 {
+                vec![2; 4_500]
+            } else {
+                vec![2; 40]
+            };
+            wb.put(row_key(2, 0, i), v);
+        }
+        store.commit(wb).unwrap();
+        store.create_branch("old", "main").unwrap();
+        store.checkpoint().unwrap();
+        let s0 = Contents::read(&store);
+
+        let mut rekey = WriteBatch::new("main");
+        for i in 0..160u32 {
+            rekey.delete(row_key(2, 0, i));
+        }
+        for i in 0..160u32 {
+            let pk = (i * 37) % 160;
+            let v = if i % 20 == 0 {
+                vec![9; 4_500]
+            } else {
+                vec![9; 40]
+            };
+            rekey.put(row_key(2, 1, pk), v);
+        }
+        rekey.put(b"\x01cat/tbl/2".to_vec(), b"v2".to_vec());
+        store.commit(rekey).unwrap();
+        let s1 = Contents::read(&store);
+        store.delete_branch("old").unwrap();
+        let s2 = Contents::read(&store);
+        drop(store);
+        (m, s0, s1, s2)
+    };
+    let (_, state_before, state_rekeyed, state_dropped) = build_base();
+
+    let run_sequence = |m: &Machine| -> Result<()> {
+        let store = m.open()?;
+        let mut rekey = WriteBatch::new("main");
+        for i in 0..160u32 {
+            rekey.delete(row_key(2, 0, i));
+        }
+        for i in 0..160u32 {
+            let pk = (i * 37) % 160;
+            let v = if i % 20 == 0 {
+                vec![9; 4_500]
+            } else {
+                vec![9; 40]
+            };
+            rekey.put(row_key(2, 1, pk), v);
+        }
+        rekey.put(b"\x01cat/tbl/2".to_vec(), b"v2".to_vec());
+        store.commit(rekey)?;
+        store.checkpoint()?;
+        store.delete_branch("old")?;
+        m.clock.advance(10);
+        store.vacuum()?;
+        Ok(())
+    };
+
+    let init_machine = || -> Machine {
+        let m = Machine::new(config.clone());
+        let store = m.open().unwrap();
+        let mut wb = WriteBatch::new("main");
+        for i in 0..40u32 {
+            wb.put(row_key(1, 0, i), vec![1; 40]);
+            wb.put(row_key(3, 0, i), vec![3; 40]);
+        }
+        for i in 0..160u32 {
+            let v = if i % 20 == 0 {
+                vec![2; 4_500]
+            } else {
+                vec![2; 40]
+            };
+            wb.put(row_key(2, 0, i), v);
+        }
+        store.commit(wb).unwrap();
+        store.create_branch("old", "main").unwrap();
+        store.checkpoint().unwrap();
+        drop(store);
+        m
+    };
+
+    // Cut power at every single disk operation until the full sequence completes without tripping.
+    let mut rng = StdRng::seed_from_u64(99);
+    let mut cuts = 0u64;
+    for cut_at in 0..5_000u64 {
+        let m = init_machine();
+        m.power.arm(cut_at, Trouble::PowerCut);
+        let res = run_sequence(&m);
+        let fired = m.power.off.load(SeqCst);
+        m.crash(None, &mut rng);
+
+        let reopened = m
+            .open()
+            .unwrap_or_else(|e| panic!("cut_at={cut_at}: reopen failed: {e}"));
+        reopened
+            .audit()
+            .unwrap_or_else(|e| panic!("cut_at={cut_at}: audit failed: {e}"));
+        let got = Contents::read(&reopened);
+        assert!(
+            got == state_before || got == state_rekeyed || got == state_dropped,
+            "cut_at={cut_at}: unexpected state {}",
+            got.summary()
+        );
+        // A power cut between vacuum's two checkpoints leaves pruned pages for the next vacuum;
+        // once a follow-up vacuum runs, zero pages may remain leaked.
+        reopened.vacuum().unwrap();
+        let after_vac = reopened
+            .audit()
+            .unwrap_or_else(|e| panic!("cut_at={cut_at}: post-vacuum audit failed: {e}"));
+        assert_eq!(
+            after_vac.leaked,
+            [],
+            "cut_at={cut_at}: leaked after vacuum {after_vac:?}"
+        );
+        if !fired {
+            assert!(
+                res.is_ok(),
+                "cut_at={cut_at}: failed without power cut: {res:?}"
+            );
+            assert!(
+                got == state_dropped,
+                "cut_at={cut_at}: final state mismatch"
+            );
+            cuts = cut_at;
+            break;
+        }
+    }
+    println!(
+        "bulk_replace_survives_a_crash_at_every_write: verified {cuts} write/sync/truncate crash points"
+    );
+    assert!(
+        cuts > 20,
+        "expected dozens of write/sync points, got {cuts}"
+    );
+}

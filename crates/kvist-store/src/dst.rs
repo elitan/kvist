@@ -794,4 +794,126 @@ mod tests {
         assert_eq!(reopened.get("main", b"k1").unwrap().unwrap(), b"v1");
         assert_eq!(reopened.get("main", b"k2").unwrap().unwrap(), b"v2");
     }
+
+    #[test]
+    fn dst_bulk_replace_crash_recovery() {
+        for seed in 1..=6u64 {
+            let mut rng = StdRng::seed_from_u64(seed + 42_000);
+            let data_io = Arc::new(SimIo::new());
+            let wal_io = Arc::new(SimIo::new());
+            let clock = Arc::new(SimClock::new(1_700_000_000_000));
+            let config = StoreConfig {
+                cache_pages: Some(128),
+                sync_wal_on_commit: true,
+                auto_checkpoint_wal_bytes: 64 * 1024,
+                background_checkpoints: false,
+                history_retention: Some(HISTORY_RETENTION),
+                history_policy: None,
+                max_branch_bytes: None,
+                online_checkpoint: OnlineCheckpoint::EARLY,
+                max_replay_steps: 150,
+            };
+            let mut store = KvistStore::open_with_io(
+                data_io.clone(),
+                wal_io.clone(),
+                clock.clone(),
+                config.clone(),
+            )
+            .unwrap();
+            let mut oracle: BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>> =
+                BTreeMap::from([("main".into(), BTreeMap::new())]);
+            let row_key = |t: u32, i: u32| -> Vec<u8> {
+                let mut k = Vec::with_capacity(9);
+                k.push(0x02);
+                k.extend_from_slice(&t.to_be_bytes());
+                k.extend_from_slice(&i.to_be_bytes());
+                k
+            };
+
+            for step in 0..40 {
+                clock.advance(rng.random_range(10..800));
+                let brs: Vec<String> = oracle.keys().cloned().collect();
+                let br = brs[rng.random_range(0..brs.len())].clone();
+                match rng.random_range(0..10) {
+                    0..=5 => {
+                        let t = rng.random_range(1..=3u32);
+                        let prefix = [0x02u8]
+                            .into_iter()
+                            .chain(t.to_be_bytes())
+                            .collect::<Vec<_>>();
+                        let map = oracle.get_mut(&br).unwrap();
+                        let existing: Vec<Vec<u8>> = map
+                            .keys()
+                            .filter(|k| k.starts_with(&prefix))
+                            .cloned()
+                            .collect();
+                        let mut wb = WriteBatch::new(&br);
+                        let mut dels = 0u32;
+                        for k in existing {
+                            if rng.random_bool(0.85) {
+                                map.remove(&k);
+                                wb.delete(k);
+                                dels += 1;
+                            }
+                        }
+                        for pad in 0..140u32.saturating_sub(dels) {
+                            let k = row_key(t, 500_000 + pad);
+                            map.remove(&k);
+                            wb.delete(k);
+                        }
+                        let puts = [0u32, 30, 180][rng.random_range(0..3)];
+                        let base = rng.random_range(0..100_000u32);
+                        for i in 0..puts {
+                            let k = row_key(t, base + i);
+                            let len = if rng.random_bool(0.06) {
+                                rng.random_range(1200..6000)
+                            } else {
+                                rng.random_range(8..64)
+                            };
+                            let mut v = vec![0u8; len];
+                            rng.fill(&mut v[..]);
+                            map.insert(k.clone(), v.clone());
+                            wb.put(k, v);
+                        }
+                        store.commit(wb).unwrap();
+                    }
+                    6 if oracle.len() < 4 => {
+                        let name = format!("br-{step}");
+                        store.create_branch(&name, &br).unwrap();
+                        oracle.insert(name, oracle[&br].clone());
+                    }
+                    7 if br != "main" => {
+                        store.delete_branch(&br).unwrap();
+                        oracle.remove(&br);
+                    }
+                    8 => {
+                        store.vacuum().unwrap();
+                    }
+                    _ => {
+                        // Sudden power cut + torn unsynced writes + crash recovery.
+                        drop(store);
+                        data_io.drop_unsynced();
+                        wal_io.drop_unsynced();
+                        store = KvistStore::open_with_io(
+                            data_io.clone(),
+                            wal_io.clone(),
+                            clock.clone(),
+                            config.clone(),
+                        )
+                        .unwrap();
+                    }
+                }
+                audit(&store, &format!("bulk_dst seed={seed} step={step}"));
+                for (name, map) in &oracle {
+                    let found = store.read_branch(name).unwrap().range(None, None).unwrap();
+                    let want: Vec<(Vec<u8>, Vec<u8>)> =
+                        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    assert_eq!(
+                        found, want,
+                        "bulk_dst seed={seed} step={step} branch={name}"
+                    );
+                }
+            }
+        }
+    }
 }
