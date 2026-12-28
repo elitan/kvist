@@ -61,6 +61,7 @@ pub use store::{
 pub use superblock::{FIRST_DATA_PAGE, StoreRole, SuperblockRole};
 pub use table_locks::{TableLockGuard, TableLockMode};
 pub use wal::KvOp;
+pub use writeback::{DEFAULT_PROTECTED_ACTIVE_WINDOW, DEFAULT_STANDARD_DIRTY_LIMIT_PCT, WriteTier};
 
 #[cfg(test)]
 mod tests {

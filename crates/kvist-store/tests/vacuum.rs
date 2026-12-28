@@ -78,6 +78,7 @@ impl Disks {
             history_retention: self.retention,
             history_policy: None,
             max_branch_bytes: None,
+            ..StoreConfig::default()
         };
         let (data, wal) = (self.data.clone(), self.wal.clone());
         KvistStore::open_with_io(data, wal, self.clock.clone(), config).unwrap()
@@ -564,6 +565,7 @@ fn vacuums_run_while_branches_come_and_go() {
             history_retention: Some(Duration::from_millis(retention_ms)),
             history_policy: None,
             max_branch_bytes: None,
+            ..StoreConfig::default()
         };
         let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
         let store = KvistStore::open_with_io(data, wal, Arc::new(SystemClock), config).unwrap();
@@ -762,6 +764,7 @@ fn tiered_vacuum_thins_history_audits_cleanly_and_survives_reopen() {
             history_retention: None,
             history_policy: Some(HistoryPolicy::Tiered(policy.clone())),
             max_branch_bytes: None,
+            ..StoreConfig::default()
         };
         KvistStore::open_with_io(
             disks.data.clone(),
@@ -950,6 +953,7 @@ fn tiered_gc_can_skip_accuracy_and_policy_change_invalidation() {
         history_retention: None,
         history_policy: Some(HistoryPolicy::Tiered(policy)),
         max_branch_bytes: None,
+        ..StoreConfig::default()
     };
     let store = KvistStore::open_with_io(
         disks.data.clone(),

@@ -451,6 +451,7 @@ fn a_crash_at_any_moment_loses_nothing_durable() {
             background_checkpoints: rng.random_bool(0.5),
             online_checkpoint: OnlineCheckpoint::EARLY,
             max_replay_steps: [50, 100_000][rng.random_range(0..2)],
+            ..StoreConfig::default()
         });
         // The states that a crash may leave behind, the newest last.
         let empty = Contents {
@@ -683,6 +684,7 @@ fn bulk_replace_survives_a_crash_at_every_write() {
         history_retention: Some(Duration::ZERO),
         history_policy: None,
         max_branch_bytes: None,
+        ..StoreConfig::default()
     };
     let row_key = |table: u32, pfx: u8, id: u32| -> Vec<u8> {
         let mut k = Vec::with_capacity(10);

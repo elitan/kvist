@@ -51,6 +51,7 @@ impl Disks {
             history_retention: Some(Duration::ZERO),
             history_policy: None,
             max_branch_bytes: None,
+            ..StoreConfig::default()
         };
         KvistStore::open_with_io(
             self.data.clone(),
