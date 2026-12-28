@@ -11,11 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: rls3, sha: ef32e834700ca880c1f534cf9a10bee86c3a147d, with: "" }
-          - { name: shrink, sha: 6171d5587713f6dfe3387c9da3b32d067b12c8ba, with: "" }
-          - { name: base-448, sha: 448e48094a6495e0a2adffccae6db03f398bbfb6, with: "" }
-          - { name: multi, sha: d28840d2286c3a2268a1e3ebb35e0275dbbc6bdd, with: "" }
-          - { name: check3b, sha: 4625b68984968afd429d7769f62453a4256e923a, with: "" }
+          - { name: main-7c7, sha: 7c7a05db4eccd3534186d101e56752d5284cefaf, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
