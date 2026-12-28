@@ -6,6 +6,7 @@ mod client_stream;
 pub mod codec;
 mod drain;
 mod fingerprint;
+mod offload;
 mod runtime;
 pub mod server;
 pub mod startup;
@@ -23,6 +24,7 @@ pub use kvist_sql::{
     BranchTier, DEFAULT_WORK_MEM_BYTES, GlobalMemoryBudget, MemoryStats, QueryMemoryBudget,
     SessionLimits, TierMemoryBudget,
 };
+pub use offload::{inline_exec_enabled, offload_demotions_total, setpriority_was_refused};
 pub use runtime::server_runtime;
 pub use server::{
     DEFAULT_MAX_CONNECTIONS, MAX_PORTALS_PER_CONN, MAX_PREPARED_STATEMENTS_PER_CONN, NotifyHub,
@@ -584,6 +586,7 @@ mod tests {
         let (st, flag) = (store.clone(), replace.clone());
         let auth = AuthMode::PerBranch(Arc::new(move |branch: &str| {
             if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                let _allow = kvist_store::enter_blocking_allowed();
                 st.delete_branch(branch).unwrap();
                 st.create_branch(branch, "main").unwrap();
             }
