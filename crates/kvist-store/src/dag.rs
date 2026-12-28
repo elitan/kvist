@@ -2018,7 +2018,11 @@ mod tests {
         for allow_backwards in [false, true] {
             for seed in 0..80u64 {
                 let mut rng = StdRng::seed_from_u64(
-                    seed ^ if allow_backwards { 0xBAD_C10C } else { 0x600D_C10C },
+                    seed ^ if allow_backwards {
+                        0xBAD_C10C
+                    } else {
+                        0x600D_C10C
+                    },
                 );
                 let mut dag = DagState::initial(1_000);
                 let mut now_ms = 1_000u64;
@@ -2090,8 +2094,12 @@ mod tests {
                             let pinned = vec![any];
                             let mut expected = dag.clone();
                             let r_actual = dag.prune_history_tiered(now_ms, &policy, &pinned);
-                            let r_expected =
-                                prune_history_tiered_reference(&mut expected, now_ms, &policy, &pinned);
+                            let r_expected = prune_history_tiered_reference(
+                                &mut expected,
+                                now_ms,
+                                &policy,
+                                &pinned,
+                            );
                             assert_eq!(
                                 r_actual, r_expected,
                                 "backwards={allow_backwards} seed={seed} step={step}: removed count"

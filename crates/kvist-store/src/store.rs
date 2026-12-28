@@ -4538,13 +4538,7 @@ mod vacuum_skip_tests {
     /// Returns `true` if `store.vacuum()` took the fast-skip path (verified by holding `dag.read()`
     /// across the call if `expect_skip`, or checking whether `gc.pruned.lsn` moved to current LSN).
     fn last_pruned_lsn(store: &KvistStore) -> Option<u64> {
-        store
-            .shared
-            .gc_lock
-            .read()
-            .pruned
-            .as_ref()
-            .map(|p| p.lsn)
+        store.shared.gc_lock.read().pruned.as_ref().map(|p| p.lsn)
     }
 
     fn current_lsn(store: &KvistStore) -> u64 {
@@ -4755,7 +4749,10 @@ mod vacuum_skip_tests {
         clock.advance(4 * MIN);
         store.put("main", "k", "m6").unwrap();
         let rep = store.vacuum().unwrap();
-        assert!(rep.commits_removed >= 8, "expected thinning after 5m: {rep:?}");
+        assert!(
+            rep.commits_removed >= 8,
+            "expected thinning after 5m: {rep:?}"
+        );
         assert_eq!(last_pruned_lsn(&store), Some(current_lsn(&store)));
     }
 

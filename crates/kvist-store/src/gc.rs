@@ -134,8 +134,7 @@ pub(crate) struct GcState {
 
 impl GcState {
     pub fn can_skip(&self, how: &Prune, check: &PruneCheck<'_>) -> bool {
-        *how == Prune::Nothing
-            || (self.pruned.as_ref()).is_some_and(|last| last.covers(how, check))
+        *how == Prune::Nothing || (self.pruned.as_ref()).is_some_and(|last| last.covers(how, check))
     }
 }
 
