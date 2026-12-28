@@ -32,6 +32,9 @@ struct Shared {
     /// Held while the data file is written and synced: a failed sync is only reported once, so it
     /// must not go to someone else.
     file: Mutex<()>,
+    /// Held while waiting for `file`, so that the next one in line gets it. A checkpoint takes
+    /// `file` many times, and the background thread must not keep it for a long flush.
+    next: Mutex<()>,
 }
 
 impl Shared {
@@ -39,12 +42,18 @@ impl Shared {
         self.cache.dirty_count() >= PAGES_PER_SYNC.min(self.limit / 4)
     }
 
-    /// Write and sync all changed pages. The caller holds `file`.
-    fn flush(&self) -> Result<()> {
-        // Let waiting writers go on as soon as there is room.
+    fn take_file(&self) -> MutexGuard<'_, ()> {
+        let _next = self.next.lock();
+        self.file.lock()
+    }
+
+    /// Write and sync all changed pages, or until `go_on` returns `false`. The caller holds `file`.
+    fn flush(&self, go_on: impl Fn() -> bool) -> Result<()> {
         self.cache.flush_dirty(&*self.io, || {
+            // Let waiting writers go on as soon as there is room.
             let _st = self.state.lock();
             self.done.notify_all();
+            go_on()
         })
     }
 
@@ -64,9 +73,11 @@ impl Shared {
             // so `pause()` (which acquires `file` then `state`) can never observe a clean state
             // after a failed flush or sync.
             if self.is_due() {
-                let _file = self.file.lock();
-                let res = self.flush();
+                let _file = self.take_file();
+                let res = self.flush(|| !self.next.is_locked());
                 let mut st = self.state.lock();
+                // If we stopped early. If there is nothing left, the next round finds out.
+                st.has_work |= self.next.is_locked();
                 if let Err(e) = res {
                     st.error.get_or_insert_with(|| e.to_string());
                 }
@@ -95,6 +106,7 @@ impl Writeback {
                 work: Condvar::new(),
                 done: Condvar::new(),
                 file: Mutex::default(),
+                next: Mutex::default(),
             }),
             thread: OnceLock::new(),
         }
@@ -129,12 +141,12 @@ impl Writeback {
 
     /// Write and sync all changed pages, and let waiting writers go on in the meantime.
     pub fn flush(&self, _paused: &MutexGuard<'_, ()>) -> Result<()> {
-        self.shared.flush()
+        self.shared.flush(|| true)
     }
 
     /// Keep the data file to ourselves for a checkpoint. Fails if earlier pages got lost.
     pub fn pause(&self) -> Result<MutexGuard<'_, ()>> {
-        let file = self.shared.file.lock();
+        let file = self.shared.take_file();
         match &self.shared.state.lock().error {
             None => Ok(file),
             Some(e) => Err(StoreError::Io(std::io::Error::other(e.clone()))),
@@ -218,18 +230,18 @@ mod tests {
         [true, false]
             .into_iter()
             .for_each(|a| answer.send(a).unwrap());
-        assert!(cache.flush_dirty(&*io, || {}).is_err());
+        assert!(cache.flush_dirty(&*io, || true).is_err());
         assert_eq!(cache.dirty_count(), PAGES - PAGES_PER_SYNC);
 
         [true, true]
             .into_iter()
             .for_each(|a| answer.send(a).unwrap());
-        cache.flush_dirty(&*io, || {}).unwrap();
+        cache.flush_dirty(&*io, || true).unwrap();
         assert_eq!(cache.dirty_count(), 0);
 
         // The caller may have written something itself.
         answer.send(true).unwrap();
-        cache.flush_dirty(&*io, || {}).unwrap();
+        cache.flush_dirty(&*io, || true).unwrap();
         const N: usize = PAGES_PER_SYNC;
         assert_eq!(asked.try_iter().collect::<Vec<_>>(), [N, N, N, 3, 0]);
     }
@@ -283,6 +295,35 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoint_waits_for_one_sync_and_not_for_all() {
+        let (cache, io, asked, answer) = setup();
+        let writeback = &Writeback::new(cache, io, 10 * PAGES);
+        writeback.throttle();
+        asked.recv_timeout(SOON).unwrap();
+        std::thread::scope(|s| {
+            let ((send, paused), (go_on, resume)) = (channel(), channel::<()>());
+            s.spawn(move || {
+                let _file = writeback.pause();
+                send.send(()).unwrap();
+                let _ = resume.recv();
+            });
+            while !writeback.shared.next.is_locked() {
+                std::thread::yield_now();
+            }
+            answer.send(true).unwrap();
+            let is_paused = paused.recv_timeout(SOON);
+            let synced_too = asked.try_recv();
+            // The thread goes on by itself afterwards.
+            drop(go_on);
+            let next = asked.recv_timeout(SOON);
+            drop(answer);
+            is_paused.expect("still waiting");
+            assert!(synced_too.is_err());
+            next.expect("the other pages");
+        });
+    }
+
+    #[test]
     fn a_flush_lets_go_of_pages_after_their_sync() {
         let (cache, io, asked, answer) = setup();
         // The thread ends, so that its own small cache does not keep the page.
@@ -290,7 +331,7 @@ mod tests {
         let (first, last) =
             std::thread::scope(|s| s.spawn(|| (get(0), get(PAGES as u64 - 1))).join().unwrap());
         std::thread::scope(|s| {
-            s.spawn(|| cache.flush_dirty(&*io, || {}));
+            s.spawn(|| cache.flush_dirty(&*io, || true));
             asked.recv_timeout(SOON).unwrap();
             answer.send(true).unwrap();
             asked.recv_timeout(SOON).unwrap();

@@ -922,8 +922,8 @@ impl PageCache {
     /// Pages without a successful sync stay dirty, and so in memory, if this fails: after a failed
     /// sync, the disk may have any version of them.
     ///
-    /// Calls `synced` after each sync, when its pages are not dirty any more.
-    pub fn flush_dirty(&self, io: &dyn StorageIo, synced: impl Fn()) -> Result<()> {
+    /// Calls `go_on` after each sync, when its pages are not dirty any more. Stops there on `false`.
+    pub fn flush_dirty(&self, io: &dyn StorageIo, go_on: impl Fn() -> bool) -> Result<()> {
         let mut dirty: Vec<(PageId, Arc<Page>)> = Vec::new();
         for s in self.shards.iter() {
             let shard = s.0.read();
@@ -970,8 +970,7 @@ impl PageCache {
                     shard.enqueue_clean(*id, target);
                 }
             }
-            synced();
-            if dirty.len() == 0 {
+            if !go_on() || dirty.len() == 0 {
                 break;
             }
         }
@@ -1058,7 +1057,7 @@ pub(crate) mod tests {
             page.set_payload_len(1);
             cache.put_dirty(pid, page);
         }
-        cache.flush_dirty(&io, || {}).unwrap();
+        cache.flush_dirty(&io, || true).unwrap();
         io
     }
 
@@ -1123,7 +1122,7 @@ pub(crate) mod tests {
         assert!((900..=1_000).contains(&counted(&budget).0));
         check_counts(&budget, &[&load, &other]);
 
-        load.flush_dirty(&io, || {}).unwrap();
+        load.flush_dirty(&io, || true).unwrap();
         assert_eq!(counted(&budget).1, 0);
         assert!((3_600..=4_000).contains(&counted(&budget).0));
         check_counts(&budget, &[&load, &other]);
@@ -1158,7 +1157,7 @@ pub(crate) mod tests {
                         }
                         // Only one thread at a time may write the pages of a cache.
                         if t < 2 && i % 500 == 0 {
-                            caches[t as usize].flush_dirty(io, || {}).unwrap();
+                            caches[t as usize].flush_dirty(io, || true).unwrap();
                         }
                         // 4 threads can be past the check at the same time.
                         // A flush can make all dirty pages clean at once.
@@ -1171,7 +1170,7 @@ pub(crate) mod tests {
         });
         check_counts(&budget, &[&caches[0], &caches[1]]);
         for cache in &caches {
-            cache.flush_dirty(&io, || {}).unwrap();
+            cache.flush_dirty(&io, || true).unwrap();
         }
         check_counts(&budget, &[&caches[0], &caches[1]]);
         assert!(counted(&budget).0 <= 600);
@@ -1209,7 +1208,7 @@ pub(crate) mod tests {
                 cache.remove(pid);
                 cache.put_dirty(pid, Page::new(PageKind::Leaf, 1));
             }
-            cache.flush_dirty(&io, || {}).unwrap();
+            cache.flush_dirty(&io, || true).unwrap();
         }
         let queued = |s: &PaddedShard| {
             let shard = s.0.read();

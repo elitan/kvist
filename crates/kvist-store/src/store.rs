@@ -179,9 +179,10 @@ pub struct PageAudit {
     pub leaked: Vec<PageId>,
 }
 
-/// Writers wait while a store has more changed pages in memory than this (256 MB). A larger cache
-/// does not raise it: dirty pages can't be dropped, and the next sync has to write all of them.
-const MAX_DIRTY_PAGES: usize = 65_536;
+/// Writers wait while a store has more changed pages in memory than this (16 MB). A larger cache
+/// does not raise it: dirty pages can't be dropped, and a checkpoint writes the last of them with
+/// writers locked out. If writers are faster than the disk, there are always this many.
+const MAX_DIRTY_PAGES: usize = 4_096;
 
 fn duration_ms(keep: Duration) -> u64 {
     u64::try_from(keep.as_millis()).unwrap_or(u64::MAX)
