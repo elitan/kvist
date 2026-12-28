@@ -302,7 +302,7 @@ fn set_config_and_plpgsql_changes_in_same_statement() {
     assert_eq!(q(&mut s, "SELECT two_tenants()"), "1,1");
 
     // View containing `set_config` must also prevent folding `current_setting` to 'init' before
-    // the view runs.
+    // the view runs, including when a non-recursive CTE shadows the view's name.
     run(
         &mut s,
         "CREATE VIEW v_bump AS SELECT id, set_config('app.x', id::text, false) AS c FROM users;",
@@ -315,6 +315,185 @@ fn set_config_and_plpgsql_changes_in_same_statement() {
         ),
         "3"
     );
+    run(&mut s, "SET app.x = 'init'");
+    assert_eq!(
+        q(
+            &mut s,
+            "WITH v_bump AS (SELECT * FROM v_bump)
+             SELECT id FROM v_bump WHERE c = current_setting('app.x')"
+        ),
+        "3"
+    );
+    run(&mut s, "SET app.x = 'init'");
+    assert_eq!(
+        q(
+            &mut s,
+            "WITH a AS (SELECT * FROM v_bump), v_bump AS (SELECT 1 AS c)
+             SELECT id FROM a WHERE c = current_setting('app.x')"
+        ),
+        "3"
+    );
+}
+
+/// Custom settings (names with a dot) match PostgreSQL 18 across SET LOCAL + COMMIT/ROLLBACK,
+/// RESET, RESET ALL, DISCARD ALL, and set_config; built-in names without a dot stay `''` rather
+/// than raising 42704, and every SHOW / pg_settings name matches `current_setting`.
+#[test]
+fn custom_setting_lifecycle_and_builtin_parity_match_pg18() {
+    let mut s = sess(&store());
+
+    // Never-set custom setting: 42704 without missing_ok, NULL with missing_ok = true.
+    assert_eq!(code(&mut s, "SELECT current_setting('app.never')"), "42704");
+    assert_eq!(
+        q(&mut s, "SELECT current_setting('app.never', true) IS NULL"),
+        "t"
+    );
+
+    // SET LOCAL + COMMIT -> '' (known for the rest of the session, not 42704, not NULL).
+    run(&mut s, "BEGIN; SET LOCAL app.c = '3'; COMMIT");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT current_setting('app.c') = '', current_setting('app.c', true) = ''"
+        ),
+        "t|t"
+    );
+
+    // SET LOCAL + ROLLBACK -> ''.
+    run(&mut s, "BEGIN; SET LOCAL app.r = '3'; ROLLBACK");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT current_setting('app.r') = '', current_setting('app.r', true) = ''"
+        ),
+        "t|t"
+    );
+
+    // SET + RESET -> ''.
+    run(&mut s, "SET app.k = '3'; RESET app.k");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT current_setting('app.k') = '', current_setting('app.k', true) = ''"
+        ),
+        "t|t"
+    );
+
+    // SET + RESET ALL -> ''.
+    run(&mut s, "SET app.a = '3'; RESET ALL");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT current_setting('app.a') = '', current_setting('app.a', true) = ''"
+        ),
+        "t|t"
+    );
+
+    // SET + DISCARD ALL -> ''.
+    run(&mut s, "SET app.d = '3'; DISCARD ALL");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT current_setting('app.d') = '', current_setting('app.d', true) = ''"
+        ),
+        "t|t"
+    );
+
+    // SET inside tx + ROLLBACK -> ''.
+    run(&mut s, "BEGIN; SET app.tr = '3'; ROLLBACK");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT current_setting('app.tr') = '', current_setting('app.tr', true) = ''"
+        ),
+        "t|t"
+    );
+
+    // set_config(local = true) + COMMIT / ROLLBACK -> ''.
+    run(
+        &mut s,
+        "BEGIN; SELECT set_config('app.sc1', '9', true); COMMIT",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT current_setting('app.sc1') = '', current_setting('app.sc1', true) = ''"
+        ),
+        "t|t"
+    );
+    run(
+        &mut s,
+        "BEGIN; SELECT set_config('app.sc2', '9', true); ROLLBACK",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT current_setting('app.sc2') = '', current_setting('app.sc2', true) = ''"
+        ),
+        "t|t"
+    );
+
+    // Built-in PostgreSQL names without a dot that Kvist does not store keep returning ''.
+    for name in [
+        "work_mem",
+        "effective_cache_size",
+        "enable_seqscan",
+        "temp_buffers",
+    ] {
+        assert_eq!(
+            q(&mut s, &format!("SELECT current_setting('{name}') = ''")),
+            "t",
+            "{name}"
+        );
+    }
+
+    // Every name in pg_settings gives the same value via current_setting.
+    let pg_settings = s
+        .execute_sql("SELECT name, setting FROM pg_settings")
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows;
+    assert!(!pg_settings.is_empty());
+    for row in pg_settings {
+        let name = row[0].to_pg_text();
+        let setting = row[1].to_pg_text();
+        assert_eq!(
+            q(&mut s, &format!("SELECT current_setting('{name}')")),
+            setting,
+            "pg_settings mismatch for {name}"
+        );
+    }
+
+    // Every name SHOW knows gives the same value via current_setting.
+    for name in [
+        "kvist.branch",
+        "kvist.as_of_commit",
+        "kvist.track_reads",
+        "transaction_isolation",
+        "default_transaction_isolation",
+        "transaction_read_only",
+        "default_transaction_read_only",
+        "server_version",
+        "server_version_num",
+        "server_encoding",
+        "client_encoding",
+        "standard_conforming_strings",
+        "timezone",
+        "search_path",
+        "datestyle",
+        "intervalstyle",
+        "statement_timeout",
+        "lock_timeout",
+        "idle_in_transaction_session_timeout",
+        "transaction_timeout",
+        "application_name",
+        "default_text_search_config",
+    ] {
+        let shown = q(&mut s, &format!("SHOW {name}"));
+        let got = q(&mut s, &format!("SELECT current_setting('{name}')"));
+        assert_eq!(got, shown, "SHOW vs current_setting mismatch for {name}");
+    }
 }
 
 /// Missing settings, `missing_ok`, empty string `''`, failing casts, NULL args, and per-row

@@ -1319,6 +1319,9 @@ pub struct Session {
     limits: SessionLimits,
     /// What `RESET` goes back to, where that is not the default of the server.
     startup_settings: HashMap<String, String>,
+    /// Custom settings (names with a dot) that have ever been set in this session.
+    /// PostgreSQL keeps their placeholder for the rest of the session even after RESET/ROLLBACK/DISCARD ALL.
+    known_custom_settings: RefCell<HashSet<String>>,
     /// Deferred `set_config(name, val, is_local)` updates collected while evaluating expressions.
     /// `None` means reset to default (NULL passed to `set_config`); `Some(v)` stores `v` literally.
     pending_settings: RefCell<Vec<(String, Option<String>, bool)>>,
@@ -1597,6 +1600,7 @@ impl Session {
             settings,
             limits: SessionLimits::unlimited(),
             startup_settings: HashMap::new(),
+            known_custom_settings: RefCell::new(HashSet::new()),
             pending_settings: RefCell::new(Vec::new()),
             outer_scope: RefCell::default(),
             in_statement: false,
@@ -3309,6 +3313,11 @@ impl Session {
         }
         if lower == "search_path" {
             self.schema_cache.get_mut().1.clear();
+        }
+        if value.is_some() && lower.contains('.') && !lower.starts_with("kvist.") {
+            self.known_custom_settings
+                .borrow_mut()
+                .insert(lower.to_string());
         }
         let old = match value {
             None => match self.initial_setting(lower) {
@@ -9769,6 +9778,9 @@ impl Session {
                         } else {
                             raw_opt.clone().unwrap_or_default()
                         };
+                        if raw_opt.is_some() && key.contains('.') && !key.starts_with("kvist.") {
+                            self.known_custom_settings.borrow_mut().insert(key.clone());
+                        }
                         self.pending_settings
                             .borrow_mut()
                             .push((key, raw_opt, is_local));
@@ -10084,12 +10096,28 @@ impl Session {
         };
         match found {
             Some(val) => Ok(Value::Text(val)),
+            // Built-in PostgreSQL names without a dot that Kvist does not store keep returning
+            // `''` so drivers, ORMs and pg_dump do not break. Custom names (with a dot) that were
+            // set earlier in the session also return `''` after RESET/ROLLBACK/DISCARD ALL.
+            None if !key.contains('.') || self.is_known_custom_setting(&key) => {
+                Ok(Value::Text(String::new()))
+            }
             None if missing_ok => Ok(Value::Null),
             None => Err(SqlError::Pg {
                 code: "42704",
                 message: format!("unrecognized configuration parameter \"{key}\""),
             }),
         }
+    }
+
+    fn is_known_custom_setting(&self, key: &str) -> bool {
+        if self.known_custom_settings.borrow().contains(key) {
+            return true;
+        }
+        self.fork
+            .borrow()
+            .as_ref()
+            .is_some_and(|f| f.known_custom_settings.borrow().contains(key))
     }
 
     /// Settings whose values come from session state rather than `self.settings`.
@@ -13715,11 +13743,11 @@ fn is_session_function(name: &str) -> bool {
 }
 
 /// Session functions whose value stays fixed for one statement unless settings change.
-fn is_stable_session_function(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "current_setting" | "current_schema" | "current_schemas" | "current_database"
-    )
+pub(super) fn is_stable_session_function(name: &str) -> bool {
+    name.eq_ignore_ascii_case("current_setting")
+        || name.eq_ignore_ascii_case("current_schema")
+        || name.eq_ignore_ascii_case("current_schemas")
+        || name.eq_ignore_ascii_case("current_database")
 }
 
 /// Whether `expr` calls one of the four stable session functions.

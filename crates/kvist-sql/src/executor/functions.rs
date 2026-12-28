@@ -3341,6 +3341,7 @@ impl Session {
             },
             limits: self.limits,
             startup_settings: self.startup_settings.clone(),
+            known_custom_settings: self.known_custom_settings.clone(),
             pending_settings: RefCell::default(),
             schema_cache: self.schema_cache.clone(),
             virtual_columns: RefCell::default(),
@@ -3440,6 +3441,9 @@ impl Session {
         let Some(mut fork) = self.fork.get_mut().take() else {
             return result;
         };
+        self.known_custom_settings
+            .get_mut()
+            .extend(fork.known_custom_settings.take());
         self.retry.set(self.retry.get() || fork.retry.get());
         if result.is_err()
             && self.retry.get()
