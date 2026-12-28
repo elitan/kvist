@@ -159,6 +159,8 @@ fn null_test(rng: &mut Rng, col: &str) -> String {
         "NOT (@ IS NOT NULL)",
         "(@ IS NULL OR @ = #)",
         "@ IS NOT DISTINCT FROM #",
+        "@ IN (#, NULL)",
+        "(@ IN (#, NULL, #) OR @ IS NULL)",
         "@ IS NOT NULL",
         "@ IS NOT NULL",
         "NOT (@ IS NULL)",

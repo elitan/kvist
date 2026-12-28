@@ -235,6 +235,71 @@ fn all_ways_to_write_it_use_the_index() {
     }
 }
 
+/// A unique index has one entry for a value, but any number for NULL.
+#[test]
+fn unique_indexes_find_all_nulls() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE u (id INT PRIMARY KEY, code INT, a INT NOT NULL, b INT, note TEXT);
+         INSERT INTO u SELECT i, CASE WHEN i % 1000 > 0 THEN i END, i % 20, CASE WHEN i % 1000 > 1 THEN i END, repeat('x', 100)
+             FROM generate_series(1, 20000) i;
+         CREATE UNIQUE INDEX u_code ON u (code);
+         CREATE UNIQUE INDEX u_a_b ON u (a, b)",
+    );
+    let scan = pages(&st, &mut s, "SELECT * FROM u");
+    let mut finds = |condition: &str, index: &str, count: usize| {
+        let plan = q(
+            &mut s,
+            &format!("EXPLAIN SELECT * FROM u WHERE {condition}"),
+        );
+        assert!(plan.contains(index), "{condition}: {plan}");
+        let sql = format!("SELECT id FROM u WHERE {condition}");
+        assert_eq!(s.execute_sql(&sql).unwrap()[0].rows.len(), count, "{sql}");
+        let sql = format!("SELECT count(note) FROM u WHERE {condition}");
+        assert_eq!(q(&mut s, &sql), count.to_string(), "{sql}");
+        let n = pages(&st, &mut s, &sql);
+        assert!(n < scan / 2, "{sql}: {n} pages, not {scan}");
+    };
+    finds("code IS NULL", "using u_code", 20);
+    finds("code IS NULL OR code = 7", "using u_code", 21);
+    finds("code IN (7, NULL)", "using u_code", 1);
+    finds("a = 0 AND b IS NULL", "using u_a_b", 20);
+    finds("a = 1 AND b IS NULL", "using u_a_b", 20);
+    finds("a IN (0, 1, 2) AND b IS NULL", "using u_a_b", 40);
+    finds("a = 1 AND (b IS NULL OR b = 21)", "using u_a_b", 21);
+
+    // NULLs are not equal, so none of these is in conflict with another row.
+    for conflict in ["", "(code)", "(a, b)"] {
+        run(
+            &mut s,
+            &format!(
+                "INSERT INTO u SELECT coalesce(max(id), 0) + 1, NULL, 1, NULL, 'new' FROM u ON CONFLICT {conflict} DO NOTHING"
+            ),
+        );
+    }
+    assert_eq!(q(&mut s, "SELECT count(*) FROM u WHERE code IS NULL"), "23");
+    assert_eq!(
+        q(&mut s, "SELECT count(*) FROM u WHERE a = 1 AND b IS NULL"),
+        "23"
+    );
+    let update = "ON CONFLICT (a, b) DO UPDATE SET note = 'changed'";
+    run(
+        &mut s,
+        &format!(
+            "INSERT INTO u VALUES (30000, NULL, 1, NULL, 'new'), (30001, NULL, 1, 21, 'new') {update}"
+        ),
+    );
+    assert_eq!(q(&mut s, "SELECT id FROM u WHERE note = 'changed'"), "21");
+    assert_eq!(
+        q(&mut s, "SELECT count(*) FROM u WHERE a = 1 AND b IS NULL"),
+        "24"
+    );
+    assert_eq!(code(&mut s, "INSERT INTO u VALUES (30002, 7)"), "23502");
+    assert_eq!(code(&mut s, "INSERT INTO u VALUES (30002, 7, 1)"), "23505");
+}
+
 /// The plan of one value must not stay for the next one.
 #[test]
 fn parameters_can_be_null_or_not() {
