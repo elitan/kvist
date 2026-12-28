@@ -37,6 +37,7 @@ impl Tables for Session {
 
     fn columns(&self, of: &TableFactor, ctes: &[(Cte, bool)]) -> SqlResult<Option<Vec<String>>> {
         let mut describer = Describer::new(self, None);
+        describer.check_catalog = true;
         describer.add_transitions();
         for (cte, recursive) in ctes {
             describer.add_cte(cte, *recursive, None);

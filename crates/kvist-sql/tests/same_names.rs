@@ -388,3 +388,38 @@ fn table_ddl_accepts_database_qualified_own_columns() {
         "42601",
     );
 }
+
+#[test]
+fn whole_row_works_with_pg_catalog_table_in_from() {
+    let mut s = orders();
+    run(&mut s, "CREATE TABLE public.users (id int PRIMARY KEY)");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT orders::text
+             FROM sales.orders, pg_catalog.pg_class
+             WHERE pg_catalog.pg_class.relname = 'users'
+               AND pg_catalog.pg_class.relkind = 'r'
+               AND EXISTS (SELECT 1 FROM archive.orders WHERE archive.orders.id = sales.orders.id)
+             ORDER BY sales.orders.id LIMIT 2",
+        ),
+        "(1,7,10,new);(2,3,20,new)",
+    );
+    // A bare name that matches a column of `pg_class` still resolves to that column, not a row.
+    run(
+        &mut s,
+        "CREATE TABLE sales.relname (id int); CREATE TABLE archive.relname (id int);
+         INSERT INTO sales.relname VALUES (1); INSERT INTO archive.relname VALUES (1);",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT relname
+             FROM sales.relname, pg_catalog.pg_class
+             WHERE pg_catalog.pg_class.relname = 'users'
+               AND pg_catalog.pg_class.relkind = 'r'
+               AND EXISTS (SELECT 1 FROM archive.relname WHERE archive.relname.id = sales.relname.id)",
+        ),
+        "users",
+    );
+}
