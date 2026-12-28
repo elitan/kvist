@@ -573,6 +573,50 @@ fn skipped_rows_of_a_join_stay_unlocked() {
     assert_eq!(q(&mut c, sql), "1");
 }
 
+/// The parser keeps `b JOIN c ON ..` after a comma as a group if `ON` has a name without a table.
+#[test]
+fn tables_of_a_join_after_a_comma_are_locked() {
+    let st = store();
+    let (mut s, mut other) = (sess(&st), sess(&st));
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT PRIMARY KEY, x INT); INSERT INTO a VALUES (1, 1), (2, 2);
+         CREATE TABLE b (id INT PRIMARY KEY, y INT); INSERT INTO b VALUES (1, 1), (2, 2);
+         CREATE TABLE c (id INT, z INT); INSERT INTO c VALUES (1, 1), (2, 2), (3, 3)",
+    );
+    for (from, of, locked) in [
+        ("a, b JOIN c ON y = z", "", ["1", "1", "1"]),
+        ("a, b JOIN c ON y = z", "OF c", ["", "", "1"]),
+        ("a, b LEFT JOIN c ON y = z", "OF b, a", ["1", "1", ""]),
+        // These stay a group.
+        (
+            "a, b JOIN c ON y = z AND y IN (SELECT id FROM a)",
+            "OF b",
+            ["", "1", ""],
+        ),
+        (
+            "a, b JOIN c ON y = z AND y IN (SELECT id FROM a)",
+            "",
+            ["1", "1", "1"],
+        ),
+        ("a, (b JOIN c USING (id))", "OF c, a", ["1", "", "1"]),
+    ] {
+        let sql =
+            format!("SELECT a.id, b.y FROM {from} WHERE a.id = 1 AND b.y = 1 FOR UPDATE {of}");
+        run(&mut s, "BEGIN");
+        assert_eq!(q(&mut s, &sql), "1|1", "{sql}");
+        for (table, locked) in ["a", "b", "c"].iter().zip(locked) {
+            let free = format!("SELECT id FROM {table} ORDER BY id FOR UPDATE SKIP LOCKED");
+            let all = if *table == "c" { "1;2;3" } else { "1;2" };
+            let want = if locked.is_empty() { all } else { &all[2..] };
+            assert_eq!(q(&mut other, &free), want, "{table}: {sql}");
+        }
+        run(&mut s, "ROLLBACK");
+    }
+    let sql = "SELECT a.id FROM a, b JOIN c ON y = z FOR UPDATE OF nothing";
+    assert_eq!(code(&mut s, sql), "42P01");
+}
+
 #[test]
 fn rows_found_by_a_filter_on_another_table_are_locked() {
     let st = store();
