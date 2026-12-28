@@ -13,14 +13,25 @@ pub const WAL_HEADER_SIZE_V2: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum KvOp {
-    Put { key: Vec<u8>, value: Vec<u8> },
-    Delete { key: Vec<u8> },
+    Put {
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    Delete {
+        key: Vec<u8>,
+    },
+    /// Delete every key `k` with `start <= k < end` in O(height).
+    DeleteRange {
+        start: Vec<u8>,
+        end: Vec<u8>,
+    },
 }
 
 impl KvOp {
     pub fn key(&self) -> &[u8] {
         match self {
             Self::Put { key, .. } | Self::Delete { key } => key,
+            Self::DeleteRange { start, .. } => start,
         }
     }
 }
@@ -178,6 +189,11 @@ pub fn encode_wal_op_into(op: &WalOp, out: &mut Vec<u8>) {
                         out.push(2);
                         encode_bytes(out, key);
                     }
+                    KvOp::DeleteRange { start, end } => {
+                        out.push(3);
+                        encode_bytes(out, start);
+                        encode_bytes(out, end);
+                    }
                 }
             }
         }
@@ -263,6 +279,11 @@ pub fn encode_wal_op_into(op: &WalOp, out: &mut Vec<u8>) {
                         out.push(2);
                         encode_bytes(out, key);
                     }
+                    KvOp::DeleteRange { start, end } => {
+                        out.push(3);
+                        encode_bytes(out, start);
+                        encode_bytes(out, end);
+                    }
                 }
             }
         }
@@ -323,6 +344,11 @@ pub fn decode_wal_op(src: &[u8]) -> Result<WalOp> {
                     2 => {
                         let key = decode_bytes(src, &mut pos)?;
                         ops.push(KvOp::Delete { key });
+                    }
+                    3 => {
+                        let start = decode_bytes(src, &mut pos)?;
+                        let end = decode_bytes(src, &mut pos)?;
+                        ops.push(KvOp::DeleteRange { start, end });
                     }
                     other => {
                         return Err(StoreError::Serialization(format!(
@@ -400,6 +426,11 @@ pub fn decode_wal_op(src: &[u8]) -> Result<WalOp> {
                     2 => {
                         let key = decode_bytes(src, &mut pos)?;
                         ops.push(KvOp::Delete { key });
+                    }
+                    3 => {
+                        let start = decode_bytes(src, &mut pos)?;
+                        let end = decode_bytes(src, &mut pos)?;
+                        ops.push(KvOp::DeleteRange { start, end });
                     }
                     other => {
                         return Err(StoreError::Serialization(format!(
@@ -541,6 +572,11 @@ impl Wal {
                             check_len(key.len())?;
                             len = add(len, 1 + 4 + key.len())?;
                         }
+                        KvOp::DeleteRange { start, end } => {
+                            check_len(start.len())?;
+                            check_len(end.len())?;
+                            len = add(len, 1 + 4 + start.len() + 4 + end.len())?;
+                        }
                     }
                 }
             }
@@ -564,6 +600,11 @@ impl Wal {
                         KvOp::Delete { key } => {
                             check_len(key.len())?;
                             len = add(len, 1 + 4 + key.len())?;
+                        }
+                        KvOp::DeleteRange { start, end } => {
+                            check_len(start.len())?;
+                            check_len(end.len())?;
+                            len = add(len, 1 + 4 + start.len() + 4 + end.len())?;
                         }
                     }
                 }

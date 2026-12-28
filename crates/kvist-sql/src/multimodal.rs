@@ -581,18 +581,25 @@ pub(crate) fn fts_docs_of_totals(key: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The totals in `key`, after `changes` to the document lengths of the index.
-pub(crate) fn add_fts_changes<'a, V: KvView + ?Sized>(
+/// When `cleared` is true, the FTS index was wiped by a `DeleteRange` earlier in the same
+/// transaction/batch, so totals start from zero instead of `view`.
+pub(crate) fn add_fts_changes_from<'a, V: KvView + ?Sized>(
     view: &V,
     key: &[u8],
+    cleared: bool,
     changes: impl Iterator<Item = (&'a Vec<u8>, &'a Option<Vec<u8>>)>,
 ) -> SqlResult<Option<Vec<u8>>> {
     let mut changes = changes.peekable();
     if changes.peek().is_none() {
-        return view.kv_get(key);
+        return if cleared { Ok(None) } else { view.kv_get(key) };
     }
-    let mut stats = FtsStats::load(view, &key[..key.len() - 1])?;
-    // Nothing to look up while an index is being filled for the first time.
-    let was_empty = stats == FtsStats::default();
+    let mut stats = if cleared {
+        FtsStats::default()
+    } else {
+        FtsStats::load(view, &key[..key.len() - 1])?
+    };
+    // Nothing to look up while an index is being filled for the first time (or after a wipe).
+    let was_empty = cleared || stats == FtsStats::default();
     for (doc, new) in changes {
         let old = if was_empty { None } else { view.kv_get(doc)? };
         if let Some(old) = old {
@@ -614,26 +621,101 @@ pub(crate) fn add_fts_changes<'a, V: KvView + ?Sized>(
 /// other all count, and nothing has to be undone after a rollback.
 pub(crate) fn update_fts_stats<V: KvView + ?Sized>(view: &V, ops: &mut Vec<KvOp>) -> SqlResult<()> {
     // The changed document lengths of each index, by the key of its totals.
-    let mut indexes: BTreeMap<Vec<u8>, BTreeMap<_, _>> = BTreeMap::new();
+    type FtsIndexDelta = (bool, BTreeMap<Vec<u8>, Option<Vec<u8>>>);
+    let mut indexes: BTreeMap<Vec<u8>, FtsIndexDelta> = BTreeMap::new();
+    // Sorted, disjoint `[start, end)` cleared ranges (`start -> end`) for O(log R) lookups.
+    let mut cleared_ranges: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let is_cleared = |ranges: &BTreeMap<Vec<u8>, Vec<u8>>, key: &[u8]| {
+        ranges
+            .range::<[u8], _>((std::ops::Bound::Unbounded, std::ops::Bound::Included(key)))
+            .next_back()
+            .is_some_and(|(_, e)| key < e.as_slice())
+    };
     for op in ops.iter() {
-        let (key, value) = match op {
-            KvOp::Put { key, value } => (key, Some(value)),
-            KvOp::Delete { key } => (key, None),
-        };
-        if let Some((index, b'D')) = split_fts_key(key) {
-            let totals = [index, b"S"].concat();
-            let docs = indexes.entry(totals).or_default();
-            docs.insert(key.clone(), value.cloned());
+        match op {
+            KvOp::Put { key, value } => {
+                if let Some((index, b'D')) = split_fts_key(key) {
+                    let totals = [index, b"S"].concat();
+                    let was_cleared = is_cleared(&cleared_ranges, &totals);
+                    let entry = indexes
+                        .entry(totals)
+                        .or_insert((was_cleared, BTreeMap::new()));
+                    entry.1.insert(key.clone(), Some(value.clone()));
+                }
+            }
+            KvOp::Delete { key } => {
+                if let Some((index, b'D')) = split_fts_key(key) {
+                    let totals = [index, b"S"].concat();
+                    let was_cleared = is_cleared(&cleared_ranges, &totals);
+                    let entry = indexes
+                        .entry(totals)
+                        .or_insert((was_cleared, BTreeMap::new()));
+                    entry.1.insert(key.clone(), None);
+                }
+            }
+            KvOp::DeleteRange { start, end } if start < end => {
+                // Any earlier doclen changes inside `[start, end)` are wiped by this DeleteRange.
+                for (totals, (cleared, docs)) in &mut indexes {
+                    if totals.as_slice() >= start.as_slice() && totals.as_slice() < end.as_slice() {
+                        *cleared = true;
+                        docs.clear();
+                    } else {
+                        let gone: Vec<Vec<u8>> = docs
+                            .range::<[u8], _>((
+                                std::ops::Bound::Included(start.as_slice()),
+                                std::ops::Bound::Excluded(end.as_slice()),
+                            ))
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for k in gone {
+                            docs.remove(&k);
+                        }
+                    }
+                }
+                let mut ms = start.clone();
+                let mut me = end.clone();
+                let mut remove = Vec::new();
+                if let Some((ds, de)) = cleared_ranges
+                    .range::<[u8], _>((
+                        std::ops::Bound::Unbounded,
+                        std::ops::Bound::Excluded(start.as_slice()),
+                    ))
+                    .next_back()
+                    && de.as_slice() >= start.as_slice()
+                {
+                    remove.push(ds.clone());
+                }
+                for (ds, _) in cleared_ranges.range::<[u8], _>((
+                    std::ops::Bound::Included(start.as_slice()),
+                    std::ops::Bound::Included(end.as_slice()),
+                )) {
+                    remove.push(ds.clone());
+                }
+                for k in remove {
+                    if let Some((ds, de)) = cleared_ranges.remove_entry(&k) {
+                        if ds < ms {
+                            ms = ds;
+                        }
+                        if de > me {
+                            me = de;
+                        }
+                    }
+                }
+                cleared_ranges.insert(ms, me);
+            }
+            KvOp::DeleteRange { .. } => {}
         }
     }
     ops.retain(|op| match op {
         KvOp::Put { key, .. } | KvOp::Delete { key } => fts_docs_of_totals(key).is_none(),
+        KvOp::DeleteRange { .. } => true,
     });
-    for (key, docs) in indexes {
-        ops.push(match add_fts_changes(view, &key, docs.iter())? {
-            Some(value) => KvOp::Put { key, value },
-            None => KvOp::Delete { key },
-        });
+    for (key, (cleared, docs)) in indexes {
+        if let Some(value) = add_fts_changes_from(view, &key, cleared, docs.iter())? {
+            ops.push(KvOp::Put { key, value });
+        } else if !cleared {
+            ops.push(KvOp::Delete { key });
+        }
     }
     Ok(())
 }
@@ -1052,6 +1134,11 @@ impl<V: KvView + ?Sized> KvView for BatchOverlayView<'_, V> {
                 KvOp::Delete { key: k } if k.as_slice() == key => {
                     return Ok(None);
                 }
+                KvOp::DeleteRange { start, end }
+                    if key >= start.as_slice() && key < end.as_slice() =>
+                {
+                    return Ok(None);
+                }
                 _ => {}
             }
         }
@@ -1096,24 +1183,40 @@ impl<V: KvView + ?Sized> BatchOverlayView<'_, V> {
         start: Option<&[u8]>,
         end: Option<&[u8]>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut ops = (self.batch.ops().iter())
-            .map(|op| match op {
-                KvOp::Put { key, value } => (key, Some(value)),
-                KvOp::Delete { key } => (key, None),
-            })
-            .filter(|(key, _)| {
+        let relevant = self.batch.ops().iter().any(|op| match op {
+            KvOp::Put { key, .. } | KvOp::Delete { key } => {
                 start.is_none_or(|s| key.as_slice() >= s) && end.is_none_or(|e| key.as_slice() < e)
-            })
-            .peekable();
-        if ops.peek().is_none() {
+            }
+            KvOp::DeleteRange { start: s, end: e } => {
+                s < e
+                    && end.is_none_or(|hi| s.as_slice() < hi)
+                    && start.is_none_or(|lo| lo < e.as_slice())
+            }
+        });
+        if !relevant {
             return Ok(below);
         }
         let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = below.into_iter().collect();
-        for (key, value) in ops {
-            match value {
-                Some(value) => merged.insert(key.clone(), value.clone()),
-                None => merged.remove(key),
-            };
+        for op in self.batch.ops() {
+            match op {
+                KvOp::Put { key, value }
+                    if start.is_none_or(|s| key.as_slice() >= s)
+                        && end.is_none_or(|e| key.as_slice() < e) =>
+                {
+                    merged.insert(key.clone(), value.clone());
+                }
+                KvOp::Delete { key }
+                    if start.is_none_or(|s| key.as_slice() >= s)
+                        && end.is_none_or(|e| key.as_slice() < e) =>
+                {
+                    merged.remove(key);
+                }
+                KvOp::DeleteRange { start: s, end: e } if s < e => {
+                    merged
+                        .retain(|k, _| k.as_slice() < s.as_slice() || k.as_slice() >= e.as_slice());
+                }
+                _ => {}
+            }
         }
         Ok(merged.into_iter().collect())
     }

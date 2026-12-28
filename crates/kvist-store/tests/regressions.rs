@@ -139,6 +139,7 @@ fn net_changes_have_the_same_effect_as_the_whole_batch() {
             let same = match op {
                 KvOp::Put { value, .. } => old.as_ref() == Some(value),
                 KvOp::Delete { .. } => old.is_none(),
+                KvOp::DeleteRange { .. } => false,
             };
             assert!(!same || !checked(op.key()), "round {round}");
         }
@@ -198,6 +199,7 @@ fn net_changes_are_those_against_the_snapshot() {
             .map(|op| match op {
                 KvOp::Put { key, value } => (key.clone(), Some(value.clone())),
                 KvOp::Delete { key } => (key.clone(), None),
+                KvOp::DeleteRange { .. } => unreachable!("test only emits Put/Delete"),
             })
             .collect();
         let expected: Vec<_> = last
@@ -209,6 +211,7 @@ fn net_changes_are_those_against_the_snapshot() {
             .map(|op| match op {
                 KvOp::Put { key, value } => (key, Some(value)),
                 KvOp::Delete { key } => (key, None),
+                KvOp::DeleteRange { .. } => unreachable!("test only emits Put/Delete"),
             })
             .collect();
         assert!(net == expected, "round {round}");

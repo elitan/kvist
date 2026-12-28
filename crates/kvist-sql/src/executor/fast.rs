@@ -208,15 +208,18 @@ impl Session {
             heap_key = self.scope_physical_key(key);
             &heap_key
         };
-        let row = match self.tx.as_ref().and_then(|tx| tx.overlay.get(physical_key)) {
-            Some(written) => written.as_deref().map(f),
-            None => match self.store.get_with(&self.branch, physical_key, f) {
-                Ok(row) => row,
-                Err(e) => {
-                    self.fail_transaction();
-                    return Err(e.into());
+        let row = match self.tx.as_ref().map(|tx| tx.overlay.lookup(physical_key)) {
+            Some(OverlayLookup::Put(written)) => Some(f(written)),
+            Some(OverlayLookup::Deleted) => None,
+            Some(OverlayLookup::Unchanged) | None => {
+                match self.store.get_with(&self.branch, physical_key, f) {
+                    Ok(row) => row,
+                    Err(e) => {
+                        self.fail_transaction();
+                        return Err(e.into());
+                    }
                 }
-            },
+            }
         };
         // Checked last: a reader never sees a new schema's rows with the old version.
         let row = (self.catalog_version() == catalog_ver).then_some(row);
@@ -392,6 +395,7 @@ impl Session {
             // The other levels lock their rows now, `READ COMMITTED` did it earlier.
             tx.isolation != IsolationLevel::ReadCommitted
                 || tx.overlay.len() > 64
+                || tx.overlay.has_deleted_ranges()
                 || !tx.deferred_unique.is_empty()
         })
     }

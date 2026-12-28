@@ -49,9 +49,18 @@ impl Memory {
     fn apply(&mut self, batch: WriteBatch) {
         for op in batch.into_ops() {
             match op {
-                KvOp::Put { key, value } => self.entries.insert(key, value),
-                KvOp::Delete { key } => self.entries.remove(&key),
-            };
+                KvOp::Put { key, value } => {
+                    self.entries.insert(key, value);
+                }
+                KvOp::Delete { key } => {
+                    self.entries.remove(&key);
+                }
+                KvOp::DeleteRange { start, end } => {
+                    self.entries.retain(|k, _| {
+                        k.as_slice() < start.as_slice() || k.as_slice() >= end.as_slice()
+                    });
+                }
+            }
         }
     }
 }

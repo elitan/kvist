@@ -1002,4 +1002,245 @@ mod tests {
             drop(store);
         }
     }
+
+    #[test]
+    fn dst_delete_range_crash_recovery() {
+        for seed in 1..=6u64 {
+            let mut rng = StdRng::seed_from_u64(seed + 88_000);
+            let data_io = Arc::new(SimIo::new());
+            let wal_io = Arc::new(SimIo::new());
+            let clock = Arc::new(SimClock::new(1_700_000_000_000));
+            let config = StoreConfig {
+                cache_pages: Some(128),
+                sync_wal_on_commit: true,
+                auto_checkpoint_wal_bytes: 32 * 1024,
+                background_checkpoints: false,
+                history_retention: Some(HISTORY_RETENTION),
+                history_policy: None,
+                max_branch_bytes: None,
+                online_checkpoint: OnlineCheckpoint::EARLY,
+                max_replay_steps: 150,
+            };
+            let mut store = KvistStore::open_with_io(
+                data_io.clone(),
+                wal_io.clone(),
+                clock.clone(),
+                config.clone(),
+            )
+            .unwrap();
+            let mut oracle: BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>> =
+                BTreeMap::from([("main".into(), BTreeMap::new())]);
+            let row_key = |t: u32, i: u32| -> Vec<u8> {
+                let mut k = Vec::with_capacity(9);
+                k.push(0x02);
+                k.extend_from_slice(&t.to_be_bytes());
+                k.extend_from_slice(&i.to_be_bytes());
+                k
+            };
+
+            for step in 0..40 {
+                clock.advance(rng.random_range(10..800));
+                let brs: Vec<String> = oracle.keys().cloned().collect();
+                let br = brs[rng.random_range(0..brs.len())].clone();
+                match rng.random_range(0..10) {
+                    0..=3 => {
+                        let t = rng.random_range(1..=4u32);
+                        let map = oracle.get_mut(&br).unwrap();
+                        let mut wb = WriteBatch::new(&br);
+                        let base = rng.random_range(0..1_000u32);
+                        for i in 0..rng.random_range(5..=60u32) {
+                            let k = row_key(t, base + i);
+                            let len = if rng.random_bool(0.08) {
+                                rng.random_range(1200..6000)
+                            } else {
+                                rng.random_range(8..64)
+                            };
+                            let mut v = vec![0u8; len];
+                            rng.fill(&mut v[..]);
+                            map.insert(k.clone(), v.clone());
+                            wb.put(k, v);
+                        }
+                        store.commit(wb).unwrap();
+                    }
+                    4..=5 => {
+                        let t = rng.random_range(1..=4u32);
+                        let mut pfx = Vec::with_capacity(5);
+                        pfx.push(0x02);
+                        pfx.extend_from_slice(&t.to_be_bytes());
+                        let end = crate::next_prefix(&pfx).unwrap();
+                        let map = oracle.get_mut(&br).unwrap();
+                        map.retain(|k, _| {
+                            k.as_slice() < pfx.as_slice() || k.as_slice() >= end.as_slice()
+                        });
+                        let mut wb = WriteBatch::new(&br);
+                        wb.delete_range(pfx, end);
+                        if rng.random_bool(0.5) {
+                            for i in 0..rng.random_range(1..=15u32) {
+                                let k = row_key(t, 50_000 + i);
+                                let v = vec![(i & 0xFF) as u8; if i == 3 { 4500 } else { 32 }];
+                                map.insert(k.clone(), v.clone());
+                                wb.put(k, v);
+                            }
+                        }
+                        store.commit(wb).unwrap();
+                    }
+                    6 if oracle.len() < 4 => {
+                        let name = format!("br-{step}");
+                        store.create_branch(&name, &br).unwrap();
+                        oracle.insert(name, oracle[&br].clone());
+                    }
+                    7 if br != "main" => {
+                        store.delete_branch(&br).unwrap();
+                        oracle.remove(&br);
+                    }
+                    8 => {
+                        store.vacuum().unwrap();
+                    }
+                    _ => {
+                        drop(store);
+                        data_io.drop_unsynced();
+                        wal_io.drop_unsynced();
+                        store = KvistStore::open_with_io(
+                            data_io.clone(),
+                            wal_io.clone(),
+                            clock.clone(),
+                            config.clone(),
+                        )
+                        .unwrap();
+                    }
+                }
+                audit(&store, &format!("delrange_dst seed={seed} step={step}"));
+                for (name, map) in &oracle {
+                    let found = store.read_branch(name).unwrap().range(None, None).unwrap();
+                    let want: Vec<(Vec<u8>, Vec<u8>)> =
+                        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    assert_eq!(
+                        found, want,
+                        "delrange_dst seed={seed} step={step} branch={name}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Seedable interaction test between `DeleteRange` (#438) and online vacuum shrink (#439):
+    /// bulk-inserts > 256 pages under a table prefix, wipes them with `DeleteRange`, runs `vacuum`
+    /// to trigger online `shrink_data_file`, drops unsynced writes (crash), reopens, and audits.
+    #[test]
+    fn dst_delete_range_online_shrink_and_crash_recovery() {
+        for seed in 1..=3u64 {
+            let mut rng = StdRng::seed_from_u64(0xD31E_0000 + seed);
+            let data_io = Arc::new(SimIo::new());
+            let wal_io = Arc::new(SimIo::new());
+            let clock = Arc::new(SimClock::new(1_700_000_000_000));
+            let config = StoreConfig {
+                cache_pages: Some(128),
+                sync_wal_on_commit: true,
+                auto_checkpoint_wal_bytes: 32 * 1024,
+                background_checkpoints: true,
+                history_retention: Some(Duration::ZERO),
+                online_checkpoint: OnlineCheckpoint::EARLY,
+                max_replay_steps: 100,
+                ..StoreConfig::default()
+            };
+            let mut store = KvistStore::open_with_io(
+                data_io.clone(),
+                wal_io.clone(),
+                clock.clone(),
+                config.clone(),
+            )
+            .unwrap();
+            let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            let mut truncated_total = 0usize;
+
+            for round in 0..4u32 {
+                // Keep live rows under prefix `0x02 / table 1` that survive every DeleteRange,
+                // and vacuum once so low-numbered `free_pages` exist for `DeleteRange`'s 1-2 CoW
+                // root/leaf pages (leaving table 2's bulk pages as a contiguous free tail).
+                for i in 0..15u32 {
+                    clock.advance(5);
+                    let mut k = vec![0x02, 0, 0, 0, 1];
+                    k.extend_from_slice(&(round * 100 + i).to_be_bytes());
+                    let v = vec![(round + i) as u8; 64];
+                    store.put("main", k.clone(), v.clone()).unwrap();
+                    oracle.insert(k, v);
+                }
+                store.checkpoint().unwrap();
+                clock.advance(10);
+                store.vacuum().unwrap();
+
+                // Populate > 300 pages under prefix `0x02 / table 2` and checkpoint so pages live
+                // at the tail of `kvist.data`.
+                let mut bulk = WriteBatch::new("main");
+                for j in 0..80u32 {
+                    let mut k = vec![0x02, 0, 0, 0, 2];
+                    k.extend_from_slice(&j.to_be_bytes());
+                    let mut v = vec![0u8; 16_000];
+                    rng.fill(&mut v[..16]);
+                    bulk.put(k, v);
+                }
+                store.commit(bulk).unwrap();
+                store.checkpoint().unwrap();
+
+                // Unlink the entire table-2 subtree in O(height) via DeleteRange.
+                let pfx = vec![0x02, 0, 0, 0, 2];
+                let end = crate::next_prefix(&pfx).unwrap();
+                let mut del = WriteBatch::new("main");
+                del.delete_range(pfx, end);
+                store.commit(del).unwrap();
+                clock.advance(10);
+
+                // First vacuum frees table 2's unlinked pages into `free_pages`. One small commit
+                // then relocates the live root from the file tail down into those low free pages,
+                // so the second vacuum triggers online `shrink_data_file` across the freed tail.
+                let rep1 = store.vacuum().unwrap();
+                truncated_total += rep1.pages_truncated;
+                clock.advance(5);
+                let mut k = vec![0x02, 0, 0, 0, 1];
+                k.extend_from_slice(&(round * 100 + 99).to_be_bytes());
+                let v = vec![round as u8; 64];
+                store.put("main", k.clone(), v.clone()).unwrap();
+                oracle.insert(k, v);
+                clock.advance(10);
+                let rep2 = store.vacuum().unwrap();
+                truncated_total += rep2.pages_truncated;
+                audit(
+                    &store,
+                    &format!("delrange_shrink seed={seed} round={round} post-vacuum"),
+                );
+
+                // Crash + drop unsynced writes + reopen + verify exact oracle & structural audit.
+                drop(store);
+                data_io.drop_unsynced();
+                wal_io.drop_unsynced();
+                store = KvistStore::open_with_io(
+                    data_io.clone(),
+                    wal_io.clone(),
+                    clock.clone(),
+                    config.clone(),
+                )
+                .unwrap();
+                audit(
+                    &store,
+                    &format!("delrange_shrink seed={seed} round={round} post-crash"),
+                );
+                let got: BTreeMap<Vec<u8>, Vec<u8>> = store
+                    .read_branch("main")
+                    .unwrap()
+                    .range(None, None)
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+                assert_eq!(
+                    got, oracle,
+                    "delrange_shrink seed={seed} round={round}: oracle mismatch"
+                );
+            }
+            assert!(
+                truncated_total >= 256,
+                "delrange_shrink seed={seed}: expected online shrink truncation, got {truncated_total}"
+            );
+            drop(store);
+        }
+    }
 }

@@ -48,14 +48,9 @@ impl<'a> StatsVisibility<'a> {
                     // overlay without recording a ReadSet scan.
                     if let Some(tx) = &self.session.tx {
                         let start = [self.session.db_prefix.as_slice(), PREFIX_CAT_TABLE].concat();
-                        let end = match next_prefix(&start) {
-                            Some(end) => std::ops::Bound::Excluded(end),
-                            None => std::ops::Bound::Unbounded,
-                        };
-                        for (_, val) in tx.overlay.range((std::ops::Bound::Included(start), end)) {
-                            if let Some(raw) = val {
-                                tables.push(read_table(raw)?);
-                            }
+                        let end = next_prefix(&start);
+                        for (_, raw) in tx.overlay.pending_puts_in(&start, end.as_deref()) {
+                            tables.push(read_table(raw)?);
                         }
                     }
                     let _ = self.head_tables.set(tables);

@@ -403,7 +403,7 @@ fn newer_records() -> Vec<Vec<u8>> {
     let mut unknown_kv = put.clone();
     let tag = put.len() - (4 + 5 + 4 + 1) - 1;
     assert_eq!(unknown_kv[tag], 1);
-    unknown_kv[tag] = 3;
+    unknown_kv[tag] = 4;
     vec![
         vec![200, 1, 2, 3],
         [&put[..], b"a new field"].concat(),

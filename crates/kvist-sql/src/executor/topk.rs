@@ -711,38 +711,9 @@ impl Session {
         tx.record_range(range.0, range.1);
         let before = self.overlay_before();
         let overlay = before.as_deref().unwrap_or(&tx.overlay);
-        let mut writes = overlay_range(overlay, range.0, range.1).peekable();
-        if writes.peek().is_none() {
-            return tx
-                .snapshot
-                .for_each_in_range(range, false, shorten, |k, raw| {
-                    visit(k, raw)?;
-                    Ok(true)
-                })
-                .map_err(stream::scan_error);
-        }
-
-        tx.snapshot
-            .for_each_in_range(range, false, shorten, |k, raw| {
-                while let Some((pk, ov)) = writes.next_if(|(pk, _)| pk.as_slice() < k) {
-                    if let Some(v) = ov {
-                        visit(pk, v)?;
-                    }
-                }
-                match writes.next_if(|(pk, _)| pk.as_slice() == k) {
-                    Some((pk, Some(v))) => visit(pk, v)?,
-                    Some((_, None)) => {}
-                    None => visit(k, raw)?,
-                }
-                Ok(true)
-            })
-            .map_err(stream::scan_error)?;
-
-        for (pk, ov) in writes {
-            if let Some(v) = ov {
-                visit(pk, v)?;
-            }
-        }
-        Ok(())
+        overlay.for_each_in_range(&tx.snapshot, range, shorten, |k, raw| {
+            visit(k, raw)?;
+            Ok(true)
+        })
     }
 }

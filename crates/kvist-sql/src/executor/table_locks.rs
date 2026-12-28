@@ -245,7 +245,10 @@ fn not_available(table: &str) -> SqlError {
 pub(super) fn changed_tables(batch: &WriteBatch, effects: &Effects) -> Vec<u32> {
     let mut ids = effects.scanned.clone();
     for op in batch.ops() {
-        let (KvOp::Put { key, .. } | KvOp::Delete { key }) = op;
+        let key = match op {
+            KvOp::Put { key, .. } | KvOp::Delete { key } => key,
+            KvOp::DeleteRange { start, .. } => start,
+        };
         if let Some(id) = row_key_table_id(strip_db_namespace(key))
             && ids.last() != Some(&id)
             && !ids.contains(&id)

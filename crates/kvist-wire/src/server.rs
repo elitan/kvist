@@ -320,7 +320,7 @@ fn extract_changed_tables_and_ddl(
     ev: &CommitEvent,
     lookup: &Mutex<TableNameLookup>,
 ) -> (Vec<String>, bool) {
-    if ev.full_branch_invalidation || ev.written_keys.is_empty() {
+    if ev.full_branch_invalidation || (ev.written_keys.is_empty() && ev.deleted_ranges.is_empty()) {
         return (Vec::new(), false);
     }
     let mut table_ids_by_prefix: HashMap<Vec<u8>, HashSet<u32>> = HashMap::new();
@@ -348,6 +348,22 @@ fn extract_changed_tables_and_ddl(
             || inner.starts_with(PREFIX_CAT_SEQUENCE)
             || inner.starts_with(PREFIX_CAT_EXTENSION)
         {
+            ddl = true;
+        }
+    }
+    for range in &ev.deleted_ranges {
+        let Some(raw_start) = range.start.as_deref() else {
+            continue;
+        };
+        let inner = kvist_sql::catalog::strip_db_namespace(raw_start);
+        let db_pref_len = raw_start.len() - inner.len();
+        if inner.first() == Some(&PREFIX_ROW) && inner.len() >= 5 {
+            let tid = u32::from_be_bytes(inner[1..5].try_into().unwrap());
+            table_ids_by_prefix
+                .entry(raw_start[..db_pref_len].to_vec())
+                .or_default()
+                .insert(tid);
+        } else if inner.first().is_none_or(|&b| b <= 0x01) {
             ddl = true;
         }
     }

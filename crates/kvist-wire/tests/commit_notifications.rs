@@ -36,6 +36,18 @@ fn reference(store: &KvistStore, ev: &CommitEvent) -> Vec<Notification> {
                 .iter()
                 .any(|p| inner.starts_with(p));
         }
+        for range in &ev.deleted_ranges {
+            let Some(start) = range.start.as_deref() else {
+                continue;
+            };
+            let inner = strip_db_namespace(start);
+            if let Some(id) = row_key_table_id(inner) {
+                let prefix = &start[..start.len() - inner.len()];
+                ids.entry(prefix).or_default().insert(id);
+            } else if inner.first().is_none_or(|&b| b <= 0x01) {
+                ddl = true;
+            }
+        }
     }
     let snap = store.read_commit(ev.commit_id).unwrap();
     for (prefix, ids) in ids {
@@ -579,4 +591,75 @@ async fn rolled_back_channel_changes_do_not_affect_delivery() {
         wanted.push(("jobs".into(), "yes".into()));
         assert_eq!(l.received().await, wanted, "after {sql}");
     }
+}
+
+/// `TRUNCATE`, `DROP INDEX`, and `DROP TABLE` (which emit `KvOp::DeleteRange`) must announce the
+/// exact affected table names, `ddl` flag, and reactive invalidations without silent drops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_range_ddl_announces_tables_and_invalidates_reactive() {
+    let srv = start().await;
+    let mut main = srv.session("main");
+    main.execute_sql(
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT); \
+         CREATE INDEX idx_v ON t (v); \
+         CREATE TABLE other (id INT PRIMARY KEY, v INT); \
+         INSERT INTO t VALUES (1, 10), (2, 20); \
+         INSERT INTO other VALUES (1, 100); \
+         BEGIN; SET LOCAL kvist.track_reads = on; SELECT * FROM t WHERE id = 1; \
+         SELECT kvist_register_read_set('sub_t'); COMMIT; \
+         BEGIN; SET LOCAL kvist.track_reads = on; SELECT * FROM other WHERE id = 1; \
+         SELECT kvist_register_read_set('sub_other'); COMMIT",
+    )
+    .unwrap();
+
+    let mut listener = srv.listen("main", &MAIN).await;
+    srv.expected.lock().unwrap().clear();
+
+    // 1. TRUNCATE TABLE t must announce `t` on kvist_branch_main AND invalidate `sub_t` (not `sub_other`).
+    main.execute_sql("TRUNCATE TABLE t").unwrap();
+    let got = listener.received().await;
+    assert_eq!(got, srv.expected("main", &MAIN), "after TRUNCATE TABLE t");
+    assert_eq!(tables(&got), ["t"]);
+    let reactive_msg = got.iter().find(|(ch, _)| ch == "kvist_reactive").unwrap();
+    assert!(reactive_msg.1.contains("\"sub_t\""), "{}", reactive_msg.1);
+    assert!(
+        !reactive_msg.1.contains("\"sub_other\""),
+        "{}",
+        reactive_msg.1
+    );
+
+    // Re-register sub_t and test DROP INDEX + DROP TABLE.
+    main.execute_sql(
+        "INSERT INTO t VALUES (1, 10); \
+         BEGIN; SET LOCAL kvist.track_reads = on; SELECT * FROM t WHERE v = 10; \
+         SELECT kvist_register_read_set('sub_t_idx'); COMMIT",
+    )
+    .unwrap();
+    let _ = listener.received().await;
+    srv.expected.lock().unwrap().clear();
+
+    main.execute_sql("DROP INDEX idx_v").unwrap();
+    let got = listener.received().await;
+    assert_eq!(got, srv.expected("main", &MAIN), "after DROP INDEX idx_v");
+    let branch_msg = got
+        .iter()
+        .find(|(ch, _)| ch == "kvist_branch_main")
+        .unwrap();
+    assert!(branch_msg.1.contains("\"ddl\":true"), "{}", branch_msg.1);
+    let reactive_msg = got.iter().find(|(ch, _)| ch == "kvist_reactive").unwrap();
+    assert!(
+        reactive_msg.1.contains("\"sub_t_idx\""),
+        "{}",
+        reactive_msg.1
+    );
+
+    main.execute_sql("DROP TABLE t").unwrap();
+    let got = listener.received().await;
+    assert_eq!(got, srv.expected("main", &MAIN), "after DROP TABLE t");
+    assert_eq!(tables(&got), ["t"]);
+    let branch_msg = got
+        .iter()
+        .find(|(ch, _)| ch == "kvist_branch_main")
+        .unwrap();
+    assert!(branch_msg.1.contains("\"ddl\":true"), "{}", branch_msg.1);
 }

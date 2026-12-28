@@ -2379,7 +2379,7 @@ impl Session {
         self.param_types.replace(types);
         self.outer_scope.replace(outer);
         if let Some(done) = done {
-            statement.replaced.extend(done.undo.into_replaced());
+            statement.replaced.extend(done.undo.into_undo_ops());
         }
         statement
             .new_deps
@@ -3656,7 +3656,7 @@ impl Session {
         };
         let statement = self.statement.get_mut();
         for sp in done.savepoints {
-            statement.replaced.extend(sp.undo.into_replaced());
+            statement.replaced.extend(sp.undo.into_undo_ops());
         }
         for (key, seen) in done.schema_deps {
             if let std::collections::btree_map::Entry::Vacant(e) = tx.schema_deps.entry(key) {
@@ -3700,8 +3700,7 @@ impl Session {
         rows: &[(Vec<u8>, Vec<Value>)],
     ) -> SqlResult<()> {
         if let Some(changes) = self.changed_by_functions() {
-            let is_changed =
-                |key: &[u8]| changes.contains_key(&[&self.db_prefix[..], key].concat());
+            let is_changed = |key: &[u8]| changes.touches_key(&[&self.db_prefix[..], key].concat());
             if is_changed(&table.catalog_key()) {
                 return Err(table_changed_by_function());
             }
@@ -3712,19 +3711,19 @@ impl Session {
         self.end_functions(Ok(()))
     }
 
-    /// What functions have changed in a fork, with the new values.
-    fn changed_by_functions(&self) -> Option<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
+    /// What functions have changed in a fork, with the new values and any deleted ranges.
+    fn changed_by_functions(&self) -> Option<FunctionChanges> {
         let fork = self.fork.borrow();
         let tx = fork.as_ref()?.tx.as_ref()?;
-        let keys = (tx.savepoints.iter())
-            .flat_map(|sp| sp.undo.added.iter().chain(sp.undo.replaced.keys()))
-            .filter(|key| !is_counter_key(strip_db_namespace(key)));
-        let value = |key: &Vec<u8>| {
-            tx.overlay
-                .get(key)
-                .and_then(|v| v.as_deref().map(<[u8]>::to_vec))
-        };
-        Some(keys.map(|key| (key.clone(), value(key))).collect())
+        let mut out = FunctionChanges::default();
+        for sp in &tx.savepoints {
+            sp.undo.collect_changes(
+                &tx.overlay,
+                |key| is_counter_key(strip_db_namespace(key)),
+                &mut out,
+            );
+        }
+        Some(out)
     }
 
     /// The same before the statement writes `batch`. Most statements have called their functions
@@ -3738,15 +3737,17 @@ impl Session {
     ) -> SqlResult<()> {
         let changes = self.changed_by_functions().unwrap_or_default();
         if !changes.is_empty() {
-            let is_written = (batch.ops().iter()).any(|op| {
-                let (KvOp::Put { key, .. } | KvOp::Delete { key }) = op;
-                changes.contains_key(key)
+            let is_written = (batch.ops().iter()).any(|op| match op {
+                KvOp::Put { key, .. } | KvOp::Delete { key } => changes.touches_key(key),
+                KvOp::DeleteRange { start, end } => changes.touches_range(start, end),
             });
             let changed_in = |prefix: &Vec<u8>, is_gone: bool| {
                 let prefix = [db_prefix, prefix].concat();
-                (changes.range(prefix.clone()..))
+                let range_hit = changes.touches_prefix(&prefix);
+                let key_hit = (changes.keys.range(prefix.clone()..))
                     .take_while(|(key, _)| key.starts_with(&prefix))
-                    .any(|(_, value)| !is_gone || value.is_none())
+                    .any(|(_, value)| !is_gone || value.is_none());
+                range_hit || key_hit
             };
             // It has used the tables as they were.
             if effects.catalog.iter().any(|key| changed_in(key, false)) {
@@ -3756,7 +3757,16 @@ impl Session {
                 || (effects.unique.iter().chain(&effects.deferrable)).any(|p| changed_in(p, false))
                 || effects.locked.iter().any(|p| changed_in(p, false))
                 || effects.parents.iter().any(|p| changed_in(p, true));
-            for (key, value) in &changes {
+            if !is_related && !changes.deleted_ranges.is_empty() {
+                for &tid in &effects.scanned {
+                    let rp = [db_prefix, &row_prefix(tid)].concat();
+                    if changes.touches_prefix(&rp) {
+                        is_related = true;
+                        break;
+                    }
+                }
+            }
+            for (key, value) in &changes.keys {
                 if is_related || (effects.children.is_empty() && effects.scanned.is_empty()) {
                     break;
                 }

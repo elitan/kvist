@@ -596,6 +596,7 @@ fn a_live_query_with_many_keys_still_watches_one_table() {
                 commit_id: head,
                 timestamp_ms: 0,
                 written_keys,
+                deleted_ranges: Vec::new(),
                 full_branch_invalidation: false,
                 rewound: false,
             }))

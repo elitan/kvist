@@ -263,6 +263,8 @@ pub(crate) struct WriteSet {
     /// True when `keys` omitted row keys of `scanned` tables because there were > `2 * MAX_LOCKS`
     /// of them (guaranteeing > `MAX_LOCKS` distinct keys, so `is_bulk()` already holds).
     scanned_bulk_rows: bool,
+    /// Half-open `[start, end)` ranges deleted by `KvOp::DeleteRange` in this statement.
+    deleted_ranges: Vec<(Vec<u8>, Vec<u8>)>,
     all_changes_distinct: bool,
 }
 
@@ -280,13 +282,34 @@ impl WriteSet {
                 .collect()
         };
         let force_full = force_full_commit_checks();
+        let mut deleted_ranges: Vec<(Vec<u8>, Vec<u8>)> = batch
+            .ops()
+            .iter()
+            .filter_map(|op| match op {
+                KvOp::DeleteRange { start, end } if start < end => {
+                    Some((start.clone(), end.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        deleted_ranges.sort_by(|a, b| a.0.cmp(&b.0));
+        deleted_ranges.dedup_by(|next, last| {
+            let overlaps = next.0 <= last.1;
+            if overlaps && next.1 > last.1 {
+                last.1 = std::mem::take(&mut next.1);
+            }
+            overlaps
+        });
         let scanned_row_ops =
             if !force_full && !effects.scanned.is_empty() && batch.len() > 2 * MAX_LOCKS {
                 batch
                     .ops()
                     .iter()
                     .filter(|op| {
-                        let k = strip_db_namespace(op_key(op));
+                        let k = match op {
+                            KvOp::Put { key, .. } | KvOp::Delete { key } => strip_db_namespace(key),
+                            KvOp::DeleteRange { .. } => return false,
+                        };
                         k.first() == Some(&PREFIX_ROW)
                             && row_key_table_id(k).is_some_and(|id| effects.scanned.contains(&id))
                     })
@@ -302,7 +325,10 @@ impl WriteSet {
         let keys = batch
             .ops()
             .iter()
-            .map(op_key)
+            .filter_map(|op| match op {
+                KvOp::Put { key, .. } | KvOp::Delete { key } => Some(key),
+                KvOp::DeleteRange { .. } => None,
+            })
             .filter(|k| {
                 let k = strip_db_namespace(k);
                 match k.first() {
@@ -331,6 +357,7 @@ impl WriteSet {
             changes_type: effects.changes_type,
             only_new_rows: effects.only_new_rows,
             scanned_bulk_rows,
+            deleted_ranges,
             all_changes_distinct: effects.all_changes_distinct && !force_full,
         }
     }
@@ -353,6 +380,7 @@ impl WriteSet {
             changes_type: false,
             only_new_rows: true,
             scanned_bulk_rows: false,
+            deleted_ranges: Vec::new(),
             all_changes_distinct: false,
         }
     }
@@ -413,6 +441,7 @@ impl WriteSet {
 
     pub fn is_bulk(&self) -> bool {
         self.scanned_bulk_rows
+            || !self.deleted_ranges.is_empty()
             || self.keys.len() + self.unique.len() + self.deferrable.len() + self.locked.len()
                 > MAX_LOCKS
     }
@@ -432,6 +461,14 @@ impl WriteSet {
                     && k.strip_prefix(self.db_prefix.as_slice())
                         .and_then(row_key_table_id)
                         .is_some_and(|id| self.scanned.contains(&id)))
+                    || (ranges_contain(&self.deleted_ranges, k)
+                        && match strip_db_namespace(k).first() {
+                            Some(&(0x01 | PREFIX_ROW)) => {
+                                self.snapshot.get(k).ok().flatten().is_some()
+                            }
+                            Some(&PREFIX_VEC) => exists(&self.snapshot, k).unwrap_or(false),
+                            _ => false,
+                        })
                     || [&self.keys, &self.unique, &self.deferrable, &self.locked]
                         .iter()
                         .any(|set| set.contains(k))
@@ -460,16 +497,47 @@ impl WriteSet {
         if prefixes.peek().is_none() {
             return Ok(false);
         }
-        let ops: BTreeMap<&[u8], bool> = (ops.iter())
-            .map(|op| (&op_key(op)[..], matches!(op, KvOp::Put { .. })))
-            .collect();
+        let mut points: BTreeMap<&[u8], bool> = BTreeMap::new();
+        let mut ranges: Vec<(&[u8], &[u8])> = Vec::new();
+        for op in ops {
+            match op {
+                KvOp::Put { key, .. } => {
+                    points.insert(key.as_slice(), true);
+                }
+                KvOp::Delete { key } => {
+                    points.insert(key.as_slice(), false);
+                }
+                KvOp::DeleteRange { start, end } if start < end => {
+                    let gone: Vec<&[u8]> = points
+                        .range(start.as_slice()..end.as_slice())
+                        .map(|(&k, _)| k)
+                        .collect();
+                    for k in gone {
+                        points.remove(k);
+                    }
+                    ranges.push((start.as_slice(), end.as_slice()));
+                }
+                KvOp::DeleteRange { .. } => {}
+            }
+        }
+        ranges.sort_by(|a, b| a.0.cmp(b.0));
+        ranges.dedup_by(|next, last| {
+            let overlaps = next.0 <= last.1;
+            if overlaps && next.1 > last.1 {
+                last.1 = next.1;
+            }
+            overlaps
+        });
         for prefix in prefixes {
             let from = (Bound::Included(&prefix[..]), Bound::Unbounded);
-            let written = (ops.range::<[u8], _>(from))
+            let written = (points.range::<[u8], _>(from))
                 .take_while(|(key, _)| key.starts_with(prefix))
                 .filter(|(_, is_put)| **is_put);
             let others = head.scan_prefix(prefix)?;
-            let kept = others.iter().filter(|(key, _)| !ops.contains_key(&key[..]));
+            let kept = others.iter().filter(|(key, _)| {
+                let k = key.as_slice();
+                !points.contains_key(k) && !slice_ranges_contain(&ranges, k)
+            });
             if written.count() + kept.count() > 1 {
                 return Ok(true);
             }
@@ -531,12 +599,16 @@ impl WriteSet {
                 }
             }
         }
-        if self.scanned.is_empty() && self.children.is_empty() {
+        if self.scanned.is_empty() && self.children.is_empty() && self.deleted_ranges.is_empty() {
             return Ok(true);
         }
         let (diffs, _) = store.diff_commits(base.commit_id(), head.commit_id())?;
         for d in &diffs {
-            let key = diff_key(d).strip_prefix(self.db_prefix.as_slice());
+            let full_key = diff_key(d).as_slice();
+            if ranges_contain(&self.deleted_ranges, full_key) {
+                return Ok(false);
+            }
+            let key = full_key.strip_prefix(self.db_prefix.as_slice());
             let Some(tid) = key.and_then(row_key_table_id) else {
                 continue;
             };
@@ -652,16 +724,22 @@ pub(crate) fn merge_counters(head: &ReadSnapshot, ops: &mut Vec<KvOp>) -> SqlRes
     update_fts_stats(head, ops)
 }
 
-pub(crate) fn op_key(op: &KvOp) -> &Vec<u8> {
-    match op {
-        KvOp::Put { key, .. } | KvOp::Delete { key } => key,
-    }
-}
-
 pub(crate) fn diff_key(d: &DiffEntry) -> &Vec<u8> {
     match d {
         DiffEntry::Added { key, .. }
         | DiffEntry::Removed { key, .. }
         | DiffEntry::Modified { key, .. } => key,
     }
+}
+
+/// Binary search over sorted, merged half-open `[start, end)` ranges.
+fn ranges_contain(ranges: &[(Vec<u8>, Vec<u8>)], key: &[u8]) -> bool {
+    let after = ranges.partition_point(|(s, _)| s.as_slice() <= key);
+    after > 0 && key < ranges[after - 1].1.as_slice()
+}
+
+/// Binary search over sorted, merged borrowed half-open `[start, end)` ranges.
+fn slice_ranges_contain(ranges: &[(&[u8], &[u8])], key: &[u8]) -> bool {
+    let after = ranges.partition_point(|(s, _)| *s <= key);
+    after > 0 && key < ranges[after - 1].1
 }

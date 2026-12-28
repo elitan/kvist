@@ -348,9 +348,18 @@ fn after(store: &KvistStore, now: &Contents, op: &Op) -> Contents {
             let map = next.branches.get_mut(branch).unwrap();
             for op in ops {
                 match op {
-                    KvOp::Put { key, value } => map.insert(key.clone(), value.clone()),
-                    KvOp::Delete { key } => map.remove(key),
-                };
+                    KvOp::Put { key, value } => {
+                        map.insert(key.clone(), value.clone());
+                    }
+                    KvOp::Delete { key } => {
+                        map.remove(key);
+                    }
+                    KvOp::DeleteRange { start, end } => {
+                        map.retain(|k, _| {
+                            k.as_slice() < start.as_slice() || k.as_slice() >= end.as_slice()
+                        });
+                    }
+                }
             }
         }
         Op::CreateBranch(name, from) => {
@@ -406,6 +415,9 @@ fn run(store: &KvistStore, op: &Op) -> Result<()> {
                 match op {
                     KvOp::Put { key, value } => batch.put(key.clone(), value.clone()),
                     KvOp::Delete { key } => batch.delete(key.clone()),
+                    KvOp::DeleteRange { start, end } => {
+                        batch.delete_range(start.clone(), end.clone())
+                    }
                 };
             }
             store.commit(batch).map(drop)
@@ -824,4 +836,135 @@ fn bulk_replace_survives_a_crash_at_every_write() {
         cuts > 20,
         "expected dozens of write/sync points, got {cuts}"
     );
+}
+
+/// Cut power (with torn unsynced writes) at EVERY single disk write/sync/truncate during
+/// `KvOp::DeleteRange` + post-delete `Put` + `checkpoint()` + branch deletion + `vacuum()`.
+#[test]
+fn delete_range_survives_a_crash_at_every_write() {
+    let row_key = |table: u32, id: u32| -> Vec<u8> {
+        let mut k = Vec::with_capacity(9);
+        k.push(0x02);
+        k.extend_from_slice(&table.to_be_bytes());
+        k.extend_from_slice(&id.to_be_bytes());
+        k
+    };
+    let table_prefix = |table: u32| -> Vec<u8> {
+        let mut k = Vec::with_capacity(5);
+        k.push(0x02);
+        k.extend_from_slice(&table.to_be_bytes());
+        k
+    };
+
+    let prepare = || -> Machine {
+        let m = Machine::new(StoreConfig {
+            history_retention: Some(Duration::ZERO),
+            background_checkpoints: false,
+            ..StoreConfig::default()
+        });
+        let store = m.open().unwrap();
+        let mut wb = WriteBatch::new("main");
+        for i in 0..10u32 {
+            wb.put(row_key(1, i), vec![1u8; 32]);
+        }
+        for i in 0..400u32 {
+            let v = if i % 25 == 0 {
+                vec![(i & 0xFF) as u8; 4_500]
+            } else {
+                vec![(i & 0xFF) as u8; 40]
+            };
+            wb.put(row_key(2, i), v);
+        }
+        for i in 0..10u32 {
+            wb.put(row_key(3, i), vec![3u8; 32]);
+        }
+        store.commit(wb).unwrap();
+        store.create_branch("old", "main").unwrap();
+        store.checkpoint().unwrap();
+        drop(store);
+        m
+    };
+
+    let run_sequence = |m: &Machine| -> kvist_store::Result<()> {
+        let store = m.open()?;
+        let p2 = table_prefix(2);
+        let p2_end = kvist_store::next_prefix(&p2).unwrap();
+        let mut wb = WriteBatch::new("main");
+        wb.delete_range(p2, p2_end);
+        // Post-truncate inserts (including an overflow value) in the same commit.
+        for i in 0..15u32 {
+            let v = if i == 7 {
+                vec![0xAA; 5_000]
+            } else {
+                vec![0xBB; 32]
+            };
+            wb.put(row_key(2, 10_000 + i), v);
+        }
+        store.commit(wb)?;
+        store.checkpoint()?;
+        store.delete_branch("old")?;
+        m.clock.advance(10);
+        store.vacuum()?;
+        Ok(())
+    };
+
+    let ref_m = prepare();
+    let state_before = Contents::read(&ref_m.open().unwrap());
+    let store = ref_m.open().unwrap();
+    let p2 = table_prefix(2);
+    let p2_end = kvist_store::next_prefix(&p2).unwrap();
+    let mut wb = WriteBatch::new("main");
+    wb.delete_range(p2, p2_end);
+    for i in 0..15u32 {
+        let v = if i == 7 {
+            vec![0xAA; 5_000]
+        } else {
+            vec![0xBB; 32]
+        };
+        wb.put(row_key(2, 10_000 + i), v);
+    }
+    store.commit(wb).unwrap();
+    let state_truncated = Contents::read(&store);
+    store.delete_branch("old").unwrap();
+    let state_dropped = Contents::read(&store);
+    drop(store);
+
+    let mut cuts = 0u64;
+    for cut_at in 0..400u64 {
+        let m = prepare();
+        let mut rng = StdRng::seed_from_u64(0xD31E_7E00 + cut_at);
+        m.power.arm(cut_at, Trouble::PowerCut);
+        let res = run_sequence(&m);
+        let fired = m.power.off.load(SeqCst);
+        m.crash(None, &mut rng);
+
+        let reopened = m
+            .open()
+            .unwrap_or_else(|e| panic!("cut_at={cut_at}: reopen failed: {e}"));
+        reopened
+            .audit()
+            .unwrap_or_else(|e| panic!("cut_at={cut_at}: audit failed: {e}"));
+        let got = Contents::read(&reopened);
+        assert!(
+            got == state_before || got == state_truncated || got == state_dropped,
+            "cut_at={cut_at}: unexpected state {}",
+            got.summary()
+        );
+        reopened.vacuum().unwrap();
+        let after_vac = reopened
+            .audit()
+            .unwrap_or_else(|e| panic!("cut_at={cut_at}: post-vacuum audit failed: {e}"));
+        assert_eq!(
+            after_vac.leaked,
+            [],
+            "cut_at={cut_at}: leaked after vacuum {after_vac:?}"
+        );
+        if !fired {
+            assert!(res.is_ok(), "cut_at={cut_at}: failed without cut: {res:?}");
+            assert!(got == state_dropped);
+            cuts = cut_at;
+            break;
+        }
+    }
+    assert!(cuts > 15, "expected >15 crash points, got {cuts}");
 }
