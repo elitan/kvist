@@ -8,6 +8,7 @@ use crate::executor::{MAX_TOPK_CAP, OrderedScan, only_needs_row, plan_ordered_sc
 use crate::key_lookup::{
     FEW_LOOKUPS, FEW_PENDING_WRITES, Work, has_one_key, has_one_key_per_value, lookup_keys, work_of,
 };
+use crate::partial_index::has_entries_for_all;
 use crate::planner::{
     BoundExpr, KeyValue, Planning, Predicates, ScanPlan, build_range_bounds, expression_lookups,
     has_sorted_column_keys,
@@ -243,14 +244,17 @@ pub(crate) fn cheapest_scan(
         first.is_some_and(|&c| name.eq_ignore_ascii_case(&schema.columns[c].name))
     };
     let is_partial = |i: &IndexSchema| i.where_clause.is_some();
-    let has_partial = schema.indexes.iter().any(is_partial);
     let has_null_tests = !found.null.is_empty() || !found.not_null.is_empty();
-    if own_index == Some(None)
-        && !has_partial
+    let is_key_range = own_index == Some(None)
         && equal.is_empty()
         && !has_null_tests
-        && ranges.iter().all(|(name, ..)| is_key(name))
-    {
+        && ranges.iter().all(|(name, ..)| is_key(name));
+    // If other indexes are compared anyway, that also finds out which partial ones help.
+    let has_partial = (schema.indexes.iter()).any(|i| {
+        is_partial(i)
+            && (!is_key_range || has_entries_for_all(i, schema, alias, Some(filter), planning.env))
+    });
+    if is_key_range && !has_partial {
         // No index finds fewer rows.
         return Ok(plan);
     }

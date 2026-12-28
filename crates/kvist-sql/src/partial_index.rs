@@ -4,7 +4,9 @@ use crate::ast::{BinaryOp, ColumnDef, Expr, IndexMethod, UnaryOp};
 use crate::catalog::{IndexSchema, TableSchema};
 use crate::compiled::split_and_conjuncts;
 use crate::eval::{RowEnv, eval_expr};
-use crate::executor::{alternatives, find_mutable_call, has_user_call, is_or, key_bound};
+use crate::executor::{
+    alternatives, find_mutable_call, for_each_child, has_user_call, is_or, key_bound,
+};
 use crate::key_lookup::is_rounded;
 use crate::planner::{extract_col_for_scan, is_const_or_param, same_index_expr};
 use crate::types::{DataType, Value};
@@ -36,12 +38,50 @@ pub(crate) fn has_entries_for_all(
         (Some(condition), Some(filter)) => (condition, filter),
         _ => return false,
     };
-    // Entries may be out of date if the condition gives another result than when they were made.
-    if !index.finds_rows || has_user_call(condition) || find_mutable_call(condition).is_some() {
+    // Most indexes that do not help are left out here, which takes far less than all the rest.
+    if !index.finds_rows || !may_imply(filter, condition) {
         return false;
     }
     let table = Table { schema, alias, env };
+    // Entries may be out of date if the condition gives another result than when they were made.
     table.implies(filter, condition)
+        && !has_user_call(condition)
+        && find_mutable_call(condition).is_none()
+}
+
+/// `false` if a part of `condition` is about columns that `filter` does not name, so that nothing in
+/// `filter` can tell if it is true.
+fn may_imply(filter: &Expr, condition: &Expr) -> bool {
+    if let Expr::Binary {
+        left,
+        op: BinaryOp::And,
+        right,
+    } = condition
+    {
+        return may_imply(filter, left) && may_imply(filter, right);
+    }
+    // One is enough: `a = 1` implies `a = 1 OR b = 2`.
+    let (mut has_columns, mut is_named) = (false, false);
+    for_each_name(condition, &mut |wanted| {
+        has_columns = true;
+        is_named = is_named || {
+            let mut found = false;
+            for_each_name(filter, &mut |name| {
+                found = found || name.eq_ignore_ascii_case(wanted);
+            });
+            found
+        };
+    });
+    is_named || !has_columns
+}
+
+/// The names of all columns in `e`, without those of tables.
+fn for_each_name(e: &Expr, f: &mut dyn FnMut(&str)) {
+    match e {
+        Expr::Identifier(name) => f(name),
+        Expr::CompoundIdent(parts) => parts.last().into_iter().for_each(|name| f(name)),
+        e => for_each_child(e, &mut |e| for_each_name(e, f)),
+    }
 }
 
 struct Table<'a> {
