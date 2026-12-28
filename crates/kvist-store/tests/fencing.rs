@@ -559,3 +559,90 @@ fn wait_durable_observes_flushed_wal_tap_frames_before_returning() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn read_wal_frames_since_never_returns_none_during_concurrent_elr_writes() {
+    let dir = std::env::temp_dir().join(format!(
+        "kvist-store-wal-frames-concurrent-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let cfg = StoreConfig {
+        // Pipeline commits so `ws.wal.current_lsn()` regularly runs ahead of `flusher.synced_lsn()`
+        // while `read_wal_frames_since` runs concurrently.
+        sync_wal_on_commit: false,
+        auto_checkpoint_wal_bytes: 64 * 1024 * 1024,
+        background_checkpoints: false,
+        ..StoreConfig::default()
+    };
+    let store = KvistStore::open(&dir, cfg).unwrap();
+    store.promote_to_primary(1).unwrap();
+    let start_lsn = store.current_lsn();
+
+    const WRITERS: usize = 4;
+    const PER_WRITER: usize = 40;
+    const TOTAL: usize = WRITERS * PER_WRITER;
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|w| {
+            let writer_store = store.clone();
+            std::thread::spawn(move || {
+                for i in 0..PER_WRITER {
+                    writer_store
+                        .put(
+                            "main",
+                            format!("k-{w}-{i:04}").into_bytes(),
+                            format!("v-{w}-{i:04}").into_bytes(),
+                        )
+                        .unwrap();
+                }
+            })
+        })
+        .collect();
+
+    let mut cursor = start_lsn;
+    let mut total_seen = 0usize;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while total_seen < TOTAL {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out reading WAL frames: saw {total_seen}/{TOTAL}"
+        );
+        let frames = store
+            .read_wal_frames_since(cursor)
+            .expect("read_wal_frames_since must not error")
+            .expect("read_wal_frames_since must never return None without a checkpoint");
+        for f in &frames {
+            assert_eq!(f.lsn, cursor + 1);
+            cursor = f.lsn;
+            total_seen += 1;
+        }
+        if frames.is_empty() {
+            if writers.iter().all(|w| w.is_finished()) && total_seen < TOTAL {
+                // One final read after all writers finished must observe all remaining frames.
+                let tail = store
+                    .read_wal_frames_since(cursor)
+                    .expect("final read_wal_frames_since must not error")
+                    .expect("final read_wal_frames_since must not return None");
+                for f in &tail {
+                    assert_eq!(f.lsn, cursor + 1);
+                    cursor = f.lsn;
+                    total_seen += 1;
+                }
+                assert_eq!(
+                    total_seen, TOTAL,
+                    "writers exited before producing all {TOTAL} frames"
+                );
+                break;
+            }
+            std::thread::yield_now();
+        }
+    }
+    for w in writers {
+        w.join().unwrap();
+    }
+    assert_eq!(cursor, start_lsn + TOTAL as u64);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
