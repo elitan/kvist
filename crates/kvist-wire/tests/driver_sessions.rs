@@ -554,3 +554,78 @@ async fn prepared_statements_use_a_partial_index_only_when_it_fits() {
         assert_eq!(is_used, status == "open", "{status}: {plan:?}");
     }
 }
+
+/// Prepared statements over the extended protocol see updated session settings after `SET`,
+/// `SET LOCAL` + `ROLLBACK`, and partial-index checks never cache a prior setting value.
+#[tokio::test(flavor = "multi_thread")]
+async fn prepared_statements_see_current_setting_changes_over_extended_protocol() {
+    let server = start().await;
+    let mut c = server.connect("").await;
+    c.batch_execute(
+        "CREATE TABLE items (id INT PRIMARY KEY, tenant_id INT NOT NULL, k INT NOT NULL);
+         CREATE INDEX items_tenant ON items (tenant_id);
+         CREATE INDEX items_t1 ON items (k) WHERE tenant_id = 1;
+         INSERT INTO items SELECT i, (i % 4) + 1, i FROM generate_series(1, 400) i;",
+    )
+    .await
+    .unwrap();
+
+    let count_q = c
+        .prepare("SELECT count(*)::bigint, min(id)::int FROM items WHERE tenant_id = current_setting('app.tenant')::int")
+        .await
+        .unwrap();
+    let partial_q = c
+        .prepare(
+            "SELECT id FROM items WHERE tenant_id = current_setting('app.tenant')::int AND k = $1",
+        )
+        .await
+        .unwrap();
+
+    c.batch_execute("SET app.tenant = '1'").await.unwrap();
+    let r = c.query_one(&count_q, &[]).await.unwrap();
+    assert_eq!((r.get::<_, i64>(0), r.get::<_, i32>(1)), (100, 4));
+    assert_eq!(c.query(&partial_q, &[&4i32]).await.unwrap().len(), 1);
+
+    c.batch_execute("SET app.tenant = '2'").await.unwrap();
+    let r = c.query_one(&count_q, &[]).await.unwrap();
+    assert_eq!((r.get::<_, i64>(0), r.get::<_, i32>(1)), (100, 1));
+    assert_eq!(c.query(&partial_q, &[&4i32]).await.unwrap().len(), 0);
+    assert_eq!(c.query(&partial_q, &[&1i32]).await.unwrap().len(), 1);
+
+    // SET LOCAL + ROLLBACK inside a transaction block.
+    c.batch_execute("BEGIN; SET LOCAL app.tenant = '3'")
+        .await
+        .unwrap();
+    let r = c.query_one(&count_q, &[]).await.unwrap();
+    assert_eq!((r.get::<_, i64>(0), r.get::<_, i32>(1)), (100, 2));
+    c.batch_execute("ROLLBACK").await.unwrap();
+    let r = c.query_one(&count_q, &[]).await.unwrap();
+    assert_eq!((r.get::<_, i64>(0), r.get::<_, i32>(1)), (100, 1));
+
+    // Portal read in parts with a `SET` between fetches keeps the setting from when the portal ran.
+    let tx = c.transaction().await.unwrap();
+    tx.batch_execute("SET LOCAL app.tenant = '2'")
+        .await
+        .unwrap();
+    let portal_stmt = tx
+        .prepare(
+            "SELECT id FROM items WHERE tenant_id = current_setting('app.tenant')::int ORDER BY id",
+        )
+        .await
+        .unwrap();
+    let portal = tx.bind(&portal_stmt, &[]).await.unwrap();
+    let first = tx.query_portal(&portal, 2).await.unwrap();
+    assert_eq!(
+        first.iter().map(|r| r.get::<_, i32>(0)).collect::<Vec<_>>(),
+        vec![1, 5]
+    );
+    tx.batch_execute("SET LOCAL app.tenant = '3'")
+        .await
+        .unwrap();
+    let next = tx.query_portal(&portal, 2).await.unwrap();
+    assert_eq!(
+        next.iter().map(|r| r.get::<_, i32>(0)).collect::<Vec<_>>(),
+        vec![9, 13]
+    );
+    tx.rollback().await.unwrap();
+}

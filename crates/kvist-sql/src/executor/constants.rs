@@ -22,14 +22,24 @@ impl Session {
             let name = extract_col_for_scan(e, table, Some(name))?;
             Some(table.columns[table.col_index(name)?].data_type.clone())
         };
-        self.fold_with(condition, &env, |e| fixed_value(e, &env), column)
+        self.fold_with(
+            condition,
+            &env,
+            |e| self.fixed_session_value(e, &env),
+            column,
+        )
     }
 
     /// The same without knowing which columns there are.
     #[inline(never)]
     pub(super) fn fold_values<'e>(&self, condition: &'e Expr, params: &[Value]) -> Cow<'e, Expr> {
         let env = RowEnv::empty(params, &self.branch);
-        self.fold_with(condition, &env, |e| fixed_value(e, &env), |_| None)
+        self.fold_with(
+            condition,
+            &env,
+            |e| self.fixed_session_value(e, &env),
+            |_| None,
+        )
     }
 
     /// The same before the types of `condition` are resolved, for use before a join.
@@ -41,9 +51,52 @@ impl Session {
     ) -> Cow<'e, Expr> {
         let env = RowEnv::empty(params, &self.branch);
         let value = |e: &Expr| {
-            fixed_value(&*self.resolve_expr(e, &[], &[], ctes).ok()?, &env).filter(shows_type)
+            self.fixed_session_value(&*self.resolve_expr(e, &[], &[], ctes).ok()?, &env)
+                .filter(shows_type)
         };
         self.fold_with(condition, &env, value, |_| None)
+    }
+
+    /// Fold constant subexpressions that use `current_setting`, `current_schema`, `current_schemas`
+    /// or `current_database` anywhere in `expr`, so parallel scans see literals.
+    pub(super) fn fold_stable_session<'e>(
+        &self,
+        expr: &'e Expr,
+        params: &[Value],
+    ) -> Cow<'e, Expr> {
+        if !self.settings_are_fixed() || self.is_tracking_reads() || !uses_stable_session(expr) {
+            return Cow::Borrowed(expr);
+        }
+        let env = RowEnv::empty(params, &self.branch);
+        let mut folded = expr.clone();
+        self.fold_session_subexprs(&mut folded, &env);
+        Cow::Owned(folded)
+    }
+
+    fn fold_session_subexprs(&self, e: &mut Expr, env: &RowEnv<'_>) {
+        if is_foldable(e, true)
+            && uses_stable_session(e)
+            && let Some(value) = self.fixed_session_value(e, env)
+        {
+            *e = Expr::Literal(value);
+            return;
+        }
+        for_each_child_mut(e, &mut |child| self.fold_session_subexprs(child, env));
+    }
+
+    /// Like [`fixed_value`], also evaluating the four stable session functions when settings are
+    /// fixed for this statement. Errors return `None` so they stay unfolded until a row needs them.
+    pub(super) fn fixed_session_value(&self, e: &Expr, env: &RowEnv<'_>) -> Option<Value> {
+        if !contains_subquery(e) {
+            return fixed_value(e, env);
+        }
+        if !self.settings_are_fixed() || needs_other_session(e) {
+            return None;
+        }
+        let before = volatile_calls();
+        self.eval_expr_full(e, env, &CteMap::new())
+            .ok()
+            .filter(|_| volatile_calls() == before)
     }
 
     /// A live query runs again only if something changes in what it has read. If its scan of `table`
@@ -102,22 +155,26 @@ impl Session {
         if has_wordy_null_test(&condition) {
             shorten_null_tests(condition.to_mut(), &value, &column);
         }
+        let is_live = self.is_tracking_reads();
+        let allow_session = self.settings_are_fixed() && !is_live;
         let mut found = false;
-        let mut look = |e: &Expr, _: &Expr, _| found |= is_foldable(e) || is_default(e);
+        let mut look =
+            |e: &Expr, _: &Expr, _| found |= is_foldable(e, allow_session) || is_default(e);
         for_each_operand(&condition, &mut look);
         if !found {
             return condition;
         }
         // A live query reads what its conditions allow at the time. Rows that a growing lower bound
         // leaves out, like in `at > now() - interval '1 hour'`, will not come back. But a row of
-        // tomorrow can come in with `day = current_date`.
-        let is_live = self.is_tracking_reads();
+        // tomorrow can come in with `day = current_date`, and a setting can change later.
         let before = is_live.then(|| condition.clone());
         for_each_operand_mut(condition.to_mut(), &mut |e, other, is_lower| {
-            let is_fixed = !is_live || !uses_clock(e) || is_lower && grows(e, &value);
+            let is_fixed = !is_live
+                || (!uses_clock(e) && !uses_stable_session(e))
+                || is_lower && grows(e, &value);
             // An error is left to the rows, as there may be none that gets this far.
             if is_fixed
-                && is_foldable(e)
+                && is_foldable(e, allow_session)
                 && let Some(value) = value(e)
             {
                 *e = Expr::Literal(value);
@@ -498,9 +555,15 @@ macro_rules! operands {
 operands!(for_each_operand,);
 operands!(for_each_operand_mut, mut);
 
-/// Is this a constant that has to be computed, and can be without the session?
-fn is_foldable(e: &Expr) -> bool {
-    !is_const_or_param(e) && is_constant(e, false) && !contains_volatile(e) && !contains_subquery(e)
+/// Is this a constant that has to be computed, and can be folded for this statement?
+fn is_foldable(e: &Expr, allow_session: bool) -> bool {
+    !is_const_or_param(e)
+        && is_constant(e, false)
+        && !contains_volatile(e)
+        && match allow_session {
+            true => !needs_other_session(e),
+            false => !contains_subquery(e),
+        }
 }
 
 /// Only constants and what is made of them, or of `subqueries`. `CASE` is not worth it.

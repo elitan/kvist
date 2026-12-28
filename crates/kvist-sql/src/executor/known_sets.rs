@@ -516,8 +516,21 @@ impl Session {
             Some(Exists::Runs { .. }) => return Ok(Resolved::NotYet),
             _ => return Ok(Resolved::Never),
         };
-        let parts = || hashed.conditions.iter().chain(&hashed.keys);
-        if !parts().all(|e| is_row_condition(e, env.col_names)) {
+        let conditions: Vec<Expr> = hashed
+            .conditions
+            .iter()
+            .map(|e| self.fold_stable_session(e, env.params).into_owned())
+            .collect();
+        let key_exprs: Vec<Expr> = hashed
+            .keys
+            .iter()
+            .map(|e| self.fold_stable_session(e, env.params).into_owned())
+            .collect();
+        if !conditions
+            .iter()
+            .chain(&key_exprs)
+            .all(|e| is_row_condition(e, env.col_names))
+        {
             return Ok(Resolved::Never);
         }
         let compiled = |exprs: &[Expr]| -> Vec<Key> {
@@ -525,7 +538,7 @@ impl Session {
                 .map(|e| (compile_expr(e, env.col_names, env.params), e.clone()))
                 .collect()
         };
-        let keys = compiled(&hashed.keys);
+        let keys = compiled(&key_exprs);
         let (mut columns, mut found) = (Vec::new(), None);
         if !hashed.found.rows.is_empty() {
             for (key, all) in keys.iter().zip(&hashed.kinds) {
@@ -542,7 +555,7 @@ impl Session {
             found = Some(Found::Exists(hashed.set(floats, &self.interrupt)?));
         }
         let _ = set.known.set(KnownSet {
-            conditions: compiled(&hashed.conditions),
+            conditions: compiled(&conditions),
             keys,
             columns,
             found,
@@ -769,6 +782,62 @@ mod tests {
             assert_eq!(scanned.contains(&m), found.is_some(), "{sql}");
             // Each run finds one row or none.
             assert!(rows <= most_runs, "{sql}: {rows}");
+        }
+    }
+
+    /// `current_setting` in `EXISTS` hashes once and checks on threads, and `WHERE` with
+    /// `current_setting` (`=`, `<>`, `LIKE`) runs on threads when settings cannot change.
+    #[test]
+    fn stable_session_conditions_run_on_threads_and_hash_once() {
+        let mut s = with_tables();
+        s.execute_sql(
+            "SET app.x = 'x3';
+             SET app.pat = 'x%';
+             CREATE TABLE outer_t (id INT PRIMARY KEY, n INT, body TEXT);
+             INSERT INTO outer_t SELECT g, g, 'x' || (g % 10) FROM generate_series(1, 2500) g;
+             CREATE TABLE notes (id INT PRIMARY KEY, order_id INT, body TEXT);
+             INSERT INTO notes SELECT g, (g % 2500) + 1, CASE WHEN g % 50 = 0 THEN 'x3' ELSE 'other' END
+             FROM generate_series(1, 5000) g",
+        )
+        .unwrap();
+        let notes_id = s.load_table_cached("notes").unwrap().unwrap().id;
+
+        FOUND.take();
+        subquery::READS.take();
+        let sql = "SELECT count(*) FROM outer_t t WHERE EXISTS (
+            SELECT 1 FROM notes n WHERE n.order_id = t.id AND n.body = current_setting('app.x')
+        )";
+        let res = s.execute_sql(sql).unwrap();
+        assert_eq!(res[0].rows[0][0], Value::Int64(50));
+        let found = FOUND.take();
+        assert_eq!(found.last().copied(), Some((50, true)));
+        let (_, scanned) = subquery::READS.take();
+        // `notes` is scanned only a few times (initial probes + once to build the hash set), never
+        // once per outer row (2,500).
+        let notes_scans = scanned.iter().filter(|&&id| id == notes_id).count();
+        assert!(
+            notes_scans <= 6,
+            "expected hash set, got {notes_scans} scans of notes"
+        );
+
+        for (sql, want) in [
+            (
+                "SELECT id FROM outer_t WHERE body = current_setting('app.x')",
+                250,
+            ),
+            (
+                "SELECT id FROM outer_t WHERE body <> current_setting('app.x')",
+                2250,
+            ),
+            (
+                "SELECT id FROM outer_t WHERE body LIKE current_setting('app.pat')",
+                2500,
+            ),
+        ] {
+            FOUND.take();
+            let res = s.execute_sql(sql).unwrap();
+            assert_eq!(res[0].rows.len(), want, "{sql}");
+            assert_eq!(FOUND.take(), vec![(want, true)], "{sql}");
         }
     }
 }

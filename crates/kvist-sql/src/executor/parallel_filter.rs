@@ -254,8 +254,9 @@ impl Session {
         if self.is_tracking_reads() {
             return Ok(None);
         }
+        let where_clause = where_clause.map(|w| self.fold_stable_session(w, params));
         let source = (table, names, types);
-        let check = self.row_check(source, where_clause, params, ctes, may_have_sets)?;
+        let check = self.row_check(source, where_clause.as_deref(), params, ctes, may_have_sets)?;
         let Some(check) = check else {
             return Ok(None);
         };
@@ -473,7 +474,7 @@ pub(super) fn needs_table_check(
     let mut has_column = false;
     for_each_column(condition, &mut |_, _| has_column = true);
     has_column
-        && is_row_expr(condition, names, MAX_DEPTH)
+        && (is_row_expr(condition, names, MAX_DEPTH) || uses_stable_session(condition))
         && compile_expr(condition, names, params).is_none()
 }
 
@@ -494,6 +495,10 @@ impl Session {
                 let condition = self
                     .resolve_condition(c, "WHERE", names, types, ctes)
                     .ok()?;
+                let condition = match self.fold_stable_session(&condition, params) {
+                    Cow::Borrowed(_) => condition,
+                    Cow::Owned(folded) => Cow::Owned(folded),
+                };
                 is_row_expr(&condition, names, MAX_DEPTH).then(|| TableCondition {
                     place,
                     compiled: compile_expr(&condition, names, params),

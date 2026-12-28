@@ -1996,6 +1996,9 @@ impl Session {
         params: &RefCell<Vec<Option<DataType>>>,
         check_types: bool,
     ) -> SqlResult<()> {
+        if check_types {
+            self.settings_may_change.set(true);
+        }
         let mut describer = Describer::new(self, None);
         describer.check_types = check_types;
         describer.params = params;
@@ -2005,9 +2008,37 @@ impl Session {
         let problems = describer.problems.take();
         if check_types {
             self.names_exist.set(!problems.unsure);
+            if problems.first.is_none() && !problems.unsure {
+                self.settings_may_change
+                    .set(self.statement_may_change_settings(stmt));
+            }
         }
         let first = problems.first;
         first.map_or(Ok(()), |e| Err(self.explain_column(stmt, e)))
+    }
+
+    /// True unless every expression, view, CTE and DML target of `stmt` is known not to change
+    /// session settings (`set_config`, `set_limit`, user functions, triggers, FK cascades, or table
+    /// rules with user functions).
+    fn statement_may_change_settings(&self, mut stmt: &Statement) -> bool {
+        while let Statement::Explain { inner, .. } = stmt {
+            stmt = inner;
+        }
+        let mut check = SettingsCheck {
+            session: self,
+            active_views: HashSet::new(),
+            clean_views: HashSet::new(),
+            depth: self.view_depth.get(),
+        };
+        match stmt {
+            Statement::Query(q) => check.query(q, &[]),
+            Statement::CreateTableAs(ctas) => check.query(&ctas.query, &[]),
+            Statement::Insert(s) => check.insert(s, &[]),
+            Statement::Update(s) => check.update(s, &[]),
+            Statement::Delete(s) => check.delete(s, &[]),
+            Statement::Merge(s) => check.merge(s, &[]),
+            _ => true,
+        }
     }
 
     /// Add to the error of a statement what PostgreSQL says about a column that does not exist.
@@ -2592,5 +2623,303 @@ impl Session {
             Ok(())
         })?;
         Ok(Cow::Owned(sel))
+    }
+}
+
+/// Walks a statement, its views, CTEs and DML table rules to check whether anything can change
+/// session settings while it runs. Returns `true` whenever unsure.
+struct SettingsCheck<'a> {
+    session: &'a Session,
+    active_views: HashSet<(String, String)>,
+    clean_views: HashSet<(String, String)>,
+    depth: usize,
+}
+
+impl SettingsCheck<'_> {
+    fn expr(&mut self, e: &Expr, ctes: &[String]) -> bool {
+        match e {
+            Expr::Function { name, .. }
+                if !is_builtin(name)
+                    || name.eq_ignore_ascii_case("set_config")
+                    || name.eq_ignore_ascii_case("set_limit") =>
+            {
+                return true;
+            }
+            Expr::Subquery(q)
+            | Expr::Exists { subquery: q, .. }
+            | Expr::InSubquery { subquery: q, .. } => {
+                if self.query(q, ctes) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        let mut changes = false;
+        for_each_child(e, &mut |child| {
+            if !changes {
+                changes = self.expr(child, ctes);
+            }
+        });
+        changes
+    }
+
+    fn select_item(&mut self, item: &SelectItem, ctes: &[String]) -> bool {
+        match item {
+            SelectItem::Expr { expr, .. } => self.expr(expr, ctes),
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => false,
+        }
+    }
+
+    fn ctes(&mut self, with: &[Cte], outer_ctes: &[String]) -> (bool, Vec<String>) {
+        if with.is_empty() {
+            return (false, outer_ctes.to_vec());
+        }
+        let mut names = outer_ctes.to_vec();
+        names.extend(with.iter().map(|c| c.name.clone()));
+        for cte in with {
+            let changes = match &cte.body {
+                CteBody::Query(q) => self.query(q, &names),
+                CteBody::Insert(s) => self.insert(s, &names),
+                CteBody::Update(s) => self.update(s, &names),
+                CteBody::Delete(s) => self.delete(s, &names),
+            };
+            if changes {
+                return (true, names);
+            }
+        }
+        (false, names)
+    }
+
+    fn query(&mut self, q: &Query, outer_ctes: &[String]) -> bool {
+        let (changes, names) = self.ctes(&q.with, outer_ctes);
+        changes
+            || self.set_expr(&q.body, &names)
+            || q.order_by.iter().any(|o| self.expr(&o.expr, &names))
+            || q.limit.as_ref().is_some_and(|e| self.expr(e, &names))
+            || q.offset.as_ref().is_some_and(|e| self.expr(e, &names))
+    }
+
+    fn set_expr(&mut self, body: &SetExpr, ctes: &[String]) -> bool {
+        match body {
+            SetExpr::Select(sel) => self.select(sel, ctes),
+            SetExpr::Query(q) => self.query(q, ctes),
+            SetExpr::Union { left, right, .. }
+            | SetExpr::Intersect { left, right, .. }
+            | SetExpr::Except { left, right, .. } => {
+                self.set_expr(left, ctes) || self.set_expr(right, ctes)
+            }
+            SetExpr::Values(rows) => rows.iter().flatten().any(|e| self.expr(e, ctes)),
+        }
+    }
+
+    fn select(&mut self, sel: &SelectStmt, ctes: &[String]) -> bool {
+        let mut group_changes = false;
+        sel.for_each_group_expr(&mut |e| {
+            if !group_changes {
+                group_changes = self.expr(e, ctes);
+            }
+        });
+        group_changes
+            || sel.distinct_on.iter().any(|e| self.expr(e, ctes))
+            || sel.projection.iter().any(|i| self.select_item(i, ctes))
+            || sel.from.iter().any(|f| self.factor(f, ctes))
+            || sel.joins.iter().any(|j| self.join(j, ctes))
+            || sel
+                .where_clause
+                .as_ref()
+                .is_some_and(|e| self.expr(e, ctes))
+            || sel.having.as_ref().is_some_and(|e| self.expr(e, ctes))
+    }
+
+    fn join(&mut self, j: &Join, ctes: &[String]) -> bool {
+        self.factor(&j.right, ctes) || j.on.as_ref().is_some_and(|e| self.expr(e, ctes))
+    }
+
+    fn factor(&mut self, tf: &TableFactor, ctes: &[String]) -> bool {
+        match tf {
+            TableFactor::Table {
+                schema,
+                name,
+                as_of,
+                ..
+            } => {
+                if as_of.is_some() {
+                    return true;
+                }
+                if schema.is_none() && ctes.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+                    return false;
+                }
+                match self.session.find_view(schema.as_deref(), name) {
+                    Ok(Some(view)) => {
+                        let key = (
+                            view.schema.to_ascii_lowercase(),
+                            view.name.to_ascii_lowercase(),
+                        );
+                        if self.clean_views.contains(&key) {
+                            return false;
+                        }
+                        if self.depth >= MAX_VIEW_DEPTH || !self.active_views.insert(key.clone()) {
+                            return true;
+                        }
+                        self.depth += 1;
+                        let changes = self.query(&view.query, &[]);
+                        self.depth -= 1;
+                        self.active_views.remove(&key);
+                        if !changes {
+                            self.clean_views.insert(key);
+                        }
+                        changes
+                    }
+                    Ok(None) => false,
+                    Err(_) => true,
+                }
+            }
+            TableFactor::Subquery { query, .. } => self.query(query, ctes),
+            TableFactor::GenerateSeries {
+                start, stop, step, ..
+            } => {
+                self.expr(start, ctes)
+                    || self.expr(stop, ctes)
+                    || step.as_ref().is_some_and(|e| self.expr(e, ctes))
+            }
+            TableFactor::Unnest { exprs, is_call, .. } => {
+                *is_call || exprs.iter().any(|e| self.expr(e, ctes))
+            }
+        }
+    }
+
+    fn dml_target(&mut self, schema: &Option<String>, table: &str) -> bool {
+        let Ok(Some(tbl)) = self.session.resolve_table_cached(schema.as_deref(), table) else {
+            return true;
+        };
+        if tbl.triggers.iter().any(|t| t.enabled) {
+            return true;
+        }
+        // Referencing tables may cascade to triggers, defaults, checks or expression indexes.
+        if self
+            .session
+            .references()
+            .map_or(true, |r| !r.children(&tbl).is_empty())
+        {
+            return true;
+        }
+        for col in &tbl.columns {
+            if col.default_expr.as_ref().is_some_and(|e| self.expr(e, &[]))
+                || col
+                    .generated_expr
+                    .as_ref()
+                    .is_some_and(|e| self.expr(e, &[]))
+                || col.check_expr.as_ref().is_some_and(|e| self.expr(e, &[]))
+            {
+                return true;
+            }
+        }
+        if tbl.check_constraints.iter().any(|e| self.expr(e, &[])) {
+            return true;
+        }
+        for idx in &tbl.indexes {
+            if idx.expressions.iter().any(|e| self.expr(e, &[]))
+                || idx.where_clause.as_ref().is_some_and(|e| self.expr(e, &[]))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn insert(&mut self, s: &InsertStmt, outer_ctes: &[String]) -> bool {
+        if self.dml_target(&s.schema, &s.table) {
+            return true;
+        }
+        let (changes, names) = self.ctes(&s.with, outer_ctes);
+        if changes {
+            return true;
+        }
+        let source = match &s.source {
+            InsertSource::Values(rows) => rows.iter().flatten().any(|e| self.expr(e, &names)),
+            InsertSource::Query(q) => self.query(q, &names),
+            InsertSource::DefaultValues => false,
+        };
+        let conflict = s.on_conflict.as_ref().is_some_and(|oc| {
+            oc.target_where
+                .as_ref()
+                .is_some_and(|e| self.expr(e, &names))
+                || match &oc.action {
+                    OnConflictAction::DoNothing => false,
+                    OnConflictAction::DoUpdate {
+                        assignments,
+                        where_clause,
+                    } => {
+                        assignments.iter().any(|(_, e)| self.expr(e, &names))
+                            || where_clause.as_ref().is_some_and(|e| self.expr(e, &names))
+                    }
+                }
+        });
+        source || conflict || s.returning.iter().any(|i| self.select_item(i, &names))
+    }
+
+    fn update(&mut self, s: &UpdateStmt, outer_ctes: &[String]) -> bool {
+        if self.dml_target(&s.schema, &s.table) {
+            return true;
+        }
+        let (changes, names) = self.ctes(&s.with, outer_ctes);
+        changes
+            || s.assignments.iter().any(|(_, e)| self.expr(e, &names))
+            || s.from.iter().any(|f| self.factor(f, &names))
+            || s.from_joins.iter().any(|j| self.join(j, &names))
+            || s.where_clause
+                .as_ref()
+                .is_some_and(|e| self.expr(e, &names))
+            || s.returning.iter().any(|i| self.select_item(i, &names))
+    }
+
+    fn delete(&mut self, s: &DeleteStmt, outer_ctes: &[String]) -> bool {
+        if self.dml_target(&s.schema, &s.table) {
+            return true;
+        }
+        let (changes, names) = self.ctes(&s.with, outer_ctes);
+        changes
+            || s.using.iter().any(|f| self.factor(f, &names))
+            || s.using_joins.iter().any(|j| self.join(j, &names))
+            || s.where_clause
+                .as_ref()
+                .is_some_and(|e| self.expr(e, &names))
+            || s.returning.iter().any(|i| self.select_item(i, &names))
+    }
+
+    fn merge(&mut self, s: &MergeStmt, outer_ctes: &[String]) -> bool {
+        if self.dml_target(&s.schema, &s.table) {
+            return true;
+        }
+        let (changes, names) = self.ctes(&s.with, outer_ctes);
+        if changes
+            || self.factor(&s.source, &names)
+            || self.expr(&s.on, &names)
+            || s.returning.iter().any(|i| self.select_item(i, &names))
+        {
+            return true;
+        }
+        for clause in &s.clauses {
+            if clause
+                .condition
+                .as_ref()
+                .is_some_and(|e| self.expr(e, &names))
+            {
+                return true;
+            }
+            let action = match &clause.action {
+                MergeAction::Update { assignments } => {
+                    assignments.iter().any(|(_, e)| self.expr(e, &names))
+                }
+                MergeAction::Insert { values, .. } => values
+                    .as_ref()
+                    .is_some_and(|vs| vs.iter().any(|e| self.expr(e, &names))),
+                MergeAction::Delete | MergeAction::DoNothing => false,
+            };
+            if action {
+                return true;
+            }
+        }
+        false
     }
 }

@@ -1403,6 +1403,8 @@ pub struct Session {
     function_budget: RefCell<Option<Budget>>,
     /// The running statement calls a function that may write, so it needs a transaction.
     function_may_write: Cell<bool>,
+    /// True unless `check_statement` proved this statement cannot change session settings.
+    settings_may_change: Cell<bool>,
     /// Where the stack was when the running statement began.
     stack_start: Cell<usize>,
     /// Another session in the same transaction, for functions that write. See `functions.rs`.
@@ -1635,6 +1637,7 @@ impl Session {
             functions_cache: RefCell::default(),
             function_budget: RefCell::default(),
             function_may_write: Cell::new(false),
+            settings_may_change: Cell::new(true),
             functions_in_utc: Cell::new(false),
             stack_start: Cell::new(0),
             fork: RefCell::default(),
@@ -2092,6 +2095,7 @@ impl Session {
         let mut attempt = 0;
         self.read_all_columns.set(false);
         self.function_may_write.set(false);
+        self.settings_may_change.set(true);
         self.stack_start.set(functions::stack_position());
         let notices = self.notice_count();
         let res = loop {
@@ -2135,6 +2139,7 @@ impl Session {
             std::thread::yield_now();
         };
         self.interrupt.finish();
+        self.settings_may_change.set(true);
         self.subqueries.get_mut().clear();
         self.function_budget.take();
         let done = std::mem::take(self.statement.get_mut());
@@ -2915,9 +2920,16 @@ impl Session {
         params: &[Value],
         offer: Option<&Offer>,
     ) -> SqlResult<QueryResult> {
+        let outer_settings_may_change = self.settings_may_change.replace(true);
         let mut ctid_use = statement_uses_ctid(stmt);
         let settled = match ctid_use.has_open_names || own_names::is_about_own(stmt) {
-            true => Some(as_written(self.settled(stmt))?),
+            true => match as_written(self.settled(stmt)) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    self.settings_may_change.set(outer_settings_may_change);
+                    return Err(e);
+                }
+            },
             false => None,
         };
         let (stmt, offer) = match &settled {
@@ -2928,7 +2940,9 @@ impl Session {
                 (&**settled, None)
             }
         };
-        as_written(self.execute_settled(stmt, params, offer, ctid_use))
+        let res = as_written(self.execute_settled(stmt, params, offer, ctid_use));
+        self.settings_may_change.set(outer_settings_may_change);
+        res
     }
 
     fn execute_settled(
@@ -6523,7 +6537,13 @@ impl Session {
             }
             _ => None,
         };
-        let for_indexes = |c| self.condition_for_indexes((&schema, &qual), c, params);
+        let for_indexes = |c| {
+            let c = self.condition_for_indexes((&schema, &qual), c, params);
+            match self.fold_stable_session(&c, params) {
+                Cow::Borrowed(_) => c,
+                Cow::Owned(folded) => Cow::Owned(folded),
+            }
+        };
         let where_clause = known.as_ref().or(own_where).map(for_indexes);
         let filter = where_clause.as_deref();
         // The general path runs other subqueries.
@@ -9695,8 +9715,16 @@ impl Session {
                         })
                     }
                     "current_database" => Ok(Value::Text(self.database.clone())),
-                    "current_schema" => Ok(Value::Text(self.default_create_schema())),
+                    "current_schema" => {
+                        if !self.settings_are_fixed() {
+                            count_volatile_call();
+                        }
+                        Ok(Value::Text(self.default_create_schema()))
+                    }
                     "current_schemas" => {
+                        if !self.settings_are_fixed() {
+                            count_volatile_call();
+                        }
                         let inc_implicit = vals
                             .first()
                             .and_then(|v| v.as_bool().ok().flatten())
@@ -9709,51 +9737,10 @@ impl Session {
                         Ok(Value::Array(list))
                     }
                     "current_setting" => {
-                        // `set_config` may change it in the same statement.
-                        count_volatile_call();
-                        let key = vals
-                            .first()
-                            .map(|v| v.to_pg_text().to_ascii_lowercase())
-                            .unwrap_or_default();
-                        let pending_entry = self
-                            .pending_settings
-                            .borrow()
-                            .iter()
-                            .rev()
-                            .find(|(k, _, _)| *k == key)
-                            .map(|(_, v, _)| v.clone());
-                        let val = if is_capped_timeout(&key) {
-                            match pending_entry {
-                                Some(Some(v)) => self.effective_timeout_display(&key, Some(&v)),
-                                Some(None) => self.effective_timeout_display(
-                                    &key,
-                                    self.initial_setting(&key).as_deref(),
-                                ),
-                                None => {
-                                    let fork = self.fork.borrow();
-                                    let settings =
-                                        fork.as_ref().map_or(&self.settings, |f| &f.settings);
-                                    self.effective_timeout_display(
-                                        &key,
-                                        settings.get(&key).map(String::as_str),
-                                    )
-                                }
-                            }
-                        } else {
-                            match pending_entry {
-                                Some(Some(v)) => v,
-                                Some(None) => self.initial_setting(&key).unwrap_or_default(),
-                                None => {
-                                    // A function may have changed it.
-                                    let fork = self.fork.borrow();
-                                    let settings =
-                                        fork.as_ref().map_or(&self.settings, |f| &f.settings);
-                                    (settings.get(&key).cloned())
-                                        .unwrap_or_else(|| fixed_setting(&key).unwrap_or("").into())
-                                }
-                            }
-                        };
-                        Ok(Value::Text(val))
+                        if !self.settings_are_fixed() {
+                            count_volatile_call();
+                        }
+                        self.eval_current_setting(&vals)
                     }
                     "set_config" => {
                         count_volatile_call();
@@ -10033,6 +10020,120 @@ impl Session {
             }
             _ => eval_expr(expr, env),
         }
+    }
+
+    /// True when the running statement cannot change session settings.
+    pub(super) fn settings_are_fixed(&self) -> bool {
+        !self.settings_may_change.get() && self.pending_settings.borrow().is_empty()
+    }
+
+    /// `current_setting(name [, missing_ok])`.
+    fn eval_current_setting(&self, vals: &[Value]) -> SqlResult<Value> {
+        if !(1..=2).contains(&vals.len()) {
+            return Err(crate::extensions::undefined_function(
+                "current_setting",
+                vals,
+            ));
+        }
+        if vals.iter().any(Value::is_null) {
+            return Ok(Value::Null);
+        }
+        let missing_ok = match vals.get(1) {
+            Some(v) => v.as_bool()?.unwrap_or(false),
+            None => false,
+        };
+        let key = vals[0].to_pg_text().to_ascii_lowercase();
+        let pending_entry = self
+            .pending_settings
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(k, _, _)| *k == key)
+            .map(|(_, v, _)| v.clone());
+        let found = if is_capped_timeout(&key) {
+            Some(match pending_entry {
+                Some(Some(v)) => self.effective_timeout_display(&key, Some(&v)),
+                Some(None) => {
+                    self.effective_timeout_display(&key, self.initial_setting(&key).as_deref())
+                }
+                None => {
+                    let fork = self.fork.borrow();
+                    let settings = fork.as_ref().map_or(&self.settings, |f| &f.settings);
+                    self.effective_timeout_display(&key, settings.get(&key).map(String::as_str))
+                }
+            })
+        } else {
+            match pending_entry {
+                Some(Some(v)) => Some(v),
+                Some(None) => Some(
+                    self.initial_setting(&key)
+                        .or_else(|| fixed_setting(&key).map(str::to_string))
+                        .unwrap_or_default(),
+                ),
+                None => {
+                    // A function may have changed it.
+                    let fork = self.fork.borrow();
+                    let settings = fork.as_ref().map_or(&self.settings, |f| &f.settings);
+                    settings
+                        .get(&key)
+                        .cloned()
+                        .or_else(|| self.dynamic_setting(&key))
+                        .or_else(|| fixed_setting(&key).map(str::to_string))
+                }
+            }
+        };
+        match found {
+            Some(val) => Ok(Value::Text(val)),
+            None if missing_ok => Ok(Value::Null),
+            None => Err(SqlError::Pg {
+                code: "42704",
+                message: format!("unrecognized configuration parameter \"{key}\""),
+            }),
+        }
+    }
+
+    /// Settings whose values come from session state rather than `self.settings`.
+    fn dynamic_setting(&self, lower: &str) -> Option<String> {
+        Some(match lower {
+            "kvist.branch" | "branch" => self.branch.clone(),
+            "kvist.as_of_commit" => self
+                .effective_as_of_commit()
+                .map(|c| c.0.to_string())
+                .unwrap_or_else(|| "latest".into()),
+            "kvist.track_reads" => {
+                if self.is_tracking_reads() {
+                    "on".into()
+                } else {
+                    "off".into()
+                }
+            }
+            "transaction_isolation" => {
+                let iso = self
+                    .tx
+                    .as_ref()
+                    .map(|tx| tx.isolation)
+                    .unwrap_or_else(|| self.default_isolation_level());
+                isolation_name(iso).into()
+            }
+            "default_transaction_isolation" => {
+                isolation_name(self.default_isolation_level()).into()
+            }
+            "transaction_read_only" => {
+                if self.is_read_only_tx() {
+                    "on".into()
+                } else {
+                    "off".into()
+                }
+            }
+            "default_transaction_read_only" => {
+                if self.default_read_only() {
+                    "on".into()
+                } else {
+                    "off".into()
+                }
+            }
+            _ => return None,
+        })
     }
 
     /// `pg_sleep(seconds)`. It returns `void`, which looks like an empty text.
@@ -13611,6 +13712,34 @@ fn is_session_function(name: &str) -> bool {
     ) || is_sequence_function(name)
         || is_kvist_session_fn(name)
         || !is_builtin(name)
+}
+
+/// Session functions whose value stays fixed for one statement unless settings change.
+fn is_stable_session_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "current_setting" | "current_schema" | "current_schemas" | "current_database"
+    )
+}
+
+/// Whether `expr` calls one of the four stable session functions.
+pub(super) fn uses_stable_session(expr: &Expr) -> bool {
+    let mut found = matches!(expr, Expr::Function { name, .. } if is_stable_session_function(name));
+    for_each_child(expr, &mut |e| found = found || uses_stable_session(e));
+    found
+}
+
+/// Whether `expr` needs subqueries or session functions other than the four stable ones.
+pub(super) fn needs_other_session(expr: &Expr) -> bool {
+    let mut found = match expr {
+        Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => true,
+        Expr::Function { name, .. } => {
+            is_session_function(name) && !is_stable_session_function(name)
+        }
+        _ => false,
+    };
+    for_each_child(expr, &mut |e| found = found || needs_other_session(e));
+    found
 }
 
 /// Whether `expr` calls a built-in function that needs the session.
