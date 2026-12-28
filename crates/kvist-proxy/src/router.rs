@@ -1,12 +1,175 @@
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use dashmap::{DashMap, Entry};
-use kvist_core::BranchLifecycleState;
+use kvist_core::{BranchLifecycleState, KvistError, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
+
+/// Remote primary endpoint for HA failover forwarding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePrimaryTarget {
+    /// Upstream TCP address (`host:port` or `[ipv6]:port`).
+    pub pg_addr: String,
+    /// Whether to negotiate PostgreSQL `SSLRequest` + TLS with the remote primary.
+    #[serde(default)]
+    pub use_tls: bool,
+    /// Optional TLS SNI hostname override (defaults to the host part of `pg_addr`).
+    #[serde(default)]
+    pub tls_server_name: Option<String>,
+    /// Optional branch name to re-inject as `-c kvist.branch=<branch>` into the replayed
+    /// `StartupMessage` when forwarding to a multi-branch remote `kvistdb` primary.
+    /// Leave `None` (default) for standard PostgreSQL or single-branch backends.
+    #[serde(default)]
+    pub forward_branch: Option<String>,
+}
+
+impl RemotePrimaryTarget {
+    /// Target a remote primary over plain TCP (`host:port`).
+    pub fn plain(pg_addr: impl Into<String>) -> Self {
+        Self {
+            pg_addr: pg_addr.into(),
+            use_tls: false,
+            tls_server_name: None,
+            forward_branch: None,
+        }
+    }
+
+    /// Target a remote primary over PostgreSQL `SSLRequest` + verified TLS.
+    pub fn tls(pg_addr: impl Into<String>, tls_server_name: Option<String>) -> Self {
+        Self {
+            pg_addr: pg_addr.into(),
+            use_tls: true,
+            tls_server_name,
+            forward_branch: None,
+        }
+    }
+
+    /// Re-inject `-c kvist.branch=<branch>` when forwarding to a multi-branch remote `kvistdb`.
+    pub fn with_forward_branch(mut self, branch: impl Into<String>) -> Self {
+        self.forward_branch = Some(branch.into());
+        self
+    }
+}
+
+/// Target backend for a resolved branch route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteTarget {
+    /// Connect to the in-process branch via [`crate::BranchLifecycleController`].
+    Local,
+    /// Forward the PostgreSQL v3 wire session to a remote primary endpoint.
+    RemotePrimary(RemotePrimaryTarget),
+}
+
+/// Pluggable dynamic primary resolver (e.g. backed by `HaCoordinator` or a cached `ConfigStore`).
+///
+/// Implementations are called directly on Tokio worker threads during connection routing and
+/// idle-reaper ticks, so [`Self::resolve_target`] MUST be fast and non-blocking (read from an
+/// in-memory cache or `watch::Receiver`, never perform synchronous network/S3 I/O directly).
+pub trait PrimaryResolver: Send + Sync {
+    /// Return `Some(target)` to override routing for `branch_id`, or `None` to fall back
+    /// to the route table's stored remote primary (or [`RouteTarget::Local`]).
+    fn resolve_target(&self, branch_id: &str) -> Option<RouteTarget>;
+}
+
+/// Parse and strictly validate a remote primary `host:port` address.
+///
+/// Returns `(host, port)`. Rejects empty hosts, port `0`, whitespace, control characters,
+/// URL delimiters (`@`, `/`, `?`, `#`, `\`), and unspecified/multicast IP literals.
+pub fn validate_remote_pg_addr(addr: &str) -> Result<(String, u16)> {
+    if addr.is_empty()
+        || addr.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\')
+        })
+    {
+        return Err(KvistError::Proxy(format!(
+            "invalid remote primary address: '{addr}'"
+        )));
+    }
+
+    if let Ok(sock) = addr.parse::<SocketAddr>() {
+        validate_ip(sock.ip(), addr)?;
+        if sock.port() == 0 {
+            return Err(KvistError::Proxy(format!(
+                "remote primary port must be non-zero: '{addr}'"
+            )));
+        }
+        return Ok((sock.ip().to_string(), sock.port()));
+    }
+
+    let (host, port_str) = if let Some(rest) = addr.strip_prefix('[') {
+        let (h, after) = rest
+            .split_once(']')
+            .ok_or_else(|| KvistError::Proxy(format!("invalid IPv6 address: '{addr}'")))?;
+        let p = after
+            .strip_prefix(':')
+            .ok_or_else(|| KvistError::Proxy(format!("missing port in address: '{addr}'")))?;
+        (h, p)
+    } else {
+        addr.rsplit_once(':')
+            .ok_or_else(|| KvistError::Proxy(format!("missing port in address: '{addr}'")))?
+    };
+
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| KvistError::Proxy(format!("invalid port in address: '{addr}'")))?;
+    if port == 0 {
+        return Err(KvistError::Proxy(format!(
+            "remote primary port must be non-zero: '{addr}'"
+        )));
+    }
+
+    if host.is_empty() {
+        return Err(KvistError::Proxy(format!(
+            "missing host in address: '{addr}'"
+        )));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        validate_ip(ip, addr)?;
+        return Ok((ip.to_string(), port));
+    }
+
+    if host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err(KvistError::Proxy(format!(
+            "invalid remote primary hostname: '{addr}'"
+        )));
+    }
+
+    Ok((host.to_ascii_lowercase(), port))
+}
+
+pub(crate) fn validate_ip(ip: IpAddr, raw: &str) -> Result<()> {
+    let canonical = ip.to_canonical();
+    let disallowed = canonical.is_unspecified()
+        || canonical.is_multicast()
+        || match canonical {
+            IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
+            IpAddr::V6(v6) => v6.is_unicast_link_local(),
+        };
+    if disallowed {
+        return Err(KvistError::Proxy(format!(
+            "remote primary IP is not permitted: '{raw}'"
+        )));
+    }
+    Ok(())
+}
 
 /// In-memory route entry for a branch served by Kvist's single-port Postgres proxy.
 #[derive(Debug, Clone)]
@@ -26,6 +189,7 @@ pub struct BranchRoute {
 
 struct BranchRuntimeSlot {
     route: std::sync::RwLock<BranchRoute>,
+    remote_primary: std::sync::RwLock<Option<RemotePrimaryTarget>>,
     active_connections: AtomicU32,
     total_connections: AtomicU64,
     wake_count: AtomicU64,
@@ -95,6 +259,8 @@ pub struct BranchRouteTable {
     keys: DashMap<String, String>,
     /// Optional default branch ID when client connects without a routing token
     default_branch_id: parking_lot_or_std::DefaultSlot,
+    /// Optional dynamic resolver for HA primary forwarding (overrides slot `remote_primary`).
+    primary_resolver: std::sync::RwLock<Option<Arc<dyn PrimaryResolver>>>,
 }
 
 mod parking_lot_or_std {
@@ -145,6 +311,7 @@ impl BranchRouteTable {
             Entry::Vacant(free) => {
                 free.insert(Arc::new(BranchRuntimeSlot {
                     route: std::sync::RwLock::new(route),
+                    remote_primary: std::sync::RwLock::new(None),
                     active_connections: AtomicU32::new(0),
                     total_connections: AtomicU64::new(0),
                     wake_count: AtomicU64::new(0),
@@ -242,6 +409,60 @@ impl BranchRouteTable {
 
     pub fn get_by_id(&self, branch_id: &str) -> Option<BranchRoute> {
         self.slots.get(branch_id).map(|s| s.route_snapshot())
+    }
+
+    /// Point `branch_id` at a remote primary endpoint for HA failover forwarding, or pass `None`
+    /// to clear forwarding and route back to the local in-process backend.
+    ///
+    /// Returns `true` if `branch_id` exists in the route table.
+    pub fn set_remote_primary(&self, branch_id: &str, target: Option<RemotePrimaryTarget>) -> bool {
+        let Some(slot) = self.slots.get(branch_id) else {
+            return false;
+        };
+        let mut guard = slot
+            .remote_primary
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = target;
+        true
+    }
+
+    /// Return the static/dynamic remote primary explicitly stored on `branch_id`, if any.
+    pub fn remote_primary(&self, branch_id: &str) -> Option<RemotePrimaryTarget> {
+        self.slots.get(branch_id).and_then(|slot| {
+            slot.remote_primary
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })
+    }
+
+    /// Install or clear a pluggable [`PrimaryResolver`] queried dynamically on incoming
+    /// connections (for example, backed by `HaCoordinator` or `ConfigStore`).
+    pub fn set_primary_resolver(&self, resolver: Option<Arc<dyn PrimaryResolver>>) {
+        let mut guard = self
+            .primary_resolver
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = resolver;
+    }
+
+    /// Resolve whether `branch_id` should be served locally or forwarded to a remote primary.
+    pub fn resolve_target(&self, branch_id: &str) -> RouteTarget {
+        let resolver = self
+            .primary_resolver
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(resolver) = resolver
+            && let Some(target) = resolver.resolve_target(branch_id)
+        {
+            return target;
+        }
+        match self.remote_primary(branch_id) {
+            Some(target) => RouteTarget::RemotePrimary(target),
+            None => RouteTarget::Local,
+        }
     }
 
     pub fn active_connections(&self, branch_id: &str) -> u32 {

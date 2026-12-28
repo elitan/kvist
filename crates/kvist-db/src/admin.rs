@@ -31,6 +31,8 @@ use tokio::net::UnixListener;
 use crate::history::{BranchHistory, CommitKind, HistoryCommit, HistoryRange};
 use crate::tiering::hmac_sha256;
 
+pub use crate::ha_http::HaHttpServer;
+
 const SOCKET_FILE: &str = "kvistdb.sock";
 const LOCK_FILE: &str = "kvistdb.lock";
 const SECRET_FILE: &str = "kvistdb.secret";
@@ -191,10 +193,10 @@ pub struct BranchPasswords {
 }
 
 impl BranchPasswords {
-    /// Load the secret from `data_dir`, creating it (readable by the owner only) on first start.
-    /// Uses a unique `O_EXCL` temporary file and non-overwriting `hard_link` publication so
-    /// concurrent processes can never truncate or clobber an existing secret.
-    pub fn load_or_create(data_dir: &Path, store: KvistStore) -> std::io::Result<Self> {
+    /// Load or create the raw 32-byte per-branch password derivation secret in `data_dir`
+    /// without pinning a [`KvistStore`] handle (useful in HA mode where `HaCoordinator` owns
+    /// store lifecycle across standby/primary transitions).
+    pub fn load_or_create_secret(data_dir: &Path) -> std::io::Result<Arc<[u8]>> {
         let path = data_dir.join(SECRET_FILE);
         let secret = match std::fs::read(&path) {
             Ok(s) if s.len() == 32 => {
@@ -254,10 +256,24 @@ impl BranchPasswords {
             }
             Err(e) => return Err(e),
         };
-        Ok(Self {
-            secret: secret.into(),
-            store,
-        })
+        Ok(secret.into())
+    }
+
+    /// Derive the password for `branch` on `store` using a secret loaded via
+    /// [`Self::load_or_create_secret`].
+    pub fn derive_for_store(secret: &[u8], store: &KvistStore, branch: &str) -> Option<String> {
+        let id = store.branch_id(branch)?;
+        let input = format!("{id}:{branch}");
+        let mac = hmac_sha256(secret, input.as_bytes());
+        Some(URL_SAFE_NO_PAD.encode(&mac[..24]))
+    }
+
+    /// Load the secret from `data_dir`, creating it (readable by the owner only) on first start.
+    /// Uses a unique `O_EXCL` temporary file and non-overwriting `hard_link` publication so
+    /// concurrent processes can never truncate or clobber an existing secret.
+    pub fn load_or_create(data_dir: &Path, store: KvistStore) -> std::io::Result<Self> {
+        let secret = Self::load_or_create_secret(data_dir)?;
+        Ok(Self { secret, store })
     }
 
     /// Password for `branch`, or `None` if it does not exist.

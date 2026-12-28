@@ -86,6 +86,16 @@ The full server has no such option. It uses the point-in-time window of each pro
 
 To cap how many Copy-on-Write delta bytes any single branch can grow before writes fail with PostgreSQL SQLSTATE `53100` (`disk_full`), pass `--max-branch-bytes <BYTES>` to `kvistdb` or set `KVIST_MAX_BRANCH_BYTES` on either server (`0` or unset leaves branches unlimited).
 
+### High availability (PacificA failover)
+
+Run two `kvistdb` nodes backed by a shared S3-compatible bucket (or `file://` directory for local testing) for automatic zero-RPO failover with no external consensus service:
+
+```sh
+kvistdb --data-dir /var/lib/kvist-a --listen 0.0.0.0:5432 --http-listen 127.0.0.1:8080 --ha-node-id node-a --ha-cluster-id prod --ha-config-store s3://my-bucket/prod --ha-role auto --ha-repl-listen 127.0.0.1:5433 --ha-advertise-pg 10.0.0.1:5432 --ha-advertise-repl 10.0.0.1:5433 --ha-sync-mode s3-wal-fallback --ha-sync-standbys node-b
+```
+
+With `--http-listen`, `kvistdb` serves `/healthz` (liveness), `/readyz` (`200` on primary, `503` on standby or fenced; add `?role=standby` or `?role=any` for read probes), and `GET /ha/status`. Set `KVIST_ADMIN_TOKEN` to enable authenticated `POST /ha/step-down` and `POST /ha/promote` switchover endpoints (`Authorization: Bearer <token>`; disabled when unset). Set `KVIST_HA_REPL_SECRET` on both nodes to authenticate replication traffic.
+
 ### Memory
 
 Kvist keeps data pages in memory, so that it does not have to read them again:
@@ -323,7 +333,16 @@ All environment variables are optional (see [`.env.example`](../.env.example)):
 | `KVIST_ALLOW_SIGNUP` | `false` | Let anyone who can open the dashboard create an account |
 | `KVIST_ADMIN_ALLOW_LOCALHOST` | `false` | Open `/_admin` without a login from the same machine (dev only) |
 | `KVIST_ALLOW_OPEN_API` | `false` | Open `/api/v1` to everyone while there are no API keys (dev only) |
-| `KVIST_S3_ACCESS_KEY_ID` / `KVIST_S3_SECRET_ACCESS_KEY` | unset | Credentials for [copies of backups](#backups-and-restore). `S3_*` and `AWS_*` names work too |
+| `KVIST_S3_ACCESS_KEY_ID` / `KVIST_S3_SECRET_ACCESS_KEY` | unset | Credentials for [copies of backups](#backups-and-restore) and HA S3 config stores. `S3_*` and `AWS_*` names work too |
+| `KVIST_S3_ENDPOINT` / `KVIST_S3_REGION` | AWS S3 / `us-east-1` | Optional S3 endpoint and region for `kvistdb` HA `s3://` config stores (`S3_*` and `AWS_*` fallbacks work too) |
+| `KVIST_HTTP_LISTEN` | unset | Optional HTTP health and HA admin address for `kvistdb` (`--http-listen`) |
+| `KVIST_ADMIN_TOKEN` | unset | Bearer token for `kvistdb` `POST /ha/step-down` and `POST /ha/promote` (endpoints stay disabled when unset) |
+| `KVIST_HA_NODE_ID` / `KVIST_HA_CLUSTER_ID` | unset | Node and cluster IDs that opt `kvistdb` into [high availability](#high-availability-pacifica-failover) (`--ha-node-id`, `--ha-cluster-id`) |
+| `KVIST_HA_CONFIG_STORE` | unset | HA `ConfigStore` and WAL fallback URI (`file://`, `s3://`, `http://`, or `https://`; `--ha-config-store`) |
+| `KVIST_HA_ROLE` / `KVIST_HA_REPL_LISTEN` | `auto` / `127.0.0.1:5433` | Initial HA role (`auto`, `primary`, `standby`) and replication bind address (`--ha-role`, `--ha-repl-listen`) |
+| `KVIST_HA_ADVERTISE_PG` / `KVIST_HA_ADVERTISE_REPL` | listen addresses | Postgres and replication addresses published in `ConfigStore` (`--ha-advertise-pg`, `--ha-advertise-repl`) |
+| `KVIST_HA_SYNC_MODE` / `KVIST_HA_SYNC_STANDBYS` | `s3-wal-fallback` / empty | Commit durability mode (`s3-wal-fallback`, `strict`, `async`) and comma-separated sync standby IDs (`--ha-sync-mode`, `--ha-sync-standbys`) |
+| `KVIST_HA_REPL_SECRET` | unset | Shared HMAC secret authenticating `kvistdb` HA replication peers (required on non-loopback addresses) |
 | `KVIST_ALERT_WEBHOOK_URL` / `KVIST_ALERT_WEBHOOK_SECRET` | unset | Where to send alerts, and the secret to sign them |
 | `METRICS_TOKEN` / `KVIST_PUBLIC_METRICS` | unset / `false` | Bearer token for `/metrics`, or open it to everyone |
 | `KVIST_SLOW_QUERY_MS` | `250` | Log queries that take at least this long (`0` logs all, `-1` logs only failed ones) |

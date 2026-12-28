@@ -23,7 +23,10 @@ use serde::Serialize;
 use serde_json::json;
 
 pub use args::{
-    Action, Command, DEFAULT_DRAIN_TIMEOUT, DRAIN_TIMEOUT_VAR, MAX_BRANCH_BYTES_VAR, ServeOptions,
+    ADMIN_TOKEN_VAR, Action, Command, DEFAULT_DRAIN_TIMEOUT, DRAIN_TIMEOUT_VAR,
+    HA_ADVERTISE_PG_VAR, HA_ADVERTISE_REPL_VAR, HA_CLUSTER_ID_VAR, HA_CONFIG_STORE_VAR,
+    HA_NODE_ID_VAR, HA_REPL_LISTEN_VAR, HA_REPL_SECRET_VAR, HA_ROLE_VAR, HA_SYNC_MODE_VAR,
+    HA_SYNC_STANDBYS_VAR, HTTP_LISTEN_VAR, HaServeOptions, MAX_BRANCH_BYTES_VAR, ServeOptions,
     USAGE, parse_args, parse_drain_timeout, parse_max_branch_bytes, parse_ttl,
 };
 pub use exec::{ChildCommand, ExecOptions};
