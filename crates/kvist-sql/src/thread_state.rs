@@ -40,7 +40,6 @@ mod tests {
         "BETWEEN_WINDOW_READS",
         "BUDGET",
         "CACHE",
-        "CATALOG_DEFAULT_ON_ADD",
         "COPIED_VALUES",
         "DECODED_TABLES",
         "DECODED_VIEWS",

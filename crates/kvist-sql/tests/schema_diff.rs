@@ -255,6 +255,7 @@ fn a_changed_definition_is_no_change_of_the_rows() {
         "ALTER TABLE t ADD COLUMN c INT DEFAULT 1",
         "ALTER TABLE t ADD COLUMN c TEXT NOT NULL DEFAULT 'x' || 'y'",
         "ALTER TABLE t ADD COLUMN c NUMERIC(10, 2) DEFAULT 1",
+        "ALTER TABLE t ADD COLUMN c TIMESTAMPTZ DEFAULT now()",
         "ALTER TABLE t ADD COLUMN c INT GENERATED ALWAYS AS (a * 2) STORED",
         "ALTER TABLE t DROP COLUMN b",
         "ALTER TABLE t RENAME COLUMN b TO c",
@@ -315,9 +316,15 @@ fn a_changed_definition_is_no_change_of_the_rows() {
              UPDATE t SET c = NULL WHERE id <= 5",
             "postgres.t +0 -0 ~5",
         ),
-        // Nobody knows what these were at first.
+        // Stable defaults keep their initial value in the catalog, so updates to them diff cleanly.
         (
-            "ALTER TABLE t ADD COLUMN c TIMESTAMPTZ DEFAULT now()",
+            "ALTER TABLE t ADD COLUMN c TIMESTAMPTZ DEFAULT now();
+             UPDATE t SET c = c + interval '1 hour' WHERE id <= 2",
+            "postgres.t +0 -0 ~2",
+        ),
+        // Nobody knows what volatile defaults were at first.
+        (
+            "ALTER TABLE t ADD COLUMN c TIMESTAMPTZ DEFAULT clock_timestamp()",
             "postgres.t +0 -0 ~0 without c",
         ),
         (

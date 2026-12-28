@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use kvist_store::{KvistStore, SimIo, StorageIo, StoreConfig, SystemClock};
 
-use super::ddl::{CATALOG_DEFAULT_ON_ADD, REWRITE_ON_ADD, SCAN_ALL_ON_DDL};
+use super::ddl::{REWRITE_ON_ADD, SCAN_ALL_ON_DDL};
 use super::savepoint_tests::{Rng, run, store};
 use super::*;
 use crate::diff::{DiffOptions, branch_diff};
@@ -24,21 +24,6 @@ impl ForceRewriteGuard {
 impl Drop for ForceRewriteGuard {
     fn drop(&mut self) {
         REWRITE_ON_ADD.set(self.0);
-    }
-}
-
-struct CatalogDefaultGuard(bool);
-
-impl CatalogDefaultGuard {
-    fn set(enabled: bool) -> Self {
-        let prev = CATALOG_DEFAULT_ON_ADD.replace(enabled);
-        Self(prev)
-    }
-}
-
-impl Drop for CatalogDefaultGuard {
-    fn drop(&mut self) {
-        CATALOG_DEFAULT_ON_ADD.set(self.0);
     }
 }
 
@@ -1032,9 +1017,9 @@ fn concurrent_transactions_with_add_column() {
     );
 }
 
-/// Compare catalog-default `ADD COLUMN` (`CATALOG_DEFAULT_ON_ADD = true`) against forced rewrite
-/// under random DDL (constant/STABLE defaults, SET/DROP DEFAULT, ALTER TYPE on both the missing
-/// column and another column, DROP COLUMN, TRUNCATE), DML, savepoints, queries, and branch diffs.
+/// Compare catalog-default `ADD COLUMN` against forced rewrite under random DDL (constant/STABLE
+/// defaults, SET/DROP DEFAULT, ALTER TYPE on both the missing column and another column, DROP
+/// COLUMN, TRUNCATE), DML, savepoints, queries, and branch diffs.
 #[test]
 fn catalog_default_matches_rewrite_under_random_workload() {
     let mut fast_total_keys = 0usize;
@@ -1048,9 +1033,8 @@ fn catalog_default_matches_rewrite_under_random_workload() {
             CREATE TABLE t (id INT PRIMARY KEY, a INT, note VARCHAR(40));
             INSERT INTO t SELECT g, g * 10, 'n' || g FROM generate_series(1, 20) g;";
 
-        let make_side = |catalog_def: bool, rewrite: bool| {
-            let _g1 = CatalogDefaultGuard::set(catalog_def);
-            let _g2 = ForceRewriteGuard::set(rewrite);
+        let make_side = |rewrite: bool| {
+            let _g = ForceRewriteGuard::set(rewrite);
             let st = store();
             let written = Arc::new(AtomicUsize::new(0));
             let sum = Arc::clone(&written);
@@ -1064,8 +1048,8 @@ fn catalog_default_matches_rewrite_under_random_workload() {
             (st, s, written)
         };
 
-        let (fast_st, mut fast_s, fast_w) = make_side(true, false);
-        let (rew_st, mut rew_s, rew_w) = make_side(false, true);
+        let (fast_st, mut fast_s, fast_w) = make_side(false);
+        let (rew_st, mut rew_s, rew_w) = make_side(true);
 
         let mut next_col = 0usize;
         let mut next_con = 0usize;
@@ -1087,13 +1071,11 @@ fn catalog_default_matches_rewrite_under_random_workload() {
 
         let mut exec_both = |sql: &str| -> Result<String, String> {
             let r_fast = {
-                let _g1 = CatalogDefaultGuard::set(true);
-                let _g2 = ForceRewriteGuard::set(false);
+                let _g = ForceRewriteGuard::set(false);
                 format_results(fast_s.execute_sql(sql))
             };
             let r_rew = {
-                let _g1 = CatalogDefaultGuard::set(false);
-                let _g2 = ForceRewriteGuard::set(true);
+                let _g = ForceRewriteGuard::set(true);
                 format_results(rew_s.execute_sql(sql))
             };
             assert_eq!(r_fast, r_rew, "seed={seed} sql={sql}");
@@ -1375,7 +1357,6 @@ fn catalog_default_matches_rewrite_under_random_workload() {
 
 #[test]
 fn catalog_default_lifecycle_and_edge_cases() {
-    let _g = CatalogDefaultGuard::set(true);
     let st = store();
     let mut s = Session::new(st.clone(), "main");
 
@@ -1645,8 +1626,6 @@ fn catalog_default_lifecycle_and_edge_cases() {
 
 #[test]
 fn catalog_default_branch_merge_and_truncate_rollback() {
-    let _g = CatalogDefaultGuard::set(true);
-
     // (a1) Branch `feat` does ADD COLUMN ... DEFAULT while `main` gets new rows; merge `feat` -> `main`.
     let st = store();
     let mut main_s = Session::new(st.clone(), "main");
@@ -1716,8 +1695,6 @@ fn catalog_default_branch_merge_and_truncate_rollback() {
 
 #[test]
 fn catalog_default_with_streamed_ddl_and_parallel_pk() {
-    let _g = CatalogDefaultGuard::set(true);
-
     let raw_catalog = |st: &KvistStore, name: &str| -> String {
         let key = table_catalog_key_in_schema("public", name);
         let raw = st
@@ -1994,4 +1971,705 @@ fn catalog_default_with_streamed_ddl_and_parallel_pk() {
         );
         assert!(raw_catalog(&st, "p_pk").contains("\"stored_columns\""));
     }
+}
+
+/// Production behavior for PR B: `ADD COLUMN IF NOT EXISTS`, multiple `ADD COLUMN`s in one
+/// `ALTER TABLE` inside a transaction with writes before and after, `now()` evaluated once per
+/// statement, fallback types (volatile, generated, identity, serial, enum[]/composite[]),
+/// FK cascades, expression/partial/GIN indexes, `reset_branch`/`AS OF`, live query invalidation,
+/// and `COPY` round-trip.
+#[test]
+fn catalog_default_production_scenarios() {
+    use kvist_store::SimClock;
+
+    let clock = Arc::new(SimClock::new(1_700_000_000_000));
+    let st = KvistStore::open_with_io(
+        Arc::new(SimIo::new()),
+        Arc::new(SimIo::new()),
+        clock.clone(),
+        StoreConfig::default(),
+    )
+    .unwrap();
+    let mut s = Session::new(st.clone(), "main");
+
+    let raw_catalog = |st: &KvistStore, branch: &str, name: &str| -> String {
+        let key = table_catalog_key_in_schema("public", name);
+        let raw = st
+            .read_branch(branch)
+            .unwrap()
+            .kv_get(&key)
+            .unwrap()
+            .unwrap();
+        String::from_utf8(raw).unwrap()
+    };
+
+    // 1. `ADD COLUMN IF NOT EXISTS`: adds with catalog default, no-op on duplicate keeps `missing`.
+    run(
+        &mut s,
+        "CREATE TABLE ine (id INT PRIMARY KEY, v INT);
+         INSERT INTO ine VALUES (1, 10), (2, 20);
+         ALTER TABLE ine ADD COLUMN IF NOT EXISTS v INT NOT NULL DEFAULT 99;
+         ALTER TABLE ine ADD COLUMN IF NOT EXISTS tag INT NOT NULL DEFAULT 42;
+         ALTER TABLE ine ADD COLUMN IF NOT EXISTS tag INT NOT NULL DEFAULT 999;",
+    );
+    assert!(raw_catalog(&st, "main", "ine").contains("\"stored_columns\""));
+    assert_eq!(
+        rows_text(&mut s, "SELECT id, v, tag FROM ine ORDER BY id"),
+        "1|10|42\n2|20|42"
+    );
+
+    // 2. `now()` / `statement_timestamp()` / `current_date` evaluated once per statement;
+    //    later INSERT after clock advance gets the new timestamp while pre-ALTER rows keep T1.
+    run(
+        &mut s,
+        "CREATE TABLE ts_t (id INT PRIMARY KEY);
+         INSERT INTO ts_t SELECT g FROM generate_series(1, 5) g;",
+    );
+    let c_before_ts = st.branch_head("main").unwrap();
+    let written = Arc::new(AtomicUsize::new(0));
+    let w_ref = Arc::clone(&written);
+    st.on_commit_event(move |ev| {
+        w_ref.fetch_add(ev.written_keys.len(), Ordering::Relaxed);
+    });
+    written.store(0, Ordering::Relaxed);
+    run(
+        &mut s,
+        "ALTER TABLE ts_t
+             ADD COLUMN created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+             ADD COLUMN stmt_at TIMESTAMPTZ NOT NULL DEFAULT statement_timestamp(),
+             ADD COLUMN day DATE NOT NULL DEFAULT current_date;",
+    );
+    // 3 actions stage into one atomic commit updating the single table catalog key, zero row rewrites.
+    assert_eq!(written.load(Ordering::Relaxed), 1);
+    assert!(raw_catalog(&st, "main", "ts_t").contains("\"stored_columns\""));
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT count(DISTINCT created_at), count(*) FILTER (WHERE created_at = stmt_at) FROM ts_t"
+        ),
+        "1|5"
+    );
+    clock.advance(86_400_000 * 2);
+    run(&mut s, "INSERT INTO ts_t (id) VALUES (6);");
+    assert_eq!(
+        rows_text(&mut s, "SELECT count(DISTINCT created_at) FROM ts_t"),
+        "2"
+    );
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT (SELECT created_at FROM ts_t WHERE id = 6) > (SELECT created_at FROM ts_t WHERE id = 1)"
+        ),
+        "t"
+    );
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT (SELECT day FROM ts_t WHERE id = 1) IS NOT NULL AND (SELECT day FROM ts_t WHERE id = 6) >= (SELECT day FROM ts_t WHERE id = 1)"
+        ),
+        "t"
+    );
+
+    // 3. `AS OF` before and after ALTER, plus `reset_branch` before ALTER restores old catalog.
+    let c_after_ts = st.branch_head("main").unwrap();
+    st.create_branch("reset_me", "main").unwrap();
+    let mut s_asof = Session::new(st.clone(), "main");
+    run(
+        &mut s_asof,
+        &format!("SET kvist.as_of_commit = {}", c_before_ts.0),
+    );
+    assert_eq!(
+        rows_text(&mut s_asof, "SELECT * FROM ts_t ORDER BY id"),
+        "1\n2\n3\n4\n5"
+    );
+    run(
+        &mut s_asof,
+        &format!("SET kvist.as_of_commit = {}", c_after_ts.0),
+    );
+    assert_eq!(
+        rows_text(
+            &mut s_asof,
+            "SELECT count(*), count(DISTINCT created_at) FROM ts_t"
+        ),
+        "6|2"
+    );
+    st.reset_branch("reset_me", c_before_ts).unwrap();
+    assert!(!raw_catalog(&st, "reset_me", "ts_t").contains("\"stored_columns\""));
+    let mut s_reset = Session::new(st.clone(), "reset_me");
+    assert_eq!(
+        rows_text(&mut s_reset, "SELECT * FROM ts_t ORDER BY id"),
+        "1\n2\n3\n4\n5"
+    );
+
+    // 4. Multi-action ALTER inside a transaction with writes BEFORE and AFTER (commit & rollback).
+    run(
+        &mut s,
+        "CREATE TABLE tx_t (id INT PRIMARY KEY, v INT);
+         INSERT INTO tx_t VALUES (1, 10), (2, 20);
+         BEGIN;
+         INSERT INTO tx_t VALUES (3, 30);
+         UPDATE tx_t SET v = 25 WHERE id = 2;
+         DELETE FROM tx_t WHERE id = 1;
+         ALTER TABLE tx_t
+             ADD COLUMN active BOOL NOT NULL DEFAULT true,
+             ADD COLUMN note TEXT NOT NULL DEFAULT 'init',
+             ADD COLUMN opt INT;
+         INSERT INTO tx_t (id, v) VALUES (4, 40);
+         INSERT INTO tx_t VALUES (5, 50, false, 'custom', 9);
+         UPDATE tx_t SET note = 'edited' WHERE id = 3;
+         COMMIT;",
+    );
+    assert!(raw_catalog(&st, "main", "tx_t").contains("\"stored_columns\""));
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT id, v, active, note, opt FROM tx_t ORDER BY id"
+        ),
+        "2|25|t|init|~\n3|30|t|edited|~\n4|40|t|init|~\n5|50|f|custom|9"
+    );
+    run(
+        &mut s,
+        "CREATE TABLE tx_rb (id INT PRIMARY KEY);
+         INSERT INTO tx_rb VALUES (1);
+         BEGIN;
+         INSERT INTO tx_rb VALUES (2);
+         ALTER TABLE tx_rb ADD COLUMN a INT NOT NULL DEFAULT 7, ADD COLUMN b TEXT DEFAULT 'x';
+         INSERT INTO tx_rb (id) VALUES (3);
+         ROLLBACK;",
+    );
+    assert!(!raw_catalog(&st, "main", "tx_rb").contains("\"stored_columns\""));
+    assert_eq!(rows_text(&mut s, "SELECT * FROM tx_rb"), "1");
+
+    // 5. All non-eligible defaults fall back to rewrite without `"stored_columns"`:
+    //    clock_timestamp(), gen_random_uuid(), generated, identity, serial, enum[], composite[].
+    run(
+        &mut s,
+        "CREATE TYPE color AS ENUM ('red', 'blue');
+         CREATE TYPE pt AS (x INT, y INT);
+         CREATE TABLE fallbacks (id INT PRIMARY KEY, a INT);
+         INSERT INTO fallbacks VALUES (1, 10), (2, 20);
+         ALTER TABLE fallbacks ADD COLUMN ct TIMESTAMPTZ DEFAULT clock_timestamp();
+         ALTER TABLE fallbacks ADD COLUMN u UUID DEFAULT gen_random_uuid();
+         ALTER TABLE fallbacks ADD COLUMN g INT GENERATED ALWAYS AS (a * 2) STORED;
+         ALTER TABLE fallbacks ADD COLUMN ident INT GENERATED ALWAYS AS IDENTITY;
+         ALTER TABLE fallbacks ADD COLUMN ser SERIAL;
+         ALTER TABLE fallbacks ADD COLUMN cs color[] DEFAULT ARRAY['red'::color];
+         ALTER TABLE fallbacks ADD COLUMN pts pt[] DEFAULT ARRAY[ROW(1, 2)::pt];",
+    );
+    assert!(!raw_catalog(&st, "main", "fallbacks").contains("\"stored_columns\""));
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT id, g, ident, ser, ct IS NOT NULL, u IS NOT NULL FROM fallbacks ORDER BY id"
+        ),
+        "1|20|1|1|t|t\n2|40|2|2|t|t"
+    );
+
+    // 6. Indexes built afterwards (B-tree, expression, partial, GIN) + COPY TO/FROM round-trip.
+    run(
+        &mut s,
+        "CREATE TABLE idx_t (id INT PRIMARY KEY);
+         INSERT INTO idx_t SELECT g FROM generate_series(1, 50) g;
+         ALTER TABLE idx_t
+             ADD COLUMN active BOOL NOT NULL DEFAULT true,
+             ADD COLUMN label TEXT NOT NULL DEFAULT 'Alpha',
+             ADD COLUMN meta JSONB NOT NULL DEFAULT '{\"role\":\"member\"}'::jsonb;
+         CREATE INDEX idx_t_label_lower ON idx_t (lower(label));
+         CREATE INDEX idx_t_active_partial ON idx_t (id) WHERE active;
+         CREATE INDEX idx_t_meta_gin ON idx_t USING gin (meta);
+         UPDATE idx_t SET active = false, label = 'Beta', meta = '{\"role\":\"admin\"}'::jsonb WHERE id = 1;",
+    );
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT count(*) FROM idx_t WHERE lower(label) = 'alpha'"
+        ),
+        "49"
+    );
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT count(*) FROM idx_t WHERE active AND id <= 10"
+        ),
+        "9"
+    );
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT count(*) FROM idx_t WHERE meta @> '{\"role\":\"member\"}'"
+        ),
+        "49"
+    );
+    let mut copy_out = s
+        .begin_copy_out(&crate::parse_one("COPY idx_t TO STDOUT").unwrap())
+        .unwrap();
+    let mut dumped = String::new();
+    while let Some(batch) = s.copy_out_rows(&mut copy_out).unwrap() {
+        for row in batch {
+            let line: Vec<String> = row
+                .iter()
+                .map(|v| match v.is_null() {
+                    true => "\\N".to_string(),
+                    false => v.to_pg_text(),
+                })
+                .collect();
+            dumped.push_str(&line.join("\t"));
+            dumped.push('\n');
+        }
+    }
+    run(
+        &mut s,
+        "CREATE TABLE idx_restored (id INT PRIMARY KEY, active BOOL NOT NULL, label TEXT NOT NULL, meta JSONB NOT NULL);",
+    );
+    s.exec_copy_from_text("idx_restored", None, '\t', &dumped)
+        .unwrap();
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT id, active, label, meta FROM idx_t ORDER BY id"
+        ),
+        rows_text(
+            &mut s,
+            "SELECT id, active, label, meta FROM idx_restored ORDER BY id"
+        )
+    );
+
+    // 7. FK cascades (ON DELETE CASCADE, ON DELETE SET NULL, ON UPDATE CASCADE) on short rows.
+    run(
+        &mut s,
+        "CREATE TABLE fk_p (id INT PRIMARY KEY);
+         INSERT INTO fk_p VALUES (1), (2), (3);
+         CREATE TABLE fk_c1 (id INT PRIMARY KEY);
+         INSERT INTO fk_c1 VALUES (10), (20);
+         ALTER TABLE fk_c1 ADD COLUMN pid INT NOT NULL DEFAULT 1 REFERENCES fk_p(id) ON DELETE CASCADE ON UPDATE CASCADE;
+         CREATE TABLE fk_c2 (id INT PRIMARY KEY);
+         INSERT INTO fk_c2 VALUES (10), (20);
+         ALTER TABLE fk_c2 ADD COLUMN pid INT DEFAULT 2 REFERENCES fk_p(id) ON DELETE SET NULL;
+         UPDATE fk_p SET id = 100 WHERE id = 1;
+         DELETE FROM fk_p WHERE id = 2;",
+    );
+    assert_eq!(
+        rows_text(&mut s, "SELECT id, pid FROM fk_c1 ORDER BY id"),
+        "10|100\n20|100"
+    );
+    assert_eq!(
+        rows_text(&mut s, "SELECT id, pid FROM fk_c2 ORDER BY id"),
+        "10|~\n20|~"
+    );
+    run(&mut s, "DELETE FROM fk_p WHERE id = 100;");
+    assert_eq!(rows_text(&mut s, "SELECT count(*) FROM fk_c1"), "0");
+
+    // 8. Live query invalidation: registering a read set on a table is invalidated by
+    //    catalog-only `ADD COLUMN ... DEFAULT ...` even though no rows are rewritten.
+    let commit_evs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ev_sink = Arc::clone(&commit_evs);
+    st.on_commit_event(move |ev| ev_sink.lock().unwrap().push(ev.clone()));
+    run(
+        &mut s,
+        "CREATE TABLE live_t (id INT PRIMARY KEY, v INT);
+         INSERT INTO live_t VALUES (1, 10), (2, 20);
+         BEGIN READ ONLY;
+         SET LOCAL kvist.track_reads = on;
+         SELECT id, v FROM live_t ORDER BY id;
+         SELECT kvist_register_read_set('sub_live_t');
+         COMMIT;",
+    );
+    commit_evs.lock().unwrap().clear();
+    run(
+        &mut s,
+        "ALTER TABLE live_t ADD COLUMN active BOOL NOT NULL DEFAULT true;",
+    );
+    let fired = commit_evs.lock().unwrap().iter().any(|ev| {
+        st.reactive()
+            .match_commit(ev)
+            .iter()
+            .any(|id| id == "sub_live_t")
+    });
+    assert!(
+        fired,
+        "live query on live_t was not invalidated by catalog-default ADD COLUMN"
+    );
+}
+
+#[test]
+fn catalog_default_row_level_security_policies_on_short_rows() {
+    let st = store();
+    let mut s = Session::new(st.clone(), "main");
+    run(
+        &mut s,
+        "CREATE TABLE docs (id INT PRIMARY KEY, body TEXT NOT NULL);
+         INSERT INTO docs VALUES (1, 'a'), (2, 'b');
+         ALTER TABLE docs
+             ADD COLUMN tenant TEXT NOT NULL DEFAULT 'acme',
+             ADD COLUMN visible BOOL NOT NULL DEFAULT true;
+         INSERT INTO docs VALUES
+             (3, 'c', 'other', true),
+             (4, 'd', 'acme', false);
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY docs_pol ON docs FOR ALL TO app_user
+             USING (tenant = current_setting('app.tenant') AND visible)
+             WITH CHECK (tenant = current_setting('app.tenant') AND visible);",
+    );
+
+    // Enabling RLS and creating a policy do not rewrite rows or clear catalog defaults.
+    let raw_cat = st
+        .read_branch("main")
+        .unwrap()
+        .kv_get(&table_catalog_key_in_schema("public", "docs"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8(raw_cat)
+            .unwrap()
+            .contains("\"stored_columns\"")
+    );
+    let tbl = s.load_table_cached("docs").unwrap().unwrap();
+    let snap = st.read_branch("main").unwrap();
+    let raw_rows = snap.scan_prefix(&row_prefix(tbl.id)).unwrap();
+    let widths: Vec<u16> = raw_rows
+        .iter()
+        .map(|(_, raw)| u16::from_le_bytes([raw[0], raw[1]]))
+        .collect();
+    assert_eq!(widths, vec![2, 2, 4, 4]);
+
+    // RowDecoder::decode pre-allocates the exact full table width for both short and full rows.
+    let dec = RowDecoder::new(&tbl);
+    for (_, raw) in &raw_rows {
+        let row = dec.decode(raw).unwrap();
+        assert_eq!(row.len(), tbl.columns.len());
+        assert_eq!(row.capacity(), tbl.columns.len());
+    }
+
+    // Columns::shorten on a short row leaves unwanted missing trailing columns as `NotLoaded`
+    // (avoiding cloning unused defaults like JSONB) while filling wanted missing columns.
+    let wanted_tenant_only = crate::types::Columns::new(tbl.id, vec![false, false, true, false]);
+    let short_rows = snap
+        .kv_range_columns(
+            Some(&row_prefix(tbl.id)),
+            next_prefix(&row_prefix(tbl.id)).as_deref(),
+            None,
+            &wanted_tenant_only,
+        )
+        .unwrap();
+    for (_, short) in &short_rows {
+        let decoded = dec.decode(short).unwrap();
+        assert!(matches!(decoded[0], Value::NotLoaded { .. }));
+        assert!(matches!(decoded[1], Value::NotLoaded { .. }));
+        assert!(matches!(decoded[2], Value::Text(_)));
+        assert!(matches!(decoded[3], Value::NotLoaded { .. }));
+        assert!(!dec.is_null(short, 2).unwrap());
+        assert!(matches!(
+            dec.is_null(short, 3),
+            Err(SqlError::ColumnNotRead { column: 3, .. })
+        ));
+        // `RowDecoder::decode_single` also handles shortened short rows: wanted `MISSING_COL`
+        // resolves to its catalog default, while unwanted columns return `Value::NotLoaded`.
+        assert!(matches!(
+            dec.decode_single(short, 0).unwrap(),
+            Value::NotLoaded { column: 0, .. }
+        ));
+        assert!(matches!(
+            dec.decode_single(short, 2).unwrap(),
+            Value::Text(_)
+        ));
+        assert!(matches!(
+            dec.decode_single(short, 3).unwrap(),
+            Value::NotLoaded { column: 3, .. }
+        ));
+    }
+    // Also verify `decode_single` on a shortened short row selecting both a present column and
+    // a wanted missing column, plus verifying the exact default value on short row id=1.
+    let wanted_id_and_tenant = crate::types::Columns::new(tbl.id, vec![true, false, true, false]);
+    let short_r1 = snap
+        .kv_get_columns(
+            &crate::catalog::encode_row_key(tbl.id, &[Value::Int64(1)]),
+            &wanted_id_and_tenant,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(dec.decode_single(&short_r1, 0).unwrap(), Value::Int64(1));
+    assert!(matches!(
+        dec.decode_single(&short_r1, 1).unwrap(),
+        Value::NotLoaded { column: 1, .. }
+    ));
+    assert_eq!(
+        dec.decode_single(&short_r1, 2).unwrap(),
+        Value::Text("acme".into())
+    );
+    assert!(matches!(
+        dec.decode_single(&short_r1, 3).unwrap(),
+        Value::NotLoaded { column: 3, .. }
+    ));
+
+    // As a non-superuser role under the policy with app.tenant = 'acme':
+    // short rows 1 and 2 are visible via their catalog defaults ('acme', true);
+    // row 3 ('other') and row 4 (visible = false) are hidden.
+    run(
+        &mut s,
+        "BEGIN;
+         SET LOCAL ROLE app_user;
+         SET LOCAL app.tenant = 'acme';",
+    );
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT id, body, tenant, visible FROM docs ORDER BY id"
+        ),
+        "1|a|acme|t\n2|b|acme|t"
+    );
+    assert_eq!(
+        rows_text(&mut s, "SELECT count(*), min(id), max(id) FROM docs"),
+        "2|1|2"
+    );
+    assert_eq!(
+        rows_text(&mut s, "SELECT id, body, tenant FROM docs WHERE id = 1"),
+        "1|a|acme"
+    );
+    assert_eq!(rows_text(&mut s, "SELECT id FROM docs WHERE id = 3"), "");
+
+    // UPDATE on a short row passes USING and WITH CHECK when defaults satisfy the policy.
+    run(&mut s, "UPDATE docs SET body = 'a2' WHERE id = 1;");
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT id, body, tenant, visible FROM docs WHERE id = 1"
+        ),
+        "1|a2|acme|t"
+    );
+
+    // UPDATE on a short row that violates WITH CHECK fails with 42501.
+    run(&mut s, "SAVEPOINT sp;");
+    assert_eq!(
+        s.execute_sql("UPDATE docs SET visible = false WHERE id = 2;")
+            .unwrap_err()
+            .sqlstate(),
+        "42501"
+    );
+    run(&mut s, "ROLLBACK TO SAVEPOINT sp;");
+    assert_eq!(
+        s.execute_sql("UPDATE docs SET tenant = 'other' WHERE id = 2;")
+            .unwrap_err()
+            .sqlstate(),
+        "42501"
+    );
+    run(&mut s, "ROLLBACK TO SAVEPOINT sp;");
+
+    // UPDATE / DELETE on hidden rows affect 0 rows; DELETE on visible short row 2 succeeds.
+    assert_eq!(
+        s.execute_sql("UPDATE docs SET body = 'nope' WHERE id = 3;")
+            .unwrap()
+            .last()
+            .unwrap()
+            .rows_affected,
+        0
+    );
+    assert_eq!(
+        s.execute_sql("DELETE FROM docs WHERE id = 4;")
+            .unwrap()
+            .last()
+            .unwrap()
+            .rows_affected,
+        0
+    );
+    assert_eq!(
+        s.execute_sql("DELETE FROM docs WHERE id = 2;")
+            .unwrap()
+            .last()
+            .unwrap()
+            .rows_affected,
+        1
+    );
+
+    // INSERT relying on column defaults passes WITH CHECK; mismatched tenant fails with 42501.
+    run(&mut s, "INSERT INTO docs (id, body) VALUES (5, 'e');");
+    run(&mut s, "SAVEPOINT sp_ins;");
+    assert_eq!(
+        s.execute_sql("INSERT INTO docs VALUES (6, 'f', 'other', true);")
+            .unwrap_err()
+            .sqlstate(),
+        "42501"
+    );
+    run(&mut s, "ROLLBACK TO SAVEPOINT sp_ins;");
+    assert_eq!(
+        rows_text(&mut s, "SELECT id, body FROM docs ORDER BY id"),
+        "1|a2\n5|e"
+    );
+
+    // Switching tenant hides rows whose default tenant is 'acme' and reveals row 3 ('other').
+    run(&mut s, "SET LOCAL app.tenant = 'other';");
+    assert_eq!(
+        rows_text(&mut s, "SELECT id, body, tenant FROM docs ORDER BY id"),
+        "3|c|other"
+    );
+    run(&mut s, "COMMIT;");
+
+    // Verify v2 catalog format guard overlap between RLS (#422) and catalog defaults:
+    // disabling RLS while missing defaults remain must keep `"stored_columns"` + `"min_version": 2`;
+    // re-enabling RLS and rewriting the table must clear missing defaults while keeping v2;
+    // disabling RLS afterwards restores v1 (`"columns"`, no `"min_version"`).
+    let raw_cat_json = |st: &KvistStore, name: &str| -> serde_json::Value {
+        let key = table_catalog_key_in_schema("public", name);
+        let raw = st
+            .read_branch("main")
+            .unwrap()
+            .kv_get(&key)
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice(&raw).unwrap()
+    };
+    let cat_both = raw_cat_json(&st, "docs");
+    assert!(cat_both.get("columns").is_none());
+    assert!(cat_both.get("stored_columns").is_some());
+    assert_eq!(cat_both.get("min_version"), Some(&serde_json::json!(2)));
+
+    run(&mut s, "ALTER TABLE docs DISABLE ROW LEVEL SECURITY;");
+    let cat_missing_only = raw_cat_json(&st, "docs");
+    assert!(cat_missing_only.get("columns").is_none());
+    assert!(cat_missing_only.get("stored_columns").is_some());
+    assert_eq!(
+        cat_missing_only.get("min_version"),
+        Some(&serde_json::json!(2))
+    );
+
+    run(
+        &mut s,
+        "ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE docs ADD COLUMN _rw INT, DROP COLUMN _rw;",
+    );
+    let cat_rls_only = raw_cat_json(&st, "docs");
+    assert!(cat_rls_only.get("columns").is_none());
+    assert!(cat_rls_only.get("stored_columns").is_some());
+    assert_eq!(cat_rls_only.get("min_version"), Some(&serde_json::json!(2)));
+    assert!(
+        !load_table(&st.read_branch("main").unwrap(), "docs")
+            .unwrap()
+            .unwrap()
+            .has_missing_defaults()
+    );
+
+    run(&mut s, "ALTER TABLE docs DISABLE ROW LEVEL SECURITY;");
+    let cat_v1 = raw_cat_json(&st, "docs");
+    assert!(cat_v1.get("columns").is_some());
+    assert!(cat_v1.get("stored_columns").is_none());
+    assert!(cat_v1.get("min_version").is_none());
+}
+
+#[test]
+fn catalog_default_materialized_view_on_short_rows() {
+    let st = store();
+    let mut s = Session::new(st.clone(), "main");
+
+    let raw_cat_json = |st: &KvistStore, name: &str| -> serde_json::Value {
+        let key = table_catalog_key_in_schema("public", name);
+        let raw = st
+            .read_branch("main")
+            .unwrap()
+            .kv_get(&key)
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice(&raw).unwrap()
+    };
+
+    run(
+        &mut s,
+        "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL);
+         INSERT INTO items VALUES (1, 10), (2, 10), (3, 20);
+         ALTER TABLE items
+             ADD COLUMN active BOOL NOT NULL DEFAULT true,
+             ADD COLUMN weight INT NOT NULL DEFAULT 5,
+             ADD COLUMN tag TEXT NOT NULL DEFAULT 'std';
+         INSERT INTO items VALUES (4, 20, false, 9, 'custom');",
+    );
+
+    // Base table has short rows and uses catalog v2 format.
+    let base_cat = raw_cat_json(&st, "items");
+    assert!(base_cat.get("columns").is_none());
+    assert!(base_cat.get("stored_columns").is_some());
+    assert_eq!(base_cat.get("min_version"), Some(&serde_json::json!(2)));
+
+    // Materialized view reading catalog-default columns from short rows (WITH DATA and WITH NO DATA).
+    run(
+        &mut s,
+        "CREATE MATERIALIZED VIEW mv_active AS
+             SELECT id, grp, weight, tag FROM items WHERE active;
+         CREATE UNIQUE INDEX mv_active_id_idx ON mv_active (id);
+         CREATE MATERIALIZED VIEW mv_agg AS
+             SELECT grp, count(*) AS cnt, sum(weight) AS total_w
+             FROM items
+             GROUP BY grp
+             WITH NO DATA;",
+    );
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT id, grp, weight, tag FROM mv_active ORDER BY id"
+        ),
+        "1|10|5|std\n2|10|5|std\n3|20|5|std"
+    );
+
+    // Both materialized views emit v2 (`"stored_columns"` + `"min_version": 2`).
+    for mv_name in ["mv_active", "mv_agg"] {
+        let mv_cat = raw_cat_json(&st, mv_name);
+        assert!(mv_cat.get("columns").is_none());
+        assert!(mv_cat.get("stored_columns").is_some());
+        assert_eq!(mv_cat.get("min_version"), Some(&serde_json::json!(2)));
+    }
+
+    // REFRESH populates the WITH NO DATA view from short rows (streaming GROUP BY + catalog defaults).
+    run(&mut s, "REFRESH MATERIALIZED VIEW mv_agg;");
+    assert_eq!(
+        rows_text(&mut s, "SELECT grp, cnt, total_w FROM mv_agg ORDER BY grp"),
+        "10|2|10\n20|2|14"
+    );
+
+    // Further ADD COLUMN .. DEFAULT + DML on base table, then REFRESH (normal + CONCURRENTLY).
+    run(
+        &mut s,
+        "ALTER TABLE items ADD COLUMN extra INT NOT NULL DEFAULT 1;
+         UPDATE items SET active = false WHERE id = 2;
+         INSERT INTO items (id, grp) VALUES (5, 10);
+         REFRESH MATERIALIZED VIEW CONCURRENTLY mv_active;
+         REFRESH MATERIALIZED VIEW mv_agg;",
+    );
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT id, grp, weight, tag FROM mv_active ORDER BY id"
+        ),
+        "1|10|5|std\n3|20|5|std\n5|10|5|std"
+    );
+    assert_eq!(
+        rows_text(&mut s, "SELECT grp, cnt, total_w FROM mv_agg ORDER BY grp"),
+        "10|3|15\n20|2|14"
+    );
+
+    // Rewriting the base table restores v1 on `items`, while materialized views stay v2 and
+    // refresh cleanly to the exact same results.
+    run(
+        &mut s,
+        "ALTER TABLE items ADD COLUMN _rw INT, DROP COLUMN _rw;
+         REFRESH MATERIALIZED VIEW CONCURRENTLY mv_active;
+         REFRESH MATERIALIZED VIEW mv_agg;",
+    );
+    let base_v1 = raw_cat_json(&st, "items");
+    assert!(base_v1.get("columns").is_some());
+    assert!(base_v1.get("stored_columns").is_none());
+    assert!(base_v1.get("min_version").is_none());
+    for mv_name in ["mv_active", "mv_agg"] {
+        let mv_cat = raw_cat_json(&st, mv_name);
+        assert!(mv_cat.get("columns").is_none());
+        assert!(mv_cat.get("stored_columns").is_some());
+        assert_eq!(mv_cat.get("min_version"), Some(&serde_json::json!(2)));
+    }
+    assert_eq!(
+        rows_text(
+            &mut s,
+            "SELECT id, grp, weight, tag FROM mv_active ORDER BY id"
+        ),
+        "1|10|5|std\n3|20|5|std\n5|10|5|std"
+    );
+    assert_eq!(
+        rows_text(&mut s, "SELECT grp, cnt, total_w FROM mv_agg ORDER BY grp"),
+        "10|3|15\n20|2|14"
+    );
 }

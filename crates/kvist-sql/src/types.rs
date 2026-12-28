@@ -1682,8 +1682,12 @@ pub fn sort_key_value_len(key: &[u8]) -> Option<usize> {
 /// Stands for a column that was left out of a row while reading it. Never stored.
 const NOT_LOADED: u8 = 0xFF;
 
-/// In front of a row that may have [`NOT_LOADED`] columns, with the id of the table after it. No
-/// stored row starts like this, so a damaged one is still an error.
+/// Stands for a wanted trailing column not yet present in a short row, so [`RowDecoder`] fills
+/// it from the table's catalog `missing` value (or `NULL`). Never stored.
+const MISSING_COL: u8 = 0xFE;
+
+/// In front of a row that may have [`NOT_LOADED`] or [`MISSING_COL`] columns, with the id of the
+/// table after it. No stored row starts like this, so a damaged one is still an error.
 const SHORTENED: [u8; 2] = [0xFF; 2];
 
 /// The row without the mark of [`Columns::shorten`], and the id of its table if it had one.
@@ -1706,6 +1710,14 @@ pub(crate) fn row_not_loaded(table_id: u32, columns: usize) -> Vec<Value> {
 #[inline]
 fn skip_not_loaded(src: &[u8], pos: &mut usize) -> bool {
     let found = src.get(*pos) == Some(&NOT_LOADED);
+    *pos += usize::from(found);
+    found
+}
+
+/// Move past a wanted missing trailing column marker at `pos` of a shortened row.
+#[inline]
+fn skip_missing_col(src: &[u8], pos: &mut usize) -> bool {
+    let found = src.get(*pos) == Some(&MISSING_COL);
     *pos += usize::from(found);
     found
 }
@@ -1766,12 +1778,12 @@ impl<'a> Columns<'a> {
         let Some(count) = row.array::<2>()? else {
             return Ok(None);
         };
-        out.extend_from_slice(&count);
         // Merges of older versions could leave out the last columns.
         let count = u16::from_le_bytes(count) as usize;
         if count > self.wanted.len() {
             return Ok(None);
         }
+        out.extend_from_slice(&(self.wanted.len() as u16).to_le_bytes());
         // Stop after the last wanted column that is actually present in this row so trailing
         // unindexed overflow columns (e.g. after ADD COLUMN without rewrite) are not walked.
         let end = self.wanted[..count.min(self.end)]
@@ -1788,6 +1800,9 @@ impl<'a> Columns<'a> {
             }
         }
         out.resize(out.len() + count - end, NOT_LOADED);
+        for &wanted in &self.wanted[count..] {
+            out.push(if wanted { MISSING_COL } else { NOT_LOADED });
+        }
         Ok(Some(out))
     }
 }
@@ -1802,7 +1817,7 @@ enum Size {
 }
 
 #[inline]
-fn size_of_value(tag: u8) -> Option<Size> {
+const fn size_of_value(tag: u8) -> Option<Size> {
     Some(match tag {
         0 => Size::Fixed(0),
         1 => Size::Fixed(1),
@@ -1816,6 +1831,12 @@ fn size_of_value(tag: u8) -> Option<Size> {
         _ => return None,
     })
 }
+
+// Keep in-memory shortened-row markers disjoint from all stored value tags.
+const _: () = {
+    assert!(size_of_value(MISSING_COL).is_none());
+    assert!(size_of_value(NOT_LOADED).is_none());
+};
 
 /// Where the value at `pos` ends. `None` if that is not in `page`, or for an array.
 #[inline]
@@ -1945,21 +1966,33 @@ pub(crate) fn decode_missing_value(hex: &str) -> SqlResult<Value> {
 /// All schema-aware readers must use [`crate::catalog::RowDecoder`] so missing trailing
 /// columns get their catalog default.
 pub fn decode_row_without_schema(src: &[u8]) -> SqlResult<Vec<Value>> {
-    decode_row(src)
+    decode_row_with_capacity(src, 0, &[])
 }
 
+#[cfg(test)]
 pub(crate) fn decode_row(src: &[u8]) -> SqlResult<Vec<Value>> {
+    decode_row_with_capacity(src, 0, &[])
+}
+
+pub(crate) fn decode_row_with_capacity(
+    src: &[u8],
+    min_capacity: usize,
+    missing: &[Value],
+) -> SqlResult<Vec<Value>> {
     let (src, shortened) = split_shortened(src);
     if src.len() < 2 {
         return Err(SqlError::internal("corrupt row payload"));
     }
     let count = u16::from_le_bytes([src[0], src[1]]) as usize;
     let mut pos = 2usize;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.max(min_capacity));
     for column in 0..count as u16 {
         out.push(match shortened {
             Some(table_id) if skip_not_loaded(src, &mut pos) => {
                 Value::NotLoaded { table_id, column }
+            }
+            Some(_) if skip_missing_col(src, &mut pos) => {
+                missing.get(column as usize).cloned().unwrap_or(Value::Null)
             }
             _ => decode_value(src, &mut pos)?,
         });
@@ -1976,6 +2009,7 @@ pub(crate) fn decode_row_into_mask(
     mask: &[bool],
     max_col: usize,
     out: &mut [Value],
+    missing: &[Value],
 ) -> SqlResult<bool> {
     let (src, shortened) = split_shortened(src);
     if src.len() < 2 {
@@ -1986,14 +2020,22 @@ pub(crate) fn decode_row_into_mask(
     let mut has_floats = false;
     let limit = count.min(out.len()).min(max_col);
     for i in 0..limit {
-        if let Some(table_id) = shortened
-            && skip_not_loaded(src, &mut pos)
-        {
-            if mask[i] {
-                let column = i as u16;
-                out[i] = Value::NotLoaded { table_id, column };
+        if let Some(table_id) = shortened {
+            if skip_not_loaded(src, &mut pos) {
+                if mask[i] {
+                    let column = i as u16;
+                    out[i] = Value::NotLoaded { table_id, column };
+                }
+                continue;
             }
-        } else if mask[i] {
+            if skip_missing_col(src, &mut pos) {
+                if mask[i] {
+                    out[i] = missing.get(i).cloned().unwrap_or(Value::Null);
+                }
+                continue;
+            }
+        }
+        if mask[i] {
             has_floats |= src.get(pos) == Some(&FLOAT64);
             out[i] = decode_value(src, &mut pos)?;
         } else {
@@ -2009,7 +2051,9 @@ pub(crate) fn row_has_floats(src: &[u8]) -> SqlResult<bool> {
     let count = src.first_chunk().map_or(0, |n| u16::from_le_bytes(*n));
     let mut pos = 2;
     for _ in 0..count {
-        if shortened.is_some() && skip_not_loaded(src, &mut pos) {
+        if shortened.is_some()
+            && (skip_not_loaded(src, &mut pos) || skip_missing_col(src, &mut pos))
+        {
             continue;
         }
         if src.get(pos) == Some(&FLOAT64) {
@@ -2020,15 +2064,24 @@ pub(crate) fn row_has_floats(src: &[u8]) -> SqlResult<bool> {
     Ok(false)
 }
 
-/// Decode a single column `target_idx` from a raw binary row slice without decoding any other column!
+/// Decode a single column `target_idx` from a raw binary (possibly shortened) row slice without
+/// decoding any other column!
 #[inline]
-pub(crate) fn decode_row_single(src: &[u8], target_idx: usize) -> SqlResult<Value> {
+pub(crate) fn decode_row_single(
+    src: &[u8],
+    target_idx: usize,
+    missing: &[Value],
+) -> SqlResult<Value> {
+    let (src, shortened) = split_shortened(src);
     if src.len() < 2 {
         return Err(SqlError::internal("corrupt row payload"));
     }
     let count = u16::from_le_bytes([src[0], src[1]]) as usize;
     if target_idx >= count {
-        return Ok(Value::Null);
+        return Ok(missing.get(target_idx).cloned().unwrap_or(Value::Null));
+    }
+    if let Some(table_id) = shortened {
+        return decode_row_single_shortened(src, table_id, target_idx, missing);
     }
     let mut pos = 2usize;
     for _ in 0..target_idx {
@@ -2037,32 +2090,67 @@ pub(crate) fn decode_row_single(src: &[u8], target_idx: usize) -> SqlResult<Valu
     decode_value(src, &mut pos)
 }
 
+#[cold]
+fn decode_row_single_shortened(
+    src: &[u8],
+    table_id: u32,
+    target_idx: usize,
+    missing: &[Value],
+) -> SqlResult<Value> {
+    let mut pos = 2usize;
+    for _ in 0..target_idx {
+        if skip_not_loaded(src, &mut pos) || skip_missing_col(src, &mut pos) {
+            continue;
+        }
+        skip_value(src, &mut pos)?;
+    }
+    if skip_not_loaded(src, &mut pos) {
+        return Ok(Value::NotLoaded {
+            table_id,
+            column: target_idx as u16,
+        });
+    }
+    if skip_missing_col(src, &mut pos) {
+        return Ok(missing.get(target_idx).cloned().unwrap_or(Value::Null));
+    }
+    decode_value(src, &mut pos)
+}
+
 /// Whether `target_idx` in an encoded (possibly shortened) row is stored as NULL, without
-/// decoding any column value. Missing trailing columns return `true`.
+/// decoding any column value. Missing trailing columns use `missing` (or `NULL`).
 #[inline]
-pub(crate) fn row_column_is_null(src: &[u8], target_idx: usize) -> SqlResult<bool> {
+pub(crate) fn row_column_is_null(
+    src: &[u8],
+    target_idx: usize,
+    missing: &[Value],
+) -> SqlResult<bool> {
     let (src, shortened) = split_shortened(src);
     if src.len() < 2 {
         return Err(SqlError::internal("corrupt row payload"));
     }
     let count = u16::from_le_bytes([src[0], src[1]]) as usize;
     if target_idx >= count {
-        return Ok(true);
+        return Ok(missing.get(target_idx).is_none_or(Value::is_null));
     }
     let mut pos = 2usize;
     for _ in 0..target_idx {
-        if shortened.is_some() && skip_not_loaded(src, &mut pos) {
+        if shortened.is_some()
+            && (skip_not_loaded(src, &mut pos) || skip_missing_col(src, &mut pos))
+        {
             continue;
         }
         skip_value(src, &mut pos)?;
     }
-    if let Some(table_id) = shortened
-        && skip_not_loaded(src, &mut pos)
-    {
-        return Err(SqlError::ColumnNotRead {
-            table_id,
-            column: target_idx as u16,
-        });
+    if let Some(table_id) = shortened {
+        if skip_not_loaded(src, &mut pos) {
+            return Err(SqlError::ColumnNotRead {
+                table_id,
+                column: target_idx as u16,
+            });
+        }
+        if skip_missing_col(src, &mut pos) {
+            return Ok(missing.get(target_idx).is_none_or(Value::is_null));
+        }
     }
     let tag = *src
         .get(pos)
@@ -2880,7 +2968,7 @@ mod tests {
         let raw = encode_row(&row);
         assert_eq!(decode_row(&raw).unwrap(), row);
         for (i, value) in row.iter().enumerate() {
-            assert_eq!(decode_row_single(&raw, i).unwrap(), *value);
+            assert_eq!(decode_row_single(&raw, i, &[]).unwrap(), *value);
         }
         let last = Value::Date(i32::MAX).as_timestamp_us();
         assert_eq!(last, Some(i64::MAX));
@@ -2968,5 +3056,99 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn stored_value_tags_are_disjoint_from_markers() {
+        let samples = [
+            Value::Null,
+            Value::Bool(true),
+            Value::Int64(42),
+            Value::Float64(1.5),
+            Value::Text("hi".into()),
+            Value::Bytea(vec![1, 2]),
+            Value::Uuid(Uuid::nil()),
+            Value::Timestamp(7),
+            Value::LocalTimestamp(-5),
+            Value::Date(1),
+            Value::Time(2),
+            Value::Timetz(PgTimeTz {
+                micros: 3,
+                offset: 0,
+            }),
+            Value::Jsonb(serde_json::json!({"a": 1})),
+            Value::Vector(vec![1.0, 2.0]),
+            Value::Array(vec![Value::Int64(1)]),
+            Value::Numeric(PgNumeric::from_i64(9)),
+            Value::Interval(PgInterval {
+                months: 0,
+                days: 1,
+                micros: 0,
+            }),
+            Value::Text("a:1".into())
+                .cast_to(&DataType::TsVector)
+                .unwrap(),
+            Value::TsQuery(Box::new(TsQuery::parse("a").unwrap())),
+            Value::Text("POINT(1 2)".into())
+                .cast_to(&DataType::GEOMETRY)
+                .unwrap(),
+            Value::Text("POINT(1 2)".into())
+                .cast_to(&DataType::GEOGRAPHY)
+                .unwrap(),
+            Value::Row(Box::new(Row::record(vec![Value::Int64(1)]))),
+            Value::Inet(PgInet::parse_inet("127.0.0.1").unwrap()),
+            Value::NotLoaded {
+                table_id: 1,
+                column: 0,
+            },
+        ];
+        for v in &samples {
+            match v {
+                Value::NotLoaded { .. } => continue,
+                Value::Null
+                | Value::Bool(_)
+                | Value::Int64(_)
+                | Value::Float64(_)
+                | Value::Text(_)
+                | Value::Bytea(_)
+                | Value::Uuid(_)
+                | Value::Timestamp(_)
+                | Value::LocalTimestamp(_)
+                | Value::Date(_)
+                | Value::Time(_)
+                | Value::Timetz(_)
+                | Value::Jsonb(_)
+                | Value::Vector(_)
+                | Value::Array(_)
+                | Value::Numeric(_)
+                | Value::Interval(_)
+                | Value::TsVector(_)
+                | Value::TsQuery(_)
+                | Value::Spatial(_)
+                | Value::Row(_)
+                | Value::Inet(_) => {
+                    let mut raw = Vec::new();
+                    encode_value(v, &mut raw);
+                    let tag = raw[0];
+                    assert_ne!(tag, MISSING_COL, "stored tag collides with MISSING_COL");
+                    assert_ne!(tag, NOT_LOADED, "stored tag collides with NOT_LOADED");
+                    assert!(
+                        size_of_value(tag).is_some(),
+                        "stored tag {tag} missing from size_of_value"
+                    );
+                    let mut skip_pos = 0;
+                    skip_value(&raw, &mut skip_pos).unwrap();
+                    assert_eq!(skip_pos, raw.len());
+                    let mut dec_pos = 0;
+                    assert_eq!(decode_value(&raw, &mut dec_pos).unwrap(), *v);
+                    assert_eq!(dec_pos, raw.len());
+                }
+            }
+        }
+        assert!(decode_value(&[MISSING_COL], &mut 0).is_err());
+        assert!(decode_value(&[NOT_LOADED], &mut 0).is_err());
+        assert!(skip_value(&[MISSING_COL], &mut 0).is_err());
+        assert!(skip_value(&[NOT_LOADED], &mut 0).is_err());
     }
 }
