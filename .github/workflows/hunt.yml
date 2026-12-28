@@ -11,10 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: main-e73, sha: e734a99bc4302b53786a1c88bd074bf467a6c131, with: "" }
-          - { name: pr-plan3, sha: 3c94934e3d038633c20437826ca17a30c8ed49e9, with: "" }
-          - { name: pr-comma3, sha: 03dfc20354e13e209f241de59567178c0779c8a4, with: "" }
-          - { name: pr-ranges2, sha: 471a80dd980c7f892a3e8a84bdcca27ebf9bfbac, with: "" }
+          - { name: pr-pages2, sha: bef54b6c4e2a9fce985cb3b2a9b522f2d2640495, with: "" }
+          - { name: pr-nulls, sha: e8fb3adb3e945486b6e9bc113450acddd4d45075, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
