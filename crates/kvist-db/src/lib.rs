@@ -7,7 +7,9 @@ pub mod cdc;
 pub mod cli;
 pub mod client;
 pub mod embed;
+pub mod ha_coordinator;
 pub mod ha_lease;
+pub mod ha_wal_fallback;
 pub mod handoff;
 pub mod history;
 mod http;
@@ -28,11 +30,17 @@ pub use client::{
     sha256_path, sha256_path_unless, verify_backup_sha256, verify_backup_sha256_unless,
 };
 pub use embed::KvistDb;
+pub use ha_coordinator::{HaCoordinator, HaCoordinatorConfig, HaInitialRole, HaRole, HaStatus};
 pub use ha_lease::{
     BootstrapParams, CasOutcome, ClusterState, ConfigStore, FallbackTransitionOutcome, HaSyncMode,
     LeaseRenewalOutcome, LocalLeaseGuard, NodeEndpoint, PromotionOutcome, PromotionParams,
     S3CasConfigStore, TermHistoryEntry, VersionedClusterState, bootstrap_primary,
-    renew_primary_lease, transition_to_s3_wal_fallback, try_promote_standby, validate_transition,
+    renew_primary_lease, surrender_primary_lease, transition_to_s3_wal_fallback,
+    try_promote_standby, validate_transition,
+};
+pub use ha_wal_fallback::{
+    DecodedS3WalSegment, S3WalFallbackStore, S3WalReplayReport, S3WalSegmentEntry, S3WalTermIndex,
+    S3WalUploadOutcome, S3WalWatermark, decode_wal_segment, encode_wal_segment,
 };
 pub use kvist_core::PgError;
 pub use kvist_sql::{

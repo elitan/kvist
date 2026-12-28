@@ -1633,9 +1633,13 @@ where
         if *shutdown.borrow() {
             break;
         }
-        if store.role() != (StoreRole::Primary { term: primary_term }) {
-            watermark.mark_fenced(store.fenced_term().max(store.term()));
-            break;
+        match store.role() {
+            StoreRole::Primary { term } if term == primary_term => {}
+            StoreRole::Primary { .. } => break,
+            StoreRole::Standby { term } | StoreRole::Fenced { fenced_term: term } => {
+                watermark.mark_fenced(term.max(store.fenced_term()));
+                break;
+            }
         }
 
         let frames = if !pending_batch.is_empty() {
@@ -1661,9 +1665,13 @@ where
         };
 
         // Re-check primary role right before emitting frames onto the wire.
-        if store.role() != (StoreRole::Primary { term: primary_term }) {
-            watermark.mark_fenced(store.fenced_term().max(store.term()));
-            break;
+        match store.role() {
+            StoreRole::Primary { term } if term == primary_term => {}
+            StoreRole::Primary { .. } => break,
+            StoreRole::Standby { term } | StoreRole::Fenced { fenced_term: term } => {
+                watermark.mark_fenced(term.max(store.fenced_term()));
+                break;
+            }
         }
 
         let mut payload = Vec::new();
@@ -1749,9 +1757,13 @@ where
                 "standby WAL KACK lsn {ack_lsn} did not cover sent batch lsn {batch_last_lsn}"
             )));
         }
-        if store.role() != (StoreRole::Primary { term: primary_term }) {
-            watermark.mark_fenced(store.fenced_term().max(store.term()));
-            break;
+        match store.role() {
+            StoreRole::Primary { term } if term == primary_term => {}
+            StoreRole::Primary { .. } => break,
+            StoreRole::Standby { term } | StoreRole::Fenced { fenced_term: term } => {
+                watermark.mark_fenced(term.max(store.fenced_term()));
+                break;
+            }
         }
         next_lsn = ack_lsn;
         watermark.record_ack_v2(ack_term, ack_lsn, 0, ack_commit_id);
@@ -3084,7 +3096,9 @@ pub struct WalStandbyReplica {
     endpoint: PrimaryEndpoint,
     local_dir: PathBuf,
     store: Option<KvistStore>,
+    store_config: StoreConfig,
     min_term: u64,
+    force_initial_page_sync: bool,
     secret: String,
     timeout: Duration,
     tls: Option<TlsConnector>,
@@ -3097,7 +3111,9 @@ impl WalStandbyReplica {
             endpoint: PrimaryEndpoint::Addr(primary_addr),
             local_dir: local_dir.into(),
             store: None,
+            store_config: StoreConfig::default(),
             min_term: 0,
+            force_initial_page_sync: false,
             secret: String::new(),
             timeout: REQUEST_TIMEOUT,
             tls: None,
@@ -3118,7 +3134,9 @@ impl WalStandbyReplica {
             endpoint: parsed,
             local_dir: local_dir.into(),
             store: None,
+            store_config: StoreConfig::default(),
             min_term: 0,
+            force_initial_page_sync: false,
             secret: String::new(),
             timeout: REQUEST_TIMEOUT,
             tls,
@@ -3158,6 +3176,21 @@ impl WalStandbyReplica {
     /// Reject any primary whose PacificA `term` is strictly less than `min_term`.
     pub fn with_min_term(mut self, min_term: u64) -> Self {
         self.min_term = min_term;
+        self
+    }
+
+    /// Override the [`StoreConfig`] used when opening the local standby [`KvistStore`].
+    pub fn with_store_config(mut self, config: StoreConfig) -> Self {
+        self.store_config = config;
+        self
+    }
+
+    /// Force an authoritative 4KB CoW page sync (`KREP`) before switching to `KWAL` streaming.
+    ///
+    /// Used when a fenced/demoted old primary rejoins under a newer primary so any diverged local
+    /// pages or uncommitted WAL tail are rolled back unconditionally.
+    pub fn with_force_initial_page_sync(mut self, force: bool) -> Self {
+        self.force_initial_page_sync = force;
         self
     }
 
@@ -3250,6 +3283,7 @@ impl WalStandbyReplica {
         }
 
         let min_term = self.min_term;
+        let store_config = self.store_config.clone();
         let (reopened, term, flush_lsn, commit_id) = tokio::task::spawn_blocking({
             let local_dir = self.local_dir.clone();
             move || -> std::io::Result<(KvistStore, u64, u64, u64)> {
@@ -3350,7 +3384,7 @@ impl WalStandbyReplica {
                 // Release `staged` (and its `DirLock`) before opening the writable `KvistStore`.
                 drop(staged);
 
-                let reopened = KvistStore::open(&local_dir, StoreConfig::default())
+                let reopened = KvistStore::open(&local_dir, store_config)
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
                 let latest_cid = reopened
                     .latest_commits(1)
@@ -3651,28 +3685,34 @@ impl WalStandbyReplica {
         retry_interval: Duration,
         mut shutdown: watch::Receiver<bool>,
     ) -> WalStandbyFollower {
-        // Open existing standby store on disk if already initialized.
-        if self.store.is_none()
-            && self.local_dir.join("kvist.data").exists()
-            && let Ok(existing) = KvistStore::open(&self.local_dir, StoreConfig::default())
-        {
-            let target_term = self
-                .min_term
-                .max(existing.term())
-                .max(existing.fenced_term());
-            let ready = if existing.role().is_standby() {
-                true
-            } else {
-                existing.demote_to_standby(target_term).is_ok() && existing.role().is_standby()
-            };
-            if ready {
-                self.min_term = self.min_term.max(existing.term());
-                self.store = Some(existing);
-            }
-        }
         let handle = WalStandbyHandle::new(self.store.clone());
         let task_handle = handle.clone();
         let task = tokio::spawn(async move {
+            // Open an existing on-disk Standby store off the Tokio worker thread (only if already
+            // in `Standby` role; a `Primary` or `Fenced` data dir MUST perform `page_catchup` via
+            // `KREP` to roll back any potentially diverged local WAL/pages!).
+            if !self.force_initial_page_sync
+                && self.store.is_none()
+                && self.local_dir.join("kvist.data").exists()
+            {
+                let local_dir = self.local_dir.clone();
+                let store_cfg = self.store_config.clone();
+                if let Ok(Ok(existing)) =
+                    tokio::task::spawn_blocking(move || KvistStore::open(&local_dir, store_cfg))
+                        .await
+                {
+                    if existing.role().is_standby() {
+                        let t = existing.term();
+                        let lsn = existing.current_lsn();
+                        let cid = existing.latest_commits(1).first().map_or(0, |c| c.id.0);
+                        self.min_term = self.min_term.max(t);
+                        self.store = Some(existing.clone());
+                        task_handle.record_page_sync(existing, t, lsn, cid);
+                    } else {
+                        drop(existing);
+                    }
+                }
+            }
             loop {
                 if *shutdown.borrow() {
                     break;
