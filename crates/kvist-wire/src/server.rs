@@ -34,7 +34,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
-use crate::admission::{AdmissionError, AdmissionPermit, QueryAdmission};
+use crate::admission::{AdmissionError, FastPermit, QueryAdmission};
 use crate::auth::{
     AuthMode, MAX_SASL_MESSAGE_LEN, ScramServerState, random_password, write_auth_sasl,
     write_auth_sasl_continue, write_auth_sasl_final,
@@ -1095,12 +1095,12 @@ impl FastPlan {
     }
 
     /// Writes the result to `out`, or returns `None` if this takes `Session::execute_stmt`.
-    async fn run(
+    async fn run<'a>(
         &self,
         session: &mut Session,
         portal: &Portal,
         out: &mut BytesMut,
-        permit: &mut Option<AdmissionPermit>,
+        permit: &mut Option<FastPermit<'a>>,
     ) -> SqlResult<Option<Affected>> {
         if !session.allows_fast_path() || !self.scope().matches(session) {
             return Ok(None);
@@ -1111,7 +1111,7 @@ impl FastPlan {
                 (plan.run(session, Some(portal), permit).await?).map(|n| ("UPDATE", n))
             }
             Self::KeylessInsert(plan) if session.allows_fast_write() => {
-                plan.run(session, portal)?.map(|n| ("INSERT 0", n))
+                (plan.run(session, portal, permit).await?).map(|n| ("INSERT 0", n))
             }
             Self::PkUpdate(_) | Self::KeylessInsert(_) => return Ok(None),
         };
@@ -1270,11 +1270,11 @@ impl PkSelectPlan {
 }
 
 impl PkUpdatePlan {
-    async fn run(
+    async fn run<'a>(
         &self,
         session: &mut Session,
         portal: Option<&Portal>,
-        permit: &mut Option<AdmissionPermit>,
+        permit: &mut Option<FastPermit<'a>>,
     ) -> SqlResult<Option<u64>> {
         let (Some(pk), Some(value)) = (self.pk.get(portal), self.value.get(portal)) else {
             return Ok(None);
@@ -1301,12 +1301,22 @@ impl PkUpdatePlan {
             is_add: self.is_add,
             negate: self.negate,
         };
-        run_write(session, |s| s.fast_update(&table, &update))
+        let Some(n) =
+            run_write_async_wal(session, permit, |s| s.fast_update(&table, &update)).await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(n))
     }
 }
 
 impl KeylessInsertPlan {
-    fn run(&self, session: &mut Session, portal: &Portal) -> SqlResult<Option<u64>> {
+    async fn run<'a>(
+        &self,
+        session: &mut Session,
+        portal: &Portal,
+        permit: &mut Option<FastPermit<'a>>,
+    ) -> SqlResult<Option<u64>> {
         let mut row = Vec::with_capacity(2 + self.cols.len() * 9);
         row.extend_from_slice(&(self.cols.len() as u16).to_le_bytes());
         let now = session.now_us();
@@ -1335,15 +1345,22 @@ impl KeylessInsertPlan {
             catalog_key: &self.catalog_key,
             catalog_ver: self.scope.catalog_ver,
         };
-        run_write(session, |s| s.fast_insert(&table, self.table_id, &row))
+        let Some(n) = run_write_async_wal(session, permit, |s| {
+            s.fast_insert(&table, self.table_id, &row)
+        })
+        .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(n))
     }
 }
 
 /// Lock a row for the next statement, without blocking the thread.
-async fn lock_row(
+async fn lock_row<'a>(
     session: &mut Session,
     key: &[u8],
-    permit: &mut Option<AdmissionPermit>,
+    permit: &mut Option<FastPermit<'a>>,
 ) -> SqlResult<()> {
     let Some(mut wait) = session.fast_lock(key)? else {
         return Ok(());
@@ -1364,18 +1381,45 @@ async fn lock_row(
     Ok(())
 }
 
+/// Run a statement inside `block_in_place` while deferring any autocommit WAL `fsync` until after
+/// `block_in_place` returns and any standard-tier admission slot has been released.
+async fn run_sync_async_wal<'a, T>(
+    session: &mut Session,
+    permit: &mut Option<FastPermit<'a>>,
+    f: impl FnOnce(&mut Session) -> SqlResult<T>,
+) -> SqlResult<T> {
+    session.set_defer_wal_sync(true);
+    let res = run_sync(|| f(session));
+    session.set_defer_wal_sync(false);
+    let synced = session.take_pending_wal_sync();
+    let val = res?;
+    if let Some(synced) = synced {
+        // Release standard-tier admission slot before awaiting async WAL fsync so writers
+        // coalesce into WAL group commit instead of serializing behind the concurrency cap.
+        if permit.as_ref().is_some_and(|p| !p.is_protected()) {
+            let _ = permit.take();
+        }
+        synced.await?;
+    }
+    Ok(val)
+}
+
 /// Run a small write. It only waits for the disk outside of a transaction block.
-fn run_write<R>(session: &mut Session, f: impl FnOnce(&mut Session) -> R) -> R {
+async fn run_write_async_wal<'a, R>(
+    session: &mut Session,
+    permit: &mut Option<FastPermit<'a>>,
+    f: impl FnOnce(&mut Session) -> SqlResult<R>,
+) -> SqlResult<R> {
     if session.tx_status_byte() == b'T' {
         f(session)
     } else {
-        run_sync(|| f(session))
+        run_sync_async_wal(session, permit, f).await
     }
 }
 
-async fn commit(
+async fn commit<'a>(
     session: &mut Session,
-    permit: &mut Option<AdmissionPermit>,
+    permit: &mut Option<FastPermit<'a>>,
 ) -> SqlResult<&'static str> {
     let (tag, synced) = if session.commit_may_block() {
         run_sync(|| session.stage_commit())?
@@ -1394,12 +1438,12 @@ async fn commit(
 
 /// Run any statement. Those that may take a while give their thread up first, so that other
 /// connections and cancel requests are still served.
-async fn run_statement(
+async fn run_statement<'a>(
     session: &mut Session,
     stmt: &Statement,
     params: &[Value],
     types: &[Option<DataType>],
-    permit: &mut Option<AdmissionPermit>,
+    permit: &mut Option<FastPermit<'a>>,
 ) -> SqlResult<QueryResult> {
     let types = types.to_vec();
     match stmt {
@@ -1416,7 +1460,7 @@ async fn run_statement(
         | Statement::ReleaseSavepoint(_)
         | Statement::Set { .. }
         | Statement::Show { .. } => session.execute_typed(stmt, params, types),
-        _ => run_sync(|| session.execute_typed(stmt, params, types)),
+        _ => run_sync_async_wal(session, permit, |s| s.execute_typed(stmt, params, types)).await,
     }
 }
 
@@ -2703,6 +2747,109 @@ impl Revocation {
 /// Answers are sent at the latest when there are this many bytes of them.
 const MAX_BUFFERED_ANSWERS: usize = 1024 * 1024;
 
+struct AdmissionGate {
+    admission: Option<Arc<QueryAdmission>>,
+    branch_id: Arc<str>,
+}
+
+impl AdmissionGate {
+    /// Synchronous zero-allocation fast path: `None` admission, `Protected`, `LockBypass`, or a
+    /// free `Standard` slot. Returns `None` only when a `Standard` query must wait in the queue.
+    #[inline]
+    fn try_fast(&self, session: &Session) -> Option<Option<FastPermit<'_>>> {
+        let Some(admission) = &self.admission else {
+            return Some(None);
+        };
+        if session.limits().tier == BranchTier::Protected {
+            return Some(Some(admission.acquire_protected_fast()));
+        }
+        if session.holds_locks() {
+            return Some(Some(admission.acquire_lock_bypass_fast()));
+        }
+        admission
+            .try_acquire_standard_fast(&self.branch_id)
+            .map(Some)
+    }
+
+    #[cold]
+    fn wait_slow(
+        &self,
+        session: &Session,
+        mut revocation: Revocation,
+    ) -> impl std::future::Future<Output = Result<Option<FastPermit<'static>>, Stop>> + Send + 'static
+    {
+        let admission = self.admission.clone();
+        let branch_id = Arc::clone(&self.branch_id);
+        let interrupt = session.interrupt();
+        let stmt_timeout = interrupt
+            .remaining_statement_timeout()
+            .or_else(|| session.statement_timeout());
+        let tx_deadline = session.transaction_deadline();
+        async move {
+            let Some(admission) = admission else {
+                return Ok(None);
+            };
+            admission
+                .acquire_standard_queued(
+                    &branch_id,
+                    &interrupt,
+                    stmt_timeout,
+                    tx_deadline,
+                    async move { revocation.wait(None).await },
+                )
+                .await
+                .map(|p| Some(FastPermit::Owned(p)))
+                .map_err(|e| match e {
+                    AdmissionError::Sql(err) => Stop::Sql(err),
+                    AdmissionError::Revoked(reason) => revoked(reason),
+                })
+        }
+    }
+}
+
+/// Acquire an admission permit synchronously on the fast path, falling back to async queuing only
+/// when a `Standard` slot is contended. Expands inline so the fast path never constructs a future
+/// or holds `!Sync` `&Session` across an `.await`.
+macro_rules! admit_link {
+    ($link:expr, $session:expr) => {
+        match ($link).gate.try_fast($session) {
+            Some(fast) => fast,
+            None => {
+                ($link)
+                    .gate
+                    .wait_slow($session, ($link).revocation.clone())
+                    .await?
+            }
+        }
+    };
+}
+
+/// Like `admit_link!`, releasing the mutable portal borrow only on the slow queued path and
+/// re-borrowing it from `body` once the slot is granted.
+macro_rules! admit_portal {
+    ($self:expr, $portal:ident, $body:expr) => {
+        match $self.link.gate.try_fast(&$self.session) {
+            Some(fast) => (fast, $portal),
+            None => {
+                let _ = $portal;
+                let slow = $self
+                    .link
+                    .gate
+                    .wait_slow(&$self.session, $self.link.revocation.clone())
+                    .await?;
+                let mut msg = Fields {
+                    buf: &$self.link.read_buf[$body],
+                };
+                let portal = match msg.text()? {
+                    "" => $self.unnamed_portal.as_mut(),
+                    name => $self.portals.get_mut(name),
+                };
+                (slow, portal.ok_or_else(|| undefined_portal(""))?)
+            }
+        }
+    };
+}
+
 /// The bytes to and from a client.
 struct Link {
     stream: ClientStream<WireStream>,
@@ -2715,8 +2862,7 @@ struct Link {
     out: BytesMut,
     revocation: Revocation,
     tracker: Tracker,
-    admission: Option<Arc<QueryAdmission>>,
-    admission_branch_id: Arc<str>,
+    gate: AdmissionGate,
     /// Set while the client has nothing going on that a drain has to wait for, from this time on.
     idle_from: Option<Instant>,
 }
@@ -2868,88 +3014,6 @@ impl Link {
         Ok(true)
     }
 
-    /// Acquire an async query-admission permit before entering `block_in_place`.
-    /// Protected queries and lock-holders return immediately in O(1); contended `Standard`
-    /// queries wait asynchronously while holding zero blocking threads and zero storage locks.
-    /// Extracts all session metadata synchronously so `!Sync` `&Session` is never held across
-    /// an `.await` point.
-    fn admit(
-        &self,
-        session: &Session,
-    ) -> impl std::future::Future<Output = Result<Option<AdmissionPermit>, Stop>> + Send + 'static
-    {
-        enum Action {
-            Ready(Option<AdmissionPermit>),
-            Wait {
-                admission: Arc<QueryAdmission>,
-                branch_id: Arc<str>,
-                tier: BranchTier,
-                interrupt: Arc<Interrupt>,
-                stmt_timeout: Option<Duration>,
-                tx_deadline: Option<Instant>,
-                revocation: Revocation,
-            },
-        }
-        let action = match &self.admission {
-            None => Action::Ready(None),
-            Some(admission) => {
-                let tier = session.limits().tier;
-                if tier == BranchTier::Protected {
-                    Action::Ready(Some(admission.acquire_protected()))
-                } else if session.holds_locks() {
-                    Action::Ready(Some(admission.acquire_lock_bypass()))
-                } else if let Some(permit) =
-                    admission.try_acquire_standard_arc(&self.admission_branch_id)
-                {
-                    Action::Ready(Some(permit))
-                } else {
-                    let interrupt = session.interrupt();
-                    let stmt_timeout = interrupt
-                        .remaining_statement_timeout()
-                        .or_else(|| session.statement_timeout());
-                    Action::Wait {
-                        admission: Arc::clone(admission),
-                        branch_id: Arc::clone(&self.admission_branch_id),
-                        tier,
-                        interrupt,
-                        stmt_timeout,
-                        tx_deadline: session.transaction_deadline(),
-                        revocation: self.revocation.clone(),
-                    }
-                }
-            }
-        };
-        async move {
-            match action {
-                Action::Ready(permit) => Ok(permit),
-                Action::Wait {
-                    admission,
-                    branch_id,
-                    tier,
-                    interrupt,
-                    stmt_timeout,
-                    tx_deadline,
-                    mut revocation,
-                } => admission
-                    .acquire_arc(
-                        &branch_id,
-                        tier,
-                        false,
-                        &interrupt,
-                        stmt_timeout,
-                        tx_deadline,
-                        async move { revocation.wait(None).await },
-                    )
-                    .await
-                    .map(Some)
-                    .map_err(|e| match e {
-                        AdmissionError::Sql(err) => Stop::Sql(err),
-                        AdmissionError::Revoked(reason) => revoked(reason),
-                    }),
-            }
-        }
-    }
-
     /// Read more rows of a large result once the client has taken those before, `sent` so far.
     /// Until then this waits without a thread, a lock, or more than one part in memory. As in
     /// PostgreSQL, only the end of the session interrupts a write that the client does not read.
@@ -2965,7 +3029,7 @@ impl Link {
         // All messages are complete here, so this may also ask whether the client is still there.
         running.map_or(Ok(()), ClientWait::check)?;
         self.check_revoked(session)?;
-        let _permit = self.admit(session).await?;
+        let _permit = admit_link!(self, session);
         Ok(run_sync(|| session.next_rows(stream))?)
     }
 
@@ -3410,8 +3474,10 @@ async fn handle_connection(
             out,
             revocation,
             tracker,
-            admission,
-            admission_branch_id,
+            gate: AdmissionGate {
+                admission,
+                branch_id: admission_branch_id,
+            },
             idle_from: Some(settled),
         },
         session,
@@ -3708,7 +3774,7 @@ impl Connection {
 
     async fn commit_implicit(&mut self) -> Result<(), Stop> {
         let mut permit = if self.session.commit_may_block() {
-            self.link.admit(&self.session).await?
+            admit_link!(self.link, &self.session)
         } else {
             None
         };
@@ -3890,7 +3956,7 @@ impl Connection {
         let mut permit = if Self::bypasses_admission(&self.session, stmt) {
             None
         } else {
-            self.link.admit(&self.session).await?
+            admit_link!(self.link, &self.session)
         };
         if let Statement::Update(upd) = stmt
             && self.session.allows_fast_write()
@@ -3902,7 +3968,7 @@ impl Connection {
         // If `PkUpdatePlan` released its standard permit during async row-lock wait and then
         // fell back to the general executor, re-admit before entering `block_in_place`.
         if permit.is_none() && !Self::bypasses_admission(&self.session, stmt) {
-            permit = self.link.admit(&self.session).await?;
+            permit = admit_link!(self.link, &self.session);
         }
         let (mut qr, rest) = match stmt {
             stmt if self.session.can_stream(stmt) => {
@@ -4255,22 +4321,11 @@ impl Connection {
             self.link.write_tag(&tag);
             return Ok(Affected::from_tag(&tag));
         }
-        // Release the borrow on `self.unnamed_portal`/`self.portals` while awaiting admission,
-        // then re-borrow the portal right after.
-        let _ = portal;
-        let mut permit = if Self::bypasses_admission(&self.session, &ps.stmt) {
-            None
+        let (mut permit, portal) = if Self::bypasses_admission(&self.session, &ps.stmt) {
+            (None, portal)
         } else {
-            self.link.admit(&self.session).await?
+            admit_portal!(self, portal, body.clone())
         };
-        let mut msg = Fields {
-            buf: &self.link.read_buf[body.clone()],
-        };
-        let portal = match msg.text()? {
-            "" => self.unnamed_portal.as_mut(),
-            name => self.portals.get_mut(name),
-        };
-        let portal = portal.ok_or_else(|| undefined_portal(""))?;
         if let Some(plan) = &ps.fast_plan
             && max_rows == 0
             && portal.told.is_none()
@@ -4291,16 +4346,9 @@ impl Connection {
         // If `FastPlan::PkUpdate` released its standard permit during async row-lock wait and
         // fell back to the general executor, re-admit before entering `block_in_place`.
         let portal = if permit.is_none() && !Self::bypasses_admission(&self.session, &ps.stmt) {
-            let _ = portal;
-            permit = self.link.admit(&self.session).await?;
-            let mut msg = Fields {
-                buf: &self.link.read_buf[body],
-            };
-            let portal = match msg.text()? {
-                "" => self.unnamed_portal.as_mut(),
-                name => self.portals.get_mut(name),
-            };
-            portal.ok_or_else(|| undefined_portal(""))?
+            let (p, portal) = admit_portal!(self, portal, body);
+            permit = p;
+            portal
         } else {
             portal
         };
@@ -4312,7 +4360,10 @@ impl Connection {
             && returns_written_rows(&ps.stmt)
         {
             let params = portal.params();
-            run_sync(|| run_encodable_write(&mut self.session, ps, &params, formats, told))?
+            run_sync_async_wal(&mut self.session, &mut permit, |s| {
+                run_encodable_write(s, ps, &params, formats, told)
+            })
+            .await?
         } else if self.session.can_stream(&ps.stmt) {
             let (params, types) = (portal.params(), ps.param_types.clone());
             let (session, check) = (&mut self.session, |s: &Session| match told {
@@ -4334,8 +4385,11 @@ impl Connection {
             .await?
         } else {
             let (params, types) = (portal.params(), ps.param_types.clone());
-            let (session, check) = (&mut self.session, |s: &Session| ps.check_columns(s, told));
-            run_sync(|| session.execute_checked(&ps.stmt, &params, types, check))?
+            let check = |s: &Session| ps.check_columns(s, told);
+            run_sync_async_wal(&mut self.session, &mut permit, |s| {
+                s.execute_checked(&ps.stmt, &params, types, check)
+            })
+            .await?
         };
         drop(permit);
         for notice in self.session.take_notices() {
@@ -4392,7 +4446,7 @@ impl Connection {
 
     /// `COPY ... TO STDOUT`. Rows are read and sent in parts.
     async fn copy_out(&mut self, stmt: &Statement) -> Result<String, Stop> {
-        let permit = self.link.admit(&self.session).await?;
+        let permit = admit_link!(self.link, &self.session);
         let session = &mut self.session;
         let mut copy = run_sync(|| session.begin_copy_out(stmt))?;
         drop(permit);
@@ -4412,7 +4466,7 @@ impl Connection {
             .collect();
         let mut sent = 0;
         while let Some(rows) = {
-            let _permit = self.link.admit(&self.session).await?;
+            let _permit = admit_link!(self.link, &self.session);
             let session = &self.session;
             run_sync(|| session.copy_out_rows(&mut copy))?
         } {
@@ -4503,7 +4557,7 @@ impl Connection {
                 }
             }
             if at_end || copy.ready_bytes().is_none_or(|n| n >= COPY_CHUNK_BYTES) {
-                let _permit = self.link.admit(&self.session).await?;
+                let _permit = admit_link!(self.link, &self.session);
                 let session = &mut self.session;
                 copied += run_sync(|| session.copy_rows(&mut copy))?;
             }
@@ -4929,8 +4983,10 @@ mod tests {
                     drains: true,
                 },
                 tracker,
-                admission: None,
-                admission_branch_id: Arc::from("main"),
+                gate: AdmissionGate {
+                    admission: None,
+                    branch_id: Arc::from("main"),
+                },
                 idle_from: Some(settled),
             },
             session,

@@ -366,7 +366,7 @@ impl Session {
     /// waits for the disk if the client gets to know that the statement succeeded.
     pub(super) fn save_unsaved_sequences(&mut self, wait: bool) -> SqlResult<()> {
         match self.stage_sequences()? {
-            Some(staged) if wait => Ok(staged.wait()?),
+            Some(staged) if wait => self.wait_or_defer_wal_sync(staged),
             _ => Ok(()),
         }
     }

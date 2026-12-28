@@ -5,26 +5,32 @@
 //! storage/row/table locks.
 //!
 //! Key properties:
-//! - **Zero-overhead protected hot path:** `BranchTier::Protected` queries (e.g. `main`) never
-//!   queue or acquire a mutex — they increment an atomic counter on entry and decrement it on drop.
-//! - **Work-conserving burst:** When no `Protected` query is active, `Standard` branches burst up
-//!   to `standard_burst_slots` (default: host CPU count) globally, bounded per branch by
-//!   `max_active_queries_per_standard_branch` (default: `4`).
-//! - **Dynamic prod protection:** Whenever `protected_active > 0`, the global `Standard` budget
-//!   collapses to `standard_contended_slots` (default: `(cores / 4).max(1)`), and `Standard`
-//!   parallel scans yield multi-core worker threads via `protected_active_counter()`.
+//! - **Low-overhead protected hot path:** `BranchTier::Protected` queries (e.g. `main`) never
+//!   queue, clone an `Arc`, or acquire a mutex — they increment a cache-line-isolated atomic
+//!   counter on entry and decrement it on drop.
+//! - **Fair per-branch FIFO with branch round-robin:** Each `Standard` branch has its own FIFO
+//!   waiter queue, and freed slots visit queued branches in turn so a branch at its per-branch cap
+//!   never blocks other branches. Newcomers do not pass waiting queries.
+//! - **Direct 1-for-1 slot handoff (no broadcast):** Releasing a slot directly transfers an
+//!   `AdmissionPermit` to the next eligible waiter over a `oneshot` channel. If that waiter is
+//!   cancelled, times out, or drops its future before or after `send`, dropping the `AdmissionPermit`
+//!   automatically passes the slot to the next eligible waiter.
+//! - **Work-conserving burst & dynamic prod protection:** When `protected_active == 0`, `Standard`
+//!   branches burst up to `standard_burst_slots` (default: host CPU count) globally, bounded per
+//!   branch by `max_active_queries_per_standard_branch` (default: `4`). While `protected_active > 0`,
+//!   the global `Standard` budget collapses to `standard_contended_slots` (default: `(cores / 4).max(1)`).
 //! - **CockroachDB-style lock-holder bypass:** Any session already holding locks or staged writes
 //!   in an open transaction bypasses queuing immediately so it finishes and releases locks with
 //!   zero priority inversion.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use kvist_sql::{BranchTier, Interrupt, SqlError, transaction_timeout_error};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 /// Default maximum concurrent queries allowed per `BranchTier::Standard` branch when admission is
 /// enabled.
@@ -112,22 +118,77 @@ pub enum AdmissionError {
     Revoked(&'static str),
 }
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+struct Waiter {
+    id: u64,
+    tx: oneshot::Sender<AdmissionPermit>,
+}
+
 #[derive(Default)]
 struct StandardState {
     standard_active: usize,
+    queued_count: usize,
     per_branch: HashMap<Arc<str>, usize>,
+    /// Per-branch FIFO queues of waiting Standard queries.
+    queues: HashMap<Arc<str>, VecDeque<Waiter>>,
+    /// Round-robin ring of branches that have at least one queued waiter.
+    /// Invariant: a branch appears at most once, and iff `queues.get(b)` is non-empty.
+    branch_order: VecDeque<Arc<str>>,
+    next_waiter_id: u64,
+}
+
+enum Grants {
+    Empty,
+    One(oneshot::Sender<AdmissionPermit>, AdmissionPermit),
+    Many(Vec<(oneshot::Sender<AdmissionPermit>, AdmissionPermit)>),
+}
+
+impl Grants {
+    fn push(&mut self, tx: oneshot::Sender<AdmissionPermit>, permit: AdmissionPermit) {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Empty => *self = Self::One(tx, permit),
+            Self::One(tx0, p0) => *self = Self::Many(vec![(tx0, p0), (tx, permit)]),
+            Self::Many(mut v) => {
+                v.push((tx, permit));
+                *self = Self::Many(v);
+            }
+        }
+    }
+
+    fn dispatch(self) {
+        match self {
+            Self::Empty => {}
+            Self::One(tx, permit) => {
+                // If the receiver closed between `is_closed()` and `send()`, dropping the returned
+                // `AdmissionPermit` outside the mutex re-acquires `state` and hands the slot on.
+                if let Err(permit) = tx.send(permit) {
+                    drop(permit);
+                }
+            }
+            Self::Many(list) => {
+                for (tx, permit) in list {
+                    if let Err(permit) = tx.send(permit) {
+                        drop(permit);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Shared async priority admission scheduler across branches of a server or project.
 pub struct QueryAdmission {
     config: AdmissionConfig,
-    protected_active: Arc<AtomicUsize>,
+    /// Isolated cache line so Protected increments never false-share with Standard state.
+    protected_active: CachePadded<Arc<AtomicUsize>>,
+    /// Isolated cache line so Protected's drop check (`standard_queued == 0`) stays in L1.
+    standard_queued: CachePadded<AtomicUsize>,
     standard_active: AtomicUsize,
-    standard_queued: AtomicUsize,
     standard_throttled_total: AtomicU64,
     lock_bypass_total: AtomicU64,
     state: Mutex<StandardState>,
-    notify: Notify,
 }
 
 impl Default for QueryAdmission {
@@ -140,13 +201,12 @@ impl QueryAdmission {
     pub fn new(config: AdmissionConfig) -> Self {
         Self {
             config: config.normalized(),
-            protected_active: Arc::new(AtomicUsize::new(0)),
+            protected_active: CachePadded(Arc::new(AtomicUsize::new(0))),
+            standard_queued: CachePadded(AtomicUsize::new(0)),
             standard_active: AtomicUsize::new(0),
-            standard_queued: AtomicUsize::new(0),
             standard_throttled_total: AtomicU64::new(0),
             lock_bypass_total: AtomicU64::new(0),
             state: Mutex::new(StandardState::default()),
-            notify: Notify::new(),
         }
     }
 
@@ -158,15 +218,15 @@ impl QueryAdmission {
     /// [`Interrupt::set_protected_active_counter`] so `Standard` scans yield parallel threads
     /// whenever a protected branch is active.
     pub fn protected_active_counter(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.protected_active)
+        Arc::clone(&self.protected_active.0)
     }
 
     /// Lightweight lock-free snapshot of admission counters.
     pub fn stats(&self) -> AdmissionStats {
         AdmissionStats {
-            protected_active: self.protected_active.load(Ordering::Relaxed),
+            protected_active: self.protected_active.0.load(Ordering::Relaxed),
             standard_active: self.standard_active.load(Ordering::Relaxed),
-            standard_queued: self.standard_queued.load(Ordering::Relaxed),
+            standard_queued: self.standard_queued.0.load(Ordering::Relaxed),
             standard_throttled_total: self.standard_throttled_total.load(Ordering::Relaxed),
             lock_bypass_total: self.lock_bypass_total.load(Ordering::Relaxed),
         }
@@ -175,10 +235,45 @@ impl QueryAdmission {
     /// O(1) lock-free admission for `BranchTier::Protected` queries (never waits).
     #[inline]
     pub fn acquire_protected(self: &Arc<Self>) -> AdmissionPermit {
-        self.protected_active.fetch_add(1, Ordering::SeqCst);
+        self.enter_protected();
         AdmissionPermit {
             admission: Arc::clone(self),
             kind: PermitKind::Protected,
+        }
+    }
+
+    /// Zero-`Arc`-clone borrowed admission for `BranchTier::Protected` queries on the wire hot path.
+    #[inline]
+    pub(crate) fn acquire_protected_fast<'a>(self: &'a Arc<Self>) -> FastPermit<'a> {
+        self.enter_protected();
+        FastPermit::Protected(self)
+    }
+
+    #[inline]
+    fn enter_protected(&self) {
+        // Entry only raises `protected_active` and never reads `standard_queued`. A Standard query
+        // racing on the 0 -> 1 edge may observe 0 and take one burst slot, which is equivalent to
+        // entering immediately before this Protected query; no wake-up can be lost.
+        self.protected_active.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn exit_protected(self: &Arc<Self>) {
+        // Release pairs with any subsequent Acquire/SeqCst observation; only the 1 -> 0 transition
+        // can raise the global Standard budget from `contended` back to `burst`.
+        let prev = self.protected_active.0.fetch_sub(1, Ordering::Release);
+        if prev == 1 {
+            // Dekker Store-Load barrier paired with `fence(SeqCst)` in `enqueue_standard` between
+            // `standard_queued.fetch_add(1, Relaxed)` and re-reading `protected_active`. Because
+            // both `SeqCst` fences sit in the single total `SeqCst` order:
+            //   (a) if this fence precedes the waiter's fence, the waiter sees `protected_active == 0`
+            //       and claims a burst slot immediately;
+            //   (b) if the waiter's fence precedes this fence, we see `standard_queued > 0` below
+            //       and wake as many queued waiters as now fit under `burst`.
+            fence(Ordering::SeqCst);
+            if self.standard_queued.0.load(Ordering::Relaxed) > 0 {
+                self.wake_eligible();
+            }
         }
     }
 
@@ -192,56 +287,160 @@ impl QueryAdmission {
         }
     }
 
-    /// Non-blocking attempt to acquire a `BranchTier::Standard` execution slot.
-    pub fn try_acquire_standard(self: &Arc<Self>, branch_id: &str) -> Option<AdmissionPermit> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let budget = self.effective_standard_budget();
+    /// Zero-`Arc`-clone borrowed lock-holder bypass on the wire hot path.
+    #[inline]
+    pub(crate) fn acquire_lock_bypass_fast(&self) -> FastPermit<'static> {
+        self.lock_bypass_total.fetch_add(1, Ordering::Relaxed);
+        FastPermit::LockBypass
+    }
+
+    #[inline]
+    fn effective_standard_budget(&self) -> usize {
+        if self.protected_active.0.load(Ordering::Relaxed) > 0 {
+            self.config.standard_contended_slots
+        } else {
+            self.config.standard_burst_slots
+        }
+    }
+
+    /// Pop and grant one eligible queued waiter in branch round-robin order.
+    fn grant_one_locked(
+        self: &Arc<Self>,
+        state: &mut StandardState,
+        budget: usize,
+    ) -> Option<(oneshot::Sender<AdmissionPermit>, AdmissionPermit)> {
         if state.standard_active >= budget {
             return None;
         }
+        let branches_to_try = state.branch_order.len();
+        for _ in 0..branches_to_try {
+            let branch = state.branch_order.pop_front()?;
+            let Some(q) = state.queues.get_mut(&branch) else {
+                continue;
+            };
+            while q.front().is_some_and(|w| w.tx.is_closed()) {
+                q.pop_front();
+                state.queued_count -= 1;
+                self.standard_queued
+                    .0
+                    .store(state.queued_count, Ordering::Relaxed);
+            }
+            if q.is_empty() {
+                state.queues.remove(&branch);
+                continue;
+            }
+            let branch_active = state.per_branch.get(&branch).copied().unwrap_or(0);
+            if branch_active >= self.config.max_active_queries_per_standard_branch {
+                state.branch_order.push_back(branch);
+                continue;
+            }
+            let waiter = q.pop_front().unwrap();
+            state.queued_count -= 1;
+            self.standard_queued
+                .0
+                .store(state.queued_count, Ordering::Relaxed);
+            if q.is_empty() {
+                state.queues.remove(&branch);
+            } else {
+                state.branch_order.push_back(Arc::clone(&branch));
+            }
+            if let Some(count) = state.per_branch.get_mut(&branch) {
+                *count += 1;
+            } else {
+                state.per_branch.insert(Arc::clone(&branch), 1);
+            }
+            state.standard_active += 1;
+            self.standard_active
+                .store(state.standard_active, Ordering::Relaxed);
+            let permit = AdmissionPermit {
+                admission: Arc::clone(self),
+                kind: PermitKind::Standard { branch_id: branch },
+            };
+            return Some((waiter.tx, permit));
+        }
+        None
+    }
+
+    /// Grant as many eligible queued waiters as fit under `budget`.
+    fn grant_eligible_locked(self: &Arc<Self>, state: &mut StandardState, budget: usize) -> Grants {
+        let mut grants = Grants::Empty;
+        while let Some((tx, permit)) = self.grant_one_locked(state, budget) {
+            grants.push(tx, permit);
+        }
+        grants
+    }
+
+    fn wake_eligible(self: &Arc<Self>) {
+        let grants = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let budget = self.effective_standard_budget();
+            self.grant_eligible_locked(&mut state, budget)
+        };
+        grants.dispatch();
+    }
+
+    /// Try to acquire a Standard slot without waiting, never barging ahead of queued waiters.
+    fn try_acquire_standard_locked(
+        self: &Arc<Self>,
+        state: &mut StandardState,
+        branch_id: &Arc<str>,
+    ) -> (bool, Grants) {
+        let budget = self.effective_standard_budget();
+        let mut grants = Grants::Empty;
+        // If budget opened (e.g. Protected just went idle), serve earlier waiters first.
+        if !state.branch_order.is_empty() && state.standard_active < budget {
+            grants = self.grant_eligible_locked(state, budget);
+        }
+        if state.standard_active >= budget {
+            return (false, grants);
+        }
+        // Newcomers must not pass queued waiters on the same branch.
+        if let Some(q) = state.queues.get_mut(branch_id) {
+            while q.front().is_some_and(|w| w.tx.is_closed()) {
+                q.pop_front();
+                state.queued_count -= 1;
+                self.standard_queued
+                    .0
+                    .store(state.queued_count, Ordering::Relaxed);
+            }
+            if !q.is_empty() {
+                return (false, grants);
+            }
+            state.queues.remove(branch_id);
+            state.branch_order.retain(|b| b != branch_id);
+        }
         let branch_active = state.per_branch.get(branch_id).copied().unwrap_or(0);
         if branch_active >= self.config.max_active_queries_per_standard_branch {
-            return None;
+            return (false, grants);
         }
-        let key = if let Some((existing, count)) = state.per_branch.get_key_value(branch_id) {
-            let key = Arc::clone(existing);
-            let next = *count + 1;
-            state.per_branch.insert(Arc::clone(&key), next);
-            key
+        if let Some(count) = state.per_branch.get_mut(branch_id) {
+            *count += 1;
         } else {
-            let key: Arc<str> = Arc::from(branch_id);
-            state.per_branch.insert(Arc::clone(&key), 1);
-            key
-        };
+            state.per_branch.insert(Arc::clone(branch_id), 1);
+        }
         state.standard_active += 1;
         self.standard_active
             .store(state.standard_active, Ordering::Relaxed);
-        Some(AdmissionPermit {
-            admission: Arc::clone(self),
-            kind: PermitKind::Standard { branch_id: key },
-        })
+        (true, grants)
     }
 
-    /// Non-blocking attempt to acquire a `BranchTier::Standard` slot using a pre-allocated branch
-    /// key (zero heap allocation on the hot path).
+    /// Non-blocking attempt to acquire a `BranchTier::Standard` execution slot.
+    pub fn try_acquire_standard(self: &Arc<Self>, branch_id: &str) -> Option<AdmissionPermit> {
+        let key: Arc<str> = Arc::from(branch_id);
+        self.try_acquire_standard_arc(&key)
+    }
+
+    /// Non-blocking attempt to acquire an owned `BranchTier::Standard` slot.
     pub(crate) fn try_acquire_standard_arc(
         self: &Arc<Self>,
         branch_id: &Arc<str>,
     ) -> Option<AdmissionPermit> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let budget = self.effective_standard_budget();
-        if state.standard_active >= budget {
-            return None;
-        }
-        let branch_active = state.per_branch.get(branch_id).copied().unwrap_or(0);
-        if branch_active >= self.config.max_active_queries_per_standard_branch {
-            return None;
-        }
-        *state.per_branch.entry(Arc::clone(branch_id)).or_insert(0) += 1;
-        state.standard_active += 1;
-        self.standard_active
-            .store(state.standard_active, Ordering::Relaxed);
-        Some(AdmissionPermit {
+        let (acquired, grants) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.try_acquire_standard_locked(&mut state, branch_id)
+        };
+        grants.dispatch();
+        acquired.then(|| AdmissionPermit {
             admission: Arc::clone(self),
             kind: PermitKind::Standard {
                 branch_id: Arc::clone(branch_id),
@@ -249,23 +448,51 @@ impl QueryAdmission {
         })
     }
 
+    /// Zero-`Arc`-clone borrowed Standard fast-path acquisition when a slot is immediately free.
     #[inline]
-    fn effective_standard_budget(&self) -> usize {
-        if self.protected_active.load(Ordering::SeqCst) > 0 {
-            self.config.standard_contended_slots
-        } else {
-            self.config.standard_burst_slots
-        }
+    pub(crate) fn try_acquire_standard_fast<'a>(
+        self: &'a Arc<Self>,
+        branch_id: &'a Arc<str>,
+    ) -> Option<FastPermit<'a>> {
+        let (acquired, grants) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.try_acquire_standard_locked(&mut state, branch_id)
+        };
+        grants.dispatch();
+        acquired.then(|| FastPermit::Standard(self, branch_id))
+    }
+
+    fn release_standard(self: &Arc<Self>, branch_id: &str) {
+        let grants = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.standard_active = state.standard_active.saturating_sub(1);
+            self.standard_active
+                .store(state.standard_active, Ordering::Relaxed);
+            if let Some(count) = state.per_branch.get_mut(branch_id) {
+                if *count <= 1 {
+                    state.per_branch.remove(branch_id);
+                } else {
+                    *count -= 1;
+                }
+            }
+            if state.branch_order.is_empty() {
+                Grants::Empty
+            } else {
+                let budget = self.effective_standard_budget();
+                self.grant_eligible_locked(&mut state, budget)
+            }
+        };
+        grants.dispatch();
     }
 
     /// Acquire an execution permit asynchronously before entering `tokio::task::block_in_place`.
     ///
     /// - `BranchTier::Protected` returns immediately in O(1) without touching a mutex.
     /// - `holds_locks == true` bypasses standard queuing immediately (zero priority inversion).
-    /// - `BranchTier::Standard` waits asynchronously until both its per-branch cap and the global
-    ///   standard budget have capacity, respecting `statement_timeout`, `transaction_timeout`
-    ///   (`25P04`), `CancelKey` (`57014`), `Interrupt::terminate` (`57P01`), and `shutdown`
-    ///   (`57P01`).
+    /// - `BranchTier::Standard` waits asynchronously in strict per-branch FIFO order (with
+    ///   round-robin across branches) until both its per-branch cap and the global standard budget
+    ///   have capacity, respecting `statement_timeout`, `transaction_timeout` (`25P04`),
+    ///   `CancelKey` (`57014`), `Interrupt::terminate` (`57P01`), and `shutdown` (`57P01`).
     #[allow(clippy::too_many_arguments)]
     pub async fn acquire<F>(
         self: &Arc<Self>,
@@ -286,10 +513,10 @@ impl QueryAdmission {
         if holds_locks {
             return Ok(self.acquire_lock_bypass());
         }
-        if let Some(permit) = self.try_acquire_standard(branch_id) {
+        let key: Arc<str> = Arc::from(branch_id);
+        if let Some(permit) = self.try_acquire_standard_arc(&key) {
             return Ok(permit);
         }
-        let key: Arc<str> = Arc::from(branch_id);
         self.acquire_standard_queued(
             &key,
             interrupt,
@@ -301,39 +528,7 @@ impl QueryAdmission {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn acquire_arc<F>(
-        self: &Arc<Self>,
-        branch_id: &Arc<str>,
-        tier: BranchTier,
-        holds_locks: bool,
-        interrupt: &Interrupt,
-        statement_timeout: Option<Duration>,
-        transaction_deadline: Option<Instant>,
-        shutdown: F,
-    ) -> Result<AdmissionPermit, AdmissionError>
-    where
-        F: Future<Output = &'static str>,
-    {
-        if tier == BranchTier::Protected {
-            return Ok(self.acquire_protected());
-        }
-        if holds_locks {
-            return Ok(self.acquire_lock_bypass());
-        }
-        if let Some(permit) = self.try_acquire_standard_arc(branch_id) {
-            return Ok(permit);
-        }
-        self.acquire_standard_queued(
-            branch_id,
-            interrupt,
-            statement_timeout,
-            transaction_deadline,
-            shutdown,
-        )
-        .await
-    }
-
-    async fn acquire_standard_queued<F>(
+    pub(crate) async fn acquire_standard_queued<F>(
         self: &Arc<Self>,
         branch_id: &Arc<str>,
         interrupt: &Interrupt,
@@ -379,23 +574,114 @@ impl QueryAdmission {
             return Err(deadline_err(kind));
         }
 
-        self.standard_throttled_total
-            .fetch_add(1, Ordering::Relaxed);
-
-        struct QueueGuard<'a>(&'a AtomicUsize);
-        impl Drop for QueueGuard<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-        self.standard_queued.fetch_add(1, Ordering::SeqCst);
-        let _queue_guard = QueueGuard(&self.standard_queued);
-
         let cancel_notify = Arc::new(Notify::new());
         let wake_notify = Arc::clone(&cancel_notify);
         let wait_guard = interrupt.begin_queued_wait(Arc::new(move || {
             wake_notify.notify_waiters();
         }));
+
+        // Re-check interrupt after registering the cancel callback so a cancel racing with
+        // registration is never missed.
+        if let Err(err) = interrupt.check() {
+            return Err(AdmissionError::Sql(err));
+        }
+
+        let (tx, mut rx) = oneshot::channel::<AdmissionPermit>();
+        let (waiter_id, immediate, grants) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (acquired, mut grants) = self.try_acquire_standard_locked(&mut state, branch_id);
+            if acquired {
+                (0u64, true, grants)
+            } else {
+                let id = state.next_waiter_id;
+                state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
+                let q = state.queues.entry(Arc::clone(branch_id)).or_default();
+                let was_empty = q.is_empty();
+                q.push_back(Waiter { id, tx });
+                if was_empty {
+                    state.branch_order.push_back(Arc::clone(branch_id));
+                }
+                state.queued_count += 1;
+                self.standard_queued
+                    .0
+                    .store(state.queued_count, Ordering::Relaxed);
+                self.standard_throttled_total
+                    .fetch_add(1, Ordering::Relaxed);
+                // Dekker barrier paired with `exit_protected`: ensures either Protected sees
+                // `standard_queued > 0` or we observe `protected_active == 0` below.
+                fence(Ordering::SeqCst);
+                let budget = self.effective_standard_budget();
+                if state.standard_active < budget {
+                    let extra = self.grant_eligible_locked(&mut state, budget);
+                    match extra {
+                        Grants::Empty => {}
+                        Grants::One(t, p) => grants.push(t, p),
+                        Grants::Many(v) => {
+                            for (t, p) in v {
+                                grants.push(t, p);
+                            }
+                        }
+                    }
+                }
+                (id, false, grants)
+            }
+        };
+        grants.dispatch();
+
+        if immediate {
+            let permit = AdmissionPermit {
+                admission: Arc::clone(self),
+                kind: PermitKind::Standard {
+                    branch_id: Arc::clone(branch_id),
+                },
+            };
+            if let Err(err) = wait_guard.finish() {
+                drop(permit);
+                return Err(AdmissionError::Sql(err));
+            }
+            return Ok(permit);
+        }
+
+        struct QueueGuard<'a> {
+            admission: &'a Arc<QueryAdmission>,
+            branch_id: &'a Arc<str>,
+            waiter_id: u64,
+            received: bool,
+        }
+        impl Drop for QueueGuard<'_> {
+            fn drop(&mut self) {
+                if !self.received {
+                    let mut state = self
+                        .admission
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some((removed, empty)) = state.queues.get_mut(self.branch_id).map(|q| {
+                        let before = q.len();
+                        q.retain(|w| w.id != self.waiter_id);
+                        (before - q.len(), q.is_empty())
+                    }) {
+                        if removed > 0 {
+                            state.queued_count -= removed;
+                            self.admission
+                                .standard_queued
+                                .0
+                                .store(state.queued_count, Ordering::Relaxed);
+                        }
+                        if empty {
+                            state.queues.remove(self.branch_id);
+                            state.branch_order.retain(|b| b != self.branch_id);
+                        }
+                    }
+                }
+            }
+        }
+        let mut queue_guard = QueueGuard {
+            admission: self,
+            branch_id,
+            waiter_id,
+            received: false,
+        };
 
         tokio::pin!(shutdown);
         let deadline_sleep = async {
@@ -418,20 +704,6 @@ impl QueryAdmission {
                 return Err(deadline_err(kind));
             }
 
-            // Register on `self.notify` BEFORE checking `state` and `protected_active` so no
-            // concurrent `AdmissionPermit::drop` wakeup can be missed.
-            let slot_fut = self.notify.notified();
-            tokio::pin!(slot_fut);
-            slot_fut.as_mut().enable();
-
-            if let Some(permit) = self.try_acquire_standard_arc(branch_id) {
-                if let Err(err) = wait_guard.finish() {
-                    drop(permit);
-                    return Err(AdmissionError::Sql(err));
-                }
-                return Ok(permit);
-            }
-
             tokio::select! {
                 biased;
                 reason = &mut shutdown => return Err(AdmissionError::Revoked(reason)),
@@ -443,7 +715,15 @@ impl QueryAdmission {
                         return Err(deadline_err(kind));
                     }
                 }
-                () = &mut slot_fut => {}
+                res = &mut rx => {
+                    queue_guard.received = true;
+                    let permit = res.expect("admission waiter sender closed while waiting");
+                    if let Err(err) = wait_guard.finish() {
+                        drop(permit);
+                        return Err(AdmissionError::Sql(err));
+                    }
+                    return Ok(permit);
+                }
             }
         }
     }
@@ -455,8 +735,8 @@ enum PermitKind {
     Standard { branch_id: Arc<str> },
 }
 
-/// Panic-safe RAII permit returned by [`QueryAdmission::acquire`]. Releases the slot and wakes
-/// queued waiters on drop.
+/// Panic-safe RAII permit returned by [`QueryAdmission::acquire`]. Releases the slot and wakes the
+/// next eligible waiter on drop.
 pub struct AdmissionPermit {
     admission: Arc<QueryAdmission>,
     kind: PermitKind,
@@ -473,39 +753,42 @@ impl AdmissionPermit {
 impl Drop for AdmissionPermit {
     fn drop(&mut self) {
         match &self.kind {
-            PermitKind::Protected => {
-                let prev = self
-                    .admission
-                    .protected_active
-                    .fetch_sub(1, Ordering::SeqCst);
-                if prev == 1 && self.admission.standard_queued.load(Ordering::SeqCst) > 0 {
-                    self.admission.notify.notify_waiters();
-                }
-            }
+            PermitKind::Protected => self.admission.exit_protected(),
             PermitKind::LockBypass => {}
-            PermitKind::Standard { branch_id } => {
-                {
-                    let mut state = self
-                        .admission
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    state.standard_active = state.standard_active.saturating_sub(1);
-                    self.admission
-                        .standard_active
-                        .store(state.standard_active, Ordering::Relaxed);
-                    if let Some(count) = state.per_branch.get_mut(branch_id) {
-                        if *count <= 1 {
-                            state.per_branch.remove(branch_id);
-                        } else {
-                            *count -= 1;
-                        }
-                    }
-                }
-                if self.admission.standard_queued.load(Ordering::SeqCst) > 0 {
-                    self.admission.notify.notify_waiters();
-                }
-            }
+            PermitKind::Standard { branch_id } => self.admission.release_standard(branch_id),
+        }
+    }
+}
+
+/// Zero-`Arc`-clone permit used inside `kvist-wire` for fast uncontended paths (`Protected`,
+/// `LockBypass`, uncontended `Standard`), wrapping an owned [`AdmissionPermit`] only when a
+/// `Standard` query had to wait in the queue.
+pub(crate) enum FastPermit<'a> {
+    Protected(&'a Arc<QueryAdmission>),
+    LockBypass,
+    Standard(&'a Arc<QueryAdmission>, &'a Arc<str>),
+    Owned(AdmissionPermit),
+}
+
+impl FastPermit<'_> {
+    #[inline]
+    pub fn is_protected(&self) -> bool {
+        match self {
+            Self::Protected(_) => true,
+            Self::Owned(p) => p.is_protected(),
+            Self::LockBypass | Self::Standard(_, _) => false,
+        }
+    }
+}
+
+impl Drop for FastPermit<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        match self {
+            Self::Protected(adm) => adm.exit_protected(),
+            Self::LockBypass => {}
+            Self::Standard(adm, branch_id) => adm.release_standard(branch_id),
+            Self::Owned(_) => {}
         }
     }
 }
@@ -778,5 +1061,343 @@ mod tests {
         assert!(i2.check().is_ok());
 
         drop(holder);
+    }
+
+    #[tokio::test]
+    async fn fifo_within_branch_and_no_barging() {
+        let admission = Arc::new(QueryAdmission::new(AdmissionConfig {
+            max_active_queries_per_standard_branch: 1,
+            standard_burst_slots: 2,
+            standard_contended_slots: 1,
+        }));
+        let holder = admission.try_acquire_standard("dev").unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+
+        let mut tasks = Vec::new();
+        for idx in 0..8usize {
+            let adm = Arc::clone(&admission);
+            let ord = Arc::clone(&order);
+            let task = tokio::spawn(async move {
+                let i = Interrupt::default();
+                let permit = adm
+                    .acquire(
+                        "dev",
+                        BranchTier::Standard,
+                        false,
+                        &i,
+                        Some(Duration::from_secs(2)),
+                        None,
+                        std::future::pending(),
+                    )
+                    .await
+                    .unwrap();
+                ord.lock().unwrap().push(idx);
+                drop(permit);
+            });
+            // Ensure strict enqueue ordering 0..8.
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while admission.stats().standard_queued < idx + 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            tasks.push(task);
+        }
+
+        // A newcomer must not barge ahead of queued waiters even though global burst = 2.
+        assert!(admission.try_acquire_standard("dev").is_none());
+
+        drop(holder);
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), (0..8).collect::<Vec<_>>());
+        assert_eq!(admission.stats().standard_active, 0);
+        assert_eq!(admission.stats().standard_queued, 0);
+    }
+
+    #[tokio::test]
+    async fn round_robin_across_branches_and_capped_branch_never_blocks_others() {
+        // Global burst = 2, per-branch cap = 1.
+        let admission = Arc::new(QueryAdmission::new(AdmissionConfig {
+            max_active_queries_per_standard_branch: 1,
+            standard_burst_slots: 2,
+            standard_contended_slots: 1,
+        }));
+        let hold_a = admission.try_acquire_standard("a").unwrap();
+        let hold_b = admission.try_acquire_standard("b").unwrap();
+
+        // Queue 3 waiters on branch A (at its cap 1) BEFORE branch C arrives.
+        let mut a_tasks = Vec::new();
+        for _ in 0..3 {
+            let adm = Arc::clone(&admission);
+            a_tasks.push(tokio::spawn(async move {
+                let i = Interrupt::default();
+                adm.acquire(
+                    "a",
+                    BranchTier::Standard,
+                    false,
+                    &i,
+                    Some(Duration::from_secs(2)),
+                    None,
+                    std::future::pending(),
+                )
+                .await
+                .unwrap()
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while admission.stats().standard_queued < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Queue 1 waiter on branch C (0 active < cap 1).
+        let adm_c = Arc::clone(&admission);
+        let c_task = tokio::spawn(async move {
+            let i = Interrupt::default();
+            adm_c
+                .acquire(
+                    "c",
+                    BranchTier::Standard,
+                    false,
+                    &i,
+                    Some(Duration::from_secs(2)),
+                    None,
+                    std::future::pending(),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while admission.stats().standard_queued < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Release B's slot while A is STILL holding its cap-1 slot: C must wake immediately!
+        drop(hold_b);
+        let c_permit = tokio::time::timeout(Duration::from_secs(1), c_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admission.stats().standard_active, 2);
+
+        drop((hold_a, c_permit));
+        for t in a_tasks {
+            let p = tokio::time::timeout(Duration::from_secs(1), t)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(p);
+        }
+        assert_eq!(admission.stats().standard_active, 0);
+        assert_eq!(admission.stats().standard_queued, 0);
+    }
+
+    #[tokio::test]
+    async fn protected_idle_wakes_all_newly_fitting_waiters_and_cancelled_handoff_passes_slot() {
+        let admission = Arc::new(QueryAdmission::new(AdmissionConfig {
+            max_active_queries_per_standard_branch: 2,
+            standard_burst_slots: 4,
+            standard_contended_slots: 1,
+        }));
+        let prot = admission.acquire_protected();
+        let hold = admission.try_acquire_standard("b0").unwrap();
+
+        // Queue 4 waiters across b1, b2, b3, b4 while main holds standard budget to 1.
+        // Cancel waiter 0 right before releasing `prot` so slot handoff must skip / pass on to all
+        // 3 remaining waiters (raising standard_active from 1 -> 4).
+        let intr0 = Arc::new(Interrupt::default());
+        let mut waiters = Vec::new();
+        for idx in 0..4usize {
+            let adm = Arc::clone(&admission);
+            let intr = if idx == 0 {
+                Arc::clone(&intr0)
+            } else {
+                Arc::new(Interrupt::default())
+            };
+            let branch = format!("b{}", idx + 1);
+            waiters.push(tokio::spawn(async move {
+                adm.acquire(
+                    &branch,
+                    BranchTier::Standard,
+                    false,
+                    &intr,
+                    Some(Duration::from_secs(2)),
+                    None,
+                    std::future::pending(),
+                )
+                .await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while admission.stats().standard_queued < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Cancel waiter 0 and immediately release protected permit in the same turn.
+        assert!(intr0.cancel());
+        drop(prot);
+
+        let r0 = tokio::time::timeout(Duration::from_secs(1), waiters.remove(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r0.is_err(), "cancelled waiter must fail");
+
+        let mut held = vec![hold];
+        for w in waiters {
+            let p = tokio::time::timeout(Duration::from_secs(1), w)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            held.push(p);
+        }
+        assert_eq!(admission.stats().standard_active, 4);
+        drop(held);
+        assert_eq!(admission.stats().standard_active, 0);
+        assert_eq!(admission.stats().standard_queued, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn randomized_model_never_loses_wakeup_or_violates_caps() {
+        let cfg = AdmissionConfig {
+            max_active_queries_per_standard_branch: 2,
+            standard_burst_slots: 4,
+            standard_contended_slots: 1,
+        };
+        let admission = Arc::new(QueryAdmission::new(cfg));
+        let branches = ["b0", "b1", "b2", "b3"];
+
+        // Background protected traffic toggling busy/idle while standard waiters queue & cancel.
+        let stop_prot = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let adm_p = Arc::clone(&admission);
+        let stop_p = Arc::clone(&stop_prot);
+        let prot_task = tokio::spawn(async move {
+            let mut rng = 0x1234_5678_9abc_def0u64;
+            while !stop_p.load(Ordering::Relaxed) {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let p = adm_p.acquire_protected();
+                let us = (rng % 400) + 50;
+                tokio::time::sleep(Duration::from_micros(us)).await;
+                drop(p);
+                let gap = (rng >> 16) % 300;
+                tokio::time::sleep(Duration::from_micros(gap)).await;
+            }
+        });
+
+        let mut handles = Vec::new();
+        for wid in 0..32u64 {
+            let adm = Arc::clone(&admission);
+            handles.push(tokio::spawn(async move {
+                let mut rng = wid
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                for _ in 0..25 {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let branch = branches[(rng as usize) % branches.len()];
+                    let action = (rng >> 8) % 10;
+                    let intr = Arc::new(Interrupt::default());
+                    let timeout = if action == 0 {
+                        Some(Duration::from_micros((rng % 300) + 10))
+                    } else {
+                        Some(Duration::from_secs(5))
+                    };
+                    let (sh_tx, mut sh_rx) = tokio::sync::watch::channel(false);
+
+                    // Occasionally cancel or trigger shutdown concurrently with slot handoff.
+                    if action == 1 {
+                        let i2 = Arc::clone(&intr);
+                        let delay = Duration::from_micros((rng >> 16) % 400);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(delay).await;
+                            let _ = i2.cancel();
+                        });
+                    } else if action == 2 {
+                        let delay = Duration::from_micros((rng >> 16) % 400);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(delay).await;
+                            let _ = sh_tx.send(true);
+                        });
+                    }
+
+                    let res = if action == 3 {
+                        // Drop future mid-wait on a short timeout wrapper.
+                        match tokio::time::timeout(
+                            Duration::from_micros((rng % 200) + 10),
+                            adm.acquire(
+                                branch,
+                                BranchTier::Standard,
+                                false,
+                                &intr,
+                                timeout,
+                                None,
+                                std::future::pending(),
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => continue,
+                        }
+                    } else {
+                        adm.acquire(
+                            branch,
+                            BranchTier::Standard,
+                            false,
+                            &intr,
+                            timeout,
+                            None,
+                            async move {
+                                let _ = sh_rx.changed().await;
+                                "revoked"
+                            },
+                        )
+                        .await
+                    };
+
+                    if let Ok(permit) = res {
+                        let st = adm.stats();
+                        assert!(
+                            st.standard_active <= cfg.standard_burst_slots,
+                            "burst cap exceeded: {st:?}"
+                        );
+                        tokio::time::sleep(Duration::from_micros((rng >> 24) % 250)).await;
+                        drop(permit);
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            tokio::time::timeout(Duration::from_secs(10), h)
+                .await
+                .expect("randomized admission model hung (lost wakeup!)")
+                .unwrap();
+        }
+        stop_prot.store(true, Ordering::Relaxed);
+        prot_task.await.unwrap();
+
+        let final_stats = admission.stats();
+        assert_eq!(final_stats.protected_active, 0);
+        assert_eq!(final_stats.standard_active, 0);
+        assert_eq!(final_stats.standard_queued, 0);
+        let st = admission.state.lock().unwrap();
+        assert!(st.per_branch.is_empty());
+        assert!(st.queues.is_empty());
+        assert!(st.branch_order.is_empty());
     }
 }

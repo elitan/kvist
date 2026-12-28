@@ -3471,6 +3471,8 @@ impl Session {
             fork: RefCell::default(),
             is_fork: true,
             notices: Arc::clone(&self.notices),
+            defer_wal_sync: false,
+            pending_wal_sync: None,
         }))
     }
 
