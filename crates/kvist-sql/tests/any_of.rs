@@ -398,6 +398,53 @@ fn a_small_table_is_read_until_it_grows() {
     }
 }
 
+/// One mail address is in many orgs, so only both keys of the index together find few rows.
+#[test]
+fn a_side_uses_a_partial_index_on_an_expression() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE people (id INT PRIMARY KEY, org INT, mail TEXT, gone BOOL);
+         INSERT INTO people SELECT i, i / 4, 'Mail' || i % 4, i % 10 = 0 FROM generate_series(0, 19999) i;
+         CREATE INDEX people_mail ON people (lower(mail), (org + 0)) WHERE NOT gone",
+    );
+    let both = "lower(mail) = 'mail3' AND org + 0 = 700 AND NOT gone";
+    for (condition, want) in [
+        (format!("id = 5 OR {both}"), "5,2803"),
+        (format!("({both}) OR id IN (7, 2803)"), "7,2803"),
+        // This one is gone.
+        (
+            format!(
+                "id = 5 OR {}",
+                both.replace("700", "702").replace("mail3", "mail2")
+            ),
+            "5",
+        ),
+    ] {
+        let sql =
+            |c: &str| format!("SELECT string_agg(id::text, ',' ORDER BY id) FROM people WHERE {c}");
+        let plan = explain(&mut s, &sql(&condition));
+        assert!(
+            plan.contains("AnyOf") && plan.contains("people_mail"),
+            "{condition}: {plan}"
+        );
+        assert_eq!(q(&mut s, &sql(&condition)), want, "{condition}");
+        assert_eq!(
+            q(&mut s, &sql(&format!("COALESCE({condition}, false)"))),
+            want
+        );
+        assert_eq!(reads(&mut s, &sql(&condition)).1, 0, "{condition}");
+    }
+    // The index does not have those that are gone.
+    let all = both.replace(" AND NOT gone", "");
+    let plan = explain(
+        &mut s,
+        &format!("SELECT * FROM people WHERE id = 5 OR {all}"),
+    );
+    assert!(!plan.contains("people_mail"), "{plan}");
+}
+
 /// Each side counts, also one that has found nothing.
 #[test]
 fn others_notice_what_each_side_has_read() {

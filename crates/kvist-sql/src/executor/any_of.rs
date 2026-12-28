@@ -315,7 +315,10 @@ impl Found<'_> {
                 self.add_rows(odd)
             }
             ScanPlan::IndexScan {
-                index_id, key_expr, ..
+                index_id,
+                key_expr,
+                next_keys,
+                ..
             } => {
                 let index = schema.indexes.iter().find(|i| i.id == *index_id);
                 let data_type = index.and_then(|i| i.leading_type(schema));
@@ -330,7 +333,7 @@ impl Found<'_> {
                 if value.has_other_keys() {
                     return Ok(false);
                 }
-                let prefix = encode_index_lookup_prefix(schema.id, *index_id, &[value]);
+                let prefix = index_scan_prefix(schema.id, *index_id, value, next_keys);
                 let odd = odd_keys(self.view, &prefix, INDEX_PREFIX_LEN)?;
                 let Some(entries) = self.prefix(&prefix, true)? else {
                     return Ok(false);
