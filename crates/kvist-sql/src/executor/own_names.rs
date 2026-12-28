@@ -65,8 +65,9 @@ impl Session {
             };
             // If there is no such table, the statement fails for that.
             if let Some(schema) = schema {
+                let db = self.database();
                 for e in exprs {
-                    settle_own(e, Some(&schema), &table)?;
+                    settle_own(e, Some(db), Some(&schema), &table)?;
                 }
             }
         }

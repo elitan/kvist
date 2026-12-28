@@ -349,3 +349,42 @@ fn parenthesized_and_comma_joins_isolate_their_on_scope() {
         "42P01",
     );
 }
+
+#[test]
+fn table_ddl_accepts_database_qualified_own_columns() {
+    let mut s = sess(&store());
+    run(&mut s, "CREATE SCHEMA extra");
+    let db = s.database().to_string();
+    run(
+        &mut s,
+        &format!("CREATE TABLE extra.chk4 (id int CHECK ({db}.extra.chk4.id > 0))"),
+    );
+    run(
+        &mut s,
+        &format!("ALTER TABLE extra.chk4 ADD CHECK ({db}.extra.chk4.id < 10)"),
+    );
+    run(
+        &mut s,
+        &format!(
+            "CREATE INDEX chk4_idx ON extra.chk4 (({db}.extra.chk4.id + 1))
+             WHERE {db}.extra.chk4.id > 0"
+        ),
+    );
+    run(&mut s, "INSERT INTO extra.chk4 VALUES (1)");
+    assert_eq!(code(&mut s, "INSERT INTO extra.chk4 VALUES (0)"), "23514");
+    assert_eq!(code(&mut s, "INSERT INTO extra.chk4 VALUES (10)"), "23514");
+    assert_eq!(
+        code(
+            &mut s,
+            "CREATE TABLE extra.chk_other (id int CHECK (other_db.extra.chk_other.id > 0))",
+        ),
+        "0A000",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "CREATE TABLE extra.chk_five (id int CHECK (a.b.extra.chk_five.id > 0))",
+        ),
+        "42601",
+    );
+}

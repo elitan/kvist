@@ -173,11 +173,19 @@ fn settle_with(
 
 /// Settle the names in what belongs to `table` itself, like a `CHECK`. Without a `schema`, any is
 /// fine: that is for what an older version stored.
-pub(crate) fn settle_own(expr: &mut Expr, schema: Option<&str>, table: &str) -> SqlResult<()> {
+pub(crate) fn settle_own(
+    expr: &mut Expr,
+    database: Option<&str>,
+    schema: Option<&str>,
+    table: &str,
+) -> SqlResult<()> {
     if let Expr::CompoundIdent(parts) = expr
-        && let [.., of, name, _] = &parts[..]
+        && let [db @ .., of, name, _] = &parts[..]
     {
-        let is_other = schema.is_some_and(|s| parts.len() > 3 || !of.eq_ignore_ascii_case(s));
+        if let Some(current) = database {
+            check_database(db, parts, current)?;
+        }
+        let is_other = schema.is_some_and(|s| !of.eq_ignore_ascii_case(s));
         if is_other || !name.eq_ignore_ascii_case(table) {
             return Err(SqlError::missing_from_clause(name));
         }
@@ -186,10 +194,25 @@ pub(crate) fn settle_own(expr: &mut Expr, schema: Option<&str>, table: &str) -> 
     let mut res = Ok(());
     for_each_child_mut(expr, &mut |e| {
         if res.is_ok() {
-            res = settle_own(e, schema, table);
+            res = settle_own(e, database, schema, table);
         }
     });
     res
+}
+
+fn check_database(database: &[String], parts: &[String], current: &str) -> SqlResult<()> {
+    match database {
+        [] => Ok(()),
+        [name] if name.eq_ignore_ascii_case(current) => Ok(()),
+        [_] => Err(SqlError::feature_not_supported(format!(
+            "cross-database references are not implemented: {}",
+            parts.join(".")
+        ))),
+        _ => Err(SqlError::syntax(format!(
+            "improper qualified name (too many dotted names): {}",
+            parts.join(".")
+        ))),
+    }
 }
 
 /// The table that `stmt` makes or changes, and the expressions in it that are about its rows.
@@ -683,21 +706,8 @@ impl Settler<'_> {
             },
             [_, _] => return Ok(()),
             [database @ .., schema, table, _] => {
-                match database {
-                    [] => {}
-                    [name] if name.eq_ignore_ascii_case(self.tables.database()?) => {}
-                    [_] => {
-                        return Err(SqlError::feature_not_supported(format!(
-                            "cross-database references are not implemented: {}",
-                            parts.join(".")
-                        )));
-                    }
-                    _ => {
-                        return Err(SqlError::syntax(format!(
-                            "improper qualified name (too many dotted names): {}",
-                            parts.join(".")
-                        )));
-                    }
+                if !database.is_empty() {
+                    check_database(database, parts, self.tables.database()?)?;
                 }
                 self.table_of(schema, table)?
             }
