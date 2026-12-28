@@ -319,8 +319,17 @@ fn verify(store: &KvistStore, acked: &[u32], ctx: &str) -> Vec<u32> {
     last
 }
 
-/// Fail operation number `nth` of a checkpoint, or of only one step of it. Returns what that was, or `None` if there are fewer.
-fn run(start: &Start, fault: Fault, only: Option<Step>, nth: usize, seed: u64) -> Option<Step> {
+/// Outcome of a single fault-injection run.
+struct Outcome {
+    /// Whether the armed fault was reached (false means `nth` is past the end of the checkpoint).
+    fired: bool,
+    /// The step in which the checkpoint thread itself hit the failure, if any. For `Fault::Full`,
+    /// a concurrent writer can hit `StorageFull` on the WAL first, leaving this `None`.
+    failed_in: Option<Step>,
+}
+
+/// Fail operation number `nth` of a checkpoint, or of only one step of it.
+fn run(start: &Start, fault: Fault, only: Option<Step>, nth: usize, seed: u64) -> Outcome {
     let ctx = format!("{fault:?} {only:?} {nth} seed {seed}");
     let mut rng = StdRng::seed_from_u64(seed * 1_000 + nth as u64);
     // With a tiny cache, writeback always has something to do.
@@ -361,12 +370,13 @@ fn run(start: &Start, fault: Fault, only: Option<Step>, nth: usize, seed: u64) -
         }
         res
     });
-    let failed_in = {
+    let (fired, failed_in) = {
         let mut control = machine.control.lock();
         assert_eq!(control.superblocks_after, 0, "{ctx}");
+        let fired = control.armed.is_none();
         control.armed = None;
         control.full = false;
-        control.failed_in
+        (fired, control.failed_in)
     };
     // On a full disk, a commit may be the first to notice.
     let expected = failed_in.is_some() || fault == Fault::Full && res.is_err();
@@ -402,7 +412,7 @@ fn run(start: &Start, fault: Fault, only: Option<Step>, nth: usize, seed: u64) -
     let store = machine.open();
     verify(&store, &[last[0] + 1, last[1] + 1, last[2]], &ctx);
     assert!(store.audit().unwrap().leaked.is_empty(), "{ctx}");
-    failed_in
+    Outcome { fired, failed_in }
 }
 
 fn seeds(default: u64) -> std::ops::Range<u64> {
@@ -410,14 +420,51 @@ fn seeds(default: u64) -> std::ops::Range<u64> {
     0..seeds.map_or(default, |n| n.parse().unwrap())
 }
 
+/// Extra attempts to hit a required step when concurrent writers shift operation counts or hit a
+/// full disk first.
+const MAX_STEP_RETRIES: u64 = 16;
+
 /// Fail every operation of a checkpoint once, or every one of only one step. All of `steps` must have
 /// been hit.
 fn fail_everything(fault: Fault, only: Option<Step>, steps: &[Step]) {
     let mut hits: BTreeMap<Step, u32> = BTreeMap::new();
+    let mut next_seed = 0;
     for seed in seeds(4) {
+        next_seed = seed + 1;
         let start = Start::new(seed);
-        for step in (0..).map_while(|nth| run(&start, fault, only, nth, seed)) {
-            *hits.entry(step).or_default() += 1;
+        for nth in 0.. {
+            let out = run(&start, fault, only, nth, seed);
+            if !out.fired {
+                break;
+            }
+            if let Some(step) = out.failed_in {
+                *hits.entry(step).or_default() += 1;
+            }
+        }
+    }
+    // Concurrent writers change how many writes happen in each step (and on a full disk a writer
+    // can fail on the WAL first, or a vacuumed seed can reuse already-allocated blocks), so
+    // counting from the start of a checkpoint may skip a step. Arm any missing step directly so
+    // every required step is still tested without weakening the assertions.
+    for &step in steps {
+        let mut tries = 0;
+        while !hits.contains_key(&step) && tries < MAX_STEP_RETRIES {
+            let seed = next_seed;
+            next_seed += 1;
+            tries += 1;
+            let start = Start::new(seed);
+            for nth in 0.. {
+                let out = run(&start, fault, Some(step), nth, seed);
+                if !out.fired {
+                    break;
+                }
+                if let Some(hit) = out.failed_in {
+                    *hits.entry(hit).or_default() += 1;
+                    if hit == step {
+                        break;
+                    }
+                }
+            }
         }
     }
     println!("{fault:?} {hits:?}");
@@ -462,8 +509,18 @@ fn a_failed_background_sync_stops_the_checkpoint_that_lost_pages() {
             0,
             seed,
         )
+        .failed_in
     };
-    let hits = seeds(30).filter(|&seed| run(seed).is_some()).count();
+    let range = seeds(30);
+    let mut next_seed = range.end;
+    let limit = next_seed + MAX_STEP_RETRIES * 4;
+    let mut hits = range.filter(|&seed| run(seed).is_some()).count();
+    while hits == 0 && next_seed < limit {
+        if run(next_seed).is_some() {
+            hits += 1;
+        }
+        next_seed += 1;
+    }
     println!("{hits} failed syncs between the history and the sync of the checkpoint");
     assert!(hits > 0);
 }
