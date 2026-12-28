@@ -39,7 +39,7 @@ impl Random {
 }
 
 /// A store in memory that counts lookups.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Memory {
     entries: BTreeMap<Vec<u8>, Vec<u8>>,
     reads: Cell<usize>,
@@ -1327,4 +1327,262 @@ fn sql_hnsw_after_truncate_drop_and_refresh_in_same_tx() {
     // Refreshing the materialized view to empty also clears its HNSW graph cleanly.
     session.execute_sql("REFRESH MATERIALIZED VIEW mv").unwrap();
     assert!(index_bytes(&store, "mv", "mv_idx").is_empty());
+}
+
+fn with_graph_search<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_GRAPH_HNSW_SEARCH.set(self.0);
+        }
+    }
+    let prev = FORCE_GRAPH_HNSW_SEARCH.replace(true);
+    let _reset = Reset(prev);
+    f()
+}
+
+fn assert_nearest_eq(got: &Nearest, want: &Nearest, ctx: &str) {
+    assert_eq!(got.len(), want.len(), "{ctx}: len mismatch");
+    for (i, ((gk, gd), (wk, wd))) in got.iter().zip(want).enumerate() {
+        assert_eq!(gk, wk, "{ctx}: key mismatch at {i}");
+        assert_eq!(
+            gd.to_bits(),
+            wd.to_bits(),
+            "{ctx}: distance mismatch at {i}: {gd} vs {wd}"
+        );
+    }
+}
+
+#[test]
+fn fast_search_matches_graph_search_across_metrics_ties_deletes_and_limits() {
+    let interrupt = Interrupt::default();
+    for metric in METRICS {
+        let mut random = Random(700 + metric.tag() as u64);
+        let mut fixture = Fixture::new(metric);
+        let tie_vec = vec![0.25, -0.5, 0.75, -0.25, 0.5, -0.75];
+        for id in 0..450 {
+            let v = if id % 9 == 0 {
+                tie_vec.clone()
+            } else {
+                random.vector(6)
+            };
+            fixture.insert(&mut WriteBatch::new("main"), id, v);
+        }
+        // Clean deletes for some vectors.
+        for id in (0..450).step_by(7) {
+            fixture.delete(id);
+        }
+        // Check exact parity on normal graph across metrics and ef / LIMIT > ef values.
+        for query_metric in METRICS {
+            for k in [1, 5, 10, 64, 150, 500] {
+                for _ in 0..4 {
+                    let q = random.vector(6);
+                    let got = hnsw_search(
+                        &fixture.store,
+                        INDEX.0,
+                        INDEX.1,
+                        &q,
+                        k,
+                        query_metric,
+                        &interrupt,
+                    )
+                    .unwrap();
+                    let want = with_graph_search(|| {
+                        hnsw_search(
+                            &fixture.store,
+                            INDEX.0,
+                            INDEX.1,
+                            &q,
+                            k,
+                            query_metric,
+                            &interrupt,
+                        )
+                        .unwrap()
+                    });
+                    assert_nearest_eq(&got, &want, &format!("{metric:?}/{query_metric:?}/k={k}"));
+                }
+            }
+        }
+        // Raw deletions leaving dangling links + missing entry point.
+        let mut gone = vec![fixture.entry_point()];
+        gone.extend((1..80).step_by(2));
+        for id in gone {
+            let mut node = nodes_prefix(INDEX.0, INDEX.1);
+            node.extend(key(id));
+            fixture.store.entries.remove(&node);
+        }
+        for k in [5, 10, 200] {
+            let q = random.vector(6);
+            let got =
+                hnsw_search(&fixture.store, INDEX.0, INDEX.1, &q, k, metric, &interrupt).unwrap();
+            let want = with_graph_search(|| {
+                hnsw_search(&fixture.store, INDEX.0, INDEX.1, &q, k, metric, &interrupt).unwrap()
+            });
+            assert_nearest_eq(&got, &want, &format!("damaged/{metric:?}/k={k}"));
+        }
+    }
+}
+
+#[test]
+fn fast_search_sql_parity_open_tx_partial_overflow_and_ties() {
+    let store = KvistStore::open_with_io(
+        Arc::new(SimIo::new()),
+        Arc::new(SimIo::new()),
+        Arc::new(SystemClock),
+        StoreConfig::default(),
+    )
+    .unwrap();
+    let mut s = Session::new(store.clone(), "main");
+    // 384d hits single-page overflow in btree_get_with; 1536d hits multi-page overflow fallback.
+    s.execute_sql(
+        "CREATE TABLE v384 (id INT PRIMARY KEY, active BOOL, emb VECTOR(384));
+         CREATE INDEX idx_v384 ON v384 USING hnsw (emb vector_l2_ops);
+         CREATE INDEX idx_v384_part ON v384 USING hnsw (emb vector_l2_ops) WHERE active = true;
+         CREATE TABLE v1536 (id INT PRIMARY KEY, emb VECTOR(1536));
+         CREATE INDEX idx_v1536 ON v1536 USING hnsw (emb vector_cosine_ops);",
+    )
+    .unwrap();
+
+    let mut rng = Random(888);
+    let tie384 = format!("{:?}", vec![0.1f32; 384]);
+    for id in 0..90 {
+        let vec_str = if id % 10 == 0 {
+            tie384.clone()
+        } else {
+            format!("{:?}", rng.vector(384))
+        };
+        s.execute_sql(&format!(
+            "INSERT INTO v384 VALUES ({id}, {}, '{vec_str}')",
+            id % 2 == 0
+        ))
+        .unwrap();
+    }
+    for id in 0..25 {
+        let vec_str = format!("{:?}", rng.vector(1536));
+        s.execute_sql(&format!("INSERT INTO v1536 VALUES ({id}, '{vec_str}')"))
+            .unwrap();
+    }
+
+    // Open transaction with own inserts, updates, and deletes.
+    s.execute_sql("BEGIN").unwrap();
+    for id in 90..110 {
+        let vec_str = format!("{:?}", rng.vector(384));
+        s.execute_sql(&format!(
+            "INSERT INTO v384 VALUES ({id}, true, '{vec_str}')"
+        ))
+        .unwrap();
+    }
+    s.execute_sql("DELETE FROM v384 WHERE id < 20").unwrap();
+    s.execute_sql(&format!("UPDATE v384 SET emb = '{tie384}' WHERE id = 25"))
+        .unwrap();
+
+    let q384 = format!("{:?}", rng.vector(384));
+    for sql in [
+        format!(
+            "SELECT id, emb <-> '{q384}'::vector FROM v384 ORDER BY emb <-> '{q384}'::vector LIMIT 10"
+        ),
+        format!(
+            "SELECT id, emb <-> '{q384}'::vector FROM v384 WHERE active = true ORDER BY emb <-> '{q384}'::vector LIMIT 10"
+        ),
+        format!(
+            "SELECT id, emb <-> '{q384}'::vector FROM v384 ORDER BY emb <-> '{q384}'::vector LIMIT 120"
+        ),
+    ] {
+        let got = s.execute_sql(&sql).unwrap().pop().unwrap().rows;
+        let want = with_graph_search(|| s.execute_sql(&sql).unwrap().pop().unwrap().rows);
+        assert_eq!(got, want, "mismatch for {sql}");
+    }
+    s.execute_sql("COMMIT").unwrap();
+
+    let q1536 = format!("{:?}", rng.vector(1536));
+    let sql1536 = format!(
+        "SELECT id, emb <=> '{q1536}'::vector FROM v1536 ORDER BY emb <=> '{q1536}'::vector LIMIT 10"
+    );
+    let got = s.execute_sql(&sql1536).unwrap().pop().unwrap().rows;
+    let want = with_graph_search(|| s.execute_sql(&sql1536).unwrap().pop().unwrap().rows);
+    assert_eq!(got, want, "1536d overflow mismatch");
+}
+
+#[test]
+fn fast_search_rejects_corrupt_and_short_entries_without_panicking() {
+    let interrupt = Interrupt::default();
+    let (fixture, mut rng) = Fixture::with_vectors(VectorMetric::L2, 120, 4);
+    let q = rng.vector(4);
+    let ep_id = fixture.entry_point();
+    let mut ep_key = nodes_prefix(INDEX.0, INDEX.1);
+    ep_key.extend(key(ep_id));
+    let orig_ep = fixture.store.entries[&ep_key].clone();
+
+    // Truncate entry point at every shorter length: must return Err, never panic.
+    for len in 0..orig_ep.len() {
+        let mut bad = fixture.store.clone();
+        bad.entries.insert(ep_key.clone(), orig_ep[..len].to_vec());
+        let res = hnsw_search(&bad, INDEX.0, INDEX.1, &q, 5, VectorMetric::L2, &interrupt);
+        assert!(
+            res.is_err(),
+            "expected error for truncated entry point len={len}"
+        );
+    }
+
+    // Truncate a non-entry neighbor node on layer 0: must return Err, never panic.
+    let neighbor_key = fixture
+        .store
+        .entries
+        .keys()
+        .find(|k| k.starts_with(&nodes_prefix(INDEX.0, INDEX.1)) && **k != ep_key)
+        .unwrap()
+        .clone();
+    let orig_nb = fixture.store.entries[&neighbor_key].clone();
+    for len in [0, 1, 5, orig_nb.len() - 1] {
+        let mut bad = fixture.store.clone();
+        bad.entries
+            .insert(neighbor_key.clone(), orig_nb[..len].to_vec());
+        let res = hnsw_search(
+            &bad,
+            INDEX.0,
+            INDEX.1,
+            &q,
+            100,
+            VectorMetric::L2,
+            &interrupt,
+        );
+        assert!(
+            res.is_err(),
+            "expected error for truncated neighbor len={len}"
+        );
+    }
+
+    // Truncated header returns Err without panic.
+    let mkey = meta_key(INDEX.0, INDEX.1);
+    for len in [0, 3, 10, 13] {
+        let mut bad = fixture.store.clone();
+        let orig_m = bad.entries[&mkey].clone();
+        bad.entries.insert(mkey.clone(), orig_m[..len].to_vec());
+        let res = HnswSearch::new(&bad, INDEX.0, INDEX.1, &q, VectorMetric::L2, &interrupt);
+        assert!(
+            res.is_err(),
+            "expected error for truncated header len={len}"
+        );
+    }
+}
+
+#[test]
+fn fast_search_honors_cancel() {
+    let (fixture, mut rng) = Fixture::with_vectors(VectorMetric::L2, 150, 4);
+    let q = rng.vector(4);
+    let interrupt = Interrupt::default();
+    interrupt.start(0, 0, 0, 0);
+    interrupt.cancel();
+    let err = hnsw_search(
+        &fixture.store,
+        INDEX.0,
+        INDEX.1,
+        &q,
+        10,
+        VectorMetric::L2,
+        &interrupt,
+    )
+    .expect_err("expected cancel error");
+    assert_eq!(err.sqlstate(), "57014");
+    interrupt.finish();
 }

@@ -682,6 +682,27 @@ impl KvView for TxView<'_> {
         }
     }
 
+    fn kv_get_with(
+        &self,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]) -> SqlResult<()>,
+    ) -> SqlResult<bool> {
+        self.tx.record_key(key);
+        if let Some(docs) = fts_docs_of_totals(key) {
+            let end = next_prefix(&docs);
+            let (cleared, changes) = self.overlay.fts_changes(key, &docs, end.as_deref());
+            return match add_fts_changes_from(&*self.tx.snapshot, key, cleared, changes)? {
+                Some(v) => f(&v).map(|()| true),
+                None => Ok(false),
+            };
+        }
+        match self.overlay.lookup(key) {
+            OverlayLookup::Put(v) => f(v).map(|()| true),
+            OverlayLookup::Deleted => Ok(false),
+            OverlayLookup::Unchanged => self.tx.snapshot.kv_get_with(key, f),
+        }
+    }
+
     fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
         if prefix.is_empty() {
             return self.kv_range(None, None);
@@ -797,6 +818,17 @@ impl KvView for TrackingSnapshotView<'_> {
             rs.record_key(key.to_vec());
         }
         self.snap.kv_get(key)
+    }
+
+    fn kv_get_with(
+        &self,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]) -> SqlResult<()>,
+    ) -> SqlResult<bool> {
+        if let Some(rs) = self.read_set.borrow_mut().as_mut() {
+            rs.record_key(key.to_vec());
+        }
+        self.snap.kv_get_with(key, f)
     }
 
     fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -931,6 +963,18 @@ impl KvView for OverlayView<'_> {
         }
     }
 
+    fn kv_get_with(
+        &self,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]) -> SqlResult<()>,
+    ) -> SqlResult<bool> {
+        match self.pending.lookup(key) {
+            OverlayLookup::Put(v) => f(v).map(|()| true),
+            OverlayLookup::Deleted => Ok(false),
+            OverlayLookup::Unchanged => self.base.kv_get_with(key, f),
+        }
+    }
+
     fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
         if prefix.is_empty() {
             return self.kv_range(None, None);
@@ -1004,6 +1048,14 @@ impl BaseView<'_> {
 impl KvView for BaseView<'_> {
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
         self.scoped().kv_get(key)
+    }
+
+    fn kv_get_with(
+        &self,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]) -> SqlResult<()>,
+    ) -> SqlResult<bool> {
+        self.scoped().kv_get_with(key, f)
     }
 
     fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {

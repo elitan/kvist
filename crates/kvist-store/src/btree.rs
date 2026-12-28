@@ -802,8 +802,24 @@ fn get_and_pass<R>(
             Step::Next(child) => root = child,
             Step::FoundInline(r) => return Ok(Some(r)),
             Step::FoundOverflow(total_len, first_page) => {
-                let buf = read_overflow(io, cache, first_page, total_len as usize)?;
+                let len = total_len as usize;
                 let func = f_opt.take().unwrap();
+                if len <= Page::OVERFLOW_CAPACITY && first_page != 0 {
+                    let res = cache.with_page(io, first_page, |ov| {
+                        if ov.kind() != PageKind::Overflow
+                            || ov.payload_len() != len
+                            || ov.extra() != 0
+                        {
+                            return Err(corrupt(
+                                first_page,
+                                "does not belong into this chain of pages",
+                            ));
+                        }
+                        Ok(func(ov.payload_slice()))
+                    })??;
+                    return Ok(Some(res));
+                }
+                let buf = read_overflow(io, cache, first_page, len)?;
                 return Ok(Some(func(&buf)));
             }
             Step::NotFound => return Ok(None),

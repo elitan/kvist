@@ -58,6 +58,7 @@ mod tests {
         "EARLY_PLANS",
         "FOLDED",
         "FORCE_FULL_COMMIT_CHECKS",
+        "FORCE_GRAPH_HNSW_SEARCH",
         "FORCE_HNSW_ROW_BY_ROW",
         "FORCE_OLD_RLS_EVAL",
         "FORCE_PER_KEY_DELETE_RANGE",
