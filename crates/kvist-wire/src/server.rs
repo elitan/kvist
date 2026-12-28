@@ -15,7 +15,8 @@ use kvist_sql::ast::{
 };
 use kvist_sql::catalog::{
     PREFIX_CAT_COMPOSITE, PREFIX_CAT_ENUM, PREFIX_CAT_FUNCTION, PREFIX_CAT_SEQUENCE,
-    PREFIX_CAT_TABLE, PREFIX_CAT_VIEW, PREFIX_ROW, TableNameLookup, encode_row_key_i64_stack,
+    PREFIX_CAT_TABLE, PREFIX_CAT_VIEW, PREFIX_ROW, RowKeyBuf, TableNameLookup,
+    encode_row_key_i64_stack, encode_row_key_uuid_stack,
 };
 use kvist_sql::copy::write_record;
 use kvist_sql::extensions::PREFIX_CAT_EXTENSION;
@@ -869,6 +870,103 @@ impl LimitArg {
     }
 }
 
+/// A UUID in a fast-path key lookup.
+#[derive(Clone, Copy)]
+enum UuidArg {
+    Param(usize),
+    Literal(uuid::Uuid),
+}
+
+impl UuidArg {
+    fn of(expr: &Expr) -> Option<Self> {
+        match expr {
+            Expr::Param(n) if *n >= 1 => Some(Self::Param(*n - 1)),
+            Expr::Literal(Value::Uuid(u)) => Some(Self::Literal(*u)),
+            Expr::Literal(Value::Text(s)) => uuid::Uuid::parse_str(s).ok().map(Self::Literal),
+            Expr::Cast {
+                expr,
+                data_type: DataType::Uuid,
+                ..
+            } => Self::of(expr),
+            _ => None,
+        }
+    }
+
+    fn get(self, portal: &Portal) -> Option<uuid::Uuid> {
+        match self {
+            Self::Literal(u) => Some(u),
+            Self::Param(i) => {
+                if portal.fast_i64_valid || i >= portal.param_count {
+                    return None;
+                }
+                match portal.params.get(i)? {
+                    Value::Uuid(u) => Some(*u),
+                    Value::Text(s) => uuid::Uuid::parse_str(s).ok(),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+/// A plain `TEXT`/`VARCHAR` value in a fast-path key lookup.
+#[derive(Clone)]
+enum TextArg {
+    Param(usize),
+    Literal(String),
+}
+
+impl TextArg {
+    fn of(expr: &Expr) -> Option<Self> {
+        match expr {
+            Expr::Param(n) if *n >= 1 => Some(Self::Param(*n - 1)),
+            Expr::Literal(Value::Text(s)) => Some(Self::Literal(s.clone())),
+            Expr::Cast {
+                expr,
+                data_type: DataType::Text,
+                type_name: None,
+                numeric_precision: None,
+                ..
+            } => Self::of(expr),
+            _ => None,
+        }
+    }
+
+    fn get<'a>(&'a self, portal: &'a Portal) -> Option<&'a str> {
+        match self {
+            Self::Literal(s) => Some(s.as_str()),
+            Self::Param(i) => {
+                if portal.fast_i64_valid || *i >= portal.param_count {
+                    return None;
+                }
+                match portal.params.get(*i)? {
+                    Value::Text(s) => Some(s.as_str()),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+/// One column's key value in a composite primary key lookup.
+enum KeyPart {
+    Int(IntArg),
+    Uuid(UuidArg),
+    Text(TextArg),
+}
+
+/// Primary key lookup shape for `PkSelectPlan`.
+enum PkKey {
+    /// Single-column integer primary key (`INT2`/`INT4`/`INT8`): 14-byte stack key.
+    Int(IntArg),
+    /// Single-column `UUID` primary key: 22-byte stack key.
+    Uuid(UuidArg),
+    /// Single-column plain `TEXT`/`VARCHAR` primary key (excludes `ENUM`).
+    Text(TextArg),
+    /// Composite primary key (`>= 2` columns of int, uuid, or plain text).
+    Composite(Vec<KeyPart>),
+}
+
 /// Projection mask stored inline for tables up to 64 columns and on the heap for wider tables.
 enum ProjMask {
     Inline([bool; 64]),
@@ -911,12 +1009,12 @@ enum PkProj {
     },
 }
 
-/// `SELECT columns FROM [schema.]t WHERE pk = $1 [AND 1=1] [LIMIT ..] [OFFSET ..]`
+/// `SELECT columns FROM [schema.]t WHERE <pk lookup> [AND 1=1] [LIMIT ..] [OFFSET ..]`
 struct PkSelectPlan {
     scope: PlanScope,
     table_id: u32,
     decoder: RowDecoder,
-    pk: IntArg,
+    pk: PkKey,
     limit: LimitArg,
     offset: LimitArg,
     proj: PkProj,
@@ -960,6 +1058,8 @@ struct KeylessInsertPlan {
 
 /// Prepared statements that need no planning. Anything unusual about the session or the
 /// parameters makes them go through `Session::execute_stmt` instead.
+// Keep `PkSelectPlan` inline to avoid a heap allocation on every unprepared `Parse`.
+#[allow(clippy::large_enum_variant)]
 enum FastPlan {
     PkSelect(PkSelectPlan),
     PkUpdate(PkUpdatePlan),
@@ -1032,10 +1132,62 @@ impl PkSelectPlan {
         let Some(offset) = self.offset.eval(portal) else {
             return Ok(None);
         };
-        let Some(pk) = self.pk.get(Some(portal)) else {
-            return Ok(None);
-        };
         let ver = self.scope.catalog_ver;
+        let int_key;
+        let uuid_key;
+        let buf_key;
+        let key: &[u8] = match &self.pk {
+            PkKey::Int(arg) => {
+                let Some(pk) = arg.get(Some(portal)) else {
+                    return Ok(None);
+                };
+                int_key = encode_row_key_i64_stack(self.table_id, pk);
+                &int_key
+            }
+            PkKey::Uuid(arg) => {
+                let Some(pk) = arg.get(portal) else {
+                    return Ok(None);
+                };
+                uuid_key = encode_row_key_uuid_stack(self.table_id, pk);
+                &uuid_key
+            }
+            PkKey::Text(arg) => {
+                let Some(pk) = arg.get(portal) else {
+                    return Ok(None);
+                };
+                let mut b = RowKeyBuf::new(self.table_id);
+                b.push_text(pk);
+                buf_key = b;
+                buf_key.as_slice()
+            }
+            PkKey::Composite(parts) => {
+                let mut b = RowKeyBuf::new(self.table_id);
+                for part in parts {
+                    match part {
+                        KeyPart::Int(arg) => {
+                            let Some(v) = arg.get(Some(portal)) else {
+                                return Ok(None);
+                            };
+                            b.push_i64(v);
+                        }
+                        KeyPart::Uuid(arg) => {
+                            let Some(v) = arg.get(portal) else {
+                                return Ok(None);
+                            };
+                            b.push_uuid(v);
+                        }
+                        KeyPart::Text(arg) => {
+                            let Some(v) = arg.get(portal) else {
+                                return Ok(None);
+                            };
+                            b.push_text(v);
+                        }
+                    }
+                }
+                buf_key = b;
+                buf_key.as_slice()
+            }
+        };
         if limit == Some(0) || offset.is_some_and(|o| o > 0) {
             if !session.fast_no_rows(ver)? {
                 return Ok(None);
@@ -1043,14 +1195,25 @@ impl PkSelectPlan {
             write_command_complete(out, "SELECT 0");
             return Ok(Some(Affected::returned(0)));
         }
-        let key = encode_row_key_i64_stack(self.table_id, pk);
+        self.read_and_write(session, key, ver, portal, out)
+    }
+
+    /// Single decode + wire-write path for all `PkSelectPlan` key shapes.
+    fn read_and_write(
+        &self,
+        session: &mut Session,
+        key: &[u8],
+        ver: u64,
+        portal: &Portal,
+        out: &mut BytesMut,
+    ) -> SqlResult<Option<Affected>> {
         let col_infos = self.col_infos.as_deref().unwrap_or(&portal.ps.cols);
         let _zone_guard = session.use_time_zone();
         let found = match &self.proj {
             PkProj::Single(col) => {
                 let col = *col;
                 let Some(row) =
-                    session.fast_read(&key, ver, |raw| self.decoder.decode_single(raw, col))?
+                    session.fast_read(key, ver, |raw| self.decoder.decode_single(raw, col))?
                 else {
                     return Ok(None);
                 };
@@ -1071,7 +1234,7 @@ impl PkSelectPlan {
                 max_col,
             } => {
                 let Some(row) = session
-                    .fast_read(&key, ver, |raw| self.decode_many(raw, cols, mask, *max_col))?
+                    .fast_read(key, ver, |raw| self.decode_many(raw, cols, mask, *max_col))?
                 else {
                     return Ok(None);
                 };
@@ -1885,8 +2048,8 @@ fn is_always_true(expr: &Expr) -> bool {
     }
 }
 
-/// Returns the single non-trivial conjunct if `expr` is `cond`, or `cond` combined via `AND`
-/// with always-true expressions such as `1 = 1` or `TRUE`.
+/// Returns the single non-trivial conjunct if `expr` is `cond` (optionally combined via `AND`
+/// with always-true expressions like `1 = 1`), without allocating.
 fn single_conjunct(expr: &Expr) -> Option<&Expr> {
     fn collect<'a>(expr: &'a Expr, found: &mut Option<&'a Expr>) -> bool {
         match expr {
@@ -1907,6 +2070,114 @@ fn single_conjunct(expr: &Expr) -> Option<&Expr> {
     }
     let mut found = None;
     collect(expr, &mut found).then_some(found?)
+}
+
+/// Collect all non-trivial `AND` conjuncts (skipping always-true expressions like `1 = 1`).
+fn collect_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            collect_conjuncts(left, out);
+            collect_conjuncts(right, out);
+        }
+        e if is_always_true(e) => {}
+        e => out.push(e),
+    }
+}
+
+/// Compile a full primary-key equality lookup (single-column int/uuid/text or composite).
+fn pk_lookup(schema: &TableSchema, qual: &str, cond: Option<&Expr>) -> Option<PkKey> {
+    if !schema.has_pk_row_key() || schema.primary_key.is_empty() {
+        return None;
+    }
+
+    let col_ref_index = |e: &Expr| -> Option<usize> {
+        let name = match e {
+            Expr::Identifier(c) => c.as_str(),
+            Expr::CompoundIdent(parts)
+                if parts.len() == 2 && parts[0].eq_ignore_ascii_case(qual) =>
+            {
+                parts[1].as_str()
+            }
+            _ => return None,
+        };
+        schema
+            .primary_key
+            .iter()
+            .position(|&ci| schema.columns[ci].name.eq_ignore_ascii_case(name))
+    };
+
+    let parse_part = |col: &ColumnDef, val: &Expr| -> Option<KeyPart> {
+        if is_int(&col.data_type) {
+            IntArg::of(val).map(KeyPart::Int)
+        } else if col.data_type == DataType::Uuid {
+            UuidArg::of(val).map(KeyPart::Uuid)
+        } else if col.data_type == DataType::Text && col.type_display.is_none() {
+            // Exclude enums (`type_display.is_some()`): invalid enum labels must error (`22P02`).
+            TextArg::of(val).map(KeyPart::Text)
+        } else {
+            None
+        }
+    };
+
+    // Fast path for single-column PKs: zero heap allocation during `Parse`.
+    if let [pk_col_idx] = schema.primary_key[..] {
+        let Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = single_conjunct(cond?)?
+        else {
+            return None;
+        };
+        let val_expr = if col_ref_index(left) == Some(0) {
+            right.as_ref()
+        } else if col_ref_index(right) == Some(0) {
+            left.as_ref()
+        } else {
+            return None;
+        };
+        return Some(match parse_part(&schema.columns[pk_col_idx], val_expr)? {
+            KeyPart::Int(arg) => PkKey::Int(arg),
+            KeyPart::Uuid(arg) => PkKey::Uuid(arg),
+            KeyPart::Text(arg) => PkKey::Text(arg),
+        });
+    }
+
+    let mut conjuncts = Vec::with_capacity(schema.primary_key.len());
+    collect_conjuncts(cond?, &mut conjuncts);
+    if conjuncts.len() != schema.primary_key.len() {
+        return None;
+    }
+
+    let mut matched: Vec<Option<KeyPart>> = (0..schema.primary_key.len()).map(|_| None).collect();
+    for c in conjuncts {
+        let Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = c
+        else {
+            return None;
+        };
+        let (pos, val_expr) = if let Some(pos) = col_ref_index(left) {
+            (pos, right.as_ref())
+        } else {
+            let pos = col_ref_index(right)?;
+            (pos, left.as_ref())
+        };
+        if matched[pos].is_some() {
+            return None;
+        }
+        let col = &schema.columns[schema.primary_key[pos]];
+        matched[pos] = Some(parse_part(col, val_expr)?);
+    }
+
+    let parts: Vec<KeyPart> = matched.into_iter().collect::<Option<Vec<_>>>()?;
+    Some(PkKey::Composite(parts))
 }
 
 fn is_system_table_ref(schema: Option<&str>, name: &str) -> bool {
@@ -1958,11 +2229,7 @@ fn compile_pk_select(
         .resolve_table_cached(tbl_schema.as_deref(), tbl_name)
         .ok()??;
     let qual = alias.as_deref().unwrap_or(&schema.name);
-    let pk = int_pk_lookup(
-        &schema,
-        qual,
-        sel.where_clause.as_ref().and_then(single_conjunct),
-    )?;
+    let pk = pk_lookup(&schema, qual, sel.where_clause.as_ref())?;
 
     let mut first_col: Option<usize> = None;
     let mut proj_cols: Vec<usize> = Vec::new();
@@ -4478,6 +4745,45 @@ mod tests {
             panic!("expected FastPlan::PkSelect when described matches");
         };
         assert!(plan.col_infos.is_none());
+
+        // PR 2: UUID, TEXT/VARCHAR, and composite PKs compile to FastPlan::PkSelect;
+        // ENUM, FLOAT, NUMERIC, partial composite, and duplicate PK conjuncts fall back.
+        session
+            .execute_sql(
+                "CREATE TYPE role_enum AS ENUM ('admin', 'user');
+                 CREATE TABLE u_tbl (id UUID PRIMARY KEY, v TEXT);
+                 CREATE TABLE t_tbl (id TEXT PRIMARY KEY, v INT);
+                 CREATE TABLE vc_tbl (id VARCHAR(64) PRIMARY KEY, v INT);
+                 CREATE TABLE e_tbl (id role_enum PRIMARY KEY, v INT);
+                 CREATE TABLE f_tbl (id FLOAT8 PRIMARY KEY, v INT);
+                 CREATE TABLE n_tbl (id NUMERIC PRIMARY KEY, v INT);
+                 CREATE TABLE c_tbl (a BIGINT, b INT, note TEXT, PRIMARY KEY (a, b));
+                 CREATE TABLE cu_tbl (tenant UUID, slug TEXT, v INT, PRIMARY KEY (tenant, slug));",
+            )
+            .unwrap();
+
+        for sql in [
+            r#"SELECT id, v FROM u_tbl WHERE id = $1"#,
+            r#"SELECT "public"."u_tbl"."v" FROM "public"."u_tbl" WHERE ("public"."u_tbl"."id" = $1::uuid AND 1=1) LIMIT $2 OFFSET $3"#,
+            r#"SELECT id, v FROM t_tbl WHERE id = $1 LIMIT 1"#,
+            r#"SELECT id, v FROM vc_tbl WHERE id = $1"#,
+            r#"SELECT a, b, note FROM c_tbl WHERE a = $1 AND b = $2"#,
+            r#"SELECT a, b, note FROM c_tbl WHERE (b = $2 AND a = $1 AND 1=1) LIMIT 1"#,
+            r#"SELECT "public"."cu_tbl"."v" FROM "public"."cu_tbl" WHERE "public"."cu_tbl"."slug" = $2 AND "public"."cu_tbl"."tenant" = $1"#,
+        ] {
+            assert!(is_fast(&session, sql), "expected FastPlan for: {sql}");
+        }
+
+        for sql in [
+            r#"SELECT id, v FROM e_tbl WHERE id = $1"#,
+            r#"SELECT id, v FROM f_tbl WHERE id = $1"#,
+            r#"SELECT id, v FROM n_tbl WHERE id = $1"#,
+            r#"SELECT a, b, note FROM c_tbl WHERE a = $1"#,
+            r#"SELECT a, b, note FROM c_tbl WHERE a = $1 AND a = $2"#,
+            r#"SELECT a, b, note FROM c_tbl WHERE a = $1 AND b = $2 AND note = $3"#,
+        ] {
+            assert!(!is_fast(&session, sql), "expected fallback for: {sql}");
+        }
     }
 
     #[test]

@@ -1079,3 +1079,250 @@ async fn non_default_database_fast_pk_select_is_isolated_and_exact() {
         vec![vec![Some(b"1".to_vec()), Some(b"from_postgres".to_vec())]]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uuid_text_and_composite_pks_match_general_executor() {
+    let srv = Server::start().await;
+    let mut c = srv.connect("postgres").await;
+
+    let u1 = "11111111-1111-4111-8111-111111111111";
+    let u2 = "22222222-2222-4222-8222-222222222222";
+    let u_miss = "99999999-9999-4999-8999-999999999999";
+    let long_key = "k".repeat(120);
+
+    assert_eq!(
+        c.simple(&format!(
+            "CREATE TYPE status_e AS ENUM ('open', 'closed');
+             CREATE TABLE public.u_items (id UUID PRIMARY KEY, org INT, label VARCHAR(32));
+             INSERT INTO public.u_items VALUES
+                 ('{u1}', 10, 'u_one'),
+                 ('{u2}', NULL, NULL);
+             CREATE TABLE public.t_items (id TEXT PRIMARY KEY, val INT, note TEXT);
+             INSERT INTO public.t_items VALUES
+                 ('', 0, 'empty'),
+                 ('01', 1, 'leading_zero'),
+                 ('åäö_雪', 2, 'utf8'),
+                 ('{long_key}', 3, 'long');
+             CREATE TABLE public.e_items (id status_e PRIMARY KEY, val INT);
+             INSERT INTO public.e_items VALUES ('open', 1);
+             CREATE TABLE public.comp_int (a BIGINT NOT NULL, b INT NOT NULL, note TEXT, PRIMARY KEY (a, b));
+             INSERT INTO public.comp_int VALUES (10, 1, 'ten_one'), (10, 2, NULL), (-5, 0, 'neg');
+             CREATE TABLE public.comp_mix (tenant UUID NOT NULL, slug TEXT NOT NULL, score INT, PRIMARY KEY (tenant, slug));
+             INSERT INTO public.comp_mix VALUES ('{u1}', 'home', 100), ('{u1}', '{long_key}', 200), ('{u2}', 'åäö', NULL);"
+        ))
+        .await
+        .error_code,
+        None
+    );
+
+    // 1. UUID PK: text & binary params/results, hit/miss/NULL/invalid UUID, Prisma form.
+    assert_eq!(
+        c.parse(
+            "u_q",
+            "SELECT \"public\".\"u_items\".\"id\", \"public\".\"u_items\".\"org\", \"public\".\"u_items\".\"label\" \
+             FROM \"public\".\"u_items\" WHERE (\"public\".\"u_items\".\"id\" = $1 AND 1=1) LIMIT $2 OFFSET $3",
+            &[],
+        )
+        .await
+        .error_code,
+        None
+    );
+    for fmt in [0, 1] {
+        for (pk, lim, off) in [
+            (Some(u1.as_bytes()), Some(&b"1"[..]), Some(&b"0"[..])),
+            (Some(u2.as_bytes()), Some(&b"1"[..]), Some(&b"0"[..])),
+            (Some(u_miss.as_bytes()), Some(&b"1"[..]), Some(&b"0"[..])),
+            (None, Some(&b"1"[..]), Some(&b"0"[..])),
+            (Some(u1.as_bytes()), Some(&b"0"[..]), Some(&b"0"[..])),
+            (Some(u1.as_bytes()), Some(&b"1"[..]), Some(&b"1"[..])),
+            (Some(u1.as_bytes()), None, None),
+            (
+                Some(b"not-a-uuid".as_slice()),
+                Some(&b"1"[..]),
+                Some(&b"0"[..]),
+            ),
+            (Some(u1.as_bytes()), Some(&b"-1"[..]), Some(&b"0"[..])),
+        ] {
+            let out = c
+                .assert_fast_matches_general(
+                    &format!("uuid fmt={fmt} pk={pk:?} lim={lim:?} off={off:?}"),
+                    "u_q",
+                    &[],
+                    &[pk, lim, off],
+                    fmt,
+                )
+                .await;
+            if pk == Some(b"not-a-uuid".as_slice()) {
+                assert_eq!(out.error_code.as_deref(), Some("22P02"));
+            }
+        }
+    }
+    // Binary UUID parameter + binary results
+    let u1_bin = *uuid::Uuid::parse_str(u1).unwrap().as_bytes();
+    let b_one = 1i64.to_be_bytes();
+    let b_zero = 0i64.to_be_bytes();
+    let u_bin_out = c
+        .assert_fast_matches_general(
+            "uuid binary param & result",
+            "u_q",
+            &[1, 1, 1],
+            &[Some(&u1_bin), Some(&b_one), Some(&b_zero)],
+            1,
+        )
+        .await;
+    assert_eq!(u_bin_out.rows.len(), 1);
+
+    // 2. TEXT PK: empty, UTF-8, >96B (heap spill), missing, NULL, and int parameter fallback ('01' = 1).
+    assert_eq!(
+        c.parse(
+            "t_q",
+            "SELECT \"public\".\"t_items\".* FROM \"public\".\"t_items\" WHERE \"public\".\"t_items\".\"id\" = $1 LIMIT 1",
+            &[],
+        )
+        .await
+        .error_code,
+        None
+    );
+    for fmt in [0, 1] {
+        for pk in [
+            Some(&b""[..]),
+            Some("01".as_bytes()),
+            Some("åäö_雪".as_bytes()),
+            Some(long_key.as_bytes()),
+            Some("missing".as_bytes()),
+            None,
+        ] {
+            c.assert_fast_matches_general(
+                &format!("text fmt={fmt} pk={pk:?}"),
+                "t_q",
+                &[],
+                &[pk],
+                fmt,
+            )
+            .await;
+        }
+    }
+
+    // ENUM PK must stay on general executor so invalid enum label fails with 22P02.
+    assert_eq!(
+        c.parse(
+            "e_q",
+            "SELECT \"public\".\"e_items\".\"val\" FROM \"public\".\"e_items\" WHERE \"public\".\"e_items\".\"id\" = $1 LIMIT 1",
+            &[],
+        )
+        .await
+        .error_code,
+        None
+    );
+    let e_bad = c
+        .assert_fast_matches_general("enum invalid", "e_q", &[], &[Some(b"bogus")], 0)
+        .await;
+    assert_eq!(e_bad.error_code.as_deref(), Some("22P02"));
+
+    // 3. Composite PK (bigint, int) in both PK order and reversed WHERE order.
+    assert_eq!(
+        c.parse(
+            "ci_fwd",
+            "SELECT a, b, note FROM comp_int WHERE a = $1 AND b = $2",
+            &[],
+        )
+        .await
+        .error_code,
+        None
+    );
+    assert_eq!(
+        c.parse(
+            "ci_rev",
+            "SELECT \"public\".\"comp_int\".\"note\" FROM \"public\".\"comp_int\" WHERE (\"public\".\"comp_int\".\"b\" = $2 AND \"public\".\"comp_int\".\"a\" = $1 AND 1=1) LIMIT $3 OFFSET $4",
+            &[],
+        )
+        .await
+        .error_code,
+        None
+    );
+    for fmt in [0, 1] {
+        for (a, b) in [
+            (Some(&b"10"[..]), Some(&b"1"[..])),
+            (Some(&b"10"[..]), Some(&b"2"[..])),
+            (Some(&b"-5"[..]), Some(&b"0"[..])),
+            (Some(&b"10"[..]), Some(&b"99"[..])),
+            (None, Some(&b"1"[..])),
+            (Some(&b"10"[..]), None),
+        ] {
+            c.assert_fast_matches_general("comp_int fwd", "ci_fwd", &[], &[a, b], fmt)
+                .await;
+            c.assert_fast_matches_general(
+                "comp_int rev",
+                "ci_rev",
+                &[],
+                &[a, b, Some(&b"1"[..]), Some(&b"0"[..])],
+                fmt,
+            )
+            .await;
+        }
+    }
+
+    // 4. Composite mixed PK (uuid, text) reversed in WHERE, with >96B text and UTF-8.
+    assert_eq!(
+        c.parse(
+            "cm_q",
+            "SELECT score FROM public.comp_mix WHERE slug = $2 AND tenant = $1 LIMIT 1",
+            &[],
+        )
+        .await
+        .error_code,
+        None
+    );
+    for fmt in [0, 1] {
+        for (t, s) in [
+            (Some(u1.as_bytes()), Some("home".as_bytes())),
+            (Some(u1.as_bytes()), Some(long_key.as_bytes())),
+            (Some(u2.as_bytes()), Some("åäö".as_bytes())),
+            (Some(u1.as_bytes()), Some("nope".as_bytes())),
+            (Some(u1.as_bytes()), None),
+        ] {
+            c.assert_fast_matches_general("comp_mix", "cm_q", &[], &[t, s], fmt)
+                .await;
+        }
+    }
+
+    // 5. Uncommitted writes + SAVEPOINT + ADD COLUMN on UUID/composite tables.
+    assert_eq!(c.simple("BEGIN").await.error_code, None);
+    assert_eq!(
+        c.simple(&format!(
+            "UPDATE public.comp_mix SET score = 999 WHERE tenant = '{u1}' AND slug = 'home'"
+        ))
+        .await
+        .error_code,
+        None
+    );
+    assert_eq!(
+        c.bind_describe_execute("cm_q", &[], &[Some(u1.as_bytes()), Some(b"home")], 0)
+            .await
+            .rows,
+        vec![vec![Some(b"999".to_vec())]]
+    );
+    assert_eq!(c.simple("SAVEPOINT sp").await.error_code, None);
+    assert_eq!(
+        c.simple(&format!(
+            "DELETE FROM public.comp_mix WHERE tenant = '{u1}' AND slug = 'home'"
+        ))
+        .await
+        .error_code,
+        None
+    );
+    assert!(
+        c.bind_describe_execute("cm_q", &[], &[Some(u1.as_bytes()), Some(b"home")], 0)
+            .await
+            .rows
+            .is_empty()
+    );
+    assert_eq!(c.simple("ROLLBACK TO SAVEPOINT sp").await.error_code, None);
+    assert_eq!(
+        c.bind_describe_execute("cm_q", &[], &[Some(u1.as_bytes()), Some(b"home")], 0)
+            .await
+            .rows,
+        vec![vec![Some(b"999".to_vec())]]
+    );
+    assert_eq!(c.simple("ROLLBACK").await.error_code, None);
+}
