@@ -97,6 +97,7 @@ mod fast;
 mod filtered_first;
 mod first_table;
 mod functions;
+mod index_count;
 mod joined_table;
 mod joins;
 mod known_keys;
@@ -6504,7 +6505,9 @@ impl Session {
             return Ok(None);
         }
         let alias = alias.as_deref();
-        let mut source = self.plan_agg_source(&schema, alias, filter, params)?;
+        let count_only =
+            index_count::is_count_only_agg(&schema, alias, filter, &agg_exprs, &group_by);
+        let mut source = self.plan_agg_source(&schema, alias, filter, count_only, params)?;
         if let Some(own) = known.as_ref().and(own_where).map(for_indexes)
             && let Some(AggSource::Scan(plan, _) | AggSource::Lookup(plan, _)) = &source
         {
@@ -6516,7 +6519,7 @@ impl Session {
                 source = None;
             }
         }
-        let ends = match group_by.is_empty() {
+        let ends = match group_by.is_empty() && !matches!(source, Some(AggSource::IndexCount(_))) {
             true => self.plan_ends((&schema, alias), filter, &agg_exprs, source.as_ref())?,
             false => None,
         };
@@ -6524,6 +6527,7 @@ impl Session {
             return Ok(None);
         }
         let where_c = match where_clause.as_deref() {
+            Some(_) if matches!(source, Some(AggSource::IndexCount(_))) => None,
             Some(wc) => {
                 let mut conjuncts = Vec::new();
                 split_and_conjuncts(wc, &mut conjuncts);
@@ -6602,6 +6606,7 @@ impl Session {
         table: &TableSchema,
         alias: Option<&str>,
         filter: Option<&Expr>,
+        count_only: bool,
         params: &[Value],
     ) -> SqlResult<Option<AggSource>> {
         let start = row_prefix(table.id);
@@ -6623,6 +6628,12 @@ impl Session {
             max_lookup_cost,
             known_rows: &[],
         };
+        if count_only
+            && let Some(ic) =
+                index_count::plan_index_count(&planning(u64::MAX), table, alias, filter)?
+        {
+            return Ok(Some(AggSource::IndexCount(ic)));
+        }
         // In a transaction or at a pinned commit, the general path reads from indexes. That records
         // only what was read, so that fewer serializable transactions conflict.
         if self.tx.is_some() || self.is_as_of_pinned() {
@@ -6726,6 +6737,7 @@ impl Session {
                 }
                 Ok(vec![acc])
             }
+            AggSource::IndexCount(_) => unreachable!("IndexCount is counted without decoding rows"),
         }
     }
 
@@ -6767,6 +6779,31 @@ impl Session {
             let states = match (at_ends, &agg.source) {
                 (Some(states), _) => states,
                 (None, None) => return Ok(None),
+                (None, Some(AggSource::IndexCount(ic))) => {
+                    let mut total: i64 = 0;
+                    for range in &ic.ranges {
+                        let counts = self.fold_keyed_range(
+                            range.clone(),
+                            None,
+                            None,
+                            || 0i64,
+                            |n, _, _| {
+                                *n += 1;
+                                Ok(())
+                            },
+                        )?;
+                        total += counts.into_iter().sum::<i64>();
+                    }
+                    let mut states = init_states;
+                    for st in &mut states {
+                        match st {
+                            AggState::CountStar(c) => *c = total,
+                            AggState::Count { count, .. } => *count = total,
+                            _ => unreachable!("is_count_only_agg checked count"),
+                        }
+                    }
+                    states
+                }
                 (None, Some(source)) => {
                     let partials = self.fold_agg_source(
                         (agg, source),
@@ -11302,6 +11339,7 @@ impl Session {
                         Ok(
                             (agg.ok().flatten()).and_then(|agg| match (agg.ends, agg.source) {
                                 (Some(ends), _) => Some(ends.describe()),
+                                (_, Some(AggSource::IndexCount(ic))) => Some(ic.description),
                                 (
                                     _,
                                     Some(AggSource::Scan(plan, _) | AggSource::Lookup(plan, _)),
@@ -11394,6 +11432,8 @@ enum AggSource {
     Scan(ScanPlan, EncodedRange),
     /// The few rows that a plan finds for a `WHERE`.
     Lookup(ScanPlan, Expr),
+    /// Exact key ranges of a safe index whose entries can be counted without reading rows.
+    IndexCount(index_count::IndexCount),
 }
 
 /// One row found by its key costs about as much as this many in a scan that aggregates on all cores

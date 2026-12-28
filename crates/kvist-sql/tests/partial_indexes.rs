@@ -1395,10 +1395,14 @@ fn write_skew_through_a_partial_index_fails() {
             let end = b
                 .execute_sql("COMMIT")
                 .map_or_else(|e| e.sqlstate(), |_| "ok");
+            // `count(*)` reads only the index entries, so changing an unindexed column (`note`)
+            // does not affect the count and need not conflict.
+            let expect_conflict =
+                conflict && !(what == "count(*)" && change.contains("SET note ="));
             assert_eq!(
                 end,
-                if conflict { "40001" } else { "ok" },
-                "{filter}: {change}"
+                if expect_conflict { "40001" } else { "ok" },
+                "{what} / {filter}: {change}"
             );
         }
     }
