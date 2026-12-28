@@ -626,7 +626,9 @@ fn groups_that_several_parts_have_count_once() {
             .unwrap();
     }
     assert_eq!((all.len, all.size()), (500, one.size()));
-    assert!(one.size() > 500 * 3 * 250);
+    // Key is stored once in the index (no duplicate copy in `values`) plus once in `max(t)`.
+    assert!(one.size() > 500 * 2 * 250);
+    assert!(one.size() < 500 * 3 * 250);
 }
 
 /// Its condition is in no `ON`, and there may be another one to join by.

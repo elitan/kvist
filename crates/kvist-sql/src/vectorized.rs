@@ -1119,6 +1119,40 @@ impl AggState {
             }),
         })
     }
+
+    /// Non-consuming finalize for evaluating `HAVING` before projecting passing groups.
+    pub fn finalize_ref(&self) -> SqlResult<Value> {
+        Ok(match self {
+            Self::CountStar(c) | Self::Count { count: c, .. } => Value::Int64(*c),
+            Self::Sum(total) => total.sum()?,
+            Self::Avg(total) => total.avg()?,
+            Self::Min(v) | Self::Max(v) => v.clone().unwrap_or(Value::Null),
+            Self::Distinct { inner, .. } => inner.finalize_ref()?,
+            Self::BoolAnd(b) | Self::BoolOr(b) => b.map(Value::Bool).unwrap_or(Value::Null),
+            Self::Bits { value, .. } => value.map_or(Value::Null, Value::Int64),
+            Self::Percentile(p) => p.clone().finish()?,
+            Self::Mode(m) => m.clone().finish(),
+            Self::ArrayAgg(v) if v.is_empty() => Value::Null,
+            Self::ArrayAgg(v) => Value::array(v.clone())?,
+            Self::JsonAgg(items) => {
+                if items.is_empty() {
+                    Value::Null
+                } else {
+                    Value::jsonb(serde_json::Value::Array(items.clone()))?
+                }
+            }
+            Self::JsonObjectAgg { map } => {
+                if map.is_empty() {
+                    Value::Null
+                } else {
+                    Value::jsonb(serde_json::Value::Object(map.clone()))?
+                }
+            }
+            Self::StringAgg { text, skip, .. } => text
+                .as_ref()
+                .map_or(Value::Null, |t| Value::Text(t[*skip..].to_string())),
+        })
+    }
 }
 
 fn add_bits(op: BinaryOp, value: &mut Option<i64>, n: i64) {

@@ -8050,7 +8050,7 @@ impl Session {
             }
         }
 
-        let mut values = std::mem::take(&mut groups.values).into_iter();
+        let mut values = groups.take_values();
         let project_group = |ext_vals: &mut [Value]| -> SqlResult<Vec<Value>> {
             if all_direct {
                 Ok(direct_cols
@@ -8086,17 +8086,20 @@ impl Session {
 
         let mut out_rows = if let Some(h) = &sel.having {
             // Evaluate `HAVING` across all groups before projecting any passing group, matching
-            // `rows_of_groups` error ordering exactly.
+            // `rows_of_groups` error ordering exactly while keeping only passing group numbers.
             let rewritten_h = rewrite_aggregates(h, agg_exprs);
             let compiled_h = compile_expr(&rewritten_h, &ext_names, params)
                 .filter(|_| stream::only_needs_row(&rewritten_h));
-            let mut passed: Vec<Vec<Value>> = Vec::new();
+            let mut ext_vals = vec![Value::Null; ext_names.len()];
+            let mut passed: Vec<u32> = Vec::new();
             for group in 0..groups.len {
                 self.interrupt.tick()?;
-                let mut ext_vals = Vec::with_capacity(ext_names.len());
-                ext_vals.extend(values.by_ref().take(width));
-                for (totals, call) in groups.totals.iter_mut().zip(agg_exprs.iter()) {
-                    ext_vals.push(totals.take(group, call).finalize()?);
+                let base = group * width;
+                for k in 0..width {
+                    std::mem::swap(&mut values[base + k], &mut ext_vals[k]);
+                }
+                for (i, (totals, call)) in groups.totals.iter().zip(agg_exprs.iter()).enumerate() {
+                    ext_vals[width + i] = totals.peek(group, call)?;
                 }
                 let ok = match &compiled_h {
                     Some(c) => c.eval_bool(&ext_vals)?,
@@ -8112,17 +8115,34 @@ impl Session {
                         self.eval_expr_full(&rewritten_h, &env, ctes)?.as_bool()? == Some(true)
                     }
                 };
+                for k in 0..width {
+                    std::mem::swap(&mut values[base + k], &mut ext_vals[k]);
+                }
                 if ok {
-                    passed.push(ext_vals);
+                    passed.push(group as u32);
                 }
             }
             let mut rows = Vec::with_capacity(passed.len());
-            for mut ext_vals in passed {
+            for group in passed {
                 self.interrupt.tick()?;
+                let group = group as usize;
+                let base = group * width;
+                for k in 0..width {
+                    ext_vals[k] = std::mem::replace(&mut values[base + k], Value::Null);
+                }
+                for (i, (totals, call)) in groups
+                    .totals
+                    .iter_mut()
+                    .zip(agg_exprs.iter())
+                    .enumerate()
+                {
+                    ext_vals[width + i] = totals.take(group, call).finalize()?;
+                }
                 rows.push(project_group(&mut ext_vals)?);
             }
             rows
         } else {
+            let mut values = values.into_iter();
             let mut ext_vals = Vec::with_capacity(ext_names.len());
             let mut rows = Vec::with_capacity(groups.len);
             for group in 0..groups.len {

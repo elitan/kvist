@@ -227,6 +227,17 @@ impl Totals {
             Self::Any(all) => std::mem::replace(&mut all[group], AggState::CountStar(0)),
         }
     }
+
+    /// Finalized value of `call` for a group without consuming its state (for `HAVING`).
+    pub(super) fn peek(&self, group: usize, call: &Expr) -> SqlResult<Value> {
+        match self {
+            Self::Rows(all) => Ok(Value::Int64(all[group])),
+            Self::Ints(all) => {
+                AggState::of_ints(is_call(call, "avg"), all[group].0, all[group].1).finalize()
+            }
+            Self::Any(all) => all[group].finalize_ref(),
+        }
+    }
 }
 
 /// What the state of an aggregate has allocated. Only `min` and `max` keep a value that may be large.
@@ -291,10 +302,39 @@ pub(super) fn value_of(
     }
 }
 
+/// Exact `Value` variant stored inside [`Index::Ints`] so the key can be reconstructed without
+/// keeping a duplicate `Value` copy in [`Groups::values`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IntKind {
+    Int64,
+    Timestamp,
+    LocalTimestamp,
+}
+
+impl IntKind {
+    fn extract(self, value: &Value) -> Option<Option<i64>> {
+        match (self, value) {
+            (_, Value::Null) => Some(None),
+            (Self::Int64, Value::Int64(n))
+            | (Self::Timestamp, Value::Timestamp(n))
+            | (Self::LocalTimestamp, Value::LocalTimestamp(n)) => Some(Some(*n)),
+            _ => None,
+        }
+    }
+
+    fn value(self, n: i64) -> Value {
+        match self {
+            Self::Int64 => Value::Int64(n),
+            Self::Timestamp => Value::Timestamp(n),
+            Self::LocalTimestamp => Value::LocalTimestamp(n),
+        }
+    }
+}
+
 /// How keys are stored and looked up for [`GroupBy::Values`].
 pub(super) enum KeyKind {
     /// Single column of `Int2 | Int4 | Int8 | Timestamp | Timestamptz`.
-    Int(usize),
+    Int(usize, IntKind),
     /// Single column of `Text` (compared by exact bytes).
     Text(usize),
     /// Single column of `Uuid`.
@@ -309,11 +349,9 @@ impl KeyKind {
     pub(super) fn of(exprs: &[Check], types: &[DataType]) -> Self {
         match exprs {
             [(Some(CompiledExpr::Col(c)), _)] => match types[*c] {
-                DataType::Int2
-                | DataType::Int4
-                | DataType::Int8
-                | DataType::Timestamp
-                | DataType::Timestamptz => Self::Int(*c),
+                DataType::Int2 | DataType::Int4 | DataType::Int8 => Self::Int(*c, IntKind::Int64),
+                DataType::Timestamptz => Self::Int(*c, IntKind::Timestamp),
+                DataType::Timestamp => Self::Int(*c, IntKind::LocalTimestamp),
                 DataType::Text => Self::Text(*c),
                 DataType::Uuid => Self::Uuid(*c),
                 _ => Self::Any,
@@ -351,6 +389,7 @@ enum Index {
     /// For each number, where the group is, and the reverse.
     Numbers(Vec<u32>, Vec<u32>),
     Ints {
+        kind: IntKind,
         null: Option<u32>,
         small: Vec<(i64, u32)>,
         map: Option<GroupMap<i64, u32>>,
@@ -371,71 +410,16 @@ enum Index {
     Keys(GroupMap<HashableValue, u32>),
 }
 
-impl Index {
-    /// Convert a typed single-column index to the general `Keys` index if a row holds an
-    /// unexpected `Value` variant (legacy format, `ALTER TYPE` without rewrite, etc.).
-    #[cold]
-    fn promote_to_keys(&mut self) {
-        let next = match std::mem::replace(self, Self::All) {
-            Self::Ints { null, small, map } => {
-                let cap = map.as_ref().map_or(small.len(), GroupMap::len)
-                    + usize::from(null.is_some());
-                let mut keys = group_map_with_capacity(cap);
-                if let Some(g) = null {
-                    keys.insert(HashableValue::Null, g);
-                }
-                if let Some(m) = map {
-                    for (k, g) in m {
-                        keys.insert(HashableValue::Int64(k), g);
-                    }
-                } else {
-                    for (k, g) in small {
-                        keys.insert(HashableValue::Int64(k), g);
-                    }
-                }
-                Self::Keys(keys)
-            }
-            Self::Texts { null, small, map } => {
-                let cap = map.as_ref().map_or(small.len(), GroupMap::len)
-                    + usize::from(null.is_some());
-                let mut keys = group_map_with_capacity(cap);
-                if let Some(g) = null {
-                    keys.insert(HashableValue::Null, g);
-                }
-                if let Some(m) = map {
-                    for (k, g) in m {
-                        keys.insert(HashableValue::Text(k), g);
-                    }
-                } else {
-                    for (k, g) in small {
-                        keys.insert(HashableValue::Text(k), g);
-                    }
-                }
-                Self::Keys(keys)
-            }
-            Self::Uuids { null, map } => {
-                let mut keys = group_map_with_capacity(map.len() + usize::from(null.is_some()));
-                if let Some(g) = null {
-                    keys.insert(HashableValue::Null, g);
-                }
-                for (k, g) in map {
-                    keys.insert(HashableValue::Uuid(k), g);
-                }
-                Self::Keys(keys)
-            }
-            other => other,
-        };
-        *self = next;
-    }
-}
-
 /// The groups of one part of the table, in the order of their first rows.
 pub(super) struct Groups {
     index: Index,
     pub(super) len: usize,
+    /// True when `kept` is solely the typed single key column stored inside `index`, so `values`
+    /// stays empty and keys are drained directly from `index` on output.
+    key_only: bool,
     /// The first row of each group: the values that the select list needs, or the row of the joined
     /// table that has them.
-    pub(super) values: Vec<Value>,
+    values: Vec<Value>,
     rows: Vec<u32>,
     pub(super) totals: Vec<Totals>,
     /// What keys and values have allocated.
@@ -444,12 +428,21 @@ pub(super) struct Groups {
 
 impl Groups {
     pub(super) fn new(by: &GroupBy, aggregates: &[Aggregate]) -> Self {
+        let key_only = matches!(
+            by,
+            GroupBy::Values {
+                kept,
+                kind: KeyKind::Int(col, _) | KeyKind::Text(col) | KeyKind::Uuid(col),
+                ..
+            } if kept.as_slice() == [*col]
+        );
         Self {
             index: match by {
                 GroupBy::All => Index::All,
                 GroupBy::Row { count, .. } => Index::Numbers(vec![NONE; *count], Vec::new()),
                 GroupBy::Values { kind, exprs, .. } => match kind {
-                    KeyKind::Int(_) => Index::Ints {
+                    KeyKind::Int(_, int_kind) => Index::Ints {
+                        kind: *int_kind,
                         null: None,
                         small: Vec::new(),
                         map: None,
@@ -471,6 +464,7 @@ impl Groups {
                 },
             },
             len: 0,
+            key_only,
             values: Vec::new(),
             rows: Vec::new(),
             totals: aggregates.iter().map(Totals::new).collect(),
@@ -478,7 +472,138 @@ impl Groups {
         }
     }
 
-    fn size(&self) -> usize {
+    /// Convert a typed single-column index to the general `Keys` index if a row holds an
+    /// unexpected `Value` variant (legacy format, `ALTER TYPE` without rewrite, etc.).
+    /// If `key_only` was set, materializes existing keys into `self.values` first.
+    #[cold]
+    fn promote_to_keys(&mut self) {
+        let materialize = self.key_only;
+        if materialize {
+            self.values = vec![Value::Null; self.len];
+            self.key_only = false;
+        }
+        let next = match std::mem::replace(&mut self.index, Index::All) {
+            Index::Ints {
+                kind,
+                null,
+                small,
+                map,
+            } => {
+                let cap = map.as_ref().map_or(small.len(), GroupMap::len)
+                    + usize::from(null.is_some());
+                let mut keys = group_map_with_capacity(cap);
+                if let Some(g) = null {
+                    keys.insert(HashableValue::Null, g);
+                }
+                if let Some(m) = map {
+                    for (k, g) in m {
+                        if materialize {
+                            self.values[g as usize] = kind.value(k);
+                        }
+                        keys.insert(HashableValue::Int64(k), g);
+                    }
+                } else {
+                    for (k, g) in small {
+                        if materialize {
+                            self.values[g as usize] = kind.value(k);
+                        }
+                        keys.insert(HashableValue::Int64(k), g);
+                    }
+                }
+                Index::Keys(keys)
+            }
+            Index::Texts { null, small, map } => {
+                let cap = map.as_ref().map_or(small.len(), GroupMap::len)
+                    + usize::from(null.is_some());
+                let mut keys = group_map_with_capacity(cap);
+                if let Some(g) = null {
+                    keys.insert(HashableValue::Null, g);
+                }
+                if let Some(m) = map {
+                    for (k, g) in m {
+                        if materialize {
+                            let val = Value::Text(k.clone());
+                            self.allocated += allocated(&val).unwrap_or(0);
+                            self.values[g as usize] = val;
+                        }
+                        keys.insert(HashableValue::Text(k), g);
+                    }
+                } else {
+                    for (k, g) in small {
+                        if materialize {
+                            let val = Value::Text(k.clone());
+                            self.allocated += allocated(&val).unwrap_or(0);
+                            self.values[g as usize] = val;
+                        }
+                        keys.insert(HashableValue::Text(k), g);
+                    }
+                }
+                Index::Keys(keys)
+            }
+            Index::Uuids { null, map } => {
+                let mut keys = group_map_with_capacity(map.len() + usize::from(null.is_some()));
+                if let Some(g) = null {
+                    keys.insert(HashableValue::Null, g);
+                }
+                for (k, g) in map {
+                    if materialize {
+                        self.values[g as usize] = Value::Uuid(uuid::Uuid::from_bytes(k));
+                    }
+                    keys.insert(HashableValue::Uuid(k), g);
+                }
+                Index::Keys(keys)
+            }
+            other => other,
+        };
+        self.index = next;
+    }
+
+    /// Take the kept values in discovery order (`0..self.len`), dropping the hash index early so
+    /// its bucket array is freed before projecting output rows. For `key_only` text groups this
+    /// moves each `String` directly out of the index with zero clones.
+    pub(super) fn take_values(&mut self) -> Vec<Value> {
+        let index = std::mem::replace(&mut self.index, Index::All);
+        if !self.key_only {
+            return std::mem::take(&mut self.values);
+        }
+        self.key_only = false;
+        let mut out = vec![Value::Null; self.len];
+        match index {
+            Index::Ints {
+                kind, small, map, ..
+            } => {
+                if let Some(m) = map {
+                    for (k, g) in m {
+                        out[g as usize] = kind.value(k);
+                    }
+                } else {
+                    for (k, g) in small {
+                        out[g as usize] = kind.value(k);
+                    }
+                }
+            }
+            Index::Texts { small, map, .. } => {
+                if let Some(m) = map {
+                    for (k, g) in m {
+                        out[g as usize] = Value::Text(k);
+                    }
+                } else {
+                    for (k, g) in small {
+                        out[g as usize] = Value::Text(k);
+                    }
+                }
+            }
+            Index::Uuids { map, .. } => {
+                for (k, g) in map {
+                    out[g as usize] = Value::Uuid(uuid::Uuid::from_bytes(k));
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    pub(super) fn size(&self) -> usize {
         let index = match &self.index {
             Index::All => 0,
             Index::Numbers(of, numbers) => (of.capacity() + numbers.capacity()) * size_of::<u32>(),
@@ -576,24 +701,24 @@ impl Groups {
             (
                 GroupBy::Values {
                     kept,
-                    kind: KeyKind::Int(col),
+                    kind: KeyKind::Int(col, int_kind),
                     ..
                 },
-                Index::Ints { null, small, map },
+                Index::Ints {
+                    null, small, map, ..
+                },
             ) => {
-                let val = match row[*col].loaded()? {
-                    Value::Null => None,
-                    Value::Int64(n) | Value::Timestamp(n) | Value::LocalTimestamp(n) => Some(*n),
-                    _ => {
-                        self.index.promote_to_keys();
-                        return self.find_inner(by, aggregates, matches, row, env, strict_size);
-                    }
+                let Some(val) = int_kind.extract(row[*col].loaded()?) else {
+                    self.promote_to_keys();
+                    return self.find_inner(by, aggregates, matches, row, env, strict_size);
                 };
                 let next = self.len as u32;
                 if let Some(existing) = lookup_or_insert_int(null, small, map, val, next) {
                     return Ok(existing as usize);
                 }
-                self.push_kept(kept, row, strict_size)?;
+                if !self.key_only {
+                    self.push_kept(kept, row, strict_size)?;
+                }
             }
             (
                 GroupBy::Values {
@@ -607,7 +732,7 @@ impl Groups {
                     Value::Null => None,
                     Value::Text(s) => Some(s.as_str()),
                     _ => {
-                        self.index.promote_to_keys();
+                        self.promote_to_keys();
                         return self.find_inner(by, aggregates, matches, row, env, strict_size);
                     }
                 };
@@ -617,7 +742,9 @@ impl Groups {
                     return Ok(group as usize);
                 }
                 self.allocated += added_bytes;
-                self.push_kept(kept, row, strict_size)?;
+                if !self.key_only {
+                    self.push_kept(kept, row, strict_size)?;
+                }
             }
             (
                 GroupBy::Values {
@@ -631,7 +758,7 @@ impl Groups {
                     Value::Null => None,
                     Value::Uuid(u) => Some(*u.as_bytes()),
                     _ => {
-                        self.index.promote_to_keys();
+                        self.promote_to_keys();
                         return self.find_inner(by, aggregates, matches, row, env, strict_size);
                     }
                 };
@@ -649,7 +776,9 @@ impl Groups {
                         map.insert(bytes, self.len as u32);
                     }
                 }
-                self.push_kept(kept, row, strict_size)?;
+                if !self.key_only {
+                    self.push_kept(kept, row, strict_size)?;
+                }
             }
             (GroupBy::Values { exprs, kept, .. }, Index::Multi { map, buf }) => {
                 buf.clear();
@@ -729,9 +858,13 @@ impl Groups {
             *self = other;
             return Ok(());
         }
-        if std::mem::discriminant(&self.index) != std::mem::discriminant(&other.index) {
-            self.index.promote_to_keys();
-            other.index.promote_to_keys();
+        let same_index = match (&self.index, &other.index) {
+            (Index::Ints { kind: a, .. }, Index::Ints { kind: b, .. }) => a == b,
+            (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+        };
+        if !same_index {
+            self.promote_to_keys();
+            other.promote_to_keys();
         }
         // Extract keys from `other` in its discovery order (`0..other.len`).
         let mut int_keys: Vec<Option<i64>> = Vec::new();
@@ -801,7 +934,12 @@ impl Groups {
                     }
                     is_known
                 }
-                (Index::Ints { null, small, map }, Index::Ints { .. }) => {
+                (
+                    Index::Ints {
+                        null, small, map, ..
+                    },
+                    Index::Ints { .. },
+                ) => {
                     let next = self.len as u32;
                     match lookup_or_insert_int(null, small, map, int_keys[from], next) {
                         Some(group) => {
@@ -1147,7 +1285,7 @@ impl Session {
             mut groups,
             held: _held,
         } = found;
-        let mut values = std::mem::take(&mut groups.values).into_iter();
+        let mut values = groups.take_values().into_iter();
         let width = kept.len();
         let rows = (0..groups.len).map(|group| {
             let row: Vec<Value> = match &by {
