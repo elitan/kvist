@@ -1011,6 +1011,19 @@ impl AggState {
     }
 
     /// Merge another thread-local `AggState` into `self` for parallel multi-core aggregation!
+    /// `avg` or `sum` of whole numbers.
+    pub(crate) fn of_ints(is_avg: bool, count: i64, ints: i128) -> Self {
+        let total = Total {
+            count,
+            ints,
+            ..Total::default()
+        };
+        match is_avg {
+            true => Self::Avg(total),
+            false => Self::Sum(total),
+        }
+    }
+
     pub fn merge(&mut self, other: Self) -> SqlResult<()> {
         match (self, other) {
             (Self::CountStar(a), Self::CountStar(b)) => *a += b,

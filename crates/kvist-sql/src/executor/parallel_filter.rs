@@ -81,7 +81,7 @@ type Source<'a> = (
 );
 
 /// Checking a row takes about this many times as long as counting it.
-const ROW_COST: usize = 5;
+pub(super) const ROW_COST: usize = 5;
 
 /// How often a thread tells the others what it has found.
 const ROWS_PER_CHECK: usize = 256;

@@ -100,8 +100,10 @@ mod fast;
 mod filtered_first;
 mod first_table;
 mod functions;
+mod hashed_rows;
 mod in_lookup;
 mod index_count;
+mod join_groups;
 mod joined_table;
 mod joins;
 mod known_keys;
@@ -161,6 +163,7 @@ pub use fast::{CompiledFor, PkUpdate, RowLockWait};
 pub(crate) use first_table::and;
 use functions::{FunctionsCache, Notices};
 pub(crate) use functions::{definition as function_definition, has_user_call};
+pub use hashed_rows::JOIN_MEMORY;
 pub(crate) use joins::on_one_table;
 use joins::{
     EarlyFilter, EarlyWhere, JoinKey, Joined, RowIndex, connected, equal_columns, is_constant_cast,
@@ -194,7 +197,6 @@ pub(crate) use srf::{builtin_srf_columns, is_builtin_srf};
 use stream::Offer;
 pub(crate) use stream::only_needs_row;
 pub use stream::{PART_BYTES, RowStream, is_pure_stream_function};
-pub use stream_join::JOIN_MEMORY;
 use subquery::{IndexUse, OuterReads, Subquery};
 pub(crate) use topk::MAX_TOPK_CAP;
 pub(crate) use trigger_ddl::definition as trigger_definition;
@@ -7294,6 +7296,15 @@ impl Session {
         {
             return Ok(res);
         }
+        // The same for a large join.
+        if !sel.joins.is_empty()
+            && outer_aggs.is_empty()
+            && first.rows.is_none()
+            && has_aggregates(sel)
+            && let Some(found) = self.try_join_groups(sel, params, ctes)?
+        {
+            return Ok(found);
+        }
 
         // Split WHERE into AND-conjuncts so single-table filters push down BEFORE Hash Joins!
         let mut conjuncts: Vec<&Expr> = Vec::new();
@@ -10680,9 +10691,44 @@ impl Session {
             group_order.push(gkey);
         }
 
-        // The first row of each group, followed by its aggregates.
-        let mut ext_names = col_bindings.to_vec();
-        let mut ext_types = col_types.to_vec();
+        let groups = (group_order.iter())
+            .filter_map(|key| groups.remove(key))
+            .map(Ok);
+        let from = (col_bindings, col_types);
+        self.rows_of_groups(
+            sel,
+            (&agg_exprs, own_aggs),
+            from,
+            None,
+            groups,
+            params,
+            ctes,
+        )
+    }
+
+    /// The result of a query with aggregates. A group has its first row, or only the `kept` columns of
+    /// it, and what was computed for each of `aggs`. The first `own_aggs` of these are of this query, the
+    /// others are needed by its subqueries.
+    #[allow(clippy::too_many_arguments)]
+    fn rows_of_groups(
+        &self,
+        sel: &SelectStmt,
+        (agg_exprs, own_aggs): (&[Expr], usize),
+        (col_bindings, col_types): (&[(Option<String>, String)], &[DataType]),
+        kept: Option<&[usize]>,
+        groups: impl Iterator<Item = SqlResult<(Vec<Value>, Vec<AggState>)>>,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
+        let outer = self.outer();
+        // The row of each group, followed by its aggregates.
+        let (mut ext_names, mut ext_types) = match kept {
+            None => (col_bindings.to_vec(), col_types.to_vec()),
+            Some(kept) => (kept.iter())
+                .map(|c| (col_bindings[*c].clone(), col_types[*c].clone()))
+                .unzip(),
+        };
+        let width = ext_names.len();
         for (i, agg) in agg_exprs.iter().enumerate() {
             let known = self.with_types(col_bindings, col_types, ctes, |env| static_type(agg, env));
             let name = match i.checked_sub(own_aggs) {
@@ -10696,11 +10742,10 @@ impl Session {
             .having
             .as_ref()
             .map(|h| rewrite_aggregates(h, &agg_exprs[..own_aggs]));
-        let mut ext_rows = Vec::with_capacity(group_order.len());
-        for gkey in group_order {
-            let Some((mut row, states)) = groups.remove(&gkey) else {
-                continue;
-            };
+        let mut ext_rows = Vec::with_capacity(groups.size_hint().0);
+        for group in groups {
+            self.interrupt.tick()?;
+            let (mut row, states) = group?;
             for state in states {
                 row.push(state.finalize()?);
             }
@@ -10724,7 +10769,7 @@ impl Session {
                 self.with_types(col_bindings, col_types, ctes, |env| static_type(agg, env))
                     .is_none()
             })
-            .map(|(i, _)| col_bindings.len() + i)
+            .map(|(i, _)| width + i)
             .collect();
         for i in unknown {
             if let Some(v) = ext_rows.iter().map(|r| &r[i]).find(|v| !v.is_null()) {

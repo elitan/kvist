@@ -717,6 +717,43 @@ fn hash_tables_have_a_limit() {
     }
 }
 
+/// The hash tables and the groups of all threads count. Over the limit, the usual way runs.
+#[test]
+fn groups_of_joins_have_a_limit() {
+    let _alone = alone(PART);
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s, LARGE);
+    let from = "FROM events e JOIN users u ON u.id = e.user_id";
+    for sql in [
+        // The group follows from the user, or not.
+        format!("SELECT u.id, count(*), sum(e.id), max(u.name) {from} GROUP BY 1 ORDER BY 1"),
+        format!("SELECT e.id, count(*), max(u.name || e.id) {from} GROUP BY 1 ORDER BY 1"),
+        format!("SELECT count(*), min(repeat(u.name, 1000)) {from}"),
+    ] {
+        let want = at_once(&mut s, &sql).unwrap();
+        let rows = want.1.len();
+        assert!([1, 1_000, 20_000].contains(&rows), "{rows}: {sql}");
+        for limit in [
+            0, 10_000, 50_000, 100_000, 200_000, 500_000, 2_000_000, 10_000_000,
+        ] {
+            JOIN_MEMORY.per_query.store(limit, Relaxed);
+            assert_eq!(at_once(&mut s, &sql).unwrap(), want, "{limit}: {sql}");
+            assert_eq!(JOIN_MEMORY.used.load(Relaxed), 0, "{limit}: {sql}");
+        }
+        JOIN_MEMORY.per_query.store(64 << 20, Relaxed);
+    }
+    // Memory that others hold counts as well.
+    let (_, _, rest) = begin(&mut s, USERS).unwrap();
+    JOIN_MEMORY
+        .per_server
+        .store(JOIN_MEMORY.used.load(Relaxed) + 1_000, Relaxed);
+    let sql = format!("SELECT count(*) {from}");
+    assert_eq!(at_once(&mut s, &sql).unwrap().1, [[Value::Int64(20_000)]]);
+    drop(rest);
+    assert_eq!(JOIN_MEMORY.used.load(Relaxed), 0);
+}
+
 /// One row of the large table can have more matches than fit in a part.
 #[test]
 fn a_part_can_end_between_the_matches_of_a_row() {
