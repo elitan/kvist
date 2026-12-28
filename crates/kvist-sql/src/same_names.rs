@@ -111,9 +111,6 @@ enum Of {
 struct Item {
     name: String,
     of: Of,
-    /// Whether this item cannot share a name with another in the same `FROM` unless their schemas
-    /// differ. False for unaliased functions.
-    must_be_unique: bool,
     /// What has its columns, and how many `WITH` queries that can read. Only if somebody could ask.
     source: Option<(TableFactor, usize)>,
     /// How the names in the settled statement call it.
@@ -547,7 +544,7 @@ impl Settler<'_> {
 
     /// Adds what is in `FROM` to the innermost scope. Returns the aliases of the results.
     fn select(&mut self, sel: &mut SelectStmt) -> SqlResult<Vec<String>> {
-        self.from(&mut sel.from, &mut sel.joins)?;
+        self.from(&mut sel.from, &mut sel.joins, 0)?;
         let outputs = (sel.projection.iter())
             .filter_map(|item| match item {
                 SelectItem::Expr { alias, .. } => alias.clone(),
@@ -609,7 +606,7 @@ impl Settler<'_> {
         self.with(&mut s.with, s.recursive)?;
         self.scopes.push(Vec::new());
         self.target(s.schema.as_deref(), &s.table, &mut s.alias)?;
-        self.from(&mut s.from, &mut s.from_joins)?;
+        self.from(&mut s.from, &mut s.from_joins, 0)?;
         self.exprs(s.assignments.iter_mut().map(|(_, e)| e))?;
         self.exprs(&mut s.where_clause)?;
         self.items(&mut s.returning)?;
@@ -623,7 +620,7 @@ impl Settler<'_> {
         self.with(&mut s.with, s.recursive)?;
         self.scopes.push(Vec::new());
         self.target(s.schema.as_deref(), &s.table, &mut s.alias)?;
-        self.from(&mut s.using, &mut s.using_joins)?;
+        self.from(&mut s.using, &mut s.using_joins, 0)?;
         self.exprs(&mut s.where_clause)?;
         self.items(&mut s.returning)?;
         self.scopes.pop();
@@ -663,13 +660,37 @@ impl Settler<'_> {
         Ok(())
     }
 
-    fn from(&mut self, from: &mut [TableFactor], joins: &mut [Join]) -> SqlResult<()> {
+    fn from(
+        &mut self,
+        from: &mut [TableFactor],
+        joins: &mut [Join],
+        start: usize,
+    ) -> SqlResult<()> {
         for table in from {
             self.factor(table)?;
         }
         for join in joins {
             self.factor(&mut join.right)?;
-            self.exprs(&mut join.on)?;
+            if let Some(on) = &mut join.on {
+                // `ON` inside a join group sees only this group's items (`start..`) and enclosing
+                // queries, while LATERAL subqueries and functions in the group still see preceding
+                // tables in the same `FROM`.
+                let hidden = (start > 0)
+                    .then(|| {
+                        self.scopes
+                            .last_mut()
+                            .map(|s| s.drain(..start).collect::<Vec<_>>())
+                    })
+                    .flatten();
+                let res = self.expr(on);
+                if let Some(mut hidden) = hidden
+                    && let Some(scope) = self.scopes.last_mut()
+                {
+                    hidden.append(scope);
+                    *scope = hidden;
+                }
+                res?;
+            }
         }
         Ok(())
     }
@@ -690,22 +711,8 @@ impl Settler<'_> {
                 ..
             } => {
                 if is_joins && let SetExpr::Select(sel) = &mut query.body {
-                    // `ON` inside a parenthesized or comma-grouped join cannot see preceding
-                    // sibling tables, only tables in this group and enclosing queries.
-                    let before = self.scopes.pop();
-                    self.scopes.push(Vec::new());
-                    let res = self.from(&mut sel.from, &mut sel.joins);
-                    let group = self.scopes.pop().unwrap_or_default();
-                    if let Some(mut before) = before {
-                        if res.is_ok() {
-                            for item in &group {
-                                check_unique(&before, &item.name, &item.of, item.must_be_unique)?;
-                            }
-                        }
-                        before.extend(group);
-                        self.scopes.push(before);
-                    }
-                    return res;
+                    let start = self.scopes.last().map_or(0, Vec::len);
+                    return self.from(&mut sel.from, &mut sel.joins, start);
                 }
                 // It does not see the tables next to it.
                 let own = match lateral {
@@ -745,13 +752,13 @@ impl Settler<'_> {
         if let Some(scope) = self.scopes.last() {
             check_unique(scope, &name, &Of::Other, has_alias)?;
         }
-        self.add(&name, Of::Other, has_alias, name.clone(), factor);
+        self.other(&name, factor);
         Ok(())
     }
 
     /// Add something that is no table of a schema.
     fn other(&mut self, name: &str, factor: &TableFactor) {
-        self.add(name, Of::Other, false, name.to_string(), factor);
+        self.add(name, Of::Other, name.to_string(), factor);
     }
 
     fn target(
@@ -796,11 +803,11 @@ impl Settler<'_> {
             new = format!("{name}{MARK}{schema}{MARK}");
             *alias = Some(new.clone());
         }
-        self.add(&visible, of, true, new, &table_named(schema, name));
+        self.add(&visible, of, new, &table_named(schema, name));
         Ok(())
     }
 
-    fn add(&mut self, name: &str, of: Of, must_be_unique: bool, new: String, source: &TableFactor) {
+    fn add(&mut self, name: &str, of: Of, new: String, source: &TableFactor) {
         if !self.is_ready {
             let seen = self.seen.entry(shown(name).to_ascii_lowercase());
             seen.or_default().insert(of.clone());
@@ -809,7 +816,6 @@ impl Settler<'_> {
         let item = Item {
             name: name.to_string(),
             of,
-            must_be_unique,
             source,
             new,
         };

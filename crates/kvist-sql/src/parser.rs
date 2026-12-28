@@ -5437,10 +5437,16 @@ impl Parser {
             let has_name = |table: &TableFactor, joins: &[Join], name: &[String]| {
                 may_have(table, name) || joins.iter().any(|j| may_have(&j.right, name))
             };
+            let has_certain = |table: &TableFactor, joins: &[Join], name: &[String]| {
+                definitely_has(table, name) || joins.iter().any(|j| definitely_has(&j.right, name))
+            };
             let names_table_before = |on: &Expr| {
                 let mut found = false;
                 for_each_name(on, &mut |name| {
-                    found |= has_name(&first, &joins, name);
+                    // A schema-qualified name that definitely matches an explicit table after the
+                    // comma cannot refer to a table before it (a duplicate schema.table is 42712).
+                    found |= has_name(&first, &joins, name)
+                        && !(name.len() > 2 && has_certain(&table, &own, name));
                 });
                 found
             };

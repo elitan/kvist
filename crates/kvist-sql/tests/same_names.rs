@@ -452,3 +452,102 @@ fn cte_in_subquery_does_not_hide_schema_qualified_optional_outer_row() {
         "{\"a\": 1}",
     );
 }
+
+#[test]
+fn lateral_and_functions_in_join_groups_keep_preceding_tables_visible() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE SCHEMA s3;
+         CREATE TABLE s1.a (id int PRIMARY KEY);
+         CREATE TABLE s1.o (id int PRIMARY KEY, v int);
+         CREATE TABLE s2.o (id int PRIMARY KEY, v int);
+         CREATE TABLE s3.o (id int PRIMARY KEY, v int);
+         INSERT INTO s1.a VALUES (1), (2);
+         INSERT INTO s1.o VALUES (1, 10), (2, 20);
+         INSERT INTO s2.o VALUES (1, 100), (2, 200);
+         INSERT INTO s3.o VALUES (1, 1000), (2, 2000);",
+    );
+    // LATERAL and functions inside a group see both preceding tables and tables in the group, so
+    // an unqualified `o` is ambiguous (42P09), while `ON` inside the group sees only the group.
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id, z.q
+             FROM s1.o, (s2.o JOIN LATERAL (SELECT o.v AS q) z ON true)",
+        ),
+        "42P09",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id, u
+             FROM s1.o, (s2.o JOIN unnest(ARRAY[o.v]) u ON true)",
+        ),
+        "42P09",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id, g
+             FROM s1.o, (s2.o JOIN generate_series(1, o.id) g ON true)",
+        ),
+        "42P09",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id, z.q
+             FROM s1.o, (s2.o JOIN LATERAL (SELECT s2.o.v AS q) z ON o.id = s2.o.id)
+             ORDER BY 1, 2",
+        ),
+        "1|1|100;1|2|200;2|1|100;2|2|200",
+    );
+    // Unqualified table before the comma: ambiguous inside parenthesized LATERAL, and works in a
+    // comma join when `ON` references an explicit schema-qualified table after the comma.
+    run(&mut s, "SET search_path = s1, s2, s3");
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id, z.q
+             FROM o, (s2.o JOIN LATERAL (SELECT o.v AS q) z ON true)",
+        ),
+        "42P09",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id, z.q
+             FROM o, s2.o JOIN LATERAL (SELECT s1.o.v AS q) z ON s2.o.id = 1
+             ORDER BY 1, 2",
+        ),
+        "1|1|10;2|1|20",
+    );
+    // Two-level nested groups: LATERAL sees all enclosing levels (42P09), while `ON` sees only
+    // its own group.
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id, s3.o.id, z.q
+             FROM s1.o, (s2.o JOIN (s3.o JOIN LATERAL (SELECT o.v AS q) z ON true) ON true)",
+        ),
+        "42P09",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT s1.o.id, s2.o.id, s3.o.id
+             FROM s1.o, (s2.o JOIN (s3.o JOIN s1.a ON o.id = s1.a.id) ON s2.o.id = s1.a.id)
+             ORDER BY 1, 2, 3",
+        ),
+        "1|1|1;1|2|2;2|1|1;2|2|2",
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "SELECT s1.o.id
+             FROM s1.o, (s2.o JOIN (s3.o JOIN s1.a ON s1.o.id = s1.a.id) ON true)",
+        ),
+        "42P01",
+    );
+}
