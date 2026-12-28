@@ -27,6 +27,30 @@ type Rows = Vec<(Vec<u8>, Vec<Value>)>;
 /// Schema (if given) and name of a table, view, index or type.
 pub(super) type ObjectName = (Option<String>, String);
 
+#[cfg(test)]
+thread_local! {
+    /// Force `ADD COLUMN` to read and rewrite all rows, to compare both paths.
+    pub(crate) static REWRITE_ON_ADD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn force_rewrite_on_add() -> bool {
+    REWRITE_ON_ADD.get()
+}
+
+#[cfg(not(test))]
+fn force_rewrite_on_add() -> bool {
+    false
+}
+
+fn is_null_default(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Value::Null) => true,
+        Expr::Cast { expr, .. } => is_null_default(expr),
+        _ => false,
+    }
+}
+
 impl Session {
     // ---- Databases and schemas ----
 
@@ -1123,6 +1147,16 @@ impl Session {
         })
     }
 
+    fn table_has_rows(&self, table_id: u32) -> SqlResult<bool> {
+        let prefix = row_prefix(table_id);
+        let end = next_prefix(&prefix);
+        self.with_view(|v| {
+            Ok(!v
+                .kv_range_limit(Some(&prefix), end.as_deref(), Some(1))?
+                .is_empty())
+        })
+    }
+
     // ---- ALTER TABLE ----
 
     pub(super) fn exec_alter_table(
@@ -1507,7 +1541,7 @@ impl Session {
         let c = schema.columns.len();
         let mut col = col.clone();
         self.resolve_column_type(&mut col)?;
-        let mut rows = self.table_rows(schema)?;
+        let before = schema.clone();
         spell_out_rows(schema);
         schema.columns.push(col);
         self.check_new_column(schema, c)?;
@@ -1519,6 +1553,44 @@ impl Session {
             false => self.default_sequence(schema, c)?,
         };
         let col = &schema.columns[c];
+        let is_null_only = sequence.is_none()
+            && col.identity.is_none()
+            && col.generated_expr.is_none()
+            && col.default_expr.as_ref().is_none_or(is_null_default);
+
+        // Missing trailing columns read as NULL, so fail fast on NOT NULL without scanning the table.
+        if is_null_only
+            && !col.nullable
+            && !force_rewrite_on_add()
+            && self.table_has_rows(schema.id)?
+        {
+            return Err(SqlError::contains_nulls(schema, &col.name));
+        }
+
+        let has_pk_constraint = constraints
+            .iter()
+            .any(|tc| matches!(tc, TableConstraint::PrimaryKey { .. }));
+        if is_null_only && !col.primary_key && !has_pk_constraint && !force_rewrite_on_add() {
+            for tc in constraints {
+                new.add_table_constraint(&schema.columns, tc.clone())?;
+            }
+            let fks_are_null = new.foreign_keys.iter().all(|fk| fk.columns.contains(&c));
+            let needs_rows = !new.unique.is_empty()
+                || new.checks.iter().any(|chk| chk.validated)
+                || !fks_are_null;
+            let rows = if needs_rows {
+                let mut rows = self.table_rows(&before)?;
+                for (_, row) in &mut rows {
+                    row.push(Value::Null);
+                }
+                rows
+            } else {
+                Vec::new()
+            };
+            return self.add_constraints(wb, effects, schema, new, &rows);
+        }
+
+        let mut rows = self.table_rows(&before)?;
         for (_, row) in &mut rows {
             // Per row: the default may be random.
             row.push(match &sequence {

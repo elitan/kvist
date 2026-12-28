@@ -444,3 +444,44 @@ fn concurrent_writers_leave_no_gaps() {
         assert_eq!(mirror.rows, table(store));
     });
 }
+
+#[test]
+fn add_column_without_default_emits_no_row_events_and_short_rows_decode_null() {
+    let db = KvistDb::open_in_memory().unwrap();
+    let store = db.store();
+    db.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT);
+         INSERT INTO t VALUES (1, 10), (2, 20);",
+    )
+    .unwrap();
+    let after_insert = store.read_branch("main").unwrap().commit_id();
+
+    // Catalog-only ADD COLUMN must not emit per-row UPDATE events.
+    db.execute("ALTER TABLE t ADD COLUMN extra INT").unwrap();
+    let (after_alter, alter_events) = poll_cdc_changes(store, "main", after_insert).unwrap();
+    assert!(
+        alter_events.is_empty(),
+        "expected no CDC row events on ADD COLUMN, got {alter_events:?}"
+    );
+
+    // Subsequent UPDATE and DELETE on short rows decode old_row with `extra: null`.
+    db.execute("UPDATE t SET extra = 99 WHERE id = 1").unwrap();
+    db.execute("DELETE FROM t WHERE id = 2").unwrap();
+    let (_, dml_events) = poll_cdc_changes(store, "main", after_alter).unwrap();
+    assert_eq!(dml_events.len(), 2);
+    assert_eq!(dml_events[0].op, CdcOp::Update);
+    assert_eq!(
+        dml_events[0].old_row,
+        Some(json!({ "id": 1, "v": 10, "extra": null }))
+    );
+    assert_eq!(
+        dml_events[0].new_row,
+        Some(json!({ "id": 1, "v": 10, "extra": 99 }))
+    );
+    assert_eq!(dml_events[1].op, CdcOp::Delete);
+    assert_eq!(
+        dml_events[1].old_row,
+        Some(json!({ "id": 2, "v": 20, "extra": null }))
+    );
+    assert_eq!(dml_events[1].new_row, None);
+}

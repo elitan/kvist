@@ -56,6 +56,7 @@ mod tests {
         "PUSHED_KEYS",
         "READS",
         "READ_EVERYTHING",
+        "REWRITE_ON_ADD",
         "ROWS",
         "SCAN_BUDGET",
         "TRIES",
