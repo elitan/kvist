@@ -11,8 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: comma4, sha: ce3e04b185a7ee8a702b518fa060405b8225010f, with: "" }
-          - { name: ranges3, sha: 695dd80919fa061fe3e2fa9282a6866bb28019e3, with: "" }
+          - { name: jg-main, sha: 66dcd3c82496707b381749ab8a2fe363c245e079, with: "" }
+          - { name: jg, sha: c2f3f017c9b2ab139ccb14185757cb5ddea2c218, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
