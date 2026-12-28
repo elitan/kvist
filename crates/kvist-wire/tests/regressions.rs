@@ -1951,3 +1951,175 @@ async fn prepared_pk_lookup_on_deferrable_int_pk_uses_index_not_row_key() {
     // 1 column, length 6, "twenty"
     assert_eq!(rows[0].1, b"\0\x01\0\0\0\x06twenty");
 }
+
+#[tokio::test]
+async fn fast_writes_respect_read_only_transactions() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    let setup = "CREATE TABLE ro_t (id INT PRIMARY KEY, v INT);
+                 INSERT INTO ro_t VALUES (1, 10);
+                 CREATE TABLE ro_log (a INT, b INT);";
+    assert_eq!(c.query(setup).await.0, None);
+
+    // Prepare statements that compile to FastPlan::PkSelect, PkUpdate, and KeylessInsert.
+    c.send(b'P', b"sel\0SELECT v FROM ro_t WHERE id = $1\0\0\0")
+        .await;
+    c.send(b'P', b"upd\0UPDATE ro_t SET v = $1 WHERE id = $2\0\0\0")
+        .await;
+    c.send(
+        b'P',
+        b"ins\0INSERT INTO ro_log (a, b) VALUES ($1, $2)\0\0\0",
+    )
+    .await;
+    assert_eq!(c.sync().await, (None, b'I'));
+
+    let bind_one = |stmt: &str, p1: &str| {
+        let mut b = Vec::new();
+        b.push(0);
+        b.extend_from_slice(stmt.as_bytes());
+        b.push(0);
+        b.extend_from_slice(&0u16.to_be_bytes());
+        b.extend_from_slice(&1u16.to_be_bytes());
+        b.extend_from_slice(&(p1.len() as i32).to_be_bytes());
+        b.extend_from_slice(p1.as_bytes());
+        b.extend_from_slice(&0u16.to_be_bytes());
+        b
+    };
+    let bind_two = |stmt: &str, p1: &str, p2: &str| {
+        let mut b = Vec::new();
+        b.push(0);
+        b.extend_from_slice(stmt.as_bytes());
+        b.push(0);
+        b.extend_from_slice(&0u16.to_be_bytes());
+        b.extend_from_slice(&2u16.to_be_bytes());
+        b.extend_from_slice(&(p1.len() as i32).to_be_bytes());
+        b.extend_from_slice(p1.as_bytes());
+        b.extend_from_slice(&(p2.len() as i32).to_be_bytes());
+        b.extend_from_slice(p2.as_bytes());
+        b.extend_from_slice(&0u16.to_be_bytes());
+        b
+    };
+
+    // 1. BEGIN READ ONLY & 2. BEGIN; SET TRANSACTION READ ONLY
+    for enter in ["BEGIN READ ONLY", "BEGIN; SET TRANSACTION READ ONLY"] {
+        // Fast SELECT still works inside read-only tx.
+        assert_eq!(c.query(enter).await, (None, b'T'));
+        c.send(b'B', &bind_one("sel", "1")).await;
+        c.send(b'E', b"\0\0\0\0\0").await;
+        c.send(b'S', b"").await;
+        let msgs = c.until(b'Z').await;
+        assert!(
+            msgs.iter()
+                .any(|(k, v)| *k == b'D' && v == b"\0\x01\0\0\0\x0210")
+        );
+        assert_eq!(c.query("COMMIT").await, (None, b'I'));
+
+        // Prepared fast UPDATE must fail with 25006, even when the key does not exist.
+        for target_id in ["1", "999"] {
+            assert_eq!(c.query(enter).await, (None, b'T'));
+            c.send(b'B', &bind_two("upd", "99", target_id)).await;
+            c.send(b'E', b"\0\0\0\0\0").await;
+            assert_eq!(
+                c.sync().await,
+                (Some("25006".into()), b'E'),
+                "{enter} upd id={target_id}"
+            );
+            assert_eq!(c.query("ROLLBACK").await, (None, b'I'));
+        }
+
+        // Prepared fast keyless INSERT must fail with 25006.
+        assert_eq!(c.query(enter).await, (None, b'T'));
+        c.send(b'B', &bind_two("ins", "1", "2")).await;
+        c.send(b'E', b"\0\0\0\0\0").await;
+        assert_eq!(c.sync().await, (Some("25006".into()), b'E'), "{enter} ins");
+        assert_eq!(c.query("ROLLBACK").await, (None, b'I'));
+
+        // Simple query fast UPDATE must fail with 25006, even when the key does not exist.
+        for target_id in [1, 999] {
+            assert_eq!(c.query(enter).await, (None, b'T'));
+            assert_eq!(
+                c.query(&format!("UPDATE ro_t SET v = 99 WHERE id = {target_id}"))
+                    .await,
+                (Some("25006".into()), b'E'),
+                "{enter} simple upd id={target_id}"
+            );
+            assert_eq!(c.query("ROLLBACK").await, (None, b'I'));
+        }
+    }
+
+    // 3. default_transaction_read_only = on (autocommit and inside BEGIN)
+    assert_eq!(
+        c.query("SET default_transaction_read_only = on").await,
+        (None, b'I')
+    );
+    for target_id in ["1", "999"] {
+        c.send(b'B', &bind_two("upd", "99", target_id)).await;
+        c.send(b'E', b"\0\0\0\0\0").await;
+        assert_eq!(
+            c.sync().await,
+            (Some("25006".into()), b'I'),
+            "default ro upd id={target_id}"
+        );
+    }
+
+    c.send(b'B', &bind_two("ins", "1", "2")).await;
+    c.send(b'E', b"\0\0\0\0\0").await;
+    assert_eq!(
+        c.sync().await,
+        (Some("25006".into()), b'I'),
+        "default ro ins"
+    );
+
+    for target_id in [1, 999] {
+        assert_eq!(
+            c.query(&format!("UPDATE ro_t SET v = 99 WHERE id = {target_id}"))
+                .await,
+            (Some("25006".into()), b'I'),
+            "default ro simple upd id={target_id}"
+        );
+    }
+
+    // Inside BEGIN under default_transaction_read_only = on.
+    for target_id in ["1", "999"] {
+        assert_eq!(c.query("BEGIN").await, (None, b'T'));
+        c.send(b'B', &bind_two("upd", "99", target_id)).await;
+        c.send(b'E', b"\0\0\0\0\0").await;
+        assert_eq!(
+            c.sync().await,
+            (Some("25006".into()), b'E'),
+            "default ro BEGIN upd id={target_id}"
+        );
+        assert_eq!(c.query("ROLLBACK").await, (None, b'I'));
+    }
+
+    assert_eq!(
+        c.query("SET default_transaction_read_only = off").await,
+        (None, b'I')
+    );
+
+    // 4. Read-only UPDATE must fail immediately without waiting on another writer's row lock.
+    let mut writer = Raw::connect(srv.port).await;
+    assert_eq!(writer.query("BEGIN").await, (None, b'T'));
+    assert_eq!(
+        writer.query("UPDATE ro_t SET v = 20 WHERE id = 1").await,
+        (None, b'T')
+    );
+    assert_eq!(c.query("BEGIN READ ONLY").await, (None, b'T'));
+    c.send(b'B', &bind_two("upd", "99", "1")).await;
+    c.send(b'E', b"\0\0\0\0\0").await;
+    let res = tokio::time::timeout(Duration::from_secs(2), c.sync())
+        .await
+        .expect("read-only UPDATE should not wait on a row lock");
+    assert_eq!(res, (Some("25006".into()), b'E'));
+    assert_eq!(c.query("ROLLBACK").await, (None, b'I'));
+    assert_eq!(writer.query("ROLLBACK").await, (None, b'I'));
+
+    // Confirm nothing was written.
+    let mut check = kvist_sql::Session::new(srv.store.clone(), "main");
+    let v = check
+        .execute_sql("SELECT v FROM ro_t WHERE id = 1")
+        .unwrap();
+    assert_eq!(v[0].rows, vec![vec![kvist_sql::Value::Int64(10)]]);
+    let cnt = check.execute_sql("SELECT COUNT(*) FROM ro_log").unwrap();
+    assert_eq!(cnt[0].rows, vec![vec![kvist_sql::Value::Int64(0)]]);
+}

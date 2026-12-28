@@ -888,8 +888,13 @@ impl FastPlan {
         }
         let written = match self {
             Self::PkSelect(plan) => return plan.run(session, portal, out),
-            Self::PkUpdate(plan) => (plan.run(session, Some(portal)).await?).map(|n| ("UPDATE", n)),
-            Self::KeylessInsert(plan) => plan.run(session, portal)?.map(|n| ("INSERT 0", n)),
+            Self::PkUpdate(plan) if session.allows_fast_write() => {
+                (plan.run(session, Some(portal)).await?).map(|n| ("UPDATE", n))
+            }
+            Self::KeylessInsert(plan) if session.allows_fast_write() => {
+                plan.run(session, portal)?.map(|n| ("INSERT 0", n))
+            }
+            Self::PkUpdate(_) | Self::KeylessInsert(_) => return Ok(None),
         };
         Ok(written.map(|(tag, n)| complete(out, &format!("{tag} {n}"))))
     }
@@ -3195,7 +3200,7 @@ impl Connection {
     /// Run one statement of a simple query and write its rows as text.
     async fn run_simple(&mut self, stmt: &Statement) -> Result<Cow<'static, str>, Stop> {
         if let Statement::Update(upd) = stmt
-            && self.session.allows_fast_path()
+            && self.session.allows_fast_write()
             && let Some(plan) = compile_pk_update(&self.session, upd)
             && let Some(n) = plan.run(&mut self.session, None).await?
         {

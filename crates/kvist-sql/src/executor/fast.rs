@@ -140,6 +140,11 @@ impl Session {
             && !self.has_staged_ddl()
     }
 
+    /// May fast-path writes run without falling back to `execute_stmt`?
+    pub fn allows_fast_write(&self) -> bool {
+        self.allows_fast_path() && !self.is_read_only_tx()
+    }
+
     /// Point read of the newest version of a row, or the one written by the open transaction.
     /// `Ok(None)` if the schema has changed since `catalog_ver`. Requires `allows_fast_path`.
     pub fn fast_read<R>(
@@ -251,6 +256,9 @@ impl Session {
         make_row: impl Fn(&Self) -> SqlResult<Option<Option<(Vec<u8>, Vec<u8>, &'static str)>>>,
     ) -> SqlResult<Option<u64>> {
         self.run_statement(|s| {
+            if s.is_read_only_tx() {
+                return Err(read_only_error());
+            }
             let cat_ver = match &mut s.tx {
                 Some(tx) => {
                     tx.used = true;
