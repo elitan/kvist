@@ -6870,7 +6870,8 @@ impl Session {
         Ok(Some((final_cols, out_rows)))
     }
 
-    /// Streaming zero-copy table scan with pushed-down `CompiledExpr` WHERE predicates!
+    /// Read a table without the rows that fail one of `conjuncts` on this table alone. Those that hold
+    /// for all rows of the result are marked in `used_conjuncts`.
     #[allow(clippy::too_many_arguments)]
     fn try_streaming_filtered_scan(
         &self,
@@ -6903,6 +6904,9 @@ impl Session {
             }
         }
 
+        let from = (&col_bindings[..], &col_types[..]);
+        let check = self.table_check(conjuncts, used_conjuncts, from, params, ctes);
+
         self.with_view(|view| self.count_read(view, schema.id, None))?;
         let decoder = RowDecoder::new(schema);
         let columns = used.and_then(|u| u.columns_of(qual, schema));
@@ -6911,7 +6915,7 @@ impl Session {
             None => decoder.decode(raw),
         };
         let mut out_rows: Vec<Vec<Value>> = Vec::new();
-        if local_preds.is_empty() && keys.is_empty() {
+        if local_preds.is_empty() && check.is_empty() && keys.is_empty() {
             let chunks = self.fold_table(schema, columns.as_ref(), Vec::new, |buf, raw| {
                 buf.push(decode(raw)?);
                 Ok(())
@@ -6927,6 +6931,7 @@ impl Session {
             for p in &local_preds {
                 p.mark_cols(&mut pred_mask);
             }
+            check.mark_columns(&mut pred_mask);
             for column in keys.iter().flat_map(KeyFilter::columns) {
                 pred_mask[column] = true;
             }
@@ -6943,11 +6948,14 @@ impl Session {
                 },
                 |(scratch, probe, buf), raw| {
                     let by_key = probe.is_on();
-                    if by_key || !preds_ref.is_empty() {
+                    if by_key || !preds_ref.is_empty() || !check.is_empty() {
                         decoder.decode_into_mask(raw, pred_mask_ref, max_col, scratch)?;
                     }
                     // First the keys, so that a condition cannot fail for a row that they leave out.
-                    if (!by_key || probe.may_match(scratch)) && matches_all(preds_ref, scratch)? {
+                    if (!by_key || probe.may_match(scratch))
+                        && matches_all(preds_ref, scratch)?
+                        && check.may_match(scratch)?
+                    {
                         buf.push(decode(raw)?);
                     }
                     Ok(())
@@ -6959,6 +6967,10 @@ impl Session {
                 out_rows.extend(c);
             }
         }
+        for place in check.checked() {
+            used_conjuncts[place] = true;
+        }
+        drop(check);
         #[cfg(test)]
         joins::KEPT_ROWS.set(out_rows.len());
         Ok(Some((col_bindings, col_types, out_rows)))
@@ -7039,7 +7051,7 @@ impl Session {
                 // With a primary key, `ctid` is the position in a full scan.
                 && !self.needs_ctid.get()
             {
-                self.read_filtered_first(early, used, &mut read, ctes)?;
+                self.read_filtered_first(early, used, &mut used_conjuncts, &mut read, ctes)?;
             }
             let (mut names, mut types, mut cur_rows) = if let Some(first) = read.take(0) {
                 first
@@ -7088,7 +7100,8 @@ impl Session {
                         join,
                         Some(early),
                         used,
-                        None,
+                        (table_limit.is_none())
+                            .then_some((&conjuncts[..], &mut used_conjuncts[..])),
                         table_limit,
                         params,
                         ctes,

@@ -761,6 +761,68 @@ mod tests {
         }
     }
 
+    /// Also for conditions that are not compiled, unless the join needs the other rows.
+    #[test]
+    fn conditions_on_one_table_are_checked_in_its_scan() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE a (id INT PRIMARY KEY, t TEXT, j JSONB);
+             INSERT INTO a SELECT i, 'T' || i, jsonb_build_object('v', i)
+             FROM generate_series(1, 5000) i;
+             CREATE TABLE b (id INT PRIMARY KEY, t TEXT, j JSONB); INSERT INTO b SELECT * FROM a",
+        )
+        .unwrap();
+        for (from, rows, kept) in [
+            ("a JOIN b ON b.id = a.id WHERE lower(b.t) = 't7'", 1, 1),
+            ("a JOIN b ON b.id = a.id WHERE b.j->>'v' = '7'", 1, 1),
+            ("a JOIN b ON b.id = a.id AND b.t ILIKE '%t499%'", 11, 11),
+            ("a, b WHERE b.id = a.id AND lower(b.t) = 't7'", 1, 1),
+            ("a JOIN b ON b.id = a.id WHERE lower(a.t) = 't7'", 1, 1),
+            ("a LEFT JOIN b ON b.id = a.id WHERE lower(a.t) = 't7'", 1, 1),
+            // Without a match, `b.t` is NULL.
+            (
+                "a LEFT JOIN b ON b.id = a.id + 1 WHERE coalesce(b.t, 'T7') = 'T7'",
+                2,
+                4999,
+            ),
+            // It fails for every row, so the join has to tell whether one has a match.
+            (
+                "a JOIN b ON b.id = a.id + 5000 WHERE abs(b.t::int) = 7",
+                0,
+                5000,
+            ),
+        ] {
+            KEPT_ROWS.set(0);
+            let sql = format!("SELECT count(*) FROM {from}");
+            assert_eq!(count(&mut s, &sql).0, rows.to_string(), "{sql}");
+            // The keys of the other table may let some more rows pass.
+            let n = KEPT_ROWS.get();
+            assert!(n >= kept && n <= kept + kept / 50 + 100, "{n} rows: {sql}");
+        }
+    }
+
+    /// Not checked again after the join, a condition does not keep a `LIMIT` from ending it.
+    #[test]
+    fn a_limit_ends_a_join_with_a_filter() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE a (id INT PRIMARY KEY, k INT);
+             INSERT INTO a SELECT i, 1 FROM generate_series(1, 3000) i;
+             CREATE TABLE b (id INT PRIMARY KEY, k INT, t TEXT);
+             INSERT INTO b SELECT i, 1, 'T' || i FROM generate_series(1, 100) i",
+        )
+        .unwrap();
+        for filter in ["b.t > 'T'", "lower(b.t) > 't'", "b.t ILIKE 't%'"] {
+            MOST_ROWS.set(0);
+            let sql = format!("SELECT a.id, b.t FROM a, b WHERE b.k = a.k AND {filter} LIMIT 3");
+            assert_eq!(s.execute_sql(&sql).unwrap()[0].rows.len(), 3, "{sql}");
+            assert_eq!(MOST_ROWS.get(), 3, "{sql}");
+        }
+        // Here the join needs all rows to find one that has it.
+        let sql = "SELECT a.id FROM a, b WHERE b.k = a.k AND lower(b.t) = 't' || a.id % 50 LIMIT 3";
+        assert_eq!(s.execute_sql(sql).unwrap()[0].rows.len(), 3);
+    }
+
     /// Write rows as an older version did. The first column is the primary key.
     fn put_rows(s: &Session, table: &str, rows: &[Row]) {
         let view = s.store().read_branch("main").unwrap();

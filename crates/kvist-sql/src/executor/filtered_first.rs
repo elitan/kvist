@@ -10,6 +10,7 @@ use super::exists::is_volatile;
 use super::first_table::max_lookup_cost;
 use super::joined_table::{JoinedKeys, RightTable, equal_pairs};
 use super::joins::names_later_table;
+use super::parallel_filter::needs_table_check;
 use super::select::{Bindings, column_of};
 use super::*;
 use crate::parser::may_be_named;
@@ -38,6 +39,8 @@ struct Source<'a> {
     rows: u64,
     /// The conditions on this table alone.
     own: Vec<&'a Expr>,
+    /// Those on this table alone that are only checked while it is read.
+    checked: Vec<&'a Expr>,
 }
 
 impl Source<'_> {
@@ -79,12 +82,14 @@ struct Sources<'a> {
 
 /// The tables that were read, and their places.
 #[derive(Default)]
-struct Found {
+struct Found<'a> {
     places: Vec<usize>,
     tables: Vec<Relation>,
+    /// Conditions that hold for all rows of the tables.
+    checked: Vec<&'a Expr>,
 }
 
-impl Found {
+impl Found<'_> {
     fn add(&mut self, place: usize, table: Relation) {
         self.places.push(place);
         self.tables.push(table);
@@ -102,7 +107,7 @@ enum Reached {
 
 impl<'a> Sources<'a> {
     /// `source` as the right side of a join with the tables that were found.
-    fn joined<'s>(&'s self, source: &'s Source<'_>, found: &Found) -> RightTable<'s> {
+    fn joined<'s>(&'s self, source: &'s Source<'_>, found: &Found<'_>) -> RightTable<'s> {
         let mut pairs = equal_pairs(&found.tables, &[], &self.conjuncts, &source.names);
         if source.place < 2
             && let Some(t) = found.places.iter().position(|p| *p == 1 - source.place)
@@ -179,11 +184,13 @@ fn may_be_on_later_table(condition: &Expr, sel: &SelectStmt, has_outer: bool) ->
 
 impl Session {
     /// If a filter on a later table, or a table of `WITH`, leaves only a few rows of the first one,
-    /// find those by key. All that was read goes to `read`.
+    /// find those by key. All that was read goes to `read`. Conditions of `WHERE` that need no further
+    /// check are marked in `used`.
     pub(super) fn read_filtered_first(
         &self,
         early: &EarlyWhere<'_>,
         columns: Option<&UsedNames<'_>>,
+        used: &mut [bool],
         read: &mut ReadBefore,
         ctes: &CteMap,
     ) -> SqlResult<()> {
@@ -213,6 +220,9 @@ impl Session {
         #[cfg(test)]
         if found.places.contains(&0) && found.places.len() > 1 {
             tests::FOUND.set(tests::FOUND.get() + 1);
+        }
+        for (c, used) in early.conjuncts.iter().zip(used) {
+            *used |= found.checked.iter().any(|f| std::ptr::eq(*f, &**c));
         }
         for (place, table) in found.places.into_iter().zip(found.tables) {
             read.insert(place, table);
@@ -326,6 +336,7 @@ impl Session {
                     names: own_names,
                     rows: 0,
                     own: Vec::new(),
+                    checked: Vec::new(),
                 };
                 // Before any work for the other tables, as most of these queries are fast.
                 if place == 0 && ctes.is_empty() {
@@ -423,8 +434,12 @@ impl Session {
                 is_own
             };
             source.own = conjuncts.iter().filter(is_own).copied().collect();
+            source.checked = (conjuncts.iter().copied())
+                .filter(|c| needs_table_check(c, &source.names, params))
+                .collect();
         }
-        if few.is_empty() && tables.iter().all(|s| s.place == 0 || s.own.is_empty()) {
+        let has_none = |s: &Source<'_>| s.own.is_empty() && s.checked.is_empty();
+        if few.is_empty() && tables.iter().all(|s| s.place == 0 || has_none(s)) {
             return Ok(None);
         }
         tables[0].rows = self.rough_rows(&tables[0].table)?;
@@ -497,13 +512,13 @@ impl Session {
     /// Start with the table whose own conditions find the fewest rows, and go on from table to table
     /// by the columns that have to be equal until the first one. With `max`, only find out what that
     /// one costs, and no more than `max` rows of others.
-    fn follow_filter(
+    fn follow_filter<'a>(
         &self,
-        mut sources: Sources<'_>,
+        mut sources: Sources<'a>,
         early: &EarlyWhere<'_>,
         columns: Option<&UsedNames<'_>>,
         max: Option<u64>,
-        found: &mut Found,
+        found: &mut Found<'a>,
         ctes: &CteMap,
     ) -> SqlResult<Reached> {
         for (place, cte) in std::mem::take(&mut sources.ctes) {
@@ -592,13 +607,13 @@ impl Session {
 
     /// Without an index: read one of the tables that are `left`, but keep only the rows that can be in
     /// the result. `None` if that may take longer than the usual way. Returns its place as well.
-    fn scan_filtered(
+    fn scan_filtered<'a>(
         &self,
-        sources: &Sources<'_>,
-        left: &[(&Source<'_>, RightTable<'_>)],
+        sources: &Sources<'a>,
+        left: &[(&Source<'a>, RightTable<'_>)],
         early: &EarlyWhere<'_>,
         columns: Option<&UsedNames<'_>>,
-        found: &Found,
+        found: &mut Found<'a>,
         ctes: &CteMap,
     ) -> SqlResult<(usize, Option<Relation>)> {
         let most_rows = sources.most_rows();
@@ -606,7 +621,8 @@ impl Session {
         let mut next = None;
         if found.tables.is_empty() {
             let has_filter = |s: &Source<'_>| {
-                (s.own.iter()).any(|c| compile_expr(c, &s.names, early.params).is_some())
+                !s.checked.is_empty()
+                    || (s.own.iter()).any(|c| compile_expr(c, &s.names, early.params).is_some())
             };
             next = (left.iter())
                 .filter(|(s, _)| s.place > 0 && is_small(s) && s.rows <= MOST_SCANNED)
@@ -627,15 +643,21 @@ impl Session {
         let Some((source, keys)) = next else {
             return Ok((0, None));
         };
+        let conditions = [&source.own[..], &source.checked].concat();
+        let mut checked = vec![false; conditions.len()];
         let rel = self.try_streaming_filtered_scan(
             (source.qual, &source.table),
             columns,
-            &source.own,
-            &mut vec![false; source.own.len()],
+            &conditions,
+            &mut checked,
             &keys,
             early.params,
             ctes,
         )?;
+        if rel.is_some() {
+            let checked = conditions.into_iter().zip(checked).filter(|(_, c)| *c);
+            found.checked.extend(checked.map(|(c, _)| c));
+        }
         Ok((source.place, rel))
     }
 }
@@ -863,6 +885,27 @@ mod tests {
                 "users u JOIN plans p ON p.id = u.plan_id WHERE p.name = 'plan 7'",
                 20,
                 &["plans"],
+            ),
+            (
+                "orders o JOIN users u ON u.id = o.user_id WHERE lower(u.email) = 'u5'",
+                50,
+                &["users"],
+            ),
+            (
+                "orders o, users u WHERE u.id = o.user_id AND u.email ILIKE '%U55'",
+                50,
+                &["users"],
+            ),
+            // A key of the first table finds few rows, so the filter does not have to.
+            (
+                "orders o JOIN users u ON u.id = o.user_id WHERE o.user_id = 4 AND lower(u.email) = 'u4'",
+                50,
+                &[],
+            ),
+            (
+                "orders o JOIN users u ON u.id = o.user_id WHERE o.user_id = 4 AND o.id::text ILIKE '%3'",
+                50,
+                &[],
             ),
             // Nothing is found, so nothing else is read.
             (
