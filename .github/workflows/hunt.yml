@@ -11,7 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: pr-idxlock, sha: e9488d5d66129fe5104912003f9658aa0d9389c0, with: "" }
+          - { name: comma4, sha: ce3e04b185a7ee8a702b518fa060405b8225010f, with: "" }
+          - { name: ranges3, sha: 695dd80919fa061fe3e2fa9282a6866bb28019e3, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
