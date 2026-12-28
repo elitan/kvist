@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "kvist-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1212,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "kvist-db"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1247,7 +1247,7 @@ dependencies = [
 
 [[package]]
 name = "kvist-proxy"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1273,7 +1273,7 @@ dependencies = [
 
 [[package]]
 name = "kvist-sql"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1297,7 +1297,7 @@ dependencies = [
 
 [[package]]
 name = "kvist-store"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
  "parking_lot",
@@ -1308,7 +1308,7 @@ dependencies = [
 
 [[package]]
 name = "kvist-wire"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2231,7 +2231,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "argon2",
