@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use common::*;
 use kvist_sql::catalog::{load_table, table_stats_key};
-use kvist_sql::diff::schema_differs;
+use kvist_sql::diff::{DiffOptions, branch_diff, schema_differs};
 use kvist_sql::stats::{
     DEFAULT_SAMPLE_SIZE, MAX_HISTOGRAM_BOUNDS, TableStats, estimate_eq_selectivity_with_rows,
     estimate_is_null_selectivity, estimate_range_selectivity_with_rows, load_table_stats,
@@ -680,4 +680,486 @@ fn review_regressions_duplicate_targets_alter_type_concurrent_ddl_and_options() 
     assert!(stats_of(&st, "main", "vac_opt").is_none());
     run(&mut s, "VACUUM (ANALYZE 'true') vac_opt");
     assert_eq!(stats_of(&st, "main", "vac_opt").unwrap().row_count, 1);
+}
+
+#[test]
+fn pg_stats_enforces_rls_across_roles_force_guc_and_resets() {
+    // Note: Kvist does not implement SQL `GRANT`/`REVOKE` table ACLs (`GRANT`/`REVOKE` are no-ops
+    // and `has_table_privilege` returns true for all roles), so non-RLS tables remain visible in
+    // `pg_stats` to all roles while RLS-enforced tables are hidden per PostgreSQL's
+    // `NOT c.relrowsecurity OR NOT row_security_active(c.oid)` rule.
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE secrets (id INT PRIMARY KEY, tenant TEXT, token TEXT);
+         CREATE TABLE public_items (id INT PRIMARY KEY, tag TEXT);
+         INSERT INTO secrets
+         SELECT i, CASE WHEN i <= 80 THEN 'acme' ELSE 'globex' END, 'secret_tok_' || (i % 3)
+         FROM generate_series(1, 100) i;
+         INSERT INTO public_items
+         SELECT i, CASE WHEN i <= 60 THEN 'open' ELSE 'other' END
+         FROM generate_series(1, 100) i;
+         ALTER TABLE secrets ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY acme_only ON secrets FOR SELECT TO restricted_role
+             USING (tenant = 'acme');
+         ANALYZE secrets, public_items;",
+    );
+
+    // 1. Table owner / superuser (`postgres`, without FORCE) sees pg_stats for both tables.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT tablename, count(*) FROM pg_stats
+             WHERE tablename IN ('secrets', 'public_items')
+             GROUP BY tablename ORDER BY tablename"
+        ),
+        "public_items|2;secrets|3"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT most_common_vals[1] FROM pg_stats
+             WHERE tablename = 'secrets' AND attname = 'tenant'"
+        ),
+        "acme"
+    );
+
+    // 2. Restricted role (`SET ROLE`) gets 0 rows for RLS-enabled `secrets` (even though a SELECT
+    //    policy grants it some rows!), while non-RLS `public_items` and `pg_class.reltuples`
+    //    remain visible.
+    run(&mut s, "SET ROLE restricted_role");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_stats WHERE tablename = 'secrets'"
+        ),
+        "0"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_stats WHERE tablename = 'public_items'"
+        ),
+        "2"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT relname, reltuples FROM pg_class
+             WHERE relname IN ('secrets', 'public_items')
+             ORDER BY relname"
+        ),
+        "public_items|100;secrets|100"
+    );
+
+    // Restricted role with `row_security = off` still gets 0 rows in pg_stats (NO 42501 error,
+    // matching PostgreSQL's `row_security_active(oid)` using `noError = true`).
+    run(&mut s, "SET row_security = off");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT tablename, count(*) FROM pg_stats
+             WHERE tablename IN ('secrets', 'public_items')
+             GROUP BY tablename ORDER BY tablename"
+        ),
+        "public_items|2"
+    );
+    run(&mut s, "RESET row_security");
+
+    // 3. `RESET ROLE` restores visibility for `postgres` (owner/superuser without FORCE).
+    run(&mut s, "RESET ROLE");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_stats WHERE tablename = 'secrets'"
+        ),
+        "3"
+    );
+
+    // `SET LOCAL ROLE` hides `secrets` inside the transaction and `ROLLBACK` restores visibility.
+    run(&mut s, "BEGIN; SET LOCAL ROLE restricted_role;");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_stats WHERE tablename = 'secrets'"
+        ),
+        "0"
+    );
+    run(&mut s, "ROLLBACK");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_stats WHERE tablename = 'secrets'"
+        ),
+        "3"
+    );
+
+    // 4. `FORCE ROW LEVEL SECURITY` hides `secrets` even from table owner (`postgres`) under
+    //    `row_security = on`, while superuser `SET row_security = off` bypasses FORCE.
+    run(&mut s, "ALTER TABLE secrets FORCE ROW LEVEL SECURITY");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_stats WHERE tablename = 'secrets'"
+        ),
+        "0"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_stats WHERE tablename = 'public_items'"
+        ),
+        "2"
+    );
+    run(&mut s, "SET row_security = off");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_stats WHERE tablename = 'secrets'"
+        ),
+        "3"
+    );
+    run(&mut s, "RESET row_security");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_stats WHERE tablename = 'secrets'"
+        ),
+        "0"
+    );
+
+    // 5. `NO FORCE ROW LEVEL SECURITY` restores owner visibility; `SET row_security = force` hides
+    //    `secrets` even from `postgres`.
+    run(&mut s, "ALTER TABLE secrets NO FORCE ROW LEVEL SECURITY");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_stats WHERE tablename = 'secrets'"
+        ),
+        "3"
+    );
+    run(&mut s, "SET row_security = force");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_stats WHERE tablename = 'secrets'"
+        ),
+        "0"
+    );
+    run(&mut s, "RESET row_security");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_stats WHERE tablename = 'secrets'"
+        ),
+        "3"
+    );
+
+    // 6. `DISABLE ROW LEVEL SECURITY` (even if FORCE is set) restores visibility for all roles.
+    run(
+        &mut s,
+        "ALTER TABLE secrets FORCE ROW LEVEL SECURITY;
+         ALTER TABLE secrets DISABLE ROW LEVEL SECURITY;",
+    );
+    run(&mut s, "SET ROLE restricted_role");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_stats WHERE tablename = 'secrets'"
+        ),
+        "3"
+    );
+    run(&mut s, "RESET ROLE");
+}
+
+#[test]
+fn pg_stats_rls_bypass_resistance_joins_views_set_config_as_of_and_read_set() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE vault (id INT PRIMARY KEY, secret TEXT);
+         CREATE TABLE open_tbl (id INT PRIMARY KEY, tag TEXT);
+         INSERT INTO vault
+         SELECT i, CASE WHEN i <= 90 THEN 'top_secret' ELSE 'other' END
+         FROM generate_series(1, 100) i;
+         INSERT INTO open_tbl
+         SELECT i, 'ok' FROM generate_series(1, 50) i;
+         ANALYZE vault, open_tbl;",
+    );
+    let before_rls = q(&mut s, "SELECT kvist_current_commit()");
+
+    run(
+        &mut s,
+        "ALTER TABLE vault ENABLE ROW LEVEL SECURITY;
+         CREATE VIEW v_pg_stats AS SELECT schemaname, tablename, attname, most_common_vals FROM pg_stats;",
+    );
+
+    // 1. Catalog JOIN (`read_catalog_tables` path), VIEW, CTE, subquery, security-barrier probe,
+    //    and PL/pgSQL DO block all enforce RLS on `pg_stats`.
+    run(&mut s, "BEGIN; SET LOCAL ROLE restricted_role;");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT s.tablename, count(*)
+             FROM pg_stats s JOIN pg_class c ON c.relname = s.tablename
+             WHERE s.tablename IN ('vault', 'open_tbl')
+             GROUP BY s.tablename ORDER BY s.tablename"
+        ),
+        "open_tbl|2"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM v_pg_stats WHERE tablename = 'vault'"
+        ),
+        "0"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "WITH st AS (SELECT * FROM pg_stats) SELECT count(*) FROM st WHERE tablename = 'vault'"
+        ),
+        "0"
+    );
+    // Security barrier: division by zero on hidden MCV must NOT fire.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_stats
+             WHERE tablename = 'vault'
+               AND 1 / CASE WHEN most_common_vals[1] = 'top_secret' THEN 0 ELSE 1 END = 1"
+        ),
+        "0"
+    );
+    run(&mut s, "COMMIT");
+
+    // PL/pgSQL DO block with SET LOCAL row_security = 'force' (fork settings) hides `vault` even
+    // for `postgres` without FORCE.
+    run(
+        &mut s,
+        "CREATE TABLE do_out (n BIGINT);
+         BEGIN;
+         DO $$ DECLARE cnt BIGINT; BEGIN
+             SET LOCAL row_security = 'force';
+             SELECT count(*) INTO cnt FROM pg_stats WHERE tablename = 'vault';
+             INSERT INTO do_out VALUES (cnt);
+         END $$;
+         COMMIT;",
+    );
+    assert_eq!(q(&mut s, "SELECT n FROM do_out"), "0");
+
+    // 2. In-statement `set_config('role', ...)` and `set_config('row_security', ...)` apply
+    //    immediately to `pg_stats` in the same statement.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT set_config('role', 'restricted_role', false),
+                    (SELECT count(*) FROM pg_stats WHERE tablename = 'vault')"
+        ),
+        "restricted_role|0"
+    );
+    run(&mut s, "RESET ROLE");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT set_config('row_security', 'force', false),
+                    (SELECT count(*) FROM pg_stats WHERE tablename = 'vault')"
+        ),
+        "force|0"
+    );
+    run(&mut s, "RESET row_security");
+
+    // 3. Time-travel (`kvist.as_of_commit`) CANNOT bypass RLS enabled after an earlier analyzed
+    //    commit (both direct query and catalog JOIN).
+    run(
+        &mut s,
+        &format!(
+            "BEGIN;
+             SET LOCAL ROLE restricted_role;
+             SET LOCAL kvist.as_of_commit = '{before_rls}';"
+        ),
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_stats WHERE tablename = 'vault'"
+        ),
+        "0"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*)
+             FROM pg_stats s JOIN pg_class c ON c.relname = s.tablename
+             WHERE s.tablename = 'vault'"
+        ),
+        "0"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_stats WHERE tablename = 'open_tbl'"
+        ),
+        "2"
+    );
+    run(&mut s, "COMMIT");
+
+    // Time-travel still hides stats even if the table was renamed before enabling RLS!
+    run(
+        &mut s,
+        "CREATE TABLE renamed_secret (id INT PRIMARY KEY, secret TEXT);
+         INSERT INTO renamed_secret VALUES (1, 'classified'), (2, 'classified');
+         ANALYZE renamed_secret;",
+    );
+    let before_rename = q(&mut s, "SELECT kvist_current_commit()");
+    run(
+        &mut s,
+        "ALTER TABLE renamed_secret RENAME TO vault_v2;
+         ALTER TABLE vault_v2 ENABLE ROW LEVEL SECURITY;",
+    );
+    run(
+        &mut s,
+        &format!(
+            "BEGIN;
+             SET LOCAL ROLE restricted_role;
+             SET LOCAL kvist.as_of_commit = '{before_rename}';"
+        ),
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM pg_stats WHERE tablename = 'renamed_secret'"
+        ),
+        "0"
+    );
+    run(&mut s, "COMMIT");
+
+    // Table-level `FROM pg_stats AS OF '<ts>'` (`is_old = true`, unpinned) ALSO enforces HEAD's
+    // RLS — even inside a `REPEATABLE READ` transaction opened before another session enabled RLS,
+    // and even for uncommitted `ENABLE ROW LEVEL SECURITY` staged in the same transaction.
+    let mut s_rr = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE rr_secret (id INT PRIMARY KEY, secret TEXT);
+         INSERT INTO rr_secret VALUES (1, 'rr_top_secret'), (2, 'rr_top_secret');
+         ANALYZE rr_secret;",
+    );
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let ts_before_rr_rls = q(&mut s, "SELECT now()::text");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    // Confirm the historical snapshot really has stats and `relrowsecurity = false`.
+    assert_eq!(
+        q(
+            &mut s,
+            &format!(
+                "SELECT count(*) FROM pg_stats AS OF '{ts_before_rr_rls}' WHERE tablename = 'rr_secret'"
+            )
+        ),
+        "2"
+    );
+    // Open REPEATABLE READ tx on `s_rr` BEFORE `s` enables RLS on `rr_secret`.
+    run(
+        &mut s_rr,
+        "BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL ROLE restricted_role; SELECT 1;",
+    );
+    run(&mut s, "ALTER TABLE rr_secret ENABLE ROW LEVEL SECURITY;");
+    assert_eq!(
+        q(
+            &mut s_rr,
+            &format!(
+                "SELECT count(*) FROM pg_stats AS OF '{ts_before_rr_rls}' WHERE tablename = 'rr_secret'"
+            )
+        ),
+        "0"
+    );
+    assert_eq!(
+        q(
+            &mut s_rr,
+            &format!(
+                "SELECT count(*) FROM pg_stats AS OF '{ts_before_rr_rls}' WHERE tablename = 'open_tbl'"
+            )
+        ),
+        "2"
+    );
+    run(&mut s_rr, "COMMIT");
+
+    // Uncommitted staged `ENABLE ROW LEVEL SECURITY` also blocks `FROM pg_stats AS OF '<ts>'`.
+    run(
+        &mut s,
+        "CREATE TABLE staged_secret (id INT PRIMARY KEY, secret TEXT);
+         INSERT INTO staged_secret VALUES (1, 'staged'), (2, 'staged');
+         ANALYZE staged_secret;",
+    );
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let ts_before_staged = q(&mut s, "SELECT now()::text");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert_eq!(
+        q(
+            &mut s,
+            &format!(
+                "SELECT count(*) FROM pg_stats AS OF '{ts_before_staged}' WHERE tablename = 'staged_secret'"
+            )
+        ),
+        "2"
+    );
+    run(
+        &mut s,
+        "BEGIN;
+         ALTER TABLE staged_secret ENABLE ROW LEVEL SECURITY;
+         SET LOCAL ROLE restricted_role;",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            &format!(
+                "SELECT count(*) FROM pg_stats AS OF '{ts_before_staged}' WHERE tablename = 'staged_secret'"
+            )
+        ),
+        "0"
+    );
+    run(&mut s, "ROLLBACK");
+
+    // 4. Live-query `ReadSet` isolation + `branch_diff` isolation for `\x01cat/stat/` keys:
+    //    A restricted role querying `pg_stats` with `kvist.track_reads = on` does not read
+    //    `\x01cat/stat/<vault_id>`, so re-running `ANALYZE vault` does not invalidate its live
+    //    query, and `branch_diff` ignores `\x01cat/stat/` completely.
+    run(
+        &mut s,
+        "BEGIN;
+         SET LOCAL ROLE restricted_role;
+         SET LOCAL kvist.track_reads = on;
+         SELECT count(*) FROM pg_stats WHERE tablename = 'vault';
+         SELECT kvist_register_read_set('sub_rls_pg_stats');
+         COMMIT;",
+    );
+    let invalidated = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let inv_clone = Arc::clone(&invalidated);
+    st.on_commit_event_with_store(move |st, ev| {
+        let hits = st.reactive().match_commit(ev);
+        inv_clone.lock().unwrap().extend(hits);
+    });
+    run(&mut s, "ANALYZE vault");
+    assert!(
+        !invalidated
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == "sub_rls_pg_stats"),
+        "ANALYZE on hidden RLS table must not invalidate restricted role's pg_stats ReadSet"
+    );
+    run(
+        &mut s,
+        "SELECT kvist_unregister_read_set('sub_rls_pg_stats')",
+    );
+
+    st.create_branch("stats_diff_check", "main").unwrap();
+    let mut feat = Session::new(st.clone(), "stats_diff_check");
+    run(&mut feat, "ANALYZE vault, open_tbl");
+    let diff = branch_diff(&st, "main", "stats_diff_check", DiffOptions::default()).unwrap();
+    assert!(
+        diff.identical && diff.schema.is_empty() && diff.tables.is_empty(),
+        "branch_diff must ignore \\x01cat/stat/ keys: {diff:?}"
+    );
 }

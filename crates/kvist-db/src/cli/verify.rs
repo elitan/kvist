@@ -7,9 +7,11 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::Path;
 
-use kvist_store::page::{PAGE_SIZE, checksum64_prefix16};
+use kvist_store::page::{PAGE_SIZE, checksum64_prefix16, checksum64_prefix24};
 use kvist_store::superblock::{SUPERBLOCK_A_PAGE, SUPERBLOCK_B_PAGE, Superblock};
-use kvist_store::wal::{WAL_HEADER_SIZE, WAL_MAGIC, decode_wal_op};
+use kvist_store::wal::{
+    WAL_HEADER_SIZE, WAL_HEADER_SIZE_V2, WAL_MAGIC, WAL_MAGIC_V2, decode_wal_op,
+};
 use kvist_store::{KvistStore, OsFileIo, StorageIo, StoreConfig};
 use serde::Serialize;
 
@@ -58,7 +60,7 @@ pub fn verify_dir(data_dir: &Path) -> Result<VerifyReport, String> {
     if let Some(sb) = &latest_sb {
         let wal_path = data_dir.join(WAL_FILE);
         if wal_path.exists() {
-            check_wal(&wal_path, sb.wal_checkpoint_lsn, &mut errors)?;
+            check_wal(&wal_path, sb.wal_checkpoint_lsn, sb.term, &mut errors)?;
         }
 
         let config = StoreConfig {
@@ -193,7 +195,12 @@ fn check_superblocks(
     Ok((latest, checked))
 }
 
-fn check_wal(wal_path: &Path, checkpoint_lsn: u64, errors: &mut Vec<String>) -> Result<(), String> {
+fn check_wal(
+    wal_path: &Path,
+    checkpoint_lsn: u64,
+    superblock_term: u64,
+    errors: &mut Vec<String>,
+) -> Result<(), String> {
     let wal_io = OsFileIo::open_read_only(wal_path)
         .map_err(|e| format!("cannot open {}: {e}", wal_path.display()))?;
     let file_len = wal_io
@@ -205,6 +212,7 @@ fn check_wal(wal_path: &Path, checkpoint_lsn: u64, errors: &mut Vec<String>) -> 
 
     let mut offset = 0u64;
     let mut last_lsn: Option<u64> = None;
+    let mut last_active_term: u64 = 0;
     let mut payload = Vec::new();
     while offset < file_len {
         let remaining = file_len - offset;
@@ -221,9 +229,9 @@ fn check_wal(wal_path: &Path, checkpoint_lsn: u64, errors: &mut Vec<String>) -> 
             break;
         }
 
-        let mut hdr = [0u8; WAL_HEADER_SIZE];
+        let mut hdr_v2 = [0u8; WAL_HEADER_SIZE_V2];
         let n = wal_io
-            .read_at(offset, &mut hdr)
+            .read_at(offset, &mut hdr_v2[..WAL_HEADER_SIZE])
             .map_err(|e| format!("cannot read {WAL_FILE} header at offset {offset}: {e}"))?;
         if n < WAL_HEADER_SIZE {
             errors.push(format!(
@@ -231,22 +239,59 @@ fn check_wal(wal_path: &Path, checkpoint_lsn: u64, errors: &mut Vec<String>) -> 
             ));
             break;
         }
-        if hdr[0..4] != WAL_MAGIC {
+        let is_v2 = if hdr_v2[0..4] == WAL_MAGIC {
+            false
+        } else if hdr_v2[0..4] == WAL_MAGIC_V2 {
+            true
+        } else {
             // A blank WAL after `reset_after_checkpoint` starts with 24 zero bytes, and
             // preallocated space after the last active record is also zero. Recycled bytes from
             // before a checkpoint can only exist once `checkpoint_lsn > 0`.
-            if (offset == 0 || checkpoint_lsn == 0) && hdr.iter().any(|&b| b != 0) {
+            if (offset == 0 || checkpoint_lsn == 0)
+                && hdr_v2[..WAL_HEADER_SIZE].iter().any(|&b| b != 0)
+            {
                 errors.push(format!(
                     "{WAL_FILE} has corrupt header at offset {offset}: invalid magic"
                 ));
             }
             break;
-        }
+        };
 
-        let hdr16: [u8; 16] = hdr[0..16].try_into().unwrap();
-        let payload_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
-        let lsn = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-        let stored_csum = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+        let hdr_size = if is_v2 {
+            if remaining < WAL_HEADER_SIZE_V2 as u64 {
+                errors.push(format!(
+                    "{WAL_FILE} is truncated at offset {offset} ({remaining} bytes, v2 header requires {WAL_HEADER_SIZE_V2})"
+                ));
+                break;
+            }
+            let extra = wal_io
+                .read_at(
+                    offset + WAL_HEADER_SIZE as u64,
+                    &mut hdr_v2[WAL_HEADER_SIZE..WAL_HEADER_SIZE_V2],
+                )
+                .map_err(|e| format!("cannot read {WAL_FILE} v2 header at offset {offset}: {e}"))?;
+            if extra < WAL_HEADER_SIZE_V2 - WAL_HEADER_SIZE {
+                errors.push(format!(
+                    "{WAL_FILE} short read at offset {offset} ({} of {WAL_HEADER_SIZE_V2} bytes)",
+                    WAL_HEADER_SIZE + extra
+                ));
+                break;
+            }
+            WAL_HEADER_SIZE_V2
+        } else {
+            WAL_HEADER_SIZE
+        };
+
+        let payload_len = u32::from_le_bytes(hdr_v2[4..8].try_into().unwrap()) as usize;
+        let lsn = u64::from_le_bytes(hdr_v2[8..16].try_into().unwrap());
+        let (term, stored_csum) = if is_v2 {
+            (
+                u64::from_le_bytes(hdr_v2[16..24].try_into().unwrap()),
+                u64::from_le_bytes(hdr_v2[24..32].try_into().unwrap()),
+            )
+        } else {
+            (0u64, u64::from_le_bytes(hdr_v2[16..24].try_into().unwrap()))
+        };
 
         let mut recycled_boundary = false;
         if let Some(last) = last_lsn {
@@ -281,7 +326,7 @@ fn check_wal(wal_path: &Path, checkpoint_lsn: u64, errors: &mut Vec<String>) -> 
             break;
         }
 
-        let Some(rec_len) = (WAL_HEADER_SIZE as u64).checked_add(payload_len as u64) else {
+        let Some(rec_len) = (hdr_size as u64).checked_add(payload_len as u64) else {
             errors.push(format!(
                 "{WAL_FILE} record at offset {offset} (LSN {lsn}) has overflowing length"
             ));
@@ -299,7 +344,7 @@ fn check_wal(wal_path: &Path, checkpoint_lsn: u64, errors: &mut Vec<String>) -> 
 
         payload.resize(payload_len, 0);
         let n = wal_io
-            .read_at(offset + WAL_HEADER_SIZE as u64, &mut payload)
+            .read_at(offset + hdr_size as u64, &mut payload)
             .map_err(|e| format!("cannot read {WAL_FILE} payload at offset {offset}: {e}"))?;
         if n < payload_len {
             if !recycled_boundary {
@@ -311,7 +356,13 @@ fn check_wal(wal_path: &Path, checkpoint_lsn: u64, errors: &mut Vec<String>) -> 
             break;
         }
 
-        let computed = checksum64_prefix16(&hdr16, &payload);
+        let computed = if is_v2 {
+            let hdr24: [u8; 24] = hdr_v2[0..24].try_into().unwrap();
+            checksum64_prefix24(&hdr24, &payload)
+        } else {
+            let hdr16: [u8; 16] = hdr_v2[0..16].try_into().unwrap();
+            checksum64_prefix16(&hdr16, &payload)
+        };
         if computed != stored_csum {
             errors.push(format!(
                 "{WAL_FILE} checksum mismatch at offset {offset} \
@@ -321,6 +372,21 @@ fn check_wal(wal_path: &Path, checkpoint_lsn: u64, errors: &mut Vec<String>) -> 
         }
         if recycled_boundary {
             break;
+        }
+        if lsn > checkpoint_lsn {
+            if term < last_active_term {
+                errors.push(format!(
+                    "{WAL_FILE} regressed term from {last_active_term} to {term} at offset {offset} (LSN {lsn})"
+                ));
+                break;
+            }
+            if term > superblock_term {
+                errors.push(format!(
+                    "{WAL_FILE} record at offset {offset} (LSN {lsn}) has term {term} > superblock term {superblock_term}"
+                ));
+                break;
+            }
+            last_active_term = term;
         }
         if let Err(e) = decode_wal_op(&payload)
             && lsn > checkpoint_lsn

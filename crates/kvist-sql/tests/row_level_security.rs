@@ -1240,3 +1240,579 @@ fn rls_subquery_cache_isolates_aliases_and_matches_pg_initplan() {
     assert_eq!(r[1][3], r[2][3]);
     run(&mut s, "COMMIT;");
 }
+
+#[test]
+fn prepared_rls_invariance_dynamic_volatile_recursion_aliases() {
+    let mut s = sess(&store());
+
+    // 1. User query calling set_config('app.tenant', ...) per row must NOT freeze RLS setting.
+    run(
+        &mut s,
+        "CREATE TABLE dyn_t (id INT PRIMARY KEY, tenant_id INT);
+         INSERT INTO dyn_t VALUES (1, 1), (2, 2), (3, 3);
+         ALTER TABLE dyn_t ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_dyn ON dyn_t FOR SELECT TO alice
+             USING (tenant_id = current_setting('app.tenant')::int);",
+    );
+    run(
+        &mut s,
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL app.tenant = '1';",
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT g, (SELECT count(*) FROM dyn_t)
+             FROM generate_series(1, 3) AS g
+             WHERE set_config('app.tenant', g::text, true) IS NOT NULL
+             ORDER BY g"
+        ),
+        "1|1\n2|1\n3|1"
+    );
+    run(&mut s, "COMMIT;");
+
+    // 2. Policy with volatile random() and a VOLATILE user function still evaluates per row.
+    run(
+        &mut s,
+        "CREATE SEQUENCE vol_seq;
+         CREATE FUNCTION vol_allow(row_id INT) RETURNS BOOLEAN LANGUAGE sql VOLATILE AS $$
+             SELECT nextval('vol_seq') % 2 = 1 AND row_id > 0
+         $$;
+         CREATE TABLE vol_t (id INT PRIMARY KEY);
+         INSERT INTO vol_t VALUES (1), (2), (3), (4);
+         ALTER TABLE vol_t ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_vol ON vol_t FOR SELECT TO alice USING (vol_allow(id) AND random() >= 0.0);",
+    );
+    run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+    assert_eq!(rows(&mut s, "SELECT id FROM vol_t ORDER BY id"), "1\n3");
+    run(&mut s, "COMMIT;");
+    assert_eq!(rows(&mut s, "SELECT currval('vol_seq')"), "4");
+
+    // 3. Self-referential policy (including one using current_setting) still raises 42P17, no stack overflow.
+    run(
+        &mut s,
+        "CREATE TABLE rec_t (id INT PRIMARY KEY, tenant_id INT);
+         INSERT INTO rec_t VALUES (1, 1);
+         ALTER TABLE rec_t ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_rec ON rec_t FOR SELECT TO alice
+             USING (id IN (SELECT id FROM rec_t WHERE tenant_id = current_setting('app.tenant')::int));",
+    );
+    run(
+        &mut s,
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL app.tenant = '1';",
+    );
+    assert_eq!(code(&mut s, "SELECT * FROM rec_t"), "42P17");
+    run(&mut s, "ROLLBACK;");
+
+    // 4. Policy whose subquery table ALSO has RLS policies (both using current_setting).
+    run(
+        &mut s,
+        "CREATE TABLE inner_mem (user_id INT, team_id INT, org_id INT);
+         INSERT INTO inner_mem VALUES (1, 10, 100), (1, 20, 200);
+         ALTER TABLE inner_mem ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_mem ON inner_mem FOR SELECT TO alice
+             USING (org_id = current_setting('app.org')::int);
+
+         CREATE TABLE outer_doc (id INT PRIMARY KEY, team_id INT);
+         INSERT INTO outer_doc VALUES (1, 10), (2, 20);
+         ALTER TABLE outer_doc ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_doc ON outer_doc FOR SELECT TO alice
+             USING (team_id IN (SELECT team_id FROM inner_mem WHERE user_id = current_setting('app.user_id')::int));",
+    );
+    run(
+        &mut s,
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL app.user_id = '1'; SET LOCAL app.org = '100';",
+    );
+    assert_eq!(rows(&mut s, "SELECT id FROM outer_doc ORDER BY id"), "1");
+    run(&mut s, "SET LOCAL app.org = '200';");
+    assert_eq!(rows(&mut s, "SELECT id FROM outer_doc ORDER BY id"), "2");
+    run(&mut s, "COMMIT;");
+
+    // 5. Two aliases of the same table in one query (both plain and correlated subquery policy).
+    run(
+        &mut s,
+        "CREATE TABLE team_mem (user_id INT, team_id INT);
+         INSERT INTO team_mem VALUES (1, 10), (1, 20);
+         CREATE TABLE aliased_t (id INT PRIMARY KEY, team_id INT, parent_id INT);
+         INSERT INTO aliased_t VALUES (1, 10, NULL), (2, 20, 1), (3, 30, 1);
+         ALTER TABLE aliased_t ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_alias ON aliased_t FOR SELECT TO alice
+             USING (EXISTS (SELECT 1 FROM team_mem tm WHERE tm.team_id = aliased_t.team_id AND tm.user_id = current_setting('app.user_id')::int));",
+    );
+    run(
+        &mut s,
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL app.user_id = '1';",
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT a.id, b.id FROM aliased_t a JOIN aliased_t b ON a.id = b.parent_id ORDER BY a.id, b.id"
+        ),
+        "1|2"
+    );
+    run(&mut s, "COMMIT;");
+
+    // 6. User function called by the query that changes role or custom setting mid-statement.
+    run(
+        &mut s,
+        "CREATE FUNCTION flip_tenant(next_t TEXT) RETURNS INT LANGUAGE sql VOLATILE AS $$
+             SELECT CASE WHEN set_config('app.tenant', next_t, true) IS NOT NULL THEN 1 ELSE 0 END
+         $$;
+         CREATE FUNCTION flip_role(next_r TEXT) RETURNS INT LANGUAGE sql VOLATILE AS $$
+             SELECT CASE WHEN set_config('role', next_r, true) IS NOT NULL THEN 1 ELSE 0 END
+         $$;",
+    );
+    run(
+        &mut s,
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL app.tenant = '1';",
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT g, flip_tenant(g::text), (SELECT count(*) FROM dyn_t)
+             FROM generate_series(1, 3) AS g
+             ORDER BY g"
+        ),
+        "1|1|1\n2|1|1\n3|1|1"
+    );
+    run(&mut s, "SET LOCAL app.tenant = '1';");
+    // Flip role from postgres to alice mid-statement: rows seen after flip obey alice's policy.
+    run(&mut s, "RESET ROLE;");
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT flip_role('alice'), (SELECT count(*) FROM dyn_t)"
+        ),
+        "1|1"
+    );
+    run(&mut s, "COMMIT;");
+}
+
+#[test]
+fn prepared_statement_revalidation_and_empty_table_error_timing() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE mems (user_id INT, team_id INT);
+         CREATE INDEX idx_mems_user ON mems(user_id);
+         INSERT INTO mems VALUES (1, 10), (2, 20);
+         CREATE TABLE items (id INT PRIMARY KEY, tenant_id INT, team_id INT);
+         INSERT INTO items VALUES (1, 1, 10), (2, 2, 20);
+         ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_alice ON items FOR ALL TO alice
+             USING (team_id IN (SELECT team_id FROM mems WHERE user_id = current_setting('app.user_id')::int));
+         CREATE POLICY p_bob ON items FOR ALL TO bob
+             USING (tenant_id = current_setting('app.tenant')::int);",
+    );
+
+    let stmt = kvist_sql::parse_one("SELECT id FROM items WHERE id >= $1 ORDER BY id").unwrap();
+    let run_prep = |s: &mut Session| -> String {
+        let res = s
+            .execute_stmt(&stmt, &[kvist_sql::Value::Int64(1)])
+            .unwrap();
+        res.rows
+            .iter()
+            .map(|r| r[0].to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+
+    // Superuser sees both rows.
+    assert_eq!(run_prep(&mut s), "1,2");
+
+    // SET ROLE alice + SET app.user_id.
+    run(&mut s, "SET ROLE alice; SET app.user_id = '1';");
+    assert_eq!(run_prep(&mut s), "1");
+    run(&mut s, "SET app.user_id = '2';");
+    assert_eq!(run_prep(&mut s), "2");
+
+    // SET LOCAL + COMMIT reverts to prior setting ('2').
+    run(&mut s, "BEGIN; SET LOCAL app.user_id = '1';");
+    assert_eq!(run_prep(&mut s), "1");
+    run(&mut s, "COMMIT;");
+    assert_eq!(run_prep(&mut s), "2");
+
+    // SET ROLE bob + SET app.tenant + RESET.
+    run(&mut s, "SET ROLE bob; SET app.tenant = '1';");
+    assert_eq!(run_prep(&mut s), "1");
+    run(&mut s, "SET app.tenant = '2';");
+    assert_eq!(run_prep(&mut s), "2");
+    run(&mut s, "RESET ROLE;");
+    assert_eq!(run_prep(&mut s), "1,2");
+
+    // Policy DDL invalidates prepared execution immediately.
+    run(&mut s, "ALTER POLICY p_bob ON items USING (tenant_id = 1);");
+    run(&mut s, "SET ROLE bob;");
+    assert_eq!(run_prep(&mut s), "1");
+    run(
+        &mut s,
+        "RESET ROLE; DROP POLICY p_bob ON items; SET ROLE bob;",
+    );
+    assert_eq!(run_prep(&mut s), "");
+    run(
+        &mut s,
+        "RESET ROLE; ALTER TABLE items DISABLE ROW LEVEL SECURITY; SET ROLE bob;",
+    );
+    assert_eq!(run_prep(&mut s), "1,2");
+    run(&mut s, "RESET ROLE;");
+
+    // Error timing: cast of empty/missing setting must NOT fail on an empty table,
+    // and MUST fail on a non-empty table with exact SQLSTATE.
+    run(
+        &mut s,
+        "CREATE TABLE err_t (id INT PRIMARY KEY, tenant_id INT);
+         ALTER TABLE err_t ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_err ON err_t FOR SELECT TO alice
+             USING (tenant_id = current_setting('app.empty_int')::int);",
+    );
+    run(
+        &mut s,
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL app.empty_int = '';",
+    );
+    // Empty table: 0 rows, NO error!
+    assert_eq!(rows(&mut s, "SELECT id FROM err_t"), "");
+    assert_eq!(rows(&mut s, "SELECT id FROM err_t WHERE id = 1"), "");
+    run(&mut s, "COMMIT;");
+
+    // Insert 1 row -> now fails with 22P02.
+    run(&mut s, "INSERT INTO err_t VALUES (1, 1);");
+    run(
+        &mut s,
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL app.empty_int = '';",
+    );
+    assert_eq!(code(&mut s, "SELECT id FROM err_t"), "22P02");
+    run(&mut s, "ROLLBACK;");
+
+    // Missing setting (never set) on empty vs non-empty table.
+    run(
+        &mut s,
+        "DROP POLICY p_err ON err_t;
+         CREATE POLICY p_miss ON err_t FOR SELECT TO alice
+             USING (tenant_id = current_setting('app.never_set')::int);
+         DELETE FROM err_t;",
+    );
+    run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+    assert_eq!(rows(&mut s, "SELECT id FROM err_t"), "");
+    run(&mut s, "COMMIT;");
+    run(&mut s, "INSERT INTO err_t VALUES (1, 1);");
+    run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+    assert_eq!(code(&mut s, "SELECT id FROM err_t"), "42704");
+    run(&mut s, "ROLLBACK;");
+
+    // Column-NULL AND (1/0 = 1) in policy preserves exact 22012 error on PK lookup
+    // (CompiledExpr::eval_bool would short-circuit on NULL LHS; can_use_fast_bool guards this).
+    run(
+        &mut s,
+        "DROP POLICY p_miss ON err_t;
+         CREATE POLICY p_3vl ON err_t FOR SELECT TO alice
+             USING ((tenant_id > 0) AND (1 / 0 = 1));
+         UPDATE err_t SET tenant_id = NULL WHERE id = 1;",
+    );
+    run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+    assert_eq!(code(&mut s, "SELECT id FROM err_t WHERE id = 1"), "22012");
+    run(&mut s, "ROLLBACK;");
+}
+
+#[test]
+fn copy_from_rls_trigger_and_default_set_config() {
+    let mut s = sess(&store());
+
+    // 1. COPY FROM where BEFORE INSERT trigger calls set_config on the setting the RLS policy reads.
+    run(
+        &mut s,
+        "CREATE TABLE copy_trg (id INT PRIMARY KEY, tenant_id INT NOT NULL);
+         ALTER TABLE copy_trg ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_copy_trg ON copy_trg FOR ALL TO alice
+             USING (tenant_id = current_setting('app.tenant')::int)
+             WITH CHECK (tenant_id = current_setting('app.tenant')::int);
+         CREATE FUNCTION set_copy_tenant() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM set_config('app.tenant', NEW.tenant_id::text, true);
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER trg_copy_tenant BEFORE INSERT ON copy_trg
+             FOR EACH ROW EXECUTE FUNCTION set_copy_tenant();",
+    );
+    run(
+        &mut s,
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL app.tenant = '1';",
+    );
+    let inserted = s
+        .exec_copy_from_text("copy_trg", None, '\t', "1\t1\n2\t2\n3\t3\n")
+        .unwrap();
+    assert_eq!(inserted, 3);
+    assert_eq!(rows(&mut s, "SELECT id FROM copy_trg ORDER BY id"), "3");
+    run(&mut s, "SET LOCAL app.tenant = '2';");
+    assert_eq!(rows(&mut s, "SELECT id FROM copy_trg ORDER BY id"), "2");
+    run(&mut s, "COMMIT;");
+
+    // 2. COPY FROM where a column DEFAULT expression calls set_config on the setting the policy reads.
+    run(
+        &mut s,
+        "CREATE SEQUENCE copy_def_seq;
+         CREATE TABLE copy_def (
+             id INT PRIMARY KEY,
+             tenant_id INT NOT NULL DEFAULT set_config('app.tenant', nextval('copy_def_seq')::text, true)::int
+         );
+         ALTER TABLE copy_def ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_copy_def ON copy_def FOR ALL TO alice
+             USING (tenant_id = current_setting('app.tenant')::int)
+             WITH CHECK (tenant_id = current_setting('app.tenant')::int);",
+    );
+    run(
+        &mut s,
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL app.tenant = '999';",
+    );
+    let cols = vec!["id".to_string()];
+    let inserted = s
+        .exec_copy_from_text("copy_def", Some(&cols), '\t', "10\n20\n30\n")
+        .unwrap();
+    assert_eq!(inserted, 3);
+    assert_eq!(
+        rows(&mut s, "SELECT id, tenant_id FROM copy_def ORDER BY id"),
+        "30|3"
+    );
+    run(&mut s, "SET LOCAL app.tenant = '1';");
+    assert_eq!(
+        rows(&mut s, "SELECT id, tenant_id FROM copy_def ORDER BY id"),
+        "10|1"
+    );
+    run(&mut s, "COMMIT;");
+}
+
+#[test]
+fn rls_recursion_and_pg18_initplan_parity() {
+    let mut s = sess(&store());
+
+    // 1. UPDATE policy with a subquery on its own table whose SELECT policy is simple or const
+    //    matches PostgreSQL 18 (succeeds, no 42P17), while mutual subquery policies still raise 42P17.
+    run(
+        &mut s,
+        "CREATE TABLE rec_u (id INT PRIMARY KEY, tenant_id INT, v INT);
+         INSERT INTO rec_u VALUES (1, 1, 10);
+         ALTER TABLE rec_u ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_sel ON rec_u FOR SELECT TO alice USING (tenant_id = 1);
+         CREATE POLICY p_upd ON rec_u FOR UPDATE TO alice
+             USING (id IN (SELECT id FROM rec_u WHERE v > 0));
+
+         CREATE TABLE rec_u_const (id INT PRIMARY KEY, v INT);
+         INSERT INTO rec_u_const VALUES (1, 10);
+         ALTER TABLE rec_u_const ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_sel ON rec_u_const FOR SELECT TO alice USING (true);
+         CREATE POLICY p_upd ON rec_u_const FOR UPDATE TO alice
+             USING (id IN (SELECT id FROM rec_u_const));
+
+         CREATE TABLE rec_a (id INT PRIMARY KEY);
+         CREATE TABLE rec_b (id INT PRIMARY KEY);
+         INSERT INTO rec_a VALUES (1);
+         INSERT INTO rec_b VALUES (1);
+         ALTER TABLE rec_a ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         ALTER TABLE rec_b ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY pa ON rec_a FOR SELECT TO alice USING (id IN (SELECT id FROM rec_b));
+         CREATE POLICY pb ON rec_b FOR SELECT TO alice USING (id IN (SELECT id FROM rec_a));",
+    );
+    run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+    run(&mut s, "UPDATE rec_u SET v = v + 1 WHERE id = 1;");
+    assert_eq!(rows(&mut s, "SELECT v FROM rec_u WHERE id = 1"), "11");
+    run(&mut s, "UPDATE rec_u_const SET v = v + 1 WHERE id = 1;");
+    assert_eq!(rows(&mut s, "SELECT v FROM rec_u_const WHERE id = 1"), "11");
+    run(&mut s, "COMMIT;");
+
+    run(&mut s, "BEGIN; SET LOCAL ROLE alice;");
+    assert_eq!(code(&mut s, "SELECT id FROM rec_a"), "42P17");
+    run(&mut s, "ROLLBACK;");
+
+    // 2. Slow path (settings_are_fixed() == false) matches PG 18 InitPlan results for all 3 cases.
+    run(
+        &mut s,
+        "CREATE TABLE mem2 (user_id INT, team_id INT);
+         INSERT INTO mem2 VALUES (1, 10), (2, 20);
+         CREATE TABLE docs2 (id INT PRIMARY KEY, team_id INT);
+         INSERT INTO docs2 VALUES (1, 10), (2, 20), (3, 20);
+         ALTER TABLE docs2 ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p2 ON docs2 FOR ALL TO alice
+             USING (team_id IN (SELECT team_id FROM mem2 WHERE user_id = current_setting('app.u')::int))
+             WITH CHECK (team_id IN (SELECT team_id FROM mem2 WHERE user_id = current_setting('app.u')::int));
+         CREATE FUNCTION set_u_trg() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM set_config('app.u', CASE WHEN NEW.team_id = 10 THEN '1' ELSE '2' END, true);
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER trg_u BEFORE INSERT ON docs2 FOR EACH ROW EXECUTE FUNCTION set_u_trg();",
+    );
+    run(
+        &mut s,
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL app.u = '1';",
+    );
+    assert_eq!(
+        rows(
+            &mut s,
+            "SELECT g, set_config('app.u', g::text, true), (SELECT min(id) FROM docs2 WHERE id >= g - 10)
+             FROM generate_series(1, 2) AS g
+             ORDER BY g"
+        ),
+        "1|1|1\n2|2|1"
+    );
+    run(&mut s, "COMMIT;");
+
+    run(
+        &mut s,
+        "BEGIN; SET LOCAL ROLE alice; SET LOCAL app.u = '1';",
+    );
+    assert_eq!(
+        code(&mut s, "INSERT INTO docs2 VALUES (10, 10), (11, 20)"),
+        "42501"
+    );
+    run(&mut s, "ROLLBACK;");
+
+    run(&mut s, "BEGIN; SET LOCAL app.x = 'init';");
+    let res = s
+        .execute_sql(
+            "SELECT g, set_config('app.x', g::text, true), (SELECT random()), (SELECT current_setting('app.x', true))
+             FROM generate_series(1, 3) AS g
+             ORDER BY g",
+        )
+        .unwrap();
+    let r = &res.last().unwrap().rows;
+    assert_eq!(r.len(), 3);
+    assert_eq!(r[0][2], r[1][2]);
+    assert_eq!(r[1][2], r[2][2]);
+    assert_eq!(r[0][3], r[1][3]);
+    assert_eq!(r[1][3], r[2][3]);
+    run(&mut s, "COMMIT;");
+}
+
+#[test]
+fn late_prepare_threshold_errors_order_and_call_counts() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE items (
+             id INT PRIMARY KEY,
+             uk INT UNIQUE,
+             tenant_id INT NOT NULL,
+             tag TEXT NOT NULL
+         );
+         CREATE TABLE teams (team_id INT PRIMARY KEY, owner INT NOT NULL);
+         INSERT INTO teams VALUES (1, 1), (2, 2);
+         INSERT INTO items VALUES
+             (1, 101, 1, '1'), (2, 102, 1, '2'), (3, 103, 1, '3'),
+             (4, 104, 1, '4'), (5, 105, 1, '5'), (6, 106, 1, '6'),
+             (7, 107, 1, '7'), (8, 108, 1, '8'), (9, 109, 1, '9'),
+             (10, 110, 1, '10');
+         ALTER TABLE items ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY p_admin ON items FOR ALL TO postgres USING (true) WITH CHECK (true);
+         CREATE POLICY p_cast ON items FOR ALL TO r_cast
+             USING (tenant_id = current_setting('app.t')::int AND tag::int > 0)
+             WITH CHECK (tenant_id = current_setting('app.t')::int AND tag::int > 0);
+
+         CREATE SEQUENCE rls_cnt;
+         CREATE FUNCTION count_check(v INT) RETURNS BOOL LANGUAGE plpgsql VOLATILE AS $$
+         BEGIN
+             PERFORM nextval('rls_cnt');
+             RETURN v = current_setting('app.t')::int;
+         END $$;
+         CREATE POLICY p_cnt ON items FOR ALL TO r_cnt
+             USING (count_check(tenant_id))
+             WITH CHECK (count_check(tenant_id));
+
+         CREATE POLICY p_seq ON items FOR ALL TO r_seq
+             USING (nextval('rls_cnt') > 0 AND tenant_id = current_setting('app.t')::int)
+             WITH CHECK (nextval('rls_cnt') > 0 AND tenant_id = current_setting('app.t')::int);
+
+         CREATE POLICY p_sub ON items FOR ALL TO r_sub
+             USING (
+                 EXISTS (SELECT 1 FROM teams tm WHERE tm.team_id = items.tenant_id AND tm.owner = current_setting('app.t')::int)
+                 AND tag::int > 0
+             )
+             WITH CHECK (
+                 EXISTS (SELECT 1 FROM teams tm WHERE tm.team_id = items.tenant_id AND tm.owner = current_setting('app.t')::int)
+                 AND tag::int > 0
+             );",
+    );
+
+    // 1. Failing on 1st, 4th, 5th (right at prepare switch), and last (10th) row:
+    //    exact error code and row-specific message across SELECT, UPDATE, DELETE, MERGE, and INSERT.
+    for bad_id in [1, 4, 5, 10] {
+        let marker = format!("bad_{bad_id}");
+        run(
+            &mut s,
+            &format!(
+                "RESET ROLE; UPDATE items SET tag = id::text; UPDATE items SET tag = '{marker}' WHERE id = {bad_id};"
+            ),
+        );
+        for role in ["r_cast", "r_sub"] {
+            run(&mut s, &format!("SET ROLE {role}; SET app.t = '1';"));
+            for sql in [
+                "SELECT id FROM items ORDER BY id",
+                "SELECT id FROM items WHERE id >= 1 ORDER BY id",
+                "UPDATE items SET tenant_id = 1 WHERE id >= 1",
+                "DELETE FROM items WHERE id >= 1",
+                "MERGE INTO items t USING (SELECT 1 AS k) s ON t.id = s.k WHEN MATCHED THEN UPDATE SET tenant_id = 1",
+            ] {
+                let err = s.execute_sql(sql).unwrap_err().to_string();
+                assert!(
+                    err.contains(&marker),
+                    "role={role} bad_id={bad_id} sql={sql} got err={err}"
+                );
+            }
+            // Unique lookup on a good row never fails even when another row is bad.
+            let good_id = if bad_id == 1 { 2 } else { 1 };
+            assert_eq!(
+                rows(
+                    &mut s,
+                    &format!("SELECT id FROM items WHERE id = {good_id}")
+                ),
+                good_id.to_string()
+            );
+            assert_eq!(
+                rows(
+                    &mut s,
+                    &format!("SELECT id FROM items WHERE uk = {}", 100 + good_id)
+                ),
+                good_id.to_string()
+            );
+        }
+
+        // INSERT WITH CHECK failing at 1st, 4th, 5th, and 10th inserted row.
+        run(&mut s, "SET ROLE r_cast; SET app.t = '1';");
+        let vals: Vec<String> = (1..=10)
+            .map(|i| {
+                let tag = if i == bad_id {
+                    marker.clone()
+                } else {
+                    i.to_string()
+                };
+                format!("({}, {}, 1, '{tag}')", 1000 + i, 2000 + i)
+            })
+            .collect();
+        let ins_sql = format!("INSERT INTO items VALUES {}", vals.join(", "));
+        let err = s.execute_sql(&ins_sql).unwrap_err().to_string();
+        assert!(
+            err.contains(&marker),
+            "INSERT bad_id={bad_id} got err={err}"
+        );
+    }
+
+    // Restore clean tags.
+    run(&mut s, "RESET ROLE; UPDATE items SET tag = id::text;");
+
+    // 2. Volatile counting function (PL/pgSQL UDF and built-in nextval) runs once per scanned row
+    //    across 1, 4, 5, and 10 rows without skipping or double-counting at the prepare boundary.
+    for role in ["r_cnt", "r_seq"] {
+        run(&mut s, &format!("SET ROLE {role}; SET app.t = '1';"));
+        for n in [1, 4, 5, 10] {
+            let before: i64 = rows(&mut s, "SELECT nextval('rls_cnt')").parse().unwrap();
+            let got = rows(
+                &mut s,
+                &format!("SELECT count(*) FROM items WHERE id <= {n}"),
+            );
+            assert_eq!(got, n.to_string());
+            let after: i64 = rows(&mut s, "SELECT nextval('rls_cnt')").parse().unwrap();
+            let calls = after - before - 1;
+            assert_eq!(
+                calls, n as i64,
+                "role={role} n={n}: expected {n} volatile calls, got {calls}"
+            );
+        }
+    }
+}

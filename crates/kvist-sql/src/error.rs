@@ -36,7 +36,9 @@ pub enum SqlError {
 
 fn format_store_error(err: &StoreError) -> String {
     match err {
-        StoreError::QuotaExceeded { .. } => err.to_string(),
+        StoreError::QuotaExceeded { .. } | StoreError::ReadOnly | StoreError::Fenced { .. } => {
+            err.to_string()
+        }
         other => format!("storage error: {other}"),
     }
 }
@@ -455,6 +457,7 @@ impl SqlError {
             ) => "42P04",
             Self::Store(StoreError::KeyTooLarge { .. }) => "54000",
             Self::Store(StoreError::QuotaExceeded { .. }) => "53100",
+            Self::Store(StoreError::ReadOnly | StoreError::Fenced { .. }) => "25006",
             Self::Store(StoreError::Poisoned(_)) => "58030",
             Self::Store(StoreError::HistoryPruned { .. }) => "72000",
             Self::Store(_) | Self::ColumnNotRead { .. } => "XX000",

@@ -29,7 +29,7 @@ use crate::dag::{
     MergeStrategy, PrunePlan, SnapshotInfo, plan_prune,
 };
 use crate::error::{Result, StoreError};
-use crate::flush::Flusher;
+use crate::flush::{FlushError, Flusher, WalFrame, WalTap};
 use crate::gc::{
     GcState, MAX_CONSECUTIVE_ABORTED_VACUUMS, MAX_PLAN_RETRIES, PageRefs, Pages, Prune, PruneCheck,
     Pruned,
@@ -39,9 +39,9 @@ use crate::locks::{AdvisoryKey, LockKey, LockTable, RowLockFuture, RowLockGuard}
 use crate::page::{PAGE_SIZE, Page, PageId, PageKind};
 use crate::reactive::{CommitEvent, ReactiveRegistry};
 use crate::read_ahead::PagesAhead;
-use crate::superblock::{FIRST_DATA_PAGE, Superblock};
+use crate::superblock::{FIRST_DATA_PAGE, StoreRole, Superblock, SuperblockRole};
 use crate::table_locks::{TableLockGuard, TableLockMode};
-use crate::wal::{KvOp, Wal, WalOp, WalReader};
+use crate::wal::{KvOp, Wal, WalOp, WalReader, decode_wal_frame};
 use crate::writeback::Writeback;
 
 /// When a checkpoint does part of its work before it locks out writers. This is not a setting:
@@ -337,6 +337,9 @@ pub struct MergeReport {
 /// Write-side state protected by a mutex ONLY for writers/checkpoints (never blocks MVCC readers!).
 struct WriteState {
     superblock: Superblock,
+    /// Last superblock durably written to `data_io` (keeps on-disk `next_page_id`/`commit_seq`/
+    /// `dag_meta_page`/`wal_checkpoint_lsn` separate from in-memory uncheckpointed allocations).
+    on_disk_superblock: Superblock,
     wal: Wal,
     next_tx_id: u64,
     /// Kept here, and not in `DagState`, while the store is open.
@@ -748,6 +751,9 @@ struct PageGcSnapshot {
     next_commit: u64,
 }
 
+/// Callback invoked whenever the store's PacificA [`StoreRole`] transitions.
+pub type RoleListener = Arc<dyn Fn(StoreRole) + Send + Sync>;
+
 /// Shared immutable/concurrent resources enabling lock-free parallel MVCC reads!
 struct StoreCore {
     /// Dropped first: these finish writing before `_dir_lock` lets another process in.
@@ -817,6 +823,24 @@ struct StoreCore {
     prune_after_plan_hook: PruneHook,
     #[cfg(test)]
     prune_chunk_hook: PruneHook,
+    /// True if opened via `open_read_only` (underlying files cannot be written).
+    read_only_handle: bool,
+    /// Active PacificA role (enforces fail-closed write fencing).
+    role: RwLock<StoreRole>,
+    /// Monotonic counter bumped on every role transition (observed by SQL sessions).
+    role_epoch: AtomicU64,
+    /// Current PacificA term mirrored lock-free for fast fencing error construction.
+    current_term: AtomicU64,
+    /// Highest fenced term mirrored lock-free.
+    fenced_term: AtomicU64,
+    /// Cluster identifier persisted in the superblock HA trailer.
+    cluster_id: RwLock<u128>,
+    /// Subscribers notified synchronously whenever the store's PacificA role changes.
+    role_listeners: RwLock<Vec<(u64, RoleListener)>>,
+    /// Serializes PacificA role/term transitions (`promote_to_primary`, `demote_to_standby`,
+    /// `fence`) WITHOUT blocking on `checkpoint_lock` during online `write_in_advance()`.
+    /// Lock order: `role_transition_lock` -> `checkpoint_lock` -> `write_state`.
+    role_transition_lock: Mutex<()>,
 }
 
 impl StoreCore {
@@ -938,10 +962,109 @@ impl StoreCore {
     }
 
     fn check_writable(&self) -> Result<()> {
-        match self.poisoned.get() {
-            Some(e) => Err(StoreError::Poisoned(e.clone())),
-            None => Ok(()),
+        if let Some(e) = self.poisoned.get() {
+            return Err(StoreError::Poisoned(e.clone()));
         }
+        if self.read_only_handle {
+            return Err(StoreError::ReadOnly);
+        }
+        match *self.role.read() {
+            StoreRole::Primary { .. } => Ok(()),
+            StoreRole::Standby { .. } => Err(StoreError::ReadOnly),
+            StoreRole::Fenced { fenced_term } => Err(StoreError::Fenced {
+                current_term: self.current_term.load(Ordering::Acquire),
+                fenced_term,
+            }),
+        }
+    }
+
+    /// Writable handle check for maintenance operations (checkpoints, standby WAL apply) that are
+    /// valid on a writable `Standby` as well as `Primary`, while still refusing poisoned,
+    /// `open_read_only`, and `Fenced` stores.
+    fn check_not_fenced_or_readonly_handle(&self) -> Result<()> {
+        if let Some(e) = self.poisoned.get() {
+            return Err(StoreError::Poisoned(e.clone()));
+        }
+        if self.read_only_handle {
+            return Err(StoreError::ReadOnly);
+        }
+        if let StoreRole::Fenced { fenced_term } = *self.role.read() {
+            return Err(StoreError::Fenced {
+                current_term: self.current_term.load(Ordering::Acquire),
+                fenced_term,
+            });
+        }
+        Ok(())
+    }
+
+    fn set_role_in_memory(&self, new_role: StoreRole, term: u64, fenced_term: u64) {
+        self.current_term.store(term, Ordering::Release);
+        self.fenced_term.store(fenced_term, Ordering::Release);
+        *self.role.write() = new_role;
+        self.role_epoch.fetch_add(1, Ordering::AcqRel);
+        let listeners: Vec<RoleListener> = self
+            .role_listeners
+            .read()
+            .iter()
+            .map(|(_, f)| Arc::clone(f))
+            .collect();
+        for listener in listeners {
+            listener(new_role);
+        }
+    }
+
+    /// Atomically persist updated HA metadata (`cluster_id`, `term`, `fenced_term`, `role`) to
+    /// both superblock slots without discarding active WAL records or exposing uncheckpointed
+    /// `next_page_id` / `commit_seq` allocations, and without mutating `ws.superblock` on I/O
+    /// failure. Caller must hold `checkpoint_lock` and `write_state`.
+    fn persist_superblock_metadata(
+        &self,
+        ws: &mut WriteState,
+        cluster_id: u128,
+        term: u64,
+        fenced_term: u64,
+        role: SuperblockRole,
+    ) -> Result<()> {
+        if ws.on_disk_superblock.dag_meta_page == 0 {
+            let prev = (
+                ws.superblock.cluster_id,
+                ws.superblock.term,
+                ws.superblock.fenced_term,
+                ws.superblock.role,
+            );
+            ws.superblock.cluster_id = cluster_id;
+            ws.superblock.term = term;
+            ws.superblock.fenced_term = fenced_term;
+            ws.superblock.role = role;
+            let res = self.checkpoint_inner(ws, None);
+            if res.is_err() {
+                (
+                    ws.superblock.cluster_id,
+                    ws.superblock.term,
+                    ws.superblock.fenced_term,
+                    ws.superblock.role,
+                ) = prev;
+                return self.poison_on_err(res);
+            }
+            return Ok(());
+        }
+        let mut next_sb = ws.on_disk_superblock.clone();
+        next_sb.generation = ws.superblock.generation + 1;
+        next_sb.cluster_id = cluster_id;
+        next_sb.term = term;
+        next_sb.fenced_term = fenced_term;
+        next_sb.role = role;
+        next_sb.write_to(&*self.data_io)?;
+        self.data_io.sync()?;
+        next_sb.write_copy_to(&*self.data_io)?;
+        self.data_io.sync()?;
+        ws.superblock.generation = next_sb.generation;
+        ws.superblock.cluster_id = cluster_id;
+        ws.superblock.term = term;
+        ws.superblock.fenced_term = fenced_term;
+        ws.superblock.role = role;
+        ws.on_disk_superblock = next_sb;
+        Ok(())
     }
 
     /// Refuse all further writes if `res` failed.
@@ -1510,12 +1633,12 @@ impl StoreCore {
     /// to these pages yet, so a crash in the meantime leaves the last checkpoint and the WAL,
     /// which are both unchanged. `checkpoint_inner` does the rest, with writers locked out.
     fn checkpoint(&self, _: &MutexGuard<'_, ()>) -> Result<MutexGuard<'_, WriteState>> {
-        self.check_writable()?;
+        self.check_not_fenced_or_readonly_handle()?;
         let _slow_down = self.writeback.slow_down();
         let res = self.write_in_advance();
         let history = self.poison_on_err(res)?;
         let mut ws = self.write_state.lock();
-        self.check_writable()?;
+        self.check_not_fenced_or_readonly_handle()?;
         let res = self.checkpoint_inner(&mut ws, history);
         self.poison_on_err(res)?;
         Ok(ws)
@@ -1524,7 +1647,7 @@ impl StoreCore {
     /// Like `checkpoint`, but does everything with writers locked out. Also needs
     /// `checkpoint_lock`, unless nobody else can use the store yet.
     fn checkpoint_locked(&self, ws: &mut WriteState) -> Result<()> {
-        self.check_writable()?;
+        self.check_not_fenced_or_readonly_handle()?;
         let res = self.checkpoint_inner(ws, None);
         self.poison_on_err(res)
     }
@@ -1576,6 +1699,7 @@ impl StoreCore {
         next_sb.write_copy_to(&*self.data_io)?;
         self.data_io.sync()?;
 
+        ws.on_disk_superblock = next_sb.clone();
         ws.superblock = next_sb;
         let old = std::mem::replace(&mut ws.meta_pages, meta_pages);
         ws.old_meta.extend(old);
@@ -1598,7 +1722,16 @@ impl StoreCore {
             self.poison_on_err(self.wal_io.sync())?;
         }
         let res = self.flusher.wait_for_all();
-        res.map_err(|e| StoreError::Io(std::io::Error::other(e)))
+        res.map_err(|e| match e {
+            FlushError::Io(msg) => StoreError::Io(std::io::Error::other(msg)),
+            FlushError::Fenced {
+                current_term,
+                fenced_term,
+            } => StoreError::Fenced {
+                current_term,
+                fenced_term,
+            },
+        })
     }
 
     /// Write all commits made so far to unused pages, while others may add new ones.
@@ -2373,6 +2506,7 @@ pub struct WalSyncFuture {
     store: KvistStore,
     commit: Option<CommitId>,
     lsn: u64,
+    term: u64,
     id: u64,
     done: bool,
 }
@@ -2382,17 +2516,34 @@ impl WalSyncFuture {
         self.commit
     }
 
+    pub fn lsn(&self) -> u64 {
+        self.lsn
+    }
+
+    pub fn term(&self) -> u64 {
+        self.term
+    }
+
     /// Block until the commit is durable.
     pub fn wait(mut self) -> Result<()> {
-        let res = self.store.shared.flusher.wait(self.lsn);
+        let res = self.store.shared.flusher.wait(self.lsn, self.term);
         self.finish(res)
     }
 
-    fn finish(&mut self, res: std::result::Result<(), String>) -> Result<()> {
+    fn finish(&mut self, res: std::result::Result<(), FlushError>) -> Result<()> {
         self.done = true;
         // The writes are visible even if they are not on disk, so listeners always get to know.
         self.store.drain_pending_notifies(self.lsn, res.is_err());
-        res.map_err(|e| StoreError::Io(std::io::Error::other(e)))
+        res.map_err(|e| match e {
+            FlushError::Io(msg) => StoreError::Io(std::io::Error::other(msg)),
+            FlushError::Fenced {
+                current_term,
+                fenced_term,
+            } => StoreError::Fenced {
+                current_term,
+                fenced_term,
+            },
+        })
     }
 }
 
@@ -2402,7 +2553,7 @@ impl Future for WalSyncFuture {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let flusher = &this.store.shared.flusher;
-        match flusher.poll(this.id, this.lsn, cx.waker()) {
+        match flusher.poll(this.id, this.lsn, this.term, cx.waker()) {
             Some(res) => Poll::Ready(this.finish(res)),
             None => Poll::Pending,
         }
@@ -2417,9 +2568,9 @@ impl Drop for WalSyncFuture {
         self.store.shared.flusher.forget(self.id);
         if self.store.shared.has_listeners() {
             // Nobody waits for the commit any more, but its listeners still do.
-            let (store, lsn) = (self.store.clone(), self.lsn);
+            let (store, lsn, term) = (self.store.clone(), self.lsn, self.term);
             std::thread::spawn(move || {
-                let res = store.shared.flusher.wait(lsn);
+                let res = store.shared.flusher.wait(lsn, term);
                 store.drain_pending_notifies(lsn, res.is_err());
             });
         }
@@ -3450,14 +3601,28 @@ impl KvistStore {
             .retain(|pid| allocated.contains(pid) && unusable.insert(*pid));
 
         let ckpt_lsn = superblock.wal_checkpoint_lsn;
+        let sb_cluster_id = superblock.cluster_id;
+        let sb_term = superblock.term;
+        let sb_fenced_term = superblock.fenced_term;
+        let initial_role = if read_only {
+            match superblock.role {
+                SuperblockRole::Fenced => StoreRole::Fenced {
+                    fenced_term: sb_fenced_term,
+                },
+                _ => StoreRole::Standby { term: sb_term },
+            }
+        } else {
+            superblock.store_role()
+        };
         // Replaying the log changes the one in memory.
         let on_disk = superblock.clone();
         let flusher = Flusher::new(Arc::clone(&wal_io));
         let mut ws = WriteState {
             free_pages: std::mem::take(&mut dag.free_pages),
+            on_disk_superblock: superblock.clone(),
             superblock,
             // Set after replaying it.
-            wal: Wal::new(ckpt_lsn + 1, 0),
+            wal: Wal::with_term(ckpt_lsn + 1, 0, sb_term),
             next_tx_id: 1,
             meta_pages,
             old_meta: Vec::new(),
@@ -3523,6 +3688,14 @@ impl KvistStore {
             prune_after_plan_hook: Mutex::new(None),
             #[cfg(test)]
             prune_chunk_hook: Mutex::new(None),
+            read_only_handle: read_only,
+            role: RwLock::new(initial_role),
+            role_epoch: AtomicU64::new(0),
+            current_term: AtomicU64::new(sb_term),
+            fenced_term: AtomicU64::new(sb_fenced_term),
+            cluster_id: RwLock::new(sb_cluster_id),
+            role_listeners: RwLock::new(Vec::new()),
+            role_transition_lock: Mutex::new(()),
         });
         let shared = Arc::new(StoreShared {
             checkpointer: Checkpointer::default(),
@@ -3531,6 +3704,7 @@ impl KvistStore {
 
         let mut max_wal_rowid = 0u64;
         let mut replaying = false;
+        let mut prev_active_term = 0u64;
         {
             let mut guard = shared.write_state.lock();
             let mut reader = WalReader::new(&*shared.wal_io, ckpt_lsn)?;
@@ -3543,6 +3717,25 @@ impl KvistStore {
                             rec.lsn
                         )));
                     }
+                    if rec.term < prev_active_term {
+                        return Err(StoreError::CorruptWal {
+                            offset: 0,
+                            reason: format!(
+                                "WAL record {} regressed term from {prev_active_term} to {}",
+                                rec.lsn, rec.term
+                            ),
+                        });
+                    }
+                    if rec.term > sb_term {
+                        return Err(StoreError::CorruptWal {
+                            offset: 0,
+                            reason: format!(
+                                "WAL record {} carries term {} newer than superblock term {sb_term}",
+                                rec.lsn, rec.term
+                            ),
+                        });
+                    }
+                    prev_active_term = rec.term;
                     // Track any implicit rowid keys replayed from WAL so a crash before
                     // checkpoint cannot hand out a duplicate rowid on restart (even with a
                     // stationary clock).
@@ -3585,14 +3778,11 @@ impl KvistStore {
                 shared.data_io.sync()?;
             }
             let is_brand_new = guard.superblock.generation == 0 && reader.last_lsn().is_none();
-            guard.wal = reader.into_wal(read_only)?;
+            guard.wal = reader.into_wal_with_term(read_only, guard.superblock.term)?;
             shared.flusher.mark_synced(guard.wal.current_lsn());
             if is_brand_new && !read_only {
                 shared.checkpoint_locked(&mut guard)?;
             }
-        }
-        if read_only {
-            let _ = shared.poisoned.set("store opened read-only".into());
         }
 
         // Start after every existing commit, persisted watermark, and replayed WAL rowid, so a
@@ -3613,7 +3803,7 @@ impl KvistStore {
 
         // After a long recovery, save the result, so that another crash does not start over. Not
         // before the rowids are known: the next recovery can't learn them from an empty WAL.
-        if !read_only {
+        if !read_only && !matches!(*shared.role.read(), StoreRole::Fenced { .. }) {
             let need = {
                 let mut ws = shared.write_state.lock();
                 let long = shared.config.max_replay_steps / 10;
@@ -3654,7 +3844,7 @@ impl KvistStore {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let shared = &*self.shared;
         let sync = shared.config.sync_wal_on_commit;
-        let (commit, lsn, need) = {
+        let (commit, lsn, term, need, unsynced_tap) = {
             let mut ws = shared.write_state.lock();
             shared.check_writable()?;
             validate(&mut op)?;
@@ -3667,23 +3857,49 @@ impl KvistStore {
                 stop,
             };
             let commit = shared.apply_op_locked(&mut ws, &op, limits)?;
-            let lsn = if sync {
-                let appended = shared.flusher.append(&mut ws.wal, &op);
-                shared.poison_on_err(appended)?
+            let commit_id = commit.map_or(0, |c| c.0);
+            let term = ws.wal.current_term();
+            let (lsn, unsynced_tap) = if sync {
+                let appended = shared.flusher.append(&mut ws.wal, &op, commit_id);
+                (shared.poison_on_err(appended)?, None)
+            } else if shared.flusher.has_tap() {
+                let mut frame_bytes = Vec::with_capacity(64);
+                let appended = ws.wal.encode_op_into(&op, &mut frame_bytes);
+                let (lsn, start_off) = shared.poison_on_err(appended)?;
+                shared.poison_on_err(shared.wal_io.write_at(start_off, &frame_bytes))?;
+                shared.flusher.mark_synced(lsn);
+                (
+                    lsn,
+                    Some(WalFrame {
+                        term,
+                        lsn,
+                        commit_id,
+                        bytes: frame_bytes,
+                    }),
+                )
             } else {
                 let appended = ws.wal.append_batch(&*shared.wal_io, &[op], false);
                 let lsn = shared.poison_on_err(appended)?;
                 shared.flusher.mark_synced(lsn);
-                lsn
+                (lsn, None)
             };
             // Under `write_state`, so that notifications are queued in the order of the commits.
             if let (Some(mut pending), Some(commit)) = (notify_meta, commit) {
                 pending.commit_id = commit;
                 shared.pending_notifies.lock().insert(lsn, pending);
             }
-            (commit, lsn, ws.checkpoint_need(&shared.config))
+            (
+                commit,
+                lsn,
+                term,
+                ws.checkpoint_need(&shared.config),
+                unsynced_tap,
+            )
         };
         on_applied();
+        if let Some(frame) = unsynced_tap {
+            shared.flusher.emit_tapped_frames(&[frame]);
+        }
         if sync {
             shared.flusher.flush();
         }
@@ -3693,6 +3909,7 @@ impl KvistStore {
             store: self.clone(),
             commit,
             lsn,
+            term,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             done: false,
         })
@@ -4747,6 +4964,505 @@ impl KvistStore {
         let running = self.shared.checkpoint_lock.lock();
         drop(self.shared.checkpoint(&running)?);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_checkpoint_locked(&self) -> bool {
+        self.shared.checkpoint_lock.is_locked()
+    }
+
+    // ---- PacificA Role / Term Fencing & Compact WAL Streaming ----
+
+    /// Active PacificA role (`Primary`, `Standby`, or `Fenced`).
+    pub fn role(&self) -> StoreRole {
+        *self.shared.role.read()
+    }
+
+    /// Returns `true` when the store is in `Standby` or `Fenced` mode (rejecting all writes).
+    pub fn is_in_recovery(&self) -> bool {
+        self.role().is_in_recovery()
+    }
+
+    /// Monotonic counter incremented on every role transition.
+    pub fn role_epoch(&self) -> u64 {
+        self.shared.role_epoch.load(Ordering::Acquire)
+    }
+
+    /// Active PacificA term persisted in the superblock.
+    pub fn term(&self) -> u64 {
+        self.shared.current_term.load(Ordering::Acquire)
+    }
+
+    /// Highest fenced term persisted in the superblock.
+    pub fn fenced_term(&self) -> u64 {
+        self.shared.fenced_term.load(Ordering::Acquire)
+    }
+
+    /// Persisted cluster identifier (`0` for standalone/legacy databases).
+    pub fn cluster_id(&self) -> u128 {
+        *self.shared.cluster_id.read()
+    }
+
+    /// Current WAL LSN (highest record appended or checkpointed).
+    pub fn current_lsn(&self) -> u64 {
+        self.shared.write_state.lock().wal.current_lsn()
+    }
+
+    /// Persist `cluster_id` into the dual-superblock. Refuses changing an already-set non-zero
+    /// cluster identifier to a different value.
+    pub fn set_cluster_id(&self, cluster_id: u128) -> Result<()> {
+        let _role_tx = self.shared.role_transition_lock.lock();
+        let _running = self.shared.checkpoint_lock.lock();
+        let mut ws = self.shared.write_state.lock();
+        if let Some(e) = self.shared.poisoned.get() {
+            return Err(StoreError::Poisoned(e.clone()));
+        }
+        if self.shared.read_only_handle {
+            return Err(StoreError::ReadOnly);
+        }
+        if ws.superblock.cluster_id != 0 && ws.superblock.cluster_id != cluster_id {
+            return Err(StoreError::CorruptSuperblock(format!(
+                "cluster_id mismatch: store has {}, cannot set {}",
+                ws.superblock.cluster_id, cluster_id
+            )));
+        }
+        if ws.superblock.cluster_id == cluster_id {
+            return Ok(());
+        }
+        let term = ws.superblock.term;
+        let fenced_term = ws.superblock.fenced_term;
+        let role = ws.superblock.role;
+        self.shared
+            .persist_superblock_metadata(&mut ws, cluster_id, term, fenced_term, role)?;
+        *self.shared.cluster_id.write() = cluster_id;
+        Ok(())
+    }
+
+    /// Atomically promote this store to `Primary { term: new_term }`.
+    ///
+    /// Refuses if `new_term <= current_term` or `new_term <= fenced_term`. Durably fsyncs both
+    /// superblock slots BEFORE enabling writes in memory. Checkpoints any uncheckpointed older-term
+    /// WAL records so all subsequent active WAL records carry `new_term`.
+    pub fn promote_to_primary(&self, new_term: u64) -> Result<()> {
+        let _role_tx = self.shared.role_transition_lock.lock();
+        let _running = self.shared.checkpoint_lock.lock();
+        let mut ws = self.shared.write_state.lock();
+        if let Some(e) = self.shared.poisoned.get() {
+            return Err(StoreError::Poisoned(e.clone()));
+        }
+        if self.shared.read_only_handle {
+            return Err(StoreError::ReadOnly);
+        }
+        let current_term = ws.superblock.term;
+        let fenced_term = ws.superblock.fenced_term;
+        if new_term <= current_term || new_term <= fenced_term {
+            return Err(StoreError::Fenced {
+                current_term: new_term,
+                fenced_term: current_term.max(fenced_term),
+            });
+        }
+        // If this store previously aborted unsynced ELR writes while fenced, fail closed:
+        // caller must reopen from disk so aborted in-memory mutations are never resurrected.
+        if self.shared.flusher.needs_checkpoint_after_fence() {
+            let msg =
+                "cannot promote store after fencing aborted unsynced writes; reopen to recover";
+            let _ = self.shared.poisoned.set(msg.into());
+            return Err(StoreError::Poisoned(msg.into()));
+        }
+        // Drain any already-appended local WAL records before advancing term (propagating real I/O
+        // errors rather than swallowing them).
+        match self.shared.sync_wal() {
+            Ok(()) => {}
+            Err(StoreError::Fenced { .. }) => {
+                // Already fenced cleanly with no unsynced records.
+            }
+            Err(e) => return Err(e),
+        }
+        let cluster_id = ws.superblock.cluster_id;
+        let has_older_wal = ws.wal.write_offset() > 0 || ws.on_disk_superblock.dag_meta_page == 0;
+        if has_older_wal {
+            let prev = (ws.superblock.term, ws.superblock.role);
+            ws.superblock.term = new_term;
+            ws.superblock.role = SuperblockRole::Primary;
+            let res = self.shared.checkpoint_inner(&mut ws, None);
+            if res.is_err() {
+                (ws.superblock.term, ws.superblock.role) = prev;
+                return self.shared.poison_on_err(res);
+            }
+        } else {
+            self.shared.persist_superblock_metadata(
+                &mut ws,
+                cluster_id,
+                new_term,
+                fenced_term,
+                SuperblockRole::Primary,
+            )?;
+        }
+        ws.wal.set_term(new_term);
+        self.shared.flusher.unfence();
+        self.shared.set_role_in_memory(
+            StoreRole::Primary { term: new_term },
+            new_term,
+            fenced_term,
+        );
+        Ok(())
+    }
+
+    /// Atomically demote this store to `Standby { term: new_term }`.
+    ///
+    /// Refuses stale terms (`new_term < current_term` or `new_term < fenced_term`). Rejects new
+    /// writes immediately in memory (without waiting behind online checkpoints), then durably
+    /// persists both superblock slots.
+    pub fn demote_to_standby(&self, new_term: u64) -> Result<()> {
+        let _role_tx = self.shared.role_transition_lock.lock();
+        if let Some(e) = self.shared.poisoned.get() {
+            return Err(StoreError::Poisoned(e.clone()));
+        }
+        if self.shared.read_only_handle {
+            return Err(StoreError::ReadOnly);
+        }
+        let prev_term = self.shared.current_term.load(Ordering::Acquire);
+        let prev_fenced = self.shared.fenced_term.load(Ordering::Acquire);
+        if new_term < prev_term || new_term < prev_fenced {
+            return Err(StoreError::Fenced {
+                current_term: new_term,
+                fenced_term: prev_term.max(prev_fenced),
+            });
+        }
+        // Fail-closed in memory FIRST (before waiting for `checkpoint_lock`) so no concurrent
+        // writer or online `write_in_advance()` checkpoint can commit stale-term writes.
+        self.shared.set_role_in_memory(
+            StoreRole::Standby { term: new_term },
+            new_term,
+            prev_fenced,
+        );
+        let aborted_unsynced = if new_term > prev_term {
+            self.shared.flusher.fence(prev_term, new_term)
+        } else {
+            false
+        };
+
+        let _running = self.shared.checkpoint_lock.lock();
+        let mut ws = self.shared.write_state.lock();
+        let cluster_id = ws.superblock.cluster_id;
+        let fenced_term = ws.superblock.fenced_term;
+        let had_dirty_fence =
+            aborted_unsynced || self.shared.flusher.needs_checkpoint_after_fence();
+        if !had_dirty_fence && new_term == prev_term {
+            match self.shared.sync_wal() {
+                Ok(()) | Err(StoreError::Fenced { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.shared.persist_superblock_metadata(
+            &mut ws,
+            cluster_id,
+            new_term,
+            fenced_term,
+            SuperblockRole::Standby,
+        )?;
+        ws.wal.set_term(new_term);
+        if had_dirty_fence {
+            // Unsynced ELR writes were discarded: poison this in-memory handle so it cannot
+            // resurrect aborted writes or write past a WAL hole; reopening recovers cleanly.
+            let msg = "store demoted after aborting unsynced writes; reopen to recover cleanly";
+            let _ = self.shared.poisoned.set(msg.into());
+            return Ok(());
+        }
+        self.shared.flusher.unfence();
+        Ok(())
+    }
+
+    /// Immediately fence this store at `new_term`: aborts in-flight and future writes fail-closed
+    /// (without waiting behind online checkpoints) and durably persists `fenced_term` to both
+    /// superblock slots.
+    pub fn fence(&self, new_term: u64) -> Result<()> {
+        let _role_tx = self.shared.role_transition_lock.lock();
+        if let Some(e) = self.shared.poisoned.get() {
+            return Err(StoreError::Poisoned(e.clone()));
+        }
+        if self.shared.read_only_handle {
+            return Err(StoreError::ReadOnly);
+        }
+        let prev_term = self.shared.current_term.load(Ordering::Acquire);
+        let prev_fenced = self.shared.fenced_term.load(Ordering::Acquire);
+        if new_term < prev_term || new_term < prev_fenced {
+            return Err(StoreError::Fenced {
+                current_term: new_term,
+                fenced_term: prev_term.max(prev_fenced),
+            });
+        }
+        // Fail-closed in memory and abort all in-flight flushes IMMEDIATELY before waiting on
+        // `checkpoint_lock` or touching disk.
+        self.shared.set_role_in_memory(
+            StoreRole::Fenced {
+                fenced_term: new_term,
+            },
+            prev_term,
+            new_term,
+        );
+        let aborted_unsynced = self.shared.flusher.fence(prev_term, new_term);
+
+        let _running = self.shared.checkpoint_lock.lock();
+        let mut ws = self.shared.write_state.lock();
+        let cluster_id = ws.superblock.cluster_id;
+        let current_term = ws.superblock.term;
+        self.shared.persist_superblock_metadata(
+            &mut ws,
+            cluster_id,
+            current_term,
+            new_term,
+            SuperblockRole::Fenced,
+        )?;
+        if aborted_unsynced {
+            // Unsynced in-memory ELR mutations were aborted; poison this handle so they can never
+            // be resurrected by an in-place checkpoint or promote without a clean reopen.
+            let _ = self
+                .shared
+                .poisoned
+                .set("store fenced while unsynced writes were in flight; reopen to recover".into());
+        }
+        Ok(())
+    }
+
+    /// Register a callback invoked with durably flushed compact WAL frames.
+    pub fn register_wal_tap(&self, tap: WalTap) -> u64 {
+        self.shared.flusher.register_tap(tap)
+    }
+
+    /// Remove a previously registered WAL frame tap.
+    pub fn unregister_wal_tap(&self, id: u64) {
+        self.shared.flusher.unregister_tap(id);
+    }
+
+    /// Register a callback invoked whenever the store transitions PacificA roles.
+    pub fn register_role_listener(&self, listener: RoleListener) -> u64 {
+        static NEXT_ROLE_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ROLE_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
+        self.shared.role_listeners.write().push((id, listener));
+        id
+    }
+
+    /// Remove a previously registered role listener.
+    pub fn unregister_role_listener(&self, id: u64) {
+        self.shared
+            .role_listeners
+            .write()
+            .retain(|(lid, _)| *lid != id);
+    }
+
+    /// Read contiguous active WAL frames strictly after `after_lsn` from the on-disk WAL.
+    ///
+    /// Returns `Ok(None)` if `after_lsn` is behind the last checkpoint (so the standby must catch
+    /// up via 4KB CoW page sync first), or `Ok(Some(frames))` containing all active frames with
+    /// `lsn > after_lsn` (possibly empty when `after_lsn == current_lsn()`).
+    pub fn read_wal_frames_since(&self, after_lsn: u64) -> Result<Option<Vec<WalFrame>>> {
+        // Ensure all committed records up to this moment are on disk in `wal_io`.
+        self.wait_durable()?;
+        let ws = self.shared.write_state.lock();
+        let ckpt_lsn = ws.superblock.wal_checkpoint_lsn;
+        let current_lsn = ws.wal.current_lsn();
+        if after_lsn > current_lsn {
+            return Ok(None);
+        }
+        if after_lsn == current_lsn {
+            return Ok(Some(Vec::new()));
+        }
+        if after_lsn < ckpt_lsn {
+            return Ok(None);
+        }
+        let mut reader = WalReader::new(&*self.shared.wal_io, ckpt_lsn)?;
+        let mut frames = Vec::new();
+        let mut expected_lsn = after_lsn + 1;
+        while let Some((rec, raw)) = reader.next_record_with_raw()? {
+            if rec.lsn <= after_lsn {
+                continue;
+            }
+            if rec.lsn != expected_lsn {
+                return Ok(None);
+            }
+            frames.push(WalFrame {
+                term: rec.term,
+                lsn: rec.lsn,
+                commit_id: 0,
+                bytes: raw,
+            });
+            expected_lsn += 1;
+        }
+        if expected_lsn <= current_lsn {
+            return Ok(None);
+        }
+        Ok(Some(frames))
+    }
+
+    /// Apply a contiguous batch of compact WAL frames on a writable `Standby` store and durably
+    /// `fsync` them to the standby's local WAL before returning `(flush_lsn, latest_commit_id)`.
+    ///
+    /// Strictly fences stale terms (`frame.term < standby.term` or `frame.term < fenced_term`)
+    /// and verifies every frame's checksum before mutating state.
+    pub fn apply_replicated_wal_frames(&self, frames: &[WalFrame]) -> Result<(u64, u64)> {
+        let _running = self.shared.checkpoint_lock.lock();
+        let (flush_lsn, latest_commit_id, need) = {
+            let mut ws = self.shared.write_state.lock();
+            if let Some(e) = self.shared.poisoned.get() {
+                return Err(StoreError::Poisoned(e.clone()));
+            }
+            if self.shared.read_only_handle {
+                return Err(StoreError::ReadOnly);
+            }
+            let mut standby_term = match *self.shared.role.read() {
+                StoreRole::Standby { term } => term,
+                StoreRole::Primary { term } => {
+                    return Err(StoreError::Fenced {
+                        current_term: term,
+                        fenced_term: term,
+                    });
+                }
+                StoreRole::Fenced { fenced_term } => {
+                    return Err(StoreError::Fenced {
+                        current_term: ws.superblock.term,
+                        fenced_term,
+                    });
+                }
+            };
+            let fenced_term = ws.superblock.fenced_term;
+
+            // 1. Validate every frame (magic, checksum, WalOp decoding, term fencing, LSN contiguity)
+            //    before mutating any in-memory B+Tree or disk state.
+            let mut decoded = Vec::with_capacity(frames.len());
+            let mut expected_lsn = ws.wal.current_lsn() + 1;
+            let mut max_frame_term = standby_term;
+            for frame in frames {
+                let (rec, consumed) = decode_wal_frame(&frame.bytes)?;
+                if consumed != frame.bytes.len() {
+                    return Err(StoreError::CorruptWal {
+                        offset: 0,
+                        reason: "trailing bytes in replicated WAL frame".into(),
+                    });
+                }
+                if rec.lsn != frame.lsn || rec.term != frame.term {
+                    return Err(StoreError::CorruptWal {
+                        offset: 0,
+                        reason: format!(
+                            "WAL frame metadata mismatch: header=({}, {}) vs frame=({}, {})",
+                            rec.lsn, rec.term, frame.lsn, frame.term
+                        ),
+                    });
+                }
+                if rec.term < standby_term || rec.term < fenced_term {
+                    return Err(StoreError::Fenced {
+                        current_term: rec.term,
+                        fenced_term: standby_term.max(fenced_term),
+                    });
+                }
+                if rec.lsn < expected_lsn {
+                    // Already durably applied (idempotent retry after fencing check).
+                    continue;
+                }
+                if rec.lsn != expected_lsn {
+                    return Err(StoreError::CorruptWal {
+                        offset: 0,
+                        reason: format!(
+                            "replicated WAL LSN gap: expected {expected_lsn}, got {}",
+                            rec.lsn
+                        ),
+                    });
+                }
+                if rec.term < max_frame_term {
+                    return Err(StoreError::Fenced {
+                        current_term: rec.term,
+                        fenced_term: max_frame_term,
+                    });
+                }
+                max_frame_term = rec.term;
+                expected_lsn += 1;
+                decoded.push((rec, &frame.bytes));
+            }
+
+            if decoded.is_empty() {
+                let latest_cid = self.shared.dag.read().next_commit_id.saturating_sub(1);
+                return Ok((ws.wal.current_lsn(), latest_cid));
+            }
+
+            // 2. If any frame advances the standby's term, durably persist the higher term in
+            //    both superblocks BEFORE applying frames so a crash never regresses fencing.
+            if max_frame_term > standby_term {
+                standby_term = max_frame_term;
+                let cluster_id = ws.superblock.cluster_id;
+                self.shared.persist_superblock_metadata(
+                    &mut ws,
+                    cluster_id,
+                    standby_term,
+                    fenced_term,
+                    SuperblockRole::Standby,
+                )?;
+                self.shared.set_role_in_memory(
+                    StoreRole::Standby { term: standby_term },
+                    standby_term,
+                    fenced_term,
+                );
+            }
+
+            // 3. Append all verified raw frames to the standby WAL and fsync BEFORE reporting durable.
+            let start_off = ws.wal.write_offset();
+            let total_bytes: usize = decoded.iter().map(|(_, b)| b.len()).sum();
+            let mut raw_buf = Vec::with_capacity(total_bytes);
+            let mut last_commit = 0u64;
+            let mut max_wal_rowid = 0u64;
+            for (rec, raw) in &decoded {
+                if let WalOp::CommitBatch { ops, .. } | WalOp::CommitMergeBatch { ops, .. } =
+                    &rec.op
+                {
+                    for kv in ops {
+                        if let KvOp::Put { key, .. } = kv {
+                            let stripped = strip_database_prefix(key);
+                            if stripped.len() == 14 && stripped[0] == 0x02 && stripped[5] == 0x02 {
+                                let pk = (u64::from_be_bytes(stripped[6..14].try_into().unwrap())
+                                    ^ (1u64 << 63)) as i64;
+                                if pk > 0 && (pk as u64) < (1u64 << 62) {
+                                    max_wal_rowid =
+                                        max_wal_rowid.max((pk as u64).saturating_add(1));
+                                }
+                            }
+                        }
+                    }
+                }
+                let applied = self.shared.poison_on_err(self.shared.apply_op_locked(
+                    &mut ws,
+                    &rec.op,
+                    Limits::default(),
+                ))?;
+                if let Some(cid) = applied {
+                    last_commit = last_commit.max(cid.0);
+                }
+                raw_buf.extend_from_slice(raw);
+                ws.wal.advance_raw(rec.lsn, rec.term, raw.len());
+            }
+            if max_wal_rowid > 0 {
+                self.shared
+                    .implicit_rowid_seq
+                    .fetch_max(max_wal_rowid, Ordering::Relaxed);
+            }
+            let write_res = self
+                .shared
+                .wal_io
+                .write_at(start_off, &raw_buf)
+                .and_then(|()| self.shared.wal_io.sync());
+            self.shared.poison_on_err(write_res)?;
+            let flush_lsn = ws.wal.current_lsn();
+            self.shared.flusher.mark_synced(flush_lsn);
+            let latest_cid =
+                last_commit.max(self.shared.dag.read().next_commit_id.saturating_sub(1));
+            (
+                flush_lsn,
+                latest_cid,
+                ws.checkpoint_need(&self.shared.config),
+            )
+        };
+        drop(_running);
+        self.shared.maybe_auto_checkpoint(need)?;
+        self.shared.writeback.throttle();
+        Ok((flush_lsn, latest_commit_id))
     }
 
     pub fn gc_pages(&self, prune_unreachable_commits: bool) -> Result<usize> {

@@ -193,16 +193,41 @@ impl Session {
         });
     }
 
+    /// Returns `true` when the backing store is in recovery (`Standby` or `Fenced`).
+    pub fn is_in_recovery(&self) -> bool {
+        self.store.is_in_recovery()
+    }
+
     /// Changes whenever one of `reported_settings` may have changed.
     pub fn settings_version(&self) -> u64 {
-        self.settings.version
+        self.settings
+            .version
+            .wrapping_add(self.store.role_epoch().rotate_left(32))
     }
 
     /// The settings that clients hear about, with the names that they know.
     pub fn reported_settings(&self) -> impl Iterator<Item = (&'static str, &str)> {
         REPORTED.into_iter().map(|name| {
-            let key = name.to_ascii_lowercase();
-            let value = self.setting(&key).or_else(|| fixed_setting(&key));
+            let value = match name {
+                "default_transaction_read_only" => {
+                    if self.default_read_only() {
+                        Some("on")
+                    } else {
+                        Some("off")
+                    }
+                }
+                "in_hot_standby" => {
+                    if self.store.is_in_recovery() {
+                        Some("on")
+                    } else {
+                        Some("off")
+                    }
+                }
+                _ => {
+                    let key = name.to_ascii_lowercase();
+                    self.setting(&key).or_else(|| fixed_setting(&key))
+                }
+            };
             (name, value.unwrap_or_default())
         })
     }

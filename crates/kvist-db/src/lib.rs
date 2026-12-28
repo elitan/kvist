@@ -43,7 +43,8 @@ pub use kvist_sql::{
 };
 pub use kvist_store::{
     BranchInfo, CommitId, DiffEntry, HistoryPolicy, PAGE_SIZE, RetentionTier, SnapshotInfo,
-    StoreConfig, StoreError, StoreStats, TieredRetention, share_part_of_memory,
+    StoreConfig, StoreError, StoreRole, StoreStats, SuperblockRole, TieredRetention, WalFrame,
+    share_part_of_memory,
 };
 pub use kvist_wire::telemetry::{CancelOutcome, MAX_LOG_ENTRIES, MAX_STATEMENTS};
 pub use kvist_wire::{
@@ -57,6 +58,7 @@ pub use manager::{
 pub use replication::{
     ReplicaFollower, ReplicaHandle, ReplicaStatus, ReplicaSyncReport, ReplicationClientTls,
     ReplicationPrimary, ReplicationReplica, ReplicationServerTls, StandbyWatermark,
+    WalStandbyFollower, WalStandbyHandle, WalStandbyReplica, WalStandbyStatus,
 };
 pub use tiering::{
     CasPutOutcome, InMemoryObjectStore, LocalObjectStore, ObjectStore, RemoteBranchRef, S3Config,

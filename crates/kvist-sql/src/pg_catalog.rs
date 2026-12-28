@@ -1976,6 +1976,9 @@ pub(crate) fn resolve_virtual_table(
                 let mut col_filter = reader.filter(&cols, &["schemaname", "tablename", "attname"]);
                 let mut rows = Vec::new();
                 for t in reader.tables(table_filter, |_| 1, |t, _, c| schema_and_name(t, 0, c))? {
+                    if !(reader.stats_visible)(&t)? {
+                        continue;
+                    }
                     let Some(stats) = load_table_stats(view, t.id)? else {
                         continue;
                     };

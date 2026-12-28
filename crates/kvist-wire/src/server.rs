@@ -3512,7 +3512,6 @@ async fn handle_connection(
     write_parameter_status(&mut out, "server_version", "17.0 (KvistDB)");
     write_parameter_status(&mut out, "server_encoding", "UTF8");
     write_parameter_status(&mut out, "integer_datetimes", "on");
-    write_parameter_status(&mut out, "in_hot_standby", "off");
     write_parameter_status(&mut out, "is_superuser", "on");
     write_parameter_status(&mut out, "session_authorization", &user);
     write_parameter_status(&mut out, "kvist.branch", session.branch());
