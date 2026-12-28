@@ -1163,6 +1163,7 @@ impl Walk<'_> {
 const SAME_TYPE: &[&str] = &[
     "min",
     "max",
+    "mode",
     "lag",
     "lead",
     "first_value",
@@ -1790,7 +1791,7 @@ impl Session {
         for item in &sel.projection {
             let row = match item {
                 // These columns come out in a different order.
-                SelectItem::Wildcard if sel.joins.iter().any(|j| !j.using.is_empty()) => None,
+                SelectItem::Wildcard if sel.joins.iter().any(Join::has_using) => None,
                 SelectItem::Wildcard => {
                     let columns = scope.columns.iter();
                     out.extend(columns.map(|c| (c.name.clone(), c.ty.clone())));

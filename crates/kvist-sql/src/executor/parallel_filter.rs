@@ -28,8 +28,8 @@ const DEPTH_OF_FUNCTION: usize = 8;
 #[rustfmt::skip]
 const ROW_FUNCTIONS: &[&str] = &[
     "__kvist_compare_rows", "__kvist_distinct_from", "__kvist_enum_label", "__kvist_enum_rank",
-    "__kvist_like_escape", "__kvist_not_distinct_from", "__kvist_row", "__kvist_slice",
-    "__kvist_to_char_float4", "__kvist_to_hex_int8", "__kvist_variadic",
+    "__kvist_like_escape", "__kvist_not_distinct_from", "__kvist_row", "__kvist_similar_to",
+    "__kvist_slice", "__kvist_to_char_float4", "__kvist_to_hex_int8", "__kvist_variadic",
     "abbrev", "abs", "array_append", "array_cat", "array_fill", "array_length", "array_lower",
     "array_position", "array_prepend", "array_remove", "array_replace", "array_to_string",
     "array_upper", "ascii", "btrim", "cardinality", "ceil", "ceiling", "char_length",
@@ -561,7 +561,7 @@ mod tests {
         "generate_subscripts", "json_agg", "json_array_elements", "json_array_elements_text",
         "json_object_agg", "json_object_keys", "jsonb_agg", "jsonb_array_elements",
         "jsonb_array_elements_text", "json_each", "json_each_text", "jsonb_each", "jsonb_each_text", "jsonb_object_agg",
-        "jsonb_object_keys", "jsonb_path_query", "lag", "last_value", "lead", "max", "min",
+        "jsonb_object_keys", "jsonb_path_query", "lag", "last_value", "lead", "max", "min", "mode",
         "nth_value", "ntile", "percent_rank", "percentile_cont", "percentile_disc", "rank",
         "regexp_matches", "regexp_split_to_table", "row_number", "string_agg", "string_to_table",
         "sum", "unnest",

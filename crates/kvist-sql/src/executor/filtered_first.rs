@@ -268,6 +268,9 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<Option<Start<'a>>> {
         let (sel, params) = (early.sel, early.params);
+        if sel.joins.iter().any(|j| j.natural) {
+            return Ok(None);
+        }
         let is_inner = |j: &Join| matches!(j.join_type, JoinType::Inner | JoinType::Cross);
         // With the last table that they see. `WHERE` sees all.
         let mut conditions: Vec<(usize, &Expr)> = (early.conjuncts.iter())

@@ -1160,7 +1160,7 @@ impl Session {
             return Ok(is_column.then(|| (table, column, sel.as_ref().clone())));
         }
         match self.derived_table(first, ctes)? {
-            Some(query) if sel.joins.iter().all(|j| j.using.is_empty()) => {
+            Some(query) if sel.joins.iter().all(|j| !j.has_using()) => {
                 let _visit = match first {
                     TableFactor::Table { schema, name, .. } => {
                         let Some(view) = self.find_view(schema.as_deref(), name)? else {
@@ -1520,9 +1520,8 @@ impl Session {
             return Ok(None);
         };
         let views = views + usize::from(matches!(outer, TableFactor::Table { .. }));
-        let is_plain = |j: &Join| {
-            j.using.is_empty() && !matches!(j.join_type, JoinType::Right | JoinType::Full)
-        };
+        let is_plain =
+            |j: &Join| !j.has_using() && !matches!(j.join_type, JoinType::Right | JoinType::Full);
         if self.view_depth.get() + views > MAX_VIEW_DEPTH
             || !inner.joins.iter().all(is_plain)
             || query_uses_ctid(&query).anywhere

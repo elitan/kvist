@@ -1851,6 +1851,26 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             }
             like_escape(&pattern.to_pg_text(), &escape.to_pg_text()).map(Value::Text)
         }
+        "__kvist_similar_to" => {
+            let text = eval_arg(args, 0, env)?;
+            let pattern = eval_arg(args, 1, env)?;
+            let escape = if args.len() >= 3 {
+                Some(eval_arg(args, 2, env)?)
+            } else {
+                None
+            };
+            if pattern.is_null() || escape.as_ref().is_some_and(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            let esc = escape.as_ref().map(Value::to_pg_text);
+            let pat = pattern.to_pg_text();
+            crate::regex::validate_similar_escape(&pat, esc.as_deref())?;
+            if text.is_null() {
+                return Ok(Value::Null);
+            }
+            let translated = crate::regex::translate_similar(&pat, esc.as_deref())?;
+            crate::regex::is_similar_match(&text.to_pg_text(), &translated).map(Value::Bool)
+        }
         "__kvist_slice" => {
             let array = eval_arg(args, 0, env)?;
             let (from, to) = (

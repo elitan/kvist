@@ -29,7 +29,7 @@ pub(super) fn conditions<'a>(join: &'a Join, early: Option<&'a EarlyWhere<'_>>) 
     // After a LEFT join, `WHERE` also applies to the rows without a match.
     if let Some(early) = early
         && matches!(join.join_type, JoinType::Inner | JoinType::Cross)
-        && join.using.is_empty()
+        && !join.has_using()
     {
         let own = conjuncts.len();
         for c in early.all() {

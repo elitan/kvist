@@ -234,6 +234,7 @@ impl Session {
             function_schema: function.schema.clone(),
             function: function.name.clone(),
             args: create.args.clone(),
+            enabled: true,
         });
         triggers.sort_by(|a, b| a.name.cmp(&b.name));
         owner.save(&mut wb)?;
@@ -282,6 +283,32 @@ impl Session {
         owner.save(&mut wb)?;
         self.commit_or_stage(wb, Effects::default())?;
         done
+    }
+
+    /// `ALTER TABLE <view> { DISABLE | ENABLE } TRIGGER ...`
+    pub(super) fn exec_alter_view_triggers(
+        &mut self,
+        schema: Option<&str>,
+        name: &str,
+        actions: &[AlterTableAction],
+    ) -> SqlResult<QueryResult> {
+        let mut view = self
+            .find_view(schema, name)?
+            .ok_or_else(|| SqlError::undefined_table(name))?;
+        let message = format!("ALTER TABLE {name}");
+        self.run_atomic_stmt(&message, |sess| {
+            let mut wb = WriteBatch::new(&sess.branch).with_message(&message);
+            for action in actions {
+                if let AlterTableAction::SetTriggerEnabled { target, enabled } = action {
+                    set_triggers_enabled(&view.name, &mut view.triggers, target, *enabled)?;
+                }
+            }
+            let key = view_catalog_key_in_schema(&view.schema, &view.name);
+            wb.put(key, to_json(&view)?);
+            sess.commit_or_stage(wb, Effects::default())?;
+            Ok(())
+        })?;
+        Ok(QueryResult::empty("ALTER TABLE"))
     }
 
     /// `pg_get_triggerdef(oid [, pretty])`. NULL if there is no such trigger.
@@ -375,6 +402,33 @@ pub(crate) fn definition(
     );
     out.push_str(&format!("EXECUTE FUNCTION {function}({})", args.join(", ")));
     out
+}
+
+// ---- Enabling and disabling triggers
+
+pub(super) fn set_triggers_enabled(
+    table_name: &str,
+    triggers: &mut [TriggerSchema],
+    target: &TriggerTarget,
+    enabled: bool,
+) -> SqlResult<()> {
+    match target {
+        TriggerTarget::All | TriggerTarget::User => {
+            for trigger in triggers {
+                trigger.enabled = enabled;
+            }
+            Ok(())
+        }
+        TriggerTarget::Named(name) => {
+            let Some(trigger) = triggers.iter_mut().find(|t| t.name == *name) else {
+                let message =
+                    format!("trigger \"{name}\" for table \"{table_name}\" does not exist");
+                return Err(error("42704", message));
+            };
+            trigger.enabled = enabled;
+            Ok(())
+        }
+    }
 }
 
 // ---- Columns that a trigger names

@@ -901,6 +901,17 @@ pub enum AlterTableAction {
         old: String,
         new: String,
     },
+    SetTriggerEnabled {
+        target: TriggerTarget,
+        enabled: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TriggerTarget {
+    Named(String),
+    All,
+    User,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1453,6 +1464,14 @@ pub struct Join {
     pub on: Option<Expr>,
     #[serde(default)]
     pub using: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub natural: bool,
+}
+
+impl Join {
+    pub fn has_using(&self) -> bool {
+        self.natural || !self.using.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

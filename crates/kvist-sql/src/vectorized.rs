@@ -826,6 +826,7 @@ pub enum AggState {
         value: Option<i64>,
     },
     Percentile(Percentile),
+    Mode(Mode),
     ArrayAgg(Vec<Value>),
     JsonAgg(Vec<serde_json::Value>),
     JsonObjectAgg {
@@ -872,6 +873,7 @@ impl AggState {
             "bit_xor" => Some(Self::bits(BinaryOp::BitXor)),
             "percentile_cont" => Some(Self::Percentile(Percentile::new(true))),
             "percentile_disc" => Some(Self::Percentile(Percentile::new(false))),
+            "mode" => Some(Self::Mode(Mode::default())),
             "array_agg" => Some(Self::ArrayAgg(Vec::new())),
             "json_agg" | "jsonb_agg" => Some(Self::JsonAgg(Vec::new())),
             "json_object_agg" | "jsonb_object_agg" => Some(Self::JsonObjectAgg {
@@ -974,6 +976,7 @@ impl AggState {
                 }
             }
             Self::Percentile(p) => p.add(val)?,
+            Self::Mode(m) => m.add(val),
             Self::ArrayAgg(v) => v.push(val.clone()),
             Self::JsonAgg(items) => items.push(crate::eval::value_to_json(val.clone())),
             Self::Distinct {
@@ -1068,6 +1071,7 @@ impl AggState {
             Self::BoolAnd(b) | Self::BoolOr(b) => b.map(Value::Bool).unwrap_or(Value::Null),
             Self::Bits { value, .. } => value.map_or(Value::Null, Value::Int64),
             Self::Percentile(p) => p.finish()?,
+            Self::Mode(m) => m.finish(),
             Self::ArrayAgg(v) if v.is_empty() => Value::Null,
             Self::ArrayAgg(v) => Value::array(v)?,
             Self::JsonAgg(items) => {
@@ -1099,6 +1103,44 @@ fn add_bits(op: BinaryOp, value: &mut Option<i64>, n: i64) {
         (BinaryOp::BitOr, Some(v)) => v | n,
         (_, Some(v)) => v ^ n,
     });
+}
+
+/// The state of `mode() WITHIN GROUP (ORDER BY ...)`. Gets its values in order.
+#[derive(Debug, Clone, Default)]
+pub struct Mode {
+    cur: Option<(Value, usize)>,
+    best: Option<(Value, usize)>,
+}
+
+impl Mode {
+    fn add(&mut self, val: &Value) {
+        if val.is_null() {
+            return;
+        }
+        let same = self
+            .cur
+            .as_ref()
+            .is_some_and(|(v, _)| v.cmp_sql(val) == Some(std::cmp::Ordering::Equal));
+        if same {
+            self.cur.as_mut().unwrap().1 += 1;
+        } else {
+            self.flush_run();
+            self.cur = Some((val.clone(), 1));
+        }
+    }
+
+    fn flush_run(&mut self) {
+        if let Some((val, count)) = self.cur.take()
+            && self.best.as_ref().is_none_or(|(_, best)| count > *best)
+        {
+            self.best = Some((val, count));
+        }
+    }
+
+    fn finish(mut self) -> Value {
+        self.flush_run();
+        self.best.map_or(Value::Null, |(v, _)| v)
+    }
 }
 
 /// The state of `percentile_cont` and `percentile_disc`. Gets its values in order.

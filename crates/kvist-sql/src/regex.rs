@@ -22,6 +22,7 @@ struct CompileFlags {
     dot_matches_new_line: bool,
     expanded: bool,
     literal: bool,
+    pretranslated: bool,
 }
 
 impl From<Flags> for CompileFlags {
@@ -32,6 +33,7 @@ impl From<Flags> for CompileFlags {
             dot_matches_new_line: flags.dot_matches_new_line,
             expanded: flags.expanded,
             literal: flags.literal,
+            pretranslated: false,
         }
     }
 }
@@ -58,23 +60,33 @@ fn with_regex<T>(pattern: &str, ignore_case: bool, f: impl Fn(&Regex) -> T) -> S
 }
 
 fn with_regex_flags<T>(pattern: &str, flags: Flags, f: impl Fn(&Regex) -> T) -> SqlResult<T> {
-    let compile = CompileFlags::from(flags);
+    with_regex_compile(pattern, CompileFlags::from(flags), f)
+}
+
+fn with_regex_compile<T>(
+    pattern: &str,
+    compile: CompileFlags,
+    f: impl Fn(&Regex) -> T,
+) -> SqlResult<T> {
     CACHE.with_borrow_mut(|cache| {
         let key = (pattern.to_string(), compile);
         let large = cache.large.iter().find(|(k, _)| *k == key);
         if let Some(re) = cache.small.get(&key).or(large.map(|(_, re)| re)) {
             return Ok(f(re));
         }
-        let translated = match compile.literal {
-            true => regex::escape(pattern),
-            false => translate(pattern, compile.expanded)?,
+        let translated = if compile.pretranslated {
+            pattern.to_string()
+        } else if compile.literal {
+            regex::escape(pattern)
+        } else {
+            translate(pattern, compile.expanded)?
         };
         let build = |max_bytes| {
             RegexBuilder::new(&translated)
                 .case_insensitive(compile.ignore_case)
                 .multi_line(compile.multi_line)
                 .dot_matches_new_line(compile.dot_matches_new_line)
-                .ignore_whitespace(compile.expanded && !compile.literal)
+                .ignore_whitespace(compile.expanded && !compile.literal && !compile.pretranslated)
                 .size_limit(max_bytes)
                 .build()
         };
@@ -101,6 +113,288 @@ fn with_regex_flags<T>(pattern: &str, flags: Flags, f: impl Fn(&Regex) -> T) -> 
 
 pub fn is_match(text: &str, pattern: &str, ignore_case: bool) -> SqlResult<bool> {
     with_regex(pattern, ignore_case, |re| re.is_match(text))
+}
+
+/// Validate the escape string and ensure `pattern` does not end with an unescaped escape char.
+pub fn validate_similar_escape(pattern: &str, escape: Option<&str>) -> SqlResult<Option<char>> {
+    let esc = match escape {
+        None => Some('\\'),
+        Some("") => None,
+        Some(s) => {
+            let mut chars = s.chars();
+            let first = chars.next();
+            if chars.next().is_some() {
+                return Err(SqlError::Pg {
+                    code: "22019",
+                    message: "invalid escape string".into(),
+                });
+            }
+            first
+        }
+    };
+    if let Some(esc_char) = esc {
+        let mut after_escape = false;
+        for c in pattern.chars() {
+            if after_escape {
+                after_escape = false;
+            } else if c == esc_char {
+                after_escape = true;
+            }
+        }
+        if after_escape {
+            return Err(SqlError::Pg {
+                code: "22025",
+                message: "SIMILAR TO pattern must not end with escape character".into(),
+            });
+        }
+    }
+    Ok(esc)
+}
+
+/// Convert a SQL `SIMILAR TO` pattern (with optional escape string; default `\`) into an anchored
+/// Rust regex string.
+pub fn translate_similar(pattern: &str, escape: Option<&str>) -> SqlResult<String> {
+    let esc = validate_similar_escape(pattern, escape)?;
+
+    let mut out = String::with_capacity(pattern.len() + 12);
+    out.push_str(r"\A(?:");
+    let mut chars = pattern.chars().peekable();
+    let mut in_class = false;
+    let mut class_start = false;
+    let mut after_open_hat = false;
+    let mut has_range_start = false;
+    let mut in_range = false;
+    let mut paren_depth: usize = 0;
+    let mut can_repeat = false;
+
+    while let Some(c) = chars.next() {
+        if Some(c) == esc {
+            let Some(next) = chars.next() else {
+                return Err(SqlError::Pg {
+                    code: "22025",
+                    message: "SIMILAR TO pattern must not end with escape character".into(),
+                });
+            };
+            if in_class {
+                if matches!(next, '\\' | ']' | '[' | '-' | '^' | '&' | '~') {
+                    out.extend(['\\', next]);
+                } else {
+                    out.push(next);
+                }
+                class_start = false;
+                after_open_hat = false;
+                if in_range {
+                    in_range = false;
+                    has_range_start = false;
+                } else {
+                    has_range_start = true;
+                }
+            } else {
+                out.push_str(&regex::escape(next.encode_utf8(&mut [0; 4])));
+                can_repeat = true;
+            }
+            continue;
+        }
+
+        if in_class {
+            if after_open_hat && c == '^' {
+                out.push('^');
+                after_open_hat = false;
+                continue;
+            }
+            if class_start && c == ']' {
+                out.push_str(r"\]");
+                class_start = false;
+                after_open_hat = false;
+                has_range_start = true;
+                continue;
+            }
+            let was_class_start = class_start;
+            class_start = false;
+            after_open_hat = false;
+            match c {
+                ']' => {
+                    in_class = false;
+                    has_range_start = false;
+                    in_range = false;
+                    out.push(']');
+                    can_repeat = true;
+                }
+                '-' => {
+                    if was_class_start || in_range || !has_range_start || chars.peek() == Some(&']')
+                    {
+                        out.push_str(r"\-");
+                        if in_range {
+                            in_range = false;
+                            has_range_start = false;
+                        } else {
+                            has_range_start = true;
+                        }
+                    } else {
+                        out.push('-');
+                        has_range_start = false;
+                        in_range = true;
+                    }
+                }
+                '[' if chars.peek() == Some(&':') => {
+                    out.push('[');
+                    while let Some(ch) = chars.next() {
+                        out.push(ch);
+                        if ch == ':' && chars.peek() == Some(&']') {
+                            out.extend(chars.next());
+                            break;
+                        }
+                    }
+                    has_range_start = false;
+                    in_range = false;
+                }
+                '[' => {
+                    out.push_str(r"\[");
+                    if in_range {
+                        in_range = false;
+                        has_range_start = false;
+                    } else {
+                        has_range_start = true;
+                    }
+                }
+                '\\' | '&' | '~' => {
+                    out.extend(['\\', c]);
+                    if in_range {
+                        in_range = false;
+                        has_range_start = false;
+                    } else {
+                        has_range_start = true;
+                    }
+                }
+                _ => {
+                    out.push(c);
+                    if in_range {
+                        in_range = false;
+                        has_range_start = false;
+                    } else {
+                        has_range_start = true;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let is_quantifier = matches!(c, '*' | '+' | '?')
+            || c == '{' && chars.peek().is_some_and(char::is_ascii_digit);
+        if is_quantifier {
+            if !can_repeat {
+                return Err(invalid("quantifier operand invalid"));
+            }
+            if c == '{' {
+                let read_bound =
+                    |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| -> SqlResult<u32> {
+                        let mut val: u32 = 0;
+                        let mut saw = false;
+                        while let Some(d) = chars.next_if(char::is_ascii_digit) {
+                            saw = true;
+                            val = val
+                                .saturating_mul(10)
+                                .saturating_add(d.to_digit(10).unwrap_or(0));
+                            if val > 255 {
+                                return Err(invalid("invalid repetition count(s)"));
+                            }
+                        }
+                        if !saw {
+                            return Err(invalid("invalid repetition count(s)"));
+                        }
+                        Ok(val)
+                    };
+                let min = read_bound(&mut chars)?;
+                match chars.next() {
+                    Some('}') => out.push_str(&format!("{{{min}}}")),
+                    Some(',') => {
+                        if chars.next_if_eq(&'}').is_some() {
+                            out.push_str(&format!("{{{min},}}"));
+                        } else {
+                            let max = read_bound(&mut chars)?;
+                            if chars.next() != Some('}') || min > max {
+                                return Err(invalid("invalid repetition count(s)"));
+                            }
+                            out.push_str(&format!("{{{min},{max}}}"));
+                        }
+                    }
+                    _ => return Err(invalid("invalid repetition count(s)")),
+                }
+            } else {
+                out.push(c);
+            }
+            out.extend(chars.next_if_eq(&'?'));
+            can_repeat = false;
+            continue;
+        }
+
+        match c {
+            '%' => {
+                out.push_str(".*");
+                can_repeat = false;
+            }
+            '_' => {
+                out.push('.');
+                can_repeat = true;
+            }
+            '|' => {
+                out.push('|');
+                can_repeat = false;
+            }
+            '(' => {
+                paren_depth += 1;
+                out.push_str("(?:");
+                can_repeat = false;
+            }
+            ')' => {
+                if paren_depth == 0 {
+                    return Err(invalid("parentheses () not balanced"));
+                }
+                paren_depth -= 1;
+                out.push(')');
+                can_repeat = true;
+            }
+            '[' => {
+                in_class = true;
+                class_start = true;
+                after_open_hat = true;
+                has_range_start = false;
+                in_range = false;
+                can_repeat = false;
+                out.push('[');
+            }
+            '.' | '^' | '$' | '\\' | '{' | '}' | ']' => {
+                out.extend(['\\', c]);
+                can_repeat = true;
+            }
+            _ => {
+                out.push(c);
+                can_repeat = true;
+            }
+        }
+    }
+
+    if in_class {
+        return Err(invalid("brackets [] not balanced"));
+    }
+    if paren_depth != 0 {
+        return Err(invalid("parentheses () not balanced"));
+    }
+    out.push_str(r")\z");
+    Ok(out)
+}
+
+/// Match `text` against a pattern already converted by [`translate_similar`].
+pub fn is_similar_match(text: &str, translated: &str) -> SqlResult<bool> {
+    let compile = CompileFlags {
+        ignore_case: false,
+        multi_line: false,
+        dot_matches_new_line: true,
+        expanded: false,
+        literal: false,
+        pretranslated: true,
+    };
+    with_regex_compile(translated, compile, |re| re.is_match(text))
 }
 
 /// The first match, or its first group if the pattern has one.

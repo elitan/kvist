@@ -219,6 +219,10 @@ pub fn result_type(name: &str, args: &[Option<T>]) -> Option<T> {
     match name {
         "array_replace" | "array_remove" => array_and_element(args),
         "date" => Some(T::Date),
+        "mode" => {
+            let [value] = args else { return None };
+            Some(value.clone().unwrap_or(T::Text))
+        }
         "percentile_cont" | "percentile_disc" => {
             let [value, fraction] = percentile(name, args)?;
             Some(match fraction {
@@ -273,6 +277,14 @@ pub(crate) fn argument_types(name: &str, args: &[Option<T>]) -> SqlResult<Vec<T>
         // The same as a cast.
         "date" => match args {
             [None | Some(T::Date | T::Timestamp | T::Timestamptz | T::Text)] => Ok(vec![T::Date]),
+            _ => Err(missing()),
+        },
+        "mode" if matches!(args, [None]) => Err(SqlError::Pg {
+            code: "42804",
+            message: "could not determine polymorphic type because input has type unknown".into(),
+        }),
+        "mode" => match args {
+            [Some(t)] => Ok(vec![t.clone()]),
             _ => Err(missing()),
         },
         "percentile_disc" if matches!(args, [None, _]) => Err(SqlError::Pg {

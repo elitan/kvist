@@ -318,7 +318,7 @@ pub(super) fn may_stream_join(sel: &SelectStmt) -> bool {
         matches!(
             j.join_type,
             JoinType::Inner | JoinType::Left | JoinType::Cross
-        ) && j.using.is_empty()
+        ) && !j.has_using()
             && is_table(&j.right)
             && j.on.as_ref().is_none_or(only_needs_row)
     };

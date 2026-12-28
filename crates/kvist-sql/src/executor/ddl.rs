@@ -1011,7 +1011,8 @@ impl Session {
         cascade: bool,
         restart_identity: bool,
     ) -> SqlResult<QueryResult> {
-        let has_triggers = |t: &TableSchema| t.triggers.iter().any(|t| t.events.truncate);
+        let has_triggers =
+            |t: &TableSchema| t.triggers.iter().any(|t| t.enabled && t.events.truncate);
         let tables = self.tables_to_truncate(names, cascade)?;
         let ids: Vec<u32> = tables.iter().map(|t| t.id).collect();
         self.lock_target_tables(&ids)?;
@@ -1134,6 +1135,15 @@ impl Session {
         let mut table = match (self.require_table(schema, name), actions) {
             (Err(e), [AlterTableAction::RenameTable(new)]) if e.sqlstate() == "42P01" => {
                 return self.rename_other(schema, name, new);
+            }
+            (Err(e), actions)
+                if e.sqlstate() == "42P01"
+                    && !actions.is_empty()
+                    && actions
+                        .iter()
+                        .all(|a| matches!(a, AlterTableAction::SetTriggerEnabled { .. })) =>
+            {
+                return self.exec_alter_view_triggers(schema, name, actions);
             }
             (table, _) => table?,
         };
@@ -1295,6 +1305,14 @@ impl Session {
             }
             AlterTableAction::RenameConstraint { old, new } => {
                 self.rename_constraint(schema, old, new)
+            }
+            AlterTableAction::SetTriggerEnabled { target, enabled } => {
+                super::trigger_ddl::set_triggers_enabled(
+                    &schema.name,
+                    &mut schema.triggers,
+                    target,
+                    *enabled,
+                )
             }
             AlterTableAction::AlterColumnSetNotNull(name) => {
                 let c = column(schema, name)?;

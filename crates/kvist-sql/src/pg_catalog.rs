@@ -124,7 +124,7 @@ fn trigger_row(
         Value::Text(trigger.name.clone()),
         Value::Int64(function.unwrap_or(0)),
         Value::Int64(trigger_type(trigger)),
-        Value::Text("O".into()),
+        Value::Text(if trigger.enabled { "O" } else { "D" }.into()),
         Value::Bool(false),
         Value::Int64(0),
         Value::Int64(0),
