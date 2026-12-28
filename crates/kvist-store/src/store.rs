@@ -2019,6 +2019,8 @@ impl StoreCore {
 
                     let commits = self.collect_compact_in_chunks(snap_meta.snap_next_commit_id);
                     let plan = plan_prune(snap_meta, commits, &prune);
+                    // Build the boxed `PendingPrune` overlay off-lock before acquiring `dag.write()`.
+                    let pending = plan.make_pending_prune();
 
                     #[cfg(test)]
                     self.fire_prune_after_plan_hook(_attempt);
@@ -2065,7 +2067,7 @@ impl StoreCore {
 
                     // Chunk 0: install `pending_prune`, advance `history_floor_ms`, drop expired
                     // `undone` edges, and keep `running` (`checkpoint_lock`) held until apply ends.
-                    dag.begin_chunked_prune(&plan);
+                    dag.begin_chunked_prune(&plan, pending);
                     if plan.bump_history_prune_epoch {
                         self.history_prune_epoch.fetch_add(1, Ordering::Release);
                     }
@@ -2114,21 +2116,30 @@ impl StoreCore {
                         self.fire_prune_chunk_hook(0);
                     }
 
-                    // Final chunk: clear `pending_prune`, update `gc.pruned`, snapshot page GC window.
+                    // Final chunk: detach `pending_prune`, update `gc.pruned`, snapshot page GC
+                    // window, and drop the detached overlay only after releasing the locks.
                     let mut ws = self.write_state.lock();
                     let mut dag = self.dag.write();
-                    dag.finish_chunked_prune();
-                    self.check_writable()?;
+                    let old_pending = dag.finish_chunked_prune();
+                    if let Err(err) = self.check_writable() {
+                        drop(dag);
+                        drop(ws);
+                        drop(old_pending);
+                        return Err(err);
+                    }
                     self.finish_gc_pruned(&mut gc, &mut ws, &plan);
                     gc.consecutive_aborted_vacuums = 0;
                     if dropped.is_empty() && known_refs.is_some() {
                         drop(dag);
-                        return self.finish_noop_vacuum(&mut gc, known_refs, ws);
+                        let res = self.finish_noop_vacuum(&mut gc, known_refs, ws);
+                        drop(old_pending);
+                        return res;
                     }
                     let (not_in_trees, end, next_commit) = Self::snapshot_page_gc_window(&ws, &dag);
                     drop(dag);
                     drop(ws);
                     drop(running);
+                    drop(old_pending);
                     PageGcSnapshot {
                         dropped,
                         not_in_trees,

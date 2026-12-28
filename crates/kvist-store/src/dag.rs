@@ -212,6 +212,9 @@ pub enum MergeStrategy {
     TargetWins,
 }
 
+/// Rewired parent links for one surviving commit: `(id, new_parent, new_second_parent)`.
+pub(crate) type CommitRewire = (CommitId, Option<CommitId>, Option<CommitId>);
+
 /// In-memory overlay active between Chunk 0 and the Final Chunk of a chunked prune.
 ///
 /// While present, every `DagState` accessor treats commits in `doomed` as already removed and
@@ -219,10 +222,11 @@ pub enum MergeStrategy {
 /// concurrent writers observe the exact post-prune DAG at every yield point between chunks.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingPrune {
-    /// Sorted ascending by `CommitId`.
-    doomed: Vec<CommitId>,
+    /// Sorted ascending by `CommitId`. Shared with [`PrunePlan`] via `Arc` so Chunk 0 installs
+    /// the overlay without copying or allocating under `dag.write()`.
+    doomed: Arc<[CommitId]>,
     /// Sorted ascending by `CommitId`: `(id, new_parent, new_second_parent)`.
-    rewires: Vec<(CommitId, Option<CommitId>, Option<CommitId>)>,
+    rewires: Arc<[CommitRewire]>,
     /// Count of doomed commits not yet physically removed from `DagState::commits`.
     remaining_doomed: usize,
 }
@@ -307,9 +311,9 @@ pub(crate) struct PrunePlan {
     pub snap_prune_epoch: u64,
     pub snap_next_commit_id: u64,
     /// Sorted ascending by `CommitId`.
-    pub to_drop: Vec<CommitId>,
+    pub to_drop: Arc<[CommitId]>,
     /// Sorted ascending by `CommitId`: `(id, new_parent, new_second_parent)`.
-    pub rewires: Vec<(CommitId, Option<CommitId>, Option<CommitId>)>,
+    pub rewires: Arc<[CommitRewire]>,
     /// Restore keys to remove from `DagState::undone`, sorted ascending.
     pub undone_to_drop: Vec<CommitId>,
     pub new_floor_ms: u64,
@@ -337,6 +341,19 @@ impl PrunePlan {
         self.to_drop.is_empty()
             && self.undone_to_drop.is_empty()
             && self.new_floor_ms <= current_floor_ms
+    }
+
+    /// Build the boxed [`PendingPrune`] overlay off-lock before acquiring `dag.write()` for
+    /// Chunk 0, sharing `to_drop` and `rewires` via `Arc` with zero array copy.
+    pub(crate) fn make_pending_prune(&self) -> Option<Box<PendingPrune>> {
+        if self.to_drop.is_empty() && self.rewires.is_empty() {
+            return None;
+        }
+        Some(Box::new(PendingPrune {
+            remaining_doomed: self.to_drop.len(),
+            doomed: Arc::clone(&self.to_drop),
+            rewires: Arc::clone(&self.rewires),
+        }))
     }
 
     #[inline]
@@ -1641,28 +1658,28 @@ impl DagState {
         Some((min_ts, max_ts))
     }
 
-    /// Chunk 0 of a chunked prune: install `pending_prune`, advance `history_floor_ms`, and drop
-    /// expired `undone` edges so every reader immediately observes the exact post-prune state.
-    pub(crate) fn begin_chunked_prune(&mut self, plan: &PrunePlan) {
+    /// Chunk 0 of a chunked prune: install the pre-built `pending_prune` overlay, advance
+    /// `history_floor_ms`, and drop expired `undone` edges so every reader immediately observes
+    /// the exact post-prune state without allocating or cloning under `dag.write()`.
+    pub(crate) fn begin_chunked_prune(
+        &mut self,
+        plan: &PrunePlan,
+        pending: Option<Box<PendingPrune>>,
+    ) {
         debug_assert!(self.pending_prune.is_none());
+        debug_assert_eq!(
+            pending.is_some(),
+            !plan.to_drop.is_empty() || !plan.rewires.is_empty()
+        );
         self.history_floor_ms = self.history_floor_ms.max(plan.new_floor_ms);
         for restore in &plan.undone_to_drop {
             self.undone.remove(restore);
         }
-        if !plan.to_drop.is_empty() || !plan.rewires.is_empty() {
-            self.pending_prune = Some(Box::new(PendingPrune {
-                remaining_doomed: plan.to_drop.len(),
-                doomed: plan.to_drop.clone(),
-                rewires: plan.rewires.clone(),
-            }));
-        }
+        self.pending_prune = pending;
     }
 
     /// Apply one chunk of surviving-commit parent rewires under `dag.write()`.
-    pub(crate) fn apply_prune_rewire_chunk(
-        &mut self,
-        chunk: &[(CommitId, Option<CommitId>, Option<CommitId>)],
-    ) {
+    pub(crate) fn apply_prune_rewire_chunk(&mut self, chunk: &[CommitRewire]) {
         for &(id, p1, p2) in chunk {
             if let Some(node) = self.commits.get_mut(&id.0) {
                 node.parent = p1;
@@ -1690,12 +1707,14 @@ impl DagState {
         }
     }
 
-    /// Final chunk of a chunked prune: clear `pending_prune` once all rewires and removals have
-    /// been applied.
-    pub(crate) fn finish_chunked_prune(&mut self) {
-        if let Some(pending) = self.pending_prune.take() {
-            debug_assert_eq!(pending.remaining_doomed, 0);
+    /// Final chunk of a chunked prune: detach and return `pending_prune` once all rewires and
+    /// removals have been applied, so the caller drops it after releasing `dag.write()`.
+    pub(crate) fn finish_chunked_prune(&mut self) -> Option<Box<PendingPrune>> {
+        let pending = self.pending_prune.take();
+        if let Some(ref p) = pending {
+            debug_assert_eq!(p.remaining_doomed, 0);
         }
+        pending
     }
 }
 
@@ -1717,8 +1736,8 @@ pub(crate) fn plan_prune(
             how: prune.clone(),
             snap_prune_epoch: meta.snap_prune_epoch,
             snap_next_commit_id: meta.snap_next_commit_id,
-            to_drop: Vec::new(),
-            rewires: Vec::new(),
+            to_drop: Arc::from([]),
+            rewires: Arc::from([]),
             undone_to_drop: Vec::new(),
             new_floor_ms: meta.history_floor_ms,
             next_expiry_ms: u64::MAX,
@@ -1764,16 +1783,22 @@ pub(crate) fn plan_prune(
         }
     }
 
-    // Compact undone table sorted by restore_idx (only allocated when restores exist).
+    // `undone_pairs` aligns 1:1 with `meta.undone` (for `undone_to_drop`); `undone_valid` omits
+    // missing restore commits (`NONE_IDX`) so it stays strictly sorted by `ri` for binary search.
     let mut undone_pairs: Vec<(u32, u32)> = Vec::with_capacity(meta.undone.len());
+    let mut undone_valid: Vec<(u32, u32)> = Vec::with_capacity(meta.undone.len());
     for &(r, h) in &meta.undone {
-        undone_pairs.push((idx_of(r.0), idx_of(h.0)));
+        let pair = (idx_of(r.0), idx_of(h.0));
+        undone_pairs.push(pair);
+        if pair.0 != NONE_IDX {
+            undone_valid.push(pair);
+        }
     }
     let previous = |i: u32| -> u32 {
-        if !undone_pairs.is_empty()
-            && let Ok(pos) = undone_pairs.binary_search_by_key(&i, |&(ri, _)| ri)
+        if !undone_valid.is_empty()
+            && let Ok(pos) = undone_valid.binary_search_by_key(&i, |&(ri, _)| ri)
         {
-            return undone_pairs[pos].1;
+            return undone_valid[pos].1;
         }
         parent[i as usize]
     };
@@ -1803,9 +1828,8 @@ pub(crate) fn plan_prune(
 
     let extend_undone =
         |seen: &mut [u8], bit: u8, min_restore_ms: Option<u64>, stack: &mut Vec<u32>| {
-            for &(ri, hi) in undone_pairs.iter().rev() {
-                if ri != NONE_IDX
-                    && hi != NONE_IDX
+            for &(ri, hi) in undone_valid.iter().rev() {
+                if hi != NONE_IDX
                     && (seen[ri as usize] & bit) != 0
                     && (seen[hi as usize] & bit) == 0
                     && min_restore_ms
@@ -1867,8 +1891,8 @@ pub(crate) fn plan_prune(
             how: prune.clone(),
             snap_prune_epoch: meta.snap_prune_epoch,
             snap_next_commit_id: meta.snap_next_commit_id,
-            to_drop,
-            rewires: Vec::new(),
+            to_drop: to_drop.into(),
+            rewires: Arc::from([]),
             undone_to_drop,
             new_floor_ms: meta.history_floor_ms,
             next_expiry_ms: u64::MAX,
@@ -1897,9 +1921,9 @@ pub(crate) fn plan_prune(
     };
 
     let (reachable_before, _) = compute_reachable(None, &mut stack);
-    let undone_before_reachable = undone_pairs
+    let undone_before_reachable = undone_valid
         .iter()
-        .filter(|&&(ri, _)| ri != NONE_IDX && (reachable_before[ri as usize] & 0b01) != 0)
+        .filter(|&&(ri, _)| (reachable_before[ri as usize] & 0b01) != 0)
         .count();
     let reachable_before_cutoff = commits
         .iter()
@@ -1944,9 +1968,8 @@ pub(crate) fn plan_prune(
     }
 
     if tiered_now_ms.is_some() {
-        for &(ri, hi) in &undone_pairs {
-            if ri != NONE_IDX
-                && (reachable[ri as usize] & 0b01) != 0
+        for &(ri, hi) in &undone_valid {
+            if (reachable[ri as usize] & 0b01) != 0
                 && commits[ri as usize].timestamp_ms > oldest_cutoff_ms
             {
                 keep[ri as usize] = 1;
@@ -2203,8 +2226,8 @@ pub(crate) fn plan_prune(
         how: prune.clone(),
         snap_prune_epoch: meta.snap_prune_epoch,
         snap_next_commit_id: meta.snap_next_commit_id,
-        to_drop,
-        rewires,
+        to_drop: to_drop.into(),
+        rewires: rewires.into(),
         undone_to_drop,
         new_floor_ms,
         next_expiry_ms,
@@ -3536,7 +3559,7 @@ mod tests {
                                     d.undone, expected.undone,
                                     "{phase} seed={seed} step={step}: undone"
                                 );
-                                for &doomed in &plan.to_drop {
+                                for &doomed in plan.to_drop.iter() {
                                     assert!(
                                         d.commit(doomed).is_err(),
                                         "{phase} seed={seed} step={step}: doomed {doomed:?} visible"
@@ -3573,7 +3596,8 @@ mod tests {
                                 }
                             };
 
-                            dag.begin_chunked_prune(&plan);
+                            let pending = plan.make_pending_prune();
+                            dag.begin_chunked_prune(&plan, pending);
                             check_mid_view(&dag, "chunk0");
                             for chunk in plan.rewires.chunks(4) {
                                 dag.apply_prune_rewire_chunk(chunk);
@@ -3584,7 +3608,7 @@ mod tests {
                                 dag.apply_prune_remove_chunk(chunk, &mut dropped);
                                 check_mid_view(&dag, "remove_chunk");
                             }
-                            dag.finish_chunked_prune();
+                            drop(dag.finish_chunked_prune());
 
                             assert_eq!(dropped.len(), plan.to_drop.len());
                             let actual_shape: Vec<_> = dag
@@ -3808,7 +3832,8 @@ mod tests {
 
             if dag.validate_prune_plan(&plan, &pins).is_some() {
                 accepted_with_mutations += 1;
-                dag.begin_chunked_prune(&plan);
+                let pending = plan.make_pending_prune();
+                dag.begin_chunked_prune(&plan, pending);
                 for chunk in plan.rewires.chunks(4) {
                     dag.apply_prune_rewire_chunk(chunk);
                 }
@@ -3816,7 +3841,7 @@ mod tests {
                 for chunk in plan.to_drop.chunks(4) {
                     dag.apply_prune_remove_chunk(chunk, &mut dropped);
                 }
-                dag.finish_chunked_prune();
+                drop(dag.finish_chunked_prune());
 
                 // Every invariant MUST hold after applying the validated plan!
                 dag.check_invariants(u64::MAX)
@@ -3869,5 +3894,43 @@ mod tests {
             rejected_unsafe > 5,
             "expected some genuinely unsafe plans rejected: {rejected_unsafe}"
         );
+    }
+
+    #[test]
+    fn plan_prune_handles_missing_restore_in_undone() {
+        let mut dag = DagState::initial(10);
+        let c2 = dag.add_commit(Some(CommitId(1)), None, 0, 20, String::new());
+        let c3 = dag.add_commit(Some(c2), None, 0, 30, String::new());
+        dag.branches.get_mut("main").unwrap().head = c3;
+        let r1 = dag
+            .add_restore("main", CommitId(1), 40, String::new())
+            .unwrap();
+        let gap = dag.add_commit(Some(r1), None, 0, 45, String::new());
+        let c5 = dag.add_commit(Some(r1), None, 0, 50, String::new());
+        dag.branches.get_mut("main").unwrap().head = c5;
+        let r2 = dag.add_restore("main", c2, 60, String::new()).unwrap();
+
+        // Inject a missing restore commit id (`gap`, removed from `compact`) right between `r1`
+        // and `r2` so `NONE_IDX` would break a binary search over an unfiltered `undone_pairs`.
+        assert!(r1 < gap && gap < r2);
+        let mut meta = dag.snapshot_prune_meta(0, Vec::new());
+        meta.undone.push((gap, CommitId(1)));
+        meta.undone.sort_unstable_by_key(|&(r, _)| r);
+        let mut compact = Vec::new();
+        dag.collect_compact_chunk(0, dag.next_commit_id, 100, &mut compact);
+        compact.retain(|c| c.id != gap.0);
+
+        let prune = Prune::Before {
+            cutoff_ms: 35,
+            now_ms: 100,
+        };
+        let plan = plan_prune(meta, compact, &prune);
+        assert!(
+            plan.undone_to_drop.contains(&gap),
+            "missing restore must be scheduled for removal"
+        );
+        // `r2` (ts=60 > cutoff=35) must still be found via `previous` and keep `c5` reachable!
+        assert!(!plan.undone_to_drop.contains(&r2));
+        assert!(!plan.is_doomed(c5));
     }
 }
