@@ -11,7 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: rn2, sha: bf13af17dc6fe19fc5c324321a4f00fef1298098, with: "" }
+          - { name: vac2, sha: 186b2e363fd83081c14c1b24e07507dd1966f604, with: "" }
+          - { name: vacbase, sha: ddd774ee4a982374127a717274d165dc9d04e2be, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
