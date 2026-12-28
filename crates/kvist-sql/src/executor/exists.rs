@@ -35,7 +35,7 @@ pub(super) enum Exists {
 const FIRST_RUNS: u64 = 2;
 
 /// The runs tell how much the others will read once they have read this part of the tables.
-const PART_TO_GUESS: u64 = 64;
+pub(super) const PART_TO_GUESS: u64 = 64;
 
 /// Without the outer row, a join in the subquery may find far more rows. So the last run may only go
 /// through this many for each row of the tables, and some more for functions.
@@ -103,13 +103,13 @@ type KeySet = (Vec<bool>, Arc<HashSet<GroupKey>>);
 /// An `EXISTS` that is a lookup.
 pub(super) struct HashedExists {
     /// Conditions that only need the outer row.
-    conditions: Vec<Expr>,
+    pub conditions: Vec<Expr>,
     /// What the outer row has on its side of each `=`.
     pub keys: Vec<Expr>,
     /// The other sides, for each row of the subquery.
     pub found: Arc<QueryResult>,
     /// The `kinds` of all values in each column of `found`.
-    kinds: Vec<u32>,
+    pub kinds: Vec<u32>,
     sets: Mutex<Vec<KeySet>>,
 }
 
@@ -156,7 +156,11 @@ impl HashedExists {
         Ok(Some(set.contains(&GroupKey(key))))
     }
 
-    fn set(&self, floats: Vec<bool>, interrupt: &Interrupt) -> SqlResult<Arc<HashSet<GroupKey>>> {
+    pub fn set(
+        &self,
+        floats: Vec<bool>,
+        interrupt: &Interrupt,
+    ) -> SqlResult<Arc<HashSet<GroupKey>>> {
         let mut sets = self.sets.lock().unwrap();
         if let Some((_, set)) = sets.iter().find(|(known, _)| *known == floats) {
             return Ok(Arc::clone(set));

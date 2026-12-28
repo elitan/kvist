@@ -2,6 +2,7 @@
 
 use super::describe::Needs;
 use super::exists::Exists;
+use super::known_sets::{Found, FoundKinds};
 use super::outer_joins::Joins;
 use super::*;
 use crate::eval::{any_all_items, eval_any_all, eval_binary, volatile_calls};
@@ -167,7 +168,7 @@ impl Drop for OuterReads<'_> {
 }
 
 /// The hashed list of `x IN (SELECT ...)`.
-struct InList {
+pub(super) struct InList {
     keys: JoinKeys,
     values: HashSet<HashableValue>,
     has_null: bool,
@@ -191,7 +192,7 @@ impl InList {
     }
 
     /// Whether `v`, which is not NULL, is in the list.
-    fn find(&self, v: &Value) -> Option<bool> {
+    pub fn find(&self, v: &Value) -> Option<bool> {
         let found = self.values.contains(&self.keys.key(v));
         (found || !self.has_null).then_some(found)
     }
@@ -206,7 +207,7 @@ struct RowLists {
     lists: Vec<(Vec<bool>, Arc<RowList>)>,
 }
 
-struct RowList {
+pub(super) struct RowList {
     keys: Vec<JoinKeys>,
     /// Those without NULL.
     rows: HashSet<Vec<HashableValue>>,
@@ -237,7 +238,7 @@ impl RowList {
     }
 
     /// Whether `wanted` is in the list. `None` if that depends on what a NULL stands for.
-    fn find(&self, wanted: &[Value], interrupt: &Interrupt) -> SqlResult<Option<bool>> {
+    pub fn find(&self, wanted: &[Value], interrupt: &Interrupt) -> SqlResult<Option<bool>> {
         let key = self.key(wanted);
         let has_null = wanted.iter().any(Value::is_null);
         if !has_null && self.rows.contains(&key) {
@@ -770,6 +771,31 @@ impl Session {
             }
         }
         Ok((!unknown).then_some(false))
+    }
+
+    /// The list of a subquery that has run, for `wanted` and other values of the same kinds, which are
+    /// not NULL.
+    pub(super) fn list_for(
+        &self,
+        sq: &Query,
+        wanted: &[Value],
+    ) -> SqlResult<Option<(Vec<FoundKinds>, Found)>> {
+        let found = match wanted {
+            [v] => self.in_list(sq, v)?.map(Found::List),
+            _ => self.row_list(sq, wanted)?.map(Found::Rows),
+        };
+        let subqueries = self.subqueries.borrow();
+        let (Some(found), Some(entry)) = (found, subqueries.get(&sq.id)) else {
+            return Ok(None);
+        };
+        let all = match wanted {
+            [_] => entry.kinds.as_slice(),
+            _ => &entry.row_lists.kinds[..],
+        };
+        let columns = (wanted.iter().zip(all))
+            .map(|(v, all)| Some((*all, JoinKeys::for_kinds(kinds(v), *all).are_enough()?)))
+            .collect::<Option<Vec<_>>>();
+        Ok(columns.map(|columns| (columns, found)))
     }
 
     /// The hashed list of a subquery that is the same for every row. `None` means that `v` has to
