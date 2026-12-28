@@ -80,6 +80,9 @@ type Source<'a> = (
     &'a [DataType],
 );
 
+/// Checking a row takes about this many times as long as counting it.
+const ROW_COST: usize = 5;
+
 /// How often a thread tells the others what it has found.
 const ROWS_PER_CHECK: usize = 256;
 /// If a scan is through more than half of the table, it may find this many times more: reading all of
@@ -304,6 +307,7 @@ impl Session {
             (Some(start), end),
             snapshot.map(|s| &**s),
             columns,
+            ROW_COST,
             || Found {
                 row: row_not_loaded(table.id, table.columns.len()),
                 selected: match select {

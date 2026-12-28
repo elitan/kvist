@@ -770,6 +770,7 @@ fn fold_rows<Acc: Send>(
     overlay: &OverlayMap,
     (start, end): (Option<&[u8]>, Option<&[u8]>),
     shorten: Option<&Shorten<'_>>,
+    row_cost: usize,
     init: impl Fn() -> Acc + Sync,
     fold: impl Fn(&mut Acc, &[u8], &[u8]) -> SqlResult<()> + Sync,
 ) -> SqlResult<Vec<Acc>> {
@@ -785,7 +786,7 @@ fn fold_rows<Acc: Send>(
     let mut writes = overlay_range(overlay, start, end).peekable();
     if writes.peek().is_none() {
         return base
-            .parallel_for_each_in_range((start, end), shorten, init, |acc, k, raw| {
+            .parallel_for_each_in_range((start, end), shorten, row_cost, init, |acc, k, raw| {
                 fold(acc, k, raw).map(|()| true)
             })
             .map_err(scan_error);
@@ -796,6 +797,7 @@ fn fold_rows<Acc: Send>(
         .parallel_for_each_in_range(
             (start, end),
             shorten,
+            row_cost,
             || (init(), None),
             |(acc, state), k, raw| {
                 let (_, writes) = state.get_or_insert_with(|| {
@@ -3719,18 +3721,21 @@ impl Session {
         init: impl Fn() -> Acc + Sync,
         fold: impl Fn(&mut Acc, &[u8]) -> SqlResult<()> + Sync,
     ) -> SqlResult<Vec<Acc>> {
-        self.fold_keyed_range((start, end), None, columns, init, |acc, _, raw| {
+        self.fold_keyed_range((start, end), None, columns, 1, init, |acc, _, raw| {
             fold(acc, raw)
         })
     }
 
     /// [`Self::fold_key_range`] in `snapshot`, or in what the running statement reads. `fold` gets
-    /// the key as well, with the prefix of the database.
+    /// the key as well, with the prefix of the database, and takes about `row_cost` times as long as
+    /// counting a row.
+    #[allow(clippy::too_many_arguments)]
     fn fold_keyed_range<Acc: Send>(
         &self,
         (start, end): EncodedRange,
         snapshot: Option<&ReadSnapshot>,
         columns: Option<&Columns<'_>>,
+        row_cost: usize,
         init: impl Fn() -> Acc + Sync,
         fold: impl Fn(&mut Acc, &[u8], &[u8]) -> SqlResult<()> + Sync,
     ) -> SqlResult<Vec<Acc>> {
@@ -3747,18 +3752,34 @@ impl Session {
         let [start, end] = [start, end].map(|k| k.map(|k| self.scope_physical_key(&k)));
         let range = (start.as_deref(), end.as_deref());
         if let Some(snap) = snapshot {
-            return fold_rows(snap, &OverlayMap::new(), range, shorten, init, fold);
+            return fold_rows(
+                snap,
+                &OverlayMap::new(),
+                range,
+                shorten,
+                row_cost,
+                init,
+                fold,
+            );
         }
         match &self.tx {
             Some(tx) => {
                 tx.record_range(range.0, range.1);
                 let before = self.overlay_before();
                 let overlay = before.as_deref().unwrap_or(&tx.overlay);
-                fold_rows(&tx.snapshot, overlay, range, shorten, init, fold)
+                fold_rows(&tx.snapshot, overlay, range, shorten, row_cost, init, fold)
             }
             None => {
                 let snap = self.statement_snapshot()?.0;
-                fold_rows(&snap, &OverlayMap::new(), range, shorten, init, fold)
+                fold_rows(
+                    &snap,
+                    &OverlayMap::new(),
+                    range,
+                    shorten,
+                    row_cost,
+                    init,
+                    fold,
+                )
             }
         }
     }
@@ -6812,6 +6833,7 @@ impl Session {
                             range.clone(),
                             None,
                             None,
+                            1,
                             || 0i64,
                             |n, _, _| {
                                 *n += 1;

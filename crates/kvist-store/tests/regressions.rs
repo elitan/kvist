@@ -1430,13 +1430,13 @@ fn a_scan_of_few_rows_only_uses_threads_for_the_bytes_it_reads() {
     )
     .unwrap();
     let mut wb = WriteBatch::new("main");
-    for i in 0..90 {
+    for i in 0..20 {
         // Long keys, so that the rows are in several leaves.
-        wb.put(format!("{i:0300}"), vec![1; 100_000]);
+        wb.put(format!("{i:0900}"), vec![1; 100_000]);
     }
     store.commit(wb).unwrap();
     let snap = store.read_branch("main").unwrap();
-    let threads = |shorten: Option<&kvist_store::Shorten<'_>>| {
+    let parts = |shorten: Option<&kvist_store::Shorten<'_>>| {
         let count = |rows: &mut u32, _: &[u8], _: &[u8]| {
             *rows += 1;
             Ok::<_, StoreError>(true)
@@ -1444,7 +1444,7 @@ fn a_scan_of_few_rows_only_uses_threads_for_the_bytes_it_reads() {
         let rows = snap
             .parallel_for_each_prefix_shortened(b"", shorten, || 0, count)
             .unwrap();
-        assert_eq!(rows.iter().sum::<u32>(), 90);
+        assert_eq!(rows.iter().sum::<u32>(), 20);
         rows.len()
     };
     let read = |skip: usize| {
@@ -1454,15 +1454,47 @@ fn a_scan_of_few_rows_only_uses_threads_for_the_bytes_it_reads() {
             Ok(ok.then_some(out))
         }
     };
-    assert_eq!(threads(Some(&read(0))), 1);
-    assert_eq!(threads(Some(&read(500))), 1);
-    #[allow(clippy::disallowed_methods)]
-    if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
-        assert!(threads(Some(&read(90_000))) > 1);
-        // Too short, so the whole value is read.
-        assert!(threads(Some(&read(100_000))) > 1);
-        assert!(threads(None) > 1);
+    assert_eq!(parts(Some(&read(0))), 1);
+    assert_eq!(parts(Some(&read(500))), 1);
+    assert!(parts(Some(&read(90_000))) > 1);
+    // Too short, so the whole value is read.
+    assert!(parts(Some(&read(100_000))) > 1);
+    assert!(parts(None) > 1);
+}
+
+/// A value of 1,000 bytes has a page of its own, and reading that takes longer than the row.
+#[test]
+fn a_scan_is_cut_for_values_with_their_own_pages_and_for_slow_rows() {
+    let store = KvistStore::open_with_io(
+        Arc::new(SimIo::new()),
+        Arc::new(SimIo::new()),
+        Arc::new(SimClock::new(1_000)),
+        StoreConfig::default(),
+    )
+    .unwrap();
+    let mut wb = WriteBatch::new("main");
+    for i in 0..60 {
+        wb.put(format!("n{i:0300}"), vec![1; 10]);
+        wb.put(format!("w{i:0300}"), vec![1; 1_000]);
     }
+    store.commit(wb).unwrap();
+    let snap = store.read_branch("main").unwrap();
+    let parts = |start: &[u8], end: &[u8], shorten: Option<&kvist_store::Shorten<'_>>, row_cost| {
+        let count = |rows: &mut u32, _: &[u8], _: &[u8]| {
+            *rows += 1;
+            Ok::<_, StoreError>(true)
+        };
+        let range = (Some(start), Some(end));
+        let rows = snap
+            .parallel_for_each_in_range(range, shorten, row_cost, || 0, count)
+            .unwrap();
+        assert_eq!(rows.iter().sum::<u32>(), 60);
+        rows.len()
+    };
+    assert_eq!(parts(b"n", b"o", None, 1), 1);
+    assert_eq!(parts(b"n", b"o", None, 5), 4);
+    assert_eq!(parts(b"w", b"x", Some(&|_| Ok(Some(Vec::new()))), 1), 1);
+    assert_eq!(parts(b"w", b"x", None, 1), 4);
 }
 
 /// `reset_branch` and `reset_branch_to_branch` record `undone` via `RestoreCommit` so `--at T`
