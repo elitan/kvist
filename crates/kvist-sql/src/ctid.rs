@@ -186,6 +186,7 @@ impl<'a> Finder<'a> {
             joins,
             where_clause,
             group_by,
+            group_by_distinct: _,
             having,
         } = s;
         let shadowed = self.is_shadowed(from, joins);
@@ -196,7 +197,9 @@ impl<'a> Finder<'a> {
         self.items(projection);
         self.tables(from, joins);
         self.exprs(where_clause);
-        self.exprs(group_by);
+        for g in group_by {
+            g.for_each_expr(&mut |e| self.expr(e));
+        }
         self.exprs(having);
         self.tables.truncate(outer_tables);
         self.shadowed = outer;
@@ -592,7 +595,7 @@ impl<'a> Finder<'a> {
                 self.exprs(filter.as_deref());
                 self.order_by(order_by);
             }
-            Expr::ArrayLiteral(items) => self.exprs(items),
+            Expr::ArrayLiteral(items) | Expr::Grouping(items) => self.exprs(items),
         }
     }
 }

@@ -433,29 +433,34 @@ impl Binder<'_> {
         for e in sel.where_clause.iter_mut().chain(&mut sel.having) {
             self.expr(d, e, here, &Columns::new())?;
         }
-        for e in &mut sel.group_by {
-            // Unlike in ORDER BY, columns of the tables come first.
-            let output = match e {
-                Expr::Identifier(name) if scope.named(name).next().is_none() => {
-                    let is_it =
-                        |i: &SelectItem| item_name(i).is_some_and(|n| n.eq_ignore_ascii_case(name));
-                    sel.projection.iter().position(is_it)
+        let projection = &sel.projection;
+        for g in &mut sel.group_by {
+            g.try_for_each_expr_mut(&mut |e| {
+                // Unlike in ORDER BY, columns of the tables come first.
+                let output = match e {
+                    Expr::Identifier(name) if scope.named(name).next().is_none() => {
+                        let is_it = |i: &SelectItem| {
+                            item_name(i).is_some_and(|n| n.eq_ignore_ascii_case(name))
+                        };
+                        projection.iter().position(is_it)
+                    }
+                    _ => None,
+                };
+                match output.map(|i| (i, &projection[i])) {
+                    Some((_, SelectItem::Expr { expr, .. }))
+                        if has_column(expr) && !contains_subquery(expr) =>
+                    {
+                        *e = expr.clone();
+                    }
+                    // A constant would be a position, and a copy of a subquery is another one.
+                    Some((i, _)) if !projection.iter().any(SelectItem::is_star) => {
+                        *e = Expr::Literal(Value::Int64(i as i64 + 1));
+                    }
+                    Some(_) => {}
+                    None => self.expr(d, e, here, &Columns::new())?,
                 }
-                _ => None,
-            };
-            match output.map(|i| (i, &sel.projection[i])) {
-                Some((_, SelectItem::Expr { expr, .. }))
-                    if has_column(expr) && !contains_subquery(expr) =>
-                {
-                    *e = expr.clone();
-                }
-                // A constant would be a position, and a copy of a subquery is another one.
-                Some((i, _)) if !sel.projection.iter().any(SelectItem::is_star) => {
-                    *e = Expr::Literal(Value::Int64(i as i64 + 1));
-                }
-                Some(_) => {}
-                None => self.expr(d, e, here, &Columns::new())?,
-            }
+                Ok::<(), SqlError>(())
+            })?;
         }
         for e in (sel.distinct_on.iter_mut()).chain(order_by.iter_mut().map(|o| &mut o.expr)) {
             let is_output = matches!(e, Expr::Identifier(name)

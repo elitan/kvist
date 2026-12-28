@@ -88,6 +88,7 @@ impl Session {
             joins: Vec::new(),
             where_clause: None,
             group_by: Vec::new(),
+            group_by_distinct: false,
             having: None,
         };
         // With a primary key, `ctid` is the position in a full scan.

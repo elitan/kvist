@@ -156,18 +156,24 @@ impl<'a> Purity<'a> {
 
 /// The expressions of a `SELECT` outside of `FROM` and `WHERE`.
 fn outputs(sel: &SelectStmt) -> impl Iterator<Item = &Expr> {
-    let items = sel.projection.iter().filter_map(|item| match item {
-        SelectItem::Expr { expr, .. } => Some(expr),
-        _ => None,
-    });
-    items
+    let mut out: Vec<&Expr> = sel
+        .projection
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::Expr { expr, .. } => Some(expr),
+            _ => None,
+        })
         .chain(&sel.distinct_on)
-        .chain(&sel.group_by)
         .chain(&sel.having)
+        .collect();
+    sel.for_each_group_expr(&mut |e| out.push(e));
+    out.into_iter()
 }
 
 fn has_aggregates(sel: &SelectStmt) -> bool {
-    !sel.group_by.is_empty() || sel.having.is_some() || outputs(sel).any(contains_aggregate)
+    !sel.group_by.is_empty()
+        || sel.having.is_some()
+        || outputs(sel).any(|e| contains_aggregate(e) || contains_grouping(e))
 }
 
 /// Has an output that is not computed from one row alone, or gives several?
@@ -504,7 +510,17 @@ impl Renamer<'_> {
                 .map(|mut e| self.rename(&mut e).then_some(e))
                 .collect()
         };
-        let (distinct_on, group_by) = (rename_all(&sel.distinct_on)?, rename_all(&sel.group_by)?);
+        let distinct_on = rename_all(&sel.distinct_on)?;
+        let mut group_by = sel.group_by.clone();
+        let mut group_ok = true;
+        for g in &mut group_by {
+            g.for_each_expr_mut(&mut |e| {
+                group_ok = group_ok && self.rename(e);
+            });
+        }
+        if !group_ok {
+            return None;
+        }
         let (mut where_clause, mut having) = (sel.where_clause.clone(), sel.having.clone());
         for e in where_clause.iter_mut().chain(&mut having) {
             if !self.rename(e) {
@@ -532,6 +548,7 @@ impl Renamer<'_> {
             joins: sel.joins.clone(),
             where_clause,
             group_by,
+            group_by_distinct: sel.group_by_distinct,
             having,
         };
         Some((sel, order_by))
@@ -870,7 +887,11 @@ impl Session {
         conditions: &[Expr],
         params: &[Value],
     ) -> SqlResult<Option<SelectStmt>> {
-        if sel.from.is_empty() || !sel.distinct_on.is_empty() || has_other_calls(sel) {
+        if sel.from.is_empty()
+            || !sel.distinct_on.is_empty()
+            || !sel.is_plain_group_by()
+            || has_other_calls(sel)
+        {
             return Ok(None);
         }
         let from = describer.from(&sel.from, &sel.joins, None);
@@ -1347,6 +1368,9 @@ impl Session {
 
         // The other columns of a table may follow from its primary key, but not those of a view.
         if !sel.group_by.is_empty() {
+            if !sel.is_plain_group_by() {
+                return Ok(None);
+            }
             let bindings: Vec<(Option<String>, String)> = names
                 .iter()
                 .map(|n| (qualifier.cloned(), n.clone()))

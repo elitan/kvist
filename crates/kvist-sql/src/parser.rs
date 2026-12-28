@@ -4,8 +4,8 @@ use crate::catalog::is_trigram_class;
 use crate::composite::RowField;
 use crate::error::{SqlError, SqlResult};
 use crate::executor::{
-    contains_aggregate, contains_window, for_each_child, for_each_child_mut, for_each_column,
-    is_agg_name, is_aggregate_call, is_builtin_srf, is_ordered_set,
+    contains_aggregate, contains_grouping, contains_window, for_each_child, for_each_child_mut,
+    for_each_column, is_agg_name, is_aggregate_call, is_builtin_srf, is_ordered_set,
 };
 use crate::geo::{GeometryTypeConstraint, SpatialKind};
 use crate::lexer::{Token, tokenize};
@@ -381,10 +381,8 @@ fn for_each_output(query: &mut Query, f: fn(&mut Expr)) {
                     _ => None,
                 });
                 // These have to stay equal to the items they stand for.
-                items
-                    .chain(&mut select.group_by)
-                    .chain(&mut select.distinct_on)
-                    .for_each(f);
+                items.chain(&mut select.distinct_on).for_each(f);
+                select.for_each_group_expr_mut(&mut |e| f(e));
             }
             SetExpr::Query(query) => for_each_output(query, f),
             SetExpr::Union { left, right, .. }
@@ -611,7 +609,7 @@ fn misplaced_window(place: &str) -> SqlError {
     }
 }
 
-/// Fails for aggregates and window functions, which have no value yet in `place`.
+/// Fails for aggregates, grouping operations, and window functions, which have no value yet in `place`.
 pub(crate) fn reject_calls(expr: &Expr, place: &str) -> SqlResult<()> {
     if contains_window(expr) {
         return Err(misplaced_window(place));
@@ -622,10 +620,16 @@ pub(crate) fn reject_calls(expr: &Expr, place: &str) -> SqlResult<()> {
             message: format!("aggregate functions are not allowed in {place}"),
         });
     }
+    if contains_grouping(expr) {
+        return Err(SqlError::Pg {
+            code: "42803",
+            message: format!("grouping operations are not allowed in {place}"),
+        });
+    }
     Ok(())
 }
 
-/// Whether all aggregates in `expr` are about tables that are neither in `from` nor `joins`.
+/// Whether all aggregates/grouping ops in `expr` are about tables that are neither in `from` nor `joins`.
 fn only_outer_aggregates(expr: &Expr, from: &[TableFactor], joins: &[Join]) -> bool {
     fn is_own(expr: &Expr, from: &[TableFactor], joins: &[Join]) -> bool {
         let mut columns = 0;
@@ -638,7 +642,7 @@ fn only_outer_aggregates(expr: &Expr, from: &[TableFactor], joins: &[Join]) -> b
         });
         columns == 0 || outer < columns
     }
-    if is_aggregate_call(expr) {
+    if is_aggregate_call(expr) || matches!(expr, Expr::Grouping(_)) {
         return !is_own(expr, from, joins);
     }
     let mut all = true;
@@ -838,6 +842,7 @@ fn simple_select(
             joins,
             where_clause,
             group_by: Vec::new(),
+            group_by_distinct: false,
             having: None,
         })),
         order_by: Vec::new(),
@@ -4768,19 +4773,19 @@ impl Parser {
             None
         };
 
-        let group_by = if self.eat_kw("GROUP") {
+        let (group_by, group_by_distinct) = if self.eat_kw("GROUP") {
             self.expect_kw("BY")?;
-            let mut g = Vec::new();
-            loop {
-                g.push(self.parse_expr()?);
-                if !self.eat(&Token::Comma) {
-                    break;
-                }
-            }
+            let group_by_distinct = if self.eat_kw("DISTINCT") {
+                true
+            } else {
+                let _ = self.eat_kw("ALL");
+                false
+            };
+            let g = self.parse_grouping_elements()?;
             self.parse_opt_into()?;
-            g
+            (g, group_by_distinct)
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
 
         let having = if self.eat_kw("HAVING") {
@@ -4793,13 +4798,14 @@ impl Parser {
         let ons = joins
             .iter()
             .filter_map(|j| Some((j.on.as_ref()?, "JOIN conditions")));
-        for (e, place) in (ons.chain(where_clause.as_ref().map(|e| (e, "WHERE"))))
-            .chain(group_by.iter().map(|e| (e, "GROUP BY")))
-        {
+        for (e, place) in ons.chain(where_clause.as_ref().map(|e| (e, "WHERE"))) {
             // Those of a query further out are fine.
             if place != "WHERE" || contains_window(e) || !only_outer_aggregates(e, &from, &joins) {
                 reject_calls(e, place)?;
             }
+        }
+        for g in &group_by {
+            g.try_for_each_expr(&mut |e| reject_calls(e, "GROUP BY"))?;
         }
         if having.as_ref().is_some_and(contains_window) {
             return Err(misplaced_window("HAVING"));
@@ -4813,6 +4819,7 @@ impl Parser {
             joins,
             where_clause,
             group_by,
+            group_by_distinct,
             having,
         };
         let mut windows = Vec::new();
@@ -4858,6 +4865,133 @@ impl Parser {
         }
         self.named_windows = outer_named_windows;
         Ok(SetExpr::Select(Box::new(sel)))
+    }
+
+    /// Comma-separated list of grouping elements for `GROUP BY` or `GROUPING SETS (...)`.
+    fn parse_grouping_elements(&mut self) -> SqlResult<Vec<GroupingElement>> {
+        let mut elems = Vec::new();
+        loop {
+            elems.push(self.nested(Self::parse_grouping_element)?);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(elems)
+    }
+
+    fn parse_grouping_element(&mut self) -> SqlResult<GroupingElement> {
+        if self.is_kw("GROUPING")
+            && self.is_kw_at(1, "SETS")
+            && matches!(self.peek_at(2), Token::LParen)
+        {
+            self.next();
+            self.next();
+            self.next();
+            let elems = self.parse_grouping_elements()?;
+            self.expect(&Token::RParen)?;
+            return Ok(GroupingElement::Set(GroupingSetExpr::GroupingSets(elems)));
+        }
+        if self.is_kw("ROLLUP") && matches!(self.peek_at(1), Token::LParen) {
+            self.next();
+            self.next();
+            let items = self.parse_rollup_or_cube_items()?;
+            self.expect(&Token::RParen)?;
+            return Ok(GroupingElement::Set(GroupingSetExpr::Rollup(items)));
+        }
+        if self.is_kw("CUBE") && matches!(self.peek_at(1), Token::LParen) {
+            self.next();
+            self.next();
+            let items = self.parse_rollup_or_cube_items()?;
+            self.expect(&Token::RParen)?;
+            return Ok(GroupingElement::Set(GroupingSetExpr::Cube(items)));
+        }
+        if matches!(self.peek(), Token::LParen) && matches!(self.peek_at(1), Token::RParen) {
+            self.next();
+            self.next();
+            return Ok(GroupingElement::Set(GroupingSetExpr::Tuple(Vec::new())));
+        }
+        if let Some(items) = self.try_parse_grouping_tuple()? {
+            return Ok(GroupingElement::Set(GroupingSetExpr::Tuple(items)));
+        }
+        Ok(GroupingElement::Expr(self.parse_expr()?))
+    }
+
+    /// If the input starts with a bare parenthesized tuple `(e1, e2, ...)` (not `((e1, e2))`,
+    /// not `(ROW(e1, e2))`, and not followed by an operator or cast suffix), consume it and
+    /// return `Some(exprs)`. Otherwise restore `self.pos` and return `None`.
+    fn try_parse_grouping_tuple(&mut self) -> SqlResult<Option<Vec<Expr>>> {
+        if !matches!(self.peek(), Token::LParen) {
+            return Ok(None);
+        }
+        let start = self.pos;
+        self.next(); // '('
+        if self.is_query() || matches!(self.peek(), Token::RParen) {
+            self.pos = start;
+            return Ok(None);
+        }
+        let Ok(first) = self.parse_expr() else {
+            self.pos = start;
+            return Ok(None);
+        };
+        if !self.eat(&Token::Comma) {
+            self.pos = start;
+            return Ok(None);
+        }
+        let mut items = vec![first];
+        loop {
+            let Ok(e) = self.parse_expr() else {
+                self.pos = start;
+                return Ok(None);
+            };
+            items.push(e);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        if !self.eat(&Token::RParen) {
+            self.pos = start;
+            return Ok(None);
+        }
+        let ends_item = matches!(
+            self.peek(),
+            Token::Comma | Token::RParen | Token::Semi | Token::Eof
+        ) || [
+            "HAVING",
+            "WINDOW",
+            "ORDER",
+            "LIMIT",
+            "OFFSET",
+            "FETCH",
+            "FOR",
+            "UNION",
+            "INTERSECT",
+            "EXCEPT",
+            "INTO",
+        ]
+        .iter()
+        .any(|kw| self.is_kw(kw));
+        if !ends_item {
+            self.pos = start;
+            return Ok(None);
+        }
+        Ok(Some(items))
+    }
+
+    /// Items inside `ROLLUP(...)` or `CUBE(...)`: each item is either an expression `e` or
+    /// a parenthesized composite list `(e1, e2, ...)`.
+    fn parse_rollup_or_cube_items(&mut self) -> SqlResult<Vec<Vec<Expr>>> {
+        let mut items = Vec::new();
+        loop {
+            if let Some(tuple) = self.try_parse_grouping_tuple()? {
+                items.push(tuple);
+            } else {
+                items.push(vec![self.parse_expr()?]);
+            }
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(items)
     }
 
     fn parse_opt_into(&mut self) -> SqlResult<()> {
@@ -6193,6 +6327,23 @@ impl Parser {
     /// first of them, if it had to be parsed to find that out.
     fn parse_keyword_call(&mut self, name: &str) -> SqlResult<KeywordCall> {
         let args = match name {
+            "grouping" => {
+                let mut args = Vec::new();
+                loop {
+                    args.push(self.parse_expr()?);
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                if args.len() > 31 {
+                    return Err(SqlError::Pg {
+                        code: "54023",
+                        message: "arguments to GROUPING must be fewer than 32".into(),
+                    });
+                }
+                return Ok(KeywordCall::Done(Expr::Grouping(args)));
+            }
             "row" => {
                 let mut items = Vec::new();
                 while !self.eat(&Token::RParen) {

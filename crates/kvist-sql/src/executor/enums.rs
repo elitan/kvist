@@ -391,13 +391,15 @@ fn select_names_type(sel: &SelectStmt) -> bool {
         SelectItem::Expr { expr, .. } => Some(expr),
         _ => None,
     });
-    items
-        .chain(&sel.where_clause)
-        .chain(&sel.having)
-        .chain(&sel.group_by)
-        .chain(&sel.distinct_on)
-        .chain(sel.joins.iter().filter_map(|j| j.on.as_ref()))
-        .any(names_type)
+    let mut group_names = false;
+    sel.for_each_group_expr(&mut |e| group_names = group_names || names_type(e));
+    group_names
+        || items
+            .chain(&sel.where_clause)
+            .chain(&sel.having)
+            .chain(&sel.distinct_on)
+            .chain(sel.joins.iter().filter_map(|j| j.on.as_ref()))
+            .any(names_type)
 }
 
 impl Walk<'_> {
@@ -1133,10 +1135,10 @@ impl Walk<'_> {
         let on = sel.joins.iter_mut().filter_map(|j| j.on.as_mut());
         (sel.where_clause.iter_mut())
             .chain(&mut sel.having)
-            .chain(&mut sel.group_by)
             .chain(&mut sel.distinct_on)
             .chain(on)
-            .try_for_each(|e| self.expr(e, scope, ctes))
+            .try_for_each(|e| self.expr(e, scope, ctes))?;
+        sel.try_for_each_group_expr_mut(&mut |e| self.expr(e, scope, ctes))
     }
 
     fn items(

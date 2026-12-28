@@ -1179,8 +1179,139 @@ pub struct SelectStmt {
     pub from: Vec<TableFactor>,
     pub joins: Vec<Join>,
     pub where_clause: Option<Expr>,
-    pub group_by: Vec<Expr>,
+    pub group_by: Vec<GroupingElement>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_by_distinct: bool,
     pub having: Option<Expr>,
+}
+
+impl SelectStmt {
+    /// True when `GROUP BY` uses only plain expressions (no `ROLLUP`, `CUBE`, `GROUPING SETS`,
+    /// empty `()`, or `GROUP BY DISTINCT`).
+    pub fn is_plain_group_by(&self) -> bool {
+        !self.group_by_distinct
+            && self
+                .group_by
+                .iter()
+                .all(|g| matches!(g, GroupingElement::Expr(_)))
+    }
+
+    pub fn for_each_group_expr<'a>(&'a self, f: &mut dyn FnMut(&'a Expr)) {
+        for g in &self.group_by {
+            g.for_each_expr(f);
+        }
+    }
+
+    pub fn for_each_group_expr_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        for g in &mut self.group_by {
+            g.for_each_expr_mut(f);
+        }
+    }
+
+    pub fn try_for_each_group_expr<E>(
+        &self,
+        f: &mut dyn FnMut(&Expr) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for g in &self.group_by {
+            g.try_for_each_expr(f)?;
+        }
+        Ok(())
+    }
+
+    pub fn try_for_each_group_expr_mut<E>(
+        &mut self,
+        f: &mut dyn FnMut(&mut Expr) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for g in &mut self.group_by {
+            g.try_for_each_expr_mut(f)?;
+        }
+        Ok(())
+    }
+}
+
+/// An element of a `GROUP BY` clause.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GroupingElement {
+    /// A single grouping expression (serializes identically to legacy `Vec<Expr>`).
+    Expr(Expr),
+    /// A grouping set, `ROLLUP`, `CUBE`, or `GROUPING SETS` element.
+    Set(GroupingSetExpr),
+}
+
+/// Structured grouping elements for `GROUP BY`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum GroupingSetExpr {
+    /// `()` or `(e1, e2, ...)`
+    Tuple(Vec<Expr>),
+    /// `ROLLUP (item1, item2, ...)` where each item is one or more expressions.
+    Rollup(Vec<Vec<Expr>>),
+    /// `CUBE (item1, item2, ...)` where each item is one or more expressions.
+    Cube(Vec<Vec<Expr>>),
+    /// `GROUPING SETS (elem1, elem2, ...)`
+    GroupingSets(Vec<GroupingElement>),
+}
+
+impl GroupingElement {
+    pub fn for_each_expr<'a>(&'a self, f: &mut dyn FnMut(&'a Expr)) {
+        match self {
+            Self::Expr(e) => f(e),
+            Self::Set(GroupingSetExpr::Tuple(exprs)) => exprs.iter().for_each(&mut *f),
+            Self::Set(GroupingSetExpr::Rollup(items) | GroupingSetExpr::Cube(items)) => {
+                items.iter().flatten().for_each(&mut *f);
+            }
+            Self::Set(GroupingSetExpr::GroupingSets(elems)) => {
+                elems.iter().for_each(|el| el.for_each_expr(f));
+            }
+        }
+    }
+
+    pub fn for_each_expr_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        match self {
+            Self::Expr(e) => f(e),
+            Self::Set(GroupingSetExpr::Tuple(exprs)) => exprs.iter_mut().for_each(&mut *f),
+            Self::Set(GroupingSetExpr::Rollup(items) | GroupingSetExpr::Cube(items)) => {
+                items.iter_mut().flatten().for_each(&mut *f);
+            }
+            Self::Set(GroupingSetExpr::GroupingSets(elems)) => {
+                elems.iter_mut().for_each(|el| el.for_each_expr_mut(f));
+            }
+        }
+    }
+
+    pub fn try_for_each_expr<E>(&self, f: &mut dyn FnMut(&Expr) -> Result<(), E>) -> Result<(), E> {
+        match self {
+            Self::Expr(e) => f(e),
+            Self::Set(GroupingSetExpr::Tuple(exprs)) => exprs.iter().try_for_each(&mut *f),
+            Self::Set(GroupingSetExpr::Rollup(items) | GroupingSetExpr::Cube(items)) => {
+                items.iter().flatten().try_for_each(&mut *f)
+            }
+            Self::Set(GroupingSetExpr::GroupingSets(elems)) => {
+                elems.iter().try_for_each(|el| el.try_for_each_expr(f))
+            }
+        }
+    }
+
+    pub fn try_for_each_expr_mut<E>(
+        &mut self,
+        f: &mut dyn FnMut(&mut Expr) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::Expr(e) => f(e),
+            Self::Set(GroupingSetExpr::Tuple(exprs)) => exprs.iter_mut().try_for_each(&mut *f),
+            Self::Set(GroupingSetExpr::Rollup(items) | GroupingSetExpr::Cube(items)) => {
+                items.iter_mut().flatten().try_for_each(&mut *f)
+            }
+            Self::Set(GroupingSetExpr::GroupingSets(elems)) => elems
+                .iter_mut()
+                .try_for_each(|el| el.try_for_each_expr_mut(f)),
+        }
+    }
+
+    /// Collect references to all expressions inside this grouping element.
+    pub fn collect_exprs<'a>(&'a self, out: &mut Vec<&'a Expr>) {
+        self.for_each_expr(&mut |e| out.push(e));
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1556,6 +1687,8 @@ pub enum Expr {
         order_by: Vec<OrderByExpr>,
     },
     ArrayLiteral(Vec<Expr>),
+    /// `GROUPING(expr1 [, expr2, ...])` bitmask expression.
+    Grouping(Vec<Expr>),
     Wildcard,
     /// `DEFAULT` as an `INSERT ... VALUES` cell. The executor treats the column as omitted.
     Default,

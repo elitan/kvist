@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use super::describe::Describer;
-use super::select::{Bindings, is_aggregate_call};
+use super::select::{Bindings, is_aggregate_call, is_grouping_call};
 use super::*;
 
 /// The columns of the query, and of the subqueries between it and the current expression.
@@ -50,7 +50,10 @@ impl Levels {
     }
 
     fn expr(&mut self, d: &Describer<'_>, expr: &mut Expr) {
-        if self.scopes.len() > 1 && is_aggregate_call(expr) && self.is_outer(expr) {
+        if self.scopes.len() > 1
+            && (is_aggregate_call(expr) || is_grouping_call(expr))
+            && self.is_outer(expr)
+        {
             let known = self
                 .found
                 .iter()
@@ -108,7 +111,8 @@ impl Levels {
                 self.tables(d, sel, true);
                 let items = sel.projection.iter_mut().filter_map(|i| match i {
                     SelectItem::Expr { expr, alias } => {
-                        if alias.is_none() && contains_aggregate(expr) {
+                        if alias.is_none() && (contains_aggregate(expr) || contains_grouping(expr))
+                        {
                             // Others may use the name of the column.
                             *alias = Some(default_expr_name(expr));
                         }
@@ -117,7 +121,6 @@ impl Levels {
                     _ => None,
                 });
                 for e in (items.chain(&mut sel.where_clause))
-                    .chain(&mut sel.group_by)
                     .chain(&mut sel.having)
                     .chain(&mut sel.distinct_on)
                     .chain(sel.joins.iter_mut().filter_map(|j| j.on.as_mut()))
@@ -125,6 +128,7 @@ impl Levels {
                 {
                     self.expr(d, e);
                 }
+                sel.for_each_group_expr_mut(&mut |e| self.expr(d, e));
                 self.scopes.pop();
             }
             SetExpr::Union { left, right, .. }
@@ -151,10 +155,14 @@ fn may_have_outer(expr: &Expr) -> bool {
                 let on = sel.joins.iter().filter_map(|j| j.on.as_ref());
                 let mut tables = sel.from.iter().chain(sel.joins.iter().map(|j| &j.right));
                 let in_table = |t: &TableFactor| matches!(t, TableFactor::Subquery { query, .. } if in_query(query));
+                let mut group_has_outer = false;
+                sel.for_each_group_expr(&mut |e| {
+                    group_has_outer = group_has_outer || in_subquery(e);
+                });
                 tables.any(in_table)
+                    || group_has_outer
                     || (items.chain(&sel.where_clause))
                         .chain(&sel.having)
-                        .chain(&sel.group_by)
                         .chain(on)
                         .any(in_subquery)
             }
@@ -173,7 +181,7 @@ fn may_have_outer(expr: &Expr) -> bool {
     }
     fn in_subquery(expr: &Expr) -> bool {
         let mut found = false;
-        if is_aggregate_call(expr) {
+        if is_aggregate_call(expr) || is_grouping_call(expr) {
             for_each_column(expr, &mut |_, _| found = true);
         }
         for_each_child(expr, &mut |e| found = found || in_subquery(e));
@@ -216,9 +224,14 @@ impl Session {
         if let Some(mut wc) = sel.where_clause.clone() {
             levels.expr(&describer, &mut wc);
             if !levels.found.is_empty() {
+                let message = if levels.found.iter().any(is_grouping_call) {
+                    "grouping operations are not allowed in WHERE"
+                } else {
+                    "aggregate functions are not allowed in WHERE"
+                };
                 return Err(SqlError::Pg {
                     code: "42803",
-                    message: "aggregate functions are not allowed in WHERE".into(),
+                    message: message.into(),
                 });
             }
         }

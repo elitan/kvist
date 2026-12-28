@@ -1228,7 +1228,8 @@ impl Describer<'_> {
                 self.visit_items(&sel.projection, &env);
                 let results = select_columns(&sel.projection, &env);
                 let sorted = order_by.iter().map(|ob| &ob.expr);
-                for e in sel.group_by.iter().chain(&sel.distinct_on).chain(sorted) {
+                sel.for_each_group_expr(&mut |e| self.visit_key(e, &results, &env));
+                for e in sel.distinct_on.iter().chain(sorted) {
                     self.visit_key(e, &results, &env);
                 }
             }
@@ -2509,9 +2510,13 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<Cow<'s, SelectStmt>> {
         let items = self.resolve_items(&sel.projection, names, types, ctes)?;
-        let mut others = sel.group_by.iter().chain(&sel.distinct_on);
+        let mut group_needs_resolve = false;
+        sel.for_each_group_expr(&mut |e| {
+            group_needs_resolve = group_needs_resolve || needs_resolve(e);
+        });
         if matches!(items, Cow::Borrowed(_))
-            && !others.any(needs_resolve)
+            && !group_needs_resolve
+            && !sel.distinct_on.iter().any(needs_resolve)
             && !sel.having.as_ref().is_some_and(needs_check)
         {
             return Ok(Cow::Borrowed(sel));
@@ -2519,7 +2524,11 @@ impl Session {
         let mut sel = sel.clone();
         sel.projection = items.into_owned();
         self.with_types(names, types, ctes, |env| -> SqlResult<()> {
-            for e in sel.group_by.iter_mut().chain(&mut sel.distinct_on) {
+            sel.try_for_each_group_expr_mut(&mut |e| {
+                resolve(e, env)?;
+                Ok::<(), SqlError>(())
+            })?;
+            for e in &mut sel.distinct_on {
                 resolve(e, env)?;
             }
             if let Some(having) = &mut sel.having {

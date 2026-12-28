@@ -596,7 +596,7 @@ impl<'a> Binder<'a> {
                 self.opt_expr(filter.as_deref_mut())?;
                 self.order_by(order_by)?;
             }
-            Expr::ArrayLiteral(items) => self.exprs(items)?,
+            Expr::ArrayLiteral(items) | Expr::Grouping(items) => self.exprs(items)?,
         }
         Ok(())
     }
@@ -779,11 +779,12 @@ impl<'a> Binder<'a> {
         self.select_items(&mut select.projection)?;
         self.opt_expr(select.where_clause.as_mut())?;
         // Here, columns of the tables come before those of the result.
-        for e in &mut select.group_by {
+        select.try_for_each_group_expr_mut(&mut |e| {
             if !is_output(e, outputs) {
                 self.expr(e)?;
             }
-        }
+            Ok::<(), SqlError>(())
+        })?;
         for e in &mut select.distinct_on {
             self.output_or_expr(e, outputs)?;
         }

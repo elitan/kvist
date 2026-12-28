@@ -400,6 +400,12 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
             Value::array(vals)
         }
         Expr::Function { name, args, .. } => eval_function(name, args, env),
+        Expr::Grouping(_) => Err(SqlError::Pg {
+            code: "42803",
+            message:
+                "arguments to GROUPING must be grouping expressions of the associated query level"
+                    .into(),
+        }),
         Expr::Wildcard => Err(SqlError::syntax("unexpected '*' in scalar expression")),
         Expr::Default => Err(SqlError::syntax("DEFAULT is not allowed in this context")),
         Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => {

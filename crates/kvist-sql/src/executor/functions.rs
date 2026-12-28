@@ -3565,6 +3565,7 @@ fn select_expr(expr: Expr) -> Query {
             joins: Vec::new(),
             where_clause: None,
             group_by: Vec::new(),
+            group_by_distinct: false,
             having: None,
         })),
         order_by: Vec::new(),

@@ -72,7 +72,7 @@ pub(crate) fn for_each_child<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
                 }
             }
         }
-        Expr::ArrayLiteral(items) => items.iter().for_each(f),
+        Expr::ArrayLiteral(items) | Expr::Grouping(items) => items.iter().for_each(f),
         Expr::Literal(_)
         | Expr::Param(_)
         | Expr::Identifier(_)
@@ -142,7 +142,7 @@ pub(crate) fn for_each_child_mut(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) 
                 }
             }
         }
-        Expr::ArrayLiteral(items) => items.iter_mut().for_each(f),
+        Expr::ArrayLiteral(items) | Expr::Grouping(items) => items.iter_mut().for_each(f),
         Expr::Literal(_)
         | Expr::Param(_)
         | Expr::Identifier(_)
@@ -156,6 +156,10 @@ pub(crate) fn for_each_child_mut(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) 
 
 pub(crate) fn is_aggregate_call(expr: &Expr) -> bool {
     matches!(expr, Expr::Function { name, over: None, .. } if is_agg_name(name))
+}
+
+pub(crate) fn is_grouping_call(expr: &Expr) -> bool {
+    matches!(expr, Expr::Grouping(_))
 }
 
 fn is_window_call(expr: &Expr) -> bool {
@@ -196,12 +200,25 @@ pub(crate) fn contains_aggregate(expr: &Expr) -> bool {
     contains(expr, is_aggregate_call)
 }
 
+pub(crate) fn contains_grouping(expr: &Expr) -> bool {
+    contains(expr, is_grouping_call)
+}
+
 /// Does this return one row per group, or one for all rows?
 pub(crate) fn has_aggregates(sel: &SelectStmt) -> bool {
     !sel.group_by.is_empty()
         || sel.having.is_some()
+        || (sel.projection.iter()).any(|item| {
+            matches!(item, SelectItem::Expr { expr, .. }
+                if contains_aggregate(expr) || contains_grouping(expr))
+        })
+}
+
+/// Whether the query contains any `GROUPING(...)` expression in its projection or `HAVING`.
+pub(super) fn has_grouping_funcs(sel: &SelectStmt) -> bool {
+    sel.having.as_ref().is_some_and(contains_grouping)
         || (sel.projection.iter())
-            .any(|item| matches!(item, SelectItem::Expr { expr, .. } if contains_aggregate(expr)))
+            .any(|item| matches!(item, SelectItem::Expr { expr, .. } if contains_grouping(expr)))
 }
 
 pub(crate) fn contains_window(expr: &Expr) -> bool {
@@ -234,6 +251,10 @@ pub(super) fn collect_aggregates(expr: &Expr, out: &mut Vec<Expr>) {
     collect(expr, is_aggregate_call, out);
 }
 
+pub(super) fn collect_groupings(expr: &Expr, out: &mut Vec<Expr>) {
+    collect(expr, is_grouping_call, out);
+}
+
 pub(super) fn collect_windows(expr: &Expr, out: &mut Vec<Expr>) {
     collect(expr, is_window_call, out);
 }
@@ -241,6 +262,37 @@ pub(super) fn collect_windows(expr: &Expr, out: &mut Vec<Expr>) {
 pub(super) fn rewrite_aggregates(expr: &Expr, aggs: &[Expr]) -> Expr {
     let calls: Vec<String> = aggs.iter().map(|a| format!("{a:?}")).collect();
     replace_calls(expr, &calls, "agg")
+}
+
+pub(super) fn rewrite_groupings(expr: &Expr, funcs: &[Expr]) -> Expr {
+    let calls: Vec<String> = funcs.iter().map(|g| format!("{g:?}")).collect();
+    replace_calls(expr, &calls, "gfunc")
+}
+
+/// Replace non-column grouping expressions (outside aggregates and `GROUPING(...)`)
+/// with their placeholder column so rolled-up grouping sets see `NULL` while active
+/// grouping sets see the computed group key value.
+pub(super) fn rewrite_grouping_exprs(
+    expr: &Expr,
+    expr_slots: &[(String, usize)],
+    bindings: &Bindings,
+) -> Expr {
+    fn replace(expr: &mut Expr, expr_slots: &[(String, usize)], bindings: &Bindings) {
+        if is_aggregate_call(expr) || matches!(expr, Expr::Grouping(_)) {
+            return;
+        }
+        let canon = canonical(expr, bindings);
+        if let Some(&(_, slot)) = expr_slots.iter().find(|(c, _)| *c == canon) {
+            *expr = Expr::Identifier(placeholder("grp", slot));
+            return;
+        }
+        for_each_child_mut(expr, &mut |e| replace(e, expr_slots, bindings));
+    }
+    let mut expr = expr.clone();
+    if !expr_slots.is_empty() {
+        replace(&mut expr, expr_slots, bindings);
+    }
+    expr
 }
 
 pub(super) fn rewrite_windows(expr: &Expr, wins: &[Expr]) -> Expr {
@@ -381,47 +433,299 @@ pub(super) fn item_name(item: &SelectItem) -> Option<String> {
     }
 }
 
-/// The expressions to group by, with output positions and names replaced.
-pub(super) fn resolve_group_by(sel: &SelectStmt, bindings: &Bindings) -> SqlResult<Vec<Expr>> {
-    let resolve = |g: &Expr| -> SqlResult<Expr> {
-        let target = match g {
-            Expr::Literal(Value::Int64(n)) => {
-                let item = usize::try_from(*n)
-                    .ok()
-                    .and_then(|n| sel.projection.get(n.checked_sub(1)?));
-                if sel.projection.iter().any(SelectItem::is_star) {
-                    return Err(SqlError::feature_not_supported(
-                        "GROUP BY position with * in the select list",
-                    ));
+/// Maximum number of expanded grouping sets allowed per `GROUP BY` (matches PostgreSQL's 4096 cap).
+pub(super) const MAX_GROUPING_SETS: usize = 4096;
+
+fn grouping_sets_limit_exceeded() -> SqlError {
+    pg_error(
+        "54000",
+        format!("number of grouping sets exceeds maximum ({MAX_GROUPING_SETS})"),
+    )
+}
+
+fn resolve_group_expr(g: &Expr, sel: &SelectStmt, bindings: &Bindings) -> SqlResult<Expr> {
+    let target = match g {
+        Expr::Literal(Value::Int64(n)) => {
+            let item = usize::try_from(*n)
+                .ok()
+                .and_then(|n| sel.projection.get(n.checked_sub(1)?));
+            if sel.projection.iter().any(SelectItem::is_star) {
+                return Err(SqlError::feature_not_supported(
+                    "GROUP BY position with * in the select list",
+                ));
+            }
+            match item {
+                Some(SelectItem::Expr { expr, .. }) => expr,
+                _ => {
+                    let message = format!("GROUP BY position {n} is not in select list");
+                    return Err(pg_error("42P10", message));
                 }
-                match item {
-                    Some(SelectItem::Expr { expr, .. }) => expr,
-                    _ => {
-                        let message = format!("GROUP BY position {n} is not in select list");
-                        return Err(pg_error("42P10", message));
+            }
+        }
+        // Unlike in ORDER BY, columns of the tables come first.
+        Expr::Identifier(name) if column_of(g, bindings).is_none() => {
+            let named = sel.projection.iter().find_map(|i| match i {
+                SelectItem::Expr {
+                    expr,
+                    alias: Some(alias),
+                } if alias.eq_ignore_ascii_case(name) => Some(expr),
+                _ => None,
+            });
+            named.unwrap_or(g)
+        }
+        _ => g,
+    };
+    if contains_aggregate(target) {
+        let message = "aggregate functions are not allowed in GROUP BY".to_string();
+        return Err(pg_error("42803", message));
+    }
+    if contains_grouping(target) {
+        let message = "grouping operations are not allowed in GROUP BY".to_string();
+        return Err(pg_error("42803", message));
+    }
+    Ok(target.clone())
+}
+
+/// The expressions to group by, with output positions and names replaced (for plain `GROUP BY`).
+pub(super) fn resolve_group_by(sel: &SelectStmt, bindings: &Bindings) -> SqlResult<Vec<Expr>> {
+    sel.group_by
+        .iter()
+        .map(|g| match g {
+            GroupingElement::Expr(e) => resolve_group_expr(e, sel, bindings),
+            GroupingElement::Set(_) => Err(SqlError::internal(
+                "resolve_group_by called on structured grouping sets",
+            )),
+        })
+        .collect()
+}
+
+/// Expanded `GROUP BY` clause with deduplicated grouping expressions and grouping sets.
+pub(super) struct ExpandedGroupingSets {
+    /// Deduplicated union of all resolved grouping expressions across all sets.
+    pub(super) all_exprs: Vec<Expr>,
+    /// Canonical strings corresponding 1-to-1 with `all_exprs`.
+    pub(super) all_canon: Vec<String>,
+    /// Each expanded grouping set as a deduplicated list of indices into `all_exprs`.
+    pub(super) sets: Vec<Vec<usize>>,
+}
+
+/// Expand `GROUP BY [ALL | DISTINCT] ...` (including `ROLLUP`, `CUBE`, `GROUPING SETS`, `()`,
+/// composite tuples, and Cartesian products) into concrete grouping sets.
+pub(super) fn expand_grouping_sets(
+    sel: &SelectStmt,
+    bindings: &Bindings,
+) -> SqlResult<ExpandedGroupingSets> {
+    if sel.group_by.is_empty() {
+        return Ok(ExpandedGroupingSets {
+            all_exprs: Vec::new(),
+            all_canon: Vec::new(),
+            sets: vec![Vec::new()],
+        });
+    }
+
+    struct Interner<'a> {
+        sel: &'a SelectStmt,
+        bindings: &'a Bindings,
+        all_exprs: Vec<Expr>,
+        all_canon: Vec<String>,
+        canon_to_idx: HashMap<String, usize>,
+    }
+
+    impl Interner<'_> {
+        fn intern(&mut self, expr: &Expr) -> SqlResult<usize> {
+            let resolved = resolve_group_expr(expr, self.sel, self.bindings)?;
+            let canon = canonical(&resolved, self.bindings);
+            if let Some(&idx) = self.canon_to_idx.get(&canon) {
+                return Ok(idx);
+            }
+            let idx = self.all_exprs.len();
+            self.all_exprs.push(resolved);
+            self.all_canon.push(canon.clone());
+            self.canon_to_idx.insert(canon, idx);
+            Ok(idx)
+        }
+
+        fn intern_item(&mut self, exprs: &[Expr]) -> SqlResult<Vec<usize>> {
+            let mut out = Vec::with_capacity(exprs.len());
+            for e in exprs {
+                let idx = self.intern(e)?;
+                if !out.contains(&idx) {
+                    out.push(idx);
+                }
+            }
+            Ok(out)
+        }
+
+        fn expand_elem(&mut self, elem: &GroupingElement) -> SqlResult<Vec<Vec<usize>>> {
+            match elem {
+                GroupingElement::Expr(e) => Ok(vec![vec![self.intern(e)?]]),
+                GroupingElement::Set(GroupingSetExpr::Tuple(exprs)) => {
+                    Ok(vec![self.intern_item(exprs)?])
+                }
+                GroupingElement::Set(GroupingSetExpr::Rollup(items)) => {
+                    let resolved: Vec<Vec<usize>> = items
+                        .iter()
+                        .map(|it| self.intern_item(it))
+                        .collect::<SqlResult<_>>()?;
+                    let n = resolved.len();
+                    if n + 1 > MAX_GROUPING_SETS {
+                        return Err(grouping_sets_limit_exceeded());
+                    }
+                    let mut out = Vec::with_capacity(n + 1);
+                    for k in (0..=n).rev() {
+                        let mut set = Vec::new();
+                        for part in &resolved[..k] {
+                            for &idx in part {
+                                if !set.contains(&idx) {
+                                    set.push(idx);
+                                }
+                            }
+                        }
+                        out.push(set);
+                    }
+                    Ok(out)
+                }
+                GroupingElement::Set(GroupingSetExpr::Cube(items)) => {
+                    let resolved: Vec<Vec<usize>> = items
+                        .iter()
+                        .map(|it| self.intern_item(it))
+                        .collect::<SqlResult<_>>()?;
+                    let n = resolved.len();
+                    let count = 1usize.checked_shl(n as u32);
+                    if n >= usize::BITS as usize || count.is_none_or(|c| c > MAX_GROUPING_SETS) {
+                        return Err(grouping_sets_limit_exceeded());
+                    }
+                    let count = count.unwrap();
+                    let mut out = Vec::with_capacity(count);
+                    for mask in (0..count).rev() {
+                        let mut set = Vec::new();
+                        for (i, part) in resolved.iter().enumerate() {
+                            if (mask >> (n - 1 - i)) & 1 == 1 {
+                                for &idx in part {
+                                    if !set.contains(&idx) {
+                                        set.push(idx);
+                                    }
+                                }
+                            }
+                        }
+                        out.push(set);
+                    }
+                    Ok(out)
+                }
+                GroupingElement::Set(GroupingSetExpr::GroupingSets(elems)) => {
+                    let mut out = Vec::new();
+                    for el in elems {
+                        let sub = self.expand_elem(el)?;
+                        if out
+                            .len()
+                            .checked_add(sub.len())
+                            .is_none_or(|len| len > MAX_GROUPING_SETS)
+                        {
+                            return Err(grouping_sets_limit_exceeded());
+                        }
+                        out.extend(sub);
+                    }
+                    Ok(out)
+                }
+            }
+        }
+    }
+
+    let mut interner = Interner {
+        sel,
+        bindings,
+        all_exprs: Vec::new(),
+        all_canon: Vec::new(),
+        canon_to_idx: HashMap::new(),
+    };
+
+    let mut sets: Vec<Vec<usize>> = vec![Vec::new()];
+    for elem in &sel.group_by {
+        let elem_sets = interner.expand_elem(elem)?;
+        let Some(total) = sets.len().checked_mul(elem_sets.len()) else {
+            return Err(grouping_sets_limit_exceeded());
+        };
+        if total > MAX_GROUPING_SETS {
+            return Err(grouping_sets_limit_exceeded());
+        }
+        let mut next = Vec::with_capacity(total);
+        for s in &sets {
+            for es in &elem_sets {
+                let mut combined = Vec::with_capacity(s.len() + es.len());
+                combined.extend_from_slice(s);
+                for &idx in es {
+                    if !combined.contains(&idx) {
+                        combined.push(idx);
                     }
                 }
+                next.push(combined);
             }
-            // Unlike in ORDER BY, columns of the tables come first.
-            Expr::Identifier(name) if column_of(g, bindings).is_none() => {
-                let named = sel.projection.iter().find_map(|i| match i {
-                    SelectItem::Expr {
-                        expr,
-                        alias: Some(alias),
-                    } if alias.eq_ignore_ascii_case(name) => Some(expr),
-                    _ => None,
-                });
-                named.unwrap_or(g)
-            }
-            _ => g,
-        };
-        if contains_aggregate(target) {
-            let message = "aggregate functions are not allowed in GROUP BY".to_string();
-            return Err(pg_error("42803", message));
         }
-        Ok(target.clone())
-    };
-    sel.group_by.iter().map(resolve).collect()
+        sets = next;
+    }
+
+    if sel.group_by_distinct {
+        let mut seen: HashSet<Vec<usize>> = HashSet::new();
+        sets.retain(|s| {
+            let mut key = s.clone();
+            key.sort_unstable();
+            key.dedup();
+            seen.insert(key)
+        });
+    }
+
+    Ok(ExpandedGroupingSets {
+        all_exprs: interner.all_exprs,
+        all_canon: interner.all_canon,
+        sets,
+    })
+}
+
+/// Which columns in `bindings` are active (not rolled up to NULL) for a grouping set `set_indices`.
+pub(super) fn active_columns_for_set(
+    all_exprs: &[Expr],
+    set_indices: &[usize],
+    bindings: &Bindings,
+    pk_tables: &[(String, Arc<TableSchema>)],
+) -> Vec<bool> {
+    let mut active = vec![false; bindings.len()];
+    let mut grouped_anywhere = vec![false; bindings.len()];
+    for g in all_exprs {
+        if let Some(i) = column_of(g, bindings) {
+            grouped_anywhere[i] = true;
+            for (j, g_any) in grouped_anywhere.iter_mut().enumerate() {
+                *g_any |= is_merged_into(bindings, i, j) || is_merged_into(bindings, j, i);
+            }
+        }
+    }
+    for &idx in set_indices {
+        if let Some(i) = column_of(&all_exprs[idx], bindings) {
+            active[i] = true;
+            for (j, a) in active.iter_mut().enumerate() {
+                *a |= is_merged_into(bindings, i, j) || is_merged_into(bindings, j, i);
+            }
+        }
+    }
+    for (qualifier, schema) in pk_tables {
+        let of_table = |i: usize| {
+            (bindings[i].0.as_deref()).is_some_and(|q| q.eq_ignore_ascii_case(qualifier))
+        };
+        let is_active = |c: &usize| {
+            let name = &schema.columns[*c].name;
+            (0..active.len())
+                .any(|i| active[i] && of_table(i) && bindings[i].1.eq_ignore_ascii_case(name))
+        };
+        if schema.has_pk_row_key() && schema.primary_key.iter().all(is_active) {
+            for (i, a) in active.iter_mut().enumerate() {
+                // Non-grouped columns functionally dependent on the PK stay active, while columns
+                // that appear in other grouping sets remain NULL when rolled up in this set.
+                if of_table(i) && !grouped_anywhere[i] {
+                    *a = true;
+                }
+            }
+        }
+    }
+    active
 }
 
 /// Text that is the same for expressions that mean the same.
@@ -471,50 +775,88 @@ fn ungrouped(column: &str) -> SqlError {
 pub(super) struct Grouping<'a> {
     bindings: &'a Bindings,
     groups: Vec<String>,
-    /// Columns with one value per group.
+    /// Columns with one value per group (union across all grouping sets).
     fixed: Vec<bool>,
+    /// Columns present in EVERY grouping set (intersection across all sets), used for
+    /// primary-key functional dependency matching PostgreSQL 18 (`gset_common`).
+    common_fixed: Vec<bool>,
 }
 
 impl<'a> Grouping<'a> {
-    /// `group_by` as returned by `resolve_group_by`.
+    /// `group_by` as returned by `resolve_group_by` (single grouping set).
     pub(super) fn new(group_by: &[Expr], bindings: &'a Bindings) -> Self {
-        let mut fixed = vec![false; bindings.len()];
-        for g in group_by {
-            if let Some(i) = column_of(g, bindings) {
-                fixed[i] = true;
-                // For an inner join, all columns merged into this one are the same. Otherwise
-                // this is more than PostgreSQL allows.
-                for (j, f) in fixed.iter_mut().enumerate() {
-                    *f |= is_merged_into(bindings, i, j) || is_merged_into(bindings, j, i);
+        Self::new_with_common(group_by, group_by, bindings)
+    }
+
+    /// `all_group_by`: union of grouping expressions across all grouping sets.
+    /// `common_group_by`: expressions present in every grouping set (for PK functional dependency).
+    pub(super) fn new_with_common(
+        all_group_by: &[Expr],
+        common_group_by: &[Expr],
+        bindings: &'a Bindings,
+    ) -> Self {
+        let mark_cols = |exprs: &[Expr]| {
+            let mut cols = vec![false; bindings.len()];
+            for g in exprs {
+                if let Some(i) = column_of(g, bindings) {
+                    cols[i] = true;
+                    // For an inner join, all columns merged into this one are the same. Otherwise
+                    // this is more than PostgreSQL allows.
+                    for (j, f) in cols.iter_mut().enumerate() {
+                        *f |= is_merged_into(bindings, i, j) || is_merged_into(bindings, j, i);
+                    }
                 }
             }
-        }
+            cols
+        };
         Self {
             bindings,
-            groups: group_by.iter().map(|g| canonical(g, bindings)).collect(),
-            fixed,
+            groups: all_group_by
+                .iter()
+                .map(|g| canonical(g, bindings))
+                .collect(),
+            fixed: mark_cols(all_group_by),
+            common_fixed: mark_cols(common_group_by),
         }
     }
 
-    /// If the whole primary key of the table is grouped by, so are its other columns.
+    /// If the whole primary key of the table is in every grouping set, so are its other columns.
     pub(super) fn add_table(&mut self, qualifier: &str, schema: &TableSchema) {
         let of_table = |i: usize| {
             (self.bindings[i].0.as_deref()).is_some_and(|q| q.eq_ignore_ascii_case(qualifier))
         };
-        let is_fixed = |c: &usize| {
+        let is_common = |c: &usize| {
             let name = &schema.columns[*c].name;
-            (0..self.fixed.len()).any(|i| {
-                self.fixed[i] && of_table(i) && self.bindings[i].1.eq_ignore_ascii_case(name)
+            (0..self.common_fixed.len()).any(|i| {
+                self.common_fixed[i] && of_table(i) && self.bindings[i].1.eq_ignore_ascii_case(name)
             })
         };
-        if schema.has_pk_row_key() && schema.primary_key.iter().all(is_fixed) {
+        if schema.has_pk_row_key() && schema.primary_key.iter().all(is_common) {
             let columns: Vec<usize> = (0..self.fixed.len()).filter(|&i| of_table(i)).collect();
             columns.into_iter().for_each(|i| self.fixed[i] = true);
         }
     }
 
     pub(super) fn check(&self, expr: &Expr) -> SqlResult<()> {
+        if let Expr::Grouping(args) = expr {
+            for arg in args {
+                if !self.groups.contains(&canonical(arg, self.bindings)) {
+                    return Err(pg_error(
+                        "42803",
+                        "arguments to GROUPING must be grouping expressions of the associated query level"
+                            .into(),
+                    ));
+                }
+            }
+            return Ok(());
+        }
         if is_aggregate_call(expr) {
+            if contains_grouping(expr) {
+                return Err(pg_error(
+                    "42803",
+                    "aggregate function calls cannot contain grouping function calls".into(),
+                ));
+            }
             return match fraction_argument(expr) {
                 Some(fraction) => self.check(fraction).map_err(|e| {
                     e.with_detail(
@@ -817,7 +1159,9 @@ pub(super) fn scan_limit(sel: &SelectStmt, limit: Option<usize>) -> Option<usize
 /// How many rows that meet `WHERE` are enough for `sel`.
 pub(super) fn rows_limit(sel: &SelectStmt, limit: Option<usize>) -> Option<usize> {
     // These need every matching row, or give none for some rows.
-    let needs_all = |e: &Expr| contains_aggregate(e) || contains_window(e) || contains_srf(e);
+    let needs_all = |e: &Expr| {
+        contains_aggregate(e) || contains_grouping(e) || contains_window(e) || contains_srf(e)
+    };
     limit.filter(|_| {
         sel.group_by.is_empty()
             && sel.having.is_none()
