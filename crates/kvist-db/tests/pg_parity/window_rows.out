@@ -1,0 +1,432 @@
+-- What is left of a row after its window functions, and the order of rows that are equal.
+# CREATE TABLE w (id int PRIMARY KEY, g text, o int, v numeric, big text)
+CREATE TABLE
+# INSERT INTO w SELECT i, CASE WHEN i % 5 > 0 THEN 'g' || i % 3 END, i % 4, i * 1.50, repeat(i || '-', 1000) FROM generate_series(1, 20) i
+INSERT 0 20
+-- All columns, some of them twice, and none of them.
+# SELECT id, g, o, v, length(big), row_number() OVER (PARTITION BY g ORDER BY o, id) FROM w ORDER BY id
+id|g|o|v|length|row_number
+ 1|g1|1|1.50|2000|3
+ 2|g2|2|3.00|2000|3
+ 3|g0|3|4.50|2000|5
+ 4|g1|0|6.00|2000|1
+ 5|NULL|1|7.50|2000|2
+ 6|g0|2|9.00|2000|3
+ 7|g1|3|10.50|2000|5
+ 8|g2|0|12.00|2000|1
+ 9|g0|1|13.50|2000|2
+ 10|NULL|2|15.00|3000|3
+ 11|g2|3|16.50|3000|5
+ 12|g0|0|18.00|3000|1
+ 13|g1|1|19.50|3000|4
+ 14|g2|2|21.00|3000|4
+ 15|NULL|3|22.50|3000|4
+ 16|g1|0|24.00|3000|2
+ 17|g2|1|25.50|3000|2
+ 18|g0|2|27.00|3000|4
+ 19|g1|3|28.50|3000|6
+ 20|NULL|0|30.00|3000|1
+SELECT 20
+# SELECT w.id, w.id, w.*, row_number() OVER (ORDER BY id DESC) r, w.g FROM (SELECT id, g, o FROM w) w ORDER BY id
+id|id|id|g|o|r|g
+ 1|1|1|g1|1|20|g1
+ 2|2|2|g2|2|19|g2
+ 3|3|3|g0|3|18|g0
+ 4|4|4|g1|0|17|g1
+ 5|5|5|NULL|1|16|NULL
+ 6|6|6|g0|2|15|g0
+ 7|7|7|g1|3|14|g1
+ 8|8|8|g2|0|13|g2
+ 9|9|9|g0|1|12|g0
+ 10|10|10|NULL|2|11|NULL
+ 11|11|11|g2|3|10|g2
+ 12|12|12|g0|0|9|g0
+ 13|13|13|g1|1|8|g1
+ 14|14|14|g2|2|7|g2
+ 15|15|15|NULL|3|6|NULL
+ 16|16|16|g1|0|5|g1
+ 17|17|17|g2|1|4|g2
+ 18|18|18|g0|2|3|g0
+ 19|19|19|g1|3|2|g1
+ 20|20|20|NULL|0|1|NULL
+SELECT 20
+# SELECT row_number() OVER (ORDER BY id) FROM w WHERE id < 4
+row_number
+ 1
+ 2
+ 3
+SELECT 3
+# SELECT md5(big) = md5(repeat(id || '-', 1000)) AS same, rank() OVER (ORDER BY o) FROM w ORDER BY id
+same|rank
+ t|6
+ t|11
+ t|16
+ t|1
+ t|6
+ t|11
+ t|16
+ t|1
+ t|6
+ t|11
+ t|16
+ t|1
+ t|6
+ t|11
+ t|16
+ t|1
+ t|6
+ t|11
+ t|16
+ t|1
+SELECT 20
+-- An order by what is not selected.
+# SELECT row_number() OVER (PARTITION BY g ORDER BY id) FROM w ORDER BY o DESC, v DESC
+row_number
+ 6
+ 3
+ 3
+ 3
+ 1
+ 5
+ 4
+ 2
+ 2
+ 1
+ 5
+ 4
+ 3
+ 1
+ 1
+ 4
+ 5
+ 4
+ 2
+ 2
+SELECT 20
+# SELECT g, rank() OVER (ORDER BY o) FROM w ORDER BY length(big), v * -1 LIMIT 5 OFFSET 2
+g|rank
+ g1|16
+ g0|11
+ NULL|6
+ g1|1
+ g0|16
+SELECT 5
+# SELECT id FROM w ORDER BY row_number() OVER (PARTITION BY g ORDER BY id DESC), id
+id
+ 17
+ 18
+ 19
+ 20
+ 12
+ 14
+ 15
+ 16
+ 9
+ 10
+ 11
+ 13
+ 5
+ 6
+ 7
+ 8
+ 2
+ 3
+ 4
+ 1
+SELECT 20
+-- Equal rows.
+# SELECT id, row_number() OVER (ORDER BY o, id), rank() OVER (ORDER BY o), dense_rank() OVER (ORDER BY o) FROM w ORDER BY o, id
+id|row_number|rank|dense_rank
+ 4|1|1|1
+ 8|2|1|1
+ 12|3|1|1
+ 16|4|1|1
+ 20|5|1|1
+ 1|6|6|2
+ 5|7|6|2
+ 9|8|6|2
+ 13|9|6|2
+ 17|10|6|2
+ 2|11|11|3
+ 6|12|11|3
+ 10|13|11|3
+ 14|14|11|3
+ 18|15|11|3
+ 3|16|16|4
+ 7|17|16|4
+ 11|18|16|4
+ 15|19|16|4
+ 19|20|16|4
+SELECT 20
+# SELECT o, count(*) OVER (PARTITION BY o), sum(v) OVER (ORDER BY o) FROM w ORDER BY o, v
+o|count|sum
+ 0|5|90.00
+ 0|5|90.00
+ 0|5|90.00
+ 0|5|90.00
+ 0|5|90.00
+ 1|5|157.50
+ 1|5|157.50
+ 1|5|157.50
+ 1|5|157.50
+ 1|5|157.50
+ 2|5|232.50
+ 2|5|232.50
+ 2|5|232.50
+ 2|5|232.50
+ 2|5|232.50
+ 3|5|315.00
+ 3|5|315.00
+ 3|5|315.00
+ 3|5|315.00
+ 3|5|315.00
+SELECT 20
+-- DISTINCT and DISTINCT ON.
+# SELECT DISTINCT g, count(*) OVER (PARTITION BY g) FROM w ORDER BY g
+g|count
+ g0|5
+ g1|6
+ g2|5
+ NULL|4
+SELECT 4
+# SELECT DISTINCT ON (g) g, id, row_number() OVER (PARTITION BY g ORDER BY o, id) FROM w ORDER BY g, o DESC, id
+g|id|row_number
+ g0|3|5
+ g1|7|5
+ g2|11|5
+ NULL|15|4
+SELECT 4
+-- More than one window, the same one twice, and one in an expression.
+# SELECT id, row_number() OVER (PARTITION BY g ORDER BY id), sum(v) OVER (PARTITION BY o ORDER BY id), lag(id) OVER (ORDER BY id DESC), count(*) OVER () FROM w ORDER BY id
+id|row_number|sum|lag|count
+ 1|1|1.50|2|20
+ 2|1|3.00|3|20
+ 3|1|4.50|4|20
+ 4|2|6.00|5|20
+ 5|1|9.00|6|20
+ 6|2|12.00|7|20
+ 7|3|15.00|8|20
+ 8|2|18.00|9|20
+ 9|3|22.50|10|20
+ 10|2|27.00|11|20
+ 11|3|31.50|12|20
+ 12|4|36.00|13|20
+ 13|4|42.00|14|20
+ 14|4|48.00|15|20
+ 15|3|54.00|16|20
+ 16|5|60.00|17|20
+ 17|5|67.50|18|20
+ 18|5|75.00|19|20
+ 19|6|82.50|20|20
+ 20|4|90.00|NULL|20
+SELECT 20
+# SELECT id, row_number() OVER (ORDER BY v) + row_number() OVER (ORDER BY v), row_number() OVER (ORDER BY v) FROM w ORDER BY id LIMIT 3
+id|?column?|row_number
+ 1|2|1
+ 2|4|2
+ 3|6|3
+SELECT 3
+# SELECT id, CASE WHEN row_number() OVER (PARTITION BY g ORDER BY id) = 1 THEN g || '!' ELSE left(big, 2) END FROM w ORDER BY id
+id|left
+ 1|g1!
+ 2|g2!
+ 3|g0!
+ 4|4-
+ 5|NULL
+ 6|6-
+ 7|7-
+ 8|8-
+ 9|9-
+ 10|10
+ 11|11
+ 12|12
+ 13|13
+ 14|14
+ 15|15
+ 16|16
+ 17|17
+ 18|18
+ 19|19
+ 20|20
+SELECT 20
+-- In subqueries, in a CTE that is read twice, and with a subquery for each row.
+# WITH c AS MATERIALIZED (SELECT *, row_number() OVER (PARTITION BY g ORDER BY o, id) r FROM w) SELECT a.id, a.r, b.id, b.r FROM c a JOIN c b ON b.id = a.id + 1 AND b.r > a.r ORDER BY a.id
+id|r|id|r
+ 2|3|3|5
+ 4|1|5|2
+ 5|2|6|3
+ 6|3|7|5
+ 8|1|9|2
+ 9|2|10|3
+ 10|3|11|5
+ 12|1|13|4
+ 17|2|18|4
+ 18|4|19|6
+SELECT 10
+# WITH c AS (SELECT id, g, o FROM w) SELECT id, (SELECT count(*) FROM c), row_number() OVER (ORDER BY o, id) FROM c ORDER BY id LIMIT 4
+id|count|row_number
+ 1|20|6
+ 2|20|11
+ 3|20|16
+ 4|20|1
+SELECT 4
+# SELECT id, (SELECT max(x.r) FROM (SELECT row_number() OVER (ORDER BY i.id) r FROM w i WHERE i.o = w.o AND i.id <= w.id) x), first_value(id) OVER (PARTITION BY o ORDER BY id) FROM w ORDER BY id
+id|max|first_value
+ 1|1|1
+ 2|1|2
+ 3|1|3
+ 4|1|4
+ 5|2|1
+ 6|2|2
+ 7|2|3
+ 8|2|4
+ 9|3|1
+ 10|3|2
+ 11|3|3
+ 12|3|4
+ 13|4|1
+ 14|4|2
+ 15|4|3
+ 16|4|4
+ 17|5|1
+ 18|5|2
+ 19|5|3
+ 20|5|4
+SELECT 20
+# SELECT id, row_number() OVER (ORDER BY id DESC), EXISTS (SELECT 1 FROM w i WHERE i.id = w.id + 15) FROM w ORDER BY id
+id|row_number|exists
+ 1|20|t
+ 2|19|t
+ 3|18|t
+ 4|17|t
+ 5|16|t
+ 6|15|f
+ 7|14|f
+ 8|13|f
+ 9|12|f
+ 10|11|f
+ 11|10|f
+ 12|9|f
+ 13|8|f
+ 14|7|f
+ 15|6|f
+ 16|5|f
+ 17|4|f
+ 18|3|f
+ 19|2|f
+ 20|1|f
+SELECT 20
+# SELECT * FROM (SELECT id, g, row_number() OVER (PARTITION BY g ORDER BY id DESC) r FROM w) x WHERE r = 1 ORDER BY id
+id|g|r
+ 17|g2|1
+ 18|g0|1
+ 19|g1|1
+ 20|NULL|1
+SELECT 4
+# SELECT a.id, x.r FROM w a, LATERAL (SELECT row_number() OVER (ORDER BY b.id DESC) r, b.id FROM w b WHERE b.o = a.o) x WHERE x.id = a.id ORDER BY a.id
+id|r
+ 1|5
+ 2|5
+ 3|5
+ 4|5
+ 5|4
+ 6|4
+ 7|4
+ 8|4
+ 9|3
+ 10|3
+ 11|3
+ 12|3
+ 13|2
+ 14|2
+ 15|2
+ 16|2
+ 17|1
+ 18|1
+ 19|1
+ 20|1
+SELECT 20
+-- Over groups, with functions that return sets, and in both parts of a UNION.
+# SELECT g, count(*), rank() OVER (ORDER BY count(*) DESC, g), sum(sum(v)) OVER (ORDER BY g) FROM w GROUP BY g ORDER BY g
+g|count|rank|sum
+ g0|5|2|72.00
+ g1|6|1|162.00
+ g2|5|3|240.00
+ NULL|4|4|315.00
+SELECT 4
+# SELECT o, g, count(*), row_number() OVER (ORDER BY o NULLS FIRST, g NULLS FIRST) FROM w GROUP BY ROLLUP (o, g) HAVING count(*) > 1 ORDER BY 4
+o|g|count|row_number
+ NULL|NULL|20|1
+ 0|NULL|5|2
+ 0|g1|2|3
+ 1|NULL|5|4
+ 1|g1|2|5
+ 2|NULL|5|6
+ 2|g0|2|7
+ 2|g2|2|8
+ 3|NULL|5|9
+ 3|g1|2|10
+SELECT 10
+# SELECT id, generate_series(1, o) s, row_number() OVER (ORDER BY id DESC) FROM w WHERE id < 6 ORDER BY id, s
+id|s|row_number
+ 1|1|5
+ 2|1|4
+ 2|2|4
+ 3|1|3
+ 3|2|3
+ 3|3|3
+ 5|1|1
+SELECT 7
+# SELECT id, row_number() OVER (ORDER BY id) r FROM w WHERE id < 3 UNION ALL SELECT id, count(*) OVER () FROM w WHERE id > 18 ORDER BY 1
+id|r
+ 1|1
+ 2|2
+ 19|2
+ 20|2
+SELECT 4
+-- LIMIT, no rows, and one row.
+# SELECT id, count(*) OVER () FROM w ORDER BY id LIMIT 3 OFFSET 4
+id|count
+ 5|20
+ 6|20
+ 7|20
+SELECT 3
+# SELECT count(*) OVER () FROM w LIMIT 2
+count
+ 20
+ 20
+SELECT 2
+# SELECT id, count(*) OVER () FROM w ORDER BY id LIMIT 0
+id|count
+SELECT 0
+# SELECT id, row_number() OVER (ORDER BY id) FROM w WHERE false
+id|row_number
+SELECT 0
+# SELECT 1, count(*) OVER ()
+?column?|count
+ 1|1
+SELECT 1
+-- Errors in the middle of the list and of the rows, and the same session after them.
+# SELECT max(d) FROM (SELECT 1 / (id - 10) d, row_number() OVER (ORDER BY id) FROM w) x
+ERROR 22012 division by zero
+# SELECT max(d) FROM (SELECT 1 / (row_number() OVER (ORDER BY id) - 10) d FROM w) x
+ERROR 22012 division by zero
+# SELECT max(d) FROM (SELECT sum(1 / (id - 10)) OVER (ORDER BY id) d FROM w) x
+ERROR 22012 division by zero
+# SELECT count(*), sum(r) FROM (SELECT row_number() OVER (ORDER BY id) r FROM w) x
+count|sum
+ 20|210
+SELECT 1
+-- What writes return.
+# INSERT INTO w SELECT 100 + r, 'new', r, r, 'x' FROM (SELECT row_number() OVER (ORDER BY id DESC) r FROM w WHERE id < 2) x RETURNING *, id + 1 AS next
+id|g|o|v|big|next
+ 101|new|1|1|x|102
+INSERT 0 1
+# UPDATE w SET v = x.r FROM (SELECT id, row_number() OVER (ORDER BY id DESC) r FROM w) x WHERE x.id = w.id AND w.id > 100 RETURNING w.id, w.v, w.big
+id|v|big
+ 101|1|x
+UPDATE 1
+# DELETE FROM w WHERE id > 100 RETURNING id, g
+id|g
+ 101|new
+DELETE 1

@@ -272,6 +272,8 @@ fn a_long_calculation_can_be_stopped() {
         "SELECT sum(f) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM f",
         // A list from another row.
         "SELECT count(*) FROM f, a WHERE -f.id = ANY (a.items)",
+        // The select list after a window function.
+        "SELECT row_number() OVER (), (SELECT count(*) FROM f i WHERE i.f < -f.id) FROM f",
     ] {
         let start = Instant::now();
         assert_eq!(code(&mut s, sql), "57014", "{sql}");
@@ -1464,4 +1466,25 @@ fn a_condition_that_is_never_true_locks_the_table() {
     );
     run(&mut other, "INSERT INTO t VALUES (1)");
     run(&mut s, "COMMIT");
+}
+
+/// Each row is freed when its row of the result is made. A copy of it for the window functions took
+/// more than half of the memory.
+#[test]
+fn window_functions_do_not_copy_rows() {
+    let mut s = sess(&store());
+    const ROWS: usize = 40_000;
+    run(
+        &mut s,
+        &format!(
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT, amount FLOAT8);
+             INSERT INTO t SELECT i, i::BIGINT * 7919 % 1000003, 'name ' || i % 500, i * 0.5
+                 FROM generate_series(1, {ROWS}) i"
+        ),
+    );
+    let number = "row_number() OVER (PARTITION BY b ORDER BY a) r";
+    for (items, max) in [(number.to_string(), 400), (format!("*, {number}"), 550)] {
+        let sql = format!("SELECT max(r) FROM (SELECT {items} FROM t) x");
+        assert_eq!(small(&mut s, &sql, max * ROWS), "80", "{sql}");
+    }
 }

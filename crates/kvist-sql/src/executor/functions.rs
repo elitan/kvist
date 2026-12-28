@@ -2669,7 +2669,7 @@ impl Session {
             .collect();
         let items = self.resolve_items(&calls.items, &names, &types, ctes)?;
         let (columns, values) =
-            self.project_rows(&items, &names, &types, &rows, None, params, ctes)?;
+            self.project_rows(&items, &names, &types, rows.into(), None, params, ctes)?;
         for (&i, column) in places.iter().zip(columns) {
             result.columns[i] = column;
         }

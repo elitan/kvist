@@ -481,7 +481,7 @@ impl Session {
                 &resolved_returning,
                 &ret_names,
                 &ret_types,
-                &merge_returned,
+                merge_returned.into(),
                 None,
                 params,
                 ctes,
