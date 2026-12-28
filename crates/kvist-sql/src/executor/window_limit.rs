@@ -17,6 +17,10 @@ use crate::interrupt::with_budget;
 /// on the single-pass path (with `WindowColumn::Constant`) so they never pay double planning cost.
 const MIN_SPLIT_ROWS: u64 = 1_000;
 
+/// Maximum page row budget for small limits so selective unindexed filters abort in <1 ms instead
+/// of scanning tens of thousands of rows before falling back to the parallel single-pass path.
+const MAX_SMALL_PAGE_BUDGET: u64 = 4_096;
+
 #[cfg(test)]
 thread_local! {
     /// Counts `(page_only, page_and_agg)` executions of the split window-limit path.
@@ -81,6 +85,10 @@ fn unwrap_window_agg(expr: &Expr) -> Option<(Expr, bool)> {
     };
     let lower = name.to_ascii_lowercase();
     if !is_agg_name(&lower)
+        || matches!(
+            lower.as_str(),
+            "json_agg" | "jsonb_agg" | "json_object_agg" | "jsonb_object_agg"
+        )
         || !order_by.is_empty()
         || !is_whole_partition(spec)
         || args.iter().any(|a| is_volatile(a) || contains_subquery(a))
@@ -121,13 +129,27 @@ fn expr_only_uses(expr: &Expr, allowed: &Bindings, all: &Bindings) -> bool {
     walk(expr, allowed)
 }
 
-/// Check if `join_on` is a conjunction of `right_col = left_expr` equalities that cover every column
-/// of a primary key or non-partial plain-column unique index of `right_table`.
+fn is_exact_int(dt: &DataType) -> bool {
+    matches!(dt, DataType::Int2 | DataType::Int4 | DataType::Int8)
+}
+
+fn has_exact_eq(left: &DataType, right: &DataType) -> bool {
+    left == right || (is_exact_int(left) && is_exact_int(right))
+}
+
+/// Check if `join_on` is a conjunction of `right_col = left_expr` equalities with exact type
+/// matching that cover every column of a non-deferrable primary key or non-deferrable, non-partial
+/// plain-column unique index of `right_table`.
+#[allow(clippy::too_many_arguments)]
 fn covers_unique_key(
+    session: &Session,
     join_on: &Expr,
     left_bindings: &Bindings,
+    left_types: &[DataType],
     right_bindings: &Bindings,
+    right_types: &[DataType],
     right_table: &TableSchema,
+    ctes: &CteMap,
 ) -> bool {
     if is_volatile(join_on) || contains_subquery(join_on) {
         return false;
@@ -158,7 +180,10 @@ fn covers_unique_key(
             {
                 return None;
             }
-            column_of(r, right_bindings)
+            let col = column_of(r, right_bindings)?;
+            let left_ty =
+                session.with_types(left_bindings, left_types, ctes, |env| static_type(l, env))?;
+            has_exact_eq(&left_ty, &right_types[col]).then_some(col)
         };
         let col = side(left, right).or_else(|| side(right, left));
         let Some(col) = col else {
@@ -167,15 +192,13 @@ fn covers_unique_key(
         equated.push(col);
     }
     let covers = |cols: &[usize]| !cols.is_empty() && cols.iter().all(|c| equated.contains(c));
-    if covers(&right_table.primary_key) {
+    if !right_table.pk_deferrable && covers(&right_table.primary_key) {
         return true;
     }
-    right_table.indexes.iter().any(|idx| {
-        idx.unique
-            && idx.where_clause.is_none()
-            && idx.expressions.is_empty()
-            && covers(&idx.columns)
-    })
+    right_table
+        .indexes
+        .iter()
+        .any(|idx| idx.is_unique_key() && !idx.deferrable && covers(&idx.columns))
 }
 
 impl Session {
@@ -217,8 +240,13 @@ impl Session {
             || sel.having.is_some()
             || has_aggregates(sel)
             || sel.from.len() != 1
+            || !sel.joins.iter().all(|j| j.join_type == JoinType::Left)
+            || plan.sort.iter().any(|k| matches!(k, SortKey::Expr))
             || scan_order.iter().any(|ob| contains_window(&ob.expr))
-            || sel.where_clause.as_ref().is_some_and(is_volatile)
+            || sel
+                .where_clause
+                .as_ref()
+                .is_some_and(|wc| is_volatile(wc) || contains_subquery(wc))
         {
             return Ok(None);
         }
@@ -280,44 +308,29 @@ impl Session {
             return Ok(None);
         }
 
-        // Validate FROM (+ optional unique-key LEFT JOINs where WHERE and window args touch only
-        // the first table).
+        // Validate FROM and check table size BEFORE planning joins or aggregates so tiny tables
+        // and huge offsets exit immediately with no planning overhead (also pins the snapshot).
         let Some((first_qual, first_table)) = self.plain_table(&sel.from[0], ctes)? else {
             return Ok(None);
         };
+        let rough_rows = self.rough_rows(&first_table)?;
+        if lim > 0 && (rough_rows < MIN_SPLIT_ROWS || rough_rows / 4 <= cap as u64) {
+            return Ok(None);
+        }
         if !sel.joins.is_empty()
             && !self.all_unique_left_joins(sel, first_qual, &first_table, &agg_items, ctes)?
         {
             return Ok(None);
         }
 
-        // Build and plan the streaming aggregate upfront (also pins the statement snapshot).
-        let agg_sel = SelectStmt {
-            distinct: false,
-            distinct_on: Vec::new(),
-            projection: agg_items,
-            from: vec![sel.from[0].clone()],
-            joins: Vec::new(),
-            where_clause: sel.where_clause.clone(),
-            group_by: Vec::new(),
-            group_by_distinct: false,
-            having: None,
-        };
-        let Some(agg) = self.plan_streaming_agg(&agg_sel, params, ctes, true)? else {
-            return Ok(None);
-        };
-
-        // Keep tiny tables and huge offsets on the single-pass path (with WindowColumn::Constant).
-        let rough_rows = self.rough_rows(&first_table)?;
-        if lim > 0 && (rough_rows < MIN_SPLIT_ROWS || rough_rows / 4 <= cap as u64) {
-            return Ok(None);
-        }
-
-        // Page budget: small fraction of rough_rows so selective filters without a fitting index or
-        // unindexed sorts abort quickly and fall back to the single-pass path.
+        // Page budget: small cap for small limits so selective unindexed filters or unindexed
+        // sorts abort after ~2k–4k rows (<1 ms) and fall back cleanly to the parallel single pass.
         let max_budget = (rough_rows / 4).max(1);
-        let row_budget = (rough_rows / 16)
-            .max((cap as u64).saturating_mul(4))
+        let small_cap = MAX_SMALL_PAGE_BUDGET.max((cap as u64).saturating_mul(4));
+        let row_budget = (cap as u64)
+            .saturating_mul(16)
+            .max(2_048)
+            .min(small_cap)
             .min(max_budget);
         let scan_budget = rough_rows / 8;
 
@@ -330,11 +343,19 @@ impl Session {
         // 1. Read the page first under budget.
         let page_res = self.try_plan(|| {
             let res = with_budget(row_budget, scan_budget, || {
-                let (cols, mut rows) =
+                let (mut cols, mut rows) =
                     self.exec_set_expr(&page_body, params, ctes, scan_order, Some(cap), None)?;
                 let width = cols.len().saturating_sub(plan.hidden.len());
                 if !cols.is_empty() {
                     plan.check_width(width)?;
+                }
+                // Restore placeholder column names before sorting so sort sees original names.
+                let mut col_slots = Vec::with_capacity(slots.len());
+                for (col_idx, col) in cols.iter_mut().enumerate() {
+                    if let Some(slot) = slots.iter().find(|s| s.marker == col.name) {
+                        col.name.clone_from(&slot.orig_name);
+                        col_slots.push((col_idx, slot.win_idx));
+                    }
                 }
                 if !plan.sort.is_empty() {
                     rows = self.sort_query_rows(
@@ -349,20 +370,17 @@ impl Session {
                         ctes,
                     )?;
                 }
-                Ok((cols, rows))
+                Ok((cols, rows, col_slots))
             });
             match res {
-                Ok(pair) => Ok(Some(pair)),
-                Err(e @ SqlError::ColumnNotRead { .. }) => Err(e),
-                Err(_) => {
-                    // Propagate real statement timeouts/cancellations; fall back on budget hit or
-                    // any plan-dependent error so the general path handles it identically.
-                    self.interrupt.check()?;
-                    Ok(None)
-                }
+                Ok(triple) => Ok(Some(triple)),
+                // Only budget exhaustion (57014 while interrupt.check() is still Ok) falls back
+                // quietly; real timeouts, cancellations, store errors, and SQL errors propagate.
+                Err(e) if e.sqlstate() == "57014" => self.if_retry_may_help(e).map(|()| None),
+                Err(e) => Err(e),
             }
         })?;
-        let Some((mut cols, mut rows)) = page_res else {
+        let Some((mut cols, mut rows, mut col_slots)) = page_res else {
             return Ok(None);
         };
 
@@ -370,6 +388,7 @@ impl Session {
         if !plan.hidden.is_empty() {
             cols.truncate(width);
             rows.iter_mut().for_each(|row| row.truncate(width));
+            col_slots.retain(|&(col_idx, _)| col_idx < width);
         }
 
         // Apply OFFSET & LIMIT.
@@ -381,15 +400,6 @@ impl Session {
             }
         }
         rows.truncate(lim);
-
-        // Locate each visible window placeholder column and restore its original column name.
-        let mut col_slots: Vec<(usize, usize)> = Vec::with_capacity(slots.len());
-        for (col_idx, col) in cols.iter_mut().enumerate() {
-            if let Some(slot) = slots.iter().find(|s| s.marker == col.name) {
-                col.name.clone_from(&slot.orig_name);
-                col_slots.push((col_idx, slot.win_idx));
-            }
-        }
 
         // 2. Skip the aggregate scan when count(*) is already known from an exhausted page, or on
         // LIMIT 0 with no WHERE that could error.
@@ -418,7 +428,21 @@ impl Session {
             }
         });
 
-        // 3. Run the streaming aggregate on the same pinned snapshot.
+        // 3. Plan and run the streaming aggregate on the same pinned snapshot.
+        let agg_sel = SelectStmt {
+            distinct: false,
+            distinct_on: Vec::new(),
+            projection: agg_items,
+            from: vec![sel.from[0].clone()],
+            joins: Vec::new(),
+            where_clause: sel.where_clause.clone(),
+            group_by: Vec::new(),
+            group_by_distinct: false,
+            having: None,
+        };
+        let Some(agg) = self.plan_streaming_agg(&agg_sel, params, ctes, true)? else {
+            return Ok(None);
+        };
         let Some((agg_cols, mut agg_rows)) = self.run_streaming_agg(&agg, params, ctes)? else {
             return Ok(None);
         };
@@ -450,6 +474,7 @@ impl Session {
     ) -> SqlResult<bool> {
         let first_bindings = column_bindings(first_table, first_qual);
         let mut all_bindings = first_bindings.clone();
+        let mut all_types = column_types(first_table);
         let mut quals = vec![first_qual.to_ascii_lowercase()];
 
         for join in &sel.joins {
@@ -467,10 +492,21 @@ impl Session {
                 return Ok(false);
             }
             let right_bindings = column_bindings(&right_table, right_qual);
-            if !covers_unique_key(on_expr, &all_bindings, &right_bindings, &right_table) {
+            let right_types = column_types(&right_table);
+            if !covers_unique_key(
+                self,
+                on_expr,
+                &all_bindings,
+                &all_types,
+                &right_bindings,
+                &right_types,
+                &right_table,
+                ctes,
+            ) {
                 return Ok(false);
             }
             all_bindings.extend(right_bindings);
+            all_types.extend(right_types);
             quals.push(right_lower);
         }
 
@@ -943,5 +979,212 @@ mod tests {
             page_only_hits >= 5,
             "expected page-only path to run several times, got {page_only_hits}"
         );
+    }
+
+    #[test]
+    fn subqueries_in_where_stay_off_split_path() {
+        let store = new_store();
+        let mut s = Session::new(store.clone(), "main");
+        s.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, k INT);
+             INSERT INTO t SELECT i, i FROM generate_series(1, 3000) i;
+             CREATE TABLE s (id INT PRIMARY KEY, k INT);
+             INSERT INTO s SELECT i, i FROM generate_series(1, 3000) i;",
+        )
+        .unwrap();
+
+        // Matches live at the tail so a budgeted page read would hit budget and poison early_error
+        // or hash_exists if subqueries were allowed on the split path.
+        for sql in [
+            "SELECT id, count(*) OVER () FROM t WHERE k IN (SELECT k FROM s WHERE id > 2990) ORDER BY id LIMIT 5",
+            "SELECT id, count(*) OVER () FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.k AND s.id > 2990) ORDER BY id LIMIT 5",
+            "SELECT id, count(*) OVER () FROM t WHERE k >= (SELECT max(k) - 5 FROM s) ORDER BY id LIMIT 5",
+        ] {
+            reset_hits();
+            super::subquery::FOLDED.set(0);
+            let got = s.execute_sql(sql).unwrap().pop().unwrap();
+            let folded_new = super::subquery::FOLDED.get();
+            assert_eq!(WINDOW_LIMIT_HITS.get(), (0, 0), "{sql}");
+
+            DISABLE_WINDOW_LIMIT.set(true);
+            super::subquery::FOLDED.set(0);
+            let want = s.execute_sql(sql).unwrap().pop().unwrap();
+            let folded_old = super::subquery::FOLDED.get();
+            DISABLE_WINDOW_LIMIT.set(false);
+
+            assert_eq!(got.columns, want.columns, "{sql}");
+            assert_eq!(got.rows, want.rows, "{sql}");
+            assert!(
+                folded_new <= folded_old,
+                "{sql}: new folded {folded_new} > old {folded_old}"
+            );
+        }
+    }
+
+    #[test]
+    fn left_join_unique_guards_types_deferrable_partial_and_nulls() {
+        let store = new_store();
+        let mut s = Session::new(store.clone(), "main");
+        s.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, fk_f8 FLOAT8, fk_i INT, fk_txt TEXT);
+             INSERT INTO t SELECT i,
+                 CASE WHEN i = 1 THEN 9007199254740992::FLOAT8 ELSE i::FLOAT8 END,
+                 (i % 50) + 1,
+                 CASE WHEN i % 5 = 0 THEN NULL ELSE 'k' || (i % 50) END
+             FROM generate_series(1, 2500) i;
+             CREATE TABLE u_big (id BIGINT PRIMARY KEY, name TEXT);
+             INSERT INTO u_big VALUES (9007199254740992, 'a'), (9007199254740993, 'b');
+             CREATE TABLE u_def_pk (id INT PRIMARY KEY DEFERRABLE INITIALLY DEFERRED, name TEXT);
+             INSERT INTO u_def_pk SELECT i, 'u' || i FROM generate_series(1, 50) i;
+             CREATE TABLE u_def_uq (id INT PRIMARY KEY, k INT UNIQUE DEFERRABLE INITIALLY DEFERRED);
+             INSERT INTO u_def_uq SELECT i, i FROM generate_series(1, 50) i;
+             CREATE TABLE u_part (id INT PRIMARY KEY, k INT, active BOOL);
+             CREATE UNIQUE INDEX u_part_k ON u_part (k) WHERE active;
+             INSERT INTO u_part SELECT i, i, true FROM generate_series(1, 50) i;
+             INSERT INTO u_part VALUES (101, 1, false), (102, 1, false);
+             CREATE TABLE u_nnd (id INT PRIMARY KEY, code TEXT UNIQUE NULLS NOT DISTINCT);
+             INSERT INTO u_nnd VALUES (1, NULL);
+             INSERT INTO u_nnd SELECT i + 1, 'k' || i FROM generate_series(1, 49) i;",
+        )
+        .unwrap();
+
+        // Cross-type INT8 PK vs FLOAT8: 9007199254740992::FLOAT8 equals both 9007199254740992 and
+        // 9007199254740993 as floats -> total is 2501, not 2500.
+        let sql_f8 = "SELECT t.id, u_big.name, count(*) OVER () FROM t LEFT JOIN u_big ON u_big.id = t.fk_f8 ORDER BY t.id, u_big.name LIMIT 5";
+        reset_hits();
+        let got = exec(&mut s, sql_f8);
+        assert_eq!(WINDOW_LIMIT_HITS.get(), (0, 0));
+        assert_eq!(got[0][2], Value::Int64(2501));
+
+        // Partial unique index allows duplicates outside predicate -> must stay off split path.
+        let sql_part = "SELECT t.id, u_part.id, count(*) OVER () FROM t LEFT JOIN u_part ON u_part.k = t.fk_i ORDER BY t.id, u_part.id LIMIT 5";
+        reset_hits();
+        let got = exec(&mut s, sql_part);
+        assert_eq!(WINDOW_LIMIT_HITS.get(), (0, 0));
+        DISABLE_WINDOW_LIMIT.set(true);
+        let want = exec(&mut s, sql_part);
+        DISABLE_WINDOW_LIMIT.set(false);
+        assert_eq!(got, want);
+        assert_eq!(got[0][2], Value::Int64(2600));
+
+        // DEFERRABLE PK and DEFERRABLE UNIQUE can hold duplicates inside a transaction.
+        s.execute_sql("BEGIN").unwrap();
+        s.execute_sql(
+            "INSERT INTO u_def_pk VALUES (1, 'dup'); INSERT INTO u_def_uq VALUES (101, 1);",
+        )
+        .unwrap();
+        for sql in [
+            "SELECT t.id, u_def_pk.name, count(*) OVER () FROM t LEFT JOIN u_def_pk ON u_def_pk.id = t.fk_i ORDER BY t.id, u_def_pk.name LIMIT 5",
+            "SELECT t.id, u_def_uq.id, count(*) OVER () FROM t LEFT JOIN u_def_uq ON u_def_uq.k = t.fk_i ORDER BY t.id, u_def_uq.id LIMIT 5",
+        ] {
+            reset_hits();
+            let got = exec(&mut s, sql);
+            assert_eq!(WINDOW_LIMIT_HITS.get(), (0, 0), "{sql}");
+            DISABLE_WINDOW_LIMIT.set(true);
+            let want = exec(&mut s, sql);
+            DISABLE_WINDOW_LIMIT.set(false);
+            assert_eq!(got, want, "{sql}");
+            assert_eq!(got[0][2], Value::Int64(2550), "{sql}");
+        }
+        s.execute_sql("ROLLBACK").unwrap();
+
+        // NULLS NOT DISTINCT: `=` never matches NULL, non-NULLs are unique -> matches old path.
+        let sql_nnd = "SELECT t.id, u_nnd.id, count(*) OVER () FROM t LEFT JOIN u_nnd ON u_nnd.code = t.fk_txt ORDER BY t.id LIMIT 5";
+        reset_hits();
+        let got = exec(&mut s, sql_nnd);
+        assert_eq!(WINDOW_LIMIT_HITS.get(), (0, 1));
+        DISABLE_WINDOW_LIMIT.set(true);
+        let want = exec(&mut s, sql_nnd);
+        DISABLE_WINDOW_LIMIT.set(false);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn order_by_window_alias_and_positions_match_old_path() {
+        let store = new_store();
+        let mut s = Session::new(store.clone(), "main");
+        s.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT);
+             INSERT INTO t SELECT i, CASE WHEN i % 10 = 0 THEN NULL ELSE (i * 37) % 100 END
+                 FROM generate_series(1, 2500) i;",
+        )
+        .unwrap();
+
+        for sql in [
+            "SELECT id, count(*) OVER () AS v FROM t ORDER BY v, id LIMIT 5",
+            "SELECT id, count(*) OVER () AS v FROM t ORDER BY 2, id LIMIT 5",
+            "SELECT *, count(*) OVER () AS v FROM t ORDER BY v, id LIMIT 5",
+            "SELECT id, count(*) OVER () AS v FROM t ORDER BY v + 1, id LIMIT 5",
+            "SELECT id, count(*) OVER () AS v FROM t ORDER BY coalesce(v, 0), id LIMIT 5",
+            "SELECT id, count(*) OVER () AS v FROM t ORDER BY (v IS NULL), id LIMIT 5",
+        ] {
+            let got = s.execute_sql(sql).unwrap().pop().unwrap();
+            DISABLE_WINDOW_LIMIT.set(true);
+            let want = s.execute_sql(sql).unwrap().pop().unwrap();
+            DISABLE_WINDOW_LIMIT.set(false);
+            assert_eq!(got.columns, want.columns, "{sql}");
+            assert_eq!(got.rows, want.rows, "{sql}");
+        }
+    }
+
+    #[test]
+    fn page_errors_and_cancel_and_table_as_of() {
+        let store = new_store();
+        let mut s = Session::new(store.clone(), "main");
+        s.execute_sql(
+            "CREATE TABLE u (id INT PRIMARY KEY, name TEXT);
+             INSERT INTO u SELECT i, 'u' || i FROM generate_series(1, 100) i;
+             CREATE TABLE t (id INT PRIMARY KEY, uid INT);
+             INSERT INTO t SELECT i, (i % 100) + 1 FROM generate_series(1, 2500) i;",
+        )
+        .unwrap();
+
+        // Table-level AS OF stays off split path and returns historical rows & count.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let before = exec(&mut s, "SELECT now()")[0][0].to_pg_text();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        s.execute_sql("INSERT INTO t SELECT i, 1 FROM generate_series(2501, 2520) i; UPDATE u SET name = 'new' WHERE id = 1;")
+            .unwrap();
+        for sql in [
+            format!("SELECT id, count(*) OVER () FROM t AS OF '{before}' ORDER BY id DESC LIMIT 3"),
+            format!(
+                "SELECT t.id, u.name, count(*) OVER () FROM t LEFT JOIN u AS OF '{before}' u ON u.id = t.uid ORDER BY t.id LIMIT 3"
+            ),
+        ] {
+            reset_hits();
+            let got = s.execute_sql(&sql).unwrap().pop().unwrap();
+            assert_eq!(WINDOW_LIMIT_HITS.get(), (0, 0), "{sql}");
+            DISABLE_WINDOW_LIMIT.set(true);
+            let want = s.execute_sql(&sql).unwrap().pop().unwrap();
+            DISABLE_WINDOW_LIMIT.set(false);
+            assert_eq!(got.columns, want.columns, "{sql}");
+            assert_eq!(got.rows, want.rows, "{sql}");
+        }
+
+        // Page WHERE error propagates directly without falling back to a full scan.
+        super::subquery::FOLDED.set(0);
+        let err = s
+            .execute_sql(
+                "SELECT id, count(*) OVER () FROM t WHERE 1 / (id - 3) >= 0 ORDER BY id LIMIT 5",
+            )
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), "22012");
+        assert_eq!(super::subquery::FOLDED.get(), 0);
+
+        // Real statement cancellation stops the statement with 57014 instead of falling back.
+        let intr = s.interrupt();
+        let cancel_handle = Arc::clone(&intr);
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_c = Arc::clone(&fired);
+        BETWEEN_WINDOW_READS.set(Some(Box::new(move || {
+            fired_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            cancel_handle.cancel();
+        })));
+        let err = s
+            .execute_sql("SELECT id, count(*) OVER () FROM t ORDER BY id LIMIT 5")
+            .unwrap_err();
+        BETWEEN_WINDOW_READS.set(None);
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(err.sqlstate(), "57014");
     }
 }
