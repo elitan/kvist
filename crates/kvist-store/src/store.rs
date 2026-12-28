@@ -181,9 +181,14 @@ pub struct PageAudit {
     pub leaked: Vec<PageId>,
 }
 
-/// Writers wait while a store has more changed pages in memory than this (256 MB). A larger cache
-/// does not raise it: dirty pages can't be dropped, and the next sync has to write all of them.
-const MAX_DIRTY_PAGES: usize = 65_536;
+/// Writers wait while a store has more changed pages in memory than this (64 MB). A larger cache
+/// does not raise it: dirty pages can't be dropped, and a checkpoint writes the last of them with
+/// writers locked out. If writers are faster than the disk, there are always this many. With fewer,
+/// loading a million rows waits for a slow disk.
+const MAX_DIRTY_PAGES: usize = 16_384;
+
+/// During a checkpoint, the limit goes down to this (16 MB), step by step.
+const MAX_DIRTY_PAGES_IN_CHECKPOINT: usize = 4_096;
 
 fn duration_ms(keep: Duration) -> u64 {
     u64::try_from(keep.as_millis()).unwrap_or(u64::MAX)
@@ -1504,6 +1509,7 @@ impl StoreCore {
     /// which are both unchanged. `checkpoint_inner` does the rest, with writers locked out.
     fn checkpoint(&self, _: &MutexGuard<'_, ()>) -> Result<MutexGuard<'_, WriteState>> {
         self.check_writable()?;
+        let _slow_down = self.writeback.slow_down();
         let res = self.write_in_advance();
         let history = self.poison_on_err(res)?;
         let mut ws = self.write_state.lock();
@@ -1537,8 +1543,8 @@ impl StoreCore {
             {
                 break;
             }
-            let _file = self.writeback.pause()?;
-            self.cache.flush_dirty(&*self.data_io)?;
+            let file = self.writeback.pause()?;
+            self.writeback.flush(&file)?;
             if self.cache.dirty_count() < self.config.online_checkpoint.min_dirty_pages {
                 break;
             }
@@ -1547,12 +1553,12 @@ impl StoreCore {
     }
 
     fn checkpoint_inner(&self, ws: &mut WriteState, history: Option<WrittenHistory>) -> Result<()> {
-        let _file = self.writeback.pause()?;
+        let file = self.writeback.pause()?;
         let (meta_page, meta_len, meta_pages) = self.write_meta(ws, history)?;
 
         // 1. Flush and sync all dirty CoW data + meta pages to data file (readers continue uninterrupted!).
         // The sync also covers what was written in advance.
-        self.cache.flush_dirty(&*self.data_io)?;
+        self.writeback.flush(&file)?;
 
         // 2. Flip inactive dual-superblock atomically. A crash before the end of this leaves the
         // other superblock and the WAL.
@@ -2987,6 +2993,7 @@ impl KvistStore {
             Arc::clone(&cache),
             Arc::clone(&data_io),
             cache_pages.min(MAX_DIRTY_PAGES),
+            MAX_DIRTY_PAGES_IN_CHECKPOINT,
         );
         let history_policy = config.effective_history_policy();
         let default_branch_quota = config.max_branch_bytes;

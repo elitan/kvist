@@ -3,6 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 
@@ -97,6 +98,14 @@ struct TlsSlot {
 
 /// Neighbouring pages are written together, up to this many.
 const MAX_WRITE_PAGES: usize = 64;
+
+/// Sync the data file after this many pages (1 MB). Commits wait for a sync of the WAL, and that
+/// one is slow for as long as a sync of the data file goes on.
+/// Fewer in unit tests, so that the simulation gets to flushes with several syncs.
+pub(crate) const PAGES_PER_SYNC: usize = if cfg!(test) { 16 } else { 256 };
+
+/// Up to this many (8 MB) if each sync takes long, no matter how little it writes.
+pub(crate) const MAX_PAGES_PER_SYNC: usize = 8 * PAGES_PER_SYNC;
 
 struct TlsInternalCache {
     store_id: u64,
@@ -928,9 +937,18 @@ impl PageCache {
     /// Write all dirty pages to the data file, in the order of their ids, and sync it. Pages may
     /// change in the meantime, and then stay dirty, but only one thread at a time may call this.
     ///
-    /// All pages stay dirty, and so in memory, if this fails: after a failed sync, the disk may
-    /// have any version of them.
-    pub fn flush_dirty(&self, io: &dyn StorageIo) -> Result<usize> {
+    /// Pages without a successful sync stay dirty, and so in memory, if this fails: after a failed
+    /// sync, the disk may have any version of them.
+    ///
+    /// The first sync covers up to `part` pages. After each sync, when its pages are not dirty any
+    /// more, `next_part` gets the time it took. It returns the size of the next part, or `None` to
+    /// stop there.
+    pub fn flush_dirty(
+        &self,
+        io: &dyn StorageIo,
+        mut part: usize,
+        next_part: impl Fn(Duration) -> Option<usize>,
+    ) -> Result<()> {
         let mut dirty: Vec<(PageId, Arc<Page>)> = Vec::new();
         for s in self.shards.iter() {
             let shard = s.0.read();
@@ -940,40 +958,52 @@ impl PageCache {
         dirty.sort_unstable_by_key(|(id, _)| *id);
 
         let mut buf = Vec::with_capacity(MAX_WRITE_PAGES * PAGE_SIZE);
-        for run in dirty.chunk_by(|(a, _), (b, _)| a + 1 == *b) {
-            for run in run.chunks(MAX_WRITE_PAGES) {
-                buf.clear();
-                for (_, page) in run {
-                    page.write_sealed(&mut buf);
+        let mut dirty = dirty.into_iter();
+        // Also sync if there is nothing: the caller may have written something itself.
+        loop {
+            // Let go of these at the end of the round: writers go on, and need the memory.
+            let pages: Vec<_> = dirty.by_ref().take(part).collect();
+            for run in pages.chunk_by(|(a, _), (b, _)| a + 1 == *b) {
+                for run in run.chunks(MAX_WRITE_PAGES) {
+                    buf.clear();
+                    for (_, page) in run {
+                        page.write_sealed(&mut buf);
+                    }
+                    io.write_at(run[0].0 * PAGE_SIZE as u64, &buf)?;
                 }
-                io.write_at(run[0].0 * PAGE_SIZE as u64, &buf)?;
             }
-        }
-        io.sync()?;
+            let start = Instant::now();
+            io.sync()?;
+            let took = start.elapsed();
 
-        for (id, page) in &dirty {
-            let mut shard = self.shard(*id).write();
-            let promote = if let Some(entry) = shard.pages.get_mut(id)
-                && entry.dirty
-                && Arc::ptr_eq(&entry.page, page)
-            {
-                entry.dirty = false;
-                self.count(1, -1);
-                Some(entry.freq.swap(0, Ordering::Relaxed) > 0)
-            } else {
-                None
-            };
-            if let Some(was_hot) = promote {
-                let target = if was_hot || shard.ghost.contains(*id) {
-                    Queue::Main
+            for (id, page) in &pages {
+                let mut shard = self.shard(*id).write();
+                let promote = if let Some(entry) = shard.pages.get_mut(id)
+                    && entry.dirty
+                    && Arc::ptr_eq(&entry.page, page)
+                {
+                    entry.dirty = false;
+                    self.count(1, -1);
+                    Some(entry.freq.swap(0, Ordering::Relaxed) > 0)
                 } else {
-                    Queue::Small
+                    None
                 };
-                shard.enqueue_clean(*id, target);
+                if let Some(was_hot) = promote {
+                    let target = if was_hot || shard.ghost.contains(*id) {
+                        Queue::Main
+                    } else {
+                        Queue::Small
+                    };
+                    shard.enqueue_clean(*id, target);
+                }
+            }
+            match next_part(took) {
+                Some(next) if dirty.len() > 0 => part = next,
+                _ => break,
             }
         }
         self.budget.make_room();
-        Ok(dirty.len())
+        Ok(())
     }
 }
 
@@ -991,6 +1021,10 @@ impl Drop for PageCache {
 pub(crate) mod tests {
     use super::*;
     use crate::io::SimIo;
+
+    pub(crate) fn flush_all(cache: &PageCache, io: &dyn StorageIo) -> Result<()> {
+        cache.flush_dirty(io, PAGES_PER_SYNC, |_| Some(PAGES_PER_SYNC))
+    }
 
     /// For a cache with a budget of its own, while nobody uses it.
     pub(crate) fn check_cache(cache: &PageCache) {
@@ -1055,7 +1089,7 @@ pub(crate) mod tests {
             page.set_payload_len(1);
             cache.put_dirty(pid, page);
         }
-        cache.flush_dirty(&io).unwrap();
+        flush_all(&cache, &io).unwrap();
         io
     }
 
@@ -1120,7 +1154,7 @@ pub(crate) mod tests {
         assert!((900..=1_000).contains(&counted(&budget).0));
         check_counts(&budget, &[&load, &other]);
 
-        load.flush_dirty(&io).unwrap();
+        flush_all(&load, &io).unwrap();
         assert_eq!(counted(&budget).1, 0);
         assert!((3_600..=4_000).contains(&counted(&budget).0));
         check_counts(&budget, &[&load, &other]);
@@ -1155,7 +1189,7 @@ pub(crate) mod tests {
                         }
                         // Only one thread at a time may write the pages of a cache.
                         if t < 2 && i % 500 == 0 {
-                            caches[t as usize].flush_dirty(io).unwrap();
+                            flush_all(&caches[t as usize], io).unwrap();
                         }
                         // 4 threads can be past the check at the same time.
                         // A flush can make all dirty pages clean at once.
@@ -1168,7 +1202,7 @@ pub(crate) mod tests {
         });
         check_counts(&budget, &[&caches[0], &caches[1]]);
         for cache in &caches {
-            cache.flush_dirty(&io).unwrap();
+            flush_all(cache, &io).unwrap();
         }
         check_counts(&budget, &[&caches[0], &caches[1]]);
         assert!(counted(&budget).0 <= 600);
@@ -1206,7 +1240,7 @@ pub(crate) mod tests {
                 cache.remove(pid);
                 cache.put_dirty(pid, Page::new(PageKind::Leaf, 1));
             }
-            cache.flush_dirty(&io).unwrap();
+            flush_all(&cache, &io).unwrap();
         }
         let queued = |s: &PaddedShard| {
             let shard = s.0.read();
