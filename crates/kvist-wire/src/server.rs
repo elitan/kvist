@@ -23,10 +23,10 @@ use kvist_sql::extensions::PREFIX_CAT_EXTENSION;
 use kvist_sql::time_zone::{SessionZone, use_zone};
 use kvist_sql::types::{check_int_range, encode_value};
 use kvist_sql::{
-    BranchTier, ChannelAction, ClientWait, ColumnInfo, CompiledFor, DataType, GlobalMemoryBudget,
-    Interrupt, PkUpdate, QueryResult, RowDecoder, RowStream, SESSION_TERMINATED, Session,
-    SessionLimits, SqlError, SqlResult, StatementCheckCache, TRANSACTION_TIMEOUT_MESSAGE,
-    TableSchema, Value, parse_one,
+    BranchTier, ChannelAction, ClientWait, ColumnInfo, CompiledFor, DataType, FastMultiPlan,
+    FastParams, GlobalMemoryBudget, Interrupt, PkUpdate, QueryResult, RowDecoder, RowStream,
+    SESSION_TERMINATED, Session, SessionLimits, SqlError, SqlResult, StatementCheckCache,
+    TRANSACTION_TIMEOUT_MESSAGE, TableSchema, Value, parse_one,
 };
 use kvist_store::{CommitEvent, KvistStore, LOCK_POLL};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -463,6 +463,7 @@ pub struct PgWireServer {
     admission_branch_id: Option<Arc<str>>,
     telemetry: Option<Arc<BranchTelemetry>>,
     drain: Drain,
+    fast_multi_enabled: bool,
 }
 
 /// Same as PostgreSQL's default `authentication_timeout`.
@@ -512,6 +513,7 @@ impl PgWireServer {
             admission_branch_id: None,
             telemetry: None,
             drain: Drain::default(),
+            fast_multi_enabled: true,
         }
     }
 
@@ -532,7 +534,15 @@ impl PgWireServer {
             admission_branch_id: None,
             telemetry: None,
             drain: Drain::default(),
+            fast_multi_enabled: true,
         }
+    }
+
+    /// Enable or disable multi-row `FastMultiPlan` shortcuts (used by differential tests).
+    #[doc(hidden)]
+    pub fn with_fast_multi(mut self, enabled: bool) -> Self {
+        self.fast_multi_enabled = enabled;
+        self
     }
 
     /// Wire a shared per-store `NotifyHub` onto this server (avoids duplicate listeners per branch).
@@ -735,6 +745,7 @@ impl PgWireServer {
         let admission_branch_id = self.admission_branch_id.clone();
         let telemetry = self.telemetry.clone();
         let drain = self.drain.clone();
+        let fast_multi_enabled = self.fast_multi_enabled;
         // Not in the task, or a drain could miss a connection that was just accepted.
         let connected = drain.connection();
         tokio::spawn(async move {
@@ -757,7 +768,8 @@ impl PgWireServer {
                 () = drain.login_cut_off() => Err(std::io::ErrorKind::ConnectionAborted.into()),
             };
             let res = match login {
-                Ok(Some(client)) => {
+                Ok(Some(mut client)) => {
+                    client.session.set_fast_multi_enabled(fast_multi_enabled);
                     let revocation = Revocation {
                         shutdown: shutdown_rx,
                         epoch: epoch_rx,
@@ -1083,35 +1095,42 @@ struct KeylessInsertPlan {
 #[allow(clippy::large_enum_variant)]
 enum FastPlan {
     PkSelect(PkSelectPlan),
+    MultiSelect(Box<FastMultiPlan>),
     PkUpdate(PkUpdatePlan),
     KeylessInsert(KeylessInsertPlan),
 }
 
 impl FastPlan {
+    #[cfg(test)]
     fn compile(
         session: &Session,
         stmt: &Statement,
         described: Option<&[ColumnInfo]>,
     ) -> Option<Self> {
+        Self::compile_with_params(session, stmt, described, &[])
+    }
+
+    fn compile_with_params(
+        session: &Session,
+        stmt: &Statement,
+        described: Option<&[ColumnInfo]>,
+        param_types: &[Option<DataType>],
+    ) -> Option<Self> {
         match stmt {
             Statement::Query(q) => {
-                let mut plan = compile_pk_select(session, q, described)?;
-                if let Some(cols) = plan.col_infos.as_mut() {
-                    session.name_types(stmt, &[], cols);
+                if let Some(mut plan) = compile_pk_select(session, q, described) {
+                    if let Some(cols) = plan.col_infos.as_mut() {
+                        session.name_types(stmt, &[], cols);
+                    }
+                    Some(Self::PkSelect(plan))
+                } else {
+                    FastMultiPlan::compile(session, stmt, q, described, param_types)
+                        .map(|p| Self::MultiSelect(Box::new(p)))
                 }
-                Some(Self::PkSelect(plan))
             }
             Statement::Update(upd) => compile_pk_update(session, upd).map(Self::PkUpdate),
             Statement::Insert(ins) => compile_keyless_insert(session, ins).map(Self::KeylessInsert),
             _ => None,
-        }
-    }
-
-    fn scope(&self) -> &PlanScope {
-        match self {
-            Self::PkSelect(p) => &p.scope,
-            Self::PkUpdate(p) => &p.scope,
-            Self::KeylessInsert(p) => &p.scope,
         }
     }
 
@@ -1123,20 +1142,94 @@ impl FastPlan {
         out: &mut BytesMut,
         permit: &mut Option<FastPermit<'a>>,
     ) -> SqlResult<Option<Affected>> {
-        if !session.allows_fast_path() || !self.scope().matches(session) {
+        if !session.allows_fast_path() {
             return Ok(None);
         }
         let written = match self {
-            Self::PkSelect(plan) => return plan.run(session, portal, out),
+            Self::PkSelect(plan) => {
+                if !plan.scope.matches(session) {
+                    return Ok(None);
+                }
+                return plan.run(session, portal, out);
+            }
+            Self::MultiSelect(plan) => return run_multi_select(plan, session, portal, out),
             Self::PkUpdate(plan) if session.allows_fast_write() => {
+                if !plan.scope.matches(session) {
+                    return Ok(None);
+                }
                 (plan.run(session, Some(portal), permit).await?).map(|n| ("UPDATE", n))
             }
             Self::KeylessInsert(plan) if session.allows_fast_write() => {
+                if !plan.scope.matches(session) {
+                    return Ok(None);
+                }
                 (plan.run(session, portal, permit).await?).map(|n| ("INSERT 0", n))
             }
             Self::PkUpdate(_) | Self::KeylessInsert(_) => return Ok(None),
         };
         Ok(written.map(|(tag, n)| complete(out, &format!("{tag} {n}"))))
+    }
+}
+
+#[inline(never)]
+fn run_multi_select(
+    plan: &FastMultiPlan,
+    session: &mut Session,
+    portal: &Portal,
+    out: &mut BytesMut,
+) -> SqlResult<Option<Affected>> {
+    let col_infos = plan.col_infos().unwrap_or(&portal.ps.cols);
+    let params = if portal.fast_i64_valid {
+        FastParams::Ints(&portal.fast_i64_params[..portal.param_count])
+    } else {
+        FastParams::Values(&portal.params)
+    };
+    let saved_len = out.len();
+    let _zone_guard = session.use_time_zone();
+    let res = plan.run(session, params, &portal.ps.param_types, |row| {
+        write_data_row(out, row, col_infos, &portal.result_formats)
+    });
+    match res {
+        Ok(Some(rows)) => {
+            const SELECT_TAGS: [&str; 21] = [
+                "SELECT 0",
+                "SELECT 1",
+                "SELECT 2",
+                "SELECT 3",
+                "SELECT 4",
+                "SELECT 5",
+                "SELECT 6",
+                "SELECT 7",
+                "SELECT 8",
+                "SELECT 9",
+                "SELECT 10",
+                "SELECT 11",
+                "SELECT 12",
+                "SELECT 13",
+                "SELECT 14",
+                "SELECT 15",
+                "SELECT 16",
+                "SELECT 17",
+                "SELECT 18",
+                "SELECT 19",
+                "SELECT 20",
+            ];
+            if let Some(tag) = SELECT_TAGS.get(rows as usize) {
+                write_command_complete(out, tag);
+            } else {
+                write_command_complete(out, &format!("SELECT {rows}"));
+            }
+            Ok(Some(Affected::returned(rows)))
+        }
+        Ok(None) => {
+            out.truncate(saved_len);
+            Ok(None)
+        }
+        Err(e) => {
+            out.truncate(saved_len);
+            session.fail_transaction();
+            Err(e)
+        }
     }
 }
 
@@ -1736,7 +1829,8 @@ impl PreparedStmt {
         scope: Option<PlanScope>,
         cols: Vec<ColumnInfo>,
     ) -> Self {
-        let fast_plan = FastPlan::compile(session, &source.stmt, Some(&cols));
+        let fast_plan =
+            FastPlan::compile_with_params(session, &source.stmt, Some(&cols), &source.param_types);
         let describe = scope.map(|scope| {
             let mut text_wire = BytesMut::new();
             write_description(&mut text_wire, &source.stmt, &cols, &[0]);
@@ -4410,7 +4504,10 @@ impl Connection {
                 .await?
         {
             drop(permit);
-            portal.run = Run::Done(matches!(plan, FastPlan::PkSelect(_)).then_some("SELECT 0"));
+            portal.run = Run::Done(
+                matches!(plan, FastPlan::PkSelect(_) | FastPlan::MultiSelect(_))
+                    .then_some("SELECT 0"),
+            );
             portal.clear_params();
             self.check_can_report()?;
             return Ok(done);

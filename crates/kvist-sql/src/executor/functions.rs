@@ -3579,6 +3579,7 @@ impl Session {
             notices: Arc::clone(&self.notices),
             defer_wal_sync: false,
             pending_wal_sync: None,
+            fast_multi_enabled: self.fast_multi_enabled,
         }))
     }
 
