@@ -123,3 +123,22 @@ fn scans_and_estimates_read_each_page_once() {
         assert_eq!(disks.reads(scan), 0, "scan, {rows} rows");
     }
 }
+
+/// The large column of these rows has its own pages.
+#[test]
+fn a_new_index_reads_only_its_columns() {
+    let disks = Disks::default();
+    let setup = "CREATE TABLE docs (id INT PRIMARY KEY, body TEXT, a INT);
+        INSERT INTO docs SELECT i, repeat('x', 100000), i % 7 FROM generate_series(1, 100) i;";
+    let store = disks.open();
+    (Session::new(store.clone(), "main").execute_sql(setup)).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+
+    let mut session = Session::new(disks.open(), "main");
+    let reads = disks.reads(|| {
+        let made = session.execute_sql("CREATE INDEX docs_id ON docs (id)");
+        drop(made.unwrap());
+    });
+    assert!(reads < 200, "{reads}");
+}

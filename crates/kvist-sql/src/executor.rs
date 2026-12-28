@@ -103,6 +103,7 @@ mod functions;
 mod hashed_rows;
 mod in_lookup;
 mod index_count;
+mod index_entries;
 mod join_groups;
 mod joined_table;
 mod joins;

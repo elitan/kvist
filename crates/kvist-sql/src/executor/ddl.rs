@@ -1720,6 +1720,24 @@ impl Session {
         })
     }
 
+    /// Check the name of a new index, and delete what is in its place. Returns those deletes.
+    fn start_index(
+        &self,
+        wb: &mut WriteBatch,
+        schema: &TableSchema,
+        idx: &IndexSchema,
+    ) -> SqlResult<WriteBatch> {
+        if self.relation_exists(&schema.schema, &idx.name)? || has_index(&schema.indexes, &idx.name)
+        {
+            return Err(SqlError::duplicate_table(&idx.name));
+        }
+        // An index that older versions forgot may have had the same id.
+        let mut forgotten = WriteBatch::new(&self.branch);
+        self.with_view(|v| delete_index_entries(v, &mut forgotten, schema.id, idx.id))?;
+        copy_ops(&forgotten, wb);
+        Ok(forgotten)
+    }
+
     /// Fill a new index with `rows` and add it to `schema`.
     fn build_index(
         &self,
@@ -1728,30 +1746,17 @@ impl Session {
         idx: IndexSchema,
         rows: &[(Vec<u8>, Vec<Value>)],
     ) -> SqlResult<()> {
-        if self.relation_exists(&schema.schema, &idx.name)? || has_index(&schema.indexes, &idx.name)
-        {
-            return Err(SqlError::duplicate_table(&idx.name));
-        }
+        let forgotten = self.start_index(wb, schema, &idx)?;
         self.with_view(|v| {
             // HNSW nodes link to nodes added before them.
             let mut ov = OverlayView::new(v);
-            // An index that older versions forgot may have had the same id.
-            let mut forgotten = WriteBatch::new(&self.branch);
-            delete_index_entries(v, &mut forgotten, schema.id, idx.id)?;
             ov.apply_batch(&forgotten);
-            copy_ops(&forgotten, wb);
             let mut seen = HashSet::new();
             for (rk, row) in rows {
                 self.interrupt.tick()?;
                 let key = unique_prefix(self, schema, &idx, &as_column_types(schema, row))?;
                 if key.is_some_and(|p| !seen.insert(p)) {
-                    let key = describe_index_key(self, schema, &idx, row)?;
-                    return Err(SqlError::Pg {
-                        code: "23505",
-                        message: format!("could not create unique index \"{}\"", idx.name),
-                    }
-                    .with_detail(format!("Key {key} is duplicated."))
-                    .on_constraint(schema, &idx.name));
+                    return Err(self.duplicate_key(schema, &idx, row)?);
                 }
                 let mut step = WriteBatch::new(&self.branch);
                 insert_single_index_entry(self, &ov, &mut step, schema, &idx, rk, row)?;
@@ -2778,8 +2783,14 @@ impl Session {
                 None => SqlError::feature_not_supported("rum indexes only cover tsvector values"),
             });
         }
-        let rows = self.table_rows(&schema)?;
-        self.build_index(&mut wb, &mut schema, idx, &rows)?;
+        if index_entries::is_simple(&schema, &idx) {
+            self.start_index(&mut wb, &schema, &idx)?;
+            self.add_index_entries(&mut wb, &schema, &idx)?;
+            schema.indexes.push(idx);
+        } else {
+            let rows = self.table_rows(&schema)?;
+            self.build_index(&mut wb, &mut schema, idx, &rows)?;
+        }
         save_table_to_batch(&mut wb, &schema)?;
         self.commit_or_stage(wb, Effects::redefining(&schema))?;
         Ok(QueryResult::empty("CREATE INDEX"))

@@ -2582,6 +2582,10 @@ impl WriteBatch {
         self
     }
 
+    pub fn reserve(&mut self, additional: usize) {
+        self.ops.reserve(additional);
+    }
+
     pub fn put(&mut self, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> &mut Self {
         let key = key.into();
         let value = value.into();
