@@ -12,13 +12,13 @@ use std::time::Duration;
 use parking_lot::{Mutex, MutexGuard, ReentrantMutex, RwLock, RwLockReadGuard};
 
 use crate::btree::{
-    BTreeCursor, DiffEntry, DiffRange, DiffStats, Difference, MergeConflict, PageAlloc, Shorten,
-    TreeCheck, btree_bulk_put_sorted, btree_collect_range_subtrees, btree_count_exclusive_pages,
-    btree_delete, btree_diff, btree_estimate_range, btree_flatten_if_high,
-    btree_for_each_difference, btree_for_each_range, btree_for_each_range_rev, btree_get,
-    btree_get_with, btree_is_short_scan, btree_put, btree_range_limit, btree_range_rev_limit,
-    btree_rough_range_size, btree_split_keys, btree_three_way_merge, collect_reachable_pages,
-    read_meta_blob,
+    BTreeCursor, DiffEntry, DiffRange, DiffStats, Difference, Gap, MergeConflict, PageAlloc,
+    Shorten, TreeCheck, btree_bulk_put_sorted, btree_collect_range_subtrees,
+    btree_count_exclusive_pages, btree_delete, btree_diff, btree_estimate_range,
+    btree_flatten_if_high, btree_for_each_difference, btree_for_each_range,
+    btree_for_each_range_rev, btree_get, btree_get_ascending, btree_get_with, btree_is_short_scan,
+    btree_put, btree_range_limit, btree_range_rev_limit, btree_rough_range_size, btree_split_keys,
+    btree_three_way_merge, collect_reachable_pages, read_meta_blob,
 };
 use crate::cache::{CacheBudget, FxHashMap, PageCache};
 use crate::checkpoint::{ChainStart, Checkpointer, MetaWriter};
@@ -2547,6 +2547,7 @@ impl WriteBatch {
             }
             same
         });
+        let mut gap = Gap::default();
         let mut changes_nothing = |op: &KvOp| {
             if !is_checked(op.key())? {
                 return Ok(false);
@@ -2557,7 +2558,7 @@ impl WriteBatch {
             };
             let is_same = |old: &[u8]| new.is_some_and(|new| new == old);
             let (io, cache) = (&*base.shared.data_io, &base.shared.cache);
-            let same = btree_get_with(io, cache, base.root_page, key, is_same)?;
+            let same = btree_get_ascending(io, cache, base.root_page, key, &mut gap, is_same)?;
             Ok(same.unwrap_or(new.is_none()))
         };
         let mut res = Ok(());

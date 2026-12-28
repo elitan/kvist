@@ -652,9 +652,70 @@ fn compute_internal_hash(io: &dyn StorageIo, cache: &PageCache, page: &Page) -> 
 pub fn btree_get_with<R>(
     io: &dyn StorageIo,
     cache: &PageCache,
+    root: PageId,
+    key: &[u8],
+    f: impl FnOnce(&[u8]) -> R,
+) -> Result<Option<R>> {
+    get_and_pass(io, cache, root, key, f, |_, _| {})
+}
+
+/// The keys from one that a tree does not have up to the next one it may have.
+#[derive(Default)]
+pub struct Gap {
+    /// None if there are no more keys.
+    end: Option<Vec<u8>>,
+    is_known: bool,
+    #[cfg(debug_assertions)]
+    last_key: Vec<u8>,
+}
+
+/// Like [`btree_get_with`], for keys that are looked up in ascending order in the same tree: those
+/// in the gap that the lookup before has found are not in the tree either.
+pub fn btree_get_ascending<R>(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+    key: &[u8],
+    gap: &mut Gap,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Result<Option<R>> {
+    #[cfg(debug_assertions)]
+    {
+        debug_assert!(*gap.last_key <= *key, "the keys must be in order");
+        gap.last_key = key.to_vec();
+    }
+    if gap.is_known && gap.end.as_deref().is_none_or(|end| key < end) {
+        return Ok(None);
+    }
+    let mut end = gap.end.take();
+    let mut has_end = false;
+    // Every key or separator is closer than the one before.
+    let found = get_and_pass(io, cache, root, key, f, |page, idx| {
+        if idx < page.entry_count() {
+            let next = match page.kind() {
+                PageKind::Leaf => page.leaf_key(idx),
+                _ => page.internal_key(idx),
+            };
+            let end = end.get_or_insert_default();
+            end.clear();
+            end.extend_from_slice(next);
+            has_end = true;
+        }
+    })?;
+    gap.end = end.filter(|_| has_end);
+    gap.is_known = found.is_none();
+    Ok(found)
+}
+
+/// Calls `pass` with the pages on the way to `key` and the index of their first entry after it, but
+/// not with the leaf if that has the key.
+fn get_and_pass<R>(
+    io: &dyn StorageIo,
+    cache: &PageCache,
     mut root: PageId,
     key: &[u8],
     f: impl FnOnce(&[u8]) -> R,
+    mut pass: impl FnMut(&Page, usize),
 ) -> Result<Option<R>> {
     if root == 0 {
         return Ok(None);
@@ -684,10 +745,14 @@ pub fn btree_get_with<R>(
                         } => Step::FoundOverflow(total_len, first_page),
                     }
                 }
-                Err(_) => Step::NotFound,
+                Err(idx) => {
+                    pass(page, idx);
+                    Step::NotFound
+                }
             },
             PageKind::Internal => {
-                let (_, child) = page.internal_find_child(key);
+                let (idx, child) = page.internal_find_child(key);
+                pass(page, idx);
                 Step::Next(child)
             }
             other => Step::Corrupt(other),
