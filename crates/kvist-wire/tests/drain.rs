@@ -185,9 +185,14 @@ async fn the_goodbye_arrives_even_if_the_client_sends_something() {
     let len = raw.read(&mut answer).await.unwrap();
     assert!(len > 0);
     tokio::time::sleep(NEW_CLIENT_GRACE).await;
+    // A valid Query larger than one read, so 57P01 arrives whether the server drains or reads first.
+    let mut query = Vec::with_capacity(100_032);
+    let sql = format!("SELECT 1 -- {}\0", "a".repeat(100_000));
+    query.push(b'Q');
+    query.extend_from_slice(&((sql.len() + 4) as u32).to_be_bytes());
+    query.extend_from_slice(sql.as_bytes());
     server.drain.start();
-    // More than the server reads at once.
-    let _ = raw.write_all(&[b'Q'; 100_000]).await;
+    let _ = raw.write_all(&query).await;
     let mut rest = Vec::new();
     raw.read_to_end(&mut rest).await.unwrap();
     let rest = String::from_utf8_lossy(&rest);
