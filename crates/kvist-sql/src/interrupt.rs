@@ -49,6 +49,15 @@ pub struct Interrupt {
     client_interval: AtomicU64,
     /// Milliseconds since `epoch()`, 0 = never.
     next_look: AtomicU64,
+    /// What happens while the next commit is applied.
+    #[cfg(test)]
+    pub(crate) in_commit: Mutex<Option<InCommit>>,
+}
+
+#[cfg(test)]
+pub(crate) enum InCommit {
+    Timeout,
+    LookForClient,
 }
 
 thread_local! {
@@ -275,6 +284,17 @@ impl Interrupt {
             return self.look_for_client(now);
         }
         Ok(())
+    }
+
+    /// Like `check`, while the store applies the commit of the statement.
+    pub(crate) fn check_commit(&self) -> SqlResult<()> {
+        #[cfg(test)]
+        match self.in_commit.lock().unwrap().take() {
+            Some(InCommit::Timeout) => self.deadline.store(1, Ordering::Relaxed),
+            Some(InCommit::LookForClient) => self.next_look.store(1, Ordering::Relaxed),
+            None => {}
+        }
+        self.check()
     }
 
     #[cold]

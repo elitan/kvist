@@ -1377,7 +1377,9 @@ pub fn index_entry_row_key(entry: &[u8], columns: usize) -> SqlResult<&[u8]> {
 /// Counters and states of sequences. Concurrent writers never conflict on them: the larger value
 /// or later state wins.
 pub fn is_counter_key(key: &[u8]) -> bool {
-    key.starts_with(PREFIX_CAT_SEQ) || key == next_table_id_key()
+    // This is asked for every key that is written: do not build the other key for each.
+    key.starts_with(PREFIX_CAT_SEQ)
+        || key.starts_with(PREFIX_CAT_META) && key == next_table_id_key()
 }
 
 /// Table id embedded in a row key.

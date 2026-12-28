@@ -690,7 +690,7 @@ mod tests {
             "CREATE TABLE o (id INT PRIMARY KEY, n INT); INSERT INTO o SELECT g, g % 1000 FROM generate_series(1, 40000) g",
         )
         .unwrap();
-        for rows in [24000, 36000] {
+        for rows in [24000, 32000] {
             s.execute_sql(&format!(
                 "DROP TABLE IF EXISTS k; CREATE TABLE k (id INT PRIMARY KEY, n INT);
                  INSERT INTO k SELECT g, g FROM generate_series(1, {rows}) g; CREATE INDEX ON k (n)"
@@ -713,7 +713,7 @@ mod tests {
         }
         // Too many to start with, even if none of them is wanted. So it runs for rows first, and what
         // the first attempt may read does not matter.
-        s.execute_sql("INSERT INTO k SELECT g, g FROM generate_series(36001, 60000) g")
+        s.execute_sql("INSERT INTO k SELECT g, g FROM generate_series(32001, 60000) g")
             .unwrap();
         let k = s.load_table_cached("k").unwrap().unwrap().id;
         for (key, tables) in [("k.n", 1), ("k.n + 0", 3)] {
@@ -736,7 +736,7 @@ mod tests {
         let mut s = with_tables();
         s.execute_sql(
             "CREATE TABLE l (id INT PRIMARY KEY, n INT); INSERT INTO l SELECT g, g FROM generate_series(1, 10000) g;
-             CREATE TABLE m (id INT PRIMARY KEY, n INT); INSERT INTO m SELECT g, 2 * g FROM generate_series(1, 160000) g;
+             CREATE TABLE m (id INT PRIMARY KEY, n INT); INSERT INTO m SELECT g, 2 * g FROM generate_series(1, 100000) g;
              CREATE INDEX ON m (n)",
         )
         .unwrap();
@@ -762,7 +762,7 @@ mod tests {
             assert_eq!(res[0].rows[0][0], Value::Int64(want), "{sql}");
             // The threads read `m` for the set, too.
             let of_l: Vec<_> = (FOUND.take().into_iter())
-                .filter(|f| *f != (160_000, true))
+                .filter(|f| *f != (100_000, true))
                 .collect();
             assert_eq!(of_l, Vec::from_iter(found), "{sql}");
             let (rows, scanned) = subquery::READS.take();

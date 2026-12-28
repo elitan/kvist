@@ -900,7 +900,7 @@ mod tests {
             ),
             // The value of the subquery is where the first try starts.
             (
-                format!("o.at <= (SELECT 10000) AND EXISTS (SELECT 1 FROM tags t {of_order})"),
+                format!("o.at <= (SELECT 15000) AND EXISTS (SELECT 1 FROM tags t {of_order})"),
                 &[20, 301],
                 1_000,
             ),

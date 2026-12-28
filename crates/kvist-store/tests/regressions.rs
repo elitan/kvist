@@ -148,6 +148,73 @@ fn net_changes_have_the_same_effect_as_the_whole_batch() {
     }
 }
 
+/// Keys in a gap of the tree are not looked up one by one.
+#[test]
+fn net_changes_are_those_against_the_snapshot() {
+    let store = mem();
+    let mut seed = 5u64;
+    let mut random = |n: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % n
+    };
+    // Of 60,000 keys the tree has some alone, some in rows of 30, and none from 20,000 to 30,000.
+    let has = |i: u64| {
+        (i.is_multiple_of(97) || (i / 30).is_multiple_of(7)) && !(20_000..30_000).contains(&i)
+    };
+    let key = |i: u64| (i * 2).to_be_bytes().to_vec();
+    let mut rows = WriteBatch::new("main");
+    for i in (0..60_000).filter(|i| has(*i)) {
+        rows.put(key(i), vec![b'v'; 60]);
+    }
+    store.create_branch("empty", "main").unwrap();
+    store.commit(rows).unwrap();
+    for round in 0..300 {
+        let base = ["main", "empty"][usize::from(round % 50 == 0)];
+        let before = store.read_branch(base).unwrap();
+        let mut batch = WriteBatch::new("main");
+        for _ in 0..1 + random(4) {
+            let (start, step) = (random(130_000), [1, 2, 3, 200, 5_000][random(5) as usize]);
+            for i in 0..random(400) {
+                let key = (start + i * step).to_be_bytes().to_vec();
+                match random(8) {
+                    0 => batch.delete(key),
+                    1..4 => batch.put(key, vec![b'v'; 60]),
+                    _ => batch.put(key, "new"),
+                };
+            }
+        }
+        // Later commits do not matter: what is left out is compared with the snapshot.
+        let mut later = WriteBatch::new("main");
+        for _ in 0..50 {
+            let i = random(60_000);
+            match random(2) {
+                0 => later.delete(key(i)),
+                _ => later.put(key(i), vec![b'v'; 60]),
+            };
+        }
+        store.commit(later).unwrap();
+
+        let last: std::collections::BTreeMap<_, _> = (batch.ops().iter())
+            .map(|op| match op {
+                KvOp::Put { key, value } => (key.clone(), Some(value.clone())),
+                KvOp::Delete { key } => (key.clone(), None),
+            })
+            .collect();
+        let expected: Vec<_> = last
+            .into_iter()
+            .filter(|(k, new)| k[7] % 5 == 0 || before.get(k).unwrap() != *new)
+            .collect();
+        let net = batch.net_changes(&before, |k| Ok::<_, StoreError>(k[7] % 5 != 0));
+        let net: Vec<_> = (net.unwrap().into_ops().into_iter())
+            .map(|op| match op {
+                KvOp::Put { key, value } => (key, Some(value)),
+                KvOp::Delete { key } => (key, None),
+            })
+            .collect();
+        assert!(net == expected, "round {round}");
+    }
+}
+
 /// The free list written by a checkpoint used to contain the pages holding that same checkpoint.
 #[test]
 fn checkpoint_metadata_is_not_on_its_own_free_list() {

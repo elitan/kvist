@@ -232,8 +232,9 @@ fn random_writes_match_a_btreemap() {
             let mut wb = WriteBatch::new("main");
             // Grow, shrink, and sometimes remove everything.
             let deletes = [0.1, 0.5, 0.9, 1.0][step / 6 % 4];
-            // 128 writes or more are loaded in bulk.
-            let writes = *[1, 5, 60, 128, 300].choose(&mut rng).unwrap();
+            let writes = *[1, 5, 60, 128, 300, 1_000].choose(&mut rng).unwrap();
+            // 128 writes or more are loaded in bulk, if none of them is a delete.
+            let deletes = if rng.random_bool(0.5) { 0.0 } else { deletes };
             for _ in 0..writes {
                 next += 1;
                 if rng.random_bool(deletes) {
@@ -274,6 +275,100 @@ fn random_writes_match_a_btreemap() {
             };
             check_reads(&store, &expected, &mut rng, &probe, &ctx);
         }
+    }
+}
+
+/// The same writes in bulk, and one after the other: that is what happens if there is a delete.
+#[test]
+fn bulk_loads_write_no_more_pages_than_single_writes() {
+    let key = |i: u32| (i * 8).to_be_bytes().to_vec();
+    let load = |keys: &[u32], in_bulk: bool| {
+        let store = Disks::new().open();
+        let mut rows = WriteBatch::new("main");
+        for i in 0..40_000 {
+            rows.put(key(i), [1; 60]);
+        }
+        store.commit(rows).unwrap();
+        // The old rows stay, so that every page of the new ones counts.
+        store.create_branch("old", "main").unwrap();
+        let before = store.audit().unwrap().live;
+        let mut new = WriteBatch::new("main");
+        for k in keys {
+            new.put(k.to_be_bytes(), [2; 60]);
+        }
+        if !in_bulk {
+            new.delete("nothing");
+        }
+        store.commit(new).unwrap();
+        audit(&store, &format!("{} keys, {in_bulk}", keys.len()));
+        (store.audit().unwrap().live - before, dump(&store, "main"))
+    };
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut random = |n: usize, among: u32| {
+        let mut keys: Vec<u32> = (0..n).map(|_| rng.random_range(0..among)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    };
+    // Spread over the whole tree, a few in each leaf, more than fit in the leaves, and only new
+    // ones in one place.
+    let cases = [
+        (random(128, 320_000), 1.0),
+        (random(1_000, 320_000), 1.0),
+        (random(4_000, 320_000), 1.0),
+        (random(100_000, 320_000), 1.0),
+        ((0..7).map(|i| 160_001 + i).collect(), 1.0),
+        ((160_001..180_000).filter(|i| i % 8 != 0).collect(), 0.65),
+        ((400_000..420_000).chain([1]).collect(), 0.65),
+    ];
+    for (keys, most) in cases {
+        let ((bulk, rows), (single, expected)) = (load(&keys, true), load(&keys, false));
+        let ctx = format!("{} keys: {bulk} pages, not {single}", keys.len());
+        assert!(rows == expected, "{ctx}");
+        assert!(bulk as f64 <= single as f64 * most, "{ctx}");
+        println!("{ctx}");
+    }
+}
+
+/// A commit that is stopped halfway leaves nothing behind, neither in the tree nor in the log.
+#[test]
+fn a_bulk_load_can_be_stopped() {
+    let disks = Disks::new();
+    let mut store = disks.open();
+    let row = |i: u32| (i.to_be_bytes().to_vec(), vec![3; 50]);
+    let mut expected = Map::new();
+    let mut rows = WriteBatch::new("main");
+    for (k, v) in (0..5_000).map(|i| row(i * 10)) {
+        rows.put(k.clone(), v.clone());
+        expected.insert(k, v);
+    }
+    store.commit(rows).unwrap();
+    let before = store.audit().unwrap().live;
+    // In one place, spread over the tree, and after its end. Large values have their own pages.
+    let loads: [fn(u32) -> u32; 3] = [|i| 20_001 + i, |i| i * 9 + 1, |i| 90_000 + i];
+    for (n, (load, is_large)) in (loads.into_iter())
+        .flat_map(|load| [(load, false), (load, true)])
+        .enumerate()
+    {
+        for looks in [0, 1, 7, 40] {
+            let looked = std::sync::atomic::AtomicU32::new(0);
+            let mut new = WriteBatch::new("main");
+            for i in 0..5_000 {
+                let len = if is_large && i % 3 == 0 { 9_000 } else { 50 };
+                new.put(row(load(i)).0, vec![4; len]);
+            }
+            let new = new.stop_if(move || {
+                looked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= looks
+            });
+            let res = store.commit(new);
+            assert!(matches!(res, Err(StoreError::Stopped)), "{n}, {looks}");
+            audit(&store, &format!("{n}, {looks}"));
+            assert_eq!(store.audit().unwrap().live, before, "{n}, {looks}");
+        }
+        same(&dump(&store, "main"), &expected, "stopped");
+        drop(store);
+        store = disks.open();
+        same(&dump(&store, "main"), &expected, "after a restart");
     }
 }
 

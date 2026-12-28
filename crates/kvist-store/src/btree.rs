@@ -130,6 +130,8 @@ pub struct PageAlloc<'a> {
     pub staged: FxHashMap<PageId, Page>,
     pub defer_hashes: bool,
     pub skip_hashes: bool,
+    /// Asked now and then during a long change, which fails if this returns true.
+    pub stop: Option<&'a dyn Fn() -> bool>,
     /// Whether values may need [`Self::release_overflow`].
     wrote_overflow: bool,
 }
@@ -152,6 +154,7 @@ impl<'a> PageAlloc<'a> {
             staged: FxHashMap::with_hasher(FxBuildHasher),
             defer_hashes: false,
             skip_hashes: false,
+            stop: None,
             wrote_overflow: false,
         }
     }
@@ -166,6 +169,13 @@ impl<'a> PageAlloc<'a> {
         };
         self.owned_in_tx.insert(pid);
         pid
+    }
+
+    fn check_stop(&self) -> Result<()> {
+        match self.stop.is_some_and(|stop| stop()) {
+            true => Err(StoreError::Stopped),
+            false => Ok(()),
+        }
     }
 
     /// Make a page reusable that this transaction allocated and does not need after all. Does
@@ -318,6 +328,23 @@ impl<'a> PageAlloc<'a> {
             }
             _ => Ok(self.staged.get(&pid).unwrap().subtree_hash()),
         }
+    }
+
+    /// The value of a new entry in a leaf.
+    fn new_value<'v>(&mut self, key: &[u8], value: &'v [u8]) -> Result<LeafValueRef<'v>> {
+        if key.len() > MAX_KEY_LEN {
+            return Err(StoreError::KeyTooLarge {
+                len: key.len(),
+                max: MAX_KEY_LEN,
+            });
+        }
+        if value.len() <= MAX_INLINE_VAL_LEN {
+            return Ok(LeafValueRef::Inline(value));
+        }
+        Ok(LeafValueRef::Overflow {
+            total_len: value.len() as u32,
+            first_page: self.write_overflow(value),
+        })
     }
 
     pub fn write_overflow(&mut self, bytes: &[u8]) -> PageId {
@@ -652,9 +679,70 @@ fn compute_internal_hash(io: &dyn StorageIo, cache: &PageCache, page: &Page) -> 
 pub fn btree_get_with<R>(
     io: &dyn StorageIo,
     cache: &PageCache,
+    root: PageId,
+    key: &[u8],
+    f: impl FnOnce(&[u8]) -> R,
+) -> Result<Option<R>> {
+    get_and_pass(io, cache, root, key, f, |_, _| {})
+}
+
+/// The keys from one that a tree does not have up to the next one it may have.
+#[derive(Default)]
+pub struct Gap {
+    /// None if there are no more keys.
+    end: Option<Vec<u8>>,
+    is_known: bool,
+    #[cfg(debug_assertions)]
+    last_key: Vec<u8>,
+}
+
+/// Like [`btree_get_with`], for keys that are looked up in ascending order in the same tree: those
+/// in the gap that the lookup before has found are not in the tree either.
+pub fn btree_get_ascending<R>(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+    key: &[u8],
+    gap: &mut Gap,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Result<Option<R>> {
+    #[cfg(debug_assertions)]
+    {
+        debug_assert!(*gap.last_key <= *key, "the keys must be in order");
+        gap.last_key = key.to_vec();
+    }
+    if gap.is_known && gap.end.as_deref().is_none_or(|end| key < end) {
+        return Ok(None);
+    }
+    let mut end = gap.end.take();
+    let mut has_end = false;
+    // Every key or separator is closer than the one before.
+    let found = get_and_pass(io, cache, root, key, f, |page, idx| {
+        if idx < page.entry_count() {
+            let next = match page.kind() {
+                PageKind::Leaf => page.leaf_key(idx),
+                _ => page.internal_key(idx),
+            };
+            let end = end.get_or_insert_default();
+            end.clear();
+            end.extend_from_slice(next);
+            has_end = true;
+        }
+    })?;
+    gap.end = end.filter(|_| has_end);
+    gap.is_known = found.is_none();
+    Ok(found)
+}
+
+/// Calls `pass` with the pages on the way to `key` and the index of their first entry after it, but
+/// not with the leaf if that has the key.
+fn get_and_pass<R>(
+    io: &dyn StorageIo,
+    cache: &PageCache,
     mut root: PageId,
     key: &[u8],
     f: impl FnOnce(&[u8]) -> R,
+    mut pass: impl FnMut(&Page, usize),
 ) -> Result<Option<R>> {
     if root == 0 {
         return Ok(None);
@@ -684,10 +772,14 @@ pub fn btree_get_with<R>(
                         } => Step::FoundOverflow(total_len, first_page),
                     }
                 }
-                Err(_) => Step::NotFound,
+                Err(idx) => {
+                    pass(page, idx);
+                    Step::NotFound
+                }
             },
             PageKind::Internal => {
-                let (_, child) = page.internal_find_child(key);
+                let (idx, child) = page.internal_find_child(key);
+                pass(page, idx);
                 Step::Next(child)
             }
             other => Step::Corrupt(other),
@@ -1451,21 +1543,7 @@ pub fn btree_put(
     key: &[u8],
     value: &[u8],
 ) -> Result<PageId> {
-    if key.len() > MAX_KEY_LEN {
-        return Err(StoreError::KeyTooLarge {
-            len: key.len(),
-            max: MAX_KEY_LEN,
-        });
-    }
-    let val_ref = if value.len() <= MAX_INLINE_VAL_LEN {
-        LeafValueRef::Inline(value)
-    } else {
-        let first_page = alloc.write_overflow(value);
-        LeafValueRef::Overflow {
-            total_len: value.len() as u32,
-            first_page,
-        }
-    };
+    let val_ref = alloc.new_value(key, value)?;
 
     if root == 0 {
         let pid = alloc.alloc_page();
@@ -1554,28 +1632,15 @@ fn build_sorted_subtree(
     let mut cur_first_key: Option<Vec<u8>> = None;
 
     for &(k, v) in sorted_kvs {
-        if k.len() > MAX_KEY_LEN {
-            return Err(StoreError::KeyTooLarge {
-                len: k.len(),
-                max: MAX_KEY_LEN,
-            });
-        }
-        let val_owned = if v.len() <= MAX_INLINE_VAL_LEN {
-            LeafValueOwned::Inline(v.to_vec())
-        } else {
-            let first_page = alloc.write_overflow(v);
-            LeafValueOwned::Overflow {
-                total_len: v.len() as u32,
-                first_page,
-            }
-        };
-        if !cur_leaf.leaf_put(k, &val_owned) {
+        let val = alloc.new_value(k, v)?;
+        if !cur_leaf.leaf_put_ref(k, val.clone()) {
+            alloc.check_stop()?;
             // Flush full leaf
             let pid = alloc.alloc_page();
             alloc.store_page(pid, cur_leaf)?;
             level.push((cur_first_key.take().unwrap(), pid));
             cur_leaf = Page::new(PageKind::Leaf, alloc.tx_id);
-            let ok = cur_leaf.leaf_put(k, &val_owned);
+            let ok = cur_leaf.leaf_put_ref(k, val);
             assert!(ok, "single entry must fit in fresh leaf");
         }
         if cur_first_key.is_none() {
@@ -1870,9 +1935,10 @@ fn split_internal_entries(
 /// When inserting a large batch of strictly-ascending new keys beyond the current tree's max key
 /// (e.g. `COPY FROM STDIN` or bulk `INSERT` into a new table), packs 96%-full leaves bottom-up
 /// in ONE linear pass and splices into `root` in O(log N) — 50x faster than per-key `btree_put`!
+/// Otherwise it goes once through the part of the tree that changes, see [`put_run`].
 pub fn btree_bulk_put_sorted(
     alloc: &mut PageAlloc<'_>,
-    mut root: PageId,
+    root: PageId,
     sorted_kvs: &[(&[u8], &[u8])],
 ) -> Result<PageId> {
     if sorted_kvs.is_empty() {
@@ -1893,11 +1959,316 @@ pub fn btree_bulk_put_sorted(
         let hl = btree_height(alloc, root)?;
         return btree_concat_disjoint(alloc, root, hl, bulk_root, hr, sorted_kvs[0].0.to_vec());
     }
-    // General fallback when keys overlap existing entries
-    for &(k, v) in sorted_kvs {
-        root = btree_put(alloc, root, k, v)?;
+    let pages = put_run(alloc, (root, 0), sorted_kvs)?;
+    Ok(build_internal_levels(alloc, pages)?.0)
+}
+
+/// Pages next to each other, with their first keys. That of the first page may be missing.
+type Pages = Vec<(Vec<u8>, PageId)>;
+
+/// Divides entries among pages. If they fit into one or two, that is what a split does. More pages
+/// come from many new keys next to each other: those are filled, with some room for later keys.
+struct Filling {
+    /// Bytes of all entries from this page on.
+    left: usize,
+    /// Bytes of the entries in this page.
+    used: usize,
+    target: usize,
+}
+
+impl Filling {
+    const CAPACITY: usize = PAGE_SIZE - HEADER_SIZE;
+    const FULL: usize = Self::CAPACITY * 90 / 100;
+
+    fn new(bytes: usize) -> Self {
+        let mut first = Self {
+            left: bytes,
+            used: 0,
+            target: 0,
+        };
+        first.start_page(0);
+        first
     }
-    Ok(root)
+
+    /// `promoted` bytes go to the page above, and not into the next one.
+    fn start_page(&mut self, promoted: usize) {
+        self.left -= self.used + promoted;
+        self.used = 0;
+        self.target = if self.left <= Self::CAPACITY {
+            Self::CAPACITY
+        } else if self.left <= 2 * Self::FULL {
+            self.left / 2
+        } else {
+            Self::FULL
+        };
+    }
+
+    /// Does the next entry still belong into this page?
+    fn has_room(&self, bytes: usize) -> bool {
+        let with = self.used + bytes;
+        let is_closer = with.abs_diff(self.target) < self.used.abs_diff(self.target);
+        self.used == 0 || with <= Self::CAPACITY && is_closer
+    }
+}
+
+/// The entries of a leaf together with a run of new ones, in order.
+#[derive(Clone)]
+struct Merged<'a> {
+    page: &'a Page,
+    idx: usize,
+    run: &'a [(&'a [u8], &'a [u8])],
+}
+
+enum MergedEntry<'a> {
+    Old(&'a [u8], LeafValueRef<'a>),
+    New(&'a [u8], &'a [u8]),
+}
+
+impl MergedEntry<'_> {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Old(key, val) => Page::leaf_cell_size_ref(key.len(), val) + 2,
+            Self::New(key, val) => new_entry_bytes(key, val),
+        }
+    }
+}
+
+fn new_entry_bytes(key: &[u8], val: &[u8]) -> usize {
+    9 + key.len() + inline_len(val)
+}
+
+/// How many bytes of a new value are in the leaf.
+fn inline_len(val: &[u8]) -> usize {
+    match val.len() {
+        len @ ..=MAX_INLINE_VAL_LEN => len,
+        _ => 8,
+    }
+}
+
+impl<'a> Iterator for Merged<'a> {
+    type Item = MergedEntry<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let has_old = self.idx < self.page.entry_count();
+        if let Some((&(key, val), rest)) = self.run.split_first() {
+            let order = match has_old {
+                true => self.page.leaf_key(self.idx).cmp(key),
+                false => Ordering::Greater,
+            };
+            if order != Ordering::Less {
+                self.run = rest;
+                self.idx += usize::from(order == Ordering::Equal);
+                return Some(MergedEntry::New(key, val));
+            }
+        }
+        has_old.then(|| {
+            self.idx += 1;
+            let (key, val) = self.page.leaf_entry(self.idx - 1);
+            MergedEntry::Old(key, val)
+        })
+    }
+}
+
+/// Put a sorted run of different keys into the subtree `pid`, and return what takes its place. Every
+/// page that changes is written once, and pages without new keys are not read.
+///
+/// A transaction can do this only once: values that it wrote before would not be given back.
+fn put_run(
+    alloc: &mut PageAlloc<'_>,
+    (pid, height): (PageId, usize),
+    run: &[(&[u8], &[u8])],
+) -> Result<Pages> {
+    if let [(key, value)] = run {
+        return put_one(alloc, (pid, height), key, value);
+    }
+    check_height(pid, height)?;
+    let (new_pid, page) = alloc.cow_page(pid)?;
+    match page.kind() {
+        PageKind::Leaf => put_run_in_leaf(alloc, new_pid, page, run),
+        PageKind::Internal => put_run_below(alloc, (new_pid, height), page, run),
+        other => Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
+    }
+}
+
+#[inline(never)]
+fn put_one(
+    alloc: &mut PageAlloc<'_>,
+    subtree: (PageId, usize),
+    key: &[u8],
+    value: &[u8],
+) -> Result<Pages> {
+    let val = alloc.new_value(key, value)?;
+    Ok(match put_recursive(alloc, subtree, key, val)? {
+        PutResult::Updated(pid) => vec![(Vec::new(), pid)],
+        PutResult::Split {
+            left,
+            sep_key,
+            right,
+        } => vec![(Vec::new(), left), (sep_key, right)],
+    })
+}
+
+#[inline(never)]
+fn put_run_in_leaf(
+    alloc: &mut PageAlloc<'_>,
+    new_pid: PageId,
+    mut page: Page,
+    run: &[(&[u8], &[u8])],
+) -> Result<Pages> {
+    let bytes = |(k, v): &(&[u8], &[u8])| new_entry_bytes(k, v);
+    let mut new_bytes: usize = run.iter().map(bytes).sum();
+    if new_bytes > page.free_space() && run.len() <= page.entry_count() {
+        // Values that are not longer than the old ones take their place.
+        let is_added = |(k, v): &&(&[u8], &[u8])| !page.leaf_can_replace(k, inline_len(v));
+        new_bytes = run.iter().filter(is_added).map(bytes).sum();
+    }
+    if new_bytes <= page.free_space() {
+        for (key, value) in run {
+            let val = alloc.new_value(key, value)?;
+            let ok = page.leaf_put_ref(key, val);
+            assert!(ok, "the leaf has enough room");
+        }
+        alloc.store_page(new_pid, page)?;
+        return Ok(vec![(Vec::new(), new_pid)]);
+    }
+    let entries = Merged {
+        page: &page,
+        idx: 0,
+        run,
+    };
+    let mut filling = Filling::new(entries.clone().map(|e| e.bytes()).sum());
+    let mut pages = Pages::new();
+    let (mut first_key, mut pid) = (Vec::new(), new_pid);
+    let mut leaf = Page::new(PageKind::Leaf, alloc.tx_id);
+    for entry in entries {
+        let bytes = entry.bytes();
+        let (key, val) = match entry {
+            MergedEntry::Old(key, val) => (key, val),
+            MergedEntry::New(key, value) => (key, alloc.new_value(key, value)?),
+        };
+        if !filling.has_room(bytes) {
+            alloc.check_stop()?;
+            let full = std::mem::replace(&mut leaf, Page::new(PageKind::Leaf, alloc.tx_id));
+            alloc.store_page(pid, full)?;
+            pages.push((std::mem::replace(&mut first_key, key.to_vec()), pid));
+            pid = alloc.alloc_page();
+            filling.start_page(0);
+        }
+        let ok = leaf.leaf_put_ref(key, val);
+        assert!(ok, "the entry must fit in the leaf");
+        filling.used += bytes;
+    }
+    alloc.store_page(pid, leaf)?;
+    pages.push((first_key, pid));
+    Ok(pages)
+}
+
+/// Trees of older versions can have hundreds of levels, and this is on the stack for each: whatever
+/// needs more space is in a function that is done before or after the next level.
+fn put_run_below(
+    alloc: &mut PageAlloc<'_>,
+    (new_pid, height): (PageId, usize),
+    mut page: Page,
+    mut run: &[(&[u8], &[u8])],
+) -> Result<Pages> {
+    let mut split: Vec<(usize, Pages)> = Vec::new();
+    while !run.is_empty() {
+        alloc.check_stop()?;
+        let (idx, child, count) = first_child_of_run(&page, run);
+        let pages = put_run(alloc, (child, height + 1), &run[..count])?;
+        run = &run[count..];
+        if pages.len() == 1 {
+            page.internal_set_child_at(idx, pages[0].1);
+        } else {
+            split.push((idx, pages));
+        }
+    }
+    add_children(alloc, new_pid, page, split)
+}
+
+/// The child of `page` for the first key of the run, and how many keys go there.
+#[inline(never)]
+fn first_child_of_run(page: &Page, run: &[(&[u8], &[u8])]) -> (usize, PageId, usize) {
+    let (idx, child) = page.internal_find_child(run[0].0);
+    if idx == page.entry_count() {
+        return (idx, child, run.len());
+    }
+    // Few keys are for this child if they are spread over the whole tree.
+    let end = page.internal_key(idx);
+    let mut max = 1;
+    while run.get(max).is_some_and(|(key, _)| *key < end) {
+        max *= 2;
+    }
+    let count = run[..max.min(run.len())].partition_point(|(key, _)| *key < end);
+    (idx, child, count)
+}
+
+/// Put the pages that `split` children have become into their parent, in order of their places.
+#[inline(never)]
+fn add_children(
+    alloc: &mut PageAlloc<'_>,
+    new_pid: PageId,
+    mut page: Page,
+    split: Vec<(usize, Pages)>,
+) -> Result<Pages> {
+    let entry_bytes = |key: &[u8]| 12 + key.len();
+    let new_bytes: usize = (split.iter().flat_map(|(_, pages)| &pages[1..]))
+        .map(|(key, _)| entry_bytes(key))
+        .sum();
+    if new_bytes <= page.free_space() {
+        // From right to left, so that the places of the others stay the same.
+        for (idx, pages) in split.into_iter().rev() {
+            page.internal_set_child_at(idx, pages[pages.len() - 1].1);
+            for (i, (key, _)) in pages.iter().enumerate().skip(1).rev() {
+                let ok = page.internal_insert_at(idx, key, pages[i - 1].1);
+                assert!(ok, "the page has enough room");
+            }
+        }
+        alloc.store_page(new_pid, page)?;
+        return Ok(vec![(Vec::new(), new_pid)]);
+    }
+
+    let (old, rightmost) = page.internal_entries_owned();
+    let mut split = split.into_iter().peekable();
+    let mut children = Pages::with_capacity(old.len() + 1);
+    let mut first_key = Vec::new();
+    let old = old.into_iter().map(|(end, child)| (Some(end), child));
+    for (idx, (end, child)) in old.chain([(None, rightmost)]).enumerate() {
+        match split.next_if(|(i, _)| *i == idx) {
+            Some((_, mut pages)) => {
+                pages[0].0 = first_key;
+                children.extend(pages);
+            }
+            None => children.push((first_key, child)),
+        }
+        first_key = end.unwrap_or_default();
+    }
+
+    let bytes = children[1..].iter().map(|(key, _)| entry_bytes(key)).sum();
+    let mut filling = Filling::new(bytes);
+    let mut pages = Pages::new();
+    let mut pid = new_pid;
+    let mut children = children.into_iter();
+    let (mut first_key, mut last_child) = children.next().unwrap();
+    let mut entries = Pages::new();
+    for (key, child) in children {
+        let bytes = entry_bytes(&key);
+        let left = std::mem::replace(&mut last_child, child);
+        if filling.has_room(bytes) {
+            entries.push((key, left));
+            filling.used += bytes;
+            continue;
+        }
+        alloc.store_page(pid, Page::rebuild_internal(alloc.tx_id, &entries, left))?;
+        pages.push((std::mem::replace(&mut first_key, key), pid));
+        entries.clear();
+        pid = alloc.alloc_page();
+        filling.start_page(bytes);
+    }
+    let last = Page::rebuild_internal(alloc.tx_id, &entries, last_child);
+    alloc.store_page(pid, last)?;
+    pages.push((first_key, pid));
+    Ok(pages)
 }
 
 fn put_recursive(

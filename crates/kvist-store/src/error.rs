@@ -61,6 +61,10 @@ pub enum StoreError {
     #[error("deadlock detected while waiting for row lock")]
     Deadlock,
 
+    /// See [`crate::WriteBatch::stop_if`].
+    #[error("the commit was stopped")]
+    Stopped,
+
     #[error("branch \"{branch}\" exceeded storage quota ({used_bytes} / {limit_bytes} bytes)")]
     QuotaExceeded {
         branch: String,

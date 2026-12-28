@@ -205,7 +205,7 @@ fn a_power_cut_at_any_point_of_an_online_checkpoint_loses_nothing() {
                 let store = disks.open(0);
                 store.put("main", "keep", vec![7u8; 9_000]).unwrap();
                 store.create_snapshot("before", "main").unwrap();
-                bulk(&store, 0..600, Some(&[1; 400]));
+                bulk(&store, 0..600, Some(&[1; 800]));
                 store.checkpoint().unwrap();
                 bulk(&store, 100..600, None);
                 disks.clock.advance(10);

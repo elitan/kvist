@@ -2203,6 +2203,18 @@ impl Session {
         Arc::clone(&self.interrupt)
     }
 
+    /// For [`WriteBatch::stop_if`]: whether the running statement has to stop, and `why`.
+    fn must_stop(&self, why: &Arc<StopReason>) -> impl Fn() -> bool + Send + Sync + 'static {
+        let (interrupt, why) = (self.interrupt(), Arc::clone(why));
+        move || match interrupt.check_commit() {
+            Ok(()) => false,
+            Err(e) => {
+                *why.lock().unwrap() = Some(e);
+                true
+            }
+        }
+    }
+
     /// Has an admin asked for the end of this session?
     pub fn is_terminated(&self) -> bool {
         self.interrupt.is_terminated()
@@ -2724,8 +2736,9 @@ impl Session {
         let read_ranges = tx.take_read_ranges();
         // Detects Write-Write (G0/P4) AND Read-Write anti-dependencies (G2-item) atomically with
         // the commit itself.
+        let why = Arc::<StopReason>::default();
         let committed = self.store.stage_commit(
-            wb,
+            wb.stop_if(self.must_stop(&why)),
             |head, ops| {
                 let now = self.catalog_version();
                 if cat_ver.is_some_and(|v| v != now) {
@@ -2751,7 +2764,7 @@ impl Session {
             || locks.clear(),
         );
         tx.held_locks = locks;
-        let (commit, staged) = committed?;
+        let (commit, staged) = committed.map_err(|e| why.lock().unwrap().take().unwrap_or(e))?;
         self.used_sequences.get_mut().unsaved.clear();
         self.last_commit_id = Some(commit);
         Ok(Some(staged))
@@ -3370,8 +3383,9 @@ impl Session {
             self.save_sequences(&mut batch, |key| written.contains(key));
         }
         let (store, retry, locker) = (&self.store, &self.retry, self.locker());
+        let why = Arc::<StopReason>::default();
         let res = store.commit_validated(
-            batch.for_branch_id(self.branch_id),
+            (batch.for_branch_id(self.branch_id)).stop_if(self.must_stop(&why)),
             |head, ops| {
                 if self.catalog_version() != cat_ver
                     || ws.is_blocked(&locker)
@@ -3386,7 +3400,7 @@ impl Session {
         );
         // A retry may go on with the same locks.
         self.statement_locks = locks;
-        self.last_commit_id = Some(res?);
+        self.last_commit_id = Some(res.map_err(|e| why.lock().unwrap().take().unwrap_or(e))?);
         self.used_sequences.get_mut().unsaved.clear();
         Ok(())
     }
@@ -12371,6 +12385,9 @@ fn is_outdated(key: &[u8], seen: Option<&[u8]>, now: Option<&[u8]>) -> bool {
     }
     true
 }
+
+/// The error of a statement that had to stop during its commit.
+type StopReason = std::sync::Mutex<Option<SqlError>>;
 
 /// The `ctid` system column. It identifies a row only in tables without a primary key.
 fn ctid(row_key: &[u8], has_rowid: bool, position: usize) -> Value {
