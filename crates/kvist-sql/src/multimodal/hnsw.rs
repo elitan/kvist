@@ -37,6 +37,9 @@ const MAX_LEVEL: usize = 4;
 pub type Nearest = Vec<(Vec<u8>, f64)>;
 
 type NodeId = usize;
+type FastMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
+type FastSet<K> = HashSet<K, foldhash::fast::RandomState>;
+type GraphChanges = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
 struct Node {
     vector: Vec<f32>,
@@ -202,13 +205,46 @@ struct Graph<'a, V: KvView + ?Sized> {
     view: &'a V,
     interrupt: &'a Interrupt,
     prefix: Vec<u8>,
+    key_buf: Vec<u8>,
     metric: VectorMetric,
     meta: Meta,
     slots: Vec<Slot>,
-    ids: HashMap<Rc<[u8]>, NodeId>,
+    ids: FastMap<Rc<[u8]>, NodeId>,
     changed: BTreeSet<NodeId>,
     visited: Vec<u32>,
     visit_gen: u32,
+}
+
+fn id_of_parts(ids: &mut FastMap<Rc<[u8]>, NodeId>, slots: &mut Vec<Slot>, key: &[u8]) -> NodeId {
+    if let Some(&id) = ids.get(key) {
+        return id;
+    }
+    let key: Rc<[u8]> = key.into();
+    let id = slots.len();
+    ids.insert(key.clone(), id);
+    slots.push(Slot {
+        key,
+        node: SlotState::NotLoaded,
+    });
+    id
+}
+
+fn decode_node_parts(
+    ids: &mut FastMap<Rc<[u8]>, NodeId>,
+    slots: &mut Vec<Slot>,
+    raw: &[u8],
+) -> SqlResult<Node> {
+    let mut links: Vec<Vec<NodeId>> = Vec::new();
+    let (vector, layers) = decode_entry(raw, |layer, key| {
+        links.resize_with(links.len().max(layer + 1), Vec::new);
+        let id = id_of_parts(ids, slots, key);
+        links[layer].push(id);
+    })?;
+    links.resize_with(layers, Vec::new);
+    Ok(Node {
+        vector,
+        layers: links,
+    })
 }
 
 impl<'a, V: KvView + ?Sized> Graph<'a, V> {
@@ -234,14 +270,18 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
         meta: Meta,
         interrupt: &'a Interrupt,
     ) -> Self {
+        let prefix = nodes_prefix(table_id, index_id);
+        let mut key_buf = Vec::with_capacity(prefix.len() + 32);
+        key_buf.extend_from_slice(&prefix);
         Self {
             view,
             interrupt,
-            prefix: nodes_prefix(table_id, index_id),
+            prefix,
+            key_buf,
             metric: meta.metric,
             meta,
             slots: Vec::new(),
-            ids: HashMap::new(),
+            ids: FastMap::default(),
             changed: BTreeSet::new(),
             visited: Vec::new(),
             visit_gen: 0,
@@ -273,17 +313,7 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
     }
 
     fn id_of(&mut self, key: &[u8]) -> NodeId {
-        if let Some(&id) = self.ids.get(key) {
-            return id;
-        }
-        let key: Rc<[u8]> = key.into();
-        let id = self.slots.len();
-        self.ids.insert(key.clone(), id);
-        self.slots.push(Slot {
-            key,
-            node: SlotState::NotLoaded,
-        });
-        id
+        id_of_parts(&mut self.ids, &mut self.slots, key)
     }
 
     fn node_key(&self, key: &[u8]) -> Vec<u8> {
@@ -291,26 +321,24 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
     }
 
     fn decode_node(&mut self, raw: &[u8]) -> SqlResult<Node> {
-        let mut links: Vec<Vec<NodeId>> = Vec::new();
-        let (vector, layers) = decode_entry(raw, |layer, key| {
-            links.resize_with(links.len().max(layer + 1), Vec::new);
-            let id = self.id_of(key);
-            links[layer].push(id);
-        })?;
-        links.resize_with(layers, Vec::new);
-        Ok(Node {
-            vector,
-            layers: links,
-        })
+        decode_node_parts(&mut self.ids, &mut self.slots, raw)
     }
 
     /// Reads a vector if needed. `false` means that it is not in the index.
     fn load(&mut self, id: NodeId) -> SqlResult<bool> {
         if matches!(self.slots[id].node, SlotState::NotLoaded) {
-            let raw = self.view.kv_get(&self.node_key(&self.slots[id].key))?;
-            self.slots[id].node = match raw {
-                None => SlotState::Missing,
-                Some(raw) => SlotState::Loaded(self.decode_node(&raw)?),
+            self.key_buf.truncate(self.prefix.len());
+            self.key_buf.extend_from_slice(&self.slots[id].key);
+            let mut decoded: Option<Node> = None;
+            let ids = &mut self.ids;
+            let slots = &mut self.slots;
+            let found = self.view.kv_get_with(&self.key_buf, &mut |raw| {
+                decoded = Some(decode_node_parts(ids, slots, raw)?);
+                Ok(())
+            })?;
+            self.slots[id].node = match found {
+                false => SlotState::Missing,
+                true => SlotState::Loaded(decoded.unwrap()),
             };
         }
         Ok(matches!(self.slots[id].node, SlotState::Loaded(_)))
@@ -731,7 +759,7 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
     }
 
     /// The changed entries, ready to be written.
-    fn into_changes(self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    fn into_changes(self) -> GraphChanges {
         self.changed
             .iter()
             .map(|&id| {
@@ -866,7 +894,7 @@ impl<'a> HnswBuilder<'a> {
             return Ok(());
         }
         self.graph.visited = Vec::new();
-        self.graph.ids = HashMap::new();
+        self.graph.ids = FastMap::default();
         let meta = self.graph.meta.encode();
         batch.put(meta_key(self.table_id, self.index_id), meta);
         let changed = std::mem::take(&mut self.graph.changed);
@@ -898,6 +926,9 @@ impl<'a> HnswBuilder<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local!(static FORCE_GRAPH_HNSW_INSERT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
 /// Adds a vector to an index built for `metric`, or replaces the one the row had.
 pub fn hnsw_insert<V: KvView + ?Sized>(
     view: &V,
@@ -919,20 +950,407 @@ pub fn hnsw_insert<V: KvView + ?Sized>(
     batch.enable_lookup_index();
     let (changes, meta) = {
         let view = BatchOverlayView { base: view, batch };
-        let mut graph = Graph::open(&view, table_id, index_id, interrupt)?.unwrap_or_else(|| {
-            let meta = Meta {
+        #[cfg(test)]
+        let force_graph = FORCE_GRAPH_HNSW_INSERT.get();
+        #[cfg(not(test))]
+        let force_graph = false;
+        if !force_graph
+            && let Some(out) =
+                hnsw_insert_fast(&view, (table_id, index_id), row_key, vector, interrupt)?
+        {
+            out
+        } else {
+            hnsw_insert_graph(
+                &view,
+                (table_id, index_id),
                 metric,
-                ..Meta::default()
-            };
-            Graph::with_meta(&view, table_id, index_id, meta, interrupt)
-        });
-        graph.insert(row_key, vector)?;
-        let meta = graph.meta.encode();
-        (graph.into_changes(), meta)
+                row_key,
+                vector,
+                interrupt,
+            )?
+        }
     };
     write_changes(batch, changes);
     batch.put(meta_key(table_id, index_id), meta);
     Ok(())
+}
+
+fn hnsw_insert_graph<V: KvView + ?Sized>(
+    view: &V,
+    (table_id, index_id): (u32, u32),
+    metric: VectorMetric,
+    row_key: &[u8],
+    vector: &[f32],
+    interrupt: &Interrupt,
+) -> SqlResult<(GraphChanges, Vec<u8>)> {
+    let mut graph = Graph::open(view, table_id, index_id, interrupt)?.unwrap_or_else(|| {
+        let meta = Meta {
+            metric,
+            ..Meta::default()
+        };
+        Graph::with_meta(view, table_id, index_id, meta, interrupt)
+    });
+    graph.insert(row_key, vector)?;
+    let meta = graph.meta.encode();
+    Ok((graph.into_changes(), meta))
+}
+
+struct InsertCandidate {
+    distance: f64,
+    key: Box<[u8]>,
+    vector: Vec<f32>,
+    layers: usize,
+    all_links: Box<[u8]>,
+}
+
+impl Ord for InsertCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_dist_key(self.distance, &self.key, other.distance, &other.key)
+    }
+}
+
+impl PartialOrd for InsertCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for InsertCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for InsertCandidate {}
+
+#[allow(clippy::too_many_arguments)]
+fn descend_raw<V: KvView + ?Sized>(
+    view: &V,
+    prefix_len: usize,
+    query: &[f32],
+    metric: VectorMetric,
+    interrupt: &Interrupt,
+    key_buf: &mut Vec<u8>,
+    scratch: &mut Vec<f32>,
+    mut best: StepNode,
+    layer: usize,
+) -> SqlResult<StepNode> {
+    loop {
+        interrupt.tick()?;
+        let slice = layer_links_slice(&best.links, best.layers, layer)?;
+        let mut next: Option<StepNode> = None;
+        for_each_slice_link(slice, |neighbor_key| {
+            interrupt.tick()?;
+            key_buf.truncate(prefix_len);
+            key_buf.extend_from_slice(neighbor_key);
+            view.kv_get_with(key_buf, &mut |raw| {
+                let (n_layers, n_links) = parse_raw_node(raw, scratch)?;
+                if n_layers <= layer {
+                    return Ok(());
+                }
+                let n_dist = vector_distance(query, scratch, metric)?;
+                let (cur_dist, cur_key) = match next.as_ref() {
+                    Some(n) => (n.distance, n.key.as_ref()),
+                    None => (best.distance, best.key.as_ref()),
+                };
+                if cmp_dist_key(n_dist, neighbor_key, cur_dist, cur_key).is_lt() {
+                    next = Some(StepNode {
+                        key: neighbor_key.into(),
+                        distance: n_dist,
+                        layers: n_layers,
+                        links: n_links.into(),
+                    });
+                }
+                Ok(())
+            })?;
+            Ok(())
+        })?;
+        match next {
+            Some(better) => best = better,
+            None => return Ok(best),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_layer_for_insert<V: KvView + ?Sized>(
+    view: &V,
+    prefix_len: usize,
+    query: &[f32],
+    metric: VectorMetric,
+    node_count: usize,
+    interrupt: &Interrupt,
+    key_buf: &mut Vec<u8>,
+    scratch: &mut Vec<f32>,
+    from: &[InsertCandidate],
+    ef: usize,
+    layer: usize,
+    keep_all_links: bool,
+) -> SqlResult<Vec<InsertCandidate>> {
+    let initial_cap = ef.saturating_mul(8).min(node_count).min(16_384);
+    let mut seen: FastSet<Box<[u8]>> =
+        FastSet::with_capacity_and_hasher(initial_cap, Default::default());
+    let mut open: BinaryHeap<Reverse<OpenCandidate>> = BinaryHeap::new();
+    let mut found: BinaryHeap<InsertCandidate> = BinaryHeap::new();
+
+    for seed in from {
+        if seen.insert(seed.key.clone()) {
+            let slice: Box<[u8]> = layer_links_slice(&seed.all_links, seed.layers, layer)?.into();
+            open.push(Reverse(OpenCandidate {
+                distance: seed.distance,
+                key: seed.key.clone(),
+                links: slice,
+            }));
+            found.push(InsertCandidate {
+                distance: seed.distance,
+                key: seed.key.clone(),
+                vector: seed.vector.clone(),
+                layers: if keep_all_links { seed.layers } else { 0 },
+                all_links: if keep_all_links {
+                    seed.all_links.clone()
+                } else {
+                    Box::default()
+                },
+            });
+            if found.len() > ef {
+                found.pop();
+            }
+        }
+    }
+
+    while let Some(Reverse(current)) = open.pop() {
+        interrupt.tick()?;
+        if found.len() >= ef
+            && found.peek().is_some_and(|worst| {
+                cmp_dist_key(current.distance, &current.key, worst.distance, &worst.key).is_gt()
+            })
+        {
+            break;
+        }
+        for_each_slice_link(&current.links, |neighbor_key| {
+            interrupt.tick()?;
+            if seen.contains(neighbor_key) {
+                return Ok(());
+            }
+            seen.insert(neighbor_key.into());
+            key_buf.truncate(prefix_len);
+            key_buf.extend_from_slice(neighbor_key);
+            view.kv_get_with(key_buf, &mut |raw| {
+                let (n_layers, n_links) = parse_raw_node(raw, scratch)?;
+                let distance = vector_distance(query, scratch, metric)?;
+                let keep = found.len() < ef
+                    || found.peek().is_some_and(|worst| {
+                        cmp_dist_key(distance, neighbor_key, worst.distance, &worst.key).is_lt()
+                    });
+                if keep {
+                    let slice: Box<[u8]> = layer_links_slice(n_links, n_layers, layer)?.into();
+                    let key_box: Box<[u8]> = neighbor_key.into();
+                    open.push(Reverse(OpenCandidate {
+                        distance,
+                        key: key_box.clone(),
+                        links: slice,
+                    }));
+                    found.push(InsertCandidate {
+                        distance,
+                        key: key_box,
+                        vector: scratch.clone(),
+                        layers: if keep_all_links { n_layers } else { 0 },
+                        all_links: if keep_all_links {
+                            n_links.into()
+                        } else {
+                            Box::default()
+                        },
+                    });
+                    if found.len() > ef {
+                        found.pop();
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(())
+        })?;
+    }
+    Ok(found.into_sorted_vec())
+}
+
+fn choose_links_raw(
+    candidates: &[InsertCandidate],
+    metric: VectorMetric,
+) -> SqlResult<Vec<Box<[u8]>>> {
+    let mut picked: Vec<usize> = Vec::with_capacity(M);
+    let mut passed_over: Vec<usize> = Vec::new();
+    for (idx, candidate) in candidates.iter().enumerate() {
+        if picked.len() == M {
+            break;
+        }
+        let mut diverse = true;
+        for &other_idx in &picked {
+            if vector_distance(&candidate.vector, &candidates[other_idx].vector, metric)?
+                < candidate.distance
+            {
+                diverse = false;
+                break;
+            }
+        }
+        if diverse {
+            picked.push(idx);
+        } else {
+            passed_over.push(idx);
+        }
+    }
+    let missing = M - picked.len();
+    picked.extend(passed_over.into_iter().take(missing));
+    Ok(picked
+        .into_iter()
+        .map(|i| candidates[i].key.clone())
+        .collect())
+}
+
+/// Inserts a new vector without building a full `Graph` during search: descends and searches
+/// zero-copy via `kv_get_with`, chooses up to `M` neighbors per layer, then opens a tiny `Graph`
+/// only for the chosen neighbors and any neighbor that needs `shrink`.
+///
+/// Returns `Ok(None)` to fall back to `hnsw_insert_graph` when the index is empty, the header has
+/// no valid entry point, or `row_key` is already in the index.
+fn hnsw_insert_fast<V: KvView + ?Sized>(
+    view: &V,
+    (table_id, index_id): (u32, u32),
+    row_key: &[u8],
+    vector: &[f32],
+    interrupt: &Interrupt,
+) -> SqlResult<Option<(GraphChanges, Vec<u8>)>> {
+    let Some(raw_meta) = view.kv_get(&meta_key(table_id, index_id))? else {
+        return Ok(None);
+    };
+    let meta = Meta::decode(&raw_meta)?;
+    let Some(ep_key) = meta.entry_point.as_deref() else {
+        return Ok(None);
+    };
+    let prefix = nodes_prefix(table_id, index_id);
+    let prefix_len = prefix.len();
+    let mut key_buf = Vec::with_capacity(prefix_len + 32);
+    key_buf.extend_from_slice(&prefix);
+
+    // Existing row_key needs `remove` first; let the full Graph path handle it.
+    key_buf.extend_from_slice(row_key);
+    if view.kv_get_with(&key_buf, &mut |_| Ok(()))? {
+        return Ok(None);
+    }
+
+    let mut scratch = Vec::with_capacity(vector.len());
+    let metric = meta.metric;
+    key_buf.truncate(prefix_len);
+    key_buf.extend_from_slice(ep_key);
+    let mut nearest: Option<StepNode> = None;
+    let found_ep = view.kv_get_with(&key_buf, &mut |raw| {
+        let (layers, links_bytes) = parse_raw_node(raw, &mut scratch)?;
+        let distance = vector_distance(vector, &scratch, metric)?;
+        nearest = Some(StepNode {
+            key: ep_key.into(),
+            distance,
+            layers,
+            links: links_bytes.into(),
+        });
+        Ok(())
+    })?;
+    if !found_ep {
+        return Ok(None);
+    }
+    let mut nearest = nearest.unwrap();
+
+    let level = level_of(row_key);
+    let top = meta.max_layer;
+    for layer in (level + 1..=top).rev() {
+        interrupt.tick()?;
+        nearest = descend_raw(
+            view,
+            prefix_len,
+            vector,
+            metric,
+            interrupt,
+            &mut key_buf,
+            &mut scratch,
+            nearest,
+            layer,
+        )?;
+    }
+
+    // Load `nearest`'s vector once to seed the first search layer.
+    key_buf.truncate(prefix_len);
+    key_buf.extend_from_slice(&nearest.key);
+    let mut seed_vec: Option<Vec<f32>> = None;
+    let found_seed = view.kv_get_with(&key_buf, &mut |raw| {
+        let _ = parse_raw_node(raw, &mut scratch)?;
+        seed_vec = Some(scratch.clone());
+        Ok(())
+    })?;
+    if !found_seed {
+        return Ok(None);
+    }
+    let mut from = vec![InsertCandidate {
+        distance: nearest.distance,
+        key: nearest.key,
+        vector: seed_vec.unwrap(),
+        layers: nearest.layers,
+        all_links: nearest.links,
+    }];
+
+    let mut chosen_per_layer: Vec<(usize, Vec<Box<[u8]>>)> = Vec::with_capacity(level.min(top) + 1);
+    for layer in (0..=level.min(top)).rev() {
+        interrupt.tick()?;
+        let keep_all_links = layer > 0;
+        let candidates = search_layer_for_insert(
+            view,
+            prefix_len,
+            vector,
+            metric,
+            meta.node_count,
+            interrupt,
+            &mut key_buf,
+            &mut scratch,
+            &from,
+            EF_CONSTRUCTION,
+            layer,
+            keep_all_links,
+        )?;
+        let links = choose_links_raw(&candidates, metric)?;
+        chosen_per_layer.push((layer, links));
+        if keep_all_links {
+            from = candidates;
+        }
+    }
+
+    // Mutate only the new node, its <= M chosen neighbors per layer, and any neighbor that shrinks.
+    let mut graph = Graph::with_meta(view, table_id, index_id, meta, interrupt);
+    let id = graph.id_of(row_key);
+    graph.slots[id].node = SlotState::Loaded(Node {
+        vector: vector.to_vec(),
+        layers: vec![Vec::new(); level + 1],
+    });
+    graph.changed.insert(id);
+    graph.meta.node_count += 1;
+
+    for (layer, links) in chosen_per_layer {
+        let mut other_ids = Vec::with_capacity(links.len());
+        for other_key in &links {
+            let other_id = graph.id_of(other_key);
+            if graph.load(other_id)? {
+                other_ids.push(other_id);
+            }
+        }
+        for &other in &other_ids {
+            graph.link(id, other, layer);
+        }
+        for &other in &other_ids {
+            graph.interrupt.tick()?;
+            graph.shrink(other, layer)?;
+        }
+    }
+    if level > top {
+        graph.set_entry_point(Some(id));
+    }
+    let encoded_meta = graph.meta.encode();
+    Ok(Some((graph.into_changes(), encoded_meta)))
 }
 
 /// Removes the vector of a row, if it has one.
@@ -967,7 +1385,7 @@ pub fn hnsw_delete<V: KvView + ?Sized>(
     Ok(())
 }
 
-fn write_changes(batch: &mut WriteBatch, changes: Vec<(Vec<u8>, Option<Vec<u8>>)>) {
+fn write_changes(batch: &mut WriteBatch, changes: GraphChanges) {
     for (key, value) in changes {
         match value {
             Some(value) => batch.put(key, value),
@@ -1295,49 +1713,18 @@ impl<'a, V: KvView + ?Sized> HnswSearch<'a, V> {
         Ok(best)
     }
 
-    fn descend(&mut self, mut best: StepNode, layer: usize) -> SqlResult<StepNode> {
-        loop {
-            self.interrupt.tick()?;
-            let slice = layer_links_slice(&best.links, best.layers, layer)?;
-            let mut next: Option<StepNode> = None;
-            let view = self.view;
-            let prefix_len = self.prefix.len();
-            let key_buf = &mut self.key_buf;
-            let scratch = &mut self.scratch_vec;
-            let query = self.query;
-            let metric = self.metric;
-            let interrupt = self.interrupt;
-            for_each_slice_link(slice, |neighbor_key| {
-                interrupt.tick()?;
-                key_buf.truncate(prefix_len);
-                key_buf.extend_from_slice(neighbor_key);
-                view.kv_get_with(key_buf, &mut |raw| {
-                    let (n_layers, n_links) = parse_raw_node(raw, scratch)?;
-                    if n_layers <= layer {
-                        return Ok(());
-                    }
-                    let n_dist = vector_distance(query, scratch, metric)?;
-                    let (cur_dist, cur_key) = match next.as_ref() {
-                        Some(n) => (n.distance, n.key.as_ref()),
-                        None => (best.distance, best.key.as_ref()),
-                    };
-                    if cmp_dist_key(n_dist, neighbor_key, cur_dist, cur_key).is_lt() {
-                        next = Some(StepNode {
-                            key: neighbor_key.into(),
-                            distance: n_dist,
-                            layers: n_layers,
-                            links: n_links.into(),
-                        });
-                    }
-                    Ok(())
-                })?;
-                Ok(())
-            })?;
-            match next {
-                Some(better) => best = better,
-                None => return Ok(best),
-            }
-        }
+    fn descend(&mut self, best: StepNode, layer: usize) -> SqlResult<StepNode> {
+        descend_raw(
+            self.view,
+            self.prefix.len(),
+            self.query,
+            self.metric,
+            self.interrupt,
+            &mut self.key_buf,
+            &mut self.scratch_vec,
+            best,
+            layer,
+        )
     }
 
     fn search_layer(&mut self, from: StepNode, ef: usize) -> SqlResult<Vec<SearchCandidate>> {
@@ -1345,8 +1732,8 @@ impl<'a, V: KvView + ?Sized> HnswSearch<'a, V> {
             .saturating_mul(8)
             .min(self.meta.as_ref().map_or(0, |m| m.node_count))
             .min(16_384);
-        let mut seen: HashSet<Box<[u8]>, foldhash::fast::RandomState> =
-            HashSet::with_capacity_and_hasher(initial_cap, Default::default());
+        let mut seen: FastSet<Box<[u8]>> =
+            FastSet::with_capacity_and_hasher(initial_cap, Default::default());
         let mut open: BinaryHeap<Reverse<OpenCandidate>> = BinaryHeap::new();
         let mut found: BinaryHeap<SearchCandidate> = BinaryHeap::new();
 

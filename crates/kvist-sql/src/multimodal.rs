@@ -1145,6 +1145,39 @@ impl<V: KvView + ?Sized> KvView for BatchOverlayView<'_, V> {
         self.base.kv_get(key)
     }
 
+    fn kv_get_with(
+        &self,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]) -> SqlResult<()>,
+    ) -> SqlResult<bool> {
+        if self.batch.has_lookup_index() {
+            if let Some(entry) = self.batch.get_indexed(key) {
+                return match entry {
+                    Some(v) => f(v).map(|()| true),
+                    None => Ok(false),
+                };
+            }
+            return self.base.kv_get_with(key, f);
+        }
+        for op in self.batch.ops().iter().rev() {
+            match op {
+                KvOp::Put { key: k, value: v } if k.as_slice() == key => {
+                    return f(v).map(|()| true);
+                }
+                KvOp::Delete { key: k } if k.as_slice() == key => {
+                    return Ok(false);
+                }
+                KvOp::DeleteRange { start, end }
+                    if key >= start.as_slice() && key < end.as_slice() =>
+                {
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
+        self.base.kv_get_with(key, f)
+    }
+
     fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
         let end = next_prefix(prefix);
         self.overlay(

@@ -1586,3 +1586,344 @@ fn fast_search_honors_cancel() {
     assert_eq!(err.sqlstate(), "57014");
     interrupt.finish();
 }
+
+fn with_graph_insert<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_GRAPH_HNSW_INSERT.set(self.0);
+        }
+    }
+    let prev = FORCE_GRAPH_HNSW_INSERT.replace(true);
+    let _guard = Reset(prev);
+    f()
+}
+
+type RawEntries = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn all_vec_entries(store: &KvistStore) -> RawEntries {
+    store
+        .read_branch("main")
+        .unwrap()
+        .scan_prefix(&[PREFIX_VEC])
+        .unwrap()
+}
+
+#[test]
+fn fast_insert_matches_graph_bytes_exactly() {
+    for (opclass, seed) in [
+        ("vector_l2_ops", 101u64),
+        ("vector_cosine_ops", 202u64),
+        ("vector_ip_ops", 303u64),
+    ] {
+        let mut rng = Random(seed);
+        let mut stmts: Vec<String> = Vec::new();
+        stmts.push("CREATE TABLE t (id INT PRIMARY KEY, note TEXT, emb VECTOR(4))".into());
+        stmts.push(format!(
+            "CREATE INDEX t_emb ON t USING hnsw (emb {opclass})"
+        ));
+
+        // Equal-distance symmetric vectors + duplicates + NULLs.
+        let special = [
+            "NULL",
+            "'[0,0,0,0]'",
+            "'[1,0,0,0]'",
+            "'[-1,0,0,0]'",
+            "'[0,1,0,0]'",
+            "'[0,-1,0,0]'",
+            "'[0,0,1,0]'",
+            "'[0,0,-1,0]'",
+            "'[1,0,0,0]'", // exact duplicate
+            "'[1,0,0,0]'", // exact duplicate
+            "NULL",
+        ];
+        for (i, v) in special.iter().enumerate() {
+            stmts.push(format!("INSERT INTO t VALUES ({i}, 's{i}', {v})"));
+        }
+
+        // Random inserts spanning multiple HNSW layers and triggering shrink.
+        let mut next_id = special.len();
+        let mut live_ids: Vec<usize> = (0..next_id).collect();
+        for _ in 0..120 {
+            let v = rng.vector(4);
+            stmts.push(format!(
+                "INSERT INTO t VALUES ({next_id}, 'r{next_id}', '{v:?}')"
+            ));
+            live_ids.push(next_id);
+            next_id += 1;
+        }
+
+        // Random mix of inserts, deletes, vector updates, unchanged updates, NULL transitions,
+        // duplicates, and equal-distance points.
+        for step in 0..80 {
+            match rng.below(6) {
+                0 => {
+                    let v = rng.vector(4);
+                    stmts.push(format!(
+                        "INSERT INTO t VALUES ({next_id}, 'm{step}', '{v:?}')"
+                    ));
+                    live_ids.push(next_id);
+                    next_id += 1;
+                }
+                1 => {
+                    stmts.push(format!("INSERT INTO t VALUES ({next_id}, 'n{step}', NULL)"));
+                    live_ids.push(next_id);
+                    next_id += 1;
+                }
+                2 if !live_ids.is_empty() => {
+                    let pos = rng.below(live_ids.len());
+                    let id = live_ids.swap_remove(pos);
+                    stmts.push(format!("DELETE FROM t WHERE id = {id}"));
+                }
+                3 if !live_ids.is_empty() => {
+                    let id = live_ids[rng.below(live_ids.len())];
+                    let v = rng.vector(4);
+                    stmts.push(format!("UPDATE t SET emb = '{v:?}' WHERE id = {id}"));
+                }
+                4 if !live_ids.is_empty() => {
+                    let id = live_ids[rng.below(live_ids.len())];
+                    let expr = match rng.below(3) {
+                        0 => "NULL".to_string(),
+                        1 => "'[1,0,0,0]'".to_string(),
+                        _ => "'[0,1,0,0]'".to_string(),
+                    };
+                    stmts.push(format!("UPDATE t SET emb = {expr} WHERE id = {id}"));
+                }
+                _ if !live_ids.is_empty() => {
+                    let id = live_ids[rng.below(live_ids.len())];
+                    stmts.push(format!("UPDATE t SET note = 'u{step}' WHERE id = {id}"));
+                }
+                _ => {}
+            }
+        }
+
+        let run_all = |use_oracle: bool| -> (KvistStore, RawEntries) {
+            let store = fresh_store();
+            let mut s = Session::new(store.clone(), "main");
+            let mut exec = || {
+                for sql in &stmts {
+                    s.execute_sql(sql).unwrap();
+                }
+            };
+            if use_oracle {
+                with_graph_insert(exec);
+            } else {
+                exec();
+            }
+            let entries = all_vec_entries(&store);
+            (store, entries)
+        };
+
+        let (_, oracle_bytes) = run_all(true);
+        let (fast_store, fast_bytes) = run_all(false);
+        assert!(!fast_bytes.is_empty());
+        assert_eq!(
+            fast_bytes, oracle_bytes,
+            "PREFIX_VEC byte mismatch for {opclass}"
+        );
+        let snapshot = fast_store.read_branch("main").unwrap();
+        let schema = load_table(&snapshot, "t").unwrap().unwrap();
+        check_graph(&snapshot, (schema.id, schema.indexes[0].id));
+    }
+
+    // Store-level direct replace of existing row_key + damaged entry_point fallback parity.
+    let (base, mut rng) = Fixture::with_vectors(VectorMetric::L2, 60, 4);
+    let interrupt = Interrupt::default();
+    let replacement = rng.vector(4);
+    let existing_key = 7u64.to_be_bytes().to_vec();
+    let mut b_oracle = WriteBatch::new("main");
+    with_graph_insert(|| {
+        hnsw_insert(
+            &base.store,
+            &mut b_oracle,
+            INDEX,
+            VectorMetric::L2,
+            &existing_key,
+            &replacement,
+            &interrupt,
+        )
+        .unwrap();
+    });
+    let mut b_fast = WriteBatch::new("main");
+    hnsw_insert(
+        &base.store,
+        &mut b_fast,
+        INDEX,
+        VectorMetric::L2,
+        &existing_key,
+        &replacement,
+        &interrupt,
+    )
+    .unwrap();
+    let mut s_oracle = base.store.clone();
+    s_oracle.apply(b_oracle);
+    let mut s_fast = base.store.clone();
+    s_fast.apply(b_fast);
+    assert_eq!(s_fast.entries, s_oracle.entries);
+}
+
+#[test]
+fn fast_insert_search_in_same_transaction() {
+    let store = fresh_store();
+    let mut s = Session::new(store.clone(), "main");
+    s.execute_sql(
+        "CREATE TABLE tv (id INT PRIMARY KEY, emb VECTOR(4));
+         CREATE INDEX tv_idx ON tv USING hnsw (emb vector_l2_ops);",
+    )
+    .unwrap();
+    for i in 1..=20 {
+        let x = i as f32 * 10.0;
+        s.execute_sql(&format!("INSERT INTO tv VALUES ({i}, '[{x},0,0,0]')"))
+            .unwrap();
+    }
+
+    let top_id = |s: &mut Session, q: &str| -> i64 {
+        s.execute_sql(&format!(
+            "SELECT id FROM tv ORDER BY emb <-> '{q}'::vector LIMIT 1"
+        ))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows[0][0]
+            .as_i64()
+            .unwrap()
+            .unwrap()
+    };
+
+    s.execute_sql("BEGIN").unwrap();
+    s.execute_sql("INSERT INTO tv VALUES (100, '[0.1,0,0,0]')")
+        .unwrap();
+    assert_eq!(top_id(&mut s, "[0,0,0,0]"), 100);
+
+    // Update moves id=100 far away and inserts id=101 inside a savepoint.
+    s.execute_sql("UPDATE tv SET emb = '[999,0,0,0]' WHERE id = 100")
+        .unwrap();
+    assert_eq!(top_id(&mut s, "[0,0,0,0]"), 1);
+
+    s.execute_sql("SAVEPOINT sp").unwrap();
+    s.execute_sql("INSERT INTO tv VALUES (101, '[0.05,0,0,0]')")
+        .unwrap();
+    assert_eq!(top_id(&mut s, "[0,0,0,0]"), 101);
+    s.execute_sql("ROLLBACK TO SAVEPOINT sp").unwrap();
+    assert_eq!(top_id(&mut s, "[0,0,0,0]"), 1);
+
+    s.execute_sql("DELETE FROM tv WHERE id = 1").unwrap();
+    assert_eq!(top_id(&mut s, "[0,0,0,0]"), 2);
+
+    s.execute_sql("INSERT INTO tv VALUES (102, '[0.2,0,0,0]')")
+        .unwrap();
+    assert_eq!(top_id(&mut s, "[0,0,0,0]"), 102);
+    s.execute_sql("COMMIT").unwrap();
+
+    assert_eq!(top_id(&mut s, "[0,0,0,0]"), 102);
+    let snapshot = store.read_branch("main").unwrap();
+    let schema = load_table(&snapshot, "tv").unwrap().unwrap();
+    check_graph(&snapshot, (schema.id, schema.indexes[0].id));
+}
+
+#[test]
+fn fast_insert_two_sessions_concurrent_writes() {
+    let store = fresh_store();
+    let mut setup = Session::new(store.clone(), "main");
+    setup
+        .execute_sql(
+            "CREATE TABLE ct (id INT PRIMARY KEY, emb VECTOR(4));
+             CREATE INDEX ct_idx ON ct USING hnsw (emb vector_l2_ops);",
+        )
+        .unwrap();
+    let mut rng = Random(77);
+    for i in 0..30 {
+        let v = rng.vector(4);
+        setup
+            .execute_sql(&format!("INSERT INTO ct VALUES ({i}, '{v:?}')"))
+            .unwrap();
+    }
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for worker in 0..2usize {
+        let st = store.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let mut s = Session::new(st, "main");
+            let mut r = Random(1000 + worker as u64);
+            b.wait();
+            for i in 0..25 {
+                let id = 100 + worker * 100 + i;
+                let v = r.vector(4);
+                // Mix autocommit and explicit READ COMMITTED transactions with retry on conflict.
+                let use_tx = i % 3 == 0;
+                loop {
+                    let res: SqlResult<()> = (|| {
+                        if use_tx {
+                            s.execute_sql("BEGIN")?;
+                        }
+                        s.execute_sql(&format!("INSERT INTO ct VALUES ({id}, '{v:?}')"))?;
+                        if i % 5 == 0 {
+                            let v2 = r.vector(4);
+                            s.execute_sql(&format!(
+                                "UPDATE ct SET emb = '{v2:?}' WHERE id = {id}"
+                            ))?;
+                        }
+                        if use_tx {
+                            s.execute_sql("COMMIT")?;
+                        }
+                        Ok(())
+                    })();
+                    match res {
+                        Ok(()) => break,
+                        Err(e) if e.sqlstate() == "40001" => {
+                            if use_tx {
+                                let _ = s.execute_sql("ROLLBACK");
+                            }
+                            continue;
+                        }
+                        Err(e) => panic!("unexpected error on worker {worker} i={i}: {e}"),
+                    }
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let count = setup
+        .execute_sql("SELECT COUNT(*) FROM ct")
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 80);
+
+    let snapshot = store.read_branch("main").unwrap();
+    let schema = load_table(&snapshot, "ct").unwrap().unwrap();
+    let keys = check_graph(&snapshot, (schema.id, schema.indexes[0].id));
+    assert_eq!(keys.len(), 80);
+}
+
+#[test]
+fn fast_insert_honors_cancel() {
+    let (fixture, mut rng) = Fixture::with_vectors(VectorMetric::L2, 100, 4);
+    let v = rng.vector(4);
+    let interrupt = Interrupt::default();
+    interrupt.start(0, 0, 0, 0);
+    interrupt.cancel();
+    let mut batch = WriteBatch::new("main");
+    let err = hnsw_insert(
+        &fixture.store,
+        &mut batch,
+        INDEX,
+        VectorMetric::L2,
+        &999u64.to_be_bytes(),
+        &v,
+        &interrupt,
+    )
+    .expect_err("expected cancel error");
+    assert_eq!(err.sqlstate(), "57014");
+    assert!(batch.is_empty());
+    interrupt.finish();
+}
