@@ -423,3 +423,32 @@ fn whole_row_works_with_pg_catalog_table_in_from() {
         "users",
     );
 }
+
+#[test]
+fn cte_in_subquery_does_not_hide_schema_qualified_optional_outer_row() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE SCHEMA sales; CREATE SCHEMA extra;
+         CREATE TABLE sales.t1 (a int, b int);
+         CREATE TABLE extra.other (id int PRIMARY KEY);
+         INSERT INTO sales.t1 VALUES (1, 2);
+         INSERT INTO extra.other VALUES (1);
+         SET search_path = sales;",
+    );
+    let res = s
+        .execute_sql(
+            "SELECT (WITH t1 AS (SELECT 1 AS a) SELECT to_jsonb(sales.t1.*) FROM t1 LIMIT 1)
+             FROM extra.other LEFT JOIN t1 ON t1.a = 77 LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(res[0].rows, [[Value::Null]]);
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT (WITH t1 AS (SELECT 1 AS a) SELECT to_jsonb(t1.*) FROM t1 LIMIT 1)
+             FROM extra.other LEFT JOIN t1 ON t1.a = 77 LIMIT 1",
+        ),
+        "{\"a\": 1}",
+    );
+}
