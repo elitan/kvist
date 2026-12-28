@@ -9,6 +9,7 @@
 //! The usual way decides what fails: if there is an error for any row, it reads the table again. For
 //! the tables of a join, see [`TableCheck`].
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use super::known_sets::Check;
@@ -142,8 +143,8 @@ struct Budget {
     max_bytes: usize,
     /// Roughly the rows of the table.
     all_rows: usize,
-    read: AtomicUsize,
-    bytes: AtomicUsize,
+    /// `(read, bytes)` counted together so threads never see another thread's bytes without its rows.
+    spent: Mutex<(usize, usize)>,
 }
 
 impl Budget {
@@ -151,17 +152,20 @@ impl Budget {
         Self {
             max_bytes,
             all_rows: usize::try_from(all_rows).unwrap_or(usize::MAX),
-            read: AtomicUsize::new(0),
-            bytes: AtomicUsize::new(0),
+            spent: Mutex::new((0, 0)),
         }
     }
 
     /// Fails if it is too much, or will be if the rest of the table is like what was read. So little
     /// is read for nothing.
     fn spend(&self, read: usize, bytes: &mut usize) -> SqlResult<()> {
-        let bytes = std::mem::take(bytes);
-        let read = self.read.fetch_add(read, Relaxed) + read;
-        let bytes = self.bytes.fetch_add(bytes, Relaxed) + bytes;
+        let added = std::mem::take(bytes);
+        let (read, bytes) = {
+            let mut spent = self.spent.lock().unwrap();
+            spent.0 += read;
+            spent.1 += added;
+            *spent
+        };
         let of_all = |bytes: usize| bytes as f64 / read.max(1) as f64 * self.all_rows as f64;
         let max = self.max_bytes as f64;
         let is_too_much = if read > self.all_rows / 2 {
@@ -187,7 +191,8 @@ impl Budget {
 
     /// `rest` was found since the last check, and all rows are read.
     fn was_enough(&self, rest: usize) -> bool {
-        self.may_keep(self.bytes.load(Relaxed) + rest)
+        let bytes = self.spent.lock().unwrap().1;
+        self.may_keep(bytes + rest)
     }
 }
 
@@ -898,5 +903,39 @@ mod tests {
             assert!(!contains_volatile(&call), "{name}");
             assert!(!is_session_function(name) && !is_agg_name(name), "{name}");
         }
+    }
+
+    /// Threads spending the same per-row bytes whose total stays just under `max_bytes` must never
+    /// spuriously exceed the budget by observing another thread's bytes before its row count.
+    #[test]
+    fn budget_counts_rows_and_bytes_together() {
+        let threads = 8;
+        let rounds = 50;
+        let mut failures = 0usize;
+        for _ in 0..rounds {
+            // 1,048,576 rows at 1,000 bytes/row = 1,048,576,000 bytes total (< 1,049,000,000 max).
+            // Across 2,048 chunks (half the table), even a 1-chunk skew between `read` and `bytes`
+            // projects > 1,049,000,000 and spuriously fails if the two counters are updated separately.
+            let budget = Budget::new(1_049_000_000, 1_048_576);
+            let barrier = std::sync::Barrier::new(threads);
+            let failed = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(|| {
+                        barrier.wait();
+                        for _ in 0..256 {
+                            let mut bytes = 256_000;
+                            if budget.spend(256, &mut bytes).is_err() {
+                                failed.store(true, Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
+            if failed.load(Relaxed) || !budget.was_enough(0) {
+                failures += 1;
+            }
+        }
+        assert_eq!(failures, 0, "failed in {failures} of {rounds} rounds");
     }
 }
