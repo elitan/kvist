@@ -1,13 +1,80 @@
 //! Reading the tables of `pg_catalog` and `information_schema` with the conditions of the query.
 
+use std::cell::OnceCell;
+
 use super::joins::names_later_table;
 use super::levels::for_each_column;
 use super::select::{Bindings, column_of, for_each_child_mut};
 use super::*;
+use crate::catalog::{PREFIX_CAT_TABLE, list_tables, read_table};
 use crate::catalog_lookup::Directory;
 use crate::catalog_reader::{CatalogReader, Condition, Keys, Wanted};
 use crate::parser::may_be_named;
 use crate::pg_catalog::resolve_virtual_table;
+
+/// Evaluates `pg_stats` table visibility for the current session, lazily consulting current
+/// branch HEAD during time-travel (`AS OF` or `kvist.as_of_commit`) so historical snapshots cannot
+/// leak statistics for tables whose RLS was enabled or tightened after the snapshot commit.
+struct StatsVisibility<'a> {
+    session: &'a Session,
+    check_head: bool,
+    head_tables: OnceCell<Vec<TableSchema>>,
+}
+
+impl<'a> StatsVisibility<'a> {
+    fn new(session: &'a Session, is_old: bool) -> Self {
+        Self {
+            session,
+            check_head: is_old || session.is_as_of_pinned(),
+            head_tables: OnceCell::new(),
+        }
+    }
+
+    fn is_visible(&self, table: &TableSchema) -> SqlResult<bool> {
+        if !self.session.table_stats_visible(table) {
+            return Ok(false);
+        }
+        if self.check_head {
+            let head_tables = match self.head_tables.get() {
+                Some(tables) => tables,
+                None => {
+                    let snap = self.session.store.read_branch(&self.session.branch)?;
+                    let view = DbScopedView {
+                        inner: &snap,
+                        prefix: &self.session.db_prefix,
+                    };
+                    let mut tables = list_tables(&view)?;
+                    // Also inspect uncommitted table DDL staged in the current transaction's
+                    // overlay without recording a ReadSet scan.
+                    if let Some(tx) = &self.session.tx {
+                        let start = [self.session.db_prefix.as_slice(), PREFIX_CAT_TABLE].concat();
+                        let end = match next_prefix(&start) {
+                            Some(end) => std::ops::Bound::Excluded(end),
+                            None => std::ops::Bound::Unbounded,
+                        };
+                        for (_, val) in tx.overlay.range((std::ops::Bound::Included(start), end)) {
+                            if let Some(raw) = val {
+                                tables.push(read_table(raw)?);
+                            }
+                        }
+                    }
+                    let _ = self.head_tables.set(tables);
+                    self.head_tables.get().expect("just initialized")
+                }
+            };
+            for head in head_tables {
+                if (head.id == table.id
+                    || (head.schema.eq_ignore_ascii_case(&table.schema)
+                        && head.name.eq_ignore_ascii_case(&table.name)))
+                    && !self.session.table_stats_visible(head)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
 
 /// Look for at most this many values in another table. More are found faster by the join.
 const MOST_KEYS: usize = 1000;
@@ -123,11 +190,13 @@ impl Session {
             false => self.catalog()?,
             true => Arc::default(),
         };
+        let stats_vis = StatsVisibility::new(self, is_old);
         let reader = CatalogReader {
             view,
             root,
             catalog: &catalog,
             view_columns: &|v| catalog.view_columns(v, || self.view_columns(&v.query)),
+            stats_visible: &|t| stats_vis.is_visible(t),
             wanted: Some(Wanted {
                 conditions: &|c| self.own_conditions(where_clause, qual, c, params, ctes),
                 uses: &|column| used.is_none_or(|u| u.uses(qual, column)),
@@ -232,6 +301,7 @@ impl Session {
                 root,
                 catalog: &CatalogLookup::default(),
                 view_columns: &|_| Vec::new(),
+                stats_visible: &|_| Ok(false),
                 wanted: None,
             };
             resolve_virtual_table(&reader, schema, name, &self.database)
@@ -441,6 +511,7 @@ impl Session {
         conditions: &[Condition],
     ) -> SqlResult<Relation> {
         let catalog = self.catalog()?;
+        let stats_vis = StatsVisibility::new(self, false);
         let table = self.with_root_view(|root| {
             let reader = CatalogReader {
                 view: &DbScopedView {
@@ -450,6 +521,7 @@ impl Session {
                 root,
                 catalog: &catalog,
                 view_columns: &|v| catalog.view_columns(v, || self.view_columns(&v.query)),
+                stats_visible: &|t| stats_vis.is_visible(t),
                 wanted: Some(Wanted {
                     conditions: &|_| conditions.to_vec(),
                     uses: &|column| used.is_none_or(|u| u.uses(source.qual, column)),
