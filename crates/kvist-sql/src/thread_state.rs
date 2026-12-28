@@ -55,6 +55,7 @@ mod tests {
         "EARLY_PLANS",
         "FOLDED",
         "FORCE_FULL_COMMIT_CHECKS",
+        "FORCE_OLD_RLS_EVAL",
         "FOUND",
         "GROUPED",
         "HASHED",

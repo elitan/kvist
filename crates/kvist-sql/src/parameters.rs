@@ -9,11 +9,12 @@ use crate::time_zone;
 
 /// Those that clients hear about whenever they change (`ParameterStatus`), as PostgreSQL 18 spells
 /// them.
-pub(crate) const REPORTED: [&str; 8] = [
+pub(crate) const REPORTED: [&str; 9] = [
     "application_name",
     "client_encoding",
     "DateStyle",
     "default_transaction_read_only",
+    "in_hot_standby",
     "IntervalStyle",
     "search_path",
     "standard_conforming_strings",

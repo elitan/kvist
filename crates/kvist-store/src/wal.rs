@@ -3,10 +3,13 @@ use serde::{Deserialize, Serialize};
 use crate::dag::{CommitId, MergeStrategy};
 use crate::error::{Result, StoreError};
 use crate::io::StorageIo;
-use crate::page::checksum64_prefix16;
+use crate::page::{checksum64_prefix16, checksum64_prefix24};
 
 pub const WAL_MAGIC: [u8; 4] = *b"VLWL";
 pub const WAL_HEADER_SIZE: usize = 24;
+/// Term-stamped WAL record magic (`[4B magic][4B payload_len][8B lsn][8B term][8B checksum]`).
+pub const WAL_MAGIC_V2: [u8; 4] = *b"VLW2";
+pub const WAL_HEADER_SIZE_V2: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum KvOp {
@@ -87,6 +90,7 @@ pub enum WalOp {
 #[derive(Debug, Clone)]
 pub struct WalRecord {
     pub lsn: u64,
+    pub term: u64,
     pub op: WalOp,
 }
 
@@ -454,14 +458,20 @@ const WAL_RECYCLE_BYTES: u64 = 2 * WAL_GROW_BYTES;
 pub struct Wal {
     next_lsn: u64,
     write_offset: u64,
+    term: u64,
     encode_buf: Vec<u8>,
 }
 
 impl Wal {
     pub fn new(next_lsn: u64, write_offset: u64) -> Self {
+        Self::with_term(next_lsn, write_offset, 0)
+    }
+
+    pub fn with_term(next_lsn: u64, write_offset: u64, term: u64) -> Self {
         Self {
             next_lsn,
             write_offset,
+            term,
             encode_buf: Vec::with_capacity(4096),
         }
     }
@@ -470,8 +480,23 @@ impl Wal {
         self.next_lsn.saturating_sub(1)
     }
 
+    pub fn current_term(&self) -> u64 {
+        self.term
+    }
+
+    pub fn set_term(&mut self, term: u64) {
+        self.term = term;
+    }
+
     pub fn write_offset(&self) -> u64 {
         self.write_offset
+    }
+
+    /// Advance WAL state after writing an already-verified raw WAL frame (standby ingestion).
+    pub(crate) fn advance_raw(&mut self, lsn: u64, term: u64, frame_len: usize) {
+        self.next_lsn = lsn + 1;
+        self.term = self.term.max(term);
+        self.write_offset += frame_len as u64;
     }
 
     /// Verify that `op`'s encoded WAL payload and all length-prefixed fields fit in `u32::MAX`.
@@ -595,14 +620,23 @@ impl Wal {
 
     /// Encode a single `WalOp` frame directly into `out`, advancing `next_lsn` and `write_offset`.
     /// Returns `(lsn, start_offset_in_file)`. Used by pipelined group-commit batching!
+    ///
+    /// Uses v1 (`VLWL`, 24B header) when `term == 0` for byte-for-byte v0.3.x compatibility, and
+    /// v2 (`VLW2`, 32B header carrying `term`) when `term > 0`.
     #[inline]
     pub fn encode_op_into(&mut self, op: &WalOp, out: &mut Vec<u8>) -> Result<(u64, u64)> {
         Self::check_wal_op_size(op)?;
         let lsn = self.next_lsn;
         let file_off = self.write_offset;
+        let term = self.term;
 
         let hdr_start = out.len();
-        out.resize(hdr_start + WAL_HEADER_SIZE, 0);
+        let hdr_size = if term == 0 {
+            WAL_HEADER_SIZE
+        } else {
+            WAL_HEADER_SIZE_V2
+        };
+        out.resize(hdr_start + hdr_size, 0);
         let payload_start = out.len();
         encode_wal_op_into(op, out);
         let payload_len = out.len() - payload_start;
@@ -613,17 +647,29 @@ impl Wal {
             ));
         };
 
-        let mut hdr16 = [0u8; 16];
-        hdr16[0..4].copy_from_slice(&WAL_MAGIC);
-        hdr16[4..8].copy_from_slice(&payload_u32.to_le_bytes());
-        hdr16[8..16].copy_from_slice(&lsn.to_le_bytes());
-        let csum = checksum64_prefix16(&hdr16, &out[payload_start..]);
+        if term == 0 {
+            let mut hdr16 = [0u8; 16];
+            hdr16[0..4].copy_from_slice(&WAL_MAGIC);
+            hdr16[4..8].copy_from_slice(&payload_u32.to_le_bytes());
+            hdr16[8..16].copy_from_slice(&lsn.to_le_bytes());
+            let csum = checksum64_prefix16(&hdr16, &out[payload_start..]);
 
-        out[hdr_start..hdr_start + 16].copy_from_slice(&hdr16);
-        out[hdr_start + 16..hdr_start + 24].copy_from_slice(&csum.to_le_bytes());
+            out[hdr_start..hdr_start + 16].copy_from_slice(&hdr16);
+            out[hdr_start + 16..hdr_start + 24].copy_from_slice(&csum.to_le_bytes());
+        } else {
+            let mut hdr24 = [0u8; 24];
+            hdr24[0..4].copy_from_slice(&WAL_MAGIC_V2);
+            hdr24[4..8].copy_from_slice(&payload_u32.to_le_bytes());
+            hdr24[8..16].copy_from_slice(&lsn.to_le_bytes());
+            hdr24[16..24].copy_from_slice(&term.to_le_bytes());
+            let csum = checksum64_prefix24(&hdr24, &out[payload_start..]);
+
+            out[hdr_start..hdr_start + 24].copy_from_slice(&hdr24);
+            out[hdr_start + 24..hdr_start + 32].copy_from_slice(&csum.to_le_bytes());
+        }
 
         self.next_lsn += 1;
-        self.write_offset += (WAL_HEADER_SIZE + payload_len) as u64;
+        self.write_offset += (hdr_size + payload_len) as u64;
         Ok((lsn, file_off))
     }
 
@@ -669,8 +715,82 @@ impl Wal {
     /// No records at the start of the file, i.e. nothing that is missing in the last checkpoint.
     pub fn is_blank(io: &dyn StorageIo) -> Result<bool> {
         let mut magic = [0u8; 4];
-        Ok(io.read_at(0, &mut magic)? < magic.len() || magic != WAL_MAGIC)
+        Ok(io.read_at(0, &mut magic)? < magic.len()
+            || (magic != WAL_MAGIC && magic != WAL_MAGIC_V2))
     }
+}
+
+/// Decode and checksum-verify a single encoded WAL record frame (`VLWL` or `VLW2`) from `src`.
+/// Returns `(record, frame_byte_len)`.
+pub fn decode_wal_frame(src: &[u8]) -> Result<(WalRecord, usize)> {
+    if src.len() < WAL_HEADER_SIZE {
+        return Err(StoreError::CorruptWal {
+            offset: 0,
+            reason: "truncated WAL frame header".into(),
+        });
+    }
+    let magic = &src[0..4];
+    let (hdr_size, payload_len, lsn, term, stored_csum, is_v2) = if magic == WAL_MAGIC {
+        let payload_len = u32::from_le_bytes(src[4..8].try_into().unwrap()) as usize;
+        let lsn = u64::from_le_bytes(src[8..16].try_into().unwrap());
+        let stored_csum = u64::from_le_bytes(src[16..24].try_into().unwrap());
+        (WAL_HEADER_SIZE, payload_len, lsn, 0u64, stored_csum, false)
+    } else if magic == WAL_MAGIC_V2 {
+        if src.len() < WAL_HEADER_SIZE_V2 {
+            return Err(StoreError::CorruptWal {
+                offset: 0,
+                reason: "truncated WAL v2 frame header".into(),
+            });
+        }
+        let payload_len = u32::from_le_bytes(src[4..8].try_into().unwrap()) as usize;
+        let lsn = u64::from_le_bytes(src[8..16].try_into().unwrap());
+        let term = u64::from_le_bytes(src[16..24].try_into().unwrap());
+        let stored_csum = u64::from_le_bytes(src[24..32].try_into().unwrap());
+        (
+            WAL_HEADER_SIZE_V2,
+            payload_len,
+            lsn,
+            term,
+            stored_csum,
+            true,
+        )
+    } else {
+        return Err(StoreError::CorruptWal {
+            offset: 0,
+            reason: "invalid WAL frame magic".into(),
+        });
+    };
+    let Some(frame_len) = hdr_size.checked_add(payload_len) else {
+        return Err(StoreError::CorruptWal {
+            offset: 0,
+            reason: "WAL frame length overflow".into(),
+        });
+    };
+    if src.len() < frame_len {
+        return Err(StoreError::CorruptWal {
+            offset: 0,
+            reason: format!(
+                "truncated WAL frame payload (need {frame_len}, have {})",
+                src.len()
+            ),
+        });
+    }
+    let payload = &src[hdr_size..frame_len];
+    let computed = if is_v2 {
+        let hdr24: [u8; 24] = src[0..24].try_into().unwrap();
+        checksum64_prefix24(&hdr24, payload)
+    } else {
+        let hdr16: [u8; 16] = src[0..16].try_into().unwrap();
+        checksum64_prefix16(&hdr16, payload)
+    };
+    if computed != stored_csum {
+        return Err(StoreError::CorruptWal {
+            offset: 0,
+            reason: "WAL frame checksum mismatch".into(),
+        });
+    }
+    let op = decode_wal_op(payload)?;
+    Ok((WalRecord { lsn, term, op }, frame_len))
 }
 
 /// Reads this much at a time, or one record if that is larger.
@@ -685,6 +805,7 @@ pub struct WalReader<'a> {
     file_len: u64,
     checkpoint_lsn: u64,
     last_lsn: Option<u64>,
+    last_term: u64,
     /// End of the last valid record.
     end: u64,
     /// Part of the file, starting at `buf_at`.
@@ -700,6 +821,7 @@ impl<'a> WalReader<'a> {
             file_len: io.len()?,
             checkpoint_lsn,
             last_lsn: None,
+            last_term: 0,
             end: 0,
             buf: Vec::new(),
             buf_at: 0,
@@ -711,38 +833,79 @@ impl<'a> WalReader<'a> {
         self.last_lsn
     }
 
+    /// Term of the last record that was read.
+    pub fn last_term(&self) -> u64 {
+        self.last_term
+    }
+
     /// The next record, also if the checkpoint already includes it. `None` at the end of the log.
     ///
     /// A complete record that this version cannot read comes from a newer one. That is an error,
     /// as the log would otherwise be cut off there, unless the checkpoint includes it.
     pub fn next_record(&mut self) -> Result<Option<WalRecord>> {
+        self.next_record_with_raw()
+            .map(|opt| opt.map(|(rec, _)| rec))
+    }
+
+    /// Like [`Self::next_record`], also returning the raw checksummed frame bytes of the record.
+    pub(crate) fn next_record_with_raw(&mut self) -> Result<Option<(WalRecord, Vec<u8>)>> {
         loop {
-            let Some(hdr) = self.peek(WAL_HEADER_SIZE)? else {
+            let Some(hdr_prefix) = self.peek(WAL_HEADER_SIZE)? else {
                 return Ok(None);
             };
-            if hdr[0..4] != WAL_MAGIC {
+            let is_v2 = if hdr_prefix[0..4] == WAL_MAGIC {
+                false
+            } else if hdr_prefix[0..4] == WAL_MAGIC_V2 {
+                true
+            } else {
                 return Ok(None);
-            }
-            let hdr16: [u8; 16] = hdr[0..16].try_into().unwrap();
+            };
+            let hdr_size = if is_v2 {
+                WAL_HEADER_SIZE_V2
+            } else {
+                WAL_HEADER_SIZE
+            };
+            let Some(hdr) = self.peek(hdr_size)? else {
+                return Ok(None);
+            };
             let payload_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
             let lsn = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-            let stored_csum = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+            let (term, stored_csum, hdr16, hdr24) = if is_v2 {
+                let term = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+                let stored_csum = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+                let hdr24: [u8; 24] = hdr[0..24].try_into().unwrap();
+                (term, stored_csum, [0u8; 16], hdr24)
+            } else {
+                let stored_csum = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+                let hdr16: [u8; 16] = hdr[0..16].try_into().unwrap();
+                (0u64, stored_csum, hdr16, [0u8; 24])
+            };
             if !self.is_next(lsn) {
                 return Ok(None);
             }
-            let Some(record) = self.peek(WAL_HEADER_SIZE + payload_len)? else {
+            let Some(frame_len) = hdr_size.checked_add(payload_len) else {
                 return Ok(None);
             };
-            let payload = &record[WAL_HEADER_SIZE..];
-            if checksum64_prefix16(&hdr16, payload) != stored_csum {
+            let Some(record) = self.peek(frame_len)? else {
+                return Ok(None);
+            };
+            let payload = &record[hdr_size..];
+            let computed = if is_v2 {
+                checksum64_prefix24(&hdr24, payload)
+            } else {
+                checksum64_prefix16(&hdr16, payload)
+            };
+            if computed != stored_csum {
                 return Ok(None);
             }
+            let raw = record.to_vec();
             let op = decode_wal_op(payload);
             let offset = self.end;
-            self.end += (WAL_HEADER_SIZE + payload_len) as u64;
+            self.end += frame_len as u64;
             self.last_lsn = Some(lsn);
+            self.last_term = term;
             match op {
-                Ok(op) => return Ok(Some(WalRecord { lsn, op })),
+                Ok(op) => return Ok(Some((WalRecord { lsn, term, op }, raw))),
                 Err(_) if lsn <= self.checkpoint_lsn => {}
                 Err(e) => {
                     return Err(StoreError::CorruptWal {
@@ -790,7 +953,12 @@ impl<'a> WalReader<'a> {
 
     /// The log to continue with once all records were read. Unless the file is `read_only`, cuts
     /// off everything after the last one: a lost record must not come back after new ones.
-    pub fn into_wal(mut self, read_only: bool) -> Result<Wal> {
+    pub fn into_wal(self, read_only: bool) -> Result<Wal> {
+        let term = self.last_term;
+        self.into_wal_with_term(read_only, term)
+    }
+
+    pub fn into_wal_with_term(mut self, read_only: bool, term: u64) -> Result<Wal> {
         let last_lsn = self.last_lsn.unwrap_or(0).max(self.checkpoint_lsn);
         // Start over if the checkpoint includes everything.
         let end = if last_lsn > self.checkpoint_lsn {
@@ -815,6 +983,6 @@ impl<'a> WalReader<'a> {
             }
             self.io.sync()?;
         }
-        Ok(Wal::new(last_lsn + 1, end))
+        Ok(Wal::with_term(last_lsn + 1, end, term))
     }
 }

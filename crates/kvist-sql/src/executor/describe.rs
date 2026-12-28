@@ -48,6 +48,8 @@ struct VisitFlags {
     /// True if any visited expression, RLS policy, or view query uses one of the four stable
     /// session functions.
     has_stable_session: bool,
+    /// True if any visited table (directly, via a view, or as a DML target) has RLS enabled.
+    has_rls: bool,
     /// True if any table factor in the statement (or an expanded view) uses `AS OF`.
     has_as_of: bool,
     /// True if the statement invokes a non-builtin function or procedure.
@@ -126,6 +128,8 @@ struct CheckedStmt {
     settings_may_change: bool,
     /// Replayed `Session::function_may_write` value (used when `tx.is_none()`).
     function_may_write: bool,
+    /// Active role and `row_security` setting when `has_rls` was true (`None` for non-RLS).
+    rls_guard: Option<(String, rls::RowSecurityGuc)>,
 }
 
 /// Finds the columns of queries without running them.
@@ -800,14 +804,8 @@ impl<'a> Describer<'a> {
             own_oid: None,
         };
         if let Ok(Some(table)) = self.session.resolve_table_cached(schema, name) {
-            if table.row_security_enabled && !self.flags.get().has_stable_session {
-                let has_stable = table.policies.iter().any(|p| {
-                    p.using_expr.as_ref().is_some_and(uses_stable_session)
-                        || p.with_check_expr.as_ref().is_some_and(uses_stable_session)
-                });
-                if has_stable {
-                    self.mark_stable_session();
-                }
+            if table.row_security_enabled {
+                self.mark_rls();
             }
             return table.columns.iter().map(info).chain([ctid()]).collect();
         }
@@ -856,6 +854,9 @@ impl<'a> Describer<'a> {
                 self.unsure();
                 return Ok((Vec::new(), None));
             };
+            if table.row_security_enabled {
+                self.mark_rls();
+            }
             let columns = table.columns.iter().map(info).chain([ctid()]).collect();
             Ok((columns, None))
         });
@@ -1086,6 +1087,7 @@ impl<'a> Describer<'a> {
         target.depth = self.depth;
         target.problems = Rc::clone(&self.problems);
         target.views = Rc::clone(&self.views);
+        target.flags = Rc::clone(&self.flags);
         let columns = target.table(schema.as_deref(), table);
         let qualifier = Some(alias.cloned().unwrap_or_else(|| table.to_string()));
         let mut relation: (Vec<_>, Vec<_>) = (columns.into_iter())
@@ -1290,6 +1292,13 @@ impl Describer<'_> {
 
     fn mark_stable_session(&self) {
         let mut f = self.flags.get();
+        f.has_stable_session = true;
+        self.flags.set(f);
+    }
+
+    fn mark_rls(&self) {
+        let mut f = self.flags.get();
+        f.has_rls = true;
         f.has_stable_session = true;
         self.flags.set(f);
     }
@@ -2219,7 +2228,10 @@ impl Session {
                             && &*cached.database == self.database.as_str()
                             && cached.search_path.as_deref() == self.setting("search_path")
                             && cached.param_types.as_ref() == self.param_types.borrow().as_slice()
-                            && (cached.checked_may_write || self.tx.is_some());
+                            && (cached.checked_may_write || self.tx.is_some())
+                            && cached.rls_guard.as_ref().is_none_or(|(role, rs)| {
+                                *rs == self.row_security_setting() && role == &self.current_role()
+                            });
                         matches.then_some((
                             cached.names_exist,
                             cached.settings_may_change,
@@ -2275,6 +2287,9 @@ impl Session {
                         names_exist: self.names_exist.get(),
                         settings_may_change: self.settings_may_change.get(),
                         function_may_write: self.function_may_write.get(),
+                        rls_guard: flags
+                            .has_rls
+                            .then(|| (self.current_role(), self.row_security_setting())),
                     });
                     cache.state.store(CACHE_READY, Relaxed);
                 }
@@ -2300,14 +2315,15 @@ impl Session {
         describer.visit_statement(stmt);
         self.interrupt.check()?;
         let problems = describer.problems.take();
-        let flags = describer.flags.get();
+        let mut flags = describer.flags.get();
         if check_types {
             self.names_exist.set(!problems.unsure);
             // Only pay for the settings-change walk when the statement can evaluate one of the
             // four stable session functions; otherwise leave `settings_may_change` at true.
             if problems.first.is_none() && !problems.unsure && flags.has_stable_session {
-                self.settings_may_change
-                    .set(self.statement_may_change_settings(stmt));
+                let (may_change, saw_rls) = self.statement_may_change_settings(stmt);
+                self.settings_may_change.set(may_change);
+                flags.has_rls |= saw_rls;
             }
         }
         let first = problems.first;
@@ -2316,8 +2332,9 @@ impl Session {
 
     /// True unless every expression, view, CTE and DML target of `stmt` is known not to change
     /// session settings (`set_config`, `set_limit`, user functions, triggers, FK cascades, or table
-    /// rules with user functions).
-    fn statement_may_change_settings(&self, mut stmt: &Statement) -> bool {
+    /// rules with user functions). Also reports whether any visited table had RLS enabled, so the
+    /// statement check cache guards `settings_may_change` by role and `row_security`.
+    fn statement_may_change_settings(&self, mut stmt: &Statement) -> (bool, bool) {
         while let Statement::Explain { inner, .. } = stmt {
             stmt = inner;
         }
@@ -2325,9 +2342,11 @@ impl Session {
             session: self,
             active_views: HashSet::new(),
             clean_views: HashSet::new(),
+            active_rls_tables: Vec::new(),
+            saw_rls: false,
             depth: self.view_depth.get(),
         };
-        match stmt {
+        let may_change = match stmt {
             Statement::Query(q) => check.query(q),
             Statement::CreateTableAs(ctas) => check.query(&ctas.query),
             Statement::CreateMaterializedView(mv) => check.query(&mv.query),
@@ -2336,7 +2355,8 @@ impl Session {
             Statement::Delete(s) => check.delete(s),
             Statement::Merge(s) => check.merge(s),
             _ => true,
-        }
+        };
+        (may_change, check.saw_rls)
     }
 
     /// Add to the error of a statement what PostgreSQL says about a column that does not exist.
@@ -2945,8 +2965,8 @@ impl Session {
     }
 }
 
-/// Fast in-memory check for whether a view query directly contains one of the four stable session
-/// functions (without doing catalog lookups).
+/// Fast in-memory check for whether a view query contains one of the four stable session
+/// functions (including inside subqueries).
 fn query_uses_stable_session(q: &Query) -> bool {
     fn expr_has(e: &Expr) -> bool {
         match e {
@@ -2967,9 +2987,6 @@ fn query_uses_stable_session(q: &Query) -> bool {
             }
         });
         found
-    }
-    fn item_has(i: &SelectItem) -> bool {
-        matches!(i, SelectItem::Expr { expr, .. } if expr_has(expr))
     }
     fn factor_has(tf: &TableFactor) -> bool {
         match tf {
@@ -2992,7 +3009,10 @@ fn query_uses_stable_session(q: &Query) -> bool {
                 });
                 group_has
                     || sel.distinct_on.iter().any(expr_has)
-                    || sel.projection.iter().any(item_has)
+                    || sel
+                        .projection
+                        .iter()
+                        .any(|i| matches!(i, SelectItem::Expr { expr, .. } if expr_has(expr)))
                     || sel.from.iter().any(factor_has)
                     || sel
                         .joins
@@ -3023,6 +3043,8 @@ struct SettingsCheck<'a> {
     session: &'a Session,
     active_views: HashSet<(String, String)>,
     clean_views: HashSet<(String, String)>,
+    active_rls_tables: Vec<u32>,
+    saw_rls: bool,
     depth: usize,
 }
 
@@ -3154,10 +3176,7 @@ impl SettingsCheck<'_> {
                             self.session.resolve_table_cached(schema.as_deref(), name)
                             && tbl.row_security_enabled
                         {
-                            return tbl.policies.iter().any(|p| {
-                                p.using_expr.as_ref().is_some_and(|e| self.expr(e))
-                                    || p.with_check_expr.as_ref().is_some_and(|e| self.expr(e))
-                            });
+                            return self.rls_policies(&tbl);
                         }
                         false
                     }
@@ -3172,6 +3191,34 @@ impl SettingsCheck<'_> {
                 *is_call || exprs.iter().any(|e| self.expr(e))
             }
         }
+    }
+
+    fn rls_policies(&mut self, tbl: &TableSchema) -> bool {
+        self.saw_rls = true;
+        if self.session.rls_mode(tbl) == rls::RlsMode::Bypass {
+            return false;
+        }
+        if self.active_rls_tables.contains(&tbl.id) {
+            return true;
+        }
+        let role = self.session.current_role();
+        let has_subquery = tbl.policies.iter().any(|p| {
+            rls::policy_applies_to_role(p, &role)
+                && (p.using_expr.as_ref().is_some_and(contains_subquery)
+                    || p.with_check_expr.as_ref().is_some_and(contains_subquery))
+        });
+        if has_subquery {
+            self.active_rls_tables.push(tbl.id);
+        }
+        let changes = tbl.policies.iter().any(|p| {
+            rls::policy_applies_to_role(p, &role)
+                && (p.using_expr.as_ref().is_some_and(|e| self.expr(e))
+                    || p.with_check_expr.as_ref().is_some_and(|e| self.expr(e)))
+        });
+        if has_subquery {
+            self.active_rls_tables.pop();
+        }
+        changes
     }
 
     fn dml_target(&mut self, schema: &Option<String>, table: &str) -> bool {
@@ -3200,12 +3247,7 @@ impl SettingsCheck<'_> {
         if tbl.check_constraints.iter().any(|e| self.expr(e)) {
             return true;
         }
-        if tbl.row_security_enabled
-            && tbl.policies.iter().any(|p| {
-                p.using_expr.as_ref().is_some_and(|e| self.expr(e))
-                    || p.with_check_expr.as_ref().is_some_and(|e| self.expr(e))
-            })
-        {
+        if tbl.row_security_enabled && self.rls_policies(&tbl) {
             return true;
         }
         for idx in &tbl.indexes {
@@ -3518,5 +3560,122 @@ mod check_cache_tests {
 
         let persisted = s.execute_sql("SELECT n FROM t WHERE id = 1").unwrap();
         assert_eq!(persisted[0].rows, vec![vec![Value::Int64(20)]]);
+    }
+
+    #[test]
+    fn check_cache_respects_role_and_row_security_for_rls_policies() {
+        let store = open_store();
+        let mut s = Session::new(store, "main");
+        s.execute_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, tenant_id INT NOT NULL);
+             INSERT INTO t SELECT g, g FROM generate_series(1, 10) AS g;
+             CREATE FUNCTION bump_tenant(v INT) RETURNS BOOL LANGUAGE plpgsql VOLATILE AS $$
+             BEGIN
+                 PERFORM set_config('app.t', (v + 1)::text, false);
+                 RETURN true;
+             END $$;
+             ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+             CREATE POLICY p_app ON t FOR SELECT TO app_u
+                 USING (tenant_id = current_setting('app.t')::int AND bump_tenant(tenant_id));",
+        )
+        .unwrap();
+
+        let sel = parse_one("SELECT id FROM t WHERE id >= $1 ORDER BY id").unwrap();
+        let int_types = [Some(DataType::Int4)];
+        let cache = StatementCheckCache::new();
+        let cached_may_change = || {
+            cache
+                .entry
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("cache populated")
+                .settings_may_change
+        };
+
+        // 1. Owner (`postgres`, bypasses RLS) populates cache with `settings_may_change = false`.
+        //    Note: `execute_offering` restores `s.settings_may_change` to its outer default (`true`)
+        //    on return, so inspect both the cached entry and a direct `check_statement_cached` replay.
+        let r_owner1 = s
+            .execute_typed_cached(&sel, &[Value::Int64(1)], &int_types, &cache)
+            .unwrap();
+        assert_eq!(r_owner1.rows.len(), 10);
+        assert!(!cached_may_change());
+        let r_owner2 = s
+            .execute_typed_cached(&sel, &[Value::Int64(1)], &int_types, &cache)
+            .unwrap();
+        assert_eq!(r_owner2.rows.len(), 10);
+        assert_eq!(cache.hits(), 1);
+        assert!(!cached_may_change());
+        *s.param_types.borrow_mut() = int_types.to_vec();
+        s.settings_may_change.set(true);
+        s.check_statement_cached(&sel, &cache).unwrap();
+        assert_eq!(cache.hits(), 2);
+        assert!(
+            !s.settings_may_change.get(),
+            "cache replay for bypassing owner must set settings_may_change = false"
+        );
+        s.settings_may_change.set(true);
+
+        // 2. Switch to `app_u`: cache MUST miss, recompute `settings_may_change = true`, and see
+        //    every per-row `set_config('app.t', v + 1)` update (matching all 10 rows instead of
+        //    freezing `app.t = 1` on row 5!).
+        s.execute_sql("SET ROLE app_u; SET app.t = '1';").unwrap();
+        let hits_before = cache.hits();
+        let r_app1 = s
+            .execute_typed_cached(&sel, &[Value::Int64(1)], &int_types, &cache)
+            .unwrap();
+        assert_eq!(cache.hits(), hits_before, "SET ROLE must miss check cache");
+        assert!(cached_may_change());
+        assert_eq!(
+            r_app1.rows.len(),
+            10,
+            "per-row set_config in policy must advance app.t across all 10 rows"
+        );
+        // Second run as same role `app_u` hits cache AND replays `settings_may_change = true`.
+        s.execute_sql("SET app.t = '1';").unwrap();
+        let r_app2 = s
+            .execute_typed_cached(&sel, &[Value::Int64(1)], &int_types, &cache)
+            .unwrap();
+        assert_eq!(cache.hits(), hits_before + 1);
+        assert!(cached_may_change());
+        assert_eq!(r_app2.rows.len(), 10);
+        *s.param_types.borrow_mut() = int_types.to_vec();
+        s.settings_may_change.set(false);
+        s.check_statement_cached(&sel, &cache).unwrap();
+        assert_eq!(cache.hits(), hits_before + 2);
+        assert!(
+            s.settings_may_change.get(),
+            "cache replay for app_u must set settings_may_change = true"
+        );
+        s.settings_may_change.set(true);
+
+        // 3. Reverse direction (`app_u` -> owner): must miss and recompute `settings_may_change = false`.
+        let hits_before = cache.hits();
+        s.execute_sql("RESET ROLE;").unwrap();
+        let r_owner3 = s
+            .execute_typed_cached(&sel, &[Value::Int64(1)], &int_types, &cache)
+            .unwrap();
+        assert_eq!(
+            cache.hits(),
+            hits_before,
+            "RESET ROLE must miss check cache"
+        );
+        assert!(!cached_may_change());
+        assert_eq!(r_owner3.rows.len(), 10);
+
+        // 4. `SET row_security = force` as owner must also miss the cached bypass entry.
+        let hits_before = cache.hits();
+        s.execute_sql("SET row_security = force;").unwrap();
+        let r_force = s
+            .execute_typed_cached(&sel, &[Value::Int64(1)], &int_types, &cache)
+            .unwrap();
+        assert_eq!(
+            cache.hits(),
+            hits_before,
+            "SET row_security = force must miss check cache"
+        );
+        assert!(!cached_may_change());
+        assert_eq!(r_force.rows.len(), 0);
     }
 }
