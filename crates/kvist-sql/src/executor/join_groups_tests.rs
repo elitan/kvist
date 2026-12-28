@@ -391,6 +391,22 @@ fn only_some_queries_are_grouped_here() {
     ] {
         assert_eq!(compare(&mut s, &sql).0, is_grouped, "{sql}");
     }
+    // With an index, a few rows are looked up. Not if they are many.
+    s.execute_sql(
+        "ALTER TABLE big ADD COLUMN half INT; UPDATE big SET half = id % 2;
+         CREATE INDEX ON big (at); CREATE INDEX ON big (half); CREATE INDEX ON mid (small_id)",
+    )
+    .unwrap();
+    for (is_grouped, condition) in [
+        (false, "big.at = '2024-01-05'"),
+        (false, "at = '2024-01-05' AND big.n > 0"),
+        (false, "mid.small_id = 7"),
+        (true, "big.half = 1"),
+        (true, "half = 1 AND mid.n > 0"),
+    ] {
+        let sql = format!("SELECT count(*) FROM big JOIN mid {on} WHERE {condition}");
+        assert_eq!(compare(&mut s, &sql).0, is_grouped, "{sql}");
+    }
     // Wrong queries.
     for (code, sql) in [
         (
@@ -592,7 +608,7 @@ fn groups_that_several_parts_have_count_once() {
         let mut groups = Groups::new(&by, &aggregates);
         for i in 0..500 {
             let row = [
-                Value::Text(format!("{i} {}", "wide ".repeat(50)).into()),
+                Value::Text(format!("{i} {}", "wide ".repeat(50))),
                 Value::Int64(i),
             ];
             let matches = Matches::default();

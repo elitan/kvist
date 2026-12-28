@@ -36,6 +36,9 @@ const LEAST_ROWS_TO_LOOK: usize = 8_000;
 /// How many rows of each part to look at before the scan.
 const SAMPLED_ROWS: usize = 250;
 
+/// The same to see whether a filter leaves almost none. The usual way is often fast then.
+const FEW_SAMPLED_ROWS: usize = 64;
+
 /// With fewer rows in the largest table, [`Session::has_many_groups`] is not worth it.
 const ROWS_TO_SAMPLE: u64 = 100_000;
 
@@ -473,7 +476,7 @@ impl Session {
             || !may_stream_join(&sel.from, &sel.joins)
             || !sel.is_plain_group_by()
             || has_grouping_funcs(sel)
-            || self.finds_one_row(sel)?
+            || self.finds_few_rows(sel, params)?
         {
             return Ok(None);
         }
@@ -771,7 +774,8 @@ impl Session {
     ) -> SqlResult<bool> {
         let of = driving.own.clone();
         let of = (&*driving.table, &names[of.clone()], &types[of]);
-        let parts = self.sample_filter(of, &driving.range, &driving.conditions, params)?;
+        let range = &driving.range;
+        let parts = self.sample_filter(of, range, &driving.conditions, params, SAMPLED_ROWS)?;
         let read: usize = parts.iter().map(|p| p.0).sum();
         let kept: usize = parts.iter().map(|p| p.1).sum();
         // If they are all in one part, there may be only a few.
@@ -794,8 +798,13 @@ impl Session {
         let condition = table.own.iter().cloned().fold(None, and);
         let range =
             self.primary_key_range((table.qual, &table.table), condition.as_ref(), params)?;
-        let parts =
-            self.sample_filter((&table.table, &names, &types), &range, &conditions, params)?;
+        let parts = self.sample_filter(
+            (&table.table, &names, &types),
+            &range,
+            &conditions,
+            params,
+            FEW_SAMPLED_ROWS,
+        )?;
         let read: usize = parts.iter().map(|p| p.0).sum();
         let kept: usize = parts.iter().map(|p| p.1).sum();
         let left = table.rows as f64 * (kept + 1) as f64 / (read + 1) as f64;
@@ -811,6 +820,7 @@ impl Session {
         range: &EncodedRange,
         conditions: &[Check],
         params: &[Value],
+        rows: usize,
     ) -> SqlResult<Vec<(usize, usize)>> {
         let mut used = vec![false; names.len()];
         for (_, c) in conditions {
@@ -822,7 +832,7 @@ impl Session {
             ..RowEnv::empty(params, &self.branch)
         };
         let interrupt = &*self.interrupt;
-        self.sample(table, range, used, |kept, row| {
+        self.sample(table, range, used, rows, |kept, row| {
             *kept += usize::from(match all_hold(conditions, row, &env) {
                 Ok(is_kept) => is_kept,
                 Err(e @ (SqlError::ColumnNotRead { .. } | SqlError::Store(_))) => return Err(e),
@@ -874,7 +884,7 @@ impl Session {
             Ok(())
         };
         let used = used.split_off(own.start);
-        let parts = self.sample(&driving.table, &driving.range, used, look)?;
+        let parts = self.sample(&driving.table, &driving.range, used, SAMPLED_ROWS, look)?;
         let read: usize = parts.iter().map(|p| p.1.len()).sum();
         let bytes: usize = parts.iter().flat_map(|p| &p.1).map(key_size).sum();
         let found: HashSet<&HashableValue> = parts.iter().flat_map(|p| &p.1).collect();
@@ -889,13 +899,14 @@ impl Session {
         Ok(groups * each as f64 > JOIN_MEMORY.per_query.load(Relaxed) as f64)
     }
 
-    /// Look at the first rows of each part of a table, as similar ones may be next to each other. Returns
+    /// Look at the first `rows` of each part of a table, as similar ones may be next to each other. Returns
     /// how many were read. Of a row, only the `used` columns are there.
     fn sample<T: Default + Send>(
         &self,
         table: &TableSchema,
         range: &EncodedRange,
         used: Vec<bool>,
+        rows: usize,
         look: impl Fn(&mut T, &[Value]) -> SqlResult<()> + Sync,
     ) -> SqlResult<Vec<(usize, T)>> {
         let width = used.len();
@@ -913,7 +924,7 @@ impl Session {
             decoder.decode_into_mask(raw, &columns.wanted, columns.end, row)?;
             *read += 1;
             look(found, row)?;
-            Ok::<_, SqlError>(*read < SAMPLED_ROWS)
+            Ok::<_, SqlError>(*read < rows)
         };
         // What a transaction has not committed does not matter here.
         let committed;

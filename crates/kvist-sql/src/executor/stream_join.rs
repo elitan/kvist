@@ -13,7 +13,7 @@ use super::stream::{
     Check, FirstPart, Output, PART_BYTES, RowStream, Source, all_hold, only_needs_row,
 };
 use super::*;
-use crate::key_lookup::is_in_lookup_key;
+use crate::key_lookup::{is_in_lookup_key, starts_lookup_key};
 use crate::vectorized::kinds;
 
 /// A table is only read in parts if it has at least this many rows for each row of another one. The
@@ -479,7 +479,7 @@ impl Session {
         let ctes = CteMap::new();
         let opened = self.open_groups(sel, &ctes);
         // This is before all other work, which a join of a few rows would notice.
-        if self.finds_one_row(&opened)? {
+        if self.finds_few_rows(&opened, params)? {
             return Ok(None);
         }
         let (limit, skip) = self.limit_and_offset(query, params, &ctes)?;
@@ -902,8 +902,8 @@ impl Session {
         }))
     }
 
-    /// Does `WHERE` give the primary key of a table?
-    pub(super) fn finds_one_row(&self, sel: &SelectStmt) -> SqlResult<bool> {
+    /// Does `WHERE` give the primary key of a table, or a value by which an index finds a few rows?
+    pub(super) fn finds_few_rows(&self, sel: &SelectStmt, params: &[Value]) -> SqlResult<bool> {
         let mut conjuncts = Vec::new();
         if let Some(condition) = &sel.where_clause {
             split_and_conjuncts(condition, &mut conjuncts);
@@ -940,11 +940,23 @@ impl Session {
                 if table.is_some_and(|t| !t.eq_ignore_ascii_case(qual)) {
                     continue;
                 }
-                let found = self.resolve_table_cached(schema.as_deref(), name)?;
-                if found.is_some_and(|t| {
-                    matches!(t.primary_key[..], [c] if t.columns[c].name.eq_ignore_ascii_case(column))
-                }) {
+                let Some(found) = self.resolve_table_cached(schema.as_deref(), name)? else {
+                    continue;
+                };
+                let is_it = |c: &ColumnDef| c.name.eq_ignore_ascii_case(column);
+                let Some(at) = found.columns.iter().position(is_it) else {
+                    continue;
+                };
+                if found.primary_key[..] == [at] {
                     return Ok(true);
+                }
+                if starts_lookup_key(&found, at) {
+                    let max = max_lookup_cost(self.rough_rows(&found)?);
+                    let plan = self.plan_early_scan(&found, qual, Some(c), params, max, &[]);
+                    // The usual way tells what is wrong, if anything is.
+                    if plan.is_ok_and(|(_, finds_few)| finds_few) {
+                        return Ok(true);
+                    }
                 }
             }
         }
