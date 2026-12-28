@@ -492,3 +492,73 @@ fn unexpected_stored_value_kinds_promote_without_error() {
         assert_eq!(err.sqlstate(), "42883");
     }
 }
+
+#[test]
+fn rls_policy_group_by_distinct_and_having_see_only_visible_rows() {
+    let mut s = Session::new(new_store(), "main");
+    s.execute_sql(
+        "CREATE TABLE allowed_tenants (role_name TEXT, tenant_id INT);
+         INSERT INTO allowed_tenants VALUES ('app_user', 1), ('other_user', 2);
+         CREATE TABLE rls_t (
+             id INT PRIMARY KEY,
+             tenant_id INT NOT NULL,
+             k INT NOT NULL,
+             t TEXT NOT NULL,
+             v INT NOT NULL,
+             pin INT NOT NULL
+         );
+         INSERT INTO rls_t SELECT
+             i,
+             1 + (i % 4),
+             i % 50,
+             't' || (i % 40),
+             i % 10,
+             CASE WHEN 1 + (i % 4) = 1 THEN 1 ELSE 0 END
+         FROM generate_series(1, 2400) i;
+         ALTER TABLE rls_t ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p_plain ON rls_t FOR SELECT TO app_user USING (tenant_id = 1);",
+    )
+    .unwrap();
+
+    // Expected sums/counts when only tenant_id = 1 is visible (600 of 2400 rows).
+    let expected_total = run_snapshot(
+        &mut s,
+        "SELECT count(*), sum(v) FROM rls_t WHERE tenant_id = 1",
+    );
+
+    s.execute_sql("SET ROLE app_user;").unwrap();
+    let queries = [
+        "SELECT k, count(*), sum(v) FROM rls_t GROUP BY k ORDER BY k",
+        "SELECT t, count(*), sum(v) FROM rls_t GROUP BY t ORDER BY t",
+        "SELECT k, t, count(*) FROM rls_t GROUP BY k, t ORDER BY k, t",
+        "SELECT DISTINCT k FROM rls_t ORDER BY k",
+        "SELECT DISTINCT t FROM rls_t ORDER BY t",
+        "SELECT k, count(*), sum(v) FROM rls_t GROUP BY k HAVING count(*) > 5 ORDER BY k",
+        // Leaky predicate must not run on hidden rows (pin = 0 for tenant_id != 1).
+        "SELECT k, count(*) FROM rls_t WHERE 1 / pin > 0 GROUP BY k ORDER BY k",
+    ];
+    assert_eq!(
+        run_snapshot(&mut s, "SELECT count(*), sum(v) FROM rls_t"),
+        expected_total
+    );
+    for sql in queries {
+        assert_matches_general(&mut s, sql);
+    }
+
+    // Switch to a subquery policy and re-verify all queries.
+    s.execute_sql(
+        "RESET ROLE;
+         DROP POLICY p_plain ON rls_t;
+         CREATE POLICY p_subq ON rls_t FOR SELECT TO app_user
+             USING (tenant_id IN (SELECT tenant_id FROM allowed_tenants WHERE role_name = current_user));
+         SET ROLE app_user;",
+    )
+    .unwrap();
+    assert_eq!(
+        run_snapshot(&mut s, "SELECT count(*), sum(v) FROM rls_t"),
+        expected_total
+    );
+    for sql in queries {
+        assert_matches_general(&mut s, sql);
+    }
+}
