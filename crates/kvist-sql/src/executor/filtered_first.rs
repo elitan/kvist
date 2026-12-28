@@ -143,6 +143,54 @@ impl<'a> Sources<'a> {
         let read = tables.filter(|s| s.place == 0 || !has_one_match(s));
         read.map(|s| s.rows).max().unwrap_or(0)
     }
+
+    /// What finding the rows of the first table that match one of `source` costs, if an index can find them
+    /// and a unique column tells how many they are.
+    fn cost_of_matches(&self, source: &Source<'_>) -> Option<u64> {
+        let first = &self.tables[0];
+        let column = |s: &Source<'_>, e: &Expr| column_of(e, &s.names);
+        let mut equal: Vec<(usize, usize)> = Vec::new();
+        for c in self.using.iter().filter(|_| source.place == 1) {
+            let c = Expr::Identifier(c.clone());
+            equal.extend(column(first, &c).zip(column(source, &c)));
+        }
+        for c in &self.conjuncts {
+            if let Expr::Binary {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            } = c
+            {
+                equal.extend(column(first, left).zip(column(source, right)));
+                equal.extend(column(first, right).zip(column(source, left)));
+            }
+        }
+        if (equal.iter()).any(|&(c, _)| first.table.primary_key == [c]) {
+            return Some(1);
+        }
+        let has_index = |c: usize| {
+            let mut indexes = first.table.indexes.iter();
+            first.table.primary_key.first() == Some(&c)
+                || indexes.any(|i| i.columns.first() == Some(&c) && i.where_clause.is_none())
+        };
+        let rows = (first.rows + source.rows / 2) / source.rows.max(1);
+        let matches = equal.iter().filter_map(|&(c, of)| {
+            if is_unique_column(&first.table, c) {
+                return Some(1);
+            }
+            (has_index(c) && is_unique_column(&source.table, of)).then_some(rows.max(1))
+        });
+        // An index entry only leads to the row.
+        Some(2 + matches.min()?)
+    }
+
+    /// With a filter on the first table as well: the most that finding rows of `source` and then their matches
+    /// in the first table may cost, and what the matches of one row cost. With no more than this, the first
+    /// table is not read as a whole afterwards.
+    fn cost_with_matches(&self, source: &Source<'_>) -> Option<(u64, u64)> {
+        let cost = (self.first_cost).unwrap_or(max_lookup_cost(self.tables[0].rows));
+        Some((cost / FILTERED_PART, self.cost_of_matches(source)?))
+    }
 }
 
 fn is_column(e: &Expr) -> bool {
@@ -151,11 +199,22 @@ fn is_column(e: &Expr) -> bool {
 
 /// Is `e` a column that is different in all rows of the table?
 fn is_unique(e: &Expr, table: &TableSchema, names: &Bindings) -> bool {
-    column_of(e, names).is_some_and(|c| {
-        let mut indexes = table.indexes.iter();
-        table.primary_key == [c]
-            || indexes.any(|i| i.unique && i.columns == [c] && i.where_clause.is_none())
-    })
+    column_of(e, names).is_some_and(|c| is_unique_column(table, c))
+}
+
+/// How many rows a plan finds at most for the cost of one lookup.
+fn rows_per_lookup(plan: &ScanPlan) -> u64 {
+    match plan {
+        // They are next to each other.
+        ScanPlan::IndexRangeScan { index: None, .. } => SCANNED_ROWS_PER_LOOKUP,
+        _ => 1,
+    }
+}
+
+fn is_unique_column(table: &TableSchema, c: usize) -> bool {
+    let mut indexes = table.indexes.iter();
+    table.primary_key == [c]
+        || indexes.any(|i| i.unique && i.columns == [c] && i.where_clause.is_none())
 }
 
 /// Can `condition` be one on a table after the first one alone? Only looks at the names of the tables.
@@ -533,8 +592,8 @@ impl Session {
             max_cost = max_cost.min(cost / PART);
         }
         let may_scan = max.is_none() && sources.first_cost.is_none();
-        let scans_with_filter =
-            is_filter && !sources.tables[0].own.is_empty() && sources.first_cost.is_none();
+        let has_two_filters = is_filter && !sources.tables[0].own.is_empty();
+        let scans_with_filter = has_two_filters && sources.first_cost.is_none();
 
         let mut started = false;
         loop {
@@ -570,12 +629,22 @@ impl Session {
             }
             if best.is_none() && !std::mem::replace(&mut started, true) {
                 for (source, table) in left.iter().filter(|(s, _)| s.place > 0) {
-                    let most = max_lookup_cost(source.rows).min(max_cost);
+                    let with_matches = (has_two_filters && max.is_none())
+                        .then(|| sources.cost_with_matches(source))
+                        .flatten();
+                    let most = with_matches.map_or(0, |(both, each)| both / (1 + each));
+                    let most = max_lookup_cost(source.rows).min(max_cost.max(most));
                     if !source.own.is_empty()
                         && let Some(keys) =
                             self.plan_joined_keys(&found.tables, table, early, most)?
                     {
                         let cost = self.lookup_cost(&source.table, &keys.plan, early.params)?;
+                        let rows = cost * rows_per_lookup(&keys.plan);
+                        if cost > max_cost
+                            && with_matches.is_none_or(|(both, each)| cost + rows * each > both)
+                        {
+                            continue;
+                        }
                         if best.as_ref().is_none_or(|(least, _)| cost < *least) {
                             best = Some((cost, (source, table, keys)));
                         }
@@ -947,6 +1016,59 @@ mod tests {
             let sql = format!("SELECT * FROM {from}");
             let (found, tables) = reads(&mut s, &sql);
             assert!(found <= most, "found {found} rows: {sql}");
+            assert_eq!(tables, scanned, "{sql}");
+            assert_eq!(sorted(&mut s, &sql), usual(&mut s, &sql), "{sql}");
+        }
+    }
+
+    /// How many rows another table may have to be read first if the first one has a filter that leaves
+    /// more.
+    #[test]
+    fn the_narrower_of_two_filters_is_first() {
+        let mut s = session(&store());
+        // 800 orders have the same `at`, 20 the same `code`, and 40 items the same `sku`.
+        s.execute_sql(
+            "CREATE TABLE orders (id INT PRIMARY KEY, at INT, code INT, total INT);
+             CREATE TABLE items (id INT PRIMARY KEY, order_id INT, sku INT, qty INT);
+             CREATE TABLE notes (id INT PRIMARY KEY, sku INT);
+             CREATE TABLE codes (id INT PRIMARY KEY, kind INT);
+             INSERT INTO orders SELECT i, i / 800, i / 20, i % 7 FROM generate_series(1, 60000) i;
+             INSERT INTO items SELECT i, 1 + i * 7919 % 60000, i / 40, i % 7
+                 FROM generate_series(1, 60000) i;
+             INSERT INTO notes SELECT i, i / 40 FROM generate_series(1, 5000) i;
+             INSERT INTO codes SELECT i, i / 20 FROM generate_series(1, 3000) i;
+             CREATE INDEX ON codes (kind); CREATE INDEX ON orders (at); CREATE INDEX ON orders (code);
+             CREATE INDEX ON items (order_id); CREATE INDEX ON items (sku);
+             CREATE INDEX ON notes (sku)",
+        )
+        .unwrap();
+        let orders = "orders o JOIN items i ON i.order_id = o.id WHERE";
+        let items = "items i JOIN orders o ON o.id = i.order_id WHERE";
+        let notes = "orders o JOIN notes n USING (id) WHERE";
+        let codes = "orders o JOIN codes k ON k.id = o.code WHERE";
+        for (from, filter, found, scanned) in [
+            // An item has one order. Without this, all orders are read.
+            (orders, "o.total > 1 AND i.sku = 5", 80, &[][..]),
+            (orders, "o.at > 5 AND i.sku = 5", 80, &[]),
+            (orders, "o.at > 5 AND o.total > 1 AND i.sku = 5", 80, &[]),
+            (orders, "o.total = -1 AND i.sku = 5", 80, &[]),
+            (orders, "o.total = -1 AND i.id <= 120", 240, &[]),
+            (notes, "o.total > 1 AND n.sku = 5", 80, &[]),
+            // Finding 160 items and their orders would cost more than 234.
+            (orders, "o.total = -1 AND i.sku < 4", 0, &["orders"]),
+            (orders, "o.total = -1 AND i.id <= 220", 0, &["orders"]),
+            // An index finds 800 orders.
+            (orders, "o.at = 5 AND i.sku = 5", 80, &[]),
+            (orders, "o.at = 5 AND o.total = -1 AND i.sku < 4", 800, &[]),
+            // There are about as many items as orders.
+            (items, "i.qty > 1 AND o.code IN (5, 6)", 80, &[]),
+            (items, "i.qty = -1 AND o.code < 5", 0, &["items"]),
+            // A code has 20 orders.
+            (codes, "o.total = -1 AND k.kind = 5", 0, &["orders"]),
+        ] {
+            let sql = format!("SELECT * FROM {from} {filter}");
+            let (by_key, tables) = reads(&mut s, &sql);
+            assert_eq!(by_key, found, "{sql}");
             assert_eq!(tables, scanned, "{sql}");
             assert_eq!(sorted(&mut s, &sql), usual(&mut s, &sql), "{sql}");
         }
