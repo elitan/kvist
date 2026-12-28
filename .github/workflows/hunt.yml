@@ -12,7 +12,7 @@ jobs:
       matrix:
         include:
           - { name: main1c9, sha: 1c928aae8260be96687e1daf500fac0f546f6cef, with: "" }
-          - { name: late7, sha: 8cc6b3d738d253a127d76e09ad3239f69367f278, with: "" }
+          - { name: join3, sha: 28d13b5fa94043c731f0c094c1c1ac496e7073c8, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
