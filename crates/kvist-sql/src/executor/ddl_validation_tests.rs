@@ -1092,3 +1092,43 @@ fn fold_rows_until_single_core_early_stop_with_pending_writes() {
     // Stop on first trailing overlay row after last base row (50) — must not visit 60.
     assert_eq!(scan_until(Some(50)), all_expected[..6]);
 }
+
+/// Same-type `ALTER COLUMN .. TYPE TEXT` and `TYPE INTERVAL` must still scan and repair columns
+/// that hold mixed `Text` and `Interval` values from older versions.
+#[test]
+fn same_type_alter_repairs_mixed_text_and_interval_rows() {
+    for (target_sql, bad_val) in [
+        (
+            "TEXT",
+            Value::Interval(crate::interval::PgInterval::new(0, 0, 3_600_000_000)),
+        ),
+        ("INTERVAL", Value::Text("01:00:00".into())),
+    ] {
+        let st = store();
+        let mut s = Session::new(st.clone(), "main");
+        run(
+            &mut s,
+            &format!("CREATE TABLE t (id int PRIMARY KEY, w {target_sql});"),
+        );
+        let tbl = s.require_table(None, "t").unwrap();
+        let mut wb = WriteBatch::new("main");
+        let rk = encode_row_key(tbl.id, &[Value::Int64(1)]);
+        wb.put(rk.clone(), encode_row(&[Value::Int64(1), bad_val]));
+        st.commit(wb).unwrap();
+
+        let _g = ForceFullScanGuard::set(false);
+        run(
+            &mut s,
+            &format!("ALTER TABLE t ALTER COLUMN w TYPE {target_sql};"),
+        );
+
+        let snap = st.read_branch("main").unwrap();
+        let raw = snap.get(&rk).unwrap().unwrap();
+        let decoded = tbl.decode_row(&raw).unwrap();
+        match target_sql {
+            "TEXT" => assert!(matches!(decoded[1], Value::Text(_)), "{decoded:?}"),
+            "INTERVAL" => assert!(matches!(decoded[1], Value::Interval(_)), "{decoded:?}"),
+            _ => unreachable!(),
+        }
+    }
+}

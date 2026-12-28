@@ -108,6 +108,8 @@ fn check_violated_error(schema: &TableSchema, cname: &str) -> SqlError {
 
 /// True if every value stored in `old` coerces to `new` without error and with identical encoded
 /// bytes in both rows and indexes (including for tables written by older versions).
+/// Only strict widenings qualify: same-type `ALTER TYPE` (e.g. `TEXT -> TEXT` or
+/// `INTERVAL -> INTERVAL`) is used to repair mixed legacy storage and must still scan rows.
 fn is_identity_widening(old: &ColumnDef, new: &ColumnDef) -> bool {
     if old.type_display.is_some() || new.type_display.is_some() {
         return false;
@@ -116,35 +118,17 @@ fn is_identity_widening(old: &ColumnDef, new: &ColumnDef) -> bool {
         (DataType::Text, DataType::Text) => {
             let old_max = old.char_max_length.or(old.numeric_precision.map(u32::from));
             let new_max = new.char_max_length.or(new.numeric_precision.map(u32::from));
-            new_max.is_none() || matches!((old_max, new_max), (Some(o), Some(n)) if n >= o)
+            match (old_max, new_max) {
+                (Some(_), None) => true,
+                (Some(o), Some(n)) => n > o,
+                _ => false,
+            }
         }
-        (DataType::Int2, DataType::Int2 | DataType::Int4 | DataType::Int8)
-        | (DataType::Int4, DataType::Int4 | DataType::Int8)
-        | (DataType::Int8, DataType::Int8)
-        | (DataType::Oid, DataType::Oid | DataType::Int8)
-        | (DataType::Float4, DataType::Float4 | DataType::Float8)
-        | (DataType::Float8, DataType::Float8) => true,
-        (DataType::Vector(old_dim), DataType::Vector(new_dim)) => {
-            *new_dim == 0 || old_dim == new_dim
-        }
-        (a, b) if a == b => matches!(
-            a,
-            DataType::Bool
-                | DataType::Bytea
-                | DataType::Uuid
-                | DataType::Inet
-                | DataType::Cidr
-                | DataType::Date
-                | DataType::Time
-                | DataType::Timetz
-                | DataType::Timestamp
-                | DataType::Timestamptz
-                | DataType::Interval
-                | DataType::Jsonb
-                | DataType::TsVector
-                | DataType::TsQuery
-                | DataType::Spatial(_)
-        ),
+        (DataType::Int2, DataType::Int4 | DataType::Int8)
+        | (DataType::Int4, DataType::Int8)
+        | (DataType::Oid, DataType::Int8)
+        | (DataType::Float4, DataType::Float8) => true,
+        (DataType::Vector(old_dim), DataType::Vector(0)) if *old_dim > 0 => true,
         _ => false,
     }
 }
