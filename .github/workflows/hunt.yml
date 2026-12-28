@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: like1, sha: bcc8edda665a2272e142c1b983a64ff260d7f77c, with: "" }
+          - { name: syncs2, sha: 095c13f2da5c4c8fe951da22e814a0aa33234870, with: "" }
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
