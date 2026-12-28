@@ -3,7 +3,7 @@ import type { BranchView } from "northstack";
 import { Button } from "@/components/ui/button";
 import { formatDateTime, formatDuration } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { BranchMenu, ProtectedBadge, StandbyBolt } from "./branch-tree";
+import { BranchDeltaBadge, BranchMenu, ProtectedBadge, StandbyBolt } from "./branch-tree";
 import { CopyButton } from "./copy-button";
 import { useOpenDialog } from "./dialogs";
 import { StatusPill } from "./status";
@@ -28,6 +28,12 @@ export function BranchHeader({ view }: { view: BranchView }) {
               <span className="font-mono text-xs">{branch.slug}</span>
             ) : null}
             <Lineage view={view} />
+            {view.cowDeltaBytes !== null ? (
+              <BranchDeltaBadge
+                deltaBytes={view.cowDeltaBytes}
+                maxBytes={view.maxBranchBytes}
+              />
+            ) : null}
           </div>
         </div>
         <HeaderActions view={view} />

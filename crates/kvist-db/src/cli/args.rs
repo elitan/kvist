@@ -85,6 +85,7 @@ Options:
   --strict           Skip nothing, and fail on everything Kvist does not support
   --json             Print JSON, for scripts
   -h, --help         Show this help
+  -V, --version      Show version
 
 Use a Kvist server instead of a local data directory (branch, import and mcp):
   --url <URL>        Address of its dashboard, or set KVIST_URL. For `import`, also a
@@ -116,6 +117,7 @@ pub struct ServeOptions {
 #[derive(Debug)]
 pub enum Command {
     Help,
+    Version,
     Serve(ServeOptions),
     Branch {
         target: Target,
@@ -250,6 +252,7 @@ pub fn parse_args(
     let mut env_var = None;
     let mut branch = None;
     let mut child: Option<Vec<OsString>> = None;
+    let mut version = false;
 
     let mut args = args.into_iter();
     while let Some(raw_arg) = args.next() {
@@ -269,6 +272,7 @@ pub fn parse_args(
         };
         match arg {
             "-h" | "--help" => return Ok(Command::Help),
+            "-V" | "--version" => version = true,
             "--" => {
                 child = Some(args.by_ref().collect());
                 break;
@@ -336,6 +340,13 @@ pub fn parse_args(
             }
             _ => words.push(arg.to_string()),
         }
+    }
+
+    if version {
+        if !words.is_empty() || child.is_some() || given.iter().any(|g| g != "--version") {
+            return Err("-V / --version cannot be combined with other arguments".into());
+        }
+        return Ok(Command::Version);
     }
 
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -797,6 +808,29 @@ mod tests {
         ));
         // The variables are for clients. They must not affect starting a server.
         assert!(matches!(parse_with("", &vars), Ok(Command::Serve(_))));
+    }
+
+    #[test]
+    fn parses_version_flags() {
+        assert!(matches!(parse("-V"), Ok(Command::Version)));
+        assert!(matches!(parse("--version"), Ok(Command::Version)));
+        // Version flags after `--` belong to the child command.
+        assert!(matches!(
+            parse("branch exec a -- psql --version"),
+            Ok(Command::Branch {
+                action: Action::Exec(o),
+                ..
+            }) if o.program == "psql" && o.args == ["--version"]
+        ));
+        for bad in [
+            "--version extra",
+            "--version --json",
+            "-V --listen 127.0.0.1:5432",
+            "branch list --version",
+            "--version --",
+        ] {
+            assert!(parse(bad).is_err(), "{bad} should be rejected");
+        }
     }
 
     #[test]

@@ -124,6 +124,8 @@ fn schemas() -> Value {
             ("wakeCount", "int"),
             ("snapshotCount", "int"),
             ("warmStandbyReady", "bool"),
+            ("cowDeltaBytes", "int?"),
+            ("maxBranchBytes", "int?"),
             ("connection", "Connection"),
         ]),
         "Connection": {

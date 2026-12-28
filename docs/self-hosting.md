@@ -64,7 +64,7 @@ brew install elitan/tap/kvist
 
 ### Build from source
 
-Build the standalone database with `cargo install --locked --path crates/kvist-db`, or build the full version with `just setup && just build` and run `./target/release/app`. Building the full server needs Rust, Bun and [just](https://github.com/casey/just).
+Build the standalone database with `cargo install --locked --path crates/kvist-db`, or build the full version with `just setup && just build` and run `./target/release/app`. Building the full server needs Rust, Bun and [just](https://github.com/casey/just). Check the installed version with `kvistdb --version` or `kvist --version`.
 
 ## The `kvistdb` server
 
@@ -82,9 +82,9 @@ The `kvistdb branch` commands reach the server through a Unix socket in the data
 
 Time travel and `--at` reach back 7 days. Older history is dropped every hour, or when you run `VACUUM`. Branches and snapshots are always kept. Change the limit with `--retention-hours <N>`, or keep everything with `--retention-hours forever`. Freed space in the data file is reused, and unused space at the end of the file goes back to the disk. After deleting a lot of data it can take a few writes and another `VACUUM` before the file gets small, as pages still in use are not moved.
 
-To cap how many Copy-on-Write delta bytes any single branch can grow before writes fail with PostgreSQL SQLSTATE `53100` (`disk_full`), pass `--max-branch-bytes <BYTES>` or set `KVIST_MAX_BRANCH_BYTES` (`0` or unset leaves branches unlimited).
-
 The full server has no such option. It uses the point-in-time window of each project instead (see [Backups](#backups-and-restore)), but always keeps the last hour, and cleans up at most every 6 hours.
+
+To cap how many Copy-on-Write delta bytes any single branch can grow before writes fail with PostgreSQL SQLSTATE `53100` (`disk_full`), pass `--max-branch-bytes <BYTES>` to `kvistdb` or set `KVIST_MAX_BRANCH_BYTES` on either server (`0` or unset leaves branches unlimited).
 
 ### Memory
 
@@ -334,7 +334,7 @@ All environment variables are optional (see [`.env.example`](../.env.example)):
 | `KVIST_MIN_FREE_DISK_MB` | `100` | Report the server as unhealthy, and refuse backups and restores, when less disk space is free |
 | `KVIST_CACHE_MB` | a quarter of the memory, 256 to 1024 | Memory for data pages, shared by all projects. Also works for `kvistdb`, where the default is 256 (see [Memory](#memory)) |
 | `KVIST_MAX_COPY_BYTES` | `268435456` | Largest `COPY FROM STDIN` (256 MiB). Also works for `kvistdb` |
-| `KVIST_MAX_BRANCH_BYTES` | unset | Maximum CoW delta bytes per branch for `kvistdb` (`0` or unset: unlimited) |
+| `KVIST_MAX_BRANCH_BYTES` | unset | Maximum CoW delta bytes per branch (`0` or unset: unlimited). Also works for `kvistdb` |
 | `BACKUP_SCHEDULE` / `BACKUP_KEEP` | daily / `14` | When to back up the control-plane database (`off` disables it), and how many to keep |
 | `BACKUP_DIR` | `data/backups` | Where those backups are stored |
 | `BACKUP_S3_BUCKET` and other `BACKUP_S3_*` | `S3_*` | Store them in S3 as well |

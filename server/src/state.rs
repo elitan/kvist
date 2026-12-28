@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kvist_db::KvistDbManager;
-use kvist_db::cli::{DEFAULT_DRAIN_TIMEOUT, DRAIN_TIMEOUT_VAR, parse_drain_timeout};
+use kvist_db::cli::{
+    DEFAULT_DRAIN_TIMEOUT, DRAIN_TIMEOUT_VAR, MAX_BRANCH_BYTES_VAR, parse_drain_timeout,
+    parse_max_branch_bytes,
+};
 use kvist_proxy::{BranchRouteTable, ProxyTlsConfig};
 use northstack::Realtime;
 use sqlx::SqlitePool;
@@ -64,6 +67,21 @@ fn env_port(key: &str) -> Option<u16> {
     }
 }
 
+fn parse_max_branch_bytes_env(raw: Option<String>) -> Option<u64> {
+    let raw = raw?;
+    match parse_max_branch_bytes(&raw) {
+        Some(limit) => limit,
+        None => {
+            tracing::warn!(
+                env = MAX_BRANCH_BYTES_VAR,
+                value = %raw,
+                "ignoring invalid numeric environment variable"
+            );
+            None
+        }
+    }
+}
+
 /// Runtime configuration for the Kvist control plane & embedded PostgreSQL-wire proxy.
 #[derive(Clone)]
 pub struct KvistRuntimeConfig {
@@ -92,6 +110,8 @@ pub struct KvistRuntimeConfig {
     /// How long requests, transactions and jobs may take to finish when the server stops
     /// (`KVIST_DRAIN_TIMEOUT_SECS`, default 30).
     pub drain_timeout: Duration,
+    /// Optional default per-branch CoW delta byte cap (`KVIST_MAX_BRANCH_BYTES`; `0` or unset = unlimited).
+    pub max_branch_bytes: Option<u64>,
     /// Require login session (or Bearer API key) on all dashboard RPC procedures and SSE.
     pub auth_required: bool,
     /// When true (dev opt-out), disables per-branch SCRAM-SHA-256 passwords on the database proxy.
@@ -133,6 +153,7 @@ impl std::fmt::Debug for KvistRuntimeConfig {
             .field("allow_open_api", &self.allow_open_api)
             .field("allow_signup", &self.allow_signup)
             .field("public_metrics", &self.public_metrics)
+            .field("max_branch_bytes", &self.max_branch_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -166,6 +187,7 @@ impl KvistRuntimeConfig {
             drain_timeout: env_first(&[DRAIN_TIMEOUT_VAR, "KVIST_SHUTDOWN_DRAIN_SECS"])
                 .and_then(|secs| parse_drain_timeout(&secs))
                 .unwrap_or(DEFAULT_DRAIN_TIMEOUT),
+            max_branch_bytes: parse_max_branch_bytes_env(env_non_empty(MAX_BRANCH_BYTES_VAR)),
             auth_required: !env_bool("KVIST_AUTH_DISABLED", false),
             db_auth_disabled: env_bool("KVIST_DB_AUTH_DISABLED", false),
             allow_open_api: env_bool("KVIST_ALLOW_OPEN_API", false),
@@ -318,5 +340,29 @@ impl AppState {
             project_locks: ProjectLocks::default(),
             backups: Arc::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_max_branch_bytes_env_values() {
+        assert_eq!(parse_max_branch_bytes_env(None), None);
+        assert_eq!(parse_max_branch_bytes_env(Some("0".into())), None);
+        assert_eq!(
+            parse_max_branch_bytes_env(Some("65536".into())),
+            Some(65_536)
+        );
+        assert_eq!(
+            parse_max_branch_bytes_env(Some(" 1048576 ".into())),
+            Some(1_048_576)
+        );
+        assert_eq!(parse_max_branch_bytes_env(Some("-1".into())), None);
+        assert_eq!(
+            parse_max_branch_bytes_env(Some("not-a-number".into())),
+            None
+        );
     }
 }

@@ -2,4 +2,4 @@
 import type { Branch } from "./Branch";
 import type { BranchConnectionInfo } from "./BranchConnectionInfo";
 
-export type BranchView = { branch: Branch, projectSlug: string, parentSlug: string | null, activeConnections: number, totalConnections: number, wakeCount: number, snapshotCount: number, warmStandbyReady: boolean, connection: BranchConnectionInfo, };
+export type BranchView = { branch: Branch, projectSlug: string, parentSlug: string | null, activeConnections: number, totalConnections: number, wakeCount: number, snapshotCount: number, warmStandbyReady: boolean, cowDeltaBytes: number | null, maxBranchBytes: number | null, connection: BranchConnectionInfo, };
