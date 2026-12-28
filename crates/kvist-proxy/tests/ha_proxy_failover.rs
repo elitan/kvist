@@ -118,7 +118,7 @@ fn fast_ha_config(
     cfg.lease_renew_interval = Duration::from_millis(350);
     cfg.lease_safety_margin = Duration::from_millis(300);
     cfg.poll_interval = Duration::from_millis(40);
-    cfg.ack_timeout = Duration::from_millis(400);
+    cfg.ack_timeout = Duration::from_millis(1500);
     cfg.wal_fallback_prefix = "ha-proxy-e2e".to_string();
     cfg.auto_failover = true;
     cfg

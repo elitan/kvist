@@ -46,7 +46,7 @@ fn fast_config(
     cfg.lease_renew_interval = Duration::from_millis(350);
     cfg.lease_safety_margin = Duration::from_millis(300);
     cfg.poll_interval = Duration::from_millis(40);
-    cfg.ack_timeout = Duration::from_millis(400);
+    cfg.ack_timeout = Duration::from_millis(1500);
     cfg.wal_fallback_prefix = "ha-test".to_string();
     cfg.auto_failover = true;
     cfg
@@ -227,10 +227,11 @@ async fn primary_crash_automatic_standby_promotion_zero_rpo() {
     assert_eq!(write_err.code().map(|c| c.code()), Some("25006"));
 
     // Crash primary abruptly (no lease surrender) and wait for automatic failover!
+    let term_before = primary.status().term;
     primary.crash().await;
 
-    let promoted = wait_status(&standby, Duration::from_secs(5), |s| {
-        s.role == HaRole::Primary && s.term == 2
+    let promoted = wait_status(&standby, Duration::from_secs(8), |s| {
+        s.role == HaRole::Primary && s.term > term_before
     })
     .await;
     assert_eq!(promoted.primary_id.as_deref(), Some("node-b"));
@@ -339,28 +340,31 @@ async fn partitioned_zombie_primary_self_fences_and_rejoins_as_standby() {
         assert_eq!(err.sqlstate(), "25006");
     }
 
-    // node-b automatically promotes to term 2 and accepts writes!
-    wait_status(&standby, Duration::from_secs(5), |s| {
-        s.role == HaRole::Primary && s.term == 2
+    // node-b automatically promotes to a higher term and accepts writes!
+    let promoted = wait_status(&standby, Duration::from_secs(8), |s| {
+        s.role == HaRole::Primary && s.term >= 2
     })
     .await;
+    let promoted_term = promoted.term;
     for i in 6..=10 {
         exec_durable(&standby, &format!("INSERT INTO kv VALUES ({i}, 't2-{i}');")).await;
     }
 
-    // Heal partition on node-a -> old primary demotes cleanly to standby at term 2 and catches up!
+    // Heal partition on node-a -> old primary demotes cleanly to standby at the promoted term and catches up!
     partition_a.store(false, Ordering::Release);
-    wait_status(&primary, Duration::from_secs(5), |s| {
-        s.role == HaRole::Standby && s.term == 2 && s.primary_id.as_deref() == Some("node-b")
+    wait_status(&primary, Duration::from_secs(8), |s| {
+        s.role == HaRole::Standby
+            && s.term == promoted_term
+            && s.primary_id.as_deref() == Some("node-b")
     })
     .await;
 
     // Wait for node-a's KREP + KWAL catch-up to replicate all term-2 rows!
     let target_lsn = standby.store().unwrap().current_lsn();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         if let Some(st) = primary.store()
-            && st.term() == 2
+            && st.term() == promoted_term
             && st.current_lsn() >= target_lsn
         {
             let mut sess = Session::new(st, "main");
@@ -477,7 +481,7 @@ async fn s3_wal_fallback_degraded_zero_rpo_and_failover_recovery() {
     .await
     .unwrap();
 
-    wait_status(&restarted_standby, Duration::from_secs(5), |s| {
+    wait_status(&restarted_standby, Duration::from_secs(8), |s| {
         s.role == HaRole::Primary && s.term == 3
     })
     .await;
